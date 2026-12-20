@@ -98,7 +98,7 @@ async fn main() -> Result<(), Error> {
         services.agent_executor = Some(std::sync::Arc::new(HttpAgentExecutor::new(
             url,
             &internal_secret,
-        )));
+        )?));
     }
     if env::var_os("ARCHWAY_FLOWS_AGENT_TASK_QUEUE").is_some() {
         let queue = required("ARCHWAY_FLOWS_AGENT_TASK_QUEUE")?;

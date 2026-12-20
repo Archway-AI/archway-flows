@@ -519,6 +519,7 @@ fn cli_dispatches(history: &ReplayHistory) -> usize {
                 return false;
             }
             assert_eq!(task.task_queue.as_ref().unwrap().name, QUEUE);
+            assert_eq!(task.schedule_to_start_timeout.as_ref().unwrap().seconds, 30);
             assert_eq!(task.retry_policy.as_ref().unwrap().maximum_attempts, 1);
             true
         })
@@ -744,7 +745,7 @@ async fn wave2_4_phase2_e2e() -> Result<()> {
         .with_binding(NOISY, PROFILE, endpoint(&noisy_server))
         .with_binding(QUIET, PROFILE, endpoint(&quiet_server));
     let services = WorkerServices {
-        agent_executor: Some(Arc::new(HttpAgentExecutor::new(&base, INTERNAL))),
+        agent_executor: Some(Arc::new(HttpAgentExecutor::new(&base, INTERNAL)?)),
         tenant_limiter: TenantConcurrencyLimiter::new(2, 16),
         tenant_acquire_timeout: Duration::from_secs(15),
         connector_rate_limiter: ConnectorRateLimiter::new(100.0, 500.0),

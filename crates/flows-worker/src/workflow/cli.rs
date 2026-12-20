@@ -6,12 +6,15 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use temporalio_common::ActivityCloseTimeouts;
 
-pub fn normalize_org_for_queue(org_id: &str) -> String {
-    org_id.to_ascii_lowercase().replace('_', "-")
-}
-
-pub fn expected_runner_queue(org_id: &str) -> String {
-    format!("flows-runner-{}", normalize_org_for_queue(org_id))
+pub fn expected_runner_queue(org_id: &str) -> Result<String, &'static str> {
+    if org_id.is_empty()
+        || !org_id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err("CLI_INVALID_ORG");
+    }
+    Ok(format!("flows-runner-{org_id}"))
 }
 
 const PRE_CONSUME: &[&str] = &[
@@ -45,11 +48,10 @@ impl FlowRunInput {
             return Err("CLI_HIGH_RISK_REQUIRED");
         }
         RunnerQueueConfig::new(runner_queue, &self.org_id).map_err(|err| err.code())?;
-        let bound = self
-            .org_runner_queues
-            .get(&self.org_id)
-            .cloned()
-            .unwrap_or_else(|| expected_runner_queue(&self.org_id));
+        let bound = match self.org_runner_queues.get(&self.org_id) {
+            Some(queue) => queue.clone(),
+            None => expected_runner_queue(&self.org_id)?,
+        };
         if runner_queue != bound {
             return Err("CLI_QUEUE_MISMATCH");
         }
@@ -124,6 +126,7 @@ impl<W: State> Execution<'_, W> {
         };
         let mut opts = self.run.options(Some(node));
         opts.task_queue = Some(runner_queue.clone());
+        opts.schedule_to_start_timeout = Some(Duration::from_secs(30));
         opts.do_not_eagerly_execute = true;
         opts.cancellation_token = Some(step.cancel.clone());
         opts.retry_policy
@@ -185,15 +188,30 @@ mod tests {
     }
 
     #[test]
+    fn distinct_orgs_cannot_share_a_default_queue() {
+        let mut run = input(json!({}));
+        let queue = "flows-runner-acme-inc";
+        for org in ["Acme_Inc", "acme_inc", "Acme-Inc"] {
+            run.org_id = org.into();
+            assert_eq!(
+                run.validate_runner_queue("high", queue),
+                Err("CLI_INVALID_ORG")
+            );
+        }
+        run.org_id = "acme-inc".into();
+        assert_eq!(run.validate_runner_queue("high", queue), Ok(()));
+        assert_eq!(
+            run.validate_runner_queue("high", "flows-runner-other"),
+            Err("CLI_QUEUE_MISMATCH")
+        );
+    }
+
+    #[test]
     fn custom_binding_replaces_the_derived_queue_and_cannot_bypass_validation() {
         let mut run = input(json!({}));
         assert_eq!(
             run.validate_runner_queue("high", "flows-runner-org-demo"),
-            Ok(())
-        );
-        assert_eq!(
-            run.validate_runner_queue("high", "flows-runner-other"),
-            Err("CLI_QUEUE_MISMATCH")
+            Err("CLI_INVALID_ORG")
         );
         run.org_runner_queues
             .insert(run.org_id.clone(), "flows-runner-custom".into());

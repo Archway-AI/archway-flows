@@ -30,7 +30,7 @@ use temporalio_sdk::{
 
 pub use approval::{Decision, LedgerDecisionSignal};
 pub use children::FlowBatchChild;
-pub use cli::{expected_runner_queue, normalize_org_for_queue};
+pub use cli::expected_runner_queue;
 pub use consent::ConsentWithdrawalSignal;
 use graph::{Execution, Graph};
 pub use replay::ReplaySeed;

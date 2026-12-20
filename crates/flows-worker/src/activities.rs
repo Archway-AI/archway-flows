@@ -16,7 +16,9 @@ use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use crate::{
     connect::{ConnectClient, ConnectError},
     control_plane::ControlPlaneClient,
-    ledger::{ActionLedgerClient, ActionSnapshot, LedgerError, decode_unverified_claims},
+    ledger::{
+        ActionLedgerClient, ActionSnapshot, LedgerError, ReceiptRecord, decode_unverified_claims,
+    },
     limits::{
         ConnectorRateLimiter, DEFAULT_ACQUIRE_TIMEOUT, TenantConcurrencyLimiter,
         TenantConcurrencyPermit,
@@ -244,6 +246,16 @@ enum CompletionAttempt {
     Compensation,
 }
 
+fn receipt_matches(action: &ActionSnapshot, receipt: &ReceiptRecord) -> bool {
+    receipt.action_id.as_ref() == Some(&action.id)
+        && receipt.org_id == action.org_id
+        && receipt
+            .payload_sha256
+            .as_ref()
+            .is_none_or(|digest| digest == &action.payload_sha256)
+        && !receipt.id.trim().is_empty()
+}
+
 impl CompleteAction {
     pub fn new(warrant: Warrant, outcome: &str, error_code: Option<&str>) -> Self {
         Self {
@@ -310,12 +322,7 @@ impl CompleteAction {
         if action.id != self.action_id
             || action.org_id != self.org_id
             || action.payload_sha256 != self.payload_sha256
-            || receipt.action_id.as_ref() != Some(&self.action_id)
-            || receipt.org_id != self.org_id
-            || receipt
-                .payload_sha256
-                .is_some_and(|digest| digest != self.payload_sha256)
-            || receipt.id.trim().is_empty()
+            || !receipt_matches(&action, &receipt)
         {
             return Err(LedgerError::Response);
         }
@@ -326,9 +333,13 @@ impl CompleteAction {
         })
     }
 
-    async fn seal(&self, ledger: &ActionLedgerClient) -> Result<CompleteActionResult, LedgerError> {
+    async fn seal(
+        &self,
+        ledger: &ActionLedgerClient,
+        backoff_ms: &[u64],
+    ) -> Result<CompleteActionResult, LedgerError> {
         let mut result = self.attempt(ledger, CompletionAttempt::First).await;
-        for delay in [100, 200, 400, 800] {
+        for &delay in backoff_ms {
             if !result.as_ref().is_err_and(transient) {
                 break;
             }
@@ -386,7 +397,7 @@ async fn execute_governed_tool(
         },
     };
     let completion = CompleteAction::new(warrant, outcome, result.as_ref().err().copied());
-    match (result, completion.seal(ledger).await) {
+    match (result, completion.seal(ledger, &[100, 200, 400, 800]).await) {
         (Ok(output), Ok(sealed)) => Ok(GovernedResult {
             output,
             action_id: sealed.action_id,

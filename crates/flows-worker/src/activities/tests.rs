@@ -29,7 +29,7 @@ fn governed() -> GovernedCall {
 pub(super) struct MockLedger {
     url: String,
     pub(super) client: ActionLedgerClient,
-    completions: Arc<Mutex<Vec<Value>>>,
+    pub(super) completions: Arc<Mutex<Vec<Value>>>,
     server: JoinHandle<()>,
 }
 
@@ -400,6 +400,14 @@ async fn sandbox_activity_round_trips_blobs_and_marks_guest_errors_permanent() {
         "SANDBOX_COMPILATION_FAILED",
         true,
     );
+    let max_encoded = 4 * flows_sandbox::HARD_MAX_MODULE_BYTES.div_ceil(3);
+    assert_error(
+        activities
+            .run_sandbox(request(Some("!".repeat(max_encoded + 1)), None))
+            .await,
+        "SANDBOX_MODULE_TOO_LARGE",
+        true,
+    );
     let mut zero = request(None, Some(TransformSpec::Identity));
     zero.limits.max_fuel = 0;
     assert_error(
@@ -415,4 +423,36 @@ async fn sandbox_activity_round_trips_blobs_and_marks_guest_errors_permanent() {
         "SANDBOX_OUTPUT_SECRET_DETECTED",
         true,
     );
+}
+
+#[tokio::test]
+async fn sandbox_holds_tenant_permit_during_execution_and_releases_it_afterwards() {
+    use flows_sandbox::{SandboxLimits, TransformSpec};
+
+    let services = WorkerServices {
+        tenant_limiter: TenantConcurrencyLimiter::new(1, 2),
+        tenant_acquire_timeout: Duration::ZERO,
+        ..WorkerServices::default()
+    };
+    let activities = FlowActivities::new(
+        &services,
+        ConnectClient::new("", ""),
+        ActionLedgerClient::new("", "").unwrap(),
+        ControlPlaneClient::new("", "").unwrap(),
+    );
+    let run = |org: &str| {
+        activities.run_sandbox(SandboxRunInput {
+            org_id: org.into(),
+            wasm_base64: None,
+            transform_spec: Some(TransformSpec::Identity),
+            input: json!(42),
+            limits: SandboxLimits::default(),
+        })
+    };
+    let mut first = Box::pin(run("busy"));
+    assert!(futures::poll!(&mut first).is_pending());
+    assert_error(run("busy").await, "TENANT_CONCURRENCY_LIMITED", false);
+    assert_eq!(run("other").await.unwrap(), json!(42));
+    assert_eq!(first.await.unwrap(), json!(42));
+    assert_eq!(run("busy").await.unwrap(), json!(42));
 }

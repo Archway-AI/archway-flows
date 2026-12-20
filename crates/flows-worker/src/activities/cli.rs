@@ -15,7 +15,7 @@ use temporalio_common::error::ApplicationFailure;
 use temporalio_macros::activities;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 
-use super::{CompleteAction, Warrant, failure};
+use super::{CompleteAction, Warrant, failure, receipt_matches};
 use crate::ledger::{ActionLedgerClient, decode_unverified_claims};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -95,6 +95,7 @@ struct PendingCliAction {
 
 pub struct LedgerCliWarrantVerifier {
     ledger: ActionLedgerClient,
+    journaled: HashSet<String>,
     consumed: Mutex<HashSet<String>>,
     pending: Mutex<HashMap<String, PendingCliAction>>,
 }
@@ -104,10 +105,11 @@ impl LedgerCliWarrantVerifier {
         Self::with_consumed(ledger, HashSet::new())
     }
 
-    pub(crate) fn with_consumed(ledger: ActionLedgerClient, consumed: HashSet<String>) -> Self {
+    pub(crate) fn with_consumed(ledger: ActionLedgerClient, journaled: HashSet<String>) -> Self {
         Self {
             ledger,
-            consumed: Mutex::new(consumed),
+            journaled,
+            consumed: Mutex::default(),
             pending: Mutex::default(),
         }
     }
@@ -157,11 +159,69 @@ impl LedgerCliWarrantVerifier {
             payload_sha256: claims.payload_sha256,
         })
     }
+
+    // The private runner journal contains a CLI digest, never the ledger warrant.
+    async fn reconcile(&self, action_id: &str, org_id: &str, outcome: &str) -> Result<(), String> {
+        let detail = self
+            .ledger
+            .get_action(action_id)
+            .await
+            .map_err(|_| "lookup")?;
+        let action = detail.action;
+        if action.id != action_id || action.org_id != org_id {
+            return Err("binding".into());
+        }
+        if action.status != "approved" {
+            // The workflow may already have compensated a lost acknowledgement.
+            let status = action.status.as_str();
+            let verb = format!("action.{status}");
+            if matches!(status, "succeeded" | "failed" | "outcome_unknown")
+                && detail
+                    .receipts
+                    .iter()
+                    .rev()
+                    .find(|receipt| receipt.verb == verb)
+                    .is_some_and(|receipt| receipt_matches(&action, receipt))
+            {
+                return Ok(());
+            }
+            return Err("unconfirmed".into());
+        }
+        let token = detail.warrant.ok_or("missing")?;
+        let verified = self
+            .ledger
+            .verify_warrant(&token)
+            .await
+            .map_err(|_| "verify")?;
+        if verified.action_id != action_id
+            || verified.org_id.as_deref() != Some(org_id)
+            || verified.payload_sha256 != action.payload_sha256
+        {
+            return Err("binding".into());
+        }
+        let warrant = Warrant {
+            token,
+            action_id: action.id,
+            org_id: action.org_id,
+            payload_sha256: action.payload_sha256,
+            warrant_id: verified.warrant_id,
+        };
+        CompleteAction::new(warrant, outcome, None)
+            .seal(&self.ledger, CLI_SEAL_BACKOFF_MS)
+            .await
+            .map_err(|_| "seal")?;
+        Ok(())
+    }
 }
+
+const CLI_SEAL_BACKOFF_MS: &[u64] = &[50, 150];
 
 #[async_trait]
 impl CliWarrantVerifier for LedgerCliWarrantVerifier {
     async fn verify_and_consume(&self, warrant: &CliWarrant) -> Result<(), String> {
+        if self.journaled.contains(&warrant.action_id) {
+            return Err("replay".into());
+        }
         let expected = self.expected(warrant)?;
         let verified = self
             .ledger
@@ -202,8 +262,17 @@ impl CliWarrantVerifier for LedgerCliWarrantVerifier {
         &self,
         action_id: &str,
         outcome: ActionOutcome,
-        _metadata: Value,
+        metadata: Value,
     ) -> Result<(), String> {
+        let outcome = match outcome {
+            ActionOutcome::Succeeded => "succeeded",
+            ActionOutcome::Failed => "failed",
+            ActionOutcome::Unknown => "unknown",
+        };
+        if self.journaled.contains(action_id) {
+            let org_id = metadata["org_id"].as_str().ok_or("binding")?;
+            return self.reconcile(action_id, org_id, outcome).await;
+        }
         if !self
             .consumed
             .lock()
@@ -220,13 +289,8 @@ impl CliWarrantVerifier for LedgerCliWarrantVerifier {
             .ok_or("missing")?
             .ledger_warrant
             .clone();
-        let outcome = match outcome {
-            ActionOutcome::Succeeded => "succeeded",
-            ActionOutcome::Failed => "failed",
-            ActionOutcome::Unknown => "unknown",
-        };
         let sealed = CompleteAction::new(warrant, outcome, None)
-            .seal(&self.ledger)
+            .seal(&self.ledger, CLI_SEAL_BACKOFF_MS)
             .await
             .map_err(|_| "seal")?;
         let mut pending = self.pending.lock().map_err(|_| "pending")?;
@@ -328,6 +392,93 @@ impl CliRunnerActivities {
 mod tests {
     use super::*;
     use crate::{activities::tests::MockLedger, ledger::conformance_vectors};
+    use flows_runner_archd::{
+        BinaryAllowlist, JournalEntry, JournalState, NoopCredentialProvider, RunJournal,
+        RunnerConfig, RunnerQueueConfig,
+    };
+    use reqwest::StatusCode;
+
+    #[tokio::test]
+    async fn cli_seals_retry_transient_errors_and_keep_unconfirmed_runs_in_the_journal() {
+        let vectors = conformance_vectors();
+        let token = vectors["warrants"]["valid"]["expectedToken"]
+            .as_str()
+            .unwrap();
+        let claims = decode_unverified_claims(token).unwrap();
+        let warrant = CliWarrant {
+            action_id: claims.action_id,
+            org_id: claims.org_id,
+            risk: "high".into(),
+            payload_sha256: "a".repeat(64),
+            warrant_token: token.to_owned(),
+            expires_at_unix: u64::MAX,
+        };
+        for (statuses, sealed) in [
+            (
+                vec![
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    StatusCode::CONFLICT,
+                ],
+                true,
+            ),
+            (vec![StatusCode::SERVICE_UNAVAILABLE; 3], false),
+            (vec![StatusCode::FORBIDDEN], false),
+        ] {
+            let server = MockLedger::start(&warrant.org_id, &statuses, "succeeded").await;
+            let verifier = Arc::new(LedgerCliWarrantVerifier::new(server.client.clone()));
+            verifier.verify_and_consume(&warrant).await.unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let journal = RunJournal::new(dir.path().join("runner.jsonl"));
+            journal
+                .append(&JournalEntry {
+                    run_id: "run".into(),
+                    action_id: warrant.action_id.clone(),
+                    org_id: warrant.org_id.clone(),
+                    binary_id: "echo".into(),
+                    payload_sha256: warrant.payload_sha256.clone(),
+                    state: JournalState::Succeeded,
+                    exit_code: Some(0),
+                    started_at_unix: 1,
+                    finished_at_unix: Some(2),
+                })
+                .unwrap();
+            let queue = RunnerQueueConfig::new("flows-runner-test", &warrant.org_id).unwrap();
+            let runner = ArchdCliRunner::new(
+                RunnerConfig::new(queue, BinaryAllowlist::new()),
+                journal.clone(),
+                verifier,
+                Arc::new(NoopCredentialProvider),
+            );
+            let result = runner.recover_and_reconcile_interrupted_runs().await;
+            {
+                let attempts = server.completions.lock().unwrap();
+                assert_eq!(attempts.len(), statuses.len());
+                assert!(
+                    attempts
+                        .iter()
+                        .all(|body| body["outcome"] == "succeeded" && body["warrant"] == token)
+                );
+            }
+            if sealed {
+                assert_eq!(result.unwrap().len(), 1);
+            } else {
+                assert!(matches!(result, Err(CliError::Completion)));
+                let pending = runner.recover_interrupted_runs().await.unwrap();
+                assert_eq!(pending.len(), 1);
+                assert_eq!(pending[0].state, JournalState::Succeeded);
+                runner
+                    .recover_and_reconcile_interrupted_runs()
+                    .await
+                    .unwrap();
+            }
+            assert!(runner.recover_interrupted_runs().await.unwrap().is_empty());
+            assert_eq!(
+                journal.read_entries().unwrap().last().unwrap().state,
+                JournalState::Sealed
+            );
+        }
+    }
 
     #[tokio::test]
     async fn only_one_verifier_wins_and_the_ledger_digest_is_used_for_sealing() {

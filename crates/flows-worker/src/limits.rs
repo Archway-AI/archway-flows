@@ -10,6 +10,7 @@ pub const DEFAULT_MAX_GLOBAL: usize = 64;
 pub const DEFAULT_MAX_ORGS: usize = 4096;
 pub const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_MAX_BUCKETS: usize = 4096;
+pub const DEFAULT_MAX_BUCKETS_PER_ORG: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum TenantLimitError {
@@ -147,8 +148,37 @@ impl ConnectorRateLimiter {
             buckets: Default::default(),
             capacity,
             refill_per_sec,
-            max_buckets,
+            max_buckets: max_buckets.min(DEFAULT_MAX_BUCKETS),
         }
+    }
+
+    fn retry_after(&self, missing_tokens: f64) -> Duration {
+        let seconds = (missing_tokens / self.refill_per_sec).max(0.001);
+        Duration::try_from_secs_f64(seconds).unwrap_or(DEFAULT_ACQUIRE_TIMEOUT)
+    }
+
+    fn make_room(&self, buckets: &mut Buckets, org_id: &str, now: Instant) -> Result<(), Duration> {
+        let org_full = buckets.len() >= DEFAULT_MAX_BUCKETS_PER_ORG
+            && buckets.keys().filter(|(org, _)| org == org_id).count()
+                >= DEFAULT_MAX_BUCKETS_PER_ORG;
+        if !org_full && buckets.len() < self.max_buckets {
+            return Ok(());
+        }
+
+        // At the org cap only a full bucket belonging to that org can free a slot.
+        let mut most_tokens = 0.0_f64;
+        buckets.retain(|(org, _), bucket| {
+            if org_full && org != org_id {
+                return true;
+            }
+            let tokens = bucket.available(now, self.refill_per_sec);
+            most_tokens = most_tokens.max(tokens);
+            tokens < self.capacity
+        });
+        if most_tokens < self.capacity {
+            return Err(self.retry_after(self.capacity - most_tokens));
+        }
+        Ok(())
     }
 
     pub fn check(&self, org_id: &str, connector_key: &str) -> Result<(), Duration> {
@@ -171,16 +201,8 @@ impl ConnectorRateLimiter {
         }
         let mut buckets = self.buckets.lock().map_err(|_| DEFAULT_ACQUIRE_TIMEOUT)?;
         let key = (org_id.to_owned(), connector_key.to_owned());
-        if buckets.len() >= self.max_buckets && !buckets.contains_key(&key) {
-            buckets.retain(|_, b| b.available(now, self.refill_per_sec) < self.capacity);
-            if buckets.len() >= self.max_buckets
-                && let Some(oldest) = buckets
-                    .iter()
-                    .min_by_key(|(_, b)| b.last_refill)
-                    .map(|(k, _)| k.clone())
-            {
-                buckets.remove(&oldest);
-            }
+        if !buckets.contains_key(&key) {
+            self.make_room(&mut buckets, org_id, now)?;
         }
         let bucket = buckets.entry(key).or_insert(Bucket {
             tokens: self.capacity,
@@ -194,8 +216,7 @@ impl ConnectorRateLimiter {
             bucket.tokens -= 1.0;
             Ok(())
         } else {
-            let seconds = ((1.0 - bucket.tokens) / self.refill_per_sec).max(0.001);
-            Err(Duration::try_from_secs_f64(seconds).unwrap_or(DEFAULT_ACQUIRE_TIMEOUT))
+            Err(self.retry_after(1.0 - bucket.tokens))
         }
     }
 }
@@ -286,18 +307,40 @@ mod tests {
     }
 
     #[test]
-    fn bucket_cap_prefers_full_entries_and_otherwise_evicts_oldest() {
+    fn global_cap_waits_for_full_refill_and_preserves_drained_buckets() {
         let rate = ConnectorRateLimiter::with_max_buckets(1.0, 1.0, 2);
         let t = Instant::now();
         let check = |org, ms| rate.check_at(org, "api", t + Duration::from_millis(ms));
         check("a", 0).unwrap();
         check("b", 500).unwrap();
+        assert_eq!(check("c", 750), Err(Duration::from_millis(250)));
+        assert_eq!(check("a", 750), Err(Duration::from_millis(250)));
         check("c", 1000).unwrap();
         assert_eq!(check("b", 1100), Err(Duration::from_millis(400)));
-        check("d", 1200).unwrap();
-        assert!(check("b", 1200).is_err());
-        assert_eq!(check("c", 1200), Ok(()));
-        assert_eq!(rate.buckets.lock().unwrap().len(), 2);
+        assert_eq!(check("d", 1200), Err(Duration::from_millis(300)));
+        check("d", 1500).unwrap();
+        assert_eq!(check("c", 1500), Err(Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn org_cap_cannot_be_bypassed_by_cycling_keys_or_evicting_another_org() {
+        let rate = ConnectorRateLimiter::with_max_buckets(2.0, 1.0, 257);
+        let t = Instant::now();
+        let check = |org, key: &str, ms| rate.check_at(org, key, t + Duration::from_millis(ms));
+        for id in 0..256 {
+            check("noisy", &id.to_string(), 0).unwrap();
+        }
+        check("noisy", "0", 0).unwrap();
+        assert_eq!(check("noisy", "new", 0), Err(Duration::from_secs(1)));
+        check("quiet", "api", 0).unwrap();
+        assert_eq!(check("noisy", "0", 0), Err(Duration::from_secs(1)));
+        for id in 1..256 {
+            check("noisy", &id.to_string(), 0).unwrap();
+        }
+        // The quiet org's bucket is full, but all noisy buckets are only half full.
+        assert_eq!(check("noisy", "new", 1000), Err(Duration::from_secs(1)));
+        check("quiet", "new", 1000).unwrap();
+        check("noisy", "new", 2000).unwrap();
     }
 
     #[test]

@@ -93,6 +93,7 @@ async fn run(
         verifier.clone(),
         config.credentials,
     );
+    runner.recover_and_reconcile_interrupted_runs().await?;
     let options = register_cli_runner_worker(&queue, CliRunnerActivities::new(runner, verifier));
     let address = if config.temporal_address.contains("://") {
         config.temporal_address
