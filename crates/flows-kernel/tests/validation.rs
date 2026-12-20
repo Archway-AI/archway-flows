@@ -1,0 +1,476 @@
+use flows_kernel::{validate::Severity, validate_flow_value, validate_flow_with_schemas};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+fn edge(from: &str, port: &str, to: &str) -> Value {
+    json!({"from":from,"port":port,"to":to})
+}
+
+fn flow(nodes: Value) -> Value {
+    let mut last = "start";
+    let mut edges = Vec::new();
+    for node in nodes.as_array().unwrap() {
+        let id = node["id"].as_str().unwrap();
+        edges.push(edge(last, "out", id));
+        last = id;
+    }
+    json!({"schema":"archway.flows.definition.v1","title":"Review","slug":"review",
+        "tenant":{"connectProfileSlug":"shop_a"},"trigger":{"type":"manual","id":"start"},
+        "nodes":nodes,"edges":edges})
+}
+
+fn simple() -> Value {
+    flow(json!([{"id":"a","type":"noop"}]))
+}
+fn clean(v: &Value) {
+    let r = validate_flow_value(v);
+    assert!(
+        r.valid && r.errors.is_empty() && r.warnings.is_empty(),
+        "{r:?}"
+    );
+}
+fn invalid(v: &Value) {
+    let r = validate_flow_value(v);
+    assert!(
+        !r.valid
+            && !r.errors.is_empty()
+            && r.errors
+                .iter()
+                .all(|e| e.severity == Severity::Error && !e.path.is_empty()),
+        "{r:?}"
+    );
+}
+fn rejects(v: &Value, code: &str) {
+    let r = validate_flow_value(v);
+    assert!(
+        !r.valid && r.errors.iter().any(|issue| issue.code == code),
+        "expected {code}, got {r:?}"
+    );
+}
+fn read() -> Value {
+    json!({"id":"lookup","type":"connect_tool","tool":"read","schemaHash":format!("sha256:{}","a".repeat(64)),"sideEffects":"none"})
+}
+fn condition() -> Value {
+    json!({"op":"exists","value":true,"path":"trigger.x"})
+}
+
+#[test]
+fn envelope_ids_and_endpoints() {
+    clean(&simple());
+    for (path, bad) in [
+        ("/schema", json!("v1")),
+        ("/slug", json!("a")),
+        ("/slug", json!("a_b")),
+        ("/slug", json!("a".repeat(64))),
+        ("/title", json!("")),
+        ("/title", json!("a".repeat(161))),
+        ("/tenant/connectProfileSlug", json!("12")),
+        ("/trigger/id", json!("Bad")),
+        ("/nodes/0/id", json!("start")),
+        ("/nodes/0/type", json!("unknown")),
+        ("/trigger/type", json!("event")),
+        ("/edges/0/to", json!("start")),
+        ("/edges/0/from", json!("missing")),
+        ("/edges/0/port", json!("error")),
+        ("/nodes", json!([])),
+        ("/nodes", json!(vec![json!({"id":"a","type":"noop"}); 201])),
+        ("/edges", json!(vec![edge("start", "out", "a"); 401])),
+    ] {
+        let mut v = simple();
+        *v.pointer_mut(path).unwrap() = bad;
+        invalid(&v);
+    }
+    for (key, value) in [
+        ("errorFlowSlug", json!("_other")),
+        ("pinData", json!(null)),
+        ("unknown", json!(true)),
+        ("description", json!("x".repeat(1001))),
+    ] {
+        let mut v = simple();
+        v[key] = value;
+        invalid(&v);
+    }
+    let mut v = simple();
+    v["trigger"]["eventName"] = json!("order_created");
+    v["errorFlowSlug"] = json!("other-flow");
+    v["tenant"]["consentPolicy"] = json!({"cancelOnWithdrawal":false});
+    clean(&v);
+    v["nodes"][0]["id"] = json!("bad-id");
+    rejects(&v, "INVALID_ID");
+    rejects(
+        &flow(json!([{"id":"a","type":"noop"},{"id":"a","type":"noop"}])),
+        "DUPLICATE_ID",
+    );
+}
+
+#[test]
+fn ports_by_kind() {
+    for (node, ports) in [
+        (
+            json!({"id":"a","type":"branch","condition":condition()}),
+            vec!["true", "false"],
+        ),
+        (
+            json!({"id":"a","type":"switch","cases":[{"port":"red","condition":condition()}]}),
+            vec!["red", "default"],
+        ),
+        (
+            json!({"id":"a","type":"approval"}),
+            vec!["approved", "expired", "rejected", "error"],
+        ),
+        (
+            json!({"id":"a","type":"for_each"}),
+            vec!["item", "done", "after_loop", "out", "error"],
+        ),
+        (
+            json!({"id":"a","type":"hold_until"}),
+            vec!["matched", "timeout", "error"],
+        ),
+        (json!({"id":"a","type":"stop_and_error"}), vec![]),
+        (
+            json!({"id":"a","type":"respond_to_webhook"}),
+            vec!["out", "error"],
+        ),
+        (json!({"id":"a","type":"code"}), vec!["out", "error"]),
+    ] {
+        let mut v = flow(json!([node,{"id":"b","type":"noop"}]));
+        for p in ports {
+            v["edges"][1]["port"] = json!(p);
+            clean(&v);
+        }
+        v["edges"][1]["port"] = json!("bogus");
+        rejects(&v, "INVALID_PORT");
+    }
+}
+
+#[test]
+fn dag_and_strict_upstream_refs() {
+    let mut v = flow(
+        json!([{"id":"a","type":"transform"},{"id":"b","type":"noop"},
+        {"id":"c","type":"subflow","input":[{"nested":{"$expr":"steps.a.output"}}]}]),
+    );
+    clean(&v);
+    v["edges"][2] = edge("a", "out", "c");
+    clean(&v);
+    for source in [
+        "steps.b.output",
+        "steps.c.output",
+        "steps.unknown",
+        "loop.index",
+        "now()",
+    ] {
+        v["nodes"][2]["input"][0]["nested"]["$expr"] = json!(source);
+        invalid(&v);
+    }
+    v["nodes"][2]["input"] = Value::Null;
+    v["nodes"][0]["output"] = json!({"$expr":"steps.c.output"});
+    rejects(&v, "NOT_UPSTREAM");
+    v["edges"][1] = edge("b", "out", "b");
+    rejects(&v, "CYCLE");
+    v["edges"][1] = edge("a", "out", "c");
+    rejects(&v, "UNREACHABLE");
+    for source in ["steps.a.output", "loop.item"] {
+        let mut v = simple();
+        v["trigger"]["nested"] = json!([{"$expr":source}]);
+        invalid(&v);
+    }
+}
+
+#[test]
+fn item_bindings_do_not_leak_after_a_join() {
+    let mut v = flow(json!([{"id":"items","type":"for_each"},
+        {"id":"each","type":"transform","output":{"$expr":"loop.item.id"}},
+        {"id":"complete","type":"noop"}]));
+    v["edges"][1]["port"] = json!("item");
+    v["edges"]
+        .as_array_mut()
+        .unwrap()
+        .push(edge("items", "done", "complete"));
+    clean(&v);
+    v["nodes"][2]["result"] = json!({"$expr":"loop.index"});
+    rejects(&v, "LOOP_SCOPE");
+    let mut inline = flow(json!([{"id":"items","type":"for_each","body":[
+        {"id":"inner","type":"transform","output":{"$expr":"loop.item"}},
+        {"id":"next","type":"transform","output":{"$expr":"steps.inner.output"}}]}]));
+    clean(&inline);
+    inline["nodes"][0]["body"][0]["output"] = json!({"$expr":"steps.next.output"});
+    rejects(&inline, "NOT_UPSTREAM");
+    inline["nodes"][0]["body"][0]["output"] = json!({"$expr":"loop.index"});
+    inline["nodes"][0]["body"][1]["sideEffects"] = json!("non_idempotent");
+    rejects(&inline, "MISSING_IDEMPOTENCY_KEY");
+}
+
+#[test]
+fn all_filter_locations_bounded_before_ir_decode() {
+    let mut f = condition();
+    for _ in 0..10 {
+        f = json!({"op":"any","path":"items","where":f});
+    }
+    let mut v = simple();
+    v["trigger"]["filter"] = f.clone();
+    rejects(&v, "INVALID_FILTER");
+    for node in [
+        json!({"id":"a","type":"branch","condition":f}),
+        json!({"id":"a","type":"switch","cases":[{"port":"ok","condition":f}]}),
+        json!({"id":"a","type":"hold_until","filter":f}),
+    ] {
+        rejects(&flow(json!([node])), "INVALID_FILTER");
+    }
+}
+
+#[test]
+fn writes_and_schema_pins() {
+    for kind in ["http_request", "subflow", "code", "noop"] {
+        let mut v = flow(json!([{"id":"write","type":kind,"sideEffects":"non_idempotent"}]));
+        rejects(&v, "MISSING_IDEMPOTENCY_KEY");
+        for bad in [json!("  "), json!({"$expr":""}), json!({"x":true})] {
+            v["nodes"][0]["idempotencyKey"] = bad;
+            invalid(&v);
+        }
+        for key in [json!({"$expr":"trigger.event_id"}), json!("order")] {
+            v["nodes"][0]["idempotencyKey"] = key;
+            clean(&v);
+        }
+    }
+    let mut v = flow(json!([read()]));
+    let schemas = BTreeMap::from([(
+        "read".into(),
+        json!({"inputSchema":{
+        "required":["id"],"properties":{"id":{}},"additionalProperties":false}}),
+    )]);
+    assert!(!validate_flow_with_schemas(&v, &schemas).valid);
+    v["nodes"][0]["args"] = json!({"id":{"$expr":"trigger.id"}});
+    assert!(validate_flow_with_schemas(&v, &schemas).valid);
+    v["nodes"][0]["args"]["extra"] = json!(true);
+    assert!(!validate_flow_with_schemas(&v, &schemas).valid);
+    clean(&v);
+    for hash in [
+        "sha256:abc".into(),
+        "a".repeat(64),
+        format!("sha256:{}", "A".repeat(64)),
+    ] {
+        v["nodes"][0]["schemaHash"] = json!(hash);
+        rejects(&v, "INVALID_SCHEMA_HASH");
+    }
+    v["nodes"][0]["tool"] = json!(" ");
+    rejects(&v, "INVALID_TOOL");
+}
+
+#[test]
+fn explicit_parallel_convergence_and_merge_modes() {
+    let mut v = flow(
+        json!([{"id":"fork","type":"parallel","branches":["one","two"]},
+        {"id":"a","type":"noop"},{"id":"b","type":"noop"},
+        {"id":"join","type":"merge","mode":"first_completed"}]),
+    );
+    v["edges"] = json!([
+        edge("start", "out", "fork"),
+        edge("fork", "one", "a"),
+        edge("fork", "two", "b"),
+        edge("a", "out", "join"),
+        edge("b", "out", "join")
+    ]);
+    clean(&v);
+    v["nodes"][3]["mode"] = json!("n_of");
+    rejects(&v, "INVALID_MERGE");
+    v["nodes"][3]["n"] = json!(1);
+    clean(&v);
+    v["nodes"][3]["mode"] = json!("join_by_key");
+    rejects(&v, "INVALID_MERGE");
+    v["nodes"][3]["joinKey"] = json!("id");
+    clean(&v);
+    v["nodes"][3]["mode"] = json!("unknown");
+    invalid(&v);
+    v["nodes"][3]["mode"] = json!("wait_all_reachable");
+    v["edges"][2]["port"] = json!("branch_b");
+    rejects(&v, "INVALID_PORT");
+    v["edges"][2]["port"] = json!("two");
+    v["edges"][4] = edge("start", "out", "join");
+    rejects(&v, "MISSING_MERGE");
+    v["edges"].as_array_mut().unwrap().pop();
+    rejects(&v, "INVALID_MERGE");
+}
+
+#[test]
+fn agent_and_cli_limits() {
+    let v = flow(
+        json!([{"id":"agent","type":"agent","allowedTools":["read"],"maxSteps":2,"timeoutSec":1,
+        "outputSchema":{"type":"object"}},{"id":"cli","type":"cli","risk":"high","runnerQueue":"flows-runner-shop"}]),
+    );
+    clean(&v);
+    for (path, bad) in [
+        ("/nodes/0/allowedTools", json!([""])),
+        ("/nodes/0/maxSteps", json!(0)),
+        ("/nodes/0/timeoutSec", json!(0)),
+        ("/nodes/0/outputSchema", json!({})),
+        ("/nodes/1/runnerQueue", json!("flows-runner-")),
+        ("/nodes/1/runnerQueue", json!("default")),
+        ("/nodes/1/risk", json!("low")),
+    ] {
+        let mut broken = v.clone();
+        *broken.pointer_mut(path).unwrap() = bad;
+        invalid(&broken);
+    }
+}
+
+#[test]
+fn secret_patterns_and_references() {
+    let mut samples: Vec<_> = [
+        "sk_live_",
+        "sk_test_",
+        "pk_live_",
+        "pk_test_",
+        "rk_live_",
+        "rk_test_",
+        "sk-",
+        "shpat_",
+        "shpca_",
+        "shpss_",
+        "whsec_",
+        "aw_live_",
+        "aw_test_",
+        "al_live_",
+        "al_test_",
+        "arch_sk_",
+        "klaviyo_",
+        "xoxb-",
+        "xoxa-",
+        "xoxp-",
+        "xoxr-",
+        "xoxs-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+    ]
+    .iter()
+    .map(|prefix| format!("{prefix}{}", "z".repeat(12)))
+    .collect();
+    samples.extend([
+        format!("AKIA{}", "A1".repeat(8)),
+        format!("ASIA{}", "B2".repeat(8)),
+        format!("mcp_{}", "0".repeat(32)),
+        format!("ctk_{}", "F".repeat(64)),
+        "war_v1.example.signature".into(),
+        "eyJheader.data.sig".into(),
+        "-----BEGIN RSA PRIVATE KEY-----".into(),
+        "-----BEGIN PRIVATE KEY-----".into(),
+        "Authorization: Bearer fake".into(),
+        "authorization: basic fake".into(),
+    ]);
+    for s in samples {
+        let mut v = simple();
+        v["ui"] = json!({"x":[format!("prefix {s} suffix")]});
+        rejects(&v, "RAW_SECRET");
+        v["ui"] = json!({(s):"value"});
+        rejects(&v, "RAW_SECRET");
+    }
+    let mut v = simple();
+    v["pinData"] = json!({"headers":{"Authorization":"Bearer example"}});
+    rejects(&v, "RAW_SECRET");
+    for scheme in ["env", "custody", "connect", "vault", "secret"] {
+        v["pinData"] = json!({"key":{"$secretRef":format!("{scheme}:shop/token")}});
+        clean(&v);
+    }
+    for bad in ["plain:text", "env:", "connect:spaces in path", "no_scheme"] {
+        v["pinData"] = json!({"key":{"$secretRef":bad}});
+        rejects(&v, "INVALID_SECRET_REF");
+    }
+}
+
+#[test]
+fn wait_warnings_follow_every_unrefreshed_path() {
+    for (pause, port) in [("wait", "out"), ("hold_until", "matched")] {
+        for check in [
+            json!({"id":"check","type":"branch","condition":condition()}),
+            json!({"id":"check","type":"switch","expression":{"$expr":"trigger.x"},"cases":[]}),
+        ] {
+            for lookup in [
+                read(),
+                json!({"type":"http_request","id":"lookup"}),
+                json!({"type":"subflow","id":"lookup"}),
+            ] {
+                let mut v = flow(json!([{"id":"pause","type":pause},lookup,check]));
+                v["edges"][1]["port"] = json!(port);
+                clean(&v);
+                v["edges"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(edge("pause", port, "check"));
+                let report = validate_flow_value(&v);
+                assert!(report.valid && report.errors.is_empty());
+                assert_eq!(report.warnings.len(), 1);
+                assert_eq!(report.warnings[0].code, "STALE_TRIGGER_AFTER_WAIT");
+                assert_eq!(report.warnings[0].severity, Severity::Warning);
+                assert_eq!(report.warnings[0].node_id.as_deref(), Some("check"));
+            }
+        }
+    }
+}
+
+#[test]
+fn positional_arrays_cannot_replace_objects_or_bypass_expression_checks() {
+    for (path, value) in [
+        (
+            "/tenant",
+            json!({"connectProfileSlug":"shop","consentPolicy":[true]}),
+        ),
+        ("/edges/0", json!(["start", "out", "a"])),
+        (
+            "/trigger",
+            json!({"id":"start","type":"manual","idempotencyKey":["steps.a"]}),
+        ),
+        (
+            "/nodes/0",
+            json!({"id":"a","type":"http_request","sideEffects":"non_idempotent","idempotencyKey":["steps.a"]}),
+        ),
+    ] {
+        let mut v = simple();
+        *v.pointer_mut(path).unwrap() = value;
+        invalid(&v);
+    }
+}
+
+#[test]
+fn a_reachable_cycle_is_not_disconnected() {
+    let mut v = simple();
+    v["edges"]
+        .as_array_mut()
+        .unwrap()
+        .push(edge("a", "out", "a"));
+    let r = validate_flow_value(&v);
+    assert_eq!(r.errors.len(), 1);
+    assert_eq!(r.errors[0].code, "CYCLE");
+}
+
+#[test]
+fn unrelated_merge_input_does_not_join_parallel_paths() {
+    let mut v = flow(json!([
+        {"id":"fork","type":"parallel"},
+        {"id":"a","type":"noop"},{"id":"b","type":"noop"},
+        {"id":"middle","type":"noop"},
+        {"id":"join","type":"merge","mode":"first_completed"}
+    ]));
+    v["edges"] = json!([
+        edge("start", "out", "fork"),
+        edge("fork", "branch_a", "a"),
+        edge("fork", "branch_b", "b"),
+        edge("a", "out", "middle"),
+        edge("b", "out", "middle"),
+        edge("middle", "out", "join"),
+        edge("start", "out", "join")
+    ]);
+    rejects(&v, "MISSING_MERGE");
+}
+
+#[test]
+fn stale_warning_ignores_non_condition_templates_and_local_quantifier_paths() {
+    let mut v = flow(json!([{"id":"pause","type":"wait"},
+        {"id":"choice","type":"branch","label":{"$expr":"trigger.x"},
+         "condition":{"op":"any","path":"vars.rows","where":{"op":"eq","path":"trigger.x","value":true}}}]));
+    clean(&v);
+    v["nodes"][1]["condition"] = json!({"$expr":"trigger.enabled"});
+    assert_eq!(validate_flow_value(&v).warnings.len(), 1);
+}

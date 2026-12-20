@@ -1,0 +1,12 @@
+//! Deterministic, I/O-free primitives shared by Flows workers and authoring clients.
+pub mod canonical;
+pub mod expr;
+pub mod filter;
+pub mod ir;
+pub mod validate;
+pub mod wasm;
+
+pub use ir::FlowDefinitionV1;
+pub use validate::{
+    ValidationReport, validate_flow, validate_flow_value, validate_flow_with_schemas,
+};

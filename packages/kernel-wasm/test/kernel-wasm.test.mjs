@@ -1,0 +1,385 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { test } from "node:test";
+import {
+  KernelError,
+  canonicalDigest,
+  canonicalJson,
+  evaluateExpr,
+  evaluateFilter,
+  initKernel,
+  loadKernel,
+  toolDigest,
+  validateFlow,
+} from "../src/index.ts";
+
+async function fixture(path) {
+  return JSON.parse(await readFile(new URL("../../../" + path, import.meta.url), "utf8"));
+}
+
+const { canonicalDigests } = await fixture("tests/conformance/action-ledger-vectors.json");
+const orderFlow = await fixture("examples/commerce-order-review.flow.json");
+const clean = { valid: true, errors: [], warnings: [] };
+const kernel = await initKernel();
+
+test("auto-load, synchronous calls, cached initialization and independent source types", async () => {
+  assert.equal(await initKernel(), kernel);
+  const wasm = [
+    "../dist/flows_kernel.wasm",
+    "../wasm/flows_kernel.wasm",
+    "../../../target/wasm32-unknown-unknown/release/flows_kernel.wasm",
+  ].map(path => new URL(path, import.meta.url)).find(existsSync);
+  const bytes = await readFile(wasm);
+  for (const source of [wasm, wasm.href, bytes, new Response(bytes)]) {
+    const loaded = await loadKernel(source);
+    assert.notEqual(loaded, kernel);
+    assert.equal(loaded.canonicalJson("😀"), '"😀"');
+  }
+  await assert.rejects(loadKernel(new Response(null, { status: 404 })), KernelError);
+});
+
+test("ABI keeps working across memory growth and kernel errors", () => {
+  const large = "café😀".repeat(80_000);
+  for (let i = 0; i < 3; i++) {
+    assert.equal(kernel.canonicalJson(large), JSON.stringify(large));
+    assert.throws(() => kernel.evaluateExpr("unknown.path", {}), error =>
+      error instanceof KernelError && !!error.code && !!error.message);
+  }
+  assert.equal(kernel.evaluateExpr("true", {}), true);
+});
+
+for (const vector of canonicalDigests) {
+  test("Action Ledger canonical bytes and SHA-256 for " + vector.name, async () => {
+    assert.equal(await canonicalJson(vector.input), vector.expectedCanonical);
+    assert.equal(await canonicalDigest(vector.domain, vector.input), vector.expectedSha256);
+  });
+}
+
+test("ECMAScript escaping, numeric notation and domain separation", async () => {
+  const values = ["\n\r\t\b\f\u001f\\/\"😀café", 1.0, 1e-6, 3.25e-7, Number.MAX_SAFE_INTEGER,
+    Number.MIN_VALUE, 333333333.3333333, -1.2345678901234567e-6];
+  assert.equal(await canonicalJson(values), JSON.stringify(values));
+  assert.equal(
+    await canonicalDigest("café", values),
+    createHash("sha256").update("café\0").update(JSON.stringify(values)).digest("hex"),
+  );
+});
+
+test("canonical depth and value limits are enforced in WASM", () => {
+  let nested = null;
+  for (let i = 0; i < 64; i++) nested = [nested];
+  assert.equal(kernel.canonicalJson(nested), JSON.stringify(nested));
+  assert.throws(() => kernel.canonicalJson([nested]), KernelError);
+  assert.throws(() => kernel.canonicalJson(Array(100_000).fill(0)), KernelError);
+});
+
+test("guard against lossy JSON encoding before calling WASM", async () => {
+  for (const bad of ["\ud800", "bad\udfff", "\udfff\ud800", NaN, Infinity, -Infinity,
+    -0, 2 ** 53, -(2 ** 53)]) {
+    await assert.rejects(canonicalJson({ nested: [bad] }), KernelError);
+    await assert.rejects(canonicalDigest("test", bad), KernelError);
+    await assert.rejects(toolDigest({ name: "test", inputSchema: { default: bad } }), KernelError);
+  }
+  await assert.rejects(canonicalJson({ ["\ud800"]: 1 }), KernelError);
+  await assert.rejects(canonicalDigest("\ud800", null), KernelError);
+  await assert.rejects(canonicalJson({ nested: undefined }), KernelError);
+  const cyclic = {};
+  cyclic.loop = cyclic;
+  await assert.rejects(canonicalJson(cyclic), KernelError);
+});
+
+test("connect-tool-digest/v1 pins only the selected fields, in UTF-16 order", async () => {
+  const tool = {
+    name: "orders_read",
+    description: "café",
+    inputSchema: { "\ue000": Number.MAX_SAFE_INTEGER, "😀": -Number.MAX_SAFE_INTEGER },
+    outputSchema: { type: "object" },
+    annotations: { readOnlyHint: true },
+  };
+  // Keys here are already ordered by code unit, independently of the kernel.
+  const canonical = JSON.stringify({
+    annotations: tool.annotations,
+    description: tool.description,
+    inputSchema: { "😀": -Number.MAX_SAFE_INTEGER, "\ue000": Number.MAX_SAFE_INTEGER },
+    name: tool.name,
+    outputSchema: tool.outputSchema,
+  });
+  const expected = "sha256:" + createHash("sha256").update(canonical).digest("hex");
+  assert.equal(await toolDigest(tool), expected);
+  assert.equal(await toolDigest({ ...tool, version: 1.5, ignored: "extra" }), expected);
+  for (const bad of [null, [], {}, { name: "" }, { name: 1 }, { name: "x", annotations: [1.5] }]) {
+    await assert.rejects(toolDigest(bad), KernelError);
+  }
+});
+
+function* expressions(value) {
+  if (!value || typeof value !== "object") return;
+  if ("$expr" in value) yield value.$expr;
+  for (const child of Object.values(value)) yield* expressions(child);
+}
+
+test("commerce order review validates and evaluates all expressions and filters", async () => {
+  assert.deepEqual(await validateFlow(orderFlow), clean);
+  const trigger = {
+    event_id: "ev1",
+    identity: { user_id: "user1" },
+    properties: {
+      total_cents: 50_000,
+      order_id: "123",
+      currency: "USD",
+      is_first_order: false,
+      line_items: [{ tags: [] }, { tags: ["pre-order", "vip"] }],
+    },
+  };
+  const ctx = {
+    trigger,
+    steps: {
+      fetch_order_context: { output: { summary: "ready" } },
+      approve_hold: { output: { decision: "rejected", warrant: { actionId: "act1" } } },
+    },
+  };
+  const expected = {
+    "trigger.event_id": "ev1",
+    "trigger.properties.order_id": "123",
+    "concat('order:', trigger.properties.order_id)": "order:123",
+    "trigger.identity.user_id": "user1",
+    "trigger.properties.total_cents": 50_000,
+    "trigger.properties.currency": "USD",
+    "steps.fetch_order_context.output": { summary: "ready" },
+    "steps.approve_hold.output.warrant": { actionId: "act1" },
+    "steps.approve_hold.output.warrant.actionId": "act1",
+    "concat('Approved manual hold for order ', trigger.properties.order_id)":
+      "Approved manual hold for order 123",
+    "concat('declined:', trigger.event_id)": "declined:ev1",
+    "concat('Order review not approved (', steps.approve_hold.output.decision, '): ', trigger.properties.order_id)":
+      "Order review not approved (rejected): 123",
+  };
+  const found = [...expressions(orderFlow)];
+  assert.deepEqual(new Set(found), new Set(Object.keys(expected)));
+  for (const expr of found) assert.deepEqual(await evaluateExpr(expr, ctx), expected[expr], expr);
+
+  const triggerFilter = orderFlow.trigger.filter;
+  const branch = orderFlow.nodes[0].condition;
+  assert.equal(await evaluateFilter(triggerFilter, trigger), true);
+  assert.equal(await evaluateFilter(branch, ctx), true);
+  trigger.properties.total_cents--;
+  trigger.properties.line_items[1].tags = ["not-pre-order"];
+  assert.equal(await evaluateFilter(triggerFilter, trigger), false);
+  assert.equal(await evaluateFilter(branch, ctx), false);
+  trigger.properties.risk_level = "high";
+  trigger.properties.is_first_order = true;
+  assert.equal(await evaluateFilter(triggerFilter, trigger), true);
+  assert.equal(await evaluateFilter(branch, ctx), true);
+});
+
+const positive = { op: "gt", path: "x", value: 0 };
+
+test("scalar filters, comparisons, booleans and string matching", () => {
+  const ctx = { x: 2, empty: null, text: "Blue Sky", tags: ["Blue", "Sky"] };
+  const cases = [
+    [{ op: "eq", path: "missing", value: null }, true],
+    [{ op: "neq", path: "empty", value: null }, false],
+    [{ op: "eq", path: "x", value: "2" }, false],
+    [{ op: "in", path: "x", values: [1, 2, 3] }, true],
+    [{ op: "not_in", path: "x", values: [2] }, false],
+    [positive, true],
+    [{ op: "gte", path: "x", value: 2 }, true],
+    [{ op: "lt", path: "x", value: 2 }, false],
+    [{ op: "lte", path: "x", value: 2 }, true],
+    [{ op: "exists", path: "x", value: true }, true],
+    [{ op: "exists", path: "empty", value: false }, true],
+    [{ op: "exists", path: "missing", value: true }, false],
+    [{ op: "starts_with", path: "text", value: "blue", caseInsensitive: true }, true],
+    [{ op: "ends_with", path: "text", value: "Sky" }, true],
+    [{ op: "contains", path: "text", value: "ue s", caseInsensitive: true }, true],
+    [{ op: "contains", path: "tags", value: "BLUE", caseInsensitive: true }, true],
+    [{ op: "contains", path: "tags", value: "Blue" }, true],
+    [{ op: "contains", path: "tags", value: "Blu" }, false],
+    [{ op: "not", child: positive }, false],
+    [{ op: "or", children: [positive, { op: "not", child: positive }] }, true],
+    [{ op: "and", children: [positive, { op: "not", child: positive }] }, false],
+  ];
+  for (const [filter, expected] of cases) {
+    assert.equal(kernel.evaluateFilter(filter, ctx), expected, JSON.stringify(filter));
+  }
+});
+
+test("array quantifiers fail closed on missing and non-array inputs, support nested scopes", () => {
+  const where = { op: "any", path: "rows", where: positive };
+  const match = { rows: [{ x: -1 }, { x: 2 }] };
+  const miss = { rows: [{ x: -1 }] };
+  for (const [op, empty, both, mixed] of [
+    ["any", false, true, true],
+    ["all", true, true, false],
+    ["none", true, false, false],
+  ]) {
+    const filter = { op, path: "items", where };
+    for (const ctx of [{}, { items: null }, { items: {} }]) {
+      assert.equal(kernel.evaluateFilter(filter, ctx), false);
+    }
+    assert.equal(kernel.evaluateFilter(filter, { items: [] }), empty);
+    assert.equal(kernel.evaluateFilter(filter, { items: [match, match] }), both);
+    assert.equal(kernel.evaluateFilter(filter, { items: [match, miss] }), mixed);
+  }
+});
+
+let deep = positive;
+for (let i = 0; i < 11; i++) deep = { op: "any", path: "items", where: deep };
+
+test("invalid filter shape, blocked path segments, depth and node budgets", () => {
+  const children = Array(32).fill(positive);
+  for (const bad of [
+    deep,
+    { op: "or", children: [{ op: "and", children }, { op: "or", children }] },
+    { op: "and", children: [] },
+    { op: "in", path: "x", values: [] },
+    { op: "contains", path: "x", value: "a".repeat(257) },
+    ...["__proto__.x", "a.constructor", "prototype", "a..b", "2bad", "x.".repeat(8) + "x"]
+      .map(path => ({ ...positive, path })),
+  ]) {
+    assert.throws(() => kernel.evaluateFilter(bad, {}), KernelError);
+  }
+});
+
+test("bounded expression built-ins, missing values and scope restrictions", () => {
+  const ctx = { trigger: { a: null }, loop: { item: "A", index: 3 }, vars: { tags: [1, 2] } };
+  for (const [expr, expected] of [
+    ["concat(loop.item, '-', loop.index, null, false)", "A-3false"],
+    ["coalesce(trigger.a, vars.missing, 'ok')", "ok"],
+    ["len(vars.tags)", 2],
+    ["len('😀')", 1],
+    ["lower('HeLLo')", "hello"],
+    ['upper("hello")', "HELLO"],
+    ["str(true)", "true"],
+    ["int('-42')", -42],
+    ["int(true)", 1],
+    ["steps.fetch.output.missing", null],
+    ["trigger.a.missing", null],
+  ]) assert.deepEqual(kernel.evaluateExpr(expr, ctx), expected, expr);
+  for (const bad of ["unknown.path", "steps", "loop.other", "vars.__proto__", "trigger.constructor",
+    "len(null)", "int(2.5)", "concat()", "now()", "str(".repeat(33) + "1" + ")".repeat(33)]) {
+    assert.throws(() => kernel.evaluateExpr(bad, ctx), KernelError, bad);
+  }
+});
+
+function edge(from, to, port = "out") {
+  return { from, port, to };
+}
+
+function flow(...nodes) {
+  return {
+    schema: "archway.flows.definition.v1",
+    slug: "review",
+    title: "Review",
+    tenant: { connectProfileSlug: "primary" },
+    trigger: { id: "start", type: "manual" },
+    nodes,
+    edges: nodes.map(({ id }, i) => edge(nodes[i - 1]?.id ?? "start", id)),
+  };
+}
+
+function invalid(definition) {
+  const report = kernel.validateFlow(definition);
+  assert.equal(report.valid, false);
+  assert.ok(report.errors.length > 0);
+  for (const issue of report.errors) {
+    assert.equal(issue.severity, "error");
+    assert.ok(issue.code && issue.message && typeof issue.path === "string");
+  }
+}
+
+test("validator rejects bad envelopes, duplicate IDs, bad endpoints, ports, cycles and unreachable nodes", () => {
+  const a = { id: "a", type: "noop" };
+  const b = { id: "b", type: "noop" };
+  assert.deepEqual(kernel.validateFlow(flow(a, b)), clean);
+  invalid({ ...flow(a), slug: "Bad!" });
+  invalid(flow(a, a));
+  invalid(flow({ ...a, id: "start" }));
+  invalid({ ...flow(a), edges: [edge("start", "a", "invalid")] });
+  invalid({ ...flow(a), edges: [edge("start", "a"), edge("a", "missing")] });
+  invalid({ ...flow(a, b), edges: [edge("start", "a"), edge("a", "b"), edge("b", "a")] });
+  invalid({ ...flow(a, b), edges: [edge("start", "a")] });
+});
+
+test("validator checks expression ancestry, loop scope, filter bounds, idempotency and schema pins", () => {
+  for (const change of [
+    def => { def.trigger.idempotencyKey.$expr = "steps.fetch_order_context.output"; },
+    def => { def.nodes[1].args.orderId.$expr = "steps.approve_hold.output"; },
+    def => { def.nodes[1].args.orderId.$expr = "loop.item"; },
+    def => { def.trigger.filter = deep; },
+    def => { def.nodes[0].condition = deep; },
+    def => { delete def.nodes[3].idempotencyKey; },
+    def => { def.nodes[3].idempotencyKey = ""; },
+    def => { def.nodes[3].idempotencyKey = ["steps.missing"]; },
+    def => { def.nodes[1].schemaHash = "sha256:" + "A".repeat(64); },
+    def => { delete def.nodes[1].schemaHash; },
+  ]) {
+    const def = structuredClone(orderFlow);
+    change(def);
+    invalid(def);
+  }
+});
+
+test("validator requires converging parallel branches and a configured merge", () => {
+  const fork = { id: "fork", type: "parallel" };
+  const a = { id: "a", type: "noop" };
+  const b = { id: "b", type: "noop" };
+  const join = { id: "join", type: "merge", mode: "wait_all_reachable" };
+  const def = flow(fork, a, b, join);
+  def.edges = [
+    edge("start", "fork"),
+    edge("fork", "a", "branch_a"),
+    edge("fork", "b", "branch_b"),
+    edge("a", "join"),
+    edge("b", "join"),
+  ];
+  assert.deepEqual(kernel.validateFlow(def), clean);
+  invalid({ ...def, nodes: [fork, a, b], edges: def.edges.slice(0, 3) });
+  invalid({ ...def, edges: def.edges.slice(0, 4) });
+  for (const mode of ["n_of", "join_by_key", "invalid"]) {
+    invalid({ ...def, nodes: [fork, a, b, { ...join, mode }] });
+  }
+});
+
+test("validator bounds agents and restricts CLI queue and risk", () => {
+  const agent = {
+    id: "summarize", type: "agent", maxSteps: 2, allowedTools: ["read"],
+    timeoutMs: 100, outputSchema: { type: "object" },
+  };
+  const cli = { id: "run", type: "cli", risk: "high", runnerQueue: "flows-runner-acme" };
+  assert.deepEqual(kernel.validateFlow(flow(agent, cli)), clean);
+  for (const patch of [{ maxSteps: 0 }, { allowedTools: [""] }, { timeoutMs: 0 }, { outputSchema: {} }]) {
+    invalid(flow({ ...agent, ...patch }));
+  }
+  invalid(flow({ ...cli, risk: "low" }));
+  invalid(flow({ ...cli, runnerQueue: "flows-worker" }));
+});
+
+test("validator rejects secrets in keys and values, accepts portable references", () => {
+  const def = flow({ id: "a", type: "noop" });
+  const text = "sk_test_" + "z".repeat(24);
+  invalid({ ...def, ui: { [text]: "x" } });
+  invalid({ ...def, pinData: { args: [{ text }] } });
+  assert.deepEqual(kernel.validateFlow({
+    ...def, pinData: { credential: { $secretRef: "connect:primary/orders" } },
+  }), clean);
+});
+
+test("wait before a trigger condition warns only on paths without a refresh", () => {
+  const wait = { id: "pause", type: "wait", durationMs: 10 };
+  const branch = orderFlow.nodes[0];
+  const refresh = orderFlow.nodes[1];
+  const stale = kernel.validateFlow(flow(wait, branch));
+  assert.equal(stale.valid, true);
+  assert.deepEqual(stale.errors, []);
+  assert.equal(stale.warnings.length, 1);
+  assert.equal(stale.warnings[0].severity, "warning");
+  assert.equal(stale.warnings[0].code, "STALE_TRIGGER_AFTER_WAIT");
+  assert.equal(stale.warnings[0].nodeId, branch.id);
+  const fresh = flow(wait, refresh, branch);
+  assert.deepEqual(kernel.validateFlow(fresh), clean);
+  fresh.edges.push(edge(wait.id, branch.id));
+  assert.equal(kernel.validateFlow(fresh).warnings[0]?.code, "STALE_TRIGGER_AFTER_WAIT");
+});
