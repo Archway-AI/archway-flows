@@ -298,6 +298,20 @@ pub fn evaluate_filter(node: &FilterNode, context: &Value) -> Result<bool, Filte
     Ok(matches_filter(node, context))
 }
 
+/// A checked predicate for evaluating a stream of events against one filter.
+pub struct ValidatedFilter(FilterNode);
+
+impl ValidatedFilter {
+    pub fn new(node: &FilterNode) -> Result<Self, FilterError> {
+        validate_filter(node)?;
+        Ok(Self(node.clone()))
+    }
+
+    pub fn matches(&self, context: &Value) -> bool {
+        matches_filter(&self.0, context)
+    }
+}
+
 fn matches_filter(node: &FilterNode, context: &Value) -> bool {
     use FilterNode::*;
     match node {

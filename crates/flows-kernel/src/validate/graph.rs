@@ -7,6 +7,7 @@ pub(super) struct Checker<'a> {
     ids: BTreeSet<String>,
     schemas: &'a BTreeMap<String, Value>,
     options: ValidateOptions,
+    depth: usize,
     report: &'a mut ValidationReport,
 }
 
@@ -44,14 +45,35 @@ impl<'a> Checker<'a> {
         trigger: &str,
         schemas: &'a BTreeMap<String, Value>,
         options: ValidateOptions,
+        depth: usize,
         report: &'a mut ValidationReport,
     ) -> Self {
         Self {
             ids: BTreeSet::from([trigger.to_owned()]),
             schemas,
             options,
+            depth,
             report,
         }
+    }
+
+    fn subflow(&mut self, raw: &Value, path: &str, id: &str) {
+        if self.depth >= MAX_SUBFLOW_DEPTH {
+            self.report.error(
+                "SUBFLOW_DEPTH",
+                path,
+                Some(id),
+                "Embedded subflow nesting limit exceeded.",
+            );
+            return;
+        }
+        let mut child = validate_definition(raw, self.schemas, self.options, self.depth + 1);
+        for issue in child.errors.iter_mut().chain(&mut child.warnings) {
+            issue.path = format!("{path}.{}", issue.path);
+        }
+        self.report.valid &= child.valid;
+        self.report.errors.extend(child.errors);
+        self.report.warnings.extend(child.warnings);
     }
 
     pub(super) fn check(&mut self, def: &FlowDefinitionV1, raw: &Value) {
@@ -87,11 +109,17 @@ impl<'a> Checker<'a> {
             }
             index.insert(node.id.as_str(), i);
             node_config(node, &path, self.schemas, self.options, self.report);
+            if let NodeKind::Subflow(extra) = &node.kind
+                && let Some(definition) = extra.get("definition")
+            {
+                self.subflow(definition, &format!("{path}.definition"), &node.id);
+            }
         }
 
         let graph = Graph::build(&scope, &index, self.report);
         let reachable = graph.reachable(entry);
         for (i, node) in nodes.iter().enumerate() {
+            graph.check_error_policy(&scope, i, self.report);
             if !reachable[i] {
                 self.report.error(
                     "UNREACHABLE",
@@ -116,13 +144,16 @@ impl<'a> Checker<'a> {
                 continue;
             }
             let incoming = graph.incoming[i].iter().filter(|edge| reachable[edge.src]);
-            stale[i] = incoming.clone().any(|edge| stale[edge.src]);
+            stale[i] = incoming.clone().any(|edge| {
+                stale[edge.src]
+                    && (edge.src == entry || !clears_staleness(&nodes[edge.src], edge.port))
+            });
             upstream[i] = incoming
                 .clone()
                 .map(|edge| {
                     let mut path = upstream[edge.src].clone();
                     if edge.src != entry {
-                        path.add_source(&nodes[edge.src].id, edge.is_error);
+                        path.add_source(&nodes[edge.src].id, edge.port == "error");
                     }
                     path
                 })
@@ -133,7 +164,7 @@ impl<'a> Checker<'a> {
                 .map(|edge| {
                     let src = edge.src;
                     let mut bindings = loops[src].clone();
-                    if edge.item
+                    if edge.port == "item"
                         && src != entry
                         && matches!(nodes[src].kind, NodeKind::ForEach { .. })
                     {
@@ -156,7 +187,7 @@ impl<'a> Checker<'a> {
                 &node.id,
                 &upstream[i],
                 scope.in_loop || !loops[i].is_empty(),
-                matches!(node.kind, NodeKind::ForEach { .. }),
+                Some(&node.kind),
                 self.report,
             );
             if stale[i] && reads_mutable_trigger(&node.kind, raw) {
@@ -165,16 +196,6 @@ impl<'a> Checker<'a> {
             match &node.kind {
                 NodeKind::Wait(_) | NodeKind::HoldUntil { .. } | NodeKind::Approval { .. } => {
                     stale[i] = true
-                }
-                NodeKind::ConnectTool { .. } | NodeKind::HttpRequest { .. }
-                    if node.side_effects == Some(SideEffects::None)
-                        || (node.side_effects.is_none()
-                            && http_method(node).is_some_and(|method| {
-                                method.eq_ignore_ascii_case("GET")
-                                    || method.eq_ignore_ascii_case("HEAD")
-                            })) =>
-                {
-                    stale[i] = false;
                 }
                 NodeKind::ForEach {
                     body: Some(body), ..
@@ -227,7 +248,12 @@ impl<'a> Checker<'a> {
                             "Parallel branches need distinct non-empty names.",
                         );
                     }
-                    let targets = &graph.out[i];
+                    let targets: Vec<_> = graph.out[i]
+                        .iter()
+                        .filter_map(|&(target, port)| {
+                            (port != "error" || !routes_errors(node)).then_some(target)
+                        })
+                        .collect();
                     if targets.iter().collect::<BTreeSet<_>>().len() != targets.len() {
                         self.report.error(
                             "INVALID_BRANCH",
@@ -273,13 +299,18 @@ impl<'a> Checker<'a> {
                     );
                 }
                 NodeKind::Switch { cases, .. }
-                    if !distinct(cases.iter().map(|c| c.port.as_str()).chain(["default"])) =>
+                    if !distinct(
+                        cases
+                            .iter()
+                            .map(|c| c.port.as_str())
+                            .chain(["default", "error"]),
+                    ) =>
                 {
                     self.report.error(
                         "INVALID_CASE",
                         &path,
                         id,
-                        "Switch ports must be distinct and cannot be default.",
+                        "Switch ports must be distinct and cannot be default or error.",
                     );
                 }
                 _ => {}
@@ -293,8 +324,23 @@ fn distinct<'a>(mut names: impl Iterator<Item = &'a str>) -> bool {
     names.all(|name| !name.trim().is_empty() && name.chars().count() <= 64 && seen.insert(name))
 }
 
-fn port(kind: &NodeKind, p: &str, has_branch_ports: bool) -> bool {
-    match kind {
+fn routes_errors(node: &NodeSpec) -> bool {
+    node.on_error
+        .as_ref()
+        .is_some_and(|policy| policy.strategy == OnErrorStrategy::Route)
+}
+
+fn continues_errors(node: &NodeSpec) -> bool {
+    node.on_error
+        .as_ref()
+        .is_some_and(|policy| policy.strategy == OnErrorStrategy::Continue)
+}
+
+fn port(node: &NodeSpec, p: &str, has_branch_ports: bool) -> bool {
+    if p == "error" && routes_errors(node) {
+        return true;
+    }
+    match &node.kind {
         NodeKind::Branch { .. } => matches!(p, "true" | "false"),
         NodeKind::Switch { cases, .. } => p == "default" || cases.iter().any(|case| case.port == p),
         NodeKind::Approval { .. } => matches!(p, "approved" | "rejected" | "expired" | "error"),
@@ -308,8 +354,25 @@ fn port(kind: &NodeKind, p: &str, has_branch_ports: bool) -> bool {
             (p == "out" && !has_branch_ports)
                 || p.strip_prefix("branch_").is_some_and(|s| !s.is_empty())
         }
-        NodeKind::StopAndError(_) => false,
+        NodeKind::StopAndError(_) => p == "out" && continues_errors(node),
         _ => matches!(p, "out" | "error"),
+    }
+}
+
+fn clears_staleness(node: &NodeSpec, port: &str) -> bool {
+    if port != "out" || continues_errors(node) {
+        return false;
+    }
+    match &node.kind {
+        NodeKind::Query { .. } | NodeKind::RefreshEntity { .. } => true,
+        NodeKind::ConnectTool { .. } | NodeKind::HttpRequest { .. } => {
+            node.side_effects == Some(SideEffects::None)
+                || (node.side_effects.is_none()
+                    && http_method(node).is_some_and(|method| {
+                        method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")
+                    }))
+        }
+        _ => false,
     }
 }
 
@@ -366,20 +429,19 @@ fn reads_template(value: &Value) -> bool {
 }
 
 #[derive(Clone)]
-struct Incoming {
+struct Incoming<'a> {
     src: usize,
-    item: bool,
-    is_error: bool,
+    port: &'a str,
 }
 
-struct Graph {
-    out: Vec<Vec<usize>>,
-    incoming: Vec<Vec<Incoming>>,
+struct Graph<'a> {
+    out: Vec<Vec<(usize, &'a str)>>,
+    incoming: Vec<Vec<Incoming<'a>>>,
 }
 
-impl Graph {
+impl<'a> Graph<'a> {
     fn build(
-        scope: &Scope<'_>,
+        scope: &Scope<'a>,
         index: &BTreeMap<&str, usize>,
         report: &mut ValidationReport,
     ) -> Self {
@@ -425,7 +487,7 @@ impl Graph {
                 let valid = if from == entry {
                     e.port == "out" || (scope.in_loop && e.port == "item")
                 } else {
-                    port(&nodes[from].kind, &e.port, branched.contains(&e.from))
+                    port(&nodes[from], &e.port, branched.contains(&e.from))
                 };
                 if !valid || !(1..=64).contains(&e.port.chars().count()) {
                     report.error(
@@ -451,6 +513,58 @@ impl Graph {
         graph
     }
 
+    fn check_error_policy(&self, scope: &Scope<'_>, i: usize, report: &mut ValidationReport) {
+        let node = &scope.nodes[i];
+        let Some(policy) = &node.on_error else { return };
+        let path = format!("{}[{i}].onError", scope.path);
+        let id = Some(node.id.as_str());
+        match policy.strategy {
+            OnErrorStrategy::Continue
+                if matches!(
+                    node.kind,
+                    NodeKind::Branch { .. }
+                        | NodeKind::Switch { .. }
+                        | NodeKind::Approval { .. }
+                        | NodeKind::Parallel { .. }
+                        | NodeKind::HoldUntil { .. }
+                ) =>
+            {
+                report.error(
+                    "INVALID_ON_ERROR",
+                    &path,
+                    id,
+                    "Cannot continue a routing node on error.",
+                );
+            }
+            OnErrorStrategy::Route => {
+                let mut targets = self.out[i]
+                    .iter()
+                    .filter_map(|&(to, port)| {
+                        (port == "error").then_some(scope.nodes[to].id.as_str())
+                    })
+                    .peekable();
+                if targets.peek().is_none() {
+                    report.error(
+                        "MISSING_ERROR_ROUTE",
+                        &path,
+                        id,
+                        "Routing requires an outgoing error edge.",
+                    );
+                } else if let Some(route) = policy.extra.get("routeTo")
+                    && targets.any(|to| route.as_str() != Some(to))
+                {
+                    report.error(
+                        "INVALID_ERROR_ROUTE",
+                        &path,
+                        id,
+                        "routeTo must match the error edge target.",
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
     // Topological order omits cycles and their descendants. Check
     // reachability independently to avoid mislabeling reachable cycles.
     fn reachable(&self, entry: usize) -> Vec<bool> {
@@ -459,7 +573,7 @@ impl Graph {
         while let Some(i) = pending.pop() {
             if !visited[i] {
                 visited[i] = true;
-                pending.extend(&self.out[i]);
+                pending.extend(self.out[i].iter().map(|&(target, _)| target));
             }
         }
         visited
@@ -471,13 +585,9 @@ impl Graph {
             incoming: vec![vec![]; size + 1],
         }
     }
-    fn add(&mut self, from: usize, to: usize, port: &str) {
-        self.out[from].push(to);
-        self.incoming[to].push(Incoming {
-            src: from,
-            item: port == "item",
-            is_error: port == "error",
-        });
+    fn add(&mut self, from: usize, to: usize, port: &'a str) {
+        self.out[from].push((to, port));
+        self.incoming[to].push(Incoming { src: from, port });
     }
     fn order(&self) -> Vec<usize> {
         let mut counts: Vec<_> = self.incoming.iter().map(Vec::len).collect();
@@ -485,7 +595,7 @@ impl Graph {
         let mut order = Vec::new();
         while let Some(i) = ready.pop_front() {
             order.push(i);
-            for &to in &self.out[i] {
+            for &(to, _) in &self.out[i] {
                 counts[to] -= 1;
                 if counts[to] == 0 {
                     ready.push_back(to);

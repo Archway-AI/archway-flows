@@ -1,6 +1,9 @@
 use flows_kernel::{
-    ValidateOptions, canonical::tool_digest, validate::Severity, validate_flow_value,
-    validate_flow_with_schemas, validate_flow_with_schemas_opts,
+    ValidateOptions,
+    canonical::tool_digest,
+    ir::{FlowDefinitionV1, OnErrorStrategy},
+    validate::Severity,
+    validate_flow_value, validate_flow_with_schemas, validate_flow_with_schemas_opts,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -325,6 +328,168 @@ fn strict_tools_and_descriptor_pins_apply_in_inline_bodies() {
     let other = json!({"name":"other"});
     v["nodes"][0]["body"][0]["schemaHash"] = json!(tool_digest(&other).unwrap());
     assert_eq!(check(&v, &other).errors[0].code, "SCHEMA_HASH_MISMATCH");
+}
+
+#[test]
+fn refresh_and_error_policies_roundtrip() {
+    for kind in ["query", "refresh_entity"] {
+        for (strategy, expected) in [
+            ("fail", OnErrorStrategy::Fail),
+            ("route", OnErrorStrategy::Route),
+            ("continue", OnErrorStrategy::Continue),
+        ] {
+            let mut v = flow(json!([{
+                "id":"a","type":kind,"entity":"order","args":null,"custom":true,
+                "tool":"read","schemaHash":format!("sha256:{}", "a".repeat(64)),
+                "onError":{"strategy":strategy,"annotation":"test"}
+            }, {"id":"next","type":"noop"}]));
+            if expected == OnErrorStrategy::Route {
+                v["edges"][1]["port"] = json!("error");
+            }
+            clean(&v);
+            let typed: FlowDefinitionV1 = serde_json::from_value(v.clone()).unwrap();
+            assert_eq!(typed.nodes[0].on_error.as_ref().unwrap().strategy, expected);
+            assert_eq!(serde_json::to_value(typed).unwrap(), v);
+        }
+        let mut v = flow(json!([{"id":"a","type":kind}]));
+        rejects(&v, "INVALID_TOOL");
+        rejects(&v, "INVALID_SCHEMA_HASH");
+        v["nodes"][0]["onError"] = json!({"strategy":"skip"});
+        rejects(&v, "INVALID_NODE");
+    }
+    let mut routed = flow(json!([
+        {"id":"a","type":"stop_and_error","onError":{"strategy":"route"}},
+        {"id":"b","type":"transform","output":{"$expr":"steps.a.error.message"}}
+    ]));
+    routed["edges"][1]["port"] = json!("error");
+    clean(&routed);
+    let mut continued = routed.clone();
+    continued["nodes"][0]["onError"]["strategy"] = json!("continue");
+    continued["edges"][1]["port"] = json!("out");
+    clean(&continued);
+    routed["nodes"][1]["output"] = json!({"$expr":"steps.a.output"});
+    rejects(&routed, "ERROR_PORT_OUTPUT");
+}
+
+#[test]
+fn refresh_tools_require_a_name_and_a_valid_schema_pin() {
+    for kind in ["query", "refresh_entity"] {
+        let mut node = read();
+        node["type"] = json!(kind);
+        clean(&flow(json!([node])));
+        for (field, code) in [
+            ("tool", "INVALID_TOOL"),
+            ("schemaHash", "INVALID_SCHEMA_HASH"),
+        ] {
+            let mut broken = node.clone();
+            broken.as_object_mut().unwrap().remove(field);
+            rejects(&flow(json!([broken])), code);
+            for blank in ["", "  "] {
+                broken[field] = json!(blank);
+                rejects(&flow(json!([broken])), code);
+            }
+        }
+    }
+}
+
+#[test]
+fn refresh_tools_are_read_only() {
+    for kind in ["query", "refresh_entity"] {
+        let mut node = read();
+        node["type"] = json!(kind);
+        node.as_object_mut().unwrap().remove("sideEffects");
+        clean(&flow(json!([node])));
+        node["sideEffects"] = json!("none");
+        clean(&flow(json!([node])));
+        for effects in ["idempotent", "non_idempotent", "unknown"] {
+            node["sideEffects"] = json!(effects);
+            rejects(&flow(json!([node])), "INVALID_SIDE_EFFECTS");
+            node["idempotencyKey"] = json!({"$expr":"trigger.id"});
+            rejects(&flow(json!([node])), "INVALID_SIDE_EFFECTS");
+            node.as_object_mut().unwrap().remove("idempotencyKey");
+        }
+    }
+}
+
+#[test]
+fn refresh_argument_names_are_mutually_exclusive_even_for_null() {
+    for kind in ["query", "refresh_entity"] {
+        for (a, b) in [("args", "params"), ("args", "query"), ("params", "query")] {
+            let mut node = read();
+            node["type"] = json!(kind);
+            node[a] = json!({"id":1});
+            clean(&flow(json!([node])));
+            node[b] = Value::Null;
+            rejects(&flow(json!([node])), "INVALID_ARGUMENTS");
+            node[b] = node[a].clone();
+            rejects(&flow(json!([node])), "INVALID_ARGUMENTS");
+        }
+    }
+}
+
+#[test]
+fn refresh_tools_check_descriptor_pins_and_effective_arguments() {
+    let descriptor = json!({"name":"read","inputSchema":{"type":"object","required":["id"]}});
+    let schemas = BTreeMap::from([("read".into(), descriptor.clone())]);
+    let check = |v: &Value| {
+        validate_flow_with_schemas_opts(v, &schemas, ValidateOptions { strict_tools: true })
+    };
+    for kind in ["query", "refresh_entity"] {
+        let mut v = flow(json!([{"id":"refresh","type":kind,"tool":"read"}]));
+        assert_eq!(check(&v).errors[0].code, "INVALID_SCHEMA_HASH");
+        v["nodes"][0]["schemaHash"] = json!("bad");
+        rejects(&v, "INVALID_SCHEMA_HASH");
+        v["nodes"][0]["schemaHash"] = json!(tool_digest(&descriptor).unwrap());
+        v["nodes"][0]["tool"] = json!(" ");
+        rejects(&v, "INVALID_TOOL");
+        v["nodes"][0]["tool"] = json!("unknown");
+        assert_eq!(check(&v).errors[0].code, "UNKNOWN_TOOL");
+        v["nodes"][0]["tool"] = json!("read");
+        assert_eq!(check(&v).errors[0].code, "INVALID_ARGUMENTS");
+        for field in ["query", "params", "args"] {
+            v["nodes"][0][field] = json!({"id":{"$expr":"trigger.id"}});
+            assert!(check(&v).valid);
+            v["nodes"][0][field] = json!(null);
+            assert_eq!(check(&v).errors[0].code, "INVALID_ARGUMENTS");
+            v["nodes"][0].as_object_mut().unwrap().remove(field);
+        }
+        v["nodes"][0]["schemaHash"] = json!(format!("sha256:{}", "0".repeat(64)));
+        assert_eq!(check(&v).errors[0].code, "SCHEMA_HASH_MISMATCH");
+    }
+}
+
+#[test]
+fn embedded_subflows_have_independent_provenance_and_bounded_recursion() {
+    let embed = |child: Value| {
+        flow(json!([
+            {"id":"parent","type":"noop"},
+            {"id":"call","type":"subflow","input":{"$expr":"steps.parent.output"},"definition":child}
+        ]))
+    };
+    let mut def = embed(flow(json!([
+        {"id":"child","type":"noop"},
+        {"id":"call","type":"transform","output":{"$expr":"steps.child.output"}}
+    ])));
+    clean(&def);
+    def["nodes"][1]["definition"]["nodes"][1]["output"] = json!({"$expr":"steps.parent.output"});
+    let report = validate_flow_value(&def);
+    assert_eq!(report.errors[0].code, "NOT_UPSTREAM");
+    assert_eq!(report.errors[0].path, "nodes[1].definition.nodes[1].output");
+    let mut def = embed(flow(json!([read()])));
+    let report = validate_flow_with_schemas_opts(
+        &def,
+        &BTreeMap::new(),
+        ValidateOptions { strict_tools: true },
+    );
+    assert_eq!(report.errors[0].code, "UNKNOWN_TOOL");
+    def["nodes"][1]["input"] = json!({"$expr":"steps.lookup.output"});
+    rejects(&def, "NOT_UPSTREAM");
+    let mut nested = simple();
+    for _ in 0..4 {
+        nested = embed(nested);
+    }
+    clean(&nested);
+    rejects(&embed(nested), "SUBFLOW_DEPTH");
 }
 
 #[test]

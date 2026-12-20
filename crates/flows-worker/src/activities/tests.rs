@@ -154,6 +154,21 @@ async fn discovery_transport_error_seals_failed() {
     assert_eq!(attempts[0]["errorCode"], "CONNECT_TRANSPORT");
 }
 
+#[test]
+fn receipt_status_distinguishes_ambiguous_writes_from_pre_send_failures() {
+    for (status, expected) in [
+        ("failed", "CONNECT_TRANSPORT"),
+        ("outcome_unknown", "GOVERNED_OUTCOME_UNKNOWN"),
+    ] {
+        let sealed = CompleteActionResult {
+            status: status.into(),
+            action_id: "action".into(),
+            receipt_id: "receipt".into(),
+        };
+        assert_eq!(sealed.error_code("CONNECT_TRANSPORT"), expected);
+    }
+}
+
 #[tokio::test]
 async fn complete_action_reconciles_only_matching_terminal_actions() {
     let compensation = || CompleteAction::new(governed().warrant, "unknown", None);

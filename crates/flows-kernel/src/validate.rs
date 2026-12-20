@@ -85,12 +85,25 @@ pub fn validate_flow_with_schemas_opts(
     schemas: &BTreeMap<String, Value>,
     options: ValidateOptions,
 ) -> ValidationReport {
+    validate_definition(raw, schemas, options, 0)
+}
+
+const MAX_SUBFLOW_DEPTH: usize = 4;
+
+fn validate_definition(
+    raw: &Value,
+    schemas: &BTreeMap<String, Value>,
+    options: ValidateOptions,
+    depth: usize,
+) -> ValidationReport {
     let mut report = ValidationReport {
         valid: true,
         errors: vec![],
         warnings: vec![],
     };
-    if let Err(code) = secrets::inspect(raw) {
+    if depth == 0
+        && let Err(code) = secrets::inspect(raw)
+    {
         let message = match code {
             "JSON_DEPTH" => "Flow exceeds the JSON nesting limit.",
             "INVALID_SECRET_REF" => "Expected a supported $secretRef scheme and path.",
@@ -133,10 +146,10 @@ pub fn validate_flow_with_schemas_opts(
         trigger,
         &Provenance::default(),
         false,
-        false,
+        None,
         &mut report,
     );
-    let mut checker = graph::Checker::new(trigger, schemas, options, &mut report);
+    let mut checker = graph::Checker::new(trigger, schemas, options, depth, &mut report);
     checker.check(&def, raw);
     report
 }
@@ -218,6 +231,16 @@ fn preflight(raw: &Value, report: &mut ValidationReport) {
                 continue;
             }
             match node["type"].as_str() {
+                Some("query" | "refresh_entity")
+                    if node.get("sideEffects").is_some_and(|value| value != "none") =>
+                {
+                    report.error(
+                        "INVALID_SIDE_EFFECTS",
+                        &format!("{base}.sideEffects"),
+                        id,
+                        "Queries and entity refreshes must be read-only.",
+                    );
+                }
                 Some("branch") => {
                     check_condition(&node["condition"], &format!("{base}.condition"), id, report)
                 }
@@ -377,7 +400,7 @@ fn expressions(
     id: &str,
     provenance: &Provenance<'_>,
     in_loop: bool,
-    inline_body: bool,
+    kind: Option<&NodeKind>,
     report: &mut ValidationReport,
 ) {
     let mut pending = vec![(raw, path.to_owned())];
@@ -390,7 +413,14 @@ fn expressions(
                         .filter(|_| map.len() == 1)
                         .and_then(|s| expr::parse_expr(s).ok());
                     if let Some(expr) = parsed {
-                        if expr::expr_uses_loop(&expr) && !in_loop {
+                        let join_key = matches!(
+                            kind,
+                            Some(NodeKind::Merge {
+                                mode: MergeMode::JoinByKey,
+                                ..
+                            })
+                        ) && at == format!("{path}.joinKey");
+                        if expr::expr_uses_loop(&expr) && !in_loop && !join_key {
                             report.error(
                                 "LOOP_SCOPE",
                                 &at,
@@ -413,7 +443,14 @@ fn expressions(
                     }
                 }
                 for (key, v) in map {
-                    if inline_body && at == path && key == "body" {
+                    if at == path
+                        && key == "definition"
+                        && matches!(kind, Some(NodeKind::Subflow(_)))
+                    {
+                        continue;
+                    }
+                    if at == path && key == "body" && matches!(kind, Some(NodeKind::ForEach { .. }))
+                    {
                         if let Some(body) = v.as_object() {
                             for (key, item) in body {
                                 if key != "nodes" {
@@ -608,64 +645,6 @@ fn node_config(
         }
     }
     match &node.kind {
-        NodeKind::ConnectTool {
-            tool,
-            schema_hash,
-            args,
-            ..
-        } => {
-            if node.side_effects.is_none() {
-                report.error(
-                    "MISSING_SIDE_EFFECTS",
-                    path,
-                    id,
-                    "Connect tools require explicit sideEffects.",
-                );
-            }
-            if tool.trim().is_empty() {
-                report.error("INVALID_TOOL", path, id, "Expected a non-empty tool name.");
-            }
-            if !schema_hash.strip_prefix("sha256:").is_some_and(|hex| {
-                hex.len() == 64
-                    && hex
-                        .bytes()
-                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-            }) {
-                report.error(
-                    "INVALID_SCHEMA_HASH",
-                    path,
-                    id,
-                    "Expected sha256: and 64 lowercase hex digits.",
-                );
-            }
-            if let Some(entry) = schemas.get(tool) {
-                if let Some(name) = entry.get("name")
-                    && (name != tool || canonical::tool_digest(entry).as_ref() != Ok(schema_hash))
-                {
-                    report.error(
-                        "SCHEMA_HASH_MISMATCH",
-                        path,
-                        id,
-                        "Tool name or schema hash does not match the Connect descriptor.",
-                    );
-                }
-                if !arguments_match(args.as_ref(), entry) {
-                    report.error(
-                        "INVALID_ARGUMENTS",
-                        path,
-                        id,
-                        "Static arguments violate the tool input schema.",
-                    );
-                }
-            } else if options.strict_tools {
-                report.error(
-                    "UNKNOWN_TOOL",
-                    path,
-                    id,
-                    "Tool is absent from the supplied schemas.",
-                );
-            }
-        }
         NodeKind::Agent {
             allowed_tools,
             max_steps,
@@ -705,7 +684,123 @@ fn node_config(
                 "CLI requires a flows-runner- queue and high risk.",
             );
         }
-        _ => {}
+        _ => validate_tool(node, path, schemas, options, report),
+    }
+}
+
+pub fn valid_schema_hash(pin: &str) -> bool {
+    pin.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    })
+}
+
+/// A query has a single argument template. Explicit null is still a template.
+pub fn query_args<'a>(
+    args: Option<&'a Value>,
+    extra: &'a Config,
+) -> Result<Option<&'a Value>, &'static str> {
+    let mut supplied = [args, extra.get("params"), extra.get("query")]
+        .into_iter()
+        .flatten();
+    let first = supplied.next();
+    if supplied.next().is_some() {
+        return Err("INVALID_ARGUMENTS");
+    }
+    Ok(first)
+}
+
+fn validate_tool(
+    node: &NodeSpec,
+    path: &str,
+    schemas: &BTreeMap<String, Value>,
+    options: ValidateOptions,
+    report: &mut ValidationReport,
+) {
+    let id = Some(node.id.as_str());
+    let (tool, hash, args) = match &node.kind {
+        NodeKind::ConnectTool {
+            tool,
+            schema_hash,
+            args,
+            ..
+        } => {
+            if node.side_effects.is_none() {
+                report.error(
+                    "MISSING_SIDE_EFFECTS",
+                    path,
+                    id,
+                    "Connect tools require explicit sideEffects.",
+                );
+            }
+            (Some(tool), Some(schema_hash), args.as_ref())
+        }
+        NodeKind::Query {
+            tool,
+            schema_hash,
+            args,
+            extra,
+            ..
+        }
+        | NodeKind::RefreshEntity {
+            tool,
+            schema_hash,
+            args,
+            extra,
+            ..
+        } => {
+            let args = match query_args(args.as_ref(), extra) {
+                Ok(args) => args,
+                Err(code) => {
+                    report.error(code, path, id, "Set at most one of args, params or query.");
+                    return;
+                }
+            };
+            (tool.as_ref(), schema_hash.as_ref(), args)
+        }
+        _ => return,
+    };
+    if tool.is_none_or(|name| name.trim().is_empty()) {
+        report.error("INVALID_TOOL", path, id, "Expected a non-empty tool name.");
+    }
+    if hash.is_none_or(|pin| !valid_schema_hash(pin)) {
+        report.error(
+            "INVALID_SCHEMA_HASH",
+            path,
+            id,
+            "Expected sha256: and 64 lowercase hex digits.",
+        );
+    }
+    let Some(tool) = tool else { return };
+    if let Some(entry) = schemas.get(tool) {
+        if let Some(name) = entry.get("name")
+            && (name != tool
+                || hash.is_some_and(|pin| canonical::tool_digest(entry).as_ref() != Ok(pin)))
+        {
+            report.error(
+                "SCHEMA_HASH_MISMATCH",
+                path,
+                id,
+                "Tool name or schema hash does not match the Connect descriptor.",
+            );
+        }
+        if !arguments_match(args, entry) {
+            report.error(
+                "INVALID_ARGUMENTS",
+                path,
+                id,
+                "Static arguments violate the tool input schema.",
+            );
+        }
+    } else if options.strict_tools {
+        report.error(
+            "UNKNOWN_TOOL",
+            path,
+            id,
+            "Tool is absent from the supplied schemas.",
+        );
     }
 }
 

@@ -10,15 +10,18 @@ use flows_kernel::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use temporalio_sdk::{CancellableFuture, TimerOptions, TimerResult, WorkflowCancellationToken};
+use temporalio_sdk::{
+    CancellableFuture, TimerOptions, TimerResult, WaitConditionOptions, WorkflowCancellationToken,
+    WorkflowContext,
+};
 
-use super::{Context, FlowRun, FlowRunInput, Output, Step, StepResult, template};
+use super::{FlowRun, FlowRunInput, Output, State, Step, StepResult, template};
 use crate::{
     activities::{ActionState, FlowActivities, Proposal, ToolCall, Warrant},
     ledger::{WarrantClaims, decode_unverified_claims},
 };
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
     Approved,
@@ -27,7 +30,7 @@ pub enum Decision {
     Expired,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct LedgerDecisionSignal {
     #[serde(default, alias = "orgId")]
     pub org_id: Option<String>,
@@ -276,10 +279,11 @@ impl FlowRun {
 }
 
 async fn poll(
-    ctx: &Context,
+    ctx: &WorkflowContext<impl State>,
     action_id: &str,
     digest: &str,
     run: &FlowRunInput,
+    node: &NodeSpec,
     cancel: WorkflowCancellationToken,
 ) -> StepResult<LedgerDecisionSignal> {
     let Some(seconds) = run.poll_interval_sec.filter(|&n| n > 0 && n <= 604800) else {
@@ -292,7 +296,7 @@ async fn poll(
         if ctx.timer(timer).await == TimerResult::Cancelled {
             return Err("CANCELLED");
         }
-        let mut opts = run.options(None, false);
+        let mut opts = run.options(Some(node));
         opts.cancellation_token = Some(cancel.clone());
         let state = ctx
             .execute_activity(FlowActivities::poll_action, action_id.to_owned(), opts)
@@ -308,21 +312,29 @@ async fn poll(
 }
 
 async fn wait(
-    ctx: &Context,
+    ctx: &WorkflowContext<impl State>,
     action_id: &str,
     digest: &str,
     ttl: u64,
-    run: &FlowRunInput,
+    node: &NodeSpec,
+    step: &Step<'_>,
 ) -> StepResult<LedgerDecisionSignal> {
-    let expiry = ctx.timer(Duration::from_secs(ttl));
+    let expiry = ctx.timer(
+        TimerOptions::builder(Duration::from_secs(ttl))
+            .cancellation_token(step.cancel.clone())
+            .build(),
+    );
     tokio::pin!(expiry);
-    let cancel = ctx.cancellation_token().child_token();
+    let cancel = step.cancel.child_token();
+    let options = WaitConditionOptions::builder()
+        .cancellation_token(cancel.clone())
+        .build();
     let result = tokio::select! {
         biased;
-        ready = ctx.wait_condition(|s| s.approval.ready()) => {
+        ready = ctx.wait_condition_with_options(|s| s.flow().inboxes.get(step.id).is_some_and(Inbox::ready),options) => {
             expiry.cancel();
             ready.map_err(|_| "CANCELLED").and_then(|()|
-                ctx.state_mut(|s| s.approval.take()).ok_or("ACTION_MISMATCH"))
+                ctx.state_mut(|s| s.flow_mut().inboxes.get_mut(step.id).and_then(Inbox::take)).ok_or("ACTION_MISMATCH"))
         }
         elapsed = &mut expiry => match elapsed {
             TimerResult::Cancelled => Err("CANCELLED"),
@@ -331,7 +343,7 @@ async fn wait(
                 approver: None, receipt_id: None, reason: None,
             }),
         },
-        polled = poll(ctx, action_id, digest, run, cancel.clone()) => {
+        polled = poll(ctx, action_id, digest, step.run, node, cancel.clone()) => {
             expiry.cancel();
             polled
         }
@@ -341,7 +353,7 @@ async fn wait(
 }
 
 pub(super) async fn decide(
-    ctx: &Context,
+    ctx: &WorkflowContext<impl State>,
     node: &NodeSpec,
     data: &Value,
     step: &mut Step<'_>,
@@ -392,38 +404,59 @@ pub(super) async fn decide(
         node_id: node.id.clone(),
         spec,
     };
-    ctx.state_mut(|s| s.approval.phase = Phase::Proposing(VecDeque::new()));
+    ctx.state_mut(|s| {
+        s.flow_mut()
+            .inboxes
+            .entry(node.id.clone())
+            .or_default()
+            .phase = Phase::Proposing(VecDeque::new())
+    });
+    let mut options = step.run.options(Some(node));
+    options.cancellation_token = Some(step.cancel.clone());
     let action = ctx
-        .execute_activity(
-            FlowActivities::propose_action,
-            proposal,
-            step.run.options(None, false),
-        )
+        .execute_activity(FlowActivities::propose_action, proposal, options.clone())
         .await
         .map_err(|e| step.activity_error(e))?;
-    if ctx.state(|s| s.approval.decided.contains(&action.action_id)) {
+    if ctx.state(|s| {
+        s.flow()
+            .inboxes
+            .values()
+            .any(|inbox| inbox.decided.contains(&action.action_id))
+    }) {
         return Err("WARRANT_ALREADY_CONSUMED");
     }
     step.action_id = Some(action.action_id.clone());
     let digest = action.payload_sha256.clone();
     let proposal_receipt = action.receipt_id.clone();
     let mut signal = if action.status == "pending_approval" {
-        ctx.state_mut(|s| s.approval.wait_for(&action.action_id));
+        ctx.state_mut(|s| {
+            s.flow_mut()
+                .inboxes
+                .entry(node.id.clone())
+                .or_default()
+                .wait_for(&action.action_id)
+        });
         let pending = json!({"actionId": action.action_id, "approvalUrl": action.approval_url, "receiptId":action.receipt_id});
         step.record(ctx, "waiting_approval", "waiting_approval", &pending, None)
             .await
             .map_err(|_| "STEP_RECORD_FAILED")?;
-        wait(ctx, &action.action_id, &digest, ttl, step.run).await?
+        wait(ctx, &action.action_id, &digest, ttl, node, step).await?
     } else {
         from_state(action)?
     };
-    ctx.state_mut(|s| s.approval.finish(&signal.action_id));
+    ctx.state_mut(|s| {
+        s.flow_mut()
+            .inboxes
+            .entry(node.id.clone())
+            .or_default()
+            .finish(&signal.action_id)
+    });
     if matches!(signal.decision, Decision::Approved) && signal.warrant.is_none() {
         let refreshed = ctx
             .execute_activity(
                 FlowActivities::poll_action,
                 signal.action_id.clone(),
-                step.run.options(None, false),
+                options,
             )
             .await
             .map_err(|e| step.activity_error(e))?;
@@ -449,10 +482,13 @@ pub(super) async fn decide(
             .ok_or("INVALID_APPROVAL")?
             .insert("warrant".into(), json!(approved.claims));
         ctx.state_mut(|s| {
-            s.approvals.insert(node.id.clone(), approved);
+            s.flow_mut().approvals.insert(node.id.clone(), approved);
         });
     }
-    Ok(Output { port, value })
+    Ok(Output {
+        port: port.into(),
+        value,
+    })
 }
 
 #[cfg(test)]
