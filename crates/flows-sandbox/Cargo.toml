@@ -1,0 +1,19 @@
+[package]
+name = "flows-sandbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+flows-kernel = { path = "../flows-kernel" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+wasmi = { version = "2.0.6", default-features = false, features = ["stable", "std", "validate", "deterministic", "auto-dispatch"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+wat = "1"
