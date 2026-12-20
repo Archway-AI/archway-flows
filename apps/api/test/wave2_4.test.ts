@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { TenantRateLimiter } from '../dist/index.js';
 
 test('token buckets bound bursts, refill, isolate tenants and survive clock skew', () => {
@@ -18,7 +20,7 @@ test('token buckets bound bursts, refill, isolate tenants and survive clock skew
 });
 
 test('tenant buckets use bounded least-recently-used eviction and validate options', () => {
-  for (const options of [{ capacity: 0, refillPerSec: 1 }, { capacity: 1, refillPerSec: Infinity }, { capacity: 1, refillPerSec: 1, maxTenants: 0 }]) assert.throws(() => new TenantRateLimiter(options));
+  for (const options of [{ capacity: 0, refillPerSec: 1 }, { capacity: 0.5, refillPerSec: 1 }, { capacity: 1, refillPerSec: Infinity }, { capacity: 1, refillPerSec: 1, maxTenants: 0 }]) assert.throws(() => new TenantRateLimiter(options));
   const limiter = new TenantRateLimiter({ capacity: 1, refillPerSec: 1, maxTenants: 2, nowMs: () => 0 });
   limiter.consume('a'); limiter.consume('b'); limiter.consume('a'); limiter.consume('c');
   assert.equal(limiter.size, 2);
@@ -26,10 +28,47 @@ test('tenant buckets use bounded least-recently-used eviction and validate optio
   assert.equal(limiter.consume('b').allowed, true);
 });
 
+test('server rejects invalid production rate limits before connecting to the database', () => {
+  const server = fileURLToPath(new URL('../dist/server.js', import.meta.url));
+  const env = { ...process.env, DATABASE_URL: 'postgres://localhost:1/unused', ARCHWAY_FLOWS_TOKEN: 'test', ARCHWAY_FLOWS_ORG_ID: 'test', ARCHWAY_FLOWS_WEBHOOK_SECRET: 'test', ARCHWAY_FLOWS_INTERNAL_SECRET: 'test', ARCHWAY_FLOWS_RATE_LIMIT_CAPACITY: '120', ARCHWAY_FLOWS_RATE_LIMIT_REFILL_PER_SEC: '20' };
+  for (const [key, value] of [['ARCHWAY_FLOWS_RATE_LIMIT_CAPACITY', '0.5'], ['ARCHWAY_FLOWS_RATE_LIMIT_CAPACITY', 'NaN'], ['ARCHWAY_FLOWS_RATE_LIMIT_REFILL_PER_SEC', '0'], ['ARCHWAY_FLOWS_RATE_LIMIT_REFILL_PER_SEC', 'Infinity']]) {
+    const result = spawnSync(process.execPath, [server], { env: { ...env, [key!]: value }, encoding: 'utf8', timeout: 5000 });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Invalid rate limiter capacity or refill rate/);
+  }
+});
+
 import { randomUUID } from 'node:crypto';
+import type { Pool } from 'pg';
 import { sha256Hex } from '@archwayai/flows-config';
 import { applyControlPlaneSchema, createPool, withOrgTx } from '@archwayai/flows-db';
 import { createApp, signWebhookBody, type DecisionSignalRequest } from '../dist/index.js';
+
+test('a concurrent claim is recognized when the target run finishes during lookup', async () => {
+  for (const state of ['pending', 'signalled'] as const) {
+    let reads = 0;
+    const pool = {
+      async connect() {
+        return {
+          async query(sql: string) {
+            if (sql.startsWith('SELECT metadata_json FROM fl_dedupe_keys')) return { rows: ++reads === 1 ? [] : [{ metadata_json: { state } }] };
+            if (sql.includes('FROM fl_runs')) return { rows: [] };
+            return { rows: [] };
+          },
+          release() {},
+        };
+      },
+    } as unknown as Pool;
+    const limiter = new TenantRateLimiter({ capacity: 1, refillPerSec: 1, nowMs: () => 0 });
+    limiter.consume('ledger:org');
+    const app = createApp({ pool, authResolver: () => null, ingressResolver: () => null, ledgerWebhookResolver: () => ({ orgId: 'org', webhookSecret: 'secret' }), internalAuthSecret: 'internal', nowSec: () => 1_800_000_000, ingressRateLimiter: limiter, workflowStarter: { async startWorkflow() { throw new Error('unexpected'); }, async signalDecision() { throw new Error('unexpected'); } } });
+    const body = JSON.stringify({ event_id: 'event-123', action_id: 'action', workflow_id: 'workflow', decision: 'approved' });
+    const response = await app.request('/v1/ingress/action-ledger/org', { method: 'POST', headers: { 'x-archway-signature': signWebhookBody(body, 'secret', 1_800_000_000) }, body });
+    assert.equal(response.status, state === 'pending' ? 503 : 200);
+    assert.deepEqual(await response.json(), state === 'pending' ? { ok: false, error: 'delivery_in_progress' } : { ok: true, duplicate: true });
+    if (state === 'pending') assert.equal(response.headers.get('retry-after'), '1');
+  }
+});
 
 test('decision webhook enforces tenant isolation and deduplicates retries on Postgres 18', async t => {
   const url = process.env.FLOWS_TEST_DATABASE_URL ?? process.env.DATABASE_URL ?? 'postgres://flows_admin:flows_dev_password@127.0.0.1:15439/archway_flows_dev';
@@ -59,6 +98,7 @@ test('decision webhook enforces tenant isolation and deduplicates retries on Pos
     await seed(orgA, `a-${suffix}`); await seed(orgB, `b-${suffix}`);
     const actionA = `action-a-${suffix}`, workflowA = `workflow-a-${suffix}`, actionB = `action-b-${suffix}`, workflowB = `workflow-b-${suffix}`;
     const calls: DecisionSignalRequest[] = []; let fail = false;
+    let beforeSignal: (() => Promise<void>) | undefined;
     const now = 1_800_000_000;
     const app = createApp({
       pool,
@@ -66,7 +106,7 @@ test('decision webhook enforces tenant isolation and deduplicates retries on Pos
       ingressResolver: () => ({ orgId: orgA, webhookSecret: 'connections-secret' }),
       ledgerWebhookResolver: slug => slug === 'a' ? { orgId: orgA, webhookSecret: 'ledger-secret' } : null,
       internalAuthSecret: 'internal', nowSec: () => now,
-      workflowStarter: { async startWorkflow() { throw new Error('unexpected'); }, async signalDecision(req) { if (fail) { fail = false; throw new Error('temporary'); } calls.push(req); } },
+      workflowStarter: { async startWorkflow() { throw new Error('unexpected'); }, async signalDecision(req) { if (beforeSignal) await beforeSignal(); if (fail) { fail = false; throw new Error('temporary'); } calls.push(req); } },
     });
     let serial = 0;
     const payload = (extra: Record<string, unknown> = {}) => ({ event_id: `event-${suffix}-${serial++}`, action_id: actionA, decision: 'approved', ...extra });
@@ -91,21 +131,41 @@ test('decision webhook enforces tenant isolation and deduplicates retries on Pos
     const approved = payload({ warrant_token: 'war_v1.value', reason: 'ok', decided_at: '2026-01-01' });
     assert.equal((await post(approved)).status, 200);
     assert.deepEqual(calls[0], { workflowId: workflowA, orgId: orgA, actionId: actionA, decision: 'approved', warrantToken: 'war_v1.value', reason: 'ok', decidedAt: '2026-01-01' });
-    const stored = await withOrgTx(pool, orgA, client => client.query<{ metadata_json: unknown }>('SELECT metadata_json FROM fl_dedupe_keys WHERE dedupe_key=$1', [approved.event_id]));
-    assert.deepEqual(stored.rows[0]?.metadata_json, { action_id: actionA, decision: 'approved', workflow_id: workflowA });
+    const stored = await withOrgTx(pool, orgA, client => client.query<{ metadata_json: { state: string; nonce: string; action_id: string; decision: string; workflow_id: string } }>('SELECT metadata_json FROM fl_dedupe_keys WHERE dedupe_key=$1', [approved.event_id]));
+    assert.deepEqual({ ...stored.rows[0]?.metadata_json, nonce: '<nonce>' }, { state: 'signalled', nonce: '<nonce>', action_id: actionA, decision: 'approved', workflow_id: workflowA });
+    assert.match(stored.rows[0]!.metadata_json.nonce, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
     await withOrgTx(pool, orgA, client => client.query("UPDATE fl_runs SET status='succeeded' WHERE workflow_id=$1", [workflowA]));
     assert.deepEqual(await (await post(approved)).json(), { ok: true, duplicate: true });
+    assert.equal((await post(payload({ workflow_id: workflowA }))).status, 404);
+    await withOrgTx(pool, orgA, client => client.query("UPDATE fl_runs SET status='waiting' WHERE workflow_id=$1", [workflowA]));
     for (const decision of ['declined', 'cancelled', 'expired']) assert.equal((await post(payload({ workflow_id: workflowA, decision }))).status, 200);
     const before = calls.length;
     assert.equal((await post(payload({ workflow_id: workflowB }))).status, 404);
     assert.equal((await post(payload({ action_id: actionB }))).status, 404);
+    assert.equal((await post(payload({ workflow_id: workflowA, action_id: actionB }))).status, 404);
     assert.equal(calls.length, before);
     const concurrent = payload({ workflow_id: workflowA });
     const responses = await Promise.all(Array.from({ length: 8 }, () => post(concurrent)));
-    assert.ok(responses.every(r => r.status === 200));
-    const bodies = await Promise.all(responses.map(r => r.json() as Promise<{ duplicate: boolean }>));
+    assert.ok(responses.every(r => r.status === 200 || r.status === 503));
+    const bodies = await Promise.all(responses.map(r => r.json() as Promise<{ duplicate?: boolean }>));
     assert.equal(bodies.filter(x => x.duplicate === false).length, 1);
     assert.equal(calls.length, before + 1);
+    let signalEntered!: () => void;
+    let rejectSignal!: (error: Error) => void;
+    const entered = new Promise<void>(resolve => { signalEntered = resolve; });
+    const blocked = new Promise<void>((_resolve, reject) => { rejectSignal = reject; });
+    beforeSignal = async () => { beforeSignal = undefined; signalEntered(); await blocked; };
+    const inFlight = payload({ workflow_id: workflowA });
+    const firstAttempt = post(inFlight);
+    await entered;
+    const inProgress = await post(inFlight);
+    assert.equal(inProgress.status, 503);
+    assert.equal(inProgress.headers.get('retry-after'), '1');
+    assert.deepEqual(await inProgress.json(), { ok: false, error: 'delivery_in_progress' });
+    rejectSignal(new Error('temporary'));
+    assert.equal((await firstAttempt).status, 503);
+    assert.equal((await post(inFlight)).status, 200);
+    assert.deepEqual(await (await post(inFlight)).json(), { ok: true, duplicate: true });
     const retry = payload({ workflow_id: workflowA }); fail = true;
     assert.equal((await post(retry)).status, 503);
     assert.equal((await post(retry)).status, 200);
@@ -123,7 +183,7 @@ test('decision webhook enforces tenant isolation and deduplicates retries on Pos
         ledgerWebhookResolver: slug => ({ orgId: slug === 'a' ? orgA : orgB, webhookSecret: 'ledger-secret' }),
         webhookSecretResolver: () => 'webhook-secret',
         internalAuthSecret: 'internal', nowSec: () => now,
-        ingressRateLimiter: new TenantRateLimiter({ capacity: 1, refillPerSec: 0.001, nowMs: () => 0 }),
+        ingressRateLimiter: new TenantRateLimiter({ capacity: route === 'ledger' ? 2 : 1, refillPerSec: 0.001, nowMs: () => 0 }),
         workflowStarter: { async startWorkflow(req) { return { workflowId: req.workflowId, runId: 'started' }; }, async signalDecision() {} },
       });
       const request = async (tenant: 'a' | 'b', authentic: boolean, n: number) => {
@@ -138,8 +198,17 @@ test('decision webhook enforces tenant isolation and deduplicates retries on Pos
       };
       assert.equal((await request('b', false, 0)).status, 401, route);
       const first = await request('a', true, 1); assert.ok(first.status === 200 || first.status === 202, `${route}: ${first.status}`);
-      const throttled = await request('a', true, 2); assert.equal(throttled.status, 429, route);
+      if (route === 'ledger') {
+        for (let i = 0; i < 3; i++) assert.deepEqual(await (await request('a', true, 1)).json(), { ok: true, duplicate: true });
+        assert.equal((await request('a', true, 2)).status, 200);
+      }
+      const throttled = await request('a', true, 4); assert.equal(throttled.status, 429, route);
       assert.match(throttled.headers.get('retry-after') ?? '', /^[1-9][0-9]*$/);
+      if (route === 'connections' || route === 'mcp') {
+        const ledgerBody = JSON.stringify({ event_id: `isolated-${route}-${suffix}`, action_id: actionA, workflow_id: workflowA, decision: 'approved' });
+        const response = await rateApp.request('/v1/ingress/action-ledger/a', { method: 'POST', headers: { 'content-type': 'application/json', 'x-archway-signature': signWebhookBody(ledgerBody, 'ledger-secret', now) }, body: ledgerBody });
+        assert.equal(response.status, 200, `${route} must not throttle ledger`);
+      }
       const quiet = await request('b', true, 3); assert.ok(quiet.status === 200 || quiet.status === 202, `${route}: ${quiet.status}`);
     }
   } finally { await pool?.end(); await admin.end(); }

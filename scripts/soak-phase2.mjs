@@ -17,9 +17,9 @@ const pool = {
         if (sql.includes("set_config('app.org_id'")) { orgId = args[0]; return { rows: [], rowCount: 0 }; }
         assert.ok(orgId);
         if (sql.includes('FROM fl_trigger_subscriptions')) return { rows: [], rowCount: 0 };
-        if (sql.startsWith('SELECT dedupe_key FROM fl_dedupe_keys')) {
+        if (sql.startsWith('SELECT metadata_json FROM fl_dedupe_keys')) {
           const found = dedupe.get(`${orgId}:${args[1]}`);
-          return { rows: found ? [{ dedupe_key: args[1] }] : [], rowCount: found ? 1 : 0 };
+          return { rows: found ? [{ metadata_json: found }] : [], rowCount: found ? 1 : 0 };
         }
         if (sql.includes('FROM fl_runs')) {
           const found = orgId === 'org_ledger' && (args[0] === 'action-soak' || args[0] === 'workflow-soak');
@@ -31,7 +31,19 @@ const pool = {
           dedupe.set(key, JSON.parse(args[2]));
           return { rows: [{ dedupe_key: args[1] }], rowCount: 1 };
         }
-        if (sql.startsWith('DELETE FROM fl_dedupe_keys')) { dedupe.delete(`${orgId}:${args[1]}`); return { rows: [], rowCount: 1 }; }
+        if (sql.startsWith('UPDATE fl_dedupe_keys')) {
+          const claim = dedupe.get(`${orgId}:${args[1]}`);
+          if (!claim || claim.nonce !== args[2]) return { rows: [], rowCount: 0 };
+          assert.equal(claim.state, 'pending');
+          claim.state = 'signalled';
+          return { rows: [], rowCount: 1 };
+        }
+        if (sql.startsWith('DELETE FROM fl_dedupe_keys')) {
+          const key = `${orgId}:${args[1]}`;
+          const claim = dedupe.get(key);
+          const deleted = claim?.state === 'pending' && claim.nonce === args[2] && dedupe.delete(key);
+          return { rows: [], rowCount: deleted ? 1 : 0 };
+        }
         throw new Error(`Unexpected query: ${sql}`);
       },
       release() {},
@@ -70,6 +82,7 @@ assert.ok(noisy.some(r => r.status === 429));
 for (const response of noisy.filter(r => r.status === 429)) assert.match(response.headers.get('retry-after') ?? '', /^[1-9][0-9]*$/);
 assert.ok(quiet.every(r => r.status === 200 || r.status === 202));
 assert.ok(first.every(r => r.status === 200));
+assert.ok([...dedupe.values()].every(claim => claim.state === 'signalled'));
 const replays = await Promise.all(Array.from({ length: 20 }, (_, i) => ledger(i)));
 for (const response of replays) assert.deepEqual(await response.json(), { ok: true, duplicate: true });
 assert.equal(signals.size, 20);

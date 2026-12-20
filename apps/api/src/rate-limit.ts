@@ -17,10 +17,10 @@ export class TenantRateLimiter {
   private readonly nowMs: () => number;
 
   constructor(private readonly options: TenantRateLimiterOptions) {
-    if (!Number.isFinite(options.capacity) || options.capacity <= 0 || !Number.isFinite(options.refillPerSec) || options.refillPerSec <= 0) throw new Error('Invalid rate limiter capacity or refill rate');
+    if (!Number.isFinite(options.capacity) || options.capacity < 1 || !Number.isFinite(options.refillPerSec) || options.refillPerSec <= 0) throw new Error('Invalid rate limiter capacity or refill rate');
     this.maxTenants = options.maxTenants ?? 10_000;
     if (!Number.isSafeInteger(this.maxTenants) || this.maxTenants <= 0) throw new Error('Invalid maxTenants');
-    this.nowMs = options.nowMs ?? Date.now;
+    this.nowMs = options.nowMs ?? (() => performance.now());
   }
 
   get size(): number { return this.buckets.size; }

@@ -245,8 +245,8 @@ async function publishDefinition(client: PoolClient, orgId: string, actorId: str
 
 export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }> {
   const app = new Hono<{ Variables: Variables }>();
-  const rateLimit = (orgId: string): Response | null => {
-    const decision = deps.ingressRateLimiter?.consume(orgId);
+  const rateLimit = (routeClass: 'connections' | 'webhook' | 'ledger' | 'mcp', orgId: string): Response | null => {
+    const decision = deps.ingressRateLimiter?.consume(`${routeClass}:${orgId}`);
     return decision && !decision.allowed ? new Response(JSON.stringify({ ok: false, error: 'rate_limited', retry_after_sec: decision.retryAfterSec }), { status: 429, headers: { 'content-type': 'application/json', 'Retry-After': String(decision.retryAfterSec) } }) : null;
   };
   const validator = deps.validator ?? new PureTsFlowValidator();
@@ -294,7 +294,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const identity = c.get('identity');
     const auth = verifiedConsoleAuth(identity);
     if (!auth) return c.json({ ok: false, error: 'forbidden' }, 403);
-    const limited = rateLimit(identity.orgId); if (limited) return limited;
+    const limited = rateLimit('mcp', identity.orgId); if (limited) return limited;
     let rpcRequest: unknown;
     try { rpcRequest = JSON.parse(await c.req.text()); } catch { return c.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, 400); }
     const flowIndex = new Map<string, { flowId: string; flowSlug: string; versionId: string; definition: ObjectValue }>();
@@ -630,7 +630,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       let secret: string | null = null; try { secret = await deps.webhookSecretResolver?.(flow.webhook_secret_ref, lookup.org_id) ?? null; } catch { return unauthorized(); }
       if (!secret || !verifyWebhookSignature(raw, c.req.header('x-archway-signature'), secret, { nowSec: deps.nowSec?.() })) return unauthorized();
     }
-    const limited = rateLimit(lookup.org_id); if (limited) return limited;
+    const limited = rateLimit('webhook', lookup.org_id); if (limited) return limited;
     let event: unknown; try { event = raw.length ? JSON.parse(raw.toString('utf8')) : {}; } catch { return invalid('Invalid JSON'); }
     if (!object(event) || scanRawSecrets(event).length) return invalid('Invalid webhook payload');
     const sync = Array.isArray(flow.definition_json.nodes) && flow.definition_json.nodes.some(node => object(node) && node.type === 'respond_to_webhook');
@@ -676,7 +676,6 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const rawBody = Buffer.from(await c.req.arrayBuffer());
     const ledger = deps.ledgerWebhookResolver ? await deps.ledgerWebhookResolver(c.req.param('orgSlug')) : null;
     if (!ledger || !orgPattern.test(ledger.orgId) || !verifyWebhookSignature(rawBody, c.req.header('x-archway-signature'), ledger.webhookSecret, { nowSec: deps.nowSec?.() })) return unauthorized();
-    const limited = rateLimit(ledger.orgId); if (limited) return limited;
     let body: unknown;
     try { body = JSON.parse(rawBody.toString('utf8')); } catch { return invalid('Invalid JSON'); }
     if (!object(body)) return invalid('Invalid decision event');
@@ -692,26 +691,47 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const warrantToken = body.warrant_token as string | null | undefined;
     const reason = body.reason as string | null | undefined;
     const decidedAt = body.decided_at as string | null | undefined;
-    if (!deps.workflowStarter.signalDecision) return c.json({ ok: false, error: 'decision_signal_unavailable' }, 503);
     const now = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
+    const readClaim = (client: PoolClient) => client.query<{ metadata_json: { state?: string } | null }>("SELECT metadata_json FROM fl_dedupe_keys WHERE scope=$1 AND dedupe_key=$2 AND (expires_at IS NULL OR expires_at > to_timestamp($3::double precision))", ['ledger_webhook', eventId, now]);
+    const existing = await withOrgTx(deps.pool, ledger.orgId, readClaim);
+    if (existing.rows.length) {
+      if (existing.rows[0]?.metadata_json?.state === 'signalled') return c.json({ ok: true, duplicate: true });
+      return c.json({ ok: false, error: 'delivery_in_progress' }, 503, { 'Retry-After': '1' });
+    }
+    if (!deps.workflowStarter.signalDecision) return c.json({ ok: false, error: 'decision_signal_unavailable' }, 503);
+    const nonce = randomUUID();
     const claim = await withOrgTx(deps.pool, ledger.orgId, async client => {
-      const existing = await client.query("SELECT dedupe_key FROM fl_dedupe_keys WHERE scope=$1 AND dedupe_key=$2 AND (expires_at IS NULL OR expires_at > to_timestamp($3::double precision))", ['ledger_webhook', eventId, now]);
-      if (existing.rows.length) return { kind: 'duplicate' } as const;
       const runs = workflowId != null
-        ? await client.query<{ workflow_id: string }>('SELECT workflow_id FROM fl_runs WHERE workflow_id = $1 LIMIT 1', [workflowId])
+        ? await client.query<{ workflow_id: string }>("SELECT r.workflow_id FROM fl_runs r JOIN fl_run_steps s ON s.org_id=r.org_id AND s.run_record_id=r.id WHERE r.workflow_id=$1 AND s.ledger_action_id=$2 AND r.status IN ('queued','running','waiting') LIMIT 1", [workflowId, actionId])
         : await client.query<{ workflow_id: string }>(`SELECT r.workflow_id FROM fl_runs r JOIN fl_run_steps s ON s.org_id = r.org_id AND s.run_record_id = r.id WHERE s.ledger_action_id = $1 AND r.status IN ('pending', 'queued', 'running', 'waiting', 'waiting_approval') ORDER BY r.started_at DESC, r.id DESC LIMIT 1`, [actionId]);
       const target = runs.rows[0]?.workflow_id;
-      if (!target) return { kind: 'not_found' } as const;
-      const inserted = await client.query(`INSERT INTO fl_dedupe_keys (org_id,scope,dedupe_key,metadata_json,created_at,expires_at) VALUES ($1,'ledger_webhook',$2,$3,to_timestamp($4::double precision),to_timestamp($4::double precision + 86400)) ON CONFLICT (org_id,scope,dedupe_key) DO UPDATE SET metadata_json=EXCLUDED.metadata_json,created_at=EXCLUDED.created_at,expires_at=EXCLUDED.expires_at WHERE fl_dedupe_keys.expires_at IS NOT NULL AND fl_dedupe_keys.expires_at <= to_timestamp($4::double precision) RETURNING dedupe_key`, [ledger.orgId, eventId, JSON.stringify({ action_id: actionId, decision, workflow_id: target }), now]);
-      return inserted.rowCount === 0 ? { kind: 'duplicate' } as const : { kind: 'claimed', workflowId: target } as const;
+      if (!target) {
+        const concurrent = await readClaim(client);
+        if (concurrent.rows.length) return concurrent.rows[0]?.metadata_json?.state === 'signalled' ? { kind: 'duplicate' } as const : { kind: 'pending' } as const;
+        return { kind: 'not_found' } as const;
+      }
+      const inserted = await client.query(`INSERT INTO fl_dedupe_keys (org_id,scope,dedupe_key,metadata_json,created_at,expires_at) VALUES ($1,'ledger_webhook',$2,$3,to_timestamp($4::double precision),to_timestamp($4::double precision + 86400)) ON CONFLICT (org_id,scope,dedupe_key) DO UPDATE SET metadata_json=EXCLUDED.metadata_json,created_at=EXCLUDED.created_at,expires_at=EXCLUDED.expires_at WHERE fl_dedupe_keys.expires_at IS NOT NULL AND fl_dedupe_keys.expires_at <= to_timestamp($4::double precision) RETURNING dedupe_key`, [ledger.orgId, eventId, JSON.stringify({ state: 'pending', nonce, action_id: actionId, decision, workflow_id: target }), now]);
+      if (inserted.rowCount !== 0) return { kind: 'claimed', workflowId: target } as const;
+      const conflict = await readClaim(client);
+      return conflict.rows[0]?.metadata_json?.state === 'signalled' ? { kind: 'duplicate' } as const : { kind: 'pending' } as const;
     });
     if (claim.kind === 'duplicate') return c.json({ ok: true, duplicate: true });
-    if (claim.kind === 'not_found') return c.json({ ok: false, error: 'not_found' }, 404);
+    if (claim.kind === 'pending') return c.json({ ok: false, error: 'delivery_in_progress' }, 503, { 'Retry-After': '1' });
+    if (claim.kind === 'not_found') return rateLimit('ledger', ledger.orgId) ?? c.json({ ok: false, error: 'not_found' }, 404);
+    const releaseClaim = () => withOrgTx(deps.pool, ledger.orgId, client => client.query("DELETE FROM fl_dedupe_keys WHERE scope=$1 AND dedupe_key=$2 AND metadata_json->>'state'='pending' AND metadata_json->>'nonce'=$3", ['ledger_webhook', eventId, nonce]));
+    const limited = rateLimit('ledger', ledger.orgId);
+    if (limited) { await releaseClaim(); return limited; }
     try {
       await deps.workflowStarter.signalDecision({ workflowId: claim.workflowId, orgId: ledger.orgId, actionId, decision, ...(warrantToken != null ? { warrantToken } : {}), ...(decidedAt != null ? { decidedAt } : {}), ...(reason != null ? { reason } : {}) });
     } catch {
-      try { await withOrgTx(deps.pool, ledger.orgId, client => client.query("DELETE FROM fl_dedupe_keys WHERE scope=$1 AND dedupe_key=$2 AND created_at=to_timestamp($3::double precision)", ['ledger_webhook', eventId, now])); } catch { /* best effort: leave the claim to expire */ }
+      try { await releaseClaim(); } catch { /* best effort: leave the claim to expire */ }
       return c.json({ ok: false, error: 'decision_signal_failed' }, 503);
+    }
+    try {
+      const updated = await withOrgTx(deps.pool, ledger.orgId, client => client.query("UPDATE fl_dedupe_keys SET metadata_json=metadata_json || '{\"state\":\"signalled\"}'::jsonb WHERE scope=$1 AND dedupe_key=$2 AND metadata_json->>'nonce'=$3", ['ledger_webhook', eventId, nonce]));
+      if (updated.rowCount !== 1) return c.json({ ok: false, error: 'decision_signal_unconfirmed' }, 503);
+    } catch {
+      return c.json({ ok: false, error: 'decision_signal_unconfirmed' }, 503);
     }
     return c.json({ ok: true, duplicate: false, signalled: true, workflow_id: claim.workflowId, action_id: actionId, decision });
   });
@@ -719,7 +739,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   app.post('/v1/ingress/connections/:orgSlug/consent-withdrawal', async c => {
     const raw = Buffer.from(await c.req.arrayBuffer()); const ingress = await deps.ingressResolver(c.req.param('orgSlug'));
     if (!ingress || !orgPattern.test(ingress.orgId) || !verifyWebhookSignature(raw, c.req.header('x-archway-signature'), ingress.webhookSecret, { nowSec: deps.nowSec?.() })) return unauthorized();
-    const limited = rateLimit(ingress.orgId); if (limited) return limited;
+    const limited = rateLimit('connections', ingress.orgId); if (limited) return limited;
     let event: unknown; try { event = JSON.parse(raw.toString('utf8')); } catch { return invalid('Invalid JSON'); }
     if (!object(event) || !nonempty(event.event_id) || !nonempty(event.person_key) || (event.reason !== undefined && typeof event.reason !== 'string')) return invalid('Invalid consent withdrawal');
     try { return c.json({ ok: true, signalled: await signalWithdrawal(ingress.orgId, event.person_key, event.event_id, event.reason as string | undefined) }); }
@@ -729,7 +749,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const rawBody = Buffer.from(await c.req.arrayBuffer());
     const ingress = await deps.ingressResolver(c.req.param('orgSlug'));
     if (!ingress || !orgPattern.test(ingress.orgId) || !verifyWebhookSignature(rawBody, c.req.header('x-archway-signature'), ingress.webhookSecret, { nowSec: deps.nowSec?.() })) return unauthorized();
-    const limited = rateLimit(ingress.orgId); if (limited) return limited;
+    const limited = rateLimit('connections', ingress.orgId); if (limited) return limited;
     let event: unknown;
     try { event = JSON.parse(rawBody.toString('utf8')); } catch { return invalid('Invalid JSON'); }
     if (!object(event) || (typeof event.event_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$/.test(event.event_id)) || !nonempty(event.event_name) || scanRawSecrets(event).length) return invalid('Invalid event');
