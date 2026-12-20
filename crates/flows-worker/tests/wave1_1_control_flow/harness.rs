@@ -1,0 +1,281 @@
+use std::{
+    collections::BTreeMap,
+    process::{Child, Command},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::{
+    Router,
+    body::Bytes,
+    extract::{OriginalUri, State},
+    http::{HeaderMap, StatusCode},
+    routing::post,
+};
+use flows_kernel::validate_flow;
+use flows_worker::{
+    bridge::{WorkerConfig, WorkerHandle, start_worker_and_bridge},
+    control_plane::{sign_internal_request, unix_secs_now, verify_internal_signature},
+    workflow::{FlowBatchChild, FlowRun},
+};
+use serde_json::{Value, json};
+use temporalio_client::{Client, Connection, ConnectionOptions, Url, WorkflowHandle};
+use temporalio_sdk::workflow_replayer::{ReplayHistory, WorkflowReplayer, WorkflowReplayerOptions};
+use tokio::{
+    net::TcpListener,
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
+
+use crate::connect::{self, Connect};
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub const ORG: &str = "wave-test";
+const BRIDGE: &str = "loopback-bridge";
+const INTERNAL: &str = "loopback-control-plane";
+const DEADLINE: Duration = Duration::from_secs(20);
+type Records = Arc<Mutex<Vec<Value>>>;
+
+struct Temporal(Child);
+
+impl Drop for Temporal {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Temporal {
+    async fn start() -> Result<(Self, String)> {
+        let version = Command::new("temporal").arg("--version").output()?;
+        let version = String::from_utf8(version.stdout)?;
+        assert!(version.contains("Server 1.32.2,"), "{version}");
+        let addr = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
+        let mut server = Self(
+            Command::new("temporal")
+                .args([
+                    "server",
+                    "start-dev",
+                    "--headless",
+                    "--ip",
+                    "127.0.0.1",
+                    "--port",
+                    &addr.port().to_string(),
+                ])
+                .spawn()?,
+        );
+        let url = Url::parse(&format!("http://{addr}"))?;
+        timeout(DEADLINE, async {
+            loop {
+                if let Some(status) = server.0.try_wait()? {
+                    return Err(format!("Temporal exited at startup: {status}").into());
+                }
+                if Connection::connect(ConnectionOptions::new(url.clone()).build())
+                    .await
+                    .is_ok()
+                {
+                    return Result::Ok(());
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await??;
+        Ok((server, addr.to_string()))
+    }
+}
+
+async fn record_step(
+    State(records): State<Records>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> StatusCode {
+    let signature = headers["x-archway-internal-signature"].to_str().unwrap();
+    assert!(verify_internal_signature(
+        INTERNAL,
+        "POST",
+        uri.path(),
+        &body,
+        signature,
+        unix_secs_now()
+    ));
+    assert_eq!(headers["x-archway-org-id"], ORG);
+    let record: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(record["org_id"], ORG);
+    for key in ["status", "run_status"] {
+        assert!(
+            matches!(
+                record[key].as_str(),
+                Some(
+                    "pending"
+                        | "running"
+                        | "waiting_approval"
+                        | "succeeded"
+                        | "failed"
+                        | "cancelled"
+                )
+            ),
+            "{record}"
+        );
+    }
+    records.lock().unwrap().push(record);
+    StatusCode::OK
+}
+
+pub struct Run {
+    pub output: Value,
+    pub history: ReplayHistory,
+    pub records: Vec<Value>,
+}
+
+impl Run {
+    pub fn step(&self, id: &str) -> &Value {
+        self.records
+            .iter()
+            .find(|r| r["node_id"] == id)
+            .unwrap_or_else(|| panic!("missing step {id}: {:?}", self.records))
+    }
+}
+
+pub struct Harness {
+    pub worker: WorkerHandle,
+    pub connect: Connect,
+    pub pins: BTreeMap<String, String>,
+    pub replay: WorkflowReplayer,
+    http: reqwest::Client,
+    records: Records,
+    control_plane: JoinHandle<()>,
+    _temporal: Temporal,
+}
+
+impl Harness {
+    pub async fn new() -> Result<Self> {
+        flows_worker::init_crypto_provider();
+        let (temporal, temporal_address) = Temporal::start().await?;
+        let connect = Connect::start(ORG).await;
+        let pins = connect.pins().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let records = Records::default();
+        let router = Router::new()
+            .route("/internal/runs/{run}/steps", post(record_step))
+            .with_state(records.clone());
+        let control_plane =
+            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let worker = start_worker_and_bridge(WorkerConfig {
+            temporal_address,
+            namespace: "default".into(),
+            task_queue: "wave-1-1".into(),
+            bind: "127.0.0.1:0".parse()?,
+            bridge_secret: BRIDGE.into(),
+            control_plane_url: url.clone(),
+            internal_secret: INTERNAL.into(),
+            connect_url: connect.url.clone(),
+            connect_token: connect::BEARER.into(),
+            connect_resolver: None,
+            ledger_url: url,
+            ledger_token: "loopback-ledger".into(),
+            poll_interval_sec: None,
+            activity_timeout_sec: Some(2),
+        })
+        .await?;
+        let replay = WorkflowReplayer::new(
+            WorkflowReplayerOptions::new()
+                .register_workflow::<FlowRun>()?
+                .register_workflow::<FlowBatchChild>()?
+                .build(),
+        )?;
+        Ok(Self {
+            worker,
+            connect,
+            pins,
+            replay,
+            http: reqwest::Client::builder().timeout(DEADLINE).build()?,
+            records,
+            control_plane,
+            _temporal: temporal,
+        })
+    }
+
+    pub async fn shutdown(self) -> Result<()> {
+        self.worker.shutdown().await?;
+        self.control_plane.abort();
+        Ok(())
+    }
+
+    pub fn handle(&self, id: &str) -> WorkflowHandle<Client, FlowRun> {
+        self.worker.client.get_workflow_handle::<FlowRun>(id)
+    }
+
+    pub fn signed(&self, path: &str, body: Value) -> reqwest::RequestBuilder {
+        let bytes = body.to_string();
+        let signature =
+            sign_internal_request(BRIDGE, "POST", path, bytes.as_bytes(), unix_secs_now());
+        self.http
+            .post(format!("http://{}{path}", self.worker.addr))
+            .header("x-archway-internal-signature", signature)
+            .body(bytes)
+    }
+
+    pub async fn start(&self, id: &str, flow: Value, event: Value, subflows: Value) -> Result<()> {
+        let report = validate_flow(&serde_json::from_value(flow.clone())?);
+        assert!(
+            report.valid && report.warnings.is_empty(),
+            "{id}: {report:?}"
+        );
+        self.signed(
+            "/workflows/start",
+            json!({
+                "workflowId":id, "orgId":ORG, "flowSlug":flow["slug"],
+                "flowVersionId":"v1", "runRecordId":id, "definition":flow,
+                "event":event, "subflows":subflows,
+            }),
+        )
+        .send()
+        .await?
+        .error_for_status()?;
+        Ok(())
+    }
+
+    pub async fn finish(&self, id: &str) -> Result<Run> {
+        let handle = self.handle(id);
+        let mut result = timeout(DEADLINE, handle.get_result(Default::default()))
+            .await
+            .map_err(|_| format!("{id} did not finish"))?
+            .map_err(|e| format!("{id} failed: {e:?}"))?;
+        assert_eq!(result["status"], "succeeded", "{id}");
+        let replay = self
+            .replay
+            .replay_workflows([handle.fetch_history(Default::default())])
+            .await?
+            .pop()
+            .unwrap();
+        if let Some(error) = replay.replay_failure {
+            return Err(format!("{id} replay: {error}").into());
+        }
+        let records = self
+            .records
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["run_id"] == id)
+            .cloned()
+            .collect::<Vec<_>>();
+        if !id.contains(':') {
+            assert_eq!(records.last().unwrap()["run_status"], "succeeded", "{id}");
+            for record in &records[..records.len() - 1] {
+                assert_eq!(record["run_status"], "running", "{id}: {record}");
+            }
+        }
+        Ok(Run {
+            output: result["output"].take(),
+            history: replay.history,
+            records,
+        })
+    }
+
+    pub async fn run(&self, id: &str, flow: Value, event: Value) -> Result<Run> {
+        self.start(id, flow, event, json!({})).await?;
+        self.finish(id).await
+    }
+}

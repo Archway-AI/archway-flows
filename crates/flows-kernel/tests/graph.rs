@@ -206,6 +206,54 @@ fn only_a_read_clears_a_wait() {
 }
 
 #[test]
+fn refresh_reads_are_checked_before_they_clear_stale_data() {
+    let wait = json!({"id":"pause","type":"wait","durationSec":1});
+    let branch = json!({"id":"choose","type":"branch","condition":{"$expr":"trigger.active"}});
+    for kind in ["query", "refresh_entity"] {
+        for field in ["args", "params", "query"] {
+            let mut read = json!({
+                "id":"refresh","type":kind,"tool":"read",
+                "schemaHash":format!("sha256:{}", "0".repeat(64)),
+                (field):{"id":{"$expr":"trigger.properties.order_id"}}
+            });
+            expect_stale(&[wait.clone(), read.clone(), branch.clone()], &[]);
+            read["sideEffects"] = json!("none");
+            read[field]["status"] = json!({"$expr":"trigger.properties.status"});
+            expect_stale(&[wait.clone(), read.clone(), branch.clone()], &["refresh"]);
+            read["sideEffects"] = json!("idempotent");
+            expect_stale(
+                &[wait.clone(), read, branch.clone()],
+                &["refresh", "choose"],
+            );
+        }
+    }
+}
+
+#[test]
+fn routed_error_does_not_count_as_a_parallel_branch() {
+    let mut def = flow(
+        json!([
+            {"id":"fork","type":"parallel","branches":["a","b"],"onError":{"strategy":"route"}},
+            {"id":"left","type":"noop"},
+            {"id":"right","type":"noop"},
+            {"id":"join","type":"merge","mode":"join_by_key","joinKey":{"$expr":"loop.item.id"}},
+            {"id":"recover","type":"transform","output":{"$expr":"steps.fork.error.code"}}
+        ]),
+        json!([
+            edge("start", "out", "fork"),
+            edge("fork", "a", "left"),
+            edge("fork", "b", "right"),
+            edge("left", "out", "join"),
+            edge("right", "out", "join"),
+            edge("fork", "error", "recover")
+        ]),
+    );
+    check(&def, &[]);
+    def["nodes"][3]["other"] = json!({"$expr":"loop.item.id"});
+    check(&def, &["LOOP_SCOPE"]);
+}
+
+#[test]
 fn event_metadata_and_entity_ids_survive_approval() {
     let approval = json!({"id":"review","type":"approval"});
     for path in [

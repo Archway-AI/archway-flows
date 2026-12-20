@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, thread};
+use std::{collections::BTreeMap, net::SocketAddr, thread};
 
 use axum::{
     Json, Router,
@@ -10,8 +10,9 @@ use axum::{
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use temporalio_client::{
-    Client, ClientOptions, Connection, ConnectionOptions, Url, WorkflowIdConflictPolicy,
-    WorkflowIdReusePolicy, WorkflowStartOptions, errors::WorkflowStartError,
+    Client, ClientOptions, Connection, ConnectionOptions, Url, WorkflowHandle,
+    WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowStartOptions,
+    errors::WorkflowStartError,
 };
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tokio::{net::TcpListener, sync::oneshot, task::LocalSet};
@@ -21,7 +22,9 @@ use crate::{
     connect::{ConnectClient, ConnectEndpointResolver},
     control_plane::{ControlPlaneClient, unix_secs_now, verify_internal_signature},
     ledger::ActionLedgerClient,
-    workflow::{FlowRun, FlowRunInput, LedgerDecisionSignal},
+    workflow::{
+        ConnectionsEventSignal, FlowBatchChild, FlowRun, FlowRunInput, LedgerDecisionSignal,
+    },
 };
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -83,6 +86,8 @@ struct StartRequest {
     run_record_id: String,
     definition: Value,
     event: Value,
+    #[serde(default)]
+    subflows: BTreeMap<String, Value>,
 }
 
 async fn start(
@@ -112,6 +117,8 @@ async fn start(
         run_record_id: req.run_record_id,
         definition: req.definition,
         trigger_event: req.event,
+        subflows: req.subflows,
+        record_steps: None,
         poll_interval_sec: bridge.poll_interval_sec,
         activity_timeout_sec: bridge.activity_timeout_sec,
     };
@@ -144,7 +151,7 @@ async fn start(
     ))
 }
 
-fn decision_org(headers: &HeaderMap, mut org_id: Option<String>) -> Result<String, StatusCode> {
+fn signal_org(headers: &HeaderMap, mut org_id: Option<String>) -> Result<String, StatusCode> {
     if org_id.as_deref().is_some_and(|id| id.trim().is_empty()) {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -161,6 +168,44 @@ fn decision_org(headers: &HeaderMap, mut org_id: Option<String>) -> Result<Strin
     org_id.ok_or(StatusCode::BAD_REQUEST)
 }
 
+async fn owned_workflow(
+    bridge: &Bridge,
+    workflow_id: String,
+    headers: &HeaderMap,
+    body_org: Option<String>,
+) -> Result<(WorkflowHandle<Client, FlowRun>, String), StatusCode> {
+    let org_id = signal_org(headers, body_org)?;
+    let handle = bridge.client.get_workflow_handle::<FlowRun>(workflow_id);
+    let owner = handle
+        .query(FlowRun::org_id, (), Default::default())
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if owner.as_ref() != Some(&org_id) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok((handle, org_id))
+}
+
+async fn event(
+    State(bridge): State<Bridge>,
+    Path(workflow_id): Path<String>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let mut signal: ConnectionsEventSignal = bridge.decode(uri.path(), &headers, &body)?;
+    if signal.event_name.trim().is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let (handle, org_id) = owned_workflow(&bridge, workflow_id, &headers, signal.org_id).await?;
+    signal.org_id = Some(org_id);
+    handle
+        .signal(FlowRun::connections_event, signal, Default::default())
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    Ok(Json(json!({"ok":true})))
+}
+
 async fn decision(
     State(bridge): State<Bridge>,
     Path(workflow_id): Path<String>,
@@ -172,15 +217,7 @@ async fn decision(
     if signal.action_id.trim().is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let org_id = decision_org(&headers, signal.org_id)?;
-    let handle = bridge.client.get_workflow_handle::<FlowRun>(workflow_id);
-    let owner = handle
-        .query(FlowRun::org_id, (), Default::default())
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    if owner.as_ref() != Some(&org_id) {
-        return Err(StatusCode::FORBIDDEN);
-    }
+    let (handle, org_id) = owned_workflow(&bridge, workflow_id, &headers, signal.org_id).await?;
     signal.org_id = Some(org_id);
     handle
         .signal(FlowRun::ledger_decision, signal, Default::default())
@@ -194,6 +231,7 @@ fn router(bridge: Bridge) -> Router {
         .route("/healthz", get(async || Json(json!({"ok":true}))))
         .route("/workflows/start", post(start))
         .route("/workflows/{workflow_id}/signal/decision", post(decision))
+        .route("/workflows/{workflow_id}/signal/event", post(event))
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .with_state(bridge)
 }
@@ -283,6 +321,7 @@ async fn run(
     };
     let options = WorkerOptions::new(&config.task_queue)
         .register_workflow::<FlowRun>()?
+        .register_workflow::<FlowBatchChild>()?
         .register_activities(activities)
         .build();
     let mut worker = Worker::new(&runtime, client.clone(), options)?;
@@ -339,23 +378,23 @@ mod tests {
     fn decision_uses_only_nonempty_agreeing_org_ids() {
         let mut headers = HeaderMap::new();
         let org = "shop".to_owned();
-        assert_eq!(decision_org(&headers, None), Err(StatusCode::BAD_REQUEST));
-        assert_eq!(decision_org(&headers, Some(org.clone())), Ok(org.clone()));
+        assert_eq!(signal_org(&headers, None), Err(StatusCode::BAD_REQUEST));
+        assert_eq!(signal_org(&headers, Some(org.clone())), Ok(org.clone()));
         assert_eq!(
-            decision_org(&headers, Some(" ".into())),
+            signal_org(&headers, Some(" ".into())),
             Err(StatusCode::BAD_REQUEST)
         );
         headers.insert("x-archway-org-id", "".parse().unwrap());
-        assert_eq!(decision_org(&headers, None), Err(StatusCode::BAD_REQUEST));
+        assert_eq!(signal_org(&headers, None), Err(StatusCode::BAD_REQUEST));
         headers.insert("x-archway-org-id", "shop".parse().unwrap());
-        assert_eq!(decision_org(&headers, None), Ok(org.clone()));
-        assert_eq!(decision_org(&headers, Some(org.clone())), Ok(org));
+        assert_eq!(signal_org(&headers, None), Ok(org.clone()));
+        assert_eq!(signal_org(&headers, Some(org.clone())), Ok(org));
         assert_eq!(
-            decision_org(&headers, Some("other".into())),
+            signal_org(&headers, Some("other".into())),
             Err(StatusCode::FORBIDDEN)
         );
         headers.append("x-archway-org-id", "other".parse().unwrap());
-        assert_eq!(decision_org(&headers, None), Err(StatusCode::FORBIDDEN));
+        assert_eq!(signal_org(&headers, None), Err(StatusCode::FORBIDDEN));
     }
 
     #[tokio::test]
@@ -386,7 +425,11 @@ mod tests {
         let addr = listener.local_addr()?;
         let server = tokio::spawn(axum::serve(listener, app).into_future());
         let client = reqwest::Client::new();
-        for path in ["/workflows/start", "/workflows/test/signal/decision"] {
+        for path in [
+            "/workflows/start",
+            "/workflows/test/signal/decision",
+            "/workflows/test/signal/event",
+        ] {
             let request = || client.post(format!("http://{addr}{path}"));
             let at_limit = request().body(vec![0; 1024 * 1024]).send().await?;
             assert_eq!(at_limit.status(), StatusCode::UNAUTHORIZED);

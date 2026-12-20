@@ -149,6 +149,21 @@ pub struct RetryPolicy {
     pub extra: Config,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnErrorStrategy {
+    Fail,
+    Continue,
+    Route,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OnErrorPolicy {
+    pub strategy: OnErrorStrategy,
+    #[serde(flatten)]
+    pub extra: Config,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeSpec {
@@ -159,6 +174,8 @@ pub struct NodeSpec {
     pub idempotency_key: Option<ExprOrString>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry: Option<RetryPolicy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_error: Option<OnErrorPolicy>,
     #[serde(flatten)]
     pub kind: NodeKind,
 }
@@ -232,6 +249,38 @@ pub enum NodeKind {
         args: Option<Value>,
         #[serde(skip_serializing_if = "Option::is_none")]
         warrant_ref: Option<ExprOrString>,
+        #[serde(flatten)]
+        extra: Config,
+    },
+    Query {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        schema_hash: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "template",
+            skip_serializing_if = "Option::is_none"
+        )]
+        args: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        entity: Option<String>,
+        #[serde(flatten)]
+        extra: Config,
+    },
+    RefreshEntity {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        schema_hash: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "template",
+            skip_serializing_if = "Option::is_none"
+        )]
+        args: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        entity: Option<String>,
         #[serde(flatten)]
         extra: Config,
     },

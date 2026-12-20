@@ -1,0 +1,290 @@
+use super::{FlowRunInput, Output, State, StepResult, resolve, template};
+use crate::activities::{
+    CompleteAction, FlowActivities, GovernedCall, StepRecord, ToolCall, Warrant,
+};
+use flows_kernel::{
+    canonical::canonical_digest,
+    ir::{NodeKind, NodeSpec, SideEffects},
+};
+use serde_json::{Value, json};
+use std::time::Duration;
+use temporalio_common::{RetryPolicy, error::IncomingError};
+use temporalio_sdk::{
+    ActivityExecutionError, ActivityOptions, WorkflowCancellationToken, WorkflowContext,
+};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+pub(super) struct Step<'a> {
+    pub(super) run: &'a FlowRunInput,
+    pub(super) id: &'a str,
+    pub(super) cancel: WorkflowCancellationToken,
+    pub(super) input: Value,
+    pub(super) action_id: Option<String>,
+    pub(super) receipt_id: Option<String>,
+}
+
+impl<'a> Step<'a> {
+    pub(super) fn new(
+        run: &'a FlowRunInput,
+        id: &'a str,
+        cancel: WorkflowCancellationToken,
+    ) -> Self {
+        Self {
+            run,
+            id,
+            cancel,
+            input: Value::Null,
+            action_id: None,
+            receipt_id: None,
+        }
+    }
+
+    pub(super) async fn record(
+        &self,
+        ctx: &WorkflowContext<impl State>,
+        status: &str,
+        run_status: &str,
+        output: &Value,
+        error: Option<&str>,
+    ) -> StepResult<()> {
+        if self.run.record_steps == Some(false) {
+            return Ok(());
+        }
+        let digest = |domain, value| -> StepResult<String> {
+            canonical_digest(domain, value).map_err(|_| "INVALID_STEP_DATA")
+        };
+        let mut body = json!({
+            "node_id": self.id, "status": status, "run_status": run_status,
+            "input_sha256": digest("archway.flows.input.v1", &self.input)?,
+            "output_sha256": digest("archway.flows.output.v1", output)?,
+            "output_json": output, "ledger_action_id": self.action_id,
+            "ledger_receipt_id": self.receipt_id, "error_summary": error
+        });
+        let fields = body.as_object_mut().ok_or("INVALID_STEP_DATA")?;
+        if let Some(value) = fields.get_mut("output_json") {
+            crate::control_plane::sanitize_output(value);
+        }
+        if matches!(run_status, "succeeded" | "failed" | "cancelled") {
+            let timestamp = ctx
+                .workflow_time()
+                .and_then(|t| OffsetDateTime::from(t).format(&Rfc3339).ok());
+            fields.insert("finished_at".into(), timestamp.into());
+        }
+        let record = StepRecord {
+            org_id: self.run.org_id.clone(),
+            run_id: self.run.run_record_id.clone(),
+            body,
+        };
+        let mut opts = self.run.options(None);
+        opts.cancellation_token = Some(WorkflowCancellationToken::new());
+        ctx.execute_activity(FlowActivities::record_step, record, opts)
+            .await
+            .map_err(|_| "STEP_RECORD_FAILED")?;
+        Ok(())
+    }
+
+    pub(super) fn activity_error(&mut self, err: ActivityExecutionError) -> &'static str {
+        if let Some(IncomingError::Application(failure)) = err.reason() {
+            if let Ok(Some(receipt_id)) = failure.details::<String>() {
+                self.receipt_id = Some(receipt_id);
+            }
+            if let Some(code) = failure.type_name()
+                && let Some(known) = NON_RETRYABLE
+                    .iter()
+                    .copied()
+                    .chain([
+                        "CONNECT_TRANSPORT",
+                        "CONNECT_TIMEOUT",
+                        "CONNECT_TOOL_ERROR",
+                        "LEDGER_ERROR",
+                        "ACTION_MISMATCH",
+                        "LEDGER_COMPLETION_UNCONFIRMED",
+                    ])
+                    .find(|known| *known == code)
+            {
+                return known;
+            }
+        }
+        "ACTIVITY_FAILED"
+    }
+}
+
+const NON_RETRYABLE: [&str; 8] = [
+    "SCHEMA_HASH_MISMATCH",
+    "TOOL_NOT_FOUND",
+    "INVALID_ARGS",
+    "WARRANT_INVALID",
+    "CONNECT_PROFILE_UNCONFIGURED",
+    "WARRANT_ORG_MISMATCH",
+    "WARRANT_ALREADY_CONSUMED",
+    "WARRANT_BINDING_MISMATCH",
+];
+
+impl FlowRunInput {
+    fn timeout(&self) -> Duration {
+        Duration::from_secs(self.activity_timeout_sec.unwrap_or(90).max(1))
+    }
+
+    pub(super) fn options(&self, node: Option<&NodeSpec>) -> ActivityOptions {
+        let retry = node.and_then(|n| n.retry.as_ref());
+        let single_attempt = node.is_some_and(|node| {
+            node.side_effects == Some(SideEffects::NonIdempotent)
+                || matches!(
+                    node.kind,
+                    NodeKind::ConnectTool {
+                        warrant_ref: Some(_),
+                        ..
+                    }
+                )
+        });
+        let attempts = if single_attempt {
+            1
+        } else {
+            retry.map_or(3, |p| p.max_attempts.max(1))
+        };
+        let interval = retry
+            .and_then(|p| p.initial_interval_ms)
+            .unwrap_or(1000)
+            .max(1);
+        let backoff = retry
+            .and_then(|p| p.backoff_coefficient.as_ref())
+            .and_then(|n| n.as_f64())
+            .unwrap_or(2.0)
+            .max(1.0);
+        let policy = RetryPolicy::builder()
+            .maximum_attempts(attempts)
+            .initial_interval(Duration::from_millis(interval))
+            .maybe_maximum_interval(
+                retry
+                    .and_then(|p| p.extra.get("maximumIntervalMs"))
+                    .and_then(Value::as_u64)
+                    .map(|ms| Duration::from_millis(ms.max(interval))),
+            )
+            .backoff_coefficient(backoff)
+            .non_retryable_error_types(NON_RETRYABLE)
+            .build();
+        ActivityOptions::with_start_to_close_timeout(self.timeout())
+            .retry_policy(policy)
+            .build()
+    }
+}
+
+async fn execute_governed(
+    ctx: &WorkflowContext<impl State>,
+    step: &mut Step<'_>,
+    call: ToolCall,
+    warrant: Warrant,
+    opts: ActivityOptions,
+) -> StepResult<Value> {
+    if warrant.org_id != step.run.org_id {
+        return Err("WARRANT_ORG_MISMATCH");
+    }
+    step.action_id = Some(warrant.action_id.clone());
+    let result = ctx
+        .execute_activity(
+            FlowActivities::execute_governed_tool,
+            GovernedCall {
+                call,
+                warrant: warrant.clone(),
+            },
+            opts,
+        )
+        .await;
+    let err = match result {
+        Ok(result) => {
+            step.receipt_id = Some(result.receipt_id);
+            return Ok(result.output);
+        }
+        Err(error) => step.activity_error(error),
+    };
+    if step.receipt_id.is_none() && !NON_RETRYABLE.contains(&err) {
+        let compensation = CompleteAction::new(warrant, "unknown", Some(err));
+        let options = ActivityOptions::with_start_to_close_timeout(step.run.timeout())
+            .retry_policy(RetryPolicy::builder().maximum_attempts(5).build())
+            .cancellation_token(WorkflowCancellationToken::new())
+            .build();
+        let sealed = ctx
+            .execute_activity(FlowActivities::complete_action, compensation, options)
+            .await
+            .map_err(|_| "LEDGER_COMPLETION_UNCONFIRMED")?;
+        step.receipt_id = Some(sealed.receipt_id);
+    }
+    Err(err)
+}
+
+pub(super) async fn invoke(
+    ctx: &WorkflowContext<impl State>,
+    node: &NodeSpec,
+    data: &Value,
+    step: &mut Step<'_>,
+    connect_profile_slug: &str,
+) -> StepResult<Output> {
+    let (tool, schema_hash, args, warrant_ref) = match &node.kind {
+        NodeKind::ConnectTool {
+            tool,
+            schema_hash,
+            args,
+            warrant_ref,
+            ..
+        } => (tool, schema_hash, args.as_ref(), warrant_ref.as_ref()),
+        NodeKind::Query {
+            tool,
+            schema_hash,
+            args,
+            extra,
+            ..
+        }
+        | NodeKind::RefreshEntity {
+            tool,
+            schema_hash,
+            args,
+            extra,
+            ..
+        } => (
+            tool.as_ref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("TOOL_NOT_FOUND")?,
+            schema_hash.as_ref().ok_or("SCHEMA_HASH_MISMATCH")?,
+            args.as_ref()
+                .or_else(|| extra.get("params"))
+                .or_else(|| extra.get("query")),
+            None,
+        ),
+        _ => return Err("UNSUPPORTED_NODE"),
+    };
+    let args = match args {
+        Some(t) => template(t, data)?,
+        None => json!({}),
+    };
+    let idempotency_key = node
+        .idempotency_key
+        .as_ref()
+        .map(|expr| {
+            resolve(expr, data)?
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .ok_or("INVALID_ARGS")
+        })
+        .transpose()?;
+    let call = ToolCall {
+        org_id: step.run.org_id.clone(),
+        connect_profile_slug: connect_profile_slug.to_owned(),
+        tool: tool.clone(),
+        schema_hash: schema_hash.clone(),
+        args,
+        idempotency_key,
+    };
+    step.input = json!(call);
+    let mut opts = step.run.options(Some(node));
+    opts.cancellation_token = Some(step.cancel.clone());
+    let value = if let Some(reference) = warrant_ref {
+        let warrant = ctx.state_mut(|s| s.flow_mut().consume(reference, data, &call))?;
+        execute_governed(ctx, step, call, warrant, opts).await?
+    } else {
+        ctx.execute_activity(FlowActivities::invoke_tool, call, opts)
+            .await
+            .map_err(|e| step.activity_error(e))?
+    };
+    Ok(Output::out(value))
+}

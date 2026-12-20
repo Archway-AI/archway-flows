@@ -7,6 +7,7 @@ pub(super) struct Checker<'a> {
     ids: BTreeSet<String>,
     schemas: &'a BTreeMap<String, Value>,
     options: ValidateOptions,
+    depth: usize,
     report: &'a mut ValidationReport,
 }
 
@@ -44,14 +45,35 @@ impl<'a> Checker<'a> {
         trigger: &str,
         schemas: &'a BTreeMap<String, Value>,
         options: ValidateOptions,
+        depth: usize,
         report: &'a mut ValidationReport,
     ) -> Self {
         Self {
             ids: BTreeSet::from([trigger.to_owned()]),
             schemas,
             options,
+            depth,
             report,
         }
+    }
+
+    fn subflow(&mut self, raw: &Value, path: &str, id: &str) {
+        if self.depth >= MAX_SUBFLOW_DEPTH {
+            self.report.error(
+                "SUBFLOW_DEPTH",
+                path,
+                Some(id),
+                "Embedded subflow nesting limit exceeded.",
+            );
+            return;
+        }
+        let mut child = validate_definition(raw, self.schemas, self.options, self.depth + 1);
+        for issue in child.errors.iter_mut().chain(&mut child.warnings) {
+            issue.path = format!("{path}.{}", issue.path);
+        }
+        self.report.valid &= child.valid;
+        self.report.errors.extend(child.errors);
+        self.report.warnings.extend(child.warnings);
     }
 
     pub(super) fn check(&mut self, def: &FlowDefinitionV1, raw: &Value) {
@@ -87,6 +109,11 @@ impl<'a> Checker<'a> {
             }
             index.insert(node.id.as_str(), i);
             node_config(node, &path, self.schemas, self.options, self.report);
+            if let NodeKind::Subflow(extra) = &node.kind
+                && let Some(definition) = extra.get("definition")
+            {
+                self.subflow(definition, &format!("{path}.definition"), &node.id);
+            }
         }
 
         let graph = Graph::build(&scope, &index, self.report);
@@ -156,7 +183,7 @@ impl<'a> Checker<'a> {
                 &node.id,
                 &upstream[i],
                 scope.in_loop || !loops[i].is_empty(),
-                matches!(node.kind, NodeKind::ForEach { .. }),
+                Some(&node.kind),
                 self.report,
             );
             if stale[i] && reads_mutable_trigger(&node.kind, raw) {
@@ -165,6 +192,11 @@ impl<'a> Checker<'a> {
             match &node.kind {
                 NodeKind::Wait(_) | NodeKind::HoldUntil { .. } | NodeKind::Approval { .. } => {
                     stale[i] = true
+                }
+                NodeKind::Query { .. } | NodeKind::RefreshEntity { .. }
+                    if matches!(node.side_effects, None | Some(SideEffects::None)) =>
+                {
+                    stale[i] = false;
                 }
                 NodeKind::ConnectTool { .. } | NodeKind::HttpRequest { .. }
                     if node.side_effects == Some(SideEffects::None)
@@ -227,7 +259,12 @@ impl<'a> Checker<'a> {
                             "Parallel branches need distinct non-empty names.",
                         );
                     }
-                    let targets = &graph.out[i];
+                    let targets: Vec<_> = graph.out[i]
+                        .iter()
+                        .filter_map(|&(target, is_error)| {
+                            (!is_error || !routes_errors(node)).then_some(target)
+                        })
+                        .collect();
                     if targets.iter().collect::<BTreeSet<_>>().len() != targets.len() {
                         self.report.error(
                             "INVALID_BRANCH",
@@ -293,8 +330,26 @@ fn distinct<'a>(mut names: impl Iterator<Item = &'a str>) -> bool {
     names.all(|name| !name.trim().is_empty() && name.chars().count() <= 64 && seen.insert(name))
 }
 
-fn port(kind: &NodeKind, p: &str, has_branch_ports: bool) -> bool {
-    match kind {
+fn routes_errors(node: &NodeSpec) -> bool {
+    node.on_error
+        .as_ref()
+        .is_some_and(|policy| policy.strategy == OnErrorStrategy::Route)
+}
+
+fn port(node: &NodeSpec, p: &str, has_branch_ports: bool) -> bool {
+    if p == "error" && routes_errors(node) {
+        return true;
+    }
+    if p == "out"
+        && !matches!(node.kind, NodeKind::Parallel { .. })
+        && node
+            .on_error
+            .as_ref()
+            .is_some_and(|policy| policy.strategy == OnErrorStrategy::Continue)
+    {
+        return true;
+    }
+    match &node.kind {
         NodeKind::Branch { .. } => matches!(p, "true" | "false"),
         NodeKind::Switch { cases, .. } => p == "default" || cases.iter().any(|case| case.port == p),
         NodeKind::Approval { .. } => matches!(p, "approved" | "rejected" | "expired" | "error"),
@@ -334,6 +389,9 @@ fn reads_mutable_trigger(kind: &NodeKind, raw: &Value) -> bool {
             selector(raw) || array(&raw["cases"]).iter().any(selector)
         }
         NodeKind::ConnectTool { .. } => reads_template(&raw["args"]),
+        NodeKind::Query { .. } | NodeKind::RefreshEntity { .. } => ["args", "params", "query"]
+            .iter()
+            .any(|&key| reads_template(&raw[key])),
         NodeKind::Approval { .. } => ["target", "subject", "amountCents", "currency", "input"]
             .iter()
             .any(|&key| reads_template(&raw[key])),
@@ -373,7 +431,7 @@ struct Incoming {
 }
 
 struct Graph {
-    out: Vec<Vec<usize>>,
+    out: Vec<Vec<(usize, bool)>>,
     incoming: Vec<Vec<Incoming>>,
 }
 
@@ -425,7 +483,7 @@ impl Graph {
                 let valid = if from == entry {
                     e.port == "out" || (scope.in_loop && e.port == "item")
                 } else {
-                    port(&nodes[from].kind, &e.port, branched.contains(&e.from))
+                    port(&nodes[from], &e.port, branched.contains(&e.from))
                 };
                 if !valid || !(1..=64).contains(&e.port.chars().count()) {
                     report.error(
@@ -459,7 +517,7 @@ impl Graph {
         while let Some(i) = pending.pop() {
             if !visited[i] {
                 visited[i] = true;
-                pending.extend(&self.out[i]);
+                pending.extend(self.out[i].iter().map(|&(target, _)| target));
             }
         }
         visited
@@ -472,7 +530,7 @@ impl Graph {
         }
     }
     fn add(&mut self, from: usize, to: usize, port: &str) {
-        self.out[from].push(to);
+        self.out[from].push((to, port == "error"));
         self.incoming[to].push(Incoming {
             src: from,
             item: port == "item",
@@ -485,7 +543,7 @@ impl Graph {
         let mut order = Vec::new();
         while let Some(i) = ready.pop_front() {
             order.push(i);
-            for &to in &self.out[i] {
+            for &(to, _) in &self.out[i] {
                 counts[to] -= 1;
                 if counts[to] == 0 {
                     ready.push_back(to);
