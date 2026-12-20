@@ -1,0 +1,435 @@
+{
+  "schema": "archway.flow-extension.v1",
+  "appSlug": "subscriptions",
+  "version": "1.0.0",
+  "title": "Subscriptions",
+  "description": "Flows integration for subscriptions.",
+  "triggers": [
+    {
+      "id": "subscriptions_billing_attempt_failed",
+      "eventName": "billing_attempt_failed",
+      "title": "Billing Attempt Failed",
+      "description": "Emitted when a subscription billing attempt fails.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "contract_id": {
+            "type": "string"
+          },
+          "billing_attempt_id": {
+            "type": "string"
+          },
+          "attempt_number": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "failure_reason_code": {
+            "type": "string"
+          },
+          "amount_cents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "currency": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "selling_plan_id": {
+            "type": "string"
+          },
+          "occurred_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "contract_id",
+          "billing_attempt_id",
+          "attempt_number",
+          "failure_reason_code",
+          "amount_cents",
+          "currency",
+          "status",
+          "selling_plan_id",
+          "occurred_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "contract_id": "contract_123",
+        "billing_attempt_id": "attempt_123",
+        "attempt_number": 1,
+        "failure_reason_code": "declined",
+        "amount_cents": 2500,
+        "currency": "USD",
+        "status": "active",
+        "selling_plan_id": "plan_123",
+        "occurred_at": "2026-01-01T00:00:00Z"
+      },
+      "refreshQueryId": "subscriptions.get_contract"
+    },
+    {
+      "id": "subscriptions_subscription_paused",
+      "eventName": "subscription_paused",
+      "title": "Subscription Paused",
+      "description": "Emitted when a subscription contract is paused.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "contract_id": {
+            "type": "string"
+          },
+          "billing_attempt_id": {
+            "type": "string"
+          },
+          "attempt_number": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "failure_reason_code": {
+            "type": "string"
+          },
+          "amount_cents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "currency": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "selling_plan_id": {
+            "type": "string"
+          },
+          "occurred_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "contract_id",
+          "billing_attempt_id",
+          "attempt_number",
+          "failure_reason_code",
+          "amount_cents",
+          "currency",
+          "status",
+          "selling_plan_id",
+          "occurred_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "contract_id": "contract_123",
+        "billing_attempt_id": "attempt_123",
+        "attempt_number": 1,
+        "failure_reason_code": "declined",
+        "amount_cents": 2500,
+        "currency": "USD",
+        "status": "active",
+        "selling_plan_id": "plan_123",
+        "occurred_at": "2026-01-01T00:00:00Z"
+      },
+      "refreshQueryId": "subscriptions.get_contract"
+    },
+    {
+      "id": "subscriptions_subscription_cancelled",
+      "eventName": "subscription_cancelled",
+      "title": "Subscription Cancelled",
+      "description": "Emitted when a subscription contract is cancelled.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "contract_id": {
+            "type": "string"
+          },
+          "billing_attempt_id": {
+            "type": "string"
+          },
+          "attempt_number": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "failure_reason_code": {
+            "type": "string"
+          },
+          "amount_cents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "currency": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "selling_plan_id": {
+            "type": "string"
+          },
+          "occurred_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "contract_id",
+          "billing_attempt_id",
+          "attempt_number",
+          "failure_reason_code",
+          "amount_cents",
+          "currency",
+          "status",
+          "selling_plan_id",
+          "occurred_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "contract_id": "contract_123",
+        "billing_attempt_id": "attempt_123",
+        "attempt_number": 1,
+        "failure_reason_code": "declined",
+        "amount_cents": 2500,
+        "currency": "USD",
+        "status": "active",
+        "selling_plan_id": "plan_123",
+        "occurred_at": "2026-01-01T00:00:00Z"
+      },
+      "refreshQueryId": "subscriptions.get_contract"
+    }
+  ],
+  "queries": [
+    {
+      "id": "subscriptions.get_contract",
+      "title": "Get Contract",
+      "description": "Fetch a subscription contract by ID.",
+      "toolOrOperation": "subscriptions_get_contract",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "contract_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "contract_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "contract_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "selling_plan_id": {
+            "type": "string"
+          },
+          "amount_cents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "currency": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "contract_id",
+          "status",
+          "selling_plan_id",
+          "amount_cents",
+          "currency"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "subscriptions.get_contracts",
+      "title": "Get Contracts",
+      "description": "List subscription contracts.",
+      "toolOrOperation": "subscriptions_get_contracts",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "contract_id": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string"
+                },
+                "selling_plan_id": {
+                  "type": "string"
+                },
+                "amount_cents": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "currency": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "contract_id",
+                "status",
+                "selling_plan_id",
+                "amount_cents",
+                "currency"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "subscriptions.get_selling_plans",
+      "title": "Get Selling Plans",
+      "description": "List available selling plans.",
+      "toolOrOperation": "subscriptions_get_selling_plans",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "interval": {
+                  "type": "string"
+                },
+                "active": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "id",
+                "name",
+                "interval",
+                "active"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    }
+  ],
+  "actions": [
+    {
+      "id": "subscriptions.retry_billing",
+      "title": "Retry Billing",
+      "description": "Retry billing.",
+      "toolOrOperation": "subscriptions_retry_billing",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "contract_id": {
+            "type": "string"
+          },
+          "billing_attempt_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "contract_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "non_idempotent",
+      "defaultRisk": "high"
+    },
+    {
+      "id": "subscriptions.skip_next_charge",
+      "title": "Skip Next Charge",
+      "description": "Skip next charge.",
+      "toolOrOperation": "subscriptions_skip_next_charge",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "contract_id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "contract_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "non_idempotent",
+      "defaultRisk": "standard"
+    }
+  ],
+  "pickers": [
+    {
+      "id": "subscriptions.selling_plans",
+      "title": "Selling Plans",
+      "queryId": "subscriptions.get_selling_plans",
+      "labelPath": "name",
+      "valuePath": "id"
+    }
+  ]
+}

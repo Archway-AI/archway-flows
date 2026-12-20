@@ -1,0 +1,99 @@
+import { canonicalizeJson, sha256Hex, scanRawSecrets, type FlowDefinition } from '@archwayai/flows-config';
+import { isObject, matchesJsonSchema, validateJsonSchema, type JsonSchema } from './json-schema.js';
+
+export const CONNECT_TOOL_DIGEST_ALGORITHM = 'connect-tool-digest/v1';
+export const PINNED_TOOL_FIELDS = ['name', 'description', 'inputSchema', 'outputSchema', 'annotations'] as const;
+export interface ToolAnnotations { readOnlyHint: boolean; destructiveHint: boolean; idempotentHint: boolean; openWorldHint: boolean }
+export interface PinnedConnectToolDescriptor { name: string; description?: string; inputSchema?: JsonSchema; outputSchema?: JsonSchema; annotations?: ToolAnnotations }
+export interface FlowToolDescriptor extends PinnedConnectToolDescriptor { inputSchema: JsonSchema; annotations: ToolAnnotations; schemaHash: string }
+export interface PublishedFlowRecord { flow: FlowDefinition; published: boolean; enabled: boolean }
+const compare = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0;
+
+export function canonicalizeConnectJson(value: unknown): string {
+  const encoded = canonicalizeJson(value);
+  const check = (item: unknown): void => {
+    if (typeof item === 'number' && !Number.isSafeInteger(item)) throw new Error('Connect JSON requires safe integers');
+    if (Array.isArray(item)) item.forEach(check);
+    else if (isObject(item)) Object.values(item).forEach(check);
+  };
+  check(value);
+  return encoded;
+}
+export function computeToolDigest(tool: PinnedConnectToolDescriptor): string {
+  if (!isObject(tool) || typeof tool.name !== 'string' || !tool.name.trim()) throw new Error('Tool requires a name');
+  const pinned: Record<string, unknown> = {};
+  for (const field of PINNED_TOOL_FIELDS) if (Object.hasOwn(tool, field) && tool[field] !== undefined) pinned[field] = tool[field];
+  return `sha256:${sha256Hex(canonicalizeConnectJson(pinned))}`;
+}
+export function computeConnectorDigest(tools: readonly PinnedConnectToolDescriptor[]): string {
+  const sorted = [...tools].sort((a, b) => compare(a.name, b.name));
+  if (sorted.some((tool, i) => i > 0 && sorted[i - 1]?.name === tool.name)) throw new Error('Duplicate tool name');
+  const pins = sorted.map(tool => ({ name: tool.name, digest: computeToolDigest(tool) }));
+  return `sha256:${sha256Hex(canonicalizeConnectJson({ algorithm: CONNECT_TOOL_DIGEST_ALGORITHM, tools: pins }))}`;
+}
+export function deriveFlowToolAnnotations(flow: Pick<FlowDefinition, 'nodes'>): ToolAnnotations {
+  const result: ToolAnnotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+  const visit = (nodes: readonly unknown[]): void => {
+    for (const node of nodes) {
+      if (!isObject(node)) { result.readOnlyHint = false; result.destructiveHint = true; result.idempotentHint = false; result.openWorldHint = true; continue; }
+      const type = node.type;
+      if (type === 'for_each') {
+        if (Array.isArray(node.body)) visit(node.body);
+        else if (isObject(node.body) && Array.isArray(node.body.nodes)) visit(node.body.nodes);
+      }
+      if (['branch', 'switch', 'transform', 'merge', 'parallel', 'wait', 'hold_until', 'noop', 'respond_to_webhook', 'stop_and_error', 'for_each'].includes(String(type))) continue;
+      if (type === 'code') { result.readOnlyHint = false; result.idempotentHint = false; continue; }
+      if (type === 'approval') { result.readOnlyHint = false; result.idempotentHint = false; result.openWorldHint = true; continue; }
+      result.openWorldHint = true;
+      if (type === 'connect_tool' || type === 'http_request') {
+        const effects = node.sideEffects ?? (type === 'http_request' && typeof node.method === 'string' && ['GET', 'HEAD', 'OPTIONS'].includes(node.method.toUpperCase()) ? 'none' : undefined);
+        if (effects === 'none') continue;
+        result.readOnlyHint = false;
+        if (effects === 'idempotent') continue;
+      } else result.readOnlyHint = false;
+      result.destructiveHint = true; result.idempotentHint = false;
+    }
+  };
+  visit(flow.nodes);
+  return result;
+}
+const toolName = /^[A-Za-z0-9_-]{1,128}$/;
+export function flowToMcpToolDescriptor(record: PublishedFlowRecord): FlowToolDescriptor {
+  const { flow } = record;
+  if (!record.published || !record.enabled || flow.trigger.type !== 'mcp_tool') throw new Error('Flow is not an enabled published MCP tool');
+  const candidate = flow.trigger.toolName;
+  if (candidate !== undefined && (typeof candidate !== 'string' || !toolName.test(candidate))) throw new Error('Invalid tool name');
+  const name = typeof candidate === 'string' ? candidate : `flow_${flow.slug.replace(/-/g, '_')}`;
+  if (!toolName.test(name)) throw new Error('Invalid tool name');
+  const inputSchema = flow.trigger.inputSchema ?? { type: 'object', properties: {}, additionalProperties: false };
+  if (!validateJsonSchema(inputSchema) || inputSchema.type !== 'object') throw new Error('Invalid input schema');
+  const outputSchema = flow.trigger.outputSchema;
+  if (outputSchema !== undefined && !validateJsonSchema(outputSchema)) throw new Error('Invalid output schema');
+  const pinned: PinnedConnectToolDescriptor & { inputSchema: JsonSchema; annotations: ToolAnnotations } = { name, description: flow.description ?? flow.title, inputSchema, annotations: deriveFlowToolAnnotations(flow) };
+  if (isObject(outputSchema)) pinned.outputSchema = outputSchema;
+  return { ...pinned, schemaHash: computeToolDigest(pinned) };
+}
+export interface FlowInvocation { workflowId: string; runId: string; status: string; output: unknown }
+export interface McpBridgeServices { listFlows: () => Promise<readonly PublishedFlowRecord[]> | readonly PublishedFlowRecord[]; invokeFlow: (record: PublishedFlowRecord, args: Record<string, unknown>) => Promise<FlowInvocation> | FlowInvocation }
+export async function handleFlowMcpJsonRpc(request: unknown, services: McpBridgeServices): Promise<unknown> {
+  const validId = (id: unknown): id is string | number | null => id === null || typeof id === 'string' || typeof id === 'number' && Number.isSafeInteger(id);
+  const id = isObject(request) && validId(request.id) ? request.id : null;
+  const error = (code: number, message: string): unknown => ({ jsonrpc: '2.0', id, error: { code, message } });
+  try { canonicalizeJson(request); } catch { return error(-32600, 'Invalid Request'); }
+  if (!isObject(request) || request.jsonrpc !== '2.0' || typeof request.method !== 'string' || ('id' in request && !validId(request.id)) || Object.keys(request).some(k => !['jsonrpc', 'method', 'id', 'params'].includes(k))) return error(-32600, 'Invalid Request');
+  const respond = (result: unknown): unknown => 'id' in request ? { jsonrpc: '2.0', id, result } : null;
+  if (request.method === 'initialize') return respond({ protocolVersion: '2025-03-26', capabilities: { tools: { listChanged: false } }, serverInfo: { name: 'archway-flows', version: '0.1.0' } });
+  if (request.method !== 'tools/list' && request.method !== 'tools/call') return error(-32601, 'Method not found');
+  try {
+    const available = (await services.listFlows()).filter(r => r.published && r.enabled && r.flow.trigger.type === 'mcp_tool').map(record => ({ record, descriptor: flowToMcpToolDescriptor(record) })).sort((a, b) => compare(a.descriptor.name, b.descriptor.name));
+    if (available.some((v, i) => i > 0 && available[i - 1]?.descriptor.name === v.descriptor.name)) throw new Error('Duplicate tool name');
+    if (request.method === 'tools/list') return respond({ tools: available.map(({ record, descriptor }) => { const { schemaHash, ...tool } = descriptor; return { ...tool, _meta: { digest: schemaHash, digestAlgorithm: CONNECT_TOOL_DIGEST_ALGORITHM, flowSlug: record.flow.slug } }; }), _meta: { digestAlgorithm: CONNECT_TOOL_DIGEST_ALGORITHM, connectorDigest: computeConnectorDigest(available.map(x => x.descriptor)) } });
+    if (!isObject(request.params) || typeof request.params.name !== 'string' || Object.keys(request.params).some(k => !['name', 'arguments', '_meta'].includes(k)) || (Object.hasOwn(request.params, 'arguments') && !isObject(request.params.arguments))) return error(-32602, 'Invalid params');
+    const found = available.find(x => x.descriptor.name === (request.params as Record<string, unknown>).name);
+    const args = isObject(request.params.arguments) ? request.params.arguments : {};
+    if (!found || scanRawSecrets(args).length || !matchesJsonSchema(args, found.descriptor.inputSchema)) return error(-32602, 'Invalid params');
+    const result = await services.invokeFlow(found.record, args);
+    const structuredContent = { workflowId: result.workflowId, runId: result.runId, status: result.status, output: result.output };
+    return respond({ content: [{ type: 'text', text: JSON.stringify(structuredContent) }], structuredContent, isError: ['failed', 'error', 'cancelled', 'canceled', 'timed_out', 'timeout'].includes(result.status) });
+  } catch { return error(-32603, 'Internal error'); }
+}
