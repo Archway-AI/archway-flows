@@ -1,0 +1,26 @@
+[package]
+name = "temporal-spike"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+temporalio-client = { version = "=1.4.0", default-features = false, features = ["vendored-protox"] }
+temporalio-common = { version = "=1.4.0", default-features = false }
+temporalio-macros = "=1.4.0"
+temporalio-workflow = "=1.4.0"
+temporalio-sdk = { version = "=1.4.0", default-features = false }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+[dev-dependencies]
+anyhow = "1"
+uuid = { version = "1", features = ["v4"] }
+
+[profile.dev]
+debug = 0
