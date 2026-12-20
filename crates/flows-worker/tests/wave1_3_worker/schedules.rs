@@ -33,6 +33,8 @@ pub(super) async fn sync_and_delete(h: &Harness) -> TestResult<()> {
         "flowVersionId":"v1","timezone":"America/Chicago","cron":"0 3 1 1 *","paused":true
     });
     for (key, value) in [
+        ("scheduleId", json!("store:annual")),
+        ("flowId", json!("orders:store")),
         ("overlapPolicy", json!("unknown")),
         ("definition", json!({})),
         ("cron", json!(" ")),

@@ -1,7 +1,7 @@
 use super::{FlowRunInput, Graph, StepResult};
 use flows_kernel::{
-    ir::{InlineBody, NodeKind, NodeSpec},
-    validate::needs_idempotency_key,
+    ir::{InlineBody, NodeKind, NodeSpec, SideEffects},
+    validate::{is_read_only_http, needs_idempotency_key},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -19,14 +19,16 @@ pub struct ReplaySeed {
 
 pub(super) const REFUSED: &str = "REPLAY_NON_IDEMPOTENT_REFUSED";
 
-fn is_non_idempotent_or_governed(node: &NodeSpec) -> bool {
+fn requires_replay_override(node: &NodeSpec) -> bool {
     needs_idempotency_key(node)
         || match &node.kind {
-            NodeKind::Approval { .. } | NodeKind::Cli { .. } => true,
+            NodeKind::Approval { .. } | NodeKind::Agent { .. } | NodeKind::Code(_) => true,
+            NodeKind::HttpRequest { .. } => !is_read_only_http(node),
             NodeKind::ConnectTool {
                 warrant_ref, extra, ..
             } => {
-                warrant_ref.is_some()
+                node.side_effects != Some(SideEffects::None)
+                    || warrant_ref.is_some()
                     || extra.contains_key("governance")
                     || extra.get("requireApproval") == Some(&Value::Bool(true))
             }
@@ -39,7 +41,7 @@ impl FlowRunInput {
         self.replay
             .as_ref()
             .is_some_and(|seed| !seed.override_non_idempotent)
-            && is_non_idempotent_or_governed(node)
+            && requires_replay_override(node)
     }
 
     // Inspect every possible continuation, even ports a branch might not select.
@@ -48,7 +50,7 @@ impl FlowRunInput {
         pins: &BTreeMap<String, Value>,
         depth: usize,
     ) -> StepResult<()> {
-        if is_non_idempotent_or_governed(node) {
+        if requires_replay_override(node) {
             return Err(REFUSED);
         }
         match &node.kind {
@@ -110,6 +112,24 @@ impl FlowRunInput {
                 }
             }
         }
+        // Reverse topological order follows every incoming port without
+        // treating an earlier, unrelated branch as an ancestor.
+        let mut upstream = BTreeSet::new();
+        for node in graph.ordered.iter().rev() {
+            if graph.edges.iter().any(|edge| {
+                edge.from == node.id && (edge.to == start || upstream.contains(edge.to.as_str()))
+            }) {
+                upstream.insert(node.id.as_str());
+            }
+        }
+        if seed.seeded_steps.keys().any(|id| {
+            matches!(
+                id.as_str(),
+                "trigger" | "_definition" | "_replay" | "_consent"
+            ) || !upstream.contains(id.as_str())
+        }) {
+            return Err("INVALID_REPLAY");
+        }
         for (id, value) in &seed.seeded_steps {
             let envelope = value.as_object().is_some_and(|fields| {
                 (fields.contains_key("output") || fields.contains_key("error"))
@@ -134,30 +154,121 @@ mod tests {
     fn run(start: &str) -> FlowRunInput {
         serde_json::from_value(json!({
             "org_id":"org", "flow_slug":"replay", "flow_version_id":"v1", "run_record_id":"run",
-            "definition":{}, "trigger_event":{}, "replay":{"startFromNodeId":start,
-                "seededSteps":{"a":{"output":1,"status":"succeeded"},"b":{"error":{"code":"test"}},
-                               "c":{"output":3,"other":4},"d":{"status":"business-field"}}}
+            "definition":{}, "trigger_event":{}, "replay":{"startFromNodeId":start}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn replay_requires_an_explicit_read_or_a_safe_http_verb() {
+        let run = run("start");
+        for effects in ["none", "idempotent"] {
+            for mut spec in [
+                json!({"type":"http_request","method":"POST"}),
+                json!({"type":"http_request","method":"PUT"}),
+                json!({"type":"http_request","method":"patch"}),
+                json!({"type":"http_request","method":"DELETE"}),
+                json!({"type":"http_request","method":"CUSTOM"}),
+                json!({"type":"http_request","method":{"$expr":"trigger.method"}}),
+                json!({"type":"http_request","url":"https://example.test"}),
+                json!({"type":"cli","runnerQueue":"flows-runner-test","risk":"high"}),
+                json!({"type":"approval"}),
+                json!({"type":"agent","allowedTools":["read"],"maxSteps":1,"timeoutSec":2,"outputSchema":{}}),
+                json!({"type":"code"}),
+            ] {
+                spec["id"] = json!("start");
+                spec["sideEffects"] = json!(effects);
+                let node = serde_json::from_value(spec.clone()).unwrap();
+                assert!(run.refuses(&node), "{spec}");
+                assert_eq!(
+                    FlowRunInput::inspect_replay_node(&node, &BTreeMap::new(), 0),
+                    Err(REFUSED)
+                );
+            }
+        }
+        for method in ["gEt", "HEAD", "options"] {
+            let node =
+                serde_json::from_value(json!({"id":"start","type":"http_request","method":method}))
+                    .unwrap();
+            assert!(!run.refuses(&node));
+        }
+        let mut read = json!({"id":"start","type":"connect_tool","tool":"read","schemaHash":"pin"});
+        assert!(run.refuses(&serde_json::from_value(read.clone()).unwrap()));
+        read["sideEffects"] = json!("idempotent");
+        assert!(run.refuses(&serde_json::from_value(read.clone()).unwrap()));
+        read["sideEffects"] = json!("none");
+        assert!(!run.refuses(&serde_json::from_value(read).unwrap()));
+    }
+
+    #[test]
+    fn seeds_must_be_strict_ancestors_even_with_override() {
+        let nodes: Vec<NodeSpec> = serde_json::from_value(json!([
+            {"id":"a","type":"noop"},{"id":"b","type":"noop"},{"id":"start","type":"noop"},
+            {"id":"after","type":"noop"},{"id":"trigger","type":"noop"},{"id":"_definition","type":"noop"}
+        ])).unwrap();
+        let edges = serde_json::from_value::<Vec<_>>(json!([
+            {"from":"origin","port":"out","to":"a"},
+            {"from":"origin","port":"out","to":"b"},
+            {"from":"a","port":"out","to":"trigger"},
+            {"from":"trigger","port":"out","to":"_definition"},
+            {"from":"_definition","port":"out","to":"start"},
+            {"from":"start","port":"out","to":"after"}
+        ]))
+        .unwrap();
+        let graph = Graph::new("origin", &nodes, &edges, "primary").unwrap();
+        for id in [
+            "origin",
+            "trigger",
+            "_definition",
+            "b",
+            "start",
+            "after",
+            "unknown",
+        ] {
+            let mut input = run("start");
+            let seed = input.replay.as_mut().unwrap();
+            seed.override_non_idempotent = true;
+            seed.seeded_steps.insert("a".into(), json!(1));
+            seed.seeded_steps.insert(id.into(), json!(2));
+            let mut data = json!({"steps":{}});
+            assert_eq!(
+                input.start_nodes(&graph, "origin", &mut data),
+                Err("INVALID_REPLAY"),
+                "{id}"
+            );
+            assert_eq!(data, json!({"steps":{}}));
+        }
     }
 
     #[test]
     fn replay_preserves_envelopes_and_only_checks_downstream_steps() {
         let nodes: Vec<NodeSpec> = serde_json::from_value(json!([
             {"id":"before","type":"approval"},
+            {"id":"a","type":"noop"},{"id":"b","type":"noop"},
+            {"id":"c","type":"noop"},{"id":"d","type":"noop"},
             {"id":"start_here","type":"noop"},
-            {"id":"end","type":"http_request","url":"https://example.test"}
+            {"id":"end","type":"http_request","method":"GET","url":"https://example.test"}
         ]))
         .unwrap();
         let edges = serde_json::from_value::<Vec<_>>(json!([
-            {"from":"before","port":"approved","to":"start_here"},
+            {"from":"before","port":"approved","to":"a"},
+            {"from":"a","port":"out","to":"b"},
+            {"from":"b","port":"out","to":"c"},
+            {"from":"c","port":"out","to":"d"},
+            {"from":"d","port":"out","to":"start_here"},
             {"from":"start_here","port":"out","to":"end"}
         ]))
         .unwrap();
         let graph = Graph::new("trigger", &nodes, &edges, "primary").unwrap();
         let mut data = json!({"steps":{}});
+        let mut input = run("start_here");
+        input.replay.as_mut().unwrap().seeded_steps = serde_json::from_value(json!({
+            "a":{"output":1,"status":"succeeded"},"b":{"error":{"code":"test"}},
+            "c":{"output":3,"other":4},"d":{"status":"business-field"}
+        }))
+        .unwrap();
         assert_eq!(
-            run("start_here").start_nodes(&graph, "trigger", &mut data),
+            input.start_nodes(&graph, "trigger", &mut data),
             Ok(BTreeSet::from(["start_here"]))
         );
         assert_eq!(

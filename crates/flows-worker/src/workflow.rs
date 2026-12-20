@@ -366,6 +366,10 @@ impl FlowRun {
             result => result.map_err(termination)?.unwrap_or_default(),
         };
         crate::control_plane::sanitize_output(&mut output);
+        if ctx.info().parent().is_some() {
+            // A parent cannot shrink a result already committed to child history.
+            output = exec.child_value(output).await.map_err(termination)?;
+        }
         Ok(json!({"status":"succeeded","output":output}))
     }
 }

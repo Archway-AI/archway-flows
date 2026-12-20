@@ -51,6 +51,8 @@ pub(super) async fn sync(
     let req: ScheduleRequest = bridge.decode(uri.path(), &headers, &body)?;
     let org_id = signal_org(&headers, Some(req.org_id))?;
     if org_id.contains(':')
+        || req.schedule_id.contains(':')
+        || req.flow_id.contains(':')
         || [
             &req.schedule_id,
             &req.flow_id,

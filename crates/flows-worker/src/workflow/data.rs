@@ -4,9 +4,11 @@ use flows_data::{DEFAULT_EXTERNALIZE_THRESHOLD_BYTES, TransformSpec};
 use flows_kernel::{
     expr::{expr_uses_trigger, extract_step_refs, parse_expr},
     ir::{Config, NodeKind, NodeSpec},
+    validate::dedupe_field_expr,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 const INVALID: &str = "DATA_ERROR";
 const TRANSFORM_FIELDS: &[&str] = &["fields", "pick", "omit", "merge", "rename"];
@@ -101,6 +103,11 @@ fn operation(kind: &NodeKind, data: &Value) -> StepResult<ShapeOperation> {
             }
         }
         NodeKind::Dedupe(config) => {
+            let field_expr = config
+                .get("field")
+                .map(dedupe_field_expr)
+                .transpose()
+                .map_err(|_| INVALID)?;
             let key_expr = match field(config, &["keyExpr", "key"]) {
                 Some(Value::String(source)) => source.clone(),
                 Some(value) => value
@@ -108,10 +115,7 @@ fn operation(kind: &NodeKind, data: &Value) -> StepResult<ShapeOperation> {
                     .and_then(Value::as_str)
                     .ok_or(INVALID)?
                     .to_owned(),
-                None => format!(
-                    "loop.item.{}",
-                    config.get("field").and_then(Value::as_str).ok_or(INVALID)?
-                ),
+                None => field_expr.ok_or(INVALID)?,
             };
             let ctx = context(&json!({"$expr":key_expr}), data)?;
             let scope_key = field(config, &["scopeKey", "scope"])
@@ -139,6 +143,13 @@ fn operation(kind: &NodeKind, data: &Value) -> StepResult<ShapeOperation> {
         },
         _ => return Err("UNSUPPORTED_NODE"),
     })
+}
+
+fn shape_input_summary(request: &ShapeInput) -> StepResult<Value> {
+    // Stream the activity JSON into the digest without copying the input or context.
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, request).map_err(|_| INVALID)?;
+    Ok(json!({"requestSha256":hex::encode(digest.finalize())}))
 }
 
 impl<W: State> Execution<'_, W> {
@@ -190,11 +201,64 @@ impl<W: State> Execution<'_, W> {
             operation(&node.kind, data)?
         };
         let request = ShapeInput { org_id, operation };
-        step.input = json!(request);
+        step.input = shape_input_summary(&request)?;
         self.ctx
             .execute_activity(FlowActivities::shape_data, request, options)
             .await
             .map(Output::out)
             .map_err(|e| step.activity_error(e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedupe_field_rejects_expressions_before_parsing_the_key() {
+        let mut config = Config::new();
+        config.insert("items".into(), json!([]));
+        config.insert("field".into(), json!("_account.User2.id_3"));
+        let prepare = |config: &Config| operation(&NodeKind::Dedupe(config.clone()), &json!({}));
+        let ShapeOperation::Dedupe { key_expr, .. } = prepare(&config).unwrap() else {
+            panic!("expected dedupe");
+        };
+        assert_eq!(key_expr, "loop.item._account.User2.id_3");
+        for field in [
+            "a-b",
+            "a+b",
+            "a.__proto__",
+            "constructor",
+            "prototype.id",
+            "id ",
+            "lower(id)",
+        ] {
+            config.insert("field".into(), json!(field));
+            assert_eq!(prepare(&config).err(), Some("DATA_ERROR"));
+        }
+        config.insert("keyExpr".into(), json!("lower(loop.item.id)"));
+        assert_eq!(prepare(&config).err(), Some("DATA_ERROR"));
+        config.remove("field");
+        assert!(prepare(&config).is_ok());
+    }
+
+    #[test]
+    fn shape_step_input_is_compact_and_distinguishes_same_size_payloads() {
+        let summary = |id, version| {
+            shape_input_summary(&ShapeInput {
+                org_id: "org".into(),
+                operation: ShapeOperation::Transform {
+                    input: json!({"id":id,"body":"a".repeat(65_536)}),
+                    ctx: json!({"vars":{"version":version,"detail":"b".repeat(65_536)}}),
+                    spec: TransformSpec::default(),
+                },
+            })
+            .unwrap()
+        };
+        let stored = summary(1, 1);
+        assert!(serde_json::to_vec(&stored).unwrap().len() < 256);
+        assert_eq!(stored, summary(1, 1));
+        assert_ne!(stored, summary(2, 1));
+        assert_ne!(stored, summary(1, 2));
     }
 }

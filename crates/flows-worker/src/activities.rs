@@ -24,7 +24,8 @@ mod request;
 #[cfg(test)]
 mod tests;
 
-pub use data::{ExternalizeInput, HydrateInput, ShapeInput, ShapeOperation};
+pub(crate) use data::combine_batches;
+pub use data::{ExternalizeInput, ExternalizeRequest, HydrateInput, ShapeInput, ShapeOperation};
 use data::{data_error, hydrate};
 pub use request::HttpInput;
 
@@ -372,9 +373,15 @@ async fn execute_governed_tool(
 
 impl FlowActivities {
     async fn externalize(&self, org_id: &str, value: Value) -> Result<Value, ActivityError> {
-        externalize_if_large(&*self.blob_store, org_id, value, self.blob_threshold_bytes)
-            .await
-            .map_err(data_error)
+        externalize_if_large(
+            &*self.blob_store,
+            org_id,
+            value,
+            self.blob_threshold_bytes
+                .min(DEFAULT_EXTERNALIZE_THRESHOLD_BYTES),
+        )
+        .await
+        .map_err(data_error)
     }
 }
 
@@ -384,16 +391,16 @@ impl FlowActivities {
     pub async fn externalize_blob(
         self: Arc<Self>,
         _ctx: ActivityContext,
-        input: ExternalizeInput,
+        input: ExternalizeRequest,
     ) -> Result<Value, ActivityError> {
-        externalize_if_large(
-            &*self.blob_store,
-            &input.org_id,
-            input.value,
-            input.threshold_bytes.unwrap_or(self.blob_threshold_bytes),
-        )
-        .await
-        .map_err(data_error)
+        input
+            .execute(
+                &*self.blob_store,
+                self.blob_threshold_bytes
+                    .min(DEFAULT_EXTERNALIZE_THRESHOLD_BYTES),
+            )
+            .await
+            .map_err(data_error)
     }
 
     #[activity(name = "blob.hydrate")]
@@ -533,7 +540,8 @@ impl FlowActivities {
             &*self.blob_store,
             &org_id,
             result.output,
-            self.blob_threshold_bytes,
+            self.blob_threshold_bytes
+                .min(DEFAULT_EXTERNALIZE_THRESHOLD_BYTES),
         )
         .await
         .map_err(|error| {

@@ -47,8 +47,10 @@ fn prepare_request(org_id: &str, node: &NodeSpec, data: &Value) -> StepResult<Ht
         }
     }
     // Recheck dynamic header values before committing an activity input to history.
-    flows_kernel::validate::secrets::inspect(&json!({"type":"http_request", "headers":values}))
-        .map_err(|_| "INVALID_CONFIG")?;
+    flows_kernel::validate::secrets::inspect(
+        &json!({"nodes":[{"type":"http_request", "headers":values}]}),
+    )
+    .map_err(|_| "INVALID_CONFIG")?;
     let side_effects = if needs_idempotency_key(node) {
         Some(SideEffects::NonIdempotent)
     } else {
@@ -99,6 +101,49 @@ impl<W: State> Execution<'_, W> {
 mod tests {
     use super::*;
     use crate::workflow::FlowRunInput;
+
+    #[test]
+    fn write_guards_override_labels_before_scheduling() {
+        let run: FlowRunInput = serde_json::from_value(json!({
+            "org_id":"org", "flow_slug":"test", "flow_version_id":"v1", "run_record_id":"run",
+            "definition":{}, "trigger_event":{}
+        }))
+        .unwrap();
+        let data = json!({"trigger":{"method":"GET","id":"once"}});
+        for effects in ["none", "idempotent"] {
+            for mut spec in [
+                json!({"type":"cli","runnerQueue":"flows-runner-test","risk":"high"}),
+                json!({"type":"http_request","method":"post"}),
+                json!({"type":"http_request","method":"PATCH"}),
+                json!({"type":"http_request","method":{"$expr":"trigger.method"}}),
+                json!({"type":"http_request"}),
+            ] {
+                spec["id"] = json!("write");
+                spec["url"] = json!("https://example.test");
+                spec["sideEffects"] = json!(effects);
+                spec["retry"] = json!({"maxAttempts":7});
+                let node = serde_json::from_value(spec.clone()).unwrap();
+                assert_eq!(
+                    idempotency_key(&node, &data),
+                    Err("MISSING_IDEMPOTENCY_KEY")
+                );
+                spec["idempotencyKey"] = json!({"$expr":"trigger.id"});
+                let node = serde_json::from_value(spec.clone()).unwrap();
+                assert_eq!(
+                    run.options(Some(&node))
+                        .retry_policy
+                        .unwrap()
+                        .maximum_attempts(),
+                    1
+                );
+                if spec["type"] == "http_request" {
+                    let input = prepare_request("org", &node, &data).unwrap();
+                    assert_eq!(input.side_effects, Some(SideEffects::NonIdempotent));
+                    assert_eq!(json!(input.headers)["idempotency-key"], "once");
+                }
+            }
+        }
+    }
 
     #[test]
     fn inferred_writes_require_a_key_and_keep_references_in_the_activity_payload() {

@@ -607,25 +607,48 @@ fn http_method(node: &NodeSpec) -> Option<&str> {
     let NodeKind::HttpRequest { extra, .. } = &node.kind else {
         return None;
     };
-    match extra.get("method") {
-        None if extra.contains_key("url") => Some("GET"),
-        method => method?.as_str(),
-    }
+    extra.get("method")?.as_str()
+}
+
+/// Only a literal read method is safe to replay. A runtime default or
+/// expression does not establish that the pinned definition is a read.
+pub fn is_read_only_http(node: &NodeSpec) -> bool {
+    http_method(node).is_some_and(|method| {
+        ["GET", "HEAD", "OPTIONS"]
+            .iter()
+            .any(|verb| method.eq_ignore_ascii_case(verb))
+    })
 }
 
 pub fn needs_idempotency_key(node: &NodeSpec) -> bool {
-    if let Some(effects) = node.side_effects {
-        return effects == SideEffects::NonIdempotent;
+    if node.side_effects == Some(SideEffects::NonIdempotent) {
+        return true;
     }
     match node.kind {
         NodeKind::Cli { .. } => true,
-        NodeKind::HttpRequest { .. } => !http_method(node).is_some_and(|method| {
-            ["GET", "HEAD", "OPTIONS"]
-                .iter()
-                .any(|verb| method.eq_ignore_ascii_case(verb))
-        }),
+        NodeKind::HttpRequest { .. } if !is_read_only_http(node) => {
+            // Explicitly idempotent PUT/DELETE may retry, but still mutate state.
+            !(node.side_effects == Some(SideEffects::Idempotent)
+                && http_method(node).is_some_and(|method| {
+                    method.eq_ignore_ascii_case("PUT") || method.eq_ignore_ascii_case("DELETE")
+                }))
+        }
         _ => false,
     }
+}
+
+/// The field shorthand accepts only plain identifiers. The expression language
+/// also allows hyphens in path segments, so exclude them here.
+pub fn dedupe_field_expr(field: &Value) -> Result<String, &'static str> {
+    const PREFIX: &str = "loop.item.";
+    let path = field.as_str().ok_or("INVALID_FIELD")?;
+    if path.len() > expr::MAX_EXPR_LEN - PREFIX.len()
+        || path.contains('-')
+        || !path.split('.').all(filter::valid_segment)
+    {
+        return Err("INVALID_FIELD");
+    }
+    Ok(format!("{PREFIX}{path}"))
 }
 
 fn node_config(
@@ -655,6 +678,18 @@ fn node_config(
         }
     }
     match &node.kind {
+        NodeKind::Dedupe(config) => {
+            if let Some(field) = config.get("field")
+                && let Err(code) = dedupe_field_expr(field)
+            {
+                report.error(
+                    code,
+                    &format!("{path}.field"),
+                    id,
+                    "Expected a plain dot-separated item path.",
+                );
+            }
+        }
         NodeKind::Agent {
             allowed_tools,
             max_steps,

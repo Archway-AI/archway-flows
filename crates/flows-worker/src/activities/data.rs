@@ -1,9 +1,10 @@
 use std::collections::BTreeSet;
 
 use flows_data::{
-    AggregateSpec, BlobStore, DataError, DedupeDecision, DedupeStore, SortKey, SplitOutSpec,
-    TransformSpec, aggregate, compare_datasets, dedupe_items, hash_dedupe_key, hydrate_if_ref,
-    limit_items, sort_items, split_out, transform,
+    AggregateSpec, BlobStore, DEFAULT_EXTERNALIZE_THRESHOLD_BYTES, DataError, DedupeDecision,
+    DedupeStore, SortKey, SplitOutSpec, TransformSpec, aggregate, compare_datasets, dedupe_items,
+    externalize_if_large, hash_dedupe_key, hydrate_if_ref, limit_items, sort_items, split_out,
+    transform,
 };
 use flows_kernel::{
     canonical::{CANONICAL_MAX_BYTES, CANONICAL_MAX_DEPTH, CanonicalError},
@@ -20,6 +21,62 @@ pub struct ExternalizeInput {
     pub org_id: String,
     pub value: Value,
     pub threshold_bytes: Option<usize>,
+}
+
+// The ordinary blob.externalize payload stays wire-compatible. Large batches
+// must be joined inside the activity so their contents never return to history.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ExternalizeRequest {
+    Value(ExternalizeInput),
+    ForEach { org_id: String, batches: Vec<Value> },
+}
+
+impl From<ExternalizeInput> for ExternalizeRequest {
+    fn from(input: ExternalizeInput) -> Self {
+        Self::Value(input)
+    }
+}
+
+pub(crate) fn combine_batches(batches: Vec<Value>) -> Result<Value, DataError> {
+    let batch_count = batches.len();
+    let mut results = Vec::new();
+    for batch in batches {
+        results.extend(items(batch)?);
+    }
+    let mut output = json!({"count":results.len(),"batchCount":batch_count});
+    output["results"] = Value::Array(results);
+    Ok(output)
+}
+
+impl ExternalizeRequest {
+    pub(crate) async fn execute(
+        self,
+        store: &dyn BlobStore,
+        default: usize,
+    ) -> Result<Value, DataError> {
+        let input = match self {
+            Self::Value(input) => input,
+            Self::ForEach {
+                org_id,
+                mut batches,
+            } => {
+                for batch in &mut batches {
+                    *batch = hydrate_if_ref(store, &org_id, batch.take()).await?;
+                }
+                ExternalizeInput {
+                    org_id,
+                    value: combine_batches(batches)?,
+                    threshold_bytes: None,
+                }
+            }
+        };
+        let threshold = input
+            .threshold_bytes
+            .unwrap_or(default)
+            .min(DEFAULT_EXTERNALIZE_THRESHOLD_BYTES);
+        externalize_if_large(store, &input.org_id, input.value, threshold).await
+    }
 }
 
 #[derive(Serialize, Deserialize)]

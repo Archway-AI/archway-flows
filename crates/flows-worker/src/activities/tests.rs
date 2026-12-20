@@ -321,3 +321,21 @@ async fn large_blob_can_be_projected_without_returning_the_dataset() {
     }
     assert_eq!(input, json!([{"id":2}]));
 }
+
+#[tokio::test]
+async fn externalization_cannot_be_disabled_by_an_oversized_threshold() {
+    let store = InMemoryBlobStore::new();
+    for threshold_bytes in [Some(usize::MAX), None, Some(1)] {
+        let value = json!("x".repeat(DEFAULT_EXTERNALIZE_THRESHOLD_BYTES - 1));
+        let output = ExternalizeRequest::Value(ExternalizeInput {
+            org_id: "org".into(),
+            value: value.clone(),
+            threshold_bytes,
+        })
+        .execute(&store, usize::MAX)
+        .await
+        .unwrap();
+        assert!(output.get("$blobRef").is_some());
+        assert_eq!(hydrate_if_ref(&store, "org", output).await.unwrap(), value);
+    }
+}

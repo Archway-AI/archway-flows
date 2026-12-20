@@ -212,7 +212,7 @@ async fn webhooks(h: &Harness) -> TestResult<()> {
     ]));
     let request = start_request(id, definition, json!({"id":"test","status":201}));
     let response: Value = h
-        .signed(path, request)
+        .signed(path, request.clone())
         .send()
         .await?
         .error_for_status()?
@@ -226,6 +226,22 @@ async fn webhooks(h: &Harness) -> TestResult<()> {
     let description = handle.describe(Default::default()).await?;
     assert_eq!(response["runId"], description.run_id());
     assert_eq!(description.status(), WorkflowExecutionStatus::Running);
+    for route in ["/workflows/start", path] {
+        let mut foreign = request.clone();
+        foreign["orgId"] = json!("other");
+        let denied = h.signed(route, foreign).send().await?;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{route}");
+        assert!(!denied.text().await?.contains(description.run_id()));
+    }
+    let duplicate: Value = h
+        .signed("/workflows/start", request)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(duplicate["alreadyExists"], true);
+    assert_eq!(duplicate["runId"], description.run_id());
     let run = h.finish(id).await?;
     assert_eq!(run.output, "finished");
     assert_eq!(run.step("first")["output_json"]["responded"], true);

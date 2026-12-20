@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::activities::{ExternalizeInput, ExternalizeRequest, FlowActivities, combine_batches};
+use flows_data::{BlobRefEnvelope, DEFAULT_EXTERNALIZE_THRESHOLD_BYTES};
 use flows_kernel::{
     expr::{extract_step_refs, parse_expr},
     ir::{Config, EdgeSpec, InlineBody, NodeSpec},
@@ -10,8 +12,8 @@ use serde_json::{Value, json};
 use temporalio_macros::{workflow, workflow_methods};
 use temporalio_sdk::{
     ChildWorkflowCancellationType, ChildWorkflowExecutionError, ChildWorkflowOptions,
-    ParentClosePolicy, SyncWorkflowContext, WorkflowCancellationToken, WorkflowContext,
-    WorkflowContextView, WorkflowIdReusePolicy, WorkflowResult,
+    LocalActivityOptions, ParentClosePolicy, SyncWorkflowContext, WorkflowCancellationToken,
+    WorkflowContext, WorkflowContextView, WorkflowIdReusePolicy, WorkflowResult,
 };
 
 use super::{
@@ -255,7 +257,7 @@ impl FlowBatchChild {
     }
 
     #[run]
-    pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<Vec<Value>> {
+    pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<Value> {
         let mut input = ctx
             .state_mut(|s| s.input.take())
             .ok_or_else(|| termination(INVALID))?;
@@ -295,7 +297,47 @@ impl FlowBatchChild {
                 s.state.consumed_approvals.clear();
             });
         }
-        Ok(results)
+        exec.child_value(Value::Array(results))
+            .await
+            .map_err(termination)
+    }
+}
+
+enum ChildOutput {
+    Inline(Value),
+    Store(ExternalizeRequest),
+}
+
+impl ChildOutput {
+    fn new(org: &str, value: Value) -> StepResult<Self> {
+        if serde_json::to_vec(&value).map_err(|_| "DATA_ERROR")?.len()
+            <= DEFAULT_EXTERNALIZE_THRESHOLD_BYTES
+        {
+            return Ok(Self::Inline(value));
+        }
+        Ok(Self::Store(
+            ExternalizeInput {
+                org_id: org.into(),
+                value,
+                threshold_bytes: None,
+            }
+            .into(),
+        ))
+    }
+
+    fn for_each(org: &str, batches: Vec<Value>) -> StepResult<Self> {
+        if batches.iter().any(|batch| batch.get("$blobRef").is_some()) {
+            return Ok(Self::Store(ExternalizeRequest::ForEach {
+                org_id: org.into(),
+                batches,
+            }));
+        }
+        Self::new(org, combine_batches(batches).map_err(|_| INVALID)?)
+    }
+
+    fn subflow(org: &str, mut result: Value) -> StepResult<Self> {
+        let value = result.get_mut("output").map(Value::take).unwrap_or(result);
+        Self::new(org, value)
     }
 }
 
@@ -327,6 +369,40 @@ fn size(extra: &Config, key: &str, default: usize, max: u64) -> StepResult<usize
 }
 
 impl<W: State> Execution<'_, W> {
+    pub(super) async fn child_value(&self, value: Value) -> StepResult<Value> {
+        self.persist_child(ChildOutput::new(&self.run.org_id, value)?)
+            .await
+    }
+
+    async fn persist_child(&self, output: ChildOutput) -> StepResult<Value> {
+        let request = match output {
+            ChildOutput::Inline(value) => return Ok(value),
+            ChildOutput::Store(request) => request,
+        };
+        // A remote activity would put its entire input into ActivityTaskScheduled.
+        // Only the compact result belongs in the local activity marker.
+        let options = LocalActivityOptions::builder()
+            .schedule_to_close_timeout(self.run.timeout())
+            .include_arguments_in_marker(false)
+            .cancellation_token(self.cancel.clone())
+            .build();
+        let value = self
+            .ctx
+            .execute_local_activity(FlowActivities::externalize_blob, request, options)
+            .await
+            .map_err(|_| "BLOB_EXTERNALIZATION_FAILED")?;
+        let envelope = BlobRefEnvelope::deserialize(&value).map_err(|_| "INVALID_BLOB_REF")?;
+        if envelope.blob_ref.org_id != self.run.org_id
+            || serde_json::to_vec(&value)
+                .map_err(|_| "INVALID_BLOB_REF")?
+                .len()
+                >= 256
+        {
+            return Err("INVALID_BLOB_REF");
+        }
+        Ok(value)
+    }
+
     pub(super) async fn for_each(
         &self,
         body: Option<&InlineBody>,
@@ -338,7 +414,7 @@ impl<W: State> Execution<'_, W> {
         let batch_size = size(extra, "batchSize", 25, 100)?;
         let concurrency = size(extra, "maxConcurrency", 5, 20)?;
         let batches = items.len().div_ceil(batch_size);
-        let mut results = Vec::with_capacity(items.len());
+        let mut results = Vec::with_capacity(batches);
         step.input =
             json!({"count":items.len(),"batchSize":batch_size,"maxConcurrency":concurrency});
         if !items.is_empty() {
@@ -384,13 +460,15 @@ impl<W: State> Execution<'_, W> {
                     }
                 }
                 for output in outputs {
-                    results.extend(output?);
+                    results.push(output?);
                 }
             }
         }
         Ok(Output {
             port: "after_loop".into(),
-            value: json!({"count":items.len(),"batchCount":batches,"results":results}),
+            value: self
+                .persist_child(ChildOutput::for_each(&self.run.org_id, results)?)
+                .await?,
         })
     }
 
@@ -410,7 +488,8 @@ impl<W: State> Execution<'_, W> {
             .map_err(|_| "CHILD_START_FAILED")?;
         let value = if wait {
             let result = child.result().await.map_err(child_error)?;
-            result.get("output").cloned().unwrap_or(result)
+            self.persist_child(ChildOutput::subflow(&self.run.org_id, result)?)
+                .await?
         } else {
             json!({"workflowId":id,"started":true,"waitForResult":false})
         };

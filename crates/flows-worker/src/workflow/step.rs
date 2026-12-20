@@ -147,7 +147,7 @@ const NON_RETRYABLE: &[&str] = &[
 ];
 
 impl FlowRunInput {
-    fn timeout(&self) -> Duration {
+    pub(super) fn timeout(&self) -> Duration {
         Duration::from_secs(self.activity_timeout_sec.unwrap_or(90).max(1))
     }
 

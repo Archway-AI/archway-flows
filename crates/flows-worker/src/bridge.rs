@@ -215,26 +215,37 @@ async fn start_workflow(
     };
     let mut response =
         json!({"workflowId":req.workflow_id,"runId":run_id,"alreadyExists":duplicate});
-    if let Some(timeout) = sync_timeout {
-        let mut info = bridge
-            .client
-            .get_workflow_handle::<RunMarker>(req.workflow_id)
-            .info()
-            .clone();
-        info.run_id = Some(run_id);
-        let handle = WorkflowHandle::new(bridge.client.clone(), info);
-        let webhook = tokio::time::timeout(timeout, async {
-            // A duplicate workflow ID may belong to a different organization.
-            if duplicate {
-                check_owner(&handle, &org_id).await?;
-            }
-            await_webhook(&handle).await
-        })
-        .await
-        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)??;
-        response["response"] = json!(webhook);
+    if !duplicate && sync_timeout.is_none() {
+        return Ok(Json(response));
     }
-    Ok(Json(response))
+    // Check ownership and read any webhook from the exact run being returned.
+    let mut info = bridge
+        .client
+        .get_workflow_handle::<RunMarker>(req.workflow_id)
+        .info()
+        .clone();
+    info.run_id = Some(run_id);
+    let handle = WorkflowHandle::new(bridge.client.clone(), info);
+    let finish = async {
+        if duplicate {
+            check_owner(&handle, &org_id).await?;
+        }
+        if sync_timeout.is_some() {
+            response["response"] = json!(await_webhook(&handle).await?);
+        }
+        Ok(Json(response))
+    };
+    match sync_timeout {
+        Some(timeout) => tokio::time::timeout(timeout, finish)
+            .await
+            .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?,
+        None => finish.await,
+    }
+}
+
+fn webhook_poll_delay(attempt: usize) -> Duration {
+    let millis = [25, 50, 100, 250].get(attempt).copied().unwrap_or(500);
+    Duration::from_millis(millis)
 }
 
 async fn await_webhook(
@@ -242,11 +253,13 @@ async fn await_webhook(
 ) -> Result<WebhookResponse, StatusCode> {
     let query = || handle.query(FlowRun::webhook_response, (), Default::default());
     let poll = async {
+        let mut attempt = 0;
         loop {
             if let Ok(Some(response)) = query().await {
                 return response;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(webhook_poll_delay(attempt)).await;
+            attempt += 1;
         }
     };
     let mut result = tokio::select! {
@@ -538,8 +551,19 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{body::Body, http::Request};
+    use prost::Message;
     use std::sync::Arc;
     use temporalio_client::callback_based::{CallbackBasedGrpcService, GrpcSuccessResponse};
+    use tower::ServiceExt;
+
+    #[test]
+    fn webhook_polling_backs_off_and_caps_at_half_a_second() {
+        for (attempt, millis) in [25, 50, 100, 250, 500, 500, 500].into_iter().enumerate() {
+            assert_eq!(webhook_poll_delay(attempt), Duration::from_millis(millis));
+        }
+        assert_eq!(webhook_poll_delay(usize::MAX), Duration::from_millis(500));
+    }
 
     #[test]
     fn decision_uses_only_nonempty_agreeing_org_ids() {
@@ -565,16 +589,56 @@ mod tests {
     }
 
     async fn stub_bridge() -> Result<Bridge, Error> {
+        use temporalio_common::protos::{
+            coresdk::AsJsonPayloadExt,
+            temporal::api::{
+                common::v1::WorkflowExecution,
+                workflow::v1::WorkflowExecutionInfo,
+                workflowservice::v1::{
+                    DescribeWorkflowExecutionResponse, QueryWorkflowRequest, QueryWorkflowResponse,
+                },
+            },
+        };
+
         crate::init_crypto_provider();
         let options = ConnectionOptions::new(Url::parse("http://localhost:7233")?)
             .dns_load_balancing(None)
             .service_override(CallbackBasedGrpcService {
                 callback: Arc::new(|request| {
                     Box::pin(async move {
-                        assert_eq!(request.rpc, "GetSystemInfo");
+                        let proto = match request.rpc.as_str() {
+                            "GetSystemInfo" | "CreateSchedule" => Vec::new(),
+                            "StartWorkflowExecution" => {
+                                return Err(temporalio_client::tonic::Status::already_exists(
+                                    "duplicate",
+                                ));
+                            }
+                            "DescribeWorkflowExecution" => DescribeWorkflowExecutionResponse {
+                                workflow_execution_info: Some(WorkflowExecutionInfo {
+                                    execution: Some(WorkflowExecution {
+                                        workflow_id: "shared".into(),
+                                        run_id: "existing".into(),
+                                    }),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }
+                            .encode_to_vec(),
+                            "QueryWorkflow" => {
+                                let query = QueryWorkflowRequest::decode(request.proto).unwrap();
+                                assert_eq!(query.execution.unwrap().run_id, "existing");
+                                assert_eq!(query.query.unwrap().query_type, "org_id");
+                                QueryWorkflowResponse {
+                                    query_result: Some("shop".as_json_payload().unwrap().into()),
+                                    ..Default::default()
+                                }
+                                .encode_to_vec()
+                            }
+                            rpc => panic!("unexpected RPC {rpc}"),
+                        };
                         Ok(GrpcSuccessResponse {
                             headers: HeaderMap::new(),
-                            proto: Vec::new(),
+                            proto,
                         })
                     })
                 }),
@@ -587,6 +651,56 @@ mod tests {
             poll_interval_sec: None,
             activity_timeout_sec: None,
         })
+    }
+
+    #[tokio::test]
+    async fn async_duplicate_start_only_returns_the_run_to_its_owner() -> Result<(), Error> {
+        let bridge = stub_bridge().await?;
+        for (org, expected) in [("other", StatusCode::FORBIDDEN), ("shop", StatusCode::OK)] {
+            let body = json!({
+                "workflowId":"shared", "orgId":org, "flowSlug":"daily",
+                "flowVersionId":"v1", "runRecordId":"record", "definition":{}, "event":{}
+            });
+            let status = signed_post(&bridge, "/workflows/start", body).await?;
+            assert_eq!(status, expected, "{org}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn schedule_sync_rejects_colons_in_each_id_component() -> Result<(), Error> {
+        let bridge = stub_bridge().await?;
+        let definition = json!({
+            "schema":"archway.flows.definition.v1", "slug":"daily", "title":"Daily",
+            "tenant":{"connectProfileSlug":"store-primary"}, "trigger":{"type":"manual","id":"start"},
+            "nodes":[{"id":"done","type":"noop"}], "edges":[{"from":"start","port":"out","to":"done"}]
+        });
+        assert!(flows_kernel::validate_flow_value(&definition).valid);
+        for field in ["scheduleId", "flowId"] {
+            let mut body = json!({
+                "orgId":"shop", "scheduleId":"daily", "flowId":"orders", "flowSlug":"daily",
+                "flowVersionId":"v1", "cron":"0 3 * * *", "definition":definition
+            });
+            body[field] = json!("part:part");
+            let status = signed_post(&bridge, "/schedules/sync", body).await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{field}");
+        }
+        Ok(())
+    }
+
+    async fn signed_post(bridge: &Bridge, path: &str, body: Value) -> Result<StatusCode, Error> {
+        let bytes = serde_json::to_vec(&body)?;
+        let signature = crate::control_plane::sign_internal_request(
+            &bridge.secret,
+            "POST",
+            path,
+            &bytes,
+            unix_secs_now(),
+        );
+        let request = Request::post(path)
+            .header("x-archway-internal-signature", signature)
+            .body(Body::from(bytes))?;
+        Ok(router(bridge.clone()).oneshot(request).await?.status())
     }
 
     #[tokio::test]
@@ -623,11 +737,7 @@ mod tests {
 
     #[tokio::test]
     async fn bridge_limits_request_bodies_to_one_mib() -> Result<(), Error> {
-        use axum::{
-            body::Body,
-            http::{Method, Request},
-        };
-        use tower::ServiceExt;
+        use axum::http::Method;
 
         let app = router(stub_bridge().await?);
         for (method, path) in [

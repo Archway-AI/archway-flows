@@ -193,7 +193,7 @@ fn only_a_read_clears_a_wait() {
     for refresh in [
         json!({"id":"refresh","type":"http_request","method":"gEt"}),
         json!({"id":"refresh","type":"http_request","method":"HEAD"}),
-        json!({"id":"refresh","type":"http_request","sideEffects":"none"}),
+        json!({"id":"refresh","type":"http_request","method":"GET","sideEffects":"none"}),
     ] {
         expect_stale(&[wait.clone(), refresh, check.clone()], &[]);
     }
@@ -201,7 +201,10 @@ fn only_a_read_clears_a_wait() {
         json!({"id":"run","type":"subflow"}),
         json!({"id":"run","type":"http_request","method":"OPTIONS"}),
         json!({"id":"run","type":"http_request","idempotencyKey":{"$expr":"trigger.id"}}),
-        json!({"id":"run","type":"http_request","method":"POST","sideEffects":"idempotent"}),
+        json!({"id":"run","type":"http_request","method":"POST","sideEffects":"idempotent",
+            "idempotencyKey":{"$expr":"trigger.id"}}),
+        json!({"id":"run","type":"http_request","method":"PATCH","sideEffects":"none",
+            "idempotencyKey":{"$expr":"trigger.id"}}),
         json!({"id":"run","type":"http_request","method":"GET","sideEffects":"non_idempotent",
             "idempotencyKey":{"$expr":"trigger.id"}}),
     ] {
@@ -232,7 +235,7 @@ fn refresh_inputs_can_use_trigger_fields_while_stale() {
 fn refresh_clears_only_success_edges_and_stale_paths_survive_joins() {
     for kind in ["query", "refresh_entity", "connect_tool", "http_request"] {
         for (pause, exit) in [("wait", "out"), ("hold_until", "matched")] {
-            let def = flow(
+            let mut def = flow(
                 json!([
                     {"id":"pause","type":pause},
                     {"id":"fetch","type":kind,"tool":"read","sideEffects":"none",
@@ -252,6 +255,9 @@ fn refresh_clears_only_success_edges_and_stale_paths_survive_joins() {
                     edge("failed", "true", "joined")
                 ]),
             );
+            if kind == "http_request" {
+                def["nodes"][1]["method"] = json!("GET");
+            }
             expect_stale_graph(&def, &["failed", "joined"]);
         }
     }
@@ -260,7 +266,7 @@ fn refresh_clears_only_success_edges_and_stale_paths_survive_joins() {
 #[test]
 fn continued_refresh_cannot_guarantee_freshness_on_any_exit() {
     for kind in ["query", "refresh_entity", "connect_tool", "http_request"] {
-        let def = flow(
+        let mut def = flow(
             json!([
                 {"id":"pause","type":"hold_until"},
                 {"id":"fetch","type":kind,"tool":"read","sideEffects":"none",
@@ -276,6 +282,9 @@ fn continued_refresh_cannot_guarantee_freshness_on_any_exit() {
                 edge("fetch", "error", "failed")
             ]),
         );
+        if kind == "http_request" {
+            def["nodes"][1]["method"] = json!("GET");
+        }
         expect_stale_graph(&def, &["next", "failed"]);
     }
 }

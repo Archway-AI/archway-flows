@@ -339,7 +339,7 @@ pub(super) async fn http(h: &Harness, mock: &Mock, store: &dyn BlobStore) -> Tes
 
     for id in ["metadata", "loopback"] {
         let definition = flow(json!([{
-            "id":"blocked","type":"http_request","url":mock.url(&format!("/{id}"))
+            "id":"blocked","type":"http_request","method":"GET","url":mock.url(&format!("/{id}"))
         }]));
         h.start(id, definition, json!({}), json!({})).await?;
         failed(h, id, "SSRF_BLOCKED").await?;
@@ -347,7 +347,7 @@ pub(super) async fn http(h: &Harness, mock: &Mock, store: &dyn BlobStore) -> Tes
 
     let order = externalize_if_large(store, ORG, json!({"id":42}), 0).await?;
     let write = flow(json!([
-        {"id":"write","type":"http_request","method":"POST","url":mock.url("/write"),
+        {"id":"write","type":"http_request","method":"POST","sideEffects":"idempotent","url":mock.url("/write"),
          "idempotencyKey":{"$expr":"trigger.id"},"body":{"order":{"$expr":"trigger.order"}},
          "retry":{"maxAttempts":5},"onError":{"strategy":"continue"}},
         {"id":"result","type":"transform","output":{"$expr":"steps.write.error.code"}}

@@ -1,5 +1,6 @@
 use super::{Execution, Output, State, StepResult, template};
 use flows_kernel::{ir::Config, validate::secrets};
+use http::header::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -9,6 +10,26 @@ pub struct WebhookResponse {
     pub status: u16,
     pub headers: BTreeMap<String, String>,
     pub body: Value,
+}
+
+fn forbidden_header(name: &HeaderName) -> bool {
+    let name = name.as_str();
+    matches!(
+        name,
+        "content-length"
+            | "transfer-encoding"
+            | "cookie"
+            | "set-cookie"
+            | "connection"
+            | "keep-alive"
+            | "upgrade"
+            | "te"
+            | "trailer"
+            | "location"
+            | "refresh"
+    ) || name.starts_with("proxy-")
+        || name.starts_with("access-control-")
+        || name.starts_with("x-forwarded-")
 }
 
 impl WebhookResponse {
@@ -24,6 +45,13 @@ impl WebhookResponse {
         let body = field("body")?.unwrap_or_default();
         let headers: BTreeMap<String, String> =
             serde_json::from_value(headers).map_err(|_| INVALID)?;
+        for (name, value) in &headers {
+            let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| INVALID)?;
+            HeaderValue::from_str(value).map_err(|_| INVALID)?;
+            if forbidden_header(&name) || value.chars().any(char::is_control) {
+                return Err(INVALID);
+            }
+        }
         secrets::inspect(&json!({"headers":headers, "body":body}))
             .map_err(|_| "RAW_SECRET_IN_RESPONSE")?;
         Ok(Self {
@@ -54,6 +82,55 @@ impl<W: State> Execution<'_, W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webhook_rejects_malformed_and_reserved_headers_after_evaluation() {
+        let config = json!({"headers":{"$expr":"trigger.headers"}});
+        let evaluate = |name: &str, value: &str| {
+            WebhookResponse::evaluate(
+                config.as_object().unwrap(),
+                &json!({"trigger":{"headers":{(name):value}}}),
+            )
+        };
+        for name in [
+            "",
+            "X Bad",
+            "X:Bad",
+            "X-Bad\r\n",
+            "Content-Length",
+            "transfer-Encoding",
+            "Set-Cookie",
+            "Cookie",
+            "Connection",
+            "Keep-Alive",
+            "Upgrade",
+            "TE",
+            "trailer",
+            "Location",
+            "Refresh",
+            "Proxy-Authenticate",
+            "proxy-connection",
+            "Access-Control-Allow-Origin",
+            "ACCESS-CONTROL-EXPOSE-HEADERS",
+            "X-Forwarded-For",
+            "x-forwarded-proto",
+        ] {
+            assert_eq!(
+                evaluate(name, "ok"),
+                Err("INVALID_WEBHOOK_RESPONSE"),
+                "{name:?}"
+            );
+        }
+        for value in ["\r", "ok\n", "a\0b", "\t", "\x1f", "\x7f", "\u{85}"] {
+            assert_eq!(
+                evaluate("X-Test", value),
+                Err("INVALID_WEBHOOK_RESPONSE"),
+                "{value:?}"
+            );
+        }
+        let valid = evaluate("X-Run", "abc 123").unwrap();
+        assert_eq!(valid.headers["X-Run"], "abc 123");
+    }
 
     #[test]
     fn only_valid_safe_webhook_responses_are_queryable() {

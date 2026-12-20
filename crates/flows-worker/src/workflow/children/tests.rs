@@ -194,3 +194,73 @@ fn nested_loops_distinguish_subflow_nodes_from_input_data() {
         );
     }
 }
+
+async fn persist(store: &flows_data::InMemoryBlobStore, output: ChildOutput) -> Value {
+    match output {
+        ChildOutput::Inline(value) => value,
+        ChildOutput::Store(request) => request.execute(store, usize::MAX).await.unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn for_each_externalizes_combined_results_and_preserves_order() {
+    let store = flows_data::InMemoryBlobStore::new();
+    let first = json!("é".repeat(17_000));
+    let second = json!("x".repeat(32_000));
+    let batches = vec![json!([first]), json!([second])];
+    let output = ChildOutput::for_each("org", batches).unwrap();
+    let reference = persist(&store, output).await;
+    assert!(reference.get("$blobRef").is_some());
+    assert!(serde_json::to_vec(&reference).unwrap().len() < 256);
+    let hydrated = flows_data::hydrate_if_ref(&store, "org", reference)
+        .await
+        .unwrap();
+    assert_eq!(
+        hydrated,
+        json!({"count":2,"batchCount":2,"results":[first,second]})
+    );
+}
+
+#[tokio::test]
+async fn awaited_subflow_uses_the_encoded_byte_boundary() {
+    let store = flows_data::InMemoryBlobStore::new();
+    for bytes in [65_536, 65_537] {
+        let value = json!("x".repeat(bytes - 2));
+        let output =
+            ChildOutput::subflow("org", json!({"status":"succeeded","output":value})).unwrap();
+        let result = persist(&store, output).await;
+        if bytes == 65_536 {
+            assert_eq!(result, value);
+        } else {
+            assert_eq!(result["$blobRef"]["bytes"], bytes);
+            assert!(serde_json::to_vec(&result).unwrap().len() < 256);
+            assert_eq!(
+                flows_data::hydrate_if_ref(&store, "org", result)
+                    .await
+                    .unwrap(),
+                value
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_batch_over_two_mib_crosses_both_workflow_boundaries_by_reference() {
+    let store = flows_data::InMemoryBlobStore::new();
+    let items = vec![json!("x".repeat(50_000)); 50];
+    let batch = ChildOutput::new("org", Value::Array(items.clone())).unwrap();
+    let reference = persist(&store, batch).await;
+    assert!(reference.get("$blobRef").is_some());
+    assert!(serde_json::to_vec(&reference).unwrap().len() < 256);
+    let output = ChildOutput::for_each("org", vec![reference, json!(["end"])]).unwrap();
+    let result = persist(&store, output).await;
+    assert!(result.get("$blobRef").is_some());
+    assert!(serde_json::to_vec(&result).unwrap().len() < 256);
+    let hydrated = flows_data::hydrate_if_ref(&store, "org", result)
+        .await
+        .unwrap();
+    assert_eq!(hydrated["count"], 51);
+    assert_eq!(hydrated["batchCount"], 2);
+    assert_eq!(&hydrated["results"].as_array().unwrap()[..50], &items[..]);
+    assert_eq!(hydrated["results"][50], "end");
+}
