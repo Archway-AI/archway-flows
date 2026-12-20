@@ -1,5 +1,5 @@
 //! Production fails closed unless the kernel accepts every required layer.
-use crate::CliError;
+use crate::{CliError, error::isolation_details};
 use serde::Serialize;
 use std::fs::File;
 use std::path::Path;
@@ -33,14 +33,14 @@ impl IsolationReport {
             landlock_abi_version: None,
             seccomp_supported: false,
             enforced: false,
-            details,
+            details: isolation_details(details),
         }
     }
 }
 
 fn unavailable(details: &str) -> CliError {
     CliError::IsolationUnavailable {
-        details: details.into(),
+        details: isolation_details(details.into()),
     }
 }
 

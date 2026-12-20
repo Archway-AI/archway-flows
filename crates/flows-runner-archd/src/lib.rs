@@ -12,8 +12,10 @@ pub use error::CliError;
 pub use journal::{InterruptedRun, JournalEntry, JournalState, RunJournal};
 pub use sandbox::{IsolationPolicy, IsolationReport, probe_linux_isolation};
 
+use allowlist::CheckedBinary;
 use async_trait::async_trait;
 use flows_kernel::{canonical::canonical_digest, validate::secrets::contains_secret};
+use journal::Record;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -78,6 +80,7 @@ impl RunnerQueueConfig {
 }
 
 #[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CliWarrant {
     pub action_id: String,
     pub org_id: String,
@@ -170,6 +173,7 @@ impl Default for ExecutionLimits {
 }
 
 #[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CliExecutionRequest {
     pub queue_name: String,
     pub org_id: String,
@@ -291,7 +295,11 @@ impl ArchdCliRunner {
     }
 
     async fn run(&self, req: CliExecutionRequest) -> Result<CliExecutionResult, CliError> {
+        let _execution = self.journal.gate.read().await;
         let config = &self.config;
+        for allowed in config.allowlist.values() {
+            allowed.validate_config(config.isolation_policy)?;
+        }
         if config.isolation_policy == IsolationPolicy::RequireLinuxSandbox {
             tokio::task::spawn_blocking(probe_linux_isolation)
                 .await
@@ -322,7 +330,7 @@ impl ArchdCliRunner {
         let binary = tokio::task::spawn_blocking(move || allowed.check(&args))
             .await
             .map_err(|_| CliError::Setup)??;
-        let mut entry = JournalEntry {
+        let entry = JournalEntry {
             run_id: Uuid::new_v4().to_string(),
             action_id: warrant.action_id.clone(),
             org_id: req.org_id.clone(),
@@ -341,108 +349,141 @@ impl ArchdCliRunner {
             .await
             .map_err(|_| CliError::WarrantRejected)?;
 
-        // All errors from here, including inability to persist the start, must seal.
-        let start = self.append(&entry).await;
-        let result = match start {
+        // The supervisor owns the gate and the consumed action even if the
+        // caller disconnects or a provider panics in the execution task.
+        let runner = self.clone();
+        let record = Record::from(entry);
+        let execution = record.clone();
+        match tokio::spawn(async move { runner.run_consumed(req, binary, execution).await }).await {
+            Ok(result) => result,
+            Err(_) => {
+                self.finish(record, &Err(CliError::Wait)).await?;
+                Err(CliError::Setup)
+            }
+        }
+    }
+
+    async fn run_consumed(
+        &self,
+        req: CliExecutionRequest,
+        binary: CheckedBinary,
+        record: Record,
+    ) -> Result<CliExecutionResult, CliError> {
+        let result = match self.append(&record).await {
             Ok(()) => {
                 process::execute(
-                    config,
+                    &self.config,
                     self.credentials.as_ref(),
                     &req,
-                    warrant,
-                    &entry.run_id,
+                    req.warrant.as_ref().expect("verified warrant"),
+                    &record.entry.run_id,
                     binary,
                 )
                 .await
             }
             Err(_) => Err(CliError::Journal),
         };
-        let (state, stdout_truncated, stderr_truncated) = match &result {
+        self.finish(record, &result).await?;
+        result
+    }
+
+    async fn finish(
+        &self,
+        mut record: Record,
+        result: &Result<CliExecutionResult, CliError>,
+    ) -> Result<(), CliError> {
+        record.entry.state = match result {
             Ok(output) => {
-                entry.exit_code = output.exit_code;
-                let state = if output.exit_code == Some(0) {
+                record.entry.exit_code = output.exit_code;
+                record.stdout_truncated = output.stdout_truncated;
+                record.stderr_truncated = output.stderr_truncated;
+                if output.exit_code == Some(0) {
                     JournalState::Succeeded
                 } else {
                     JournalState::Failed
-                };
-                (state, output.stdout_truncated, output.stderr_truncated)
+                }
             }
             Err(CliError::TimedOut {
                 stdout_truncated,
                 stderr_truncated,
                 ..
-            }) => (JournalState::TimedOut, *stdout_truncated, *stderr_truncated),
-            Err(CliError::Wait) => (JournalState::Unknown, true, true),
-            Err(_) => (JournalState::Failed, false, false),
+            }) => {
+                record.stdout_truncated = *stdout_truncated;
+                record.stderr_truncated = *stderr_truncated;
+                JournalState::TimedOut
+            }
+            Err(CliError::Wait) => JournalState::Unknown,
+            Err(_) => JournalState::Failed,
         };
-        entry.state = state;
-        entry.finished_at_unix = Some(now_unix().unwrap_or(entry.started_at_unix));
-        let terminal = if start.is_ok() {
-            self.append(&entry).await
-        } else {
-            start
-        };
-        self.complete(&entry, stdout_truncated, stderr_truncated)
-            .await?;
-        terminal?;
-        result
+        record.entry.finished_at_unix = Some(now_unix().unwrap_or(record.entry.started_at_unix));
+        // Even when the local journal fails, attempt to complete the consumed action.
+        let terminal = self.append(&record).await;
+        self.complete(record).await?;
+        terminal
     }
 
-    async fn append(&self, entry: &JournalEntry) -> Result<(), CliError> {
+    async fn append(&self, record: &Record) -> Result<(), CliError> {
         let journal = self.journal.clone();
-        let entry = entry.clone();
-        tokio::task::spawn_blocking(move || journal.append(&entry))
+        let record = record.clone();
+        tokio::task::spawn_blocking(move || journal.append_record(&record))
             .await
             .map_err(|_| CliError::Journal)?
     }
 
-    async fn complete(
-        &self,
-        entry: &JournalEntry,
-        stdout_truncated: bool,
-        stderr_truncated: bool,
-    ) -> Result<(), CliError> {
+    async fn complete(&self, mut record: Record) -> Result<(), CliError> {
+        let entry = &record.entry;
         let outcome = match entry.state {
             JournalState::Succeeded => ActionOutcome::Succeeded,
             JournalState::Failed => ActionOutcome::Failed,
-            _ => ActionOutcome::Unknown,
+            JournalState::TimedOut | JournalState::Unknown => ActionOutcome::Unknown,
+            JournalState::Started | JournalState::Sealed => return Err(CliError::Journal),
         };
         self.verifier.complete_action(&entry.action_id, outcome, json!({
             "run_id": entry.run_id, "org_id": entry.org_id, "queue_name": self.config.queue.queue_name,
             "binary_id": entry.binary_id, "payload_sha256": entry.payload_sha256, "exit_code": entry.exit_code,
-            "timed_out": entry.state == JournalState::TimedOut, "stdout_truncated": stdout_truncated,
-            "stderr_truncated": stderr_truncated, "isolation_policy": self.config.isolation_policy
-        })).await.map_err(|_| CliError::Completion)
+            "timed_out": entry.state == JournalState::TimedOut, "stdout_truncated": record.stdout_truncated,
+            "stderr_truncated": record.stderr_truncated, "isolation_policy": self.config.isolation_policy
+        })).await.map_err(|_| CliError::Completion)?;
+        record.entry.state = JournalState::Sealed;
+        self.append(&record).await
     }
 
-    /// Run once at startup with no active writers. Attempt every completion
-    /// even if the ledger rejects one of the recovered actions.
+    /// Report pending runs without acknowledging them on the ledger.
+    pub async fn recover_interrupted_runs(&self) -> Result<Vec<InterruptedRun>, CliError> {
+        self.recover(false).await
+    }
+
+    /// Retry each pending completion, even if a previous one was rejected.
     pub async fn recover_and_reconcile_interrupted_runs(
         &self,
     ) -> Result<Vec<InterruptedRun>, CliError> {
-        let journal = self.journal.clone();
-        let org_id = self.config.queue.org_id.clone();
-        let runs = tokio::task::spawn_blocking(move || journal.recover(Some(&org_id)))
-            .await
-            .map_err(|_| CliError::Journal)??;
-        let mut status = Ok(());
-        for run in &runs {
-            let entry = JournalEntry {
-                run_id: run.run_id.clone(),
-                action_id: run.action_id.clone(),
-                org_id: run.org_id.clone(),
-                binary_id: run.binary_id.clone(),
-                payload_sha256: run.payload_sha256.clone(),
-                state: JournalState::Unknown,
-                exit_code: None,
-                started_at_unix: run.started_at_unix,
-                finished_at_unix: Some(run.recovered_at_unix),
-            };
-            if let Err(err) = self.complete(&entry, false, false).await {
-                status = Err(err);
+        self.recover(true).await
+    }
+
+    async fn recover(&self, reconcile: bool) -> Result<Vec<InterruptedRun>, CliError> {
+        let runner = self.clone();
+        // Do not release the gate on caller cancellation while a blocking scan
+        // or an acknowledged completion is still writing to the journal.
+        tokio::spawn(async move {
+            let _recovery = runner.journal.gate.write().await;
+            let journal = runner.journal.clone();
+            let org_id = runner.config.queue.org_id.clone();
+            let (now, records) =
+                tokio::task::spawn_blocking(move || journal.recover(Some(&org_id)))
+                    .await
+                    .map_err(|_| CliError::Journal)??;
+            let mut runs = Vec::with_capacity(records.len());
+            let mut status = Ok(());
+            for record in records {
+                runs.push(InterruptedRun::new(record.entry.clone(), now));
+                if reconcile && let Err(err) = runner.complete(record).await {
+                    status = Err(err);
+                }
             }
-        }
-        status.map(|_| runs)
+            status.map(|_| runs)
+        })
+        .await
+        .map_err(|_| CliError::Journal)?
     }
 }
 

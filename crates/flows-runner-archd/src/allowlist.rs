@@ -1,4 +1,4 @@
-use crate::CliError;
+use crate::{CliError, IsolationPolicy};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -29,6 +29,18 @@ impl AllowedBinary {
             max_args: 128,
             max_arg_bytes: 8192,
         }
+    }
+
+    pub(crate) fn validate_config(&self, policy: IsolationPolicy) -> Result<(), CliError> {
+        if (policy == IsolationPolicy::RequireLinuxSandbox && self.expected_sha256.is_none())
+            || self
+                .allowed_arg_prefixes
+                .as_ref()
+                .is_some_and(|prefixes| prefixes.iter().any(String::is_empty))
+        {
+            return Err(CliError::InvalidConfig);
+        }
+        Ok(())
     }
 
     pub(crate) fn check(&self, args: &[String]) -> Result<CheckedBinary, CliError> {
@@ -143,6 +155,16 @@ fn reject_shell(path: &Path) -> Result<(), CliError> {
             | "cmd"
             | "powershell"
             | "pwsh"
+            | "python"
+            | "python3"
+            | "perl"
+            | "node"
+            | "ruby"
+            | "php"
+            | "lua"
+            | "awk"
+            | "xargs"
+            | "busybox"
     ) {
         return Err(CliError::ShellNotAllowed);
     }

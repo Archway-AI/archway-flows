@@ -1,9 +1,11 @@
+use flows_kernel::validate::secrets::contains_secret;
 use thiserror::Error;
 
 // Keep provider messages, raw arguments, and OS paths out of diagnostics.
-#[derive(Debug, Error)]
+#[derive(Error)]
 #[error("{}", self.code())]
 pub enum CliError {
+    InvalidConfig,
     InvalidQueue,
     InvalidOrg,
     QueueMismatch,
@@ -38,9 +40,24 @@ pub enum CliError {
     Completion,
 }
 
+impl std::fmt::Debug for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+pub(crate) fn isolation_details(details: String) -> String {
+    if contains_secret(&details) {
+        "[REDACTED]".into()
+    } else {
+        details
+    }
+}
+
 impl CliError {
     pub fn code(&self) -> &'static str {
         match self {
+            Self::InvalidConfig => "CLI_INVALID_CONFIG",
             Self::InvalidQueue => "CLI_INVALID_QUEUE",
             Self::InvalidOrg => "CLI_INVALID_ORG",
             Self::QueueMismatch => "CLI_QUEUE_MISMATCH",

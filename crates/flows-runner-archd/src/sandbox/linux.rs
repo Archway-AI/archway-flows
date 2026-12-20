@@ -6,16 +6,37 @@ use std::os::unix::fs::OpenOptionsExt;
 
 const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
 const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+const LANDLOCK_ACCESS_FS_IOCTL_DEV: u64 = 1 << 15;
+const LANDLOCK_SCOPE_SIGNAL: u64 = 1 << 1;
 const EXECUTE: u64 = 1;
 const READ_FILE: u64 = 1 << 2;
 const READ_DIR: u64 = 1 << 3;
-// ABI 1 covers bits 0..=12; ABI 2 adds REFER (bit 13); ABI 3+ adds TRUNCATE (bit 14).
-fn handled_fs_for_abi(abi: libc::c_long) -> Option<u64> {
-    match abi {
-        ..=0 => None,
-        1 => Some((1 << 13) - 1),
-        2 => Some((1 << 14) - 1),
-        _ => Some((1 << 15) - 1),
+
+#[repr(C)]
+struct RulesetAttr {
+    handled_access_fs: u64,
+    handled_access_net: u64,
+    scoped: u64,
+}
+
+impl RulesetAttr {
+    fn for_abi(abi: libc::c_long) -> Option<Self> {
+        let handled_access_fs = match abi {
+            ..=0 => return None,
+            1 => (1 << 13) - 1,
+            2 => (1 << 14) - 1,     // REFER
+            3 | 4 => (1 << 15) - 1, // TRUNCATE
+            _ => ((1 << 15) - 1) | LANDLOCK_ACCESS_FS_IOCTL_DEV,
+        };
+        Some(Self {
+            handled_access_fs,
+            handled_access_net: 0,
+            scoped: if abi >= 6 { LANDLOCK_SCOPE_SIGNAL } else { 0 },
+        })
+    }
+
+    fn scratch_access(&self) -> u64 {
+        self.handled_access_fs & !(EXECUTE | LANDLOCK_ACCESS_FS_IOCTL_DEV)
     }
 }
 
@@ -56,19 +77,18 @@ fn ruleset(binary: &File, scratch: &Path) -> Result<(OwnedFd, i32), CliError> {
             LANDLOCK_CREATE_RULESET_VERSION,
         )
     };
-    let Some(handled_fs) = handled_fs_for_abi(abi) else {
+    let Some(attr) = RulesetAttr::for_abi(abi) else {
         return Err(unavailable("Landlock ABI 1 or newer required"));
     };
 
-    // SAFETY: the original ruleset_attr consists of a single u64 handled_access_fs.
-    let fd = unsafe {
-        libc::syscall(
-            libc::SYS_landlock_create_ruleset,
-            &handled_fs,
-            size_of::<u64>(),
-            0u32,
-        )
+    // Older kernels only need the initial handled_access_fs field.
+    let attr_size = if abi >= 6 {
+        size_of::<RulesetAttr>()
+    } else {
+        size_of::<u64>()
     };
+    // SAFETY: attr has the UAPI layout, and attr_size never exceeds its size.
+    let fd = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, &attr, attr_size, 0u32) };
     if fd < 0 {
         return Err(unavailable("Landlock ruleset creation failed"));
     }
@@ -76,7 +96,7 @@ fn ruleset(binary: &File, scratch: &Path) -> Result<(OwnedFd, i32), CliError> {
     let rules = unsafe { OwnedFd::from_raw_fd(fd as i32) };
     add_rule(&rules, binary, READ_FILE | EXECUTE)?;
     let scratch = File::open(scratch).map_err(|_| unavailable("cannot open scratch directory"))?;
-    add_rule(&rules, &scratch, handled_fs & !EXECUTE)?;
+    add_rule(&rules, &scratch, attr.scratch_access())?;
 
     // Grant execution only to the checked inode and system dynamic loaders.
     #[cfg(target_arch = "x86_64")]
@@ -112,11 +132,12 @@ fn ruleset(binary: &File, scratch: &Path) -> Result<(OwnedFd, i32), CliError> {
     Ok((rules, abi as i32))
 }
 
+#[cfg(target_arch = "x86_64")]
+const ARCH: u32 = 0xc000_003e; // AUDIT_ARCH_X86_64
+#[cfg(target_arch = "aarch64")]
+const ARCH: u32 = 0xc000_00b7; // AUDIT_ARCH_AARCH64
+
 fn filter() -> Vec<libc::sock_filter> {
-    #[cfg(target_arch = "x86_64")]
-    const ARCH: u32 = 0xc000_003e; // AUDIT_ARCH_X86_64
-    #[cfg(target_arch = "aarch64")]
-    const ARCH: u32 = 0xc000_00b7; // AUDIT_ARCH_AARCH64
     const DENY: u32 = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
     let insn = |code: u32, jt, jf, k| libc::sock_filter {
         code: code as u16,
@@ -140,9 +161,22 @@ fn filter() -> Vec<libc::sock_filter> {
             0x4000_0000,
         ),
         insn(ret, 0, 0, DENY),
+        // glibc retries with clone only for ENOSYS.
+        insn(equal, 0, 1, libc::SYS_clone3 as u32),
+        insn(ret, 0, 0, libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32),
     ];
     for nr in [
         libc::SYS_ptrace,
+        libc::SYS_process_vm_readv,
+        libc::SYS_process_vm_writev,
+        libc::SYS_pidfd_open,
+        libc::SYS_pidfd_getfd,
+        libc::SYS_pidfd_send_signal,
+        libc::SYS_kcmp,
+        libc::SYS_memfd_create,
+        // Keep descendants in the process group that the runner terminates.
+        libc::SYS_setsid,
+        libc::SYS_setpgid,
         libc::SYS_mount,
         libc::SYS_umount2,
         libc::SYS_kexec_load,
@@ -207,12 +241,9 @@ impl Sandbox {
 
     // Shared by the probe and pre_exec. No locks, allocation, or destructors
     // between fork and exec. Numeric failures also fit in an exit status.
-    fn apply(&mut self, probe: bool) -> Result<(), i32> {
-        let mut flags =
+    fn apply(&mut self) -> Result<(), i32> {
+        let flags =
             libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWIPC | libc::CLONE_NEWUTS;
-        if probe {
-            flags |= libc::CLONE_NEWPID;
-        }
         // SAFETY: only called in a forked single-threaded child, never the runner.
         if unsafe { libc::unshare(flags) } != 0 {
             return Err(1);
@@ -222,6 +253,10 @@ impl Sandbox {
             || !write_map(c"/proc/self/gid_map", self.gid.as_bytes())
         {
             return Err(2);
+        }
+        // SAFETY: this changes only the pre-exec child after mapping its IDs.
+        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+            return Err(6);
         }
         // SAFETY: PR_SET_NO_NEW_PRIVS takes one flag and three zero arguments.
         if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
@@ -267,7 +302,7 @@ pub(super) fn configure(cmd: &mut Command, binary: &File, scratch: &Path) -> Res
     unsafe {
         cmd.pre_exec(move || {
             sandbox
-                .apply(false)
+                .apply()
                 .map_err(|_| io::Error::from_raw_os_error(libc::ENOTRECOVERABLE))
         });
     }
@@ -289,7 +324,7 @@ pub(super) fn probe() -> Result<IsolationReport, CliError> {
         return Err(unavailable("cannot fork sandbox probe"));
     }
     if pid == 0 {
-        let code = sandbox.apply(true).err().unwrap_or(0);
+        let code = sandbox.apply().err().unwrap_or(0);
         // SAFETY: terminate only this disposable child without running exit handlers.
         unsafe {
             libc::_exit(code);
@@ -322,6 +357,105 @@ pub(super) fn probe() -> Result<IsolationReport, CliError> {
         2 => Err(unavailable("namespace ID mapping failed")),
         3 => Err(unavailable("no_new_privs failed")),
         4 => Err(unavailable("Landlock enforcement failed")),
+        6 => Err(unavailable("cannot disable child dumps")),
         _ => Err(unavailable("seccomp filter failed")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn landlock_rights_follow_kernel_abi() {
+        assert!(RulesetAttr::for_abi(0).is_none());
+        for (abi, bits, scoped) in [
+            (1, 13, 0),
+            (2, 14, 0),
+            (3, 15, 0),
+            (4, 15, 0),
+            (5, 16, 0),
+            (6, 16, 1 << 1),
+            (7, 16, 1 << 1),
+        ] {
+            let attr = RulesetAttr::for_abi(abi).unwrap();
+            assert_eq!(attr.handled_access_fs, (1u64 << bits) - 1);
+            assert_eq!(attr.handled_access_net, 0);
+            assert_eq!(attr.scoped, scoped);
+            assert_eq!(attr.scratch_access() & (EXECUTE | (1 << 15)), 0);
+        }
+    }
+
+    // Evaluate the generated BPF without invoking any of the denied calls.
+    fn decision(nr: libc::c_long) -> u32 {
+        let code = filter();
+        let mut pc = 0usize;
+        let mut acc = 0;
+        loop {
+            let insn = &code[pc];
+            pc += 1;
+            let jump = match u32::from(insn.code) {
+                op if op == libc::BPF_LD | libc::BPF_W | libc::BPF_ABS => {
+                    acc = match insn.k {
+                        0 => nr as u32,
+                        4 => ARCH,
+                        _ => panic!("unexpected seccomp data offset"),
+                    };
+                    continue;
+                }
+                op if op == libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K => acc == insn.k,
+                op if op == libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K => acc & insn.k != 0,
+                op if op == libc::BPF_RET | libc::BPF_K => return insn.k,
+                _ => panic!("unexpected BPF instruction"),
+            };
+            pc += usize::from(if jump { insn.jt } else { insn.jf });
+        }
+    }
+
+    #[test]
+    fn seccomp_denies_process_access_and_group_changes_but_permits_clone_fallback() {
+        for nr in [
+            libc::SYS_process_vm_readv,
+            libc::SYS_process_vm_writev,
+            libc::SYS_pidfd_open,
+            libc::SYS_pidfd_getfd,
+            libc::SYS_pidfd_send_signal,
+            libc::SYS_kcmp,
+            libc::SYS_memfd_create,
+            libc::SYS_setsid,
+            libc::SYS_setpgid,
+        ] {
+            assert_eq!(
+                decision(nr),
+                libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
+                "{nr}"
+            );
+        }
+        assert_eq!(
+            decision(libc::SYS_clone3),
+            libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32
+        );
+        assert_eq!(decision(libc::SYS_clone), libc::SECCOMP_RET_ALLOW);
+    }
+
+    #[test]
+    fn successful_probe_allows_nondumpable_production_pre_exec() {
+        if probe().is_err() {
+            return;
+        }
+        let scratch = tempfile::tempdir().unwrap();
+        let binary = File::open("/proc/self/exe").unwrap();
+        let mut command = Command::new("/proc/self/exe");
+        command.process_group(0);
+        configure(&mut command, &binary, scratch.path()).unwrap();
+        // SAFETY: after the production hook, query only the disposable
+        // child's dumpable flag and exit without unwinding.
+        unsafe {
+            command.pre_exec(|| {
+                let dumpable = libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0);
+                libc::_exit(i32::from(dumpable != 0));
+            });
+        }
+        assert!(command.as_std_mut().status().unwrap().success());
     }
 }
