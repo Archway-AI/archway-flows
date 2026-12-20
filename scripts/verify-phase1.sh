@@ -82,7 +82,7 @@ if [[ -z "${FLOWS_TEST_DATABASE_URL:-}" ]]; then
   wait_ready Postgres docker exec "$postgres_id" pg_isready -h 127.0.0.1 -U postgres
 fi
 export FLOWS_REQUIRE_PG=1 FLOWS_TEST_BOOTSTRAP=1
-pnpm -r test
+pnpm -r --workspace-concurrency=1 test
 
 echo "=== 4. Estate starter flows CLI dry-run simulation (zero external writes) ==="
 for flow in \

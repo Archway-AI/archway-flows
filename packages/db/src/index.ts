@@ -36,6 +36,7 @@ export async function applyControlPlaneSchema(adminPool: Pool, options: { appRol
   let rollbackError: Error | undefined;
   try {
     await client.query('BEGIN');
+    await client.query("SELECT pg_advisory_xact_lock(hashtextextended('archway-flows:schema-bootstrap', 0))");
     await client.query(schema);
     await client.query(runtime);
     await client.query("SELECT set_config('flows.app_role', $1, true), set_config('flows.app_password', $2, true)", [options.appRole ?? 'flows_app', options.appPassword]);
