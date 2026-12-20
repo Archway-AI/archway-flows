@@ -625,6 +625,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "flows-data"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "flows-kernel",
+ "hex",
+ "libc",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "flows-http"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "bytes",
+ "flows-kernel",
+ "http",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "flows-kernel"
 version = "0.1.0"
 dependencies = [
