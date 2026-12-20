@@ -16,30 +16,62 @@ use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use crate::{
     connect::{ConnectClient, ConnectError},
     control_plane::ControlPlaneClient,
-    ledger::{ActionLedgerClient, ActionSnapshot, LedgerError, decode_unverified_claims},
+    ledger::{
+        ActionLedgerClient, ActionSnapshot, LedgerError, ReceiptRecord, decode_unverified_claims,
+    },
+    limits::{
+        ConnectorRateLimiter, DEFAULT_ACQUIRE_TIMEOUT, TenantConcurrencyLimiter,
+        TenantConcurrencyPermit,
+    },
 };
 
+mod agent;
+mod cli;
 mod data;
 mod request;
+mod sandbox;
 #[cfg(test)]
 mod tests;
 
+pub use agent::{
+    AgentExecError, AgentExecutor, AgentRunRequest, AgentRunResult, AgentWarrantPayload,
+    HttpAgentExecutor,
+};
+pub use cli::{
+    CliRunInput, CliRunLimits, CliRunOutput, CliRunWarrant, CliRunnerActivities,
+    LedgerCliWarrantVerifier,
+};
 pub(crate) use data::combine_batches;
 pub use data::{ExternalizeInput, ExternalizeRequest, HydrateInput, ShapeInput, ShapeOperation};
 use data::{data_error, hydrate};
 pub use request::HttpInput;
+pub use sandbox::SandboxRunInput;
 
 #[derive(Clone)]
 pub struct WorkerServices {
+    pub agent_task_queue: Option<String>,
+    pub org_runner_queues: std::collections::BTreeMap<String, String>,
     pub blob_store: Arc<dyn BlobStore>,
     pub blob_threshold_bytes: usize,
     pub dedupe_store: Arc<dyn DedupeStore>,
     pub http_client: HttpClient,
+    pub sandbox: flows_sandbox::WasmSandbox,
+    pub agent_executor: Option<Arc<dyn AgentExecutor>>,
+    pub tenant_limiter: TenantConcurrencyLimiter,
+    pub tenant_acquire_timeout: Duration,
+    pub connector_rate_limiter: ConnectorRateLimiter,
 }
 
 impl Default for WorkerServices {
     fn default() -> Self {
         Self {
+            agent_task_queue: None,
+            org_runner_queues: Default::default(),
+            sandbox: flows_sandbox::WasmSandbox::new(),
+            agent_executor: None,
+            tenant_limiter: TenantConcurrencyLimiter::default(),
+            tenant_acquire_timeout: DEFAULT_ACQUIRE_TIMEOUT,
+            connector_rate_limiter: ConnectorRateLimiter::default(),
             blob_store: Arc::new(InMemoryBlobStore::new()),
             blob_threshold_bytes: DEFAULT_EXTERNALIZE_THRESHOLD_BYTES,
             dedupe_store: Arc::new(InMemoryDedupeStore::new()),
@@ -57,6 +89,11 @@ pub struct FlowActivities {
     pub blob_threshold_bytes: usize,
     pub dedupe_store: Arc<dyn DedupeStore>,
     pub http_client: HttpClient,
+    pub sandbox: flows_sandbox::WasmSandbox,
+    pub agent_executor: Option<Arc<dyn AgentExecutor>>,
+    pub tenant_limiter: TenantConcurrencyLimiter,
+    pub tenant_acquire_timeout: Duration,
+    pub connector_rate_limiter: ConnectorRateLimiter,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -209,6 +246,16 @@ enum CompletionAttempt {
     Compensation,
 }
 
+fn receipt_matches(action: &ActionSnapshot, receipt: &ReceiptRecord) -> bool {
+    receipt.action_id.as_ref() == Some(&action.id)
+        && receipt.org_id == action.org_id
+        && receipt
+            .payload_sha256
+            .as_ref()
+            .is_none_or(|digest| digest == &action.payload_sha256)
+        && !receipt.id.trim().is_empty()
+}
+
 impl CompleteAction {
     pub fn new(warrant: Warrant, outcome: &str, error_code: Option<&str>) -> Self {
         Self {
@@ -275,12 +322,7 @@ impl CompleteAction {
         if action.id != self.action_id
             || action.org_id != self.org_id
             || action.payload_sha256 != self.payload_sha256
-            || receipt.action_id.as_ref() != Some(&self.action_id)
-            || receipt.org_id != self.org_id
-            || receipt
-                .payload_sha256
-                .is_some_and(|digest| digest != self.payload_sha256)
-            || receipt.id.trim().is_empty()
+            || !receipt_matches(&action, &receipt)
         {
             return Err(LedgerError::Response);
         }
@@ -291,9 +333,13 @@ impl CompleteAction {
         })
     }
 
-    async fn seal(&self, ledger: &ActionLedgerClient) -> Result<CompleteActionResult, LedgerError> {
+    async fn seal(
+        &self,
+        ledger: &ActionLedgerClient,
+        backoff_ms: &[u64],
+    ) -> Result<CompleteActionResult, LedgerError> {
         let mut result = self.attempt(ledger, CompletionAttempt::First).await;
-        for delay in [100, 200, 400, 800] {
+        for &delay in backoff_ms {
             if !result.as_ref().is_err_and(transient) {
                 break;
             }
@@ -351,7 +397,7 @@ async fn execute_governed_tool(
         },
     };
     let completion = CompleteAction::new(warrant, outcome, result.as_ref().err().copied());
-    match (result, completion.seal(ledger).await) {
+    match (result, completion.seal(ledger, &[100, 200, 400, 800]).await) {
         (Ok(output), Ok(sealed)) => Ok(GovernedResult {
             output,
             action_id: sealed.action_id,
@@ -371,7 +417,58 @@ async fn execute_governed_tool(
     }
 }
 
+fn http_connector_key(url: &str) -> String {
+    let parsed = reqwest::Url::parse(url).ok();
+    let host = parsed
+        .as_ref()
+        .and_then(reqwest::Url::host_str)
+        .unwrap_or("unknown");
+    format!("http:{host}")
+}
+
 impl FlowActivities {
+    pub(crate) fn new(
+        services: &WorkerServices,
+        connect: ConnectClient,
+        ledger: ActionLedgerClient,
+        control_plane: ControlPlaneClient,
+    ) -> Self {
+        Self {
+            connect,
+            ledger,
+            control_plane,
+            blob_store: services.blob_store.clone(),
+            blob_threshold_bytes: services.blob_threshold_bytes,
+            dedupe_store: services.dedupe_store.clone(),
+            http_client: services.http_client.clone(),
+            sandbox: services.sandbox.clone(),
+            agent_executor: services.agent_executor.clone(),
+            tenant_limiter: services.tenant_limiter.clone(),
+            tenant_acquire_timeout: services.tenant_acquire_timeout,
+            connector_rate_limiter: services.connector_rate_limiter.clone(),
+        }
+    }
+
+    async fn acquire_connector(
+        &self,
+        org: &str,
+        key: &str,
+    ) -> Result<TenantConcurrencyPermit, ActivityError> {
+        if let Err(delay) = self.connector_rate_limiter.check(org, key) {
+            let code = "CONNECTOR_RATE_LIMITED";
+            return Err(ApplicationFailure::builder(code)
+                .type_name(code.to_owned())
+                .non_retryable(false)
+                .next_retry_delay(delay)
+                .build()
+                .into());
+        }
+        self.tenant_limiter
+            .try_acquire_or_wait(org, self.tenant_acquire_timeout)
+            .await
+            .map_err(|err| failure(err.code(), false))
+    }
+
     async fn externalize(&self, org_id: &str, value: Value) -> Result<Value, ActivityError> {
         externalize_if_large(
             &*self.blob_store,
@@ -387,6 +484,24 @@ impl FlowActivities {
 
 #[activities]
 impl FlowActivities {
+    #[activity(name = "agent.run")]
+    pub async fn agent_run(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        req: AgentRunRequest,
+    ) -> Result<AgentRunResult, ActivityError> {
+        self.run_agent(req).await
+    }
+
+    #[activity(name = "sandbox.run")]
+    pub async fn sandbox_run(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: SandboxRunInput,
+    ) -> Result<Value, ActivityError> {
+        self.run_sandbox(input).await
+    }
+
     #[activity(name = "blob.externalize")]
     pub async fn externalize_blob(
         self: Arc<Self>,
@@ -434,6 +549,9 @@ impl FlowActivities {
         _ctx: ActivityContext,
         input: HttpInput,
     ) -> Result<Value, ActivityError> {
+        let _permit = self
+            .acquire_connector(&input.org_id, &http_connector_key(&input.url))
+            .await?;
         let org_id = input.org_id.clone();
         let output = input.execute(&self.http_client, &*self.blob_store).await?;
         self.externalize(&org_id, output).await
@@ -445,6 +563,12 @@ impl FlowActivities {
         _ctx: ActivityContext,
         call: ToolCall,
     ) -> Result<Value, ActivityError> {
+        let _permit = self
+            .acquire_connector(
+                &call.org_id,
+                &format!("connect:{}", call.connect_profile_slug),
+            )
+            .await?;
         let args = hydrate(&*self.blob_store, &call.org_id, call.args)
             .await
             .map_err(data_error)?;

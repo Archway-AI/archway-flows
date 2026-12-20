@@ -3,6 +3,7 @@ use std::{
     time::Duration,
 };
 
+use crate::activities::{AgentWarrantPayload, CliRunWarrant as CliApprovedWarrant};
 use flows_kernel::{
     canonical::canonicalize_json,
     expr::{eval_expr, extract_step_refs, parse_expr},
@@ -10,10 +11,12 @@ use flows_kernel::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
 use temporalio_sdk::{
     CancellableFuture, TimerOptions, TimerResult, WaitConditionOptions, WorkflowCancellationToken,
     WorkflowContext,
 };
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::{FlowRun, FlowRunInput, Output, State, Step, StepResult, template};
 use crate::{
@@ -147,11 +150,13 @@ struct Binding {
     tool: Option<String>,
     schema_hash: Option<String>,
     args: Option<String>,
+    cli_payload_sha256: Option<String>,
 }
 
 impl Binding {
-    fn resolve(input: &mut Value, extra: &Config, data: &Value) -> StepResult<Self> {
+    fn resolve(input: &mut Value, extra: &Config, data: &Value, org: &str) -> StepResult<Self> {
         let input = input.as_object_mut().ok_or("INVALID_APPROVAL")?;
+        let cli_payload_sha256 = cli_binding(input, extra, data, org)?;
         let mut field = |name: &str, aliases: &[&str]| -> StepResult<Option<String>> {
             let rendered = extra
                 .get(name)
@@ -188,6 +193,7 @@ impl Binding {
                 &["schemaHash", "_governed_schema_hash"],
             )?,
             args: field("governedArgs", &["_governed_args"])?,
+            cli_payload_sha256,
         })
     }
 
@@ -202,7 +208,53 @@ impl Binding {
     }
 }
 
+fn cli_binding(
+    input: &mut Config,
+    extra: &Config,
+    data: &Value,
+    org: &str,
+) -> StepResult<Option<String>> {
+    let fields = ["runnerQueue", "binaryId", "args"];
+    let has_command = fields
+        .iter()
+        .all(|key| input.contains_key(*key) || extra.contains_key(*key));
+    let names = ["cliPayloadSha256", "governedCliPayloadSha256"];
+    // Include any top-level restrictions in the exact input digested by the ledger.
+    for key in names
+        .into_iter()
+        .chain(fields.into_iter().filter(|_| has_command))
+    {
+        if let Some(raw) = extra.get(key) {
+            let value = template(raw, data).map_err(|_| MISMATCH)?;
+            if input.get(key).is_some_and(|existing| existing != &value) {
+                return Err(MISMATCH);
+            }
+            input.insert(key.to_owned(), value);
+        }
+    }
+    let mut digest = None;
+    if has_command {
+        let queue = input["runnerQueue"].as_str().ok_or(MISMATCH)?;
+        let binary = input["binaryId"].as_str().ok_or(MISMATCH)?;
+        let args: Vec<String> =
+            serde_json::from_value(input["args"].clone()).map_err(|_| MISMATCH)?;
+        digest = Some(
+            flows_runner_archd::cli_payload_sha256(org, queue, binary, &args)
+                .map_err(|_| MISMATCH)?,
+        );
+    }
+    for value in names.iter().filter_map(|name| input.get(*name)) {
+        let explicit = value.as_str().ok_or(MISMATCH)?;
+        if digest.as_deref().is_some_and(|bound| bound != explicit) {
+            return Err(MISMATCH);
+        }
+        digest = Some(explicit.to_owned());
+    }
+    Ok(digest)
+}
+
 pub(super) struct ApprovedWarrant {
+    risk: String,
     token: String,
     claims: WarrantClaims,
     binding: Binding,
@@ -214,6 +266,7 @@ fn normalize(
     action_id: &str,
     digest: &str,
     binding: Binding,
+    risk: &str,
 ) -> StepResult<ApprovedWarrant> {
     let token = raw
         .as_str()
@@ -236,6 +289,7 @@ fn normalize(
         }
     }
     Ok(ApprovedWarrant {
+        risk: risk.to_owned(),
         token: token.to_owned(),
         claims,
         binding,
@@ -243,12 +297,13 @@ fn normalize(
 }
 
 impl FlowRun {
-    pub(super) fn consume(
+    fn consume_approval<T>(
         &mut self,
         reference: &ExprOrString,
         data: &Value,
-        call: &ToolCall,
-    ) -> StepResult<Warrant> {
+        org_id: &str,
+        bind: impl FnOnce(&ApprovedWarrant) -> StepResult<T>,
+    ) -> StepResult<T> {
         let ExprOrString::Expr(source) = reference else {
             return Err("WARRANT_INVALID");
         };
@@ -259,21 +314,101 @@ impl FlowRun {
             .filter_map(|id| self.approvals.get(&id).map(|a| (id, a)))
             .find(|(_, a)| public == json!(a.claims))
             .ok_or("WARRANT_INVALID")?;
-        let claims = &approved.claims;
-        if claims.org_id != call.org_id {
+        if approved.claims.org_id != org_id {
             return Err("WARRANT_ORG_MISMATCH");
         }
         if self.consumed_approvals.contains(&id) {
             return Err("WARRANT_ALREADY_CONSUMED");
         }
-        approved.binding.check(call)?;
+        let warrant = bind(approved)?;
         self.consumed_approvals.insert(id);
-        Ok(Warrant {
-            token: approved.token.clone(),
-            action_id: claims.action_id.clone(),
-            warrant_id: claims.warrant_id.clone(),
-            org_id: claims.org_id.clone(),
-            payload_sha256: claims.payload_sha256.clone(),
+        Ok(warrant)
+    }
+
+    pub(super) fn consume_for_agent(
+        &mut self,
+        reference: &ExprOrString,
+        data: &Value,
+        org_id: &str,
+        allowed_tools: &[String],
+    ) -> StepResult<AgentWarrantPayload> {
+        self.consume_approval(reference, data, org_id, |approved| {
+            let tool = approved
+                .binding
+                .tool
+                .as_ref()
+                .filter(|tool| allowed_tools.contains(tool))
+                .ok_or(MISMATCH)?;
+            Ok(AgentWarrantPayload {
+                action_id: approved.claims.action_id.clone(),
+                org_id: org_id.into(),
+                tool: tool.clone(),
+                expires_at: approved.claims.expires_at.clone(),
+                warrant_token: approved.token.clone(),
+            })
+        })
+    }
+
+    pub(super) fn consume_for_cli(
+        &mut self,
+        reference: &ExprOrString,
+        data: &Value,
+        org_id: &str,
+        expected_cli_payload_sha256: &str,
+    ) -> StepResult<CliApprovedWarrant> {
+        self.consume_approval(reference, data, org_id, |approved| {
+            if approved.risk != "high" {
+                return Err("CLI_HIGH_RISK_REQUIRED");
+            }
+            if !approved
+                .binding
+                .cli_payload_sha256
+                .as_deref()
+                .is_some_and(|bound| {
+                    bool::from(
+                        bound
+                            .as_bytes()
+                            .ct_eq(expected_cli_payload_sha256.as_bytes()),
+                    )
+                })
+            {
+                return Err("CLI_WARRANT_PAYLOAD_MISMATCH");
+            }
+            let claims = &approved.claims;
+            let expires_at_unix = OffsetDateTime::parse(&claims.expires_at, &Rfc3339)
+                .map_err(|_| "WARRANT_INVALID")?
+                .unix_timestamp()
+                .try_into()
+                .map_err(|_| "WARRANT_INVALID")?;
+            Ok(CliApprovedWarrant {
+                action_id: claims.action_id.clone(),
+                warrant_id: claims.warrant_id.clone(),
+                org_id: org_id.into(),
+                risk: approved.risk.clone(),
+                ledger_payload_sha256: claims.payload_sha256.clone(),
+                cli_payload_sha256: expected_cli_payload_sha256.into(),
+                warrant_token: approved.token.clone(),
+                expires_at_unix,
+            })
+        })
+    }
+
+    pub(super) fn consume(
+        &mut self,
+        reference: &ExprOrString,
+        data: &Value,
+        call: &ToolCall,
+    ) -> StepResult<Warrant> {
+        self.consume_approval(reference, data, &call.org_id, |approved| {
+            approved.binding.check(call)?;
+            let claims = &approved.claims;
+            Ok(Warrant {
+                token: approved.token.clone(),
+                action_id: claims.action_id.clone(),
+                warrant_id: claims.warrant_id.clone(),
+                org_id: claims.org_id.clone(),
+                payload_sha256: claims.payload_sha256.clone(),
+            })
         })
     }
 }
@@ -380,12 +515,13 @@ pub(super) async fn decide(
         Some(value) => template(value, data)?,
         None => json!({}),
     };
-    let binding = Binding::resolve(&mut input, extra, data)?;
+    let binding = Binding::resolve(&mut input, extra, data, &step.run.org_id)?;
+    let risk = risk.as_deref().unwrap_or("standard");
     let mut spec = json!({
         "action": ledger_action.as_ref().ok_or("INVALID_APPROVAL")?,
         "target": template(target.as_ref().ok_or("INVALID_APPROVAL")?, data)?,
         "input": input, "requireApproval": true, "expiresInSeconds": ttl,
-        "risk": risk.as_deref().unwrap_or("standard"), "runId": step.run.run_record_id
+        "risk": risk, "runId": step.run.run_record_id
     });
     for (name, value) in [
         ("subject", subject),
@@ -476,7 +612,14 @@ pub(super) async fn decide(
         json!({"decision":port, "actionId":signal.action_id, "receiptId":step.receipt_id});
     if matches!(signal.decision, Decision::Approved) {
         let raw = signal.warrant.ok_or("WARRANT_INVALID")?;
-        let approved = normalize(raw, &step.run.org_id, &signal.action_id, &digest, binding)?;
+        let approved = normalize(
+            raw,
+            &step.run.org_id,
+            &signal.action_id,
+            &digest,
+            binding,
+            risk,
+        )?;
         value
             .as_object_mut()
             .ok_or("INVALID_APPROVAL")?

@@ -26,10 +26,10 @@ fn governed() -> GovernedCall {
     }
 }
 
-struct MockLedger {
+pub(super) struct MockLedger {
     url: String,
-    client: ActionLedgerClient,
-    completions: Arc<Mutex<Vec<Value>>>,
+    pub(super) client: ActionLedgerClient,
+    pub(super) completions: Arc<Mutex<Vec<Value>>>,
     server: JoinHandle<()>,
 }
 
@@ -40,7 +40,11 @@ impl Drop for MockLedger {
 }
 
 impl MockLedger {
-    async fn start(verified_org: &str, statuses: &[StatusCode], sealed_status: &str) -> Self {
+    pub(super) async fn start(
+        verified_org: &str,
+        statuses: &[StatusCode],
+        sealed_status: &str,
+    ) -> Self {
         let vectors = conformance_vectors();
         let mut verified = vectors["warrants"]["valid"]["claims"].clone();
         verified["orgId"] = json!(verified_org);
@@ -338,4 +342,117 @@ async fn externalization_cannot_be_disabled_by_an_oversized_threshold() {
         assert!(output.get("$blobRef").is_some());
         assert_eq!(hydrate_if_ref(&store, "org", output).await.unwrap(), value);
     }
+}
+
+#[test]
+fn http_rate_limit_key_ignores_path_and_query() {
+    assert_eq!(
+        http_connector_key("https://Shop.Example:443/orders?id=1"),
+        "http:shop.example"
+    );
+    assert_eq!(
+        http_connector_key("https://shop.example/other"),
+        "http:shop.example"
+    );
+    assert_eq!(http_connector_key("not a URL"), "http:unknown");
+}
+
+#[tokio::test]
+async fn sandbox_activity_round_trips_blobs_and_marks_guest_errors_permanent() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use flows_sandbox::{SandboxLimits, TransformSpec, compile_transform_to_wasm};
+
+    let services = WorkerServices::default();
+    let activities = FlowActivities::new(
+        &services,
+        ConnectClient::new("", ""),
+        ActionLedgerClient::new("", "").unwrap(),
+        ControlPlaneClient::new("", "").unwrap(),
+    );
+    let payload = json!({"order":"a".repeat(70_000)});
+    let blob = activities
+        .externalize("org", payload.clone())
+        .await
+        .unwrap();
+    let request = |wasm_base64, transform_spec| SandboxRunInput {
+        org_id: "org".to_owned(),
+        input: blob.clone(),
+        wasm_base64,
+        transform_spec,
+        limits: SandboxLimits::default(),
+    };
+    let wrap = TransformSpec::Wrap {
+        key: "draft".to_owned(),
+    };
+    let wasm = STANDARD.encode(compile_transform_to_wasm(&wrap).unwrap());
+    for input in [request(None, Some(wrap)), request(Some(wasm), None)] {
+        let output = activities.run_sandbox(input).await.unwrap();
+        assert!(output.get("$blobRef").is_some());
+        let hydrated = hydrate_if_ref(&*services.blob_store, "org", output)
+            .await
+            .unwrap();
+        assert_eq!(hydrated, json!({"draft":payload}));
+    }
+    assert_error(
+        activities
+            .run_sandbox(request(Some("!".into()), None))
+            .await,
+        "SANDBOX_COMPILATION_FAILED",
+        true,
+    );
+    let max_encoded = 4 * flows_sandbox::HARD_MAX_MODULE_BYTES.div_ceil(3);
+    assert_error(
+        activities
+            .run_sandbox(request(Some("!".repeat(max_encoded + 1)), None))
+            .await,
+        "SANDBOX_MODULE_TOO_LARGE",
+        true,
+    );
+    let mut zero = request(None, Some(TransformSpec::Identity));
+    zero.limits.max_fuel = 0;
+    assert_error(
+        activities.run_sandbox(zero).await,
+        "SANDBOX_INVALID_LIMITS",
+        true,
+    );
+    let secret = TransformSpec::Wrap {
+        key: "$secretRef".into(),
+    };
+    assert_error(
+        activities.run_sandbox(request(None, Some(secret))).await,
+        "SANDBOX_OUTPUT_SECRET_DETECTED",
+        true,
+    );
+}
+
+#[tokio::test]
+async fn sandbox_holds_tenant_permit_during_execution_and_releases_it_afterwards() {
+    use flows_sandbox::{SandboxLimits, TransformSpec};
+
+    let services = WorkerServices {
+        tenant_limiter: TenantConcurrencyLimiter::new(1, 2),
+        tenant_acquire_timeout: Duration::ZERO,
+        ..WorkerServices::default()
+    };
+    let activities = FlowActivities::new(
+        &services,
+        ConnectClient::new("", ""),
+        ActionLedgerClient::new("", "").unwrap(),
+        ControlPlaneClient::new("", "").unwrap(),
+    );
+    let run = |org: &str| {
+        activities.run_sandbox(SandboxRunInput {
+            org_id: org.into(),
+            wasm_base64: None,
+            transform_spec: Some(TransformSpec::Identity),
+            input: json!(42),
+            limits: SandboxLimits::default(),
+        })
+    };
+    let mut first = Box::pin(run("busy"));
+    assert!(futures::poll!(&mut first).is_pending());
+    assert_error(run("busy").await, "TENANT_CONCURRENCY_LIMITED", false);
+    assert_eq!(run("other").await.unwrap(), json!(42));
+    assert_eq!(first.await.unwrap(), json!(42));
+    assert_eq!(run("busy").await.unwrap(), json!(42));
 }

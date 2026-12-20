@@ -153,6 +153,29 @@ fn shape_input_summary(request: &ShapeInput) -> StepResult<Value> {
 }
 
 impl<W: State> Execution<'_, W> {
+    pub(super) async fn externalize_output(
+        &self,
+        value: Value,
+        step: &mut Step<'_>,
+    ) -> StepResult<Value> {
+        if serde_json::to_vec(&value).map_err(|_| INVALID)?.len()
+            <= DEFAULT_EXTERNALIZE_THRESHOLD_BYTES
+        {
+            return Ok(value);
+        }
+        let request = ExternalizeInput {
+            org_id: self.run.org_id.clone(),
+            value,
+            threshold_bytes: Some(DEFAULT_EXTERNALIZE_THRESHOLD_BYTES),
+        };
+        let mut options = self.run.options(None);
+        options.cancellation_token = Some(step.cancel.clone());
+        self.ctx
+            .execute_activity(FlowActivities::externalize_blob, request, options)
+            .await
+            .map_err(|e| step.activity_error(e))
+    }
+
     pub(super) async fn shape(
         &self,
         node: &NodeSpec,

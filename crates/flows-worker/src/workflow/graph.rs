@@ -117,6 +117,10 @@ fn recovery_port(node: &NodeSpec, code: &str) -> Option<&'static str> {
         code,
         "LEDGER_COMPLETION_UNCONFIRMED"
             | "GOVERNED_OUTCOME_UNKNOWN"
+            | "CLI_COMPLETION_FAILED"
+            | "SANDBOX_OUTPUT_SECRET_DETECTED"
+            | "AGENT_SECRET_DETECTED"
+            | "AGENT_SELF_APPROVAL_BLOCKED"
             | "CANCELLED"
             | "CONSENT_WITHDRAWN"
             | "RAW_SECRET_IN_RESPONSE"
@@ -320,6 +324,37 @@ mod tests {
             assert_eq!(recovery_port(&node, "CONSENT_WITHDRAWN"), None);
             assert_eq!(recovery_port(&node, "RAW_SECRET_IN_RESPONSE"), None);
             assert_eq!(recovery_port(&node, super::super::replay::REFUSED), None);
+        }
+    }
+
+    #[test]
+    fn phase_two_recovery_respects_secrets_and_uncertain_writes() {
+        for strategy in ["continue", "route"] {
+            let parse = |mut value: Value| {
+                value["id"] = json!("test");
+                value["onError"] = json!({"strategy": strategy});
+                serde_json::from_value::<NodeSpec>(value).unwrap()
+            };
+            let cli = parse(json!({"type":"cli","risk":"high","runnerQueue":"flows-runner-test"}));
+            for code in [
+                "CLI_COMPLETION_FAILED",
+                "LEDGER_COMPLETION_UNCONFIRMED",
+                "GOVERNED_OUTCOME_UNKNOWN",
+            ] {
+                assert_eq!(recovery_port(&cli, code), None);
+            }
+            let agent = parse(
+                json!({"type":"agent","allowedTools":["read"],"maxSteps":1,"timeoutSec":1,"outputSchema":{"type":"object"}}),
+            );
+            for code in ["AGENT_SECRET_DETECTED", "AGENT_SELF_APPROVAL_BLOCKED"] {
+                assert_eq!(recovery_port(&agent, code), None);
+            }
+            let code = parse(json!({"type":"code"}));
+            assert_eq!(recovery_port(&code, "SANDBOX_OUTPUT_SECRET_DETECTED"), None);
+            assert_eq!(
+                recovery_port(&code, "SANDBOX_OUT_OF_FUEL"),
+                Some(if strategy == "route" { "error" } else { "out" })
+            );
         }
     }
 

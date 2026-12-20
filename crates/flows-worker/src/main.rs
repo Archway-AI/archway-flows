@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, env};
 
 use flows_worker::{
+    activities::HttpAgentExecutor,
     bridge::{WorkerConfig, WorkerServices, start_worker_and_bridge},
     connect::{ConnectEndpoint, ConnectEndpointResolver},
 };
@@ -92,6 +93,20 @@ async fn main() -> Result<(), Error> {
         required,
     )?;
     let mut services = WorkerServices::default();
+    if env::var_os("ARCHWAY_FLOWS_AGENT_WORKER_URL").is_some() {
+        let url = required("ARCHWAY_FLOWS_AGENT_WORKER_URL")?;
+        services.agent_executor = Some(std::sync::Arc::new(HttpAgentExecutor::new(
+            url,
+            &internal_secret,
+        )?));
+    }
+    if env::var_os("ARCHWAY_FLOWS_AGENT_TASK_QUEUE").is_some() {
+        let queue = required("ARCHWAY_FLOWS_AGENT_TASK_QUEUE")?;
+        if queue != "flows-agent" {
+            return Err("ARCHWAY_FLOWS_AGENT_TASK_QUEUE must be flows-agent".into());
+        }
+        services.agent_task_queue = Some(queue);
+    }
     if let Some(dir) = env::var_os("ARCHWAY_FLOWS_BLOB_DIR") {
         if dir.is_empty() {
             return Err("ARCHWAY_FLOWS_BLOB_DIR cannot be empty".into());

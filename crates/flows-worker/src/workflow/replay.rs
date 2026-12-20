@@ -160,6 +160,28 @@ mod tests {
     }
 
     #[test]
+    fn phase_two_nodes_require_override_even_as_the_first_replayed_step() {
+        for spec in [
+            json!({"id":"start","type":"code"}),
+            json!({"id":"start","type":"agent","allowedTools":["read"],"maxSteps":1,"timeoutSec":1,"outputSchema":{"type":"object"}}),
+            json!({"id":"start","type":"cli","runnerQueue":"flows-runner-test","risk":"high"}),
+        ] {
+            let nodes = [serde_json::from_value(spec).unwrap()];
+            let graph = Graph::new("trigger", &nodes, &[], "primary").unwrap();
+            let mut input = run("start");
+            assert_eq!(
+                input.start_nodes(&graph, "trigger", &mut json!({})),
+                Err(REFUSED)
+            );
+            input.replay.as_mut().unwrap().override_non_idempotent = true;
+            assert_eq!(
+                input.start_nodes(&graph, "trigger", &mut json!({})),
+                Ok(BTreeSet::from(["start"]))
+            );
+        }
+    }
+
+    #[test]
     fn replay_requires_an_explicit_read_or_a_safe_http_verb() {
         let run = run("start");
         for effects in ["none", "idempotent"] {

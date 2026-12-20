@@ -81,6 +81,7 @@ pub(super) async fn sync(
     let schedule_id = format!("{org_id}:{}", req.schedule_id);
     let workflow_id = format!("sched:{org_id}:{}:{}", req.flow_id, req.schedule_id);
     let input = FlowRunInput {
+        org_runner_queues: bridge.runner_queues(&org_id),
         org_id,
         flow_slug: req.flow_slug,
         flow_version_id: req.flow_version_id,
@@ -89,6 +90,7 @@ pub(super) async fn sync(
         subflows: req.subflows,
         poll_interval_sec: bridge.poll_interval_sec,
         activity_timeout_sec: bridge.activity_timeout_sec,
+        agent_task_queue: bridge.agent_task_queue.clone(),
         person_key: None,
         replay: None,
         // Recurring actions have no pre-created run record to project steps into.

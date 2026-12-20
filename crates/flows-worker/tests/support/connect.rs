@@ -1,6 +1,9 @@
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -38,6 +41,12 @@ struct Tool {
     calls: Vec<Call>,
 }
 
+#[derive(Default)]
+pub struct InFlight {
+    current: AtomicUsize,
+    pub peak: AtomicUsize,
+}
+
 type Catalog = Arc<Mutex<BTreeMap<String, Tool>>>;
 
 pub struct Connect {
@@ -55,6 +64,10 @@ impl Drop for Connect {
 
 impl Connect {
     pub async fn start(org: &str) -> Self {
+        Self::start_with_tracker(org, None).await
+    }
+
+    pub async fn start_with_tracker(org: &str, tracker: Option<Arc<InFlight>>) -> Self {
         flows_worker::init_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/api/mcp", listener.local_addr().unwrap());
@@ -71,7 +84,11 @@ impl Connect {
         ));
         let app = Router::new()
             .route("/api/mcp", post(rpc))
-            .with_state((catalog.clone(), org.to_owned()));
+            .with_state(Endpoint {
+                catalog: catalog.clone(),
+                org: org.to_owned(),
+                tracker,
+            });
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self {
             url,
@@ -154,8 +171,19 @@ impl Connect {
     }
 }
 
+#[derive(Clone)]
+struct Endpoint {
+    catalog: Catalog,
+    org: String,
+    tracker: Option<Arc<InFlight>>,
+}
+
 async fn rpc(
-    State((catalog, org)): State<(Catalog, String)>,
+    State(Endpoint {
+        catalog,
+        org,
+        tracker,
+    }): State<Endpoint>,
     headers: HeaderMap,
     Json(request): Json<Value>,
 ) -> Response {
@@ -178,7 +206,7 @@ async fn rpc(
     let params = &request["params"];
     let mut pause = None;
     let mut delay = Duration::ZERO;
-    let result = match request["method"].as_str() {
+    let mut result = match request["method"].as_str() {
         Some("initialize") => json!({
             "protocolVersion": params["protocolVersion"],
             "serverInfo": {"name": "connect-loopback", "version": "1.0.0"},
@@ -239,12 +267,21 @@ async fn rpc(
             .into_response();
         }
     };
+    let meter = tracker.filter(|_| request["method"] == "tools/call");
+    if let Some(meter) = &meter {
+        let current = meter.current.fetch_add(1, Ordering::SeqCst) + 1;
+        meter.peak.fetch_max(current, Ordering::SeqCst);
+        result["structuredContent"]["org"] = json!(org);
+    }
     if let Some((started, paused)) = pause {
         let _ = started.send(());
         let _ = paused.await;
     }
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
+    }
+    if let Some(meter) = meter {
+        meter.current.fetch_sub(1, Ordering::SeqCst);
     }
     Json(json!({"jsonrpc":"2.0", "id":id, "result":result})).into_response()
 }

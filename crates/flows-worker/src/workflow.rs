@@ -1,5 +1,8 @@
+mod agent;
 mod approval;
 mod children;
+mod cli;
+mod code;
 mod consent;
 mod data;
 mod graph;
@@ -27,6 +30,7 @@ use temporalio_sdk::{
 
 pub use approval::{Decision, LedgerDecisionSignal};
 pub use children::FlowBatchChild;
+pub use cli::expected_runner_queue;
 pub use consent::ConsentWithdrawalSignal;
 use graph::{Execution, Graph};
 pub use replay::ReplaySeed;
@@ -53,9 +57,43 @@ pub struct FlowRunInput {
     pub subflows: BTreeMap<String, Value>,
     #[serde(default)]
     pub record_steps: Option<bool>,
+    #[serde(default)]
+    pub agent_task_queue: Option<String>,
+    #[serde(default)]
+    pub org_runner_queues: BTreeMap<String, String>,
 }
 
 impl FlowRunInput {
+    fn take_definition(&mut self) -> StepResult<FlowDefinitionV1> {
+        let flow: FlowDefinitionV1 =
+            serde_json::from_value(self.definition.take()).map_err(|_| "INVALID_DEFINITION")?;
+        if self.flow_version_id.is_empty() || flow.slug != self.flow_slug {
+            return Err("INVALID_DEFINITION");
+        }
+        let report = validate_flow(&flow);
+        if report.valid {
+            return Ok(flow);
+        }
+        // Preserve the node's specific error even when kernel validation stops dispatch.
+        if let Some(issue) = report.errors.first() {
+            if issue.code == "INVALID_AGENT" {
+                return Err("INVALID_AGENT");
+            }
+            if issue.code == "INVALID_CLI"
+                && let Some(node) = flow
+                    .nodes
+                    .iter()
+                    .find(|node| Some(&node.id) == issue.node_id.as_ref())
+                && let NodeKind::Cli {
+                    runner_queue, risk, ..
+                } = &node.kind
+            {
+                self.validate_runner_queue(risk, runner_queue)?;
+            }
+        }
+        Err("INVALID_DEFINITION")
+    }
+
     fn validate_org(&self) -> StepResult<()> {
         if self.org_id.trim().is_empty() {
             return Err("INVALID_DEFINITION");
@@ -200,6 +238,9 @@ impl<W: State> Execution<'_, W> {
             | NodeKind::Limit(_)
             | NodeKind::Dedupe(_)
             | NodeKind::CompareDatasets(_) => self.shape(node, data, step).await,
+            NodeKind::Code(_) => self.code(node, data, step).await,
+            NodeKind::Agent { .. } => self.agent(node, data, step).await,
+            NodeKind::Cli { .. } => self.cli(node, data, step).await,
             NodeKind::HttpRequest { .. } => self.request(node, data, step).await,
             NodeKind::RespondToWebhook(config) => self.respond(config, data),
             NodeKind::ConnectTool { .. }
@@ -299,21 +340,15 @@ impl FlowRun {
             .state_mut(|s| s.input.take())
             .ok_or_else(|| termination("INVALID_DEFINITION"))?;
         input.validate_org().map_err(termination)?;
-        let flow = serde_json::from_value::<FlowDefinitionV1>(input.definition.take()).ok();
-        let Some(flow) = flow.filter(|f| {
-            !input.flow_version_id.is_empty() && f.slug == input.flow_slug && validate_flow(f).valid
-        }) else {
-            Step::new(&input, "_definition", ctx.cancellation_token())
-                .record(
-                    ctx,
-                    "failed",
-                    "failed",
-                    &Value::Null,
-                    Some("INVALID_DEFINITION"),
-                )
-                .await
-                .map_err(termination)?;
-            return Err(termination("INVALID_DEFINITION"));
+        let flow = match input.take_definition() {
+            Ok(flow) => flow,
+            Err(code) => {
+                Step::new(&input, "_definition", ctx.cancellation_token())
+                    .record(ctx, "failed", "failed", &Value::Null, Some(code))
+                    .await
+                    .map_err(termination)?;
+                return Err(termination(code));
+            }
         };
         let graph = Graph::new(
             &flow.trigger.id,

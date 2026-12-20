@@ -10,8 +10,10 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
+use tokio::{sync::Semaphore, time::timeout_at};
 use wasmi::{Linker, Module, Store, TypedFunc, TypedResumableCall, WasmParams, WasmResults};
 
+pub const DEFAULT_MAX_CONCURRENCY: usize = 16;
 const FUEL_QUANTUM: u64 = 4_096;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -22,10 +24,11 @@ pub struct SandboxExecutionResult {
     pub output_bytes: usize,
 }
 
-/// Clones share compiled code. Each call gets a new store, limiter and budget.
+/// Clones share compiled code and execution slots. Each call gets a new store, limiter and budget.
 #[derive(Clone)]
 pub struct WasmSandbox {
     cache: Arc<CompiledModuleCache>,
+    semaphore: Arc<Semaphore>,
 }
 
 impl Default for WasmSandbox {
@@ -40,8 +43,19 @@ impl WasmSandbox {
     }
 
     pub fn with_cache_capacity(capacity: usize) -> Self {
+        Self::with_cache_and_concurrency(capacity, DEFAULT_MAX_CONCURRENCY)
+    }
+
+    pub fn with_max_concurrency(max_concurrency: usize) -> Self {
+        Self::with_cache_and_concurrency(DEFAULT_CACHE_CAPACITY, max_concurrency)
+    }
+
+    pub fn with_cache_and_concurrency(capacity: usize, max_concurrency: usize) -> Self {
         Self {
             cache: Arc::new(CompiledModuleCache::new(capacity)),
+            semaphore: Arc::new(Semaphore::new(
+                max_concurrency.clamp(1, Semaphore::MAX_PERMITS),
+            )),
         }
     }
 
@@ -73,17 +87,23 @@ impl WasmSandbox {
             return Err(SandboxError::InputTooLarge);
         }
 
+        let deadline = Instant::now() + Duration::from_millis(limits.timeout_ms);
+        let permit = timeout_at(deadline.into(), self.semaphore.clone().acquire_owned())
+            .await
+            .map_err(|_| SandboxError::TimedOut)?
+            .map_err(|_| SandboxError::Trap)?;
         let bytes = wasm_bytes.to_vec();
         let cache = self.cache.clone();
-        let timeout = Duration::from_millis(limits.timeout_ms);
         let cancelled = Arc::new(AtomicBool::new(false));
         let mut budget = Budget {
-            deadline: Instant::now() + timeout,
+            deadline,
             cancelled: cancelled.clone(),
             max_fuel: limits.max_fuel,
             consumed: 0,
         };
         let mut job = tokio::task::spawn_blocking(move || {
+            // A running blocking task can outlive the caller's timeout or cancellation.
+            let _permit = permit;
             budget.check_time()?;
             let compiled = cache.module(&bytes);
             budget.check_time()?;
@@ -91,7 +111,7 @@ impl WasmSandbox {
             budget.check_time()?;
             result
         });
-        match tokio::time::timeout(timeout, &mut job).await {
+        match timeout_at(deadline.into(), &mut job).await {
             Ok(result) => result.map_err(|_| SandboxError::Trap)?,
             Err(_) => {
                 cancelled.store(true, Ordering::Release);
