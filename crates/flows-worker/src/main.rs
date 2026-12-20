@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, env};
 
 use flows_worker::{
-    bridge::{WorkerConfig, start_worker_and_bridge},
+    bridge::{WorkerConfig, WorkerServices, start_worker_and_bridge},
     connect::{ConnectEndpoint, ConnectEndpointResolver},
 };
 use serde::Deserialize;
@@ -91,7 +91,15 @@ async fn main() -> Result<(), Error> {
         env::var("ARCHWAY_FLOWS_SINGLE_TENANT_DEV").as_deref() == Ok("1"),
         required,
     )?;
+    let mut services = WorkerServices::default();
+    if let Some(dir) = env::var_os("ARCHWAY_FLOWS_BLOB_DIR") {
+        if dir.is_empty() {
+            return Err("ARCHWAY_FLOWS_BLOB_DIR cannot be empty".into());
+        }
+        services.blob_store = std::sync::Arc::new(flows_data::LocalDiskBlobStore::new(dir));
+    }
     let config = WorkerConfig {
+        services,
         temporal_address: setting("TEMPORAL_ADDRESS", "127.0.0.1:7233"),
         namespace: setting("TEMPORAL_NAMESPACE", "default"),
         task_queue: setting("TEMPORAL_TASK_QUEUE", "archway-flows"),

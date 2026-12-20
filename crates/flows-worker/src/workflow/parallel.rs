@@ -129,6 +129,9 @@ impl BranchResults {
                 Err(
                     code @ ("LEDGER_COMPLETION_UNCONFIRMED"
                     | "GOVERNED_OUTCOME_UNKNOWN"
+                    | "CONSENT_WITHDRAWN"
+                    | "RAW_SECRET_IN_RESPONSE"
+                    | super::replay::REFUSED
                     | "CANCELLED"),
                 ) => break Err(code),
                 Err(code) if quorum.is_some() => {

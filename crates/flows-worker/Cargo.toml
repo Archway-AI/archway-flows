@@ -6,6 +6,10 @@ license.workspace = true
 publish = false
 
 [dependencies]
+flows-data = { path = "../flows-data" }
+flows-http = { path = "../flows-http" }
+bytes = "1"
+http = "1"
 flows-kernel = { path = "../flows-kernel" }
 temporalio-sdk = { version = "=1.4.0", default-features = false }
 temporalio-client = { version = "=1.4.0", default-features = false, features = ["vendored-protox"] }
@@ -32,4 +36,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
+async-trait = "0.1"
+tower = { version = "0.5", features = ["util"] }
+prost = "0.14"
+tempfile = "3"
 uuid = { version = "1", features = ["v4"] }

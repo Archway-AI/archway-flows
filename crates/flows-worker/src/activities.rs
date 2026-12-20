@@ -1,5 +1,10 @@
 use std::{sync::Arc, time::Duration};
 
+use flows_data::{
+    BlobStore, DEFAULT_EXTERNALIZE_THRESHOLD_BYTES, DedupeStore, InMemoryBlobStore,
+    InMemoryDedupeStore, externalize_if_large, hydrate_if_ref,
+};
+use flows_http::{HttpClient, HttpClientConfig};
 use flows_kernel::canonical::canonical_digest;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -14,13 +19,43 @@ use crate::{
     ledger::{ActionLedgerClient, ActionSnapshot, LedgerError, decode_unverified_claims},
 };
 
+mod data;
+mod request;
 #[cfg(test)]
 mod tests;
+
+pub use data::{ExternalizeInput, HydrateInput, ShapeInput, ShapeOperation};
+use data::{data_error, hydrate};
+pub use request::HttpInput;
+
+#[derive(Clone)]
+pub struct WorkerServices {
+    pub blob_store: Arc<dyn BlobStore>,
+    pub blob_threshold_bytes: usize,
+    pub dedupe_store: Arc<dyn DedupeStore>,
+    pub http_client: HttpClient,
+}
+
+impl Default for WorkerServices {
+    fn default() -> Self {
+        Self {
+            blob_store: Arc::new(InMemoryBlobStore::new()),
+            blob_threshold_bytes: DEFAULT_EXTERNALIZE_THRESHOLD_BYTES,
+            dedupe_store: Arc::new(InMemoryDedupeStore::new()),
+            http_client: HttpClient::new(HttpClientConfig::default())
+                .expect("valid default HttpClientConfig"),
+        }
+    }
+}
 
 pub struct FlowActivities {
     pub connect: ConnectClient,
     pub ledger: ActionLedgerClient,
     pub control_plane: ControlPlaneClient,
+    pub blob_store: Arc<dyn BlobStore>,
+    pub blob_threshold_bytes: usize,
+    pub dedupe_store: Arc<dyn DedupeStore>,
+    pub http_client: HttpClient,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -335,28 +370,93 @@ async fn execute_governed_tool(
     }
 }
 
+impl FlowActivities {
+    async fn externalize(&self, org_id: &str, value: Value) -> Result<Value, ActivityError> {
+        externalize_if_large(&*self.blob_store, org_id, value, self.blob_threshold_bytes)
+            .await
+            .map_err(data_error)
+    }
+}
+
 #[activities]
 impl FlowActivities {
+    #[activity(name = "blob.externalize")]
+    pub async fn externalize_blob(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ExternalizeInput,
+    ) -> Result<Value, ActivityError> {
+        externalize_if_large(
+            &*self.blob_store,
+            &input.org_id,
+            input.value,
+            input.threshold_bytes.unwrap_or(self.blob_threshold_bytes),
+        )
+        .await
+        .map_err(data_error)
+    }
+
+    #[activity(name = "blob.hydrate")]
+    pub async fn hydrate_blob(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: HydrateInput,
+    ) -> Result<Value, ActivityError> {
+        hydrate_if_ref(&*self.blob_store, &input.org_id, input.value)
+            .await
+            .map_err(data_error)
+    }
+
+    #[activity(name = "data.shape")]
+    pub async fn shape_data(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ShapeInput,
+    ) -> Result<Value, ActivityError> {
+        let output = input
+            .operation
+            .execute(&input.org_id, &*self.blob_store, &*self.dedupe_store)
+            .await
+            .map_err(data_error)?;
+        self.externalize(&input.org_id, output).await
+    }
+
+    #[activity(name = "http.request")]
+    pub async fn http_request(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: HttpInput,
+    ) -> Result<Value, ActivityError> {
+        let org_id = input.org_id.clone();
+        let output = input.execute(&self.http_client, &*self.blob_store).await?;
+        self.externalize(&org_id, output).await
+    }
+
     #[activity(name = "connect.invoke_tool")]
     pub async fn invoke_tool(
         self: Arc<Self>,
         _ctx: ActivityContext,
         call: ToolCall,
     ) -> Result<Value, ActivityError> {
-        self.connect
+        let args = hydrate(&*self.blob_store, &call.org_id, call.args)
+            .await
+            .map_err(data_error)?;
+        let output = self
+            .connect
             .prepare(
                 &call.org_id,
                 &call.connect_profile_slug,
                 &call.tool,
                 &call.schema_hash,
-                call.args,
+                args,
                 call.idempotency_key.as_deref(),
             )
             .await
             .map_err(connect_error)?
             .invoke()
             .await
-            .map_err(connect_error)
+            .map_err(connect_error)?;
+        self.externalize(&call.org_id, output).await
     }
 
     #[activity(name = "ledger.propose_action")]
@@ -426,7 +526,25 @@ impl FlowActivities {
         _ctx: ActivityContext,
         input: GovernedCall,
     ) -> Result<GovernedResult, ActivityError> {
-        execute_governed_tool(&self.ledger, &self.connect, input).await
+        let org_id = input.call.org_id.clone();
+        let mut result = execute_governed_tool(&self.ledger, &self.connect, input).await?;
+        // Sealing precedes storage. Preserve the receipt even if writing the blob fails.
+        result.output = externalize_if_large(
+            &*self.blob_store,
+            &org_id,
+            result.output,
+            self.blob_threshold_bytes,
+        )
+        .await
+        .map_err(|error| {
+            let code = data::data_code(&error);
+            ApplicationFailure::builder(code)
+                .type_name(code.to_owned())
+                .non_retryable(true)
+                .details(result.receipt_id.clone())
+                .build()
+        })?;
+        Ok(result)
     }
 
     #[activity(name = "ledger.complete_action")]

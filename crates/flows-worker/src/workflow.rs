@@ -1,9 +1,14 @@
 mod approval;
 mod children;
+mod consent;
+mod data;
 mod graph;
+mod http;
 mod parallel;
+mod replay;
 mod step;
 mod wait;
+mod webhook;
 
 use flows_kernel::{
     expr::{eval_expr, parse_expr},
@@ -16,15 +21,18 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use temporalio_macros::{workflow, workflow_methods};
 use temporalio_sdk::{
-    ApplicationFailure, SyncWorkflowContext, WorkflowContext, WorkflowContextView, WorkflowResult,
-    WorkflowTermination,
+    ApplicationFailure, SyncWorkflowContext, WorkflowCancellationToken, WorkflowContext,
+    WorkflowContextView, WorkflowResult, WorkflowTermination,
 };
 
 pub use approval::{Decision, LedgerDecisionSignal};
 pub use children::FlowBatchChild;
+pub use consent::ConsentWithdrawalSignal;
 use graph::{Execution, Graph};
+pub use replay::ReplaySeed;
 use step::Step;
 pub use wait::ConnectionsEventSignal;
+pub use webhook::WebhookResponse;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct FlowRunInput {
@@ -34,6 +42,10 @@ pub struct FlowRunInput {
     pub run_record_id: String,
     pub definition: Value,
     pub trigger_event: Value,
+    #[serde(default)]
+    pub person_key: Option<String>,
+    #[serde(default)]
+    pub replay: Option<ReplaySeed>,
     pub poll_interval_sec: Option<u64>,
     #[serde(default)]
     pub activity_timeout_sec: Option<u64>,
@@ -57,6 +69,11 @@ impl FlowRunInput {
 pub struct FlowRun {
     org_id: Option<String>,
     input: Option<FlowRunInput>,
+    person_key: Option<String>,
+    cancel_on_withdrawal: bool,
+    consent_withdrawn: bool,
+    consent_cancel: Option<WorkflowCancellationToken>,
+    webhook_response: Option<WebhookResponse>,
     events: wait::EventInbox,
     inboxes: BTreeMap<String, approval::Inbox>,
     approvals: BTreeMap<String, approval::ApprovedWarrant>,
@@ -176,13 +193,15 @@ impl<W: State> Execution<'_, W> {
                     value: json!({"port":"default","matched":false}),
                 })
             }
-            NodeKind::Transform { output, .. } => {
-                let value = match output {
-                    Some(output) => template(output, data)?,
-                    None => json!({}),
-                };
-                Ok(Output::out(value))
-            }
+            NodeKind::Transform { .. }
+            | NodeKind::SplitOut(_)
+            | NodeKind::Aggregate(_)
+            | NodeKind::Sort(_)
+            | NodeKind::Limit(_)
+            | NodeKind::Dedupe(_)
+            | NodeKind::CompareDatasets(_) => self.shape(node, data, step).await,
+            NodeKind::HttpRequest { .. } => self.request(node, data, step).await,
+            NodeKind::RespondToWebhook(config) => self.respond(config, data),
             NodeKind::ConnectTool { .. }
             | NodeKind::Query { .. }
             | NodeKind::RefreshEntity { .. } => {
@@ -226,6 +245,12 @@ impl FlowRun {
     fn new(_ctx: &WorkflowContextView, input: FlowRunInput) -> Self {
         Self {
             org_id: Some(input.org_id.clone()),
+            person_key: input.person(),
+            cancel_on_withdrawal: input
+                .definition
+                .pointer("/tenant/consentPolicy/cancelOnWithdrawal")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             input: Some(input),
             ..Self::default()
         }
@@ -234,6 +259,20 @@ impl FlowRun {
     #[query(name = "org_id")]
     pub fn org_id(&self, _ctx: &WorkflowContextView) -> Option<String> {
         self.org_id.clone()
+    }
+
+    #[query(name = "webhook_response")]
+    pub fn webhook_response(&self, _ctx: &WorkflowContextView) -> Option<WebhookResponse> {
+        self.webhook_response.clone()
+    }
+
+    #[signal(name = "connections.consent_withdrawn")]
+    pub fn consent_withdrawn(
+        &mut self,
+        _ctx: &mut SyncWorkflowContext<Self>,
+        signal: ConsentWithdrawalSignal,
+    ) {
+        self.withdraw(signal);
     }
 
     #[signal(name = "ledger.decision")]
@@ -285,20 +324,47 @@ impl FlowRun {
         .map_err(termination)?;
         let mut data = json!({"trigger":input.trigger_event.take(),"steps":{},"vars":{}});
         let exec = Execution::new(ctx, &input, &graph);
-        let active = graph
-            .targets(&flow.trigger.id, "out")
-            .collect::<BTreeSet<_>>();
+        ctx.state_mut(|state| {
+            state.cancel_on_withdrawal = flow
+                .tenant
+                .consent_policy
+                .as_ref()
+                .and_then(|policy| policy.cancel_on_withdrawal)
+                .unwrap_or(false);
+            if state.consent_withdrawn {
+                exec.cancel.cancel();
+            }
+            state.consent_cancel = Some(exec.cancel.clone());
+        });
+        let active = match input.start_nodes(&graph, &flow.trigger.id, &mut data) {
+            Ok(active) => active,
+            Err(code) => {
+                let id = input
+                    .replay
+                    .as_ref()
+                    .filter(|_| code == replay::REFUSED)
+                    .map_or("_replay", |seed| seed.start_from_node_id.as_str());
+                Step::new(&input, id, exec.cancel.clone())
+                    .record(ctx, "failed", "failed", &Value::Null, Some(code))
+                    .await
+                    .map_err(termination)?;
+                return Err(termination(code));
+            }
+        };
         if active.is_empty() {
             Step::new(&input, &flow.trigger.id, ctx.cancellation_token())
                 .record(ctx, "succeeded", "succeeded", &Value::Null, None)
                 .await
                 .map_err(termination)?;
         }
-        let mut output = exec
-            .walk(active, &mut data)
-            .await
-            .map_err(termination)?
-            .unwrap_or_default();
+        let mut output = match exec.walk(active, &mut data).await {
+            Err("CONSENT_WITHDRAWN") => {
+                return Ok(json!({
+                    "status":"cancelled", "error":{"code":"CONSENT_WITHDRAWN"}, "output":null
+                }));
+            }
+            result => result.map_err(termination)?.unwrap_or_default(),
+        };
         crate::control_plane::sanitize_output(&mut output);
         Ok(json!({"status":"succeeded","output":output}))
     }

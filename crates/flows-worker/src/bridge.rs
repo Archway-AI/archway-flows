@@ -1,11 +1,13 @@
-use std::{collections::BTreeMap, net::SocketAddr, thread};
+mod schedules;
+
+use std::{collections::BTreeMap, net::SocketAddr, thread, time::Duration};
 
 use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, OriginalUri, Path, State},
     http::{HeaderMap, StatusCode},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -17,21 +19,26 @@ use temporalio_client::{
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tokio::{net::TcpListener, sync::oneshot, task::LocalSet};
 
+pub use crate::activities::WorkerServices;
 use crate::{
     activities::FlowActivities,
     connect::{ConnectClient, ConnectEndpointResolver},
     control_plane::{ControlPlaneClient, unix_secs_now, verify_internal_signature},
     ledger::ActionLedgerClient,
     workflow::{
-        ConnectionsEventSignal, FlowBatchChild, FlowRun, FlowRunInput, LedgerDecisionSignal,
+        ConnectionsEventSignal, ConsentWithdrawalSignal, FlowBatchChild, FlowRun, FlowRunInput,
+        LedgerDecisionSignal, ReplaySeed, WebhookResponse,
     },
 };
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
+// Use Temporal's Send run marker for HTTP handlers. The workflow state owns a local cancellation token.
+type RunMarker = <FlowRun as temporalio_workflow::common::HasWorkflowDefinition>::Run;
 type Response = Result<Json<Value>, StatusCode>;
 
 #[derive(Clone)]
 pub struct WorkerConfig {
+    pub services: WorkerServices,
     pub temporal_address: String,
     pub namespace: String,
     pub task_queue: String,
@@ -58,20 +65,31 @@ struct Bridge {
 }
 
 impl Bridge {
+    fn verify(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Result<(), StatusCode> {
+        let signature = headers
+            .get("x-archway-internal-signature")
+            .and_then(|h| h.to_str().ok())
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        if !verify_internal_signature(&self.secret, method, path, body, signature, unix_secs_now())
+        {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        Ok(())
+    }
+
     fn decode<T: DeserializeOwned>(
         &self,
         path: &str,
         headers: &HeaderMap,
         body: &[u8],
     ) -> Result<T, StatusCode> {
-        let signature = headers
-            .get("x-archway-internal-signature")
-            .and_then(|h| h.to_str().ok())
-            .ok_or(StatusCode::UNAUTHORIZED)?;
-        if !verify_internal_signature(&self.secret, "POST", path, body, signature, unix_secs_now())
-        {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
+        self.verify("POST", path, headers, body)?;
         serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)
     }
 }
@@ -87,6 +105,10 @@ struct StartRequest {
     definition: Value,
     event: Value,
     #[serde(default)]
+    person_key: Option<String>,
+    #[serde(default)]
+    replay: Option<ReplaySeed>,
+    #[serde(default)]
     subflows: BTreeMap<String, Value>,
 }
 
@@ -97,9 +119,47 @@ async fn start(
     body: Bytes,
 ) -> Response {
     let req: StartRequest = bridge.decode(uri.path(), &headers, &body)?;
+    start_workflow(&bridge, &headers, req, None).await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncRequest {
+    #[serde(flatten)]
+    start: StartRequest,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+async fn start_sync(
+    State(bridge): State<Bridge>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let req: SyncRequest = bridge.decode(uri.path(), &headers, &body)?;
+    let timeout_ms = req.timeout_ms.unwrap_or(10_000).min(30_000);
+    if timeout_ms == 0 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    start_workflow(
+        &bridge,
+        &headers,
+        req.start,
+        Some(Duration::from_millis(timeout_ms)),
+    )
+    .await
+}
+
+async fn start_workflow(
+    bridge: &Bridge,
+    headers: &HeaderMap,
+    req: StartRequest,
+    sync_timeout: Option<Duration>,
+) -> Response {
+    let org_id = signal_org(headers, Some(req.org_id))?;
     if [
         &req.workflow_id,
-        &req.org_id,
         &req.flow_slug,
         &req.flow_version_id,
         &req.run_record_id,
@@ -110,8 +170,15 @@ async fn start(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
+    // A workflow validation failure cannot undo credentials already persisted in the start event.
+    for definition in std::iter::once(&req.definition).chain(req.subflows.values()) {
+        flows_kernel::validate::secrets::inspect(definition)
+            .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    }
     let input = FlowRunInput {
-        org_id: req.org_id,
+        org_id: org_id.clone(),
+        person_key: req.person_key,
+        replay: req.replay,
         flow_slug: req.flow_slug,
         flow_version_id: req.flow_version_id,
         run_record_id: req.run_record_id,
@@ -139,16 +206,73 @@ async fn start(
         Some(id) => id,
         None => bridge
             .client
-            .get_workflow_handle::<FlowRun>(&req.workflow_id)
+            .get_workflow_handle::<RunMarker>(&req.workflow_id)
             .describe(Default::default())
             .await
             .map_err(|_| StatusCode::BAD_GATEWAY)?
             .run_id()
             .to_owned(),
     };
-    Ok(Json(
-        json!({"workflowId":req.workflow_id,"runId":run_id,"alreadyExists":duplicate}),
-    ))
+    let mut response =
+        json!({"workflowId":req.workflow_id,"runId":run_id,"alreadyExists":duplicate});
+    if let Some(timeout) = sync_timeout {
+        let mut info = bridge
+            .client
+            .get_workflow_handle::<RunMarker>(req.workflow_id)
+            .info()
+            .clone();
+        info.run_id = Some(run_id);
+        let handle = WorkflowHandle::new(bridge.client.clone(), info);
+        let webhook = tokio::time::timeout(timeout, async {
+            // A duplicate workflow ID may belong to a different organization.
+            if duplicate {
+                check_owner(&handle, &org_id).await?;
+            }
+            await_webhook(&handle).await
+        })
+        .await
+        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)??;
+        response["response"] = json!(webhook);
+    }
+    Ok(Json(response))
+}
+
+async fn await_webhook(
+    handle: &WorkflowHandle<Client, RunMarker>,
+) -> Result<WebhookResponse, StatusCode> {
+    let query = || handle.query(FlowRun::webhook_response, (), Default::default());
+    let poll = async {
+        loop {
+            if let Ok(Some(response)) = query().await {
+                return response;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    let mut result = tokio::select! {
+        response = poll => return Ok(response),
+        result = handle.get_result(Default::default()) => result.map_err(|err| {
+            if err.is_workflow_outcome() {
+                StatusCode::UNPROCESSABLE_ENTITY
+            } else {
+                StatusCode::BAD_GATEWAY
+            }
+        })?,
+    };
+    if let Some(response) = query().await.map_err(|_| StatusCode::BAD_GATEWAY)? {
+        return Ok(response);
+    }
+    let body = result
+        .get_mut("output")
+        .map(Value::take)
+        .unwrap_or_default();
+    flows_kernel::validate::secrets::inspect(&body)
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    Ok(WebhookResponse {
+        status: 200,
+        headers: BTreeMap::new(),
+        body,
+    })
 }
 
 fn signal_org(headers: &HeaderMap, mut org_id: Option<String>) -> Result<String, StatusCode> {
@@ -173,17 +297,45 @@ async fn owned_workflow(
     workflow_id: String,
     headers: &HeaderMap,
     body_org: Option<String>,
-) -> Result<(WorkflowHandle<Client, FlowRun>, String), StatusCode> {
+) -> Result<(WorkflowHandle<Client, RunMarker>, String), StatusCode> {
     let org_id = signal_org(headers, body_org)?;
-    let handle = bridge.client.get_workflow_handle::<FlowRun>(workflow_id);
+    let handle = bridge.client.get_workflow_handle::<RunMarker>(workflow_id);
+    check_owner(&handle, &org_id).await?;
+    Ok((handle, org_id))
+}
+
+async fn check_owner(
+    handle: &WorkflowHandle<Client, RunMarker>,
+    org_id: &str,
+) -> Result<(), StatusCode> {
     let owner = handle
         .query(FlowRun::org_id, (), Default::default())
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    if owner.as_ref() != Some(&org_id) {
+    if owner.as_deref() != Some(org_id) {
         return Err(StatusCode::FORBIDDEN);
     }
-    Ok((handle, org_id))
+    Ok(())
+}
+
+async fn consent_withdrawal(
+    State(bridge): State<Bridge>,
+    Path(workflow_id): Path<String>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let mut signal: ConsentWithdrawalSignal = bridge.decode(uri.path(), &headers, &body)?;
+    if signal.person_key.trim().is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let (handle, org_id) = owned_workflow(&bridge, workflow_id, &headers, signal.org_id).await?;
+    signal.org_id = Some(org_id);
+    handle
+        .signal(FlowRun::consent_withdrawn, signal, Default::default())
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    Ok(Json(json!({"ok":true})))
 }
 
 async fn event(
@@ -230,8 +382,19 @@ fn router(bridge: Bridge) -> Router {
     Router::new()
         .route("/healthz", get(async || Json(json!({"ok":true}))))
         .route("/workflows/start", post(start))
+        .route("/workflows/start-sync", post(start_sync))
+        .route(
+            "/workflows/{workflow_id}/signal/consent-withdrawal",
+            post(consent_withdrawal),
+        )
         .route("/workflows/{workflow_id}/signal/decision", post(decision))
         .route("/workflows/{workflow_id}/signal/event", post(event))
+        .route(
+            "/schedules/sync",
+            post(schedules::sync).delete(schedules::delete),
+        )
+        .route("/schedules/{schedule_id}", delete(schedules::delete))
+        .route("/schedules/", delete(schedules::delete))
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .with_state(bridge)
 }
@@ -315,6 +478,10 @@ async fn run(
         Connection::connect(ConnectionOptions::new(Url::parse(&address)?).build()).await?;
     let client = Client::new(connection, ClientOptions::new(config.namespace).build())?;
     let activities = FlowActivities {
+        blob_store: config.services.blob_store,
+        blob_threshold_bytes: config.services.blob_threshold_bytes,
+        dedupe_store: config.services.dedupe_store,
+        http_client: config.services.http_client,
         connect,
         ledger: ActionLedgerClient::new(&config.ledger_url, &config.ledger_token)?,
         control_plane: ControlPlaneClient::new(&config.control_plane_url, &config.internal_secret)?,
@@ -397,8 +564,7 @@ mod tests {
         assert_eq!(signal_org(&headers, None), Err(StatusCode::FORBIDDEN));
     }
 
-    #[tokio::test]
-    async fn bridge_limits_request_bodies_to_one_mib() -> Result<(), Error> {
+    async fn stub_bridge() -> Result<Bridge, Error> {
         crate::init_crypto_provider();
         let options = ConnectionOptions::new(Url::parse("http://localhost:7233")?)
             .dns_load_balancing(None)
@@ -414,29 +580,77 @@ mod tests {
                 }),
             })
             .build();
-        let app = router(Bridge {
+        Ok(Bridge {
             client: Client::connect(options, ClientOptions::new("default").build()).await?,
             task_queue: "test".into(),
             secret: "test".into(),
             poll_interval_sec: None,
             activity_timeout_sec: None,
-        });
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        let server = tokio::spawn(axum::serve(listener, app).into_future());
-        let client = reqwest::Client::new();
-        for path in [
-            "/workflows/start",
-            "/workflows/test/signal/decision",
-            "/workflows/test/signal/event",
+        })
+    }
+
+    #[tokio::test]
+    async fn delete_requires_its_own_signature_and_consistent_org() -> Result<(), Error> {
+        let bridge = stub_bridge().await?;
+        let path = "/schedules/daily";
+        let body = Bytes::from_static(br#"{"orgId":"shop"}"#);
+        for (method, expected) in [
+            ("POST", StatusCode::UNAUTHORIZED),
+            ("DELETE", StatusCode::FORBIDDEN),
         ] {
-            let request = || client.post(format!("http://{addr}{path}"));
-            let at_limit = request().body(vec![0; 1024 * 1024]).send().await?;
-            assert_eq!(at_limit.status(), StatusCode::UNAUTHORIZED);
-            let oversized = request().body(vec![0; 1024 * 1024 + 1]).send().await?;
-            assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            let signature = crate::control_plane::sign_internal_request(
+                &bridge.secret,
+                method,
+                path,
+                &body,
+                unix_secs_now(),
+            );
+            let mut headers = HeaderMap::new();
+            headers.insert("x-archway-internal-signature", signature.parse()?);
+            headers.insert("x-archway-org-id", "other".parse()?);
+            let response = schedules::delete(
+                State(bridge.clone()),
+                Some(Path("daily".into())),
+                OriginalUri(path.parse()?),
+                headers,
+                body.clone(),
+            )
+            .await;
+            assert_eq!(response.unwrap_err(), expected);
         }
-        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bridge_limits_request_bodies_to_one_mib() -> Result<(), Error> {
+        use axum::{
+            body::Body,
+            http::{Method, Request},
+        };
+        use tower::ServiceExt;
+
+        let app = router(stub_bridge().await?);
+        for (method, path) in [
+            (Method::POST, "/workflows/start"),
+            (Method::POST, "/workflows/start-sync"),
+            (Method::POST, "/workflows/test/signal/consent-withdrawal"),
+            (Method::POST, "/schedules/sync"),
+            (Method::DELETE, "/schedules/test"),
+            (Method::POST, "/workflows/test/signal/decision"),
+            (Method::POST, "/workflows/test/signal/event"),
+        ] {
+            for (size, expected) in [
+                (1024 * 1024, StatusCode::UNAUTHORIZED),
+                (1024 * 1024 + 1, StatusCode::PAYLOAD_TOO_LARGE),
+            ] {
+                let request = Request::builder()
+                    .method(&method)
+                    .uri(path)
+                    .body(Body::from(vec![0u8; size]))?;
+                let response = app.clone().oneshot(request).await?;
+                assert_eq!(response.status(), expected, "{method} {path}");
+            }
+        }
         Ok(())
     }
 }

@@ -1,7 +1,7 @@
 //! Publish-time checks. Preflight untrusted filters before decoding the IR,
 //! then use one graph per scope for reachability, data dependencies and waits.
 mod graph;
-mod secrets;
+pub mod secrets;
 
 use crate::{canonical, expr, filter, ir::*};
 use serde::{Deserialize, Serialize};
@@ -88,7 +88,7 @@ pub fn validate_flow_with_schemas_opts(
     validate_definition(raw, schemas, options, 0)
 }
 
-const MAX_SUBFLOW_DEPTH: usize = 4;
+pub const MAX_SUBFLOW_DEPTH: usize = 4;
 
 fn validate_definition(
     raw: &Value,
@@ -405,43 +405,50 @@ fn expressions(
 ) {
     let mut pending = vec![(raw, path.to_owned())];
     while let Some((value, at)) = pending.pop() {
-        match value {
-            Value::Object(map) => {
-                if let Some(source) = map.get("$expr") {
-                    let parsed = source
-                        .as_str()
-                        .filter(|_| map.len() == 1)
-                        .and_then(|s| expr::parse_expr(s).ok());
-                    if let Some(expr) = parsed {
-                        let join_key = matches!(
-                            kind,
-                            Some(NodeKind::Merge {
-                                mode: MergeMode::JoinByKey,
-                                ..
-                            })
-                        ) && at == format!("{path}.joinKey");
-                        if expr::expr_uses_loop(&expr) && !in_loop && !join_key {
-                            report.error(
-                                "LOOP_SCOPE",
-                                &at,
-                                Some(id),
-                                "Loop values require an enclosing item body.",
-                            );
-                        }
-                        for reference in expr.step_refs() {
-                            if let Some((code, message)) = provenance.check(reference) {
-                                report.error(code, &at, Some(id), message);
-                            }
-                        }
-                    } else {
-                        report.error(
-                            "INVALID_EXPR",
-                            &at,
-                            Some(id),
-                            "Expected one valid $expr string.",
-                        );
+        let item_key = matches!(kind, Some(NodeKind::Dedupe(_)))
+            && matches!(at.strip_prefix(path), Some(".keyExpr" | ".key"));
+        let source = match value {
+            Value::String(_) if item_key => Some(value),
+            Value::Object(map) => map.get("$expr"),
+            _ => None,
+        };
+        if let Some(source) = source {
+            let parsed = source
+                .as_str()
+                .filter(|_| value.as_object().is_none_or(|map| map.len() == 1))
+                .and_then(|s| expr::parse_expr(s).ok());
+            if let Some(expr) = parsed {
+                let join_key = matches!(
+                    kind,
+                    Some(NodeKind::Merge {
+                        mode: MergeMode::JoinByKey,
+                        ..
+                    })
+                ) && at.strip_prefix(path) == Some(".joinKey");
+                if expr::expr_uses_loop(&expr) && !in_loop && !join_key && !item_key {
+                    report.error(
+                        "LOOP_SCOPE",
+                        &at,
+                        Some(id),
+                        "Loop values require an enclosing item body.",
+                    );
+                }
+                for reference in expr.step_refs() {
+                    if let Some((code, message)) = provenance.check(reference) {
+                        report.error(code, &at, Some(id), message);
                     }
                 }
+            } else {
+                report.error(
+                    "INVALID_EXPR",
+                    &at,
+                    Some(id),
+                    "Expected one valid expression string.",
+                );
+            }
+        }
+        match value {
+            Value::Object(map) => {
                 for (key, v) in map {
                     if at == path
                         && key == "definition"
@@ -600,10 +607,13 @@ fn http_method(node: &NodeSpec) -> Option<&str> {
     let NodeKind::HttpRequest { extra, .. } = &node.kind else {
         return None;
     };
-    extra.get("method")?.as_str()
+    match extra.get("method") {
+        None if extra.contains_key("url") => Some("GET"),
+        method => method?.as_str(),
+    }
 }
 
-fn needs_idempotency_key(node: &NodeSpec) -> bool {
+pub fn needs_idempotency_key(node: &NodeSpec) -> bool {
     if let Some(effects) = node.side_effects {
         return effects == SideEffects::NonIdempotent;
     }

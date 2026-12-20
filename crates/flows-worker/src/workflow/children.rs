@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use flows_kernel::{
     expr::{extract_step_refs, parse_expr},
@@ -140,6 +140,10 @@ impl Body {
                     let kind = map.get("type").and_then(Value::as_str).filter(|_| is_node);
                     for (key, field) in map {
                         match (kind, key.as_str(), field) {
+                            (Some("dedupe"), "keyExpr" | "key", Value::String(source)) => {
+                                let expr = parse_expr(source).map_err(|_| "INVALID_EXPRESSION")?;
+                                needed.extend(extract_step_refs(&expr));
+                            }
                             (Some("subflow"), "definition", _) => continue,
                             (Some("for_each"), "body", Value::Object(body)) => {
                                 pending.extend(body.iter().map(|(k, v)| (v, k == "nodes")));
@@ -414,13 +418,10 @@ impl<W: State> Execution<'_, W> {
     }
 }
 
-fn subflow_input(
-    profile: &str,
-    config: &Config,
-    data: &Value,
-    step: &mut Step<'_>,
-) -> StepResult<(FlowRunInput, bool)> {
-    let run = step.run;
+pub(super) fn pinned_definition<'a>(
+    config: &'a Config,
+    subflows: &mut BTreeMap<String, Value>,
+) -> StepResult<(&'a str, &'a str, Value)> {
     let version = config
         .get("flowVersionId")
         .and_then(Value::as_str)
@@ -433,7 +434,6 @@ fn subflow_input(
         .or_else(|| config.get("definition")?.get("slug")?.as_str())
         .ok_or("INVALID_SUBFLOW")?;
     let pin = format!("{slug}:{version}");
-    let mut subflows = run.subflows.clone();
     // Consume only the chosen pin on this path, leaving other versions available.
     let definition = config
         .get("definition")
@@ -441,6 +441,18 @@ fn subflow_input(
         .or_else(|| subflows.remove(&pin))
         .or_else(|| subflows.remove(slug))
         .ok_or("SUBFLOW_NOT_FOUND")?;
+    Ok((slug, version, definition))
+}
+
+fn subflow_input(
+    profile: &str,
+    config: &Config,
+    data: &Value,
+    step: &mut Step<'_>,
+) -> StepResult<(FlowRunInput, bool)> {
+    let run = step.run;
+    let mut subflows = run.subflows.clone();
+    let (slug, version, definition) = pinned_definition(config, &mut subflows)?;
     if definition
         .pointer("/tenant/connectProfileSlug")
         .and_then(Value::as_str)
@@ -467,6 +479,8 @@ fn subflow_input(
         activity_timeout_sec: run.activity_timeout_sec,
         subflows,
         record_steps: Some(false),
+        person_key: run.person_key.clone(),
+        replay: None,
     };
     Ok((input, wait))
 }

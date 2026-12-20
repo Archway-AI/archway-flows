@@ -341,6 +341,12 @@ pub enum NodeKind {
         #[serde(flatten)]
         extra: Config,
     },
+    SplitOut(Config),
+    Aggregate(Config),
+    Sort(Config),
+    Limit(Config),
+    Dedupe(Config),
+    CompareDatasets(Config),
     HttpRequest {
         #[serde(
             default,

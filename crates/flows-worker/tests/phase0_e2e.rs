@@ -9,7 +9,7 @@ use std::{collections::BTreeMap, time::Duration};
 
 use connect::Connect;
 use flows_worker::{
-    bridge::{WorkerConfig, WorkerHandle, start_worker_and_bridge},
+    bridge::{WorkerConfig, WorkerHandle, WorkerServices, start_worker_and_bridge},
     connect::{ConnectEndpoint, ConnectEndpointResolver},
     control_plane::{sign_internal_request, unix_secs_now},
     ledger::{ActionLedgerClient, decode_unverified_claims, verify_receipt_chain},
@@ -837,6 +837,7 @@ async fn phase0_e2e() -> TestResult<()> {
     let router = ledger.router();
     let ledger_server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let config = WorkerConfig {
+        services: WorkerServices::default(),
         temporal_address: services.temporal_address.clone(),
         namespace: "default".into(),
         task_queue: format!("phase0-{org}"),
