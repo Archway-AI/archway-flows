@@ -144,10 +144,7 @@ async fn start(
     ))
 }
 
-fn decision_org(
-    headers: &HeaderMap,
-    mut org_id: Option<String>,
-) -> Result<Option<String>, StatusCode> {
+fn decision_org(headers: &HeaderMap, mut org_id: Option<String>) -> Result<String, StatusCode> {
     if org_id.as_deref().is_some_and(|id| id.trim().is_empty()) {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -161,7 +158,7 @@ fn decision_org(
         }
         org_id.get_or_insert_with(|| id.to_owned());
     }
-    Ok(org_id)
+    org_id.ok_or(StatusCode::BAD_REQUEST)
 }
 
 async fn decision(
@@ -175,17 +172,16 @@ async fn decision(
     if signal.action_id.trim().is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    signal.org_id = decision_org(&headers, signal.org_id)?;
+    let org_id = decision_org(&headers, signal.org_id)?;
     let handle = bridge.client.get_workflow_handle::<FlowRun>(workflow_id);
-    if let Some(org_id) = &signal.org_id {
-        let owner = handle
-            .query(FlowRun::org_id, (), Default::default())
-            .await
-            .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        if owner.as_ref() != Some(org_id) {
-            return Err(StatusCode::FORBIDDEN);
-        }
+    let owner = handle
+        .query(FlowRun::org_id, (), Default::default())
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if owner.as_ref() != Some(&org_id) {
+        return Err(StatusCode::FORBIDDEN);
     }
+    signal.org_id = Some(org_id);
     handle
         .signal(FlowRun::ledger_decision, signal, Default::default())
         .await
@@ -342,9 +338,9 @@ mod tests {
     #[test]
     fn decision_uses_only_nonempty_agreeing_org_ids() {
         let mut headers = HeaderMap::new();
-        let org = Some("shop".to_owned());
-        assert_eq!(decision_org(&headers, None), Ok(None));
-        assert_eq!(decision_org(&headers, org.clone()), Ok(org.clone()));
+        let org = "shop".to_owned();
+        assert_eq!(decision_org(&headers, None), Err(StatusCode::BAD_REQUEST));
+        assert_eq!(decision_org(&headers, Some(org.clone())), Ok(org.clone()));
         assert_eq!(
             decision_org(&headers, Some(" ".into())),
             Err(StatusCode::BAD_REQUEST)
@@ -353,7 +349,7 @@ mod tests {
         assert_eq!(decision_org(&headers, None), Err(StatusCode::BAD_REQUEST));
         headers.insert("x-archway-org-id", "shop".parse().unwrap());
         assert_eq!(decision_org(&headers, None), Ok(org.clone()));
-        assert_eq!(decision_org(&headers, org.clone()), Ok(org));
+        assert_eq!(decision_org(&headers, Some(org.clone())), Ok(org));
         assert_eq!(
             decision_org(&headers, Some("other".into())),
             Err(StatusCode::FORBIDDEN)

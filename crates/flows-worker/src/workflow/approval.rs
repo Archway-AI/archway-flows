@@ -189,16 +189,9 @@ impl Binding {
     }
 
     fn check(&self, call: &ToolCall) -> StepResult<()> {
-        if self.tool.as_ref().is_some_and(|t| t != &call.tool)
-            || self
-                .schema_hash
-                .as_ref()
-                .is_some_and(|h| h != &call.schema_hash)
-        {
-            return Err(MISMATCH);
-        }
-        if let Some(expected) = &self.args
-            && canonicalize_json(&call.args).map_err(|_| MISMATCH)? != *expected
+        if self.tool.as_ref() != Some(&call.tool)
+            || self.schema_hash.as_ref() != Some(&call.schema_hash)
+            || self.args.as_ref() != Some(&canonicalize_json(&call.args).map_err(|_| MISMATCH)?)
         {
             return Err(MISMATCH);
         }

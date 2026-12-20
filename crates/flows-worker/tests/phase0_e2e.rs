@@ -59,6 +59,7 @@ struct Run {
 struct Harness {
     services: Services,
     http: Client,
+    org_id: String,
 }
 
 fn order_event(id: &str) -> Value {
@@ -162,7 +163,11 @@ impl Harness {
     }
 
     async fn signal(&self, run: &Run, decision: &Value) -> TestResult<()> {
-        let response = self.signal_request(run, decision).send().await?;
+        let response = self
+            .signal_request(run, decision)
+            .header("x-archway-org-id", &self.org_id)
+            .send()
+            .await?;
         assert_eq!(response.status(), 200);
         assert_eq!(response.json::<Value>().await?, json!({"ok":true}));
         Ok(())
@@ -525,19 +530,27 @@ async fn warrant_regressions(
         assert_eq!(connect.count(WRITE), writes);
     }
 
-    let mut bound = flow.clone();
-    let write = node(&mut bound, "hold_order_and_note").clone();
-    let input = &mut node(&mut bound, "approve_hold")["input"];
-    input["_governed_tool"] = json!(WRITE);
-    input["schemaHash"] = write["schemaHash"].clone();
-    input["governedArgs"] = write["args"].clone();
     for (field, value) in [
-        ("tool", json!(NOTIFY)),
-        ("schemaHash", json!(format!("sha256:{}", "0".repeat(64)))),
-        ("args", json!({"orderId":"other"})),
+        ("governedTool", None),
+        ("governedSchemaHash", None),
+        ("governedArgs", None),
+        ("tool", Some(json!(NOTIFY))),
+        (
+            "schemaHash",
+            Some(json!(format!("sha256:{}", "0".repeat(64)))),
+        ),
+        ("args", Some(json!({"orderId":"other"}))),
     ] {
-        let mut altered = bound.clone();
-        node(&mut altered, "hold_order_and_note")[field] = value;
+        let mut altered = flow.clone();
+        if let Some(value) = value {
+            node(&mut altered, "hold_order_and_note")[field] = value;
+        } else {
+            node(&mut altered, "approve_hold")
+                .as_object_mut()
+                .unwrap()
+                .remove(field)
+                .unwrap();
+        }
         h.services.apply(&altered)?;
         let run = h.start(&format!("evt_mismatch_{field}")).await?;
         let action = h.pending(worker, &run).await?;
@@ -548,6 +561,16 @@ async fn warrant_regressions(
         assert_eq!(connect.count(WRITE), writes);
         assert_eq!(connect.count(NOTIFY), 1);
     }
+    let mut bound = flow.clone();
+    let approval = node(&mut bound, "approve_hold").as_object_mut().unwrap();
+    for (field, alias) in [
+        ("governedTool", "_governed_tool"),
+        ("governedSchemaHash", "schemaHash"),
+        ("governedArgs", "governedArgs"),
+    ] {
+        let value = approval.remove(field).unwrap();
+        approval["input"][alias] = value;
+    }
     h.services.apply(&bound)?;
     let run = h.start("evt_matching_binding").await?;
     let action = h.pending(worker, &run).await?;
@@ -556,10 +579,7 @@ async fn warrant_regressions(
     assert_eq!(connect.count(WRITE), writes + 1);
 
     let mut twice = flow.clone();
-    let args = &mut node(&mut twice, "hold_order_and_note")["args"];
-    args["privateValue"] = json!({"$expr":"steps.approve_hold.output.warrant.token"});
-    args["publicValue"] = json!({"$expr":"steps.approve_hold.output.warrant"});
-    let mut second = write;
+    let mut second = node(&mut twice, "hold_order_and_note").clone();
     second["id"] = json!("reuse");
     twice["nodes"].as_array_mut().unwrap().push(second);
     twice["edges"]
@@ -576,7 +596,35 @@ async fn warrant_regressions(
     assert_eq!(steps["hold_order_and_note"]["status"], "succeeded");
     assert_eq!(connect.count(WRITE), writes + 2);
     assert_eq!(ledger.verifications(&action), 2);
-    let calls = connect.args(WRITE);
+    let writes_received = connect.args(WRITE);
+    assert!(
+        !writes_received
+            .last()
+            .unwrap()
+            .to_string()
+            .contains("war_v1.")
+    );
+
+    // A read can inspect the public claims without consuming the approval.
+    let mut standalone = flow.clone();
+    let approval = node(&mut standalone, "approve_hold")
+        .as_object_mut()
+        .unwrap();
+    for field in ["governedTool", "governedSchemaHash", "governedArgs"] {
+        approval.remove(field).unwrap();
+    }
+    let mut read = node(&mut standalone, "fetch_order_context").clone();
+    read["id"] = json!("hold_order_and_note");
+    read["args"]["privateValue"] = json!({"$expr":"steps.approve_hold.output.warrant.token"});
+    read["args"]["publicValue"] = json!({"$expr":"steps.approve_hold.output.warrant"});
+    *node(&mut standalone, "hold_order_and_note") = read;
+    h.services.apply(&standalone)?;
+    let run = h.start("evt_standalone_approval").await?;
+    let action = h.pending(worker, &run).await?;
+    h.signal(&run, &ledger.approve(&action)).await?;
+    h.succeeded(worker, &run, "approved", &action).await?;
+    assert_eq!(connect.count(WRITE), writes + 2);
+    let calls = connect.args(READ);
     let received = calls.last().unwrap();
     assert_eq!(received.get("privateValue"), Some(&Value::Null));
     let public = &received["publicValue"];
@@ -584,6 +632,7 @@ async fn warrant_regressions(
     assert_eq!(public.as_object().unwrap().len(), 8);
     assert!(public.get("token").is_none());
     assert!(!received.to_string().contains("war_v1."));
+    h.services.apply(flow)?;
     eprintln!(
         "Single-use approval, tenant and payload binding, token isolation and revocation verified"
     );
@@ -797,6 +846,7 @@ async fn phase0_e2e() -> TestResult<()> {
     let h = Harness {
         services,
         http: Client::builder().timeout(WAIT).build()?,
+        org_id: org.clone(),
     };
     let first = start_worker_and_bridge(config.clone()).await?;
     let pins = connect.pins().await;
@@ -806,6 +856,9 @@ async fn phase0_e2e() -> TestResult<()> {
     for node in flow["nodes"].as_array_mut().unwrap() {
         if let Some(tool) = node["tool"].as_str() {
             node["schemaHash"] = pins[tool].clone().into();
+        }
+        if let Some(tool) = node["governedTool"].as_str() {
+            node["governedSchemaHash"] = pins[tool].clone().into();
         }
     }
     h.services.apply(&flow)?;
@@ -831,6 +884,14 @@ async fn phase0_e2e() -> TestResult<()> {
     .await?;
     assert_eq!(ledger.ttl(&action), Some(86400));
     let mut decision = ledger.approve(&action);
+    let missing = h.signal_request(&approved, &decision).send().await?;
+    assert_eq!(missing.status(), 400);
+    let wrong_header = h
+        .signal_request(&approved, &decision)
+        .header("x-archway-org-id", "other")
+        .send()
+        .await?;
+    assert_eq!(wrong_header.status(), 403);
     decision["orgId"] = json!("other");
     let refused = h.signal_request(&approved, &decision).send().await?;
     assert_eq!(refused.status(), 403);
@@ -849,7 +910,8 @@ async fn phase0_e2e() -> TestResult<()> {
         h.signal(&approved, &decision)
     )?;
     timeout(WAIT, started).await??;
-    h.signal(&approved, &decision).await?;
+    let body_only = h.signal_request(&approved, &decision).send().await?;
+    assert_eq!(body_only.status(), 200);
     resume.send(()).unwrap();
     let steps = h.succeeded(&worker, &approved, "approved", &action).await?;
     assert_eq!(steps["hold_order_and_note"]["ledger_action_id"], action);

@@ -146,7 +146,7 @@ fn commerce_order_review_roundtrips_and_executes() {
             _ => {}
         }
     }
-    assert_eq!(count, 14);
+    assert_eq!(count, 16);
     let trigger = flow.trigger.filter.unwrap();
     let branch = parse_filter(&raw["nodes"][0]["condition"]).unwrap();
     let check = |ctx: &Value, expected: bool| {

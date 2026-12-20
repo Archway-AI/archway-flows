@@ -50,6 +50,29 @@ fn call() -> ToolCall {
     }
 }
 
+fn governed_input() -> Value {
+    json!({
+        "governedTool":"note",
+        "governedSchemaHash":"pin",
+        "governedArgs":{"x":1,"y":2}
+    })
+}
+
+#[test]
+fn missing_bindings_refuse_warrant_consumption() {
+    assert_eq!(Binding::default().check(&call()), Err(MISMATCH));
+    for field in ["governedTool", "governedSchemaHash", "governedArgs"] {
+        let mut input = governed_input();
+        input.as_object_mut().unwrap().remove(field).unwrap();
+        let binding = Binding::resolve(&mut input, &Config::new(), &Value::Null).unwrap();
+        assert_eq!(
+            binding.check(&call()),
+            Err("WARRANT_BINDING_MISMATCH"),
+            "{field}"
+        );
+    }
+}
+
 #[test]
 fn normalization_exposes_only_claims_and_consumes_the_exact_approval() {
     let vectors = crate::ledger::conformance_vectors();
@@ -60,7 +83,7 @@ fn normalization_exposes_only_claims_and_consumes_the_exact_approval() {
         "org_01",
         claims["actionId"].as_str().unwrap(),
         claims["payloadSha256"].as_str().unwrap(),
-        Binding::default(),
+        Binding::resolve(&mut governed_input(), &Config::new(), &Value::Null).unwrap(),
     )
     .unwrap();
     let public = json!(approved.claims);
