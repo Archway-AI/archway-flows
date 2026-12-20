@@ -3,7 +3,7 @@ use std::{net::SocketAddr, thread};
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{OriginalUri, Path, State},
+    extract::{DefaultBodyLimit, OriginalUri, Path, State},
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
@@ -18,7 +18,7 @@ use tokio::{net::TcpListener, sync::oneshot, task::LocalSet};
 
 use crate::{
     activities::FlowActivities,
-    connect::ConnectClient,
+    connect::{ConnectClient, ConnectEndpointResolver},
     control_plane::{ControlPlaneClient, unix_secs_now, verify_internal_signature},
     ledger::ActionLedgerClient,
     workflow::{FlowRun, FlowRunInput, LedgerDecisionSignal},
@@ -38,9 +38,11 @@ pub struct WorkerConfig {
     pub internal_secret: String,
     pub connect_url: String,
     pub connect_token: String,
+    pub connect_resolver: Option<ConnectEndpointResolver>,
     pub ledger_url: String,
     pub ledger_token: String,
     pub poll_interval_sec: Option<u64>,
+    pub activity_timeout_sec: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -49,6 +51,7 @@ struct Bridge {
     task_queue: String,
     secret: String,
     poll_interval_sec: Option<u64>,
+    activity_timeout_sec: Option<u64>,
 }
 
 impl Bridge {
@@ -110,6 +113,7 @@ async fn start(
         definition: req.definition,
         trigger_event: req.event,
         poll_interval_sec: bridge.poll_interval_sec,
+        activity_timeout_sec: bridge.activity_timeout_sec,
     };
     let opts = WorkflowStartOptions::new(&bridge.task_queue, &req.workflow_id)
         .id_reuse_policy(WorkflowIdReusePolicy::RejectDuplicate)
@@ -140,6 +144,26 @@ async fn start(
     ))
 }
 
+fn decision_org(
+    headers: &HeaderMap,
+    mut org_id: Option<String>,
+) -> Result<Option<String>, StatusCode> {
+    if org_id.as_deref().is_some_and(|id| id.trim().is_empty()) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    for header in headers.get_all("x-archway-org-id") {
+        let id = header.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
+        if id.trim().is_empty() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        if org_id.as_deref().is_some_and(|org| org != id) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        org_id.get_or_insert_with(|| id.to_owned());
+    }
+    Ok(org_id)
+}
+
 async fn decision(
     State(bridge): State<Bridge>,
     Path(workflow_id): Path<String>,
@@ -147,17 +171,35 @@ async fn decision(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let signal: LedgerDecisionSignal = bridge.decode(uri.path(), &headers, &body)?;
-    if signal.action_id.is_empty() {
+    let mut signal: LedgerDecisionSignal = bridge.decode(uri.path(), &headers, &body)?;
+    if signal.action_id.trim().is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    bridge
-        .client
-        .get_workflow_handle::<FlowRun>(workflow_id)
+    signal.org_id = decision_org(&headers, signal.org_id)?;
+    let handle = bridge.client.get_workflow_handle::<FlowRun>(workflow_id);
+    if let Some(org_id) = &signal.org_id {
+        let owner = handle
+            .query(FlowRun::org_id, (), Default::default())
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        if owner.as_ref() != Some(org_id) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    handle
         .signal(FlowRun::ledger_decision, signal, Default::default())
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
     Ok(Json(json!({"ok":true})))
+}
+
+fn router(bridge: Bridge) -> Router {
+    Router::new()
+        .route("/healthz", get(async || Json(json!({"ok":true}))))
+        .route("/workflows/start", post(start))
+        .route("/workflows/{workflow_id}/signal/decision", post(decision))
+        .layer(DefaultBodyLimit::max(1024 * 1024))
+        .with_state(bridge)
 }
 
 pub struct WorkerHandle {
@@ -218,11 +260,17 @@ async fn run(
 ) -> Result<(), Error> {
     if config.bridge_secret.is_empty()
         || config.internal_secret.is_empty()
-        || config.connect_token.is_empty()
         || config.ledger_token.is_empty()
     {
         return Err("missing worker authentication settings".into());
     }
+    let connect = match config.connect_resolver {
+        Some(resolver) => ConnectClient::with_resolver(resolver),
+        None if config.connect_url.trim().is_empty() || config.connect_token.trim().is_empty() => {
+            return Err("missing Connect URL or token".into());
+        }
+        None => ConnectClient::new(&config.connect_url, &config.connect_token),
+    };
     let address = if config.temporal_address.contains("://") {
         config.temporal_address
     } else {
@@ -233,7 +281,7 @@ async fn run(
         Connection::connect(ConnectionOptions::new(Url::parse(&address)?).build()).await?;
     let client = Client::new(connection, ClientOptions::new(config.namespace).build())?;
     let activities = FlowActivities {
-        connect: ConnectClient::new(&config.connect_url, &config.connect_token),
+        connect,
         ledger: ActionLedgerClient::new(&config.ledger_url, &config.ledger_token)?,
         control_plane: ControlPlaneClient::new(&config.control_plane_url, &config.internal_secret)?,
     };
@@ -247,16 +295,12 @@ async fn run(
         task_queue: config.task_queue,
         secret: config.bridge_secret,
         poll_interval_sec: config.poll_interval_sec,
+        activity_timeout_sec: config.activity_timeout_sec,
     };
-    let router = Router::new()
-        .route("/healthz", get(async || Json(json!({"ok":true}))))
-        .route("/workflows/start", post(start))
-        .route("/workflows/{workflow_id}/signal/decision", post(decision))
-        .with_state(bridge);
     let listener = TcpListener::bind(config.bind).await?;
     let addr = listener.local_addr()?;
     let (close, closed) = oneshot::channel();
-    let server = axum::serve(listener, router)
+    let server = axum::serve(listener, router(bridge))
         .with_graceful_shutdown(async {
             let _ = closed.await;
         })
@@ -287,4 +331,73 @@ async fn run(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use temporalio_client::callback_based::{CallbackBasedGrpcService, GrpcSuccessResponse};
+
+    #[test]
+    fn decision_uses_only_nonempty_agreeing_org_ids() {
+        let mut headers = HeaderMap::new();
+        let org = Some("shop".to_owned());
+        assert_eq!(decision_org(&headers, None), Ok(None));
+        assert_eq!(decision_org(&headers, org.clone()), Ok(org.clone()));
+        assert_eq!(
+            decision_org(&headers, Some(" ".into())),
+            Err(StatusCode::BAD_REQUEST)
+        );
+        headers.insert("x-archway-org-id", "".parse().unwrap());
+        assert_eq!(decision_org(&headers, None), Err(StatusCode::BAD_REQUEST));
+        headers.insert("x-archway-org-id", "shop".parse().unwrap());
+        assert_eq!(decision_org(&headers, None), Ok(org.clone()));
+        assert_eq!(decision_org(&headers, org.clone()), Ok(org));
+        assert_eq!(
+            decision_org(&headers, Some("other".into())),
+            Err(StatusCode::FORBIDDEN)
+        );
+        headers.append("x-archway-org-id", "other".parse().unwrap());
+        assert_eq!(decision_org(&headers, None), Err(StatusCode::FORBIDDEN));
+    }
+
+    #[tokio::test]
+    async fn bridge_limits_request_bodies_to_one_mib() -> Result<(), Error> {
+        crate::init_crypto_provider();
+        let options = ConnectionOptions::new(Url::parse("http://localhost:7233")?)
+            .dns_load_balancing(None)
+            .service_override(CallbackBasedGrpcService {
+                callback: Arc::new(|request| {
+                    Box::pin(async move {
+                        assert_eq!(request.rpc, "GetSystemInfo");
+                        Ok(GrpcSuccessResponse {
+                            headers: HeaderMap::new(),
+                            proto: Vec::new(),
+                        })
+                    })
+                }),
+            })
+            .build();
+        let app = router(Bridge {
+            client: Client::connect(options, ClientOptions::new("default").build()).await?,
+            task_queue: "test".into(),
+            secret: "test".into(),
+            poll_interval_sec: None,
+            activity_timeout_sec: None,
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(axum::serve(listener, app).into_future());
+        let client = reqwest::Client::new();
+        for path in ["/workflows/start", "/workflows/test/signal/decision"] {
+            let request = || client.post(format!("http://{addr}{path}"));
+            let at_limit = request().body(vec![0; 1024 * 1024]).send().await?;
+            assert_eq!(at_limit.status(), StatusCode::UNAUTHORIZED);
+            let oversized = request().body(vec![0; 1024 * 1024 + 1]).send().await?;
+            assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        server.abort();
+        Ok(())
+    }
 }

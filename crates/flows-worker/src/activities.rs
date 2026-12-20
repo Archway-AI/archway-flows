@@ -1,6 +1,7 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use flows_kernel::canonical::canonical_digest;
+use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use temporalio_common::error::ApplicationFailure;
@@ -10,8 +11,11 @@ use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use crate::{
     connect::{ConnectClient, ConnectError},
     control_plane::ControlPlaneClient,
-    ledger::{ActionLedgerClient, ActionSnapshot, LedgerError},
+    ledger::{ActionLedgerClient, ActionSnapshot, LedgerError, decode_unverified_claims},
 };
+
+#[cfg(test)]
+mod tests;
 
 pub struct FlowActivities {
     pub connect: ConnectClient,
@@ -21,16 +25,19 @@ pub struct FlowActivities {
 
 #[derive(Serialize, Deserialize)]
 pub struct ToolCall {
+    pub org_id: String,
+    pub connect_profile_slug: String,
     pub tool: String,
     pub schema_hash: String,
     pub args: Value,
     pub idempotency_key: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Warrant {
     pub token: String,
+    pub org_id: String,
     pub action_id: String,
     pub warrant_id: String,
     pub payload_sha256: String,
@@ -46,6 +53,23 @@ pub struct GovernedCall {
 pub struct GovernedResult {
     pub output: Value,
     pub action_id: String,
+    pub receipt_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct CompleteAction {
+    pub action_id: String,
+    pub org_id: String,
+    pub payload_sha256: String,
+    pub warrant_token: String,
+    pub outcome: String,
+    pub error_code: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct CompleteActionResult {
+    pub action_id: String,
+    pub status: String,
     pub receipt_id: String,
 }
 
@@ -102,27 +126,203 @@ fn connect_error(error: ConnectError) -> ActivityError {
     failure(error.code(), error.is_provably_pre_send())
 }
 
-fn ledger_error(error: LedgerError) -> ActivityError {
-    let retryable = match error {
+fn transient(error: &LedgerError) -> bool {
+    match error {
         LedgerError::Http(_) => true,
-        LedgerError::Refused(status) => status.is_server_error() || status == 429,
+        LedgerError::Refused(status) => {
+            status.is_server_error() || *status == StatusCode::TOO_MANY_REQUESTS
+        }
         _ => false,
-    };
-    failure("LEDGER_ERROR", !retryable)
+    }
 }
 
-async fn verify(ledger: &ActionLedgerClient, warrant: &Warrant) -> Result<(), ActivityError> {
+fn ledger_error(error: LedgerError) -> ActivityError {
+    failure("LEDGER_ERROR", !transient(&error))
+}
+
+async fn verify(ledger: &ActionLedgerClient, warrant: &Warrant) -> Result<(), &'static str> {
     let verified = ledger
         .verify_warrant(&warrant.token)
         .await
-        .map_err(|_| failure("WARRANT_INVALID", true))?;
+        .map_err(|_| "WARRANT_INVALID")?;
+    if verified.org_id.is_some_and(|org| org != warrant.org_id) {
+        return Err("WARRANT_ORG_MISMATCH");
+    }
     if verified.action_id != warrant.action_id
         || verified.warrant_id != warrant.warrant_id
         || verified.payload_sha256 != warrant.payload_sha256
     {
-        return Err(failure("WARRANT_INVALID", true));
+        return Err("WARRANT_INVALID");
     }
     Ok(())
+}
+
+enum CompletionAttempt {
+    First,
+    Retry,
+    Compensation,
+}
+
+impl CompleteAction {
+    pub fn new(warrant: Warrant, outcome: &str, error_code: Option<&str>) -> Self {
+        Self {
+            action_id: warrant.action_id,
+            org_id: warrant.org_id,
+            payload_sha256: warrant.payload_sha256,
+            warrant_token: warrant.token,
+            outcome: outcome.into(),
+            error_code: error_code.map(str::to_owned),
+        }
+    }
+
+    async fn compensate(
+        &self,
+        ledger: &ActionLedgerClient,
+    ) -> Result<CompleteActionResult, ActivityError> {
+        self.attempt(ledger, CompletionAttempt::Compensation)
+            .await
+            .map_err(ledger_error)
+    }
+
+    async fn attempt(
+        &self,
+        ledger: &ActionLedgerClient,
+        attempt: CompletionAttempt,
+    ) -> Result<CompleteActionResult, LedgerError> {
+        let expected = match self.outcome.as_str() {
+            "unknown" => "outcome_unknown",
+            status @ ("succeeded" | "failed") => status,
+            _ => return Err(LedgerError::Response),
+        };
+        let mut body = json!({"warrant": self.warrant_token, "outcome": self.outcome});
+        if let Some(code) = &self.error_code {
+            body["errorCode"] = json!(code);
+        }
+        let (action, receipt) = match ledger.complete(&self.action_id, &body).await {
+            Ok(response) => {
+                if response.action.status != expected {
+                    return Err(LedgerError::Response);
+                }
+                (response.action, response.receipt)
+            }
+            Err(LedgerError::Refused(StatusCode::CONFLICT))
+                if !matches!(attempt, CompletionAttempt::First) =>
+            {
+                let detail = ledger.get_action(&self.action_id).await?;
+                let status = detail.action.status.as_str();
+                if !matches!(status, "succeeded" | "failed" | "outcome_unknown")
+                    || (matches!(attempt, CompletionAttempt::Retry) && status != expected)
+                {
+                    return Err(LedgerError::Response);
+                }
+                let verb = format!("action.{status}");
+                let receipt = detail
+                    .receipts
+                    .into_iter()
+                    .rev()
+                    .find(|r| r.verb == verb)
+                    .ok_or(LedgerError::Response)?;
+                (detail.action, receipt)
+            }
+            Err(error) => return Err(error),
+        };
+        if action.id != self.action_id
+            || action.org_id != self.org_id
+            || action.payload_sha256 != self.payload_sha256
+            || receipt.action_id.as_ref() != Some(&self.action_id)
+            || receipt.org_id != self.org_id
+            || receipt
+                .payload_sha256
+                .is_some_and(|digest| digest != self.payload_sha256)
+            || receipt.id.trim().is_empty()
+        {
+            return Err(LedgerError::Response);
+        }
+        Ok(CompleteActionResult {
+            action_id: action.id,
+            status: action.status,
+            receipt_id: receipt.id,
+        })
+    }
+
+    async fn seal(&self, ledger: &ActionLedgerClient) -> Result<CompleteActionResult, LedgerError> {
+        let mut result = self.attempt(ledger, CompletionAttempt::First).await;
+        for delay in [100, 200, 400, 800] {
+            if !result.as_ref().is_err_and(transient) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            result = self.attempt(ledger, CompletionAttempt::Retry).await;
+        }
+        result
+    }
+}
+
+async fn execute_governed_tool(
+    ledger: &ActionLedgerClient,
+    connect: &ConnectClient,
+    input: GovernedCall,
+) -> Result<GovernedResult, ActivityError> {
+    let GovernedCall { call, warrant } = input;
+    if warrant.org_id != call.org_id {
+        return Err(failure("WARRANT_ORG_MISMATCH", true));
+    }
+    let claims =
+        decode_unverified_claims(&warrant.token).map_err(|_| failure("WARRANT_INVALID", true))?;
+    if claims.org_id != call.org_id {
+        return Err(failure("WARRANT_ORG_MISMATCH", true));
+    }
+    if claims.action_id != warrant.action_id
+        || claims.warrant_id != warrant.warrant_id
+        || claims.payload_sha256 != warrant.payload_sha256
+    {
+        return Err(failure("WARRANT_INVALID", true));
+    }
+    verify(ledger, &warrant)
+        .await
+        .map_err(|code| failure(code, true))?;
+    let prepared = connect
+        .prepare(
+            &call.org_id,
+            &call.connect_profile_slug,
+            &call.tool,
+            &call.schema_hash,
+            call.args,
+            Some(&warrant.action_id),
+        )
+        .await;
+    let (outcome, result) = match prepared {
+        Err(error) => ("failed", Err(error.code())),
+        Ok(prepared) => match verify(ledger, &warrant).await {
+            Err(code) => {
+                prepared.close().await;
+                ("failed", Err(code))
+            }
+            Ok(()) => match prepared.invoke().await {
+                Ok(output) => ("succeeded", Ok(output)),
+                Err(error) => ("unknown", Err(error.code())),
+            },
+        },
+    };
+    let completion = CompleteAction::new(warrant, outcome, result.as_ref().err().copied());
+    match (result, completion.seal(ledger).await) {
+        (Ok(output), Ok(sealed)) => Ok(GovernedResult {
+            output,
+            action_id: sealed.action_id,
+            receipt_id: sealed.receipt_id,
+        }),
+        (Err(code), Ok(sealed)) => Err(ApplicationFailure::builder(code)
+            .type_name(code.to_owned())
+            .non_retryable(true)
+            .details(sealed.receipt_id)
+            .build()
+            .into()),
+        (Err(code @ ("WARRANT_INVALID" | "WARRANT_ORG_MISMATCH")), Err(_)) => {
+            Err(failure(code, true))
+        }
+        (_, Err(LedgerError::Response)) => Err(failure("ACTION_MISMATCH", true)),
+        (_, Err(_)) => Err(failure("LEDGER_COMPLETION_UNCONFIRMED", true)),
+    }
 }
 
 #[activities]
@@ -135,6 +335,8 @@ impl FlowActivities {
     ) -> Result<Value, ActivityError> {
         self.connect
             .prepare(
+                &call.org_id,
+                &call.connect_profile_slug,
                 &call.tool,
                 &call.schema_hash,
                 call.args,
@@ -214,66 +416,16 @@ impl FlowActivities {
         _ctx: ActivityContext,
         input: GovernedCall,
     ) -> Result<GovernedResult, ActivityError> {
-        let GovernedCall { call, warrant } = input;
-        // Reject before discovery, then recheck after network I/O in case authority changed.
-        verify(&self.ledger, &warrant).await?;
-        let result = match self
-            .connect
-            .prepare(
-                &call.tool,
-                &call.schema_hash,
-                call.args,
-                Some(&warrant.action_id),
-            )
-            .await
-        {
-            Ok(prepared) => {
-                verify(&self.ledger, &warrant).await?;
-                prepared.invoke().await
-            }
-            Err(error) => Err(error),
-        };
-        let outcome = match &result {
-            Ok(_) => "succeeded",
-            Err(e) if e.is_provably_pre_send() => "failed",
-            Err(_) => "unknown",
-        };
-        let mut body = json!({"warrant": warrant.token, "outcome": outcome});
-        if let Err(e) = &result {
-            body["errorCode"] = e.code().into();
-        }
-        let completion = self
-            .ledger
-            .complete(&warrant.action_id, &body)
-            .await
-            .map_err(|_| failure("LEDGER_COMPLETION_UNCONFIRMED", true))?;
-        let expected_status = if outcome == "unknown" {
-            "outcome_unknown"
-        } else {
-            outcome
-        };
-        if completion.action.id != warrant.action_id
-            || completion.action.status != expected_status
-            || completion.receipt.action_id.as_ref() != Some(&warrant.action_id)
-            || completion.receipt.org_id != completion.action.org_id
-            || completion.action.payload_sha256 != warrant.payload_sha256
-        {
-            return Err(failure("ACTION_MISMATCH", true));
-        }
-        let receipt_id = completion.receipt.id;
-        match result {
-            Ok(output) => Ok(GovernedResult {
-                output,
-                action_id: warrant.action_id,
-                receipt_id,
-            }),
-            Err(error) => Err(ApplicationFailure::builder(error.code())
-                .type_name(error.code().to_owned())
-                .non_retryable(true)
-                .details(receipt_id)
-                .build()
-                .into()),
-        }
+        execute_governed_tool(&self.ledger, &self.connect, input).await
+    }
+
+    #[activity(name = "ledger.complete_action")]
+    pub async fn complete_action(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: CompleteAction,
+    ) -> Result<CompleteActionResult, ActivityError> {
+        input.compensate(&self.ledger).await
     }
 
     #[activity(name = "control_plane.record_step")]

@@ -10,6 +10,7 @@ use std::{collections::BTreeMap, time::Duration};
 use connect::Connect;
 use flows_worker::{
     bridge::{WorkerConfig, WorkerHandle, start_worker_and_bridge},
+    connect::{ConnectEndpoint, ConnectEndpointResolver},
     control_plane::{sign_internal_request, unix_secs_now},
     ledger::{ActionLedgerClient, decode_unverified_claims, verify_receipt_chain},
     workflow::FlowRun,
@@ -24,7 +25,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::Sha256;
 use temporalio_client::{WorkflowExecutionStatus, WorkflowHandle};
-use temporalio_common::protos::temporal::api::history::v1::{History, history_event::Attributes};
+use temporalio_common::protos::temporal::api::{
+    enums::v1::TimeoutType,
+    failure::v1::failure::FailureInfo,
+    history::v1::{History, history_event::Attributes},
+};
 use temporalio_macros::{workflow, workflow_methods};
 use temporalio_sdk::{
     WorkflowContext, WorkflowResult,
@@ -148,12 +153,16 @@ impl Harness {
         Ok(())
     }
 
-    async fn signal(&self, run: &Run, decision: &Value) -> TestResult<()> {
+    fn signal_request(&self, run: &Run, decision: &Value) -> RequestBuilder {
         let path = format!(
             "/workflows/{}/signal/decision",
             run.workflow_id.replace(':', "%3A")
         );
-        let response = self.bridge_post(&path, decision).send().await?;
+        self.bridge_post(&path, decision)
+    }
+
+    async fn signal(&self, run: &Run, decision: &Value) -> TestResult<()> {
+        let response = self.signal_request(run, decision).send().await?;
         assert_eq!(response.status(), 200);
         assert_eq!(response.json::<Value>().await?, json!({"ok":true}));
         Ok(())
@@ -314,6 +323,23 @@ async fn replay(worker: &WorkerHandle, approved: &Run, rejected: &Run) -> TestRe
             e.attributes,
             Some(Attributes::TimerCanceledEventAttributes(_))
         )));
+        assert!(events.iter().any(|event| matches!(
+            &event.attributes, Some(Attributes::TimerStartedEventAttributes(timer))
+            if timer.start_to_fire_timeout.as_ref().is_some_and(|ttl| ttl.seconds == 86400)
+        )));
+        if run.workflow_id == approved.workflow_id {
+            let signals = events
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event.attributes,
+                        Some(Attributes::WorkflowExecutionSignaledEventAttributes(_))
+                    )
+                })
+                .count();
+            // One unrelated signal and three copies of the same decision.
+            assert_eq!(signals, 4);
+        }
         for event in &events {
             let Some(Attributes::ActivityTaskScheduledEventAttributes(task)) = &event.attributes
             else {
@@ -403,7 +429,10 @@ async fn failures(
             .unwrap()
             .contains("SCHEMA_HASH_MISMATCH")
     );
-    assert_eq!(ledger.outcome(&action).as_deref(), Some("failed"));
+    assert_eq!(
+        ledger.completion(&action).body["outcome"].as_str(),
+        Some("failed")
+    );
     assert_eq!(step["ledger_action_id"], action);
     assert!(step["ledger_receipt_id"].is_string());
     assert_eq!(connect.count(WRITE), 1);
@@ -441,9 +470,229 @@ async fn failures(
     let step = h.failed(worker, &ambiguous, "hold_order_and_note").await?;
     assert_eq!(step["ledger_action_id"], action);
     assert!(step["ledger_receipt_id"].is_string());
-    assert_eq!(ledger.outcome(&action).as_deref(), Some("unknown"));
+    assert_eq!(
+        ledger.completion(&action).body["outcome"].as_str(),
+        Some("unknown")
+    );
     assert_eq!(connect.count(WRITE), 2);
     assert_eq!(connect.keys(WRITE)[1], (Some(action.clone()), Some(action)));
+    connect.fail_after_send(WRITE, false);
+    Ok(())
+}
+
+fn node<'a>(flow: &'a mut Value, id: &str) -> &'a mut Value {
+    flow["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|n| n["id"] == id)
+        .unwrap()
+}
+
+async fn warrant_regressions(
+    h: &Harness,
+    worker: &WorkerHandle,
+    connect: &Connect,
+    ledger: &Ledger,
+    flow: &Value,
+) -> TestResult<()> {
+    let writes = connect.count(WRITE);
+    let wrong_org = h.start("evt_wrong_org").await?;
+    let action = h.pending(worker, &wrong_org).await?;
+    h.signal(&wrong_org, &ledger.approve_for_org(&action, "other"))
+        .await?;
+    let step = h.failed(worker, &wrong_org, "approve_hold").await?;
+    assert_eq!(step["error_summary"], "WARRANT_ORG_MISMATCH");
+    assert_eq!(ledger.verifications(&action), 0);
+
+    for refuse_completion in [false, true] {
+        let revoked = h.start(&format!("evt_revoked_{refuse_completion}")).await?;
+        let action = h.pending(worker, &revoked).await?;
+        ledger.reject_recheck(&action, refuse_completion);
+        h.signal(&revoked, &ledger.approve(&action)).await?;
+        let step = h.failed(worker, &revoked, "hold_order_and_note").await?;
+        assert_eq!(step["error_summary"], "WARRANT_INVALID");
+        assert_eq!(ledger.verifications(&action), 2);
+        assert_eq!(ledger.attempts(&action), 1);
+        if refuse_completion {
+            assert!(step["ledger_receipt_id"].is_null());
+        } else {
+            let receipt = ledger.completion(&action);
+            assert_eq!(step["ledger_receipt_id"], receipt.id);
+            assert_eq!(receipt.body["outcome"], "failed");
+            assert_eq!(receipt.body["errorCode"], "WARRANT_INVALID");
+        }
+        assert_eq!(connect.count(WRITE), writes);
+    }
+
+    let mut bound = flow.clone();
+    let write = node(&mut bound, "hold_order_and_note").clone();
+    let input = &mut node(&mut bound, "approve_hold")["input"];
+    input["_governed_tool"] = json!(WRITE);
+    input["schemaHash"] = write["schemaHash"].clone();
+    input["governedArgs"] = write["args"].clone();
+    for (field, value) in [
+        ("tool", json!(NOTIFY)),
+        ("schemaHash", json!(format!("sha256:{}", "0".repeat(64)))),
+        ("args", json!({"orderId":"other"})),
+    ] {
+        let mut altered = bound.clone();
+        node(&mut altered, "hold_order_and_note")[field] = value;
+        h.services.apply(&altered)?;
+        let run = h.start(&format!("evt_mismatch_{field}")).await?;
+        let action = h.pending(worker, &run).await?;
+        h.signal(&run, &ledger.approve(&action)).await?;
+        let step = h.failed(worker, &run, "hold_order_and_note").await?;
+        assert_eq!(step["error_summary"], "WARRANT_BINDING_MISMATCH", "{field}");
+        assert_eq!(ledger.verifications(&action), 0);
+        assert_eq!(connect.count(WRITE), writes);
+        assert_eq!(connect.count(NOTIFY), 1);
+    }
+    h.services.apply(&bound)?;
+    let run = h.start("evt_matching_binding").await?;
+    let action = h.pending(worker, &run).await?;
+    h.signal(&run, &ledger.approve(&action)).await?;
+    h.succeeded(worker, &run, "approved", &action).await?;
+    assert_eq!(connect.count(WRITE), writes + 1);
+
+    let mut twice = flow.clone();
+    let args = &mut node(&mut twice, "hold_order_and_note")["args"];
+    args["privateValue"] = json!({"$expr":"steps.approve_hold.output.warrant.token"});
+    args["publicValue"] = json!({"$expr":"steps.approve_hold.output.warrant"});
+    let mut second = write;
+    second["id"] = json!("reuse");
+    twice["nodes"].as_array_mut().unwrap().push(second);
+    twice["edges"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"from":"hold_order_and_note","port":"out","to":"reuse"}));
+    h.services.apply(&twice)?;
+    let run = h.start("evt_reused_warrant").await?;
+    let action = h.pending(worker, &run).await?;
+    h.signal(&run, &ledger.approve(&action)).await?;
+    let step = h.failed(worker, &run, "reuse").await?;
+    assert_eq!(step["error_summary"], "WARRANT_ALREADY_CONSUMED");
+    let steps = h.steps(&run).await?;
+    assert_eq!(steps["hold_order_and_note"]["status"], "succeeded");
+    assert_eq!(connect.count(WRITE), writes + 2);
+    assert_eq!(ledger.verifications(&action), 2);
+    let calls = connect.args(WRITE);
+    let received = calls.last().unwrap();
+    assert_eq!(received.get("privateValue"), Some(&Value::Null));
+    let public = &received["publicValue"];
+    assert_eq!(public["actionId"], action);
+    assert_eq!(public.as_object().unwrap().len(), 8);
+    assert!(public.get("token").is_none());
+    assert!(!received.to_string().contains("war_v1."));
+    eprintln!(
+        "Single-use approval, tenant and payload binding, token isolation and revocation verified"
+    );
+    Ok(())
+}
+
+async fn interruption_recovery(
+    h: &Harness,
+    worker: &WorkerHandle,
+    ledger: &Ledger,
+    connect: &Connect,
+) -> TestResult<()> {
+    let writes = connect.count(WRITE);
+    let cancelled = h.start("evt_cancel_mid_send").await?;
+    let action = h.pending(worker, &cancelled).await?;
+    let (started, resume) = connect.pause_next(WRITE);
+    h.signal(&cancelled, &ledger.approve(&action)).await?;
+    timeout(WAIT, started).await??;
+    let workflow = cancelled.handle(worker);
+    workflow.cancel(Default::default()).await?;
+    assert!(
+        timeout(WAIT, workflow.get_result(Default::default()))
+            .await?
+            .is_err()
+    );
+    let steps = h.steps(&cancelled).await?;
+    let step = &steps["hold_order_and_note"];
+    assert_eq!(step["status"], "cancelled");
+    let receipt = ledger.completion(&action);
+    assert_eq!(receipt.body["outcome"], "unknown");
+    assert_eq!(step["ledger_receipt_id"], receipt.id);
+    let _ = resume.send(());
+
+    let exhausted = h.start("evt_unconfirmed").await?;
+    let action = h.pending(worker, &exhausted).await?;
+    ledger.fail_completions(&action, 6);
+    h.signal(&exhausted, &ledger.approve(&action)).await?;
+    let step = h.failed(worker, &exhausted, "hold_order_and_note").await?;
+    let receipt = ledger.completion(&action);
+    assert_eq!(ledger.attempts(&action), 7);
+    assert_eq!(receipt.body["outcome"], "unknown");
+    assert_eq!(receipt.body["errorCode"], "LEDGER_COMPLETION_UNCONFIRMED");
+    assert_eq!(step["error_summary"], "LEDGER_COMPLETION_UNCONFIRMED");
+    assert_eq!(step["ledger_receipt_id"], receipt.id);
+    assert_eq!(connect.count(WRITE), writes + 2);
+    eprintln!("Cancellation during send and exhausted completion retries compensated");
+    Ok(())
+}
+
+async fn timeout_compensation(
+    h: &Harness,
+    worker: &WorkerHandle,
+    ledger: &Ledger,
+    connect: &Connect,
+) -> TestResult<()> {
+    let run = h.start("evt_governed_timeout").await?;
+    let action = h.pending(worker, &run).await?;
+    connect.delay(WRITE, Duration::from_secs(3));
+    h.signal(&run, &ledger.approve(&action)).await?;
+    let step = h.failed(worker, &run, "hold_order_and_note").await?;
+    connect.delay(WRITE, Duration::ZERO);
+    assert_eq!(step["error_summary"], "ACTIVITY_FAILED");
+    assert_eq!(step["ledger_action_id"], action);
+    let receipt = ledger.completion(&action);
+    assert_eq!(receipt.body["outcome"], "unknown");
+    assert_eq!(receipt.body["errorCode"], "ACTIVITY_FAILED");
+    assert_eq!(step["ledger_receipt_id"], receipt.id);
+
+    let events = run
+        .handle(worker)
+        .fetch_history(Default::default())
+        .into_events()
+        .await?;
+    let mut governed = None;
+    let mut timed_out = false;
+    let mut compensated = false;
+    for event in &events {
+        match &event.attributes {
+            Some(Attributes::ActivityTaskScheduledEventAttributes(task)) => {
+                let name = task.activity_type.as_ref().unwrap().name.as_str();
+                if name == "ledger.execute_governed_tool" {
+                    assert_eq!(task.start_to_close_timeout.as_ref().unwrap().seconds, 1);
+                    governed = Some(event.event_id);
+                }
+                if name == "ledger.complete_action" {
+                    assert!(timed_out);
+                    assert_eq!(task.retry_policy.as_ref().unwrap().maximum_attempts, 5);
+                    let input: Value =
+                        serde_json::from_slice(&task.input.as_ref().unwrap().payloads[0].data)?;
+                    assert_eq!(input["action_id"], action);
+                    assert_eq!(input["outcome"], "unknown");
+                    compensated = true;
+                }
+            }
+            Some(Attributes::ActivityTaskTimedOutEventAttributes(t)) => {
+                assert_eq!(Some(t.scheduled_event_id), governed);
+                let Some(FailureInfo::TimeoutFailureInfo(info)) =
+                    t.failure.as_ref().and_then(|f| f.failure_info.as_ref())
+                else {
+                    panic!("expected a Temporal timeout");
+                };
+                assert_eq!(info.timeout_type(), TimeoutType::StartToClose);
+                timed_out = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(compensated);
+    eprintln!("StartToClose timeout compensated with an unknown outcome and receipt");
     Ok(())
 }
 
@@ -451,10 +700,12 @@ async fn approval_exits(
     h: &Harness,
     config: WorkerConfig,
     ledger: &Ledger,
+    connect: &Connect,
     mut flow: Value,
 ) -> TestResult<()> {
     let worker = start_worker_and_bridge(WorkerConfig {
         poll_interval_sec: Some(1),
+        activity_timeout_sec: Some(1),
         ..config
     })
     .await?;
@@ -477,31 +728,31 @@ async fn approval_exits(
     );
     assert_eq!(h.get(&cancelled, "").await?["status"], "cancelled");
 
-    let nodes = flow["nodes"].as_array_mut().unwrap();
-    let notify = nodes
-        .iter_mut()
-        .find(|n| n["id"] == "notify_declined")
-        .unwrap();
-    *notify = json!({"id":"notify_declined","type":"noop"});
+    *node(&mut flow, "notify_declined") = json!({"id":"notify_declined","type":"noop"});
     h.services.apply(&flow)?;
     let polled = h.start("evt_order_008").await?;
     let action = h.pending(&worker, &polled).await?;
     ledger.reject(&action);
     let steps = h.succeeded(&worker, &polled, "rejected", &action).await?;
     assert!(steps.contains_key("notify_declined"));
-    let approval = flow["nodes"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|n| n["id"] == "approve_hold")
-        .unwrap();
-    approval["expiresInSec"] = json!(1);
+    timeout_compensation(h, &worker, ledger, connect).await?;
+    node(&mut flow, "approve_hold")["expiresInSec"] = json!(1);
     h.services.apply(&flow)?;
     let expired = h.start("evt_order_009").await?;
     let workflow = expired.handle(&worker);
     timeout(WAIT, workflow.get_result(Default::default())).await??;
     let steps = h.steps(&expired).await?;
     assert_eq!(steps["approve_hold"]["output_json"]["decision"], "expired");
+    let expired_id = steps["approve_hold"]["ledger_action_id"].as_str().unwrap();
+    assert_eq!(ledger.ttl(expired_id), Some(1));
+    let history = workflow
+        .fetch_history(Default::default())
+        .into_events()
+        .await?;
+    assert!(history.iter().any(|event| matches!(
+        &event.attributes, Some(Attributes::TimerStartedEventAttributes(timer))
+        if timer.start_to_fire_timeout.as_ref().is_some_and(|ttl| ttl.seconds == 1)
+    )));
     assert!(steps["approve_hold"]["ledger_receipt_id"].is_string());
     assert_eq!(steps["notify_declined"]["status"], "succeeded");
     timeout(WAIT, worker.shutdown()).await??;
@@ -513,7 +764,7 @@ async fn phase0_e2e() -> TestResult<()> {
     flows_worker::init_crypto_provider();
     let org = format!("org_{}", Uuid::new_v4().simple());
     let services = Services::start(&org).await?;
-    let connect = Connect::start().await;
+    let connect = Connect::start(&org).await;
     let ledger = Ledger::new(&org, LEDGER_TOKEN);
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let ledger_url = format!("http://{}", listener.local_addr()?);
@@ -527,8 +778,17 @@ async fn phase0_e2e() -> TestResult<()> {
         bridge_secret: BRIDGE_SECRET.into(),
         control_plane_url: services.api_url.clone(),
         internal_secret: INTERNAL_SECRET.into(),
-        connect_url: connect.url.clone(),
-        connect_token: connect::BEARER.into(),
+        connect_resolver: Some(ConnectEndpointResolver::new().with_binding(
+            &org,
+            "store-primary",
+            ConnectEndpoint {
+                url: connect.url.clone(),
+                bearer: connect::BEARER.into(),
+            },
+        )),
+        connect_url: String::new(),
+        connect_token: String::new(),
+        activity_timeout_sec: None,
         ledger_url,
         ledger_token: LEDGER_TOKEN.into(),
         bind: services.bridge,
@@ -569,10 +829,35 @@ async fn phase0_e2e() -> TestResult<()> {
         &json!({"action_id":"other-action","decision":"rejected"}),
     )
     .await?;
-    let decision = ledger.approve(&action);
+    assert_eq!(ledger.ttl(&action), Some(86400));
+    let mut decision = ledger.approve(&action);
+    decision["orgId"] = json!("other");
+    let refused = h.signal_request(&approved, &decision).send().await?;
+    assert_eq!(refused.status(), 403);
+    decision["orgId"] = json!(&org);
+    let conflict = h
+        .signal_request(&approved, &decision)
+        .header("x-archway-org-id", "other")
+        .send()
+        .await?;
+    assert_eq!(conflict.status(), 403);
+    assert_eq!(h.get(&approved, "").await?["status"], "waiting_approval");
+    let (started, resume) = connect.pause_next(WRITE);
+    ledger.fail_completions(&action, 2);
+    tokio::try_join!(
+        h.signal(&approved, &decision),
+        h.signal(&approved, &decision)
+    )?;
+    timeout(WAIT, started).await??;
     h.signal(&approved, &decision).await?;
+    resume.send(()).unwrap();
     let steps = h.succeeded(&worker, &approved, "approved", &action).await?;
     assert_eq!(steps["hold_order_and_note"]["ledger_action_id"], action);
+    assert_eq!(
+        steps["hold_order_and_note"]["output_json"],
+        json!({"added":true})
+    );
+    assert_eq!(ledger.attempts(&action), 3);
     let completion = &steps["hold_order_and_note"]["ledger_receipt_id"];
     assert!(completion.is_string());
     assert!(!steps.contains_key("notify_declined"));
@@ -586,7 +871,10 @@ async fn phase0_e2e() -> TestResult<()> {
         [json!({"orderId":"ord_1001","note":"Approved manual hold for order ord_1001"})]
     );
     assert!(ledger.verifications(&action) > 0);
-    assert_eq!(ledger.outcome(&action).as_deref(), Some("succeeded"));
+    assert_eq!(
+        ledger.completion(&action).body["outcome"].as_str(),
+        Some("succeeded")
+    );
     assert!(
         ledger_client
             .verify_warrant(decision["warrant"].as_str().unwrap())
@@ -636,10 +924,13 @@ async fn phase0_e2e() -> TestResult<()> {
     );
 
     failures(&h, &worker, &connect, &ledger, &ledger_client).await?;
+    interruption_recovery(&h, &worker, &ledger, &connect).await?;
+    warrant_regressions(&h, &worker, &connect, &ledger, &flow).await?;
     timeout(WAIT, worker.shutdown()).await??;
-    approval_exits(&h, config, &ledger, flow).await?;
+    let writes = connect.count(WRITE);
+    approval_exits(&h, config, &ledger, &connect, flow).await?;
     assert_eq!(connect.count(NOTIFY), 1);
-    assert_eq!(connect.count(WRITE), 2);
+    assert_eq!(connect.count(WRITE), writes + 1);
     eprintln!("Cancelled signal, unsignalled polling and approval expiry verified");
     let receipts = ledger_client.list_receipts().await?;
     let chain = verify_receipt_chain(&org, &receipts)?;

@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use axum::{
@@ -18,7 +19,7 @@ use rmcp::{
     },
 };
 use serde_json::{Value, json};
-use tokio::{net::TcpListener, task::JoinHandle};
+use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 
 pub const BEARER: &str = "loopback-connect";
 
@@ -32,6 +33,8 @@ struct Call {
 struct Tool {
     drift: bool,
     fail_after_send: bool,
+    pause: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    delay: Duration,
     calls: Vec<Call>,
 }
 
@@ -39,6 +42,7 @@ type Catalog = Arc<Mutex<BTreeMap<String, Tool>>>;
 
 pub struct Connect {
     pub url: String,
+    org: String,
     catalog: Catalog,
     server: JoinHandle<()>,
 }
@@ -50,7 +54,7 @@ impl Drop for Connect {
 }
 
 impl Connect {
-    pub async fn start() -> Self {
+    pub async fn start(org: &str) -> Self {
         flows_worker::init_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/api/mcp", listener.local_addr().unwrap());
@@ -67,18 +71,28 @@ impl Connect {
         ));
         let app = Router::new()
             .route("/api/mcp", post(rpc))
-            .with_state(catalog.clone());
+            .with_state((catalog.clone(), org.to_owned()));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self {
             url,
+            org: org.into(),
             catalog,
             server,
         }
     }
 
     pub async fn pins(&self) -> BTreeMap<String, String> {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-archway-org-id", self.org.parse().unwrap());
+        headers.insert(
+            "x-archway-connect-profile",
+            "store-primary".parse().unwrap(),
+        );
         let transport = StreamableHttpClientTransport::with_client(
-            reqwest::Client::new(),
+            reqwest::Client::builder()
+                .default_headers(headers)
+                .build()
+                .unwrap(),
             StreamableHttpClientTransportConfig::with_uri(self.url.as_str()).auth_header(BEARER),
         );
         let client = ().serve(transport).await.unwrap();
@@ -108,6 +122,17 @@ impl Connect {
             .fail_after_send = enabled;
     }
 
+    pub fn pause_next(&self, tool: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (started, wait) = oneshot::channel();
+        let (resume, paused) = oneshot::channel();
+        self.catalog.lock().unwrap().get_mut(tool).unwrap().pause = Some((started, paused));
+        (wait, resume)
+    }
+
+    pub fn delay(&self, tool: &str, duration: Duration) {
+        self.catalog.lock().unwrap().get_mut(tool).unwrap().delay = duration;
+    }
+
     pub fn count(&self, tool: &str) -> usize {
         self.catalog.lock().unwrap()[tool].calls.len()
     }
@@ -130,7 +155,7 @@ impl Connect {
 }
 
 async fn rpc(
-    State(catalog): State<Catalog>,
+    State((catalog, org)): State<(Catalog, String)>,
     headers: HeaderMap,
     Json(request): Json<Value>,
 ) -> Response {
@@ -140,9 +165,19 @@ async fn rpc(
     {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    if headers
+        .get("x-archway-org-id")
+        .is_none_or(|h| h != org.as_str())
+        || headers
+            .get("x-archway-connect-profile")
+            .is_none_or(|h| h != "store-primary")
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let id = &request["id"];
     let params = &request["params"];
-    let mut catalog = catalog.lock().unwrap();
+    let mut pause = None;
+    let mut delay = Duration::ZERO;
     let result = match request["method"].as_str() {
         Some("initialize") => json!({
             "protocolVersion": params["protocolVersion"],
@@ -152,6 +187,8 @@ async fn rpc(
         Some("notifications/initialized") => return StatusCode::ACCEPTED.into_response(),
         Some("tools/list") => {
             let tools: Vec<_> = catalog
+                .lock()
+                .unwrap()
                 .iter()
                 .map(|(name, tool)| {
                     let mut schema = json!({"type":"object","properties":{}});
@@ -165,6 +202,7 @@ async fn rpc(
         }
         Some("tools/call") => {
             let name = params["name"].as_str().unwrap_or_default();
+            let mut catalog = catalog.lock().unwrap();
             let Some(tool) = catalog.get_mut(name) else {
                 return StatusCode::BAD_REQUEST.into_response();
             };
@@ -181,6 +219,8 @@ async fn rpc(
             if tool.fail_after_send {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
+            pause = tool.pause.take();
+            delay = tool.delay;
             match name {
                 "shopify_getOrder" => json!({
                     "structuredContent": {"orderId":params["arguments"]["orderId"], "found":true},
@@ -199,5 +239,12 @@ async fn rpc(
             .into_response();
         }
     };
+    if let Some((started, paused)) = pause {
+        let _ = started.send(());
+        let _ = paused.await;
+    }
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
     Json(json!({"jsonrpc":"2.0", "id":id, "result":result})).into_response()
 }

@@ -167,6 +167,7 @@ impl ControlPlaneClient {
         Ok(Self {
             http: Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
                 .timeout(Duration::from_secs(12))
                 .build()?,
             url: url.trim_end_matches('/').to_owned(),

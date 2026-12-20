@@ -29,6 +29,11 @@ struct Action {
     subject_ref: Option<String>,
     warrant: Option<String>,
     verifications: usize,
+    expires_in_seconds: Option<u64>,
+    reject_recheck: bool,
+    refuse_completion: bool,
+    transient_failures: usize,
+    completion_attempts: usize,
 }
 
 #[derive(Default)]
@@ -106,6 +111,10 @@ impl Ledger {
     }
 
     pub fn approve(&self, id: &str) -> Value {
+        self.approve_for_org(id, &self.org_id)
+    }
+
+    pub fn approve_for_org(&self, id: &str, org: &str) -> Value {
         let mut store = self.store.lock().unwrap();
         assert!(!store.killed);
         let action = store.actions.get_mut(id).unwrap();
@@ -113,7 +122,7 @@ impl Ledger {
         let claims = WarrantClaims {
             warrant_id: format!("war_{}", Uuid::new_v4()),
             action_id: id.into(),
-            org_id: self.org_id.clone(),
+            org_id: org.into(),
             agent_id: AGENT.into(),
             action: action.snapshot.action.clone(),
             payload_sha256: action.snapshot.payload_sha256.clone(),
@@ -154,20 +163,45 @@ impl Ledger {
             .map(|(id, _)| id.clone())
     }
 
-    pub fn verifications(&self, id: &str) -> usize {
-        self.store.lock().unwrap().actions[id].verifications
+    pub fn reject_recheck(&self, id: &str, refuse_completion: bool) {
+        let mut store = self.store.lock().unwrap();
+        let action = store.actions.get_mut(id).unwrap();
+        action.reject_recheck = true;
+        action.refuse_completion = refuse_completion;
     }
 
-    pub fn outcome(&self, id: &str) -> Option<String> {
-        let store = self.store.lock().unwrap();
-        store
+    pub fn completion(&self, id: &str) -> ReceiptRecord {
+        self.store
+            .lock()
+            .unwrap()
             .al_receipts
             .iter()
             .rev()
-            .find(|r| r.action_id.as_deref() == Some(id))?
-            .body["outcome"]
-            .as_str()
-            .map(str::to_owned)
+            .find(|r| r.action_id.as_deref() == Some(id) && r.body.get("outcome").is_some())
+            .unwrap()
+            .clone()
+    }
+
+    pub fn fail_completions(&self, id: &str, count: usize) {
+        self.store
+            .lock()
+            .unwrap()
+            .actions
+            .get_mut(id)
+            .unwrap()
+            .transient_failures = count;
+    }
+
+    pub fn attempts(&self, id: &str) -> usize {
+        self.store.lock().unwrap().actions[id].completion_attempts
+    }
+
+    pub fn ttl(&self, id: &str) -> Option<u64> {
+        self.store.lock().unwrap().actions[id].expires_in_seconds
+    }
+
+    pub fn verifications(&self, id: &str) -> usize {
+        self.store.lock().unwrap().actions[id].verifications
     }
 
     fn claims(&self, token: &str) -> Result<WarrantClaims, StatusCode> {
@@ -262,6 +296,11 @@ async fn propose(
                 subject_ref,
                 warrant: None,
                 verifications: 0,
+                expires_in_seconds: spec["expiresInSeconds"].as_u64(),
+                reject_recheck: false,
+                refuse_completion: false,
+                transient_failures: 0,
+                completion_attempts: 0,
             },
         );
         store.proposals.insert(key.to_owned(), (id.clone(), digest));
@@ -330,11 +369,15 @@ async fn verify(
         .get_mut(&claims.action_id)
         .ok_or(StatusCode::NOT_FOUND)?;
     action.verifications += 1;
-    if killed || action.warrant.as_ref() != Some(&input.warrant) {
+    if killed
+        || (action.reject_recheck && action.verifications > 1)
+        || action.warrant.as_ref() != Some(&input.warrant)
+    {
         return Err(StatusCode::CONFLICT);
     }
     Ok(Json(VerifiedWarrant {
         ok: true,
+        org_id: Some(claims.org_id),
         action_id: claims.action_id,
         warrant_id: claims.warrant_id,
         payload_sha256: claims.payload_sha256,
@@ -345,6 +388,8 @@ async fn verify(
 struct Complete {
     warrant: String,
     outcome: String,
+    #[serde(rename = "errorCode")]
+    error_code: Option<String>,
 }
 
 async fn complete(
@@ -364,6 +409,13 @@ async fn complete(
     };
     let mut store = ledger.store.lock().unwrap();
     let action = store.actions.get_mut(&id).ok_or(StatusCode::NOT_FOUND)?;
+    action.completion_attempts += 1;
+    if action.refuse_completion {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if action.completion_attempts <= action.transient_failures {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     if action.warrant.as_ref() != Some(&input.warrant) {
         return Err(StatusCode::CONFLICT);
     }
@@ -373,7 +425,7 @@ async fn complete(
     let receipt = store.append(
         &id,
         &format!("action.{status}"),
-        json!({"warrantId":claims.warrant_id,"outcome":input.outcome}),
+        json!({"warrantId":claims.warrant_id,"outcome":input.outcome,"errorCode":input.error_code}),
     );
     Ok(Json(CompleteResponse { action, receipt }))
 }

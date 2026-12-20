@@ -1,6 +1,10 @@
-use std::env;
+use std::{collections::BTreeMap, env};
 
-use flows_worker::bridge::{WorkerConfig, start_worker_and_bridge};
+use flows_worker::{
+    bridge::{WorkerConfig, start_worker_and_bridge},
+    connect::{ConnectEndpoint, ConnectEndpointResolver},
+};
+use serde::Deserialize;
 use tracing_subscriber::EnvFilter;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -16,6 +20,56 @@ fn setting(name: &str, fallback: &str) -> String {
     env::var(name).unwrap_or_else(|_| fallback.to_owned())
 }
 
+fn optional_seconds(name: &str) -> Result<Option<u64>, std::num::ParseIntError> {
+    env::var(name).ok().map(|s| s.parse()).transpose()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Binding {
+    org_id: String,
+    profile_slug: String,
+    url: String,
+    token_env: String,
+}
+
+fn connect_bindings(
+    raw: Option<&str>,
+    single_tenant_dev: bool,
+    token: impl Fn(&str) -> Result<String, Error>,
+) -> Result<Option<ConnectEndpointResolver>, Error> {
+    let Some(raw) = raw else {
+        if single_tenant_dev {
+            return Ok(None);
+        }
+        return Err("set ARCHWAY_FLOWS_CONNECT_BINDINGS or explicitly enable ARCHWAY_FLOWS_SINGLE_TENANT_DEV=1".into());
+    };
+    let entries: Vec<Binding> =
+        serde_json::from_str(raw).map_err(|_| "invalid ARCHWAY_FLOWS_CONNECT_BINDINGS")?;
+    let mut bindings = BTreeMap::new();
+    for entry in entries {
+        if !entry.token_env.starts_with("ARCHWAY_CONNECT_TOKEN_")
+            || !entry
+                .token_env
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err("expected an ARCHWAY_CONNECT_TOKEN_* environment reference".into());
+        }
+        let endpoint = ConnectEndpoint {
+            url: entry.url,
+            bearer: token(&entry.token_env)?,
+        };
+        if bindings
+            .insert((entry.org_id, entry.profile_slug), endpoint)
+            .is_some()
+        {
+            return Err("duplicate Connect binding".into());
+        }
+    }
+    Ok(Some(ConnectEndpointResolver::multi_tenant(bindings)))
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Error> {
     flows_worker::init_crypto_provider();
@@ -25,6 +79,18 @@ async fn main() -> Result<(), Error> {
         )
         .init();
     let internal_secret = required("ARCHWAY_FLOWS_INTERNAL_SECRET")?;
+    let bindings = env::var_os("ARCHWAY_FLOWS_CONNECT_BINDINGS")
+        .map(|value| {
+            value
+                .into_string()
+                .map_err(|_| "invalid ARCHWAY_FLOWS_CONNECT_BINDINGS")
+        })
+        .transpose()?;
+    let connect_resolver = connect_bindings(
+        bindings.as_deref(),
+        env::var("ARCHWAY_FLOWS_SINGLE_TENANT_DEV").as_deref() == Ok("1"),
+        required,
+    )?;
     let config = WorkerConfig {
         temporal_address: setting("TEMPORAL_ADDRESS", "127.0.0.1:7233"),
         namespace: setting("TEMPORAL_NAMESPACE", "default"),
@@ -33,14 +99,13 @@ async fn main() -> Result<(), Error> {
         bridge_secret: setting("ARCHWAY_FLOWS_BRIDGE_SECRET", &internal_secret),
         control_plane_url: setting("ARCHWAY_FLOWS_API_URL", "http://127.0.0.1:3000"),
         internal_secret,
-        connect_url: required("ARCHWAY_CONNECT_URL")?,
-        connect_token: required("ARCHWAY_CONNECT_TOKEN")?,
+        connect_url: setting("ARCHWAY_CONNECT_URL", ""),
+        connect_token: setting("ARCHWAY_CONNECT_TOKEN", ""),
+        connect_resolver,
         ledger_url: required("ACTION_LEDGER_URL")?,
         ledger_token: required("ACTION_LEDGER_API_KEY")?,
-        poll_interval_sec: env::var("ARCHWAY_FLOWS_POLL_INTERVAL_SEC")
-            .ok()
-            .map(|s| s.parse())
-            .transpose()?,
+        poll_interval_sec: optional_seconds("ARCHWAY_FLOWS_POLL_INTERVAL_SEC")?,
+        activity_timeout_sec: optional_seconds("ARCHWAY_FLOWS_ACTIVITY_TIMEOUT_SEC")?,
     };
     #[cfg(unix)]
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -58,4 +123,29 @@ async fn main() -> Result<(), Error> {
         _ = worker.stopped() => {},
     }
     worker.shutdown().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_bindings_use_named_tokens_without_a_fallback() {
+        let entry = r#"{"orgId":"shop","profileSlug":"primary","url":"http://localhost","tokenEnv":"ARCHWAY_CONNECT_TOKEN_SHOP"}"#;
+        let lookup = |name: &str| -> Result<String, Error> {
+            assert_eq!(name, "ARCHWAY_CONNECT_TOKEN_SHOP");
+            Ok("test".into())
+        };
+        let entries = format!("[{entry}]");
+        let resolver = connect_bindings(Some(&entries), false, lookup)
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolver.resolve("shop", "primary").unwrap().bearer, "test");
+        assert!(resolver.resolve("other", "primary").is_err());
+        assert!(connect_bindings(None, false, lookup).is_err());
+        assert!(connect_bindings(None, true, lookup).unwrap().is_none());
+        assert!(connect_bindings(Some(&format!("[{entry},{entry}]")), false, lookup).is_err());
+        assert!(connect_bindings(Some("invalid"), true, lookup).is_err());
+        assert!(connect_bindings(Some(&entries), false, |_| Err("absent".into())).is_err());
+    }
 }

@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{ops::Range, time::Duration};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use flows_kernel::canonical::{CanonicalError, canonical_digest, canonicalize_json};
@@ -80,7 +80,7 @@ fn invalid(reason: &'static str) -> WarrantVerifyError {
 }
 
 impl WarrantClaims {
-    fn validate(&self) -> Result<OffsetDateTime, WarrantVerifyError> {
+    fn validate(&self) -> Result<Range<OffsetDateTime>, WarrantVerifyError> {
         for (value, reason) in [
             (&self.warrant_id, "missing_warrantId"),
             (&self.action_id, "missing_actionId"),
@@ -103,9 +103,14 @@ impl WarrantClaims {
         {
             return Err(invalid("invalid_payload_sha256"));
         }
-        OffsetDateTime::parse(&self.issued_at, &Rfc3339)
+        let issued_at = OffsetDateTime::parse(&self.issued_at, &Rfc3339)
             .map_err(|_| invalid("invalid_issued_at"))?;
-        OffsetDateTime::parse(&self.expires_at, &Rfc3339).map_err(|_| invalid("invalid_expires_at"))
+        let expires_at = OffsetDateTime::parse(&self.expires_at, &Rfc3339)
+            .map_err(|_| invalid("invalid_expires_at"))?;
+        if issued_at >= expires_at {
+            return Err(invalid("invalid_warrant_window"));
+        }
+        Ok(issued_at..expires_at)
     }
 }
 
@@ -127,7 +132,9 @@ fn token_parts(token: &str) -> Result<(&str, &str), WarrantVerifyError> {
         .ok_or_else(|| invalid("malformed_warrant"))
 }
 
-fn parse_payload(encoded: &str) -> Result<(WarrantClaims, OffsetDateTime), WarrantVerifyError> {
+fn parse_payload(
+    encoded: &str,
+) -> Result<(WarrantClaims, Range<OffsetDateTime>), WarrantVerifyError> {
     let bytes = URL_SAFE_NO_PAD
         .decode(encoded)
         .map_err(|_| invalid("invalid_payload_json"))?;
@@ -141,8 +148,8 @@ fn parse_payload(encoded: &str) -> Result<(WarrantClaims, OffsetDateTime), Warra
             invalid("invalid_payload_json")
         }
     })?;
-    let expiry = claims.validate()?;
-    Ok((claims, expiry))
+    let window = claims.validate()?;
+    Ok((claims, window))
 }
 
 /// For workflow metadata only. The activity must verify the token online before any write.
@@ -170,9 +177,12 @@ pub fn verify_warrant_token(
         .verify_slice(&provided)
         .map_err(|_| invalid("invalid_signature"))?;
 
-    let (claims, expiry) = parse_payload(encoded)?;
+    let (claims, window) = parse_payload(encoded)?;
     let now = OffsetDateTime::parse(now_rfc3339, &Rfc3339).map_err(|_| invalid("invalid_now"))?;
-    if now >= expiry {
+    if now < window.start {
+        return Err(invalid("warrant_not_yet_valid"));
+    }
+    if now >= window.end {
         return Err(invalid("warrant_expired"));
     }
     if expected_org_id.is_some_and(|s| s != claims.org_id) {
@@ -314,6 +324,8 @@ pub struct ActionDetailResponse {
 #[serde(rename_all = "camelCase")]
 pub struct VerifiedWarrant {
     pub ok: bool,
+    #[serde(default, alias = "org_id")]
+    pub org_id: Option<String>,
     pub action_id: String,
     pub warrant_id: String,
     pub payload_sha256: String,
@@ -454,6 +466,64 @@ impl ActionLedgerClient {
                 return Err(LedgerError::Response);
             }
             after = last;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn conformance_vectors() -> Value {
+    serde_json::from_str(include_str!(
+        "../../../tests/conformance/action-ledger-vectors.json"
+    ))
+    .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warrant_window_is_nonempty_and_half_open() {
+        let vectors = conformance_vectors();
+        let data = &vectors["warrants"];
+        let secret = data["secret"].as_str().unwrap();
+        let mut claims: WarrantClaims =
+            serde_json::from_value(data["valid"]["claims"].clone()).unwrap();
+        let token = sign_warrant(&claims, secret).unwrap();
+        let verify =
+            |token: &str, now: &str| verify_warrant_token(token, secret, now, None, None, None);
+        assert_eq!(
+            verify(&token, "2026-12-13T11:59:59.999Z")
+                .unwrap_err()
+                .reason,
+            "warrant_not_yet_valid"
+        );
+        assert_eq!(verify(&token, &claims.issued_at).unwrap(), claims);
+        assert_eq!(
+            verify(&token, &claims.expires_at).unwrap_err().reason,
+            "warrant_expired"
+        );
+
+        for issued_at in [claims.expires_at.clone(), "2026-12-13T12:16:00Z".into()] {
+            claims.issued_at = issued_at;
+            assert_eq!(
+                claims.validate().unwrap_err().reason,
+                "invalid_warrant_window"
+            );
+            let body = format!(
+                "war_v1.{}",
+                URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
+            );
+            let mut signer = mac(secret).unwrap();
+            signer.update(body.as_bytes());
+            let token = format!(
+                "{body}.{}",
+                URL_SAFE_NO_PAD.encode(signer.finalize().into_bytes())
+            );
+            assert_eq!(
+                verify(&token, &claims.issued_at).unwrap_err().reason,
+                "invalid_warrant_window"
+            );
         }
     }
 }
