@@ -12,11 +12,25 @@ const secrets = [
   /\bgh[pousr]_[A-Za-z0-9]{20,}\b/, /\bgithub_pat_[A-Za-z0-9_]{22,}\b/,
   /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/, /\bAIza[0-9A-Za-z_-]{35}\b/,
   /\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b/,
-  /(?:https?|postgres(?:ql)?):\/\/[^/\s:@]+:[^/\s@]+@/i,
+  /(?:https?|postgres(?:ql)?):\/\/[^/\s:@?#]+:[^/\s@?#]+@/i,
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/,
   /\bAuthorization\s*:\s*(?:Bearer|Basic)\s+\S{8,}/i,
 ];
-const sensitive = new Set(['authorization', 'xapikey', 'apikey', 'apisecret', 'clientsecret', 'accesstoken', 'refreshtoken', 'password', 'passwd', 'secret', 'webhooksecret', 'signingsecret', 'privatekey', 'bearertoken', 'cookie']);
+const isSensitiveKey = (key: string): boolean => {
+  const norm = key.replace(/[-_]/g, '').toLowerCase();
+  if (norm === 'webhooksecretref' || norm === 'secretref' || norm === '$secretref') return false;
+  return (
+    norm === 'authorization' || norm.endsWith('authorization') ||
+    norm === 'cookie' || norm === 'setcookie' ||
+    norm === 'passwd' || norm.endsWith('passwd') ||
+    norm === 'password' || norm.endsWith('password') ||
+    norm === 'passphrase' || norm.endsWith('passphrase') ||
+    norm === 'secret' || norm.endsWith('secret') ||
+    norm === 'token' || norm.endsWith('token') ||
+    norm === 'apikey' || norm.endsWith('apikey') ||
+    norm === 'privatekey' || norm.endsWith('privatekey')
+  );
+};
 const forbidden = new Set(['__proto__', 'constructor', 'prototype']);
 const hasSecret = (value: string): boolean => secrets.some(pattern => pattern.test(value));
 
@@ -127,7 +141,7 @@ export function scanRawSecrets(input: unknown): SecretFinding[] {
       } else if (!Array.isArray(value) && entries.length === 1 && entries[0]?.[0] === '$expr' && 'value' in entries[0][1] && typeof entries[0][1].value === 'string') {
         const expression = entries[0][1].value;
         const folded = foldExpression(expression);
-        if ((sensitiveValue && folded.value !== null) || hasSecret(expression) || folded.constants.some(hasSecret)) findings.push({ path, message: 'Raw credential is forbidden' });
+        if ((sensitiveValue && (folded.value !== null || folded.constants.length > 0)) || hasSecret(expression) || folded.constants.some(hasSecret)) findings.push({ path, message: 'Raw credential is forbidden' });
         if (hasLoneSurrogate(expression)) findings.push({ path, message: 'Lone surrogate is forbidden' });
       } else for (const [key, descriptor] of entries) {
         if (Array.isArray(value) && key === 'length') continue;
@@ -136,7 +150,7 @@ export function scanRawSecrets(input: unknown): SecretFinding[] {
         if (forbidden.has(key) || hasLoneSurrogate(key)) findings.push({ path: child, message: 'Forbidden property name' });
         if (secretKey) findings.push({ path: child, message: 'Raw credential is forbidden' });
         if (!('value' in descriptor)) findings.push({ path: child, message: 'Accessors are forbidden' });
-        else visit(descriptor.value, child, depth + 1, Array.isArray(value) ? sensitiveValue : sensitive.has(key.replace(/[-_]/g, '').toLowerCase()));
+        else visit(descriptor.value, child, depth + 1, Array.isArray(value) ? sensitiveValue : isSensitiveKey(key));
       }
       seen.delete(value);
     }

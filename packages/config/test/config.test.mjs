@@ -58,8 +58,9 @@ test('mcp_tool is allowed as a type while MCP credentials remain forbidden', () 
   flow.trigger.type = 'mcp_tool';
   assert.deepEqual(validateFlowDefinition(flow), { ok: true, findings: [] });
   assert.deepEqual(scanRawSecrets({ type: 'mcp_tool' }), []);
+  assert.deepEqual(scanRawSecrets({ label: 'mcp_tool' }), []);
   assert.ok(scanRawSecrets({ type: 'mcp_0123456789abcdef0123456789abcdef' }).length);
-  assert.deepEqual(scanRawSecrets({ token: 'mcp_tool' }), []);
+  assert.ok(scanRawSecrets({ token: 'mcp_tool' }).length);
   assert.ok(scanRawSecrets({ token: 'mcp_0123456789abcdef0123456789abcdef' }).length);
 });
 
@@ -166,11 +167,13 @@ test('secret scanning distinguishes identifiers, references and literal fragment
     'task-router', 'risk-review', 'disk-alerts', 'klaviyo_sync', 'mcp_search',
     'klaviyo_profile_updated', 'ask-support-team', 'mcp_tool',
     'https://example.com/users/alice@example.com', 'https://example.com:8080/health',
+    'http://host:8080?x=a@b', 'https://host:443#frag@x',
   ]) assert.deepEqual(scanRawSecrets({ value }), [], `unexpected false positive: ${value}`);
-  for (const key of ['authorization','x-api-key','api_key','apikey','api_secret','client_secret','access_token','refresh_token','password','passwd','secret','webhook_secret','signing_secret','private_key','bearer_token','cookie','apiKey','clientSecret','accessToken','webhook-secret']) {
+  for (const key of ['authorization','proxy-authorization','x-api-key','x-auth-token','X-Shopify-Access-Token','token','api_key','apikey','api_secret','client_secret','access_token','refresh_token','password','passwd','secret','webhook_secret','signing_secret','private_key','bearer_token','cookie','apiKey','clientSecret','accessToken','webhook-secret']) {
     assert.ok(scanRawSecrets({ [key]: 'literal' }).length, key);
     assert.ok(scanRawSecrets({ [key]: ['literal'] }).length, key);
     assert.ok(scanRawSecrets({ [key]: { $expr: "concat('li','teral')" } }).length, key);
+    assert.ok(scanRawSecrets({ [key]: { $expr: "coalesce(trigger.x, 'hunter2')" } }).length, key);
     assert.deepEqual(scanRawSecrets({ [key]: { $secretRef: 'env:MY_KEY' } }), [], key);
     assert.deepEqual(scanRawSecrets({ [key]: { $expr: 'trigger.value' } }), [], key);
     assert.deepEqual(scanRawSecrets({ [key]: { type: 'string' } }), [], key);

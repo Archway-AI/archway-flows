@@ -281,6 +281,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const subscriptions = await withOrgTx(deps.pool, ingress.orgId, (client) => client.query<{ flow_id: string }>("SELECT DISTINCT flow_id FROM fl_trigger_subscriptions WHERE enabled=TRUE AND trigger_kind='connections_event' AND event_name=$1 ORDER BY flow_id", [eventName]));
     const started: Array<{ flow_slug: string; workflow_id: string; run_id: string }> = [];
     const duplicates: Array<{ flow_slug: string; workflow_id: string }> = [];
+    const failures: Array<{ flow_slug: string; workflow_id: string; error: string }> = [];
     for (const candidate of subscriptions.rows) {
       const claim = await withOrgTx(deps.pool, ingress.orgId, async (client) => {
         const result = await client.query<FlowRow>('SELECT id,slug,active_version_id,status FROM fl_flows WHERE id=$1 FOR SHARE', [candidate.flow_id]);
@@ -291,9 +292,23 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         try { if (current.rows[0].filter_ast !== null && !evaluateFilter(current.rows[0].filter_ast, event)) return { kind: 'skipped' as const }; } catch { return { kind: 'skipped' as const }; }
         const workflowId = `${ingress.orgId}:${flow.slug}:${eventId}`;
         const id = randomUUID();
-        const inserted = await client.query("INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id) VALUES ($1,$2,$3,$4,$5,$6,'pending',$7) ON CONFLICT (org_id,workflow_id) DO NOTHING RETURNING id", [id, ingress.orgId, flow.id, flow.active_version_id, workflowId, `pending:${id}`, eventId]);
+        const inserted = await client.query<{ id: string }>(
+          `INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id)
+           VALUES ($1,$2,$3,$4,$5,$6,'pending',$7)
+           ON CONFLICT (org_id,workflow_id) DO UPDATE
+             SET flow_version_id=EXCLUDED.flow_version_id,
+                 run_id=EXCLUDED.run_id,
+                 status='pending',
+                 started_at=now(),
+                 finished_at=NULL,
+                 error_summary=NULL
+             WHERE fl_runs.status = 'failed'
+                OR (fl_runs.status = 'pending' AND fl_runs.started_at < now() - interval '60 seconds')
+           RETURNING id`,
+          [id, ingress.orgId, flow.id, flow.active_version_id, workflowId, `pending:${id}`, eventId],
+        );
         if (!inserted.rows[0]) return { kind: 'duplicate' as const, slug: flow.slug, workflowId };
-        return { kind: 'claimed' as const, id, flowId: flow.id, versionId: flow.active_version_id, slug: flow.slug, workflowId };
+        return { kind: 'claimed' as const, id: inserted.rows[0].id, flowId: flow.id, versionId: flow.active_version_id, slug: flow.slug, workflowId };
       });
       if (claim.kind === 'skipped') continue;
       if (claim.kind === 'duplicate') { duplicates.push({ flow_slug: claim.slug, workflow_id: claim.workflowId }); continue; }
@@ -313,8 +328,11 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         }
         const summary = (error instanceof Error ? error.message : String(error)).slice(0, 500);
         await withOrgTx(deps.pool, ingress.orgId, client => client.query("UPDATE fl_runs SET status='failed',finished_at=now(),error_summary=$2 WHERE id=$1 AND status='pending'", [claim.id, summary]));
-        throw error;
+        failures.push({ flow_slug: claim.slug, workflow_id: claim.workflowId, error: summary });
       }
+    }
+    if (failures.length > 0) {
+      return c.json({ ok: false, status: 'retryable_error', event_id: eventId, started, duplicates, failures }, 503);
     }
     return c.json({ status: started.length ? 'accepted' : duplicates.length ? 'duplicate' : 'ignored', event_id: eventId, started, duplicates }, 202);
   });
@@ -350,8 +368,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (typeof body.org_id !== 'string' || !orgPattern.test(body.org_id) || body.run_id !== c.req.param('runId') || (orgHeader !== undefined && orgHeader !== body.org_id)) return unauthorized();
     if (scanRawSecrets(body).length > 0) return invalid('Invalid step');
     const orgId = body.org_id;
-    if (!nonempty(body.node_id) || !nonempty(body.status)) return invalid('Invalid step');
-    if (body.run_status !== undefined && !nonempty(body.run_status)) return invalid('Invalid run_status');
+    const allowedStatuses = new Set(['pending', 'running', 'waiting_approval', 'succeeded', 'failed', 'cancelled']);
+    if (!nonempty(body.node_id) || typeof body.status !== 'string' || !allowedStatuses.has(body.status)) return invalid('Invalid step');
+    if (body.run_status !== undefined && (typeof body.run_status !== 'string' || !allowedStatuses.has(body.run_status))) return invalid('Invalid run_status');
     const attempt = body.attempt ?? 1;
     if (!Number.isSafeInteger(attempt) || typeof attempt !== 'number' || attempt < 1) return invalid('Invalid attempt');
     const result = await withOrgTx(deps.pool, orgId, async (client) => {

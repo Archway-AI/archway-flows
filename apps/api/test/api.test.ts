@@ -166,16 +166,24 @@ test('Postgres control plane and webhook integration', async (t) => {
     assert.equal((await (await ingress(high, signWebhookBody(JSON.stringify(high), secret, now))).json()).status, 'duplicate');
     assert.equal(calls.length, 1);
 
-    // M1: non-duplicate startWorkflow failure transitions pending fl_runs row to failed
+    // M1: non-duplicate startWorkflow failure transitions pending fl_runs row to failed, returns 503, and retry reclaims the failed row cleanly
     const failingEvent = { event_id: 'fail-event-001', event_name: 'order_created', properties: { total_cents: 60000, risk_level: 'high' } };
     starterHook = async () => { throw new Error('temporal unavailable'); };
     const failedIngress = await ingress(failingEvent, signWebhookBody(JSON.stringify(failingEvent), secret, now));
     starterHook = null;
-    assert.equal(failedIngress.status, 500);
+    assert.equal(failedIngress.status, 503);
     const failedRun = await withOrgTx(pool, org, (client) => client.query<{ status: string; error_summary: string | null; finished_at: Date | null }>("SELECT status,error_summary,finished_at FROM fl_runs WHERE trigger_event_id='fail-event-001'"));
     assert.equal(failedRun.rows[0]?.status, 'failed');
     assert.equal(failedRun.rows[0]?.error_summary, 'temporal unavailable');
     assert.ok(failedRun.rows[0]?.finished_at !== null);
+    // Retrying the same event reclaims the failed row instead of silently dropping as duplicate
+    const retriedIngress = await ingress(failingEvent, signWebhookBody(JSON.stringify(failingEvent), secret, now));
+    assert.equal(retriedIngress.status, 202);
+    assert.equal((await retriedIngress.json()).status, 'accepted');
+    const recoveredRun = await withOrgTx(pool, org, (client) => client.query<{ status: string; error_summary: string | null; finished_at: Date | null }>("SELECT status,error_summary,finished_at FROM fl_runs WHERE trigger_event_id='fail-event-001'"));
+    assert.equal(recoveredRun.rows[0]?.status, 'running');
+    assert.equal(recoveredRun.rows[0]?.error_summary, null);
+    assert.equal(recoveredRun.rows[0]?.finished_at, null);
 
     // H3 + B1: reject static bearer & legacy un-timestamped HMAC; accept valid worker identifiers; reject real secrets; enforce write-once terminal steps and monotonic run status
     const stepPath = '/internal/runs/temporal-run-1/steps';
@@ -198,9 +206,11 @@ test('Postgres control plane and webhook integration', async (t) => {
     assert.equal((await post(stepPath, runningBody, { 'x-archway-internal-signature': legacySig, 'content-type': 'application/json' })).status, 401);
     // Expired timestamp rejected
     assert.equal((await sendInternal(runningBody, now - 301)).status, 401);
-    // Real secret in step telemetry fails closed
+    // Real secret in step telemetry fails closed; non-canonical statuses fail closed with 400
     assert.equal((await sendInternal({ ...runningBody, output_json: { leaked: 'sk_live_1234567890abcdef' } })).status, 400);
     assert.equal((await sendInternal({ ...runningBody, output_json: { api_key: 'raw-key-value' } })).status, 400);
+    assert.equal((await sendInternal({ ...runningBody, status: 'completed' })).status, 400);
+    assert.equal((await sendInternal({ ...runningBody, run_status: 'canceled' })).status, 400);
     // Valid identifiers pass cleanly
     const runningStep = await sendInternal(runningBody);
     assert.equal(runningStep.status, 200, await runningStep.clone().text());
