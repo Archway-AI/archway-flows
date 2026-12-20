@@ -221,7 +221,7 @@ fn authorization(s: &str) -> bool {
     token.len() >= 24 || !plain_word
 }
 
-fn contains_secret(s: &str) -> bool {
+pub fn contains_secret(s: &str) -> bool {
     if (s.contains('.') && signed_token(s)) || (s.contains("-----") && private_key(s)) {
         return true;
     }
@@ -349,9 +349,18 @@ fn split_secret(mut source: &str) -> bool {
     contains_secret(&folded)
 }
 
-pub(super) fn inspect(raw: &Value) -> Result<(), &'static str> {
-    let mut stack = vec![(raw, 0, false)];
-    while let Some((v, depth, protected)) = stack.pop() {
+pub fn inspect(raw: &Value) -> Result<(), &'static str> {
+    #[derive(Clone, Copy)]
+    enum Location {
+        Other,
+        Graph,
+        Nodes,
+        Node,
+        HttpHeaders,
+        HttpHeader,
+    }
+    let mut stack = vec![(raw, 0, false, Location::Graph)];
+    while let Some((v, depth, protected, location)) = stack.pop() {
         if depth >= 127 && (v.is_array() || v.is_object()) {
             return Err("JSON_DEPTH");
         }
@@ -359,7 +368,13 @@ pub(super) fn inspect(raw: &Value) -> Result<(), &'static str> {
             Value::String(s) if protected || contains_secret(s) => return Err("RAW_SECRET"),
             Value::Object(map) => {
                 if let Some(reference) = map.get("$secretRef") {
-                    if map.len() != 1 || !valid_ref(reference) {
+                    let prefixed = matches!(location, Location::HttpHeader)
+                        && map.len() == 2
+                        && matches!(
+                            map.get("prefix").and_then(Value::as_str),
+                            Some("Bearer " | "Basic " | "Token " | "Bot " | "ApiKey " | "SSWS ")
+                        );
+                    if !valid_ref(reference) || !(map.len() == 1 || prefixed) {
                         return Err("INVALID_SECRET_REF");
                     }
                     continue;
@@ -376,6 +391,11 @@ pub(super) fn inspect(raw: &Value) -> Result<(), &'static str> {
                     }
                     continue;
                 }
+                // A type tag inside user data must never grant a node's header exception.
+                let node_type = match location {
+                    Location::Node => map.get("type").and_then(Value::as_str),
+                    _ => None,
+                };
                 for (key, item) in map {
                     if contains_secret(key) {
                         return Err("RAW_SECRET");
@@ -386,11 +406,25 @@ pub(super) fn inspect(raw: &Value) -> Result<(), &'static str> {
                     {
                         return Err("RAW_SECRET");
                     }
-                    stack.push((item, depth + 1, sensitive(key)));
+                    let next = match (location, key.as_str(), node_type) {
+                        (Location::Graph, "nodes", _) => Location::Nodes,
+                        (_, "body", Some("for_each")) if item.is_array() => Location::Nodes,
+                        (_, "body", Some("for_each")) | (_, "definition", Some("subflow")) => {
+                            Location::Graph
+                        }
+                        (_, "headers", Some("http_request")) => Location::HttpHeaders,
+                        (Location::HttpHeaders, _, _) => Location::HttpHeader,
+                        _ => Location::Other,
+                    };
+                    stack.push((item, depth + 1, sensitive(key), next));
                 }
             }
             Value::Array(items) => {
-                stack.extend(items.iter().map(|item| (item, depth + 1, protected)))
+                let next = match location {
+                    Location::Nodes => Location::Node,
+                    _ => Location::Other,
+                };
+                stack.extend(items.iter().map(|item| (item, depth + 1, protected, next)));
             }
             _ => {}
         }
@@ -402,6 +436,60 @@ pub(super) fn inspect(raw: &Value) -> Result<(), &'static str> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn prefixed_references_only_belong_to_http_headers_in_node_lists() {
+        let auth = json!({"$secretRef":"vault:shop/key","prefix":"Bearer "});
+        let http = json!({"id":"get","type":"http_request","headers":{"Authorization":auth}});
+        let graph = json!({"nodes":[http]});
+        for node in [
+            http.clone(),
+            json!({"type":"for_each","body":[http]}),
+            json!({"type":"for_each","body":graph}),
+            json!({"type":"subflow","definition":graph}),
+            json!({"type":"subflow","definition":{"nodes":[{"type":"for_each","body":graph}]}}),
+        ] {
+            assert_eq!(inspect(&json!({"nodes":[node]})), Ok(()));
+        }
+        for invalid in [
+            http.clone(),
+            json!({"vars":graph}),
+            json!({"nodes":[{"type":"connect_tool","args":http}]}),
+            json!({"nodes":[{"type":"connect_tool","args":graph}]}),
+            json!({"nodes":[{"type":"noop","body":[http],"definition":graph}]}),
+            json!({"nodes":[{"type":"http_request","body":http}]}),
+            json!({"nodes":[{"type":"http_request","headers":{"X":{"nested":auth}}}]}),
+        ] {
+            assert_eq!(inspect(&invalid), Err("INVALID_SECRET_REF"));
+        }
+    }
+
+    #[test]
+    fn prefixed_references_allow_only_complete_auth_schemes() {
+        let check = |prefix: &str| {
+            inspect(&json!({"nodes":[{"type":"http_request","headers":{
+                "Authorization":{"$secretRef":"env:SHOP_API","prefix":prefix}
+            }}]}))
+        };
+        for prefix in ["Bearer ", "Basic ", "Token ", "Bot ", "ApiKey ", "SSWS "] {
+            assert_eq!(check(prefix), Ok(()));
+        }
+        for prefix in [
+            "",
+            "Bearer",
+            "Bearer  ",
+            "bearer ",
+            "Bot \t",
+            "Basic \0",
+            "Token \r\n",
+            "SSWS \u{7f}",
+            "Bearer abc",
+            "ApiKey fragment",
+            "sk_live_",
+        ] {
+            assert_eq!(check(prefix), Err("INVALID_SECRET_REF"));
+        }
+    }
 
     #[test]
     fn prose_and_partial_tokens() {
@@ -614,6 +702,7 @@ mod tests {
         for invalid in [
             json!({"$secretRef":5}),
             json!({"$secretRef":"env:AB", "other":true}),
+            json!({"$secretRef":"env:AB", "prefix":"Bearer "}),
         ] {
             assert_eq!(inspect(&invalid), Err("INVALID_SECRET_REF"));
         }

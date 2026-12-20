@@ -236,3 +236,106 @@ async fn compensation_retries_only_transient_errors() {
         );
     }
 }
+
+#[tokio::test]
+async fn nested_blob_references_are_checked_at_every_hop() {
+    let blobs = InMemoryBlobStore::new();
+    let leaf = externalize_if_large(&blobs, "org", json!({"id":7}), 0)
+        .await
+        .unwrap();
+    let nested = externalize_if_large(&blobs, "org", json!([leaf]), 0)
+        .await
+        .unwrap();
+    let data = hydrate(&blobs, "org", json!({"rows":nested}))
+        .await
+        .unwrap();
+    assert_eq!(data, json!({"rows":[{"id":7}]}));
+
+    let mut altered = leaf.clone();
+    altered["$blobRef"]["bytes"] = json!(42);
+    let wrapper = externalize_if_large(&blobs, "other", json!({"nested":leaf}), 0)
+        .await
+        .unwrap();
+    for (input, org, code) in [
+        (json!([altered]), "org", "INTEGRITY_MISMATCH"),
+        (wrapper, "other", "CROSS_ORG_ACCESS"),
+        (
+            json!({"bad":[{"$blobRef":null}]}),
+            "org",
+            "INVALID_BLOB_REF",
+        ),
+    ] {
+        assert_error(
+            hydrate(&blobs, org, input).await.map_err(data_error),
+            code,
+            true,
+        );
+    }
+}
+
+#[tokio::test]
+async fn scoped_dedupe_uses_the_original_loop_index_after_local_duplicates() {
+    let blobs = InMemoryBlobStore::new();
+    let store = InMemoryDedupeStore::new();
+    let operation = |input| ShapeOperation::Dedupe {
+        input,
+        key_expr: "coalesce(loop.item.id, loop.index)".into(),
+        base_ctx: None,
+        scope_key: Some("batch".into()),
+        ttl_sec: 86400,
+    };
+    let original = operation(json!([{"id":1},{"id":1},{}]));
+    assert_eq!(
+        original.execute("org", &blobs, &store).await.unwrap(),
+        json!([{"id":1},{}])
+    );
+    for (org, expected) in [("org", json!([])), ("other", json!([{"id":2}]))] {
+        let next = operation(json!([{"id":2}]));
+        assert_eq!(next.execute(org, &blobs, &store).await.unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn large_blob_can_be_projected_without_returning_the_dataset() {
+    let store = InMemoryBlobStore::new();
+    let dedupe = InMemoryDedupeStore::new();
+    let dataset = json!({"rows":[{"id":1,"payload":"x".repeat(1_100_000)},{"id":2}]});
+    let source = externalize_if_large(&store, "org", dataset, DEFAULT_EXTERNALIZE_THRESHOLD_BYTES)
+        .await
+        .unwrap();
+    let mut input = source;
+    for spec in [
+        json!({"kind":"split_out","spec":{"path":"rows"}}),
+        json!({"kind":"sort","keys":[{"field":"id","direction":"desc"}]}),
+        json!({"kind":"limit","offset":0,"limit":1}),
+    ] {
+        assert!(input["$blobRef"]["bytes"].as_u64().unwrap() > 1_048_576);
+        assert!(serde_json::to_vec(&input).unwrap().len() < 256);
+        let mut request = spec;
+        request["input"] = input;
+        let op: ShapeOperation = serde_json::from_value(request).unwrap();
+        let output = op.execute("org", &store, &dedupe).await.unwrap();
+        input = externalize_if_large(&store, "org", output, DEFAULT_EXTERNALIZE_THRESHOLD_BYTES)
+            .await
+            .unwrap();
+    }
+    assert_eq!(input, json!([{"id":2}]));
+}
+
+#[tokio::test]
+async fn externalization_cannot_be_disabled_by_an_oversized_threshold() {
+    let store = InMemoryBlobStore::new();
+    for threshold_bytes in [Some(usize::MAX), None, Some(1)] {
+        let value = json!("x".repeat(DEFAULT_EXTERNALIZE_THRESHOLD_BYTES - 1));
+        let output = ExternalizeRequest::Value(ExternalizeInput {
+            org_id: "org".into(),
+            value: value.clone(),
+            threshold_bytes,
+        })
+        .execute(&store, usize::MAX)
+        .await
+        .unwrap();
+        assert!(output.get("$blobRef").is_some());
+        assert_eq!(hydrate_if_ref(&store, "org", output).await.unwrap(), value);
+    }
+}

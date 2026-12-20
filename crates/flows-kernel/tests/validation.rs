@@ -793,3 +793,108 @@ fn stale_warning_ignores_non_condition_templates_and_local_quantifier_paths() {
     v["nodes"][1]["condition"] = json!({"$expr":"trigger.enabled"});
     assert_eq!(validate_flow_value(&v).warnings.len(), 1);
 }
+
+#[test]
+fn shaping_and_webhook_nodes_can_terminate_continue_or_route_errors() {
+    for kind in [
+        "split_out",
+        "aggregate",
+        "sort",
+        "limit",
+        "dedupe",
+        "compare_datasets",
+        "respond_to_webhook",
+    ] {
+        let mut node = json!({"id":"a", "type":kind});
+        if kind == "dedupe" {
+            node["keyExpr"] = json!({"$expr":"loop.item.id"});
+        }
+        clean(&flow(json!([node])));
+        let mut v = flow(json!([node, {"id":"next","type":"noop"}]));
+        clean(&v);
+        v["nodes"][0]["onError"] = json!({"strategy":"route"});
+        v["edges"][1]["port"] = json!("error");
+        clean(&v);
+        v["edges"][1]["port"] = json!("other");
+        invalid(&v);
+    }
+}
+
+#[test]
+fn dedupe_item_scope_is_limited_to_its_key() {
+    let mut v = flow(json!([{"id":"uniq","type":"dedupe","key":{"$expr":"loop.item"}}]));
+    clean(&v);
+    v["nodes"][0]["key"] = json!("steps.unavailable.output.id");
+    rejects(&v, "NOT_UPSTREAM");
+    v["nodes"][0]["key"] = json!("loop.item.id");
+    clean(&v);
+    v["nodes"][0]["input"] = json!({"$expr":"loop.item"});
+    rejects(&v, "LOOP_SCOPE");
+}
+
+#[test]
+fn dedupe_field_is_a_plain_item_path_even_when_a_key_is_supplied() {
+    let mut v = flow(json!([{"id":"uniq","type":"dedupe","field":"_account.User2.id_3"}]));
+    clean(&v);
+    for field in [
+        "",
+        ".id",
+        "id.",
+        "a..b",
+        "a.2id",
+        "id ",
+        "a-b",
+        "a[0]",
+        "name+1",
+        "lower(id)",
+        "a,trigger.id",
+        "__proto__",
+        "a.constructor",
+        "a.prototype.id",
+        "café",
+    ] {
+        v["nodes"][0]["field"] = json!(field);
+        rejects(&v, "INVALID_FIELD");
+    }
+    v["nodes"][0]["keyExpr"] = json!("loop.item.id");
+    for field in [Value::Null, json!({"$expr":"trigger.id"}), json!("a+b")] {
+        v["nodes"][0]["field"] = field;
+        rejects(&v, "INVALID_FIELD");
+    }
+}
+
+#[test]
+fn write_labels_cannot_disable_key_validation() {
+    for effects in ["none", "idempotent"] {
+        for mut node in [
+            json!({"type":"cli","risk":"high","runnerQueue":"flows-runner-shop"}),
+            json!({"type":"http_request","method":"post"}),
+            json!({"type":"http_request","method":"PaTcH"}),
+            json!({"type":"http_request","method":{"$expr":"trigger.method"}}),
+            json!({"type":"http_request","url":"https://example.org"}),
+        ] {
+            node["id"] = json!("write");
+            node["sideEffects"] = json!(effects);
+            rejects(&flow(json!([node])), "MISSING_IDEMPOTENCY_KEY");
+            node["idempotencyKey"] = json!({"$expr":"trigger.id"});
+            clean(&flow(json!([node])));
+        }
+    }
+    rejects(
+        &flow(json!([{"type":"http_request","id":"get","url":"https://example.org"}])),
+        "MISSING_IDEMPOTENCY_KEY",
+    );
+}
+
+#[test]
+fn http_get_accepts_prefixed_references_and_rejects_secret_prefixes() {
+    let mut v = flow(
+        json!([{"id":"fetch","type":"http_request","method":"GET","url":"https://example.org",
+        "headers":{"Authorization":{"$secretRef":"vault:orders/key","prefix":"Bearer "}}}]),
+    );
+    clean(&v);
+    for prefix in ["sk_live_1234567890abcdef", "Bearer \r\n"] {
+        v["nodes"][0]["headers"]["Authorization"]["prefix"] = json!(prefix);
+        rejects(&v, "INVALID_SECRET_REF");
+    }
+}

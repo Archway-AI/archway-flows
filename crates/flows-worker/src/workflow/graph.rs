@@ -118,6 +118,9 @@ fn recovery_port(node: &NodeSpec, code: &str) -> Option<&'static str> {
         "LEDGER_COMPLETION_UNCONFIRMED"
             | "GOVERNED_OUTCOME_UNKNOWN"
             | "CANCELLED"
+            | "CONSENT_WITHDRAWN"
+            | "RAW_SECRET_IN_RESPONSE"
+            | super::replay::REFUSED
             | "STEP_RECORD_FAILED"
     ) {
         return None;
@@ -142,7 +145,7 @@ impl<'a, W: State> Execution<'a, W> {
             ctx,
             run,
             graph,
-            cancel: ctx.cancellation_token(),
+            cancel: ctx.cancellation_token().child_token(),
             stop: None,
             scope: ChildScope::default(),
         }
@@ -159,14 +162,14 @@ impl<'a, W: State> Execution<'a, W> {
             if !active.remove(node.id.as_str()) {
                 continue;
             }
-            if self.cancel.is_cancelled() {
-                return Err("CANCELLED");
-            }
+            let mut step = Step::new(self.run, &node.id, self.cancel.clone());
+            self.check_cancelled(&step).await?;
             if self.stop == Some(&node.id) {
                 return Ok(Some(merge_input));
             }
-            let mut step = Step::new(self.run, &node.id, self.cancel.clone());
-            let (node, result) = if matches!(node.kind, NodeKind::Parallel { .. }) {
+            let (node, result) = if self.run.refuses(node) {
+                (node, Err(super::replay::REFUSED))
+            } else if matches!(node.kind, NodeKind::Parallel { .. }) {
                 match parallel::merge_for(self.graph, node) {
                     Err(code) => (node, Err(code)),
                     Ok(merge) => {
@@ -213,7 +216,10 @@ impl<'a, W: State> Execution<'a, W> {
             step.record(self.ctx, status, run_status, &value, error)
                 .await?;
             if self.cancel.is_cancelled() {
-                return Err("CANCELLED");
+                // The control plane rejects updates to a terminal step. A withdrawal
+                // during record_step needs its own record, including after the last node.
+                let cancellation = Step::new(self.run, "_consent", self.cancel.clone());
+                self.check_cancelled(&cancellation).await?;
             }
             data["steps"][&node.id] = match error {
                 Some(code) => {
@@ -226,6 +232,24 @@ impl<'a, W: State> Execution<'a, W> {
         Ok(self.stop.is_none().then_some(last))
     }
 
+    async fn check_cancelled(&self, step: &Step<'_>) -> StepResult<()> {
+        if self.ctx.state(|s| s.flow().consent_withdrawn) {
+            step.record(
+                self.ctx,
+                "cancelled",
+                self.status("cancelled"),
+                &Value::Null,
+                Some("CONSENT_WITHDRAWN"),
+            )
+            .await?;
+            return Err("CONSENT_WITHDRAWN");
+        }
+        if self.cancel.is_cancelled() {
+            return Err("CANCELLED");
+        }
+        Ok(())
+    }
+
     async fn resolve_result(
         &self,
         node: &NodeSpec,
@@ -233,6 +257,7 @@ impl<'a, W: State> Execution<'a, W> {
         result: StepResult<Output>,
     ) -> StepResult<(Output, Option<&'static str>)> {
         let code = match result {
+            _ if self.ctx.state(|s| s.flow().consent_withdrawn) => "CONSENT_WITHDRAWN",
             Err("LEDGER_COMPLETION_UNCONFIRMED") => "LEDGER_COMPLETION_UNCONFIRMED",
             Err("GOVERNED_OUTCOME_UNKNOWN") if !self.ctx.cancellation_token().is_cancelled() => {
                 "GOVERNED_OUTCOME_UNKNOWN"
@@ -242,10 +267,10 @@ impl<'a, W: State> Execution<'a, W> {
             Err(code) => code,
         };
         let Some(port) = recovery_port(node, code) else {
-            let (status, value, error) = if code == "CANCELLED" {
-                ("cancelled", json!({"decision":"cancelled"}), None)
-            } else {
-                ("failed", Value::Null, Some(code))
+            let (status, value, error) = match code {
+                "CANCELLED" => ("cancelled", json!({"decision":"cancelled"}), None),
+                "CONSENT_WITHDRAWN" => ("cancelled", Value::Null, Some(code)),
+                _ => ("failed", Value::Null, Some(code)),
             };
             let recorded = step
                 .record(self.ctx, status, self.status(status), &value, error)
@@ -292,6 +317,9 @@ mod tests {
             .unwrap();
             assert_eq!(recovery_port(&node, "INVALID_ARGS"), Some(port));
             assert_eq!(recovery_port(&node, "GOVERNED_OUTCOME_UNKNOWN"), None);
+            assert_eq!(recovery_port(&node, "CONSENT_WITHDRAWN"), None);
+            assert_eq!(recovery_port(&node, "RAW_SECRET_IN_RESPONSE"), None);
+            assert_eq!(recovery_port(&node, super::super::replay::REFUSED), None);
         }
     }
 

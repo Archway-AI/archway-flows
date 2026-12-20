@@ -14,7 +14,7 @@ use axum::{
 };
 use flows_kernel::validate_flow;
 use flows_worker::{
-    bridge::{WorkerConfig, WorkerHandle, start_worker_and_bridge},
+    bridge::{WorkerConfig, WorkerHandle, WorkerServices, start_worker_and_bridge},
     control_plane::{sign_internal_request, unix_secs_now, verify_internal_signature},
     workflow::{FlowBatchChild, FlowRun},
 };
@@ -31,7 +31,7 @@ use crate::connect::{self, Connect};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub const ORG: &str = "wave-test";
-const BRIDGE: &str = "loopback-bridge";
+pub const BRIDGE: &str = "loopback-bridge";
 const INTERNAL: &str = "loopback-control-plane";
 const DEADLINE: Duration = Duration::from_secs(20);
 type Records = Arc<Mutex<Vec<Value>>>;
@@ -143,13 +143,17 @@ pub struct Harness {
     pub pins: BTreeMap<String, String>,
     pub replay: WorkflowReplayer,
     http: reqwest::Client,
-    records: Records,
+    pub records: Records,
     control_plane: JoinHandle<()>,
     _temporal: Temporal,
 }
 
 impl Harness {
     pub async fn new() -> Result<Self> {
+        Self::with_services(WorkerServices::default()).await
+    }
+
+    pub async fn with_services(services: WorkerServices) -> Result<Self> {
         flows_worker::init_crypto_provider();
         let (temporal, temporal_address) = Temporal::start().await?;
         let connect = Connect::start(ORG).await;
@@ -163,6 +167,7 @@ impl Harness {
         let control_plane =
             tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let worker = start_worker_and_bridge(WorkerConfig {
+            services,
             temporal_address,
             namespace: "default".into(),
             task_queue: "wave-1-1".into(),

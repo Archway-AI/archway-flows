@@ -5,7 +5,7 @@ use crate::activities::{
 use flows_kernel::{
     canonical::canonical_digest,
     ir::{ExprOrString, NodeKind, NodeSpec, SideEffects},
-    validate::{query_args, valid_schema_hash},
+    validate::{needs_idempotency_key, query_args, valid_schema_hash},
 };
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -61,6 +61,10 @@ impl<'a> Step<'a> {
             "output_json": output, "ledger_action_id": self.action_id,
             "ledger_receipt_id": self.receipt_id, "error_summary": error
         });
+        if let Some(replay) = &self.run.replay {
+            body["replayed"] = Value::Bool(true);
+            body["replay_start_node_id"] = json!(replay.start_from_node_id);
+        }
         let fields = body.as_object_mut().ok_or("INVALID_STEP_DATA")?;
         if let Some(value) = fields.get_mut("output_json") {
             crate::control_plane::sanitize_output(value);
@@ -94,6 +98,9 @@ impl<'a> Step<'a> {
                     .iter()
                     .copied()
                     .chain([
+                        "TIMEOUT",
+                        "DNS_RESOLUTION_FAILED",
+                        "REQUEST_FAILED",
                         "CONNECT_TRANSPORT",
                         "CONNECT_TIMEOUT",
                         "CONNECT_TOOL_ERROR",
@@ -111,7 +118,24 @@ impl<'a> Step<'a> {
     }
 }
 
-const NON_RETRYABLE: [&str; 8] = [
+const NON_RETRYABLE: &[&str] = &[
+    "SSRF_BLOCKED",
+    "INVALID_URL",
+    "REDIRECT_BLOCKED",
+    "TOO_MANY_REDIRECTS",
+    "RESPONSE_TOO_LARGE",
+    "SECRET_RESOLUTION_FAILED",
+    "INVALID_CONFIG",
+    "PAGINATION_ERROR",
+    "BLOB_NOT_FOUND",
+    "CROSS_ORG_ACCESS",
+    "INTEGRITY_MISMATCH",
+    "INVALID_BLOB_REF",
+    "ITEM_LIMIT_EXCEEDED",
+    "BYTE_LIMIT_EXCEEDED",
+    "MISSING_PATH",
+    "DUPLICATE_KEY",
+    "DATA_ERROR",
     "SCHEMA_HASH_MISMATCH",
     "TOOL_NOT_FOUND",
     "INVALID_ARGS",
@@ -123,14 +147,14 @@ const NON_RETRYABLE: [&str; 8] = [
 ];
 
 impl FlowRunInput {
-    fn timeout(&self) -> Duration {
+    pub(super) fn timeout(&self) -> Duration {
         Duration::from_secs(self.activity_timeout_sec.unwrap_or(90).max(1))
     }
 
     pub(super) fn options(&self, node: Option<&NodeSpec>) -> ActivityOptions {
         let retry = node.and_then(|n| n.retry.as_ref());
         let single_attempt = node.is_some_and(|node| {
-            node.side_effects == Some(SideEffects::NonIdempotent)
+            needs_idempotency_key(node)
                 || matches!(
                     node.kind,
                     NodeKind::ConnectTool {
@@ -163,7 +187,7 @@ impl FlowRunInput {
                     .map(|ms| Duration::from_millis(ms.max(interval))),
             )
             .backoff_coefficient(backoff)
-            .non_retryable_error_types(NON_RETRYABLE)
+            .non_retryable_error_types(NON_RETRYABLE.iter().copied())
             .build();
         ActivityOptions::with_start_to_close_timeout(self.timeout())
             .retry_policy(policy)
@@ -216,6 +240,25 @@ async fn execute_governed(
     Err(err)
 }
 
+pub(super) fn idempotency_key(node: &NodeSpec, data: &Value) -> StepResult<Option<String>> {
+    let idempotency_key = match &node.idempotency_key {
+        Some(expr) if !expr.as_str().trim().is_empty() => resolve(expr, data)?
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned),
+        _ => None,
+    };
+    if idempotency_key.is_none() {
+        if needs_idempotency_key(node) {
+            return Err("MISSING_IDEMPOTENCY_KEY");
+        }
+        if node.idempotency_key.is_some() {
+            return Err("INVALID_ARGS");
+        }
+    }
+    Ok(idempotency_key)
+}
+
 fn prepare_call<'a>(
     node: &'a NodeSpec,
     data: &Value,
@@ -260,21 +303,7 @@ fn prepare_call<'a>(
         }
         _ => return Err("UNSUPPORTED_NODE"),
     };
-    let idempotency_key = match &node.idempotency_key {
-        Some(expr) if !expr.as_str().trim().is_empty() => resolve(expr, data)?
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned),
-        _ => None,
-    };
-    if idempotency_key.is_none() {
-        if write {
-            return Err("MISSING_IDEMPOTENCY_KEY");
-        }
-        if node.idempotency_key.is_some() {
-            return Err("INVALID_ARGS");
-        }
-    }
+    let idempotency_key = idempotency_key(node, data)?;
     if let NodeKind::ConnectTool {
         extra,
         warrant_ref: None,

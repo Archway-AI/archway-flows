@@ -90,10 +90,10 @@ test("only explicit reads refresh trigger state", () => {
   for (const action of [
     { id: "sub", type: "subflow" },
     { ...http, idempotencyKey: { $expr: "trigger.id" } },
-    { ...http, method: "POST", sideEffects: "idempotent" },
+    { ...http, method: "POST", sideEffects: "idempotent", idempotencyKey: { $expr: "trigger.id" } },
     { ...http, method: "OPTIONS" },
   ]) assert.deepEqual(stale(wait, action, branch), ["check"]);
-  for (const props of [{ method: "GET" }, { method: "head" }, { sideEffects: "none" }]) {
+  for (const props of [{ method: "GET" }, { method: "head" }, { method: "GET", sideEffects: "none" }]) {
     assert.deepEqual(stale(wait, { ...http, ...props }, branch), []);
   }
 });

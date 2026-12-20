@@ -365,12 +365,12 @@ fn clears_staleness(node: &NodeSpec, port: &str) -> bool {
     }
     match &node.kind {
         NodeKind::Query { .. } | NodeKind::RefreshEntity { .. } => true,
-        NodeKind::ConnectTool { .. } | NodeKind::HttpRequest { .. } => {
-            node.side_effects == Some(SideEffects::None)
-                || (node.side_effects.is_none()
-                    && http_method(node).is_some_and(|method| {
-                        method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")
-                    }))
+        NodeKind::ConnectTool { .. } => node.side_effects == Some(SideEffects::None),
+        NodeKind::HttpRequest { .. } => {
+            matches!(node.side_effects, None | Some(SideEffects::None))
+                && http_method(node).is_some_and(|method| {
+                    method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")
+                })
         }
         _ => false,
     }
