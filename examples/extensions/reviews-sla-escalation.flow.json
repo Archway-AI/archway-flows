@@ -1,0 +1,67 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "reviews-sla-escalation",
+  "title": "Review Moderation SLA Escalation",
+  "tenant": {
+    "connectProfileSlug": "store-primary"
+  },
+  "trigger": {
+    "id": "on_event",
+    "type": "connections_event",
+    "eventName": "moderation_sla_breached",
+    "idempotencyKey": {
+      "$expr": "trigger.event_id"
+    }
+  },
+  "nodes": [
+    {
+      "id": "fetch_pending_alerts",
+      "type": "connect_tool",
+      "tool": "reviews_get_pending_alerts",
+      "schemaHash": "sha256:0cd844bfd8b76a55fde216a4469b6b91e8f1212dbfe48cf565f530f094020992",
+      "sideEffects": "none",
+      "args": {}
+    },
+    {
+      "id": "check_overdue",
+      "type": "branch",
+      "condition": {
+        "op": "gt",
+        "path": "steps.fetch_pending_alerts.output.overdue_count",
+        "value": 0
+      }
+    },
+    {
+      "id": "notify_sla",
+      "type": "connect_tool",
+      "tool": "slack_postMessage",
+      "schemaHash": "sha256:ee623f4098f7c59f50bd8b3a6d2a790606016d99b2b676cc76df62fd2acb9fbb",
+      "sideEffects": "idempotent",
+      "args": {
+        "channel": "#ops-moderation",
+        "text": {
+          "$expr": "concat('SLA alert ', trigger.properties.alert_id, ' review ', trigger.properties.review_id, ' product ', trigger.properties.product_id, ' overdue ', steps.fetch_pending_alerts.output.overdue_count)"
+        }
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "on_event",
+      "port": "out",
+      "to": "fetch_pending_alerts"
+    },
+    {
+      "from": "fetch_pending_alerts",
+      "port": "out",
+      "to": "check_overdue"
+    },
+    {
+      "from": "check_overdue",
+      "port": "true",
+      "to": "notify_sla"
+    }
+  ],
+  "pinData": {},
+  "ui": {}
+}

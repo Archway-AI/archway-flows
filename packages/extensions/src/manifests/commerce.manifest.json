@@ -1,0 +1,507 @@
+{
+  "schema": "archway.flow-extension.v1",
+  "appSlug": "commerce",
+  "version": "1.0.0",
+  "title": "Commerce",
+  "description": "Flows integration for commerce.",
+  "triggers": [
+    {
+      "id": "commerce_order_created",
+      "eventName": "order_created",
+      "title": "Order Created",
+      "description": "Emitted when a new order is created.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "order_id": {
+            "type": "string"
+          },
+          "order_number": {
+            "type": "string"
+          },
+          "total_cents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "currency": {
+            "type": "string"
+          },
+          "financial_status": {
+            "type": "string"
+          },
+          "fulfillment_status": {
+            "type": "string"
+          },
+          "risk_level": {
+            "type": "string"
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "order_id",
+          "order_number",
+          "total_cents",
+          "currency",
+          "financial_status",
+          "fulfillment_status",
+          "risk_level",
+          "tags",
+          "created_at",
+          "updated_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "order_id": "ord_123",
+        "order_number": "1001",
+        "total_cents": 12500,
+        "currency": "USD",
+        "financial_status": "paid",
+        "fulfillment_status": "unfulfilled",
+        "risk_level": "low",
+        "tags": [],
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z"
+      },
+      "refreshQueryId": "commerce.get_order"
+    },
+    {
+      "id": "commerce_order_paid",
+      "eventName": "order_paid",
+      "title": "Order Paid",
+      "description": "Emitted when an order payment is captured.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "order_id": {
+            "type": "string"
+          },
+          "order_number": {
+            "type": "string"
+          },
+          "total_cents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "currency": {
+            "type": "string"
+          },
+          "financial_status": {
+            "type": "string"
+          },
+          "fulfillment_status": {
+            "type": "string"
+          },
+          "risk_level": {
+            "type": "string"
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "order_id",
+          "order_number",
+          "total_cents",
+          "currency",
+          "financial_status",
+          "fulfillment_status",
+          "risk_level",
+          "tags",
+          "created_at",
+          "updated_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "order_id": "ord_123",
+        "order_number": "1001",
+        "total_cents": 12500,
+        "currency": "USD",
+        "financial_status": "paid",
+        "fulfillment_status": "unfulfilled",
+        "risk_level": "low",
+        "tags": [],
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z"
+      },
+      "refreshQueryId": "commerce.get_order"
+    },
+    {
+      "id": "commerce_order_fulfilled",
+      "eventName": "order_fulfilled",
+      "title": "Order Fulfilled",
+      "description": "Emitted when an order is fulfilled.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "order_id": {
+            "type": "string"
+          },
+          "order_number": {
+            "type": "string"
+          },
+          "total_cents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "currency": {
+            "type": "string"
+          },
+          "financial_status": {
+            "type": "string"
+          },
+          "fulfillment_status": {
+            "type": "string"
+          },
+          "risk_level": {
+            "type": "string"
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "order_id",
+          "order_number",
+          "total_cents",
+          "currency",
+          "financial_status",
+          "fulfillment_status",
+          "risk_level",
+          "tags",
+          "created_at",
+          "updated_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "order_id": "ord_123",
+        "order_number": "1001",
+        "total_cents": 12500,
+        "currency": "USD",
+        "financial_status": "paid",
+        "fulfillment_status": "unfulfilled",
+        "risk_level": "low",
+        "tags": [],
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z"
+      },
+      "refreshQueryId": "commerce.get_order"
+    }
+  ],
+  "queries": [
+    {
+      "id": "commerce.get_order",
+      "title": "Get Order",
+      "description": "Fetch a single order by ID.",
+      "toolOrOperation": "commerce_get_order",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "order_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "order_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "order_id": {
+            "type": "string"
+          },
+          "order_number": {
+            "type": "string"
+          },
+          "total_cents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "currency": {
+            "type": "string"
+          },
+          "financial_status": {
+            "type": "string"
+          },
+          "fulfillment_status": {
+            "type": "string"
+          },
+          "risk_level": {
+            "type": "string"
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "order_id",
+          "order_number",
+          "total_cents",
+          "currency",
+          "financial_status",
+          "fulfillment_status",
+          "risk_level",
+          "tags",
+          "created_at",
+          "updated_at"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "commerce.get_orders",
+      "title": "Get Orders",
+      "description": "List recent orders.",
+      "toolOrOperation": "commerce_get_orders",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "order_id": {
+                  "type": "string"
+                },
+                "order_number": {
+                  "type": "string"
+                },
+                "total_cents": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "currency": {
+                  "type": "string"
+                },
+                "financial_status": {
+                  "type": "string"
+                },
+                "fulfillment_status": {
+                  "type": "string"
+                },
+                "risk_level": {
+                  "type": "string"
+                },
+                "tags": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "created_at": {
+                  "type": "string"
+                },
+                "updated_at": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "order_id",
+                "order_number",
+                "total_cents",
+                "currency",
+                "financial_status",
+                "fulfillment_status",
+                "risk_level",
+                "tags",
+                "created_at",
+                "updated_at"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "commerce.get_locations",
+      "title": "Get Locations",
+      "description": "List fulfillment locations.",
+      "toolOrOperation": "commerce_get_locations",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "code": {
+                  "type": "string"
+                },
+                "active": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "id",
+                "name",
+                "code",
+                "active"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    }
+  ],
+  "actions": [
+    {
+      "id": "commerce.hold_fulfillment",
+      "title": "Hold Fulfillment",
+      "description": "Hold fulfillment.",
+      "toolOrOperation": "commerce_hold_fulfillment",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "order_id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "order_id",
+          "reason"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "non_idempotent",
+      "defaultRisk": "high"
+    },
+    {
+      "id": "commerce.add_order_tag",
+      "title": "Add Order Tag",
+      "description": "Add order tag.",
+      "toolOrOperation": "commerce_add_order_tag",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "order_id": {
+            "type": "string"
+          },
+          "tag": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "order_id",
+          "tag"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "idempotent",
+      "defaultRisk": "low"
+    }
+  ],
+  "pickers": [
+    {
+      "id": "commerce.locations",
+      "title": "Locations",
+      "queryId": "commerce.get_locations",
+      "labelPath": "name",
+      "valuePath": "id"
+    }
+  ]
+}

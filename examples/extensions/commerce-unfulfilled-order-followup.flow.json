@@ -1,0 +1,139 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "commerce-unfulfilled-order-followup",
+  "title": "Unfulfilled Order Follow-up",
+  "tenant": {
+    "connectProfileSlug": "store-primary"
+  },
+  "trigger": {
+    "id": "on_event",
+    "type": "connections_event",
+    "eventName": "order_created",
+    "idempotencyKey": {
+      "$expr": "trigger.event_id"
+    }
+  },
+  "nodes": [
+    {
+      "id": "wait_two_days",
+      "type": "wait",
+      "durationSec": 172800
+    },
+    {
+      "id": "refresh_order",
+      "type": "connect_tool",
+      "tool": "commerce_get_order",
+      "schemaHash": "sha256:976328e0a37258ca90ed1f211a5b0a6378e97c06c97f9fd80e30c38df53f8e7d",
+      "sideEffects": "none",
+      "args": {
+        "order_id": {
+          "$expr": "trigger.properties.order_id"
+        }
+      }
+    },
+    {
+      "id": "check_fulfillment",
+      "type": "branch",
+      "condition": {
+        "op": "eq",
+        "path": "steps.refresh_order.output.fulfillment_status",
+        "value": "unfulfilled"
+      }
+    },
+    {
+      "id": "approve_hold",
+      "type": "approval",
+      "ledgerAction": "commerce.hold.fulfillment",
+      "governedTool": "commerce_hold_fulfillment",
+      "governedSchemaHash": "sha256:496e4f3502609ca50729dd4604a758495f13f7b4c3cb356fc513cae13adf7e37",
+      "governedArgs": {
+        "order_id": {
+          "$expr": "steps.refresh_order.output.order_id"
+        },
+        "reason": "unfulfilled_followup"
+      },
+      "risk": "high",
+      "target": {
+        "$expr": "steps.refresh_order.output.order_id"
+      },
+      "expiresInSec": 86400,
+      "input": {
+        "order_id": {
+          "$expr": "steps.refresh_order.output.order_id"
+        },
+        "reason": "unfulfilled_followup"
+      }
+    },
+    {
+      "id": "hold_fulfillment",
+      "type": "connect_tool",
+      "tool": "commerce_hold_fulfillment",
+      "schemaHash": "sha256:496e4f3502609ca50729dd4604a758495f13f7b4c3cb356fc513cae13adf7e37",
+      "sideEffects": "non_idempotent",
+      "args": {
+        "order_id": {
+          "$expr": "steps.refresh_order.output.order_id"
+        },
+        "reason": "unfulfilled_followup"
+      },
+      "warrantRef": {
+        "$expr": "steps.approve_hold.output.warrant"
+      },
+      "idempotencyKey": {
+        "$expr": "steps.approve_hold.output.warrant.actionId"
+      }
+    },
+    {
+      "id": "tag_declined",
+      "type": "connect_tool",
+      "tool": "commerce_add_order_tag",
+      "schemaHash": "sha256:39927eb135b3733d58e54648792f72c52ad988bf824277a27576d38d8ea8f574",
+      "sideEffects": "idempotent",
+      "args": {
+        "order_id": {
+          "$expr": "steps.refresh_order.output.order_id"
+        },
+        "tag": "followup-declined"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "on_event",
+      "port": "out",
+      "to": "wait_two_days"
+    },
+    {
+      "from": "wait_two_days",
+      "port": "out",
+      "to": "refresh_order"
+    },
+    {
+      "from": "refresh_order",
+      "port": "out",
+      "to": "check_fulfillment"
+    },
+    {
+      "from": "check_fulfillment",
+      "port": "true",
+      "to": "approve_hold"
+    },
+    {
+      "from": "approve_hold",
+      "port": "approved",
+      "to": "hold_fulfillment"
+    },
+    {
+      "from": "approve_hold",
+      "port": "rejected",
+      "to": "tag_declined"
+    },
+    {
+      "from": "approve_hold",
+      "port": "expired",
+      "to": "tag_declined"
+    }
+  ],
+  "pinData": {},
+  "ui": {}
+}

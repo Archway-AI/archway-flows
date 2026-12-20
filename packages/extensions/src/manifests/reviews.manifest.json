@@ -1,0 +1,407 @@
+{
+  "schema": "archway.flow-extension.v1",
+  "appSlug": "reviews",
+  "version": "1.0.0",
+  "title": "Reviews",
+  "description": "Flows integration for reviews.",
+  "triggers": [
+    {
+      "id": "reviews_moderation_sla_breached",
+      "eventName": "moderation_sla_breached",
+      "title": "Moderation SLA Breached",
+      "description": "PII-free alert emitted when a review moderation SLA is breached (16 CFR 465.7).",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "alert_id": {
+            "type": "string"
+          },
+          "review_id": {
+            "type": "string"
+          },
+          "product_id": {
+            "type": "string"
+          },
+          "store_id": {
+            "type": "string"
+          },
+          "moderation_status": {
+            "type": "string"
+          },
+          "sla_tier": {
+            "type": "string"
+          },
+          "age_hours": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "reason_code": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "sla_due_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "alert_id",
+          "review_id",
+          "product_id",
+          "store_id",
+          "moderation_status",
+          "sla_tier",
+          "age_hours",
+          "reason_code",
+          "created_at",
+          "sla_due_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "alert_id": "alert_123",
+        "review_id": "review_123",
+        "product_id": "product_123",
+        "store_id": "store_123",
+        "moderation_status": "pending",
+        "sla_tier": "urgent",
+        "age_hours": 72,
+        "reason_code": "pending_review",
+        "created_at": "2026-01-01T00:00:00Z",
+        "sla_due_at": "2026-01-04T00:00:00Z"
+      },
+      "refreshQueryId": "reviews.get_pending_alerts"
+    },
+    {
+      "id": "reviews_moderation_flagged_day_3",
+      "eventName": "moderation_flagged_day_3",
+      "title": "Moderation Flagged Day 3",
+      "description": "PII-free alert emitted when a flagged review remains pending on day 3 (16 CFR 465.7).",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "alert_id": {
+            "type": "string"
+          },
+          "review_id": {
+            "type": "string"
+          },
+          "product_id": {
+            "type": "string"
+          },
+          "store_id": {
+            "type": "string"
+          },
+          "moderation_status": {
+            "type": "string"
+          },
+          "flagged_days": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "reason_code": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "alert_id",
+          "review_id",
+          "product_id",
+          "store_id",
+          "moderation_status",
+          "flagged_days",
+          "reason_code",
+          "created_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "alert_id": "alert_123",
+        "review_id": "review_123",
+        "product_id": "product_123",
+        "store_id": "store_123",
+        "moderation_status": "pending",
+        "reason_code": "pending_review",
+        "created_at": "2026-01-01T00:00:00Z",
+        "flagged_days": 3
+      },
+      "refreshQueryId": "reviews.get_pending_alerts"
+    },
+    {
+      "id": "reviews_review_published",
+      "eventName": "review_published",
+      "title": "Review Published",
+      "description": "PII-free event emitted when a review is published.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "review_id": {
+            "type": "string"
+          },
+          "product_id": {
+            "type": "string"
+          },
+          "store_id": {
+            "type": "string"
+          },
+          "rating": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 5
+          },
+          "verified_purchase": {
+            "type": "boolean"
+          },
+          "published_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "review_id",
+          "product_id",
+          "store_id",
+          "rating",
+          "verified_purchase",
+          "published_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "review_id": "review_123",
+        "product_id": "product_123",
+        "store_id": "store_123",
+        "rating": 5,
+        "verified_purchase": true,
+        "published_at": "2026-01-01T00:00:00Z"
+      },
+      "refreshQueryId": "reviews.get_product_summary"
+    }
+  ],
+  "queries": [
+    {
+      "id": "reviews.get_pending_alerts",
+      "title": "Get Pending Alerts",
+      "description": "List pending moderation alerts without PII.",
+      "toolOrOperation": "reviews_get_pending_alerts",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "overdue_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "pending_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "alerts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "alert_id": {
+                  "type": "string"
+                },
+                "review_id": {
+                  "type": "string"
+                },
+                "product_id": {
+                  "type": "string"
+                },
+                "store_id": {
+                  "type": "string"
+                },
+                "moderation_status": {
+                  "type": "string"
+                },
+                "sla_tier": {
+                  "type": "string"
+                },
+                "age_hours": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "reason_code": {
+                  "type": "string"
+                },
+                "created_at": {
+                  "type": "string"
+                },
+                "sla_due_at": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "alert_id",
+                "review_id",
+                "product_id",
+                "store_id",
+                "moderation_status",
+                "sla_tier",
+                "age_hours",
+                "reason_code",
+                "created_at",
+                "sla_due_at"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "overdue_count",
+          "pending_count",
+          "alerts"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "reviews.get_product_summary",
+      "title": "Get Product Summary",
+      "description": "Fetch aggregate review summary metrics for a product without PII.",
+      "toolOrOperation": "reviews_get_product_summary",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "product_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "product_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "product_id": {
+            "type": "string"
+          },
+          "published_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "pending_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "average_rating_hundredths": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "product_id",
+          "published_count",
+          "pending_count",
+          "average_rating_hundredths"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    }
+  ],
+  "actions": [
+    {
+      "id": "reviews.publish_review",
+      "title": "Publish Review",
+      "description": "Publish review.",
+      "toolOrOperation": "reviews_publish_review",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "review_id": {
+            "type": "string"
+          },
+          "moderation_reason_code": {
+            "type": "string",
+            "enum": [
+              "confidential_info",
+              "defamatory_or_harassing",
+              "obscene_or_discriminatory",
+              "unrelated_to_product",
+              "fake_or_incentivized",
+              "legal_compliance"
+            ]
+          }
+        },
+        "required": [
+          "review_id",
+          "moderation_reason_code"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "non_idempotent",
+      "defaultRisk": "standard"
+    },
+    {
+      "id": "reviews.hide_review",
+      "title": "Hide Review",
+      "description": "Hide review.",
+      "toolOrOperation": "reviews_hide_review",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "review_id": {
+            "type": "string"
+          },
+          "moderation_reason_code": {
+            "type": "string",
+            "enum": [
+              "confidential_info",
+              "defamatory_or_harassing",
+              "obscene_or_discriminatory",
+              "unrelated_to_product",
+              "fake_or_incentivized",
+              "legal_compliance"
+            ]
+          }
+        },
+        "required": [
+          "review_id",
+          "moderation_reason_code"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "non_idempotent",
+      "defaultRisk": "high"
+    }
+  ],
+  "pickers": []
+}

@@ -1,0 +1,131 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { validateFlowDefinition } from '@archwayai/flows-config';
+import { BUILTIN_ESTATE_MANIFESTS, createEstateExtensionRegistry, ExtensionRegistry, validateExtensionManifest } from '../dist/index.js';
+import { matchesJsonSchema, validateJsonSchema } from '../dist/json-schema.js';
+
+const copy = <T>(value: T): T => structuredClone(value);
+const commerce = BUILTIN_ESTATE_MANIFESTS[0];
+
+test('estate manifests validate and hash is independent of object key order', () => {
+  for (const original of BUILTIN_ESTATE_MANIFESTS) {
+    const a = validateExtensionManifest(original);
+    assert.equal(a.ok, true, JSON.stringify(a));
+    const reordered = Object.fromEntries(Object.entries(original).reverse());
+    const b = validateExtensionManifest(reordered);
+    assert.ok(a.ok && b.ok);
+    assert.equal(a.manifest_sha256, b.manifest_sha256);
+    assert.deepEqual(a.findings, []);
+  }
+});
+
+test('review schemas are closed and contain no PII property names', () => {
+  const manifest = BUILTIN_ESTATE_MANIFESTS[2];
+  const inspect = (schema: Record<string, unknown>): void => {
+    if (schema.type === 'object') {
+      assert.equal(schema.additionalProperties, false);
+      for (const [key, value] of Object.entries(schema.properties as Record<string, Record<string, unknown>>)) {
+        assert.doesNotMatch(key, /email|name|phone|(^|_)ip($|_)|address|body/i);
+        inspect(value);
+      }
+    }
+    if (schema.type === 'array') inspect(schema.items as Record<string, unknown>);
+  };
+  for (const trigger of manifest.triggers) inspect(trigger.propertiesSchema);
+  for (const query of manifest.queries) { inspect(query.inputSchema); inspect(query.outputSchema); }
+});
+
+test('manifest rejects malformed and unsafe declarations', () => {
+  const mutations: Array<(m: any) => void> = [
+    m => m.triggers.push(copy(m.triggers[0])),
+    m => { m.triggers[1].eventName = m.triggers[0].eventName; },
+    m => { m.actions[0].connectToolName = m.queries[0].toolOrOperation; },
+    m => { m.triggers[0].refreshQueryId = 'missing.query'; },
+    m => { m.pickers[0].queryId = 'missing.query'; },
+    m => { m.queries[0].sideEffects = 'idempotent'; },
+    m => { m.queries[0].inputSchema.type = 'string'; },
+    m => { m.actions[0].inputSchema.type = 'string'; },
+    m => { m.triggers[0].propertiesSchema.type = 'string'; },
+    m => { m.triggers[0].samplePayload.total_cents = 'not a number'; },
+    m => { m.triggers[0].samplePayload = []; },
+    m => { m.queries[0].inputSchema.properties.order_id.type = 'wat'; },
+    m => { m.pickers[0].labelPath = 'x.constructor'; },
+    m => { m.appSlug = 'Invalid'; },
+    m => { m.version = '01.2.3'; },
+    m => { m.title = '\ud800'; },
+    m => { m.description = 'sk_live_12345678901234567890'; },
+    m => { m.description = 'eyJabcdefghi.abcdefghijk.abcdefghijk'; },
+    m => { m.description = '-----BEGIN PRIVATE KEY-----'; },
+    m => { m.triggers[0].samplePayload.access_token = 'credential'; },
+    m => { m.queries[0].inputSchema.properties.api_key = { type: 'string', default: 'credential' }; },
+  ];
+  for (const mutate of mutations) { const m = copy(commerce); mutate(m); assert.equal(validateExtensionManifest(m).ok, false, mutate.toString()); }
+});
+
+test('JSON Schema matching enforces scalar, object, array and prototype constraints', () => {
+  const schema = {type:'object',properties:{value:{type:'string',minLength:2,maxLength:3,pattern:'^a',enum:['ab','abc']}, count:{type:'integer',minimum:1,maximum:3}, list:{type:'array',minItems:1,maxItems:2,items:{const:1}}},required:['value','count','list'],additionalProperties:false};
+  assert.equal(validateJsonSchema(schema), true);
+  assert.equal(matchesJsonSchema({value:'ab',count:2,list:[1]},schema),true);
+  for (const value of [{value:'b',count:2,list:[1]}, {value:'ab',count:4,list:[1]}, {value:'ab',count:2,list:[2]}, {value:'ab',count:2,list:[]}, {value:'ab',count:2,list:[1],extra:1}, JSON.parse('{"value":"ab","count":2,"list":[1],"__proto__":{}}')]) assert.equal(matchesJsonSchema(value,schema),false);
+  assert.equal(matchesJsonSchema(JSON.parse('{"constructor":1}'), {type:'object'}),false);
+  assert.equal(matchesJsonSchema(JSON.parse('{"nested":{"__proto__":{}}}'), {type:'object'}),false);
+});
+
+test('registry exports isolated metadata and detects cross-app collisions', () => {
+  const registry = createEstateExtensionRegistry();
+  assert.equal(registry.listManifests().length,3);
+  assert.equal(registry.getTriggerByEventName('order_created')?.refreshQueryId,'commerce.get_order');
+  assert.ok(registry.getAction('reviews.publish_review'));
+  assert.equal(registry.getPicker('commerce.locations')?.labelPath,'name');
+  assert.equal(registry.exportPaletteMetadata().triggers.length,9);
+  const tools = registry.exportConnectToolDescriptors();
+  assert.equal(tools.commerce_get_order?.kind,'query');
+  assert.equal(registry.exportKernelToolSchemas().commerce_get_order?.name,'commerce_get_order');
+  const original = new ExtensionRegistry(); assert.equal(original.register(commerce).ok,true);
+  const make = (): any => { const m:any=copy(commerce); m.appSlug='other'; for (const kind of ['triggers','queries','actions','pickers']) for (const x of m[kind]) x.id = 'other.' + x.id; for (const x of m.triggers) { x.eventName='other_'+x.eventName; x.refreshQueryId='other.'+x.refreshQueryId; } for (const x of m.pickers) x.queryId='other.'+x.queryId; for (const x of [...m.queries,...m.actions]) x.toolOrOperation='other_'+x.toolOrOperation; return m; };
+  for (const mutate of [(m:any)=>m.triggers[0].id=commerce.triggers[0]!.id,(m:any)=>m.triggers[0].eventName=commerce.triggers[0]!.eventName,(m:any)=>{m.queries[0].id=commerce.queries[0]!.id;m.triggers[0].refreshQueryId=m.queries[0].id;},(m:any)=>m.actions[0].id=commerce.actions[0]!.id,(m:any)=>m.pickers[0].id=commerce.pickers[0]!.id,(m:any)=>m.actions[0].toolOrOperation=commerce.actions[0]!.toolOrOperation]) { const m=make(); mutate(m); assert.equal(original.register(m).ok,false); }
+});
+
+test('starter flows validate without warnings and pin estate schemas', () => {
+  const tools=createEstateExtensionRegistry().exportConnectToolDescriptors();
+  for (const name of ['commerce-unfulfilled-order-followup','subscriptions-dunning-escalation','reviews-sla-escalation']) {
+    const flow=JSON.parse(readFileSync(new URL(`../../../examples/extensions/${name}.flow.json`,import.meta.url),'utf8'));
+    assert.deepEqual(validateFlowDefinition(flow),{ok:true,findings:[]},name);
+    for (const n of flow.nodes) {
+      if (n.sideEffects==='non_idempotent') assert.equal(typeof n.idempotencyKey?.$expr,'string');
+      if (n.type !== 'connect_tool' || !tools[n.tool]) continue;
+      const descriptor=tools[n.tool]!; assert.equal(n.schemaHash,descriptor.schemaHash);
+      // Substitute typed examples only for runtime expressions, keeping literal arguments unchanged.
+      const args=Object.fromEntries(Object.entries(n.args).map(([key,value])=>[key, value && typeof value==='object' && '$expr' in value ? (key === 'amount_cents' ? 2500 : 'runtime-value') : value]));
+      assert.equal(matchesJsonSchema(args,descriptor.inputSchema),true,`${name}: ${n.tool}`);
+    }
+  }
+});
+
+test('schema rejects unsafe patterns, formats and contradictory declarations', () => {
+  for (const pattern of ['^(a+)+$', '(a*)*', '(a|aa)+', '([a-z]+)*', '(.+)+', '(?=x)', '(a)\\1']) assert.equal(validateJsonSchema({type:'string',pattern}),false,pattern);
+  for (const schema of [{type:'string',format:'email'}, {type:'integer',minimum:5,maximum:4}, {type:'string',minLength:4,maxLength:2}, {type:'array',minItems:2,maxItems:1}, {type:'object',properties:{a:{type:'string'}},required:['b'],additionalProperties:false}, {type:'integer',enum:['1']}, {type:'integer',const:'1'}, {type:'integer',minimum:2,enum:[1]}]) assert.equal(validateJsonSchema(schema),false,JSON.stringify(schema));
+  for (const [format,bad,good] of [['date-time','2024-02-30T12:00:00Z','2024-02-29T12:00:00Z'],['uuid','not-a-uuid','550e8400-e29b-41d4-a716-446655440000'],['uri','https://','https://example.com/a']] as const) { assert.equal(validateJsonSchema({type:'string',format}),true); assert.equal(matchesJsonSchema(bad,{type:'string',format}),false); assert.equal(matchesJsonSchema(good,{type:'string',format}),true); }
+  assert.equal(matchesJsonSchema('a'.repeat(4097),{type:'string',pattern:'^a+$'}),false);
+});
+
+test('review moderation reasons and retry approvals bind the amount', () => {
+  const registry=createEstateExtensionRegistry();
+  const hide=registry.getAction('reviews.hide_review')!;
+  assert.equal(hide.defaultRisk,'high');
+  assert.equal(matchesJsonSchema({review_id:'r',moderation_reason_code:'low_rating'},hide.inputSchema),false);
+  const flow=JSON.parse(readFileSync(new URL('../../../examples/extensions/subscriptions-dunning-escalation.flow.json',import.meta.url),'utf8'));
+  const approve=flow.nodes.find((n:any)=>n.id==='approve_retry'); const retry=flow.nodes.find((n:any)=>n.id==='retry_billing');
+  assert.deepEqual(approve.governedArgs.amount_cents,retry.args.amount_cents);
+  assert.ok(retry.args.amount_cents);
+  assert.equal(matchesJsonSchema({subscription_id:'s'},registry.getAction('subscriptions.retry_billing')!.inputSchema),false);
+});
+
+test('registry replacement is atomic and reports digests and named collisions', () => {
+  const registry=createEstateExtensionRegistry(); const old=registry.getManifest('commerce')!; const updated=copy(old); updated.title='Updated commerce';
+  const replacement=registry.replace(updated); assert.match(replacement.previousSha256,/^[a-f0-9]{64}$/); assert.notEqual(replacement.previousSha256,replacement.nextSha256); assert.equal(registry.getManifest('commerce')!.title,'Updated commerce');
+  const conflicting=copy(updated); conflicting.triggers[0]!.eventName=registry.getManifest('reviews')!.triggers[0]!.eventName;
+  assert.throws(()=>registry.replace(conflicting)); assert.equal(registry.getManifest('commerce')!.title,'Updated commerce');
+  const collision=registry.register(old); assert.equal(collision.ok,false); if(!collision.ok) assert.ok(collision.findings.some(x=>x.message.includes('commerce')));
+});
