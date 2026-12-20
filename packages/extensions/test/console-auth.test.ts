@@ -99,6 +99,7 @@ test('JWKS origin, content type, limits and outages fail closed',async()=>{
   const cross=await run({...remote,jwksUri:'https://other.example/jwks'},async()=>new Response());assert.equal(cross.ok,false);if(!cross.ok)assert.equal(cross.reason,'invalid_config');
   const cases:[typeof fetch,number,string][]=[
     [async()=>new Response('outage',{status:503}),503,'jwks_unavailable'],
+    [async()=>new Response('rate limited',{status:429}),503,'jwks_unavailable'],
     [async()=>{throw new Error('offline');},503,'jwks_unavailable'],
     [async()=>new Response(JSON.stringify({keys:[publicRsa]}),{headers:{'content-type':'text/html'}}),401,'invalid_token'],
     [async()=>new Response('x'.repeat(262145),{headers:{'content-type':'application/json'}}),401,'invalid_token'],

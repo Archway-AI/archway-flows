@@ -1,0 +1,596 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { generateKeyPairSync, randomUUID, sign, type JsonWebKey, type KeyObject } from 'node:crypto';
+import { applyControlPlaneSchema, createPool, withOrgTx } from '@archwayai/flows-db';
+import { buildFlowsConfigEnvelope } from '@archwayai/flows-config';
+import {
+  createApp,
+  createConsoleJwtAuthResolver,
+  createStaticTokenAuthResolver,
+  signInternalRequest,
+  signWebhookBody,
+  type ConsentWithdrawalSignalRequest,
+  type StartWorkflowRequest,
+  type SyncScheduleRequest,
+} from '../dist/index.js';
+
+const now = 1_800_000_000;
+const issuer = 'https://console.archwayai.com';
+const resource = 'https://api.flows.archwayai.com/v1';
+const rsa = generateKeyPairSync('rsa', { modulusLength: 2048 });
+const publicJwk: JsonWebKey = { ...rsa.publicKey.export({ format: 'jwk' }), kid: 'k1', alg: 'RS256', use: 'sig' };
+
+function makeConsoleJwt(claims: Record<string, unknown>, key: KeyObject = rsa.privateKey): string {
+  const header = { alg: 'RS256', kid: 'k1', typ: 'at+jwt' };
+  const encoded = [header, claims].map(part => Buffer.from(JSON.stringify(part)).toString('base64url')).join('.');
+  const sig = sign('sha256', Buffer.from(encoded), key).toString('base64url');
+  return `${encoded}.${sig}`;
+}
+
+test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', async (t) => {
+  const url = process.env.FLOWS_TEST_DATABASE_URL ?? process.env.DATABASE_URL ?? 'postgres://flows_admin:flows_dev_password@127.0.0.1:15439/archway_flows_dev';
+  const password = process.env.FLOWS_TEST_APP_PASSWORD ?? 'flows_test_app_password_2026';
+  const admin = createPool(url, { connectionTimeoutMillis: 1500 });
+  try { await admin.query('SELECT 1'); } catch (error) {
+    await admin.end();
+    if (process.env.FLOWS_REQUIRE_PG === '1' || process.env.FLOWS_TEST_DATABASE_URL) throw error;
+    t.skip('Postgres unavailable');
+    return;
+  }
+  try {
+    const existingRole = await admin.query("SELECT 1 FROM pg_roles WHERE rolname='flows_app'");
+    if (!existingRole.rows.length || process.env.FLOWS_TEST_BOOTSTRAP === '1') {
+      await applyControlPlaneSchema(admin, { appPassword: password });
+    }
+  } catch (error) {
+    await admin.end();
+    throw error;
+  }
+  const appUrl = new URL(url);
+  appUrl.username = 'flows_app';
+  appUrl.password = password;
+  const pool = createPool(appUrl.toString());
+
+  try {
+    const suffix = randomUUID().replaceAll('-', '').slice(0, 12);
+    const orgA = `w13_a_${suffix}`;
+    const orgB = `w13_b_${suffix}`;
+    const secretA = 'connections-secret-a';
+    const secretB = 'connections-secret-b';
+    const internalSecret = 'internal-wave13-secret';
+    const webhookSecret = 'generic-webhook-secret';
+    let clock = now;
+
+    const starts: StartWorkflowRequest[] = [];
+    const syncCalls: StartWorkflowRequest[] = [];
+    const syncedSchedules: SyncScheduleRequest[] = [];
+    const deletedSchedules: Array<{ orgId: string; scheduleId: string }> = [];
+    const consentSignals: ConsentWithdrawalSignalRequest[] = [];
+    const pollCursorsSeen: Array<string | null> = [];
+
+    const jwtResolver = createConsoleJwtAuthResolver(
+      { issuerUrl: issuer, resourceUri: resource, jwks: { keys: [publicJwk] } },
+      { now: () => clock * 1000 },
+    );
+    const staticResolver = createStaticTokenAuthResolver({
+      'plain-static': { orgId: orgA, actorId: 'static-no-role' },
+    });
+
+    const app = createApp({
+      pool,
+      authResolver: async (token) => {
+        if (token === 'plain-static') return staticResolver(token);
+        return jwtResolver(token);
+      },
+      ingressResolver: (slug) => {
+        if (slug === `org-a-${suffix}`) return { orgId: orgA, webhookSecret: secretA };
+        if (slug === `org-b-${suffix}`) return { orgId: orgB, webhookSecret: secretB };
+        return null;
+      },
+      webhookSecretResolver: (ref, orgId) => (ref === 'env:inbound-wh' && orgId === orgA ? webhookSecret : null),
+      internalAuthSecret: internalSecret,
+      nowSec: () => clock,
+      pollSource: async ({ cursor }) => {
+        pollCursorsSeen.push(cursor);
+        return {
+          items: [{ key: 'src-item-1', payload: { fromAdapter: true, seenCursor: cursor } }],
+          nextCursor: 'cursor-2',
+        };
+      },
+      workflowStarter: {
+        async startWorkflow(req) {
+          starts.push(req);
+          return { workflowId: req.workflowId, runId: `run-${starts.length}` };
+        },
+        async syncSchedule(req) {
+          syncedSchedules.push(req);
+        },
+        async deleteSchedule(orgId, scheduleId) {
+          deletedSchedules.push({ orgId, scheduleId });
+        },
+        async signalConsentWithdrawal(req) {
+          consentSignals.push(req);
+        },
+        async startSyncWebhook(req) {
+          syncCalls.push(req);
+          if (req.flowSlug === 'mcp-echo') {
+            return {
+              status: 200,
+              headers: { 'content-type': 'application/json' } as Record<string, string>,
+              body: { echoed: (req.event.arguments as Record<string, unknown>)?.text ?? null },
+              runId: `sync-run-${syncCalls.length}`,
+              runStatus: 'succeeded',
+            };
+          }
+          return {
+            status: 201,
+            headers: { 'x-custom-flow': 'wave13' } as Record<string, string>,
+            body: { webhookAck: true, received: req.event },
+            runId: `sync-run-${syncCalls.length}`,
+          };
+        },
+      },
+    });
+
+    const tokenFor = (orgId: string, orgRole: string, scope = 'flows:read flows:write', extra: Record<string, unknown> = {}) =>
+      makeConsoleJwt({ iss: issuer, aud: resource, sub: `usr_${orgRole}`, org_id: orgId, org_role: orgRole, actor_kind: 'person', iat: now - 30, exp: now + 600, scope, ...extra });
+    const adminA = tokenFor(orgA, 'admin');
+    const memberA = tokenFor(orgA, 'member', 'flows:read');
+    const adminB = tokenFor(orgB, 'admin');
+    const authHeaders = (tok: string) => ({ authorization: `Bearer ${tok}`, 'content-type': 'application/json' });
+
+    // 1. Console OAuth 2.1 JWT auth + error status hygiene (401/403/503 without leaking reason)
+    const badActorTok = tokenFor(orgA, 'admin', 'flows:read flows:write', { actor_kind: 'agent' });
+    const forbiddenRes = await app.request('/v1/extensions', { headers: { authorization: `Bearer ${badActorTok}` } });
+    assert.equal(forbiddenRes.status, 403);
+    const forbiddenBody = await forbiddenRes.json() as Record<string, unknown>;
+    assert.deepEqual(forbiddenBody, { ok: false, error: 'forbidden' });
+    assert.equal('reason' in forbiddenBody, false);
+
+    // JWKS 429 -> 503 via ConsoleAuthResolver without leaking reason
+    const app503 = createApp({
+      pool,
+      authResolver: createConsoleJwtAuthResolver(
+        { issuerUrl: issuer, resourceUri: resource, jwksUri: `${issuer}/jwks-429` },
+        { now: () => clock * 1000, fetch: async () => new Response('too many requests', { status: 429 }) },
+      ),
+      ingressResolver: () => null,
+      internalAuthSecret: internalSecret,
+      workflowStarter: { async startWorkflow() { throw new Error('unused'); } },
+    });
+    const res503 = await app503.request('/v1/extensions', { headers: { authorization: `Bearer ${adminA}` } });
+    assert.equal(res503.status, 503);
+    assert.deepEqual(await res503.json(), { ok: false, error: 'temporarily_unavailable' });
+
+    // 2. GET /v1/extensions
+    const extRes = await app.request('/v1/extensions', { headers: { authorization: `Bearer ${adminA}` } });
+    assert.equal(extRes.status, 200);
+    const extBody = await extRes.json() as { ok: boolean; extensions: Array<{ appSlug: string }> };
+    assert.equal(extBody.ok, true);
+    assert.deepEqual(extBody.extensions.map(e => e.appSlug).sort(), ['commerce', 'reviews', 'subscriptions']);
+
+    // 3. Publish MCP flows + error handler + scheduled flow + webhook flows + consent flow via config/apply
+    const errorHandlerFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'ops-error-handler',
+      title: 'Ops Error Handler',
+      tenant: { connectProfileSlug: 'store-primary' },
+      trigger: { id: 'on_error', type: 'manual' },
+      nodes: [{ id: 'record_alert', type: 'noop' }],
+      edges: [{ from: 'on_error', port: 'out', to: 'record_alert' }],
+    };
+    const consentFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'consent-tracked-flow',
+      title: 'Consent Tracked Flow',
+      errorFlowSlug: 'ops-error-handler',
+      tenant: { connectProfileSlug: 'store-primary', consentPolicy: { cancelOnWithdrawal: true } },
+      trigger: { id: 'on_order', type: 'connections_event', eventName: 'order_created' },
+      nodes: [
+        { id: 'fetch_step', type: 'query', tool: 'commerce_get_order', schemaHash: `sha256:${'a'.repeat(64)}`, args: {} },
+        { id: 'pure_step', type: 'transform', output: { ok: true } },
+        { id: 'approve_step', type: 'approval' },
+        { id: 'write_step', type: 'connect_tool', tool: 'commerce_hold_fulfillment', schemaHash: `sha256:${'b'.repeat(64)}`, sideEffects: 'non_idempotent', idempotencyKey: { $expr: 'trigger.event_id' }, args: {} },
+      ],
+      edges: [
+        { from: 'on_order', port: 'out', to: 'fetch_step' },
+        { from: 'fetch_step', port: 'out', to: 'pure_step' },
+        { from: 'pure_step', port: 'out', to: 'approve_step' },
+        { from: 'approve_step', port: 'approved', to: 'write_step' },
+      ],
+    };
+    const nonWithdrawalFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'non-withdrawal-flow',
+      title: 'Non Withdrawal Flow',
+      tenant: { connectProfileSlug: 'store-primary' },
+      trigger: { id: 'on_order', type: 'connections_event', eventName: 'order_created' },
+      nodes: [{ id: 'done', type: 'noop' }],
+      edges: [{ from: 'on_order', port: 'out', to: 'done' }],
+    };
+    const mcpReadFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'mcp-echo',
+      title: 'MCP Echo Tool',
+      tenant: { connectProfileSlug: 'store-primary' },
+      trigger: {
+        id: 'on_mcp',
+        type: 'mcp_tool',
+        toolName: 'mcp_echo',
+        inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false },
+      },
+      nodes: [{ id: 'done', type: 'noop' }],
+      edges: [{ from: 'on_mcp', port: 'out', to: 'done' }],
+    };
+    const mcpWriteFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'mcp-mutate',
+      title: 'MCP Mutate Tool',
+      tenant: { connectProfileSlug: 'store-primary' },
+      trigger: {
+        id: 'on_mcp',
+        type: 'mcp_tool',
+        toolName: 'mcp_mutate',
+        inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
+      },
+      nodes: [{ id: 'act', type: 'connect_tool', tool: 'mutate_op', schemaHash: `sha256:${'c'.repeat(64)}`, sideEffects: 'non_idempotent', idempotencyKey: { $expr: 'trigger.id' }, args: {} }],
+      edges: [{ from: 'on_mcp', port: 'out', to: 'act' }],
+    };
+    const webhookSyncFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'wh-sync-flow',
+      title: 'Webhook Sync Flow',
+      tenant: { connectProfileSlug: 'store-primary' },
+      trigger: { id: 'on_wh', type: 'webhook' },
+      nodes: [{ id: 'reply', type: 'respond_to_webhook', status: 201, body: { ok: true } }],
+      edges: [{ from: 'on_wh', port: 'out', to: 'reply' }],
+    };
+    const webhookAsyncFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'wh-async-flow',
+      title: 'Webhook Async Flow',
+      tenant: { connectProfileSlug: 'store-primary' },
+      trigger: { id: 'on_wh', type: 'webhook' },
+      nodes: [{ id: 'done', type: 'noop' }],
+      edges: [{ from: 'on_wh', port: 'out', to: 'done' }],
+    };
+    const pollFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'poll-sync-flow',
+      title: 'Poll Sync Flow',
+      tenant: { connectProfileSlug: 'store-primary' },
+      trigger: { id: 'on_poll', type: 'manual' },
+      nodes: [{ id: 'done', type: 'noop' }],
+      edges: [{ from: 'on_poll', port: 'out', to: 'done' }],
+    };
+
+    const scheduleSpec = { slug: 'nightly-poll', flowSlug: 'poll-sync-flow', cron: '0 2 * * *', timezone: 'UTC', overlapPolicy: 'skip' as const };
+    const initialPack = buildFlowsConfigEnvelope({
+      flows: [consentFlow, nonWithdrawalFlow, errorHandlerFlow, mcpReadFlow, mcpWriteFlow, webhookSyncFlow, webhookAsyncFlow, pollFlow],
+      schedules: [scheduleSpec],
+    });
+    const planRes = await app.request('/v1/config/plan', { method: 'POST', headers: authHeaders(adminA), body: JSON.stringify({ config: initialPack }) });
+    const planBody = await planRes.json() as { before_revision: string; plan_hash: string };
+    const applyRes = await app.request('/v1/config/apply', {
+      method: 'POST',
+      headers: authHeaders(adminA),
+      body: JSON.stringify({ config: initialPack, dry_run: false, expected_revision: planBody.before_revision, plan_hash: planBody.plan_hash }),
+    });
+    assert.equal(applyRes.status, 200, await applyRes.clone().text());
+
+    // 4. Temporal Schedule sync verified on config/apply + publish + prune delete
+    assert.equal(syncedSchedules.length, 1);
+    assert.equal(syncedSchedules[0]?.orgId, orgA);
+    assert.equal(syncedSchedules[0]?.scheduleId, 'nightly-poll');
+    assert.equal(syncedSchedules[0]?.cron, '0 2 * * *');
+
+    // Publish new version of poll-sync-flow -> re-syncs schedule with updated flowVersionId
+    const pollFlowV2 = { ...pollFlow, title: 'Poll Sync Flow v2' };
+    const v2Res = await app.request(`/v1/flows/${pollFlow.slug}/versions`, { method: 'POST', headers: authHeaders(adminA), body: JSON.stringify(pollFlowV2) });
+    assert.equal(v2Res.status, 201);
+    const v2Body = await v2Res.json() as { id: string };
+    const pubRes = await app.request(`/v1/flows/${pollFlow.slug}/publish`, { method: 'POST', headers: authHeaders(adminA), body: JSON.stringify({ flow_version_id: v2Body.id }) });
+    assert.equal(pubRes.status, 200);
+    assert.equal(syncedSchedules.length, 2);
+    assert.equal(syncedSchedules[1]?.flowVersionId, v2Body.id);
+
+    // Disable schedule via config/apply -> calls deleteSchedule
+    const disabledSchedulePack = buildFlowsConfigEnvelope({
+      flows: [consentFlow, nonWithdrawalFlow, errorHandlerFlow, mcpReadFlow, mcpWriteFlow, webhookSyncFlow, webhookAsyncFlow, pollFlowV2],
+      schedules: [{ ...scheduleSpec, enabled: false }],
+    });
+    const disablePlan = await (await app.request('/v1/config/plan', { method: 'POST', headers: authHeaders(adminA), body: JSON.stringify({ config: disabledSchedulePack }) })).json() as { before_revision: string; plan_hash: string };
+    const disableApply = await app.request('/v1/config/apply', {
+      method: 'POST',
+      headers: authHeaders(adminA),
+      body: JSON.stringify({ config: disabledSchedulePack, dry_run: false, expected_revision: disablePlan.before_revision, plan_hash: disablePlan.plan_hash }),
+    });
+    assert.equal(disableApply.status, 200);
+    assert.deepEqual(deletedSchedules, [{ orgId: orgA, scheduleId: 'nightly-poll' }]);
+
+    // 5. POST /v1/mcp (fail-closed without role/scopes, org isolation, role/scope gating, tool invocation, 202 notification)
+    const mcpFailClosed = await app.request('/v1/mcp', {
+      method: 'POST',
+      headers: authHeaders('plain-static'),
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+    });
+    assert.equal(mcpFailClosed.status, 403);
+
+    const mcpNotif = await app.request('/v1/mcp', {
+      method: 'POST',
+      headers: authHeaders(adminA),
+      body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+    });
+    assert.equal(mcpNotif.status, 202);
+    assert.equal(await mcpNotif.text(), '');
+
+    const mcpListA = await (await app.request('/v1/mcp', {
+      method: 'POST',
+      headers: authHeaders(adminA),
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+    })).json() as { result: { tools: Array<{ name: string }> } };
+    assert.deepEqual(mcpListA.result.tools.map(tool => tool.name), ['mcp_echo', 'mcp_mutate']);
+
+    // Cross-org isolation: orgB sees zero tools from orgA!
+    const mcpListB = await (await app.request('/v1/mcp', {
+      method: 'POST',
+      headers: authHeaders(adminB),
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+    })).json() as { result: { tools: Array<{ name: string }> } };
+    assert.deepEqual(mcpListB.result.tools, []);
+
+    // Member (flows:read) can call read-only mcp_echo, but is forbidden (-32003) on write mcp_mutate
+    const mcpMemberRead = await (await app.request('/v1/mcp', {
+      method: 'POST',
+      headers: authHeaders(memberA),
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'mcp_echo', arguments: { text: 'hello' } } }),
+    })).json() as { result: { isError: boolean; structuredContent: { output: { echoed: string } } } };
+    assert.equal(mcpMemberRead.result.isError, false);
+    assert.equal(mcpMemberRead.result.structuredContent.output.echoed, 'hello');
+
+    const mcpMemberWrite = await (await app.request('/v1/mcp', {
+      method: 'POST',
+      headers: authHeaders(memberA),
+      body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'mcp_mutate', arguments: { id: 'x1' } } }),
+    })).json() as { error: { code: number } };
+    assert.equal(mcpMemberWrite.error.code, -32003);
+
+    // 6. Generic Signed Inbound Webhook Ingress (sync + async) + webhook-token minting
+    assert.equal((await app.request(`/v1/flows/${webhookSyncFlow.slug}/webhook-token`, { method: 'POST', headers: authHeaders(memberA), body: '{}' })).status, 403);
+    const mintSync = await app.request(`/v1/flows/${webhookSyncFlow.slug}/webhook-token`, {
+      method: 'POST',
+      headers: authHeaders(adminA),
+      body: JSON.stringify({ webhook_secret_ref: 'env:inbound-wh' }),
+    });
+    assert.equal(mintSync.status, 201);
+    const { token: syncTok } = await mintSync.json() as { token: string };
+    const whBody = JSON.stringify({ order: 'ord_99' });
+    // Fail-closed without valid HMAC signature
+    assert.equal((await app.request(`/v1/ingress/webhooks/${syncTok}`, { method: 'POST', body: whBody })).status, 401);
+    const syncWhRes = await app.request(`/v1/ingress/webhooks/${syncTok}`, {
+      method: 'POST',
+      headers: { 'x-archway-signature': signWebhookBody(whBody, webhookSecret, clock) },
+      body: whBody,
+    });
+    assert.equal(syncWhRes.status, 201);
+    assert.equal(syncWhRes.headers.get('x-custom-flow'), 'wave13');
+    assert.deepEqual(await syncWhRes.json(), { webhookAck: true, received: { order: 'ord_99' } });
+
+    // Async webhook flow returns 202
+    const mintAsync = await (await app.request(`/v1/flows/${webhookAsyncFlow.slug}/webhook-token`, { method: 'POST', headers: authHeaders(adminA), body: '{}' })).json() as { token: string };
+    const asyncWhRes = await app.request(`/v1/ingress/webhooks/${mintAsync.token}`, { method: 'POST', body: JSON.stringify({ ping: true }) });
+    assert.equal(asyncWhRes.status, 202);
+    assert.equal((await asyncWhRes.json() as { ok: boolean }).ok, true);
+
+    // 7. Connections Consent-Withdrawal Signaling (dedicated endpoint + consent_updated denied/gpc + cross-org isolation)
+    // Seed orgB with the same consent flow & person_key to verify orgA withdrawal NEVER signals orgB!
+    const packB = buildFlowsConfigEnvelope({ flows: [consentFlow, errorHandlerFlow] });
+    const planB = await (await app.request('/v1/config/plan', { method: 'POST', headers: authHeaders(adminB), body: JSON.stringify({ config: packB }) })).json() as { before_revision: string; plan_hash: string };
+    assert.equal((await app.request('/v1/config/apply', { method: 'POST', headers: authHeaders(adminB), body: JSON.stringify({ config: packB, dry_run: false, expected_revision: planB.before_revision, plan_hash: planB.plan_hash }) })).status, 200);
+
+    const sendConn = (slug: string, secret: string, evt: Record<string, unknown>, pathSuffix = '') => {
+      const raw = JSON.stringify(evt);
+      return app.request(`/v1/ingress/connections/${slug}${pathSuffix}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-archway-signature': signWebhookBody(raw, secret, clock) },
+        body: raw,
+      });
+    };
+    const orderEvtA = { event_id: 'evt_order_person1', event_name: 'order_created', user_id: 'person_42', properties: { total_cents: 9000 } };
+    const orderEvtB = { event_id: 'evt_order_personB', event_name: 'order_created', user_id: 'person_42', properties: { total_cents: 9000 } };
+    assert.equal((await sendConn(`org-a-${suffix}`, secretA, orderEvtA)).status, 202);
+    assert.equal((await sendConn(`org-b-${suffix}`, secretB, orderEvtB)).status, 202);
+
+    // Dedicated /consent-withdrawal endpoint signals ONLY orgA's cancel_on_withdrawal=true run (NOT non-withdrawal-flow, NOT orgB!)
+    const wdRes = await sendConn(`org-a-${suffix}`, secretA, { event_id: 'evt_wd_0001', person_key: 'person_42', reason: 'user_request' }, '/consent-withdrawal');
+    assert.equal(wdRes.status, 200);
+    const wdBody = await wdRes.json() as { ok: boolean; signalled: string[] };
+    assert.equal(wdBody.ok, true);
+    assert.deepEqual(wdBody.signalled, [`${orgA}:consent-tracked-flow:evt_order_person1`]);
+    assert.equal(consentSignals.length, 1);
+    assert.equal(consentSignals[0]?.orgId, orgA);
+    assert.equal(consentSignals[0]?.reason, 'user_request');
+
+    // Automatic handling of consent_updated (scope: denied AND gpc: true)
+    const deniedEvt = { event_id: 'evt_consent_denied_1', event_name: 'consent_updated', person_key: 'person_42', consent: { scope: 'denied' } };
+    const deniedRes = await sendConn(`org-a-${suffix}`, secretA, deniedEvt);
+    assert.equal(deniedRes.status, 202);
+    const deniedBody = await deniedRes.json() as { ok: boolean; signalled: string[] };
+    assert.equal(deniedBody.ok, true);
+    assert.deepEqual(deniedBody.signalled, [`${orgA}:consent-tracked-flow:evt_order_person1`]);
+
+    const gpcEvt = { event_id: 'evt_consent_gpc_1', event_name: 'consent_updated', identity: { userId: 'person_42' }, consent: { gpc: true } };
+    const gpcRes = await sendConn(`org-a-${suffix}`, secretA, gpcEvt);
+    assert.equal(gpcRes.status, 202);
+    assert.deepEqual((await gpcRes.json() as { signalled: string[] }).signalled, [`${orgA}:consent-tracked-flow:evt_order_person1`]);
+    assert.equal(consentSignals.length, 3);
+
+    // 8. Polling trigger endpoint (manual items + dedupe + cursor persistence + pollSource adapter)
+    const poll1 = await app.request(`/v1/triggers/poll/${pollFlow.slug}`, {
+      method: 'POST',
+      headers: authHeaders(adminA),
+      body: JSON.stringify({
+        items: [{ key: 'item-1', payload: { seq: 1 } }, { key: 'item-2', payload: { seq: 2 } }],
+        nextCursor: 'cursor-1',
+      }),
+    });
+    assert.equal(poll1.status, 202);
+    const poll1Body = await poll1.json() as { ok: boolean; cursor: string; started: Array<{ workflow_id: string }>; duplicates: unknown[] };
+    assert.equal(poll1Body.ok, true);
+    assert.equal(poll1Body.cursor, 'cursor-1');
+    assert.deepEqual(poll1Body.started.map(s => s.workflow_id), [`${orgA}:poll-sync-flow:poll:item-1`, `${orgA}:poll-sync-flow:poll:item-2`]);
+    assert.equal(poll1Body.duplicates.length, 0);
+
+    // Re-polling item-1 deduplicates cleanly
+    const pollDup = await (await app.request(`/v1/triggers/poll/${pollFlow.slug}`, {
+      method: 'POST',
+      headers: authHeaders(adminA),
+      body: JSON.stringify({ items: [{ key: 'item-1', payload: { seq: 1 } }] }),
+    })).json() as { started: unknown[]; duplicates: Array<{ key: string }> };
+    assert.equal(pollDup.started.length, 0);
+    assert.equal(pollDup.duplicates[0]?.key, 'item-1');
+
+    // Polling with empty body uses injected pollSource adapter receiving persisted cursor-1 and advances to cursor-2
+    const pollAdapterRes = await app.request(`/v1/triggers/poll/${pollFlow.slug}`, { method: 'POST', headers: authHeaders(adminA), body: '{}' });
+    assert.equal(pollAdapterRes.status, 202);
+    const pollAdapterBody = await pollAdapterRes.json() as { cursor: string; started: Array<{ workflow_id: string }> };
+    assert.deepEqual(pollCursorsSeen, ['cursor-1']);
+    assert.equal(pollAdapterBody.cursor, 'cursor-2');
+    assert.deepEqual(pollAdapterBody.started.map(s => s.workflow_id), [`${orgA}:poll-sync-flow:poll:src-item-1`]);
+
+    // 9. Per-flow errorFlowSlug auto-start + anti-recursion guard
+    // First reject invalid errorFlowSlug on publish
+    const badErrFlow = { ...pollFlow, slug: 'bad-err-ref', errorFlowSlug: 'does-not-exist' };
+    assert.equal((await app.request('/v1/flows', { method: 'POST', headers: authHeaders(adminA), body: JSON.stringify({ slug: badErrFlow.slug, title: badErrFlow.title }) })).status, 201);
+    assert.equal((await app.request(`/v1/flows/${badErrFlow.slug}/versions`, { method: 'POST', headers: authHeaders(adminA), body: JSON.stringify(badErrFlow) })).status, 201);
+    assert.equal((await app.request(`/v1/flows/${badErrFlow.slug}/publish`, { method: 'POST', headers: authHeaders(adminA), body: '{}' })).status, 422);
+
+    // Trigger failure on orgA's consent-tracked-flow run -> auto-starts ops-error-handler!
+    const failedRunRow = await withOrgTx(pool, orgA, c => c.query<{ id: string; run_id: string }>('SELECT id,run_id FROM fl_runs WHERE workflow_id=$1', [`${orgA}:consent-tracked-flow:evt_order_person1`]));
+    const runRecordId = failedRunRow.rows[0]!.id;
+    const temporalRunId = failedRunRow.rows[0]!.run_id;
+    const sendStep = (runId: string, body: Record<string, unknown>) => {
+      const path = `/internal/runs/${runId}/steps`;
+      const raw = JSON.stringify(body);
+      return app.request(path, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-archway-org-id': orgA, 'x-archway-internal-signature': signInternalRequest('POST', path, raw, internalSecret, clock) },
+        body: raw,
+      });
+    };
+    // Record upstream succeeded step first (also used for replay test below!)
+    assert.equal((await sendStep(temporalRunId, { org_id: orgA, run_id: temporalRunId, node_id: 'fetch_step', status: 'succeeded', output_json: { order_id: 'ord_42', total: 9000 } })).status, 200);
+    const startsBeforeFail = starts.length;
+    assert.equal((await sendStep(temporalRunId, {
+      org_id: orgA, run_id: temporalRunId, node_id: 'pure_step', status: 'failed',
+      error_summary: 'downstream boom', run_status: 'failed', run_error_summary: 'downstream boom',
+    })).status, 200);
+    assert.equal(starts.length, startsBeforeFail + 1);
+    const errorStart = starts.at(-1)!;
+    assert.equal(errorStart.flowSlug, 'ops-error-handler');
+    assert.equal(errorStart.workflowId, `${orgA}:ops-error-handler:error:${runRecordId}`);
+    assert.deepEqual(errorStart.event, {
+      failedRunId: temporalRunId,
+      failedWorkflowId: `${orgA}:consent-tracked-flow:evt_order_person1`,
+      failedFlowSlug: 'consent-tracked-flow',
+      failedNodeId: 'pure_step',
+      errorSummary: 'downstream boom',
+    });
+
+    // Anti-recursion: point ops-error-handler at another flow and fail the error-handler run -> MUST NOT spawn another error flow!
+    await withOrgTx(pool, orgA, c => c.query("UPDATE fl_flows SET error_flow_id=(SELECT id FROM fl_flows WHERE slug='poll-sync-flow') WHERE slug='ops-error-handler'"));
+    const errorRunDb = await withOrgTx(pool, orgA, c => c.query<{ run_id: string; is_error_handler: boolean }>('SELECT run_id,is_error_handler FROM fl_runs WHERE workflow_id=$1', [errorStart.workflowId]));
+    assert.equal(errorRunDb.rows[0]?.is_error_handler, true);
+    const startsBeforeErrorFail = starts.length;
+    assert.equal((await sendStep(errorRunDb.rows[0]!.run_id, {
+      org_id: orgA, run_id: errorRunDb.rows[0]!.run_id, node_id: 'record_alert', status: 'failed',
+      error_summary: 'error handler failed too', run_status: 'failed',
+    })).status, 200);
+    assert.equal(starts.length, startsBeforeErrorFail, 'error handler failure must NEVER recursively trigger another error flow');
+
+    // 10. Internal KV (ttlSec) & Dedupe endpoints + cross-org isolation
+    const sendSigned = (method: string, path: string, orgHeader: string, payload?: unknown) => {
+      const raw = payload === undefined ? '' : JSON.stringify(payload);
+      return app.request(path, {
+        method,
+        headers: { 'content-type': 'application/json', 'x-archway-org-id': orgHeader, 'x-archway-internal-signature': signInternalRequest(method, path, raw, internalSecret, clock) },
+        ...(raw ? { body: raw } : {}),
+      });
+    };
+    const kvA = `/internal/state/${orgA}/cache/item1`;
+    const kvB = `/internal/state/${orgB}/cache/item1`;
+    assert.equal((await sendSigned('PUT', kvA, orgA, { value: { n: 7 }, ttlSec: 10 })).status, 200);
+    assert.deepEqual((await (await sendSigned('GET', kvA, orgA)).json() as { value: { n: number } }).value, { n: 7 });
+    assert.equal((await sendSigned('GET', kvB, orgB)).status, 404);
+    clock += 11;
+    assert.equal((await sendSigned('GET', kvA, orgA)).status, 404);
+    assert.equal((await sendSigned('DELETE', kvA, orgA)).status, 200);
+
+    const ddA = `/internal/dedupe/${orgA}/orders/o1`;
+    const ddB = `/internal/dedupe/${orgB}/orders/o1`;
+    assert.equal((await (await sendSigned('POST', ddA, orgA, { ttlSec: 10, metadata: { src: 'worker' } })).json() as { duplicate: boolean }).duplicate, false);
+    assert.equal((await (await sendSigned('POST', ddA, orgA, { ttlSec: 10 })).json() as { duplicate: boolean }).duplicate, true);
+    assert.equal((await (await sendSigned('POST', ddB, orgB, { ttlSec: 10 })).json() as { duplicate: boolean }).duplicate, false);
+    clock += 11;
+    assert.equal((await (await sendSigned('POST', ddA, orgA, { ttlSec: 10 })).json() as { duplicate: boolean }).duplicate, false);
+
+    // 11. Step-level safe replay (409 refusal with blockedNodes, 201 with overridePolicy + seededSteps, 201 without override for pure flow)
+    const refused = await app.request(`/v1/runs/${runRecordId}/replay`, {
+      method: 'POST',
+      headers: authHeaders(adminA),
+      body: JSON.stringify({ fromNodeId: 'pure_step' }),
+    });
+    assert.equal(refused.status, 409);
+    const refusedBody = await refused.json() as { ok: boolean; code: string; blockedNodes: string[] };
+    assert.equal(refusedBody.code, 'REPLAY_NON_IDEMPOTENT_REFUSED');
+    assert.deepEqual(refusedBody.blockedNodes, ['approve_step', 'write_step']);
+
+    const overridden = await app.request(`/v1/runs/${runRecordId}/replay`, {
+      method: 'POST',
+      headers: authHeaders(adminA),
+      body: JSON.stringify({ fromNodeId: 'pure_step', overridePolicy: true }),
+    });
+    assert.equal(overridden.status, 201);
+    const replayStart = starts.at(-1)!;
+    assert.equal(replayStart.replay?.startFromNodeId, 'pure_step');
+    assert.equal(replayStart.replay?.overrideNonIdempotent, true);
+    assert.deepEqual(replayStart.replay?.seededSteps, { fetch_step: { output: { order_id: 'ord_42', total: 9000 } } });
+
+    // Pure flow replays cleanly WITHOUT overridePolicy
+    const pureRunDb = await withOrgTx(pool, orgA, c => c.query<{ id: string }>('SELECT id FROM fl_runs WHERE workflow_id=$1', [`${orgA}:non-withdrawal-flow:evt_order_person1`]));
+    const pureReplay = await app.request(`/v1/runs/${pureRunDb.rows[0]!.id}/replay`, {
+      method: 'POST',
+      headers: authHeaders(adminA),
+      body: JSON.stringify({ fromNodeId: 'done' }),
+    });
+    assert.equal(pureReplay.status, 201);
+
+    // 12. Pin data (secret rejection 422 + persistence) + Simulate (executedExternalWrites === 0)
+    assert.equal((await app.request(`/v1/flows/${consentFlow.slug}/pin-data/fetch_step`, {
+      method: 'PUT',
+      headers: authHeaders(adminA),
+      body: JSON.stringify({ api_key: 'sk_live_1234567890abcdef' }),
+    })).status, 422);
+    assert.equal((await app.request(`/v1/flows/${consentFlow.slug}/pin-data/fetch_step`, {
+      method: 'PUT',
+      headers: authHeaders(adminA),
+      body: JSON.stringify({ order_id: 'ord_pinned' }),
+    })).status, 200);
+    const simRes = await app.request(`/v1/flows/${consentFlow.slug}/simulate`, {
+      method: 'POST',
+      headers: authHeaders(adminA),
+      body: JSON.stringify({ triggerPayload: { event_id: 'evt_sim_1' } }),
+    });
+    assert.equal(simRes.status, 200);
+    const simBody = await simRes.json() as { ok: boolean; dryRun: boolean; executedExternalWrites: number; steps: Array<{ nodeId: string; usedPinData: boolean; skippedWrite?: boolean; output?: unknown }> };
+    assert.equal(simBody.ok, true);
+    assert.equal(simBody.dryRun, true);
+    assert.equal(simBody.executedExternalWrites, 0);
+    assert.equal(simBody.steps.find(s => s.nodeId === 'fetch_step')?.usedPinData, true);
+    assert.deepEqual(simBody.steps.find(s => s.nodeId === 'fetch_step')?.output, { order_id: 'ord_pinned' });
+    assert.equal(simBody.steps.find(s => s.nodeId === 'write_step')?.skippedWrite, true);
+  } finally {
+    await pool.end();
+    await admin.end();
+  }
+});

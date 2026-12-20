@@ -213,3 +213,124 @@ test('plan hash and retained schedule references are validated', () => {
   assert.equal(planApply({ flows: [example] }, unknown, { prune: false }).ok, false);
   assert.equal(planApply({ flows: [example] }, unknown, { prune: true }).ok, false);
 });
+
+
+test('shaping nodes and read-only tool contracts validate', () => {
+  const flow = structuredClone(example);
+  flow.trigger = { id: 'start', type: 'manual' };
+  for (const type of ['split_out', 'aggregate', 'sort', 'limit', 'dedupe', 'compare_datasets']) {
+    flow.nodes = [{ id: 'node', type }];
+    flow.edges = [{ from: 'start', port: 'out', to: 'node' }];
+    assert.equal(validateFlowDefinition(flow).ok, true, type);
+  }
+  for (const type of ['query', 'refresh_entity']) {
+    const valid = { id: 'node', type, tool: 'read', schemaHash: `sha256:${'a'.repeat(64)}` };
+    flow.nodes = [valid];
+    assert.equal(validateFlowDefinition(flow).ok, true, type);
+    for (const change of [{tool:''}, {tool:'  '}, {schemaHash:'sha256:bad'}, {sideEffects:'idempotent'}, {sideEffects:'non_idempotent'}, {args:{},params:{}}, {params:{},query:{}}]) {
+      flow.nodes = [{ ...valid, ...change }];
+      assert.equal(validateFlowDefinition(flow).ok, false, `${type}: ${JSON.stringify(change)}`);
+    }
+    for (const key of ['args', 'params', 'query']) {
+      flow.nodes = [{...valid, [key]: {}}];
+      assert.equal(validateFlowDefinition(flow).ok, true, `${type}: ${key}`);
+    }
+  }
+});
+
+
+test('branch condition accepts a safe expression and rejects unsafe references', () => {
+  const flow = structuredClone(example);
+  flow.trigger = { id: 'start', type: 'manual' };
+  flow.nodes = [{ id: 'choice', type: 'branch', condition: { $expr: 'trigger.amount >= 10' } }];
+  flow.edges = [{ from: 'start', port: 'out', to: 'choice' }];
+  assert.equal(validateFlowDefinition(flow).ok, true);
+  flow.nodes[0].condition = { $expr: 'trigger.constructor' };
+  assert.equal(validateFlowDefinition(flow).ok, false);
+});
+
+test('dry-run resolves expressions, routes approvals and never executes external writes', async () => {
+  const { simulateFlowDryRun } = await import('../dist/index.js');
+  const flow = { schema: 'archway.flows.definition.v1', slug: 'dry-run', title: 'Dry run', tenant: { connectProfileSlug: 'store-primary' }, trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'read', type: 'query', tool: 'lookup', schemaHash: `sha256:${'a'.repeat(64)}`, args: { id: { $expr: 'trigger.id' } } },
+      { id: 'choose', type: 'branch', condition: { $expr: 'steps.read.output.value >= 2 && startsWith(lower(trigger.name), "a")' } },
+      { id: 'approve', type: 'approval' },
+      { id: 'write', type: 'connect_tool', tool: 'change', schemaHash: `sha256:${'b'.repeat(64)}`, sideEffects: 'non_idempotent', idempotencyKey: 'key', args: {} },
+      { id: 'respond', type: 'respond_to_webhook', status: 201, headers: { 'x-result': 'yes' }, body: { $expr: 'concat("id:", trigger.id)' } },
+    ], edges: [ { from: 'start', port: 'out', to: 'read' }, { from: 'read', port: 'out', to: 'choose' }, { from: 'choose', port: 'true', to: 'approve' }, { from: 'approve', port: 'approved', to: 'write' }, { from: 'write', port: 'out', to: 'respond' } ] };
+  const called = [];
+  const result = await simulateFlowDryRun(flow, { triggerPayload: { id: 7, name: 'ALICE' }, onReadOnlyTool: async node => { called.push(node.id); return { value: 3 }; }, onApprovalDryRun: async () => ({ decision: 'approved' }) });
+  assert.equal(result.ok, true); assert.equal(result.executedExternalWrites, 0); assert.deepEqual(called, ['read']);
+  assert.equal(result.steps.find(step => step.nodeId === 'write').skippedWrite, true);
+  assert.deepEqual(result.webhookResponse, { status: 201, headers: { 'x-result': 'yes' }, body: 'id:7' });
+  const pinned = await simulateFlowDryRun(flow, { pinData: { read: { value: 3 }, approve: { decision: 'approved' }, write: null }, triggerPayload: { id: 7, name: 'alice' }, onReadOnlyTool: () => { throw Error('must not run'); } });
+  assert.equal(pinned.ok, true); assert.equal(pinned.steps.find(step => step.nodeId === 'write').output, null); assert.equal(pinned.steps.find(step => step.nodeId === 'write').usedPinData, true);
+  assert.equal((await simulateFlowDryRun({})).error, 'Invalid flow definition');
+
+  // Exercise switch, transform, wait/hold_until, shaping nodes, for_each, parallel/merge, and stop_and_error
+  const shapingFlow = {
+    schema: 'archway.flows.definition.v1', slug: 'shaping-sim', title: 'Shaping Simulation',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'split', type: 'split_out', field: 'trigger.rows' },
+      { id: 'deduped', type: 'dedupe', items: { $expr: 'steps.split.output.items' }, by: 'id' },
+      { id: 'sorted', type: 'sort', items: { $expr: 'steps.deduped.output.items' }, by: 'score', order: 'desc' },
+      { id: 'top', type: 'limit', items: { $expr: 'steps.sorted.output.items' }, limit: 2 },
+      { id: 'agg', type: 'aggregate', items: { $expr: 'steps.top.output.items' }, op: 'sum', field: 'score' },
+      { id: 'cmp', type: 'compare_datasets', left: { $expr: 'steps.top.output.items' }, right: { $expr: 'trigger.baseline' }, key: 'id' },
+      { id: 'route', type: 'switch', cases: [{ port: 'high', condition: { op: 'gte', path: 'steps.agg.output.value', value: 15 } }] },
+      { id: 'hold', type: 'hold_until' },
+      { id: 'loop', type: 'for_each', items: { $expr: 'steps.top.output.items' }, body: [{ id: 'fmt', type: 'transform', output: { id: { $expr: 'loop.item.id' } } }] },
+      { id: 'fork', type: 'parallel' },
+      { id: 'left', type: 'transform', output: { side: 'L' } },
+      { id: 'right', type: 'transform', output: { side: 'R' } },
+      { id: 'join', type: 'merge', mode: 'wait_all_reachable' },
+      { id: 'err_stop', type: 'stop_and_error', message: 'timed out' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'split' },
+      { from: 'split', port: 'out', to: 'deduped' },
+      { from: 'deduped', port: 'out', to: 'sorted' },
+      { from: 'sorted', port: 'out', to: 'top' },
+      { from: 'top', port: 'out', to: 'agg' },
+      { from: 'agg', port: 'out', to: 'cmp' },
+      { from: 'cmp', port: 'out', to: 'route' },
+      { from: 'route', port: 'high', to: 'hold' },
+      { from: 'hold', port: 'matched', to: 'loop' },
+      { from: 'hold', port: 'timeout', to: 'err_stop' },
+      { from: 'loop', port: 'after_loop', to: 'fork' },
+      { from: 'fork', port: 'out', to: 'left' },
+      { from: 'fork', port: 'out', to: 'right' },
+      { from: 'left', port: 'out', to: 'join' },
+      { from: 'right', port: 'out', to: 'join' },
+    ],
+  };
+  const triggerPayload = {
+    rows: [{ id: 'a', score: 10 }, { id: 'b', score: 20 }, { id: 'a', score: 99 }, { id: 'c', score: 5 }],
+    baseline: [{ id: 'b', score: 15 }, { id: 'd', score: 1 }],
+  };
+  const simOk = await simulateFlowDryRun(shapingFlow, { triggerPayload });
+  assert.equal(simOk.ok, true, simOk.error);
+  assert.equal(simOk.executedExternalWrites, 0);
+  assert.deepEqual(simOk.steps.find(s => s.nodeId === 'top').output.items.map(x => x.id), ['b', 'a']);
+  assert.equal(simOk.steps.find(s => s.nodeId === 'agg').output.value, 30);
+  assert.equal(simOk.steps.find(s => s.nodeId === 'cmp').output.onlyInLeft.length, 1);
+  assert.equal(simOk.steps.find(s => s.nodeId === 'cmp').output.onlyInRight.length, 1);
+  assert.equal(simOk.steps.find(s => s.nodeId === 'cmp').output.changed.length, 1);
+  assert.deepEqual(simOk.steps.find(s => s.nodeId === 'join').output, { branches: [{ side: 'L' }, { side: 'R' }] });
+  const simTimeout = await simulateFlowDryRun(shapingFlow, { triggerPayload, pinData: { hold: { timeout: true } } });
+  assert.equal(simTimeout.ok, false);
+  assert.equal(simTimeout.finalStatus, 'failed');
+  assert.equal(simTimeout.error, 'timed out');
+});
+
+test('estate starter flows simulate without external writes', async () => {
+  const { simulateFlowDryRun } = await import('../dist/index.js');
+  for (const name of ['commerce-unfulfilled-order-followup', 'reviews-sla-escalation', 'subscriptions-dunning-escalation']) {
+    const flow = JSON.parse(readFileSync(new URL(`../../../examples/extensions/${name}.flow.json`, import.meta.url), 'utf8'));
+    const result = await simulateFlowDryRun(flow);
+    assert.equal(result.ok, true, `${name}: ${result.error}`); assert.equal(result.executedExternalWrites, 0);
+  }
+});

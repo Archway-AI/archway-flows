@@ -300,12 +300,65 @@ test('Postgres control plane and webhook integration', async (t) => {
     const published = await post(`/v1/flows/${manualFlow.slug}/publish`, { flow_version_id: versionBody.id });
     assert.equal(published.status, 200);
     assert.equal((await published.json()).flow_version_id, versionBody.id);
+    const pin = await app.request(`/v1/flows/${manualFlow.slug}/pin-data/done`, { method: 'PUT', headers, body: JSON.stringify({ value: 42 }) });
+    assert.equal(pin.status, 200);
+    assert.equal((await app.request(`/v1/flows/${manualFlow.slug}/pin-data/done`, { method: 'PUT', headers, body: JSON.stringify({ token: 'sk_live_1234567890abcdef' }) })).status, 422);
+    const simulated = await post(`/v1/flows/${manualFlow.slug}/simulate`, {});
+    const simulation = await simulated.json();
+    assert.equal(simulation.executedExternalWrites, 0);
+    assert.deepEqual(simulation.steps[0].output, { value: 42 });
+    const overridden = await (await post(`/v1/flows/${manualFlow.slug}/simulate`, { pinData: { done: { value: 43 } } })).json();
+    assert.deepEqual(overridden.steps[0].output, { value: 43 });
+
+    let clock = now;
+    const stateApp = createApp({ pool, authResolver: () => null, ingressResolver: () => null, internalAuthSecret: 'internal-test-secret', workflowStarter: { async startWorkflow() { throw new Error('unexpected'); } }, nowSec: () => clock });
+    const signed = (method: string, path: string, value?: unknown, orgHeader = org) => {
+      const raw = value === undefined ? '' : JSON.stringify(value);
+      return stateApp.request(path, { method, headers: { 'content-type': 'application/json', 'x-archway-org-id': orgHeader, 'x-archway-internal-signature': signInternalRequest(method, path, raw, 'internal-test-secret', clock) }, ...(raw ? { body: raw } : {}) });
+    };
+    const statePath = `/internal/state/${org}/test/key`;
+    assert.equal((await signed('PUT', statePath, { value: { count: 1 }, expires_at: now + 5 })).status, 200);
+    assert.deepEqual((await (await signed('GET', statePath)).json()).value, { count: 1 });
+    assert.equal((await signed('GET', statePath, undefined, otherOrg)).status, 401);
+    assert.equal((await signed('PUT', statePath, { value: { token: 'sk_live_1234567890abcdef' } })).status, 400);
+    clock += 6;
+    assert.equal((await signed('GET', statePath)).status, 404);
+    assert.equal((await signed('DELETE', statePath)).status, 200);
+    const dedupePath = `/internal/dedupe/${org}/test/key`;
+    assert.equal((await (await signed('POST', dedupePath, { ttlSec: 5 })).json()).duplicate, false);
+    assert.equal((await (await signed('POST', dedupePath, { ttlSec: 5 })).json()).duplicate, true);
+    clock += 6;
+    assert.equal((await (await signed('POST', dedupePath, { ttlSec: 5 })).json()).duplicate, false);
+
+    const replayRun = await withOrgTx(pool, org, client => client.query<{ id: string }>('SELECT id FROM fl_runs WHERE workflow_id=$1', [`${org}:${example.slug}:high-event`]));
+    assert.equal((await post(`/v1/runs/${replayRun.rows[0]?.id}/replay`, { fromNodeId: 'approve_hold' })).status, 409);
+    const replayed = await post(`/v1/runs/${replayRun.rows[0]?.id}/replay`, { fromNodeId: 'approve_hold', overridePolicy: true });
+    assert.equal(replayed.status, 201, await replayed.clone().text());
+    assert.equal(calls.at(-1)?.replay?.overrideNonIdempotent, true);
+    const webhookApp = createApp({ pool, authResolver: createStaticTokenAuthResolver({ [token]: { orgId: org, actorId: 'actor', orgRole: 'admin', scopes: ['flows:write'] }, reader: { orgId: org, actorId: 'reader', orgRole: 'viewer', scopes: ['flows:read'] } }), ingressResolver: () => null, internalAuthSecret: 'internal-test-secret', webhookSecretResolver: ref => ref === 'env:webhook-key' ? secret : null, workflowStarter: { async startWorkflow(request) { return { workflowId: request.workflowId, runId: 'async-run' }; }, async startSyncWebhook() { return { status: 201, headers: { 'content-type': 'application/json' }, body: { accepted: true } }; } }, nowSec: () => now });
+    const webhookFlow = { ...manualFlow, slug: 'inbound-webhook', title: 'Inbound', trigger: { id: 'start', type: 'webhook' }, nodes: [{ id: 'reply', type: 'respond_to_webhook', body: { accepted: true } }], edges: [{ from: 'start', port: 'out', to: 'reply' }] };
+    const webhookPost = (path: string, data: unknown, auth = token) => webhookApp.request(path, { method: 'POST', headers: { authorization: `Bearer ${auth}`, 'content-type': 'application/json' }, body: JSON.stringify(data) });
+    assert.equal((await webhookPost('/v1/flows', { slug: webhookFlow.slug, title: webhookFlow.title })).status, 201);
+    assert.equal((await webhookPost(`/v1/flows/${webhookFlow.slug}/versions`, webhookFlow)).status, 201);
+    assert.equal((await webhookPost(`/v1/flows/${webhookFlow.slug}/publish`, {})).status, 200);
+    assert.equal((await webhookPost(`/v1/flows/${webhookFlow.slug}/webhook-token`, {}, 'reader')).status, 403);
+    const minted = await webhookPost(`/v1/flows/${webhookFlow.slug}/webhook-token`, { webhook_secret_ref: 'env:webhook-key' });
+    assert.equal(minted.status, 201);
+    const mintedBody = await minted.json();
+    const stored = await withOrgTx(pool, org, client => client.query<{ subscription_token_hash: string }>('SELECT subscription_token_hash FROM fl_trigger_subscriptions WHERE id=$1', [mintedBody.subscription_id]));
+    assert.notEqual(stored.rows[0]?.subscription_token_hash, mintedBody.token);
+    const payload = JSON.stringify({ hello: 'world' });
+    const webhookPath = `/v1/ingress/webhooks/${mintedBody.token}`;
+    assert.equal((await webhookApp.request(webhookPath, { method: 'POST', body: payload })).status, 401);
+    const response = await webhookApp.request(webhookPath, { method: 'POST', headers: { 'x-archway-signature': signWebhookBody(payload, secret, now) }, body: payload });
+    assert.equal(response.status, 201, await response.clone().text());
+    assert.deepEqual(await response.json(), { accepted: true });
     // L1: Prune removes unmanaged flows cleanly in fl_flows -> fl_trigger_subscriptions lock order
     const prunePlan = await (await post('/v1/config/plan', { config: updatedConfig, prune: true })).json();
     const pruned = await post('/v1/config/apply', { config: updatedConfig, dry_run: false, prune: true, expected_revision: prunePlan.before_revision, plan_hash: prunePlan.plan_hash });
     assert.equal(pruned.status, 200);
     const prunedBody = await pruned.json();
-    assert.equal(prunedBody.summary.delete, 2);
+    assert.equal(prunedBody.summary.delete, 3);
   } finally { await pool.end(); await admin.end(); }
 });
 
@@ -330,4 +383,20 @@ test('body limits apply before authentication to declared and streamed bytes', a
     assert.equal((await app.fetch(spoofed)).status, 413);
     assert.equal((await app.request(path, { method: 'POST', headers: { 'content-length': 'bad' }, body: 'x' })).status, 413);
   }
+});
+
+
+test('extension catalog requires authentication and auth failures expose only public errors', async () => {
+  const pool = {} as Pool;
+  const app = createApp({ pool, authResolver: token => token === 'ok' ? { orgId: 'org', actorId: 'user' } : { ok: false, status: 503, error: 'temporarily_unavailable', reason: 'private_detail' } as any, ingressResolver: () => null, internalAuthSecret: 'test', workflowStarter: { async startWorkflow() { throw new Error('unexpected'); } } });
+  assert.equal((await app.request('/v1/extensions')).status, 401);
+  const failure = await app.request('/v1/extensions', { headers: { authorization: 'Bearer fail' } });
+  assert.equal(failure.status, 503);
+  assert.deepEqual(await failure.json(), { ok: false, error: 'temporarily_unavailable' });
+  const response = await app.request('/v1/extensions', { headers: { authorization: 'Bearer ok' } });
+  assert.equal(response.status, 200);
+  const result = await response.json() as { ok: boolean; extensions: unknown[]; palette: { triggers: unknown[] } };
+  assert.equal(result.ok, true);
+  assert.equal(result.extensions.length, 3);
+  assert.equal(result.palette.triggers.length, 9);
 });

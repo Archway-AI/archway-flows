@@ -7,7 +7,8 @@ test('HTTP starter signs the exact snapshot and preserves duplicate starts', asy
   const input = {
     workflowId: 'org:review:evt_order_001', orgId: 'org', flowId: 'flow', flowSlug: 'review',
     flowVersionId: 'version', runRecordId: 'record', triggerEventId: 'evt_order_001',
-    definition: { title: 'Review ✓' }, event: { event_id: 'evt_order_001' },
+    definition: { title: 'Review ✓' }, event: { event_id: 'evt_order_001' }, personKey: 'person', cancelOnWithdrawal: true,
+    replay: { startFromNodeId: 'node', seededSteps: { previous: { output: 1 } }, overrideNonIdempotent: false },
   };
   for (const alreadyExists of [false, true]) {
     const expected = { workflowId: input.workflowId, runId: 'run', alreadyExists };
@@ -17,6 +18,7 @@ test('HTTP starter signs the exact snapshot and preserves duplicate starts', asy
         const request = new Request(url, init);
         assert.equal(request.url, 'http://bridge/workflows/start');
         assert.equal(request.method, 'POST');
+        assert.equal(request.headers.get('x-archway-org-id'), 'org');
         const raw = await request.text();
         assert.deepEqual(JSON.parse(raw), input);
         const signature = request.headers.get('x-archway-internal-signature');
@@ -26,4 +28,27 @@ test('HTTP starter signs the exact snapshot and preserves duplicate starts', asy
     });
     assert.deepEqual(await starter.startWorkflow(input), expected);
   }
+});
+
+test('HTTP bridge signs schedule, consent and synchronous webhook requests', async () => {
+  const calls: Array<{ method: string; path: string; body: string }> = [];
+  const starter = new HttpWorkflowStarter({ url: 'http://bridge/', authSecret: 'secret', async fetch(url, init) {
+    const request = new Request(url, init);
+    const path = new URL(request.url).pathname;
+    const body = await request.text();
+    assert.equal(request.headers.get('x-archway-org-id'), 'org');
+    assert.ok(verifyInternalSignature(request.method, path, body, request.headers.get('x-archway-internal-signature'), 'secret'));
+    calls.push({ method: request.method, path, body });
+    if (path === '/workflows/start-sync') return Response.json({ status: 201, headers: { 'x-test': 'yes' }, body: { done: true } });
+    return new Response(null, { status: request.method === 'DELETE' ? 404 : 204 });
+  } });
+  await starter.syncSchedule({ orgId: 'org', scheduleId: 'schedule' });
+  await starter.deleteSchedule('org', 'schedule/one');
+  await starter.signalConsentWithdrawal({ orgId: 'org', workflowId: 'workflow/one', personKey: 'person', eventId: 'event' });
+  assert.deepEqual(await starter.startSyncWebhook({ orgId: 'org', workflowId: 'workflow', flowId: 'flow', flowSlug: 'slug', flowVersionId: 'version', triggerEventId: 'event', event: {}, timeoutMs: 500 }), { status: 201, headers: { 'x-test': 'yes' }, body: { done: true } });
+  assert.deepEqual(calls.map(({ method, path }) => [method, path]), [
+    ['POST', '/schedules/sync'], ['DELETE', '/schedules/schedule%2Fone'],
+    ['POST', '/workflows/workflow%2Fone/signal/consent-withdrawal'], ['POST', '/workflows/start-sync'],
+  ]);
+  assert.equal(calls[1]?.body, '');
 });

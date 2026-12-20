@@ -3,7 +3,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildFlowsConfigEnvelope, validateFlowDefinition, validateFlowsConfig } from '@archwayai/flows-config';
+import { buildFlowsConfigEnvelope, simulateFlowDryRun, validateFlowDefinition, validateFlowsConfig } from '@archwayai/flows-config';
 
 export interface CliIo {
   stdout: (text: string) => void;
@@ -20,19 +20,24 @@ type Options = {
   flow?: string;
   limit?: string;
   expectedRevision?: string;
+  trigger?: string;
+  from?: string;
   stdout: boolean;
   prune: boolean;
   live: boolean;
+  dryRun: boolean;
+  overridePolicy: boolean;
 };
 
-const valueOptions = new Map<string, 'api' | 'token' | 'out' | 'flow' | 'limit' | 'expectedRevision'>([
+const valueOptions = new Map<string, 'api' | 'token' | 'out' | 'flow' | 'limit' | 'expectedRevision' | 'trigger' | 'from'>([
   ['--api', 'api'], ['--token', 'token'], ['--out', 'out'], ['--flow', 'flow'],
   ['--limit', 'limit'], ['--expected-revision', 'expectedRevision'],
+  ['--trigger', 'trigger'], ['--from', 'from'],
 ] as const);
-const flagOptions = new Map<string, 'stdout' | 'prune' | 'live'>([['--stdout', 'stdout'], ['--prune', 'prune'], ['--live', 'live']] as const);
+const flagOptions = new Map<string, 'stdout' | 'prune' | 'live' | 'dryRun' | 'overridePolicy'>([['--stdout', 'stdout'], ['--prune', 'prune'], ['--live', 'live'], ['--dry-run', 'dryRun'], ['--override-policy', 'overridePolicy']] as const);
 
 function parseOptions(args: readonly string[]): Options {
-  const options: Options = { stdout: false, prune: false, live: false };
+  const options: Options = { stdout: false, prune: false, live: false, dryRun: false, overridePolicy: false };
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === undefined) continue;
@@ -111,7 +116,13 @@ export async function runCli(argv: readonly string[], io: CliIo = {
       io.stdout(json(result));
       return result.ok ? 0 : 1;
     }
-    if (!command || !['plan', 'apply', 'export', 'runs'].includes(command)) throw new Error('Usage: archway-flows <init|validate|plan|apply|export|runs>');
+    if (command === 'test') {
+      const definition = await readJson(options.path);
+      const result = await simulateFlowDryRun(definition, options.trigger ? { triggerPayload: await readJson(options.trigger) } : {});
+      io.stdout(json(result));
+      return result.ok ? 0 : 1;
+    }
+    if (!command || !['plan', 'apply', 'export', 'runs', 'replay'].includes(command)) throw new Error('Usage: archway-flows <init|validate|test|plan|apply|export|runs|replay>');
     const env = io.env ?? process.env;
     const api = options.api ?? env.ARCHWAY_FLOWS_API_URL;
     if (!api) throw new Error('API URL required (--api or ARCHWAY_FLOWS_API_URL)');
@@ -122,7 +133,12 @@ export async function runCli(argv: readonly string[], io: CliIo = {
     if (token) headers.authorization = `Bearer ${token}`;
     let url: URL;
     let request: RequestInit = { headers };
-    if (command === 'plan' || command === 'apply') {
+    if (command === 'replay') {
+      if (!options.path || !options.from) throw new Error('Replay requires a run ID and --from node ID');
+      url = new URL(`v1/runs/${encodeURIComponent(options.path)}/replay`, base);
+      headers['content-type'] = 'application/json';
+      request = { method: 'POST', headers, body: JSON.stringify({ fromNodeId: options.from, ...(options.overridePolicy ? { overridePolicy: true } : {}) }) };
+    } else if (command === 'plan' || command === 'apply') {
       const config = packFromInput(await readJson(options.path));
       url = new URL(`v1/config/${command}`, base);
       headers['content-type'] = 'application/json';
@@ -148,6 +164,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {
     }
     const response = await (io.fetch ?? fetch)(url, request);
     const body: unknown = await response.json();
+    if (command === 'replay' && response.status === 409 && isRecord(body) && body.code === 'REPLAY_NON_IDEMPOTENT_REFUSED' && !options.overridePolicy) io.stderr('Replay refused because it can perform a governed or non-idempotent action. Use --override-policy to authorize it.\n');
     if (command === 'export' && options.out && response.ok) await writeFile(options.out, json(body), { flag: 'wx' });
     else io.stdout(json(body));
     return response.ok ? 0 : 1;

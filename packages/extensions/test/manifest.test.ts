@@ -129,3 +129,10 @@ test('registry replacement is atomic and reports digests and named collisions', 
   assert.throws(()=>registry.replace(conflicting)); assert.equal(registry.getManifest('commerce')!.title,'Updated commerce');
   const collision=registry.register(old); assert.equal(collision.ok,false); if(!collision.ok) assert.ok(collision.findings.some(x=>x.message.includes('commerce')));
 });
+
+
+test('UUID schema accepts versions 1 through 8', () => {
+  const schema = { type: 'string', format: 'uuid' };
+  for (const version of [1, 2, 3, 4, 5, 6, 7, 8]) assert.equal(matchesJsonSchema(`01890abc-1234-${version}abc-8abc-123456789abc`, schema), true);
+  for (const version of [0, 9]) assert.equal(matchesJsonSchema(`01890abc-1234-${version}abc-8abc-123456789abc`, schema), false);
+});
