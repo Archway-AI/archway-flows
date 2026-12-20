@@ -130,6 +130,12 @@ export async function runCli(argv: readonly string[], io: CliIo = {
         config, dry_run: command === 'plan' || !options.live, prune: options.prune,
         ...(options.expectedRevision === undefined ? {} : { expected_revision: options.expectedRevision }),
       }) };
+      if (command === 'apply' && options.live) {
+        const planResponse = await (io.fetch ?? fetch)(new URL('v1/config/plan', base), { method: 'POST', headers, body: JSON.stringify({ config, dry_run: true, prune: options.prune, ...(options.expectedRevision === undefined ? {} : { expected_revision: options.expectedRevision }) }) });
+        const planBody: unknown = await planResponse.json();
+        if (!planResponse.ok || !isRecord(planBody) || planBody.ok !== true || typeof planBody.before_revision !== 'string' || typeof planBody.plan_hash !== 'string') { io.stdout(json(planBody)); return 1; }
+        request = { method: 'POST', headers, body: JSON.stringify({ config, dry_run: false, prune: options.prune, expected_revision: planBody.before_revision, plan_hash: planBody.plan_hash }) };
+      }
     } else if (command === 'export') {
       url = new URL('v1/config/export', base);
     } else {

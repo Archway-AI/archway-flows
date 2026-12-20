@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import type { Pool } from 'pg';
-import { applyControlPlaneSchema, createPool, lookupSubscriptionByTokenHash, withOrgTx } from '../dist/index.js';
+import { applyControlPlaneSchema, assertNonPrivilegedRuntimeRole, createPool, lookupSubscriptionByTokenHash, withOrgTx } from '../dist/index.js';
 
 const url = process.env.FLOWS_TEST_DATABASE_URL ?? process.env.DATABASE_URL ?? 'postgres://flows_admin:flows_dev_password@127.0.0.1:15439/archway_flows_dev';
 const password = process.env.FLOWS_TEST_APP_PASSWORD ?? 'flows_test_app_password_2026';
@@ -35,6 +35,8 @@ test('Postgres 18 enforces tenant isolation and immutable records', async (t) =>
     try {
       const role = await pool.query("SELECT current_user AS username, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user");
       assert.deepEqual(role.rows[0], { username: 'flows_app', rolsuper: false, rolbypassrls: false });
+      await assertNonPrivilegedRuntimeRole(pool);
+      await assert.rejects(assertNonPrivilegedRuntimeRole(admin), /Runtime role must not be privileged/);
       const suffix = randomUUID().replaceAll('-', '');
       const orgA = `a_${suffix}`;
       const orgB = `b_${suffix}`;
@@ -82,9 +84,9 @@ test('Postgres 18 enforces tenant isolation and immutable records', async (t) =>
         ['fl_pinned_data', "(org_id,flow_id,node_id,payload_json,updated_by) VALUES ($1,$2,'missing','{}','test')", [orgB,b.flow]],
         ['fl_config_revisions', "(id,org_id,revision,plan_hash,content_sha256,snapshot_json,applied_by) VALUES ('missing_rev',$1,'rev','plan','sha','{}','test')", [orgB]],
       ];
-      for (const setting of [null, '']) {
+      for (const setting of [null, '', '   ']) {
         const client = unscoped;
-        if (setting !== null) await client.query("SELECT set_config('app.org_id', '', false)");
+        if (setting !== null) await client.query("SELECT set_config('app.org_id', $1, false)", [setting]);
         assert.equal((await client.query("SELECT current_setting('app.org_id', true) AS org")).rows[0].org, setting);
         for (const [table, clause, params] of inserts) {
           const result = await client.query(`SELECT * FROM ${table}`);
@@ -92,6 +94,32 @@ test('Postgres 18 enforces tenant isolation and immutable records', async (t) =>
           await assert.rejects(client.query(`INSERT INTO ${table} ${clause}`, params), /row-level security/);
         }
       }
+      // M4: composite FKs on active_version_id, error_flow_id, flow_version_id, webhook_secret_ref and org_id CHECK
+      await withOrgTx(pool, orgA, async (c) => {
+        const a = ids(orgA);
+        const secondFlow = `f2_${orgA}`;
+        const secondVersion = `v2_${orgA}`;
+        await c.query('INSERT INTO fl_flows (id,org_id,slug,title) VALUES ($1,$2,$3,$4)', [secondFlow, orgA, `flow2-${suffix}`, 'test 2']);
+        await c.query("INSERT INTO fl_flow_versions (id,org_id,flow_id,version_num,definition_json,content_sha256,published_by) VALUES ($1,$2,$3,1,'{}','hash2','test')", [secondVersion, orgA, secondFlow]);
+        await c.query('UPDATE fl_flows SET error_flow_id=$1 WHERE id=$2', [secondFlow, a.flow]);
+        await c.query('SAVEPOINT bad_err_flow');
+        await assert.rejects(c.query('UPDATE fl_flows SET error_flow_id=$1 WHERE id=$2', ['nonexistent-flow', a.flow]), /fl_flows_error_flow_fk|foreign key/);
+        await c.query('ROLLBACK TO SAVEPOINT bad_err_flow');
+        await c.query('SAVEPOINT bad_sub_ver');
+        await assert.rejects(c.query('INSERT INTO fl_trigger_subscriptions (id,org_id,flow_id,flow_version_id,trigger_kind) VALUES ($1,$2,$3,$4,$5)', [`badsub_${orgA}`, orgA, a.flow, secondVersion, 'manual']), /fl_subscriptions_flow_version_fk|foreign key/);
+        await c.query('ROLLBACK TO SAVEPOINT bad_sub_ver');
+        await c.query('SAVEPOINT bad_secret_ref');
+        await assert.rejects(c.query('INSERT INTO fl_trigger_subscriptions (id,org_id,flow_id,flow_version_id,trigger_kind,webhook_secret_ref) VALUES ($1,$2,$3,$4,$5,$6)', [`badref_${orgA}`, orgA, a.flow, a.version, 'webhook', 'env:1invalid']), /webhook_secret_ref|check constraint/);
+        await c.query('ROLLBACK TO SAVEPOINT bad_secret_ref');
+      });
+      await assert.rejects(withOrgTx(pool, orgA, async (c) => {
+        const a = ids(orgA);
+        await c.query('UPDATE fl_flows SET active_version_id=$1 WHERE id=$2', [`v2_${orgA}`, a.flow]);
+      }), /fl_flows_active_version_fk|foreign key/);
+      await assert.rejects(
+        admin.query("INSERT INTO fl_flows (id,org_id,slug,title) VALUES ($1,'bad org','bad-org','test')", [`badorg_${suffix}`]),
+        /fl_flows_org_id_valid|check constraint/,
+      );
       await withOrgTx(pool, orgA, async (c) => {
         for (const table of tables) {
           assert.equal((await c.query(`SELECT * FROM ${table} WHERE org_id=$1`, [orgB])).rowCount, 0, table);
@@ -139,4 +167,36 @@ test('invalid org IDs fail before acquiring a connection', async () => {
     await assert.rejects(withOrgTx(pool, org, async () => undefined), /invalid orgId/);
   }
   assert.equal(connected, false);
+});
+
+test('withOrgTx destroys broken connections on rollback failure and preserves original error', async () => {
+  const original = new Error('query failed');
+  const rollbackFailure = new Error('connection terminated');
+  let releasedWith: unknown = 'not-called';
+  const client = {
+    async query(sql: string) {
+      if (sql === 'ROLLBACK') throw rollbackFailure;
+      return { rows: [] };
+    },
+    release(err?: Error | boolean) { releasedWith = err; },
+  };
+  const pool = { connect: async () => client } as unknown as Pool;
+  await assert.rejects(withOrgTx(pool, 'org_1', async () => { throw original; }), (err) => err === original);
+  assert.equal(releasedWith, rollbackFailure);
+
+  let healthyReleasedWith: unknown = 'not-called';
+  const healthyClient = {
+    async query() { return { rows: [] }; },
+    release(err?: Error | boolean) { healthyReleasedWith = err; },
+  };
+  const healthyPool = { connect: async () => healthyClient } as unknown as Pool;
+  await assert.rejects(withOrgTx(healthyPool, 'org_1', async () => { throw original; }), (err) => err === original);
+  assert.equal(healthyReleasedWith, undefined);
+});
+
+test('assertNonPrivilegedRuntimeRole rejects unsafe roles and missing tables', async () => {
+  const unsafePool = { query: async () => ({ rows: [{ safe: false }] }) } as unknown as Pool;
+  await assert.rejects(assertNonPrivilegedRuntimeRole(unsafePool), /Runtime role must not be privileged/);
+  const safePool = { query: async () => ({ rows: [{ safe: true }] }) } as unknown as Pool;
+  await assertNonPrivilegedRuntimeRole(safePool);
 });

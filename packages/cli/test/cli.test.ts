@@ -53,10 +53,10 @@ test('HTTP commands send options, tokens, packs and report API failures', async 
     const raw = Buffer.concat(chunks).toString();
     seen.push({ method: req.method, path: req.url, auth: req.headers.authorization, body: raw ? JSON.parse(raw) : null });
     res.setHeader('content-type', 'application/json');
-    if (req.url === '/v1/config/apply' && seen.length === 3) {
+    if (req.url === '/v1/config/apply' && seen.length === 4) {
       res.statusCode = 409;
       res.end(JSON.stringify({ ok: false, code: 'REVISION_CONFLICT' }));
-    } else res.end(JSON.stringify({ ok: true, resources: { flows: [] } }));
+    } else res.end(JSON.stringify({ ok: true, before_revision: 'cfg_current', plan_hash: 'a'.repeat(64), resources: { flows: [] } }));
   });
   await new Promise<void>((resolvePromise, reject) => {
     server.once('error', reject);
@@ -78,7 +78,10 @@ test('HTTP commands send options, tokens, packs and report API failures', async 
     assert.equal(first.prune, true);
     assert.equal(first.expected_revision, 'cfg_old');
     assert.equal(await runCli(['apply', example, '--api', api, '--live'], capture().io), 0);
-    assert.equal((seen[1]?.body as { dry_run: boolean }).dry_run, false);
+    assert.equal(seen[1]?.path, '/v1/config/plan');
+    assert.equal((seen[1]?.body as { dry_run: boolean }).dry_run, true);
+    assert.equal(seen[2]?.path, '/v1/config/apply');
+    assert.deepEqual({ ...(seen[2]?.body as object), config: undefined }, { config: undefined, dry_run: false, prune: false, expected_revision: 'cfg_current', plan_hash: 'a'.repeat(64) });
     const conflict = capture();
     assert.equal(await runCli(['apply', example, '--api', api], conflict.io), 1);
     assert.equal(JSON.parse(conflict.out()).code, 'REVISION_CONFLICT');
@@ -86,7 +89,7 @@ test('HTTP commands send options, tokens, packs and report API failures', async 
     assert.equal(await runCli(['export', '--api', api, '--out', output], capture().io), 0);
     assert.equal(JSON.parse(await readFile(output, 'utf8')).ok, true);
     assert.equal(await runCli(['runs', '--api', api, '--flow', 'starter-flow', '--limit', '5'], capture().io), 0);
-    assert.equal(seen[4]?.path, '/v1/runs?flow=starter-flow&limit=5');
+    assert.equal(seen[5]?.path, '/v1/runs?flow=starter-flow&limit=5');
   } finally {
     await new Promise<void>((resolvePromise, reject) => server.close(error => error ? reject(error) : resolvePromise()));
   }
@@ -96,8 +99,8 @@ test('HTTP command construction works with an injected transport', async () => {
   const requests: Array<{ url: string; init?: RequestInit }> = [];
   const transport: typeof fetch = async (input, init) => {
     requests.push({ url: String(input), init });
-    return new Response(JSON.stringify(requests.length === 2 ? { ok: false, code: 'REVISION_CONFLICT' } : { ok: true }), {
-      status: requests.length === 2 ? 409 : 200,
+    return new Response(JSON.stringify(requests.length === 3 ? { ok: false, code: 'REVISION_CONFLICT' } : { ok: true, before_revision: 'cfg_current', plan_hash: 'a'.repeat(64) }), {
+      status: requests.length === 3 ? 409 : 200,
       headers: { 'content-type': 'application/json' },
     });
   };
@@ -114,5 +117,14 @@ test('HTTP command construction works with an injected transport', async () => {
   apply.io.fetch = transport;
   assert.equal(await runCli(['apply', example, '--api', 'https://example.test', '--live'], apply.io), 1);
   assert.equal(JSON.parse(apply.out()).code, 'REVISION_CONFLICT');
-  assert.equal(JSON.parse(String(requests[1]?.init?.body)).dry_run, false);
+  assert.equal(JSON.parse(String(requests[2]?.init?.body)).dry_run, false);
+});
+
+
+test('live apply stops when the plan fails', async () => {
+  let calls = 0; const captured = capture();
+  captured.io.fetch = async () => { calls++; return new Response(JSON.stringify({ ok: false, code: 'VALIDATION_ERROR' }), { status: 422 }); };
+  assert.equal(await runCli(['apply', example, '--api', 'https://example.test', '--live'], captured.io), 1);
+  assert.equal(calls, 1);
+  assert.equal(JSON.parse(captured.out()).code, 'VALIDATION_ERROR');
 });

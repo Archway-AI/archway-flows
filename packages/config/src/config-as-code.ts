@@ -22,7 +22,7 @@ export function computeFlowsConfigContentSha256(resources: FlowsConfigResources)
 }
 export function revisionFromSha256(sha: string): string { if (!/^[0-9a-f]{64}$/.test(sha)) throw new Error('Invalid content digest'); return `cfg_${sha.slice(0, 16)}`; }
 export function computePlanHash(plan: unknown): string { return sha256Hex(canonicalizeJson(plan)); }
-export function validateFlowsConfig(rawInput: unknown, opts: { validator?: FlowValidatorPort } = {}): FlowValidationResult {
+export function validateFlowsConfig(rawInput: unknown, opts: { validator?: FlowValidatorPort; existingFlowSlugs?: ReadonlySet<string> } = {}): FlowValidationResult {
   const findings: FlowValidationFinding[] = [];
   const add = (rule: string, path: string, message: string, severity: 'error' | 'warning' = 'error'): void => { findings.push({ rule, severity, path, message }); };
   try { canonicalizeJson(rawInput); } catch (e) { add('CONFIG_CANONICAL_JSON', '$', e instanceof Error ? e.message : 'Invalid JSON'); return { ok: false, findings }; }
@@ -51,7 +51,7 @@ export function validateFlowsConfig(rawInput: unknown, opts: { validator?: FlowV
   for (const [i, schedule] of (resources.schedules ?? []).entries()) {
     if (scheduleSlugs.has(schedule.slug)) add('CONFIG_DUPLICATE_SLUG', `$.resources.schedules.${i}.slug`, 'Duplicate schedule slug');
     scheduleSlugs.add(schedule.slug);
-    if (!flowSlugs.has(schedule.flowSlug)) add('CONFIG_SCHEDULE_FLOW', `$.resources.schedules.${i}.flowSlug`, 'Schedule references an unknown flow');
+    if (!flowSlugs.has(schedule.flowSlug) && !opts.existingFlowSlugs?.has(schedule.flowSlug)) add('CONFIG_SCHEDULE_FLOW', `$.resources.schedules.${i}.flowSlug`, 'Schedule references an unknown flow');
   }
   return { ok: !findings.some(f => f.severity === 'error'), findings };
 }
@@ -90,19 +90,23 @@ export function diffConfigs(current: FlowsConfigResources, desired: FlowsConfigR
   if (schedules.length || desired.schedules !== undefined || current.schedules !== undefined) effective_resources.schedules = z.array(scheduleSchema).parse(schedules);
   return { operations, unmanaged, effective_resources };
 }
-export function planApply(currentResources: FlowsConfigResources, desiredInput: unknown, opts: { dryRun?: boolean; prune?: boolean; expectedRevision?: string; nowMs?: number; validator?: FlowValidatorPort } = {}) {
+export function planApply(currentResources: FlowsConfigResources, desiredInput: unknown, opts: { dryRun?: boolean; prune?: boolean; expectedRevision?: string; expectedPlanHash?: string; nowMs?: number; validator?: FlowValidatorPort } = {}) {
   const before_content_sha256 = computeFlowsConfigContentSha256(currentResources);
   const before_revision = revisionFromSha256(before_content_sha256);
   if (opts.expectedRevision !== undefined && opts.expectedRevision !== before_revision) return { ok: false as const, conflict: true as const, code: 'REVISION_CONFLICT' as const, expected_revision: opts.expectedRevision, actual_revision: before_revision };
-  const validation = validateFlowsConfig(desiredInput, { validator: opts.validator });
+  const validation = validateFlowsConfig(desiredInput, { validator: opts.validator, existingFlowSlugs: opts.prune ? undefined : new Set(currentResources.flows.map(getSlug)) });
   if (!validation.ok) return { ok: false as const, conflict: false as const, code: 'VALIDATION_ERROR' as const, findings: validation.findings };
   const desired = envelopeSchema.parse(desiredInput).resources;
   const prune = opts.prune ?? false; const dry_run = opts.dryRun ?? true;
   const { operations, unmanaged, effective_resources } = diffConfigs(currentResources, desired, { prune });
+  const effectiveFlowSlugs = new Set(effective_resources.flows.map(getSlug));
+  const invalidSchedule = (effective_resources.schedules ?? []).find(schedule => !effectiveFlowSlugs.has(schedule.flowSlug));
+  if (invalidSchedule) return { ok: false as const, conflict: false as const, code: 'VALIDATION_ERROR' as const, findings: [{ rule: 'CONFIG_SCHEDULE_FLOW', severity: 'error' as const, path: '$.resources.schedules', message: 'Schedule references an unknown flow' }] };
   const after_content_sha256 = computeFlowsConfigContentSha256(effective_resources);
   const after_revision = revisionFromSha256(after_content_sha256);
   const summary = { create: operations.filter(o => o.action === 'create').length, update: operations.filter(o => o.action === 'update').length, delete: operations.filter(o => o.action === 'delete').length };
   const risk = summary.delete ? 'high' : summary.update ? 'medium' : 'low';
   const plan_hash = computePlanHash({ before_content_sha256, after_content_sha256, operations, prune });
+  if (opts.expectedPlanHash !== undefined && plan_hash !== opts.expectedPlanHash) return { ok: false as const, conflict: true as const, code: 'PLAN_HASH_MISMATCH' as const, expected_plan_hash: opts.expectedPlanHash, actual_plan_hash: plan_hash };
   return { ok: true as const, plan_hash, before_revision, after_revision, before_content_sha256, after_content_sha256, operations, unmanaged, summary, risk, dry_run, prune, has_changes: before_content_sha256 !== after_content_sha256, effective_resources };
 }

@@ -11,6 +11,7 @@ export async function withOrgTx<T>(pool: Pool, orgId: string, fn: (client: PoolC
     throw new Error('invalid orgId');
   }
   const client = await pool.connect();
+  let rollbackError: Error | undefined;
   try {
     await client.query('BEGIN');
     await client.query("SELECT set_config('app.org_id', $1, true)", [orgId]);
@@ -18,10 +19,10 @@ export async function withOrgTx<T>(pool: Pool, orgId: string, fn: (client: PoolC
     await client.query('COMMIT');
     return result;
   } catch (error) {
-    try { await client.query('ROLLBACK'); } catch { /* Preserve the original failure. */ }
+    try { await client.query('ROLLBACK'); } catch (failure) { rollbackError = failure instanceof Error ? failure : new Error(String(failure)); }
     throw error;
   } finally {
-    client.release();
+    client.release(rollbackError);
   }
 }
 
@@ -31,6 +32,7 @@ export async function applyControlPlaneSchema(adminPool: Pool, options: { appRol
     readFile(new URL('../../../sql/setup-app-role.sql', import.meta.url), 'utf8'),
   ]);
   const client = await adminPool.connect();
+  let rollbackError: Error | undefined;
   try {
     await client.query('BEGIN');
     await client.query(schema);
@@ -38,11 +40,20 @@ export async function applyControlPlaneSchema(adminPool: Pool, options: { appRol
     await client.query(setup);
     await client.query('COMMIT');
   } catch (error) {
-    try { await client.query('ROLLBACK'); } catch { /* Preserve the original failure. */ }
+    try { await client.query('ROLLBACK'); } catch (failure) { rollbackError = failure instanceof Error ? failure : new Error(String(failure)); }
     throw error;
   } finally {
-    client.release();
+    client.release(rollbackError);
   }
+}
+
+
+export async function assertNonPrivilegedRuntimeRole(pool: Pool): Promise<void> {
+  const result = await pool.query<{ safe: boolean }>(`SELECT NOT r.rolsuper AND NOT r.rolbypassrls AND c.oid IS NOT NULL
+    AND NOT (c.relowner = r.oid OR pg_has_role(r.oid, c.relowner, 'MEMBER')) AS safe
+    FROM pg_catalog.pg_roles r LEFT JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass('public.fl_flows')
+    WHERE r.rolname = current_user`);
+  if (result.rows[0]?.safe !== true) throw new Error('Runtime role must not be privileged or own or inherit ownership of public.fl_flows');
 }
 
 export interface SubscriptionLookup {
