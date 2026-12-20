@@ -10,6 +10,22 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 #[test]
+fn json_decoding_preserves_binary64_with_any_crate_features() {
+    for x in [
+        9.054794520547945,
+        -1.2345678901234567e-6,
+        f64::MIN_POSITIVE,
+        f64::from_bits(1),
+    ] {
+        let encoded = serde_json::to_string(&x).unwrap();
+        assert_eq!(
+            serde_json::from_str::<f64>(&encoded).unwrap().to_bits(),
+            x.to_bits()
+        );
+    }
+}
+
+#[test]
 fn every_action_ledger_digest() {
     let vectors: Value = serde_json::from_str(include_str!(
         "../../../tests/conformance/action-ledger-vectors.json"

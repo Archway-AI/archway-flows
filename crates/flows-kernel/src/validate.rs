@@ -3,10 +3,16 @@
 mod graph;
 mod secrets;
 
-use crate::{expr, filter, ir::*};
+use crate::{canonical, expr, filter, ir::*};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct ValidateOptions {
+    pub strict_tools: bool,
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -51,7 +57,8 @@ impl ValidationReport {
             severity: Severity::Warning,
             path: path.into(),
             node_id: Some(id.into()),
-            message: "A path from a wait reads trigger data without an intervening lookup.".into(),
+            message: "A path from a wait or approval reads mutable trigger data without a refresh."
+                .into(),
         });
     }
 }
@@ -69,6 +76,14 @@ pub fn validate_flow_value(raw: &Value) -> ValidationReport {
 pub fn validate_flow_with_schemas(
     raw: &Value,
     schemas: &BTreeMap<String, Value>,
+) -> ValidationReport {
+    validate_flow_with_schemas_opts(raw, schemas, ValidateOptions::default())
+}
+
+pub fn validate_flow_with_schemas_opts(
+    raw: &Value,
+    schemas: &BTreeMap<String, Value>,
+    options: ValidateOptions,
 ) -> ValidationReport {
     let mut report = ValidationReport {
         valid: true,
@@ -116,12 +131,12 @@ pub fn validate_flow_with_schemas(
         &raw["trigger"],
         "trigger",
         trigger,
-        &BTreeSet::new(),
+        &Provenance::default(),
         false,
         false,
         &mut report,
     );
-    let mut checker = graph::Checker::new(trigger, schemas, &mut report);
+    let mut checker = graph::Checker::new(trigger, schemas, options, &mut report);
     checker.check(&def, raw);
     report
 }
@@ -241,9 +256,15 @@ fn check_edges(edges: &Value, path: &str, report: &mut ValidationReport) {
 }
 
 fn check_condition(condition: &Value, path: &str, id: Option<&str>, report: &mut ValidationReport) {
-    if condition.get("$expr").is_none() {
+    if !is_expression(condition) {
         check_filter(condition, path, id, report);
     }
+}
+
+fn is_expression(value: &Value) -> bool {
+    value
+        .as_object()
+        .is_some_and(|map| map.len() == 1 && map.get("$expr").is_some_and(Value::is_string))
 }
 
 fn check_filter(filter: &Value, path: &str, id: Option<&str>, report: &mut ValidationReport) {
@@ -317,20 +338,50 @@ fn envelope(def: &FlowDefinitionV1, report: &mut ValidationReport) {
     }
 }
 
+#[derive(Clone, Default)]
+struct Provenance<'a> {
+    ancestors: BTreeSet<&'a str>,
+    output_ancestors: BTreeSet<&'a str>,
+    output_dominators: BTreeSet<&'a str>,
+}
+
+impl Provenance<'_> {
+    fn check(&self, reference: &expr::StepRef) -> Option<(&'static str, &'static str)> {
+        let step = reference.step_id.as_str();
+        if !self.ancestors.contains(step) {
+            return Some(("NOT_UPSTREAM", "Step must be a strict upstream ancestor."));
+        }
+        if reference.field == expr::StepField::Output {
+            if !self.output_ancestors.contains(step) {
+                return Some((
+                    "ERROR_PORT_OUTPUT",
+                    "Step output is unavailable on its error path.",
+                ));
+            }
+            if !reference.in_coalesce && !self.output_dominators.contains(step) {
+                return Some((
+                    "NON_DOMINATING_STEP_REF",
+                    "Use coalesce for a step output unavailable on some paths.",
+                ));
+            }
+        }
+        None
+    }
+}
+
 /// Traverse templates, including extension fields. An inline graph owns its
 /// own expressions, so its nodes are checked with their actual predecessors.
 fn expressions(
     raw: &Value,
     path: &str,
     id: &str,
-    ancestors: &BTreeSet<&str>,
+    provenance: &Provenance<'_>,
     in_loop: bool,
     inline_body: bool,
     report: &mut ValidationReport,
-) -> bool {
-    let mut condition_uses_trigger = false;
-    let mut pending = vec![(raw, path.to_owned(), false)];
-    while let Some((value, at, in_condition)) = pending.pop() {
+) {
+    let mut pending = vec![(raw, path.to_owned())];
+    while let Some((value, at)) = pending.pop() {
         match value {
             Value::Object(map) => {
                 if let Some(source) = map.get("$expr") {
@@ -339,7 +390,6 @@ fn expressions(
                         .filter(|_| map.len() == 1)
                         .and_then(|s| expr::parse_expr(s).ok());
                     if let Some(expr) = parsed {
-                        condition_uses_trigger |= in_condition && expr::expr_uses_trigger(&expr);
                         if expr::expr_uses_loop(&expr) && !in_loop {
                             report.error(
                                 "LOOP_SCOPE",
@@ -348,16 +398,10 @@ fn expressions(
                                 "Loop values require an enclosing item body.",
                             );
                         }
-                        if expr::extract_step_refs(&expr)
-                            .iter()
-                            .any(|dep| !ancestors.contains(dep.as_str()))
-                        {
-                            report.error(
-                                "NOT_UPSTREAM",
-                                &at,
-                                Some(id),
-                                "Step must be a strict upstream ancestor.",
-                            );
+                        for reference in expr.step_refs() {
+                            if let Some((code, message)) = provenance.check(reference) {
+                                report.error(code, &at, Some(id), message);
+                            }
                         }
                     } else {
                         report.error(
@@ -373,25 +417,12 @@ fn expressions(
                         if let Some(body) = v.as_object() {
                             for (key, item) in body {
                                 if key != "nodes" {
-                                    pending.push((item, format!("{at}.body.{key}"), false));
+                                    pending.push((item, format!("{at}.body.{key}")));
                                 }
                             }
                         }
                     } else {
-                        let condition = in_condition
-                            || (at == path
-                                && matches!(
-                                    key.as_str(),
-                                    "condition"
-                                        | "cases"
-                                        | "expression"
-                                        | "expr"
-                                        | "value"
-                                        | "input"
-                                        | "selector"
-                                        | "on"
-                                ));
-                        pending.push((v, format!("{at}.{key}"), condition));
+                        pending.push((v, format!("{at}.{key}")));
                     }
                 }
             }
@@ -399,52 +430,182 @@ fn expressions(
                 items
                     .iter()
                     .enumerate()
-                    .map(|(i, v)| (v, format!("{at}[{i}]"), in_condition)),
+                    .map(|(i, v)| (v, format!("{at}[{i}]"))),
             ),
             _ => {}
         }
     }
-    condition_uses_trigger
 }
 
-fn arguments_match(args: Option<&Value>, schema: &Value) -> bool {
-    let schema = schema.get("inputSchema").unwrap_or(schema);
-    let empty = Config::new();
-    let fields = match args {
-        None => &empty,
-        Some(v) if v.get("$expr").is_some() => return true,
-        Some(Value::Object(map)) => map,
-        _ => return false,
+fn arguments_match(args: Option<&Value>, entry: &Value) -> bool {
+    let schema = entry.get("inputSchema").unwrap_or(entry);
+    matches_schema(args.unwrap_or(&Value::Object(Config::new())), schema, 0)
+}
+
+const MAX_SCHEMA_DEPTH: usize = 64;
+
+fn runtime_value(value: &Value) -> bool {
+    is_expression(value)
+        || value.as_object().is_some_and(|map| {
+            map.len() == 1 && map.get("$secretRef").is_some_and(Value::is_string)
+        })
+}
+
+fn matches_constant(value: &Value, expected: &Value, depth: usize) -> bool {
+    if depth > MAX_SCHEMA_DEPTH {
+        return false;
+    }
+    if runtime_value(value) {
+        return true;
+    }
+    match (value, expected) {
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(x, y)| matches_constant(x, y, depth + 1))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, x)| b.get(k).is_some_and(|y| matches_constant(x, y, depth + 1)))
+        }
+        _ => filter::equals(value, expected),
+    }
+}
+
+fn matches_type(value: &Value, kind: &str) -> bool {
+    match kind {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
+        "number" => value.is_number(),
+        "integer" => value.as_f64().is_some_and(|x| x.fract() == 0.0),
+        _ => false,
+    }
+}
+
+fn matches_schema(value: &Value, schema: &Value, depth: usize) -> bool {
+    if depth > MAX_SCHEMA_DEPTH {
+        return false;
+    }
+    if runtime_value(value) {
+        return true;
+    }
+    if let Value::Bool(allowed) = schema {
+        return *allowed;
+    }
+    let Some(fields) = schema.as_object() else {
+        return false;
     };
-    if array(&schema["required"])
-        .iter()
-        .any(|v| v.as_str().is_none_or(|k| !fields.contains_key(k)))
+    if let Some(kind) = fields.get("type") {
+        let valid = match kind {
+            Value::String(name) => matches_type(value, name),
+            Value::Array(types) => {
+                types.iter().all(Value::is_string)
+                    && types
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|name| matches_type(value, name))
+            }
+            _ => false,
+        };
+        if !valid {
+            return false;
+        }
+    }
+    if let Some(choices) = fields.get("enum")
+        && !array(choices)
+            .iter()
+            .any(|v| matches_constant(value, v, depth))
     {
         return false;
     }
-    schema["additionalProperties"] != false
-        || fields.keys().all(|k| schema["properties"].get(k).is_some())
+    if let Some(expected) = fields.get("const")
+        && !matches_constant(value, expected, depth)
+    {
+        return false;
+    }
+    match value {
+        Value::Array(items) => fields.get("items").is_none_or(|sub| {
+            items
+                .iter()
+                .all(|item| matches_schema(item, sub, depth + 1))
+        }),
+        Value::Object(object) => {
+            if let Some(required) = fields.get("required")
+                && !required.as_array().is_some_and(|names| {
+                    names
+                        .iter()
+                        .all(|name| name.as_str().is_some_and(|k| object.contains_key(k)))
+                })
+            {
+                return false;
+            }
+            object.iter().all(|(key, child)| {
+                if let Some(sub) = schema["properties"].get(key) {
+                    return matches_schema(child, sub, depth + 1);
+                }
+                match fields.get("additionalProperties") {
+                    None => true,
+                    Some(Value::Bool(allowed)) => *allowed,
+                    Some(sub) => matches_schema(child, sub, depth + 1),
+                }
+            })
+        }
+        _ => true,
+    }
+}
+
+fn http_method(node: &NodeSpec) -> Option<&str> {
+    let NodeKind::HttpRequest { extra, .. } = &node.kind else {
+        return None;
+    };
+    extra.get("method")?.as_str()
+}
+
+fn needs_idempotency_key(node: &NodeSpec) -> bool {
+    if let Some(effects) = node.side_effects {
+        return effects == SideEffects::NonIdempotent;
+    }
+    match node.kind {
+        NodeKind::Cli { .. } => true,
+        NodeKind::HttpRequest { .. } => !http_method(node).is_some_and(|method| {
+            ["GET", "HEAD", "OPTIONS"]
+                .iter()
+                .any(|verb| method.eq_ignore_ascii_case(verb))
+        }),
+        _ => false,
+    }
 }
 
 fn node_config(
     node: &NodeSpec,
     path: &str,
     schemas: &BTreeMap<String, Value>,
+    options: ValidateOptions,
     report: &mut ValidationReport,
 ) {
     let id = Some(node.id.as_str());
-    if node.side_effects == Some(SideEffects::NonIdempotent)
-        && node
-            .idempotency_key
-            .as_ref()
-            .is_none_or(|key| key.as_str().trim().is_empty())
-    {
-        report.error(
-            "MISSING_IDEMPOTENCY_KEY",
-            path,
-            id,
-            "Non-idempotent actions require an idempotencyKey.",
-        );
+    if needs_idempotency_key(node) {
+        match &node.idempotency_key {
+            None => report.error(
+                "MISSING_IDEMPOTENCY_KEY",
+                path,
+                id,
+                "Non-idempotent actions require an idempotencyKey.",
+            ),
+            Some(ExprOrString::Expr(key))
+                if expr::parse_expr(&key.source).is_ok_and(|expr| expr.is_dynamic()) => {}
+            Some(_) => report.error(
+                "INVALID_IDEMPOTENCY_KEY",
+                path,
+                id,
+                "Expected an idempotencyKey expression using trigger, steps or loop data.",
+            ),
+        }
     }
     match &node.kind {
         NodeKind::ConnectTool {
@@ -453,6 +614,14 @@ fn node_config(
             args,
             ..
         } => {
+            if node.side_effects.is_none() {
+                report.error(
+                    "MISSING_SIDE_EFFECTS",
+                    path,
+                    id,
+                    "Connect tools require explicit sideEffects.",
+                );
+            }
             if tool.trim().is_empty() {
                 report.error("INVALID_TOOL", path, id, "Expected a non-empty tool name.");
             }
@@ -469,14 +638,31 @@ fn node_config(
                     "Expected sha256: and 64 lowercase hex digits.",
                 );
             }
-            if let Some(schema) = schemas.get(tool)
-                && !arguments_match(args.as_ref(), schema)
-            {
+            if let Some(entry) = schemas.get(tool) {
+                if let Some(name) = entry.get("name")
+                    && (name != tool || canonical::tool_digest(entry).as_ref() != Ok(schema_hash))
+                {
+                    report.error(
+                        "SCHEMA_HASH_MISMATCH",
+                        path,
+                        id,
+                        "Tool name or schema hash does not match the Connect descriptor.",
+                    );
+                }
+                if !arguments_match(args.as_ref(), entry) {
+                    report.error(
+                        "INVALID_ARGUMENTS",
+                        path,
+                        id,
+                        "Static arguments violate the tool input schema.",
+                    );
+                }
+            } else if options.strict_tools {
                 report.error(
-                    "INVALID_ARGUMENTS",
+                    "UNKNOWN_TOOL",
                     path,
                     id,
-                    "Static arguments violate the tool input schema.",
+                    "Tool is absent from the supplied schemas.",
                 );
             }
         }

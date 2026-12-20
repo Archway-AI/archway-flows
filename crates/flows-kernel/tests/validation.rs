@@ -1,4 +1,7 @@
-use flows_kernel::{validate::Severity, validate_flow_value, validate_flow_with_schemas};
+use flows_kernel::{
+    ValidateOptions, canonical::tool_digest, validate::Severity, validate_flow_value,
+    validate_flow_with_schemas, validate_flow_with_schemas_opts,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -211,6 +214,8 @@ fn all_filter_locations_bounded_before_ir_decode() {
     rejects(&v, "INVALID_FILTER");
     for node in [
         json!({"id":"a","type":"branch","condition":f}),
+        json!({"id":"a","type":"branch","condition":{"$expr":1,"op":"not","child":f}}),
+        json!({"id":"a","type":"switch","cases":[{"port":"ok","when":{"$expr":"trigger.x","op":"not","child":f}}]}),
         json!({"id":"a","type":"switch","cases":[{"port":"ok","condition":f}]}),
         json!({"id":"a","type":"hold_until","filter":f}),
     ] {
@@ -227,10 +232,19 @@ fn writes_and_schema_pins() {
             v["nodes"][0]["idempotencyKey"] = bad;
             invalid(&v);
         }
-        for key in [json!({"$expr":"trigger.event_id"}), json!("order")] {
+        for key in [
+            json!("order"),
+            json!({"$expr":"x"}),
+            json!({"$expr":"'x'"}),
+            json!({"$expr":"concat('a','b')"}),
+            json!({"$expr":"concat(a,b)"}),
+            json!({"$expr":"vars.k"}),
+        ] {
             v["nodes"][0]["idempotencyKey"] = key;
-            clean(&v);
+            rejects(&v, "INVALID_IDEMPOTENCY_KEY");
         }
+        v["nodes"][0]["idempotencyKey"] = json!({"$expr":"trigger.event_id"});
+        clean(&v);
     }
     let mut v = flow(json!([read()]));
     let schemas = BTreeMap::from([(
@@ -254,6 +268,145 @@ fn writes_and_schema_pins() {
     }
     v["nodes"][0]["tool"] = json!(" ");
     rejects(&v, "INVALID_TOOL");
+}
+
+#[test]
+fn write_defaults_and_runtime_keys() {
+    let mut tool = read();
+    tool.as_object_mut().unwrap().remove("sideEffects");
+    rejects(&flow(json!([tool])), "MISSING_SIDE_EFFECTS");
+    for mut node in [
+        json!({"id":"a","type":"cli","risk":"high","runnerQueue":"flows-runner-shop"}),
+        json!({"id":"a","type":"http_request"}),
+        json!({"id":"a","type":"http_request","method":"POST"}),
+        json!({"id":"a","type":"http_request","method":"GET","sideEffects":"non_idempotent"}),
+        json!({"id":"a","type":"http_request","method":{"$expr":"vars.method"}}),
+    ] {
+        rejects(&flow(json!([node])), "MISSING_IDEMPOTENCY_KEY");
+        node["idempotencyKey"] = json!({"$expr":"concat('key:', steps.lookup.output.id)"});
+        clean(&flow(json!([read(), node])));
+        node["idempotencyKey"] = json!({"$expr":"loop.index"});
+        clean(&flow(
+            json!([{"id":"items","type":"for_each","body":[node]}]),
+        ));
+    }
+    for method in ["get", "HeAd", "OPTIONS"] {
+        clean(&flow(
+            json!([{"id":"a","type":"http_request","method":method}]),
+        ));
+    }
+}
+
+#[test]
+fn strict_tools_and_descriptor_pins_apply_in_inline_bodies() {
+    let options = ValidateOptions { strict_tools: true };
+    let descriptor = json!({"name":"read","inputSchema":{"type":"object"}});
+    let mut tool = read();
+    tool["schemaHash"] = json!(tool_digest(&descriptor).unwrap());
+    let mut v = flow(json!([{"id":"items","type":"for_each","body":[tool]}]));
+    assert!(validate_flow_with_schemas(&v, &BTreeMap::new()).valid);
+    let report = validate_flow_with_schemas_opts(&v, &BTreeMap::new(), options);
+    assert_eq!(report.errors[0].code, "UNKNOWN_TOOL");
+    let check = |v: &Value, entry: &Value| {
+        validate_flow_with_schemas_opts(
+            v,
+            &BTreeMap::from([("read".into(), entry.clone())]),
+            options,
+        )
+    };
+    assert!(check(&v, &descriptor).valid);
+    for entry in [
+        json!({"name":"read","inputSchema":{"type":"object"},"description":"changed"}),
+        json!({"name":"read","annotations":{"bad":1.5}}),
+        json!({"name":null}),
+    ] {
+        assert_eq!(check(&v, &entry).errors[0].code, "SCHEMA_HASH_MISMATCH");
+    }
+    let other = json!({"name":"other"});
+    v["nodes"][0]["body"][0]["schemaHash"] = json!(tool_digest(&other).unwrap());
+    assert_eq!(check(&v, &other).errors[0].code, "SCHEMA_HASH_MISMATCH");
+}
+
+#[test]
+fn tool_schemas_check_static_fields_and_defer_only_dynamic_leaves() {
+    let schema = json!({
+        "type":"object","required":["items"],"additionalProperties":false,
+        "properties":{
+            "items":{"type":"array","items":{
+                "type":"object","required":["qty","sku"],
+                "properties":{
+                    "qty":{"type":"integer"},"sku":{"type":"string","enum":["A","B"]},
+                    "price":{"type":"number"},"flag":{"type":["boolean","null"]},
+                    "kind":{"const":"order"},"disabled":false,"any":true
+                },"additionalProperties":{"type":"string"}
+            }}
+        }
+    });
+    let check = |schema: &Value, args: Value| {
+        let mut v = flow(json!([read()]));
+        v["nodes"][0]["args"] = args;
+        validate_flow_with_schemas(&v, &BTreeMap::from([("read".into(), schema.clone())]))
+    };
+    let item = json!({"qty":2.0,"sku":"A","price":1.5,"flag":null,"kind":"order","extra":"x","any":[false]});
+    assert!(check(&schema, json!({"items":[item]})).valid);
+    for leaf in [
+        json!({"$expr":"trigger.x"}),
+        json!({"$secretRef":"vault:orders/key"}),
+    ] {
+        assert!(check(&schema, leaf.clone()).valid);
+        assert!(check(&schema, json!({"items":[leaf,{"qty":leaf,"sku":leaf}]})).valid);
+        assert_eq!(
+            check(&schema, json!({"items":[leaf,{"qty":1.5,"sku":leaf}]})).errors[0].code,
+            "INVALID_ARGUMENTS"
+        );
+        assert_eq!(
+            check(&schema, json!({"items":[],"extra":leaf})).errors[0].code,
+            "INVALID_ARGUMENTS"
+        );
+    }
+    for (key, bad) in [
+        ("qty", json!("1")),
+        ("qty", json!(true)),
+        ("qty", json!(1.5)),
+        ("price", json!(false)),
+        ("sku", json!("C")),
+        ("flag", json!(0)),
+        ("kind", json!("item")),
+        ("extra", json!(1)),
+        ("disabled", json!(null)),
+    ] {
+        let mut broken = item.clone();
+        broken[key] = bad;
+        assert_eq!(
+            check(&schema, json!({"items":[broken]})).errors[0].code,
+            "INVALID_ARGUMENTS"
+        );
+    }
+    for args in [
+        json!({"items":[{"qty":1}]}),
+        json!({"items":{}}),
+        json!([]),
+        json!(null),
+    ] {
+        assert_eq!(check(&schema, args).errors[0].code, "INVALID_ARGUMENTS");
+    }
+    assert!(check(&json!({"const":[2]}), json!([2.0])).valid);
+    assert!(check(&json!(true), json!(null)).valid);
+    assert_eq!(
+        check(&json!(false), json!({})).errors[0].code,
+        "INVALID_ARGUMENTS"
+    );
+    let mut nested = json!({"type":"integer"});
+    let mut value = json!(1);
+    for _ in 0..64 {
+        nested = json!({"items":nested});
+        value = json!([value]);
+    }
+    assert!(check(&nested, value.clone()).valid);
+    assert_eq!(
+        check(&json!({"items":nested}), json!([value])).errors[0].code,
+        "INVALID_ARGUMENTS"
+    );
 }
 
 #[test]
@@ -295,7 +448,8 @@ fn explicit_parallel_convergence_and_merge_modes() {
 fn agent_and_cli_limits() {
     let v = flow(
         json!([{"id":"agent","type":"agent","allowedTools":["read"],"maxSteps":2,"timeoutSec":1,
-        "outputSchema":{"type":"object"}},{"id":"cli","type":"cli","risk":"high","runnerQueue":"flows-runner-shop"}]),
+        "outputSchema":{"type":"object"}},{"id":"cli","type":"cli","risk":"high","runnerQueue":"flows-runner-shop",
+        "idempotencyKey":{"$expr":"trigger.event_id"}}]),
     );
     clean(&v);
     for (path, bad) in [
@@ -346,7 +500,7 @@ fn secret_patterns_and_references() {
         "github_pat_",
     ]
     .iter()
-    .map(|prefix| format!("{prefix}{}", "z".repeat(12)))
+    .map(|prefix| format!("{prefix}{}", "z".repeat(24)))
     .collect();
     samples.extend([
         format!("AKIA{}", "A1".repeat(8)),
@@ -354,7 +508,7 @@ fn secret_patterns_and_references() {
         format!("mcp_{}", "0".repeat(32)),
         format!("ctk_{}", "F".repeat(64)),
         "war_v1.example.signature".into(),
-        "eyJheader.data.sig".into(),
+        "eyJheader.payloa.signat".into(),
         "-----BEGIN RSA PRIVATE KEY-----".into(),
         "-----BEGIN PRIVATE KEY-----".into(),
         "Authorization: Bearer fake".into(),
@@ -389,8 +543,8 @@ fn wait_warnings_follow_every_unrefreshed_path() {
         ] {
             for lookup in [
                 read(),
-                json!({"type":"http_request","id":"lookup"}),
-                json!({"type":"subflow","id":"lookup"}),
+                json!({"type":"http_request","id":"lookup","method":"GET"}),
+                json!({"type":"http_request","id":"lookup","method":"HEAD"}),
             ] {
                 let mut v = flow(json!([{"id":"pause","type":pause},lookup,check]));
                 v["edges"][1]["port"] = json!(port);

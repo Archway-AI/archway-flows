@@ -13,6 +13,7 @@ import {
   loadKernel,
   toolDigest,
   validateFlow,
+  validateFlowWithSchemas,
 } from "../src/index.ts";
 
 async function fixture(path) {
@@ -348,7 +349,8 @@ test("validator bounds agents and restricts CLI queue and risk", () => {
     id: "summarize", type: "agent", maxSteps: 2, allowedTools: ["read"],
     timeoutMs: 100, outputSchema: { type: "object" },
   };
-  const cli = { id: "run", type: "cli", risk: "high", runnerQueue: "flows-runner-acme" };
+  const cli = { id: "run", type: "cli", risk: "high", runnerQueue: "flows-runner-acme",
+    idempotencyKey: { $expr: "trigger.event_id" } };
   assert.deepEqual(kernel.validateFlow(flow(agent, cli)), clean);
   for (const patch of [{ maxSteps: 0 }, { allowedTools: [""] }, { timeoutMs: 0 }, { outputSchema: {} }]) {
     invalid(flow({ ...agent, ...patch }));
@@ -382,4 +384,159 @@ test("wait before a trigger condition warns only on paths without a refresh", ()
   assert.deepEqual(kernel.validateFlow(fresh), clean);
   fresh.edges.push(edge(wait.id, branch.id));
   assert.equal(kernel.validateFlow(fresh).warnings[0]?.code, "STALE_TRIGGER_AFTER_WAIT");
+});
+
+test("raw JSON preserves distinct integers across all numeric filter operations", async () => {
+  // JSON.stringify would round the larger operand before the kernel sees it.
+  const bytes = await readFile(new URL("../dist/flows_kernel.wasm", import.meta.url));
+  const { instance: { exports: wasm } } = await WebAssembly.instantiate(bytes);
+  function compare(op, actual, expected) {
+    const operand = op.endsWith("in") ? `"values":[${expected}]` : `"value":${expected}`;
+    const input = Buffer.from(`{"filter":{"op":"${op}","path":"x",${operand}},"context":{"x":${actual}}}`);
+    const ptr = wasm.alloc(input.length);
+    new Uint8Array(wasm.memory.buffer, ptr, input.length).set(input);
+    const packed = wasm.eval_filter_json(ptr, input.length);
+    const out = Number(packed >> 32n);
+    const len = Number(packed & 0xffffffffn);
+    const result = Buffer.from(wasm.memory.buffer, out, len).toString();
+    wasm.dealloc(out, len);
+    wasm.dealloc(ptr, input.length);
+    return JSON.parse(result);
+  }
+  for (const [a, b] of [
+    ["9007199254740993", "9007199254740992"],
+    ["9007199254740993", "9007199254740992.0"],
+    ["18446744073709551616.0", "18446744073709551615"],
+    ["-1", "-1.25"],
+  ]) {
+    for (const [op, value] of Object.entries({
+      eq: false, neq: true, gt: true, gte: true, lt: false, lte: false, in: false, not_in: true,
+    })) {
+      assert.deepEqual(compare(op, a, b), { ok: true, value }, op);
+    }
+  }
+  assert.deepEqual(compare("eq", "1.0", "1"), { ok: true, value: true });
+});
+
+test("expressions format scalar numbers and structured JSON consistently", () => {
+  const precise = 9.054794520547945;
+  assert.equal(kernel.evaluateExpr("trigger", { trigger: precise }), precise);
+  assert.equal(kernel.canonicalJson(precise), JSON.stringify(precise));
+  for (const [literal, expected] of [
+    ["1e-6", "0.000001"], ["-0.0", "0"], ["3.0", "3"], ["1e20", "100000000000000000000"],
+    ["1e21", "1e+21"], ["18446744073709551615", "18446744073709551615"],
+  ]) {
+    assert.equal(kernel.evaluateExpr(`str(${literal})`, {}), expected);
+  }
+  let nested = null;
+  for (let i = 0; i < 65; i++) nested = [nested];
+  for (const source of ["str(trigger)", "concat(trigger)"]) {
+    const trigger = [{ "\ue000": 3, "😀": 1e-6 }];
+    assert.equal(kernel.evaluateExpr(source, { trigger }), '[{"😀":0.000001,"\ue000":3}]');
+    assert.throws(() => kernel.evaluateExpr(source, { trigger: nested }), { code: "EXPR_ERROR" });
+  }
+  assert.throws(() => kernel.evaluateExpr("concat(trigger, trigger)", {
+    trigger: ["x".repeat(8 * 1024 * 1024)],
+  }), { code: "EXPR_ERROR" });
+});
+
+test("writes require explicit Connect effects and a runtime-dependent key", () => {
+  const tool = { id: "read", type: "connect_tool", tool: "read", schemaHash: "sha256:" + "a".repeat(64) };
+  const http = { id: "call", type: "http_request" };
+  const cli = { id: "run", type: "cli", risk: "high", runnerQueue: "flows-runner-acme" };
+  function rejects(node, code) {
+    const report = kernel.validateFlow(flow(node));
+    assert.ok(report.errors.some(issue => issue.code === code), JSON.stringify(report));
+  }
+  rejects(tool, "MISSING_SIDE_EFFECTS");
+  for (const node of [cli, http, { ...http, method: "post" }, { ...tool, sideEffects: "non_idempotent" },
+    { ...http, method: "GET", sideEffects: "non_idempotent" }]) {
+    rejects(node, "MISSING_IDEMPOTENCY_KEY");
+    for (const key of ["order", ...["x", "'x'", "concat(a,b)", "concat('a','b')", "vars.k"].map($expr => ({ $expr }))]) {
+      rejects({ ...node, idempotencyKey: key }, "INVALID_IDEMPOTENCY_KEY");
+    }
+    const keyed = $expr => ({ ...node, idempotencyKey: { $expr } });
+    assert.deepEqual(kernel.validateFlow(flow(keyed("trigger.event_id"))), clean);
+    assert.deepEqual(kernel.validateFlow(flow({ id: "a", type: "noop" }, keyed("steps.a.output.id"))), clean);
+    assert.deepEqual(kernel.validateFlow(flow({ id: "items", type: "for_each", body: [keyed("loop.index")] })), clean);
+  }
+  for (const method of ["get", "HeAd", "OPTIONS"]) {
+    assert.deepEqual(kernel.validateFlow(flow({ ...http, method })), clean);
+  }
+});
+
+test("Connect descriptors pin name and digest, including in inline bodies", async () => {
+  const descriptor = { name: "read", inputSchema: { type: "object" } };
+  const lookup = {
+    id: "lookup", type: "connect_tool", sideEffects: "none", tool: "read",
+    schemaHash: kernel.toolDigest(descriptor),
+  };
+  const definition = flow({ id: "items", type: "for_each", body: [lookup] });
+  const check = entry => validateFlowWithSchemas(definition, { read: entry }, { strictTools: true });
+  assert.deepEqual(await check(descriptor), clean);
+  assert.deepEqual(await check(descriptor.inputSchema), clean);
+  for (const bad of [{ ...descriptor, description: "edited" }, { ...descriptor, annotations: [1.5] }]) {
+    assert.equal((await check(bad)).errors[0].code, "SCHEMA_HASH_MISMATCH");
+  }
+  const other = { ...descriptor, name: "other" };
+  lookup.schemaHash = kernel.toolDigest(other);
+  assert.equal((await check(other)).errors[0].code, "SCHEMA_HASH_MISMATCH");
+});
+
+test("schema checks recurse through arrays, declared properties and additional properties", () => {
+  const schema = {
+    type: "object", required: ["items"], additionalProperties: false,
+    properties: {
+      items: { type: "array", items: {
+        type: "object", required: ["qty", "sku"], additionalProperties: { type: "string" },
+        properties: {
+          qty: { type: "integer" }, sku: { type: "string", enum: ["A", "B"] }, price: { type: "number" },
+          flag: { type: ["boolean", "null"] }, kind: { const: "order" }, disabled: false, any: true,
+        },
+      } },
+    },
+  };
+  function check(args, inputSchema = schema) {
+    const definition = flow({
+      id: "lookup", type: "connect_tool", tool: "read", sideEffects: "none",
+      schemaHash: "sha256:" + "a".repeat(64), args,
+    });
+    return kernel.validateFlowWithSchemas(definition, { read: inputSchema });
+  }
+  const item = { qty: 2, sku: "A", price: 1.5, flag: null, kind: "order", extra: "yes", any: [1] };
+  assert.deepEqual(check({ items: [item] }), clean);
+  for (const leaf of [{ $expr: "trigger.x" }, { $secretRef: "vault:store/key" }]) {
+    assert.deepEqual(check(leaf), clean);
+    assert.deepEqual(check({ items: [leaf, { qty: leaf, sku: leaf }] }), clean);
+    assert.equal(check({ items: [leaf, { qty: 1.5, sku: leaf }] }).errors[0].code, "INVALID_ARGUMENTS");
+    assert.equal(check({ items: [], extra: leaf }).errors[0].code, "INVALID_ARGUMENTS");
+  }
+  for (const patch of [{ qty: 1.5 }, { qty: "1" }, { qty: true }, { sku: "C" }, { kind: "wrong" },
+    { price: false }, { flag: 1 }, { extra: 1 }, { disabled: null }]) {
+    assert.equal(check({ items: [{ ...item, ...patch }] }).errors[0].code, "INVALID_ARGUMENTS");
+  }
+  for (const args of [null, {}, [], { items: {} }, { items: [{ qty: 1 }] }]) {
+    assert.equal(check(args).errors[0].code, "INVALID_ARGUMENTS");
+  }
+  let nested = { type: "integer" };
+  let value = 1;
+  for (let i = 0; i < 64; i++) {
+    nested = { items: nested };
+    value = [value];
+  }
+  assert.deepEqual(check(value, nested), clean);
+  assert.equal(check([value], { items: nested }).errors[0].code, "INVALID_ARGUMENTS");
+});
+
+test("only a single string $expr bypasses filter preflight", () => {
+  for (const $expr of [1, "trigger.x"]) {
+    const condition = { $expr, op: "not", child: deep };
+    for (const node of [
+      { id: "a", type: "branch", condition },
+      { id: "a", type: "switch", cases: [{ port: "match", when: condition }] },
+    ]) {
+      assert.equal(kernel.validateFlow(flow(node)).errors[0].code, "INVALID_FILTER");
+    }
+  }
+  assert.deepEqual(kernel.validateFlow(flow({ id: "a", type: "branch", condition: { $expr: "trigger.x" } })), clean);
 });

@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use thiserror::Error;
 
 pub const MAX_FILTER_DEPTH: usize = 10;
@@ -259,12 +260,28 @@ fn lookup<'a>(context: &'a Value, path: &str) -> &'a Value {
         .unwrap_or(&Value::Null)
 }
 
-fn equals(actual: &Value, expected: &Value) -> bool {
-    // Like the SDK, treat 1 and 1.0 as equal without coercing strings or booleans.
-    if actual.is_number() && expected.is_number() {
-        actual.as_f64() == expected.as_f64()
-    } else {
-        actual == expected
+fn compare_numbers(left: &Number, right: &Number) -> Ordering {
+    fn integer_float(i: i128, f: f64) -> Ordering {
+        // Truncation saturates outside i128, well beyond any JSON i64 or u64.
+        i.cmp(&(f as i128))
+            .then_with(|| 0.0_f64.partial_cmp(&f.fract()).unwrap())
+    }
+    match (left.as_i128(), right.as_i128()) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(a), None) => integer_float(a, right.as_f64().unwrap()),
+        (None, Some(b)) => integer_float(b, left.as_f64().unwrap()).reverse(),
+        (None, None) => left
+            .as_f64()
+            .unwrap()
+            .partial_cmp(&right.as_f64().unwrap())
+            .unwrap(),
+    }
+}
+
+pub(crate) fn equals(actual: &Value, expected: &Value) -> bool {
+    match (actual, expected) {
+        (Value::Number(a), Value::Number(b)) => compare_numbers(a, b).is_eq(),
+        _ => actual == expected,
     }
 }
 
@@ -295,15 +312,15 @@ fn matches_filter(node: &FilterNode, context: &Value) -> bool {
             values.iter().any(|v| equals(actual, v)) == matches!(node, In { .. })
         }
         Gt { path, value } | Gte { path, value } | Lt { path, value } | Lte { path, value } => {
-            let Some((actual, expected)) = lookup(context, path).as_f64().zip(value.as_f64())
-            else {
+            let Value::Number(actual) = lookup(context, path) else {
                 return false;
             };
+            let order = compare_numbers(actual, value);
             match node {
-                Gt { .. } => actual > expected,
-                Gte { .. } => actual >= expected,
-                Lt { .. } => actual < expected,
-                _ => actual <= expected,
+                Gt { .. } => order.is_gt(),
+                Gte { .. } => order.is_ge(),
+                Lt { .. } => order.is_lt(),
+                _ => order.is_le(),
             }
         }
         Contains {
@@ -423,6 +440,43 @@ mod tests {
             &ctx
         ));
         assert!(check(json!({"op":"exists","path":"y","value":true}), &ctx));
+    }
+
+    #[test]
+    fn integer_precision_survives_all_numeric_predicates() {
+        for (greater, lesser) in [
+            (json!(9007199254740993u64), json!(9007199254740992u64)),
+            (json!(9007199254740993u64), json!(9007199254740992.0)),
+            (json!(-9007199254740992.0), json!(-9007199254740993i64)),
+            (json!(u64::MAX), json!(i64::MAX)),
+            (json!(18446744073709551616.0), json!(u64::MAX)),
+            (json!(1e100), json!(u64::MAX)),
+            (json!(i64::MIN), json!(-1e100)),
+            (json!(-1), json!(-1.25)),
+            (json!(1.25), json!(1)),
+            (json!(0), json!(-5e-324)),
+        ] {
+            for (actual, expected, gt) in [(&greater, &lesser, true), (&lesser, &greater, false)] {
+                let ctx = json!({"x":actual});
+                for (op, result) in [
+                    ("eq", false),
+                    ("neq", true),
+                    ("gt", gt),
+                    ("gte", gt),
+                    ("lt", !gt),
+                    ("lte", !gt),
+                    ("in", false),
+                    ("not_in", true),
+                ] {
+                    let filter = if matches!(op, "in" | "not_in") {
+                        json!({"op":op,"path":"x","values":[expected]})
+                    } else {
+                        json!({"op":op,"path":"x","value":expected})
+                    };
+                    assert_eq!(check(filter, &ctx), result, "{actual} {op} {expected}");
+                }
+            }
+        }
     }
 
     #[test]

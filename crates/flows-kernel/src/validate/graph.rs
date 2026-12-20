@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 pub(super) struct Checker<'a> {
     ids: BTreeSet<String>,
     schemas: &'a BTreeMap<String, Value>,
+    options: ValidateOptions,
     report: &'a mut ValidationReport,
 }
 
@@ -15,20 +16,40 @@ struct Scope<'a> {
     edges: Option<&'a [EdgeSpec]>,
     raw_nodes: &'a [Value],
     path: String,
-    ancestors: BTreeSet<&'a str>,
+    provenance: Provenance<'a>,
     stale: bool,
     in_loop: bool,
+}
+
+impl<'a> Provenance<'a> {
+    fn add_source(&mut self, id: &'a str, is_error: bool) {
+        self.ancestors.insert(id);
+        if !is_error {
+            self.output_ancestors.insert(id);
+            self.output_dominators.insert(id);
+        }
+    }
+
+    fn join(mut self, other: Self) -> Self {
+        self.ancestors.extend(other.ancestors);
+        self.output_ancestors.extend(other.output_ancestors);
+        self.output_dominators
+            .retain(|id| other.output_dominators.contains(id));
+        self
+    }
 }
 
 impl<'a> Checker<'a> {
     pub(super) fn new(
         trigger: &str,
         schemas: &'a BTreeMap<String, Value>,
+        options: ValidateOptions,
         report: &'a mut ValidationReport,
     ) -> Self {
         Self {
             ids: BTreeSet::from([trigger.to_owned()]),
             schemas,
+            options,
             report,
         }
     }
@@ -40,7 +61,7 @@ impl<'a> Checker<'a> {
             edges: Some(&def.edges),
             raw_nodes: array(&raw["nodes"]),
             path: "nodes".into(),
-            ancestors: BTreeSet::new(),
+            provenance: Provenance::default(),
             stale: false,
             in_loop: false,
         });
@@ -65,7 +86,7 @@ impl<'a> Checker<'a> {
                 );
             }
             index.insert(node.id.as_str(), i);
-            node_config(node, &path, self.schemas, self.report);
+            node_config(node, &path, self.schemas, self.options, self.report);
         }
 
         let graph = Graph::build(&scope, &index, self.report);
@@ -85,7 +106,8 @@ impl<'a> Checker<'a> {
             self.report
                 .error("CYCLE", &scope.path, None, "Graph contains a cycle.");
         }
-        let mut upstream = vec![BTreeSet::new(); entry + 1];
+        let mut upstream = vec![Provenance::default(); entry + 1];
+        upstream[entry] = scope.provenance.clone();
         let mut loops = vec![BTreeSet::new(); entry + 1];
         let mut stale = vec![false; entry + 1];
         stale[entry] = scope.stale;
@@ -93,21 +115,28 @@ impl<'a> Checker<'a> {
             if i == entry {
                 continue;
             }
-            let mut parents = BTreeSet::new();
-            for &(src, _) in &graph.incoming[i] {
-                parents.extend(upstream[src].iter().copied());
-                if src != entry {
-                    parents.insert(src);
-                }
-                stale[i] |= stale[src];
-            }
-            upstream[i] = parents;
+            let incoming = graph.incoming[i].iter().filter(|edge| reachable[edge.src]);
+            stale[i] = incoming.clone().any(|edge| stale[edge.src]);
+            upstream[i] = incoming
+                .clone()
+                .map(|edge| {
+                    let mut path = upstream[edge.src].clone();
+                    if edge.src != entry {
+                        path.add_source(&nodes[edge.src].id, edge.is_error);
+                    }
+                    path
+                })
+                .reduce(Provenance::join)
+                .unwrap_or_default();
             // An item binding survives a join only if every path supplies it.
-            loops[i] = graph.incoming[i]
-                .iter()
-                .map(|&(src, item)| {
+            loops[i] = incoming
+                .map(|edge| {
+                    let src = edge.src;
                     let mut bindings = loops[src].clone();
-                    if item && src != entry && matches!(nodes[src].kind, NodeKind::ForEach { .. }) {
+                    if edge.item
+                        && src != entry
+                        && matches!(nodes[src].kind, NodeKind::ForEach { .. })
+                    {
                         bindings.insert(src);
                     }
                     bindings
@@ -121,30 +150,31 @@ impl<'a> Checker<'a> {
             let node = &nodes[i];
             let raw = &scope.raw_nodes[i];
             let path = format!("{}[{i}]", scope.path);
-            let mut deps = scope.ancestors.clone();
-            deps.extend(upstream[i].iter().map(|&j| nodes[j].id.as_str()));
-            let uses_trigger = expressions(
+            expressions(
                 raw,
                 &path,
                 &node.id,
-                &deps,
+                &upstream[i],
                 scope.in_loop || !loops[i].is_empty(),
                 matches!(node.kind, NodeKind::ForEach { .. }),
                 self.report,
             );
+            if stale[i] && reads_mutable_trigger(&node.kind, raw) {
+                self.report.stale(&path, &node.id);
+            }
             match &node.kind {
-                NodeKind::Wait(_) | NodeKind::HoldUntil { .. } => stale[i] = true,
-                NodeKind::ConnectTool { .. } if node.side_effects == Some(SideEffects::None) => {
-                    stale[i] = false
+                NodeKind::Wait(_) | NodeKind::HoldUntil { .. } | NodeKind::Approval { .. } => {
+                    stale[i] = true
                 }
-                NodeKind::HttpRequest { .. } | NodeKind::Subflow(_) => stale[i] = false,
-                NodeKind::Branch { .. } | NodeKind::Switch { .. }
-                    if stale[i]
-                        && (uses_trigger
-                            || reads_trigger(&raw["condition"])
-                            || reads_trigger(&raw["cases"])) =>
+                NodeKind::ConnectTool { .. } | NodeKind::HttpRequest { .. }
+                    if node.side_effects == Some(SideEffects::None)
+                        || (node.side_effects.is_none()
+                            && http_method(node).is_some_and(|method| {
+                                method.eq_ignore_ascii_case("GET")
+                                    || method.eq_ignore_ascii_case("HEAD")
+                            })) =>
                 {
-                    self.report.stale(&path, &node.id);
+                    stale[i] = false;
                 }
                 NodeKind::ForEach {
                     body: Some(body), ..
@@ -158,14 +188,15 @@ impl<'a> Checker<'a> {
                             "body.nodes",
                         ),
                     };
-                    deps.insert(&node.id);
+                    let mut provenance = upstream[i].clone();
+                    provenance.add_source(&node.id, false);
                     self.scope(Scope {
                         entry: &node.id,
                         nodes: children,
                         edges,
                         raw_nodes,
                         path: format!("{path}.{suffix}"),
-                        ancestors: deps,
+                        provenance,
                         stale: stale[i],
                         in_loop: true,
                     });
@@ -176,8 +207,11 @@ impl<'a> Checker<'a> {
         self.check_joins(&scope, &graph, &upstream);
     }
 
-    fn check_joins(&mut self, scope: &Scope<'_>, graph: &Graph, upstream: &[BTreeSet<usize>]) {
+    fn check_joins(&mut self, scope: &Scope<'_>, graph: &Graph, upstream: &[Provenance<'_>]) {
         let nodes = scope.nodes;
+        let reaches = |from: usize, to: usize| {
+            from == to || upstream[to].ancestors.contains(nodes[from].id.as_str())
+        };
         for (i, node) in nodes.iter().enumerate() {
             let path = format!("{}[{i}]", scope.path);
             let id = Some(node.id.as_str());
@@ -194,16 +228,22 @@ impl<'a> Checker<'a> {
                         );
                     }
                     let targets = &graph.out[i];
+                    if targets.iter().collect::<BTreeSet<_>>().len() != targets.len() {
+                        self.report.error(
+                            "INVALID_BRANCH",
+                            &path,
+                            id,
+                            "Parallel branches need distinct targets.",
+                        );
+                    }
                     if targets.len() < 2
                         || !nodes.iter().enumerate().any(|(j, join)| {
                             matches!(join.kind, NodeKind::Merge { .. })
-                                && targets
-                                    .iter()
-                                    .all(|to| *to == j || upstream[j].contains(to))
+                                && targets.iter().all(|&target| reaches(target, j))
                                 // An unrelated second input cannot turn a
                                 // single continuation into a fork's merge.
                                 && graph.incoming[j].iter()
-                                    .filter(|(src, _)| *src == i || upstream[*src].contains(&i))
+                                    .filter(|edge| reaches(i, edge.src))
                                     .count() >= 2
                         })
                     {
@@ -218,7 +258,8 @@ impl<'a> Checker<'a> {
                 NodeKind::Merge {
                     mode, n, join_key, ..
                 } if graph.incoming[i].len() < 2
-                    || (*mode == MergeMode::NOf && n.unwrap_or(0) == 0)
+                    || (*mode == MergeMode::NOf
+                        && !(1..=graph.incoming[i].len()).contains(&(n.unwrap_or(0) as usize)))
                     || (*mode == MergeMode::JoinByKey
                         && join_key
                             .as_ref()
@@ -252,7 +293,7 @@ fn distinct<'a>(mut names: impl Iterator<Item = &'a str>) -> bool {
     names.all(|name| !name.trim().is_empty() && name.chars().count() <= 64 && seen.insert(name))
 }
 
-fn port(kind: &NodeKind, p: &str) -> bool {
+fn port(kind: &NodeKind, p: &str, has_branch_ports: bool) -> bool {
     match kind {
         NodeKind::Branch { .. } => matches!(p, "true" | "false"),
         NodeKind::Switch { cases, .. } => p == "default" || cases.iter().any(|case| case.port == p),
@@ -264,29 +305,76 @@ fn port(kind: &NodeKind, p: &str) -> bool {
             ..
         } => names.iter().any(|b| b.name() == p),
         NodeKind::Parallel { branches: None, .. } => {
-            p == "out" || p.strip_prefix("branch_").is_some_and(|s| !s.is_empty())
+            (p == "out" && !has_branch_ports)
+                || p.strip_prefix("branch_").is_some_and(|s| !s.is_empty())
         }
         NodeKind::StopAndError(_) => false,
         _ => matches!(p, "out" | "error"),
     }
 }
 
-fn reads_trigger(value: &Value) -> bool {
-    match value {
-        Value::Object(map) => {
-            map.get("path")
-                .and_then(Value::as_str)
-                .is_some_and(|p| p == "trigger" || p.starts_with("trigger."))
-                || map.iter().any(|(k, v)| k != "where" && reads_trigger(v))
+fn reads_mutable_trigger(kind: &NodeKind, raw: &Value) -> bool {
+    match kind {
+        NodeKind::Branch { .. } => reads_condition(&raw["condition"]),
+        NodeKind::Switch { .. } => {
+            let selector = |v: &Value| {
+                [
+                    "condition",
+                    "when",
+                    "expression",
+                    "expr",
+                    "value",
+                    "input",
+                    "selector",
+                    "on",
+                ]
+                .iter()
+                .any(|&key| v.get(key).is_some_and(reads_condition))
+            };
+            selector(raw) || array(&raw["cases"]).iter().any(selector)
         }
-        Value::Array(items) => items.iter().any(reads_trigger),
+        NodeKind::ConnectTool { .. } => reads_template(&raw["args"]),
+        NodeKind::Approval { .. } => ["target", "subject", "amountCents", "currency", "input"]
+            .iter()
+            .any(|&key| reads_template(&raw[key])),
         _ => false,
     }
 }
 
+fn reads_condition(value: &Value) -> bool {
+    if value.get("op").is_none() {
+        return reads_template(value);
+    }
+    // Quantifier predicates resolve paths relative to their current element.
+    value
+        .get("path")
+        .and_then(Value::as_str)
+        .is_some_and(expr::mutable_trigger_path)
+        || value.get("child").is_some_and(reads_condition)
+        || array(&value["children"]).iter().any(reads_condition)
+}
+
+fn reads_template(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => match map.get("$expr").and_then(Value::as_str) {
+            Some(source) => expr::parse_expr(source).is_ok_and(|expr| expr.reads_mutable_trigger()),
+            None => map.values().any(reads_template),
+        },
+        Value::Array(items) => items.iter().any(reads_template),
+        _ => false,
+    }
+}
+
+#[derive(Clone)]
+struct Incoming {
+    src: usize,
+    item: bool,
+    is_error: bool,
+}
+
 struct Graph {
     out: Vec<Vec<usize>>,
-    incoming: Vec<Vec<(usize, bool)>>,
+    incoming: Vec<Vec<Incoming>>,
 }
 
 impl Graph {
@@ -308,6 +396,11 @@ impl Graph {
                 );
                 return graph;
             }
+            let branched: BTreeSet<_> = edges
+                .iter()
+                .filter(|e| e.port.starts_with("branch_"))
+                .map(|e| &e.from)
+                .collect();
             let mut seen = BTreeSet::new();
             for (i, e) in edges.iter().enumerate() {
                 let path = format!("{}edges[{i}]", scope.path.trim_end_matches("nodes"));
@@ -332,7 +425,7 @@ impl Graph {
                 let valid = if from == entry {
                     e.port == "out" || (scope.in_loop && e.port == "item")
                 } else {
-                    port(&nodes[from].kind, &e.port)
+                    port(&nodes[from].kind, &e.port, branched.contains(&e.from))
                 };
                 if !valid || !(1..=64).contains(&e.port.chars().count()) {
                     report.error(
@@ -342,16 +435,16 @@ impl Graph {
                         "Unknown outgoing port.",
                     );
                 }
-                graph.add(from, to, e.port == "item");
+                graph.add(from, to, &e.port);
             }
             // The first inline node is the implicit entry when a body declares
             // internal edges only.
             if scope.in_loop && entry > 0 && graph.out[entry].is_empty() {
-                graph.add(entry, 0, true);
+                graph.add(entry, 0, "item");
             }
         } else {
             for i in 0..entry {
-                graph.add(if i == 0 { entry } else { i - 1 }, i, false);
+                graph.add(if i == 0 { entry } else { i - 1 }, i, "out");
             }
         }
 
@@ -378,9 +471,13 @@ impl Graph {
             incoming: vec![vec![]; size + 1],
         }
     }
-    fn add(&mut self, from: usize, to: usize, item: bool) {
+    fn add(&mut self, from: usize, to: usize, port: &str) {
         self.out[from].push(to);
-        self.incoming[to].push((from, item));
+        self.incoming[to].push(Incoming {
+            src: from,
+            item: port == "item",
+            is_error: port == "error",
+        });
     }
     fn order(&self) -> Vec<usize> {
         let mut counts: Vec<_> = self.incoming.iter().map(Vec::len).collect();
@@ -405,9 +502,9 @@ mod tests {
     #[test]
     fn cycle_in_disconnected_component() {
         let mut graph = Graph::new(3);
-        graph.add(3, 2, false);
-        graph.add(0, 1, false);
-        graph.add(1, 0, false);
+        graph.add(3, 2, "out");
+        graph.add(0, 1, "out");
+        graph.add(1, 0, "out");
         assert_eq!(graph.order(), vec![3, 2]);
     }
 }

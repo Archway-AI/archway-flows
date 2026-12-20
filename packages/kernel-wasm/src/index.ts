@@ -1,3 +1,5 @@
+export const MAX_WASM_INPUT_BYTES = 16 * 1024 * 1024;
+
 export type Severity = "warning" | "error";
 
 export interface ValidationIssue {
@@ -14,8 +16,15 @@ export interface ValidationReport {
   warnings: ValidationIssue[];
 }
 
+export interface ValidateFlowOptions {
+  strictTools?: boolean;
+}
+
 export interface FlowsKernel {
   validateFlow(flow: unknown): ValidationReport;
+  validateFlowWithSchemas(
+    flow: unknown, schemas: Record<string, unknown>, opts?: ValidateFlowOptions,
+  ): ValidationReport;
   evaluateFilter(filter: unknown, ctx: unknown): boolean;
   evaluateExpr(expr: string, ctx: unknown): unknown;
   canonicalJson(value: unknown): string;
@@ -41,6 +50,7 @@ type Envelope<T> =
 
 type Operation =
   | "validate_flow_json"
+  | "validate_flow_with_schemas_json"
   | "eval_filter_json"
   | "eval_expr_json"
   | "canonicalize_json"
@@ -53,55 +63,124 @@ type KernelExports = Record<Operation, (ptr: number, len: number) => bigint> & {
   dealloc(ptr: number, len: number): void;
 };
 
-function checkString(value: string) {
-  // In Unicode mode a valid pair is one code point outside this range.
-  if (/[\uD800-\uDFFF]/u.test(value)) {
-    throw new KernelError("INVALID_UNICODE", "JSON contains a lone UTF-16 surrogate");
-  }
+function tooLarge(): never {
+  throw new KernelError("INPUT_TOO_LARGE", "Kernel input exceeds 100,000 values or 16 MiB");
 }
 
-// Take a snapshot so getters and toJSON cannot alter checked values during
-// serialization. Bound the walk by serde_json's container depth limit.
-function checkedJson(value: unknown, depth = 0): unknown {
-  if (value === null || typeof value === "boolean") return value;
-  if (typeof value === "string") {
-    checkString(value);
-    return value;
+function canonicalProperties(value: object): PropertyDescriptorMap {
+  const proto = Object.getPrototypeOf(value);
+  if (Array.isArray(value) ? proto !== Array.prototype : proto !== Object.prototype && proto !== null) {
+    throw new KernelError("INVALID_JSON", "Expected a plain object or array");
   }
-  if (typeof value === "number") {
-    if (!Number.isFinite(value) || Object.is(value, -0) || Math.abs(value) > Number.MAX_SAFE_INTEGER) {
-      throw new KernelError("INVALID_NUMBER", "Number cannot cross the kernel JSON boundary");
+  if (Object.getOwnPropertySymbols(value).length) {
+    throw new KernelError("INVALID_JSON", "Symbol keys cannot be serialized");
+  }
+  const properties = Object.getOwnPropertyDescriptors(value);
+  if (Array.isArray(value) && Object.keys(properties).length !== value.length + 1) {
+    throw new KernelError("INVALID_JSON", "Expected an array with only dense indices");
+  }
+  return properties;
+}
+
+function dataValue(desc: PropertyDescriptor | undefined): unknown {
+  if (!desc?.enumerable || !("value" in desc)) {
+    throw new KernelError("INVALID_JSON", "Expected an enumerable data property");
+  }
+  return desc.value;
+}
+
+function checkedJson(input: unknown, strict: boolean): unknown {
+  const ancestors = new Set<object>();
+  let remaining = 100_000;
+  let characters = MAX_WASM_INPUT_BYTES;
+
+  function checkString(value: string) {
+    characters -= value.length;
+    if (characters < 0) tooLarge();
+    if (/[\uD800-\uDFFF]/u.test(value)) {
+      throw new KernelError("INVALID_UNICODE", "JSON contains a lone UTF-16 surrogate");
     }
-    return value;
   }
-  if (typeof value !== "object") {
-    throw new KernelError("INVALID_JSON", "Expected a JSON value");
+
+  function visit(value: unknown, depth: number): unknown {
+    if (--remaining < 0) tooLarge();
+    if (value === null || typeof value === "boolean") return value;
+    if (typeof value === "string") {
+      checkString(value);
+      return value;
+    }
+    if (typeof value === "number") {
+      if (!Number.isFinite(value) ||
+          (strict && (Object.is(value, -0) || Math.abs(value) > Number.MAX_SAFE_INTEGER))) {
+        throw new KernelError("INVALID_NUMBER", "Number cannot cross the kernel JSON boundary");
+      }
+      return value;
+    }
+    if (typeof value !== "object") {
+      throw new KernelError("INVALID_JSON", "Expected a JSON value");
+    }
+    if (depth >= 127 || ancestors.has(value)) {
+      throw new KernelError("INVALID_JSON", "Cyclic or excessively nested JSON");
+    }
+    ancestors.add(value);
+    if (Array.isArray(value) && value.length > remaining) tooLarge();
+    const properties = strict ? canonicalProperties(value) : undefined;
+    if (Array.isArray(value)) {
+      const items: unknown[] = [];
+      for (let i = 0; i < value.length; i++) {
+        const child = properties ? dataValue(properties[i]) : value[i];
+        items.push(visit(child, depth + 1));
+      }
+      ancestors.delete(value);
+      return items;
+    }
+    const out: Record<string, unknown> = Object.create(null);
+    for (const key of Object.keys(properties ?? value)) {
+      checkString(key);
+      const child = properties ? dataValue(properties[key]) : (value as Record<string, unknown>)[key];
+      out[key] = visit(child, depth + 1);
+    }
+    ancestors.delete(value);
+    return out;
   }
-  if (depth >= 127) {
-    throw new KernelError("INVALID_JSON", "JSON nesting limit exceeded");
-  }
-  if (Array.isArray(value)) {
-    return Array.from(value, item => checkedJson(item, depth + 1));
-  }
-  const out: Record<string, unknown> = Object.create(null);
-  for (const [key, item] of Object.entries(value)) {
-    checkString(key);
-    out[key] = checkedJson(item, depth + 1);
-  }
-  return out;
+
+  return visit(input, 0);
 }
 
-function wrap(wasm: KernelExports): FlowsKernel {
+function wrap(wasm: KernelExports, onTrap?: () => void): FlowsKernel {
   const encoder = new TextEncoder();
   const decoder = new TextDecoder("utf-8", { fatal: true });
+  let poisoned = false;
+
+  function checkInstance() {
+    if (poisoned) throw new KernelError("KERNEL_TRAPPED", "Kernel instance has trapped");
+  }
+
+  function invoke<T>(run: () => T): T {
+    checkInstance();
+    try {
+      return run();
+    } catch (error) {
+      if (!(error instanceof WebAssembly.RuntimeError)) throw error;
+      poisoned = true;
+      onTrap?.();
+      throw new KernelError("KERNEL_TRAPPED", "Kernel instance trapped");
+    }
+  }
 
   function call<T>(operation: Operation, input: unknown): T {
-    const bytes = encoder.encode(JSON.stringify(checkedJson(input)));
-    const ptr = wasm.alloc(bytes.length) >>> 0;
+    checkInstance();
+    const strict = operation === "canonicalize_json" ||
+      operation === "canonical_digest_json" || operation === "tool_digest_json";
+    const json = JSON.stringify(checkedJson(input, strict));
+    if (json.length > MAX_WASM_INPUT_BYTES) tooLarge();
+    const bytes = encoder.encode(json);
+    if (bytes.length > MAX_WASM_INPUT_BYTES) tooLarge();
+    const ptr = invoke(() => wasm.alloc(bytes.length)) >>> 0;
     if (!ptr) throw new KernelError("ALLOCATION_FAILED", "Cannot allocate kernel input");
     try {
       new Uint8Array(wasm.memory.buffer, ptr, bytes.length).set(bytes);
-      const packed = BigInt.asUintN(64, wasm[operation](ptr, bytes.length));
+      const packed = BigInt.asUintN(64, invoke(() => wasm[operation](ptr, bytes.length)));
       const out = Number(packed >> 32n);
       const len = Number(packed & 0xffffffffn);
       if (!out) throw new KernelError("ALLOCATION_FAILED", "Cannot allocate kernel output");
@@ -112,15 +191,24 @@ function wrap(wasm: KernelExports): FlowsKernel {
         if (!result.ok) throw new KernelError(result.error.code, result.error.message);
         return result.value;
       } finally {
-        wasm.dealloc(out, len);
+        invoke(() => wasm.dealloc(out, len));
       }
     } finally {
-      wasm.dealloc(ptr, bytes.length);
+      if (!poisoned) invoke(() => wasm.dealloc(ptr, bytes.length));
     }
   }
 
   return {
     validateFlow: flow => call<ValidationReport>("validate_flow_json", flow),
+    validateFlowWithSchemas: (flow, schemas, options) => {
+      const normalized = options && typeof options === "object" && !Array.isArray(options) &&
+        "strictTools" in options && options.strictTools === undefined
+        ? { ...options, strictTools: false }
+        : options ?? {};
+      return call<ValidationReport>("validate_flow_with_schemas_json", {
+        flow, schemas, options: normalized,
+      });
+    },
     evaluateFilter: (filter, context) => call<boolean>("eval_filter_json", { filter, context }),
     evaluateExpr: (expr, context) => call("eval_expr_json", { expr, context }),
     canonicalJson: value => call<string>("canonicalize_json", value),
@@ -169,25 +257,41 @@ async function findWasm(): Promise<BufferSource> {
   throw new KernelError("WASM_NOT_FOUND", "Build flows-kernel for wasm32-unknown-unknown or supply a source");
 }
 
-/** Instantiate an independent kernel. All methods are synchronous once loaded. */
-export async function loadKernel(source?: KernelSource): Promise<FlowsKernel> {
+async function instantiate(source?: KernelSource, onTrap?: () => void): Promise<FlowsKernel> {
   const bytes = source === undefined ? await findWasm() : await readSource(source);
   const { instance } = await WebAssembly.instantiate(bytes);
-  return wrap(instance.exports as KernelExports);
+  return wrap(instance.exports as KernelExports, onTrap);
+}
+
+/** Instantiate an independent kernel. All methods are synchronous once loaded. */
+export function loadKernel(source?: KernelSource): Promise<FlowsKernel> {
+  return instantiate(source);
 }
 
 let singleton: Promise<FlowsKernel> | undefined;
 
 /** Share in-flight initialization as well as the resulting instance. */
 export function initKernel(source?: KernelSource): Promise<FlowsKernel> {
-  return singleton ??= loadKernel(source).catch(error => {
-    singleton = undefined;
+  if (singleton) return singleton;
+  function invalidate() {
+    if (singleton === pending) singleton = undefined;
+  }
+  const pending = instantiate(source, invalidate).catch(error => {
+    invalidate();
     throw error;
   });
+  singleton = pending;
+  return pending;
 }
 
 export async function validateFlow(flow: unknown): Promise<ValidationReport> {
   return (await initKernel()).validateFlow(flow);
+}
+
+export async function validateFlowWithSchemas(
+  flow: unknown, schemas: Record<string, unknown>, opts?: ValidateFlowOptions,
+): Promise<ValidationReport> {
+  return (await initKernel()).validateFlowWithSchemas(flow, schemas, opts);
 }
 
 export async function evaluateFilter(filter: unknown, ctx: unknown): Promise<boolean> {

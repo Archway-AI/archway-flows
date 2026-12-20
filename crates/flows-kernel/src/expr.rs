@@ -6,7 +6,11 @@ use std::collections::BTreeSet;
 use serde_json::{Number, Value};
 use thiserror::Error;
 
-use crate::{canonical::CANONICAL_MAX_BYTES, filter::valid_segment, ir::valid_id};
+use crate::{
+    canonical::{self, CANONICAL_MAX_BYTES, CanonicalError},
+    filter::valid_segment,
+    ir::valid_id,
+};
 
 pub const MAX_EXPR_LEN: usize = 2048;
 pub const MAX_EXPR_DEPTH: usize = 32;
@@ -22,9 +26,64 @@ pub struct Expr {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 struct References {
-    steps: BTreeSet<String>,
+    steps: BTreeSet<StepRef>,
     trigger: bool,
+    mutable_trigger: bool,
     in_loop: bool,
+    literal: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct StepRef {
+    pub step_id: String,
+    pub field: StepField,
+    pub in_coalesce: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum StepField {
+    Output,
+    Error,
+    Other,
+}
+
+impl Expr {
+    pub(crate) fn step_refs(&self) -> &BTreeSet<StepRef> {
+        &self.references.steps
+    }
+
+    pub(crate) fn reads_mutable_trigger(&self) -> bool {
+        self.references.mutable_trigger
+    }
+
+    pub(crate) fn has_literal(&self) -> bool {
+        self.references.literal
+    }
+
+    pub(crate) fn is_dynamic(&self) -> bool {
+        self.references.trigger || self.references.in_loop || !self.references.steps.is_empty()
+    }
+}
+
+pub(crate) fn mutable_trigger_path(path: &str) -> bool {
+    let Some(field) = path.strip_prefix("trigger.") else {
+        return path == "trigger";
+    };
+    if matches!(
+        field,
+        "event_name"
+            | "eventName"
+            | "type"
+            | "timestamp"
+            | "occurred_at"
+            | "occurredAt"
+            | "idempotency_key"
+            | "idempotencyKey"
+    ) {
+        return false;
+    }
+    let last = field.rsplit('.').next().unwrap();
+    last != "id" && !last.ends_with("_id") && !last.ends_with("Id")
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -56,7 +115,7 @@ pub enum ExprError {
 }
 
 pub fn extract_step_refs(expr: &Expr) -> BTreeSet<String> {
-    expr.references.steps.clone()
+    expr.step_refs().iter().map(|r| r.step_id.clone()).collect()
 }
 
 pub fn expr_uses_trigger(expr: &Expr) -> bool {
@@ -76,7 +135,7 @@ pub fn parse_expr(input: &str) -> Result<Expr, ExprError> {
         nodes: 0,
         references: References::default(),
     };
-    let root = parser.term(1)?;
+    let root = parser.term(1, false)?;
     if !parser.rest.trim().is_empty() {
         return Err(ExprError::Syntax("unexpected trailing input"));
     }
@@ -102,7 +161,7 @@ impl Parser<'_> {
         }
     }
 
-    fn term(&mut self, depth: usize) -> Result<Term, ExprError> {
+    fn term(&mut self, depth: usize, in_coalesce: bool) -> Result<Term, ExprError> {
         if depth > MAX_EXPR_DEPTH {
             return Err(ExprError::Limit("depth"));
         }
@@ -112,6 +171,7 @@ impl Parser<'_> {
         }
         self.rest = self.rest.trim_start();
         if let Some(quote @ ('\'' | '"')) = self.rest.chars().next() {
+            self.references.literal = true;
             return self.string(quote);
         }
         let end = self
@@ -139,8 +199,9 @@ impl Parser<'_> {
                 }
                 Value::Number(number)
             }
-            _ => return self.path(token),
+            _ => return self.path(token, in_coalesce),
         };
+        self.references.literal = true;
         Ok(Term::Literal(literal))
     }
 
@@ -168,12 +229,12 @@ impl Parser<'_> {
     }
 
     fn call(&mut self, name: &str, depth: usize) -> Result<Term, ExprError> {
-        let first = self.term(depth + 1)?;
+        let first = self.term(depth + 1, name == "coalesce")?;
         let term = match name {
             "concat" | "coalesce" => {
                 let mut args = vec![first];
                 while self.consume(',') {
-                    args.push(self.term(depth + 1)?);
+                    args.push(self.term(depth + 1, name == "coalesce")?);
                 }
                 if name == "concat" {
                     Term::Concat(args)
@@ -199,15 +260,26 @@ impl Parser<'_> {
         Ok(term)
     }
 
-    fn path(&mut self, token: &str) -> Result<Term, ExprError> {
+    fn path(&mut self, token: &str, in_coalesce: bool) -> Result<Term, ExprError> {
         let parts: Vec<_> = token.split('.').collect();
         if !parts.iter().all(|part| valid_segment(part)) {
             return Err(ExprError::Syntax("invalid or blocked path segment"));
         }
         match parts.as_slice() {
-            ["trigger", ..] => self.references.trigger = true,
+            ["trigger", ..] => {
+                self.references.trigger = true;
+                self.references.mutable_trigger |= mutable_trigger_path(token);
+            }
             ["steps", id, ..] if valid_id(id) => {
-                self.references.steps.insert((*id).to_owned());
+                self.references.steps.insert(StepRef {
+                    step_id: (*id).to_owned(),
+                    field: match parts.get(2) {
+                        Some(&"output") => StepField::Output,
+                        Some(&"error") => StepField::Error,
+                        _ => StepField::Other,
+                    },
+                    in_coalesce,
+                });
             }
             ["vars", _, ..] => {}
             ["loop", "item", ..] | ["loop", "index"] => self.references.in_loop = true,
@@ -243,7 +315,7 @@ impl Term {
             Self::Concat(args) => {
                 let mut output = String::new();
                 for arg in args {
-                    let piece = stringify(arg.eval(ctx)?);
+                    let piece = stringify(arg.eval(ctx)?)?;
                     if piece.len() > CANONICAL_MAX_BYTES - output.len() {
                         return Err(ExprError::Limit("string output"));
                     }
@@ -279,7 +351,7 @@ impl Unary {
                     text.to_uppercase()
                 }))
             }
-            Self::Str => Ok(Value::String(stringify(value))),
+            Self::Str => stringify(value).map(Value::String),
             Self::Int => integer(&value).map(Value::from).ok_or(ExprError::Argument(
                 "int requires a whole number in i64 range or a boolean",
             )),
@@ -287,12 +359,30 @@ impl Unary {
     }
 }
 
-fn stringify(value: Value) -> String {
+fn stringify(value: Value) -> Result<String, ExprError> {
     match value {
-        Value::Null => String::new(),
-        Value::String(s) => s,
-        Value::Number(n) if n.is_f64() => n.to_string().trim_end_matches(".0").to_owned(),
-        other => other.to_string(),
+        Value::Null => Ok(String::new()),
+        Value::String(s) if s.len() > CANONICAL_MAX_BYTES => Err(ExprError::Limit("string output")),
+        Value::String(s) => Ok(s),
+        Value::Number(n) if !n.is_f64() => Ok(n.to_string()),
+        Value::Number(n) if n.as_f64() == Some(0.0) => Ok("0".into()),
+        Value::Number(n)
+            if n.as_f64()
+                .is_some_and(|x| x.abs() > canonical::MAX_SAFE_INTEGER as f64) =>
+        {
+            let x = n.as_f64().unwrap();
+            Ok(if x.abs() < 1e21 {
+                x.to_string()
+            } else {
+                n.to_string()
+            })
+        }
+        other => canonical::canonicalize_json(&other).map_err(|err| match err {
+            CanonicalError::Depth => ExprError::Limit("JSON depth"),
+            CanonicalError::Values => ExprError::Limit("JSON value count"),
+            CanonicalError::Bytes => ExprError::Limit("string output"),
+            _ => ExprError::Argument("value cannot be represented as canonical JSON"),
+        }),
     }
 }
 
@@ -389,6 +479,52 @@ mod tests {
                 matches!(eval(source), Err(ExprError::Argument(_))),
                 "{source}"
             );
+        }
+    }
+
+    #[test]
+    fn stringify_uses_canonical_json_and_preserves_scalar_integers() {
+        for (arg, expected) in [
+            ("1e-6", "0.000001"),
+            ("-0.0", "0"),
+            ("3.0", "3"),
+            ("1e20", "100000000000000000000"),
+            ("1e21", "1e+21"),
+            ("18446744073709551615", "18446744073709551615"),
+            ("-9223372036854775808", "-9223372036854775808"),
+        ] {
+            assert_eq!(eval(&format!("str({arg})")), Ok(json!(expected)));
+        }
+        let mut value = json!([{"\u{e000}":3.0,"😀":1e-6}]);
+        for source in ["str(trigger)", "concat(trigger)"] {
+            let expr = parse_expr(source).unwrap();
+            assert_eq!(
+                eval_expr(&expr, &json!({"trigger":value})),
+                Ok(json!("[{\"😀\":0.000001,\"\u{e000}\":3}]"))
+            );
+        }
+        for _ in 0..64 {
+            value = Value::Array(vec![value]);
+        }
+        for source in ["str(trigger)", "concat(trigger)"] {
+            let expr = parse_expr(source).unwrap();
+            assert!(matches!(
+                eval_expr(&expr, &json!({"trigger":value})),
+                Err(ExprError::Limit(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn structured_string_output_limits_are_expression_errors() {
+        let expr = parse_expr("str(trigger)").unwrap();
+        for value in [
+            Value::Array(vec![Value::Null; canonical::CANONICAL_MAX_VALUES]),
+            json!(["x".repeat(CANONICAL_MAX_BYTES)]),
+        ] {
+            let mut ctx = json!({});
+            ctx["trigger"] = value;
+            assert!(matches!(eval_expr(&expr, &ctx), Err(ExprError::Limit(_))));
         }
     }
 
