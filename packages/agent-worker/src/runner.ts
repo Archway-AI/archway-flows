@@ -1,0 +1,108 @@
+import { randomBytes } from 'node:crypto';
+import { canonicalizeJson, scanRawSecrets } from '@archwayai/flows-config';
+import { isObject, matchesJsonSchema, validateJsonSchema, type JsonSchema } from './json-schema.js';
+import { AGENT_ERROR_CODES, AgentError, type AgentErrorCode, type AgentModelProvider, type ModelMessage, type ModelToolDefinition } from './provider.js';
+import { assertNoSelfApprovalInArgs, isSelfApprovalForbidden, type AgentToolContext, type AgentToolExecutor, type AgentWarrant } from './connect-tools.js';
+import { sanitizeTelemetryAttributes, sanitizeTelemetryString, type OtelSpan, type OtelSpanExporter } from './otel.js';
+import { assertSafeObject, raceAbort } from './util.js';
+export interface AgentRunRequest { orgId: string; connectProfileSlug: string; instructions: string; input?: unknown; allowedTools: string[]; maxSteps: number; timeoutMs: number; maxTotalTokens?: number; outputSchema: JsonSchema; allowGovernedWrites?: boolean; warrant?: AgentWarrant; schemaHashes?: Record<string, string>; maxToolOutputBytes?: number; preloadToolSchemas?: boolean; toolResultSecretPolicy?: 'redact' | 'fail_closed'; model?: string; workflowId?: string; nodeId?: string; maxOutputTokens?: number; temperature?: number }
+export interface AgentWorkerDeps { provider: AgentModelProvider; toolExecutor: AgentToolExecutor; otelExporter?: OtelSpanExporter }
+export interface AgentToolAuditEntry { step: number; tool: string; ok: boolean; errorCode?: AgentErrorCode; durationMs: number }
+export interface AgentUsage { steps: number; inputTokens: number; outputTokens: number; durationMs: number }
+export type AgentRunResult = { ok: true; output: unknown; usage: AgentUsage; toolAudit: AgentToolAuditEntry[]; traceId: string } | { ok: false; code: AgentErrorCode; message: string; usage: AgentUsage; toolAudit: AgentToolAuditEntry[]; traceId: string };
+const tokenCount = (n: unknown): n is number => Number.isSafeInteger(n) && Number(n) >= 0;
+const validInt = (n: unknown, min: number, max: number): boolean => Number.isSafeInteger(n) && Number(n) >= min && Number(n) <= max;
+const id = (bytes: number): string => randomBytes(bytes).toString('hex');
+const nowNano = () => (BigInt(Date.now()) * 1_000_000n).toString();
+export async function runBoundedAgent(request: AgentRunRequest, deps: AgentWorkerDeps): Promise<AgentRunResult> {
+  const started = Date.now(), traceId = id(16), rootId = id(8); const usage: AgentUsage = { steps: 0, inputTokens: 0, outputTokens: 0, durationMs: 0 }; const toolAudit: AgentToolAuditEntry[] = []; const spans: OtelSpan[] = [];
+  const root: OtelSpan = { traceId, spanId: rootId, name: 'flows.agent.run', startTimeUnixNano: nowNano(), endTimeUnixNano: '', attributes: {} };
+  const resolvedModel = typeof request?.model === 'string' && request.model.trim() ? request.model.trim() : (deps.provider.defaultModel?.trim() ?? '');
+  const base = (): Record<string, string | number> => ({ 'gen_ai.system': deps.provider.system ?? 'unknown', 'gen_ai.request.model': resolvedModel, 'archway.org_id': typeof request?.orgId === 'string' ? request.orgId : '', 'archway.workflow_id': typeof request?.workflowId === 'string' ? request.workflowId : '', 'archway.node_id': typeof request?.nodeId === 'string' ? request.nodeId : '', 'archway.connect_profile_slug': typeof request?.connectProfileSlug === 'string' ? request.connectProfileSlug : '', 'archway.agent.steps': usage.steps });
+  const child = (name: string, attributes: OtelSpan['attributes']): OtelSpan => ({ traceId, spanId: id(8), parentSpanId: rootId, name, startTimeUnixNano: nowNano(), endTimeUnixNano: '', attributes: sanitizeTelemetryAttributes({ ...base(), ...attributes }) });
+  let timer: ReturnType<typeof setTimeout> | undefined; const controller = new AbortController();
+  try {
+    const bad = () => { throw new AgentError('AGENT_MODEL_ERROR', 'Invalid agent request'); };
+    if (!isObject(request) || typeof request.orgId !== 'string' || !/^[^\s\x00-\x1f\x7f]{1,128}$/.test(request.orgId) || typeof request.connectProfileSlug !== 'string' || !/^[a-z][a-z0-9_-]{1,62}$/.test(request.connectProfileSlug) || typeof request.instructions !== 'string' || !request.instructions.trim() || !Array.isArray(request.allowedTools) || request.allowedTools.length < 1 || request.allowedTools.length > 64 || request.allowedTools.some(n => typeof n !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(n)) || !validInt(request.maxSteps, 1, 25) || !validInt(request.timeoutMs, 100, 300_000) || !validInt(request.maxTotalTokens ?? 32_000, 1, 250_000) || !validInt(request.maxToolOutputBytes ?? 65_536, 1, 524_288) || (request.maxOutputTokens !== undefined && !validInt(request.maxOutputTokens, 1, 250_000)) || (request.temperature !== undefined && (typeof request.temperature !== 'number' || !Number.isFinite(request.temperature) || request.temperature < 0 || request.temperature > 2)) || (request.allowGovernedWrites !== undefined && typeof request.allowGovernedWrites !== 'boolean') || (request.preloadToolSchemas !== undefined && typeof request.preloadToolSchemas !== 'boolean') || (request.toolResultSecretPolicy !== undefined && !['redact', 'fail_closed'].includes(request.toolResultSecretPolicy)) || (request.model !== undefined && (typeof request.model !== 'string' || !request.model.trim())) || !resolvedModel) bad();
+    const allowedTools = [...new Set(request.allowedTools)];
+    if (allowedTools.some(name => isSelfApprovalForbidden(name))) throw new AgentError('AGENT_SELF_APPROVAL_BLOCKED', 'Self-approval is forbidden');
+    if (!validateJsonSchema(request.outputSchema)) throw new AgentError('AGENT_OUTPUT_SCHEMA_INVALID', 'Invalid output schema');
+    if (request.schemaHashes !== undefined && (!isObject(request.schemaHashes) || Object.entries(request.schemaHashes).some(([k, v]) => !allowedTools.includes(k) || typeof v !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(v)))) bad();
+    if (scanRawSecrets(allowedTools).length || scanRawSecrets(request.instructions).length || scanRawSecrets(request.input).length) throw new AgentError('AGENT_SECRET_DETECTED', 'Request contains a secret');
+    if (request.input !== undefined) { try { canonicalizeJson(request.input); } catch { bad(); } if (!assertSafeObject(request.input)) bad(); }
+    const ctx: AgentToolContext = { orgId: request.orgId, connectProfileSlug: request.connectProfileSlug, allowedTools, schemaHashes: request.schemaHashes, allowGovernedWrites: request.allowGovernedWrites, warrant: request.warrant, maxToolOutputBytes: request.maxToolOutputBytes, toolResultSecretPolicy: request.toolResultSecretPolicy };
+    timer = setTimeout(() => controller.abort(), request.timeoutMs);
+    let tools: ModelToolDefinition[] = allowedTools.map(name => ({ name, parameters: { type: 'object', additionalProperties: true } }));
+    if (request.preloadToolSchemas) {
+      const listed = await raceAbort(deps.toolExecutor.listTools(ctx, controller.signal), controller.signal);
+      tools = listed.filter(t => allowedTools.includes(t.name) && !isSelfApprovalForbidden(t.name) && (request.allowGovernedWrites === true || (t.annotations?.readOnlyHint === true && t.annotations?.destructiveHint !== true)) && !scanRawSecrets(t).length && validateJsonSchema(t.inputSchema ?? { type: 'object' })).map(t => ({ name: t.name, description: t.description, parameters: t.inputSchema ?? { type: 'object' } }));
+    }
+    const messages: ModelMessage[] = [{ role: 'system', content: request.instructions }, { role: 'user', content: JSON.stringify(request.input ?? null) }];
+    while (true) {
+      if (controller.signal.aborted) throw new AgentError('AGENT_TIMEOUT', 'Agent timed out');
+      if (usage.steps >= request.maxSteps) throw new AgentError('AGENT_MAX_STEPS_EXCEEDED', 'Agent step limit exceeded');
+      usage.steps++;
+      const chat = child('gen_ai.chat', {}); let response;
+      try {
+        response = await raceAbort(deps.provider.complete({ model: resolvedModel, messages, tools, outputSchema: request.outputSchema, maxOutputTokens: request.maxOutputTokens, temperature: request.temperature }, controller.signal), controller.signal);
+        chat.status = { code: 1 };
+      } catch (e) {
+        const error = e instanceof AgentError && AGENT_ERROR_CODES.includes(e.code) ? e : new AgentError('AGENT_MODEL_ERROR', 'Model request failed');
+        chat.status = { code: 2, message: error.code };
+        chat.attributes = sanitizeTelemetryAttributes({ ...chat.attributes, 'error.type': error.code });
+        throw error;
+      } finally { chat.endTimeUnixNano = nowNano(); spans.push(chat); }
+      if (!response || !isObject(response.usage) || !tokenCount(response.usage.inputTokens) || !tokenCount(response.usage.outputTokens)) throw new AgentError('AGENT_MODEL_ERROR', 'Invalid model usage');
+      usage.inputTokens += response.usage.inputTokens; usage.outputTokens += response.usage.outputTokens;
+      chat.attributes = sanitizeTelemetryAttributes({ ...chat.attributes, 'gen_ai.usage.input_tokens': response.usage.inputTokens, 'gen_ai.usage.output_tokens': response.usage.outputTokens, 'gen_ai.response.finish_reasons': [String(response.finishReason)] });
+      if (usage.inputTokens + usage.outputTokens > (request.maxTotalTokens ?? 32_000)) throw new AgentError('AGENT_TOKEN_BUDGET_EXCEEDED', 'Token budget exceeded');
+      if (typeof response.content === 'string' && scanRawSecrets(response.content).length) throw new AgentError('AGENT_SECRET_DETECTED', 'Model output contains a secret');
+      if (response.toolCalls?.length) {
+        if (usage.steps >= request.maxSteps) throw new AgentError('AGENT_MAX_STEPS_EXCEEDED', 'Agent step limit exceeded');
+        messages.push({ role: 'assistant', content: response.content, toolCalls: response.toolCalls });
+        for (const call of response.toolCalls) {
+          const span = child('gen_ai.execute_tool', { 'gen_ai.tool.name': call.name, 'gen_ai.tool.call.id': call.id }); const start = Date.now();
+          try {
+            if (controller.signal.aborted) throw new AgentError('AGENT_TIMEOUT', 'Agent timed out');
+            if (isSelfApprovalForbidden(call.name)) throw new AgentError('AGENT_SELF_APPROVAL_BLOCKED', 'Self-approval is forbidden');
+            assertNoSelfApprovalInArgs(call.arguments);
+            if (!allowedTools.includes(call.name)) throw new AgentError('AGENT_TOOL_NOT_ALLOWED', 'Tool is not allowed');
+            if (!isObject(call.arguments) || !assertSafeObject(call.arguments) || scanRawSecrets(call.arguments).length) throw new AgentError('AGENT_SECRET_DETECTED', 'Tool arguments rejected');
+            const result = await raceAbort(deps.toolExecutor.callTool(ctx, call, controller.signal), controller.signal);
+            if (scanRawSecrets(result).length) throw new AgentError('AGENT_SECRET_DETECTED', 'Tool result rejected');
+            span.status = { code: result.isError ? 2 : 1 };
+            toolAudit.push({ step: usage.steps, tool: sanitizeTelemetryString(call.name), ok: !result.isError, durationMs: Date.now() - start });
+            messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content: result.content });
+          } catch (e) {
+            const error = e instanceof AgentError && AGENT_ERROR_CODES.includes(e.code) ? e : new AgentError('AGENT_MODEL_ERROR', 'Tool call failed');
+            span.status = { code: 2, message: error.code };
+            span.attributes = sanitizeTelemetryAttributes({ ...span.attributes, 'error.type': error.code });
+            toolAudit.push({ step: usage.steps, tool: sanitizeTelemetryString(call.name), ok: false, errorCode: error.code, durationMs: Date.now() - start });
+            if (['AGENT_TOOL_NOT_ALLOWED', 'AGENT_TOOL_NOT_READ_ONLY', 'AGENT_SELF_APPROVAL_BLOCKED', 'AGENT_SECRET_DETECTED', 'AGENT_TENANT_MISMATCH', 'AGENT_TIMEOUT'].includes(error.code)) throw error;
+            messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content: 'Tool call failed' });
+          } finally { span.endTimeUnixNano = nowNano(); spans.push(span); }
+        }
+        continue;
+      }
+      if (response.finishReason !== 'stop' || typeof response.content !== 'string' || !response.content.trim()) throw new AgentError('AGENT_OUTPUT_SCHEMA_INVALID', 'Invalid model output');
+      if (scanRawSecrets(response.content).length) throw new AgentError('AGENT_SECRET_DETECTED', 'Model output contains a secret');
+      let output: unknown; try { output = JSON.parse(response.content.trim()) as unknown; } catch { throw new AgentError('AGENT_OUTPUT_SCHEMA_INVALID', 'Invalid model output'); }
+      if (!assertSafeObject(output)) throw new AgentError('AGENT_OUTPUT_SCHEMA_INVALID', 'Invalid model output');
+      if (scanRawSecrets(output).length) throw new AgentError('AGENT_SECRET_DETECTED', 'Model output contains a secret');
+      if (!matchesJsonSchema(output, request.outputSchema)) throw new AgentError('AGENT_OUTPUT_SCHEMA_INVALID', 'Invalid model output');
+      root.status = { code: 1 }; usage.durationMs = Date.now() - started; return { ok: true, output, usage, toolAudit, traceId };
+    }
+  } catch (e) {
+    const error = e instanceof AgentError && AGENT_ERROR_CODES.includes(e.code) ? e : new AgentError('AGENT_MODEL_ERROR', 'Agent run failed');
+    root.status = { code: 2, message: error.code }; root.attributes = sanitizeTelemetryAttributes({ 'error.type': error.code }); usage.durationMs = Date.now() - started; return { ok: false, code: error.code, message: sanitizeTelemetryString(error.message), usage, toolAudit, traceId };
+  } finally {
+    if (timer) clearTimeout(timer);
+    root.endTimeUnixNano = nowNano(); root.attributes = sanitizeTelemetryAttributes({ ...root.attributes, ...base(), 'gen_ai.usage.input_tokens': usage.inputTokens, 'gen_ai.usage.output_tokens': usage.outputTokens });
+    try {
+      if (deps.otelExporter) {
+        const remaining = typeof request?.timeoutMs === 'number' ? Math.max(1, Math.min(1000, request.timeoutMs - (Date.now() - started))) : 1000;
+        await raceAbort(Promise.resolve(deps.otelExporter.export([root, ...spans])), AbortSignal.timeout(remaining));
+      }
+    } catch {}
+  }
+}
