@@ -25,7 +25,7 @@ pub(crate) fn validate_output(value: &Value) -> Result<(), SandboxError> {
                     if matches!(key.as_str(), "__proto__" | "constructor" | "prototype") {
                         return Err(SandboxError::UnsafeOutputKey);
                     }
-                    secret |= secrets::contains_secret(key);
+                    secret |= key == "$secretRef" || secrets::contains_secret(key);
                     pending.push(child);
                 }
             }

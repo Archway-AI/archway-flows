@@ -64,7 +64,7 @@ fn missing_bindings_refuse_warrant_consumption() {
     for field in ["governedTool", "governedSchemaHash", "governedArgs"] {
         let mut input = governed_input();
         input.as_object_mut().unwrap().remove(field).unwrap();
-        let binding = Binding::resolve(&mut input, &Config::new(), &Value::Null).unwrap();
+        let binding = Binding::resolve(&mut input, &Config::new(), &Value::Null, "org_01").unwrap();
         assert_eq!(
             binding.check(&call()),
             Err("WARRANT_BINDING_MISMATCH"),
@@ -83,7 +83,14 @@ fn normalization_exposes_only_claims_and_consumes_the_exact_approval() {
         "org_01",
         claims["actionId"].as_str().unwrap(),
         claims["payloadSha256"].as_str().unwrap(),
-        Binding::resolve(&mut governed_input(), &Config::new(), &Value::Null).unwrap(),
+        Binding::resolve(
+            &mut governed_input(),
+            &Config::new(),
+            &Value::Null,
+            "org_01",
+        )
+        .unwrap(),
+        "standard",
     )
     .unwrap();
     let public = json!(approved.claims);
@@ -137,7 +144,7 @@ fn bindings_require_all_aliases_and_templated_restrictions_to_agree() {
     let extra = extra.as_object().unwrap();
     let mut input =
         json!({"tool":"note","_governed_schema_hash":"pin","_governed_args":{"x":1,"y":2}});
-    let binding = Binding::resolve(&mut input, extra, &data).unwrap();
+    let binding = Binding::resolve(&mut input, extra, &data, "org_01").unwrap();
     assert_eq!(input["governedTool"], "note");
     assert_eq!(input["governedSchemaHash"], "pin");
     assert_eq!(input["governedArgs"], data["trigger"]["args"]);
@@ -155,11 +162,135 @@ fn bindings_require_all_aliases_and_templated_restrictions_to_agree() {
         let mut changed = input.clone();
         changed[field] = json!("different");
         assert_eq!(
-            Binding::resolve(&mut changed, extra, &data).err(),
+            Binding::resolve(&mut changed, extra, &data, "org_01").err(),
             Some(MISMATCH)
         );
     }
     let mut changed = call();
     changed.args = json!({"x":1,"y":3});
     assert_eq!(binding.check(&changed), Err(MISMATCH));
+}
+
+#[test]
+fn cli_approval_includes_rendered_restrictions_and_rejects_conflicts() {
+    let expected = flows_runner_archd::cli_payload_sha256(
+        "org_01",
+        "flows-runner-org-01",
+        "echo",
+        &["hello".into()],
+    )
+    .unwrap();
+    let data = json!({"trigger":{"argument":"hello","digest":expected}});
+    let extra = json!({
+        "governedCliPayloadSha256":{"$expr":"trigger.digest"},
+        "args":[{"$expr":"trigger.argument"}],
+        "runnerQueue":"flows-runner-org-01"
+    });
+    let mut input = json!({"binaryId":"echo","cliPayloadSha256":expected});
+    let binding =
+        Binding::resolve(&mut input, extra.as_object().unwrap(), &data, "org_01").unwrap();
+    assert_eq!(input["args"], json!(["hello"]));
+    assert_eq!(input["governedCliPayloadSha256"], expected);
+    assert_eq!(binding.cli_payload_sha256.as_ref(), Some(&expected));
+    for (field, value) in [
+        ("args", json!(["different"])),
+        ("args", json!([1])),
+        ("binaryId", json!("other")),
+        ("cliPayloadSha256", json!("mismatch")),
+        ("governedCliPayloadSha256", json!("mismatch")),
+    ] {
+        let mut changed = input.clone();
+        changed[field] = value;
+        assert_eq!(
+            Binding::resolve(&mut changed, &Config::new(), &data, "org_01").err(),
+            Some(MISMATCH)
+        );
+    }
+    input.as_object_mut().unwrap().remove("cliPayloadSha256");
+    input
+        .as_object_mut()
+        .unwrap()
+        .remove("governedCliPayloadSha256");
+    assert_eq!(
+        Binding::resolve(&mut input, &Config::new(), &data, "org_01")
+            .unwrap()
+            .cli_payload_sha256,
+        Some(expected)
+    );
+}
+
+#[test]
+fn cli_and_agent_consume_only_matching_approvals_and_share_replay_protection() {
+    let valid = &crate::ledger::conformance_vectors()["warrants"]["valid"];
+    let claims = &valid["claims"];
+    let data = json!({"steps":{"review":{"output":{"warrant":claims}}}});
+    let reference = serde_json::from_value(json!({"$expr":"steps.review.output.warrant"})).unwrap();
+    let digest = "a".repeat(64);
+    let setup = |risk: &str| {
+        let binding = Binding::resolve(
+            &mut json!({"governedTool":"note","cliPayloadSha256":digest}),
+            &Config::new(),
+            &data,
+            "org_01",
+        )
+        .unwrap();
+        let approved = normalize(
+            valid["expectedToken"].clone(),
+            "org_01",
+            claims["actionId"].as_str().unwrap(),
+            claims["payloadSha256"].as_str().unwrap(),
+            binding,
+            risk,
+        )
+        .unwrap();
+        let mut run = FlowRun::default();
+        run.approvals.insert("review".into(), approved);
+        run
+    };
+
+    let mut run = setup("standard");
+    assert_eq!(
+        run.consume_for_cli(&reference, &data, "org_01", &digest)
+            .err(),
+        Some("CLI_HIGH_RISK_REQUIRED")
+    );
+    assert_eq!(
+        run.consume_for_agent(&reference, &data, "org_01", &["other".into()])
+            .err(),
+        Some(MISMATCH)
+    );
+    let agent = run
+        .consume_for_agent(&reference, &data, "org_01", &["note".into()])
+        .unwrap();
+    assert_eq!(agent.tool, "note");
+    assert_eq!(agent.expires_at, claims["expiresAt"]);
+    assert_eq!(
+        run.consume_for_cli(&reference, &data, "org_01", &digest)
+            .err(),
+        Some("WARRANT_ALREADY_CONSUMED")
+    );
+
+    let mut run = setup("high");
+    assert_eq!(
+        run.consume_for_cli(&reference, &data, "other", &digest)
+            .err(),
+        Some("WARRANT_ORG_MISMATCH")
+    );
+    assert_eq!(
+        run.consume_for_cli(&reference, &data, "org_01", "tampered")
+            .err(),
+        Some("CLI_WARRANT_PAYLOAD_MISMATCH")
+    );
+    let cli = run
+        .consume_for_cli(&reference, &data, "org_01", &digest)
+        .unwrap();
+    assert_eq!(cli.cli_payload_sha256, digest);
+    assert_eq!(cli.ledger_payload_sha256, claims["payloadSha256"]);
+    assert_eq!(cli.action_id, claims["actionId"]);
+    assert!(cli.expires_at_unix > 0);
+    assert_eq!(
+        run.consume_for_agent(&reference, &data, "org_01", &["note".into()])
+            .err(),
+        Some("WARRANT_ALREADY_CONSUMED")
+    );
 }

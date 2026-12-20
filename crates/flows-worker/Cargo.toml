@@ -6,6 +6,10 @@ license.workspace = true
 publish = false
 
 [dependencies]
+flows-sandbox = { path = "../flows-sandbox" }
+flows-runner-archd = { path = "../flows-runner-archd" }
+async-trait = "0.1"
+uuid = { version = "1", features = ["v4"] }
 flows-data = { path = "../flows-data" }
 flows-http = { path = "../flows-http" }
 bytes = "1"
@@ -36,8 +40,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
-async-trait = "0.1"
+wat = "1"
 tower = { version = "0.5", features = ["util"] }
 prost = "0.14"
 tempfile = "3"
-uuid = { version = "1", features = ["v4"] }

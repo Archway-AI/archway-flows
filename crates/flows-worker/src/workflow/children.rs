@@ -556,6 +556,8 @@ fn subflow_input(
         trigger_event: step.input.clone(),
         poll_interval_sec: run.poll_interval_sec,
         activity_timeout_sec: run.activity_timeout_sec,
+        agent_task_queue: run.agent_task_queue.clone(),
+        org_runner_queues: run.org_runner_queues.clone(),
         subflows,
         record_steps: Some(false),
         person_key: run.person_key.clone(),

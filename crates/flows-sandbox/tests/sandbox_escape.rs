@@ -459,6 +459,40 @@ async fn secret_diagnostics_are_closed_for_keys_values_and_references() {
     }
 }
 
+#[tokio::test]
+async fn guest_output_and_compiled_transforms_cannot_create_secret_references() {
+    for output in [
+        json!({"$secretRef": "vault:orders/key"}),
+        json!({"nested":[{"object":{"$secretRef": "vault:orders/key"}}]}),
+        json!({"$secretRef": "vault:orders/key", "prefix":"Bearer "}),
+        json!([{"$secretRef":null}]),
+        json!({"$secretRef": {"value":false}}),
+        json!({"$secretRef": 1}),
+    ] {
+        let wasm = output_guest(output.to_string().as_bytes());
+        assert_eq!(
+            execute(&wasm, Value::Null).await,
+            Err(SandboxError::OutputSecretDetected)
+        );
+        assert_eq!(
+            compile_transform_to_wasm(TransformSpec::Constant(output)),
+            Err(SandboxError::OutputSecretDetected)
+        );
+    }
+    assert_eq!(
+        compile_transform_to_wasm(TransformSpec::Wrap {
+            key: "$secretRef".into()
+        }),
+        Err(SandboxError::OutputSecretDetected)
+    );
+    let unsafe_output =
+        output_guest(br#"{"$secretRef":"vault:orders/key","nested":[{"__proto__":0}]}"#);
+    assert_eq!(
+        execute(&unsafe_output, Value::Null).await,
+        Err(SandboxError::UnsafeOutputKey)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_tenants_have_independent_globals_memory_and_fuel() {
     let wasm = guest(
@@ -496,6 +530,44 @@ async fn concurrent_tenants_have_independent_globals_memory_and_fuel() {
         result.unwrap();
     }
     assert_eq!(sandbox.cache().hits(), 32);
+}
+
+#[tokio::test]
+async fn cloned_sandboxes_share_slots_and_wait_within_the_execution_deadline() {
+    let sandbox = WasmSandbox::with_max_concurrency(2);
+    let other = sandbox.clone();
+    let spin = guest(MEMORY, ALLOC, "(loop (br 0)) unreachable");
+    let echo = guest(MEMORY, ALLOC, ECHO);
+    let long = SandboxLimits {
+        max_fuel: HARD_MAX_FUEL,
+        timeout_ms: HARD_MAX_TIMEOUT_MS,
+        ..Default::default()
+    };
+    let short = SandboxLimits {
+        timeout_ms: 1,
+        ..Default::default()
+    };
+
+    // Poll both spins through admission before the fast guest requests its slot.
+    let (first, second, waiting) = tokio::join!(
+        biased;
+        sandbox.execute(&spin, Value::Null, long.clone()),
+        other.execute(&spin, Value::Null, long),
+        sandbox.execute(&echo, json!(42), short),
+    );
+    assert_eq!(waiting, Err(SandboxError::TimedOut));
+    assert_eq!(first, Err(SandboxError::OutOfFuel));
+    assert_eq!(second, Err(SandboxError::OutOfFuel));
+    assert!(
+        !sandbox
+            .cache()
+            .contains_digest(&Sha256::digest(&echo).into())
+    );
+    let result = other
+        .execute(&echo, json!(42), SandboxLimits::default())
+        .await
+        .unwrap();
+    assert_eq!(result.output, json!(42));
 }
 
 #[tokio::test]

@@ -28,5 +28,5 @@ mod validation;
 pub use cache::{CacheStats, CompiledModuleCache, DEFAULT_CACHE_CAPACITY};
 pub use error::SandboxError;
 pub use limits::*;
-pub use runtime::{SandboxExecutionResult, WasmSandbox};
+pub use runtime::{DEFAULT_MAX_CONCURRENCY, SandboxExecutionResult, WasmSandbox};
 pub use transform::{ArithmeticOp, TransformSpec, compile_transform_to_wasm};

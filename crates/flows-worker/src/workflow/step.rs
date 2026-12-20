@@ -98,6 +98,17 @@ impl<'a> Step<'a> {
                     .iter()
                     .copied()
                     .chain([
+                        "CLI_CREDENTIAL_PROVIDER",
+                        "CLI_JOURNAL_ERROR",
+                        "CLI_SETUP_FAILED",
+                        "CLI_SPAWN_FAILED",
+                        "CLI_WAIT_FAILED",
+                        "CLI_TIMED_OUT",
+                        "CLI_COMPLETION_FAILED",
+                        "CONNECTOR_RATE_LIMITED",
+                        "TENANT_CONCURRENCY_LIMITED",
+                        "AGENT_MODEL_ERROR",
+                        "AGENT_TIMEOUT",
                         "TIMEOUT",
                         "DNS_RESOLUTION_FAILED",
                         "REQUEST_FAILED",
@@ -119,6 +130,47 @@ impl<'a> Step<'a> {
 }
 
 const NON_RETRYABLE: &[&str] = &[
+    "SANDBOX_INVALID_LIMITS",
+    "SANDBOX_MODULE_TOO_LARGE",
+    "SANDBOX_INPUT_TOO_LARGE",
+    "SANDBOX_OUTPUT_TOO_LARGE",
+    "SANDBOX_COMPILATION_FAILED",
+    "SANDBOX_DISALLOWED_IMPORT",
+    "SANDBOX_MISSING_EXPORT",
+    "SANDBOX_OUT_OF_FUEL",
+    "SANDBOX_MEMORY_LIMIT_EXCEEDED",
+    "SANDBOX_TIMED_OUT",
+    "SANDBOX_TRAP",
+    "SANDBOX_INVALID_OUTPUT_JSON",
+    "SANDBOX_OUTPUT_SECRET_DETECTED",
+    "SANDBOX_UNSAFE_OUTPUT_KEY",
+    "AGENT_TOOL_NOT_ALLOWED",
+    "AGENT_TOOL_NOT_READ_ONLY",
+    "AGENT_SELF_APPROVAL_BLOCKED",
+    "AGENT_MAX_STEPS_EXCEEDED",
+    "AGENT_TOKEN_BUDGET_EXCEEDED",
+    "AGENT_OUTPUT_SCHEMA_INVALID",
+    "AGENT_SECRET_DETECTED",
+    "AGENT_TENANT_MISMATCH",
+    "AGENT_EXECUTOR_UNCONFIGURED",
+    "CLI_INVALID_CONFIG",
+    "CLI_INVALID_QUEUE",
+    "CLI_INVALID_ORG",
+    "CLI_QUEUE_MISMATCH",
+    "CLI_TENANT_MISMATCH",
+    "CLI_WARRANT_MISSING",
+    "CLI_HIGH_RISK_REQUIRED",
+    "CLI_WARRANT_PAYLOAD_MISMATCH",
+    "CLI_WARRANT_REJECTED",
+    "CLI_BINARY_NOT_ALLOWED",
+    "CLI_INVALID_BINARY_PATH",
+    "CLI_SYMLINK_NOT_ALLOWED",
+    "CLI_SHELL_NOT_ALLOWED",
+    "CLI_BINARY_HASH_MISMATCH",
+    "CLI_INVALID_ARGUMENT",
+    "CLI_INVALID_ENVIRONMENT",
+    "CLI_INVALID_LIMITS",
+    "CLI_ISOLATION_UNAVAILABLE",
     "SSRF_BLOCKED",
     "INVALID_URL",
     "REDIRECT_BLOCKED",
@@ -155,6 +207,11 @@ impl FlowRunInput {
         let retry = node.and_then(|n| n.retry.as_ref());
         let single_attempt = node.is_some_and(|node| {
             needs_idempotency_key(node)
+                || matches!(
+                    &node.kind,
+                    NodeKind::Agent { extra, .. }
+                        if extra.get("allowGovernedWrites") == Some(&Value::Bool(true))
+                )
                 || matches!(
                     node.kind,
                     NodeKind::ConnectTool {
@@ -224,20 +281,29 @@ async fn execute_governed(
         Err(error) => step.activity_error(error),
     };
     if step.receipt_id.is_none() && !NON_RETRYABLE.contains(&err) {
-        let compensation = CompleteAction::new(warrant, "unknown", Some(err));
-        let options = ActivityOptions::with_start_to_close_timeout(step.run.timeout())
-            .retry_policy(RetryPolicy::builder().maximum_attempts(5).build())
-            .cancellation_token(WorkflowCancellationToken::new())
-            .build();
-        let sealed = ctx
-            .execute_activity(FlowActivities::complete_action, compensation, options)
-            .await
-            .map_err(|_| "LEDGER_COMPLETION_UNCONFIRMED")?;
-        let code = sealed.error_code(err);
-        step.receipt_id = Some(sealed.receipt_id);
-        return Err(code);
+        return compensate_unknown(ctx, step, warrant, err).await;
     }
     Err(err)
+}
+
+pub(super) async fn compensate_unknown<T>(
+    ctx: &WorkflowContext<impl State>,
+    step: &mut Step<'_>,
+    warrant: Warrant,
+    err: &'static str,
+) -> StepResult<T> {
+    let compensation = CompleteAction::new(warrant, "unknown", Some(err));
+    let options = ActivityOptions::with_start_to_close_timeout(step.run.timeout())
+        .retry_policy(RetryPolicy::builder().maximum_attempts(5).build())
+        .cancellation_token(WorkflowCancellationToken::new())
+        .build();
+    let sealed = ctx
+        .execute_activity(FlowActivities::complete_action, compensation, options)
+        .await
+        .map_err(|_| "LEDGER_COMPLETION_UNCONFIRMED")?;
+    let code = sealed.error_code(err);
+    step.receipt_id = Some(sealed.receipt_id);
+    Err(code)
 }
 
 pub(super) fn idempotency_key(node: &NodeSpec, data: &Value) -> StepResult<Option<String>> {

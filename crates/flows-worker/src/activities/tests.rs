@@ -26,9 +26,9 @@ fn governed() -> GovernedCall {
     }
 }
 
-struct MockLedger {
+pub(super) struct MockLedger {
     url: String,
-    client: ActionLedgerClient,
+    pub(super) client: ActionLedgerClient,
     completions: Arc<Mutex<Vec<Value>>>,
     server: JoinHandle<()>,
 }
@@ -40,7 +40,11 @@ impl Drop for MockLedger {
 }
 
 impl MockLedger {
-    async fn start(verified_org: &str, statuses: &[StatusCode], sealed_status: &str) -> Self {
+    pub(super) async fn start(
+        verified_org: &str,
+        statuses: &[StatusCode],
+        sealed_status: &str,
+    ) -> Self {
         let vectors = conformance_vectors();
         let mut verified = vectors["warrants"]["valid"]["claims"].clone();
         verified["orgId"] = json!(verified_org);
@@ -338,4 +342,77 @@ async fn externalization_cannot_be_disabled_by_an_oversized_threshold() {
         assert!(output.get("$blobRef").is_some());
         assert_eq!(hydrate_if_ref(&store, "org", output).await.unwrap(), value);
     }
+}
+
+#[test]
+fn http_rate_limit_key_ignores_path_and_query() {
+    assert_eq!(
+        http_connector_key("https://Shop.Example:443/orders?id=1"),
+        "http:shop.example"
+    );
+    assert_eq!(
+        http_connector_key("https://shop.example/other"),
+        "http:shop.example"
+    );
+    assert_eq!(http_connector_key("not a URL"), "http:unknown");
+}
+
+#[tokio::test]
+async fn sandbox_activity_round_trips_blobs_and_marks_guest_errors_permanent() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use flows_sandbox::{SandboxLimits, TransformSpec, compile_transform_to_wasm};
+
+    let services = WorkerServices::default();
+    let activities = FlowActivities::new(
+        &services,
+        ConnectClient::new("", ""),
+        ActionLedgerClient::new("", "").unwrap(),
+        ControlPlaneClient::new("", "").unwrap(),
+    );
+    let payload = json!({"order":"a".repeat(70_000)});
+    let blob = activities
+        .externalize("org", payload.clone())
+        .await
+        .unwrap();
+    let request = |wasm_base64, transform_spec| SandboxRunInput {
+        org_id: "org".to_owned(),
+        input: blob.clone(),
+        wasm_base64,
+        transform_spec,
+        limits: SandboxLimits::default(),
+    };
+    let wrap = TransformSpec::Wrap {
+        key: "draft".to_owned(),
+    };
+    let wasm = STANDARD.encode(compile_transform_to_wasm(&wrap).unwrap());
+    for input in [request(None, Some(wrap)), request(Some(wasm), None)] {
+        let output = activities.run_sandbox(input).await.unwrap();
+        assert!(output.get("$blobRef").is_some());
+        let hydrated = hydrate_if_ref(&*services.blob_store, "org", output)
+            .await
+            .unwrap();
+        assert_eq!(hydrated, json!({"draft":payload}));
+    }
+    assert_error(
+        activities
+            .run_sandbox(request(Some("!".into()), None))
+            .await,
+        "SANDBOX_COMPILATION_FAILED",
+        true,
+    );
+    let mut zero = request(None, Some(TransformSpec::Identity));
+    zero.limits.max_fuel = 0;
+    assert_error(
+        activities.run_sandbox(zero).await,
+        "SANDBOX_INVALID_LIMITS",
+        true,
+    );
+    let secret = TransformSpec::Wrap {
+        key: "$secretRef".into(),
+    };
+    assert_error(
+        activities.run_sandbox(request(None, Some(secret))).await,
+        "SANDBOX_OUTPUT_SECRET_DETECTED",
+        true,
+    );
 }

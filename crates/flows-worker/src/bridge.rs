@@ -1,4 +1,10 @@
+mod cli;
 mod schedules;
+
+pub use cli::{
+    CliRunnerActivities, CliRunnerWorkerConfig, CliRunnerWorkerHandle, register_cli_runner_worker,
+    start_cli_runner_worker,
+};
 
 use std::{collections::BTreeMap, net::SocketAddr, thread, time::Duration};
 
@@ -57,6 +63,8 @@ pub struct WorkerConfig {
 
 #[derive(Clone)]
 struct Bridge {
+    agent_task_queue: Option<String>,
+    org_runner_queues: BTreeMap<String, String>,
     client: Client,
     task_queue: String,
     secret: String,
@@ -65,6 +73,15 @@ struct Bridge {
 }
 
 impl Bridge {
+    // Only the current tenant's routing configuration belongs in its history.
+    fn runner_queues(&self, org: &str) -> BTreeMap<String, String> {
+        self.org_runner_queues
+            .get_key_value(org)
+            .map(|(id, queue)| (id.clone(), queue.clone()))
+            .into_iter()
+            .collect()
+    }
+
     fn verify(
         &self,
         method: &str,
@@ -188,6 +205,8 @@ async fn start_workflow(
         record_steps: None,
         poll_interval_sec: bridge.poll_interval_sec,
         activity_timeout_sec: bridge.activity_timeout_sec,
+        agent_task_queue: bridge.agent_task_queue.clone(),
+        org_runner_queues: bridge.runner_queues(&org_id),
     };
     let opts = WorkflowStartOptions::new(&bridge.task_queue, &req.workflow_id)
         .id_reuse_policy(WorkflowIdReusePolicy::RejectDuplicate)
@@ -490,15 +509,12 @@ async fn run(
     let connection =
         Connection::connect(ConnectionOptions::new(Url::parse(&address)?).build()).await?;
     let client = Client::new(connection, ClientOptions::new(config.namespace).build())?;
-    let activities = FlowActivities {
-        blob_store: config.services.blob_store,
-        blob_threshold_bytes: config.services.blob_threshold_bytes,
-        dedupe_store: config.services.dedupe_store,
-        http_client: config.services.http_client,
+    let activities = FlowActivities::new(
+        &config.services,
         connect,
-        ledger: ActionLedgerClient::new(&config.ledger_url, &config.ledger_token)?,
-        control_plane: ControlPlaneClient::new(&config.control_plane_url, &config.internal_secret)?,
-    };
+        ActionLedgerClient::new(&config.ledger_url, &config.ledger_token)?,
+        ControlPlaneClient::new(&config.control_plane_url, &config.internal_secret)?,
+    );
     let options = WorkerOptions::new(&config.task_queue)
         .register_workflow::<FlowRun>()?
         .register_workflow::<FlowBatchChild>()?
@@ -506,6 +522,8 @@ async fn run(
         .build();
     let mut worker = Worker::new(&runtime, client.clone(), options)?;
     let bridge = Bridge {
+        agent_task_queue: config.services.agent_task_queue,
+        org_runner_queues: config.services.org_runner_queues,
         client: client.clone(),
         task_queue: config.task_queue,
         secret: config.bridge_secret,
@@ -645,6 +663,8 @@ mod tests {
             })
             .build();
         Ok(Bridge {
+            agent_task_queue: None,
+            org_runner_queues: BTreeMap::new(),
             client: Client::connect(options, ClientOptions::new("default").build()).await?,
             task_queue: "test".into(),
             secret: "test".into(),
