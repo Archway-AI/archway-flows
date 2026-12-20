@@ -40,10 +40,13 @@
       "type": "approval",
       "ledgerAction": "subscriptions.retry.billing",
       "governedTool": "subscriptions_retry_billing",
-      "governedSchemaHash": "sha256:95e1f6936ccf1284fe561dcc68589424044295f957d867b91ea97e7d1b0c4e10",
+      "governedSchemaHash": "sha256:f12106c26d08a600d078fb4c557aa3ff2226f2a9398c7f57d60faf9dc10c3976",
       "governedArgs": {
         "contract_id": {
           "$expr": "steps.refresh_contract.output.contract_id"
+        },
+        "amount_cents": {
+          "$expr": "steps.refresh_contract.output.amount_cents"
         }
       },
       "risk": "high",
@@ -64,11 +67,14 @@
       "id": "retry_billing",
       "type": "connect_tool",
       "tool": "subscriptions_retry_billing",
-      "schemaHash": "sha256:95e1f6936ccf1284fe561dcc68589424044295f957d867b91ea97e7d1b0c4e10",
+      "schemaHash": "sha256:f12106c26d08a600d078fb4c557aa3ff2226f2a9398c7f57d60faf9dc10c3976",
       "sideEffects": "non_idempotent",
       "args": {
         "contract_id": {
           "$expr": "steps.refresh_contract.output.contract_id"
+        },
+        "amount_cents": {
+          "$expr": "steps.refresh_contract.output.amount_cents"
         }
       },
       "warrantRef": {

@@ -13,7 +13,7 @@ const jwk=(key:KeyObject,kid='key',alg='RS256'):JsonWebKey=>({...key.export({for
 const publicRsa=jwk(rsa.publicKey), publicEc=jwk(ec.publicKey,'ec','ES256');
 const config:ConsoleAuthConfig={issuerUrl:issuer,resourceUri:audience,jwks:{keys:[publicRsa,publicEc]}};
 const payload:Record<string,unknown>={iss:issuer,aud:audience,sub:'user_1',org_id:'org_1',org_role:'owner',actor_kind:'person',iat:now-60,exp:now+300,scope:'flows:read flows:write'};
-function token(claims:Record<string,unknown>=payload,header:Record<string,unknown>={alg:'RS256',kid:'key',typ:'JWT'},key:KeyObject=rsa.privateKey):string {
+function token(claims:Record<string,unknown>=payload,header:Record<string,unknown>={alg:'RS256',kid:'key',typ:'at+jwt'},key:KeyObject=rsa.privateKey):string {
   const encoded=[header,claims].map(x=>Buffer.from(JSON.stringify(x)).toString('base64url')).join('.');
   const signature=sign('sha256',Buffer.from(encoded),header.alg==='ES256'?{key,dsaEncoding:'ieee-p1363'}:key).toString('base64url');
   return `${encoded}.${signature}`;
@@ -30,19 +30,19 @@ test('verifies real RSA and EC tokens and the supported claims',async()=>{
   assert.equal((await verify(token(payload,{alg:'RS256',kid:'key',typ:'APPLICATION/AT+JWT'}))).ok,true);
 });
 test('rejects invalid tokens, keys, claims and configuration',async()=>{
-  const unauthorized: Array<[string,ConsoleAuthConfig?]>=[
-    [token({...payload,exp:now-31,iat:now-100})], [token({...payload,nbf:now+31})], [token({...payload,iat:now+31})],
-    [token({...payload,aud:'https://wrong.example'})], [token({...payload,iss:'https://wrong.example'})],
-    [token(payload,{alg:'none',kid:'key'})],[token(payload,{alg:'HS256',kid:'key'})],[token(payload,{alg:'RS256',kid:'key',crit:['x']})],
-    [token(payload,{alg:'RS256',kid:'missing'})], [token(payload,{alg:'RS256',kid:'weak'},weak.privateKey),{...config,jwks:{keys:[jwk(weak.publicKey,'weak')]}}],
-    [token(),{...config,jwks:{keys:[{...publicRsa,d:'private'}]}}],
-    [token(),{...config,clockSkewSeconds:31}], [token(),{...config,resourceUri:'http://example.com'}], [token(),{...config,issuerUrl:issuer+'?x=1'}], [token(),{...config,issuerUrl:issuer+'?'}], [token(),{...config,issuerUrl:issuer+'#'}], [token(),{...config,resourceUri:audience+'#x'}],
-    [token(),{...config,issuerUrl:'https://CONSOLE.archwayai.com'}], [token(),{...config,issuerUrl:issuer+'/a/../'}],
+  const unauthorized: Array<[string,string,ConsoleAuthConfig?]>=[
+    [token({...payload,exp:now-31,iat:now-100}),'invalid_claims'], [token({...payload,nbf:now+31}),'invalid_claims'], [token({...payload,iat:now+31}),'invalid_claims'],
+    [token({...payload,aud:'https://wrong.example'}),'invalid_claims'], [token({...payload,iss:'https://wrong.example'}),'invalid_claims'],
+    [token(payload,{alg:'none',kid:'key',typ:'at+jwt'}),'invalid_header'],[token(payload,{alg:'HS256',kid:'key',typ:'at+jwt'}),'invalid_header'],[token(payload,{alg:'RS256',kid:'key',typ:'at+jwt',crit:['x']}),'invalid_header'],
+    [token(payload,{alg:'RS256',kid:'missing',typ:'at+jwt'}),'invalid_token'], [token(payload,{alg:'RS256',kid:'weak',typ:'at+jwt'},weak.privateKey),'invalid_token',{...config,jwks:{keys:[jwk(weak.publicKey,'weak')]}}],
+    [token(),'invalid_token',{...config,jwks:{keys:[{...publicRsa,d:'private'}]}}],
+    [token(),'invalid_config',{...config,clockSkewSeconds:31}], [token(),'invalid_config',{...config,resourceUri:'http://example.com'}], [token(),'invalid_config',{...config,issuerUrl:issuer+'?x=1'}], [token(),'invalid_config',{...config,issuerUrl:issuer+'?'}], [token(),'invalid_config',{...config,issuerUrl:issuer+'#'}], [token(),'invalid_config',{...config,resourceUri:audience+'#x'}],
+    [token(),'invalid_config',{...config,issuerUrl:'https://CONSOLE.archwayai.com'}], [token(),'invalid_config',{...config,issuerUrl:issuer+'/a/../'}],
   ];
   const valid=token();const parts=valid.split('.');
-  unauthorized.push([`${parts[0]}.${Buffer.from(JSON.stringify({...payload,org_id:'changed'})).toString('base64url')}.${parts[2]}`]);
-  const signature=Buffer.from(parts[2]!,'base64url');signature[0]=signature[0]!^1;unauthorized.push([`${parts[0]}.${parts[1]}.${signature.toString('base64url')}`]);
-  for(const [t,c] of unauthorized){const result=await verify(t,c);assert.equal(result.ok,false);if(!result.ok)assert.equal(result.status,401);}
+  unauthorized.push([`${parts[0]}.${Buffer.from(JSON.stringify({...payload,org_id:'changed'})).toString('base64url')}.${parts[2]}`,'invalid_signature']);
+  const signature=Buffer.from(parts[2]!,'base64url');signature[0]=signature[0]!^1;unauthorized.push([`${parts[0]}.${parts[1]}.${signature.toString('base64url')}`,'invalid_signature']);
+  for(const [t,expectedReason,c] of unauthorized){const result=await verify(t,c);assert.equal(result.ok,false);if(!result.ok){assert.equal(result.status,401);assert.equal(result.reason,expectedReason);}}
   for(const [claims,reason] of [[{...payload,actor_kind:undefined},'invalid_actor_kind'],[{...payload,actor_kind:'agent'},'invalid_actor_kind'],[{...payload,org_role:'member',store_id:'s',store_role:'member'},'non_admin_store_claim'],[{...payload,org_role:'viewer',store_id:'s',store_role:'viewer'},'non_admin_store_claim'],[{...payload,store_id:'s'},'incomplete_store_claim'],[{...payload,store_id:'s',store_role:'admin'},'invalid_store_claim']] as const) {const result=await verify(token(claims));assert.equal(result.ok,false);if(!result.ok){assert.equal(result.status,403);assert.equal(result.reason,reason);}}
   const missing=await verify(token(),{...config,requiredScopes:['flows:admin']});assert.equal(missing.ok,false);if(!missing.ok){assert.equal(missing.status,403);assert.equal(missing.reason,'insufficient_scope');}
 });
@@ -55,9 +55,9 @@ test('JWKS cache enforces TTL, rotation, cooldown and failed fetch retention',as
   assert.equal((await check(token({...payload,aud:'https://other.example'}))).ok,false);assert.equal(calls,0);
   assert.equal((await check(token({...payload,exp:now-31,iat:now-100}))).ok,false);assert.equal(calls,0);
   assert.equal((await check(token())).ok,true);assert.equal(calls,1);assert.equal((await check(token())).ok,true);assert.equal(calls,1);
-  const rotated=token(payload,{alg:'ES256',kid:'ec'},ec.privateKey); keys=[publicRsa,publicEc];
+  const rotated=token(payload,{alg:'ES256',kid:'ec',typ:'at+jwt'},ec.privateKey); keys=[publicRsa,publicEc];
   assert.equal((await check(rotated)).ok,false);assert.equal(calls,1);clock+=11000;assert.equal((await check(rotated)).ok,true);assert.equal(calls,2);
-  clock+=11000;fail=true;const unknown=token(payload,{alg:'RS256',kid:'unknown'});assert.equal((await check(unknown)).ok,false);assert.equal(calls,3);assert.equal((await check(unknown)).ok,false);assert.equal(calls,3);assert.equal((await check(token())).ok,true);
+  clock+=11000;fail=true;const unknown=token(payload,{alg:'RS256',kid:'unknown',typ:'at+jwt'});assert.equal((await check(unknown)).ok,false);assert.equal(calls,3);assert.equal((await check(unknown)).ok,false);assert.equal(calls,3);assert.equal((await check(token())).ok,true);
   clock+=61000;assert.equal((await check(token())).ok,false);assert.equal(calls,4);assert.equal((await check(token())).ok,false);assert.equal(calls,4);
   clock+=11000;fail=false;assert.equal((await check(token())).ok,true);assert.equal(calls,5);
   clearConsoleJwksCache(); fail=true; const before=calls; await Promise.all([check(token()),check(token()),check(token())]); assert.equal(calls,before+1); assert.equal((await check(token())).ok,false); assert.equal(calls,before+1);
@@ -66,4 +66,47 @@ test('bearer extraction and estate console manifest',()=>{
   assert.equal(extractBearerToken('Bearer abc.def'), 'abc.def');assert.equal(extractBearerToken('bearer abc'), 'abc');
   for(const bad of [null,'Basic abc','Bearer ','Bearer a b'])assert.equal(extractBearerToken(bad),null);
   assert.equal(FLOWS_CONSOLE_APP_MANIFEST.schema,'archway.console-app.v1');assert.equal(FLOWS_CONSOLE_APP_MANIFEST.tier,1);assert.equal(FLOWS_CONSOLE_APP_MANIFEST.surfaces.mcpPath,'/mcp');assert.equal(FLOWS_CONSOLE_APP_MANIFEST.auth.roleMap.member,'read_only');assert.deepEqual(FLOWS_CONSOLE_APP_MANIFEST.deepLinks,{flows:'/flows',runs:'/runs'});
+});
+
+test('access tokens require access-token type, audience, scopes, client and bounded lifetime',async()=>{
+  const good={alg:'RS256',kid:'key',typ:'at+jwt'};
+  const check=async(t:string,reason:string,c:ConsoleAuthConfig=config)=>{const r=await verify(t,c);assert.equal(r.ok,false);if(!r.ok)assert.equal(r.reason,reason);};
+  for(const header of [{alg:'RS256',kid:'key'}, {...good,typ:'JWT'}, {...good,typ:'id+jwt'}]) await check(token(payload,header),'invalid_header');
+  await check(token({...payload,iat:now-90000,exp:now+300},good),'invalid_claims');
+  await check(token({...payload,iat:now+300,exp:now+300},good),'invalid_claims');
+  await check(token({...payload,aud:['https://wrong.example']},good),'invalid_claims');
+  assert.equal((await verify(token({...payload,aud:['https://wrong.example',audience]},good))).ok,true);
+  await check(token({...payload,scope:123},good),'invalid_scope');
+  await check(token({...payload,scope:undefined},good),'insufficient_scope');
+  await check(token(payload,good), 'invalid_claims', {...config,allowedClientIds:['trusted']});
+  assert.equal((await verify(token({...payload,client_id:'trusted'},good),{...config,allowedClientIds:['trusted']})).ok,true);
+  assert.equal((await verify(token({...payload,azp:'trusted'},good),{...config,allowedClientIds:['trusted']})).ok,true);
+  const proto=JSON.parse(JSON.stringify(payload).replace(/}$/,',"__proto__":{"admin":true}}')); await check(token(proto,good),'invalid_token');
+});
+
+test('rejects malformed encodings, signatures and inappropriate JWKs with exact reasons',async()=>{
+  const good={alg:'RS256',kid:'key',typ:'at+jwt'}; const t=token(payload,good); const [h,p,s]=t.split('.');
+  for(const candidate of [`${h}=.${p}.${s}`,`${h}.${p}.${s}=`,`${h}.${p}.${s}+`,`${h}.${p}.${s}/`,`${h}.${p}.${s!.slice(0,-1)}B`]) {const r=await verify(candidate); assert.equal(r.ok,false);if(!r.ok)assert.equal(r.reason,'invalid_token');}
+  const encoded=[{alg:'ES256',kid:'ec',typ:'at+jwt'},payload].map(x=>Buffer.from(JSON.stringify(x)).toString('base64url')).join('.');
+  const der=sign('sha256',Buffer.from(encoded),ec.privateKey).toString('base64url');
+  for(const sig of [der,Buffer.alloc(63).toString('base64url')]){const r=await verify(`${encoded}.${sig}`);assert.equal(r.ok,false);if(!r.ok)assert.equal(r.reason,'invalid_signature');}
+  for(const keys of [[publicRsa,publicRsa],[{...publicRsa,use:'enc'}],[{...publicRsa,key_ops:['sign']}],[{...publicRsa,alg:'ES256'}],[{...publicRsa,e:'Aw'}]]) {const r=await verify(t,{...config,jwks:{keys}});assert.equal(r.ok,false);if(!r.ok)assert.equal(r.reason,'invalid_token');}
+});
+
+test('JWKS origin, content type, limits and outages fail closed',async()=>{
+  const t=token(payload,{alg:'RS256',kid:'key',typ:'at+jwt'}); const remote:ConsoleAuthConfig={issuerUrl:issuer,resourceUri:audience,jwksUri:issuer+'/jwks'};
+  const run=async(c:ConsoleAuthConfig,fetcher:typeof fetch)=>{clearConsoleJwksCache();return verifyConsoleToken(t,c,{now:()=>now*1000,fetch:fetcher,timeoutMs:10});};
+  const cross=await run({...remote,jwksUri:'https://other.example/jwks'},async()=>new Response());assert.equal(cross.ok,false);if(!cross.ok)assert.equal(cross.reason,'invalid_config');
+  const cases:[typeof fetch,number,string][]=[
+    [async()=>new Response('outage',{status:503}),503,'jwks_unavailable'],
+    [async()=>{throw new Error('offline');},503,'jwks_unavailable'],
+    [async()=>new Response(JSON.stringify({keys:[publicRsa]}),{headers:{'content-type':'text/html'}}),401,'invalid_token'],
+    [async()=>new Response('x'.repeat(262145),{headers:{'content-type':'application/json'}}),401,'invalid_token'],
+    [async()=>new Response(JSON.stringify({keys:Array(101).fill(publicRsa)}),{headers:{'content-type':'application/json'}}),401,'invalid_token'],
+    [async()=>Response.redirect(issuer+'/other'),401,'invalid_token'],
+    [async(_input,init)=>new Promise((_resolve,reject)=>init!.signal!.addEventListener('abort',()=>reject(new Error('timeout')))),503,'jwks_unavailable'],
+  ];
+  for(const [fetcher,status,reason] of cases){const r=await run(remote,fetcher);assert.equal(r.ok,false);if(!r.ok){assert.equal(r.status,status);assert.equal(r.reason,reason);}}
+  const allowed=await run({...remote,jwksUri:'https://other.example/jwks',allowedJwksOrigins:['https://other.example']},async()=>new Response(JSON.stringify({keys:[publicRsa]}),{headers:{'content-type':'application/jwk-set+json'}})); assert.equal(allowed.ok,true);
+  const badCooldown=await run({...remote,jwksRefreshCooldownMs:4999},async()=>new Response()); assert.equal(badCooldown.ok,false);if(!badCooldown.ok)assert.equal(badCooldown.reason,'invalid_config');
 });

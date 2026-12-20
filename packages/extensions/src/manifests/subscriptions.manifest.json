@@ -365,10 +365,15 @@
           },
           "billing_attempt_id": {
             "type": "string"
+          },
+          "amount_cents": {
+            "type": "integer",
+            "minimum": 1
           }
         },
         "required": [
-          "contract_id"
+          "contract_id",
+          "amount_cents"
         ],
         "additionalProperties": false
       },

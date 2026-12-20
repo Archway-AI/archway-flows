@@ -97,8 +97,35 @@ test('starter flows validate without warnings and pin estate schemas', () => {
       if (n.type !== 'connect_tool' || !tools[n.tool]) continue;
       const descriptor=tools[n.tool]!; assert.equal(n.schemaHash,descriptor.schemaHash);
       // Substitute typed examples only for runtime expressions, keeping literal arguments unchanged.
-      const args=Object.fromEntries(Object.entries(n.args).map(([key,value])=>[key, value && typeof value==='object' && '$expr' in value ? 'runtime-value' : value]));
+      const args=Object.fromEntries(Object.entries(n.args).map(([key,value])=>[key, value && typeof value==='object' && '$expr' in value ? (key === 'amount_cents' ? 2500 : 'runtime-value') : value]));
       assert.equal(matchesJsonSchema(args,descriptor.inputSchema),true,`${name}: ${n.tool}`);
     }
   }
+});
+
+test('schema rejects unsafe patterns, formats and contradictory declarations', () => {
+  for (const pattern of ['^(a+)+$', '(a*)*', '(a|aa)+', '([a-z]+)*', '(.+)+', '(?=x)', '(a)\\1']) assert.equal(validateJsonSchema({type:'string',pattern}),false,pattern);
+  for (const schema of [{type:'string',format:'email'}, {type:'integer',minimum:5,maximum:4}, {type:'string',minLength:4,maxLength:2}, {type:'array',minItems:2,maxItems:1}, {type:'object',properties:{a:{type:'string'}},required:['b'],additionalProperties:false}, {type:'integer',enum:['1']}, {type:'integer',const:'1'}, {type:'integer',minimum:2,enum:[1]}]) assert.equal(validateJsonSchema(schema),false,JSON.stringify(schema));
+  for (const [format,bad,good] of [['date-time','2024-02-30T12:00:00Z','2024-02-29T12:00:00Z'],['uuid','not-a-uuid','550e8400-e29b-41d4-a716-446655440000'],['uri','https://','https://example.com/a']] as const) { assert.equal(validateJsonSchema({type:'string',format}),true); assert.equal(matchesJsonSchema(bad,{type:'string',format}),false); assert.equal(matchesJsonSchema(good,{type:'string',format}),true); }
+  assert.equal(matchesJsonSchema('a'.repeat(4097),{type:'string',pattern:'^a+$'}),false);
+});
+
+test('review moderation reasons and retry approvals bind the amount', () => {
+  const registry=createEstateExtensionRegistry();
+  const hide=registry.getAction('reviews.hide_review')!;
+  assert.equal(hide.defaultRisk,'high');
+  assert.equal(matchesJsonSchema({review_id:'r',moderation_reason_code:'low_rating'},hide.inputSchema),false);
+  const flow=JSON.parse(readFileSync(new URL('../../../examples/extensions/subscriptions-dunning-escalation.flow.json',import.meta.url),'utf8'));
+  const approve=flow.nodes.find((n:any)=>n.id==='approve_retry'); const retry=flow.nodes.find((n:any)=>n.id==='retry_billing');
+  assert.deepEqual(approve.governedArgs.amount_cents,retry.args.amount_cents);
+  assert.ok(retry.args.amount_cents);
+  assert.equal(matchesJsonSchema({subscription_id:'s'},registry.getAction('subscriptions.retry_billing')!.inputSchema),false);
+});
+
+test('registry replacement is atomic and reports digests and named collisions', () => {
+  const registry=createEstateExtensionRegistry(); const old=registry.getManifest('commerce')!; const updated=copy(old); updated.title='Updated commerce';
+  const replacement=registry.replace(updated); assert.match(replacement.previousSha256,/^[a-f0-9]{64}$/); assert.notEqual(replacement.previousSha256,replacement.nextSha256); assert.equal(registry.getManifest('commerce')!.title,'Updated commerce');
+  const conflicting=copy(updated); conflicting.triggers[0]!.eventName=registry.getManifest('reviews')!.triggers[0]!.eventName;
+  assert.throws(()=>registry.replace(conflicting)); assert.equal(registry.getManifest('commerce')!.title,'Updated commerce');
+  const collision=registry.register(old); assert.equal(collision.ok,false); if(!collision.ok) assert.ok(collision.findings.some(x=>x.message.includes('commerce')));
 });

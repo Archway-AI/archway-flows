@@ -47,10 +47,15 @@ export interface ConnectToolDescriptor extends PinnedConnectToolDescriptor { nam
 const compare = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0;
 export class ExtensionRegistry {
   private readonly manifests = new Map<string, { manifest: ExtensionManifest; manifest_sha256: string }>();
-  register(rawManifest: unknown): ExtensionValidationResult {
+  private readonly triggers = new Map<string, ExtensionTrigger>();
+  private readonly queries = new Map<string, ExtensionQuery>();
+  private readonly actions = new Map<string, ExtensionAction>();
+  private readonly pickers = new Map<string, ExtensionPicker>();
+  register(rawManifest: unknown): ExtensionValidationResult { return this.store(rawManifest, false); }
+  private store(rawManifest: unknown, replacing: boolean): ExtensionValidationResult {
     const result = validateExtensionManifest(rawManifest); if (!result.ok) return result;
     const candidate = result.manifest;
-    const existing = [...this.manifests.values()].map(x => x.manifest);
+    const existing = [...this.manifests.values()].map(x => x.manifest).filter(x => !replacing || x.appSlug !== candidate.appSlug);
     const checks: [string, string[], string[]][] = [
       ['appSlug', [candidate.appSlug], existing.map(x => x.appSlug)],
       ['id', [...candidate.triggers, ...candidate.queries, ...candidate.actions, ...candidate.pickers].map(x => x.id), existing.flatMap(x => [...x.triggers, ...x.queries, ...x.actions, ...x.pickers].map(y => y.id))],
@@ -61,18 +66,37 @@ export class ExtensionRegistry {
       ['picker id', candidate.pickers.map(x => x.id), existing.flatMap(x => x.pickers.map(y => y.id))],
       ['Connect tool name', [...candidate.queries, ...candidate.actions].map(x => x.connectToolName ?? x.toolOrOperation), existing.flatMap(x => [...x.queries, ...x.actions].map(y => y.connectToolName ?? y.toolOrOperation))],
     ];
-    const findings = checks.filter(([, a, b]) => a.some(x => b.includes(x))).map(([path]) => ({ path, message: 'Registry collision' }));
+    const findings = checks.flatMap(([path, a, b]) => a.filter(x => b.includes(x)).map(symbol => ({ path, message: `Registry collision: ${symbol}` })));
     if (findings.length) return { ok: false, findings };
     const clone = structuredClone(result.manifest);
     this.manifests.set(clone.appSlug, { manifest: clone, manifest_sha256: result.manifest_sha256 });
+    this.rebuildIndexes();
     return result;
+  }
+  replace(rawManifest: unknown): { previousSha256: string; nextSha256: string } {
+    const parsed = validateExtensionManifest(rawManifest);
+    if (!parsed.ok) throw new Error(`Invalid manifest: ${JSON.stringify(parsed.findings)}`);
+    const previous = this.manifests.get(parsed.manifest.appSlug);
+    if (!previous) throw new Error(`Unknown manifest: ${parsed.manifest.appSlug}`);
+    const result = this.store(rawManifest, true);
+    if (!result.ok) throw new Error(`Invalid manifest: ${JSON.stringify(result.findings)}`);
+    return { previousSha256: previous.manifest_sha256, nextSha256: result.manifest_sha256 };
+  }
+  private rebuildIndexes(): void {
+    this.triggers.clear(); this.queries.clear(); this.actions.clear(); this.pickers.clear();
+    for (const { manifest } of this.manifests.values()) {
+      for (const entry of manifest.triggers) this.triggers.set(entry.eventName, entry);
+      for (const entry of manifest.queries) this.queries.set(entry.id, entry);
+      for (const entry of manifest.actions) this.actions.set(entry.id, entry);
+      for (const entry of manifest.pickers) this.pickers.set(entry.id, entry);
+    }
   }
   listManifests(): ExtensionManifest[] { return [...this.manifests.values()].map(x => structuredClone(x.manifest)); }
   getManifest(appSlug: string): ExtensionManifest | undefined { const x = this.manifests.get(appSlug); return x && structuredClone(x.manifest); }
-  getTriggerByEventName(eventName: string): ExtensionTrigger | undefined { return this.listManifests().flatMap(x => x.triggers).find(x => x.eventName === eventName); }
-  getQuery(id: string): ExtensionQuery | undefined { return this.listManifests().flatMap(x => x.queries).find(x => x.id === id); }
-  getAction(id: string): ExtensionAction | undefined { return this.listManifests().flatMap(x => x.actions).find(x => x.id === id); }
-  getPicker(id: string): ExtensionPicker | undefined { return this.listManifests().flatMap(x => x.pickers).find(x => x.id === id); }
+  getTriggerByEventName(eventName: string): ExtensionTrigger | undefined { const x = this.triggers.get(eventName); return x && structuredClone(x); }
+  getQuery(id: string): ExtensionQuery | undefined { const x = this.queries.get(id); return x && structuredClone(x); }
+  getAction(id: string): ExtensionAction | undefined { const x = this.actions.get(id); return x && structuredClone(x); }
+  getPicker(id: string): ExtensionPicker | undefined { const x = this.pickers.get(id); return x && structuredClone(x); }
   exportConnectToolDescriptors(): Record<string, ConnectToolDescriptor> {
     const entries: [string, ConnectToolDescriptor][] = [];
     for (const { manifest } of this.manifests.values()) for (const [kind, tools] of [['query', manifest.queries], ['action', manifest.actions]] as const) for (const tool of tools) {

@@ -326,7 +326,15 @@
             "type": "string"
           },
           "moderation_reason_code": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "confidential_info",
+              "defamatory_or_harassing",
+              "obscene_or_discriminatory",
+              "unrelated_to_product",
+              "fake_or_incentivized",
+              "legal_compliance"
+            ]
           }
         },
         "required": [
@@ -362,7 +370,15 @@
             "type": "string"
           },
           "moderation_reason_code": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "confidential_info",
+              "defamatory_or_harassing",
+              "obscene_or_discriminatory",
+              "unrelated_to_product",
+              "fake_or_incentivized",
+              "legal_compliance"
+            ]
           }
         },
         "required": [
@@ -384,7 +400,7 @@
         "additionalProperties": false
       },
       "sideEffects": "non_idempotent",
-      "defaultRisk": "standard"
+      "defaultRisk": "high"
     }
   ],
   "pickers": []

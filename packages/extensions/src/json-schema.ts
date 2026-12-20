@@ -6,6 +6,53 @@ const forbidden = new Set(['__proto__', 'constructor', 'prototype']);
 const keywords = new Set(['type', 'properties', 'required', 'items', 'additionalProperties', 'description', 'title', 'enum', 'const', 'minLength', 'maxLength', 'minimum', 'maximum', 'minItems', 'maxItems', 'pattern', 'format', 'default', 'examples', '$schema']);
 export const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v) && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
 
+// A deliberately conservative regular-expression subset avoids backtracking explosions.
+function safePattern(pattern: string): boolean {
+  if (/\\[1-9]|\(\?(?:[=!]|<[=!])/.test(pattern)) return false;
+  let inClass = false; let escaped = false; let unbounded = 0;
+  const groups: { complex: boolean }[] = [];
+  let lastGroupComplex = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const c = pattern[i]!;
+    if (escaped) { escaped = false; lastGroupComplex = false; continue; }
+    if (c === '\\') { escaped = true; continue; }
+    if (c === '[') { inClass = true; continue; }
+    if (c === ']' && inClass) { inClass = false; continue; }
+    if (inClass) continue;
+    if (c === '(') { groups.push({ complex: false }); lastGroupComplex = false; if (pattern.slice(i, i + 3) === '(?:') i += 2; continue; }
+    if (c === ')') { const group = groups.pop(); lastGroupComplex = group?.complex ?? true; if (group?.complex && groups.length) groups[groups.length - 1]!.complex = true; continue; }
+    if (c === '|') { if (groups.length) groups[groups.length - 1]!.complex = true; lastGroupComplex = false; continue; }
+    const quantifier = c === '*' || c === '+' || c === '?' || c === '{' && /^\{\d+(?:,\d*)?\}/.test(pattern.slice(i));
+    if (quantifier) {
+      if (lastGroupComplex) return false;
+      if (groups.length) groups[groups.length - 1]!.complex = true;
+      if (c === '*' || c === '+' || c === '{' && /^\{\d+,\}/.test(pattern.slice(i))) unbounded++;
+      if (c === '{') i += pattern.slice(i).indexOf('}');
+      lastGroupComplex = false;
+      continue;
+    }
+    lastGroupComplex = false;
+  }
+  return unbounded <= 1;
+}
+
+function matchesFormat(value: string, format: string): boolean {
+  if (format === 'uuid') return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+  if (format === 'uri') {
+    if (!/^[A-Za-z][A-Za-z0-9+.-]*:\S+$/.test(value) || /%(?![0-9a-f]{2})/i.test(value)) return false;
+    try { const url = new URL(value); return Boolean(url.hostname || (!value.slice(value.indexOf(':') + 1).startsWith('//') && url.pathname)); } catch { return false; }
+  }
+  if (format === 'date-time') {
+    const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$/i.exec(value);
+    if (!m) return false;
+    const [, y, mo, d, h, mi, s, zone] = m; const year = Number(y), month = Number(mo), day = Number(d);
+    const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+    const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    return month >= 1 && month <= 12 && day >= 1 && day <= days[month - 1]! && Number(h) <= 23 && Number(mi) <= 59 && Number(s) <= 59 && (zone!.toUpperCase() === 'Z' || Number(zone!.slice(1, 3)) <= 23 && Number(zone!.slice(4, 6)) <= 59);
+  }
+  return false;
+}
+
 export function validateJsonSchema(schema: unknown, depth = 0): schema is JsonSchema {
   if (depth > 32 || !isObject(schema)) return false;
   if (Object.keys(schema).some(k => !keywords.has(k))) return false;
@@ -19,8 +66,14 @@ export function validateJsonSchema(schema: unknown, depth = 0): schema is JsonSc
   if (schema.additionalProperties !== undefined && typeof schema.additionalProperties !== 'boolean' && !validateJsonSchema(schema.additionalProperties, depth + 1)) return false;
   for (const k of ['minLength', 'maxLength', 'minimum', 'maximum', 'minItems', 'maxItems']) if (schema[k] !== undefined && (!Number.isSafeInteger(schema[k]) || (k !== 'minimum' && k !== 'maximum' && Number(schema[k]) < 0))) return false;
   if (schema.enum !== undefined && (!Array.isArray(schema.enum) || schema.enum.length === 0)) return false;
-  if (schema.pattern !== undefined) { if (typeof schema.pattern !== 'string' || schema.pattern.length > 256) return false; try { new RegExp(schema.pattern, 'u'); } catch { return false; } }
+  if (schema.pattern !== undefined) { if (typeof schema.pattern !== 'string' || schema.pattern.length > 256 || !safePattern(schema.pattern)) return false; try { new RegExp(schema.pattern, 'u'); } catch { return false; } }
   for (const k of ['description', 'title', 'format', '$schema']) if (schema[k] !== undefined && typeof schema[k] !== 'string') return false;
+  if (schema.format !== undefined && !['date-time', 'uuid', 'uri'].includes(schema.format as string)) return false;
+  for (const [min, max] of [['minimum', 'maximum'], ['minLength', 'maxLength'], ['minItems', 'maxItems']]) if (typeof schema[min!] === 'number' && typeof schema[max!] === 'number' && (schema[min!] as number) > (schema[max!] as number)) return false;
+  if (schema.additionalProperties === false && Array.isArray(schema.required) && schema.required.some(k => !isObject(schema.properties) || !Object.hasOwn(schema.properties, k))) return false;
+  const { enum: values, const: constant, ...constraints } = schema;
+  if (Array.isArray(values) && values.some(value => !matchesJsonSchema(value, constraints))) return false;
+  if (Object.hasOwn(schema, 'const') && !matchesJsonSchema(constant, constraints)) return false;
   if (depth === 0) {
     try {
       canonicalizeJson(schema);
@@ -71,7 +124,8 @@ export function matchesJsonSchema(value: unknown, schema: JsonSchema, depth = 0)
   if (typeof value === 'string') {
     const length = [...value].length;
     if (typeof schema.minLength === 'number' && length < schema.minLength || typeof schema.maxLength === 'number' && length > schema.maxLength) return false;
-    if (typeof schema.pattern === 'string' && !new RegExp(schema.pattern, 'u').test(value)) return false;
+    if (typeof schema.pattern === 'string' && (length > 4096 || !safePattern(schema.pattern) || !new RegExp(schema.pattern, 'u').test(value))) return false;
+    if (typeof schema.format === 'string' && !matchesFormat(value, schema.format)) return false;
   }
   if (typeof value === 'number' && (typeof schema.minimum === 'number' && value < schema.minimum || typeof schema.maximum === 'number' && value > schema.maximum)) return false;
   if (Array.isArray(value)) {
