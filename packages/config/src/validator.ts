@@ -9,7 +9,7 @@ export interface FlowValidatorPort { validateFlow(definition: unknown): FlowVali
 const id = z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/);
 const slug = z.string().regex(/^[a-z][a-z0-9-]{1,62}$/);
 const triggerTypes = ['connections_event', 'webhook', 'schedule', 'manual', 'subflow', 'mcp_tool'] as const;
-const nodeTypes = ['branch', 'switch', 'connect_tool', 'approval', 'wait', 'hold_until', 'transform', 'http_request', 'for_each', 'parallel', 'merge', 'subflow', 'code', 'agent', 'cli', 'respond_to_webhook', 'stop_and_error', 'noop'] as const;
+const nodeTypes = ['branch', 'switch', 'connect_tool', 'query', 'refresh_entity', 'approval', 'wait', 'hold_until', 'transform', 'http_request', 'for_each', 'parallel', 'merge', 'subflow', 'code', 'agent', 'cli', 'respond_to_webhook', 'stop_and_error', 'noop'] as const;
 const record = z.record(z.unknown());
 export const flowDefinitionSchema = z.object({
   schema: z.literal('archway.flows.definition.v1'), slug, title: z.string().min(1).max(160),
@@ -93,9 +93,11 @@ export class PureTsFlowValidator implements FlowValidatorPort {
       let ports: string[] = ['out'];
       if (source?.type === 'branch') ports = ['true', 'false'];
       else if (source?.type === 'approval') ports = ['approved', 'rejected', 'expired'];
+      else if (source?.type === 'hold_until') ports = ['matched', 'timeout'];
       else if (source?.type === 'for_each') ports = ['body', 'item', 'after_loop', 'out'];
       else if (source?.type === 'parallel') ports = ['out', ...Object.keys(source).filter(k => k === 'branches').flatMap(() => Array.isArray(source.branches) ? source.branches.filter((v): v is string => typeof v === 'string') : [])];
       else if (source?.type === 'switch') ports = ['default', ...(Array.isArray(source.cases) ? source.cases.flatMap(c => typeof c === 'string' ? [c] : typeof c === 'object' && c !== null && 'port' in c && typeof c.port === 'string' ? [c.port] : []) : [])];
+      if (source && typeof source.onError === 'object' && source.onError !== null && (source.onError as Record<string, unknown>).strategy === 'route') ports = [...ports, 'error'];
       if (!ports.includes(edge.port)) add('R01_GRAPH_IDS_AND_PORTS', `$.edges.${i}.port`, 'Invalid source port');
       outgoing.set(edge.from, [...(outgoing.get(edge.from) ?? []), edge.to]); incoming.set(edge.to, [...(incoming.get(edge.to) ?? []), edge.from]);
     }
@@ -164,7 +166,7 @@ export class PureTsFlowValidator implements FlowValidatorPort {
       while (pending.length) {
         const id = pending.pop(); if (id === undefined || seen.has(id)) continue; seen.add(id);
         const n = nodes.get(id); if (!n) continue;
-        if (n.type === 'connect_tool' || n.type === 'http_request') continue;
+        if (n.type === 'connect_tool' || n.type === 'http_request' || n.type === 'query' || n.type === 'refresh_entity') continue;
         if ((n.type === 'branch' || n.type === 'switch') && JSON.stringify(n).includes('trigger.')) add('R11_WAIT_STALE_TRIGGER', '$.nodes', `Node ${id} reads trigger data after ${start.id} without a refresh`, 'warning');
         pending.push(...(outgoing.get(id) ?? []));
       }
