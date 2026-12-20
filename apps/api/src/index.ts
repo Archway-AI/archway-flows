@@ -12,6 +12,7 @@ import { bearer } from './auth.js';
 import type { AuthIdentity, AuthResolver } from './auth.js';
 import { verifyWebhookSignature, verifyInternalSignature } from './webhook-signature.js';
 
+export { HttpWorkflowStarter, type HttpWorkflowStarterOptions } from './starter-http.js';
 export { createStaticTokenAuthResolver } from './auth.js';
 export { signWebhookBody, verifyWebhookSignature, signInternalRequest, verifyInternalSignature } from './webhook-signature.js';
 export type { AuthIdentity, AuthResolver } from './auth.js';
@@ -22,6 +23,8 @@ export interface StartWorkflowRequest {
   readonly flowId: string;
   readonly flowSlug: string;
   readonly flowVersionId: string;
+  readonly runRecordId?: string;
+  readonly definition?: Record<string, unknown>;
   readonly triggerEventId: string;
   readonly event: Record<string, unknown>;
 }
@@ -284,7 +287,11 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const failures: Array<{ flow_slug: string; workflow_id: string; error: string }> = [];
     for (const candidate of subscriptions.rows) {
       const claim = await withOrgTx(deps.pool, ingress.orgId, async (client) => {
-        const result = await client.query<FlowRow>('SELECT id,slug,active_version_id,status FROM fl_flows WHERE id=$1 FOR SHARE', [candidate.flow_id]);
+        const result = await client.query<Pick<FlowRow, 'id' | 'slug' | 'active_version_id' | 'status'> & Pick<VersionRow, 'definition_json'>>(
+          `SELECT f.id,f.slug,f.active_version_id,f.status,v.definition_json
+           FROM fl_flows f JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=f.active_version_id
+           WHERE f.id=$1 FOR SHARE OF f`, [candidate.flow_id],
+        );
         const flow = result.rows[0];
         if (!flow || flow.status !== 'active' || !flow.active_version_id) return { kind: 'skipped' as const };
         const current = await client.query<{ filter_ast: unknown }>("SELECT filter_ast FROM fl_trigger_subscriptions WHERE flow_id=$1 AND flow_version_id=$2 AND trigger_kind='connections_event' AND event_name=$3 AND enabled=TRUE ORDER BY created_at,id LIMIT 1 FOR SHARE", [flow.id, flow.active_version_id, eventName]);
@@ -308,12 +315,19 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           [id, ingress.orgId, flow.id, flow.active_version_id, workflowId, `pending:${id}`, eventId],
         );
         if (!inserted.rows[0]) return { kind: 'duplicate' as const, slug: flow.slug, workflowId };
-        return { kind: 'claimed' as const, id: inserted.rows[0].id, flowId: flow.id, versionId: flow.active_version_id, slug: flow.slug, workflowId };
+        return {
+          kind: 'claimed' as const, id: inserted.rows[0].id, workflowId,
+          flowId: flow.id, slug: flow.slug, versionId: flow.active_version_id, definition: flow.definition_json,
+        };
       });
       if (claim.kind === 'skipped') continue;
       if (claim.kind === 'duplicate') { duplicates.push({ flow_slug: claim.slug, workflow_id: claim.workflowId }); continue; }
       try {
-        const run = await deps.workflowStarter.startWorkflow({ workflowId: claim.workflowId, orgId: ingress.orgId, flowId: claim.flowId, flowSlug: claim.slug, flowVersionId: claim.versionId, triggerEventId: eventId, event });
+        const run = await deps.workflowStarter.startWorkflow({
+          workflowId: claim.workflowId, orgId: ingress.orgId, runRecordId: claim.id,
+          flowId: claim.flowId, flowSlug: claim.slug, flowVersionId: claim.versionId,
+          definition: claim.definition, triggerEventId: eventId, event,
+        });
         if (run.workflowId !== claim.workflowId || !nonempty(run.runId)) throw new Error('Invalid workflow starter result');
         await withOrgTx(deps.pool, ingress.orgId, client => client.query("UPDATE fl_runs SET run_id=$2,status=CASE WHEN status='pending' THEN 'running' ELSE status END WHERE id=$1", [claim.id, run.runId]));
         if (run.alreadyExists) duplicates.push({ flow_slug: claim.slug, workflow_id: claim.workflowId });

@@ -1,0 +1,459 @@
+use std::time::Duration;
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use flows_kernel::canonical::{CanonicalError, canonical_digest, canonicalize_json};
+use hmac::{Hmac, Mac};
+use reqwest::{Client, Method, RequestBuilder, StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::Sha256;
+use thiserror::Error;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+#[derive(Debug, Error)]
+pub enum LedgerError {
+    #[error("ledger secret must be at least 32 bytes")]
+    SecretTooShort,
+    #[error(transparent)]
+    Canonical(#[from] CanonicalError),
+    #[error(transparent)]
+    Claims(#[from] WarrantVerifyError),
+    #[error("ledger request failed")]
+    Http(#[from] reqwest::Error),
+    #[error("ledger refused request (HTTP {0})")]
+    Refused(StatusCode),
+    #[error("invalid ledger response")]
+    Response,
+    #[error("invalid action id")]
+    InvalidActionId,
+}
+
+fn mac(secret: &str) -> Result<Hmac<Sha256>, LedgerError> {
+    if secret.len() < 32 {
+        return Err(LedgerError::SecretTooShort);
+    }
+    Hmac::<Sha256>::new_from_slice(secret.as_bytes()).map_err(|_| LedgerError::SecretTooShort)
+}
+
+pub fn derive_subject_pepper(master_secret: &str) -> Result<String, LedgerError> {
+    let mut signer = mac(master_secret)?;
+    signer.update(b"archway.action-ledger.subject-pepper.v1");
+    Ok(hex::encode(signer.finalize().into_bytes()))
+}
+
+pub fn subject_ref(
+    master_secret: &str,
+    org_id: &str,
+    raw_subject: &str,
+) -> Result<String, LedgerError> {
+    let mut signer = mac(&derive_subject_pepper(master_secret)?)?;
+    let data = json!({"orgId": org_id, "subject": raw_subject});
+    signer.update(b"action_ledger.subject_ref.v1\0");
+    signer.update(canonicalize_json(&data)?.as_bytes());
+    Ok(format!(
+        "subj_{}",
+        hex::encode(&signer.finalize().into_bytes()[..16])
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WarrantClaims {
+    pub warrant_id: String,
+    pub action_id: String,
+    pub org_id: String,
+    pub agent_id: String,
+    pub action: String,
+    pub payload_sha256: String,
+    pub issued_at: String,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error("{reason}")]
+pub struct WarrantVerifyError {
+    pub reason: &'static str,
+}
+
+fn invalid(reason: &'static str) -> WarrantVerifyError {
+    WarrantVerifyError { reason }
+}
+
+impl WarrantClaims {
+    fn validate(&self) -> Result<OffsetDateTime, WarrantVerifyError> {
+        for (value, reason) in [
+            (&self.warrant_id, "missing_warrantId"),
+            (&self.action_id, "missing_actionId"),
+            (&self.org_id, "missing_orgId"),
+            (&self.agent_id, "missing_agentId"),
+            (&self.action, "missing_action"),
+            (&self.payload_sha256, "missing_payloadSha256"),
+            (&self.issued_at, "missing_issuedAt"),
+            (&self.expires_at, "missing_expiresAt"),
+        ] {
+            if value.is_empty() {
+                return Err(invalid(reason));
+            }
+        }
+        if self.payload_sha256.len() != 64
+            || !self
+                .payload_sha256
+                .bytes()
+                .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(invalid("invalid_payload_sha256"));
+        }
+        OffsetDateTime::parse(&self.issued_at, &Rfc3339)
+            .map_err(|_| invalid("invalid_issued_at"))?;
+        OffsetDateTime::parse(&self.expires_at, &Rfc3339).map_err(|_| invalid("invalid_expires_at"))
+    }
+}
+
+pub fn sign_warrant(claims: &WarrantClaims, secret: &str) -> Result<String, LedgerError> {
+    let mut signer = mac(secret)?;
+    claims.validate()?;
+    let encoded = URL_SAFE_NO_PAD.encode(canonicalize_json(&json!(claims))?);
+    let body = format!("war_v1.{encoded}");
+    signer.update(body.as_bytes());
+    let signature = URL_SAFE_NO_PAD.encode(signer.finalize().into_bytes());
+    Ok(format!("{body}.{signature}"))
+}
+
+fn token_parts(token: &str) -> Result<(&str, &str), WarrantVerifyError> {
+    token
+        .strip_prefix("war_v1.")
+        .and_then(|s| s.split_once('.'))
+        .filter(|(payload, sig)| !payload.is_empty() && !sig.is_empty() && !sig.contains('.'))
+        .ok_or_else(|| invalid("malformed_warrant"))
+}
+
+fn parse_payload(encoded: &str) -> Result<(WarrantClaims, OffsetDateTime), WarrantVerifyError> {
+    let bytes = URL_SAFE_NO_PAD
+        .decode(encoded)
+        .map_err(|_| invalid("invalid_payload_json"))?;
+    if bytes.trim_ascii_start().starts_with(b"[") {
+        return Err(invalid("invalid_payload_shape"));
+    }
+    let claims: WarrantClaims = serde_json::from_slice(&bytes).map_err(|e| {
+        if e.is_data() {
+            invalid("invalid_payload_shape")
+        } else {
+            invalid("invalid_payload_json")
+        }
+    })?;
+    let expiry = claims.validate()?;
+    Ok((claims, expiry))
+}
+
+/// For workflow metadata only. The activity must verify the token online before any write.
+pub fn decode_unverified_claims(token: &str) -> Result<WarrantClaims, WarrantVerifyError> {
+    let (encoded, _) = token_parts(token)?;
+    parse_payload(encoded).map(|(claims, _)| claims)
+}
+
+pub fn verify_warrant_token(
+    token: &str,
+    secret: &str,
+    now_rfc3339: &str,
+    expected_org_id: Option<&str>,
+    expected_agent_id: Option<&str>,
+    expected_payload_sha256: Option<&str>,
+) -> Result<WarrantClaims, WarrantVerifyError> {
+    let mut verifier = mac(secret).map_err(|_| invalid("invalid_secret"))?;
+    let (encoded, signature) = token_parts(token)?;
+    let provided = URL_SAFE_NO_PAD
+        .decode(signature)
+        .map_err(|_| invalid("invalid_signature"))?;
+    verifier.update(b"war_v1.");
+    verifier.update(encoded.as_bytes());
+    verifier
+        .verify_slice(&provided)
+        .map_err(|_| invalid("invalid_signature"))?;
+
+    let (claims, expiry) = parse_payload(encoded)?;
+    let now = OffsetDateTime::parse(now_rfc3339, &Rfc3339).map_err(|_| invalid("invalid_now"))?;
+    if now >= expiry {
+        return Err(invalid("warrant_expired"));
+    }
+    if expected_org_id.is_some_and(|s| s != claims.org_id) {
+        return Err(invalid("org_mismatch"));
+    }
+    if expected_agent_id.is_some_and(|s| s != claims.agent_id) {
+        return Err(invalid("agent_id_mismatch"));
+    }
+    if expected_payload_sha256.is_some_and(|s| s != claims.payload_sha256) {
+        return Err(invalid("payload_digest_mismatch"));
+    }
+    Ok(claims)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReceiptRecord {
+    pub id: String,
+    pub org_id: String,
+    pub seq: u64,
+    pub verb: String,
+    pub action_id: Option<String>,
+    pub actor_type: String,
+    pub actor_id: String,
+    pub payload_sha256: Option<String>,
+    pub subject_ref: Option<String>,
+    pub body_digest: String,
+    pub body: Value,
+    pub created_at: String,
+    pub prev_hash: String,
+    pub hash: String,
+}
+
+pub fn compute_receipt_body_digest(body: &Value) -> Result<String, CanonicalError> {
+    canonical_digest("action_ledger.receipt_body.v1", body)
+}
+
+pub fn compute_receipt_hash(receipt: &ReceiptRecord) -> Result<String, CanonicalError> {
+    canonical_digest(
+        "action_ledger.receipt_envelope.v1",
+        &json!({
+            "id": receipt.id,
+            "orgId": receipt.org_id,
+            "seq": receipt.seq,
+            "verb": receipt.verb,
+            "actionId": receipt.action_id,
+            "actorType": receipt.actor_type,
+            "actorId": receipt.actor_id,
+            "payloadSha256": receipt.payload_sha256,
+            "subjectRef": receipt.subject_ref,
+            "bodyDigest": receipt.body_digest,
+            "createdAt": receipt.created_at,
+            "prevHash": receipt.prev_hash,
+        }),
+    )
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReceiptChainSummary {
+    pub head_seq: u64,
+    pub head_hash: String,
+}
+
+#[derive(Debug, Error)]
+#[error("{reason}")]
+pub struct ReceiptChainError {
+    pub index: usize,
+    pub seq: u64,
+    pub reason: String,
+}
+
+pub fn verify_receipt_chain(
+    org_id: &str,
+    receipts: &[ReceiptRecord],
+) -> Result<ReceiptChainSummary, ReceiptChainError> {
+    let genesis = "0".repeat(64);
+    let mut previous = &genesis;
+    for (index, receipt) in receipts.iter().enumerate() {
+        let expected = index as u64 + 1;
+        let error = |reason| ReceiptChainError {
+            index,
+            seq: receipt.seq,
+            reason,
+        };
+        let canonical_error = |e: CanonicalError| error(format!("canonicalization_error:{e}"));
+        if receipt.org_id != org_id {
+            return Err(error(format!("org_mismatch:{}!={org_id}", receipt.org_id)));
+        }
+        if receipt.seq != expected {
+            return Err(error(format!("seq_gap:expected_{expected}")));
+        }
+        if receipt.prev_hash != *previous {
+            return Err(error("prev_hash_mismatch".into()));
+        }
+        if compute_receipt_body_digest(&receipt.body).map_err(canonical_error)?
+            != receipt.body_digest
+        {
+            return Err(error("body_digest_mismatch".into()));
+        }
+        if compute_receipt_hash(receipt).map_err(canonical_error)? != receipt.hash {
+            return Err(error("envelope_hash_mismatch".into()));
+        }
+        previous = &receipt.hash;
+    }
+    Ok(ReceiptChainSummary {
+        head_seq: receipts.len() as u64,
+        head_hash: previous.clone(),
+    })
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionSnapshot {
+    pub id: String,
+    pub org_id: String,
+    pub action: String,
+    pub payload_sha256: String,
+    pub status: String,
+    pub approval_url: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ProposeActionResponse {
+    pub action: ActionSnapshot,
+    pub warrant: Option<String>,
+    pub receipt: ReceiptRecord,
+    pub replayed: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ActionDetailResponse {
+    pub action: ActionSnapshot,
+    pub warrant: Option<String>,
+    pub receipts: Vec<ReceiptRecord>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedWarrant {
+    pub ok: bool,
+    pub action_id: String,
+    pub warrant_id: String,
+    pub payload_sha256: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct CompleteResponse {
+    pub action: ActionSnapshot,
+    pub receipt: ReceiptRecord,
+}
+
+#[derive(Clone)]
+pub struct ActionLedgerClient {
+    client: Client,
+    base_url: String,
+    bearer: String,
+}
+
+impl ActionLedgerClient {
+    pub fn new(url: &str, bearer: &str) -> Result<Self, LedgerError> {
+        crate::init_crypto_provider();
+        Ok(Self {
+            client: Client::builder()
+                .timeout(Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .build()?,
+            base_url: url.trim_end_matches('/').to_owned(),
+            bearer: bearer.to_owned(),
+        })
+    }
+
+    fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        self.client
+            .request(method, format!("{}/v1/{path}", self.base_url))
+            .bearer_auth(&self.bearer)
+    }
+
+    fn action_request(
+        &self,
+        method: Method,
+        id: &str,
+        suffix: &str,
+    ) -> Result<RequestBuilder, LedgerError> {
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        {
+            return Err(LedgerError::InvalidActionId);
+        }
+        Ok(self.request(method, &format!("actions/{id}{suffix}")))
+    }
+
+    async fn send<T: serde::de::DeserializeOwned>(
+        request: RequestBuilder,
+    ) -> Result<T, LedgerError> {
+        let response = request.send().await?;
+        if response.status() != StatusCode::OK {
+            return Err(LedgerError::Refused(response.status()));
+        }
+        Ok(response.json().await?)
+    }
+
+    pub async fn propose_action(
+        &self,
+        spec: &Value,
+        key: &str,
+    ) -> Result<ProposeActionResponse, LedgerError> {
+        let response = self
+            .request(Method::POST, "actions")
+            .header("Idempotency-Key", key)
+            .json(spec)
+            .send()
+            .await?;
+        let status = response.status();
+        match status {
+            StatusCode::OK | StatusCode::ACCEPTED => Ok(response.json().await?),
+            StatusCode::FORBIDDEN => {
+                let proposal: ProposeActionResponse = response
+                    .json()
+                    .await
+                    .map_err(|_| LedgerError::Refused(status))?;
+                if proposal.action.status != "denied" || proposal.action.id.is_empty() {
+                    return Err(LedgerError::Refused(status));
+                }
+                Ok(proposal)
+            }
+            _ => Err(LedgerError::Refused(status)),
+        }
+    }
+
+    pub async fn get_action(&self, id: &str) -> Result<ActionDetailResponse, LedgerError> {
+        Self::send(self.action_request(Method::GET, id, "")?).await
+    }
+
+    pub async fn verify_warrant(&self, token: &str) -> Result<VerifiedWarrant, LedgerError> {
+        let verified: VerifiedWarrant = Self::send(
+            self.request(Method::POST, "warrants/verify")
+                .json(&json!({"warrant":token})),
+        )
+        .await?;
+        if !verified.ok {
+            return Err(LedgerError::Response);
+        }
+        Ok(verified)
+    }
+
+    pub async fn complete(&self, id: &str, body: &Value) -> Result<CompleteResponse, LedgerError> {
+        Self::send(
+            self.action_request(Method::POST, id, "/complete")?
+                .json(body),
+        )
+        .await
+    }
+
+    pub async fn list_receipts(&self) -> Result<Vec<ReceiptRecord>, LedgerError> {
+        #[derive(Deserialize)]
+        struct Page {
+            receipts: Vec<ReceiptRecord>,
+        }
+        const LIMIT: usize = 500;
+        let mut receipts = Vec::new();
+        let mut after = 0;
+        loop {
+            let page: Page = Self::send(self.request(
+                Method::GET,
+                &format!("receipts?afterSeq={after}&limit={LIMIT}"),
+            ))
+            .await?;
+            let count = page.receipts.len();
+            receipts.extend(page.receipts);
+            if count < LIMIT {
+                return Ok(receipts);
+            }
+            let last = receipts.last().ok_or(LedgerError::Response)?.seq;
+            if last <= after {
+                return Err(LedgerError::Response);
+            }
+            after = last;
+        }
+    }
+}
