@@ -702,7 +702,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const nonce = randomUUID();
     const claim = await withOrgTx(deps.pool, ledger.orgId, async client => {
       const runs = workflowId != null
-        ? await client.query<{ workflow_id: string }>("SELECT r.workflow_id FROM fl_runs r JOIN fl_run_steps s ON s.org_id=r.org_id AND s.run_record_id=r.id WHERE r.workflow_id=$1 AND s.ledger_action_id=$2 AND r.status IN ('queued','running','waiting') LIMIT 1", [workflowId, actionId])
+        ? await client.query<{ workflow_id: string }>("SELECT r.workflow_id FROM fl_runs r JOIN fl_run_steps s ON s.org_id=r.org_id AND s.run_record_id=r.id WHERE r.workflow_id=$1 AND s.ledger_action_id=$2 AND r.status IN ('pending', 'queued', 'running', 'waiting', 'waiting_approval') LIMIT 1", [workflowId, actionId])
         : await client.query<{ workflow_id: string }>(`SELECT r.workflow_id FROM fl_runs r JOIN fl_run_steps s ON s.org_id = r.org_id AND s.run_record_id = r.id WHERE s.ledger_action_id = $1 AND r.status IN ('pending', 'queued', 'running', 'waiting', 'waiting_approval') ORDER BY r.started_at DESC, r.id DESC LIMIT 1`, [actionId]);
       const target = runs.rows[0]?.workflow_id;
       if (!target) {
@@ -710,7 +710,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         if (concurrent.rows.length) return concurrent.rows[0]?.metadata_json?.state === 'signalled' ? { kind: 'duplicate' } as const : { kind: 'pending' } as const;
         return { kind: 'not_found' } as const;
       }
-      const inserted = await client.query(`INSERT INTO fl_dedupe_keys (org_id,scope,dedupe_key,metadata_json,created_at,expires_at) VALUES ($1,'ledger_webhook',$2,$3,to_timestamp($4::double precision),to_timestamp($4::double precision + 86400)) ON CONFLICT (org_id,scope,dedupe_key) DO UPDATE SET metadata_json=EXCLUDED.metadata_json,created_at=EXCLUDED.created_at,expires_at=EXCLUDED.expires_at WHERE fl_dedupe_keys.expires_at IS NOT NULL AND fl_dedupe_keys.expires_at <= to_timestamp($4::double precision) RETURNING dedupe_key`, [ledger.orgId, eventId, JSON.stringify({ state: 'pending', nonce, action_id: actionId, decision, workflow_id: target }), now]);
+      const inserted = await client.query(`INSERT INTO fl_dedupe_keys (org_id,scope,dedupe_key,metadata_json,created_at,expires_at) VALUES ($1,'ledger_webhook',$2,$3,to_timestamp($4::double precision),to_timestamp($4::double precision + 60)) ON CONFLICT (org_id,scope,dedupe_key) DO UPDATE SET metadata_json=EXCLUDED.metadata_json,created_at=EXCLUDED.created_at,expires_at=EXCLUDED.expires_at WHERE fl_dedupe_keys.expires_at IS NOT NULL AND fl_dedupe_keys.expires_at <= to_timestamp($4::double precision) RETURNING dedupe_key`, [ledger.orgId, eventId, JSON.stringify({ state: 'pending', nonce, action_id: actionId, decision, workflow_id: target }), now]);
       if (inserted.rowCount !== 0) return { kind: 'claimed', workflowId: target } as const;
       const conflict = await readClaim(client);
       return conflict.rows[0]?.metadata_json?.state === 'signalled' ? { kind: 'duplicate' } as const : { kind: 'pending' } as const;
@@ -728,7 +728,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       return c.json({ ok: false, error: 'decision_signal_failed' }, 503);
     }
     try {
-      const updated = await withOrgTx(deps.pool, ledger.orgId, client => client.query("UPDATE fl_dedupe_keys SET metadata_json=metadata_json || '{\"state\":\"signalled\"}'::jsonb WHERE scope=$1 AND dedupe_key=$2 AND metadata_json->>'nonce'=$3", ['ledger_webhook', eventId, nonce]));
+      const updated = await withOrgTx(deps.pool, ledger.orgId, client => client.query("UPDATE fl_dedupe_keys SET metadata_json=metadata_json || '{\"state\":\"signalled\"}'::jsonb, expires_at=to_timestamp($4::double precision + 86400) WHERE scope=$1 AND dedupe_key=$2 AND metadata_json->>'nonce'=$3", ['ledger_webhook', eventId, nonce, now]));
       if (updated.rowCount !== 1) return c.json({ ok: false, error: 'decision_signal_unconfirmed' }, 503);
     } catch {
       return c.json({ ok: false, error: 'decision_signal_unconfirmed' }, 503);

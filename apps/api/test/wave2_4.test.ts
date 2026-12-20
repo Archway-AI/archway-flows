@@ -211,5 +211,11 @@ test('decision webhook enforces tenant isolation and deduplicates retries on Pos
       }
       const quiet = await request('b', true, 3); assert.ok(quiet.status === 200 || quiet.status === 202, `${route}: ${quiet.status}`);
     }
+    // Verify explicit workflow_id succeeds when the run is in waiting_approval (worker's live approval state).
+    await withOrgTx(pool, orgA, client => client.query("UPDATE fl_runs SET status='waiting_approval' WHERE workflow_id=$1", [workflowA]));
+    const waitingBody = JSON.stringify({ event_id: `waiting-approval-${suffix}`, action_id: actionA, workflow_id: workflowA, decision: 'approved', warrant_token: 'war_v1.waiting' });
+    const waitingRes = await app.request('/v1/ingress/action-ledger/a', { method: 'POST', headers: { 'content-type': 'application/json', 'x-archway-signature': signWebhookBody(waitingBody, 'ledger-secret', now) }, body: waitingBody });
+    assert.equal(waitingRes.status, 200);
+    assert.deepEqual(await waitingRes.json(), { ok: true, duplicate: false, signalled: true, workflow_id: workflowA, action_id: actionA, decision: 'approved' });
   } finally { await pool?.end(); await admin.end(); }
 });
