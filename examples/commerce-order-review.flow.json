@@ -51,6 +51,12 @@
       "id": "approve_hold",
       "type": "approval",
       "ledgerAction": "commerce.order.hold_fulfillment",
+      "governedTool": "gorgias_addInternalNote",
+      "governedSchemaHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "governedArgs": {
+        "orderId": { "$expr": "trigger.properties.order_id" },
+        "note": { "$expr": "concat('Approved manual hold for order ', trigger.properties.order_id)" }
+      },
       "risk": "high",
       "target": { "$expr": "concat('order:', trigger.properties.order_id)" },
       "subject": { "$expr": "trigger.identity.user_id" },

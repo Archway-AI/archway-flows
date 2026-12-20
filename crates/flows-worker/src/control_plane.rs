@@ -1,0 +1,275 @@
+use std::{sync::LazyLock, time::Duration};
+
+use flows_kernel::canonical::MAX_SAFE_INTEGER;
+use hmac::{Hmac, Mac};
+use regex::RegexSet;
+use reqwest::{Client, StatusCode};
+use serde_json::Value;
+use sha2::Sha256;
+use subtle::ConstantTimeEq;
+use thiserror::Error;
+use time::OffsetDateTime;
+
+pub fn unix_secs_now() -> i64 {
+    OffsetDateTime::now_utc().unix_timestamp()
+}
+
+fn digest(secret: &str, method: &str, path: &str, body: &[u8], timestamp: i64) -> [u8; 32] {
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(format!("{timestamp}.{} {path}\n", method.to_ascii_uppercase()).as_bytes());
+    mac.update(body);
+    mac.finalize().into_bytes().into()
+}
+
+pub fn sign_internal_request(
+    secret: &str,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    timestamp: i64,
+) -> String {
+    if secret.is_empty() || !(0..=MAX_SAFE_INTEGER).contains(&timestamp) {
+        return String::new();
+    }
+    let signature = hex::encode(digest(secret, method, path, body, timestamp));
+    format!("t={timestamp},v1={signature}")
+}
+
+pub fn verify_internal_signature(
+    secret: &str,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    signature: &str,
+    now: i64,
+) -> bool {
+    if secret.is_empty() {
+        return false;
+    }
+    let mut timestamp = None;
+    let mut signatures = Vec::new();
+    for part in signature.split(',') {
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "t" => {
+                if timestamp.is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return false;
+                }
+                let Ok(t) = value.parse::<i64>() else {
+                    return false;
+                };
+                if t > MAX_SAFE_INTEGER || t.abs_diff(now) > 300 {
+                    return false;
+                }
+                timestamp = Some(t);
+            }
+            "v1" => {
+                let mut bytes = [0; 32];
+                if hex::decode_to_slice(value, &mut bytes).is_ok() {
+                    signatures.push(bytes);
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(timestamp) = timestamp else {
+        return false;
+    };
+    let expected = digest(secret, method, path, body, timestamp);
+    signatures
+        .iter()
+        .any(|actual| bool::from(expected.ct_eq(actual)))
+}
+
+// Mirror packages/config/src/secret-scanner.ts and remove expression and secret reference objects.
+static SECRETS: LazyLock<RegexSet> = LazyLock::new(|| {
+    RegexSet::new([
+        r"war_v1\.",
+        r"(?:sk|pk|rk|aw|al)_(?:live|test)_[A-Za-z0-9_-]{16,}",
+        r"sk-(?:proj-|svcacct-|ant-api\d*-)?[A-Za-z0-9_-]{20,}",
+        r"(?:arch_sk_|shp(?:at|ca|ss)_|ctk_)[A-Za-z0-9_-]{16,}",
+        r"klaviyo_(?:(?:sk|pk|live|test)_[A-Za-z0-9]{16,}|[A-Za-z0-9]{24,})",
+        r"whsec_[A-Za-z0-9+/=_-]{16,}",
+        r"(?:mcp_|gh[pousr]_)[A-Za-z0-9]{20,}",
+        r"xox[baprs]-[A-Za-z0-9-]{16,}",
+        r"https://hooks\.slack\.com/services/",
+        r"github_pat_[A-Za-z0-9_]{22,}",
+        r"(?:AKIA|ASIA)[A-Z0-9]{16}",
+        r"AIza[0-9A-Za-z_-]{35}",
+        r"eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}",
+        r"(?i)(?:https?|postgres(?:ql)?)://[^/\s:@?#]+:[^/\s@?#]+@",
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY",
+        r"(?i)\b(?:Bearer|Basic)\s+\S+",
+    ])
+    .expect("valid scanner expressions")
+});
+
+fn sensitive(key: &str) -> bool {
+    if matches!(
+        key,
+        "__proto__" | "constructor" | "prototype" | "$expr" | "$secretRef"
+    ) {
+        return true;
+    }
+    let name = key.replace(['-', '_'], "").to_ascii_lowercase();
+    [
+        "authorization",
+        "cookie",
+        "passwd",
+        "password",
+        "passphrase",
+        "secret",
+        "token",
+        "apikey",
+        "privatekey",
+    ]
+    .iter()
+    .any(|suffix| name.ends_with(suffix))
+        || SECRETS.is_match(key)
+}
+
+pub fn sanitize_output(value: &mut Value) {
+    match value {
+        Value::String(s) if SECRETS.is_match(s) => *value = Value::Null,
+        Value::Object(map) => {
+            map.retain(|key, _| !sensitive(key));
+            map.values_mut().for_each(sanitize_output);
+        }
+        Value::Array(items) => items.iter_mut().for_each(sanitize_output),
+        _ => {}
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum ControlPlaneError {
+    #[error("invalid step request")]
+    InvalidRequest,
+    #[error("step request failed")]
+    Transport,
+    #[error("control plane HTTP {0}")]
+    Rejected(StatusCode),
+}
+
+#[derive(Clone)]
+pub struct ControlPlaneClient {
+    http: Client,
+    url: String,
+    secret: String,
+}
+
+impl ControlPlaneClient {
+    pub fn new(url: &str, secret: &str) -> Result<Self, reqwest::Error> {
+        crate::init_crypto_provider();
+        Ok(Self {
+            http: Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .timeout(Duration::from_secs(12))
+                .build()?,
+            url: url.trim_end_matches('/').to_owned(),
+            secret: secret.to_owned(),
+        })
+    }
+
+    pub async fn record_step(
+        &self,
+        org_id: &str,
+        run_id: &str,
+        mut body: Value,
+    ) -> Result<(), ControlPlaneError> {
+        if self.secret.is_empty()
+            || !body.is_object()
+            || run_id.is_empty()
+            || !run_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(ControlPlaneError::InvalidRequest);
+        }
+        body["org_id"] = org_id.into();
+        body["run_id"] = run_id.into();
+        if let Some(output) = body.get_mut("output_json") {
+            sanitize_output(output);
+        }
+        let path = format!("/internal/runs/{run_id}/steps");
+        let bytes = serde_json::to_vec(&body).map_err(|_| ControlPlaneError::InvalidRequest)?;
+        let signature = sign_internal_request(&self.secret, "POST", &path, &bytes, unix_secs_now());
+        let response = self
+            .http
+            .post(format!("{}{path}", self.url))
+            .header("x-archway-internal-signature", signature)
+            .header("x-archway-org-id", org_id)
+            .header("content-type", "application/json")
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|_| ControlPlaneError::Transport)?;
+        let status = response.status();
+        if status == StatusCode::OK
+            || (status == StatusCode::CONFLICT
+                && response
+                    .json::<Value>()
+                    .await
+                    .is_ok_and(|v| v["error"] == "step_already_terminal"))
+        {
+            Ok(())
+        } else {
+            Err(ControlPlaneError::Rejected(status))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn node_signature_covers_exact_wire_bytes_and_timestamp() {
+        crate::init_crypto_provider();
+        let body = r#"{"n":"é"}"#.as_bytes();
+        let path = "/workflows/start";
+        let now = 1_700_000_000;
+        let signature = sign_internal_request("test-internal", "post", path, body, now);
+        assert_eq!(
+            signature,
+            "t=1700000000,v1=0a19d400ea4a4ce0cff7819c58db89ddb3d4d904d01ee60ef100135935090bc2"
+        );
+        let verify = |header: &str, path, body, t| {
+            verify_internal_signature("test-internal", "POST", path, body, header, t)
+        };
+        assert!(verify(
+            &format!("v1={},{}", "0".repeat(64), signature),
+            path,
+            body,
+            now - 300
+        ));
+        assert!(!verify(&signature, path, body, now + 301));
+        assert!(!verify(&signature, "/other", body, now));
+        assert!(!verify(&signature, path, b"{}", now));
+        assert!(!verify(&format!("{signature},t={now}"), path, body, now));
+    }
+
+    #[test]
+    fn removes_credentials_without_losing_warrant_metadata() {
+        crate::init_crypto_provider();
+        let mut output = json!({
+            "decision":"approved",
+            "warrant":{"actionId":"a", "warrantId":"w", "token":"war_v1.mock.sig"},
+            "items":[{"api-Key":"value","user_password":"value","refreshToken":"value","allowed":true},
+                "war_v1.mock.sig","Bearer invalid","sk_test_1234567890123456"],
+        });
+        sanitize_output(&mut output);
+        assert_eq!(
+            output,
+            json!({
+                "decision":"approved","warrant":{"actionId":"a","warrantId":"w"},
+                "items":[{"allowed":true},null,null,null],
+            })
+        );
+    }
+}
