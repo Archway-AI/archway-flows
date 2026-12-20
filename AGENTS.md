@@ -4,7 +4,7 @@ This repository is `Archway-AI/archway-flows` (Apache-2.0).
 
 ## Hard Invariants
 
-1. **Permissive OSS only:** MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, 0BSD, MPL-2.0 (unmodified), PostgreSQL. Zero private dependencies, zero `ee/`/`enterprise/` packages, zero AGPL/SUL dependencies.
+1. **Permissive OSS only:** MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, 0BSD, Unlicense, Zlib, Unicode-3.0, MPL-2.0 (unmodified), PostgreSQL. Zero private dependencies, zero `ee/`/`enterprise/` packages, zero AGPL/GPL/SUL dependencies. (Note: `temporalio-*` crates ship MIT via `license-file = "LICENSE.txt"` verified SHA-256 `cf8fe045...`.)
 2. **Zero provider credentials in Flows:** Flows holds graph definitions, trigger subscriptions, run projections, and KV/dedupe state. Third-party OAuth/API credentials live in Archway Connect (`mcp-server`) or Archway Console. Raw secrets in Flow definitions or Config-as-Code manifests must fail closed.
 3. **Fail-closed multi-tenancy (`FORCE ROW LEVEL SECURITY`):** Every tenant table in Postgres 18 enforces `FORCE ROW LEVEL SECURITY` scoped by `current_setting('app.org_id', true)`. Runtime queries connect as a `NOSUPERUSER NOBYPASSRLS` application role (`flows_app`).
 4. **Temporal determinism:** `FlowRun` always loads an immutable `flow_version_id` snapshot. Never perform I/O, system clock reads, or random generation inside workflow code — isolate all side effects in Temporal Activities.
