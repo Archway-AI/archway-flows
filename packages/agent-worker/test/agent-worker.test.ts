@@ -25,7 +25,7 @@ const ctx = { orgId: 'org1', connectProfileSlug: 'profile', allowedTools: ['look
 test('read-only loop runs and exports a parented GenAI trace', async () => {
   const f = await connectFixture(); const exporter = new InMemoryOtelExporter(); let turn = 0;
   const provider: AgentModelProvider = { system: 'test', async complete(r) { if (turn++ === 0) return call(); assert.equal(r.messages.at(-1)?.content, 'found'); return finish(); } };
-  try { const result = await runBoundedAgent(request, { provider, toolExecutor: f.executor, otelExporter: exporter }); assert.equal(result.ok, true); assert.deepEqual(f.methods, ['tools/list', 'tools/call']); assert.equal(f.calls[1].headers['x-archway-org-id'], 'org1'); assert.equal(f.calls[1].headers['x-archway-connect-profile'], 'profile'); const spans = exporter.getSpans(); assert.deepEqual(spans.map(s => s.name), ['flows.agent.run', 'gen_ai.chat', 'gen_ai.execute_tool', 'gen_ai.chat']); assert.match(result.traceId, /^[a-f0-9]{32}$/); assert.equal(spans[0]!.status?.code, 1); assert.equal(spans[0]!.attributes['gen_ai.usage.input_tokens'], 4); assert.equal(spans[0]!.attributes['gen_ai.usage.output_tokens'], 2); assert.equal(spans[0]!.attributes['archway.agent.steps'], 2); for (const span of spans.slice(1)) { assert.equal(span.traceId, result.traceId); assert.equal(span.parentSpanId, spans[0]!.spanId); assert.match(span.spanId, /^[a-f0-9]{16}$/); assert.equal(span.attributes['archway.org_id'], 'org1'); assert.equal(span.attributes['gen_ai.request.model'], 'test-model'); } assert.equal(spans[2]!.attributes['gen_ai.tool.name'], 'lookup'); assert.deepEqual(spans[1]!.attributes['gen_ai.response.finish_reasons'], ['tool_calls']); } finally { await close(f.server); }
+  try { const result = await runBoundedAgent(request, { provider, toolExecutor: f.executor, otelExporter: exporter }); assert.equal(result.ok, true); assert.deepEqual(f.methods, ['tools/list', 'tools/call']); assert.equal(f.calls[1].headers['x-archway-org-id'], 'org1'); assert.equal(f.calls[1].headers['x-archway-connect-profile'], 'profile'); const spans = exporter.getSpans(); assert.deepEqual(spans.map(s => s.name), ['flows.agent.run', 'chat test-model', 'gen_ai.execute_tool', 'chat test-model']); assert.match(result.traceId, /^[a-f0-9]{32}$/); assert.equal(spans[0]!.status?.code, 1); assert.equal(spans[0]!.attributes['gen_ai.usage.input_tokens'], 4); assert.equal(spans[0]!.attributes['gen_ai.usage.output_tokens'], 2); assert.equal(spans[0]!.attributes['archway.agent.steps'], 2); for (const span of spans.slice(1)) { assert.equal(span.traceId, result.traceId); assert.equal(span.parentSpanId, spans[0]!.spanId); assert.match(span.spanId, /^[a-f0-9]{16}$/); assert.equal(span.attributes['archway.org_id'], 'org1'); assert.equal(span.attributes['gen_ai.request.model'], 'test-model'); } assert.equal(spans[1]!.kind, 3); assert.equal(spans[1]!.attributes['gen_ai.operation.name'], 'chat'); assert.equal(spans[2]!.attributes['gen_ai.operation.name'], 'execute_tool'); assert.equal(spans[2]!.attributes['gen_ai.tool.name'], 'lookup'); assert.deepEqual(spans[1]!.attributes['gen_ai.response.finish_reasons'], ['tool_calls']); } finally { await close(f.server); }
 });
 
 test('guards reject unlisted tools, approvals, unsafe arguments and secrets before Connect', async () => {
@@ -47,7 +47,7 @@ test('read-only policy, governed ledger lifecycle and digest pins', async () => 
     assert.equal(runnerDenied.ok, false); if (!runnerDenied.ok) assert.equal(runnerDenied.code, 'AGENT_TOOL_NOT_READ_ONLY'); assert.equal(runnerDenied.toolAudit[0]?.errorCode, 'AGENT_TOOL_NOT_READ_ONLY');
     assert.equal(f.methods.filter(x => x === 'tools/call').length, 0);
     const completions: string[] = []; const governed = new ConnectMcpToolExecutor({ baseUrl: f.baseUrl, tokenResolver: () => 'token', allowInsecureLocalhostForTests: true, warrantVerifier: async () => ({ ok: true, actionId: 'action1' }), completeAction: async p => { completions.push(p.status); } });
-    await governed.callTool({ ...ctx, allowGovernedWrites: true, warrant: { actionId: 'action1', orgId: 'org1' } }, { name: 'lookup', arguments: {} }, signal);
+    await governed.callTool({ ...ctx, allowGovernedWrites: true, schemaHashes: { lookup: computeToolDigest(write) }, warrant: { actionId: 'action1', warrantToken: 'test-warrant', orgId: 'org1', tool: 'lookup', expiresAt: Date.now() + 60_000 } }, { name: 'lookup', arguments: {} }, signal);
     assert.deepEqual(completions, ['succeeded']); assert.equal(f.calls.at(-1).params._meta.idempotencyKey, 'action1'); assert.equal(f.calls.at(-1).headers['idempotency-key'], 'action1');
     await assert.rejects(f.executor.callTool({ ...ctx, schemaHashes: { lookup: `sha256:${'0'.repeat(64)}` } }, { name: 'lookup', arguments: {} }, signal), (e: unknown) => e instanceof AgentError && e.code === 'AGENT_TOOL_NOT_ALLOWED');
   } finally { await close(f.server); }
@@ -103,4 +103,102 @@ test('descriptor cache cannot be mutated and a hung exporter cannot hang a run',
   const write = { ...descriptor, annotations: { ...descriptor.annotations!, readOnlyHint: false } }; const f = await connectFixture(write); const signal = new AbortController().signal;
   try { const listed = await f.executor.listTools(ctx, signal); listed[0]!.annotations!.readOnlyHint = true; await assert.rejects(f.executor.callTool(ctx, { name: 'lookup', arguments: {} }, signal), (e: unknown) => e instanceof AgentError && e.code === 'AGENT_TOOL_NOT_READ_ONLY'); assert.equal(f.methods.includes('tools/call'), false); } finally { await close(f.server); }
   const start = Date.now(); const result = await runBoundedAgent({ ...request, timeoutMs: 100 }, { provider: { async complete() { return finish(); } }, toolExecutor: noTools, otelExporter: { export() { return new Promise<void>(() => {}); } } }); assert.equal(result.ok, true); assert.ok(Date.now() - start < 1000);
+});
+
+test('regressions: approval names and normalized paths are blocked', async () => {
+  const f = await connectFixture();
+  try {
+    for (const name of ['approveAction', 'actionLedgerApprove', 'ledgerDecide', 'killSwitch', 'warrantVerify', 'reconcileAction', 'ａｐｐｒｏｖｅＡｃｔｉｏｎ']) await assert.rejects(f.executor.callTool({ ...ctx, allowedTools: [name] }, { name, arguments: {} }, new AbortController().signal), (e: unknown) => e instanceof AgentError && e.code === 'AGENT_SELF_APPROVAL_BLOCKED');
+    for (const args of [{ url: '/v1/x/../actions/a/approve' }, { '/v1/x/../actions/a/approve': true }]) await assert.rejects(f.executor.callTool(ctx, { name: 'lookup', arguments: args }, new AbortController().signal), (e: unknown) => e instanceof AgentError && e.code === 'AGENT_SELF_APPROVAL_BLOCKED');
+  } finally { await close(f.server); }
+});
+
+test('regressions: per-turn limits and remaining token budget', async () => {
+  let max: number | undefined; let executions = 0;
+  const executor = { async listTools() { return [descriptor]; }, async callTool() { executions++; return { content: 'ok' }; } };
+  const result = await runBoundedAgent({ ...request, maxTotalTokens: 10, maxOutputTokens: 100 }, { provider: { async complete(r) { max = r.maxOutputTokens; return { ...call(), toolCalls: Array.from({ length: 9 }, (_, i) => ({ id: String(i), name: 'lookup', arguments: {} })) }; } }, toolExecutor: executor });
+  assert.equal(max, 10); assert.equal(result.ok, false); assert.equal(executions, 0);
+});
+
+test('regressions: empty provider arguments and production localhost refusal', async () => {
+  const provider = new OpenAiCompatibleProvider({ baseUrl: 'https://example.com/v1/chat/completions?private=1', fetch: async (url) => { assert.equal(String(url), 'https://example.com/v1/chat/completions'); return Response.json({ choices: [{ message: { tool_calls: [{ id: 'a', function: { name: 'lookup', arguments: '' } }] }, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 0, completion_tokens: 0 } }); } });
+  assert.deepEqual((await provider.complete({ model: 'm', messages: [], tools: [] }, new AbortController().signal)).toolCalls?.[0]?.arguments, {});
+  const old = process.env.NODE_ENV; try { process.env.NODE_ENV = 'production'; assert.throws(() => new OpenAiCompatibleProvider({ baseUrl: 'http://localhost', allowInsecureLocalhostForTests: true })); } finally { if (old === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = old; }
+});
+
+test('governed warrants require matching fields and a pinned schema, and are single-use per run', async () => {
+  const write = { ...descriptor, annotations: { ...descriptor.annotations!, readOnlyHint: false } }; const f = await connectFixture(write); let verifies = 0; let receivedHash = ''; const seals: string[] = [];
+  const executor = new ConnectMcpToolExecutor({ baseUrl: f.baseUrl, tokenResolver: () => 'token', allowInsecureLocalhostForTests: true, warrantVerifier: async p => { verifies++; receivedHash = p.schemaHash; return { ok: true, actionId: 'action1' }; }, completeAction: async p => { seals.push(p.status); } });
+  const warrant = { actionId: 'action1', warrantToken: 'token', orgId: 'org1', tool: 'lookup', expiresAt: Date.now() + 60_000 }; const pin = computeToolDigest(write); const signal = new AbortController().signal;
+  try {
+    for (const invalid of [{ orgId: undefined }, { tool: undefined }, { warrantToken: '' }, { actionId: '' }, { expiresAt: Date.now() - 1 }, { tool: 'other' }]) {
+      const c = { ...ctx, allowGovernedWrites: true, schemaHashes: { lookup: pin }, warrant: { ...warrant, ...invalid } };
+      await assert.rejects(executor.callTool(c, { name: 'lookup', arguments: {} }, signal), (e: unknown) => e instanceof AgentError && e.code === 'AGENT_TOOL_NOT_READ_ONLY');
+      const r = await runBoundedAgent({ ...request, allowGovernedWrites: true, schemaHashes: { lookup: pin }, warrant: c.warrant }, { provider: { async complete() { return call(); } }, toolExecutor: executor }); assert.equal(r.ok, false);
+    }
+    await assert.rejects(executor.callTool({ ...ctx, allowGovernedWrites: true, warrant }, { name: 'lookup', arguments: {} }, signal), (e: unknown) => e instanceof AgentError && e.code === 'AGENT_TOOL_NOT_READ_ONLY');
+    assert.equal(verifies, 0);
+    let turns = 0; const r = await runBoundedAgent({ ...request, maxSteps: 4, allowGovernedWrites: true, schemaHashes: { lookup: pin }, warrant }, { provider: { async complete() { turns++; return call(); } }, toolExecutor: executor });
+    assert.equal(r.ok, false); if (!r.ok) assert.equal(r.code, 'AGENT_TOOL_NOT_READ_ONLY'); assert.equal(turns, 2); assert.equal(verifies, 1); assert.equal(receivedHash, pin); assert.deepEqual(seals, ['succeeded']); assert.equal(f.methods.filter(m => m === 'tools/call').length, 1);
+    const multi = await runBoundedAgent({ ...request, allowGovernedWrites: true, schemaHashes: { lookup: pin }, warrant }, { provider: { async complete() { return { ...call(), toolCalls: [{ id: 'a', name: 'lookup', arguments: {} }, { id: 'b', name: 'lookup', arguments: {} }] }; } }, toolExecutor: executor }); assert.equal(multi.ok, false); assert.equal(verifies, 1);
+  } finally { await close(f.server); }
+});
+
+test('failed completion does not double-seal an already attempted completion', async () => {
+  const write = { ...descriptor, annotations: { ...descriptor.annotations!, readOnlyHint: false } }; const f = await connectFixture(write); const statuses: string[] = [];
+  const executor = new ConnectMcpToolExecutor({ baseUrl: f.baseUrl, tokenResolver: () => 'token', allowInsecureLocalhostForTests: true, warrantVerifier: async () => ({ ok: true, actionId: 'a' }), completeAction: async p => { statuses.push(p.status); throw new Error('failed'); } });
+  try { await assert.rejects(executor.callTool({ ...ctx, allowGovernedWrites: true, schemaHashes: { lookup: computeToolDigest(write) }, warrant: { actionId: 'a', warrantToken: 't', orgId: 'org1', tool: 'lookup', expiresAt: Date.now() + 10_000 } }, { name: 'lookup', arguments: {} }, new AbortController().signal)); assert.deepEqual(statuses, ['succeeded']); } finally { await close(f.server); }
+});
+
+test('HTTP replay, concurrent run limits and server timeouts', async () => {
+  let release!: () => void; let started!: () => void; const startedPromise = new Promise<void>(r => { started = r; }); const gate = new Promise<void>(r => { release = r; });
+  const now = 1_800_000_000; const secret = 'secret'; const path = '/activities/agent.run'; const body = JSON.stringify(request);
+  const server = createAgentActivityServer({ internalAuthSecret: secret, nowSec: now, maxConcurrentRuns: 1, deps: { provider: { async complete() { started(); await gate; return finish(); } }, toolExecutor: noTools } }); const url = await listen(server);
+  const post = (timestamp: number, id: string) => fetch(url + path, { method: 'POST', headers: { 'x-archway-internal-signature': signInternalRequest('POST', path, body, secret, timestamp), 'x-archway-org-id': 'org1', 'x-archway-request-id': id }, body, signal: AbortSignal.timeout(1500) });
+  try { assert.equal(server.headersTimeout, 10_000); assert.equal(server.requestTimeout, 30_000); const first = post(now, 'first'); await startedPromise; assert.equal((await post(now, 'changed-id')).status, 409); assert.equal((await post(now + 1, 'second')).status, 503); release(); assert.equal((await first).status, 200); assert.equal((await post(now, 'first')).status, 409); assert.equal((await post(now + 1, 'second')).status, 200); } finally { release(); await close(server); }
+});
+
+test('OTLP validates span fields, emits client kind, bounds batches and discards nonfinite numbers', async () => {
+  const payloads: any[] = []; let cancellations = 0; const exporter = new OtlpHttpJsonExporter({ endpoint: 'https://collector.example', fetch: async (_url, init) => { payloads.push(JSON.parse(String(init?.body))); return new Response(new ReadableStream({ cancel() { cancellations++; } })); } });
+  const valid = { traceId: '1'.repeat(32), spanId: '2'.repeat(16), name: 'chat m', kind: 3 as const, startTimeUnixNano: '1', endTimeUnixNano: '2', attributes: { 'gen_ai.operation.name': 'chat', bad: NaN, huge: Infinity, safe: 2 } };
+  await exporter.export([...Array.from({ length: 513 }, () => valid), { ...valid, traceId: '0'.repeat(32) }, { ...valid, spanId: 'A'.repeat(16) }, { ...valid, parentSpanId: '0'.repeat(16) }, { ...valid, endTimeUnixNano: 'x' }]);
+  assert.equal(payloads.length, 2); assert.equal(cancellations, 2); const spans = payloads.flatMap(p => p.resourceSpans[0].scopeSpans[0].spans); assert.equal(spans.length, 513); assert.equal(spans[0].kind, 3); assert.equal(spans[0].attributes.find((a: any) => a.key === 'gen_ai.operation.name').value.stringValue, 'chat'); assert.equal(spans[0].attributes.some((a: any) => a.key === 'bad' || a.key === 'huge'), false); assert.ok(payloads.every(p => Buffer.byteLength(JSON.stringify(p)) <= 1024 * 1024));
+});
+
+test('provider rejects duplicate ids and reserved headers and cancels error bodies', async () => {
+  for (const header of ['Authorization', 'HOST', 'content-length']) assert.throws(() => new OpenAiCompatibleProvider({ baseUrl: 'https://example.com', extraHeaders: { [header]: 'value' } }));
+  let cancelled = false; const failure = new OpenAiCompatibleProvider({ baseUrl: 'https://example.com', fetch: async () => new Response(new ReadableStream({ cancel() { cancelled = true; } }), { status: 500 }) });
+  await assert.rejects(failure.complete({ model: 'm', messages: [], tools: [] }, new AbortController().signal), (e: unknown) => e instanceof AgentError && e.reason === 'provider_error'); assert.equal(cancelled, true);
+  const duplicate = new OpenAiCompatibleProvider({ baseUrl: 'https://example.com', fetch: async () => Response.json({ choices: [{ message: { tool_calls: Array.from({ length: 2 }, () => ({ id: 'a', function: { name: 'lookup', arguments: '{}' } })) }, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 0, completion_tokens: 0 } }) });
+  await assert.rejects(duplicate.complete({ model: 'm', messages: [], tools: [] }, new AbortController().signal));
+});
+
+test('bounded turns enforce the run cap and re-clamp subsequent model requests', async () => {
+  let calls = 0; const maxima: number[] = []; const executor = { async listTools() { return [descriptor]; }, async callTool() { calls++; return { content: 'ok' }; } };
+  const result = await runBoundedAgent({ ...request, maxSteps: 3, maxTotalTokens: 20, maxOutputTokens: 18 }, { provider: { async complete(r) { maxima.push(r.maxOutputTokens!); return { ...call(), toolCalls: Array.from({ length: 7 }, (_, i) => ({ id: String(i), name: 'lookup', arguments: {} })) }; } }, toolExecutor: executor });
+  assert.equal(result.ok, false); assert.deepEqual(maxima, [18, 17]); assert.equal(calls, 7);
+  let turns = 0; const exhausted = await runBoundedAgent({ ...request, maxTotalTokens: 3 }, { provider: { async complete() { turns++; return call(); } }, toolExecutor: executor }); assert.equal(exhausted.ok, false); if (!exhausted.ok) assert.equal(exhausted.code, 'AGENT_TOKEN_BUDGET_EXCEEDED'); assert.equal(turns, 1);
+  const tooHigh = await runBoundedAgent({ ...request, maxToolCallsPerTurn: 17 }, { provider: { async complete() { throw new Error('unexpected'); } }, toolExecutor: executor }); assert.equal(tooHigh.ok, false);
+});
+
+test('encoded and nested approval routes fail closed', async () => {
+  const f = await connectFixture();
+  try { for (const value of ['/v1//x/../actions/a/approve', '/v1/actions/a/%2561pprove', '%2525252561', 'https://example.test/?next=%2Fv1%2Fx%2F..%2Factions%2Fa%2Fapprove', '/v1/actions/a/%EF%BD%81pprove']) await assert.rejects(f.executor.callTool(ctx, { name: 'lookup', arguments: { [value]: 'value' } }, new AbortController().signal), (e: unknown) => e instanceof AgentError && e.code === 'AGENT_SELF_APPROVAL_BLOCKED'); } finally { await close(f.server); }
+});
+
+test('provider rejects oversized tool lists and preserves supplied nonreserved headers', async () => {
+  const provider = new OpenAiCompatibleProvider({ baseUrl: 'https://example.com', extraHeaders: { 'x-custom': 'ok' }, fetch: async (_url, init) => { assert.equal(new Headers(init?.headers).get('x-custom'), 'ok'); return Response.json({ choices: [{ message: { tool_calls: Array.from({ length: 65 }, (_, i) => ({ id: String(i), function: { name: 'lookup', arguments: '{}' } })) }, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 0, completion_tokens: 0 } }); } });
+  await assert.rejects(provider.complete({ model: 'm', messages: [], tools: [] }, new AbortController().signal));
+});
+
+test('unsafe governed results seal unknown, never succeeded', async () => {
+  const write = { ...descriptor, annotations: { ...descriptor.annotations!, readOnlyHint: false } }; const statuses: string[] = [];
+  const executor = new ConnectMcpToolExecutor({ baseUrl: 'https://connect.example', tokenResolver: () => 'token', warrantVerifier: async () => ({ ok: true, actionId: 'a' }), completeAction: async p => { statuses.push(p.status); }, fetch: async (_url, init) => { const method = JSON.parse(String(init?.body)).method; return new Response(method === 'tools/list' ? JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [write] } }) : '{"jsonrpc":"2.0","id":1,"result":{"__proto__":{"poisoned":true}}}'); } });
+  await assert.rejects(executor.callTool({ ...ctx, allowGovernedWrites: true, schemaHashes: { lookup: computeToolDigest(write) }, warrant: { actionId: 'a', warrantToken: 't', orgId: 'org1', tool: 'lookup', expiresAt: Date.now() + 10_000 } }, { name: 'lookup', arguments: {} }, new AbortController().signal)); assert.deepEqual(statuses, ['unknown']);
+});
+
+test('OTLP refuses oversized individual spans and cancels failed responses', async () => {
+  let calls = 0; let cancellations = 0; let errors = 0; const exporter = new OtlpHttpJsonExporter({ endpoint: 'https://collector.example', onError: () => { errors++; }, fetch: async () => { calls++; return new Response(new ReadableStream({ cancel() { cancellations++; } }), { status: 500 }); } });
+  const span = { traceId: '1'.repeat(32), spanId: '2'.repeat(16), name: 'test', startTimeUnixNano: '1', endTimeUnixNano: '2', attributes: { text: 'a'.repeat(1024 * 1024) } };
+  await exporter.export([span]); assert.equal(calls, 0); await exporter.export([{ ...span, attributes: {} }]); assert.equal(calls, 1); assert.equal(cancellations, 1); assert.equal(errors, 1);
 });

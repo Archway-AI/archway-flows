@@ -6,34 +6,47 @@ import { AgentError } from './provider.js';
 import { assertSafeObject, cleanValue, raceAbort, readJson, safeUrl, truncateUtf8 } from './util.js';
 
 export type ProfileTokenResolver = (orgId: string, connectProfileSlug: string, signal?: AbortSignal) => Promise<string> | string;
-export interface AgentWarrant { token?: string; actionId: string; orgId?: string; tool?: string; expiresAt?: string | number }
-export type WarrantVerifier = (params: { orgId: string; connectProfileSlug: string; toolName: string; arguments: Record<string, unknown>; warrant: AgentWarrant }, signal?: AbortSignal) => Promise<{ ok: true; actionId: string } | { ok: false; reason?: string }>;
+export interface AgentWarrant { token?: string; warrantToken?: string; actionId: string; orgId?: string; tool?: string; expiresAt?: string | number }
+export type WarrantVerifier = (params: { orgId: string; connectProfileSlug: string; toolName: string; schemaHash: string; arguments: Record<string, unknown>; warrant: AgentWarrant }, signal?: AbortSignal) => Promise<{ ok: true; actionId: string } | { ok: false; reason?: string }>;
 export interface ConnectMcpToolDescriptor extends PinnedConnectToolDescriptor { _meta?: Record<string, unknown> }
-export interface AgentToolContext { orgId: string; connectProfileSlug: string; allowedTools: readonly string[]; schemaHashes?: Readonly<Record<string, string>>; allowGovernedWrites?: boolean; warrant?: AgentWarrant; maxToolOutputBytes?: number; toolResultSecretPolicy?: 'redact' | 'fail_closed' }
+export interface AgentToolContext { orgId: string; connectProfileSlug: string; allowedTools: readonly string[]; schemaHashes?: Readonly<Record<string, string>>; allowGovernedWrites?: boolean; warrant?: AgentWarrant; consumedActionIds?: Set<string>; maxToolOutputBytes?: number; toolResultSecretPolicy?: 'redact' | 'fail_closed' }
 export interface AgentToolCall { id?: string; name: string; arguments: Record<string, unknown> }
 export interface AgentToolCallResult { content: string; structuredContent?: unknown; isError?: boolean; redacted?: boolean; truncated?: boolean }
 export interface AgentToolExecutor { listTools(ctx: AgentToolContext, signal: AbortSignal): Promise<readonly ConnectMcpToolDescriptor[]>; callTool(ctx: AgentToolContext, call: AgentToolCall, signal: AbortSignal): Promise<AgentToolCallResult> }
-function decodePercentLenient(value: string): string {
-  let out = value;
-  for (let i = 0; i < 3; i++) {
-    const next = out.replace(/%([0-9a-f]{2})/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
-    if (next === out) break;
-    out = next;
-  }
+export function validateWarrant(warrant: AgentWarrant | undefined, orgId: string, tool?: string): asserts warrant is AgentWarrant {
+  if (!warrant || typeof warrant.actionId !== 'string' || !warrant.actionId.trim() || warrant.actionId !== warrant.actionId.trim() || typeof warrant.warrantToken !== 'string' || !warrant.warrantToken.trim() || warrant.orgId !== orgId || typeof warrant.tool !== 'string' || !warrant.tool.trim() || (tool !== undefined && warrant.tool !== tool) || (typeof warrant.expiresAt !== 'string' && typeof warrant.expiresAt !== 'number') || !Number.isFinite(new Date(warrant.expiresAt).getTime()) || new Date(warrant.expiresAt).getTime() <= Date.now()) throw new AgentError('AGENT_TOOL_NOT_READ_ONLY', 'Invalid warrant');
+}
+function decodePercent(value: string): string {
+  let out = value.normalize('NFKC');
+  for (let i = 0; i < 3 && /%[0-9a-f]{2}/i.test(out); i++) out = out.replace(/(?:%[0-9a-f]{2})+/gi, encoded => { try { return decodeURIComponent(encoded); } catch { return encoded.replace(/%([0-9a-f]{2})/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16))); } }).normalize('NFKC');
+  if (/%[0-9a-f]{2}/i.test(out)) throw new AgentError('AGENT_SELF_APPROVAL_BLOCKED', 'Invalid encoded argument');
   return out;
 }
 export function isSelfApprovalForbidden(name: string, targetUrl?: string): boolean {
-  const normalized = name.toLowerCase().replace(/[^a-z0-9]+/g, '_');
-  const blocked = /(?:^|_)(?:kill_?switch|toggle_kill_?switch|human_decision|submit_approval)/.test(normalized) || /(?:action_?ledger|ledger)_(?:approve|decide|deny|reject|reconcile|feedback|warrant|kill_?switch)/.test(normalized) || /(?:^|_)(?:approve|decide|deny|reject)_action/.test(normalized);
-  const decodedUrl = targetUrl ? decodePercentLenient(targetUrl).toLowerCase() : '';
-  return blocked || /\/v1\/(?:orgs\/[^/?#]+\/)?(?:actions\/[^/?#]+\/(?:decide|approve|deny|reject|reconcile|feedback|warrant)|kill[-_]?switch|warrants?)(?:[^/?#]*)/.test(decodedUrl);
+  const normalized = name.normalize('NFKC').toLowerCase().replace(/[_\-.:/\s]+/g, '');
+  if (/(?:killswitch|humandecision|submitapproval|(?:actionledger|ledger)(?:approve|decide|deny|reject|reconcile|feedback|warrant|killswitch)|(?:approve|decide|deny|reject|reconcile)action|warrantverify)/.test(normalized)) return true;
+  if (!targetUrl) return false;
+  const decoded = decodePercent(targetUrl).toLowerCase();
+  const route = /\/v1\/(?:orgs\/[^/?#]+\/)?(?:actions\/[^/?#]+\/(?:decide|approve|deny|reject|reconcile|feedback|warrant)|kill[-_]?switch|warrants?)(?:[^/?#]*)/;
+  const collapse = (value: string) => value.replace(/\/{2,}/g, '/');
+  if (route.test(collapse(decoded))) return true;
+  try {
+    const url = new URL(decoded.replace(/([^:]|^)\/{2,}/g, '$1/'), 'https://agent.invalid');
+    const normalizedUrl = new URL(collapse(url.pathname), url.origin);
+    if (route.test(normalizedUrl.pathname) || route.test(collapse(decodePercent(url.search)))) return true;
+    for (const [key, value] of url.searchParams) for (const part of [key, value]) {
+      const candidate = new URL(collapse(decodePercent(part)), 'https://agent.invalid');
+      if (route.test(candidate.pathname)) return true;
+    }
+    return false;
+  } catch (error) { if (error instanceof AgentError) throw error; return false; }
 }
 export function assertNoSelfApprovalInArgs(args: unknown): void {
   const seen = new Set<object>();
   const walk = (v: unknown, depth: number): void => {
     if (depth > 64) throw new AgentError('AGENT_SELF_APPROVAL_BLOCKED', 'Invalid tool arguments');
     if (typeof v === 'string' && isSelfApprovalForbidden('', v)) throw new AgentError('AGENT_SELF_APPROVAL_BLOCKED', 'Self-approval is forbidden');
-    if (v && typeof v === 'object') { if (seen.has(v)) throw new AgentError('AGENT_SELF_APPROVAL_BLOCKED', 'Invalid tool arguments'); seen.add(v); for (const d of Object.values(Object.getOwnPropertyDescriptors(v))) if ('value' in d) walk(d.value, depth + 1); seen.delete(v); }
+    if (v && typeof v === 'object') { if (seen.has(v)) throw new AgentError('AGENT_SELF_APPROVAL_BLOCKED', 'Invalid tool arguments'); seen.add(v); for (const [key, d] of Object.entries(Object.getOwnPropertyDescriptors(v))) { walk(key, depth + 1); if ('value' in d) walk(d.value, depth + 1); } seen.delete(v); }
   }; walk(args, 0);
 }
 export interface ConnectMcpToolExecutorOptions {
@@ -70,11 +83,11 @@ export class ConnectMcpToolExecutor implements AgentToolExecutor {
     return structuredClone(entry.tools.filter(t => ctx.allowedTools.includes(t.name)));
   }
   async callTool(ctx: AgentToolContext, call: AgentToolCall, signal: AbortSignal): Promise<AgentToolCallResult> {
+    if (ctx.allowGovernedWrites) validateWarrant(ctx.warrant, ctx.orgId);
     if (isSelfApprovalForbidden(call.name)) throw new AgentError('AGENT_SELF_APPROVAL_BLOCKED', 'Self-approval is forbidden');
     assertNoSelfApprovalInArgs(call.arguments);
     if (!ctx.allowedTools.length || !ctx.allowedTools.includes(call.name)) throw new AgentError('AGENT_TOOL_NOT_ALLOWED', 'Tool is not allowed');
     if (!isObject(call.arguments) || !assertSafeObject(call.arguments) || scanRawSecrets(call.arguments).length) throw new AgentError('AGENT_SECRET_DETECTED', 'Tool arguments rejected');
-    if (ctx.warrant?.orgId && ctx.warrant.orgId !== ctx.orgId) throw new AgentError('AGENT_TENANT_MISMATCH', 'Warrant tenant mismatch');
     const descriptor = (await this.listTools(ctx, signal)).find(t => t.name === call.name);
     if (!descriptor) throw new AgentError('AGENT_TOOL_NOT_ALLOWED', 'Tool not found');
     if (ctx.schemaHashes?.[call.name]) {
@@ -83,21 +96,29 @@ export class ConnectMcpToolExecutor implements AgentToolExecutor {
       if (a.length !== b.length || !timingSafeEqual(a, b)) throw new AgentError('AGENT_TOOL_NOT_ALLOWED', 'Tool digest mismatch');
     }
     const write = descriptor.annotations?.readOnlyHint !== true || descriptor.annotations?.destructiveHint === true;
-    let actionId: string | undefined; let verified = false;
+    let actionId: string | undefined; let verified = false; let sealed = false;
     if (write) {
-      if (!ctx.allowGovernedWrites || !ctx.warrant || !this.options.warrantVerifier || !this.options.completeAction || !ctx.warrant.actionId || ctx.warrant.actionId.trim() !== ctx.warrant.actionId) throw new AgentError('AGENT_TOOL_NOT_READ_ONLY', 'Governed write requires ledger verification and completion');
+      if (!ctx.allowGovernedWrites || !ctx.warrant || !this.options.warrantVerifier || !this.options.completeAction) throw new AgentError('AGENT_TOOL_NOT_READ_ONLY', 'Governed write requires ledger verification and completion');
+      validateWarrant(ctx.warrant, ctx.orgId, call.name);
+      if (!ctx.schemaHashes?.[call.name]) throw new AgentError('AGENT_TOOL_NOT_READ_ONLY', 'Governed write requires a schema hash');
+      ctx.consumedActionIds ??= new Set<string>();
+      if (ctx.consumedActionIds.size) throw new AgentError('AGENT_TOOL_NOT_READ_ONLY', 'Warrant already consumed');
       actionId = ctx.warrant.actionId;
     }
     const verify = actionId ? async () => {
-      const result = await this.options.warrantVerifier!({ orgId: ctx.orgId, connectProfileSlug: ctx.connectProfileSlug, toolName: call.name, arguments: call.arguments, warrant: ctx.warrant! }, signal);
+      if (ctx.consumedActionIds?.size) throw new AgentError('AGENT_TOOL_NOT_READ_ONLY', 'Warrant already consumed');
+      validateWarrant(ctx.warrant, ctx.orgId, call.name);
+      ctx.consumedActionIds?.add(actionId!);
+      const result = await this.options.warrantVerifier!({ orgId: ctx.orgId, connectProfileSlug: ctx.connectProfileSlug, toolName: call.name, schemaHash: ctx.schemaHashes![call.name]!, arguments: call.arguments, warrant: ctx.warrant! }, signal);
       if (!result.ok || result.actionId !== actionId) throw new AgentError('AGENT_TOOL_NOT_READ_ONLY', 'Warrant rejected');
       verified = true;
     } : undefined;
     let result: unknown;
     try {
       result = await this.rpc(ctx, 'tools/call', { name: call.name, arguments: call.arguments, ...(actionId ? { _meta: { idempotencyKey: actionId } } : {}) }, signal, actionId, verify);
-      if (actionId) await raceAbort(this.options.completeAction!({ orgId: ctx.orgId, actionId, warrant: ctx.warrant!, status: isObject(result) && result.isError === true ? 'failed' : 'succeeded' }, signal), signal);
-    } catch (error) { if (actionId && verified) { try { await raceAbort(this.options.completeAction!({ orgId: ctx.orgId, actionId, warrant: ctx.warrant!, status: 'unknown' }, AbortSignal.timeout(5000)), AbortSignal.timeout(5000)); } catch {} } throw error; }
+      if (!isObject(result) || !assertSafeObject(result)) throw new AgentError('AGENT_MODEL_ERROR', 'Invalid tool result');
+      if (actionId) { sealed = true; await raceAbort(this.options.completeAction!({ orgId: ctx.orgId, actionId, warrant: ctx.warrant!, status: isObject(result) && result.isError === true ? 'failed' : 'succeeded' }, signal), signal); }
+    } catch (error) { if (actionId && verified && !sealed) { try { await raceAbort(this.options.completeAction!({ orgId: ctx.orgId, actionId, warrant: ctx.warrant!, status: 'unknown' }, AbortSignal.timeout(5000)), AbortSignal.timeout(5000)); } catch {} } throw error; }
     if (!isObject(result)) throw new AgentError('AGENT_MODEL_ERROR', 'Invalid tool result');
     const found = scanRawSecrets(result).length > 0;
     if (found && ctx.toolResultSecretPolicy === 'fail_closed') throw new AgentError('AGENT_SECRET_DETECTED', 'Tool result rejected');

@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
 import { AGENT_TASK_QUEUE } from './index.js';
 import { isObject } from './json-schema.js';
@@ -19,10 +19,13 @@ export function verifyInternalSignature(method: string, path: string, rawBody: B
   const expected = createHmac('sha256', secret).update(`${timestamp}.${method.toUpperCase()} ${path}\n`).update(rawBody).digest();
   return signatures.some(hex => timingSafeEqual(Buffer.from(hex, 'hex'), expected));
 }
-export interface AgentActivityServerOptions { internalAuthSecret: string; deps: AgentWorkerDeps; maxBodyBytes?: number; nowSec?: number | (() => number); toleranceSec?: number }
+export interface AgentActivityServerOptions { internalAuthSecret: string; deps: AgentWorkerDeps; maxBodyBytes?: number; nowSec?: number | (() => number); toleranceSec?: number; maxConcurrentRuns?: number }
 export function createAgentActivityServer(options: AgentActivityServerOptions): http.Server {
   if (!options.internalAuthSecret?.trim()) throw new Error('Internal authentication secret is required');
-  return http.createServer(async (req, res) => {
+  const maxConcurrent = options.maxConcurrentRuns ?? 16;
+  if (!Number.isSafeInteger(maxConcurrent) || maxConcurrent < 1) throw new Error('Invalid concurrency limit');
+  const replay = new Map<string, number>(); let active = 0;
+  const server = http.createServer(async (req, res) => {
     const send = (status: number, value: unknown, headers: Record<string, string> = {}) => { if (res.headersSent) return; res.writeHead(status, { 'content-type': 'application/json', ...headers }); res.end(JSON.stringify(value)); };
     try {
       let parsedUrl: URL;
@@ -31,6 +34,8 @@ export function createAgentActivityServer(options: AgentActivityServerOptions): 
       if (path === '/healthz' && req.method === 'GET' && !parsedUrl.search) { send(200, { ok: true, service: 'archway-flows-agent-worker', taskQueue: AGENT_TASK_QUEUE }); return; }
       if (path !== '/activities/agent.run' || parsedUrl.search) { send(404, { ok: false, error: 'not_found' }); return; }
       if (req.method !== 'POST') { send(405, { ok: false, error: 'method_not_allowed' }); return; }
+      const length = req.headers['content-length'];
+      if (length !== undefined && (!/^\d+$/.test(length) || Number(length) > (options.maxBodyBytes ?? 1024 * 1024))) { send(413, { ok: false, error: 'payload_too_large' }); req.resume(); return; }
       const chunks: Buffer[] = []; let size = 0;
       try { for await (const chunk of req) { const bytes = Buffer.from(chunk as Uint8Array); size += bytes.length; if (size > (options.maxBodyBytes ?? 1024 * 1024)) { send(413, { ok: false, error: 'payload_too_large' }); req.resume(); return; } chunks.push(bytes); } } catch { send(400, { ok: false, error: 'invalid_body' }); return; }
       const body = Buffer.concat(chunks); const sig = req.headers['x-archway-internal-signature'];
@@ -40,7 +45,19 @@ export function createAgentActivityServer(options: AgentActivityServerOptions): 
       let input: unknown; try { input = JSON.parse(body.toString('utf8')) as unknown; } catch { send(400, { ok: false, error: 'invalid_json' }); return; }
       if (!isObject(input) || !assertSafeObject(input)) { send(400, { ok: false, error: 'invalid_json' }); return; }
       if (input.orgId !== org) { send(403, { ok: false, code: 'AGENT_TENANT_MISMATCH', error: 'tenant_mismatch' }); return; }
-      const result = await runBoundedAgent(input as unknown as AgentRunRequest, options.deps); send(200, result, { 'x-archway-trace-id': result.traceId });
+      const requestId = req.headers['x-archway-request-id'];
+      if (requestId !== undefined && (typeof requestId !== 'string' || !requestId.trim() || requestId.length > 256)) { send(400, { ok: false, error: 'invalid_request_id' }); return; }
+      const timestamp = String(sig).split(',').map(part => part.split('=').map(value => value.trim())).find(([key]) => key === 't')![1]!;
+      const signatureKey = `sig:${createHash('sha256').update(String(Number(timestamp))).update('\nPOST ').update(path).update('\n').update(body).digest('hex')}`;
+      const keys = [signatureKey, ...(requestId ? [`id:${requestId}`] : [])];
+      const now = Date.now(); for (const [key, expires] of replay) if (expires <= now) replay.delete(key);
+      if (keys.some(key => replay.has(key))) { send(409, { ok: false, error: 'replay_detected' }); return; }
+      if (active >= maxConcurrent || replay.size + keys.length > 10_000) { send(503, { ok: false, error: 'capacity_exceeded' }); return; }
+      for (const key of keys) replay.set(key, now + 600_000);
+      active++;
+      try { const result = await runBoundedAgent(input as unknown as AgentRunRequest, options.deps); send(200, result, { 'x-archway-trace-id': result.traceId }); } finally { active--; }
     } catch { send(500, { ok: false, error: 'internal_error' }); }
   });
+  server.headersTimeout = 10_000; server.requestTimeout = 30_000;
+  return server;
 }

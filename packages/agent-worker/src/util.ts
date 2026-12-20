@@ -2,6 +2,7 @@ import { scanRawSecrets } from '@archwayai/flows-config';
 import { AgentError } from './provider.js';
 
 export function safeUrl(value: string, local = false): URL {
+  if (local && process.env.NODE_ENV === 'production') throw new Error('Insecure test endpoints are disabled in production');
   let url: URL;
   try { url = new URL(value); } catch { throw new Error('Invalid endpoint URL'); }
   if (url.username || url.password || (url.protocol !== 'https:' && !(url.protocol === 'http:' && local && ['localhost', '127.0.0.1', '[::1]', '::1'].includes(url.hostname)))) throw new Error('Endpoint must use HTTPS');
@@ -60,5 +61,5 @@ export async function readJson(response: Response, limit: number, signal: AbortS
       parts.push(part.value);
     }
     return JSON.parse(Buffer.concat(parts).toString('utf8')) as unknown;
-  } finally { reader.releaseLock(); }
+  } catch (error) { await reader.cancel().catch(() => {}); throw error; } finally { reader.releaseLock(); }
 }
