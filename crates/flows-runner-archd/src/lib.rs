@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
@@ -349,15 +350,27 @@ impl ArchdCliRunner {
             .await
             .map_err(|_| CliError::WarrantRejected)?;
 
-        // The supervisor owns the gate and the consumed action even if the
-        // caller disconnects or a provider panics in the execution task.
+        // execute() already runs run() inside a detached tokio::spawn, so dropping
+        // execute() never drops _execution or abandons a consumed warrant. This inner
+        // task catches panics while _execution stays held through fallback sealing.
         let runner = self.clone();
         let record = Record::from(entry);
         let execution = record.clone();
-        match tokio::spawn(async move { runner.run_consumed(req, binary, execution).await }).await {
+        let completed = Arc::new(AtomicBool::new(false));
+        let completed_flag = Arc::clone(&completed);
+        match tokio::spawn(async move {
+            runner
+                .run_consumed(req, binary, execution, completed_flag)
+                .await
+        })
+        .await
+        {
             Ok(result) => result,
             Err(_) => {
-                self.finish(record, &Err(CliError::Wait)).await?;
+                if !completed.load(Ordering::SeqCst) {
+                    self.finish(record, &Err(CliError::Wait), &completed)
+                        .await?;
+                }
                 Err(CliError::Setup)
             }
         }
@@ -368,6 +381,7 @@ impl ArchdCliRunner {
         req: CliExecutionRequest,
         binary: CheckedBinary,
         record: Record,
+        completed: Arc<AtomicBool>,
     ) -> Result<CliExecutionResult, CliError> {
         let result = match self.append(&record).await {
             Ok(()) => {
@@ -383,7 +397,7 @@ impl ArchdCliRunner {
             }
             Err(_) => Err(CliError::Journal),
         };
-        self.finish(record, &result).await?;
+        self.finish(record, &result, &completed).await?;
         result
     }
 
@@ -391,6 +405,7 @@ impl ArchdCliRunner {
         &self,
         mut record: Record,
         result: &Result<CliExecutionResult, CliError>,
+        completed: &AtomicBool,
     ) -> Result<(), CliError> {
         record.entry.state = match result {
             Ok(output) => {
@@ -418,7 +433,7 @@ impl ArchdCliRunner {
         record.entry.finished_at_unix = Some(now_unix().unwrap_or(record.entry.started_at_unix));
         // Even when the local journal fails, attempt to complete the consumed action.
         let terminal = self.append(&record).await;
-        self.complete(record).await?;
+        self.complete_with_flag(record, Some(completed)).await?;
         terminal
     }
 
@@ -430,7 +445,15 @@ impl ArchdCliRunner {
             .map_err(|_| CliError::Journal)?
     }
 
-    async fn complete(&self, mut record: Record) -> Result<(), CliError> {
+    async fn complete(&self, record: Record) -> Result<(), CliError> {
+        self.complete_with_flag(record, None).await
+    }
+
+    async fn complete_with_flag(
+        &self,
+        mut record: Record,
+        completed: Option<&AtomicBool>,
+    ) -> Result<(), CliError> {
         let entry = &record.entry;
         let outcome = match entry.state {
             JournalState::Succeeded => ActionOutcome::Succeeded,
@@ -444,6 +467,9 @@ impl ArchdCliRunner {
             "timed_out": entry.state == JournalState::TimedOut, "stdout_truncated": record.stdout_truncated,
             "stderr_truncated": record.stderr_truncated, "isolation_policy": self.config.isolation_policy
         })).await.map_err(|_| CliError::Completion)?;
+        if let Some(flag) = completed {
+            flag.store(true, Ordering::SeqCst);
+        }
         record.entry.state = JournalState::Sealed;
         self.append(&record).await
     }
