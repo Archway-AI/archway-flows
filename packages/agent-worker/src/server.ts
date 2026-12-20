@@ -1,7 +1,7 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
 import { AGENT_TASK_QUEUE } from './index.js';
-import { isObject } from './json-schema.js';
+import { isObject } from '@archwayai/flows-extensions';
 import { runBoundedAgent, type AgentRunRequest, type AgentWorkerDeps } from './runner.js';
 import { assertSafeObject } from './util.js';
 type Body = string | Uint8Array;

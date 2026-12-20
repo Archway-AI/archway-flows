@@ -108,7 +108,7 @@ test('descriptor cache cannot be mutated and a hung exporter cannot hang a run',
 test('regressions: approval names and normalized paths are blocked', async () => {
   const f = await connectFixture();
   try {
-    for (const name of ['approveAction', 'actionLedgerApprove', 'ledgerDecide', 'killSwitch', 'warrantVerify', 'reconcileAction', 'ａｐｐｒｏｖｅＡｃｔｉｏｎ']) await assert.rejects(f.executor.callTool({ ...ctx, allowedTools: [name] }, { name, arguments: {} }, new AbortController().signal), (e: unknown) => e instanceof AgentError && e.code === 'AGENT_SELF_APPROVAL_BLOCKED');
+    for (const name of ['approveAction', 'actionLedgerApprove', 'ledgerDecide', 'killSwitch', 'warrantVerify', 'reconcileAction', 'ａｐｐｒｏｖｅＡｃｔｉｏｎ', 'kill\u200bswitch', 'approve\u200bAction']) await assert.rejects(f.executor.callTool({ ...ctx, allowedTools: [name] }, { name, arguments: {} }, new AbortController().signal), (e: unknown) => e instanceof AgentError && e.code === 'AGENT_SELF_APPROVAL_BLOCKED');
     for (const args of [{ url: '/v1/x/../actions/a/approve' }, { '/v1/x/../actions/a/approve': true }]) await assert.rejects(f.executor.callTool(ctx, { name: 'lookup', arguments: args }, new AbortController().signal), (e: unknown) => e instanceof AgentError && e.code === 'AGENT_SELF_APPROVAL_BLOCKED');
   } finally { await close(f.server); }
 });
@@ -183,7 +183,7 @@ test('bounded turns enforce the run cap and re-clamp subsequent model requests',
 
 test('encoded and nested approval routes fail closed', async () => {
   const f = await connectFixture();
-  try { for (const value of ['/v1//x/../actions/a/approve', '/v1/actions/a/%2561pprove', '%2525252561', 'https://example.test/?next=%2Fv1%2Fx%2F..%2Factions%2Fa%2Fapprove', '/v1/actions/a/%EF%BD%81pprove']) await assert.rejects(f.executor.callTool(ctx, { name: 'lookup', arguments: { [value]: 'value' } }, new AbortController().signal), (e: unknown) => e instanceof AgentError && e.code === 'AGENT_SELF_APPROVAL_BLOCKED'); } finally { await close(f.server); }
+  try { for (const value of ['/v1//x/../actions/a/approve', '/v1/actions/a/%2561pprove', '%2525252561', 'https://example.test/?next=%2Fv1%2Fx%2F..%2Factions%2Fa%2Fapprove', '/v1/actions/a/%EF%BD%81pprove', '/v1/actions/a/ap\u200bprove', '/v1/kill%E2%80%8B-switch']) await assert.rejects(f.executor.callTool(ctx, { name: 'lookup', arguments: { [value]: 'value' } }, new AbortController().signal), (e: unknown) => e instanceof AgentError && e.code === 'AGENT_SELF_APPROVAL_BLOCKED'); } finally { await close(f.server); }
 });
 
 test('provider rejects oversized tool lists and preserves supplied nonreserved headers', async () => {

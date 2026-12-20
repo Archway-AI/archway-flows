@@ -1,4 +1,4 @@
-import type { ConsentWithdrawalSignalRequest, StartWorkflowRequest, StartWorkflowResult, SyncScheduleRequest, SyncWebhookResult, WorkflowStarter } from './index.js';
+import type { DecisionSignalRequest, ConsentWithdrawalSignalRequest, StartWorkflowRequest, StartWorkflowResult, SyncScheduleRequest, SyncWebhookResult, WorkflowStarter } from './index.js';
 import { signInternalRequest } from './webhook-signature.js';
 
 export interface HttpWorkflowStarterOptions {
@@ -47,6 +47,16 @@ export class HttpWorkflowStarter implements WorkflowStarter {
 
   async signalConsentWithdrawal(request: ConsentWithdrawalSignalRequest): Promise<void> {
     await this.send('POST', `/workflows/${encodeURIComponent(request.workflowId)}/signal/consent-withdrawal`, request.orgId, request);
+  }
+
+  async signalDecision(request: DecisionSignalRequest): Promise<void> {
+    const decision = request.decision === 'declined' ? 'rejected' : request.decision;
+    const warrant = request.decision === 'approved' && request.warrantToken !== undefined ? request.warrantToken : undefined;
+    await this.send('POST', `/workflows/${encodeURIComponent(request.workflowId)}/signal/decision`, request.orgId, {
+      orgId: request.orgId, actionId: request.actionId, decision,
+      ...(warrant !== undefined ? { warrant } : {}),
+      ...(request.reason !== undefined ? { reason: request.reason } : {}),
+    });
   }
 
   async startSyncWebhook(request: StartWorkflowRequest & { readonly timeoutMs?: number }): Promise<SyncWebhookResult> {
