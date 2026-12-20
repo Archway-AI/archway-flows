@@ -409,6 +409,7 @@ async fn failures(
     connect: &Connect,
     ledger: &Ledger,
     client: &ActionLedgerClient,
+    flow: &Value,
 ) -> TestResult<()> {
     let reads = connect.count(READ);
     connect.drift(READ, true);
@@ -462,6 +463,17 @@ async fn failures(
     assert_eq!(replayed.action.id, denied.action.id);
     ledger.set_kill_switch(false);
 
+    let mut routed = flow.clone();
+    node(&mut routed, "hold_order_and_note")["onError"] = json!({"strategy":"route"});
+    routed["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"recover","type":"noop"}));
+    routed["edges"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"from":"hold_order_and_note","port":"error","to":"recover"}));
+    h.services.apply(&routed)?;
     connect.fail_after_send(WRITE, true);
     let ambiguous = h.start("evt_order_006").await?;
     let action = h.pending(worker, &ambiguous).await?;
@@ -474,7 +486,9 @@ async fn failures(
     h.signal(&ambiguous, &decision).await?;
     let step = h.failed(worker, &ambiguous, "hold_order_and_note").await?;
     assert_eq!(step["ledger_action_id"], action);
-    assert!(step["ledger_receipt_id"].is_string());
+    assert_eq!(step["error_summary"], "GOVERNED_OUTCOME_UNKNOWN");
+    assert_eq!(step["ledger_receipt_id"], ledger.completion(&action).id);
+    assert!(!h.steps(&ambiguous).await?.contains_key("recover"));
     assert_eq!(
         ledger.completion(&action).body["outcome"].as_str(),
         Some("unknown")
@@ -482,6 +496,7 @@ async fn failures(
     assert_eq!(connect.count(WRITE), 2);
     assert_eq!(connect.keys(WRITE)[1], (Some(action.clone()), Some(action)));
     connect.fail_after_send(WRITE, false);
+    h.services.apply(flow)?;
     Ok(())
 }
 
@@ -694,7 +709,7 @@ async fn timeout_compensation(
     h.signal(&run, &ledger.approve(&action)).await?;
     let step = h.failed(worker, &run, "hold_order_and_note").await?;
     connect.delay(WRITE, Duration::ZERO);
-    assert_eq!(step["error_summary"], "ACTIVITY_FAILED");
+    assert_eq!(step["error_summary"], "GOVERNED_OUTCOME_UNKNOWN");
     assert_eq!(step["ledger_action_id"], action);
     let receipt = ledger.completion(&action);
     assert_eq!(receipt.body["outcome"], "unknown");
@@ -778,6 +793,7 @@ async fn approval_exits(
     assert_eq!(h.get(&cancelled, "").await?["status"], "cancelled");
 
     *node(&mut flow, "notify_declined") = json!({"id":"notify_declined","type":"noop"});
+    node(&mut flow, "hold_order_and_note")["onError"] = json!({"strategy":"continue"});
     h.services.apply(&flow)?;
     let polled = h.start("evt_order_008").await?;
     let action = h.pending(&worker, &polled).await?;
@@ -985,7 +1001,7 @@ async fn phase0_e2e() -> TestResult<()> {
         "Approval and rejection histories replayed, timer mutation rejected, duplicate suppressed"
     );
 
-    failures(&h, &worker, &connect, &ledger, &ledger_client).await?;
+    failures(&h, &worker, &connect, &ledger, &ledger_client, &flow).await?;
     interruption_recovery(&h, &worker, &ledger, &connect).await?;
     warrant_regressions(&h, &worker, &connect, &ledger, &flow).await?;
     timeout(WAIT, worker.shutdown()).await??;

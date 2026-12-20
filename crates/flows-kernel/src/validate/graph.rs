@@ -119,6 +119,7 @@ impl<'a> Checker<'a> {
         let graph = Graph::build(&scope, &index, self.report);
         let reachable = graph.reachable(entry);
         for (i, node) in nodes.iter().enumerate() {
+            graph.check_error_policy(&scope, i, self.report);
             if !reachable[i] {
                 self.report.error(
                     "UNREACHABLE",
@@ -143,13 +144,16 @@ impl<'a> Checker<'a> {
                 continue;
             }
             let incoming = graph.incoming[i].iter().filter(|edge| reachable[edge.src]);
-            stale[i] = incoming.clone().any(|edge| stale[edge.src]);
+            stale[i] = incoming.clone().any(|edge| {
+                stale[edge.src]
+                    && (edge.src == entry || !clears_staleness(&nodes[edge.src], edge.port))
+            });
             upstream[i] = incoming
                 .clone()
                 .map(|edge| {
                     let mut path = upstream[edge.src].clone();
                     if edge.src != entry {
-                        path.add_source(&nodes[edge.src].id, edge.is_error);
+                        path.add_source(&nodes[edge.src].id, edge.port == "error");
                     }
                     path
                 })
@@ -160,7 +164,7 @@ impl<'a> Checker<'a> {
                 .map(|edge| {
                     let src = edge.src;
                     let mut bindings = loops[src].clone();
-                    if edge.item
+                    if edge.port == "item"
                         && src != entry
                         && matches!(nodes[src].kind, NodeKind::ForEach { .. })
                     {
@@ -192,21 +196,6 @@ impl<'a> Checker<'a> {
             match &node.kind {
                 NodeKind::Wait(_) | NodeKind::HoldUntil { .. } | NodeKind::Approval { .. } => {
                     stale[i] = true
-                }
-                NodeKind::Query { .. } | NodeKind::RefreshEntity { .. }
-                    if matches!(node.side_effects, None | Some(SideEffects::None)) =>
-                {
-                    stale[i] = false;
-                }
-                NodeKind::ConnectTool { .. } | NodeKind::HttpRequest { .. }
-                    if node.side_effects == Some(SideEffects::None)
-                        || (node.side_effects.is_none()
-                            && http_method(node).is_some_and(|method| {
-                                method.eq_ignore_ascii_case("GET")
-                                    || method.eq_ignore_ascii_case("HEAD")
-                            })) =>
-                {
-                    stale[i] = false;
                 }
                 NodeKind::ForEach {
                     body: Some(body), ..
@@ -261,8 +250,8 @@ impl<'a> Checker<'a> {
                     }
                     let targets: Vec<_> = graph.out[i]
                         .iter()
-                        .filter_map(|&(target, is_error)| {
-                            (!is_error || !routes_errors(node)).then_some(target)
+                        .filter_map(|&(target, port)| {
+                            (port != "error" || !routes_errors(node)).then_some(target)
                         })
                         .collect();
                     if targets.iter().collect::<BTreeSet<_>>().len() != targets.len() {
@@ -310,13 +299,18 @@ impl<'a> Checker<'a> {
                     );
                 }
                 NodeKind::Switch { cases, .. }
-                    if !distinct(cases.iter().map(|c| c.port.as_str()).chain(["default"])) =>
+                    if !distinct(
+                        cases
+                            .iter()
+                            .map(|c| c.port.as_str())
+                            .chain(["default", "error"]),
+                    ) =>
                 {
                     self.report.error(
                         "INVALID_CASE",
                         &path,
                         id,
-                        "Switch ports must be distinct and cannot be default.",
+                        "Switch ports must be distinct and cannot be default or error.",
                     );
                 }
                 _ => {}
@@ -336,17 +330,14 @@ fn routes_errors(node: &NodeSpec) -> bool {
         .is_some_and(|policy| policy.strategy == OnErrorStrategy::Route)
 }
 
+fn continues_errors(node: &NodeSpec) -> bool {
+    node.on_error
+        .as_ref()
+        .is_some_and(|policy| policy.strategy == OnErrorStrategy::Continue)
+}
+
 fn port(node: &NodeSpec, p: &str, has_branch_ports: bool) -> bool {
     if p == "error" && routes_errors(node) {
-        return true;
-    }
-    if p == "out"
-        && !matches!(node.kind, NodeKind::Parallel { .. })
-        && node
-            .on_error
-            .as_ref()
-            .is_some_and(|policy| policy.strategy == OnErrorStrategy::Continue)
-    {
         return true;
     }
     match &node.kind {
@@ -363,8 +354,25 @@ fn port(node: &NodeSpec, p: &str, has_branch_ports: bool) -> bool {
             (p == "out" && !has_branch_ports)
                 || p.strip_prefix("branch_").is_some_and(|s| !s.is_empty())
         }
-        NodeKind::StopAndError(_) => false,
+        NodeKind::StopAndError(_) => p == "out" && continues_errors(node),
         _ => matches!(p, "out" | "error"),
+    }
+}
+
+fn clears_staleness(node: &NodeSpec, port: &str) -> bool {
+    if port != "out" || continues_errors(node) {
+        return false;
+    }
+    match &node.kind {
+        NodeKind::Query { .. } | NodeKind::RefreshEntity { .. } => true,
+        NodeKind::ConnectTool { .. } | NodeKind::HttpRequest { .. } => {
+            node.side_effects == Some(SideEffects::None)
+                || (node.side_effects.is_none()
+                    && http_method(node).is_some_and(|method| {
+                        method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")
+                    }))
+        }
+        _ => false,
     }
 }
 
@@ -389,9 +397,6 @@ fn reads_mutable_trigger(kind: &NodeKind, raw: &Value) -> bool {
             selector(raw) || array(&raw["cases"]).iter().any(selector)
         }
         NodeKind::ConnectTool { .. } => reads_template(&raw["args"]),
-        NodeKind::Query { .. } | NodeKind::RefreshEntity { .. } => ["args", "params", "query"]
-            .iter()
-            .any(|&key| reads_template(&raw[key])),
         NodeKind::Approval { .. } => ["target", "subject", "amountCents", "currency", "input"]
             .iter()
             .any(|&key| reads_template(&raw[key])),
@@ -424,20 +429,19 @@ fn reads_template(value: &Value) -> bool {
 }
 
 #[derive(Clone)]
-struct Incoming {
+struct Incoming<'a> {
     src: usize,
-    item: bool,
-    is_error: bool,
+    port: &'a str,
 }
 
-struct Graph {
-    out: Vec<Vec<(usize, bool)>>,
-    incoming: Vec<Vec<Incoming>>,
+struct Graph<'a> {
+    out: Vec<Vec<(usize, &'a str)>>,
+    incoming: Vec<Vec<Incoming<'a>>>,
 }
 
-impl Graph {
+impl<'a> Graph<'a> {
     fn build(
-        scope: &Scope<'_>,
+        scope: &Scope<'a>,
         index: &BTreeMap<&str, usize>,
         report: &mut ValidationReport,
     ) -> Self {
@@ -509,6 +513,58 @@ impl Graph {
         graph
     }
 
+    fn check_error_policy(&self, scope: &Scope<'_>, i: usize, report: &mut ValidationReport) {
+        let node = &scope.nodes[i];
+        let Some(policy) = &node.on_error else { return };
+        let path = format!("{}[{i}].onError", scope.path);
+        let id = Some(node.id.as_str());
+        match policy.strategy {
+            OnErrorStrategy::Continue
+                if matches!(
+                    node.kind,
+                    NodeKind::Branch { .. }
+                        | NodeKind::Switch { .. }
+                        | NodeKind::Approval { .. }
+                        | NodeKind::Parallel { .. }
+                        | NodeKind::HoldUntil { .. }
+                ) =>
+            {
+                report.error(
+                    "INVALID_ON_ERROR",
+                    &path,
+                    id,
+                    "Cannot continue a routing node on error.",
+                );
+            }
+            OnErrorStrategy::Route => {
+                let mut targets = self.out[i]
+                    .iter()
+                    .filter_map(|&(to, port)| {
+                        (port == "error").then_some(scope.nodes[to].id.as_str())
+                    })
+                    .peekable();
+                if targets.peek().is_none() {
+                    report.error(
+                        "MISSING_ERROR_ROUTE",
+                        &path,
+                        id,
+                        "Routing requires an outgoing error edge.",
+                    );
+                } else if let Some(route) = policy.extra.get("routeTo")
+                    && targets.any(|to| route.as_str() != Some(to))
+                {
+                    report.error(
+                        "INVALID_ERROR_ROUTE",
+                        &path,
+                        id,
+                        "routeTo must match the error edge target.",
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
     // Topological order omits cycles and their descendants. Check
     // reachability independently to avoid mislabeling reachable cycles.
     fn reachable(&self, entry: usize) -> Vec<bool> {
@@ -529,13 +585,9 @@ impl Graph {
             incoming: vec![vec![]; size + 1],
         }
     }
-    fn add(&mut self, from: usize, to: usize, port: &str) {
-        self.out[from].push((to, port == "error"));
-        self.incoming[to].push(Incoming {
-            src: from,
-            item: port == "item",
-            is_error: port == "error",
-        });
+    fn add(&mut self, from: usize, to: usize, port: &'a str) {
+        self.out[from].push((to, port));
+        self.incoming[to].push(Incoming { src: from, port });
     }
     fn order(&self) -> Vec<usize> {
         let mut counts: Vec<_> = self.incoming.iter().map(Vec::len).collect();

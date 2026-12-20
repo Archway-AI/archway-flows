@@ -1,13 +1,17 @@
 use std::collections::BTreeSet;
 
-use flows_kernel::ir::{Config, EdgeSpec, InlineBody, NodeSpec};
+use flows_kernel::{
+    expr::{extract_step_refs, parse_expr},
+    ir::{Config, EdgeSpec, InlineBody, NodeSpec},
+};
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use temporalio_macros::{workflow, workflow_methods};
 use temporalio_sdk::{
-    ChildWorkflowExecutionError, ChildWorkflowOptions, ParentClosePolicy, SyncWorkflowContext,
-    WorkflowContext, WorkflowContextView, WorkflowResult,
+    ChildWorkflowCancellationType, ChildWorkflowExecutionError, ChildWorkflowOptions,
+    ParentClosePolicy, SyncWorkflowContext, WorkflowCancellationToken, WorkflowContext,
+    WorkflowContextView, WorkflowIdReusePolicy, WorkflowResult,
 };
 
 use super::{
@@ -16,6 +20,26 @@ use super::{
 };
 
 const INVALID: &str = "INVALID_FOREACH";
+const MAX_FOREACH_ITEMS: usize = 10_000;
+const MAX_BATCH_BYTES: usize = 1_048_576;
+
+#[derive(Default)]
+pub(super) struct ChildScope(String);
+
+impl ChildScope {
+    fn item(index: usize) -> Self {
+        Self(format!(":{index}"))
+    }
+
+    pub(super) fn branch(&self, fork: &str, name: &str) -> Self {
+        let name = name.replace('%', "%25").replace(':', "%3A");
+        Self(format!("{}:branch:{fork}:{name}", self.0))
+    }
+
+    fn id(&self, parent: &str, step: &str, suffix: &str) -> String {
+        format!("{parent}:{step}{}:{suffix}", self.0)
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Body {
@@ -88,6 +112,52 @@ impl Body {
             edges,
         })
     }
+
+    fn context(&self, data: &Value) -> StepResult<Value> {
+        let inherited = data["steps"].as_object().ok_or(INVALID)?;
+        let nodes = serde_json::to_value(&self.nodes).map_err(|_| INVALID)?;
+        let mut pending = vec![(&nodes, true)];
+        let mut needed = BTreeSet::new();
+        while let Some((value, is_node)) = pending.pop() {
+            match value {
+                Value::Array(items) => pending.extend(items.iter().map(|item| (item, is_node))),
+                Value::Object(map) => {
+                    if let Some(source) = map.get("$expr").and_then(Value::as_str) {
+                        let expr = parse_expr(source).map_err(|_| "INVALID_EXPRESSION")?;
+                        needed.extend(extract_step_refs(&expr));
+                    }
+                    // Branch and switch filters use plain paths, including the whole steps map.
+                    if let Some(path) = map.get("path").and_then(Value::as_str) {
+                        if path == "steps" {
+                            needed.extend(inherited.keys().cloned());
+                        } else if let Some(id) = path
+                            .strip_prefix("steps.")
+                            .and_then(|s| s.split('.').next())
+                        {
+                            needed.insert(id.to_owned());
+                        }
+                    }
+                    let kind = map.get("type").and_then(Value::as_str).filter(|_| is_node);
+                    for (key, field) in map {
+                        match (kind, key.as_str(), field) {
+                            (Some("subflow"), "definition", _) => continue,
+                            (Some("for_each"), "body", Value::Object(body)) => {
+                                pending.extend(body.iter().map(|(k, v)| (v, k == "nodes")));
+                            }
+                            (Some("for_each"), "body", _) => pending.push((field, true)),
+                            _ => pending.push((field, false)),
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let steps: Config = needed
+            .into_iter()
+            .filter_map(|id| inherited.get(&id).map(|step| (id, step.clone())))
+            .collect();
+        Ok(json!({"trigger":data["trigger"], "vars":data["vars"], "steps":steps}))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -98,6 +168,34 @@ pub struct BatchInput {
     data: Value,
     start_index: usize,
     items: Vec<Value>,
+}
+
+impl BatchInput {
+    fn new(
+        run: &FlowRunInput,
+        profile: &str,
+        body: &Body,
+        context: &Value,
+        start_index: usize,
+        items: &[Value],
+    ) -> StepResult<Self> {
+        let batch = Self {
+            run: FlowRunInput {
+                record_steps: Some(false),
+                ..run.clone()
+            },
+            profile: profile.to_owned(),
+            body: body.clone(),
+            data: context.clone(),
+            start_index,
+            items: items.to_vec(),
+        };
+        let bytes = serde_json::to_vec(&batch).map_err(|_| INVALID)?;
+        if bytes.len() > MAX_BATCH_BYTES {
+            return Err("PAYLOAD_TOO_LARGE");
+        }
+        Ok(batch)
+    }
 }
 
 #[workflow]
@@ -157,11 +255,12 @@ impl FlowBatchChild {
         let mut input = ctx
             .state_mut(|s| s.input.take())
             .ok_or_else(|| termination(INVALID))?;
+        input.run.validate_org().map_err(termination)?;
         input.run.record_steps = Some(false);
         let body = &input.body;
         let graph = Graph::new(&body.entry, &body.nodes, &body.edges, &input.profile)
             .map_err(termination)?;
-        let exec = Execution::new(ctx, &input.run, &graph);
+        let mut exec = Execution::new(ctx, &input.run, &graph);
         let roots = graph
             .targets(&body.entry, "item")
             .chain(graph.targets(&body.entry, "out"))
@@ -173,6 +272,7 @@ impl FlowBatchChild {
                 .start_index
                 .checked_add(local_idx)
                 .ok_or_else(|| termination(INVALID))?;
+            exec.scope = ChildScope::item(index);
             data["loop"] = json!({"item":item,"index":index});
             let value = exec
                 .walk(roots.clone(), &mut data)
@@ -201,8 +301,10 @@ fn child_error(error: ChildWorkflowExecutionError) -> &'static str {
     }
     let mut cause = error.failure();
     while let Some(failure) = cause {
-        if failure.message == "LEDGER_COMPLETION_UNCONFIRMED" {
-            return "LEDGER_COMPLETION_UNCONFIRMED";
+        match failure.message.as_str() {
+            "LEDGER_COMPLETION_UNCONFIRMED" => return "LEDGER_COMPLETION_UNCONFIRMED",
+            "GOVERNED_OUTCOME_UNKNOWN" => return "GOVERNED_OUTCOME_UNKNOWN",
+            _ => {}
         }
         cause = failure.cause.as_deref();
     }
@@ -228,11 +330,7 @@ impl<W: State> Execution<'_, W> {
         data: &Value,
         step: &mut Step<'_>,
     ) -> StepResult<Output> {
-        let Value::Array(items) =
-            template(extra.get("items").ok_or(INVALID)?, data).map_err(|_| INVALID)?
-        else {
-            return Err(INVALID);
-        };
+        let items = loop_items(extra, data)?;
         let batch_size = size(extra, "batchSize", 25, 100)?;
         let concurrency = size(extra, "maxConcurrency", 5, 20)?;
         let batches = items.len().div_ceil(batch_size);
@@ -241,42 +339,45 @@ impl<W: State> Execution<'_, W> {
             json!({"count":items.len(),"batchSize":batch_size,"maxConcurrency":concurrency});
         if !items.is_empty() {
             let body = Body::new(self.graph, step.id, body)?;
+            let context = body.context(data)?;
             for start in (0..batches).step_by(concurrency) {
                 if self.cancel.is_cancelled() {
                     return Err("CANCELLED");
                 }
-                let wave = (start..(start + concurrency).min(batches)).map(|idx| {
-                    let start_index = idx * batch_size;
-                    let batch = BatchInput {
-                        run: FlowRunInput {
-                            record_steps: Some(false),
-                            ..self.run.clone()
-                        },
-                        profile: self.graph.profile.into(),
-                        body: body.clone(),
-                        data: data.clone(),
-                        start_index,
-                        items: items[start_index..(start_index + batch_size).min(items.len())]
-                            .to_vec(),
-                    };
-                    let id = format!("{}:{}:batch:{idx}", self.ctx.workflow_id(), step.id);
-                    let mut opts = ChildWorkflowOptions::workflow_id(id);
-                    opts.cancellation_token = Some(self.cancel.clone());
-                    async move {
-                        let child = self
-                            .ctx
-                            .start_child_workflow(FlowBatchChild::run, batch, opts)
-                            .await
-                            .map_err(|_| "CHILD_START_FAILED")?;
-                        child.result().await.map_err(child_error)
-                    }
-                });
+                let wave = (start..(start + concurrency).min(batches))
+                    .map(|idx| {
+                        let start_index = idx * batch_size;
+                        let batch = BatchInput::new(
+                            self.run,
+                            self.graph.profile,
+                            &body,
+                            &context,
+                            start_index,
+                            &items[start_index..(start_index + batch_size).min(items.len())],
+                        )?;
+                        let id =
+                            self.scope
+                                .id(self.ctx.workflow_id(), step.id, &format!("batch:{idx}"));
+                        let opts = child_options(id, &self.cancel, true);
+                        Ok(async move {
+                            let child = self
+                                .ctx
+                                .start_child_workflow(FlowBatchChild::run, batch, opts)
+                                .await
+                                .map_err(|_| "CHILD_START_FAILED")?;
+                            child.result().await.map_err(child_error)
+                        })
+                    })
+                    .collect::<StepResult<Vec<_>>>()?;
                 let outputs = join_all(wave).await;
-                if outputs
-                    .iter()
-                    .any(|r| matches!(r, Err("LEDGER_COMPLETION_UNCONFIRMED")))
-                {
-                    return Err("LEDGER_COMPLETION_UNCONFIRMED");
+                for code in [
+                    "LEDGER_COMPLETION_UNCONFIRMED",
+                    "GOVERNED_OUTCOME_UNKNOWN",
+                    "CANCELLED",
+                ] {
+                    if outputs.iter().any(|r| r.as_ref().err() == Some(&code)) {
+                        return Err(code);
+                    }
                 }
                 for output in outputs {
                     results.extend(output?);
@@ -295,51 +396,9 @@ impl<W: State> Execution<'_, W> {
         data: &Value,
         step: &mut Step<'_>,
     ) -> StepResult<Output> {
-        let field = |name, alias| {
-            config
-                .get(name)
-                .or_else(|| config.get(alias))
-                .and_then(Value::as_str)
-        };
-        let version = field("flowVersionId", "versionId").unwrap_or("pinned");
-        let slug = field("flowSlug", "slug")
-            .or_else(|| config.get("definition")?.get("slug")?.as_str())
-            .ok_or("INVALID_SUBFLOW")?;
-        let pin = format!("{slug}:{version}");
-        let mut subflows = self.run.subflows.clone();
-        // Consume only the chosen pin on this path, leaving other versions available.
-        let definition = config
-            .get("definition")
-            .cloned()
-            .or_else(|| subflows.remove(&pin))
-            .or_else(|| subflows.remove(slug))
-            .ok_or("SUBFLOW_NOT_FOUND")?;
-        let wait = match config.get("waitForResult") {
-            None => true,
-            Some(value) => value.as_bool().ok_or("INVALID_SUBFLOW")?,
-        };
-        step.input = match config.get("input") {
-            None => json!({}),
-            Some(input) => template(input, data)?,
-        };
-        let input = FlowRunInput {
-            org_id: self.run.org_id.clone(),
-            run_record_id: self.run.run_record_id.clone(),
-            flow_slug: slug.into(),
-            flow_version_id: version.into(),
-            definition,
-            trigger_event: step.input.clone(),
-            poll_interval_sec: self.run.poll_interval_sec,
-            activity_timeout_sec: self.run.activity_timeout_sec,
-            subflows,
-            record_steps: Some(false),
-        };
-        let id = format!("{}:{}:subflow", self.ctx.workflow_id(), step.id);
-        let mut opts = ChildWorkflowOptions::workflow_id(id.clone());
-        opts.cancellation_token = Some(self.cancel.clone());
-        if !wait {
-            opts.parent_close_policy = ParentClosePolicy::Abandon;
-        }
+        let (input, wait) = subflow_input(self.graph.profile, config, data, step)?;
+        let id = self.scope.id(self.ctx.workflow_id(), step.id, "subflow");
+        let opts = child_options(id.clone(), &self.cancel, wait);
         let child = self
             .ctx
             .start_child_workflow(FlowRun::run, input, opts)
@@ -354,3 +413,93 @@ impl<W: State> Execution<'_, W> {
         Ok(Output::out(value))
     }
 }
+
+fn subflow_input(
+    profile: &str,
+    config: &Config,
+    data: &Value,
+    step: &mut Step<'_>,
+) -> StepResult<(FlowRunInput, bool)> {
+    let run = step.run;
+    let version = config
+        .get("flowVersionId")
+        .and_then(Value::as_str)
+        .filter(|v| !v.trim().is_empty())
+        .ok_or("INVALID_DEFINITION")?;
+    let slug = config
+        .get("flowSlug")
+        .or_else(|| config.get("slug"))
+        .and_then(Value::as_str)
+        .or_else(|| config.get("definition")?.get("slug")?.as_str())
+        .ok_or("INVALID_SUBFLOW")?;
+    let pin = format!("{slug}:{version}");
+    let mut subflows = run.subflows.clone();
+    // Consume only the chosen pin on this path, leaving other versions available.
+    let definition = config
+        .get("definition")
+        .cloned()
+        .or_else(|| subflows.remove(&pin))
+        .or_else(|| subflows.remove(slug))
+        .ok_or("SUBFLOW_NOT_FOUND")?;
+    if definition
+        .pointer("/tenant/connectProfileSlug")
+        .and_then(Value::as_str)
+        != Some(profile)
+    {
+        return Err("TENANT_MISMATCH");
+    }
+    let wait = match config.get("waitForResult") {
+        None => true,
+        Some(value) => value.as_bool().ok_or("INVALID_SUBFLOW")?,
+    };
+    step.input = match config.get("input") {
+        None => json!({}),
+        Some(input) => template(input, data)?,
+    };
+    let input = FlowRunInput {
+        org_id: run.org_id.clone(),
+        run_record_id: run.run_record_id.clone(),
+        flow_slug: slug.into(),
+        flow_version_id: version.into(),
+        definition,
+        trigger_event: step.input.clone(),
+        poll_interval_sec: run.poll_interval_sec,
+        activity_timeout_sec: run.activity_timeout_sec,
+        subflows,
+        record_steps: Some(false),
+    };
+    Ok((input, wait))
+}
+
+fn child_options(
+    id: String,
+    cancel: &WorkflowCancellationToken,
+    wait: bool,
+) -> ChildWorkflowOptions {
+    let mut opts = ChildWorkflowOptions::workflow_id(id);
+    opts.id_reuse_policy = WorkflowIdReusePolicy::RejectDuplicate;
+    if wait {
+        opts.cancellation_token = Some(cancel.clone());
+    } else {
+        // None inherits the parent workflow's cancellation token in the Rust SDK.
+        opts.cancellation_token = Some(WorkflowCancellationToken::new());
+        opts.cancel_type = ChildWorkflowCancellationType::Abandon;
+        opts.parent_close_policy = ParentClosePolicy::Abandon;
+    }
+    opts
+}
+
+fn loop_items(extra: &Config, data: &Value) -> StepResult<Vec<Value>> {
+    let Value::Array(items) =
+        template(extra.get("items").ok_or(INVALID)?, data).map_err(|_| INVALID)?
+    else {
+        return Err(INVALID);
+    };
+    if items.len() > MAX_FOREACH_ITEMS {
+        return Err(INVALID);
+    }
+    Ok(items)
+}
+
+#[cfg(test)]
+mod tests;

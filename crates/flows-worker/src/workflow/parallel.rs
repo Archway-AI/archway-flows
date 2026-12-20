@@ -90,6 +90,7 @@ struct BranchResults {
     reached: BTreeMap<String, Value>,
     completed: Vec<String>,
     skipped: BTreeSet<String>,
+    errors: BTreeMap<String, &'static str>,
 }
 
 impl BranchResults {
@@ -125,6 +126,15 @@ impl BranchResults {
             tokens.remove(name.as_str());
             let (steps, value) = match result {
                 Ok(result) => result,
+                Err(
+                    code @ ("LEDGER_COMPLETION_UNCONFIRMED"
+                    | "GOVERNED_OUTCOME_UNKNOWN"
+                    | "CANCELLED"),
+                ) => break Err(code),
+                Err(code) if quorum.is_some() => {
+                    self.errors.insert(name, code);
+                    continue;
+                }
                 Err(code) => break Err(code),
             };
             self.steps.insert(name.clone(), steps);
@@ -135,15 +145,25 @@ impl BranchResults {
                 self.skipped.insert(name);
             }
         };
-        for token in tokens.into_values() {
+        // Only live tokens can be cancelled by this merge. A parent may have cancelled first.
+        tokens.retain(|_, token| !token.is_cancelled());
+        for token in tokens.values() {
             token.cancel();
         }
         // A cancelled governed write can still need to seal its ledger action.
         while !pending.is_empty() {
-            if let (_, Err(code @ "LEDGER_COMPLETION_UNCONFIRMED")) =
-                next_branch(&mut pending).await
-            {
-                outcome = Err(code);
+            let (name, result) = next_branch(&mut pending).await;
+            match result {
+                Err("LEDGER_COMPLETION_UNCONFIRMED") => {
+                    outcome = Err("LEDGER_COMPLETION_UNCONFIRMED")
+                }
+                _ if outcome == Err("LEDGER_COMPLETION_UNCONFIRMED") => {}
+                Err("GOVERNED_OUTCOME_UNKNOWN") => outcome = Err("GOVERNED_OUTCOME_UNKNOWN"),
+                _ if outcome == Err("GOVERNED_OUTCOME_UNKNOWN") => {}
+                Err("CANCELLED") if !tokens.contains_key(name.as_str()) => {
+                    outcome = Err("CANCELLED");
+                }
+                _ => {}
             }
         }
         outcome
@@ -171,6 +191,7 @@ pub(super) async fn run<W: State>(
     for (name, active) in branches(exec.graph, node) {
         let branch = Execution {
             cancel: exec.cancel.child_token(),
+            scope: exec.scope.branch(&node.id, name),
             stop: Some(merge.id.as_str()),
             ..*exec
         };
@@ -197,6 +218,7 @@ pub(super) async fn run<W: State>(
         reached,
         completed,
         skipped,
+        errors,
     } = results;
     let steps = data
         .get_mut("steps")
@@ -206,25 +228,26 @@ pub(super) async fn run<W: State>(
         steps.extend(changes);
     }
     outcome?;
-    match mode {
-        MergeMode::WaitAllReachable => Ok(json!({
+    let mut output = match mode {
+        MergeMode::WaitAllReachable => json!({
             "mode":"wait_all_reachable", "branches":reached, "skipped":skipped
-        })),
+        }),
         MergeMode::FirstCompleted => {
-            let (winner, output) = reached
-                .first_key_value()
-                .ok_or("MERGE_NO_REACHABLE_BRANCH")?;
-            Ok(
-                json!({"mode":"first_completed", "winner":winner, "output":output, "branches":reached}),
-            )
+            let winner = completed.first().ok_or("MERGE_NO_REACHABLE_BRANCH")?;
+            let output = &reached[winner];
+            json!({"mode":"first_completed", "winner":winner, "output":output, "branches":reached})
         }
-        MergeMode::NOf => Ok(json!({
+        MergeMode::NOf => json!({
             "mode":"n_of", "n":n, "completed":completed, "branches":reached
-        })),
+        }),
         MergeMode::JoinByKey => {
-            join_by_key(join_key.as_ref().ok_or("INVALID_MERGE")?, &reached, data)
+            join_by_key(join_key.as_ref().ok_or("INVALID_MERGE")?, &reached, data)?
         }
+    };
+    if !errors.is_empty() {
+        output["errors"] = json!(errors);
     }
+    Ok(output)
 }
 
 fn join_by_key(
@@ -260,8 +283,17 @@ fn join_by_key(
             };
             let name = match raw {
                 Value::Null => return Err("INVALID_JOIN_KEY"),
-                Value::String(s) => s,
-                other => canonicalize_json(&other).map_err(|_| "INVALID_JOIN_KEY")?,
+                Value::String(s) => format!("s:{s}"),
+                Value::Bool(b) => format!("b:{b}"),
+                other => {
+                    let tag = match other {
+                        Value::Number(_) => "n",
+                        Value::Array(_) => "a",
+                        _ => "o",
+                    };
+                    let encoded = canonicalize_json(&other).map_err(|_| "INVALID_JOIN_KEY")?;
+                    format!("{tag}:{encoded}")
+                }
             };
             groups.entry(name).or_default().extend(fields.clone());
         }

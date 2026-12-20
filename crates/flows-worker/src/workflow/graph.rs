@@ -1,4 +1,4 @@
-use super::{FlowRunInput, Output, State, Step, StepResult, parallel};
+use super::{FlowRunInput, Output, State, Step, StepResult, children::ChildScope, parallel};
 use flows_kernel::ir::{EdgeSpec, NodeKind, NodeSpec, OnErrorStrategy};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -76,6 +76,31 @@ impl<'a> Graph<'a> {
             .filter(move |e| e.from == from && e.port == port)
             .map(|e| e.to.as_str())
     }
+
+    pub(super) fn follows_approval(&self, target: &str, data: &Value) -> bool {
+        let mut approved = BTreeSet::new();
+        for &node in &self.ordered {
+            if node.id == target {
+                return approved.contains(target);
+            }
+            let Some(step) = data["steps"].get(&node.id) else {
+                continue;
+            };
+            if matches!(node.kind, NodeKind::Approval { .. })
+                && step["output"]["decision"] == "approved"
+            {
+                approved.extend(self.targets(&node.id, "approved"));
+            } else if approved.contains(node.id.as_str()) {
+                approved.extend(
+                    self.edges
+                        .iter()
+                        .filter(|e| e.from == node.id)
+                        .map(|e| e.to.as_str()),
+                );
+            }
+        }
+        false
+    }
 }
 
 pub(super) struct Execution<'a, W: State> {
@@ -84,6 +109,27 @@ pub(super) struct Execution<'a, W: State> {
     pub(super) graph: &'a Graph<'a>,
     pub(super) cancel: WorkflowCancellationToken,
     pub(super) stop: Option<&'a str>,
+    pub(super) scope: ChildScope,
+}
+
+fn recovery_port(node: &NodeSpec, code: &str) -> Option<&'static str> {
+    if matches!(
+        code,
+        "LEDGER_COMPLETION_UNCONFIRMED"
+            | "GOVERNED_OUTCOME_UNKNOWN"
+            | "CANCELLED"
+            | "STEP_RECORD_FAILED"
+    ) {
+        return None;
+    }
+    match node.on_error.as_ref()?.strategy {
+        OnErrorStrategy::Fail => None,
+        OnErrorStrategy::Route => Some("error"),
+        OnErrorStrategy::Continue if matches!(node.kind, NodeKind::ForEach { .. }) => {
+            Some("after_loop")
+        }
+        OnErrorStrategy::Continue => Some("out"),
+    }
 }
 
 impl<'a, W: State> Execution<'a, W> {
@@ -98,6 +144,7 @@ impl<'a, W: State> Execution<'a, W> {
             graph,
             cancel: ctx.cancellation_token(),
             stop: None,
+            scope: ChildScope::default(),
         }
     }
 
@@ -187,20 +234,14 @@ impl<'a, W: State> Execution<'a, W> {
     ) -> StepResult<(Output, Option<&'static str>)> {
         let code = match result {
             Err("LEDGER_COMPLETION_UNCONFIRMED") => "LEDGER_COMPLETION_UNCONFIRMED",
+            Err("GOVERNED_OUTCOME_UNKNOWN") if !self.ctx.cancellation_token().is_cancelled() => {
+                "GOVERNED_OUTCOME_UNKNOWN"
+            }
             _ if self.cancel.is_cancelled() => "CANCELLED",
             Ok(output) => return Ok((output, None)),
             Err(code) => code,
         };
-        let strategy = node
-            .on_error
-            .as_ref()
-            .map_or(OnErrorStrategy::Fail, |p| p.strategy);
-        if strategy == OnErrorStrategy::Fail
-            || matches!(
-                code,
-                "LEDGER_COMPLETION_UNCONFIRMED" | "CANCELLED" | "STEP_RECORD_FAILED"
-            )
-        {
+        let Some(port) = recovery_port(node, code) else {
             let (status, value, error) = if code == "CANCELLED" {
                 ("cancelled", json!({"decision":"cancelled"}), None)
             } else {
@@ -209,15 +250,13 @@ impl<'a, W: State> Execution<'a, W> {
             let recorded = step
                 .record(self.ctx, status, self.status(status), &value, error)
                 .await;
-            if !matches!(code, "LEDGER_COMPLETION_UNCONFIRMED" | "CANCELLED") {
+            if !matches!(
+                code,
+                "LEDGER_COMPLETION_UNCONFIRMED" | "GOVERNED_OUTCOME_UNKNOWN" | "CANCELLED"
+            ) {
                 recorded?;
             }
             return Err(code);
-        }
-        let port = match strategy {
-            OnErrorStrategy::Route => "error",
-            _ if matches!(node.kind, NodeKind::ForEach { .. }) => "after_loop",
-            _ => "out",
         };
         Ok((
             Output {
@@ -241,6 +280,20 @@ impl<'a, W: State> Execution<'a, W> {
 mod tests {
     use super::*;
     use flows_kernel::ir::FlowDefinitionV1;
+
+    #[test]
+    fn unknown_governed_writes_cannot_continue_or_route() {
+        for (strategy, port) in [("continue", "out"), ("route", "error")] {
+            let node: NodeSpec = serde_json::from_value(json!({
+                "id":"write", "type":"connect_tool","tool":"note",
+                "schemaHash":format!("sha256:{}", "0".repeat(64)),
+                "onError":{"strategy":strategy}
+            }))
+            .unwrap();
+            assert_eq!(recovery_port(&node, "INVALID_ARGS"), Some(port));
+            assert_eq!(recovery_port(&node, "GOVERNED_OUTCOME_UNKNOWN"), None);
+        }
+    }
 
     #[test]
     fn rejects_invalid_graphs() {

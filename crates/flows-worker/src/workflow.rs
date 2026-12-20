@@ -13,7 +13,7 @@ use flows_kernel::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use temporalio_macros::{workflow, workflow_methods};
 use temporalio_sdk::{
     ApplicationFailure, SyncWorkflowContext, WorkflowContext, WorkflowContextView, WorkflowResult,
@@ -43,12 +43,21 @@ pub struct FlowRunInput {
     pub record_steps: Option<bool>,
 }
 
+impl FlowRunInput {
+    fn validate_org(&self) -> StepResult<()> {
+        if self.org_id.trim().is_empty() {
+            return Err("INVALID_DEFINITION");
+        }
+        Ok(())
+    }
+}
+
 #[workflow]
 #[derive(Default)]
 pub struct FlowRun {
     org_id: Option<String>,
     input: Option<FlowRunInput>,
-    events: VecDeque<ConnectionsEventSignal>,
+    events: wait::EventInbox,
     inboxes: BTreeMap<String, approval::Inbox>,
     approvals: BTreeMap<String, approval::ApprovedWarrant>,
     consumed_approvals: BTreeSet<String>,
@@ -177,7 +186,7 @@ impl<W: State> Execution<'_, W> {
             NodeKind::ConnectTool { .. }
             | NodeKind::Query { .. }
             | NodeKind::RefreshEntity { .. } => {
-                step::invoke(self.ctx, node, data, step, self.graph.profile).await
+                step::invoke(self.ctx, node, data, step, self.graph).await
             }
             NodeKind::Approval { .. } => approval::decide(self.ctx, node, data, step).await,
             NodeKind::Wait(config) => wait::delay(self.ctx, config, data, step).await,
@@ -198,10 +207,7 @@ impl<W: State> Execution<'_, W> {
 impl FlowRun {
     fn receive_event(&mut self, signal: ConnectionsEventSignal) {
         if self.org_id.is_some() && signal.org_id.as_deref() == self.org_id.as_deref() {
-            if self.events.len() == 64 {
-                self.events.pop_front();
-            }
-            self.events.push_back(signal);
+            self.events.receive(signal);
         }
     }
 
@@ -253,6 +259,7 @@ impl FlowRun {
         let mut input = ctx
             .state_mut(|s| s.input.take())
             .ok_or_else(|| termination("INVALID_DEFINITION"))?;
+        input.validate_org().map_err(termination)?;
         let flow = serde_json::from_value::<FlowDefinitionV1>(input.definition.take()).ok();
         let Some(flow) = flow.filter(|f| {
             !input.flow_version_id.is_empty() && f.slug == input.flow_slug && validate_flow(f).valid
@@ -294,5 +301,24 @@ impl FlowRun {
             .unwrap_or_default();
         crate::control_plane::sanitize_output(&mut output);
         Ok(json!({"status":"succeeded","output":output}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workflow_requires_an_organization_before_any_activities() {
+        let mut input: FlowRunInput = serde_json::from_value(json!({
+            "org_id": "ours", "flow_slug": "test", "flow_version_id": "v1",
+            "run_record_id": "r1", "definition": {}, "trigger_event": {}
+        }))
+        .unwrap();
+        assert_eq!(input.validate_org(), Ok(()));
+        for blank in ["", " \t\n"] {
+            input.org_id = blank.into();
+            assert_eq!(input.validate_org(), Err("INVALID_DEFINITION"));
+        }
     }
 }

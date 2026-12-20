@@ -338,17 +338,22 @@ fn refresh_and_error_policies_roundtrip() {
             ("route", OnErrorStrategy::Route),
             ("continue", OnErrorStrategy::Continue),
         ] {
-            let v = flow(json!([{
+            let mut v = flow(json!([{
                 "id":"a","type":kind,"entity":"order","args":null,"custom":true,
+                "tool":"read","schemaHash":format!("sha256:{}", "a".repeat(64)),
                 "onError":{"strategy":strategy,"annotation":"test"}
-            }]));
+            }, {"id":"next","type":"noop"}]));
+            if expected == OnErrorStrategy::Route {
+                v["edges"][1]["port"] = json!("error");
+            }
             clean(&v);
             let typed: FlowDefinitionV1 = serde_json::from_value(v.clone()).unwrap();
             assert_eq!(typed.nodes[0].on_error.as_ref().unwrap().strategy, expected);
             assert_eq!(serde_json::to_value(typed).unwrap(), v);
         }
         let mut v = flow(json!([{"id":"a","type":kind}]));
-        clean(&v);
+        rejects(&v, "INVALID_TOOL");
+        rejects(&v, "INVALID_SCHEMA_HASH");
         v["nodes"][0]["onError"] = json!({"strategy":"skip"});
         rejects(&v, "INVALID_NODE");
     }
@@ -367,15 +372,71 @@ fn refresh_and_error_policies_roundtrip() {
 }
 
 #[test]
-fn refresh_tools_check_optional_pins_and_effective_arguments() {
+fn refresh_tools_require_a_name_and_a_valid_schema_pin() {
+    for kind in ["query", "refresh_entity"] {
+        let mut node = read();
+        node["type"] = json!(kind);
+        clean(&flow(json!([node])));
+        for (field, code) in [
+            ("tool", "INVALID_TOOL"),
+            ("schemaHash", "INVALID_SCHEMA_HASH"),
+        ] {
+            let mut broken = node.clone();
+            broken.as_object_mut().unwrap().remove(field);
+            rejects(&flow(json!([broken])), code);
+            for blank in ["", "  "] {
+                broken[field] = json!(blank);
+                rejects(&flow(json!([broken])), code);
+            }
+        }
+    }
+}
+
+#[test]
+fn refresh_tools_are_read_only() {
+    for kind in ["query", "refresh_entity"] {
+        let mut node = read();
+        node["type"] = json!(kind);
+        node.as_object_mut().unwrap().remove("sideEffects");
+        clean(&flow(json!([node])));
+        node["sideEffects"] = json!("none");
+        clean(&flow(json!([node])));
+        for effects in ["idempotent", "non_idempotent", "unknown"] {
+            node["sideEffects"] = json!(effects);
+            rejects(&flow(json!([node])), "INVALID_SIDE_EFFECTS");
+            node["idempotencyKey"] = json!({"$expr":"trigger.id"});
+            rejects(&flow(json!([node])), "INVALID_SIDE_EFFECTS");
+            node.as_object_mut().unwrap().remove("idempotencyKey");
+        }
+    }
+}
+
+#[test]
+fn refresh_argument_names_are_mutually_exclusive_even_for_null() {
+    for kind in ["query", "refresh_entity"] {
+        for (a, b) in [("args", "params"), ("args", "query"), ("params", "query")] {
+            let mut node = read();
+            node["type"] = json!(kind);
+            node[a] = json!({"id":1});
+            clean(&flow(json!([node])));
+            node[b] = Value::Null;
+            rejects(&flow(json!([node])), "INVALID_ARGUMENTS");
+            node[b] = node[a].clone();
+            rejects(&flow(json!([node])), "INVALID_ARGUMENTS");
+        }
+    }
+}
+
+#[test]
+fn refresh_tools_check_descriptor_pins_and_effective_arguments() {
     let descriptor = json!({"name":"read","inputSchema":{"type":"object","required":["id"]}});
     let schemas = BTreeMap::from([("read".into(), descriptor.clone())]);
     let check = |v: &Value| {
         validate_flow_with_schemas_opts(v, &schemas, ValidateOptions { strict_tools: true })
     };
     for kind in ["query", "refresh_entity"] {
-        let mut v = flow(json!([{"id":"refresh","type":kind}]));
-        assert!(check(&v).valid);
+        let mut v = flow(json!([{"id":"refresh","type":kind,"tool":"read"}]));
+        assert_eq!(check(&v).errors[0].code, "INVALID_SCHEMA_HASH");
         v["nodes"][0]["schemaHash"] = json!("bad");
         rejects(&v, "INVALID_SCHEMA_HASH");
         v["nodes"][0]["schemaHash"] = json!(tool_digest(&descriptor).unwrap());
@@ -390,6 +451,7 @@ fn refresh_tools_check_optional_pins_and_effective_arguments() {
             assert!(check(&v).valid);
             v["nodes"][0][field] = json!(null);
             assert_eq!(check(&v).errors[0].code, "INVALID_ARGUMENTS");
+            v["nodes"][0].as_object_mut().unwrap().remove(field);
         }
         v["nodes"][0]["schemaHash"] = json!(format!("sha256:{}", "0".repeat(64)));
         assert_eq!(check(&v).errors[0].code, "SCHEMA_HASH_MISMATCH");

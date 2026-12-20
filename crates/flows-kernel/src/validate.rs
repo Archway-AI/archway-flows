@@ -231,6 +231,16 @@ fn preflight(raw: &Value, report: &mut ValidationReport) {
                 continue;
             }
             match node["type"].as_str() {
+                Some("query" | "refresh_entity")
+                    if node.get("sideEffects").is_some_and(|value| value != "none") =>
+                {
+                    report.error(
+                        "INVALID_SIDE_EFFECTS",
+                        &format!("{base}.sideEffects"),
+                        id,
+                        "Queries and entity refreshes must be read-only.",
+                    );
+                }
                 Some("branch") => {
                     check_condition(&node["condition"], &format!("{base}.condition"), id, report)
                 }
@@ -678,6 +688,30 @@ fn node_config(
     }
 }
 
+pub fn valid_schema_hash(pin: &str) -> bool {
+    pin.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    })
+}
+
+/// A query has a single argument template. Explicit null is still a template.
+pub fn query_args<'a>(
+    args: Option<&'a Value>,
+    extra: &'a Config,
+) -> Result<Option<&'a Value>, &'static str> {
+    let mut supplied = [args, extra.get("params"), extra.get("query")]
+        .into_iter()
+        .flatten();
+    let first = supplied.next();
+    if supplied.next().is_some() {
+        return Err("INVALID_ARGUMENTS");
+    }
+    Ok(first)
+}
+
 fn validate_tool(
     node: &NodeSpec,
     path: &str,
@@ -716,26 +750,22 @@ fn validate_tool(
             args,
             extra,
             ..
-        } => (
-            tool.as_ref(),
-            schema_hash.as_ref(),
-            args.as_ref()
-                .or_else(|| extra.get("params"))
-                .or_else(|| extra.get("query")),
-        ),
+        } => {
+            let args = match query_args(args.as_ref(), extra) {
+                Ok(args) => args,
+                Err(code) => {
+                    report.error(code, path, id, "Set at most one of args, params or query.");
+                    return;
+                }
+            };
+            (tool.as_ref(), schema_hash.as_ref(), args)
+        }
         _ => return,
     };
-    if tool.is_some_and(|name| name.trim().is_empty()) {
+    if tool.is_none_or(|name| name.trim().is_empty()) {
         report.error("INVALID_TOOL", path, id, "Expected a non-empty tool name.");
     }
-    if let Some(schema_hash) = hash
-        && !schema_hash.strip_prefix("sha256:").is_some_and(|hex| {
-            hex.len() == 64
-                && hex
-                    .bytes()
-                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-        })
-    {
+    if hash.is_none_or(|pin| !valid_schema_hash(pin)) {
         report.error(
             "INVALID_SCHEMA_HASH",
             path,

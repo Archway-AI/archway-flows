@@ -1,10 +1,11 @@
-use super::{FlowRunInput, Output, State, StepResult, resolve, template};
+use super::{FlowRunInput, Graph, Output, State, StepResult, resolve, template};
 use crate::activities::{
     CompleteAction, FlowActivities, GovernedCall, StepRecord, ToolCall, Warrant,
 };
 use flows_kernel::{
     canonical::canonical_digest,
-    ir::{NodeKind, NodeSpec, SideEffects},
+    ir::{ExprOrString, NodeKind, NodeSpec, SideEffects},
+    validate::{query_args, valid_schema_hash},
 };
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -99,6 +100,7 @@ impl<'a> Step<'a> {
                         "LEDGER_ERROR",
                         "ACTION_MISMATCH",
                         "LEDGER_COMPLETION_UNCONFIRMED",
+                        "GOVERNED_OUTCOME_UNKNOWN",
                     ])
                     .find(|known| *known == code)
             {
@@ -207,18 +209,20 @@ async fn execute_governed(
             .execute_activity(FlowActivities::complete_action, compensation, options)
             .await
             .map_err(|_| "LEDGER_COMPLETION_UNCONFIRMED")?;
+        let code = sealed.error_code(err);
         step.receipt_id = Some(sealed.receipt_id);
+        return Err(code);
     }
     Err(err)
 }
 
-pub(super) async fn invoke(
-    ctx: &WorkflowContext<impl State>,
-    node: &NodeSpec,
+fn prepare_call<'a>(
+    node: &'a NodeSpec,
     data: &Value,
-    step: &mut Step<'_>,
-    connect_profile_slug: &str,
-) -> StepResult<Output> {
+    org_id: &str,
+    graph: &Graph<'_>,
+) -> StepResult<(ToolCall, Option<&'a ExprOrString>)> {
+    let write = node.side_effects == Some(SideEffects::NonIdempotent);
     let (tool, schema_hash, args, warrant_ref) = match &node.kind {
         NodeKind::ConnectTool {
             tool,
@@ -240,41 +244,71 @@ pub(super) async fn invoke(
             args,
             extra,
             ..
-        } => (
-            tool.as_ref()
+        } => {
+            if !matches!(node.side_effects, None | Some(SideEffects::None)) {
+                return Err("INVALID_SIDE_EFFECTS");
+            }
+            let tool = tool
+                .as_ref()
                 .filter(|s| !s.trim().is_empty())
-                .ok_or("TOOL_NOT_FOUND")?,
-            schema_hash.as_ref().ok_or("SCHEMA_HASH_MISMATCH")?,
-            args.as_ref()
-                .or_else(|| extra.get("params"))
-                .or_else(|| extra.get("query")),
-            None,
-        ),
+                .ok_or("INVALID_DEFINITION")?;
+            let schema_hash = schema_hash
+                .as_ref()
+                .filter(|s| valid_schema_hash(s))
+                .ok_or("INVALID_DEFINITION")?;
+            (tool, schema_hash, query_args(args.as_ref(), extra)?, None)
+        }
         _ => return Err("UNSUPPORTED_NODE"),
     };
+    let idempotency_key = match &node.idempotency_key {
+        Some(expr) if !expr.as_str().trim().is_empty() => resolve(expr, data)?
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned),
+        _ => None,
+    };
+    if idempotency_key.is_none() {
+        if write {
+            return Err("MISSING_IDEMPOTENCY_KEY");
+        }
+        if node.idempotency_key.is_some() {
+            return Err("INVALID_ARGS");
+        }
+    }
+    if let NodeKind::ConnectTool {
+        extra,
+        warrant_ref: None,
+        ..
+    } = &node.kind
+        && (extra.contains_key("governance")
+            || extra.get("requireApproval") == Some(&Value::Bool(true))
+            || (write && graph.follows_approval(&node.id, data)))
+    {
+        return Err("WARRANT_INVALID");
+    }
     let args = match args {
         Some(t) => template(t, data)?,
         None => json!({}),
     };
-    let idempotency_key = node
-        .idempotency_key
-        .as_ref()
-        .map(|expr| {
-            resolve(expr, data)?
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned)
-                .ok_or("INVALID_ARGS")
-        })
-        .transpose()?;
     let call = ToolCall {
-        org_id: step.run.org_id.clone(),
-        connect_profile_slug: connect_profile_slug.to_owned(),
+        org_id: org_id.to_owned(),
+        connect_profile_slug: graph.profile.to_owned(),
         tool: tool.clone(),
         schema_hash: schema_hash.clone(),
         args,
         idempotency_key,
     };
+    Ok((call, warrant_ref))
+}
+
+pub(super) async fn invoke(
+    ctx: &WorkflowContext<impl State>,
+    node: &NodeSpec,
+    data: &Value,
+    step: &mut Step<'_>,
+    graph: &Graph<'_>,
+) -> StepResult<Output> {
+    let (call, warrant_ref) = prepare_call(node, data, &step.run.org_id, graph)?;
     step.input = json!(call);
     let mut opts = step.run.options(Some(node));
     opts.cancellation_token = Some(step.cancel.clone());
@@ -288,3 +322,6 @@ pub(super) async fn invoke(
     };
     Ok(Output::out(value))
 }
+
+#[cfg(test)]
+mod tests;

@@ -268,6 +268,7 @@ async fn hold_until(h: &Harness) -> TestResult<()> {
             .signal(
                 FlowRun::connections_event,
                 ConnectionsEventSignal {
+                    event_id: None,
                     org_id,
                     event_name: "settled".into(),
                     correlation_key: Some("A1".into()),
@@ -325,11 +326,16 @@ async fn buffered_events(h: &Harness) -> TestResult<()> {
     );
     h.start("early", definition, json!({}), json!({})).await?;
     wait_for_timer(h, "early").await?;
-    for (name, payload) in [("updated", 1), ("updated", 2), ("opened", 0)] {
+    for (name, payload) in [
+        ("updated", 1),
+        ("updated", 1),
+        ("updated", 2),
+        ("opened", 0),
+    ] {
         h.signed(
             "/workflows/early/signal/event",
             json!({
-                "orgId":ORG, "eventName":name, "payload":payload
+                "orgId":ORG, "eventName":name, "payload":payload,"eventId":format!("event-{payload}")
             }),
         )
         .send()
@@ -430,6 +436,60 @@ async fn for_each(h: &Harness) -> TestResult<()> {
         run.output,
         json!({"count":1,"batchCount":1,"results":["first"]})
     );
+    Ok(())
+}
+
+fn background_loop() -> Value {
+    let mut child = flow(
+        json!([
+            {"id":"delay","type":"wait","durationSec":2},
+            {"id":"echo","type":"transform","output":{"$expr":"trigger.item"}}
+        ]),
+        &[("delay", "out", "echo")],
+    );
+    child["slug"] = json!("background");
+    flow(
+        json!([
+            {"id":"each","type":"for_each","batchSize":2,"items":["first","second","third"],"body":[
+                {"id":"launch","type":"subflow","flowVersionId":"v1","definition":child,
+                 "waitForResult":false,"input":{"item":{"$expr":"loop.item"}}}
+            ]}
+        ]),
+        &[],
+    )
+}
+
+#[test]
+fn background_loop_validates_including_embedded_definition() {
+    let report = flows_kernel::validate_flow_value(&background_loop());
+    assert!(report.valid && report.warnings.is_empty(), "{report:?}");
+}
+
+async fn async_subflows_in_batch(h: &Harness) -> TestResult<()> {
+    let parent = h
+        .run("background-loop", background_loop(), json!({}))
+        .await?;
+    assert_eq!(parent.output["batchCount"], 2);
+    for (i, item) in ["first", "second", "third"].into_iter().enumerate() {
+        let batch_id = format!("background-loop:each:batch:{}", i / 2);
+        let id = format!("{batch_id}:launch:{i}:subflow");
+        assert_eq!(
+            parent.output["results"][i],
+            json!({
+                "workflowId":id,"started":true,"waitForResult":false
+            })
+        );
+        if i % 2 == 0 {
+            let batch = h
+                .worker
+                .client
+                .get_workflow_handle::<FlowBatchChild>(batch_id);
+            h.replay
+                .replay_workflow(batch.fetch_history(Default::default()))
+                .await?;
+        }
+        assert_eq!(h.finish(&id).await?.output, item);
+    }
     Ok(())
 }
 
@@ -550,7 +610,7 @@ async fn parallel(h: &Harness) -> TestResult<()> {
     assert_eq!(run.output["mode"], "join_by_key");
     assert_eq!(run.output["key"], "orderId");
     assert_eq!(run.output["items"], json!([a, b]));
-    assert_eq!(run.output["byKey"], json!({"A":a,"B":b}));
+    assert_eq!(run.output["byKey"], json!({"s:A":a,"s:B":b}));
     assert_eq!(
         run.output["branches"]["paid"],
         json!({"orderId":"A","paid":true})
@@ -564,7 +624,7 @@ async fn cancel_pending_branches(h: &Harness) -> TestResult<()> {
     let parent = flow(
         json!([
             {"id":"fork","type":"parallel","branches":["child","first","other"]},
-            {"id":"slow","type":"subflow","definition":child},
+            {"id":"slow","type":"subflow","flowVersionId":"v1","definition":child},
             {"id":"release","type":"hold_until","eventName":"release","timeoutSec":30},
             {"id":"blocked","type":"hold_until","eventName":"other","timeoutSec":30},
             {"id":"join","type":"merge","mode":"first_completed"}
@@ -587,7 +647,7 @@ async fn cancel_pending_branches(h: &Harness) -> TestResult<()> {
         )
     })
     .await?;
-    let id = "cancel-branches:slow:subflow";
+    let id = "cancel-branches:slow:branch:fork:child:subflow";
     wait_for_timer(h, id).await?;
     h.signed(
         "/workflows/cancel-branches/signal/event",
@@ -669,7 +729,7 @@ async fn subflows(h: &Harness) -> TestResult<()> {
     background["slug"] = json!("async-child");
     let parent = flow(
         json!([
-            {"id":"sync","type":"subflow","definition":sync,"waitForResult":true,
+            {"id":"sync","type":"subflow","flowVersionId":"v1","definition":sync,"waitForResult":true,
                 "input":{"orderId":{"$expr":"trigger.id"}}},
             {"id":"launch","type":"subflow","flowSlug":"async-child","flowVersionId":"v2",
                 "input":{"$expr":"steps.sync.output"},"waitForResult":false},
@@ -837,6 +897,7 @@ async fn negative_control(h: &Harness) -> TestResult<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wave1_1_control_flow() -> TestResult<()> {
     let h = Harness::new().await?;
+    async_subflows_in_batch(&h).await?;
     switch(&h).await?;
     wait_and_refresh(&h).await?;
     cancellation_is_terminal(&h).await?;

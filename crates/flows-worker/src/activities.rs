@@ -73,6 +73,16 @@ pub struct CompleteActionResult {
     pub receipt_id: String,
 }
 
+impl CompleteActionResult {
+    pub(crate) fn error_code(&self, cause: &'static str) -> &'static str {
+        if self.status == "outcome_unknown" && cause != "LEDGER_COMPLETION_UNCONFIRMED" {
+            "GOVERNED_OUTCOME_UNKNOWN"
+        } else {
+            cause
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Proposal {
     pub org_id: String,
@@ -312,7 +322,7 @@ async fn execute_governed_tool(
             receipt_id: sealed.receipt_id,
         }),
         (Err(code), Ok(sealed)) => Err(ApplicationFailure::builder(code)
-            .type_name(code.to_owned())
+            .type_name(sealed.error_code(code).to_owned())
             .non_retryable(true)
             .details(sealed.receipt_id)
             .build()
