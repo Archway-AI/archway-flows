@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://archwayai.com/schemas/archway.flows.config.v1.schema.json",
+  "title": "Archway Flows Config-as-Code Pack v1",
+  "type": "object",
+  "required": ["schema", "schema_version", "resources"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": { "const": "archway.flows.config.v1" },
+    "schema_version": { "const": "1" },
+    "content_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "resources": {
+      "type": "object",
+      "required": ["flows"],
+      "additionalProperties": false,
+      "properties": {
+        "flows": {
+          "type": "array",
+          "items": { "$ref": "./flow-definition.v1.schema.json" }
+        },
+        "schedules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["slug", "flowSlug", "cron", "timezone"],
+            "additionalProperties": false,
+            "properties": {
+              "slug": { "type": "string", "pattern": "^[a-z][a-z0-9-]{1,62}$" },
+              "flowSlug": { "type": "string", "pattern": "^[a-z][a-z0-9-]{1,62}$" },
+              "cron": { "type": "string", "minLength": 5, "maxLength": 128 },
+              "timezone": { "type": "string", "minLength": 1, "maxLength": 64 },
+              "overlapPolicy": { "enum": ["skip", "buffer", "cancel"], "default": "skip" },
+              "enabled": { "type": "boolean", "default": true }
+            }
+          }
+        }
+      }
+    }
+  }
+}

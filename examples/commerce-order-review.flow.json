@@ -1,0 +1,101 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "commerce-high-value-order-review",
+  "title": "High-Value or Flagged Order Review",
+  "description": "Phase 0 proving flow: Connections order_created -> Branch (nested line_items) -> Connect read -> Action Ledger approval -> Governed Connect write.",
+  "tenant": {
+    "connectProfileSlug": "store-primary",
+    "consentPolicy": { "cancelOnWithdrawal": true }
+  },
+  "trigger": {
+    "id": "on_order_created",
+    "type": "connections_event",
+    "eventName": "order_created",
+    "idempotencyKey": { "$expr": "trigger.event_id" },
+    "filter": {
+      "op": "or",
+      "children": [
+        { "op": "gte", "path": "properties.total_cents", "value": 50000 },
+        { "op": "eq", "path": "properties.risk_level", "value": "high" }
+      ]
+    }
+  },
+  "nodes": [
+    {
+      "id": "check_preorder_or_first",
+      "type": "branch",
+      "condition": {
+        "op": "or",
+        "children": [
+          { "op": "eq", "path": "trigger.properties.is_first_order", "value": true },
+          {
+            "op": "any",
+            "path": "trigger.properties.line_items",
+            "where": { "op": "contains", "path": "tags", "value": "pre-order" }
+          }
+        ]
+      }
+    },
+    {
+      "id": "fetch_order_context",
+      "type": "connect_tool",
+      "tool": "shopify_getOrder",
+      "schemaHash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "sideEffects": "none",
+      "args": {
+        "orderId": { "$expr": "trigger.properties.order_id" }
+      },
+      "retry": { "maxAttempts": 3, "initialIntervalMs": 1000, "backoffCoefficient": 2 }
+    },
+    {
+      "id": "approve_hold",
+      "type": "approval",
+      "ledgerAction": "commerce.order.hold_fulfillment",
+      "risk": "high",
+      "target": { "$expr": "concat('order:', trigger.properties.order_id)" },
+      "subject": { "$expr": "trigger.identity.user_id" },
+      "amountCents": { "$expr": "trigger.properties.total_cents" },
+      "currency": { "$expr": "trigger.properties.currency" },
+      "expiresInSec": 86400,
+      "input": {
+        "orderId": { "$expr": "trigger.properties.order_id" },
+        "orderSummary": { "$expr": "steps.fetch_order_context.output" }
+      }
+    },
+    {
+      "id": "hold_order_and_note",
+      "type": "connect_tool",
+      "tool": "gorgias_addInternalNote",
+      "schemaHash": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "sideEffects": "non_idempotent",
+      "warrantRef": { "$expr": "steps.approve_hold.output.warrant" },
+      "idempotencyKey": { "$expr": "steps.approve_hold.output.warrant.actionId" },
+      "args": {
+        "orderId": { "$expr": "trigger.properties.order_id" },
+        "note": { "$expr": "concat('Approved manual hold for order ', trigger.properties.order_id)" }
+      }
+    },
+    {
+      "id": "notify_declined",
+      "type": "connect_tool",
+      "tool": "slack_postMessage",
+      "schemaHash": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "sideEffects": "idempotent",
+      "idempotencyKey": { "$expr": "concat('declined:', trigger.event_id)" },
+      "args": {
+        "channel": "#ops-orders",
+        "text": { "$expr": "concat('Order review not approved (', steps.approve_hold.output.decision, '): ', trigger.properties.order_id)" }
+      }
+    }
+  ],
+  "edges": [
+    { "from": "on_order_created", "port": "out", "to": "check_preorder_or_first" },
+    { "from": "check_preorder_or_first", "port": "true", "to": "fetch_order_context" },
+    { "from": "fetch_order_context", "port": "out", "to": "approve_hold" },
+    { "from": "approve_hold", "port": "approved", "to": "hold_order_and_note" },
+    { "from": "approve_hold", "port": "rejected", "to": "notify_declined" },
+    { "from": "approve_hold", "port": "expired", "to": "notify_declined" }
+  ],
+  "pinData": {},
+  "ui": {}
+}

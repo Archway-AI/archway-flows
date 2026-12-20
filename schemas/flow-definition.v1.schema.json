@@ -1,0 +1,124 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://archwayai.com/schemas/archway.flows.definition.v1.schema.json",
+  "title": "Archway Flows Definition v1",
+  "type": "object",
+  "required": ["schema", "slug", "title", "tenant", "trigger", "nodes", "edges"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": { "const": "archway.flows.definition.v1" },
+    "slug": { "type": "string", "pattern": "^[a-z][a-z0-9-]{1,62}$" },
+    "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+    "description": { "type": "string", "maxLength": 1000 },
+    "tenant": {
+      "type": "object",
+      "required": ["connectProfileSlug"],
+      "additionalProperties": false,
+      "properties": {
+        "connectProfileSlug": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{1,62}$" },
+        "consentPolicy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "cancelOnWithdrawal": { "type": "boolean", "default": true }
+          }
+        }
+      }
+    },
+    "errorFlowSlug": { "type": "string", "pattern": "^[a-z][a-z0-9-]{1,62}$" },
+    "trigger": {
+      "type": "object",
+      "required": ["id", "type"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z_][a-z0-9_]{0,62}$" },
+        "type": {
+          "enum": ["connections_event", "webhook", "schedule", "manual", "subflow", "mcp_tool"]
+        },
+        "eventName": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,127}$" },
+        "cron": { "type": "string", "minLength": 5, "maxLength": 128 },
+        "timezone": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "idempotencyKey": { "$ref": "#/$defs/exprOrString" },
+        "filter": { "$ref": "#/$defs/filterNode" }
+      }
+    },
+    "nodes": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 200,
+      "items": {
+        "type": "object",
+        "required": ["id", "type"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z_][a-z0-9_]{0,62}$" },
+          "type": {
+            "enum": [
+              "branch",
+              "switch",
+              "connect_tool",
+              "approval",
+              "wait",
+              "hold_until",
+              "transform",
+              "http_request",
+              "for_each",
+              "parallel",
+              "merge",
+              "subflow",
+              "code",
+              "agent",
+              "cli",
+              "respond_to_webhook",
+              "stop_and_error",
+              "noop"
+            ]
+          }
+        }
+      }
+    },
+    "edges": {
+      "type": "array",
+      "maxItems": 400,
+      "items": {
+        "type": "object",
+        "required": ["from", "port", "to"],
+        "additionalProperties": false,
+        "properties": {
+          "from": { "type": "string", "pattern": "^[a-z_][a-z0-9_]{0,62}$" },
+          "port": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "to": { "type": "string", "pattern": "^[a-z_][a-z0-9_]{0,62}$" }
+        }
+      }
+    },
+    "pinData": { "type": "object", "additionalProperties": true },
+    "ui": { "type": "object", "additionalProperties": true }
+  },
+  "$defs": {
+    "exprOrString": {
+      "oneOf": [
+        { "type": "string" },
+        {
+          "type": "object",
+          "required": ["$expr"],
+          "additionalProperties": false,
+          "properties": { "$expr": { "type": "string", "minLength": 1, "maxLength": 2048 } }
+        }
+      ]
+    },
+    "filterNode": {
+      "type": "object",
+      "required": ["op"],
+      "properties": {
+        "op": {
+          "enum": [
+            "and", "or", "not",
+            "eq", "neq", "in", "not_in",
+            "gt", "gte", "lt", "lte",
+            "contains", "starts_with", "ends_with",
+            "exists",
+            "any", "all", "none"
+          ]
+        }
+      }
+    }
+  }
+}

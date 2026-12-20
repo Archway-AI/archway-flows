@@ -1,0 +1,10 @@
+node_modules/
+dist/
+target/
+pkg/
+.turbo/
+.env
+.env.local
+*.log
+.DS_Store
+coverage/

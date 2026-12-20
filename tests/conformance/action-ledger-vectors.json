@@ -1,0 +1,448 @@
+{
+  "schemaVersion": "action_ledger.conformance.v1",
+  "genesisPrevHash": "0000000000000000000000000000000000000000000000000000000000000000",
+  "canonicalDigests": [
+    {
+      "name": "simple_action_payload",
+      "domain": "action_ledger.action_payload.v1",
+      "input": {
+        "ticket": 42,
+        "action": "gorgias.note.add"
+      },
+      "expectedCanonical": "{\"action\":\"gorgias.note.add\",\"ticket\":42}",
+      "expectedSha256": "1218b95455fc689f25a2ce424d3bc93488aec3e1739e71bc2db024f4e7c172af"
+    },
+    {
+      "name": "utf16_key_ordering_and_unicode",
+      "domain": "action_ledger.action_payload.v1",
+      "input": {
+        "\ue000": "bmp-private-use",
+        "\ud83d\ude00": "grinning-face",
+        "nested": {
+          "z": true,
+          "a": null,
+          "arr": [0, 1, "caf\u00e9", "a/b~c"]
+        }
+      },
+      "expectedCanonical": "{\"nested\":{\"a\":null,\"arr\":[0,1,\"caf\u00e9\",\"a/b~c\"],\"z\":true},\"\ud83d\ude00\":\"grinning-face\",\"\ue000\":\"bmp-private-use\"}",
+      "expectedSha256": "584fd02c144042c410c3641abb6ceb078b55383ef0e3fd5ab8b9d68e565e1d63"
+    },
+    {
+      "name": "domain_separation_idempotency",
+      "domain": "action_ledger.idempotency.v1",
+      "input": {
+        "ticket": 42,
+        "action": "gorgias.note.add"
+      },
+      "expectedCanonical": "{\"action\":\"gorgias.note.add\",\"ticket\":42}",
+      "expectedSha256": "763870053f9dcba09f57e66c7203ceda0b4326e703ba874030b09a44486601b7"
+    }
+  ],
+  "subjectRefs": {
+    "masterSecret": "golden-vector-secret-at-least-32-bytes!!",
+    "expectedPepper": "bb3d8c7514d5a24f16a3a4982d8648a06f25ba95b0e04c145f06568f43ab266f",
+    "cases": [
+      {
+        "orgId": "org_01",
+        "rawSubject": "customer:42",
+        "expectedSubjectRef": "subj_106750cc2b6c0428eaa4ea6f32350bf7"
+      },
+      {
+        "orgId": "org_02",
+        "rawSubject": "customer:42",
+        "expectedSubjectRef": "subj_050c822b3c3ff204f633c748a4b18b53"
+      }
+    ]
+  },
+  "warrants": {
+    "secret": "golden-vector-secret-at-least-32-bytes!!",
+    "valid": {
+      "claims": {
+        "warrantId": "war_01test00000000000000000000",
+        "actionId": "act_01test00000000000000000000",
+        "orgId": "org_01",
+        "agentId": "agt_01",
+        "action": "gorgias.note.add",
+        "payloadSha256": "1218b95455fc689f25a2ce424d3bc93488aec3e1739e71bc2db024f4e7c172af",
+        "issuedAt": "2026-12-13T12:00:00.000Z",
+        "expiresAt": "2026-12-13T12:15:00.000Z"
+      },
+      "expectedToken": "war_v1.eyJhY3Rpb24iOiJnb3JnaWFzLm5vdGUuYWRkIiwiYWN0aW9uSWQiOiJhY3RfMDF0ZXN0MDAwMDAwMDAwMDAwMDAwMDAwMDAiLCJhZ2VudElkIjoiYWd0XzAxIiwiZXhwaXJlc0F0IjoiMjAyNi0xMi0xM1QxMjoxNTowMC4wMDBaIiwiaXNzdWVkQXQiOiIyMDI2LTEyLTEzVDEyOjAwOjAwLjAwMFoiLCJvcmdJZCI6Im9yZ18wMSIsInBheWxvYWRTaGEyNTYiOiIxMjE4Yjk1NDU1ZmM2ODlmMjVhMmNlNDI0ZDNiYzkzNDg4YWVjM2UxNzM5ZTcxYmMyZGIwMjRmNGU3YzE3MmFmIiwid2FycmFudElkIjoid2FyXzAxdGVzdDAwMDAwMDAwMDAwMDAwMDAwMDAwIn0.eYtLqVhMG5uYQxV2GakSlvWWNZZNYlzms4x_8zCCRrA",
+      "verifyNow": "2026-12-13T12:05:00.000Z"
+    },
+    "invalidCases": [
+      {
+        "name": "tampered_signature",
+        "token": "war_v1.eyJhY3Rpb24iOiJnb3JnaWFzLm5vdGUuYWRkIiwiYWN0aW9uSWQiOiJhY3RfMDF0ZXN0MDAwMDAwMDAwMDAwMDAwMDAwMDAiLCJhZ2VudElkIjoiYWd0XzAxIiwiZXhwaXJlc0F0IjoiMjAyNi0xMi0xM1QxMjoxNTowMC4wMDBaIiwiaXNzdWVkQXQiOiIyMDI2LTEyLTEzVDEyOjAwOjAwLjAwMFoiLCJvcmdJZCI6Im9yZ18wMSIsInBheWxvYWRTaGEyNTYiOiIxMjE4Yjk1NDU1ZmM2ODlmMjVhMmNlNDI0ZDNiYzkzNDg4YWVjM2UxNzM5ZTcxYmMyZGIwMjRmNGU3YzE3MmFmIiwid2FycmFudElkIjoid2FyXzAxdGVzdDAwMDAwMDAwMDAwMDAwMDAwMDAwIn0.eYtLqVhMG5uYQxV2GakSlvWWNZZNYlzms4x_8zCCRsA",
+        "now": "2026-12-13T12:05:00.000Z",
+        "expectedReason": "invalid_signature"
+      },
+      {
+        "name": "expired_warrant",
+        "token": "war_v1.eyJhY3Rpb24iOiJnb3JnaWFzLm5vdGUuYWRkIiwiYWN0aW9uSWQiOiJhY3RfMDF0ZXN0MDAwMDAwMDAwMDAwMDAwMDAwMDAiLCJhZ2VudElkIjoiYWd0XzAxIiwiZXhwaXJlc0F0IjoiMjAyNi0xMi0xM1QxMjoxNTowMC4wMDBaIiwiaXNzdWVkQXQiOiIyMDI2LTEyLTEzVDEyOjAwOjAwLjAwMFoiLCJvcmdJZCI6Im9yZ18wMSIsInBheWxvYWRTaGEyNTYiOiIxMjE4Yjk1NDU1ZmM2ODlmMjVhMmNlNDI0ZDNiYzkzNDg4YWVjM2UxNzM5ZTcxYmMyZGIwMjRmNGU3YzE3MmFmIiwid2FycmFudElkIjoid2FyXzAxdGVzdDAwMDAwMDAwMDAwMDAwMDAwMDAwIn0.eYtLqVhMG5uYQxV2GakSlvWWNZZNYlzms4x_8zCCRrA",
+        "now": "2026-12-13T12:15:00.000Z",
+        "expectedReason": "warrant_expired"
+      },
+      {
+        "name": "org_mismatch",
+        "token": "war_v1.eyJhY3Rpb24iOiJnb3JnaWFzLm5vdGUuYWRkIiwiYWN0aW9uSWQiOiJhY3RfMDF0ZXN0MDAwMDAwMDAwMDAwMDAwMDAwMDAiLCJhZ2VudElkIjoiYWd0XzAxIiwiZXhwaXJlc0F0IjoiMjAyNi0xMi0xM1QxMjoxNTowMC4wMDBaIiwiaXNzdWVkQXQiOiIyMDI2LTEyLTEzVDEyOjAwOjAwLjAwMFoiLCJvcmdJZCI6Im9yZ18wMSIsInBheWxvYWRTaGEyNTYiOiIxMjE4Yjk1NDU1ZmM2ODlmMjVhMmNlNDI0ZDNiYzkzNDg4YWVjM2UxNzM5ZTcxYmMyZGIwMjRmNGU3YzE3MmFmIiwid2FycmFudElkIjoid2FyXzAxdGVzdDAwMDAwMDAwMDAwMDAwMDAwMDAwIn0.eYtLqVhMG5uYQxV2GakSlvWWNZZNYlzms4x_8zCCRrA",
+        "now": "2026-12-13T12:05:00.000Z",
+        "expectedOrgId": "org_other",
+        "expectedReason": "org_mismatch"
+      },
+      {
+        "name": "agent_mismatch",
+        "token": "war_v1.eyJhY3Rpb24iOiJnb3JnaWFzLm5vdGUuYWRkIiwiYWN0aW9uSWQiOiJhY3RfMDF0ZXN0MDAwMDAwMDAwMDAwMDAwMDAwMDAiLCJhZ2VudElkIjoiYWd0XzAxIiwiZXhwaXJlc0F0IjoiMjAyNi0xMi0xM1QxMjoxNTowMC4wMDBaIiwiaXNzdWVkQXQiOiIyMDI2LTEyLTEzVDEyOjAwOjAwLjAwMFoiLCJvcmdJZCI6Im9yZ18wMSIsInBheWxvYWRTaGEyNTYiOiIxMjE4Yjk1NDU1ZmM2ODlmMjVhMmNlNDI0ZDNiYzkzNDg4YWVjM2UxNzM5ZTcxYmMyZGIwMjRmNGU3YzE3MmFmIiwid2FycmFudElkIjoid2FyXzAxdGVzdDAwMDAwMDAwMDAwMDAwMDAwMDAwIn0.eYtLqVhMG5uYQxV2GakSlvWWNZZNYlzms4x_8zCCRrA",
+        "now": "2026-12-13T12:05:00.000Z",
+        "expectedAgentId": "agt_other",
+        "expectedReason": "agent_id_mismatch"
+      },
+      {
+        "name": "payload_digest_mismatch",
+        "token": "war_v1.eyJhY3Rpb24iOiJnb3JnaWFzLm5vdGUuYWRkIiwiYWN0aW9uSWQiOiJhY3RfMDF0ZXN0MDAwMDAwMDAwMDAwMDAwMDAwMDAiLCJhZ2VudElkIjoiYWd0XzAxIiwiZXhwaXJlc0F0IjoiMjAyNi0xMi0xM1QxMjoxNTowMC4wMDBaIiwiaXNzdWVkQXQiOiIyMDI2LTEyLTEzVDEyOjAwOjAwLjAwMFoiLCJvcmdJZCI6Im9yZ18wMSIsInBheWxvYWRTaGEyNTYiOiIxMjE4Yjk1NDU1ZmM2ODlmMjVhMmNlNDI0ZDNiYzkzNDg4YWVjM2UxNzM5ZTcxYmMyZGIwMjRmNGU3YzE3MmFmIiwid2FycmFudElkIjoid2FyXzAxdGVzdDAwMDAwMDAwMDAwMDAwMDAwMDAwIn0.eYtLqVhMG5uYQxV2GakSlvWWNZZNYlzms4x_8zCCRrA",
+        "now": "2026-12-13T12:05:00.000Z",
+        "expectedPayloadSha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "expectedReason": "payload_digest_mismatch"
+      }
+    ]
+  },
+  "receiptChains": {
+    "valid": {
+      "orgId": "org_01",
+      "expectedHeadSeq": 3,
+      "expectedHeadHash": "2432f2cfc5705a4c944e8508c8b997356a3461ca5a2aee3cc3e49878ac8cd6cb",
+      "receipts": [
+        {
+          "id": "rcpt_01test00000000000000000000",
+          "orgId": "org_01",
+          "seq": 1,
+          "verb": "action.proposed",
+          "actionId": "act_01test00000000000000000000",
+          "actorType": "agent",
+          "actorId": "agt_01",
+          "payloadSha256": "1218b95455fc689f25a2ce424d3bc93488aec3e1739e71bc2db024f4e7c172af",
+          "subjectRef": null,
+          "bodyDigest": "83913e165af803dc47e52c4c6103169660fac68d10baf613321b3e0b5005ebdb",
+          "createdAt": "2026-12-13T12:00:00.000Z",
+          "prevHash": "0000000000000000000000000000000000000000000000000000000000000000",
+          "body": {
+            "action": "gorgias.note.add"
+          },
+          "hash": "7bc9f0f191c7c891d61ebd773e6801b8257e32f4357bfeb4d2f79ba3a4c28282"
+        },
+        {
+          "id": "rcpt_01test00000000000000000001",
+          "orgId": "org_01",
+          "seq": 2,
+          "verb": "action.approved",
+          "actionId": "act_01test00000000000000000000",
+          "actorType": "human",
+          "actorId": "usr_01",
+          "payloadSha256": "1218b95455fc689f25a2ce424d3bc93488aec3e1739e71bc2db024f4e7c172af",
+          "subjectRef": "subj_106750cc2b6c0428eaa4ea6f32350bf7",
+          "bodyDigest": "44054a0854c697a23a13d835ce1bf8902297031c8172f344ad551125f8827d68",
+          "createdAt": "2026-12-13T12:01:00.000Z",
+          "prevHash": "7bc9f0f191c7c891d61ebd773e6801b8257e32f4357bfeb4d2f79ba3a4c28282",
+          "body": {
+            "channel": "cockpit",
+            "verdict": "approve"
+          },
+          "hash": "ac9f131e67334d19d6dedd958881cf9e170efc232d04c2c4d5066dead90f3857"
+        },
+        {
+          "id": "rcpt_01test00000000000000000002",
+          "orgId": "org_01",
+          "seq": 3,
+          "verb": "action.succeeded",
+          "actionId": "act_01test00000000000000000000",
+          "actorType": "agent",
+          "actorId": "agt_01",
+          "payloadSha256": "1218b95455fc689f25a2ce424d3bc93488aec3e1739e71bc2db024f4e7c172af",
+          "subjectRef": "subj_106750cc2b6c0428eaa4ea6f32350bf7",
+          "bodyDigest": "eae91e50dc4fde7936603adac1e5e545cc42fef7688f45fea064815d4534c91d",
+          "createdAt": "2026-12-13T12:02:00.000Z",
+          "prevHash": "ac9f131e67334d19d6dedd958881cf9e170efc232d04c2c4d5066dead90f3857",
+          "body": {
+            "outcome": "succeeded",
+            "providerRef": "note_99"
+          },
+          "hash": "2432f2cfc5705a4c944e8508c8b997356a3461ca5a2aee3cc3e49878ac8cd6cb"
+        }
+      ]
+    },
+    "invalidCases": [
+      {
+        "name": "tampered_body",
+        "expectedReason": "body_digest_mismatch",
+        "receipts": [
+          {
+            "id": "rcpt_01test00000000000000000000",
+            "orgId": "org_01",
+            "seq": 1,
+            "verb": "action.proposed",
+            "actionId": "act_01test00000000000000000000",
+            "actorType": "agent",
+            "actorId": "agt_01",
+            "payloadSha256": "1218b95455fc689f25a2ce424d3bc93488aec3e1739e71bc2db024f4e7c172af",
+            "subjectRef": null,
+            "bodyDigest": "83913e165af803dc47e52c4c6103169660fac68d10baf613321b3e0b5005ebdb",
+            "createdAt": "2026-12-13T12:00:00.000Z",
+            "prevHash": "0000000000000000000000000000000000000000000000000000000000000000",
+            "body": {
+              "action": "gorgias.note.add"
+            },
+            "hash": "7bc9f0f191c7c891d61ebd773e6801b8257e32f4357bfeb4d2f79ba3a4c28282"
+          },
+          {
+            "id": "rcpt_01test00000000000000000001",
+            "orgId": "org_01",
+            "seq": 2,
+            "verb": "action.approved",
+            "actionId": "act_01test00000000000000000000",
+            "actorType": "human",
+            "actorId": "usr_01",
+            "payloadSha256": "1218b95455fc689f25a2ce424d3bc93488aec3e1739e71bc2db024f4e7c172af",
+            "subjectRef": "subj_106750cc2b6c0428eaa4ea6f32350bf7",
+            "bodyDigest": "44054a0854c697a23a13d835ce1bf8902297031c8172f344ad551125f8827d68",
+            "createdAt": "2026-12-13T12:01:00.000Z",
+            "prevHash": "7bc9f0f191c7c891d61ebd773e6801b8257e32f4357bfeb4d2f79ba3a4c28282",
+            "body": {
+              "channel": "cockpit",
+              "verdict": "decline"
+            },
+            "hash": "ac9f131e67334d19d6dedd958881cf9e170efc232d04c2c4d5066dead90f3857"
+          },
+          {
+            "id": "rcpt_01test00000000000000000002",
+            "orgId": "org_01",
+            "seq": 3,
+            "verb": "action.succeeded",
+            "actionId": "act_01test00000000000000000000",
+            "actorType": "agent",
+            "actorId": "agt_01",
+            "payloadSha256": "1218b95455fc689f25a2ce424d3bc93488aec3e1739e71bc2db024f4e7c172af",
+            "subjectRef": "subj_106750cc2b6c0428eaa4ea6f32350bf7",
+            "bodyDigest": "eae91e50dc4fde7936603adac1e5e545cc42fef7688f45fea064815d4534c91d",
+            "createdAt": "2026-12-13T12:02:00.000Z",
+            "prevHash": "ac9f131e67334d19d6dedd958881cf9e170efc232d04c2c4d5066dead90f3857",
+            "body": {
+              "outcome": "succeeded",
+              "providerRef": "note_99"
+            },
+            "hash": "2432f2cfc5705a4c944e8508c8b997356a3461ca5a2aee3cc3e49878ac8cd6cb"
+          }
+        ]
+      },
+      {
+        "name": "broken_prev_hash",
+        "expectedReason": "prev_hash_mismatch",
+        "receipts": [
+          {
+            "id": "rcpt_01test00000000000000000000",
+            "orgId": "org_01",
+            "seq": 1,
+            "verb": "action.proposed",
+            "actionId": "act_01test00000000000000000000",
+            "actorType": "agent",
+            "actorId": "agt_01",
+            "payloadSha256": "1218b95455fc689f25a2ce424d3bc93488aec3e1739e71bc2db024f4e7c172af",
+            "subjectRef": null,
+            "bodyDigest": "83913e165af803dc47e52c4c6103169660fac68d10baf613321b3e0b5005ebdb",
+            "createdAt": "2026-12-13T12:00:00.000Z",
+            "prevHash": "0000000000000000000000000000000000000000000000000000000000000000",
+            "body": {
+              "action": "gorgias.note.add"
+            },
+            "hash": "7bc9f0f191c7c891d61ebd773e6801b8257e32f4357bfeb4d2f79ba3a4c28282"
+          },
+          {
+            "id": "rcpt_01test00000000000000000001",
+            "orgId": "org_01",
+            "seq": 2,
+            "verb": "action.approved",
+            "actionId": "act_01test00000000000000000000",
+            "actorType": "human",
+            "actorId": "usr_01",
+            "payloadSha256": "1218b95455fc689f25a2ce424d3bc93488aec3e1739e71bc2db024f4e7c172af",
+            "subjectRef": "subj_106750cc2b6c0428eaa4ea6f32350bf7",
+            "bodyDigest": "44054a0854c697a23a13d835ce1bf8902297031c8172f344ad551125f8827d68",
+            "createdAt": "2026-12-13T12:01:00.000Z",
+            "prevHash": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "body": {
+              "channel": "cockpit",
+              "verdict": "approve"
+            },
+            "hash": "ac9f131e67334d19d6dedd958881cf9e170efc232d04c2c4d5066dead90f3857"
+          },
+          {
+            "id": "rcpt_01test00000000000000000002",
+            "orgId": "org_01",
+            "seq": 3,
+            "verb": "action.succeeded",
+            "actionId": "act_01test00000000000000000000",
+            "actorType": "agent",
+            "actorId": "agt_01",
+            "payloadSha256": "1218b95455fc689f25a2ce424d3bc93488aec3e1739e71bc2db024f4e7c172af",
+            "subjectRef": "subj_106750cc2b6c0428eaa4ea6f32350bf7",
+            "bodyDigest": "eae91e50dc4fde7936603adac1e5e545cc42fef7688f45fea064815d4534c91d",
+            "createdAt": "2026-12-13T12:02:00.000Z",
+            "prevHash": "ac9f131e67334d19d6dedd958881cf9e170efc232d04c2c4d5066dead90f3857",
+            "body": {
+              "outcome": "succeeded",
+              "providerRef": "note_99"
+            },
+            "hash": "2432f2cfc5705a4c944e8508c8b997356a3461ca5a2aee3cc3e49878ac8cd6cb"
+          }
+        ]
+      },
+      {
+        "name": "seq_gap",
+        "expectedReason": "seq_gap:expected_2",
+        "receipts": [
+          {
+            "id": "rcpt_01test00000000000000000000",
+            "orgId": "org_01",
+            "seq": 1,
+            "verb": "action.proposed",
+            "actionId": "act_01test00000000000000000000",
+            "actorType": "agent",
+            "actorId": "agt_01",
+            "payloadSha256": "1218b95455fc689f25a2ce424d3bc93488aec3e1739e71bc2db024f4e7c172af",
+            "subjectRef": null,
+            "bodyDigest": "83913e165af803dc47e52c4c6103169660fac68d10baf613321b3e0b5005ebdb",
+            "createdAt": "2026-12-13T12:00:00.000Z",
+            "prevHash": "0000000000000000000000000000000000000000000000000000000000000000",
+            "body": {
+              "action": "gorgias.note.add"
+            },
+            "hash": "7bc9f0f191c7c891d61ebd773e6801b8257e32f4357bfeb4d2f79ba3a4c28282"
+          },
+          {
+            "id": "rcpt_01test00000000000000000002",
+            "orgId": "org_01",
+            "seq": 3,
+            "verb": "action.succeeded",
+            "actionId": "act_01test00000000000000000000",
+            "actorType": "agent",
+            "actorId": "agt_01",
+            "payloadSha256": "1218b95455fc689f25a2ce424d3bc93488aec3e1739e71bc2db024f4e7c172af",
+            "subjectRef": "subj_106750cc2b6c0428eaa4ea6f32350bf7",
+            "bodyDigest": "eae91e50dc4fde7936603adac1e5e545cc42fef7688f45fea064815d4534c91d",
+            "createdAt": "2026-12-13T12:02:00.000Z",
+            "prevHash": "ac9f131e67334d19d6dedd958881cf9e170efc232d04c2c4d5066dead90f3857",
+            "body": {
+              "outcome": "succeeded",
+              "providerRef": "note_99"
+            },
+            "hash": "2432f2cfc5705a4c944e8508c8b997356a3461ca5a2aee3cc3e49878ac8cd6cb"
+          }
+        ]
+      },
+      {
+        "name": "cross_org_splice",
+        "expectedReason": "org_mismatch:org_02!=org_01",
+        "receipts": [
+          {
+            "id": "rcpt_01test00000000000000000000",
+            "orgId": "org_01",
+            "seq": 1,
+            "verb": "action.proposed",
+            "actionId": "act_01test00000000000000000000",
+            "actorType": "agent",
+            "actorId": "agt_01",
+            "payloadSha256": "1218b95455fc689f25a2ce424d3bc93488aec3e1739e71bc2db024f4e7c172af",
+            "subjectRef": null,
+            "bodyDigest": "83913e165af803dc47e52c4c6103169660fac68d10baf613321b3e0b5005ebdb",
+            "createdAt": "2026-12-13T12:00:00.000Z",
+            "prevHash": "0000000000000000000000000000000000000000000000000000000000000000",
+            "body": {
+              "action": "gorgias.note.add"
+            },
+            "hash": "7bc9f0f191c7c891d61ebd773e6801b8257e32f4357bfeb4d2f79ba3a4c28282"
+          },
+          {
+            "id": "rcpt_01test00000000000000000001",
+            "orgId": "org_02",
+            "seq": 2,
+            "verb": "action.approved",
+            "actionId": "act_01test00000000000000000000",
+            "actorType": "human",
+            "actorId": "usr_01",
+            "payloadSha256": "1218b95455fc689f25a2ce424d3bc93488aec3e1739e71bc2db024f4e7c172af",
+            "subjectRef": "subj_106750cc2b6c0428eaa4ea6f32350bf7",
+            "bodyDigest": "44054a0854c697a23a13d835ce1bf8902297031c8172f344ad551125f8827d68",
+            "createdAt": "2026-12-13T12:01:00.000Z",
+            "prevHash": "7bc9f0f191c7c891d61ebd773e6801b8257e32f4357bfeb4d2f79ba3a4c28282",
+            "body": {
+              "channel": "cockpit",
+              "verdict": "approve"
+            },
+            "hash": "ac9f131e67334d19d6dedd958881cf9e170efc232d04c2c4d5066dead90f3857"
+          }
+        ]
+      },
+      {
+        "name": "tampered_envelope",
+        "expectedReason": "envelope_hash_mismatch",
+        "receipts": [
+          {
+            "id": "rcpt_01test00000000000000000000",
+            "orgId": "org_01",
+            "seq": 1,
+            "verb": "action.proposed",
+            "actionId": "act_01test00000000000000000000",
+            "actorType": "agent",
+            "actorId": "agt_01",
+            "payloadSha256": "1218b95455fc689f25a2ce424d3bc93488aec3e1739e71bc2db024f4e7c172af",
+            "subjectRef": null,
+            "bodyDigest": "83913e165af803dc47e52c4c6103169660fac68d10baf613321b3e0b5005ebdb",
+            "createdAt": "2026-12-13T12:00:00.000Z",
+            "prevHash": "0000000000000000000000000000000000000000000000000000000000000000",
+            "body": {
+              "action": "gorgias.note.add"
+            },
+            "hash": "7bc9f0f191c7c891d61ebd773e6801b8257e32f4357bfeb4d2f79ba3a4c28282"
+          },
+          {
+            "id": "rcpt_01test00000000000000000001",
+            "orgId": "org_01",
+            "seq": 2,
+            "verb": "action.approved",
+            "actionId": "act_01test00000000000000000000",
+            "actorType": "human",
+            "actorId": "usr_tampered",
+            "payloadSha256": "1218b95455fc689f25a2ce424d3bc93488aec3e1739e71bc2db024f4e7c172af",
+            "subjectRef": "subj_106750cc2b6c0428eaa4ea6f32350bf7",
+            "bodyDigest": "44054a0854c697a23a13d835ce1bf8902297031c8172f344ad551125f8827d68",
+            "createdAt": "2026-12-13T12:01:00.000Z",
+            "prevHash": "7bc9f0f191c7c891d61ebd773e6801b8257e32f4357bfeb4d2f79ba3a4c28282",
+            "body": {
+              "channel": "cockpit",
+              "verdict": "approve"
+            },
+            "hash": "ac9f131e67334d19d6dedd958881cf9e170efc232d04c2c4d5066dead90f3857"
+          },
+          {
+            "id": "rcpt_01test00000000000000000002",
+            "orgId": "org_01",
+            "seq": 3,
+            "verb": "action.succeeded",
+            "actionId": "act_01test00000000000000000000",
+            "actorType": "agent",
+            "actorId": "agt_01",
+            "payloadSha256": "1218b95455fc689f25a2ce424d3bc93488aec3e1739e71bc2db024f4e7c172af",
+            "subjectRef": "subj_106750cc2b6c0428eaa4ea6f32350bf7",
+            "bodyDigest": "eae91e50dc4fde7936603adac1e5e545cc42fef7688f45fea064815d4534c91d",
+            "createdAt": "2026-12-13T12:02:00.000Z",
+            "prevHash": "ac9f131e67334d19d6dedd958881cf9e170efc232d04c2c4d5066dead90f3857",
+            "body": {
+              "outcome": "succeeded",
+              "providerRef": "note_99"
+            },
+            "hash": "2432f2cfc5705a4c944e8508c8b997356a3461ca5a2aee3cc3e49878ac8cd6cb"
+          }
+        ]
+      }
+    ]
+  }
+}
