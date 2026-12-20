@@ -37,7 +37,7 @@ function safePattern(pattern: string): boolean {
 }
 
 function matchesFormat(value: string, format: string): boolean {
-  if (format === 'uuid') return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+  if (format === 'uuid') return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
   if (format === 'uri') {
     if (!/^[A-Za-z][A-Za-z0-9+.-]*:\S+$/.test(value) || /%(?![0-9a-f]{2})/i.test(value)) return false;
     try { const url = new URL(value); return Boolean(url.hostname || (!value.slice(value.indexOf(':') + 1).startsWith('//') && url.pathname)); } catch { return false; }

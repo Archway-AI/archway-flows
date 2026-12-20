@@ -15,6 +15,7 @@
   "dependencies": {
     "@archwayai/flows-config": "workspace:*",
     "@archwayai/flows-db": "workspace:*",
+    "@archwayai/flows-extensions": "workspace:*",
     "@hono/node-server": "^1.14.0",
     "hono": "^4.7.0",
     "pg": "^8.14.0"

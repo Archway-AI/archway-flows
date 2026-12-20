@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import type { Pool } from 'pg';
-import { applyControlPlaneSchema, assertNonPrivilegedRuntimeRole, createPool, lookupSubscriptionByTokenHash, withOrgTx } from '../dist/index.js';
+import { applyControlPlaneSchema, assertNonPrivilegedRuntimeRole, createPool, lookupSubscriptionByTokenHash, withOrgTx, RunsRepository } from '../dist/index.js';
 
 const url = process.env.FLOWS_TEST_DATABASE_URL ?? process.env.DATABASE_URL ?? 'postgres://flows_admin:flows_dev_password@127.0.0.1:15439/archway_flows_dev';
 const password = process.env.FLOWS_TEST_APP_PASSWORD ?? 'flows_test_app_password_2026';
@@ -27,6 +27,12 @@ test('Postgres 18 enforces tenant isolation and immutable records', async (t) =>
       const schema = await admin.query("SELECT to_regclass('public.fl_flows') AS table_name");
       if (!schema.rows[0].table_name) throw new Error('flows_app already exists but this database has not been initialized; use an isolated cluster or explicitly set FLOWS_TEST_BOOTSTRAP=1 to reset its password and initialize it');
     }
+    const migration = await admin.query(`SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='fl_runs' AND column_name IN ('person_key', 'cancel_on_withdrawal', 'is_error_handler')`);
+    assert.equal(migration.rowCount, 3, '0002 migration must be applied');
+    assert.equal((await admin.query("SELECT to_regclass('public.idx_fl_runs_active_person_withdrawal') AS index_name")).rows[0].index_name, 'idx_fl_runs_active_person_withdrawal');
+    const rls = await admin.query("SELECT relname, relrowsecurity, relforcerowsecurity FROM pg_class WHERE oid = ANY($1::regclass[])", [tables.map(table => `public.${table}`)]);
+    assert.equal(rls.rowCount, tables.length);
+    for (const row of rls.rows) assert.ok(row.relrowsecurity && row.relforcerowsecurity, row.relname);
     const runtimeUrl = new URL(url);
     runtimeUrl.username = 'flows_app';
     runtimeUrl.password = password;
@@ -47,7 +53,12 @@ test('Postgres 18 enforces tenant isolation and immutable records', async (t) =>
           await c.query('INSERT INTO fl_flows (id,org_id,slug,title) VALUES ($1,$2,$3,$4)', [id.flow, org, `flow-${suffix}`, 'test']);
           await c.query("INSERT INTO fl_flow_versions (id,org_id,flow_id,version_num,definition_json,content_sha256,published_by) VALUES ($1,$2,$3,1,'{}','hash','test')", [id.version, org, id.flow]);
           await c.query("INSERT INTO fl_trigger_subscriptions (id,org_id,flow_id,flow_version_id,trigger_kind,subscription_token_hash) VALUES ($1,$2,$3,$4,'webhook',$5)", [id.sub, org, id.flow, id.version, id.token]);
-          await c.query("INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status) VALUES ($1,$2,$3,$4,$5,'run','running')", [id.run, org, id.flow, id.version, `wf_${org}`]);
+          const runs = new RunsRepository(c);
+          const inserted = await runs.insert({ id: id.run, org_id: org, flow_id: id.flow, flow_version_id: id.version, workflow_id: `wf_${org}`, run_id: 'run', status: 'running', person_key: `person_${org}`, cancel_on_withdrawal: true, is_error_handler: false });
+          assert.equal(inserted.person_key, `person_${org}`);
+          assert.equal(inserted.cancel_on_withdrawal, true);
+          assert.equal(inserted.is_error_handler, false);
+          assert.ok((await runs.list()).some(run => run.id === id.run));
           await c.query("INSERT INTO fl_run_steps (id,org_id,run_record_id,node_id,status) VALUES ($1,$2,$3,'node','running')", [id.step, org, id.run]);
           await c.query("INSERT INTO fl_state_kv (org_id,namespace,key,value_json) VALUES ($1,'ns','key','{}')", [org]);
           await c.query("INSERT INTO fl_dedupe_keys (org_id,scope,dedupe_key) VALUES ($1,'scope','key')", [org]);
@@ -121,6 +132,9 @@ test('Postgres 18 enforces tenant isolation and immutable records', async (t) =>
         /fl_flows_org_id_valid|check constraint/,
       );
       await withOrgTx(pool, orgA, async (c) => {
+        const visibleRuns = await new RunsRepository(c).list();
+        assert.ok(visibleRuns.some(run => run.org_id === orgA && run.person_key === `person_${orgA}`));
+        assert.ok(visibleRuns.every(run => run.org_id === orgA));
         for (const table of tables) {
           assert.equal((await c.query(`SELECT * FROM ${table} WHERE org_id=$1`, [orgB])).rowCount, 0, table);
           if (!['fl_flow_versions', 'fl_config_revisions'].includes(table)) {
@@ -199,4 +213,18 @@ test('assertNonPrivilegedRuntimeRole rejects unsafe roles and missing tables', a
   await assert.rejects(assertNonPrivilegedRuntimeRole(unsafePool), /Runtime role must not be privileged/);
   const safePool = { query: async () => ({ rows: [{ safe: true }] }) } as unknown as Pool;
   await assertNonPrivilegedRuntimeRole(safePool);
+});
+
+
+test('bootstrap applies migrations before refreshing app role grants in one transaction', async () => {
+  const statements: string[] = [];
+  const client = { async query(sql: string) { statements.push(sql); return { rows: [] }; }, release() {} };
+  const pool = { async connect() { return client; } } as unknown as Pool;
+  await applyControlPlaneSchema(pool, { appPassword: 'test-password' });
+  assert.equal(statements[0], 'BEGIN');
+  const schemaIndex = statements.findIndex(sql => sql.includes('CREATE TABLE IF NOT EXISTS public.fl_runs'));
+  const migrationIndex = statements.findIndex(sql => sql.includes('idx_fl_runs_active_person_withdrawal'));
+  const setupIndex = statements.findIndex(sql => sql.includes('flows.app_password') && !sql.startsWith('SELECT set_config'));
+  assert.ok(schemaIndex > 0 && migrationIndex > schemaIndex && setupIndex > migrationIndex);
+  assert.equal(statements.at(-1), 'COMMIT');
 });

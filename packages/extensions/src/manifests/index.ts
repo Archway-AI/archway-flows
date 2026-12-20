@@ -7,6 +7,7 @@ export const COMMERCE_EXTENSION_MANIFEST = commerce;
 export const SUBSCRIPTIONS_EXTENSION_MANIFEST = subscriptions;
 export const REVIEWS_EXTENSION_MANIFEST = reviews;
 export const BUILTIN_ESTATE_MANIFESTS = [commerce, subscriptions, reviews] as const;
+export const ESTATE_EXTENSION_MANIFESTS = BUILTIN_ESTATE_MANIFESTS;
 export function createEstateExtensionRegistry(): ExtensionRegistry {
   const registry = new ExtensionRegistry();
   for (const manifest of BUILTIN_ESTATE_MANIFESTS) {

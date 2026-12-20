@@ -128,3 +128,61 @@ test('live apply stops when the plan fails', async () => {
   assert.equal(calls, 1);
   assert.equal(JSON.parse(captured.out()).code, 'VALIDATION_ERROR');
 });
+
+test('test command simulates estate flows, accepts trigger input, and rejects invalid flows', async () => {
+  for (const name of ['commerce-unfulfilled-order-followup', 'reviews-sla-escalation', 'subscriptions-dunning-escalation']) {
+    const path = fileURLToPath(new URL(`../../../examples/extensions/${name}.flow.json`, import.meta.url));
+    const result = capture();
+    assert.equal(await runCli(['test', path, '--dry-run'], result.io), 0);
+    assert.equal(JSON.parse(result.out()).executedExternalWrites, 0);
+  }
+  const flowPath = join(dir, 'sim-flow.json');
+  const triggerPath = join(dir, 'trigger.json');
+  await writeFile(flowPath, JSON.stringify({ schema: 'archway.flows.definition.v1', slug: 'sim-flow', title: 'Simulation', tenant: { connectProfileSlug: 'store-primary' }, trigger: { id: 'start', type: 'manual' }, nodes: [{ id: 'done', type: 'noop', output: { $expr: 'trigger.name' } }], edges: [{ from: 'start', port: 'out', to: 'done' }] }));
+  await writeFile(triggerPath, JSON.stringify({ name: 'Ada' }));
+  const result = capture();
+  assert.equal(await runCli(['test', flowPath, '--trigger', triggerPath], result.io), 0);
+  assert.equal(JSON.parse(result.out()).steps[0].output, 'Ada');
+  await writeFile(flowPath, '{}');
+  const invalid = capture();
+  assert.equal(await runCli(['test', flowPath], invalid.io), 1);
+  assert.equal(JSON.parse(invalid.out()).ok, false);
+});
+
+test('replay reports policy refusal and supports explicit override', async () => {
+  for (const override of [false, true]) {
+    const result = capture();
+    result.io.fetch = async (url, request) => {
+      assert.equal(new URL(url.toString()).pathname, '/v1/runs/run_id/replay');
+      assert.deepEqual(JSON.parse(String(request?.body)), { fromNodeId: 'step', ...(override ? { overridePolicy: true } : {}) });
+      return Response.json(override ? { ok: true, run_id: 'new-run' } : { ok: false, code: 'REPLAY_NON_IDEMPOTENT_REFUSED' }, { status: override ? 201 : 409 });
+    };
+    assert.equal(await runCli(['replay', 'run_id', '--from', 'step', '--api', 'http://localhost/', ...(override ? ['--override-policy'] : [])], result.io), override ? 0 : 1);
+    assert.equal(JSON.parse(result.out()).ok, override);
+    if (!override) assert.match(result.err(), /Replay refused/);
+  }
+});
+
+test('rejects incompatible or unsupported flags and unsafe replay identifiers before requests', async () => {
+  for (const args of [
+    ['apply', example, '--dry-run', '--live'], ['init', '--stdout', '--dry-run'],
+    ['test', example, '--override-policy'], ['plan', example, '--override-policy'],
+    ['replay', '..', '--from', 'step'], ['replay', 'run/id', '--from', 'step'],
+  ]) {
+    const captured = capture(); let calls = 0;
+    captured.io.fetch = async () => { calls++; return Response.json({ ok: true }); };
+    assert.equal(await runCli([...args, '--api', 'https://example.test'], captured.io), 1);
+    assert.notEqual(captured.err(), '');
+    assert.equal(calls, 0);
+  }
+});
+
+test('HTTP errors preserve status and plain-text response for normal and plan requests', async () => {
+  for (const args of [['runs'], ['apply', example, '--live']]) {
+    const captured = capture();
+    captured.io.fetch = async () => new Response('service unavailable', { status: 503 });
+    assert.equal(await runCli([...args, '--api', 'https://example.test'], captured.io), 1);
+    assert.match(captured.out() + captured.err(), /503/);
+    assert.match(captured.out() + captured.err(), /service unavailable/);
+  }
+});

@@ -9,7 +9,7 @@ export interface FlowValidatorPort { validateFlow(definition: unknown): FlowVali
 const id = z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/);
 const slug = z.string().regex(/^[a-z][a-z0-9-]{1,62}$/);
 const triggerTypes = ['connections_event', 'webhook', 'schedule', 'manual', 'subflow', 'mcp_tool'] as const;
-const nodeTypes = ['branch', 'switch', 'connect_tool', 'query', 'refresh_entity', 'approval', 'wait', 'hold_until', 'transform', 'http_request', 'for_each', 'parallel', 'merge', 'subflow', 'code', 'agent', 'cli', 'respond_to_webhook', 'stop_and_error', 'noop'] as const;
+const nodeTypes = ['branch', 'switch', 'connect_tool', 'query', 'refresh_entity', 'approval', 'wait', 'hold_until', 'transform', 'http_request', 'for_each', 'parallel', 'merge', 'subflow', 'code', 'agent', 'cli', 'respond_to_webhook', 'stop_and_error', 'noop', 'split_out', 'aggregate', 'sort', 'limit', 'dedupe', 'compare_datasets'] as const;
 const record = z.record(z.unknown());
 export const flowDefinitionSchema = z.object({
   schema: z.literal('archway.flows.definition.v1'), slug, title: z.string().min(1).max(160),
@@ -82,10 +82,42 @@ export class PureTsFlowValidator implements FlowValidatorPort {
       for (const issue of parsed.error.issues) add('R01_GRAPH_IDS_AND_PORTS', '$.' + issue.path.join('.'), issue.message);
       return { ok: false, findings };
     }
-    const flow = parsed.data;
+    const original = parsed.data;
+    const expandedNodes = [...original.nodes];
+    const expandedEdges = [...original.edges];
+    const nodeSchema = z.object({ id, type: z.enum(nodeTypes) }).passthrough();
+    const edgeSchema = z.object({ from: id, port: z.string().min(1).max(64), to: id }).strict();
+    const expandBody = (node: typeof original.nodes[number], path: string): void => {
+      if (node.type !== 'for_each' || node.body === undefined) return;
+      let children: unknown[]; let rawEdges: unknown[]; let entry: unknown;
+      if (Array.isArray(node.body)) {
+        children = node.body; rawEdges = []; entry = (children[0] as { id?: unknown } | undefined)?.id;
+        for (let i = 1; i < children.length; i++) rawEdges.push({ from: (children[i - 1] as { id?: unknown })?.id, port: 'out', to: (children[i] as { id?: unknown })?.id });
+      } else if (node.body && typeof node.body === 'object' && Array.isArray((node.body as Record<string, unknown>).nodes) && Array.isArray((node.body as Record<string, unknown>).edges)) {
+        const body = node.body as { nodes: unknown[]; edges: unknown[]; entry?: unknown };
+        children = body.nodes; rawEdges = body.edges; entry = body.entry;
+      } else { add('R01_GRAPH_IDS_AND_PORTS', path, 'Invalid inline loop body'); return; }
+      const childrenParsed = children.map((child, i) => {
+        const parsedChild = nodeSchema.safeParse(child);
+        if (!parsedChild.success) { add('R01_GRAPH_IDS_AND_PORTS', `${path}.nodes.${i}`, 'Invalid inline node'); return null; }
+        return parsedChild.data;
+      });
+      if (children.length && (typeof entry !== 'string' || !childrenParsed.some(child => child?.id === entry))) add('R01_GRAPH_IDS_AND_PORTS', path, 'Invalid inline entry');
+      else if (typeof entry === 'string') expandedEdges.push({ from: node.id, port: 'body', to: entry });
+      for (const [i, edge] of rawEdges.entries()) {
+        const parsedEdge = edgeSchema.safeParse(edge);
+        if (!parsedEdge.success) add('R01_GRAPH_IDS_AND_PORTS', `${path}.edges.${i}`, 'Invalid inline edge');
+        else if (!childrenParsed.some(child => child?.id === parsedEdge.data.from) || !childrenParsed.some(child => child?.id === parsedEdge.data.to)) add('R01_GRAPH_IDS_AND_PORTS', `${path}.edges.${i}`, 'Edge endpoint outside inline body');
+        else expandedEdges.push(parsedEdge.data);
+      }
+      for (const [i, child] of childrenParsed.entries()) if (child) { expandedNodes.push(child); expandBody(child, `${path}.nodes.${i}.body`); }
+    };
+    for (const [i, node] of original.nodes.entries()) expandBody(node, `$.nodes.${i}.body`);
+    const flow = { ...original, nodes: expandedNodes, edges: expandedEdges };
     const nodes = new Map(flow.nodes.map(n => [n.id, n]));
     const ids = new Set<string>([flow.trigger.id]);
-    flow.nodes.forEach((n, i) => { if (ids.has(n.id)) add('R01_GRAPH_IDS_AND_PORTS', `$.nodes.${i}.id`, 'Duplicate ID'); ids.add(n.id); });
+    if (['__proto__', 'constructor', 'prototype'].includes(flow.trigger.id)) add('R01_GRAPH_IDS_AND_PORTS', '$.trigger.id', 'Reserved ID');
+    flow.nodes.forEach((n, i) => { if (ids.has(n.id)) add('R01_GRAPH_IDS_AND_PORTS', `$.nodes.${i}.id`, 'Duplicate ID'); if (['__proto__', 'constructor', 'prototype'].includes(n.id)) add('R01_GRAPH_IDS_AND_PORTS', `$.nodes.${i}.id`, 'Reserved ID'); ids.add(n.id); });
     const outgoing = new Map<string, string[]>(); const incoming = new Map<string, string[]>();
     for (const [i, edge] of flow.edges.entries()) {
       if (!ids.has(edge.from) || !nodes.has(edge.to)) { add('R01_GRAPH_IDS_AND_PORTS', `$.edges.${i}`, 'Edge endpoint does not exist'); continue; }
@@ -145,9 +177,11 @@ export class PureTsFlowValidator implements FlowValidatorPort {
         }
         return !seen.has(n.id);
       });
-      inspect(n, path, n.id, inLoop);
-      for (const key of ['condition', 'filter']) if (n[key] !== undefined && !validateFilterAst(n[key])) add('R04_FILTER_AST', `${path}.${key}`, 'Invalid filter');
+      if (n.type === 'for_each' && n.body !== undefined) { const { body: _body, ...rest } = n; inspect(rest, path, n.id, inLoop); }
+      else inspect(n, path, n.id, inLoop);
+      for (const key of ['condition', 'filter']) if (n[key] !== undefined && !(key === 'condition' && n[key] !== null && typeof n[key] === 'object' && '$expr' in n[key]) && !validateFilterAst(n[key])) add('R04_FILTER_AST', `${path}.${key}`, 'Invalid filter');
       if (n.sideEffects === 'non_idempotent' && !(typeof n.idempotencyKey === 'string' && n.idempotencyKey.trim()) && !(n.idempotencyKey && typeof n.idempotencyKey === 'object' && '$expr' in n.idempotencyKey && typeof n.idempotencyKey.$expr === 'string' && n.idempotencyKey.$expr.trim())) add('R05_NON_IDEMPOTENT_KEY', path, 'Non-idempotent node requires idempotencyKey');
+      if ((n.type === 'query' || n.type === 'refresh_entity') && ((n.sideEffects !== undefined && n.sideEffects !== 'none') || typeof n.tool !== 'string' || !n.tool.trim() || typeof n.schemaHash !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(n.schemaHash) || ['args', 'params', 'query', 'input'].filter(key => n[key] !== undefined).length > 1)) add('R06_CONNECT_TOOL_SCHEMA_PIN', path, 'Read-only tool requires a tool name, schema pin, and at most one argument source');
       if (n.type === 'connect_tool' && (typeof n.schemaHash !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(n.schemaHash) || !n.args || typeof n.args !== 'object' || Array.isArray(n.args))) add('R06_CONNECT_TOOL_SCHEMA_PIN', path, 'Connect tool requires a schema pin and object arguments');
       if (n.type === 'parallel') {
         const branches = outgoing.get(n.id) ?? [];

@@ -43,7 +43,7 @@ async function fetchKeys(uri: string, fetcher: typeof fetch, timeoutMs: number):
   const load = async (): Promise<JsonWebKey[]> => {
   let response: Response;
   try { response = await fetcher(uri, { redirect: 'error', headers: { accept: 'application/json' }, signal: controller.signal }); } catch { throw new JwksUnavailable('JWKS network error'); }
-  if (response.status >= 500) throw new JwksUnavailable('JWKS server error');
+  if (response.status === 429 || response.status >= 500) throw new JwksUnavailable('JWKS server error');
   if (!response.ok || response.redirected || !response.body || !/^(?:application\/json|application\/jwk-set\+json)(?:\s*;|\s*$)/i.test(response.headers.get('content-type') ?? '') || Number(response.headers.get('content-length') ?? 0) > 262144) throw new InvalidJwks('Invalid JWKS response');
   const reader = response.body.getReader(); const chunks: Uint8Array[] = []; let size = 0;
   try { for (;;) { const item = await reader.read(); if (item.done) break; size += item.value.length; if (size > 262144) { await reader.cancel(); throw new Error('JWKS too large'); } chunks.push(item.value); } } finally { reader.releaseLock(); }

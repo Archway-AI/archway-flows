@@ -27,8 +27,9 @@ export async function withOrgTx<T>(pool: Pool, orgId: string, fn: (client: PoolC
 }
 
 export async function applyControlPlaneSchema(adminPool: Pool, options: { appRole?: string; appPassword: string }): Promise<void> {
-  const [schema, setup] = await Promise.all([
+  const [schema, runtime, setup] = await Promise.all([
     readFile(new URL('../../../sql/0001_init.sql', import.meta.url), 'utf8'),
+    readFile(new URL('../../../sql/0002_phase1_runtime.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/setup-app-role.sql', import.meta.url), 'utf8'),
   ]);
   const client = await adminPool.connect();
@@ -36,6 +37,7 @@ export async function applyControlPlaneSchema(adminPool: Pool, options: { appRol
   try {
     await client.query('BEGIN');
     await client.query(schema);
+    await client.query(runtime);
     await client.query("SELECT set_config('flows.app_role', $1, true), set_config('flows.app_password', $2, true)", [options.appRole ?? 'flows_app', options.appPassword]);
     await client.query(setup);
     await client.query('COMMIT');
@@ -69,7 +71,7 @@ export async function lookupSubscriptionByTokenHash(pool: Pool, tokenHash: strin
 export interface FlowRow { id: string; org_id: string; store_id: string | null; slug: string; title: string; description: string | null; status: string; active_version_id: string | null; error_flow_id: string | null; created_at: Date; updated_at: Date }
 export interface FlowVersionRow { id: string; org_id: string; flow_id: string; version_num: number; definition_json: unknown; content_sha256: string; schema_pins_json: unknown; published_by: string; published_at: Date }
 export interface TriggerSubscriptionRow { id: string; org_id: string; flow_id: string; flow_version_id: string; trigger_kind: string; event_name: string | null; filter_ast: unknown; webhook_secret_ref: string | null; subscription_token_hash: string | null; schedule_id: string | null; enabled: boolean; created_at: Date; updated_at: Date }
-export interface RunRow { id: string; org_id: string; flow_id: string; flow_version_id: string; workflow_id: string; run_id: string; status: string; trigger_event_id: string | null; trigger_payload_json: unknown; started_at: Date; finished_at: Date | null; error_summary: string | null }
+export interface RunRow { id: string; org_id: string; flow_id: string; flow_version_id: string; workflow_id: string; run_id: string; status: string; trigger_event_id: string | null; trigger_payload_json: unknown; person_key: string | null; cancel_on_withdrawal: boolean; is_error_handler: boolean; started_at: Date; finished_at: Date | null; error_summary: string | null }
 export interface RunStepRow { id: string; org_id: string; run_record_id: string; node_id: string; attempt: number; status: string; input_sha256: string | null; output_sha256: string | null; output_blob_ref: string | null; output_json: unknown; ledger_action_id: string | null; ledger_receipt_id: string | null; duration_ms: number | null; error_summary: string | null; started_at: Date | null; finished_at: Date | null }
 export interface StateKvRow { org_id: string; namespace: string; key: string; value_json: unknown; updated_at: Date; expires_at: Date | null }
 export interface DedupeKeyRow { org_id: string; scope: string; dedupe_key: string; metadata_json: unknown; created_at: Date; expires_at: Date | null }
@@ -99,7 +101,7 @@ class Repository<Row extends QueryResultRow> {
 export class FlowsRepository extends Repository<FlowRow> { constructor(client: PoolClient) { super(client, 'fl_flows', ['id','org_id','store_id','slug','title','description','status','active_version_id','error_flow_id','created_at','updated_at']); } }
 export class FlowVersionsRepository extends Repository<FlowVersionRow> { constructor(client: PoolClient) { super(client, 'fl_flow_versions', ['id','org_id','flow_id','version_num','definition_json','content_sha256','schema_pins_json','published_by','published_at']); } }
 export class TriggerSubscriptionsRepository extends Repository<TriggerSubscriptionRow> { constructor(client: PoolClient) { super(client, 'fl_trigger_subscriptions', ['id','org_id','flow_id','flow_version_id','trigger_kind','event_name','filter_ast','webhook_secret_ref','subscription_token_hash','schedule_id','enabled','created_at','updated_at']); } }
-export class RunsRepository extends Repository<RunRow> { constructor(client: PoolClient) { super(client, 'fl_runs', ['id','org_id','flow_id','flow_version_id','workflow_id','run_id','status','trigger_event_id','trigger_payload_json','started_at','finished_at','error_summary']); } }
+export class RunsRepository extends Repository<RunRow> { constructor(client: PoolClient) { super(client, 'fl_runs', ['id','org_id','flow_id','flow_version_id','workflow_id','run_id','status','trigger_event_id','trigger_payload_json','person_key','cancel_on_withdrawal','is_error_handler','started_at','finished_at','error_summary']); } }
 export class RunStepsRepository extends Repository<RunStepRow> { constructor(client: PoolClient) { super(client, 'fl_run_steps', ['id','org_id','run_record_id','node_id','attempt','status','input_sha256','output_sha256','output_blob_ref','output_json','ledger_action_id','ledger_receipt_id','duration_ms','error_summary','started_at','finished_at']); } }
 export class StateKvRepository extends Repository<StateKvRow> { constructor(client: PoolClient) { super(client, 'fl_state_kv', ['org_id','namespace','key','value_json','updated_at','expires_at']); } }
 export class DedupeKeysRepository extends Repository<DedupeKeyRow> { constructor(client: PoolClient) { super(client, 'fl_dedupe_keys', ['org_id','scope','dedupe_key','metadata_json','created_at','expires_at']); } }

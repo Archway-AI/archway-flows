@@ -42,7 +42,8 @@ export function deriveFlowToolAnnotations(flow: Pick<FlowDefinition, 'nodes'>): 
         if (Array.isArray(node.body)) visit(node.body);
         else if (isObject(node.body) && Array.isArray(node.body.nodes)) visit(node.body.nodes);
       }
-      if (['branch', 'switch', 'transform', 'merge', 'parallel', 'wait', 'hold_until', 'noop', 'respond_to_webhook', 'stop_and_error', 'for_each'].includes(String(type))) continue;
+      if (['branch', 'switch', 'transform', 'merge', 'parallel', 'wait', 'hold_until', 'noop', 'respond_to_webhook', 'stop_and_error', 'for_each', 'split_out', 'aggregate', 'sort', 'limit', 'dedupe', 'compare_datasets'].includes(String(type))) continue;
+      if ((type === 'query' || type === 'refresh_entity') && (node.sideEffects === undefined || node.sideEffects === 'none')) { result.openWorldHint = true; continue; }
       if (type === 'code') { result.readOnlyHint = false; result.idempotentHint = false; continue; }
       if (type === 'approval') { result.readOnlyHint = false; result.idempotentHint = false; result.openWorldHint = true; continue; }
       result.openWorldHint = true;

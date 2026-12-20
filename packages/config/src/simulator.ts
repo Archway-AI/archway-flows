@@ -1,0 +1,242 @@
+import { canonicalizeJson } from './canonical-json.js';
+import { scanRawSecrets } from './secret-scanner.js';
+import { evaluateFilter, readPath } from './filter.js';
+import { PureTsFlowValidator, type FlowValidationResult, type FlowValidatorPort } from './validator.js';
+
+type RecordValue = Record<string, unknown>;
+interface Node extends RecordValue { id: string; type: string }
+interface Edge { from: string; to: string; port: string }
+export interface DryRunSimulationOptions {
+  readonly validator?: FlowValidatorPort;
+  readonly pinData?: RecordValue;
+  readonly triggerPayload?: unknown;
+  readonly onReadOnlyTool?: (node: Node, args: unknown) => unknown | Promise<unknown>;
+  readonly onApprovalDryRun?: (node: Node, args: unknown) => unknown | Promise<unknown>;
+  readonly maxSteps?: number;
+}
+export interface DryRunStepTrace { readonly nodeId: string; readonly type: string; readonly status: 'succeeded' | 'failed'; readonly usedPinData: boolean; readonly output?: unknown; readonly error?: string; readonly skippedWrite?: boolean }
+export interface DryRunWebhookResponse { readonly status: number; readonly headers: Record<string, string>; readonly body: unknown }
+export interface DryRunSimulationResult { readonly ok: boolean; readonly dryRun: true; readonly executedExternalWrites: 0; readonly executedReadOnlyHooks: number; readonly finalStatus: 'succeeded' | 'failed'; readonly steps: DryRunStepTrace[]; readonly error?: string; readonly validation?: FlowValidationResult; readonly webhookResponse?: DryRunWebhookResponse }
+const isRecord = (value: unknown): value is RecordValue => value !== null && typeof value === 'object' && !Array.isArray(value);
+const forbidden = new Set(['__proto__', 'prototype', 'constructor']);
+class UnsafeSimulationData extends Error {}
+
+// Parse only the validator's expression language. No JavaScript source is evaluated.
+function expression(source: string, context: RecordValue): unknown {
+  if (!source.trim() || source.length > 2048) throw new Error('Invalid expression');
+  const tokens: string[] = []; let position = 0;
+  const pattern = /\s*(?:(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)|('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")|([A-Za-z_][A-Za-z0-9_]*)|(===|!==|==|!=|<=|>=|&&|\|\||[.,()+\-*/%!<>]))/y;
+  while (position < source.length && source.slice(position).trim()) {
+    pattern.lastIndex = position; const match = pattern.exec(source);
+    if (!match || tokens.length >= 1024) throw new Error('Invalid expression token');
+    tokens.push(match[1] ?? match[2] ?? match[3] ?? match[4] ?? ''); position = pattern.lastIndex;
+  }
+  let index = 0; let depth = 0;
+  const accept = (token: string) => tokens[index] === token ? (++index, true) : false;
+  const call = (name: string, args: unknown[]): unknown => {
+    switch (name) {
+      case 'concat': return args.map(v => String(v ?? '')).join('');
+      case 'coalesce': return args.find(v => v !== null && v !== undefined) ?? null;
+      case 'lower': return String(args[0] ?? '').toLowerCase();
+      case 'upper': return String(args[0] ?? '').toUpperCase();
+      case 'length': return typeof args[0] === 'string' || Array.isArray(args[0]) ? args[0].length : 0;
+      case 'string': return String(args[0] ?? '');
+      case 'number': return Number(args[0]);
+      case 'contains': return typeof args[0] === 'string' ? args[0].includes(String(args[1])) : Array.isArray(args[0]) && args[0].includes(args[1]);
+      case 'startsWith': return String(args[0] ?? '').startsWith(String(args[1] ?? ''));
+      case 'endsWith': return String(args[0] ?? '').endsWith(String(args[1] ?? ''));
+      default: throw new Error('Unknown expression function');
+    }
+  };
+  const primary = (): unknown => {
+    if (++depth > 64) throw new Error('Expression too deep');
+    let result: unknown;
+    if (accept('!')) result = !primary();
+    else if (accept('-')) result = -Number(primary());
+    else if (accept('+')) result = Number(primary());
+    else if (accept('(')) { result = parse(0); if (!accept(')')) throw new Error('Missing parenthesis'); }
+    else {
+      const token = tokens[index++]; if (!token) throw new Error('Missing operand');
+      if (/^\d/.test(token)) result = Number(token);
+      else if (token.startsWith('"')) result = JSON.parse(token) as unknown;
+      else if (token.startsWith("'")) result = token.slice(1, -1).replace(/\\(['"\\/bfnrt])/g, (_match, char: string) => ({ b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' } as Record<string, string>)[char] ?? char);
+      else if (token === 'true' || token === 'false' || token === 'null') result = token === 'null' ? null : token === 'true';
+      else if (/^[A-Za-z_]/.test(token)) {
+        if (accept('(')) { const args: unknown[] = []; if (!accept(')')) { do { args.push(parse(0)); } while (accept(',')); if (!accept(')')) throw new Error('Missing parenthesis'); } result = call(token, args); }
+        else {
+          const path = [token]; while (accept('.')) { const part = tokens[index++]; if (!part || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(part)) throw new Error('Invalid path'); path.push(part); }
+          if (!['trigger', 'steps', 'vars', 'loop'].includes(path[0] ?? '') || path.some(p => forbidden.has(p))) throw new Error('Forbidden path');
+          result = readPath(context, path.join('.'));
+        }
+      } else throw new Error('Invalid operand');
+    }
+    depth--; return result;
+  };
+  const precedence: Record<string, number> = { '||': 1, '&&': 2, '==': 3, '!=': 3, '===': 3, '!==': 3, '<': 4, '<=': 4, '>': 4, '>=': 4, '+': 5, '-': 5, '*': 6, '/': 6, '%': 6 };
+  const parse = (minimum: number): unknown => {
+    let left = primary();
+    for (;;) {
+      const op = tokens[index] ?? ''; const p = precedence[op]; if (p === undefined || p < minimum) break;
+      index++; const right = parse(p + 1);
+      switch (op) {
+        case '||': left = left || right; break; case '&&': left = left && right; break;
+        case '==': left = left == right; break; case '!=': left = left != right; break;
+        case '===': left = left === right; break; case '!==': left = left !== right; break;
+        case '<': left = (left as number) < (right as number); break; case '<=': left = (left as number) <= (right as number); break;
+        case '>': left = (left as number) > (right as number); break; case '>=': left = (left as number) >= (right as number); break;
+        case '+': left = typeof left === 'string' || typeof right === 'string' ? String(left) + String(right) : Number(left) + Number(right); break;
+        case '-': left = Number(left) - Number(right); break; case '*': left = Number(left) * Number(right); break;
+        case '/': left = Number(left) / Number(right); break; case '%': left = Number(left) % Number(right); break;
+      }
+    }
+    return left;
+  };
+  const result = parse(0); if (index !== tokens.length) throw new Error('Unexpected expression token'); return result;
+}
+function resolve(value: unknown, context: RecordValue): unknown {
+  if (Array.isArray(value)) return value.map(item => resolve(item, context));
+  if (!isRecord(value)) return value;
+  if (Object.hasOwn(value, '$expr')) { if (Object.keys(value).length !== 1 || typeof value.$expr !== 'string') throw new Error('Invalid expression'); return expression(value.$expr, context); }
+  const output: RecordValue = {};
+  for (const [key, item] of Object.entries(value)) { if (forbidden.has(key)) throw new Error('Forbidden key'); Object.defineProperty(output, key, { value: resolve(item, context), enumerable: true, writable: true, configurable: true }); }
+  return output;
+}
+
+export async function simulateFlowDryRun(definition: unknown, options: DryRunSimulationOptions = {}): Promise<DryRunSimulationResult> {
+  const validation = (options.validator ?? new PureTsFlowValidator()).validateFlow(definition);
+  if (!validation.ok) return { ok: false, dryRun: true, executedExternalWrites: 0, executedReadOnlyHooks: 0, finalStatus: 'failed', steps: [], error: 'Invalid flow definition', validation };
+  const steps: DryRunStepTrace[] = []; let executedReadOnlyHooks = 0; let webhookResponse: DryRunWebhookResponse | undefined;
+  const result = (error?: string): DryRunSimulationResult => ({ ok: !error, dryRun: true, executedExternalWrites: 0, executedReadOnlyHooks, finalStatus: error ? 'failed' : 'succeeded', steps, ...(error ? { error } : {}), ...(webhookResponse ? { webhookResponse } : {}) });
+  try {
+    if (!isRecord(definition) || !isRecord(definition.trigger) || typeof definition.trigger.id !== 'string' || !Array.isArray(definition.nodes) || !Array.isArray(definition.edges)) throw new Error('Invalid flow definition');
+    const nodes = new Map((definition.nodes as Node[]).map(node => [node.id, node]));
+    const edges = definition.edges as Edge[];
+    const pins = { ...(isRecord(definition.pinData) ? definition.pinData : {}), ...options.pinData };
+    if (scanRawSecrets(pins).length) throw new Error('Raw secrets forbidden in pin data');
+    const context: RecordValue = { trigger: options.triggerPayload ?? pins[definition.trigger.id] ?? {}, steps: Object.create(null) as RecordValue, vars: {}, loop: {} };
+    const maxSteps = Math.max(1, Math.min(options.maxSteps ?? 10_000, 100_000));
+    let count = 0;
+    const outgoing = (id: string, port?: string) => edges.filter(edge => edge.from === id && (port === undefined || edge.port === port));
+    const choose = (value: unknown): boolean => isRecord(value) && !Object.hasOwn(value, '$expr') ? evaluateFilter(value, context) : Boolean(resolve(value, context));
+    const field = (value: unknown, item: unknown): unknown => typeof value === 'string' ? readPath(item, value) : value === undefined ? item : resolve(value, context);
+    const input = (value: unknown): unknown => typeof value === 'string' && /^(trigger|steps|vars|loop)(\.|$)/.test(value) ? readPath(context, value) : resolve(value, context);
+    const array = (value: unknown): unknown[] => { const resolved = input(value); return Array.isArray(resolved) ? resolved : []; };
+    const key = (value: unknown): string => canonicalizeJson(value === undefined ? null : value);
+    const setStep = (node: Node, trace: DryRunStepTrace) => { steps.push(trace); (context.steps as RecordValue)[node.id] = trace.status === 'failed' ? { error: trace.error } : { output: trace.output }; };
+    const execute = async (id: string, stop?: string, localNodes = nodes, localEdges = edges, visited = new Set<string>()): Promise<void> => {
+      if (id === stop || visited.has(id)) return;
+      visited.add(id);
+      const node = localNodes.get(id); if (!node) return;
+      if (++count > maxSteps) throw new Error('Simulation step limit exceeded');
+      const hasPin = Object.hasOwn(pins, node.id); let usedPin = hasPin; let output: unknown = hasPin ? pins[node.id] : undefined;
+      let skippedWrite = false; let port = 'out'; let failed: string | undefined;
+      const args = () => resolve(node.args ?? node.params ?? node.query ?? node.input ?? {}, context);
+      const readOnly = node.type === 'query' || node.type === 'refresh_entity';
+      const external = ['connect_tool', 'query', 'refresh_entity', 'http_request', 'subflow', 'code', 'agent', 'cli'].includes(node.type);
+      try {
+      if (external) {
+        skippedWrite = !readOnly;
+        if (!hasPin) output = readOnly ? options.onReadOnlyTool ? (executedReadOnlyHooks++, await options.onReadOnlyTool(node, args())) : { dryRun: true, simulated: true, nodeId: node.id, tool: node.tool ?? node.type, args: args() } : { dryRun: true, skippedWrite: true, nodeId: node.id, args: args() };
+      } else if (node.type === 'approval') {
+        if (!hasPin) output = options.onApprovalDryRun ? await options.onApprovalDryRun(node, args()) : { decision: 'approved', warrant: { actionId: `dry_run_action_${node.id}`, warrantId: `dry_run_warrant_${node.id}` }, dryRun: true };
+        const decision = isRecord(output) ? output.decision : undefined;
+        port = decision === 'rejected' || decision === 'expired' ? decision : 'approved';
+      } else if (node.type === 'branch') { output = choose(node.condition); port = output ? 'true' : 'false'; usedPin = false; }
+      else if (node.type === 'switch') {
+        port = 'default'; for (const entry of Array.isArray(node.cases) ? node.cases : []) if (isRecord(entry) && choose(entry.condition ?? entry.when)) { port = typeof entry.port === 'string' ? entry.port : 'default'; break; } output = { port }; usedPin = false;
+      } else if (node.type === 'stop_and_error') { failed = String(resolve(node.message ?? node.error ?? 'Flow stopped', context)); usedPin = false; }
+      else if (node.type === 'hold_until') { if (!hasPin) output = { matched: true, dryRun: true }; port = isRecord(output) && (output.timeout === true || output.matched === false) ? 'timeout' : 'matched'; }
+      else if (node.type === 'wait') { if (!hasPin) output = { dryRun: true }; }
+      else if (node.type === 'noop') { if (!hasPin) output = resolve(node.output ?? {}, context); }
+      else if (node.type === 'transform') { if (!hasPin) output = resolve(node.output ?? node.mapping ?? node.template ?? {}, context); }
+      else if (node.type === 'split_out') { if (!hasPin) {
+        const parents: RecordValue = Object.create(null) as RecordValue;
+        for (const path of Array.isArray(node.includeParentFields) ? node.includeParentFields : []) {
+          if (typeof path !== 'string' || !path || path.split('.').some(part => forbidden.has(part))) throw new Error('Invalid parent path');
+          const name = path.split('.').at(-1) ?? ''; if (Object.hasOwn(parents, name)) throw new Error('DuplicateKey');
+          const value = readPath(context, path); if (value === undefined) throw new Error('MissingPath'); parents[name] = value;
+        }
+        const items = array(node.field ?? node.input ?? node.items ?? node.path).map(item => {
+          if (!Object.keys(parents).length) return item;
+          const values = isRecord(item) ? item : { item };
+          if (Object.keys(values).some(name => Object.hasOwn(parents, name))) throw new Error('DuplicateKey');
+          return { ...parents, ...values };
+        }); output = { items };
+      } }
+      else if (node.type === 'sort') {
+        if (!hasPin) { const list = array(node.items ?? node.input ?? node.path); const by = node.by ?? node.field ?? node.key; const direction = node.order === 'desc' || node.direction === 'desc' ? -1 : 1; output = { items: list.map((value, index) => ({ value, index })).sort((a, b) => { const x = field(by, a.value); const y = field(by, b.value); return (x === y ? 0 : x === undefined || x === null ? -1 : y === undefined || y === null ? 1 : (x as string) < (y as string) ? -1 : 1) * direction || a.index - b.index; }).map(item => item.value) }; }
+      } else if (node.type === 'limit') {
+        if (!hasPin) { const list = array(node.items ?? node.input ?? node.path); const offset = Math.max(0, Math.trunc(Number(node.offset ?? 0))); const limit = Math.max(0, Math.trunc(Number(node.limit ?? node.maxItems ?? node.count ?? list.length))); output = { items: list.slice(offset, offset + limit) }; }
+      } else if (node.type === 'dedupe') {
+        if (!hasPin) { const seen = new Set<string>(); output = { items: array(node.items ?? node.input ?? node.path).filter(item => { const k = key(field(node.by ?? node.key ?? node.field, item)); if (seen.has(k)) return false; seen.add(k); return true; }) }; }
+      } else if (node.type === 'aggregate') {
+        if (!hasPin) { const groups = new Map<string, { group: unknown; values: unknown[] }>(); for (const item of array(node.items ?? node.input ?? node.path)) { const group = field(node.groupBy, item); const k = node.groupBy === undefined ? '' : key(group); const entry = groups.get(k) ?? { group, values: [] }; entry.values.push(field(node.valueField ?? node.field, item)); groups.set(k, entry); } const op = String(node.op ?? node.operation ?? 'count'); const aggregated = [...groups.values()].map(({ group, values }) => { const nums = values.map(Number).filter(Number.isFinite); const value = op === 'collect' ? values : op === 'count' ? values.length : op === 'sum' ? nums.reduce((a, b) => a + b, 0) : op === 'avg' ? (nums.length ? nums.reduce((a, b) => a + b, 0) / nums.length : null) : op === 'min' ? (nums.length ? nums.reduce((a, b) => Math.min(a, b)) : null) : op === 'max' ? (nums.length ? nums.reduce((a, b) => Math.max(a, b)) : null) : null; return node.groupBy === undefined ? value : { group, value }; }); output = node.groupBy === undefined ? { value: aggregated[0] ?? (op === 'count' || op === 'sum' ? 0 : null) } : { groups: aggregated }; }
+      } else if (node.type === 'compare_datasets') {
+        if (!hasPin) { const left = array(node.left ?? node.a ?? node.sourceA); const right = array(node.right ?? node.b ?? node.sourceB); const by = node.key ?? node.by ?? node.joinKey; const leftMap = new Map(left.map(item => [key(field(by, item)), item])); const rightMap = new Map(right.map(item => [key(field(by, item)), item])); const onlyInLeft = left.filter(item => !rightMap.has(key(field(by, item)))); const onlyInRight = right.filter(item => !leftMap.has(key(field(by, item)))); const inBoth = left.filter(item => rightMap.has(key(field(by, item)))); const changed = inBoth.filter(item => key(item) !== key(rightMap.get(key(field(by, item))))).map(item => ({ left: item, right: rightMap.get(key(field(by, item))) })); output = { onlyInLeft, onlyInRight, inBoth, changed }; }
+      } else if (node.type === 'respond_to_webhook') {
+        if (!hasPin) output = resolve({ status: node.status ?? 200, headers: node.headers ?? {}, body: node.body ?? null }, context);
+        if (!isRecord(output) || typeof output.status !== 'number' || !Number.isInteger(output.status) || output.status < 200 || output.status > 599 || !isRecord(output.headers) || Object.values(output.headers).some(v => typeof v !== 'string')) throw new Error('Invalid webhook response');
+        if (scanRawSecrets({ headers: output.headers, body: output.body }).length) throw new UnsafeSimulationData('Raw secrets forbidden in webhook response');
+        if (Object.entries(output.headers).some(([name, value]) => !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name) || /[\x00-\x1f\x7f]/.test(String(value)))) throw new Error('Invalid webhook response headers');
+        webhookResponse = { status: output.status, headers: output.headers as Record<string, string>, body: output.body };
+      } else if (node.type === 'for_each') {
+        const items = array(node.items ?? node.input); output = hasPin ? output : { items }; setStep(node, { nodeId: node.id, type: node.type, status: 'succeeded', usedPinData: hasPin, output });
+        const priorLoop = context.loop;
+        for (const [index, item] of items.entries()) {
+          context.loop = { item, index };
+          const loopVisited = new Set<string>();
+          if (Array.isArray(node.body)) { const inline = new Map((node.body as Node[]).map(n => [n.id, n])); for (const n of inline.values()) await execute(n.id, undefined, inline, [], loopVisited); }
+          else if (isRecord(node.body) && Array.isArray(node.body.nodes)) { const inline = new Map((node.body.nodes as Node[]).map(n => [n.id, n])); const inlineEdges = Array.isArray(node.body.edges) ? node.body.edges as Edge[] : []; if (typeof node.body.entry === 'string') await execute(node.body.entry, undefined, inline, inlineEdges, loopVisited); }
+          else for (const edge of localEdges.filter(e => e.from === node.id && (e.port === 'body' || e.port === 'item'))) await execute(edge.to, node.id, localNodes, localEdges, loopVisited);
+        }
+        context.loop = priorLoop;
+        for (const edge of localEdges.filter(e => e.from === node.id && (e.port === 'after_loop' || e.port === 'out'))) await execute(edge.to, stop, localNodes, localEdges, visited);
+        return;
+      } else if (node.type === 'parallel') {
+        if (!hasPin) output = {};
+        setStep(node, { nodeId: node.id, type: node.type, status: 'succeeded', usedPinData: hasPin, output });
+        const branches = localEdges.filter(e => e.from === node.id);
+        const reachable = (start: string): Set<string> => { const seen = new Set<string>(); const pending = [start]; while (pending.length) { const next = pending.shift(); if (!next || seen.has(next)) continue; seen.add(next); pending.push(...localEdges.filter(e => e.from === next).map(e => e.to)); } return seen; };
+        const reachableSets = branches.map(edge => reachable(edge.to));
+        const merge = [...(reachableSets[0] ?? [])].find(candidate => localNodes.get(candidate)?.type === 'merge' && reachableSets.every(set => set.has(candidate)));
+        if (!merge) throw new Error('Parallel branches have no matching merge');
+        const mergeNode = localNodes.get(merge); if (!mergeNode) throw new Error('Missing merge');
+        const mode = mergeNode.mode ?? mergeNode.strategy ?? mergeNode.mergeStrategy ?? 'wait_all_reachable';
+        const requested = mergeNode.n ?? mergeNode.count;
+        const limit = mode === 'first_completed' ? 1 : mode === 'n_of' && typeof requested === 'number' && Number.isInteger(requested) && requested > 0 ? Math.min(branches.length, requested) : branches.length;
+        const branchOutputs: unknown[] = [];
+        for (const edge of branches.slice(0, limit)) { const before = steps.length; await execute(edge.to, merge, localNodes, localEdges, visited); branchOutputs.push(steps.slice(before).at(-1)?.output); }
+        let computedMerge: unknown = { branches: branchOutputs };
+        if (mode === 'join_by_key' && mergeNode.joinKey !== undefined) {
+          const buckets = new Map<string, unknown[]>();
+          const priorLoop = context.loop;
+          for (const branchOut of branchOutputs) {
+            const entries = Array.isArray(branchOut) ? branchOut : [branchOut];
+            for (const entry of entries) {
+              context.loop = { item: entry };
+              const k = key(typeof mergeNode.joinKey === 'string' ? readPath(entry, mergeNode.joinKey) : resolve(mergeNode.joinKey, context));
+              const group = buckets.get(k) ?? []; group.push(entry); buckets.set(k, group);
+            }
+          }
+          context.loop = priorLoop;
+          computedMerge = { joined: [...buckets.values()].map(group => Object.assign({}, ...group.filter(isRecord))) };
+        }
+        const mergeOutput = Object.hasOwn(pins, merge) ? pins[merge] : computedMerge;
+        visited.add(merge);
+        setStep(mergeNode, { nodeId: merge, type: 'merge', status: 'succeeded', usedPinData: Object.hasOwn(pins, merge), output: mergeOutput });
+        for (const edge of localEdges.filter(e => e.from === merge && e.port === 'out')) await execute(edge.to, stop, localNodes, localEdges, visited);
+        return;
+      } else if (node.type === 'merge') { if (!hasPin) output = {}; }
+      else throw new Error(`Unsupported node type: ${node.type}`);
+      } catch (error) { if (error instanceof UnsafeSimulationData) throw error; failed = error instanceof Error ? error.message : String(error); }
+      if (failed !== undefined) {
+        setStep(node, { nodeId: node.id, type: node.type, status: 'failed', usedPinData: false, error: failed });
+        if (isRecord(node.onError) && node.onError.strategy === 'route') port = 'error'; else if (!(isRecord(node.onError) && node.onError.strategy === 'continue')) throw new Error(failed);
+      } else setStep(node, { nodeId: node.id, type: node.type, status: 'succeeded', usedPinData: usedPin, output, ...(skippedWrite ? { skippedWrite: true } : {}) });
+      for (const edge of localEdges.filter(e => e.from === node.id && e.port === port)) await execute(edge.to, stop, localNodes, localEdges, visited);
+    };
+    const visited = new Set<string>();
+    for (const edge of outgoing(definition.trigger.id, 'out')) await execute(edge.to, undefined, nodes, edges, visited);
+    return result();
+  } catch (error) { return result(error instanceof Error ? error.message : String(error)); }
+}
