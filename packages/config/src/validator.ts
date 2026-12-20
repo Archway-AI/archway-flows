@@ -1,0 +1,175 @@
+import { z } from 'zod';
+import { scanRawSecrets } from './secret-scanner.js';
+import { canonicalizeJson } from './canonical-json.js';
+import { validateFilterAst } from './filter.js';
+
+export interface FlowValidationFinding { readonly rule: string; readonly severity: 'error' | 'warning'; readonly path: string; readonly message: string }
+export interface FlowValidationResult { readonly ok: boolean; readonly findings: readonly FlowValidationFinding[] }
+export interface FlowValidatorPort { validateFlow(definition: unknown): FlowValidationResult }
+const id = z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/);
+const slug = z.string().regex(/^[a-z][a-z0-9-]{1,62}$/);
+const triggerTypes = ['connections_event', 'webhook', 'schedule', 'manual', 'subflow', 'mcp_tool'] as const;
+const nodeTypes = ['branch', 'switch', 'connect_tool', 'approval', 'wait', 'hold_until', 'transform', 'http_request', 'for_each', 'parallel', 'merge', 'subflow', 'code', 'agent', 'cli', 'respond_to_webhook', 'stop_and_error', 'noop'] as const;
+const record = z.record(z.unknown());
+export const flowDefinitionSchema = z.object({
+  schema: z.literal('archway.flows.definition.v1'), slug, title: z.string().min(1).max(160),
+  description: z.string().max(1000).optional(), tenant: z.object({ connectProfileSlug: z.string().regex(/^[a-z][a-z0-9_-]{1,62}$/), consentPolicy: z.object({ cancelOnWithdrawal: z.boolean().optional() }).strict().optional() }).strict(),
+  errorFlowSlug: slug.optional(),
+  trigger: z.object({ id, type: z.enum(triggerTypes), eventName: z.string().regex(/^[a-z][a-z0-9_]{0,127}$/).optional(), cron: z.string().min(5).max(128).optional(), timezone: z.string().min(1).max(64).optional() }).passthrough(),
+  nodes: z.array(z.object({ id, type: z.enum(nodeTypes) }).passthrough()).min(1).max(200),
+  edges: z.array(z.object({ from: id, port: z.string().min(1).max(64), to: id }).strict()).max(400),
+  pinData: record.optional(), ui: record.optional(),
+}).strict();
+export type FlowDefinition = z.infer<typeof flowDefinitionSchema>;
+
+// Tokenizer and recursive descent parser. Identifiers can only be paths or calls;
+// member calls, indexing, assignment and arbitrary JavaScript never enter the grammar.
+function expressionPaths(source: string): string[][] {
+  if (source.length > 2048 || !source.trim()) throw new Error('Empty or oversized expression');
+  const tokens: string[] = [];
+  let pos = 0;
+  const token = /\s*(?:(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)|('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")|([A-Za-z_][A-Za-z0-9_]*)|(===|!==|==|!=|<=|>=|&&|\|\||[.,()+\-*/%!<>]))/y;
+  while (pos < source.length) {
+    if (!source.slice(pos).trim()) break;
+    token.lastIndex = pos; const m = token.exec(source);
+    if (!m) throw new Error('Invalid expression token');
+    tokens.push(m[1] ?? m[2] ?? m[3] ?? m[4] ?? ''); pos = token.lastIndex;
+    if (tokens.length > 1024) throw new Error('Expression too complex');
+  }
+  let i = 0; let nesting = 0; const paths: string[][] = [];
+  const current = (): string | undefined => tokens[i];
+  const accept = (t: string): boolean => { if (current() === t) { i++; return true; } return false; };
+  const primary = (): void => {
+    if (++nesting > 64) throw new Error('Expression too deep');
+    if (accept('!') || accept('-') || accept('+')) primary();
+    else if (accept('(')) { expr(0); if (!accept(')')) throw new Error('Missing closing parenthesis'); }
+    else {
+      const t = current();
+      if (!t) throw new Error('Missing operand');
+      i++;
+      if (/^(?:\d|'|")/.test(t) || ['true', 'false', 'null'].includes(t)) { /* literal */ }
+      else if (/^[A-Za-z_]/.test(t)) {
+        if (accept('(')) {
+          if (!['concat', 'coalesce', 'lower', 'upper', 'length', 'string', 'number', 'contains', 'startsWith', 'endsWith'].includes(t)) throw new Error('Unknown function');
+          if (!accept(')')) { do { expr(0); } while (accept(',')); if (!accept(')')) throw new Error('Missing closing parenthesis'); }
+        } else {
+          const path = [t];
+          while (accept('.')) { const part = current(); if (!part || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(part)) throw new Error('Invalid path'); path.push(part); i++; }
+          if (path.some(p => ['__proto__', 'prototype', 'constructor'].includes(p))) throw new Error('Forbidden path');
+          paths.push(path);
+        }
+      } else throw new Error('Invalid operand');
+    }
+    nesting--;
+  };
+  const precedence: Record<string, number> = { '||': 1, '&&': 2, '==': 3, '!=': 3, '===': 3, '!==': 3, '<': 4, '<=': 4, '>': 4, '>=': 4, '+': 5, '-': 5, '*': 6, '/': 6, '%': 6 };
+  const expr = (min: number): void => {
+    primary();
+    while (current() !== undefined) { const op = current() ?? ''; const p = precedence[op]; if (p === undefined || p < min) break; i++; expr(p + 1); }
+  };
+  expr(0); if (i !== tokens.length) throw new Error('Unexpected expression token'); return paths;
+}
+
+export class PureTsFlowValidator implements FlowValidatorPort {
+  validateFlow(definition: unknown): FlowValidationResult {
+    const findings: FlowValidationFinding[] = [];
+    const add = (rule: string, path: string, message: string, severity: 'error' | 'warning' = 'error'): void => { findings.push({ rule, severity, path, message }); };
+    try { canonicalizeJson(definition); } catch (e) { add('R10_NO_RAW_SECRETS', '$', e instanceof Error ? e.message : 'Invalid JSON'); return { ok: false, findings }; }
+    for (const f of scanRawSecrets(definition)) add('R10_NO_RAW_SECRETS', f.path, f.message);
+    if (findings.length) return { ok: false, findings };
+    const parsed = flowDefinitionSchema.safeParse(definition);
+    if (!parsed.success) {
+      for (const issue of parsed.error.issues) add('R01_GRAPH_IDS_AND_PORTS', '$.' + issue.path.join('.'), issue.message);
+      return { ok: false, findings };
+    }
+    const flow = parsed.data;
+    const nodes = new Map(flow.nodes.map(n => [n.id, n]));
+    const ids = new Set<string>([flow.trigger.id]);
+    flow.nodes.forEach((n, i) => { if (ids.has(n.id)) add('R01_GRAPH_IDS_AND_PORTS', `$.nodes.${i}.id`, 'Duplicate ID'); ids.add(n.id); });
+    const outgoing = new Map<string, string[]>(); const incoming = new Map<string, string[]>();
+    for (const [i, edge] of flow.edges.entries()) {
+      if (!ids.has(edge.from) || !nodes.has(edge.to)) { add('R01_GRAPH_IDS_AND_PORTS', `$.edges.${i}`, 'Edge endpoint does not exist'); continue; }
+      const source = nodes.get(edge.from);
+      let ports: string[] = ['out'];
+      if (source?.type === 'branch') ports = ['true', 'false'];
+      else if (source?.type === 'approval') ports = ['approved', 'rejected', 'expired'];
+      else if (source?.type === 'for_each') ports = ['body', 'item', 'after_loop', 'out'];
+      else if (source?.type === 'parallel') ports = ['out', ...Object.keys(source).filter(k => k === 'branches').flatMap(() => Array.isArray(source.branches) ? source.branches.filter((v): v is string => typeof v === 'string') : [])];
+      else if (source?.type === 'switch') ports = ['default', ...(Array.isArray(source.cases) ? source.cases.flatMap(c => typeof c === 'string' ? [c] : typeof c === 'object' && c !== null && 'port' in c && typeof c.port === 'string' ? [c.port] : []) : [])];
+      if (!ports.includes(edge.port)) add('R01_GRAPH_IDS_AND_PORTS', `$.edges.${i}.port`, 'Invalid source port');
+      outgoing.set(edge.from, [...(outgoing.get(edge.from) ?? []), edge.to]); incoming.set(edge.to, [...(incoming.get(edge.to) ?? []), edge.from]);
+    }
+    const descendants = (start: string): Set<string> => {
+      const seen = new Set<string>(); const pending = [...(outgoing.get(start) ?? [])];
+      while (pending.length) { const next = pending.pop(); if (next === undefined || seen.has(next)) continue; seen.add(next); pending.push(...(outgoing.get(next) ?? [])); }
+      return seen;
+    };
+    const reachable = descendants(flow.trigger.id);
+    for (const n of flow.nodes) if (!reachable.has(n.id)) add('R02_ACYCLIC_AND_REACHABLE', '$.nodes', `Node ${n.id} is unreachable`);
+    for (const nodeId of ids) if (descendants(nodeId).has(nodeId)) { add('R02_ACYCLIC_AND_REACHABLE', '$.edges', 'Graph contains a cycle'); break; }
+    const ancestors = (nodeId: string): Set<string> => {
+      const found = new Set<string>(); const pending = [...(incoming.get(nodeId) ?? [])];
+      while (pending.length) { const next = pending.pop(); if (next === undefined || found.has(next)) continue; found.add(next); pending.push(...(incoming.get(next) ?? [])); }
+      found.delete(nodeId); return found;
+    };
+    const inspect = (value: unknown, path: string, nodeId: string | undefined, inLoop: boolean): void => {
+      if (!value || typeof value !== 'object') return;
+      if (Array.isArray(value)) { value.forEach((v, i) => inspect(v, `${path}.${i}`, nodeId, inLoop)); return; }
+      const obj = value as Record<string, unknown>;
+      if ('$expr' in obj) {
+        try {
+          if (Object.keys(obj).length !== 1 || typeof obj.$expr !== 'string') throw new Error('Invalid expression object');
+          for (const p of expressionPaths(obj.$expr)) {
+            if (p[0] === 'trigger' || p[0] === 'vars') continue;
+            if (p[0] === 'loop' && inLoop && p[1] === 'item') continue;
+            if (p[0] === 'steps' && nodeId && p[1] && ancestors(nodeId).has(p[1])) continue;
+            throw new Error('Expression references an unavailable value');
+          }
+        } catch (err) { add('R03_EXPR_SYNTAX_AND_REFS', path, err instanceof Error ? err.message : 'Invalid expression'); }
+      }
+      for (const [key, child] of Object.entries(obj)) if (key !== '$expr') inspect(child, `${path}.${key}`, nodeId, inLoop);
+    };
+    inspect(flow.trigger, '$.trigger', undefined, false);
+    if (flow.trigger.filter !== undefined && !validateFilterAst(flow.trigger.filter)) add('R04_FILTER_AST', '$.trigger.filter', 'Invalid filter');
+    for (const [i, n] of flow.nodes.entries()) {
+      const path = `$.nodes.${i}`;
+      const inLoop = flow.nodes.filter(loop => loop.type === 'for_each').some(loop => {
+        const bodyTargets = flow.edges.filter(e => e.from === loop.id && (e.port === 'body' || e.port === 'item')).map(e => e.to);
+        if (!bodyTargets.some(target => target === n.id || descendants(target).has(n.id))) return false;
+        const seen = new Set<string>(); const pending = [flow.trigger.id];
+        while (pending.length) {
+          const current = pending.pop(); if (!current || seen.has(current)) continue; seen.add(current);
+          for (const e of flow.edges) if (e.from === current && !(e.from === loop.id && (e.port === 'body' || e.port === 'item'))) pending.push(e.to);
+        }
+        return !seen.has(n.id);
+      });
+      inspect(n, path, n.id, inLoop);
+      for (const key of ['condition', 'filter']) if (n[key] !== undefined && !validateFilterAst(n[key])) add('R04_FILTER_AST', `${path}.${key}`, 'Invalid filter');
+      if (n.sideEffects === 'non_idempotent' && !(typeof n.idempotencyKey === 'string' && n.idempotencyKey.trim()) && !(n.idempotencyKey && typeof n.idempotencyKey === 'object' && '$expr' in n.idempotencyKey && typeof n.idempotencyKey.$expr === 'string' && n.idempotencyKey.$expr.trim())) add('R05_NON_IDEMPOTENT_KEY', path, 'Non-idempotent node requires idempotencyKey');
+      if (n.type === 'connect_tool' && (typeof n.schemaHash !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(n.schemaHash) || !n.args || typeof n.args !== 'object' || Array.isArray(n.args))) add('R06_CONNECT_TOOL_SCHEMA_PIN', path, 'Connect tool requires a schema pin and object arguments');
+      if (n.type === 'parallel') {
+        const branches = outgoing.get(n.id) ?? [];
+        const validMerge = [...descendants(n.id)].some(d => {
+          const m = nodes.get(d);
+          const strategy = m?.strategy ?? m?.mergeStrategy ?? m?.mode;
+          return m?.type === 'merge' && ['wait_all_reachable', 'first_completed', 'n_of', 'join_by_key'].includes(String(strategy)) && branches.every(branch => branch === d || descendants(branch).has(d));
+        });
+        if (branches.length < 2 || !validMerge) add('R07_PARALLEL_MERGE', path, 'Every parallel branch must reach the same valid merge');
+      }
+      if (n.type === 'agent' && (!Array.isArray(n.allowedTools) || n.allowedTools.length === 0 || n.allowedTools.some(t => typeof t !== 'string' || !t.trim()) || typeof n.maxSteps !== 'number' || !Number.isFinite(n.maxSteps) || n.maxSteps <= 0 || typeof (n.timeoutMs ?? n.timeout) !== 'number' || !Number.isFinite(n.timeoutMs ?? n.timeout) || Number(n.timeoutMs ?? n.timeout) <= 0 || !n.outputSchema || typeof n.outputSchema !== 'object' || Array.isArray(n.outputSchema))) add('R08_AGENT_BOUNDS', path, 'Agent requires tool, step, timeout and output bounds');
+      if (n.type === 'cli' && (typeof n.runnerQueue !== 'string' || !/^flows-runner-[a-z0-9-]+$/.test(n.runnerQueue) || n.risk !== 'high')) add('R09_CLI_ISOLATION', path, 'CLI requires an isolated runner and high risk');
+    }
+    for (const start of flow.nodes.filter(n => n.type === 'wait' || n.type === 'hold_until')) {
+      const pending = [...(outgoing.get(start.id) ?? [])]; const seen = new Set<string>();
+      while (pending.length) {
+        const id = pending.pop(); if (id === undefined || seen.has(id)) continue; seen.add(id);
+        const n = nodes.get(id); if (!n) continue;
+        if (n.type === 'connect_tool' || n.type === 'http_request') continue;
+        if ((n.type === 'branch' || n.type === 'switch') && JSON.stringify(n).includes('trigger.')) add('R11_WAIT_STALE_TRIGGER', '$.nodes', `Node ${id} reads trigger data after ${start.id} without a refresh`, 'warning');
+        pending.push(...(outgoing.get(id) ?? []));
+      }
+    }
+    return { ok: !findings.some(f => f.severity === 'error'), findings };
+  }
+}
+export function validateFlowDefinition(definition: unknown): FlowValidationResult { return new PureTsFlowValidator().validateFlow(definition); }

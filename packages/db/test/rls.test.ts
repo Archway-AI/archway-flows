@@ -1,0 +1,142 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import type { Pool } from 'pg';
+import { applyControlPlaneSchema, createPool, lookupSubscriptionByTokenHash, withOrgTx } from '../dist/index.js';
+
+const url = process.env.FLOWS_TEST_DATABASE_URL ?? process.env.DATABASE_URL ?? 'postgres://flows_admin:flows_dev_password@127.0.0.1:15439/archway_flows_dev';
+const password = process.env.FLOWS_TEST_APP_PASSWORD ?? 'flows_test_app_password_2026';
+const required = process.env.FLOWS_REQUIRE_PG === '1' || Boolean(process.env.FLOWS_TEST_DATABASE_URL);
+const tables = ['fl_flows', 'fl_flow_versions', 'fl_trigger_subscriptions', 'fl_runs', 'fl_run_steps', 'fl_state_kv', 'fl_dedupe_keys', 'fl_pinned_data', 'fl_config_revisions'];
+
+// Every run creates uniquely named fixtures; existing tenant data is never removed.
+test('Postgres 18 enforces tenant isolation and immutable records', async (t) => {
+  const admin = createPool(url, { connectionTimeoutMillis: 2000 });
+  try {
+    try { await admin.query('SELECT 1'); } catch (error) {
+      if (required) throw error;
+      t.skip('Postgres unavailable; set FLOWS_REQUIRE_PG=1 to require it');
+      return;
+    }
+    const version = await admin.query("SELECT current_setting('server_version_num')::integer AS version");
+    assert.ok(version.rows[0].version >= 180000, 'Postgres 18 or newer is required');
+    const roleExists = await admin.query("SELECT 1 FROM pg_roles WHERE rolname='flows_app'");
+    if (!roleExists.rowCount || process.env.FLOWS_TEST_BOOTSTRAP === '1') await applyControlPlaneSchema(admin, { appPassword: password });
+    else {
+      const schema = await admin.query("SELECT to_regclass('public.fl_flows') AS table_name");
+      if (!schema.rows[0].table_name) throw new Error('flows_app already exists but this database has not been initialized; use an isolated cluster or explicitly set FLOWS_TEST_BOOTSTRAP=1 to reset its password and initialize it');
+    }
+    const runtimeUrl = new URL(url);
+    runtimeUrl.username = 'flows_app';
+    runtimeUrl.password = password;
+    const pool = createPool(runtimeUrl.toString(), { connectionTimeoutMillis: 2000 });
+    const unscoped = await pool.connect();
+    try {
+      const role = await pool.query("SELECT current_user AS username, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user");
+      assert.deepEqual(role.rows[0], { username: 'flows_app', rolsuper: false, rolbypassrls: false });
+      const suffix = randomUUID().replaceAll('-', '');
+      const orgA = `a_${suffix}`;
+      const orgB = `b_${suffix}`;
+      const ids = (org: string) => ({ flow: `f_${org}`, version: `v_${org}`, sub: `s_${org}`, run: `r_${org}`, step: `st_${org}`, rev: `c_${org}`, token: `hash_${org}` });
+      async function seed(org: string) {
+        const id = ids(org);
+        await withOrgTx(pool, org, async (c) => {
+          await c.query('INSERT INTO fl_flows (id,org_id,slug,title) VALUES ($1,$2,$3,$4)', [id.flow, org, `flow-${suffix}`, 'test']);
+          await c.query("INSERT INTO fl_flow_versions (id,org_id,flow_id,version_num,definition_json,content_sha256,published_by) VALUES ($1,$2,$3,1,'{}','hash','test')", [id.version, org, id.flow]);
+          await c.query("INSERT INTO fl_trigger_subscriptions (id,org_id,flow_id,flow_version_id,trigger_kind,subscription_token_hash) VALUES ($1,$2,$3,$4,'webhook',$5)", [id.sub, org, id.flow, id.version, id.token]);
+          await c.query("INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status) VALUES ($1,$2,$3,$4,$5,'run','running')", [id.run, org, id.flow, id.version, `wf_${org}`]);
+          await c.query("INSERT INTO fl_run_steps (id,org_id,run_record_id,node_id,status) VALUES ($1,$2,$3,'node','running')", [id.step, org, id.run]);
+          await c.query("INSERT INTO fl_state_kv (org_id,namespace,key,value_json) VALUES ($1,'ns','key','{}')", [org]);
+          await c.query("INSERT INTO fl_dedupe_keys (org_id,scope,dedupe_key) VALUES ($1,'scope','key')", [org]);
+          await c.query("INSERT INTO fl_pinned_data (org_id,flow_id,node_id,payload_json,updated_by) VALUES ($1,$2,'node','{}','test')", [org, id.flow]);
+          await c.query("INSERT INTO fl_config_revisions (id,org_id,revision,plan_hash,content_sha256,snapshot_json,applied_by) VALUES ($1,$2,'rev','plan','sha','{}','test')", [id.rev, org]);
+        });
+      }
+      // Hold a fresh connection before any transaction assigns this custom GUC.
+      assert.equal((await unscoped.query("SELECT current_setting('app.org_id', true) AS org")).rows[0].org, null);
+      await seed(orgA);
+      await seed(orgB);
+      const upgradeClient = await admin.connect();
+      try {
+        await upgradeClient.query('BEGIN');
+        await upgradeClient.query('GRANT UPDATE (content_sha256) ON fl_flow_versions TO PUBLIC, flows_app');
+        await upgradeClient.query("SELECT set_config('flows.app_role','flows_app',true), set_config('flows.app_password',$1,true)", [password]);
+        const setup = await readFile(new URL('../../../sql/setup-app-role.sql', import.meta.url), 'utf8');
+        await upgradeClient.query(setup);
+        const privilege = await upgradeClient.query("SELECT has_column_privilege('flows_app','public.fl_flow_versions','content_sha256','UPDATE') AS allowed");
+        assert.equal(privilege.rows[0].allowed, false);
+      } finally {
+        await upgradeClient.query('ROLLBACK');
+        upgradeClient.release();
+      }
+      const b = ids(orgB);
+      const inserts: Array<[string, string, string[]]> = [
+        ['fl_flows', "(id,org_id,slug,title) VALUES ('missing_f',$1,'missing','test')", [orgB]],
+        ['fl_flow_versions', "(id,org_id,flow_id,version_num,definition_json,content_sha256,published_by) VALUES ('missing_v',$1,$2,9,'{}','x','test')", [orgB,b.flow]],
+        ['fl_trigger_subscriptions', "(id,org_id,flow_id,flow_version_id,trigger_kind) VALUES ('missing_s',$1,$2,$3,'webhook')", [orgB,b.flow,b.version]],
+        ['fl_runs', "(id,org_id,flow_id,flow_version_id,workflow_id,run_id,status) VALUES ('missing_r',$1,$2,$3,'missing','run','running')", [orgB,b.flow,b.version]],
+        ['fl_run_steps', "(id,org_id,run_record_id,node_id,status) VALUES ('missing_st',$1,$2,'other','running')", [orgB,b.run]],
+        ['fl_state_kv', "(org_id,namespace,key,value_json) VALUES ($1,'missing','key','{}')", [orgB]],
+        ['fl_dedupe_keys', "(org_id,scope,dedupe_key) VALUES ($1,'missing','key')", [orgB]],
+        ['fl_pinned_data', "(org_id,flow_id,node_id,payload_json,updated_by) VALUES ($1,$2,'missing','{}','test')", [orgB,b.flow]],
+        ['fl_config_revisions', "(id,org_id,revision,plan_hash,content_sha256,snapshot_json,applied_by) VALUES ('missing_rev',$1,'rev','plan','sha','{}','test')", [orgB]],
+      ];
+      for (const setting of [null, '']) {
+        const client = unscoped;
+        if (setting !== null) await client.query("SELECT set_config('app.org_id', '', false)");
+        assert.equal((await client.query("SELECT current_setting('app.org_id', true) AS org")).rows[0].org, setting);
+        for (const [table, clause, params] of inserts) {
+          const result = await client.query(`SELECT * FROM ${table}`);
+          assert.equal(result.rowCount, 0, `${table} without org`);
+          await assert.rejects(client.query(`INSERT INTO ${table} ${clause}`, params), /row-level security/);
+        }
+      }
+      await withOrgTx(pool, orgA, async (c) => {
+        for (const table of tables) {
+          assert.equal((await c.query(`SELECT * FROM ${table} WHERE org_id=$1`, [orgB])).rowCount, 0, table);
+          if (!['fl_flow_versions', 'fl_config_revisions'].includes(table)) {
+            assert.equal((await c.query(`UPDATE ${table} SET org_id=org_id WHERE org_id=$1`, [orgB])).rowCount, 0, table);
+            assert.equal((await c.query(`DELETE FROM ${table} WHERE org_id=$1`, [orgB])).rowCount, 0, table);
+          }
+        }
+      });
+      for (const table of ['fl_flow_versions', 'fl_config_revisions']) {
+        for (const verb of ['UPDATE', 'DELETE']) {
+          await assert.rejects(withOrgTx(pool, orgA, (c) => c.query(verb === 'UPDATE' ? `UPDATE ${table} SET org_id=org_id` : `DELETE FROM ${table}`)), /permission denied/);
+          await assert.rejects(withOrgTx(pool, orgA, (c) => c.query(verb === 'UPDATE' ? `UPDATE ${table} SET org_id=org_id WHERE org_id=$1` : `DELETE FROM ${table} WHERE org_id=$1`, [orgB])), /permission denied/);
+          const clause = verb === 'UPDATE' ? `UPDATE ${table} SET org_id=org_id WHERE org_id=$1` : `DELETE FROM ${table} WHERE org_id=$1`;
+          await assert.rejects(admin.query(clause, [orgA]), /immutable|append-only/);
+        }
+        // The version table is referenced by other tables, so PostgreSQL rejects
+        // TRUNCATE before firing its trigger unless referencing tables are included.
+        // Inspect its trigger instead of issuing a multi-table destructive command.
+        if (table === 'fl_config_revisions') {
+          const adminClient = await admin.connect();
+          try {
+            await adminClient.query('BEGIN');
+            await assert.rejects(adminClient.query(`TRUNCATE ${table}`), /append-only/);
+          } finally {
+            await adminClient.query('ROLLBACK');
+            adminClient.release();
+          }
+        }
+      }
+      const truncateTrigger = await admin.query("SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.fl_flow_versions'::regclass AND tgname = 'fl_flow_versions_no_truncate' AND tgenabled <> 'D'");
+      assert.equal(truncateTrigger.rowCount, 1);
+      assert.deepEqual(await lookupSubscriptionByTokenHash(pool, b.token), { org_id: orgB, flow_id: b.flow, subscription_id: b.sub });
+      assert.equal(await lookupSubscriptionByTokenHash(pool, 'unknown'), null);
+      await withOrgTx(pool, orgB, (c) => c.query('UPDATE fl_trigger_subscriptions SET enabled=false WHERE id=$1', [b.sub]));
+      assert.equal(await lookupSubscriptionByTokenHash(pool, b.token), null);
+    } finally { unscoped.release(); await pool.end(); }
+  } finally { await admin.end(); }
+});
+
+test('invalid org IDs fail before acquiring a connection', async () => {
+  let connected = false;
+  const pool = { connect: async () => { connected = true; throw new Error('unexpected connection'); } } as unknown as Pool;
+  for (const org of ['', ' ', ' a', 'a.b', 'a'.repeat(129)]) {
+    await assert.rejects(withOrgTx(pool, org, async () => undefined), /invalid orgId/);
+  }
+  assert.equal(connected, false);
+});
