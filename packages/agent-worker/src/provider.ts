@@ -1,5 +1,5 @@
-import type { JsonSchema } from './json-schema.js';
-import { isObject } from './json-schema.js';
+import type { JsonSchema } from '@archwayai/flows-extensions';
+import { isObject } from '@archwayai/flows-extensions';
 import { assertSafeObject, raceAbort, readJson, safeUrl } from './util.js';
 
 export const AGENT_ERROR_CODES = ['AGENT_TIMEOUT', 'AGENT_TOKEN_BUDGET_EXCEEDED', 'AGENT_MAX_STEPS_EXCEEDED', 'AGENT_TOOL_NOT_ALLOWED', 'AGENT_TOOL_NOT_READ_ONLY', 'AGENT_SELF_APPROVAL_BLOCKED', 'AGENT_OUTPUT_SCHEMA_INVALID', 'AGENT_SECRET_DETECTED', 'AGENT_TENANT_MISMATCH', 'AGENT_MODEL_ERROR'] as const;

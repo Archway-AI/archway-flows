@@ -6,6 +6,7 @@ const databaseUrl = process.env.DATABASE_URL;
 const token = process.env.ARCHWAY_FLOWS_TOKEN;
 const orgId = process.env.ARCHWAY_FLOWS_ORG_ID;
 const ingressSecret = process.env.ARCHWAY_FLOWS_WEBHOOK_SECRET;
+const ledgerSecret = process.env.ARCHWAY_FLOWS_LEDGER_WEBHOOK_SECRET;
 const internalSecret = process.env.ARCHWAY_FLOWS_INTERNAL_SECRET;
 if (!databaseUrl || !token || !orgId || !ingressSecret || !internalSecret) throw new Error('DATABASE_URL, ARCHWAY_FLOWS_TOKEN, ARCHWAY_FLOWS_ORG_ID, ARCHWAY_FLOWS_WEBHOOK_SECRET and ARCHWAY_FLOWS_INTERNAL_SECRET are required');
 const pool = createPool(databaseUrl);
@@ -16,6 +17,7 @@ const app = createApp({
   pool,
   authResolver: createStaticTokenAuthResolver({ [token]: { orgId, actorId: 'environment' } }),
   ingressResolver: (slug) => slug === ingressSlug ? { orgId, webhookSecret: ingressSecret } : null,
+  ...(ledgerSecret ? { ledgerWebhookResolver: (slug: string) => slug === ingressSlug ? { orgId, webhookSecret: ledgerSecret } : null } : {}),
   internalAuthSecret: internalSecret,
   workflowStarter: bridgeUrl
     ? new HttpWorkflowStarter({ url: bridgeUrl, authSecret: process.env.ARCHWAY_FLOWS_BRIDGE_SECRET ?? internalSecret })

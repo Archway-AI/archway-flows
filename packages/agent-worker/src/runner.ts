@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { canonicalizeJson, scanRawSecrets } from '@archwayai/flows-config';
 import { computeToolDigest } from '@archwayai/flows-extensions';
-import { isObject, matchesJsonSchema, validateJsonSchema, type JsonSchema } from './json-schema.js';
+import { isObject, matchesJsonSchema, validateJsonSchema, type JsonSchema } from '@archwayai/flows-extensions';
 import { AGENT_ERROR_CODES, AgentError, type AgentErrorCode, type AgentModelProvider, type ModelMessage, type ModelToolDefinition } from './provider.js';
 import { assertNoSelfApprovalInArgs, isSelfApprovalForbidden, validateWarrant, type AgentToolContext, type AgentToolExecutor, type AgentWarrant } from './connect-tools.js';
 import { sanitizeTelemetryAttributes, sanitizeTelemetryString, type OtelSpan, type OtelSpanExporter } from './otel.js';

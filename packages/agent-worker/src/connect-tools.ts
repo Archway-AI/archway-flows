@@ -1,12 +1,12 @@
 import { timingSafeEqual } from 'node:crypto';
 import { scanRawSecrets } from '@archwayai/flows-config';
 import { computeToolDigest, type PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
-import { isObject } from './json-schema.js';
+import { isObject } from '@archwayai/flows-extensions';
 import { AgentError } from './provider.js';
 import { assertSafeObject, cleanValue, raceAbort, readJson, safeUrl, truncateUtf8 } from './util.js';
 
 export type ProfileTokenResolver = (orgId: string, connectProfileSlug: string, signal?: AbortSignal) => Promise<string> | string;
-export interface AgentWarrant { token?: string; warrantToken?: string; actionId: string; orgId?: string; tool?: string; expiresAt?: string | number }
+export interface AgentWarrant { warrantToken?: string; actionId: string; orgId?: string; tool?: string; expiresAt?: string | number }
 export type WarrantVerifier = (params: { orgId: string; connectProfileSlug: string; toolName: string; schemaHash: string; arguments: Record<string, unknown>; warrant: AgentWarrant }, signal?: AbortSignal) => Promise<{ ok: true; actionId: string } | { ok: false; reason?: string }>;
 export interface ConnectMcpToolDescriptor extends PinnedConnectToolDescriptor { _meta?: Record<string, unknown> }
 export interface AgentToolContext { orgId: string; connectProfileSlug: string; allowedTools: readonly string[]; schemaHashes?: Readonly<Record<string, string>>; allowGovernedWrites?: boolean; warrant?: AgentWarrant; consumedActionIds?: Set<string>; maxToolOutputBytes?: number; toolResultSecretPolicy?: 'redact' | 'fail_closed' }
@@ -17,13 +17,13 @@ export function validateWarrant(warrant: AgentWarrant | undefined, orgId: string
   if (!warrant || typeof warrant.actionId !== 'string' || !warrant.actionId.trim() || warrant.actionId !== warrant.actionId.trim() || typeof warrant.warrantToken !== 'string' || !warrant.warrantToken.trim() || warrant.orgId !== orgId || typeof warrant.tool !== 'string' || !warrant.tool.trim() || (tool !== undefined && warrant.tool !== tool) || (typeof warrant.expiresAt !== 'string' && typeof warrant.expiresAt !== 'number') || !Number.isFinite(new Date(warrant.expiresAt).getTime()) || new Date(warrant.expiresAt).getTime() <= Date.now()) throw new AgentError('AGENT_TOOL_NOT_READ_ONLY', 'Invalid warrant');
 }
 function decodePercent(value: string): string {
-  let out = value.normalize('NFKC');
-  for (let i = 0; i < 3 && /%[0-9a-f]{2}/i.test(out); i++) out = out.replace(/(?:%[0-9a-f]{2})+/gi, encoded => { try { return decodeURIComponent(encoded); } catch { return encoded.replace(/%([0-9a-f]{2})/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16))); } }).normalize('NFKC');
+  let out = value.normalize('NFKC').replace(/\p{Cf}/gu, '');
+  for (let i = 0; i < 3 && /%[0-9a-f]{2}/i.test(out); i++) out = out.replace(/(?:%[0-9a-f]{2})+/gi, encoded => { try { return decodeURIComponent(encoded); } catch { return encoded.replace(/%([0-9a-f]{2})/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16))); } }).normalize('NFKC').replace(/\p{Cf}/gu, '');
   if (/%[0-9a-f]{2}/i.test(out)) throw new AgentError('AGENT_SELF_APPROVAL_BLOCKED', 'Invalid encoded argument');
   return out;
 }
 export function isSelfApprovalForbidden(name: string, targetUrl?: string): boolean {
-  const normalized = name.normalize('NFKC').toLowerCase().replace(/[_\-.:/\s]+/g, '');
+  const normalized = name.normalize('NFKC').replace(/\p{Cf}/gu, '').toLowerCase().replace(/[_\-.:/\s]+/g, '');
   if (/(?:killswitch|humandecision|submitapproval|(?:actionledger|ledger)(?:approve|decide|deny|reject|reconcile|feedback|warrant|killswitch)|(?:approve|decide|deny|reject|reconcile)action|warrantverify)/.test(normalized)) return true;
   if (!targetUrl) return false;
   const decoded = decodePercent(targetUrl).toLowerCase();

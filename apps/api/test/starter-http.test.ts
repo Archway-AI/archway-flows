@@ -52,3 +52,20 @@ test('HTTP bridge signs schedule, consent and synchronous webhook requests', asy
   ]);
   assert.equal(calls[1]?.body, '');
 });
+
+test('HTTP starter signs decision signals using the worker wire contract', async () => {
+  for (const [decision, expected] of [['approved', 'approved'], ['declined', 'rejected'], ['cancelled', 'cancelled'], ['expired', 'expired']] as const) {
+    const starter = new HttpWorkflowStarter({ url: 'http://bridge/', authSecret: 'secret', async fetch(url, init) {
+      const request = new Request(url, init);
+      const path = new URL(request.url).pathname;
+      const body = await request.text();
+      assert.equal(request.method, 'POST');
+      assert.equal(path, '/workflows/workflow%2Fone%3A%C3%A9/signal/decision');
+      assert.equal(request.headers.get('x-archway-org-id'), 'org');
+      assert.ok(verifyInternalSignature('POST', path, body, request.headers.get('x-archway-internal-signature'), 'secret'));
+      assert.deepEqual(JSON.parse(body), { orgId: 'org', actionId: 'action', decision: expected, ...(decision === 'approved' ? { warrant: 'war_v1.example' } : {}), reason: 'reason' });
+      return new Response(null, { status: 204 });
+    } });
+    await starter.signalDecision({ workflowId: 'workflow/one:é', orgId: 'org', actionId: 'action', decision, warrantToken: 'war_v1.example', reason: 'reason', decidedAt: 'ignored' });
+  }
+});
