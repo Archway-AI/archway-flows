@@ -1,0 +1,16 @@
+{
+  "name": "@archwayai/flows-cli",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": { "archway-flows": "./dist/index.js" },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b && tsc -p tsconfig.test.json --noEmit",
+    "test": "pnpm run build && node --test test/*.test.ts"
+  },
+  "dependencies": { "@archwayai/flows-config": "workspace:*" },
+  "devDependencies": { "@types/node": "^22.15.0", "typescript": "^5.8.0" }
+}

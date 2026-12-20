@@ -1,0 +1,12 @@
+{
+  "name": "@archwayai/flows-config",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "Apache-2.0",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": { ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" } },
+  "scripts": { "build": "tsc -b", "typecheck": "tsc -b", "test": "tsc -b && node --test test/*.test.mjs" },
+  "dependencies": { "zod": "^3.24.4" },
+  "devDependencies": { "typescript": "^5.8.0", "@types/node": "^22.15.0" }
+}
