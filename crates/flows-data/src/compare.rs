@@ -4,7 +4,11 @@ use flows_kernel::canonical::canonicalize_json;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{DataError, error::lookup, validate_path_segments};
+use crate::{
+    DataError,
+    error::{lookup, validate_item_count},
+    validate_path_segments,
+};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChangedRecord {
@@ -42,6 +46,8 @@ pub fn compare_datasets(
     b: &[Value],
     key_field: &str,
 ) -> Result<DatasetDiff, DataError> {
+    validate_item_count(a)?;
+    validate_item_count(b)?;
     validate_path_segments(key_field)?;
     let left = index(a, key_field)?;
     let mut right = index(b, key_field)?;

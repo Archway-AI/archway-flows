@@ -11,6 +11,7 @@ use flows_data::{
 use flows_kernel::canonical::canonical_digest;
 use proptest::prelude::*;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 
 #[test]
@@ -289,13 +290,54 @@ impl BlobStore for CorruptStore {
 }
 
 #[tokio::test]
-async fn hydration_checks_even_a_backend_that_returns_different_valid_json() -> Result<(), DataError>
-{
-    let envelope = externalize_if_large(&InMemoryBlobStore::new(), "A", json!(1), 0).await?;
+async fn hydration_checks_custom_store_keys_and_content() -> Result<(), DataError> {
+    let mut envelope = externalize_if_large(&InMemoryBlobStore::new(), "A", json!(1), 0).await?;
+    for invalid in [
+        "../file",
+        "/etc/file",
+        "path\\file",
+        "bad:part",
+        "bad\npart",
+    ] {
+        envelope["$blobRef"]["storageKey"] = json!(invalid);
+        assert!(matches!(
+            hydrate_if_ref(&CorruptStore, "A", envelope.clone()).await,
+            Err(DataError::InvalidBlobRef)
+        ));
+    }
+    envelope["$blobRef"]["storageKey"] = json!("objects/valid");
     assert!(matches!(
         hydrate_if_ref(&CorruptStore, "A", envelope).await,
         Err(DataError::IntegrityMismatch)
     ));
+    Ok(())
+}
+
+fn org_directory_name(org_id: &str) -> String {
+    hex::encode(Sha256::digest(org_id.as_bytes()))
+}
+
+#[tokio::test]
+async fn disk_isolates_case_distinct_orgs_on_case_insensitive_filesystems() -> Result<(), DataError>
+{
+    let dir = tempdir()?;
+    let store = LocalDiskBlobStore::new(dir.path());
+    let bytes = Bytes::from_static(b"data");
+    let mut reference = store.put("Acme", bytes.clone()).await?;
+    reference.org_id = "acme".into();
+    assert!(matches!(
+        store.get("acme", &reference).await,
+        Err(DataError::BlobNotFound)
+    ));
+    store.put("acme", bytes.clone()).await?;
+    assert_eq!(fs::read_dir(dir.path())?.count(), 2);
+    for org in ["Acme", "acme"] {
+        let path = dir
+            .path()
+            .join(org_directory_name(org))
+            .join(&reference.storage_key);
+        assert_eq!(fs::read(path)?, bytes);
+    }
     Ok(())
 }
 
@@ -308,7 +350,7 @@ async fn disk_rejects_corruption_and_path_traversal_after_concurrent_writes()
     let (left, right) = tokio::join!(store.put("A", bytes.clone()), store.put("A", bytes.clone()));
     let mut blob_ref = left?;
     assert_eq!(blob_ref, right?);
-    let org_dir = dir.path().join("A");
+    let org_dir = dir.path().join(org_directory_name("A"));
     assert_eq!(fs::read_dir(&org_dir)?.count(), 1);
     let path = org_dir.join(format!("{}.blob", blob_ref.sha256));
     assert_eq!(fs::read(&path)?.as_slice(), bytes.as_ref());
@@ -342,8 +384,8 @@ async fn disk_rejects_symlinked_tenant_directories_and_files() -> Result<(), Dat
     let store = LocalDiskBlobStore::new(dir.path());
     let bytes = Bytes::from_static(b"true");
     let mut blob_ref = store.put("A", bytes.clone()).await?;
-    let tenant = dir.path().join("A");
-    symlink(&tenant, dir.path().join("B"))?;
+    let tenant = dir.path().join(org_directory_name("A"));
+    symlink(&tenant, dir.path().join(org_directory_name("B")))?;
     assert!(matches!(
         store.put("B", bytes).await,
         Err(DataError::InvalidBlobRef)
@@ -353,7 +395,7 @@ async fn disk_rejects_symlinked_tenant_directories_and_files() -> Result<(), Dat
         store.get("B", &blob_ref).await,
         Err(DataError::InvalidBlobRef)
     ));
-    let other = dir.path().join("C");
+    let other = dir.path().join(org_directory_name("C"));
     fs::create_dir(&other)?;
     symlink(
         tenant.join(&blob_ref.storage_key),

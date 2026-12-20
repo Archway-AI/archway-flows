@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 
 use flows_data::*;
+use flows_kernel::canonical::{CANONICAL_MAX_BYTES, MAX_SAFE_INTEGER};
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
@@ -47,7 +48,7 @@ fn transform_rejects_unsafe_keys_malformed_expressions_and_deep_nesting() {
         json!({"fields": {"a": {"$expr": 123}}}),
         json!({"fields": {"a": {"$expr": "secret()"}}}),
         json!({"pick": ["constructor"]}),
-        json!({"omit": ["a..b"]}),
+        json!({"omit": ["__proto__"]}),
         json!({"rename": {"x": "prototype"}}),
         json!({"merge": [[]]}),
     ] {
@@ -75,10 +76,35 @@ fn transform_rejects_unsafe_keys_malformed_expressions_and_deep_nesting() {
 }
 
 #[test]
+fn transform_treats_json_keys_literally_and_limits_their_utf8_size() {
+    let input = json!({"": 0, "a.": 1, "x..y": 2, "a.b": 3});
+    let spec = serde_json::from_value(json!({
+        "pick": ["", "a.", "x..y", "a.b"],
+        "omit": ["x..y"],
+        "rename": {"a.": "x..y"},
+        "fields": {"z.": [{"": 4}]},
+        "merge": [{"q..r": 5}]
+    }))
+    .unwrap();
+    assert_eq!(
+        transform(&input, &Value::Null, &spec).unwrap(),
+        json!({"": 0, "x..y": 1, "a.b": 3, "z.": [{"": 4}], "q..r": 5})
+    );
+    let boundary = "é".repeat(512);
+    let mut input = json!({(boundary.clone()): 1});
+    assert!(transform(&input, &Value::Null, &TransformSpec::default()).is_ok());
+    input[format!("{boundary}x")] = Value::Null;
+    assert!(matches!(
+        transform(&input, &Value::Null, &TransformSpec::default()),
+        Err(DataError::InvalidPath)
+    ));
+}
+
+#[test]
 fn split_out_resolves_parent_paths_and_preserves_item_values() {
     let input = json!({
         "trigger": {"id": "parent", "properties": {
-            "line_items": [{"id": "item", "units": 3}, 2, null], "store": "S"
+            "line_items": [{"sku": "item", "units": 3}, 2, null], "store": "S"
         }}
     });
     let spec: SplitOutSpec = serde_json::from_value(json!({
@@ -90,7 +116,7 @@ fn split_out_resolves_parent_paths_and_preserves_item_values() {
     assert_eq!(
         split_out(&input, &spec).unwrap(),
         [
-            json!({"id": "item", "store": "S", "units": 3}),
+            json!({"id": "parent", "sku": "item", "store": "S", "units": 3}),
             json!({"id": "parent", "store": "S", "item": 2}),
             json!({"id": "parent", "store": "S", "item": null})
         ]
@@ -107,6 +133,93 @@ fn split_out_resolves_parent_paths_and_preserves_item_values() {
             .is_err()
         );
     }
+}
+
+#[test]
+fn split_out_rejects_parent_collisions_even_for_wrapped_items() {
+    let spec = SplitOutSpec {
+        path: "items".into(),
+        include_parent_fields: vec!["meta.item".into()],
+        ..Default::default()
+    };
+    for item in [json!({"item": 1}), json!(1), Value::Null, json!([])] {
+        let input = json!({"meta": {"item": 1}, "items": [item]});
+        assert!(matches!(
+            split_out(&input, &spec),
+            Err(DataError::DuplicateKey)
+        ));
+    }
+}
+
+#[test]
+fn split_out_validates_nested_items_and_projected_parents() {
+    for key in ["__proto__", "constructor", "prototype"] {
+        let mut spec = SplitOutSpec {
+            path: "items".into(),
+            ..Default::default()
+        };
+        let mut input = json!({"meta": {}, "items": [{"a.b": [{key: true}]}]});
+        assert!(matches!(
+            split_out(&input, &spec),
+            Err(DataError::InvalidPath)
+        ));
+        spec.include_parent_fields.push("meta".into());
+        assert!(matches!(
+            split_out(&input, &spec),
+            Err(DataError::InvalidPath)
+        ));
+        input["items"] = json!([{"": [{"x..y": false}]}]);
+        assert!(split_out(&input, &spec).is_ok());
+        input["meta"] = json!([{key: true}]);
+        assert!(matches!(
+            split_out(&input, &spec),
+            Err(DataError::InvalidPath)
+        ));
+    }
+}
+
+#[test]
+fn split_out_bounds_parent_amplification_and_combined_output() {
+    let spec = SplitOutSpec {
+        path: "items".into(),
+        include_parent_fields: vec!["meta".into()],
+        ..Default::default()
+    };
+    let count = 1024;
+    let per_item = CANONICAL_MAX_BYTES / count;
+    let mut input = json!({"meta": "x".repeat(per_item), "items": vec![0; count]});
+    // Parent multiplication must fail before the first item is examined.
+    input["items"][0] = json!({"meta": false});
+    assert!(matches!(
+        split_out(&input, &spec),
+        Err(DataError::ByteLimitExceeded)
+    ));
+    input["items"][0] = json!(0);
+    // Leave room for the parent and array punctuation but not the "item" wrappers.
+    input["meta"] = json!("x".repeat(per_item - 14));
+    assert!(matches!(
+        split_out(&input, &spec),
+        Err(DataError::ByteLimitExceeded)
+    ));
+    input["items"] = json!(vec![json!({}); count]);
+    assert!(split_out(&input, &spec).is_ok());
+}
+
+#[test]
+fn split_out_counts_escaping_commas_and_array_brackets_without_parents() {
+    let spec = SplitOutSpec {
+        path: "items".into(),
+        ..Default::default()
+    };
+    // Each newline costs two bytes and the two strings and array cost seven.
+    let escaped = "\n".repeat((CANONICAL_MAX_BYTES - 8) / 4);
+    let mut input = json!({"items": [escaped, format!("{escaped}x")]});
+    assert!(split_out(&input, &spec).is_ok());
+    input["items"][1] = json!(format!("{escaped}xx"));
+    assert!(matches!(
+        split_out(&input, &spec),
+        Err(DataError::ByteLimitExceeded)
+    ));
 }
 
 #[test]
@@ -149,7 +262,7 @@ fn integer_sums_stay_exact_and_serialization_rejects_out_of_range_totals() {
     .unwrap();
     let expected = i128::from(large) + i128::from(u64::MAX) + i128::from(i64::MIN);
     assert_eq!(total, SumResult::Integer(expected));
-    assert_eq!(total.to_json().unwrap(), json!(expected));
+    assert!(matches!(total.to_json(), Err(DataError::NumericOverflow)));
     let too_large = sum(&[json!(u64::MAX), json!(1)], None).unwrap();
     assert_eq!(too_large, SumResult::Integer(1i128 << 64));
     assert!(matches!(
@@ -169,6 +282,67 @@ fn integer_sums_stay_exact_and_serialization_rejects_out_of_range_totals() {
         sum(&[json!("2")], None),
         Err(DataError::NotANumber)
     ));
+}
+
+#[test]
+fn sum_serialization_respects_both_safe_integer_boundaries() {
+    for n in [MAX_SAFE_INTEGER, -MAX_SAFE_INTEGER] {
+        assert_eq!(SumResult::Integer(n.into()).to_json().unwrap(), json!(n));
+        let unsafe_sum = aggregate(
+            &[json!(n), json!(n.signum())],
+            &AggregateSpec::Sum { field: None },
+        );
+        assert!(matches!(unsafe_sum, Err(DataError::NumericOverflow)));
+    }
+    assert!(matches!(
+        SumResult::Integer(i128::MIN).to_json(),
+        Err(DataError::NumericOverflow)
+    ));
+    assert!(matches!(
+        SumResult::Float((MAX_SAFE_INTEGER + 1) as f64).to_json(),
+        Err(DataError::NumericOverflow)
+    ));
+}
+
+#[test]
+fn shaping_operations_reject_oversized_inputs_before_processing_rows() {
+    let rows = vec![Value::Null; MAX_ITEMS + 1];
+    let spec = AggregateSpec::Count { field: None };
+    for result in [
+        sort_items(&rows, &[]).map(drop),
+        limit_items(&rows, 0, Some(1)).map(drop),
+        dedupe_items(&rows, "loop.item", None).map(drop),
+        compare_datasets(&rows, &[], "id").map(drop),
+        compare_datasets(&[], &rows, "id").map(drop),
+        aggregate(&rows, &spec).map(drop),
+        group_by(&rows, "id").map(drop),
+    ] {
+        assert!(matches!(result, Err(DataError::ItemLimitExceeded)));
+    }
+    assert_eq!(
+        aggregate(&rows[..MAX_ITEMS], &spec).unwrap(),
+        json!(MAX_ITEMS)
+    );
+}
+
+#[test]
+fn group_by_allows_four_levels_and_rejects_a_fifth_even_without_rows() {
+    let group = |child| AggregateSpec::GroupBy {
+        field: "k".into(),
+        aggregations: [("n".into(), child)].into(),
+    };
+    let spec = (0..4).fold(AggregateSpec::Count { field: None }, |child, _| {
+        group(child)
+    });
+    let rows = [json!({"k": "a"})];
+    assert!(aggregate(&rows, &spec).is_ok());
+    let too_deep = group(spec);
+    for input in [rows.as_slice(), &[]] {
+        assert!(matches!(
+            aggregate(input, &too_deep),
+            Err(DataError::NestingTooDeep)
+        ));
+    }
 }
 
 #[test]
@@ -319,9 +493,12 @@ fn sort_uses_type_rank_secondary_keys_and_nulls_last_in_both_directions() {
             rows[3].clone()
         ]
     );
-    assert_eq!(limit_items(&sorted, 1, Some(2)), sorted[1..3]);
-    assert_eq!(limit_items(&sorted, 2, Some(usize::MAX)), sorted[2..]);
-    assert!(limit_items(&sorted, usize::MAX, None).is_empty());
+    assert_eq!(limit_items(&sorted, 1, Some(2)).unwrap(), sorted[1..3]);
+    assert_eq!(
+        limit_items(&sorted, 2, Some(usize::MAX)).unwrap(),
+        sorted[2..]
+    );
+    assert!(limit_items(&sorted, usize::MAX, None).unwrap().is_empty());
 }
 
 #[test]

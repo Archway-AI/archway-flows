@@ -10,6 +10,7 @@ use tokio::sync::Mutex;
 
 use crate::{
     DataError,
+    error::validate_item_count,
     kv::{ExpiringMap, StateKey, expires_at, now_sec},
 };
 
@@ -18,6 +19,7 @@ pub fn dedupe_items(
     key_expr: &str,
     base_ctx: Option<&Value>,
 ) -> Result<Vec<Value>, DataError> {
+    validate_item_count(items)?;
     let expr = parse_expr(key_expr)?;
     let mut ctx = match base_ctx {
         Some(ctx @ Value::Object(_)) => ctx.clone(),

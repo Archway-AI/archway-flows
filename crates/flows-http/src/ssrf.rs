@@ -15,6 +15,7 @@ pub fn is_private_ipv4(ip: Ipv4Addr) -> bool {
             | [169, 254, ..]
             | [172, 16..=31, ..]
             | [192, 0, 0 | 2, _]
+            | [192, 88, 99, _]
             | [192, 168, ..]
             | [198, 18 | 19, ..]
             | [198, 51, 100, _]
@@ -34,10 +35,7 @@ pub fn is_private_ipv6(ip: Ipv6Addr) -> bool {
         | [0x64, 0xff9b, 1, ..]
         | [0x100, 0, 0, 0, ..]
         | [0x2001, 0 | 0xdb8, ..]
-        | [
-            0x2002 | 0xfc00..=0xfdff | 0xfe80..=0xfebf | 0xff00..=0xffff,
-            ..,
-        ] => true,
+        | [0x2002 | 0xfc00..=0xfdff | 0xfe80..=0xffff, ..] => true,
         _ => false,
     }
 }
@@ -70,6 +68,9 @@ pub fn is_blocked_hostname(host: &str) -> bool {
                     | "instance-data"
             ) || [
                 ".local",
+                ".lan",
+                ".corp",
+                ".intranet",
                 ".internal",
                 ".localdomain",
                 ".localhost",
@@ -205,11 +206,15 @@ mod tests {
             allowed_test_addrs: BTreeSet::from([addr]),
             ..SsrfPolicy::default()
         };
-        let target = validate_and_resolve_url("https://example.test.:8080", &policy, &dns)
-            .await
-            .unwrap();
-        assert_eq!(target.host, target.url.host_str().unwrap());
-        assert_eq!(target.pinned_addrs, [addr]);
+        for (url, expected_host) in [
+            ("https://example.test.:8080", "example.test."),
+            ("https://bücher.test:8080", "xn--bcher-kva.test"),
+        ] {
+            let target = validate_and_resolve_url(url, &policy, &dns).await.unwrap();
+            assert_eq!(target.host, expected_host);
+            assert_eq!(target.host, target.url.host_str().unwrap());
+            assert_eq!(target.pinned_addrs, [addr]);
+        }
         for url in ["https://example.test:8081", "https://127.0.0.1:8080"] {
             assert!(matches!(
                 validate_and_resolve_url(url, &policy, &dns).await,

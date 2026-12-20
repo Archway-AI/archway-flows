@@ -7,7 +7,10 @@ use flows_kernel::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::{DataError, validate_path_segments};
+use crate::{
+    DataError,
+    error::{validate_data_key, validate_data_keys},
+};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
@@ -17,27 +20,6 @@ pub struct TransformSpec {
     pub omit: Vec<String>,
     pub merge: Vec<Value>,
     pub rename: BTreeMap<String, String>,
-}
-
-fn validate_keys(value: &Value, depth: usize) -> Result<(), DataError> {
-    if depth > CANONICAL_MAX_DEPTH {
-        return Err(DataError::DepthLimitExceeded);
-    }
-    match value {
-        Value::Array(items) => {
-            for item in items {
-                validate_keys(item, depth + 1)?;
-            }
-        }
-        Value::Object(fields) => {
-            for (name, value) in fields {
-                validate_path_segments(name)?;
-                validate_keys(value, depth + 1)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
 }
 
 fn template(value: &Value, ctx: &Value, depth: usize) -> Result<Value, DataError> {
@@ -52,12 +34,12 @@ fn template(value: &Value, ctx: &Value, depth: usize) -> Result<Value, DataError
                     .filter(|_| fields.len() == 1)
                     .ok_or(DataError::InvalidTemplate)?;
                 let output = eval_expr(&parse_expr(source)?, ctx)?;
-                validate_keys(&output, depth)?;
+                validate_data_keys(&output, depth)?;
                 return Ok(output);
             }
             let mut object = Map::new();
             for (key, child) in fields {
-                validate_path_segments(key)?;
+                validate_data_key(key)?;
                 object.insert(key.clone(), template(child, ctx, depth + 1)?);
             }
             Ok(Value::Object(object))
@@ -73,11 +55,11 @@ fn template(value: &Value, ctx: &Value, depth: usize) -> Result<Value, DataError
 
 fn assemble(input: &Value, ctx: &Value, spec: &TransformSpec) -> Result<Value, DataError> {
     let input_fields = input.as_object().ok_or(DataError::NotAnObject)?;
-    validate_keys(input, 0)?;
+    validate_data_keys(input, 0)?;
     let mut output = if let Some(pick) = &spec.pick {
         let mut projected = Map::new();
         for key in pick {
-            validate_path_segments(key)?;
+            validate_data_key(key)?;
             if let Some(value) = input_fields.get(key) {
                 projected.insert(key.clone(), value.clone());
             }
@@ -87,7 +69,7 @@ fn assemble(input: &Value, ctx: &Value, spec: &TransformSpec) -> Result<Value, D
         input_fields.clone()
     };
     for key in &spec.omit {
-        validate_path_segments(key)?;
+        validate_data_key(key)?;
         output.remove(key);
     }
     for source in &spec.merge {
@@ -97,13 +79,13 @@ fn assemble(input: &Value, ctx: &Value, spec: &TransformSpec) -> Result<Value, D
         output.extend(fields);
     }
     for (key, value) in &spec.fields {
-        validate_path_segments(key)?;
+        validate_data_key(key)?;
         output.insert(key.clone(), template(value, ctx, 1)?);
     }
     let mut moved = Map::new();
     for (from, to) in &spec.rename {
-        validate_path_segments(from)?;
-        validate_path_segments(to)?;
+        validate_data_key(from)?;
+        validate_data_key(to)?;
         if let Some(value) = output.remove(from)
             && moved.insert(to.clone(), value).is_some()
         {

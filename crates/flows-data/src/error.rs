@@ -1,12 +1,19 @@
-use flows_kernel::{canonical::CanonicalError, expr::ExprError};
+use flows_kernel::{
+    canonical::{CANONICAL_MAX_DEPTH, CanonicalError},
+    expr::ExprError,
+};
 use serde_json::Value;
 use thiserror::Error;
+
+use crate::MAX_ITEMS;
+
+const MAX_DATA_KEY_BYTES: usize = 1024;
 
 #[derive(Debug, Error)]
 pub enum DataError {
     #[error("invalid organization ID")]
     InvalidOrgId,
-    #[error("empty or unsafe path segment")]
+    #[error("invalid data key or path segment")]
     InvalidPath,
     #[error("required field is missing")]
     MissingPath,
@@ -22,6 +29,10 @@ pub enum DataError {
     DepthLimitExceeded,
     #[error("item limit exceeded")]
     ItemLimitExceeded,
+    #[error("split output byte limit exceeded")]
+    ByteLimitExceeded,
+    #[error("group-by nesting limit exceeded")]
+    NestingTooDeep,
     #[error("numeric overflow")]
     NumericOverflow,
     #[error("expected a finite number")]
@@ -61,12 +72,47 @@ pub fn validate_org_id(org_id: &str) -> Result<(), DataError> {
     Ok(())
 }
 
-pub fn validate_path_segments(path: &str) -> Result<(), DataError> {
-    if path
-        .split('.')
-        .any(|key| matches!(key, "" | "__proto__" | "constructor" | "prototype"))
-    {
+pub(crate) fn validate_item_count(items: &[Value]) -> Result<(), DataError> {
+    if items.len() > MAX_ITEMS {
+        return Err(DataError::ItemLimitExceeded);
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_data_key(key: &str) -> Result<(), DataError> {
+    if key.len() > MAX_DATA_KEY_BYTES || matches!(key, "__proto__" | "constructor" | "prototype") {
         return Err(DataError::InvalidPath);
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_data_keys(value: &Value, depth: usize) -> Result<(), DataError> {
+    if depth > CANONICAL_MAX_DEPTH {
+        return Err(DataError::DepthLimitExceeded);
+    }
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                validate_data_keys(item, depth + 1)?;
+            }
+        }
+        Value::Object(fields) => {
+            for (name, value) in fields {
+                validate_data_key(name)?;
+                validate_data_keys(value, depth + 1)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub fn validate_path_segments(path: &str) -> Result<(), DataError> {
+    for segment in path.split('.') {
+        if segment.is_empty() {
+            return Err(DataError::InvalidPath);
+        }
+        validate_data_key(segment)?;
     }
     Ok(())
 }

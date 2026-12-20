@@ -12,6 +12,8 @@ pub enum HttpError {
     DnsResolutionFailed,
     #[error("redirect limit exceeded")]
     TooManyRedirects,
+    #[error("cross-origin request replay blocked")]
+    RedirectBlocked,
     #[error("request timed out")]
     Timeout,
     #[error("header secret resolution failed")]
@@ -32,6 +34,7 @@ impl HttpError {
             Self::InvalidUrl => "INVALID_URL",
             Self::DnsResolutionFailed => "DNS_RESOLUTION_FAILED",
             Self::TooManyRedirects => "TOO_MANY_REDIRECTS",
+            Self::RedirectBlocked => "REDIRECT_BLOCKED",
             Self::Timeout => "TIMEOUT",
             Self::SecretResolutionFailed => "SECRET_RESOLUTION_FAILED",
             Self::InvalidConfig => "INVALID_CONFIG",

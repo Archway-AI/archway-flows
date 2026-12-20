@@ -3,7 +3,11 @@ use std::cmp::Ordering;
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
 
-use crate::{DataError, error::lookup, validate_path_segments};
+use crate::{
+    DataError,
+    error::{lookup, validate_item_count},
+    validate_path_segments,
+};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -95,6 +99,7 @@ pub fn compare_with_nulls_last(a: &Value, b: &Value, direction: SortDirection) -
 }
 
 pub fn sort_items(items: &[Value], keys: &[SortKey]) -> Result<Vec<Value>, DataError> {
+    validate_item_count(items)?;
     for field in keys.iter().filter_map(|key| key.field.as_deref()) {
         validate_path_segments(field)?;
     }
@@ -122,11 +127,16 @@ pub fn sort_items(items: &[Value], keys: &[SortKey]) -> Result<Vec<Value>, DataE
     Ok(sorted)
 }
 
-pub fn limit_items(items: &[Value], offset: usize, limit: Option<usize>) -> Vec<Value> {
-    items
+pub fn limit_items(
+    items: &[Value],
+    offset: usize,
+    limit: Option<usize>,
+) -> Result<Vec<Value>, DataError> {
+    validate_item_count(items)?;
+    Ok(items
         .iter()
         .skip(offset)
         .take(limit.unwrap_or(usize::MAX))
         .cloned()
-        .collect()
+        .collect())
 }

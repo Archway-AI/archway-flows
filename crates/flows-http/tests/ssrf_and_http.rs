@@ -19,7 +19,10 @@ use http::{
     header::{AUTHORIZATION, COOKIE, LINK, LOCATION, PROXY_AUTHORIZATION, RETRY_AFTER},
 };
 use serde_json::{Value, json};
-use tokio::{net::TcpListener, time::timeout};
+use tokio::{
+    net::TcpListener,
+    time::{Instant, sleep, timeout},
+};
 
 const ORG: &str = "org_1";
 const SECRET: &str = "synthetic-resolved-value";
@@ -86,12 +89,15 @@ async fn private_hosts_are_blocked_even_with_a_public_dns_answer() {
         "10.0.0.1",
         "172.16.0.1",
         "192.168.1.1",
+        "192.88.99.1",
         "169.254.169.254",
         "100.64.0.1",
         "0.0.0.0",
         "224.0.0.1",
         "[::1]",
         "[fe80::1]",
+        "[fec0::1]",
+        "[feff:ffff::1]",
         "[fc00::1]",
         "[::]",
         "2130706433",
@@ -103,6 +109,9 @@ async fn private_hosts_are_blocked_even_with_a_public_dns_answer() {
         "api.internal",
         "api.local",
         "api.localdomain",
+        "api.LAN.",
+        "api.corp",
+        "api.intranet",
         "api.localhost",
         "api.home.arpa",
         "LOCALHOST.",
@@ -134,6 +143,24 @@ async fn private_hosts_are_blocked_even_with_a_public_dns_answer() {
         .unwrap();
     assert_eq!(valid.pinned_addrs, dns.0);
     assert_eq!(valid.port, 443);
+}
+
+#[tokio::test]
+async fn pinned_dns_reaches_the_test_server_for_absolute_and_idn_hosts() {
+    let server = TestServer::start(Router::new().route(
+        "/",
+        get(|headers: HeaderMap| async move { headers["host"].to_str().unwrap().to_owned() }),
+    ))
+    .await;
+    let client = server.client(server.config());
+    for (host, expected) in [
+        ("example.test.", "example.test."),
+        ("bücher.test", "xn--bcher-kva.test"),
+    ] {
+        let request = HttpRequest::new(Method::GET, format!("http://{host}/"));
+        let response = client.execute(ORG, request).await.unwrap();
+        assert_eq!(response.body, expected);
+    }
 }
 
 #[tokio::test]
@@ -220,19 +247,45 @@ fn with_credentials(mut request: HttpRequest) -> HttpRequest {
         serde_json::from_value(json!({"$secretRef":"connect:test/token", "prefix":"Bearer "}))
             .unwrap();
     request.headers.insert("Authorization".into(), auth);
-    request.headers.insert(
-        "X-Api-Key".into(),
-        HeaderValueSpec::SecretRef {
-            secret_ref: "connect:test/token".into(),
-            prefix: None,
-        },
-    );
-    for name in ["Cookie", "Proxy-Authorization"] {
+    for name in ["X-Api-Key", "Cookie", "Proxy-Authorization"] {
+        request.headers.insert(
+            name.into(),
+            HeaderValueSpec::SecretRef {
+                secret_ref: "connect:test/token".into(),
+                prefix: None,
+            },
+        );
+    }
+    request
+}
+
+#[tokio::test]
+async fn credential_headers_require_secret_references() {
+    let client = HttpClient::new(HttpClientConfig::default())
+        .unwrap()
+        .with_dns_resolver(Arc::new(FixedDns(vec![])));
+    for name in [
+        "Authorization",
+        "X-Api-Key",
+        "Cookie",
+        "proxy-AUTHORIZATION",
+        "Api-Key",
+        "X-Auth-Token",
+        "X-Provider-KEY",
+        "X-App-Token",
+        "Provider-Api-Key",
+        "Session-Token",
+    ] {
+        let mut request = HttpRequest::new(Method::GET, "https://source.test/");
         request
             .headers
             .insert(name.into(), HeaderValueSpec::Literal("test-only".into()));
+        assert_eq!(
+            client.execute(ORG, request).await.unwrap_err(),
+            HttpError::InvalidConfig,
+            "{name}"
+        );
     }
-    request
 }
 
 #[tokio::test]
@@ -367,6 +420,82 @@ async fn redirect_method_and_body_follow_status_semantics() {
 }
 
 #[tokio::test]
+async fn cross_origin_redirects_and_links_do_not_replay_writes() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let server = TestServer::start(
+        Router::new()
+            .route(
+                "/307",
+                any(|| async {
+                    (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [(LOCATION, "http://other.test/echo")],
+                    )
+                }),
+            )
+            .route(
+                "/308",
+                any(|| async {
+                    (
+                        StatusCode::PERMANENT_REDIRECT,
+                        [(LOCATION, "http://other.test/echo")],
+                    )
+                }),
+            )
+            .route(
+                "/link",
+                any(|| async { [(LINK, "<http://other.test/echo>; rel=next")] }),
+            )
+            .route(
+                "/echo",
+                any(move |headers: HeaderMap, body: Bytes| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    async move { Json(json!([body.len(), headers.contains_key("content-type")])) }
+                }),
+            ),
+    )
+    .await;
+    let client = server.client(server.config());
+    let write = |path| {
+        let mut request = server.request(path);
+        request.method = Method::POST;
+        request.body = Some(Bytes::from_static(b"private"));
+        request.headers.insert(
+            "Content-Type".into(),
+            HeaderValueSpec::Literal("text/plain".into()),
+        );
+        request
+    };
+    for path in ["/307", "/308"] {
+        assert_eq!(
+            client.execute(ORG, write(path)).await.unwrap_err(),
+            HttpError::RedirectBlocked
+        );
+    }
+    assert_eq!(
+        client
+            .execute_paginated(ORG, write("/link"), PaginationMode::LinkHeader)
+            .await
+            .unwrap_err(),
+        HttpError::RedirectBlocked
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    let mut safe = write("/link");
+    safe.side_effects = Some(SideEffects::Idempotent);
+    let pages = client
+        .execute_paginated(ORG, safe, PaginationMode::LinkHeader)
+        .await
+        .unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&pages.pages[1].body).unwrap(),
+        json!([0, false])
+    );
+}
+
+#[tokio::test]
 async fn response_limits_abort_before_the_server_finishes() {
     for response in [
         "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n",
@@ -422,7 +551,7 @@ async fn too_many_requests_retries_only_safe_or_explicitly_idempotent_requests()
                     } else {
                         StatusCode::OK
                     };
-                    (status, [(RETRY_AFTER, "3600")])
+                    (status, [(RETRY_AFTER, "30")])
                 }
             }),
         ))
@@ -564,6 +693,120 @@ async fn pagination_checks_total_bytes_and_malformed_cursors() {
         .await
         .unwrap_err();
     assert_eq!(err, HttpError::PaginationError);
+}
+
+#[tokio::test]
+async fn total_deadline_spans_redirects_retries_and_pagination() {
+    let server = TestServer::start(
+        Router::new()
+            .route(
+                "/redirect",
+                get(|| async {
+                    sleep(Duration::from_millis(150)).await;
+                    (StatusCode::FOUND, [(LOCATION, "/end")])
+                }),
+            )
+            .route(
+                "/retry",
+                get(|| async {
+                    sleep(Duration::from_millis(150)).await;
+                    (StatusCode::TOO_MANY_REQUESTS, [(RETRY_AFTER, "0")])
+                }),
+            )
+            .route(
+                "/pages",
+                get(|| async {
+                    sleep(Duration::from_millis(150)).await;
+                    [(LINK, "</end>; rel=next")]
+                }),
+            )
+            .route(
+                "/end",
+                get(|| async { sleep(Duration::from_millis(150)).await }),
+            ),
+    )
+    .await;
+    let mut config = server.config();
+    config.max_total_ms = 240;
+    let client = server.client(config);
+    for path in ["/redirect", "/retry"] {
+        assert_eq!(
+            client.execute(ORG, server.request(path)).await.unwrap_err(),
+            HttpError::Timeout
+        );
+    }
+    assert_eq!(
+        client
+            .execute_paginated(ORG, server.request("/pages"), PaginationMode::LinkHeader)
+            .await
+            .unwrap_err(),
+        HttpError::Timeout
+    );
+}
+
+#[tokio::test]
+async fn retry_after_larger_than_remaining_budget_fails_without_sleeping() {
+    let server = TestServer::start(Router::new().route(
+        "/",
+        get(|| async { (StatusCode::TOO_MANY_REQUESTS, [(RETRY_AFTER, "10")]) }),
+    ))
+    .await;
+    let mut config = server.config();
+    config.max_total_ms = 5_000;
+    config.max_retry_after_sec = 1;
+    let client = server.client(config);
+    let result = timeout(
+        Duration::from_secs(2),
+        client.execute(ORG, server.request("/")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap_err(), HttpError::Timeout);
+}
+
+#[tokio::test(start_paused = true)]
+async fn total_deadline_includes_dns_and_secret_resolution() {
+    struct Slow;
+
+    #[async_trait]
+    impl DnsResolver for Slow {
+        async fn resolve(&self, _: &str, _: u16) -> Result<Vec<SocketAddr>, HttpError> {
+            sleep(Duration::from_millis(60)).await;
+            Ok(vec!["8.8.8.8:443".parse().unwrap()])
+        }
+    }
+
+    #[async_trait]
+    impl SecretResolver for Slow {
+        async fn resolve(&self, _: &str, _: &str) -> Result<SecretValue, HttpError> {
+            sleep(Duration::from_millis(60)).await;
+            Err(HttpError::SecretResolutionFailed)
+        }
+    }
+
+    assert!(matches!(
+        HttpClient::new(HttpClientConfig {
+            max_total_ms: 0,
+            ..Default::default()
+        }),
+        Err(HttpError::InvalidConfig)
+    ));
+    for max_total_ms in [30, 100] {
+        let client = HttpClient::new(HttpClientConfig {
+            max_total_ms,
+            ..Default::default()
+        })
+        .unwrap()
+        .with_dns_resolver(Arc::new(Slow))
+        .with_secret_resolver(Arc::new(Slow));
+        let request = with_credentials(HttpRequest::new(Method::GET, "https://source.test/"));
+        let start = Instant::now();
+        assert_eq!(
+            client.execute(ORG, request).await.unwrap_err(),
+            HttpError::Timeout
+        );
+        assert!(start.elapsed() <= Duration::from_millis(max_total_ms + 1));
+    }
 }
 
 #[tokio::test]

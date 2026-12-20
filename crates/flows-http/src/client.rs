@@ -18,7 +18,7 @@ use http::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use url::Url;
 
 use crate::{
@@ -76,6 +76,16 @@ pub enum HeaderValueSpec {
     },
 }
 
+fn credential_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "authorization" | "cookie" | "proxy-authorization" | "api-key"
+    ) || name.ends_with("-token")
+        || name.ends_with("-api-key")
+        || (name.starts_with("x-") && name.ends_with("-key"))
+}
+
 #[derive(Clone)]
 pub struct HttpRequest {
     pub method: Method,
@@ -116,6 +126,8 @@ impl fmt::Debug for HttpRequest {
 pub struct HttpClientConfig {
     pub ssrf: SsrfPolicy,
     pub timeout_ms: u64,
+    /// Wall-clock budget for the entire operation, including all pages and retries.
+    pub max_total_ms: u64,
     pub max_response_bytes: usize,
     pub max_retry_after_sec: u64,
     pub max_retries: usize,
@@ -128,6 +140,7 @@ impl Default for HttpClientConfig {
         Self {
             ssrf: SsrfPolicy::default(),
             timeout_ms: 15_000,
+            max_total_ms: 60_000,
             max_response_bytes: 4 * 1024 * 1024,
             max_retry_after_sec: 30,
             max_retries: 3,
@@ -183,9 +196,25 @@ struct PendingRequest {
     side_effects: SideEffects,
 }
 
+enum Follow {
+    Redirect(StatusCode),
+    NextPage,
+}
+
 impl PendingRequest {
-    fn advance(&mut self, target: ValidatedTarget) {
-        if !same_origin(&self.target.url, &target.url) {
+    fn advance(&mut self, target: ValidatedTarget, follow: Follow) -> Result<(), HttpError> {
+        let cross_origin = !same_origin(&self.target.url, &target.url);
+        let rewrite = match follow {
+            Follow::Redirect(StatusCode::SEE_OTHER) => true,
+            Follow::Redirect(StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND) => {
+                self.method == Method::POST
+            }
+            _ => false,
+        };
+        if cross_origin {
+            if !rewrite && self.side_effects == SideEffects::NonIdempotent {
+                return Err(HttpError::RedirectBlocked);
+            }
             self.headers.retain(|name, value| {
                 !value.is_sensitive()
                     && name != AUTHORIZATION
@@ -193,17 +222,10 @@ impl PendingRequest {
                     && name != PROXY_AUTHORIZATION
             });
         }
-        self.target = target;
-    }
-
-    fn redirect(&mut self, status: StatusCode, target: ValidatedTarget) {
-        if status == StatusCode::SEE_OTHER
-            || (matches!(status, StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND)
-                && self.method == Method::POST)
-        {
-            if self.method != Method::HEAD {
-                self.method = Method::GET;
-            }
+        if rewrite && self.method != Method::HEAD {
+            self.method = Method::GET;
+        }
+        if rewrite || (cross_origin && matches!(follow, Follow::NextPage)) {
             self.body = None;
             for name in [
                 CONTENT_TYPE,
@@ -214,13 +236,15 @@ impl PendingRequest {
                 self.headers.remove(name);
             }
         }
-        self.advance(target);
+        self.target = target;
+        Ok(())
     }
 }
 
 impl HttpClient {
     pub fn new(config: HttpClientConfig) -> Result<Self, HttpError> {
         if !(1..=60_000).contains(&config.timeout_ms)
+            || config.max_total_ms == 0
             || config.max_pages == 0
             || config.max_response_bytes == 0
             || config.max_total_bytes == 0
@@ -298,6 +322,9 @@ impl HttpClient {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
             || request.method == Method::CONNECT
+            || request.headers.iter().any(|(name, spec)| {
+                matches!(spec, HeaderValueSpec::Literal(_)) && credential_header(name)
+            })
         {
             return Err(HttpError::InvalidConfig);
         }
@@ -331,9 +358,11 @@ impl HttpClient {
         org_id: &str,
         request: HttpRequest,
     ) -> Result<HttpResponse, HttpError> {
-        let mut pending = self.prepare(org_id, request).await?;
-        let mut remaining = self.config.max_total_bytes;
-        self.page(&mut pending, &mut remaining).await
+        self.execute_paginated(org_id, request, PaginationMode::None)
+            .await?
+            .pages
+            .pop()
+            .ok_or(HttpError::RequestFailed)
     }
 
     pub async fn execute_paginated(
@@ -342,12 +371,27 @@ impl HttpClient {
         request: HttpRequest,
         mode: PaginationMode,
     ) -> Result<PaginatedResponse, HttpError> {
+        let deadline = Instant::now()
+            .checked_add(Duration::from_millis(self.config.max_total_ms))
+            .ok_or(HttpError::InvalidConfig)?;
+        timeout_at(deadline, self.paginate(org_id, request, mode, deadline))
+            .await
+            .map_err(|_| HttpError::Timeout)?
+    }
+
+    async fn paginate(
+        &self,
+        org_id: &str,
+        request: HttpRequest,
+        mode: PaginationMode,
+        deadline: Instant,
+    ) -> Result<PaginatedResponse, HttpError> {
         mode.validate()?;
         let mut pending = self.prepare(org_id, request).await?;
         let mut remaining = self.config.max_total_bytes;
         let mut pages = Vec::new();
         let truncated = loop {
-            let page = self.page(&mut pending, &mut remaining).await?;
+            let page = self.page(&mut pending, &mut remaining, deadline).await?;
             let next = mode.next_url(&pending.target.url, &page)?;
             pages.push(page);
             let Some(next) = next else { break false };
@@ -357,7 +401,7 @@ impl HttpClient {
             if remaining == 0 {
                 return Err(HttpError::ResponseTooLarge);
             }
-            pending.advance(self.target(next.as_str()).await?);
+            pending.advance(self.target(next.as_str()).await?, Follow::NextPage)?;
         };
         Ok(PaginatedResponse {
             pages,
@@ -370,11 +414,13 @@ impl HttpClient {
         &self,
         pending: &mut PendingRequest,
         remaining: &mut usize,
+        deadline: Instant,
     ) -> Result<HttpResponse, HttpError> {
         let mut redirects = 0;
         let mut retries = 0;
         loop {
             let target = &pending.target;
+            // A fresh pool per hop prevents connections from outliving their DNS pins.
             let client = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())
@@ -387,6 +433,9 @@ impl HttpClient {
                 .headers(pending.headers.clone());
             if let Some(body) = &pending.body {
                 request = request.body(body.clone());
+            }
+            if Instant::now() >= deadline {
+                return Err(HttpError::Timeout);
             }
             let mut response = request.send().await?;
             let status = response.status();
@@ -406,14 +455,15 @@ impl HttpClient {
                     .url
                     .join(location)
                     .map_err(|_| HttpError::InvalidUrl)?;
-                pending.redirect(status, self.target(next.as_str()).await?);
+                pending.advance(self.target(next.as_str()).await?, Follow::Redirect(status))?;
                 redirects += 1;
                 continue;
             }
             if status == StatusCode::TOO_MANY_REQUESTS
                 && pending.side_effects != SideEffects::NonIdempotent
                 && retries < self.config.max_retries
-                && let Some(delay) = retry_delay(&headers, self.config.max_retry_after_sec)
+                && let Some(delay) =
+                    retry_delay(&headers, self.config.max_retry_after_sec, deadline)?
             {
                 sleep(delay).await;
                 pending.target = self.target(target.url.as_str()).await?;
@@ -453,14 +503,26 @@ async fn read_body(response: &mut reqwest::Response, limit: usize) -> Result<Byt
     Ok(body.freeze())
 }
 
-fn retry_delay(headers: &HeaderMap, cap: u64) -> Option<Duration> {
-    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+fn retry_delay(
+    headers: &HeaderMap,
+    cap: u64,
+    deadline: Instant,
+) -> Result<Option<Duration>, HttpError> {
+    let Some(value) = headers
+        .get(RETRY_AFTER)
+        .and_then(|h| h.to_str().ok())
+        .map(str::trim)
+    else {
+        return Ok(None);
+    };
     if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+        return Ok(None);
     }
-    Some(Duration::from_secs(
-        value.parse::<u64>().unwrap_or(u64::MAX).min(cap),
-    ))
+    let delay = Duration::from_secs(value.parse::<u64>().unwrap_or(u64::MAX));
+    if delay >= deadline.saturating_duration_since(Instant::now()) {
+        return Err(HttpError::Timeout);
+    }
+    Ok(Some(delay.min(Duration::from_secs(cap))))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -588,4 +650,92 @@ fn next_link(url: &Url, headers: &HeaderMap) -> Result<Option<Url>, HttpError> {
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_after_must_fit_before_applying_the_sleep_cap() {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("8"));
+        assert_eq!(
+            retry_delay(&headers, 2, deadline),
+            Ok(Some(Duration::from_secs(2)))
+        );
+        sleep(Duration::from_secs(3)).await;
+        assert_eq!(retry_delay(&headers, 2, deadline), Err(HttpError::Timeout));
+    }
+
+    fn target(host: &str) -> ValidatedTarget {
+        ValidatedTarget {
+            url: Url::parse(&format!("https://{host}/")).unwrap(),
+            host: host.into(),
+            port: 443,
+            pinned_addrs: vec!["8.8.8.8:443".parse().unwrap()],
+        }
+    }
+
+    fn pending(side_effects: SideEffects) -> PendingRequest {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        let mut key = HeaderValue::from_static("synthetic");
+        key.set_sensitive(true);
+        headers.insert("x-api-key", key);
+        PendingRequest {
+            target: target("source.test"),
+            method: Method::POST,
+            headers,
+            body: Some(Bytes::from_static(b"private")),
+            side_effects,
+        }
+    }
+
+    #[test]
+    fn cross_origin_redirect_or_link_cannot_advance_a_write() {
+        for follow in [
+            Follow::Redirect(StatusCode::TEMPORARY_REDIRECT),
+            Follow::Redirect(StatusCode::PERMANENT_REDIRECT),
+            Follow::NextPage,
+        ] {
+            let mut request = pending(SideEffects::NonIdempotent);
+            assert_eq!(
+                request.advance(target("other.test"), follow),
+                Err(HttpError::RedirectBlocked)
+            );
+            assert_eq!(request.target.host, "source.test");
+        }
+    }
+
+    #[test]
+    fn post_redirect_to_get_can_cross_origins_without_the_body() {
+        let mut request = pending(SideEffects::NonIdempotent);
+        request
+            .advance(
+                target("other.test"),
+                Follow::Redirect(StatusCode::SEE_OTHER),
+            )
+            .unwrap();
+        assert_eq!(request.method, Method::GET);
+        assert!(request.body.is_none());
+        assert!(request.headers.is_empty());
+    }
+
+    #[test]
+    fn cross_origin_pagination_removes_body_and_sensitive_headers() {
+        let mut request = pending(SideEffects::Idempotent);
+        request
+            .advance(target("source.test"), Follow::NextPage)
+            .unwrap();
+        assert!(request.body.is_some());
+        assert!(request.headers.contains_key("x-api-key"));
+        request
+            .advance(target("other.test"), Follow::NextPage)
+            .unwrap();
+        assert!(request.body.is_none());
+        assert!(!request.headers.contains_key(CONTENT_TYPE));
+        assert!(!request.headers.contains_key("x-api-key"));
+    }
 }

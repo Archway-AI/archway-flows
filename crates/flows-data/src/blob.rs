@@ -1,10 +1,13 @@
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -97,7 +100,16 @@ impl BlobRef {
                 .sha256
                 .bytes()
                 .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-            || self.storage_key.contains(['\\', ':'])
+        {
+            return Err(DataError::InvalidBlobRef);
+        }
+        Ok(())
+    }
+
+    // Custom stores may use relative object paths instead of digest filenames.
+    fn validate_storage_key(&self, org_id: &str) -> Result<(), DataError> {
+        self.validate(org_id)?;
+        if self.storage_key.contains(['\\', ':'])
             || self.storage_key.contains(char::is_control)
             || self
                 .storage_key
@@ -190,8 +202,12 @@ impl LocalDiskBlobStore {
     }
 }
 
-fn checked_directory(root: &Path, org_id: &str) -> Result<PathBuf, DataError> {
-    let directory = fs::canonicalize(root)?.join(org_id);
+fn checked_directory(root: &Path, org_id: &str, create: bool) -> Result<PathBuf, DataError> {
+    let name = hex::encode(Sha256::digest(org_id.as_bytes()));
+    if create {
+        fs::create_dir_all(root.join(&name))?;
+    }
+    let directory = fs::canonicalize(root)?.join(name);
     if !fs::symlink_metadata(&directory)?.is_dir() || fs::canonicalize(&directory)? != directory {
         return Err(DataError::InvalidBlobRef);
     }
@@ -203,14 +219,53 @@ fn write_atomic(directory: &Path, storage_key: &str, bytes: &[u8]) -> io::Result
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let temporary = directory.join(format!(".{}-{id}.tmp", std::process::id()));
     let mut file = File::create_new(&temporary)?;
-    let result = file
+    if let Err(error) = file
         .write_all(bytes)
         .and_then(|()| file.sync_all())
-        .and_then(|()| fs::rename(&temporary, directory.join(storage_key)));
-    if result.is_err() {
+        .and_then(|()| fs::rename(&temporary, directory.join(storage_key)))
+    {
+        drop(file);
         let _ = fs::remove_file(temporary);
+        return Err(error);
     }
-    result
+    #[cfg(unix)]
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(directory)?
+        .sync_all()?;
+    Ok(())
+}
+
+fn read_blob(path: &Path, blob_ref: &BlobRef) -> Result<Bytes, DataError> {
+    #[cfg(unix)]
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|error| match error.raw_os_error() {
+            Some(libc::ELOOP) => DataError::InvalidBlobRef,
+            _ => DataError::Io(error),
+        })?;
+    #[cfg(not(unix))]
+    let file = {
+        if !fs::symlink_metadata(path)?.is_file() {
+            return Err(DataError::InvalidBlobRef);
+        }
+        File::open(path)?
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(DataError::InvalidBlobRef);
+    }
+    if metadata.len() != blob_ref.bytes as u64 {
+        return Err(DataError::IntegrityMismatch);
+    }
+    let mut bytes = Vec::new();
+    file.take(metadata.len().saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    blob_ref.verify(&bytes)?;
+    Ok(Bytes::from(bytes))
 }
 
 #[async_trait]
@@ -220,8 +275,7 @@ impl BlobStore for LocalDiskBlobStore {
         let root = self.root.clone();
         let blob_ref = BlobRef::new(org_id, &bytes);
         spawn_blocking(move || {
-            fs::create_dir_all(root.join(&blob_ref.org_id))?;
-            let directory = checked_directory(&root, &blob_ref.org_id)?;
+            let directory = checked_directory(&root, &blob_ref.org_id, true)?;
             write_atomic(&directory, &blob_ref.file_name(), &bytes)?;
             Ok(blob_ref)
         })
@@ -234,17 +288,9 @@ impl BlobStore for LocalDiskBlobStore {
         let root = self.root.clone();
         let blob_ref = blob_ref.clone();
         spawn_blocking(move || {
-            let path = checked_directory(&root, &blob_ref.org_id)?.join(blob_ref.file_name());
-            let metadata = fs::symlink_metadata(&path)?;
-            if !metadata.is_file() {
-                return Err(DataError::InvalidBlobRef);
-            }
-            if metadata.len() != blob_ref.bytes as u64 {
-                return Err(DataError::IntegrityMismatch);
-            }
-            let bytes = Bytes::from(fs::read(path)?);
-            blob_ref.verify(&bytes)?;
-            Ok(bytes)
+            let path =
+                checked_directory(&root, &blob_ref.org_id, false)?.join(blob_ref.file_name());
+            read_blob(&path, &blob_ref)
         })
         .await
         .map_err(io::Error::other)?
@@ -267,7 +313,7 @@ pub async fn externalize_if_large(
         return Ok(value);
     }
     let blob_ref = store.put(org_id, bytes.clone()).await?;
-    blob_ref.validate(org_id)?;
+    blob_ref.validate_storage_key(org_id)?;
     blob_ref.verify(&bytes)?;
     Ok(serde_json::to_value(BlobRefEnvelope { blob_ref })?)
 }
@@ -287,8 +333,64 @@ pub async fn hydrate_if_ref(
     let envelope: BlobRefEnvelope =
         serde_json::from_value(value).map_err(|_| DataError::InvalidBlobRef)?;
     let blob_ref = envelope.blob_ref;
-    blob_ref.validate(org_id)?;
+    blob_ref.validate_storage_key(org_id)?;
     let bytes = store.get(org_id, &blob_ref).await?;
     blob_ref.verify(&bytes)?;
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn failed_rename_leaves_no_temporary_file() -> io::Result<()> {
+        let dir = tempdir()?;
+        fs::create_dir(dir.path().join("occupied"))?;
+        assert!(write_atomic(dir.path(), "occupied", b"data").is_err());
+        assert!(dir.path().join("occupied").is_dir());
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_sync_error_is_reported_after_rename() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir()?;
+        // Allow create and rename, but deny opening the directory for sync.
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o300))?;
+        let can_open = File::open(dir.path()).is_ok();
+        let result = write_atomic(dir.path(), "blob", b"data");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        assert_eq!(fs::read(dir.path().join("blob"))?, b"data");
+        if can_open {
+            result?;
+        } else {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_rejects_symlink_swapped_in_after_path_check() -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir()?;
+        let reference = BlobRef::new("A", b"data");
+        let path = dir.path().join(reference.file_name());
+        fs::write(&path, b"data")?;
+        assert!(fs::symlink_metadata(&path)?.is_file());
+        let target = dir.path().join("target");
+        fs::rename(&path, &target)?;
+        symlink(target, &path)?;
+        assert!(matches!(
+            read_blob(&path, &reference),
+            Err(DataError::InvalidBlobRef)
+        ));
+        Ok(())
+    }
 }

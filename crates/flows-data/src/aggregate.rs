@@ -1,13 +1,18 @@
 use std::collections::BTreeMap;
 
-use flows_kernel::canonical::{CANONICAL_MAX_DEPTH, canonicalize_json};
+use flows_kernel::canonical::{MAX_SAFE_INTEGER, canonicalize_json};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 
 use crate::{
-    DataError, error::lookup, sort::compare_json_values, split_out::MAX_ITEMS,
+    DataError,
+    error::{lookup, validate_data_key, validate_item_count},
+    sort::compare_json_values,
+    split_out::MAX_ITEMS,
     validate_path_segments,
 };
+
+const MAX_GROUP_BY_DEPTH: usize = 4;
 
 fn values<'a>(
     items: &'a [Value],
@@ -41,7 +46,13 @@ pub enum SumResult {
 impl SumResult {
     pub fn to_json(&self) -> Result<Value, DataError> {
         let number = match *self {
-            Self::Integer(n) => Number::from_i128(n).ok_or(DataError::NumericOverflow)?,
+            Self::Integer(n) if n.unsigned_abs() > MAX_SAFE_INTEGER as u128 => {
+                return Err(DataError::NumericOverflow);
+            }
+            Self::Integer(n) => Number::from(n as i64),
+            Self::Float(f) if f.is_finite() && f.abs() > MAX_SAFE_INTEGER as f64 => {
+                return Err(DataError::NumericOverflow);
+            }
             Self::Float(f) => Number::from_f64(f).ok_or(DataError::NonFiniteNumber)?,
         };
         Ok(Value::Number(number))
@@ -109,15 +120,14 @@ pub fn collect(
 }
 
 pub fn group_by(items: &[Value], field: &str) -> Result<BTreeMap<String, Vec<Value>>, DataError> {
+    validate_item_count(items)?;
     validate_path_segments(field)?;
     let mut groups: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for item in items {
         let key = lookup(item, field).ok_or(DataError::MissingPath)?;
         let name = match key {
             Value::String(s) => {
-                if matches!(s.as_str(), "__proto__" | "constructor" | "prototype") {
-                    return Err(DataError::InvalidPath);
-                }
+                validate_data_key(s)?;
                 s.clone()
             }
             _ => canonicalize_json(key)?,
@@ -166,13 +176,25 @@ pub enum AggregateSpec {
 }
 
 pub fn aggregate(items: &[Value], spec: &AggregateSpec) -> Result<Value, DataError> {
-    aggregate_at(items, spec, 0)
+    validate_item_count(items)?;
+    validate_grouping(spec, 0)?;
+    aggregate_validated(items, spec)
 }
 
-fn aggregate_at(items: &[Value], spec: &AggregateSpec, depth: usize) -> Result<Value, DataError> {
-    if depth > CANONICAL_MAX_DEPTH {
-        return Err(DataError::DepthLimitExceeded);
+fn validate_grouping(spec: &AggregateSpec, depth: usize) -> Result<(), DataError> {
+    if let AggregateSpec::GroupBy { aggregations, .. } = spec {
+        if depth >= MAX_GROUP_BY_DEPTH {
+            return Err(DataError::NestingTooDeep);
+        }
+        for (name, child) in aggregations {
+            validate_data_key(name)?;
+            validate_grouping(child, depth + 1)?;
+        }
     }
+    Ok(())
+}
+
+fn aggregate_validated(items: &[Value], spec: &AggregateSpec) -> Result<Value, DataError> {
     match spec {
         AggregateSpec::Count { field } => Ok(Value::from(count(items, field.as_deref())?)),
         AggregateSpec::Sum { field } => sum(items, field.as_deref())?.to_json(),
@@ -185,9 +207,6 @@ fn aggregate_at(items: &[Value], spec: &AggregateSpec, depth: usize) -> Result<V
             field,
             aggregations,
         } => {
-            for name in aggregations.keys() {
-                validate_path_segments(name)?;
-            }
             let mut output = Map::new();
             for (key, group) in group_by(items, field)? {
                 let value = if aggregations.is_empty() {
@@ -195,7 +214,7 @@ fn aggregate_at(items: &[Value], spec: &AggregateSpec, depth: usize) -> Result<V
                 } else {
                     let mut row = Map::new();
                     for (name, sub_spec) in aggregations {
-                        row.insert(name.clone(), aggregate_at(&group, sub_spec, depth + 1)?);
+                        row.insert(name.clone(), aggregate_validated(&group, sub_spec)?);
                     }
                     Value::Object(row)
                 };
