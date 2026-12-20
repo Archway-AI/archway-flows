@@ -153,12 +153,36 @@ test('replay reports policy refusal and supports explicit override', async () =>
   for (const override of [false, true]) {
     const result = capture();
     result.io.fetch = async (url, request) => {
-      assert.equal(new URL(url.toString()).pathname, '/v1/runs/run%2Fid/replay');
+      assert.equal(new URL(url.toString()).pathname, '/v1/runs/run_id/replay');
       assert.deepEqual(JSON.parse(String(request?.body)), { fromNodeId: 'step', ...(override ? { overridePolicy: true } : {}) });
       return Response.json(override ? { ok: true, run_id: 'new-run' } : { ok: false, code: 'REPLAY_NON_IDEMPOTENT_REFUSED' }, { status: override ? 201 : 409 });
     };
-    assert.equal(await runCli(['replay', 'run/id', '--from', 'step', '--api', 'http://localhost/', ...(override ? ['--override-policy'] : [])], result.io), override ? 0 : 1);
+    assert.equal(await runCli(['replay', 'run_id', '--from', 'step', '--api', 'http://localhost/', ...(override ? ['--override-policy'] : [])], result.io), override ? 0 : 1);
     assert.equal(JSON.parse(result.out()).ok, override);
     if (!override) assert.match(result.err(), /Replay refused/);
+  }
+});
+
+test('rejects incompatible or unsupported flags and unsafe replay identifiers before requests', async () => {
+  for (const args of [
+    ['apply', example, '--dry-run', '--live'], ['init', '--stdout', '--dry-run'],
+    ['test', example, '--override-policy'], ['plan', example, '--override-policy'],
+    ['replay', '..', '--from', 'step'], ['replay', 'run/id', '--from', 'step'],
+  ]) {
+    const captured = capture(); let calls = 0;
+    captured.io.fetch = async () => { calls++; return Response.json({ ok: true }); };
+    assert.equal(await runCli([...args, '--api', 'https://example.test'], captured.io), 1);
+    assert.notEqual(captured.err(), '');
+    assert.equal(calls, 0);
+  }
+});
+
+test('HTTP errors preserve status and plain-text response for normal and plan requests', async () => {
+  for (const args of [['runs'], ['apply', example, '--live']]) {
+    const captured = capture();
+    captured.io.fetch = async () => new Response('service unavailable', { status: 503 });
+    assert.equal(await runCli([...args, '--api', 'https://example.test'], captured.io), 1);
+    assert.match(captured.out() + captured.err(), /503/);
+    assert.match(captured.out() + captured.err(), /service unavailable/);
   }
 });

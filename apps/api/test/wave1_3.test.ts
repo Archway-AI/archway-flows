@@ -308,13 +308,13 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
     assert.equal(disableApply.status, 200);
     assert.deepEqual(deletedSchedules, [{ orgId: orgA, scheduleId: 'nightly-poll' }]);
 
-    // 5. POST /v1/mcp (fail-closed without role/scopes, org isolation, role/scope gating, tool invocation, 202 notification)
-    const mcpFailClosed = await app.request('/v1/mcp', {
+    // 5. POST /v1/mcp (static defaults, org isolation, role/scope gating, tool invocation, 202 notification)
+    const mcpStatic = await app.request('/v1/mcp', {
       method: 'POST',
       headers: authHeaders('plain-static'),
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
     });
-    assert.equal(mcpFailClosed.status, 403);
+    assert.equal(mcpStatic.status, 200);
 
     const mcpNotif = await app.request('/v1/mcp', {
       method: 'POST',
@@ -430,7 +430,7 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
       method: 'POST',
       headers: authHeaders(adminA),
       body: JSON.stringify({
-        items: [{ key: 'item-1', payload: { seq: 1 } }, { key: 'item-2', payload: { seq: 2 } }],
+        items: [{ key: 'item-1', payload: { seq: 1, user_id: 'poll-person' } }, { key: 'item-2', payload: { seq: 2 } }],
         nextCursor: 'cursor-1',
       }),
     });
@@ -440,6 +440,9 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
     assert.equal(poll1Body.cursor, 'cursor-1');
     assert.deepEqual(poll1Body.started.map(s => s.workflow_id), [`${orgA}:poll-sync-flow:poll:item-1`, `${orgA}:poll-sync-flow:poll:item-2`]);
     assert.equal(poll1Body.duplicates.length, 0);
+    const pollRun = await withOrgTx(pool, orgA, c => c.query<{person_key:string; cancel_on_withdrawal:boolean}>('SELECT person_key,cancel_on_withdrawal FROM fl_runs WHERE workflow_id=$1', [`${orgA}:poll-sync-flow:poll:item-1`]));
+    assert.equal(pollRun.rows[0]?.person_key, 'poll-person');
+    assert.equal(pollRun.rows[0]?.cancel_on_withdrawal, false);
 
     // Re-polling item-1 deduplicates cleanly
     const pollDup = await (await app.request(`/v1/triggers/poll/${pollFlow.slug}`, {
@@ -489,6 +492,8 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
     const errorStart = starts.at(-1)!;
     assert.equal(errorStart.flowSlug, 'ops-error-handler');
     assert.equal(errorStart.workflowId, `${orgA}:ops-error-handler:error:${runRecordId}`);
+    assert.equal(errorStart.personKey, 'person_42');
+    assert.equal(errorStart.cancelOnWithdrawal, false);
     assert.deepEqual(errorStart.event, {
       failedRunId: temporalRunId,
       failedWorkflowId: `${orgA}:consent-tracked-flow:evt_order_person1`,
@@ -499,8 +504,10 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
 
     // Anti-recursion: point ops-error-handler at another flow and fail the error-handler run -> MUST NOT spawn another error flow!
     await withOrgTx(pool, orgA, c => c.query("UPDATE fl_flows SET error_flow_id=(SELECT id FROM fl_flows WHERE slug='poll-sync-flow') WHERE slug='ops-error-handler'"));
-    const errorRunDb = await withOrgTx(pool, orgA, c => c.query<{ run_id: string; is_error_handler: boolean }>('SELECT run_id,is_error_handler FROM fl_runs WHERE workflow_id=$1', [errorStart.workflowId]));
+    const errorRunDb = await withOrgTx(pool, orgA, c => c.query<{ run_id: string; is_error_handler: boolean; person_key: string; cancel_on_withdrawal: boolean }>('SELECT run_id,is_error_handler,person_key,cancel_on_withdrawal FROM fl_runs WHERE workflow_id=$1', [errorStart.workflowId]));
     assert.equal(errorRunDb.rows[0]?.is_error_handler, true);
+    assert.equal(errorRunDb.rows[0]?.person_key, 'person_42');
+    assert.equal(errorRunDb.rows[0]?.cancel_on_withdrawal, false);
     const startsBeforeErrorFail = starts.length;
     assert.equal((await sendStep(errorRunDb.rows[0]!.run_id, {
       org_id: orgA, run_id: errorRunDb.rows[0]!.run_id, node_id: 'record_alert', status: 'failed',
@@ -592,5 +599,96 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
   } finally {
     await pool.end();
     await admin.end();
+  }
+});
+
+test('JWT mutations require both an administrator role and write scope', async () => {
+  const resolver = createConsoleJwtAuthResolver({ issuerUrl: issuer, resourceUri: resource, jwks: { keys: [publicJwk] } }, { now: () => now * 1000 });
+  const app = createApp({ pool: {} as never, authResolver: resolver, ingressResolver: () => null, internalAuthSecret: 'test-secret', workflowStarter: { async startWorkflow() { throw new Error('unexpected workflow'); } } });
+  const paths = ['/v1/flows', '/v1/flows/example/versions', '/v1/flows/example/publish', '/v1/config/apply', '/v1/runs/run123/replay', '/v1/flows/example/webhook-token', '/v1/triggers/poll/example'];
+  for (const role of ['viewer', 'member']) {
+    const token = makeConsoleJwt({ iss:issuer, aud:resource, sub:'user', org_id:'test_org', org_role:role, actor_kind:'person', iat:now-30, exp:now+600, scope:'flows:read flows:write' });
+    for (const path of paths) {
+      const response = await app.request(path, { method:'POST', headers:{authorization:`Bearer ${token}`, 'content-type':'application/json'}, body:JSON.stringify(path.includes('config/apply') ? {dry_run:false} : {}) });
+      assert.equal(response.status,403,`${role} ${path}`);
+    }
+    assert.equal((await app.request('/v1/flows/example/pin-data/node', {method:'PUT',headers:{authorization:`Bearer ${token}`},body:'{}'})).status,403);
+  }
+  const statics = createStaticTokenAuthResolver({ fallback: { orgId:'org', actorId:'user' } });
+  assert.deepEqual(await statics('fallback'), { orgId:'org', actorId:'user', orgRole:'admin', scopes:['flows:read','flows:write'] });
+  for (const identity of [{orgId:'org',actorId:'user'}, {orgId:'org',actorId:'user',orgRole:'admin'}]) {
+    const untrusted = createApp({ pool:{} as never, authResolver:()=>identity, ingressResolver:()=>null, internalAuthSecret:'secret', workflowStarter:{async startWorkflow(){throw Error('unexpected');}} });
+    assert.equal((await untrusted.request('/v1/flows',{method:'POST',headers:{authorization:'Bearer token'},body:'{}'})).status,403);
+  }
+});
+
+test('replay fails closed for downstream and nested effects and records override audit', async () => {
+  const base = { schema:'archway.flows.definition.v1', slug:'nested-flow', title:'Nested', tenant:{connectProfileSlug:'store-primary'}, trigger:{id:'start',type:'manual'}, nodes:[{id:'nested',type:'noop'}], edges:[{from:'start',port:'out',to:'nested'}] };
+  let definition: Record<string, unknown> = {};
+  let inserted: unknown;
+  const client = {
+    async query(sql: string, args: unknown[] = []) {
+      if (sql.startsWith('SELECT * FROM fl_runs')) return {rows:[{id:'source_record',flow_id:'f',flow_version_id:'v',trigger_event_id:'e',trigger_payload_json:{input:1},person_key:null,cancel_on_withdrawal:false}]};
+      if (sql.startsWith('SELECT v.definition_json')) return {rows:[{definition_json:definition,slug:'test-flow'}]};
+      if (sql.includes('SELECT DISTINCT ON')) return {rows:[]};
+      if (sql.startsWith('INSERT INTO fl_runs')) { inserted = JSON.parse(String(args[7])); return {rows:[]}; }
+      return {rows:[]};
+    }, release() {},
+  };
+  const app = createApp({ pool:{connect:async()=>client} as never, authResolver:createStaticTokenAuthResolver({token:{orgId:'org',actorId:'actor'}}), ingressResolver:()=>null, internalAuthSecret:'secret', workflowStarter:{async startWorkflow(req){return {workflowId:req.workflowId,runId:'new_run'};}} });
+  const replay = async (overridePolicy = false) => app.request('/v1/runs/old/replay', {method:'POST',headers:{authorization:'Bearer token','content-type':'application/json'},body:JSON.stringify({fromNodeId:'first',overridePolicy})});
+  for (const unsafe of [
+    {id:'unsafe',type:'connect_tool'}, {id:'unsafe',type:'connect_tool',sideEffects:'idempotent'},
+    {id:'unsafe',type:'http_request',method:'POST'}, {id:'unsafe',type:'http_request',method:{$expr:'trigger.method'}},
+    {id:'unsafe',type:'code'}, {id:'unsafe',type:'agent'}, {id:'unsafe',type:'approval'},
+    {id:'unsafe',type:'subflow'}, {id:'unsafe',type:'for_each',body:[{id:'inner',type:'cli'}]},
+    {id:'unsafe',type:'subflow',definition:{...base,nodes:[{id:'nested',type:'code'}]}},
+  ]) {
+    definition = {...base,nodes:[{id:'first',type:'noop'},unsafe],edges:[{from:'start',port:'out',to:'first'},{from:'first',port:'out',to:'unsafe'}]};
+    const refused = await replay(); assert.equal(refused.status,409,JSON.stringify(unsafe));
+    assert.equal((await refused.json() as {code:string}).code,'REPLAY_NON_IDEMPOTENT_REFUSED');
+  }
+  const allowed = [{id:'unsafe',type:'connect_tool',sideEffects:'none'}, {id:'unsafe',type:'http_request',method:'GET'}, {id:'unsafe',type:'subflow',definition:base}];
+  for (const safe of allowed) {
+    definition = {...base,nodes:[{id:'first',type:'noop'},safe],edges:[{from:'start',port:'out',to:'first'},{from:'first',port:'out',to:'unsafe'}]};
+    assert.equal((await replay()).status,201,JSON.stringify(safe));
+  }
+  definition = {...base,nodes:[{id:'first',type:'code'}],edges:[{from:'start',port:'out',to:'first'}]};
+  assert.equal((await replay(true)).status,201);
+  assert.deepEqual((inserted as {_replayAudit:unknown})._replayAudit,{actorId:'actor',orgRole:'admin',sourceRunId:'source_record',fromNodeId:'first',overridePolicy:true,blockedNodes:['first']});
+  const invalid = await app.request('/v1/runs/old/replay',{method:'POST',headers:{authorization:'Bearer token'},body:JSON.stringify({fromNodeId:'../bad'})});
+  assert.equal(invalid.status,400);
+});
+
+test('webhook strips unsafe headers and persists normalized status and consent metadata', async () => {
+  const definition = {tenant:{connectProfileSlug:'store-primary',consentPolicy:{cancelOnWithdrawal:true}},nodes:[{id:'reply',type:'respond_to_webhook'}]};
+  const updates: unknown[][] = []; const inserts: unknown[][] = [];
+  let runStatus = 'succeeded'; let started: StartWorkflowRequest | undefined;
+  const client = {async query(sql:string,args:unknown[] = []) {
+    if (sql.startsWith('SELECT f.id,f.slug,v.id')) return {rows:[{id:'f',slug:'hook',version_id:'v',definition_json:definition,webhook_secret_ref:null}]};
+    if (sql.startsWith('INSERT INTO fl_runs')) {inserts.push(args); return {rows:[{id:'row'}]};}
+    if (sql.startsWith('UPDATE fl_runs')) updates.push(args);
+    return {rows:[]};
+  },release(){}};
+  const app = createApp({pool:{query:async()=>({rows:[{org_id:'org',subscription_id:'s'}]}),connect:async()=>client} as never,authResolver:()=>null,ingressResolver:()=>null,internalAuthSecret:'secret',workflowStarter:{async startWorkflow(){throw Error('unexpected');},async startSyncWebhook(req){started=req; return {status:200,body:{ok:true},runId:'run',runStatus,headers:{'x-safe':'yes','x-forwarded-for':'spoof','set-cookie':'bad','location':'https://evil.test','access-control-allow-origin':'*','x-bad':'good\r\nbad','x-unicode':'😃','bad name':'bad','vary':'accept'}};}}});
+  const response = await app.request('/v1/ingress/webhooks/token',{method:'POST',body:JSON.stringify({userId:'person'})});
+  assert.equal(response.status,200); assert.equal(response.headers.get('x-safe'),'yes'); assert.equal(response.headers.get('vary'),'accept');
+  for (const key of ['x-forwarded-for','set-cookie','location','access-control-allow-origin','x-bad','x-unicode']) assert.equal(response.headers.get(key),null);
+  assert.equal([...response.headers.keys()].includes('bad name'), false);
+  assert.equal(updates[0]?.[2],'succeeded'); assert.equal(inserts[0]?.[10],'person'); assert.equal(inserts[0]?.[11],true); assert.equal(started?.personKey,'person'); assert.equal(started?.cancelOnWithdrawal,true);
+  runStatus = 'completed'; await app.request('/v1/ingress/webhooks/token',{method:'POST',body:'{}'}); assert.equal(updates[1]?.[2],'failed');
+});
+
+test('simulation secrets and signed internal key boundaries fail before database access', async () => {
+  const secret = 'internal-test';
+  const app = createApp({pool:{} as never,authResolver:createStaticTokenAuthResolver({token:{orgId:'org',actorId:'actor'}}),ingressResolver:()=>null,internalAuthSecret:secret,nowSec:()=>now,workflowStarter:{async startWorkflow(){throw Error('unexpected');}}});
+  for (const body of [{pinData:{x:{password:'secret'}}},{triggerPayload:{token:'sk_live_1234567890abcdef'}}]) assert.equal((await app.request('/v1/flows/example/simulate',{method:'POST',headers:{authorization:'Bearer token'},body:JSON.stringify(body)})).status,422);
+  for (const [method,path,body,status] of [
+    ['GET','/internal/state/org/poll_cursor/key','',403],
+    ['GET',`/internal/state/org/${'a'.repeat(129)}/key`,'',400],
+    ['POST',`/internal/dedupe/org/${'a'.repeat(129)}/key`,'{}',400],
+  ] as const) {
+    const signature = signInternalRequest(method,path,Buffer.from(body),secret,now);
+    assert.equal((await app.request(path,{method,headers:{'x-archway-internal-signature':signature},...(body ? {body} : {})})).status,status);
   }
 });

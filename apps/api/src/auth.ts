@@ -21,7 +21,7 @@ export function constantTimeEqual(a: string, b: string): boolean {
 }
 
 export function createStaticTokenAuthResolver(tokens: Readonly<Record<string, AuthIdentity>>): AuthResolver {
-  const entries = Object.entries(tokens).map(([token, identity]) => ({ hash: digest(token), identity }));
+  const entries = Object.entries(tokens).map(([token, identity]) => ({ hash: digest(token), identity: { ...identity, orgRole: identity.orgRole ?? 'admin', scopes: identity.scopes ?? ['flows:read', 'flows:write'] } }));
   return (token) => {
     if (!token) return null;
     const hash = digest(token);

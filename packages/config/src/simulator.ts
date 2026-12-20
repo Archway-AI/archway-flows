@@ -1,4 +1,5 @@
 import { canonicalizeJson } from './canonical-json.js';
+import { scanRawSecrets } from './secret-scanner.js';
 import { evaluateFilter, readPath } from './filter.js';
 import { PureTsFlowValidator, type FlowValidationResult, type FlowValidatorPort } from './validator.js';
 
@@ -15,9 +16,10 @@ export interface DryRunSimulationOptions {
 }
 export interface DryRunStepTrace { readonly nodeId: string; readonly type: string; readonly status: 'succeeded' | 'failed'; readonly usedPinData: boolean; readonly output?: unknown; readonly error?: string; readonly skippedWrite?: boolean }
 export interface DryRunWebhookResponse { readonly status: number; readonly headers: Record<string, string>; readonly body: unknown }
-export interface DryRunSimulationResult { readonly ok: boolean; readonly dryRun: true; readonly executedExternalWrites: 0; readonly finalStatus: 'succeeded' | 'failed'; readonly steps: DryRunStepTrace[]; readonly error?: string; readonly validation?: FlowValidationResult; readonly webhookResponse?: DryRunWebhookResponse }
+export interface DryRunSimulationResult { readonly ok: boolean; readonly dryRun: true; readonly executedExternalWrites: 0; readonly executedReadOnlyHooks: number; readonly finalStatus: 'succeeded' | 'failed'; readonly steps: DryRunStepTrace[]; readonly error?: string; readonly validation?: FlowValidationResult; readonly webhookResponse?: DryRunWebhookResponse }
 const isRecord = (value: unknown): value is RecordValue => value !== null && typeof value === 'object' && !Array.isArray(value);
 const forbidden = new Set(['__proto__', 'prototype', 'constructor']);
+class UnsafeSimulationData extends Error {}
 
 // Parse only the validator's expression language. No JavaScript source is evaluated.
 function expression(source: string, context: RecordValue): unknown {
@@ -102,14 +104,15 @@ function resolve(value: unknown, context: RecordValue): unknown {
 
 export async function simulateFlowDryRun(definition: unknown, options: DryRunSimulationOptions = {}): Promise<DryRunSimulationResult> {
   const validation = (options.validator ?? new PureTsFlowValidator()).validateFlow(definition);
-  if (!validation.ok) return { ok: false, dryRun: true, executedExternalWrites: 0, finalStatus: 'failed', steps: [], error: 'Invalid flow definition', validation };
-  const steps: DryRunStepTrace[] = []; let webhookResponse: DryRunWebhookResponse | undefined;
-  const result = (error?: string): DryRunSimulationResult => ({ ok: !error, dryRun: true, executedExternalWrites: 0, finalStatus: error ? 'failed' : 'succeeded', steps, ...(error ? { error } : {}), ...(webhookResponse ? { webhookResponse } : {}) });
+  if (!validation.ok) return { ok: false, dryRun: true, executedExternalWrites: 0, executedReadOnlyHooks: 0, finalStatus: 'failed', steps: [], error: 'Invalid flow definition', validation };
+  const steps: DryRunStepTrace[] = []; let executedReadOnlyHooks = 0; let webhookResponse: DryRunWebhookResponse | undefined;
+  const result = (error?: string): DryRunSimulationResult => ({ ok: !error, dryRun: true, executedExternalWrites: 0, executedReadOnlyHooks, finalStatus: error ? 'failed' : 'succeeded', steps, ...(error ? { error } : {}), ...(webhookResponse ? { webhookResponse } : {}) });
   try {
     if (!isRecord(definition) || !isRecord(definition.trigger) || typeof definition.trigger.id !== 'string' || !Array.isArray(definition.nodes) || !Array.isArray(definition.edges)) throw new Error('Invalid flow definition');
     const nodes = new Map((definition.nodes as Node[]).map(node => [node.id, node]));
     const edges = definition.edges as Edge[];
     const pins = { ...(isRecord(definition.pinData) ? definition.pinData : {}), ...options.pinData };
+    if (scanRawSecrets(pins).length) throw new Error('Raw secrets forbidden in pin data');
     const context: RecordValue = { trigger: options.triggerPayload ?? pins[definition.trigger.id] ?? {}, steps: Object.create(null) as RecordValue, vars: {}, loop: {} };
     const maxSteps = Math.max(1, Math.min(options.maxSteps ?? 10_000, 100_000));
     let count = 0;
@@ -119,19 +122,21 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
     const input = (value: unknown): unknown => typeof value === 'string' && /^(trigger|steps|vars|loop)(\.|$)/.test(value) ? readPath(context, value) : resolve(value, context);
     const array = (value: unknown): unknown[] => { const resolved = input(value); return Array.isArray(resolved) ? resolved : []; };
     const key = (value: unknown): string => canonicalizeJson(value === undefined ? null : value);
-    const setStep = (node: Node, trace: DryRunStepTrace) => { steps.push(trace); (context.steps as RecordValue)[node.id] = { output: trace.output }; };
-    const execute = async (id: string, stop?: string, localNodes = nodes, localEdges = edges): Promise<void> => {
-      if (id === stop) return;
+    const setStep = (node: Node, trace: DryRunStepTrace) => { steps.push(trace); (context.steps as RecordValue)[node.id] = trace.status === 'failed' ? { error: trace.error } : { output: trace.output }; };
+    const execute = async (id: string, stop?: string, localNodes = nodes, localEdges = edges, visited = new Set<string>()): Promise<void> => {
+      if (id === stop || visited.has(id)) return;
+      visited.add(id);
       const node = localNodes.get(id); if (!node) return;
       if (++count > maxSteps) throw new Error('Simulation step limit exceeded');
       const hasPin = Object.hasOwn(pins, node.id); let usedPin = hasPin; let output: unknown = hasPin ? pins[node.id] : undefined;
       let skippedWrite = false; let port = 'out'; let failed: string | undefined;
       const args = () => resolve(node.args ?? node.params ?? node.query ?? node.input ?? {}, context);
-      const readOnly = node.type === 'query' || node.type === 'refresh_entity' || (node.type === 'connect_tool' && node.sideEffects === 'none') || (node.type === 'http_request' && ['GET', 'HEAD', 'OPTIONS'].includes(String(node.method ?? 'GET').toUpperCase()) && node.sideEffects !== 'non_idempotent');
+      const readOnly = node.type === 'query' || node.type === 'refresh_entity';
       const external = ['connect_tool', 'query', 'refresh_entity', 'http_request', 'subflow', 'code', 'agent', 'cli'].includes(node.type);
+      try {
       if (external) {
         skippedWrite = !readOnly;
-        if (!hasPin) output = readOnly ? options.onReadOnlyTool ? await options.onReadOnlyTool(node, args()) : { dryRun: true, simulated: true, nodeId: node.id, tool: node.tool ?? node.type, args: args() } : { dryRun: true, skippedWrite: true, nodeId: node.id, args: args() };
+        if (!hasPin) output = readOnly ? options.onReadOnlyTool ? (executedReadOnlyHooks++, await options.onReadOnlyTool(node, args())) : { dryRun: true, simulated: true, nodeId: node.id, tool: node.tool ?? node.type, args: args() } : { dryRun: true, skippedWrite: true, nodeId: node.id, args: args() };
       } else if (node.type === 'approval') {
         if (!hasPin) output = options.onApprovalDryRun ? await options.onApprovalDryRun(node, args()) : { decision: 'approved', warrant: { actionId: `dry_run_action_${node.id}`, warrantId: `dry_run_warrant_${node.id}` }, dryRun: true };
         const decision = isRecord(output) ? output.decision : undefined;
@@ -144,7 +149,20 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       else if (node.type === 'wait') { if (!hasPin) output = { dryRun: true }; }
       else if (node.type === 'noop') { if (!hasPin) output = resolve(node.output ?? {}, context); }
       else if (node.type === 'transform') { if (!hasPin) output = resolve(node.output ?? node.mapping ?? node.template ?? {}, context); }
-      else if (node.type === 'split_out') { if (!hasPin) output = { items: array(node.field ?? node.input ?? node.items ?? node.path) }; }
+      else if (node.type === 'split_out') { if (!hasPin) {
+        const parents: RecordValue = Object.create(null) as RecordValue;
+        for (const path of Array.isArray(node.includeParentFields) ? node.includeParentFields : []) {
+          if (typeof path !== 'string' || !path || path.split('.').some(part => forbidden.has(part))) throw new Error('Invalid parent path');
+          const name = path.split('.').at(-1) ?? ''; if (Object.hasOwn(parents, name)) throw new Error('DuplicateKey');
+          const value = readPath(context, path); if (value === undefined) throw new Error('MissingPath'); parents[name] = value;
+        }
+        const items = array(node.field ?? node.input ?? node.items ?? node.path).map(item => {
+          if (!Object.keys(parents).length) return item;
+          const values = isRecord(item) ? item : { item };
+          if (Object.keys(values).some(name => Object.hasOwn(parents, name))) throw new Error('DuplicateKey');
+          return { ...parents, ...values };
+        }); output = { items };
+      } }
       else if (node.type === 'sort') {
         if (!hasPin) { const list = array(node.items ?? node.input ?? node.path); const by = node.by ?? node.field ?? node.key; const direction = node.order === 'desc' || node.direction === 'desc' ? -1 : 1; output = { items: list.map((value, index) => ({ value, index })).sort((a, b) => { const x = field(by, a.value); const y = field(by, b.value); return (x === y ? 0 : x === undefined || x === null ? -1 : y === undefined || y === null ? 1 : (x as string) < (y as string) ? -1 : 1) * direction || a.index - b.index; }).map(item => item.value) }; }
       } else if (node.type === 'limit') {
@@ -152,24 +170,27 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       } else if (node.type === 'dedupe') {
         if (!hasPin) { const seen = new Set<string>(); output = { items: array(node.items ?? node.input ?? node.path).filter(item => { const k = key(field(node.by ?? node.key ?? node.field, item)); if (seen.has(k)) return false; seen.add(k); return true; }) }; }
       } else if (node.type === 'aggregate') {
-        if (!hasPin) { const groups = new Map<string, { group: unknown; values: unknown[] }>(); for (const item of array(node.items ?? node.input ?? node.path)) { const group = field(node.groupBy, item); const k = node.groupBy === undefined ? '' : key(group); const entry = groups.get(k) ?? { group, values: [] }; entry.values.push(field(node.valueField ?? node.field, item)); groups.set(k, entry); } const op = String(node.op ?? node.operation ?? 'count'); const aggregated = [...groups.values()].map(({ group, values }) => { const nums = values.map(Number).filter(Number.isFinite); const value = op === 'collect' ? values : op === 'count' ? values.length : op === 'sum' ? nums.reduce((a, b) => a + b, 0) : op === 'avg' ? (nums.length ? nums.reduce((a, b) => a + b, 0) / nums.length : null) : op === 'min' ? (nums.length ? Math.min(...nums) : null) : op === 'max' ? (nums.length ? Math.max(...nums) : null) : null; return node.groupBy === undefined ? value : { group, value }; }); output = node.groupBy === undefined ? { value: aggregated[0] ?? (op === 'count' || op === 'sum' ? 0 : null) } : { groups: aggregated }; }
+        if (!hasPin) { const groups = new Map<string, { group: unknown; values: unknown[] }>(); for (const item of array(node.items ?? node.input ?? node.path)) { const group = field(node.groupBy, item); const k = node.groupBy === undefined ? '' : key(group); const entry = groups.get(k) ?? { group, values: [] }; entry.values.push(field(node.valueField ?? node.field, item)); groups.set(k, entry); } const op = String(node.op ?? node.operation ?? 'count'); const aggregated = [...groups.values()].map(({ group, values }) => { const nums = values.map(Number).filter(Number.isFinite); const value = op === 'collect' ? values : op === 'count' ? values.length : op === 'sum' ? nums.reduce((a, b) => a + b, 0) : op === 'avg' ? (nums.length ? nums.reduce((a, b) => a + b, 0) / nums.length : null) : op === 'min' ? (nums.length ? nums.reduce((a, b) => Math.min(a, b)) : null) : op === 'max' ? (nums.length ? nums.reduce((a, b) => Math.max(a, b)) : null) : null; return node.groupBy === undefined ? value : { group, value }; }); output = node.groupBy === undefined ? { value: aggregated[0] ?? (op === 'count' || op === 'sum' ? 0 : null) } : { groups: aggregated }; }
       } else if (node.type === 'compare_datasets') {
         if (!hasPin) { const left = array(node.left ?? node.a ?? node.sourceA); const right = array(node.right ?? node.b ?? node.sourceB); const by = node.key ?? node.by ?? node.joinKey; const leftMap = new Map(left.map(item => [key(field(by, item)), item])); const rightMap = new Map(right.map(item => [key(field(by, item)), item])); const onlyInLeft = left.filter(item => !rightMap.has(key(field(by, item)))); const onlyInRight = right.filter(item => !leftMap.has(key(field(by, item)))); const inBoth = left.filter(item => rightMap.has(key(field(by, item)))); const changed = inBoth.filter(item => key(item) !== key(rightMap.get(key(field(by, item))))).map(item => ({ left: item, right: rightMap.get(key(field(by, item))) })); output = { onlyInLeft, onlyInRight, inBoth, changed }; }
       } else if (node.type === 'respond_to_webhook') {
         if (!hasPin) output = resolve({ status: node.status ?? 200, headers: node.headers ?? {}, body: node.body ?? null }, context);
         if (!isRecord(output) || typeof output.status !== 'number' || !Number.isInteger(output.status) || output.status < 200 || output.status > 599 || !isRecord(output.headers) || Object.values(output.headers).some(v => typeof v !== 'string')) throw new Error('Invalid webhook response');
+        if (scanRawSecrets({ headers: output.headers, body: output.body }).length) throw new UnsafeSimulationData('Raw secrets forbidden in webhook response');
+        if (Object.entries(output.headers).some(([name, value]) => !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name) || /[\x00-\x1f\x7f]/.test(String(value)))) throw new Error('Invalid webhook response headers');
         webhookResponse = { status: output.status, headers: output.headers as Record<string, string>, body: output.body };
       } else if (node.type === 'for_each') {
         const items = array(node.items ?? node.input); output = hasPin ? output : { items }; setStep(node, { nodeId: node.id, type: node.type, status: 'succeeded', usedPinData: hasPin, output });
         const priorLoop = context.loop;
         for (const [index, item] of items.entries()) {
           context.loop = { item, index };
-          if (Array.isArray(node.body)) { const inline = new Map((node.body as Node[]).map(n => [n.id, n])); for (const n of inline.values()) await execute(n.id, undefined, inline, []); }
-          else if (isRecord(node.body) && Array.isArray(node.body.nodes)) { const inline = new Map((node.body.nodes as Node[]).map(n => [n.id, n])); const inlineEdges = Array.isArray(node.body.edges) ? node.body.edges as Edge[] : []; const targets = new Set(inlineEdges.map(e => e.to)); for (const n of inline.values()) if (!targets.has(n.id)) await execute(n.id, undefined, inline, inlineEdges); }
-          else for (const edge of localEdges.filter(e => e.from === node.id && (e.port === 'body' || e.port === 'item'))) await execute(edge.to, node.id, localNodes, localEdges);
+          const loopVisited = new Set<string>();
+          if (Array.isArray(node.body)) { const inline = new Map((node.body as Node[]).map(n => [n.id, n])); for (const n of inline.values()) await execute(n.id, undefined, inline, [], loopVisited); }
+          else if (isRecord(node.body) && Array.isArray(node.body.nodes)) { const inline = new Map((node.body.nodes as Node[]).map(n => [n.id, n])); const inlineEdges = Array.isArray(node.body.edges) ? node.body.edges as Edge[] : []; if (typeof node.body.entry === 'string') await execute(node.body.entry, undefined, inline, inlineEdges, loopVisited); }
+          else for (const edge of localEdges.filter(e => e.from === node.id && (e.port === 'body' || e.port === 'item'))) await execute(edge.to, node.id, localNodes, localEdges, loopVisited);
         }
         context.loop = priorLoop;
-        for (const edge of localEdges.filter(e => e.from === node.id && (e.port === 'after_loop' || e.port === 'out'))) await execute(edge.to, stop, localNodes, localEdges);
+        for (const edge of localEdges.filter(e => e.from === node.id && (e.port === 'after_loop' || e.port === 'out'))) await execute(edge.to, stop, localNodes, localEdges, visited);
         return;
       } else if (node.type === 'parallel') {
         if (!hasPin) output = {};
@@ -181,9 +202,10 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         if (!merge) throw new Error('Parallel branches have no matching merge');
         const mergeNode = localNodes.get(merge); if (!mergeNode) throw new Error('Missing merge');
         const mode = mergeNode.mode ?? mergeNode.strategy ?? mergeNode.mergeStrategy ?? 'wait_all_reachable';
-        const limit = mode === 'first_completed' ? 1 : mode === 'n_of' ? Math.max(1, Math.min(branches.length, Number(mergeNode.n ?? mergeNode.count ?? branches.length))) : branches.length;
+        const requested = mergeNode.n ?? mergeNode.count;
+        const limit = mode === 'first_completed' ? 1 : mode === 'n_of' && typeof requested === 'number' && Number.isInteger(requested) && requested > 0 ? Math.min(branches.length, requested) : branches.length;
         const branchOutputs: unknown[] = [];
-        for (const edge of branches.slice(0, limit)) { const before = steps.length; await execute(edge.to, merge, localNodes, localEdges); branchOutputs.push(steps.slice(before).at(-1)?.output); }
+        for (const edge of branches.slice(0, limit)) { const before = steps.length; await execute(edge.to, merge, localNodes, localEdges, visited); branchOutputs.push(steps.slice(before).at(-1)?.output); }
         let computedMerge: unknown = { branches: branchOutputs };
         if (mode === 'join_by_key' && mergeNode.joinKey !== undefined) {
           const buckets = new Map<string, unknown[]>();
@@ -200,18 +222,21 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           computedMerge = { joined: [...buckets.values()].map(group => Object.assign({}, ...group.filter(isRecord))) };
         }
         const mergeOutput = Object.hasOwn(pins, merge) ? pins[merge] : computedMerge;
+        visited.add(merge);
         setStep(mergeNode, { nodeId: merge, type: 'merge', status: 'succeeded', usedPinData: Object.hasOwn(pins, merge), output: mergeOutput });
-        for (const edge of localEdges.filter(e => e.from === merge && e.port === 'out')) await execute(edge.to, stop, localNodes, localEdges);
+        for (const edge of localEdges.filter(e => e.from === merge && e.port === 'out')) await execute(edge.to, stop, localNodes, localEdges, visited);
         return;
       } else if (node.type === 'merge') { if (!hasPin) output = {}; }
       else throw new Error(`Unsupported node type: ${node.type}`);
-      if (failed) {
+      } catch (error) { if (error instanceof UnsafeSimulationData) throw error; failed = error instanceof Error ? error.message : String(error); }
+      if (failed !== undefined) {
         setStep(node, { nodeId: node.id, type: node.type, status: 'failed', usedPinData: false, error: failed });
-        if (isRecord(node.onError) && node.onError.strategy === 'route') port = 'error'; else throw new Error(failed);
+        if (isRecord(node.onError) && node.onError.strategy === 'route') port = 'error'; else if (!(isRecord(node.onError) && node.onError.strategy === 'continue')) throw new Error(failed);
       } else setStep(node, { nodeId: node.id, type: node.type, status: 'succeeded', usedPinData: usedPin, output, ...(skippedWrite ? { skippedWrite: true } : {}) });
-      for (const edge of localEdges.filter(e => e.from === node.id && e.port === port)) await execute(edge.to, stop, localNodes, localEdges);
+      for (const edge of localEdges.filter(e => e.from === node.id && e.port === port)) await execute(edge.to, stop, localNodes, localEdges, visited);
     };
-    for (const edge of outgoing(definition.trigger.id, 'out')) await execute(edge.to);
+    const visited = new Set<string>();
+    for (const edge of outgoing(definition.trigger.id, 'out')) await execute(edge.to, undefined, nodes, edges, visited);
     return result();
   } catch (error) { return result(error instanceof Error ? error.message : String(error)); }
 }

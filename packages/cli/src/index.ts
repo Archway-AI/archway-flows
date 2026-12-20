@@ -90,6 +90,15 @@ function json(value: unknown): string {
   return `${JSON.stringify(value, null, 2)}\n`;
 }
 
+async function responseBody(response: Response): Promise<unknown> {
+  const text = await response.text();
+  try { return JSON.parse(text) as unknown; }
+  catch {
+    if (response.ok) throw new Error('Invalid JSON response');
+    return { ok: false, status: response.status, error: text };
+  }
+}
+
 export async function runCli(argv: readonly string[], io: CliIo = {
   stdout: (text) => { process.stdout.write(text); },
   stderr: (text) => { process.stderr.write(text); },
@@ -97,6 +106,9 @@ export async function runCli(argv: readonly string[], io: CliIo = {
   try {
     const [command, ...args] = argv;
     const options = parseOptions(args);
+    if (options.dryRun && command !== 'apply' && command !== 'plan' && command !== 'test') throw new Error('--dry-run is only supported by test, plan and apply');
+    if (options.overridePolicy && command !== 'replay') throw new Error('--override-policy is only supported by replay');
+    if (options.dryRun && options.live) throw new Error('--dry-run cannot be combined with --live');
     if (command === 'init') {
       const content = json(buildFlowsConfigEnvelope({ flows: [starter] }));
       if (options.stdout) io.stdout(content);
@@ -135,6 +147,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {
     let request: RequestInit = { headers };
     if (command === 'replay') {
       if (!options.path || !options.from) throw new Error('Replay requires a run ID and --from node ID');
+      if (!/^[A-Za-z0-9_-]{1,128}$/.test(options.path)) throw new Error('Invalid replay run ID');
       url = new URL(`v1/runs/${encodeURIComponent(options.path)}/replay`, base);
       headers['content-type'] = 'application/json';
       request = { method: 'POST', headers, body: JSON.stringify({ fromNodeId: options.from, ...(options.overridePolicy ? { overridePolicy: true } : {}) }) };
@@ -148,7 +161,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {
       }) };
       if (command === 'apply' && options.live) {
         const planResponse = await (io.fetch ?? fetch)(new URL('v1/config/plan', base), { method: 'POST', headers, body: JSON.stringify({ config, dry_run: true, prune: options.prune, ...(options.expectedRevision === undefined ? {} : { expected_revision: options.expectedRevision }) }) });
-        const planBody: unknown = await planResponse.json();
+        const planBody: unknown = await responseBody(planResponse);
         if (!planResponse.ok || !isRecord(planBody) || planBody.ok !== true || typeof planBody.before_revision !== 'string' || typeof planBody.plan_hash !== 'string') { io.stdout(json(planBody)); return 1; }
         request = { method: 'POST', headers, body: JSON.stringify({ config, dry_run: false, prune: options.prune, expected_revision: planBody.before_revision, plan_hash: planBody.plan_hash }) };
       }
@@ -163,7 +176,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {
       }
     }
     const response = await (io.fetch ?? fetch)(url, request);
-    const body: unknown = await response.json();
+    const body: unknown = await responseBody(response);
     if (command === 'replay' && response.status === 409 && isRecord(body) && body.code === 'REPLAY_NON_IDEMPOTENT_REFUSED' && !options.overridePolicy) io.stderr('Replay refused because it can perform a governed or non-idempotent action. Use --override-policy to authorize it.\n');
     if (command === 'export' && options.out && response.ok) await writeFile(options.out, json(body), { flag: 'wx' });
     else io.stdout(json(body));

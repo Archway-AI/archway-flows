@@ -334,3 +334,64 @@ test('estate starter flows simulate without external writes', async () => {
     assert.equal(result.ok, true, `${name}: ${result.error}`); assert.equal(result.executedExternalWrites, 0);
   }
 });
+
+test('inline loop validation covers global IDs, graph rules, expressions and node contracts', () => {
+  const flow = { schema:'archway.flows.definition.v1', slug:'inline-test', title:'Inline', tenant:{connectProfileSlug:'store-primary'}, trigger:{id:'start',type:'manual'}, nodes:[{id:'outer',type:'noop'},{id:'loop',type:'for_each',body:[{id:'first',type:'noop',output:{$expr:'steps.outer.output'}},{id:'second',type:'noop',output:{$expr:'steps.first.output'}}]}], edges:[{from:'start',port:'out',to:'outer'},{from:'outer',port:'out',to:'loop'}] };
+  assert.equal(validateFlowDefinition(flow).ok, true);
+  for (const reserved of ['__proto__', 'constructor', 'prototype']) {
+    const copy = structuredClone(flow); copy.nodes[1].body[0].id = reserved;
+    assert.ok(validateFlowDefinition(copy).findings.some(f => f.rule === 'R01_GRAPH_IDS_AND_PORTS'));
+  }
+  const duplicate = structuredClone(flow); duplicate.nodes[1].body[0].id = 'outer';
+  assert.ok(validateFlowDefinition(duplicate).findings.some(f => f.rule === 'R01_GRAPH_IDS_AND_PORTS'));
+  const invalid = structuredClone(flow); invalid.nodes[1].body[0] = {id:'first',type:'cli'};
+  assert.ok(validateFlowDefinition(invalid).findings.some(f => f.rule === 'R09_CLI_ISOLATION'));
+  const graph = structuredClone(flow); graph.nodes[1].body = {entry:'first',nodes:[{id:'first',type:'noop'},{id:'second',type:'noop',output:{$expr:'steps.first.output'}}],edges:[{from:'first',port:'out',to:'second'}]};
+  assert.equal(validateFlowDefinition(graph).ok, true);
+  graph.nodes[1].body.edges.push({from:'second',port:'out',to:'first'});
+  assert.ok(validateFlowDefinition(graph).findings.some(f => f.rule === 'R02_ACYCLIC_AND_REACHABLE'));
+  const forged = structuredClone(flow); forged.nodes[0].output = {type:'for_each',body:{value:{$expr:'loop.item.x'}}};
+  assert.ok(validateFlowDefinition(forged).findings.some(f => f.rule === 'R03_EXPR_SYNTAX_AND_REFS'));
+  const query = structuredClone(flow); query.nodes[0] = {id:'outer',type:'query',tool:'x',schemaHash:`sha256:${'a'.repeat(64)}`,args:{},input:{}};
+  assert.ok(validateFlowDefinition(query).findings.some(f => f.rule === 'R06_CONNECT_TOOL_SCHEMA_PIN'));
+});
+
+test('simulation contains external hooks, unsafe data, errors and repeated DAG paths', async () => {
+  const { simulateFlowDryRun } = await import('../dist/index.js');
+  const base = { schema:'archway.flows.definition.v1', slug:'sim-test', title:'Sim', tenant:{connectProfileSlug:'store-primary'}, trigger:{id:'start',type:'manual'} };
+  const flow = {...base,nodes:[{id:'read',type:'query',tool:'read',schemaHash:`sha256:${'a'.repeat(64)}`},{id:'conn',type:'connect_tool',tool:'x',schemaHash:`sha256:${'a'.repeat(64)}`,args:{},sideEffects:'none'},{id:'http',type:'http_request',method:'GET'}],edges:[{from:'start',port:'out',to:'read'},{from:'read',port:'out',to:'conn'},{from:'conn',port:'out',to:'http'}]};
+  const calls = []; const result = await simulateFlowDryRun(flow,{onReadOnlyTool:n => {calls.push(n.id); return {};}});
+  assert.deepEqual(calls,['read']); assert.equal(result.executedReadOnlyHooks,1); assert.equal(result.executedExternalWrites,0);
+  assert.equal((await simulateFlowDryRun(flow,{pinData:{read:{token:'sk_live_1234567890abcdef'}}})).ok,false);
+  const routed = {...base,nodes:[{id:'read',type:'query',tool:'read',schemaHash:`sha256:${'a'.repeat(64)}`,onError:{strategy:'route'}},{id:'handler',type:'noop',output:{$expr:'steps.read.error'}}],edges:[{from:'start',port:'out',to:'read'},{from:'read',port:'error',to:'handler'}]};
+  const recovered = await simulateFlowDryRun(routed,{onReadOnlyTool:()=>{throw Error('unavailable');}});
+  assert.equal(recovered.ok,true); assert.equal(recovered.steps[0].error,'unavailable'); assert.equal(Object.hasOwn(recovered.steps[0],'output'),false); assert.equal(recovered.steps[1].output,'unavailable');
+  const diamond = {...base,nodes:[{id:'left',type:'noop'},{id:'right',type:'noop'},{id:'end',type:'noop'}],edges:[{from:'start',port:'out',to:'left'},{from:'start',port:'out',to:'right'},{from:'left',port:'out',to:'end'},{from:'right',port:'out',to:'end'}]};
+  assert.equal((await simulateFlowDryRun(diamond)).steps.filter(s=>s.nodeId==='end').length,1);
+  const respond = {...base,nodes:[{id:'reply',type:'respond_to_webhook',headers:{'x-good':{$expr:'trigger.value'}},body:{ok:true}}],edges:[{from:'start',port:'out',to:'reply'}]};
+  assert.equal((await simulateFlowDryRun(respond,{triggerPayload:{value:'ok\r\ninjected'}})).ok,false);
+  assert.equal((await simulateFlowDryRun(respond,{triggerPayload:{value:'sk_live_1234567890abcdef'}})).ok,false);
+  respond.nodes[0].onError = {strategy:'continue'};
+  assert.equal((await simulateFlowDryRun(respond,{triggerPayload:{value:'sk_live_1234567890abcdef'}})).ok,false);
+  const split = {...base,nodes:[{id:'split',type:'split_out',path:'trigger.rows',includeParentFields:['trigger.id']}],edges:[{from:'start',port:'out',to:'split'}]};
+  assert.match((await simulateFlowDryRun(split,{triggerPayload:{id:'parent',rows:[{id:'child'}]}})).error,/DuplicateKey/);
+});
+
+test('simulation continues routed errors, validates webhook names and handles large aggregates and n_of fallback', async () => {
+  const { simulateFlowDryRun } = await import('../dist/index.js');
+  const base = {schema:'archway.flows.definition.v1',slug:'edge-test',title:'Edge',tenant:{connectProfileSlug:'store-primary'},trigger:{id:'start',type:'manual'}};
+  const flow = {...base,nodes:[{id:'read',type:'query',tool:'read',schemaHash:`sha256:${'a'.repeat(64)}`,onError:{strategy:'continue'}},{id:'next',type:'noop',output:{$expr:'steps.read.error'}}],edges:[{from:'start',port:'out',to:'read'},{from:'read',port:'out',to:'next'}]};
+  const result = await simulateFlowDryRun(flow,{onReadOnlyTool:()=>{throw Error('bad read');}});
+  assert.equal(result.ok,true); assert.equal(result.steps[1].output,'bad read'); assert.equal(Object.hasOwn(result.steps[0],'output'),false);
+  const response = {...base,nodes:[{id:'reply',type:'respond_to_webhook',headers:{'bad name':'value'}}],edges:[{from:'start',port:'out',to:'reply'}]};
+  assert.equal((await simulateFlowDryRun(response)).ok,false);
+  for (const op of ['min','max']) {
+    const aggregate = {...base,nodes:[{id:'agg',type:'aggregate',items:{$expr:'trigger.values'},op}],edges:[{from:'start',port:'out',to:'agg'}]};
+    const outcome = await simulateFlowDryRun(aggregate,{triggerPayload:{values:Array.from({length:140000},(_,i)=>i)}});
+    assert.equal(outcome.ok,true); assert.equal(outcome.steps[0].output.value,op==='min'?0:139999);
+  }
+  for (const n of [0,-1,1.5]) {
+    const parallel = {...base,nodes:[{id:'fork',type:'parallel'},{id:'left',type:'noop',output:'left'},{id:'right',type:'noop',output:'right'},{id:'join',type:'merge',strategy:'n_of',n}],edges:[{from:'start',port:'out',to:'fork'},{from:'fork',port:'out',to:'left'},{from:'fork',port:'out',to:'right'},{from:'left',port:'out',to:'join'},{from:'right',port:'out',to:'join'}]};
+    const outcome = await simulateFlowDryRun(parallel); assert.equal(outcome.ok,true); assert.deepEqual(outcome.steps.find(s=>s.nodeId==='join').output.branches,['left','right']);
+  }
+});
