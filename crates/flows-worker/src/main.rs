@@ -255,7 +255,11 @@ mod tests {
         assert!(connect_bindings(Some("   "), false, lookup).is_err());
         assert!(connect_bindings(None, true, lookup).unwrap().is_none());
         assert!(connect_bindings(Some(""), true, lookup).unwrap().is_none());
-        assert!(connect_bindings(Some("  "), true, lookup).unwrap().is_none());
+        assert!(
+            connect_bindings(Some("  "), true, lookup)
+                .unwrap()
+                .is_none()
+        );
         assert!(connect_bindings(Some(&format!("[{entry},{entry}]")), false, lookup).is_err());
         assert!(connect_bindings(Some("invalid"), true, lookup).is_err());
         assert!(connect_bindings(Some(&entries), false, |_| Err("absent".into())).is_err());
