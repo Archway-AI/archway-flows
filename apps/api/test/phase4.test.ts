@@ -88,6 +88,24 @@ test('fine-grained RBAC distinguishes owner/admin, editor, and viewer roles and 
   assert.equal(tightGet.is_default, true);
   assert.equal((await tightApp.request('/v1/quotas', { method: 'PUT', headers: auth('admin'), body: JSON.stringify({ max_runs_per_day: 500 }) })).status, 403);
 
+  // Above-default operator ceiling keeps fresh tenant at DEFAULT_ORG_QUOTA while letting admin raise up to ceiling
+  const highCeilingApp = createApp({
+    pool: { connect: async () => client } as unknown as Pool,
+    authResolver: createStaticTokenAuthResolver({
+      admin: { orgId: 'org', actorId: 'adm', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+    }),
+    ingressResolver: () => null,
+    internalAuthSecret: 'secret',
+    quotaCeiling: { max_runs_per_day: 25_000 },
+    nowSec: () => fixedNow,
+    workflowStarter: { async startWorkflow() { throw new Error('unused'); } },
+  });
+  const highGet = await (await highCeilingApp.request('/v1/quotas', { headers: auth('admin') })).json() as { max_runs_per_day: number; is_default: boolean };
+  assert.equal(highGet.max_runs_per_day, DEFAULT_ORG_QUOTA.max_runs_per_day);
+  assert.equal(highGet.is_default, true);
+  assert.equal((await highCeilingApp.request('/v1/quotas', { method: 'PUT', headers: auth('admin'), body: JSON.stringify({ max_runs_per_day: 25_000 }) })).status, 200);
+  assert.equal((await highCeilingApp.request('/v1/quotas', { method: 'PUT', headers: auth('admin'), body: JSON.stringify({ max_runs_per_day: 25_001 }) })).status, 403);
+
   const adminAudit = await app.request('/v1/audit/export?format=json', { headers: auth('admin') });
   assert.equal(adminAudit.status, 200);
   const viewerQuotas = await app.request('/v1/quotas', { headers: auth('viewer') });
@@ -137,7 +155,7 @@ test('Phase 4 quotas, operator ceilings, start_failed refunds, step dedup, sched
           async startWorkflow(req) {
             const mode = nextStartMode;
             nextStartMode = 'ok';
-            if (mode === 'fail') throw new Error('temporal unavailable');
+            if (mode === 'fail') throw new WorkflowBridgeError('temporal unavailable', 503, true);
             if (mode === 'timeout504') throw new WorkflowBridgeError('Workflow bridge returned HTTP 504', 504, false);
             starts.push({ orgId: req.orgId, workflowId: req.workflowId, runRecordId: req.runRecordId });
             return { workflowId: req.workflowId, runId: `temporal-${starts.length}` };
@@ -257,6 +275,126 @@ test('Phase 4 quotas, operator ceilings, start_failed refunds, step dedup, sched
       };
       assert.equal(usageC.active_runs, 1);
       assert.equal(usageC.day.runs_started, 1);
+
+      // Uncertain start (socket reset / timeout before dispatch): keeps quota charged, seals guard,
+      // and releases concurrency after >300s (timed_out) WITHOUT refunding daily runs!
+      const orgE = `p4e_${suffix}`;
+      let orgEClock = fixedNow;
+      let orgEMode: 'timeout' | 'reset' | 'ok' = 'timeout';
+      const appE = createApp({
+        pool,
+        authResolver: createStaticTokenAuthResolver({
+          adminE: { orgId: orgE, actorId: 'eve', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+        }),
+        ingressResolver: () => null,
+        webhookSecretResolver: ref => ref === 'env:p4-wh' ? webhookSecret : null,
+        internalAuthSecret: internalSecret,
+        nowSec: () => orgEClock,
+        workflowStarter: {
+          async startWorkflow(req) {
+            if (orgEMode === 'timeout') throw new DOMException('Timeout before dispatch', 'TimeoutError');
+            if (orgEMode === 'reset') throw new TypeError('fetch failed');
+            return { workflowId: req.workflowId, runId: `run-e-${orgEClock}` };
+          },
+        },
+      });
+      const packE = buildFlowsConfigEnvelope({ flows: [hookFlow] });
+      const planE = await (await appE.request('/v1/config/plan', { method: 'POST', headers: auth('adminE'), body: JSON.stringify({ config: packE }) })).json() as { before_revision: string; plan_hash: string };
+      assert.equal((await appE.request('/v1/config/apply', { method: 'POST', headers: auth('adminE'), body: JSON.stringify({ config: packE, dry_run: false, expected_revision: planE.before_revision, plan_hash: planE.plan_hash }) })).status, 200);
+      assert.equal((await appE.request('/v1/quotas', { method: 'PUT', headers: auth('adminE'), body: JSON.stringify({ max_runs_per_day: 2, max_concurrent_runs: 1 }) })).status, 200);
+      const mintE = await (await appE.request(`/v1/flows/${hookFlow.slug}/webhook-token`, { method: 'POST', headers: auth('adminE'), body: JSON.stringify({ webhook_secret_ref: 'env:p4-wh' }) })).json() as { token: string };
+      const postE = (payload: Record<string, unknown>) => {
+        const raw = JSON.stringify(payload);
+        return appE.request(`/v1/ingress/webhooks/${mintE.token}`, {
+          method: 'POST',
+          headers: { 'x-archway-signature': signWebhookBody(raw, webhookSecret, orgEClock) },
+          body: raw,
+        });
+      };
+      // 1) Timeout before dispatch -> 504 uncertain, pending + uncertain_start, active=1, day=1
+      assert.equal((await postE({ n: 1 })).status, 504);
+      // 2) Immediate second request hits concurrency cap (429) while <300s
+      orgEClock += 100;
+      assert.equal((await postE({ n: 2 })).status, 429);
+      // 3) After >300s, reaper marks uncertain_start -> timed_out (releasing concurrency!) WITHOUT refunding day runs!
+      orgEClock += 300;
+      orgEMode = 'reset';
+      // Socket reset also fails closed (504, NO refund): day.runs_started is now 2!
+      assert.equal((await postE({ n: 3 })).status, 504);
+      const usageEAfterReset = await (await appE.request('/v1/usage?days=7', { headers: auth('adminE') })).json() as {
+        active_runs: number;
+        day: { runs_started: number };
+      };
+      assert.equal(usageEAfterReset.active_runs, 1);
+      assert.equal(usageEAfterReset.day.runs_started, 2);
+      // 4) After another >300s on SAME UTC day, concurrency reaps timed_out, but dayRuns=2 is NOT refunded -> 429!
+      orgEClock += 400;
+      orgEMode = 'ok';
+      assert.equal((await postE({ n: 4 })).status, 429);
+      // 5) Next UTC day: reaper clears stale uncertain_start -> timed_out and fresh run SUCCEEDS (202)!
+      orgEClock += 86_400;
+      assert.equal((await postE({ n: 5 })).status, 202);
+      const timedOutE = await admin.query<{ cnt: string }>("SELECT COUNT(*)::text AS cnt FROM fl_runs WHERE org_id=$1 AND status='timed_out'", [orgE]);
+      assert.equal(Number(timedOutE.rows[0]?.cnt), 2);
+
+      // Post-start DB persistence failure after confirmed workflow start MUST NOT refund quota or delete replay guard
+      let failRunUpdateOnce = true;
+      const interceptPool = {
+        query: (...args: Parameters<Pool['query']>) => pool.query(...args),
+        async connect() {
+          const inner = await pool.connect();
+          const origQuery = inner.query.bind(inner);
+          const origRelease = inner.release.bind(inner);
+          inner.query = ((sql: unknown, params?: unknown) => {
+            if (failRunUpdateOnce && typeof sql === 'string' && sql.startsWith("UPDATE fl_runs SET run_id=$2,status=CASE WHEN status='pending'")) {
+              failRunUpdateOnce = false;
+              return Promise.reject(new Error('simulated post-start DB failure'));
+            }
+            return (origQuery as (a: unknown, b?: unknown) => unknown)(sql, params);
+          }) as typeof inner.query;
+          inner.release = ((err?: Error | boolean) => {
+            inner.query = origQuery as typeof inner.query;
+            inner.release = origRelease as typeof inner.release;
+            return origRelease(err);
+          }) as typeof inner.release;
+          return inner;
+        },
+      } as unknown as Pool;
+      const appEPersist = createApp({
+        pool: interceptPool,
+        authResolver: createStaticTokenAuthResolver({
+          adminE: { orgId: orgE, actorId: 'eve', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+        }),
+        ingressResolver: () => null,
+        webhookSecretResolver: ref => ref === 'env:p4-wh' ? webhookSecret : null,
+        internalAuthSecret: internalSecret,
+        nowSec: () => orgEClock,
+        workflowStarter: {
+          async startWorkflow(req) { return { workflowId: req.workflowId, runId: 'confirmed-temporal-run' }; },
+        },
+      });
+      assert.equal((await appE.request('/v1/quotas', { method: 'PUT', headers: auth('adminE'), body: JSON.stringify({ max_runs_per_day: 10, max_concurrent_runs: 10 }) })).status, 200);
+      const persistRaw = JSON.stringify({ n: 6 });
+      const persistSig = signWebhookBody(persistRaw, webhookSecret, orgEClock);
+      const persistFailRes = await appEPersist.request(`/v1/ingress/webhooks/${mintE.token}`, {
+        method: 'POST',
+        headers: { 'x-archway-signature': persistSig },
+        body: persistRaw,
+      });
+      assert.equal(persistFailRes.status, 503);
+      assert.equal((await persistFailRes.json() as { error: string }).error, 'run_persistence_failed');
+      // Exact same signed webhook MUST be rejected as duplicate (replay guard was sealed, NOT deleted!)
+      const replayAfterPersistFail = await appEPersist.request(`/v1/ingress/webhooks/${mintE.token}`, {
+        method: 'POST',
+        headers: { 'x-archway-signature': persistSig },
+        body: persistRaw,
+      });
+      assert.equal(replayAfterPersistFail.status, 409);
+      // Quota was NOT refunded (day 2 has run n=5 + run n=6 = 2 runs_started)
+      const usageEAfterPersist = await (await appE.request('/v1/usage?days=7', { headers: auth('adminE') })).json() as {
+        day: { runs_started: number };
+      };
+      assert.equal(usageEAfterPersist.day.runs_started, 2);
 
       // Stale pending run (>300s) is reaped and refunded when daily quota is exhausted even if concurrency slots remain
       const orgD = `p4d_${suffix}`;

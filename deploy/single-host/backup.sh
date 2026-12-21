@@ -109,18 +109,24 @@ cleanup() {
 trap cleanup EXIT
 
 if [ -n "$AGE_RECIPIENT" ]; then
+  PG_OUT="$STAGE_DIR/postgres-$STAMP.dump.age"
   PG_RC_FILE="$STAGE_DIR/.pg_dump.rc"
+  age_rc=0
   (
-    pg_dump --format=custom "$PG_DSN"
-    printf '%s' "$?" > "$PG_RC_FILE"
-  ) | age -r "$AGE_RECIPIENT" -o "$STAGE_DIR/postgres-$STAMP.dump.age"
+    pg_rc=0
+    pg_dump --format=custom "$PG_DSN" || pg_rc=$?
+    printf '%s' "$pg_rc" > "$PG_RC_FILE"
+  ) | age -r "$AGE_RECIPIENT" -o "$PG_OUT" || age_rc=$?
   pg_rc="$(cat "$PG_RC_FILE" 2>/dev/null || echo 1)"
   rm -f "$PG_RC_FILE"
-  if [ "$pg_rc" -ne 0 ]; then
+  if [ "$pg_rc" != "0" ]; then
     echo "backup: pg_dump failed with exit status $pg_rc" >&2
     exit 1
   fi
-  test -s "$STAGE_DIR/postgres-$STAMP.dump.age"
+  if [ "$age_rc" -ne 0 ] || [ ! -s "$PG_OUT" ]; then
+    echo "backup: age encryption of postgres dump failed (exit $age_rc)" >&2
+    exit 1
+  fi
 else
   DUMP_RAW="$STAGE_DIR/postgres-$STAMP.dump"
   pg_dump --format=custom --file="$DUMP_RAW" "$PG_DSN"
@@ -129,37 +135,51 @@ fi
 
 if [ -n "$BLOB_DIR" ]; then
   archive_blobs() {
+    attempt="$1"
     if [ -n "$AGE_RECIPIENT" ]; then
+      BLOB_OUT="$STAGE_DIR/blobs-$STAMP.tar.gz.age"
       TAR_RC_FILE="$STAGE_DIR/.tar.rc"
+      age_rc=0
       (
-        tar -czf - -C "$BLOB_DIR" .
-        printf '%s' "$?" > "$TAR_RC_FILE"
-      ) | age -r "$AGE_RECIPIENT" -o "$STAGE_DIR/blobs-$STAMP.tar.gz.age"
+        tar_rc=0
+        tar -czf - -C "$BLOB_DIR" . || tar_rc=$?
+        printf '%s' "$tar_rc" > "$TAR_RC_FILE"
+      ) | age -r "$AGE_RECIPIENT" -o "$BLOB_OUT" || age_rc=$?
       tar_rc="$(cat "$TAR_RC_FILE" 2>/dev/null || echo 2)"
       rm -f "$TAR_RC_FILE"
-      return "$tar_rc"
+      if [ "$age_rc" -ne 0 ] || [ ! -s "$BLOB_OUT" ]; then
+        echo "backup: age encryption of blob archive failed (exit $age_rc)" >&2
+        return 2
+      fi
+      case "$tar_rc" in
+        0|1) return "$tar_rc" ;;
+        *) return 2 ;;
+      esac
     else
-      set +e
-      tar -czf "$STAGE_DIR/blobs-$STAMP.tar.gz" -C "$BLOB_DIR" .
-      tar_rc=$?
-      set -e
-      if [ "$tar_rc" -eq 0 ] || [ "$tar_rc" -eq 1 ]; then
-        tar -tzf "$STAGE_DIR/blobs-$STAMP.tar.gz" >/dev/null
+      BLOB_OUT="$STAGE_DIR/blobs-$STAMP.tar.gz"
+      tar_rc=0
+      tar -czf "$BLOB_OUT" -C "$BLOB_DIR" . || tar_rc=$?
+      case "$tar_rc" in
+        0|1) ;;
+        *) return 2 ;;
+      esac
+      if [ ! -s "$BLOB_OUT" ] || ! tar -tzf "$BLOB_OUT" >/dev/null 2>&1; then
+        if [ "$attempt" -eq 1 ] && [ "$tar_rc" -eq 1 ]; then
+          return 1
+        fi
+        echo "backup: blob archive integrity check failed" >&2
+        return 2
       fi
       return "$tar_rc"
     fi
   }
-  set +e
-  archive_blobs
-  blob_rc=$?
-  set -e
+  blob_rc=0
+  archive_blobs 1 || blob_rc=$?
   if [ "$blob_rc" -eq 1 ]; then
     echo "backup: live blob directory changed during first tar pass; retrying once" >&2
     rm -f "$STAGE_DIR/blobs-$STAMP.tar.gz" "$STAGE_DIR/blobs-$STAMP.tar.gz.age"
-    set +e
-    archive_blobs
-    blob_rc=$?
-    set -e
+    blob_rc=0
+    archive_blobs 2 || blob_rc=$?
   fi
   # GNU tar exits 1 when files change concurrently while reading; exit >= 2 is a fatal archive error.
   if [ "$blob_rc" -gt 1 ]; then

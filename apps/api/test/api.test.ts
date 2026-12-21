@@ -5,7 +5,7 @@ import { createHmac, randomUUID } from 'node:crypto';
 import { createPool, withOrgTx, applyControlPlaneSchema } from '@archwayai/flows-db';
 import { buildFlowsConfigEnvelope } from '@archwayai/flows-config';
 import { BUILTIN_ESTATE_MANIFESTS } from '@archwayai/flows-extensions';
-import { createApp, createStaticTokenAuthResolver, signWebhookBody, verifyWebhookSignature, signInternalRequest, verifyInternalSignature } from '../dist/index.js';
+import { createApp, createStaticTokenAuthResolver, signWebhookBody, verifyWebhookSignature, signInternalRequest, verifyInternalSignature, WorkflowBridgeError } from '../dist/index.js';
 import type { StartWorkflowRequest } from '../dist/index.js';
 import type { Pool } from 'pg';
 
@@ -165,7 +165,7 @@ test('Postgres control plane and webhook integration', async (t) => {
     assert.equal(calls.length, 1);
 
     const failingEvent = { event_id: 'fail-event-001', event_name: 'order_created', properties: { total_cents: 60000, risk_level: 'high' } };
-    starterHook = async () => { throw new Error('temporal unavailable'); };
+    starterHook = async () => { throw new WorkflowBridgeError('temporal unavailable', 503, true); };
     const failedIngress = await ingress(failingEvent, signWebhookBody(JSON.stringify(failingEvent), secret, now));
     starterHook = null;
     assert.equal(failedIngress.status, 503);
@@ -706,7 +706,7 @@ test('sync webhook 204 strips body, step callback clears start_failed finished_a
     workflowStarter: {
       async startWorkflow() { throw new Error('unused'); },
       async startSyncWebhook() {
-        if (failSyncOnce) { failSyncOnce = false; throw new Error('transient'); }
+        if (failSyncOnce) { failSyncOnce = false; throw new WorkflowBridgeError('transient', 503, true); }
         return { status: 204, headers: { 'content-type': 'application/json' }, body: { ignored: true }, runId: 'run-204', runStatus: 'succeeded' };
       },
     },

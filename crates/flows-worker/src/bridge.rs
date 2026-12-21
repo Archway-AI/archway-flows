@@ -298,13 +298,7 @@ async fn start_workflow(
     {
         Ok(handle) => (handle.run_id().map(str::to_owned), false),
         Err(WorkflowStartError::AlreadyStarted { run_id, .. }) => (run_id, true),
-        Err(_) => {
-            return Err(status_err_with_header(
-                StatusCode::BAD_GATEWAY,
-                "x-archway-workflow-not-started",
-                "1",
-            ));
-        }
+        Err(_) => return Err(status_err(StatusCode::BAD_GATEWAY)),
     };
     let started_err =
         |status: StatusCode| status_err_with_header(status, "x-archway-workflow-started", "1");
@@ -911,6 +905,89 @@ mod tests {
                 assert_eq!(response.status(), expected, "{method} {path}");
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ambiguous_grpc_start_failure_omits_not_started_header() -> Result<(), Error> {
+        crate::init_crypto_provider();
+        let options = ConnectionOptions::new(Url::parse("http://localhost:7233")?)
+            .dns_load_balancing(None)
+            .service_override(CallbackBasedGrpcService {
+                callback: Arc::new(|request| {
+                    Box::pin(async move {
+                        if request.rpc == "GetSystemInfo" {
+                            return Ok(GrpcSuccessResponse {
+                                headers: HeaderMap::new(),
+                                proto: Vec::new(),
+                            });
+                        }
+                        Err(temporalio_client::tonic::Status::deadline_exceeded(
+                            "ambiguous timeout",
+                        ))
+                    })
+                }),
+            })
+            .build();
+        let bridge = Bridge {
+            agent_task_queue: None,
+            org_runner_queues: BTreeMap::new(),
+            client: Client::connect(options, ClientOptions::new("default").build()).await?,
+            task_queue: "test".into(),
+            secret: "test".into(),
+            poll_interval_sec: None,
+            activity_timeout_sec: None,
+        };
+        let app = router(bridge.clone());
+        let ok_body = serde_json::to_vec(&json!({
+            "workflowId":"wf-ambiguous", "orgId":"shop", "flowSlug":"daily",
+            "flowVersionId":"v1", "runRecordId":"record", "definition":{}, "event":{}
+        }))?;
+        let sig = crate::control_plane::sign_internal_request(
+            &bridge.secret,
+            "POST",
+            "/workflows/start",
+            &ok_body,
+            unix_secs_now(),
+        );
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/workflows/start")
+                    .header("x-archway-internal-signature", sig)
+                    .body(Body::from(ok_body))?,
+            )
+            .await?;
+        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+        assert!(res.headers().get("x-archway-workflow-not-started").is_none());
+
+        let secret_body = serde_json::to_vec(&json!({
+            "workflowId":"wf-secret", "orgId":"shop", "flowSlug":"daily",
+            "flowVersionId":"v1", "runRecordId":"record", "definition":{},
+            "event":{"token":"ghp_123456789012345678901234567890123456"}
+        }))?;
+        let secret_sig = crate::control_plane::sign_internal_request(
+            &bridge.secret,
+            "POST",
+            "/workflows/start",
+            &secret_body,
+            unix_secs_now(),
+        );
+        let secret_res = app
+            .oneshot(
+                Request::post("/workflows/start")
+                    .header("x-archway-internal-signature", secret_sig)
+                    .body(Body::from(secret_body))?,
+            )
+            .await?;
+        assert_eq!(secret_res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            secret_res
+                .headers()
+                .get("x-archway-workflow-not-started")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
         Ok(())
     }
 }

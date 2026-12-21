@@ -40,10 +40,8 @@ export class HttpWorkflowStarter implements WorkflowStarter {
         confirmedNotStarted = false;
       } else if (notStartedHeader === '1') {
         confirmedNotStarted = true;
-      } else if (path === '/workflows/start-sync') {
-        confirmedNotStarted = response.status === 400 || response.status === 401 || response.status === 403 || response.status === 413;
       } else {
-        confirmedNotStarted = response.status !== 504;
+        confirmedNotStarted = response.status === 400 || response.status === 401 || response.status === 403 || response.status === 413;
       }
       throw new WorkflowBridgeError(`Workflow bridge returned HTTP ${response.status}`, response.status, confirmedNotStarted);
     }

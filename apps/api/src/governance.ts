@@ -218,21 +218,25 @@ export async function consumeRunQuota(
     if (reapedAlready) return false;
     reapedAlready = true;
     const staleSec = options?.stalePendingSec ?? 300;
-    const reaped = await client.query<{ started_sec: number | string | null }>(
+    const reaped = await client.query<{ started_sec: number | string | null; should_refund?: boolean }>(
       `UPDATE fl_runs
-       SET status = 'start_failed', finished_at = now(), error_summary = 'Reaped stale pending run'
+       SET status = CASE WHEN error_summary = 'uncertain_start' THEN 'timed_out' ELSE 'start_failed' END,
+           finished_at = now(),
+           error_summary = COALESCE(error_summary, 'Reaped stale pending run')
        WHERE id IN (
          SELECT id FROM fl_runs
          WHERE status = 'pending'
+           AND run_id LIKE 'pending:%'
            AND started_at <= to_timestamp($1::double precision - $2::double precision)
            AND ($3::text IS NULL OR id <> $3)
          FOR UPDATE SKIP LOCKED
        )
-       RETURNING FLOOR(EXTRACT(EPOCH FROM started_at))::bigint AS started_sec`,
+       RETURNING FLOOR(EXTRACT(EPOCH FROM started_at))::bigint AS started_sec,
+                 (status = 'start_failed') AS should_refund`,
       [nowSec, staleSec, options?.excludeRunId ?? null],
     );
     for (const row of reaped.rows) {
-      if (row.started_sec !== null && row.started_sec !== undefined) {
+      if (row.should_refund !== false && row.started_sec !== null && row.started_sec !== undefined) {
         await decrementRunMetersLocked(client, toSafeNumber(row.started_sec, nowSec));
       }
     }
