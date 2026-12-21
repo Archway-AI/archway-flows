@@ -810,7 +810,11 @@ impl FlowActivities {
             .workflow_id
             .as_deref()
             .filter(|id| !id.trim().is_empty())
-            .or_else(|| info.workflow_id.as_deref().filter(|id| !id.trim().is_empty()))
+            .or_else(|| {
+                info.workflow_id
+                    .as_deref()
+                    .filter(|id| !id.trim().is_empty())
+            })
             .ok_or_else(|| failure("INVALID_ARGS", true))?;
         let run_id = input
             .run_id
