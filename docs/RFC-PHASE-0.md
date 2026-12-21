@@ -115,7 +115,7 @@ archway-flows/
 
 ### 3.1 Config-as-Code Standard (`archway.flows.config.v1`)
 
-Follows the exact **Archway Estate Config-as-Code & Agent Pack Standard** verified in [config-as-code.ts](file:///Users/archwayai/Projects/archwayai/mcp-server/lib/connect/config-as-code.ts) and [archway-connections/packages/sdk/src/config-as-code.ts](file:///Users/archwayai/Projects/archwayai/archway-connections/packages/sdk/src/config-as-code.ts):
+Follows the exact **Archway Estate Config-as-Code & Agent Pack Standard** (matching `Archway-AI/mcp-server` and `Archway-AI/archway-connections`):
 
 - **Top-level pack envelope:** `{ schema: "archway.flows.config.v1", schema_version: "1", resources: { flows, schedules, extensions }, content_sha256 }`
 - **Portable slug addressing:** Zero DB UUIDs, zero raw secrets (`{ "$secretRef": "connect:<profile>/<binding>" }` only; raw-secret regex scanner fails closed).
@@ -233,7 +233,7 @@ Every flow version must pass all 11 static invariants in `flows-kernel` before `
 1. Unique node/trigger IDs; all edge endpoints and port names exist on their source node type.
 2. Acyclic DAG (loops only via explicit `for_each` subgraphs); every node reachable from a trigger.
 3. Every `{"$expr": "..."}` parses cleanly and references only upstream node IDs, `trigger`, `vars`, or enclosing `loop.item`.
-4. Filter AST adheres to bounded depth (`<= 10`), bounded node count (`<= 64`), blocked prototype keys, and zero regex/eval (extending [filter.ts](file:///Users/archwayai/Projects/archwayai/archway-connections/packages/sdk/src/filter.ts) with `any` / `all` / `none`).
+4. Filter AST adheres to bounded depth (`<= 10`), bounded node count (`<= 64`), blocked prototype keys, and zero regex/eval (extending `archway-connections`'s Filter AST with `any` / `all` / `none`).
 5. Every `non_idempotent` node declares an `idempotencyKey` expression.
 6. Every `connect_tool` pins `schemaHash` (`connect-tool-digest/v1`) and validates static argument structure against Connect's `inputSchema`.
 7. Every `parallel` fork has a valid `merge` (explicit `wait_all_reachable | first_completed | n_of | join_by_key`).

@@ -1,7 +1,7 @@
 # Phase 2 Verification Evidence & Cross-Family Review Log
 
 **Status:** COMPLETE — ALL WAVES (2.1, 2.2, 2.3, 2.4) CROSS-FAMILY REVIEWED, REMEDIATED, MERGED & VERIFIED ON `main`  
-**Verified `main` SHA:** `d290f7c` (synced across MacBook Air & Mac Studio `studio-tailscale`)  
+**Verified `main` SHA:** `d290f7c`  
 **Verification Script:** `bash scripts/verify-phase2.sh` (exit code `0`, duration `3m33s`)  
 **Date:** 2026-12-20
 
@@ -27,7 +27,7 @@ Unified lock & verification commits on `main`:
 
 ## 2. Post-Merge `main` Verification Results (`d290f7c`)
 
-Executed `bash scripts/verify-phase2.sh` on `studio-tailscale` (`rustc 1.95.0`, `temporal 1.10.1` / Server `1.32.2`, `postgres:18-alpine`, `node 26.8.2`, `pnpm 11.6.0`):
+Executed `bash scripts/verify-phase2.sh` on macOS arm64 (`rustc 1.95.0`, `temporal 1.10.1` / Server `1.32.2`, `postgres:18-alpine`, `node 26.8.2`, `pnpm 11.6.0`):
 
 | Gate | Command / Suite | Result | Counts / Key Proofs |
 |---|---|---|---|

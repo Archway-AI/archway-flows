@@ -1,7 +1,7 @@
 # Phase 1 Verification Evidence & Cross-Family Review Log
 
 **Status:** COMPLETE — ALL WAVES (1.1, 1.2, 1.3, 1.4) CROSS-FAMILY REVIEWED, REMEDIATED, MERGED & VERIFIED ON `main`  
-**Verified `main` SHA:** `ccd52d3` (synced across MacBook Air & Mac Studio `studio-tailscale`)  
+**Verified `main` SHA:** `ccd52d3`  
 **Verification Script:** `bash scripts/verify-phase1.sh` (exit code `0`, duration `1m28s`)  
 **Date:** 2026-12-20
 
@@ -28,7 +28,7 @@ Post-merge hardening on `main`:
 
 ## 2. Post-Merge `main` Verification Results (`ccd52d3`)
 
-Executed `bash scripts/verify-phase1.sh` on `studio-tailscale` (`rustc 1.95.0`, `temporal 1.10.1` / Server `1.32.2`, `postgres:18-alpine`, `node 26.8.2`, `pnpm 11.6.0`):
+Executed `bash scripts/verify-phase1.sh` on macOS arm64 (`rustc 1.95.0`, `temporal 1.10.1` / Server `1.32.2`, `postgres:18-alpine`, `node 26.8.2`, `pnpm 11.6.0`):
 
 | Gate | Command / Suite | Result | Counts / Key Proofs |
 |---|---|---|---|
