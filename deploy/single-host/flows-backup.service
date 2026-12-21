@@ -5,9 +5,9 @@ Description=Archway Flows Nightly Backup (Postgres dump and payload blobs)
 Type=oneshot
 User=flows-backup
 Group=flows-backup
-# Group membership in flows-worker grants read-only access to 0750 /var/lib/archway-flows/blobs
+# Dedicated flows-blobs group grants read-only access to 2750 /var/lib/archway-flows/blobs
 # without granting access to api.env (0640 root:flows-api) or worker.env (0640 root:flows-worker).
-SupplementaryGroups=flows-worker
+SupplementaryGroups=flows-blobs
 EnvironmentFile=/etc/archway-flows/backup.env
 ExecStart=/opt/archway-flows/deploy/single-host/backup.sh
 NoNewPrivileges=true

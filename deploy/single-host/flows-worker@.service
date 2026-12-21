@@ -7,6 +7,7 @@ Wants=network-online.target
 Type=simple
 User=flows-worker
 Group=flows-worker
+SupplementaryGroups=flows-blobs
 WorkingDirectory=/opt/archway-flows
 EnvironmentFile=/etc/archway-flows/worker.env
 # Instance 1 binds 127.0.0.1:7234, instance 2 binds 127.0.0.1:7235, etc. (1..=64)

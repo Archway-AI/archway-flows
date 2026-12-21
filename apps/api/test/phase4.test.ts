@@ -11,6 +11,7 @@ import {
   signInternalRequest,
   signWebhookBody,
   DEFAULT_ORG_QUOTA,
+  WorkflowBridgeError,
 } from '../dist/index.js';
 
 const url = process.env.FLOWS_TEST_DATABASE_URL ?? process.env.DATABASE_URL ?? 'postgres://flows_admin:flows_dev_password@127.0.0.1:15439/archway_flows_dev';
@@ -65,9 +66,27 @@ test('fine-grained RBAC distinguishes owner/admin, editor, and viewer roles and 
   assert.equal(raiseBlocked.status, 403);
   assert.equal((await raiseBlocked.json() as { error: string }).error, 'quota_ceiling_exceeded');
 
-  // Strict RFC 3339 validation on audit export rejects partial dates
+  // Strict RFC 3339 validation on audit export rejects partial and impossible calendar dates
   assert.equal((await app.request('/v1/audit/export?since=2026', { headers: auth('admin') })).status, 400);
+  assert.equal((await app.request('/v1/audit/export?since=2026-02-30T00:00:00Z', { headers: auth('admin') })).status, 400);
   assert.equal((await app.request('/v1/audit/export?cursor=not-valid', { headers: auth('admin') })).status, 400);
+
+  // Below-default operator ceilings apply to fresh tenants on both GET and PUT
+  const tightApp = createApp({
+    pool: { connect: async () => client } as unknown as Pool,
+    authResolver: createStaticTokenAuthResolver({
+      admin: { orgId: 'org', actorId: 'adm', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+    }),
+    ingressResolver: () => null,
+    internalAuthSecret: 'secret',
+    quotaCeiling: { max_runs_per_day: 100 },
+    nowSec: () => fixedNow,
+    workflowStarter: { async startWorkflow() { throw new Error('unused'); } },
+  });
+  const tightGet = await (await tightApp.request('/v1/quotas', { headers: auth('admin') })).json() as { max_runs_per_day: number; is_default: boolean };
+  assert.equal(tightGet.max_runs_per_day, 100);
+  assert.equal(tightGet.is_default, true);
+  assert.equal((await tightApp.request('/v1/quotas', { method: 'PUT', headers: auth('admin'), body: JSON.stringify({ max_runs_per_day: 500 }) })).status, 403);
 
   const adminAudit = await app.request('/v1/audit/export?format=json', { headers: auth('admin') });
   assert.equal(adminAudit.status, 200);
@@ -101,7 +120,8 @@ test('Phase 4 quotas, operator ceilings, start_failed refunds, step dedup, sched
       const internalSecret = 'phase4-internal-secret';
       const webhookSecret = 'phase4-webhook-secret';
       const starts: Array<{ orgId: string; workflowId: string; runRecordId?: string }> = [];
-      let failNextStart = false;
+      let nowClock = fixedNow;
+      let nextStartMode: 'ok' | 'fail' | 'timeout504' = 'ok';
       const app = createApp({
         pool,
         authResolver: createStaticTokenAuthResolver({
@@ -112,15 +132,22 @@ test('Phase 4 quotas, operator ceilings, start_failed refunds, step dedup, sched
         ingressResolver: slug => slug === orgA ? { orgId: orgA, webhookSecret } : slug === orgB ? { orgId: orgB, webhookSecret } : null,
         webhookSecretResolver: ref => ref === 'env:p4-wh' ? webhookSecret : null,
         internalAuthSecret: internalSecret,
-        nowSec: () => fixedNow,
+        nowSec: () => nowClock,
         workflowStarter: {
           async startWorkflow(req) {
-            if (failNextStart) {
-              failNextStart = false;
-              throw new Error('temporal unavailable');
-            }
+            const mode = nextStartMode;
+            nextStartMode = 'ok';
+            if (mode === 'fail') throw new Error('temporal unavailable');
+            if (mode === 'timeout504') throw new WorkflowBridgeError('Workflow bridge returned HTTP 504', 504, false);
             starts.push({ orgId: req.orgId, workflowId: req.workflowId, runRecordId: req.runRecordId });
             return { workflowId: req.workflowId, runId: `temporal-${starts.length}` };
+          },
+          async startSyncWebhook(req) {
+            const mode = nextStartMode;
+            nextStartMode = 'ok';
+            if (mode === 'timeout504') throw new WorkflowBridgeError('Workflow bridge returned HTTP 504', 504, false);
+            starts.push({ orgId: req.orgId, workflowId: req.workflowId, runRecordId: req.runRecordId });
+            return { status: 200, headers: {}, body: { ok: true }, workflowId: req.workflowId, runId: `temporal-sync-${starts.length}`, runStatus: 'succeeded' };
           },
         },
       });
@@ -178,7 +205,7 @@ test('Phase 4 quotas, operator ceilings, start_failed refunds, step dedup, sched
       };
 
       // Failed workflow start transitions to start_failed and refunds quota immediately
-      failNextStart = true;
+      nextStartMode = 'fail';
       const failedStart = await postSigned(mintA.token, { seq: 0 });
       assert.equal(failedStart.status, 503);
       const usageAfterFail = await (await app.request('/v1/usage?days=7', { headers: auth('adminA') })).json() as {
@@ -187,6 +214,86 @@ test('Phase 4 quotas, operator ceilings, start_failed refunds, step dedup, sched
       };
       assert.equal(usageAfterFail.active_runs, 0);
       assert.equal(usageAfterFail.day.runs_started, 0);
+
+      // Ambiguous 504 timeout MUST NOT refund quota (keeps run charged and active as running)
+      const orgC = `p4c_${suffix}`;
+      const appC = createApp({
+        pool,
+        authResolver: createStaticTokenAuthResolver({
+          adminC: { orgId: orgC, actorId: 'carol', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+        }),
+        ingressResolver: () => null,
+        webhookSecretResolver: ref => ref === 'env:p4-wh' ? webhookSecret : null,
+        internalAuthSecret: internalSecret,
+        nowSec: () => nowClock,
+        workflowStarter: {
+          async startWorkflow() { throw new Error('unused'); },
+          async startSyncWebhook() { throw new WorkflowBridgeError('Workflow bridge returned HTTP 504', 504, false); },
+        },
+      });
+      const syncFlow = {
+        schema: 'archway.flows.definition.v1',
+        slug: 'sync-timeout-hook',
+        title: 'Sync Timeout Hook',
+        tenant: { connectProfileSlug: 'store-primary' },
+        trigger: { id: 'start', type: 'webhook' },
+        nodes: [{ id: 'reply', type: 'respond_to_webhook', status: 200, body: { ok: true } }],
+        edges: [{ from: 'start', port: 'out', to: 'reply' }],
+      };
+      const packC = buildFlowsConfigEnvelope({ flows: [syncFlow] });
+      const planC = await (await appC.request('/v1/config/plan', { method: 'POST', headers: auth('adminC'), body: JSON.stringify({ config: packC }) })).json() as { before_revision: string; plan_hash: string };
+      assert.equal((await appC.request('/v1/config/apply', { method: 'POST', headers: auth('adminC'), body: JSON.stringify({ config: packC, dry_run: false, expected_revision: planC.before_revision, plan_hash: planC.plan_hash }) })).status, 200);
+      const mintC = await (await appC.request(`/v1/flows/${syncFlow.slug}/webhook-token`, { method: 'POST', headers: auth('adminC'), body: JSON.stringify({ webhook_secret_ref: 'env:p4-wh' }) })).json() as { token: string };
+      const rawTimeout = JSON.stringify({ slow: true });
+      const timeoutRes = await appC.request(`/v1/ingress/webhooks/${mintC.token}`, {
+        method: 'POST',
+        headers: { 'x-archway-signature': signWebhookBody(rawTimeout, webhookSecret, nowClock) },
+        body: rawTimeout,
+      });
+      assert.equal(timeoutRes.status, 504);
+      const usageC = await (await appC.request('/v1/usage?days=7', { headers: auth('adminC') })).json() as {
+        active_runs: number;
+        day: { runs_started: number };
+      };
+      assert.equal(usageC.active_runs, 1);
+      assert.equal(usageC.day.runs_started, 1);
+
+      // Stale pending run (>300s) is reaped and refunded when daily quota is exhausted even if concurrency slots remain
+      const orgD = `p4d_${suffix}`;
+      const appD = createApp({
+        pool,
+        authResolver: createStaticTokenAuthResolver({
+          adminD: { orgId: orgD, actorId: 'dave', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+        }),
+        ingressResolver: () => null,
+        webhookSecretResolver: ref => ref === 'env:p4-wh' ? webhookSecret : null,
+        internalAuthSecret: internalSecret,
+        nowSec: () => nowClock,
+        workflowStarter: {
+          async startWorkflow(req) { return { workflowId: req.workflowId, runId: 'run-d-ok' }; },
+        },
+      });
+      const packD = buildFlowsConfigEnvelope({ flows: [hookFlow] });
+      const planD = await (await appD.request('/v1/config/plan', { method: 'POST', headers: auth('adminD'), body: JSON.stringify({ config: packD }) })).json() as { before_revision: string; plan_hash: string };
+      assert.equal((await appD.request('/v1/config/apply', { method: 'POST', headers: auth('adminD'), body: JSON.stringify({ config: packD, dry_run: false, expected_revision: planD.before_revision, plan_hash: planD.plan_hash }) })).status, 200);
+      assert.equal((await appD.request('/v1/quotas', { method: 'PUT', headers: auth('adminD'), body: JSON.stringify({ max_runs_per_day: 1, max_concurrent_runs: 2 }) })).status, 200);
+      const mintD = await (await appD.request(`/v1/flows/${hookFlow.slug}/webhook-token`, { method: 'POST', headers: auth('adminD'), body: JSON.stringify({ webhook_secret_ref: 'env:p4-wh' }) })).json() as { token: string };
+      // Seed an abandoned pending row 400s in the past + 1 consumed daily meter
+      const flowDRow = await admin.query<{ id: string; active_version_id: string }>('SELECT id,active_version_id FROM fl_flows WHERE org_id=$1 AND slug=$2', [orgD, hookFlow.slug]);
+      await admin.query(
+        "INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,started_at) VALUES ($1,$2,$3,$4,$5,$6,'pending',to_timestamp($7::double precision - 400))",
+        [`stale_${suffix}`, orgD, flowDRow.rows[0]!.id, flowDRow.rows[0]!.active_version_id, `${orgD}:stale`, 'pending:stale', nowClock],
+      );
+      const dayKey = new Date(nowClock * 1000).toISOString().slice(0, 10);
+      const monthKey = dayKey.slice(0, 7);
+      await admin.query("INSERT INTO fl_usage_meters (org_id,period_kind,period_key,runs_started,steps_recorded) VALUES ($1,'day',$2,1,0),($1,'month',$3,1,0)", [orgD, dayKey, monthKey]);
+      const rawFreshD = JSON.stringify({ seq: 99 });
+      const freshDRes = await appD.request(`/v1/ingress/webhooks/${mintD.token}`, {
+        method: 'POST',
+        headers: { 'x-archway-signature': signWebhookBody(rawFreshD, webhookSecret, nowClock) },
+        body: rawFreshD,
+      });
+      assert.equal(freshDRes.status, 202);
 
       // Simultaneous requests under max_concurrent_runs=1: exactly 1 succeeds (202), 1 gets 429 with redacted body
       const [conc1, conc2] = await Promise.all([
@@ -304,30 +411,36 @@ test('Phase 4 quotas, operator ceilings, start_failed refunds, step dedup, sched
       assert.equal(ndjsonRes.headers.get('x-has-more'), 'true');
       assert.ok(ndjsonRes.headers.get('x-next-cursor'));
 
-      // Verify dedicated read-only flows_backup role (sql/setup-backup-role.sql) reads both orgs across FORCE RLS and rejects writes
-      const backupSql = await readFile(new URL('../../../sql/setup-backup-role.sql', import.meta.url), 'utf8');
-      const setupClient = await admin.connect();
-      try {
-        await setupClient.query('BEGIN');
-        await setupClient.query("SELECT set_config('flows.backup_role','flows_backup',true), set_config('flows.backup_password',$1,true)", [backupPassword]);
-        await setupClient.query(backupSql);
-        await setupClient.query('COMMIT');
-      } finally {
-        setupClient.release();
-      }
-      const backupUrl = new URL(url);
-      backupUrl.username = 'flows_backup';
-      backupUrl.password = backupPassword;
-      const backupPool = createPool(backupUrl.toString(), { connectionTimeoutMillis: 2000 });
-      try {
-        const orgCounts = await backupPool.query<{ cnt: string }>('SELECT COUNT(DISTINCT org_id)::text AS cnt FROM fl_flows WHERE org_id = ANY($1::text[])', [[orgA, orgB]]);
-        assert.equal(Number(orgCounts.rows[0]?.cnt), 2);
-        await assert.rejects(
-          backupPool.query("INSERT INTO fl_flows (id,org_id,slug,title) VALUES ('ro_fail',$1,'ro-fail','ReadOnly')", [orgA]),
-          /read-only transaction|permission denied/,
-        );
-      } finally {
-        await backupPool.end();
+      // Only provision a disposable test backup role on explicitly isolated bootstrap clusters
+      if (process.env.FLOWS_TEST_BOOTSTRAP === '1') {
+        const testBackupRole = `flows_backup_t_${suffix}`;
+        const backupSql = await readFile(new URL('../../../sql/setup-backup-role.sql', import.meta.url), 'utf8');
+        const setupClient = await admin.connect();
+        try {
+          await setupClient.query('BEGIN');
+          await setupClient.query("SELECT set_config('flows.backup_role',$1,true), set_config('flows.backup_password',$2,true)", [testBackupRole, backupPassword]);
+          await setupClient.query(backupSql);
+          await setupClient.query('COMMIT');
+        } finally {
+          setupClient.release();
+        }
+        const backupUrl = new URL(url);
+        backupUrl.username = testBackupRole;
+        backupUrl.password = backupPassword;
+        const backupPool = createPool(backupUrl.toString(), { connectionTimeoutMillis: 2000 });
+        try {
+          const orgCounts = await backupPool.query<{ cnt: string }>('SELECT COUNT(DISTINCT org_id)::text AS cnt FROM fl_flows WHERE org_id = ANY($1::text[])', [[orgA, orgB]]);
+          assert.equal(Number(orgCounts.rows[0]?.cnt), 2);
+          await assert.rejects(
+            backupPool.query("INSERT INTO fl_flows (id,org_id,slug,title) VALUES ('ro_fail',$1,'ro-fail','ReadOnly')", [orgA]),
+            /read-only transaction|permission denied/,
+          );
+        } finally {
+          await backupPool.end();
+          await admin.query(`REVOKE pg_read_all_data FROM "${testBackupRole}"`).catch(() => {});
+          await admin.query(`REVOKE ALL ON DATABASE "${backupUrl.pathname.slice(1)}" FROM "${testBackupRole}"`).catch(() => {});
+          await admin.query(`DROP ROLE IF EXISTS "${testBackupRole}"`).catch(() => {});
+        }
       }
     } finally {
       await pool.end();

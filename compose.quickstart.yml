@@ -59,8 +59,23 @@ services:
         COMMIT;
         SQL
 
+  temporal-init:
+    image: postgres:18-alpine
+    restart: "no"
+    user: "0:0"
+    volumes:
+      - quickstart-temporal-data:/data
+    entrypoint:
+      - /bin/sh
+      - -eu
+      - -c
+      - "mkdir -p /data && chown 1000:1000 /data && chmod 0755 /data"
+
   temporal:
     image: temporalio/temporal:latest
+    depends_on:
+      temporal-init:
+        condition: service_completed_successfully
     command: ["server", "start-dev", "--ip", "0.0.0.0", "--port", "7233", "--ui-port", "8233", "--db-filename", "/data/temporal.db"]
     ports:
       - "127.0.0.1:${TEMPORAL_PORT:-7233}:7233"
@@ -99,6 +114,10 @@ services:
       ARCHWAY_FLOWS_BRIDGE_SECRET: "${ARCHWAY_FLOWS_BRIDGE_SECRET:?Set ARCHWAY_FLOWS_BRIDGE_SECRET in .env}"
       ARCHWAY_FLOWS_RATE_LIMIT_CAPACITY: "${ARCHWAY_FLOWS_RATE_LIMIT_CAPACITY:-120}"
       ARCHWAY_FLOWS_RATE_LIMIT_REFILL_PER_SEC: "${ARCHWAY_FLOWS_RATE_LIMIT_REFILL_PER_SEC:-20}"
+      ARCHWAY_FLOWS_CEILING_MAX_RUNS_PER_DAY: "${ARCHWAY_FLOWS_CEILING_MAX_RUNS_PER_DAY:-}"
+      ARCHWAY_FLOWS_CEILING_MAX_RUNS_PER_MONTH: "${ARCHWAY_FLOWS_CEILING_MAX_RUNS_PER_MONTH:-}"
+      ARCHWAY_FLOWS_CEILING_MAX_STEPS_PER_MONTH: "${ARCHWAY_FLOWS_CEILING_MAX_STEPS_PER_MONTH:-}"
+      ARCHWAY_FLOWS_CEILING_MAX_CONCURRENT_RUNS: "${ARCHWAY_FLOWS_CEILING_MAX_CONCURRENT_RUNS:-}"
     healthcheck:
       test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:3000/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
       interval: 5s
@@ -154,6 +173,7 @@ services:
       - "127.0.0.1:${FLOWS_STUDIO_PORT:-4102}:4102"
     environment:
       ARCHWAY_FLOWS_API_URL: "http://flows-api:3000"
+      ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY: "1"
       ARCHWAY_FLOWS_TOKEN: "${ARCHWAY_FLOWS_TOKEN:?Set ARCHWAY_FLOWS_TOKEN in .env}"
       ACTION_LEDGER_PUBLIC_URL: "${ACTION_LEDGER_PUBLIC_URL:-}"
       CONNECT_CONSOLE_PUBLIC_URL: "${CONNECT_CONSOLE_PUBLIC_URL:-}"

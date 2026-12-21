@@ -91,6 +91,7 @@ export function validateQuotaUpdate(
   input: unknown,
   current: OrgQuota,
   ceiling?: OrgQuota,
+  isDefault = false,
 ): { ok: true; quota: OrgQuota } | { ok: false; status: 400 | 403; error: string } {
   if (input === null || typeof input !== 'object' || Array.isArray(input)) {
     return { ok: false, status: 400, error: 'Invalid quota payload' };
@@ -132,7 +133,7 @@ export function validateQuotaUpdate(
   };
   if (ceiling) {
     for (const metric of allowedKeys) {
-      const allowedMax = Math.max(ceiling[metric], current[metric]);
+      const allowedMax = isDefault ? ceiling[metric] : Math.max(ceiling[metric], current[metric]);
       if (next[metric] > allowedMax) {
         return { ok: false, status: 403, error: 'quota_ceiling_exceeded' };
       }
@@ -143,6 +144,7 @@ export function validateQuotaUpdate(
 
 export async function readOrgQuota(
   client: PoolClient,
+  defaultQuota: OrgQuota = DEFAULT_ORG_QUOTA,
 ): Promise<{ quota: OrgQuota; is_default: boolean; updated_by: string | null; updated_at: string | null }> {
   const res = await client.query<{
     max_runs_per_day: number;
@@ -154,14 +156,14 @@ export async function readOrgQuota(
   }>('SELECT max_runs_per_day,max_runs_per_month,max_steps_per_month,max_concurrent_runs,updated_by,updated_at FROM fl_org_quotas LIMIT 1');
   const row = res.rows[0];
   if (!row) {
-    return { quota: DEFAULT_ORG_QUOTA, is_default: true, updated_by: null, updated_at: null };
+    return { quota: defaultQuota, is_default: true, updated_by: null, updated_at: null };
   }
   return {
     quota: {
-      max_runs_per_day: toSafeNumber(row.max_runs_per_day, DEFAULT_ORG_QUOTA.max_runs_per_day),
-      max_runs_per_month: toSafeNumber(row.max_runs_per_month, DEFAULT_ORG_QUOTA.max_runs_per_month),
-      max_steps_per_month: toSafeNumber(row.max_steps_per_month, DEFAULT_ORG_QUOTA.max_steps_per_month),
-      max_concurrent_runs: toSafeNumber(row.max_concurrent_runs, DEFAULT_ORG_QUOTA.max_concurrent_runs),
+      max_runs_per_day: toSafeNumber(row.max_runs_per_day, defaultQuota.max_runs_per_day),
+      max_runs_per_month: toSafeNumber(row.max_runs_per_month, defaultQuota.max_runs_per_month),
+      max_steps_per_month: toSafeNumber(row.max_steps_per_month, defaultQuota.max_steps_per_month),
+      max_concurrent_runs: toSafeNumber(row.max_concurrent_runs, defaultQuota.max_concurrent_runs),
     },
     is_default: false,
     updated_by: row.updated_by,
@@ -195,10 +197,10 @@ export async function consumeRunQuota(
   client: PoolClient,
   orgId: string,
   nowSec: number,
-  options?: { excludeRunId?: string; stalePendingSec?: number },
+  options?: { excludeRunId?: string; stalePendingSec?: number; defaultQuota?: OrgQuota },
 ): Promise<void> {
   await acquireQuotaLock(client, orgId);
-  const { quota } = await readOrgQuota(client);
+  const { quota } = await readOrgQuota(client, options?.defaultQuota ?? DEFAULT_ORG_QUOTA);
   const { day, month } = utcPeriodKeys(nowSec);
   const countActive = async (): Promise<number> => {
     const activeRes = options?.excludeRunId
@@ -211,16 +213,22 @@ export async function consumeRunQuota(
         );
     return toSafeNumber(activeRes.rows[0]?.active, 0);
   };
-  let active = await countActive();
-  if (active >= quota.max_concurrent_runs) {
+  let reapedAlready = false;
+  const reapStalePendingOnce = async (): Promise<boolean> => {
+    if (reapedAlready) return false;
+    reapedAlready = true;
     const staleSec = options?.stalePendingSec ?? 300;
     const reaped = await client.query<{ started_sec: number | string | null }>(
       `UPDATE fl_runs
        SET status = 'start_failed', finished_at = now(), error_summary = 'Reaped stale pending run'
-       WHERE status = 'pending'
-         AND started_at <= to_timestamp($1::double precision - $2::double precision)
-         AND ($3::text IS NULL OR id <> $3)
-       RETURNING EXTRACT(EPOCH FROM started_at)::bigint AS started_sec`,
+       WHERE id IN (
+         SELECT id FROM fl_runs
+         WHERE status = 'pending'
+           AND started_at <= to_timestamp($1::double precision - $2::double precision)
+           AND ($3::text IS NULL OR id <> $3)
+         FOR UPDATE SKIP LOCKED
+       )
+       RETURNING FLOOR(EXTRACT(EPOCH FROM started_at))::bigint AS started_sec`,
       [nowSec, staleSec, options?.excludeRunId ?? null],
     );
     for (const row of reaped.rows) {
@@ -228,30 +236,40 @@ export async function consumeRunQuota(
         await decrementRunMetersLocked(client, toSafeNumber(row.started_sec, nowSec));
       }
     }
-    if (reaped.rows.length > 0) {
-      active = await countActive();
-    }
+    return reaped.rows.length > 0;
+  };
+  const readMeters = async () => {
+    const meterRes = await client.query<{ period_kind: string; runs_started: number | string; steps_recorded: number | string }>(
+      "SELECT period_kind,runs_started,steps_recorded FROM fl_usage_meters WHERE (period_kind='day' AND period_key=$1) OR (period_kind='month' AND period_key=$2) ORDER BY period_kind FOR UPDATE",
+      [day, month],
+    );
+    const dayRow = meterRes.rows.find(r => r.period_kind === 'day');
+    const monthRow = meterRes.rows.find(r => r.period_kind === 'month');
+    return {
+      dayRuns: toSafeNumber(dayRow?.runs_started, 0),
+      monthRuns: toSafeNumber(monthRow?.runs_started, 0),
+      monthSteps: toSafeNumber(monthRow?.steps_recorded, 0),
+    };
+  };
+  let active = await countActive();
+  if (active >= quota.max_concurrent_runs && (await reapStalePendingOnce())) {
+    active = await countActive();
   }
   if (active >= quota.max_concurrent_runs) {
     throw new QuotaExceededError('max_concurrent_runs', quota.max_concurrent_runs, active);
   }
-  const meterRes = await client.query<{ period_kind: string; runs_started: number | string; steps_recorded: number | string }>(
-    "SELECT period_kind,runs_started,steps_recorded FROM fl_usage_meters WHERE (period_kind='day' AND period_key=$1) OR (period_kind='month' AND period_key=$2) ORDER BY period_kind FOR UPDATE",
-    [day, month],
-  );
-  const dayRow = meterRes.rows.find(r => r.period_kind === 'day');
-  const monthRow = meterRes.rows.find(r => r.period_kind === 'month');
-  const dayRuns = toSafeNumber(dayRow?.runs_started, 0);
-  const monthRuns = toSafeNumber(monthRow?.runs_started, 0);
-  const monthSteps = toSafeNumber(monthRow?.steps_recorded, 0);
-  if (dayRuns >= quota.max_runs_per_day) {
-    throw new QuotaExceededError('max_runs_per_day', quota.max_runs_per_day, dayRuns);
+  let meters = await readMeters();
+  if ((meters.dayRuns >= quota.max_runs_per_day || meters.monthRuns >= quota.max_runs_per_month) && (await reapStalePendingOnce())) {
+    meters = await readMeters();
   }
-  if (monthRuns >= quota.max_runs_per_month) {
-    throw new QuotaExceededError('max_runs_per_month', quota.max_runs_per_month, monthRuns);
+  if (meters.dayRuns >= quota.max_runs_per_day) {
+    throw new QuotaExceededError('max_runs_per_day', quota.max_runs_per_day, meters.dayRuns);
   }
-  if (monthSteps >= quota.max_steps_per_month) {
-    throw new QuotaExceededError('max_steps_per_month', quota.max_steps_per_month, monthSteps);
+  if (meters.monthRuns >= quota.max_runs_per_month) {
+    throw new QuotaExceededError('max_runs_per_month', quota.max_runs_per_month, meters.monthRuns);
+  }
+  if (meters.monthSteps >= quota.max_steps_per_month) {
+    throw new QuotaExceededError('max_steps_per_month', quota.max_steps_per_month, meters.monthSteps);
   }
   for (const [kind, key] of [['day', day], ['month', month]] as const) {
     await client.query(
@@ -284,8 +302,13 @@ export async function recordStepUsage(
   }
 }
 
-export async function readUsageSummary(client: PoolClient, nowSec: number, days: number) {
-  const { quota, is_default } = await readOrgQuota(client);
+export async function readUsageSummary(
+  client: PoolClient,
+  nowSec: number,
+  days: number,
+  defaultQuota: OrgQuota = DEFAULT_ORG_QUOTA,
+) {
+  const { quota, is_default } = await readOrgQuota(client, defaultQuota);
   const { day, month } = utcPeriodKeys(nowSec);
   const minDay = utcPeriodKeys(nowSec - (days - 1) * 86_400).day;
   const activeRes = await client.query<{ active: number | string }>(
@@ -357,10 +380,33 @@ export async function recordAuditEvent(client: PoolClient, event: AuditEventInpu
   );
 }
 
-const RFC3339_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
+const RFC3339_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,6})?(?:Z|[+-](\d{2}):(\d{2}))$/;
 
 export function isValidRfc3339(value: string): boolean {
-  return RFC3339_RE.test(value) && Number.isFinite(Date.parse(value));
+  const m = RFC3339_RE.exec(value);
+  if (!m) return false;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) return false;
+  if (m[7] !== undefined && m[8] !== undefined) {
+    const offH = Number(m[7]);
+    const offM = Number(m[8]);
+    if (offH > 23 || offM > 59) return false;
+  }
+  const check = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  return (
+    check.getUTCFullYear() === year &&
+    check.getUTCMonth() === month - 1 &&
+    check.getUTCDate() === day &&
+    check.getUTCHours() === hour &&
+    check.getUTCMinutes() === minute &&
+    check.getUTCSeconds() === second &&
+    Number.isFinite(Date.parse(value))
+  );
 }
 
 export interface AuditCursor {

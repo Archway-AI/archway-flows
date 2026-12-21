@@ -40,7 +40,45 @@ use crate::{
 type Error = Box<dyn std::error::Error + Send + Sync>;
 // Use Temporal's Send run marker for HTTP handlers. The workflow state owns a local cancellation token.
 type RunMarker = <FlowRun as temporalio_workflow::common::HasWorkflowDefinition>::Run;
-type Response = Result<Json<Value>, StatusCode>;
+struct BridgeErr {
+    status: StatusCode,
+    started_header: Option<(&'static str, &'static str)>,
+}
+
+impl From<StatusCode> for BridgeErr {
+    fn from(status: StatusCode) -> Self {
+        Self {
+            status,
+            started_header: None,
+        }
+    }
+}
+
+impl axum::response::IntoResponse for BridgeErr {
+    fn into_response(self) -> axum::response::Response {
+        match self.started_header {
+            Some(header) => (self.status, [header]).into_response(),
+            None => self.status.into_response(),
+        }
+    }
+}
+
+type Response = Result<Json<Value>, BridgeErr>;
+
+fn status_err(status: StatusCode) -> BridgeErr {
+    BridgeErr::from(status)
+}
+
+fn status_err_with_header(
+    status: StatusCode,
+    header_name: &'static str,
+    header_value: &'static str,
+) -> BridgeErr {
+    BridgeErr {
+        status,
+        started_header: Some((header_name, header_value)),
+    }
+}
 
 #[derive(Clone)]
 pub struct WorkerConfig {
@@ -175,7 +213,7 @@ async fn start_workflow(
     req: StartRequest,
     sync_timeout: Option<Duration>,
 ) -> Response {
-    let org_id = signal_org(headers, Some(req.org_id))?;
+    let org_id = signal_org(headers, Some(req.org_id)).map_err(status_err)?;
     if [
         &req.workflow_id,
         &req.flow_slug,
@@ -186,18 +224,37 @@ async fn start_workflow(
     .any(|s| s.trim().is_empty())
         || !req.definition.is_object()
     {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(status_err_with_header(
+            StatusCode::BAD_REQUEST,
+            "x-archway-workflow-not-started",
+            "1",
+        ));
     }
     // A workflow validation failure cannot undo credentials already persisted in the start event.
     for definition in std::iter::once(&req.definition).chain(req.subflows.values()) {
-        flows_kernel::validate::secrets::inspect(definition)
-            .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+        flows_kernel::validate::secrets::inspect(definition).map_err(|_| {
+            status_err_with_header(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "x-archway-workflow-not-started",
+                "1",
+            )
+        })?;
     }
-    flows_kernel::validate::secrets::inspect(&req.event)
-        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    flows_kernel::validate::secrets::inspect(&req.event).map_err(|_| {
+        status_err_with_header(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "x-archway-workflow-not-started",
+            "1",
+        )
+    })?;
     if let Some(seed) = &req.replay {
-        flows_kernel::validate::secrets::inspect(&json!(seed))
-            .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+        flows_kernel::validate::secrets::inspect(&json!(seed)).map_err(|_| {
+            status_err_with_header(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "x-archway-workflow-not-started",
+                "1",
+            )
+        })?;
     }
     let input = FlowRunInput {
         org_id: org_id.clone(),
@@ -229,7 +286,16 @@ async fn start_workflow(
     {
         Ok(handle) => (handle.run_id().map(str::to_owned), false),
         Err(WorkflowStartError::AlreadyStarted { run_id, .. }) => (run_id, true),
-        Err(_) => return Err(StatusCode::BAD_GATEWAY),
+        Err(_) => {
+            return Err(status_err_with_header(
+                StatusCode::BAD_GATEWAY,
+                "x-archway-workflow-not-started",
+                "1",
+            ));
+        }
+    };
+    let started_err = |status: StatusCode| {
+        status_err_with_header(status, "x-archway-workflow-started", "1")
     };
     let run_id = match run_id.filter(|s| !s.is_empty()) {
         Some(id) => id,
@@ -238,7 +304,7 @@ async fn start_workflow(
             .get_workflow_handle::<RunMarker>(&req.workflow_id)
             .describe(Default::default())
             .await
-            .map_err(|_| StatusCode::BAD_GATEWAY)?
+            .map_err(|_| started_err(StatusCode::BAD_GATEWAY))?
             .run_id()
             .to_owned(),
     };
@@ -256,10 +322,12 @@ async fn start_workflow(
     let handle = WorkflowHandle::new(bridge.client.clone(), info);
     let finish = async {
         if duplicate {
-            check_owner(&handle, &org_id).await?;
+            check_owner(&handle, &org_id)
+                .await
+                .map_err(started_err)?;
         }
         if sync_timeout.is_some() {
-            let outcome = await_webhook(&handle).await?;
+            let outcome = await_webhook(&handle).await.map_err(started_err)?;
             response["response"] = json!(outcome.response);
             response["runStatus"] = json!(outcome.run_status);
             if let Some(output) = outcome.output {
@@ -271,7 +339,7 @@ async fn start_workflow(
     match sync_timeout {
         Some(timeout) => tokio::time::timeout(timeout, finish)
             .await
-            .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?,
+            .map_err(|_| started_err(StatusCode::GATEWAY_TIMEOUT))?,
         None => finish.await,
     }
 }

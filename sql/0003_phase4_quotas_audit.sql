@@ -37,6 +37,17 @@ CREATE TABLE IF NOT EXISTS public.fl_audit_log (
 );
 
 DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.fl_audit_log'::regclass AND conname = 'fl_audit_log_field_lengths') THEN
+    ALTER TABLE public.fl_audit_log
+      ADD CONSTRAINT fl_audit_log_field_lengths
+      CHECK (
+        length(id) >= 1 AND length(id) <= 128
+        AND length(actor_id) >= 1 AND length(actor_id) <= 256
+        AND length(actor_role) >= 1 AND length(actor_role) <= 64
+        AND length(resource_id) >= 1 AND length(resource_id) <= 256
+        AND (summary IS NULL OR length(summary) <= 500)
+      );
+  END IF;
   IF to_regclass('public.fl_audit_log_org_created_idx') IS NULL THEN
     CREATE INDEX fl_audit_log_org_created_idx ON public.fl_audit_log (org_id, created_at DESC, id DESC);
   END IF;

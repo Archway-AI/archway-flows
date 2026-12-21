@@ -372,7 +372,14 @@ impl FlowRun {
                     opts,
                 )
                 .await
-                .map_err(|_| termination("RUN_REGISTER_FAILED"))?;
+                .map_err(|err| {
+                    let msg = err.to_string();
+                    if msg.contains("QUOTA_EXCEEDED") {
+                        termination("QUOTA_EXCEEDED")
+                    } else {
+                        termination("RUN_REGISTER_FAILED")
+                    }
+                })?;
             input.run_record_id = registered_id;
         }
         let flow = match input.take_definition() {

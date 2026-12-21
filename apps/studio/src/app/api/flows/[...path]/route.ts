@@ -2,6 +2,29 @@ import { NextRequest } from 'next/server';
 
 const SAFE_SEGMENT = /^[A-Za-z0-9_.:-]{1,128}$/;
 
+function isLoopbackHost(hostHeader: string): boolean {
+  const lower = hostHeader.trim().toLowerCase();
+  return (
+    lower === 'localhost' ||
+    /^localhost:\d{1,5}$/.test(lower) ||
+    lower === '127.0.0.1' ||
+    /^127\.0\.0\.1:\d{1,5}$/.test(lower) ||
+    lower === '[::1]' ||
+    /^\[::1\]:\d{1,5}$/.test(lower)
+  );
+}
+
+function isAllowedHost(hostHeader: string | null): boolean {
+  if (!hostHeader || !hostHeader.trim()) return false;
+  const trimmed = hostHeader.trim().toLowerCase();
+  if (isLoopbackHost(trimmed)) return true;
+  const configured = (process.env.ARCHWAY_FLOWS_STUDIO_ALLOWED_HOSTS ?? '')
+    .split(',')
+    .map(entry => entry.trim().toLowerCase())
+    .filter(Boolean);
+  return configured.includes(trimmed);
+}
+
 function isAllowedUpstreamRoute(method: string, segments: readonly string[]): boolean {
   if (segments.length < 2 || segments[0] !== 'v1') return false;
   if (segments.some(seg => !SAFE_SEGMENT.test(seg) || seg === '.' || seg.includes('..'))) return false;
@@ -34,6 +57,33 @@ async function proxyRequest(
   request: NextRequest,
   context: { params: Promise<{ path: string[] }> },
 ): Promise<Response> {
+  const host = request.headers.get('host');
+  if (!isAllowedHost(host)) {
+    return Response.json({ ok: false, error: 'forbidden_host' }, { status: 403 });
+  }
+  const secFetchSite = request.headers.get('sec-fetch-site')?.trim().toLowerCase();
+  if (secFetchSite && secFetchSite !== 'same-origin') {
+    return Response.json({ ok: false, error: 'cross_origin_forbidden' }, { status: 403 });
+  }
+  const origin = request.headers.get('origin')?.trim();
+  if (origin) {
+    let originHost: string;
+    try {
+      originHost = new URL(origin).host.toLowerCase();
+    } catch {
+      return Response.json({ ok: false, error: 'invalid_origin' }, { status: 403 });
+    }
+    if (originHost !== host!.trim().toLowerCase()) {
+      return Response.json({ ok: false, error: 'cross_origin_forbidden' }, { status: 403 });
+    }
+  }
+  if (request.method === 'POST' || request.method === 'PUT') {
+    const ct = request.headers.get('content-type')?.trim().toLowerCase() ?? '';
+    if (!ct.startsWith('application/json')) {
+      return Response.json({ ok: false, error: 'unsupported_media_type' }, { status: 415 });
+    }
+  }
+
   const apiBase = process.env.ARCHWAY_FLOWS_API_URL?.trim();
   if (!apiBase) {
     return Response.json({ ok: false, error: 'flows_api_not_configured' }, { status: 503 });
@@ -47,10 +97,24 @@ async function proxyRequest(
   } catch {
     return Response.json({ ok: false, error: 'invalid_flows_api_url' }, { status: 500 });
   }
+
   const { path } = await context.params;
   if (!Array.isArray(path) || !isAllowedUpstreamRoute(request.method, path)) {
     return Response.json({ ok: false, error: 'forbidden_proxy_route' }, { status: 403 });
   }
+
+  const incomingAuth = request.headers.get('authorization')?.trim();
+  const singleTenantFallback = process.env.ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY === '1';
+  const serverToken = singleTenantFallback ? process.env.ARCHWAY_FLOWS_TOKEN?.trim() : undefined;
+  const effectiveAuth = incomingAuth?.toLowerCase().startsWith('bearer ')
+    ? incomingAuth
+    : serverToken
+      ? `Bearer ${serverToken}`
+      : null;
+  if (!effectiveAuth) {
+    return Response.json({ ok: false, error: 'unauthorized' }, { status: 401 });
+  }
+
   const encodedPath = path.map(seg => encodeURIComponent(seg)).join('/');
   const basePath = upstreamOrigin.pathname.replace(/\/+$/, '');
   const target = new URL(`${upstreamOrigin.origin}${basePath}/${encodedPath}`);
@@ -58,9 +122,10 @@ async function proxyRequest(
     target.searchParams.append(key, value);
   });
 
-  const headers = new Headers({ Accept: 'application/json' });
-  const token = process.env.ARCHWAY_FLOWS_TOKEN?.trim();
-  if (token) headers.set('Authorization', `Bearer ${token}`);
+  const headers = new Headers({
+    Accept: 'application/json',
+    Authorization: effectiveAuth,
+  });
   const contentType = request.headers.get('content-type');
   if (contentType) headers.set('Content-Type', contentType);
 

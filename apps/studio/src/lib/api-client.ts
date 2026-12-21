@@ -61,7 +61,7 @@ export class FlowsApiClient {
     const relative = /^\/(?!\/)/.test(raw) && !/[\\?#\x00-\x1f\x7f]/.test(raw) && !/%(?:2f|5c|2e|0[0-9a-f]|1[0-9a-f]|7f)/i.test(raw) && !raw.split('/').some(part => part === '.' || part === '..');
     const base = relative ? null : safeBase(raw);
     if (!relative && !base) throw new Error('Invalid API base URL');
-    this.baseUrl = relative ? raw.replace(/\/+$/, '') : appendPath(base!, ''); this.token = config.token; this.fetcher = config.fetch ?? globalThis.fetch;
+    this.baseUrl = relative ? raw.replace(/\/+$/, '') : appendPath(base!, ''); this.token = config.token; this.fetcher = config.fetch ?? ((input, init) => globalThis.fetch(input, init));
   }
   private async request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
     const headers = new Headers({ Accept: 'application/json' });

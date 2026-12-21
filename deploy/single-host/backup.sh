@@ -1,16 +1,17 @@
 #!/bin/sh
 # Nightly atomic backup for Archway Flows: custom-format Postgres 18 dump,
-# optional externalized blob store archive, pg_restore validation, optional age
-# encryption, SHA-256 checksum manifest, and post-publish 14-day retention pruning.
+# optional externalized blob store archive, validation, optional streaming age
+# encryption (no plaintext dump on disk when enabled), SHA-256 checksum manifest,
+# and post-publish 14-day retention pruning.
 #
 # Required env:
-#   BACKUP_DATABASE_URL  DSN using the dedicated flows_backup role (sql/setup-backup-role.sql).
-#                        Do NOT pass the runtime flows_app role (FORCE RLS hides all rows).
+#   BACKUP_DATABASE_URL   DSN using the dedicated flows_backup role (sql/setup-backup-role.sql).
+#                         Do NOT pass the runtime flows_app role (FORCE RLS hides all rows).
 # Optional env:
 #   BACKUP_DIR            Destination root (default: /var/backups/archway-flows)
 #   BACKUP_RETENTION_DAYS Days to keep published backup sets (default: 14)
 #   ARCHWAY_FLOWS_BLOB_DIR Path to externalized blob store; if set, must exist and be readable.
-#   BACKUP_AGE_RECIPIENT  If set, encrypts archives with `age -r "$BACKUP_AGE_RECIPIENT"`.
+#   BACKUP_AGE_RECIPIENT  If set, streams pg_dump and tar directly through `age -r`.
 set -eu
 umask 077
 
@@ -45,6 +46,9 @@ fi
 
 mkdir -p "$BACKUP_DIR"
 chmod 700 "$BACKUP_DIR"
+
+# Reap any stale staging directories left behind by a prior SIGKILL.
+find "$BACKUP_DIR" -maxdepth 1 -type d -name '.staging-*' -mtime +1 -exec rm -rf {} + 2>/dev/null || true
 
 # Percent-decode embedded :password@ into PGPASSWORD so the password never appears in argv.
 uri_decode() {
@@ -104,22 +108,63 @@ cleanup() {
 }
 trap cleanup EXIT
 
-DUMP_RAW="$STAGE_DIR/postgres-$STAMP.dump"
-pg_dump --format=custom --file="$DUMP_RAW" "$PG_DSN"
-pg_restore --list "$DUMP_RAW" >/dev/null
-
 if [ -n "$AGE_RECIPIENT" ]; then
-  age -r "$AGE_RECIPIENT" -o "$DUMP_RAW.age" "$DUMP_RAW"
-  rm -f "$DUMP_RAW"
+  PG_RC_FILE="$STAGE_DIR/.pg_dump.rc"
+  (
+    pg_dump --format=custom "$PG_DSN"
+    printf '%s' "$?" > "$PG_RC_FILE"
+  ) | age -r "$AGE_RECIPIENT" -o "$STAGE_DIR/postgres-$STAMP.dump.age"
+  pg_rc="$(cat "$PG_RC_FILE" 2>/dev/null || echo 1)"
+  rm -f "$PG_RC_FILE"
+  if [ "$pg_rc" -ne 0 ]; then
+    echo "backup: pg_dump failed with exit status $pg_rc" >&2
+    exit 1
+  fi
+  test -s "$STAGE_DIR/postgres-$STAMP.dump.age"
+else
+  DUMP_RAW="$STAGE_DIR/postgres-$STAMP.dump"
+  pg_dump --format=custom --file="$DUMP_RAW" "$PG_DSN"
+  pg_restore --list "$DUMP_RAW" >/dev/null
 fi
 
 if [ -n "$BLOB_DIR" ]; then
-  BLOBS_RAW="$STAGE_DIR/blobs-$STAMP.tar.gz"
-  tar -czf "$BLOBS_RAW" -C "$BLOB_DIR" .
-  tar -tzf "$BLOBS_RAW" >/dev/null
-  if [ -n "$AGE_RECIPIENT" ]; then
-    age -r "$AGE_RECIPIENT" -o "$BLOBS_RAW.age" "$BLOBS_RAW"
-    rm -f "$BLOBS_RAW"
+  archive_blobs() {
+    if [ -n "$AGE_RECIPIENT" ]; then
+      TAR_RC_FILE="$STAGE_DIR/.tar.rc"
+      (
+        tar -czf - -C "$BLOB_DIR" .
+        printf '%s' "$?" > "$TAR_RC_FILE"
+      ) | age -r "$AGE_RECIPIENT" -o "$STAGE_DIR/blobs-$STAMP.tar.gz.age"
+      tar_rc="$(cat "$TAR_RC_FILE" 2>/dev/null || echo 2)"
+      rm -f "$TAR_RC_FILE"
+      return "$tar_rc"
+    else
+      set +e
+      tar -czf "$STAGE_DIR/blobs-$STAMP.tar.gz" -C "$BLOB_DIR" .
+      tar_rc=$?
+      set -e
+      if [ "$tar_rc" -eq 0 ] || [ "$tar_rc" -eq 1 ]; then
+        tar -tzf "$STAGE_DIR/blobs-$STAMP.tar.gz" >/dev/null
+      fi
+      return "$tar_rc"
+    fi
+  }
+  set +e
+  archive_blobs
+  blob_rc=$?
+  set -e
+  if [ "$blob_rc" -eq 1 ]; then
+    echo "backup: live blob directory changed during first tar pass; retrying once" >&2
+    rm -f "$STAGE_DIR/blobs-$STAMP.tar.gz" "$STAGE_DIR/blobs-$STAMP.tar.gz.age"
+    set +e
+    archive_blobs
+    blob_rc=$?
+    set -e
+  fi
+  # GNU tar exits 1 when files change concurrently while reading; exit >= 2 is a fatal archive error.
+  if [ "$blob_rc" -gt 1 ]; then
+    echo "backup: blob archive failed with exit status $blob_rc" >&2
+    exit 1
   fi
 fi
 

@@ -7,6 +7,17 @@ export interface HttpWorkflowStarterOptions {
   readonly fetch?: typeof fetch;
 }
 
+export class WorkflowBridgeError extends Error {
+  constructor(
+    message: string,
+    public readonly status: number,
+    public readonly confirmedNotStarted: boolean,
+  ) {
+    super(message);
+    this.name = 'WorkflowBridgeError';
+  }
+}
+
 export class HttpWorkflowStarter implements WorkflowStarter {
   constructor(private readonly options: HttpWorkflowStarterOptions) {}
 
@@ -14,14 +25,28 @@ export class HttpWorkflowStarter implements WorkflowStarter {
     const url = new URL(path, this.options.url);
     const body = request === undefined ? '' : JSON.stringify(request);
     const signature = signInternalRequest(method, url.pathname, body, this.options.authSecret, Math.floor(Date.now() / 1000));
-    const response = await (this.options.fetch ?? fetch)(url, {
+    const response = await (this.options.fetch ?? ((input, init) => globalThis.fetch(input, init)))(url, {
       method,
       headers: { 'content-type': 'application/json', 'x-archway-internal-signature': signature, 'x-archway-org-id': orgId },
       ...(method === 'POST' ? { body } : {}),
       redirect: 'error',
       signal: AbortSignal.timeout(timeoutMs),
     });
-    if (!response.ok) throw new Error(`Workflow bridge returned HTTP ${response.status}`);
+    if (!response.ok) {
+      const startedHeader = response.headers.get('x-archway-workflow-started');
+      const notStartedHeader = response.headers.get('x-archway-workflow-not-started');
+      let confirmedNotStarted = false;
+      if (startedHeader === '1') {
+        confirmedNotStarted = false;
+      } else if (notStartedHeader === '1') {
+        confirmedNotStarted = true;
+      } else if (path === '/workflows/start-sync') {
+        confirmedNotStarted = response.status === 400 || response.status === 401 || response.status === 403 || response.status === 413;
+      } else {
+        confirmedNotStarted = response.status !== 504;
+      }
+      throw new WorkflowBridgeError(`Workflow bridge returned HTTP ${response.status}`, response.status, confirmedNotStarted);
+    }
     return response;
   }
 
