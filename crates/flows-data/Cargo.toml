@@ -8,7 +8,7 @@ repository.workspace = true
 [dependencies]
 async-trait = "0.1"
 bytes = "1"
-flows-kernel = { path = "../flows-kernel" }
+flows-kernel = { version = "0.1.0", path = "../flows-kernel" }
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }

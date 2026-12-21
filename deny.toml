@@ -6,6 +6,7 @@ ignore = []
 
 [licenses]
 confidence-threshold = 0.8
+unused-allowed-license = "allow"
 allow = [
   "MIT",
   "Apache-2.0",
@@ -22,52 +23,53 @@ allow = [
   "CC0-1.0",
   "OpenSSL",
   "PostgreSQL",
-  "LLVM-exception",
+  "Apache-2.0 WITH LLVM-exception",
 ]
 
 [[licenses.clarify]]
-name = "temporalio-sdk"
+crate = "temporalio-sdk"
 expression = "MIT"
-license-files = [{ path = "LICENSE.txt", hash = 0x5584958e }]
+license-files = [{ path = "LICENSE.txt", hash = 0xb2ca5211 }]
 
 [[licenses.clarify]]
-name = "temporalio-client"
+crate = "temporalio-client"
 expression = "MIT"
-license-files = [{ path = "LICENSE.txt", hash = 0x5584958e }]
+license-files = [{ path = "LICENSE.txt", hash = 0xb2ca5211 }]
 
 [[licenses.clarify]]
-name = "temporalio-common"
+crate = "temporalio-common"
 expression = "MIT"
-license-files = [{ path = "LICENSE.txt", hash = 0x5584958e }]
+license-files = [{ path = "LICENSE.txt", hash = 0xb2ca5211 }]
 
 [[licenses.clarify]]
-name = "temporalio-macros"
+crate = "temporalio-macros"
 expression = "MIT"
-license-files = [{ path = "LICENSE.txt", hash = 0x5584958e }]
+license-files = [{ path = "LICENSE.txt", hash = 0xb2ca5211 }]
 
 [[licenses.clarify]]
-name = "temporalio-workflow"
+crate = "temporalio-workflow"
 expression = "MIT"
-license-files = [{ path = "LICENSE.txt", hash = 0x5584958e }]
+license-files = [{ path = "LICENSE.txt", hash = 0xb2ca5211 }]
 
 [[licenses.clarify]]
-name = "temporalio-common-wasm"
+crate = "temporalio-common-wasm"
 expression = "MIT"
-license-files = [{ path = "LICENSE.txt", hash = 0x5584958e }]
+license-files = [{ path = "LICENSE.txt", hash = 0xb2ca5211 }]
 
 [[licenses.clarify]]
-name = "temporalio-protos"
+crate = "temporalio-protos"
 expression = "MIT"
-license-files = [{ path = "LICENSE.txt", hash = 0x5584958e }]
+license-files = [{ path = "LICENSE.txt", hash = 0xb2ca5211 }]
 
 [[licenses.clarify]]
-name = "temporalio-sdk-core"
+crate = "temporalio-sdk-core"
 expression = "MIT"
-license-files = [{ path = "LICENSE.txt", hash = 0x5584958e }]
+license-files = [{ path = "LICENSE.txt", hash = 0xb2ca5211 }]
 
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"

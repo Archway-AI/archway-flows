@@ -263,9 +263,11 @@ impl<'a> Checker<'a> {
                         || !nodes.iter().enumerate().any(|(j, join)| {
                             matches!(join.kind, NodeKind::Merge { .. })
                                 && targets.iter().all(|&target| reaches(target, j))
-                                && graph.incoming[j].iter()
+                                && graph.incoming[j]
+                                    .iter()
                                     .filter(|edge| reaches(i, edge.src))
-                                    .count() >= 2
+                                    .count()
+                                    >= 2
                         })
                     {
                         self.report.error(
