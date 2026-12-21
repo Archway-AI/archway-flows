@@ -11,6 +11,7 @@ use super::{
 use crate::activities::{AgentRunRequest, FlowActivities};
 
 const INVALID: &str = "INVALID_AGENT";
+const AGENT_COMPENSATE_V1_PATCH: &str = "flows-agent-compensate-v1";
 
 fn self_approval(tool: &str) -> bool {
     let normalized = tool
@@ -195,7 +196,9 @@ impl<W: State> Execution<'_, W> {
             Ok(result) => result,
             Err(err) => {
                 let code = step.activity_error(err);
-                if let Some(warrant) = ledger_warrant {
+                if let Some(warrant) = ledger_warrant
+                    && self.ctx.patched(AGENT_COMPENSATE_V1_PATCH)
+                {
                     return super::step::compensate_unknown(self.ctx, step, warrant, code).await;
                 }
                 return Err(code);
@@ -204,7 +207,9 @@ impl<W: State> Execution<'_, W> {
         let output = match result.take_output() {
             Ok(output) => output,
             Err(code) => {
-                if let Some(warrant) = ledger_warrant {
+                if let Some(warrant) = ledger_warrant
+                    && self.ctx.patched(AGENT_COMPENSATE_V1_PATCH)
+                {
                     return super::step::compensate_unknown(self.ctx, step, warrant, code).await;
                 }
                 return Err(code);

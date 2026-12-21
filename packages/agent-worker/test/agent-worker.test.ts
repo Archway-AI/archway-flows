@@ -156,6 +156,15 @@ test('failed completion attempts unknown seal fallback and governed write errors
     );
     assert.equal(governedRun.ok, false);
     if (!governedRun.ok) assert.equal(governedRun.code, 'AGENT_MODEL_ERROR');
+    const isErrRun = await runBoundedAgent(
+      { ...request, allowGovernedWrites: true, schemaHashes: { lookup: computeToolDigest(write) }, warrant: { actionId: 'a', warrantToken: 't', orgId: 'org1', tool: 'lookup', expiresAt: Date.now() + 10_000 } },
+      {
+        provider: { async complete() { return call(); } },
+        toolExecutor: { async listTools() { return [write]; }, async callTool() { return { content: 'provider failed', isError: true }; } },
+      },
+    );
+    assert.equal(isErrRun.ok, false);
+    if (!isErrRun.ok) assert.equal(isErrRun.code, 'AGENT_MODEL_ERROR');
   } finally { await close(f.server); }
 });
 

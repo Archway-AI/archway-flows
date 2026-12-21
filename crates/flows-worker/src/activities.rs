@@ -147,6 +147,8 @@ pub struct RegisterRunInput {
     pub flow_version_id: String,
     pub trigger_event_id: String,
     pub trigger_payload: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_key: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -815,6 +817,7 @@ impl FlowActivities {
                 run_id,
                 &input.trigger_event_id,
                 input.trigger_payload,
+                input.person_key.as_deref(),
             )
             .await
             .map_err(|_| failure("RUN_REGISTER_FAILED", false))

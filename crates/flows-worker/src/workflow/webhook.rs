@@ -39,7 +39,7 @@ impl WebhookResponse {
         let status = field("status")?
             .unwrap_or(json!(200))
             .as_u64()
-            .filter(|n| (100..=599).contains(n))
+            .filter(|n| (200..=599).contains(n))
             .ok_or(INVALID)? as u16;
         let headers = field("headers")?.unwrap_or_else(|| json!({}));
         let body = field("body")?.unwrap_or_default();
@@ -136,6 +136,7 @@ mod tests {
     fn only_valid_safe_webhook_responses_are_queryable() {
         for invalid in [
             json!({"status":99}),
+            json!({"status":199}),
             json!({"status":600}),
             json!({"status":200.5}),
             json!({"headers":[]}),

@@ -8,13 +8,17 @@ export function signWebhookBody(rawBody: Body, secret: string, timestampSec: num
   return `t=${timestampSec},v1=${digest}`;
 }
 
-export function verifyWebhookSignature(
+export type WebhookSignatureVerification =
+  | { readonly ok: true; readonly timestamp: number; readonly matchedSignatureHex: string }
+  | { readonly ok: false };
+
+export function verifyWebhookSignatureDetailed(
   rawBody: Body,
   signatureHeader: string | null | undefined,
   secret: string,
   options: { nowSec?: number; toleranceSec?: number } = {},
-): boolean {
-  if (!secret || !signatureHeader) return false;
+): WebhookSignatureVerification {
+  if (!secret || !signatureHeader) return { ok: false };
   let timestamp: number | undefined;
   const sigs: string[] = [];
   let timestampFields = 0;
@@ -24,22 +28,33 @@ export function verifyWebhookSignature(
     const key = part.slice(0, eqIdx).trim();
     const val = part.slice(eqIdx + 1).trim();
     if (key === 't') {
-      if (++timestampFields > 1 || !/^\d+$/.test(val)) return false;
+      if (++timestampFields > 1 || !/^\d+$/.test(val)) return { ok: false };
       timestamp = Number(val);
     } else if (key === 'v1' && /^[0-9a-f]{64}$/i.test(val)) {
       sigs.push(val.toLowerCase());
     }
   }
-  if (timestamp === undefined || !Number.isSafeInteger(timestamp) || sigs.length === 0) return false;
+  if (timestamp === undefined || !Number.isSafeInteger(timestamp) || sigs.length === 0) return { ok: false };
   const now = options.nowSec ?? Math.floor(Date.now() / 1000);
   const tolerance = options.toleranceSec ?? 300;
-  if (!Number.isFinite(now) || !Number.isFinite(tolerance) || tolerance < 0 || Math.abs(now - timestamp) > tolerance) return false;
+  if (!Number.isFinite(now) || !Number.isFinite(tolerance) || tolerance < 0 || Math.abs(now - timestamp) > tolerance) return { ok: false };
   const expected = createHmac('sha256', secret).update(`${timestamp}.`).update(rawBody).digest();
   for (const hex of sigs) {
     const actual = Buffer.from(hex, 'hex');
-    if (actual.length === expected.length && timingSafeEqual(actual, expected)) return true;
+    if (actual.length === expected.length && timingSafeEqual(actual, expected)) {
+      return { ok: true, timestamp, matchedSignatureHex: hex };
+    }
   }
-  return false;
+  return { ok: false };
+}
+
+export function verifyWebhookSignature(
+  rawBody: Body,
+  signatureHeader: string | null | undefined,
+  secret: string,
+  options: { nowSec?: number; toleranceSec?: number } = {},
+): boolean {
+  return verifyWebhookSignatureDetailed(rawBody, signatureHeader, secret, options).ok;
 }
 
 export function signInternalRequest(method: string, path: string, rawBody: Body, secret: string, timestampSec: number): string {

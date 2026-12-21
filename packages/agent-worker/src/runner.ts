@@ -90,6 +90,7 @@ export async function runBoundedAgent(request: AgentRunRequest, deps: AgentWorke
             try { result = await raceAbort(deps.toolExecutor.callTool(ctx, call, controller.signal), controller.signal); } finally { if (write && request.warrant) consumedActionIds.add(request.warrant.actionId); }
             if (!isObject(result) || !assertSafeObject(result) || typeof result.content !== 'string') throw new AgentError('AGENT_MODEL_ERROR', 'Invalid tool result');
             if (scanRawSecrets(result).length) throw new AgentError('AGENT_SECRET_DETECTED', 'Tool result rejected');
+            if (write && result.isError === true) throw new AgentError('AGENT_MODEL_ERROR', 'Governed write tool returned error');
             span.status = { code: result.isError ? 2 : 1 };
             toolAudit.push({ step: usage.steps, tool: sanitizeTelemetryString(call.name), ok: !result.isError, durationMs: Date.now() - start });
             messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content: result.content });

@@ -356,6 +356,9 @@ test('Postgres control plane and webhook integration', async (t) => {
     assert.equal(response.headers.get('content-security-policy'), "default-src 'none'; sandbox");
     assert.deepEqual(await response.json(), { accepted: true });
     assert.equal((await webhookApp.request(webhookPath, { method: 'POST', headers: { 'x-archway-signature': sig }, body: payload })).status, 409);
+    const [tPart, v1Part] = sig.split(',');
+    const mutatedSig = ` ${tPart} , v1=${'0'.repeat(64)} , v1=${v1Part!.slice(3).toUpperCase()} `;
+    assert.equal((await webhookApp.request(webhookPath, { method: 'POST', headers: { 'x-archway-signature': mutatedSig }, body: payload })).status, 409);
 
     const runDetail = await app.request(`/v1/runs/${replayRun.rows[0]?.id}`, { headers: { authorization: `Bearer ${token}` } });
     assert.equal(runDetail.status, 200);

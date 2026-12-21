@@ -11,7 +11,7 @@ import type { FlowDefinition, FlowValidatorPort, FlowsConfigResources } from '@a
 import { createEstateExtensionRegistry, handleFlowMcpJsonRpc, type ConsoleAuthSuccess, type ExtensionRegistry, type PublishedFlowRecord } from '@archwayai/flows-extensions';
 import { bearer } from './auth.js';
 import type { AuthIdentity, AuthResolver } from './auth.js';
-import { verifyWebhookSignature, verifyInternalSignature } from './webhook-signature.js';
+import { verifyWebhookSignature, verifyWebhookSignatureDetailed, verifyInternalSignature } from './webhook-signature.js';
 import type { TenantRateLimiter } from './rate-limit.js';
 export { TenantRateLimiter, type TenantRateLimiterOptions, type RateLimitDecision } from './rate-limit.js';
 
@@ -263,10 +263,12 @@ interface ScheduleSyncPlan {
   readonly toDelete: string[];
 }
 
+const SCHEDULE_ACTION_VERSION = 2;
+
 async function syncSchedules(client: PoolClient, orgId: string, schedules: NonNullable<FlowsConfigResources['schedules']>, flowScope?: string): Promise<ScheduleSyncPlan> {
   const latest = await client.query<{ snapshot_json: FlowsConfigResources }>('SELECT snapshot_json FROM fl_config_revisions ORDER BY applied_at DESC,id DESC LIMIT 1');
   const previous = new Map((latest.rows[0]?.snapshot_json.schedules ?? []).map(schedule => [schedule.slug, schedule]));
-  const rows = await client.query<{ id: string; flow_id: string; flow_version_id: string; schedule_id: string }>('SELECT id,flow_id,flow_version_id,schedule_id FROM fl_trigger_subscriptions WHERE schedule_id IS NOT NULL AND enabled=TRUE AND ($1::text IS NULL OR flow_id=$1) ORDER BY id FOR UPDATE', [flowScope ?? null]);
+  const rows = await client.query<{ id: string; flow_id: string; flow_version_id: string; schedule_id: string; filter_ast: unknown }>('SELECT id,flow_id,flow_version_id,schedule_id,filter_ast FROM fl_trigger_subscriptions WHERE schedule_id IS NOT NULL AND enabled=TRUE AND ($1::text IS NULL OR flow_id=$1) ORDER BY id FOR UPDATE', [flowScope ?? null]);
   const retained = new Set<string>();
   const activeSlugs = new Set(schedules.filter(item => item.enabled !== false).map(item => item.slug));
   const toDeleteSet = new Set<string>();
@@ -274,7 +276,8 @@ async function syncSchedules(client: PoolClient, orgId: string, schedules: NonNu
   for (const row of rows.rows) {
     const schedule = schedules.find(item => item.slug === row.schedule_id && item.enabled !== false);
     const flow = schedule ? await client.query<{ id: string; active_version_id: string }>("SELECT id,active_version_id FROM fl_flows WHERE slug=$1 AND status='active'", [schedule.flowSlug]) : null;
-    if (schedule && flow?.rows[0]?.id === row.flow_id && flow.rows[0].active_version_id === row.flow_version_id && previous.has(schedule.slug) && canonicalizeJson(previous.get(schedule.slug)) === canonicalizeJson(schedule) && !retained.has(schedule.slug)) retained.add(schedule.slug);
+    const actionVersionCurrent = object(row.filter_ast) && row.filter_ast.actionVersion === SCHEDULE_ACTION_VERSION;
+    if (schedule && actionVersionCurrent && flow?.rows[0]?.id === row.flow_id && flow.rows[0].active_version_id === row.flow_version_id && previous.has(schedule.slug) && canonicalizeJson(previous.get(schedule.slug)) === canonicalizeJson(schedule) && !retained.has(schedule.slug)) retained.add(schedule.slug);
     else {
       await client.query('UPDATE fl_trigger_subscriptions SET enabled=FALSE,updated_at=now() WHERE id=$1', [row.id]);
       if (!activeSlugs.has(row.schedule_id)) toDeleteSet.add(row.schedule_id);
@@ -284,7 +287,7 @@ async function syncSchedules(client: PoolClient, orgId: string, schedules: NonNu
     if (schedule.enabled === false || retained.has(schedule.slug)) continue;
     const flow = await client.query<{ id: string; active_version_id: string; definition_json: ObjectValue }>("SELECT f.id,f.active_version_id,v.definition_json FROM fl_flows f JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=f.active_version_id WHERE f.slug=$1 AND f.status='active'", [schedule.flowSlug]);
     if (!flow.rows[0]?.active_version_id) throw new Error('Schedule references an unpublished flow');
-    await client.query("INSERT INTO fl_trigger_subscriptions (id,org_id,flow_id,flow_version_id,trigger_kind,schedule_id,enabled) VALUES ($1,$2,$3,$4,'schedule',$5,TRUE)", [randomUUID(), orgId, flow.rows[0].id, flow.rows[0].active_version_id, schedule.slug]);
+    await client.query("INSERT INTO fl_trigger_subscriptions (id,org_id,flow_id,flow_version_id,trigger_kind,schedule_id,filter_ast,enabled) VALUES ($1,$2,$3,$4,'schedule',$5,$6,TRUE)", [randomUUID(), orgId, flow.rows[0].id, flow.rows[0].active_version_id, schedule.slug, JSON.stringify({ actionVersion: SCHEDULE_ACTION_VERSION })]);
     const subflows = await resolveSubflowSnapshots(client, flow.rows[0].definition_json);
     toSync.push({
       orgId,
@@ -345,33 +348,73 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     for (const run of runs.rows) { await deps.workflowStarter.signalConsentWithdrawal?.({ orgId, workflowId: run.workflow_id, personKey: person, eventId, ...(reason === undefined ? {} : { reason }) }); signalled.push(run.workflow_id); }
     return signalled;
   };
+  const outboxDrainQueues = new Map<string, Promise<void>>();
   const drainScheduleOutbox = async (orgId: string, fallback?: ScheduleSyncPlan): Promise<void> => {
-    const queued = await withOrgTx(deps.pool, orgId, client => client.query<{ key: string; value_json: unknown }>(
-      'SELECT key,value_json FROM fl_state_kv WHERE namespace=$1 ORDER BY key',
-      [SCHEDULE_OUTBOX_NAMESPACE],
-    ));
-    if (queued.rows.length === 0) {
-      if (fallback) {
-        for (const req of fallback.toSync) await deps.workflowStarter.syncSchedule?.(req);
-        for (const scheduleId of fallback.toDelete) await deps.workflowStarter.deleteSchedule?.(orgId, scheduleId);
-      }
-      return;
-    }
-    for (const entry of queued.rows) {
-      const item = entry.value_json;
-      if (!object(item)) continue;
-      const snapshotJson = canonicalizeJson(item);
-      if (item.op === 'sync' && object(item.request)) {
-        await deps.workflowStarter.syncSchedule?.(item.request as SyncScheduleRequest);
-      } else if (item.op === 'delete' && typeof item.scheduleId === 'string') {
-        await deps.workflowStarter.deleteSchedule?.(orgId, item.scheduleId);
-      }
-      await withOrgTx(deps.pool, orgId, async client => {
-        const current = await client.query<{ value_json: unknown }>('SELECT value_json FROM fl_state_kv WHERE namespace=$1 AND key=$2 FOR UPDATE', [SCHEDULE_OUTBOX_NAMESPACE, entry.key]);
-        if (current.rows[0] && canonicalizeJson(current.rows[0].value_json) === snapshotJson) {
-          await client.query('DELETE FROM fl_state_kv WHERE namespace=$1 AND key=$2', [SCHEDULE_OUTBOX_NAMESPACE, entry.key]);
+    const runDrain = async (): Promise<void> => {
+      let lockClient: PoolClient | null = null;
+      let locked = false;
+      try {
+        if (typeof deps.pool?.connect === 'function') {
+          lockClient = await deps.pool.connect();
+          await lockClient.query("SELECT pg_advisory_lock(hashtextextended('flows-schedule-outbox:' || $1, 0))", [orgId]);
+          locked = true;
         }
-      });
+      } catch {
+        if (lockClient) { try { lockClient.release(); } catch {} lockClient = null; }
+      }
+      try {
+        for (let pass = 0; pass < 8; pass++) {
+          const queued = await withOrgTx(deps.pool, orgId, client => client.query<{ key: string; value_json: unknown }>(
+            'SELECT key,value_json FROM fl_state_kv WHERE namespace=$1 ORDER BY key',
+            [SCHEDULE_OUTBOX_NAMESPACE],
+          ));
+          if (queued.rows.length === 0) {
+            if (pass === 0 && fallback) {
+              for (const req of fallback.toSync) await deps.workflowStarter.syncSchedule?.(req);
+              for (const scheduleId of fallback.toDelete) await deps.workflowStarter.deleteSchedule?.(orgId, scheduleId);
+            }
+            return;
+          }
+          let drainedAny = false;
+          for (const entry of queued.rows) {
+            const item = entry.value_json;
+            if (!object(item)) continue;
+            const snapshotJson = canonicalizeJson(item);
+            if (item.op === 'sync' && object(item.request)) {
+              if (!deps.workflowStarter.syncSchedule) continue;
+              await deps.workflowStarter.syncSchedule(item.request as SyncScheduleRequest);
+            } else if (item.op === 'delete' && typeof item.scheduleId === 'string') {
+              if (!deps.workflowStarter.deleteSchedule) continue;
+              await deps.workflowStarter.deleteSchedule(orgId, item.scheduleId);
+            } else {
+              continue;
+            }
+            drainedAny = true;
+            await withOrgTx(deps.pool, orgId, async client => {
+              const current = await client.query<{ value_json: unknown }>('SELECT value_json FROM fl_state_kv WHERE namespace=$1 AND key=$2 FOR UPDATE', [SCHEDULE_OUTBOX_NAMESPACE, entry.key]);
+              if (current.rows[0] && canonicalizeJson(current.rows[0].value_json) === snapshotJson) {
+                await client.query('DELETE FROM fl_state_kv WHERE namespace=$1 AND key=$2', [SCHEDULE_OUTBOX_NAMESPACE, entry.key]);
+              }
+            });
+          }
+          if (!drainedAny) return;
+        }
+      } finally {
+        if (lockClient) {
+          if (locked) {
+            try { await lockClient.query("SELECT pg_advisory_unlock(hashtextextended('flows-schedule-outbox:' || $1, 0))", [orgId]); } catch {}
+          }
+          try { lockClient.release(); } catch {}
+        }
+      }
+    };
+    const previous = outboxDrainQueues.get(orgId) ?? Promise.resolve();
+    const current = previous.catch(() => {}).then(runDrain);
+    outboxDrainQueues.set(orgId, current);
+    try {
+      await current;
+    } finally {
+      if (outboxDrainQueues.get(orgId) === current) outboxDrainQueues.delete(orgId);
     }
   };
   const limited = (maxSize: number) => {
@@ -536,10 +579,11 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       const flow = await client.query<{ id: string; active_version_id: string | null }>('SELECT id,active_version_id FROM fl_flows WHERE slug=$1', [c.req.param('slug')]);
       const row = flow.rows[0];
       if (!row) return null;
-      const version = row.active_version_id
-        ? await client.query<{ definition_json: ObjectValue }>('SELECT definition_json FROM fl_flow_versions WHERE flow_id=$1 AND id=$2', [row.id, row.active_version_id])
-        : await client.query<{ definition_json: ObjectValue }>('SELECT definition_json FROM fl_flow_versions WHERE flow_id=$1 ORDER BY version_num DESC LIMIT 1', [row.id]);
-      const embeddedPin = object(version.rows[0]?.definition_json?.pinData) && Object.hasOwn(version.rows[0].definition_json.pinData, nodeId);
+      const embeddedCheck = await client.query<{ has_pin: boolean }>(
+        "SELECT EXISTS (SELECT 1 FROM fl_flow_versions WHERE flow_id=$1 AND jsonb_typeof(definition_json->'pinData')='object' AND (definition_json->'pinData') ? $2) AS has_pin",
+        [row.id, nodeId],
+      );
+      const embeddedPin = embeddedCheck.rows[0]?.has_pin === true;
       if (embeddedPin) {
         const existing = await client.query<{ payload_json: unknown }>('SELECT payload_json FROM fl_pinned_data WHERE flow_id=$1 AND node_id=$2', [row.id, nodeId]);
         const alreadyCleared = existing.rows[0] !== undefined && isPinCleared(existing.rows[0].payload_json);
@@ -759,34 +803,31 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       const triggerEventId = `poll:${flowSlug}:${item.key}`;
       const runRecordId = randomUUID();
       const claimed = await withOrgTx(deps.pool, identity.orgId, async client => {
-        const res = await client.query<{ id: string; flow_version_id: string }>(
+        const res = await client.query<{ id: string; flow_version_id: string; trigger_payload_json: unknown; person_key: string | null; cancel_on_withdrawal: boolean }>(
           `INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,person_key,cancel_on_withdrawal)
            VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10)
            ON CONFLICT (org_id,workflow_id) DO UPDATE
-             SET flow_version_id=CASE WHEN fl_runs.status='start_failed' THEN EXCLUDED.flow_version_id ELSE fl_runs.flow_version_id END,
-                 run_id=EXCLUDED.run_id,status='pending',started_at=now(),finished_at=NULL,error_summary=NULL,
-                 trigger_payload_json=CASE WHEN fl_runs.status='start_failed' THEN EXCLUDED.trigger_payload_json ELSE fl_runs.trigger_payload_json END,
-                 person_key=CASE WHEN fl_runs.status='start_failed' THEN EXCLUDED.person_key ELSE fl_runs.person_key END,
-                 cancel_on_withdrawal=CASE WHEN fl_runs.status='start_failed' THEN EXCLUDED.cancel_on_withdrawal ELSE fl_runs.cancel_on_withdrawal END
+             SET run_id=EXCLUDED.run_id,status='pending',started_at=now(),finished_at=NULL,error_summary=NULL
              WHERE fl_runs.status='start_failed' OR (fl_runs.status='pending' AND fl_runs.started_at < now() - interval '60 seconds')
-           RETURNING id,flow_version_id`,
+           RETURNING id,flow_version_id,trigger_payload_json,person_key,cancel_on_withdrawal`,
           [runRecordId, identity.orgId, state.flow.id, state.flow.active_version_id, workflowId, `pending:${runRecordId}`, triggerEventId, JSON.stringify(item.payload), personKey(item.payload) ?? null, cancelOnWithdrawal(state.flow.definition_json)],
         );
         const row = res.rows[0];
         if (!row) return null;
+        const storedPayload = object(row.trigger_payload_json) ? row.trigger_payload_json : item.payload;
         if (row.flow_version_id === state.flow.active_version_id) {
-          return { id: row.id, versionId: row.flow_version_id, definition: state.flow.definition_json, subflows: state.subflows };
+          return { id: row.id, versionId: row.flow_version_id, definition: state.flow.definition_json, subflows: state.subflows, payload: storedPayload, person: row.person_key ?? personKey(storedPayload), cancel: row.cancel_on_withdrawal };
         }
         const pinned = await client.query<{ definition_json: ObjectValue }>('SELECT definition_json FROM fl_flow_versions WHERE flow_id=$1 AND id=$2', [state.flow.id, row.flow_version_id]);
         const def = pinned.rows[0]?.definition_json ?? state.flow.definition_json;
-        return { id: row.id, versionId: row.flow_version_id, definition: def, subflows: await resolveSubflowSnapshots(client, def) };
+        return { id: row.id, versionId: row.flow_version_id, definition: def, subflows: await resolveSubflowSnapshots(client, def), payload: storedPayload, person: row.person_key ?? personKey(storedPayload), cancel: row.cancel_on_withdrawal };
       });
       if (!claimed) { duplicates.push({ key: item.key, workflow_id: workflowId }); continue; }
       const claimedId = claimed.id;
       try {
         const run = await deps.workflowStarter.startWorkflow({
           workflowId, orgId: identity.orgId, flowId: state.flow.id, flowSlug, flowVersionId: claimed.versionId,
-          runRecordId: claimedId, definition: claimed.definition, ...(Object.keys(claimed.subflows).length > 0 ? { subflows: claimed.subflows } : {}), triggerEventId, event: item.payload, ...(personKey(item.payload) ? { personKey: personKey(item.payload) } : {}), cancelOnWithdrawal: cancelOnWithdrawal(claimed.definition),
+          runRecordId: claimedId, definition: claimed.definition, ...(Object.keys(claimed.subflows).length > 0 ? { subflows: claimed.subflows } : {}), triggerEventId, event: claimed.payload, ...(claimed.person ? { personKey: claimed.person } : {}), cancelOnWithdrawal: claimed.cancel,
         });
         if (run.workflowId !== workflowId || !nonempty(run.runId)) throw new Error('Invalid workflow starter result');
         await withOrgTx(deps.pool, identity.orgId, client => client.query("UPDATE fl_runs SET run_id=$2,status=CASE WHEN status='pending' THEN 'running' ELSE status END WHERE id=$1", [claimedId, run.runId]));
@@ -819,22 +860,26 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     });
     if (!flow) return unauthorized();
     const webhookSignature = c.req.header('x-archway-signature');
+    let verifiedSignature: { timestamp: number; matchedSignatureHex: string } | null = null;
     if (flow.webhook_secret_ref) {
       let secret: string | null = null; try { secret = await deps.webhookSecretResolver?.(flow.webhook_secret_ref, lookup.org_id) ?? null; } catch { return unauthorized(); }
-      if (!secret || !verifyWebhookSignature(raw, webhookSignature, secret, { nowSec: deps.nowSec?.() })) return unauthorized();
+      const checked = secret ? verifyWebhookSignatureDetailed(raw, webhookSignature, secret, { nowSec: deps.nowSec?.() }) : { ok: false as const };
+      if (!checked.ok) return unauthorized();
+      verifiedSignature = { timestamp: checked.timestamp, matchedSignatureHex: checked.matchedSignatureHex };
     }
     const limited = rateLimit('webhook', lookup.org_id); if (limited) return limited;
-    if (flow.webhook_secret_ref && webhookSignature) {
+    if (verifiedSignature) {
       const now = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
-      const sigDigest = sha256Hex(`${lookup.subscription_id}:${webhookSignature}`);
+      const sigDigest = sha256Hex(`${lookup.subscription_id}:${verifiedSignature.timestamp}:${verifiedSignature.matchedSignatureHex}`);
+      const expiresAtSec = Math.max(now + 301, verifiedSignature.timestamp + 301);
       const replayGuard = await withOrgTx(deps.pool, lookup.org_id, client => client.query(
         `INSERT INTO fl_dedupe_keys (org_id,scope,dedupe_key,metadata_json,created_at,expires_at)
-         VALUES ($1,'webhook_signature',$2,NULL,to_timestamp($3::double precision),to_timestamp($3::double precision + 300))
+         VALUES ($1,'webhook_signature',$2,NULL,to_timestamp($3::double precision),to_timestamp($4::double precision))
          ON CONFLICT (org_id,scope,dedupe_key) DO UPDATE
            SET created_at=EXCLUDED.created_at,expires_at=EXCLUDED.expires_at
            WHERE fl_dedupe_keys.expires_at IS NOT NULL AND fl_dedupe_keys.expires_at <= to_timestamp($3::double precision)
          RETURNING dedupe_key`,
-        [lookup.org_id, sigDigest, now],
+        [lookup.org_id, sigDigest, now, expiresAtSec],
       ));
       if (replayGuard.rowCount === 0) return c.json({ ok: false, error: 'duplicate_webhook_signature' }, 409);
     }
@@ -865,6 +910,11 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       }
       headers.set('X-Content-Type-Options', 'nosniff');
       headers.set('Content-Security-Policy', "default-src 'none'; sandbox");
+      const nullBodyStatus = response.status === 204 || response.status === 205 || response.status === 304;
+      if (nullBodyStatus) {
+        headers.delete('content-type');
+        return new Response(null, { status: response.status, headers });
+      }
       const isJsonBody = response.body !== null && response.body !== undefined && typeof response.body !== 'string';
       if (isJsonBody && !headers.has('content-type')) headers.set('content-type', 'application/json');
       const body = response.body === null || response.body === undefined ? null : typeof response.body === 'string' ? response.body : JSON.stringify(response.body);
@@ -988,35 +1038,34 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         try { if (current.rows[0].filter_ast !== null && !evaluateFilter(current.rows[0].filter_ast, event)) return { kind: 'skipped' as const }; } catch { return { kind: 'skipped' as const }; }
         const workflowId = `${ingress.orgId}:${flow.slug}:${eventId}`;
         const id = randomUUID();
-        const inserted = await client.query<{ id: string; flow_version_id: string }>(
+        const inserted = await client.query<{ id: string; flow_version_id: string; trigger_payload_json: unknown; person_key: string | null; cancel_on_withdrawal: boolean }>(
           `INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,person_key,cancel_on_withdrawal)
            VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10)
            ON CONFLICT (org_id,workflow_id) DO UPDATE
-             SET flow_version_id=CASE WHEN fl_runs.status='start_failed' THEN EXCLUDED.flow_version_id ELSE fl_runs.flow_version_id END,
-                 run_id=EXCLUDED.run_id,
+             SET run_id=EXCLUDED.run_id,
                  status='pending',
                  started_at=now(),
                  finished_at=NULL,
-                 error_summary=NULL,
-                 trigger_payload_json=CASE WHEN fl_runs.status='start_failed' THEN EXCLUDED.trigger_payload_json ELSE fl_runs.trigger_payload_json END,
-                 person_key=CASE WHEN fl_runs.status='start_failed' THEN EXCLUDED.person_key ELSE fl_runs.person_key END,
-                 cancel_on_withdrawal=CASE WHEN fl_runs.status='start_failed' THEN EXCLUDED.cancel_on_withdrawal ELSE fl_runs.cancel_on_withdrawal END
+                 error_summary=NULL
              WHERE fl_runs.status = 'start_failed'
                 OR (fl_runs.status = 'pending' AND fl_runs.started_at < now() - interval '60 seconds')
-           RETURNING id,flow_version_id`,
+           RETURNING id,flow_version_id,trigger_payload_json,person_key,cancel_on_withdrawal`,
           [id, ingress.orgId, flow.id, flow.active_version_id, workflowId, `pending:${id}`, eventId, JSON.stringify(event), personKey(event) ?? null, object(flow.definition_json.tenant) && object(flow.definition_json.tenant.consentPolicy) && flow.definition_json.tenant.consentPolicy.cancelOnWithdrawal === true],
         );
         if (!inserted.rows[0]) return { kind: 'duplicate' as const, slug: flow.slug, workflowId };
-        const effectiveVersionId = inserted.rows[0].flow_version_id;
+        const row = inserted.rows[0];
+        const effectiveVersionId = row.flow_version_id;
         let effectiveDefinition = flow.definition_json;
         if (effectiveVersionId !== flow.active_version_id) {
           const pinned = await client.query<{ definition_json: ObjectValue }>('SELECT definition_json FROM fl_flow_versions WHERE flow_id=$1 AND id=$2', [flow.id, effectiveVersionId]);
           if (pinned.rows[0]?.definition_json) effectiveDefinition = pinned.rows[0].definition_json;
         }
+        const storedEvent = object(row.trigger_payload_json) ? row.trigger_payload_json : event;
         const subflows = await resolveSubflowSnapshots(client, effectiveDefinition);
         return {
-          kind: 'claimed' as const, id: inserted.rows[0].id, workflowId,
+          kind: 'claimed' as const, id: row.id, workflowId,
           flowId: flow.id, slug: flow.slug, versionId: effectiveVersionId, definition: effectiveDefinition, subflows,
+          event: storedEvent, person: row.person_key ?? personKey(storedEvent), cancel: row.cancel_on_withdrawal,
         };
       });
       if (claim.kind === 'skipped') continue;
@@ -1025,7 +1074,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         const run = await deps.workflowStarter.startWorkflow({
           workflowId: claim.workflowId, orgId: ingress.orgId, runRecordId: claim.id,
           flowId: claim.flowId, flowSlug: claim.slug, flowVersionId: claim.versionId,
-          definition: claim.definition, ...(Object.keys(claim.subflows).length > 0 ? { subflows: claim.subflows } : {}), triggerEventId: eventId, event, ...(personKey(event) ? { personKey: personKey(event) } : {}), cancelOnWithdrawal: object(claim.definition.tenant) && object(claim.definition.tenant.consentPolicy) && claim.definition.tenant.consentPolicy.cancelOnWithdrawal === true,
+          definition: claim.definition, ...(Object.keys(claim.subflows).length > 0 ? { subflows: claim.subflows } : {}), triggerEventId: eventId, event: claim.event, ...(claim.person ? { personKey: claim.person } : {}), cancelOnWithdrawal: claim.cancel,
         });
         if (run.workflowId !== claim.workflowId || !nonempty(run.runId)) throw new Error('Invalid workflow starter result');
         await withOrgTx(deps.pool, ingress.orgId, client => client.query("UPDATE fl_runs SET run_id=$2,status=CASE WHEN status='pending' THEN 'running' ELSE status END WHERE id=$1", [claim.id, run.runId]));
@@ -1202,6 +1251,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const runId = body.run_id;
     const triggerEventId = nonempty(body.trigger_event_id) ? body.trigger_event_id : workflowId;
     const triggerPayload = body.trigger_payload_json !== undefined ? body.trigger_payload_json : { type: 'schedule' };
+    const explicitPerson = nonempty(body.person_key) ? body.person_key : null;
+    const resolvedPerson = explicitPerson ?? (object(triggerPayload) ? (personKey(triggerPayload) ?? null) : null);
     const registered = await withOrgTx(deps.pool, orgId, async client => {
       const target = await client.query<{ flow_id: string; definition_json: ObjectValue }>(
         'SELECT f.id AS flow_id,v.definition_json FROM fl_flows f JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id WHERE f.slug=$1 AND v.id=$2',
@@ -1214,7 +1265,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
          VALUES ($1,$2,$3,$4,$5,$6,'running',$7,$8,$9,$10)
          ON CONFLICT (org_id,workflow_id) DO NOTHING
          RETURNING id`,
-        [newId, orgId, target.rows[0].flow_id, flowVersionId, workflowId, runId, triggerEventId, JSON.stringify(triggerPayload), object(triggerPayload) ? (personKey(triggerPayload) ?? null) : null, cancelOnWithdrawal(target.rows[0].definition_json)],
+        [newId, orgId, target.rows[0].flow_id, flowVersionId, workflowId, runId, triggerEventId, JSON.stringify(triggerPayload), resolvedPerson, cancelOnWithdrawal(target.rows[0].definition_json) || explicitPerson !== null],
       );
       if (inserted.rows[0]) return inserted.rows[0].id;
       const existing = await client.query<{ id: string }>('SELECT id FROM fl_runs WHERE workflow_id=$1', [workflowId]);
@@ -1275,8 +1326,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         }
         savedStep = step.rows[0];
         if (record.run_status === undefined && record.run_finished_at === undefined && record.run_error_summary === undefined) continue;
-        const finishedAt = record.run_finished_at ?? (record.run_status !== undefined ? record.finished_at : null) ?? null;
-        const summary = record.run_error_summary ?? (record.run_status !== undefined ? record.error_summary : null) ?? null;
+        const runTerminal = record.run_status === 'succeeded' || record.run_status === 'failed' || record.run_status === 'cancelled';
+        const finishedAt = record.run_finished_at ?? (runTerminal ? record.finished_at : null) ?? null;
+        const summary = record.run_error_summary ?? (runTerminal ? record.error_summary : null) ?? null;
         if (lockedRunStatus !== undefined && lockedRunStatus === record.run_status && finishedAt === null && summary === null) continue;
         const updated = await client.query<{ status: string; error_summary: string | null }>(
           "UPDATE fl_runs SET status=COALESCE($2,status),finished_at=COALESCE($3::timestamptz,finished_at),error_summary=COALESCE($4,error_summary) WHERE id=$1 AND status NOT IN ('succeeded','failed','cancelled') AND (status <> 'running' OR $2 IS DISTINCT FROM 'pending') RETURNING status,error_summary",

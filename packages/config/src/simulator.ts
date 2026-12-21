@@ -20,6 +20,52 @@ export interface DryRunSimulationResult { readonly ok: boolean; readonly dryRun:
 const isRecord = (value: unknown): value is RecordValue => value !== null && typeof value === 'object' && !Array.isArray(value);
 const forbidden = new Set(['__proto__', 'prototype', 'constructor']);
 class UnsafeSimulationData extends Error {}
+function jsonRank(value: unknown): number {
+  if (typeof value === 'boolean') return 0;
+  if (typeof value === 'number') return 1;
+  if (typeof value === 'string') return 2;
+  if (Array.isArray(value)) return 3;
+  if (isRecord(value)) return 4;
+  return 5;
+}
+function compareJsonValues(a: unknown, b: unknown): number {
+  const x = a === undefined ? null : a;
+  const y = b === undefined ? null : b;
+  const rx = jsonRank(x);
+  const ry = jsonRank(y);
+  if (rx !== ry) return rx - ry;
+  if (rx === 0) return Number(x) - Number(y);
+  if (rx === 1) return (x as number) < (y as number) ? -1 : (x as number) > (y as number) ? 1 : 0;
+  if (rx === 2) return (x as string) < (y as string) ? -1 : (x as string) > (y as string) ? 1 : 0;
+  if (rx === 3) {
+    const ax = x as unknown[]; const ay = y as unknown[];
+    const len = Math.min(ax.length, ay.length);
+    for (let i = 0; i < len; i++) {
+      const cmp = compareJsonValues(ax[i], ay[i]);
+      if (cmp !== 0) return cmp;
+    }
+    return ax.length - ay.length;
+  }
+  if (rx === 4) {
+    const ox = x as RecordValue; const oy = y as RecordValue;
+    const kx = Object.keys(ox).sort(); const ky = Object.keys(oy).sort();
+    const len = Math.min(kx.length, ky.length);
+    for (let i = 0; i < len; i++) {
+      const kcmp = kx[i]! < ky[i]! ? -1 : kx[i]! > ky[i]! ? 1 : 0;
+      if (kcmp !== 0) return kcmp;
+      const vcmp = compareJsonValues(ox[kx[i]!], oy[ky[i]!]);
+      if (vcmp !== 0) return vcmp;
+    }
+    return kx.length - ky.length;
+  }
+  return 0;
+}
+function compareWithNullsLast(a: unknown, b: unknown, direction: number): number {
+  const x = a === undefined ? null : a;
+  const y = b === undefined ? null : b;
+  if (direction < 0 && x !== null && y !== null) return compareJsonValues(y, x);
+  return compareJsonValues(x, y);
+}
 
 function expression(source: string, context: RecordValue): unknown {
   if (!source.trim() || source.length > 2048) throw new Error('Invalid expression');
@@ -161,6 +207,8 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           ? (typeof node.path === 'string' ? readPath(sourceValue, node.path) : typeof node.field === 'string' ? readPath(sourceValue, node.field) : sourceValue)
           : input(node.field ?? node.items ?? node.path);
         const list = Array.isArray(rawList) ? rawList : [];
+        const maxItems = node.maxItems === undefined ? 10_000 : Math.trunc(Number(node.maxItems));
+        if (!Number.isSafeInteger(maxItems) || maxItems < 0 || maxItems > 10_000 || list.length > maxItems) throw new Error('ItemLimitExceeded');
         output = list.map(item => {
           if (!Object.keys(parents).length) return item;
           const values = isRecord(item) ? item : { item };
@@ -177,7 +225,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           output = list.map((value, index) => ({ value, index })).sort((a, b) => {
             for (const spec of keys) {
               const x = field(spec.by, a.value); const y = field(spec.by, b.value);
-              const cmp = (x === y ? 0 : x === undefined || x === null ? -1 : y === undefined || y === null ? 1 : (x as string) < (y as string) ? -1 : 1) * spec.direction;
+              const cmp = compareWithNullsLast(x, y, spec.direction);
               if (cmp !== 0) return cmp;
             }
             return a.index - b.index;
@@ -236,11 +284,11 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
             const nonNull = rawValues.filter(v => v !== null && v !== undefined);
             if (op === 'count') return targetField === undefined ? rows.length : nonNull.length;
             if (op === 'collect') return aggSpec.skipNulls === true ? nonNull : rawValues;
+            if (op === 'min') return nonNull.length ? nonNull.reduce((a, b) => compareJsonValues(a, b) <= 0 ? a : b) : null;
+            if (op === 'max') return nonNull.length ? nonNull.reduce((a, b) => compareJsonValues(a, b) >= 0 ? a : b) : null;
             const nums = nonNull.map(Number).filter(Number.isFinite);
             if (op === 'sum') return nums.reduce((a, b) => a + b, 0);
             if (op === 'avg') return nums.length ? nums.reduce((a, b) => a + b, 0) / nums.length : null;
-            if (op === 'min') return nums.length ? nums.reduce((a, b) => Math.min(a, b)) : null;
-            if (op === 'max') return nums.length ? nums.reduce((a, b) => Math.max(a, b)) : null;
             return null;
           };
           output = computeAgg(list, spec);
@@ -250,19 +298,30 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           const left = array(node.a ?? node.left ?? node.datasetA ?? node.sourceA);
           const right = array(node.b ?? node.right ?? node.datasetB ?? node.sourceB);
           const by = node.keyField ?? node.key ?? node.by ?? node.joinKey;
-          const leftEntries = left.map(item => ({ rawKey: field(by, item), canonicalKey: key(field(by, item)), item }));
-          const rightMap = new Map(right.map(item => [key(field(by, item)), item]));
-          const leftMap = new Map(leftEntries.map(entry => [entry.canonicalKey, entry.item]));
-          const only_in_a = leftEntries.filter(entry => !rightMap.has(entry.canonicalKey)).map(entry => entry.item);
-          const only_in_b = right.filter(item => !leftMap.has(key(field(by, item))));
+          const indexDataset = (rows: unknown[]) => {
+            const indexed = new Map<string, { rawKey: unknown; item: unknown }>();
+            for (const item of rows) {
+              const rawKey = field(by, item);
+              if (rawKey === undefined || rawKey === null) throw new Error('MissingPath');
+              const canonicalKey = key(rawKey);
+              if (indexed.has(canonicalKey)) throw new Error('DuplicateKey');
+              indexed.set(canonicalKey, { rawKey, item });
+            }
+            return indexed;
+          };
+          const leftMap = indexDataset(left);
+          const rightMap = indexDataset(right);
+          const only_in_a: unknown[] = [];
           const same: unknown[] = [];
           const changed: Array<{ key: unknown; before: unknown; after: unknown }> = [];
-          for (const entry of leftEntries) {
-            if (!rightMap.has(entry.canonicalKey)) continue;
-            const after = rightMap.get(entry.canonicalKey);
-            if (key(entry.item) === key(after)) same.push(entry.item);
-            else changed.push({ key: entry.rawKey, before: entry.item, after });
+          for (const [canonicalKey, leftEntry] of [...leftMap.entries()].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
+            const rightEntry = rightMap.get(canonicalKey);
+            if (!rightEntry) { only_in_a.push(leftEntry.item); continue; }
+            rightMap.delete(canonicalKey);
+            if (key(leftEntry.item) === key(rightEntry.item)) same.push(leftEntry.item);
+            else changed.push({ key: leftEntry.rawKey, before: leftEntry.item, after: rightEntry.item });
           }
+          const only_in_b = [...rightMap.entries()].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([, entry]) => entry.item);
           output = { only_in_a, only_in_b, same, changed };
         }
       } else if (node.type === 'respond_to_webhook') {

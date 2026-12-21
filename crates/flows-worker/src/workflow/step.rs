@@ -17,6 +17,7 @@ use temporalio_sdk::{
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub(super) const BATCH_V1_REPLAY_PATCH: &str = "flows-runtime-batch-v1";
+const STEP_TIMING_V1_PATCH: &str = "flows-step-timing-v1";
 
 #[derive(Default)]
 pub(super) struct StepBuffer {
@@ -131,26 +132,36 @@ impl<'a> Step<'a> {
         if let Some(value) = fields.get_mut("output_json") {
             crate::control_plane::sanitize_output(value);
         }
-        if let Some(started) = self.started_at
-            && let Ok(ts) = OffsetDateTime::from(started).format(&Rfc3339)
-        {
-            fields.insert("started_at".into(), Value::String(ts));
-        }
-        if (matches!(status, "succeeded" | "failed" | "cancelled")
-            || matches!(run_status, "succeeded" | "failed" | "cancelled"))
-            && let Some(finished) = ctx.workflow_time()
-        {
-            if let Ok(ts) = OffsetDateTime::from(finished).format(&Rfc3339) {
-                fields.insert("finished_at".into(), Value::String(ts));
+        let run_terminal = matches!(run_status, "succeeded" | "failed" | "cancelled");
+        if ctx.patched(STEP_TIMING_V1_PATCH) {
+            if let Some(started) = self.started_at
+                && let Ok(ts) = OffsetDateTime::from(started).format(&Rfc3339)
+            {
+                fields.insert("started_at".into(), Value::String(ts));
             }
-            if let Some(started) = self.started_at {
-                let duration_ms = finished
-                    .duration_since(started)
-                    .unwrap_or_default()
-                    .as_millis()
-                    .min(i64::MAX as u128) as i64;
-                fields.insert("duration_ms".into(), json!(duration_ms));
+            if (matches!(status, "succeeded" | "failed" | "cancelled") || run_terminal)
+                && let Some(finished) = ctx.workflow_time()
+            {
+                if let Ok(ts) = OffsetDateTime::from(finished).format(&Rfc3339) {
+                    fields.insert("finished_at".into(), Value::String(ts.clone()));
+                    if run_terminal {
+                        fields.insert("run_finished_at".into(), Value::String(ts));
+                    }
+                }
+                if let Some(started) = self.started_at {
+                    let duration_ms = finished
+                        .duration_since(started)
+                        .unwrap_or_default()
+                        .as_millis()
+                        .min(i64::MAX as u128) as i64;
+                    fields.insert("duration_ms".into(), json!(duration_ms));
+                }
             }
+        } else if run_terminal {
+            let timestamp = ctx
+                .workflow_time()
+                .and_then(|t| OffsetDateTime::from(t).format(&Rfc3339).ok());
+            fields.insert("finished_at".into(), timestamp.into());
         }
         if !ctx.patched(BATCH_V1_REPLAY_PATCH) {
             let record = StepRecord {

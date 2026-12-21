@@ -190,7 +190,7 @@ impl BatchInput {
         let batch = Self {
             run: FlowRunInput {
                 record_steps: Some(false),
-                register_run: Some(false),
+                register_run: None,
                 ..run.clone()
             },
             profile: profile.to_owned(),
@@ -538,13 +538,11 @@ impl<W: State> Execution<'_, W> {
             .and_then(Value::as_bool)
             .unwrap_or(false)
             || self.ctx.state(|s| s.flow().cancel_on_withdrawal);
-        if !wait
-            && child_cancel
-            && self.run.record_steps != Some(false)
-            && self.ctx.patched(super::REGISTER_RUN_V1_PATCH)
-        {
-            input.record_steps = Some(true);
+        if !wait && child_cancel && self.ctx.patched(super::REGISTER_RUN_V1_PATCH) {
             input.register_run = Some(true);
+            if self.run.record_steps != Some(false) {
+                input.record_steps = Some(true);
+            }
         }
         let id = self.scope.id(self.ctx.workflow_id(), step.id, "subflow");
         let opts = child_options(id.clone(), &self.cancel, wait, child_cancel);
@@ -626,7 +624,7 @@ fn subflow_input(
         org_runner_queues: run.org_runner_queues.clone(),
         subflows,
         record_steps: Some(false),
-        register_run: Some(false),
+        register_run: None,
         person_key: run.person_key.clone(),
         replay: None,
     };

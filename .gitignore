@@ -8,3 +8,4 @@ pkg/
 *.log
 .DS_Store
 coverage/
+.flows-blobs/

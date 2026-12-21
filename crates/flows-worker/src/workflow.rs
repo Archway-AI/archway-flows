@@ -61,7 +61,7 @@ pub struct FlowRunInput {
     pub subflows: BTreeMap<String, Value>,
     #[serde(default)]
     pub record_steps: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub register_run: Option<bool>,
     #[serde(default)]
     pub agent_task_queue: Option<String>,
@@ -345,16 +345,14 @@ impl FlowRun {
             .state_mut(|s| s.input.take())
             .ok_or_else(|| termination("INVALID_DEFINITION"))?;
         input.validate_org().map_err(termination)?;
-        if input.register_run == Some(true)
-            && input.record_steps != Some(false)
-            && ctx.patched(REGISTER_RUN_V1_PATCH)
-        {
+        if input.register_run == Some(true) && ctx.patched(REGISTER_RUN_V1_PATCH) {
             let register = crate::activities::RegisterRunInput {
                 org_id: input.org_id.clone(),
                 flow_slug: input.flow_slug.clone(),
                 flow_version_id: input.flow_version_id.clone(),
                 trigger_event_id: input.run_record_id.clone(),
                 trigger_payload: input.trigger_event.clone(),
+                person_key: input.person_key.clone(),
             };
             let mut opts = input.options(None);
             opts.cancellation_token = Some(WorkflowCancellationToken::new());

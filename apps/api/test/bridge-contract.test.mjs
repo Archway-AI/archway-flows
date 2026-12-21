@@ -185,6 +185,10 @@ test('real TS API HttpWorkflowStarter <-> Rust flows-worker bridge sync webhook 
   });
   let workerStderr = '';
   workerProc.stderr.on('data', chunk => { workerStderr += chunk.toString(); });
+  const workerExit = new Promise(resolve => {
+    if (workerProc.exitCode !== null || workerProc.signalCode !== null) resolve();
+    else workerProc.once('exit', resolve);
+  });
 
   try {
     await waitReady(`http://127.0.0.1:${apiPort}/healthz`);
@@ -228,8 +232,10 @@ test('real TS API HttpWorkflowStarter <-> Rust flows-worker bridge sync webhook 
     assert.equal(mcpRun.status, 'succeeded');
     assert.ok(steps.some(s => s.node_id === 'shape' && s.status === 'succeeded' && (s.duration_ms === null || s.duration_ms >= 0)));
   } finally {
-    workerProc.kill('SIGTERM');
-    await new Promise(resolve => workerProc.once('exit', resolve));
+    if (workerProc.exitCode === null && workerProc.signalCode === null) {
+      workerProc.kill('SIGTERM');
+    }
+    await workerExit;
     apiServer.close();
     rmSync(blobDir, { recursive: true, force: true });
   }

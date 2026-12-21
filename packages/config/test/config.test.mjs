@@ -390,6 +390,17 @@ test('simulation continues routed errors, validates webhook names and handles la
   assert.equal(parity.ok, true);
   assert.deepEqual(parity.steps[0].output, [{ id: 'A' }]);
   assert.equal(parity.steps[1].output, 1);
+
+  const nullSort = await simulateFlowDryRun({ ...base, nodes: [{ id: 's', type: 'sort', items: { $expr: 'trigger.rows' }, field: 'n', direction: 'asc' }], edges: [{ from: 'start', port: 'out', to: 's' }] }, { triggerPayload: { rows: [{ n: null }, { n: 2 }, { n: 1 }] } });
+  assert.deepEqual(nullSort.steps[0].output, [{ n: 1 }, { n: 2 }, { n: null }]);
+  const strMin = await simulateFlowDryRun({ ...base, nodes: [{ id: 'm', type: 'aggregate', items: { $expr: 'trigger.words' }, op: 'min' }], edges: [{ from: 'start', port: 'out', to: 'm' }] }, { triggerPayload: { words: ['pear', 'apple', 'mango'] } });
+  assert.equal(strMin.steps[0].output, 'apple');
+  const dupCmp = await simulateFlowDryRun({ ...base, nodes: [{ id: 'c', type: 'compare_datasets', a: { $expr: 'trigger.a' }, b: { $expr: 'trigger.b' }, keyField: 'id' }], edges: [{ from: 'start', port: 'out', to: 'c' }] }, { triggerPayload: { a: [{ id: 1 }, { id: 1 }], b: [] } });
+  assert.equal(dupCmp.ok, false);
+  assert.match(dupCmp.error, /DuplicateKey/);
+  const maxSplit = await simulateFlowDryRun({ ...base, nodes: [{ id: 'sp', type: 'split_out', input: { $expr: 'trigger' }, path: 'rows', maxItems: 1 }], edges: [{ from: 'start', port: 'out', to: 'sp' }] }, { triggerPayload: { rows: [1, 2] } });
+  assert.equal(maxSplit.ok, false);
+  assert.match(maxSplit.error, /ItemLimitExceeded/);
   for (const n of [0,-1,1.5]) {
     const parallel = {...base,nodes:[{id:'fork',type:'parallel'},{id:'left',type:'noop',output:'left'},{id:'right',type:'noop',output:'right'},{id:'join',type:'merge',strategy:'n_of',n}],edges:[{from:'start',port:'out',to:'fork'},{from:'fork',port:'out',to:'left'},{from:'fork',port:'out',to:'right'},{from:'left',port:'out',to:'join'},{from:'right',port:'out',to:'join'}]};
     const outcome = await simulateFlowDryRun(parallel); assert.equal(outcome.ok,true); assert.deepEqual(outcome.steps.find(s=>s.nodeId==='join').output.branches,['left','right']);

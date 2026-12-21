@@ -116,14 +116,24 @@ impl PartitionBlobInput {
             return Err(DataError::ItemLimitExceeded);
         }
         let count = rows.len();
-        let cap = threshold.min(DEFAULT_EXTERNALIZE_THRESHOLD_BYTES);
+        let mut inline_budget = threshold.min(DEFAULT_EXTERNALIZE_THRESHOLD_BYTES);
         let mut batches = Vec::with_capacity(count.div_ceil(self.batch_size));
         for chunk in rows.chunks(self.batch_size) {
             let chunk_val = Value::Array(chunk.to_vec());
-            let stored = externalize_if_large(store, &self.org_id, chunk_val, cap).await?;
+            let stored = match flows_data::bounded_json_size(&chunk_val, inline_budget)? {
+                Some(bytes) => {
+                    inline_budget = inline_budget.saturating_sub(bytes);
+                    chunk_val
+                }
+                None => externalize_if_large(store, &self.org_id, chunk_val, 0).await?,
+            };
             batches.push(stored);
         }
-        Ok(PartitionBlobOutput { count, batches })
+        let output = PartitionBlobOutput { count, batches };
+        if flows_data::bounded_json_size(&output, 512 * 1024)?.is_none() {
+            return Err(DataError::ByteLimitExceeded);
+        }
+        Ok(output)
     }
 }
 
@@ -189,12 +199,14 @@ pub(crate) fn data_code(error: &DataError) -> &'static str {
         }
         DataError::MissingPath => "MISSING_PATH",
         DataError::DuplicateKey => "DUPLICATE_KEY",
+        DataError::BackendUnavailable => "DEDUPE_BACKEND_UNAVAILABLE",
         _ => "DATA_ERROR",
     }
 }
 
 pub(super) fn data_error(error: DataError) -> ActivityError {
-    failure(data_code(&error), true)
+    let retryable = matches!(error, DataError::BackendUnavailable);
+    failure(data_code(&error), !retryable)
 }
 
 pub(super) async fn hydrate(

@@ -356,6 +356,7 @@ impl ControlPlaneClient {
         run_id: &str,
         trigger_event_id: &str,
         mut trigger_payload: Value,
+        person_key: Option<&str>,
     ) -> Result<String, ControlPlaneError> {
         if self.secret.is_empty()
             || org_id.trim().is_empty()
@@ -368,7 +369,7 @@ impl ControlPlaneClient {
         }
         sanitize_output(&mut trigger_payload);
         let path = "/internal/runs/register";
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "org_id": org_id,
             "flow_slug": flow_slug,
             "flow_version_id": flow_version_id,
@@ -377,6 +378,9 @@ impl ControlPlaneClient {
             "trigger_event_id": trigger_event_id,
             "trigger_payload_json": trigger_payload,
         });
+        if let Some(person) = person_key.filter(|p| !p.trim().is_empty()) {
+            payload["person_key"] = Value::String(person.to_owned());
+        }
         let bytes = serde_json::to_vec(&payload).map_err(|_| ControlPlaneError::InvalidRequest)?;
         let signature = sign_internal_request(&self.secret, "POST", path, &bytes, unix_secs_now());
         let response = self
@@ -455,6 +459,20 @@ impl ControlPlaneDedupeStore {
     }
 }
 
+fn map_dedupe_error(error: ControlPlaneError) -> DataError {
+    match error {
+        ControlPlaneError::Transport => DataError::BackendUnavailable,
+        ControlPlaneError::Rejected(status)
+            if status.is_server_error()
+                || status == StatusCode::TOO_MANY_REQUESTS
+                || status == StatusCode::REQUEST_TIMEOUT =>
+        {
+            DataError::BackendUnavailable
+        }
+        ControlPlaneError::InvalidRequest | ControlPlaneError::Rejected(_) => DataError::InvalidKey,
+    }
+}
+
 #[async_trait]
 impl DedupeStore for ControlPlaneDedupeStore {
     async fn check_and_mark(
@@ -468,7 +486,7 @@ impl DedupeStore for ControlPlaneDedupeStore {
             .client
             .check_and_mark_dedupe(org_id, scope_key, key_hash, ttl_sec, None)
             .await
-            .map_err(|_| DataError::InvalidKey)?;
+            .map_err(map_dedupe_error)?;
         Ok(if duplicate {
             DedupeDecision::Duplicate
         } else {
@@ -488,7 +506,7 @@ impl DedupeStore for ControlPlaneDedupeStore {
             .client
             .check_and_mark_dedupe(org_id, scope_key, key_hash, ttl_sec, Some(owner_id))
             .await
-            .map_err(|_| DataError::InvalidKey)?;
+            .map_err(map_dedupe_error)?;
         Ok(if duplicate {
             DedupeDecision::Duplicate
         } else {
