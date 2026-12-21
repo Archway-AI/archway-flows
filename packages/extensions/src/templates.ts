@@ -23,6 +23,12 @@ export interface FlowTemplateDescriptor {
   readonly definition: FlowDefinition;
 }
 
+function deepFreeze(value: unknown): void {
+  if (value === null || typeof value !== 'object') return;
+  for (const child of Object.values(value)) deepFreeze(child);
+  Object.freeze(value);
+}
+
 export const FLOW_TEMPLATES: readonly FlowTemplateDescriptor[] = [
   { definition: orderHold, category: 'Commerce', apps: ['commerce', 'slack'], tags: ['fulfillment', 'approval'] },
   { definition: restock, category: 'Commerce', apps: ['commerce'], tags: ['inventory', 'webhook'] },
@@ -46,6 +52,11 @@ export const FLOW_TEMPLATES: readonly FlowTemplateDescriptor[] = [
   tags,
   definition: definition as FlowDefinition,
 }));
+deepFreeze(FLOW_TEMPLATES);
+
+export function listFlowTemplates(): FlowTemplateDescriptor[] {
+  return FLOW_TEMPLATES.map(template => structuredClone(template));
+}
 
 export function getFlowTemplate(slug: string): FlowTemplateDescriptor | undefined {
   const template = FLOW_TEMPLATES.find(entry => entry.slug === slug);

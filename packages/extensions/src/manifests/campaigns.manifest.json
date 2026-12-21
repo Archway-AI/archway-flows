@@ -14,7 +14,8 @@
         "type": "object",
         "properties": {
           "campaign_id": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 128
           },
           "sent_count": {
             "type": "integer",
@@ -48,7 +49,8 @@
         "type": "object",
         "properties": {
           "campaign_id": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 128
           },
           "bounce_rate_bps": {
             "type": "integer",
@@ -97,7 +99,8 @@
         "type": "object",
         "properties": {
           "segment_id": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 128
           },
           "member_count": {
             "type": "integer",
@@ -139,7 +142,8 @@
         "type": "object",
         "properties": {
           "campaign_id": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 128
           }
         },
         "required": [
@@ -151,7 +155,8 @@
         "type": "object",
         "properties": {
           "campaign_id": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 128
           },
           "status": {
             "type": "string"
@@ -174,7 +179,8 @@
         "type": "object",
         "properties": {
           "segment_id": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 128
           }
         },
         "required": [
@@ -186,7 +192,8 @@
         "type": "object",
         "properties": {
           "segment_id": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 128
           },
           "member_count": {
             "type": "integer",
@@ -212,10 +219,12 @@
         "type": "object",
         "properties": {
           "template_id": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 128
           },
           "profile_id": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 128
           }
         },
         "required": [
@@ -248,10 +257,16 @@
         "type": "object",
         "properties": {
           "campaign_id": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 128
           },
           "reason": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "deliverability_alert",
+              "guardrail_breached",
+              "manual"
+            ]
           }
         },
         "required": [
@@ -278,16 +293,18 @@
     {
       "id": "campaigns.enroll_journey",
       "title": "Enroll in Journey",
-      "description": "Request that JourneyEngine enroll a profile in an existing journey.",
+      "description": "Request enrollment in an existing journey. JourneyEngine enforces person-scoped eligibility, consent, and frequency caps.",
       "toolOrOperation": "campaigns_enroll_journey",
       "inputSchema": {
         "type": "object",
         "properties": {
           "journey_id": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 128
           },
           "profile_id": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 128
           }
         },
         "required": [

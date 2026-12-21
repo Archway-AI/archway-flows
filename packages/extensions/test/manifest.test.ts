@@ -66,27 +66,59 @@ test('Campaigns, Convert and Helpdesk register their refresh queries and action 
   assert.deepEqual(tools.helpdesk_send_reply?.inputSchema.required, ['ticket_id', 'reply_text']);
 });
 
-test('estate object schemas are closed and basis points are integers between 0 and 10000', () => {
-  function inspect(schema: unknown): void {
+test('Campaigns, Convert and Helpdesk enforce pause reasons and text limits', () => {
+  const registry = createEstateExtensionRegistry();
+  for (const [action, id] of [
+    ['campaigns.pause_campaign', 'campaign_id'],
+    ['convert.pause_experiment', 'experiment_id'],
+  ] as const) {
+    const { inputSchema } = registry.getAction(action)!;
+    for (const reason of ['deliverability_alert', 'guardrail_breached', 'manual']) {
+      assert.ok(matchesJsonSchema({ [id]: 'id_1', reason }, inputSchema), action);
+    }
+    assert.equal(matchesJsonSchema({ [id]: 'id_1', reason: 'other' }, inputSchema), false, action);
+  }
+  for (const [action, target, field, limit] of [
+    ['convert.notify_owner', { experiment_id: 'exp_1' }, 'message', 500],
+    ['helpdesk.add_internal_note', { ticket_id: 'ticket_1' }, 'note', 2000],
+    ['helpdesk.send_reply', { ticket_id: 'ticket_1' }, 'reply_text', 4000],
+  ] as const) {
+    const { inputSchema } = registry.getAction(action)!;
+    const text = 'x'.repeat(limit);
+    assert.ok(matchesJsonSchema({ ...target, [field]: text }, inputSchema), action);
+    assert.equal(matchesJsonSchema({ ...target, [field]: text + 'x' }, inputSchema), false, action);
+  }
+});
+
+test('estate schemas enforce closed objects, ID limits, nonnegative counts and basis point ranges', () => {
+  function inspect(schema: unknown, app: string): void {
     if (!isObject(schema)) return;
     if (schema.type === 'object') assert.equal(schema.additionalProperties, false);
     if (isObject(schema.properties)) {
       for (const [key, property] of Object.entries(schema.properties)) {
+        assert.ok(isObject(property));
         if (key.endsWith('_bps')) {
-          assert.ok(isObject(property));
           for (const value of [0, 10000]) assert.ok(matchesJsonSchema(value, property), key);
           for (const value of [-1, 0.5, 10001]) assert.equal(matchesJsonSchema(value, property), false, key);
         }
-        inspect(property);
+        if (key.endsWith('_count')) {
+          assert.ok(matchesJsonSchema(0, property), key);
+          for (const value of [-1, 0.5]) assert.equal(matchesJsonSchema(value, property), false, key);
+        }
+        if (key.endsWith('_id') && ['campaigns', 'convert', 'helpdesk'].includes(app)) {
+          assert.ok(matchesJsonSchema('x'.repeat(128), property), key);
+          assert.equal(matchesJsonSchema('x'.repeat(129), property), false, key);
+        }
+        inspect(property, app);
       }
     }
-    inspect(schema.items);
+    inspect(schema.items, app);
   }
   for (const manifest of BUILTIN_ESTATE_MANIFESTS) {
-    for (const trigger of manifest.triggers) inspect(trigger.propertiesSchema);
+    for (const trigger of manifest.triggers) inspect(trigger.propertiesSchema, manifest.appSlug);
     for (const tool of [...manifest.queries, ...manifest.actions]) {
-      inspect(tool.inputSchema);
-      inspect(tool.outputSchema);
+      inspect(tool.inputSchema, manifest.appSlug);
+      inspect(tool.outputSchema, manifest.appSlug);
     }
   }
   const alert = createEstateExtensionRegistry().getTriggerByEventName('deliverability_alert')!;
@@ -157,7 +189,7 @@ test('registry exports isolated metadata and detects cross-app collisions', () =
   assert.equal(registry.getTriggerByEventName('order_created')?.refreshQueryId,'commerce.get_order');
   assert.ok(registry.getAction('reviews.publish_review'));
   assert.equal(registry.getPicker('commerce.locations')?.labelPath,'name');
-  assert.equal(registry.exportPaletteMetadata().triggers.length, 18);
+  assert.equal(registry.exportPaletteMetadata().triggers.length, 19);
   const tools = registry.exportConnectToolDescriptors();
   assert.equal(tools.commerce_get_order?.kind,'query');
   assert.equal(registry.exportKernelToolSchemas().commerce_get_order?.name,'commerce_get_order');

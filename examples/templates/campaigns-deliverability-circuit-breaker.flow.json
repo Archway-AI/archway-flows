@@ -34,7 +34,7 @@
       "id": "get_campaign",
       "type": "query",
       "tool": "campaigns_get_campaign",
-      "schemaHash": "sha256:6e96268ea1f641c5b784031c25dc4dbd66206daee87e35b737de1400aad78ab8",
+      "schemaHash": "sha256:f0b307b42cb44e2892b5bc02fdb8640829914a4f8be0127ad278bc6edc489bad",
       "sideEffects": "none",
       "args": {
         "campaign_id": {
@@ -56,7 +56,7 @@
       "type": "approval",
       "ledgerAction": "campaigns.pause.campaign",
       "governedTool": "campaigns_pause_campaign",
-      "governedSchemaHash": "sha256:f7ef6ad4e2924450dd90d5117792c45a0c80160a5a355696be45c6470d9ea640",
+      "governedSchemaHash": "sha256:58d2f4ab92e77e31fab76f72c1d7e6636288556780ee57807220c3efa4f5cc40",
       "governedArgs": {
         "campaign_id": {
           "$expr": "steps.get_campaign.output.campaign_id"
@@ -88,7 +88,7 @@
       "id": "pause_campaign",
       "type": "connect_tool",
       "tool": "campaigns_pause_campaign",
-      "schemaHash": "sha256:f7ef6ad4e2924450dd90d5117792c45a0c80160a5a355696be45c6470d9ea640",
+      "schemaHash": "sha256:58d2f4ab92e77e31fab76f72c1d7e6636288556780ee57807220c3efa4f5cc40",
       "sideEffects": "idempotent",
       "args": {
         "campaign_id": {

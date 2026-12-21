@@ -217,6 +217,56 @@
         "updated_at": "2026-01-01T00:00:00Z"
       },
       "refreshQueryId": "commerce.get_order"
+    },
+    {
+      "id": "commerce.inventory_low",
+      "eventName": "inventory_low",
+      "title": "Inventory Low",
+      "description": "Emitted when available inventory for a variant falls below the reorder threshold at a location.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "sku": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "variant_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "location_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "available_quantity": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "reorder_threshold": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "sku",
+          "variant_id",
+          "location_id",
+          "available_quantity",
+          "reorder_threshold"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "sku": "MUG-12-BLUE",
+        "variant_id": "variant_123",
+        "location_id": "loc_west",
+        "available_quantity": 6,
+        "reorder_threshold": 15
+      },
+      "refreshQueryId": "commerce.get_locations"
     }
   ],
   "queries": [

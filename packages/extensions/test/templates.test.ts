@@ -4,10 +4,11 @@ import test from 'node:test';
 import {
   evaluateFilter, simulateFlowDryRun, validateFlowDefinition, type FlowDefinition,
 } from '@archwayai/flows-config';
-import { validateFlow, validateFlowWithSchemas } from '@archwayai/flows-kernel-wasm';
+import { toolDigest, validateFlow, validateFlowWithSchemas } from '@archwayai/flows-kernel-wasm';
 import {
   createEstateExtensionRegistry, ESTATE_EXTENSION_MANIFESTS, ExtensionRegistry, FLOW_TEMPLATES,
-  getFlowTemplate, isObject, matchesJsonSchema, validateFlowExtensionManifest, validateJsonSchema,
+  getFlowTemplate, isObject, listFlowTemplates, matchesJsonSchema, validateFlowExtensionManifest,
+  validateJsonSchema, type JsonSchema,
 } from '../dist/index.js';
 
 const registry = createEstateExtensionRegistry();
@@ -30,6 +31,12 @@ test('all six estate manifests validate and register together without collisions
   assert.deepEqual(extensions.listManifests(), registry.listManifests());
 });
 
+test('first-party registry pins match Rust tool digests, including agent and approval tools', async () => {
+  for (const [name, descriptor] of Object.entries(tools)) {
+    assert.equal(descriptor.schemaHash, await toolDigest(schemas[name]), name);
+  }
+});
+
 // Expected trigger followed by the steps reached with the supplied fixtures.
 const routes: Record<string, string[]> = {
   'commerce-high-value-order-hold': [
@@ -45,13 +52,13 @@ const routes: Record<string, string[]> = {
   ],
   'subscriptions-churn-save': [
     'subscription_cancelled', 'subscriptions_get_contract', 'branch', 'approval',
-    'helpdesk_add_internal_note', 'helpdesk_tag_ticket',
+    'subscriptions_apply_retention_offer', 'helpdesk_tag_ticket',
   ],
   'reviews-negative-sla-alert': [
     'review_published', 'reviews_get_product_summary', 'helpdesk_add_internal_note', 'slack_postMessage',
   ],
   'reviews-moderation-approval': [
-    'moderation_flagged_day_3', 'reviews_get_pending_alerts', 'branch', 'approval', 'reviews_hide_review',
+    'moderation_flagged_day_3', 'reviews_get_review', 'branch', 'approval', 'reviews_hide_review',
   ],
   'campaigns-deliverability-circuit-breaker': [
     'deliverability_alert', 'campaigns_get_campaign', 'branch', 'approval', 'campaigns_pause_campaign', 'slack_postMessage',
@@ -63,7 +70,7 @@ const routes: Record<string, string[]> = {
     'ticket_created', 'helpdesk_get_customer_history', 'agent', 'helpdesk_add_internal_note',
     'helpdesk_tag_ticket', 'helpdesk_assign_queue',
   ],
-  'ops-webhook-sync-enrichment': ['webhook', 'transform', 'GET', 'respond_to_webhook'],
+  'ops-webhook-sync-enrichment': ['webhook', 'transform', 'branch', 'GET', 'respond_to_webhook'],
 };
 
 test('the catalog, packaged JSON and example JSON agree byte for byte and lookups are isolated', () => {
@@ -98,6 +105,23 @@ test('the catalog, packaged JSON and example JSON agree byte for byte and lookup
   assert.equal(getFlowTemplate('unknown'), undefined);
 });
 
+test('the shared catalog is deeply frozen and each listing can be edited independently', () => {
+  function checkFrozen(value: unknown): void {
+    if (value === null || typeof value !== 'object') return;
+    assert.ok(Object.isFrozen(value));
+    Object.values(value).forEach(checkFrozen);
+  }
+  checkFrozen(FLOW_TEMPLATES);
+  assert.throws(() => { FLOW_TEMPLATES[0]!.definition.nodes[0]!.id = 'edited'; }, TypeError);
+  const first = listFlowTemplates();
+  const second = listFlowTemplates();
+  assert.deepEqual(first, FLOW_TEMPLATES);
+  for (const entry of first) entry.definition.nodes[0]!.id = 'edited';
+  first.pop();
+  assert.deepEqual(second, FLOW_TEMPLATES);
+  assert.deepEqual(listFlowTemplates(), FLOW_TEMPLATES);
+});
+
 function checkLayoutAndFixtures(flow: FlowDefinition) {
   const positions = flow.ui?.positions;
   assert.ok(isObject(positions));
@@ -110,9 +134,10 @@ function checkLayoutAndFixtures(flow: FlowDefinition) {
   if (flow.trigger.filter) assert.ok(evaluateFilter(flow.trigger.filter, event));
   if (flow.trigger.type === 'connections_event') {
     assert.ok(event.event_id);
-    const trigger = registry.getTriggerByEventName(flow.trigger.eventName!);
-    if (trigger) assert.ok(matchesJsonSchema(event.properties, trigger.propertiesSchema), trigger.id);
-    else assert.equal(flow.trigger.eventName, 'inventory_low');
+    assert.ok(flow.trigger.eventName, flow.slug);
+    const trigger = registry.getTriggerByEventName(flow.trigger.eventName);
+    assert.ok(trigger, flow.trigger.eventName);
+    assert.ok(matchesJsonSchema(event.properties, trigger.propertiesSchema), trigger.id);
   }
 }
 
@@ -189,6 +214,14 @@ async function checkApproval(flow: FlowDefinition, approval: FlowDefinition['nod
     assert.deepEqual(write.args.amount_cents, { $expr: 'steps.refresh_contract.output.amount_cents' });
     assert.deepEqual(approval.amountCents, write.args.amount_cents);
   }
+  if (write.tool === 'subscriptions_apply_retention_offer') {
+    assert.equal(approval.risk, 'high');
+    assert.ok(isObject(write.args) && isObject(approval.input));
+    assert.deepEqual(approval.target, write.args.contract_id);
+    assert.deepEqual(approval.amountCents, write.args.discount_cents);
+    assert.deepEqual(approval.input.discount_cents, write.args.discount_cents);
+    assert.deepEqual(approval.input.offer_code, write.args.offer_code);
+  }
   for (const decision of ['rejected', 'expired']) {
     const fallback = target(decision);
     const run = await simulateFlowDryRun(flow, { pinData: { [approval.id]: { decision } } });
@@ -231,6 +264,100 @@ for (const { slug, definition: flow } of FLOW_TEMPLATES) {
   });
 }
 
+function checkRequiredFields(schema: JsonSchema, fields: string[]) {
+  assert.equal(schema.additionalProperties, false);
+  assert.ok(isObject(schema.properties) && Array.isArray(schema.required));
+  assert.deepEqual(new Set(Object.keys(schema.properties)), new Set(fields));
+  assert.deepEqual(new Set(schema.required), new Set(fields));
+}
+
+test('restock requires the complete inventory event and forwards both stock quantities', () => {
+  const trigger = registry.getTriggerByEventName('inventory_low')!;
+  assert.equal(trigger.id, 'commerce.inventory_low');
+  const properties = {
+    sku: 'MUG', variant_id: 'v1', location_id: 'loc1', available_quantity: 0, reorder_threshold: 1,
+  };
+  assert.ok(matchesJsonSchema(properties, trigger.propertiesSchema));
+  for (const invalid of [{ available_quantity: -1 }, { reorder_threshold: 0 }, { available: 1 }]) {
+    assert.equal(matchesJsonSchema({ ...properties, ...invalid }, trigger.propertiesSchema), false);
+  }
+  checkRequiredFields(trigger.propertiesSchema, Object.keys(properties));
+  const flow = getFlowTemplate('commerce-inventory-low-restock')!.definition;
+  const post = flow.nodes.find(n => n.type === 'http_request');
+  assert.ok(post && isObject(post.body));
+  assert.deepEqual(post.body.available, { $expr: 'trigger.properties.available_quantity' });
+  assert.deepEqual(post.body.reorder_point, { $expr: 'trigger.properties.reorder_threshold' });
+});
+
+test('only an allowed warehouse code can reach the lookup header', async () => {
+  const flow = getFlowTemplate('ops-webhook-sync-enrichment')!.definition;
+  const lookup = flow.nodes.find(n => n.type === 'http_request');
+  assert.ok(lookup && isObject(lookup.headers));
+  assert.deepEqual(lookup.headers['X-Warehouse-Code'], { $expr: 'steps.normalize.output.warehouse_code' });
+  for (const warehouse_code of ['', 'UNKNOWN', 'PDX\r\nX-Other: injected', 'A'.repeat(1024)]) {
+    const run = await simulateFlowDryRun(flow, { triggerPayload: { request_id: 'req_1', warehouse_code } });
+    assert.ok(run.ok, run.error);
+    assert.equal(run.steps.some(s => s.type === 'http_request'), false);
+    assert.equal(run.webhookResponse?.status, 400);
+  }
+});
+
+test('the approved retention offer uses the refreshed contract and the exact discount', async () => {
+  const flow = getFlowTemplate('subscriptions-churn-save')!.definition;
+  const contract = flow.pinData?.get_contract;
+  assert.ok(isObject(contract));
+  const action = registry.getAction('subscriptions.apply_retention_offer')!;
+  assert.equal(action.sideEffects, 'non_idempotent');
+  assert.equal(action.defaultRisk, 'high');
+  const args = { contract_id: 'contract_456', offer_code: 'save_15_pct', discount_cents: 1500 };
+  checkRequiredFields(action.inputSchema, Object.keys(args));
+  for (const offer_code of ['save_15_pct', 'pause_30_days', 'free_shipping_next']) {
+    assert.ok(matchesJsonSchema({ ...args, offer_code, discount_cents: 1 }, action.inputSchema));
+  }
+  for (const invalid of [{ discount_cents: 0 }, { discount_cents: 1.5 }, { offer_code: 'other' }, { extra: 1 }]) {
+    assert.equal(matchesJsonSchema({ ...args, ...invalid }, action.inputSchema), false);
+  }
+  const simulate = (amount_cents: number) => simulateFlowDryRun(flow, {
+    pinData: { get_contract: { ...contract, contract_id: args.contract_id, amount_cents } },
+  });
+  const approved = await simulate(10000);
+  assert.ok(approved.ok, approved.error);
+  const write = approved.steps.find(s => s.skippedWrite)?.output;
+  assert.ok(isObject(write));
+  assert.deepEqual(write.args, args);
+  const belowThreshold = await simulate(9999);
+  assert.ok(belowThreshold.ok, belowThreshold.error);
+  assert.deepEqual(belowThreshold.steps.map(s => s.type), ['query', 'branch']);
+});
+
+test('moderation checks the flagged review and skips resolved, dismissed or hidden reviews', async () => {
+  const flow = getFlowTemplate('reviews-moderation-approval')!.definition;
+  const refresh = flow.nodes.find(n => n.tool === 'reviews_get_review');
+  assert.ok(refresh);
+  assert.deepEqual(refresh.args, { review_id: { $expr: 'trigger.properties.review_id' } });
+  const review = flow.pinData?.[refresh.id];
+  assert.ok(isObject(review));
+  const query = registry.getQuery('reviews.get_review')!;
+  assert.equal(query.sideEffects, 'none');
+  checkRequiredFields(query.inputSchema, ['review_id']);
+  checkRequiredFields(query.outputSchema, ['review_id', 'product_id', 'rating', 'status', 'alert_status', 'created_at']);
+  assert.ok(matchesJsonSchema({ review_id: review.review_id }, query.inputSchema));
+  for (const invalid of [{ rating: 0 }, { rating: 6 }, { status: 'other' }, { alert_status: 'other' }, { body: 'text' }]) {
+    assert.equal(matchesJsonSchema({ ...review, ...invalid }, query.outputSchema), false);
+  }
+  for (const [status, alert_status, shouldApprove] of [
+    ['published', 'pending', true], ['pending', 'resolved', false],
+    ['pending', 'dismissed', false], ['hidden', 'pending', false],
+  ] as const) {
+    const current = { ...review, status, alert_status };
+    assert.ok(matchesJsonSchema(current, query.outputSchema));
+    const run = await simulateFlowDryRun(flow, { pinData: { [refresh.id]: current } });
+    assert.ok(run.ok, run.error);
+    assert.equal(run.steps.some(s => s.type === 'approval'), shouldApprove);
+    assert.equal(run.steps.some(s => s.skippedWrite), shouldApprove);
+  }
+});
+
 test('review flows exclude personal fields and restrict hiding to an approved moderation reason', () => {
   const pii = /email|name|phone|(^|_)ip($|_)|address|body/i;
   function inspect(value: unknown): void {
@@ -258,6 +385,7 @@ test('review flows exclude personal fields and restrict hiding to an approved mo
   assert.deepEqual(alert.trigger.filter, { op: 'lte', path: 'properties.rating', value: 2 });
   const hide = moderation.nodes.find(n => n.tool === 'reviews_hide_review');
   assert.ok(hide && isObject(hide.args));
+  assert.deepEqual(hide.args.review_id, { $expr: 'trigger.properties.review_id' });
   assert.equal(hide.args.moderation_reason_code, 'fake_or_incentivized');
   assert.ok(matchesJsonSchema({ ...hide.args, review_id: 'review_123' }, tools.reviews_hide_review!.inputSchema));
 });
@@ -266,6 +394,8 @@ test('VIP triage can only read Helpdesk data and returns a closed, bounded asses
   const flow = getFlowTemplate('helpdesk-vip-ai-triage')!.definition;
   const agent = flow.nodes.find(n => n.type === 'agent');
   assert.ok(agent);
+  assert.ok(isObject(agent.input));
+  assert.deepEqual(agent.input.customer_id, { $expr: 'trigger.properties.customer_id' });
   assert.equal(agent.maxSteps, 4);
   assert.equal(agent.timeoutMs, 30000);
   assert.equal(agent.allowGovernedWrites, false);

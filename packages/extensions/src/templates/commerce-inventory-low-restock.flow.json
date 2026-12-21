@@ -55,10 +55,10 @@
           "$expr": "trigger.properties.location_id"
         },
         "available": {
-          "$expr": "trigger.properties.available"
+          "$expr": "trigger.properties.available_quantity"
         },
         "reorder_point": {
-          "$expr": "trigger.properties.reorder_point"
+          "$expr": "trigger.properties.reorder_threshold"
         }
       },
       "sideEffects": "non_idempotent",
@@ -89,9 +89,10 @@
       "event_id": "evt_inventory_low_4821",
       "properties": {
         "sku": "MUG-12-BLUE",
+        "variant_id": "variant_123",
         "location_id": "loc_west",
-        "available": 6,
-        "reorder_point": 15
+        "available_quantity": 6,
+        "reorder_threshold": 15
       }
     },
     "refresh_locations": {

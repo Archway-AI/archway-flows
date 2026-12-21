@@ -14,10 +14,12 @@
         "type": "object",
         "properties": {
           "experiment_id": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 128
           },
           "variant_id": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 128
           },
           "confidence_bps": {
             "type": "integer",
@@ -60,7 +62,8 @@
         "type": "object",
         "properties": {
           "experiment_id": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 128
           },
           "metric": {
             "type": "string"
@@ -113,10 +116,12 @@
         "type": "object",
         "properties": {
           "experiment_id": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 128
           },
           "variant_id": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 128
           },
           "rollout_bps": {
             "type": "integer",
@@ -155,7 +160,8 @@
         "type": "object",
         "properties": {
           "experiment_id": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 128
           }
         },
         "required": [
@@ -167,7 +173,8 @@
         "type": "object",
         "properties": {
           "experiment_id": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 128
           },
           "status": {
             "type": "string"
@@ -190,7 +197,8 @@
         "type": "object",
         "properties": {
           "experiment_id": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 128
           }
         },
         "required": [
@@ -202,7 +210,8 @@
         "type": "object",
         "properties": {
           "experiment_id": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 128
           },
           "variants": {
             "type": "array",
@@ -210,7 +219,8 @@
               "type": "object",
               "properties": {
                 "variant_id": {
-                  "type": "string"
+                  "type": "string",
+                  "maxLength": 128
                 },
                 "sample_count": {
                   "type": "integer",
@@ -250,10 +260,16 @@
         "type": "object",
         "properties": {
           "experiment_id": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 128
           },
           "reason": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "deliverability_alert",
+              "guardrail_breached",
+              "manual"
+            ]
           }
         },
         "required": [
@@ -286,10 +302,12 @@
         "type": "object",
         "properties": {
           "experiment_id": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 128
           },
           "variant_id": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 128
           }
         },
         "required": [
@@ -322,10 +340,12 @@
         "type": "object",
         "properties": {
           "experiment_id": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 128
           },
           "message": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 500
           }
         },
         "required": [

@@ -36,7 +36,7 @@
       "id": "note_rating",
       "type": "connect_tool",
       "tool": "helpdesk_add_internal_note",
-      "schemaHash": "sha256:7f89bcbb5d4360810217cf37ac9f47b962e446fbf912f0ba17c59b6ac7d028d2",
+      "schemaHash": "sha256:9f13c689c200f78b1d74846ea50c09b12ff3aa8caa1b96e98a73f77a9754fa13",
       "sideEffects": "non_idempotent",
       "args": {
         "ticket_id": {

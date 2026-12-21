@@ -16,20 +16,34 @@
   },
   "nodes": [
     {
-      "id": "get_alerts",
-      "type": "query",
-      "tool": "reviews_get_pending_alerts",
-      "schemaHash": "sha256:0cd844bfd8b76a55fde216a4469b6b91e8f1212dbfe48cf565f530f094020992",
+      "id": "refresh_review",
+      "type": "refresh_entity",
+      "tool": "reviews_get_review",
+      "schemaHash": "sha256:66b4790c33927eebe7f6a40fe170243826373f28642cc8ca12eabe6f69502550",
       "sideEffects": "none",
-      "args": {}
+      "args": {
+        "review_id": {
+          "$expr": "trigger.properties.review_id"
+        }
+      }
     },
     {
-      "id": "has_pending",
+      "id": "needs_moderation",
       "type": "branch",
       "condition": {
-        "op": "gt",
-        "path": "steps.get_alerts.output.pending_count",
-        "value": 0
+        "op": "and",
+        "children": [
+          {
+            "op": "eq",
+            "path": "steps.refresh_review.output.alert_status",
+            "value": "pending"
+          },
+          {
+            "op": "neq",
+            "path": "steps.refresh_review.output.status",
+            "value": "hidden"
+          }
+        ]
       }
     },
     {
@@ -60,7 +74,7 @@
         "reason_code": {
           "$expr": "trigger.properties.reason_code"
         },
-        "instructions": "Confirm this review is still pending and the evidence supports this reason. Reject if the reason is unverified or based on rating alone."
+        "instructions": "Confirm the alert is still pending, the review is not hidden and the evidence supports this reason. Reject if the reason is unverified or based on rating alone."
       }
     },
     {
@@ -103,15 +117,15 @@
     {
       "from": "on_event",
       "port": "out",
-      "to": "get_alerts"
+      "to": "refresh_review"
     },
     {
-      "from": "get_alerts",
+      "from": "refresh_review",
       "port": "out",
-      "to": "has_pending"
+      "to": "needs_moderation"
     },
     {
-      "from": "has_pending",
+      "from": "needs_moderation",
       "port": "true",
       "to": "approve_hide"
     },
@@ -145,23 +159,13 @@
         "flagged_days": 3
       }
     },
-    "get_alerts": {
-      "overdue_count": 1,
-      "pending_count": 1,
-      "alerts": [
-        {
-          "alert_id": "alert_123",
-          "review_id": "review_123",
-          "product_id": "product_123",
-          "store_id": "store_123",
-          "moderation_status": "pending",
-          "sla_tier": "urgent",
-          "age_hours": 72,
-          "reason_code": "suspected_incentive",
-          "created_at": "2026-01-01T00:00:00Z",
-          "sla_due_at": "2026-01-04T00:00:00Z"
-        }
-      ]
+    "refresh_review": {
+      "review_id": "review_123",
+      "product_id": "product_123",
+      "rating": 5,
+      "status": "pending",
+      "alert_status": "pending",
+      "created_at": "2026-01-01T00:00:00Z"
     }
   },
   "ui": {
@@ -170,11 +174,11 @@
         "x": 0,
         "y": 200
       },
-      "get_alerts": {
+      "refresh_review": {
         "x": 320,
         "y": 200
       },
-      "has_pending": {
+      "needs_moderation": {
         "x": 640,
         "y": 200
       },

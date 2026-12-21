@@ -2,7 +2,7 @@
   "schema": "archway.flows.definition.v1",
   "slug": "ops-webhook-sync-enrichment",
   "title": "Enrich a signed webhook request",
-  "description": "Normalize a warehouse code, look up its shipping region and return JSON to the caller. Bind the signing reference when provisioning the webhook subscription.",
+  "description": "Normalize the warehouse code and look up its shipping region only if the code is allowed. Configure the warehouse allowlist and signing reference when provisioning the webhook.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },
@@ -24,6 +24,17 @@
         "request_id": {
           "$expr": "trigger.request_id"
         }
+      }
+    },
+    {
+      "id": "allowed_warehouse",
+      "type": "branch",
+      "condition": {
+        "op": "in",
+        "path": "steps.normalize.output.warehouse_code",
+        "values": [
+          "PDX"
+        ]
       }
     },
     {
@@ -59,6 +70,17 @@
           "$expr": "steps.lookup_warehouse.output.body.region"
         }
       }
+    },
+    {
+      "id": "invalid_warehouse",
+      "type": "respond_to_webhook",
+      "status": 400,
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "error": "Invalid warehouse code"
+      }
     }
   ],
   "edges": [
@@ -70,7 +92,17 @@
     {
       "from": "normalize",
       "port": "out",
+      "to": "allowed_warehouse"
+    },
+    {
+      "from": "allowed_warehouse",
+      "port": "true",
       "to": "lookup_warehouse"
+    },
+    {
+      "from": "allowed_warehouse",
+      "port": "false",
+      "to": "invalid_warehouse"
     },
     {
       "from": "lookup_warehouse",
@@ -103,13 +135,21 @@
         "x": 320,
         "y": 200
       },
-      "lookup_warehouse": {
+      "allowed_warehouse": {
         "x": 640,
         "y": 200
       },
-      "respond": {
+      "lookup_warehouse": {
         "x": 960,
         "y": 200
+      },
+      "respond": {
+        "x": 1280,
+        "y": 200
+      },
+      "invalid_warehouse": {
+        "x": 960,
+        "y": 400
       }
     }
   }

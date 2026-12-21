@@ -129,7 +129,7 @@
         "created_at": "2026-01-01T00:00:00Z",
         "flagged_days": 3
       },
-      "refreshQueryId": "reviews.get_pending_alerts"
+      "refreshQueryId": "reviews.get_review"
     },
     {
       "id": "reviews_review_published",
@@ -307,6 +307,76 @@
           "published_count",
           "pending_count",
           "average_rating_hundredths"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "reviews.get_review",
+      "title": "Get Review",
+      "description": "Fetch the rating and moderation state of one review without customer data or review text.",
+      "toolOrOperation": "reviews_get_review",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "review_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "review_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "review_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "product_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "rating": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 5
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "published",
+              "hidden"
+            ]
+          },
+          "alert_status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "resolved",
+              "dismissed"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "review_id",
+          "product_id",
+          "rating",
+          "status",
+          "alert_status",
+          "created_at"
         ],
         "additionalProperties": false
       },

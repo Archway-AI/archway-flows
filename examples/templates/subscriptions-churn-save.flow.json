@@ -2,7 +2,7 @@
   "schema": "archway.flows.definition.v1",
   "slug": "subscriptions-churn-save",
   "title": "Review a retention offer after cancellation",
-  "description": "Use a contract amount of 10,000 cents or more as a high-value signal. Request approval before recording a retention note and tagging the Helpdesk ticket.",
+  "description": "For cancelled contracts worth at least 10,000 cents, request approval for a 15% discount capped at 1,500 cents. Apply the approved offer and tag the Helpdesk ticket.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },
@@ -39,24 +39,21 @@
     {
       "id": "approve_retention",
       "type": "approval",
-      "ledgerAction": "helpdesk.retention.note",
-      "governedTool": "helpdesk_add_internal_note",
-      "governedSchemaHash": "sha256:7f89bcbb5d4360810217cf37ac9f47b962e446fbf912f0ba17c59b6ac7d028d2",
+      "ledgerAction": "subscriptions.apply.retention.offer",
+      "governedTool": "subscriptions_apply_retention_offer",
+      "governedSchemaHash": "sha256:7f7fb3297042d1f6d936541d66a76b04d2e2af10bd57e2b12603f6cd7167b306",
       "governedArgs": {
-        "ticket_id": {
-          "$expr": "concat('contract:', steps.get_contract.output.contract_id)"
+        "contract_id": {
+          "$expr": "steps.get_contract.output.contract_id"
         },
-        "note": {
-          "$expr": "concat('Approved retention offer for high-value contract ', steps.get_contract.output.contract_id, ' (', steps.get_contract.output.amount_cents, ' ', steps.get_contract.output.currency, ').')"
-        }
+        "offer_code": "save_15_pct",
+        "discount_cents": 1500
       },
-      "risk": "standard",
+      "risk": "high",
       "target": {
         "$expr": "steps.get_contract.output.contract_id"
       },
-      "amountCents": {
-        "$expr": "steps.get_contract.output.amount_cents"
-      },
+      "amountCents": 1500,
       "currency": {
         "$expr": "steps.get_contract.output.currency"
       },
@@ -65,9 +62,8 @@
         "contract_id": {
           "$expr": "steps.get_contract.output.contract_id"
         },
-        "amount_cents": {
-          "$expr": "steps.get_contract.output.amount_cents"
-        },
+        "offer_code": "save_15_pct",
+        "discount_cents": 1500,
         "currency": {
           "$expr": "steps.get_contract.output.currency"
         },
@@ -77,18 +73,17 @@
       }
     },
     {
-      "id": "note_retention",
+      "id": "apply_retention_offer",
       "type": "connect_tool",
-      "tool": "helpdesk_add_internal_note",
-      "schemaHash": "sha256:7f89bcbb5d4360810217cf37ac9f47b962e446fbf912f0ba17c59b6ac7d028d2",
+      "tool": "subscriptions_apply_retention_offer",
+      "schemaHash": "sha256:7f7fb3297042d1f6d936541d66a76b04d2e2af10bd57e2b12603f6cd7167b306",
       "sideEffects": "non_idempotent",
       "args": {
-        "ticket_id": {
-          "$expr": "concat('contract:', steps.get_contract.output.contract_id)"
+        "contract_id": {
+          "$expr": "steps.get_contract.output.contract_id"
         },
-        "note": {
-          "$expr": "concat('Approved retention offer for high-value contract ', steps.get_contract.output.contract_id, ' (', steps.get_contract.output.amount_cents, ' ', steps.get_contract.output.currency, ').')"
-        }
+        "offer_code": "save_15_pct",
+        "discount_cents": 1500
       },
       "idempotencyKey": {
         "$expr": "steps.approve_retention.output.warrant.actionId"
@@ -101,7 +96,7 @@
       "id": "tag_approved",
       "type": "connect_tool",
       "tool": "helpdesk_tag_ticket",
-      "schemaHash": "sha256:bd5bcc56c0ebfc0b7631164afeb9c95cb4aee7a00cf2497448f196d1e9a2a09b",
+      "schemaHash": "sha256:1c4e948be4f5313484150034c45220a807f70c3698dfd779293a10c2229a73d7",
       "sideEffects": "idempotent",
       "args": {
         "ticket_id": {
@@ -114,7 +109,7 @@
       "id": "tag_declined",
       "type": "connect_tool",
       "tool": "helpdesk_tag_ticket",
-      "schemaHash": "sha256:bd5bcc56c0ebfc0b7631164afeb9c95cb4aee7a00cf2497448f196d1e9a2a09b",
+      "schemaHash": "sha256:1c4e948be4f5313484150034c45220a807f70c3698dfd779293a10c2229a73d7",
       "sideEffects": "idempotent",
       "args": {
         "ticket_id": {
@@ -143,7 +138,7 @@
     {
       "from": "approve_retention",
       "port": "approved",
-      "to": "note_retention"
+      "to": "apply_retention_offer"
     },
     {
       "from": "approve_retention",
@@ -156,7 +151,7 @@
       "to": "tag_declined"
     },
     {
-      "from": "note_retention",
+      "from": "apply_retention_offer",
       "port": "out",
       "to": "tag_approved"
     }
@@ -202,7 +197,7 @@
         "x": 960,
         "y": 200
       },
-      "note_retention": {
+      "apply_retention_offer": {
         "x": 1280,
         "y": 200
       },
