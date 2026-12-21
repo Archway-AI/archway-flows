@@ -26,7 +26,7 @@ Archway Flows is an Apache-2.0 durable automation engine for commerce, operation
 ### TypeScript and WebAssembly Packages (`packages/` and `apps/`)
 
 - `packages/kernel-wasm` bridges `flows-kernel` into Node and browsers over raw linear WebAssembly memory.
-- `packages/db` provides the Postgres 18 `FORCE ROW LEVEL SECURITY` schema (`sql/0001_init.sql`, `sql/0002_phase1_runtime.sql`, `sql/0003_phase4_quotas_audit.sql`, and `sql/setup-app-role.sql`), bootstrap helpers, and typed repositories across all 12 `fl_*` tables.
+- `packages/db` provides the Postgres 18 `FORCE ROW LEVEL SECURITY` schema (`sql/0001_init.sql`, `sql/0002_phase1_runtime.sql`, `sql/0003_phase4_quotas_audit.sql`, `sql/0004_perf_quota_rpcs.sql`, and `sql/setup-app-role.sql`), bootstrap helpers, and typed repositories across all 12 `fl_*` tables.
 - `packages/config` implements the `archway.flows.config.v1` config-as-code engine with `diff`, `plan`, `apply`, `$secretRef` handling, a raw-secret scanner, and `simulateFlowDryRun`.
 - `packages/extensions` provides the `archway.flow-extension.v1` registry, all 6 estate manifests (`commerce`, `subscriptions`, `reviews`, `campaigns`, `convert`, and `helpdesk`), 12 validated starter templates in `examples/templates/`, the `mcp_tool` JSON-RPC 2.0 bridge, and the Archway Console OAuth 2.1 JWKS verifier.
 - `packages/agent-worker` runs bounded TypeScript agent tasks on the `flows-agent` queue or over a signed HTTP activity endpoint. It enforces `allowedTools`, defaults to read-only Connect tools, blocks self-approval, validates `outputSchema`, and emits Langfuse-compatible OpenTelemetry GenAI traces.

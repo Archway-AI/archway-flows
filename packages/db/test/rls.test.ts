@@ -176,6 +176,48 @@ test('Postgres 18 enforces tenant isolation and immutable records', async (t) =>
       }
       const truncateTrigger = await admin.query("SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.fl_flow_versions'::regclass AND tgname = 'fl_flow_versions_no_truncate' AND tgenabled <> 'D'");
       assert.equal(truncateTrigger.rowCount, 1);
+      const quotaFnSig = 'public.fl_consume_run_quota(text, double precision, double precision, text, boolean, integer, integer, bigint, integer)';
+      const stepFnSig = 'public.fl_record_step_usage(text, double precision, integer)';
+      for (const fnSig of [quotaFnSig, stepFnSig]) {
+        assert.equal((await admin.query("SELECT has_function_privilege('public', $1, 'EXECUTE') AS allowed", [fnSig])).rows[0].allowed, false, fnSig);
+        assert.equal((await admin.query("SELECT has_function_privilege('flows_app', $1, 'EXECUTE') AS allowed", [fnSig])).rows[0].allowed, true, fnSig);
+      }
+      await assert.rejects(
+        pool.query('SELECT * FROM public.fl_consume_run_quota(NULL,1797768000,300,NULL,true,10,100,1000,5)'),
+        /tenant context mismatch/,
+      );
+      await assert.rejects(
+        unscoped.query("SELECT * FROM public.fl_consume_run_quota('   ',1797768000,300,NULL,true,10,100,1000,5)"),
+        /tenant context mismatch/,
+      );
+      await assert.rejects(
+        withOrgTx(pool, orgA, (c) => c.query('SELECT * FROM public.fl_consume_run_quota($1,1797768000,300,NULL,true,10,100,1000,5)', [orgB])),
+        /tenant context mismatch/,
+      );
+      await assert.rejects(
+        withOrgTx(pool, orgA, (c) => c.query('SELECT * FROM public.fl_consume_run_quota($1,1797768000,300,NULL,true,NULL,100,1000,5)', [orgA])),
+        /invalid quota arguments/,
+      );
+      await assert.rejects(
+        withOrgTx(pool, orgA, (c) => c.query("SELECT * FROM public.fl_consume_run_quota($1,'NaN'::double precision,300,NULL,true,10,100,1000,5)", [orgA])),
+        /invalid quota arguments/,
+      );
+      await assert.rejects(
+        withOrgTx(pool, orgA, (c) => c.query('SELECT * FROM public.fl_consume_run_quota($1,1797768000,-1,NULL,true,10,100,1000,5)', [orgA])),
+        /invalid quota arguments/,
+      );
+      await assert.rejects(
+        pool.query('SELECT public.fl_record_step_usage(NULL,1797768000,1)'),
+        /tenant context mismatch/,
+      );
+      await assert.rejects(
+        withOrgTx(pool, orgA, (c) => c.query('SELECT public.fl_record_step_usage($1,1797768000,1)', [orgB])),
+        /tenant context mismatch/,
+      );
+      await assert.rejects(
+        withOrgTx(pool, orgA, (c) => c.query('SELECT public.fl_record_step_usage($1,1797768000,0)', [orgA])),
+        /invalid step usage arguments/,
+      );
       assert.deepEqual(await lookupSubscriptionByTokenHash(pool, b.token), { org_id: orgB, flow_id: b.flow, subscription_id: b.sub });
       assert.equal(await lookupSubscriptionByTokenHash(pool, 'unknown'), null);
       await withOrgTx(pool, orgB, (c) => c.query('UPDATE fl_trigger_subscriptions SET enabled=false WHERE id=$1', [b.sub]));
@@ -235,7 +277,8 @@ test('bootstrap applies migrations before refreshing app role grants in one tran
   const schemaIndex = statements.findIndex(sql => sql.includes('CREATE TABLE IF NOT EXISTS public.fl_runs'));
   const migrationIndex = statements.findIndex(sql => sql.includes('idx_fl_runs_active_person_withdrawal'));
   const phase4Index = statements.findIndex(sql => sql.includes('CREATE TABLE IF NOT EXISTS public.fl_audit_log'));
+  const quotaRpcIndex = statements.findIndex(sql => sql.includes('CREATE OR REPLACE FUNCTION public.fl_consume_run_quota'));
   const setupIndex = statements.findIndex(sql => sql.includes('flows.app_password') && !sql.startsWith('SELECT set_config'));
-  assert.ok(schemaIndex > 0 && migrationIndex > schemaIndex && phase4Index > migrationIndex && setupIndex > phase4Index);
+  assert.ok(schemaIndex > 0 && migrationIndex > schemaIndex && phase4Index > migrationIndex && quotaRpcIndex > phase4Index && setupIndex > quotaRpcIndex);
   assert.equal(statements.at(-1), 'COMMIT');
 });

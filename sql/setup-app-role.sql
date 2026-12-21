@@ -57,4 +57,26 @@ BEGIN
     EXECUTE format('REVOKE ALL ON FUNCTION public.fl_lookup_subscription_by_token_hash(text) FROM %I', grantee_name);
   END LOOP;
   EXECUTE format('GRANT EXECUTE ON FUNCTION public.fl_lookup_subscription_by_token_hash(text) TO %I', app_role);
+  REVOKE ALL ON FUNCTION public.fl_consume_run_quota(text, double precision, double precision, text, boolean, integer, integer, bigint, integer) FROM PUBLIC;
+  FOR grantee_name IN
+    SELECT r.rolname FROM pg_catalog.pg_proc p
+    CROSS JOIN LATERAL pg_catalog.aclexplode(p.proacl) acl
+    JOIN pg_catalog.pg_roles r ON r.oid = acl.grantee
+    WHERE p.oid = 'public.fl_consume_run_quota(text, double precision, double precision, text, boolean, integer, integer, bigint, integer)'::regprocedure
+      AND acl.grantee <> p.proowner AND r.rolname <> app_role
+  LOOP
+    EXECUTE format('REVOKE ALL ON FUNCTION public.fl_consume_run_quota(text, double precision, double precision, text, boolean, integer, integer, bigint, integer) FROM %I', grantee_name);
+  END LOOP;
+  EXECUTE format('GRANT EXECUTE ON FUNCTION public.fl_consume_run_quota(text, double precision, double precision, text, boolean, integer, integer, bigint, integer) TO %I', app_role);
+  REVOKE ALL ON FUNCTION public.fl_record_step_usage(text, double precision, integer) FROM PUBLIC;
+  FOR grantee_name IN
+    SELECT r.rolname FROM pg_catalog.pg_proc p
+    CROSS JOIN LATERAL pg_catalog.aclexplode(p.proacl) acl
+    JOIN pg_catalog.pg_roles r ON r.oid = acl.grantee
+    WHERE p.oid = 'public.fl_record_step_usage(text, double precision, integer)'::regprocedure
+      AND acl.grantee <> p.proowner AND r.rolname <> app_role
+  LOOP
+    EXECUTE format('REVOKE ALL ON FUNCTION public.fl_record_step_usage(text, double precision, integer) FROM %I', grantee_name);
+  END LOOP;
+  EXECUTE format('GRANT EXECUTE ON FUNCTION public.fl_record_step_usage(text, double precision, integer) TO %I', app_role);
 END $$;

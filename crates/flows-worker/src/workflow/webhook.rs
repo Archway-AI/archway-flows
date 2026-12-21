@@ -3,7 +3,105 @@ use flows_kernel::{ir::Config, validate::secrets};
 use http::header::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicU64, Ordering},
+};
+use tokio::sync::oneshot;
+
+const MAX_WEBHOOK_WAITERS: usize = 10_000;
+const MAX_WEBHOOK_WAITERS_PER_ORG: usize = 1_000;
+const MAX_WEBHOOK_WAITERS_PER_WORKFLOW: usize = 64;
+type WaiterKey = (String, String);
+
+#[derive(Default)]
+struct WaiterHub {
+    total: usize,
+    per_org: HashMap<String, usize>,
+    entries: HashMap<WaiterKey, HashMap<u64, oneshot::Sender<String>>>,
+}
+
+impl WaiterHub {
+    fn dec_org(&mut self, org_id: &str, count: usize) {
+        self.total = self.total.saturating_sub(count);
+        if let Some(org_count) = self.per_org.get_mut(org_id) {
+            *org_count = org_count.saturating_sub(count);
+            if *org_count == 0 {
+                self.per_org.remove(org_id);
+            }
+        }
+    }
+}
+
+fn waiter_hub() -> &'static Mutex<WaiterHub> {
+    static HUB: OnceLock<Mutex<WaiterHub>> = OnceLock::new();
+    HUB.get_or_init(|| Mutex::new(WaiterHub::default()))
+}
+
+pub(crate) struct WebhookWaiterGuard {
+    key: WaiterKey,
+    token: u64,
+}
+
+impl Drop for WebhookWaiterGuard {
+    fn drop(&mut self) {
+        if let Ok(mut hub) = waiter_hub().lock() {
+            let removed = hub
+                .entries
+                .get_mut(&self.key)
+                .is_some_and(|entries| entries.remove(&self.token).is_some());
+            if removed {
+                if hub.entries.get(&self.key).is_some_and(HashMap::is_empty) {
+                    hub.entries.remove(&self.key);
+                }
+                let org_id = self.key.0.clone();
+                hub.dec_org(&org_id, 1);
+            }
+        }
+    }
+}
+
+pub(crate) fn register_waiter(
+    org_id: &str,
+    workflow_id: &str,
+) -> Option<(WebhookWaiterGuard, oneshot::Receiver<String>)> {
+    static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+    let mut hub = waiter_hub().lock().ok()?;
+    let key = (org_id.to_owned(), workflow_id.to_owned());
+    let org_count = hub.per_org.get(org_id).copied().unwrap_or(0);
+    let wf_count = hub.entries.get(&key).map_or(0, HashMap::len);
+    if hub.total >= MAX_WEBHOOK_WAITERS
+        || org_count >= MAX_WEBHOOK_WAITERS_PER_ORG
+        || wf_count >= MAX_WEBHOOK_WAITERS_PER_WORKFLOW
+    {
+        return None;
+    }
+    let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = oneshot::channel();
+    hub.entries
+        .entry(key.clone())
+        .or_default()
+        .insert(token, tx);
+    hub.total += 1;
+    *hub.per_org.entry(org_id.to_owned()).or_insert(0) += 1;
+    Some((WebhookWaiterGuard { key, token }, rx))
+}
+
+pub(crate) fn notify_waiters(org_id: &str, workflow_id: &str, run_id: &str) {
+    let senders = waiter_hub().lock().ok().and_then(|mut hub| {
+        let removed = hub
+            .entries
+            .remove(&(org_id.to_owned(), workflow_id.to_owned()))?;
+        hub.dec_org(org_id, removed.len());
+        Some(removed)
+    });
+    if let Some(entries) = senders {
+        for (_, tx) in entries {
+            let _ = tx.send(run_id.to_owned());
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WebhookResponse {
@@ -81,6 +179,10 @@ impl<W: State> Execution<'_, W> {
             *slot = Some(response);
             true
         });
+        if first && !self.ctx.is_replaying() {
+            let info = self.ctx.info();
+            notify_waiters(&self.run.org_id, info.workflow_id(), info.run_id());
+        }
         output["responded"] = Value::Bool(first);
         Ok(Output::out(output))
     }
@@ -179,5 +281,42 @@ mod tests {
                 Err("RAW_SECRET_IN_RESPONSE")
             );
         }
+    }
+
+    #[test]
+    fn waiter_hub_enforces_workflow_and_org_caps_and_restores_on_drop() {
+        let org = "cap-test-org";
+        let wf = "cap-test-wf";
+        let mut guards = Vec::new();
+        for _ in 0..MAX_WEBHOOK_WAITERS_PER_WORKFLOW {
+            guards.push(register_waiter(org, wf).expect("within workflow cap"));
+        }
+        assert!(register_waiter(org, wf).is_none(), "exceeds workflow cap");
+        guards.pop();
+        assert!(
+            register_waiter(org, wf).is_some(),
+            "dropping a guard restores capacity"
+        );
+        drop(guards);
+
+        let mut org_guards = Vec::new();
+        for i in 0..MAX_WEBHOOK_WAITERS_PER_ORG {
+            org_guards.push(
+                register_waiter("org-cap-tenant", &format!("wf-{i}")).expect("within org cap"),
+            );
+        }
+        assert!(
+            register_waiter("org-cap-tenant", "wf-overflow").is_none(),
+            "exceeds per-org cap"
+        );
+        assert!(
+            register_waiter("other-tenant", "wf-1").is_some(),
+            "other tenant remains unaffected"
+        );
+        drop(org_guards);
+        assert!(
+            register_waiter("org-cap-tenant", "wf-recovered").is_some(),
+            "dropping org guards restores per-org capacity"
+        );
     }
 }

@@ -34,7 +34,21 @@ pub(crate) enum Source<'a> {
     Transform(&'a TransformSpec),
 }
 
+pub(crate) enum OwnedSource {
+    Wasm(Vec<u8>),
+    Base64(String),
+    Transform(TransformSpec),
+}
+
 impl Source<'_> {
+    pub(crate) fn to_owned(self) -> OwnedSource {
+        match self {
+            Self::Wasm(bytes) => OwnedSource::Wasm(bytes.to_vec()),
+            Self::Base64(encoded) => OwnedSource::Base64(encoded.to_owned()),
+            Self::Transform(spec) => OwnedSource::Transform(spec.clone()),
+        }
+    }
+
     pub(crate) fn validate(self, max_bytes: usize) -> Result<(), SandboxError> {
         match self {
             Self::Wasm(bytes) if bytes.len() > max_bytes => Err(SandboxError::ModuleTooLarge),
@@ -48,7 +62,7 @@ impl Source<'_> {
         }
     }
 
-    fn key(self) -> Result<ModuleKey, SandboxError> {
+    pub(crate) fn key(self) -> Result<ModuleKey, SandboxError> {
         Ok(match self {
             Self::Wasm(bytes) => ModuleKey::Wasm(Sha256::digest(bytes).into()),
             Self::Base64(encoded) => ModuleKey::Base64(Sha256::digest(encoded).into()),
@@ -63,7 +77,7 @@ impl Source<'_> {
 }
 
 pub(crate) enum PreparedModule {
-    Cached { module: Module, module_bytes: usize },
+    Cached(Module),
     Compile(ModuleKey, Vec<u8>),
 }
 
@@ -139,12 +153,33 @@ impl CompiledModuleCache {
         self.lock().entries.contains_key(&ModuleKey::Wasm(*digest))
     }
 
-    pub(crate) fn prepare(
+    pub(crate) fn lookup_key(
         &self,
-        source: Source<'_>,
+        key: &ModuleKey,
+        max_bytes: usize,
+    ) -> Result<Option<(Module, usize)>, SandboxError> {
+        let mut state = self.lock();
+        state.clock += 1;
+        let now = state.clock;
+        if let Some(entry) = state.entries.get_mut(key) {
+            if entry.module_bytes > max_bytes {
+                return Err(SandboxError::ModuleTooLarge);
+            }
+            entry.last_used = now;
+            let module = entry.module.clone();
+            let module_bytes = entry.module_bytes;
+            state.hits += 1;
+            return Ok(Some((module, module_bytes)));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn prepare_owned(
+        &self,
+        key: ModuleKey,
+        source: OwnedSource,
         max_bytes: usize,
     ) -> Result<PreparedModule, SandboxError> {
-        let key = source.key()?;
         {
             let mut state = self.lock();
             state.clock += 1;
@@ -154,10 +189,7 @@ impl CompiledModuleCache {
                     return Err(SandboxError::ModuleTooLarge);
                 }
                 entry.last_used = now;
-                let ready = PreparedModule::Cached {
-                    module: entry.module.clone(),
-                    module_bytes: entry.module_bytes,
-                };
+                let ready = PreparedModule::Cached(entry.module.clone());
                 state.hits += 1;
                 return Ok(ready);
             }
@@ -165,11 +197,11 @@ impl CompiledModuleCache {
         }
 
         let bytes = match source {
-            Source::Wasm(bytes) => bytes.to_vec(),
-            Source::Base64(encoded) => STANDARD
+            OwnedSource::Wasm(bytes) => bytes,
+            OwnedSource::Base64(encoded) => STANDARD
                 .decode(encoded)
                 .map_err(|_| SandboxError::CompilationFailed)?,
-            Source::Transform(spec) => compile_transform_to_wasm(spec)?,
+            OwnedSource::Transform(spec) => compile_transform_to_wasm(&spec)?,
         };
         Source::Wasm(&bytes).validate(max_bytes)?;
         Ok(PreparedModule::Compile(key, bytes))
@@ -177,7 +209,7 @@ impl CompiledModuleCache {
 
     pub(crate) fn module(&self, prepared: PreparedModule) -> Result<Module, SandboxError> {
         let (key, bytes) = match prepared {
-            PreparedModule::Cached { module, .. } => return Ok(module),
+            PreparedModule::Cached(module) => return Ok(module),
             PreparedModule::Compile(key, bytes) => (key, bytes),
         };
         let module = compile(&bytes)?;

@@ -171,16 +171,30 @@ export async function readOrgQuota(
   };
 }
 
-async function decrementRunMetersLocked(client: PoolClient, startedAtSec: number): Promise<void> {
+async function decrementRunMetersLocked(
+  client: PoolClient,
+  orgId: string,
+  startedAtSec: number,
+): Promise<void> {
   const { day, month } = utcPeriodKeys(startedAtSec);
-  for (const [kind, key] of [['day', day], ['month', month]] as const) {
-    await client.query(
-      `UPDATE fl_usage_meters
-       SET runs_started = GREATEST(runs_started - 1, 0), updated_at = now()
-       WHERE period_kind = $1 AND period_key = $2`,
-      [kind, key],
-    );
-  }
+  await client.query(
+    `WITH target AS MATERIALIZED (
+       SELECT org_id, period_kind, period_key
+       FROM fl_usage_meters
+       WHERE org_id = $1
+         AND (
+           (period_kind = 'day' AND period_key = $2)
+           OR (period_kind = 'month' AND period_key = $3)
+         )
+       ORDER BY period_kind ASC
+       FOR UPDATE
+     )
+     UPDATE fl_usage_meters m
+     SET runs_started = GREATEST(m.runs_started - 1, 0), updated_at = now()
+     FROM target t
+     WHERE m.org_id = t.org_id AND m.period_kind = t.period_kind AND m.period_key = t.period_key`,
+    [orgId, day, month],
+  );
 }
 
 export async function refundRunQuota(
@@ -190,7 +204,7 @@ export async function refundRunQuota(
 ): Promise<void> {
   if (!Number.isFinite(startedAtSec)) return;
   await acquireQuotaLock(client, orgId);
-  await decrementRunMetersLocked(client, startedAtSec);
+  await decrementRunMetersLocked(client, orgId, startedAtSec);
 }
 
 export async function consumeRunQuota(
@@ -199,87 +213,36 @@ export async function consumeRunQuota(
   nowSec: number,
   options?: { excludeRunId?: string; stalePendingSec?: number; defaultQuota?: OrgQuota; chargeRun?: boolean },
 ): Promise<void> {
-  await acquireQuotaLock(client, orgId);
-  const { quota } = await readOrgQuota(client, options?.defaultQuota ?? DEFAULT_ORG_QUOTA);
-  const { day, month } = utcPeriodKeys(nowSec);
+  const defaults = options?.defaultQuota ?? DEFAULT_ORG_QUOTA;
+  const staleSec = options?.stalePendingSec ?? 300;
   const chargeRun = options?.chargeRun !== false;
-  const countActive = async (): Promise<number> => {
-    const activeRes = options?.excludeRunId
-      ? await client.query<{ active: number | string }>(
-          "SELECT COUNT(*)::integer AS active FROM fl_runs WHERE status IN ('pending','queued','running','waiting','waiting_approval') AND id <> $1",
-          [options.excludeRunId],
-        )
-      : await client.query<{ active: number | string }>(
-          "SELECT COUNT(*)::integer AS active FROM fl_runs WHERE status IN ('pending','queued','running','waiting','waiting_approval')",
-        );
-    return toSafeNumber(activeRes.rows[0]?.active, 0);
-  };
-  let reapedAlready = false;
-  const reapStalePendingOnce = async (): Promise<boolean> => {
-    if (reapedAlready) return false;
-    reapedAlready = true;
-    const staleSec = options?.stalePendingSec ?? 300;
-    const reaped = await client.query<{ id: string }>(
-      `UPDATE fl_runs
-       SET status = 'timed_out',
-           finished_at = now(),
-           lease_expires_at = NULL,
-           error_summary = COALESCE(error_summary, 'Reaped stale pending run')
-       WHERE id IN (
-         SELECT id FROM fl_runs
-         WHERE status = 'pending'
-           AND run_id LIKE 'pending:%'
-           AND started_at <= to_timestamp($1::double precision - $2::double precision)
-           AND (
-             error_summary = 'uncertain_start'
-             OR COALESCE(lease_expires_at, started_at + interval '60 seconds') <= to_timestamp($1::double precision)
-           )
-           AND ($3::text IS NULL OR id <> $3)
-         FOR UPDATE SKIP LOCKED
-       )
-       RETURNING id`,
-      [nowSec, staleSec, options?.excludeRunId ?? null],
-    );
-    return reaped.rows.length > 0;
-  };
-  const readMeters = async () => {
-    const meterRes = await client.query<{ period_kind: string; runs_started: number | string; steps_recorded: number | string }>(
-      "SELECT period_kind,runs_started,steps_recorded FROM fl_usage_meters WHERE (period_kind='day' AND period_key=$1) OR (period_kind='month' AND period_key=$2) ORDER BY period_kind FOR UPDATE",
-      [day, month],
-    );
-    const dayRow = meterRes.rows.find(r => r.period_kind === 'day');
-    const monthRow = meterRes.rows.find(r => r.period_kind === 'month');
-    return {
-      dayRuns: toSafeNumber(dayRow?.runs_started, 0),
-      monthRuns: toSafeNumber(monthRow?.runs_started, 0),
-      monthSteps: toSafeNumber(monthRow?.steps_recorded, 0),
-    };
-  };
-  let active = await countActive();
-  if (active >= quota.max_concurrent_runs && (await reapStalePendingOnce())) {
-    active = await countActive();
+  const res = await client.query<{
+    exceeded_metric: QuotaMetric | null;
+    quota_limit: number | string;
+    current_usage: number | string;
+  }>(
+    'SELECT exceeded_metric, quota_limit, current_usage FROM public.fl_consume_run_quota($1,$2::double precision,$3::double precision,$4,$5,$6,$7,$8,$9)',
+    [
+      orgId,
+      nowSec,
+      staleSec,
+      options?.excludeRunId ?? null,
+      chargeRun,
+      defaults.max_runs_per_day,
+      defaults.max_runs_per_month,
+      defaults.max_steps_per_month,
+      defaults.max_concurrent_runs,
+    ],
+  );
+  const row = res.rows[0];
+  if (!row) {
+    throw new Error('fl_consume_run_quota returned no result row');
   }
-  if (active >= quota.max_concurrent_runs) {
-    throw new QuotaExceededError('max_concurrent_runs', quota.max_concurrent_runs, active);
-  }
-  if (!chargeRun) return;
-  const meters = await readMeters();
-  if (meters.dayRuns >= quota.max_runs_per_day) {
-    throw new QuotaExceededError('max_runs_per_day', quota.max_runs_per_day, meters.dayRuns);
-  }
-  if (meters.monthRuns >= quota.max_runs_per_month) {
-    throw new QuotaExceededError('max_runs_per_month', quota.max_runs_per_month, meters.monthRuns);
-  }
-  if (meters.monthSteps >= quota.max_steps_per_month) {
-    throw new QuotaExceededError('max_steps_per_month', quota.max_steps_per_month, meters.monthSteps);
-  }
-  for (const [kind, key] of [['day', day], ['month', month]] as const) {
-    await client.query(
-      `INSERT INTO fl_usage_meters (org_id,period_kind,period_key,runs_started,steps_recorded,updated_at)
-       VALUES ($1,$2,$3,1,0,now())
-       ON CONFLICT (org_id,period_kind,period_key) DO UPDATE
-         SET runs_started=fl_usage_meters.runs_started + 1, updated_at=now()`,
-      [orgId, kind, key],
+  if (row.exceeded_metric) {
+    throw new QuotaExceededError(
+      row.exceeded_metric,
+      toSafeNumber(row.quota_limit, 0),
+      toSafeNumber(row.current_usage, 0),
     );
   }
 }
@@ -291,17 +254,11 @@ export async function recordStepUsage(
   nowSec: number,
 ): Promise<void> {
   if (!Number.isSafeInteger(stepCount) || stepCount <= 0) return;
-  await acquireQuotaLock(client, orgId);
-  const { day, month } = utcPeriodKeys(nowSec);
-  for (const [kind, key] of [['day', day], ['month', month]] as const) {
-    await client.query(
-      `INSERT INTO fl_usage_meters (org_id,period_kind,period_key,runs_started,steps_recorded,updated_at)
-       VALUES ($1,$2,$3,0,$4,now())
-       ON CONFLICT (org_id,period_kind,period_key) DO UPDATE
-         SET steps_recorded=fl_usage_meters.steps_recorded + EXCLUDED.steps_recorded, updated_at=now()`,
-      [orgId, kind, key, stepCount],
-    );
-  }
+  await client.query('SELECT public.fl_record_step_usage($1,$2::double precision,$3)', [
+    orgId,
+    nowSec,
+    stepCount,
+  ]);
 }
 
 export async function readUsageSummary(

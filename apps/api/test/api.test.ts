@@ -586,6 +586,7 @@ test('consent withdrawal signals pending and waiting_approval runs and eager sta
       if (sql.startsWith('SELECT f.id,f.slug,v.id AS version_id')) {
         return { rows: [{ id: 'f1', slug: 'hook', version_id: 'v1', definition_json: { tenant: { connectProfileSlug: 'store-primary' }, nodes: [{ id: 'done', type: 'noop' }] }, webhook_secret_ref: null }] };
       }
+      if (sql.includes('fl_consume_run_quota')) return { rows: [{ exceeded_metric: null, quota_limit: 0, current_usage: 0 }] };
       if (sql.startsWith('INSERT INTO fl_runs')) return { rows: [{ id: 'rec-1' }] };
       if (sql.startsWith('UPDATE fl_runs SET run_id=')) { updates.push({ sql, args }); return { rows: [] }; }
       return { rows: [] };
@@ -633,6 +634,7 @@ test('sync webhook 204 strips body, step callback clears start_failed finished_a
       if (sql.startsWith('SELECT f.id,f.slug,v.id AS version_id')) {
         return { rows: [{ id: 'f1', slug: 'hook204', version_id: 'v1', definition_json: syncDef, webhook_secret_ref: 'env:wh-sec' }] };
       }
+      if (sql.includes('fl_consume_run_quota')) return { rows: [{ exceeded_metric: null, quota_limit: 0, current_usage: 0 }] };
       if (sql.startsWith('INSERT INTO fl_dedupe_keys')) {
         const key = String(args[1]);
         if (dedupe.has(key)) return { rows: [], rowCount: 0 };

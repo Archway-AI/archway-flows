@@ -30,10 +30,11 @@ export async function withOrgTx<T>(pool: Pool, orgId: string, fn: (client: OrgSc
 }
 
 export async function applyControlPlaneSchema(adminPool: Pool, options: { appRole?: string; appPassword: string }): Promise<void> {
-  const [schema, runtime, phase4, setup] = await Promise.all([
+  const [schema, runtime, phase4, quotaRpcs, setup] = await Promise.all([
     readFile(new URL('../../../sql/0001_init.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/0002_phase1_runtime.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/0003_phase4_quotas_audit.sql', import.meta.url), 'utf8'),
+    readFile(new URL('../../../sql/0004_perf_quota_rpcs.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/setup-app-role.sql', import.meta.url), 'utf8'),
   ]);
   const client = await adminPool.connect();
@@ -44,6 +45,7 @@ export async function applyControlPlaneSchema(adminPool: Pool, options: { appRol
     await client.query(schema);
     await client.query(runtime);
     await client.query(phase4);
+    await client.query(quotaRpcs);
     await client.query("SELECT set_config('flows.app_role', $1, true), set_config('flows.app_password', $2, true)", [options.appRole ?? 'flows_app', options.appPassword]);
     await client.query(setup);
     await client.query('COMMIT');
@@ -61,10 +63,14 @@ export async function assertNonPrivilegedRuntimeRole(pool: Pool): Promise<void> 
     AND NOT (c.relowner = r.oid OR pg_has_role(r.oid, c.relowner, 'MEMBER'))
     AND NOT has_table_privilege(current_user, 'public.fl_flow_versions', 'UPDATE, DELETE, TRUNCATE')
     AND NOT has_table_privilege(current_user, 'public.fl_config_revisions', 'UPDATE, DELETE, TRUNCATE')
-    AND NOT has_table_privilege(current_user, 'public.fl_audit_log', 'UPDATE, DELETE, TRUNCATE') AS safe
+    AND NOT has_table_privilege(current_user, 'public.fl_audit_log', 'UPDATE, DELETE, TRUNCATE')
+    AND pg_catalog.to_regprocedure('public.fl_consume_run_quota(text, double precision, double precision, text, boolean, integer, integer, bigint, integer)') IS NOT NULL
+    AND has_function_privilege(current_user, 'public.fl_consume_run_quota(text, double precision, double precision, text, boolean, integer, integer, bigint, integer)', 'EXECUTE')
+    AND pg_catalog.to_regprocedure('public.fl_record_step_usage(text, double precision, integer)') IS NOT NULL
+    AND has_function_privilege(current_user, 'public.fl_record_step_usage(text, double precision, integer)', 'EXECUTE') AS safe
     FROM pg_catalog.pg_roles r LEFT JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass('public.fl_flows')
     WHERE r.rolname = current_user`);
-  if (result.rows[0]?.safe !== true) throw new Error('Runtime role must not be privileged or own or inherit ownership of public.fl_flows');
+  if (result.rows[0]?.safe !== true) throw new Error('Runtime role must not be privileged, must not own or inherit ownership of public.fl_flows, and requires 0004 quota RPC migrations');
 }
 
 export interface SubscriptionLookup {

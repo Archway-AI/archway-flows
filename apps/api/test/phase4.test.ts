@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import type { Pool } from 'pg';
-import { applyControlPlaneSchema, createPool } from '@archwayai/flows-db';
+import { applyControlPlaneSchema, createPool, withOrgTx } from '@archwayai/flows-db';
 import { buildFlowsConfigEnvelope } from '@archwayai/flows-config';
 import {
   createApp,
@@ -11,8 +11,10 @@ import {
   signInternalRequest,
   signWebhookBody,
   DEFAULT_ORG_QUOTA,
+  QuotaExceededError,
   WorkflowBridgeError,
 } from '../dist/index.js';
+import { consumeRunQuota, recordStepUsage } from '../dist/governance.js';
 
 const url = process.env.FLOWS_TEST_DATABASE_URL ?? process.env.DATABASE_URL ?? 'postgres://flows_admin:flows_dev_password@127.0.0.1:15439/archway_flows_dev';
 const appPassword = process.env.FLOWS_TEST_APP_PASSWORD ?? 'flows_test_app_password_2026';
@@ -934,12 +936,135 @@ test('Phase 4 quotas, operator ceilings, start_failed refunds, step dedup, sched
             backupPool.query("INSERT INTO fl_flows (id,org_id,slug,title) VALUES ('ro_fail',$1,'ro-fail','ReadOnly')", [orgA]),
             /read-only transaction|permission denied/,
           );
+          await assert.rejects(
+            backupPool.query('SELECT * FROM public.fl_consume_run_quota($1,1797768000,300,NULL,true,10,100,1000,5)', [orgA]),
+            /permission denied/,
+          );
+          await assert.rejects(
+            backupPool.query('SELECT public.fl_record_step_usage($1,1797768000,1)', [orgA]),
+            /permission denied/,
+          );
         } finally {
           await backupPool.end();
           await admin.query(`REVOKE pg_read_all_data FROM "${testBackupRole}"`).catch(() => {});
           await admin.query(`REVOKE ALL ON DATABASE "${backupUrl.pathname.slice(1)}" FROM "${testBackupRole}"`).catch(() => {});
           await admin.query(`DROP ROLE IF EXISTS "${testBackupRole}"`).catch(() => {});
         }
+      }
+
+      // Two-connection concurrency regression tests:
+      // 1) Failed-step error-handler admission overlapping with unrelated admission must never deadlock (40P01)
+      // 2) Uncommitted step hitting max_steps_per_month must serialize and block concurrent admission
+      const orgConc = `p4k_${suffix}`;
+      const errTargetFlow = {
+        schema: 'archway.flows.definition.v1',
+        slug: 'err-handler',
+        title: 'Error Handler',
+        tenant: { connectProfileSlug: 'store-primary' },
+        trigger: { id: 'start', type: 'manual' },
+        nodes: [{ id: 'done', type: 'noop' }],
+        edges: [{ from: 'start', port: 'out', to: 'done' }],
+      };
+      const primaryWithErr = {
+        schema: 'archway.flows.definition.v1',
+        slug: 'primary-with-err',
+        title: 'Primary With Err',
+        errorFlowSlug: 'err-handler',
+        tenant: { connectProfileSlug: 'store-primary' },
+        trigger: { id: 'start', type: 'webhook' },
+        nodes: [{ id: 'done', type: 'noop' }],
+        edges: [{ from: 'start', port: 'out', to: 'done' }],
+      };
+      const concRunRecords: string[] = [];
+      const appConc = createApp({
+        pool,
+        authResolver: createStaticTokenAuthResolver({
+          adminConc: { orgId: orgConc, actorId: 'kate', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+        }),
+        ingressResolver: () => null,
+        webhookSecretResolver: ref => ref === 'env:p4-wh' ? webhookSecret : null,
+        internalAuthSecret: internalSecret,
+        nowSec: () => fixedNow,
+        workflowStarter: {
+          async startWorkflow(req) {
+            if (req.flowSlug === primaryWithErr.slug && req.runRecordId) {
+              concRunRecords.push(req.runRecordId);
+            }
+            return { workflowId: req.workflowId, runId: `conc-${randomUUID().slice(0, 8)}` };
+          },
+        },
+      });
+      const packConc = buildFlowsConfigEnvelope({ flows: [errTargetFlow, primaryWithErr] });
+      const planConc = await (await appConc.request('/v1/config/plan', { method: 'POST', headers: auth('adminConc'), body: JSON.stringify({ config: packConc }) })).json() as { before_revision: string; plan_hash: string };
+      assert.equal((await appConc.request('/v1/config/apply', { method: 'POST', headers: auth('adminConc'), body: JSON.stringify({ config: packConc, dry_run: false, expected_revision: planConc.before_revision, plan_hash: planConc.plan_hash }) })).status, 200);
+      const mintConc = await (await appConc.request(`/v1/flows/${primaryWithErr.slug}/webhook-token`, { method: 'POST', headers: auth('adminConc'), body: JSON.stringify({ webhook_secret_ref: 'env:p4-wh' }) })).json() as { token: string };
+
+      for (let i = 0; i < 8; i++) {
+        const raw = JSON.stringify({ seed: i });
+        const r = await appConc.request(`/v1/ingress/webhooks/${mintConc.token}`, {
+          method: 'POST',
+          headers: { 'x-archway-signature': signWebhookBody(raw, webhookSecret, fixedNow) },
+          body: raw,
+        });
+        assert.equal(r.status, 202);
+      }
+      const seedRuns = concRunRecords.slice(0, 8);
+      assert.equal(seedRuns.length, 8);
+      // Overlap failed-step (which records steps AND launches error_flow via consumeQuota) with concurrent run admissions
+      const overlapResults = await Promise.all(seedRuns.flatMap((runId, i) => {
+        const stepPath = `/internal/runs/${runId}/steps`;
+        const stepBody = JSON.stringify({ org_id: orgConc, run_id: runId, node_id: 'done', status: 'failed', run_status: 'failed', error_summary: `boom-${i}` });
+        const admitRaw = JSON.stringify({ concurrent: i });
+        return [
+          appConc.request(stepPath, { method: 'POST', headers: signInt('POST', stepPath, stepBody, orgConc), body: stepBody }),
+          appConc.request(`/v1/ingress/webhooks/${mintConc.token}`, { method: 'POST', headers: { 'x-archway-signature': signWebhookBody(admitRaw, webhookSecret, fixedNow) }, body: admitRaw }),
+        ];
+      }));
+      for (const res of overlapResults) {
+        assert.ok(res.status === 200 || res.status === 202, `expected 200/202 with 0 deadlocks, got ${res.status}`);
+      }
+      // 8 initial runs + 8 error-handler launches + 8 concurrent runs = 24 runs, 8 failed steps recorded
+      const usageConc = await (await appConc.request('/v1/usage?days=7', { headers: auth('adminConc') })).json() as {
+        day: { runs_started: number; steps_recorded: number };
+      };
+      assert.equal(usageConc.day.runs_started, 24);
+      assert.equal(usageConc.day.steps_recorded, 8);
+
+      // Monthly step limit linearizability under Read Committed
+      const orgStepCap = `p4s_${suffix}`;
+      await withOrgTx(pool, orgStepCap, async (c) => {
+        await c.query("INSERT INTO fl_org_quotas (org_id,max_runs_per_day,max_runs_per_month,max_steps_per_month,max_concurrent_runs,updated_by) VALUES ($1,100,100,100,10,'test')", [orgStepCap]);
+        await recordStepUsage(c, orgStepCap, 99, fixedNow);
+      });
+      const stepClient = await pool.connect();
+      let stepCommitted = false;
+      try {
+        const pidRes = await stepClient.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+        const stepPid = pidRes.rows[0]!.pid;
+        await stepClient.query('BEGIN');
+        await stepClient.query("SELECT set_config('app.org_id', $1, true)", [orgStepCap]);
+        await recordStepUsage(stepClient, orgStepCap, 1, fixedNow);
+        const admitPromise = withOrgTx(pool, orgStepCap, (c) => consumeRunQuota(c, orgStepCap, fixedNow));
+        // Confirm admission is genuinely blocked on stepClient's advisory lock before committing
+        let observedBlocked = false;
+        for (let i = 0; i < 40; i++) {
+          const waiting = await admin.query<{ blocked: boolean }>(
+            'SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid <> $1 AND $1 = ANY(pg_blocking_pids(pid))) AS blocked',
+            [stepPid],
+          );
+          if (waiting.rows[0]?.blocked) {
+            observedBlocked = true;
+            break;
+          }
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+        assert.equal(observedBlocked, true, 'expected concurrent admission to block on org advisory lock');
+        await stepClient.query('COMMIT');
+        stepCommitted = true;
+        await assert.rejects(admitPromise, (err: unknown) => err instanceof QuotaExceededError && err.metric === 'max_steps_per_month' && err.current === 100);
+      } finally {
+        if (!stepCommitted) await stepClient.query('ROLLBACK').catch(() => {});
+        stepClient.release();
       }
     } finally {
       await pool.end();

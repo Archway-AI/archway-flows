@@ -2,6 +2,13 @@
 
 All notable changes to Archway Flows are documented in this file.
 
+## [Unreleased]
+
+### Performance & Reliability
+- Added `sql/0004_perf_quota_rpcs.sql` (`public.fl_consume_run_quota`, `public.fl_record_step_usage`) to collapse per-run quota admission and step metering to a single Postgres round trip while preserving consistent organization advisory-lock ordering and `FORCE RLS` tenant isolation. Existing installations upgrading from `0.1.0` must apply `sql/0004_perf_quota_rpcs.sql` and re-apply `sql/setup-app-role.sql` before starting the updated API; startup fails fast in `assertNonPrivilegedRuntimeRole` if either function or its `EXECUTE` grant is missing.
+- Moved cold WASM transform compilation and base64 decoding in `flows-sandbox` off Tokio async executor threads onto the blocking pool while keeping hot cached small transforms inline.
+- Added bounded in-process webhook wakeup notifications, eliminated `QueryWorkflow` polling on sync webhooks without `respond_to_webhook`, and added a two-generation read-locked expression parse cache in `flows-worker`.
+
 ## [0.1.0] - 2026-12-20
 
 ### Phase 0: Core Engine, Postgres 18 RLS, and Temporal Proof

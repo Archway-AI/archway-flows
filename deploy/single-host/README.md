@@ -4,7 +4,7 @@ This directory ships hardened systemd unit files and an atomic nightly backup sc
 
 ## Prerequisites
 
-- Postgres 18 with the control plane migrations applied (`sql/0001_init.sql`, `sql/0002_phase1_runtime.sql`, `sql/0003_phase4_quotas_audit.sql`, `sql/setup-app-role.sql`, and `sql/setup-backup-role.sql`).
+- Postgres 18 with the control plane migrations applied (`sql/0001_init.sql`, `sql/0002_phase1_runtime.sql`, `sql/0003_phase4_quotas_audit.sql`, `sql/0004_perf_quota_rpcs.sql`, `sql/setup-app-role.sql`, and `sql/setup-backup-role.sql`).
 - A Temporal namespace (Temporal Cloud or a local Temporal server).
 - Node.js 24 LTS (`>=24.0.0`) and the compiled `flows-worker` release binary installed at `/usr/local/bin/flows-worker`.
 - Optional: `age` installed on `PATH` if enabling at-rest backup encryption via `BACKUP_AGE_RECIPIENT`.
@@ -49,6 +49,7 @@ SELECT pg_advisory_xact_lock(hashtextextended('archway-flows:schema-bootstrap', 
 \i /opt/archway-flows/sql/0001_init.sql
 \i /opt/archway-flows/sql/0002_phase1_runtime.sql
 \i /opt/archway-flows/sql/0003_phase4_quotas_audit.sql
+\i /opt/archway-flows/sql/0004_perf_quota_rpcs.sql
 \getenv app_password FLOWS_APP_PASSWORD
 SELECT set_config('flows.app_role', 'flows_app', true) IS NOT NULL AS role_set,
        set_config('flows.app_password', :'app_password', true) IS NOT NULL AS password_set;

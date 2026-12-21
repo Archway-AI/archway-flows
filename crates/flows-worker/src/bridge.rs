@@ -33,7 +33,8 @@ use crate::{
     ledger::ActionLedgerClient,
     workflow::{
         ConnectionsEventSignal, ConsentWithdrawalSignal, FlowBatchChild, FlowRun, FlowRunInput,
-        LedgerDecisionSignal, ReplaySeed, WebhookResponse,
+        LedgerDecisionSignal, ReplaySeed, WebhookResponse, WebhookWaiterGuard,
+        register_webhook_waiter,
     },
 };
 
@@ -268,6 +269,11 @@ async fn start_workflow(
             )
         })?;
     }
+    let has_respond_node = definition_has_respond_node(&req.definition)
+        || req.subflows.values().any(definition_has_respond_node);
+    let local_waiter = (sync_timeout.is_some() && has_respond_node)
+        .then(|| register_webhook_waiter(&org_id, &req.workflow_id))
+        .flatten();
     let input = FlowRunInput {
         org_id: org_id.clone(),
         person_key: req.person_key,
@@ -323,14 +329,24 @@ async fn start_workflow(
         .get_workflow_handle::<RunMarker>(req.workflow_id)
         .info()
         .clone();
-    info.run_id = Some(run_id);
+    info.run_id = Some(run_id.clone());
     let handle = WorkflowHandle::new(bridge.client.clone(), info);
     let finish = async {
         if duplicate {
             check_owner(&handle, &org_id).await.map_err(started_err)?;
         }
-        if sync_timeout.is_some() {
-            let outcome = await_webhook(&handle).await.map_err(started_err)?;
+        if let Some(timeout) = sync_timeout {
+            let may_have_respond_node = duplicate || has_respond_node;
+            let outcome = await_webhook(
+                &handle,
+                &run_id,
+                duplicate,
+                timeout,
+                may_have_respond_node,
+                local_waiter,
+            )
+            .await
+            .map_err(started_err)?;
             response["response"] = json!(outcome.response);
             response["runStatus"] = json!(outcome.run_status);
             if let Some(output) = outcome.output {
@@ -347,10 +363,62 @@ async fn start_workflow(
     }
 }
 
-fn webhook_poll_delay(attempt: usize) -> Duration {
-    let millis = [2, 5, 10, 25, 50, 100].get(attempt).copied().unwrap_or(250);
-    Duration::from_millis(millis)
+fn definition_has_respond_node(definition: &Value) -> bool {
+    fn has_in_nodes(nodes: &[Value]) -> bool {
+        nodes.iter().any(|node| {
+            let kind = node.get("type").and_then(Value::as_str);
+            if kind == Some("respond_to_webhook") {
+                return true;
+            }
+            if kind == Some("for_each") {
+                if let Some(body) = node.get("body").and_then(Value::as_array)
+                    && has_in_nodes(body)
+                {
+                    return true;
+                }
+                if let Some(body) = node
+                    .get("body")
+                    .and_then(|b| b.get("nodes"))
+                    .and_then(Value::as_array)
+                    && has_in_nodes(body)
+                {
+                    return true;
+                }
+            }
+            if kind == Some("subflow")
+                && let Some(sub) = node
+                    .get("definition")
+                    .and_then(|d| d.get("nodes"))
+                    .and_then(Value::as_array)
+                && has_in_nodes(sub)
+            {
+                return true;
+            }
+            false
+        })
+    }
+    definition
+        .get("nodes")
+        .and_then(Value::as_array)
+        .is_some_and(|nodes| has_in_nodes(nodes))
 }
+
+fn webhook_poll_delay(attempt: usize, has_local_waiter: bool, remaining: Duration) -> Duration {
+    let raw = if !has_local_waiter {
+        let millis = [2, 5, 10, 25, 50, 100].get(attempt).copied().unwrap_or(250);
+        Duration::from_millis(millis)
+    } else if attempt == 0 {
+        Duration::from_millis(15)
+    } else {
+        let millis = [50, 100, 250].get(attempt - 1).copied().unwrap_or(250);
+        Duration::from_millis(millis)
+    };
+    let cap = (remaining / 4).max(Duration::from_millis(1));
+    raw.min(cap)
+}
+
+const MAX_CONSECUTIVE_QUERY_ERRORS: usize = 5;
+const MIN_QUERY_ERROR_WINDOW: Duration = Duration::from_secs(2);
 
 struct SyncWebhookOutcome {
     response: WebhookResponse,
@@ -360,31 +428,94 @@ struct SyncWebhookOutcome {
 
 async fn await_webhook(
     handle: &WorkflowHandle<Client, RunMarker>,
+    expected_run_id: &str,
+    duplicate: bool,
+    sync_timeout: Duration,
+    may_have_respond_node: bool,
+    local_waiter: Option<(WebhookWaiterGuard, oneshot::Receiver<String>)>,
 ) -> Result<SyncWebhookOutcome, StatusCode> {
     let query = || handle.query(FlowRun::webhook_response, (), Default::default());
-    let poll = async {
-        let mut attempt = 0;
-        loop {
-            if let Ok(Some(response)) = query().await {
-                return response;
-            }
-            tokio::time::sleep(webhook_poll_delay(attempt)).await;
-            attempt += 1;
-        }
-    };
-    let mut result = tokio::select! {
-        response = poll => return Ok(SyncWebhookOutcome {
-            response,
-            run_status: "running",
-            output: None,
-        }),
-        result = handle.get_result(Default::default()) => result.map_err(|err| {
+    let mut result = if !may_have_respond_node {
+        handle.get_result(Default::default()).await.map_err(|err| {
             if err.is_workflow_outcome() {
                 StatusCode::UNPROCESSABLE_ENTITY
             } else {
                 StatusCode::BAD_GATEWAY
             }
-        })?,
+        })?
+    } else {
+        let (_guard, mut local_rx) = match local_waiter {
+            Some((guard, rx)) => (Some(guard), Some(rx)),
+            None => (None, None),
+        };
+        let has_local_waiter = !duplicate && local_rx.is_some();
+        let deadline = tokio::time::Instant::now() + sync_timeout;
+        let poll = async {
+            let mut attempt = 0usize;
+            let mut consecutive_errors = 0usize;
+            let mut first_error_at: Option<tokio::time::Instant> = None;
+            let mut immediate = duplicate || local_rx.is_none();
+            loop {
+                let slept = !immediate;
+                if slept {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let sleep = tokio::time::sleep(webhook_poll_delay(
+                        attempt,
+                        has_local_waiter,
+                        remaining,
+                    ));
+                    tokio::pin!(sleep);
+                    match local_rx.as_mut() {
+                        Some(rx) => {
+                            tokio::select! {
+                                res = rx => {
+                                    local_rx = None;
+                                    if res.ok().as_deref() != Some(expected_run_id) {
+                                        sleep.await;
+                                    }
+                                }
+                                () = &mut sleep => {}
+                            }
+                        }
+                        None => sleep.await,
+                    }
+                }
+                immediate = false;
+                match query().await {
+                    Ok(Some(response)) => return Ok(response),
+                    Ok(None) => {
+                        consecutive_errors = 0;
+                        first_error_at = None;
+                    }
+                    Err(_) => {
+                        consecutive_errors += 1;
+                        let since = *first_error_at.get_or_insert_with(tokio::time::Instant::now);
+                        if consecutive_errors >= MAX_CONSECUTIVE_QUERY_ERRORS
+                            && since.elapsed() >= MIN_QUERY_ERROR_WINDOW
+                        {
+                            return Err(StatusCode::BAD_GATEWAY);
+                        }
+                    }
+                }
+                if slept {
+                    attempt = attempt.saturating_add(1);
+                }
+            }
+        };
+        tokio::select! {
+            polled = poll => return Ok(SyncWebhookOutcome {
+                response: polled?,
+                run_status: "running",
+                output: None,
+            }),
+            result = handle.get_result(Default::default()) => result.map_err(|err| {
+                if err.is_workflow_outcome() {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                } else {
+                    StatusCode::BAD_GATEWAY
+                }
+            })?,
+        }
     };
     let run_status = match result.get("status").and_then(Value::as_str) {
         Some("cancelled") => "cancelled",
@@ -396,7 +527,9 @@ async fn await_webhook(
         flows_kernel::validate::secrets::inspect(value)
             .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
     }
-    if let Some(response) = query().await.map_err(|_| StatusCode::BAD_GATEWAY)? {
+    if may_have_respond_node
+        && let Some(response) = query().await.map_err(|_| StatusCode::BAD_GATEWAY)?
+    {
         return Ok(SyncWebhookOutcome {
             response,
             run_status,
@@ -700,11 +833,52 @@ mod tests {
     use tower::ServiceExt;
 
     #[test]
-    fn webhook_polling_backs_off_and_caps_at_250_ms() {
-        for (attempt, millis) in [2, 5, 10, 25, 50, 100, 250, 250].into_iter().enumerate() {
-            assert_eq!(webhook_poll_delay(attempt), Duration::from_millis(millis));
+    fn webhook_polling_delays_preserve_remote_speed_and_cap_steady_state() {
+        for (attempt, millis) in [2, 5, 10, 25, 50, 100, 250].into_iter().enumerate() {
+            assert_eq!(
+                webhook_poll_delay(attempt, false, Duration::from_secs(30)),
+                Duration::from_millis(millis)
+            );
         }
-        assert_eq!(webhook_poll_delay(usize::MAX), Duration::from_millis(250));
+        assert_eq!(
+            webhook_poll_delay(0, true, Duration::from_secs(30)),
+            Duration::from_millis(15)
+        );
+        assert_eq!(
+            webhook_poll_delay(0, true, Duration::from_millis(40)),
+            Duration::from_millis(10)
+        );
+        assert_eq!(
+            webhook_poll_delay(1, true, Duration::from_millis(30)),
+            Duration::from_micros(7_500)
+        );
+        for (attempt, millis) in [50, 100, 250, 250].into_iter().enumerate() {
+            assert_eq!(
+                webhook_poll_delay(attempt + 1, true, Duration::from_secs(30)),
+                Duration::from_millis(millis)
+            );
+        }
+        assert_eq!(
+            webhook_poll_delay(usize::MAX, true, Duration::from_secs(30)),
+            Duration::from_millis(250)
+        );
+    }
+
+    #[test]
+    fn respond_node_detection_inspects_top_level_loops_and_subflows() {
+        assert!(definition_has_respond_node(&json!({
+            "nodes": [{"id": "reply", "type": "respond_to_webhook"}]
+        })));
+        assert!(!definition_has_respond_node(&json!({
+            "nodes": [{"id": "done", "type": "noop"}]
+        })));
+        assert!(definition_has_respond_node(&json!({
+            "nodes": [{
+                "id": "each",
+                "type": "for_each",
+                "body": [{"id": "reply", "type": "respond_to_webhook"}]
+            }]
+        })));
     }
 
     #[test]
@@ -992,6 +1166,153 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("1")
         );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn await_webhook_handles_wakeup_remote_budget_duplicates_and_persistent_errors()
+    -> Result<(), Error> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use temporalio_client::tonic::Status;
+        use temporalio_common::protos::{
+            coresdk::AsJsonPayloadExt,
+            temporal::api::{common::v1::Payloads, workflowservice::v1::QueryWorkflowResponse},
+        };
+
+        crate::init_crypto_provider();
+        let expected = WebhookResponse {
+            status: 201,
+            headers: BTreeMap::new(),
+            body: json!({"instant": true}),
+        };
+        let fail_queries = Arc::new(AtomicBool::new(false));
+        let none_before_hit = Arc::new(AtomicUsize::new(0));
+        let query_count = Arc::new(AtomicUsize::new(0));
+        let fail_flag = Arc::clone(&fail_queries);
+        let none_remaining = Arc::clone(&none_before_hit);
+        let query_count_clone = Arc::clone(&query_count);
+        let expected_clone = expected.clone();
+        let options = ConnectionOptions::new(Url::parse("http://localhost:7233")?)
+            .dns_load_balancing(None)
+            .service_override(CallbackBasedGrpcService {
+                callback: Arc::new(move |request| {
+                    let count = Arc::clone(&query_count_clone);
+                    let should_fail = fail_flag.load(Ordering::Relaxed);
+                    let skip_hits = Arc::clone(&none_remaining);
+                    let response_value = expected_clone.clone();
+                    Box::pin(async move {
+                        match request.rpc.as_str() {
+                            "GetSystemInfo" => Ok(GrpcSuccessResponse {
+                                headers: HeaderMap::new(),
+                                proto: Vec::new(),
+                            }),
+                            "QueryWorkflow" => {
+                                count.fetch_add(1, Ordering::Relaxed);
+                                if should_fail {
+                                    return Err(Status::failed_precondition("query rejected"));
+                                }
+                                let reply = if skip_hits
+                                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                                        n.checked_sub(1)
+                                    })
+                                    .is_ok()
+                                {
+                                    None::<WebhookResponse>
+                                } else {
+                                    Some(response_value)
+                                };
+                                let payload = reply.as_json_payload().unwrap();
+                                Ok(GrpcSuccessResponse {
+                                    headers: HeaderMap::new(),
+                                    proto: QueryWorkflowResponse {
+                                        query_result: Some(Payloads {
+                                            payloads: vec![payload],
+                                        }),
+                                        query_rejected: None,
+                                        ..Default::default()
+                                    }
+                                    .encode_to_vec(),
+                                })
+                            }
+                            "GetWorkflowExecutionHistory" => {
+                                tokio::time::sleep(Duration::from_secs(30)).await;
+                                Err(temporalio_client::tonic::Status::deadline_exceeded("slow"))
+                            }
+                            rpc => panic!("unexpected RPC {rpc}"),
+                        }
+                    })
+                }),
+            })
+            .build();
+        let client = Client::connect(options, ClientOptions::new("default").build()).await?;
+        let handle = client.get_workflow_handle::<RunMarker>("wf-local-notify");
+
+        // 1) Local wakeup triggers one immediate verified QueryWorkflow before any virtual sleep
+        let t0 = tokio::time::Instant::now();
+        let waiter = register_webhook_waiter("shop", "wf-local-notify");
+        crate::workflow::notify_webhook_waiters_for_test("shop", "wf-local-notify", "run-1");
+        let outcome = await_webhook(
+            &handle,
+            "run-1",
+            false,
+            Duration::from_secs(30),
+            true,
+            waiter,
+        )
+        .await;
+        assert_eq!(outcome.unwrap().response, expected);
+        assert_eq!(query_count.load(Ordering::Relaxed), 1);
+        assert_eq!(t0.elapsed(), Duration::ZERO);
+
+        // 2) Remote worker (no local wakeup) returning None on first poll still delivers within 40ms timeout
+        query_count.store(0, Ordering::Relaxed);
+        none_before_hit.store(1, Ordering::Relaxed);
+        let t_remote = tokio::time::Instant::now();
+        let remote_waiter = register_webhook_waiter("shop", "wf-remote-only");
+        let remote_outcome = tokio::time::timeout(
+            Duration::from_millis(40),
+            await_webhook(
+                &handle,
+                "run-remote",
+                false,
+                Duration::from_millis(40),
+                true,
+                remote_waiter,
+            ),
+        )
+        .await
+        .expect("must not time out after an initial None on remote worker");
+        assert_eq!(remote_outcome.unwrap().response, expected);
+        assert_eq!(query_count.load(Ordering::Relaxed), 2);
+        assert!(t_remote.elapsed() < Duration::from_millis(25));
+
+        // 3) Duplicate start queries immediately even when no local waiter is registered
+        query_count.store(0, Ordering::Relaxed);
+        let t_dup = tokio::time::Instant::now();
+        let dup_outcome = await_webhook(
+            &handle,
+            "run-dup",
+            true,
+            Duration::from_secs(30),
+            true,
+            None,
+        )
+        .await;
+        assert_eq!(dup_outcome.unwrap().response, expected);
+        assert_eq!(query_count.load(Ordering::Relaxed), 1);
+        assert_eq!(t_dup.elapsed(), Duration::ZERO);
+
+        // 4) Persistent QueryWorkflow errors surface BAD_GATEWAY after error window instead of hanging
+        fail_queries.store(true, Ordering::Relaxed);
+        query_count.store(0, Ordering::Relaxed);
+        let t_err = tokio::time::Instant::now();
+        let err = await_webhook(&handle, "run-2", false, Duration::from_secs(30), true, None)
+            .await
+            .err();
+        assert_eq!(err, Some(StatusCode::BAD_GATEWAY));
+        assert!(query_count.load(Ordering::Relaxed) >= MAX_CONSECUTIVE_QUERY_ERRORS);
+        assert!(t_err.elapsed() >= MIN_QUERY_ERROR_WINDOW);
+        assert!(t_err.elapsed() < Duration::from_secs(5));
         Ok(())
     }
 }

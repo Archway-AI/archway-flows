@@ -14,14 +14,15 @@ mod wait;
 mod webhook;
 
 use flows_kernel::{
-    expr::{eval_expr, parse_expr},
+    expr::{Expr, eval_expr, parse_expr},
     filter::evaluate_filter,
     ir::{Condition, ExprOrString, FlowDefinitionV1, NodeKind, NodeSpec},
     validate_flow,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, OnceLock, RwLock};
 use temporalio_macros::{workflow, workflow_methods};
 use temporalio_sdk::{
     ApplicationFailure, SyncWorkflowContext, WorkflowCancellationToken, WorkflowContext,
@@ -38,6 +39,9 @@ pub use replay::ReplaySeed;
 use step::Step;
 pub use wait::ConnectionsEventSignal;
 pub use webhook::WebhookResponse;
+#[cfg(test)]
+pub(crate) use webhook::notify_waiters as notify_webhook_waiters_for_test;
+pub(crate) use webhook::{WebhookWaiterGuard, register_waiter as register_webhook_waiter};
 
 pub(super) const REGISTER_RUN_V1_PATCH: &str = "flows-register-run-v1";
 pub(super) const CHILD_PRE_REGISTER_V1_PATCH: &str = "flows-child-pre-register-v1";
@@ -149,10 +153,50 @@ fn termination(code: &'static str) -> WorkflowTermination {
     }
 }
 
+const MAX_EXPR_CACHE_GENERATION: usize = 2048;
+
+#[derive(Default)]
+struct ExprCache {
+    hot: HashMap<String, Arc<Expr>>,
+    warm: HashMap<String, Arc<Expr>>,
+}
+
+impl ExprCache {
+    fn insert(&mut self, source: &str, expr: Arc<Expr>) {
+        if self.hot.len() >= MAX_EXPR_CACHE_GENERATION && !self.hot.contains_key(source) {
+            self.warm = std::mem::take(&mut self.hot);
+        }
+        self.hot.insert(source.to_owned(), expr);
+    }
+}
+
+fn cached_parse_expr(source: &str) -> StepResult<Arc<Expr>> {
+    static CACHE: OnceLock<RwLock<ExprCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| RwLock::new(ExprCache::default()));
+    let warm_hit = if let Ok(guard) = cache.read() {
+        if let Some(expr) = guard.hot.get(source) {
+            return Ok(Arc::clone(expr));
+        }
+        guard.warm.get(source).map(Arc::clone)
+    } else {
+        None
+    };
+    if let Some(expr) = warm_hit {
+        if let Ok(mut guard) = cache.write() {
+            guard.insert(source, Arc::clone(&expr));
+        }
+        return Ok(expr);
+    }
+    let parsed = Arc::new(parse_expr(source).map_err(|_| "INVALID_EXPRESSION")?);
+    if let Ok(mut guard) = cache.write() {
+        guard.insert(source, Arc::clone(&parsed));
+    }
+    Ok(parsed)
+}
+
 fn evaluate(source: &str, data: &Value) -> StepResult<Value> {
-    parse_expr(source)
-        .and_then(|expr| eval_expr(&expr, data))
-        .map_err(|_| "INVALID_EXPRESSION")
+    let expr = cached_parse_expr(source)?;
+    eval_expr(&expr, data).map_err(|_| "INVALID_EXPRESSION")
 }
 
 fn template(value: &Value, data: &Value) -> StepResult<Value> {
@@ -468,5 +512,15 @@ mod tests {
             input.org_id = blank.into();
             assert_eq!(input.validate_org(), Err("INVALID_DEFINITION"));
         }
+    }
+
+    #[test]
+    fn cached_expression_evaluation_matches_fresh_parse_across_inputs() {
+        let expr = "concat(coalesce(trigger.tier, 'standard'), ':', str(trigger.total))";
+        let first = evaluate(expr, &json!({"trigger": {"total": 150, "tier": "vip"}})).unwrap();
+        let second = evaluate(expr, &json!({"trigger": {"total": 50}})).unwrap();
+        assert_eq!(first, json!("vip:150"));
+        assert_eq!(second, json!("standard:50"));
+        assert_eq!(evaluate("invalid((", &json!({})), Err("INVALID_EXPRESSION"));
     }
 }

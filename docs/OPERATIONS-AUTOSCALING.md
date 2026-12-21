@@ -45,7 +45,7 @@ Never run `flows-runner-archd` on a shared multi-tenant queue. Assign each tenan
 ## 4. PostgreSQL 18 Sizing and Connection Pooling
 
 - Run PostgreSQL 18 or newer.
-- Apply `sql/0001_init.sql`, `sql/0002_phase1_runtime.sql`, `sql/0003_phase4_quotas_audit.sql`, `sql/setup-app-role.sql`, and `sql/setup-backup-role.sql` using a privileged bootstrap role.
+- Apply `sql/0001_init.sql`, `sql/0002_phase1_runtime.sql`, `sql/0003_phase4_quotas_audit.sql`, `sql/0004_perf_quota_rpcs.sql`, `sql/setup-app-role.sql`, and `sql/setup-backup-role.sql` using a privileged bootstrap role.
 - Run `flows-api` exclusively as the non-privileged `flows_app` role (`NOSUPERUSER NOBYPASSRLS`). `assertNonPrivilegedRuntimeRole` fails startup if `flows_app` owns `fl_flows` or holds `UPDATE`, `DELETE`, or `TRUNCATE` privileges on `fl_flow_versions`, `fl_config_revisions`, or `fl_audit_log`.
 - `withOrgTx` uses `SET LOCAL app.org_id` inside explicit transactions, which is safe behind PgBouncer in `transaction` pooling mode.
 - Keep `pg_stat_statements` enabled and monitor:

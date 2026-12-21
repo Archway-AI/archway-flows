@@ -1,9 +1,7 @@
 use crate::{
     ABI_ALLOC_EXPORT, ABI_MEMORY_EXPORT, ABI_RUN_EXPORT, CacheStats, CompiledModuleCache,
-    DEFAULT_CACHE_CAPACITY, SandboxError, SandboxLimits, TransformSpec,
-    cache::{PreparedModule, Source},
-    limiter::Limiter,
-    validation::parse_output,
+    DEFAULT_CACHE_CAPACITY, SandboxError, SandboxLimits, TransformSpec, cache::Source,
+    limiter::Limiter, validation::parse_output,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -113,42 +111,79 @@ impl WasmSandbox {
     ) -> Result<SandboxExecutionResult, SandboxError> {
         limits.validate()?;
         source.validate(limits.max_module_bytes)?;
+        let deadline = Instant::now() + Duration::from_millis(limits.timeout_ms);
         let input_bytes = serde_json::to_vec(&input).map_err(|_| SandboxError::InputTooLarge)?;
         if input_bytes.len() > limits.max_input_bytes {
             return Err(SandboxError::InputTooLarge);
         }
 
-        let deadline = Instant::now() + Duration::from_millis(limits.timeout_ms);
         let permit = timeout_at(deadline.into(), self.semaphore.clone().acquire_owned())
             .await
             .map_err(|_| SandboxError::TimedOut)?
             .map_err(|_| SandboxError::Trap)?;
-        let prepared = self.cache.prepare(source, limits.max_module_bytes)?;
-        let inline = matches!(source, Source::Transform(_))
+        let inline_candidate = matches!(source, Source::Transform(_))
             && limits.max_fuel <= INLINE_TRANSFORM_FUEL
-            && input_bytes.len() <= INLINE_TRANSFORM_BYTES
-            && matches!(prepared, PreparedModule::Cached {module_bytes, ..} if module_bytes <= INLINE_TRANSFORM_BYTES);
+            && input_bytes.len() <= INLINE_TRANSFORM_BYTES;
+        let key = source.key()?;
+        if let Some((module, module_bytes)) =
+            self.cache.lookup_key(&key, limits.max_module_bytes)?
+        {
+            if inline_candidate && module_bytes <= INLINE_TRANSFORM_BYTES {
+                let _permit = permit;
+                let cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
+                let mut budget = Budget {
+                    deadline,
+                    cancelled: cancel.0.clone(),
+                    reserve: 0,
+                };
+                budget.check_time()?;
+                let result = execute_module(&module, &input_bytes, &limits, &mut budget);
+                budget.check_time()?;
+                return result;
+            }
+            let cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
+            let mut budget = Budget {
+                deadline,
+                cancelled: cancel.0.clone(),
+                reserve: limits.max_fuel,
+            };
+            let mut job = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                budget.check_time()?;
+                let result = execute_module(&module, &input_bytes, &limits, &mut budget);
+                budget.check_time()?;
+                result
+            });
+            return match timeout_at(deadline.into(), &mut job).await {
+                Ok(result) => result.map_err(|_| SandboxError::Trap)?,
+                Err(_) => {
+                    job.abort();
+                    Err(SandboxError::TimedOut)
+                }
+            };
+        }
+        let owned_source = source.to_owned();
         let cache = self.cache.clone();
         let cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
         let mut budget = Budget {
             deadline,
             cancelled: cancel.0.clone(),
-            reserve: if inline { 0 } else { limits.max_fuel },
+            reserve: limits.max_fuel,
         };
-        let execute = move || {
+        let mut job = tokio::task::spawn_blocking(move || {
             // A running blocking task can outlive the caller's timeout or cancellation.
             let _permit = permit;
             budget.check_time()?;
+            let prepared = cache.prepare_owned(key, owned_source, limits.max_module_bytes);
+            budget.check_time()?;
+            let prepared = prepared?;
             let compiled = cache.module(prepared);
             budget.check_time()?;
-            let result = execute_module(&compiled?, &input_bytes, &limits, &mut budget);
+            let compiled = compiled?;
+            let result = execute_module(&compiled, &input_bytes, &limits, &mut budget);
             budget.check_time()?;
             result
-        };
-        if inline {
-            return execute();
-        }
-        let mut job = tokio::task::spawn_blocking(execute);
+        });
         match timeout_at(deadline.into(), &mut job).await {
             Ok(result) => result.map_err(|_| SandboxError::Trap)?,
             Err(_) => {
@@ -278,4 +313,69 @@ fn execute_module(
             - store.get_fuel().map_err(|_| SandboxError::Trap)?,
         output_bytes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cold_transform_preparation_runs_off_async_executor() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let sandbox = WasmSandbox::with_cache_capacity(8);
+            let spec = TransformSpec::Wrap {
+                key: "wrapped".into(),
+            };
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.blocking_recv();
+            });
+            started_rx.await.unwrap();
+
+            let cold = sandbox.execute_transform(
+                &spec,
+                serde_json::json!({"a": 1}),
+                SandboxLimits {
+                    timeout_ms: 500,
+                    ..Default::default()
+                },
+            );
+            tokio::pin!(cold);
+
+            let mut ticks = 0usize;
+            for _ in 0..3 {
+                tokio::select! {
+                    biased;
+                    res = &mut cold => panic!("cold transform unexpectedly completed inline: {res:?}"),
+                    _ = tokio::task::yield_now() => {
+                        ticks += 1;
+                    }
+                }
+            }
+            assert_eq!(ticks, 3);
+            // Preparation itself has not started on the async executor while the blocking pool is occupied.
+            assert_eq!(sandbox.cache_stats().misses, 0);
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap();
+
+            let res = cold.await.unwrap();
+            assert_eq!(res.output, serde_json::json!({"wrapped": {"a": 1}}));
+            assert_eq!(sandbox.cache_stats().misses, 1);
+            assert_eq!(sandbox.cache_stats().hits, 0);
+
+            let warm = sandbox
+                .execute_transform(&spec, serde_json::json!({"a": 2}), SandboxLimits::default())
+                .await
+                .unwrap();
+            assert_eq!(warm.output, serde_json::json!({"wrapped": {"a": 2}}));
+            assert_eq!(sandbox.cache_stats().hits, 1);
+        });
+    }
 }

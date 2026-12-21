@@ -680,6 +680,7 @@ test('replay fails closed for downstream and nested effects and records override
     async query(sql: string, args: unknown[] = []) {
       if (sql.includes('FROM fl_runs')) return {rows:[{id:'source_record',flow_id:'f',flow_version_id:'v',trigger_event_id:'e',trigger_payload_json:{input:1},person_key:null,cancel_on_withdrawal:false,flow_slug:'test-flow'}]};
       if (sql.startsWith('SELECT v.definition_json')) return {rows:[{definition_json:definition,slug:'test-flow'}]};
+      if (sql.includes('fl_consume_run_quota')) return {rows:[{exceeded_metric:null,quota_limit:0,current_usage:0}]};
       if (sql.includes('SELECT DISTINCT ON')) return {rows:[]};
       if (sql.startsWith('INSERT INTO fl_runs')) { inserted = JSON.parse(String(args[7])); return {rows:[]}; }
       return {rows:[]};
@@ -720,6 +721,7 @@ test('webhook strips unsafe headers and persists normalized status and consent m
   let runStatus = 'succeeded'; let started: StartWorkflowRequest | undefined;
   const client = {async query(sql:string,args:unknown[] = []) {
     if (sql.startsWith('SELECT f.id,f.slug,v.id')) return {rows:[{id:'f',slug:'hook',version_id:'v',definition_json:definition,webhook_secret_ref:null}]};
+    if (sql.includes('fl_consume_run_quota')) return {rows:[{exceeded_metric:null,quota_limit:0,current_usage:0}]};
     if (sql.startsWith('INSERT INTO fl_runs')) {inserts.push(args); return {rows:[{id:'row'}]};}
     if (sql.startsWith('UPDATE fl_runs')) updates.push(args);
     return {rows:[]};

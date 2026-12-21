@@ -17,6 +17,7 @@ for required_file in \
   CONTRIBUTING.md \
   CHANGELOG.md \
   sql/0003_phase4_quotas_audit.sql \
+  sql/0004_perf_quota_rpcs.sql \
   sql/setup-backup-role.sql \
   docs/OPERATIONS-AUTOSCALING.md \
   docs/MIGRATING-FROM-SHOPIFY-FLOW.md \
