@@ -134,7 +134,16 @@ fn batch_size_counts_the_entire_serialized_input_in_bytes() {
             false,
         )
     };
-    let inherited = BatchInput::new(&run, "store", &body, &context, 0, Value::Array(vec![]), true).unwrap();
+    let inherited = BatchInput::new(
+        &run,
+        "store",
+        &body,
+        &context,
+        0,
+        Value::Array(vec![]),
+        true,
+    )
+    .unwrap();
     assert_eq!(inherited.run.cancel_on_withdrawal, Some(true));
     assert_eq!(build(json!("")).unwrap().run.cancel_on_withdrawal, None);
     let base = serde_json::to_vec(&build(json!("")).unwrap())
