@@ -1,0 +1,224 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "campaigns-deliverability-circuit-breaker",
+  "title": "Pause a campaign after a deliverability alert",
+  "description": "Review active sends at a bounce rate of 500 basis points or a complaint rate of 10 basis points. Pause only with approval and report the decision in Slack.",
+  "tenant": {
+    "connectProfileSlug": "store-primary"
+  },
+  "trigger": {
+    "id": "on_event",
+    "type": "connections_event",
+    "eventName": "deliverability_alert",
+    "idempotencyKey": {
+      "$expr": "trigger.event_id"
+    },
+    "filter": {
+      "op": "or",
+      "children": [
+        {
+          "op": "gte",
+          "path": "properties.bounce_rate_bps",
+          "value": 500
+        },
+        {
+          "op": "gte",
+          "path": "properties.complaint_rate_bps",
+          "value": 10
+        }
+      ]
+    }
+  },
+  "nodes": [
+    {
+      "id": "get_campaign",
+      "type": "query",
+      "tool": "campaigns_get_campaign",
+      "schemaHash": "sha256:6e96268ea1f641c5b784031c25dc4dbd66206daee87e35b737de1400aad78ab8",
+      "sideEffects": "none",
+      "args": {
+        "campaign_id": {
+          "$expr": "trigger.properties.campaign_id"
+        }
+      }
+    },
+    {
+      "id": "still_sending",
+      "type": "branch",
+      "condition": {
+        "op": "eq",
+        "path": "steps.get_campaign.output.status",
+        "value": "sending"
+      }
+    },
+    {
+      "id": "approve_pause",
+      "type": "approval",
+      "ledgerAction": "campaigns.pause.campaign",
+      "governedTool": "campaigns_pause_campaign",
+      "governedSchemaHash": "sha256:f7ef6ad4e2924450dd90d5117792c45a0c80160a5a355696be45c6470d9ea640",
+      "governedArgs": {
+        "campaign_id": {
+          "$expr": "steps.get_campaign.output.campaign_id"
+        },
+        "reason": "deliverability_alert"
+      },
+      "risk": "high",
+      "target": {
+        "$expr": "steps.get_campaign.output.campaign_id"
+      },
+      "expiresInSec": 900,
+      "input": {
+        "campaign_id": {
+          "$expr": "steps.get_campaign.output.campaign_id"
+        },
+        "reason": "deliverability_alert",
+        "bounce_rate_bps": {
+          "$expr": "trigger.properties.bounce_rate_bps"
+        },
+        "complaint_rate_bps": {
+          "$expr": "trigger.properties.complaint_rate_bps"
+        },
+        "threshold_bps": {
+          "$expr": "trigger.properties.threshold_bps"
+        }
+      }
+    },
+    {
+      "id": "pause_campaign",
+      "type": "connect_tool",
+      "tool": "campaigns_pause_campaign",
+      "schemaHash": "sha256:f7ef6ad4e2924450dd90d5117792c45a0c80160a5a355696be45c6470d9ea640",
+      "sideEffects": "idempotent",
+      "args": {
+        "campaign_id": {
+          "$expr": "steps.get_campaign.output.campaign_id"
+        },
+        "reason": "deliverability_alert"
+      },
+      "warrantRef": {
+        "$expr": "steps.approve_pause.output.warrant"
+      },
+      "idempotencyKey": {
+        "$expr": "steps.approve_pause.output.warrant.actionId"
+      }
+    },
+    {
+      "id": "notify_paused",
+      "type": "connect_tool",
+      "tool": "slack_postMessage",
+      "schemaHash": "sha256:ee623f4098f7c59f50bd8b3a6d2a790606016d99b2b676cc76df62fd2acb9fbb",
+      "sideEffects": "idempotent",
+      "args": {
+        "channel": "#ops-deliverability",
+        "text": {
+          "$expr": "concat('Campaign ', steps.get_campaign.output.campaign_id, ' was paused after a deliverability alert. Check bounce and complaint rates before resuming.')"
+        }
+      },
+      "idempotencyKey": {
+        "$expr": "concat('notify_paused:', trigger.event_id)"
+      }
+    },
+    {
+      "id": "notify_declined",
+      "type": "connect_tool",
+      "tool": "slack_postMessage",
+      "schemaHash": "sha256:ee623f4098f7c59f50bd8b3a6d2a790606016d99b2b676cc76df62fd2acb9fbb",
+      "sideEffects": "idempotent",
+      "args": {
+        "channel": "#ops-deliverability",
+        "text": {
+          "$expr": "concat('The pause request for campaign ', steps.get_campaign.output.campaign_id, ' was ', steps.approve_pause.output.decision, '. Check delivery now.')"
+        }
+      },
+      "idempotencyKey": {
+        "$expr": "concat('notify_declined:', trigger.event_id)"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "on_event",
+      "port": "out",
+      "to": "get_campaign"
+    },
+    {
+      "from": "get_campaign",
+      "port": "out",
+      "to": "still_sending"
+    },
+    {
+      "from": "still_sending",
+      "port": "true",
+      "to": "approve_pause"
+    },
+    {
+      "from": "approve_pause",
+      "port": "approved",
+      "to": "pause_campaign"
+    },
+    {
+      "from": "approve_pause",
+      "port": "rejected",
+      "to": "notify_declined"
+    },
+    {
+      "from": "approve_pause",
+      "port": "expired",
+      "to": "notify_declined"
+    },
+    {
+      "from": "pause_campaign",
+      "port": "out",
+      "to": "notify_paused"
+    }
+  ],
+  "pinData": {
+    "on_event": {
+      "event_id": "evt_deliverability_alert_4821",
+      "properties": {
+        "campaign_id": "campaign_123",
+        "bounce_rate_bps": 620,
+        "complaint_rate_bps": 7,
+        "threshold_bps": 500,
+        "occurred_at": "2026-01-01T12:00:00Z"
+      }
+    },
+    "get_campaign": {
+      "campaign_id": "campaign_123",
+      "status": "sending"
+    }
+  },
+  "ui": {
+    "positions": {
+      "on_event": {
+        "x": 0,
+        "y": 200
+      },
+      "get_campaign": {
+        "x": 320,
+        "y": 200
+      },
+      "still_sending": {
+        "x": 640,
+        "y": 200
+      },
+      "approve_pause": {
+        "x": 960,
+        "y": 200
+      },
+      "pause_campaign": {
+        "x": 1280,
+        "y": 200
+      },
+      "notify_paused": {
+        "x": 1600,
+        "y": 200
+      },
+      "notify_declined": {
+        "x": 1280,
+        "y": 400
+      }
+    }
+  }
+}

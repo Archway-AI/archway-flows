@@ -2,21 +2,100 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { validateFlowDefinition } from '@archwayai/flows-config';
-import { BUILTIN_ESTATE_MANIFESTS, createEstateExtensionRegistry, ExtensionRegistry, validateExtensionManifest } from '../dist/index.js';
-import { matchesJsonSchema, validateJsonSchema } from '../dist/json-schema.js';
+import {
+  BUILTIN_ESTATE_MANIFESTS, CAMPAIGNS_EXTENSION_MANIFEST, CONVERT_EXTENSION_MANIFEST,
+  HELPDESK_EXTENSION_MANIFEST, createEstateExtensionRegistry, ExtensionRegistry,
+  validateExtensionManifest, validateFlowExtensionManifest,
+} from '../dist/index.js';
+import { isObject, matchesJsonSchema, validateJsonSchema } from '../dist/json-schema.js';
 
 const copy = <T>(value: T): T => structuredClone(value);
 const commerce = BUILTIN_ESTATE_MANIFESTS[0];
 
 test('estate manifests validate and hash is independent of object key order', () => {
   for (const original of BUILTIN_ESTATE_MANIFESTS) {
-    const a = validateExtensionManifest(original);
+    const a = validateFlowExtensionManifest(original);
     assert.equal(a.ok, true, JSON.stringify(a));
     const reordered = Object.fromEntries(Object.entries(original).reverse());
     const b = validateExtensionManifest(reordered);
     assert.ok(a.ok && b.ok);
     assert.equal(a.manifest_sha256, b.manifest_sha256);
     assert.deepEqual(a.findings, []);
+  }
+});
+
+test('Campaigns, Convert and Helpdesk register their refresh queries and action policies', () => {
+  const registry = createEstateExtensionRegistry();
+  const manifests = [CAMPAIGNS_EXTENSION_MANIFEST, CONVERT_EXTENSION_MANIFEST, HELPDESK_EXTENSION_MANIFEST];
+  assert.deepEqual(BUILTIN_ESTATE_MANIFESTS.slice(3), manifests);
+  assert.deepEqual(manifests.flatMap(m => m.triggers.map(t => [t.eventName, t.refreshQueryId])), [
+    ['campaign_sent', 'campaigns.get_campaign'],
+    ['deliverability_alert', 'campaigns.get_campaign'],
+    ['segment_threshold_crossed', 'campaigns.get_segment_stats'],
+    ['experiment_significant', 'convert.get_experiment'],
+    ['guardrail_breached', 'convert.get_experiment'],
+    ['rollout_completed', 'convert.get_experiment'],
+    ['ticket_created', 'helpdesk.get_ticket'],
+    ['sla_breach_imminent', 'helpdesk.get_ticket'],
+    ['vip_escalation', 'helpdesk.get_ticket'],
+  ]);
+  for (const manifest of registry.listManifests()) {
+    for (const query of manifest.queries) assert.equal(query.sideEffects, 'none', query.id);
+  }
+  const tools = registry.exportConnectToolDescriptors();
+  for (const manifest of manifests) {
+    for (const trigger of manifest.triggers) assert.equal(trigger.id, `${manifest.appSlug}.${trigger.eventName}`);
+    for (const tool of [...manifest.queries, ...manifest.actions]) {
+      assert.equal(tool.toolOrOperation, tool.id.replace('.', '_'));
+      assert.equal(tools[tool.toolOrOperation]?.extensionId, tool.id);
+    }
+  }
+  assert.deepEqual(manifests.flatMap(m => m.actions.map(a => [a.id, a.sideEffects, a.defaultRisk])), [
+    ['campaigns.trigger_transactional', 'non_idempotent', 'standard'],
+    ['campaigns.pause_campaign', 'idempotent', 'high'],
+    ['campaigns.enroll_journey', 'non_idempotent', 'standard'],
+    ['convert.pause_experiment', 'idempotent', 'high'],
+    ['convert.promote_winner', 'non_idempotent', 'high'],
+    ['convert.notify_owner', 'non_idempotent', 'standard'],
+    ['helpdesk.add_internal_note', 'non_idempotent', 'standard'],
+    ['helpdesk.tag_ticket', 'idempotent', 'standard'],
+    ['helpdesk.assign_queue', 'idempotent', 'standard'],
+    ['helpdesk.send_reply', 'non_idempotent', 'high'],
+  ]);
+  assert.deepEqual(tools.helpdesk_add_internal_note?.inputSchema.required, ['ticket_id', 'note']);
+  assert.deepEqual(tools.helpdesk_send_reply?.inputSchema.required, ['ticket_id', 'reply_text']);
+});
+
+test('estate object schemas are closed and basis points are integers between 0 and 10000', () => {
+  function inspect(schema: unknown): void {
+    if (!isObject(schema)) return;
+    if (schema.type === 'object') assert.equal(schema.additionalProperties, false);
+    if (isObject(schema.properties)) {
+      for (const [key, property] of Object.entries(schema.properties)) {
+        if (key.endsWith('_bps')) {
+          assert.ok(isObject(property));
+          for (const value of [0, 10000]) assert.ok(matchesJsonSchema(value, property), key);
+          for (const value of [-1, 0.5, 10001]) assert.equal(matchesJsonSchema(value, property), false, key);
+        }
+        inspect(property);
+      }
+    }
+    inspect(schema.items);
+  }
+  for (const manifest of BUILTIN_ESTATE_MANIFESTS) {
+    for (const trigger of manifest.triggers) inspect(trigger.propertiesSchema);
+    for (const tool of [...manifest.queries, ...manifest.actions]) {
+      inspect(tool.inputSchema);
+      inspect(tool.outputSchema);
+    }
+  }
+  const alert = createEstateExtensionRegistry().getTriggerByEventName('deliverability_alert')!;
+  assert.ok(isObject(alert.samplePayload));
+  for (const key of ['bounce_rate_bps', 'complaint_rate_bps', 'threshold_bps']) {
+    assert.ok(Number.isSafeInteger(alert.samplePayload[key]), key);
+    const incomplete: Record<string, unknown> = { ...alert.samplePayload };
+    delete incomplete[key];
+    assert.equal(matchesJsonSchema(incomplete, alert.propertiesSchema), false, key);
   }
 });
 
@@ -74,11 +153,11 @@ test('JSON Schema matching enforces scalar, object, array and prototype constrai
 
 test('registry exports isolated metadata and detects cross-app collisions', () => {
   const registry = createEstateExtensionRegistry();
-  assert.equal(registry.listManifests().length,3);
+  assert.equal(registry.listManifests().length, 6);
   assert.equal(registry.getTriggerByEventName('order_created')?.refreshQueryId,'commerce.get_order');
   assert.ok(registry.getAction('reviews.publish_review'));
   assert.equal(registry.getPicker('commerce.locations')?.labelPath,'name');
-  assert.equal(registry.exportPaletteMetadata().triggers.length,9);
+  assert.equal(registry.exportPaletteMetadata().triggers.length, 18);
   const tools = registry.exportConnectToolDescriptors();
   assert.equal(tools.commerce_get_order?.kind,'query');
   assert.equal(registry.exportKernelToolSchemas().commerce_get_order?.name,'commerce_get_order');

@@ -1,0 +1,126 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "reviews-negative-sla-alert",
+  "title": "Flag low ratings for support follow-up",
+  "description": "Route published one- and two-star ratings to Helpdesk and Slack for follow-up under 16 CFR 465.7. Leave the review published and share only identifiers and counts.",
+  "tenant": {
+    "connectProfileSlug": "store-primary"
+  },
+  "trigger": {
+    "id": "on_event",
+    "type": "connections_event",
+    "eventName": "review_published",
+    "idempotencyKey": {
+      "$expr": "trigger.event_id"
+    },
+    "filter": {
+      "op": "lte",
+      "path": "properties.rating",
+      "value": 2
+    }
+  },
+  "nodes": [
+    {
+      "id": "get_summary",
+      "type": "query",
+      "tool": "reviews_get_product_summary",
+      "schemaHash": "sha256:ce2b79dbb879eadc909fc9f82cf7a2fd93fe21ac82b2debab8ba04ed1e634f5a",
+      "sideEffects": "none",
+      "args": {
+        "product_id": {
+          "$expr": "trigger.properties.product_id"
+        }
+      }
+    },
+    {
+      "id": "note_rating",
+      "type": "connect_tool",
+      "tool": "helpdesk_add_internal_note",
+      "schemaHash": "sha256:7f89bcbb5d4360810217cf37ac9f47b962e446fbf912f0ba17c59b6ac7d028d2",
+      "sideEffects": "non_idempotent",
+      "args": {
+        "ticket_id": {
+          "$expr": "concat('review:', trigger.properties.review_id)"
+        },
+        "note": {
+          "$expr": "concat('Published rating of ', trigger.properties.rating, ' stars for product ', steps.get_summary.output.product_id, '. Check for support issues within one business day. Leave the review published.')"
+        }
+      },
+      "idempotencyKey": {
+        "$expr": "concat('note_rating:', trigger.event_id)"
+      }
+    },
+    {
+      "id": "alert_support",
+      "type": "connect_tool",
+      "tool": "slack_postMessage",
+      "schemaHash": "sha256:ee623f4098f7c59f50bd8b3a6d2a790606016d99b2b676cc76df62fd2acb9fbb",
+      "sideEffects": "idempotent",
+      "args": {
+        "channel": "#ops-reviews",
+        "text": {
+          "$expr": "concat('Check review ', trigger.properties.review_id, ' for product ', steps.get_summary.output.product_id, ' within one business day. Published review count is ', steps.get_summary.output.published_count, '.')"
+        }
+      },
+      "idempotencyKey": {
+        "$expr": "concat('alert_support:', trigger.event_id)"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "on_event",
+      "port": "out",
+      "to": "get_summary"
+    },
+    {
+      "from": "get_summary",
+      "port": "out",
+      "to": "note_rating"
+    },
+    {
+      "from": "note_rating",
+      "port": "out",
+      "to": "alert_support"
+    }
+  ],
+  "pinData": {
+    "on_event": {
+      "event_id": "evt_review_published_4821",
+      "properties": {
+        "review_id": "review_123",
+        "product_id": "product_123",
+        "store_id": "store_123",
+        "rating": 2,
+        "verified_purchase": true,
+        "published_at": "2026-01-01T00:00:00Z"
+      }
+    },
+    "get_summary": {
+      "product_id": "product_123",
+      "published_count": 148,
+      "pending_count": 3,
+      "average_rating_hundredths": 428
+    }
+  },
+  "ui": {
+    "positions": {
+      "on_event": {
+        "x": 0,
+        "y": 200
+      },
+      "get_summary": {
+        "x": 320,
+        "y": 200
+      },
+      "note_rating": {
+        "x": 640,
+        "y": 200
+      },
+      "alert_support": {
+        "x": 960,
+        "y": 200
+      }
+    }
+  }
+}

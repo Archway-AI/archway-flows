@@ -1,0 +1,316 @@
+{
+  "schema": "archway.flow-extension.v1",
+  "appSlug": "campaigns",
+  "version": "1.0.0",
+  "title": "Campaigns",
+  "description": "Flows orchestrates operational workflows and campaign governance. JourneyEngine in archway-campaigns owns person-scoped lifecycle marketing journeys.",
+  "triggers": [
+    {
+      "id": "campaigns.campaign_sent",
+      "eventName": "campaign_sent",
+      "title": "Campaign Sent",
+      "description": "Emitted when a campaign finishes sending.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "campaign_id": {
+            "type": "string"
+          },
+          "sent_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "campaign_id",
+          "sent_count",
+          "occurred_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "campaign_id": "campaign_123",
+        "sent_count": 12500,
+        "occurred_at": "2026-01-01T12:00:00Z"
+      },
+      "refreshQueryId": "campaigns.get_campaign"
+    },
+    {
+      "id": "campaigns.deliverability_alert",
+      "eventName": "deliverability_alert",
+      "title": "Deliverability Alert",
+      "description": "Emitted when the bounce or complaint rate reaches a deliverability threshold. Rates and thresholds use basis points.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "campaign_id": {
+            "type": "string"
+          },
+          "bounce_rate_bps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "complaint_rate_bps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "threshold_bps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "campaign_id",
+          "bounce_rate_bps",
+          "complaint_rate_bps",
+          "threshold_bps",
+          "occurred_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "campaign_id": "campaign_123",
+        "bounce_rate_bps": 620,
+        "complaint_rate_bps": 7,
+        "threshold_bps": 500,
+        "occurred_at": "2026-01-01T12:00:00Z"
+      },
+      "refreshQueryId": "campaigns.get_campaign"
+    },
+    {
+      "id": "campaigns.segment_threshold_crossed",
+      "eventName": "segment_threshold_crossed",
+      "title": "Segment Threshold Crossed",
+      "description": "Emitted when a segment crosses a membership threshold.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "segment_id": {
+            "type": "string"
+          },
+          "member_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "threshold_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "segment_id",
+          "member_count",
+          "threshold_count",
+          "occurred_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "segment_id": "segment_123",
+        "member_count": 10020,
+        "threshold_count": 10000,
+        "occurred_at": "2026-01-01T12:00:00Z"
+      },
+      "refreshQueryId": "campaigns.get_segment_stats"
+    }
+  ],
+  "queries": [
+    {
+      "id": "campaigns.get_campaign",
+      "title": "Get Campaign",
+      "description": "Fetch the current sending status of a campaign.",
+      "toolOrOperation": "campaigns_get_campaign",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "campaign_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "campaign_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "campaign_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "campaign_id",
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "campaigns.get_segment_stats",
+      "title": "Get Segment Stats",
+      "description": "Fetch the current membership count for a segment.",
+      "toolOrOperation": "campaigns_get_segment_stats",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "segment_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "segment_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "segment_id": {
+            "type": "string"
+          },
+          "member_count": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "segment_id",
+          "member_count"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    }
+  ],
+  "actions": [
+    {
+      "id": "campaigns.trigger_transactional",
+      "title": "Trigger Transactional Message",
+      "description": "Send a transactional message to a profile using a Campaigns template.",
+      "toolOrOperation": "campaigns_trigger_transactional",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "template_id": {
+            "type": "string"
+          },
+          "profile_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "template_id",
+          "profile_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "non_idempotent",
+      "defaultRisk": "standard"
+    },
+    {
+      "id": "campaigns.pause_campaign",
+      "title": "Pause Campaign",
+      "description": "Pause campaign delivery and record the reason.",
+      "toolOrOperation": "campaigns_pause_campaign",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "campaign_id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "campaign_id",
+          "reason"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "idempotent",
+      "defaultRisk": "high"
+    },
+    {
+      "id": "campaigns.enroll_journey",
+      "title": "Enroll in Journey",
+      "description": "Request that JourneyEngine enroll a profile in an existing journey.",
+      "toolOrOperation": "campaigns_enroll_journey",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "journey_id": {
+            "type": "string"
+          },
+          "profile_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "journey_id",
+          "profile_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "non_idempotent",
+      "defaultRisk": "standard"
+    }
+  ],
+  "pickers": []
+}

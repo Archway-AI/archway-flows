@@ -1,0 +1,116 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "ops-webhook-sync-enrichment",
+  "title": "Enrich a signed webhook request",
+  "description": "Normalize a warehouse code, look up its shipping region and return JSON to the caller. Bind the signing reference when provisioning the webhook subscription.",
+  "tenant": {
+    "connectProfileSlug": "store-primary"
+  },
+  "trigger": {
+    "id": "on_webhook",
+    "type": "webhook",
+    "webhookSecretRef": {
+      "$secretRef": "vault:webhooks/ops-sync-signing"
+    }
+  },
+  "nodes": [
+    {
+      "id": "normalize",
+      "type": "transform",
+      "output": {
+        "warehouse_code": {
+          "$expr": "upper(trigger.warehouse_code)"
+        },
+        "request_id": {
+          "$expr": "trigger.request_id"
+        }
+      }
+    },
+    {
+      "id": "lookup_warehouse",
+      "type": "http_request",
+      "method": "GET",
+      "url": "https://logistics.example.com/v1/warehouse",
+      "headers": {
+        "Authorization": {
+          "$secretRef": "vault:logistics/lookup-authorization"
+        },
+        "X-Warehouse-Code": {
+          "$expr": "steps.normalize.output.warehouse_code"
+        }
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "respond",
+      "type": "respond_to_webhook",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "request_id": {
+          "$expr": "steps.normalize.output.request_id"
+        },
+        "warehouse_code": {
+          "$expr": "steps.normalize.output.warehouse_code"
+        },
+        "region": {
+          "$expr": "steps.lookup_warehouse.output.body.region"
+        }
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "on_webhook",
+      "port": "out",
+      "to": "normalize"
+    },
+    {
+      "from": "normalize",
+      "port": "out",
+      "to": "lookup_warehouse"
+    },
+    {
+      "from": "lookup_warehouse",
+      "port": "out",
+      "to": "respond"
+    }
+  ],
+  "pinData": {
+    "on_webhook": {
+      "request_id": "req_8402",
+      "warehouse_code": "pdx"
+    },
+    "lookup_warehouse": {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": {
+        "region": "US-West"
+      }
+    }
+  },
+  "ui": {
+    "positions": {
+      "on_webhook": {
+        "x": 0,
+        "y": 200
+      },
+      "normalize": {
+        "x": 320,
+        "y": 200
+      },
+      "lookup_warehouse": {
+        "x": 640,
+        "y": 200
+      },
+      "respond": {
+        "x": 960,
+        "y": 200
+      }
+    }
+  }
+}

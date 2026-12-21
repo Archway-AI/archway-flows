@@ -1,0 +1,354 @@
+{
+  "schema": "archway.flow-extension.v1",
+  "appSlug": "convert",
+  "version": "1.0.0",
+  "title": "Convert",
+  "description": "Monitor experiment results, review guardrail breaches and govern rollouts.",
+  "triggers": [
+    {
+      "id": "convert.experiment_significant",
+      "eventName": "experiment_significant",
+      "title": "Experiment Significant",
+      "description": "Emitted when an experiment variant reaches statistical significance.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "experiment_id": {
+            "type": "string"
+          },
+          "variant_id": {
+            "type": "string"
+          },
+          "confidence_bps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "sample_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "experiment_id",
+          "variant_id",
+          "confidence_bps",
+          "sample_count",
+          "occurred_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "experiment_id": "experiment_123",
+        "variant_id": "variant_b",
+        "confidence_bps": 9700,
+        "sample_count": 14400,
+        "occurred_at": "2026-01-01T12:00:00Z"
+      },
+      "refreshQueryId": "convert.get_experiment"
+    },
+    {
+      "id": "convert.guardrail_breached",
+      "eventName": "guardrail_breached",
+      "title": "Guardrail Breached",
+      "description": "Emitted when an experiment exceeds a guardrail threshold. Rates and thresholds use basis points.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "experiment_id": {
+            "type": "string"
+          },
+          "metric": {
+            "type": "string"
+          },
+          "observed_rate_bps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "threshold_bps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "sample_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "experiment_id",
+          "metric",
+          "observed_rate_bps",
+          "threshold_bps",
+          "sample_count",
+          "occurred_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "experiment_id": "experiment_123",
+        "metric": "checkout_error_rate",
+        "observed_rate_bps": 145,
+        "threshold_bps": 100,
+        "sample_count": 10000,
+        "occurred_at": "2026-01-01T12:00:00Z"
+      },
+      "refreshQueryId": "convert.get_experiment"
+    },
+    {
+      "id": "convert.rollout_completed",
+      "eventName": "rollout_completed",
+      "title": "Rollout Completed",
+      "description": "Emitted when a variant rollout completes.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "experiment_id": {
+            "type": "string"
+          },
+          "variant_id": {
+            "type": "string"
+          },
+          "rollout_bps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "experiment_id",
+          "variant_id",
+          "rollout_bps",
+          "occurred_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "experiment_id": "experiment_123",
+        "variant_id": "variant_b",
+        "rollout_bps": 10000,
+        "occurred_at": "2026-01-01T12:00:00Z"
+      },
+      "refreshQueryId": "convert.get_experiment"
+    }
+  ],
+  "queries": [
+    {
+      "id": "convert.get_experiment",
+      "title": "Get Experiment",
+      "description": "Fetch the current status of an experiment.",
+      "toolOrOperation": "convert_get_experiment",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "experiment_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "experiment_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "experiment_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "experiment_id",
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "convert.get_metrics",
+      "title": "Get Metrics",
+      "description": "Fetch sample counts and conversion rates by variant.",
+      "toolOrOperation": "convert_get_metrics",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "experiment_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "experiment_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "experiment_id": {
+            "type": "string"
+          },
+          "variants": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "variant_id": {
+                  "type": "string"
+                },
+                "sample_count": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "conversion_rate_bps": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 10000
+                }
+              },
+              "required": [
+                "variant_id",
+                "sample_count",
+                "conversion_rate_bps"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "experiment_id",
+          "variants"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    }
+  ],
+  "actions": [
+    {
+      "id": "convert.pause_experiment",
+      "title": "Pause Experiment",
+      "description": "Pause an experiment and record the reason.",
+      "toolOrOperation": "convert_pause_experiment",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "experiment_id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "experiment_id",
+          "reason"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "idempotent",
+      "defaultRisk": "high"
+    },
+    {
+      "id": "convert.promote_winner",
+      "title": "Promote Winner",
+      "description": "Start rolling out the winning variant of an experiment.",
+      "toolOrOperation": "convert_promote_winner",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "experiment_id": {
+            "type": "string"
+          },
+          "variant_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "experiment_id",
+          "variant_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "non_idempotent",
+      "defaultRisk": "high"
+    },
+    {
+      "id": "convert.notify_owner",
+      "title": "Notify Owner",
+      "description": "Send a message to the owner of an experiment.",
+      "toolOrOperation": "convert_notify_owner",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "experiment_id": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "experiment_id",
+          "message"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "non_idempotent",
+      "defaultRisk": "standard"
+    }
+  ],
+  "pickers": []
+}

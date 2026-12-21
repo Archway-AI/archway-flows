@@ -1,0 +1,195 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "reviews-moderation-approval",
+  "title": "Review a day-three moderation flag",
+  "description": "Ask a moderator to confirm evidence of a fake or incentivized review under 16 CFR 465.7 before hiding it. If approval is rejected or expires, alert the moderation team.",
+  "tenant": {
+    "connectProfileSlug": "store-primary"
+  },
+  "trigger": {
+    "id": "on_event",
+    "type": "connections_event",
+    "eventName": "moderation_flagged_day_3",
+    "idempotencyKey": {
+      "$expr": "trigger.event_id"
+    }
+  },
+  "nodes": [
+    {
+      "id": "get_alerts",
+      "type": "query",
+      "tool": "reviews_get_pending_alerts",
+      "schemaHash": "sha256:0cd844bfd8b76a55fde216a4469b6b91e8f1212dbfe48cf565f530f094020992",
+      "sideEffects": "none",
+      "args": {}
+    },
+    {
+      "id": "has_pending",
+      "type": "branch",
+      "condition": {
+        "op": "gt",
+        "path": "steps.get_alerts.output.pending_count",
+        "value": 0
+      }
+    },
+    {
+      "id": "approve_hide",
+      "type": "approval",
+      "ledgerAction": "reviews.hide.review",
+      "governedTool": "reviews_hide_review",
+      "governedSchemaHash": "sha256:d0eab87fa554e0b2c83e9037bcdb56be6b81d470f0b440d2c6e6d927b20b8fe6",
+      "governedArgs": {
+        "review_id": {
+          "$expr": "trigger.properties.review_id"
+        },
+        "moderation_reason_code": "fake_or_incentivized"
+      },
+      "risk": "high",
+      "target": {
+        "$expr": "trigger.properties.review_id"
+      },
+      "expiresInSec": 14400,
+      "input": {
+        "review_id": {
+          "$expr": "trigger.properties.review_id"
+        },
+        "moderation_reason_code": "fake_or_incentivized",
+        "alert_id": {
+          "$expr": "trigger.properties.alert_id"
+        },
+        "reason_code": {
+          "$expr": "trigger.properties.reason_code"
+        },
+        "instructions": "Confirm this review is still pending and the evidence supports this reason. Reject if the reason is unverified or based on rating alone."
+      }
+    },
+    {
+      "id": "hide_review",
+      "type": "connect_tool",
+      "tool": "reviews_hide_review",
+      "schemaHash": "sha256:d0eab87fa554e0b2c83e9037bcdb56be6b81d470f0b440d2c6e6d927b20b8fe6",
+      "sideEffects": "non_idempotent",
+      "args": {
+        "review_id": {
+          "$expr": "trigger.properties.review_id"
+        },
+        "moderation_reason_code": "fake_or_incentivized"
+      },
+      "idempotencyKey": {
+        "$expr": "steps.approve_hide.output.warrant.actionId"
+      },
+      "warrantRef": {
+        "$expr": "steps.approve_hide.output.warrant"
+      }
+    },
+    {
+      "id": "notify_moderators",
+      "type": "connect_tool",
+      "tool": "slack_postMessage",
+      "schemaHash": "sha256:ee623f4098f7c59f50bd8b3a6d2a790606016d99b2b676cc76df62fd2acb9fbb",
+      "sideEffects": "idempotent",
+      "args": {
+        "channel": "#ops-moderation",
+        "text": {
+          "$expr": "concat('The request to hide review ', trigger.properties.review_id, ' was ', steps.approve_hide.output.decision, '. Follow up on alert ', trigger.properties.alert_id, '.')"
+        }
+      },
+      "idempotencyKey": {
+        "$expr": "concat('notify_moderators:', trigger.event_id)"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "on_event",
+      "port": "out",
+      "to": "get_alerts"
+    },
+    {
+      "from": "get_alerts",
+      "port": "out",
+      "to": "has_pending"
+    },
+    {
+      "from": "has_pending",
+      "port": "true",
+      "to": "approve_hide"
+    },
+    {
+      "from": "approve_hide",
+      "port": "approved",
+      "to": "hide_review"
+    },
+    {
+      "from": "approve_hide",
+      "port": "rejected",
+      "to": "notify_moderators"
+    },
+    {
+      "from": "approve_hide",
+      "port": "expired",
+      "to": "notify_moderators"
+    }
+  ],
+  "pinData": {
+    "on_event": {
+      "event_id": "evt_moderation_flagged_day_3_4821",
+      "properties": {
+        "alert_id": "alert_123",
+        "review_id": "review_123",
+        "product_id": "product_123",
+        "store_id": "store_123",
+        "moderation_status": "pending",
+        "reason_code": "suspected_incentive",
+        "created_at": "2026-01-01T00:00:00Z",
+        "flagged_days": 3
+      }
+    },
+    "get_alerts": {
+      "overdue_count": 1,
+      "pending_count": 1,
+      "alerts": [
+        {
+          "alert_id": "alert_123",
+          "review_id": "review_123",
+          "product_id": "product_123",
+          "store_id": "store_123",
+          "moderation_status": "pending",
+          "sla_tier": "urgent",
+          "age_hours": 72,
+          "reason_code": "suspected_incentive",
+          "created_at": "2026-01-01T00:00:00Z",
+          "sla_due_at": "2026-01-04T00:00:00Z"
+        }
+      ]
+    }
+  },
+  "ui": {
+    "positions": {
+      "on_event": {
+        "x": 0,
+        "y": 200
+      },
+      "get_alerts": {
+        "x": 320,
+        "y": 200
+      },
+      "has_pending": {
+        "x": 640,
+        "y": 200
+      },
+      "approve_hide": {
+        "x": 960,
+        "y": 200
+      },
+      "hide_review": {
+        "x": 1280,
+        "y": 200
+      },
+      "notify_moderators": {
+        "x": 1280,
+        "y": 400
+      }
+    }
+  }
+}

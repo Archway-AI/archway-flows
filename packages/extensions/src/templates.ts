@@ -1,0 +1,53 @@
+import type { FlowDefinition } from '@archwayai/flows-config';
+import orderHold from './templates/commerce-high-value-order-hold.flow.json' with { type: 'json' };
+import restock from './templates/commerce-inventory-low-restock.flow.json' with { type: 'json' };
+import tierTag from './templates/commerce-vip-tier-tag.flow.json' with { type: 'json' };
+import fulfillment from './templates/commerce-unfulfilled-sla-escalation.flow.json' with { type: 'json' };
+import dunning from './templates/subscriptions-dunning-recovery.flow.json' with { type: 'json' };
+import retention from './templates/subscriptions-churn-save.flow.json' with { type: 'json' };
+import ratingAlert from './templates/reviews-negative-sla-alert.flow.json' with { type: 'json' };
+import moderation from './templates/reviews-moderation-approval.flow.json' with { type: 'json' };
+import deliverability from './templates/campaigns-deliverability-circuit-breaker.flow.json' with { type: 'json' };
+import guardrail from './templates/convert-guardrail-auto-pause.flow.json' with { type: 'json' };
+import triage from './templates/helpdesk-vip-ai-triage.flow.json' with { type: 'json' };
+import enrichment from './templates/ops-webhook-sync-enrichment.flow.json' with { type: 'json' };
+
+export interface FlowTemplateDescriptor {
+  readonly id: string;
+  readonly slug: string;
+  readonly title: string;
+  readonly description: string;
+  readonly category: string;
+  readonly apps: readonly string[];
+  readonly tags: readonly string[];
+  readonly definition: FlowDefinition;
+}
+
+export const FLOW_TEMPLATES: readonly FlowTemplateDescriptor[] = [
+  { definition: orderHold, category: 'Commerce', apps: ['commerce', 'slack'], tags: ['fulfillment', 'approval'] },
+  { definition: restock, category: 'Commerce', apps: ['commerce'], tags: ['inventory', 'webhook'] },
+  { definition: tierTag, category: 'Commerce', apps: ['commerce'], tags: ['vip', 'tagging'] },
+  { definition: fulfillment, category: 'Commerce', apps: ['commerce', 'helpdesk'], tags: ['fulfillment', 'sla'] },
+  { definition: dunning, category: 'Subscriptions', apps: ['subscriptions', 'slack'], tags: ['billing', 'approval'] },
+  { definition: retention, category: 'Subscriptions', apps: ['subscriptions', 'helpdesk'], tags: ['retention', 'approval'] },
+  { definition: ratingAlert, category: 'Reviews', apps: ['reviews', 'helpdesk', 'slack'], tags: ['ratings', 'sla'] },
+  { definition: moderation, category: 'Reviews', apps: ['reviews', 'slack'], tags: ['moderation', 'approval'] },
+  { definition: deliverability, category: 'Campaigns', apps: ['campaigns', 'slack'], tags: ['deliverability', 'approval'] },
+  { definition: guardrail, category: 'Convert', apps: ['convert', 'slack'], tags: ['experiment', 'approval'] },
+  { definition: triage, category: 'Helpdesk', apps: ['helpdesk'], tags: ['vip', 'ai', 'triage'] },
+  { definition: enrichment, category: 'Operations', apps: ['flows'], tags: ['webhook', 'http', 'enrichment'] },
+].map(({ definition, category, apps, tags }) => ({
+  id: definition.slug,
+  slug: definition.slug,
+  title: definition.title,
+  description: definition.description,
+  category,
+  apps,
+  tags,
+  definition: definition as FlowDefinition,
+}));
+
+export function getFlowTemplate(slug: string): FlowTemplateDescriptor | undefined {
+  const template = FLOW_TEMPLATES.find(entry => entry.slug === slug);
+  return template && structuredClone(template);
+}

@@ -1,0 +1,220 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "subscriptions-dunning-recovery",
+  "title": "Review a failed subscription payment",
+  "description": "Wait 24 hours, then check that the contract is active. Request approval for the current amount and alert billing if the retry is rejected or expires.",
+  "tenant": {
+    "connectProfileSlug": "store-primary"
+  },
+  "trigger": {
+    "id": "on_event",
+    "type": "connections_event",
+    "eventName": "billing_attempt_failed",
+    "idempotencyKey": {
+      "$expr": "trigger.event_id"
+    }
+  },
+  "nodes": [
+    {
+      "id": "wait_one_day",
+      "type": "wait",
+      "durationSec": 86400
+    },
+    {
+      "id": "refresh_contract",
+      "type": "refresh_entity",
+      "tool": "subscriptions_get_contract",
+      "schemaHash": "sha256:9f4ee8409ec1982619ff91737de5e6c77041a6401fa8518fbd376451a25c4d4f",
+      "sideEffects": "none",
+      "args": {
+        "contract_id": {
+          "$expr": "trigger.properties.contract_id"
+        }
+      }
+    },
+    {
+      "id": "contract_active",
+      "type": "branch",
+      "condition": {
+        "op": "eq",
+        "path": "steps.refresh_contract.output.status",
+        "value": "active"
+      }
+    },
+    {
+      "id": "approve_retry",
+      "type": "approval",
+      "ledgerAction": "subscriptions.retry.billing",
+      "governedTool": "subscriptions_retry_billing",
+      "governedSchemaHash": "sha256:f12106c26d08a600d078fb4c557aa3ff2226f2a9398c7f57d60faf9dc10c3976",
+      "governedArgs": {
+        "contract_id": {
+          "$expr": "steps.refresh_contract.output.contract_id"
+        },
+        "billing_attempt_id": {
+          "$expr": "trigger.properties.billing_attempt_id"
+        },
+        "amount_cents": {
+          "$expr": "steps.refresh_contract.output.amount_cents"
+        }
+      },
+      "risk": "high",
+      "target": {
+        "$expr": "steps.refresh_contract.output.contract_id"
+      },
+      "amountCents": {
+        "$expr": "steps.refresh_contract.output.amount_cents"
+      },
+      "currency": {
+        "$expr": "steps.refresh_contract.output.currency"
+      },
+      "expiresInSec": 86400,
+      "input": {
+        "contract_id": {
+          "$expr": "steps.refresh_contract.output.contract_id"
+        },
+        "billing_attempt_id": {
+          "$expr": "trigger.properties.billing_attempt_id"
+        },
+        "amount_cents": {
+          "$expr": "steps.refresh_contract.output.amount_cents"
+        },
+        "currency": {
+          "$expr": "steps.refresh_contract.output.currency"
+        }
+      }
+    },
+    {
+      "id": "retry_billing",
+      "type": "connect_tool",
+      "tool": "subscriptions_retry_billing",
+      "schemaHash": "sha256:f12106c26d08a600d078fb4c557aa3ff2226f2a9398c7f57d60faf9dc10c3976",
+      "sideEffects": "non_idempotent",
+      "args": {
+        "contract_id": {
+          "$expr": "steps.refresh_contract.output.contract_id"
+        },
+        "billing_attempt_id": {
+          "$expr": "trigger.properties.billing_attempt_id"
+        },
+        "amount_cents": {
+          "$expr": "steps.refresh_contract.output.amount_cents"
+        }
+      },
+      "idempotencyKey": {
+        "$expr": "steps.approve_retry.output.warrant.actionId"
+      },
+      "warrantRef": {
+        "$expr": "steps.approve_retry.output.warrant"
+      }
+    },
+    {
+      "id": "notify_declined",
+      "type": "connect_tool",
+      "tool": "slack_postMessage",
+      "schemaHash": "sha256:ee623f4098f7c59f50bd8b3a6d2a790606016d99b2b676cc76df62fd2acb9fbb",
+      "sideEffects": "idempotent",
+      "args": {
+        "channel": "#ops-billing",
+        "text": {
+          "$expr": "concat('Billing retry for ', steps.refresh_contract.output.contract_id, ' was ', steps.approve_retry.output.decision, '. Check the failed attempt before following up.')"
+        }
+      },
+      "idempotencyKey": {
+        "$expr": "concat('notify_declined:', trigger.event_id)"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "on_event",
+      "port": "out",
+      "to": "wait_one_day"
+    },
+    {
+      "from": "wait_one_day",
+      "port": "out",
+      "to": "refresh_contract"
+    },
+    {
+      "from": "refresh_contract",
+      "port": "out",
+      "to": "contract_active"
+    },
+    {
+      "from": "contract_active",
+      "port": "true",
+      "to": "approve_retry"
+    },
+    {
+      "from": "approve_retry",
+      "port": "approved",
+      "to": "retry_billing"
+    },
+    {
+      "from": "approve_retry",
+      "port": "rejected",
+      "to": "notify_declined"
+    },
+    {
+      "from": "approve_retry",
+      "port": "expired",
+      "to": "notify_declined"
+    }
+  ],
+  "pinData": {
+    "on_event": {
+      "event_id": "evt_billing_attempt_failed_4821",
+      "properties": {
+        "contract_id": "contract_123",
+        "billing_attempt_id": "attempt_123",
+        "attempt_number": 1,
+        "failure_reason_code": "declined",
+        "amount_cents": 2500,
+        "currency": "USD",
+        "status": "active",
+        "selling_plan_id": "plan_123",
+        "occurred_at": "2026-01-01T00:00:00Z"
+      }
+    },
+    "refresh_contract": {
+      "contract_id": "contract_123",
+      "status": "active",
+      "selling_plan_id": "plan_123",
+      "amount_cents": 2500,
+      "currency": "USD"
+    }
+  },
+  "ui": {
+    "positions": {
+      "on_event": {
+        "x": 0,
+        "y": 200
+      },
+      "wait_one_day": {
+        "x": 320,
+        "y": 200
+      },
+      "refresh_contract": {
+        "x": 640,
+        "y": 200
+      },
+      "contract_active": {
+        "x": 960,
+        "y": 200
+      },
+      "approve_retry": {
+        "x": 1280,
+        "y": 200
+      },
+      "retry_billing": {
+        "x": 1600,
+        "y": 200
+      },
+      "notify_declined": {
+        "x": 1600,
+        "y": 400
+      }
+    }
+  }
+}

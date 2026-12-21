@@ -1,0 +1,219 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "subscriptions-churn-save",
+  "title": "Review a retention offer after cancellation",
+  "description": "Use a contract amount of 10,000 cents or more as a high-value signal. Request approval before recording a retention note and tagging the Helpdesk ticket.",
+  "tenant": {
+    "connectProfileSlug": "store-primary"
+  },
+  "trigger": {
+    "id": "on_event",
+    "type": "connections_event",
+    "eventName": "subscription_cancelled",
+    "idempotencyKey": {
+      "$expr": "trigger.event_id"
+    }
+  },
+  "nodes": [
+    {
+      "id": "get_contract",
+      "type": "query",
+      "tool": "subscriptions_get_contract",
+      "schemaHash": "sha256:9f4ee8409ec1982619ff91737de5e6c77041a6401fa8518fbd376451a25c4d4f",
+      "sideEffects": "none",
+      "args": {
+        "contract_id": {
+          "$expr": "trigger.properties.contract_id"
+        }
+      }
+    },
+    {
+      "id": "high_value",
+      "type": "branch",
+      "condition": {
+        "op": "gte",
+        "path": "steps.get_contract.output.amount_cents",
+        "value": 10000
+      }
+    },
+    {
+      "id": "approve_retention",
+      "type": "approval",
+      "ledgerAction": "helpdesk.retention.note",
+      "governedTool": "helpdesk_add_internal_note",
+      "governedSchemaHash": "sha256:7f89bcbb5d4360810217cf37ac9f47b962e446fbf912f0ba17c59b6ac7d028d2",
+      "governedArgs": {
+        "ticket_id": {
+          "$expr": "concat('contract:', steps.get_contract.output.contract_id)"
+        },
+        "note": {
+          "$expr": "concat('Approved retention offer for high-value contract ', steps.get_contract.output.contract_id, ' (', steps.get_contract.output.amount_cents, ' ', steps.get_contract.output.currency, ').')"
+        }
+      },
+      "risk": "standard",
+      "target": {
+        "$expr": "steps.get_contract.output.contract_id"
+      },
+      "amountCents": {
+        "$expr": "steps.get_contract.output.amount_cents"
+      },
+      "currency": {
+        "$expr": "steps.get_contract.output.currency"
+      },
+      "expiresInSec": 86400,
+      "input": {
+        "contract_id": {
+          "$expr": "steps.get_contract.output.contract_id"
+        },
+        "amount_cents": {
+          "$expr": "steps.get_contract.output.amount_cents"
+        },
+        "currency": {
+          "$expr": "steps.get_contract.output.currency"
+        },
+        "status": {
+          "$expr": "steps.get_contract.output.status"
+        }
+      }
+    },
+    {
+      "id": "note_retention",
+      "type": "connect_tool",
+      "tool": "helpdesk_add_internal_note",
+      "schemaHash": "sha256:7f89bcbb5d4360810217cf37ac9f47b962e446fbf912f0ba17c59b6ac7d028d2",
+      "sideEffects": "non_idempotent",
+      "args": {
+        "ticket_id": {
+          "$expr": "concat('contract:', steps.get_contract.output.contract_id)"
+        },
+        "note": {
+          "$expr": "concat('Approved retention offer for high-value contract ', steps.get_contract.output.contract_id, ' (', steps.get_contract.output.amount_cents, ' ', steps.get_contract.output.currency, ').')"
+        }
+      },
+      "idempotencyKey": {
+        "$expr": "steps.approve_retention.output.warrant.actionId"
+      },
+      "warrantRef": {
+        "$expr": "steps.approve_retention.output.warrant"
+      }
+    },
+    {
+      "id": "tag_approved",
+      "type": "connect_tool",
+      "tool": "helpdesk_tag_ticket",
+      "schemaHash": "sha256:bd5bcc56c0ebfc0b7631164afeb9c95cb4aee7a00cf2497448f196d1e9a2a09b",
+      "sideEffects": "idempotent",
+      "args": {
+        "ticket_id": {
+          "$expr": "concat('contract:', steps.get_contract.output.contract_id)"
+        },
+        "tag": "retention-offer-approved"
+      }
+    },
+    {
+      "id": "tag_declined",
+      "type": "connect_tool",
+      "tool": "helpdesk_tag_ticket",
+      "schemaHash": "sha256:bd5bcc56c0ebfc0b7631164afeb9c95cb4aee7a00cf2497448f196d1e9a2a09b",
+      "sideEffects": "idempotent",
+      "args": {
+        "ticket_id": {
+          "$expr": "concat('contract:', steps.get_contract.output.contract_id)"
+        },
+        "tag": "retention-offer-not-approved"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "on_event",
+      "port": "out",
+      "to": "get_contract"
+    },
+    {
+      "from": "get_contract",
+      "port": "out",
+      "to": "high_value"
+    },
+    {
+      "from": "high_value",
+      "port": "true",
+      "to": "approve_retention"
+    },
+    {
+      "from": "approve_retention",
+      "port": "approved",
+      "to": "note_retention"
+    },
+    {
+      "from": "approve_retention",
+      "port": "rejected",
+      "to": "tag_declined"
+    },
+    {
+      "from": "approve_retention",
+      "port": "expired",
+      "to": "tag_declined"
+    },
+    {
+      "from": "note_retention",
+      "port": "out",
+      "to": "tag_approved"
+    }
+  ],
+  "pinData": {
+    "on_event": {
+      "event_id": "evt_subscription_cancelled_4821",
+      "properties": {
+        "contract_id": "contract_123",
+        "billing_attempt_id": "attempt_123",
+        "attempt_number": 1,
+        "failure_reason_code": "none",
+        "amount_cents": 12000,
+        "currency": "USD",
+        "status": "cancelled",
+        "selling_plan_id": "plan_annual_vip",
+        "occurred_at": "2026-01-01T12:00:00Z"
+      }
+    },
+    "get_contract": {
+      "contract_id": "contract_123",
+      "status": "cancelled",
+      "selling_plan_id": "plan_annual_vip",
+      "amount_cents": 12000,
+      "currency": "USD"
+    }
+  },
+  "ui": {
+    "positions": {
+      "on_event": {
+        "x": 0,
+        "y": 200
+      },
+      "get_contract": {
+        "x": 320,
+        "y": 200
+      },
+      "high_value": {
+        "x": 640,
+        "y": 200
+      },
+      "approve_retention": {
+        "x": 960,
+        "y": 200
+      },
+      "note_retention": {
+        "x": 1280,
+        "y": 200
+      },
+      "tag_approved": {
+        "x": 1600,
+        "y": 200
+      },
+      "tag_declined": {
+        "x": 1280,
+        "y": 400
+      }
+    }
+  }
+}
