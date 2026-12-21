@@ -1,0 +1,20 @@
+/* Hallmark · shape: app screen · genre: modern-minimal · theme: archway-ink · v2.0.0 */
+@import "tailwindcss";
+@import "@archwayai/ui/styles.css";
+@import "@archwayai/ui/shell.css";
+@import "@archwayai/ui/tailwind.css";
+@import "../studio.css";
+@source "../../node_modules/@archwayai/ui/dist";
+
+html,
+body {
+  overflow-x: clip;
+  min-height: 100%;
+}
+
+body {
+  margin: 0;
+  background-color: var(--ds-ground);
+  color: var(--ds-foreground);
+  font-family: var(--font-instrument-sans), sans-serif;
+}
