@@ -124,8 +124,6 @@ impl WasmSandbox {
             .map_err(|_| SandboxError::TimedOut)?
             .map_err(|_| SandboxError::Trap)?;
         let prepared = self.cache.prepare(source, limits.max_module_bytes)?;
-        // Only our emitter produces these bounded transforms. Keep all
-        // user-supplied bytecode and compilation on the blocking pool.
         let inline = matches!(source, Source::Transform(_))
             && limits.max_fuel <= INLINE_TRANSFORM_FUEL
             && input_bytes.len() <= INLINE_TRANSFORM_BYTES
@@ -154,14 +152,13 @@ impl WasmSandbox {
         match timeout_at(deadline.into(), &mut job).await {
             Ok(result) => result.map_err(|_| SandboxError::Trap)?,
             Err(_) => {
-                job.abort(); // Prevent a queued job from starting.
+                job.abort();
                 Err(SandboxError::TimedOut)
             }
         }
     }
 }
 
-// A caller can drop its future without waiting for Tokio's timeout.
 struct CancelOnDrop(Arc<AtomicBool>);
 
 impl Drop for CancelOnDrop {
@@ -173,7 +170,6 @@ impl Drop for CancelOnDrop {
 struct Budget {
     deadline: Instant,
     cancelled: Arc<AtomicBool>,
-    // Fuel not yet granted to the store. Alloc and run share both balances.
     reserve: u64,
 }
 
@@ -192,8 +188,6 @@ impl Budget {
         if required > remaining || self.reserve == 0 {
             return Err(SandboxError::OutOfFuel);
         }
-        // Shrink the slice for sub-64 ms deadlines. A single bulk memory
-        // operation can need more fuel and must fit in one grant.
         let millis = self
             .deadline
             .saturating_duration_since(Instant::now())
@@ -252,7 +246,7 @@ fn execute_module(
         .get_typed_func::<(i32, i32), i64>(&store, ABI_RUN_EXPORT)
         .map_err(|_| SandboxError::MissingExport)?;
 
-    let len = input.len() as i32; // bounded by HARD_MAX_INPUT_BYTES
+    let len = i32::try_from(input.len()).map_err(|_| SandboxError::InputTooLarge)?;
     if budget.reserve == 0 {
         store
             .set_fuel(limits.max_fuel)
@@ -262,7 +256,6 @@ fn execute_module(
     }
     let ptr = budget.call(&mut store, alloc, len)?;
     let offset = usize::try_from(ptr).map_err(|_| store.data().trap())?;
-    // Memory::write checks the entire range before copying any bytes.
     memory
         .write(&mut store, offset, input)
         .map_err(|_| store.data().trap())?;

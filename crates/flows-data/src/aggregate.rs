@@ -59,6 +59,15 @@ impl SumResult {
     }
 }
 
+fn order_independent_float_sum(integers: i128, mut floats: Vec<f64>) -> Result<f64, DataError> {
+    floats.sort_unstable_by(|a, b| a.abs().total_cmp(&b.abs()).then_with(|| a.total_cmp(b)));
+    let total = integers as f64 + floats.iter().sum::<f64>();
+    if !total.is_finite() {
+        return Err(DataError::NonFiniteNumber);
+    }
+    Ok(total)
+}
+
 pub fn sum(items: &[Value], field: Option<&str>) -> Result<SumResult, DataError> {
     let mut integers = 0i128;
     let mut floats = Vec::new();
@@ -78,13 +87,9 @@ pub fn sum(items: &[Value], field: Option<&str>) -> Result<SumResult, DataError>
     if floats.is_empty() {
         return Ok(SumResult::Integer(integers));
     }
-    // A fixed addition order makes rounding independent of incoming row order.
-    floats.sort_unstable_by(|a, b| a.abs().total_cmp(&b.abs()).then_with(|| a.total_cmp(b)));
-    let total = integers as f64 + floats.iter().sum::<f64>();
-    if !total.is_finite() {
-        return Err(DataError::NonFiniteNumber);
-    }
-    Ok(SumResult::Float(total))
+    Ok(SumResult::Float(order_independent_float_sum(
+        integers, floats,
+    )?))
 }
 
 pub fn min(items: &[Value], field: Option<&str>) -> Result<Option<Value>, DataError> {

@@ -128,7 +128,6 @@ impl Body {
                         let expr = parse_expr(source).map_err(|_| "INVALID_EXPRESSION")?;
                         needed.extend(extract_step_refs(&expr));
                     }
-                    // Branch and switch filters use plain paths, including the whole steps map.
                     if let Some(path) = map.get("path").and_then(Value::as_str) {
                         if path == "steps" {
                             needed.extend(inherited.keys().cloned());
@@ -287,7 +286,6 @@ impl FlowBatchChild {
                 .await
                 .map_err(termination)?;
             results.push(value.unwrap_or_default());
-            // The kernel enforces unique IDs across the parent and all loop bodies.
             let steps = data["steps"]
                 .as_object_mut()
                 .ok_or_else(|| termination(INVALID))?;
@@ -512,7 +510,6 @@ pub(super) fn pinned_definition<'a>(
         .or_else(|| config.get("definition")?.get("slug")?.as_str())
         .ok_or("INVALID_SUBFLOW")?;
     let pin = format!("{slug}:{version}");
-    // Consume only the chosen pin on this path, leaving other versions available.
     let definition = config
         .get("definition")
         .cloned()

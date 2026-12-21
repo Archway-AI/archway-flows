@@ -163,7 +163,6 @@ impl<W: State> Execution<'_, W> {
             node,
             data,
         )?;
-        // Project the request before attaching any single-use credential.
         step.input = json!(request);
         let mut opts = self.run.options(Some(node));
         opts.cancellation_token = Some(step.cancel.clone());

@@ -129,21 +129,18 @@ describe('Studio graph conversion and lossless round-trip', () => {
         flow,
       ),
     ).toBe(true);
-    // Duplicate existing edge rejected
     expect(
       isValidPortConnection(
         { source: 'check_preorder_or_first', sourceHandle: 'true', target: 'fetch_order_context', targetHandle: null },
         flow,
       ),
     ).toBe(false);
-    // Edge into trigger rejected
     expect(
       isValidPortConnection(
         { source: 'notify_declined', sourceHandle: 'out', target: 'on_order_created', targetHandle: null },
         flow,
       ),
     ).toBe(false);
-    // Invalid port name rejected
     expect(
       isValidPortConnection(
         { source: 'check_preorder_or_first', sourceHandle: 'approved', target: 'notify_declined', targetHandle: null },
@@ -169,7 +166,6 @@ describe('Deterministic DAG auto-layout', () => {
         expect(Number.isFinite(first[id]!.y)).toBe(true);
       }
 
-      // Verify zero bounding-box overlap (256x140 rendered card bounds)
       for (let i = 0; i < ids.length; i++) {
         for (let j = i + 1; j < ids.length; j++) {
           const a = first[ids[i]!]!;
@@ -217,7 +213,6 @@ describe('Undo / Redo history stack', () => {
     expect(state.present).toEqual({ step: 75 });
     expect(canRedo(state)).toBe(false);
 
-    // Pushing after undo clears future
     state = undoHistory(undoHistory(state));
     expect(state.present).toEqual({ step: 73 });
     state = pushHistory(state, { step: 999 });

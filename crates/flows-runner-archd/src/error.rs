@@ -1,7 +1,6 @@
 use flows_kernel::validate::secrets::contains_secret;
 use thiserror::Error;
 
-// Keep provider messages, raw arguments, and OS paths out of diagnostics.
 #[derive(Error)]
 #[error("{}", self.code())]
 pub enum CliError {

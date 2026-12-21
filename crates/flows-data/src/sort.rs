@@ -25,7 +25,6 @@ pub struct SortKey {
 }
 
 fn compare_integer_float(integer: i128, float: f64) -> Ordering {
-    // Saturation of the truncated float lies outside the JSON i64/u64 range.
     integer.cmp(&(float as i128)).then_with(|| {
         if float.fract() < 0.0 {
             Ordering::Greater

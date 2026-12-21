@@ -74,7 +74,6 @@ impl FlowRunInput {
         if report.valid {
             return Ok(flow);
         }
-        // Preserve the node's specific error even when kernel validation stops dispatch.
         if let Some(issue) = report.errors.first() {
             if issue.code == "INVALID_AGENT" {
                 return Err("INVALID_AGENT");

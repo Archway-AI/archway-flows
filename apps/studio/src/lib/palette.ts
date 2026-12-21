@@ -1,4 +1,4 @@
-import { BUILTIN_ESTATE_MANIFESTS, ExtensionRegistry, computeToolDigest, type ExtensionManifest, type JsonSchema, type PinnedConnectToolDescriptor } from './browser-extensions';
+import { BUILTIN_ESTATE_MANIFESTS, ExtensionRegistry, computeToolDigest, type ExtensionManifest, type JsonSchema, type PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
 import { ensureBrowserBuffer } from './browser-shims/ensure-buffer';
 import type { PaletteCategory, PaletteItem, StudioNode } from './types';
 ensureBrowserBuffer();

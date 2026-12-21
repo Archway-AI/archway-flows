@@ -52,77 +52,9 @@ node packages/kernel-wasm/scripts/build.mjs
 node --test packages/kernel-wasm/test/*.test.mjs
 pnpm -r typecheck
 
-echo "=== 2. Permissive OSS License Audit (Rust Crates + Workspace/Studio npm Packages) ==="
-cargo metadata --format-version 1 | node -e '
-const fs = require("node:fs");
-const meta = JSON.parse(fs.readFileSync(0, "utf8"));
-const bad = [];
-const disallowed = /\b(AGPL|GPL-[23]|LGPL-[23]|SSPL|SUL|BSL-1\.1|ELv2|Commons-Clause)\b/i;
-for (const pkg of meta.packages) {
-  const lic = pkg.license || "";
-  if (lic) {
-    const clauses = lic.split(/\s+OR\s+/i).map(c => c.replace(/[()]/g, "").trim());
-    const hasPermissive = clauses.some(c => !disallowed.test(c) && /\b(MIT|Apache-2\.0|BSD-|ISC|0BSD|Unlicense|Zlib|Unicode-3\.0|MPL-2\.0|CDLA-Permissive|BSL-1\.0|CC0-1\.0|OpenSSL|PostgreSQL|LLVM-exception)\b/i.test(c));
-    if (!hasPermissive) bad.push(`${pkg.name}@${pkg.version}: ${lic}`);
-  } else if (!pkg.license_file) {
-    bad.push(`${pkg.name}@${pkg.version}: missing license & license_file`);
-  }
-}
-console.log(`Audited ${meta.packages.length} Rust crates.`);
-if (bad.length > 0) {
-  console.error("Disallowed Rust licenses:", bad);
-  process.exit(1);
-}
-'
-node -e '
-const fs = require("node:fs");
-const path = require("node:path");
-const root = "node_modules/.pnpm";
-const seen = new Map();
-const hardDisallowed = /\b(AGPL|GPL-[23]|SSPL|SUL|BSL-1\.1|ELv2|Commons-Clause)\b/i;
-const lgpl = /\bLGPL-[23]\b/i;
-const permissive = /\b(MIT|Apache-2\.0|BSD-|ISC|0BSD|Unlicense|Zlib|Unicode-3\.0|MPL-2\.0|CDLA-Permissive|BSL-1\.0|CC0-1\.0|CC-BY-4\.0|BlueOak-1\.0\.0|Python-2\.0|WTFPL|Public Domain)\b/i;
-for (const entry of fs.readdirSync(root)) {
-  const nm = path.join(root, entry, "node_modules");
-  if (!fs.existsSync(nm)) continue;
-  for (const pkgEntry of fs.readdirSync(nm)) {
-    const dirs = pkgEntry.startsWith("@")
-      ? fs.readdirSync(path.join(nm, pkgEntry)).map(sub => path.join(nm, pkgEntry, sub))
-      : [path.join(nm, pkgEntry)];
-    for (const dir of dirs) {
-      const pj = path.join(dir, "package.json");
-      if (!fs.existsSync(pj)) continue;
-      let data;
-      try { data = JSON.parse(fs.readFileSync(pj, "utf8")); } catch { continue; }
-      if (!data.name || !data.version) continue;
-      const key = `${data.name}@${data.version}`;
-      if (seen.has(key)) continue;
-      const rawLic = typeof data.license === "string"
-        ? data.license
-        : (data.license && data.license.type) || (Array.isArray(data.licenses) ? data.licenses.map(l => l.type || l).join(" OR ") : "");
-      seen.set(key, rawLic);
-    }
-  }
-}
-const bad = [];
-const optionalDynamicLgpl = [];
-for (const [k, lic] of seen) {
-  if (!lic) { bad.push(`${k}: <missing>`); continue; }
-  const clauses = lic.split(/\s+OR\s+/i).map(c => c.replace(/[()]/g, "").trim());
-  const hasPermissive = clauses.some(c => !hardDisallowed.test(c) && !lgpl.test(c) && permissive.test(c));
-  if (hasPermissive) continue;
-  if (k.startsWith("@img/sharp-libvips-") && lgpl.test(lic) && !hardDisallowed.test(lic)) {
-    optionalDynamicLgpl.push(`${k}: ${lic} (Next.js optional dynamic shared library)`);
-    continue;
-  }
-  bad.push(`${k}: ${lic}`);
-}
-console.log(`Audited ${seen.size} npm packages.${optionalDynamicLgpl.length ? ` Noted optional dynamic LGPL: ${optionalDynamicLgpl.join(", ")}` : ""}`);
-if (bad.length > 0) {
-  console.error("Disallowed npm licenses:", bad);
-  process.exit(1);
-}
-'
+echo "=== 2. Repository Invariants & Permissive OSS License Audit (Rust Crates + npm Packages) ==="
+FLOWS_REQUIRE_CARGO=1 node scripts/check-invariants.mjs
+node --test scripts/check-invariants.test.mjs
 
 echo "=== 3. Postgres 18 FORCE RLS Control Plane, Extensions (6 Apps / 12 Templates), Agent Worker, CLI & Studio Tests ==="
 if [[ -z "${FLOWS_TEST_DATABASE_URL:-}" ]]; then

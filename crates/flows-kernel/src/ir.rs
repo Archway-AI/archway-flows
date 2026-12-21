@@ -216,8 +216,9 @@ impl ParallelBranch {
     }
 }
 
-/// Preserve explicit nulls in templates (distinct from an absent field).
-fn template<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+fn deserialize_present_json<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Value>, D::Error> {
     Value::deserialize(d).map(Some)
 }
 
@@ -243,7 +244,7 @@ pub enum NodeKind {
         schema_hash: String,
         #[serde(
             default,
-            deserialize_with = "template",
+            deserialize_with = "deserialize_present_json",
             skip_serializing_if = "Option::is_none"
         )]
         args: Option<Value>,
@@ -259,7 +260,7 @@ pub enum NodeKind {
         schema_hash: Option<String>,
         #[serde(
             default,
-            deserialize_with = "template",
+            deserialize_with = "deserialize_present_json",
             skip_serializing_if = "Option::is_none"
         )]
         args: Option<Value>,
@@ -275,7 +276,7 @@ pub enum NodeKind {
         schema_hash: Option<String>,
         #[serde(
             default,
-            deserialize_with = "template",
+            deserialize_with = "deserialize_present_json",
             skip_serializing_if = "Option::is_none"
         )]
         args: Option<Value>,
@@ -291,31 +292,31 @@ pub enum NodeKind {
         risk: Option<String>,
         #[serde(
             default,
-            deserialize_with = "template",
+            deserialize_with = "deserialize_present_json",
             skip_serializing_if = "Option::is_none"
         )]
         target: Option<Value>,
         #[serde(
             default,
-            deserialize_with = "template",
+            deserialize_with = "deserialize_present_json",
             skip_serializing_if = "Option::is_none"
         )]
         subject: Option<Value>,
         #[serde(
             default,
-            deserialize_with = "template",
+            deserialize_with = "deserialize_present_json",
             skip_serializing_if = "Option::is_none"
         )]
         amount_cents: Option<Value>,
         #[serde(
             default,
-            deserialize_with = "template",
+            deserialize_with = "deserialize_present_json",
             skip_serializing_if = "Option::is_none"
         )]
         currency: Option<Value>,
         #[serde(
             default,
-            deserialize_with = "template",
+            deserialize_with = "deserialize_present_json",
             skip_serializing_if = "Option::is_none"
         )]
         input: Option<Value>,
@@ -334,7 +335,7 @@ pub enum NodeKind {
     Transform {
         #[serde(
             default,
-            deserialize_with = "template",
+            deserialize_with = "deserialize_present_json",
             skip_serializing_if = "Option::is_none"
         )]
         output: Option<Value>,
@@ -350,13 +351,13 @@ pub enum NodeKind {
     HttpRequest {
         #[serde(
             default,
-            deserialize_with = "template",
+            deserialize_with = "deserialize_present_json",
             skip_serializing_if = "Option::is_none"
         )]
         headers: Option<Value>,
         #[serde(
             default,
-            deserialize_with = "template",
+            deserialize_with = "deserialize_present_json",
             skip_serializing_if = "Option::is_none"
         )]
         body: Option<Value>,

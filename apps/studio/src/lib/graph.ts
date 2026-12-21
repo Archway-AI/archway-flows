@@ -25,14 +25,11 @@ export function getOutputPortsForNode(node: StudioNode, usedPorts: readonly stri
 
 export type GraphPositions = Record<string, { x: number; y: number }>;
 const nodeHeight = (node: StudioNode) => Math.max(180, 105 + getOutputPortsForNode(node).length * 26);
-export function computeAutoLayout(flow: StudioFlow, options: { forceLayout?: boolean } = {}): GraphPositions {
-  const all = [flow.trigger, ...flow.nodes];
-  const byId = new Map(all.map(node => [node.id, node]));
-  const incoming = new Map(all.map(node => [node.id, [] as string[]]));
-  const outgoing = new Map(all.map(node => [node.id, [] as string[]]));
-  for (const edge of flow.edges) if (byId.has(edge.from) && byId.has(edge.to) && edge.from !== edge.to) {
-    outgoing.get(edge.from)!.push(edge.to); incoming.get(edge.to)!.push(edge.from);
-  }
+function assignLayersWithCycleFallback(
+  all: readonly StudioNode[],
+  incoming: Map<string, string[]>,
+  outgoing: Map<string, string[]>,
+): Map<string, number> {
   const indegree = new Map(all.map(node => [node.id, incoming.get(node.id)!.length]));
   const layer = new Map(all.map(node => [node.id, 0]));
   const queue = all.filter(node => indegree.get(node.id) === 0).map(node => node.id).sort();
@@ -44,7 +41,21 @@ export function computeAutoLayout(flow: StudioFlow, options: { forceLayout?: boo
       if (indegree.get(target) === 0) { queue.push(target); queue.sort(); }
     }
   }
-  // Invalid cyclic graphs remain editable and are placed in deterministic separate rows.
+  for (const node of all) {
+    if ((indegree.get(node.id) ?? 0) > 0) layer.set(node.id, 0);
+  }
+  return layer;
+}
+
+export function computeAutoLayout(flow: StudioFlow, options: { forceLayout?: boolean } = {}): GraphPositions {
+  const all = [flow.trigger, ...flow.nodes];
+  const byId = new Map(all.map(node => [node.id, node]));
+  const incoming = new Map(all.map(node => [node.id, [] as string[]]));
+  const outgoing = new Map(all.map(node => [node.id, [] as string[]]));
+  for (const edge of flow.edges) if (byId.has(edge.from) && byId.has(edge.to) && edge.from !== edge.to) {
+    outgoing.get(edge.from)!.push(edge.to); incoming.get(edge.to)!.push(edge.from);
+  }
+  const layer = assignLayersWithCycleFallback(all, incoming, outgoing);
   const layers = new Map<number, string[]>();
   for (const node of all) { const n = layer.get(node.id)!; layers.set(n, [...(layers.get(n) ?? []), node.id]); }
   const levels = [...layers.keys()].sort((a, b) => a - b);

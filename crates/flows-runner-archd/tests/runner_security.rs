@@ -951,7 +951,6 @@ async fn completion_failure_retries_the_original_receipt_until_sealed() {
     ));
     assert_eq!(f.journal.read_entries().unwrap(), before);
     f.ledger.unavailable.store(false, Ordering::SeqCst);
-    // A new runner must use the durable record, even if two startup scans race.
     let restarted = ArchdCliRunner::new(
         config("/bin/echo"),
         RunJournal::new(f.dir.path().join("runs.jsonl")),
@@ -1197,8 +1196,6 @@ async fn recovery_waits_for_active_execution_even_when_the_caller_cancels() {
     f.receipt(ActionOutcome::Succeeded);
 }
 
-// Reuse this native executable so the fixture goes through the real binary
-// checks, process group, pipes, and environment without a shell or script.
 #[test]
 #[ignore = "invoked by the runner with a specific child fixture mode"]
 fn runner_child_fixture() {
@@ -1221,7 +1218,6 @@ fn runner_child_fixture() {
             println!("sleep-pid={}", sleep.id());
             std::io::stdout().flush().unwrap();
             if std::env::var_os("WAIT_FOR_SLEEP").is_none() {
-                // Leave the inherited pipes open in the background process.
                 std::process::exit(0);
             }
             sleep.wait().unwrap();

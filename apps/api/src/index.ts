@@ -361,13 +361,37 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     return c.json({ flows: result.rows });
   });
   app.get('/v1/flows/:slug', async (c) => {
-    const result = await withOrgTx(deps.pool, c.get('identity').orgId, (client) => client.query<FlowRow>('SELECT id,slug,title,description,status,active_version_id FROM fl_flows WHERE slug=$1', [c.req.param('slug')]));
-    return result.rows[0] ? c.json(result.rows[0]) : c.json({ ok: false, error: 'not_found' }, 404);
+    const result = await withOrgTx(deps.pool, c.get('identity').orgId, async (client) => {
+      const flow = await client.query<FlowRow>('SELECT id,slug,title,description,status,active_version_id FROM fl_flows WHERE slug=$1', [c.req.param('slug')]);
+      const row = flow.rows[0];
+      if (!row) return null;
+      const version = row.active_version_id
+        ? await client.query<{ definition_json: ObjectValue }>('SELECT definition_json FROM fl_flow_versions WHERE flow_id=$1 AND id=$2', [row.id, row.active_version_id])
+        : await client.query<{ definition_json: ObjectValue }>('SELECT definition_json FROM fl_flow_versions WHERE flow_id=$1 ORDER BY version_num DESC LIMIT 1', [row.id]);
+      const pins = await client.query<{ node_id: string; payload_json: unknown }>('SELECT node_id,payload_json FROM fl_pinned_data WHERE flow_id=$1 ORDER BY node_id', [row.id]);
+      const pinData = Object.fromEntries(pins.rows.map(pin => [pin.node_id, pin.payload_json]));
+      return { ...row, ...(version.rows[0] ? { definition: version.rows[0].definition_json } : {}), pin_data: pinData };
+    });
+    return result ? c.json(result) : c.json({ ok: false, error: 'not_found' }, 404);
+  });
+  app.get('/v1/flows/:slug/versions', async (c) => {
+    const versions = await withOrgTx(deps.pool, c.get('identity').orgId, async (client) => {
+      const flow = await client.query<{ id: string; active_version_id: string | null }>('SELECT id,active_version_id FROM fl_flows WHERE slug=$1', [c.req.param('slug')]);
+      const row = flow.rows[0];
+      if (!row) return null;
+      const list = await client.query<{ id: string; version_num: number; definition_json: ObjectValue; content_sha256: string; published_by: string; published_at: Date }>(
+        'SELECT id,version_num,definition_json,content_sha256,published_by,published_at FROM fl_flow_versions WHERE flow_id=$1 ORDER BY version_num DESC',
+        [row.id],
+      );
+      return list.rows.map(item => ({ ...item, published: item.id === row.active_version_id }));
+    });
+    return versions ? c.json({ versions }) : c.json({ ok: false, error: 'not_found' }, 404);
   });
   app.put('/v1/flows/:slug/pin-data/:nodeId', async (c) => {
     const identity = c.get('identity');
     if (!canWrite(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
-    if (c.req.param('nodeId').length > 128) return invalid('Invalid node ID');
+    const nodeId = c.req.param('nodeId');
+    if (nodeId.length > 128 || ['__proto__', 'constructor', 'prototype'].includes(nodeId)) return invalid('Invalid node ID');
     const payload = await jsonBody(c.req.raw);
     if (payload === null) return invalid('Invalid pin data');
     try { canonicalizeJson(payload); } catch { return invalid('Invalid pin data'); }
@@ -375,10 +399,23 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const inserted = await withOrgTx(deps.pool, identity.orgId, async client => {
       const flow = await client.query<{ id: string }>('SELECT id FROM fl_flows WHERE slug=$1', [c.req.param('slug')]);
       if (!flow.rows[0]) return false;
-      await client.query('INSERT INTO fl_pinned_data (org_id,flow_id,node_id,payload_json,updated_by) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (org_id,flow_id,node_id) DO UPDATE SET payload_json=EXCLUDED.payload_json,updated_by=EXCLUDED.updated_by,updated_at=now()', [identity.orgId, flow.rows[0].id, c.req.param('nodeId'), JSON.stringify(payload), identity.actorId]);
+      await client.query('INSERT INTO fl_pinned_data (org_id,flow_id,node_id,payload_json,updated_by) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (org_id,flow_id,node_id) DO UPDATE SET payload_json=EXCLUDED.payload_json,updated_by=EXCLUDED.updated_by,updated_at=now()', [identity.orgId, flow.rows[0].id, nodeId, JSON.stringify(payload), identity.actorId]);
       return true;
     });
-    return inserted ? c.json({ ok: true, flow_slug: c.req.param('slug'), node_id: c.req.param('nodeId') }) : c.json({ ok: false, error: 'not_found' }, 404);
+    return inserted ? c.json({ ok: true, flow_slug: c.req.param('slug'), node_id: nodeId }) : c.json({ ok: false, error: 'not_found' }, 404);
+  });
+  app.delete('/v1/flows/:slug/pin-data/:nodeId', async (c) => {
+    const identity = c.get('identity');
+    if (!canWrite(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
+    const nodeId = c.req.param('nodeId');
+    if (nodeId.length > 128 || ['__proto__', 'constructor', 'prototype'].includes(nodeId)) return invalid('Invalid node ID');
+    const deleted = await withOrgTx(deps.pool, identity.orgId, async client => {
+      const flow = await client.query<{ id: string }>('SELECT id FROM fl_flows WHERE slug=$1', [c.req.param('slug')]);
+      if (!flow.rows[0]) return null;
+      const result = await client.query('DELETE FROM fl_pinned_data WHERE flow_id=$1 AND node_id=$2', [flow.rows[0].id, nodeId]);
+      return (result.rowCount ?? 0) > 0;
+    });
+    return deleted === null ? c.json({ ok: false, error: 'not_found' }, 404) : c.json({ ok: true, flow_slug: c.req.param('slug'), node_id: nodeId, deleted });
   });
   app.post('/v1/flows/:slug/simulate', async (c) => {
     const text = await c.req.text(); let body: unknown;
@@ -653,7 +690,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         const lower = name.toLowerCase();
         const allowed = ['content-type', 'cache-control', 'content-language', 'etag', 'vary'].includes(lower) || (lower.startsWith('x-') && !lower.startsWith('x-forwarded-'));
         if (allowed && /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name) && typeof value === 'string' && !/[\x00-\x1f\x7f]/.test(value)) {
-          try { headers.set(name, value); } catch { /* The HTTP implementation rejected this value. */ }
+          try { headers.set(name, value); } catch {}
         }
       }
       const isJsonBody = response.body !== null && response.body !== undefined && typeof response.body !== 'string';
@@ -719,12 +756,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (claim.kind === 'pending') return c.json({ ok: false, error: 'delivery_in_progress' }, 503, { 'Retry-After': '1' });
     if (claim.kind === 'not_found') return rateLimit('ledger', ledger.orgId) ?? c.json({ ok: false, error: 'not_found' }, 404);
     const releaseClaim = () => withOrgTx(deps.pool, ledger.orgId, client => client.query("DELETE FROM fl_dedupe_keys WHERE scope=$1 AND dedupe_key=$2 AND metadata_json->>'state'='pending' AND metadata_json->>'nonce'=$3", ['ledger_webhook', eventId, nonce]));
+    const tryReleaseExpiringClaim = async () => { try { await releaseClaim(); } catch {} };
     const limited = rateLimit('ledger', ledger.orgId);
     if (limited) { await releaseClaim(); return limited; }
     try {
       await deps.workflowStarter.signalDecision({ workflowId: claim.workflowId, orgId: ledger.orgId, actionId, decision, ...(warrantToken != null ? { warrantToken } : {}), ...(decidedAt != null ? { decidedAt } : {}), ...(reason != null ? { reason } : {}) });
     } catch {
-      try { await releaseClaim(); } catch { /* best effort: leave the claim to expire */ }
+      await tryReleaseExpiringClaim();
       return c.json({ ok: false, error: 'decision_signal_failed' }, 503);
     }
     try {
@@ -980,7 +1018,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       const runRow = run.rows[0];
       let savedStep: ObjectValue | undefined;
       let failure: { nodeId: string; summary: string | null } | undefined;
-      let projectedStatus: string | undefined;
+      let lockedRunStatus: string | undefined;
       for (const { body: record, nodeId, attempt } of records) {
         const step = await client.query(
           `INSERT INTO fl_run_steps (id,org_id,run_record_id,node_id,attempt,status,input_sha256,output_sha256,output_blob_ref,output_json,ledger_action_id,ledger_receipt_id,duration_ms,error_summary,started_at,finished_at)
@@ -1006,15 +1044,14 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         if (record.run_status === undefined && record.run_finished_at === undefined && record.run_error_summary === undefined) continue;
         const finishedAt = record.run_finished_at ?? (record.run_status !== undefined ? record.finished_at : null) ?? null;
         const summary = record.run_error_summary ?? (record.run_status !== undefined ? record.error_summary : null) ?? null;
-        // After the first UPDATE this transaction holds the row lock, so repeated 'running' projections are redundant.
-        if (projectedStatus !== undefined && projectedStatus === record.run_status && finishedAt === null && summary === null) continue;
+        if (lockedRunStatus !== undefined && lockedRunStatus === record.run_status && finishedAt === null && summary === null) continue;
         const updated = await client.query<{ status: string; error_summary: string | null }>(
           "UPDATE fl_runs SET status=COALESCE($2,status),finished_at=COALESCE($3::timestamptz,finished_at),error_summary=COALESCE($4,error_summary) WHERE id=$1 AND status NOT IN ('succeeded','failed','cancelled') AND (status <> 'running' OR $2 IS DISTINCT FROM 'pending') RETURNING status,error_summary",
           [runRow.id, record.run_status ?? null, finishedAt, summary],
         );
         if (updated.rows[0]) {
-          projectedStatus = updated.rows[0].status;
-          if (projectedStatus === 'failed' && runRow.is_error_handler !== true) {
+          lockedRunStatus = updated.rows[0].status;
+          if (lockedRunStatus === 'failed' && runRow.is_error_handler !== true) {
             failure = { nodeId, summary: updated.rows[0].error_summary ?? (typeof record.error_summary === 'string' ? record.error_summary : null) };
           }
         }

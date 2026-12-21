@@ -93,7 +93,6 @@ pub(super) async fn sync(
         agent_task_queue: bridge.agent_task_queue.clone(),
         person_key: None,
         replay: None,
-        // Recurring actions have no pre-created run record to project steps into.
         run_record_id: workflow_id.clone(),
         record_steps: Some(false),
     };

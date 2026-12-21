@@ -397,7 +397,6 @@ fn integer(value: &Value) -> Option<i64> {
         }
         Value::Number(n) => n.as_i64(),
         Value::String(s) => {
-            // Preserve all 64 bits of integer strings, including at the endpoints.
             let s = s.trim();
             if let Some((whole, fraction)) = s.split_once('.')
                 && !fraction.is_empty()

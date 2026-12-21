@@ -38,7 +38,6 @@ proptest! {
     fn quantifiers_count_toward_node_budget(width in 1..=32usize) {
         let leaf = json!({"op":"eq","path":"x","value":1});
         let branch = quantified("all", &leaf);
-        // One conjunction, one negation, and one quantifier plus leaf per branch.
         let mut children = vec![branch; width];
         children[0] = json!({"op":"not","child":children[0]});
         let node = json!({"op":"and","children":children});

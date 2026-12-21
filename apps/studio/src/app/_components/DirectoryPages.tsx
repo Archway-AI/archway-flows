@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { ExternalLink } from 'lucide-react';
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
-import { ExtensionRegistry, listFlowTemplates } from '../../lib/browser-extensions';
+import { ExtensionRegistry, listFlowTemplates } from '@archwayai/flows-extensions';
 import { buildActionLedgerUrl } from '../../lib/api-client';
 import { ensureBrowserBuffer } from '../../lib/browser-shims/ensure-buffer';
 import { standaloneDataSource } from '../../lib/standalone-catalog';

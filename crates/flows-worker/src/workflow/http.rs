@@ -32,7 +32,6 @@ fn prepare_request(org_id: &str, node: &NodeSpec, data: &Value) -> StepResult<Ht
     let mut values = BTreeMap::new();
     if let Some(headers) = headers {
         for (name, value) in headers.as_object().ok_or("INVALID_CONFIG")? {
-            // Only the pinned definition may choose a secret binding.
             let header = if value.get("$secretRef").is_some() {
                 serde_json::from_value(value.clone()).map_err(|_| "INVALID_CONFIG")?
             } else {
@@ -46,7 +45,6 @@ fn prepare_request(org_id: &str, node: &NodeSpec, data: &Value) -> StepResult<Ht
             }
         }
     }
-    // Recheck dynamic header values before committing an activity input to history.
     flows_kernel::validate::secrets::inspect(
         &json!({"nodes":[{"type":"http_request", "headers":values}]}),
     )

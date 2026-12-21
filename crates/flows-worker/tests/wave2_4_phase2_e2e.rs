@@ -1,4 +1,3 @@
-//! Live Phase 2 acceptance. All services bind to loopback, and each test owns its dev server.
 #[allow(dead_code)]
 #[path = "support/connect.rs"]
 mod connect;
@@ -644,7 +643,6 @@ async fn fairness(s: &Suite, pin: &str, noisy: &InFlight, quiet: &InFlight) -> R
 }
 
 async fn strict_rate(s: &Suite, pin: &str) -> Result<()> {
-    // Compare a single-attempt burst with a second burst whose activities may retry.
     for attempts in [1, 10] {
         let runs = try_join_all((0..4).map(|i| async move {
             let id = format!("rate-{attempts}-{i}");

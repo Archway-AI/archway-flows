@@ -313,7 +313,6 @@ impl CompleteAction {
         };
         let token = if self.warrant_token.starts_with("sha256:") {
             let detail = ledger.get_action(&self.action_id).await?;
-            // A lost completion reply or a racing compensation can leave only a receipt.
             if detail.warrant.is_none() {
                 return match attempt {
                     CompletionAttempt::First => Err(LedgerError::Response),
@@ -445,7 +444,7 @@ async fn execute_governed_tool(
         Err(error) => ("failed", Err(error.code())),
         Ok(prepared) => match verify(ledger, &warrant).await {
             Err(code) => {
-                prepared.close().await;
+                drop(prepared);
                 ("failed", Err(code))
             }
             Ok(()) => match prepared.invoke().await {
@@ -721,7 +720,6 @@ impl FlowActivities {
     ) -> Result<GovernedResult, ActivityError> {
         let org_id = input.call.org_id.clone();
         let mut result = execute_governed_tool(&self.ledger, &self.connect, input).await?;
-        // Sealing precedes storage. Preserve the receipt even if writing the blob fails.
         result.output = externalize_if_large(
             &*self.blob_store,
             &org_id,

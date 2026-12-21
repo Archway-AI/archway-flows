@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use flows_kernel::canonical::MAX_SAFE_INTEGER;
+use flows_kernel::{canonical::MAX_SAFE_INTEGER, validate::secrets::contains_secret};
 use hmac::{Hmac, Mac};
 use regex::RegexSet;
 use reqwest::{Client, StatusCode};
@@ -91,28 +91,14 @@ pub fn verify_internal_signature(
         .any(|actual| bool::from(expected.ct_eq(actual)))
 }
 
-// Mirror packages/config/src/secret-scanner.ts and remove expression and secret reference objects.
-static SECRETS: LazyLock<RegexSet> = LazyLock::new(|| {
-    RegexSet::new([
-        r"war_v1\.",
-        r"(?:sk|pk|rk|aw|al)_(?:live|test)_[A-Za-z0-9_-]{16,}",
-        r"sk-(?:proj-|svcacct-|ant-api\d*-)?[A-Za-z0-9_-]{20,}",
-        r"(?:arch_sk_|shp(?:at|ca|ss)_|ctk_)[A-Za-z0-9_-]{16,}",
-        r"klaviyo_(?:(?:sk|pk|live|test)_[A-Za-z0-9]{16,}|[A-Za-z0-9]{24,})",
-        r"whsec_[A-Za-z0-9+/=_-]{16,}",
-        r"(?:mcp_|gh[pousr]_)[A-Za-z0-9]{20,}",
-        r"xox[baprs]-[A-Za-z0-9-]{16,}",
-        r"https://hooks\.slack\.com/services/",
-        r"github_pat_[A-Za-z0-9_]{22,}",
-        r"(?:AKIA|ASIA)[A-Z0-9]{16}",
-        r"AIza[0-9A-Za-z_-]{35}",
-        r"eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}",
-        r"(?i)(?:https?|postgres(?:ql)?)://[^/\s:@?#]+:[^/\s@?#]+@",
-        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY",
-        r"(?i)\b(?:Bearer|Basic)\s+\S+",
-    ])
-    .expect("valid scanner expressions")
+static EXTRA_OUTPUT_SECRETS: LazyLock<RegexSet> = LazyLock::new(|| {
+    RegexSet::new([r"war_v1\.", r"(?i)\b(?:Bearer|Basic)\s+\S+"])
+        .expect("valid output sanitizer expressions")
 });
+
+fn is_secret_value(text: &str) -> bool {
+    contains_secret(text) || EXTRA_OUTPUT_SECRETS.is_match(text)
+}
 
 fn sensitive(key: &str) -> bool {
     if matches!(
@@ -135,12 +121,12 @@ fn sensitive(key: &str) -> bool {
     ]
     .iter()
     .any(|suffix| name.ends_with(suffix))
-        || SECRETS.is_match(key)
+        || is_secret_value(key)
 }
 
 pub fn sanitize_output(value: &mut Value) {
     match value {
-        Value::String(s) if SECRETS.is_match(s) => *value = Value::Null,
+        Value::String(s) if is_secret_value(s) => *value = Value::Null,
         Value::Object(map) => {
             map.retain(|key, _| !sensitive(key));
             map.values_mut().for_each(sanitize_output);
@@ -416,7 +402,6 @@ mod tests {
             client.batch_support.load(Ordering::Acquire),
             BATCH_UNSUPPORTED
         );
-        // Second call bypasses /steps/batch completely.
         client
             .record_steps_batch("org", "run", vec![big, json!({"node_id": "c"})])
             .await

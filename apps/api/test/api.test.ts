@@ -121,7 +121,6 @@ test('Postgres control plane and webhook integration', async (t) => {
     assert.equal((await post('/v1/config/apply', { config })).status, 200);
     let count = await withOrgTx(pool, org, (client) => client.query('SELECT count(*)::int AS n FROM fl_flows'));
     assert.equal(count.rows[0].n, 0);
-    // M3: live apply requires expected_revision and enforces plan_hash
     assert.equal((await post('/v1/config/apply', { config, dry_run: false })).status, 400);
     assert.equal((await post('/v1/config/apply', { config, dry_run: false, expected_revision: initial.before_revision, plan_hash: '0'.repeat(64) })).status, 409);
     const applied = await post('/v1/config/apply', { config, dry_run: false, expected_revision: initial.before_revision, plan_hash: initial.plan_hash });
@@ -133,7 +132,6 @@ test('Postgres control plane and webhook integration', async (t) => {
     const exported = await (await app.request('/v1/config/export', { headers })).json();
     assert.deepEqual(exported.resources, result.effective_resources);
     const ingress = (event: unknown, signature: string, text = JSON.stringify(event)) => app.request('/v1/ingress/connections/shop', { method: 'POST', headers: { 'content-type': 'application/json', 'x-archway-signature': signature }, body: text });
-    // Event ID bounds validation (archway.event.v1)
     for (const badId of ['short', '-bad-start-123', 'has space 123', 'a'.repeat(129)]) {
       const badEvt = { event_id: badId, event_name: 'order_created', properties: { total_cents: 60000 } };
       assert.equal((await ingress(badEvt, signWebhookBody(JSON.stringify(badEvt), secret, now))).status, 400, badId);
@@ -144,7 +142,6 @@ test('Postgres control plane and webhook integration', async (t) => {
     assert.equal((await ingress(high, signWebhookBody(JSON.stringify(high), secret, now - 301))).status, 401);
     assert.equal((await ingress(high, signWebhookBody(JSON.stringify(high), secret, now), `${JSON.stringify(high)} `)).status, 401);
     assert.equal((await (await ingress(low, signWebhookBody(JSON.stringify(low), secret, now))).json()).status, 'ignored');
-    // M1: prove startWorkflow runs outside any DB transaction/lock with pending row already committed
     let observedPendingStatus: string | null = null;
     let acquiredExclusiveFlowLock = false;
     starterHook = async (request) => {
@@ -167,7 +164,6 @@ test('Postgres control plane and webhook integration', async (t) => {
     assert.equal((await (await ingress(high, signWebhookBody(JSON.stringify(high), secret, now))).json()).status, 'duplicate');
     assert.equal(calls.length, 1);
 
-    // M1: non-duplicate startWorkflow failure transitions pending fl_runs row to failed, returns 503, and retry reclaims the failed row cleanly
     const failingEvent = { event_id: 'fail-event-001', event_name: 'order_created', properties: { total_cents: 60000, risk_level: 'high' } };
     starterHook = async () => { throw new Error('temporal unavailable'); };
     const failedIngress = await ingress(failingEvent, signWebhookBody(JSON.stringify(failingEvent), secret, now));
@@ -177,7 +173,6 @@ test('Postgres control plane and webhook integration', async (t) => {
     assert.equal(failedRun.rows[0]?.status, 'failed');
     assert.equal(failedRun.rows[0]?.error_summary, 'temporal unavailable');
     assert.ok(failedRun.rows[0]?.finished_at !== null);
-    // Retrying the same event reclaims the failed row instead of silently dropping as duplicate
     const retriedIngress = await ingress(failingEvent, signWebhookBody(JSON.stringify(failingEvent), secret, now));
     assert.equal(retriedIngress.status, 202);
     assert.equal((await retriedIngress.json()).status, 'accepted');
@@ -186,7 +181,6 @@ test('Postgres control plane and webhook integration', async (t) => {
     assert.equal(recoveredRun.rows[0]?.error_summary, null);
     assert.equal(recoveredRun.rows[0]?.finished_at, null);
 
-    // H3 + B1: reject static bearer & legacy un-timestamped HMAC; accept valid worker identifiers; reject real secrets; enforce write-once terminal steps and monotonic run status
     const stepPath = '/internal/runs/temporal-run-1/steps';
     const sendInternal = (data: unknown, ts = now) => {
       const raw = JSON.stringify(data);
@@ -200,41 +194,32 @@ test('Postgres control plane and webhook integration', async (t) => {
       });
     };
     const runningBody = { org_id: org, run_id: 'temporal-run-1', node_id: 'task-router', status: 'running', output_json: { route: 'task-router', connector: 'klaviyo_sync', tool: 'mcp_search', event: 'klaviyo_profile_updated', risk: 'risk-review', alert: 'disk-alerts', prompt: 'ask-support' } };
-    // Static bearer rejected
     assert.equal((await post(stepPath, runningBody, { authorization: 'Bearer internal-test-secret', 'content-type': 'application/json' })).status, 401);
-    // Legacy un-timestamped sha256= rejected
     const legacySig = `sha256=${createHmac('sha256', 'internal-test-secret').update(JSON.stringify(runningBody)).digest('hex')}`;
     assert.equal((await post(stepPath, runningBody, { 'x-archway-internal-signature': legacySig, 'content-type': 'application/json' })).status, 401);
-    // Expired timestamp rejected
     assert.equal((await sendInternal(runningBody, now - 301)).status, 401);
-    // Real secret in step telemetry fails closed; non-canonical statuses fail closed with 400
     assert.equal((await sendInternal({ ...runningBody, output_json: { leaked: 'sk_live_1234567890abcdef' } })).status, 400);
     assert.equal((await sendInternal({ ...runningBody, output_json: { api_key: 'raw-key-value' } })).status, 400);
     assert.equal((await sendInternal({ ...runningBody, status: 'completed' })).status, 400);
     assert.equal((await sendInternal({ ...runningBody, run_status: 'canceled' })).status, 400);
-    // Valid identifiers pass cleanly
     const runningStep = await sendInternal(runningBody);
     assert.equal(runningStep.status, 200, await runningStep.clone().text());
-    // Complete step and run with ledger IDs
     const succeededStep = await sendInternal({
       org_id: org, run_id: 'temporal-run-1', node_id: 'task-router', status: 'succeeded',
       ledger_action_id: 'act_001', ledger_receipt_id: 'rcpt_001', run_status: 'succeeded',
     });
     assert.equal(succeededStep.status, 200, await succeededStep.clone().text());
-    // Replaying against terminal step fails with 409 and cannot regress status or overwrite ledger IDs
     const replayStep = await sendInternal({
       org_id: org, run_id: 'temporal-run-1', node_id: 'task-router', status: 'running',
       ledger_action_id: 'act_evil', ledger_receipt_id: 'rcpt_evil', run_status: 'running',
     });
     assert.equal(replayStep.status, 409);
-    // A new step reporting run_status: 'failed' cannot regress an already-succeeded run
     const postStep = await sendInternal({
       org_id: org, run_id: 'temporal-run-1', node_id: 'post_step', status: 'failed', run_status: 'failed',
     });
     assert.equal(postStep.status, 200);
     const verifiedRun = await (await app.request('/v1/runs/temporal-run-1', { headers })).json();
     assert.equal(verifiedRun.status, 'succeeded');
-    // H3: canonical fl_runs.id lookup succeeds and matches
     const canonicalRun = await (await app.request(`/v1/runs/${verifiedRun.id}`, { headers })).json();
     assert.equal(canonicalRun.id, verifiedRun.id);
     assert.equal(canonicalRun.status, 'succeeded');
@@ -250,7 +235,6 @@ test('Postgres control plane and webhook integration', async (t) => {
     assert.equal((await app.request('/v1/runs/temporal-run-1', { headers: otherHeaders })).status, 404);
     assert.equal((await app.request(`/v1/flows/${example.slug}`, { headers: otherHeaders })).status, 404);
 
-    // H2: unchanged flow subscription UUID is NOT churned across config/apply
     const initialSub = await withOrgTx(pool, org, (client) => client.query<{ id: string }>("SELECT id FROM fl_trigger_subscriptions WHERE enabled AND trigger_kind='connections_event'"));
     const secondFlow = {
       schema: 'archway.flows.definition.v1',
@@ -271,7 +255,6 @@ test('Postgres control plane and webhook integration', async (t) => {
     await withOrgTx(pool, org, (client) => client.query("UPDATE fl_trigger_subscriptions SET subscription_token_hash=$1,webhook_secret_ref='env:webhook-key' WHERE enabled AND trigger_kind='connections_event' AND flow_id=(SELECT id FROM fl_flows WHERE slug=$2)", [tokenHash, example.slug]));
     const updatedConfig = buildFlowsConfigEnvelope({ flows: [{ ...example, title: 'Updated review title' }] });
     const updatedPlan = await (await post('/v1/config/plan', { config: updatedConfig })).json();
-    // H2: concurrent subscription rotation during ingress must NOT drop event as 202 ignored
     const concurrentEvent = { event_id: 'concurrent-evt-01', event_name: 'order_created', properties: { total_cents: 75000, risk_level: 'high' } };
     const [applyConcurrent, ingressConcurrent] = await Promise.all([
       post('/v1/config/apply', { config: updatedConfig, dry_run: false, expected_revision: updatedPlan.before_revision, plan_hash: updatedPlan.plan_hash }),
@@ -283,7 +266,6 @@ test('Postgres control plane and webhook integration', async (t) => {
     const subscription = await withOrgTx(pool, org, (client) => client.query("SELECT s.subscription_token_hash,s.webhook_secret_ref FROM fl_trigger_subscriptions s JOIN fl_flows f ON f.id=s.flow_id WHERE s.enabled AND f.slug=$1", [example.slug]));
     assert.deepEqual(subscription.rows, [{ subscription_token_hash: tokenHash, webhook_secret_ref: 'env:webhook-key' }]);
 
-    // Imperative flow CRUD + immutable version + publish lifecycle
     const manualFlow = {
       schema: 'archway.flows.definition.v1',
       slug: 'manual-ops-check',
@@ -298,18 +280,34 @@ test('Postgres control plane and webhook integration', async (t) => {
     const createdVersion = await post(`/v1/flows/${manualFlow.slug}/versions`, manualFlow);
     assert.equal(createdVersion.status, 201);
     const versionBody = await createdVersion.json();
+    const draftDetail = await (await app.request(`/v1/flows/${manualFlow.slug}`, { headers })).json();
+    assert.equal(draftDetail.definition.slug, manualFlow.slug);
+    const draftVersions = await (await app.request(`/v1/flows/${manualFlow.slug}/versions`, { headers })).json();
+    assert.equal(draftVersions.versions.length, 1);
+    assert.equal(draftVersions.versions[0].published, false);
+    assert.equal((await app.request(`/v1/flows/${manualFlow.slug}/versions`, { headers: otherHeaders })).status, 404);
     const published = await post(`/v1/flows/${manualFlow.slug}/publish`, { flow_version_id: versionBody.id });
     assert.equal(published.status, 200);
     assert.equal((await published.json()).flow_version_id, versionBody.id);
+    const publishedVersions = await (await app.request(`/v1/flows/${manualFlow.slug}/versions`, { headers })).json();
+    assert.equal(publishedVersions.versions[0].published, true);
     const pin = await app.request(`/v1/flows/${manualFlow.slug}/pin-data/done`, { method: 'PUT', headers, body: JSON.stringify({ value: 42 }) });
     assert.equal(pin.status, 200);
     assert.equal((await app.request(`/v1/flows/${manualFlow.slug}/pin-data/done`, { method: 'PUT', headers, body: JSON.stringify({ token: 'sk_live_1234567890abcdef' }) })).status, 422);
+    const pinnedDetail = await (await app.request(`/v1/flows/${manualFlow.slug}`, { headers })).json();
+    assert.deepEqual(pinnedDetail.pin_data, { done: { value: 42 } });
     const simulated = await post(`/v1/flows/${manualFlow.slug}/simulate`, {});
     const simulation = await simulated.json();
     assert.equal(simulation.executedExternalWrites, 0);
     assert.deepEqual(simulation.steps[0].output, { value: 42 });
     const overridden = await (await post(`/v1/flows/${manualFlow.slug}/simulate`, { pinData: { done: { value: 43 } } })).json();
     assert.deepEqual(overridden.steps[0].output, { value: 43 });
+    assert.equal((await app.request(`/v1/flows/${manualFlow.slug}/pin-data/done`, { method: 'DELETE', headers: otherHeaders })).status, 404);
+    const clearedPin = await app.request(`/v1/flows/${manualFlow.slug}/pin-data/done`, { method: 'DELETE', headers });
+    assert.equal(clearedPin.status, 200);
+    assert.equal((await clearedPin.json()).deleted, true);
+    const afterClear = await (await app.request(`/v1/flows/${manualFlow.slug}`, { headers })).json();
+    assert.deepEqual(afterClear.pin_data, {});
 
     let clock = now;
     const stateApp = createApp({ pool, authResolver: () => null, ingressResolver: () => null, internalAuthSecret: 'internal-test-secret', workflowStarter: { async startWorkflow() { throw new Error('unexpected'); } }, nowSec: () => clock });
@@ -354,7 +352,6 @@ test('Postgres control plane and webhook integration', async (t) => {
     const response = await webhookApp.request(webhookPath, { method: 'POST', headers: { 'x-archway-signature': signWebhookBody(payload, secret, now) }, body: payload });
     assert.equal(response.status, 201, await response.clone().text());
     assert.deepEqual(await response.json(), { accepted: true });
-    // L1: Prune removes unmanaged flows cleanly in fl_flows -> fl_trigger_subscriptions lock order
     const prunePlan = await (await post('/v1/config/plan', { config: updatedConfig, prune: true })).json();
     const pruned = await post('/v1/config/apply', { config: updatedConfig, dry_run: false, prune: true, expected_revision: prunePlan.before_revision, plan_hash: prunePlan.plan_hash });
     assert.equal(pruned.status, 200);

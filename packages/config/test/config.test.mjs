@@ -65,7 +65,6 @@ test('mcp_tool is allowed as a type while MCP credentials remain forbidden', () 
 });
 
 test('all 11 static flow validator rules and estate content_sha256 envelope parity', () => {
-  // Estate standard: content_sha256 hashes canonical { schema, schema_version, resources }
   const pack = buildFlowsConfigEnvelope({ flows: [example] });
   const expectedEnvelopeJson = canonicalizeJson({
     schema: 'archway.flows.config.v1',
@@ -76,7 +75,6 @@ test('all 11 static flow validator rules and estate content_sha256 envelope pari
   assert.equal(validateFlowsConfig({ ...pack, content_sha256: '0'.repeat(64) }).ok, false);
   assert.ok(expectedEnvelopeJson.includes('"schema":"archway.flows.config.v1"'));
 
-  // All major vendor secret prefixes fail closed
   for (const raw of [
     'sk_live_1234567890abcdef',
     'shpat_1234567890abcdef',
@@ -92,23 +90,19 @@ test('all 11 static flow validator rules and estate content_sha256 envelope pari
     assert.ok(scanRawSecrets({ value: raw }).length > 0, `expected raw secret rejected: ${raw}`);
   }
 
-  // Connections Filter AST parity: `values` on in/not_in + `caseInsensitive`
   assert.equal(evaluateFilter({ op: 'in', path: 'properties.currency', values: ['USD', 'CAD'] }, { properties: { currency: 'USD' } }), true);
   assert.equal(evaluateFilter({ op: 'not_in', path: 'properties.currency', values: ['EUR'] }, { properties: { currency: 'USD' } }), true);
   assert.equal(evaluateFilter({ op: 'contains', path: 'properties.tag', value: 'VIP', caseInsensitive: true }, { properties: { tag: 'super-vip-customer' } }), true);
   assert.equal(evaluateFilter({ op: 'all', path: 'items', where: { op: 'gt', path: 'qty', value: 0 } }, { items: [{ qty: 1 }, { qty: 2 }] }), true);
   assert.equal(evaluateFilter({ op: 'none', path: 'items', where: { op: 'eq', path: 'blocked', value: true } }, { items: [{ blocked: false }] }), true);
-  // Filter depth > 10 fails closed
   let deep = { op: 'eq', path: 'a', value: 1 };
   for (let i = 0; i < 11; i++) deep = { op: 'not', child: deep };
   assert.equal(validateFilterAst(deep), false);
 
-  // R01: duplicate ID and bad port
   const badPort = structuredClone(example);
   badPort.edges[0].port = 'nonexistent';
   assert.ok(validateFlowDefinition(badPort).findings.some(f => f.rule === 'R01_GRAPH_IDS_AND_PORTS'));
 
-  // R02: cycle and unreachable node
   const cycle = structuredClone(example);
   cycle.edges.push({ from: 'fetch_order_context', port: 'out', to: 'check_preorder_or_first' });
   assert.ok(validateFlowDefinition(cycle).findings.some(f => f.rule === 'R02_ACYCLIC_AND_REACHABLE'));
@@ -116,36 +110,30 @@ test('all 11 static flow validator rules and estate content_sha256 envelope pari
   orphan.nodes.push({ id: 'orphan_step', type: 'noop' });
   assert.ok(validateFlowDefinition(orphan).findings.some(f => f.rule === 'R02_ACYCLIC_AND_REACHABLE'));
 
-  // R03: downstream step reference fails
   const badRef = structuredClone(example);
   badRef.nodes[1].args.orderId = { $expr: 'steps.approve_hold.output.warrant' };
   assert.ok(validateFlowDefinition(badRef).findings.some(f => f.rule === 'R03_EXPR_SYNTAX_AND_REFS'));
 
-  // R05: non_idempotent without idempotencyKey fails
   const noIdem = structuredClone(example);
   delete noIdem.nodes[3].idempotencyKey;
   assert.ok(validateFlowDefinition(noIdem).findings.some(f => f.rule === 'R05_NON_IDEMPOTENT_KEY'));
 
-  // R06: connect_tool missing schemaHash fails
   const noPin = structuredClone(example);
   noPin.nodes[1].schemaHash = 'not-a-sha256';
   assert.ok(validateFlowDefinition(noPin).findings.some(f => f.rule === 'R06_CONNECT_TOOL_SCHEMA_PIN'));
 
-  // R08: agent missing bounds fails
   const badAgent = structuredClone(example);
   badAgent.trigger = { id: 'start', type: 'manual' };
   badAgent.nodes = [{ id: 'ai', type: 'agent', allowedTools: [], maxSteps: 0 }];
   badAgent.edges = [{ from: 'start', port: 'out', to: 'ai' }];
   assert.ok(validateFlowDefinition(badAgent).findings.some(f => f.rule === 'R08_AGENT_BOUNDS'));
 
-  // R09: cli missing isolated queue or high risk fails
   const badCli = structuredClone(example);
   badCli.trigger = { id: 'start', type: 'manual' };
   badCli.nodes = [{ id: 'run_cli', type: 'cli', runnerQueue: 'default', risk: 'low' }];
   badCli.edges = [{ from: 'start', port: 'out', to: 'run_cli' }];
   assert.ok(validateFlowDefinition(badCli).findings.some(f => f.rule === 'R09_CLI_ISOLATION'));
 
-  // R11: wait followed by branch reading trigger.* emits warning without failing ok
   const staleWait = structuredClone(example);
   staleWait.trigger = { id: 'start', type: 'manual' };
   staleWait.nodes = [
@@ -268,7 +256,6 @@ test('dry-run resolves expressions, routes approvals and never executes external
   assert.equal(pinned.ok, true); assert.equal(pinned.steps.find(step => step.nodeId === 'write').output, null); assert.equal(pinned.steps.find(step => step.nodeId === 'write').usedPinData, true);
   assert.equal((await simulateFlowDryRun({})).error, 'Invalid flow definition');
 
-  // Exercise switch, transform, wait/hold_until, shaping nodes, for_each, parallel/merge, and stop_and_error
   const shapingFlow = {
     schema: 'archway.flows.definition.v1', slug: 'shaping-sim', title: 'Shaping Simulation',
     tenant: { connectProfileSlug: 'store-primary' },

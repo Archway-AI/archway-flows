@@ -150,7 +150,6 @@ pub(super) fn data_error(error: DataError) -> ActivityError {
     failure(data_code(&error), true)
 }
 
-// Expand in place, bounding both reference chains and repeated references to large blobs.
 pub(super) async fn hydrate(
     store: &dyn BlobStore,
     org_id: &str,
@@ -165,7 +164,6 @@ pub(super) async fn hydrate(
         if let Some(reference) = node.get("$blobRef") {
             let bytes = reference.get("bytes").and_then(Value::as_u64);
             *node = hydrate_if_ref(store, org_id, node.take()).await?;
-            // Only charge a length that hydrate_if_ref has verified.
             let bytes = bytes.ok_or(DataError::InvalidBlobRef)?;
             remaining = remaining
                 .checked_sub(bytes as usize)
@@ -235,7 +233,6 @@ impl ShapeOperation {
         };
         let rows = items(input)?;
         let unique = dedupe_items(&rows, &key_expr, base_ctx.as_ref())?;
-        // Re-evaluate keys at the original loop.index, before removing duplicates.
         let expr = parse_expr(&key_expr)?;
         let mut ctx = base_ctx.unwrap_or_else(|| json!({}));
         let mut seen = BTreeSet::new();
@@ -259,7 +256,6 @@ impl ShapeOperation {
         Ok(Value::Array(output))
     }
 
-    // Shared by the activity after hydration and the workflow for small, pure inputs.
     pub(crate) fn compute(self) -> Result<Value, DataError> {
         match self {
             Self::Transform { input, ctx, spec } => {

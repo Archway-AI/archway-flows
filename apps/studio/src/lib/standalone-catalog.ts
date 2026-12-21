@@ -1,5 +1,5 @@
 import { canonicalizeJson, scanRawSecrets, sha256Hex, simulateFlowDryRun, validateFlowDefinition } from '@archwayai/flows-config';
-import { BUILTIN_ESTATE_MANIFESTS, listFlowTemplates, type ExtensionManifest } from './browser-extensions';
+import { BUILTIN_ESTATE_MANIFESTS, listFlowTemplates, type ExtensionManifest } from '@archwayai/flows-extensions';
 import { ensureBrowserBuffer } from './browser-shims/ensure-buffer';
 import type { StudioDataSource, StudioFlow, StudioFlowVersion, StudioRun, StudioRunStep } from './types';
 

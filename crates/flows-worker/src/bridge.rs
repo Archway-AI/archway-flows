@@ -73,7 +73,6 @@ struct Bridge {
 }
 
 impl Bridge {
-    // Only the current tenant's routing configuration belongs in its history.
     fn runner_queues(&self, org: &str) -> BTreeMap<String, String> {
         self.org_runner_queues
             .get_key_value(org)
@@ -244,7 +243,6 @@ async fn start_workflow(
     if !duplicate && sync_timeout.is_none() {
         return Ok(Json(response));
     }
-    // Check ownership and read any webhook from the exact run being returned.
     let mut info = bridge
         .client
         .get_workflow_handle::<RunMarker>(req.workflow_id)

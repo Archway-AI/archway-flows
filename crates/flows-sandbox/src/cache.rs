@@ -20,8 +20,6 @@ pub struct CacheStats {
 
 type ModuleDigest = [u8; 32];
 
-// Keep source formats in separate key spaces. Only the digest and validated
-// module survive a call, never the caller's base64 text or transform spec.
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) enum ModuleKey {
     Wasm(ModuleDigest),
@@ -182,8 +180,6 @@ impl CompiledModuleCache {
             PreparedModule::Cached { module, .. } => return Ok(module),
             PreparedModule::Compile(key, bytes) => (key, bytes),
         };
-        // Compilation never holds the mutex. Concurrent misses can compile
-        // independently, but must not evict a second entry for the same key.
         let module = compile(&bytes)?;
         if self.capacity != 0 {
             let mut state = self.lock();
@@ -212,9 +208,6 @@ impl CompiledModuleCache {
 }
 
 fn compile(bytes: &[u8]) -> Result<Module, SandboxError> {
-    // SIMD, relaxed SIMD and memory64 are compiled out of this wasmi build.
-    // Strict limits bound declarations and signatures. The enabled validator
-    // also bounds locals, and single-memory/MVP tables narrow the counts to one.
     let mut config = Config::default();
     config
         .consume_fuel(true)

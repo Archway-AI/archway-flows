@@ -21,7 +21,6 @@ const isRecord = (value: unknown): value is RecordValue => value !== null && typ
 const forbidden = new Set(['__proto__', 'prototype', 'constructor']);
 class UnsafeSimulationData extends Error {}
 
-// Parse only the validator's expression language. No JavaScript source is evaluated.
 function expression(source: string, context: RecordValue): unknown {
   if (!source.trim() || source.length > 2048) throw new Error('Invalid expression');
   const tokens: string[] = []; let position = 0;

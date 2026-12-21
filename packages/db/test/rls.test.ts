@@ -10,7 +10,6 @@ const password = process.env.FLOWS_TEST_APP_PASSWORD ?? 'flows_test_app_password
 const required = process.env.FLOWS_REQUIRE_PG === '1' || Boolean(process.env.FLOWS_TEST_DATABASE_URL);
 const tables = ['fl_flows', 'fl_flow_versions', 'fl_trigger_subscriptions', 'fl_runs', 'fl_run_steps', 'fl_state_kv', 'fl_dedupe_keys', 'fl_pinned_data', 'fl_config_revisions'];
 
-// Every run creates uniquely named fixtures; existing tenant data is never removed.
 test('Postgres 18 enforces tenant isolation and immutable records', async (t) => {
   const admin = createPool(url, { connectionTimeoutMillis: 2000 });
   try {
@@ -105,7 +104,6 @@ test('Postgres 18 enforces tenant isolation and immutable records', async (t) =>
           await assert.rejects(client.query(`INSERT INTO ${table} ${clause}`, params), /row-level security/);
         }
       }
-      // M4: composite FKs on active_version_id, error_flow_id, flow_version_id, webhook_secret_ref and org_id CHECK
       await withOrgTx(pool, orgA, async (c) => {
         const a = ids(orgA);
         const secondFlow = `f2_${orgA}`;

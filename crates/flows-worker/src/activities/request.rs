@@ -46,7 +46,6 @@ fn response_json(response: &HttpResponse, body: Value, trace: Value) -> Value {
     let mut output =
         json!({"status": response.status.as_u16(), "headers": headers, "trace": trace});
     output["body"] = body;
-    // Strip credentials reflected by a server before either storage or Temporal sees them.
     crate::control_plane::sanitize_output(&mut output);
     output
 }
@@ -84,7 +83,6 @@ impl HttpInput {
             });
         }
 
-        // HttpClient resolves secret references only after validating the destination.
         if self.paginate == Some(true) {
             let result = client
                 .execute_paginated(&self.org_id, request, PaginationMode::LinkHeader)

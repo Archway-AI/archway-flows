@@ -180,7 +180,6 @@ impl Binding {
                 }
                 expected = Some(actual);
             }
-            // Include top-level restrictions in the payload the ledger digests.
             if let Some(value) = rendered {
                 input.insert(name.into(), value);
             }
@@ -219,7 +218,6 @@ fn cli_binding(
         .iter()
         .all(|key| input.contains_key(*key) || extra.contains_key(*key));
     let names = ["cliPayloadSha256", "governedCliPayloadSha256"];
-    // Include any top-level restrictions in the exact input digested by the ledger.
     for key in names
         .into_iter()
         .chain(fields.into_iter().filter(|_| has_command))

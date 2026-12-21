@@ -44,7 +44,6 @@ impl FlowRunInput {
             && requires_replay_override(node)
     }
 
-    // Inspect every possible continuation, even ports a branch might not select.
     fn inspect_replay_node(
         node: &NodeSpec,
         pins: &BTreeMap<String, Value>,
@@ -63,7 +62,6 @@ impl FlowRunInput {
                 }
             }
             NodeKind::Subflow(config) => {
-                // Child workflows start at their trigger, so guard the entire pinned definition.
                 if depth >= flows_kernel::validate::MAX_SUBFLOW_DEPTH {
                     return Err(REFUSED);
                 }
@@ -112,8 +110,6 @@ impl FlowRunInput {
                 }
             }
         }
-        // Reverse topological order follows every incoming port without
-        // treating an earlier, unrelated branch as an ancestor.
         let mut upstream = BTreeSet::new();
         for node in graph.ordered.iter().rev() {
             if graph.edges.iter().any(|edge| {

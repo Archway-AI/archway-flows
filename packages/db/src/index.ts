@@ -6,7 +6,10 @@ export function createPool(connectionString: string, opts: Omit<PoolConfig, 'con
   return new pg.Pool({ ...opts, connectionString });
 }
 
-export async function withOrgTx<T>(pool: Pool, orgId: string, fn: (client: PoolClient) => Promise<T>): Promise<T> {
+declare const orgScopedBrand: unique symbol;
+export type OrgScopedClient = PoolClient & { readonly [orgScopedBrand]: true };
+
+export async function withOrgTx<T>(pool: Pool, orgId: string, fn: (client: OrgScopedClient) => Promise<T>): Promise<T> {
   if (typeof orgId !== 'string' || orgId !== orgId.trim() || !/^[A-Za-z0-9_-]{1,128}$/.test(orgId)) {
     throw new Error('invalid orgId');
   }
@@ -15,7 +18,7 @@ export async function withOrgTx<T>(pool: Pool, orgId: string, fn: (client: PoolC
   try {
     await client.query('BEGIN');
     await client.query("SELECT set_config('app.org_id', $1, true)", [orgId]);
-    const result = await fn(client);
+    const result = await fn(client as OrgScopedClient);
     await client.query('COMMIT');
     return result;
   } catch (error) {
@@ -79,9 +82,8 @@ export interface DedupeKeyRow { org_id: string; scope: string; dedupe_key: strin
 export interface PinnedDataRow { org_id: string; flow_id: string; node_id: string; payload_json: unknown; updated_by: string; updated_at: Date }
 export interface ConfigRevisionRow { id: string; org_id: string; revision: string; plan_hash: string; content_sha256: string; snapshot_json: unknown; applied_by: string; applied_at: Date }
 
-/** The client must be scoped by withOrgTx; RLS supplies the tenant boundary. */
 class Repository<Row extends QueryResultRow> {
-  constructor(protected readonly client: PoolClient, private readonly table: string, private readonly columns: readonly (keyof Row & string)[]) {}
+  constructor(protected readonly client: OrgScopedClient, private readonly table: string, private readonly columns: readonly (keyof Row & string)[]) {}
 
   async list(): Promise<Row[]> {
     return (await this.client.query<Row>(`SELECT * FROM public.${this.table}`)).rows;
@@ -99,12 +101,12 @@ class Repository<Row extends QueryResultRow> {
   }
 }
 
-export class FlowsRepository extends Repository<FlowRow> { constructor(client: PoolClient) { super(client, 'fl_flows', ['id','org_id','store_id','slug','title','description','status','active_version_id','error_flow_id','created_at','updated_at']); } }
-export class FlowVersionsRepository extends Repository<FlowVersionRow> { constructor(client: PoolClient) { super(client, 'fl_flow_versions', ['id','org_id','flow_id','version_num','definition_json','content_sha256','schema_pins_json','published_by','published_at']); } }
-export class TriggerSubscriptionsRepository extends Repository<TriggerSubscriptionRow> { constructor(client: PoolClient) { super(client, 'fl_trigger_subscriptions', ['id','org_id','flow_id','flow_version_id','trigger_kind','event_name','filter_ast','webhook_secret_ref','subscription_token_hash','schedule_id','enabled','created_at','updated_at']); } }
-export class RunsRepository extends Repository<RunRow> { constructor(client: PoolClient) { super(client, 'fl_runs', ['id','org_id','flow_id','flow_version_id','workflow_id','run_id','status','trigger_event_id','trigger_payload_json','person_key','cancel_on_withdrawal','is_error_handler','started_at','finished_at','error_summary']); } }
-export class RunStepsRepository extends Repository<RunStepRow> { constructor(client: PoolClient) { super(client, 'fl_run_steps', ['id','org_id','run_record_id','node_id','attempt','status','input_sha256','output_sha256','output_blob_ref','output_json','ledger_action_id','ledger_receipt_id','duration_ms','error_summary','started_at','finished_at']); } }
-export class StateKvRepository extends Repository<StateKvRow> { constructor(client: PoolClient) { super(client, 'fl_state_kv', ['org_id','namespace','key','value_json','updated_at','expires_at']); } }
-export class DedupeKeysRepository extends Repository<DedupeKeyRow> { constructor(client: PoolClient) { super(client, 'fl_dedupe_keys', ['org_id','scope','dedupe_key','metadata_json','created_at','expires_at']); } }
-export class PinnedDataRepository extends Repository<PinnedDataRow> { constructor(client: PoolClient) { super(client, 'fl_pinned_data', ['org_id','flow_id','node_id','payload_json','updated_by','updated_at']); } }
-export class ConfigRevisionsRepository extends Repository<ConfigRevisionRow> { constructor(client: PoolClient) { super(client, 'fl_config_revisions', ['id','org_id','revision','plan_hash','content_sha256','snapshot_json','applied_by','applied_at']); } }
+export class FlowsRepository extends Repository<FlowRow> { constructor(client: OrgScopedClient) { super(client, 'fl_flows', ['id','org_id','store_id','slug','title','description','status','active_version_id','error_flow_id','created_at','updated_at']); } }
+export class FlowVersionsRepository extends Repository<FlowVersionRow> { constructor(client: OrgScopedClient) { super(client, 'fl_flow_versions', ['id','org_id','flow_id','version_num','definition_json','content_sha256','schema_pins_json','published_by','published_at']); } }
+export class TriggerSubscriptionsRepository extends Repository<TriggerSubscriptionRow> { constructor(client: OrgScopedClient) { super(client, 'fl_trigger_subscriptions', ['id','org_id','flow_id','flow_version_id','trigger_kind','event_name','filter_ast','webhook_secret_ref','subscription_token_hash','schedule_id','enabled','created_at','updated_at']); } }
+export class RunsRepository extends Repository<RunRow> { constructor(client: OrgScopedClient) { super(client, 'fl_runs', ['id','org_id','flow_id','flow_version_id','workflow_id','run_id','status','trigger_event_id','trigger_payload_json','person_key','cancel_on_withdrawal','is_error_handler','started_at','finished_at','error_summary']); } }
+export class RunStepsRepository extends Repository<RunStepRow> { constructor(client: OrgScopedClient) { super(client, 'fl_run_steps', ['id','org_id','run_record_id','node_id','attempt','status','input_sha256','output_sha256','output_blob_ref','output_json','ledger_action_id','ledger_receipt_id','duration_ms','error_summary','started_at','finished_at']); } }
+export class StateKvRepository extends Repository<StateKvRow> { constructor(client: OrgScopedClient) { super(client, 'fl_state_kv', ['org_id','namespace','key','value_json','updated_at','expires_at']); } }
+export class DedupeKeysRepository extends Repository<DedupeKeyRow> { constructor(client: OrgScopedClient) { super(client, 'fl_dedupe_keys', ['org_id','scope','dedupe_key','metadata_json','created_at','expires_at']); } }
+export class PinnedDataRepository extends Repository<PinnedDataRow> { constructor(client: OrgScopedClient) { super(client, 'fl_pinned_data', ['org_id','flow_id','node_id','payload_json','updated_by','updated_at']); } }
+export class ConfigRevisionsRepository extends Repository<ConfigRevisionRow> { constructor(client: OrgScopedClient) { super(client, 'fl_config_revisions', ['id','org_id','revision','plan_hash','content_sha256','snapshot_json','applied_by','applied_at']); } }

@@ -120,7 +120,6 @@ async fn record_step(
             "{record}"
         );
     }
-    // Match fl_run_steps: a completed wait replaces its pending projection.
     let mut rows = records.lock().unwrap();
     rows.retain(|r| {
         !(r["run_id"] == record["run_id"]

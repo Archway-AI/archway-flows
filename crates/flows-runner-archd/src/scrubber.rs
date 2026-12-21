@@ -47,7 +47,6 @@ impl Needles {
                 needles
                     .prefixes
                     .push(value[..value.len().min(MIN_CREDENTIAL_BYTES - 1)].to_vec());
-                // A warrant token can be shorter than an injected credential.
                 if !value.is_empty() && value.len() < MIN_CREDENTIAL_BYTES {
                     needles.short.push(variant.into_bytes());
                 }
@@ -56,8 +55,6 @@ impl Needles {
         needles
     }
 
-    // Matching overlapping windows covers whole values and fragments on either
-    // stream, including splits inside a UTF-8 character, before lossy decoding.
     fn matches(
         &self,
         bytes: &[u8],
@@ -90,7 +87,6 @@ impl Needles {
         for range in self.matches(bytes, truncated) {
             hidden[range].fill(true);
         }
-        // Scan original lines so a matching fragment cannot obscure a key header.
         let mut private_key = false;
         let mut offset = 0;
         for line in bytes.split_inclusive(|&b| b == b'\n') {
@@ -121,7 +117,6 @@ impl Needles {
             truncated = true;
             clean.truncate(clean.floor_char_boundary(cap));
         }
-        // Clipping and replacement can create new matches.
         if contains_secret(&clean) || self.matches(clean.as_bytes(), false).next().is_some() {
             clean = FALLBACK[..cap.min(FALLBACK.len())].into();
             if self.matches(clean.as_bytes(), false).next().is_some() {

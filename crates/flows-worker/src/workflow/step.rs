@@ -16,8 +16,7 @@ use temporalio_sdk::{
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-// Keep the old activity command sequence when replaying pre-batching histories.
-pub(super) const RUNTIME_PATCH: &str = "flows-runtime-batch-v1";
+pub(super) const BATCH_V1_REPLAY_PATCH: &str = "flows-runtime-batch-v1";
 
 #[derive(Default)]
 pub(super) struct StepBuffer {
@@ -127,7 +126,7 @@ impl<'a> Step<'a> {
                 .and_then(|t| OffsetDateTime::from(t).format(&Rfc3339).ok());
             fields.insert("finished_at".into(), timestamp.into());
         }
-        if !ctx.patched(RUNTIME_PATCH) {
+        if !ctx.patched(BATCH_V1_REPLAY_PATCH) {
             let record = StepRecord {
                 org_id: self.run.org_id.clone(),
                 run_id: self.run.run_record_id.clone(),
@@ -140,10 +139,10 @@ impl<'a> Step<'a> {
                 .await
                 .map_err(|_| "STEP_RECORD_FAILED");
         }
-        // Even a dense array of single digits must fit scanRawSecrets' 100k node budget.
-        const BATCH_BYTES: usize = 192 * 1024;
-        let bytes = super::data::json_size(&body, BATCH_BYTES)?.unwrap_or(BATCH_BYTES);
-        if self.buffer.bytes + bytes > BATCH_BYTES {
+        const MAX_STEP_BATCH_BYTES: usize = 192 * 1024;
+        let bytes =
+            super::data::json_size(&body, MAX_STEP_BATCH_BYTES)?.unwrap_or(MAX_STEP_BATCH_BYTES);
+        if self.buffer.bytes + bytes > MAX_STEP_BATCH_BYTES {
             self.buffer.flush(ctx, self.run).await?;
         }
         self.buffer.bytes += bytes;
@@ -484,7 +483,7 @@ pub(super) async fn invoke(
 ) -> StepResult<Output> {
     let (call, warrant_ref) = prepare_call(node, data, &step.run.org_id, graph)?;
     step.input = json!(call);
-    if ctx.patched(RUNTIME_PATCH) {
+    if ctx.patched(BATCH_V1_REPLAY_PATCH) {
         flows_kernel::validate::secrets::inspect(&step.input).map_err(|_| "INVALID_ARGS")?;
     }
     let mut opts = step.run.options(Some(node));
@@ -494,7 +493,7 @@ pub(super) async fn invoke(
         execute_governed(ctx, step, call, warrant, opts).await?
     } else if call.read_only
         && node.retry.is_none()
-        && ctx.patched(RUNTIME_PATCH)
+        && ctx.patched(BATCH_V1_REPLAY_PATCH)
         // Older batch-v1 histories recorded long reads as local activities.
         && (within_local_read_limits(step.run.timeout(), &opts)
             || !ctx.patched("flows-bounded-local-reads-v1"))

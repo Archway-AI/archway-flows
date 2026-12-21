@@ -2,30 +2,104 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { initKernel, KernelError, loadKernel, MAX_WASM_INPUT_BYTES } from "../src/index.ts";
 
-// Each export increments its own counter in linear memory before returning
-// or executing WASM unreachable. All section sizes fit in one LEB128 byte.
+const WASM_MAGIC_AND_VERSION = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+const SECTION_TYPE = 1;
+const SECTION_FUNCTION = 3;
+const SECTION_MEMORY = 5;
+const SECTION_EXPORT = 7;
+const SECTION_CODE = 10;
+const SECTION_DATA = 11;
+const TYPE_FUNC = 0x60;
+const TYPE_I32 = 0x7f;
+const TYPE_I64 = 0x7e;
+const EXPORT_FUNC = 0x00;
+const EXPORT_MEMORY = 0x02;
+const OP_UNREACHABLE = 0x00;
+const OP_END = 0x0b;
+const OP_I32_LOAD8_U = 0x2d;
+const OP_I32_STORE8 = 0x3a;
+const OP_I32_CONST = 0x41;
+const OP_I64_CONST = 0x42;
+const OP_I32_ADD = 0x6a;
+
+function uleb128(value) {
+  const out = [];
+  let n = value;
+  do {
+    let byte = n & 0x7f;
+    n >>>= 7;
+    if (n !== 0) byte |= 0x80;
+    out.push(byte);
+  } while (n !== 0);
+  return out;
+}
+
+function sleb128BigInt(value) {
+  const out = [];
+  let n = BigInt(value);
+  for (;;) {
+    const byte = Number(n & 0x7fn);
+    n >>= 7n;
+    const done = (n === 0n && (byte & 0x40) === 0) || (n === -1n && (byte & 0x40) !== 0);
+    out.push(done ? byte : byte | 0x80);
+    if (done) return out;
+  }
+}
+
+function i64Const(value) {
+  return [OP_I64_CONST, ...sleb128BigInt(value)];
+}
+
 function trappingModule(trap) {
-  const section = (id, bytes) => [id, bytes.length, ...bytes];
-  const field = (name, kind, index) => [name.length, ...Buffer.from(name), kind, index];
+  const section = (id, bytes) => [id, ...uleb128(bytes.length), ...bytes];
+  const exportEntry = (name, kind, index) => {
+    const encoded = Buffer.from(name);
+    return [...uleb128(encoded.length), ...encoded, kind, ...uleb128(index)];
+  };
   const body = (index, result) => {
     const code = [
-      0, 0x41, index, 0x41, index, 0x2d, 0, 0, 0x41, 1, 0x6a, 0x3a, 0, 0,
-      ...(index === trap ? [0] : result), 0x0b,
+      0,
+      OP_I32_CONST, ...sleb128BigInt(index),
+      OP_I32_CONST, ...sleb128BigInt(index),
+      OP_I32_LOAD8_U, 0, 0,
+      OP_I32_CONST, 1,
+      OP_I32_ADD,
+      OP_I32_STORE8, 0, 0,
+      ...(index === trap ? [OP_UNREACHABLE] : result),
+      OP_END,
     ];
-    return [code.length, ...code];
+    return [...uleb128(code.length), ...code];
   };
+  const responseOffset = 32;
   const response = Buffer.from('{"ok":true,"value":"3"}');
+  const packedSlice = (BigInt(responseOffset) << 32n) | BigInt(response.length);
   return Uint8Array.of(
-    0, 97, 115, 109, 1, 0, 0, 0,
-    ...section(1, [3, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 1, 0x7e, 0x60, 2, 0x7f, 0x7f, 0]),
-    ...section(3, [3, 0, 1, 2]),
-    ...section(5, [1, 0, 1]),
-    ...section(7, [4, ...field("memory", 2, 0), ...field("alloc", 0, 0),
-      ...field("canonicalize_json", 0, 1), ...field("dealloc", 0, 2)]),
-    ...section(10, [3, ...body(0, [0x41, 8]),
-      // i64.const (32 << 32) | response.length
-      ...body(1, [0x42, response.length | 0x80, 0x80, 0x80, 0x80, 0x80, 4]), ...body(2, [])]),
-    ...section(11, [1, 0, 0x41, 32, 0x0b, response.length, ...response]),
+    ...WASM_MAGIC_AND_VERSION,
+    ...section(SECTION_TYPE, [
+      3,
+      TYPE_FUNC, 1, TYPE_I32, 1, TYPE_I32,
+      TYPE_FUNC, 2, TYPE_I32, TYPE_I32, 1, TYPE_I64,
+      TYPE_FUNC, 2, TYPE_I32, TYPE_I32, 0,
+    ]),
+    ...section(SECTION_FUNCTION, [3, 0, 1, 2]),
+    ...section(SECTION_MEMORY, [1, 0, 1]),
+    ...section(SECTION_EXPORT, [
+      4,
+      ...exportEntry("memory", EXPORT_MEMORY, 0),
+      ...exportEntry("alloc", EXPORT_FUNC, 0),
+      ...exportEntry("canonicalize_json", EXPORT_FUNC, 1),
+      ...exportEntry("dealloc", EXPORT_FUNC, 2),
+    ]),
+    ...section(SECTION_CODE, [
+      3,
+      ...body(0, [OP_I32_CONST, 8]),
+      ...body(1, i64Const(packedSlice)),
+      ...body(2, []),
+    ]),
+    ...section(SECTION_DATA, [
+      1, 0, OP_I32_CONST, ...sleb128BigInt(responseOffset), OP_END,
+      ...uleb128(response.length), ...response,
+    ]),
   );
 }
 

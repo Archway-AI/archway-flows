@@ -1,5 +1,3 @@
-//! One real Temporal server and worker for the full suite. Harness::finish also
-//! replays each successful history. We replay failed and withdrawn runs explicitly.
 #[allow(dead_code)]
 #[path = "support/connect.rs"]
 mod connect;
@@ -92,8 +90,6 @@ fn assert_no_retry(run: &Run, name: &str) {
 }
 
 async fn batched_inline_data(h: &Harness, store: &dyn flows_data::BlobStore) -> TestResult<()> {
-    // The harness supports the legacy endpoint only. A 404 must deliver every
-    // record in order without adding a remote activity to the history.
     let mut nodes: Vec<_> = (0..16)
         .map(|i| json!({"id":format!("pass{i}"),"type":"noop"}))
         .collect();
@@ -190,7 +186,6 @@ async fn consent(h: &Harness) -> TestResult<()> {
                 .await?;
             assert_eq!(response.status(), expected);
         }
-        // A consistent query after the signal makes the negative check independent of sleeps.
         assert_eq!(
             handle
                 .query(FlowRun::org_id, (), Default::default())
@@ -307,7 +302,6 @@ async fn webhooks(h: &Harness) -> TestResult<()> {
         Err(WorkflowGetResultError::NotFound(_))
     ));
 
-    // Also exercise the workflow guard when only the evaluated output is sensitive.
     let bad = "blocked-response";
     let definition = flow(json!([
         {"id":"respond","type":"respond_to_webhook","body":{"$expr":"concat(trigger.prefix, trigger.suffix)"}}

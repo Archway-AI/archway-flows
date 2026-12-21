@@ -12,6 +12,8 @@ use crate::{
 
 pub const MAX_ITEMS: usize = 10_000;
 pub const MAX_SPLIT_OUT_BYTES: usize = CANONICAL_MAX_BYTES;
+const JSON_OBJECT_BRACES_BYTES: usize = 2;
+const JSON_ARRAY_BRACKETS_BYTES: usize = 2;
 
 struct LimitedByteCounter {
     count: usize,
@@ -73,7 +75,7 @@ pub fn split_out(input: &Value, spec: &SplitOutSpec) -> Result<Vec<Value>, DataE
         return Err(DataError::ItemLimitExceeded);
     }
     let mut parent = Map::new();
-    let mut parent_bytes = 2; // Object braces.
+    let mut parent_bytes = JSON_OBJECT_BRACES_BYTES;
     for path in &spec.include_parent_fields {
         validate_path_segments(path)?;
         let name = path
@@ -92,7 +94,7 @@ pub fn split_out(input: &Value, spec: &SplitOutSpec) -> Result<Vec<Value>, DataE
         parent.insert(name.to_owned(), value.clone());
     }
 
-    let mut bytes = 2 + items.len().saturating_sub(1); // Array brackets and commas.
+    let mut bytes = JSON_ARRAY_BRACKETS_BYTES + items.len().saturating_sub(1);
     if !parent.is_empty() {
         bytes += parent_bytes * items.len();
     }
@@ -107,8 +109,7 @@ pub fn split_out(input: &Value, spec: &SplitOutSpec) -> Result<Vec<Value>, DataE
                 if fields.keys().any(|key| parent.contains_key(key)) {
                     return Err(DataError::DuplicateKey);
                 }
-                // The merged record already has braces. Add one comma for non-empty items.
-                size - 2 + usize::from(!fields.is_empty())
+                size - JSON_OBJECT_BRACES_BYTES + usize::from(!fields.is_empty())
             }
             _ => {
                 if parent.contains_key("item") {

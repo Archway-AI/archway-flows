@@ -24,7 +24,6 @@ pub struct AgentWarrantPayload {
     pub expires_at: String,
 }
 
-// Explicit null is a valid JSON value. A missing output on success is a protocol error.
 fn present_json<'de, D: Deserializer<'de>>(de: D) -> Result<Option<Value>, D::Error> {
     Value::deserialize(de).map(Some)
 }

@@ -430,12 +430,12 @@ async fn mismatching_or_missing_cached_pin_forces_one_live_check() {
     echo(&client).await.unwrap();
     mock.log.lock().unwrap().tools = Some(vec![drifted()]);
     let new_pin = tool_digest(&drifted()).unwrap();
-    client
-        .prepare_read("org", "primary", "echo", &new_pin, json!({}))
-        .await
-        .unwrap()
-        .close()
-        .await;
+    drop(
+        client
+            .prepare_read("org", "primary", "echo", &new_pin, json!({}))
+            .await
+            .unwrap(),
+    );
     assert_eq!(mock.log.lock().unwrap().listings, 2);
     mock.log.lock().unwrap().tools = Some(vec![]);
     assert!(matches!(

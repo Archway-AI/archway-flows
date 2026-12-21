@@ -148,12 +148,10 @@ impl BranchResults {
                 self.skipped.insert(name);
             }
         };
-        // Only live tokens can be cancelled by this merge. A parent may have cancelled first.
         tokens.retain(|_, token| !token.is_cancelled());
         for token in tokens.values() {
             token.cancel();
         }
-        // A cancelled governed write can still need to seal its ledger action.
         while !pending.is_empty() {
             let (name, result) = next_branch(&mut pending).await;
             match result {

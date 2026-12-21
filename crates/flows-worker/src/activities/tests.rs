@@ -156,7 +156,6 @@ async fn seal_recovers_a_lost_reply_only_for_the_expected_terminal_outcome() {
                 "/v1/actions/{id}/complete",
                 post(async move |Json(body): Json<Value>| {
                     writes.lock().unwrap().push(body);
-                    // The action is durable before the HTTP response stream breaks.
                     axum::body::Body::from_stream(futures::stream::once(async {
                         Err::<bytes::Bytes, _>(std::io::Error::from(
                             std::io::ErrorKind::ConnectionReset,

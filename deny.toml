@@ -1,0 +1,75 @@
+[graph]
+all-features = true
+
+[advisories]
+ignore = []
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "0BSD",
+  "Unlicense",
+  "Zlib",
+  "Unicode-3.0",
+  "MPL-2.0",
+  "CDLA-Permissive-2.0",
+  "BSL-1.0",
+  "CC0-1.0",
+  "OpenSSL",
+  "PostgreSQL",
+  "LLVM-exception",
+]
+
+[[licenses.clarify]]
+name = "temporalio-sdk"
+expression = "MIT"
+license-files = [{ path = "LICENSE.txt", hash = 0x5584958e }]
+
+[[licenses.clarify]]
+name = "temporalio-client"
+expression = "MIT"
+license-files = [{ path = "LICENSE.txt", hash = 0x5584958e }]
+
+[[licenses.clarify]]
+name = "temporalio-common"
+expression = "MIT"
+license-files = [{ path = "LICENSE.txt", hash = 0x5584958e }]
+
+[[licenses.clarify]]
+name = "temporalio-macros"
+expression = "MIT"
+license-files = [{ path = "LICENSE.txt", hash = 0x5584958e }]
+
+[[licenses.clarify]]
+name = "temporalio-workflow"
+expression = "MIT"
+license-files = [{ path = "LICENSE.txt", hash = 0x5584958e }]
+
+[[licenses.clarify]]
+name = "temporalio-common-wasm"
+expression = "MIT"
+license-files = [{ path = "LICENSE.txt", hash = 0x5584958e }]
+
+[[licenses.clarify]]
+name = "temporalio-protos"
+expression = "MIT"
+license-files = [{ path = "LICENSE.txt", hash = 0x5584958e }]
+
+[[licenses.clarify]]
+name = "temporalio-sdk-core"
+expression = "MIT"
+license-files = [{ path = "LICENSE.txt", hash = 0x5584958e }]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
