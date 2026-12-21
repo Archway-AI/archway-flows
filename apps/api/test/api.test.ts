@@ -378,7 +378,7 @@ test('Postgres control plane and webhook integration', async (t) => {
     assert.equal(regSecond.status, 200);
     assert.equal((await regSecond.json() as { id: string }).id, regId);
 
-    const pinFlow = { ...manualFlow, slug: 'pin-tombstone-flow', title: 'Pin Tombstone', pinData: { done: { embedded: 1 } }, nodes: [{ id: 'done', type: 'noop' }], edges: [{ from: 'start', port: 'out', to: 'done' }] };
+    const pinFlow = { ...manualFlow, slug: 'pin-tombstone-flow', title: 'Pin Tombstone', pinData: { done: { embedded: 1 } } };
     assert.equal((await post('/v1/flows', { slug: pinFlow.slug, title: pinFlow.title })).status, 201);
     assert.equal((await post(`/v1/flows/${pinFlow.slug}/versions`, pinFlow)).status, 201);
     assert.equal((await post(`/v1/flows/${pinFlow.slug}/publish`, {})).status, 200);
