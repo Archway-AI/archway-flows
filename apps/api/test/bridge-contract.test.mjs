@@ -103,7 +103,16 @@ test('real TS API HttpWorkflowStarter <-> Rust flows-worker bridge sync webhook 
       }
       if (sql.startsWith('INSERT INTO fl_runs')) {
         const id = args[0];
-        runs.set(id, { id, org_id: args[1], flow_id: args[2], flow_version_id: args[3], workflow_id: args[4], run_id: args[5], status: 'pending' });
+        const isWebhookSelect = sql.includes('SELECT $1,$2,f.id');
+        runs.set(id, {
+          id,
+          org_id: args[1],
+          flow_id: isWebhookSelect ? args[6] : args[2],
+          flow_version_id: isWebhookSelect ? args[9] : args[3],
+          workflow_id: isWebhookSelect ? args[2] : args[4],
+          run_id: isWebhookSelect ? args[3] : args[5],
+          status: 'pending',
+        });
         return { rows: [{ id }] };
       }
       if (sql.startsWith('UPDATE fl_runs SET run_id=')) {
