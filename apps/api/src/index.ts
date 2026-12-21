@@ -266,7 +266,7 @@ async function markRunUncertainStart(client: PoolClient, runRecordId: string, at
 }
 async function markRunConfirmedStartedUnrecorded(client: PoolClient, runRecordId: string, attemptRunId: string): Promise<void> {
   await client.query(
-    "UPDATE fl_runs SET error_summary='confirmed_started_unrecorded',lease_expires_at=NULL WHERE id=$1 AND status='pending' AND run_id=$2",
+    "UPDATE fl_runs SET status='running',error_summary='confirmed_started_unrecorded',lease_expires_at=NULL WHERE id=$1 AND status='pending' AND run_id=$2",
     [runRecordId, attemptRunId],
   );
 }

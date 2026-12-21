@@ -616,13 +616,17 @@ test('Phase 4 quotas, operator ceilings, start_failed refunds, step dedup, sched
       });
       assert.equal(overlapRes.status, 503);
       assert.match(await overlapRes.text(), /delivery_in_progress/);
-      // Unrelated event while active retry is in-flight -> 429 (reaper MUST NOT reap active lease!)
+      // Open daily quota while evtG is STILL paused mid-dispatch so evtG3 MUST be blocked by max_concurrent_runs (not daily cap)!
+      assert.equal((await appG.request('/v1/quotas', { method: 'PUT', headers: auth('adminG'), body: JSON.stringify({ max_runs_per_day: 10, max_concurrent_runs: 1 }) })).status, 200);
+      // Unrelated event while active retry is in-flight -> 429 max_concurrent_runs (reaper MUST NOT reap active lease!)
       const evtG3 = JSON.stringify({ event_id: 'evt_reap_reclaim_03', event_name: 'order_created', properties: { total: 600 } });
-      assert.equal((await appG.request(`/v1/ingress/connections/${orgG}`, {
+      const evtG3Res = await appG.request(`/v1/ingress/connections/${orgG}`, {
         method: 'POST',
         headers: { 'x-archway-signature': signWebhookBody(evtG3, webhookSecret, orgGClock) },
         body: evtG3,
-      })).status, 429);
+      });
+      assert.equal(evtG3Res.status, 429);
+      assert.equal((await evtG3Res.json() as { metric: string }).metric, 'max_concurrent_runs');
       // Release gate -> in-flight retry finishes cleanly as running with day.runs_started STILL 2 (no double-charge)!
       releaseGate!();
       const recoveredG = await inFlightReq;
@@ -632,6 +636,111 @@ test('Phase 4 quotas, operator ceilings, start_failed refunds, step dedup, sched
       assert.equal(finalRowG.rows[0]?.error_summary, null);
       const usageG = await (await appG.request('/v1/usage?days=7', { headers: auth('adminG') })).json() as { day: { runs_started: number } };
       assert.equal(usageG.day.runs_started, 2);
+
+      // (f) Round-5 H2 regression: aged (350s) reclaimed run that confirms Temporal start but fails completion DB persistence
+      //     MUST preserve its concurrency slot against unrelated events with available daily quota until worker callback completes!
+      const orgH = `p4h_${suffix}`;
+      let orgHClock = fixedNow;
+      let orgHMode: 'reset' | 'ok' = 'reset';
+      let failOrgHCompletionOnce = false;
+      const orgHPool = {
+        query: (...args: Parameters<Pool['query']>) => pool.query(...args),
+        async connect() {
+          const inner = await pool.connect();
+          const origQuery = inner.query.bind(inner);
+          const origRelease = inner.release.bind(inner);
+          inner.query = ((sql: unknown, params?: unknown) => {
+            if (failOrgHCompletionOnce && typeof sql === 'string' && sql.startsWith("UPDATE fl_runs SET run_id=$2,status=CASE WHEN status='pending'")) {
+              failOrgHCompletionOnce = false;
+              return Promise.reject(new Error('simulated completion persistence failure'));
+            }
+            return (origQuery as (a: unknown, b?: unknown) => unknown)(sql, params);
+          }) as typeof inner.query;
+          inner.release = ((err?: Error | boolean) => {
+            inner.query = origQuery as typeof inner.query;
+            inner.release = origRelease as typeof inner.release;
+            return origRelease(err);
+          }) as typeof inner.release;
+          return inner;
+        },
+      } as unknown as Pool;
+      const appH = createApp({
+        pool: orgHPool,
+        authResolver: createStaticTokenAuthResolver({
+          adminH: { orgId: orgH, actorId: 'heidi', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+        }),
+        ingressResolver: slug => slug === orgH ? { orgId: orgH, webhookSecret } : null,
+        internalAuthSecret: internalSecret,
+        nowSec: () => orgHClock,
+        workflowStarter: {
+          async startWorkflow(req) {
+            if (orgHMode === 'reset') throw new TypeError('fetch failed');
+            return { workflowId: req.workflowId, runId: `temporal-h-${orgHClock}`, alreadyExists: false };
+          },
+        },
+      });
+      const packH = buildFlowsConfigEnvelope({ flows: [connFlow] });
+      const planH = await (await appH.request('/v1/config/plan', { method: 'POST', headers: auth('adminH'), body: JSON.stringify({ config: packH }) })).json() as { before_revision: string; plan_hash: string };
+      assert.equal((await appH.request('/v1/config/apply', { method: 'POST', headers: auth('adminH'), body: JSON.stringify({ config: packH, dry_run: false, expected_revision: planH.before_revision, plan_hash: planH.plan_hash }) })).status, 200);
+      assert.equal((await appH.request('/v1/quotas', { method: 'PUT', headers: auth('adminH'), body: JSON.stringify({ max_runs_per_day: 10, max_concurrent_runs: 1 }) })).status, 200);
+
+      // 1) Initial delivery fails ambiguously at t=fixedNow
+      const evtH1 = JSON.stringify({ event_id: 'evt_confirmed_conc_01', event_name: 'order_created', properties: { total: 100 } });
+      assert.equal((await appH.request(`/v1/ingress/connections/${orgH}`, {
+        method: 'POST',
+        headers: { 'x-archway-signature': signWebhookBody(evtH1, webhookSecret, orgHClock) },
+        body: evtH1,
+      })).status, 503);
+      // 2) At t+350s, Event 2 triggers real reaper (evtH1 -> timed_out) and finishes cleanly (dayRuns=2/10, active=0)
+      orgHClock = fixedNow + 350;
+      orgHMode = 'ok';
+      const evtH2 = JSON.stringify({ event_id: 'evt_confirmed_conc_02', event_name: 'order_created', properties: { total: 200 } });
+      assert.equal((await appH.request(`/v1/ingress/connections/${orgH}`, {
+        method: 'POST',
+        headers: { 'x-archway-signature': signWebhookBody(evtH2, webhookSecret, orgHClock) },
+        body: evtH2,
+      })).status, 202);
+      const runH2 = await admin.query<{ id: string }>("SELECT id FROM fl_runs WHERE org_id=$1 AND trigger_event_id='evt_confirmed_conc_02'", [orgH]);
+      const finishH2Path = `/internal/runs/${runH2.rows[0]!.id}/steps`;
+      const finishH2Body = JSON.stringify({ org_id: orgH, run_id: runH2.rows[0]!.id, node_id: 'done', status: 'succeeded', run_status: 'succeeded' });
+      assert.equal((await appH.request(finishH2Path, { method: 'POST', headers: { 'content-type': 'application/json', 'x-archway-org-id': orgH, 'x-archway-internal-signature': signInternalRequest('POST', finishH2Path, finishH2Body, internalSecret, orgHClock) }, body: finishH2Body })).status, 200);
+      // 3) Reclaim aged 350s timed_out evtH1: Temporal start SUCCEEDS, completion DB update FAILS -> fallback records running/confirmed_started_unrecorded
+      failOrgHCompletionOnce = true;
+      assert.equal((await appH.request(`/v1/ingress/connections/${orgH}`, {
+        method: 'POST',
+        headers: { 'x-archway-signature': signWebhookBody(evtH1, webhookSecret, orgHClock) },
+        body: evtH1,
+      })).status, 503);
+      // 4) At t+351s with available daily quota (2/10), Event 3 MUST be blocked by max_concurrent_runs (evtH1 NOT reaped!)
+      orgHClock = fixedNow + 351;
+      const evtH3 = JSON.stringify({ event_id: 'evt_confirmed_conc_03', event_name: 'order_created', properties: { total: 300 } });
+      const evtH3Blocked = await appH.request(`/v1/ingress/connections/${orgH}`, {
+        method: 'POST',
+        headers: { 'x-archway-signature': signWebhookBody(evtH3, webhookSecret, orgHClock) },
+        body: evtH3,
+      });
+      assert.equal(evtH3Blocked.status, 429);
+      assert.equal((await evtH3Blocked.json() as { metric: string }).metric, 'max_concurrent_runs');
+      // 5) Worker callback restores evtH1 to waiting with real temporal_run_id -> active_runs stays 1 (NEVER 2!)
+      const runH1 = await admin.query<{ id: string }>("SELECT id FROM fl_runs WHERE org_id=$1 AND trigger_event_id='evt_confirmed_conc_01'", [orgH]);
+      const stepH1Path = `/internal/runs/${runH1.rows[0]!.id}/steps`;
+      const waitH1Body = JSON.stringify({ org_id: orgH, run_id: runH1.rows[0]!.id, temporal_run_id: `temporal-h-${fixedNow + 350}`, node_id: 'wait_1', status: 'waiting', run_status: 'waiting' });
+      assert.equal((await appH.request(stepH1Path, { method: 'POST', headers: { 'content-type': 'application/json', 'x-archway-org-id': orgH, 'x-archway-internal-signature': signInternalRequest('POST', stepH1Path, waitH1Body, internalSecret, orgHClock) }, body: waitH1Body })).status, 200);
+      const usageHWaiting = await (await appH.request('/v1/usage?days=7', { headers: auth('adminH') })).json() as { active_runs: number; day: { runs_started: number } };
+      assert.equal(usageHWaiting.active_runs, 1);
+      assert.equal(usageHWaiting.day.runs_started, 2);
+      const rowH1Waiting = await admin.query<{ status: string; run_id: string; error_summary: string | null }>("SELECT status,run_id,error_summary FROM fl_runs WHERE id=$1", [runH1.rows[0]!.id]);
+      assert.equal(rowH1Waiting.rows[0]?.status, 'waiting');
+      assert.equal(rowH1Waiting.rows[0]?.run_id, `temporal-h-${fixedNow + 350}`);
+      assert.equal(rowH1Waiting.rows[0]?.error_summary, null);
+      // 6) Complete evtH1 -> concurrency opens -> evtH3 now succeeds (202)!
+      const doneH1Body = JSON.stringify({ org_id: orgH, run_id: runH1.rows[0]!.id, node_id: 'done', status: 'succeeded', run_status: 'succeeded' });
+      assert.equal((await appH.request(stepH1Path, { method: 'POST', headers: { 'content-type': 'application/json', 'x-archway-org-id': orgH, 'x-archway-internal-signature': signInternalRequest('POST', stepH1Path, doneH1Body, internalSecret, orgHClock) }, body: doneH1Body })).status, 200);
+      assert.equal((await appH.request(`/v1/ingress/connections/${orgH}`, {
+        method: 'POST',
+        headers: { 'x-archway-signature': signWebhookBody(evtH3, webhookSecret, orgHClock) },
+        body: evtH3,
+      })).status, 202);
 
       // Sustained DB outage / stale unmarked pending run (>300s):
       // Reaper MUST NOT refund daily/monthly quota (H3 fail-closed), so day cap=1 still returns 429,
