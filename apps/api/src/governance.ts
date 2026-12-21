@@ -197,11 +197,12 @@ export async function consumeRunQuota(
   client: PoolClient,
   orgId: string,
   nowSec: number,
-  options?: { excludeRunId?: string; stalePendingSec?: number; defaultQuota?: OrgQuota },
+  options?: { excludeRunId?: string; stalePendingSec?: number; defaultQuota?: OrgQuota; chargeRun?: boolean },
 ): Promise<void> {
   await acquireQuotaLock(client, orgId);
   const { quota } = await readOrgQuota(client, options?.defaultQuota ?? DEFAULT_ORG_QUOTA);
   const { day, month } = utcPeriodKeys(nowSec);
+  const chargeRun = options?.chargeRun !== false;
   const countActive = async (): Promise<number> => {
     const activeRes = options?.excludeRunId
       ? await client.query<{ active: number | string }>(
@@ -218,28 +219,27 @@ export async function consumeRunQuota(
     if (reapedAlready) return false;
     reapedAlready = true;
     const staleSec = options?.stalePendingSec ?? 300;
-    const reaped = await client.query<{ started_sec: number | string | null; should_refund?: boolean }>(
+    const reaped = await client.query<{ id: string }>(
       `UPDATE fl_runs
-       SET status = CASE WHEN error_summary IN ('uncertain_start','uncertain_in_flight','confirmed_started_unrecorded') THEN 'timed_out' ELSE 'start_failed' END,
+       SET status = 'timed_out',
            finished_at = now(),
+           lease_expires_at = NULL,
            error_summary = COALESCE(error_summary, 'Reaped stale pending run')
        WHERE id IN (
          SELECT id FROM fl_runs
          WHERE status = 'pending'
            AND run_id LIKE 'pending:%'
            AND started_at <= to_timestamp($1::double precision - $2::double precision)
+           AND (
+             error_summary = 'uncertain_start'
+             OR COALESCE(lease_expires_at, started_at + interval '60 seconds') <= to_timestamp($1::double precision)
+           )
            AND ($3::text IS NULL OR id <> $3)
          FOR UPDATE SKIP LOCKED
        )
-       RETURNING FLOOR(EXTRACT(EPOCH FROM started_at))::bigint AS started_sec,
-                 (status = 'start_failed') AS should_refund`,
+       RETURNING id`,
       [nowSec, staleSec, options?.excludeRunId ?? null],
     );
-    for (const row of reaped.rows) {
-      if (row.should_refund !== false && row.started_sec !== null && row.started_sec !== undefined) {
-        await decrementRunMetersLocked(client, toSafeNumber(row.started_sec, nowSec));
-      }
-    }
     return reaped.rows.length > 0;
   };
   const readMeters = async () => {
@@ -262,10 +262,8 @@ export async function consumeRunQuota(
   if (active >= quota.max_concurrent_runs) {
     throw new QuotaExceededError('max_concurrent_runs', quota.max_concurrent_runs, active);
   }
-  let meters = await readMeters();
-  if ((meters.dayRuns >= quota.max_runs_per_day || meters.monthRuns >= quota.max_runs_per_month) && (await reapStalePendingOnce())) {
-    meters = await readMeters();
-  }
+  if (!chargeRun) return;
+  const meters = await readMeters();
   if (meters.dayRuns >= quota.max_runs_per_day) {
     throw new QuotaExceededError('max_runs_per_day', quota.max_runs_per_day, meters.dayRuns);
   }

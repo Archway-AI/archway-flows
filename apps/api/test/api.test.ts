@@ -754,7 +754,7 @@ test('embedded child runs refuse parent-definition replay and withdrawal continu
         }
         return { rows: [{ id: 'child-run', flow_id: 'f1', flow_version_id: 'v1', workflow_id: 'org:wf:child', run_id: 'pending:org:wf:child', status: 'running', is_embedded_child: false, is_error_handler: false }] };
       }
-      if (sql.startsWith("UPDATE fl_runs SET run_id=$2 WHERE id=$1 AND run_id LIKE 'pending:%'")) {
+      if (sql.startsWith('UPDATE fl_runs SET run_id=$2') && sql.includes("run_id LIKE 'pending:%'")) {
         backfilledRunId = String(args[1]);
         return { rows: [{ run_id: backfilledRunId }] };
       }

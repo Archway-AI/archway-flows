@@ -181,8 +181,8 @@ if [ -n "$BLOB_DIR" ]; then
     blob_rc=0
     archive_blobs 2 || blob_rc=$?
   fi
-  # GNU tar exits 1 when files change concurrently while reading; exit >= 2 is a fatal archive error.
-  if [ "$blob_rc" -gt 1 ]; then
+  # Retry once on GNU tar exit 1 (concurrent file mutation); require clean exit 0 on the final pass.
+  if [ "$blob_rc" -ne 0 ]; then
     echo "backup: blob archive failed with exit status $blob_rc" >&2
     exit 1
   fi

@@ -533,7 +533,109 @@ test('Phase 4 quotas, operator ceilings, start_failed refunds, step dedup, sched
       };
       assert.equal(usageF.day.runs_started, 4);
 
-      // Stale pending run (>300s) is reaped and refunded when daily quota is exhausted even if concurrency slots remain
+      // (e) H1 + H2 regression: Reclaim of a reaped timed_out run does NOT double-charge daily quota (works even at 100% daily cap),
+      // preserves original started_at across retries, AND protects active in-flight retry via lease_expires_at from premature reaping!
+      const orgG = `p4g_${suffix}`;
+      let orgGClock = fixedNow;
+      let orgGMode: 'reset' | 'ok' | 'gate' = 'reset';
+      let releaseGate: (() => void) | null = null;
+      let inFlightArrived: (() => void) | null = null;
+      const appG = createApp({
+        pool,
+        authResolver: createStaticTokenAuthResolver({
+          adminG: { orgId: orgG, actorId: 'grace', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+        }),
+        ingressResolver: slug => slug === orgG ? { orgId: orgG, webhookSecret } : null,
+        internalAuthSecret: internalSecret,
+        nowSec: () => orgGClock,
+        workflowStarter: {
+          async startWorkflow(req) {
+            if (orgGMode === 'reset') throw new TypeError('fetch failed');
+            if (orgGMode === 'gate') {
+              inFlightArrived?.();
+              await new Promise<void>(resolve => { releaseGate = resolve; });
+            }
+            return { workflowId: req.workflowId, runId: `temporal-g-${orgGClock}`, alreadyExists: false };
+          },
+        },
+      });
+      const packG = buildFlowsConfigEnvelope({ flows: [connFlow] });
+      const planG = await (await appG.request('/v1/config/plan', { method: 'POST', headers: auth('adminG'), body: JSON.stringify({ config: packG }) })).json() as { before_revision: string; plan_hash: string };
+      assert.equal((await appG.request('/v1/config/apply', { method: 'POST', headers: auth('adminG'), body: JSON.stringify({ config: packG, dry_run: false, expected_revision: planG.before_revision, plan_hash: planG.plan_hash }) })).status, 200);
+      assert.equal((await appG.request('/v1/quotas', { method: 'PUT', headers: auth('adminG'), body: JSON.stringify({ max_runs_per_day: 2, max_concurrent_runs: 1 }) })).status, 200);
+
+      // 1) Initial delivery fails with fetch failed -> day.runs_started=1, started_at=fixedNow
+      const evtG = JSON.stringify({ event_id: 'evt_reap_reclaim_01', event_name: 'order_created', properties: { total: 500 } });
+      assert.equal((await appG.request(`/v1/ingress/connections/${orgG}`, {
+        method: 'POST',
+        headers: { 'x-archway-signature': signWebhookBody(evtG, webhookSecret, orgGClock) },
+        body: evtG,
+      })).status, 503);
+      // 2) Second failed retry at +100s preserves original started_at (fixedNow)!
+      orgGClock += 100;
+      assert.equal((await appG.request(`/v1/ingress/connections/${orgG}`, {
+        method: 'POST',
+        headers: { 'x-archway-signature': signWebhookBody(evtG, webhookSecret, orgGClock) },
+        body: evtG,
+      })).status, 503);
+      const startedRowG = await admin.query<{ started_sec: string }>("SELECT FLOOR(EXTRACT(EPOCH FROM started_at))::bigint::text AS started_sec FROM fl_runs WHERE org_id=$1 AND trigger_event_id='evt_reap_reclaim_01'", [orgG]);
+      assert.equal(Number(startedRowG.rows[0]?.started_sec), fixedNow);
+      // 3) Advance past 300s from fixedNow: a second event triggers the REAL reaper (evt_reap_reclaim_01 -> timed_out, NO refund)
+      //    and consumes the 2nd daily run (now at 100% of max_runs_per_day=2!). Finish run 2 so concurrency opens.
+      orgGClock = fixedNow + 350;
+      orgGMode = 'ok';
+      const evtGReaper = JSON.stringify({ event_id: 'evt_reap_trigger_02', event_name: 'order_created', properties: { total: 550 } });
+      assert.equal((await appG.request(`/v1/ingress/connections/${orgG}`, {
+        method: 'POST',
+        headers: { 'x-archway-signature': signWebhookBody(evtGReaper, webhookSecret, orgGClock) },
+        body: evtGReaper,
+      })).status, 202);
+      const reapedRowG = await admin.query<{ status: string }>("SELECT status FROM fl_runs WHERE org_id=$1 AND trigger_event_id='evt_reap_reclaim_01'", [orgG]);
+      assert.equal(reapedRowG.rows[0]?.status, 'timed_out');
+      const run2RowG = await admin.query<{ id: string }>("SELECT id FROM fl_runs WHERE org_id=$1 AND trigger_event_id='evt_reap_trigger_02'", [orgG]);
+      const finishRun2Path = `/internal/runs/${run2RowG.rows[0]!.id}/steps`;
+      const finishRun2Body = JSON.stringify({ org_id: orgG, run_id: run2RowG.rows[0]!.id, node_id: 'done', status: 'succeeded', run_status: 'succeeded' });
+      assert.equal((await appG.request(finishRun2Path, { method: 'POST', headers: { 'content-type': 'application/json', 'x-archway-org-id': orgG, 'x-archway-internal-signature': signInternalRequest('POST', finishRun2Path, finishRun2Body, internalSecret, orgGClock) }, body: finishRun2Body })).status, 200);
+      // 4) Reclaim timed_out run while max_runs_per_day=2 is ALREADY at 100% (dayRuns=2), AND pause mid-dispatch to verify:
+      //    - Reclaim SUCCEEDS without double-charging daily quota (H1!)
+      //    - Overlapping retry while active gets 503 delivery_in_progress (H2!)
+      //    - Another event hitting max_concurrent_runs=1 CANNOT prematurely reap this active retry even though started_at is 350s old (H2!)
+      orgGMode = 'gate';
+      const arrived = new Promise<void>(resolve => { inFlightArrived = resolve; });
+      const inFlightReq = appG.request(`/v1/ingress/connections/${orgG}`, {
+        method: 'POST',
+        headers: { 'x-archway-signature': signWebhookBody(evtG, webhookSecret, orgGClock) },
+        body: evtG,
+      });
+      await arrived;
+      // Concurrent overlapping retry of same event -> 503 delivery_in_progress (not double-started!)
+      const overlapRes = await appG.request(`/v1/ingress/connections/${orgG}`, {
+        method: 'POST',
+        headers: { 'x-archway-signature': signWebhookBody(evtG, webhookSecret, orgGClock) },
+        body: evtG,
+      });
+      assert.equal(overlapRes.status, 503);
+      assert.match(await overlapRes.text(), /delivery_in_progress/);
+      // Unrelated event while active retry is in-flight -> 429 (reaper MUST NOT reap active lease!)
+      const evtG3 = JSON.stringify({ event_id: 'evt_reap_reclaim_03', event_name: 'order_created', properties: { total: 600 } });
+      assert.equal((await appG.request(`/v1/ingress/connections/${orgG}`, {
+        method: 'POST',
+        headers: { 'x-archway-signature': signWebhookBody(evtG3, webhookSecret, orgGClock) },
+        body: evtG3,
+      })).status, 429);
+      // Release gate -> in-flight retry finishes cleanly as running with day.runs_started STILL 2 (no double-charge)!
+      releaseGate!();
+      const recoveredG = await inFlightReq;
+      assert.equal(recoveredG.status, 202);
+      const finalRowG = await admin.query<{ status: string; error_summary: string | null }>("SELECT status,error_summary FROM fl_runs WHERE org_id=$1 AND trigger_event_id='evt_reap_reclaim_01'", [orgG]);
+      assert.equal(finalRowG.rows[0]?.status, 'running');
+      assert.equal(finalRowG.rows[0]?.error_summary, null);
+      const usageG = await (await appG.request('/v1/usage?days=7', { headers: auth('adminG') })).json() as { day: { runs_started: number } };
+      assert.equal(usageG.day.runs_started, 2);
+
+      // Sustained DB outage / stale unmarked pending run (>300s):
+      // Reaper MUST NOT refund daily/monthly quota (H3 fail-closed), so day cap=1 still returns 429,
+      // while concurrency cap=1 with day cap=2 reaps stale pending -> timed_out and lets a new run start!
       const orgD = `p4d_${suffix}`;
       const appD = createApp({
         pool,
@@ -551,9 +653,9 @@ test('Phase 4 quotas, operator ceilings, start_failed refunds, step dedup, sched
       const packD = buildFlowsConfigEnvelope({ flows: [hookFlow] });
       const planD = await (await appD.request('/v1/config/plan', { method: 'POST', headers: auth('adminD'), body: JSON.stringify({ config: packD }) })).json() as { before_revision: string; plan_hash: string };
       assert.equal((await appD.request('/v1/config/apply', { method: 'POST', headers: auth('adminD'), body: JSON.stringify({ config: packD, dry_run: false, expected_revision: planD.before_revision, plan_hash: planD.plan_hash }) })).status, 200);
-      assert.equal((await appD.request('/v1/quotas', { method: 'PUT', headers: auth('adminD'), body: JSON.stringify({ max_runs_per_day: 1, max_concurrent_runs: 2 }) })).status, 200);
+      assert.equal((await appD.request('/v1/quotas', { method: 'PUT', headers: auth('adminD'), body: JSON.stringify({ max_runs_per_day: 1, max_concurrent_runs: 1 }) })).status, 200);
       const mintD = await (await appD.request(`/v1/flows/${hookFlow.slug}/webhook-token`, { method: 'POST', headers: auth('adminD'), body: JSON.stringify({ webhook_secret_ref: 'env:p4-wh' }) })).json() as { token: string };
-      // Seed an abandoned pending row 400s in the past + 1 consumed daily meter
+      // Seed an unmarked pending row 400s in the past (e.g. sustained DB outage after start) + 1 consumed daily meter
       const flowDRow = await admin.query<{ id: string; active_version_id: string }>('SELECT id,active_version_id FROM fl_flows WHERE org_id=$1 AND slug=$2', [orgD, hookFlow.slug]);
       await admin.query(
         "INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,started_at) VALUES ($1,$2,$3,$4,$5,$6,'pending',to_timestamp($7::double precision - 400))",
@@ -562,6 +664,15 @@ test('Phase 4 quotas, operator ceilings, start_failed refunds, step dedup, sched
       const dayKey = new Date(nowClock * 1000).toISOString().slice(0, 10);
       const monthKey = dayKey.slice(0, 7);
       await admin.query("INSERT INTO fl_usage_meters (org_id,period_kind,period_key,runs_started,steps_recorded) VALUES ($1,'day',$2,1,0),($1,'month',$3,1,0)", [orgD, dayKey, monthKey]);
+      const rawBlockedD = JSON.stringify({ seq: 98 });
+      // With max_runs_per_day=1, unmarked stale pending row is NOT refunded -> 429!
+      assert.equal((await appD.request(`/v1/ingress/webhooks/${mintD.token}`, {
+        method: 'POST',
+        headers: { 'x-archway-signature': signWebhookBody(rawBlockedD, webhookSecret, nowClock) },
+        body: rawBlockedD,
+      })).status, 429);
+      // Raise daily cap to 2 while keeping max_concurrent_runs=1: reaper releases concurrency (timed_out) WITHOUT refunding daily meter!
+      assert.equal((await appD.request('/v1/quotas', { method: 'PUT', headers: auth('adminD'), body: JSON.stringify({ max_runs_per_day: 2, max_concurrent_runs: 1 }) })).status, 200);
       const rawFreshD = JSON.stringify({ seq: 99 });
       const freshDRes = await appD.request(`/v1/ingress/webhooks/${mintD.token}`, {
         method: 'POST',
@@ -569,6 +680,10 @@ test('Phase 4 quotas, operator ceilings, start_failed refunds, step dedup, sched
         body: rawFreshD,
       });
       assert.equal(freshDRes.status, 202);
+      const usageD = await (await appD.request('/v1/usage?days=7', { headers: auth('adminD') })).json() as { day: { runs_started: number } };
+      assert.equal(usageD.day.runs_started, 2);
+      const staleRowD = await admin.query<{ status: string }>('SELECT status FROM fl_runs WHERE id=$1', [`stale_${suffix}`]);
+      assert.equal(staleRowD.rows[0]?.status, 'timed_out');
 
       // Simultaneous requests under max_concurrent_runs=1: exactly 1 succeeds (202), 1 gets 429 with redacted body
       const [conc1, conc2] = await Promise.all([

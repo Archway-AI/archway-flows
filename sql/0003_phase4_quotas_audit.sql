@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS public.fl_audit_log (
 );
 
 DO $$ BEGIN
+  ALTER TABLE public.fl_runs ADD COLUMN IF NOT EXISTS lease_expires_at timestamptz;
   IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.fl_audit_log'::regclass AND conname = 'fl_audit_log_field_lengths') THEN
     ALTER TABLE public.fl_audit_log
       ADD CONSTRAINT fl_audit_log_field_lengths
