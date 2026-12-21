@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { createHmac, randomUUID } from 'node:crypto';
 import { createPool, withOrgTx, applyControlPlaneSchema } from '@archwayai/flows-db';
 import { buildFlowsConfigEnvelope } from '@archwayai/flows-config';
+import { BUILTIN_ESTATE_MANIFESTS } from '@archwayai/flows-extensions';
 import { createApp, createStaticTokenAuthResolver, signWebhookBody, verifyWebhookSignature, signInternalRequest, verifyInternalSignature } from '../dist/index.js';
 import type { StartWorkflowRequest } from '../dist/index.js';
 import type { Pool } from 'pg';
@@ -397,6 +398,8 @@ test('extension catalog requires authentication and auth failures expose only pu
   assert.equal(response.status, 200);
   const result = await response.json() as { ok: boolean; extensions: unknown[]; palette: { triggers: unknown[] } };
   assert.equal(result.ok, true);
-  assert.equal(result.extensions.length, 3);
-  assert.equal(result.palette.triggers.length, 9);
+  assert.equal(result.extensions.length, BUILTIN_ESTATE_MANIFESTS.length);
+  assert.equal(result.extensions.length, 6);
+  const expectedTriggerCount = BUILTIN_ESTATE_MANIFESTS.reduce((sum, manifest) => sum + manifest.triggers.length, 0);
+  assert.equal(result.palette.triggers.length, expectedTriggerCount);
 });

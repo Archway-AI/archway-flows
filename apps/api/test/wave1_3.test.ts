@@ -167,7 +167,7 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
     assert.equal(extRes.status, 200);
     const extBody = await extRes.json() as { ok: boolean; extensions: Array<{ appSlug: string }> };
     assert.equal(extBody.ok, true);
-    assert.deepEqual(extBody.extensions.map(e => e.appSlug).sort(), ['commerce', 'reviews', 'subscriptions']);
+    assert.deepEqual(extBody.extensions.map(e => e.appSlug).sort(), ['campaigns', 'commerce', 'convert', 'helpdesk', 'reviews', 'subscriptions']);
 
     // 3. Publish MCP flows + error handler + scheduled flow + webhook flows + consent flow via config/apply
     const errorHandlerFlow = {
