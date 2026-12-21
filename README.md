@@ -10,6 +10,7 @@ Combines Shopify Flow's commerce-native clarity with n8n's all-estate automation
 - [docs/PHASE-0-EVIDENCE.md](docs/PHASE-0-EVIDENCE.md) — Phase 0 (Proof & Foundation) verification log (`scripts/verify-phase0.sh`).
 - [docs/PHASE-1-EVIDENCE.md](docs/PHASE-1-EVIDENCE.md) — Phase 1 (Durable Core, Data/HTTP, Replay & Estate Extensions) verification log (`scripts/verify-phase1.sh`).
 - [docs/PHASE-2-EVIDENCE.md](docs/PHASE-2-EVIDENCE.md) — Phase 2 (`wasmi` Code Sandbox, Bounded Agent Worker, Isolated CLI Runner & Hardening) verification log (`scripts/verify-phase2.sh`).
+- [docs/PHASE-3-EVIDENCE.md](docs/PHASE-3-EVIDENCE.md) — Phase 3 (Flows Studio Visual Editor, Expression Autocomplete, Inline `pinData`, Live `dry_run`, GitOps Diff & 6-App / 12-Template Catalog) verification log (`scripts/verify-phase3.sh`).
 
 ## Workspace Layout
 
@@ -25,11 +26,12 @@ Combines Shopify Flow's commerce-native clarity with n8n's all-estate automation
 - `packages/kernel-wasm` — Raw linear-memory WASM loader bridging `flows-kernel` into Node & browser.
 - `packages/db` — Postgres 18 `FORCE ROW LEVEL SECURITY` schema (`sql/0001_init.sql`, `sql/0002_phase1_runtime.sql`), bootstrap & typed repositories.
 - `packages/config` — `archway.flows.config.v1` config-as-code engine (`diff`, `plan`, `apply`, `$secretRef`, raw-secret scanner, deterministic `simulateFlowDryRun`).
-- `packages/extensions` — `archway.flow-extension.v1` registry, estate manifests & starter flows (Commerce, Subscriptions, Reviews), `mcp_tool` JSON-RPC 2.0 bridge, and Console OAuth 2.1 JWKS verifier.
+- `packages/extensions` — `archway.flow-extension.v1` registry, all 6 estate manifests (`commerce`, `subscriptions`, `reviews`, `campaigns`, `convert`, `helpdesk`), 12 validated starter templates (`examples/templates/`), `mcp_tool` JSON-RPC 2.0 bridge, and Console OAuth 2.1 JWKS verifier.
 - `packages/agent-worker` — Bounded TypeScript agent worker (`flows-agent` queue / signed HTTP activity, strict Connect MCP `allowedTools` & read-only default, anti-self-approval, `outputSchema`, Langfuse-compatible OpenTelemetry GenAI traces).
 - `packages/cli` — `archway-flows` CLI (`init`, `validate`, `plan`, `apply`, `export`, `runs`, `test --dry-run`, `replay --from`).
 - `apps/api` — Hono HTTP control plane (flow versions, Connections & Action Ledger `v0.2` HMAC ingress, signed webhooks, `POST /v1/mcp`, `GET /v1/extensions`, route-class tenant rate limiting, safe step replay, run projections).
-- `schemas/` & `examples/` — JSON Schema 2020-12 contracts and validated reference flows.
+- `apps/studio` — Flows Studio visual editor (`Next.js 16` + `React 19` + `@archwayai/ui` + `@xyflow/react` MIT): standalone app & mountable `FlowsStudioWorkspace` for Console, lossless React Flow graph round-trip, typed `$expr` autocomplete & JSON tree picker, inline `pinData` editor, live `dry_run` trace drawer, GitOps `archway.flows.config.v1` diff/export, version rollback, and 12-template gallery.
+- `schemas/` & `examples/` — JSON Schema 2020-12 contracts, reference flows, and 12 validated starter templates (`examples/templates/`).
 
 ## Quickstart & Verification
 
@@ -37,6 +39,9 @@ Combines Shopify Flow's commerce-native clarity with n8n's all-estate automation
 # Start local Postgres 18 (127.0.0.1:5439) and Temporal dev server (127.0.0.1:7233, UI :8233)
 docker compose up -d
 
-# Run full Phase 0 + Phase 1 + Phase 2 end-to-end verification (473 tests + license audit + soak)
-bash scripts/verify-phase2.sh
+# Run full Phase 0 + Phase 1 + Phase 2 + Phase 3 end-to-end verification (546 tests + Rust/npm license audit + 15 CLI dry-runs + live Studio SSR + Temporal E2E)
+bash scripts/verify-phase3.sh
+
+# Launch Flows Studio locally (http://127.0.0.1:4102)
+pnpm --filter @archwayai/flows-studio dev
 ```
