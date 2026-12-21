@@ -14,6 +14,7 @@ for required_file in \
   compose.quickstart.yml \
   console-app.manifest.json \
   SECURITY.md \
+  THIRD_PARTY_NOTICES.txt \
   CONTRIBUTING.md \
   CHANGELOG.md \
   sql/0003_phase4_quotas_audit.sql \

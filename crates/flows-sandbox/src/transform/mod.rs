@@ -8,12 +8,39 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::borrow::Borrow;
 
+fn deserialize_safe_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    if let Some(n) = value.as_i64() {
+        return Ok(n);
+    }
+    if let Some(f) = value.as_f64() {
+        const MAX: f64 = MAX_SAFE_INTEGER as f64;
+        if f.is_finite()
+            && f.fract() == 0.0
+            && (-MAX..=MAX).contains(&f)
+            && !(f == 0.0 && f.is_sign_negative())
+        {
+            return Ok(f as i64);
+        }
+    }
+    Err(serde::de::Error::custom("expected safe integer operand"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransformSpec {
     Identity,
     Constant(Value),
-    Wrap { key: String },
-    IntArithmetic { op: ArithmeticOp, operand: i64 },
+    Wrap {
+        key: String,
+    },
+    IntArithmetic {
+        op: ArithmeticOp,
+        #[serde(deserialize_with = "deserialize_safe_i64")]
+        operand: i64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

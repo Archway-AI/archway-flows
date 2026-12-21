@@ -3,3 +3,7 @@ Copyright 2026 Archway AI
 
 This product includes software developed at Archway AI (https://archwayai.com).
 Licensed under the Apache License, Version 2.0.
+
+See THIRD_PARTY_NOTICES.txt for full verbatim copyright and license notices for
+bundled third-party open-source components (QuickJS-NG, rquickjs, OXC, Wasmi,
+and Temporal Rust SDK).

@@ -33,6 +33,7 @@ const coreDefaults: Record<string, Record<string, unknown>> = {
   approval: { ledgerAction: 'org.action.review', risk: 'high', expiresInSec: 86400 },
   http_request: { method: 'GET', url: 'https://example.com', sideEffects: 'none' },
   agent: { allowedTools: ['commerce_get_order'], maxSteps: 6, timeoutMs: 30000, outputSchema: { type: 'object', properties: {}, additionalProperties: false } },
+  code: { language: 'javascript', code: 'export default function run(input) {\n  return input;\n}', input: { $expr: 'trigger' } },
   cli: { runnerQueue: 'flows-runner-default', risk: 'high' },
 };
 

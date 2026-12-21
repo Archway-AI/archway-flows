@@ -4,6 +4,11 @@ All notable changes to Archway Flows are documented in this file.
 
 ## [Unreleased]
 
+### Inline Sandboxed JavaScript/TypeScript `code` Nodes
+- Added inline JavaScript and TypeScript support on `type: "code"` nodes (`language: "javascript" | "js" | "typescript" | "ts"`, `code`, 512 KiB limit) with process-isolated execution in the dedicated `flows-js-runner` binary (`env_clear()`, zero inherited worker secrets, pre-parse structural bounds, OXC TypeScript stripping + semantic validation, QuickJS-NG memory/stack/interrupt limits, lossless recursive JSON output validation, parent-side defense-in-depth canonical/secret re-validation, and hard `SIGKILL` deadline enforcement).
+- Gated strict `code` node validation and source selection in Temporal workflows behind patch ID `flows-inline-js-code-v1` to preserve replay compatibility for pre-existing workflow histories.
+- Added inline JS/TS editing and JSON-aware input editing to Flows Studio's `NodeInspector` and shipped `flows-js-runner` alongside `flows-worker` in `Dockerfile` (`rust:1.95-bookworm`).
+
 ### Performance & Reliability
 - Added `sql/0004_perf_quota_rpcs.sql` (`public.fl_consume_run_quota`, `public.fl_record_step_usage`) to collapse per-run quota admission and step metering to a single Postgres round trip while preserving consistent organization advisory-lock ordering and `FORCE RLS` tenant isolation. Existing installations upgrading from `0.1.0` must apply `sql/0004_perf_quota_rpcs.sql` and re-apply `sql/setup-app-role.sql` before starting the updated API; startup fails fast in `assertNonPrivilegedRuntimeRole` if either function or its `EXECUTE` grant is missing.
 - Moved cold WASM transform compilation and base64 decoding in `flows-sandbox` off Tokio async executor threads onto the blocking pool while keeping hot cached small transforms inline.

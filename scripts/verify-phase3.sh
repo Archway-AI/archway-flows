@@ -45,9 +45,11 @@ echo "=== 1. Full Workspace Build, Format, Clippy, Rust Crates & WASM Parity ===
 if [[ ! -d node_modules ]]; then
   pnpm install --frozen-lockfile
 fi
+cargo metadata --locked --format-version 1 >/dev/null
 pnpm -r build
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo build --locked -p flows-js-runner --bin flows-js-runner
 cargo test --workspace --exclude flows-worker
 cargo test -p flows-worker --lib --bins --test ledger_conformance
 node packages/kernel-wasm/scripts/build.mjs
@@ -138,7 +140,8 @@ cargo test -p flows-worker --test phase0_e2e -- --nocapture
 cargo test -p flows-worker --test wave1_1_control_flow -- --nocapture
 cargo test -p flows-worker --test wave1_3_worker -- --nocapture
 cargo test -p flows-worker --test wave2_4_phase2_e2e -- --nocapture
-cargo build -p flows-worker --bin flows-worker
+cargo build --locked -p flows-worker --bin flows-worker
+cargo build --locked -p flows-js-runner --bin flows-js-runner
 FLOWS_REQUIRE_TEMPORAL=1 node --test apps/api/test/bridge-contract.test.mjs
 
 echo "=== PHASE 3 FULL VERIFICATION PASSED ==="

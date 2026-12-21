@@ -137,7 +137,10 @@ fn ports_by_kind() {
             json!({"id":"a","type":"respond_to_webhook"}),
             vec!["out", "error"],
         ),
-        (json!({"id":"a","type":"code"}), vec!["out", "error"]),
+        (
+            json!({"id":"a","type":"code","transformSpec":"Identity"}),
+            vec!["out", "error"],
+        ),
     ] {
         let mut v = flow(json!([node,{"id":"b","type":"noop"}]));
         for p in ports {
@@ -229,7 +232,11 @@ fn all_filter_locations_bounded_before_ir_decode() {
 #[test]
 fn writes_and_schema_pins() {
     for kind in ["http_request", "subflow", "code", "noop"] {
-        let mut v = flow(json!([{"id":"write","type":kind,"sideEffects":"non_idempotent"}]));
+        let mut node = json!({"id":"write","type":kind,"sideEffects":"non_idempotent"});
+        if kind == "code" {
+            node["transformSpec"] = json!("Identity");
+        }
+        let mut v = flow(json!([node]));
         rejects(&v, "MISSING_IDEMPOTENCY_KEY");
         for bad in [json!("  "), json!({"$expr":""}), json!({"x":true})] {
             v["nodes"][0]["idempotencyKey"] = bad;
@@ -302,7 +309,10 @@ fn write_defaults_and_runtime_keys() {
 
 #[test]
 fn strict_tools_and_descriptor_pins_apply_in_inline_bodies() {
-    let options = ValidateOptions { strict_tools: true };
+    let options = ValidateOptions {
+        strict_tools: true,
+        ..ValidateOptions::default()
+    };
     let descriptor = json!({"name":"read","inputSchema":{"type":"object"}});
     let mut tool = read();
     tool["schemaHash"] = json!(tool_digest(&descriptor).unwrap());
@@ -432,7 +442,14 @@ fn refresh_tools_check_descriptor_pins_and_effective_arguments() {
     let descriptor = json!({"name":"read","inputSchema":{"type":"object","required":["id"]}});
     let schemas = BTreeMap::from([("read".into(), descriptor.clone())]);
     let check = |v: &Value| {
-        validate_flow_with_schemas_opts(v, &schemas, ValidateOptions { strict_tools: true })
+        validate_flow_with_schemas_opts(
+            v,
+            &schemas,
+            ValidateOptions {
+                strict_tools: true,
+                ..ValidateOptions::default()
+            },
+        )
     };
     for kind in ["query", "refresh_entity"] {
         let mut v = flow(json!([{"id":"refresh","type":kind,"tool":"read"}]));
@@ -479,7 +496,10 @@ fn embedded_subflows_have_independent_provenance_and_bounded_recursion() {
     let report = validate_flow_with_schemas_opts(
         &def,
         &BTreeMap::new(),
-        ValidateOptions { strict_tools: true },
+        ValidateOptions {
+            strict_tools: true,
+            ..ValidateOptions::default()
+        },
     );
     assert_eq!(report.errors[0].code, "UNKNOWN_TOOL");
     def["nodes"][1]["input"] = json!({"$expr":"steps.lookup.output"});
@@ -897,4 +917,54 @@ fn http_get_accepts_prefixed_references_and_rejects_secret_prefixes() {
         v["nodes"][0]["headers"]["Authorization"]["prefix"] = json!(prefix);
         rejects(&v, "INVALID_SECRET_REF");
     }
+}
+
+#[test]
+fn code_node_validates_sources_sizes_ascii_whitespace_and_legacy_option() {
+    for valid in [
+        json!({"id":"c","type":"code","code":"return input;"}),
+        json!({"id":"c","type":"code","language":"ts","code":"export default function run(x: unknown) { return x; }"}),
+        json!({"id":"c","type":"code","language":"wasm","wasmBase64":"AA=="}),
+        json!({"id":"c","type":"code","transformSpec":"Identity"}),
+        json!({"id":"c","type":"code","transformSpec":{"Constant":42}}),
+        json!({"id":"c","type":"code","transformSpec":{"Wrap":{"key":"out"}}}),
+        json!({"id":"c","type":"code","transformSpec":{"IntArithmetic":{"op":"Add","operand":5}}}),
+        // Integral float spellings (5.0, 5e0) match JS Number.isSafeInteger parity
+        serde_json::from_str(r#"{"id":"c","type":"code","transformSpec":{"IntArithmetic":{"op":"Add","operand":5.0}}}"#).unwrap(),
+        serde_json::from_str(r#"{"id":"c","type":"code","transformSpec":{"IntArithmetic":{"op":"Add","operand":5e0}}}"#).unwrap(),
+        // Non-ASCII U+FEFF and U+0085 match JS ASCII-trim policy identically
+        json!({"id":"c","type":"code","code":"\u{FEFF}"}),
+        json!({"id":"c","type":"code","code":"\u{0085}"}),
+    ] {
+        clean(&flow(json!([valid])));
+    }
+
+    let oversized = "a".repeat(512 * 1024 + 1);
+    for bad in [
+        json!({"id":"c","type":"code"}),
+        json!({"id":"c","type":"code","code":" \t\r\n "}),
+        json!({"id":"c","type":"code","code":oversized}),
+        json!({"id":"c","type":"code","wasmBase64":"  "}),
+        json!({"id":"c","type":"code","transformSpec":null}),
+        json!({"id":"c","type":"code","transformSpec":"Unknown"}),
+        json!({"id":"c","type":"code","transformSpec":{"Wrap":{"key":""}}}),
+        json!({"id":"c","type":"code","code":"return 1;","wasmBase64":"AA=="}),
+        json!({"id":"c","type":"code","code":"return 1;","language":"wasm"}),
+        json!({"id":"c","type":"code","wasmBase64":"AA==","language":"javascript"}),
+    ] {
+        rejects(&flow(json!([bad])), "INVALID_CODE");
+    }
+
+    // Legacy replay option preserves pre-Wave-5.1 acceptance of extra language/code keys
+    let legacy = flow(json!([{"id":"c","type":"code","wasmBase64":"AA==","language":"rust"}]));
+    rejects(&legacy, "INVALID_CODE");
+    let report = flows_kernel::validate_flow_with_schemas_opts(
+        &legacy,
+        &BTreeMap::new(),
+        flows_kernel::ValidateOptions {
+            strict_tools: false,
+            allow_legacy_code: true,
+        },
+    );
+    assert!(report.valid, "{report:?}");
 }

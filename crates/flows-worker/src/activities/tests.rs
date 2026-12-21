@@ -487,6 +487,7 @@ async fn sandbox_activity_round_trips_blobs_and_marks_guest_errors_permanent() {
         input: blob.clone(),
         wasm_base64,
         transform_spec,
+        js_source: None,
         limits: SandboxLimits::default(),
     };
     let wrap = TransformSpec::Wrap {
@@ -553,6 +554,7 @@ async fn sandbox_holds_tenant_permit_during_execution_and_releases_it_afterwards
             org_id: org.into(),
             wasm_base64: None,
             transform_spec: Some(TransformSpec::Identity),
+            js_source: None,
             input: json!(42),
             limits: SandboxLimits::default(),
         })

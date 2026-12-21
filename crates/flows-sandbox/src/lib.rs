@@ -1,8 +1,12 @@
-//! Deterministic, fuel-metered WebAssembly transforms without host imports.
+//! Isolated code execution for Archway Flows:
+//! - Deterministic, fuel-metered WebAssembly transforms via `wasmi` with zero host imports.
+//! - Process-isolated JavaScript/TypeScript execution via the dedicated `flows-js-runner`
+//!   binary (`env_clear()`, zero inherited secrets, QuickJS-NG memory/stack limits,
+//!   and hard `SIGKILL` + reaped wall-clock and cancellation deadlines).
 //!
 //! # Canonical Guest Linear-Memory ABI
 //!
-//! Each invocation starts with a fresh store and instance. The guest exports
+//! Each WebAssembly invocation starts with a fresh store and instance. The guest exports
 //! a 32-bit linear memory named `memory` and two functions. The host calls
 //! `alloc(len: i32) -> i32` once, then writes exactly `len` UTF-8 JSON bytes
 //! at the returned nonnegative byte offset. There is no NUL terminator.
@@ -19,6 +23,7 @@ pub const ABI_RUN_EXPORT: &str = "run";
 
 mod cache;
 mod error;
+mod js;
 mod limiter;
 mod limits;
 mod runtime;
@@ -27,6 +32,16 @@ mod validation;
 
 pub use cache::{CacheStats, CompiledModuleCache, DEFAULT_CACHE_CAPACITY};
 pub use error::SandboxError;
+pub use js::{JsLanguage, JsSource};
+#[doc(hidden)]
+pub mod js_protocol {
+    pub use crate::js::{
+        MAX_HEADER_BYTES, PHASE_EXECUTION_STARTED, PHASE_RESPONSE, PROTOCOL_MAGIC, RunnerMode,
+        RunnerRequestHeader, RunnerResponseMeta, max_compiled_bytes, remaining_deadline,
+        trim_ascii_ws, validate_js_sizes,
+    };
+    pub use crate::validation::{serialize_bounded, validate_output};
+}
 pub use limits::*;
 pub use runtime::{DEFAULT_MAX_CONCURRENCY, SandboxExecutionResult, WasmSandbox};
 pub use transform::{ArithmeticOp, TransformSpec, compile_transform_to_wasm};

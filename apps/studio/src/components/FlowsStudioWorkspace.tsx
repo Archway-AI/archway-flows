@@ -19,6 +19,13 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ensureBrowserBuffer } from '../lib/browser-shims/ensure-buffer';
+import {
+  derivePendingCodeInputErrors,
+  pruneRecordByNodeIds,
+  type CodeInputDraftEntry,
+  type CodeInputModeCache,
+  type CodeSourceDraft,
+} from '../lib/code-input-draft';
 import { applyAutoLayoutToFlow } from '../lib/graph';
 import {
   canRedo,
@@ -105,6 +112,9 @@ export function FlowsStudioWorkspace({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string>('');
   const [errorMessage, setErrorMessage] = useState<string>('');
+  const [codeDrafts, setCodeDrafts] = useState<Record<string, CodeSourceDraft>>({});
+  const [codeInputDrafts, setCodeInputDrafts] = useState<Record<string, CodeInputDraftEntry>>({});
+  const [codeInputModes, setCodeInputModes] = useState<Record<string, CodeInputModeCache>>({});
   const [jsonDraft, setJsonDraft] = useState<string>(() => JSON.stringify(initialFlow, null, 2));
   const [jsonDirty, setJsonDirty] = useState(false);
 
@@ -155,6 +165,12 @@ export function FlowsStudioWorkspace({
 
   const validation = useMemo(() => validateStudioFlow(flow), [flow]);
 
+  const pendingInspectorErrors = useMemo(
+    () => derivePendingCodeInputErrors(flow.nodes, codeInputDrafts),
+    [flow.nodes, codeInputDrafts],
+  );
+  const hasPendingInspectorErrors = Object.keys(pendingInspectorErrors).length > 0;
+
   const contentSha256 = useMemo(() => {
     try {
       return sha256Hex(canonicalizeJson(flow));
@@ -169,6 +185,9 @@ export function FlowsStudioWorkspace({
     setDryRun(null);
     setJsonDirty(false);
     setErrorMessage('');
+    setCodeDrafts(prev => pruneRecordByNodeIds(prev, next.nodes));
+    setCodeInputDrafts(prev => pruneRecordByNodeIds(prev, next.nodes));
+    setCodeInputModes(prev => pruneRecordByNodeIds(prev, next.nodes));
   }, []);
 
   const handleUndo = useCallback(() => {
@@ -308,6 +327,10 @@ export function FlowsStudioWorkspace({
   }
 
   async function handleSaveDraft() {
+    if (hasPendingInspectorErrors) {
+      setErrorMessage('Fix unresolved JSON input errors before saving.');
+      return;
+    }
     setBusyAction('save');
     setErrorMessage('');
     setStatusMessage('');
@@ -323,6 +346,10 @@ export function FlowsStudioWorkspace({
   }
 
   async function handlePublish() {
+    if (hasPendingInspectorErrors) {
+      setErrorMessage('Fix unresolved JSON input errors before publishing.');
+      return;
+    }
     setBusyAction('publish');
     setErrorMessage('');
     setStatusMessage('');
@@ -338,6 +365,10 @@ export function FlowsStudioWorkspace({
   }
 
   const handleDryRun = useCallback(async () => {
+    if (hasPendingInspectorErrors) {
+      setErrorMessage('Fix unresolved JSON input errors before running a dry run.');
+      return;
+    }
     const revision = flowRevision.current;
     setBusyAction('simulate');
     setErrorMessage('');
@@ -360,7 +391,7 @@ export function FlowsStudioWorkspace({
     } finally {
       setBusyAction(null);
     }
-  }, [dataSource, editable, flow, onQueryChange]);
+  }, [dataSource, editable, flow, hasPendingInspectorErrors, onQueryChange]);
 
   function handleApplyJson() {
     setErrorMessage('');
@@ -590,7 +621,7 @@ export function FlowsStudioWorkspace({
                 <button
                   type="button"
                   className="studio-button"
-                  disabled={busyAction !== null}
+                  disabled={busyAction !== null || hasPendingInspectorErrors}
                   onClick={() => void handleSaveDraft()}
                 >
                   <Save size={14} aria-hidden="true" />
@@ -599,7 +630,7 @@ export function FlowsStudioWorkspace({
                 <button
                   type="button"
                   className="studio-button studio-primary"
-                  disabled={busyAction !== null || !validation.ok}
+                  disabled={busyAction !== null || !validation.ok || hasPendingInspectorErrors}
                   onClick={() => void handlePublish()}
                 >
                   <Upload size={14} aria-hidden="true" />
@@ -743,6 +774,12 @@ export function FlowsStudioWorkspace({
             disabled={!editable}
             connectProfileSlug={flow.tenant?.connectProfileSlug}
             connectConsoleUrl={connectConsoleUrl}
+            codeDrafts={codeDrafts}
+            onCodeDraftsChange={setCodeDrafts}
+            codeInputDrafts={codeInputDrafts}
+            onCodeInputDraftsChange={setCodeInputDrafts}
+            codeInputModes={codeInputModes}
+            onCodeInputModesChange={setCodeInputModes}
             onChange={handleUpdateNode}
             onDelete={!isSelectedTrigger ? handleDeleteSelectedNode : undefined}
           />

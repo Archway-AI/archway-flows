@@ -6,7 +6,7 @@ This directory ships hardened systemd unit files and an atomic nightly backup sc
 
 - Postgres 18 with the control plane migrations applied (`sql/0001_init.sql`, `sql/0002_phase1_runtime.sql`, `sql/0003_phase4_quotas_audit.sql`, `sql/0004_perf_quota_rpcs.sql`, `sql/setup-app-role.sql`, and `sql/setup-backup-role.sql`).
 - A Temporal namespace (Temporal Cloud or a local Temporal server).
-- Node.js 24 LTS (`>=24.0.0`) and the compiled `flows-worker` release binary installed at `/usr/local/bin/flows-worker`.
+- Node.js 24 LTS (`>=24.0.0`) and the compiled `flows-worker` and `flows-js-runner` release binaries installed in `/usr/local/bin/`.
 - Optional: `age` installed on `PATH` if enabling at-rest backup encryption via `BACKUP_AGE_RECIPIENT`.
 
 ## Setup Steps
@@ -31,7 +31,9 @@ cd /opt/archway-flows
 pnpm install --frozen-lockfile
 pnpm -r build
 cargo build --release --locked -p flows-worker --bin flows-worker
+cargo build --release --locked -p flows-js-runner --bin flows-js-runner
 sudo install -m 0755 target/release/flows-worker /usr/local/bin/flows-worker
+sudo install -m 0755 target/release/flows-js-runner /usr/local/bin/flows-js-runner
 sudo chmod 0755 /opt/archway-flows/deploy/single-host/backup.sh
 ```
 

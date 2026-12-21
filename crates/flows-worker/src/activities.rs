@@ -579,10 +579,24 @@ impl FlowActivities {
     #[activity(name = "sandbox.run")]
     pub async fn sandbox_run(
         self: Arc<Self>,
-        _ctx: ActivityContext,
+        ctx: ActivityContext,
         input: SandboxRunInput,
     ) -> Result<Value, ActivityError> {
-        self.run_sandbox(input).await
+        // Periodic heartbeats allow Temporal to deliver service-side activity
+        // cancellation promptly to `ctx.cancelled()`.
+        let heartbeat = async {
+            let mut interval = tokio::time::interval(Duration::from_millis(100));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let _ = ctx.record_heartbeat(()).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            res = self.run_sandbox_with_cancel(input, ctx.cancelled()) => res,
+            _ = heartbeat => Err(ActivityError::cancelled()),
+        }
     }
 
     #[activity(name = "blob.externalize")]

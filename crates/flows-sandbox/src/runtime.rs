@@ -1,7 +1,10 @@
 use crate::{
     ABI_ALLOC_EXPORT, ABI_MEMORY_EXPORT, ABI_RUN_EXPORT, CacheStats, CompiledModuleCache,
-    DEFAULT_CACHE_CAPACITY, SandboxError, SandboxLimits, TransformSpec, cache::Source,
-    limiter::Limiter, validation::parse_output,
+    DEFAULT_CACHE_CAPACITY, JsSource, SandboxError, SandboxLimits, TransformSpec,
+    cache::Source,
+    js::{JsSourceCache, RunnerMode, execute_js_subprocess_with_cancel},
+    limiter::Limiter,
+    validation::{parse_output, serialize_bounded},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -10,7 +13,10 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
-use tokio::{sync::Semaphore, time::timeout_at};
+use tokio::{
+    sync::{Semaphore, oneshot},
+    time::timeout_at,
+};
 use wasmi::{Linker, Module, Store, TypedFunc, TypedResumableCall, WasmParams, WasmResults};
 
 pub const DEFAULT_MAX_CONCURRENCY: usize = 16;
@@ -32,6 +38,7 @@ pub struct SandboxExecutionResult {
 #[derive(Clone)]
 pub struct WasmSandbox {
     cache: Arc<CompiledModuleCache>,
+    js_cache: Arc<JsSourceCache>,
     semaphore: Arc<Semaphore>,
 }
 
@@ -57,6 +64,7 @@ impl WasmSandbox {
     pub fn with_cache_and_concurrency(capacity: usize, max_concurrency: usize) -> Self {
         Self {
             cache: Arc::new(CompiledModuleCache::new(capacity)),
+            js_cache: Arc::new(JsSourceCache::new(capacity)),
             semaphore: Arc::new(Semaphore::new(
                 max_concurrency.clamp(1, Semaphore::MAX_PERMITS),
             )),
@@ -71,6 +79,148 @@ impl WasmSandbox {
         self.cache.stats()
     }
 
+    pub fn js_cache_stats(&self) -> CacheStats {
+        self.js_cache.stats()
+    }
+
+    pub async fn execute_js(
+        &self,
+        source: &JsSource,
+        input: Value,
+        limits: SandboxLimits,
+    ) -> Result<SandboxExecutionResult, SandboxError> {
+        self.execute_js_with_guard(source, input, limits, ()).await
+    }
+
+    /// Runs `source` in a dedicated process-isolated `flows-js-runner` child while
+    /// keeping `guard` (e.g. a tenant concurrency permit) and the sandbox semaphore
+    /// owned by a supervising task until preparation, child kill, and OS reap finish.
+    pub async fn execute_js_with_guard<G: Send + 'static>(
+        &self,
+        source: &JsSource,
+        input: Value,
+        limits: SandboxLimits,
+        guard: G,
+    ) -> Result<SandboxExecutionResult, SandboxError> {
+        limits.validate()?;
+        source.validate(limits.max_module_bytes)?;
+        let deadline = Instant::now() + Duration::from_millis(limits.timeout_ms);
+
+        let permit = timeout_at(deadline.into(), self.semaphore.clone().acquire_owned())
+            .await
+            .map_err(|_| SandboxError::TimedOut)?
+            .map_err(|_| SandboxError::Trap)?;
+
+        let source_owned = source.clone();
+        let js_cache = self.js_cache.clone();
+        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+        let (done_tx, done_rx) = oneshot::channel::<Result<SandboxExecutionResult, SandboxError>>();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_for_drop = Arc::clone(&cancelled);
+
+        struct CancelHandle {
+            tx: Option<oneshot::Sender<()>>,
+            flag: Arc<AtomicBool>,
+        }
+        impl Drop for CancelHandle {
+            fn drop(&mut self) {
+                self.flag.store(true, Ordering::Release);
+                if let Some(tx) = self.tx.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let mut cancel_handle = CancelHandle {
+            tx: Some(cancel_tx),
+            flag: cancelled_for_drop,
+        };
+
+        tokio::spawn(async move {
+            let _guard = guard;
+            let _permit = permit;
+            let max_input_bytes = limits.max_input_bytes;
+            let max_module_bytes = limits.max_module_bytes;
+            let prep_cache = js_cache.clone();
+            let prep_flag = Arc::clone(&cancelled);
+            let mut prep = tokio::task::spawn_blocking(move || {
+                if prep_flag.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    return Err(SandboxError::TimedOut);
+                }
+                let input_bytes =
+                    serialize_bounded(&input, max_input_bytes, SandboxError::InputTooLarge)?;
+                if prep_flag.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    return Err(SandboxError::TimedOut);
+                }
+                let key = source_owned.key();
+                let cached = prep_cache.lookup_key(&key, max_module_bytes)?;
+                if cached.is_none() {
+                    prep_cache.record_miss();
+                }
+                Ok((input_bytes, key, cached, source_owned))
+            });
+
+            let prep_outcome = tokio::select! {
+                biased;
+                _ = &mut cancel_rx => {
+                    // Wait for the blocking task to unwind before releasing permits.
+                    let _ = prep.await;
+                    Err(SandboxError::TimedOut)
+                }
+                res = timeout_at(deadline.into(), &mut prep) => match res {
+                    Ok(joined) => joined.map_err(|_| SandboxError::Trap).and_then(|r| r),
+                    Err(_) => {
+                        let _ = prep.await;
+                        Err(SandboxError::TimedOut)
+                    }
+                }
+            };
+            let (input_bytes, key, cached, source_owned) = match prep_outcome {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = done_tx.send(Err(err));
+                    return;
+                }
+            };
+
+            let (mode, code_bytes): (RunnerMode, &[u8]) = match cached.as_deref() {
+                Some(compiled) => (RunnerMode::RunCompiled, compiled.as_bytes()),
+                None => (RunnerMode::CompileAndRun, source_owned.code.as_bytes()),
+            };
+
+            let outcome = execute_js_subprocess_with_cancel(
+                mode,
+                source_owned.language,
+                code_bytes,
+                &input_bytes,
+                &limits,
+                deadline,
+                cancel_rx,
+            )
+            .await;
+
+            match outcome {
+                Ok((exec_result, compiled_module)) => {
+                    if let Some(compiled) = compiled_module {
+                        let _ = js_cache.insert(
+                            key,
+                            source_owned.code.len(),
+                            Arc::from(compiled),
+                            limits.max_module_bytes,
+                        );
+                    }
+                    let _ = done_tx.send(Ok(exec_result));
+                }
+                Err(err) => {
+                    let _ = done_tx.send(Err(err));
+                }
+            }
+        });
+
+        let result = done_rx.await.unwrap_or(Err(SandboxError::Trap));
+        cancel_handle.tx.take();
+        result
+    }
+
     /// Execute in a Tokio runtime with time enabled. The watchdog covers
     /// scheduling, compilation, guest execution and output validation.
     pub async fn execute(
@@ -79,7 +229,7 @@ impl WasmSandbox {
         input: Value,
         limits: SandboxLimits,
     ) -> Result<SandboxExecutionResult, SandboxError> {
-        self.execute_source(Source::Wasm(wasm_bytes), input, limits)
+        self.execute_source_with_guard(Source::Wasm(wasm_bytes), input, limits, ())
             .await
     }
 
@@ -89,7 +239,18 @@ impl WasmSandbox {
         input: Value,
         limits: SandboxLimits,
     ) -> Result<SandboxExecutionResult, SandboxError> {
-        self.execute_source(Source::Transform(spec), input, limits)
+        self.execute_source_with_guard(Source::Transform(spec), input, limits, ())
+            .await
+    }
+
+    pub async fn execute_transform_with_guard<G: Send + 'static>(
+        &self,
+        spec: &TransformSpec,
+        input: Value,
+        limits: SandboxLimits,
+        guard: G,
+    ) -> Result<SandboxExecutionResult, SandboxError> {
+        self.execute_source_with_guard(Source::Transform(spec), input, limits, guard)
             .await
     }
 
@@ -99,23 +260,33 @@ impl WasmSandbox {
         input: Value,
         limits: SandboxLimits,
     ) -> Result<SandboxExecutionResult, SandboxError> {
-        self.execute_source(Source::Base64(wasm_base64), input, limits)
+        self.execute_source_with_guard(Source::Base64(wasm_base64), input, limits, ())
             .await
     }
 
-    async fn execute_source(
+    pub async fn execute_base64_with_guard<G: Send + 'static>(
+        &self,
+        wasm_base64: &str,
+        input: Value,
+        limits: SandboxLimits,
+        guard: G,
+    ) -> Result<SandboxExecutionResult, SandboxError> {
+        self.execute_source_with_guard(Source::Base64(wasm_base64), input, limits, guard)
+            .await
+    }
+
+    async fn execute_source_with_guard<G: Send + 'static>(
         &self,
         source: Source<'_>,
         input: Value,
         limits: SandboxLimits,
+        guard: G,
     ) -> Result<SandboxExecutionResult, SandboxError> {
         limits.validate()?;
         source.validate(limits.max_module_bytes)?;
         let deadline = Instant::now() + Duration::from_millis(limits.timeout_ms);
-        let input_bytes = serde_json::to_vec(&input).map_err(|_| SandboxError::InputTooLarge)?;
-        if input_bytes.len() > limits.max_input_bytes {
-            return Err(SandboxError::InputTooLarge);
-        }
+        let input_bytes =
+            serialize_bounded(&input, limits.max_input_bytes, SandboxError::InputTooLarge)?;
 
         let permit = timeout_at(deadline.into(), self.semaphore.clone().acquire_owned())
             .await
@@ -129,6 +300,7 @@ impl WasmSandbox {
             self.cache.lookup_key(&key, limits.max_module_bytes)?
         {
             if inline_candidate && module_bytes <= INLINE_TRANSFORM_BYTES {
+                let _guard = guard;
                 let _permit = permit;
                 let cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
                 let mut budget = Budget {
@@ -148,6 +320,7 @@ impl WasmSandbox {
                 reserve: limits.max_fuel,
             };
             let mut job = tokio::task::spawn_blocking(move || {
+                let _guard = guard;
                 let _permit = permit;
                 budget.check_time()?;
                 let result = execute_module(&module, &input_bytes, &limits, &mut budget);
@@ -171,7 +344,9 @@ impl WasmSandbox {
             reserve: limits.max_fuel,
         };
         let mut job = tokio::task::spawn_blocking(move || {
-            // A running blocking task can outlive the caller's timeout or cancellation.
+            // A running blocking task can outlive the caller's timeout or cancellation;
+            // retain both the global semaphore and tenant guard until execution exits.
+            let _guard = guard;
             let _permit = permit;
             budget.check_time()?;
             let prepared = cache.prepare_owned(key, owned_source, limits.max_module_bytes);

@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ValidateOptions {
     pub strict_tools: bool,
+    pub allow_legacy_code: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -110,7 +111,7 @@ fn validate_definition(
         report.error(code, "$", None, message);
         return report;
     }
-    preflight(raw, &mut report);
+    preflight(raw, options, &mut report);
     if !report.valid {
         return report;
     }
@@ -155,7 +156,7 @@ fn array(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
 }
 
-fn preflight(raw: &Value, report: &mut ValidationReport) {
+fn preflight(raw: &Value, options: ValidateOptions, report: &mut ValidationReport) {
     let nodes = array(&raw["nodes"]);
     if !(1..=200).contains(&nodes.len()) || array(&raw["edges"]).len() > 400 {
         report.error(
@@ -241,6 +242,7 @@ fn preflight(raw: &Value, report: &mut ValidationReport) {
                 Some("branch") => {
                     check_condition(&node["condition"], &format!("{base}.condition"), id, report)
                 }
+                Some("code") => check_code(node, &base, id, options, report),
                 Some("hold_until") => {
                     if let Some(f) = node.get("filter") {
                         check_filter(f, &format!("{base}.filter"), id, report);
@@ -278,6 +280,132 @@ fn check_edges(edges: &Value, path: &str, report: &mut ValidationReport) {
 fn check_condition(condition: &Value, path: &str, id: Option<&str>, report: &mut ValidationReport) {
     if !is_expression(condition) {
         check_filter(condition, path, id, report);
+    }
+}
+
+const MAX_INLINE_CODE_BYTES: usize = 512 * 1024;
+
+fn trim_ascii_ws(s: &str) -> &str {
+    s.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r'))
+}
+
+fn safe_integer_value(value: &Value) -> Option<i64> {
+    if let Some(n) = value.as_i64() {
+        return (n.unsigned_abs() <= canonical::MAX_SAFE_INTEGER as u64).then_some(n);
+    }
+    if let Some(f) = value.as_f64() {
+        const MAX: f64 = canonical::MAX_SAFE_INTEGER as f64;
+        if f.is_finite()
+            && f.fract() == 0.0
+            && (-MAX..=MAX).contains(&f)
+            && !(f == 0.0 && f.is_sign_negative())
+        {
+            return Some(f as i64);
+        }
+    }
+    None
+}
+
+fn valid_transform_spec(spec: &Value) -> bool {
+    match spec {
+        Value::String(name) => name == "Identity",
+        Value::Object(map) if map.len() == 1 => {
+            if map.contains_key("Constant") {
+                true
+            } else if let Some(Value::Object(wrap)) = map.get("Wrap") {
+                wrap.len() == 1
+                    && wrap
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .is_some_and(|key| !key.is_empty())
+            } else if let Some(Value::Object(arith)) = map.get("IntArithmetic") {
+                arith.len() == 2
+                    && matches!(
+                        arith.get("op").and_then(Value::as_str),
+                        Some("Add" | "Sub" | "Mul")
+                    )
+                    && arith.get("operand").and_then(safe_integer_value).is_some()
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn check_code(
+    node: &Value,
+    path: &str,
+    id: Option<&str>,
+    options: ValidateOptions,
+    report: &mut ValidationReport,
+) {
+    if options.allow_legacy_code {
+        return;
+    }
+    let has_code = node.get("code").is_some();
+    let has_wasm = node.get("wasmBase64").is_some();
+    let has_transform = node.get("transformSpec").is_some();
+    let source_count = usize::from(has_code) + usize::from(has_wasm) + usize::from(has_transform);
+    if source_count != 1 {
+        report.error(
+            "INVALID_CODE",
+            path,
+            id,
+            "Code node must specify exactly one of code, wasmBase64, or transformSpec.",
+        );
+    }
+    if let Some(code) = node.get("code") {
+        match code.as_str() {
+            Some(text)
+                if !trim_ascii_ws(text).is_empty() && text.len() <= MAX_INLINE_CODE_BYTES => {}
+            _ => report.error(
+                "INVALID_CODE",
+                &format!("{path}.code"),
+                id,
+                "Inline code must be a non-empty string within the 512 KiB limit.",
+            ),
+        }
+    }
+    if let Some(wasm) = node.get("wasmBase64")
+        && wasm
+            .as_str()
+            .is_none_or(|text| trim_ascii_ws(text).is_empty())
+    {
+        report.error(
+            "INVALID_CODE",
+            &format!("{path}.wasmBase64"),
+            id,
+            "wasmBase64 must be a non-empty string.",
+        );
+    }
+    if let Some(spec) = node.get("transformSpec")
+        && !valid_transform_spec(spec)
+    {
+        report.error(
+            "INVALID_CODE",
+            &format!("{path}.transformSpec"),
+            id,
+            "Unsupported transformSpec for code node.",
+        );
+    }
+    if let Some(language) = node.get("language") {
+        let valid = if has_code {
+            matches!(
+                language.as_str(),
+                Some("javascript" | "js" | "typescript" | "ts")
+            )
+        } else {
+            matches!(language.as_str(), Some("wasm"))
+        };
+        if !valid {
+            report.error(
+                "INVALID_CODE",
+                &format!("{path}.language"),
+                id,
+                "Unsupported language for code node source.",
+            );
+        }
     }
 }
 

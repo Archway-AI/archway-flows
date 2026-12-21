@@ -291,6 +291,7 @@ async fn start_workflow(
         activity_timeout_sec: bridge.activity_timeout_sec,
         agent_task_queue: bridge.agent_task_queue.clone(),
         org_runner_queues: bridge.runner_queues(&org_id),
+        inline_js_code: None,
     };
     let opts = WorkflowStartOptions::new(&bridge.task_queue, &req.workflow_id)
         .enable_eager_workflow_start(true)
@@ -771,6 +772,8 @@ async fn run(
         ControlPlaneClient::new(&config.control_plane_url, &config.internal_secret)?,
     );
     let options = WorkerOptions::new(&config.task_queue)
+        .default_heartbeat_throttle_interval(Duration::from_millis(250))
+        .max_heartbeat_throttle_interval(Duration::from_millis(250))
         .register_workflow::<FlowRun>()?
         .register_workflow::<FlowBatchChild>()?
         .register_activities(activities)

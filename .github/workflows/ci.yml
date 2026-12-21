@@ -34,12 +34,14 @@ jobs:
         with:
           version: 10
       - run: pnpm install --frozen-lockfile
-      - name: Check formatting and Clippy
+      - name: Check lockfile, formatting, and Clippy
         run: |
+          cargo metadata --locked --format-version 1 >/dev/null
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
       - name: Run Rust core crate tests (including Linux namespaces, Landlock, and seccomp)
         run: |
+          cargo build --locked -p flows-js-runner --bin flows-js-runner
           cargo test --workspace --exclude flows-worker
           cargo test -p flows-worker --lib --bins --test ledger_conformance
       - name: Run cargo-deny license, advisory, and source audit
@@ -170,9 +172,10 @@ jobs:
             if temporal operator cluster health --address "$TEMPORAL_ADDRESS" >/dev/null 2>&1; then break; fi
             sleep 0.25
           done
+          cargo build --locked -p flows-js-runner --bin flows-js-runner
           cargo test -p flows-worker --test phase0_e2e -- --nocapture
           cargo test -p flows-worker --test wave1_1_control_flow -- --nocapture
           cargo test -p flows-worker --test wave1_3_worker -- --nocapture
           cargo test -p flows-worker --test wave2_4_phase2_e2e -- --nocapture
-          cargo build -p flows-worker --bin flows-worker
+          cargo build --locked -p flows-worker --bin flows-worker
           FLOWS_REQUIRE_TEMPORAL=1 node --test apps/api/test/bridge-contract.test.mjs

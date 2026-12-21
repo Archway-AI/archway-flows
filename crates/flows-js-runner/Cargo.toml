@@ -1,0 +1,27 @@
+[package]
+name = "flows-js-runner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "flows-js-runner"
+path = "src/main.rs"
+
+[dependencies]
+flows-sandbox = { path = "../flows-sandbox" }
+oxc_allocator = "0.146"
+oxc_ast = "0.146"
+oxc_ast_visit = "0.146"
+oxc_codegen = { version = "0.146", default-features = false }
+oxc_parser = { version = "0.146", default-features = false }
+oxc_semantic = "0.146"
+oxc_span = "0.146"
+oxc_transformer = "0.146"
+rquickjs = { version = "0.15.0", default-features = false, features = ["std", "loader"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }

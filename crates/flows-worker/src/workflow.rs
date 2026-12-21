@@ -14,10 +14,11 @@ mod wait;
 mod webhook;
 
 use flows_kernel::{
+    ValidateOptions,
     expr::{Expr, eval_expr, parse_expr},
     filter::evaluate_filter,
     ir::{Condition, ExprOrString, FlowDefinitionV1, NodeKind, NodeSpec},
-    validate_flow,
+    validate_flow_with_schemas_opts,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -46,6 +47,7 @@ pub(crate) use webhook::{WebhookWaiterGuard, register_waiter as register_webhook
 pub(super) const REGISTER_RUN_V1_PATCH: &str = "flows-register-run-v1";
 pub(super) const CHILD_PRE_REGISTER_V1_PATCH: &str = "flows-child-pre-register-v1";
 pub(super) const BLOB_CONSUMER_V1_PATCH: &str = "flows-blob-consumer-v1";
+pub(super) const INLINE_JS_CODE_V1_PATCH: &str = "flows-inline-js-code-v1";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct FlowRunInput {
@@ -74,16 +76,25 @@ pub struct FlowRunInput {
     pub agent_task_queue: Option<String>,
     #[serde(default)]
     pub org_runner_queues: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_js_code: Option<bool>,
 }
 
 impl FlowRunInput {
-    fn take_definition(&mut self) -> StepResult<FlowDefinitionV1> {
+    fn take_definition(&mut self, inline_js: bool) -> StepResult<FlowDefinitionV1> {
         let flow: FlowDefinitionV1 =
             serde_json::from_value(self.definition.take()).map_err(|_| "INVALID_DEFINITION")?;
         if self.flow_version_id.is_empty() || flow.slug != self.flow_slug {
             return Err("INVALID_DEFINITION");
         }
-        let report = validate_flow(&flow);
+        let report = validate_flow_with_schemas_opts(
+            &serde_json::to_value(&flow).expect("flow fields are JSON values"),
+            &BTreeMap::new(),
+            ValidateOptions {
+                strict_tools: false,
+                allow_legacy_code: !inline_js,
+            },
+        );
         if report.valid {
             return Ok(flow);
         }
@@ -128,6 +139,7 @@ pub struct FlowRun {
     inboxes: BTreeMap<String, approval::Inbox>,
     approvals: BTreeMap<String, approval::ApprovedWarrant>,
     consumed_approvals: BTreeSet<String>,
+    inline_js_code: bool,
 }
 
 trait State {
@@ -426,7 +438,16 @@ impl FlowRun {
                 })?;
             input.run_record_id = registered_id;
         }
-        let flow = match input.take_definition() {
+        // Root workflows latch the patch decision once; child subflows inherit their
+        // parent's mode via `inline_js_code` so an unpatched legacy parent that starts
+        // a new child after deployment preserves legacy code-node compatibility.
+        let inline_js = if ctx.info().parent().is_some() {
+            input.inline_js_code == Some(true)
+        } else {
+            ctx.patched(INLINE_JS_CODE_V1_PATCH)
+        };
+        ctx.state_mut(|state| state.inline_js_code = inline_js);
+        let flow = match input.take_definition(inline_js) {
             Ok(flow) => flow,
             Err(code) => {
                 Step::new(&input, "_definition", ctx.cancellation_token())
@@ -522,5 +543,30 @@ mod tests {
         assert_eq!(first, json!("vip:150"));
         assert_eq!(second, json!("standard:50"));
         assert_eq!(evaluate("invalid((", &json!({})), Err("INVALID_EXPRESSION"));
+    }
+
+    #[test]
+    fn unpatched_take_definition_preserves_legacy_code_validation() {
+        let legacy_def = json!({
+            "schema": "archway.flows.definition.v1",
+            "slug": "test",
+            "title": "Legacy Code Replay",
+            "tenant": {"connectProfileSlug": "primary"},
+            "trigger": {"id": "start", "type": "manual"},
+            "nodes": [{"id": "c", "type": "code", "wasmBase64": "AA==", "language": "rust"}],
+            "edges": [{"from": "start", "port": "out", "to": "c"}]
+        });
+        let make = || {
+            serde_json::from_value::<FlowRunInput>(json!({
+                "org_id": "ours", "flow_slug": "test", "flow_version_id": "v1",
+                "run_record_id": "r1", "definition": legacy_def, "trigger_event": {}
+            }))
+            .unwrap()
+        };
+        assert!(make().take_definition(false).is_ok());
+        assert_eq!(
+            make().take_definition(true).err(),
+            Some("INVALID_DEFINITION")
+        );
     }
 }

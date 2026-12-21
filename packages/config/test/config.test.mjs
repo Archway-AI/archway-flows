@@ -434,3 +434,57 @@ test('simulation continues routed errors, validates webhook names and handles la
     const outcome = await simulateFlowDryRun(parallel); assert.equal(outcome.ok,true); assert.deepEqual(outcome.steps.find(s=>s.nodeId==='join').output.branches,['left','right']);
   }
 });
+
+test('code node validation parity covers sources, 512 KiB cap, ASCII whitespace, and embedded subflows', () => {
+  const wrap = node => ({
+    schema: 'archway.flows.definition.v1',
+    slug: 'code-parity',
+    title: 'Code Parity',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [node],
+    edges: [{ from: 'start', port: 'out', to: node.id }],
+  });
+
+  for (const validNode of [
+    { id: 'c', type: 'code', code: 'return input;' },
+    { id: 'c', type: 'code', language: 'ts', code: 'export default function run(x: unknown) { return x; }' },
+    { id: 'c', type: 'code', language: 'wasm', wasmBase64: 'AA==' },
+    { id: 'c', type: 'code', transformSpec: 'Identity' },
+    { id: 'c', type: 'code', transformSpec: { Constant: 42 } },
+    { id: 'c', type: 'code', transformSpec: { Wrap: { key: 'out' } } },
+    { id: 'c', type: 'code', transformSpec: { IntArithmetic: { op: 'Add', operand: 5 } } },
+    { id: 'c', type: 'code', code: '\uFEFF' },
+    { id: 'c', type: 'code', code: '\u0085' },
+  ]) {
+    const res = validateFlowDefinition(wrap(validNode));
+    assert.equal(res.ok, true, JSON.stringify(res));
+  }
+
+  for (const badNode of [
+    { id: 'c', type: 'code' },
+    { id: 'c', type: 'code', code: ' \t\r\n ' },
+    { id: 'c', type: 'code', code: 'a'.repeat(512 * 1024 + 1) },
+    { id: 'c', type: 'code', wasmBase64: '  ' },
+    { id: 'c', type: 'code', transformSpec: null },
+    { id: 'c', type: 'code', transformSpec: 'Unknown' },
+    { id: 'c', type: 'code', transformSpec: { Wrap: { key: '' } } },
+    { id: 'c', type: 'code', code: 'return 1;', wasmBase64: 'AA==' },
+    { id: 'c', type: 'code', code: 'return 1;', language: 'wasm' },
+    { id: 'c', type: 'code', wasmBase64: 'AA==', language: 'javascript' },
+  ]) {
+    const res = validateFlowDefinition(wrap(badNode));
+    assert.equal(res.ok, false, JSON.stringify(badNode));
+    assert.ok(res.findings.some(f => f.rule === 'INVALID_CODE'), JSON.stringify(res));
+  }
+
+  const invalidEmbedded = wrap({
+    id: 'child_call',
+    type: 'subflow',
+    flowVersionId: 'v1',
+    definition: wrap({ id: 'bad_code', type: 'code' }),
+  });
+  const embeddedRes = validateFlowDefinition(invalidEmbedded);
+  assert.equal(embeddedRes.ok, false);
+  assert.ok(embeddedRes.findings.some(f => f.rule === 'INVALID_CODE' && f.path.includes('nodes.0.definition')), JSON.stringify(embeddedRes));
+});

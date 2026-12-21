@@ -69,8 +69,35 @@ function expressionPaths(source: string): string[][] {
   expr(0); if (i !== tokens.length) throw new Error('Unexpected expression token'); return paths;
 }
 
+const MAX_SUBFLOW_DEPTH = 4;
+const MAX_INLINE_CODE_BYTES = 512 * 1024;
+const trimAsciiWs = (s: string): string => s.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '');
+
+function validTransformSpec(spec: unknown): boolean {
+  if (spec === 'Identity') return true;
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return false;
+  const entries = Object.entries(spec as Record<string, unknown>);
+  if (entries.length !== 1) return false;
+  const [variant, body] = entries[0]!;
+  if (variant === 'Constant') return true;
+  if (variant === 'Wrap') {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
+    const keys = Object.keys(body as Record<string, unknown>);
+    return keys.length === 1 && typeof (body as Record<string, unknown>).key === 'string' && ((body as Record<string, unknown>).key as string).length > 0;
+  }
+  if (variant === 'IntArithmetic') {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
+    const obj = body as Record<string, unknown>;
+    return Object.keys(obj).length === 2
+      && (obj.op === 'Add' || obj.op === 'Sub' || obj.op === 'Mul')
+      && typeof obj.operand === 'number'
+      && Number.isSafeInteger(obj.operand);
+  }
+  return false;
+}
+
 export class PureTsFlowValidator implements FlowValidatorPort {
-  validateFlow(definition: unknown): FlowValidationResult {
+  validateFlow(definition: unknown, depth = 0): FlowValidationResult {
     const findings: FlowValidationFinding[] = [];
     const add = (rule: string, path: string, message: string, severity: 'error' | 'warning' = 'error'): void => { findings.push({ rule, severity, path, message }); };
     try { canonicalizeJson(definition); } catch (e) { add('R10_NO_RAW_SECRETS', '$', e instanceof Error ? e.message : 'Invalid JSON'); return { ok: false, findings }; }
@@ -177,11 +204,46 @@ export class PureTsFlowValidator implements FlowValidatorPort {
         return !seen.has(n.id);
       });
       if (n.type === 'for_each' && n.body !== undefined) { const { body: _body, ...rest } = n; inspect(rest, path, n.id, inLoop); }
+      else if (n.type === 'subflow' && n.definition !== undefined) {
+        const { definition: childDef, ...rest } = n;
+        inspect(rest, path, n.id, inLoop);
+        if (depth >= MAX_SUBFLOW_DEPTH) {
+          add('SUBFLOW_DEPTH', `${path}.definition`, 'Embedded subflow nesting limit exceeded');
+        } else {
+          const childResult = this.validateFlow(childDef, depth + 1);
+          for (const f of childResult.findings) {
+            const suffix = f.path.startsWith('$.') ? f.path.slice(2) : f.path === '$' ? '' : f.path;
+            add(f.rule, suffix ? `${path}.definition.${suffix}` : `${path}.definition`, f.message, f.severity);
+          }
+        }
+      }
       else inspect(n, path, n.id, inLoop);
       for (const key of ['condition', 'filter']) if (n[key] !== undefined && !(key === 'condition' && n[key] !== null && typeof n[key] === 'object' && '$expr' in n[key]) && !validateFilterAst(n[key])) add('R04_FILTER_AST', `${path}.${key}`, 'Invalid filter');
       if (n.sideEffects === 'non_idempotent' && !(typeof n.idempotencyKey === 'string' && n.idempotencyKey.trim()) && !(n.idempotencyKey && typeof n.idempotencyKey === 'object' && '$expr' in n.idempotencyKey && typeof n.idempotencyKey.$expr === 'string' && n.idempotencyKey.$expr.trim())) add('R05_NON_IDEMPOTENT_KEY', path, 'Non-idempotent node requires idempotencyKey');
       if ((n.type === 'query' || n.type === 'refresh_entity') && ((n.sideEffects !== undefined && n.sideEffects !== 'none') || typeof n.tool !== 'string' || !n.tool.trim() || typeof n.schemaHash !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(n.schemaHash) || ['args', 'params', 'query', 'input'].filter(key => n[key] !== undefined).length > 1)) add('R06_CONNECT_TOOL_SCHEMA_PIN', path, 'Read-only tool requires a tool name, schema pin, and at most one argument source');
       if (n.type === 'connect_tool' && (typeof n.schemaHash !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(n.schemaHash) || !n.args || typeof n.args !== 'object' || Array.isArray(n.args))) add('R06_CONNECT_TOOL_SCHEMA_PIN', path, 'Connect tool requires a schema pin and object arguments');
+      if (n.type === 'code') {
+        const hasCode = n.code !== undefined;
+        const hasWasm = n.wasmBase64 !== undefined;
+        const hasTransform = n.transformSpec !== undefined;
+        const sourceCount = Number(hasCode) + Number(hasWasm) + Number(hasTransform);
+        if (sourceCount !== 1) add('INVALID_CODE', path, 'Code node must specify exactly one of code, wasmBase64, or transformSpec');
+        if (hasCode && (typeof n.code !== 'string' || !trimAsciiWs(n.code) || new TextEncoder().encode(n.code).byteLength > MAX_INLINE_CODE_BYTES)) {
+          add('INVALID_CODE', `${path}.code`, 'Inline code must be a non-empty string within the 512 KiB limit');
+        }
+        if (hasWasm && (typeof n.wasmBase64 !== 'string' || !trimAsciiWs(n.wasmBase64))) {
+          add('INVALID_CODE', `${path}.wasmBase64`, 'wasmBase64 must be a non-empty string');
+        }
+        if (hasTransform && !validTransformSpec(n.transformSpec)) {
+          add('INVALID_CODE', `${path}.transformSpec`, 'Unsupported transformSpec for code node');
+        }
+        if (n.language !== undefined) {
+          const validLang = hasCode
+            ? typeof n.language === 'string' && ['javascript', 'js', 'typescript', 'ts'].includes(n.language)
+            : n.language === 'wasm';
+          if (!validLang) add('INVALID_CODE', `${path}.language`, 'Unsupported language for code node source');
+        }
+      }
       if (n.type === 'parallel') {
         const branches = outgoing.get(n.id) ?? [];
         const validMerge = [...descendants(n.id)].some(d => {

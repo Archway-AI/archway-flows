@@ -186,7 +186,7 @@ impl BatchInput {
         context: &Value,
         start_index: usize,
         items: Value,
-        (inherit_cancel, inherit_person): (bool, Option<String>),
+        (inherit_cancel, inherit_person, inherit_inline_js): (bool, Option<String>, bool),
     ) -> StepResult<Self> {
         let batch = Self {
             run: FlowRunInput {
@@ -194,6 +194,7 @@ impl BatchInput {
                 register_run: None,
                 cancel_on_withdrawal: if inherit_cancel { Some(true) } else { None },
                 person_key: inherit_person.or_else(|| run.person_key.clone()),
+                inline_js_code: if inherit_inline_js { Some(true) } else { None },
                 ..run.clone()
             },
             profile: profile.to_owned(),
@@ -281,6 +282,8 @@ impl FlowBatchChild {
             .ok_or_else(|| termination(INVALID))?;
         input.run.validate_org().map_err(termination)?;
         input.run.record_steps = Some(false);
+        let inline_js = input.run.inline_js_code == Some(true);
+        ctx.state_mut(|s| s.state.inline_js_code = inline_js);
         let body = &input.body;
         let graph = Graph::new(&body.entry, &body.nodes, &body.edges, &input.profile)
             .map_err(termination)?;
@@ -486,9 +489,13 @@ impl<W: State> Execution<'_, W> {
         if !batch_payloads.is_empty() {
             let body = Body::new(self.graph, step.id, body)?;
             let context = body.context(data)?;
-            let (parent_cancel, parent_person) = self
-                .ctx
-                .state(|s| (s.flow().cancel_on_withdrawal, s.flow().person_key.clone()));
+            let (parent_cancel, parent_person, parent_inline_js) = self.ctx.state(|s| {
+                (
+                    s.flow().cancel_on_withdrawal,
+                    s.flow().person_key.clone(),
+                    s.flow().inline_js_code,
+                )
+            });
             let pre_reg_patched = self.ctx.patched(super::CHILD_PRE_REGISTER_V1_PATCH);
             let inherit_cancel = parent_cancel && pre_reg_patched;
             let inherit_person = if pre_reg_patched { parent_person } else { None };
@@ -506,7 +513,7 @@ impl<W: State> Execution<'_, W> {
                             &context,
                             start_index,
                             batch_payloads[idx].clone(),
-                            (inherit_cancel, inherit_person.clone()),
+                            (inherit_cancel, inherit_person.clone(), parent_inline_js),
                         )?;
                         let id =
                             self.scope
@@ -553,9 +560,16 @@ impl<W: State> Execution<'_, W> {
     ) -> StepResult<Output> {
         let (mut input, wait) = subflow_input(self.graph.profile, config, data, step)?;
         let is_embedded_child = config.get("definition").is_some();
-        let (parent_cancel, parent_person) = self
-            .ctx
-            .state(|s| (s.flow().cancel_on_withdrawal, s.flow().person_key.clone()));
+        let (parent_cancel, parent_person, parent_inline_js) = self.ctx.state(|s| {
+            (
+                s.flow().cancel_on_withdrawal,
+                s.flow().person_key.clone(),
+                s.flow().inline_js_code,
+            )
+        });
+        if parent_inline_js {
+            input.inline_js_code = Some(true);
+        }
         let child_self_cancel = input
             .definition
             .pointer("/tenant/consentPolicy/cancelOnWithdrawal")
@@ -721,6 +735,7 @@ fn subflow_input(
         cancel_on_withdrawal: None,
         person_key: run.person_key.clone(),
         replay: None,
+        inline_js_code: None,
     };
     Ok((input, wait))
 }

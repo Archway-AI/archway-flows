@@ -131,7 +131,7 @@ fn batch_size_counts_the_entire_serialized_input_in_bytes() {
             &context,
             42,
             Value::Array(vec![item]),
-            (false, None),
+            (false, None, false),
         )
     };
     let inherited = BatchInput::new(
@@ -141,12 +141,20 @@ fn batch_size_counts_the_entire_serialized_input_in_bytes() {
         &context,
         0,
         Value::Array(vec![]),
-        (true, Some("person-batch".into())),
+        (true, Some("person-batch".into()), true),
     )
     .unwrap();
     assert_eq!(inherited.run.cancel_on_withdrawal, Some(true));
     assert_eq!(inherited.run.person_key.as_deref(), Some("person-batch"));
-    assert_eq!(build(json!("")).unwrap().run.cancel_on_withdrawal, None);
+    assert_eq!(inherited.run.inline_js_code, Some(true));
+    let legacy_batch = build(json!("")).unwrap();
+    assert_eq!(legacy_batch.run.cancel_on_withdrawal, None);
+    assert_eq!(legacy_batch.run.inline_js_code, None);
+    assert!(
+        !serde_json::to_string(&legacy_batch)
+            .unwrap()
+            .contains("inline_js_code")
+    );
     let base = serde_json::to_vec(&build(json!("")).unwrap())
         .unwrap()
         .len();

@@ -1,12 +1,22 @@
 'use client';
 
 import { AlertCircle, AlertTriangle, ExternalLink, RefreshCw, Trash2 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type Dispatch, type SetStateAction } from 'react';
 import type { ExtensionPicker } from '@archwayai/flows-extensions';
 import { buildConnectKeysUrl } from '../lib/api-client';
+import {
+  applyCodeInputEdit,
+  isCodeInputExpr,
+  resolveCodeInputView,
+  switchCodeInputMode,
+  type CodeInputDraftEntry,
+  type CodeInputModeCache,
+  type CodeSourceDraft,
+} from '../lib/code-input-draft';
 import type { FlowValidationFinding, PaletteItem, StudioNode, StudioFlow, StudioDataSource, StudioRunStep, ExtensionManifest } from '../lib/types';
 import { computeUpstreamPaths, upstreamIds } from '../lib/upstream-schema';
 import { PinDataPanel } from './PinDataPanel';
+import { ExpressionEditor } from './ExpressionEditor';
 import { SchemaForm, type JsonSchema } from './SchemaForm';
 
 interface LoadOptionChoice {
@@ -29,6 +39,12 @@ interface NodeInspectorProps {
   connectProfileSlug?: string;
   connectConsoleUrl?: string;
   loadOptions?: (picker: ExtensionPicker) => Promise<LoadOptionChoice[]>;
+  codeDrafts?: Record<string, CodeSourceDraft>;
+  onCodeDraftsChange?: Dispatch<SetStateAction<Record<string, CodeSourceDraft>>>;
+  codeInputDrafts?: Record<string, CodeInputDraftEntry>;
+  onCodeInputDraftsChange?: Dispatch<SetStateAction<Record<string, CodeInputDraftEntry>>>;
+  codeInputModes?: Record<string, CodeInputModeCache>;
+  onCodeInputModesChange?: Dispatch<SetStateAction<Record<string, CodeInputModeCache>>>;
   onChange: (node: StudioNode) => void;
   onDelete?: () => void;
 }
@@ -44,12 +60,35 @@ export function NodeInspector({
   connectProfileSlug,
   connectConsoleUrl,
   loadOptions,
+  codeDrafts: controlledCodeDrafts,
+  onCodeDraftsChange,
+  codeInputDrafts: controlledCodeInputDrafts,
+  onCodeInputDraftsChange,
+  codeInputModes: controlledCodeInputModes,
+  onCodeInputModesChange,
   onChange,
   onDelete,
 }: NodeInspectorProps) {
   const [loadedChoices, setLoadedChoices] = useState<Record<string, LoadOptionChoice[]>>({});
   const [loadingPickerId, setLoadingPickerId] = useState<string | null>(null);
   const [pickerError, setPickerError] = useState<string>('');
+  const [localCodeDrafts, setLocalCodeDrafts] = useState<Record<string, CodeSourceDraft>>({});
+  const [localCodeInputDrafts, setLocalCodeInputDrafts] = useState<Record<string, CodeInputDraftEntry>>({});
+  const [localCodeInputModes, setLocalCodeInputModes] = useState<Record<string, CodeInputModeCache>>({});
+
+  const codeDrafts = controlledCodeDrafts ?? localCodeDrafts;
+  const setCodeDrafts = onCodeDraftsChange ?? setLocalCodeDrafts;
+  const codeInputDrafts = controlledCodeInputDrafts ?? localCodeInputDrafts;
+  const setCodeInputDrafts = onCodeInputDraftsChange ?? setLocalCodeInputDrafts;
+  const codeInputModes = controlledCodeInputModes ?? localCodeInputModes;
+  const setCodeInputModes = onCodeInputModesChange ?? setLocalCodeInputModes;
+
+  const isCodeNode = node.type === 'code' && !isTrigger;
+  const codeExprInput = isCodeNode && isCodeInputExpr(node.input);
+  const codeInputView = isCodeNode && !codeExprInput
+    ? resolveCodeInputView(node.input, codeInputDrafts[node.id])
+    : null;
+  const activeCodeInputError = codeInputView?.error ?? '';
 
   const match = useMemo(
     () =>
@@ -219,6 +258,185 @@ export function NodeInspector({
           </div>
         )}
       </section>
+
+      {isCodeNode && (() => {
+        const isWasmMode = typeof node.wasmBase64 === 'string' || node.transformSpec !== undefined;
+        const literalValue = codeInputView?.raw ?? 'null';
+        const syncedFrom = codeInputView?.formatted ?? 'null';
+        return (
+        <section className="studio-inspector-section">
+          <h3>Code sandbox</h3>
+          <label className="studio-field">
+            <span className="studio-field-label">Language</span>
+            <select
+              aria-label="Code language"
+              className="studio-input"
+              disabled={disabled}
+              value={
+                isWasmMode
+                  ? 'wasm'
+                  : node.language === 'typescript' || node.language === 'ts'
+                    ? 'typescript'
+                    : 'javascript'
+              }
+              onChange={event => {
+                const mode = event.target.value;
+                const prevDraft = codeDrafts[node.id] ?? {};
+                const saved = {
+                  ...prevDraft,
+                  ...(typeof node.code === 'string' ? { code: node.code } : {}),
+                  ...(typeof node.wasmBase64 === 'string' ? { wasmBase64: node.wasmBase64 } : {}),
+                  ...(node.transformSpec !== undefined ? { transformSpec: node.transformSpec } : {}),
+                };
+                setCodeDrafts(current => ({ ...current, [node.id]: saved }));
+                const next: StudioNode = { ...node };
+                if (mode === 'wasm') {
+                  delete next.code;
+                  next.language = 'wasm';
+                  if (typeof saved.wasmBase64 === 'string') {
+                    next.wasmBase64 = saved.wasmBase64;
+                  } else if (saved.transformSpec !== undefined) {
+                    next.transformSpec = saved.transformSpec;
+                  } else if (typeof next.wasmBase64 !== 'string' && next.transformSpec === undefined) {
+                    next.transformSpec = 'Identity';
+                  }
+                } else {
+                  delete next.wasmBase64;
+                  delete next.transformSpec;
+                  next.language = mode;
+                  const restored = typeof next.code === 'string' && next.code.trim()
+                    ? next.code
+                    : saved.code;
+                  next.code =
+                    restored && restored.trim()
+                      ? restored
+                      : mode === 'typescript'
+                        ? 'export default function run(input: Record<string, unknown>) {\n  return input;\n}'
+                        : 'export default function run(input) {\n  return input;\n}';
+                }
+                onChange(next);
+              }}
+            >
+              <option value="javascript">JavaScript (QuickJS sandbox)</option>
+              <option value="typescript">TypeScript (stripped + QuickJS sandbox)</option>
+              <option value="wasm">WebAssembly / TransformSpec</option>
+            </select>
+          </label>
+
+          {!isWasmMode && (
+            <label className="studio-field">
+              <span className="studio-field-label">Source code</span>
+              <textarea
+                aria-label="Inline code source"
+                className="studio-textarea mono"
+                rows={10}
+                spellCheck={false}
+                disabled={disabled}
+                placeholder={'export default function run(input) {\n  return input;\n}'}
+                value={typeof node.code === 'string' ? node.code : ''}
+                onChange={event => {
+                  const next: StudioNode = { ...node, code: event.target.value };
+                  if (!next.language || next.language === 'wasm') {
+                    next.language = 'javascript';
+                  }
+                  onChange(next);
+                }}
+              />
+            </label>
+          )}
+
+          <div className="studio-field">
+            <div className="studio-field-heading">
+              <span className="studio-field-label">Input payload</span>
+              <div className="studio-segmented" role="group" aria-label="Input payload value mode">
+                <button
+                  type="button"
+                  className="studio-segment-btn"
+                  disabled={disabled}
+                  aria-pressed={!codeExprInput}
+                  onClick={() => {
+                    setCodeInputDrafts(current => {
+                      const nextDrafts = { ...current };
+                      delete nextDrafts[node.id];
+                      return nextDrafts;
+                    });
+                    const { nextInput, nextCache } = switchCodeInputMode(
+                      node.input,
+                      'json',
+                      codeInputModes[node.id],
+                    );
+                    setCodeInputModes(current => ({ ...current, [node.id]: nextCache }));
+                    if (nextInput !== node.input) {
+                      onChange({ ...node, input: nextInput });
+                    }
+                  }}
+                >
+                  JSON
+                </button>
+                <button
+                  type="button"
+                  className="studio-segment-btn mono"
+                  disabled={disabled}
+                  aria-pressed={codeExprInput}
+                  onClick={() => {
+                    setCodeInputDrafts(current => {
+                      const nextDrafts = { ...current };
+                      delete nextDrafts[node.id];
+                      return nextDrafts;
+                    });
+                    const { nextInput, nextCache } = switchCodeInputMode(
+                      node.input,
+                      'expr',
+                      codeInputModes[node.id],
+                    );
+                    setCodeInputModes(current => ({ ...current, [node.id]: nextCache }));
+                    if (nextInput !== node.input) {
+                      onChange({ ...node, input: nextInput });
+                    }
+                  }}
+                >
+                  $expr
+                </button>
+              </div>
+            </div>
+            <p className="studio-help">Expression or JSON passed as input to run(input).</p>
+            {codeExprInput ? (
+              <ExpressionEditor
+                label="Input payload"
+                value={String((node.input as { $expr: string }).$expr)}
+                disabled={disabled}
+                paths={expressionPaths}
+                allowedIds={allowedIds}
+                onChange={nextExpr => onChange({ ...node, input: { $expr: nextExpr } })}
+              />
+            ) : (
+              <>
+                <textarea
+                  aria-label="Input payload JSON"
+                  className="studio-textarea mono"
+                  rows={4}
+                  spellCheck={false}
+                  disabled={disabled}
+                  value={literalValue}
+                  onChange={event => {
+                    const result = applyCodeInputEdit(event.target.value, syncedFrom);
+                    setCodeInputDrafts(current => ({ ...current, [node.id]: result.entry }));
+                    if (result.ok) {
+                      setCodeInputModes(current => ({
+                        ...current,
+                        [node.id]: { ...(current[node.id] ?? {}), literal: result.parsed },
+                      }));
+                      onChange({ ...node, input: result.parsed });
+                    }
+                  }}
+                />
+                {activeCodeInputError && <p className="studio-help" role="alert">{activeCodeInputError}</p>}
+              </>
+            )}
+          </div>
+        </section>
+        );
+      })()}
 
       {schema && !isTrigger && (
         <section className="studio-inspector-section">

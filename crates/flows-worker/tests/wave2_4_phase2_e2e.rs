@@ -335,6 +335,30 @@ fn code_nodes() -> Vec<(&'static str, Value, Value, Value)> {
             json!({"ok":true}),
             json!({"raw":{"ok":true}}),
         ),
+        (
+            "code-inline-js",
+            json!({
+                "id":"inline_js",
+                "type":"code",
+                "language":"javascript",
+                "code":"return { doubled: input.value * 2 };",
+                "input":{"$expr":"trigger"}
+            }),
+            json!({"value":21}),
+            json!({"doubled":42}),
+        ),
+        (
+            "code-inline-ts",
+            json!({
+                "id":"inline_ts",
+                "type":"code",
+                "language":"typescript",
+                "code":"interface Order { total: number; items: number[] } export default function run(input: Order): { sum: number; vip: boolean } { const sum = input.items.reduce((a, b) => a + b, 0); return { sum, vip: input.total >= 100 }; }",
+                "input":{"$expr":"trigger"}
+            }),
+            json!({"total":150,"items":[20,30,100]}),
+            json!({"sum":150,"vip":true}),
+        ),
     ]
 }
 
@@ -357,7 +381,7 @@ fn spin(route: bool) -> Value {
     }
 }
 
-async fn code(s: &Suite, blobs: &dyn BlobStore) -> Result<()> {
+async fn code(s: &Suite, blobs: &dyn BlobStore, base_config: &WorkerConfig) -> Result<()> {
     for (id, node, event, expected) in code_nodes() {
         s.start(ORG, id, flow(vec![node]), event).await?;
         assert_eq!(s.success(id).await?, expected);
@@ -374,6 +398,144 @@ async fn code(s: &Suite, blobs: &dyn BlobStore) -> Result<()> {
     let reference = s.success("large").await?;
     assert!(reference.get("$blobRef").is_some());
     assert_eq!(hydrate_if_ref(blobs, ORG, reference).await?, large);
+
+    // Live Temporal workflow cancellation reaches sandbox.run via throttled 250ms heartbeats
+    // on a sole-permit worker (max_per_org = 1), proving the original activity actually
+    // started, held the sole tenant permit, killed & reaped its child before the 5s JS
+    // timeout, and released the sole tenant permit promptly.
+    let sole_limiter = TenantConcurrencyLimiter::new(1, 1);
+    let mut cancel_cfg = base_config.clone();
+    cancel_cfg.task_queue = "flows-cancel-test".into();
+    cancel_cfg.services.tenant_limiter = sole_limiter.clone();
+    cancel_cfg.services.tenant_acquire_timeout = Duration::from_millis(100);
+    let cancel_worker = start_worker_and_bridge(cancel_cfg).await?;
+
+    let cancel_flow = flow(vec![json!({
+        "id": "hang_js",
+        "type": "code",
+        "language": "javascript",
+        "code": "for (;;) { new Promise(() => { for (;;) {} }); }",
+        "limits": {"maxFuel": 5_000_000, "timeoutMs": 5_000}
+    })]);
+    let start_body = serde_json::to_vec(&json!({
+        "workflowId": "code-cancel-js",
+        "orgId": ORG,
+        "flowSlug": cancel_flow["slug"],
+        "flowVersionId": "v1",
+        "runRecordId": "code-cancel-js",
+        "definition": cancel_flow,
+        "event": {}
+    }))?;
+    let sig = sign_internal_request(
+        BRIDGE,
+        "POST",
+        "/workflows/start",
+        &start_body,
+        unix_secs_now(),
+    );
+    s.http
+        .post(format!("http://{}/workflows/start", cancel_worker.addr))
+        .header("x-archway-org-id", ORG)
+        .header("x-archway-internal-signature", sig)
+        .header("content-type", "application/json")
+        .body(start_body)
+        .send()
+        .await?
+        .error_for_status()?;
+
+    // Confirm the original sandbox.run activity has started and holds the sole tenant permit.
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if sole_limiter
+                .try_acquire_or_wait(ORG, Duration::ZERO)
+                .await
+                .is_err()
+            {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+
+    let cancel_started = Instant::now();
+    let handle = cancel_worker
+        .client
+        .get_workflow_handle::<FlowRun>("code-cancel-js");
+    handle.cancel(Default::default()).await?;
+
+    // Wait for the sole tenant permit to be freed AFTER child kill & reap, well before 5s timeout.
+    let reacquired = timeout(Duration::from_millis(2_500), async {
+        loop {
+            if let Ok(permit) = sole_limiter.try_acquire_or_wait(ORG, Duration::ZERO).await {
+                break permit;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        format!(
+            "sole tenant permit was not released within 2.5s after cancel ({:?})",
+            cancel_started.elapsed()
+        )
+    })?;
+    assert!(
+        cancel_started.elapsed() < Duration::from_millis(2_500),
+        "cancellation permit recovery took {:?}",
+        cancel_started.elapsed()
+    );
+    drop(reacquired);
+
+    let cancelled_outcome = timeout(DEADLINE, handle.get_result(Default::default())).await?;
+    assert!(
+        matches!(
+            cancelled_outcome,
+            Err(WorkflowGetResultError::Cancelled { .. })
+        ),
+        "expected Cancelled workflow outcome, got {cancelled_outcome:?}"
+    );
+
+    // Run a follow-up inline JS flow on the same sole-permit worker to confirm clean recovery.
+    let recovery_flow = flow(vec![json!({
+        "id": "after",
+        "type": "code",
+        "language": "javascript",
+        "code": "return { recovered: input.n + 1 };",
+        "input": {"$expr": "trigger"}
+    })]);
+    let rec_body = serde_json::to_vec(&json!({
+        "workflowId": "code-after-cancel",
+        "orgId": ORG,
+        "flowSlug": recovery_flow["slug"],
+        "flowVersionId": "v1",
+        "runRecordId": "code-after-cancel",
+        "definition": recovery_flow,
+        "event": {"n": 41}
+    }))?;
+    let rec_sig = sign_internal_request(
+        BRIDGE,
+        "POST",
+        "/workflows/start",
+        &rec_body,
+        unix_secs_now(),
+    );
+    s.http
+        .post(format!("http://{}/workflows/start", cancel_worker.addr))
+        .header("x-archway-org-id", ORG)
+        .header("x-archway-internal-signature", rec_sig)
+        .header("content-type", "application/json")
+        .body(rec_body)
+        .send()
+        .await?
+        .error_for_status()?;
+    let rec_handle = cancel_worker
+        .client
+        .get_workflow_handle::<FlowRun>("code-after-cancel");
+    let rec_out = timeout(DEADLINE, rec_handle.get_result(Default::default())).await??;
+    assert_eq!(rec_out["status"], "succeeded");
+    assert_eq!(rec_out["output"], json!({"recovered": 42}));
+    cancel_worker.shutdown().await?;
     Ok(())
 }
 
@@ -793,7 +955,7 @@ async fn wave2_4_phase2_e2e() -> Result<()> {
     })
     .await?;
 
-    code(&suite, &*config.services.blob_store).await?;
+    code(&suite, &*config.services.blob_store, &config).await?;
     governed(&suite, &demo, &pins[WRITE]).await?;
     cli(&suite, &journal).await?;
     runner.shutdown().await?;

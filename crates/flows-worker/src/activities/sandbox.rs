@@ -1,7 +1,8 @@
 use super::{FlowActivities, data_error, failure, hydrate};
-use flows_sandbox::{SandboxError, SandboxLimits, TransformSpec};
+use flows_sandbox::{JsSource, SandboxError, SandboxLimits, TransformSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::future::Future;
 use temporalio_sdk::activities::ActivityError;
 
 #[derive(Serialize, Deserialize)]
@@ -9,6 +10,8 @@ pub struct SandboxRunInput {
     pub org_id: String,
     pub wasm_base64: Option<String>,
     pub transform_spec: Option<TransformSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub js_source: Option<JsSource>,
     pub input: Value,
     pub limits: SandboxLimits,
 }
@@ -18,14 +21,25 @@ fn sandbox_error(error: SandboxError) -> ActivityError {
 }
 
 impl FlowActivities {
+    #[cfg(test)]
     pub(super) async fn run_sandbox(
         &self,
         request: SandboxRunInput,
+    ) -> Result<Value, ActivityError> {
+        self.run_sandbox_with_cancel(request, std::future::pending())
+            .await
+    }
+
+    pub(super) async fn run_sandbox_with_cancel(
+        &self,
+        request: SandboxRunInput,
+        cancelled: impl Future<Output = ()>,
     ) -> Result<Value, ActivityError> {
         let SandboxRunInput {
             org_id,
             wasm_base64,
             transform_spec,
+            js_source,
             input,
             limits,
         } = request;
@@ -38,13 +52,34 @@ impl FlowActivities {
             .await
             .map_err(|err| failure(err.code(), false))?;
         let limits = limits.clamped();
-        let result = match (wasm_base64, transform_spec) {
-            (Some(encoded), None) => self.sandbox.execute_base64(&encoded, input, limits).await,
-            (None, Some(spec)) => self.sandbox.execute_transform(&spec, input, limits).await,
-            _ => return Err(failure("INVALID_CONFIG", true)),
-        }
-        .map_err(sandbox_error)?;
-        drop(permit);
+        let exec = async {
+            match (wasm_base64, transform_spec, js_source) {
+                (Some(encoded), None, None) => self
+                    .sandbox
+                    .execute_base64_with_guard(&encoded, input, limits, permit)
+                    .await
+                    .map_err(sandbox_error),
+                (None, Some(spec), None) => self
+                    .sandbox
+                    .execute_transform_with_guard(&spec, input, limits, permit)
+                    .await
+                    .map_err(sandbox_error),
+                (None, None, Some(source)) => self
+                    .sandbox
+                    .execute_js_with_guard(&source, input, limits, permit)
+                    .await
+                    .map_err(sandbox_error),
+                _ => {
+                    drop(permit);
+                    Err(failure("INVALID_CONFIG", true))
+                }
+            }
+        };
+        let result = tokio::select! {
+            biased;
+            _ = cancelled => return Err(ActivityError::cancelled()),
+            res = exec => res?,
+        };
         self.externalize(&org_id, result.output).await
     }
 }

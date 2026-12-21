@@ -43,7 +43,7 @@ COPY --from=api-build /app/packages/db ./packages/db
 COPY --from=api-build /app/packages/extensions ./packages/extensions
 COPY --from=api-build /app/apps/api ./apps/api
 COPY --from=api-build /app/sql ./sql
-COPY LICENSE NOTICE ./
+COPY LICENSE NOTICE THIRD_PARTY_NOTICES.txt ./
 
 USER node
 EXPOSE 3000
@@ -69,7 +69,7 @@ COPY --from=studio-build /app/node_modules ./node_modules
 COPY --from=studio-build /app/packages/config ./packages/config
 COPY --from=studio-build /app/packages/extensions ./packages/extensions
 COPY --from=studio-build /app/apps/studio ./apps/studio
-COPY LICENSE NOTICE ./
+COPY LICENSE NOTICE THIRD_PARTY_NOTICES.txt ./
 RUN install -d -o node -g node -m 0755 /app/apps/studio/.next/cache
 
 USER node
@@ -77,7 +77,7 @@ WORKDIR /app/apps/studio
 EXPOSE 4102
 CMD ["node", "node_modules/next/dist/bin/next", "start", "-H", "0.0.0.0", "-p", "4102"]
 
-FROM rust:1-bookworm AS worker-builder
+FROM rust:1.95-bookworm AS worker-builder
 
 WORKDIR /src
 RUN apt-get update \
@@ -87,7 +87,8 @@ RUN apt-get update \
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
 
-RUN cargo build --release --locked -p flows-worker --bin flows-worker
+RUN cargo build --release --locked -p flows-worker --bin flows-worker \
+  && cargo build --release --locked -p flows-js-runner --bin flows-js-runner
 
 FROM debian:bookworm-slim AS worker
 
@@ -100,7 +101,8 @@ RUN apt-get update \
   && install -d -m 0755 /usr/share/doc/archway-flows
 
 COPY --from=worker-builder /src/target/release/flows-worker /usr/local/bin/flows-worker
-COPY LICENSE NOTICE /usr/share/doc/archway-flows/
+COPY --from=worker-builder /src/target/release/flows-js-runner /usr/local/bin/flows-js-runner
+COPY LICENSE NOTICE THIRD_PARTY_NOTICES.txt /usr/share/doc/archway-flows/
 
 USER flows
 WORKDIR /var/lib/archway-flows
