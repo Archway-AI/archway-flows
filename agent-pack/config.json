@@ -1,0 +1,222 @@
+{
+  "schema": "archway.flows.config.v1",
+  "schema_version": "1",
+  "content_sha256": "d6e576e42d9ebf78d4bd042e108a40f5327c830eca461b34d1da943a360fa451",
+  "resources": {
+    "flows": [
+      {
+        "schema": "archway.flows.definition.v1",
+        "slug": "commerce-high-value-order-hold",
+        "title": "Review high-value orders before fulfillment",
+        "description": "Ask for approval to hold orders worth at least 50,000 cents. Notify fulfillment when a hold succeeds and tag orders that did not receive approval.",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "on_event",
+          "type": "connections_event",
+          "eventName": "order_created",
+          "idempotencyKey": {
+            "$expr": "trigger.event_id"
+          },
+          "filter": {
+            "op": "gte",
+            "path": "properties.total_cents",
+            "value": 50000
+          }
+        },
+        "nodes": [
+          {
+            "id": "get_order",
+            "type": "query",
+            "tool": "commerce_get_order",
+            "schemaHash": "sha256:976328e0a37258ca90ed1f211a5b0a6378e97c06c97f9fd80e30c38df53f8e7d",
+            "sideEffects": "none",
+            "args": {
+              "order_id": {
+                "$expr": "trigger.properties.order_id"
+              }
+            }
+          },
+          {
+            "id": "approve_hold",
+            "type": "approval",
+            "ledgerAction": "commerce.hold.fulfillment",
+            "governedTool": "commerce_hold_fulfillment",
+            "governedSchemaHash": "sha256:496e4f3502609ca50729dd4604a758495f13f7b4c3cb356fc513cae13adf7e37",
+            "governedArgs": {
+              "order_id": {
+                "$expr": "steps.get_order.output.order_id"
+              },
+              "reason": "high_value_review"
+            },
+            "risk": "high",
+            "target": {
+              "$expr": "steps.get_order.output.order_id"
+            },
+            "amountCents": {
+              "$expr": "steps.get_order.output.total_cents"
+            },
+            "currency": {
+              "$expr": "steps.get_order.output.currency"
+            },
+            "expiresInSec": 3600,
+            "input": {
+              "order_id": {
+                "$expr": "steps.get_order.output.order_id"
+              },
+              "reason": "high_value_review",
+              "total_cents": {
+                "$expr": "steps.get_order.output.total_cents"
+              },
+              "currency": {
+                "$expr": "steps.get_order.output.currency"
+              },
+              "fulfillment_status": {
+                "$expr": "steps.get_order.output.fulfillment_status"
+              }
+            }
+          },
+          {
+            "id": "hold_fulfillment",
+            "type": "connect_tool",
+            "tool": "commerce_hold_fulfillment",
+            "schemaHash": "sha256:496e4f3502609ca50729dd4604a758495f13f7b4c3cb356fc513cae13adf7e37",
+            "sideEffects": "non_idempotent",
+            "args": {
+              "order_id": {
+                "$expr": "steps.get_order.output.order_id"
+              },
+              "reason": "high_value_review"
+            },
+            "idempotencyKey": {
+              "$expr": "steps.approve_hold.output.warrant.actionId"
+            },
+            "warrantRef": {
+              "$expr": "steps.approve_hold.output.warrant"
+            }
+          },
+          {
+            "id": "notify_hold",
+            "type": "connect_tool",
+            "tool": "slack_postMessage",
+            "schemaHash": "sha256:ee623f4098f7c59f50bd8b3a6d2a790606016d99b2b676cc76df62fd2acb9fbb",
+            "sideEffects": "idempotent",
+            "args": {
+              "channel": "#ops-orders",
+              "text": {
+                "$expr": "concat('Fulfillment is on hold for order ', steps.get_order.output.order_number, '. Review the order before release.')"
+              }
+            },
+            "idempotencyKey": {
+              "$expr": "concat('notify_hold:', trigger.event_id)"
+            }
+          },
+          {
+            "id": "tag_declined",
+            "type": "connect_tool",
+            "tool": "commerce_add_order_tag",
+            "schemaHash": "sha256:39927eb135b3733d58e54648792f72c52ad988bf824277a27576d38d8ea8f574",
+            "sideEffects": "idempotent",
+            "args": {
+              "order_id": {
+                "$expr": "steps.get_order.output.order_id"
+              },
+              "tag": "hold-not-approved"
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "on_event",
+            "port": "out",
+            "to": "get_order"
+          },
+          {
+            "from": "get_order",
+            "port": "out",
+            "to": "approve_hold"
+          },
+          {
+            "from": "approve_hold",
+            "port": "approved",
+            "to": "hold_fulfillment"
+          },
+          {
+            "from": "approve_hold",
+            "port": "rejected",
+            "to": "tag_declined"
+          },
+          {
+            "from": "approve_hold",
+            "port": "expired",
+            "to": "tag_declined"
+          },
+          {
+            "from": "hold_fulfillment",
+            "port": "out",
+            "to": "notify_hold"
+          }
+        ],
+        "pinData": {
+          "on_event": {
+            "event_id": "evt_order_created_4821",
+            "properties": {
+              "order_id": "ord_4821",
+              "order_number": "4821",
+              "total_cents": 78500,
+              "currency": "USD",
+              "financial_status": "authorized",
+              "fulfillment_status": "unfulfilled",
+              "risk_level": "low",
+              "tags": [],
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z"
+            }
+          },
+          "get_order": {
+            "order_id": "ord_4821",
+            "order_number": "4821",
+            "total_cents": 78500,
+            "currency": "USD",
+            "financial_status": "authorized",
+            "fulfillment_status": "unfulfilled",
+            "risk_level": "low",
+            "tags": [],
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+          }
+        },
+        "ui": {
+          "positions": {
+            "on_event": {
+              "x": 0,
+              "y": 200
+            },
+            "get_order": {
+              "x": 320,
+              "y": 200
+            },
+            "approve_hold": {
+              "x": 640,
+              "y": 200
+            },
+            "hold_fulfillment": {
+              "x": 960,
+              "y": 200
+            },
+            "notify_hold": {
+              "x": 1280,
+              "y": 200
+            },
+            "tag_declined": {
+              "x": 960,
+              "y": 400
+            }
+          }
+        }
+      }
+    ],
+    "schedules": []
+  }
+}

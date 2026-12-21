@@ -1,0 +1,28 @@
+[Unit]
+Description=Archway Flows Rust Temporal Worker %i
+After=network-online.target flows-api.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=flows
+Group=flows
+WorkingDirectory=/opt/archway-flows
+EnvironmentFile=/etc/archway-flows/flows.env
+# Instance 1 binds 127.0.0.1:7234, instance 2 binds 127.0.0.1:7235, etc.
+# Enable N workers: systemctl enable --now flows-worker@{1..N}
+ExecStart=/bin/sh -c 'ARCHWAY_FLOWS_BRIDGE_BIND="127.0.0.1:$((7233 + %i))" exec /usr/local/bin/flows-worker'
+Restart=always
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=60
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/archway-flows/blobs
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

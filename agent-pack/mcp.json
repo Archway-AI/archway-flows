@@ -1,0 +1,12 @@
+{
+  "schema": "archway.mcp_client.v1",
+  "mcpServers": {
+    "archway-flows": {
+      "transport": "http",
+      "url": "https://api.flows.example.com/v1/mcp",
+      "headers": {
+        "Authorization": "Bearer ${ARCHWAY_FLOWS_TOKEN}"
+      }
+    }
+  }
+}

@@ -1,0 +1,17 @@
+[Unit]
+Description=Archway Flows Nightly Backup (Postgres dump and payload blobs)
+
+[Service]
+Type=oneshot
+User=flows-backup
+Group=flows
+# Keep BACKUP_DATABASE_URL isolated in backup.env (0600 flows-backup:flows-backup)
+# so flows-api, flows-worker, and flows-studio never receive backup credentials.
+EnvironmentFile=/etc/archway-flows/backup.env
+ExecStart=/opt/archway-flows/deploy/single-host/backup.sh
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/backups/archway-flows
+ReadOnlyPaths=/var/lib/archway-flows/blobs

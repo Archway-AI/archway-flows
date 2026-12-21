@@ -2,18 +2,19 @@
 
 Archway Flows is an Apache-2.0 durable automation engine for commerce, operations, and AI agents. It runs on Temporal (MIT), Rust (`temporalio-sdk`, `wasmi`, and `rmcp`), Postgres 18 (`FORCE ROW LEVEL SECURITY`), Archway Connections, Archway Connect, and Archway Action Ledger.
 
-## Architecture and verification evidence
+## Architecture, Operations, and Migration Docs
 
 - [docs/RFC-PHASE-0.md](docs/RFC-PHASE-0.md) documents the architecture RFC, security invariants, schemas, and phased roadmap.
-- [docs/PHASE-0-EVIDENCE.md](docs/PHASE-0-EVIDENCE.md) records the Phase 0 verification log for `scripts/verify-phase0.sh`.
-- [docs/PHASE-1-EVIDENCE.md](docs/PHASE-1-EVIDENCE.md) records the Phase 1 verification log for durable control flow, data shaping, HTTP, replay, and estate extensions in `scripts/verify-phase1.sh`.
-- [docs/PHASE-2-EVIDENCE.md](docs/PHASE-2-EVIDENCE.md) records the Phase 2 verification log for the `wasmi` code sandbox, bounded agent worker, isolated CLI runner, and rate limiting in `scripts/verify-phase2.sh`.
-- [docs/PHASE-3-EVIDENCE.md](docs/PHASE-3-EVIDENCE.md) records the Phase 3 verification log for Flows Studio, expression autocomplete, inline `pinData`, live `dry_run`, GitOps diffs, and the 6-app, 12-template catalog in `scripts/verify-phase3.sh`.
+- [docs/OPERATIONS-AUTOSCALING.md](docs/OPERATIONS-AUTOSCALING.md) covers production scaling for Temporal worker fleets, shared blob storage, Postgres 18 and PgBouncer sizing, tenant quotas, and disaster recovery.
+- [docs/MIGRATING-FROM-SHOPIFY-FLOW.md](docs/MIGRATING-FROM-SHOPIFY-FLOW.md) maps Shopify Flow triggers, waits, loops, and actions to `archway.flows.definition.v1`.
+- [docs/MIGRATING-FROM-N8N.md](docs/MIGRATING-FROM-N8N.md) maps n8n triggers, data nodes, WASM code execution, and Action Ledger approvals.
 - [docs/RUNTIME-PERFORMANCE.md](docs/RUNTIME-PERFORMANCE.md) documents the runtime performance architecture, paired `--release` benchmarks showing a 9.6x to 135x end-to-end speedup and a reduction from 89 to 10 history events, and reproduction steps.
+- [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [CHANGELOG.md](CHANGELOG.md) document vulnerability reporting, security invariants, contributor guidelines, and release history.
+- Phase verification logs: [Phase 0](docs/PHASE-0-EVIDENCE.md), [Phase 1](docs/PHASE-1-EVIDENCE.md), [Phase 2](docs/PHASE-2-EVIDENCE.md), and [Phase 3](docs/PHASE-3-EVIDENCE.md).
 
-## Workspace layout
+## Workspace Layout
 
-### Rust crates (`crates/`)
+### Rust Crates (`crates/`)
 
 - `crates/flows-kernel` is the zero-I/O deterministic Rust core compiled as an `rlib` and a `wasm32` `cdylib`. It parses Flow IR, checks 11 publish-time static rules, evaluates Connections-compatible Filter ASTs with `any`, `all`, and `none` list quantifiers, evaluates `$expr` expressions, and matches RFC 8785 canonical JSON and `connect-tool-digest/v1`.
 - `crates/flows-data` runs deterministic data shaping (`transform`, `split_out`, `aggregate`, `sort`, `limit`, `dedupe`, and `compare_datasets`), externalizes payloads larger than 64 KiB off Temporal history as `$blobRef` references, and manages tenant-scoped `FlowStateKv`.
@@ -22,26 +23,42 @@ Archway Flows is an Apache-2.0 durable automation engine for commerce, operation
 - `crates/flows-runner-archd` runs opt-in isolated CLI commands on per-organization `flows-runner-<org>` task queues. It requires an Action Ledger high-risk warrant, checks a SHA-256 binary allowlist, clears the environment with `env_clear()`, scrubs encoded credentials, writes a crash-safe `Sealed` journal, and fails closed when Linux namespaces, Landlock, or seccomp are unavailable.
 - `crates/flows-worker` runs the Tokio and `temporalio-sdk` worker. It executes pinned-version `FlowRun` graphs, calls Archway Connect through `rmcp`, verifies Action Ledger warrants and receipts, syncs Temporal Schedules, cancels runs on consent withdrawal, enforces per-tenant concurrency and connector rate limits, and hosts a signed internal HTTP bridge.
 
-### TypeScript and WebAssembly packages (`packages/` and `apps/`)
+### TypeScript and WebAssembly Packages (`packages/` and `apps/`)
 
 - `packages/kernel-wasm` bridges `flows-kernel` into Node and browsers over raw linear WebAssembly memory.
-- `packages/db` provides the Postgres 18 `FORCE ROW LEVEL SECURITY` schema (`sql/0001_init.sql` and `sql/0002_phase1_runtime.sql`), bootstrap helpers, and typed repositories.
+- `packages/db` provides the Postgres 18 `FORCE ROW LEVEL SECURITY` schema (`sql/0001_init.sql`, `sql/0002_phase1_runtime.sql`, `sql/0003_phase4_quotas_audit.sql`, and `sql/setup-app-role.sql`), bootstrap helpers, and typed repositories across all 12 `fl_*` tables.
 - `packages/config` implements the `archway.flows.config.v1` config-as-code engine with `diff`, `plan`, `apply`, `$secretRef` handling, a raw-secret scanner, and `simulateFlowDryRun`.
 - `packages/extensions` provides the `archway.flow-extension.v1` registry, all 6 estate manifests (`commerce`, `subscriptions`, `reviews`, `campaigns`, `convert`, and `helpdesk`), 12 validated starter templates in `examples/templates/`, the `mcp_tool` JSON-RPC 2.0 bridge, and the Archway Console OAuth 2.1 JWKS verifier.
 - `packages/agent-worker` runs bounded TypeScript agent tasks on the `flows-agent` queue or over a signed HTTP activity endpoint. It enforces `allowedTools`, defaults to read-only Connect tools, blocks self-approval, validates `outputSchema`, and emits Langfuse-compatible OpenTelemetry GenAI traces.
 - `packages/cli` ships the `archway-flows` CLI with `init`, `validate`, `plan`, `apply`, `export`, `runs`, `test --dry-run`, and `replay --from`.
-- `apps/api` is the Hono HTTP control plane for flow versions, Connections and Action Ledger `v0.2` HMAC ingress, signed webhooks, `POST /v1/mcp`, `GET /v1/extensions`, route-class tenant rate limiting, safe step replay, and run projections.
-- `apps/studio` is the Flows Studio visual editor built with Next.js 16, React 19, `@archwayai/ui`, and `@xyflow/react` (MIT). It runs standalone or mounts inside Archway Console through `FlowsStudioWorkspace`. It supports round-trip React Flow editing, typed `$expr` autocomplete and a JSON tree picker, an inline `pinData` editor, a live `dry_run` trace drawer, GitOps `archway.flows.config.v1` diff and export, version rollback, and a 12-template gallery.
-- `schemas/` and `examples/` contain the JSON Schema 2020-12 contracts, reference flows, and 12 validated starter templates in `examples/templates/`.
+- `apps/api` is the Hono HTTP control plane for flow versions, three-tier Console RBAC (`owner`/`admin`, `editor`, `viewer`), per-org run and step quotas (`GET/PUT /v1/quotas`, `GET /v1/usage`), immutable audit export (`GET /v1/audit/export`), Connections and Action Ledger `v0.2` HMAC ingress, signed webhooks, `POST /v1/mcp`, `GET /v1/extensions`, route-class tenant rate limiting, safe step replay, and run projections.
+- `apps/studio` is the Flows Studio visual editor built with Next.js 16, React 19, `@archwayai/ui`, and `@xyflow/react` (MIT). It runs standalone or mounts inside Archway Console through `FlowsStudioWorkspace`.
+- `schemas/`, `examples/`, `console-app.manifest.json`, `agent-pack/`, and `deploy/single-host/` contain the JSON Schema 2020-12 contracts, 12 validated starter templates, Console manifest, verifiable GitOps agent pack, and Linux systemd deployment kit.
 
-## Quickstart and verification
+## Turnkey Self-Host Quickstart
+
+1. Copy `.env.example` to `.env` and fill the required secrets (`openssl rand -hex 24`):
+
+```sh
+cp .env.example .env
+```
+
+2. Launch Postgres 18, schema bootstrap (`db-init`), Temporal, `flows-api` (`127.0.0.1:4101`), `flows-worker`, and `flows-studio` (`127.0.0.1:4102`):
+
+```sh
+docker compose -f compose.quickstart.yml up --build
+```
+
+For single-host Linux systemd production deployments with nightly encrypted-ready Postgres and blob backups, see [deploy/single-host/README.md](deploy/single-host/README.md).
+
+## Local Development and Verification
 
 ```sh
 # Start local Postgres 18 (127.0.0.1:5439) and Temporal development server (127.0.0.1:7233, UI :8233)
 docker compose up -d
 
-# Run full Phase 0 through Phase 3 verification (546 tests, Rust and npm license audit, 15 CLI dry-runs, live Studio SSR, and Temporal end-to-end suites)
-bash scripts/verify-phase3.sh
+# Run full Phase 0 through Phase 4 verification
+bash scripts/verify-phase4.sh
 
 # Launch Flows Studio locally at http://127.0.0.1:4102
 pnpm --filter @archwayai/flows-studio dev

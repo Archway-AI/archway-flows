@@ -1,0 +1,24 @@
+{
+  "schema": "archway.agent_pack.v1",
+  "package": "@archwayai/flows-cli",
+  "package_version": "0.1.0",
+  "config_schema": "archway.flows.config.v1",
+  "files": {
+    "AGENTS.md": {
+      "sha256": "sha256:d13bf5c8171d6e1f38c8ef09d07578c9994d4872486d0f894d8681547867543b",
+      "bytes": 995
+    },
+    "config.json": {
+      "sha256": "sha256:aa18b789c023ba8a9f9f671e783c99fd7bf093445349a05eb04a96580d7b5c39",
+      "bytes": 7001
+    },
+    "mcp.json": {
+      "sha256": "sha256:f1a8137e6adf5703b7f983aec0547ae9de6c8fd43cb7d2ff86657c04a8f3de6f",
+      "bytes": 256
+    },
+    "permissions.json": {
+      "sha256": "sha256:d4ff3c57f2a4b6c18a5fba776c8dacc1e42728b7d4b8bd379207ac8076c155fc",
+      "bytes": 703
+    }
+  }
+}
