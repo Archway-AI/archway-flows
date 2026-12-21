@@ -216,6 +216,16 @@ async fn hold_until(h: &Harness) -> TestResult<()> {
     h.start("matched", hold(30), trigger.clone(), json!({}))
         .await?;
     wait_for_timer(h, "matched").await?;
+    assert!(
+        h.records
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r["run_id"] == "matched"
+                && r["node_id"] == "hold"
+                && r["status"] == "waiting"
+                && r["run_status"] == "waiting")
+    );
     let path = "/workflows/matched/signal/event";
     let mut other = signal.clone();
     other["orgId"] = json!("other-org");

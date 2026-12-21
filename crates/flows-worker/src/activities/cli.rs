@@ -315,7 +315,16 @@ impl CliRunnerActivities {
     }
 
     async fn execute(&self, input: CliRunInput) -> Result<CliRunOutput, ActivityError> {
-        let warrant = input.warrant;
+        let mut warrant = input.warrant;
+        if warrant.org_id != input.org_id {
+            return Err(failure("CLI_TENANT_MISMATCH", true));
+        }
+        warrant.warrant_token = self
+            .verifier
+            .ledger
+            .resolve_warrant(&input.org_id, &warrant.action_id, &warrant.warrant_token)
+            .await
+            .map_err(|_| failure("CLI_WARRANT_REJECTED", true))?;
         self.verifier
             .register(&warrant)
             .map_err(|err| failure(err.code(), true))?;

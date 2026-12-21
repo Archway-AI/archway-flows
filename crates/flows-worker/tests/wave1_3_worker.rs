@@ -91,6 +91,60 @@ fn assert_no_retry(run: &Run, name: &str) {
     assert_eq!(attempts, [1], "{name}");
 }
 
+async fn batched_inline_data(h: &Harness, store: &dyn flows_data::BlobStore) -> TestResult<()> {
+    // The harness supports the legacy endpoint only. A 404 must deliver every
+    // record in order without adding a remote activity to the history.
+    let mut nodes: Vec<_> = (0..16)
+        .map(|i| json!({"id":format!("pass{i}"),"type":"noop"}))
+        .collect();
+    nodes.push(
+        json!({"id":"expand","type":"split_out","input":{"$expr":"trigger"},
+        "path":"items","includeParentFields":["text"]}),
+    );
+    nodes.push(json!({"id":"done","type":"noop"}));
+    let run = h
+        .run(
+            "inline-batches",
+            flow(Value::Array(nodes)),
+            json!({"items":[1,2,3,4], "text":"x".repeat(17_000)}),
+        )
+        .await?;
+    assert_eq!(run.records.len(), 18);
+    for (i, record) in run.records.iter().take(16).enumerate() {
+        assert_eq!(record["node_id"], format!("pass{i}"));
+    }
+    let blob = &run.step("expand")["output_json"];
+    assert!(blob.get("$blobRef").is_some());
+    let rows = flows_data::hydrate_if_ref(store, ORG, blob.clone()).await?;
+    assert_eq!(rows[3]["item"], 4);
+    assert_eq!(rows[3]["text"], "x".repeat(17_000));
+    let mut local = Vec::new();
+    for event in run.history.events() {
+        match &event.attributes {
+            Some(Attributes::ActivityTaskScheduledEventAttributes(_)) => {
+                panic!("unexpected remote activity")
+            }
+            Some(Attributes::MarkerRecordedEventAttributes(marker))
+                if marker.marker_name == "core_local_activity" =>
+            {
+                assert!(!marker.details.contains_key("input"));
+                let data = &marker.details["data"].payloads[0].data;
+                local.push(serde_json::from_slice::<Value>(data)?["activity_type"].clone());
+            }
+            _ => (),
+        }
+    }
+    assert_eq!(
+        local,
+        [
+            "control_plane.record_steps_batch",
+            "blob.externalize",
+            "control_plane.record_steps_batch"
+        ]
+    );
+    Ok(())
+}
+
 async fn consent(h: &Harness) -> TestResult<()> {
     for strategy in ["continue", "route"] {
         let id = format!("withdraw-{strategy}");
@@ -251,7 +305,7 @@ async fn webhooks(h: &Harness) -> TestResult<()> {
         .await?;
     assert_eq!(json!(first), expected);
 
-    let bad = "blocked-response";
+    let bad = "blocked-trigger";
     let definition = flow(json!([
         {"id":"respond","type":"respond_to_webhook","body":{"$expr":"trigger.payload"}}
     ]));
@@ -259,6 +313,25 @@ async fn webhooks(h: &Harness) -> TestResult<()> {
         bad,
         definition,
         json!({"payload":{"Authorization":"synthetic"}}),
+    );
+    assert_eq!(
+        h.signed(path, request).send().await?.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert!(matches!(
+        h.handle(bad).get_result(Default::default()).await,
+        Err(WorkflowGetResultError::NotFound(_))
+    ));
+
+    // Also exercise the workflow guard when only the evaluated output is sensitive.
+    let bad = "blocked-response";
+    let definition = flow(json!([
+        {"id":"respond","type":"respond_to_webhook","body":{"$expr":"concat(trigger.prefix, trigger.suffix)"}}
+    ]));
+    let request = start_request(
+        bad,
+        definition,
+        json!({"prefix":"Bea","suffix":"rer abcdefghijklmnop12345678"}),
     );
     assert_eq!(
         h.signed(path, request).send().await?.status(),
@@ -388,6 +461,7 @@ async fn wave1_3_worker() -> TestResult<()> {
         ..WorkerServices::default()
     };
     let h = Harness::with_services(services.clone()).await?;
+    batched_inline_data(&h, &*services.blob_store).await?;
     http_data::pipeline(&h, &mock, &*services.blob_store, dir.path()).await?;
     http_data::http(&h, &mock, &*services.blob_store).await?;
     consent(&h).await?;

@@ -22,6 +22,7 @@ temporalio-workflow = "=1.4.0"
 temporalio-macros = "=1.4.0"
 futures = "0.3"
 rmcp = { version = "=3.13.0", default-features = false, features = ["client", "transport-streamable-http-client-reqwest", "reqwest"] }
+sse-stream = "0.2.6"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 axum = "0.8"

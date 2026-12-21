@@ -21,7 +21,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use super::{FlowRun, FlowRunInput, Output, State, Step, StepResult, template};
 use crate::{
     activities::{ActionState, FlowActivities, Proposal, ToolCall, Warrant},
-    ledger::{WarrantClaims, decode_unverified_claims},
+    ledger::{WarrantClaims, WarrantReference, warrant_reference},
 };
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -136,7 +136,7 @@ fn from_state(state: ActionState) -> StepResult<LedgerDecisionSignal> {
         org_id: None,
         action_id: state.action_id,
         decision,
-        warrant: state.warrant.map(Value::String),
+        warrant: state.warrant,
         approver: None,
         receipt_id: state.receipt_id,
         reason: None,
@@ -268,29 +268,28 @@ fn normalize(
     binding: Binding,
     risk: &str,
 ) -> StepResult<ApprovedWarrant> {
-    let token = raw
-        .as_str()
-        .or_else(|| raw.get("token").and_then(Value::as_str))
-        .ok_or("WARRANT_INVALID")?;
-    let claims = decode_unverified_claims(token).map_err(|_| "WARRANT_INVALID")?;
-    if claims.org_id != org || raw.get("orgId").is_some_and(|id| id != org) {
+    // Upgrade legacy activity results and signals before issuing any new commands.
+    let reference = if raw.is_string() || raw.get("token").is_some() {
+        warrant_reference(raw)
+    } else {
+        raw
+    };
+    let WarrantReference {
+        claims,
+        sha256: token,
+    } = serde_json::from_value(reference).map_err(|_| "WARRANT_INVALID")?;
+    if claims.org_id != org {
         return Err("WARRANT_ORG_MISMATCH");
     }
-    if claims.action_id != action_id || claims.payload_sha256 != digest {
+    if claims.action_id != action_id
+        || claims.payload_sha256 != digest
+        || !token.starts_with("sha256:")
+    {
         return Err("WARRANT_INVALID");
-    }
-    for (key, expected) in [
-        ("actionId", action_id),
-        ("warrantId", &claims.warrant_id),
-        ("payloadSha256", digest),
-    ] {
-        if raw.get(key).is_some_and(|s| s != expected) {
-            return Err("WARRANT_INVALID");
-        }
     }
     Ok(ApprovedWarrant {
         risk: risk.to_owned(),
-        token: token.to_owned(),
+        token,
         claims,
         binding,
     })

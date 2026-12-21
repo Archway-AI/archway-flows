@@ -92,7 +92,16 @@ async fn main() -> Result<(), Error> {
         env::var("ARCHWAY_FLOWS_SINGLE_TENANT_DEV").as_deref() == Ok("1"),
         required,
     )?;
-    let mut services = WorkerServices::default();
+    let mut services = WorkerServices {
+        worker_threads: env::var("ARCHWAY_FLOWS_WORKER_THREADS")
+            .ok()
+            .map(|s| s.parse())
+            .transpose()?,
+        connect_schema_cache_ttl: Some(std::time::Duration::from_secs(
+            optional_seconds("ARCHWAY_FLOWS_CONNECT_SCHEMA_CACHE_TTL_SEC")?.unwrap_or(30),
+        )),
+        ..WorkerServices::default()
+    };
     if env::var_os("ARCHWAY_FLOWS_AGENT_WORKER_URL").is_some() {
         let url = required("ARCHWAY_FLOWS_AGENT_WORKER_URL")?;
         services.agent_executor = Some(std::sync::Arc::new(HttpAgentExecutor::new(

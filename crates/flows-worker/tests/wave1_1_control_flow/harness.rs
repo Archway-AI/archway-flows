@@ -109,6 +109,7 @@ async fn record_step(
                 Some(
                     "pending"
                         | "running"
+                        | "waiting"
                         | "waiting_approval"
                         | "succeeded"
                         | "failed"
@@ -118,7 +119,14 @@ async fn record_step(
             "{record}"
         );
     }
-    records.lock().unwrap().push(record);
+    // Match fl_run_steps: a completed wait replaces its pending projection.
+    let mut rows = records.lock().unwrap();
+    rows.retain(|r| {
+        !(r["run_id"] == record["run_id"]
+            && r["node_id"] == record["node_id"]
+            && r["status"] == "waiting")
+    });
+    rows.push(record);
     StatusCode::OK
 }
 

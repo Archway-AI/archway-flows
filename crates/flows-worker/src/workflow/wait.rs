@@ -132,6 +132,10 @@ pub(super) async fn delay(
     let delay = duration(config, data, ctx.workflow_time().map(OffsetDateTime::from))?;
     step.input = json!(config);
     if !delay.is_zero() {
+        if ctx.patched(super::step::RUNTIME_PATCH) {
+            step.record(ctx, "waiting", "waiting", &Value::Null, None)
+                .await?;
+        }
         let timer = TimerOptions::builder(delay)
             .cancellation_token(step.cancel.clone())
             .build();
@@ -239,6 +243,10 @@ pub(super) async fn hold(
         "timeoutSec": timeout,
         "filter": filter,
     });
+    if ctx.patched(super::step::RUNTIME_PATCH) {
+        step.record(ctx, "waiting", "waiting", &Value::Null, None)
+            .await?;
+    }
     let expiry = ctx.timer(
         TimerOptions::builder(Duration::from_secs(timeout))
             .cancellation_token(step.cancel.clone())

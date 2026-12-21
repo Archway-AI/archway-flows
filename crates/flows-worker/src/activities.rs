@@ -17,7 +17,8 @@ use crate::{
     connect::{ConnectClient, ConnectError},
     control_plane::ControlPlaneClient,
     ledger::{
-        ActionLedgerClient, ActionSnapshot, LedgerError, ReceiptRecord, decode_unverified_claims,
+        ActionDetailResponse, ActionLedgerClient, ActionSnapshot, LedgerError, ReceiptRecord,
+        decode_unverified_claims,
     },
     limits::{
         ConnectorRateLimiter, DEFAULT_ACQUIRE_TIMEOUT, TenantConcurrencyLimiter,
@@ -41,14 +42,16 @@ pub use cli::{
     CliRunInput, CliRunLimits, CliRunOutput, CliRunWarrant, CliRunnerActivities,
     LedgerCliWarrantVerifier,
 };
-pub(crate) use data::combine_batches;
 pub use data::{ExternalizeInput, ExternalizeRequest, HydrateInput, ShapeInput, ShapeOperation};
+pub(crate) use data::{combine_batches, data_code};
 use data::{data_error, hydrate};
 pub use request::HttpInput;
 pub use sandbox::SandboxRunInput;
 
 #[derive(Clone)]
 pub struct WorkerServices {
+    pub worker_threads: Option<usize>,
+    pub connect_schema_cache_ttl: Option<Duration>,
     pub agent_task_queue: Option<String>,
     pub org_runner_queues: std::collections::BTreeMap<String, String>,
     pub blob_store: Arc<dyn BlobStore>,
@@ -65,6 +68,8 @@ pub struct WorkerServices {
 impl Default for WorkerServices {
     fn default() -> Self {
         Self {
+            worker_threads: None,
+            connect_schema_cache_ttl: None,
             agent_task_queue: None,
             org_runner_queues: Default::default(),
             sandbox: flows_sandbox::WasmSandbox::new(),
@@ -168,7 +173,7 @@ pub struct ActionState {
     pub status: String,
     pub action_id: String,
     pub payload_sha256: String,
-    pub warrant: Option<String>,
+    pub warrant: Option<Value>,
     pub approval_url: String,
     pub receipt_id: Option<String>,
 }
@@ -178,15 +183,18 @@ impl ActionState {
         action: ActionSnapshot,
         warrant: Option<String>,
         receipt_id: Option<String>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, ActivityError> {
+        let state = Self {
             status: action.status,
             action_id: action.id,
             payload_sha256: action.payload_sha256,
-            warrant,
+            warrant: warrant.map(|token| crate::ledger::warrant_reference(Value::String(token))),
             approval_url: action.approval_url,
             receipt_id,
-        }
+        };
+        flows_kernel::validate::secrets::inspect(&json!(state))
+            .map_err(|_| failure("RAW_SECRET_IN_RESPONSE", true))?;
+        Ok(state)
     }
 }
 
@@ -195,6 +203,13 @@ pub struct StepRecord {
     pub org_id: String,
     pub run_id: String,
     pub body: Value,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct StepBatch {
+    pub org_id: String,
+    pub run_id: String,
+    pub steps: Vec<Value>,
 }
 
 fn failure(code: &'static str, permanent: bool) -> ActivityError {
@@ -287,38 +302,65 @@ impl CompleteAction {
             status @ ("succeeded" | "failed") => status,
             _ => return Err(LedgerError::Response),
         };
-        let mut body = json!({"warrant": self.warrant_token, "outcome": self.outcome});
+        let token = if self.warrant_token.starts_with("sha256:") {
+            let detail = ledger.get_action(&self.action_id).await?;
+            // Completed actions no longer expose a warrant. A compensation
+            // may race with the original activity sealing the same action.
+            if matches!(attempt, CompletionAttempt::Compensation) && detail.warrant.is_none() {
+                return self.reconcile(detail, None);
+            }
+            detail.resolve_warrant(&self.org_id, &self.action_id, &self.warrant_token)?
+        } else {
+            self.warrant_token.clone()
+        };
+        let mut body = json!({"warrant": token, "outcome": self.outcome});
         if let Some(code) = &self.error_code {
             body["errorCode"] = json!(code);
         }
-        let (action, receipt) = match ledger.complete(&self.action_id, &body).await {
-            Ok(response) => {
-                if response.action.status != expected {
-                    return Err(LedgerError::Response);
-                }
-                (response.action, response.receipt)
+        match ledger.complete(&self.action_id, &body).await {
+            Ok(response) if response.action.status == expected => {
+                self.confirm(response.action, response.receipt)
             }
+            Ok(_) => Err(LedgerError::Response),
             Err(LedgerError::Refused(StatusCode::CONFLICT))
                 if !matches!(attempt, CompletionAttempt::First) =>
             {
                 let detail = ledger.get_action(&self.action_id).await?;
-                let status = detail.action.status.as_str();
-                if !matches!(status, "succeeded" | "failed" | "outcome_unknown")
-                    || (matches!(attempt, CompletionAttempt::Retry) && status != expected)
-                {
-                    return Err(LedgerError::Response);
-                }
-                let verb = format!("action.{status}");
-                let receipt = detail
-                    .receipts
-                    .into_iter()
-                    .rev()
-                    .find(|r| r.verb == verb)
-                    .ok_or(LedgerError::Response)?;
-                (detail.action, receipt)
+                self.reconcile(
+                    detail,
+                    matches!(attempt, CompletionAttempt::Retry).then_some(expected),
+                )
             }
-            Err(error) => return Err(error),
-        };
+            Err(error) => Err(error),
+        }
+    }
+
+    fn reconcile(
+        &self,
+        detail: ActionDetailResponse,
+        expected: Option<&str>,
+    ) -> Result<CompleteActionResult, LedgerError> {
+        let status = detail.action.status.as_str();
+        if !matches!(status, "succeeded" | "failed" | "outcome_unknown")
+            || expected.is_some_and(|s| s != status)
+        {
+            return Err(LedgerError::Response);
+        }
+        let verb = format!("action.{status}");
+        let receipt = detail
+            .receipts
+            .into_iter()
+            .rev()
+            .find(|r| r.verb == verb)
+            .ok_or(LedgerError::Response)?;
+        self.confirm(detail.action, receipt)
+    }
+
+    fn confirm(
+        &self,
+        action: ActionSnapshot,
+        receipt: ReceiptRecord,
+    ) -> Result<CompleteActionResult, LedgerError> {
         if action.id != self.action_id
             || action.org_id != self.org_id
             || action.payload_sha256 != self.payload_sha256
@@ -355,10 +397,14 @@ async fn execute_governed_tool(
     connect: &ConnectClient,
     input: GovernedCall,
 ) -> Result<GovernedResult, ActivityError> {
-    let GovernedCall { call, warrant } = input;
+    let GovernedCall { call, mut warrant } = input;
     if warrant.org_id != call.org_id {
         return Err(failure("WARRANT_ORG_MISMATCH", true));
     }
+    warrant.token = ledger
+        .resolve_warrant(&warrant.org_id, &warrant.action_id, &warrant.token)
+        .await
+        .map_err(|_| failure("WARRANT_INVALID", true))?;
     let claims =
         decode_unverified_claims(&warrant.token).map_err(|_| failure("WARRANT_INVALID", true))?;
     if claims.org_id != call.org_id {
@@ -470,6 +516,8 @@ impl FlowActivities {
     }
 
     async fn externalize(&self, org_id: &str, value: Value) -> Result<Value, ActivityError> {
+        flows_kernel::validate::secrets::inspect(&value)
+            .map_err(|_| failure("RAW_SECRET_IN_RESPONSE", true))?;
         externalize_if_large(
             &*self.blob_store,
             org_id,
@@ -622,11 +670,7 @@ impl FlowActivities {
         {
             return Err(failure("ACTION_MISMATCH", true));
         }
-        Ok(ActionState::from_snapshot(
-            res.action,
-            res.warrant,
-            Some(res.receipt.id),
-        ))
+        ActionState::from_snapshot(res.action, res.warrant, Some(res.receipt.id))
     }
 
     #[activity(name = "ledger.poll_action")]
@@ -644,11 +688,7 @@ impl FlowActivities {
             return Err(failure("ACTION_MISMATCH", true));
         }
         let receipt_id = res.receipts.last().map(|r| r.id.clone());
-        Ok(ActionState::from_snapshot(
-            res.action,
-            res.warrant,
-            receipt_id,
-        ))
+        ActionState::from_snapshot(res.action, res.warrant, receipt_id)
     }
 
     #[activity(name = "ledger.execute_governed_tool")]
@@ -659,6 +699,14 @@ impl FlowActivities {
     ) -> Result<GovernedResult, ActivityError> {
         let org_id = input.call.org_id.clone();
         let mut result = execute_governed_tool(&self.ledger, &self.connect, input).await?;
+        if flows_kernel::validate::secrets::inspect(&result.output).is_err() {
+            return Err(ApplicationFailure::builder("RAW_SECRET_IN_RESPONSE")
+                .type_name("RAW_SECRET_IN_RESPONSE".to_owned())
+                .non_retryable(true)
+                .details(result.receipt_id)
+                .build()
+                .into());
+        }
         // Sealing precedes storage. Preserve the receipt even if writing the blob fails.
         result.output = externalize_if_large(
             &*self.blob_store,
@@ -686,6 +734,18 @@ impl FlowActivities {
         input: CompleteAction,
     ) -> Result<CompleteActionResult, ActivityError> {
         input.compensate(&self.ledger).await
+    }
+
+    #[activity(name = "control_plane.record_steps_batch")]
+    pub async fn record_steps_batch(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        batch: StepBatch,
+    ) -> Result<(), ActivityError> {
+        self.control_plane
+            .record_steps_batch(&batch.org_id, &batch.run_id, batch.steps)
+            .await
+            .map_err(|_| failure("STEP_RECORD_FAILED", false))
     }
 
     #[activity(name = "control_plane.record_step")]

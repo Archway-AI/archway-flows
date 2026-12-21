@@ -130,7 +130,7 @@ pub enum ShapeOperation {
     },
 }
 
-pub(super) fn data_code(error: &DataError) -> &'static str {
+pub(crate) fn data_code(error: &DataError) -> &'static str {
     match error {
         DataError::BlobNotFound => "BLOB_NOT_FOUND",
         DataError::CrossOrgAccess => "CROSS_ORG_ACCESS",
@@ -191,86 +191,108 @@ fn items(input: Value) -> Result<Vec<Value>, DataError> {
 
 impl ShapeOperation {
     pub(super) async fn execute(
-        self,
+        mut self,
         org_id: &str,
         blobs: &dyn BlobStore,
         dedupe: &dyn DedupeStore,
     ) -> Result<Value, DataError> {
         let load = |value| hydrate(blobs, org_id, value);
+        match &mut self {
+            Self::Transform { input, ctx, spec } => {
+                *input = load(input.take()).await?;
+                if *spec != TransformSpec::default() {
+                    *ctx = load(ctx.take()).await?;
+                }
+            }
+            Self::SplitOut { input, .. }
+            | Self::Aggregate { input, .. }
+            | Self::Sort { input, .. }
+            | Self::Limit { input, .. } => {
+                *input = load(input.take()).await?;
+            }
+            Self::CompareDatasets { a, b, .. } => {
+                *a = load(a.take()).await?;
+                *b = load(b.take()).await?;
+            }
+            Self::Dedupe {
+                input, base_ctx, ..
+            } => {
+                *input = load(input.take()).await?;
+                if let Some(ctx) = base_ctx {
+                    *ctx = load(ctx.take()).await?;
+                }
+            }
+        }
+        let Self::Dedupe {
+            input,
+            key_expr,
+            base_ctx,
+            scope_key: Some(scope),
+            ttl_sec,
+        } = self
+        else {
+            return self.compute();
+        };
+        let rows = items(input)?;
+        let unique = dedupe_items(&rows, &key_expr, base_ctx.as_ref())?;
+        // Re-evaluate keys at the original loop.index, before removing duplicates.
+        let expr = parse_expr(&key_expr)?;
+        let mut ctx = base_ctx.unwrap_or_else(|| json!({}));
+        let mut seen = BTreeSet::new();
+        let mut output = Vec::with_capacity(unique.len());
+        for (index, row) in rows.into_iter().enumerate() {
+            ctx["loop"] = json!({ "index": index });
+            ctx["loop"]["item"] = row;
+            let hash = hash_dedupe_key(&eval_expr(&expr, &ctx)?)?;
+            if seen.insert(hash.clone())
+                && dedupe
+                    .check_and_mark(org_id, &scope, &hash, ttl_sec)
+                    .await?
+                    == DedupeDecision::Unique
+            {
+                output.push(ctx["loop"]["item"].take());
+            }
+            if seen.len() == unique.len() {
+                break;
+            }
+        }
+        Ok(Value::Array(output))
+    }
+
+    // Shared by the activity after hydration and the workflow for small, pure inputs.
+    pub(crate) fn compute(self) -> Result<Value, DataError> {
         match self {
             Self::Transform { input, ctx, spec } => {
-                let input = load(input).await?;
                 if spec == TransformSpec::default() {
-                    // A legacy output template may yield a scalar or an array.
                     return Ok(input);
                 }
-                let ctx = load(ctx).await?;
                 transform(&input, &ctx, &spec)
             }
-            Self::SplitOut { input, spec } => {
-                Ok(Value::Array(split_out(&load(input).await?, &spec)?))
-            }
-            Self::Aggregate { input, spec } => aggregate(&items(load(input).await?)?, &spec),
-            Self::Sort { input, keys } => Ok(Value::Array(sort_items(
-                &items(load(input).await?)?,
-                &keys,
-            )?)),
+            Self::SplitOut { input, spec } => Ok(Value::Array(split_out(&input, &spec)?)),
+            Self::Aggregate { input, spec } => aggregate(&items(input)?, &spec),
+            Self::Sort { input, keys } => Ok(Value::Array(sort_items(&items(input)?, &keys)?)),
             Self::Limit {
                 input,
                 offset,
                 limit,
-            } => Ok(Value::Array(limit_items(
-                &items(load(input).await?)?,
-                offset,
-                limit,
-            )?)),
-            Self::CompareDatasets { a, b, key_field } => {
-                let left = items(load(a).await?)?;
-                let right = items(load(b).await?)?;
-                Ok(serde_json::to_value(compare_datasets(
-                    &left, &right, &key_field,
-                )?)?)
-            }
+            } => Ok(Value::Array(limit_items(&items(input)?, offset, limit)?)),
+            Self::CompareDatasets { a, b, key_field } => Ok(serde_json::to_value(
+                compare_datasets(&items(a)?, &items(b)?, &key_field)?,
+            )?),
             Self::Dedupe {
                 input,
                 key_expr,
                 base_ctx,
-                scope_key,
-                ttl_sec,
-            } => {
-                let rows = items(load(input).await?)?;
-                let base_ctx = match base_ctx {
-                    Some(ctx) => Some(load(ctx).await?),
-                    None => None,
-                };
-                let unique = dedupe_items(&rows, &key_expr, base_ctx.as_ref())?;
-                let Some(scope) = scope_key else {
-                    return Ok(Value::Array(unique));
-                };
-
-                // Re-evaluate keys at the original loop.index, before removing duplicates.
-                let expr = parse_expr(&key_expr)?;
-                let mut ctx = base_ctx.unwrap_or_else(|| json!({}));
-                let mut seen = BTreeSet::new();
-                let mut output = Vec::with_capacity(unique.len());
-                for (index, row) in rows.into_iter().enumerate() {
-                    ctx["loop"] = json!({ "index": index });
-                    ctx["loop"]["item"] = row;
-                    let hash = hash_dedupe_key(&eval_expr(&expr, &ctx)?)?;
-                    if seen.insert(hash.clone())
-                        && dedupe
-                            .check_and_mark(org_id, &scope, &hash, ttl_sec)
-                            .await?
-                            == DedupeDecision::Unique
-                    {
-                        output.push(ctx["loop"]["item"].take());
-                    }
-                    if seen.len() == unique.len() {
-                        break;
-                    }
-                }
-                Ok(Value::Array(output))
-            }
+                scope_key: None,
+                ..
+            } => Ok(Value::Array(dedupe_items(
+                &items(input)?,
+                &key_expr,
+                base_ctx.as_ref(),
+            )?)),
+            Self::Dedupe {
+                scope_key: Some(_), ..
+            } => Err(DataError::InvalidKey),
         }
     }
 }

@@ -1,4 +1,8 @@
-use crate::{ABI_ALLOC_EXPORT, ABI_MEMORY_EXPORT, ABI_RUN_EXPORT, SandboxError};
+use crate::{
+    ABI_ALLOC_EXPORT, ABI_MEMORY_EXPORT, ABI_RUN_EXPORT, SandboxError, TransformSpec,
+    compile_transform_to_wasm,
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};
@@ -16,14 +20,64 @@ pub struct CacheStats {
 
 type ModuleDigest = [u8; 32];
 
+// Keep source formats in separate key spaces. Only the digest and validated
+// module survive a call, never the caller's base64 text or transform spec.
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) enum ModuleKey {
+    Wasm(ModuleDigest),
+    Base64(ModuleDigest),
+    Transform(ModuleDigest),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Source<'a> {
+    Wasm(&'a [u8]),
+    Base64(&'a str),
+    Transform(&'a TransformSpec),
+}
+
+impl Source<'_> {
+    pub(crate) fn validate(self, max_bytes: usize) -> Result<(), SandboxError> {
+        match self {
+            Self::Wasm(bytes) if bytes.len() > max_bytes => Err(SandboxError::ModuleTooLarge),
+            Self::Wasm(bytes) if bytes.len() < 8 || !bytes.starts_with(b"\0asm") => {
+                Err(SandboxError::CompilationFailed)
+            }
+            Self::Base64(encoded) if encoded.len() > 4 * max_bytes.div_ceil(3) => {
+                Err(SandboxError::ModuleTooLarge)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn key(self) -> Result<ModuleKey, SandboxError> {
+        Ok(match self {
+            Self::Wasm(bytes) => ModuleKey::Wasm(Sha256::digest(bytes).into()),
+            Self::Base64(encoded) => ModuleKey::Base64(Sha256::digest(encoded).into()),
+            Self::Transform(spec) => {
+                let mut digest = Sha256::new();
+                serde_json::to_writer(&mut digest, spec)
+                    .map_err(|_| SandboxError::InvalidOutputJson)?;
+                ModuleKey::Transform(digest.finalize().into())
+            }
+        })
+    }
+}
+
+pub(crate) enum PreparedModule {
+    Cached { module: Module, module_bytes: usize },
+    Compile(ModuleKey, Vec<u8>),
+}
+
 struct Entry {
+    module_bytes: usize,
     module: Module,
     last_used: u128,
 }
 
 #[derive(Default)]
 struct State {
-    entries: BTreeMap<ModuleDigest, Entry>,
+    entries: BTreeMap<ModuleKey, Entry>,
     clock: u128,
     hits: u64,
     misses: u64,
@@ -84,32 +138,58 @@ impl CompiledModuleCache {
     }
 
     pub fn contains_digest(&self, digest: &ModuleDigest) -> bool {
-        self.lock().entries.contains_key(digest)
+        self.lock().entries.contains_key(&ModuleKey::Wasm(*digest))
     }
 
-    pub(crate) fn module(&self, bytes: &[u8]) -> Result<Module, SandboxError> {
-        let digest = Sha256::digest(bytes).into();
+    pub(crate) fn prepare(
+        &self,
+        source: Source<'_>,
+        max_bytes: usize,
+    ) -> Result<PreparedModule, SandboxError> {
+        let key = source.key()?;
         {
             let mut state = self.lock();
             state.clock += 1;
             let now = state.clock;
-            if let Some(entry) = state.entries.get_mut(&digest) {
+            if let Some(entry) = state.entries.get_mut(&key) {
+                if entry.module_bytes > max_bytes {
+                    return Err(SandboxError::ModuleTooLarge);
+                }
                 entry.last_used = now;
-                let module = entry.module.clone();
+                let ready = PreparedModule::Cached {
+                    module: entry.module.clone(),
+                    module_bytes: entry.module_bytes,
+                };
                 state.hits += 1;
-                return Ok(module);
+                return Ok(ready);
             }
             state.misses += 1;
         }
 
+        let bytes = match source {
+            Source::Wasm(bytes) => bytes.to_vec(),
+            Source::Base64(encoded) => STANDARD
+                .decode(encoded)
+                .map_err(|_| SandboxError::CompilationFailed)?,
+            Source::Transform(spec) => compile_transform_to_wasm(spec)?,
+        };
+        Source::Wasm(&bytes).validate(max_bytes)?;
+        Ok(PreparedModule::Compile(key, bytes))
+    }
+
+    pub(crate) fn module(&self, prepared: PreparedModule) -> Result<Module, SandboxError> {
+        let (key, bytes) = match prepared {
+            PreparedModule::Cached { module, .. } => return Ok(module),
+            PreparedModule::Compile(key, bytes) => (key, bytes),
+        };
         // Compilation never holds the mutex. Concurrent misses can compile
         // independently, but must not evict a second entry for the same key.
-        let module = compile(bytes)?;
+        let module = compile(&bytes)?;
         if self.capacity != 0 {
             let mut state = self.lock();
             state.clock += 1;
             let last_used = state.clock;
-            if state.entries.len() == self.capacity && !state.entries.contains_key(&digest) {
+            if state.entries.len() == self.capacity && !state.entries.contains_key(&key) {
                 let oldest = state
                     .entries
                     .iter()
@@ -119,8 +199,9 @@ impl CompiledModuleCache {
                 state.entries.remove(&oldest);
             }
             state.entries.insert(
-                digest,
+                key,
                 Entry {
+                    module_bytes: bytes.len(),
                     module: module.clone(),
                     last_used,
                 },

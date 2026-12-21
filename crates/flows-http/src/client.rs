@@ -16,6 +16,7 @@ use http::{
         TRANSFER_ENCODING,
     },
 };
+use rustls_platform_verifier::ConfigVerifierExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
@@ -183,6 +184,7 @@ pub struct PaginatedResponse {
 
 #[derive(Clone)]
 pub struct HttpClient {
+    tls: Arc<rustls::ClientConfig>,
     config: HttpClientConfig,
     dns: Arc<dyn DnsResolver>,
     secrets: Option<Arc<dyn SecretResolver>>,
@@ -252,7 +254,13 @@ impl HttpClient {
             return Err(HttpError::InvalidConfig);
         }
         init_crypto_provider();
+        // Share the platform verifier, never a connection or TLS session across DNS pins.
+        let mut tls =
+            rustls::ClientConfig::with_platform_verifier().map_err(|_| HttpError::InvalidConfig)?;
+        tls.resumption = rustls::client::Resumption::disabled();
+        tls.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Self {
+            tls: Arc::new(tls),
             config,
             dns: Arc::new(SystemDnsResolver),
             secrets: None,
@@ -424,6 +432,7 @@ impl HttpClient {
             let client = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())
+                .tls_backend_preconfigured((*self.tls).clone())
                 .no_proxy()
                 .timeout(self.timeout())
                 .resolve_to_addrs(&target.host, &target.pinned_addrs)

@@ -1,17 +1,36 @@
-use std::{collections::BTreeMap, fmt, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use flows_kernel::canonical::tool_digest;
-use reqwest::header::{HeaderMap, HeaderValue};
+use reqwest::header::HeaderValue;
 use rmcp::{
     ClientLifecycleMode, ClientServiceExt, RoleClient, ServiceExt,
-    model::{CallToolRequestParams, CallToolResult, ProtocolVersion, RequestMetaObject},
-    service::RunningService,
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ProtocolVersion, RequestMetaObject,
+    },
+    service::{ClientCacheConfig, RunningService, ServiceError},
     transport::{
         StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
     },
 };
 use serde_json::Value;
-use tokio::time::{Instant, timeout, timeout_at};
+use sha2::{Digest, Sha256};
+use tokio::{
+    sync::{Mutex as AsyncMutex, OnceCell},
+    time::{Instant, timeout, timeout_at},
+};
+
+mod http;
+use http::PooledConnectHttp;
+
+const MAX_SESSIONS: usize = 128;
 
 const TIMEOUT: Duration = Duration::from_secs(12);
 
@@ -58,10 +77,16 @@ impl fmt::Display for ConnectError {
 
 impl std::error::Error for ConnectError {}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ConnectEndpoint {
     pub url: String,
     pub bearer: String,
+}
+
+impl fmt::Debug for ConnectEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectEndpoint").finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -134,13 +159,85 @@ impl ConnectEndpointResolver {
     }
 }
 
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct SessionKey {
+    org: String,
+    profile: String,
+    url: String,
+    bearer_sha256: [u8; 32],
+}
+
+type Client = Arc<RunningService<RoleClient, ()>>;
+
+#[derive(Default)]
+struct Session {
+    client: OnceCell<Client>,
+    schema: AsyncMutex<Option<Schema>>,
+    invalid: AtomicBool,
+}
+
+struct Schema {
+    listed_at: Instant,
+    // Duplicate or unhashable tools must never match a pin.
+    digests: BTreeMap<String, Option<String>>,
+}
+
+impl Schema {
+    fn verify(&self, name: &str, pin: &str) -> Result<(), ConnectError> {
+        match self.digests.get(name) {
+            None => Err(ConnectError::ToolNotFound),
+            Some(Some(digest)) if digest == pin => Ok(()),
+            _ => Err(ConnectError::SchemaHashMismatch),
+        }
+    }
+}
+
+#[derive(Default)]
+struct SessionPool {
+    entries: Mutex<HashMap<SessionKey, (Instant, Arc<Session>)>>,
+}
+
+impl SessionPool {
+    fn get(&self, key: &SessionKey) -> Arc<Session> {
+        let mut entries = self.entries.lock().unwrap();
+        let now = Instant::now();
+        if let Some((last_used, session)) = entries.get_mut(key) {
+            *last_used = now;
+            if session.invalid.load(Ordering::Acquire)
+                || session
+                    .client
+                    .get()
+                    .is_some_and(|client| client.is_closed())
+            {
+                *session = Arc::default();
+            }
+            return session.clone();
+        }
+        if entries.len() >= MAX_SESSIONS
+            && let Some(oldest) = entries
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(key, _)| key.clone())
+        {
+            entries.remove(&oldest);
+        }
+        let session = Arc::new(Session::default());
+        entries.insert(key.clone(), (now, session.clone()));
+        session
+    }
+}
+
 #[derive(Clone)]
 pub struct ConnectClient {
-    resolver: ConnectEndpointResolver,
+    resolver: Arc<ConnectEndpointResolver>,
+    http: Option<reqwest::Client>,
+    sessions: Arc<SessionPool>,
+    schema_ttl: Duration,
 }
 
 pub struct PreparedCall {
-    client: RunningService<RoleClient, ()>,
+    client: Client,
+    session: Arc<Session>,
     params: CallToolRequestParams,
 }
 
@@ -156,7 +253,25 @@ impl ConnectClient {
 
     pub fn with_resolver(resolver: ConnectEndpointResolver) -> Self {
         crate::init_crypto_provider();
-        Self { resolver }
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .pool_max_idle_per_host(32)
+            .tcp_nodelay(true)
+            .timeout(TIMEOUT)
+            .build()
+            .ok();
+        Self {
+            resolver: Arc::new(resolver),
+            http,
+            sessions: Arc::default(),
+            schema_ttl: Duration::ZERO,
+        }
+    }
+
+    pub fn with_schema_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.schema_ttl = ttl;
+        self
     }
 
     pub async fn prepare(
@@ -173,51 +288,66 @@ impl ConnectClient {
             return Err(ConnectError::InvalidArgs);
         };
         let mut params = CallToolRequestParams::new(tool.to_owned()).with_arguments(args);
-        let mut headers = HeaderMap::new();
-        for (name, value) in [
-            ("x-archway-org-id", org_id),
-            ("x-archway-connect-profile", connect_profile_slug),
-        ] {
-            headers.insert(
-                name,
-                HeaderValue::from_str(value).map_err(|_| ConnectError::InvalidArgs)?,
-            );
-        }
         if let Some(key) = key {
-            if key.is_empty() || key.trim() != key {
+            if key.is_empty() || key.trim() != key || HeaderValue::from_str(key).is_err() {
                 return Err(ConnectError::InvalidArgs);
             }
-            let header = HeaderValue::from_str(key).map_err(|_| ConnectError::InvalidArgs)?;
-            headers.insert("idempotency-key", header);
             let mut meta = RequestMetaObject::new();
             meta.insert("idempotencyKey".into(), key.into());
             params.meta = Some(meta);
         }
-        let http = reqwest::Client::builder()
-            .default_headers(headers)
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .timeout(TIMEOUT)
-            .build()
-            .map_err(|_| ConnectError::Transport)?;
+        let http = self.http.as_ref().ok_or(ConnectError::Transport)?;
+        let route = SessionKey {
+            org: org_id.into(),
+            profile: connect_profile_slug.into(),
+            url: endpoint.url.clone(),
+            bearer_sha256: Sha256::digest(endpoint.bearer.as_bytes()).into(),
+        };
         let deadline = Instant::now() + TIMEOUT;
-        let client = timeout_at(deadline, endpoint.session(http))
+        let mut reconnect = true;
+        loop {
+            let session = self.sessions.get(&route);
+            let cached = session.client.initialized();
+            let client = timeout_at(
+                deadline,
+                session.client.get_or_try_init(|| async {
+                    let transport =
+                        PooledConnectHttp::new(http.clone(), org_id, connect_profile_slug)?;
+                    endpoint.session(transport).await
+                }),
+            )
             .await
             .map_err(|_| ConnectError::Timeout)??;
-        let prepared = PreparedCall { client, params };
-        if let Err(error) = prepared.verify_pin(tool, pin, deadline).await {
-            prepared.close().await;
-            return Err(error);
+            let result = timeout_at(
+                deadline,
+                session.verify_pin(client, tool, pin, self.schema_ttl),
+            )
+            .await;
+            match result {
+                Ok(Ok(())) => {
+                    return Ok(PreparedCall {
+                        client: client.clone(),
+                        session,
+                        params,
+                    });
+                }
+                Ok(Err(ConnectError::Transport))
+                    if cached && reconnect && session.invalid.load(Ordering::Acquire) =>
+                {
+                    reconnect = false;
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(_) => {
+                    session.invalid.store(true, Ordering::Release);
+                    return Err(ConnectError::Timeout);
+                }
+            }
         }
-        Ok(prepared)
     }
 }
 
 impl ConnectEndpoint {
-    async fn session(
-        &self,
-        http: reqwest::Client,
-    ) -> Result<RunningService<RoleClient, ()>, ConnectError> {
+    async fn session(&self, http: PooledConnectHttp) -> Result<Client, ConnectError> {
         let transport = || {
             StreamableHttpClientTransport::with_client(
                 http.clone(),
@@ -230,45 +360,93 @@ impl ConnectEndpoint {
             preferred_versions: vec![ProtocolVersion::LATEST],
             legacy_version: Some(ProtocolVersion::LATEST_WITH_INITIALIZE),
         };
-        match ().serve_with_lifecycle(transport(), lifecycle).await {
-            Ok(client) => Ok(client),
-            Err(_) => ().serve(transport()).await.map_err(|_| ConnectError::Transport),
+        let client = match ().serve_with_lifecycle(transport(), lifecycle).await {
+            Ok(client) => client,
+            Err(_) => ().serve(transport()).await.map_err(|_| ConnectError::Transport)?,
+        };
+        // Only our configured TTL may authorize a cached pin, never a server hint
+        // or rmcp's stale-on-error cache.
+        client
+            .set_response_cache_config(ClientCacheConfig::disabled())
+            .await;
+        Ok(Arc::new(client))
+    }
+}
+
+impl Session {
+    async fn verify_pin(
+        &self,
+        client: &Client,
+        name: &str,
+        pin: &str,
+        ttl: Duration,
+    ) -> Result<(), ConnectError> {
+        let cache = if ttl.is_zero() {
+            None
+        } else {
+            let mut cache = self.schema.lock().await;
+            if self.invalid.load(Ordering::Acquire) {
+                return Err(ConnectError::Transport);
+            }
+            if let Some(schema) = cache.as_ref()
+                && schema.listed_at.elapsed() < ttl
+                && schema.verify(name, pin).is_ok()
+            {
+                return Ok(());
+            }
+            *cache = None;
+            Some(cache)
+        };
+        let tools = client.list_all_tools().await.map_err(|error| {
+            if matches!(
+                error,
+                ServiceError::TransportSend(_) | ServiceError::TransportClosed
+            ) {
+                self.invalid.store(true, Ordering::Release);
+            }
+            ConnectError::Transport
+        })?;
+        let mut digests = BTreeMap::new();
+        for tool in tools {
+            if ttl.is_zero() && tool.name != name {
+                continue;
+            }
+            let digest = serde_json::to_value(&tool)
+                .ok()
+                .and_then(|value| tool_digest(&value).ok());
+            digests
+                .entry(tool.name.into_owned())
+                .and_modify(|entry| *entry = None)
+                .or_insert(digest);
         }
+        let schema = Schema {
+            listed_at: Instant::now(),
+            digests,
+        };
+        let verified = schema.verify(name, pin);
+        if let Some(mut cache) = cache {
+            *cache = Some(schema);
+        }
+        verified
     }
 }
 
 impl PreparedCall {
-    async fn verify_pin(
-        &self,
-        name: &str,
-        pin: &str,
-        deadline: Instant,
-    ) -> Result<(), ConnectError> {
-        let tools = timeout_at(deadline, self.client.list_all_tools())
-            .await
-            .map_err(|_| ConnectError::Timeout)?
-            .map_err(|_| ConnectError::Transport)?;
-        let mut matches = tools.iter().filter(|tool| tool.name == name);
-        let tool = matches.next().ok_or(ConnectError::ToolNotFound)?;
-        let typed = serde_json::to_value(tool).map_err(|_| ConnectError::SchemaHashMismatch)?;
-        let digest = tool_digest(&typed).map_err(|_| ConnectError::SchemaHashMismatch)?;
-        if digest != pin || matches.next().is_some() {
-            return Err(ConnectError::SchemaHashMismatch);
-        }
-        Ok(())
+    pub async fn close(self) {
+        // Abandon only this prepared call. Other callers may own this session.
+        drop(self);
     }
 
-    pub async fn close(mut self) {
-        let _ = self.client.close_with_timeout(Duration::from_secs(1)).await;
-    }
-
-    pub async fn invoke(mut self) -> Result<Value, ConnectError> {
-        let result = timeout(TIMEOUT, self.client.call_tool(self.params)).await;
-        let _ = self.client.close_with_timeout(Duration::from_secs(1)).await;
-        let result = result
-            .map_err(|_| ConnectError::Timeout)?
-            .map_err(|_| ConnectError::Transport)?;
-        output(result)
+    pub async fn invoke(self) -> Result<Value, ConnectError> {
+        // RunningService::call_tool may send another tools/call for input_required.
+        let error = match timeout(TIMEOUT, self.client.call_tool_once(self.params)).await {
+            Ok(Ok(CallToolResponse::Complete(result))) => return output(result),
+            Ok(_) => ConnectError::Transport,
+            Err(_) => ConnectError::Timeout,
+        };
+        // Retire for future calls without interrupting any concurrent writes.
+        self.session.invalid.store(true, Ordering::Release);
+        Err(error)
     }
 }
 

@@ -951,7 +951,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const claimed = await withOrgTx(deps.pool, orgId, client => client.query('INSERT INTO fl_dedupe_keys (org_id,scope,dedupe_key,metadata_json,created_at,expires_at) VALUES ($1,$2,$3,$4,to_timestamp($5::double precision),to_timestamp($5::double precision + $6::double precision)) ON CONFLICT (org_id,scope,dedupe_key) DO UPDATE SET metadata_json=EXCLUDED.metadata_json,created_at=EXCLUDED.created_at,expires_at=EXCLUDED.expires_at WHERE fl_dedupe_keys.expires_at IS NOT NULL AND fl_dedupe_keys.expires_at <= to_timestamp($5::double precision) RETURNING dedupe_key', [orgId, c.req.param('scope'), c.req.param('key'), body.metadata === undefined ? null : JSON.stringify(body.metadata), now, body.ttlSec]));
     return c.json({ ok: true, duplicate: claimed.rowCount === 0 });
   });
-  app.post('/internal/runs/:runId/steps', async (c) => {
+  app.on('POST', ['/internal/runs/:runId/steps', '/internal/runs/:runId/steps/batch'], async (c) => {
+    const batch = c.req.path.endsWith('/batch');
     const rawBody = Buffer.from(await c.req.arrayBuffer());
     if (!verifyInternalSignature(c.req.method, c.req.path, rawBody, c.req.header('x-archway-internal-signature'), deps.internalAuthSecret, { nowSec: deps.nowSec?.() })) return unauthorized();
     let body: unknown;
@@ -961,87 +962,122 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (typeof body.org_id !== 'string' || !orgPattern.test(body.org_id) || body.run_id !== c.req.param('runId') || (orgHeader !== undefined && orgHeader !== body.org_id)) return unauthorized();
     if (scanRawSecrets(body).length > 0) return invalid('Invalid step');
     const orgId = body.org_id;
+    const steps = batch ? body.steps : [body];
+    if (!Array.isArray(steps) || steps.length === 0 || steps.length > 64 || !steps.every(object)) return invalid('Invalid steps');
     const allowedStatuses = new Set(['pending', 'queued', 'running', 'waiting', 'waiting_approval', 'succeeded', 'failed', 'cancelled']);
-    if (!nonempty(body.node_id) || body.node_id.length > 128 || typeof body.status !== 'string' || !allowedStatuses.has(body.status)) return invalid('Invalid step');
-    if (body.run_status !== undefined && (typeof body.run_status !== 'string' || !allowedStatuses.has(body.run_status))) return invalid('Invalid run_status');
-    const attempt = body.attempt ?? 1;
-    if (!Number.isSafeInteger(attempt) || typeof attempt !== 'number' || attempt < 1) return invalid('Invalid attempt');
-    type ErrorFlowLaunch = { readonly runRecordId: string; readonly workflowId: string; readonly flowId: string; readonly flowSlug: string; readonly versionId: string; readonly definition: ObjectValue; readonly triggerEventId: string; readonly event: ObjectValue };
+    const records: { body: ObjectValue; nodeId: string; attempt: number }[] = [];
+    for (const step of steps) {
+      if ((step.org_id !== undefined && step.org_id !== orgId) || (step.run_id !== undefined && step.run_id !== body.run_id)) return unauthorized();
+      if (!nonempty(step.node_id) || step.node_id.length > 128 || typeof step.status !== 'string' || !allowedStatuses.has(step.status)) return invalid('Invalid step');
+      if (step.run_status !== undefined && (typeof step.run_status !== 'string' || !allowedStatuses.has(step.run_status))) return invalid('Invalid run_status');
+      const attempt = step.attempt ?? 1;
+      if (!Number.isSafeInteger(attempt) || typeof attempt !== 'number' || attempt < 1) return invalid('Invalid attempt');
+      records.push({ body: step, nodeId: step.node_id, attempt });
+    }
     const result = await withOrgTx(deps.pool, orgId, async (client) => {
       const run = await lookupRun(client, c.req.param('runId'));
       if (!run.rows[0]) return null;
       const runRow = run.rows[0];
-      const step = await client.query(`INSERT INTO fl_run_steps (id,org_id,run_record_id,node_id,attempt,status,input_sha256,output_sha256,output_blob_ref,output_json,ledger_action_id,ledger_receipt_id,duration_ms,error_summary,started_at,finished_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,COALESCE($15::timestamptz,now()),$16) ON CONFLICT (org_id,run_record_id,node_id,attempt) DO UPDATE SET status=EXCLUDED.status,input_sha256=EXCLUDED.input_sha256,output_sha256=EXCLUDED.output_sha256,output_blob_ref=EXCLUDED.output_blob_ref,output_json=EXCLUDED.output_json,ledger_action_id=COALESCE(fl_run_steps.ledger_action_id,EXCLUDED.ledger_action_id),ledger_receipt_id=COALESCE(fl_run_steps.ledger_receipt_id,EXCLUDED.ledger_receipt_id),duration_ms=EXCLUDED.duration_ms,error_summary=EXCLUDED.error_summary,finished_at=EXCLUDED.finished_at WHERE fl_run_steps.status NOT IN ('succeeded','failed','cancelled') RETURNING *`, [randomUUID(), orgId, runRow.id, body.node_id, attempt, body.status, body.input_sha256 ?? null, body.output_sha256 ?? null, body.output_blob_ref ?? null, body.output_json === undefined ? null : JSON.stringify(body.output_json), body.ledger_action_id ?? null, body.ledger_receipt_id ?? null, body.duration_ms ?? null, body.error_summary ?? null, body.started_at ?? null, body.finished_at ?? null]);
-      if (!step.rows[0]) {
-        const existing = await client.query('SELECT * FROM fl_run_steps WHERE run_record_id=$1 AND node_id=$2 AND attempt=$3', [runRow.id, body.node_id, attempt]);
-        return { terminal: true as const, step: existing.rows[0] };
-      }
-      let errorLaunch: ErrorFlowLaunch | null = null;
-      if (body.run_status !== undefined || body.run_finished_at !== undefined || body.run_error_summary !== undefined) {
+      let savedStep: ObjectValue | undefined;
+      let failure: { nodeId: string; summary: string | null } | undefined;
+      let projectedStatus: string | undefined;
+      for (const { body: record, nodeId, attempt } of records) {
+        const step = await client.query(
+          `INSERT INTO fl_run_steps (id,org_id,run_record_id,node_id,attempt,status,input_sha256,output_sha256,output_blob_ref,output_json,ledger_action_id,ledger_receipt_id,duration_ms,error_summary,started_at,finished_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,COALESCE($15::timestamptz,${batch ? 'clock_timestamp()' : 'now()'}),$16)
+           ON CONFLICT (org_id,run_record_id,node_id,attempt) DO UPDATE SET
+             status=EXCLUDED.status,input_sha256=EXCLUDED.input_sha256,output_sha256=EXCLUDED.output_sha256,
+             output_blob_ref=EXCLUDED.output_blob_ref,output_json=EXCLUDED.output_json,
+             ledger_action_id=COALESCE(fl_run_steps.ledger_action_id,EXCLUDED.ledger_action_id),
+             ledger_receipt_id=COALESCE(fl_run_steps.ledger_receipt_id,EXCLUDED.ledger_receipt_id),
+             duration_ms=EXCLUDED.duration_ms,error_summary=EXCLUDED.error_summary,finished_at=EXCLUDED.finished_at
+           WHERE fl_run_steps.status NOT IN ('succeeded','failed','cancelled') RETURNING ${batch ? 'id' : '*'}`,
+          [randomUUID(), orgId, runRow.id, nodeId, attempt, record.status, record.input_sha256 ?? null,
+            record.output_sha256 ?? null, record.output_blob_ref ?? null, record.output_json === undefined ? null : JSON.stringify(record.output_json),
+            record.ledger_action_id ?? null, record.ledger_receipt_id ?? null, record.duration_ms ?? null, record.error_summary ?? null,
+            record.started_at ?? null, record.finished_at ?? null],
+        );
+        if (!step.rows[0]) {
+          if (batch) continue;
+          const existing = await client.query('SELECT * FROM fl_run_steps WHERE run_record_id=$1 AND node_id=$2 AND attempt=$3', [runRow.id, nodeId, attempt]);
+          return { terminal: true as const, step: existing.rows[0] };
+        }
+        savedStep = step.rows[0];
+        if (record.run_status === undefined && record.run_finished_at === undefined && record.run_error_summary === undefined) continue;
+        const finishedAt = record.run_finished_at ?? (record.run_status !== undefined ? record.finished_at : null) ?? null;
+        const summary = record.run_error_summary ?? (record.run_status !== undefined ? record.error_summary : null) ?? null;
+        // After the first UPDATE this transaction holds the row lock, so repeated 'running' projections are redundant.
+        if (projectedStatus !== undefined && projectedStatus === record.run_status && finishedAt === null && summary === null) continue;
         const updated = await client.query<{ status: string; error_summary: string | null }>(
           "UPDATE fl_runs SET status=COALESCE($2,status),finished_at=COALESCE($3::timestamptz,finished_at),error_summary=COALESCE($4,error_summary) WHERE id=$1 AND status NOT IN ('succeeded','failed','cancelled') AND (status <> 'running' OR $2 IS DISTINCT FROM 'pending') RETURNING status,error_summary",
-          [runRow.id, body.run_status ?? null, body.run_finished_at ?? (body.run_status !== undefined ? body.finished_at : null) ?? null, body.run_error_summary ?? (body.run_status !== undefined ? body.error_summary : null) ?? null],
+          [runRow.id, record.run_status ?? null, finishedAt, summary],
         );
-        if (updated.rows[0]?.status === 'failed' && runRow.is_error_handler !== true) {
-          const target = await client.query<{ failed_slug: string; error_flow_id: string; error_flow_slug: string; error_version_id: string; error_definition: ObjectValue }>(
-            `SELECT f.slug AS failed_slug, ef.id AS error_flow_id, ef.slug AS error_flow_slug, ef.active_version_id AS error_version_id, ev.definition_json AS error_definition
-             FROM fl_flows f
-             JOIN fl_flows ef ON ef.org_id=f.org_id AND ef.id=f.error_flow_id
-             JOIN fl_flow_versions ev ON ev.org_id=ef.org_id AND ev.flow_id=ef.id AND ev.id=ef.active_version_id
-             WHERE f.id=$1 AND ef.status='active'`,
-            [runRow.flow_id],
-          );
-          if (target.rows[0]) {
-            const ef = target.rows[0];
-            const errorRunId = randomUUID();
-            const errorWorkflowId = `${orgId}:${ef.error_flow_slug}:error:${runRow.id}`;
-            const triggerEventId = `error:${runRow.id}`;
-            const errorEvent: ObjectValue = {
-              failedRunId: runRow.run_id,
-              failedWorkflowId: runRow.workflow_id,
-              failedFlowSlug: ef.failed_slug,
-              failedNodeId: body.node_id,
-              errorSummary: updated.rows[0].error_summary ?? (typeof body.error_summary === 'string' ? body.error_summary : null),
-            };
-            const claimed = await client.query<{ id: string }>(
-              "INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,person_key,cancel_on_withdrawal,is_error_handler) VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,TRUE) ON CONFLICT (org_id,workflow_id) DO NOTHING RETURNING id",
-              [errorRunId, orgId, ef.error_flow_id, ef.error_version_id, errorWorkflowId, `pending:${errorRunId}`, triggerEventId, JSON.stringify(errorEvent), typeof runRow.person_key === 'string' ? runRow.person_key : null, cancelOnWithdrawal(ef.error_definition)],
-            );
-            if (claimed.rows[0]) {
-              errorLaunch = {
-                runRecordId: claimed.rows[0].id,
-                workflowId: errorWorkflowId,
-                flowId: ef.error_flow_id,
-                flowSlug: ef.error_flow_slug,
-                versionId: ef.error_version_id,
-                definition: ef.error_definition,
-                triggerEventId,
-                event: errorEvent,
-              };
-            }
+        if (updated.rows[0]) {
+          projectedStatus = updated.rows[0].status;
+          if (projectedStatus === 'failed' && runRow.is_error_handler !== true) {
+            failure = { nodeId, summary: updated.rows[0].error_summary ?? (typeof record.error_summary === 'string' ? record.error_summary : null) };
           }
         }
       }
-      return { terminal: false as const, step: step.rows[0], errorLaunch, personKey: runRow.person_key };
+      let errorLaunch: StartWorkflowRequest | null = null;
+      if (failure) {
+        const target = await client.query<{ failed_slug: string; error_flow_id: string; error_flow_slug: string; error_version_id: string; error_definition: ObjectValue }>(
+          `SELECT f.slug AS failed_slug, ef.id AS error_flow_id, ef.slug AS error_flow_slug, ef.active_version_id AS error_version_id, ev.definition_json AS error_definition
+           FROM fl_flows f
+           JOIN fl_flows ef ON ef.org_id=f.org_id AND ef.id=f.error_flow_id
+           JOIN fl_flow_versions ev ON ev.org_id=ef.org_id AND ev.flow_id=ef.id AND ev.id=ef.active_version_id
+           WHERE f.id=$1 AND ef.status='active'`,
+          [runRow.flow_id],
+        );
+        if (target.rows[0]) {
+          const ef = target.rows[0];
+          const errorRunId = randomUUID();
+          const errorWorkflowId = `${orgId}:${ef.error_flow_slug}:error:${runRow.id}`;
+          const triggerEventId = `error:${runRow.id}`;
+          const errorEvent: ObjectValue = {
+            failedRunId: runRow.run_id,
+            failedWorkflowId: runRow.workflow_id,
+            failedFlowSlug: ef.failed_slug,
+            failedNodeId: failure.nodeId,
+            errorSummary: failure.summary,
+          };
+          const claimed = await client.query<{ id: string }>(
+            "INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,person_key,cancel_on_withdrawal,is_error_handler) VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,TRUE) ON CONFLICT (org_id,workflow_id) DO NOTHING RETURNING id",
+            [errorRunId, orgId, ef.error_flow_id, ef.error_version_id, errorWorkflowId, `pending:${errorRunId}`, triggerEventId, JSON.stringify(errorEvent), typeof runRow.person_key === 'string' ? runRow.person_key : null, cancelOnWithdrawal(ef.error_definition)],
+          );
+          if (claimed.rows[0]) {
+            errorLaunch = {
+              orgId,
+              runRecordId: claimed.rows[0].id,
+              workflowId: errorWorkflowId,
+              flowId: ef.error_flow_id,
+              flowSlug: ef.error_flow_slug,
+              flowVersionId: ef.error_version_id,
+              definition: ef.error_definition,
+              triggerEventId,
+              event: errorEvent,
+              ...(typeof runRow.person_key === 'string' ? { personKey: runRow.person_key } : {}),
+              cancelOnWithdrawal: cancelOnWithdrawal(ef.error_definition),
+            };
+          }
+        }
+      }
+      return { terminal: false as const, step: savedStep, errorLaunch };
     });
     if (result?.terminal) return c.json({ ok: false, error: 'step_already_terminal', step: result.step }, 409);
     if (!result) return c.json({ ok: false, error: 'not_found' }, 404);
     if (result.errorLaunch) {
       const launch = result.errorLaunch;
       try {
-        const started = await deps.workflowStarter.startWorkflow({
-          workflowId: launch.workflowId, orgId, flowId: launch.flowId, flowSlug: launch.flowSlug,
-          flowVersionId: launch.versionId, runRecordId: launch.runRecordId, definition: launch.definition,
-          triggerEventId: launch.triggerEventId, event: launch.event, ...(typeof result.personKey === 'string' ? { personKey: result.personKey } : {}), cancelOnWithdrawal: cancelOnWithdrawal(launch.definition),
-        });
+        const started = await deps.workflowStarter.startWorkflow(launch);
         if (started.workflowId !== launch.workflowId || !nonempty(started.runId)) throw new Error('Invalid workflow starter result');
         await withOrgTx(deps.pool, orgId, client => client.query("UPDATE fl_runs SET run_id=$2,status='running' WHERE id=$1 AND status='pending'", [launch.runRecordId, started.runId]));
       } catch (error) {
-        const summary = (error instanceof Error ? error.message : String(error)).slice(0, 500);
+        const summary = batch ? 'Error workflow start failed' : (error instanceof Error ? error.message : String(error)).slice(0, 500);
         await withOrgTx(deps.pool, orgId, client => client.query("UPDATE fl_runs SET status='failed',finished_at=now(),error_summary=$2 WHERE id=$1 AND status='pending'", [launch.runRecordId, summary]));
       }
     }
-    return c.json(result.step);
+    return batch ? c.json({ ok: true }) : c.json(result.step);
   });
   return app;
 }
