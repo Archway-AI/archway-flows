@@ -555,9 +555,8 @@ impl<W: State> Execution<'_, W> {
         let id = self.scope.id(self.ctx.workflow_id(), step.id, "subflow");
         let pre_register_patched =
             child_cancel && self.ctx.patched(super::CHILD_PRE_REGISTER_V1_PATCH);
-        let legacy_register_patched = !pre_register_patched
-            && child_cancel
-            && self.ctx.patched(super::REGISTER_RUN_V1_PATCH);
+        let legacy_register_patched =
+            !pre_register_patched && child_cancel && self.ctx.patched(super::REGISTER_RUN_V1_PATCH);
         let detached_consent = !wait && (pre_register_patched || legacy_register_patched);
         let parent_person = self.run.person();
         let child_person = input.person();
