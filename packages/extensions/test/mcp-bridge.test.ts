@@ -55,7 +55,8 @@ test('MCP enforces tenant identity, scope, roles and safe notification behavior'
   const services:any={auth,listFlows:(org:string)=>{observed.push(org);return org==='org-a'?[read,write]:[];},invokeFlow:(org:string,name:string,args:unknown,identity:unknown)=>{calls++; observed.push([org,name,args,identity]); return {workflowId:'w',runId:'r',status:'succeeded',output:{done:true}};}};
   const request=(method:string,params?:unknown,id:unknown=1)=>({jsonrpc:'2.0',id,method,...(params===undefined?{}:{params})});
   const call=async (method:string,params?:unknown,context:any=services):Promise<any>=>handleFlowMcpJsonRpc(request(method,params),context);
-  for (const role of ['member','viewer']) { const context={...services,auth:{...auth,orgRole:role}}; assert.equal((await call('tools/call',{name:'write'},context)).error.code,-32003); assert.equal((await call('tools/call',{name:'read'},context)).result.isError,false); }
+  for (const role of ['member','viewer']) { const context={...services,auth:{...auth,orgRole:role}}; assert.equal((await call('tools/call',{name:'write'},context)).error.code,-32003); assert.equal((await call('tools/call',{name:'read'},context)).error.code,-32003); assert.equal((await call('tools/list',undefined,context)).result.tools.length,2); }
+  { const editorContext={...services,auth:{...auth,orgRole:'editor'}}; assert.equal((await call('tools/call',{name:'write'},editorContext)).error.code,-32003); assert.equal((await call('tools/call',{name:'read'},editorContext)).result.isError,false); }
   assert.equal((await call('tools/call',{name:'write'},{...services,auth:{...auth,scopes:['flows:read']}})).error.code,-32003);
   assert.equal((await call('tools/list',undefined,{...services,auth:{...auth,scopes:['flows:write']}})).error.code,-32003);
   assert.equal((await call('tools/call',{name:'read'},{...services,auth:{...auth,scopes:['flows:write']}})).error.code,-32003);

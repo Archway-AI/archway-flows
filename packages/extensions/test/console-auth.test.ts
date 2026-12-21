@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign, type JsonWebKey, type KeyObject } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { clearConsoleJwksCache, extractBearerToken, FLOWS_CONSOLE_APP_MANIFEST, verifyConsoleToken, type ConsoleAuthConfig } from '../dist/index.js';
 
 const now = 1_800_000_000;
@@ -65,7 +66,9 @@ test('JWKS cache enforces TTL, rotation, cooldown and failed fetch retention',as
 test('bearer extraction and estate console manifest',()=>{
   assert.equal(extractBearerToken('Bearer abc.def'), 'abc.def');assert.equal(extractBearerToken('bearer abc'), 'abc');
   for(const bad of [null,'Basic abc','Bearer ','Bearer a b'])assert.equal(extractBearerToken(bad),null);
-  assert.equal(FLOWS_CONSOLE_APP_MANIFEST.schema,'archway.console-app.v1');assert.equal(FLOWS_CONSOLE_APP_MANIFEST.tier,1);assert.equal(FLOWS_CONSOLE_APP_MANIFEST.surfaces.mcpPath,'/mcp');assert.equal(FLOWS_CONSOLE_APP_MANIFEST.auth.roleMap.member,'read_only');assert.deepEqual(FLOWS_CONSOLE_APP_MANIFEST.deepLinks,{flows:'/flows',runs:'/runs'});
+  assert.equal(FLOWS_CONSOLE_APP_MANIFEST.schema,'archway.console-app.v1');assert.equal(FLOWS_CONSOLE_APP_MANIFEST.tier,1);assert.equal(FLOWS_CONSOLE_APP_MANIFEST.surfaces.mcpPath,'/v1/mcp');assert.equal(FLOWS_CONSOLE_APP_MANIFEST.auth.roleMap.editor,'author');assert.deepEqual(FLOWS_CONSOLE_APP_MANIFEST.deepLinks,{flows:'/flows',runs:'/runs',extensions:'/extensions'});
+  const rootManifest = JSON.parse(readFileSync(new URL('../../../console-app.manifest.json', import.meta.url), 'utf8'));
+  assert.deepEqual(rootManifest, FLOWS_CONSOLE_APP_MANIFEST);
 });
 
 test('access tokens require access-token type, audience, scopes, client and bounded lifetime',async()=>{

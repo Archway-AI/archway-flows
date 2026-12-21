@@ -135,6 +135,7 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
     const tokenFor = (orgId: string, orgRole: string, scope = 'flows:read flows:write', extra: Record<string, unknown> = {}) =>
       makeConsoleJwt({ iss: issuer, aud: resource, sub: `usr_${orgRole}`, org_id: orgId, org_role: orgRole, actor_kind: 'person', iat: now - 30, exp: now + 600, scope, ...extra });
     const adminA = tokenFor(orgA, 'admin');
+    const editorA = tokenFor(orgA, 'editor', 'flows:read');
     const memberA = tokenFor(orgA, 'member', 'flows:read');
     const adminB = tokenFor(orgB, 'admin');
     const authHeaders = (tok: string) => ({ authorization: `Bearer ${tok}`, 'content-type': 'application/json' });
@@ -330,20 +331,27 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
     })).json() as { result: { tools: Array<{ name: string }> } };
     assert.deepEqual(mcpListB.result.tools, []);
 
-    const mcpMemberRead = await (await app.request('/v1/mcp', {
+    const mcpEditorRead = await (await app.request('/v1/mcp', {
       method: 'POST',
-      headers: authHeaders(memberA),
+      headers: authHeaders(editorA),
       body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'mcp_echo', arguments: { text: 'hello' } } }),
     })).json() as { result: { isError: boolean; structuredContent: { output: { echoed: string } } } };
-    assert.equal(mcpMemberRead.result.isError, false);
-    assert.equal(mcpMemberRead.result.structuredContent.output.echoed, 'hello');
+    assert.equal(mcpEditorRead.result.isError, false);
+    assert.equal(mcpEditorRead.result.structuredContent.output.echoed, 'hello');
 
-    const mcpMemberWrite = await (await app.request('/v1/mcp', {
+    const mcpEditorWrite = await (await app.request('/v1/mcp', {
       method: 'POST',
-      headers: authHeaders(memberA),
+      headers: authHeaders(editorA),
       body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'mcp_mutate', arguments: { id: 'x1' } } }),
     })).json() as { error: { code: number } };
-    assert.equal(mcpMemberWrite.error.code, -32003);
+    assert.equal(mcpEditorWrite.error.code, -32003);
+
+    const mcpMemberBlocked = await (await app.request('/v1/mcp', {
+      method: 'POST',
+      headers: authHeaders(memberA),
+      body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'mcp_echo', arguments: { text: 'hello' } } }),
+    })).json() as { error: { code: number } };
+    assert.equal(mcpMemberBlocked.error.code, -32003);
 
     assert.equal((await app.request(`/v1/flows/${webhookSyncFlow.slug}/webhook-token`, { method: 'POST', headers: authHeaders(memberA), body: '{}' })).status, 403);
     const mintSync = await app.request(`/v1/flows/${webhookSyncFlow.slug}/webhook-token`, {

@@ -1,0 +1,12 @@
+.git
+.github
+.flows-blobs
+node_modules
+**/node_modules
+**/dist
+**/.next
+target
+*.log
+.env
+.env.*
+!.env.example

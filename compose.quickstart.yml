@@ -1,0 +1,189 @@
+# Turnkey local/staging quickstart for Archway Flows.
+#
+# Copy .env.example to .env, populate required secrets (use hex characters for passwords), and run:
+#   docker compose -f compose.quickstart.yml up --build
+#
+# All host ports bind to 127.0.0.1 only. Place a reverse proxy or private network
+# (such as Tailscale) in front of flows-api and flows-studio for remote access.
+#
+# Note: The temporal service below runs Temporal's embedded SQLite dev server persisted on
+# the quickstart-temporal-data volume. For multi-node production deployments, point
+# TEMPORAL_ADDRESS at Temporal Cloud or a clustered self-hosted Temporal server.
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: flows_admin
+      POSTGRES_PASSWORD: "${POSTGRES_ADMIN_PASSWORD:?Set POSTGRES_ADMIN_PASSWORD in .env}"
+      POSTGRES_DB: archway_flows
+    ports:
+      - "127.0.0.1:${FLOWS_PG_PORT:-5439}:5432"
+    volumes:
+      - quickstart-pg-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U flows_admin -d archway_flows"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  db-init:
+    image: postgres:18-alpine
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./sql:/sql:ro
+    environment:
+      PGHOST: postgres
+      PGUSER: flows_admin
+      PGPASSWORD: "${POSTGRES_ADMIN_PASSWORD:?Set POSTGRES_ADMIN_PASSWORD in .env}"
+      PGDATABASE: archway_flows
+      FLOWS_APP_PASSWORD: "${FLOWS_APP_PASSWORD:?Set FLOWS_APP_PASSWORD (at least 16 hex characters) in .env}"
+    entrypoint:
+      - /bin/sh
+      - -eu
+      - -c
+      - |
+        psql -q -v ON_ERROR_STOP=1 <<'SQL'
+        BEGIN;
+        SELECT pg_advisory_xact_lock(hashtextextended('archway-flows:schema-bootstrap', 0));
+        \i /sql/0001_init.sql
+        \i /sql/0002_phase1_runtime.sql
+        \i /sql/0003_phase4_quotas_audit.sql
+        \getenv app_password FLOWS_APP_PASSWORD
+        SELECT set_config('flows.app_role', 'flows_app', true) IS NOT NULL AS role_set,
+               set_config('flows.app_password', :'app_password', true) IS NOT NULL AS password_set;
+        \i /sql/setup-app-role.sql
+        COMMIT;
+        SQL
+
+  temporal-init:
+    image: postgres:18-alpine
+    restart: "no"
+    user: "0:0"
+    volumes:
+      - quickstart-temporal-data:/data
+    entrypoint:
+      - /bin/sh
+      - -eu
+      - -c
+      - "mkdir -p /data && chown 1000:1000 /data && chmod 0755 /data"
+
+  temporal:
+    image: temporalio/temporal:latest
+    depends_on:
+      temporal-init:
+        condition: service_completed_successfully
+    command: ["server", "start-dev", "--ip", "0.0.0.0", "--port", "7233", "--ui-port", "8233", "--db-filename", "/data/temporal.db"]
+    ports:
+      - "127.0.0.1:${TEMPORAL_PORT:-7233}:7233"
+      - "127.0.0.1:${TEMPORAL_UI_PORT:-8233}:8233"
+    volumes:
+      - quickstart-temporal-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "temporal operator cluster health --address 127.0.0.1:7233 >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  flows-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: api
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:${FLOWS_API_PORT:-4101}:3000"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "3000"
+      DATABASE_URL: "postgresql://flows_app:${FLOWS_APP_PASSWORD:?Set FLOWS_APP_PASSWORD in .env}@postgres:5432/archway_flows"
+      ARCHWAY_FLOWS_ORG_ID: "${ARCHWAY_FLOWS_ORG_ID:-org_demo}"
+      ARCHWAY_FLOWS_INGRESS_ORG_SLUG: "${ARCHWAY_FLOWS_INGRESS_ORG_SLUG:-demo}"
+      ARCHWAY_FLOWS_TOKEN: "${ARCHWAY_FLOWS_TOKEN:?Set ARCHWAY_FLOWS_TOKEN in .env}"
+      ARCHWAY_FLOWS_WEBHOOK_SECRET: "${ARCHWAY_FLOWS_WEBHOOK_SECRET:?Set ARCHWAY_FLOWS_WEBHOOK_SECRET in .env}"
+      ARCHWAY_FLOWS_LEDGER_WEBHOOK_SECRET: "${ARCHWAY_FLOWS_LEDGER_WEBHOOK_SECRET:-}"
+      ARCHWAY_FLOWS_INTERNAL_SECRET: "${ARCHWAY_FLOWS_INTERNAL_SECRET:?Set ARCHWAY_FLOWS_INTERNAL_SECRET in .env}"
+      ARCHWAY_FLOWS_BRIDGE_URL: "http://flows-worker:7234"
+      ARCHWAY_FLOWS_BRIDGE_SECRET: "${ARCHWAY_FLOWS_BRIDGE_SECRET:?Set ARCHWAY_FLOWS_BRIDGE_SECRET in .env}"
+      ARCHWAY_FLOWS_RATE_LIMIT_CAPACITY: "${ARCHWAY_FLOWS_RATE_LIMIT_CAPACITY:-120}"
+      ARCHWAY_FLOWS_RATE_LIMIT_REFILL_PER_SEC: "${ARCHWAY_FLOWS_RATE_LIMIT_REFILL_PER_SEC:-20}"
+      ARCHWAY_FLOWS_CEILING_MAX_RUNS_PER_DAY: "${ARCHWAY_FLOWS_CEILING_MAX_RUNS_PER_DAY:-}"
+      ARCHWAY_FLOWS_CEILING_MAX_RUNS_PER_MONTH: "${ARCHWAY_FLOWS_CEILING_MAX_RUNS_PER_MONTH:-}"
+      ARCHWAY_FLOWS_CEILING_MAX_STEPS_PER_MONTH: "${ARCHWAY_FLOWS_CEILING_MAX_STEPS_PER_MONTH:-}"
+      ARCHWAY_FLOWS_CEILING_MAX_CONCURRENT_RUNS: "${ARCHWAY_FLOWS_CEILING_MAX_CONCURRENT_RUNS:-}"
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:3000/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  flows-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: worker
+    depends_on:
+      flows-api:
+        condition: service_healthy
+      temporal:
+        condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - quickstart-blobs:/var/lib/archway-flows/blobs
+    environment:
+      RUST_LOG: "${RUST_LOG:-info}"
+      TEMPORAL_ADDRESS: "temporal:7233"
+      TEMPORAL_NAMESPACE: "${TEMPORAL_NAMESPACE:-default}"
+      TEMPORAL_TASK_QUEUE: "${TEMPORAL_TASK_QUEUE:-archway-flows}"
+      ARCHWAY_FLOWS_API_URL: "http://flows-api:3000"
+      ARCHWAY_FLOWS_BRIDGE_BIND: "0.0.0.0:7234"
+      ARCHWAY_FLOWS_INTERNAL_SECRET: "${ARCHWAY_FLOWS_INTERNAL_SECRET:?Set ARCHWAY_FLOWS_INTERNAL_SECRET in .env}"
+      ARCHWAY_FLOWS_BRIDGE_SECRET: "${ARCHWAY_FLOWS_BRIDGE_SECRET:?Set ARCHWAY_FLOWS_BRIDGE_SECRET in .env}"
+      ARCHWAY_FLOWS_BLOB_DIR: "/var/lib/archway-flows/blobs"
+      ARCHWAY_FLOWS_SINGLE_TENANT_DEV: "${ARCHWAY_FLOWS_SINGLE_TENANT_DEV:-1}"
+      ARCHWAY_FLOWS_CONNECT_BINDINGS: "${ARCHWAY_FLOWS_CONNECT_BINDINGS:-}"
+      ARCHWAY_CONNECT_URL: "${ARCHWAY_CONNECT_URL:-}"
+      ARCHWAY_CONNECT_TOKEN: "${ARCHWAY_CONNECT_TOKEN:-}"
+      ACTION_LEDGER_URL: "${ACTION_LEDGER_URL:?Set ACTION_LEDGER_URL in .env}"
+      ACTION_LEDGER_API_KEY: "${ACTION_LEDGER_API_KEY:?Set ACTION_LEDGER_API_KEY in .env}"
+      ARCHWAY_FLOWS_WORKER_THREADS: "${ARCHWAY_FLOWS_WORKER_THREADS:-4}"
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/7234 && printf \"GET /healthz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && grep -q \"ok.:true\" <&3'"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  flows-studio:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: studio
+    depends_on:
+      flows-api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${FLOWS_STUDIO_PORT:-4102}:4102"
+    environment:
+      ARCHWAY_FLOWS_API_URL: "http://flows-api:3000"
+      ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY: "1"
+      ARCHWAY_FLOWS_TOKEN: "${ARCHWAY_FLOWS_TOKEN:?Set ARCHWAY_FLOWS_TOKEN in .env}"
+      ACTION_LEDGER_PUBLIC_URL: "${ACTION_LEDGER_PUBLIC_URL:-}"
+      CONNECT_CONSOLE_PUBLIC_URL: "${CONNECT_CONSOLE_PUBLIC_URL:-}"
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:4102/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  quickstart-pg-data:
+  quickstart-temporal-data:
+  quickstart-blobs:

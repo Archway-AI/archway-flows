@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { HttpWorkflowStarter, verifyInternalSignature } from '../dist/index.js';
+import { HttpWorkflowStarter, verifyInternalSignature, WorkflowBridgeError } from '../dist/index.js';
 
 test('HTTP starter signs the exact snapshot and preserves duplicate starts', async () => {
   const authSecret = 'test-internal';
@@ -100,5 +100,40 @@ test('HTTP starter signs decision signals using the worker wire contract', async
       return new Response(null, { status: 204 });
     } });
     await starter.signalDecision({ workflowId: 'workflow/one:é', orgId: 'org', actionId: 'action', decision, warrantToken: 'war_v1.example', reason: 'reason', decidedAt: 'ignored' });
+  }
+});
+
+test('HTTP starter classifies ambiguous 5xx and headerless errors fail-closed', async () => {
+  const req = {
+    orgId: 'org', workflowId: 'org:slug:1', flowId: 'flow', flowSlug: 'slug',
+    flowVersionId: 'version', runRecordId: 'rec', triggerEventId: 'evt', event: {},
+  };
+  const cases: Array<{ status: number; headers?: Record<string, string>; expected: boolean; started?: boolean }> = [
+    { status: 502, expected: false, started: false },
+    { status: 503, expected: false, started: false },
+    { status: 504, expected: false, started: false },
+    { status: 422, expected: false, started: false },
+    { status: 422, headers: { 'x-archway-workflow-not-started': '1' }, expected: true, started: false },
+    { status: 400, expected: true, started: false },
+    { status: 401, expected: true, started: false },
+    { status: 403, expected: true, started: false },
+    { status: 413, expected: true, started: false },
+    { status: 403, headers: { 'x-archway-workflow-started': '1' }, expected: false, started: true },
+    { status: 504, headers: { 'x-archway-workflow-started': '1' }, expected: false, started: true },
+  ];
+  for (const tc of cases) {
+    const starter = new HttpWorkflowStarter({
+      url: 'http://bridge/',
+      authSecret: 'secret',
+      async fetch() { return new Response(null, { status: tc.status, headers: tc.headers }); },
+    });
+    await assert.rejects(
+      starter.startWorkflow(req),
+      (err: unknown) =>
+        err instanceof WorkflowBridgeError &&
+        err.status === tc.status &&
+        err.confirmedNotStarted === tc.expected &&
+        err.confirmedStarted === (tc.started ?? false),
+    );
   }
 });

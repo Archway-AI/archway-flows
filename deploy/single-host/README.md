@@ -1,0 +1,95 @@
+# Single-Host Deployment for Archway Flows
+
+This directory ships hardened systemd unit files and an atomic nightly backup script for running Archway Flows on a single Linux host (Ubuntu 24.04 or Debian 12+) alongside Postgres 18 and Temporal.
+
+## Prerequisites
+
+- Postgres 18 with the control plane migrations applied (`sql/0001_init.sql`, `sql/0002_phase1_runtime.sql`, `sql/0003_phase4_quotas_audit.sql`, `sql/setup-app-role.sql`, and `sql/setup-backup-role.sql`).
+- A Temporal namespace (Temporal Cloud or a local Temporal server).
+- Node.js 24 LTS (`>=24.0.0`) and the compiled `flows-worker` release binary installed at `/usr/local/bin/flows-worker`.
+- Optional: `age` installed on `PATH` if enabling at-rest backup encryption via `BACKUP_AGE_RECIPIENT`.
+
+## Setup Steps
+
+1. Create isolated system accounts and groups (one per service plus a dedicated `flows-blobs` group so `flows-backup` can read blobs without accessing `worker.env`):
+
+```sh
+sudo groupadd --system flows-blobs
+for svc in flows-api flows-worker flows-studio flows-backup; do
+  sudo groupadd --system "$svc"
+  sudo useradd --system --gid "$svc" --home-dir /var/lib/archway-flows --shell /usr/sbin/nologin "$svc"
+done
+sudo install -d -o flows-worker -g flows-blobs -m 2750 /var/lib/archway-flows /var/lib/archway-flows/blobs
+sudo install -d -o flows-backup -g flows-backup -m 0700 /var/backups/archway-flows
+sudo install -d -o root -g root -m 0755 /etc/archway-flows
+```
+
+2. Build the repository in `/opt/archway-flows` and install the Rust worker binary:
+
+```sh
+cd /opt/archway-flows
+pnpm install --frozen-lockfile
+pnpm -r build
+cargo build --release --locked -p flows-worker --bin flows-worker
+sudo install -m 0755 target/release/flows-worker /usr/local/bin/flows-worker
+sudo chmod 0755 /opt/archway-flows/deploy/single-host/backup.sh
+```
+
+3. Generate database credentials once into root-only shell variables and bootstrap Postgres 18 (`flows_app` for runtime, `flows_backup` for read-only cross-tenant dumps):
+
+```sh
+umask 077
+FLOWS_APP_PASSWORD="$(openssl rand -hex 24)"
+FLOWS_BACKUP_PASSWORD="$(openssl rand -hex 24)"
+export FLOWS_APP_PASSWORD FLOWS_BACKUP_PASSWORD
+
+psql "$ADMIN_DATABASE_URL" -q -v ON_ERROR_STOP=1 <<'SQL'
+BEGIN;
+SELECT pg_advisory_xact_lock(hashtextextended('archway-flows:schema-bootstrap', 0));
+\i /opt/archway-flows/sql/0001_init.sql
+\i /opt/archway-flows/sql/0002_phase1_runtime.sql
+\i /opt/archway-flows/sql/0003_phase4_quotas_audit.sql
+\getenv app_password FLOWS_APP_PASSWORD
+SELECT set_config('flows.app_role', 'flows_app', true) IS NOT NULL AS role_set,
+       set_config('flows.app_password', :'app_password', true) IS NOT NULL AS password_set;
+\i /opt/archway-flows/sql/setup-app-role.sql
+\getenv backup_password FLOWS_BACKUP_PASSWORD
+SELECT set_config('flows.backup_role', 'flows_backup', true) IS NOT NULL AS backup_role_set,
+       set_config('flows.backup_password', :'backup_password', true) IS NOT NULL AS backup_password_set;
+\i /opt/archway-flows/sql/setup-backup-role.sql
+COMMIT;
+SQL
+```
+
+4. Provision the four least-privilege environment files (see `deploy/single-host/flows.env.example` for every key):
+
+```sh
+sudo install -o root -g flows-api -m 0640 /dev/null /etc/archway-flows/api.env
+sudo install -o root -g flows-worker -m 0640 /dev/null /etc/archway-flows/worker.env
+sudo install -o root -g flows-studio -m 0640 /dev/null /etc/archway-flows/studio.env
+sudo install -o flows-backup -g flows-backup -m 0600 /dev/null /etc/archway-flows/backup.env
+```
+
+Write `DATABASE_URL=postgresql://flows_app:${FLOWS_APP_PASSWORD}@127.0.0.1:5432/archway_flows` into `/etc/archway-flows/api.env` and `BACKUP_DATABASE_URL=postgresql://flows_backup:${FLOWS_BACKUP_PASSWORD}@127.0.0.1:5432/archway_flows` into `/etc/archway-flows/backup.env`, then `unset FLOWS_APP_PASSWORD FLOWS_BACKUP_PASSWORD`. Never share `api.env`, `worker.env`, or `backup.env` with `flows-studio.service`.
+
+5. Install and enable the systemd units:
+
+```sh
+sudo cp /opt/archway-flows/deploy/single-host/*.service /opt/archway-flows/deploy/single-host/*.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now flows-api.service flows-worker@1.service flows-studio.service flows-backup.timer
+```
+
+## Scaling Workers on One Host
+
+Start additional worker instances with `systemctl enable --now flows-worker@{1..4}` (valid range: `1..=64`). Instance `i` binds its internal HTTP bridge to `127.0.0.1:$((7233 + i))` and shares `/var/lib/archway-flows/blobs` (`2750 flows-worker:flows-blobs`). Point `ARCHWAY_FLOWS_BRIDGE_URL` to `http://127.0.0.1:7234` or a local upstream load balancer across active instances.
+
+## Backups and Restore
+
+`flows-backup.timer` runs `/opt/archway-flows/deploy/single-host/backup.sh` nightly at `03:30 UTC` (plus up to 10 minutes of jitter). Each run stages the Postgres dump and blob archive in a temporary directory, validates both archives (`pg_restore --list` and `tar -tzf`), optionally encrypts them with `age` when `BACKUP_AGE_RECIPIENT` is set, writes `SHA256SUMS`, atomically moves the verified backup set to `/var/backups/archway-flows/backup-<timestamp>`, and prunes sets older than `BACKUP_RETENTION_DAYS` (14 days) only after publication succeeds.
+
+Verify backups periodically by restoring into an isolated Postgres 18 database and checking row counts across multiple organizations:
+
+```sh
+pg_restore --clean --if-exists --dbname="$RESTORE_DATABASE_URL" /var/backups/archway-flows/backup-<timestamp>/postgres-<timestamp>.dump
+```

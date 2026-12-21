@@ -1,12 +1,23 @@
 'use client';
 
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { FlowsStudioWorkspace, type StudioQueryState } from '../../components/FlowsStudioWorkspace';
-import { standaloneDataSource } from '../../lib/standalone-catalog';
+import { getStudioDataSource } from '../../lib/studio-data-source';
 import type { StudioFlow } from '../../lib/types';
 
-export function StandaloneWorkspace({ slug }: { slug: string }) {
+export function StandaloneWorkspace({
+  slug,
+  apiEnabled = false,
+  actionLedgerUrl,
+  connectConsoleUrl,
+}: {
+  slug: string;
+  apiEnabled?: boolean;
+  actionLedgerUrl?: string;
+  connectConsoleUrl?: string;
+}) {
+  const dataSource = useMemo(() => getStudioDataSource(apiEnabled), [apiEnabled]);
   const [flow, setFlow] = useState<StudioFlow>();
   const [error, setError] = useState<string>();
   const [attempt, setAttempt] = useState(0);
@@ -18,7 +29,7 @@ export function StandaloneWorkspace({ slug }: { slug: string }) {
     let live = true;
     setFlow(undefined);
     setError(undefined);
-    standaloneDataSource.getFlow(slug).then(
+    dataSource.getFlow(slug).then(
       value => {
         if (live) setFlow(value);
       },
@@ -31,7 +42,7 @@ export function StandaloneWorkspace({ slug }: { slug: string }) {
     return () => {
       live = false;
     };
-  }, [slug, attempt]);
+  }, [slug, attempt, dataSource]);
 
   const handleQueryChange = useCallback(
     (query: Partial<StudioQueryState>) => {
@@ -74,9 +85,9 @@ export function StandaloneWorkspace({ slug }: { slug: string }) {
   return (
     <FlowsStudioWorkspace
       initialFlow={flow}
-      dataSource={standaloneDataSource}
-      actionLedgerUrl={process.env.NEXT_PUBLIC_ACTION_LEDGER_URL}
-      connectConsoleUrl={process.env.NEXT_PUBLIC_CONNECT_CONSOLE_URL}
+      dataSource={dataSource}
+      actionLedgerUrl={actionLedgerUrl}
+      connectConsoleUrl={connectConsoleUrl}
       initialQuery={{
         tab: params.get('tab') ?? undefined,
         mode: params.get('mode') ?? undefined,

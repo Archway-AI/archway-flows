@@ -1,0 +1,32 @@
+# Changelog
+
+All notable changes to Archway Flows are documented in this file.
+
+## [0.1.0] - 2026-12-20
+
+### Phase 0: Core Engine, Postgres 18 RLS, and Temporal Proof
+- Added zero-I/O deterministic Rust kernel (`crates/flows-kernel`) compiled to native and WebAssembly (`packages/kernel-wasm`) with Flow IR parsing, 11 publish-time static checks, Connections-compatible Filter AST evaluation, `$expr` evaluation, RFC 8785 canonical JSON, and `connect-tool-digest/v1`.
+- Added Postgres 18 `FORCE ROW LEVEL SECURITY` schema (`sql/0001_init.sql`, `sql/setup-app-role.sql`) and typed repositories (`packages/db`).
+- Added Hono control plane (`apps/api`) with signed Connections ingress, signed webhooks, immutable flow versioning, and Action Ledger `v0.2` approval webhook handling.
+- Added Rust Temporal worker (`crates/flows-worker`) using `temporalio-sdk`, `rmcp`, and Action Ledger warrant verification.
+- Added `archway.flows.config.v1` GitOps engine (`packages/config`) and `archway-flows` CLI (`packages/cli`).
+
+### Phase 1: Durable Control Flow, Data Shaping, HTTP, and Estate Extensions
+- Added durable `wait`, `hold_until`, `branch`, `switch`, `parallel`, `merge`, `for_each`, `subflow`, `errorFlowSlug`, Temporal Schedules with transactional outbox delivery, consent withdrawal signaling, and safe step-level replay (`sql/0002_phase1_runtime.sql`).
+- Added deterministic data shaping (`transform`, `split_out`, `aggregate`, `sort`, `limit`, `dedupe`, `compare_datasets`), 64 KiB payload externalization (`$blobRef`), and tenant-scoped `FlowStateKv` (`crates/flows-data`).
+- Added SSRF-hardened HTTP client with DNS pinning, redirect validation, response byte caps, and pagination (`crates/flows-http`).
+- Added `archway.flow-extension.v1` registry, 6 estate extension manifests (`commerce`, `subscriptions`, `reviews`, `campaigns`, `convert`, `helpdesk`), `POST /v1/mcp` JSON-RPC bridge, and Console OAuth 2.1 JWKS verification (`packages/extensions`).
+
+### Phase 2: Sandboxed Code, Bounded Agents, Isolated CLI Runner, and Rate Limiting
+- Added `#![forbid(unsafe_code)]` `wasmi` WebAssembly sandbox (`crates/flows-sandbox`) with fuel, memory, and wall-clock caps.
+- Added bounded TypeScript agent worker (`packages/agent-worker`) with `allowedTools` allowlists, read-only default policy, self-approval blocks, `outputSchema` validation, and Langfuse-compatible OpenTelemetry GenAI spans.
+- Added opt-in Linux-isolated CLI runner (`crates/flows-runner-archd`) requiring Action Ledger warrants, SHA-256 binary allowlists, `env_clear()`, Landlock, seccomp, and namespaces.
+- Added per-tenant concurrency, connector rate limits, route-class token buckets, and runtime performance optimizations (9.6x to 135x end-to-end speedup).
+
+### Phase 3: Flows Studio Visual Editor and Starter Catalog
+- Added Flows Studio (`apps/studio`) built on Next.js 16, React 19, `@archwayai/ui`, and `@xyflow/react` (MIT) with round-trip graph editing, `$expr` autocomplete, inline `pinData`, live `dry_run` trace inspection, GitOps config diffs, version rollback, and Console embedding (`FlowsStudioWorkspace`).
+- Added 12 validated starter templates across all 6 estate apps in `examples/templates/`.
+
+### Phase 4: Multi-Tenant Scale, Governance, and Turnkey OSS Self-Hosting
+- Added per-organization run and step quotas (`fl_org_quotas`), atomic daily and monthly usage metering (`fl_usage_meters`), three-tier RBAC (`owner`/`admin`, `editor`, `viewer`), and an immutable append-only audit log (`fl_audit_log`) with JSON and NDJSON export (`sql/0003_phase4_quotas_audit.sql`, `GET/PUT /v1/quotas`, `GET /v1/usage`, `GET /v1/audit/export`).
+- Added multi-stage `Dockerfile` (`api`, `worker`, `studio`), `compose.quickstart.yml`, `.env.example`, hardened systemd units and backup kit (`deploy/single-host/`), `console-app.manifest.json`, `agent-pack/`, production autoscaling runbook (`docs/OPERATIONS-AUTOSCALING.md`), and migration guides for Shopify Flow and n8n.

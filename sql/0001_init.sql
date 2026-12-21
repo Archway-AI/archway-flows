@@ -113,7 +113,7 @@ BEGIN
   RAISE EXCEPTION 'fl_config_revisions is append-only (cannot %)', TG_OP;
 END $$;
 DO $$ BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.fl_flow_versions'::regclass AND tgname = 'fl_flow_versions_immutable' AND NOT tgisinternal AND tgenabled IN ('O', 'A') AND tgfoid = 'public.fl_reject_immutable_change()'::regprocedure AND (tgtype & 127) = 27 AND tgqual IS NULL) THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.fl_flow_versions'::regclass AND tgname = 'fl_flow_versions_immutable' AND NOT tgisinternal AND tgenabled IN ('O', 'A') AND tgfoid = 'public.fl_reject_immutable_change()'::regprocedure AND (tgtype & 127) = 27 AND tgattr = ''::int2vector AND tgqual IS NULL) THEN
     DROP TRIGGER IF EXISTS fl_flow_versions_immutable ON public.fl_flow_versions;
     CREATE TRIGGER fl_flow_versions_immutable BEFORE UPDATE OR DELETE ON public.fl_flow_versions FOR EACH ROW EXECUTE FUNCTION public.fl_reject_immutable_change();
   END IF;
@@ -121,7 +121,7 @@ DO $$ BEGIN
     DROP TRIGGER IF EXISTS fl_flow_versions_no_truncate ON public.fl_flow_versions;
     CREATE TRIGGER fl_flow_versions_no_truncate BEFORE TRUNCATE ON public.fl_flow_versions FOR EACH STATEMENT EXECUTE FUNCTION public.fl_reject_immutable_change();
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.fl_config_revisions'::regclass AND tgname = 'fl_config_revisions_immutable' AND NOT tgisinternal AND tgenabled IN ('O', 'A') AND tgfoid = 'public.fl_reject_immutable_change()'::regprocedure AND (tgtype & 127) = 27 AND tgqual IS NULL) THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.fl_config_revisions'::regclass AND tgname = 'fl_config_revisions_immutable' AND NOT tgisinternal AND tgenabled IN ('O', 'A') AND tgfoid = 'public.fl_reject_immutable_change()'::regprocedure AND (tgtype & 127) = 27 AND tgattr = ''::int2vector AND tgqual IS NULL) THEN
     DROP TRIGGER IF EXISTS fl_config_revisions_immutable ON public.fl_config_revisions;
     CREATE TRIGGER fl_config_revisions_immutable BEFORE UPDATE OR DELETE ON public.fl_config_revisions FOR EACH ROW EXECUTE FUNCTION public.fl_reject_immutable_change();
   END IF;

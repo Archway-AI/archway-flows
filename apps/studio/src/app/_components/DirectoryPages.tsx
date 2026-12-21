@@ -3,11 +3,11 @@
 import Link from 'next/link';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { ExternalLink } from 'lucide-react';
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { ExtensionRegistry, listFlowTemplates } from '@archwayai/flows-extensions';
 import { buildActionLedgerUrl } from '../../lib/api-client';
 import { ensureBrowserBuffer } from '../../lib/browser-shims/ensure-buffer';
-import { standaloneDataSource } from '../../lib/standalone-catalog';
+import { getStudioDataSource } from '../../lib/studio-data-source';
 import type { ExtensionManifest, StudioFlow, StudioFlowSummary, StudioRun } from '../../lib/types';
 
 ensureBrowserBuffer();
@@ -98,11 +98,12 @@ interface FlowDirectoryEntry {
   status: string;
 }
 
-export function FlowsDirectory() {
+export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean }) {
+  const dataSource = useMemo(() => getStudioDataSource(apiEnabled), [apiEnabled]);
   const loadFlows = useCallback(async (): Promise<FlowDirectoryEntry[]> => {
     const [flows, summaries] = await Promise.all([
-      standaloneDataSource.listFlows(),
-      standaloneDataSource.listFlowSummaries(),
+      dataSource.listFlows(),
+      dataSource.listFlowSummaries(),
     ]);
     const statusBySlug = new Map<string, StudioFlowSummary>(
       summaries.map(summary => [summary.slug, summary]),
@@ -111,7 +112,7 @@ export function FlowsDirectory() {
       flow,
       status: statusBySlug.get(flow.slug)?.status ?? 'draft',
     }));
-  }, []);
+  }, [dataSource]);
 
   const [resource, retry] = useResource(loadFlows);
   const { search, setParam } = useUrlFilters();
@@ -127,11 +128,11 @@ export function FlowsDirectory() {
     if (cloningSlug) return;
     setCloningSlug(slug); setTemplateError('');
     try {
-      if (!standaloneDataSource.createFlowFromTemplate) throw new Error('Template cloning is unavailable');
-      const existing = new Set((await standaloneDataSource.listFlows()).map(flow => flow.slug));
+      if (!dataSource.createFlowFromTemplate) throw new Error('Template cloning is unavailable');
+      const existing = new Set((await dataSource.listFlowSummaries()).map(flow => flow.slug));
       let suffix = 2; let newSlug = `${slug.slice(0, 55)}-copy`;
       while (existing.has(newSlug)) newSlug = `${slug.slice(0, 52)}-copy-${suffix++}`;
-      const flow = await standaloneDataSource.createFlowFromTemplate(slug, newSlug, `${title} copy`);
+      const flow = await dataSource.createFlowFromTemplate(slug, newSlug, `${title} copy`);
       router.push(`/flows/${encodeURIComponent(flow.slug)}?mode=edit`);
     } catch (reason) { setTemplateError(reason instanceof Error ? reason.message : 'Unable to create flow'); } finally { setCloningSlug(null); }
   }
@@ -244,9 +245,16 @@ export function FlowsDirectory() {
   );
 }
 
-export function RunsDirectory({ actionLedgerUrl }: { actionLedgerUrl?: string }) {
+export function RunsDirectory({
+  apiEnabled = false,
+  actionLedgerUrl,
+}: {
+  apiEnabled?: boolean;
+  actionLedgerUrl?: string;
+}) {
+  const dataSource = useMemo(() => getStudioDataSource(apiEnabled), [apiEnabled]);
   const [resource, retry] = useResource(
-    useCallback(() => standaloneDataSource.listRuns(), []),
+    useCallback(() => dataSource.listRuns(), [dataSource]),
   );
   const { search, setParam } = useUrlFilters();
   const statusFilter = search.get('status') ?? '';
@@ -382,9 +390,10 @@ export function RunsDirectory({ actionLedgerUrl }: { actionLedgerUrl?: string })
   );
 }
 
-export function ExtensionsDirectory() {
+export function ExtensionsDirectory({ apiEnabled = false }: { apiEnabled?: boolean }) {
+  const dataSource = useMemo(() => getStudioDataSource(apiEnabled), [apiEnabled]);
   const [resource, retry] = useResource(
-    useCallback(() => standaloneDataSource.listExtensions(), []),
+    useCallback(() => dataSource.listExtensions(), [dataSource]),
   );
 
   return (

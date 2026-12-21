@@ -1,0 +1,31 @@
+{
+  "schema": "archway.permissions.v1",
+  "default_policy": "deny",
+  "allow": [
+    "flows_validate",
+    "flows_test_dry_run",
+    "flows_config_export",
+    "flows_config_plan",
+    "flows_runs_list",
+    "flows_quotas_read",
+    "flows_usage_read",
+    "flows_mcp_tools_list"
+  ],
+  "approval_gates": {
+    "flows_config_apply": {
+      "require_confirm": true,
+      "require_plan_hash": true,
+      "require_human_approval_on_high_risk": true
+    },
+    "flows_run_replay": {
+      "require_override_for_non_idempotent": true,
+      "require_human_approval_on_high_risk": true
+    }
+  },
+  "forbidden_patterns": [
+    "*",
+    "raw_secrets",
+    "self_approval",
+    "unpinned_connect_tool"
+  ]
+}

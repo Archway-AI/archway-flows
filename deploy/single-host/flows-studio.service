@@ -1,0 +1,32 @@
+[Unit]
+Description=Archway Flows Studio UI
+After=network-online.target flows-api.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=flows-studio
+Group=flows-studio
+WorkingDirectory=/opt/archway-flows/apps/studio
+# studio.env contains only ARCHWAY_FLOWS_API_URL, ARCHWAY_FLOWS_TOKEN, and public URLs.
+# Never grant Studio access to DATABASE_URL, internal HMAC secrets, or Action Ledger keys.
+EnvironmentFile=/etc/archway-flows/studio.env
+Environment=NODE_ENV=production
+Environment=NEXT_TELEMETRY_DISABLED=1
+ExecStart=/usr/bin/node /opt/archway-flows/apps/studio/node_modules/next/dist/bin/next start -H 127.0.0.1 -p 4102
+Restart=always
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=30
+NoNewPrivileges=true
+CapabilityBoundingSet=
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+UMask=0077
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

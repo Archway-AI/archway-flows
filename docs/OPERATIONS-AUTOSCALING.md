@@ -1,0 +1,79 @@
+# Operations and Autoscaling Runbook
+
+This runbook covers scaling, shared blob storage, multi-tenant quota management, and backup recovery for production Archway Flows deployments.
+
+## 1. Service Topology and Task Queues
+
+Archway Flows separates stateless HTTP ingress from durable Temporal execution across five services:
+
+| Component | Runtime | Scaling Axis | Queue / Binding |
+|---|---|---|---|
+| `flows-api` | Node.js 24 (Hono) | Horizontal replicas behind TLS reverse proxy | HTTP `127.0.0.1:4101` (container port `3000`) |
+| `flows-worker` | Rust (`temporalio-sdk`, `wasmi`, `rmcp`) | Horizontal replicas per Temporal task queue | `TEMPORAL_TASK_QUEUE` (default `archway-flows`), bridge `127.0.0.1:7234` |
+| `flows-agent` | Node.js 24 (`@archwayai/flows-agent-worker`) | Independent replica pool sized to LLM concurrency | Signed HTTP endpoint (`ARCHWAY_FLOWS_AGENT_WORKER_URL`) or `flows-agent` queue |
+| `flows-runner-archd` | Rust (Linux 6.x/7.x Landlock + seccomp) | Per-org dedicated runner pool | Dedicated queue `flows-runner-<org_id>` |
+| `flows-studio` | Next.js 16 | Stateless SSR replicas | HTTP `127.0.0.1:4102` |
+
+Never run `flows-runner-archd` on a shared multi-tenant queue. Assign each tenant with `cli` node privileges its own `flows-runner-<org_id>` task queue and dedicated host or container boundary.
+
+## 2. Autoscaling Signals
+
+### `flows-worker`
+- Scale out when Temporal `temporal_workflow_task_schedule_to_start_latency` exceeds 100 ms (p95) or `temporal_activity_schedule_to_start_latency` exceeds 250 ms (p95).
+- Keep worker CPU utilization below 70% so `wasmi` `code` nodes and Rust `flows-data` shaping activities do not starve workflow pollers.
+- Tune Tokio thread concurrency via `ARCHWAY_FLOWS_WORKER_THREADS` (`1..=64`).
+
+### `flows-api`
+- Scale out when CPU exceeds 65% or p99 ingress latency exceeds 50 ms.
+- `flows-api` coordinates schedule outbox drains across replicas using a lease in `fl_state_kv` (`_schedule_outbox_lease`, 30 s TTL renewed per schedule operation).
+- Configure per-tenant ingress token buckets via `ARCHWAY_FLOWS_RATE_LIMIT_CAPACITY` and `ARCHWAY_FLOWS_RATE_LIMIT_REFILL_PER_SEC`.
+
+### `flows-agent`
+- Scale horizontally on active LLM session concurrency.
+- Isolate `flows-agent` egress to allowlisted LLM providers and Archway Connect only.
+
+## 3. Shared Durable Blob Storage and Reference-Aware GC
+
+`flows-worker` externalizes node outputs larger than 64 KiB (`DEFAULT_EXTERNALIZE_THRESHOLD_BYTES`) into `ARCHWAY_FLOWS_BLOB_DIR` using atomic temp-file writes under `<ARCHWAY_FLOWS_BLOB_DIR>/<sha256_hex(org_id)>/<storage_key>`.
+
+- All `flows-worker` replicas serving the same Temporal task queue must mount the same durable volume (RWX PersistentVolumeClaim, Amazon EFS, or NFSv4 with POSIX atomic rename).
+- `flows-worker` refuses to start without `ARCHWAY_FLOWS_BLOB_DIR` unless `ARCHWAY_FLOWS_ALLOW_IN_MEMORY_BLOBS=1` (ephemeral dev only) or `ARCHWAY_FLOWS_SINGLE_TENANT_DEV=1` is explicitly set.
+- Keep `ARCHWAY_FLOWS_BLOB_DIR` permissions at `2750` owned by `flows-worker:flows-blobs` so `flows-backup` (via `SupplementaryGroups=flows-blobs`) can read blobs without write access and without gaining read access to `/etc/archway-flows/worker.env` (`0640 root:flows-worker`).
+- **Do not prune blobs solely by file modification time (`mtime`).** Temporal's namespace retention applies only to *closed* executions; an open workflow waiting on a long `wait`, `hold_until`, or `approval` timer can reference a blob created weeks earlier.
+- Run garbage collection as a reference-aware sweep: keep every blob referenced by (1) any open Temporal workflow or active `fl_runs` row (`pending`, `queued`, `running`, `waiting`, `waiting_approval`), (2) any retained `fl_run_steps.output_blob_ref` eligible for replay, and (3) your active backup recovery window. Delete only unreferenced keys older than a safety grace margin (at least 24 hours past the newest backup).
+
+## 4. PostgreSQL 18 Sizing and Connection Pooling
+
+- Run PostgreSQL 18 or newer.
+- Apply `sql/0001_init.sql`, `sql/0002_phase1_runtime.sql`, `sql/0003_phase4_quotas_audit.sql`, `sql/setup-app-role.sql`, and `sql/setup-backup-role.sql` using a privileged bootstrap role.
+- Run `flows-api` exclusively as the non-privileged `flows_app` role (`NOSUPERUSER NOBYPASSRLS`). `assertNonPrivilegedRuntimeRole` fails startup if `flows_app` owns `fl_flows` or holds `UPDATE`, `DELETE`, or `TRUNCATE` privileges on `fl_flow_versions`, `fl_config_revisions`, or `fl_audit_log`.
+- `withOrgTx` uses `SET LOCAL app.org_id` inside explicit transactions, which is safe behind PgBouncer in `transaction` pooling mode.
+- Keep `pg_stat_statements` enabled and monitor:
+  - `idx_fl_runs_active_org` for concurrent-run quota accounting.
+  - `fl_runs_flow_started_idx` for run list queries.
+  - `idx_fl_runs_active_person_withdrawal` for consent withdrawal lookups.
+  - `idx_fl_runs_retryable_event` for Connections ingress redelivery checks.
+  - `fl_audit_log_org_created_idx` for paginated audit log exports.
+- Archive completed `fl_runs` and `fl_run_steps` rows past your retention window using a scheduled maintenance job running as the schema owner. Never grant `UPDATE`, `DELETE`, or `TRUNCATE` on `fl_flow_versions`, `fl_config_revisions`, or `fl_audit_log` to `flows_app`.
+
+## 5. Multi-Tenant Quotas, Ceilings, and Metering
+
+Every organization receives default limits unless adjusted:
+- `max_runs_per_day`: 10,000
+- `max_runs_per_month`: 250,000
+- `max_steps_per_month`: 5,000,000
+- `max_concurrent_runs`: 250
+
+Quota enforcement rules:
+- Run claims across webhooks, Connections ingress, poll triggers, MCP invocations, replays, scheduled runs (`/internal/runs/register`), and error handlers execute under a per-organization `pg_advisory_xact_lock` with uniform lock ordering (`day` then `month`).
+- Failed workflow starts (`start_failed`) and reaped stale `pending` rows (> 300 s) automatically refund daily and monthly run counters inside the state-transition transaction.
+- Step metering charges once per unique `(org_id, run_record_id, node_id, attempt)` insertion (`xmax = 0`); repeated non-terminal updates (such as `waiting` -> `succeeded`) do not double-charge.
+- Tenant `owner` and `admin` actors can lower their own limits via `PUT /v1/quotas` up to the operator ceiling (`ARCHWAY_FLOWS_CEILING_MAX_*` or their current operator-allocated limit). Raising an organization above the operator ceiling requires an internally signed platform request to `PUT /internal/orgs/:orgId/quotas`.
+- Inspect usage via `GET /v1/usage?days=30` and export immutable audit trails via `GET /v1/audit/export?format=ndjson` with microsecond keyset pagination (`cursor`, `has_more`, `X-Next-Cursor`).
+
+## 6. Backup and Disaster Recovery
+
+1. **PostgreSQL:** Provision the dedicated read-only `flows_backup` role (`sql/setup-backup-role.sql`, `NOSUPERUSER BYPASSRLS`, `pg_read_all_data`, `default_transaction_read_only = on`) so `pg_dump --format=custom` captures all tenants across `FORCE ROW LEVEL SECURITY` tables without holding schema-owner privileges. Run `deploy/single-host/backup.sh` nightly via `flows-backup.timer` (`03:30 UTC`) and pair with continuous WAL archiving (pgBackRest or managed PITR) for RPO <= 5 minutes. Set `BACKUP_AGE_RECIPIENT` to encrypt backup dumps and blob archives at rest with `age`.
+2. **Temporal:** On Temporal Cloud, enable namespace replication and archival. On self-hosted Temporal, back up the Temporal persistence database on the same schedule as Flows PostgreSQL. (The `compose.quickstart.yml` Temporal service uses an embedded SQLite file on a named volume for local durability; do not use `start-dev` for multi-node production.)
+3. **Blob directory:** `deploy/single-host/backup.sh` stages, validates (`tar -tzf`), checksums (`SHA256SUMS`), and atomically publishes blob archives alongside each Postgres dump before pruning prior backup sets. Keep permissions at `2750` owned by `flows-worker:flows-blobs`.
+4. **Restore drill:** Restore PostgreSQL into an isolated database, verify row counts across multiple organizations, verify `SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname LIKE 'fl_%'`, verify `flows_app` cannot read rows without `app.org_id`, and run `archway-flows test <flow.json> --dry-run`.
