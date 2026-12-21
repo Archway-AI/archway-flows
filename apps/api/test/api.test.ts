@@ -506,6 +506,18 @@ test('schedule outbox retries after bridge failure even when config diff is empt
         kv.set(`${args[1]}:${args[2]}`, JSON.parse(String(args[3])));
         return { rows: [], rowCount: 1 };
       }
+      if (sql.startsWith('UPDATE fl_state_kv')) {
+        const leaseKey = `${args[0]}:lock`;
+        const current = kv.get(leaseKey) as { owner?: string } | undefined;
+        if (current?.owner === args[1]) return { rows: [{ key: 'lock' }], rowCount: 1 };
+        return { rows: [], rowCount: 0 };
+      }
+      if (sql.startsWith('SELECT key FROM fl_state_kv')) {
+        const leaseKey = `${args[0]}:lock`;
+        const current = kv.get(leaseKey) as { owner?: string } | undefined;
+        if (current?.owner === args[1]) return { rows: [{ key: 'lock' }], rowCount: 1 };
+        return { rows: [], rowCount: 0 };
+      }
       if (sql.startsWith('SELECT key,value_json FROM fl_state_kv WHERE namespace=')) {
         const prefix = `${args[0]}:`;
         const rows = [...kv.entries()].filter(([k]) => k.startsWith(prefix)).map(([k, v]) => ({ key: k.slice(prefix.length), value_json: v }));
@@ -611,7 +623,7 @@ test('consent withdrawal signals pending and waiting_approval runs and eager sta
 });
 
 test('sync webhook 204 strips body, step callback clears start_failed finished_at, and signed webhook retries after 503', async () => {
-  const dedupe = new Map<string, { nonce: string }>();
+  const dedupe = new Map<string, { state?: string; nonce: string }>();
   const runRows = new Map<string, { id: string; workflow_id: string; status: string; finished_at: string | null; error_summary: string | null }>();
   let stepUpdateSql = '';
   let failSyncOnce = true;
@@ -626,6 +638,15 @@ test('sync webhook 204 strips body, step callback clears start_failed finished_a
         if (dedupe.has(key)) return { rows: [], rowCount: 0 };
         dedupe.set(key, JSON.parse(String(args[2])));
         return { rows: [{ dedupe_key: key }], rowCount: 1 };
+      }
+      if (sql.startsWith("SELECT metadata_json FROM fl_dedupe_keys WHERE scope='webhook_signature'")) {
+        const entry = dedupe.get(String(args[0]));
+        return { rows: entry ? [{ metadata_json: entry }] : [] };
+      }
+      if (sql.startsWith('UPDATE fl_dedupe_keys SET metadata_json=')) {
+        const key = String(args[0]);
+        if (dedupe.get(key)?.nonce === String(args[1])) dedupe.set(key, JSON.parse(String(args[2])));
+        return { rows: [], rowCount: 1 };
       }
       if (sql.startsWith('DELETE FROM fl_dedupe_keys')) {
         const key = String(args[0]);
@@ -664,7 +685,7 @@ test('sync webhook 204 strips body, step callback clears start_failed finished_a
       if (sql.includes('FROM fl_runs')) {
         return { rows: [{ id: String(args[0]), flow_id: 'f1', flow_version_id: 'v1', workflow_id: 'org:hook204:1', run_id: String(args[0]), status: 'start_failed', error_summary: 'Workflow start failed', is_error_handler: false }] };
       }
-      if (sql.startsWith('INSERT INTO fl_run_steps')) return { rows: [{ id: 'step-1' }] };
+      if (sql.startsWith('INSERT INTO fl_run_steps')) return { rows: [{ id: 'step-1', duration_ms: '42000' }] };
       if (sql.includes('SET status=COALESCE($2,status)')) {
         stepUpdateSql = sql;
         return { rows: [{ status: 'running', error_summary: null }] };
@@ -714,5 +735,7 @@ test('sync webhook 204 strips body, step callback clears start_failed finished_a
     body: stepBody,
   });
   assert.equal(stepRes.status, 200);
-  assert.match(stepUpdateSql, /WHEN \$2 IN \('running','waiting','waiting_approval','queued'\) THEN NULL/);
+  const stepJson = await stepRes.json() as { duration_ms: unknown };
+  assert.strictEqual(stepJson.duration_ms, 42000);
+  assert.match(stepUpdateSql, /WHEN \$2 IN \('running','waiting','waiting_approval','queued','succeeded'\) THEN NULL/);
 });

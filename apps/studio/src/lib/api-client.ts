@@ -44,7 +44,9 @@ function apiRun(row: ApiRecord): StudioRun {
   return { id: String(row.id ?? row.run_record_id ?? row.run_id ?? ''), flowSlug: String(row.flow_slug ?? ''), status: String(row.status ?? 'pending'), ...(startedAt ? { startedAt } : {}), ...(finishedAt ? { finishedAt } : {}), ...(Number.isFinite(elapsed) && elapsed >= 0 ? { durationMs: elapsed } : {}), ...(str(row.error_summary) ? { errorSummary: String(row.error_summary) } : {}) };
 }
 function apiStep(row: ApiRecord): StudioRunStep {
-  const started = str(row.started_at); const finished = str(row.finished_at); const duration = typeof row.duration_ms === 'number' ? row.duration_ms : started && finished ? Date.parse(finished) - Date.parse(started) : NaN;
+  const started = str(row.started_at); const finished = str(row.finished_at);
+  const parsedDuration = typeof row.duration_ms === 'number' ? row.duration_ms : typeof row.duration_ms === 'string' && /^\d+$/.test(row.duration_ms) ? Number(row.duration_ms) : NaN;
+  const duration = Number.isFinite(parsedDuration) ? parsedDuration : started && finished ? Date.parse(finished) - Date.parse(started) : NaN;
   return { nodeId: String(row.node_id ?? ''), status: String(row.status ?? ''), ...(row.input_json !== undefined ? { input: row.input_json } : {}), ...(row.output_json !== undefined ? { output: row.output_json } : {}), ...(Number.isFinite(duration) && duration >= 0 ? { durationMs: duration } : {}), ...(str(row.ledger_action_id) ? { actionId: String(row.ledger_action_id) } : {}), ...(str(row.ledger_receipt_id) ? { receiptId: String(row.ledger_receipt_id) } : {}), ...(str(row.error_summary) ? { error: String(row.error_summary) } : {}) };
 }
 export interface FlowsApiClientOptions { baseUrl: string; token?: string | (() => string | Promise<string>); fetch?: Fetch }

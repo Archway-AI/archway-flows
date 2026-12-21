@@ -149,6 +149,14 @@ pub struct RegisterRunInput {
     pub trigger_payload: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub person_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_run_record_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_on_withdrawal: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -798,15 +806,21 @@ impl FlowActivities {
         input: RegisterRunInput,
     ) -> Result<String, ActivityError> {
         let info = ctx.info();
-        let workflow_id = info
+        let workflow_id = input
             .workflow_id
             .as_deref()
             .filter(|id| !id.trim().is_empty())
+            .or_else(|| info.workflow_id.as_deref().filter(|id| !id.trim().is_empty()))
             .ok_or_else(|| failure("INVALID_ARGS", true))?;
-        let run_id = info
-            .workflow_run_id
+        let run_id = input
+            .run_id
             .as_deref()
             .filter(|id| !id.trim().is_empty())
+            .or_else(|| {
+                info.workflow_run_id
+                    .as_deref()
+                    .filter(|id| !id.trim().is_empty())
+            })
             .ok_or_else(|| failure("INVALID_ARGS", true))?;
         self.control_plane
             .register_run(
@@ -818,6 +832,8 @@ impl FlowActivities {
                 &input.trigger_event_id,
                 input.trigger_payload,
                 input.person_key.as_deref(),
+                input.parent_run_record_id.as_deref(),
+                input.cancel_on_withdrawal,
             )
             .await
             .map_err(|_| failure("RUN_REGISTER_FAILED", false))

@@ -57,10 +57,10 @@ function compareJsonValues(a: unknown, b: unknown): number {
   }
   if (rx === 4) {
     const ox = x as RecordValue; const oy = y as RecordValue;
-    const kx = Object.keys(ox).sort(); const ky = Object.keys(oy).sort();
+    const kx = Object.keys(ox).sort(compareStringsByScalar); const ky = Object.keys(oy).sort(compareStringsByScalar);
     const len = Math.min(kx.length, ky.length);
     for (let i = 0; i < len; i++) {
-      const kcmp = kx[i]! < ky[i]! ? -1 : kx[i]! > ky[i]! ? 1 : 0;
+      const kcmp = compareStringsByScalar(kx[i]!, ky[i]!);
       if (kcmp !== 0) return kcmp;
       const vcmp = compareJsonValues(ox[kx[i]!], oy[ky[i]!]);
       if (vcmp !== 0) return vcmp;
@@ -204,25 +204,26 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       else if (node.type === 'noop') { if (!hasPin) output = resolve(node.output ?? {}, context); }
       else if (node.type === 'transform') { if (!hasPin) output = resolve(node.output ?? node.mapping ?? node.template ?? {}, context); }
       else if (node.type === 'split_out') { if (!hasPin) {
-        const hasSource = node.input !== undefined || node.source !== undefined;
-        const sourceValue = hasSource ? input(node.input ?? node.source) : context;
-        const parents: RecordValue = Object.create(null) as RecordValue;
-        for (const path of Array.isArray(node.includeParentFields) ? node.includeParentFields : []) {
-          if (typeof path !== 'string' || !path || path.split('.').some(part => forbidden.has(part))) throw new Error('Invalid parent path');
-          const name = path.split('.').at(-1) ?? ''; if (Object.hasOwn(parents, name)) throw new Error('DuplicateKey');
-          const value = readPath(sourceValue, path); if (value === undefined) throw new Error('MissingPath'); parents[name] = value;
+        if (node.input === undefined && node.source === undefined) throw new Error('InvalidConfig');
+        if (typeof node.path !== 'string' || !node.path.trim() || node.path.split('.').some(part => !part || forbidden.has(part))) throw new Error('InvalidPath');
+        let maxItems = 10_000;
+        if (node.maxItems !== undefined && node.maxItems !== null) {
+          if (typeof node.maxItems !== 'number' || !Number.isSafeInteger(node.maxItems) || node.maxItems < 0) throw new Error('InvalidConfig');
+          if (node.maxItems > 10_000) throw new Error('ItemLimitExceeded');
+          maxItems = node.maxItems;
         }
-        const rawList = hasSource
-          ? (typeof node.path === 'string' ? readPath(sourceValue, node.path) : typeof node.field === 'string' ? readPath(sourceValue, node.field) : sourceValue)
-          : input(node.field ?? node.items ?? node.path);
+        const sourceValue = input(node.input ?? node.source);
+        const rawList = readPath(sourceValue, node.path);
         if (rawList === undefined) throw new Error('MissingPath');
         if (!Array.isArray(rawList)) throw new Error('NotAnArray');
         const list = rawList;
-        if (node.maxItems !== undefined && (typeof node.maxItems !== 'number' || !Number.isSafeInteger(node.maxItems) || node.maxItems < 0 || node.maxItems > 10_000)) {
-          throw new Error('ItemLimitExceeded');
-        }
-        const maxItems = node.maxItems === undefined ? 10_000 : node.maxItems;
         if (list.length > maxItems) throw new Error('ItemLimitExceeded');
+        const parents: RecordValue = Object.create(null) as RecordValue;
+        for (const path of Array.isArray(node.includeParentFields) ? node.includeParentFields : []) {
+          if (typeof path !== 'string' || !path || path.split('.').some(part => !part || forbidden.has(part))) throw new Error('InvalidPath');
+          const name = path.split('.').at(-1) ?? ''; if (Object.hasOwn(parents, name)) throw new Error('DuplicateKey');
+          const value = readPath(sourceValue, path); if (value === undefined) throw new Error('MissingPath'); parents[name] = value;
+        }
         output = list.map(item => {
           if (!Object.keys(parents).length) return item;
           const values = isRecord(item) ? item : { item };

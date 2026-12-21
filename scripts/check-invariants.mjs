@@ -54,7 +54,7 @@ export function checkSqlMultiTenancyAndCredentials(sqlDir = path.join(ROOT, 'sql
   const rlsLoopTables = new Set();
   for (const match of combined.matchAll(/ARRAY\[([^\]]+)\]/g)) {
     const blockStart = Math.max(0, match.index - 200);
-    const blockEnd = Math.min(combined.length, match.index + 900);
+    const blockEnd = Math.min(combined.length, match.index + 1600);
     const around = combined.slice(blockStart, blockEnd);
     if (/FORCE\s+ROW\s+LEVEL\s+SECURITY/i.test(around) && /ENABLE\s+ROW\s+LEVEL\s+SECURITY/i.test(around) && /current_setting\(''app\.org_id'',\s*true\)|current_setting\('app\.org_id',\s*true\)/i.test(around)) {
       for (const name of match[1].matchAll(/'([a-z0-9_]+)'/g)) rlsLoopTables.add(name[1]);

@@ -261,7 +261,7 @@ test('dry-run resolves expressions, routes approvals and never executes external
     tenant: { connectProfileSlug: 'store-primary' },
     trigger: { id: 'start', type: 'manual' },
     nodes: [
-      { id: 'split', type: 'split_out', field: 'trigger.rows' },
+      { id: 'split', type: 'split_out', input: { $expr: 'trigger' }, path: 'rows' },
       { id: 'deduped', type: 'dedupe', items: { $expr: 'steps.split.output' }, by: 'id' },
       { id: 'sorted', type: 'sort', items: { $expr: 'steps.deduped.output' }, by: 'score', order: 'desc' },
       { id: 'top', type: 'limit', items: { $expr: 'steps.sorted.output' }, limit: 2 },
@@ -361,7 +361,7 @@ test('simulation contains external hooks, unsafe data, errors and repeated DAG p
   assert.equal((await simulateFlowDryRun(respond,{triggerPayload:{value:'sk_live_1234567890abcdef'}})).ok,false);
   respond.nodes[0].onError = {strategy:'continue'};
   assert.equal((await simulateFlowDryRun(respond,{triggerPayload:{value:'sk_live_1234567890abcdef'}})).ok,false);
-  const split = {...base,nodes:[{id:'split',type:'split_out',path:'trigger.rows',includeParentFields:['trigger.id']}],edges:[{from:'start',port:'out',to:'split'}]};
+  const split = {...base,nodes:[{id:'split',type:'split_out',input:{$expr:'trigger'},path:'rows',includeParentFields:['id']}],edges:[{from:'start',port:'out',to:'split'}]};
   assert.match((await simulateFlowDryRun(split,{triggerPayload:{id:'parent',rows:[{id:'child'}]}})).error,/DuplicateKey/);
 });
 
@@ -398,17 +398,22 @@ test('simulation continues routed errors, validates webhook names and handles la
   const dupCmp = await simulateFlowDryRun({ ...base, nodes: [{ id: 'c', type: 'compare_datasets', a: { $expr: 'trigger.a' }, b: { $expr: 'trigger.b' }, keyField: 'id' }], edges: [{ from: 'start', port: 'out', to: 'c' }] }, { triggerPayload: { a: [{ id: 1 }, { id: 1 }], b: [] } });
   assert.equal(dupCmp.ok, false);
   assert.match(dupCmp.error, /DuplicateKey/);
-  const missingSplit = await simulateFlowDryRun({ ...base, nodes: [{ id: 'sp', type: 'split_out', path: 'trigger.missing' }], edges: [{ from: 'start', port: 'out', to: 'sp' }] }, { triggerPayload: {} });
+  const missingSplit = await simulateFlowDryRun({ ...base, nodes: [{ id: 'sp', type: 'split_out', input: { $expr: 'trigger' }, path: 'missing' }], edges: [{ from: 'start', port: 'out', to: 'sp' }] }, { triggerPayload: {} });
   assert.equal(missingSplit.ok, false);
   assert.match(missingSplit.error, /MissingPath/);
-  const scalarSplit = await simulateFlowDryRun({ ...base, nodes: [{ id: 'sp', type: 'split_out', path: 'trigger.notArr' }], edges: [{ from: 'start', port: 'out', to: 'sp' }] }, { triggerPayload: { notArr: 'oops' } });
+  const scalarSplit = await simulateFlowDryRun({ ...base, nodes: [{ id: 'sp', type: 'split_out', input: { $expr: 'trigger' }, path: 'notArr' }], edges: [{ from: 'start', port: 'out', to: 'sp' }] }, { triggerPayload: { notArr: 'oops' } });
   assert.equal(scalarSplit.ok, false);
   assert.match(scalarSplit.error, /NotAnArray/);
-  const badMaxSplit = await simulateFlowDryRun({ ...base, nodes: [{ id: 'sp', type: 'split_out', path: 'trigger.arr', maxItems: 1.5 }], edges: [{ from: 'start', port: 'out', to: 'sp' }] }, { triggerPayload: { arr: [1] } });
+  const badMaxSplit = await simulateFlowDryRun({ ...base, nodes: [{ id: 'sp', type: 'split_out', input: { $expr: 'trigger' }, path: 'arr', maxItems: 1.5 }], edges: [{ from: 'start', port: 'out', to: 'sp' }] }, { triggerPayload: { arr: [1] } });
   assert.equal(badMaxSplit.ok, false);
-  assert.match(badMaxSplit.error, /ItemLimitExceeded/);
+  assert.match(badMaxSplit.error, /InvalidConfig/);
+  const pathOnlySplit = await simulateFlowDryRun({ ...base, nodes: [{ id: 'sp', type: 'split_out', path: 'trigger.arr' }], edges: [{ from: 'start', port: 'out', to: 'sp' }] }, { triggerPayload: { arr: [1] } });
+  assert.equal(pathOnlySplit.ok, false);
+  assert.match(pathOnlySplit.error, /InvalidConfig/);
   const astralSort = await simulateFlowDryRun({ ...base, nodes: [{ id: 's', type: 'sort', items: { $expr: 'trigger.rows' }, field: 'v', direction: 'asc' }], edges: [{ from: 'start', port: 'out', to: 's' }] }, { triggerPayload: { rows: [{ v: '\u{1F600}' }, { v: '\uE000' }] } });
   assert.deepEqual(astralSort.steps[0].output, [{ v: '\uE000' }, { v: '\u{1F600}' }]);
+  const astralObjSort = await simulateFlowDryRun({ ...base, nodes: [{ id: 's', type: 'sort', items: { $expr: 'trigger.rows' }, field: 'obj', direction: 'asc' }], edges: [{ from: 'start', port: 'out', to: 's' }] }, { triggerPayload: { rows: [{ obj: { '\u{1F600}': 1 } }, { obj: { '\uE000': 1 } }] } });
+  assert.deepEqual(astralObjSort.steps[0].output, [{ obj: { '\uE000': 1 } }, { obj: { '\u{1F600}': 1 } }]);
   const maxSplit = await simulateFlowDryRun({ ...base, nodes: [{ id: 'sp', type: 'split_out', input: { $expr: 'trigger' }, path: 'rows', maxItems: 1 }], edges: [{ from: 'start', port: 'out', to: 'sp' }] }, { triggerPayload: { rows: [1, 2] } });
   assert.equal(maxSplit.ok, false);
   assert.match(maxSplit.error, /ItemLimitExceeded/);

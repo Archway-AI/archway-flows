@@ -186,11 +186,13 @@ impl BatchInput {
         context: &Value,
         start_index: usize,
         items: Value,
+        inherit_cancel: bool,
     ) -> StepResult<Self> {
         let batch = Self {
             run: FlowRunInput {
                 record_steps: Some(false),
                 register_run: None,
+                cancel_on_withdrawal: if inherit_cancel { Some(true) } else { None },
                 ..run.clone()
             },
             profile: profile.to_owned(),
@@ -229,9 +231,17 @@ impl State for FlowBatchChild {
 impl FlowBatchChild {
     #[init]
     fn new(_ctx: &WorkflowContextView, input: BatchInput) -> Self {
+        let cancel_on_withdrawal = input.run.cancel_on_withdrawal.unwrap_or(false)
+            || input
+                .run
+                .definition
+                .pointer("/tenant/consentPolicy/cancelOnWithdrawal")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
         Self {
             state: FlowRun {
                 org_id: Some(input.run.org_id.clone()),
+                cancel_on_withdrawal,
                 ..FlowRun::default()
             },
             input: Some(input),
@@ -473,6 +483,8 @@ impl<W: State> Execution<'_, W> {
         if !batch_payloads.is_empty() {
             let body = Body::new(self.graph, step.id, body)?;
             let context = body.context(data)?;
+            let inherit_cancel = self.ctx.state(|s| s.flow().cancel_on_withdrawal)
+                && self.ctx.patched(super::REGISTER_RUN_V1_PATCH);
             for start in (0..batches).step_by(concurrency) {
                 if self.cancel.is_cancelled() {
                     return Err("CANCELLED");
@@ -487,6 +499,7 @@ impl<W: State> Execution<'_, W> {
                             &context,
                             start_index,
                             batch_payloads[idx].clone(),
+                            inherit_cancel,
                         )?;
                         let id =
                             self.scope
@@ -532,28 +545,69 @@ impl<W: State> Execution<'_, W> {
         step: &mut Step<'_>,
     ) -> StepResult<Output> {
         let (mut input, wait) = subflow_input(self.graph.profile, config, data, step)?;
-        let child_cancel = input
+        let parent_cancel = self.ctx.state(|s| s.flow().cancel_on_withdrawal);
+        let child_self_cancel = input
             .definition
             .pointer("/tenant/consentPolicy/cancelOnWithdrawal")
             .and_then(Value::as_bool)
-            .unwrap_or(false)
-            || self.ctx.state(|s| s.flow().cancel_on_withdrawal);
+            .unwrap_or(false);
+        let child_cancel = child_self_cancel || parent_cancel;
+        let id = self.scope.id(self.ctx.workflow_id(), step.id, "subflow");
         let patched = child_cancel && self.ctx.patched(super::REGISTER_RUN_V1_PATCH);
         let detached_consent = !wait && patched;
-        if detached_consent {
-            input.register_run = Some(true);
-            input.record_steps = Some(true);
-            input.cancel_on_withdrawal = Some(true);
-        } else if patched {
+        let needs_registration = patched && (!wait || !parent_cancel);
+        if patched {
             input.cancel_on_withdrawal = Some(true);
         }
-        let id = self.scope.id(self.ctx.workflow_id(), step.id, "subflow");
+        if needs_registration {
+            let register = crate::activities::RegisterRunInput {
+                org_id: input.org_id.clone(),
+                flow_slug: input.flow_slug.clone(),
+                flow_version_id: input.flow_version_id.clone(),
+                trigger_event_id: input.run_record_id.clone(),
+                trigger_payload: input.trigger_event.clone(),
+                person_key: input.person(),
+                workflow_id: Some(id.clone()),
+                run_id: Some(format!("pending:{id}")),
+                parent_run_record_id: Some(self.run.run_record_id.clone()),
+                cancel_on_withdrawal: Some(true),
+            };
+            let mut reg_opts = self.run.options(None);
+            reg_opts.cancellation_token = Some(WorkflowCancellationToken::new());
+            let registered_id = self
+                .ctx
+                .execute_activity(
+                    crate::activities::FlowActivities::register_run,
+                    register,
+                    reg_opts,
+                )
+                .await
+                .map_err(|_| "RUN_REGISTER_FAILED")?;
+            input.run_record_id = registered_id;
+            input.record_steps = Some(true);
+        }
         let opts = child_options(id.clone(), &self.cancel, wait, detached_consent);
-        let child = self
+        let child = match self
             .ctx
-            .start_child_workflow(FlowRun::run, input, opts)
+            .start_child_workflow(FlowRun::run, input.clone(), opts)
             .await
-            .map_err(|_| "CHILD_START_FAILED")?;
+        {
+            Ok(child) => child,
+            Err(_) => {
+                if needs_registration {
+                    let _ = Step::new(&input, "_child_start", WorkflowCancellationToken::new())
+                        .record(
+                            self.ctx,
+                            "failed",
+                            "failed",
+                            &Value::Null,
+                            Some("CHILD_START_FAILED"),
+                        )
+                        .await;
+                }
+                return Err("CHILD_START_FAILED");
+            }
+        };
         let value = if wait {
             let result = child.result().await.map_err(child_error)?;
             self.persist_child(ChildOutput::subflow(&self.run.org_id, result)?)

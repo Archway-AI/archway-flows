@@ -81,8 +81,15 @@ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.fl_runs'::regclass AND conname = 'fl_runs_flow_version_fk') THEN
     ALTER TABLE public.fl_runs ADD CONSTRAINT fl_runs_flow_version_fk FOREIGN KEY (org_id, flow_id, flow_version_id) REFERENCES public.fl_flow_versions (org_id, flow_id, id);
   END IF;
-  ALTER TABLE public.fl_trigger_subscriptions DROP CONSTRAINT IF EXISTS fl_trigger_subscriptions_webhook_secret_ref_check;
-  ALTER TABLE public.fl_trigger_subscriptions ADD CONSTRAINT fl_trigger_subscriptions_webhook_secret_ref_check CHECK (webhook_secret_ref IS NULL OR webhook_secret_ref ~ '^(env|custody|connect|vault|secret):[A-Za-z][A-Za-z0-9._/-]{1,160}$');
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'public.fl_trigger_subscriptions'::regclass
+      AND conname = 'fl_trigger_subscriptions_webhook_secret_ref_check'
+      AND pg_get_constraintdef(oid) LIKE '%(env|custody|connect|vault|secret):%'
+  ) THEN
+    ALTER TABLE public.fl_trigger_subscriptions DROP CONSTRAINT IF EXISTS fl_trigger_subscriptions_webhook_secret_ref_check;
+    ALTER TABLE public.fl_trigger_subscriptions ADD CONSTRAINT fl_trigger_subscriptions_webhook_secret_ref_check CHECK (webhook_secret_ref IS NULL OR webhook_secret_ref ~ '^(env|custody|connect|vault|secret):[A-Za-z][A-Za-z0-9._/-]{1,160}$');
+  END IF;
 END $$;
 
 CREATE OR REPLACE FUNCTION public.fl_reject_immutable_change() RETURNS trigger
@@ -93,26 +100,43 @@ BEGIN
   END IF;
   RAISE EXCEPTION 'fl_config_revisions is append-only (cannot %)', TG_OP;
 END $$;
-DROP TRIGGER IF EXISTS fl_flow_versions_immutable ON public.fl_flow_versions;
-CREATE TRIGGER fl_flow_versions_immutable BEFORE UPDATE OR DELETE ON public.fl_flow_versions FOR EACH ROW EXECUTE FUNCTION public.fl_reject_immutable_change();
-DROP TRIGGER IF EXISTS fl_flow_versions_no_truncate ON public.fl_flow_versions;
-CREATE TRIGGER fl_flow_versions_no_truncate BEFORE TRUNCATE ON public.fl_flow_versions FOR EACH STATEMENT EXECUTE FUNCTION public.fl_reject_immutable_change();
-DROP TRIGGER IF EXISTS fl_config_revisions_immutable ON public.fl_config_revisions;
-CREATE TRIGGER fl_config_revisions_immutable BEFORE UPDATE OR DELETE ON public.fl_config_revisions FOR EACH ROW EXECUTE FUNCTION public.fl_reject_immutable_change();
-DROP TRIGGER IF EXISTS fl_config_revisions_no_truncate ON public.fl_config_revisions;
-CREATE TRIGGER fl_config_revisions_no_truncate BEFORE TRUNCATE ON public.fl_config_revisions FOR EACH STATEMENT EXECUTE FUNCTION public.fl_reject_immutable_change();
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.fl_flow_versions'::regclass AND tgname = 'fl_flow_versions_immutable' AND NOT tgisinternal) THEN
+    CREATE TRIGGER fl_flow_versions_immutable BEFORE UPDATE OR DELETE ON public.fl_flow_versions FOR EACH ROW EXECUTE FUNCTION public.fl_reject_immutable_change();
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.fl_flow_versions'::regclass AND tgname = 'fl_flow_versions_no_truncate' AND NOT tgisinternal) THEN
+    CREATE TRIGGER fl_flow_versions_no_truncate BEFORE TRUNCATE ON public.fl_flow_versions FOR EACH STATEMENT EXECUTE FUNCTION public.fl_reject_immutable_change();
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.fl_config_revisions'::regclass AND tgname = 'fl_config_revisions_immutable' AND NOT tgisinternal) THEN
+    CREATE TRIGGER fl_config_revisions_immutable BEFORE UPDATE OR DELETE ON public.fl_config_revisions FOR EACH ROW EXECUTE FUNCTION public.fl_reject_immutable_change();
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.fl_config_revisions'::regclass AND tgname = 'fl_config_revisions_no_truncate' AND NOT tgisinternal) THEN
+    CREATE TRIGGER fl_config_revisions_no_truncate BEFORE TRUNCATE ON public.fl_config_revisions FOR EACH STATEMENT EXECUTE FUNCTION public.fl_reject_immutable_change();
+  END IF;
+END $$;
 
 DO $$
-DECLARE table_name text;
+DECLARE
+  table_name text;
+  rls_enabled boolean;
+  rls_forced boolean;
 BEGIN
   FOREACH table_name IN ARRAY ARRAY['fl_flows','fl_flow_versions','fl_trigger_subscriptions','fl_runs','fl_run_steps','fl_state_kv','fl_dedupe_keys','fl_pinned_data','fl_config_revisions'] LOOP
     IF EXISTS (SELECT 1 FROM pg_catalog.pg_policies WHERE schemaname = 'public' AND tablename = table_name AND policyname <> 'tenant_isolation') THEN
       RAISE EXCEPTION 'unexpected RLS policy on %; refusing unsafe bootstrap', table_name;
     END IF;
-    EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', table_name);
-    EXECUTE format('ALTER TABLE public.%I FORCE ROW LEVEL SECURITY', table_name);
-    EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON public.%I', table_name);
-    EXECUTE format('CREATE POLICY tenant_isolation ON public.%I USING (org_id = NULLIF(btrim(current_setting(''app.org_id'', true)), '''')) WITH CHECK (org_id = NULLIF(btrim(current_setting(''app.org_id'', true)), ''''))', table_name);
+    SELECT c.relrowsecurity, c.relforcerowsecurity INTO rls_enabled, rls_forced
+      FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = 'public' AND c.relname = table_name;
+    IF NOT COALESCE(rls_enabled, FALSE) THEN
+      EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', table_name);
+    END IF;
+    IF NOT COALESCE(rls_forced, FALSE) THEN
+      EXECUTE format('ALTER TABLE public.%I FORCE ROW LEVEL SECURITY', table_name);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_policies WHERE schemaname = 'public' AND tablename = table_name AND policyname = 'tenant_isolation') THEN
+      EXECUTE format('CREATE POLICY tenant_isolation ON public.%I USING (org_id = NULLIF(btrim(current_setting(''app.org_id'', true)), '''')) WITH CHECK (org_id = NULLIF(btrim(current_setting(''app.org_id'', true)), ''''))', table_name);
+    END IF;
   END LOOP;
 END $$;
 

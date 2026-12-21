@@ -123,6 +123,8 @@ struct StartRequest {
     #[serde(default)]
     person_key: Option<String>,
     #[serde(default)]
+    cancel_on_withdrawal: Option<bool>,
+    #[serde(default)]
     replay: Option<ReplaySeed>,
     #[serde(default)]
     subflows: BTreeMap<String, Value>,
@@ -209,7 +211,7 @@ async fn start_workflow(
         subflows: req.subflows,
         record_steps: None,
         register_run: None,
-        cancel_on_withdrawal: None,
+        cancel_on_withdrawal: req.cancel_on_withdrawal,
         poll_interval_sec: bridge.poll_interval_sec,
         activity_timeout_sec: bridge.activity_timeout_sec,
         agent_task_queue: bridge.agent_task_queue.clone(),

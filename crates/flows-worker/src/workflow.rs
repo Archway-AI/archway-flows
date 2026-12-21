@@ -356,6 +356,10 @@ impl FlowRun {
                 trigger_event_id: input.run_record_id.clone(),
                 trigger_payload: input.trigger_event.clone(),
                 person_key: input.person(),
+                workflow_id: None,
+                run_id: None,
+                parent_run_record_id: None,
+                cancel_on_withdrawal: input.cancel_on_withdrawal,
             };
             let mut opts = input.options(None);
             opts.cancellation_token = Some(WorkflowCancellationToken::new());

@@ -347,6 +347,7 @@ impl ControlPlaneClient {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub async fn register_run(
         &self,
         org_id: &str,
@@ -357,6 +358,8 @@ impl ControlPlaneClient {
         trigger_event_id: &str,
         mut trigger_payload: Value,
         person_key: Option<&str>,
+        parent_run_record_id: Option<&str>,
+        cancel_on_withdrawal: Option<bool>,
     ) -> Result<String, ControlPlaneError> {
         if self.secret.is_empty()
             || org_id.trim().is_empty()
@@ -380,6 +383,12 @@ impl ControlPlaneClient {
         });
         if let Some(person) = person_key.filter(|p| !p.trim().is_empty()) {
             payload["person_key"] = Value::String(person.to_owned());
+        }
+        if let Some(parent) = parent_run_record_id.filter(|p| !p.trim().is_empty()) {
+            payload["parent_run_record_id"] = Value::String(parent.to_owned());
+        }
+        if let Some(cancel) = cancel_on_withdrawal {
+            payload["cancel_on_withdrawal"] = Value::Bool(cancel);
         }
         let bytes = serde_json::to_vec(&payload).map_err(|_| ControlPlaneError::InvalidRequest)?;
         let signature = sign_internal_request(&self.secret, "POST", path, &bytes, unix_secs_now());

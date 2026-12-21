@@ -105,7 +105,18 @@ export class FlowsRepository extends Repository<FlowRow> { constructor(client: O
 export class FlowVersionsRepository extends Repository<FlowVersionRow> { constructor(client: OrgScopedClient) { super(client, 'fl_flow_versions', ['id','org_id','flow_id','version_num','definition_json','content_sha256','schema_pins_json','published_by','published_at']); } }
 export class TriggerSubscriptionsRepository extends Repository<TriggerSubscriptionRow> { constructor(client: OrgScopedClient) { super(client, 'fl_trigger_subscriptions', ['id','org_id','flow_id','flow_version_id','trigger_kind','event_name','filter_ast','webhook_secret_ref','subscription_token_hash','schedule_id','enabled','created_at','updated_at']); } }
 export class RunsRepository extends Repository<RunRow> { constructor(client: OrgScopedClient) { super(client, 'fl_runs', ['id','org_id','flow_id','flow_version_id','workflow_id','run_id','status','trigger_event_id','trigger_payload_json','person_key','cancel_on_withdrawal','is_error_handler','started_at','finished_at','error_summary']); } }
-export class RunStepsRepository extends Repository<RunStepRow> { constructor(client: OrgScopedClient) { super(client, 'fl_run_steps', ['id','org_id','run_record_id','node_id','attempt','status','input_sha256','output_sha256','output_blob_ref','output_json','ledger_action_id','ledger_receipt_id','duration_ms','error_summary','started_at','finished_at']); } }
+export class RunStepsRepository extends Repository<RunStepRow> {
+  constructor(client: OrgScopedClient) { super(client, 'fl_run_steps', ['id','org_id','run_record_id','node_id','attempt','status','input_sha256','output_sha256','output_blob_ref','output_json','ledger_action_id','ledger_receipt_id','duration_ms','error_summary','started_at','finished_at']); }
+  private normalize(row: RunStepRow): RunStepRow {
+    if (typeof row.duration_ms === 'string' && /^-?\d+$/.test(row.duration_ms)) {
+      const parsed = Number(row.duration_ms);
+      if (Number.isSafeInteger(parsed)) return { ...row, duration_ms: parsed };
+    }
+    return row;
+  }
+  override async list(): Promise<RunStepRow[]> { return (await super.list()).map(row => this.normalize(row)); }
+  override async insert(values: Partial<RunStepRow>): Promise<RunStepRow> { return this.normalize(await super.insert(values)); }
+}
 export class StateKvRepository extends Repository<StateKvRow> { constructor(client: OrgScopedClient) { super(client, 'fl_state_kv', ['org_id','namespace','key','value_json','updated_at','expires_at']); } }
 export class DedupeKeysRepository extends Repository<DedupeKeyRow> { constructor(client: OrgScopedClient) { super(client, 'fl_dedupe_keys', ['org_id','scope','dedupe_key','metadata_json','created_at','expires_at']); } }
 export class PinnedDataRepository extends Repository<PinnedDataRow> { constructor(client: OrgScopedClient) { super(client, 'fl_pinned_data', ['org_id','flow_id','node_id','payload_json','updated_by','updated_at']); } }
