@@ -1,4 +1,5 @@
 import { scanRawSecrets } from '@archwayai/flows-config';
+import { getFlowTemplate } from '@archwayai/flows-extensions';
 import type { DryRunSimulationResult, ExtensionManifest, StudioDataSource, StudioFlow, StudioFlowVersion, StudioRun, StudioRunStep } from './types';
 
 function safeBase(raw: string): URL | null {
@@ -111,7 +112,39 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
   const simulations = new Map<string, StudioRun>();
   return {
     async listFlowSummaries() { return (await client.listFlows()).flows.map(row => ({ slug: String(row.slug ?? ''), title: String(row.title ?? ''), ...(str(row.description) ? { description: String(row.description) } : {}), status: String(row.status ?? 'draft') })); },
-    async listFlows() { const { resources } = await client.exportConfig(); const items = new Map(resources.flows.map(f => [f.slug, f])); sessionDrafts.forEach((v, k) => items.set(k, v)); return [...items.values()]; },
+    async listFlows() {
+      const [{ resources }, summaryRes] = await Promise.all([client.exportConfig(), client.listFlows()]);
+      const items = new Map(resources.flows.map(f => [f.slug, f]));
+      for (const row of summaryRes.flows) {
+        const slug = str(row.slug);
+        if (!slug || items.has(slug) || sessionDrafts.has(slug)) continue;
+        try {
+          const record = await client.getFlow(slug);
+          if (object(record.definition)) {
+            const flow = structuredClone(record.definition as unknown as StudioFlow);
+            if (object(record.pin_data)) flow.pinData = { ...(flow.pinData ?? {}), ...structuredClone(record.pin_data) };
+            items.set(slug, flow);
+          }
+        } catch {}
+      }
+      sessionDrafts.forEach((v, k) => items.set(k, v));
+      return [...items.values()];
+    },
+    async createFlowFromTemplate(templateSlug, newSlug, title) {
+      const template = getFlowTemplate(templateSlug);
+      if (!template) throw new Error(`Unknown template "${templateSlug}"`);
+      const cloned = structuredClone(template.definition) as StudioFlow;
+      cloned.slug = newSlug;
+      cloned.title = title;
+      const list = await client.listFlows();
+      if (!list.flows.some(item => item.slug === newSlug)) {
+        await client.createFlow({ slug: newSlug, title, ...(cloned.description ? { description: cloned.description } : {}) });
+      }
+      const version = await client.createVersion(newSlug, cloned);
+      sessionDraftVersions.set(newSlug, version.id);
+      sessionDrafts.set(newSlug, structuredClone(cloned));
+      return structuredClone(cloned);
+    },
     async getFlow(slug) {
       const draft = sessionDrafts.get(slug);
       if (draft) return structuredClone(draft);

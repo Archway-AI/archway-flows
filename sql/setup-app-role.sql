@@ -37,7 +37,10 @@ BEGIN
       FROM pg_catalog.pg_attribute a
       WHERE a.attrelid = format('public.%I', table_name)::regclass AND a.attnum > 0 AND NOT a.attisdropped;
     EXECUTE format('REVOKE ALL (%s) ON TABLE public.%I FROM PUBLIC, %I', column_names, table_name, app_role);
-    IF table_name IN ('fl_flow_versions', 'fl_config_revisions', 'fl_audit_log') THEN
+    IF table_name = 'fl_audit_log' THEN
+      EXECUTE format('GRANT SELECT ON TABLE public.%I TO %I', table_name, app_role);
+      EXECUTE format('GRANT INSERT (id, org_id, actor_id, actor_role, action, resource_type, resource_id, summary, metadata_json) ON TABLE public.%I TO %I', table_name, app_role);
+    ELSIF table_name IN ('fl_flow_versions', 'fl_config_revisions') THEN
       EXECUTE format('GRANT SELECT, INSERT ON TABLE public.%I TO %I', table_name, app_role);
     ELSE
       EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO %I', table_name, app_role);

@@ -154,6 +154,12 @@ test('Postgres 18 enforces tenant isolation and immutable records', async (t) =>
           const clause = verb === 'UPDATE' ? `UPDATE ${table} SET org_id=org_id WHERE org_id=$1` : `DELETE FROM ${table} WHERE org_id=$1`;
           await assert.rejects(admin.query(clause, [orgA]), /immutable|append-only/);
         }
+        if (table === 'fl_audit_log') {
+          await assert.rejects(
+            withOrgTx(pool, orgA, (c) => c.query("INSERT INTO fl_audit_log (id,org_id,actor_id,actor_role,action,resource_type,resource_id,created_at) VALUES ($1,$2,'actor','admin','flow.created','flow','f','2020-01-01T00:00:00Z')", [`backdate_${orgA}`, orgA])),
+            /permission denied/,
+          );
+        }
         // The version table is referenced by other tables, so PostgreSQL rejects
         // TRUNCATE before firing its trigger unless referencing tables are included.
         // Inspect its trigger instead of issuing a multi-table destructive command.

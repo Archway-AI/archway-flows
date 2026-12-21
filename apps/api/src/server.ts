@@ -1,14 +1,76 @@
 import { serve } from '@hono/node-server';
 import { createPool, assertNonPrivilegedRuntimeRole } from '@archwayai/flows-db';
-import { createApp, createStaticTokenAuthResolver, HttpWorkflowStarter, TenantRateLimiter } from './index.js';
+import {
+  createApp,
+  createConsoleJwtAuthResolver,
+  createStaticTokenAuthResolver,
+  HttpWorkflowStarter,
+  TenantRateLimiter,
+  type AuthResolver,
+  type OrgQuota,
+} from './index.js';
 
 const databaseUrl = process.env.DATABASE_URL;
-const token = process.env.ARCHWAY_FLOWS_TOKEN;
-const orgId = process.env.ARCHWAY_FLOWS_ORG_ID;
+const token = process.env.ARCHWAY_FLOWS_TOKEN?.trim() || undefined;
+const orgId = process.env.ARCHWAY_FLOWS_ORG_ID?.trim() || undefined;
+const consoleIssuer = process.env.ARCHWAY_CONSOLE_ISSUER?.trim() || undefined;
+const consoleJwksUri = process.env.ARCHWAY_CONSOLE_JWKS_URL?.trim() || undefined;
+const consoleResourceUri = process.env.ARCHWAY_CONSOLE_RESOURCE_URI?.trim() || undefined;
+const consoleClientIds = process.env.ARCHWAY_CONSOLE_ALLOWED_CLIENT_IDS
+  ?.split(',')
+  .map(v => v.trim())
+  .filter(Boolean);
 const ingressSecret = process.env.ARCHWAY_FLOWS_WEBHOOK_SECRET;
 const ledgerSecret = process.env.ARCHWAY_FLOWS_LEDGER_WEBHOOK_SECRET;
 const internalSecret = process.env.ARCHWAY_FLOWS_INTERNAL_SECRET;
-if (!databaseUrl || !token || !orgId || !ingressSecret || !internalSecret) throw new Error('DATABASE_URL, ARCHWAY_FLOWS_TOKEN, ARCHWAY_FLOWS_ORG_ID, ARCHWAY_FLOWS_WEBHOOK_SECRET and ARCHWAY_FLOWS_INTERNAL_SECRET are required');
+
+const hasStatic = Boolean(token && orgId);
+const hasConsoleJwt = Boolean(consoleIssuer && consoleJwksUri && consoleResourceUri);
+if (!databaseUrl || !ingressSecret || !internalSecret || (!hasStatic && !hasConsoleJwt)) {
+  throw new Error(
+    'DATABASE_URL, ARCHWAY_FLOWS_WEBHOOK_SECRET, ARCHWAY_FLOWS_INTERNAL_SECRET, and either (ARCHWAY_FLOWS_TOKEN + ARCHWAY_FLOWS_ORG_ID) or (ARCHWAY_CONSOLE_ISSUER + ARCHWAY_CONSOLE_JWKS_URL + ARCHWAY_CONSOLE_RESOURCE_URI) are required',
+  );
+}
+
+const staticResolver = hasStatic
+  ? createStaticTokenAuthResolver({ [token!]: { orgId: orgId!, actorId: 'environment' } })
+  : null;
+const consoleResolver = hasConsoleJwt
+  ? createConsoleJwtAuthResolver({
+      issuerUrl: consoleIssuer!,
+      jwksUri: consoleJwksUri!,
+      resourceUri: consoleResourceUri!,
+      ...(consoleClientIds?.length ? { allowedClientIds: consoleClientIds } : {}),
+    })
+  : null;
+const authResolver: AuthResolver = async (rawToken) => {
+  if (staticResolver) {
+    const resolved = await staticResolver(rawToken);
+    if (resolved) return resolved;
+  }
+  if (consoleResolver) {
+    return consoleResolver(rawToken);
+  }
+  return null;
+};
+
+const optionalPositiveInt = (name: string): number | undefined => {
+  const raw = process.env[name]?.trim();
+  if (!raw) return undefined;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) throw new Error(`Invalid ${name}`);
+  return parsed;
+};
+const quotaCeiling: Partial<OrgQuota> = {};
+const dayCap = optionalPositiveInt('ARCHWAY_FLOWS_CEILING_MAX_RUNS_PER_DAY');
+const monthCap = optionalPositiveInt('ARCHWAY_FLOWS_CEILING_MAX_RUNS_PER_MONTH');
+const stepsCap = optionalPositiveInt('ARCHWAY_FLOWS_CEILING_MAX_STEPS_PER_MONTH');
+const concCap = optionalPositiveInt('ARCHWAY_FLOWS_CEILING_MAX_CONCURRENT_RUNS');
+if (dayCap !== undefined) (quotaCeiling as Record<string, number>).max_runs_per_day = dayCap;
+if (monthCap !== undefined) (quotaCeiling as Record<string, number>).max_runs_per_month = monthCap;
+if (stepsCap !== undefined) (quotaCeiling as Record<string, number>).max_steps_per_month = stepsCap;
+if (concCap !== undefined) (quotaCeiling as Record<string, number>).max_concurrent_runs = concCap;
+
 const ingressRateLimiter = new TenantRateLimiter({
   capacity: Number(process.env.ARCHWAY_FLOWS_RATE_LIMIT_CAPACITY ?? 120),
   refillPerSec: Number(process.env.ARCHWAY_FLOWS_RATE_LIMIT_REFILL_PER_SEC ?? 20),
@@ -16,8 +78,8 @@ const ingressRateLimiter = new TenantRateLimiter({
 const pool = createPool(databaseUrl);
 await assertNonPrivilegedRuntimeRole(pool);
 const bridgeUrl = process.env.ARCHWAY_FLOWS_BRIDGE_URL;
-const ingressSlug = process.env.ARCHWAY_FLOWS_INGRESS_ORG_SLUG ?? orgId;
-const bridgeSecret = process.env.ARCHWAY_FLOWS_BRIDGE_SECRET ?? internalSecret;
+const ingressSlug = process.env.ARCHWAY_FLOWS_INGRESS_ORG_SLUG ?? orgId ?? '';
+const bridgeSecret = process.env.ARCHWAY_FLOWS_BRIDGE_SECRET || internalSecret;
 const resolveWebhookSecret = (ref: string): string | null => {
   if (!ref.startsWith('env:')) return null;
   const envName = ref.slice(4);
@@ -28,10 +90,13 @@ const resolveWebhookSecret = (ref: string): string | null => {
 const app = createApp({
   pool,
   ingressRateLimiter,
-  authResolver: createStaticTokenAuthResolver({ [token]: { orgId, actorId: 'environment' } }),
-  ingressResolver: (slug) => slug === ingressSlug ? { orgId, webhookSecret: ingressSecret } : null,
+  quotaCeiling,
+  authResolver,
+  ingressResolver: (slug) => (orgId && slug === ingressSlug ? { orgId, webhookSecret: ingressSecret } : null),
   webhookSecretResolver: (ref) => resolveWebhookSecret(ref),
-  ...(ledgerSecret ? { ledgerWebhookResolver: (slug: string) => slug === ingressSlug ? { orgId, webhookSecret: ledgerSecret } : null } : {}),
+  ...(ledgerSecret && orgId
+    ? { ledgerWebhookResolver: (slug: string) => (slug === ingressSlug ? { orgId, webhookSecret: ledgerSecret } : null) }
+    : {}),
   internalAuthSecret: internalSecret,
   workflowStarter: bridgeUrl
     ? new HttpWorkflowStarter({ url: bridgeUrl, authSecret: bridgeSecret })

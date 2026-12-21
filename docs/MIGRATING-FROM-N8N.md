@@ -48,13 +48,13 @@ This guide maps n8n workflows, nodes, credentials, and execution semantics to Ar
       "type": "transform",
       "output": {
         "ticketId": { "$expr": "trigger.ticket_id" },
-        "urgent": { "$expr": "trigger.priority == 'urgent'" }
+        "priority": { "$expr": "trigger.priority" }
       }
     },
     {
       "id": "check_urgent",
       "type": "branch",
-      "condition": { "op": "eq", "path": "steps.shape_payload.output.urgent", "value": true }
+      "condition": { "op": "eq", "path": "steps.shape_payload.output.priority", "value": "urgent" }
     },
     {
       "id": "reply_urgent",

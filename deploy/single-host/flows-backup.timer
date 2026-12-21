@@ -2,7 +2,7 @@
 Description=Nightly Archway Flows backup schedule
 
 [Timer]
-OnCalendar=*-*-* 03:30:00
+OnCalendar=*-*-* 03:30:00 UTC
 RandomizedDelaySec=600
 Persistent=true
 

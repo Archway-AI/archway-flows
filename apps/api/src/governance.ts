@@ -17,6 +17,13 @@ export const DEFAULT_ORG_QUOTA: OrgQuota = {
   max_concurrent_runs: 250,
 };
 
+export const HARD_MAX_QUOTA: OrgQuota = {
+  max_runs_per_day: 100_000_000,
+  max_runs_per_month: 1_000_000_000,
+  max_steps_per_month: 1_000_000_000_000,
+  max_concurrent_runs: 100_000,
+};
+
 export type QuotaMetric =
   | 'max_runs_per_day'
   | 'max_runs_per_month'
@@ -56,10 +63,17 @@ export function canExportAudit(identity: AuthIdentity): boolean {
 }
 
 function toSafeNumber(value: unknown, fallback = 0): number {
-  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (value === undefined || value === null) return fallback;
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value)) throw new RangeError(`Unsafe integer value: ${value}`);
+    return value;
+  }
   if (typeof value === 'string' && /^-?\d+$/.test(value)) {
     const parsed = Number(value);
-    if (Number.isSafeInteger(parsed)) return parsed;
+    if (!Number.isSafeInteger(parsed) || String(parsed) !== value) {
+      throw new RangeError(`Integer value exceeds safe JavaScript range: ${value}`);
+    }
+    return parsed;
   }
   return fallback;
 }
@@ -69,23 +83,28 @@ export function utcPeriodKeys(nowSec: number): { day: string; month: string } {
   return { day: iso.slice(0, 10), month: iso.slice(0, 7) };
 }
 
+export async function acquireQuotaLock(client: PoolClient, orgId: string): Promise<void> {
+  await client.query("SELECT pg_advisory_xact_lock(hashtextextended('flows-quota:' || $1, 0))", [orgId]);
+}
+
 export function validateQuotaUpdate(
   input: unknown,
   current: OrgQuota,
-): { ok: true; quota: OrgQuota } | { ok: false; error: string } {
+  ceiling?: OrgQuota,
+): { ok: true; quota: OrgQuota } | { ok: false; status: 400 | 403; error: string } {
   if (input === null || typeof input !== 'object' || Array.isArray(input)) {
-    return { ok: false, error: 'Invalid quota payload' };
+    return { ok: false, status: 400, error: 'Invalid quota payload' };
   }
   const body = input as Record<string, unknown>;
-  const allowedKeys = new Set([
+  const allowedKeys = new Set<QuotaMetric>([
     'max_runs_per_day',
     'max_runs_per_month',
     'max_steps_per_month',
     'max_concurrent_runs',
   ]);
   const keys = Object.keys(body);
-  if (keys.length === 0 || keys.some(k => !allowedKeys.has(k))) {
-    return { ok: false, error: 'Invalid quota fields' };
+  if (keys.length === 0 || keys.some(k => !allowedKeys.has(k as QuotaMetric))) {
+    return { ok: false, status: 400, error: 'Invalid quota fields' };
   }
   const checkInt = (field: QuotaMetric, min: number, max: number): number | null => {
     const raw = body[field];
@@ -93,27 +112,33 @@ export function validateQuotaUpdate(
     if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < min || raw > max) return null;
     return raw;
   };
-  const max_runs_per_day = checkInt('max_runs_per_day', 0, 100_000_000);
-  const max_runs_per_month = checkInt('max_runs_per_month', 0, 1_000_000_000);
-  const max_steps_per_month = checkInt('max_steps_per_month', 0, 1_000_000_000_000);
-  const max_concurrent_runs = checkInt('max_concurrent_runs', 1, 100_000);
+  const max_runs_per_day = checkInt('max_runs_per_day', 0, HARD_MAX_QUOTA.max_runs_per_day);
+  const max_runs_per_month = checkInt('max_runs_per_month', 0, HARD_MAX_QUOTA.max_runs_per_month);
+  const max_steps_per_month = checkInt('max_steps_per_month', 0, HARD_MAX_QUOTA.max_steps_per_month);
+  const max_concurrent_runs = checkInt('max_concurrent_runs', 1, HARD_MAX_QUOTA.max_concurrent_runs);
   if (
     max_runs_per_day === null ||
     max_runs_per_month === null ||
     max_steps_per_month === null ||
     max_concurrent_runs === null
   ) {
-    return { ok: false, error: 'Quota values out of bounds' };
+    return { ok: false, status: 400, error: 'Quota values out of bounds' };
   }
-  return {
-    ok: true,
-    quota: {
-      max_runs_per_day,
-      max_runs_per_month,
-      max_steps_per_month,
-      max_concurrent_runs,
-    },
+  const next: OrgQuota = {
+    max_runs_per_day,
+    max_runs_per_month,
+    max_steps_per_month,
+    max_concurrent_runs,
   };
+  if (ceiling) {
+    for (const metric of allowedKeys) {
+      const allowedMax = Math.max(ceiling[metric], current[metric]);
+      if (next[metric] > allowedMax) {
+        return { ok: false, status: 403, error: 'quota_ceiling_exceeded' };
+      }
+    }
+  }
+  return { ok: true, quota: next };
 }
 
 export async function readOrgQuota(
@@ -144,24 +169,69 @@ export async function readOrgQuota(
   };
 }
 
+async function decrementRunMetersLocked(client: PoolClient, startedAtSec: number): Promise<void> {
+  const { day, month } = utcPeriodKeys(startedAtSec);
+  for (const [kind, key] of [['day', day], ['month', month]] as const) {
+    await client.query(
+      `UPDATE fl_usage_meters
+       SET runs_started = GREATEST(runs_started - 1, 0), updated_at = now()
+       WHERE period_kind = $1 AND period_key = $2`,
+      [kind, key],
+    );
+  }
+}
+
+export async function refundRunQuota(
+  client: PoolClient,
+  orgId: string,
+  startedAtSec: number,
+): Promise<void> {
+  if (!Number.isFinite(startedAtSec)) return;
+  await acquireQuotaLock(client, orgId);
+  await decrementRunMetersLocked(client, startedAtSec);
+}
+
 export async function consumeRunQuota(
   client: PoolClient,
   orgId: string,
   nowSec: number,
-  options?: { excludeRunId?: string },
+  options?: { excludeRunId?: string; stalePendingSec?: number },
 ): Promise<void> {
-  await client.query("SELECT pg_advisory_xact_lock(hashtextextended('flows-quota:' || $1, 0))", [orgId]);
+  await acquireQuotaLock(client, orgId);
   const { quota } = await readOrgQuota(client);
   const { day, month } = utcPeriodKeys(nowSec);
-  const activeRes = options?.excludeRunId
-    ? await client.query<{ active: number | string }>(
-        "SELECT COUNT(*)::integer AS active FROM fl_runs WHERE status IN ('pending','queued','running','waiting','waiting_approval') AND id <> $1",
-        [options.excludeRunId],
-      )
-    : await client.query<{ active: number | string }>(
-        "SELECT COUNT(*)::integer AS active FROM fl_runs WHERE status IN ('pending','queued','running','waiting','waiting_approval')",
-      );
-  const active = toSafeNumber(activeRes.rows[0]?.active, 0);
+  const countActive = async (): Promise<number> => {
+    const activeRes = options?.excludeRunId
+      ? await client.query<{ active: number | string }>(
+          "SELECT COUNT(*)::integer AS active FROM fl_runs WHERE status IN ('pending','queued','running','waiting','waiting_approval') AND id <> $1",
+          [options.excludeRunId],
+        )
+      : await client.query<{ active: number | string }>(
+          "SELECT COUNT(*)::integer AS active FROM fl_runs WHERE status IN ('pending','queued','running','waiting','waiting_approval')",
+        );
+    return toSafeNumber(activeRes.rows[0]?.active, 0);
+  };
+  let active = await countActive();
+  if (active >= quota.max_concurrent_runs) {
+    const staleSec = options?.stalePendingSec ?? 300;
+    const reaped = await client.query<{ started_sec: number | string | null }>(
+      `UPDATE fl_runs
+       SET status = 'start_failed', finished_at = now(), error_summary = 'Reaped stale pending run'
+       WHERE status = 'pending'
+         AND started_at <= to_timestamp($1::double precision - $2::double precision)
+         AND ($3::text IS NULL OR id <> $3)
+       RETURNING EXTRACT(EPOCH FROM started_at)::bigint AS started_sec`,
+      [nowSec, staleSec, options?.excludeRunId ?? null],
+    );
+    for (const row of reaped.rows) {
+      if (row.started_sec !== null && row.started_sec !== undefined) {
+        await decrementRunMetersLocked(client, toSafeNumber(row.started_sec, nowSec));
+      }
+    }
+    if (reaped.rows.length > 0) {
+      active = await countActive();
+    }
+  }
   if (active >= quota.max_concurrent_runs) {
     throw new QuotaExceededError('max_concurrent_runs', quota.max_concurrent_runs, active);
   }
@@ -201,6 +271,7 @@ export async function recordStepUsage(
   nowSec: number,
 ): Promise<void> {
   if (!Number.isSafeInteger(stepCount) || stepCount <= 0) return;
+  await acquireQuotaLock(client, orgId);
   const { day, month } = utcPeriodKeys(nowSec);
   for (const [kind, key] of [['day', day], ['month', month]] as const) {
     await client.query(
@@ -216,6 +287,7 @@ export async function recordStepUsage(
 export async function readUsageSummary(client: PoolClient, nowSec: number, days: number) {
   const { quota, is_default } = await readOrgQuota(client);
   const { day, month } = utcPeriodKeys(nowSec);
+  const minDay = utcPeriodKeys(nowSec - (days - 1) * 86_400).day;
   const activeRes = await client.query<{ active: number | string }>(
     "SELECT COUNT(*)::integer AS active FROM fl_runs WHERE status IN ('pending','queued','running','waiting','waiting_approval')",
   );
@@ -224,8 +296,8 @@ export async function readUsageSummary(client: PoolClient, nowSec: number, days:
     [day, month],
   );
   const historyRes = await client.query<{ period_key: string; runs_started: number | string; steps_recorded: number | string }>(
-    "SELECT period_key,runs_started,steps_recorded FROM fl_usage_meters WHERE period_kind='day' ORDER BY period_key DESC LIMIT $1",
-    [days],
+    "SELECT period_key,runs_started,steps_recorded FROM fl_usage_meters WHERE period_kind='day' AND period_key >= $1 ORDER BY period_key DESC LIMIT $2",
+    [minDay, days],
   );
   const dayRow = currentRes.rows.find(r => r.period_kind === 'day');
   const monthRow = currentRes.rows.find(r => r.period_kind === 'month');
@@ -274,21 +346,58 @@ export async function recordAuditEvent(client: PoolClient, event: AuditEventInpu
     [
       randomUUID(),
       event.orgId,
-      event.actorId,
-      event.actorRole,
+      event.actorId.slice(0, 256),
+      event.actorRole.slice(0, 64),
       event.action,
       event.resourceType,
-      event.resourceId,
+      event.resourceId.slice(0, 256),
       safeSummary,
       JSON.stringify(safeMetadata),
     ],
   );
 }
 
+const RFC3339_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+export function isValidRfc3339(value: string): boolean {
+  return RFC3339_RE.test(value) && Number.isFinite(Date.parse(value));
+}
+
+export interface AuditCursor {
+  readonly created_at: string;
+  readonly id: string;
+}
+
+export function encodeAuditCursor(cursor: AuditCursor): string {
+  return Buffer.from(JSON.stringify({ t: cursor.created_at, i: cursor.id }), 'utf8').toString('base64url');
+}
+
+export function decodeAuditCursor(raw: string): AuditCursor | null {
+  if (!raw || raw.length > 512) return null;
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const obj = parsed as Record<string, unknown>;
+    if (
+      typeof obj.t !== 'string' ||
+      !isValidRfc3339(obj.t) ||
+      typeof obj.i !== 'string' ||
+      obj.i.length < 1 ||
+      obj.i.length > 128
+    ) {
+      return null;
+    }
+    return { created_at: obj.t, id: obj.i };
+  } catch {
+    return null;
+  }
+}
+
 export interface AuditExportQuery {
   readonly since?: string;
   readonly until?: string;
   readonly action?: string;
+  readonly cursor?: AuditCursor;
   readonly limit: number;
 }
 
@@ -308,7 +417,7 @@ export interface AuditExportEntry {
 export async function queryAuditLog(
   client: PoolClient,
   filter: AuditExportQuery,
-): Promise<AuditExportEntry[]> {
+): Promise<{ entries: AuditExportEntry[]; has_more: boolean; next_cursor: string | null }> {
   const res = await client.query<{
     id: string;
     org_id: string;
@@ -319,18 +428,30 @@ export async function queryAuditLog(
     resource_id: string;
     summary: string | null;
     metadata_json: unknown;
-    created_at: Date | string;
+    created_at_iso?: string;
+    created_at?: Date | string;
   }>(
-    `SELECT id,org_id,actor_id,actor_role,action,resource_type,resource_id,summary,metadata_json,created_at
+    `SELECT id,org_id,actor_id,actor_role,action,resource_type,resource_id,summary,metadata_json,
+            to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at_iso
      FROM fl_audit_log
      WHERE ($1::timestamptz IS NULL OR created_at >= $1::timestamptz)
        AND ($2::timestamptz IS NULL OR created_at <= $2::timestamptz)
        AND ($3::text IS NULL OR action = $3)
+       AND ($4::timestamptz IS NULL OR (created_at, id) < ($4::timestamptz, $5::text))
      ORDER BY created_at DESC, id DESC
-     LIMIT $4`,
-    [filter.since ?? null, filter.until ?? null, filter.action ?? null, filter.limit],
+     LIMIT $6`,
+    [
+      filter.since ?? null,
+      filter.until ?? null,
+      filter.action ?? null,
+      filter.cursor?.created_at ?? null,
+      filter.cursor?.id ?? null,
+      filter.limit + 1,
+    ],
   );
-  return res.rows.map(row => ({
+  const hasMore = res.rows.length > filter.limit;
+  const sliced = hasMore ? res.rows.slice(0, filter.limit) : res.rows;
+  const entries = sliced.map(row => ({
     id: row.id,
     org_id: row.org_id,
     actor_id: row.actor_id,
@@ -340,8 +461,19 @@ export async function queryAuditLog(
     resource_id: row.resource_id,
     summary: row.summary,
     metadata_json: row.metadata_json,
-    created_at: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
+    created_at:
+      typeof row.created_at_iso === 'string'
+        ? row.created_at_iso
+        : row.created_at instanceof Date
+          ? row.created_at.toISOString()
+          : String(row.created_at ?? ''),
   }));
+  const last = entries.at(-1);
+  return {
+    entries,
+    has_more: hasMore,
+    next_cursor: hasMore && last ? encodeAuditCursor({ created_at: last.created_at, id: last.id }) : null,
+  };
 }
 
 export function formatAuditNdjson(entries: readonly AuditExportEntry[]): string {

@@ -23,14 +23,14 @@ CREATE TABLE IF NOT EXISTS public.fl_usage_meters (
 );
 
 CREATE TABLE IF NOT EXISTS public.fl_audit_log (
-  id text PRIMARY KEY,
+  id text PRIMARY KEY CHECK (length(id) >= 1 AND length(id) <= 128),
   org_id text NOT NULL CONSTRAINT fl_audit_log_org_id_valid CHECK (org_id ~ '^[A-Za-z0-9_-]{1,128}$'),
-  actor_id text NOT NULL,
-  actor_role text NOT NULL,
+  actor_id text NOT NULL CHECK (length(actor_id) >= 1 AND length(actor_id) <= 256),
+  actor_role text NOT NULL CHECK (length(actor_role) >= 1 AND length(actor_role) <= 64),
   action text NOT NULL CHECK (action ~ '^[a-z][a-z0-9_.-]{1,80}$'),
   resource_type text NOT NULL CHECK (resource_type ~ '^[a-z][a-z0-9_-]{1,64}$'),
-  resource_id text NOT NULL,
-  summary text,
+  resource_id text NOT NULL CHECK (length(resource_id) >= 1 AND length(resource_id) <= 256),
+  summary text CHECK (summary IS NULL OR length(summary) <= 500),
   metadata_json jsonb NOT NULL DEFAULT '{}'::jsonb,
   created_at timestamptz NOT NULL DEFAULT now(),
   UNIQUE (org_id, id)
@@ -39,6 +39,10 @@ CREATE TABLE IF NOT EXISTS public.fl_audit_log (
 DO $$ BEGIN
   IF to_regclass('public.fl_audit_log_org_created_idx') IS NULL THEN
     CREATE INDEX fl_audit_log_org_created_idx ON public.fl_audit_log (org_id, created_at DESC, id DESC);
+  END IF;
+  IF to_regclass('public.idx_fl_runs_active_org') IS NULL THEN
+    CREATE INDEX idx_fl_runs_active_org ON public.fl_runs (org_id, id)
+      WHERE status IN ('pending','queued','running','waiting','waiting_approval');
   END IF;
 END $$;
 

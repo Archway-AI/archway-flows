@@ -49,7 +49,7 @@ cp .env.example .env
 docker compose -f compose.quickstart.yml up --build
 ```
 
-For single-host Linux systemd production deployments with nightly encrypted-ready Postgres and blob backups, see [deploy/single-host/README.md](deploy/single-host/README.md).
+For single-host Linux systemd production deployments with atomic nightly Postgres and blob backups (supporting optional `age` encryption), see [deploy/single-host/README.md](deploy/single-host/README.md).
 
 ## Local Development and Verification
 

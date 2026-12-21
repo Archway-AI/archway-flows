@@ -5,21 +5,24 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=flows
-Group=flows
+User=flows-worker
+Group=flows-worker
 WorkingDirectory=/opt/archway-flows
-EnvironmentFile=/etc/archway-flows/flows.env
-# Instance 1 binds 127.0.0.1:7234, instance 2 binds 127.0.0.1:7235, etc.
+EnvironmentFile=/etc/archway-flows/worker.env
+# Instance 1 binds 127.0.0.1:7234, instance 2 binds 127.0.0.1:7235, etc. (1..=64)
 # Enable N workers: systemctl enable --now flows-worker@{1..N}
-ExecStart=/bin/sh -c 'ARCHWAY_FLOWS_BRIDGE_BIND="127.0.0.1:$((7233 + %i))" exec /usr/local/bin/flows-worker'
+ExecStart=/bin/sh -eu -c 'idx="$1"; case "$idx" in ""|*[!0-9]*) echo "invalid worker index" >&2; exit 1;; esac; [ "$idx" -ge 1 ] && [ "$idx" -le 64 ] || { echo "worker index out of range" >&2; exit 1; }; ARCHWAY_FLOWS_BRIDGE_BIND="127.0.0.1:$((7233 + idx))" exec /usr/local/bin/flows-worker' -- %i
 Restart=always
 RestartSec=3
 KillSignal=SIGTERM
 TimeoutStopSec=60
 NoNewPrivileges=true
+CapabilityBoundingSet=
+PrivateDevices=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+UMask=0027
 ReadWritePaths=/var/lib/archway-flows/blobs
 StandardOutput=journal
 StandardError=journal

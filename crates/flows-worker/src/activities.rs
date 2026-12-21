@@ -845,7 +845,17 @@ impl FlowActivities {
                 input.is_embedded_child,
             )
             .await
-            .map_err(|_| failure("RUN_REGISTER_FAILED", false))
+            .map_err(|err| match err {
+                crate::control_plane::ControlPlaneError::Rejected(
+                    reqwest::StatusCode::TOO_MANY_REQUESTS,
+                ) => failure("QUOTA_EXCEEDED", true),
+                crate::control_plane::ControlPlaneError::Rejected(
+                    reqwest::StatusCode::BAD_REQUEST
+                    | reqwest::StatusCode::FORBIDDEN
+                    | reqwest::StatusCode::NOT_FOUND,
+                ) => failure("RUN_REGISTER_REJECTED", true),
+                _ => failure("RUN_REGISTER_FAILED", false),
+            })
     }
 
     #[activity(name = "control_plane.record_steps_batch")]

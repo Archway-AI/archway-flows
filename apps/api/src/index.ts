@@ -14,21 +14,27 @@ import type { AuthIdentity, AuthResolver } from './auth.js';
 import { verifyWebhookSignature, verifyWebhookSignatureDetailed, verifyInternalSignature } from './webhook-signature.js';
 import type { TenantRateLimiter } from './rate-limit.js';
 import {
+  DEFAULT_ORG_QUOTA,
   QuotaExceededError,
+  acquireQuotaLock,
   canAdminWrite,
   canAuthor,
   canExportAudit,
   consumeRunQuota,
+  decodeAuditCursor,
   formatAuditNdjson,
+  isValidRfc3339,
   queryAuditLog,
   readOrgQuota,
   readUsageSummary,
   recordAuditEvent,
   recordStepUsage,
+  refundRunQuota,
   validateQuotaUpdate,
+  type OrgQuota,
 } from './governance.js';
 export { TenantRateLimiter, type TenantRateLimiterOptions, type RateLimitDecision } from './rate-limit.js';
-export { DEFAULT_ORG_QUOTA, QuotaExceededError, type OrgQuota, type QuotaMetric } from './governance.js';
+export { DEFAULT_ORG_QUOTA, HARD_MAX_QUOTA, QuotaExceededError, type OrgQuota, type QuotaMetric } from './governance.js';
 
 export { HttpWorkflowStarter, type HttpWorkflowStarterOptions } from './starter-http.js';
 export { createStaticTokenAuthResolver, createConsoleJwtAuthResolver } from './auth.js';
@@ -113,6 +119,7 @@ export interface ApiDependencies {
   readonly nowSec?: () => number;
   readonly webhookSecretResolver?: (ref: string, orgId: string) => string | null | Promise<string | null>;
   readonly pollSource?: PollSourceAdapter;
+  readonly quotaCeiling?: Partial<OrgQuota>;
 }
 
 type ObjectValue = Record<string, unknown>;
@@ -140,11 +147,12 @@ const SCHEDULE_OUTBOX_NAMESPACE = '_schedule_outbox';
 const SCHEDULE_OUTBOX_LEASE_NAMESPACE = '_schedule_outbox_lease';
 const PIN_CLEARED_MARKER = '__archwayPinCleared';
 function normalizeStepRow(row: ObjectValue): ObjectValue {
-  if (typeof row.duration_ms === 'string' && /^-?\d+$/.test(row.duration_ms)) {
-    const parsed = Number(row.duration_ms);
-    if (Number.isSafeInteger(parsed)) return { ...row, duration_ms: parsed };
+  const clean = Object.hasOwn(row, 'is_new') ? (({ is_new: _ignored, ...rest }) => rest)(row) : row;
+  if (typeof clean.duration_ms === 'string' && /^-?\d+$/.test(clean.duration_ms)) {
+    const parsed = Number(clean.duration_ms);
+    if (Number.isSafeInteger(parsed)) return { ...clean, duration_ms: parsed };
   }
-  return row;
+  return clean;
 }
 function isPinCleared(value: unknown): boolean {
   return object(value) && value[PIN_CLEARED_MARKER] === true && Object.keys(value).length === 1;
@@ -227,11 +235,40 @@ async function enqueueScheduleOutbox(client: PoolClient, orgId: string, ops: Sch
 async function jsonBody(request: Request): Promise<unknown> { try { return await request.json(); } catch { return null; } }
 function unauthorized() { return new Response(JSON.stringify({ ok: false, error: 'unauthorized' }), { status: 401, headers: { 'content-type': 'application/json' } }); }
 function invalid(message: string) { return new Response(JSON.stringify({ ok: false, error: message }), { status: 400, headers: { 'content-type': 'application/json' } }); }
-function quotaExceededResponse(error: QuotaExceededError): Response {
+function quotaExceededResponse(
+  error: QuotaExceededError,
+  options?: { redactDetails?: boolean; extra?: Record<string, unknown> },
+): Response {
+  const payload = options?.redactDetails
+    ? { ok: false, error: 'quota_exceeded' }
+    : { ok: false, error: 'quota_exceeded', metric: error.metric, limit: error.limit, current: error.current, ...(options?.extra ?? {}) };
   return new Response(
-    JSON.stringify({ ok: false, error: 'quota_exceeded', metric: error.metric, limit: error.limit, current: error.current }),
+    JSON.stringify(payload),
     { status: 429, headers: { 'content-type': 'application/json', 'Retry-After': '60' } },
   );
+}
+async function markRunStartFailedAndRefund(
+  client: PoolClient,
+  orgId: string,
+  runRecordId: string,
+  summary: string,
+  fallbackNowSec: number,
+): Promise<boolean> {
+  const updated = await client.query<{ started_sec?: number | string | null }>(
+    "UPDATE fl_runs SET status='start_failed',finished_at=now(),error_summary=$2 WHERE id=$1 AND status='pending' RETURNING EXTRACT(EPOCH FROM started_at)::bigint AS started_sec",
+    [runRecordId, summary],
+  );
+  const row = updated.rows[0];
+  if (!row) return false;
+  const raw = row.started_sec;
+  const startedSec =
+    typeof raw === 'number' && Number.isFinite(raw)
+      ? raw
+      : typeof raw === 'string' && /^-?\d+$/.test(raw)
+        ? Number(raw)
+        : fallbackNowSec;
+  await refundRunQuota(client, orgId, startedSec);
+  return true;
 }
 function canWrite(identity: AuthIdentity): boolean {
   return canAdminWrite(identity);
@@ -594,7 +631,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           await withOrgTx(deps.pool, identity.orgId, client => client.query("UPDATE fl_runs SET run_id=$2,status=CASE WHEN status='pending' THEN 'running' ELSE status END WHERE id=$1", [runRecordId, started.runId]));
           return { workflowId: started.workflowId, runId: started.runId, status: 'running', output: { workflowId: started.workflowId, runId: started.runId, status: 'running' } };
         } catch (error) {
-          await withOrgTx(deps.pool, identity.orgId, client => client.query("UPDATE fl_runs SET status='start_failed',finished_at=now(),error_summary='MCP flow start failed' WHERE id=$1 AND status='pending'", [runRecordId]));
+          await withOrgTx(deps.pool, identity.orgId, client => markRunStartFailedAndRefund(client, identity.orgId, runRecordId, 'MCP flow start failed', deps.nowSec?.() ?? Math.floor(Date.now() / 1000)));
           throw error;
         }
       },
@@ -865,6 +902,12 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   app.post('/v1/config/plan', configHandler(false));
   app.post('/v1/config/apply', configHandler(true));
 
+  const effectiveQuotaCeiling: OrgQuota = {
+    max_runs_per_day: deps.quotaCeiling?.max_runs_per_day ?? DEFAULT_ORG_QUOTA.max_runs_per_day,
+    max_runs_per_month: deps.quotaCeiling?.max_runs_per_month ?? DEFAULT_ORG_QUOTA.max_runs_per_month,
+    max_steps_per_month: deps.quotaCeiling?.max_steps_per_month ?? DEFAULT_ORG_QUOTA.max_steps_per_month,
+    max_concurrent_runs: deps.quotaCeiling?.max_concurrent_runs ?? DEFAULT_ORG_QUOTA.max_concurrent_runs,
+  };
   app.get('/v1/quotas', async (c) => {
     const identity = c.get('identity');
     const result = await withOrgTx(deps.pool, identity.orgId, client => readOrgQuota(client));
@@ -875,8 +918,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (!canWrite(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
     const body = await jsonBody(c.req.raw);
     const updated = await withOrgTx(deps.pool, identity.orgId, async client => {
+      await acquireQuotaLock(client, identity.orgId);
       const existing = await readOrgQuota(client);
-      const checked = validateQuotaUpdate(body, existing.quota);
+      const checked = validateQuotaUpdate(body, existing.quota, effectiveQuotaCeiling);
       if (!checked.ok) return checked;
       const q = checked.quota;
       const saved = await client.query<{ updated_at: Date | string }>(
@@ -896,8 +940,41 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       const ts = saved.rows[0]?.updated_at;
       return { ok: true as const, quota: q, updated_at: ts instanceof Date ? ts.toISOString() : typeof ts === 'string' ? ts : new Date((deps.nowSec?.() ?? Math.floor(Date.now() / 1000)) * 1000).toISOString() };
     });
-    if (!updated.ok) return invalid(updated.error);
+    if (!updated.ok) return c.json({ ok: false, error: updated.error }, updated.status);
     return c.json({ ok: true, org_id: identity.orgId, ...updated.quota, is_default: false, updated_by: identity.actorId, updated_at: updated.updated_at });
+  });
+  app.put('/internal/orgs/:orgId/quotas', async (c) => {
+    const raw = Buffer.from(await c.req.arrayBuffer());
+    const orgId = c.req.param('orgId');
+    const orgHeader = c.req.header('x-archway-org-id');
+    if (!orgPattern.test(orgId) || (orgHeader !== undefined && orgHeader !== orgId) || !verifyInternalSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'), deps.internalAuthSecret, { nowSec: deps.nowSec?.() })) return unauthorized();
+    let body: unknown;
+    try { body = JSON.parse(raw.toString('utf8')); } catch { return invalid('Invalid JSON'); }
+    const updated = await withOrgTx(deps.pool, orgId, async client => {
+      await acquireQuotaLock(client, orgId);
+      const existing = await readOrgQuota(client);
+      const checked = validateQuotaUpdate(body, existing.quota);
+      if (!checked.ok) return checked;
+      const q = checked.quota;
+      const saved = await client.query<{ updated_at: Date | string }>(
+        `INSERT INTO fl_org_quotas (org_id,max_runs_per_day,max_runs_per_month,max_steps_per_month,max_concurrent_runs,updated_by,updated_at)
+         VALUES ($1,$2,$3,$4,$5,'platform-operator',now())
+         ON CONFLICT (org_id) DO UPDATE
+           SET max_runs_per_day=EXCLUDED.max_runs_per_day,
+               max_runs_per_month=EXCLUDED.max_runs_per_month,
+               max_steps_per_month=EXCLUDED.max_steps_per_month,
+               max_concurrent_runs=EXCLUDED.max_concurrent_runs,
+               updated_by=EXCLUDED.updated_by,
+               updated_at=now()
+         RETURNING updated_at`,
+        [orgId, q.max_runs_per_day, q.max_runs_per_month, q.max_steps_per_month, q.max_concurrent_runs],
+      );
+      await recordAuditEvent(client, { orgId, actorId: 'platform-operator', actorRole: 'operator', action: 'quota.operator_updated', resourceType: 'org_quota', resourceId: orgId, summary: 'Operator updated organization quotas', metadata: { ...q } });
+      const ts = saved.rows[0]?.updated_at;
+      return { ok: true as const, quota: q, updated_at: ts instanceof Date ? ts.toISOString() : typeof ts === 'string' ? ts : new Date((deps.nowSec?.() ?? Math.floor(Date.now() / 1000)) * 1000).toISOString() };
+    });
+    if (!updated.ok) return c.json({ ok: false, error: updated.error }, updated.status);
+    return c.json({ ok: true, org_id: orgId, ...updated.quota, is_default: false, updated_by: 'platform-operator', updated_at: updated.updated_at });
   });
   app.get('/v1/usage', async (c) => {
     const identity = c.get('identity');
@@ -916,24 +993,27 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const since = c.req.query('since');
     const until = c.req.query('until');
     const action = c.req.query('action');
-    if (since !== undefined && !Number.isFinite(Date.parse(since))) return invalid('Invalid since timestamp');
-    if (until !== undefined && !Number.isFinite(Date.parse(until))) return invalid('Invalid until timestamp');
+    const cursorRaw = c.req.query('cursor');
+    if (since !== undefined && !isValidRfc3339(since)) return invalid('Invalid since timestamp');
+    if (until !== undefined && !isValidRfc3339(until)) return invalid('Invalid until timestamp');
     if (action !== undefined && !/^[a-z][a-z0-9_.-]{1,80}$/.test(action)) return invalid('Invalid action');
+    const cursor = cursorRaw !== undefined ? decodeAuditCursor(cursorRaw) : undefined;
+    if (cursorRaw !== undefined && !cursor) return invalid('Invalid cursor');
     const limitText = c.req.query('limit');
     const limit = limitText === undefined ? 500 : Number(limitText);
     if (!Number.isInteger(limit) || limit < 1 || limit > 5000) return invalid('Invalid limit');
-    const entries = await withOrgTx(deps.pool, identity.orgId, client => queryAuditLog(client, { since, until, action, limit }));
+    const page = await withOrgTx(deps.pool, identity.orgId, client => queryAuditLog(client, { since, until, action, cursor: cursor ?? undefined, limit }));
     if (format === 'ndjson') {
-      return new Response(formatAuditNdjson(entries), {
-        status: 200,
-        headers: {
-          'content-type': 'application/x-ndjson; charset=utf-8',
-          'content-disposition': 'attachment; filename="flows-audit.ndjson"',
-          'x-content-type-options': 'nosniff',
-        },
-      });
+      const headers: Record<string, string> = {
+        'content-type': 'application/x-ndjson; charset=utf-8',
+        'content-disposition': 'attachment; filename="flows-audit.ndjson"',
+        'x-content-type-options': 'nosniff',
+        'x-has-more': page.has_more ? 'true' : 'false',
+      };
+      if (page.next_cursor) headers['x-next-cursor'] = page.next_cursor;
+      return new Response(formatAuditNdjson(page.entries), { status: 200, headers });
     }
-    return c.json({ ok: true, org_id: identity.orgId, count: entries.length, entries });
+    return c.json({ ok: true, org_id: identity.orgId, count: page.entries.length, has_more: page.has_more, next_cursor: page.next_cursor, entries: page.entries });
   });
 
   app.post('/v1/triggers/poll/:flowSlug', async (c) => {
@@ -987,14 +1067,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       let claimed;
       try {
         claimed = await withOrgTx(deps.pool, identity.orgId, async client => {
-          const existing = await client.query<{ id: string }>('SELECT id FROM fl_runs WHERE workflow_id=$1', [workflowId]);
-          const res = await client.query<{ id: string; flow_version_id: string; trigger_payload_json: unknown; person_key: string | null; cancel_on_withdrawal: boolean }>(
+          const res = await client.query<{ id: string; flow_version_id: string; trigger_payload_json: unknown; person_key: string | null; cancel_on_withdrawal: boolean; prev_status?: string | null }>(
             `INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,person_key,cancel_on_withdrawal)
              VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10)
              ON CONFLICT (org_id,workflow_id) DO UPDATE
                SET run_id=EXCLUDED.run_id,status='pending',started_at=now(),finished_at=NULL,error_summary=NULL
                WHERE fl_runs.status='start_failed' OR (fl_runs.status='pending' AND fl_runs.started_at <= now() - interval '60 seconds')
-             RETURNING id,flow_version_id,trigger_payload_json,person_key,cancel_on_withdrawal`,
+             RETURNING id,flow_version_id,trigger_payload_json,person_key,cancel_on_withdrawal,OLD.status AS prev_status`,
             [runRecordId, identity.orgId, state.flow.id, state.flow.active_version_id, workflowId, `pending:${runRecordId}`, triggerEventId, JSON.stringify(item.payload), personKey(item.payload) ?? null, cancelOnWithdrawal(state.flow.definition_json)],
           );
           const row = res.rows[0];
@@ -1002,7 +1081,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             const currentRun = await client.query<{ status: string }>('SELECT status FROM fl_runs WHERE workflow_id=$1', [workflowId]);
             return currentRun.rows[0]?.status === 'pending' ? { kind: 'in_progress' as const } : { kind: 'duplicate' as const };
           }
-          if (!existing.rows[0]) {
+          if (row.prev_status !== 'pending') {
             await consumeRunQuota(client, identity.orgId, deps.nowSec?.() ?? Math.floor(Date.now() / 1000), { excludeRunId: row.id });
           }
           const storedPayload = object(row.trigger_payload_json) ? row.trigger_payload_json : item.payload;
@@ -1034,12 +1113,12 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         else started.push({ key: item.key, workflow_id: workflowId, run_id: run.runId });
       } catch (error) {
         const summary = (error instanceof Error ? error.message : String(error)).slice(0, 500);
-        await withOrgTx(deps.pool, identity.orgId, client => client.query("UPDATE fl_runs SET status='start_failed',finished_at=now(),error_summary=$2 WHERE id=$1 AND status='pending'", [claimedId, summary]));
+        await withOrgTx(deps.pool, identity.orgId, client => markRunStartFailedAndRefund(client, identity.orgId, claimedId, summary, deps.nowSec?.() ?? Math.floor(Date.now() / 1000)));
         failures.push({ key: item.key, workflow_id: workflowId, error: summary });
       }
     }
     if (failures.length > 0) return c.json({ ok: false, status: 'retryable_error', flow_slug: flowSlug, started, duplicates, failures }, 503);
-    if (quotaFailure) return quotaExceededResponse(quotaFailure);
+    if (quotaFailure) return quotaExceededResponse(quotaFailure, { extra: { flow_slug: flowSlug, cursor: state.cursor, started, duplicates } });
     if (nextCursor !== undefined) {
       await withOrgTx(deps.pool, identity.orgId, client => client.query(
         "INSERT INTO fl_state_kv (org_id,namespace,key,value_json,expires_at) VALUES ($1,'poll_cursor',$2,$3,NULL) ON CONFLICT (org_id,namespace,key) DO UPDATE SET value_json=EXCLUDED.value_json,expires_at=NULL,updated_at=now()",
@@ -1117,11 +1196,11 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           return { kind: 'claimed' as const, id: inserted.rows[0].id, versionId: flow.version_id, definition: flow.definition_json, subflows: flow.subflows, event: event as ObjectValue, personKey: personKey(event), cancel: cancelOnWithdrawal(flow.definition_json) };
         }
         if (sigDigest) {
-          const reclaimed = await client.query<{ id: string; flow_version_id: string; trigger_payload_json: ObjectValue; person_key: string | null; cancel_on_withdrawal: boolean }>(
+          const reclaimed = await client.query<{ id: string; flow_version_id: string; trigger_payload_json: ObjectValue; person_key: string | null; cancel_on_withdrawal: boolean; prev_status?: string | null }>(
             `UPDATE fl_runs SET status='pending',run_id=$2,started_at=to_timestamp($7::double precision),finished_at=NULL,error_summary=NULL
              WHERE workflow_id=$1 AND (status='start_failed' OR (status='pending' AND started_at <= to_timestamp($7::double precision - 60)))
                AND EXISTS (SELECT 1 FROM fl_flows f JOIN fl_trigger_subscriptions s ON s.org_id=f.org_id AND s.flow_id=f.id AND s.flow_version_id=f.active_version_id WHERE f.id=$3 AND f.status='active' AND s.id=$4 AND s.enabled AND s.subscription_token_hash=$5 AND f.active_version_id=$6)
-             RETURNING id,flow_version_id,trigger_payload_json,person_key,cancel_on_withdrawal`,
+             RETURNING id,flow_version_id,trigger_payload_json,person_key,cancel_on_withdrawal,OLD.status AS prev_status`,
             [workflowId, `pending:${initialId}`, flow.id, lookup.subscription_id, tokenHash, flow.version_id, now],
           );
           if (reclaimed.rows[0]) {
@@ -1136,6 +1215,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
               }
             }
             if (isSyncDef(definition) && !deps.workflowStarter.startSyncWebhook) throw new SyncWebhookUnavailable();
+            if (row.prev_status === 'start_failed') {
+              await consumeRunQuota(client, lookup.org_id, now, { excludeRunId: row.id });
+            }
             return { kind: 'claimed' as const, id: row.id, versionId: row.flow_version_id, definition, subflows, event: object(row.trigger_payload_json) ? row.trigger_payload_json : event as ObjectValue, personKey: row.person_key ?? undefined, cancel: Boolean(row.cancel_on_withdrawal) };
           }
           const activeSub = await client.query('SELECT 1 FROM fl_flows f JOIN fl_trigger_subscriptions s ON s.org_id=f.org_id AND s.flow_id=f.id AND s.flow_version_id=f.active_version_id WHERE f.id=$1 AND f.status=\'active\' AND s.id=$2 AND s.enabled AND s.subscription_token_hash=$3 AND f.active_version_id=$4', [flow.id, lookup.subscription_id, tokenHash, flow.version_id]);
@@ -1147,7 +1229,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       if (error instanceof UnauthorizedWebhookClaim) return unauthorized();
       if (error instanceof DuplicateWebhookClaim) return c.json({ ok: false, error: 'duplicate_webhook_signature' }, 409);
       if (error instanceof SyncWebhookUnavailable) return c.json({ ok: false, error: 'sync_webhook_unavailable' }, 503);
-      if (error instanceof QuotaExceededError) return quotaExceededResponse(error);
+      if (error instanceof QuotaExceededError) return quotaExceededResponse(error, { redactDetails: true });
       throw error;
     }
     if (claimed.kind === 'in_progress') return c.json({ ok: false, error: 'delivery_in_progress' }, 503, { 'Retry-After': '1' });
@@ -1165,8 +1247,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       );
     };
     const markStartFailed = async () => withOrgTx(deps.pool, lookup.org_id, async client => {
-      const updated = await client.query("UPDATE fl_runs SET status='start_failed',finished_at=now(),error_summary='Workflow start failed' WHERE id=$1 AND status='pending' RETURNING id", [id]);
-      if (updated.rows[0] && sigDigest && replayNonce) {
+      const transitioned = await markRunStartFailedAndRefund(client, lookup.org_id, id, 'Workflow start failed', deps.nowSec?.() ?? Math.floor(Date.now() / 1000));
+      if (transitioned && sigDigest && replayNonce) {
         await client.query("DELETE FROM fl_dedupe_keys WHERE scope='webhook_signature' AND dedupe_key=$1 AND metadata_json->>'nonce'=$2", [sigDigest, replayNonce]);
       }
     });
@@ -1340,7 +1422,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           const id = randomUUID();
           const insertVersionId = existingRun.rows[0]?.flow_version_id ?? flow.active_version_id;
           if (!insertVersionId) return { kind: 'skipped' as const };
-          const inserted = await client.query<{ id: string; flow_version_id: string; trigger_payload_json: unknown; person_key: string | null; cancel_on_withdrawal: boolean }>(
+          const inserted = await client.query<{ id: string; flow_version_id: string; trigger_payload_json: unknown; person_key: string | null; cancel_on_withdrawal: boolean; prev_status?: string | null }>(
             `INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,person_key,cancel_on_withdrawal)
              VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10)
              ON CONFLICT (org_id,workflow_id) DO UPDATE
@@ -1351,7 +1433,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                    error_summary=NULL
                WHERE fl_runs.status = 'start_failed'
                   OR (fl_runs.status = 'pending' AND fl_runs.started_at <= now() - interval '60 seconds')
-             RETURNING id,flow_version_id,trigger_payload_json,person_key,cancel_on_withdrawal`,
+             RETURNING id,flow_version_id,trigger_payload_json,person_key,cancel_on_withdrawal,OLD.status AS prev_status`,
             [id, ingress.orgId, flow.id, insertVersionId, workflowId, `pending:${id}`, eventId, JSON.stringify(event), personKey(event) ?? null, Boolean(flow.definition_json && cancelOnWithdrawal(flow.definition_json))],
           );
           if (!inserted.rows[0]) {
@@ -1360,7 +1442,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             return { kind: 'duplicate' as const, slug: flow.slug, workflowId };
           }
           const row = inserted.rows[0];
-          if (!existingRun.rows[0]) {
+          if (row.prev_status !== 'pending') {
             await consumeRunQuota(client, ingress.orgId, deps.nowSec?.() ?? Math.floor(Date.now() / 1000), { excludeRunId: row.id });
           }
           const effectiveVersionId = row.flow_version_id;
@@ -1407,7 +1489,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           continue;
         }
         const summary = (error instanceof Error ? error.message : String(error)).slice(0, 500);
-        await withOrgTx(deps.pool, ingress.orgId, client => client.query("UPDATE fl_runs SET status='start_failed',finished_at=now(),error_summary=$2 WHERE id=$1 AND status='pending'", [claim.id, summary]));
+        await withOrgTx(deps.pool, ingress.orgId, client => markRunStartFailedAndRefund(client, ingress.orgId, claim.id, summary, deps.nowSec?.() ?? Math.floor(Date.now() / 1000)));
         failures.push({ flow_slug: claim.slug, workflow_id: claim.workflowId, error: summary });
       }
     }
@@ -1415,7 +1497,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       return c.json({ ok: false, status: 'retryable_error', event_id: eventId, started, duplicates, failures }, 503);
     }
     if (quotaFailure) {
-      return quotaExceededResponse(quotaFailure);
+      return quotaExceededResponse(quotaFailure, { extra: { event_id: eventId, started, duplicates } });
     }
     return c.json({ ...(signalled ? { ok: true, signalled } : {}), status: started.length ? 'accepted' : duplicates.length ? 'duplicate' : 'ignored', event_id: eventId, started, duplicates }, 202);
   });
@@ -1507,7 +1589,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       await withOrgTx(deps.pool, identity.orgId, client => client.query("UPDATE fl_runs SET run_id=$2,status=CASE WHEN status='pending' THEN 'running' ELSE status END WHERE id=$1", [claim.id, run.runId]));
       return c.json({ ok: true, workflow_id: claim.workflowId, run_id: run.runId, run_record_id: claim.id }, 201);
     } catch {
-      await withOrgTx(deps.pool, identity.orgId, client => client.query("UPDATE fl_runs SET status='start_failed',finished_at=now(),error_summary='Workflow start failed' WHERE id=$1 AND status='pending'", [claim.id]));
+      await withOrgTx(deps.pool, identity.orgId, client => markRunStartFailedAndRefund(client, identity.orgId, claim.id, 'Workflow start failed', deps.nowSec?.() ?? Math.floor(Date.now() / 1000)));
       return c.json({ ok: false, error: 'workflow_start_failed' }, 503);
     }
   });
@@ -1605,21 +1687,30 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           embeddedChild = true;
         }
       }
-      if (!resolvedFlowId) return null;
+      if (!resolvedFlowId) return { kind: 'missing' as const };
       const newId = randomUUID();
-      const inserted = await client.query<{ id: string }>(
+      const inserted = await client.query<{ id: string; is_new?: boolean }>(
         `INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,person_key,cancel_on_withdrawal,is_embedded_child)
          VALUES ($1,$2,$3,$4,$5,$6,'running',$7,$8,$9,$10,$11)
          ON CONFLICT (org_id,workflow_id) DO UPDATE
            SET is_embedded_child = fl_runs.is_embedded_child OR EXCLUDED.is_embedded_child
-         RETURNING id`,
+         RETURNING id, (xmax = 0) AS is_new`,
         [newId, orgId, resolvedFlowId, resolvedVersionId, workflowId, runId, triggerEventId, JSON.stringify(triggerPayload), resolvedPerson, Boolean(explicitCancel) || defCancel, embeddedChild],
       );
-      if (inserted.rows[0]) return inserted.rows[0].id;
+      if (inserted.rows[0]) {
+        if (!embeddedChild && inserted.rows[0].is_new !== false) {
+          await consumeRunQuota(client, orgId, deps.nowSec?.() ?? Math.floor(Date.now() / 1000), { excludeRunId: inserted.rows[0].id });
+        }
+        return { kind: 'ok' as const, id: inserted.rows[0].id };
+      }
       const existing = await client.query<{ id: string }>('SELECT id FROM fl_runs WHERE workflow_id=$1', [workflowId]);
-      return existing.rows[0]?.id ?? null;
+      return existing.rows[0]?.id ? { kind: 'ok' as const, id: existing.rows[0].id } : { kind: 'missing' as const };
+    }).catch((error: unknown) => {
+      if (error instanceof QuotaExceededError) return { kind: 'quota_exceeded' as const, error };
+      throw error;
     });
-    return registered ? c.json({ ok: true, id: registered }) : c.json({ ok: false, error: 'not_found' }, 404);
+    if (registered.kind === 'quota_exceeded') return quotaExceededResponse(registered.error);
+    return registered.kind === 'ok' ? c.json({ ok: true, id: registered.id }) : c.json({ ok: false, error: 'not_found' }, 404);
   });
   app.on('POST', ['/internal/runs/:runId/steps', '/internal/runs/:runId/steps/batch'], async (c) => {
     const batch = c.req.path.endsWith('/batch');
@@ -1659,11 +1750,11 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         }
       }
       let savedStep: ObjectValue | undefined;
-      let savedCount = 0;
+      let newStepsCount = 0;
       let failure: { nodeId: string; summary: string | null } | undefined;
       let lockedRunStatus: string | undefined;
       for (const { body: record, nodeId, attempt } of records) {
-        const step = await client.query(
+        const step = await client.query<ObjectValue>(
           `INSERT INTO fl_run_steps (id,org_id,run_record_id,node_id,attempt,status,input_sha256,output_sha256,output_blob_ref,output_json,ledger_action_id,ledger_receipt_id,duration_ms,error_summary,started_at,finished_at)
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,COALESCE($15::timestamptz,${batch ? 'clock_timestamp()' : 'now()'}),$16)
            ON CONFLICT (org_id,run_record_id,node_id,attempt) DO UPDATE SET
@@ -1672,7 +1763,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
              ledger_action_id=COALESCE(fl_run_steps.ledger_action_id,EXCLUDED.ledger_action_id),
              ledger_receipt_id=COALESCE(fl_run_steps.ledger_receipt_id,EXCLUDED.ledger_receipt_id),
              duration_ms=EXCLUDED.duration_ms,error_summary=EXCLUDED.error_summary,finished_at=EXCLUDED.finished_at
-           WHERE fl_run_steps.status NOT IN ('succeeded','failed','cancelled') RETURNING ${batch ? 'id' : '*'}`,
+           WHERE fl_run_steps.status NOT IN ('succeeded','failed','cancelled') RETURNING ${batch ? 'id' : '*'}, (xmax = 0) AS is_new`,
           [randomUUID(), orgId, runRow.id, nodeId, attempt, record.status, record.input_sha256 ?? null,
             record.output_sha256 ?? null, record.output_blob_ref ?? null, record.output_json === undefined ? null : JSON.stringify(record.output_json),
             record.ledger_action_id ?? null, record.ledger_receipt_id ?? null, record.duration_ms ?? null, record.error_summary ?? null,
@@ -1684,7 +1775,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           return { terminal: true as const, step: existing.rows[0] };
         }
         savedStep = step.rows[0];
-        savedCount++;
+        if (step.rows[0].is_new !== false) {
+          newStepsCount++;
+        }
         if (record.run_status === undefined && record.run_finished_at === undefined && record.run_error_summary === undefined) continue;
         const runTerminal = record.run_status === 'succeeded' || record.run_status === 'failed' || record.run_status === 'cancelled';
         const finishedAt = record.run_finished_at ?? (runTerminal ? record.finished_at : null) ?? null;
@@ -1713,8 +1806,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           }
         }
       }
-      if (savedCount > 0) {
-        await recordStepUsage(client, orgId, savedCount, deps.nowSec?.() ?? Math.floor(Date.now() / 1000));
+      if (newStepsCount > 0) {
+        await recordStepUsage(client, orgId, newStepsCount, deps.nowSec?.() ?? Math.floor(Date.now() / 1000));
       }
       let errorLaunch: StartWorkflowRequest | null = null;
       if (failure) {
@@ -1738,26 +1831,34 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             failedNodeId: failure.nodeId,
             errorSummary: failure.summary,
           };
-          const claimed = await client.query<{ id: string }>(
-            "INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,person_key,cancel_on_withdrawal,is_error_handler) VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,TRUE) ON CONFLICT (org_id,workflow_id) DO NOTHING RETURNING id",
-            [errorRunId, orgId, ef.error_flow_id, ef.error_version_id, errorWorkflowId, `pending:${errorRunId}`, triggerEventId, JSON.stringify(errorEvent), typeof runRow.person_key === 'string' ? runRow.person_key : null, cancelOnWithdrawal(ef.error_definition)],
-          );
-          if (claimed.rows[0]) {
-            const subflows = await resolveSubflowSnapshots(client, ef.error_definition);
-            errorLaunch = {
-              orgId,
-              runRecordId: claimed.rows[0].id,
-              workflowId: errorWorkflowId,
-              flowId: ef.error_flow_id,
-              flowSlug: ef.error_flow_slug,
-              flowVersionId: ef.error_version_id,
-              definition: ef.error_definition,
-              ...(Object.keys(subflows).length > 0 ? { subflows } : {}),
-              triggerEventId,
-              event: errorEvent,
-              ...(typeof runRow.person_key === 'string' ? { personKey: runRow.person_key } : {}),
-              cancelOnWithdrawal: cancelOnWithdrawal(ef.error_definition),
-            };
+          await client.query('SAVEPOINT error_handler_quota');
+          try {
+            const claimed = await client.query<{ id: string }>(
+              "INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,person_key,cancel_on_withdrawal,is_error_handler) VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,TRUE) ON CONFLICT (org_id,workflow_id) DO NOTHING RETURNING id",
+              [errorRunId, orgId, ef.error_flow_id, ef.error_version_id, errorWorkflowId, `pending:${errorRunId}`, triggerEventId, JSON.stringify(errorEvent), typeof runRow.person_key === 'string' ? runRow.person_key : null, cancelOnWithdrawal(ef.error_definition)],
+            );
+            if (claimed.rows[0]) {
+              await consumeRunQuota(client, orgId, deps.nowSec?.() ?? Math.floor(Date.now() / 1000), { excludeRunId: claimed.rows[0].id });
+              const subflows = await resolveSubflowSnapshots(client, ef.error_definition);
+              errorLaunch = {
+                orgId,
+                runRecordId: claimed.rows[0].id,
+                workflowId: errorWorkflowId,
+                flowId: ef.error_flow_id,
+                flowSlug: ef.error_flow_slug,
+                flowVersionId: ef.error_version_id,
+                definition: ef.error_definition,
+                ...(Object.keys(subflows).length > 0 ? { subflows } : {}),
+                triggerEventId,
+                event: errorEvent,
+                ...(typeof runRow.person_key === 'string' ? { personKey: runRow.person_key } : {}),
+                cancelOnWithdrawal: cancelOnWithdrawal(ef.error_definition),
+              };
+            }
+            await client.query('RELEASE SAVEPOINT error_handler_quota');
+          } catch (error) {
+            await client.query('ROLLBACK TO SAVEPOINT error_handler_quota');
+            if (!(error instanceof QuotaExceededError)) throw error;
           }
         }
       }
@@ -1773,7 +1874,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         await withOrgTx(deps.pool, orgId, client => client.query("UPDATE fl_runs SET run_id=$2,status=CASE WHEN status='pending' THEN 'running' ELSE status END WHERE id=$1", [launch.runRecordId, started.runId]));
       } catch (error) {
         const summary = batch ? 'Error workflow start failed' : (error instanceof Error ? error.message : String(error)).slice(0, 500);
-        await withOrgTx(deps.pool, orgId, client => client.query("UPDATE fl_runs SET status='start_failed',finished_at=now(),error_summary=$2 WHERE id=$1 AND status='pending'", [launch.runRecordId, summary]));
+        await withOrgTx(deps.pool, orgId, client => markRunStartFailedAndRefund(client, orgId, launch.runRecordId!, summary, deps.nowSec?.() ?? Math.floor(Date.now() / 1000)));
       }
     }
     return batch ? c.json({ ok: true }) : c.json(result.step ? normalizeStepRow(result.step) : result.step);

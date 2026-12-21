@@ -5,19 +5,22 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=flows
-Group=flows
+User=flows-api
+Group=flows-api
 WorkingDirectory=/opt/archway-flows
-EnvironmentFile=/etc/archway-flows/flows.env
+EnvironmentFile=/etc/archway-flows/api.env
 ExecStart=/usr/bin/node /opt/archway-flows/apps/api/dist/server.js
 Restart=always
 RestartSec=3
 KillSignal=SIGTERM
 TimeoutStopSec=45
 NoNewPrivileges=true
+CapabilityBoundingSet=
+PrivateDevices=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+UMask=0077
 StandardOutput=journal
 StandardError=journal
 

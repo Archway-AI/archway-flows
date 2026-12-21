@@ -4,7 +4,13 @@ target/
 pkg/
 .turbo/
 .env
-.env.local
+.env.*
+!.env.example
+flows.env
+api.env
+worker.env
+studio.env
+backup.env
 *.log
 .DS_Store
 coverage/

@@ -7,7 +7,7 @@
 FROM node:24-bookworm-slim AS ts-deps
 
 WORKDIR /app
-RUN corepack enable
+RUN corepack enable && corepack prepare pnpm@10.30.3 --activate || corepack enable
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
 COPY apps/api/package.json apps/api/package.json
@@ -36,13 +36,14 @@ FROM node:24-bookworm-slim AS api
 ENV NODE_ENV=production
 WORKDIR /app
 
-COPY --from=api-build --chown=node:node /app/package.json /app/pnpm-workspace.yaml ./
-COPY --from=api-build --chown=node:node /app/node_modules ./node_modules
-COPY --from=api-build --chown=node:node /app/packages/config ./packages/config
-COPY --from=api-build --chown=node:node /app/packages/db ./packages/db
-COPY --from=api-build --chown=node:node /app/packages/extensions ./packages/extensions
-COPY --from=api-build --chown=node:node /app/apps/api ./apps/api
-COPY --from=api-build --chown=node:node /app/sql ./sql
+COPY --from=api-build /app/package.json /app/pnpm-workspace.yaml ./
+COPY --from=api-build /app/node_modules ./node_modules
+COPY --from=api-build /app/packages/config ./packages/config
+COPY --from=api-build /app/packages/db ./packages/db
+COPY --from=api-build /app/packages/extensions ./packages/extensions
+COPY --from=api-build /app/apps/api ./apps/api
+COPY --from=api-build /app/sql ./sql
+COPY LICENSE NOTICE ./
 
 USER node
 EXPOSE 3000
@@ -63,11 +64,13 @@ ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
 WORKDIR /app
 
-COPY --from=studio-build --chown=node:node /app/package.json /app/pnpm-workspace.yaml ./
-COPY --from=studio-build --chown=node:node /app/node_modules ./node_modules
-COPY --from=studio-build --chown=node:node /app/packages/config ./packages/config
-COPY --from=studio-build --chown=node:node /app/packages/extensions ./packages/extensions
-COPY --from=studio-build --chown=node:node /app/apps/studio ./apps/studio
+COPY --from=studio-build /app/package.json /app/pnpm-workspace.yaml ./
+COPY --from=studio-build /app/node_modules ./node_modules
+COPY --from=studio-build /app/packages/config ./packages/config
+COPY --from=studio-build /app/packages/extensions ./packages/extensions
+COPY --from=studio-build /app/apps/studio ./apps/studio
+COPY LICENSE NOTICE ./
+RUN install -d -o node -g node -m 0755 /app/apps/studio/.next/cache
 
 USER node
 WORKDIR /app/apps/studio
@@ -93,9 +96,11 @@ RUN apt-get update \
   && rm -rf /var/lib/apt/lists/* \
   && groupadd --system flows \
   && useradd --system --gid flows --home-dir /var/lib/archway-flows --shell /usr/sbin/nologin flows \
-  && install -d -o flows -g flows -m 0700 /var/lib/archway-flows /var/lib/archway-flows/blobs
+  && install -d -o flows -g flows -m 0750 /var/lib/archway-flows /var/lib/archway-flows/blobs \
+  && install -d -m 0755 /usr/share/doc/archway-flows
 
 COPY --from=worker-builder /src/target/release/flows-worker /usr/local/bin/flows-worker
+COPY LICENSE NOTICE /usr/share/doc/archway-flows/
 
 USER flows
 WORKDIR /var/lib/archway-flows

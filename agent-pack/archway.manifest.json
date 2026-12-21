@@ -5,8 +5,8 @@
   "config_schema": "archway.flows.config.v1",
   "files": {
     "AGENTS.md": {
-      "sha256": "sha256:d13bf5c8171d6e1f38c8ef09d07578c9994d4872486d0f894d8681547867543b",
-      "bytes": 995
+      "sha256": "sha256:d2187cfd2304bf3bd086a5f8a4e0f67115a7abee65ed8ed55d84f139791ec473",
+      "bytes": 1116
     },
     "config.json": {
       "sha256": "sha256:aa18b789c023ba8a9f9f671e783c99fd7bf093445349a05eb04a96580d7b5c39",

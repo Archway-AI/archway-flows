@@ -60,7 +60,7 @@ fn connect_bindings(
     single_tenant_dev: bool,
     token: impl Fn(&str) -> Result<String, Error>,
 ) -> Result<Option<ConnectEndpointResolver>, Error> {
-    let Some(raw) = raw else {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
         if single_tenant_dev {
             return Ok(None);
         }
@@ -133,7 +133,18 @@ async fn main() -> Result<(), Error> {
                 .map_err(|_| "invalid ARCHWAY_FLOWS_CONNECT_BINDINGS")
         })
         .transpose()?;
-    let connect_resolver = connect_bindings(bindings.as_deref(), single_tenant_dev, required)?;
+    let connect_url = setting("ARCHWAY_CONNECT_URL", "");
+    let connect_token = setting("ARCHWAY_CONNECT_TOKEN", "");
+    let connect_resolver = match connect_bindings(bindings.as_deref(), single_tenant_dev, required)?
+    {
+        Some(resolver) => Some(resolver),
+        None if single_tenant_dev
+            && (connect_url.trim().is_empty() || connect_token.trim().is_empty()) =>
+        {
+            Some(ConnectEndpointResolver::multi_tenant(BTreeMap::new()))
+        }
+        None => None,
+    };
     let mut services = worker_services(
         env::var("ARCHWAY_FLOWS_WORKER_THREADS").as_deref().ok(),
         optional_seconds("ARCHWAY_FLOWS_CONNECT_SCHEMA_CACHE_TTL_SEC")?,
@@ -168,8 +179,8 @@ async fn main() -> Result<(), Error> {
         bridge_secret: setting("ARCHWAY_FLOWS_BRIDGE_SECRET", &internal_secret),
         control_plane_url,
         internal_secret,
-        connect_url: setting("ARCHWAY_CONNECT_URL", ""),
-        connect_token: setting("ARCHWAY_CONNECT_TOKEN", ""),
+        connect_url,
+        connect_token,
         connect_resolver,
         ledger_url: required("ACTION_LEDGER_URL")?,
         ledger_token: required("ACTION_LEDGER_API_KEY")?,
@@ -240,7 +251,11 @@ mod tests {
         assert_eq!(resolver.resolve("shop", "primary").unwrap().bearer, "test");
         assert!(resolver.resolve("other", "primary").is_err());
         assert!(connect_bindings(None, false, lookup).is_err());
+        assert!(connect_bindings(Some(""), false, lookup).is_err());
+        assert!(connect_bindings(Some("   "), false, lookup).is_err());
         assert!(connect_bindings(None, true, lookup).unwrap().is_none());
+        assert!(connect_bindings(Some(""), true, lookup).unwrap().is_none());
+        assert!(connect_bindings(Some("  "), true, lookup).unwrap().is_none());
         assert!(connect_bindings(Some(&format!("[{entry},{entry}]")), false, lookup).is_err());
         assert!(connect_bindings(Some("invalid"), true, lookup).is_err());
         assert!(connect_bindings(Some(&entries), false, |_| Err("absent".into())).is_err());

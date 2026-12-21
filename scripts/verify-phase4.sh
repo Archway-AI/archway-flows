@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 echo "=== Phase 4.1: Full Core, Postgres 18 FORCE RLS (12 Tables + Quotas/Audit), Studio SSR & Temporal E2E ==="
 bash scripts/verify-phase3.sh
 
-echo "=== Phase 4.2: Manifest, Agent Pack SHA-256, Migration Docs, Deployment & OSS Hygiene Checks ==="
+echo "=== Phase 4.2: Manifest Parity, Agent Pack SHA-256, Rust/WASM Doc Validation, Deployment & OSS Hygiene ==="
 for required_file in \
   Dockerfile \
   .dockerignore \
@@ -16,6 +16,8 @@ for required_file in \
   SECURITY.md \
   CONTRIBUTING.md \
   CHANGELOG.md \
+  sql/0003_phase4_quotas_audit.sql \
+  sql/setup-backup-role.sql \
   docs/OPERATIONS-AUTOSCALING.md \
   docs/MIGRATING-FROM-SHOPIFY-FLOW.md \
   docs/MIGRATING-FROM-N8N.md \
@@ -40,6 +42,7 @@ done
 
 test -x deploy/single-host/backup.sh
 sh -n deploy/single-host/backup.sh
+grep -qE '^OnCalendar=.*UTC$' deploy/single-host/flows-backup.timer
 
 node --input-type=module -e '
 import assert from "node:assert/strict";
@@ -52,19 +55,17 @@ import {
   scanRawSecrets,
   simulateFlowDryRun,
 } from "./packages/config/dist/index.js";
+import { FLOWS_CONSOLE_APP_MANIFEST } from "./packages/extensions/dist/index.js";
+import { loadKernelWasm } from "./packages/kernel-wasm/src/index.mjs";
 
-// 1. Validate console-app.manifest.json
+const wasmKernel = await loadKernelWasm();
+
+// 1. Validate console-app.manifest.json matches exported TS manifest exactly
 const consoleManifest = JSON.parse(fs.readFileSync("console-app.manifest.json", "utf8"));
+assert.deepEqual(consoleManifest, FLOWS_CONSOLE_APP_MANIFEST, "console-app.manifest.json drifted from FLOWS_CONSOLE_APP_MANIFEST");
 assert.equal(consoleManifest.schema, "archway.console-app.v1");
 assert.equal(consoleManifest.appSlug, "flows");
-assert.equal(consoleManifest.surfaces?.healthPath, "/healthz");
-assert.equal(consoleManifest.surfaces?.readyPath, "/readyz");
-assert.equal(consoleManifest.surfaces?.configBasePath, "/v1/config");
-assert.equal(consoleManifest.surfaces?.mcpPath, "/v1/mcp");
-assert.equal(consoleManifest.config?.schema, "archway.flows.config.v1");
-assert.equal(consoleManifest.config?.supportsPlanHash, true);
-assert.equal(consoleManifest.config?.supportsDryRun, true);
-assert.deepEqual(consoleManifest.auth?.allowedRoles, ["owner", "admin", "editor", "viewer"]);
+assert.equal(consoleManifest.surfaces.mcpPath, "/v1/mcp");
 assert.equal(scanRawSecrets(consoleManifest).length, 0);
 
 // 2. Verify agent-pack manifest digests, byte lengths, file completeness, and config validity
@@ -97,11 +98,12 @@ assert.equal(scanRawSecrets(packConfig).length, 0);
 const recomputed = buildFlowsConfigEnvelope(packConfig.resources);
 assert.equal(packConfig.content_sha256, recomputed.content_sha256, "agent-pack/config.json content_sha256 drift");
 for (const flow of packConfig.resources.flows) {
-  const checked = validator.validateFlow(flow);
-  assert.equal(checked.ok, true, `agent-pack flow invalid: ${JSON.stringify(checked)}`);
+  assert.equal(validator.validateFlow(flow).ok, true, "agent-pack TS validation failed");
+  const wasmRes = wasmKernel.validateFlow(flow);
+  assert.equal(wasmRes.ok, true, `agent-pack Rust/WASM validation failed: ${JSON.stringify(wasmRes)}`);
 }
 
-// 3. Validate inline migration guide flow snippets and dry-run execute them
+// 3. Validate inline migration guide flow snippets with BOTH TS and Rust/WASM validators + dry-run
 for (const docPath of ["docs/MIGRATING-FROM-SHOPIFY-FLOW.md", "docs/MIGRATING-FROM-N8N.md"]) {
   const md = fs.readFileSync(docPath, "utf8");
   const blocks = [...md.matchAll(/```json\n([\s\S]*?)```/g)];
@@ -109,34 +111,40 @@ for (const docPath of ["docs/MIGRATING-FROM-SHOPIFY-FLOW.md", "docs/MIGRATING-FR
   for (const [, raw] of blocks) {
     const flow = JSON.parse(raw);
     assert.equal(scanRawSecrets(flow).length, 0, `secret detected in ${docPath}`);
-    const res = validator.validateFlow(flow);
-    assert.equal(res.ok, true, `invalid flow snippet in ${docPath}: ${JSON.stringify(res)}`);
-    const sim = await simulateFlowDryRun(flow, {
-      validator,
-      triggerPayload: {
-        event_id: "evt_doc_verify_001",
-        ticket_id: "tkt_101",
-        priority: "urgent",
-        properties: { order_id: "ord_101", total_cents: 15000 },
-      },
-      pinData: {
-        reload_order: { order_id: "ord_101", order_number: "101", fulfillment_status: "unfulfilled" },
-      },
-    });
-    assert.equal(sim.ok, true, `dry-run failed for ${docPath}: ${JSON.stringify(sim)}`);
-    assert.equal(sim.executedExternalWrites, 0);
+    const tsRes = validator.validateFlow(flow);
+    assert.equal(tsRes.ok, true, `TS validation failed in ${docPath}: ${JSON.stringify(tsRes)}`);
+    const wasmRes = wasmKernel.validateFlow(flow);
+    assert.equal(wasmRes.ok, true, `Rust/WASM validation failed in ${docPath}: ${JSON.stringify(wasmRes)}`);
+    for (const priority of ["urgent", "standard"]) {
+      const sim = await simulateFlowDryRun(flow, {
+        validator,
+        triggerPayload: {
+          event_id: "evt_doc_verify_001",
+          ticket_id: "tkt_101",
+          priority,
+          properties: { order_id: "ord_101", total_cents: 15000 },
+        },
+        pinData: {
+          reload_order: { order_id: "ord_101", order_number: "101", fulfillment_status: "unfulfilled" },
+        },
+      });
+      assert.equal(sim.ok, true, `dry-run failed for ${docPath} (${priority}): ${JSON.stringify(sim)}`);
+      assert.equal(sim.executedExternalWrites, 0);
+    }
   }
 }
 
-// 4. Verify compose.quickstart.yml binds published ports strictly to 127.0.0.1
+// 4. Verify compose.quickstart.yml binds all published host ports strictly to 127.0.0.1 and persists Temporal
 const composeText = fs.readFileSync("compose.quickstart.yml", "utf8");
-const portLines = composeText.match(/^\s*-\s*"[^"]*:\d+"/gm) ?? [];
-assert.ok(portLines.length >= 4, "expected loopback port mappings in compose.quickstart.yml");
+const portLines = composeText.match(/^\s*-\s*["'\'']?[^"'\''\n]+:\d+["'\'']?\s*$/gm) ?? [];
+assert.ok(portLines.length >= 5, `expected loopback port mappings in compose.quickstart.yml, found ${portLines.length}`);
 for (const line of portLines) {
-  assert.match(line, /"127\.0\.0\.1:/, `non-loopback port mapping in compose.quickstart.yml: ${line}`);
+  assert.match(line, /127\.0\.0\.1:/, `non-loopback port mapping in compose.quickstart.yml: ${line}`);
 }
+assert.match(composeText, /--db-filename/, "compose.quickstart.yml must persist Temporal dev server state");
+assert.match(composeText, /quickstart-temporal-data:/, "compose.quickstart.yml must declare quickstart-temporal-data volume");
 
-console.log("OK: console-app.manifest.json, agent-pack SHA-256 checksums, migration snippets, and loopback compose guards verified.");
+console.log("OK: Console manifest parity, agent-pack SHA-256, Rust/WASM migration validation, and quickstart invariants verified.");
 '
 
 if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
@@ -145,6 +153,7 @@ if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; 
   ARCHWAY_FLOWS_TOKEN=verify_token_12345678 \
   ARCHWAY_FLOWS_WEBHOOK_SECRET=verify_wh_secret_123456 \
   ARCHWAY_FLOWS_INTERNAL_SECRET=verify_int_secret_123456 \
+  ARCHWAY_FLOWS_BRIDGE_SECRET=verify_bridge_secret_123456 \
   ACTION_LEDGER_URL=http://127.0.0.1:4110 \
   ACTION_LEDGER_API_KEY=verify_ledger_key_123456 \
   docker compose -f compose.quickstart.yml config --quiet

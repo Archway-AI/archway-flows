@@ -58,7 +58,10 @@ export async function applyControlPlaneSchema(adminPool: Pool, options: { appRol
 
 export async function assertNonPrivilegedRuntimeRole(pool: Pool): Promise<void> {
   const result = await pool.query<{ safe: boolean }>(`SELECT NOT r.rolsuper AND NOT r.rolbypassrls AND c.oid IS NOT NULL
-    AND NOT (c.relowner = r.oid OR pg_has_role(r.oid, c.relowner, 'MEMBER')) AS safe
+    AND NOT (c.relowner = r.oid OR pg_has_role(r.oid, c.relowner, 'MEMBER'))
+    AND NOT has_table_privilege(current_user, 'public.fl_flow_versions', 'UPDATE, DELETE, TRUNCATE')
+    AND NOT has_table_privilege(current_user, 'public.fl_config_revisions', 'UPDATE, DELETE, TRUNCATE')
+    AND NOT has_table_privilege(current_user, 'public.fl_audit_log', 'UPDATE, DELETE, TRUNCATE') AS safe
     FROM pg_catalog.pg_roles r LEFT JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass('public.fl_flows')
     WHERE r.rolname = current_user`);
   if (result.rows[0]?.safe !== true) throw new Error('Runtime role must not be privileged or own or inherit ownership of public.fl_flows');
@@ -88,12 +91,18 @@ export interface UsageMeterRow { org_id: string; period_kind: 'day' | 'month'; p
 export interface AuditLogRow { id: string; org_id: string; actor_id: string; actor_role: string; action: string; resource_type: string; resource_id: string; summary: string | null; metadata_json: unknown; created_at: Date }
 
 function parseSafeInt(value: unknown): number {
-  if (typeof value === 'number') return value;
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value)) throw new RangeError(`Unsafe integer value: ${value}`);
+    return value;
+  }
   if (typeof value === 'string' && /^-?\d+$/.test(value)) {
     const parsed = Number(value);
-    if (Number.isSafeInteger(parsed)) return parsed;
+    if (!Number.isSafeInteger(parsed) || String(parsed) !== value) {
+      throw new RangeError(`Integer value exceeds safe JavaScript range: ${value}`);
+    }
+    return parsed;
   }
-  return Number(value);
+  throw new RangeError(`Invalid integer value: ${String(value)}`);
 }
 
 class Repository<Row extends QueryResultRow> {
