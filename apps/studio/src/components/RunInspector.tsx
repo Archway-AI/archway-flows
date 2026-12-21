@@ -9,7 +9,7 @@ import {
   RotateCcw,
   XCircle,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { buildActionLedgerUrl, ReplayConflictError } from '../lib/api-client';
 import type { StudioDataSource, StudioRun, StudioRunStep } from '../lib/types';
 
@@ -71,6 +71,12 @@ export function RunInspector({
   const [blocked, setBlocked] = useState<string[]>([]);
   const [confirmOverride, setConfirmOverride] = useState(false);
   const [revision, setRevision] = useState(0);
+  const overrideButtonRef = useRef<HTMLButtonElement>(null);
+  const cancelButtonRef = useRef<HTMLButtonElement>(null);
+  const onRunChangeRef = useRef(onRunChange);
+  const onStepsLoadedRef = useRef(onStepsLoaded);
+  onRunChangeRef.current = onRunChange;
+  onStepsLoadedRef.current = onStepsLoaded;
 
   useEffect(() => {
     let live = true;
@@ -86,14 +92,11 @@ export function RunInspector({
         if (!live) return;
         setRuns(list);
         setSteps(detail);
-        onStepsLoaded?.(detail);
+        onStepsLoadedRef.current?.(detail);
         if (!runId && list[0]) {
-          onRunChange(list[0].id);
+          onRunChangeRef.current(list[0].id);
         }
         setSelectedStepNode(current => {
-          if (selectedNodeId && detail.some(step => step.nodeId === selectedNodeId)) {
-            return selectedNodeId;
-          }
           if (current && detail.some(step => step.nodeId === current)) {
             return current;
           }
@@ -111,7 +114,30 @@ export function RunInspector({
     return () => {
       live = false;
     };
-  }, [dataSource, flowSlug, runId, revision, refreshToken, selectedNodeId, onRunChange, onStepsLoaded]);
+  }, [dataSource, flowSlug, runId, revision, refreshToken]);
+
+  useEffect(() => {
+    if (selectedNodeId && steps.some(step => step.nodeId === selectedNodeId)) {
+      setSelectedStepNode(selectedNodeId);
+    }
+  }, [selectedNodeId, steps]);
+
+  useEffect(() => {
+    if (!confirmOverride) return;
+    cancelButtonRef.current?.focus();
+    const trigger = overrideButtonRef.current;
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setConfirmOverride(false);
+      }
+    }
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      trigger?.focus();
+    };
+  }, [confirmOverride]);
 
   const activeRun = runs.find(item => item.id === runId);
   const step = steps.find(entry => entry.nodeId === selectedStepNode);
@@ -274,6 +300,7 @@ export function RunInspector({
             <button
               type="button"
               className="studio-button"
+              ref={overrideButtonRef}
               onClick={() => setConfirmOverride(true)}
             >
               Review policy override
@@ -304,6 +331,7 @@ export function RunInspector({
               <button
                 type="button"
                 className="studio-button"
+                ref={cancelButtonRef}
                 onClick={() => setConfirmOverride(false)}
               >
                 Cancel

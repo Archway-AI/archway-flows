@@ -17,7 +17,7 @@ import {
   Undo2,
   Upload,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ensureBrowserBuffer } from '../lib/browser-shims/ensure-buffer';
 import { applyAutoLayoutToFlow } from '../lib/graph';
 import {
@@ -85,6 +85,8 @@ export function FlowsStudioWorkspace({
   connectConsoleUrl,
   connectTools = [],
 }: FlowsStudioWorkspaceProps) {
+  const rootRef = useRef<HTMLElement>(null);
+  const [extensionsUnavailable, setExtensionsUnavailable] = useState(false);
   const [history, setHistory] = useState(() => createHistory(initialFlow));
   const [mode, setMode] = useState<StudioMode>(() => normalizeMode(initialQuery?.mode));
   const [tab, setTab] = useState<StudioTab>(() => normalizeTab(initialQuery?.tab));
@@ -116,10 +118,10 @@ export function FlowsStudioWorkspace({
     dataSource
       .listExtensions()
       .then(items => {
-        if (active) setManifests(items);
+        if (active) { setManifests(items); setExtensionsUnavailable(false); }
       })
       .catch(() => {
-        // Fall back to built-in estate manifests when extensions endpoint is unavailable.
+        if (active) { setManifests(undefined); setExtensionsUnavailable(true); }
       });
     return () => {
       active = false;
@@ -171,6 +173,7 @@ export function FlowsStudioWorkspace({
   useEffect(() => {
     if (!editable) return;
     function onKeyDown(event: KeyboardEvent) {
+      if (!rootRef.current?.contains(event.target as Node)) return;
       const target = event.target as HTMLElement | null;
       if (
         target &&
@@ -424,7 +427,7 @@ export function FlowsStudioWorkspace({
   const showPalette = editable && tab !== 'json' && paletteOpen;
 
   return (
-    <section className="studio-workspace" aria-label={`Flow studio for ${flow.title}`}>
+    <section ref={rootRef} className="studio-workspace" aria-label={`Flow studio for ${flow.title}`}>
       <header className="studio-toolbar">
         <div className="studio-toolbar-title">
           <h1>{flow.title}</h1>
@@ -588,6 +591,12 @@ export function FlowsStudioWorkspace({
           </div>
         </div>
       </header>
+
+      {extensionsUnavailable && (
+        <div className="studio-banner" role="status">
+          Extensions are unavailable. Showing built-in extensions.
+        </div>
+      )}
 
       {(statusMessage || errorMessage) && (
         <div

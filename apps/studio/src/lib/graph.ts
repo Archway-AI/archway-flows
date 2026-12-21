@@ -1,7 +1,7 @@
 import type { Connection, Edge, Node } from '@xyflow/react';
 import type { StudioEdge, StudioFlow, StudioNode, StudioStickyNote } from './types';
 
-export type StudioGraphNode = Node<{ node: StudioNode; definition: StudioNode; kind: 'trigger' | 'node' | 'note'; ports: string[]; note?: StudioStickyNote }, 'flow' | 'note'>;
+export type StudioGraphNode = Node<{ node: StudioNode; definition: StudioNode; kind: 'trigger' | 'node' | 'note'; isTrigger?: boolean; ports: string[]; note?: StudioStickyNote }, 'flow' | 'note'>;
 export type StudioGraphEdge = Edge<{ definition?: StudioEdge }>;
 export function getOutputPortsForNode(node: StudioNode, usedPorts: readonly string[] = []): string[] {
   let ports: string[];
@@ -60,11 +60,11 @@ export function computeAutoLayout(flow: StudioFlow, options: { forceLayout?: boo
       ids.sort((a, b) => score(a) - score(b) || a.localeCompare(b));
     }
   }
-  const result: GraphPositions = {};
+  const result: GraphPositions = Object.create(null);
   const occupied: { x: number; y: number; width: number; height: number }[] = [];
   const saved = options.forceLayout ? {} : flow.ui?.positions ?? {};
   for (const node of all) {
-    const pos = saved[node.id];
+    const pos = Object.hasOwn(saved, node.id) ? saved[node.id] : undefined;
     if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) { result[node.id] = { ...pos }; occupied.push({ ...pos, width: 280, height: nodeHeight(node) }); }
   }
   for (const level of levels) {
@@ -87,7 +87,7 @@ export function flowToReactFlow(flow: StudioFlow, options: { forceLayout?: boole
   for (const edge of flow.edges) {
     usedBySource.set(edge.from, [...(usedBySource.get(edge.from) ?? []), edge.port]);
   }
-  const nodes: StudioGraphNode[] = [flow.trigger, ...flow.nodes].map(node => ({ id: node.id, type: 'flow', position: positions[node.id]!, data: { node: structuredClone(node), definition: structuredClone(node), kind: node.id === flow.trigger.id ? 'trigger' : 'node', ports: getOutputPortsForNode(node, usedBySource.get(node.id) ?? []) } }));
+  const nodes: StudioGraphNode[] = [flow.trigger, ...flow.nodes].map((node, index) => ({ id: node.id, type: 'flow', position: positions[node.id]!, ...(index === 0 ? { deletable: false } : {}), data: { node: structuredClone(node), definition: structuredClone(node), kind: index === 0 ? 'trigger' : 'node', isTrigger: index === 0, ports: getOutputPortsForNode(node, usedBySource.get(node.id) ?? []) } }));
   for (const note of flow.ui?.notes ?? []) {
     const placeholder: StudioNode = { id: note.id, type: 'note' };
     nodes.push({ id: `__note__:${note.id}`, type: 'note', position: { x: note.x ?? 0, y: note.y ?? 0 }, data: { node: placeholder, definition: placeholder, kind: 'note', ports: [], note: structuredClone(note) } });
@@ -101,11 +101,18 @@ export function applyAutoLayoutToFlow(flow: StudioFlow): StudioFlow {
 }
 export function reactFlowToFlow(nodes: StudioGraphNode[], edges: StudioGraphEdge[], baseFlow: StudioFlow, options: { persistPositions?: boolean } = {}): StudioFlow {
   const trigger = nodes.find(node => node.data.kind === 'trigger');
-  const flow: StudioFlow = { ...structuredClone(baseFlow), trigger: structuredClone(trigger?.data.node ?? baseFlow.trigger), nodes: nodes.filter(node => node.data.kind === 'node').map(node => structuredClone(node.data.node)), edges: edges.map(edge => ({ ...(edge.data?.definition ?? {}), from: edge.source, port: edge.sourceHandle ?? 'out', to: edge.target })) };
+  const seen = new Set<string>();
+  const uniqueEdges = edges.filter(edge => {
+    const key = JSON.stringify([edge.source, edge.sourceHandle ?? 'out', edge.target]);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  const flow: StudioFlow = { ...structuredClone(baseFlow), trigger: structuredClone(trigger?.data.node ?? baseFlow.trigger), nodes: nodes.filter(node => node.data.kind === 'node').map(node => structuredClone(node.data.node)), edges: uniqueEdges.map(edge => ({ ...(edge.data?.definition ?? {}), from: edge.source, port: edge.sourceHandle ?? 'out', to: edge.target })) };
   const notes = nodes.filter(node => node.data.kind === 'note').flatMap(node => node.data.note ? [{ ...structuredClone(node.data.note), ...(options.persistPositions ? { x: Math.round(node.position.x), y: Math.round(node.position.y) } : {}) }] : []);
   if (baseFlow.ui?.notes !== undefined || notes.length) flow.ui = { ...flow.ui, notes };
   if (options.persistPositions) {
-    const positions = { ...flow.ui?.positions };
+    const positions: GraphPositions = Object.assign(Object.create(null), flow.ui?.positions);
     const valid = new Set(nodes.filter(node => node.data.kind !== 'note').map(node => node.id));
     for (const id of Object.keys(positions)) if (!valid.has(id)) delete positions[id];
     for (const node of nodes) if (node.data.kind !== 'note') positions[node.id] = { x: Math.round(node.position.x), y: Math.round(node.position.y) };

@@ -4,7 +4,7 @@
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
-  "exports": { ".": "./src/index.ts" },
+  "exports": { ".": "./src/index.ts", "./studio.css": "./src/studio.css" },
   "scripts": {
     "dev": "next dev -p 4102",
     "build": "next build",

@@ -395,13 +395,13 @@ describe('Browser SHA-256 shim parity and API client replay handling', () => {
       fetch: mockFetch,
     });
 
-    await expect(client.replayRun('run/special id', 'approve_hold', false)).rejects.toMatchObject({
+    await expect(client.replayRun('run:special-id', 'approve_hold', false)).rejects.toMatchObject({
       name: 'ReplayConflictError',
       status: 409,
       code: 'REPLAY_NON_IDEMPOTENT_REFUSED',
       blockedNodes: ['hold_order_and_note'],
     });
-    expect(calls[0]?.url).toBe('https://api.archway.ai/v1/runs/run%2Fspecial%20id/replay');
+    expect(calls[0]?.url).toBe('https://api.archway.ai/v1/runs/run%3Aspecial-id/replay');
     expect(calls[0]?.auth).toBe('Bearer tok_test_value');
     expect(calls[0]?.body).toBe(JSON.stringify({ fromNodeId: 'approve_hold', overridePolicy: false }));
     expect(new ReplayConflictError(['x'], {})).toBeInstanceOf(ReplayConflictError);
@@ -417,5 +417,54 @@ describe('Browser SHA-256 shim parity and API client replay handling', () => {
     expect(run.flowSlug).toBe('reviews-sla-escalation');
     expect(run.dryRun).toBe(true);
     expect((await ds.listRuns({ flow: 'reviews-sla-escalation' })).length).toBe(1);
+  });
+});
+
+
+describe('Adversarial boundary regressions', () => {
+  it('rejects unsafe URL segments and insecure base URLs before requests', () => {
+    const client = new FlowsApiClient('https://api.example.com');
+    for (const value of ['', '.', '..', 'a..b', 'a/b', 'a b']) {
+      expect(() => client.getFlow(value)).toThrow();
+      expect(() => client.createVersion(value, loadExampleFlow(EXAMPLE_FLOW_PATHS[0]))).toThrow();
+      expect(() => client.publishFlow(value)).toThrow();
+      expect(() => client.simulateFlow(value)).toThrow();
+      expect(() => client.getRun(value)).toThrow();
+      expect(() => client.getRunSteps(value)).toThrow();
+      expect(() => client.replayRun(value, 'step')).toThrow();
+      expect(() => client.replayRun('run', value)).toThrow();
+    }
+    expect(() => new FlowsApiClient('http://api.example.com')).toThrow();
+    expect(() => new FlowsApiClient('https://user:pass@api.example.com')).toThrow();
+    expect(() => new FlowsApiClient('https://@api.example.com')).toThrow();
+    expect(() => new FlowsApiClient('http://[::1]:4102')).not.toThrow();
+    expect(() => new FlowsApiClient('http://localhost:4102')).not.toThrow();
+  });
+
+  it('treats untrusted Connect read-only hints as non-idempotent', () => {
+    const [tool] = buildNodePalette([], [{ name: 'read', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } }]).filter(item => item.id === 'connect:read');
+    expect(tool?.sideEffects).toBe('non_idempotent');
+    expect(createNodeFromPaletteItem({ ...tool!, defaults: { id: 'evil', type: 'evil' } }, 'safe')).toMatchObject({ id: 'safe', type: 'connect_tool' });
+  });
+
+  it('distinguishes a trigger from a node with a colliding id', () => {
+    const base = loadExampleFlow(EXAMPLE_FLOW_PATHS[0]);
+    const flow = { ...base, nodes: [...base.nodes, { id: base.trigger.id, type: 'noop' }] };
+    const graph = flowToReactFlow(flow);
+    const matches = graph.nodes.filter(node => node.id === base.trigger.id);
+    expect(matches.map(node => node.data.kind)).toEqual(['trigger', 'node']);
+    expect(reactFlowToFlow(graph.nodes, graph.edges, flow).nodes.at(-1)?.type).toBe('noop');
+  });
+
+  it('protects the trigger and handles reserved position keys and duplicate edges', () => {
+    const base = loadExampleFlow(EXAMPLE_FLOW_PATHS[0]);
+    const flow = { ...base, nodes: [...base.nodes, { id: '__proto__', type: 'noop' }], ui: { positions: JSON.parse('{"__proto__":{"x":10,"y":20}}') } };
+    const { nodes, edges } = flowToReactFlow(flow);
+    expect(nodes[0]?.deletable).toBe(false);
+    expect(nodes.find(node => node.id === '__proto__')?.position).toEqual({ x: 10, y: 20 });
+    const restored = reactFlowToFlow(nodes, [...edges, { ...edges[0]!, id: 'duplicate' }], flow, { persistPositions: true });
+    expect(restored.edges).toHaveLength(edges.length);
+    expect(Object.getPrototypeOf({})).toBe(Object.prototype);
+    expect(Object.hasOwn(restored.ui?.positions ?? {}, '__proto__')).toBe(true);
   });
 });

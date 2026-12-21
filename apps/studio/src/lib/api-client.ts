@@ -3,11 +3,16 @@ import type { DryRunSimulationResult, ExtensionManifest, StudioDataSource, Studi
 function safeBase(raw: string): URL | null {
   try {
     const url = new URL(raw);
+    if (/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(raw)) return null;
     if (url.username || url.password || url.search || url.hash) return null;
     const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
     if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) return null;
     return url;
   } catch { return null; }
+}
+function safeSegment(value: string, label: string): string {
+  if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(value) || value === '.' || value.includes('..') || value.includes('/')) throw new Error(`Invalid ${label}`);
+  return encodeURIComponent(value);
 }
 function appendPath(base: URL, path: string): string {
   return `${base.origin}${base.pathname.replace(/\/+$/, '')}${path}`;
@@ -48,7 +53,9 @@ export class FlowsApiClient {
   private readonly fetcher: Fetch;
   constructor(options: FlowsApiClientOptions | string, token?: string, fetcher?: Fetch) {
     const config = typeof options === 'string' ? { baseUrl: options, token, fetch: fetcher } : options;
-    this.baseUrl = config.baseUrl.replace(/\/+$/, ''); this.token = config.token; this.fetcher = config.fetch ?? globalThis.fetch;
+    const base = safeBase(config.baseUrl);
+    if (!base) throw new Error('Invalid API base URL');
+    this.baseUrl = appendPath(base, ''); this.token = config.token; this.fetcher = config.fetch ?? globalThis.fetch;
   }
   private async request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
     const headers = new Headers({ Accept: 'application/json' });
@@ -65,19 +72,19 @@ export class FlowsApiClient {
     return result as T;
   }
   listFlows() { return this.request<{ flows: ApiRecord[] }>('/v1/flows'); }
-  getFlow(slug: string) { return this.request<ApiRecord>(`/v1/flows/${encodeURIComponent(slug)}`); }
+  getFlow(slug: string) { return this.request<ApiRecord>(`/v1/flows/${safeSegment(slug, 'slug')}`); }
   createFlow(flow: Pick<StudioFlow, 'slug' | 'title' | 'description'>) { return this.request<ApiRecord>('/v1/flows', 'POST', flow); }
-  createVersion(slug: string, definition: StudioFlow) { return this.request<{ id: string }>(`/v1/flows/${encodeURIComponent(slug)}/versions`, 'POST', { definition }); }
-  publishFlow(slug: string, versionId?: string) { return this.request<ApiRecord>(`/v1/flows/${encodeURIComponent(slug)}/publish`, 'POST', versionId ? { flow_version_id: versionId } : {}); }
-  listRuns(filters: { flow?: string; status?: string } = {}) { const query = new URLSearchParams(); if (filters.flow) query.set('flow', filters.flow); if (filters.status) query.set('status', filters.status); return this.request<{ runs: ApiRecord[] }>(`/v1/runs${query.size ? `?${query}` : ''}`); }
-  getRun(id: string) { return this.request<ApiRecord>(`/v1/runs/${encodeURIComponent(id)}`); }
-  getRunSteps(id: string) { return this.request<{ steps: ApiRecord[] }>(`/v1/runs/${encodeURIComponent(id)}/steps`); }
-  replayRun(id: string, fromNodeId: string, overridePolicy = false) { return this.request<ApiRecord>(`/v1/runs/${encodeURIComponent(id)}/replay`, 'POST', { fromNodeId, overridePolicy }); }
+  createVersion(slug: string, definition: StudioFlow) { return this.request<{ id: string }>(`/v1/flows/${safeSegment(slug, 'slug')}/versions`, 'POST', { definition }); }
+  publishFlow(slug: string, versionId?: string) { return this.request<ApiRecord>(`/v1/flows/${safeSegment(slug, 'slug')}/publish`, 'POST', versionId ? { flow_version_id: versionId } : {}); }
+  listRuns(filters: { flow?: string; status?: string } = {}) { const query = new URLSearchParams(); if (filters.flow) query.set('flow', filters.flow); if (filters.status) query.set('status', filters.status); return this.request<{ runs: ApiRecord[] }>(`/v1/runs${query.toString().length > 0 ? `?${query}` : ''}`); }
+  getRun(id: string) { return this.request<ApiRecord>(`/v1/runs/${safeSegment(id, 'runId')}`); }
+  getRunSteps(id: string) { return this.request<{ steps: ApiRecord[] }>(`/v1/runs/${safeSegment(id, 'runId')}/steps`); }
+  replayRun(id: string, fromNodeId: string, overridePolicy = false) { safeSegment(fromNodeId, 'nodeId'); return this.request<ApiRecord>(`/v1/runs/${safeSegment(id, 'runId')}/replay`, 'POST', { fromNodeId, overridePolicy }); }
   listExtensions() { return this.request<{ extensions: ExtensionManifest[] }>('/v1/extensions'); }
   exportConfig() { return this.request<{ resources: { flows: StudioFlow[] } }>('/v1/config/export'); }
   planConfig(config: unknown) { return this.request<ApiRecord>('/v1/config/plan', 'POST', config); }
   applyConfig(config: unknown) { return this.request<ApiRecord>('/v1/config/apply', 'POST', config); }
-  simulateFlow(slug: string, options: Record<string, unknown> = {}) { return this.request<DryRunSimulationResult>(`/v1/flows/${encodeURIComponent(slug)}/simulate`, 'POST', options); }
+  simulateFlow(slug: string, options: Record<string, unknown> = {}) { return this.request<DryRunSimulationResult>(`/v1/flows/${safeSegment(slug, 'slug')}/simulate`, 'POST', options); }
 }
 export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
   // The API exposes only published definitions on export, so keep saved drafts in this session.

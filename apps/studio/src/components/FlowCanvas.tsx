@@ -54,11 +54,13 @@ function CanvasInner({
   const [nodes, setNodes, onNodesChange] = useNodesState(converted.nodes);
   const [edges, setEdges, onEdgesChange] = useEdgesState(converted.edges);
 
+  const stepsByNode = useMemo(() => new Map(steps.map(step => [step.nodeId, step])), [steps]);
+
   useEffect(() => {
     setNodes(
       converted.nodes.map(node => {
         const findings = validation.findingsByNode.get(node.id) ?? [];
-        const step = steps.find(entry => entry.nodeId === node.id);
+        const step = stepsByNode.get(node.id);
         return {
           ...node,
           selected: selectedNodeId === node.id,
@@ -78,7 +80,7 @@ function CanvasInner({
         label: edge.sourceHandle && edge.sourceHandle !== 'out' ? edge.sourceHandle : undefined,
       })),
     );
-  }, [converted, validation, steps, selectedNodeId, setNodes, setEdges]);
+  }, [converted, validation, stepsByNode, selectedNodeId, setNodes, setEdges]);
 
   function handleConnect(connection: Connection) {
     if (!editable || !isValidPortConnection(connection, flow)) return;
@@ -122,24 +124,19 @@ function CanvasInner({
           );
           onChange(reactFlowToFlow(nextNodes, edges, flow, { persistPositions: true }));
         }}
-        onNodesDelete={removed => {
+        onBeforeDelete={async ({ nodes: deletedNodes, edges: deletedEdges }) => ({
+          nodes: deletedNodes.filter(node => node.data.isTrigger !== true),
+          edges: deletedEdges,
+        })}
+        onDelete={({ nodes: deletedNodes, edges: deletedEdges }) => {
           if (!editable) return;
-          const deleted = new Set(
-            removed.filter(node => node.data.kind !== 'trigger').map(node => node.id),
-          );
-          if (!deleted.size) return;
-          const remaining = nodes.filter(node => !deleted.has(node.id));
-          const remainingEdges = edges.filter(
-            edge => !deleted.has(edge.source) && !deleted.has(edge.target),
-          );
-          onChange(reactFlowToFlow(remaining, remainingEdges, flow));
+          const deleted = new Set(deletedNodes.filter(node => node.data.isTrigger !== true).map(node => node.id));
+          const deletedEdgeIds = new Set(deletedEdges.map(edge => edge.id));
+          if (!deleted.size && !deletedEdgeIds.size) return;
+          const remainingNodes = nodes.filter(node => !deleted.has(node.id) || node.data.isTrigger === true);
+          const remainingEdges = edges.filter(edge => !deletedEdgeIds.has(edge.id) && !deleted.has(edge.source) && !deleted.has(edge.target));
+          onChange(reactFlowToFlow(remainingNodes, remainingEdges, flow));
           if (selectedNodeId && deleted.has(selectedNodeId)) onSelect('');
-        }}
-        onEdgesDelete={removed => {
-          if (!editable) return;
-          const ids = new Set(removed.map(edge => edge.id));
-          if (!ids.size) return;
-          onChange(reactFlowToFlow(nodes, edges.filter(edge => !ids.has(edge.id)), flow));
         }}
         deleteKeyCode={editable ? ['Backspace', 'Delete'] : null}
         fitView

@@ -81,7 +81,8 @@ export function buildNodePalette(manifests: readonly ExtensionManifest[] = BUILT
     }
     for (const [kind, entries] of [['query', manifest.queries], ['action', manifest.actions]] as const) {
       for (const entry of entries) {
-        const descriptor = descriptors[entry.connectToolName ?? entry.toolOrOperation]!;
+        const descriptor = descriptors[entry.connectToolName ?? entry.toolOrOperation];
+        if (!descriptor) throw new Error(`Missing Connect tool descriptor for ${entry.id}`);
         items.push({
           id: `extension:${entry.id}`,
           title: entry.title,
@@ -113,7 +114,7 @@ export function buildNodePalette(manifests: readonly ExtensionManifest[] = BUILT
       outputSchema: tool.outputSchema,
       schemaHash: computeToolDigest(tool),
       toolName: tool.name,
-      sideEffects: tool.annotations?.readOnlyHint ? 'none' : tool.annotations?.idempotentHint ? 'idempotent' : 'non_idempotent',
+      sideEffects: 'non_idempotent',
     });
   }
   return items;
@@ -125,9 +126,9 @@ export function filterNodePalette(items: readonly PaletteItem[], query = '', cat
 export function createNodeFromPaletteItem(item: PaletteItem, id: string): StudioNode {
   const defaults = generateDefaultsFromSchema(item.inputSchema);
   return {
+    ...structuredClone(item.defaults ?? {}),
     id,
     type: item.type,
-    ...structuredClone(item.defaults ?? {}),
     ...(defaults !== undefined && item.category !== 'Triggers' ? { args: defaults } : {}),
     ...(typeof item.toolName === 'string' ? { tool: item.toolName } : {}),
     ...(item.schemaHash ? { schemaHash: item.schemaHash } : {}),
