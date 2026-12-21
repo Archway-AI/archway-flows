@@ -294,9 +294,8 @@ async fn start_workflow(
             ));
         }
     };
-    let started_err = |status: StatusCode| {
-        status_err_with_header(status, "x-archway-workflow-started", "1")
-    };
+    let started_err =
+        |status: StatusCode| status_err_with_header(status, "x-archway-workflow-started", "1");
     let run_id = match run_id.filter(|s| !s.is_empty()) {
         Some(id) => id,
         None => bridge
@@ -322,9 +321,7 @@ async fn start_workflow(
     let handle = WorkflowHandle::new(bridge.client.clone(), info);
     let finish = async {
         if duplicate {
-            check_owner(&handle, &org_id)
-                .await
-                .map_err(started_err)?;
+            check_owner(&handle, &org_id).await.map_err(started_err)?;
         }
         if sync_timeout.is_some() {
             let outcome = await_webhook(&handle).await.map_err(started_err)?;
