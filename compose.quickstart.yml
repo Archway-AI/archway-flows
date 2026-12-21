@@ -42,15 +42,15 @@ services:
       - -eu
       - -c
       - |
-        psql -v ON_ERROR_STOP=1 <<'SQL'
+        psql -q -v ON_ERROR_STOP=1 <<'SQL'
         BEGIN;
         SELECT pg_advisory_xact_lock(hashtextextended('archway-flows:schema-bootstrap', 0));
         \i /sql/0001_init.sql
         \i /sql/0002_phase1_runtime.sql
         \i /sql/0003_phase4_quotas_audit.sql
         \getenv app_password FLOWS_APP_PASSWORD
-        SELECT set_config('flows.app_role', 'flows_app', true),
-               set_config('flows.app_password', :'app_password', true);
+        SELECT set_config('flows.app_role', 'flows_app', true) IS NOT NULL AS role_set,
+               set_config('flows.app_password', :'app_password', true) IS NOT NULL AS password_set;
         \i /sql/setup-app-role.sql
         COMMIT;
         SQL

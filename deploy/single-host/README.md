@@ -35,15 +35,15 @@ sudo install -m 0755 target/release/flows-worker /usr/local/bin/flows-worker
 
 ```sh
 FLOWS_APP_PASSWORD="$(openssl rand -hex 24)" \
-psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
+psql "$ADMIN_DATABASE_URL" -q -v ON_ERROR_STOP=1 <<'SQL'
 BEGIN;
 SELECT pg_advisory_xact_lock(hashtextextended('archway-flows:schema-bootstrap', 0));
 \i /opt/archway-flows/sql/0001_init.sql
 \i /opt/archway-flows/sql/0002_phase1_runtime.sql
 \i /opt/archway-flows/sql/0003_phase4_quotas_audit.sql
 \getenv app_password FLOWS_APP_PASSWORD
-SELECT set_config('flows.app_role', 'flows_app', true),
-       set_config('flows.app_password', :'app_password', true);
+SELECT set_config('flows.app_role', 'flows_app', true) IS NOT NULL AS role_set,
+       set_config('flows.app_password', :'app_password', true) IS NOT NULL AS password_set;
 \i /opt/archway-flows/sql/setup-app-role.sql
 COMMIT;
 SQL
