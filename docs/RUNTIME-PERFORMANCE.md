@@ -7,7 +7,6 @@ Run the examples one at a time from the workspace root with the Temporal CLI on
 to finish before timing the binaries again.
 
 ```sh
-export CARGO_TARGET_DIR=~/Projects/archwayai/archway-flows/target
 cargo run --release -p flows-sandbox --example sandbox_bench
 cargo run --release -p flows-worker --example perf_bench
 ```
@@ -112,7 +111,7 @@ changes the execution budget and isolates the bounded inline path.
 
 Five rounds alternated `main` at `b9effed8f3d82d70e00ab773715909ec24c52220`
 and the original `perf/runtime-10x` changes recorded in `2aa1905`. Both ran
-with `--release` on the same shared 12-core Apple M2 Max Mac Studio, using
+with `--release` on the same shared 12-core arm64 macOS host, using
 Rust 1.95.0 and Temporal CLI 1.10.1 with Server 1.32.2. The saved baseline
 executables included the original benchmark examples as working-tree files.
 The optimized examples added assertions and cache variants. These trials

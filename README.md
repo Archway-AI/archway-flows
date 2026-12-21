@@ -11,6 +11,7 @@ Combines Shopify Flow's commerce-native clarity with n8n's all-estate automation
 - [docs/PHASE-1-EVIDENCE.md](docs/PHASE-1-EVIDENCE.md) — Phase 1 (Durable Core, Data/HTTP, Replay & Estate Extensions) verification log (`scripts/verify-phase1.sh`).
 - [docs/PHASE-2-EVIDENCE.md](docs/PHASE-2-EVIDENCE.md) — Phase 2 (`wasmi` Code Sandbox, Bounded Agent Worker, Isolated CLI Runner & Hardening) verification log (`scripts/verify-phase2.sh`).
 - [docs/PHASE-3-EVIDENCE.md](docs/PHASE-3-EVIDENCE.md) — Phase 3 (Flows Studio Visual Editor, Expression Autocomplete, Inline `pinData`, Live `dry_run`, GitOps Diff & 6-App / 12-Template Catalog) verification log (`scripts/verify-phase3.sh`).
+- [docs/RUNTIME-PERFORMANCE.md](docs/RUNTIME-PERFORMANCE.md) — Runtime performance architecture, paired `--release` benchmarks (9.6×–135× E2E speedup, 89 → 10 history events), and reproduction guide.
 
 ## Workspace Layout
 

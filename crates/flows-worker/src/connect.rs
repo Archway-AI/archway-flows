@@ -261,6 +261,7 @@ impl ConnectClient {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
+            .connect_timeout(TIMEOUT)
             .pool_max_idle_per_host(32)
             .tcp_nodelay(true)
             .build()
