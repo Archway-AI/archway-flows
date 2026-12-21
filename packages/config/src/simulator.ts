@@ -28,6 +28,15 @@ function jsonRank(value: unknown): number {
   if (isRecord(value)) return 4;
   return 5;
 }
+function compareStringsByScalar(a: string, b: string): number {
+  let i = 0; let j = 0;
+  while (i < a.length && j < b.length) {
+    const ca = a.codePointAt(i)!; const cb = b.codePointAt(j)!;
+    if (ca !== cb) return ca < cb ? -1 : 1;
+    i += ca > 0xffff ? 2 : 1; j += cb > 0xffff ? 2 : 1;
+  }
+  return a.length === b.length ? 0 : i < a.length ? 1 : -1;
+}
 function compareJsonValues(a: unknown, b: unknown): number {
   const x = a === undefined ? null : a;
   const y = b === undefined ? null : b;
@@ -36,7 +45,7 @@ function compareJsonValues(a: unknown, b: unknown): number {
   if (rx !== ry) return rx - ry;
   if (rx === 0) return Number(x) - Number(y);
   if (rx === 1) return (x as number) < (y as number) ? -1 : (x as number) > (y as number) ? 1 : 0;
-  if (rx === 2) return (x as string) < (y as string) ? -1 : (x as string) > (y as string) ? 1 : 0;
+  if (rx === 2) return compareStringsByScalar(x as string, y as string);
   if (rx === 3) {
     const ax = x as unknown[]; const ay = y as unknown[];
     const len = Math.min(ax.length, ay.length);
@@ -206,9 +215,14 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         const rawList = hasSource
           ? (typeof node.path === 'string' ? readPath(sourceValue, node.path) : typeof node.field === 'string' ? readPath(sourceValue, node.field) : sourceValue)
           : input(node.field ?? node.items ?? node.path);
-        const list = Array.isArray(rawList) ? rawList : [];
-        const maxItems = node.maxItems === undefined ? 10_000 : Math.trunc(Number(node.maxItems));
-        if (!Number.isSafeInteger(maxItems) || maxItems < 0 || maxItems > 10_000 || list.length > maxItems) throw new Error('ItemLimitExceeded');
+        if (rawList === undefined) throw new Error('MissingPath');
+        if (!Array.isArray(rawList)) throw new Error('NotAnArray');
+        const list = rawList;
+        if (node.maxItems !== undefined && (typeof node.maxItems !== 'number' || !Number.isSafeInteger(node.maxItems) || node.maxItems < 0 || node.maxItems > 10_000)) {
+          throw new Error('ItemLimitExceeded');
+        }
+        const maxItems = node.maxItems === undefined ? 10_000 : node.maxItems;
+        if (list.length > maxItems) throw new Error('ItemLimitExceeded');
         output = list.map(item => {
           if (!Object.keys(parents).length) return item;
           const values = isRecord(item) ? item : { item };

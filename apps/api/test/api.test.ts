@@ -497,8 +497,14 @@ test('schedule outbox retries after bridge failure even when config diff is empt
         return { rows: f && v && v.flow_id === f.id ? [{ definition_json: v.definition_json }] : [] };
       }
       if (sql.startsWith('INSERT INTO fl_state_kv')) {
+        if (args[1] === '_schedule_outbox_lease') {
+          const leaseKey = `${args[1]}:lock`;
+          if (kv.has(leaseKey)) return { rows: [], rowCount: 0 };
+          kv.set(leaseKey, JSON.parse(String(args[2])));
+          return { rows: [{ key: 'lock' }], rowCount: 1 };
+        }
         kv.set(`${args[1]}:${args[2]}`, JSON.parse(String(args[3])));
-        return { rows: [] };
+        return { rows: [], rowCount: 1 };
       }
       if (sql.startsWith('SELECT key,value_json FROM fl_state_kv WHERE namespace=')) {
         const prefix = `${args[0]}:`;
@@ -510,6 +516,10 @@ test('schedule outbox retries after bridge failure even when config diff is empt
         return { rows: kv.has(key) ? [{ value_json: kv.get(key) }] : [] };
       }
       if (sql.startsWith('DELETE FROM fl_state_kv WHERE namespace=')) {
+        if (args[0] === '_schedule_outbox_lease') {
+          kv.delete(`${args[0]}:lock`);
+          return { rows: [] };
+        }
         kv.delete(`${args[0]}:${args[1]}`);
         return { rows: [] };
       }
@@ -598,4 +608,111 @@ test('consent withdrawal signals pending and waiting_approval runs and eager sta
   assert.equal(updates.length, 1);
   assert.doesNotMatch(updates[0]!.sql, /WHERE id=\$1 AND status='pending'/);
   assert.match(updates[0]!.sql, /SET run_id=\$2,status=CASE WHEN status='pending'/);
+});
+
+test('sync webhook 204 strips body, step callback clears start_failed finished_at, and signed webhook retries after 503', async () => {
+  const dedupe = new Map<string, { nonce: string }>();
+  const runRows = new Map<string, { id: string; workflow_id: string; status: string; finished_at: string | null; error_summary: string | null }>();
+  let stepUpdateSql = '';
+  let failSyncOnce = true;
+  const syncDef = { tenant: { connectProfileSlug: 'store-primary' }, nodes: [{ id: 'reply', type: 'respond_to_webhook', status: 204 }] };
+  const client = {
+    async query(sql: string, args: unknown[] = []) {
+      if (sql.startsWith('SELECT f.id,f.slug,v.id AS version_id')) {
+        return { rows: [{ id: 'f1', slug: 'hook204', version_id: 'v1', definition_json: syncDef, webhook_secret_ref: 'env:wh-sec' }] };
+      }
+      if (sql.startsWith('INSERT INTO fl_dedupe_keys')) {
+        const key = String(args[1]);
+        if (dedupe.has(key)) return { rows: [], rowCount: 0 };
+        dedupe.set(key, JSON.parse(String(args[2])));
+        return { rows: [{ dedupe_key: key }], rowCount: 1 };
+      }
+      if (sql.startsWith('DELETE FROM fl_dedupe_keys')) {
+        const key = String(args[0]);
+        if (dedupe.get(key)?.nonce === String(args[1])) dedupe.delete(key);
+        return { rows: [], rowCount: 1 };
+      }
+      if (sql.startsWith('INSERT INTO fl_runs')) {
+        const wf = String(args[2]);
+        if ([...runRows.values()].some(r => r.workflow_id === wf)) return { rows: [] };
+        const id = String(args[0]);
+        runRows.set(id, { id, workflow_id: wf, status: 'pending', finished_at: null, error_summary: null });
+        return { rows: [{ id }] };
+      }
+      if (sql.startsWith("UPDATE fl_runs SET status='pending',run_id=$2")) {
+        const row = [...runRows.values()].find(r => r.workflow_id === String(args[0]) && r.status === 'start_failed');
+        if (!row) return { rows: [] };
+        row.status = 'pending';
+        row.finished_at = null;
+        row.error_summary = null;
+        return { rows: [{ id: row.id, flow_version_id: 'v1', trigger_payload_json: {}, person_key: null, cancel_on_withdrawal: false }] };
+      }
+      if (sql.startsWith("UPDATE fl_runs SET status='start_failed'")) {
+        const row = runRows.get(String(args[0]));
+        if (row && row.status === 'pending') {
+          row.status = 'start_failed';
+          row.finished_at = 'now';
+          return { rows: [{ id: row.id }] };
+        }
+        return { rows: [] };
+      }
+      if (sql.startsWith('UPDATE fl_runs SET run_id=')) {
+        const row = runRows.get(String(args[0]));
+        if (row && row.status === 'pending') row.status = String(args[2]);
+        return { rows: [] };
+      }
+      if (sql.includes('FROM fl_runs')) {
+        return { rows: [{ id: String(args[0]), flow_id: 'f1', flow_version_id: 'v1', workflow_id: 'org:hook204:1', run_id: String(args[0]), status: 'start_failed', error_summary: 'Workflow start failed', is_error_handler: false }] };
+      }
+      if (sql.startsWith('INSERT INTO fl_run_steps')) return { rows: [{ id: 'step-1' }] };
+      if (sql.includes('SET status=COALESCE($2,status)')) {
+        stepUpdateSql = sql;
+        return { rows: [{ status: 'running', error_summary: null }] };
+      }
+      return { rows: [] };
+    },
+    release() {},
+  };
+  const secret = 'wh-retry-secret';
+  const internalSecret = 'int-step-secret';
+  const app = createApp({
+    pool: { query: async () => ({ rows: [{ org_id: 'org', flow_id: 'f1', subscription_id: 'sub-204' }] }), connect: async () => client } as unknown as Pool,
+    authResolver: () => null,
+    ingressResolver: () => null,
+    webhookSecretResolver: ref => ref === 'env:wh-sec' ? secret : null,
+    internalAuthSecret: internalSecret,
+    nowSec: () => now,
+    workflowStarter: {
+      async startWorkflow() { throw new Error('unused'); },
+      async startSyncWebhook() {
+        if (failSyncOnce) { failSyncOnce = false; throw new Error('transient'); }
+        return { status: 204, headers: { 'content-type': 'application/json' }, body: { ignored: true }, runId: 'run-204', runStatus: 'succeeded' };
+      },
+    },
+  });
+  const payload = JSON.stringify({ event: 'ping' });
+  const sig = signWebhookBody(payload, secret, now);
+  const first = await app.request('/v1/ingress/webhooks/token', { method: 'POST', headers: { 'x-archway-signature': sig }, body: payload });
+  assert.equal(first.status, 503);
+  assert.equal(dedupe.size, 0);
+  const retry = await app.request('/v1/ingress/webhooks/token', { method: 'POST', headers: { 'x-archway-signature': sig }, body: payload });
+  assert.equal(retry.status, 204);
+  assert.equal(await retry.text(), '');
+  assert.equal(retry.headers.get('content-type'), null);
+  const replay = await app.request('/v1/ingress/webhooks/token', { method: 'POST', headers: { 'x-archway-signature': sig }, body: payload });
+  assert.equal(replay.status, 409);
+
+  const stepBody = JSON.stringify({ org_id: 'org', run_id: 'run-rec-1', node_id: 'done', status: 'running', run_status: 'running' });
+  const stepPath = '/internal/runs/run-rec-1/steps';
+  const stepRes = await app.request(stepPath, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-archway-org-id': 'org',
+      'x-archway-internal-signature': signInternalRequest('POST', stepPath, stepBody, internalSecret, now),
+    },
+    body: stepBody,
+  });
+  assert.equal(stepRes.status, 200);
+  assert.match(stepUpdateSql, /WHEN \$2 IN \('running','waiting','waiting_approval','queued'\) THEN NULL/);
 });

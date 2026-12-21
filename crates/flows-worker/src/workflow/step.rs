@@ -221,6 +221,7 @@ impl<'a> Step<'a> {
                         "ACTION_MISMATCH",
                         "LEDGER_COMPLETION_UNCONFIRMED",
                         "GOVERNED_OUTCOME_UNKNOWN",
+                        "DEDUPE_BACKEND_UNAVAILABLE",
                     ])
                     .find(|known| *known == code)
             {

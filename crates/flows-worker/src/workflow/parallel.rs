@@ -269,8 +269,12 @@ pub(super) async fn run<W: State>(
             }
         }
     };
-    if !errors.is_empty() && output.is_object() {
-        output["errors"] = json!(errors);
+    if !errors.is_empty() {
+        if output.get("$blobRef").is_some() {
+            output = json!({"mode":"join_by_key", "data":output, "errors":errors});
+        } else if output.is_object() {
+            output["errors"] = json!(errors);
+        }
     }
     Ok(output)
 }

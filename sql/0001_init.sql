@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS public.fl_run_steps (
   id text PRIMARY KEY, org_id text NOT NULL CONSTRAINT fl_run_steps_org_id_valid CHECK (org_id ~ '^[A-Za-z0-9_-]{1,128}$'), run_record_id text NOT NULL, node_id text NOT NULL,
   attempt integer NOT NULL DEFAULT 1 CHECK (attempt > 0), status text NOT NULL, input_sha256 text,
   output_sha256 text, output_blob_ref text, output_json jsonb, ledger_action_id text, ledger_receipt_id text,
-  duration_ms integer, error_summary text, started_at timestamptz, finished_at timestamptz,
+  duration_ms bigint, error_summary text, started_at timestamptz, finished_at timestamptz,
   UNIQUE (org_id, run_record_id, node_id, attempt),
   FOREIGN KEY (org_id, run_record_id) REFERENCES public.fl_runs (org_id, id)
 );

@@ -132,7 +132,7 @@ test('real TS API HttpWorkflowStarter <-> Rust flows-worker bridge sync webhook 
         steps.push({ run_record_id: args[2], node_id: args[3], status: args[5], duration_ms: args[12] });
         return { rows: [{ id: args[0] }] };
       }
-      if (sql.startsWith('UPDATE fl_runs SET status=COALESCE')) {
+      if (sql.includes('SET status=COALESCE($2,status)')) {
         const row = runs.get(args[0]);
         if (row && typeof args[1] === 'string') row.status = args[1];
         return { rows: row ? [{ status: row.status, error_summary: null }] : [] };

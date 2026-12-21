@@ -209,6 +209,7 @@ async fn start_workflow(
         subflows: req.subflows,
         record_steps: None,
         register_run: None,
+        cancel_on_withdrawal: None,
         poll_interval_sec: bridge.poll_interval_sec,
         activity_timeout_sec: bridge.activity_timeout_sec,
         agent_task_queue: bridge.agent_task_queue.clone(),

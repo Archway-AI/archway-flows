@@ -63,6 +63,8 @@ pub struct FlowRunInput {
     pub record_steps: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub register_run: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_on_withdrawal: Option<bool>,
     #[serde(default)]
     pub agent_task_queue: Option<String>,
     #[serde(default)]
@@ -292,11 +294,12 @@ impl FlowRun {
         Self {
             org_id: Some(input.org_id.clone()),
             person_key: input.person(),
-            cancel_on_withdrawal: input
-                .definition
-                .pointer("/tenant/consentPolicy/cancelOnWithdrawal")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            cancel_on_withdrawal: input.cancel_on_withdrawal.unwrap_or(false)
+                || input
+                    .definition
+                    .pointer("/tenant/consentPolicy/cancelOnWithdrawal")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             input: Some(input),
             ..Self::default()
         }
@@ -352,7 +355,7 @@ impl FlowRun {
                 flow_version_id: input.flow_version_id.clone(),
                 trigger_event_id: input.run_record_id.clone(),
                 trigger_payload: input.trigger_event.clone(),
-                person_key: input.person_key.clone(),
+                person_key: input.person(),
             };
             let mut opts = input.options(None);
             opts.cancellation_token = Some(WorkflowCancellationToken::new());
@@ -386,12 +389,13 @@ impl FlowRun {
         let mut data = json!({"trigger":input.trigger_event.take(),"steps":{},"vars":{}});
         let exec = Execution::new(ctx, &input, &graph);
         ctx.state_mut(|state| {
-            state.cancel_on_withdrawal = flow
-                .tenant
-                .consent_policy
-                .as_ref()
-                .and_then(|policy| policy.cancel_on_withdrawal)
-                .unwrap_or(false);
+            state.cancel_on_withdrawal = input.cancel_on_withdrawal.unwrap_or(false)
+                || flow
+                    .tenant
+                    .consent_policy
+                    .as_ref()
+                    .and_then(|policy| policy.cancel_on_withdrawal)
+                    .unwrap_or(false);
             if state.consent_withdrawn {
                 exec.cancel.cancel();
             }

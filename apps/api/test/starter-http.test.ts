@@ -49,7 +49,7 @@ test('HTTP bridge signs schedule, consent and synchronous webhook requests', asy
         output: { done: true },
       });
     }
-    return new Response(null, { status: request.method === 'DELETE' ? 404 : 204 });
+    return new Response(null, { status: request.method === 'DELETE' ? 200 : 204 });
   } });
   await starter.syncSchedule({ orgId: 'org', scheduleId: 'schedule' });
   await starter.deleteSchedule('org', 'schedule/one');
@@ -73,6 +73,12 @@ test('HTTP bridge signs schedule, consent and synchronous webhook requests', asy
     badStarter.startSyncWebhook({ orgId: 'org', workflowId: 'workflow', flowId: 'flow', flowSlug: 'slug', flowVersionId: 'version', triggerEventId: 'event', event: {}, timeoutMs: 500 }),
     /Invalid workflow bridge response/,
   );
+  const notFoundDeleteStarter = new HttpWorkflowStarter({
+    url: 'http://bridge/',
+    authSecret: 'secret',
+    async fetch() { return new Response('not found', { status: 404 }); },
+  });
+  await assert.rejects(notFoundDeleteStarter.deleteSchedule('org', 'schedule/one'), /HTTP 404/);
   assert.deepEqual(calls.map(({ method, path }) => [method, path]), [
     ['POST', '/schedules/sync'], ['DELETE', '/schedules/schedule%2Fone'],
     ['POST', '/workflows/workflow%2Fone/signal/consent-withdrawal'], ['POST', '/workflows/start-sync'],

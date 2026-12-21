@@ -21,7 +21,7 @@ export class HttpWorkflowStarter implements WorkflowStarter {
       redirect: 'error',
       signal: AbortSignal.timeout(timeoutMs),
     });
-    if (!response.ok && !(method === 'DELETE' && response.status === 404)) throw new Error(`Workflow bridge returned HTTP ${response.status}`);
+    if (!response.ok) throw new Error(`Workflow bridge returned HTTP ${response.status}`);
     return response;
   }
 

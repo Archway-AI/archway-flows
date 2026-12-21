@@ -96,6 +96,7 @@ pub(super) async fn sync(
         run_record_id: workflow_id.clone(),
         record_steps: Some(true),
         register_run: Some(true),
+        cancel_on_withdrawal: None,
     };
     let action =
         ScheduleAction::start_workflow(FlowRun::run, input, &bridge.task_queue, workflow_id);

@@ -398,6 +398,17 @@ test('simulation continues routed errors, validates webhook names and handles la
   const dupCmp = await simulateFlowDryRun({ ...base, nodes: [{ id: 'c', type: 'compare_datasets', a: { $expr: 'trigger.a' }, b: { $expr: 'trigger.b' }, keyField: 'id' }], edges: [{ from: 'start', port: 'out', to: 'c' }] }, { triggerPayload: { a: [{ id: 1 }, { id: 1 }], b: [] } });
   assert.equal(dupCmp.ok, false);
   assert.match(dupCmp.error, /DuplicateKey/);
+  const missingSplit = await simulateFlowDryRun({ ...base, nodes: [{ id: 'sp', type: 'split_out', path: 'trigger.missing' }], edges: [{ from: 'start', port: 'out', to: 'sp' }] }, { triggerPayload: {} });
+  assert.equal(missingSplit.ok, false);
+  assert.match(missingSplit.error, /MissingPath/);
+  const scalarSplit = await simulateFlowDryRun({ ...base, nodes: [{ id: 'sp', type: 'split_out', path: 'trigger.notArr' }], edges: [{ from: 'start', port: 'out', to: 'sp' }] }, { triggerPayload: { notArr: 'oops' } });
+  assert.equal(scalarSplit.ok, false);
+  assert.match(scalarSplit.error, /NotAnArray/);
+  const badMaxSplit = await simulateFlowDryRun({ ...base, nodes: [{ id: 'sp', type: 'split_out', path: 'trigger.arr', maxItems: 1.5 }], edges: [{ from: 'start', port: 'out', to: 'sp' }] }, { triggerPayload: { arr: [1] } });
+  assert.equal(badMaxSplit.ok, false);
+  assert.match(badMaxSplit.error, /ItemLimitExceeded/);
+  const astralSort = await simulateFlowDryRun({ ...base, nodes: [{ id: 's', type: 'sort', items: { $expr: 'trigger.rows' }, field: 'v', direction: 'asc' }], edges: [{ from: 'start', port: 'out', to: 's' }] }, { triggerPayload: { rows: [{ v: '\u{1F600}' }, { v: '\uE000' }] } });
+  assert.deepEqual(astralSort.steps[0].output, [{ v: '\uE000' }, { v: '\u{1F600}' }]);
   const maxSplit = await simulateFlowDryRun({ ...base, nodes: [{ id: 'sp', type: 'split_out', input: { $expr: 'trigger' }, path: 'rows', maxItems: 1 }], edges: [{ from: 'start', port: 'out', to: 'sp' }] }, { triggerPayload: { rows: [1, 2] } });
   assert.equal(maxSplit.ok, false);
   assert.match(maxSplit.error, /ItemLimitExceeded/);

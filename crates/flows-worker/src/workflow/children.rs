@@ -538,14 +538,17 @@ impl<W: State> Execution<'_, W> {
             .and_then(Value::as_bool)
             .unwrap_or(false)
             || self.ctx.state(|s| s.flow().cancel_on_withdrawal);
-        if !wait && child_cancel && self.ctx.patched(super::REGISTER_RUN_V1_PATCH) {
+        let patched = child_cancel && self.ctx.patched(super::REGISTER_RUN_V1_PATCH);
+        let detached_consent = !wait && patched;
+        if detached_consent {
             input.register_run = Some(true);
-            if self.run.record_steps != Some(false) {
-                input.record_steps = Some(true);
-            }
+            input.record_steps = Some(true);
+            input.cancel_on_withdrawal = Some(true);
+        } else if patched {
+            input.cancel_on_withdrawal = Some(true);
         }
         let id = self.scope.id(self.ctx.workflow_id(), step.id, "subflow");
-        let opts = child_options(id.clone(), &self.cancel, wait, child_cancel);
+        let opts = child_options(id.clone(), &self.cancel, wait, detached_consent);
         let child = self
             .ctx
             .start_child_workflow(FlowRun::run, input, opts)
@@ -625,6 +628,7 @@ fn subflow_input(
         subflows,
         record_steps: Some(false),
         register_run: None,
+        cancel_on_withdrawal: None,
         person_key: run.person_key.clone(),
         replay: None,
     };
