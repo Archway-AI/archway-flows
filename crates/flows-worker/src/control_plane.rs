@@ -347,7 +347,6 @@ impl ControlPlaneClient {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub async fn register_run(
         &self,
         org_id: &str,

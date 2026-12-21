@@ -20,7 +20,11 @@ CREATE TABLE IF NOT EXISTS public.fl_trigger_subscriptions (
   FOREIGN KEY (org_id, flow_id) REFERENCES public.fl_flows (org_id, id),
   CONSTRAINT fl_subscriptions_flow_version_fk FOREIGN KEY (org_id, flow_id, flow_version_id) REFERENCES public.fl_flow_versions (org_id, flow_id, id)
 );
-CREATE INDEX IF NOT EXISTS fl_trigger_subscriptions_event_idx ON public.fl_trigger_subscriptions (org_id, trigger_kind, event_name) WHERE enabled;
+DO $$ BEGIN
+  IF to_regclass('public.fl_trigger_subscriptions_event_idx') IS NULL THEN
+    CREATE INDEX fl_trigger_subscriptions_event_idx ON public.fl_trigger_subscriptions (org_id, trigger_kind, event_name) WHERE enabled;
+  END IF;
+END $$;
 CREATE TABLE IF NOT EXISTS public.fl_runs (
   id text PRIMARY KEY, org_id text NOT NULL CONSTRAINT fl_runs_org_id_valid CHECK (org_id ~ '^[A-Za-z0-9_-]{1,128}$'), flow_id text NOT NULL, flow_version_id text NOT NULL,
   workflow_id text NOT NULL, run_id text NOT NULL, status text NOT NULL, trigger_event_id text,
@@ -29,7 +33,11 @@ CREATE TABLE IF NOT EXISTS public.fl_runs (
   FOREIGN KEY (org_id, flow_id) REFERENCES public.fl_flows (org_id, id),
   CONSTRAINT fl_runs_flow_version_fk FOREIGN KEY (org_id, flow_id, flow_version_id) REFERENCES public.fl_flow_versions (org_id, flow_id, id)
 );
-CREATE INDEX IF NOT EXISTS fl_runs_flow_started_idx ON public.fl_runs (org_id, flow_id, started_at DESC);
+DO $$ BEGIN
+  IF to_regclass('public.fl_runs_flow_started_idx') IS NULL THEN
+    CREATE INDEX fl_runs_flow_started_idx ON public.fl_runs (org_id, flow_id, started_at DESC);
+  END IF;
+END $$;
 CREATE TABLE IF NOT EXISTS public.fl_run_steps (
   id text PRIMARY KEY, org_id text NOT NULL CONSTRAINT fl_run_steps_org_id_valid CHECK (org_id ~ '^[A-Za-z0-9_-]{1,128}$'), run_record_id text NOT NULL, node_id text NOT NULL,
   attempt integer NOT NULL DEFAULT 1 CHECK (attempt > 0), status text NOT NULL, input_sha256 text,
@@ -56,7 +64,11 @@ CREATE TABLE IF NOT EXISTS public.fl_config_revisions (
   content_sha256 text NOT NULL, snapshot_json jsonb NOT NULL, applied_by text NOT NULL,
   applied_at timestamptz NOT NULL DEFAULT now(), UNIQUE (org_id, id)
 );
-CREATE INDEX IF NOT EXISTS fl_config_revisions_latest_idx ON public.fl_config_revisions (org_id, applied_at DESC);
+DO $$ BEGIN
+  IF to_regclass('public.fl_config_revisions_latest_idx') IS NULL THEN
+    CREATE INDEX fl_config_revisions_latest_idx ON public.fl_config_revisions (org_id, applied_at DESC);
+  END IF;
+END $$;
 
 DO $$
 DECLARE table_name text;
@@ -101,16 +113,20 @@ BEGIN
   RAISE EXCEPTION 'fl_config_revisions is append-only (cannot %)', TG_OP;
 END $$;
 DO $$ BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.fl_flow_versions'::regclass AND tgname = 'fl_flow_versions_immutable' AND NOT tgisinternal) THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.fl_flow_versions'::regclass AND tgname = 'fl_flow_versions_immutable' AND NOT tgisinternal AND tgenabled <> 'D') THEN
+    DROP TRIGGER IF EXISTS fl_flow_versions_immutable ON public.fl_flow_versions;
     CREATE TRIGGER fl_flow_versions_immutable BEFORE UPDATE OR DELETE ON public.fl_flow_versions FOR EACH ROW EXECUTE FUNCTION public.fl_reject_immutable_change();
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.fl_flow_versions'::regclass AND tgname = 'fl_flow_versions_no_truncate' AND NOT tgisinternal) THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.fl_flow_versions'::regclass AND tgname = 'fl_flow_versions_no_truncate' AND NOT tgisinternal AND tgenabled <> 'D') THEN
+    DROP TRIGGER IF EXISTS fl_flow_versions_no_truncate ON public.fl_flow_versions;
     CREATE TRIGGER fl_flow_versions_no_truncate BEFORE TRUNCATE ON public.fl_flow_versions FOR EACH STATEMENT EXECUTE FUNCTION public.fl_reject_immutable_change();
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.fl_config_revisions'::regclass AND tgname = 'fl_config_revisions_immutable' AND NOT tgisinternal) THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.fl_config_revisions'::regclass AND tgname = 'fl_config_revisions_immutable' AND NOT tgisinternal AND tgenabled <> 'D') THEN
+    DROP TRIGGER IF EXISTS fl_config_revisions_immutable ON public.fl_config_revisions;
     CREATE TRIGGER fl_config_revisions_immutable BEFORE UPDATE OR DELETE ON public.fl_config_revisions FOR EACH ROW EXECUTE FUNCTION public.fl_reject_immutable_change();
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.fl_config_revisions'::regclass AND tgname = 'fl_config_revisions_no_truncate' AND NOT tgisinternal) THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.fl_config_revisions'::regclass AND tgname = 'fl_config_revisions_no_truncate' AND NOT tgisinternal AND tgenabled <> 'D') THEN
+    DROP TRIGGER IF EXISTS fl_config_revisions_no_truncate ON public.fl_config_revisions;
     CREATE TRIGGER fl_config_revisions_no_truncate BEFORE TRUNCATE ON public.fl_config_revisions FOR EACH STATEMENT EXECUTE FUNCTION public.fl_reject_immutable_change();
   END IF;
 END $$;
@@ -134,7 +150,14 @@ BEGIN
     IF NOT COALESCE(rls_forced, FALSE) THEN
       EXECUTE format('ALTER TABLE public.%I FORCE ROW LEVEL SECURITY', table_name);
     END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_policies WHERE schemaname = 'public' AND tablename = table_name AND policyname = 'tenant_isolation') THEN
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_policies
+      WHERE schemaname = 'public' AND tablename = table_name AND policyname = 'tenant_isolation'
+        AND cmd = 'ALL'
+        AND qual LIKE '%current_setting(%app.org_id%'
+        AND with_check LIKE '%current_setting(%app.org_id%'
+    ) THEN
+      EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON public.%I', table_name);
       EXECUTE format('CREATE POLICY tenant_isolation ON public.%I USING (org_id = NULLIF(btrim(current_setting(''app.org_id'', true)), '''')) WITH CHECK (org_id = NULLIF(btrim(current_setting(''app.org_id'', true)), ''''))', table_name);
     END IF;
   END LOOP;

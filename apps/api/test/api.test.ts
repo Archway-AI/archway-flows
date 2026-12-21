@@ -739,3 +739,74 @@ test('sync webhook 204 strips body, step callback clears start_failed finished_a
   assert.strictEqual(stepJson.duration_ms, 42000);
   assert.match(stepUpdateSql, /WHEN \$2 IN \('running','waiting','waiting_approval','queued','succeeded'\) THEN NULL/);
 });
+
+test('embedded child runs refuse parent-definition replay and withdrawal continues past one failing run', async () => {
+  const signalled: string[] = [];
+  let backfilledRunId: string | null = null;
+  const client = {
+    async query(sql: string, args: unknown[] = []) {
+      if (sql.includes('SELECT workflow_id FROM fl_runs WHERE person_key=')) {
+        return { rows: [{ workflow_id: 'org:wf:missing' }, { workflow_id: 'org:wf:alive' }] };
+      }
+      if (sql.includes('FROM fl_runs')) {
+        if (String(args[0]) === 'embedded-run') {
+          return { rows: [{ id: 'embedded-run', flow_id: 'f1', flow_version_id: 'v1', workflow_id: 'org:wf:child', run_id: 'pending:org:wf:child', status: 'running', trigger_payload_json: { _embeddedChild: { flowSlug: 'inline', flowVersionId: 'v1', parentRunRecordId: 'parent-1' } }, is_error_handler: false }] };
+        }
+        return { rows: [{ id: 'child-run', flow_id: 'f1', flow_version_id: 'v1', workflow_id: 'org:wf:child', run_id: 'pending:org:wf:child', status: 'running', is_error_handler: false }] };
+      }
+      if (sql.startsWith("UPDATE fl_runs SET run_id=$2 WHERE id=$1 AND run_id LIKE 'pending:%'")) {
+        backfilledRunId = String(args[1]);
+        return { rows: [] };
+      }
+      if (sql.startsWith('INSERT INTO fl_run_steps')) return { rows: [{ id: 'st-1', duration_ms: '10' }] };
+      return { rows: [] };
+    },
+    release() {},
+  };
+  const secret = 'wh-sec';
+  const internalSecret = 'int-sec';
+  const app = createApp({
+    pool: { connect: async () => client } as unknown as Pool,
+    authResolver: createStaticTokenAuthResolver({ tok: { orgId: 'org', actorId: 'actor', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] } }),
+    ingressResolver: () => ({ orgId: 'org', webhookSecret: secret }),
+    internalAuthSecret: internalSecret,
+    nowSec: () => now,
+    workflowStarter: {
+      async startWorkflow() { throw new Error('unused'); },
+      async signalConsentWithdrawal(req) {
+        if (req.workflowId === 'org:wf:missing') throw new Error('missing');
+        signalled.push(req.workflowId);
+      },
+    },
+  });
+  const replayRes = await app.request('/v1/runs/embedded-run/replay', {
+    method: 'POST',
+    headers: { authorization: 'Bearer tok', 'content-type': 'application/json' },
+    body: JSON.stringify({ fromNodeId: 'done' }),
+  });
+  assert.equal(replayRes.status, 422);
+  assert.deepEqual(await replayRes.json(), { ok: false, error: 'embedded_child_replay_unsupported' });
+
+  const withdrawBody = JSON.stringify({ event_id: 'evt_w_01', person_key: 'p-1' });
+  const withdrawRes = await app.request('/v1/ingress/connections/org/consent-withdrawal', {
+    method: 'POST',
+    headers: { 'x-archway-signature': signWebhookBody(withdrawBody, secret, now) },
+    body: withdrawBody,
+  });
+  assert.equal(withdrawRes.status, 503);
+  assert.deepEqual(signalled, ['org:wf:alive']);
+
+  const stepBody = JSON.stringify({ org_id: 'org', run_id: 'child-run', node_id: 'done', status: 'succeeded', temporal_run_id: 'real-child-run-99' });
+  const stepPath = '/internal/runs/child-run/steps';
+  const stepRes = await app.request(stepPath, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-archway-org-id': 'org',
+      'x-archway-internal-signature': signInternalRequest('POST', stepPath, stepBody, internalSecret, now),
+    },
+    body: stepBody,
+  });
+  assert.equal(stepRes.status, 200);
+  assert.equal(backfilledRunId, 'real-child-run-99');
+});

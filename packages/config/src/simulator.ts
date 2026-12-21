@@ -205,31 +205,50 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       else if (node.type === 'transform') { if (!hasPin) output = resolve(node.output ?? node.mapping ?? node.template ?? {}, context); }
       else if (node.type === 'split_out') { if (!hasPin) {
         if (node.input === undefined && node.source === undefined) throw new Error('InvalidConfig');
-        if (typeof node.path !== 'string' || !node.path.trim() || node.path.split('.').some(part => !part || forbidden.has(part))) throw new Error('InvalidPath');
+        if (node.includeParentFields !== undefined && !Array.isArray(node.includeParentFields)) throw new Error('InvalidConfig');
         let maxItems = 10_000;
         if (node.maxItems !== undefined && node.maxItems !== null) {
           if (typeof node.maxItems !== 'number' || !Number.isSafeInteger(node.maxItems) || node.maxItems < 0) throw new Error('InvalidConfig');
           if (node.maxItems > 10_000) throw new Error('ItemLimitExceeded');
           maxItems = node.maxItems;
         }
+        const readSplitPath = (root: unknown, rawPath: unknown): unknown => {
+          if (typeof rawPath !== 'string' || !rawPath.trim()) throw new Error('InvalidPath');
+          const parts = rawPath.split('.');
+          if (parts.some(part => !part || forbidden.has(part))) throw new Error('InvalidPath');
+          let current: unknown = root;
+          for (const part of parts) {
+            if (!isRecord(current) || !Object.hasOwn(current, part)) return undefined;
+            current = current[part];
+          }
+          return current;
+        };
         const sourceValue = input(node.input ?? node.source);
-        const rawList = readPath(sourceValue, node.path);
+        const rawList = readSplitPath(sourceValue, node.path);
         if (rawList === undefined) throw new Error('MissingPath');
         if (!Array.isArray(rawList)) throw new Error('NotAnArray');
         const list = rawList;
         if (list.length > maxItems) throw new Error('ItemLimitExceeded');
         const parents: RecordValue = Object.create(null) as RecordValue;
         for (const path of Array.isArray(node.includeParentFields) ? node.includeParentFields : []) {
-          if (typeof path !== 'string' || !path || path.split('.').some(part => !part || forbidden.has(part))) throw new Error('InvalidPath');
-          const name = path.split('.').at(-1) ?? ''; if (Object.hasOwn(parents, name)) throw new Error('DuplicateKey');
-          const value = readPath(sourceValue, path); if (value === undefined) throw new Error('MissingPath'); parents[name] = value;
+          if (typeof path !== 'string' || !path.trim()) throw new Error('InvalidPath');
+          const parts = path.split('.');
+          if (parts.some(part => !part || forbidden.has(part))) throw new Error('InvalidPath');
+          const value = readSplitPath(sourceValue, path);
+          if (value === undefined) throw new Error('MissingPath');
+          const name = parts.at(-1) ?? '';
+          if (Object.hasOwn(parents, name)) throw new Error('DuplicateKey');
+          parents[name] = value;
         }
-        output = list.map(item => {
+        const MAX_SPLIT_OUT_BYTES = 16 * 1024 * 1024;
+        const rows = list.map(item => {
           if (!Object.keys(parents).length) return item;
           const values = isRecord(item) ? item : { item };
           if (Object.keys(values).some(name => Object.hasOwn(parents, name))) throw new Error('DuplicateKey');
           return { ...parents, ...values };
         });
+        if (new TextEncoder().encode(JSON.stringify(rows)).byteLength > MAX_SPLIT_OUT_BYTES) throw new Error('ByteLimitExceeded');
+        output = rows;
       } }
       else if (node.type === 'sort') {
         if (!hasPin) {

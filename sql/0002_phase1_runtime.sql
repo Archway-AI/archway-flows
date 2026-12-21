@@ -34,4 +34,10 @@ BEGIN
         AND cancel_on_withdrawal = TRUE
         AND person_key IS NOT NULL;
   END IF;
+  IF to_regclass('public.idx_fl_runs_retryable_event') IS NULL THEN
+    CREATE INDEX idx_fl_runs_retryable_event
+      ON public.fl_runs (org_id, trigger_event_id)
+      WHERE status IN ('start_failed', 'pending')
+        AND trigger_event_id IS NOT NULL;
+  END IF;
 END $$;

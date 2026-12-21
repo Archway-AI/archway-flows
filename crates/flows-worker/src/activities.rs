@@ -846,9 +846,26 @@ impl FlowActivities {
     #[activity(name = "control_plane.record_steps_batch")]
     pub async fn record_steps_batch(
         self: Arc<Self>,
-        _ctx: ActivityContext,
-        batch: StepBatch,
+        ctx: ActivityContext,
+        mut batch: StepBatch,
     ) -> Result<(), ActivityError> {
+        if let Some(wf_run_id) = ctx
+            .info()
+            .workflow_run_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+        {
+            for step in &mut batch.steps {
+                if step.get("node_id").and_then(Value::as_str) != Some("_child_start")
+                    && let Some(obj) = step.as_object_mut()
+                {
+                    obj.insert(
+                        "temporal_run_id".into(),
+                        Value::String(wf_run_id.to_owned()),
+                    );
+                }
+            }
+        }
         self.control_plane
             .record_steps_batch(&batch.org_id, &batch.run_id, batch.steps)
             .await
@@ -858,9 +875,22 @@ impl FlowActivities {
     #[activity(name = "control_plane.record_step")]
     pub async fn record_step(
         self: Arc<Self>,
-        _ctx: ActivityContext,
-        step: StepRecord,
+        ctx: ActivityContext,
+        mut step: StepRecord,
     ) -> Result<(), ActivityError> {
+        if step.body.get("node_id").and_then(Value::as_str) != Some("_child_start")
+            && let Some(wf_run_id) = ctx
+                .info()
+                .workflow_run_id
+                .as_deref()
+                .filter(|id| !id.trim().is_empty())
+            && let Some(obj) = step.body.as_object_mut()
+        {
+            obj.insert(
+                "temporal_run_id".into(),
+                Value::String(wf_run_id.to_owned()),
+            );
+        }
         self.control_plane
             .record_step(&step.org_id, &step.run_id, step.body)
             .await

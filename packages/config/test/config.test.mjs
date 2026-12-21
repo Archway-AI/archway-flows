@@ -414,6 +414,12 @@ test('simulation continues routed errors, validates webhook names and handles la
   assert.deepEqual(astralSort.steps[0].output, [{ v: '\uE000' }, { v: '\u{1F600}' }]);
   const astralObjSort = await simulateFlowDryRun({ ...base, nodes: [{ id: 's', type: 'sort', items: { $expr: 'trigger.rows' }, field: 'obj', direction: 'asc' }], edges: [{ from: 'start', port: 'out', to: 's' }] }, { triggerPayload: { rows: [{ obj: { '\u{1F600}': 1 } }, { obj: { '\uE000': 1 } }] } });
   assert.deepEqual(astralObjSort.steps[0].output, [{ obj: { '\uE000': 1 } }, { obj: { '\u{1F600}': 1 } }]);
+  const unicodeSplit = await simulateFlowDryRun({ ...base, nodes: [{ id: 'sp', type: 'split_out', input: { $expr: 'trigger' }, path: 'café.items' }], edges: [{ from: 'start', port: 'out', to: 'sp' }] }, { triggerPayload: { 'café': { items: [1, 2] } } });
+  assert.equal(unicodeSplit.ok, true);
+  assert.deepEqual(unicodeSplit.steps[0].output, [1, 2]);
+  const badParentsSplit = await simulateFlowDryRun({ ...base, nodes: [{ id: 'sp', type: 'split_out', input: { $expr: 'trigger' }, path: 'rows', includeParentFields: 'not-an-array' }], edges: [{ from: 'start', port: 'out', to: 'sp' }] }, { triggerPayload: { rows: [1] } });
+  assert.equal(badParentsSplit.ok, false);
+  assert.match(badParentsSplit.error, /InvalidConfig/);
   const maxSplit = await simulateFlowDryRun({ ...base, nodes: [{ id: 'sp', type: 'split_out', input: { $expr: 'trigger' }, path: 'rows', maxItems: 1 }], edges: [{ from: 'start', port: 'out', to: 'sp' }] }, { triggerPayload: { rows: [1, 2] } });
   assert.equal(maxSplit.ok, false);
   assert.match(maxSplit.error, /ItemLimitExceeded/);

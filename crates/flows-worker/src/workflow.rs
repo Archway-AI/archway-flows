@@ -40,6 +40,7 @@ pub use wait::ConnectionsEventSignal;
 pub use webhook::WebhookResponse;
 
 pub(super) const REGISTER_RUN_V1_PATCH: &str = "flows-register-run-v1";
+pub(super) const CHILD_PRE_REGISTER_V1_PATCH: &str = "flows-child-pre-register-v1";
 pub(super) const BLOB_CONSUMER_V1_PATCH: &str = "flows-blob-consumer-v1";
 
 #[derive(Clone, Serialize, Deserialize)]

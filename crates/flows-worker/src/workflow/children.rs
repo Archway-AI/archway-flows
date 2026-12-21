@@ -553,20 +553,28 @@ impl<W: State> Execution<'_, W> {
             .unwrap_or(false);
         let child_cancel = child_self_cancel || parent_cancel;
         let id = self.scope.id(self.ctx.workflow_id(), step.id, "subflow");
-        let patched = child_cancel && self.ctx.patched(super::REGISTER_RUN_V1_PATCH);
-        let detached_consent = !wait && patched;
-        let needs_registration = patched && (!wait || !parent_cancel);
-        if patched {
+        let pre_register_patched =
+            child_cancel && self.ctx.patched(super::CHILD_PRE_REGISTER_V1_PATCH);
+        let legacy_register_patched = !pre_register_patched
+            && child_cancel
+            && self.ctx.patched(super::REGISTER_RUN_V1_PATCH);
+        let detached_consent = !wait && (pre_register_patched || legacy_register_patched);
+        let parent_person = self.run.person();
+        let child_person = input.person();
+        let parent_tracks_child =
+            wait && parent_cancel && parent_person.is_some() && parent_person == child_person;
+        let needs_pre_registration = pre_register_patched && !parent_tracks_child;
+        if pre_register_patched || legacy_register_patched {
             input.cancel_on_withdrawal = Some(true);
         }
-        if needs_registration {
+        if needs_pre_registration {
             let register = crate::activities::RegisterRunInput {
                 org_id: input.org_id.clone(),
                 flow_slug: input.flow_slug.clone(),
                 flow_version_id: input.flow_version_id.clone(),
                 trigger_event_id: input.run_record_id.clone(),
                 trigger_payload: input.trigger_event.clone(),
-                person_key: input.person(),
+                person_key: child_person,
                 workflow_id: Some(id.clone()),
                 run_id: Some(format!("pending:{id}")),
                 parent_run_record_id: Some(self.run.run_record_id.clone()),
@@ -585,6 +593,9 @@ impl<W: State> Execution<'_, W> {
                 .map_err(|_| "RUN_REGISTER_FAILED")?;
             input.run_record_id = registered_id;
             input.record_steps = Some(true);
+        } else if !wait && legacy_register_patched {
+            input.register_run = Some(true);
+            input.record_steps = Some(true);
         }
         let opts = child_options(id.clone(), &self.cancel, wait, detached_consent);
         let child = match self
@@ -594,7 +605,7 @@ impl<W: State> Execution<'_, W> {
         {
             Ok(child) => child,
             Err(_) => {
-                if needs_registration {
+                if needs_pre_registration {
                     let _ = Step::new(&input, "_child_start", WorkflowCancellationToken::new())
                         .record(
                             self.ctx,
