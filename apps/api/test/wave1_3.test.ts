@@ -515,6 +515,76 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
     })).status, 200);
     assert.equal(starts.length, startsBeforeErrorFail, 'error handler failure must NEVER recursively trigger another error flow');
 
+    await t.test('signed batches validate every step, enforce RLS, and commit ordered telemetry with one error flow', async () => {
+      const id = randomUUID();
+      const workflowId = `batch-${id}`;
+      await withOrgTx(pool, orgA, client => client.query(
+        `INSERT INTO fl_runs (id, org_id, flow_id, flow_version_id, workflow_id, run_id, status, person_key)
+         SELECT $1, org_id, flow_id, flow_version_id, $2, $3, 'running', person_key FROM fl_runs WHERE id=$4`,
+        [id, workflowId, `temporal-${id}`, runRecordId],
+      ));
+      const path = `/internal/runs/${id}/steps/batch`;
+      const postBatch = (steps: unknown[], org = orgA, orgHeader = org, signedPath = path) => {
+        const body = JSON.stringify({ org_id: org, run_id: id, steps });
+        return app.request(path, {
+          method: 'POST', body,
+          headers: {
+            'content-type': 'application/json', 'x-archway-org-id': orgHeader,
+            'x-archway-internal-signature': signInternalRequest('POST', signedPath, body, internalSecret, clock),
+          },
+        });
+      };
+      const fetch = { node_id: 'fetch', status: 'succeeded', run_status: 'running', output_json: { count: 7 } };
+      const wait = { node_id: 'approval', status: 'waiting_approval', run_status: 'waiting_approval', ledger_action_id: 'act_one' };
+      assert.equal((await postBatch([fetch], orgA, orgA, `/internal/runs/${id}/steps`)).status, 401);
+      assert.equal((await postBatch([fetch], orgA, orgB)).status, 401);
+      assert.equal((await postBatch([fetch], orgB)).status, 404);
+      assert.equal((await postBatch([fetch, { ...wait, org_id: orgB }])).status, 401);
+      assert.equal((await postBatch([fetch, { ...wait, run_id: runRecordId }])).status, 401);
+      for (const bad of [
+        [], Array(65).fill(fetch), [fetch, null], [fetch, { ...wait, attempt: 0 }],
+        [fetch, { ...wait, status: 'complete' }], [fetch, { ...wait, run_status: 'complete' }],
+        [fetch, { ...wait, output_json: { nested: { api_key: 'raw-key-value' } } }],
+      ]) assert.equal((await postBatch(bad)).status, 400);
+      const steps = () => withOrgTx(pool, orgA, client => client.query(
+        `SELECT s.node_id, s.status, s.output_json, s.ledger_action_id, s.ledger_receipt_id, r.status AS run_status,
+                r.xmin = s.xmin AS same_tx
+         FROM fl_run_steps s JOIN fl_runs r ON r.org_id=s.org_id AND r.id=s.run_record_id
+         WHERE r.id=$1 ORDER BY s.node_id`, [id],
+      ));
+      assert.equal((await steps()).rowCount, 0);
+      assert.equal((await postBatch([fetch, wait])).status, 200);
+      const initial = await app.request(`/v1/runs/${id}/steps`, { headers: authHeaders(adminA) });
+      assert.deepEqual((await initial.json() as { steps: { node_id: string }[] }).steps.map(s => s.node_id), ['fetch', 'approval']);
+      assert.deepEqual((await steps()).rows, [
+        { node_id: 'approval', status: 'waiting_approval', output_json: null, ledger_action_id: 'act_one', ledger_receipt_id: null, run_status: 'waiting_approval', same_tx: true },
+        { node_id: 'fetch', status: 'succeeded', output_json: { count: 7 }, ledger_action_id: null, ledger_receipt_id: null, run_status: 'waiting_approval', same_tx: true },
+      ]);
+
+      const before = starts.length;
+      const finish = [
+        { ...fetch, output_json: { count: 0 }, run_status: 'succeeded' },
+        { node_id: 'approval', status: 'succeeded', ledger_action_id: 'overwrite', ledger_receipt_id: 'receipt_one', run_status: 'running' },
+        { node_id: 'write', status: 'failed', run_status: 'failed', error_summary: 'downstream failed' },
+        { node_id: 'last', status: 'cancelled', run_status: 'cancelled' },
+      ];
+      const replays = await Promise.all([postBatch(finish), postBatch(finish)]);
+      assert.deepEqual(replays.map(response => response.status), [200, 200]);
+      const saved = (await steps()).rows;
+      assert.deepEqual(saved.map(s => [s.node_id, s.status, s.run_status]), [
+        ['approval', 'succeeded', 'failed'], ['fetch', 'succeeded', 'failed'], ['last', 'cancelled', 'failed'], ['write', 'failed', 'failed'],
+      ]);
+      assert.equal(saved[0]?.ledger_action_id, 'act_one');
+      assert.equal(saved[0]?.ledger_receipt_id, 'receipt_one');
+      assert.deepEqual(saved[1]?.output_json, { count: 7 });
+      assert.equal(starts.length, before + 1);
+      assert.equal(starts.at(-1)?.workflowId, `${orgA}:ops-error-handler:error:${id}`);
+      assert.deepEqual(starts.at(-1)?.event, {
+        failedRunId: `temporal-${id}`, failedWorkflowId: workflowId, failedFlowSlug: 'consent-tracked-flow',
+        failedNodeId: 'write', errorSummary: 'downstream failed',
+      });
+    });
+
     // 10. Internal KV (ttlSec) & Dedupe endpoints + cross-org isolation
     const sendSigned = (method: string, path: string, orgHeader: string, payload?: unknown) => {
       const raw = payload === undefined ? '' : JSON.stringify(payload);

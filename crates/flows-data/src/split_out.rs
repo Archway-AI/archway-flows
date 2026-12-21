@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io;
 
 use flows_kernel::canonical::CANONICAL_MAX_BYTES;
 use serde::{Deserialize, Serialize};
@@ -13,16 +13,18 @@ use crate::{
 pub const MAX_ITEMS: usize = 10_000;
 pub const MAX_SPLIT_OUT_BYTES: usize = CANONICAL_MAX_BYTES;
 
-// Count escaped JSON bytes without allocating a second copy of the input.
-struct ByteCount(usize);
+struct LimitedByteCounter {
+    count: usize,
+    limit: usize,
+}
 
-impl Write for ByteCount {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if buf.len() > MAX_SPLIT_OUT_BYTES - self.0 {
+impl io::Write for LimitedByteCounter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.count = self.count.saturating_add(bytes.len());
+        if self.count > self.limit {
             return Err(io::ErrorKind::WriteZero.into());
         }
-        self.0 += buf.len();
-        Ok(buf.len())
+        Ok(bytes.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -30,10 +32,21 @@ impl Write for ByteCount {
     }
 }
 
+/// Exact escaped JSON size, or None as soon as serialization exceeds the limit.
+pub fn bounded_json_size(
+    value: &(impl Serialize + ?Sized),
+    limit: usize,
+) -> Result<Option<usize>, DataError> {
+    let mut counter = LimitedByteCounter { count: 0, limit };
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => Ok(Some(counter.count)),
+        Err(_) if counter.count > limit => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn serialized_len(value: &(impl Serialize + ?Sized)) -> Result<usize, DataError> {
-    let mut bytes = ByteCount(0);
-    serde_json::to_writer(&mut bytes, value).map_err(|_| DataError::ByteLimitExceeded)?;
-    Ok(bytes.0)
+    bounded_json_size(value, MAX_SPLIT_OUT_BYTES)?.ok_or(DataError::ByteLimitExceeded)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { copyFileSync, mkdirSync } from "node:fs";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const pkg = new URL("../", import.meta.url);
@@ -12,7 +13,7 @@ execFileSync("cargo", ["build", "-p", "flows-kernel", "--target", target, "--rel
 
 mkdirSync(new URL("dist/", pkg), { recursive: true });
 copyFileSync(
-  new URL(`target/${target}/release/flows_kernel.wasm`, root),
+  resolve(fileURLToPath(root), process.env.CARGO_TARGET_DIR ?? "target", target, "release/flows_kernel.wasm"),
   new URL("dist/flows_kernel.wasm", pkg),
 );
 

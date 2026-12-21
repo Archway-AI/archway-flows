@@ -192,6 +192,12 @@ async fn start_workflow(
         flows_kernel::validate::secrets::inspect(definition)
             .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
     }
+    flows_kernel::validate::secrets::inspect(&req.event)
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    if let Some(seed) = &req.replay {
+        flows_kernel::validate::secrets::inspect(&json!(seed))
+            .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    }
     let input = FlowRunInput {
         org_id: org_id.clone(),
         person_key: req.person_key,
@@ -209,6 +215,7 @@ async fn start_workflow(
         org_runner_queues: bridge.runner_queues(&org_id),
     };
     let opts = WorkflowStartOptions::new(&bridge.task_queue, &req.workflow_id)
+        .enable_eager_workflow_start(true)
         .id_reuse_policy(WorkflowIdReusePolicy::RejectDuplicate)
         .id_conflict_policy(WorkflowIdConflictPolicy::Fail)
         .build();
@@ -263,7 +270,7 @@ async fn start_workflow(
 }
 
 fn webhook_poll_delay(attempt: usize) -> Duration {
-    let millis = [25, 50, 100, 250].get(attempt).copied().unwrap_or(500);
+    let millis = [2, 5, 10, 25, 50, 100].get(attempt).copied().unwrap_or(250);
     Duration::from_millis(millis)
 }
 
@@ -383,6 +390,8 @@ async fn event(
     }
     let (handle, org_id) = owned_workflow(&bridge, workflow_id, &headers, signal.org_id).await?;
     signal.org_id = Some(org_id);
+    flows_kernel::validate::secrets::inspect(&json!(signal))
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
     handle
         .signal(FlowRun::connections_event, signal, Default::default())
         .await
@@ -403,6 +412,9 @@ async fn decision(
     }
     let (handle, org_id) = owned_workflow(&bridge, workflow_id, &headers, signal.org_id).await?;
     signal.org_id = Some(org_id);
+    signal.warrant = signal.warrant.map(crate::ledger::warrant_reference);
+    flows_kernel::validate::secrets::inspect(&json!(signal))
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
     handle
         .signal(FlowRun::ledger_decision, signal, Default::default())
         .await
@@ -459,11 +471,19 @@ pub async fn start_worker_and_bridge(config: WorkerConfig) -> Result<WorkerHandl
     crate::init_crypto_provider();
     let (ready, started) = oneshot::channel();
     let (stop, shutdown) = oneshot::channel();
+    let threads = config.services.worker_threads.unwrap_or_else(|| {
+        thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 32))
+            .unwrap_or(4)
+    });
+    if threads == 0 {
+        return Err("worker_threads must be positive".into());
+    }
     let thread = thread::Builder::new()
         .name("flows-worker".into())
         .spawn(move || {
             let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
+                .worker_threads(threads)
                 .enable_all()
                 .build()?;
             LocalSet::new().block_on(&runtime, run(config, ready, shutdown))
@@ -499,7 +519,8 @@ async fn run(
             return Err("missing Connect URL or token".into());
         }
         None => ConnectClient::new(&config.connect_url, &config.connect_token),
-    };
+    }
+    .with_schema_cache_ttl(config.services.connect_schema_cache_ttl.unwrap_or_default());
     let address = if config.temporal_address.contains("://") {
         config.temporal_address
     } else {
@@ -533,11 +554,13 @@ async fn run(
     let listener = TcpListener::bind(config.bind).await?;
     let addr = listener.local_addr()?;
     let (close, closed) = oneshot::channel();
-    let server = axum::serve(listener, router(bridge))
-        .with_graceful_shutdown(async {
-            let _ = closed.await;
-        })
-        .into_future();
+    let server = tokio::spawn(
+        axum::serve(listener, router(bridge))
+            .with_graceful_shutdown(async {
+                let _ = closed.await;
+            })
+            .into_future(),
+    );
     let drain = worker.shutdown_handle();
     let work = worker.run();
     tokio::pin!(server, work);
@@ -547,19 +570,19 @@ async fn run(
             let _ = close.send(());
             drain();
             let (http,worker) = tokio::join!(server, work);
-            http?;
+            http??;
             worker?;
         }
         exit = &mut work => {
             let _ = close.send(());
-            server.await?;
+            server.await??;
             exit?;
             return Err("worker exited unexpectedly".into());
         }
         exit = &mut server => {
             drain();
             work.await?;
-            exit?;
+            exit??;
             return Err("bridge exited unexpectedly".into());
         }
     }
@@ -576,11 +599,11 @@ mod tests {
     use tower::ServiceExt;
 
     #[test]
-    fn webhook_polling_backs_off_and_caps_at_half_a_second() {
-        for (attempt, millis) in [25, 50, 100, 250, 500, 500, 500].into_iter().enumerate() {
+    fn webhook_polling_backs_off_and_caps_at_250_ms() {
+        for (attempt, millis) in [2, 5, 10, 25, 50, 100, 250, 250].into_iter().enumerate() {
             assert_eq!(webhook_poll_delay(attempt), Duration::from_millis(millis));
         }
-        assert_eq!(webhook_poll_delay(usize::MAX), Duration::from_millis(500));
+        assert_eq!(webhook_poll_delay(usize::MAX), Duration::from_millis(250));
     }
 
     #[test]

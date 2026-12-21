@@ -20,6 +20,7 @@ use flows_worker::{
 };
 use serde_json::{Value, json};
 use temporalio_client::{Client, Connection, ConnectionOptions, Url, WorkflowHandle};
+use temporalio_common::protos::temporal::api::history::v1::history_event::Attributes;
 use temporalio_sdk::workflow_replayer::{ReplayHistory, WorkflowReplayer, WorkflowReplayerOptions};
 use tokio::{
     net::TcpListener,
@@ -109,6 +110,7 @@ async fn record_step(
                 Some(
                     "pending"
                         | "running"
+                        | "waiting"
                         | "waiting_approval"
                         | "succeeded"
                         | "failed"
@@ -118,7 +120,14 @@ async fn record_step(
             "{record}"
         );
     }
-    records.lock().unwrap().push(record);
+    // Match fl_run_steps: a completed wait replaces its pending projection.
+    let mut rows = records.lock().unwrap();
+    rows.retain(|r| {
+        !(r["run_id"] == record["run_id"]
+            && r["node_id"] == record["node_id"]
+            && r["status"] == "waiting")
+    });
+    rows.push(record);
     StatusCode::OK
 }
 
@@ -129,6 +138,26 @@ pub struct Run {
 }
 
 impl Run {
+    pub fn local_activities(&self) -> Result<Vec<Value>> {
+        let mut local = Vec::new();
+        for event in self.history.events() {
+            match &event.attributes {
+                Some(Attributes::ActivityTaskScheduledEventAttributes(_)) => {
+                    panic!("unexpected remote activity")
+                }
+                Some(Attributes::MarkerRecordedEventAttributes(marker))
+                    if marker.marker_name == "core_local_activity" =>
+                {
+                    assert!(!marker.details.contains_key("input"));
+                    let data = &marker.details["data"].payloads[0].data;
+                    local.push(serde_json::from_slice::<Value>(data)?["activity_type"].clone());
+                }
+                _ => (),
+            }
+        }
+        Ok(local)
+    }
+
     pub fn step(&self, id: &str) -> &Value {
         self.records
             .iter()

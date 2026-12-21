@@ -13,6 +13,44 @@ fn prepare(spec: &Value, data: &Value) -> StepResult<ToolCall> {
 }
 
 #[test]
+fn schema_cache_requires_an_explicit_unkeyed_read() {
+    for kind in ["connect_tool", "query", "refresh_entity"] {
+        let mut spec = tool(kind);
+        assert!(!prepare(&spec, &Value::Null).unwrap().read_only);
+        spec["sideEffects"] = json!("none");
+        assert!(prepare(&spec, &Value::Null).unwrap().read_only);
+        spec["idempotencyKey"] = json!("key");
+        assert!(!prepare(&spec, &Value::Null).unwrap().read_only);
+    }
+    let mut spec = tool("connect_tool");
+    spec["sideEffects"] = json!("idempotent");
+    assert!(!prepare(&spec, &Value::Null).unwrap().read_only);
+    let mut legacy = json!(prepare(&spec, &Value::Null).unwrap());
+    legacy.as_object_mut().unwrap().remove("read_only");
+    assert!(
+        !serde_json::from_value::<ToolCall>(legacy)
+            .unwrap()
+            .read_only
+    );
+}
+
+#[test]
+fn local_read_limits_exclude_long_timeouts_and_unbounded_or_excessive_retries() {
+    for (seconds, attempts, local) in [
+        (30, 3, true),
+        (31, 3, false),
+        (30, 4, false),
+        (30, 0, false),
+    ] {
+        let timeout = Duration::from_secs(seconds);
+        let options = ActivityOptions::with_start_to_close_timeout(timeout)
+            .retry_policy(RetryPolicy::builder().maximum_attempts(attempts).build())
+            .build();
+        assert_eq!(within_local_read_limits(timeout, &options), local);
+    }
+}
+
+#[test]
 fn reads_reject_writes_before_preparing_an_activity() {
     for kind in ["query", "refresh_entity"] {
         let mut spec = tool(kind);
@@ -93,6 +131,7 @@ fn ungoverned_writes_keep_their_key_and_never_retry() {
     let mut spec = write();
     spec["retry"] = json!({"maxAttempts":10});
     let call = prepare(&spec, &json!({"trigger":{"id":"action"}})).unwrap();
+    assert!(!call.read_only);
     assert_eq!(call.idempotency_key.as_deref(), Some("action"));
     let run: FlowRunInput = serde_json::from_value(json!({
         "org_id":"org", "flow_slug":"example", "flow_version_id":"one",

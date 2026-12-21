@@ -181,13 +181,7 @@ impl ControlPlaneClient {
         run_id: &str,
         mut body: Value,
     ) -> Result<(), ControlPlaneError> {
-        if self.secret.is_empty()
-            || !body.is_object()
-            || run_id.is_empty()
-            || !run_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        {
+        if !body.is_object() {
             return Err(ControlPlaneError::InvalidRequest);
         }
         body["org_id"] = org_id.into();
@@ -195,19 +189,7 @@ impl ControlPlaneClient {
         if let Some(output) = body.get_mut("output_json") {
             sanitize_output(output);
         }
-        let path = format!("/internal/runs/{run_id}/steps");
-        let bytes = serde_json::to_vec(&body).map_err(|_| ControlPlaneError::InvalidRequest)?;
-        let signature = sign_internal_request(&self.secret, "POST", &path, &bytes, unix_secs_now());
-        let response = self
-            .http
-            .post(format!("{}{path}", self.url))
-            .header("x-archway-internal-signature", signature)
-            .header("x-archway-org-id", org_id)
-            .header("content-type", "application/json")
-            .body(bytes)
-            .send()
-            .await
-            .map_err(|_| ControlPlaneError::Transport)?;
+        let response = self.post_steps(org_id, run_id, "", &body).await?;
         let status = response.status();
         if status == StatusCode::OK
             || (status == StatusCode::CONFLICT
@@ -221,12 +203,148 @@ impl ControlPlaneClient {
             Err(ControlPlaneError::Rejected(status))
         }
     }
+
+    pub async fn record_steps_batch(
+        &self,
+        org_id: &str,
+        run_id: &str,
+        mut steps: Vec<Value>,
+    ) -> Result<(), ControlPlaneError> {
+        if !(1..=64).contains(&steps.len()) {
+            return Err(ControlPlaneError::InvalidRequest);
+        }
+        for step in &mut steps {
+            if !step.is_object()
+                || step.get("org_id").is_some_and(|v| v != org_id)
+                || step.get("run_id").is_some_and(|v| v != run_id)
+            {
+                return Err(ControlPlaneError::InvalidRequest);
+            }
+            if let Some(output) = step.get_mut("output_json") {
+                sanitize_output(output);
+            }
+        }
+        #[derive(serde::Serialize)]
+        struct Batch<'a> {
+            org_id: &'a str,
+            run_id: &'a str,
+            steps: &'a [Value],
+        }
+        let body = Batch {
+            org_id,
+            run_id,
+            steps: &steps,
+        };
+        let response = self.post_steps(org_id, run_id, "/batch", &body).await?;
+        match response.status() {
+            StatusCode::OK => Ok(()),
+            StatusCode::NOT_FOUND => {
+                if response
+                    .json::<Value>()
+                    .await
+                    .is_ok_and(|v| v["error"] == "not_found")
+                {
+                    return Err(ControlPlaneError::Rejected(StatusCode::NOT_FOUND));
+                }
+                for step in steps {
+                    self.record_step(org_id, run_id, step).await?;
+                }
+                Ok(())
+            }
+            status => Err(ControlPlaneError::Rejected(status)),
+        }
+    }
+
+    async fn post_steps(
+        &self,
+        org_id: &str,
+        run_id: &str,
+        suffix: &str,
+        body: &impl serde::Serialize,
+    ) -> Result<reqwest::Response, ControlPlaneError> {
+        if self.secret.is_empty()
+            || run_id.is_empty()
+            || !run_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(ControlPlaneError::InvalidRequest);
+        }
+        let path = format!("/internal/runs/{run_id}/steps{suffix}");
+        let bytes = serde_json::to_vec(body).map_err(|_| ControlPlaneError::InvalidRequest)?;
+        let signature = sign_internal_request(&self.secret, "POST", &path, &bytes, unix_secs_now());
+        let mut response = self
+            .http
+            .post(format!("{}{path}", self.url))
+            .header("x-archway-internal-signature", signature)
+            .header("x-archway-org-id", org_id)
+            .header("content-type", "application/json")
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|_| ControlPlaneError::Transport)?;
+        if response.status() == StatusCode::OK {
+            // Drain the small acknowledgement so reqwest can reuse this connection.
+            while response
+                .chunk()
+                .await
+                .map_err(|_| ControlPlaneError::Transport)?
+                .is_some()
+            {}
+        }
+        Ok(response)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{Router, routing::post};
     use serde_json::json;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[tokio::test]
+    async fn batch_falls_back_only_when_the_route_is_missing() {
+        for (body, expected_singles) in [
+            (r#"{"ok":false,"error":"not_found"}"#, 0),
+            (r#"{"error":"not_found"}"#, 0),
+            ("404 Not Found", 2),
+        ] {
+            let singles = Arc::new(AtomicUsize::new(0));
+            let count = singles.clone();
+            let router = Router::new()
+                .route(
+                    "/internal/runs/run/steps/batch",
+                    post(async move || (StatusCode::NOT_FOUND, body)),
+                )
+                .route(
+                    "/internal/runs/run/steps",
+                    post(async move || {
+                        count.fetch_add(1, Ordering::Relaxed);
+                        StatusCode::OK
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let client = ControlPlaneClient::new(&url, "test").unwrap();
+            let steps = vec![json!({"node_id": "a"}), json!({"node_id": "b"})];
+            let result = client.record_steps_batch("org", "run", steps).await;
+            server.abort();
+            assert_eq!(singles.load(Ordering::Relaxed), expected_singles, "{body}");
+            if expected_singles == 0 {
+                assert!(matches!(
+                    result,
+                    Err(ControlPlaneError::Rejected(StatusCode::NOT_FOUND))
+                ));
+            } else {
+                result.unwrap();
+            }
+        }
+    }
 
     #[test]
     fn node_signature_covers_exact_wire_bytes_and_timestamp() {

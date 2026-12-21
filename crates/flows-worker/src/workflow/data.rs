@@ -6,12 +6,52 @@ use flows_kernel::{
     ir::{Config, NodeKind, NodeSpec},
     validate::dedupe_field_expr,
 };
-use serde::de::DeserializeOwned;
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use temporalio_sdk::LocalActivityOptions;
 
 const INVALID: &str = "DATA_ERROR";
 const TRANSFORM_FIELDS: &[&str] = &["fields", "pick", "omit", "merge", "rename"];
+
+pub(super) fn json_size(value: &impl Serialize, limit: usize) -> StepResult<Option<usize>> {
+    flows_data::bounded_json_size(value, limit).map_err(|_| INVALID)
+}
+
+fn inline(operation: &ShapeOperation) -> StepResult<bool> {
+    let (first, second) = match operation {
+        ShapeOperation::Transform { input, ctx, spec } => {
+            if spec.fields.contains_key("$blobRef")
+                || spec.fields.values().chain(&spec.merge).any(contains_blob)
+            {
+                return Ok(false);
+            }
+            (input, Some(ctx))
+        }
+        ShapeOperation::SplitOut { input, .. }
+        | ShapeOperation::Aggregate { input, .. }
+        | ShapeOperation::Sort { input, .. }
+        | ShapeOperation::Limit { input, .. } => (input, None),
+        ShapeOperation::CompareDatasets { a, b, .. } => (a, Some(b)),
+        ShapeOperation::Dedupe {
+            scope_key: Some(_), ..
+        } => return Ok(false),
+        ShapeOperation::Dedupe {
+            input, base_ctx, ..
+        } => (input, base_ctx.as_ref()),
+    };
+    let mut remaining = DEFAULT_EXTERNALIZE_THRESHOLD_BYTES;
+    for value in [Some(first), second].into_iter().flatten() {
+        let Some(bytes) = json_size(value, remaining)? else {
+            return Ok(false);
+        };
+        if contains_blob(value) {
+            return Ok(false);
+        }
+        remaining -= bytes;
+    }
+    Ok(true)
+}
 
 fn field<'a>(config: &'a Config, names: &[&str]) -> Option<&'a Value> {
     names.iter().find_map(|name| config.get(*name))
@@ -158,9 +198,11 @@ impl<W: State> Execution<'_, W> {
         value: Value,
         step: &mut Step<'_>,
     ) -> StepResult<Value> {
-        if serde_json::to_vec(&value).map_err(|_| INVALID)?.len()
-            <= DEFAULT_EXTERNALIZE_THRESHOLD_BYTES
-        {
+        if self.ctx.patched(super::step::RUNTIME_PATCH) {
+            flows_kernel::validate::secrets::inspect(&value)
+                .map_err(|_| "RAW_SECRET_IN_RESPONSE")?;
+        }
+        if json_size(&value, DEFAULT_EXTERNALIZE_THRESHOLD_BYTES)?.is_some() {
             return Ok(value);
         }
         let request = ExternalizeInput {
@@ -168,6 +210,18 @@ impl<W: State> Execution<'_, W> {
             value,
             threshold_bytes: Some(DEFAULT_EXTERNALIZE_THRESHOLD_BYTES),
         };
+        if self.ctx.patched(super::step::RUNTIME_PATCH) {
+            let options = LocalActivityOptions::builder()
+                .schedule_to_close_timeout(self.run.timeout())
+                .include_arguments_in_marker(false)
+                .cancellation_token(step.cancel.clone())
+                .build();
+            return self
+                .ctx
+                .execute_local_activity(FlowActivities::externalize_blob, request, options)
+                .await
+                .map_err(|e| step.activity_error(e));
+        }
         let mut options = self.run.options(None);
         options.cancellation_token = Some(step.cancel.clone());
         self.ctx
@@ -182,8 +236,6 @@ impl<W: State> Execution<'_, W> {
         data: &Value,
         step: &mut Step<'_>,
     ) -> StepResult<Output> {
-        let mut options = self.run.options(Some(node));
-        options.cancellation_token = Some(step.cancel.clone());
         let org_id = self.run.org_id.clone();
         let operation = if let NodeKind::Transform { output, extra } = &node.kind {
             let input = output
@@ -194,22 +246,7 @@ impl<W: State> Execution<'_, W> {
                 .unwrap_or_else(|| json!({}));
             let spec = select(extra, TRANSFORM_FIELDS);
             if spec == json!({}) && !contains_blob(&input) {
-                if serde_json::to_vec(&input).map_err(|_| INVALID)?.len()
-                    <= DEFAULT_EXTERNALIZE_THRESHOLD_BYTES
-                {
-                    return Ok(Output::out(input));
-                }
-                let request = ExternalizeInput {
-                    org_id,
-                    value: input,
-                    threshold_bytes: Some(DEFAULT_EXTERNALIZE_THRESHOLD_BYTES),
-                };
-                return self
-                    .ctx
-                    .execute_activity(FlowActivities::externalize_blob, request, options)
-                    .await
-                    .map(Output::out)
-                    .map_err(|e| step.activity_error(e));
+                return self.externalize_output(input, step).await.map(Output::out);
             }
             let mut ctx = context(&spec, data)?;
             if let Some(binding) = data.get("loop") {
@@ -225,6 +262,19 @@ impl<W: State> Execution<'_, W> {
         };
         let request = ShapeInput { org_id, operation };
         step.input = shape_input_summary(&request)?;
+        // Replay recomputes inline results and the decision to externalize them.
+        // Any behavior change to inline flows_data operations or
+        // DEFAULT_EXTERNALIZE_THRESHOLD_BYTES MUST use a new Temporal patch ID.
+        if self.ctx.patched(super::step::RUNTIME_PATCH) && inline(&request.operation)? {
+            flows_data::validate_org_id(&request.org_id).map_err(|_| INVALID)?;
+            let output = request
+                .operation
+                .compute()
+                .map_err(|e| crate::activities::data_code(&e))?;
+            return self.externalize_output(output, step).await.map(Output::out);
+        }
+        let mut options = self.run.options(Some(node));
+        options.cancellation_token = Some(step.cancel.clone());
         self.ctx
             .execute_activity(FlowActivities::shape_data, request, options)
             .await
@@ -236,6 +286,38 @@ impl<W: State> Execution<'_, W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_requires_bounded_unscoped_inputs_without_nested_references() {
+        let n = DEFAULT_EXTERNALIZE_THRESHOLD_BYTES;
+        let value = json!("é".repeat(n / 2 - 1));
+        assert_eq!(json_size(&value, n).unwrap(), Some(n));
+        assert_eq!(json_size(&value, n - 1).unwrap(), None);
+        let compare = |a, b| {
+            inline(&ShapeOperation::CompareDatasets {
+                a,
+                b,
+                key_field: "id".into(),
+            })
+            .unwrap()
+        };
+        assert!(compare(json!([]), json!([])));
+        assert!(!compare(value, json!([])));
+        assert!(!compare(json!([]), json!([{"child":{"$blobRef":{}}}])));
+        let dedupe = |scope_key, base_ctx| {
+            inline(&ShapeOperation::Dedupe {
+                input: json!([]),
+                key_expr: "loop.item.id".into(),
+                base_ctx,
+                scope_key,
+                ttl_sec: 60,
+            })
+            .unwrap()
+        };
+        assert!(dedupe(None, None));
+        assert!(!dedupe(Some("shared".into()), None));
+        assert!(!dedupe(None, Some(json!({"vars":{"$blobRef":{}}}))));
+    }
 
     #[test]
     fn dedupe_field_rejects_expressions_before_parsing_the_key() {

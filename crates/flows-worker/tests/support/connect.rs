@@ -35,6 +35,7 @@ struct Call {
 #[derive(Default)]
 struct Tool {
     drift: bool,
+    next_output: Option<Value>,
     fail_after_send: bool,
     pause: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     delay: Duration,
@@ -128,6 +129,15 @@ impl Connect {
 
     pub fn drift(&self, tool: &str, enabled: bool) {
         self.catalog.lock().unwrap().get_mut(tool).unwrap().drift = enabled;
+    }
+
+    pub fn reply_once(&self, tool: &str, output: Value) {
+        self.catalog
+            .lock()
+            .unwrap()
+            .get_mut(tool)
+            .unwrap()
+            .next_output = Some(output);
     }
 
     pub fn fail_after_send(&self, tool: &str, enabled: bool) {
@@ -249,15 +259,19 @@ async fn rpc(
             }
             pause = tool.pause.take();
             delay = tool.delay;
-            match name {
-                "shopify_getOrder" => json!({
-                    "structuredContent": {"orderId":params["arguments"]["orderId"], "found":true},
-                    "content":[{"type":"text","text":"Fallback"}]
-                }),
-                "gorgias_addInternalNote" => {
-                    json!({"content":[{"type":"text","text":r#"{"added":true}"#}]})
+            if let Some(output) = tool.next_output.take() {
+                json!({"content":[], "structuredContent":output})
+            } else {
+                match name {
+                    "shopify_getOrder" => json!({
+                        "structuredContent": {"orderId":params["arguments"]["orderId"], "found":true},
+                        "content":[{"type":"text","text":"Fallback"}]
+                    }),
+                    "gorgias_addInternalNote" => {
+                        json!({"content":[{"type":"text","text":r#"{"added":true}"#}]})
+                    }
+                    _ => json!({"content":[{"type":"text","text":"Sent"}]}),
                 }
-                _ => json!({"content":[{"type":"text","text":"Sent"}]}),
             }
         }
         _ => {

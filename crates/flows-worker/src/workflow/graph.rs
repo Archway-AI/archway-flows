@@ -160,6 +160,7 @@ impl<'a, W: State> Execution<'a, W> {
         mut active: BTreeSet<&'a str>,
         data: &mut Value,
     ) -> StepResult<Option<Value>> {
+        let mut buffer = super::step::StepBuffer::default();
         let mut last = Value::Null;
         let mut merge_input = Value::Null;
         for &node in &self.graph.ordered {
@@ -167,8 +168,10 @@ impl<'a, W: State> Execution<'a, W> {
                 continue;
             }
             let mut step = Step::new(self.run, &node.id, self.cancel.clone());
-            self.check_cancelled(&step).await?;
+            step.buffer = buffer;
+            self.check_cancelled(&mut step).await?;
             if self.stop == Some(&node.id) {
+                step.buffer.flush(self.ctx, self.run).await?;
                 return Ok(Some(merge_input));
             }
             let (node, result) = if self.run.refuses(node) {
@@ -180,6 +183,7 @@ impl<'a, W: State> Execution<'a, W> {
                         let fork = json!({});
                         step.record(self.ctx, "succeeded", "running", &fork, None)
                             .await?;
+                        step.buffer.flush(self.ctx, self.run).await?;
                         data["steps"][&node.id] = json!({"output":fork});
                         step = Step::new(self.run, &merge.id, self.cancel.clone());
                         let result = parallel::run(self, node, merge, data)
@@ -189,10 +193,14 @@ impl<'a, W: State> Execution<'a, W> {
                     }
                 }
             } else {
+                if matches!(node.kind, NodeKind::ForEach { .. } | NodeKind::Subflow(_)) {
+                    step.buffer.flush(self.ctx, self.run).await?;
+                    self.check_cancelled(&mut step).await?;
+                }
                 (node, self.execute(node, data, &mut step).await)
             };
 
-            let (output, error) = self.resolve_result(node, &step, result).await?;
+            let (output, error) = self.resolve_result(node, &mut step, result).await?;
             let Output { port, value } = output;
             let mut activate = |port: &str| {
                 for target in self.graph.targets(&node.id, port) {
@@ -219,11 +227,14 @@ impl<'a, W: State> Execution<'a, W> {
             };
             step.record(self.ctx, status, run_status, &value, error)
                 .await?;
+            buffer = step.buffer;
             if self.cancel.is_cancelled() {
                 // The control plane rejects updates to a terminal step. A withdrawal
                 // during record_step needs its own record, including after the last node.
-                let cancellation = Step::new(self.run, "_consent", self.cancel.clone());
-                self.check_cancelled(&cancellation).await?;
+                let mut cancellation = Step::new(self.run, "_consent", self.cancel.clone());
+                cancellation.buffer = buffer;
+                self.check_cancelled(&mut cancellation).await?;
+                buffer = cancellation.buffer;
             }
             data["steps"][&node.id] = match error {
                 Some(code) => {
@@ -233,10 +244,11 @@ impl<'a, W: State> Execution<'a, W> {
             };
             last = value;
         }
+        buffer.flush(self.ctx, self.run).await?;
         Ok(self.stop.is_none().then_some(last))
     }
 
-    async fn check_cancelled(&self, step: &Step<'_>) -> StepResult<()> {
+    async fn check_cancelled(&self, step: &mut Step<'_>) -> StepResult<()> {
         if self.ctx.state(|s| s.flow().consent_withdrawn) {
             step.record(
                 self.ctx,
@@ -249,6 +261,17 @@ impl<'a, W: State> Execution<'a, W> {
             return Err("CONSENT_WITHDRAWN");
         }
         if self.cancel.is_cancelled() {
+            if self.ctx.patched(super::step::RUNTIME_PATCH) {
+                let _ = step
+                    .record(
+                        self.ctx,
+                        "cancelled",
+                        self.status("cancelled"),
+                        &Value::Null,
+                        None,
+                    )
+                    .await;
+            }
             return Err("CANCELLED");
         }
         Ok(())
@@ -257,7 +280,7 @@ impl<'a, W: State> Execution<'a, W> {
     async fn resolve_result(
         &self,
         node: &NodeSpec,
-        step: &Step<'_>,
+        step: &mut Step<'_>,
         result: StepResult<Output>,
     ) -> StepResult<(Output, Option<&'static str>)> {
         let code = match result {

@@ -22,6 +22,7 @@ fn governed() -> GovernedCall {
             schema_hash: MockConnect::pin(),
             args: json!({"order":42}),
             idempotency_key: None,
+            read_only: false,
         },
     }
 }
@@ -75,6 +76,10 @@ impl MockLedger {
                 }),
             )
             .route("/v1/actions/{id}", get(async move || Json(detail)));
+        Self::serve(router, completions).await
+    }
+
+    async fn serve(router: Router, completions: Arc<Mutex<Vec<Value>>>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let client = ActionLedgerClient::new(&url, "test").unwrap();
@@ -84,6 +89,93 @@ impl MockLedger {
             client,
             completions,
             server,
+        }
+    }
+}
+
+#[test]
+fn approval_link_is_preserved_while_the_warrant_is_replaced_by_a_digest() {
+    let warrant = governed().warrant;
+    let url = "https://review.example/actions/sk_test_1234567890123456";
+    let action = ActionSnapshot {
+        id: warrant.action_id,
+        org_id: warrant.org_id,
+        action: "gorgias.note.add".into(),
+        status: "approved".into(),
+        payload_sha256: warrant.payload_sha256,
+        approval_url: url.into(),
+    };
+    let state = ActionState::from_snapshot(action, Some(warrant.token.clone()), None).unwrap();
+    assert_eq!(state.approval_url, url);
+    assert!(
+        !serde_json::to_string(&state)
+            .unwrap()
+            .contains(&warrant.token)
+    );
+    assert!(
+        state.warrant.unwrap()["sha256"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256:")
+    );
+}
+
+#[tokio::test]
+async fn seal_recovers_a_lost_reply_only_for_the_expected_terminal_outcome() {
+    for status in ["succeeded", "failed"] {
+        let mut action = CompleteAction::new(governed().warrant, "succeeded", None);
+        let token = std::mem::take(&mut action.warrant_token);
+        action.warrant_token = crate::ledger::warrant_reference(json!(token))["sha256"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut receipt = conformance_vectors()["receiptChains"]["valid"]["receipts"][2].clone();
+        receipt["verb"] = json!(format!("action.{status}"));
+        let snapshot = json!({
+            "id": action.action_id, "orgId": action.org_id, "action": "gorgias.note.add",
+            "payloadSha256": action.payload_sha256, "approvalUrl": "", "status": status
+        });
+        let mut approved = json!({"action":snapshot, "warrant":token, "receipts":[]});
+        approved["action"]["status"] = json!("approved");
+        let sealed = json!({"action":snapshot, "receipts":[receipt]});
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let writes = log.clone();
+        let reads = log.clone();
+        let router = Router::new()
+            .route(
+                "/v1/actions/{id}",
+                get(async move || {
+                    Json(if reads.lock().unwrap().is_empty() {
+                        approved
+                    } else {
+                        sealed
+                    })
+                }),
+            )
+            .route(
+                "/v1/actions/{id}/complete",
+                post(async move |Json(body): Json<Value>| {
+                    writes.lock().unwrap().push(body);
+                    // The action is durable before the HTTP response stream breaks.
+                    axum::body::Body::from_stream(futures::stream::once(async {
+                        Err::<bytes::Bytes, _>(std::io::Error::from(
+                            std::io::ErrorKind::ConnectionReset,
+                        ))
+                    }))
+                }),
+            );
+        let ledger = MockLedger::serve(router, log).await;
+        let result = action.seal(&ledger.client, &[0]).await;
+        assert_eq!(
+            *ledger.completions.lock().unwrap(),
+            [json!({"warrant":token,"outcome":"succeeded"})]
+        );
+        if status == "succeeded" {
+            let result = result.unwrap();
+            assert_eq!(result.status, status);
+            assert_eq!(result.receipt_id, receipt["id"]);
+        } else {
+            assert!(matches!(result, Err(LedgerError::Response)));
         }
     }
 }

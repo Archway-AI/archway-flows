@@ -1,6 +1,8 @@
 use crate::{
     ABI_ALLOC_EXPORT, ABI_MEMORY_EXPORT, ABI_RUN_EXPORT, CacheStats, CompiledModuleCache,
-    DEFAULT_CACHE_CAPACITY, SandboxError, SandboxLimits, limiter::Limiter,
+    DEFAULT_CACHE_CAPACITY, SandboxError, SandboxLimits, TransformSpec,
+    cache::{PreparedModule, Source},
+    limiter::Limiter,
     validation::parse_output,
 };
 use serde::{Deserialize, Serialize};
@@ -14,7 +16,11 @@ use tokio::{sync::Semaphore, time::timeout_at};
 use wasmi::{Linker, Module, Store, TypedFunc, TypedResumableCall, WasmParams, WasmResults};
 
 pub const DEFAULT_MAX_CONCURRENCY: usize = 16;
-const FUEL_QUANTUM: u64 = 4_096;
+// Wasmi 2.0.6 has no engine epoch interrupts. Keep the interpreter
+// interruptible on long runs, with finer checks near the deadline.
+const MAX_FUEL_PER_CHECK: u64 = 256 * 1024;
+const INLINE_TRANSFORM_BYTES: usize = 1024;
+const INLINE_TRANSFORM_FUEL: u64 = 64_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SandboxExecutionResult {
@@ -75,13 +81,38 @@ impl WasmSandbox {
         input: Value,
         limits: SandboxLimits,
     ) -> Result<SandboxExecutionResult, SandboxError> {
+        self.execute_source(Source::Wasm(wasm_bytes), input, limits)
+            .await
+    }
+
+    pub async fn execute_transform(
+        &self,
+        spec: &TransformSpec,
+        input: Value,
+        limits: SandboxLimits,
+    ) -> Result<SandboxExecutionResult, SandboxError> {
+        self.execute_source(Source::Transform(spec), input, limits)
+            .await
+    }
+
+    pub async fn execute_base64(
+        &self,
+        wasm_base64: &str,
+        input: Value,
+        limits: SandboxLimits,
+    ) -> Result<SandboxExecutionResult, SandboxError> {
+        self.execute_source(Source::Base64(wasm_base64), input, limits)
+            .await
+    }
+
+    async fn execute_source(
+        &self,
+        source: Source<'_>,
+        input: Value,
+        limits: SandboxLimits,
+    ) -> Result<SandboxExecutionResult, SandboxError> {
         limits.validate()?;
-        if wasm_bytes.len() > limits.max_module_bytes {
-            return Err(SandboxError::ModuleTooLarge);
-        }
-        if wasm_bytes.len() < 8 || !wasm_bytes.starts_with(b"\0asm") {
-            return Err(SandboxError::CompilationFailed);
-        }
+        source.validate(limits.max_module_bytes)?;
         let input_bytes = serde_json::to_vec(&input).map_err(|_| SandboxError::InputTooLarge)?;
         if input_bytes.len() > limits.max_input_bytes {
             return Err(SandboxError::InputTooLarge);
@@ -92,29 +123,37 @@ impl WasmSandbox {
             .await
             .map_err(|_| SandboxError::TimedOut)?
             .map_err(|_| SandboxError::Trap)?;
-        let bytes = wasm_bytes.to_vec();
+        let prepared = self.cache.prepare(source, limits.max_module_bytes)?;
+        // Only our emitter produces these bounded transforms. Keep all
+        // user-supplied bytecode and compilation on the blocking pool.
+        let inline = matches!(source, Source::Transform(_))
+            && limits.max_fuel <= INLINE_TRANSFORM_FUEL
+            && input_bytes.len() <= INLINE_TRANSFORM_BYTES
+            && matches!(prepared, PreparedModule::Cached {module_bytes, ..} if module_bytes <= INLINE_TRANSFORM_BYTES);
         let cache = self.cache.clone();
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
         let mut budget = Budget {
             deadline,
-            cancelled: cancelled.clone(),
-            max_fuel: limits.max_fuel,
-            consumed: 0,
+            cancelled: cancel.0.clone(),
+            reserve: if inline { 0 } else { limits.max_fuel },
         };
-        let mut job = tokio::task::spawn_blocking(move || {
+        let execute = move || {
             // A running blocking task can outlive the caller's timeout or cancellation.
             let _permit = permit;
             budget.check_time()?;
-            let compiled = cache.module(&bytes);
+            let compiled = cache.module(prepared);
             budget.check_time()?;
             let result = execute_module(&compiled?, &input_bytes, &limits, &mut budget);
             budget.check_time()?;
             result
-        });
+        };
+        if inline {
+            return execute();
+        }
+        let mut job = tokio::task::spawn_blocking(execute);
         match timeout_at(deadline.into(), &mut job).await {
             Ok(result) => result.map_err(|_| SandboxError::Trap)?,
             Err(_) => {
-                cancelled.store(true, Ordering::Release);
                 job.abort(); // Prevent a queued job from starting.
                 Err(SandboxError::TimedOut)
             }
@@ -122,11 +161,20 @@ impl WasmSandbox {
     }
 }
 
+// A caller can drop its future without waiting for Tokio's timeout.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 struct Budget {
     deadline: Instant,
     cancelled: Arc<AtomicBool>,
-    max_fuel: u64,
-    consumed: u64,
+    // Fuel not yet granted to the store. Alloc and run share both balances.
+    reserve: u64,
 }
 
 impl Budget {
@@ -137,14 +185,23 @@ impl Budget {
         Ok(())
     }
 
-    fn grant(&self, store: &mut Store<Limiter>, required: u64) -> Result<u64, SandboxError> {
-        let remaining = self.max_fuel.saturating_sub(self.consumed);
-        if required > remaining {
+    fn refill(&mut self, store: &mut Store<Limiter>, required: u64) -> Result<(), SandboxError> {
+        self.check_time()?;
+        let unused = store.get_fuel().map_err(|_| SandboxError::Trap)?;
+        let remaining = self.reserve + unused;
+        if required > remaining || self.reserve == 0 {
             return Err(SandboxError::OutOfFuel);
         }
-        let granted = remaining.min(FUEL_QUANTUM.max(required));
-        store.set_fuel(granted).map_err(|_| SandboxError::Trap)?;
-        Ok(granted)
+        // Shrink the slice for sub-64 ms deadlines. A single bulk memory
+        // operation can need more fuel and must fit in one grant.
+        let millis = self
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u64;
+        let slice = (millis.max(1) * 4096).min(MAX_FUEL_PER_CHECK);
+        let granted = remaining.min(slice.max(required));
+        self.reserve = remaining - granted;
+        store.set_fuel(granted).map_err(|_| SandboxError::Trap)
     }
 
     fn call<P: WasmParams, R: WasmResults>(
@@ -154,17 +211,18 @@ impl Budget {
         params: P,
     ) -> Result<R, SandboxError> {
         self.check_time()?;
-        let mut granted = self.grant(store, 1)?;
+        if self.reserve == 0 {
+            return func
+                .call(&mut *store, params)
+                .map_err(|error| store.data().error(error));
+        }
         let mut call = func.call_resumable(&mut *store, params);
         loop {
-            self.check_time()?;
-            let unused = store.get_fuel().map_err(|_| SandboxError::Trap)?;
-            self.consumed += granted.saturating_sub(unused);
             match call.map_err(|error| store.data().error(error))? {
                 TypedResumableCall::Finished(result) => return Ok(result),
                 TypedResumableCall::HostTrap(_) => return Err(SandboxError::Trap),
                 TypedResumableCall::OutOfFuel(handle) => {
-                    granted = self.grant(store, handle.required_fuel().max(1))?;
+                    self.refill(store, handle.required_fuel())?;
                     call = handle.resume(&mut *store);
                 }
             }
@@ -195,6 +253,13 @@ fn execute_module(
         .map_err(|_| SandboxError::MissingExport)?;
 
     let len = input.len() as i32; // bounded by HARD_MAX_INPUT_BYTES
+    if budget.reserve == 0 {
+        store
+            .set_fuel(limits.max_fuel)
+            .map_err(|_| SandboxError::Trap)?;
+    } else {
+        budget.refill(&mut store, 1)?;
+    }
     let ptr = budget.call(&mut store, alloc, len)?;
     let offset = usize::try_from(ptr).map_err(|_| store.data().trap())?;
     // Memory::write checks the entire range before copying any bytes.
@@ -215,7 +280,9 @@ fn execute_module(
         .ok_or(SandboxError::Trap)?;
     Ok(SandboxExecutionResult {
         output: parse_output(bytes)?,
-        fuel_consumed: budget.consumed,
+        fuel_consumed: limits.max_fuel
+            - budget.reserve
+            - store.get_fuel().map_err(|_| SandboxError::Trap)?,
         output_bytes,
     })
 }

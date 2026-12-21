@@ -18,7 +18,7 @@ use temporalio_sdk::{
 
 use super::{
     ConnectionsEventSignal, Execution, FlowRun, FlowRunInput, Graph, LedgerDecisionSignal, Output,
-    State, Step, StepResult, template, termination,
+    State, Step, StepResult, data::json_size, template, termination,
 };
 
 const INVALID: &str = "INVALID_FOREACH";
@@ -196,8 +196,10 @@ impl BatchInput {
             start_index,
             items: items.to_vec(),
         };
-        let bytes = serde_json::to_vec(&batch).map_err(|_| INVALID)?;
-        if bytes.len() > MAX_BATCH_BYTES {
+        if json_size(&batch, MAX_BATCH_BYTES)
+            .map_err(|_| INVALID)?
+            .is_none()
+        {
             return Err("PAYLOAD_TOO_LARGE");
         }
         Ok(batch)
@@ -310,9 +312,7 @@ enum ChildOutput {
 
 impl ChildOutput {
     fn new(org: &str, value: Value) -> StepResult<Self> {
-        if serde_json::to_vec(&value).map_err(|_| "DATA_ERROR")?.len()
-            <= DEFAULT_EXTERNALIZE_THRESHOLD_BYTES
-        {
+        if json_size(&value, DEFAULT_EXTERNALIZE_THRESHOLD_BYTES)?.is_some() {
             return Ok(Self::Inline(value));
         }
         Ok(Self::Store(
@@ -393,10 +393,9 @@ impl<W: State> Execution<'_, W> {
             .map_err(|_| "BLOB_EXTERNALIZATION_FAILED")?;
         let envelope = BlobRefEnvelope::deserialize(&value).map_err(|_| "INVALID_BLOB_REF")?;
         if envelope.blob_ref.org_id != self.run.org_id
-            || serde_json::to_vec(&value)
+            || json_size(&value, 255)
                 .map_err(|_| "INVALID_BLOB_REF")?
-                .len()
-                >= 256
+                .is_none()
         {
             return Err("INVALID_BLOB_REF");
         }

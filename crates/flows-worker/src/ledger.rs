@@ -6,7 +6,7 @@ use hmac::{Hmac, Mac};
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -156,6 +156,43 @@ fn parse_payload(
 pub fn decode_unverified_claims(token: &str) -> Result<WarrantClaims, WarrantVerifyError> {
     let (encoded, _) = token_parts(token)?;
     parse_payload(encoded).map(|(claims, _)| claims)
+}
+
+// Only unprivileged claims and a binding to the exact issued token may enter
+// Temporal. An activity must retrieve that same token and still verify it.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct WarrantReference {
+    pub claims: WarrantClaims,
+    pub sha256: String,
+}
+
+fn warrant_digest(token: &str) -> String {
+    format!("sha256:{}", hex::encode(Sha256::digest(token.as_bytes())))
+}
+
+pub(crate) fn warrant_reference(raw: Value) -> Value {
+    // A present but invalid grant must fail in the workflow. A missing one
+    // would instead cause the workflow to poll for a new grant.
+    let Some(token) = raw.as_str().or_else(|| raw.get("token")?.as_str()) else {
+        return Value::Bool(false);
+    };
+    let Ok(claims) = decode_unverified_claims(token) else {
+        return Value::Bool(false);
+    };
+    for (key, expected) in [
+        ("orgId", &claims.org_id),
+        ("actionId", &claims.action_id),
+        ("warrantId", &claims.warrant_id),
+        ("payloadSha256", &claims.payload_sha256),
+    ] {
+        if raw.get(key).is_some_and(|s| s != expected) {
+            return Value::Bool(false);
+        }
+    }
+    json!(WarrantReference {
+        claims,
+        sha256: warrant_digest(token)
+    })
 }
 
 pub fn verify_warrant_token(
@@ -320,6 +357,28 @@ pub struct ActionDetailResponse {
     pub receipts: Vec<ReceiptRecord>,
 }
 
+impl ActionDetailResponse {
+    pub(crate) fn resolve_warrant(
+        self,
+        org: &str,
+        action_id: &str,
+        reference: &str,
+    ) -> Result<String, LedgerError> {
+        let token = self.warrant.ok_or(LedgerError::Response)?;
+        let claims = decode_unverified_claims(&token)?;
+        if self.action.org_id != org
+            || self.action.id != action_id
+            || claims.org_id != org
+            || claims.action_id != action_id
+            || claims.payload_sha256 != self.action.payload_sha256
+            || warrant_digest(&token) != reference
+        {
+            return Err(LedgerError::Response);
+        }
+        Ok(token)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerifiedWarrant {
@@ -422,6 +481,20 @@ impl ActionLedgerClient {
         Self::send(self.action_request(Method::GET, id, "")?).await
     }
 
+    pub(crate) async fn resolve_warrant(
+        &self,
+        org_id: &str,
+        action_id: &str,
+        reference: &str,
+    ) -> Result<String, LedgerError> {
+        if !reference.starts_with("sha256:") {
+            // Activities scheduled before the upgrade already carry the warrant.
+            return Ok(reference.to_owned());
+        }
+        let detail = self.get_action(action_id).await?;
+        detail.resolve_warrant(org_id, action_id, reference)
+    }
+
     pub async fn verify_warrant(&self, token: &str) -> Result<VerifiedWarrant, LedgerError> {
         let verified: VerifiedWarrant = Self::send(
             self.request(Method::POST, "warrants/verify")
@@ -481,6 +554,31 @@ pub(crate) fn conformance_vectors() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn references_require_the_original_grant_and_tenant() {
+        let valid = &conformance_vectors()["warrants"]["valid"];
+        let reference = warrant_reference(valid["expectedToken"].clone());
+        assert!(!reference.to_string().contains("war_v1."));
+        let reference: WarrantReference = serde_json::from_value(reference).unwrap();
+        let claims = reference.claims;
+        let detail = || ActionDetailResponse {
+            action: ActionSnapshot {
+                org_id: claims.org_id.clone(),
+                id: claims.action_id.clone(),
+                action: claims.action.clone(),
+                payload_sha256: claims.payload_sha256.clone(),
+                status: "approved".into(),
+                approval_url: String::new(),
+            },
+            warrant: Some(valid["expectedToken"].as_str().unwrap().to_owned()),
+            receipts: vec![],
+        };
+        let resolve = |org, digest| detail().resolve_warrant(org, &claims.action_id, digest);
+        assert!(resolve(&claims.org_id, &reference.sha256).is_ok());
+        assert!(resolve("other", &reference.sha256).is_err());
+        assert!(resolve(&claims.org_id, &warrant_digest("substitution")).is_err());
+    }
 
     #[test]
     fn warrant_window_is_nonempty_and_half_open() {

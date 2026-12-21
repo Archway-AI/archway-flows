@@ -128,8 +128,15 @@ async fn check_deadline() {
     assert!(complete.fuel_consumed > 100_000 && complete.fuel_consumed < HARD_MAX_FUEL);
     limits.timeout_ms = 1;
     let start = Instant::now();
-    let result = sandbox.execute(&wasm, json!(4), limits).await;
-    assert_eq!(result, Err(SandboxError::TimedOut));
+    let cached_loop = sandbox.execute(&wasm, json!(4), limits);
+    tokio::pin!(cached_loop);
+    // The only runtime thread must be free to poll other work during the loop.
+    tokio::select! {
+        biased;
+        result = &mut cached_loop => panic!("loop did not yield: {result:?}"),
+        _ = std::future::ready(()) => (),
+    }
+    assert_eq!(cached_loop.await, Err(SandboxError::TimedOut));
     tokio::time::timeout(
         Duration::from_millis(150),
         tokio::task::spawn_blocking(|| ()),
@@ -140,6 +147,45 @@ async fn check_deadline() {
     let elapsed = start.elapsed();
     assert!(elapsed < Duration::from_millis(151), "{elapsed:?}");
     assert_eq!(sandbox.cache().hits(), 1);
+}
+
+#[test]
+fn cached_transform_above_64000_fuel_obeys_the_blocking_pool_deadline() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let sandbox = WasmSandbox::new();
+        let spec = TransformSpec::IntArithmetic {
+            op: ArithmeticOp::Mul,
+            operand: 2,
+        };
+        let run = |max_fuel, timeout_ms| {
+            sandbox.execute_transform(
+                &spec,
+                json!(21),
+                SandboxLimits {
+                    max_fuel,
+                    timeout_ms,
+                    ..Default::default()
+                },
+            )
+        };
+        let cold = run(64_000, 250).await.unwrap();
+        assert_eq!(cold.output, json!(42));
+
+        // Occupy the sole blocking worker so only inline calls can finish.
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let worker = tokio::task::spawn_blocking(move || wait.blocking_recv());
+        assert_eq!(run(64_000, 250).await.unwrap(), cold);
+        assert_eq!(run(64_001, 5).await, Err(SandboxError::TimedOut));
+        assert_eq!(sandbox.cache().hits(), 2);
+        release.send(()).unwrap();
+        worker.await.unwrap().unwrap();
+        assert_eq!(run(64_001, 250).await.unwrap(), cold);
+    });
 }
 
 #[tokio::test]
@@ -818,4 +864,160 @@ async fn cached_module_still_enforces_tighter_per_call_limits() {
     );
     assert_eq!(sandbox.cache().hits(), 4);
     assert_eq!(sandbox.cache().misses(), 1);
+}
+
+#[tokio::test]
+async fn cached_sources_do_not_reuse_inputs_or_bypass_per_call_limits() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let sandbox = WasmSandbox::with_cache_capacity(2);
+    let spec = TransformSpec::Wrap {
+        key: "value".into(),
+    };
+    let bytes = compile_transform_to_wasm(&spec).unwrap();
+    let encoded = STANDARD.encode(&bytes);
+    for i in 1..=2 {
+        let transformed = sandbox
+            .execute_transform(&spec, json!(i), SandboxLimits::default())
+            .await
+            .unwrap();
+        let decoded = sandbox
+            .execute_base64(&encoded, json!(i), SandboxLimits::default())
+            .await
+            .unwrap();
+        assert_eq!(transformed.output, json!({"value": i}));
+        assert_eq!(transformed, decoded);
+    }
+    assert_eq!(
+        sandbox.cache_stats(),
+        CacheStats {
+            len: 2,
+            capacity: 2,
+            hits: 2,
+            misses: 2
+        }
+    );
+
+    let tight = SandboxLimits {
+        max_module_bytes: bytes.len() - 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        sandbox
+            .execute_transform(&spec, Value::Null, tight.clone())
+            .await,
+        Err(SandboxError::ModuleTooLarge)
+    );
+    assert_eq!(
+        sandbox.execute_base64(&encoded, Value::Null, tight).await,
+        Err(SandboxError::ModuleTooLarge)
+    );
+    assert_eq!(
+        sandbox
+            .execute_base64("!!!", Value::Null, SandboxLimits::default())
+            .await,
+        Err(SandboxError::CompilationFailed)
+    );
+    let invalid = TransformSpec::Wrap {
+        key: "$secretRef".into(),
+    };
+    assert_eq!(
+        sandbox
+            .execute_transform(&invalid, Value::Null, SandboxLimits::default())
+            .await,
+        Err(SandboxError::OutputSecretDetected)
+    );
+    assert_eq!(sandbox.cache().len(), 2);
+}
+
+#[tokio::test]
+async fn caller_drop_releases_the_only_slot_without_waiting_for_fuel_exhaustion() {
+    let sandbox = WasmSandbox::with_max_concurrency(1);
+    let spin = guest(MEMORY, ALLOC, "(loop (br 0)) unreachable");
+    let quick = guest(MEMORY, ALLOC, ECHO);
+    let long = SandboxLimits {
+        max_fuel: HARD_MAX_FUEL,
+        timeout_ms: HARD_MAX_TIMEOUT_MS,
+        ..Default::default()
+    };
+    // Poll through admission, then drop the caller while the job owns its slot.
+    tokio::select! {
+        biased;
+        result = sandbox.execute(&spin, Value::Null, long) => panic!("unexpected completion {result:?}"),
+        _ = std::future::ready(()) => (),
+    }
+    let limits = SandboxLimits {
+        timeout_ms: 100,
+        ..Default::default()
+    };
+    let result = sandbox.execute(&quick, json!(42), limits).await.unwrap();
+    assert_eq!(result.output, json!(42));
+}
+
+#[tokio::test]
+async fn cached_base64_alloc_respects_a_one_millisecond_deadline() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let sandbox = WasmSandbox::new();
+    let spin = STANDARD.encode(guest(MEMORY, "(loop (br 0)) unreachable", ECHO));
+    let limited = SandboxLimits {
+        max_fuel: 8192,
+        ..Default::default()
+    };
+    assert_eq!(
+        sandbox.execute_base64(&spin, Value::Null, limited).await,
+        Err(SandboxError::OutOfFuel)
+    );
+    let deadline = SandboxLimits {
+        max_fuel: HARD_MAX_FUEL,
+        timeout_ms: 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        sandbox.execute_base64(&spin, Value::Null, deadline).await,
+        Err(SandboxError::TimedOut)
+    );
+    assert_eq!(sandbox.cache().hits(), 1);
+}
+
+#[tokio::test]
+async fn cached_arithmetic_uses_the_same_budget_and_fresh_store_as_cold_execution() {
+    let sandbox = WasmSandbox::new();
+    let spec = TransformSpec::IntArithmetic {
+        op: ArithmeticOp::Mul,
+        operand: 108,
+    };
+    let cold = sandbox
+        .execute_transform(&spec, json!(100), SandboxLimits::default())
+        .await
+        .unwrap();
+    assert_eq!(cold.output, json!(10800));
+    let exact = SandboxLimits {
+        max_fuel: cold.fuel_consumed,
+        ..Default::default()
+    };
+    assert_eq!(
+        sandbox
+            .execute_transform(&spec, json!(100), exact.clone())
+            .await
+            .unwrap(),
+        cold
+    );
+    let short = SandboxLimits {
+        max_fuel: exact.max_fuel - 1,
+        ..exact
+    };
+    assert_eq!(
+        sandbox.execute_transform(&spec, json!(100), short).await,
+        Err(SandboxError::OutOfFuel)
+    );
+    let tight_memory = SandboxLimits {
+        max_memory_bytes: 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        sandbox
+            .execute_transform(&spec, json!(100), tight_memory)
+            .await,
+        Err(SandboxError::MemoryLimitExceeded)
+    );
+    assert_eq!(sandbox.cache().hits(), 3);
 }

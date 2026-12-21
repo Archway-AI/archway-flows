@@ -303,6 +303,16 @@ impl FlowActivities {
                     .map_err(data_error)?,
             );
         }
+        if let Some(warrant) = &mut req.warrant {
+            if warrant.org_id != org_id {
+                return Err(failure("WARRANT_ORG_MISMATCH", true));
+            }
+            warrant.warrant_token = self
+                .ledger
+                .resolve_warrant(&org_id, &warrant.action_id, &warrant.warrant_token)
+                .await
+                .map_err(|_| failure("WARRANT_INVALID", true))?;
+        }
         let mut result = executor
             .run(req)
             .await

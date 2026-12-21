@@ -1,6 +1,6 @@
 use super::{FlowRunInput, Graph, Output, State, StepResult, resolve, template};
 use crate::activities::{
-    CompleteAction, FlowActivities, GovernedCall, StepRecord, ToolCall, Warrant,
+    CompleteAction, FlowActivities, GovernedCall, StepBatch, StepRecord, ToolCall, Warrant,
 };
 use flows_kernel::{
     canonical::canonical_digest,
@@ -11,11 +11,61 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use temporalio_common::{RetryPolicy, error::IncomingError};
 use temporalio_sdk::{
-    ActivityExecutionError, ActivityOptions, WorkflowCancellationToken, WorkflowContext,
+    ActivityExecutionError, ActivityOptions, LocalActivityOptions, WorkflowCancellationToken,
+    WorkflowContext,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+// Keep the old activity command sequence when replaying pre-batching histories.
+pub(super) const RUNTIME_PATCH: &str = "flows-runtime-batch-v1";
+
+#[derive(Default)]
+pub(super) struct StepBuffer {
+    steps: Vec<Value>,
+    bytes: usize,
+}
+
+impl StepBuffer {
+    pub(super) async fn flush(
+        &mut self,
+        ctx: &WorkflowContext<impl State>,
+        run: &FlowRunInput,
+    ) -> StepResult<()> {
+        if self.steps.is_empty() {
+            return Ok(());
+        }
+        let opts = LocalActivityOptions::builder()
+            .schedule_to_close_timeout(run.timeout())
+            .include_arguments_in_marker(false)
+            .cancellation_token(WorkflowCancellationToken::new())
+            .build();
+        let org_id = run.org_id.clone();
+        let run_id = run.run_record_id.clone();
+        self.bytes = 0;
+        let mut steps = std::mem::take(&mut self.steps);
+        let result = if steps.len() == 1 {
+            let record = StepRecord {
+                org_id,
+                run_id,
+                body: steps.remove(0),
+            };
+            ctx.execute_local_activity(FlowActivities::record_step, record, opts)
+                .await
+        } else {
+            let batch = StepBatch {
+                org_id,
+                run_id,
+                steps,
+            };
+            ctx.execute_local_activity(FlowActivities::record_steps_batch, batch, opts)
+                .await
+        };
+        result.map_err(|_| "STEP_RECORD_FAILED")
+    }
+}
+
 pub(super) struct Step<'a> {
+    pub(super) buffer: StepBuffer,
     pub(super) run: &'a FlowRunInput,
     pub(super) id: &'a str,
     pub(super) cancel: WorkflowCancellationToken,
@@ -31,6 +81,7 @@ impl<'a> Step<'a> {
         cancel: WorkflowCancellationToken,
     ) -> Self {
         Self {
+            buffer: StepBuffer::default(),
             run,
             id,
             cancel,
@@ -41,7 +92,7 @@ impl<'a> Step<'a> {
     }
 
     pub(super) async fn record(
-        &self,
+        &mut self,
         ctx: &WorkflowContext<impl State>,
         status: &str,
         run_status: &str,
@@ -75,16 +126,30 @@ impl<'a> Step<'a> {
                 .and_then(|t| OffsetDateTime::from(t).format(&Rfc3339).ok());
             fields.insert("finished_at".into(), timestamp.into());
         }
-        let record = StepRecord {
-            org_id: self.run.org_id.clone(),
-            run_id: self.run.run_record_id.clone(),
-            body,
-        };
-        let mut opts = self.run.options(None);
-        opts.cancellation_token = Some(WorkflowCancellationToken::new());
-        ctx.execute_activity(FlowActivities::record_step, record, opts)
-            .await
-            .map_err(|_| "STEP_RECORD_FAILED")?;
+        if !ctx.patched(RUNTIME_PATCH) {
+            let record = StepRecord {
+                org_id: self.run.org_id.clone(),
+                run_id: self.run.run_record_id.clone(),
+                body,
+            };
+            let mut opts = self.run.options(None);
+            opts.cancellation_token = Some(WorkflowCancellationToken::new());
+            return ctx
+                .execute_activity(FlowActivities::record_step, record, opts)
+                .await
+                .map_err(|_| "STEP_RECORD_FAILED");
+        }
+        // Even a dense array of single digits must fit scanRawSecrets' 100k node budget.
+        const BATCH_BYTES: usize = 192 * 1024;
+        let bytes = super::data::json_size(&body, BATCH_BYTES)?.unwrap_or(BATCH_BYTES);
+        if self.buffer.bytes + bytes > BATCH_BYTES {
+            self.buffer.flush(ctx, self.run).await?;
+        }
+        self.buffer.bytes += bytes;
+        self.buffer.steps.push(body);
+        if run_status != "running" || status != "succeeded" || self.buffer.steps.len() >= 16 {
+            self.buffer.flush(ctx, self.run).await?;
+        }
         Ok(())
     }
 
@@ -130,6 +195,7 @@ impl<'a> Step<'a> {
 }
 
 const NON_RETRYABLE: &[&str] = &[
+    "RAW_SECRET_IN_RESPONSE",
     "SANDBOX_INVALID_LIMITS",
     "SANDBOX_MODULE_TOO_LARGE",
     "SANDBOX_INPUT_TOO_LARGE",
@@ -392,9 +458,20 @@ fn prepare_call<'a>(
         tool: tool.clone(),
         schema_hash: schema_hash.clone(),
         args,
+        read_only: node.side_effects == Some(SideEffects::None)
+            && warrant_ref.is_none()
+            && idempotency_key.is_none(),
         idempotency_key,
     };
     Ok((call, warrant_ref))
+}
+
+fn within_local_read_limits(timeout: Duration, options: &ActivityOptions) -> bool {
+    timeout <= Duration::from_secs(30)
+        && options
+            .retry_policy
+            .as_ref()
+            .is_some_and(|policy| (1..=3).contains(&policy.maximum_attempts()))
 }
 
 pub(super) async fn invoke(
@@ -406,11 +483,32 @@ pub(super) async fn invoke(
 ) -> StepResult<Output> {
     let (call, warrant_ref) = prepare_call(node, data, &step.run.org_id, graph)?;
     step.input = json!(call);
+    if ctx.patched(RUNTIME_PATCH) {
+        flows_kernel::validate::secrets::inspect(&step.input).map_err(|_| "INVALID_ARGS")?;
+    }
     let mut opts = step.run.options(Some(node));
     opts.cancellation_token = Some(step.cancel.clone());
     let value = if let Some(reference) = warrant_ref {
         let warrant = ctx.state_mut(|s| s.flow_mut().consume(reference, data, &call))?;
         execute_governed(ctx, step, call, warrant, opts).await?
+    } else if call.read_only
+        && node.retry.is_none()
+        && ctx.patched(RUNTIME_PATCH)
+        // Older batch-v1 histories recorded long reads as local activities.
+        && (within_local_read_limits(step.run.timeout(), &opts)
+            || !ctx.patched("flows-bounded-local-reads-v1"))
+    {
+        // Local activities may execute again after a workflow-task failure.
+        // Only explicitly side-effect-free reads qualify. Keep the same retry policy.
+        let local = LocalActivityOptions::builder()
+            .start_to_close_timeout(step.run.timeout())
+            .retry_policy(opts.retry_policy.unwrap_or_default())
+            .include_arguments_in_marker(false)
+            .cancellation_token(step.cancel.clone())
+            .build();
+        ctx.execute_local_activity(FlowActivities::invoke_tool, call, local)
+            .await
+            .map_err(|e| step.activity_error(e))?
     } else {
         ctx.execute_activity(FlowActivities::invoke_tool, call, opts)
             .await
