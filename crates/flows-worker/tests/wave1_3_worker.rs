@@ -471,7 +471,7 @@ async fn blob_consumers(h: &Harness, blobs: &dyn flows_data::BlobStore) -> TestR
         "schema":"archway.flows.definition.v1","slug":"wave-test","title":"Blob JoinByKey",
         "tenant":{"connectProfileSlug":"store-primary"},"trigger":{"type":"manual","id":"start"},
         "nodes":[
-            {"id":"fork","type":"parallel"},
+            {"id":"fork","type":"parallel","branches":["left","right"]},
             {"id":"left","type":"transform","output":{"$expr":"trigger.left"}},
             {"id":"right","type":"transform","output":{"$expr":"trigger.right"}},
             {"id":"join","type":"merge","mode":"join_by_key","joinKey":"id"}
