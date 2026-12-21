@@ -361,6 +361,7 @@ impl FlowRun {
                 run_id: None,
                 parent_run_record_id: None,
                 cancel_on_withdrawal: input.cancel_on_withdrawal,
+                is_embedded_child: None,
             };
             let mut opts = input.options(None);
             opts.cancellation_token = Some(WorkflowCancellationToken::new());

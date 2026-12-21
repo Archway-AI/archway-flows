@@ -355,13 +355,14 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   const validator = deps.validator ?? new PureTsFlowValidator();
   const extensionRegistry = deps.extensionRegistry ?? createEstateExtensionRegistry();
   const signalWithdrawal = async (orgId: string, person: string, eventId: string, reason?: string): Promise<string[]> => {
-    const runs = await withOrgTx(deps.pool, orgId, client => client.query<{ workflow_id: string }>("SELECT workflow_id FROM fl_runs WHERE person_key=$1 AND cancel_on_withdrawal=TRUE AND status IN ('pending','queued','running','waiting','waiting_approval') ORDER BY workflow_id", [person]));
+    const trimmedPerson = person.trim();
+    const runs = await withOrgTx(deps.pool, orgId, client => client.query<{ workflow_id: string }>("SELECT workflow_id FROM fl_runs WHERE person_key=$1 AND cancel_on_withdrawal=TRUE AND status IN ('pending','queued','running','waiting','waiting_approval') ORDER BY workflow_id", [trimmedPerson]));
     if (runs.rows.length && !deps.workflowStarter.signalConsentWithdrawal) throw new Error('Consent signal unavailable');
     const signalled: string[] = [];
     const errors: unknown[] = [];
     for (const run of runs.rows) {
       try {
-        await deps.workflowStarter.signalConsentWithdrawal?.({ orgId, workflowId: run.workflow_id, personKey: person, eventId, ...(reason === undefined ? {} : { reason }) });
+        await deps.workflowStarter.signalConsentWithdrawal?.({ orgId, workflowId: run.workflow_id, personKey: trimmedPerson, eventId, ...(reason === undefined ? {} : { reason }) });
         signalled.push(run.workflow_id);
       } catch (error) {
         errors.push(error);
@@ -1424,9 +1425,10 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const runId = body.run_id;
     const triggerEventId = nonempty(body.trigger_event_id) ? body.trigger_event_id : workflowId;
     const triggerPayload = body.trigger_payload_json !== undefined ? body.trigger_payload_json : { type: 'schedule' };
-    const explicitPerson = nonempty(body.person_key) ? body.person_key : null;
+    const explicitPerson = nonempty(body.person_key) ? body.person_key.trim() : null;
     const parentRunRecordId = nonempty(body.parent_run_record_id) ? body.parent_run_record_id : null;
     const explicitCancel = typeof body.cancel_on_withdrawal === 'boolean' ? body.cancel_on_withdrawal : null;
+    const explicitEmbedded = body.is_embedded_child === true;
     const resolvedPerson = explicitPerson ?? (object(triggerPayload) ? (personKey(triggerPayload) ?? null) : null);
     const registered = await withOrgTx(deps.pool, orgId, async client => {
       const target = await client.query<{ flow_id: string; definition_json: ObjectValue }>(
@@ -1436,7 +1438,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       let resolvedFlowId = target.rows[0]?.flow_id ?? null;
       let resolvedVersionId = flowVersionId;
       let defCancel = target.rows[0] ? cancelOnWithdrawal(target.rows[0].definition_json) : false;
-      let embeddedChild = false;
+      let embeddedChild = explicitEmbedded;
       if (!resolvedFlowId && parentRunRecordId) {
         const parent = await client.query<{ flow_id: string; flow_version_id: string }>(
           'SELECT flow_id,flow_version_id FROM fl_runs WHERE id=$1',
@@ -1493,8 +1495,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       const runRow = run.rows[0];
       const temporalRunId = records.map(r => nonempty(r.body.temporal_run_id) ? r.body.temporal_run_id : null).find((id): id is string => id !== null) ?? null;
       if (temporalRunId && typeof runRow.run_id === 'string' && runRow.run_id.startsWith('pending:')) {
-        const backfilled = await client.query("UPDATE fl_runs SET run_id=$2 WHERE id=$1 AND run_id LIKE 'pending:%' RETURNING run_id", [runRow.id, temporalRunId]);
-        if (backfilled.rows[0] || backfilled.rowCount) runRow.run_id = temporalRunId;
+        const backfilled = await client.query<{ run_id: string }>("UPDATE fl_runs SET run_id=$2 WHERE id=$1 AND run_id LIKE 'pending:%' RETURNING run_id", [runRow.id, temporalRunId]);
+        if (backfilled.rows[0]?.run_id) {
+          runRow.run_id = backfilled.rows[0].run_id;
+        } else {
+          const current = await client.query<{ run_id: string }>('SELECT run_id FROM fl_runs WHERE id=$1', [runRow.id]);
+          if (current.rows[0]?.run_id) runRow.run_id = current.rows[0].run_id;
+        }
       }
       let savedStep: ObjectValue | undefined;
       let failure: { nodeId: string; summary: string | null } | undefined;

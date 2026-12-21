@@ -187,12 +187,14 @@ impl BatchInput {
         start_index: usize,
         items: Value,
         inherit_cancel: bool,
+        inherit_person: Option<String>,
     ) -> StepResult<Self> {
         let batch = Self {
             run: FlowRunInput {
                 record_steps: Some(false),
                 register_run: None,
                 cancel_on_withdrawal: if inherit_cancel { Some(true) } else { None },
+                person_key: inherit_person.or_else(|| run.person_key.clone()),
                 ..run.clone()
             },
             profile: profile.to_owned(),
@@ -238,9 +240,11 @@ impl FlowBatchChild {
                 .pointer("/tenant/consentPolicy/cancelOnWithdrawal")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+        let person_key = input.run.person();
         Self {
             state: FlowRun {
                 org_id: Some(input.run.org_id.clone()),
+                person_key,
                 cancel_on_withdrawal,
                 ..FlowRun::default()
             },
@@ -483,8 +487,12 @@ impl<W: State> Execution<'_, W> {
         if !batch_payloads.is_empty() {
             let body = Body::new(self.graph, step.id, body)?;
             let context = body.context(data)?;
-            let inherit_cancel = self.ctx.state(|s| s.flow().cancel_on_withdrawal)
-                && self.ctx.patched(super::REGISTER_RUN_V1_PATCH);
+            let (parent_cancel, parent_person) = self
+                .ctx
+                .state(|s| (s.flow().cancel_on_withdrawal, s.flow().person_key.clone()));
+            let pre_reg_patched = self.ctx.patched(super::CHILD_PRE_REGISTER_V1_PATCH);
+            let inherit_cancel = parent_cancel && pre_reg_patched;
+            let inherit_person = if pre_reg_patched { parent_person } else { None };
             for start in (0..batches).step_by(concurrency) {
                 if self.cancel.is_cancelled() {
                     return Err("CANCELLED");
@@ -500,6 +508,7 @@ impl<W: State> Execution<'_, W> {
                             start_index,
                             batch_payloads[idx].clone(),
                             inherit_cancel,
+                            inherit_person.clone(),
                         )?;
                         let id =
                             self.scope
@@ -545,6 +554,7 @@ impl<W: State> Execution<'_, W> {
         step: &mut Step<'_>,
     ) -> StepResult<Output> {
         let (mut input, wait) = subflow_input(self.graph.profile, config, data, step)?;
+        let is_embedded_child = config.get("definition").is_some();
         let (parent_cancel, parent_person) = self
             .ctx
             .state(|s| (s.flow().cancel_on_withdrawal, s.flow().person_key.clone()));
@@ -555,17 +565,18 @@ impl<W: State> Execution<'_, W> {
             .unwrap_or(false);
         let child_cancel = child_self_cancel || parent_cancel;
         let id = self.scope.id(self.ctx.workflow_id(), step.id, "subflow");
-        let pre_register_patched =
-            child_cancel && self.ctx.patched(super::CHILD_PRE_REGISTER_V1_PATCH);
-        let detached_consent = !wait && pre_register_patched;
+        let pre_register_patched = self.ctx.patched(super::CHILD_PRE_REGISTER_V1_PATCH);
+        let detached_consent = !wait && child_cancel && pre_register_patched;
         let child_event_person = super::consent::event_person(&input.trigger_event);
         let child_person = child_event_person.or_else(|| parent_person.clone());
         let parent_tracks_child =
             wait && parent_cancel && parent_person.is_some() && parent_person == child_person;
-        let needs_pre_registration = pre_register_patched && !parent_tracks_child;
+        let needs_pre_registration = child_cancel && pre_register_patched && !parent_tracks_child;
         if pre_register_patched {
-            input.cancel_on_withdrawal = Some(true);
             input.person_key = child_person.clone();
+            if child_cancel {
+                input.cancel_on_withdrawal = Some(true);
+            }
         }
         if needs_pre_registration {
             let register = crate::activities::RegisterRunInput {
@@ -579,6 +590,7 @@ impl<W: State> Execution<'_, W> {
                 run_id: Some(format!("pending:{id}")),
                 parent_run_record_id: Some(self.run.run_record_id.clone()),
                 cancel_on_withdrawal: Some(true),
+                is_embedded_child: Some(is_embedded_child),
             };
             let mut reg_opts = self.run.options(None);
             reg_opts.cancellation_token = Some(WorkflowCancellationToken::new());
@@ -603,15 +615,25 @@ impl<W: State> Execution<'_, W> {
             Ok(child) => child,
             Err(_) => {
                 if needs_pre_registration {
+                    let finished_at = self.ctx.workflow_time().and_then(|t| {
+                        time::OffsetDateTime::from(t)
+                            .format(&time::format_description::well_known::Rfc3339)
+                            .ok()
+                    });
+                    let mut body = json!({
+                        "node_id": "_child_start",
+                        "status": "failed",
+                        "run_status": "failed",
+                        "error_summary": "CHILD_START_FAILED",
+                    });
+                    if let Some(ts) = finished_at {
+                        body["finished_at"] = Value::String(ts.clone());
+                        body["run_finished_at"] = Value::String(ts);
+                    }
                     let record = crate::activities::StepRecord {
                         org_id: input.org_id.clone(),
                         run_id: input.run_record_id.clone(),
-                        body: json!({
-                            "node_id": "_child_start",
-                            "status": "failed",
-                            "run_status": "failed",
-                            "error_summary": "CHILD_START_FAILED",
-                        }),
+                        body,
                         skip_run_id_backfill: true,
                     };
                     let mut opts = self.run.options(None);

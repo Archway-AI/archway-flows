@@ -157,6 +157,8 @@ pub struct RegisterRunInput {
     pub parent_run_record_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel_on_withdrawal: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_embedded_child: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -840,6 +842,7 @@ impl FlowActivities {
                 input.person_key.as_deref(),
                 input.parent_run_record_id.as_deref(),
                 input.cancel_on_withdrawal,
+                input.is_embedded_child,
             )
             .await
             .map_err(|_| failure("RUN_REGISTER_FAILED", false))

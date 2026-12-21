@@ -216,8 +216,52 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         const encoder = new TextEncoder();
         const MAX_DATA_KEY_BYTES = 1024;
         const MAX_SPLIT_OUT_BYTES = 16 * 1024 * 1024;
+        const MAX_DATA_DEPTH = 64;
         const validateSegment = (seg: string): void => {
           if (!seg || forbidden.has(seg) || encoder.encode(seg).byteLength > MAX_DATA_KEY_BYTES) throw new Error('InvalidPath');
+        };
+        const validateDataKey = (key: string): void => {
+          if (forbidden.has(key) || encoder.encode(key).byteLength > MAX_DATA_KEY_BYTES) throw new Error('InvalidPath');
+        };
+        const boundedMeasure = (val: unknown, remaining: number, depth = 0): number => {
+          if (depth > MAX_DATA_DEPTH) throw new Error('DepthLimitExceeded');
+          if (val === null || val === undefined) return remaining < 4 ? -1 : 4;
+          if (typeof val === 'boolean') { const n = val ? 4 : 5; return remaining < n ? -1 : n; }
+          if (typeof val === 'number') { const n = String(val).length; return remaining < n ? -1 : n; }
+          if (typeof val === 'string') {
+            if (val.length + 2 > remaining) return -1;
+            const n = encoder.encode(JSON.stringify(val)).byteLength;
+            return n > remaining ? -1 : n;
+          }
+          if (Array.isArray(val)) {
+            let used = 2;
+            if (used > remaining) return -1;
+            for (let i = 0; i < val.length; i++) {
+              if (i > 0) { used += 1; if (used > remaining) return -1; }
+              const itemSize = boundedMeasure(val[i], remaining - used, depth + 1);
+              if (itemSize < 0) return -1;
+              used += itemSize;
+            }
+            return used;
+          }
+          if (isRecord(val)) {
+            let used = 2;
+            if (used > remaining) return -1;
+            let first = true;
+            for (const [k, v] of Object.entries(val)) {
+              validateDataKey(k);
+              if (!first) { used += 1; if (used > remaining) return -1; }
+              first = false;
+              const keySize = encoder.encode(JSON.stringify(k)).byteLength + 1;
+              if (used + keySize > remaining) return -1;
+              used += keySize;
+              const valSize = boundedMeasure(v, remaining - used, depth + 1);
+              if (valSize < 0) return -1;
+              used += valSize;
+            }
+            return used;
+          }
+          return -1;
         };
         const readSplitPath = (root: unknown, rawPath: string): unknown => {
           const parts = rawPath.split('.');
@@ -237,6 +281,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         if (list.length > maxItems) throw new Error('ItemLimitExceeded');
         const parents: RecordValue = Object.create(null) as RecordValue;
         let parentBytes = 2;
+        let parentCount = 0;
         for (const path of Array.isArray(node.includeParentFields) ? node.includeParentFields : []) {
           if (typeof path !== 'string') throw new Error('InvalidConfig');
           const parts = path.split('.');
@@ -244,29 +289,36 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           const value = readSplitPath(sourceValue, path);
           if (value === undefined) throw new Error('MissingPath');
           const name = parts.at(-1) ?? '';
+          const valBytes = boundedMeasure(value, MAX_SPLIT_OUT_BYTES);
+          if (valBytes < 0) throw new Error('ByteLimitExceeded');
+          const keyBytes = encoder.encode(JSON.stringify(name)).byteLength + 1 + (parentCount > 0 ? 1 : 0);
+          if (parentBytes + keyBytes + valBytes > MAX_SPLIT_OUT_BYTES) throw new Error('ByteLimitExceeded');
           if (Object.hasOwn(parents, name)) throw new Error('DuplicateKey');
-          const entryBytes = encoder.encode(JSON.stringify(name)).byteLength + 1 + encoder.encode(JSON.stringify(value)).byteLength + (Object.keys(parents).length > 0 ? 1 : 0);
-          parentBytes += entryBytes;
-          if (parentBytes > MAX_SPLIT_OUT_BYTES) throw new Error('ByteLimitExceeded');
+          parentBytes += keyBytes + valBytes;
+          parentCount++;
           parents[name] = value;
         }
-        const parentKeys = Object.keys(parents);
-        if (parentKeys.length > 0 && parentBytes * list.length > MAX_SPLIT_OUT_BYTES) throw new Error('ByteLimitExceeded');
+        if (parentCount > 0 && parentBytes * list.length > MAX_SPLIT_OUT_BYTES) throw new Error('ByteLimitExceeded');
         let totalBytes = 2;
         const rows: unknown[] = [];
         for (let i = 0; i < list.length; i++) {
           const item = list[i];
+          const itemBytes = boundedMeasure(item, MAX_SPLIT_OUT_BYTES);
+          if (itemBytes < 0) throw new Error('ByteLimitExceeded');
           let row: unknown;
-          if (parentKeys.length === 0) {
+          let rowBytes: number;
+          if (parentCount === 0) {
             row = item;
+            rowBytes = itemBytes;
           } else {
             const values = isRecord(item) ? item : { item };
-            const itemBytes = encoder.encode(JSON.stringify(values)).byteLength;
-            if (parentBytes + itemBytes > MAX_SPLIT_OUT_BYTES) throw new Error('ByteLimitExceeded');
             if (Object.keys(values).some(name => Object.hasOwn(parents, name))) throw new Error('DuplicateKey');
             row = { ...parents, ...values };
+            const measured = boundedMeasure(row, MAX_SPLIT_OUT_BYTES - totalBytes - (i > 0 ? 1 : 0));
+            if (measured < 0) throw new Error('ByteLimitExceeded');
+            rowBytes = measured;
           }
-          totalBytes += encoder.encode(JSON.stringify(row)).byteLength + (i > 0 ? 1 : 0);
+          totalBytes += rowBytes + (i > 0 ? 1 : 0);
           if (totalBytes > MAX_SPLIT_OUT_BYTES) throw new Error('ByteLimitExceeded');
           rows.push(row);
         }
