@@ -136,21 +136,20 @@ impl<'a> Step<'a> {
         {
             fields.insert("started_at".into(), Value::String(ts));
         }
-        if matches!(status, "succeeded" | "failed" | "cancelled")
-            || matches!(run_status, "succeeded" | "failed" | "cancelled")
+        if (matches!(status, "succeeded" | "failed" | "cancelled")
+            || matches!(run_status, "succeeded" | "failed" | "cancelled"))
+            && let Some(finished) = ctx.workflow_time()
         {
-            if let Some(finished) = ctx.workflow_time() {
-                if let Ok(ts) = OffsetDateTime::from(finished).format(&Rfc3339) {
-                    fields.insert("finished_at".into(), Value::String(ts));
-                }
-                if let Some(started) = self.started_at {
-                    let duration_ms = finished
-                        .duration_since(started)
-                        .unwrap_or_default()
-                        .as_millis()
-                        .min(i64::MAX as u128) as i64;
-                    fields.insert("duration_ms".into(), json!(duration_ms));
-                }
+            if let Ok(ts) = OffsetDateTime::from(finished).format(&Rfc3339) {
+                fields.insert("finished_at".into(), Value::String(ts));
+            }
+            if let Some(started) = self.started_at {
+                let duration_ms = finished
+                    .duration_since(started)
+                    .unwrap_or_default()
+                    .as_millis()
+                    .min(i64::MAX as u128) as i64;
+                fields.insert("duration_ms".into(), json!(duration_ms));
             }
         }
         if !ctx.patched(BATCH_V1_REPLAY_PATCH) {

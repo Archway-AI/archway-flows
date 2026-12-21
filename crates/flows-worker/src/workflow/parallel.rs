@@ -340,4 +340,7 @@ pub(crate) fn join_by_key_values(
 }
 
 #[cfg(test)]
+use join_by_key_values as join_by_key;
+
+#[cfg(test)]
 mod tests;
