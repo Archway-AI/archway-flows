@@ -959,7 +959,11 @@ mod tests {
             )
             .await?;
         assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
-        assert!(res.headers().get("x-archway-workflow-not-started").is_none());
+        assert!(
+            res.headers()
+                .get("x-archway-workflow-not-started")
+                .is_none()
+        );
 
         let secret_body = serde_json::to_vec(&json!({
             "workflowId":"wf-secret", "orgId":"shop", "flowSlug":"daily",
