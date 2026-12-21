@@ -49,6 +49,7 @@ impl StepBuffer {
                 org_id,
                 run_id,
                 body: steps.remove(0),
+                skip_run_id_backfill: false,
             };
             ctx.execute_local_activity(FlowActivities::record_step, record, opts)
                 .await
