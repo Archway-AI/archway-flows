@@ -451,10 +451,13 @@ async fn blob_consumers(h: &Harness, blobs: &dyn flows_data::BlobStore) -> TestR
             {"from":"each","port":"after_loop","to":"done"}
         ]
     });
-    h.signed("/workflows/start", start_request("blob-foreach", loop_flow, json!({"rows": rows})))
-        .send()
-        .await?
-        .error_for_status()?;
+    h.signed(
+        "/workflows/start",
+        start_request("blob-foreach", loop_flow, json!({"rows": rows})),
+    )
+    .send()
+    .await?
+    .error_for_status()?;
     let loop_run = h.finish("blob-foreach").await?;
     assert_eq!(loop_run.output, json!({"count": 40}));
 
@@ -483,7 +486,11 @@ async fn blob_consumers(h: &Harness, blobs: &dyn flows_data::BlobStore) -> TestR
     });
     h.signed(
         "/workflows/start",
-        start_request("blob-join", join_flow, json!({"left": left_rows, "right": right_rows})),
+        start_request(
+            "blob-join",
+            join_flow,
+            json!({"left": left_rows, "right": right_rows}),
+        ),
     )
     .send()
     .await?

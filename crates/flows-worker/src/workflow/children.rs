@@ -437,7 +437,8 @@ impl<W: State> Execution<'_, W> {
         let concurrency = size(extra, "maxConcurrency", 5, 20)?;
         let raw_items = template(extra.get("items").ok_or(INVALID)?, data).map_err(|_| INVALID)?;
         let (total_count, batch_payloads): (usize, Vec<Value>) =
-            if raw_items.get("$blobRef").is_some() && self.ctx.patched(super::BLOB_CONSUMER_V1_PATCH)
+            if raw_items.get("$blobRef").is_some()
+                && self.ctx.patched(super::BLOB_CONSUMER_V1_PATCH)
             {
                 let mut opts = self.run.options(None);
                 opts.cancellation_token = Some(step.cancel.clone());

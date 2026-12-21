@@ -277,9 +277,7 @@ pub(super) async fn run<W: State>(
 
 fn contains_blob_ref(value: &Value) -> bool {
     match value {
-        Value::Object(map) => {
-            map.contains_key("$blobRef") || map.values().any(contains_blob_ref)
-        }
+        Value::Object(map) => map.contains_key("$blobRef") || map.values().any(contains_blob_ref),
         Value::Array(items) => items.iter().any(contains_blob_ref),
         _ => false,
     }

@@ -123,7 +123,8 @@ fn batch_size_counts_the_entire_serialized_input_in_bytes() {
     let body = loop_body();
     let run = run_input();
     let context = json!({"trigger":"店","vars":{},"steps":{}});
-    let build = |item| BatchInput::new(&run, "store", &body, &context, 42, Value::Array(vec![item]));
+    let build =
+        |item| BatchInput::new(&run, "store", &body, &context, 42, Value::Array(vec![item]));
     let base = serde_json::to_vec(&build(json!("")).unwrap())
         .unwrap()
         .len();

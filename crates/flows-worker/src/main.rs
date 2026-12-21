@@ -254,8 +254,13 @@ mod tests {
         assert!(configure_blob_store(&mut services, None, true, false).is_ok());
         assert!(configure_blob_store(&mut services, None, false, true).is_ok());
         assert!(
-            configure_blob_store(&mut services, Some(OsString::from("/tmp/flows-blobs")), false, false)
-                .is_ok()
+            configure_blob_store(
+                &mut services,
+                Some(OsString::from("/tmp/flows-blobs")),
+                false,
+                false
+            )
+            .is_ok()
         );
     }
 }

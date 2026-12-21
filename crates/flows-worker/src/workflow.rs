@@ -359,7 +359,11 @@ impl FlowRun {
             let mut opts = input.options(None);
             opts.cancellation_token = Some(WorkflowCancellationToken::new());
             let registered_id = ctx
-                .execute_activity(crate::activities::FlowActivities::register_run, register, opts)
+                .execute_activity(
+                    crate::activities::FlowActivities::register_run,
+                    register,
+                    opts,
+                )
                 .await
                 .map_err(|_| termination("RUN_REGISTER_FAILED"))?;
             input.run_record_id = registered_id;
