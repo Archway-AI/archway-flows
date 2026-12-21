@@ -220,7 +220,7 @@ export async function consumeRunQuota(
     const staleSec = options?.stalePendingSec ?? 300;
     const reaped = await client.query<{ started_sec: number | string | null; should_refund?: boolean }>(
       `UPDATE fl_runs
-       SET status = CASE WHEN error_summary = 'uncertain_start' THEN 'timed_out' ELSE 'start_failed' END,
+       SET status = CASE WHEN error_summary IN ('uncertain_start','uncertain_in_flight','confirmed_started_unrecorded') THEN 'timed_out' ELSE 'start_failed' END,
            finished_at = now(),
            error_summary = COALESCE(error_summary, 'Reaped stale pending run')
        WHERE id IN (

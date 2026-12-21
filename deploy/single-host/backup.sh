@@ -119,12 +119,12 @@ if [ -n "$AGE_RECIPIENT" ]; then
   ) | age -r "$AGE_RECIPIENT" -o "$PG_OUT" || age_rc=$?
   pg_rc="$(cat "$PG_RC_FILE" 2>/dev/null || echo 1)"
   rm -f "$PG_RC_FILE"
-  if [ "$pg_rc" != "0" ]; then
-    echo "backup: pg_dump failed with exit status $pg_rc" >&2
-    exit 1
-  fi
   if [ "$age_rc" -ne 0 ] || [ ! -s "$PG_OUT" ]; then
     echo "backup: age encryption of postgres dump failed (exit $age_rc)" >&2
+    exit 1
+  fi
+  if [ "$pg_rc" != "0" ]; then
+    echo "backup: pg_dump failed with exit status $pg_rc" >&2
     exit 1
   fi
 else

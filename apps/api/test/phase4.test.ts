@@ -155,7 +155,7 @@ test('Phase 4 quotas, operator ceilings, start_failed refunds, step dedup, sched
           async startWorkflow(req) {
             const mode = nextStartMode;
             nextStartMode = 'ok';
-            if (mode === 'fail') throw new WorkflowBridgeError('temporal unavailable', 503, true);
+            if (mode === 'fail') throw new WorkflowBridgeError('pre-start rejection', 422, true);
             if (mode === 'timeout504') throw new WorkflowBridgeError('Workflow bridge returned HTTP 504', 504, false);
             starts.push({ orgId: req.orgId, workflowId: req.workflowId, runRecordId: req.runRecordId });
             return { workflowId: req.workflowId, runId: `temporal-${starts.length}` };
@@ -246,7 +246,7 @@ test('Phase 4 quotas, operator ceilings, start_failed refunds, step dedup, sched
         nowSec: () => nowClock,
         workflowStarter: {
           async startWorkflow() { throw new Error('unused'); },
-          async startSyncWebhook() { throw new WorkflowBridgeError('Workflow bridge returned HTTP 504', 504, false); },
+          async startSyncWebhook() { throw new WorkflowBridgeError('Workflow bridge returned HTTP 504', 504, false, true); },
         },
       });
       const syncFlow = {
@@ -263,12 +263,19 @@ test('Phase 4 quotas, operator ceilings, start_failed refunds, step dedup, sched
       assert.equal((await appC.request('/v1/config/apply', { method: 'POST', headers: auth('adminC'), body: JSON.stringify({ config: packC, dry_run: false, expected_revision: planC.before_revision, plan_hash: planC.plan_hash }) })).status, 200);
       const mintC = await (await appC.request(`/v1/flows/${syncFlow.slug}/webhook-token`, { method: 'POST', headers: auth('adminC'), body: JSON.stringify({ webhook_secret_ref: 'env:p4-wh' }) })).json() as { token: string };
       const rawTimeout = JSON.stringify({ slow: true });
+      const timeoutSig = signWebhookBody(rawTimeout, webhookSecret, nowClock);
       const timeoutRes = await appC.request(`/v1/ingress/webhooks/${mintC.token}`, {
         method: 'POST',
-        headers: { 'x-archway-signature': signWebhookBody(rawTimeout, webhookSecret, nowClock) },
+        headers: { 'x-archway-signature': timeoutSig },
         body: rawTimeout,
       });
       assert.equal(timeoutRes.status, 504);
+      // Confirmed-started 504 seals replay guard so exact retry returns 409 duplicate
+      assert.equal((await appC.request(`/v1/ingress/webhooks/${mintC.token}`, {
+        method: 'POST',
+        headers: { 'x-archway-signature': timeoutSig },
+        body: rawTimeout,
+      })).status, 409);
       const usageC = await (await appC.request('/v1/usage?days=7', { headers: auth('adminC') })).json() as {
         active_runs: number;
         day: { runs_started: number };
@@ -395,6 +402,136 @@ test('Phase 4 quotas, operator ceilings, start_failed refunds, step dedup, sched
         day: { runs_started: number };
       };
       assert.equal(usageEAfterPersist.day.runs_started, 2);
+
+      // Transient outage recovery (Fable Round-4 regression test):
+      // Connections, Poll, and Signed Webhook retries reclaim uncertain_start WITHOUT dropping events
+      // and WITHOUT double-charging quota (and preserve original started_at on repeated failed retries).
+      const orgF = `p4f_${suffix}`;
+      let orgFClock = fixedNow;
+      let orgFMode: 'reset' | 'ok' | 'alreadyExists' = 'reset';
+      const appF = createApp({
+        pool,
+        authResolver: createStaticTokenAuthResolver({
+          adminF: { orgId: orgF, actorId: 'frank', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+        }),
+        ingressResolver: slug => slug === orgF ? { orgId: orgF, webhookSecret } : null,
+        webhookSecretResolver: ref => ref === 'env:p4-wh' ? webhookSecret : null,
+        internalAuthSecret: internalSecret,
+        nowSec: () => orgFClock,
+        workflowStarter: {
+          async startWorkflow(req) {
+            if (orgFMode === 'reset') throw new TypeError('fetch failed');
+            if (orgFMode === 'alreadyExists') return { workflowId: req.workflowId, runId: 'temporal-already-started', alreadyExists: true };
+            return { workflowId: req.workflowId, runId: `temporal-recovered-${orgFClock}`, alreadyExists: false };
+          },
+        },
+      });
+      const connFlow = {
+        schema: 'archway.flows.definition.v1',
+        slug: 'conn-retry-flow',
+        title: 'Connections Retry Flow',
+        tenant: { connectProfileSlug: 'store-primary' },
+        trigger: { id: 'start', type: 'connections_event', eventName: 'order_created' },
+        nodes: [{ id: 'done', type: 'noop' }],
+        edges: [{ from: 'start', port: 'out', to: 'done' }],
+      };
+      const pollFlow = {
+        schema: 'archway.flows.definition.v1',
+        slug: 'poll-retry-flow',
+        title: 'Poll Retry Flow',
+        tenant: { connectProfileSlug: 'store-primary' },
+        trigger: { id: 'start', type: 'manual' },
+        nodes: [{ id: 'done', type: 'noop' }],
+        edges: [{ from: 'start', port: 'out', to: 'done' }],
+      };
+      const packF = buildFlowsConfigEnvelope({ flows: [hookFlow, connFlow, pollFlow] });
+      const planF = await (await appF.request('/v1/config/plan', { method: 'POST', headers: auth('adminF'), body: JSON.stringify({ config: packF }) })).json() as { before_revision: string; plan_hash: string };
+      assert.equal((await appF.request('/v1/config/apply', { method: 'POST', headers: auth('adminF'), body: JSON.stringify({ config: packF, dry_run: false, expected_revision: planF.before_revision, plan_hash: planF.plan_hash }) })).status, 200);
+      const mintF = await (await appF.request(`/v1/flows/${hookFlow.slug}/webhook-token`, { method: 'POST', headers: auth('adminF'), body: JSON.stringify({ webhook_secret_ref: 'env:p4-wh' }) })).json() as { token: string };
+
+      // (a) Connections event fails with fetch failed (worker restart) -> 503, then retry delivers cleanly (202 accepted) with 1 quota unit!
+      const connEvt1 = JSON.stringify({ event_id: 'evt_conn_recover_01', event_name: 'order_created', properties: { total: 100 } });
+      orgFMode = 'reset';
+      const connFail1 = await appF.request(`/v1/ingress/connections/${orgF}`, {
+        method: 'POST',
+        headers: { 'x-archway-signature': signWebhookBody(connEvt1, webhookSecret, orgFClock) },
+        body: connEvt1,
+      });
+      assert.equal(connFail1.status, 503);
+      orgFClock += 5;
+      orgFMode = 'ok';
+      const connOk1 = await appF.request(`/v1/ingress/connections/${orgF}`, {
+        method: 'POST',
+        headers: { 'x-archway-signature': signWebhookBody(connEvt1, webhookSecret, orgFClock) },
+        body: connEvt1,
+      });
+      assert.equal(connOk1.status, 202);
+      assert.equal((await connOk1.json() as { status: string }).status, 'accepted');
+      const connRun1 = await admin.query<{ status: string; error_summary: string | null }>("SELECT status,error_summary FROM fl_runs WHERE org_id=$1 AND trigger_event_id='evt_conn_recover_01'", [orgF]);
+      assert.equal(connRun1.rows[0]?.status, 'running');
+      assert.equal(connRun1.rows[0]?.error_summary, null);
+
+      // (b) Connections event fails with fetch failed, retry gets alreadyExists=true -> heals row & returns duplicate, 1 quota unit!
+      const connEvt2 = JSON.stringify({ event_id: 'evt_conn_recover_02', event_name: 'order_created', properties: { total: 200 } });
+      orgFMode = 'reset';
+      assert.equal((await appF.request(`/v1/ingress/connections/${orgF}`, {
+        method: 'POST',
+        headers: { 'x-archway-signature': signWebhookBody(connEvt2, webhookSecret, orgFClock) },
+        body: connEvt2,
+      })).status, 503);
+      orgFClock += 5;
+      orgFMode = 'alreadyExists';
+      const connDup2 = await appF.request(`/v1/ingress/connections/${orgF}`, {
+        method: 'POST',
+        headers: { 'x-archway-signature': signWebhookBody(connEvt2, webhookSecret, orgFClock) },
+        body: connEvt2,
+      });
+      assert.equal(connDup2.status, 202);
+      assert.equal((await connDup2.json() as { status: string }).status, 'duplicate');
+      const connRun2 = await admin.query<{ status: string; run_id: string; error_summary: string | null }>("SELECT status,run_id,error_summary FROM fl_runs WHERE org_id=$1 AND trigger_event_id='evt_conn_recover_02'", [orgF]);
+      assert.equal(connRun2.rows[0]?.status, 'running');
+      assert.equal(connRun2.rows[0]?.run_id, 'temporal-already-started');
+      assert.equal(connRun2.rows[0]?.error_summary, null);
+
+      // (c) Signed webhook fails with fetch failed -> 504 -> retry with SAME signature succeeds (202) -> 3rd gets 409!
+      const whRetryRaw = JSON.stringify({ event: 'worker-restart-retry' });
+      const whRetrySig = signWebhookBody(whRetryRaw, webhookSecret, orgFClock);
+      orgFMode = 'reset';
+      assert.equal((await appF.request(`/v1/ingress/webhooks/${mintF.token}`, {
+        method: 'POST',
+        headers: { 'x-archway-signature': whRetrySig },
+        body: whRetryRaw,
+      })).status, 504);
+      orgFClock += 5;
+      orgFMode = 'ok';
+      assert.equal((await appF.request(`/v1/ingress/webhooks/${mintF.token}`, {
+        method: 'POST',
+        headers: { 'x-archway-signature': whRetrySig },
+        body: whRetryRaw,
+      })).status, 202);
+      assert.equal((await appF.request(`/v1/ingress/webhooks/${mintF.token}`, {
+        method: 'POST',
+        headers: { 'x-archway-signature': whRetrySig },
+        body: whRetryRaw,
+      })).status, 409);
+
+      // (d) Poll trigger fails with fetch failed -> 503 (cursor NOT advanced) -> retry succeeds (202, cursor advances)!
+      const pollBody = JSON.stringify({ items: [{ key: 'item-1', payload: { x: 1 } }], nextCursor: 'cur-2' });
+      orgFMode = 'reset';
+      assert.equal((await appF.request(`/v1/triggers/poll/${pollFlow.slug}`, { method: 'POST', headers: auth('adminF'), body: pollBody })).status, 503);
+      orgFClock += 5;
+      orgFMode = 'ok';
+      const pollOk = await appF.request(`/v1/triggers/poll/${pollFlow.slug}`, { method: 'POST', headers: auth('adminF'), body: pollBody });
+      assert.equal(pollOk.status, 202);
+      const pollJson = await pollOk.json() as { cursor: string; started: Array<{ key: string }> };
+      assert.equal(pollJson.cursor, 'cur-2');
+      assert.equal(pollJson.started.length, 1);
+
+      // Exact quota accounting across all 4 recovered triggers: 4 runs_started (zero double-charging, zero lost events!)
+      const usageF = await (await appF.request('/v1/usage?days=7', { headers: auth('adminF') })).json() as {
+        day: { runs_started: number };
+      };
+      assert.equal(usageF.day.runs_started, 4);
 
       // Stale pending run (>300s) is reaped and refunded when daily quota is exhausted even if concurrency slots remain
       const orgD = `p4d_${suffix}`;

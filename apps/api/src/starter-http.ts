@@ -12,6 +12,7 @@ export class WorkflowBridgeError extends Error {
     message: string,
     public readonly status: number,
     public readonly confirmedNotStarted: boolean,
+    public readonly confirmedStarted = false,
   ) {
     super(message);
     this.name = 'WorkflowBridgeError';
@@ -35,15 +36,16 @@ export class HttpWorkflowStarter implements WorkflowStarter {
     if (!response.ok) {
       const startedHeader = response.headers.get('x-archway-workflow-started');
       const notStartedHeader = response.headers.get('x-archway-workflow-not-started');
+      const confirmedStarted = startedHeader === '1';
       let confirmedNotStarted = false;
-      if (startedHeader === '1') {
+      if (confirmedStarted) {
         confirmedNotStarted = false;
       } else if (notStartedHeader === '1') {
         confirmedNotStarted = true;
       } else {
         confirmedNotStarted = response.status === 400 || response.status === 401 || response.status === 403 || response.status === 413;
       }
-      throw new WorkflowBridgeError(`Workflow bridge returned HTTP ${response.status}`, response.status, confirmedNotStarted);
+      throw new WorkflowBridgeError(`Workflow bridge returned HTTP ${response.status}`, response.status, confirmedNotStarted, confirmedStarted);
     }
     return response;
   }

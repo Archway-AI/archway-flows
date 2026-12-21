@@ -108,18 +108,18 @@ test('HTTP starter classifies ambiguous 5xx and headerless errors fail-closed', 
     orgId: 'org', workflowId: 'org:slug:1', flowId: 'flow', flowSlug: 'slug',
     flowVersionId: 'version', runRecordId: 'rec', triggerEventId: 'evt', event: {},
   };
-  const cases: Array<{ status: number; headers?: Record<string, string>; expected: boolean }> = [
-    { status: 502, expected: false },
-    { status: 503, expected: false },
-    { status: 504, expected: false },
-    { status: 422, expected: false },
-    { status: 422, headers: { 'x-archway-workflow-not-started': '1' }, expected: true },
-    { status: 400, expected: true },
-    { status: 401, expected: true },
-    { status: 403, expected: true },
-    { status: 413, expected: true },
-    { status: 403, headers: { 'x-archway-workflow-started': '1' }, expected: false },
-    { status: 504, headers: { 'x-archway-workflow-started': '1' }, expected: false },
+  const cases: Array<{ status: number; headers?: Record<string, string>; expected: boolean; started?: boolean }> = [
+    { status: 502, expected: false, started: false },
+    { status: 503, expected: false, started: false },
+    { status: 504, expected: false, started: false },
+    { status: 422, expected: false, started: false },
+    { status: 422, headers: { 'x-archway-workflow-not-started': '1' }, expected: true, started: false },
+    { status: 400, expected: true, started: false },
+    { status: 401, expected: true, started: false },
+    { status: 403, expected: true, started: false },
+    { status: 413, expected: true, started: false },
+    { status: 403, headers: { 'x-archway-workflow-started': '1' }, expected: false, started: true },
+    { status: 504, headers: { 'x-archway-workflow-started': '1' }, expected: false, started: true },
   ];
   for (const tc of cases) {
     const starter = new HttpWorkflowStarter({
@@ -129,7 +129,11 @@ test('HTTP starter classifies ambiguous 5xx and headerless errors fail-closed', 
     });
     await assert.rejects(
       starter.startWorkflow(req),
-      (err: unknown) => err instanceof WorkflowBridgeError && err.status === tc.status && err.confirmedNotStarted === tc.expected,
+      (err: unknown) =>
+        err instanceof WorkflowBridgeError &&
+        err.status === tc.status &&
+        err.confirmedNotStarted === tc.expected &&
+        err.confirmedStarted === (tc.started ?? false),
     );
   }
 });
