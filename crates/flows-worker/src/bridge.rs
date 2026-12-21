@@ -40,9 +40,16 @@ use crate::{
 type Error = Box<dyn std::error::Error + Send + Sync>;
 // Use Temporal's Send run marker for HTTP handlers. The workflow state owns a local cancellation token.
 type RunMarker = <FlowRun as temporalio_workflow::common::HasWorkflowDefinition>::Run;
+#[derive(Debug)]
 struct BridgeErr {
     status: StatusCode,
     started_header: Option<(&'static str, &'static str)>,
+}
+
+impl PartialEq<StatusCode> for BridgeErr {
+    fn eq(&self, other: &StatusCode) -> bool {
+        self.status == *other
+    }
 }
 
 impl From<StatusCode> for BridgeErr {
@@ -63,7 +70,8 @@ impl axum::response::IntoResponse for BridgeErr {
     }
 }
 
-type Response = Result<Json<Value>, BridgeErr>;
+type Response = Result<Json<Value>, StatusCode>;
+type StartResponse = Result<Json<Value>, BridgeErr>;
 
 fn status_err(status: StatusCode) -> BridgeErr {
     BridgeErr::from(status)
@@ -173,7 +181,7 @@ async fn start(
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     body: Bytes,
-) -> Response {
+) -> StartResponse {
     let req: StartRequest = bridge.decode(uri.path(), &headers, &body)?;
     start_workflow(&bridge, &headers, req, None).await
 }
@@ -192,11 +200,15 @@ async fn start_sync(
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     body: Bytes,
-) -> Response {
+) -> StartResponse {
     let req: SyncRequest = bridge.decode(uri.path(), &headers, &body)?;
     let timeout_ms = req.timeout_ms.unwrap_or(10_000).min(30_000);
     if timeout_ms == 0 {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(status_err_with_header(
+            StatusCode::BAD_REQUEST,
+            "x-archway-workflow-not-started",
+            "1",
+        ));
     }
     start_workflow(
         &bridge,
@@ -212,7 +224,7 @@ async fn start_workflow(
     headers: &HeaderMap,
     req: StartRequest,
     sync_timeout: Option<Duration>,
-) -> Response {
+) -> StartResponse {
     let org_id = signal_org(headers, Some(req.org_id)).map_err(status_err)?;
     if [
         &req.workflow_id,
