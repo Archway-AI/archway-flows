@@ -156,9 +156,13 @@ mod tests {
             );
         }
         assert_eq!(
-            WebhookResponse::evaluate(json!({"status":100}).as_object().unwrap(), &Value::Null, 100)
-                .unwrap()
-                .status,
+            WebhookResponse::evaluate(
+                json!({"status":100}).as_object().unwrap(),
+                &Value::Null,
+                100
+            )
+            .unwrap()
+            .status,
             100
         );
         let config = json!({"body":{"$expr":"trigger.response"}});
