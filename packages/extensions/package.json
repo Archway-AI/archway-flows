@@ -5,12 +5,24 @@
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
-  "exports": { ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" } },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
   "scripts": {
     "build": "tsc -b",
     "typecheck": "tsc -b && tsc -p tsconfig.test.json --noEmit",
     "test": "pnpm run build && node --test test/*.test.ts"
   },
-  "dependencies": { "@archwayai/flows-config": "workspace:*", "zod": "^3.24.4" },
-  "devDependencies": { "@types/node": "^22.15.0", "typescript": "^5.8.0" }
+  "dependencies": {
+    "@archwayai/flows-config": "workspace:*",
+    "zod": "^3.24.4"
+  },
+  "devDependencies": {
+    "@archwayai/flows-kernel-wasm": "workspace:*",
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.0"
+  }
 }

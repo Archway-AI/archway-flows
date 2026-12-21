@@ -2,21 +2,132 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { validateFlowDefinition } from '@archwayai/flows-config';
-import { BUILTIN_ESTATE_MANIFESTS, createEstateExtensionRegistry, ExtensionRegistry, validateExtensionManifest } from '../dist/index.js';
-import { matchesJsonSchema, validateJsonSchema } from '../dist/json-schema.js';
+import {
+  BUILTIN_ESTATE_MANIFESTS, CAMPAIGNS_EXTENSION_MANIFEST, CONVERT_EXTENSION_MANIFEST,
+  HELPDESK_EXTENSION_MANIFEST, createEstateExtensionRegistry, ExtensionRegistry,
+  validateExtensionManifest, validateFlowExtensionManifest,
+} from '../dist/index.js';
+import { isObject, matchesJsonSchema, validateJsonSchema } from '../dist/json-schema.js';
 
 const copy = <T>(value: T): T => structuredClone(value);
 const commerce = BUILTIN_ESTATE_MANIFESTS[0];
 
 test('estate manifests validate and hash is independent of object key order', () => {
   for (const original of BUILTIN_ESTATE_MANIFESTS) {
-    const a = validateExtensionManifest(original);
+    const a = validateFlowExtensionManifest(original);
     assert.equal(a.ok, true, JSON.stringify(a));
     const reordered = Object.fromEntries(Object.entries(original).reverse());
     const b = validateExtensionManifest(reordered);
     assert.ok(a.ok && b.ok);
     assert.equal(a.manifest_sha256, b.manifest_sha256);
     assert.deepEqual(a.findings, []);
+  }
+});
+
+test('Campaigns, Convert and Helpdesk register their refresh queries and action policies', () => {
+  const registry = createEstateExtensionRegistry();
+  const manifests = [CAMPAIGNS_EXTENSION_MANIFEST, CONVERT_EXTENSION_MANIFEST, HELPDESK_EXTENSION_MANIFEST];
+  assert.deepEqual(BUILTIN_ESTATE_MANIFESTS.slice(3), manifests);
+  assert.deepEqual(manifests.flatMap(m => m.triggers.map(t => [t.eventName, t.refreshQueryId])), [
+    ['campaign_sent', 'campaigns.get_campaign'],
+    ['deliverability_alert', 'campaigns.get_campaign'],
+    ['segment_threshold_crossed', 'campaigns.get_segment_stats'],
+    ['experiment_significant', 'convert.get_experiment'],
+    ['guardrail_breached', 'convert.get_experiment'],
+    ['rollout_completed', 'convert.get_experiment'],
+    ['ticket_created', 'helpdesk.get_ticket'],
+    ['sla_breach_imminent', 'helpdesk.get_ticket'],
+    ['vip_escalation', 'helpdesk.get_ticket'],
+  ]);
+  for (const manifest of registry.listManifests()) {
+    for (const query of manifest.queries) assert.equal(query.sideEffects, 'none', query.id);
+  }
+  const tools = registry.exportConnectToolDescriptors();
+  for (const manifest of manifests) {
+    for (const trigger of manifest.triggers) assert.equal(trigger.id, `${manifest.appSlug}.${trigger.eventName}`);
+    for (const tool of [...manifest.queries, ...manifest.actions]) {
+      assert.equal(tool.toolOrOperation, tool.id.replace('.', '_'));
+      assert.equal(tools[tool.toolOrOperation]?.extensionId, tool.id);
+    }
+  }
+  assert.deepEqual(manifests.flatMap(m => m.actions.map(a => [a.id, a.sideEffects, a.defaultRisk])), [
+    ['campaigns.trigger_transactional', 'non_idempotent', 'standard'],
+    ['campaigns.pause_campaign', 'idempotent', 'high'],
+    ['campaigns.enroll_journey', 'non_idempotent', 'standard'],
+    ['convert.pause_experiment', 'idempotent', 'high'],
+    ['convert.promote_winner', 'non_idempotent', 'high'],
+    ['convert.notify_owner', 'non_idempotent', 'standard'],
+    ['helpdesk.add_internal_note', 'non_idempotent', 'standard'],
+    ['helpdesk.tag_ticket', 'idempotent', 'standard'],
+    ['helpdesk.assign_queue', 'idempotent', 'standard'],
+    ['helpdesk.send_reply', 'non_idempotent', 'high'],
+  ]);
+  assert.deepEqual(tools.helpdesk_add_internal_note?.inputSchema.required, ['ticket_id', 'note']);
+  assert.deepEqual(tools.helpdesk_send_reply?.inputSchema.required, ['ticket_id', 'reply_text']);
+});
+
+test('Campaigns, Convert and Helpdesk enforce pause reasons and text limits', () => {
+  const registry = createEstateExtensionRegistry();
+  for (const [action, id] of [
+    ['campaigns.pause_campaign', 'campaign_id'],
+    ['convert.pause_experiment', 'experiment_id'],
+  ] as const) {
+    const { inputSchema } = registry.getAction(action)!;
+    for (const reason of ['deliverability_alert', 'guardrail_breached', 'manual']) {
+      assert.ok(matchesJsonSchema({ [id]: 'id_1', reason }, inputSchema), action);
+    }
+    assert.equal(matchesJsonSchema({ [id]: 'id_1', reason: 'other' }, inputSchema), false, action);
+  }
+  for (const [action, target, field, limit] of [
+    ['convert.notify_owner', { experiment_id: 'exp_1' }, 'message', 500],
+    ['helpdesk.add_internal_note', { ticket_id: 'ticket_1' }, 'note', 2000],
+    ['helpdesk.send_reply', { ticket_id: 'ticket_1' }, 'reply_text', 4000],
+  ] as const) {
+    const { inputSchema } = registry.getAction(action)!;
+    const text = 'x'.repeat(limit);
+    assert.ok(matchesJsonSchema({ ...target, [field]: text }, inputSchema), action);
+    assert.equal(matchesJsonSchema({ ...target, [field]: text + 'x' }, inputSchema), false, action);
+  }
+});
+
+test('estate schemas enforce closed objects, ID limits, nonnegative counts and basis point ranges', () => {
+  function inspect(schema: unknown, app: string): void {
+    if (!isObject(schema)) return;
+    if (schema.type === 'object') assert.equal(schema.additionalProperties, false);
+    if (isObject(schema.properties)) {
+      for (const [key, property] of Object.entries(schema.properties)) {
+        assert.ok(isObject(property));
+        if (key.endsWith('_bps')) {
+          for (const value of [0, 10000]) assert.ok(matchesJsonSchema(value, property), key);
+          for (const value of [-1, 0.5, 10001]) assert.equal(matchesJsonSchema(value, property), false, key);
+        }
+        if (key.endsWith('_count')) {
+          assert.ok(matchesJsonSchema(0, property), key);
+          for (const value of [-1, 0.5]) assert.equal(matchesJsonSchema(value, property), false, key);
+        }
+        if (key.endsWith('_id') && ['campaigns', 'convert', 'helpdesk'].includes(app)) {
+          assert.ok(matchesJsonSchema('x'.repeat(128), property), key);
+          assert.equal(matchesJsonSchema('x'.repeat(129), property), false, key);
+        }
+        inspect(property, app);
+      }
+    }
+    inspect(schema.items, app);
+  }
+  for (const manifest of BUILTIN_ESTATE_MANIFESTS) {
+    for (const trigger of manifest.triggers) inspect(trigger.propertiesSchema, manifest.appSlug);
+    for (const tool of [...manifest.queries, ...manifest.actions]) {
+      inspect(tool.inputSchema, manifest.appSlug);
+      inspect(tool.outputSchema, manifest.appSlug);
+    }
+  }
+  const alert = createEstateExtensionRegistry().getTriggerByEventName('deliverability_alert')!;
+  assert.ok(isObject(alert.samplePayload));
+  for (const key of ['bounce_rate_bps', 'complaint_rate_bps', 'threshold_bps']) {
+    assert.ok(Number.isSafeInteger(alert.samplePayload[key]), key);
+    const incomplete: Record<string, unknown> = { ...alert.samplePayload };
+    delete incomplete[key];
+    assert.equal(matchesJsonSchema(incomplete, alert.propertiesSchema), false, key);
   }
 });
 
@@ -74,11 +185,11 @@ test('JSON Schema matching enforces scalar, object, array and prototype constrai
 
 test('registry exports isolated metadata and detects cross-app collisions', () => {
   const registry = createEstateExtensionRegistry();
-  assert.equal(registry.listManifests().length,3);
+  assert.equal(registry.listManifests().length, 6);
   assert.equal(registry.getTriggerByEventName('order_created')?.refreshQueryId,'commerce.get_order');
   assert.ok(registry.getAction('reviews.publish_review'));
   assert.equal(registry.getPicker('commerce.locations')?.labelPath,'name');
-  assert.equal(registry.exportPaletteMetadata().triggers.length,9);
+  assert.equal(registry.exportPaletteMetadata().triggers.length, 19);
   const tools = registry.exportConnectToolDescriptors();
   assert.equal(tools.commerce_get_order?.kind,'query');
   assert.equal(registry.exportKernelToolSchemas().commerce_get_order?.name,'commerce_get_order');

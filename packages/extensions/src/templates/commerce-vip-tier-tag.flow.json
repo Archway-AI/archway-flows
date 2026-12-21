@@ -1,0 +1,143 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "commerce-vip-tier-tag",
+  "title": "Tag paid orders by spend tier",
+  "description": "Tag orders as platinum at 50,000 cents, gold at 20,000 cents or standard below that.",
+  "tenant": {
+    "connectProfileSlug": "store-primary"
+  },
+  "trigger": {
+    "id": "on_event",
+    "type": "connections_event",
+    "eventName": "order_paid",
+    "idempotencyKey": {
+      "$expr": "trigger.event_id"
+    }
+  },
+  "nodes": [
+    {
+      "id": "spend_tier",
+      "type": "switch",
+      "cases": [
+        {
+          "port": "platinum",
+          "condition": {
+            "op": "gte",
+            "path": "trigger.properties.total_cents",
+            "value": 50000
+          }
+        },
+        {
+          "port": "gold",
+          "condition": {
+            "op": "gte",
+            "path": "trigger.properties.total_cents",
+            "value": 20000
+          }
+        }
+      ]
+    },
+    {
+      "id": "tag_platinum",
+      "type": "connect_tool",
+      "tool": "commerce_add_order_tag",
+      "schemaHash": "sha256:39927eb135b3733d58e54648792f72c52ad988bf824277a27576d38d8ea8f574",
+      "sideEffects": "idempotent",
+      "args": {
+        "order_id": {
+          "$expr": "trigger.properties.order_id"
+        },
+        "tag": "spend-platinum"
+      }
+    },
+    {
+      "id": "tag_gold",
+      "type": "connect_tool",
+      "tool": "commerce_add_order_tag",
+      "schemaHash": "sha256:39927eb135b3733d58e54648792f72c52ad988bf824277a27576d38d8ea8f574",
+      "sideEffects": "idempotent",
+      "args": {
+        "order_id": {
+          "$expr": "trigger.properties.order_id"
+        },
+        "tag": "spend-gold"
+      }
+    },
+    {
+      "id": "tag_standard",
+      "type": "connect_tool",
+      "tool": "commerce_add_order_tag",
+      "schemaHash": "sha256:39927eb135b3733d58e54648792f72c52ad988bf824277a27576d38d8ea8f574",
+      "sideEffects": "idempotent",
+      "args": {
+        "order_id": {
+          "$expr": "trigger.properties.order_id"
+        },
+        "tag": "spend-standard"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "on_event",
+      "port": "out",
+      "to": "spend_tier"
+    },
+    {
+      "from": "spend_tier",
+      "port": "platinum",
+      "to": "tag_platinum"
+    },
+    {
+      "from": "spend_tier",
+      "port": "gold",
+      "to": "tag_gold"
+    },
+    {
+      "from": "spend_tier",
+      "port": "default",
+      "to": "tag_standard"
+    }
+  ],
+  "pinData": {
+    "on_event": {
+      "event_id": "evt_order_paid_4821",
+      "properties": {
+        "order_id": "ord_123",
+        "order_number": "1001",
+        "total_cents": 61000,
+        "currency": "USD",
+        "financial_status": "paid",
+        "fulfillment_status": "unfulfilled",
+        "risk_level": "low",
+        "tags": [],
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z"
+      }
+    }
+  },
+  "ui": {
+    "positions": {
+      "on_event": {
+        "x": 0,
+        "y": 200
+      },
+      "spend_tier": {
+        "x": 320,
+        "y": 200
+      },
+      "tag_platinum": {
+        "x": 640,
+        "y": 20
+      },
+      "tag_gold": {
+        "x": 640,
+        "y": 200
+      },
+      "tag_standard": {
+        "x": 640,
+        "y": 380
+      }
+    }
+  }
+}

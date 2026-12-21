@@ -1,0 +1,156 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "ops-webhook-sync-enrichment",
+  "title": "Enrich a signed webhook request",
+  "description": "Normalize the warehouse code and look up its shipping region only if the code is allowed. Configure the warehouse allowlist and signing reference when provisioning the webhook.",
+  "tenant": {
+    "connectProfileSlug": "store-primary"
+  },
+  "trigger": {
+    "id": "on_webhook",
+    "type": "webhook",
+    "webhookSecretRef": {
+      "$secretRef": "vault:webhooks/ops-sync-signing"
+    }
+  },
+  "nodes": [
+    {
+      "id": "normalize",
+      "type": "transform",
+      "output": {
+        "warehouse_code": {
+          "$expr": "upper(trigger.warehouse_code)"
+        },
+        "request_id": {
+          "$expr": "trigger.request_id"
+        }
+      }
+    },
+    {
+      "id": "allowed_warehouse",
+      "type": "branch",
+      "condition": {
+        "op": "in",
+        "path": "steps.normalize.output.warehouse_code",
+        "values": [
+          "PDX"
+        ]
+      }
+    },
+    {
+      "id": "lookup_warehouse",
+      "type": "http_request",
+      "method": "GET",
+      "url": "https://logistics.example.com/v1/warehouse",
+      "headers": {
+        "Authorization": {
+          "$secretRef": "vault:logistics/lookup-authorization"
+        },
+        "X-Warehouse-Code": {
+          "$expr": "steps.normalize.output.warehouse_code"
+        }
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "respond",
+      "type": "respond_to_webhook",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "request_id": {
+          "$expr": "steps.normalize.output.request_id"
+        },
+        "warehouse_code": {
+          "$expr": "steps.normalize.output.warehouse_code"
+        },
+        "region": {
+          "$expr": "steps.lookup_warehouse.output.body.region"
+        }
+      }
+    },
+    {
+      "id": "invalid_warehouse",
+      "type": "respond_to_webhook",
+      "status": 400,
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "error": "Invalid warehouse code"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "on_webhook",
+      "port": "out",
+      "to": "normalize"
+    },
+    {
+      "from": "normalize",
+      "port": "out",
+      "to": "allowed_warehouse"
+    },
+    {
+      "from": "allowed_warehouse",
+      "port": "true",
+      "to": "lookup_warehouse"
+    },
+    {
+      "from": "allowed_warehouse",
+      "port": "false",
+      "to": "invalid_warehouse"
+    },
+    {
+      "from": "lookup_warehouse",
+      "port": "out",
+      "to": "respond"
+    }
+  ],
+  "pinData": {
+    "on_webhook": {
+      "request_id": "req_8402",
+      "warehouse_code": "pdx"
+    },
+    "lookup_warehouse": {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": {
+        "region": "US-West"
+      }
+    }
+  },
+  "ui": {
+    "positions": {
+      "on_webhook": {
+        "x": 0,
+        "y": 200
+      },
+      "normalize": {
+        "x": 320,
+        "y": 200
+      },
+      "allowed_warehouse": {
+        "x": 640,
+        "y": 200
+      },
+      "lookup_warehouse": {
+        "x": 960,
+        "y": 200
+      },
+      "respond": {
+        "x": 1280,
+        "y": 200
+      },
+      "invalid_warehouse": {
+        "x": 960,
+        "y": 400
+      }
+    }
+  }
+}

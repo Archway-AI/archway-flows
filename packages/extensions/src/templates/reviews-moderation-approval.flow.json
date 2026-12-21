@@ -1,0 +1,199 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "reviews-moderation-approval",
+  "title": "Review a day-three moderation flag",
+  "description": "Ask a moderator to confirm evidence of a fake or incentivized review under 16 CFR 465.7 before hiding it. If approval is rejected or expires, alert the moderation team.",
+  "tenant": {
+    "connectProfileSlug": "store-primary"
+  },
+  "trigger": {
+    "id": "on_event",
+    "type": "connections_event",
+    "eventName": "moderation_flagged_day_3",
+    "idempotencyKey": {
+      "$expr": "trigger.event_id"
+    }
+  },
+  "nodes": [
+    {
+      "id": "refresh_review",
+      "type": "refresh_entity",
+      "tool": "reviews_get_review",
+      "schemaHash": "sha256:66b4790c33927eebe7f6a40fe170243826373f28642cc8ca12eabe6f69502550",
+      "sideEffects": "none",
+      "args": {
+        "review_id": {
+          "$expr": "trigger.properties.review_id"
+        }
+      }
+    },
+    {
+      "id": "needs_moderation",
+      "type": "branch",
+      "condition": {
+        "op": "and",
+        "children": [
+          {
+            "op": "eq",
+            "path": "steps.refresh_review.output.alert_status",
+            "value": "pending"
+          },
+          {
+            "op": "neq",
+            "path": "steps.refresh_review.output.status",
+            "value": "hidden"
+          }
+        ]
+      }
+    },
+    {
+      "id": "approve_hide",
+      "type": "approval",
+      "ledgerAction": "reviews.hide.review",
+      "governedTool": "reviews_hide_review",
+      "governedSchemaHash": "sha256:d0eab87fa554e0b2c83e9037bcdb56be6b81d470f0b440d2c6e6d927b20b8fe6",
+      "governedArgs": {
+        "review_id": {
+          "$expr": "trigger.properties.review_id"
+        },
+        "moderation_reason_code": "fake_or_incentivized"
+      },
+      "risk": "high",
+      "target": {
+        "$expr": "trigger.properties.review_id"
+      },
+      "expiresInSec": 14400,
+      "input": {
+        "review_id": {
+          "$expr": "trigger.properties.review_id"
+        },
+        "moderation_reason_code": "fake_or_incentivized",
+        "alert_id": {
+          "$expr": "trigger.properties.alert_id"
+        },
+        "reason_code": {
+          "$expr": "trigger.properties.reason_code"
+        },
+        "instructions": "Confirm the alert is still pending, the review is not hidden and the evidence supports this reason. Reject if the reason is unverified or based on rating alone."
+      }
+    },
+    {
+      "id": "hide_review",
+      "type": "connect_tool",
+      "tool": "reviews_hide_review",
+      "schemaHash": "sha256:d0eab87fa554e0b2c83e9037bcdb56be6b81d470f0b440d2c6e6d927b20b8fe6",
+      "sideEffects": "non_idempotent",
+      "args": {
+        "review_id": {
+          "$expr": "trigger.properties.review_id"
+        },
+        "moderation_reason_code": "fake_or_incentivized"
+      },
+      "idempotencyKey": {
+        "$expr": "steps.approve_hide.output.warrant.actionId"
+      },
+      "warrantRef": {
+        "$expr": "steps.approve_hide.output.warrant"
+      }
+    },
+    {
+      "id": "notify_moderators",
+      "type": "connect_tool",
+      "tool": "slack_postMessage",
+      "schemaHash": "sha256:ee623f4098f7c59f50bd8b3a6d2a790606016d99b2b676cc76df62fd2acb9fbb",
+      "sideEffects": "idempotent",
+      "args": {
+        "channel": "#ops-moderation",
+        "text": {
+          "$expr": "concat('The request to hide review ', trigger.properties.review_id, ' was ', steps.approve_hide.output.decision, '. Follow up on alert ', trigger.properties.alert_id, '.')"
+        }
+      },
+      "idempotencyKey": {
+        "$expr": "concat('notify_moderators:', trigger.event_id)"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "on_event",
+      "port": "out",
+      "to": "refresh_review"
+    },
+    {
+      "from": "refresh_review",
+      "port": "out",
+      "to": "needs_moderation"
+    },
+    {
+      "from": "needs_moderation",
+      "port": "true",
+      "to": "approve_hide"
+    },
+    {
+      "from": "approve_hide",
+      "port": "approved",
+      "to": "hide_review"
+    },
+    {
+      "from": "approve_hide",
+      "port": "rejected",
+      "to": "notify_moderators"
+    },
+    {
+      "from": "approve_hide",
+      "port": "expired",
+      "to": "notify_moderators"
+    }
+  ],
+  "pinData": {
+    "on_event": {
+      "event_id": "evt_moderation_flagged_day_3_4821",
+      "properties": {
+        "alert_id": "alert_123",
+        "review_id": "review_123",
+        "product_id": "product_123",
+        "store_id": "store_123",
+        "moderation_status": "pending",
+        "reason_code": "suspected_incentive",
+        "created_at": "2026-01-01T00:00:00Z",
+        "flagged_days": 3
+      }
+    },
+    "refresh_review": {
+      "review_id": "review_123",
+      "product_id": "product_123",
+      "rating": 5,
+      "status": "pending",
+      "alert_status": "pending",
+      "created_at": "2026-01-01T00:00:00Z"
+    }
+  },
+  "ui": {
+    "positions": {
+      "on_event": {
+        "x": 0,
+        "y": 200
+      },
+      "refresh_review": {
+        "x": 320,
+        "y": 200
+      },
+      "needs_moderation": {
+        "x": 640,
+        "y": 200
+      },
+      "approve_hide": {
+        "x": 960,
+        "y": 200
+      },
+      "hide_review": {
+        "x": 1280,
+        "y": 200
+      },
+      "notify_moderators": {
+        "x": 1280,
+        "y": 400
+      }
+    }
+  }
+}

@@ -43,6 +43,7 @@ export function validateExtensionManifest(raw: unknown): ExtensionValidationResu
   for (const picker of manifest.pickers) if (!queries.has(picker.queryId)) findings.push({ path: '$.pickers.queryId', message: 'Unknown query' });
   return findings.length ? { ok: false, findings } : { ok: true, manifest, manifest_sha256: sha256Hex(canonical), findings: [] };
 }
+export const validateFlowExtensionManifest = validateExtensionManifest;
 export interface ConnectToolDescriptor extends PinnedConnectToolDescriptor { name: string; description: string; inputSchema: JsonSchema; outputSchema: JsonSchema; annotations: ToolAnnotations; schemaHash: string; appSlug: string; kind: 'query' | 'action'; extensionId: string; sideEffects: 'none' | 'idempotent' | 'non_idempotent'; defaultRisk: 'low' | 'standard' | 'high' }
 const compare = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0;
 export class ExtensionRegistry {

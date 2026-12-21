@@ -1,0 +1,218 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "convert-guardrail-auto-pause",
+  "title": "Pause a running experiment after a guardrail breach",
+  "description": "Check the experiment status, request approval to pause it and notify the owner of the outcome.",
+  "tenant": {
+    "connectProfileSlug": "store-primary"
+  },
+  "trigger": {
+    "id": "on_event",
+    "type": "connections_event",
+    "eventName": "guardrail_breached",
+    "idempotencyKey": {
+      "$expr": "trigger.event_id"
+    }
+  },
+  "nodes": [
+    {
+      "id": "get_experiment",
+      "type": "query",
+      "tool": "convert_get_experiment",
+      "schemaHash": "sha256:e98ae0a16ff09f5e31fd39987708e10a41909a4e90471142a1197a140e7b0ee9",
+      "sideEffects": "none",
+      "args": {
+        "experiment_id": {
+          "$expr": "trigger.properties.experiment_id"
+        }
+      }
+    },
+    {
+      "id": "still_running",
+      "type": "branch",
+      "condition": {
+        "op": "eq",
+        "path": "steps.get_experiment.output.status",
+        "value": "running"
+      }
+    },
+    {
+      "id": "approve_pause",
+      "type": "approval",
+      "ledgerAction": "convert.pause.experiment",
+      "governedTool": "convert_pause_experiment",
+      "governedSchemaHash": "sha256:942c77d5d2e6d8d766792180e55e40490ad1d04aa9091d56f2abf1cc8c333a20",
+      "governedArgs": {
+        "experiment_id": {
+          "$expr": "steps.get_experiment.output.experiment_id"
+        },
+        "reason": "guardrail_breached"
+      },
+      "risk": "high",
+      "target": {
+        "$expr": "steps.get_experiment.output.experiment_id"
+      },
+      "expiresInSec": 900,
+      "input": {
+        "experiment_id": {
+          "$expr": "steps.get_experiment.output.experiment_id"
+        },
+        "reason": "guardrail_breached",
+        "metric": {
+          "$expr": "trigger.properties.metric"
+        },
+        "observed_rate_bps": {
+          "$expr": "trigger.properties.observed_rate_bps"
+        },
+        "threshold_bps": {
+          "$expr": "trigger.properties.threshold_bps"
+        },
+        "sample_count": {
+          "$expr": "trigger.properties.sample_count"
+        }
+      }
+    },
+    {
+      "id": "pause_experiment",
+      "type": "connect_tool",
+      "tool": "convert_pause_experiment",
+      "schemaHash": "sha256:942c77d5d2e6d8d766792180e55e40490ad1d04aa9091d56f2abf1cc8c333a20",
+      "sideEffects": "idempotent",
+      "args": {
+        "experiment_id": {
+          "$expr": "steps.get_experiment.output.experiment_id"
+        },
+        "reason": "guardrail_breached"
+      },
+      "warrantRef": {
+        "$expr": "steps.approve_pause.output.warrant"
+      },
+      "idempotencyKey": {
+        "$expr": "steps.approve_pause.output.warrant.actionId"
+      }
+    },
+    {
+      "id": "notify_paused",
+      "type": "connect_tool",
+      "tool": "slack_postMessage",
+      "schemaHash": "sha256:ee623f4098f7c59f50bd8b3a6d2a790606016d99b2b676cc76df62fd2acb9fbb",
+      "sideEffects": "idempotent",
+      "args": {
+        "channel": "#ops-experiments",
+        "text": {
+          "$expr": "concat('Paused experiment ', steps.get_experiment.output.experiment_id, ' after guardrail breach approval.')"
+        }
+      },
+      "idempotencyKey": {
+        "$expr": "concat('notify_paused:', trigger.event_id)"
+      }
+    },
+    {
+      "id": "notify_declined",
+      "type": "connect_tool",
+      "tool": "convert_notify_owner",
+      "schemaHash": "sha256:1c3ae2c269198c8375fdc096b2ebee63b020b7a016ce6a31d99b39322409460f",
+      "sideEffects": "non_idempotent",
+      "args": {
+        "experiment_id": {
+          "$expr": "steps.get_experiment.output.experiment_id"
+        },
+        "message": {
+          "$expr": "concat('The request to pause ', steps.get_experiment.output.experiment_id, ' was ', steps.approve_pause.output.decision, '. Investigate the guardrail breach.')"
+        }
+      },
+      "idempotencyKey": {
+        "$expr": "concat('notify_declined:', trigger.event_id)"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "on_event",
+      "port": "out",
+      "to": "get_experiment"
+    },
+    {
+      "from": "get_experiment",
+      "port": "out",
+      "to": "still_running"
+    },
+    {
+      "from": "still_running",
+      "port": "true",
+      "to": "approve_pause"
+    },
+    {
+      "from": "approve_pause",
+      "port": "approved",
+      "to": "pause_experiment"
+    },
+    {
+      "from": "approve_pause",
+      "port": "rejected",
+      "to": "notify_declined"
+    },
+    {
+      "from": "approve_pause",
+      "port": "expired",
+      "to": "notify_declined"
+    },
+    {
+      "from": "pause_experiment",
+      "port": "out",
+      "to": "notify_paused"
+    }
+  ],
+  "pinData": {
+    "on_event": {
+      "event_id": "evt_guardrail_breached_4821",
+      "properties": {
+        "experiment_id": "experiment_123",
+        "metric": "checkout_error_rate",
+        "observed_rate_bps": 145,
+        "threshold_bps": 100,
+        "sample_count": 10000,
+        "occurred_at": "2026-01-01T12:00:00Z"
+      }
+    },
+    "get_experiment": {
+      "experiment_id": "experiment_123",
+      "status": "running"
+    },
+    "pause_experiment": {
+      "status": "paused"
+    }
+  },
+  "ui": {
+    "positions": {
+      "on_event": {
+        "x": 0,
+        "y": 200
+      },
+      "get_experiment": {
+        "x": 320,
+        "y": 200
+      },
+      "still_running": {
+        "x": 640,
+        "y": 200
+      },
+      "approve_pause": {
+        "x": 960,
+        "y": 200
+      },
+      "pause_experiment": {
+        "x": 1280,
+        "y": 200
+      },
+      "notify_paused": {
+        "x": 1600,
+        "y": 200
+      },
+      "notify_declined": {
+        "x": 1280,
+        "y": 400
+      }
+    }
+  }
+}

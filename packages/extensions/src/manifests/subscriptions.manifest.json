@@ -426,6 +426,54 @@
       },
       "sideEffects": "non_idempotent",
       "defaultRisk": "standard"
+    },
+    {
+      "id": "subscriptions.apply_retention_offer",
+      "title": "Apply Retention Offer",
+      "description": "Apply the approved retention offer and discount in the contract currency.",
+      "toolOrOperation": "subscriptions_apply_retention_offer",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "contract_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "offer_code": {
+            "type": "string",
+            "enum": [
+              "save_15_pct",
+              "pause_30_days",
+              "free_shipping_next"
+            ]
+          },
+          "discount_cents": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "contract_id",
+          "offer_code",
+          "discount_cents"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "non_idempotent",
+      "defaultRisk": "high"
     }
   ],
   "pickers": [

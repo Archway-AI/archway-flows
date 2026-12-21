@@ -1,0 +1,138 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "commerce-unfulfilled-sla-escalation",
+  "title": "Escalate orders still unfulfilled after 48 hours",
+  "description": "Refresh the paid order after two days. If fulfillment is still pending, add an internal note to the linked Helpdesk ticket.",
+  "tenant": {
+    "connectProfileSlug": "store-primary"
+  },
+  "trigger": {
+    "id": "on_event",
+    "type": "connections_event",
+    "eventName": "order_paid",
+    "idempotencyKey": {
+      "$expr": "trigger.event_id"
+    }
+  },
+  "nodes": [
+    {
+      "id": "wait_two_days",
+      "type": "wait",
+      "durationSec": 172800
+    },
+    {
+      "id": "refresh_order",
+      "type": "refresh_entity",
+      "tool": "commerce_get_order",
+      "schemaHash": "sha256:976328e0a37258ca90ed1f211a5b0a6378e97c06c97f9fd80e30c38df53f8e7d",
+      "sideEffects": "none",
+      "args": {
+        "order_id": {
+          "$expr": "trigger.properties.order_id"
+        }
+      }
+    },
+    {
+      "id": "still_unfulfilled",
+      "type": "branch",
+      "condition": {
+        "op": "eq",
+        "path": "steps.refresh_order.output.fulfillment_status",
+        "value": "unfulfilled"
+      }
+    },
+    {
+      "id": "note_fulfillment",
+      "type": "connect_tool",
+      "tool": "helpdesk_add_internal_note",
+      "schemaHash": "sha256:9f13c689c200f78b1d74846ea50c09b12ff3aa8caa1b96e98a73f77a9754fa13",
+      "sideEffects": "non_idempotent",
+      "args": {
+        "ticket_id": {
+          "$expr": "concat('order:', steps.refresh_order.output.order_id)"
+        },
+        "note": {
+          "$expr": "concat('Order ', steps.refresh_order.output.order_number, ' remains unfulfilled 48 hours after payment. Check the shipment and flag any blockers.')"
+        }
+      },
+      "idempotencyKey": {
+        "$expr": "concat('note_fulfillment:', trigger.event_id)"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "on_event",
+      "port": "out",
+      "to": "wait_two_days"
+    },
+    {
+      "from": "wait_two_days",
+      "port": "out",
+      "to": "refresh_order"
+    },
+    {
+      "from": "refresh_order",
+      "port": "out",
+      "to": "still_unfulfilled"
+    },
+    {
+      "from": "still_unfulfilled",
+      "port": "true",
+      "to": "note_fulfillment"
+    }
+  ],
+  "pinData": {
+    "on_event": {
+      "event_id": "evt_order_paid_4821",
+      "properties": {
+        "order_id": "ord_123",
+        "order_number": "1001",
+        "total_cents": 12500,
+        "currency": "USD",
+        "financial_status": "paid",
+        "fulfillment_status": "unfulfilled",
+        "risk_level": "low",
+        "tags": [],
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z"
+      }
+    },
+    "refresh_order": {
+      "order_id": "ord_123",
+      "order_number": "1001",
+      "total_cents": 12500,
+      "currency": "USD",
+      "financial_status": "paid",
+      "fulfillment_status": "unfulfilled",
+      "risk_level": "low",
+      "tags": [],
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-03T00:00:00Z"
+    }
+  },
+  "ui": {
+    "positions": {
+      "on_event": {
+        "x": 0,
+        "y": 200
+      },
+      "wait_two_days": {
+        "x": 320,
+        "y": 200
+      },
+      "refresh_order": {
+        "x": 640,
+        "y": 200
+      },
+      "still_unfulfilled": {
+        "x": 960,
+        "y": 200
+      },
+      "note_fulfillment": {
+        "x": 1280,
+        "y": 200
+      }
+    }
+  }
+}

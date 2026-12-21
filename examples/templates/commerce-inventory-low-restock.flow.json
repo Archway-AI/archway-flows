@@ -1,0 +1,129 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "commerce-inventory-low-restock",
+  "title": "Send a low-stock restock alert",
+  "description": "When inventory runs low, check for active fulfillment locations before sending the SKU, stock level and location to the restock webhook.",
+  "tenant": {
+    "connectProfileSlug": "store-primary"
+  },
+  "trigger": {
+    "id": "on_event",
+    "type": "connections_event",
+    "eventName": "inventory_low",
+    "idempotencyKey": {
+      "$expr": "trigger.event_id"
+    }
+  },
+  "nodes": [
+    {
+      "id": "refresh_locations",
+      "type": "refresh_entity",
+      "tool": "commerce_get_locations",
+      "schemaHash": "sha256:8807135fed8c955539c224871137969753229223bae957f0867910d8ba5453bc",
+      "sideEffects": "none",
+      "args": {}
+    },
+    {
+      "id": "has_active_location",
+      "type": "branch",
+      "condition": {
+        "op": "any",
+        "path": "steps.refresh_locations.output.items",
+        "where": {
+          "op": "eq",
+          "path": "active",
+          "value": true
+        }
+      }
+    },
+    {
+      "id": "alert_restock",
+      "type": "http_request",
+      "method": "POST",
+      "url": "https://inventory.example.com/v1/restock-alerts",
+      "headers": {
+        "Authorization": {
+          "$secretRef": "vault:webhooks/restock-authorization"
+        },
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "sku": {
+          "$expr": "trigger.properties.sku"
+        },
+        "location_id": {
+          "$expr": "trigger.properties.location_id"
+        },
+        "available": {
+          "$expr": "trigger.properties.available_quantity"
+        },
+        "reorder_point": {
+          "$expr": "trigger.properties.reorder_threshold"
+        }
+      },
+      "sideEffects": "non_idempotent",
+      "idempotencyKey": {
+        "$expr": "concat('alert_restock:', trigger.event_id)"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "on_event",
+      "port": "out",
+      "to": "refresh_locations"
+    },
+    {
+      "from": "refresh_locations",
+      "port": "out",
+      "to": "has_active_location"
+    },
+    {
+      "from": "has_active_location",
+      "port": "true",
+      "to": "alert_restock"
+    }
+  ],
+  "pinData": {
+    "on_event": {
+      "event_id": "evt_inventory_low_4821",
+      "properties": {
+        "sku": "MUG-12-BLUE",
+        "variant_id": "variant_123",
+        "location_id": "loc_west",
+        "available_quantity": 6,
+        "reorder_threshold": 15
+      }
+    },
+    "refresh_locations": {
+      "items": [
+        {
+          "id": "loc_west",
+          "name": "West warehouse",
+          "code": "WEST",
+          "active": true
+        }
+      ]
+    }
+  },
+  "ui": {
+    "positions": {
+      "on_event": {
+        "x": 0,
+        "y": 200
+      },
+      "refresh_locations": {
+        "x": 320,
+        "y": 200
+      },
+      "has_active_location": {
+        "x": 640,
+        "y": 200
+      },
+      "alert_restock": {
+        "x": 960,
+        "y": 200
+      }
+    }
+  }
+}
