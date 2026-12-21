@@ -1,0 +1,85 @@
+import type { FlowValidationFinding, DryRunSimulationResult } from '@archwayai/flows-config';
+import type { ExtensionManifest, ExtensionPicker, JsonSchema } from '@archwayai/flows-extensions';
+
+export interface StudioNode extends Record<string, unknown> { id: string; type: string }
+export interface StudioEdge extends Record<string, unknown> { from: string; port: string; to: string }
+export interface StudioStickyNote extends Record<string, unknown> { id: string; text: string; x?: number; y?: number }
+export interface StudioFlow extends Record<string, unknown> {
+  schema: string;
+  slug: string;
+  title: string;
+  description?: string;
+  tenant?: { connectProfileSlug?: string; consentPolicy?: { cancelOnWithdrawal?: boolean }; [key: string]: unknown };
+  errorFlowSlug?: string;
+  trigger: StudioNode;
+  nodes: StudioNode[];
+  edges: StudioEdge[];
+  pinData?: Record<string, unknown>;
+  ui?: { positions?: Record<string, { x: number; y: number }>; notes?: StudioStickyNote[]; [key: string]: unknown };
+}
+export interface StudioNodeData extends Record<string, unknown> { node: StudioNode; label?: string }
+export type PaletteCategory = 'Triggers' | 'Control flow' | 'Data shaping' | 'Governance' | 'HTTP & webhooks' | 'AI & compute' | 'Extensions' | 'Connect tools';
+export interface PaletteItem {
+  id: string;
+  title: string;
+  category: PaletteCategory;
+  type: string;
+  description?: string;
+  appSlug?: string;
+  toolName?: string;
+  sideEffects?: 'none' | 'idempotent' | 'non_idempotent';
+  defaultRisk?: 'low' | 'standard' | 'high';
+  extensionId?: string;
+  inputSchema?: JsonSchema;
+  outputSchema?: JsonSchema;
+  schemaHash?: string;
+  pickers?: readonly ExtensionPicker[];
+  defaults?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+export interface ValidationSummary {
+  ok: boolean;
+  errorCount: number;
+  warningCount: number;
+  findings: readonly FlowValidationFinding[];
+  findingsByNode: Map<string, FlowValidationFinding[]>;
+  globalFindings: FlowValidationFinding[];
+}
+export type StudioRunStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'waiting_approval' | 'cancelled' | 'skipped' | string;
+export interface StudioRunStep {
+  nodeId: string;
+  status: StudioRunStatus;
+  type?: string;
+  input?: unknown;
+  output?: unknown;
+  durationMs?: number;
+  actionId?: string;
+  receiptId?: string;
+  error?: string;
+}
+export interface StudioRun {
+  id: string;
+  flowSlug: string;
+  status: StudioRunStatus;
+  startedAt?: string;
+  finishedAt?: string;
+  durationMs?: number;
+  errorSummary?: string;
+  steps?: StudioRunStep[];
+  dryRun?: boolean;
+}
+export interface StudioFlowSummary { slug: string; title: string; description?: string; status: string }
+export interface StudioDataSource {
+  listFlowSummaries(): Promise<StudioFlowSummary[]>;
+  listFlows(): Promise<StudioFlow[]>;
+  getFlow(slug: string): Promise<StudioFlow>;
+  saveDraft(flow: StudioFlow): Promise<StudioFlow>;
+  publishFlow(slug: string): Promise<void>;
+  listRuns(filters?: { flow?: string; status?: string }): Promise<StudioRun[]>;
+  getRun(id: string): Promise<StudioRun>;
+  getRunSteps(id: string): Promise<StudioRunStep[]>;
+  replayRun(id: string, fromNodeId: string, overridePolicy?: boolean): Promise<unknown>;
+  simulateFlow(slug: string): Promise<StudioRun>;
+  listExtensions(): Promise<ExtensionManifest[]>;
+}
+export type { DryRunSimulationResult, FlowValidationFinding, ExtensionManifest };
