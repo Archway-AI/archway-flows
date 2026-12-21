@@ -35,7 +35,8 @@ impl StepBuffer {
             return Ok(());
         }
         let opts = LocalActivityOptions::builder()
-            .schedule_to_close_timeout(run.timeout())
+            .start_to_close_timeout(run.timeout())
+            .retry_policy(run.options(None).retry_policy.unwrap_or_default())
             .include_arguments_in_marker(false)
             .cancellation_token(WorkflowCancellationToken::new())
             .build();

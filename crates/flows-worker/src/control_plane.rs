@@ -1,4 +1,10 @@
-use std::{sync::LazyLock, time::Duration};
+use std::{
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::Duration,
+};
 
 use flows_kernel::canonical::MAX_SAFE_INTEGER;
 use hmac::{Hmac, Mac};
@@ -154,11 +160,16 @@ pub enum ControlPlaneError {
     Rejected(StatusCode),
 }
 
+const BATCH_UNKNOWN: u8 = 0;
+const BATCH_SUPPORTED: u8 = 1;
+const BATCH_UNSUPPORTED: u8 = 2;
+
 #[derive(Clone)]
 pub struct ControlPlaneClient {
     http: Client,
     url: String,
     secret: String,
+    batch_support: Arc<AtomicU8>,
 }
 
 impl ControlPlaneClient {
@@ -172,6 +183,7 @@ impl ControlPlaneClient {
                 .build()?,
             url: url.trim_end_matches('/').to_owned(),
             secret: secret.to_owned(),
+            batch_support: Arc::new(AtomicU8::new(BATCH_UNKNOWN)),
         })
     }
 
@@ -224,6 +236,12 @@ impl ControlPlaneClient {
                 sanitize_output(output);
             }
         }
+        if self.batch_support.load(Ordering::Acquire) == BATCH_UNSUPPORTED {
+            for step in steps {
+                self.record_step(org_id, run_id, step).await?;
+            }
+            return Ok(());
+        }
         #[derive(serde::Serialize)]
         struct Batch<'a> {
             org_id: &'a str,
@@ -235,9 +253,31 @@ impl ControlPlaneClient {
             run_id,
             steps: &steps,
         };
-        let response = self.post_steps(org_id, run_id, "/batch", &body).await?;
+        let response = match self.post_steps(org_id, run_id, "/batch", &body).await {
+            Ok(response) => response,
+            Err(ControlPlaneError::Transport)
+                if self.batch_support.load(Ordering::Acquire) == BATCH_UNKNOWN =>
+            {
+                // An HTTP/1.1 server without /steps/batch can reply 404 and close
+                // the socket before draining a large body, causing a write RST.
+                for step in steps {
+                    self.record_step(org_id, run_id, step).await?;
+                }
+                let _ = self.batch_support.compare_exchange(
+                    BATCH_UNKNOWN,
+                    BATCH_UNSUPPORTED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
         match response.status() {
-            StatusCode::OK => Ok(()),
+            StatusCode::OK => {
+                self.batch_support.store(BATCH_SUPPORTED, Ordering::Release);
+                Ok(())
+            }
             StatusCode::NOT_FOUND => {
                 if response
                     .json::<Value>()
@@ -246,6 +286,12 @@ impl ControlPlaneClient {
                 {
                     return Err(ControlPlaneError::Rejected(StatusCode::NOT_FOUND));
                 }
+                let _ = self.batch_support.compare_exchange(
+                    BATCH_UNKNOWN,
+                    BATCH_UNSUPPORTED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
                 for step in steps {
                     self.record_step(org_id, run_id, step).await?;
                 }
@@ -344,6 +390,39 @@ mod tests {
                 result.unwrap();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn batch_caches_missing_route_and_recovers_from_large_early_404_close() {
+        let single_hits = Arc::new(AtomicUsize::new(0));
+        let singles = single_hits.clone();
+        let router = Router::new().route(
+            "/internal/runs/run/steps",
+            post(async move || {
+                singles.fetch_add(1, Ordering::Relaxed);
+                StatusCode::OK
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = ControlPlaneClient::new(&url, "test").unwrap();
+        let big = json!({"node_id": "a", "output_json": {"blob": "x".repeat(60_000)}});
+        client
+            .record_steps_batch("org", "run", vec![big.clone(), json!({"node_id": "b"})])
+            .await
+            .unwrap();
+        assert_eq!(
+            client.batch_support.load(Ordering::Acquire),
+            BATCH_UNSUPPORTED
+        );
+        // Second call bypasses /steps/batch completely.
+        client
+            .record_steps_batch("org", "run", vec![big, json!({"node_id": "c"})])
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(single_hits.load(Ordering::Relaxed), 4);
     }
 
     #[test]
