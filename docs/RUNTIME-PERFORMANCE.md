@@ -11,117 +11,119 @@ cargo run --release -p flows-sandbox --example sandbox_bench
 cargo run --release -p flows-worker --example perf_bench
 ```
 
-The worker example starts its own local Temporal server, worker, HTTP step sink
+The worker example starts its own local Temporal server, worker, HTTP step sink,
 and MCP server. A1 includes signing and starting each workflow, awaiting its
-result and fetching history. The sink checks all eight steps in order and
+result, and fetching history. The sink checks all eight steps in order and
 checks selected outputs. A1 and A2 check the remote activity count for every
 history. A2 runs 20 flows concurrently with live schema checks. B1 counts MCP
-POSTs for explicitly read-only calls after warmup. C1 uses plain HTTP with a
-pinned loopback address, so it cannot measure TLS handshake costs. E1 measures
-the synchronous webhook response. The PostgreSQL integration tests run separately.
+POSTs for read-only calls declared with `sideEffects: "none"` after warmup.
+C1 uses plain HTTP with a pinned loopback address, so it does not measure TLS
+handshake costs. E1 measures the synchronous webhook response. The Postgres 18
+integration tests run in a separate test suite.
 
 The sandbox example checks a 50,000-iteration loop (D1), the original
 compile-and-execute path and a warm transform cache (D2), and 64 concurrent
-calls (D3). **D2 cached** compares the new `execute_transform` API on a warm
-transform cache against uncached recompilation of the same arithmetic spec
-via `compile_transform_to_wasm` and `execute` on every call. The latter can
-still reuse compiled Wasm modules. Both paths check every result. Each
-cached run also checks for 500 hits in 500 calls. The benchmarks use synthetic
-data and make no production calls.
+calls (D3). D2 cached compares the `execute_transform` API on a warm transform
+cache against uncached recompilation of the same arithmetic spec through
+`compile_transform_to_wasm` and `execute` on every call. That path may still
+reuse compiled WebAssembly modules. Both paths check every result. Each cached
+run checks for 500 hits in 500 calls. The benchmarks use synthetic data and
+make no production calls.
 
 ## Runtime settings and rollout
 
 * `ARCHWAY_FLOWS_CONNECT_SCHEMA_CACHE_TTL_SEC` defaults to `0` in the worker
-  and library. A positive TTL opts in only for explicitly side-effect-free
-  reads without a warrant or idempotency key. Governed writes, other writes
-  and calls with unspecified side effects always check the live schema.
-  A cached pin can miss drift until expiry. A missing tool or mismatched
-  pin forces a fresh check. Sessions are isolated by organization, profile,
-  endpoint and bearer digest.
+  and library. A positive TTL applies only to reads declared with
+  `sideEffects: "none"` that have no warrant or idempotency key. Governed
+  writes, other writes, and calls with unspecified side effects always check
+  the live schema. A cached pin may miss schema drift until expiry. A missing
+  tool or mismatched pin forces a fresh check. Sessions isolate state by
+  organization, profile, endpoint, and bearer digest.
 * `ARCHWAY_FLOWS_WORKER_THREADS` accepts integers from 1 through 64. The default
-  uses available parallelism clamped to 2–32, with a fallback of 4.
-* The worker flushes up to 16 steps at once and splits large batches. The
-  API accepts up to 64 records per transaction. A 404 on the batch route
-  falls back to single-step POSTs unless the body explicitly reports
-  `{"error":"not_found"}`, which means the run is missing. Interim steps can
-  become visible after execution. The worker flushes before sleeping or
-  starting child work and at terminal states.
-* Temporal can repeat local work after a workflow task fails. Local Connect
-  execution requires an explicit read without a warrant, retry override or
-  idempotency key, at most three attempts and a timeout of at most 30 seconds.
-  With the default 90-second timeout, reads run remotely. The benchmark also
-  exercises `ARCHWAY_FLOWS_ACTIVITY_TIMEOUT_SEC=30`. Writes always run remotely.
-* Keep `flows-runtime-batch-v1` and `flows-bounded-local-reads-v1` until
-  older histories have drained. Replay recomputes inline results and uses
-  their size to decide whether to schedule blob storage. **Any change to
-  inline `flows_data` behavior or `DEFAULT_EXTERNALIZE_THRESHOLD_BYTES` must
-  use a new Temporal patch ID** and preserve the old behavior during replay.
-* Upgrade bridge and activity workers together. New decisions and Ledger
-  activity results carry public claims and a digest. Workers retrieve the
-  original approved warrant with `GET /v1/actions/:id` before verification.
-  The Ledger identity must be allowed to read that warrant. Existing stored
-  histories are unchanged. Replay tests exercise new histories with a local
-  Ledger fixture.
+  uses available parallelism clamped from 2 to 32, with a fallback of 4.
+* The worker flushes up to 16 steps at once and splits large batches. The API
+  accepts up to 64 records per transaction. A 404 on the batch route falls back
+  to single-step POSTs unless the response body returns
+  `{"error":"not_found"}`, which means the run is missing. Interim steps may
+  become visible after execution. The worker flushes before sleeping, before
+  starting child work, and at terminal states.
+* Temporal may repeat local work after a workflow task fails. Local Connect
+  execution requires a read declared with `sideEffects: "none"`, no warrant, no
+  retry override, no idempotency key, at most three attempts, and a timeout of
+  at most 30 seconds. With the default 90-second timeout, reads run remotely.
+  The benchmark also runs `ARCHWAY_FLOWS_ACTIVITY_TIMEOUT_SEC=30`. Writes always
+  run remotely.
+* Keep `flows-runtime-batch-v1` and `flows-bounded-local-reads-v1` until older
+  histories drain. Replay recomputes inline results and checks their size to
+  decide whether to schedule blob storage. Any change to inline `flows_data`
+  behavior or `DEFAULT_EXTERNALIZE_THRESHOLD_BYTES` requires a new Temporal
+  patch ID and must preserve the old behavior during replay.
+* Upgrade bridge and activity workers together. New decisions and Action Ledger
+  activity results carry public claims and a digest. Workers fetch the approved
+  warrant with `GET /v1/actions/:id` before verification. The Action Ledger
+  identity must have permission to read that warrant. Existing stored histories
+  stay unchanged. Replay tests verify new histories with a local Action Ledger
+  fixture.
 * [Wasmi 2.0.6](https://docs.rs/wasmi/2.0.6/wasmi/struct.Config.html#method.consume_fuel)
-  exposes fuel metering and lacks native epoch interrupts. External bytecode
+  provides fuel metering and lacks native epoch interrupts. External bytecode
   uses adaptive fuel slices with a deadline and a cancellation check between
-  slices. A timeout can return before the blocking task releases its permit.
-  Only cached transforms from the built-in emitter with a module and input
-  each at most 1 KiB and a fuel budget at most 64,000 may run inline. Higher
+  slices. A timeout may return before the blocking task releases its permit.
+  Only cached transforms from the built-in emitter with a module and input each
+  at most 1 KiB and a fuel budget of at most 64,000 may run inline. Higher
   budgets always use the blocking pool and watchdog, including on cache hits.
 
 ## Release measurements after review, 2026-12-20
 
-The default worker completed the eight-step A1 flow in **77.92 ms**,
-about 9.6× faster than the saved `main` baseline of 750.21 ms. Two remote
-reads remain. With a 30-second activity timeout both reads ran locally and
-the median fell to **5.72 ms** with live schema checks. The read cache
-removed two more MCP POSTs per flow, but the timing ranges overlap.
+The default worker completed the eight-step A1 flow in 77.92 ms, 9.6x faster
+than the saved `main` baseline of 750.21 ms. Two remote reads remain. With a
+30-second activity timeout, both reads ran locally and the median fell to
+5.72 ms with live schema checks. The read cache removed two more MCP POSTs per
+flow, and the timing ranges overlap.
 
-These are five fresh rounds on `perf/runtime-10x` with the review fixes
-applied to `2aa1905`. The host and release toolchain match the original
-trials below. Each round ran the same two release binaries, sandbox first,
-after compilation finished. The baseline comes from the original trials
-and was not remeasured in these rounds. Each row reports the median and
-range of five run means, or five batch durations for A2 and D3.
+These measurements come from five fresh rounds on `perf/runtime-10x` with the
+review fixes applied to `2aa1905`. The host and release toolchain match the
+initial trials below. Each round ran the same two release binaries, sandbox
+first, after compilation finished. The baseline comes from the initial trials
+and was not remeasured in these rounds. Each row reports the median and range
+of five run means, or five batch durations for A2 and D3.
 
 | Workload | Median | Range | Work per run |
 | --- | ---: | ---: | --- |
-| A1 default, live | 77.92 ms | 75.39–79.22 ms | 20 flows, 22 events in the final history |
-| A1 30 s timeout, live | 5.72 ms | 5.47–9.82 ms | 20 flows, 10 events in the final history |
-| A1 30 s timeout, 30 s TTL | 5.53 ms | 5.24–7.52 ms | 20 flows, 10 events in the final history |
-| A2 default, live | 158.17 ms | 114.42–187.53 ms | 20 concurrent flows, 20 step POSTs |
-| A2 30 s timeout, live | 44.77 ms | 38.30–65.80 ms | 20 concurrent flows, 20 step POSTs |
-| B1 live | 0.25 ms | 0.22–0.51 ms | 100 reads, 200 POSTs |
-| B1 30 s TTL | 0.10 ms | 0.08–0.33 ms | 100 reads, 100 POSTs |
-| C1 HTTP | 0.12 ms | 0.11–0.57 ms | 100 requests |
-| E1 webhook | 7.79 ms | 7.39–11.10 ms | 20 synchronous responses |
-| D1 loop | 134.4 µs | 130.2–147.5 µs | 200 calls, 650,018 fuel per call |
-| D2 original API | 19.5 µs | 13.4–98.1 µs | 500 recompilations |
-| D2 cached, 2,000,000 fuel | 13.6 µs | 8.9–33.3 µs | 500 hits with watchdog |
-| D2 cached, 64,000 fuel | 2.0 µs | 1.9–2.1 µs | 500 inline hits |
-| D3 concurrent | 1.80 ms | 1.73–4.68 ms | 64 concurrent calls |
+| A1 default, live | 77.92 ms | 75.39 to 79.22 ms | 20 flows, 22 events in the final history |
+| A1 30 s timeout, live | 5.72 ms | 5.47 to 9.82 ms | 20 flows, 10 events in the final history |
+| A1 30 s timeout, 30 s TTL | 5.53 ms | 5.24 to 7.52 ms | 20 flows, 10 events in the final history |
+| A2 default, live | 158.17 ms | 114.42 to 187.53 ms | 20 concurrent flows, 20 step POSTs |
+| A2 30 s timeout, live | 44.77 ms | 38.30 to 65.80 ms | 20 concurrent flows, 20 step POSTs |
+| B1 live | 0.25 ms | 0.22 to 0.51 ms | 100 reads, 200 POSTs |
+| B1 30 s TTL | 0.10 ms | 0.08 to 0.33 ms | 100 reads, 100 POSTs |
+| C1 HTTP | 0.12 ms | 0.11 to 0.57 ms | 100 requests |
+| E1 webhook | 7.79 ms | 7.39 to 11.10 ms | 20 synchronous responses |
+| D1 loop | 134.4 µs | 130.2 to 147.5 µs | 200 calls, 650,018 fuel per call |
+| D2 original API | 19.5 µs | 13.4 to 98.1 µs | 500 recompilations |
+| D2 cached, 2,000,000 fuel | 13.6 µs | 8.9 to 33.3 µs | 500 hits with watchdog |
+| D2 cached, 64,000 fuel | 2.0 µs | 1.9 to 2.1 µs | 500 inline hits |
+| D3 concurrent | 1.80 ms | 1.73 to 4.68 ms | 64 concurrent calls |
 
-All A1 cases sent one telemetry POST per flow. B1 now uses `prepare_read`
-without the original synthetic idempotency key. The original **2.5 µs**
-cached D2 result no longer holds at 2,000,000 fuel. The 64,000-fuel row
-changes the execution budget and isolates the bounded inline path.
+All A1 cases sent one telemetry POST per flow. B1 uses `prepare_read` without
+the prior synthetic idempotency key. The earlier 2.5 µs cached D2 result no
+longer holds at 2,000,000 fuel. The 64,000-fuel row changes the execution
+budget and isolates the bounded inline path.
 
-## Original release measurements on 2026-12-20
+## Initial release measurements on 2026-12-20
 
 Five rounds alternated `main` at `b9effed8f3d82d70e00ab773715909ec24c52220`
-and the original `perf/runtime-10x` changes recorded in `2aa1905`. Both ran
-with `--release` on the same shared 12-core arm64 macOS host, using
-Rust 1.95.0 and Temporal CLI 1.10.1 with Server 1.32.2. The saved baseline
-executables included the original benchmark examples as working-tree files.
-The optimized examples added assertions and cache variants. These trials
-predate the read timeout and fuel limits above.
+and the initial `perf/runtime-10x` changes recorded in `2aa1905`. Both ran with
+`--release` on the same shared 12-core arm64 macOS host using Rust 1.95.0 and
+Temporal CLI 1.10.1 with Server 1.32.2. The saved baseline executables included
+the baseline benchmark examples as working-tree files. The optimized examples
+added assertions and cache variants. These trials predate the read timeout and
+fuel limits above.
 
-The rerun columns use the reported metrics from the median run
-by elapsed time for that workload. Times are means except for A2 and D3,
-which measure a whole concurrent batch. The first column of numbers preserves
-the originally supplied measurements. The cache variants share the original
-uncached comparison. Host load varied during the trials.
+The rerun columns report metrics from the median run by elapsed time for each
+workload. Times are means except for A2 and D3, which measure a whole
+concurrent batch. The first numeric column preserves the initial measurements.
+The cache variants share the uncached comparison. Host load varied during the
+trials.
 
 | Workload | Supplied baseline | Baseline rerun | Optimized |
 | --- | --- | --- | --- |
@@ -137,30 +139,30 @@ uncached comparison. Host load varied during the trials.
 | D2 cached | 26.1 µs / 38242.7/s | 20.6 µs / 48555.9/s | 2.5 µs / 398168.4/s |
 | D3 concurrent | 2.65 ms / 24119.5/s | 2.77 ms / 23069.6/s | 2.17 ms / 29441.1/s |
 
-In all five rounds, A1 went from 89 to 10 history events and from 8.0 to
-1.0 step POSTs per flow. MCP POSTs fell from 10.0 to 4.0 with live discovery
-or 2.0 with a 30-second TTL. A2 step POSTs fell from 160 to 20. D1 consumed
-650,018 fuel on both versions. The timing spread below is especially relevant
-for short HTTP and sandbox calls.
+In all five rounds, A1 dropped from 89 to 10 history events and from 8.0 to 1.0
+step POSTs per flow. MCP POSTs fell from 10.0 to 4.0 with live discovery or 2.0
+with a 30-second TTL. A2 step POSTs fell from 160 to 20. D1 consumed 650,018
+fuel on both versions. The timing spread below matters most for short HTTP and
+sandbox calls.
 
-The A1 mean latency drop of **about 77× live and 88× with a 30-second TTL**
-came primarily from eliminating 14 sequential Temporal remote activity hops
-of roughly 50 ms each on this server. Four small data operations ran inline,
-eight telemetry writes became one batched `LocalActivity`, and two read-only
-Connect calls ran locally. Eager workflow start also removed the initial
-queue wait when a worker was available. The hop cost is an estimate from
-the loopback timings. These ratios apply to the local-read path.
+The A1 mean latency drop of 77x live and 88x with a 30-second TTL came from
+removing 14 sequential Temporal remote activity hops of 50 ms each on this
+server. Four small data operations ran inline, eight telemetry writes became
+one batched `LocalActivity`, and two read-only Connect calls ran locally. Eager
+workflow start removed the initial queue wait when a worker was available. The
+50 ms hop cost is an estimate from loopback timings. These ratios apply to the
+local-read path.
 
-**D1, D3 and C1 are within loopback trial variance.** Each was faster in
-four of five rounds by total elapsed time. None was statistically significant
-at 5% (two-sided exact sign test, n=5 pairs, p = 0.375 for each). This small
-sample cannot establish that the two versions have equal performance.
+D1, D3, and C1 fall within loopback trial variance. Each was faster in four of
+five rounds by total elapsed time. None reached 5% significance on a two-sided
+exact sign test (n = 5 pairs, p = 0.375 for each). This sample size does not
+establish equal performance between versions.
 
 ### Individual trials
 
-Elapsed time in the same units as above, in run order. A1 times include the
-history fetch. The per-flow history count is the last sequential flow in
-each trial.
+Elapsed time appears in the same units as above, in run order. A1 times include
+the history fetch. The per-flow history count comes from the last sequential
+flow in each trial.
 
 | Workload | Baseline | Optimized |
 | --- | --- | --- |
