@@ -168,6 +168,7 @@ impl<'a> Step<'a> {
                 org_id: self.run.org_id.clone(),
                 run_id: self.run.run_record_id.clone(),
                 body,
+                skip_run_id_backfill: false,
             };
             let mut opts = self.run.options(None);
             opts.cancellation_token = Some(WorkflowCancellationToken::new());

@@ -107,8 +107,13 @@ const orgPattern = /^[A-Za-z0-9_-]{1,128}$/;
 function object(value: unknown): value is ObjectValue { return value !== null && typeof value === 'object' && !Array.isArray(value); }
 function nonempty(value: unknown): value is string { return typeof value === 'string' && value.trim().length > 0; }
 function personKey(event: ObjectValue): string | undefined {
-  const nested = object(event.identity) ? event.identity : {};
-  for (const source of [event, nested]) for (const key of ['person_key', 'userId', 'user_id', 'anonymousId', 'anonymous_id']) if (nonempty(source[key])) return source[key] as string;
+  const identity = object(event.identity) ? event.identity : {};
+  const payload = object(event.payload) ? event.payload : {};
+  for (const source of [event, identity, payload]) {
+    for (const key of ['person_key', 'personKey', 'userId', 'user_id', 'anonymousId', 'anonymous_id']) {
+      if (nonempty(source[key])) return (source[key] as string).trim();
+    }
+  }
   return undefined;
 }
 function cancelOnWithdrawal(definition: ObjectValue): boolean { return object(definition.tenant) && object(definition.tenant.consentPolicy) && definition.tenant.consentPolicy.cancelOnWithdrawal === true; }
@@ -867,21 +872,25 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
            VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10)
            ON CONFLICT (org_id,workflow_id) DO UPDATE
              SET run_id=EXCLUDED.run_id,status='pending',started_at=now(),finished_at=NULL,error_summary=NULL
-             WHERE fl_runs.status='start_failed' OR (fl_runs.status='pending' AND fl_runs.started_at < now() - interval '60 seconds')
+             WHERE fl_runs.status='start_failed' OR (fl_runs.status='pending' AND fl_runs.started_at <= now() - interval '60 seconds')
            RETURNING id,flow_version_id,trigger_payload_json,person_key,cancel_on_withdrawal`,
           [runRecordId, identity.orgId, state.flow.id, state.flow.active_version_id, workflowId, `pending:${runRecordId}`, triggerEventId, JSON.stringify(item.payload), personKey(item.payload) ?? null, cancelOnWithdrawal(state.flow.definition_json)],
         );
         const row = res.rows[0];
-        if (!row) return null;
+        if (!row) {
+          const currentRun = await client.query<{ status: string }>('SELECT status FROM fl_runs WHERE workflow_id=$1', [workflowId]);
+          return currentRun.rows[0]?.status === 'pending' ? { kind: 'in_progress' as const } : { kind: 'duplicate' as const };
+        }
         const storedPayload = object(row.trigger_payload_json) ? row.trigger_payload_json : item.payload;
         if (row.flow_version_id === state.flow.active_version_id) {
-          return { id: row.id, versionId: row.flow_version_id, definition: state.flow.definition_json, subflows: state.subflows, payload: storedPayload, person: row.person_key ?? personKey(storedPayload), cancel: row.cancel_on_withdrawal };
+          return { kind: 'claimed' as const, id: row.id, versionId: row.flow_version_id, definition: state.flow.definition_json, subflows: state.subflows, payload: storedPayload, person: row.person_key ?? personKey(storedPayload), cancel: row.cancel_on_withdrawal };
         }
         const pinned = await client.query<{ definition_json: ObjectValue }>('SELECT definition_json FROM fl_flow_versions WHERE flow_id=$1 AND id=$2', [state.flow.id, row.flow_version_id]);
         const def = pinned.rows[0]?.definition_json ?? state.flow.definition_json;
-        return { id: row.id, versionId: row.flow_version_id, definition: def, subflows: await resolveSubflowSnapshots(client, def), payload: storedPayload, person: row.person_key ?? personKey(storedPayload), cancel: row.cancel_on_withdrawal };
+        return { kind: 'claimed' as const, id: row.id, versionId: row.flow_version_id, definition: def, subflows: await resolveSubflowSnapshots(client, def), payload: storedPayload, person: row.person_key ?? personKey(storedPayload), cancel: row.cancel_on_withdrawal };
       });
-      if (!claimed) { duplicates.push({ key: item.key, workflow_id: workflowId }); continue; }
+      if (claimed.kind === 'in_progress') { failures.push({ key: item.key, workflow_id: workflowId, error: 'delivery_in_progress' }); continue; }
+      if (claimed.kind === 'duplicate') { duplicates.push({ key: item.key, workflow_id: workflowId }); continue; }
       const claimedId = claimed.id;
       try {
         const run = await deps.workflowStarter.startWorkflow({
@@ -929,8 +938,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const limited = rateLimit('webhook', lookup.org_id); if (limited) return limited;
     let event: unknown; try { event = raw.length ? JSON.parse(raw.toString('utf8')) : {}; } catch { return invalid('Invalid JSON'); }
     if (!object(event) || scanRawSecrets(event).length) return invalid('Invalid webhook payload');
-    const sync = Array.isArray(flow.definition_json.nodes) && flow.definition_json.nodes.some(node => object(node) && node.type === 'respond_to_webhook');
-    if (sync && !deps.workflowStarter.startSyncWebhook) return c.json({ ok: false, error: 'sync_webhook_unavailable' }, 503);
+    const isSyncDef = (def: ObjectValue) => Array.isArray(def.nodes) && def.nodes.some(node => object(node) && node.type === 'respond_to_webhook');
     const sigDigest = verifiedSignature ? sha256Hex(`${tokenHash}:${verifiedSignature.timestamp}:${verifiedSignature.matchedSignatureHex}`) : null;
     const replayNonce = sigDigest ? randomUUID() : null;
     const initialId = randomUUID();
@@ -938,6 +946,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const workflowId = `${lookup.org_id}:${flow.slug}:webhook:${eventId}`;
     class UnauthorizedWebhookClaim extends Error {}
     class DuplicateWebhookClaim extends Error {}
+    class SyncWebhookUnavailable extends Error {}
     type WebhookClaimResult =
       | { kind: 'duplicate' }
       | { kind: 'in_progress' }
@@ -971,6 +980,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           [initialId, lookup.org_id, workflowId, `pending:${initialId}`, eventId, JSON.stringify(event), flow.id, lookup.subscription_id, tokenHash, flow.version_id, personKey(event) ?? null, cancelOnWithdrawal(flow.definition_json), now],
         );
         if (inserted.rows[0]) {
+          if (isSyncDef(flow.definition_json) && !deps.workflowStarter.startSyncWebhook) throw new SyncWebhookUnavailable();
           return { kind: 'claimed' as const, id: inserted.rows[0].id, versionId: flow.version_id, definition: flow.definition_json, subflows: flow.subflows, event: event as ObjectValue, personKey: personKey(event), cancel: cancelOnWithdrawal(flow.definition_json) };
         }
         if (sigDigest) {
@@ -992,6 +1002,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                 subflows = await resolveSubflowSnapshots(client, definition);
               }
             }
+            if (isSyncDef(definition) && !deps.workflowStarter.startSyncWebhook) throw new SyncWebhookUnavailable();
             return { kind: 'claimed' as const, id: row.id, versionId: row.flow_version_id, definition, subflows, event: object(row.trigger_payload_json) ? row.trigger_payload_json : event as ObjectValue, personKey: row.person_key ?? undefined, cancel: Boolean(row.cancel_on_withdrawal) };
           }
           const activeSub = await client.query('SELECT 1 FROM fl_flows f JOIN fl_trigger_subscriptions s ON s.org_id=f.org_id AND s.flow_id=f.id AND s.flow_version_id=f.active_version_id WHERE f.id=$1 AND f.status=\'active\' AND s.id=$2 AND s.enabled AND s.subscription_token_hash=$3 AND f.active_version_id=$4', [flow.id, lookup.subscription_id, tokenHash, flow.version_id]);
@@ -1002,12 +1013,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     } catch (error) {
       if (error instanceof UnauthorizedWebhookClaim) return unauthorized();
       if (error instanceof DuplicateWebhookClaim) return c.json({ ok: false, error: 'duplicate_webhook_signature' }, 409);
+      if (error instanceof SyncWebhookUnavailable) return c.json({ ok: false, error: 'sync_webhook_unavailable' }, 503);
       throw error;
     }
     if (claimed.kind === 'in_progress') return c.json({ ok: false, error: 'delivery_in_progress' }, 503, { 'Retry-After': '1' });
     if (claimed.kind === 'duplicate') return c.json({ ok: false, error: 'duplicate_webhook_signature' }, 409);
     const id = claimed.id;
-    const effectiveSync = Array.isArray(claimed.definition.nodes) && claimed.definition.nodes.some(node => object(node) && node.type === 'respond_to_webhook');
+    const effectiveSync = isSyncDef(claimed.definition);
     const sealAcceptedGuard = async (client: PoolClient) => {
       if (!verifiedSignature || !sigDigest || !replayNonce) return;
       const now = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
@@ -1024,10 +1036,6 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         await client.query("DELETE FROM fl_dedupe_keys WHERE scope='webhook_signature' AND dedupe_key=$1 AND metadata_json->>'nonce'=$2", [sigDigest, replayNonce]);
       }
     });
-    if (effectiveSync && !deps.workflowStarter.startSyncWebhook) {
-      await markStartFailed();
-      return c.json({ ok: false, error: 'sync_webhook_unavailable' }, 503);
-    }
     const request: StartWorkflowRequest = { workflowId, orgId: lookup.org_id, flowId: flow.id, flowSlug: flow.slug, flowVersionId: claimed.versionId, runRecordId: id, definition: claimed.definition, ...(Object.keys(claimed.subflows).length > 0 ? { subflows: claimed.subflows } : {}), triggerEventId: eventId, event: claimed.event, ...(claimed.personKey ? { personKey: claimed.personKey } : {}), cancelOnWithdrawal: claimed.cancel };
     if (effectiveSync && deps.workflowStarter.startSyncWebhook) {
       let response: SyncWebhookResult;
@@ -1292,7 +1300,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const claim = await withOrgTx(deps.pool, identity.orgId, async client => {
       const found = await lookupRun(client, c.req.param('runId'));
       const run = found.rows[0]; if (!run) return { kind: 'missing' as const };
-      if (object(run.trigger_payload_json) && run.trigger_payload_json._embeddedChild) return { kind: 'embedded' as const };
+      if (run.is_embedded_child === true) return { kind: 'embedded' as const };
       const version = await client.query<{ definition_json: ObjectValue; slug: string }>('SELECT v.definition_json,f.slug FROM fl_flow_versions v JOIN fl_flows f ON f.org_id=v.org_id AND f.id=v.flow_id WHERE v.id=$1 AND v.flow_id=$2', [run.flow_version_id, run.flow_id]);
       const source = version.rows[0]; if (!source || !Array.isArray(source.definition_json.nodes) || !Array.isArray(source.definition_json.edges)) return { kind: 'invalid' as const };
       const nodes = source.definition_json.nodes.filter(object); const edges = source.definition_json.edges.filter(object);
@@ -1441,16 +1449,14 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         }
       }
       if (!resolvedFlowId) return null;
-      const storedPayload = embeddedChild
-        ? { ...(object(triggerPayload) ? triggerPayload : { input: triggerPayload }), _embeddedChild: { flowSlug, flowVersionId, parentRunRecordId } }
-        : triggerPayload;
       const newId = randomUUID();
       const inserted = await client.query<{ id: string }>(
-        `INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,person_key,cancel_on_withdrawal)
-         VALUES ($1,$2,$3,$4,$5,$6,'running',$7,$8,$9,$10)
-         ON CONFLICT (org_id,workflow_id) DO NOTHING
+        `INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,person_key,cancel_on_withdrawal,is_embedded_child)
+         VALUES ($1,$2,$3,$4,$5,$6,'running',$7,$8,$9,$10,$11)
+         ON CONFLICT (org_id,workflow_id) DO UPDATE
+           SET is_embedded_child = fl_runs.is_embedded_child OR EXCLUDED.is_embedded_child
          RETURNING id`,
-        [newId, orgId, resolvedFlowId, resolvedVersionId, workflowId, runId, triggerEventId, JSON.stringify(storedPayload), resolvedPerson, Boolean(explicitCancel) || defCancel],
+        [newId, orgId, resolvedFlowId, resolvedVersionId, workflowId, runId, triggerEventId, JSON.stringify(triggerPayload), resolvedPerson, Boolean(explicitCancel) || defCancel, embeddedChild],
       );
       if (inserted.rows[0]) return inserted.rows[0].id;
       const existing = await client.query<{ id: string }>('SELECT id FROM fl_runs WHERE workflow_id=$1', [workflowId]);
@@ -1487,7 +1493,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       const runRow = run.rows[0];
       const temporalRunId = records.map(r => nonempty(r.body.temporal_run_id) ? r.body.temporal_run_id : null).find((id): id is string => id !== null) ?? null;
       if (temporalRunId && typeof runRow.run_id === 'string' && runRow.run_id.startsWith('pending:')) {
-        await client.query("UPDATE fl_runs SET run_id=$2 WHERE id=$1 AND run_id LIKE 'pending:%'", [runRow.id, temporalRunId]);
+        const backfilled = await client.query("UPDATE fl_runs SET run_id=$2 WHERE id=$1 AND run_id LIKE 'pending:%' RETURNING run_id", [runRow.id, temporalRunId]);
+        if (backfilled.rows[0] || backfilled.rowCount) runRow.run_id = temporalRunId;
       }
       let savedStep: ObjectValue | undefined;
       let failure: { nodeId: string; summary: string | null } | undefined;
@@ -1537,7 +1544,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         );
         if (updated.rows[0]) {
           lockedRunStatus = updated.rows[0].status;
-          if (lockedRunStatus === 'failed' && runRow.is_error_handler !== true) {
+          if (lockedRunStatus === 'failed' && runRow.is_error_handler !== true && runRow.is_embedded_child !== true) {
             failure = { nodeId, summary: updated.rows[0].error_summary ?? (typeof record.error_summary === 'string' ? record.error_summary : null) };
           }
         }

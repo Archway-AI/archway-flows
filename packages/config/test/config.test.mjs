@@ -420,6 +420,12 @@ test('simulation continues routed errors, validates webhook names and handles la
   const badParentsSplit = await simulateFlowDryRun({ ...base, nodes: [{ id: 'sp', type: 'split_out', input: { $expr: 'trigger' }, path: 'rows', includeParentFields: 'not-an-array' }], edges: [{ from: 'start', port: 'out', to: 'sp' }] }, { triggerPayload: { rows: [1] } });
   assert.equal(badParentsSplit.ok, false);
   assert.match(badParentsSplit.error, /InvalidConfig/);
+  const longSegSplit = await simulateFlowDryRun({ ...base, nodes: [{ id: 'sp', type: 'split_out', input: { $expr: 'trigger' }, path: 'é'.repeat(600) }], edges: [{ from: 'start', port: 'out', to: 'sp' }] }, { triggerPayload: {} });
+  assert.equal(longSegSplit.ok, false);
+  assert.match(longSegSplit.error, /InvalidPath/);
+  const byteCapSplit = await simulateFlowDryRun({ ...base, nodes: [{ id: 'sp', type: 'split_out', input: { $expr: 'trigger' }, path: 'rows', includeParentFields: ['big'] }], edges: [{ from: 'start', port: 'out', to: 'sp' }] }, { triggerPayload: { big: 'x'.repeat(20_000), rows: Array.from({ length: 1000 }, () => ({ big: 'collide' })) } });
+  assert.equal(byteCapSplit.ok, false);
+  assert.match(byteCapSplit.error, /ByteLimitExceeded/);
   const maxSplit = await simulateFlowDryRun({ ...base, nodes: [{ id: 'sp', type: 'split_out', input: { $expr: 'trigger' }, path: 'rows', maxItems: 1 }], edges: [{ from: 'start', port: 'out', to: 'sp' }] }, { triggerPayload: { rows: [1, 2] } });
   assert.equal(maxSplit.ok, false);
   assert.match(maxSplit.error, /ItemLimitExceeded/);

@@ -26,8 +26,8 @@ test('Postgres 18 enforces tenant isolation and immutable records', async (t) =>
       const schema = await admin.query("SELECT to_regclass('public.fl_flows') AS table_name");
       if (!schema.rows[0].table_name) throw new Error('flows_app already exists but this database has not been initialized; use an isolated cluster or explicitly set FLOWS_TEST_BOOTSTRAP=1 to reset its password and initialize it');
     }
-    const migration = await admin.query(`SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='fl_runs' AND column_name IN ('person_key', 'cancel_on_withdrawal', 'is_error_handler')`);
-    assert.equal(migration.rowCount, 3, '0002 migration must be applied');
+    const migration = await admin.query(`SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='fl_runs' AND column_name IN ('person_key', 'cancel_on_withdrawal', 'is_error_handler', 'is_embedded_child')`);
+    assert.equal(migration.rowCount, 4, '0002 migration must be applied');
     assert.equal((await admin.query("SELECT to_regclass('public.idx_fl_runs_active_person_withdrawal') AS index_name")).rows[0].index_name, 'idx_fl_runs_active_person_withdrawal');
     const rls = await admin.query("SELECT relname, relrowsecurity, relforcerowsecurity FROM pg_class WHERE oid = ANY($1::regclass[])", [tables.map(table => `public.${table}`)]);
     assert.equal(rls.rowCount, tables.length);

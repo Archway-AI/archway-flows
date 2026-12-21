@@ -113,19 +113,19 @@ BEGIN
   RAISE EXCEPTION 'fl_config_revisions is append-only (cannot %)', TG_OP;
 END $$;
 DO $$ BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.fl_flow_versions'::regclass AND tgname = 'fl_flow_versions_immutable' AND NOT tgisinternal AND tgenabled <> 'D') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.fl_flow_versions'::regclass AND tgname = 'fl_flow_versions_immutable' AND NOT tgisinternal AND tgenabled IN ('O', 'A') AND pg_get_triggerdef(oid) LIKE '%fl_reject_immutable_change()%') THEN
     DROP TRIGGER IF EXISTS fl_flow_versions_immutable ON public.fl_flow_versions;
     CREATE TRIGGER fl_flow_versions_immutable BEFORE UPDATE OR DELETE ON public.fl_flow_versions FOR EACH ROW EXECUTE FUNCTION public.fl_reject_immutable_change();
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.fl_flow_versions'::regclass AND tgname = 'fl_flow_versions_no_truncate' AND NOT tgisinternal AND tgenabled <> 'D') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.fl_flow_versions'::regclass AND tgname = 'fl_flow_versions_no_truncate' AND NOT tgisinternal AND tgenabled IN ('O', 'A') AND pg_get_triggerdef(oid) LIKE '%fl_reject_immutable_change()%') THEN
     DROP TRIGGER IF EXISTS fl_flow_versions_no_truncate ON public.fl_flow_versions;
     CREATE TRIGGER fl_flow_versions_no_truncate BEFORE TRUNCATE ON public.fl_flow_versions FOR EACH STATEMENT EXECUTE FUNCTION public.fl_reject_immutable_change();
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.fl_config_revisions'::regclass AND tgname = 'fl_config_revisions_immutable' AND NOT tgisinternal AND tgenabled <> 'D') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.fl_config_revisions'::regclass AND tgname = 'fl_config_revisions_immutable' AND NOT tgisinternal AND tgenabled IN ('O', 'A') AND pg_get_triggerdef(oid) LIKE '%fl_reject_immutable_change()%') THEN
     DROP TRIGGER IF EXISTS fl_config_revisions_immutable ON public.fl_config_revisions;
     CREATE TRIGGER fl_config_revisions_immutable BEFORE UPDATE OR DELETE ON public.fl_config_revisions FOR EACH ROW EXECUTE FUNCTION public.fl_reject_immutable_change();
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.fl_config_revisions'::regclass AND tgname = 'fl_config_revisions_no_truncate' AND NOT tgisinternal AND tgenabled <> 'D') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.fl_config_revisions'::regclass AND tgname = 'fl_config_revisions_no_truncate' AND NOT tgisinternal AND tgenabled IN ('O', 'A') AND pg_get_triggerdef(oid) LIKE '%fl_reject_immutable_change()%') THEN
     DROP TRIGGER IF EXISTS fl_config_revisions_no_truncate ON public.fl_config_revisions;
     CREATE TRIGGER fl_config_revisions_no_truncate BEFORE TRUNCATE ON public.fl_config_revisions FOR EACH STATEMENT EXECUTE FUNCTION public.fl_reject_immutable_change();
   END IF;
@@ -153,9 +153,11 @@ BEGIN
     IF NOT EXISTS (
       SELECT 1 FROM pg_catalog.pg_policies
       WHERE schemaname = 'public' AND tablename = table_name AND policyname = 'tenant_isolation'
+        AND permissive = 'PERMISSIVE'
+        AND roles = ARRAY['public']::name[]
         AND cmd = 'ALL'
-        AND qual LIKE '%current_setting(%app.org_id%'
-        AND with_check LIKE '%current_setting(%app.org_id%'
+        AND qual = '(org_id = NULLIF(btrim(current_setting(''app.org_id''::text, true)), ''''::text))'
+        AND with_check = '(org_id = NULLIF(btrim(current_setting(''app.org_id''::text, true)), ''''::text))'
     ) THEN
       EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON public.%I', table_name);
       EXECUTE format('CREATE POLICY tenant_isolation ON public.%I USING (org_id = NULLIF(btrim(current_setting(''app.org_id'', true)), '''')) WITH CHECK (org_id = NULLIF(btrim(current_setting(''app.org_id'', true)), ''''))', table_name);

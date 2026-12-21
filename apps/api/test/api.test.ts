@@ -750,13 +750,13 @@ test('embedded child runs refuse parent-definition replay and withdrawal continu
       }
       if (sql.includes('FROM fl_runs')) {
         if (String(args[0]) === 'embedded-run') {
-          return { rows: [{ id: 'embedded-run', flow_id: 'f1', flow_version_id: 'v1', workflow_id: 'org:wf:child', run_id: 'pending:org:wf:child', status: 'running', trigger_payload_json: { _embeddedChild: { flowSlug: 'inline', flowVersionId: 'v1', parentRunRecordId: 'parent-1' } }, is_error_handler: false }] };
+          return { rows: [{ id: 'embedded-run', flow_id: 'f1', flow_version_id: 'v1', workflow_id: 'org:wf:child', run_id: 'pending:org:wf:child', status: 'running', is_embedded_child: true, is_error_handler: false }] };
         }
-        return { rows: [{ id: 'child-run', flow_id: 'f1', flow_version_id: 'v1', workflow_id: 'org:wf:child', run_id: 'pending:org:wf:child', status: 'running', is_error_handler: false }] };
+        return { rows: [{ id: 'child-run', flow_id: 'f1', flow_version_id: 'v1', workflow_id: 'org:wf:child', run_id: 'pending:org:wf:child', status: 'running', is_embedded_child: false, is_error_handler: false }] };
       }
       if (sql.startsWith("UPDATE fl_runs SET run_id=$2 WHERE id=$1 AND run_id LIKE 'pending:%'")) {
         backfilledRunId = String(args[1]);
-        return { rows: [] };
+        return { rows: [{ run_id: backfilledRunId }] };
       }
       if (sql.startsWith('INSERT INTO fl_run_steps')) return { rows: [{ id: 'st-1', duration_ms: '10' }] };
       return { rows: [] };

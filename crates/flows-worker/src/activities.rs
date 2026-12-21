@@ -234,6 +234,8 @@ pub struct StepRecord {
     pub org_id: String,
     pub run_id: String,
     pub body: Value,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_run_id_backfill: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -856,9 +858,7 @@ impl FlowActivities {
             .filter(|id| !id.trim().is_empty())
         {
             for step in &mut batch.steps {
-                if step.get("node_id").and_then(Value::as_str) != Some("_child_start")
-                    && let Some(obj) = step.as_object_mut()
-                {
+                if let Some(obj) = step.as_object_mut() {
                     obj.insert(
                         "temporal_run_id".into(),
                         Value::String(wf_run_id.to_owned()),
@@ -878,7 +878,7 @@ impl FlowActivities {
         ctx: ActivityContext,
         mut step: StepRecord,
     ) -> Result<(), ActivityError> {
-        if step.body.get("node_id").and_then(Value::as_str) != Some("_child_start")
+        if !step.skip_run_id_backfill
             && let Some(wf_run_id) = ctx
                 .info()
                 .workflow_run_id
