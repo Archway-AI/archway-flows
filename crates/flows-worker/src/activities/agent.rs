@@ -249,7 +249,7 @@ impl AgentExecutor for HttpAgentExecutor {
             .header("x-archway-request-id", Uuid::new_v4().to_string())
             .header("content-type", "application/json")
             .timeout(Duration::from_millis(
-                (request.timeout_ms + 5000).min(MAX_AGENT_TIMEOUT_MS),
+                request.timeout_ms.saturating_add(15_000),
             ))
             .body(bytes)
             .send()

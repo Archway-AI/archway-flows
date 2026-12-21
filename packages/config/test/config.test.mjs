@@ -262,14 +262,14 @@ test('dry-run resolves expressions, routes approvals and never executes external
     trigger: { id: 'start', type: 'manual' },
     nodes: [
       { id: 'split', type: 'split_out', field: 'trigger.rows' },
-      { id: 'deduped', type: 'dedupe', items: { $expr: 'steps.split.output.items' }, by: 'id' },
-      { id: 'sorted', type: 'sort', items: { $expr: 'steps.deduped.output.items' }, by: 'score', order: 'desc' },
-      { id: 'top', type: 'limit', items: { $expr: 'steps.sorted.output.items' }, limit: 2 },
-      { id: 'agg', type: 'aggregate', items: { $expr: 'steps.top.output.items' }, op: 'sum', field: 'score' },
-      { id: 'cmp', type: 'compare_datasets', left: { $expr: 'steps.top.output.items' }, right: { $expr: 'trigger.baseline' }, key: 'id' },
-      { id: 'route', type: 'switch', cases: [{ port: 'high', condition: { op: 'gte', path: 'steps.agg.output.value', value: 15 } }] },
+      { id: 'deduped', type: 'dedupe', items: { $expr: 'steps.split.output' }, by: 'id' },
+      { id: 'sorted', type: 'sort', items: { $expr: 'steps.deduped.output' }, by: 'score', order: 'desc' },
+      { id: 'top', type: 'limit', items: { $expr: 'steps.sorted.output' }, limit: 2 },
+      { id: 'agg', type: 'aggregate', items: { $expr: 'steps.top.output' }, op: 'sum', field: 'score' },
+      { id: 'cmp', type: 'compare_datasets', left: { $expr: 'steps.top.output' }, right: { $expr: 'trigger.baseline' }, key: 'id' },
+      { id: 'route', type: 'switch', cases: [{ port: 'high', condition: { op: 'gte', path: 'steps.agg.output', value: 15 } }] },
       { id: 'hold', type: 'hold_until' },
-      { id: 'loop', type: 'for_each', items: { $expr: 'steps.top.output.items' }, body: [{ id: 'fmt', type: 'transform', output: { id: { $expr: 'loop.item.id' } } }] },
+      { id: 'loop', type: 'for_each', items: { $expr: 'steps.top.output' }, body: [{ id: 'fmt', type: 'transform', output: { id: { $expr: 'loop.item.id' } } }] },
       { id: 'fork', type: 'parallel' },
       { id: 'left', type: 'transform', output: { side: 'L' } },
       { id: 'right', type: 'transform', output: { side: 'R' } },
@@ -301,11 +301,12 @@ test('dry-run resolves expressions, routes approvals and never executes external
   const simOk = await simulateFlowDryRun(shapingFlow, { triggerPayload });
   assert.equal(simOk.ok, true, simOk.error);
   assert.equal(simOk.executedExternalWrites, 0);
-  assert.deepEqual(simOk.steps.find(s => s.nodeId === 'top').output.items.map(x => x.id), ['b', 'a']);
-  assert.equal(simOk.steps.find(s => s.nodeId === 'agg').output.value, 30);
-  assert.equal(simOk.steps.find(s => s.nodeId === 'cmp').output.onlyInLeft.length, 1);
-  assert.equal(simOk.steps.find(s => s.nodeId === 'cmp').output.onlyInRight.length, 1);
+  assert.deepEqual(simOk.steps.find(s => s.nodeId === 'top').output.map(x => x.id), ['b', 'a']);
+  assert.equal(simOk.steps.find(s => s.nodeId === 'agg').output, 30);
+  assert.equal(simOk.steps.find(s => s.nodeId === 'cmp').output.only_in_a.length, 1);
+  assert.equal(simOk.steps.find(s => s.nodeId === 'cmp').output.only_in_b.length, 1);
   assert.equal(simOk.steps.find(s => s.nodeId === 'cmp').output.changed.length, 1);
+  assert.deepEqual(simOk.steps.find(s => s.nodeId === 'cmp').output.changed[0].key, 'b');
   assert.deepEqual(simOk.steps.find(s => s.nodeId === 'join').output, { branches: [{ side: 'L' }, { side: 'R' }] });
   const simTimeout = await simulateFlowDryRun(shapingFlow, { triggerPayload, pinData: { hold: { timeout: true } } });
   assert.equal(simTimeout.ok, false);
@@ -375,8 +376,20 @@ test('simulation continues routed errors, validates webhook names and handles la
   for (const op of ['min','max']) {
     const aggregate = {...base,nodes:[{id:'agg',type:'aggregate',items:{$expr:'trigger.values'},op}],edges:[{from:'start',port:'out',to:'agg'}]};
     const outcome = await simulateFlowDryRun(aggregate,{triggerPayload:{values:Array.from({length:140000},(_,i)=>i)}});
-    assert.equal(outcome.ok,true); assert.equal(outcome.steps[0].output.value,op==='min'?0:139999);
+    assert.equal(outcome.ok,true); assert.equal(outcome.steps[0].output,op==='min'?0:139999);
   }
+  const parityFlow = {
+    ...base,
+    nodes: [
+      { id: 'page', type: 'limit', items: { $expr: 'trigger.rows' }, count: 1 },
+      { id: 'counted', type: 'aggregate', items: { $expr: 'steps.page.output' }, op: 'count' },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'page' }, { from: 'page', port: 'out', to: 'counted' }],
+  };
+  const parity = await simulateFlowDryRun(parityFlow, { triggerPayload: { rows: [{ id: 'A' }, { id: 'B' }] } });
+  assert.equal(parity.ok, true);
+  assert.deepEqual(parity.steps[0].output, [{ id: 'A' }]);
+  assert.equal(parity.steps[1].output, 1);
   for (const n of [0,-1,1.5]) {
     const parallel = {...base,nodes:[{id:'fork',type:'parallel'},{id:'left',type:'noop',output:'left'},{id:'right',type:'noop',output:'right'},{id:'join',type:'merge',strategy:'n_of',n}],edges:[{from:'start',port:'out',to:'fork'},{from:'fork',port:'out',to:'left'},{from:'fork',port:'out',to:'right'},{from:'left',port:'out',to:'join'},{from:'right',port:'out',to:'join'}]};
     const outcome = await simulateFlowDryRun(parallel); assert.equal(outcome.ok,true); assert.deepEqual(outcome.steps.find(s=>s.nodeId==='join').output.branches,['left','right']);

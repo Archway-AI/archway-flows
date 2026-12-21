@@ -670,7 +670,7 @@ test('replay fails closed for downstream and nested effects and records override
   let inserted: unknown;
   const client = {
     async query(sql: string, args: unknown[] = []) {
-      if (sql.startsWith('SELECT * FROM fl_runs')) return {rows:[{id:'source_record',flow_id:'f',flow_version_id:'v',trigger_event_id:'e',trigger_payload_json:{input:1},person_key:null,cancel_on_withdrawal:false}]};
+      if (sql.includes('FROM fl_runs')) return {rows:[{id:'source_record',flow_id:'f',flow_version_id:'v',trigger_event_id:'e',trigger_payload_json:{input:1},person_key:null,cancel_on_withdrawal:false,flow_slug:'test-flow'}]};
       if (sql.startsWith('SELECT v.definition_json')) return {rows:[{definition_json:definition,slug:'test-flow'}]};
       if (sql.includes('SELECT DISTINCT ON')) return {rows:[]};
       if (sql.startsWith('INSERT INTO fl_runs')) { inserted = JSON.parse(String(args[7])); return {rows:[]}; }
@@ -700,6 +700,10 @@ test('replay fails closed for downstream and nested effects and records override
   assert.deepEqual((inserted as {_replayAudit:unknown})._replayAudit,{actorId:'actor',orgRole:'admin',sourceRunId:'source_record',fromNodeId:'first',overridePolicy:true,blockedNodes:['first']});
   const invalid = await app.request('/v1/runs/old/replay',{method:'POST',headers:{authorization:'Bearer token'},body:JSON.stringify({fromNodeId:'../bad'})});
   assert.equal(invalid.status,400);
+  definition = {...base,nodes:[{id:'fork',type:'parallel'},{id:'a',type:'noop'},{id:'b',type:'noop'},{id:'join',type:'merge',mode:'wait_all_reachable'}],edges:[{from:'start',port:'out',to:'fork'},{from:'fork',port:'out',to:'a'},{from:'fork',port:'out',to:'b'},{from:'a',port:'out',to:'join'},{from:'b',port:'out',to:'join'}]};
+  const mergeReplay = await app.request('/v1/runs/old/replay',{method:'POST',headers:{authorization:'Bearer token','content-type':'application/json'},body:JSON.stringify({fromNodeId:'join'})});
+  assert.equal(mergeReplay.status,422);
+  assert.equal((await mergeReplay.json() as {error:string}).error,'invalid_replay_node');
 });
 
 test('webhook strips unsafe headers and persists normalized status and consent metadata', async () => {
@@ -715,6 +719,8 @@ test('webhook strips unsafe headers and persists normalized status and consent m
   const app = createApp({pool:{query:async()=>({rows:[{org_id:'org',subscription_id:'s'}]}),connect:async()=>client} as never,authResolver:()=>null,ingressResolver:()=>null,internalAuthSecret:'secret',workflowStarter:{async startWorkflow(){throw Error('unexpected');},async startSyncWebhook(req){started=req; return {status:200,body:{ok:true},runId:'run',runStatus,headers:{'x-safe':'yes','x-forwarded-for':'spoof','set-cookie':'bad','location':'https://evil.test','access-control-allow-origin':'*','x-bad':'good\r\nbad','x-unicode':'😃','bad name':'bad','vary':'accept'}};}}});
   const response = await app.request('/v1/ingress/webhooks/token',{method:'POST',body:JSON.stringify({userId:'person'})});
   assert.equal(response.status,200); assert.equal(response.headers.get('x-safe'),'yes'); assert.equal(response.headers.get('vary'),'accept');
+  assert.equal(response.headers.get('x-content-type-options'),'nosniff');
+  assert.equal(response.headers.get('content-security-policy'),"default-src 'none'; sandbox");
   for (const key of ['x-forwarded-for','set-cookie','location','access-control-allow-origin','x-bad','x-unicode']) assert.equal(response.headers.get(key),null);
   assert.equal([...response.headers.keys()].includes('bad name'), false);
   assert.equal(updates[0]?.[2],'succeeded'); assert.equal(inserts[0]?.[10],'person'); assert.equal(inserts[0]?.[11],true); assert.equal(started?.personKey,'person'); assert.equal(started?.cancelOnWithdrawal,true);
@@ -727,6 +733,7 @@ test('simulation secrets and signed internal key boundaries fail before database
   for (const body of [{pinData:{x:{password:'secret'}}},{triggerPayload:{token:'sk_live_1234567890abcdef'}}]) assert.equal((await app.request('/v1/flows/example/simulate',{method:'POST',headers:{authorization:'Bearer token'},body:JSON.stringify(body)})).status,422);
   for (const [method,path,body,status] of [
     ['GET','/internal/state/org/poll_cursor/key','',403],
+    ['GET','/internal/state/org/_schedule_outbox/daily','',403],
     ['GET',`/internal/state/org/${'a'.repeat(129)}/key`,'',400],
     ['POST',`/internal/dedupe/org/${'a'.repeat(129)}/key`,'{}',400],
   ] as const) {

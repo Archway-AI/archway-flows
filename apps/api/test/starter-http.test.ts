@@ -39,13 +39,40 @@ test('HTTP bridge signs schedule, consent and synchronous webhook requests', asy
     assert.equal(request.headers.get('x-archway-org-id'), 'org');
     assert.ok(verifyInternalSignature(request.method, path, body, request.headers.get('x-archway-internal-signature'), 'secret'));
     calls.push({ method: request.method, path, body });
-    if (path === '/workflows/start-sync') return Response.json({ status: 201, headers: { 'x-test': 'yes' }, body: { done: true } });
+    if (path === '/workflows/start-sync') {
+      return Response.json({
+        workflowId: 'workflow',
+        runId: 'run-sync-1',
+        alreadyExists: false,
+        response: { status: 201, headers: { 'x-test': 'yes' }, body: { done: true } },
+        runStatus: 'succeeded',
+        output: { done: true },
+      });
+    }
     return new Response(null, { status: request.method === 'DELETE' ? 404 : 204 });
   } });
   await starter.syncSchedule({ orgId: 'org', scheduleId: 'schedule' });
   await starter.deleteSchedule('org', 'schedule/one');
   await starter.signalConsentWithdrawal({ orgId: 'org', workflowId: 'workflow/one', personKey: 'person', eventId: 'event' });
-  assert.deepEqual(await starter.startSyncWebhook({ orgId: 'org', workflowId: 'workflow', flowId: 'flow', flowSlug: 'slug', flowVersionId: 'version', triggerEventId: 'event', event: {}, timeoutMs: 500 }), { status: 201, headers: { 'x-test': 'yes' }, body: { done: true } });
+  assert.deepEqual(await starter.startSyncWebhook({ orgId: 'org', workflowId: 'workflow', flowId: 'flow', flowSlug: 'slug', flowVersionId: 'version', triggerEventId: 'event', event: {}, timeoutMs: 500 }), {
+    status: 201,
+    headers: { 'x-test': 'yes' },
+    body: { done: true },
+    workflowId: 'workflow',
+    runId: 'run-sync-1',
+    alreadyExists: false,
+    runStatus: 'succeeded',
+    output: { done: true },
+  });
+  const badStarter = new HttpWorkflowStarter({
+    url: 'http://bridge/',
+    authSecret: 'secret',
+    async fetch() { return Response.json({ status: 201, headers: {}, body: { legacy: true } }); },
+  });
+  await assert.rejects(
+    badStarter.startSyncWebhook({ orgId: 'org', workflowId: 'workflow', flowId: 'flow', flowSlug: 'slug', flowVersionId: 'version', triggerEventId: 'event', event: {}, timeoutMs: 500 }),
+    /Invalid workflow bridge response/,
+  );
   assert.deepEqual(calls.map(({ method, path }) => [method, path]), [
     ['POST', '/schedules/sync'], ['DELETE', '/schedules/schedule%2Fone'],
     ['POST', '/workflows/workflow%2Fone/signal/consent-withdrawal'], ['POST', '/workflows/start-sync'],

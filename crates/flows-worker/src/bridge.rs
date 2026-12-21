@@ -208,6 +208,7 @@ async fn start_workflow(
         trigger_event: req.event,
         subflows: req.subflows,
         record_steps: None,
+        register_run: None,
         poll_interval_sec: bridge.poll_interval_sec,
         activity_timeout_sec: bridge.activity_timeout_sec,
         agent_task_queue: bridge.agent_task_queue.clone(),
@@ -255,7 +256,12 @@ async fn start_workflow(
             check_owner(&handle, &org_id).await?;
         }
         if sync_timeout.is_some() {
-            response["response"] = json!(await_webhook(&handle).await?);
+            let outcome = await_webhook(&handle).await?;
+            response["response"] = json!(outcome.response);
+            response["runStatus"] = json!(outcome.run_status);
+            if let Some(output) = outcome.output {
+                response["output"] = output;
+            }
         }
         Ok(Json(response))
     };
@@ -272,9 +278,15 @@ fn webhook_poll_delay(attempt: usize) -> Duration {
     Duration::from_millis(millis)
 }
 
+struct SyncWebhookOutcome {
+    response: WebhookResponse,
+    run_status: &'static str,
+    output: Option<Value>,
+}
+
 async fn await_webhook(
     handle: &WorkflowHandle<Client, RunMarker>,
-) -> Result<WebhookResponse, StatusCode> {
+) -> Result<SyncWebhookOutcome, StatusCode> {
     let query = || handle.query(FlowRun::webhook_response, (), Default::default());
     let poll = async {
         let mut attempt = 0;
@@ -287,7 +299,11 @@ async fn await_webhook(
         }
     };
     let mut result = tokio::select! {
-        response = poll => return Ok(response),
+        response = poll => return Ok(SyncWebhookOutcome {
+            response,
+            run_status: "running",
+            output: None,
+        }),
         result = handle.get_result(Default::default()) => result.map_err(|err| {
             if err.is_workflow_outcome() {
                 StatusCode::UNPROCESSABLE_ENTITY
@@ -296,19 +312,32 @@ async fn await_webhook(
             }
         })?,
     };
-    if let Some(response) = query().await.map_err(|_| StatusCode::BAD_GATEWAY)? {
-        return Ok(response);
+    let run_status = match result.get("status").and_then(Value::as_str) {
+        Some("cancelled") => "cancelled",
+        Some("failed") => "failed",
+        _ => "succeeded",
+    };
+    let output = result.get_mut("output").map(Value::take);
+    if let Some(ref value) = output {
+        flows_kernel::validate::secrets::inspect(value)
+            .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
     }
-    let body = result
-        .get_mut("output")
-        .map(Value::take)
-        .unwrap_or_default();
-    flows_kernel::validate::secrets::inspect(&body)
-        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
-    Ok(WebhookResponse {
-        status: 200,
-        headers: BTreeMap::new(),
-        body,
+    if let Some(response) = query().await.map_err(|_| StatusCode::BAD_GATEWAY)? {
+        return Ok(SyncWebhookOutcome {
+            response,
+            run_status,
+            output,
+        });
+    }
+    let body = output.clone().unwrap_or_default();
+    Ok(SyncWebhookOutcome {
+        response: WebhookResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body,
+        },
+        run_status,
+        output,
     })
 }
 

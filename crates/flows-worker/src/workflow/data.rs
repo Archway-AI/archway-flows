@@ -33,6 +33,7 @@ fn inline(operation: &ShapeOperation) -> StepResult<bool> {
         | ShapeOperation::Sort { input, .. }
         | ShapeOperation::Limit { input, .. } => (input, None),
         ShapeOperation::CompareDatasets { a, b, .. } => (a, Some(b)),
+        ShapeOperation::JoinByKey { .. } => return Ok(false),
         ShapeOperation::Dedupe {
             scope_key: Some(_), ..
         } => return Ok(false),

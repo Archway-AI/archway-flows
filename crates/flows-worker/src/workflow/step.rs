@@ -8,7 +8,7 @@ use flows_kernel::{
     validate::{needs_idempotency_key, query_args, valid_schema_hash},
 };
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use temporalio_common::{RetryPolicy, error::IncomingError};
 use temporalio_sdk::{
     ActivityExecutionError, ActivityOptions, LocalActivityOptions, WorkflowCancellationToken,
@@ -69,6 +69,7 @@ pub(super) struct Step<'a> {
     pub(super) run: &'a FlowRunInput,
     pub(super) id: &'a str,
     pub(super) cancel: WorkflowCancellationToken,
+    pub(super) started_at: Option<SystemTime>,
     pub(super) input: Value,
     pub(super) action_id: Option<String>,
     pub(super) receipt_id: Option<String>,
@@ -80,11 +81,21 @@ impl<'a> Step<'a> {
         id: &'a str,
         cancel: WorkflowCancellationToken,
     ) -> Self {
+        Self::new_at(run, id, cancel, None)
+    }
+
+    pub(super) fn new_at(
+        run: &'a FlowRunInput,
+        id: &'a str,
+        cancel: WorkflowCancellationToken,
+        started_at: Option<SystemTime>,
+    ) -> Self {
         Self {
             buffer: StepBuffer::default(),
             run,
             id,
             cancel,
+            started_at,
             input: Value::Null,
             action_id: None,
             receipt_id: None,
@@ -120,11 +131,27 @@ impl<'a> Step<'a> {
         if let Some(value) = fields.get_mut("output_json") {
             crate::control_plane::sanitize_output(value);
         }
-        if matches!(run_status, "succeeded" | "failed" | "cancelled") {
-            let timestamp = ctx
-                .workflow_time()
-                .and_then(|t| OffsetDateTime::from(t).format(&Rfc3339).ok());
-            fields.insert("finished_at".into(), timestamp.into());
+        if let Some(started) = self.started_at
+            && let Ok(ts) = OffsetDateTime::from(started).format(&Rfc3339)
+        {
+            fields.insert("started_at".into(), Value::String(ts));
+        }
+        if matches!(status, "succeeded" | "failed" | "cancelled")
+            || matches!(run_status, "succeeded" | "failed" | "cancelled")
+        {
+            if let Some(finished) = ctx.workflow_time() {
+                if let Ok(ts) = OffsetDateTime::from(finished).format(&Rfc3339) {
+                    fields.insert("finished_at".into(), Value::String(ts));
+                }
+                if let Some(started) = self.started_at {
+                    let duration_ms = finished
+                        .duration_since(started)
+                        .unwrap_or_default()
+                        .as_millis()
+                        .min(i64::MAX as u128) as i64;
+                    fields.insert("duration_ms".into(), json!(duration_ms));
+                }
+            }
         }
         if !ctx.patched(BATCH_V1_REPLAY_PATCH) {
             let record = StepRecord {

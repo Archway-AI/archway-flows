@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::activities::{ExternalizeInput, ExternalizeRequest, FlowActivities, combine_batches};
+use crate::activities::{
+    ExternalizeInput, ExternalizeRequest, FlowActivities, HydrateInput, PartitionBlobInput,
+    combine_batches,
+};
 use flows_data::{BlobRefEnvelope, DEFAULT_EXTERNALIZE_THRESHOLD_BYTES};
 use flows_kernel::{
     expr::{extract_step_refs, parse_expr},
@@ -172,7 +175,7 @@ pub struct BatchInput {
     body: Body,
     data: Value,
     start_index: usize,
-    items: Vec<Value>,
+    items: Value,
 }
 
 impl BatchInput {
@@ -182,18 +185,19 @@ impl BatchInput {
         body: &Body,
         context: &Value,
         start_index: usize,
-        items: &[Value],
+        items: Value,
     ) -> StepResult<Self> {
         let batch = Self {
             run: FlowRunInput {
                 record_steps: Some(false),
+                register_run: Some(false),
                 ..run.clone()
             },
             profile: profile.to_owned(),
             body: body.clone(),
             data: context.clone(),
             start_index,
-            items: items.to_vec(),
+            items,
         };
         if json_size(&batch, MAX_BATCH_BYTES)
             .map_err(|_| INVALID)?
@@ -272,9 +276,31 @@ impl FlowBatchChild {
             .targets(&body.entry, "item")
             .chain(graph.targets(&body.entry, "out"))
             .collect::<BTreeSet<_>>();
-        let mut results = Vec::with_capacity(input.items.len());
+        let raw_items = if input.items.get("$blobRef").is_some() {
+            let options = LocalActivityOptions::builder()
+                .schedule_to_close_timeout(input.run.timeout())
+                .include_arguments_in_marker(false)
+                .cancellation_token(exec.cancel.clone())
+                .build();
+            ctx.execute_local_activity(
+                FlowActivities::hydrate_blob,
+                HydrateInput {
+                    org_id: input.run.org_id.clone(),
+                    value: input.items,
+                },
+                options,
+            )
+            .await
+            .map_err(|_| termination("BLOB_NOT_FOUND"))?
+        } else {
+            input.items
+        };
+        let Value::Array(items) = raw_items else {
+            return Err(termination(INVALID));
+        };
+        let mut results = Vec::with_capacity(items.len());
         let mut data = input.data;
-        for (local_idx, item) in input.items.into_iter().enumerate() {
+        for (local_idx, item) in items.into_iter().enumerate() {
             let index = input
                 .start_index
                 .checked_add(local_idx)
@@ -407,14 +433,43 @@ impl<W: State> Execution<'_, W> {
         data: &Value,
         step: &mut Step<'_>,
     ) -> StepResult<Output> {
-        let items = loop_items(extra, data)?;
         let batch_size = size(extra, "batchSize", 25, 100)?;
         let concurrency = size(extra, "maxConcurrency", 5, 20)?;
-        let batches = items.len().div_ceil(batch_size);
+        let raw_items = template(extra.get("items").ok_or(INVALID)?, data).map_err(|_| INVALID)?;
+        let (total_count, batch_payloads): (usize, Vec<Value>) =
+            if raw_items.get("$blobRef").is_some() && self.ctx.patched(super::BLOB_CONSUMER_V1_PATCH)
+            {
+                let mut opts = self.run.options(None);
+                opts.cancellation_token = Some(step.cancel.clone());
+                let partitioned = self
+                    .ctx
+                    .execute_activity(
+                        FlowActivities::partition_blob,
+                        PartitionBlobInput {
+                            org_id: self.run.org_id.clone(),
+                            value: raw_items,
+                            batch_size,
+                            max_items: MAX_FOREACH_ITEMS,
+                        },
+                        opts,
+                    )
+                    .await
+                    .map_err(|err| step.activity_error(err))?;
+                (partitioned.count, partitioned.batches)
+            } else {
+                let items = parse_loop_items(raw_items)?;
+                let count = items.len();
+                let chunks = items
+                    .chunks(batch_size)
+                    .map(|slice| Value::Array(slice.to_vec()))
+                    .collect();
+                (count, chunks)
+            };
+        let batches = batch_payloads.len();
         let mut results = Vec::with_capacity(batches);
         step.input =
-            json!({"count":items.len(),"batchSize":batch_size,"maxConcurrency":concurrency});
-        if !items.is_empty() {
+            json!({"count":total_count,"batchSize":batch_size,"maxConcurrency":concurrency});
+        if !batch_payloads.is_empty() {
             let body = Body::new(self.graph, step.id, body)?;
             let context = body.context(data)?;
             for start in (0..batches).step_by(concurrency) {
@@ -430,12 +485,12 @@ impl<W: State> Execution<'_, W> {
                             &body,
                             &context,
                             start_index,
-                            &items[start_index..(start_index + batch_size).min(items.len())],
+                            batch_payloads[idx].clone(),
                         )?;
                         let id =
                             self.scope
                                 .id(self.ctx.workflow_id(), step.id, &format!("batch:{idx}"));
-                        let opts = child_options(id, &self.cancel, true);
+                        let opts = child_options(id, &self.cancel, true, false);
                         Ok(async move {
                             let child = self
                                 .ctx
@@ -475,9 +530,23 @@ impl<W: State> Execution<'_, W> {
         data: &Value,
         step: &mut Step<'_>,
     ) -> StepResult<Output> {
-        let (input, wait) = subflow_input(self.graph.profile, config, data, step)?;
+        let (mut input, wait) = subflow_input(self.graph.profile, config, data, step)?;
+        let child_cancel = input
+            .definition
+            .pointer("/tenant/consentPolicy/cancelOnWithdrawal")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || self.ctx.state(|s| s.flow().cancel_on_withdrawal);
+        if !wait
+            && child_cancel
+            && self.run.record_steps != Some(false)
+            && self.ctx.patched(super::REGISTER_RUN_V1_PATCH)
+        {
+            input.record_steps = Some(true);
+            input.register_run = Some(true);
+        }
         let id = self.scope.id(self.ctx.workflow_id(), step.id, "subflow");
-        let opts = child_options(id.clone(), &self.cancel, wait);
+        let opts = child_options(id.clone(), &self.cancel, wait, child_cancel);
         let child = self
             .ctx
             .start_child_workflow(FlowRun::run, input, opts)
@@ -556,6 +625,7 @@ fn subflow_input(
         org_runner_queues: run.org_runner_queues.clone(),
         subflows,
         record_steps: Some(false),
+        register_run: Some(false),
         person_key: run.person_key.clone(),
         replay: None,
     };
@@ -566,11 +636,16 @@ fn child_options(
     id: String,
     cancel: &WorkflowCancellationToken,
     wait: bool,
+    cancel_on_withdrawal: bool,
 ) -> ChildWorkflowOptions {
     let mut opts = ChildWorkflowOptions::workflow_id(id);
     opts.id_reuse_policy = WorkflowIdReusePolicy::RejectDuplicate;
     if wait {
         opts.cancellation_token = Some(cancel.clone());
+    } else if cancel_on_withdrawal {
+        opts.cancellation_token = Some(cancel.clone());
+        opts.cancel_type = ChildWorkflowCancellationType::TryCancel;
+        opts.parent_close_policy = ParentClosePolicy::Abandon;
     } else {
         // None inherits the parent workflow's cancellation token in the Rust SDK.
         opts.cancellation_token = Some(WorkflowCancellationToken::new());
@@ -580,16 +655,19 @@ fn child_options(
     opts
 }
 
-fn loop_items(extra: &Config, data: &Value) -> StepResult<Vec<Value>> {
-    let Value::Array(items) =
-        template(extra.get("items").ok_or(INVALID)?, data).map_err(|_| INVALID)?
-    else {
+fn parse_loop_items(value: Value) -> StepResult<Vec<Value>> {
+    let Value::Array(items) = value else {
         return Err(INVALID);
     };
     if items.len() > MAX_FOREACH_ITEMS {
         return Err(INVALID);
     }
     Ok(items)
+}
+
+#[cfg(test)]
+fn loop_items(extra: &Config, data: &Value) -> StepResult<Vec<Value>> {
+    parse_loop_items(template(extra.get("items").ok_or(INVALID)?, data).map_err(|_| INVALID)?)
 }
 
 #[cfg(test)]

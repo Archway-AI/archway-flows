@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use temporalio_sdk::WorkflowCancellationToken;
 
 use super::{Execution, Graph, State, StepResult};
+use crate::activities::{FlowActivities, ShapeInput, ShapeOperation};
 
 fn branches<'a>(graph: &Graph<'a>, node: &NodeSpec) -> BTreeMap<&'a str, BTreeSet<&'a str>> {
     let mut ports = BTreeMap::<_, BTreeSet<_>>::new();
@@ -242,16 +243,49 @@ pub(super) async fn run<W: State>(
             "mode":"n_of", "n":n, "completed":completed, "branches":reached
         }),
         MergeMode::JoinByKey => {
-            join_by_key(join_key.as_ref().ok_or("INVALID_MERGE")?, &reached, data)?
+            let key = join_key.as_ref().ok_or("INVALID_MERGE")?;
+            if reached.values().any(contains_blob_ref)
+                && exec.ctx.patched(super::BLOB_CONSUMER_V1_PATCH)
+            {
+                let mut opts = exec.run.options(Some(merge));
+                opts.cancellation_token = Some(exec.cancel.clone());
+                exec.ctx
+                    .execute_activity(
+                        FlowActivities::shape_data,
+                        ShapeInput {
+                            org_id: exec.run.org_id.clone(),
+                            operation: ShapeOperation::JoinByKey {
+                                key: key.clone(),
+                                reached,
+                                data: data.clone(),
+                            },
+                        },
+                        opts,
+                    )
+                    .await
+                    .map_err(|_| "INVALID_JOIN_RECORD")?
+            } else {
+                join_by_key_values(key, &reached, data)?
+            }
         }
     };
-    if !errors.is_empty() {
+    if !errors.is_empty() && output.is_object() {
         output["errors"] = json!(errors);
     }
     Ok(output)
 }
 
-fn join_by_key(
+fn contains_blob_ref(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            map.contains_key("$blobRef") || map.values().any(contains_blob_ref)
+        }
+        Value::Array(items) => items.iter().any(contains_blob_ref),
+        _ => false,
+    }
+}
+
+pub(crate) fn join_by_key_values(
     key: &ExprOrString,
     reached: &BTreeMap<String, Value>,
     data: &Value,

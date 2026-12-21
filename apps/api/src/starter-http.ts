@@ -63,7 +63,38 @@ export class HttpWorkflowStarter implements WorkflowStarter {
     const timeoutMs = Math.max(15_000, (request.timeoutMs ?? 15_000) + 5_000);
     const response = await this.send('POST', '/workflows/start-sync', request.orgId, request, timeoutMs);
     const result: unknown = await response.json();
-    if (!result || typeof result !== 'object' || !('status' in result) || typeof result.status !== 'number' || !Number.isInteger(result.status) || result.status < 200 || result.status > 599 || !('headers' in result) || !result.headers || typeof result.headers !== 'object' || Array.isArray(result.headers) || Object.values(result.headers).some(value => typeof value !== 'string') || !('body' in result)) throw new Error('Invalid workflow bridge response');
-    return result as SyncWebhookResult;
+    if (!result || typeof result !== 'object' || Array.isArray(result)) {
+      throw new Error('Invalid workflow bridge response');
+    }
+    const envelope = result as Record<string, unknown>;
+    if (envelope.workflowId !== request.workflowId || typeof envelope.runId !== 'string' || !envelope.runId.trim() || typeof envelope.alreadyExists !== 'boolean') {
+      throw new Error('Invalid workflow bridge response');
+    }
+    const inner = envelope.response;
+    if (!inner || typeof inner !== 'object' || Array.isArray(inner)) {
+      throw new Error('Invalid workflow bridge response');
+    }
+    const payload = inner as Record<string, unknown>;
+    if (
+      typeof payload.status !== 'number' || !Number.isInteger(payload.status) || payload.status < 200 || payload.status > 599 ||
+      !payload.headers || typeof payload.headers !== 'object' || Array.isArray(payload.headers) ||
+      Object.values(payload.headers).some(value => typeof value !== 'string') ||
+      !Object.hasOwn(payload, 'body')
+    ) {
+      throw new Error('Invalid workflow bridge response');
+    }
+    if (envelope.runStatus !== undefined && typeof envelope.runStatus !== 'string') {
+      throw new Error('Invalid workflow bridge response');
+    }
+    return {
+      status: payload.status,
+      headers: payload.headers as Record<string, string>,
+      body: payload.body,
+      workflowId: envelope.workflowId,
+      runId: envelope.runId,
+      alreadyExists: envelope.alreadyExists,
+      ...(typeof envelope.runStatus === 'string' ? { runStatus: envelope.runStatus } : {}),
+      ...(Object.hasOwn(envelope, 'output') ? { output: envelope.output } : {}),
+    };
   }
 }

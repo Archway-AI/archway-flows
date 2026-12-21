@@ -124,6 +124,26 @@ describe('Wave 3.3', () => {
     await ds.setPinData!(flow.slug, 'done', null);
     expect(calls.at(-1)).toMatchObject({ url: '/api/v1/flows/sample-flow/pin-data/done', method: 'DELETE' });
     expect((await ds.getFlow(flow.slug)).pinData?.done).toBeUndefined();
+    await ds.publishFlow(flow.slug);
+    expect(calls.at(-1)).toMatchObject({ url: '/api/v1/flows/sample-flow/publish', method: 'POST', body: { flow_version_id: 'v1' } });
+  });
+  it('suppresses negative step and run durations from out-of-order timestamps', async () => {
+    const client = new FlowsApiClient({
+      baseUrl: '/api',
+      fetch: async (input) => {
+        const url = String(input);
+        if (url.endsWith('/steps')) {
+          return Response.json({ steps: [{ node_id: 'step_a', status: 'succeeded', started_at: '2026-12-20T00:00:02.000Z', finished_at: '2026-12-20T00:00:01.000Z' }] });
+        }
+        return Response.json({ id: 'run-1', flow_slug: 'sample-flow', status: 'succeeded', started_at: '2026-12-20T00:00:02.000Z', finished_at: '2026-12-20T00:00:01.000Z' });
+      },
+    });
+    const ds = createApiDataSource(client);
+    const run = await ds.getRun('run-1');
+    expect(run.flowSlug).toBe('sample-flow');
+    expect(run.durationMs).toBeUndefined();
+    const steps = await ds.getRunSteps('run-1');
+    expect(steps[0]?.durationMs).toBeUndefined();
   });
   it('skips malformed manifests and keeps valid palette items', () => {
     const warnings: string[] = [];

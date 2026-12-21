@@ -260,11 +260,12 @@ fn cli_and_agent_consume_only_matching_approvals_and_share_replay_protection() {
             .err(),
         Some(MISMATCH)
     );
-    let agent = run
+    let (agent, compensation) = run
         .consume_for_agent(&reference, &data, "org_01", &["note".into()])
         .unwrap();
     assert_eq!(agent.tool, "note");
     assert_eq!(agent.expires_at, claims["expiresAt"]);
+    assert_eq!(compensation.action_id, claims["actionId"]);
     assert_eq!(
         run.consume_for_cli(&reference, &data, "org_01", &digest)
             .err(),

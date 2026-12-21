@@ -168,10 +168,11 @@ impl<W: State> Execution<'_, W> {
         opts.cancellation_token = Some(step.cancel.clone());
         opts.do_not_eagerly_execute = queue.is_some();
         opts.task_queue = queue;
-        let minimum = Duration::from_millis(request.timeout_ms) + Duration::from_secs(10);
+        let minimum = Duration::from_millis(request.timeout_ms) + Duration::from_secs(20);
         opts.close_timeouts = ActivityCloseTimeouts::StartToClose(self.run.timeout().max(minimum));
+        let mut ledger_warrant = None;
         if let Some(reference) = warrant_ref {
-            let warrant = self.ctx.state_mut(|state| {
+            let (warrant, compensation) = self.ctx.state_mut(|state| {
                 state.flow_mut().consume_for_agent(
                     &reference,
                     data,
@@ -181,16 +182,34 @@ impl<W: State> Execution<'_, W> {
             })?;
             step.action_id = Some(warrant.action_id.clone());
             request.warrant = Some(warrant);
+            ledger_warrant = Some(compensation);
             opts.retry_policy
                 .get_or_insert_default()
                 .set_maximum_attempts(1);
         }
-        let mut result = self
+        let mut result = match self
             .ctx
             .execute_activity(FlowActivities::agent_run, request, opts)
             .await
-            .map_err(|err| step.activity_error(err))?;
-        let output = result.take_output()?;
+        {
+            Ok(result) => result,
+            Err(err) => {
+                let code = step.activity_error(err);
+                if let Some(warrant) = ledger_warrant {
+                    return super::step::compensate_unknown(self.ctx, step, warrant, code).await;
+                }
+                return Err(code);
+            }
+        };
+        let output = match result.take_output() {
+            Ok(output) => output,
+            Err(code) => {
+                if let Some(warrant) = ledger_warrant {
+                    return super::step::compensate_unknown(self.ctx, step, warrant, code).await;
+                }
+                return Err(code);
+            }
+        };
         self.externalize_output(output, step).await.map(Output::out)
     }
 }

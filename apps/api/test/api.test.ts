@@ -37,7 +37,7 @@ test('health and authentication routes', async () => {
 test('internal HMAC binds organization and run to the signed body', async () => {
   const client = {
     async query(sql: string) {
-      if (sql.startsWith('SELECT * FROM fl_runs WHERE id=')) return { rows: [{ id: 'record-1' }] };
+      if (sql.includes('FROM fl_runs') && sql.includes('WHERE r.id=')) return { rows: [{ id: 'record-1', flow_slug: 'example' }] };
       if (sql.startsWith('INSERT INTO fl_run_steps')) return { rows: [{ id: 'step-1' }] };
       return { rows: [] };
     },
@@ -170,7 +170,7 @@ test('Postgres control plane and webhook integration', async (t) => {
     starterHook = null;
     assert.equal(failedIngress.status, 503);
     const failedRun = await withOrgTx(pool, org, (client) => client.query<{ status: string; error_summary: string | null; finished_at: Date | null }>("SELECT status,error_summary,finished_at FROM fl_runs WHERE trigger_event_id='fail-event-001'"));
-    assert.equal(failedRun.rows[0]?.status, 'failed');
+    assert.equal(failedRun.rows[0]?.status, 'start_failed');
     assert.equal(failedRun.rows[0]?.error_summary, 'temporal unavailable');
     assert.ok(failedRun.rows[0]?.finished_at !== null);
     const retriedIngress = await ingress(failingEvent, signWebhookBody(JSON.stringify(failingEvent), secret, now));
@@ -349,14 +349,61 @@ test('Postgres control plane and webhook integration', async (t) => {
     const payload = JSON.stringify({ hello: 'world' });
     const webhookPath = `/v1/ingress/webhooks/${mintedBody.token}`;
     assert.equal((await webhookApp.request(webhookPath, { method: 'POST', body: payload })).status, 401);
-    const response = await webhookApp.request(webhookPath, { method: 'POST', headers: { 'x-archway-signature': signWebhookBody(payload, secret, now) }, body: payload });
+    const sig = signWebhookBody(payload, secret, now);
+    const response = await webhookApp.request(webhookPath, { method: 'POST', headers: { 'x-archway-signature': sig }, body: payload });
     assert.equal(response.status, 201, await response.clone().text());
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(response.headers.get('content-security-policy'), "default-src 'none'; sandbox");
     assert.deepEqual(await response.json(), { accepted: true });
+    assert.equal((await webhookApp.request(webhookPath, { method: 'POST', headers: { 'x-archway-signature': sig }, body: payload })).status, 409);
+
+    const runDetail = await app.request(`/v1/runs/${replayRun.rows[0]?.id}`, { headers: { authorization: `Bearer ${token}` } });
+    assert.equal(runDetail.status, 200);
+    assert.equal((await runDetail.json() as { flow_slug: string }).flow_slug, example.slug);
+
+    assert.equal((await app.request(`/v1/flows/${example.slug}/versions?limit=1`, { headers: { authorization: `Bearer ${token}` } })).status, 200);
+    assert.equal((await app.request(`/v1/flows/${example.slug}/versions?limit=201`, { headers: { authorization: `Bearer ${token}` } })).status, 400);
+
+    const ownerDedupePath = `/internal/dedupe/${org}/orders/owner-retry-key`;
+    assert.equal((await (await signed('POST', ownerDedupePath, { ttlSec: 60, ownerId: 'act-1' })).json()).duplicate, false);
+    assert.equal((await (await signed('POST', ownerDedupePath, { ttlSec: 60, ownerId: 'act-1' })).json()).duplicate, false);
+    assert.equal((await (await signed('POST', ownerDedupePath, { ttlSec: 60, ownerId: 'act-2' })).json()).duplicate, true);
+
+    const regPath = '/internal/runs/register';
+    const regBody = { org_id: org, flow_slug: example.slug, flow_version_id: (await withOrgTx(pool, org, c => c.query<{ active_version_id: string }>('SELECT active_version_id FROM fl_flows WHERE slug=$1', [example.slug]))).rows[0]?.active_version_id, workflow_id: `sched:${org}:test:1`, run_id: 'sched-temporal-run-1', trigger_event_id: 'sched-evt-1', trigger_payload_json: { type: 'schedule' } };
+    const regFirst = await signed('POST', regPath, regBody);
+    assert.equal(regFirst.status, 200, await regFirst.clone().text());
+    const regId = (await regFirst.json() as { id: string }).id;
+    const regSecond = await signed('POST', regPath, regBody);
+    assert.equal(regSecond.status, 200);
+    assert.equal((await regSecond.json() as { id: string }).id, regId);
+
+    const pinFlow = { ...manualFlow, slug: 'pin-tombstone-flow', title: 'Pin Tombstone', pinData: { done: { embedded: 1 } }, nodes: [{ id: 'done', type: 'noop' }], edges: [{ from: 'start', port: 'out', to: 'done' }] };
+    assert.equal((await post('/v1/flows', { slug: pinFlow.slug, title: pinFlow.title })).status, 201);
+    assert.equal((await post(`/v1/flows/${pinFlow.slug}/versions`, pinFlow)).status, 201);
+    assert.equal((await post(`/v1/flows/${pinFlow.slug}/publish`, {})).status, 200);
+    assert.equal((await app.request(`/v1/flows/${pinFlow.slug}/pin-data/done`, { method: 'DELETE', headers: { authorization: `Bearer ${token}` } })).status, 200);
+    const afterTombstoneClear = await (await app.request(`/v1/flows/${pinFlow.slug}`, { headers: { authorization: `Bearer ${token}` } })).json() as { pin_data: Record<string, unknown>; definition: { pinData?: Record<string, unknown> } };
+    assert.equal(afterTombstoneClear.pin_data.done, undefined);
+    assert.equal(afterTombstoneClear.definition.pinData?.done, undefined);
+
+    const terminalFailEvent = { event_id: 'terminal-fail-001', event_name: 'order_created', properties: { total_cents: 60000, risk_level: 'high' } };
+    assert.equal((await ingress(terminalFailEvent, signWebhookBody(JSON.stringify(terminalFailEvent), secret, now))).status, 202);
+    const terminalRun = await withOrgTx(pool, org, c => c.query<{ id: string; flow_version_id: string }>('SELECT id,flow_version_id FROM fl_runs WHERE trigger_event_id=$1', ['terminal-fail-001']));
+    const origVersion = terminalRun.rows[0]!.flow_version_id;
+    await withOrgTx(pool, org, c => c.query("UPDATE fl_runs SET status='failed',finished_at=now(),error_summary='runtime boom' WHERE id=$1", [terminalRun.rows[0]!.id]));
+    const redelivered = await ingress(terminalFailEvent, signWebhookBody(JSON.stringify(terminalFailEvent), secret, now));
+    assert.equal(redelivered.status, 202);
+    assert.equal((await redelivered.json() as { status: string }).status, 'duplicate');
+    const afterRedeliver = await withOrgTx(pool, org, c => c.query<{ status: string; flow_version_id: string }>('SELECT status,flow_version_id FROM fl_runs WHERE id=$1', [terminalRun.rows[0]!.id]));
+    assert.equal(afterRedeliver.rows[0]?.status, 'failed');
+    assert.equal(afterRedeliver.rows[0]?.flow_version_id, origVersion);
+
     const prunePlan = await (await post('/v1/config/plan', { config: updatedConfig, prune: true })).json();
     const pruned = await post('/v1/config/apply', { config: updatedConfig, dry_run: false, prune: true, expected_revision: prunePlan.before_revision, plan_hash: prunePlan.plan_hash });
     assert.equal(pruned.status, 200);
     const prunedBody = await pruned.json();
-    assert.equal(prunedBody.summary.delete, 3);
+    assert.equal(prunedBody.summary.delete, 4);
   } finally { await pool.end(); await admin.end(); }
 });
 
@@ -399,4 +446,153 @@ test('extension catalog requires authentication and auth failures expose only pu
   assert.equal(result.extensions.length, 6);
   const expectedTriggerCount = BUILTIN_ESTATE_MANIFESTS.reduce((sum, manifest) => sum + manifest.triggers.length, 0);
   assert.equal(result.palette.triggers.length, expectedTriggerCount);
+});
+
+test('schedule outbox retries after bridge failure even when config diff is empty, and subflows resolve snapshots', async () => {
+  const kv = new Map<string, unknown>();
+  const flowsTable = new Map<string, { id: string; slug: string; title: string; status: string; active_version_id: string | null }>();
+  const versionsTable = new Map<string, { id: string; flow_id: string; version_num: number; definition_json: Record<string, unknown>; content_sha256: string }>();
+  let latestSnapshot: Record<string, unknown> | null = null;
+  const client = {
+    async query(sql: string, args: unknown[] = []) {
+      if (sql.includes('SELECT f.slug,v.definition_json FROM fl_flows')) {
+        const rows = [...flowsTable.values()].filter(f => f.status === 'active' && f.active_version_id).map(f => ({ slug: f.slug, definition_json: versionsTable.get(f.active_version_id!)!.definition_json }));
+        return { rows };
+      }
+      if (sql.startsWith('SELECT snapshot_json FROM fl_config_revisions')) {
+        return { rows: latestSnapshot ? [{ snapshot_json: latestSnapshot }] : [] };
+      }
+      if (sql.startsWith('SELECT id, slug, title, description, status, active_version_id FROM fl_flows WHERE slug')) {
+        const found = flowsTable.get(String(args[0]));
+        return { rows: found ? [found] : [] };
+      }
+      if (sql.startsWith('INSERT INTO fl_flows')) {
+        flowsTable.set(String(args[2]), { id: String(args[0]), slug: String(args[2]), title: String(args[3]), status: 'draft', active_version_id: null });
+        return { rows: [] };
+      }
+      if (sql.startsWith('SELECT id, definition_json, content_sha256 FROM fl_flow_versions')) {
+        const found = versionsTable.get(String(args[0]));
+        return { rows: found ? [found] : [] };
+      }
+      if (sql.startsWith('INSERT INTO fl_flow_versions')) {
+        const def = JSON.parse(String(args[3])) as Record<string, unknown>;
+        versionsTable.set(String(args[0]), { id: String(args[0]), flow_id: String(args[2]), version_num: versionsTable.size + 1, definition_json: def, content_sha256: String(args[4]) });
+        return { rows: [] };
+      }
+      if (sql.startsWith('UPDATE fl_flows SET title=')) {
+        const row = [...flowsTable.values()].find(f => f.id === args[0]);
+        if (row) { row.status = 'active'; row.active_version_id = String(args[3]); }
+        return { rows: [] };
+      }
+      if (sql.startsWith('SELECT f.id,f.active_version_id,v.definition_json FROM fl_flows')) {
+        const f = flowsTable.get(String(args[0]));
+        return { rows: f && f.active_version_id ? [{ id: f.id, active_version_id: f.active_version_id, definition_json: versionsTable.get(f.active_version_id)!.definition_json }] : [] };
+      }
+      if (sql.startsWith('SELECT v.definition_json FROM fl_flow_versions v JOIN fl_flows f')) {
+        const f = flowsTable.get(String(args[0]));
+        const v = versionsTable.get(String(args[1]));
+        return { rows: f && v && v.flow_id === f.id ? [{ definition_json: v.definition_json }] : [] };
+      }
+      if (sql.startsWith('INSERT INTO fl_state_kv')) {
+        kv.set(`${args[1]}:${args[2]}`, JSON.parse(String(args[3])));
+        return { rows: [] };
+      }
+      if (sql.startsWith('SELECT key,value_json FROM fl_state_kv WHERE namespace=')) {
+        const prefix = `${args[0]}:`;
+        const rows = [...kv.entries()].filter(([k]) => k.startsWith(prefix)).map(([k, v]) => ({ key: k.slice(prefix.length), value_json: v }));
+        return { rows };
+      }
+      if (sql.startsWith('SELECT value_json FROM fl_state_kv WHERE namespace=')) {
+        const key = `${args[0]}:${args[1]}`;
+        return { rows: kv.has(key) ? [{ value_json: kv.get(key) }] : [] };
+      }
+      if (sql.startsWith('DELETE FROM fl_state_kv WHERE namespace=')) {
+        kv.delete(`${args[0]}:${args[1]}`);
+        return { rows: [] };
+      }
+      if (sql.startsWith('INSERT INTO fl_config_revisions')) {
+        latestSnapshot = JSON.parse(String(args[5])) as Record<string, unknown>;
+        return { rows: [] };
+      }
+      return { rows: [] };
+    },
+    release() {},
+  };
+  let syncCalls = 0;
+  let failFirst = true;
+  const app = createApp({
+    pool: { connect: async () => client } as unknown as Pool,
+    authResolver: createStaticTokenAuthResolver({ tok: { orgId: 'org', actorId: 'actor', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] } }),
+    ingressResolver: () => null,
+    internalAuthSecret: 'secret',
+    workflowStarter: {
+      async startWorkflow() { throw new Error('unused'); },
+      async syncSchedule() {
+        syncCalls++;
+        if (failFirst) { failFirst = false; throw new Error('bridge down'); }
+      },
+    },
+  });
+  const flowDef = { schema: 'archway.flows.definition.v1', slug: 'daily-flow', title: 'Daily', tenant: { connectProfileSlug: 'store-primary' }, trigger: { id: 'start', type: 'manual' }, nodes: [{ id: 'done', type: 'noop' }], edges: [{ from: 'start', port: 'out', to: 'done' }] };
+  const desired = buildFlowsConfigEnvelope({ flows: [flowDef], schedules: [{ slug: 'daily-run', flowSlug: 'daily-flow', cron: '0 3 * * *', timezone: 'UTC' }] });
+  const plan1 = await (await app.request('/v1/config/plan', { method: 'POST', headers: { authorization: 'Bearer tok', 'content-type': 'application/json' }, body: JSON.stringify({ config: desired }) })).json() as { before_revision: string; plan_hash: string };
+  const firstApply = await app.request('/v1/config/apply', { method: 'POST', headers: { authorization: 'Bearer tok', 'content-type': 'application/json' }, body: JSON.stringify({ config: desired, dry_run: false, expected_revision: plan1.before_revision, plan_hash: plan1.plan_hash }) });
+  assert.equal(firstApply.status, 500);
+  assert.equal(syncCalls, 1);
+  assert.equal(kv.size, 1);
+  const plan2 = await (await app.request('/v1/config/plan', { method: 'POST', headers: { authorization: 'Bearer tok', 'content-type': 'application/json' }, body: JSON.stringify({ config: desired }) })).json() as { before_revision: string; plan_hash: string; has_changes: boolean };
+  assert.equal(plan2.has_changes, false);
+  const secondApply = await app.request('/v1/config/apply', { method: 'POST', headers: { authorization: 'Bearer tok', 'content-type': 'application/json' }, body: JSON.stringify({ config: desired, dry_run: false, expected_revision: plan2.before_revision, plan_hash: plan2.plan_hash }) });
+  assert.equal(secondApply.status, 200);
+  assert.equal(syncCalls, 2);
+  assert.equal(kv.size, 0);
+});
+
+test('consent withdrawal signals pending and waiting_approval runs and eager start preserves run_id', async () => {
+  const signalled: string[] = [];
+  let withdrawalQuery = '';
+  const updates: Array<{ sql: string; args: unknown[] }> = [];
+  const client = {
+    async query(sql: string, args: unknown[] = []) {
+      if (sql.includes('SELECT workflow_id FROM fl_runs WHERE person_key=')) {
+        withdrawalQuery = sql;
+        return { rows: [{ workflow_id: 'org:wf:pending-1' }, { workflow_id: 'org:wf:approval-2' }] };
+      }
+      if (sql.startsWith('SELECT f.id,f.slug,v.id AS version_id')) {
+        return { rows: [{ id: 'f1', slug: 'hook', version_id: 'v1', definition_json: { tenant: { connectProfileSlug: 'store-primary' }, nodes: [{ id: 'done', type: 'noop' }] }, webhook_secret_ref: null }] };
+      }
+      if (sql.startsWith('INSERT INTO fl_runs')) return { rows: [{ id: 'rec-1' }] };
+      if (sql.startsWith('UPDATE fl_runs SET run_id=')) { updates.push({ sql, args }); return { rows: [] }; }
+      return { rows: [] };
+    },
+    release() {},
+  };
+  const secret = 'wh-secret';
+  const app = createApp({
+    pool: { query: async () => ({ rows: [{ org_id: 'org', flow_id: 'f1', subscription_id: 'sub-1' }] }), connect: async () => client } as unknown as Pool,
+    authResolver: () => null,
+    ingressResolver: () => ({ orgId: 'org', webhookSecret: secret }),
+    internalAuthSecret: 'int-secret',
+    nowSec: () => now,
+    workflowStarter: {
+      async startWorkflow(req) { return { workflowId: req.workflowId, runId: 'real-temporal-run-id' }; },
+      async signalConsentWithdrawal(req) { signalled.push(req.workflowId); },
+    },
+  });
+  const payload = JSON.stringify({ event_id: 'evt_withdraw_01', person_key: 'person-1' });
+  const withdrawRes = await app.request('/v1/ingress/connections/org/consent-withdrawal', {
+    method: 'POST',
+    headers: { 'x-archway-signature': signWebhookBody(payload, secret, now) },
+    body: payload,
+  });
+  assert.equal(withdrawRes.status, 200);
+  assert.match(withdrawalQuery, /'pending'/);
+  assert.match(withdrawalQuery, /'waiting_approval'/);
+  assert.deepEqual(signalled, ['org:wf:pending-1', 'org:wf:approval-2']);
+
+  const hookRes = await app.request('/v1/ingress/webhooks/token', { method: 'POST', body: '{}' });
+  assert.equal(hookRes.status, 202);
+  assert.equal(updates.length, 1);
+  assert.doesNotMatch(updates[0]!.sql, /WHERE id=\$1 AND status='pending'/);
+  assert.match(updates[0]!.sql, /SET run_id=\$2,status=CASE WHEN status='pending'/);
 });

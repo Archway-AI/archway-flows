@@ -3,6 +3,19 @@ import path from 'node:path';
 
 const config: NextConfig = {
   reactStrictMode: true,
+  async headers() {
+    return [
+      {
+        source: '/:path*',
+        headers: [
+          { key: 'X-Content-Type-Options', value: 'nosniff' },
+          { key: 'X-Frame-Options', value: 'DENY' },
+          { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
+          { key: 'Permissions-Policy', value: 'camera=(), microphone=(), geolocation=()' },
+        ],
+      },
+    ];
+  },
   transpilePackages: ['@archwayai/flows-config', '@archwayai/flows-extensions'],
   turbopack: { resolveAlias: { '@archwayai/flows-config': '../../packages/config/src/index.ts', '@archwayai/flows-extensions': '../../packages/extensions/src/browser.ts', 'node:crypto': { browser: './src/lib/browser-shims/node-crypto.ts' } } },
   webpack(config, { isServer, webpack }) {

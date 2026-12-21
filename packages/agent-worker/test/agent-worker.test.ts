@@ -144,10 +144,19 @@ test('governed warrants require matching fields and a pinned schema, and are sin
   } finally { await close(f.server); }
 });
 
-test('failed completion does not double-seal an already attempted completion', async () => {
+test('failed completion attempts unknown seal fallback and governed write errors fail the agent run', async () => {
   const write = { ...descriptor, annotations: { ...descriptor.annotations!, readOnlyHint: false } }; const f = await connectFixture(write); const statuses: string[] = [];
   const executor = new ConnectMcpToolExecutor({ baseUrl: f.baseUrl, tokenResolver: () => 'token', allowInsecureLocalhostForTests: true, warrantVerifier: async () => ({ ok: true, actionId: 'a' }), completeAction: async p => { statuses.push(p.status); throw new Error('failed'); } });
-  try { await assert.rejects(executor.callTool({ ...ctx, allowGovernedWrites: true, schemaHashes: { lookup: computeToolDigest(write) }, warrant: { actionId: 'a', warrantToken: 't', orgId: 'org1', tool: 'lookup', expiresAt: Date.now() + 10_000 } }, { name: 'lookup', arguments: {} }, new AbortController().signal)); assert.deepEqual(statuses, ['succeeded']); } finally { await close(f.server); }
+  try {
+    await assert.rejects(executor.callTool({ ...ctx, allowGovernedWrites: true, schemaHashes: { lookup: computeToolDigest(write) }, warrant: { actionId: 'a', warrantToken: 't', orgId: 'org1', tool: 'lookup', expiresAt: Date.now() + 10_000 } }, { name: 'lookup', arguments: {} }, new AbortController().signal));
+    assert.deepEqual(statuses, ['succeeded', 'unknown']);
+    const governedRun = await runBoundedAgent(
+      { ...request, allowGovernedWrites: true, schemaHashes: { lookup: computeToolDigest(write) }, warrant: { actionId: 'a', warrantToken: 't', orgId: 'org1', tool: 'lookup', expiresAt: Date.now() + 10_000 } },
+      { provider: { async complete() { return call(); } }, toolExecutor: executor },
+    );
+    assert.equal(governedRun.ok, false);
+    if (!governedRun.ok) assert.equal(governedRun.code, 'AGENT_MODEL_ERROR');
+  } finally { await close(f.server); }
 });
 
 test('HTTP replay, concurrent run limits and server timeouts', async () => {

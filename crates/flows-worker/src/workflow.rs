@@ -33,10 +33,14 @@ pub use children::FlowBatchChild;
 pub use cli::expected_runner_queue;
 pub use consent::ConsentWithdrawalSignal;
 use graph::{Execution, Graph};
+pub(crate) use parallel::join_by_key_values;
 pub use replay::ReplaySeed;
 use step::Step;
 pub use wait::ConnectionsEventSignal;
 pub use webhook::WebhookResponse;
+
+pub(super) const REGISTER_RUN_V1_PATCH: &str = "flows-register-run-v1";
+pub(super) const BLOB_CONSUMER_V1_PATCH: &str = "flows-blob-consumer-v1";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct FlowRunInput {
@@ -57,6 +61,8 @@ pub struct FlowRunInput {
     pub subflows: BTreeMap<String, Value>,
     #[serde(default)]
     pub record_steps: Option<bool>,
+    #[serde(default)]
+    pub register_run: Option<bool>,
     #[serde(default)]
     pub agent_task_queue: Option<String>,
     #[serde(default)]
@@ -339,6 +345,25 @@ impl FlowRun {
             .state_mut(|s| s.input.take())
             .ok_or_else(|| termination("INVALID_DEFINITION"))?;
         input.validate_org().map_err(termination)?;
+        if input.register_run == Some(true)
+            && input.record_steps != Some(false)
+            && ctx.patched(REGISTER_RUN_V1_PATCH)
+        {
+            let register = crate::activities::RegisterRunInput {
+                org_id: input.org_id.clone(),
+                flow_slug: input.flow_slug.clone(),
+                flow_version_id: input.flow_version_id.clone(),
+                trigger_event_id: input.run_record_id.clone(),
+                trigger_payload: input.trigger_event.clone(),
+            };
+            let mut opts = input.options(None);
+            opts.cancellation_token = Some(WorkflowCancellationToken::new());
+            let registered_id = ctx
+                .execute_activity(crate::activities::FlowActivities::register_run, register, opts)
+                .await
+                .map_err(|_| termination("RUN_REGISTER_FAILED"))?;
+            input.run_record_id = registered_id;
+        }
         let flow = match input.take_definition() {
             Ok(flow) => flow,
             Err(code) => {

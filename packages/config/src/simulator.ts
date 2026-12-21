@@ -149,29 +149,122 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       else if (node.type === 'noop') { if (!hasPin) output = resolve(node.output ?? {}, context); }
       else if (node.type === 'transform') { if (!hasPin) output = resolve(node.output ?? node.mapping ?? node.template ?? {}, context); }
       else if (node.type === 'split_out') { if (!hasPin) {
+        const hasSource = node.input !== undefined || node.source !== undefined;
+        const sourceValue = hasSource ? input(node.input ?? node.source) : context;
         const parents: RecordValue = Object.create(null) as RecordValue;
         for (const path of Array.isArray(node.includeParentFields) ? node.includeParentFields : []) {
           if (typeof path !== 'string' || !path || path.split('.').some(part => forbidden.has(part))) throw new Error('Invalid parent path');
           const name = path.split('.').at(-1) ?? ''; if (Object.hasOwn(parents, name)) throw new Error('DuplicateKey');
-          const value = readPath(context, path); if (value === undefined) throw new Error('MissingPath'); parents[name] = value;
+          const value = readPath(sourceValue, path); if (value === undefined) throw new Error('MissingPath'); parents[name] = value;
         }
-        const items = array(node.field ?? node.input ?? node.items ?? node.path).map(item => {
+        const rawList = hasSource
+          ? (typeof node.path === 'string' ? readPath(sourceValue, node.path) : typeof node.field === 'string' ? readPath(sourceValue, node.field) : sourceValue)
+          : input(node.field ?? node.items ?? node.path);
+        const list = Array.isArray(rawList) ? rawList : [];
+        output = list.map(item => {
           if (!Object.keys(parents).length) return item;
           const values = isRecord(item) ? item : { item };
           if (Object.keys(values).some(name => Object.hasOwn(parents, name))) throw new Error('DuplicateKey');
           return { ...parents, ...values };
-        }); output = { items };
+        });
       } }
       else if (node.type === 'sort') {
-        if (!hasPin) { const list = array(node.items ?? node.input ?? node.path); const by = node.by ?? node.field ?? node.key; const direction = node.order === 'desc' || node.direction === 'desc' ? -1 : 1; output = { items: list.map((value, index) => ({ value, index })).sort((a, b) => { const x = field(by, a.value); const y = field(by, b.value); return (x === y ? 0 : x === undefined || x === null ? -1 : y === undefined || y === null ? 1 : (x as string) < (y as string) ? -1 : 1) * direction || a.index - b.index; }).map(item => item.value) }; }
+        if (!hasPin) {
+          const list = array(node.items ?? node.input ?? node.path);
+          const keys = Array.isArray(node.keys) && node.keys.length > 0
+            ? node.keys.filter(isRecord).map(entry => ({ by: entry.field ?? entry.by ?? entry.key, direction: entry.direction === 'desc' || entry.order === 'desc' ? -1 : 1 }))
+            : [{ by: node.by ?? node.field ?? node.key, direction: node.order === 'desc' || node.direction === 'desc' ? -1 : 1 }];
+          output = list.map((value, index) => ({ value, index })).sort((a, b) => {
+            for (const spec of keys) {
+              const x = field(spec.by, a.value); const y = field(spec.by, b.value);
+              const cmp = (x === y ? 0 : x === undefined || x === null ? -1 : y === undefined || y === null ? 1 : (x as string) < (y as string) ? -1 : 1) * spec.direction;
+              if (cmp !== 0) return cmp;
+            }
+            return a.index - b.index;
+          }).map(item => item.value);
+        }
       } else if (node.type === 'limit') {
-        if (!hasPin) { const list = array(node.items ?? node.input ?? node.path); const offset = Math.max(0, Math.trunc(Number(node.offset ?? 0))); const limit = Math.max(0, Math.trunc(Number(node.limit ?? node.maxItems ?? node.count ?? list.length))); output = { items: list.slice(offset, offset + limit) }; }
+        if (!hasPin) { const list = array(node.items ?? node.input ?? node.path); const offset = Math.max(0, Math.trunc(Number(node.offset ?? 0))); const limit = Math.max(0, Math.trunc(Number(node.limit ?? node.maxItems ?? node.count ?? list.length))); output = list.slice(offset, offset + limit); }
       } else if (node.type === 'dedupe') {
-        if (!hasPin) { const seen = new Set<string>(); output = { items: array(node.items ?? node.input ?? node.path).filter(item => { const k = key(field(node.by ?? node.key ?? node.field, item)); if (seen.has(k)) return false; seen.add(k); return true; }) }; }
+        if (!hasPin) {
+          const seen = new Set<string>();
+          const keyExprSource = typeof node.keyExpr === 'string' ? node.keyExpr : isRecord(node.keyExpr) && typeof node.keyExpr.$expr === 'string' ? node.keyExpr.$expr : typeof node.key === 'string' && /^(loop|trigger|steps|vars)(\.|$)/.test(node.key) ? node.key : isRecord(node.key) && typeof node.key.$expr === 'string' ? node.key.$expr : null;
+          const priorLoop = context.loop;
+          output = array(node.items ?? node.input ?? node.path).filter((item, index) => {
+            let raw: unknown;
+            if (keyExprSource !== null) { context.loop = { item, index }; raw = expression(keyExprSource, context); }
+            else raw = field(node.by ?? node.key ?? node.field, item);
+            const k = key(raw); if (seen.has(k)) return false; seen.add(k); return true;
+          });
+          context.loop = priorLoop;
+        }
       } else if (node.type === 'aggregate') {
-        if (!hasPin) { const groups = new Map<string, { group: unknown; values: unknown[] }>(); for (const item of array(node.items ?? node.input ?? node.path)) { const group = field(node.groupBy, item); const k = node.groupBy === undefined ? '' : key(group); const entry = groups.get(k) ?? { group, values: [] }; entry.values.push(field(node.valueField ?? node.field, item)); groups.set(k, entry); } const op = String(node.op ?? node.operation ?? 'count'); const aggregated = [...groups.values()].map(({ group, values }) => { const nums = values.map(Number).filter(Number.isFinite); const value = op === 'collect' ? values : op === 'count' ? values.length : op === 'sum' ? nums.reduce((a, b) => a + b, 0) : op === 'avg' ? (nums.length ? nums.reduce((a, b) => a + b, 0) / nums.length : null) : op === 'min' ? (nums.length ? nums.reduce((a, b) => Math.min(a, b)) : null) : op === 'max' ? (nums.length ? nums.reduce((a, b) => Math.max(a, b)) : null) : null; return node.groupBy === undefined ? value : { group, value }; }); output = node.groupBy === undefined ? { value: aggregated[0] ?? (op === 'count' || op === 'sum' ? 0 : null) } : { groups: aggregated }; }
+        if (!hasPin) {
+          const list = array(node.items ?? node.input ?? node.path);
+          const spec = isRecord(node.spec) ? node.spec : node;
+          const computeAgg = (rows: unknown[], aggSpec: RecordValue): unknown => {
+            const op = String(aggSpec.op ?? aggSpec.operation ?? 'count');
+            const targetField = aggSpec.valueField ?? aggSpec.field;
+            if (op === 'group_by' || aggSpec.groupBy !== undefined) {
+              const groupField = aggSpec.groupBy ?? aggSpec.field;
+              const buckets = new Map<string, unknown[]>();
+              for (const item of rows) {
+                const rawGroup = field(groupField, item);
+                const bucketKey = typeof rawGroup === 'string' ? rawGroup : key(rawGroup);
+                const bucket = buckets.get(bucketKey) ?? []; bucket.push(item); buckets.set(bucketKey, bucket);
+              }
+              const subAggs = isRecord(aggSpec.aggregations) ? aggSpec.aggregations : null;
+              const grouped: RecordValue = Object.create(null) as RecordValue;
+              for (const [bucketKey, bucketRows] of buckets) {
+                if (forbidden.has(bucketKey)) throw new Error('Forbidden key');
+                if (subAggs && Object.keys(subAggs).length > 0) {
+                  const rowObj: RecordValue = Object.create(null) as RecordValue;
+                  for (const [name, childSpec] of Object.entries(subAggs)) {
+                    if (forbidden.has(name) || !isRecord(childSpec)) throw new Error('Invalid aggregation');
+                    rowObj[name] = computeAgg(bucketRows, childSpec);
+                  }
+                  grouped[bucketKey] = rowObj;
+                } else if (aggSpec.groupBy !== undefined && op !== 'group_by') {
+                  grouped[bucketKey] = computeAgg(bucketRows, { ...aggSpec, groupBy: undefined });
+                } else {
+                  grouped[bucketKey] = bucketRows;
+                }
+              }
+              return grouped;
+            }
+            const rawValues = rows.map(item => targetField === undefined ? item : field(targetField, item));
+            const nonNull = rawValues.filter(v => v !== null && v !== undefined);
+            if (op === 'count') return targetField === undefined ? rows.length : nonNull.length;
+            if (op === 'collect') return aggSpec.skipNulls === true ? nonNull : rawValues;
+            const nums = nonNull.map(Number).filter(Number.isFinite);
+            if (op === 'sum') return nums.reduce((a, b) => a + b, 0);
+            if (op === 'avg') return nums.length ? nums.reduce((a, b) => a + b, 0) / nums.length : null;
+            if (op === 'min') return nums.length ? nums.reduce((a, b) => Math.min(a, b)) : null;
+            if (op === 'max') return nums.length ? nums.reduce((a, b) => Math.max(a, b)) : null;
+            return null;
+          };
+          output = computeAgg(list, spec);
+        }
       } else if (node.type === 'compare_datasets') {
-        if (!hasPin) { const left = array(node.left ?? node.a ?? node.sourceA); const right = array(node.right ?? node.b ?? node.sourceB); const by = node.key ?? node.by ?? node.joinKey; const leftMap = new Map(left.map(item => [key(field(by, item)), item])); const rightMap = new Map(right.map(item => [key(field(by, item)), item])); const onlyInLeft = left.filter(item => !rightMap.has(key(field(by, item)))); const onlyInRight = right.filter(item => !leftMap.has(key(field(by, item)))); const inBoth = left.filter(item => rightMap.has(key(field(by, item)))); const changed = inBoth.filter(item => key(item) !== key(rightMap.get(key(field(by, item))))).map(item => ({ left: item, right: rightMap.get(key(field(by, item))) })); output = { onlyInLeft, onlyInRight, inBoth, changed }; }
+        if (!hasPin) {
+          const left = array(node.a ?? node.left ?? node.datasetA ?? node.sourceA);
+          const right = array(node.b ?? node.right ?? node.datasetB ?? node.sourceB);
+          const by = node.keyField ?? node.key ?? node.by ?? node.joinKey;
+          const leftEntries = left.map(item => ({ rawKey: field(by, item), canonicalKey: key(field(by, item)), item }));
+          const rightMap = new Map(right.map(item => [key(field(by, item)), item]));
+          const leftMap = new Map(leftEntries.map(entry => [entry.canonicalKey, entry.item]));
+          const only_in_a = leftEntries.filter(entry => !rightMap.has(entry.canonicalKey)).map(entry => entry.item);
+          const only_in_b = right.filter(item => !leftMap.has(key(field(by, item))));
+          const same: unknown[] = [];
+          const changed: Array<{ key: unknown; before: unknown; after: unknown }> = [];
+          for (const entry of leftEntries) {
+            if (!rightMap.has(entry.canonicalKey)) continue;
+            const after = rightMap.get(entry.canonicalKey);
+            if (key(entry.item) === key(after)) same.push(entry.item);
+            else changed.push({ key: entry.rawKey, before: entry.item, after });
+          }
+          output = { only_in_a, only_in_b, same, changed };
+        }
       } else if (node.type === 'respond_to_webhook') {
         if (!hasPin) output = resolve({ status: node.status ?? 200, headers: node.headers ?? {}, body: node.body ?? null }, context);
         if (!isRecord(output) || typeof output.status !== 'number' || !Number.isInteger(output.status) || output.status < 200 || output.status > 599 || !isRecord(output.headers) || Object.values(output.headers).some(v => typeof v !== 'string')) throw new Error('Invalid webhook response');

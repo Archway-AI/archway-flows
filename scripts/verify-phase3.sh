@@ -7,6 +7,7 @@ export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
 postgres_id=
 temporal_pid=
 studio_pid=
+verify_tmp_dir=$(mktemp -d)
 cleanup() {
   local result=$?
   if [[ -n "$studio_pid" ]]; then
@@ -20,6 +21,7 @@ cleanup() {
   if [[ -n "$postgres_id" ]]; then
     docker rm --force "$postgres_id" >/dev/null || result=1
   fi
+  rm -rf "$verify_tmp_dir"
   exit "$result"
 }
 trap cleanup EXIT
@@ -41,7 +43,7 @@ wait_ready() {
 
 echo "=== 1. Full Workspace Build, Format, Clippy, Rust Crates & WASM Parity ==="
 if [[ ! -d node_modules ]]; then
-  pnpm install --no-lockfile
+  pnpm install --frozen-lockfile
 fi
 pnpm -r build
 cargo fmt --all -- --check
@@ -91,7 +93,7 @@ node scripts/soak-phase2.mjs
 
 echo "=== 5. Live Flows Studio Next.js 16 SSR Smoke Test & Hallmark Static Audit ==="
 studio_port=$(node -e "const server = require('node:net').createServer(); server.listen(0, '127.0.0.1', () => { console.log(server.address().port); server.close(); });")
-pnpm --filter @archwayai/flows-studio exec next start -H 127.0.0.1 -p "$studio_port" >/tmp/flows-studio-verify.log 2>&1 &
+pnpm --filter @archwayai/flows-studio exec next start -H 127.0.0.1 -p "$studio_port" >"$verify_tmp_dir/studio.log" 2>&1 &
 studio_pid=$!
 wait_ready "Flows Studio" curl -sf "http://127.0.0.1:${studio_port}/api/health"
 kill -0 "$studio_pid"
@@ -116,7 +118,6 @@ const base = `http://127.0.0.1:${process.argv[1]}`;
 kill -TERM "$studio_pid" 2>/dev/null || true
 wait "$studio_pid" 2>/dev/null || true
 studio_pid=
-rm -f /tmp/flows-studio-verify.log
 
 if [[ -f "$HOME/.agents/skills/hallmark/scripts/sloplint.mjs" ]]; then
   node "$HOME/.agents/skills/hallmark/scripts/sloplint.mjs" apps/studio/src --scope app
@@ -137,5 +138,7 @@ cargo test -p flows-worker --test phase0_e2e -- --nocapture
 cargo test -p flows-worker --test wave1_1_control_flow -- --nocapture
 cargo test -p flows-worker --test wave1_3_worker -- --nocapture
 cargo test -p flows-worker --test wave2_4_phase2_e2e -- --nocapture
+cargo build -p flows-worker --bin flows-worker
+FLOWS_REQUIRE_TEMPORAL=1 node --test apps/api/test/bridge-contract.test.mjs
 
 echo "=== PHASE 3 FULL VERIFICATION PASSED ==="

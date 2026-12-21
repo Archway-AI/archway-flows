@@ -42,7 +42,10 @@ pub use cli::{
     CliRunInput, CliRunLimits, CliRunOutput, CliRunWarrant, CliRunnerActivities,
     LedgerCliWarrantVerifier,
 };
-pub use data::{ExternalizeInput, ExternalizeRequest, HydrateInput, ShapeInput, ShapeOperation};
+pub use data::{
+    ExternalizeInput, ExternalizeRequest, HydrateInput, PartitionBlobInput, PartitionBlobOutput,
+    ShapeInput, ShapeOperation,
+};
 pub(crate) use data::{combine_batches, data_code};
 use data::{data_error, hydrate};
 pub use request::HttpInput;
@@ -135,6 +138,15 @@ pub struct GovernedResult {
     pub output: Value,
     pub action_id: String,
     pub receipt_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct RegisterRunInput {
+    pub org_id: String,
+    pub flow_slug: String,
+    pub flow_version_id: String,
+    pub trigger_event_id: String,
+    pub trigger_payload: Value,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -586,15 +598,44 @@ impl FlowActivities {
             .map_err(data_error)
     }
 
+    #[activity(name = "blob.partition")]
+    pub async fn partition_blob(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PartitionBlobInput,
+    ) -> Result<PartitionBlobOutput, ActivityError> {
+        input
+            .execute(
+                &*self.blob_store,
+                self.blob_threshold_bytes
+                    .min(DEFAULT_EXTERNALIZE_THRESHOLD_BYTES),
+            )
+            .await
+            .map_err(data_error)
+    }
+
     #[activity(name = "data.shape")]
     pub async fn shape_data(
         self: Arc<Self>,
-        _ctx: ActivityContext,
+        ctx: ActivityContext,
         input: ShapeInput,
     ) -> Result<Value, ActivityError> {
+        let info = ctx.info();
+        let owner_raw = json!({
+            "workflowId": info.workflow_id.as_deref().unwrap_or_default(),
+            "runId": info.workflow_run_id.as_deref().unwrap_or_default(),
+            "activityId": &info.activity_id,
+        });
+        let owner_id = canonical_digest("archway.flows.dedupe_owner.v1", &owner_raw)
+            .map_err(|_| failure("DATA_ERROR", true))?;
         let output = input
             .operation
-            .execute(&input.org_id, &*self.blob_store, &*self.dedupe_store)
+            .execute(
+                &input.org_id,
+                &*self.blob_store,
+                &*self.dedupe_store,
+                &owner_id,
+            )
             .await
             .map_err(data_error)?;
         self.externalize(&input.org_id, output).await
@@ -746,6 +787,37 @@ impl FlowActivities {
         input: CompleteAction,
     ) -> Result<CompleteActionResult, ActivityError> {
         input.compensate(&self.ledger).await
+    }
+
+    #[activity(name = "control_plane.register_run")]
+    pub async fn register_run(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        input: RegisterRunInput,
+    ) -> Result<String, ActivityError> {
+        let info = ctx.info();
+        let workflow_id = info
+            .workflow_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| failure("INVALID_ARGS", true))?;
+        let run_id = info
+            .workflow_run_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| failure("INVALID_ARGS", true))?;
+        self.control_plane
+            .register_run(
+                &input.org_id,
+                &input.flow_slug,
+                &input.flow_version_id,
+                workflow_id,
+                run_id,
+                &input.trigger_event_id,
+                input.trigger_payload,
+            )
+            .await
+            .map_err(|_| failure("RUN_REGISTER_FAILED", false))
     }
 
     #[activity(name = "control_plane.record_steps_batch")]

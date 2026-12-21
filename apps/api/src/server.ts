@@ -17,15 +17,24 @@ const pool = createPool(databaseUrl);
 await assertNonPrivilegedRuntimeRole(pool);
 const bridgeUrl = process.env.ARCHWAY_FLOWS_BRIDGE_URL;
 const ingressSlug = process.env.ARCHWAY_FLOWS_INGRESS_ORG_SLUG ?? orgId;
+const bridgeSecret = process.env.ARCHWAY_FLOWS_BRIDGE_SECRET ?? internalSecret;
+const resolveWebhookSecret = (ref: string): string | null => {
+  if (!ref.startsWith('env:')) return null;
+  const envName = ref.slice(4);
+  if (!/^ARCHWAY_FLOWS_WH_[A-Z0-9_]{1,64}$/.test(envName)) return null;
+  const value = process.env[envName];
+  return typeof value === 'string' && value.length > 0 ? value : null;
+};
 const app = createApp({
   pool,
   ingressRateLimiter,
   authResolver: createStaticTokenAuthResolver({ [token]: { orgId, actorId: 'environment' } }),
   ingressResolver: (slug) => slug === ingressSlug ? { orgId, webhookSecret: ingressSecret } : null,
+  webhookSecretResolver: (ref) => resolveWebhookSecret(ref),
   ...(ledgerSecret ? { ledgerWebhookResolver: (slug: string) => slug === ingressSlug ? { orgId, webhookSecret: ledgerSecret } : null } : {}),
   internalAuthSecret: internalSecret,
   workflowStarter: bridgeUrl
-    ? new HttpWorkflowStarter({ url: bridgeUrl, authSecret: process.env.ARCHWAY_FLOWS_BRIDGE_SECRET ?? internalSecret })
+    ? new HttpWorkflowStarter({ url: bridgeUrl, authSecret: bridgeSecret })
     : { async startWorkflow() { throw new Error('Workflow starter is not configured'); } },
 });
 const port = Number(process.env.PORT ?? 3000);

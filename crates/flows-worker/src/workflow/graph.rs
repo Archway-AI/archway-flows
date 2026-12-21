@@ -170,7 +170,12 @@ impl<'a, W: State> Execution<'a, W> {
             if !active.remove(node.id.as_str()) {
                 continue;
             }
-            let mut step = Step::new(self.run, &node.id, self.cancel.clone());
+            let mut step = Step::new_at(
+                self.run,
+                &node.id,
+                self.cancel.clone(),
+                self.ctx.workflow_time(),
+            );
             step.buffer = buffer;
             self.check_cancelled(&mut step).await?;
             if self.stop == Some(&node.id) {
@@ -188,7 +193,12 @@ impl<'a, W: State> Execution<'a, W> {
                             .await?;
                         step.buffer.flush(self.ctx, self.run).await?;
                         data["steps"][&node.id] = json!({"output":fork});
-                        step = Step::new(self.run, &merge.id, self.cancel.clone());
+                        step = Step::new_at(
+                            self.run,
+                            &merge.id,
+                            self.cancel.clone(),
+                            self.ctx.workflow_time(),
+                        );
                         let result = parallel::run(self, node, merge, data)
                             .await
                             .map(Output::out);

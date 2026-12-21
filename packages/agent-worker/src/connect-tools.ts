@@ -117,7 +117,7 @@ export class ConnectMcpToolExecutor implements AgentToolExecutor {
     try {
       result = await this.rpc(ctx, 'tools/call', { name: call.name, arguments: call.arguments, ...(actionId ? { _meta: { idempotencyKey: actionId } } : {}) }, signal, actionId, verify);
       if (!isObject(result) || !assertSafeObject(result)) throw new AgentError('AGENT_MODEL_ERROR', 'Invalid tool result');
-      if (actionId) { sealed = true; await raceAbort(this.options.completeAction!({ orgId: ctx.orgId, actionId, warrant: ctx.warrant!, status: isObject(result) && result.isError === true ? 'failed' : 'succeeded' }, signal), signal); }
+      if (actionId) { await raceAbort(this.options.completeAction!({ orgId: ctx.orgId, actionId, warrant: ctx.warrant!, status: isObject(result) && result.isError === true ? 'failed' : 'succeeded' }, signal), signal); sealed = true; }
     } catch (error) { if (actionId && verified && !sealed) { try { await raceAbort(this.options.completeAction!({ orgId: ctx.orgId, actionId, warrant: ctx.warrant!, status: 'unknown' }, AbortSignal.timeout(5000)), AbortSignal.timeout(5000)); } catch {} } throw error; }
     if (!isObject(result)) throw new AgentError('AGENT_MODEL_ERROR', 'Invalid tool result');
     const found = scanRawSecrets(result).length > 0;

@@ -1,9 +1,10 @@
-use std::{collections::BTreeMap, env, time::Duration};
+use std::{collections::BTreeMap, env, ffi::OsString, sync::Arc, time::Duration};
 
 use flows_worker::{
     activities::HttpAgentExecutor,
     bridge::{WorkerConfig, WorkerServices, start_worker_and_bridge},
     connect::{ConnectEndpoint, ConnectEndpointResolver},
+    control_plane::{ControlPlaneClient, ControlPlaneDedupeStore},
 };
 use serde::Deserialize;
 use tracing_subscriber::EnvFilter;
@@ -91,6 +92,29 @@ fn connect_bindings(
     Ok(Some(ConnectEndpointResolver::multi_tenant(bindings)))
 }
 
+fn configure_blob_store(
+    services: &mut WorkerServices,
+    blob_dir: Option<OsString>,
+    allow_in_memory: bool,
+    single_tenant_dev: bool,
+) -> Result<(), Error> {
+    if let Some(dir) = blob_dir {
+        if dir.is_empty() {
+            return Err("ARCHWAY_FLOWS_BLOB_DIR cannot be empty".into());
+        }
+        services.blob_store = Arc::new(flows_data::LocalDiskBlobStore::new(dir));
+        return Ok(());
+    }
+    if allow_in_memory {
+        return Ok(());
+    }
+    if single_tenant_dev {
+        services.blob_store = Arc::new(flows_data::LocalDiskBlobStore::new(".flows-blobs"));
+        return Ok(());
+    }
+    Err("ARCHWAY_FLOWS_BLOB_DIR is required (or set ARCHWAY_FLOWS_ALLOW_IN_MEMORY_BLOBS=1 for ephemeral dev)".into())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Error> {
     flows_worker::init_crypto_provider();
@@ -100,6 +124,8 @@ async fn main() -> Result<(), Error> {
         )
         .init();
     let internal_secret = required("ARCHWAY_FLOWS_INTERNAL_SECRET")?;
+    let control_plane_url = setting("ARCHWAY_FLOWS_API_URL", "http://127.0.0.1:3000");
+    let single_tenant_dev = env::var("ARCHWAY_FLOWS_SINGLE_TENANT_DEV").as_deref() == Ok("1");
     let bindings = env::var_os("ARCHWAY_FLOWS_CONNECT_BINDINGS")
         .map(|value| {
             value
@@ -107,21 +133,14 @@ async fn main() -> Result<(), Error> {
                 .map_err(|_| "invalid ARCHWAY_FLOWS_CONNECT_BINDINGS")
         })
         .transpose()?;
-    let connect_resolver = connect_bindings(
-        bindings.as_deref(),
-        env::var("ARCHWAY_FLOWS_SINGLE_TENANT_DEV").as_deref() == Ok("1"),
-        required,
-    )?;
+    let connect_resolver = connect_bindings(bindings.as_deref(), single_tenant_dev, required)?;
     let mut services = worker_services(
         env::var("ARCHWAY_FLOWS_WORKER_THREADS").as_deref().ok(),
         optional_seconds("ARCHWAY_FLOWS_CONNECT_SCHEMA_CACHE_TTL_SEC")?,
     )?;
     if env::var_os("ARCHWAY_FLOWS_AGENT_WORKER_URL").is_some() {
         let url = required("ARCHWAY_FLOWS_AGENT_WORKER_URL")?;
-        services.agent_executor = Some(std::sync::Arc::new(HttpAgentExecutor::new(
-            url,
-            &internal_secret,
-        )?));
+        services.agent_executor = Some(Arc::new(HttpAgentExecutor::new(url, &internal_secret)?));
     }
     if env::var_os("ARCHWAY_FLOWS_AGENT_TASK_QUEUE").is_some() {
         let queue = required("ARCHWAY_FLOWS_AGENT_TASK_QUEUE")?;
@@ -130,11 +149,15 @@ async fn main() -> Result<(), Error> {
         }
         services.agent_task_queue = Some(queue);
     }
-    if let Some(dir) = env::var_os("ARCHWAY_FLOWS_BLOB_DIR") {
-        if dir.is_empty() {
-            return Err("ARCHWAY_FLOWS_BLOB_DIR cannot be empty".into());
-        }
-        services.blob_store = std::sync::Arc::new(flows_data::LocalDiskBlobStore::new(dir));
+    configure_blob_store(
+        &mut services,
+        env::var_os("ARCHWAY_FLOWS_BLOB_DIR"),
+        env::var("ARCHWAY_FLOWS_ALLOW_IN_MEMORY_BLOBS").as_deref() == Ok("1"),
+        single_tenant_dev,
+    )?;
+    if env::var("ARCHWAY_FLOWS_ALLOW_IN_MEMORY_DEDUPE").as_deref() != Ok("1") {
+        let client = ControlPlaneClient::new(&control_plane_url, &internal_secret)?;
+        services.dedupe_store = Arc::new(ControlPlaneDedupeStore::new(client));
     }
     let config = WorkerConfig {
         services,
@@ -143,7 +166,7 @@ async fn main() -> Result<(), Error> {
         task_queue: setting("TEMPORAL_TASK_QUEUE", "archway-flows"),
         bind: setting("ARCHWAY_FLOWS_BRIDGE_BIND", "127.0.0.1:7234").parse()?,
         bridge_secret: setting("ARCHWAY_FLOWS_BRIDGE_SECRET", &internal_secret),
-        control_plane_url: setting("ARCHWAY_FLOWS_API_URL", "http://127.0.0.1:3000"),
+        control_plane_url,
         internal_secret,
         connect_url: setting("ARCHWAY_CONNECT_URL", ""),
         connect_token: setting("ARCHWAY_CONNECT_TOKEN", ""),
@@ -221,5 +244,18 @@ mod tests {
         assert!(connect_bindings(Some(&format!("[{entry},{entry}]")), false, lookup).is_err());
         assert!(connect_bindings(Some("invalid"), true, lookup).is_err());
         assert!(connect_bindings(Some(&entries), false, |_| Err("absent".into())).is_err());
+    }
+
+    #[test]
+    fn blob_store_requires_durable_dir_outside_explicit_opt_in() {
+        let mut services = WorkerServices::default();
+        assert!(configure_blob_store(&mut services, None, false, false).is_err());
+        assert!(configure_blob_store(&mut services, Some(OsString::new()), true, true).is_err());
+        assert!(configure_blob_store(&mut services, None, true, false).is_ok());
+        assert!(configure_blob_store(&mut services, None, false, true).is_ok());
+        assert!(
+            configure_blob_store(&mut services, Some(OsString::from("/tmp/flows-blobs")), false, false)
+                .is_ok()
+        );
     }
 }

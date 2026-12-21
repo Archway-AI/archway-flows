@@ -6,6 +6,8 @@ use std::{
     time::Duration,
 };
 
+use async_trait::async_trait;
+use flows_data::{DataError, DedupeDecision, DedupeStore};
 use flows_kernel::{canonical::MAX_SAFE_INTEGER, validate::secrets::contains_secret};
 use hmac::{Hmac, Mac};
 use regex::RegexSet;
@@ -287,6 +289,120 @@ impl ControlPlaneClient {
         }
     }
 
+    pub async fn check_and_mark_dedupe(
+        &self,
+        org_id: &str,
+        scope_key: &str,
+        key_hash: &str,
+        ttl_sec: u64,
+        owner_id: Option<&str>,
+    ) -> Result<bool, ControlPlaneError> {
+        if self.secret.is_empty()
+            || org_id.is_empty()
+            || scope_key.is_empty()
+            || scope_key.len() > 128
+            || key_hash.is_empty()
+            || key_hash.len() > 128
+            || ttl_sec == 0
+            || ttl_sec > 31_536_000
+        {
+            return Err(ControlPlaneError::InvalidRequest);
+        }
+        let valid_seg = |s: &str| {
+            s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+                && s != "."
+                && s != ".."
+        };
+        if !valid_seg(org_id) || !valid_seg(scope_key) || !valid_seg(key_hash) {
+            return Err(ControlPlaneError::InvalidRequest);
+        }
+        let path = format!("/internal/dedupe/{org_id}/{scope_key}/{key_hash}");
+        let mut payload = serde_json::json!({ "ttlSec": ttl_sec });
+        if let Some(owner) = owner_id {
+            payload["ownerId"] = Value::String(owner.to_owned());
+        }
+        let bytes = serde_json::to_vec(&payload).map_err(|_| ControlPlaneError::InvalidRequest)?;
+        let signature = sign_internal_request(&self.secret, "POST", &path, &bytes, unix_secs_now());
+        let response = self
+            .http
+            .post(format!("{}{path}", self.url))
+            .header("x-archway-internal-signature", signature)
+            .header("x-archway-org-id", org_id)
+            .header("content-type", "application/json")
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|_| ControlPlaneError::Transport)?;
+        if response.status() != StatusCode::OK {
+            return Err(ControlPlaneError::Rejected(response.status()));
+        }
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|_| ControlPlaneError::Transport)?;
+        body.get("duplicate")
+            .and_then(Value::as_bool)
+            .ok_or(ControlPlaneError::Transport)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn register_run(
+        &self,
+        org_id: &str,
+        flow_slug: &str,
+        flow_version_id: &str,
+        workflow_id: &str,
+        run_id: &str,
+        trigger_event_id: &str,
+        mut trigger_payload: Value,
+    ) -> Result<String, ControlPlaneError> {
+        if self.secret.is_empty()
+            || org_id.trim().is_empty()
+            || flow_slug.trim().is_empty()
+            || flow_version_id.trim().is_empty()
+            || workflow_id.trim().is_empty()
+            || run_id.trim().is_empty()
+        {
+            return Err(ControlPlaneError::InvalidRequest);
+        }
+        sanitize_output(&mut trigger_payload);
+        let path = "/internal/runs/register";
+        let payload = serde_json::json!({
+            "org_id": org_id,
+            "flow_slug": flow_slug,
+            "flow_version_id": flow_version_id,
+            "workflow_id": workflow_id,
+            "run_id": run_id,
+            "trigger_event_id": trigger_event_id,
+            "trigger_payload_json": trigger_payload,
+        });
+        let bytes = serde_json::to_vec(&payload).map_err(|_| ControlPlaneError::InvalidRequest)?;
+        let signature = sign_internal_request(&self.secret, "POST", path, &bytes, unix_secs_now());
+        let response = self
+            .http
+            .post(format!("{}{path}", self.url))
+            .header("x-archway-internal-signature", signature)
+            .header("x-archway-org-id", org_id)
+            .header("content-type", "application/json")
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|_| ControlPlaneError::Transport)?;
+        if response.status() != StatusCode::OK {
+            return Err(ControlPlaneError::Rejected(response.status()));
+        }
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|_| ControlPlaneError::Transport)?;
+        body.get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or(ControlPlaneError::Transport)
+    }
+
     async fn post_steps(
         &self,
         org_id: &str,
@@ -325,6 +441,59 @@ impl ControlPlaneClient {
             {}
         }
         Ok(response)
+    }
+}
+
+#[derive(Clone)]
+pub struct ControlPlaneDedupeStore {
+    client: ControlPlaneClient,
+}
+
+impl ControlPlaneDedupeStore {
+    pub fn new(client: ControlPlaneClient) -> Self {
+        Self { client }
+    }
+}
+
+#[async_trait]
+impl DedupeStore for ControlPlaneDedupeStore {
+    async fn check_and_mark(
+        &self,
+        org_id: &str,
+        scope_key: &str,
+        key_hash: &str,
+        ttl_sec: u64,
+    ) -> Result<DedupeDecision, DataError> {
+        let duplicate = self
+            .client
+            .check_and_mark_dedupe(org_id, scope_key, key_hash, ttl_sec, None)
+            .await
+            .map_err(|_| DataError::InvalidKey)?;
+        Ok(if duplicate {
+            DedupeDecision::Duplicate
+        } else {
+            DedupeDecision::Unique
+        })
+    }
+
+    async fn check_and_mark_owned(
+        &self,
+        org_id: &str,
+        scope_key: &str,
+        key_hash: &str,
+        ttl_sec: u64,
+        owner_id: &str,
+    ) -> Result<DedupeDecision, DataError> {
+        let duplicate = self
+            .client
+            .check_and_mark_dedupe(org_id, scope_key, key_hash, ttl_sec, Some(owner_id))
+            .await
+            .map_err(|_| DataError::InvalidKey)?;
+        Ok(if duplicate {
+            DedupeDecision::Duplicate
+        } else {
+            DedupeDecision::Unique
+        })
     }
 }
 

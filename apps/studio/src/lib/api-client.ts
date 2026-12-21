@@ -41,11 +41,11 @@ const str = (x: unknown): string | undefined => typeof x === 'string' ? x : unde
 function apiRun(row: ApiRecord): StudioRun {
   const startedAt = str(row.started_at); const finishedAt = str(row.finished_at);
   const elapsed = startedAt && finishedAt ? Date.parse(finishedAt) - Date.parse(startedAt) : NaN;
-  return { id: String(row.id ?? row.run_record_id ?? row.run_id ?? ''), flowSlug: String(row.flow_slug ?? ''), status: String(row.status ?? 'pending'), ...(startedAt ? { startedAt } : {}), ...(finishedAt ? { finishedAt } : {}), ...(Number.isFinite(elapsed) ? { durationMs: elapsed } : {}), ...(str(row.error_summary) ? { errorSummary: String(row.error_summary) } : {}) };
+  return { id: String(row.id ?? row.run_record_id ?? row.run_id ?? ''), flowSlug: String(row.flow_slug ?? ''), status: String(row.status ?? 'pending'), ...(startedAt ? { startedAt } : {}), ...(finishedAt ? { finishedAt } : {}), ...(Number.isFinite(elapsed) && elapsed >= 0 ? { durationMs: elapsed } : {}), ...(str(row.error_summary) ? { errorSummary: String(row.error_summary) } : {}) };
 }
 function apiStep(row: ApiRecord): StudioRunStep {
   const started = str(row.started_at); const finished = str(row.finished_at); const duration = typeof row.duration_ms === 'number' ? row.duration_ms : started && finished ? Date.parse(finished) - Date.parse(started) : NaN;
-  return { nodeId: String(row.node_id ?? ''), status: String(row.status ?? ''), ...(row.input_json !== undefined ? { input: row.input_json } : {}), ...(row.output_json !== undefined ? { output: row.output_json } : {}), ...(Number.isFinite(duration) ? { durationMs: duration } : {}), ...(str(row.ledger_action_id) ? { actionId: String(row.ledger_action_id) } : {}), ...(str(row.ledger_receipt_id) ? { receiptId: String(row.ledger_receipt_id) } : {}), ...(str(row.error_summary) ? { error: String(row.error_summary) } : {}) };
+  return { nodeId: String(row.node_id ?? ''), status: String(row.status ?? ''), ...(row.input_json !== undefined ? { input: row.input_json } : {}), ...(row.output_json !== undefined ? { output: row.output_json } : {}), ...(Number.isFinite(duration) && duration >= 0 ? { durationMs: duration } : {}), ...(str(row.ledger_action_id) ? { actionId: String(row.ledger_action_id) } : {}), ...(str(row.ledger_receipt_id) ? { receiptId: String(row.ledger_receipt_id) } : {}), ...(str(row.error_summary) ? { error: String(row.error_summary) } : {}) };
 }
 export interface FlowsApiClientOptions { baseUrl: string; token?: string | (() => string | Promise<string>); fetch?: Fetch }
 export class FlowsApiClient {
@@ -125,7 +125,15 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
       return flow;
     },
     async saveDraft(flow) { const list = await client.listFlows(); if (!list.flows.some(item => item.slug === flow.slug)) await client.createFlow({ slug: flow.slug, title: flow.title, ...(flow.description ? { description: flow.description } : {}) }); const version = await client.createVersion(flow.slug, flow); sessionDraftVersions.set(flow.slug, version.id); sessionDrafts.set(flow.slug, structuredClone(flow)); return structuredClone(flow); },
-    async publishFlow(slug, versionId) { await client.publishFlow(slug, versionId); sessionDrafts.delete(slug); sessionDraftVersions.delete(slug); },
+    async publishFlow(slug, versionId) {
+      const targetVersionId = versionId ?? sessionDraftVersions.get(slug);
+      const published = await client.publishFlow(slug, targetVersionId);
+      if (targetVersionId && typeof published.flow_version_id === 'string' && published.flow_version_id !== targetVersionId) {
+        throw new Error('Published flow version mismatch');
+      }
+      sessionDrafts.delete(slug);
+      sessionDraftVersions.delete(slug);
+    },
     async listVersions(slug) { return (await client.listVersions(slug)).versions.map(apiVersion); },
     async setPinData(slug, nodeId, payload) {
       if (['__proto__', 'constructor', 'prototype'].includes(nodeId)) throw new Error('Reserved node ID');
