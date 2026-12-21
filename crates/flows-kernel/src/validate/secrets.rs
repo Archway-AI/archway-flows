@@ -35,8 +35,6 @@ fn alphanumeric_key(s: &str, min: usize) -> bool {
 }
 
 fn vendor_key(s: &str) -> bool {
-    // For unbounded suffixes whose alphabet includes every word byte, the
-    // first disallowed byte (or end of input) is always a right boundary.
     if KEY_PREFIXES.iter().any(|p| {
         s.strip_prefix(p)
             .is_some_and(|tail| minimum(tail, 16, token))
@@ -90,8 +88,6 @@ fn vendor_key(s: &str) -> bool {
 }
 
 fn signed_token(s: &str) -> bool {
-    // Visit each dot-delimited segment at most three times, even for
-    // adjacent candidates like eyJ-eyJ-eyJ-... with no signature.
     let mut segments = s.split('.').peekable();
     let mut prev = segments.next().unwrap();
     while let Some(body) = segments.next() {
@@ -281,8 +277,6 @@ fn valid_ref(value: &Value) -> bool {
         && !contains_secret(path)
 }
 
-// Scan before parsing so that even malformed or unsupported expressions
-// cannot reflect a split credential through a validation diagnostic.
 fn split_secret(mut source: &str) -> bool {
     if !source.contains("concat") && !source.contains('+') {
         return false;
@@ -391,7 +385,6 @@ pub fn inspect(raw: &Value) -> Result<(), &'static str> {
                     }
                     continue;
                 }
-                // A type tag inside user data must never grant a node's header exception.
                 let node_type = match location {
                     Location::Node => map.get("type").and_then(Value::as_str),
                     _ => None,

@@ -333,7 +333,6 @@ async fn replay(worker: &WorkerHandle, approved: &Run, rejected: &Run) -> TestRe
             if timer.start_to_fire_timeout.as_ref().is_some_and(|ttl| ttl.seconds == 86400)
         )));
         if run.workflow_id == approved.workflow_id {
-            // The default 90-second timeout requires a remote read.
             assert!(events.iter().any(|e| matches!(&e.attributes,
                 Some(Attributes::ActivityTaskScheduledEventAttributes(task))
                     if task.activity_type.as_ref().unwrap().name == "connect.invoke_tool")));
@@ -346,7 +345,6 @@ async fn replay(worker: &WorkerHandle, approved: &Run, rejected: &Run) -> TestRe
                     )
                 })
                 .count();
-            // One unrelated signal and three copies of the same decision.
             assert_eq!(signals, 4);
         }
         for event in &events {
@@ -631,7 +629,6 @@ async fn warrant_regressions(
             .contains("war_v1.")
     );
 
-    // A read can inspect the public claims without consuming the approval.
     let mut standalone = flow.clone();
     let approval = node(&mut standalone, "approve_hold")
         .as_object_mut()

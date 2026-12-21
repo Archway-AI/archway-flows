@@ -84,7 +84,6 @@ impl TenantConcurrencyLimiter {
         org_id: &str,
         timeout: Duration,
     ) -> Result<TenantConcurrencyPermit, TenantLimitError> {
-        // Waiting behind one's own tenant must never reserve a global slot.
         tokio::time::timeout(timeout, async {
             let org = self
                 .org(org_id)?
@@ -165,7 +164,6 @@ impl ConnectorRateLimiter {
             return Ok(());
         }
 
-        // At the org cap only a full bucket belonging to that org can free a slot.
         let mut most_tokens = 0.0_f64;
         buckets.retain(|(org, _), bucket| {
             if org_full && org != org_id {
@@ -247,7 +245,6 @@ mod tests {
         drop(active);
         let next = waiting.await.unwrap();
         drop(quiet);
-        // The timed-out global acquisition must have released its org slot.
         let _third = clone
             .try_acquire_or_wait("third", Duration::ZERO)
             .await
@@ -337,7 +334,6 @@ mod tests {
         for id in 1..256 {
             check("noisy", &id.to_string(), 0).unwrap();
         }
-        // The quiet org's bucket is full, but all noisy buckets are only half full.
         assert_eq!(check("noisy", "new", 1000), Err(Duration::from_secs(1)));
         check("quiet", "new", 1000).unwrap();
         check("noisy", "new", 2000).unwrap();

@@ -11,6 +11,8 @@
   "scripts": {
     "build": "pnpm -r build",
     "typecheck": "pnpm -r typecheck",
-    "test": "pnpm -r test"
+    "test": "pnpm -r test",
+    "check": "node scripts/check-invariants.mjs",
+    "wasm:build": "node packages/kernel-wasm/scripts/build.mjs"
   }
 }

@@ -180,7 +180,6 @@ impl Binding {
                 }
                 expected = Some(actual);
             }
-            // Include top-level restrictions in the payload the ledger digests.
             if let Some(value) = rendered {
                 input.insert(name.into(), value);
             }
@@ -219,7 +218,6 @@ fn cli_binding(
         .iter()
         .all(|key| input.contains_key(*key) || extra.contains_key(*key));
     let names = ["cliPayloadSha256", "governedCliPayloadSha256"];
-    // Include any top-level restrictions in the exact input digested by the ledger.
     for key in names
         .into_iter()
         .chain(fields.into_iter().filter(|_| has_command))
@@ -330,7 +328,7 @@ impl FlowRun {
         data: &Value,
         org_id: &str,
         allowed_tools: &[String],
-    ) -> StepResult<AgentWarrantPayload> {
+    ) -> StepResult<(AgentWarrantPayload, Warrant)> {
         self.consume_approval(reference, data, org_id, |approved| {
             let tool = approved
                 .binding
@@ -338,13 +336,22 @@ impl FlowRun {
                 .as_ref()
                 .filter(|tool| allowed_tools.contains(tool))
                 .ok_or(MISMATCH)?;
-            Ok(AgentWarrantPayload {
-                action_id: approved.claims.action_id.clone(),
+            let claims = &approved.claims;
+            let payload = AgentWarrantPayload {
+                action_id: claims.action_id.clone(),
                 org_id: org_id.into(),
                 tool: tool.clone(),
-                expires_at: approved.claims.expires_at.clone(),
+                expires_at: claims.expires_at.clone(),
                 warrant_token: approved.token.clone(),
-            })
+            };
+            let warrant = Warrant {
+                token: approved.token.clone(),
+                action_id: claims.action_id.clone(),
+                warrant_id: claims.warrant_id.clone(),
+                org_id: claims.org_id.clone(),
+                payload_sha256: claims.payload_sha256.clone(),
+            };
+            Ok((payload, warrant))
         })
     }
 

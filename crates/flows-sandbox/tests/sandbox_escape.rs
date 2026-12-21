@@ -90,7 +90,6 @@ async fn infinite_alloc_and_run_exhaust_fuel_promptly() {
 
 #[test]
 fn deadline_interrupts_a_finite_computation_and_releases_the_worker() {
-    // The follow-up job can only start after the interrupted job exits.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .max_blocking_threads(1)
         .enable_time()
@@ -119,7 +118,6 @@ async fn check_deadline() {
         timeout_ms: HARD_MAX_TIMEOUT_MS,
         ..Default::default()
     };
-    // Run the same finite workload to completion and warm the module cache.
     let complete = sandbox
         .execute(&wasm, json!(4), limits.clone())
         .await
@@ -130,7 +128,6 @@ async fn check_deadline() {
     let start = Instant::now();
     let cached_loop = sandbox.execute(&wasm, json!(4), limits);
     tokio::pin!(cached_loop);
-    // The only runtime thread must be free to poll other work during the loop.
     tokio::select! {
         biased;
         result = &mut cached_loop => panic!("loop did not yield: {result:?}"),
@@ -176,7 +173,6 @@ fn cached_transform_above_64000_fuel_obeys_the_blocking_pool_deadline() {
         let cold = run(64_000, 250).await.unwrap();
         assert_eq!(cold.output, json!(42));
 
-        // Occupy the sole blocking worker so only inline calls can finish.
         let (release, wait) = tokio::sync::oneshot::channel();
         let worker = tokio::task::spawn_blocking(move || wait.blocking_recv());
         assert_eq!(run(64_000, 250).await.unwrap(), cold);
@@ -243,7 +239,6 @@ async fn table_elements_are_capped_and_reference_instructions_are_disabled() {
         Err(SandboxError::Trap)
     );
 
-    // Dynamic table.grow requires reference types. It cannot reach the limiter.
     let wasm = guest(
         &format!("{MEMORY} (table 1 funcref)"),
         ALLOC,
@@ -393,7 +388,6 @@ async fn sizes_and_magic_are_checked_before_cache_or_compilation() {
         (b"\0asm", SandboxError::CompilationFailed),
         (b"\0asmXXXX", SandboxError::InputTooLarge),
     ] {
-        // The JSON quotes count toward the input limit.
         assert_eq!(
             sandbox.execute(bytes, json!("abc"), limits.clone()).await,
             Err(error)
@@ -594,7 +588,6 @@ async fn cloned_sandboxes_share_slots_and_wait_within_the_execution_deadline() {
         ..Default::default()
     };
 
-    // Poll both spins through admission before the fast guest requests its slot.
     let (first, second, waiting) = tokio::join!(
         biased;
         sandbox.execute(&spin, Value::Null, long.clone()),
@@ -939,7 +932,6 @@ async fn caller_drop_releases_the_only_slot_without_waiting_for_fuel_exhaustion(
         timeout_ms: HARD_MAX_TIMEOUT_MS,
         ..Default::default()
     };
-    // Poll through admission, then drop the caller while the job owns its slot.
     tokio::select! {
         biased;
         result = sandbox.execute(&spin, Value::Null, long) => panic!("unexpected completion {result:?}"),

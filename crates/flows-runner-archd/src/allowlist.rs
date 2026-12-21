@@ -73,10 +73,7 @@ impl AllowedBinary {
             .canonicalize()
             .map_err(|_| CliError::InvalidBinaryPath)?;
         reject_shell(&resolved)?;
-        // env is a useful diagnostic, but its command mode is a second launcher.
-        if resolved.file_name().is_some_and(|name| name == "env") && !args.is_empty() {
-            return Err(CliError::InvalidArgument);
-        }
+        reject_env_launcher(&resolved, args)?;
 
         let mut options = OpenOptions::new();
         options.read(true);
@@ -135,6 +132,13 @@ impl AllowedBinary {
     }
 }
 
+fn reject_env_launcher(path: &Path, args: &[String]) -> Result<(), CliError> {
+    if path.file_name().is_some_and(|name| name == "env") && !args.is_empty() {
+        return Err(CliError::InvalidArgument);
+    }
+    Ok(())
+}
+
 fn reject_shell(path: &Path) -> Result<(), CliError> {
     let name = path
         .file_name()
@@ -178,7 +182,6 @@ pub(crate) struct CheckedBinary {
 }
 
 impl CheckedBinary {
-    // Refuse replacement or modification during the ledger/credential round trips.
     pub fn recheck(&self) -> Result<(), CliError> {
         let current =
             fs::symlink_metadata(&self.resolved).map_err(|_| CliError::InvalidBinaryPath)?;

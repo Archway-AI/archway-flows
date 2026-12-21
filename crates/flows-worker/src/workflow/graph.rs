@@ -1,10 +1,13 @@
-use super::{FlowRunInput, Output, State, Step, StepResult, children::ChildScope, parallel};
+use super::{
+    FlowRunInput, Output, State, Step, StepResult, children::ChildScope, parallel, step::StepBuffer,
+};
 use flows_kernel::ir::{EdgeSpec, NodeKind, NodeSpec, OnErrorStrategy};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use temporalio_sdk::{WorkflowCancellationToken, WorkflowContext};
 
-// Visit even inactive predecessors before a join, executing only nodes reached on selected ports.
+pub(super) const CONSENT_STEP_ID: &str = "_consent";
+
 fn order<'a>(
     entry: &str,
     specs: &'a [NodeSpec],
@@ -167,7 +170,12 @@ impl<'a, W: State> Execution<'a, W> {
             if !active.remove(node.id.as_str()) {
                 continue;
             }
-            let mut step = Step::new(self.run, &node.id, self.cancel.clone());
+            let mut step = Step::new_at(
+                self.run,
+                &node.id,
+                self.cancel.clone(),
+                self.ctx.workflow_time(),
+            );
             step.buffer = buffer;
             self.check_cancelled(&mut step).await?;
             if self.stop == Some(&node.id) {
@@ -185,7 +193,12 @@ impl<'a, W: State> Execution<'a, W> {
                             .await?;
                         step.buffer.flush(self.ctx, self.run).await?;
                         data["steps"][&node.id] = json!({"output":fork});
-                        step = Step::new(self.run, &merge.id, self.cancel.clone());
+                        step = Step::new_at(
+                            self.run,
+                            &merge.id,
+                            self.cancel.clone(),
+                            self.ctx.workflow_time(),
+                        );
                         let result = parallel::run(self, node, merge, data)
                             .await
                             .map(Output::out);
@@ -229,12 +242,7 @@ impl<'a, W: State> Execution<'a, W> {
                 .await?;
             buffer = step.buffer;
             if self.cancel.is_cancelled() {
-                // The control plane rejects updates to a terminal step. A withdrawal
-                // during record_step needs its own record, including after the last node.
-                let mut cancellation = Step::new(self.run, "_consent", self.cancel.clone());
-                cancellation.buffer = buffer;
-                self.check_cancelled(&mut cancellation).await?;
-                buffer = cancellation.buffer;
+                buffer = self.record_consent_withdrawal(buffer).await?;
             }
             data["steps"][&node.id] = match error {
                 Some(code) => {
@@ -246,6 +254,13 @@ impl<'a, W: State> Execution<'a, W> {
         }
         buffer.flush(self.ctx, self.run).await?;
         Ok(self.stop.is_none().then_some(last))
+    }
+
+    async fn record_consent_withdrawal(&self, buffer: StepBuffer) -> StepResult<StepBuffer> {
+        let mut cancellation = Step::new(self.run, CONSENT_STEP_ID, self.cancel.clone());
+        cancellation.buffer = buffer;
+        self.check_cancelled(&mut cancellation).await?;
+        Ok(cancellation.buffer)
     }
 
     async fn check_cancelled(&self, step: &mut Step<'_>) -> StepResult<()> {
@@ -261,7 +276,7 @@ impl<'a, W: State> Execution<'a, W> {
             return Err("CONSENT_WITHDRAWN");
         }
         if self.cancel.is_cancelled() {
-            if self.ctx.patched(super::step::RUNTIME_PATCH) {
+            if self.ctx.patched(super::step::BATCH_V1_REPLAY_PATCH) {
                 let _ = step
                     .record(
                         self.ctx,

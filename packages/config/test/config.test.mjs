@@ -65,7 +65,6 @@ test('mcp_tool is allowed as a type while MCP credentials remain forbidden', () 
 });
 
 test('all 11 static flow validator rules and estate content_sha256 envelope parity', () => {
-  // Estate standard: content_sha256 hashes canonical { schema, schema_version, resources }
   const pack = buildFlowsConfigEnvelope({ flows: [example] });
   const expectedEnvelopeJson = canonicalizeJson({
     schema: 'archway.flows.config.v1',
@@ -76,7 +75,6 @@ test('all 11 static flow validator rules and estate content_sha256 envelope pari
   assert.equal(validateFlowsConfig({ ...pack, content_sha256: '0'.repeat(64) }).ok, false);
   assert.ok(expectedEnvelopeJson.includes('"schema":"archway.flows.config.v1"'));
 
-  // All major vendor secret prefixes fail closed
   for (const raw of [
     'sk_live_1234567890abcdef',
     'shpat_1234567890abcdef',
@@ -92,23 +90,19 @@ test('all 11 static flow validator rules and estate content_sha256 envelope pari
     assert.ok(scanRawSecrets({ value: raw }).length > 0, `expected raw secret rejected: ${raw}`);
   }
 
-  // Connections Filter AST parity: `values` on in/not_in + `caseInsensitive`
   assert.equal(evaluateFilter({ op: 'in', path: 'properties.currency', values: ['USD', 'CAD'] }, { properties: { currency: 'USD' } }), true);
   assert.equal(evaluateFilter({ op: 'not_in', path: 'properties.currency', values: ['EUR'] }, { properties: { currency: 'USD' } }), true);
   assert.equal(evaluateFilter({ op: 'contains', path: 'properties.tag', value: 'VIP', caseInsensitive: true }, { properties: { tag: 'super-vip-customer' } }), true);
   assert.equal(evaluateFilter({ op: 'all', path: 'items', where: { op: 'gt', path: 'qty', value: 0 } }, { items: [{ qty: 1 }, { qty: 2 }] }), true);
   assert.equal(evaluateFilter({ op: 'none', path: 'items', where: { op: 'eq', path: 'blocked', value: true } }, { items: [{ blocked: false }] }), true);
-  // Filter depth > 10 fails closed
   let deep = { op: 'eq', path: 'a', value: 1 };
   for (let i = 0; i < 11; i++) deep = { op: 'not', child: deep };
   assert.equal(validateFilterAst(deep), false);
 
-  // R01: duplicate ID and bad port
   const badPort = structuredClone(example);
   badPort.edges[0].port = 'nonexistent';
   assert.ok(validateFlowDefinition(badPort).findings.some(f => f.rule === 'R01_GRAPH_IDS_AND_PORTS'));
 
-  // R02: cycle and unreachable node
   const cycle = structuredClone(example);
   cycle.edges.push({ from: 'fetch_order_context', port: 'out', to: 'check_preorder_or_first' });
   assert.ok(validateFlowDefinition(cycle).findings.some(f => f.rule === 'R02_ACYCLIC_AND_REACHABLE'));
@@ -116,36 +110,30 @@ test('all 11 static flow validator rules and estate content_sha256 envelope pari
   orphan.nodes.push({ id: 'orphan_step', type: 'noop' });
   assert.ok(validateFlowDefinition(orphan).findings.some(f => f.rule === 'R02_ACYCLIC_AND_REACHABLE'));
 
-  // R03: downstream step reference fails
   const badRef = structuredClone(example);
   badRef.nodes[1].args.orderId = { $expr: 'steps.approve_hold.output.warrant' };
   assert.ok(validateFlowDefinition(badRef).findings.some(f => f.rule === 'R03_EXPR_SYNTAX_AND_REFS'));
 
-  // R05: non_idempotent without idempotencyKey fails
   const noIdem = structuredClone(example);
   delete noIdem.nodes[3].idempotencyKey;
   assert.ok(validateFlowDefinition(noIdem).findings.some(f => f.rule === 'R05_NON_IDEMPOTENT_KEY'));
 
-  // R06: connect_tool missing schemaHash fails
   const noPin = structuredClone(example);
   noPin.nodes[1].schemaHash = 'not-a-sha256';
   assert.ok(validateFlowDefinition(noPin).findings.some(f => f.rule === 'R06_CONNECT_TOOL_SCHEMA_PIN'));
 
-  // R08: agent missing bounds fails
   const badAgent = structuredClone(example);
   badAgent.trigger = { id: 'start', type: 'manual' };
   badAgent.nodes = [{ id: 'ai', type: 'agent', allowedTools: [], maxSteps: 0 }];
   badAgent.edges = [{ from: 'start', port: 'out', to: 'ai' }];
   assert.ok(validateFlowDefinition(badAgent).findings.some(f => f.rule === 'R08_AGENT_BOUNDS'));
 
-  // R09: cli missing isolated queue or high risk fails
   const badCli = structuredClone(example);
   badCli.trigger = { id: 'start', type: 'manual' };
   badCli.nodes = [{ id: 'run_cli', type: 'cli', runnerQueue: 'default', risk: 'low' }];
   badCli.edges = [{ from: 'start', port: 'out', to: 'run_cli' }];
   assert.ok(validateFlowDefinition(badCli).findings.some(f => f.rule === 'R09_CLI_ISOLATION'));
 
-  // R11: wait followed by branch reading trigger.* emits warning without failing ok
   const staleWait = structuredClone(example);
   staleWait.trigger = { id: 'start', type: 'manual' };
   staleWait.nodes = [
@@ -268,21 +256,20 @@ test('dry-run resolves expressions, routes approvals and never executes external
   assert.equal(pinned.ok, true); assert.equal(pinned.steps.find(step => step.nodeId === 'write').output, null); assert.equal(pinned.steps.find(step => step.nodeId === 'write').usedPinData, true);
   assert.equal((await simulateFlowDryRun({})).error, 'Invalid flow definition');
 
-  // Exercise switch, transform, wait/hold_until, shaping nodes, for_each, parallel/merge, and stop_and_error
   const shapingFlow = {
     schema: 'archway.flows.definition.v1', slug: 'shaping-sim', title: 'Shaping Simulation',
     tenant: { connectProfileSlug: 'store-primary' },
     trigger: { id: 'start', type: 'manual' },
     nodes: [
-      { id: 'split', type: 'split_out', field: 'trigger.rows' },
-      { id: 'deduped', type: 'dedupe', items: { $expr: 'steps.split.output.items' }, by: 'id' },
-      { id: 'sorted', type: 'sort', items: { $expr: 'steps.deduped.output.items' }, by: 'score', order: 'desc' },
-      { id: 'top', type: 'limit', items: { $expr: 'steps.sorted.output.items' }, limit: 2 },
-      { id: 'agg', type: 'aggregate', items: { $expr: 'steps.top.output.items' }, op: 'sum', field: 'score' },
-      { id: 'cmp', type: 'compare_datasets', left: { $expr: 'steps.top.output.items' }, right: { $expr: 'trigger.baseline' }, key: 'id' },
-      { id: 'route', type: 'switch', cases: [{ port: 'high', condition: { op: 'gte', path: 'steps.agg.output.value', value: 15 } }] },
+      { id: 'split', type: 'split_out', input: { $expr: 'trigger' }, path: 'rows' },
+      { id: 'deduped', type: 'dedupe', items: { $expr: 'steps.split.output' }, by: 'id' },
+      { id: 'sorted', type: 'sort', items: { $expr: 'steps.deduped.output' }, by: 'score', order: 'desc' },
+      { id: 'top', type: 'limit', items: { $expr: 'steps.sorted.output' }, limit: 2 },
+      { id: 'agg', type: 'aggregate', items: { $expr: 'steps.top.output' }, op: 'sum', field: 'score' },
+      { id: 'cmp', type: 'compare_datasets', left: { $expr: 'steps.top.output' }, right: { $expr: 'trigger.baseline' }, key: 'id' },
+      { id: 'route', type: 'switch', cases: [{ port: 'high', condition: { op: 'gte', path: 'steps.agg.output', value: 15 } }] },
       { id: 'hold', type: 'hold_until' },
-      { id: 'loop', type: 'for_each', items: { $expr: 'steps.top.output.items' }, body: [{ id: 'fmt', type: 'transform', output: { id: { $expr: 'loop.item.id' } } }] },
+      { id: 'loop', type: 'for_each', items: { $expr: 'steps.top.output' }, body: [{ id: 'fmt', type: 'transform', output: { id: { $expr: 'loop.item.id' } } }] },
       { id: 'fork', type: 'parallel' },
       { id: 'left', type: 'transform', output: { side: 'L' } },
       { id: 'right', type: 'transform', output: { side: 'R' } },
@@ -314,11 +301,12 @@ test('dry-run resolves expressions, routes approvals and never executes external
   const simOk = await simulateFlowDryRun(shapingFlow, { triggerPayload });
   assert.equal(simOk.ok, true, simOk.error);
   assert.equal(simOk.executedExternalWrites, 0);
-  assert.deepEqual(simOk.steps.find(s => s.nodeId === 'top').output.items.map(x => x.id), ['b', 'a']);
-  assert.equal(simOk.steps.find(s => s.nodeId === 'agg').output.value, 30);
-  assert.equal(simOk.steps.find(s => s.nodeId === 'cmp').output.onlyInLeft.length, 1);
-  assert.equal(simOk.steps.find(s => s.nodeId === 'cmp').output.onlyInRight.length, 1);
+  assert.deepEqual(simOk.steps.find(s => s.nodeId === 'top').output.map(x => x.id), ['b', 'a']);
+  assert.equal(simOk.steps.find(s => s.nodeId === 'agg').output, 30);
+  assert.equal(simOk.steps.find(s => s.nodeId === 'cmp').output.only_in_a.length, 1);
+  assert.equal(simOk.steps.find(s => s.nodeId === 'cmp').output.only_in_b.length, 1);
   assert.equal(simOk.steps.find(s => s.nodeId === 'cmp').output.changed.length, 1);
+  assert.deepEqual(simOk.steps.find(s => s.nodeId === 'cmp').output.changed[0].key, 'b');
   assert.deepEqual(simOk.steps.find(s => s.nodeId === 'join').output, { branches: [{ side: 'L' }, { side: 'R' }] });
   const simTimeout = await simulateFlowDryRun(shapingFlow, { triggerPayload, pinData: { hold: { timeout: true } } });
   assert.equal(simTimeout.ok, false);
@@ -373,7 +361,7 @@ test('simulation contains external hooks, unsafe data, errors and repeated DAG p
   assert.equal((await simulateFlowDryRun(respond,{triggerPayload:{value:'sk_live_1234567890abcdef'}})).ok,false);
   respond.nodes[0].onError = {strategy:'continue'};
   assert.equal((await simulateFlowDryRun(respond,{triggerPayload:{value:'sk_live_1234567890abcdef'}})).ok,false);
-  const split = {...base,nodes:[{id:'split',type:'split_out',path:'trigger.rows',includeParentFields:['trigger.id']}],edges:[{from:'start',port:'out',to:'split'}]};
+  const split = {...base,nodes:[{id:'split',type:'split_out',input:{$expr:'trigger'},path:'rows',includeParentFields:['id']}],edges:[{from:'start',port:'out',to:'split'}]};
   assert.match((await simulateFlowDryRun(split,{triggerPayload:{id:'parent',rows:[{id:'child'}]}})).error,/DuplicateKey/);
 });
 
@@ -388,8 +376,59 @@ test('simulation continues routed errors, validates webhook names and handles la
   for (const op of ['min','max']) {
     const aggregate = {...base,nodes:[{id:'agg',type:'aggregate',items:{$expr:'trigger.values'},op}],edges:[{from:'start',port:'out',to:'agg'}]};
     const outcome = await simulateFlowDryRun(aggregate,{triggerPayload:{values:Array.from({length:140000},(_,i)=>i)}});
-    assert.equal(outcome.ok,true); assert.equal(outcome.steps[0].output.value,op==='min'?0:139999);
+    assert.equal(outcome.ok,true); assert.equal(outcome.steps[0].output,op==='min'?0:139999);
   }
+  const parityFlow = {
+    ...base,
+    nodes: [
+      { id: 'page', type: 'limit', items: { $expr: 'trigger.rows' }, count: 1 },
+      { id: 'counted', type: 'aggregate', items: { $expr: 'steps.page.output' }, op: 'count' },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'page' }, { from: 'page', port: 'out', to: 'counted' }],
+  };
+  const parity = await simulateFlowDryRun(parityFlow, { triggerPayload: { rows: [{ id: 'A' }, { id: 'B' }] } });
+  assert.equal(parity.ok, true);
+  assert.deepEqual(parity.steps[0].output, [{ id: 'A' }]);
+  assert.equal(parity.steps[1].output, 1);
+
+  const nullSort = await simulateFlowDryRun({ ...base, nodes: [{ id: 's', type: 'sort', items: { $expr: 'trigger.rows' }, field: 'n', direction: 'asc' }], edges: [{ from: 'start', port: 'out', to: 's' }] }, { triggerPayload: { rows: [{ n: null }, { n: 2 }, { n: 1 }] } });
+  assert.deepEqual(nullSort.steps[0].output, [{ n: 1 }, { n: 2 }, { n: null }]);
+  const strMin = await simulateFlowDryRun({ ...base, nodes: [{ id: 'm', type: 'aggregate', items: { $expr: 'trigger.words' }, op: 'min' }], edges: [{ from: 'start', port: 'out', to: 'm' }] }, { triggerPayload: { words: ['pear', 'apple', 'mango'] } });
+  assert.equal(strMin.steps[0].output, 'apple');
+  const dupCmp = await simulateFlowDryRun({ ...base, nodes: [{ id: 'c', type: 'compare_datasets', a: { $expr: 'trigger.a' }, b: { $expr: 'trigger.b' }, keyField: 'id' }], edges: [{ from: 'start', port: 'out', to: 'c' }] }, { triggerPayload: { a: [{ id: 1 }, { id: 1 }], b: [] } });
+  assert.equal(dupCmp.ok, false);
+  assert.match(dupCmp.error, /DuplicateKey/);
+  const missingSplit = await simulateFlowDryRun({ ...base, nodes: [{ id: 'sp', type: 'split_out', input: { $expr: 'trigger' }, path: 'missing' }], edges: [{ from: 'start', port: 'out', to: 'sp' }] }, { triggerPayload: {} });
+  assert.equal(missingSplit.ok, false);
+  assert.match(missingSplit.error, /MissingPath/);
+  const scalarSplit = await simulateFlowDryRun({ ...base, nodes: [{ id: 'sp', type: 'split_out', input: { $expr: 'trigger' }, path: 'notArr' }], edges: [{ from: 'start', port: 'out', to: 'sp' }] }, { triggerPayload: { notArr: 'oops' } });
+  assert.equal(scalarSplit.ok, false);
+  assert.match(scalarSplit.error, /NotAnArray/);
+  const badMaxSplit = await simulateFlowDryRun({ ...base, nodes: [{ id: 'sp', type: 'split_out', input: { $expr: 'trigger' }, path: 'arr', maxItems: 1.5 }], edges: [{ from: 'start', port: 'out', to: 'sp' }] }, { triggerPayload: { arr: [1] } });
+  assert.equal(badMaxSplit.ok, false);
+  assert.match(badMaxSplit.error, /InvalidConfig/);
+  const pathOnlySplit = await simulateFlowDryRun({ ...base, nodes: [{ id: 'sp', type: 'split_out', path: 'trigger.arr' }], edges: [{ from: 'start', port: 'out', to: 'sp' }] }, { triggerPayload: { arr: [1] } });
+  assert.equal(pathOnlySplit.ok, false);
+  assert.match(pathOnlySplit.error, /InvalidConfig/);
+  const astralSort = await simulateFlowDryRun({ ...base, nodes: [{ id: 's', type: 'sort', items: { $expr: 'trigger.rows' }, field: 'v', direction: 'asc' }], edges: [{ from: 'start', port: 'out', to: 's' }] }, { triggerPayload: { rows: [{ v: '\u{1F600}' }, { v: '\uE000' }] } });
+  assert.deepEqual(astralSort.steps[0].output, [{ v: '\uE000' }, { v: '\u{1F600}' }]);
+  const astralObjSort = await simulateFlowDryRun({ ...base, nodes: [{ id: 's', type: 'sort', items: { $expr: 'trigger.rows' }, field: 'obj', direction: 'asc' }], edges: [{ from: 'start', port: 'out', to: 's' }] }, { triggerPayload: { rows: [{ obj: { '\u{1F600}': 1 } }, { obj: { '\uE000': 1 } }] } });
+  assert.deepEqual(astralObjSort.steps[0].output, [{ obj: { '\uE000': 1 } }, { obj: { '\u{1F600}': 1 } }]);
+  const unicodeSplit = await simulateFlowDryRun({ ...base, nodes: [{ id: 'sp', type: 'split_out', input: { $expr: 'trigger' }, path: 'café.items' }], edges: [{ from: 'start', port: 'out', to: 'sp' }] }, { triggerPayload: { 'café': { items: [1, 2] } } });
+  assert.equal(unicodeSplit.ok, true);
+  assert.deepEqual(unicodeSplit.steps[0].output, [1, 2]);
+  const badParentsSplit = await simulateFlowDryRun({ ...base, nodes: [{ id: 'sp', type: 'split_out', input: { $expr: 'trigger' }, path: 'rows', includeParentFields: 'not-an-array' }], edges: [{ from: 'start', port: 'out', to: 'sp' }] }, { triggerPayload: { rows: [1] } });
+  assert.equal(badParentsSplit.ok, false);
+  assert.match(badParentsSplit.error, /InvalidConfig/);
+  const longSegSplit = await simulateFlowDryRun({ ...base, nodes: [{ id: 'sp', type: 'split_out', input: { $expr: 'trigger' }, path: 'é'.repeat(600) }], edges: [{ from: 'start', port: 'out', to: 'sp' }] }, { triggerPayload: {} });
+  assert.equal(longSegSplit.ok, false);
+  assert.match(longSegSplit.error, /InvalidPath/);
+  const byteCapSplit = await simulateFlowDryRun({ ...base, nodes: [{ id: 'sp', type: 'split_out', input: { $expr: 'trigger' }, path: 'rows', includeParentFields: ['big'] }], edges: [{ from: 'start', port: 'out', to: 'sp' }] }, { triggerPayload: { big: 'x'.repeat(20_000), rows: Array.from({ length: 1000 }, () => ({ big: 'collide' })) } });
+  assert.equal(byteCapSplit.ok, false);
+  assert.match(byteCapSplit.error, /ByteLimitExceeded/);
+  const maxSplit = await simulateFlowDryRun({ ...base, nodes: [{ id: 'sp', type: 'split_out', input: { $expr: 'trigger' }, path: 'rows', maxItems: 1 }], edges: [{ from: 'start', port: 'out', to: 'sp' }] }, { triggerPayload: { rows: [1, 2] } });
+  assert.equal(maxSplit.ok, false);
+  assert.match(maxSplit.error, /ItemLimitExceeded/);
   for (const n of [0,-1,1.5]) {
     const parallel = {...base,nodes:[{id:'fork',type:'parallel'},{id:'left',type:'noop',output:'left'},{id:'right',type:'noop',output:'right'},{id:'join',type:'merge',strategy:'n_of',n}],edges:[{from:'start',port:'out',to:'fork'},{from:'fork',port:'out',to:'left'},{from:'fork',port:'out',to:'right'},{from:'left',port:'out',to:'join'},{from:'right',port:'out',to:'join'}]};
     const outcome = await simulateFlowDryRun(parallel); assert.equal(outcome.ok,true); assert.deepEqual(outcome.steps.find(s=>s.nodeId==='join').output.branches,['left','right']);

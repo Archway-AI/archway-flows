@@ -176,18 +176,22 @@ struct Session {
     invalid: AtomicBool,
 }
 
+enum ToolPin {
+    Digest(String),
+    Invalid,
+}
+
 struct Schema {
     listed_at: Instant,
-    // Duplicate or unhashable tools must never match a pin.
-    digests: BTreeMap<String, Option<String>>,
+    digests: BTreeMap<String, ToolPin>,
 }
 
 impl Schema {
     fn verify(&self, name: &str, pin: &str) -> Result<(), ConnectError> {
         match self.digests.get(name) {
             None => Err(ConnectError::ToolNotFound),
-            Some(Some(digest)) if digest == pin => Ok(()),
-            _ => Err(ConnectError::SchemaHashMismatch),
+            Some(ToolPin::Digest(digest)) if digest == pin => Ok(()),
+            Some(ToolPin::Digest(_) | ToolPin::Invalid) => Err(ConnectError::SchemaHashMismatch),
         }
     }
 }
@@ -457,13 +461,14 @@ impl Session {
             if ttl.is_zero() && tool.name != name {
                 continue;
             }
-            let digest = serde_json::to_value(&tool)
+            let pin = serde_json::to_value(&tool)
                 .ok()
-                .and_then(|value| tool_digest(&value).ok());
+                .and_then(|value| tool_digest(&value).ok())
+                .map_or(ToolPin::Invalid, ToolPin::Digest);
             digests
                 .entry(tool.name.into_owned())
-                .and_modify(|entry| *entry = None)
-                .or_insert(digest);
+                .and_modify(|entry| *entry = ToolPin::Invalid)
+                .or_insert(pin);
         }
         let schema = Schema {
             listed_at: Instant::now(),
@@ -478,11 +483,6 @@ impl Session {
 }
 
 impl PreparedCall {
-    pub async fn close(self) {
-        // Abandon only this prepared call. Other callers may own this session.
-        drop(self);
-    }
-
     pub async fn invoke(self) -> Result<Value, ConnectError> {
         // RunningService::call_tool may send another tools/call for input_required.
         let result = match timeout(TIMEOUT, self.client.call_tool_once(self.params)).await {
@@ -492,7 +492,6 @@ impl PreparedCall {
             Ok(_) => Err(ConnectError::Transport),
         };
         if matches!(result, Err(ConnectError::Transport | ConnectError::Timeout)) {
-            // Retire for future calls without interrupting any concurrent writes.
             self.session.invalid.store(true, Ordering::Release);
         }
         result

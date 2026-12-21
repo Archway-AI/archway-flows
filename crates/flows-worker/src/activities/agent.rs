@@ -24,7 +24,6 @@ pub struct AgentWarrantPayload {
     pub expires_at: String,
 }
 
-// Explicit null is a valid JSON value. A missing output on success is a protocol error.
 fn present_json<'de, D: Deserializer<'de>>(de: D) -> Result<Option<Value>, D::Error> {
     Value::deserialize(de).map(Some)
 }
@@ -250,7 +249,7 @@ impl AgentExecutor for HttpAgentExecutor {
             .header("x-archway-request-id", Uuid::new_v4().to_string())
             .header("content-type", "application/json")
             .timeout(Duration::from_millis(
-                (request.timeout_ms + 5000).min(MAX_AGENT_TIMEOUT_MS),
+                request.timeout_ms.saturating_add(15_000),
             ))
             .body(bytes)
             .send()

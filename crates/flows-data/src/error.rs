@@ -55,6 +55,8 @@ pub enum DataError {
     InvalidKey,
     #[error("invalid time to live")]
     InvalidTtl,
+    #[error("storage backend unavailable")]
+    BackendUnavailable,
     #[error("storage I/O failed")]
     Io(#[from] std::io::Error),
     #[error("JSON encoding or decoding failed")]

@@ -8,7 +8,7 @@ repository.workspace = true
 [dependencies]
 async-trait = "0.1"
 bytes = "1"
-flows-kernel = { path = "../flows-kernel" }
+flows-kernel = { version = "0.1.0", path = "../flows-kernel" }
 http = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rustls-platform-verifier = "0.7"

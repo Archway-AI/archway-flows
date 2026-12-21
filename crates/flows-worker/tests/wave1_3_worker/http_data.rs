@@ -114,7 +114,6 @@ impl Mock {
                         .lock()
                         .unwrap()
                         .push(json!({"key":key,"body":body}));
-                    // Make the client hit a retryable timeout after accepting the write.
                     std::future::pending::<()>()
                 }),
             );
@@ -212,7 +211,6 @@ pub(super) async fn pipeline(
         assert_eq!(envelope.blob_ref.org_id, ORG);
         assert!(envelope.blob_ref.bytes > 1024 * 1024);
         assert!(serde_json::to_vec(value)?.len() < 256);
-        // Verify the actual Temporal activity result, independently of the step projection.
         assert!(
             run.history.events().iter().any(|event| {
                 let Some(Attributes::ActivityTaskCompletedEventAttributes(task)) =
@@ -270,7 +268,6 @@ pub(super) async fn pipeline(
         failed(h, id, code).await?;
     }
 
-    // Change exactly one digit without changing length or JSON validity.
     let path = root
         .join(hex::encode(Sha256::digest(ORG)))
         .join(ranked["$blobRef"]["storageKey"].as_str().unwrap());

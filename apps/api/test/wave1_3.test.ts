@@ -139,7 +139,6 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
     const adminB = tokenFor(orgB, 'admin');
     const authHeaders = (tok: string) => ({ authorization: `Bearer ${tok}`, 'content-type': 'application/json' });
 
-    // 1. Console OAuth 2.1 JWT auth + error status hygiene (401/403/503 without leaking reason)
     const badActorTok = tokenFor(orgA, 'admin', 'flows:read flows:write', { actor_kind: 'agent' });
     const forbiddenRes = await app.request('/v1/extensions', { headers: { authorization: `Bearer ${badActorTok}` } });
     assert.equal(forbiddenRes.status, 403);
@@ -147,7 +146,6 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
     assert.deepEqual(forbiddenBody, { ok: false, error: 'forbidden' });
     assert.equal('reason' in forbiddenBody, false);
 
-    // JWKS 429 -> 503 via ConsoleAuthResolver without leaking reason
     const app503 = createApp({
       pool,
       authResolver: createConsoleJwtAuthResolver(
@@ -162,14 +160,12 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
     assert.equal(res503.status, 503);
     assert.deepEqual(await res503.json(), { ok: false, error: 'temporarily_unavailable' });
 
-    // 2. GET /v1/extensions
     const extRes = await app.request('/v1/extensions', { headers: { authorization: `Bearer ${adminA}` } });
     assert.equal(extRes.status, 200);
     const extBody = await extRes.json() as { ok: boolean; extensions: Array<{ appSlug: string }> };
     assert.equal(extBody.ok, true);
     assert.deepEqual(extBody.extensions.map(e => e.appSlug).sort(), ['campaigns', 'commerce', 'convert', 'helpdesk', 'reviews', 'subscriptions']);
 
-    // 3. Publish MCP flows + error handler + scheduled flow + webhook flows + consent flow via config/apply
     const errorHandlerFlow = {
       schema: 'archway.flows.definition.v1',
       slug: 'ops-error-handler',
@@ -278,13 +274,11 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
     });
     assert.equal(applyRes.status, 200, await applyRes.clone().text());
 
-    // 4. Temporal Schedule sync verified on config/apply + publish + prune delete
     assert.equal(syncedSchedules.length, 1);
     assert.equal(syncedSchedules[0]?.orgId, orgA);
     assert.equal(syncedSchedules[0]?.scheduleId, 'nightly-poll');
     assert.equal(syncedSchedules[0]?.cron, '0 2 * * *');
 
-    // Publish new version of poll-sync-flow -> re-syncs schedule with updated flowVersionId
     const pollFlowV2 = { ...pollFlow, title: 'Poll Sync Flow v2' };
     const v2Res = await app.request(`/v1/flows/${pollFlow.slug}/versions`, { method: 'POST', headers: authHeaders(adminA), body: JSON.stringify(pollFlowV2) });
     assert.equal(v2Res.status, 201);
@@ -294,7 +288,6 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
     assert.equal(syncedSchedules.length, 2);
     assert.equal(syncedSchedules[1]?.flowVersionId, v2Body.id);
 
-    // Disable schedule via config/apply -> calls deleteSchedule
     const disabledSchedulePack = buildFlowsConfigEnvelope({
       flows: [consentFlow, nonWithdrawalFlow, errorHandlerFlow, mcpReadFlow, mcpWriteFlow, webhookSyncFlow, webhookAsyncFlow, pollFlowV2],
       schedules: [{ ...scheduleSpec, enabled: false }],
@@ -308,7 +301,6 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
     assert.equal(disableApply.status, 200);
     assert.deepEqual(deletedSchedules, [{ orgId: orgA, scheduleId: 'nightly-poll' }]);
 
-    // 5. POST /v1/mcp (static defaults, org isolation, role/scope gating, tool invocation, 202 notification)
     const mcpStatic = await app.request('/v1/mcp', {
       method: 'POST',
       headers: authHeaders('plain-static'),
@@ -331,7 +323,6 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
     })).json() as { result: { tools: Array<{ name: string }> } };
     assert.deepEqual(mcpListA.result.tools.map(tool => tool.name), ['mcp_echo', 'mcp_mutate']);
 
-    // Cross-org isolation: orgB sees zero tools from orgA!
     const mcpListB = await (await app.request('/v1/mcp', {
       method: 'POST',
       headers: authHeaders(adminB),
@@ -339,7 +330,6 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
     })).json() as { result: { tools: Array<{ name: string }> } };
     assert.deepEqual(mcpListB.result.tools, []);
 
-    // Member (flows:read) can call read-only mcp_echo, but is forbidden (-32003) on write mcp_mutate
     const mcpMemberRead = await (await app.request('/v1/mcp', {
       method: 'POST',
       headers: authHeaders(memberA),
@@ -355,7 +345,6 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
     })).json() as { error: { code: number } };
     assert.equal(mcpMemberWrite.error.code, -32003);
 
-    // 6. Generic Signed Inbound Webhook Ingress (sync + async) + webhook-token minting
     assert.equal((await app.request(`/v1/flows/${webhookSyncFlow.slug}/webhook-token`, { method: 'POST', headers: authHeaders(memberA), body: '{}' })).status, 403);
     const mintSync = await app.request(`/v1/flows/${webhookSyncFlow.slug}/webhook-token`, {
       method: 'POST',
@@ -365,7 +354,6 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
     assert.equal(mintSync.status, 201);
     const { token: syncTok } = await mintSync.json() as { token: string };
     const whBody = JSON.stringify({ order: 'ord_99' });
-    // Fail-closed without valid HMAC signature
     assert.equal((await app.request(`/v1/ingress/webhooks/${syncTok}`, { method: 'POST', body: whBody })).status, 401);
     const syncWhRes = await app.request(`/v1/ingress/webhooks/${syncTok}`, {
       method: 'POST',
@@ -376,14 +364,11 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
     assert.equal(syncWhRes.headers.get('x-custom-flow'), 'wave13');
     assert.deepEqual(await syncWhRes.json(), { webhookAck: true, received: { order: 'ord_99' } });
 
-    // Async webhook flow returns 202
     const mintAsync = await (await app.request(`/v1/flows/${webhookAsyncFlow.slug}/webhook-token`, { method: 'POST', headers: authHeaders(adminA), body: '{}' })).json() as { token: string };
     const asyncWhRes = await app.request(`/v1/ingress/webhooks/${mintAsync.token}`, { method: 'POST', body: JSON.stringify({ ping: true }) });
     assert.equal(asyncWhRes.status, 202);
     assert.equal((await asyncWhRes.json() as { ok: boolean }).ok, true);
 
-    // 7. Connections Consent-Withdrawal Signaling (dedicated endpoint + consent_updated denied/gpc + cross-org isolation)
-    // Seed orgB with the same consent flow & person_key to verify orgA withdrawal NEVER signals orgB!
     const packB = buildFlowsConfigEnvelope({ flows: [consentFlow, errorHandlerFlow] });
     const planB = await (await app.request('/v1/config/plan', { method: 'POST', headers: authHeaders(adminB), body: JSON.stringify({ config: packB }) })).json() as { before_revision: string; plan_hash: string };
     assert.equal((await app.request('/v1/config/apply', { method: 'POST', headers: authHeaders(adminB), body: JSON.stringify({ config: packB, dry_run: false, expected_revision: planB.before_revision, plan_hash: planB.plan_hash }) })).status, 200);
@@ -401,7 +386,6 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
     assert.equal((await sendConn(`org-a-${suffix}`, secretA, orderEvtA)).status, 202);
     assert.equal((await sendConn(`org-b-${suffix}`, secretB, orderEvtB)).status, 202);
 
-    // Dedicated /consent-withdrawal endpoint signals ONLY orgA's cancel_on_withdrawal=true run (NOT non-withdrawal-flow, NOT orgB!)
     const wdRes = await sendConn(`org-a-${suffix}`, secretA, { event_id: 'evt_wd_0001', person_key: 'person_42', reason: 'user_request' }, '/consent-withdrawal');
     assert.equal(wdRes.status, 200);
     const wdBody = await wdRes.json() as { ok: boolean; signalled: string[] };
@@ -411,7 +395,6 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
     assert.equal(consentSignals[0]?.orgId, orgA);
     assert.equal(consentSignals[0]?.reason, 'user_request');
 
-    // Automatic handling of consent_updated (scope: denied AND gpc: true)
     const deniedEvt = { event_id: 'evt_consent_denied_1', event_name: 'consent_updated', person_key: 'person_42', consent: { scope: 'denied' } };
     const deniedRes = await sendConn(`org-a-${suffix}`, secretA, deniedEvt);
     assert.equal(deniedRes.status, 202);
@@ -425,7 +408,6 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
     assert.deepEqual((await gpcRes.json() as { signalled: string[] }).signalled, [`${orgA}:consent-tracked-flow:evt_order_person1`]);
     assert.equal(consentSignals.length, 3);
 
-    // 8. Polling trigger endpoint (manual items + dedupe + cursor persistence + pollSource adapter)
     const poll1 = await app.request(`/v1/triggers/poll/${pollFlow.slug}`, {
       method: 'POST',
       headers: authHeaders(adminA),
@@ -444,7 +426,6 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
     assert.equal(pollRun.rows[0]?.person_key, 'poll-person');
     assert.equal(pollRun.rows[0]?.cancel_on_withdrawal, false);
 
-    // Re-polling item-1 deduplicates cleanly
     const pollDup = await (await app.request(`/v1/triggers/poll/${pollFlow.slug}`, {
       method: 'POST',
       headers: authHeaders(adminA),
@@ -453,7 +434,6 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
     assert.equal(pollDup.started.length, 0);
     assert.equal(pollDup.duplicates[0]?.key, 'item-1');
 
-    // Polling with empty body uses injected pollSource adapter receiving persisted cursor-1 and advances to cursor-2
     const pollAdapterRes = await app.request(`/v1/triggers/poll/${pollFlow.slug}`, { method: 'POST', headers: authHeaders(adminA), body: '{}' });
     assert.equal(pollAdapterRes.status, 202);
     const pollAdapterBody = await pollAdapterRes.json() as { cursor: string; started: Array<{ workflow_id: string }> };
@@ -461,14 +441,11 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
     assert.equal(pollAdapterBody.cursor, 'cursor-2');
     assert.deepEqual(pollAdapterBody.started.map(s => s.workflow_id), [`${orgA}:poll-sync-flow:poll:src-item-1`]);
 
-    // 9. Per-flow errorFlowSlug auto-start + anti-recursion guard
-    // First reject invalid errorFlowSlug on publish
     const badErrFlow = { ...pollFlow, slug: 'bad-err-ref', errorFlowSlug: 'does-not-exist' };
     assert.equal((await app.request('/v1/flows', { method: 'POST', headers: authHeaders(adminA), body: JSON.stringify({ slug: badErrFlow.slug, title: badErrFlow.title }) })).status, 201);
     assert.equal((await app.request(`/v1/flows/${badErrFlow.slug}/versions`, { method: 'POST', headers: authHeaders(adminA), body: JSON.stringify(badErrFlow) })).status, 201);
     assert.equal((await app.request(`/v1/flows/${badErrFlow.slug}/publish`, { method: 'POST', headers: authHeaders(adminA), body: '{}' })).status, 422);
 
-    // Trigger failure on orgA's consent-tracked-flow run -> auto-starts ops-error-handler!
     const failedRunRow = await withOrgTx(pool, orgA, c => c.query<{ id: string; run_id: string }>('SELECT id,run_id FROM fl_runs WHERE workflow_id=$1', [`${orgA}:consent-tracked-flow:evt_order_person1`]));
     const runRecordId = failedRunRow.rows[0]!.id;
     const temporalRunId = failedRunRow.rows[0]!.run_id;
@@ -481,7 +458,6 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
         body: raw,
       });
     };
-    // Record upstream succeeded step first (also used for replay test below!)
     assert.equal((await sendStep(temporalRunId, { org_id: orgA, run_id: temporalRunId, node_id: 'fetch_step', status: 'succeeded', output_json: { order_id: 'ord_42', total: 9000 } })).status, 200);
     const startsBeforeFail = starts.length;
     assert.equal((await sendStep(temporalRunId, {
@@ -502,7 +478,6 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
       errorSummary: 'downstream boom',
     });
 
-    // Anti-recursion: point ops-error-handler at another flow and fail the error-handler run -> MUST NOT spawn another error flow!
     await withOrgTx(pool, orgA, c => c.query("UPDATE fl_flows SET error_flow_id=(SELECT id FROM fl_flows WHERE slug='poll-sync-flow') WHERE slug='ops-error-handler'"));
     const errorRunDb = await withOrgTx(pool, orgA, c => c.query<{ run_id: string; is_error_handler: boolean; person_key: string; cancel_on_withdrawal: boolean }>('SELECT run_id,is_error_handler,person_key,cancel_on_withdrawal FROM fl_runs WHERE workflow_id=$1', [errorStart.workflowId]));
     assert.equal(errorRunDb.rows[0]?.is_error_handler, true);
@@ -585,7 +560,6 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
       });
     });
 
-    // 10. Internal KV (ttlSec) & Dedupe endpoints + cross-org isolation
     const sendSigned = (method: string, path: string, orgHeader: string, payload?: unknown) => {
       const raw = payload === undefined ? '' : JSON.stringify(payload);
       return app.request(path, {
@@ -611,7 +585,6 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
     clock += 11;
     assert.equal((await (await sendSigned('POST', ddA, orgA, { ttlSec: 10 })).json() as { duplicate: boolean }).duplicate, false);
 
-    // 11. Step-level safe replay (409 refusal with blockedNodes, 201 with overridePolicy + seededSteps, 201 without override for pure flow)
     const refused = await app.request(`/v1/runs/${runRecordId}/replay`, {
       method: 'POST',
       headers: authHeaders(adminA),
@@ -633,7 +606,6 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
     assert.equal(replayStart.replay?.overrideNonIdempotent, true);
     assert.deepEqual(replayStart.replay?.seededSteps, { fetch_step: { output: { order_id: 'ord_42', total: 9000 } } });
 
-    // Pure flow replays cleanly WITHOUT overridePolicy
     const pureRunDb = await withOrgTx(pool, orgA, c => c.query<{ id: string }>('SELECT id FROM fl_runs WHERE workflow_id=$1', [`${orgA}:non-withdrawal-flow:evt_order_person1`]));
     const pureReplay = await app.request(`/v1/runs/${pureRunDb.rows[0]!.id}/replay`, {
       method: 'POST',
@@ -642,7 +614,6 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
     });
     assert.equal(pureReplay.status, 201);
 
-    // 12. Pin data (secret rejection 422 + persistence) + Simulate (executedExternalWrites === 0)
     assert.equal((await app.request(`/v1/flows/${consentFlow.slug}/pin-data/fetch_step`, {
       method: 'PUT',
       headers: authHeaders(adminA),
@@ -683,6 +654,7 @@ test('JWT mutations require both an administrator role and write scope', async (
       assert.equal(response.status,403,`${role} ${path}`);
     }
     assert.equal((await app.request('/v1/flows/example/pin-data/node', {method:'PUT',headers:{authorization:`Bearer ${token}`},body:'{}'})).status,403);
+    assert.equal((await app.request('/v1/flows/example/pin-data/node', {method:'DELETE',headers:{authorization:`Bearer ${token}`}})).status,403);
   }
   const statics = createStaticTokenAuthResolver({ fallback: { orgId:'org', actorId:'user' } });
   assert.deepEqual(await statics('fallback'), { orgId:'org', actorId:'user', orgRole:'admin', scopes:['flows:read','flows:write'] });
@@ -698,7 +670,7 @@ test('replay fails closed for downstream and nested effects and records override
   let inserted: unknown;
   const client = {
     async query(sql: string, args: unknown[] = []) {
-      if (sql.startsWith('SELECT * FROM fl_runs')) return {rows:[{id:'source_record',flow_id:'f',flow_version_id:'v',trigger_event_id:'e',trigger_payload_json:{input:1},person_key:null,cancel_on_withdrawal:false}]};
+      if (sql.includes('FROM fl_runs')) return {rows:[{id:'source_record',flow_id:'f',flow_version_id:'v',trigger_event_id:'e',trigger_payload_json:{input:1},person_key:null,cancel_on_withdrawal:false,flow_slug:'test-flow'}]};
       if (sql.startsWith('SELECT v.definition_json')) return {rows:[{definition_json:definition,slug:'test-flow'}]};
       if (sql.includes('SELECT DISTINCT ON')) return {rows:[]};
       if (sql.startsWith('INSERT INTO fl_runs')) { inserted = JSON.parse(String(args[7])); return {rows:[]}; }
@@ -728,6 +700,10 @@ test('replay fails closed for downstream and nested effects and records override
   assert.deepEqual((inserted as {_replayAudit:unknown})._replayAudit,{actorId:'actor',orgRole:'admin',sourceRunId:'source_record',fromNodeId:'first',overridePolicy:true,blockedNodes:['first']});
   const invalid = await app.request('/v1/runs/old/replay',{method:'POST',headers:{authorization:'Bearer token'},body:JSON.stringify({fromNodeId:'../bad'})});
   assert.equal(invalid.status,400);
+  definition = {...base,nodes:[{id:'fork',type:'parallel'},{id:'a',type:'noop'},{id:'b',type:'noop'},{id:'join',type:'merge',mode:'wait_all_reachable'}],edges:[{from:'start',port:'out',to:'fork'},{from:'fork',port:'out',to:'a'},{from:'fork',port:'out',to:'b'},{from:'a',port:'out',to:'join'},{from:'b',port:'out',to:'join'}]};
+  const mergeReplay = await app.request('/v1/runs/old/replay',{method:'POST',headers:{authorization:'Bearer token','content-type':'application/json'},body:JSON.stringify({fromNodeId:'join'})});
+  assert.equal(mergeReplay.status,422);
+  assert.equal((await mergeReplay.json() as {error:string}).error,'invalid_replay_node');
 });
 
 test('webhook strips unsafe headers and persists normalized status and consent metadata', async () => {
@@ -743,6 +719,8 @@ test('webhook strips unsafe headers and persists normalized status and consent m
   const app = createApp({pool:{query:async()=>({rows:[{org_id:'org',subscription_id:'s'}]}),connect:async()=>client} as never,authResolver:()=>null,ingressResolver:()=>null,internalAuthSecret:'secret',workflowStarter:{async startWorkflow(){throw Error('unexpected');},async startSyncWebhook(req){started=req; return {status:200,body:{ok:true},runId:'run',runStatus,headers:{'x-safe':'yes','x-forwarded-for':'spoof','set-cookie':'bad','location':'https://evil.test','access-control-allow-origin':'*','x-bad':'good\r\nbad','x-unicode':'😃','bad name':'bad','vary':'accept'}};}}});
   const response = await app.request('/v1/ingress/webhooks/token',{method:'POST',body:JSON.stringify({userId:'person'})});
   assert.equal(response.status,200); assert.equal(response.headers.get('x-safe'),'yes'); assert.equal(response.headers.get('vary'),'accept');
+  assert.equal(response.headers.get('x-content-type-options'),'nosniff');
+  assert.equal(response.headers.get('content-security-policy'),"default-src 'none'; sandbox");
   for (const key of ['x-forwarded-for','set-cookie','location','access-control-allow-origin','x-bad','x-unicode']) assert.equal(response.headers.get(key),null);
   assert.equal([...response.headers.keys()].includes('bad name'), false);
   assert.equal(updates[0]?.[2],'succeeded'); assert.equal(inserts[0]?.[10],'person'); assert.equal(inserts[0]?.[11],true); assert.equal(started?.personKey,'person'); assert.equal(started?.cancelOnWithdrawal,true);
@@ -755,6 +733,7 @@ test('simulation secrets and signed internal key boundaries fail before database
   for (const body of [{pinData:{x:{password:'secret'}}},{triggerPayload:{token:'sk_live_1234567890abcdef'}}]) assert.equal((await app.request('/v1/flows/example/simulate',{method:'POST',headers:{authorization:'Bearer token'},body:JSON.stringify(body)})).status,422);
   for (const [method,path,body,status] of [
     ['GET','/internal/state/org/poll_cursor/key','',403],
+    ['GET','/internal/state/org/_schedule_outbox/daily','',403],
     ['GET',`/internal/state/org/${'a'.repeat(129)}/key`,'',400],
     ['POST',`/internal/dedupe/org/${'a'.repeat(129)}/key`,'{}',400],
   ] as const) {

@@ -1,5 +1,3 @@
-//! Publish-time checks. Preflight untrusted filters before decoding the IR,
-//! then use one graph per scope for reachability, data dependencies and waits.
 mod graph;
 pub mod secrets;
 
@@ -117,7 +115,6 @@ fn validate_definition(
         return report;
     }
     let Ok(def) = FlowDefinitionV1::deserialize(raw) else {
-        // Localize shape errors without reflecting possibly sensitive input.
         for (i, node) in array(&raw["nodes"]).iter().enumerate() {
             if NodeSpec::deserialize(node).is_err() {
                 report.error(
@@ -392,8 +389,6 @@ impl Provenance<'_> {
     }
 }
 
-/// Traverse templates, including extension fields. An inline graph owns its
-/// own expressions, so its nodes are checked with their actual predecessors.
 fn expressions(
     raw: &Value,
     path: &str,
@@ -627,7 +622,6 @@ pub fn needs_idempotency_key(node: &NodeSpec) -> bool {
     match node.kind {
         NodeKind::Cli { .. } => true,
         NodeKind::HttpRequest { .. } if !is_read_only_http(node) => {
-            // Explicitly idempotent PUT/DELETE may retry, but still mutate state.
             !(node.side_effects == Some(SideEffects::Idempotent)
                 && http_method(node).is_some_and(|method| {
                     method.eq_ignore_ascii_case("PUT") || method.eq_ignore_ascii_case("DELETE")

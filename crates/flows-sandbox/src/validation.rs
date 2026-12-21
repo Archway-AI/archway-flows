@@ -9,12 +9,9 @@ pub(crate) fn parse_output(bytes: &[u8]) -> Result<Value, SandboxError> {
     Ok(value)
 }
 
-/// Apply the same policy to embedded constants and live guest output.
 pub(crate) fn validate_output(value: &Value) -> Result<(), SandboxError> {
     canonicalize_json(value).map_err(|_| SandboxError::InvalidOutputJson)?;
 
-    // The kernel treats references and expressions specially. Still scan every
-    // key and string in them, and give unsafe keys precedence over secrets.
     let mut pending = vec![value];
     let mut secret = false;
     while let Some(item) = pending.pop() {

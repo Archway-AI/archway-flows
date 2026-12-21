@@ -254,7 +254,6 @@ impl HttpClient {
             return Err(HttpError::InvalidConfig);
         }
         init_crypto_provider();
-        // Share the platform verifier, never a connection or TLS session across DNS pins.
         let mut tls =
             rustls::ClientConfig::with_platform_verifier().map_err(|_| HttpError::InvalidConfig)?;
         tls.resumption = rustls::client::Resumption::disabled();
@@ -418,6 +417,20 @@ impl HttpClient {
         })
     }
 
+    fn build_unpooled_hop_client(
+        &self,
+        target: &ValidatedTarget,
+    ) -> Result<reqwest::Client, HttpError> {
+        Ok(reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .tls_backend_preconfigured((*self.tls).clone())
+            .no_proxy()
+            .timeout(self.timeout())
+            .resolve_to_addrs(&target.host, &target.pinned_addrs)
+            .build()?)
+    }
+
     async fn page(
         &self,
         pending: &mut PendingRequest,
@@ -428,15 +441,7 @@ impl HttpClient {
         let mut retries = 0;
         loop {
             let target = &pending.target;
-            // A fresh pool per hop prevents connections from outliving their DNS pins.
-            let client = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-                .tls_backend_preconfigured((*self.tls).clone())
-                .no_proxy()
-                .timeout(self.timeout())
-                .resolve_to_addrs(&target.host, &target.pinned_addrs)
-                .build()?;
+            let client = self.build_unpooled_hop_client(target)?;
             let mut request = client
                 .request(pending.method.clone(), target.url.clone())
                 .headers(pending.headers.clone());

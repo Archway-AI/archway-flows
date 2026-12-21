@@ -253,7 +253,6 @@ pub fn validate_filter(root: &FilterNode) -> Result<(), FilterError> {
     Ok(())
 }
 
-// Missing properties and explicit null have identical semantics for all ops.
 fn lookup<'a>(context: &'a Value, path: &str) -> &'a Value {
     path.split('.')
         .try_fold(context, |v, key| v.get(key))
@@ -262,7 +261,6 @@ fn lookup<'a>(context: &'a Value, path: &str) -> &'a Value {
 
 fn compare_numbers(left: &Number, right: &Number) -> Ordering {
     fn integer_float(i: i128, f: f64) -> Ordering {
-        // Truncation saturates outside i128, well beyond any JSON i64 or u64.
         i.cmp(&(f as i128))
             .then_with(|| 0.0_f64.partial_cmp(&f.fract()).unwrap())
     }

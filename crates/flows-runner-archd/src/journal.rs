@@ -40,8 +40,6 @@ pub struct JournalEntry {
     pub finished_at_unix: Option<u64>,
 }
 
-// Keep the JSONL format and the public JournalEntry constructor compatible
-// with callers and journals that predate persisted capture metadata.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Record {
     #[serde(flatten)]
@@ -94,7 +92,6 @@ impl InterruptedRun {
 #[derive(Debug, Clone)]
 pub struct RunJournal {
     path: PathBuf,
-    // Shared by runners and direct scans using clones of this queue's journal.
     pub(crate) gate: Arc<RwLock<()>>,
 }
 
@@ -218,8 +215,6 @@ impl LockedJournal {
         Ok(journal)
     }
 
-    // Only the suffix after the last newline can be a torn append. Scan
-    // backward under the exclusive lock, then rewind for strict JSON parsing.
     fn repair_tail(&mut self) -> io::Result<()> {
         let file = &mut self.0;
         let len = file.seek(SeekFrom::End(0))?;

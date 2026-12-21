@@ -54,8 +54,6 @@ pub async fn start_cli_runner_worker(
     let thread = thread::Builder::new()
         .name(config.runner_config.queue.queue_name().into())
         .spawn(move || {
-            // An interrupted process may already have performed the write. Never
-            // run a journaled action again, even before ledger reconciliation.
             let mut consumed = HashSet::new();
             for entry in config.journal.read_entries()? {
                 if entry.org_id != config.runner_config.queue.org_id() {

@@ -99,7 +99,6 @@ test("connect-tool-digest/v1 pins only the selected fields, in UTF-16 order", as
     outputSchema: { type: "object" },
     annotations: { readOnlyHint: true },
   };
-  // Keys here are already ordered by code unit, independently of the kernel.
   const canonical = JSON.stringify({
     annotations: tool.annotations,
     description: tool.description,
@@ -387,7 +386,6 @@ test("wait before a trigger condition warns only on paths without a refresh", ()
 });
 
 test("raw JSON preserves distinct integers across all numeric filter operations", async () => {
-  // JSON.stringify would round the larger operand before the kernel sees it.
   const bytes = await readFile(new URL("../dist/flows_kernel.wasm", import.meta.url));
   const { instance: { exports: wasm } } = await WebAssembly.instantiate(bytes);
   function compare(op, actual, expected) {

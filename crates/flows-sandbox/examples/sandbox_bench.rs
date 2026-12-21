@@ -4,8 +4,6 @@ use flows_sandbox::{
 use serde_json::json;
 use std::time::Instant;
 
-// Simple compute-heavy WASM module: loops 50_000 times accumulating a checksum,
-// then echoes the input slice back (valid JSON) via alloc + run.
 fn compute_loop_wasm() -> Vec<u8> {
     wat::parse_str(
         r#"
@@ -43,7 +41,6 @@ async fn main() {
         ..Default::default()
     };
 
-    // Warmup
     for _ in 0..5 {
         sandbox
             .execute(&wasm, json!({"ok": true}), limits.clone())
@@ -51,7 +48,6 @@ async fn main() {
             .unwrap();
     }
 
-    // D1: Compute-heavy WASM loop (200 sequential calls)
     let iters = 200;
     let start = Instant::now();
     let mut fuel = 0u64;
@@ -73,7 +69,6 @@ async fn main() {
         fuel
     );
 
-    // D2: Repeated TransformSpec (compile_transform_to_wasm + execute, 500 calls)
     let spec = TransformSpec::IntArithmetic {
         op: ArithmeticOp::Mul,
         operand: 108,
@@ -97,12 +92,10 @@ async fn main() {
         t_iters as f64 / elapsed.as_secs_f64(),
     );
 
-    // Warm the transform key separately from the raw Wasm cache.
     sandbox
         .execute_transform(&spec, json!(100), limits.clone())
         .await
         .unwrap();
-    // Keep the original high-fuel comparison and time the bounded inline case separately.
     for max_fuel in [limits.max_fuel, 64_000] {
         let cached_limits = SandboxLimits {
             max_fuel,
@@ -128,7 +121,6 @@ async fn main() {
         );
     }
 
-    // D3: 64 concurrent compute calls
     let conc = 64;
     let start = Instant::now();
     let mut set = tokio::task::JoinSet::new();

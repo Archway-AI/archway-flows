@@ -68,20 +68,26 @@ fn inline_definitions_still_require_a_version() {
 }
 
 #[test]
-fn abandoned_children_are_detached_from_parent_cancellation() {
+fn abandoned_children_are_detached_from_parent_cancellation_unless_consent_tracked() {
     let parent = WorkflowCancellationToken::new();
-    let background = child_options("background".into(), &parent, false);
-    let blocking = child_options("blocking".into(), &parent, true);
+    let background = child_options("background".into(), &parent, false, false);
+    let consent_tracked = child_options("consent".into(), &parent, false, true);
+    let blocking = child_options("blocking".into(), &parent, true, false);
     parent.cancel();
     assert_eq!(background.parent_close_policy, ParentClosePolicy::Abandon);
     assert!(!background.cancellation_token.unwrap().is_cancelled());
+    assert_eq!(
+        consent_tracked.parent_close_policy,
+        ParentClosePolicy::Abandon
+    );
+    assert!(consent_tracked.cancellation_token.unwrap().is_cancelled());
     assert!(blocking.cancellation_token.unwrap().is_cancelled());
 }
 
 #[test]
 fn all_child_ids_reject_reuse() {
     for wait in [true, false] {
-        let opts = child_options("id".into(), &WorkflowCancellationToken::new(), wait);
+        let opts = child_options("id".into(), &WorkflowCancellationToken::new(), wait, false);
         assert_eq!(opts.id_reuse_policy, WorkflowIdReusePolicy::RejectDuplicate);
     }
 }
@@ -117,7 +123,30 @@ fn batch_size_counts_the_entire_serialized_input_in_bytes() {
     let body = loop_body();
     let run = run_input();
     let context = json!({"trigger":"店","vars":{},"steps":{}});
-    let build = |item| BatchInput::new(&run, "store", &body, &context, 42, &[item]);
+    let build = |item| {
+        BatchInput::new(
+            &run,
+            "store",
+            &body,
+            &context,
+            42,
+            Value::Array(vec![item]),
+            (false, None),
+        )
+    };
+    let inherited = BatchInput::new(
+        &run,
+        "store",
+        &body,
+        &context,
+        0,
+        Value::Array(vec![]),
+        (true, Some("person-batch".into())),
+    )
+    .unwrap();
+    assert_eq!(inherited.run.cancel_on_withdrawal, Some(true));
+    assert_eq!(inherited.run.person_key.as_deref(), Some("person-batch"));
+    assert_eq!(build(json!("")).unwrap().run.cancel_on_withdrawal, None);
     let base = serde_json::to_vec(&build(json!("")).unwrap())
         .unwrap()
         .len();

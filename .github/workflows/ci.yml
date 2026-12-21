@@ -1,0 +1,178 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  rust-and-linux-sandbox:
+    name: Rust, WASM, licenses, and Linux CLI sandbox
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - run: pnpm install --frozen-lockfile
+      - name: Check formatting and Clippy
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run Rust core crate tests (including Linux namespaces, Landlock, and seccomp)
+        run: |
+          cargo test --workspace --exclude flows-worker
+          cargo test -p flows-worker --lib --bins --test ledger_conformance
+      - name: Run cargo-deny license, advisory, and source audit
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          arguments: --all-features
+          command: check
+          command-arguments: advisories licenses bans sources
+      - name: Verify Linux CLI sandbox isolation probe
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          cargo run -p flows-runner-archd -- --check-isolation
+      - name: Build WASM kernel and run parity tests
+        run: |
+          node packages/kernel-wasm/scripts/build.mjs
+          node --test packages/kernel-wasm/test/*.test.mjs
+      - name: Verify repository invariants and Rust/npm license allowlist
+        env:
+          FLOWS_REQUIRE_CARGO: "1"
+        run: |
+          node scripts/check-invariants.mjs
+          node --test scripts/check-invariants.test.mjs
+
+  typescript-postgres-and-studio:
+    name: TypeScript, Postgres 18 FORCE RLS, CLI dry-runs, and Studio SSR
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: ci_postgres_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm -r build
+      - run: pnpm -r typecheck
+      - name: Run Postgres 18 FORCE RLS and workspace tests
+        env:
+          FLOWS_TEST_DATABASE_URL: postgres://postgres:ci_postgres_password@127.0.0.1:5432/postgres
+          FLOWS_REQUIRE_PG: "1"
+          FLOWS_TEST_BOOTSTRAP: "1"
+        run: pnpm -r --workspace-concurrency=1 test
+      - name: Run all 15 CLI starter dry-runs and Phase 2 soak script
+        run: |
+          for flow in \
+            examples/extensions/commerce-unfulfilled-order-followup.flow.json \
+            examples/extensions/subscriptions-dunning-escalation.flow.json \
+            examples/extensions/reviews-sla-escalation.flow.json \
+            examples/templates/*.flow.json; do
+            node packages/cli/dist/index.js test "$flow" --dry-run | node -e '
+              const fs = require("node:fs");
+              const r = JSON.parse(fs.readFileSync(0, "utf8"));
+              if (r.ok !== true || r.dryRun !== true || r.executedExternalWrites !== 0) process.exit(1);
+            '
+          done
+          node scripts/soak-phase2.mjs
+      - name: Live Flows Studio Next.js SSR smoke check
+        run: |
+          tmp_dir=$(mktemp -d)
+          trap 'kill -TERM "$studio_pid" 2>/dev/null || true; rm -rf "$tmp_dir"' EXIT
+          studio_port=$(node -e "const s = require('node:net').createServer(); s.listen(0, '127.0.0.1', () => { console.log(s.address().port); s.close(); });")
+          pnpm --filter @archwayai/flows-studio exec next start -H 127.0.0.1 -p "$studio_port" >"$tmp_dir/studio.log" 2>&1 &
+          studio_pid=$!
+          for i in $(seq 1 120); do
+            if curl -sf "http://127.0.0.1:${studio_port}/api/health" >/dev/null; then break; fi
+            sleep 0.25
+          done
+          node -e '
+            const base = `http://127.0.0.1:${process.argv[1]}`;
+            (async () => {
+              const health = await fetch(`${base}/api/health`);
+              if (health.status !== 200 || (await health.json()).ok !== true) throw new Error("health failed");
+              for (const route of ["/", "/runs", "/extensions", "/flows/commerce-high-value-order-hold"]) {
+                const res = await fetch(`${base}${route}`);
+                const html = await res.text();
+                if (res.status !== 200 || !html.includes("<html")) throw new Error(`route ${route} failed`);
+                if (res.headers.get("x-content-type-options") !== "nosniff") throw new Error(`missing nosniff on ${route}`);
+              }
+            })().catch(err => { console.error(err); process.exit(1); });
+          ' "$studio_port"
+
+  temporal-e2e-integration:
+    name: Live Temporal E2E and cross-runtime bridge contract
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm -r build
+      - name: Install Temporal CLI
+        run: |
+          curl -sSf https://temporal.download/cli.sh | sh
+          echo "$HOME/.temporalio/bin" >> "$GITHUB_PATH"
+      - name: Run live Temporal worker E2E suites and API-to-bridge contract test
+        run: |
+          port=$(node -e "const s = require('node:net').createServer(); s.listen(0, '127.0.0.1', () => { console.log(s.address().port); s.close(); });")
+          export TEMPORAL_ADDRESS="127.0.0.1:$port"
+          temporal server start-dev --headless --ip 127.0.0.1 --port "$port" &
+          temporal_pid=$!
+          trap 'kill -TERM "$temporal_pid" 2>/dev/null || true' EXIT
+          for i in $(seq 1 120); do
+            if temporal operator cluster health --address "$TEMPORAL_ADDRESS" >/dev/null 2>&1; then break; fi
+            sleep 0.25
+          done
+          cargo test -p flows-worker --test phase0_e2e -- --nocapture
+          cargo test -p flows-worker --test wave1_1_control_flow -- --nocapture
+          cargo test -p flows-worker --test wave1_3_worker -- --nocapture
+          cargo test -p flows-worker --test wave2_4_phase2_e2e -- --nocapture
+          cargo build -p flows-worker --bin flows-worker
+          FLOWS_REQUIRE_TEMPORAL=1 node --test apps/api/test/bridge-contract.test.mjs

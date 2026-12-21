@@ -1,5 +1,3 @@
-//! Topological propagation keeps ancestor, loop and freshness checks independent
-//! of declaration order. The final vertex in each graph represents its entry.
 use super::*;
 use std::collections::VecDeque;
 
@@ -159,7 +157,6 @@ impl<'a> Checker<'a> {
                 })
                 .reduce(Provenance::join)
                 .unwrap_or_default();
-            // An item binding survives a join only if every path supplies it.
             loops[i] = incoming
                 .map(|edge| {
                     let src = edge.src;
@@ -266,11 +263,11 @@ impl<'a> Checker<'a> {
                         || !nodes.iter().enumerate().any(|(j, join)| {
                             matches!(join.kind, NodeKind::Merge { .. })
                                 && targets.iter().all(|&target| reaches(target, j))
-                                // An unrelated second input cannot turn a
-                                // single continuation into a fork's merge.
-                                && graph.incoming[j].iter()
+                                && graph.incoming[j]
+                                    .iter()
                                     .filter(|edge| reaches(i, edge.src))
-                                    .count() >= 2
+                                    .count()
+                                    >= 2
                         })
                     {
                         self.report.error(
@@ -408,7 +405,6 @@ fn reads_condition(value: &Value) -> bool {
     if value.get("op").is_none() {
         return reads_template(value);
     }
-    // Quantifier predicates resolve paths relative to their current element.
     value
         .get("path")
         .and_then(Value::as_str)
@@ -499,8 +495,6 @@ impl<'a> Graph<'a> {
                 }
                 graph.add(from, to, &e.port);
             }
-            // The first inline node is the implicit entry when a body declares
-            // internal edges only.
             if scope.in_loop && entry > 0 && graph.out[entry].is_empty() {
                 graph.add(entry, 0, "item");
             }
@@ -565,8 +559,6 @@ impl<'a> Graph<'a> {
         }
     }
 
-    // Topological order omits cycles and their descendants. Check
-    // reachability independently to avoid mislabeling reachable cycles.
     fn reachable(&self, entry: usize) -> Vec<bool> {
         let mut visited = vec![false; self.out.len()];
         let mut pending = vec![entry];

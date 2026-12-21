@@ -8,7 +8,7 @@ use flows_kernel::{
     validate::{needs_idempotency_key, query_args, valid_schema_hash},
 };
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use temporalio_common::{RetryPolicy, error::IncomingError};
 use temporalio_sdk::{
     ActivityExecutionError, ActivityOptions, LocalActivityOptions, WorkflowCancellationToken,
@@ -16,8 +16,8 @@ use temporalio_sdk::{
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-// Keep the old activity command sequence when replaying pre-batching histories.
-pub(super) const RUNTIME_PATCH: &str = "flows-runtime-batch-v1";
+pub(super) const BATCH_V1_REPLAY_PATCH: &str = "flows-runtime-batch-v1";
+const STEP_TIMING_V1_PATCH: &str = "flows-step-timing-v1";
 
 #[derive(Default)]
 pub(super) struct StepBuffer {
@@ -49,6 +49,7 @@ impl StepBuffer {
                 org_id,
                 run_id,
                 body: steps.remove(0),
+                skip_run_id_backfill: false,
             };
             ctx.execute_local_activity(FlowActivities::record_step, record, opts)
                 .await
@@ -70,6 +71,7 @@ pub(super) struct Step<'a> {
     pub(super) run: &'a FlowRunInput,
     pub(super) id: &'a str,
     pub(super) cancel: WorkflowCancellationToken,
+    pub(super) started_at: Option<SystemTime>,
     pub(super) input: Value,
     pub(super) action_id: Option<String>,
     pub(super) receipt_id: Option<String>,
@@ -81,11 +83,21 @@ impl<'a> Step<'a> {
         id: &'a str,
         cancel: WorkflowCancellationToken,
     ) -> Self {
+        Self::new_at(run, id, cancel, None)
+    }
+
+    pub(super) fn new_at(
+        run: &'a FlowRunInput,
+        id: &'a str,
+        cancel: WorkflowCancellationToken,
+        started_at: Option<SystemTime>,
+    ) -> Self {
         Self {
             buffer: StepBuffer::default(),
             run,
             id,
             cancel,
+            started_at,
             input: Value::Null,
             action_id: None,
             receipt_id: None,
@@ -121,17 +133,43 @@ impl<'a> Step<'a> {
         if let Some(value) = fields.get_mut("output_json") {
             crate::control_plane::sanitize_output(value);
         }
-        if matches!(run_status, "succeeded" | "failed" | "cancelled") {
+        let run_terminal = matches!(run_status, "succeeded" | "failed" | "cancelled");
+        if ctx.patched(STEP_TIMING_V1_PATCH) {
+            if let Some(started) = self.started_at
+                && let Ok(ts) = OffsetDateTime::from(started).format(&Rfc3339)
+            {
+                fields.insert("started_at".into(), Value::String(ts));
+            }
+            if (matches!(status, "succeeded" | "failed" | "cancelled") || run_terminal)
+                && let Some(finished) = ctx.workflow_time()
+            {
+                if let Ok(ts) = OffsetDateTime::from(finished).format(&Rfc3339) {
+                    fields.insert("finished_at".into(), Value::String(ts.clone()));
+                    if run_terminal {
+                        fields.insert("run_finished_at".into(), Value::String(ts));
+                    }
+                }
+                if let Some(started) = self.started_at {
+                    let duration_ms = finished
+                        .duration_since(started)
+                        .unwrap_or_default()
+                        .as_millis()
+                        .min(i64::MAX as u128) as i64;
+                    fields.insert("duration_ms".into(), json!(duration_ms));
+                }
+            }
+        } else if run_terminal {
             let timestamp = ctx
                 .workflow_time()
                 .and_then(|t| OffsetDateTime::from(t).format(&Rfc3339).ok());
             fields.insert("finished_at".into(), timestamp.into());
         }
-        if !ctx.patched(RUNTIME_PATCH) {
+        if !ctx.patched(BATCH_V1_REPLAY_PATCH) {
             let record = StepRecord {
                 org_id: self.run.org_id.clone(),
                 run_id: self.run.run_record_id.clone(),
                 body,
+                skip_run_id_backfill: false,
             };
             let mut opts = self.run.options(None);
             opts.cancellation_token = Some(WorkflowCancellationToken::new());
@@ -140,10 +178,10 @@ impl<'a> Step<'a> {
                 .await
                 .map_err(|_| "STEP_RECORD_FAILED");
         }
-        // Even a dense array of single digits must fit scanRawSecrets' 100k node budget.
-        const BATCH_BYTES: usize = 192 * 1024;
-        let bytes = super::data::json_size(&body, BATCH_BYTES)?.unwrap_or(BATCH_BYTES);
-        if self.buffer.bytes + bytes > BATCH_BYTES {
+        const MAX_STEP_BATCH_BYTES: usize = 192 * 1024;
+        let bytes =
+            super::data::json_size(&body, MAX_STEP_BATCH_BYTES)?.unwrap_or(MAX_STEP_BATCH_BYTES);
+        if self.buffer.bytes + bytes > MAX_STEP_BATCH_BYTES {
             self.buffer.flush(ctx, self.run).await?;
         }
         self.buffer.bytes += bytes;
@@ -185,6 +223,7 @@ impl<'a> Step<'a> {
                         "ACTION_MISMATCH",
                         "LEDGER_COMPLETION_UNCONFIRMED",
                         "GOVERNED_OUTCOME_UNKNOWN",
+                        "DEDUPE_BACKEND_UNAVAILABLE",
                     ])
                     .find(|known| *known == code)
             {
@@ -484,7 +523,7 @@ pub(super) async fn invoke(
 ) -> StepResult<Output> {
     let (call, warrant_ref) = prepare_call(node, data, &step.run.org_id, graph)?;
     step.input = json!(call);
-    if ctx.patched(RUNTIME_PATCH) {
+    if ctx.patched(BATCH_V1_REPLAY_PATCH) {
         flows_kernel::validate::secrets::inspect(&step.input).map_err(|_| "INVALID_ARGS")?;
     }
     let mut opts = step.run.options(Some(node));
@@ -494,7 +533,7 @@ pub(super) async fn invoke(
         execute_governed(ctx, step, call, warrant, opts).await?
     } else if call.read_only
         && node.retry.is_none()
-        && ctx.patched(RUNTIME_PATCH)
+        && ctx.patched(BATCH_V1_REPLAY_PATCH)
         // Older batch-v1 histories recorded long reads as local activities.
         && (within_local_read_limits(step.run.timeout(), &opts)
             || !ctx.patched("flows-bounded-local-reads-v1"))

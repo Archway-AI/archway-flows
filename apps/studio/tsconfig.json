@@ -27,7 +27,7 @@
         "../../packages/config/src/index.ts"
       ],
       "@archwayai/flows-extensions": [
-        "./src/lib/browser-extensions.ts"
+        "../../packages/extensions/src/browser.ts"
       ]
     }
   },

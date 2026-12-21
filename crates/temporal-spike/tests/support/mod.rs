@@ -20,8 +20,6 @@ struct Server {
     child: Option<Child>,
 }
 
-// Rust's test runner can overlap tests or run them one at a time. Serialize
-// the first probe/spawn and last kill/wait so no test loses its server.
 static SERVER: Mutex<Server> = Mutex::new(Server {
     users: 0,
     child: None,

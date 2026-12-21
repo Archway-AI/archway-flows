@@ -33,6 +33,7 @@ fn inline(operation: &ShapeOperation) -> StepResult<bool> {
         | ShapeOperation::Sort { input, .. }
         | ShapeOperation::Limit { input, .. } => (input, None),
         ShapeOperation::CompareDatasets { a, b, .. } => (a, Some(b)),
+        ShapeOperation::JoinByKey { .. } => return Ok(false),
         ShapeOperation::Dedupe {
             scope_key: Some(_), ..
         } => return Ok(false),
@@ -80,7 +81,6 @@ fn contains_blob(value: &Value) -> bool {
     }
 }
 
-// Forward only the referenced steps. Unrelated blobs should never be read by a transform.
 fn context(template: &Value, data: &Value) -> StepResult<Value> {
     let mut ctx = json!({"steps":{}, "vars":data["vars"]});
     let mut pending = vec![template];
@@ -186,7 +186,6 @@ fn operation(kind: &NodeKind, data: &Value) -> StepResult<ShapeOperation> {
 }
 
 fn shape_input_summary(request: &ShapeInput) -> StepResult<Value> {
-    // Stream the activity JSON into the digest without copying the input or context.
     let mut digest = Sha256::new();
     serde_json::to_writer(&mut digest, request).map_err(|_| INVALID)?;
     Ok(json!({"requestSha256":hex::encode(digest.finalize())}))
@@ -198,7 +197,7 @@ impl<W: State> Execution<'_, W> {
         value: Value,
         step: &mut Step<'_>,
     ) -> StepResult<Value> {
-        if self.ctx.patched(super::step::RUNTIME_PATCH) {
+        if self.ctx.patched(super::step::BATCH_V1_REPLAY_PATCH) {
             flows_kernel::validate::secrets::inspect(&value)
                 .map_err(|_| "RAW_SECRET_IN_RESPONSE")?;
         }
@@ -210,7 +209,7 @@ impl<W: State> Execution<'_, W> {
             value,
             threshold_bytes: Some(DEFAULT_EXTERNALIZE_THRESHOLD_BYTES),
         };
-        if self.ctx.patched(super::step::RUNTIME_PATCH) {
+        if self.ctx.patched(super::step::BATCH_V1_REPLAY_PATCH) {
             let options = LocalActivityOptions::builder()
                 .schedule_to_close_timeout(self.run.timeout())
                 .include_arguments_in_marker(false)
@@ -265,7 +264,7 @@ impl<W: State> Execution<'_, W> {
         // Replay recomputes inline results and the decision to externalize them.
         // Any behavior change to inline flows_data operations or
         // DEFAULT_EXTERNALIZE_THRESHOLD_BYTES MUST use a new Temporal patch ID.
-        if self.ctx.patched(super::step::RUNTIME_PATCH) && inline(&request.operation)? {
+        if self.ctx.patched(super::step::BATCH_V1_REPLAY_PATCH) && inline(&request.operation)? {
             flows_data::validate_org_id(&request.org_id).map_err(|_| INVALID)?;
             let output = request
                 .operation

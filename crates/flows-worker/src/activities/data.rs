@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use flows_data::{
     AggregateSpec, BlobStore, DEFAULT_EXTERNALIZE_THRESHOLD_BYTES, DataError, DedupeDecision,
@@ -9,12 +9,14 @@ use flows_data::{
 use flows_kernel::{
     canonical::{CANONICAL_MAX_BYTES, CANONICAL_MAX_DEPTH, CanonicalError},
     expr::{eval_expr, parse_expr},
+    ir::ExprOrString,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use temporalio_sdk::activities::ActivityError;
 
 use super::failure;
+use crate::workflow::join_by_key_values;
 
 #[derive(Serialize, Deserialize)]
 pub struct ExternalizeInput {
@@ -86,6 +88,56 @@ pub struct HydrateInput {
 }
 
 #[derive(Serialize, Deserialize)]
+pub struct PartitionBlobInput {
+    pub org_id: String,
+    pub value: Value,
+    pub batch_size: usize,
+    pub max_items: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct PartitionBlobOutput {
+    pub count: usize,
+    pub batches: Vec<Value>,
+}
+
+impl PartitionBlobInput {
+    pub(crate) async fn execute(
+        self,
+        store: &dyn BlobStore,
+        threshold: usize,
+    ) -> Result<PartitionBlobOutput, DataError> {
+        if self.batch_size == 0 || self.max_items == 0 {
+            return Err(DataError::InvalidKey);
+        }
+        let hydrated = hydrate_if_ref(store, &self.org_id, self.value).await?;
+        let rows = items(hydrated)?;
+        if rows.len() > self.max_items {
+            return Err(DataError::ItemLimitExceeded);
+        }
+        let count = rows.len();
+        let mut inline_budget = threshold.min(DEFAULT_EXTERNALIZE_THRESHOLD_BYTES);
+        let mut batches = Vec::with_capacity(count.div_ceil(self.batch_size));
+        for chunk in rows.chunks(self.batch_size) {
+            let chunk_val = Value::Array(chunk.to_vec());
+            let stored = match flows_data::bounded_json_size(&chunk_val, inline_budget)? {
+                Some(bytes) => {
+                    inline_budget = inline_budget.saturating_sub(bytes);
+                    chunk_val
+                }
+                None => externalize_if_large(store, &self.org_id, chunk_val, 0).await?,
+            };
+            batches.push(stored);
+        }
+        let output = PartitionBlobOutput { count, batches };
+        if flows_data::bounded_json_size(&output, 512 * 1024)?.is_none() {
+            return Err(DataError::ByteLimitExceeded);
+        }
+        Ok(output)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct ShapeInput {
     pub org_id: String,
     pub operation: ShapeOperation,
@@ -128,6 +180,11 @@ pub enum ShapeOperation {
         b: Value,
         key_field: String,
     },
+    JoinByKey {
+        key: ExprOrString,
+        reached: BTreeMap<String, Value>,
+        data: Value,
+    },
 }
 
 pub(crate) fn data_code(error: &DataError) -> &'static str {
@@ -142,15 +199,16 @@ pub(crate) fn data_code(error: &DataError) -> &'static str {
         }
         DataError::MissingPath => "MISSING_PATH",
         DataError::DuplicateKey => "DUPLICATE_KEY",
+        DataError::BackendUnavailable => "DEDUPE_BACKEND_UNAVAILABLE",
         _ => "DATA_ERROR",
     }
 }
 
 pub(super) fn data_error(error: DataError) -> ActivityError {
-    failure(data_code(&error), true)
+    let retryable = matches!(error, DataError::BackendUnavailable);
+    failure(data_code(&error), !retryable)
 }
 
-// Expand in place, bounding both reference chains and repeated references to large blobs.
 pub(super) async fn hydrate(
     store: &dyn BlobStore,
     org_id: &str,
@@ -165,7 +223,6 @@ pub(super) async fn hydrate(
         if let Some(reference) = node.get("$blobRef") {
             let bytes = reference.get("bytes").and_then(Value::as_u64);
             *node = hydrate_if_ref(store, org_id, node.take()).await?;
-            // Only charge a length that hydrate_if_ref has verified.
             let bytes = bytes.ok_or(DataError::InvalidBlobRef)?;
             remaining = remaining
                 .checked_sub(bytes as usize)
@@ -195,6 +252,7 @@ impl ShapeOperation {
         org_id: &str,
         blobs: &dyn BlobStore,
         dedupe: &dyn DedupeStore,
+        owner_id: &str,
     ) -> Result<Value, DataError> {
         let load = |value| hydrate(blobs, org_id, value);
         match &mut self {
@@ -222,6 +280,12 @@ impl ShapeOperation {
                     *ctx = load(ctx.take()).await?;
                 }
             }
+            Self::JoinByKey { reached, data, .. } => {
+                for value in reached.values_mut() {
+                    *value = load(value.take()).await?;
+                }
+                *data = load(data.take()).await?;
+            }
         }
         let Self::Dedupe {
             input,
@@ -235,7 +299,6 @@ impl ShapeOperation {
         };
         let rows = items(input)?;
         let unique = dedupe_items(&rows, &key_expr, base_ctx.as_ref())?;
-        // Re-evaluate keys at the original loop.index, before removing duplicates.
         let expr = parse_expr(&key_expr)?;
         let mut ctx = base_ctx.unwrap_or_else(|| json!({}));
         let mut seen = BTreeSet::new();
@@ -246,7 +309,7 @@ impl ShapeOperation {
             let hash = hash_dedupe_key(&eval_expr(&expr, &ctx)?)?;
             if seen.insert(hash.clone())
                 && dedupe
-                    .check_and_mark(org_id, &scope, &hash, ttl_sec)
+                    .check_and_mark_owned(org_id, &scope, &hash, ttl_sec, owner_id)
                     .await?
                     == DedupeDecision::Unique
             {
@@ -259,7 +322,6 @@ impl ShapeOperation {
         Ok(Value::Array(output))
     }
 
-    // Shared by the activity after hydration and the workflow for small, pure inputs.
     pub(crate) fn compute(self) -> Result<Value, DataError> {
         match self {
             Self::Transform { input, ctx, spec } => {
@@ -279,6 +341,9 @@ impl ShapeOperation {
             Self::CompareDatasets { a, b, key_field } => Ok(serde_json::to_value(
                 compare_datasets(&items(a)?, &items(b)?, &key_field)?,
             )?),
+            Self::JoinByKey { key, reached, data } => {
+                join_by_key_values(&key, &reached, &data).map_err(|_| DataError::InvalidKey)
+            }
             Self::Dedupe {
                 input,
                 key_expr,

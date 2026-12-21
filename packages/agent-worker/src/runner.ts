@@ -74,13 +74,13 @@ export async function runBoundedAgent(request: AgentRunRequest, deps: AgentWorke
         messages.push({ role: 'assistant', content: response.content, toolCalls: response.toolCalls });
         for (const call of response.toolCalls) {
           const span = child('gen_ai.execute_tool', { 'gen_ai.operation.name': 'execute_tool', 'gen_ai.tool.name': call.name, 'gen_ai.tool.call.id': call.id }); const start = Date.now();
+          const write = writes.some(w => w === call);
           try {
             if (controller.signal.aborted) throw new AgentError('AGENT_TIMEOUT', 'Agent timed out');
             if (isSelfApprovalForbidden(call.name)) throw new AgentError('AGENT_SELF_APPROVAL_BLOCKED', 'Self-approval is forbidden');
             assertNoSelfApprovalInArgs(call.arguments);
             if (!allowedTools.includes(call.name)) throw new AgentError('AGENT_TOOL_NOT_ALLOWED', 'Tool is not allowed');
             if (!isObject(call.arguments) || !assertSafeObject(call.arguments) || scanRawSecrets(call.arguments).length) throw new AgentError('AGENT_SECRET_DETECTED', 'Tool arguments rejected');
-            const write = writes.some(w => w === call);
             if (write) {
               validateWarrant(request.warrant, request.orgId, call.name);
               if (!ctx.schemaHashes?.[call.name] || consumedActionIds.size) throw new AgentError('AGENT_TOOL_NOT_READ_ONLY', 'Governed write rejected');
@@ -90,6 +90,7 @@ export async function runBoundedAgent(request: AgentRunRequest, deps: AgentWorke
             try { result = await raceAbort(deps.toolExecutor.callTool(ctx, call, controller.signal), controller.signal); } finally { if (write && request.warrant) consumedActionIds.add(request.warrant.actionId); }
             if (!isObject(result) || !assertSafeObject(result) || typeof result.content !== 'string') throw new AgentError('AGENT_MODEL_ERROR', 'Invalid tool result');
             if (scanRawSecrets(result).length) throw new AgentError('AGENT_SECRET_DETECTED', 'Tool result rejected');
+            if (write && result.isError === true) throw new AgentError('AGENT_MODEL_ERROR', 'Governed write tool returned error');
             span.status = { code: result.isError ? 2 : 1 };
             toolAudit.push({ step: usage.steps, tool: sanitizeTelemetryString(call.name), ok: !result.isError, durationMs: Date.now() - start });
             messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content: result.content });
@@ -98,7 +99,7 @@ export async function runBoundedAgent(request: AgentRunRequest, deps: AgentWorke
             span.status = { code: 2, message: error.code };
             span.attributes = sanitizeTelemetryAttributes({ ...span.attributes, 'error.type': error.code });
             toolAudit.push({ step: usage.steps, tool: sanitizeTelemetryString(call.name), ok: false, errorCode: error.code, durationMs: Date.now() - start });
-            if (['AGENT_TOOL_NOT_ALLOWED', 'AGENT_TOOL_NOT_READ_ONLY', 'AGENT_SELF_APPROVAL_BLOCKED', 'AGENT_SECRET_DETECTED', 'AGENT_TENANT_MISMATCH', 'AGENT_TIMEOUT'].includes(error.code)) throw error;
+            if (write || ['AGENT_TOOL_NOT_ALLOWED', 'AGENT_TOOL_NOT_READ_ONLY', 'AGENT_SELF_APPROVAL_BLOCKED', 'AGENT_SECRET_DETECTED', 'AGENT_TENANT_MISMATCH', 'AGENT_TIMEOUT'].includes(error.code)) throw error;
             messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content: 'Tool call failed' });
           } finally { span.endTimeUnixNano = nowNano(); spans.push(span); }
         }

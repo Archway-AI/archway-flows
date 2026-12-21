@@ -1,5 +1,3 @@
-//! One real Temporal server and worker for the full suite. Harness::finish also
-//! replays each successful history. We replay failed and withdrawn runs explicitly.
 #[allow(dead_code)]
 #[path = "support/connect.rs"]
 mod connect;
@@ -92,8 +90,6 @@ fn assert_no_retry(run: &Run, name: &str) {
 }
 
 async fn batched_inline_data(h: &Harness, store: &dyn flows_data::BlobStore) -> TestResult<()> {
-    // The harness supports the legacy endpoint only. A 404 must deliver every
-    // record in order without adding a remote activity to the history.
     let mut nodes: Vec<_> = (0..16)
         .map(|i| json!({"id":format!("pass{i}"),"type":"noop"}))
         .collect();
@@ -190,7 +186,6 @@ async fn consent(h: &Harness) -> TestResult<()> {
                 .await?;
             assert_eq!(response.status(), expected);
         }
-        // A consistent query after the signal makes the negative check independent of sleeps.
         assert_eq!(
             handle
                 .query(FlowRun::org_id, (), Default::default())
@@ -260,6 +255,7 @@ async fn webhooks(h: &Harness) -> TestResult<()> {
     assert_eq!(response["workflowId"], id);
     assert_eq!(response["alreadyExists"], false);
     assert_eq!(response["response"], expected);
+    assert_eq!(response["runStatus"], "running");
     let handle = h.handle(id);
     let description = handle.describe(Default::default()).await?;
     assert_eq!(response["runId"], description.run_id());
@@ -307,7 +303,6 @@ async fn webhooks(h: &Harness) -> TestResult<()> {
         Err(WorkflowGetResultError::NotFound(_))
     ));
 
-    // Also exercise the workflow guard when only the evaluated output is sensitive.
     let bad = "blocked-response";
     let definition = flow(json!([
         {"id":"respond","type":"respond_to_webhook","body":{"$expr":"concat(trigger.prefix, trigger.suffix)"}}
@@ -435,6 +430,79 @@ async fn replay_steps(h: &Harness) -> TestResult<()> {
     Ok(())
 }
 
+async fn blob_consumers(h: &Harness, blobs: &dyn flows_data::BlobStore) -> TestResult<()> {
+    let rows: Vec<Value> = (0..40)
+        .map(|i| json!({"id": format!("item-{i}"), "pad": "x".repeat(2000)}))
+        .collect();
+    assert!(serde_json::to_vec(&rows)?.len() > 65_536);
+
+    let loop_flow = json!({
+        "schema":"archway.flows.definition.v1","slug":"wave-test","title":"Blob ForEach",
+        "tenant":{"connectProfileSlug":"store-primary"},"trigger":{"type":"manual","id":"start"},
+        "nodes":[
+            {"id":"big","type":"transform","output":{"$expr":"trigger.rows"}},
+            {"id":"each","type":"for_each","items":{"$expr":"steps.big.output"},"batchSize":10,"maxConcurrency":4,
+             "body":[{"id":"pick","type":"transform","output":{"id":{"$expr":"loop.item.id"}}}]},
+            {"id":"done","type":"transform","output":{"count":{"$expr":"steps.each.output.count"}}}
+        ],
+        "edges":[
+            {"from":"start","port":"out","to":"big"},
+            {"from":"big","port":"out","to":"each"},
+            {"from":"each","port":"after_loop","to":"done"}
+        ]
+    });
+    h.signed(
+        "/workflows/start",
+        start_request("blob-foreach", loop_flow, json!({"rows": rows})),
+    )
+    .send()
+    .await?
+    .error_for_status()?;
+    let loop_run = h.finish("blob-foreach").await?;
+    assert_eq!(loop_run.output, json!({"count": 40}));
+
+    let left_rows: Vec<Value> = (0..20)
+        .map(|i| json!({"id": format!("k-{i}"), "left": "l".repeat(3600)}))
+        .collect();
+    let right_rows: Vec<Value> = (0..20)
+        .map(|i| json!({"id": format!("k-{i}"), "right": "r".repeat(3600)}))
+        .collect();
+    let join_flow = json!({
+        "schema":"archway.flows.definition.v1","slug":"wave-test","title":"Blob JoinByKey",
+        "tenant":{"connectProfileSlug":"store-primary"},"trigger":{"type":"manual","id":"start"},
+        "nodes":[
+            {"id":"fork","type":"parallel","branches":["left","right"]},
+            {"id":"left","type":"transform","output":{"$expr":"trigger.left"}},
+            {"id":"right","type":"transform","output":{"$expr":"trigger.right"}},
+            {"id":"join","type":"merge","mode":"join_by_key","joinKey":"id"}
+        ],
+        "edges":[
+            {"from":"start","port":"out","to":"fork"},
+            {"from":"fork","port":"left","to":"left"},
+            {"from":"fork","port":"right","to":"right"},
+            {"from":"left","port":"out","to":"join"},
+            {"from":"right","port":"out","to":"join"}
+        ]
+    });
+    h.signed(
+        "/workflows/start",
+        start_request(
+            "blob-join",
+            join_flow,
+            json!({"left": left_rows, "right": right_rows}),
+        ),
+    )
+    .send()
+    .await?
+    .error_for_status()?;
+    let join_run = h.finish("blob-join").await?;
+    assert!(join_run.output.get("$blobRef").is_some());
+    let hydrated = flows_data::hydrate_if_ref(blobs, ORG, join_run.output).await?;
+    assert_eq!(hydrated["mode"], "join_by_key");
+    assert_eq!(hydrated["items"].as_array().map(Vec::len), Some(20));
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wave1_3_worker() -> TestResult<()> {
     let mock = http_data::Mock::start().await?;
@@ -446,6 +514,7 @@ async fn wave1_3_worker() -> TestResult<()> {
     };
     let h = Harness::with_services(services.clone()).await?;
     batched_inline_data(&h, &*services.blob_store).await?;
+    blob_consumers(&h, &*services.blob_store).await?;
     http_data::pipeline(&h, &mock, &*services.blob_store, dir.path()).await?;
     http_data::http(&h, &mock, &*services.blob_store).await?;
     consent(&h).await?;

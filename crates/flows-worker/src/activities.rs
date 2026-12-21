@@ -42,7 +42,10 @@ pub use cli::{
     CliRunInput, CliRunLimits, CliRunOutput, CliRunWarrant, CliRunnerActivities,
     LedgerCliWarrantVerifier,
 };
-pub use data::{ExternalizeInput, ExternalizeRequest, HydrateInput, ShapeInput, ShapeOperation};
+pub use data::{
+    ExternalizeInput, ExternalizeRequest, HydrateInput, PartitionBlobInput, PartitionBlobOutput,
+    ShapeInput, ShapeOperation,
+};
 pub(crate) use data::{combine_batches, data_code};
 use data::{data_error, hydrate};
 pub use request::HttpInput;
@@ -138,6 +141,27 @@ pub struct GovernedResult {
 }
 
 #[derive(Serialize, Deserialize)]
+pub struct RegisterRunInput {
+    pub org_id: String,
+    pub flow_slug: String,
+    pub flow_version_id: String,
+    pub trigger_event_id: String,
+    pub trigger_payload: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_run_record_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_on_withdrawal: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_embedded_child: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct CompleteAction {
     pub action_id: String,
     pub org_id: String,
@@ -212,6 +236,8 @@ pub struct StepRecord {
     pub org_id: String,
     pub run_id: String,
     pub body: Value,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_run_id_backfill: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -313,7 +339,6 @@ impl CompleteAction {
         };
         let token = if self.warrant_token.starts_with("sha256:") {
             let detail = ledger.get_action(&self.action_id).await?;
-            // A lost completion reply or a racing compensation can leave only a receipt.
             if detail.warrant.is_none() {
                 return match attempt {
                     CompletionAttempt::First => Err(LedgerError::Response),
@@ -445,7 +470,7 @@ async fn execute_governed_tool(
         Err(error) => ("failed", Err(error.code())),
         Ok(prepared) => match verify(ledger, &warrant).await {
             Err(code) => {
-                prepared.close().await;
+                drop(prepared);
                 ("failed", Err(code))
             }
             Ok(()) => match prepared.invoke().await {
@@ -587,15 +612,44 @@ impl FlowActivities {
             .map_err(data_error)
     }
 
+    #[activity(name = "blob.partition")]
+    pub async fn partition_blob(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PartitionBlobInput,
+    ) -> Result<PartitionBlobOutput, ActivityError> {
+        input
+            .execute(
+                &*self.blob_store,
+                self.blob_threshold_bytes
+                    .min(DEFAULT_EXTERNALIZE_THRESHOLD_BYTES),
+            )
+            .await
+            .map_err(data_error)
+    }
+
     #[activity(name = "data.shape")]
     pub async fn shape_data(
         self: Arc<Self>,
-        _ctx: ActivityContext,
+        ctx: ActivityContext,
         input: ShapeInput,
     ) -> Result<Value, ActivityError> {
+        let info = ctx.info();
+        let owner_raw = json!({
+            "workflowId": info.workflow_id.as_deref().unwrap_or_default(),
+            "runId": info.workflow_run_id.as_deref().unwrap_or_default(),
+            "activityId": &info.activity_id,
+        });
+        let owner_id = canonical_digest("archway.flows.dedupe_owner.v1", &owner_raw)
+            .map_err(|_| failure("DATA_ERROR", true))?;
         let output = input
             .operation
-            .execute(&input.org_id, &*self.blob_store, &*self.dedupe_store)
+            .execute(
+                &input.org_id,
+                &*self.blob_store,
+                &*self.dedupe_store,
+                &owner_id,
+            )
             .await
             .map_err(data_error)?;
         self.externalize(&input.org_id, output).await
@@ -721,7 +775,6 @@ impl FlowActivities {
     ) -> Result<GovernedResult, ActivityError> {
         let org_id = input.call.org_id.clone();
         let mut result = execute_governed_tool(&self.ledger, &self.connect, input).await?;
-        // Sealing precedes storage. Preserve the receipt even if writing the blob fails.
         result.output = externalize_if_large(
             &*self.blob_store,
             &org_id,
@@ -750,12 +803,72 @@ impl FlowActivities {
         input.compensate(&self.ledger).await
     }
 
+    #[activity(name = "control_plane.register_run")]
+    pub async fn register_run(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        input: RegisterRunInput,
+    ) -> Result<String, ActivityError> {
+        let info = ctx.info();
+        let workflow_id = input
+            .workflow_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .or_else(|| {
+                info.workflow_id
+                    .as_deref()
+                    .filter(|id| !id.trim().is_empty())
+            })
+            .ok_or_else(|| failure("INVALID_ARGS", true))?;
+        let run_id = input
+            .run_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .or_else(|| {
+                info.workflow_run_id
+                    .as_deref()
+                    .filter(|id| !id.trim().is_empty())
+            })
+            .ok_or_else(|| failure("INVALID_ARGS", true))?;
+        self.control_plane
+            .register_run(
+                &input.org_id,
+                &input.flow_slug,
+                &input.flow_version_id,
+                workflow_id,
+                run_id,
+                &input.trigger_event_id,
+                input.trigger_payload,
+                input.person_key.as_deref(),
+                input.parent_run_record_id.as_deref(),
+                input.cancel_on_withdrawal,
+                input.is_embedded_child,
+            )
+            .await
+            .map_err(|_| failure("RUN_REGISTER_FAILED", false))
+    }
+
     #[activity(name = "control_plane.record_steps_batch")]
     pub async fn record_steps_batch(
         self: Arc<Self>,
-        _ctx: ActivityContext,
-        batch: StepBatch,
+        ctx: ActivityContext,
+        mut batch: StepBatch,
     ) -> Result<(), ActivityError> {
+        if let Some(wf_run_id) = ctx
+            .info()
+            .workflow_run_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+        {
+            for step in &mut batch.steps {
+                if let Some(obj) = step.as_object_mut() {
+                    obj.insert(
+                        "temporal_run_id".into(),
+                        Value::String(wf_run_id.to_owned()),
+                    );
+                }
+            }
+        }
         self.control_plane
             .record_steps_batch(&batch.org_id, &batch.run_id, batch.steps)
             .await
@@ -765,9 +878,22 @@ impl FlowActivities {
     #[activity(name = "control_plane.record_step")]
     pub async fn record_step(
         self: Arc<Self>,
-        _ctx: ActivityContext,
-        step: StepRecord,
+        ctx: ActivityContext,
+        mut step: StepRecord,
     ) -> Result<(), ActivityError> {
+        if !step.skip_run_id_backfill
+            && let Some(wf_run_id) = ctx
+                .info()
+                .workflow_run_id
+                .as_deref()
+                .filter(|id| !id.trim().is_empty())
+            && let Some(obj) = step.body.as_object_mut()
+        {
+            obj.insert(
+                "temporal_run_id".into(),
+                Value::String(wf_run_id.to_owned()),
+            );
+        }
         self.control_plane
             .record_step(&step.org_id, &step.run_id, step.body)
             .await

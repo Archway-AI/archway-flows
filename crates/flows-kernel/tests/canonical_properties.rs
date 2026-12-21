@@ -22,7 +22,6 @@ fn tree() -> impl Strategy<Value = Value> {
     })
 }
 
-// Use collected UTF-16 keys as the oracle, independently of the streaming comparator.
 fn ordered(value: &Value) -> String {
     match value {
         Value::Object(map) => {

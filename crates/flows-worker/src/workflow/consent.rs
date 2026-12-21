@@ -13,6 +13,28 @@ pub struct ConsentWithdrawalSignal {
     pub reason: Option<String>,
 }
 
+pub(super) fn event_person(event: &serde_json::Value) -> Option<String> {
+    fn nonempty(s: &str) -> Option<&str> {
+        let s = s.trim();
+        (!s.is_empty()).then_some(s)
+    }
+    for source in [event, &event["identity"], &event["payload"]] {
+        for name in [
+            "person_key",
+            "personKey",
+            "userId",
+            "user_id",
+            "anonymousId",
+            "anonymous_id",
+        ] {
+            if let Some(key) = source[name].as_str().and_then(nonempty) {
+                return Some(key.to_owned());
+            }
+        }
+    }
+    None
+}
+
 impl FlowRunInput {
     pub(super) fn person(&self) -> Option<String> {
         fn nonempty(s: &str) -> Option<&str> {
@@ -22,21 +44,7 @@ impl FlowRunInput {
         if let Some(key) = self.person_key.as_deref().and_then(nonempty) {
             return Some(key.to_owned());
         }
-        for event in [&self.trigger_event, &self.trigger_event["payload"]] {
-            for name in [
-                "person_key",
-                "personKey",
-                "userId",
-                "user_id",
-                "anonymousId",
-                "anonymous_id",
-            ] {
-                if let Some(key) = event[name].as_str().and_then(nonempty) {
-                    return Some(key.to_owned());
-                }
-            }
-        }
-        None
+        event_person(&self.trigger_event)
     }
 }
 

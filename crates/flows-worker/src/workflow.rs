@@ -33,10 +33,15 @@ pub use children::FlowBatchChild;
 pub use cli::expected_runner_queue;
 pub use consent::ConsentWithdrawalSignal;
 use graph::{Execution, Graph};
+pub(crate) use parallel::join_by_key_values;
 pub use replay::ReplaySeed;
 use step::Step;
 pub use wait::ConnectionsEventSignal;
 pub use webhook::WebhookResponse;
+
+pub(super) const REGISTER_RUN_V1_PATCH: &str = "flows-register-run-v1";
+pub(super) const CHILD_PRE_REGISTER_V1_PATCH: &str = "flows-child-pre-register-v1";
+pub(super) const BLOB_CONSUMER_V1_PATCH: &str = "flows-blob-consumer-v1";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct FlowRunInput {
@@ -57,6 +62,10 @@ pub struct FlowRunInput {
     pub subflows: BTreeMap<String, Value>,
     #[serde(default)]
     pub record_steps: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub register_run: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_on_withdrawal: Option<bool>,
     #[serde(default)]
     pub agent_task_queue: Option<String>,
     #[serde(default)]
@@ -74,7 +83,6 @@ impl FlowRunInput {
         if report.valid {
             return Ok(flow);
         }
-        // Preserve the node's specific error even when kernel validation stops dispatch.
         if let Some(issue) = report.errors.first() {
             if issue.code == "INVALID_AGENT" {
                 return Err("INVALID_AGENT");
@@ -287,11 +295,12 @@ impl FlowRun {
         Self {
             org_id: Some(input.org_id.clone()),
             person_key: input.person(),
-            cancel_on_withdrawal: input
-                .definition
-                .pointer("/tenant/consentPolicy/cancelOnWithdrawal")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            cancel_on_withdrawal: input.cancel_on_withdrawal.unwrap_or(false)
+                || input
+                    .definition
+                    .pointer("/tenant/consentPolicy/cancelOnWithdrawal")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             input: Some(input),
             ..Self::default()
         }
@@ -340,6 +349,32 @@ impl FlowRun {
             .state_mut(|s| s.input.take())
             .ok_or_else(|| termination("INVALID_DEFINITION"))?;
         input.validate_org().map_err(termination)?;
+        if input.register_run == Some(true) && ctx.patched(REGISTER_RUN_V1_PATCH) {
+            let register = crate::activities::RegisterRunInput {
+                org_id: input.org_id.clone(),
+                flow_slug: input.flow_slug.clone(),
+                flow_version_id: input.flow_version_id.clone(),
+                trigger_event_id: input.run_record_id.clone(),
+                trigger_payload: input.trigger_event.clone(),
+                person_key: input.person(),
+                workflow_id: None,
+                run_id: None,
+                parent_run_record_id: None,
+                cancel_on_withdrawal: input.cancel_on_withdrawal,
+                is_embedded_child: None,
+            };
+            let mut opts = input.options(None);
+            opts.cancellation_token = Some(WorkflowCancellationToken::new());
+            let registered_id = ctx
+                .execute_activity(
+                    crate::activities::FlowActivities::register_run,
+                    register,
+                    opts,
+                )
+                .await
+                .map_err(|_| termination("RUN_REGISTER_FAILED"))?;
+            input.run_record_id = registered_id;
+        }
         let flow = match input.take_definition() {
             Ok(flow) => flow,
             Err(code) => {
@@ -360,12 +395,13 @@ impl FlowRun {
         let mut data = json!({"trigger":input.trigger_event.take(),"steps":{},"vars":{}});
         let exec = Execution::new(ctx, &input, &graph);
         ctx.state_mut(|state| {
-            state.cancel_on_withdrawal = flow
-                .tenant
-                .consent_policy
-                .as_ref()
-                .and_then(|policy| policy.cancel_on_withdrawal)
-                .unwrap_or(false);
+            state.cancel_on_withdrawal = input.cancel_on_withdrawal.unwrap_or(false)
+                || flow
+                    .tenant
+                    .consent_policy
+                    .as_ref()
+                    .and_then(|policy| policy.cancel_on_withdrawal)
+                    .unwrap_or(false);
             if state.consent_withdrawn {
                 exec.cancel.cancel();
             }

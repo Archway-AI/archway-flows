@@ -158,8 +158,6 @@ pub fn decode_unverified_claims(token: &str) -> Result<WarrantClaims, WarrantVer
     parse_payload(encoded).map(|(claims, _)| claims)
 }
 
-// Only unprivileged claims and a binding to the exact issued token may enter
-// Temporal. An activity must retrieve that same token and still verify it.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct WarrantReference {
     pub claims: WarrantClaims,
@@ -171,8 +169,6 @@ fn warrant_digest(token: &str) -> String {
 }
 
 pub(crate) fn warrant_reference(raw: Value) -> Value {
-    // A present but invalid grant must fail in the workflow. A missing one
-    // would instead cause the workflow to poll for a new grant.
     let Some(token) = raw.as_str().or_else(|| raw.get("token")?.as_str()) else {
         return Value::Bool(false);
     };

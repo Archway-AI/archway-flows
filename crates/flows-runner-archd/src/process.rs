@@ -165,7 +165,6 @@ impl Drop for Scratch {
         use std::fs;
         use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
 
-        // Restore traversal and deletion rights before TempDir removes the tree.
         let mut dirs = vec![self.0.path().to_owned()];
         while let Some(dir) = dirs.pop() {
             let Ok(meta) = fs::symlink_metadata(&dir) else {

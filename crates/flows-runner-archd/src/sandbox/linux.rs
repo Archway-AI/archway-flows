@@ -6,6 +6,9 @@ use std::os::unix::fs::OpenOptionsExt;
 
 const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
 const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+const LANDLOCK_ABI_1_FS: u64 = (1 << 13) - 1;
+const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13;
+const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
 const LANDLOCK_ACCESS_FS_IOCTL_DEV: u64 = 1 << 15;
 const LANDLOCK_SCOPE_SIGNAL: u64 = 1 << 1;
 const EXECUTE: u64 = 1;
@@ -23,10 +26,15 @@ impl RulesetAttr {
     fn for_abi(abi: libc::c_long) -> Option<Self> {
         let handled_access_fs = match abi {
             ..=0 => return None,
-            1 => (1 << 13) - 1,
-            2 => (1 << 14) - 1,     // REFER
-            3 | 4 => (1 << 15) - 1, // TRUNCATE
-            _ => ((1 << 15) - 1) | LANDLOCK_ACCESS_FS_IOCTL_DEV,
+            1 => LANDLOCK_ABI_1_FS,
+            2 => LANDLOCK_ABI_1_FS | LANDLOCK_ACCESS_FS_REFER,
+            3 | 4 => LANDLOCK_ABI_1_FS | LANDLOCK_ACCESS_FS_REFER | LANDLOCK_ACCESS_FS_TRUNCATE,
+            _ => {
+                LANDLOCK_ABI_1_FS
+                    | LANDLOCK_ACCESS_FS_REFER
+                    | LANDLOCK_ACCESS_FS_TRUNCATE
+                    | LANDLOCK_ACCESS_FS_IOCTL_DEV
+            }
         };
         Some(Self {
             handled_access_fs,
@@ -98,7 +106,6 @@ fn ruleset(binary: &File, scratch: &Path) -> Result<(OwnedFd, i32), CliError> {
     let scratch = File::open(scratch).map_err(|_| unavailable("cannot open scratch directory"))?;
     add_rule(&rules, &scratch, attr.scratch_access())?;
 
-    // Grant execution only to the checked inode and system dynamic loaders.
     #[cfg(target_arch = "x86_64")]
     let loaders = ["/lib64/ld-linux-x86-64.so.2", "/lib/ld-musl-x86_64.so.1"];
     #[cfg(target_arch = "aarch64")]
@@ -133,9 +140,17 @@ fn ruleset(binary: &File, scratch: &Path) -> Result<(OwnedFd, i32), CliError> {
 }
 
 #[cfg(target_arch = "x86_64")]
-const ARCH: u32 = 0xc000_003e; // AUDIT_ARCH_X86_64
+const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
 #[cfg(target_arch = "aarch64")]
-const ARCH: u32 = 0xc000_00b7; // AUDIT_ARCH_AARCH64
+const AUDIT_ARCH_AARCH64: u32 = 0xc000_00b7;
+
+#[cfg(target_arch = "x86_64")]
+const ARCH: u32 = AUDIT_ARCH_X86_64;
+#[cfg(target_arch = "aarch64")]
+const ARCH: u32 = AUDIT_ARCH_AARCH64;
+
+const SECCOMP_DATA_NR_OFFSET: u32 = 0;
+const SECCOMP_DATA_ARCH_OFFSET: u32 = 4;
 
 fn filter() -> Vec<libc::sock_filter> {
     const DENY: u32 = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
@@ -149,10 +164,10 @@ fn filter() -> Vec<libc::sock_filter> {
     let equal = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
     let ret = libc::BPF_RET | libc::BPF_K;
     let mut filter = vec![
-        insn(load, 0, 0, 4), // seccomp_data.arch
+        insn(load, 0, 0, SECCOMP_DATA_ARCH_OFFSET),
         insn(equal, 1, 0, ARCH),
         insn(ret, 0, 0, libc::SECCOMP_RET_KILL_PROCESS),
-        insn(load, 0, 0, 0), // seccomp_data.nr
+        insn(load, 0, 0, SECCOMP_DATA_NR_OFFSET),
         // x32 shares AUDIT_ARCH_X86_64 but uses a separate syscall table.
         insn(
             libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K,
@@ -174,7 +189,6 @@ fn filter() -> Vec<libc::sock_filter> {
         libc::SYS_pidfd_send_signal,
         libc::SYS_kcmp,
         libc::SYS_memfd_create,
-        // Keep descendants in the process group that the runner terminates.
         libc::SYS_setsid,
         libc::SYS_setpgid,
         libc::SYS_mount,
@@ -386,7 +400,6 @@ mod tests {
         }
     }
 
-    // Evaluate the generated BPF without invoking any of the denied calls.
     fn decision(nr: libc::c_long) -> u32 {
         let code = filter();
         let mut pc = 0usize;

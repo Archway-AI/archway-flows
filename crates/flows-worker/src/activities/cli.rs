@@ -1,4 +1,3 @@
-//! These activities belong exclusively to the tenant's dedicated runner worker.
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     sync::{Arc, Mutex},
@@ -88,7 +87,6 @@ pub struct CliRunOutput {
 
 struct PendingCliAction {
     ledger_warrant: Warrant,
-    // Only Temporal activities register a separate CLI binding and collect a receipt.
     cli_payload_sha256: Option<String>,
     receipt_id: Option<String>,
 }
@@ -145,8 +143,6 @@ impl LedgerCliWarrantVerifier {
             }
             return Ok(action.ledger_warrant.clone());
         }
-        // Standalone archd calls supply only the token and the CLI digest. Claims
-        // are expected values only, authenticated by verify_warrant below.
         let claims = decode_unverified_claims(&warrant.warrant_token).map_err(|_| "claims")?;
         if claims.action_id != warrant.action_id || claims.org_id != warrant.org_id {
             return Err("binding".into());
@@ -160,7 +156,6 @@ impl LedgerCliWarrantVerifier {
         })
     }
 
-    // The private runner journal contains a CLI digest, never the ledger warrant.
     async fn reconcile(&self, action_id: &str, org_id: &str, outcome: &str) -> Result<(), String> {
         let detail = self
             .ledger
@@ -172,7 +167,6 @@ impl LedgerCliWarrantVerifier {
             return Err("binding".into());
         }
         if action.status != "approved" {
-            // The workflow may already have compensated a lost acknowledgement.
             let status = action.status.as_str();
             let verb = format!("action.{status}");
             if matches!(status, "succeeded" | "failed" | "outcome_unknown")
@@ -389,8 +383,6 @@ impl CliRunnerActivities {
         _ctx: ActivityContext,
         input: CliRunInput,
     ) -> Result<CliRunOutput, ActivityError> {
-        // Keep receipt collection and context cleanup alive alongside archd's
-        // detached execution if Temporal cancels the activity.
         tokio::spawn(async move { self.execute(input).await })
             .await
             .map_err(|_| failure(CliError::Setup.code(), true))?

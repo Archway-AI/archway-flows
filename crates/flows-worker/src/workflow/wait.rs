@@ -70,8 +70,6 @@ impl EventInbox {
     }
 
     fn eviction_index(&self, incoming: &ConnectionsEventSignal) -> Option<usize> {
-        // Prefer the oldest unrelated event. If every slot matches, protect
-        // each hold's first match and give a waiting hold a spare slot.
         let mut waiting: Vec<_> = self.holds.iter().collect();
         let mut spare = None;
         for (i, event) in self.pending.iter().enumerate() {
@@ -132,7 +130,7 @@ pub(super) async fn delay(
     let delay = duration(config, data, ctx.workflow_time().map(OffsetDateTime::from))?;
     step.input = json!(config);
     if !delay.is_zero() {
-        if ctx.patched(super::step::RUNTIME_PATCH) {
+        if ctx.patched(super::step::BATCH_V1_REPLAY_PATCH) {
             step.record(ctx, "waiting", "waiting", &Value::Null, None)
                 .await?;
         }
@@ -243,7 +241,7 @@ pub(super) async fn hold(
         "timeoutSec": timeout,
         "filter": filter,
     });
-    if ctx.patched(super::step::RUNTIME_PATCH) {
+    if ctx.patched(super::step::BATCH_V1_REPLAY_PATCH) {
         step.record(ctx, "waiting", "waiting", &Value::Null, None)
             .await?;
     }

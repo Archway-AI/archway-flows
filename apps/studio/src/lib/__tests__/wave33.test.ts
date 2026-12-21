@@ -93,18 +93,24 @@ describe('Wave 3.3', () => {
     for (const base of ['https://flows.example.com/api', 'http://127.0.0.1:4100']) expect(() => new FlowsApiClient(base)).not.toThrow();
     for (const base of ['javascript:alert(1)', '//evil.com', '/api\\evil', '/api?x=1', '/api#x', '/api/%2e%2e/evil']) expect(() => new FlowsApiClient(base)).toThrow();
   });
-  it('validates connected pins before network calls and simulates the updated draft', async () => {
-    const calls: { url: string; body: unknown }[] = [];
+  it('validates connected pins before network calls, clears pins, lists versions, and simulates the updated draft', async () => {
+    const calls: { url: string; method?: string; body: unknown }[] = [];
+    const flow = { schema: 'archway.flows.definition.v1', slug: 'sample-flow', title: 'Sample', trigger: { id: 'start', type: 'manual' }, nodes: [{ id: 'done', type: 'noop' }], edges: [] } as StudioFlow;
     const client = new FlowsApiClient({ baseUrl: '/api', fetch: async (input, init) => {
       const url = String(input); const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-      calls.push({ url, body });
+      calls.push({ url, method: init?.method, body });
       if (url.endsWith('/v1/flows')) return Response.json({ flows: [{ slug: 'sample-flow' }] });
-      if (url.endsWith('/versions')) return Response.json({ id: 'v1' });
+      if (url.endsWith('/v1/flows/sample-flow')) return Response.json({ slug: 'sample-flow', definition: flow, pin_data: { done: { value: 99 } } });
+      if (url.endsWith('/versions') && init?.method === 'POST') return Response.json({ id: 'v1' });
+      if (url.endsWith('/versions')) return Response.json({ versions: [{ id: 'v1', version_num: 1, published_at: '2026-12-20T00:00:00Z', content_sha256: 'abc', definition_json: flow, published: true }] });
       if (url.endsWith('/simulate')) return Response.json({ finalStatus: 'succeeded', executedExternalWrites: 0, steps: [] });
       return Response.json({});
     } });
     const ds = createApiDataSource(client);
-    const flow = { schema: 'archway.flows.definition.v1', slug: 'sample-flow', title: 'Sample', trigger: { id: 'start', type: 'manual' }, nodes: [{ id: 'done', type: 'noop' }], edges: [] } as StudioFlow;
+    expect((await ds.getFlow(flow.slug)).pinData?.done).toEqual({ value: 99 });
+    const versions = await ds.listVersions!(flow.slug);
+    expect(versions).toHaveLength(1);
+    expect(versions[0]).toMatchObject({ id: 'v1', version: 1, published: true });
     await ds.saveDraft(flow);
     const before = calls.length;
     const syntheticStripeKey = ['sk', 'live', '1234567890abcdefghijklmnop'].join('_');
@@ -115,6 +121,29 @@ describe('Wave 3.3', () => {
     await ds.simulateFlow(flow.slug);
     expect(calls.at(-1)?.body).toMatchObject({ flow_version_id: 'v1', pinData: { done: { value: 42 } } });
     expect((await ds.getFlow(flow.slug)).pinData?.done).toEqual({ value: 42 });
+    await ds.setPinData!(flow.slug, 'done', null);
+    expect(calls.at(-1)).toMatchObject({ url: '/api/v1/flows/sample-flow/pin-data/done', method: 'DELETE' });
+    expect((await ds.getFlow(flow.slug)).pinData?.done).toBeUndefined();
+    await ds.publishFlow(flow.slug);
+    expect(calls.at(-1)).toMatchObject({ url: '/api/v1/flows/sample-flow/publish', method: 'POST', body: { flow_version_id: 'v1' } });
+  });
+  it('suppresses negative step and run durations from out-of-order timestamps', async () => {
+    const client = new FlowsApiClient({
+      baseUrl: '/api',
+      fetch: async (input) => {
+        const url = String(input);
+        if (url.endsWith('/steps')) {
+          return Response.json({ steps: [{ node_id: 'step_a', status: 'succeeded', started_at: '2026-12-20T00:00:02.000Z', finished_at: '2026-12-20T00:00:01.000Z' }] });
+        }
+        return Response.json({ id: 'run-1', flow_slug: 'sample-flow', status: 'succeeded', started_at: '2026-12-20T00:00:02.000Z', finished_at: '2026-12-20T00:00:01.000Z' });
+      },
+    });
+    const ds = createApiDataSource(client);
+    const run = await ds.getRun('run-1');
+    expect(run.flowSlug).toBe('sample-flow');
+    expect(run.durationMs).toBeUndefined();
+    const steps = await ds.getRunSteps('run-1');
+    expect(steps[0]?.durationMs).toBeUndefined();
   });
   it('skips malformed manifests and keeps valid palette items', () => {
     const warnings: string[] = [];

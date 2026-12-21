@@ -102,7 +102,7 @@ export async function handleFlowMcpJsonRpc(request: unknown, services: McpBridge
     for (const record of await services.listFlows(auth.orgId)) {
       try {
         if (record.published && record.enabled && record.flow.trigger.type === 'mcp_tool') available.push({ record, descriptor: flowToMcpToolDescriptor(record) });
-      } catch (cause) { try { services.onSkippedFlow?.(record, cause); } catch { /* Audit hooks cannot break listing. */ } }
+      } catch (cause) { try { services.onSkippedFlow?.(record, cause); } catch {} }
     }
     available.sort((a, b) => compare(a.descriptor.name, b.descriptor.name));
     if (available.some((v, i) => i > 0 && available[i - 1]?.descriptor.name === v.descriptor.name)) throw new Error('Duplicate tool name');

@@ -1,13 +1,40 @@
 use crate::{ABI_ALLOC_EXPORT, ABI_MEMORY_EXPORT, ABI_RUN_EXPORT};
 
 const PAGE: usize = 65536;
+const TYPE_FUNC: u8 = 0x60;
 const I32: u8 = 0x7f;
 const I64: u8 = 0x7e;
+const VOID_BLOCK: u8 = 0x40;
+const SECTION_TYPE: u8 = 1;
+const SECTION_FUNCTION: u8 = 3;
+const SECTION_MEMORY: u8 = 5;
+const SECTION_EXPORT: u8 = 7;
+const SECTION_CODE: u8 = 10;
+const SECTION_DATA: u8 = 11;
+const EXPORT_FUNC: u8 = 0;
+const EXPORT_MEMORY: u8 = 2;
+const OP_UNREACHABLE: u8 = 0x00;
+const OP_IF: u8 = 0x04;
 const END: u8 = 0x0b;
+const OP_LOCAL_GET: u8 = 0x20;
+const OP_LOCAL_SET: u8 = 0x21;
+const OP_LOCAL_TEE: u8 = 0x22;
+const OP_MEMORY_SIZE: u8 = 0x3f;
+const OP_MEMORY_GROW: u8 = 0x40;
+const OP_I32_CONST: u8 = 0x41;
+const OP_I64_CONST: u8 = 0x42;
+const OP_I32_EQ: u8 = 0x46;
+const OP_I32_GT_S: u8 = 0x4a;
+const OP_I32_ADD: u8 = 0x6a;
+const OP_I32_SUB: u8 = 0x6b;
+const OP_I32_SHR_U: u8 = 0x76;
+const LEB128_VALUE_MASK: u8 = 0x7f;
+const LEB128_SIGN_BIT: u8 = 0x40;
+const LEB128_CONTINUATION_BIT: u8 = 0x80;
 
 fn unsigned(bytes: &mut Vec<u8>, mut n: usize) {
     while n >= 128 {
-        bytes.push(n as u8 | 0x80);
+        bytes.push(n as u8 | LEB128_CONTINUATION_BIT);
         n >>= 7;
     }
     bytes.push(n as u8);
@@ -38,43 +65,45 @@ impl Code {
         self.instructions.extend_from_slice(bytes);
     }
 
-    // Minimal signed LEB128. The top payload bit of the final byte must
-    // match the sign even for positive constants in the range 64..=127.
-    fn signed(&mut self, mut n: i64) {
+    fn emit_sleb128(&mut self, mut n: i64) {
         loop {
-            let byte = n as u8 & 0x7f;
+            let byte = n as u8 & LEB128_VALUE_MASK;
             n >>= 7;
-            if (n == 0 && byte & 0x40 == 0) || (n == -1 && byte & 0x40 != 0) {
+            let sign_clear = n == 0 && byte & LEB128_SIGN_BIT == 0;
+            let sign_set = n == -1 && byte & LEB128_SIGN_BIT != 0;
+            if sign_clear || sign_set {
                 self.instructions.push(byte);
                 return;
             }
-            self.instructions.push(byte | 0x80);
+            self.instructions.push(byte | LEB128_CONTINUATION_BIT);
         }
     }
 
     pub(super) fn i32(&mut self, n: i32) {
-        self.instructions.push(0x41);
-        self.signed(i64::from(n));
+        self.instructions.push(OP_I32_CONST);
+        self.emit_sleb128(i64::from(n));
     }
 
     pub(super) fn i64(&mut self, n: i64) {
-        self.instructions.push(0x42);
-        self.signed(n);
+        self.instructions.push(OP_I64_CONST);
+        self.emit_sleb128(n);
     }
 
-    // All generated local indices fit in one unsigned LEB128 byte.
     pub(super) fn get(&mut self, local: u8) {
-        self.emit(&[0x20, local]);
+        self.instructions.push(OP_LOCAL_GET);
+        unsigned(&mut self.instructions, usize::from(local));
     }
     pub(super) fn set(&mut self, local: u8) {
-        self.emit(&[0x21, local]);
+        self.instructions.push(OP_LOCAL_SET);
+        unsigned(&mut self.instructions, usize::from(local));
     }
     pub(super) fn tee(&mut self, local: u8) {
-        self.emit(&[0x22, local]);
+        self.instructions.push(OP_LOCAL_TEE);
+        unsigned(&mut self.instructions, usize::from(local));
     }
 
     pub(super) fn trap_if(&mut self) {
-        self.emit(&[0x04, 0x40, 0x00, END]); // if, unreachable, end
+        self.emit(&[OP_IF, VOID_BLOCK, OP_UNREACHABLE, END]);
     }
 
     fn write_body(self, code: &mut Vec<u8>) {
@@ -90,21 +119,19 @@ impl Code {
 }
 
 fn allocator(offset: usize) -> Code {
-    // The host bounds len and the compiler bounds offset. Grow just enough
-    // pages for the static prefix and this invocation's single allocation.
     let mut alloc = Code::default();
     alloc.get(0);
     alloc.i32((offset + PAGE - 1) as i32);
-    alloc.emit(&[0x6a]); // i32.add
+    alloc.emit(&[OP_I32_ADD]);
     alloc.i32(16);
-    alloc.emit(&[0x76, 0x3f, 0, 0x6b]); // i32.shr_u, memory.size, i32.sub
+    alloc.emit(&[OP_I32_SHR_U, OP_MEMORY_SIZE, 0, OP_I32_SUB]);
     alloc.tee(0);
     alloc.i32(0);
-    alloc.emit(&[0x4a, 0x04, 0x40]); // i32.gt_s, if
+    alloc.emit(&[OP_I32_GT_S, OP_IF, VOID_BLOCK]);
     alloc.get(0);
-    alloc.emit(&[0x40, 0]); // memory.grow
+    alloc.emit(&[OP_MEMORY_GROW, 0]);
     alloc.i32(-1);
-    alloc.emit(&[0x46]); // i32.eq
+    alloc.emit(&[OP_I32_EQ]);
     alloc.trap_if();
     alloc.emit(&[END]);
     alloc.i32(offset as i32);
@@ -115,35 +142,32 @@ pub(super) fn module(data: &[u8], offset: usize, run: Code) -> Vec<u8> {
     let mut wasm = b"\0asm\x01\0\0\0".to_vec();
     section(
         &mut wasm,
-        1,
-        &[
-            2, 0x60, 1, I32, 1, I32, // alloc
-            0x60, 2, I32, I32, 1, I64, // run
-        ],
+        SECTION_TYPE,
+        &[2, TYPE_FUNC, 1, I32, 1, I32, TYPE_FUNC, 2, I32, I32, 1, I64],
     );
-    section(&mut wasm, 3, &[2, 0, 1]); // two functions, type indices 0 and 1
+    section(&mut wasm, SECTION_FUNCTION, &[2, 0, 1]);
     let mut memory = vec![1, 0];
     unsigned(&mut memory, data.len().div_ceil(PAGE).max(1));
-    section(&mut wasm, 5, &memory);
+    section(&mut wasm, SECTION_MEMORY, &memory);
 
     let mut exports = vec![3];
     for (name, kind, index) in [
-        (ABI_MEMORY_EXPORT, 2, 0),
-        (ABI_ALLOC_EXPORT, 0, 0),
-        (ABI_RUN_EXPORT, 0, 1),
+        (ABI_MEMORY_EXPORT, EXPORT_MEMORY, 0),
+        (ABI_ALLOC_EXPORT, EXPORT_FUNC, 0),
+        (ABI_RUN_EXPORT, EXPORT_FUNC, 1),
     ] {
         vector(&mut exports, name.as_bytes());
         exports.extend([kind, index]);
     }
-    section(&mut wasm, 7, &exports);
+    section(&mut wasm, SECTION_EXPORT, &exports);
     let mut code = vec![2];
     allocator(offset).write_body(&mut code);
     run.write_body(&mut code);
-    section(&mut wasm, 10, &code);
+    section(&mut wasm, SECTION_CODE, &code);
     if !data.is_empty() {
-        let mut segment = vec![1, 0, 0x41, 0, END]; // active, at i32.const 0
+        let mut segment = vec![1, 0, OP_I32_CONST, 0, END];
         vector(&mut segment, data);
-        section(&mut wasm, 11, &segment);
+        section(&mut wasm, SECTION_DATA, &segment);
     }
     wasm
 }

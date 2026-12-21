@@ -17,7 +17,6 @@ copyFileSync(
   new URL("dist/flows_kernel.wasm", pkg),
 );
 
-// Direct node invocations do not add node_modules/.bin to PATH.
 let compiler;
 try {
   compiler = fileURLToPath(import.meta.resolve("typescript/bin/tsc"));

@@ -289,8 +289,7 @@ impl ArchdCliRunner {
 
     pub async fn execute(&self, req: CliExecutionRequest) -> Result<CliExecutionResult, CliError> {
         let runner = self.clone();
-        // A cancelled request must not abandon an already consumed action.
-        tokio::spawn(async move { runner.run(req).await })
+        spawn_uncancellable(async move { runner.run(req).await })
             .await
             .map_err(|_| CliError::Setup)?
     }
@@ -350,9 +349,6 @@ impl ArchdCliRunner {
             .await
             .map_err(|_| CliError::WarrantRejected)?;
 
-        // execute() already runs run() inside a detached tokio::spawn, so dropping
-        // execute() never drops _execution or abandons a consumed warrant. This inner
-        // task catches panics while _execution stays held through fallback sealing.
         let runner = self.clone();
         let record = Record::from(entry);
         let execution = record.clone();
@@ -431,7 +427,6 @@ impl ArchdCliRunner {
             Err(_) => JournalState::Failed,
         };
         record.entry.finished_at_unix = Some(now_unix().unwrap_or(record.entry.started_at_unix));
-        // Even when the local journal fails, attempt to complete the consumed action.
         let terminal = self.append(&record).await;
         self.complete_with_flag(record, Some(completed)).await?;
         terminal
@@ -488,9 +483,7 @@ impl ArchdCliRunner {
 
     async fn recover(&self, reconcile: bool) -> Result<Vec<InterruptedRun>, CliError> {
         let runner = self.clone();
-        // Do not release the gate on caller cancellation while a blocking scan
-        // or an acknowledged completion is still writing to the journal.
-        tokio::spawn(async move {
+        spawn_uncancellable(async move {
             let _recovery = runner.journal.gate.write().await;
             let journal = runner.journal.clone();
             let org_id = runner.config.queue.org_id.clone();
@@ -511,6 +504,14 @@ impl ArchdCliRunner {
         .await
         .map_err(|_| CliError::Journal)?
     }
+}
+
+fn spawn_uncancellable<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::spawn(future)
 }
 
 fn now_unix() -> Result<u64, CliError> {

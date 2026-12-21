@@ -5,7 +5,6 @@ use flows_sandbox::SandboxLimits;
 use serde_json::Value;
 
 fn prepare_sandbox(org_id: &str, config: &Config, data: &Value) -> StepResult<SandboxRunInput> {
-    // The module or transform comes from the immutable definition. Only input is dynamic.
     let (wasm_base64, transform_spec) =
         match (config.get("wasmBase64"), config.get("transformSpec")) {
             (Some(Value::String(encoded)), None) if !encoded.trim().is_empty() => {

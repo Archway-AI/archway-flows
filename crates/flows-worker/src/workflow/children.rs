@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::activities::{ExternalizeInput, ExternalizeRequest, FlowActivities, combine_batches};
+use crate::activities::{
+    ExternalizeInput, ExternalizeRequest, FlowActivities, HydrateInput, PartitionBlobInput,
+    combine_batches,
+};
 use flows_data::{BlobRefEnvelope, DEFAULT_EXTERNALIZE_THRESHOLD_BYTES};
 use flows_kernel::{
     expr::{extract_step_refs, parse_expr},
@@ -128,7 +131,6 @@ impl Body {
                         let expr = parse_expr(source).map_err(|_| "INVALID_EXPRESSION")?;
                         needed.extend(extract_step_refs(&expr));
                     }
-                    // Branch and switch filters use plain paths, including the whole steps map.
                     if let Some(path) = map.get("path").and_then(Value::as_str) {
                         if path == "steps" {
                             needed.extend(inherited.keys().cloned());
@@ -173,7 +175,7 @@ pub struct BatchInput {
     body: Body,
     data: Value,
     start_index: usize,
-    items: Vec<Value>,
+    items: Value,
 }
 
 impl BatchInput {
@@ -183,18 +185,22 @@ impl BatchInput {
         body: &Body,
         context: &Value,
         start_index: usize,
-        items: &[Value],
+        items: Value,
+        (inherit_cancel, inherit_person): (bool, Option<String>),
     ) -> StepResult<Self> {
         let batch = Self {
             run: FlowRunInput {
                 record_steps: Some(false),
+                register_run: None,
+                cancel_on_withdrawal: if inherit_cancel { Some(true) } else { None },
+                person_key: inherit_person.or_else(|| run.person_key.clone()),
                 ..run.clone()
             },
             profile: profile.to_owned(),
             body: body.clone(),
             data: context.clone(),
             start_index,
-            items: items.to_vec(),
+            items,
         };
         if json_size(&batch, MAX_BATCH_BYTES)
             .map_err(|_| INVALID)?
@@ -226,9 +232,19 @@ impl State for FlowBatchChild {
 impl FlowBatchChild {
     #[init]
     fn new(_ctx: &WorkflowContextView, input: BatchInput) -> Self {
+        let cancel_on_withdrawal = input.run.cancel_on_withdrawal.unwrap_or(false)
+            || input
+                .run
+                .definition
+                .pointer("/tenant/consentPolicy/cancelOnWithdrawal")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let person_key = input.run.person();
         Self {
             state: FlowRun {
                 org_id: Some(input.run.org_id.clone()),
+                person_key,
+                cancel_on_withdrawal,
                 ..FlowRun::default()
             },
             input: Some(input),
@@ -273,9 +289,31 @@ impl FlowBatchChild {
             .targets(&body.entry, "item")
             .chain(graph.targets(&body.entry, "out"))
             .collect::<BTreeSet<_>>();
-        let mut results = Vec::with_capacity(input.items.len());
+        let raw_items = if input.items.get("$blobRef").is_some() {
+            let options = LocalActivityOptions::builder()
+                .schedule_to_close_timeout(input.run.timeout())
+                .include_arguments_in_marker(false)
+                .cancellation_token(exec.cancel.clone())
+                .build();
+            ctx.execute_local_activity(
+                FlowActivities::hydrate_blob,
+                HydrateInput {
+                    org_id: input.run.org_id.clone(),
+                    value: input.items,
+                },
+                options,
+            )
+            .await
+            .map_err(|_| termination("BLOB_NOT_FOUND"))?
+        } else {
+            input.items
+        };
+        let Value::Array(items) = raw_items else {
+            return Err(termination(INVALID));
+        };
+        let mut results = Vec::with_capacity(items.len());
         let mut data = input.data;
-        for (local_idx, item) in input.items.into_iter().enumerate() {
+        for (local_idx, item) in items.into_iter().enumerate() {
             let index = input
                 .start_index
                 .checked_add(local_idx)
@@ -287,7 +325,6 @@ impl FlowBatchChild {
                 .await
                 .map_err(termination)?;
             results.push(value.unwrap_or_default());
-            // The kernel enforces unique IDs across the parent and all loop bodies.
             let steps = data["steps"]
                 .as_object_mut()
                 .ok_or_else(|| termination(INVALID))?;
@@ -409,16 +446,52 @@ impl<W: State> Execution<'_, W> {
         data: &Value,
         step: &mut Step<'_>,
     ) -> StepResult<Output> {
-        let items = loop_items(extra, data)?;
         let batch_size = size(extra, "batchSize", 25, 100)?;
         let concurrency = size(extra, "maxConcurrency", 5, 20)?;
-        let batches = items.len().div_ceil(batch_size);
+        let raw_items = template(extra.get("items").ok_or(INVALID)?, data).map_err(|_| INVALID)?;
+        let (total_count, batch_payloads): (usize, Vec<Value>) =
+            if raw_items.get("$blobRef").is_some()
+                && self.ctx.patched(super::BLOB_CONSUMER_V1_PATCH)
+            {
+                let mut opts = self.run.options(None);
+                opts.cancellation_token = Some(step.cancel.clone());
+                let partitioned = self
+                    .ctx
+                    .execute_activity(
+                        FlowActivities::partition_blob,
+                        PartitionBlobInput {
+                            org_id: self.run.org_id.clone(),
+                            value: raw_items,
+                            batch_size,
+                            max_items: MAX_FOREACH_ITEMS,
+                        },
+                        opts,
+                    )
+                    .await
+                    .map_err(|err| step.activity_error(err))?;
+                (partitioned.count, partitioned.batches)
+            } else {
+                let items = parse_loop_items(raw_items)?;
+                let count = items.len();
+                let chunks = items
+                    .chunks(batch_size)
+                    .map(|slice| Value::Array(slice.to_vec()))
+                    .collect();
+                (count, chunks)
+            };
+        let batches = batch_payloads.len();
         let mut results = Vec::with_capacity(batches);
         step.input =
-            json!({"count":items.len(),"batchSize":batch_size,"maxConcurrency":concurrency});
-        if !items.is_empty() {
+            json!({"count":total_count,"batchSize":batch_size,"maxConcurrency":concurrency});
+        if !batch_payloads.is_empty() {
             let body = Body::new(self.graph, step.id, body)?;
             let context = body.context(data)?;
+            let (parent_cancel, parent_person) = self
+                .ctx
+                .state(|s| (s.flow().cancel_on_withdrawal, s.flow().person_key.clone()));
+            let pre_reg_patched = self.ctx.patched(super::CHILD_PRE_REGISTER_V1_PATCH);
+            let inherit_cancel = parent_cancel && pre_reg_patched;
+            let inherit_person = if pre_reg_patched { parent_person } else { None };
             for start in (0..batches).step_by(concurrency) {
                 if self.cancel.is_cancelled() {
                     return Err("CANCELLED");
@@ -432,12 +505,13 @@ impl<W: State> Execution<'_, W> {
                             &body,
                             &context,
                             start_index,
-                            &items[start_index..(start_index + batch_size).min(items.len())],
+                            batch_payloads[idx].clone(),
+                            (inherit_cancel, inherit_person.clone()),
                         )?;
                         let id =
                             self.scope
                                 .id(self.ctx.workflow_id(), step.id, &format!("batch:{idx}"));
-                        let opts = child_options(id, &self.cancel, true);
+                        let opts = child_options(id, &self.cancel, true, false);
                         Ok(async move {
                             let child = self
                                 .ctx
@@ -477,14 +551,99 @@ impl<W: State> Execution<'_, W> {
         data: &Value,
         step: &mut Step<'_>,
     ) -> StepResult<Output> {
-        let (input, wait) = subflow_input(self.graph.profile, config, data, step)?;
-        let id = self.scope.id(self.ctx.workflow_id(), step.id, "subflow");
-        let opts = child_options(id.clone(), &self.cancel, wait);
-        let child = self
+        let (mut input, wait) = subflow_input(self.graph.profile, config, data, step)?;
+        let is_embedded_child = config.get("definition").is_some();
+        let (parent_cancel, parent_person) = self
             .ctx
-            .start_child_workflow(FlowRun::run, input, opts)
+            .state(|s| (s.flow().cancel_on_withdrawal, s.flow().person_key.clone()));
+        let child_self_cancel = input
+            .definition
+            .pointer("/tenant/consentPolicy/cancelOnWithdrawal")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let child_cancel = child_self_cancel || parent_cancel;
+        let id = self.scope.id(self.ctx.workflow_id(), step.id, "subflow");
+        let pre_register_patched = self.ctx.patched(super::CHILD_PRE_REGISTER_V1_PATCH);
+        let detached_consent = !wait && child_cancel && pre_register_patched;
+        let child_event_person = super::consent::event_person(&input.trigger_event);
+        let child_person = child_event_person.or_else(|| parent_person.clone());
+        let parent_tracks_child =
+            wait && parent_cancel && parent_person.is_some() && parent_person == child_person;
+        let needs_pre_registration = child_cancel && pre_register_patched && !parent_tracks_child;
+        if pre_register_patched {
+            input.person_key = child_person.clone();
+            if child_cancel {
+                input.cancel_on_withdrawal = Some(true);
+            }
+        }
+        if needs_pre_registration {
+            let register = crate::activities::RegisterRunInput {
+                org_id: input.org_id.clone(),
+                flow_slug: input.flow_slug.clone(),
+                flow_version_id: input.flow_version_id.clone(),
+                trigger_event_id: input.run_record_id.clone(),
+                trigger_payload: input.trigger_event.clone(),
+                person_key: child_person,
+                workflow_id: Some(id.clone()),
+                run_id: Some(format!("pending:{id}")),
+                parent_run_record_id: Some(self.run.run_record_id.clone()),
+                cancel_on_withdrawal: Some(true),
+                is_embedded_child: Some(is_embedded_child),
+            };
+            let mut reg_opts = self.run.options(None);
+            reg_opts.cancellation_token = Some(WorkflowCancellationToken::new());
+            let registered_id = self
+                .ctx
+                .execute_activity(
+                    crate::activities::FlowActivities::register_run,
+                    register,
+                    reg_opts,
+                )
+                .await
+                .map_err(|_| "RUN_REGISTER_FAILED")?;
+            input.run_record_id = registered_id;
+            input.record_steps = Some(true);
+        }
+        let opts = child_options(id.clone(), &self.cancel, wait, detached_consent);
+        let child = match self
+            .ctx
+            .start_child_workflow(FlowRun::run, input.clone(), opts)
             .await
-            .map_err(|_| "CHILD_START_FAILED")?;
+        {
+            Ok(child) => child,
+            Err(_) => {
+                if needs_pre_registration {
+                    let finished_at = self.ctx.workflow_time().and_then(|t| {
+                        time::OffsetDateTime::from(t)
+                            .format(&time::format_description::well_known::Rfc3339)
+                            .ok()
+                    });
+                    let mut body = json!({
+                        "node_id": "_child_start",
+                        "status": "failed",
+                        "run_status": "failed",
+                        "error_summary": "CHILD_START_FAILED",
+                    });
+                    if let Some(ts) = finished_at {
+                        body["finished_at"] = Value::String(ts.clone());
+                        body["run_finished_at"] = Value::String(ts);
+                    }
+                    let record = crate::activities::StepRecord {
+                        org_id: input.org_id.clone(),
+                        run_id: input.run_record_id.clone(),
+                        body,
+                        skip_run_id_backfill: true,
+                    };
+                    let mut opts = self.run.options(None);
+                    opts.cancellation_token = Some(WorkflowCancellationToken::new());
+                    let _ = self
+                        .ctx
+                        .execute_activity(FlowActivities::record_step, record, opts)
+                        .await;
+                }
+                return Err("CHILD_START_FAILED");
+            }
+        };
         let value = if wait {
             let result = child.result().await.map_err(child_error)?;
             self.persist_child(ChildOutput::subflow(&self.run.org_id, result)?)
@@ -512,7 +671,6 @@ pub(super) fn pinned_definition<'a>(
         .or_else(|| config.get("definition")?.get("slug")?.as_str())
         .ok_or("INVALID_SUBFLOW")?;
     let pin = format!("{slug}:{version}");
-    // Consume only the chosen pin on this path, leaving other versions available.
     let definition = config
         .get("definition")
         .cloned()
@@ -559,6 +717,8 @@ fn subflow_input(
         org_runner_queues: run.org_runner_queues.clone(),
         subflows,
         record_steps: Some(false),
+        register_run: None,
+        cancel_on_withdrawal: None,
         person_key: run.person_key.clone(),
         replay: None,
     };
@@ -569,11 +729,16 @@ fn child_options(
     id: String,
     cancel: &WorkflowCancellationToken,
     wait: bool,
+    cancel_on_withdrawal: bool,
 ) -> ChildWorkflowOptions {
     let mut opts = ChildWorkflowOptions::workflow_id(id);
     opts.id_reuse_policy = WorkflowIdReusePolicy::RejectDuplicate;
     if wait {
         opts.cancellation_token = Some(cancel.clone());
+    } else if cancel_on_withdrawal {
+        opts.cancellation_token = Some(cancel.clone());
+        opts.cancel_type = ChildWorkflowCancellationType::TryCancel;
+        opts.parent_close_policy = ParentClosePolicy::Abandon;
     } else {
         // None inherits the parent workflow's cancellation token in the Rust SDK.
         opts.cancellation_token = Some(WorkflowCancellationToken::new());
@@ -583,16 +748,19 @@ fn child_options(
     opts
 }
 
-fn loop_items(extra: &Config, data: &Value) -> StepResult<Vec<Value>> {
-    let Value::Array(items) =
-        template(extra.get("items").ok_or(INVALID)?, data).map_err(|_| INVALID)?
-    else {
+fn parse_loop_items(value: Value) -> StepResult<Vec<Value>> {
+    let Value::Array(items) = value else {
         return Err(INVALID);
     };
     if items.len() > MAX_FOREACH_ITEMS {
         return Err(INVALID);
     }
     Ok(items)
+}
+
+#[cfg(test)]
+fn loop_items(extra: &Config, data: &Value) -> StepResult<Vec<Value>> {
+    parse_loop_items(template(extra.get("items").ok_or(INVALID)?, data).map_err(|_| INVALID)?)
 }
 
 #[cfg(test)]

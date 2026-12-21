@@ -6,7 +6,9 @@ use std::{
     time::Duration,
 };
 
-use flows_kernel::canonical::MAX_SAFE_INTEGER;
+use async_trait::async_trait;
+use flows_data::{DataError, DedupeDecision, DedupeStore};
+use flows_kernel::{canonical::MAX_SAFE_INTEGER, validate::secrets::contains_secret};
 use hmac::{Hmac, Mac};
 use regex::RegexSet;
 use reqwest::{Client, StatusCode};
@@ -91,28 +93,14 @@ pub fn verify_internal_signature(
         .any(|actual| bool::from(expected.ct_eq(actual)))
 }
 
-// Mirror packages/config/src/secret-scanner.ts and remove expression and secret reference objects.
-static SECRETS: LazyLock<RegexSet> = LazyLock::new(|| {
-    RegexSet::new([
-        r"war_v1\.",
-        r"(?:sk|pk|rk|aw|al)_(?:live|test)_[A-Za-z0-9_-]{16,}",
-        r"sk-(?:proj-|svcacct-|ant-api\d*-)?[A-Za-z0-9_-]{20,}",
-        r"(?:arch_sk_|shp(?:at|ca|ss)_|ctk_)[A-Za-z0-9_-]{16,}",
-        r"klaviyo_(?:(?:sk|pk|live|test)_[A-Za-z0-9]{16,}|[A-Za-z0-9]{24,})",
-        r"whsec_[A-Za-z0-9+/=_-]{16,}",
-        r"(?:mcp_|gh[pousr]_)[A-Za-z0-9]{20,}",
-        r"xox[baprs]-[A-Za-z0-9-]{16,}",
-        r"https://hooks\.slack\.com/services/",
-        r"github_pat_[A-Za-z0-9_]{22,}",
-        r"(?:AKIA|ASIA)[A-Z0-9]{16}",
-        r"AIza[0-9A-Za-z_-]{35}",
-        r"eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}",
-        r"(?i)(?:https?|postgres(?:ql)?)://[^/\s:@?#]+:[^/\s@?#]+@",
-        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY",
-        r"(?i)\b(?:Bearer|Basic)\s+\S+",
-    ])
-    .expect("valid scanner expressions")
+static EXTRA_OUTPUT_SECRETS: LazyLock<RegexSet> = LazyLock::new(|| {
+    RegexSet::new([r"war_v1\.", r"(?i)\b(?:Bearer|Basic)\s+\S+"])
+        .expect("valid output sanitizer expressions")
 });
+
+fn is_secret_value(text: &str) -> bool {
+    contains_secret(text) || EXTRA_OUTPUT_SECRETS.is_match(text)
+}
 
 fn sensitive(key: &str) -> bool {
     if matches!(
@@ -135,12 +123,12 @@ fn sensitive(key: &str) -> bool {
     ]
     .iter()
     .any(|suffix| name.ends_with(suffix))
-        || SECRETS.is_match(key)
+        || is_secret_value(key)
 }
 
 pub fn sanitize_output(value: &mut Value) {
     match value {
-        Value::String(s) if SECRETS.is_match(s) => *value = Value::Null,
+        Value::String(s) if is_secret_value(s) => *value = Value::Null,
         Value::Object(map) => {
             map.retain(|key, _| !sensitive(key));
             map.values_mut().for_each(sanitize_output);
@@ -301,6 +289,136 @@ impl ControlPlaneClient {
         }
     }
 
+    pub async fn check_and_mark_dedupe(
+        &self,
+        org_id: &str,
+        scope_key: &str,
+        key_hash: &str,
+        ttl_sec: u64,
+        owner_id: Option<&str>,
+    ) -> Result<bool, ControlPlaneError> {
+        if self.secret.is_empty()
+            || org_id.is_empty()
+            || scope_key.is_empty()
+            || scope_key.len() > 128
+            || key_hash.is_empty()
+            || key_hash.len() > 128
+            || ttl_sec == 0
+            || ttl_sec > 31_536_000
+        {
+            return Err(ControlPlaneError::InvalidRequest);
+        }
+        let valid_seg = |s: &str| {
+            s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+                && s != "."
+                && s != ".."
+        };
+        if !valid_seg(org_id) || !valid_seg(scope_key) || !valid_seg(key_hash) {
+            return Err(ControlPlaneError::InvalidRequest);
+        }
+        let path = format!("/internal/dedupe/{org_id}/{scope_key}/{key_hash}");
+        let mut payload = serde_json::json!({ "ttlSec": ttl_sec });
+        if let Some(owner) = owner_id {
+            payload["ownerId"] = Value::String(owner.to_owned());
+        }
+        let bytes = serde_json::to_vec(&payload).map_err(|_| ControlPlaneError::InvalidRequest)?;
+        let signature = sign_internal_request(&self.secret, "POST", &path, &bytes, unix_secs_now());
+        let response = self
+            .http
+            .post(format!("{}{path}", self.url))
+            .header("x-archway-internal-signature", signature)
+            .header("x-archway-org-id", org_id)
+            .header("content-type", "application/json")
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|_| ControlPlaneError::Transport)?;
+        if response.status() != StatusCode::OK {
+            return Err(ControlPlaneError::Rejected(response.status()));
+        }
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|_| ControlPlaneError::Transport)?;
+        body.get("duplicate")
+            .and_then(Value::as_bool)
+            .ok_or(ControlPlaneError::Transport)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn register_run(
+        &self,
+        org_id: &str,
+        flow_slug: &str,
+        flow_version_id: &str,
+        workflow_id: &str,
+        run_id: &str,
+        trigger_event_id: &str,
+        mut trigger_payload: Value,
+        person_key: Option<&str>,
+        parent_run_record_id: Option<&str>,
+        cancel_on_withdrawal: Option<bool>,
+        is_embedded_child: Option<bool>,
+    ) -> Result<String, ControlPlaneError> {
+        if self.secret.is_empty()
+            || org_id.trim().is_empty()
+            || flow_slug.trim().is_empty()
+            || flow_version_id.trim().is_empty()
+            || workflow_id.trim().is_empty()
+            || run_id.trim().is_empty()
+        {
+            return Err(ControlPlaneError::InvalidRequest);
+        }
+        sanitize_output(&mut trigger_payload);
+        let path = "/internal/runs/register";
+        let mut payload = serde_json::json!({
+            "org_id": org_id,
+            "flow_slug": flow_slug,
+            "flow_version_id": flow_version_id,
+            "workflow_id": workflow_id,
+            "run_id": run_id,
+            "trigger_event_id": trigger_event_id,
+            "trigger_payload_json": trigger_payload,
+        });
+        if let Some(person) = person_key.filter(|p| !p.trim().is_empty()) {
+            payload["person_key"] = Value::String(person.to_owned());
+        }
+        if let Some(parent) = parent_run_record_id.filter(|p| !p.trim().is_empty()) {
+            payload["parent_run_record_id"] = Value::String(parent.to_owned());
+        }
+        if let Some(cancel) = cancel_on_withdrawal {
+            payload["cancel_on_withdrawal"] = Value::Bool(cancel);
+        }
+        if let Some(embedded) = is_embedded_child {
+            payload["is_embedded_child"] = Value::Bool(embedded);
+        }
+        let bytes = serde_json::to_vec(&payload).map_err(|_| ControlPlaneError::InvalidRequest)?;
+        let signature = sign_internal_request(&self.secret, "POST", path, &bytes, unix_secs_now());
+        let response = self
+            .http
+            .post(format!("{}{path}", self.url))
+            .header("x-archway-internal-signature", signature)
+            .header("x-archway-org-id", org_id)
+            .header("content-type", "application/json")
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|_| ControlPlaneError::Transport)?;
+        if response.status() != StatusCode::OK {
+            return Err(ControlPlaneError::Rejected(response.status()));
+        }
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|_| ControlPlaneError::Transport)?;
+        body.get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or(ControlPlaneError::Transport)
+    }
+
     async fn post_steps(
         &self,
         org_id: &str,
@@ -339,6 +457,73 @@ impl ControlPlaneClient {
             {}
         }
         Ok(response)
+    }
+}
+
+#[derive(Clone)]
+pub struct ControlPlaneDedupeStore {
+    client: ControlPlaneClient,
+}
+
+impl ControlPlaneDedupeStore {
+    pub fn new(client: ControlPlaneClient) -> Self {
+        Self { client }
+    }
+}
+
+fn map_dedupe_error(error: ControlPlaneError) -> DataError {
+    match error {
+        ControlPlaneError::Transport => DataError::BackendUnavailable,
+        ControlPlaneError::Rejected(status)
+            if status.is_server_error()
+                || status == StatusCode::TOO_MANY_REQUESTS
+                || status == StatusCode::REQUEST_TIMEOUT =>
+        {
+            DataError::BackendUnavailable
+        }
+        ControlPlaneError::InvalidRequest | ControlPlaneError::Rejected(_) => DataError::InvalidKey,
+    }
+}
+
+#[async_trait]
+impl DedupeStore for ControlPlaneDedupeStore {
+    async fn check_and_mark(
+        &self,
+        org_id: &str,
+        scope_key: &str,
+        key_hash: &str,
+        ttl_sec: u64,
+    ) -> Result<DedupeDecision, DataError> {
+        let duplicate = self
+            .client
+            .check_and_mark_dedupe(org_id, scope_key, key_hash, ttl_sec, None)
+            .await
+            .map_err(map_dedupe_error)?;
+        Ok(if duplicate {
+            DedupeDecision::Duplicate
+        } else {
+            DedupeDecision::Unique
+        })
+    }
+
+    async fn check_and_mark_owned(
+        &self,
+        org_id: &str,
+        scope_key: &str,
+        key_hash: &str,
+        ttl_sec: u64,
+        owner_id: &str,
+    ) -> Result<DedupeDecision, DataError> {
+        let duplicate = self
+            .client
+            .check_and_mark_dedupe(org_id, scope_key, key_hash, ttl_sec, Some(owner_id))
+            .await
+            .map_err(map_dedupe_error)?;
+        Ok(if duplicate {
+            DedupeDecision::Duplicate
+        } else {
+            DedupeDecision::Unique
+        })
     }
 }
 
@@ -416,7 +601,6 @@ mod tests {
             client.batch_support.load(Ordering::Acquire),
             BATCH_UNSUPPORTED
         );
-        // Second call bypasses /steps/batch completely.
         client
             .record_steps_batch("org", "run", vec![big, json!({"node_id": "c"})])
             .await

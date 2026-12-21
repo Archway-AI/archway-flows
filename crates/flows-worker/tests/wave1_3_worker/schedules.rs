@@ -90,6 +90,8 @@ pub(super) async fn sync_and_delete(h: &Harness) -> TestResult<()> {
         assert_eq!(input.org_id, ORG);
         assert_eq!(input.flow_version_id, version);
         assert_eq!(input.definition, request["definition"]);
+        assert_eq!(input.record_steps, Some(true));
+        assert_eq!(input.register_run, Some(true));
     }
 
     assert_eq!(

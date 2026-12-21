@@ -20,11 +20,19 @@ use crate::{DataError, validate_org_id};
 
 pub const DEFAULT_EXTERNALIZE_THRESHOLD_BYTES: usize = 64 * 1024;
 
-// With 62 bytes of JSON framing and up to 20 for the length, a 128-byte
-// tenant ID leaves 45 bytes for the digest and storage key combined.
-const MAX_ORG_WITH_HEX_FILENAME: usize = 255 - 62 - 20 - 64 - 69;
+const BLOB_REF_MAX_JSON_BYTES: usize = 255;
+const BLOB_REF_JSON_SCAFFOLD_BYTES: usize = 62;
+const MAX_U64_DECIMAL_DIGITS: usize = 20;
+const HEX_SHA256_LEN: usize = 64;
+const HEX_BLOB_KEY_LEN: usize = HEX_SHA256_LEN + ".blob".len();
+const MAX_ORG_WITH_HEX_FILENAME: usize = BLOB_REF_MAX_JSON_BYTES
+    - BLOB_REF_JSON_SCAFFOLD_BYTES
+    - MAX_U64_DECIMAL_DIGITS
+    - HEX_SHA256_LEN
+    - HEX_BLOB_KEY_LEN;
 const COMPACT_KEY: &str = "v1";
 const BASE64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const BASE64URL_4BIT_ALIGNED_TAIL: &[u8; 16] = b"AEIMQUYcgkosw048";
 
 fn compact_digest(digest: &[u8; 32]) -> String {
     let mut encoded = String::with_capacity(43);
@@ -46,10 +54,9 @@ fn valid_compact_digest(text: &str) -> bool {
     let Some((last, rest)) = text.as_bytes().split_last() else {
         return false;
     };
-    // The final base64url digit has four data bits followed by two zero bits.
     rest.len() == 42
         && rest.iter().all(|b| BASE64URL.contains(b))
-        && BASE64URL.iter().step_by(4).any(|digit| digit == last)
+        && BASE64URL_4BIT_ALIGNED_TAIL.contains(last)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,7 +113,6 @@ impl BlobRef {
         Ok(())
     }
 
-    // Custom stores may use relative object paths instead of digest filenames.
     fn validate_storage_key(&self, org_id: &str) -> Result<(), DataError> {
         self.validate(org_id)?;
         if self.storage_key.contains(['\\', ':'])
@@ -359,9 +365,9 @@ mod tests {
     fn directory_sync_error_is_reported_after_rename() -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
 
+        const WRITE_EXEC_NO_READ: u32 = 0o300;
         let dir = tempdir()?;
-        // Allow create and rename, but deny opening the directory for sync.
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o300))?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(WRITE_EXEC_NO_READ))?;
         let can_open = File::open(dir.path()).is_ok();
         let result = write_atomic(dir.path(), "blob", b"data");
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;

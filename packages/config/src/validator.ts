@@ -22,8 +22,6 @@ export const flowDefinitionSchema = z.object({
 }).strict();
 export type FlowDefinition = z.infer<typeof flowDefinitionSchema>;
 
-// Tokenizer and recursive descent parser. Identifiers can only be paths or calls;
-// member calls, indexing, assignment and arbitrary JavaScript never enter the grammar.
 function expressionPaths(source: string): string[][] {
   if (source.length > 2048 || !source.trim()) throw new Error('Empty or oversized expression');
   const tokens: string[] = [];
@@ -39,28 +37,29 @@ function expressionPaths(source: string): string[][] {
   let i = 0; let nesting = 0; const paths: string[][] = [];
   const current = (): string | undefined => tokens[i];
   const accept = (t: string): boolean => { if (current() === t) { i++; return true; } return false; };
+  const isLiteralToken = (t: string): boolean => /^(?:\d|'|")/.test(t) || ['true', 'false', 'null'].includes(t);
   const primary = (): void => {
     if (++nesting > 64) throw new Error('Expression too deep');
-    if (accept('!') || accept('-') || accept('+')) primary();
-    else if (accept('(')) { expr(0); if (!accept(')')) throw new Error('Missing closing parenthesis'); }
-    else {
+    try {
+      if (accept('!') || accept('-') || accept('+')) { primary(); return; }
+      if (accept('(')) { expr(0); if (!accept(')')) throw new Error('Missing closing parenthesis'); return; }
       const t = current();
       if (!t) throw new Error('Missing operand');
       i++;
-      if (/^(?:\d|'|")/.test(t) || ['true', 'false', 'null'].includes(t)) { /* literal */ }
-      else if (/^[A-Za-z_]/.test(t)) {
-        if (accept('(')) {
-          if (!['concat', 'coalesce', 'lower', 'upper', 'length', 'string', 'number', 'contains', 'startsWith', 'endsWith'].includes(t)) throw new Error('Unknown function');
-          if (!accept(')')) { do { expr(0); } while (accept(',')); if (!accept(')')) throw new Error('Missing closing parenthesis'); }
-        } else {
-          const path = [t];
-          while (accept('.')) { const part = current(); if (!part || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(part)) throw new Error('Invalid path'); path.push(part); i++; }
-          if (path.some(p => ['__proto__', 'prototype', 'constructor'].includes(p))) throw new Error('Forbidden path');
-          paths.push(path);
-        }
-      } else throw new Error('Invalid operand');
+      if (isLiteralToken(t)) return;
+      if (!/^[A-Za-z_]/.test(t)) throw new Error('Invalid operand');
+      if (accept('(')) {
+        if (!['concat', 'coalesce', 'lower', 'upper', 'length', 'string', 'number', 'contains', 'startsWith', 'endsWith'].includes(t)) throw new Error('Unknown function');
+        if (!accept(')')) { do { expr(0); } while (accept(',')); if (!accept(')')) throw new Error('Missing closing parenthesis'); }
+        return;
+      }
+      const path = [t];
+      while (accept('.')) { const part = current(); if (!part || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(part)) throw new Error('Invalid path'); path.push(part); i++; }
+      if (path.some(p => ['__proto__', 'prototype', 'constructor'].includes(p))) throw new Error('Forbidden path');
+      paths.push(path);
+    } finally {
+      nesting--;
     }
-    nesting--;
   };
   const precedence: Record<string, number> = { '||': 1, '&&': 2, '==': 3, '!=': 3, '===': 3, '!==': 3, '<': 4, '<=': 4, '>': 4, '>=': 4, '+': 5, '-': 5, '*': 6, '/': 6, '%': 6 };
   const expr = (min: number): void => {

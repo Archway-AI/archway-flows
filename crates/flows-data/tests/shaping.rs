@@ -188,14 +188,12 @@ fn split_out_bounds_parent_amplification_and_combined_output() {
     let count = 1024;
     let per_item = CANONICAL_MAX_BYTES / count;
     let mut input = json!({"meta": "x".repeat(per_item), "items": vec![0; count]});
-    // Parent multiplication must fail before the first item is examined.
     input["items"][0] = json!({"meta": false});
     assert!(matches!(
         split_out(&input, &spec),
         Err(DataError::ByteLimitExceeded)
     ));
     input["items"][0] = json!(0);
-    // Leave room for the parent and array punctuation but not the "item" wrappers.
     input["meta"] = json!("x".repeat(per_item - 14));
     assert!(matches!(
         split_out(&input, &spec),
@@ -211,7 +209,6 @@ fn split_out_counts_escaping_commas_and_array_brackets_without_parents() {
         path: "items".into(),
         ..Default::default()
     };
-    // Each newline costs two bytes and the two strings and array cost seven.
     let escaped = "\n".repeat((CANONICAL_MAX_BYTES - 8) / 4);
     let mut input = json!({"items": [escaped, format!("{escaped}x")]});
     assert!(split_out(&input, &spec).is_ok());

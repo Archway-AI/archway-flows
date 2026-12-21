@@ -37,7 +37,6 @@ test('first-party registry pins match Rust tool digests, including agent and app
   }
 });
 
-// Expected trigger followed by the steps reached with the supplied fixtures.
 const routes: Record<string, string[]> = {
   'commerce-high-value-order-hold': [
     'order_created', 'commerce_get_order', 'approval', 'commerce_hold_fulfillment', 'slack_postMessage',
@@ -190,7 +189,6 @@ async function checkApproval(flow: FlowDefinition, approval: FlowDefinition['nod
   assert.equal(write.schemaHash, approval.governedSchemaHash);
   assert.deepEqual(write.args, approval.governedArgs);
   const warrant = `steps.${approval.id}.output.warrant`;
-  // Mirror flows-worker follows_approval: every non_idempotent connect_tool downstream of approved must carry a warrantRef, and each warrant is single-use.
   const approvedDownstream = new Set<string>();
   const queue = flow.edges.filter(e => e.from === approval.id && e.port === 'approved').map(e => e.to);
   while (queue.length) {

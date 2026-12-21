@@ -137,7 +137,6 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 async fn main() {
     flows_worker::init_crypto_provider();
 
-    // Start mock MCP Connect server
     let connect_reqs = Arc::new(AtomicUsize::new(0));
     let mcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mcp_url = format!("http://{}/api/mcp", mcp_listener.local_addr().unwrap());
@@ -151,7 +150,6 @@ async fn main() {
         .into_future(),
     );
 
-    // Start mock Control Plane step receiver + simple HTTP endpoint
     let step_reqs = Arc::new(AtomicUsize::new(0));
     let cp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let cp_addr = cp_listener.local_addr().unwrap();
@@ -171,7 +169,6 @@ async fn main() {
         .into_future(),
     );
 
-    // B1 counts all MCP POSTs for read-only calls after session warmup.
     let pin_read = tool_digest(&tool_def("bench_read")).unwrap();
     let pin_enrich = tool_digest(&tool_def("bench_enrich")).unwrap();
     for ttl in [0, 30] {
@@ -186,7 +183,6 @@ async fn main() {
                 ),
             ])))
             .with_schema_cache_ttl(Duration::from_secs(ttl));
-        // Warmup
         for _ in 0..3 {
             connect
                 .prepare_read(
@@ -238,7 +234,6 @@ async fn main() {
         );
     }
 
-    // === BENCH C: HttpClient 100 sequential loopback ===
     let ssrf = SsrfPolicy {
         allow_insecure_http_for_test: true,
         allowed_test_addrs: std::collections::BTreeSet::from([cp_addr]),
@@ -274,8 +269,6 @@ async fn main() {
         100.0 / total.as_secs_f64(),
     );
 
-    // === Start Temporal + Worker for End-to-End Benchmarks ===
-    // Include the default (remote reads) alongside both bounded local-read cases.
     for (activity_timeout_sec, ttl) in [(None, 0), (Some(30), 0), (Some(30), 30)] {
         let timeout = activity_timeout_sec.unwrap_or(90);
         let (_temporal, temporal_addr) = Temporal::start().await;
@@ -312,8 +305,6 @@ async fn main() {
         let worker = start_worker_and_bridge(config).await.unwrap();
         let reqwest_client = reqwest::Client::new();
 
-        // 8-node realistic commerce/data flow:
-        // trigger -> branch -> split_out -> sort -> limit -> transform -> connect_tool -> connect_tool -> noop
         let flow_def = json!({
             "schema": "archway.flows.definition.v1",
             "slug": "bench-8-step",
@@ -407,12 +398,10 @@ async fn main() {
             }
         };
 
-        // Warmup 2 runs
         for i in 0..2 {
             run_one(format!("warm-{i}"), flow_def.clone(), event.clone()).await;
         }
 
-        // Bench A1: 20 sequential 8-step flows
         step_reqs.store(0, Ordering::Relaxed);
         connect_reqs.store(0, Ordering::Relaxed);
         let mut flow_lat = Vec::with_capacity(20);
@@ -447,7 +436,6 @@ async fn main() {
             continue;
         }
 
-        // Bench A2: 20 concurrent 8-step flows
         step_reqs.store(0, Ordering::Relaxed);
         let t0 = Instant::now();
         let futs: Vec<_> = (0..20)
@@ -468,7 +456,6 @@ async fn main() {
             continue;
         }
 
-        // Bench E: 20 sequential sync webhook flows (start-sync -> respond_to_webhook)
         let sync_def = json!({
             "schema": "archway.flows.definition.v1",
             "slug": "bench-sync-webhook",

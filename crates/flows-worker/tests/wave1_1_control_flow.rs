@@ -806,7 +806,6 @@ async fn replay_inline_shape_and_local_read(h: &Harness) -> TestResult<()> {
         READ,
         json!({"found":true,"body":"Example header: Bearer test-1234"}),
     );
-    // Harness::finish runs WorkflowReplayer against the recorded history.
     let run = h
         .run("shape-read-batch", definition, json!({"number":"42"}))
         .await?;
@@ -821,8 +820,6 @@ async fn replay_inline_shape_and_local_read(h: &Harness) -> TestResult<()> {
         ["connect.invoke_tool", "control_plane.record_steps_batch"]
     );
 
-    // Simulate a batch-v1 history from before long reads moved to remote
-    // activities. Only the input timeout changes, leaving local markers intact.
     let mut events = run.history.events().to_vec();
     let Some(Attributes::WorkflowExecutionStartedEventAttributes(start)) =
         &mut events[0].attributes
@@ -863,7 +860,6 @@ async fn error_and_retry(h: &Harness) -> TestResult<()> {
 
     let before = h.connect.count(READ);
     let (started, resume) = h.connect.pause_next(READ);
-    // The first request captures this delay. Release it only after resetting the delay for retry.
     h.connect.delay(READ, Duration::from_secs(3));
     h.start("retry", flow(json!([read]), &[]), json!({}), json!({}))
         .await?;

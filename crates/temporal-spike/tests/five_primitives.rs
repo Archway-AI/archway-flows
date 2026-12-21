@@ -199,7 +199,6 @@ async fn collects_children_in_input_order_with_derived_ids() -> Result<()> {
 async fn schedule_pauses_triggers_real_workflow_and_deletes() -> Result<()> {
     with_worker(async |case| {
         let mut spec = ScheduleSpec::from_interval(Duration::from_secs(3600));
-        // Exclude a coincidental automatic tick during the manual-trigger check.
         spec.start_time = Some(SystemTime::now() + Duration::from_secs(600));
         let input = json!({"source": "manual"});
         let schedule = case

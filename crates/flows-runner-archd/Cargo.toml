@@ -15,7 +15,7 @@ path = "src/main.rs"
 [dependencies]
 async-trait = "0.1"
 base64 = "0.22"
-flows-kernel = { path = "../flows-kernel" }
+flows-kernel = { version = "0.1.0", path = "../flows-kernel" }
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
@@ -24,7 +24,6 @@ subtle = "2"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "io-util", "time", "sync", "fs"] }
-tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]

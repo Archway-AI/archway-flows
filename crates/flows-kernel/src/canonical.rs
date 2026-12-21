@@ -37,7 +37,6 @@ struct Encoder {
     integers_only: bool,
 }
 
-// Bound even the temporary storage used for escaping control characters.
 impl Write for Encoder {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if buf.len() > CANONICAL_MAX_BYTES - self.bytes.len() {

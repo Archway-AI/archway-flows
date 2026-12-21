@@ -32,14 +32,16 @@ fn forbidden_header(name: &HeaderName) -> bool {
         || name.starts_with("x-forwarded-")
 }
 
+const WEBHOOK_STATUS_V1_PATCH: &str = "flows-webhook-status-v1";
+
 impl WebhookResponse {
-    fn evaluate(config: &Config, data: &Value) -> StepResult<Self> {
+    fn evaluate(config: &Config, data: &Value, min_status: u64) -> StepResult<Self> {
         const INVALID: &str = "INVALID_WEBHOOK_RESPONSE";
         let field = |name: &str| config.get(name).map(|v| template(v, data)).transpose();
         let status = field("status")?
             .unwrap_or(json!(200))
             .as_u64()
-            .filter(|n| (100..=599).contains(n))
+            .filter(|n| (min_status..=599).contains(n))
             .ok_or(INVALID)? as u16;
         let headers = field("headers")?.unwrap_or_else(|| json!({}));
         let body = field("body")?.unwrap_or_default();
@@ -64,7 +66,12 @@ impl WebhookResponse {
 
 impl<W: State> Execution<'_, W> {
     pub(super) fn respond(&self, config: &Config, data: &Value) -> StepResult<Output> {
-        let response = WebhookResponse::evaluate(config, data)?;
+        let min_status = if self.ctx.patched(WEBHOOK_STATUS_V1_PATCH) {
+            200
+        } else {
+            100
+        };
+        let response = WebhookResponse::evaluate(config, data, min_status)?;
         let mut output = json!(response);
         let first = self.ctx.state_mut(|state| {
             let slot = &mut state.flow_mut().webhook_response;
@@ -90,6 +97,7 @@ mod tests {
             WebhookResponse::evaluate(
                 config.as_object().unwrap(),
                 &json!({"trigger":{"headers":{(name):value}}}),
+                200,
             )
         };
         for name in [
@@ -136,16 +144,27 @@ mod tests {
     fn only_valid_safe_webhook_responses_are_queryable() {
         for invalid in [
             json!({"status":99}),
+            json!({"status":199}),
             json!({"status":600}),
             json!({"status":200.5}),
             json!({"headers":[]}),
             json!({"headers":{"X-Test":42}}),
         ] {
             assert_eq!(
-                WebhookResponse::evaluate(invalid.as_object().unwrap(), &Value::Null),
+                WebhookResponse::evaluate(invalid.as_object().unwrap(), &Value::Null, 200),
                 Err("INVALID_WEBHOOK_RESPONSE")
             );
         }
+        assert_eq!(
+            WebhookResponse::evaluate(
+                json!({"status":100}).as_object().unwrap(),
+                &Value::Null,
+                100
+            )
+            .unwrap()
+            .status,
+            100
+        );
         let config = json!({"body":{"$expr":"trigger.response"}});
         for value in [
             json!({"Authorization":"raw"}),
@@ -154,7 +173,8 @@ mod tests {
             assert_eq!(
                 WebhookResponse::evaluate(
                     config.as_object().unwrap(),
-                    &json!({"trigger":{"response":value}})
+                    &json!({"trigger":{"response":value}}),
+                    200,
                 ),
                 Err("RAW_SECRET_IN_RESPONSE")
             );

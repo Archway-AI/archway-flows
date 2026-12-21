@@ -156,7 +156,6 @@ async fn seal_recovers_a_lost_reply_only_for_the_expected_terminal_outcome() {
                 "/v1/actions/{id}/complete",
                 post(async move |Json(body): Json<Value>| {
                     writes.lock().unwrap().push(body);
-                    // The action is durable before the HTTP response stream breaks.
                     axum::body::Body::from_stream(futures::stream::once(async {
                         Err::<bytes::Bytes, _>(std::io::Error::from(
                             std::io::ErrorKind::ConnectionReset,
@@ -382,12 +381,26 @@ async fn scoped_dedupe_uses_the_original_loop_index_after_local_duplicates() {
     };
     let original = operation(json!([{"id":1},{"id":1},{}]));
     assert_eq!(
-        original.execute("org", &blobs, &store).await.unwrap(),
+        original
+            .execute("org", &blobs, &store, "owner-1")
+            .await
+            .unwrap(),
+        json!([{"id":1},{}])
+    );
+    let retried = operation(json!([{"id":1},{"id":1},{}]));
+    assert_eq!(
+        retried
+            .execute("org", &blobs, &store, "owner-1")
+            .await
+            .unwrap(),
         json!([{"id":1},{}])
     );
     for (org, expected) in [("org", json!([])), ("other", json!([{"id":2}]))] {
         let next = operation(json!([{"id":2}]));
-        assert_eq!(next.execute(org, &blobs, &store).await.unwrap(), expected);
+        assert_eq!(
+            next.execute(org, &blobs, &store, "owner-2").await.unwrap(),
+            expected
+        );
     }
 }
 
@@ -410,7 +423,10 @@ async fn large_blob_can_be_projected_without_returning_the_dataset() {
         let mut request = spec;
         request["input"] = input;
         let op: ShapeOperation = serde_json::from_value(request).unwrap();
-        let output = op.execute("org", &store, &dedupe).await.unwrap();
+        let output = op
+            .execute("org", &store, &dedupe, "owner-proj")
+            .await
+            .unwrap();
         input = externalize_if_large(&store, "org", output, DEFAULT_EXTERNALIZE_THRESHOLD_BYTES)
             .await
             .unwrap();

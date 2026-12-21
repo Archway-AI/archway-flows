@@ -1,4 +1,3 @@
-//! Real Temporal workflows with local, side-effect-free provider fixtures.
 use std::{
     sync::{
         Arc,

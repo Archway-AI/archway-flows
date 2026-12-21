@@ -207,7 +207,6 @@ test('starter flows validate without warnings and pin estate schemas', () => {
       if (n.sideEffects==='non_idempotent') assert.equal(typeof n.idempotencyKey?.$expr,'string');
       if (n.type !== 'connect_tool' || !tools[n.tool]) continue;
       const descriptor=tools[n.tool]!; assert.equal(n.schemaHash,descriptor.schemaHash);
-      // Substitute typed examples only for runtime expressions, keeping literal arguments unchanged.
       const args=Object.fromEntries(Object.entries(n.args).map(([key,value])=>[key, value && typeof value==='object' && '$expr' in value ? (key === 'amount_cents' ? 2500 : 'runtime-value') : value]));
       assert.equal(matchesJsonSchema(args,descriptor.inputSchema),true,`${name}: ${n.tool}`);
     }
