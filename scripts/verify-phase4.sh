@@ -56,9 +56,9 @@ import {
   simulateFlowDryRun,
 } from "./packages/config/dist/index.js";
 import { FLOWS_CONSOLE_APP_MANIFEST } from "./packages/extensions/dist/index.js";
-import { loadKernelWasm } from "./packages/kernel-wasm/src/index.mjs";
+import { initKernel } from "./packages/kernel-wasm/dist/index.js";
 
-const wasmKernel = await loadKernelWasm();
+const wasmKernel = await initKernel();
 
 // 1. Validate console-app.manifest.json matches exported TS manifest exactly
 const consoleManifest = JSON.parse(fs.readFileSync("console-app.manifest.json", "utf8"));
@@ -100,7 +100,7 @@ assert.equal(packConfig.content_sha256, recomputed.content_sha256, "agent-pack/c
 for (const flow of packConfig.resources.flows) {
   assert.equal(validator.validateFlow(flow).ok, true, "agent-pack TS validation failed");
   const wasmRes = wasmKernel.validateFlow(flow);
-  assert.equal(wasmRes.ok, true, `agent-pack Rust/WASM validation failed: ${JSON.stringify(wasmRes)}`);
+  assert.equal(wasmRes.valid, true, `agent-pack Rust/WASM validation failed: ${JSON.stringify(wasmRes)}`);
 }
 
 // 3. Validate inline migration guide flow snippets with BOTH TS and Rust/WASM validators + dry-run
@@ -114,7 +114,7 @@ for (const docPath of ["docs/MIGRATING-FROM-SHOPIFY-FLOW.md", "docs/MIGRATING-FR
     const tsRes = validator.validateFlow(flow);
     assert.equal(tsRes.ok, true, `TS validation failed in ${docPath}: ${JSON.stringify(tsRes)}`);
     const wasmRes = wasmKernel.validateFlow(flow);
-    assert.equal(wasmRes.ok, true, `Rust/WASM validation failed in ${docPath}: ${JSON.stringify(wasmRes)}`);
+    assert.equal(wasmRes.valid, true, `Rust/WASM validation failed in ${docPath}: ${JSON.stringify(wasmRes)}`);
     for (const priority of ["urgent", "standard"]) {
       const sim = await simulateFlowDryRun(flow, {
         validator,
