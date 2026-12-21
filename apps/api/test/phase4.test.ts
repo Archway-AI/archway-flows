@@ -18,7 +18,7 @@ const url = process.env.FLOWS_TEST_DATABASE_URL ?? process.env.DATABASE_URL ?? '
 const appPassword = process.env.FLOWS_TEST_APP_PASSWORD ?? 'flows_test_app_password_2026';
 const backupPassword = 'flows_test_backup_password_2026';
 const required = process.env.FLOWS_REQUIRE_PG === '1' || Boolean(process.env.FLOWS_TEST_DATABASE_URL);
-const fixedNow = 1797724800;
+const fixedNow = 1797768000;
 
 test('fine-grained RBAC distinguishes owner/admin, editor, and viewer roles and enforces quota ceilings', async () => {
   const client = {
