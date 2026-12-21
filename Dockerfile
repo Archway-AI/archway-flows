@@ -29,7 +29,7 @@ COPY packages/extensions packages/extensions
 COPY apps/api apps/api
 COPY sql sql
 
-RUN pnpm --filter @archwayai/flows-api... build
+RUN pnpm --filter @archwayai/flows-config --filter @archwayai/flows-db --filter @archwayai/flows-extensions --filter @archwayai/flows-api build
 
 FROM node:24-bookworm-slim AS api
 
@@ -55,7 +55,7 @@ COPY packages/config packages/config
 COPY packages/extensions packages/extensions
 COPY apps/studio apps/studio
 
-RUN pnpm --filter @archwayai/flows-studio... build
+RUN pnpm --filter @archwayai/flows-config --filter @archwayai/flows-extensions --filter @archwayai/flows-studio build
 
 FROM node:24-bookworm-slim AS studio
 
