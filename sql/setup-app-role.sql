@@ -25,19 +25,19 @@ BEGIN
   IF EXISTS (
     SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
     JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
-    WHERE n.nspname = 'public' AND r.rolname = app_role AND c.relname = ANY (ARRAY['fl_flows','fl_flow_versions','fl_trigger_subscriptions','fl_runs','fl_run_steps','fl_state_kv','fl_dedupe_keys','fl_pinned_data','fl_config_revisions'])
+    WHERE n.nspname = 'public' AND r.rolname = app_role AND c.relname = ANY (ARRAY['fl_flows','fl_flow_versions','fl_trigger_subscriptions','fl_runs','fl_run_steps','fl_state_kv','fl_dedupe_keys','fl_pinned_data','fl_config_revisions','fl_org_quotas','fl_usage_meters','fl_audit_log'])
   ) THEN
     RAISE EXCEPTION 'application role must not own control plane tables';
   END IF;
   EXECUTE format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), app_role);
   EXECUTE format('GRANT USAGE ON SCHEMA public TO %I', app_role);
-  FOREACH table_name IN ARRAY ARRAY['fl_flows','fl_flow_versions','fl_trigger_subscriptions','fl_runs','fl_run_steps','fl_state_kv','fl_dedupe_keys','fl_pinned_data','fl_config_revisions'] LOOP
+  FOREACH table_name IN ARRAY ARRAY['fl_flows','fl_flow_versions','fl_trigger_subscriptions','fl_runs','fl_run_steps','fl_state_kv','fl_dedupe_keys','fl_pinned_data','fl_config_revisions','fl_org_quotas','fl_usage_meters','fl_audit_log'] LOOP
     EXECUTE format('REVOKE ALL ON TABLE public.%I FROM PUBLIC, %I', table_name, app_role);
     SELECT string_agg(format('%I', a.attname), ', ' ORDER BY a.attnum) INTO column_names
       FROM pg_catalog.pg_attribute a
       WHERE a.attrelid = format('public.%I', table_name)::regclass AND a.attnum > 0 AND NOT a.attisdropped;
     EXECUTE format('REVOKE ALL (%s) ON TABLE public.%I FROM PUBLIC, %I', column_names, table_name, app_role);
-    IF table_name IN ('fl_flow_versions', 'fl_config_revisions') THEN
+    IF table_name IN ('fl_flow_versions', 'fl_config_revisions', 'fl_audit_log') THEN
       EXECUTE format('GRANT SELECT, INSERT ON TABLE public.%I TO %I', table_name, app_role);
     ELSE
       EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO %I', table_name, app_role);

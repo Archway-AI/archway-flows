@@ -13,7 +13,22 @@ import { bearer } from './auth.js';
 import type { AuthIdentity, AuthResolver } from './auth.js';
 import { verifyWebhookSignature, verifyWebhookSignatureDetailed, verifyInternalSignature } from './webhook-signature.js';
 import type { TenantRateLimiter } from './rate-limit.js';
+import {
+  QuotaExceededError,
+  canAdminWrite,
+  canAuthor,
+  canExportAudit,
+  consumeRunQuota,
+  formatAuditNdjson,
+  queryAuditLog,
+  readOrgQuota,
+  readUsageSummary,
+  recordAuditEvent,
+  recordStepUsage,
+  validateQuotaUpdate,
+} from './governance.js';
 export { TenantRateLimiter, type TenantRateLimiterOptions, type RateLimitDecision } from './rate-limit.js';
+export { DEFAULT_ORG_QUOTA, QuotaExceededError, type OrgQuota, type QuotaMetric } from './governance.js';
 
 export { HttpWorkflowStarter, type HttpWorkflowStarterOptions } from './starter-http.js';
 export { createStaticTokenAuthResolver, createConsoleJwtAuthResolver } from './auth.js';
@@ -212,8 +227,14 @@ async function enqueueScheduleOutbox(client: PoolClient, orgId: string, ops: Sch
 async function jsonBody(request: Request): Promise<unknown> { try { return await request.json(); } catch { return null; } }
 function unauthorized() { return new Response(JSON.stringify({ ok: false, error: 'unauthorized' }), { status: 401, headers: { 'content-type': 'application/json' } }); }
 function invalid(message: string) { return new Response(JSON.stringify({ ok: false, error: message }), { status: 400, headers: { 'content-type': 'application/json' } }); }
+function quotaExceededResponse(error: QuotaExceededError): Response {
+  return new Response(
+    JSON.stringify({ ok: false, error: 'quota_exceeded', metric: error.metric, limit: error.limit, current: error.current }),
+    { status: 429, headers: { 'content-type': 'application/json', 'Retry-After': '60' } },
+  );
+}
 function canWrite(identity: AuthIdentity): boolean {
-  return (identity.orgRole === 'owner' || identity.orgRole === 'admin') && identity.scopes?.includes('flows:write') === true;
+  return canAdminWrite(identity);
 }
 function verifiedConsoleAuth(identity: AuthIdentity): ConsoleAuthSuccess | null {
   if (identity.consoleAuth?.ok === true && identity.consoleAuth.orgId === identity.orgId && nonempty(identity.consoleAuth.orgRole) && Array.isArray(identity.consoleAuth.scopes)) {
@@ -511,6 +532,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     let rpcRequest: unknown;
     try { rpcRequest = JSON.parse(await c.req.text()); } catch { return c.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, 400); }
     const flowIndex = new Map<string, { flowId: string; flowSlug: string; versionId: string; definition: ObjectValue }>();
+    let mcpQuotaError: QuotaExceededError | null = null;
     const rpcResponse = await handleFlowMcpJsonRpc(rpcRequest, {
       auth,
       async listFlows(orgId) {
@@ -543,6 +565,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         const eventPayload: ObjectValue = { trigger: 'mcp_tool', toolName, arguments: args, actor: { subject: callerAuth.subject, orgRole: callerAuth.orgRole } };
         const person = object(args) ? personKey(args) : undefined;
         const subflows = await withOrgTx(deps.pool, identity.orgId, async client => {
+          const now = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
+          try {
+            await consumeRunQuota(client, identity.orgId, now);
+          } catch (error) {
+            if (error instanceof QuotaExceededError) mcpQuotaError = error;
+            throw error;
+          }
           const resolved = await resolveSubflowSnapshots(client, target.definition);
           await client.query(
             "INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,person_key,cancel_on_withdrawal) VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10)",
@@ -570,6 +599,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         }
       },
     });
+    if (mcpQuotaError) return quotaExceededResponse(mcpQuotaError);
     if (rpcResponse === null) return new Response(null, { status: 202 });
     return c.json(rpcResponse, 200);
   });
@@ -609,7 +639,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   });
   app.put('/v1/flows/:slug/pin-data/:nodeId', async (c) => {
     const identity = c.get('identity');
-    if (!canWrite(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
+    if (!canAuthor(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
     const nodeId = c.req.param('nodeId');
     if (nodeId.length > 128 || ['__proto__', 'constructor', 'prototype'].includes(nodeId)) return invalid('Invalid node ID');
     const payload = await jsonBody(c.req.raw);
@@ -626,7 +656,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   });
   app.delete('/v1/flows/:slug/pin-data/:nodeId', async (c) => {
     const identity = c.get('identity');
-    if (!canWrite(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
+    if (!canAuthor(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
     const nodeId = c.req.param('nodeId');
     if (nodeId.length > 128 || ['__proto__', 'constructor', 'prototype'].includes(nodeId)) return invalid('Invalid node ID');
     const deleted = await withOrgTx(deps.pool, identity.orgId, async client => {
@@ -672,23 +702,33 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const text = await c.req.text(); let body: unknown; try { body = text.trim() ? JSON.parse(text) : {}; } catch { return invalid('Invalid JSON'); }
     if (!object(body) || (body.webhook_secret_ref !== undefined && (typeof body.webhook_secret_ref !== 'string' || !SECRET_REF_RE.test(body.webhook_secret_ref)))) return invalid('Invalid webhook secret reference');
     const token = `flw_${randomBytes(24).toString('base64url')}`;
-    const subscription = await withOrgTx(deps.pool, identity.orgId, client => client.query<{ id: string }>(`UPDATE fl_trigger_subscriptions s SET subscription_token_hash=$2,webhook_secret_ref=$3,updated_at=now() FROM fl_flows f WHERE s.org_id=f.org_id AND s.flow_id=f.id AND f.slug=$1 AND f.status='active' AND s.flow_version_id=f.active_version_id AND s.trigger_kind='webhook' AND s.enabled=TRUE RETURNING s.id`, [c.req.param('slug'), sha256Hex(token), body.webhook_secret_ref ?? null]));
+    const subscription = await withOrgTx(deps.pool, identity.orgId, async client => {
+      const updated = await client.query<{ id: string }>(`UPDATE fl_trigger_subscriptions s SET subscription_token_hash=$2,webhook_secret_ref=$3,updated_at=now() FROM fl_flows f WHERE s.org_id=f.org_id AND s.flow_id=f.id AND f.slug=$1 AND f.status='active' AND s.flow_version_id=f.active_version_id AND s.trigger_kind='webhook' AND s.enabled=TRUE RETURNING s.id`, [c.req.param('slug'), sha256Hex(token), body.webhook_secret_ref ?? null]);
+      if (updated.rows[0]) {
+        await recordAuditEvent(client, { orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'admin', action: 'webhook.token_minted', resourceType: 'flow', resourceId: c.req.param('slug'), summary: 'Minted webhook trigger token', metadata: { subscription_id: updated.rows[0].id, has_secret_ref: body.webhook_secret_ref !== undefined } });
+      }
+      return updated;
+    });
     return subscription.rows[0] ? c.json({ ok: true, token, subscription_id: subscription.rows[0].id, flow_slug: c.req.param('slug') }, 201) : c.json({ ok: false, error: 'not_found' }, 404);
   });
   app.post('/v1/flows', async (c) => {
     const identity = c.get('identity');
-    if (!canWrite(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
+    if (!canAuthor(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
     const body = await jsonBody(c.req.raw);
     if (!object(body) || scanRawSecrets(body).length > 0 || typeof body.slug !== 'string' || !slugPattern.test(body.slug) || !nonempty(body.title) || body.title.length > 160 || (body.description !== undefined && (typeof body.description !== 'string' || body.description.length > 1000))) return invalid('Invalid flow');
     const result = await withOrgTx(deps.pool, identity.orgId, async (client) => {
       await client.query("SELECT pg_advisory_xact_lock(hashtextextended('flows-config:' || $1, 0))", [identity.orgId]);
-      return client.query<FlowRow>(`INSERT INTO fl_flows (id, org_id, slug, title, description, status) VALUES ($1,$2,$3,$4,$5,'draft') RETURNING id,slug,title,description,status,active_version_id`, [randomUUID(), identity.orgId, body.slug, body.title, body.description ?? null]);
+      const created = await client.query<FlowRow>(`INSERT INTO fl_flows (id, org_id, slug, title, description, status) VALUES ($1,$2,$3,$4,$5,'draft') RETURNING id,slug,title,description,status,active_version_id`, [randomUUID(), identity.orgId, body.slug, body.title, body.description ?? null]);
+      if (created.rows[0]) {
+        await recordAuditEvent(client, { orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'editor', action: 'flow.created', resourceType: 'flow', resourceId: created.rows[0].slug, summary: `Created flow ${created.rows[0].slug}`, metadata: { flow_id: created.rows[0].id } });
+      }
+      return created;
     });
     return c.json(result.rows[0], 201);
   });
   app.post('/v1/flows/:slug/versions', async (c) => {
     const identity = c.get('identity');
-    if (!canWrite(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
+    if (!canAuthor(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
     const input = await jsonBody(c.req.raw);
     const definition = object(input) && 'definition' in input ? input.definition : input;
     const secrets = scanRawSecrets(definition);
@@ -701,6 +741,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       const flow = await client.query<FlowRow>('SELECT id,slug,title,description,status,active_version_id FROM fl_flows WHERE slug=$1 FOR UPDATE', [c.req.param('slug')]);
       if (!flow.rows[0]) return null;
       const inserted = await client.query<VersionRow>(`INSERT INTO fl_flow_versions (id,org_id,flow_id,version_num,definition_json,content_sha256,schema_pins_json,published_by) VALUES ($1,$2,$3,(SELECT COALESCE(MAX(version_num),0)+1 FROM fl_flow_versions WHERE flow_id=$3),$4,$5,$6,$7) RETURNING id,definition_json,content_sha256`, [randomUUID(), identity.orgId, flow.rows[0].id, JSON.stringify(definition), sha256Hex(canonicalizeJson(definition)), '{}', identity.actorId]);
+      if (inserted.rows[0]) {
+        await recordAuditEvent(client, { orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'editor', action: 'flow.version_created', resourceType: 'flow_version', resourceId: inserted.rows[0].id, summary: `Created version for ${flow.rows[0].slug}`, metadata: { flow_slug: flow.rows[0].slug, content_sha256: inserted.rows[0].content_sha256 } });
+      }
       return inserted.rows[0];
     });
     return version ? c.json(version, 201) : c.json({ ok: false, error: 'not_found' }, 404);
@@ -734,6 +777,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       const current = await currentResources(client);
       const scheduleOps = await syncSchedules(client, identity.orgId, (current.schedules ?? []).filter((schedule) => schedule.flowSlug === flow.rows[0]?.slug), flow.rows[0].id);
       await enqueueScheduleOutbox(client, identity.orgId, scheduleOps);
+      await recordAuditEvent(client, { orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'admin', action: 'flow.published', resourceType: 'flow', resourceId: flow.rows[0].slug, summary: `Published flow ${flow.rows[0].slug}`, metadata: { flow_version_id: version.id, content_sha256: version.content_sha256 } });
       return { ok: true, flow_version_id: version.id, scheduleOps };
     });
     if (!result) return c.json({ ok: false, error: 'not_found' }, 404);
@@ -806,6 +850,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       }
       await enqueueScheduleOutbox(client, identity.orgId, scheduleOps);
       await client.query(`INSERT INTO fl_config_revisions (id,org_id,revision,plan_hash,content_sha256,snapshot_json,applied_by,applied_at) VALUES ($1,$2,$3,$4,$5,$6,$7,GREATEST(clock_timestamp(),COALESCE((SELECT MAX(applied_at) + interval '1 microsecond' FROM fl_config_revisions),'-infinity'::timestamptz)))`, [randomUUID(), identity.orgId, plan.after_revision, plan.plan_hash, plan.after_content_sha256, JSON.stringify(plan.effective_resources), identity.actorId]);
+      await recordAuditEvent(client, { orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'admin', action: 'config.applied', resourceType: 'config_revision', resourceId: plan.after_revision, summary: `Applied config revision ${plan.after_revision}`, metadata: { plan_hash: plan.plan_hash, operations: plan.operations.length, prune: body.prune === true } });
       return plan;
     }).catch((err: unknown) => {
       if (errorFlowFailure && err instanceof Error && err.message === 'ROLLBACK_ERROR_FLOW') return errorFlowFailure;
@@ -819,6 +864,77 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   };
   app.post('/v1/config/plan', configHandler(false));
   app.post('/v1/config/apply', configHandler(true));
+
+  app.get('/v1/quotas', async (c) => {
+    const identity = c.get('identity');
+    const result = await withOrgTx(deps.pool, identity.orgId, client => readOrgQuota(client));
+    return c.json({ ok: true, org_id: identity.orgId, ...result.quota, is_default: result.is_default, updated_by: result.updated_by, updated_at: result.updated_at });
+  });
+  app.put('/v1/quotas', async (c) => {
+    const identity = c.get('identity');
+    if (!canWrite(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
+    const body = await jsonBody(c.req.raw);
+    const updated = await withOrgTx(deps.pool, identity.orgId, async client => {
+      const existing = await readOrgQuota(client);
+      const checked = validateQuotaUpdate(body, existing.quota);
+      if (!checked.ok) return checked;
+      const q = checked.quota;
+      const saved = await client.query<{ updated_at: Date | string }>(
+        `INSERT INTO fl_org_quotas (org_id,max_runs_per_day,max_runs_per_month,max_steps_per_month,max_concurrent_runs,updated_by,updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,now())
+         ON CONFLICT (org_id) DO UPDATE
+           SET max_runs_per_day=EXCLUDED.max_runs_per_day,
+               max_runs_per_month=EXCLUDED.max_runs_per_month,
+               max_steps_per_month=EXCLUDED.max_steps_per_month,
+               max_concurrent_runs=EXCLUDED.max_concurrent_runs,
+               updated_by=EXCLUDED.updated_by,
+               updated_at=now()
+         RETURNING updated_at`,
+        [identity.orgId, q.max_runs_per_day, q.max_runs_per_month, q.max_steps_per_month, q.max_concurrent_runs, identity.actorId],
+      );
+      await recordAuditEvent(client, { orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'admin', action: 'quota.updated', resourceType: 'org_quota', resourceId: identity.orgId, summary: 'Updated organization quotas', metadata: { ...q } });
+      const ts = saved.rows[0]?.updated_at;
+      return { ok: true as const, quota: q, updated_at: ts instanceof Date ? ts.toISOString() : typeof ts === 'string' ? ts : new Date((deps.nowSec?.() ?? Math.floor(Date.now() / 1000)) * 1000).toISOString() };
+    });
+    if (!updated.ok) return invalid(updated.error);
+    return c.json({ ok: true, org_id: identity.orgId, ...updated.quota, is_default: false, updated_by: identity.actorId, updated_at: updated.updated_at });
+  });
+  app.get('/v1/usage', async (c) => {
+    const identity = c.get('identity');
+    const daysText = c.req.query('days');
+    const days = daysText === undefined ? 30 : Number(daysText);
+    if (!Number.isInteger(days) || days < 1 || days > 90) return invalid('Invalid days');
+    const now = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
+    const summary = await withOrgTx(deps.pool, identity.orgId, client => readUsageSummary(client, now, days));
+    return c.json({ ok: true, org_id: identity.orgId, ...summary });
+  });
+  app.get('/v1/audit/export', async (c) => {
+    const identity = c.get('identity');
+    if (!canExportAudit(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
+    const format = c.req.query('format') ?? 'json';
+    if (format !== 'json' && format !== 'ndjson') return invalid('Invalid format');
+    const since = c.req.query('since');
+    const until = c.req.query('until');
+    const action = c.req.query('action');
+    if (since !== undefined && !Number.isFinite(Date.parse(since))) return invalid('Invalid since timestamp');
+    if (until !== undefined && !Number.isFinite(Date.parse(until))) return invalid('Invalid until timestamp');
+    if (action !== undefined && !/^[a-z][a-z0-9_.-]{1,80}$/.test(action)) return invalid('Invalid action');
+    const limitText = c.req.query('limit');
+    const limit = limitText === undefined ? 500 : Number(limitText);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 5000) return invalid('Invalid limit');
+    const entries = await withOrgTx(deps.pool, identity.orgId, client => queryAuditLog(client, { since, until, action, limit }));
+    if (format === 'ndjson') {
+      return new Response(formatAuditNdjson(entries), {
+        status: 200,
+        headers: {
+          'content-type': 'application/x-ndjson; charset=utf-8',
+          'content-disposition': 'attachment; filename="flows-audit.ndjson"',
+          'x-content-type-options': 'nosniff',
+        },
+      });
+    }
+    return c.json({ ok: true, org_id: identity.orgId, count: entries.length, entries });
+  });
 
   app.post('/v1/triggers/poll/:flowSlug', async (c) => {
     const identity = c.get('identity');
@@ -863,33 +979,47 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const started: Array<{ key: string; workflow_id: string; run_id: string }> = [];
     const duplicates: Array<{ key: string; workflow_id: string }> = [];
     const failures: Array<{ key: string; workflow_id: string; error: string }> = [];
+    let quotaFailure: QuotaExceededError | null = null;
     for (const item of items) {
       const workflowId = `${identity.orgId}:${flowSlug}:poll:${item.key}`;
       const triggerEventId = `poll:${flowSlug}:${item.key}`;
       const runRecordId = randomUUID();
-      const claimed = await withOrgTx(deps.pool, identity.orgId, async client => {
-        const res = await client.query<{ id: string; flow_version_id: string; trigger_payload_json: unknown; person_key: string | null; cancel_on_withdrawal: boolean }>(
-          `INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,person_key,cancel_on_withdrawal)
-           VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10)
-           ON CONFLICT (org_id,workflow_id) DO UPDATE
-             SET run_id=EXCLUDED.run_id,status='pending',started_at=now(),finished_at=NULL,error_summary=NULL
-             WHERE fl_runs.status='start_failed' OR (fl_runs.status='pending' AND fl_runs.started_at <= now() - interval '60 seconds')
-           RETURNING id,flow_version_id,trigger_payload_json,person_key,cancel_on_withdrawal`,
-          [runRecordId, identity.orgId, state.flow.id, state.flow.active_version_id, workflowId, `pending:${runRecordId}`, triggerEventId, JSON.stringify(item.payload), personKey(item.payload) ?? null, cancelOnWithdrawal(state.flow.definition_json)],
-        );
-        const row = res.rows[0];
-        if (!row) {
-          const currentRun = await client.query<{ status: string }>('SELECT status FROM fl_runs WHERE workflow_id=$1', [workflowId]);
-          return currentRun.rows[0]?.status === 'pending' ? { kind: 'in_progress' as const } : { kind: 'duplicate' as const };
+      let claimed;
+      try {
+        claimed = await withOrgTx(deps.pool, identity.orgId, async client => {
+          const existing = await client.query<{ id: string }>('SELECT id FROM fl_runs WHERE workflow_id=$1', [workflowId]);
+          const res = await client.query<{ id: string; flow_version_id: string; trigger_payload_json: unknown; person_key: string | null; cancel_on_withdrawal: boolean }>(
+            `INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,person_key,cancel_on_withdrawal)
+             VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10)
+             ON CONFLICT (org_id,workflow_id) DO UPDATE
+               SET run_id=EXCLUDED.run_id,status='pending',started_at=now(),finished_at=NULL,error_summary=NULL
+               WHERE fl_runs.status='start_failed' OR (fl_runs.status='pending' AND fl_runs.started_at <= now() - interval '60 seconds')
+             RETURNING id,flow_version_id,trigger_payload_json,person_key,cancel_on_withdrawal`,
+            [runRecordId, identity.orgId, state.flow.id, state.flow.active_version_id, workflowId, `pending:${runRecordId}`, triggerEventId, JSON.stringify(item.payload), personKey(item.payload) ?? null, cancelOnWithdrawal(state.flow.definition_json)],
+          );
+          const row = res.rows[0];
+          if (!row) {
+            const currentRun = await client.query<{ status: string }>('SELECT status FROM fl_runs WHERE workflow_id=$1', [workflowId]);
+            return currentRun.rows[0]?.status === 'pending' ? { kind: 'in_progress' as const } : { kind: 'duplicate' as const };
+          }
+          if (!existing.rows[0]) {
+            await consumeRunQuota(client, identity.orgId, deps.nowSec?.() ?? Math.floor(Date.now() / 1000), { excludeRunId: row.id });
+          }
+          const storedPayload = object(row.trigger_payload_json) ? row.trigger_payload_json : item.payload;
+          if (row.flow_version_id === state.flow.active_version_id) {
+            return { kind: 'claimed' as const, id: row.id, versionId: row.flow_version_id, definition: state.flow.definition_json, subflows: state.subflows, payload: storedPayload, person: row.person_key ?? personKey(storedPayload), cancel: row.cancel_on_withdrawal };
+          }
+          const pinned = await client.query<{ definition_json: ObjectValue }>('SELECT definition_json FROM fl_flow_versions WHERE flow_id=$1 AND id=$2', [state.flow.id, row.flow_version_id]);
+          const def = pinned.rows[0]?.definition_json ?? state.flow.definition_json;
+          return { kind: 'claimed' as const, id: row.id, versionId: row.flow_version_id, definition: def, subflows: await resolveSubflowSnapshots(client, def), payload: storedPayload, person: row.person_key ?? personKey(storedPayload), cancel: row.cancel_on_withdrawal };
+        });
+      } catch (error) {
+        if (error instanceof QuotaExceededError) {
+          quotaFailure ??= error;
+          break;
         }
-        const storedPayload = object(row.trigger_payload_json) ? row.trigger_payload_json : item.payload;
-        if (row.flow_version_id === state.flow.active_version_id) {
-          return { kind: 'claimed' as const, id: row.id, versionId: row.flow_version_id, definition: state.flow.definition_json, subflows: state.subflows, payload: storedPayload, person: row.person_key ?? personKey(storedPayload), cancel: row.cancel_on_withdrawal };
-        }
-        const pinned = await client.query<{ definition_json: ObjectValue }>('SELECT definition_json FROM fl_flow_versions WHERE flow_id=$1 AND id=$2', [state.flow.id, row.flow_version_id]);
-        const def = pinned.rows[0]?.definition_json ?? state.flow.definition_json;
-        return { kind: 'claimed' as const, id: row.id, versionId: row.flow_version_id, definition: def, subflows: await resolveSubflowSnapshots(client, def), payload: storedPayload, person: row.person_key ?? personKey(storedPayload), cancel: row.cancel_on_withdrawal };
-      });
+        throw error;
+      }
       if (claimed.kind === 'in_progress') { failures.push({ key: item.key, workflow_id: workflowId, error: 'delivery_in_progress' }); continue; }
       if (claimed.kind === 'duplicate') { duplicates.push({ key: item.key, workflow_id: workflowId }); continue; }
       const claimedId = claimed.id;
@@ -909,6 +1039,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       }
     }
     if (failures.length > 0) return c.json({ ok: false, status: 'retryable_error', flow_slug: flowSlug, started, duplicates, failures }, 503);
+    if (quotaFailure) return quotaExceededResponse(quotaFailure);
     if (nextCursor !== undefined) {
       await withOrgTx(deps.pool, identity.orgId, client => client.query(
         "INSERT INTO fl_state_kv (org_id,namespace,key,value_json,expires_at) VALUES ($1,'poll_cursor',$2,$3,NULL) ON CONFLICT (org_id,namespace,key) DO UPDATE SET value_json=EXCLUDED.value_json,expires_at=NULL,updated_at=now()",
@@ -982,6 +1113,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         );
         if (inserted.rows[0]) {
           if (isSyncDef(flow.definition_json) && !deps.workflowStarter.startSyncWebhook) throw new SyncWebhookUnavailable();
+          await consumeRunQuota(client, lookup.org_id, now, { excludeRunId: inserted.rows[0].id });
           return { kind: 'claimed' as const, id: inserted.rows[0].id, versionId: flow.version_id, definition: flow.definition_json, subflows: flow.subflows, event: event as ObjectValue, personKey: personKey(event), cancel: cancelOnWithdrawal(flow.definition_json) };
         }
         if (sigDigest) {
@@ -1015,6 +1147,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       if (error instanceof UnauthorizedWebhookClaim) return unauthorized();
       if (error instanceof DuplicateWebhookClaim) return c.json({ ok: false, error: 'duplicate_webhook_signature' }, 409);
       if (error instanceof SyncWebhookUnavailable) return c.json({ ok: false, error: 'sync_webhook_unavailable' }, 503);
+      if (error instanceof QuotaExceededError) return quotaExceededResponse(error);
       throw error;
     }
     if (claimed.kind === 'in_progress') return c.json({ ok: false, error: 'delivery_in_progress' }, 503, { 'Retry-After': '1' });
@@ -1184,61 +1317,74 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const started: Array<{ flow_slug: string; workflow_id: string; run_id: string }> = [];
     const duplicates: Array<{ flow_slug: string; workflow_id: string }> = [];
     const failures: Array<{ flow_slug: string; workflow_id: string; error: string }> = [];
+    let quotaFailure: QuotaExceededError | null = null;
     for (const candidate of subscriptions.rows) {
-      const claim = await withOrgTx(deps.pool, ingress.orgId, async (client) => {
-        const result = await client.query<Pick<FlowRow, 'id' | 'slug' | 'active_version_id' | 'status'> & { definition_json: ObjectValue | null }>(
-          `SELECT f.id,f.slug,f.active_version_id,f.status,v.definition_json
-           FROM fl_flows f LEFT JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=f.active_version_id
-           WHERE f.id=$1 FOR SHARE OF f`, [candidate.flow_id],
-        );
-        const flow = result.rows[0];
-        if (!flow || flow.status !== 'active') return { kind: 'skipped' as const };
-        const workflowId = `${ingress.orgId}:${flow.slug}:${eventId}`;
-        const existingRun = await client.query<{ id: string; flow_version_id: string; status: string }>('SELECT id,flow_version_id,status FROM fl_runs WHERE workflow_id=$1', [workflowId]);
-        if (!existingRun.rows[0]) {
-          if (!flow.active_version_id || !flow.definition_json) return { kind: 'skipped' as const };
-          const current = await client.query<{ filter_ast: unknown }>("SELECT filter_ast FROM fl_trigger_subscriptions WHERE flow_id=$1 AND flow_version_id=$2 AND trigger_kind='connections_event' AND event_name=$3 AND enabled=TRUE ORDER BY created_at,id LIMIT 1 FOR SHARE", [flow.id, flow.active_version_id, eventName]);
-          if (!current.rows[0]) return { kind: 'skipped' as const };
-          try { if (current.rows[0].filter_ast !== null && !evaluateFilter(current.rows[0].filter_ast, event)) return { kind: 'skipped' as const }; } catch { return { kind: 'skipped' as const }; }
+      let claim;
+      try {
+        claim = await withOrgTx(deps.pool, ingress.orgId, async (client) => {
+          const result = await client.query<Pick<FlowRow, 'id' | 'slug' | 'active_version_id' | 'status'> & { definition_json: ObjectValue | null }>(
+            `SELECT f.id,f.slug,f.active_version_id,f.status,v.definition_json
+             FROM fl_flows f LEFT JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=f.active_version_id
+             WHERE f.id=$1 FOR SHARE OF f`, [candidate.flow_id],
+          );
+          const flow = result.rows[0];
+          if (!flow || flow.status !== 'active') return { kind: 'skipped' as const };
+          const workflowId = `${ingress.orgId}:${flow.slug}:${eventId}`;
+          const existingRun = await client.query<{ id: string; flow_version_id: string; status: string }>('SELECT id,flow_version_id,status FROM fl_runs WHERE workflow_id=$1', [workflowId]);
+          if (!existingRun.rows[0]) {
+            if (!flow.active_version_id || !flow.definition_json) return { kind: 'skipped' as const };
+            const current = await client.query<{ filter_ast: unknown }>("SELECT filter_ast FROM fl_trigger_subscriptions WHERE flow_id=$1 AND flow_version_id=$2 AND trigger_kind='connections_event' AND event_name=$3 AND enabled=TRUE ORDER BY created_at,id LIMIT 1 FOR SHARE", [flow.id, flow.active_version_id, eventName]);
+            if (!current.rows[0]) return { kind: 'skipped' as const };
+            try { if (current.rows[0].filter_ast !== null && !evaluateFilter(current.rows[0].filter_ast, event)) return { kind: 'skipped' as const }; } catch { return { kind: 'skipped' as const }; }
+          }
+          const id = randomUUID();
+          const insertVersionId = existingRun.rows[0]?.flow_version_id ?? flow.active_version_id;
+          if (!insertVersionId) return { kind: 'skipped' as const };
+          const inserted = await client.query<{ id: string; flow_version_id: string; trigger_payload_json: unknown; person_key: string | null; cancel_on_withdrawal: boolean }>(
+            `INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,person_key,cancel_on_withdrawal)
+             VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10)
+             ON CONFLICT (org_id,workflow_id) DO UPDATE
+               SET run_id=EXCLUDED.run_id,
+                   status='pending',
+                   started_at=now(),
+                   finished_at=NULL,
+                   error_summary=NULL
+               WHERE fl_runs.status = 'start_failed'
+                  OR (fl_runs.status = 'pending' AND fl_runs.started_at <= now() - interval '60 seconds')
+             RETURNING id,flow_version_id,trigger_payload_json,person_key,cancel_on_withdrawal`,
+            [id, ingress.orgId, flow.id, insertVersionId, workflowId, `pending:${id}`, eventId, JSON.stringify(event), personKey(event) ?? null, Boolean(flow.definition_json && cancelOnWithdrawal(flow.definition_json))],
+          );
+          if (!inserted.rows[0]) {
+            const currentRun = await client.query<{ status: string }>('SELECT status FROM fl_runs WHERE workflow_id=$1', [workflowId]);
+            if (currentRun.rows[0]?.status === 'pending') return { kind: 'in_progress' as const, slug: flow.slug, workflowId };
+            return { kind: 'duplicate' as const, slug: flow.slug, workflowId };
+          }
+          const row = inserted.rows[0];
+          if (!existingRun.rows[0]) {
+            await consumeRunQuota(client, ingress.orgId, deps.nowSec?.() ?? Math.floor(Date.now() / 1000), { excludeRunId: row.id });
+          }
+          const effectiveVersionId = row.flow_version_id;
+          let effectiveDefinition = effectiveVersionId === flow.active_version_id ? flow.definition_json : null;
+          if (!effectiveDefinition) {
+            const pinned = await client.query<{ definition_json: ObjectValue }>('SELECT definition_json FROM fl_flow_versions WHERE flow_id=$1 AND id=$2', [flow.id, effectiveVersionId]);
+            effectiveDefinition = pinned.rows[0]?.definition_json ?? null;
+          }
+          if (!effectiveDefinition) return { kind: 'skipped' as const };
+          const storedEvent = object(row.trigger_payload_json) ? row.trigger_payload_json : event;
+          const subflows = await resolveSubflowSnapshots(client, effectiveDefinition);
+          return {
+            kind: 'claimed' as const, id: row.id, workflowId,
+            flowId: flow.id, slug: flow.slug, versionId: effectiveVersionId, definition: effectiveDefinition, subflows,
+            event: storedEvent, person: row.person_key ?? personKey(storedEvent), cancel: row.cancel_on_withdrawal,
+          };
+        });
+      } catch (error) {
+        if (error instanceof QuotaExceededError) {
+          quotaFailure ??= error;
+          continue;
         }
-        const id = randomUUID();
-        const insertVersionId = existingRun.rows[0]?.flow_version_id ?? flow.active_version_id;
-        if (!insertVersionId) return { kind: 'skipped' as const };
-        const inserted = await client.query<{ id: string; flow_version_id: string; trigger_payload_json: unknown; person_key: string | null; cancel_on_withdrawal: boolean }>(
-          `INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,person_key,cancel_on_withdrawal)
-           VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10)
-           ON CONFLICT (org_id,workflow_id) DO UPDATE
-             SET run_id=EXCLUDED.run_id,
-                 status='pending',
-                 started_at=now(),
-                 finished_at=NULL,
-                 error_summary=NULL
-             WHERE fl_runs.status = 'start_failed'
-                OR (fl_runs.status = 'pending' AND fl_runs.started_at <= now() - interval '60 seconds')
-           RETURNING id,flow_version_id,trigger_payload_json,person_key,cancel_on_withdrawal`,
-          [id, ingress.orgId, flow.id, insertVersionId, workflowId, `pending:${id}`, eventId, JSON.stringify(event), personKey(event) ?? null, Boolean(flow.definition_json && cancelOnWithdrawal(flow.definition_json))],
-        );
-        if (!inserted.rows[0]) {
-          const currentRun = await client.query<{ status: string }>('SELECT status FROM fl_runs WHERE workflow_id=$1', [workflowId]);
-          if (currentRun.rows[0]?.status === 'pending') return { kind: 'in_progress' as const, slug: flow.slug, workflowId };
-          return { kind: 'duplicate' as const, slug: flow.slug, workflowId };
-        }
-        const row = inserted.rows[0];
-        const effectiveVersionId = row.flow_version_id;
-        let effectiveDefinition = effectiveVersionId === flow.active_version_id ? flow.definition_json : null;
-        if (!effectiveDefinition) {
-          const pinned = await client.query<{ definition_json: ObjectValue }>('SELECT definition_json FROM fl_flow_versions WHERE flow_id=$1 AND id=$2', [flow.id, effectiveVersionId]);
-          effectiveDefinition = pinned.rows[0]?.definition_json ?? null;
-        }
-        if (!effectiveDefinition) return { kind: 'skipped' as const };
-        const storedEvent = object(row.trigger_payload_json) ? row.trigger_payload_json : event;
-        const subflows = await resolveSubflowSnapshots(client, effectiveDefinition);
-        return {
-          kind: 'claimed' as const, id: row.id, workflowId,
-          flowId: flow.id, slug: flow.slug, versionId: effectiveVersionId, definition: effectiveDefinition, subflows,
-          event: storedEvent, person: row.person_key ?? personKey(storedEvent), cancel: row.cancel_on_withdrawal,
-        };
-      });
+        throw error;
+      }
       if (claim.kind === 'skipped') continue;
       if (claim.kind === 'in_progress') { failures.push({ flow_slug: claim.slug, workflow_id: claim.workflowId, error: 'delivery_in_progress' }); continue; }
       if (claim.kind === 'duplicate') { duplicates.push({ flow_slug: claim.slug, workflow_id: claim.workflowId }); continue; }
@@ -1267,6 +1413,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     }
     if (failures.length > 0) {
       return c.json({ ok: false, status: 'retryable_error', event_id: eventId, started, duplicates, failures }, 503);
+    }
+    if (quotaFailure) {
+      return quotaExceededResponse(quotaFailure);
     }
     return c.json({ ...(signalled ? { ok: true, signalled } : {}), status: started.length ? 'accepted' : duplicates.length ? 'duplicate' : 'ignored', event_id: eventId, started, duplicates }, 202);
   });
@@ -1339,9 +1488,15 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       const subflows = await resolveSubflowSnapshots(client, source.definition_json);
       const id = randomUUID(); const workflowId = `${identity.orgId}:${source.slug}:replay:${run.id}:${body.fromNodeId}:${randomUUID()}`;
       const auditPayload = { ...(object(run.trigger_payload_json) ? run.trigger_payload_json : {}), _replayAudit: { actorId: identity.actorId, orgRole: identity.orgRole, sourceRunId: run.id, fromNodeId: body.fromNodeId, overridePolicy: body.overridePolicy === true, blockedNodes } };
-      await client.query("INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,person_key,cancel_on_withdrawal,is_error_handler) VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,$11)", [id, identity.orgId, run.flow_id, run.flow_version_id, workflowId, `pending:${id}`, run.trigger_event_id, JSON.stringify(auditPayload), run.person_key ?? null, Boolean(run.cancel_on_withdrawal), Boolean(run.is_error_handler)]);
+      await consumeRunQuota(client, identity.orgId, deps.nowSec?.() ?? Math.floor(Date.now() / 1000));
+      await client.query("INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,person_key,cancel_on_withdrawal,is_error_handler,is_embedded_child) VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,$11,FALSE)", [id, identity.orgId, run.flow_id, run.flow_version_id, workflowId, `pending:${id}`, run.trigger_event_id, JSON.stringify(auditPayload), run.person_key ?? null, Boolean(run.cancel_on_withdrawal), Boolean(run.is_error_handler)]);
+      await recordAuditEvent(client, { orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'admin', action: 'run.replayed', resourceType: 'run', resourceId: id, summary: `Replayed run ${run.id} from ${body.fromNodeId}`, metadata: { source_run_id: run.id, from_node_id: body.fromNodeId, override_policy: body.overridePolicy === true, blocked_nodes: blockedNodes } });
       return { kind: 'claimed' as const, id, workflowId, slug: source.slug, definition: source.definition_json, subflows, flowId: run.flow_id as string, versionId: run.flow_version_id as string, event: object(run.trigger_payload_json) ? run.trigger_payload_json : {}, eventId: typeof run.trigger_event_id === 'string' ? run.trigger_event_id : id, seededSteps, personKey: typeof run.person_key === 'string' ? run.person_key : undefined, cancelOnWithdrawal: Boolean(run.cancel_on_withdrawal) };
+    }).catch((error: unknown) => {
+      if (error instanceof QuotaExceededError) return { kind: 'quota_exceeded' as const, error };
+      throw error;
     });
+    if (claim.kind === 'quota_exceeded') return quotaExceededResponse(claim.error);
     if (claim.kind === 'missing') return c.json({ ok: false, error: 'not_found' }, 404);
     if (claim.kind === 'embedded') return c.json({ ok: false, error: 'embedded_child_replay_unsupported' }, 422);
     if (claim.kind === 'invalid') return c.json({ ok: false, error: 'invalid_replay_node' }, 422);
@@ -1504,6 +1659,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         }
       }
       let savedStep: ObjectValue | undefined;
+      let savedCount = 0;
       let failure: { nodeId: string; summary: string | null } | undefined;
       let lockedRunStatus: string | undefined;
       for (const { body: record, nodeId, attempt } of records) {
@@ -1528,6 +1684,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           return { terminal: true as const, step: existing.rows[0] };
         }
         savedStep = step.rows[0];
+        savedCount++;
         if (record.run_status === undefined && record.run_finished_at === undefined && record.run_error_summary === undefined) continue;
         const runTerminal = record.run_status === 'succeeded' || record.run_status === 'failed' || record.run_status === 'cancelled';
         const finishedAt = record.run_finished_at ?? (runTerminal ? record.finished_at : null) ?? null;
@@ -1555,6 +1712,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             failure = { nodeId, summary: updated.rows[0].error_summary ?? (typeof record.error_summary === 'string' ? record.error_summary : null) };
           }
         }
+      }
+      if (savedCount > 0) {
+        await recordStepUsage(client, orgId, savedCount, deps.nowSec?.() ?? Math.floor(Date.now() / 1000));
       }
       let errorLaunch: StartWorkflowRequest | null = null;
       if (failure) {

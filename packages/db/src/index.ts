@@ -30,9 +30,10 @@ export async function withOrgTx<T>(pool: Pool, orgId: string, fn: (client: OrgSc
 }
 
 export async function applyControlPlaneSchema(adminPool: Pool, options: { appRole?: string; appPassword: string }): Promise<void> {
-  const [schema, runtime, setup] = await Promise.all([
+  const [schema, runtime, phase4, setup] = await Promise.all([
     readFile(new URL('../../../sql/0001_init.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/0002_phase1_runtime.sql', import.meta.url), 'utf8'),
+    readFile(new URL('../../../sql/0003_phase4_quotas_audit.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/setup-app-role.sql', import.meta.url), 'utf8'),
   ]);
   const client = await adminPool.connect();
@@ -42,6 +43,7 @@ export async function applyControlPlaneSchema(adminPool: Pool, options: { appRol
     await client.query("SELECT pg_advisory_xact_lock(hashtextextended('archway-flows:schema-bootstrap', 0))");
     await client.query(schema);
     await client.query(runtime);
+    await client.query(phase4);
     await client.query("SELECT set_config('flows.app_role', $1, true), set_config('flows.app_password', $2, true)", [options.appRole ?? 'flows_app', options.appPassword]);
     await client.query(setup);
     await client.query('COMMIT');
@@ -81,6 +83,18 @@ export interface StateKvRow { org_id: string; namespace: string; key: string; va
 export interface DedupeKeyRow { org_id: string; scope: string; dedupe_key: string; metadata_json: unknown; created_at: Date; expires_at: Date | null }
 export interface PinnedDataRow { org_id: string; flow_id: string; node_id: string; payload_json: unknown; updated_by: string; updated_at: Date }
 export interface ConfigRevisionRow { id: string; org_id: string; revision: string; plan_hash: string; content_sha256: string; snapshot_json: unknown; applied_by: string; applied_at: Date }
+export interface OrgQuotaRow { org_id: string; max_runs_per_day: number; max_runs_per_month: number; max_steps_per_month: number; max_concurrent_runs: number; updated_by: string; updated_at: Date }
+export interface UsageMeterRow { org_id: string; period_kind: 'day' | 'month'; period_key: string; runs_started: number; steps_recorded: number; updated_at: Date }
+export interface AuditLogRow { id: string; org_id: string; actor_id: string; actor_role: string; action: string; resource_type: string; resource_id: string; summary: string | null; metadata_json: unknown; created_at: Date }
+
+function parseSafeInt(value: unknown): number {
+  if (typeof value === 'number') return value;
+  if (typeof value === 'string' && /^-?\d+$/.test(value)) {
+    const parsed = Number(value);
+    if (Number.isSafeInteger(parsed)) return parsed;
+  }
+  return Number(value);
+}
 
 class Repository<Row extends QueryResultRow> {
   constructor(protected readonly client: OrgScopedClient, private readonly table: string, private readonly columns: readonly (keyof Row & string)[]) {}
@@ -121,3 +135,16 @@ export class StateKvRepository extends Repository<StateKvRow> { constructor(clie
 export class DedupeKeysRepository extends Repository<DedupeKeyRow> { constructor(client: OrgScopedClient) { super(client, 'fl_dedupe_keys', ['org_id','scope','dedupe_key','metadata_json','created_at','expires_at']); } }
 export class PinnedDataRepository extends Repository<PinnedDataRow> { constructor(client: OrgScopedClient) { super(client, 'fl_pinned_data', ['org_id','flow_id','node_id','payload_json','updated_by','updated_at']); } }
 export class ConfigRevisionsRepository extends Repository<ConfigRevisionRow> { constructor(client: OrgScopedClient) { super(client, 'fl_config_revisions', ['id','org_id','revision','plan_hash','content_sha256','snapshot_json','applied_by','applied_at']); } }
+export class OrgQuotasRepository extends Repository<OrgQuotaRow> {
+  constructor(client: OrgScopedClient) { super(client, 'fl_org_quotas', ['org_id','max_runs_per_day','max_runs_per_month','max_steps_per_month','max_concurrent_runs','updated_by','updated_at']); }
+  private normalize(row: OrgQuotaRow): OrgQuotaRow { return { ...row, max_steps_per_month: parseSafeInt(row.max_steps_per_month) }; }
+  override async list(): Promise<OrgQuotaRow[]> { return (await super.list()).map(row => this.normalize(row)); }
+  override async insert(values: Partial<OrgQuotaRow>): Promise<OrgQuotaRow> { return this.normalize(await super.insert(values)); }
+}
+export class UsageMetersRepository extends Repository<UsageMeterRow> {
+  constructor(client: OrgScopedClient) { super(client, 'fl_usage_meters', ['org_id','period_kind','period_key','runs_started','steps_recorded','updated_at']); }
+  private normalize(row: UsageMeterRow): UsageMeterRow { return { ...row, runs_started: parseSafeInt(row.runs_started), steps_recorded: parseSafeInt(row.steps_recorded) }; }
+  override async list(): Promise<UsageMeterRow[]> { return (await super.list()).map(row => this.normalize(row)); }
+  override async insert(values: Partial<UsageMeterRow>): Promise<UsageMeterRow> { return this.normalize(await super.insert(values)); }
+}
+export class AuditLogRepository extends Repository<AuditLogRow> { constructor(client: OrgScopedClient) { super(client, 'fl_audit_log', ['id','org_id','actor_id','actor_role','action','resource_type','resource_id','summary','metadata_json','created_at']); } }

@@ -1,0 +1,349 @@
+import { randomUUID } from 'node:crypto';
+import type { PoolClient } from 'pg';
+import { scanRawSecrets } from '@archwayai/flows-config';
+import type { AuthIdentity } from './auth.js';
+
+export interface OrgQuota {
+  readonly max_runs_per_day: number;
+  readonly max_runs_per_month: number;
+  readonly max_steps_per_month: number;
+  readonly max_concurrent_runs: number;
+}
+
+export const DEFAULT_ORG_QUOTA: OrgQuota = {
+  max_runs_per_day: 10_000,
+  max_runs_per_month: 250_000,
+  max_steps_per_month: 5_000_000,
+  max_concurrent_runs: 250,
+};
+
+export type QuotaMetric =
+  | 'max_runs_per_day'
+  | 'max_runs_per_month'
+  | 'max_steps_per_month'
+  | 'max_concurrent_runs';
+
+export class QuotaExceededError extends Error {
+  constructor(
+    public readonly metric: QuotaMetric,
+    public readonly limit: number,
+    public readonly current: number,
+  ) {
+    super(`Organization quota exceeded for ${metric}`);
+    this.name = 'QuotaExceededError';
+  }
+}
+
+export function canAuthor(identity: AuthIdentity): boolean {
+  return (
+    (identity.orgRole === 'owner' || identity.orgRole === 'admin' || identity.orgRole === 'editor') &&
+    identity.scopes?.includes('flows:write') === true
+  );
+}
+
+export function canAdminWrite(identity: AuthIdentity): boolean {
+  return (
+    (identity.orgRole === 'owner' || identity.orgRole === 'admin') &&
+    identity.scopes?.includes('flows:write') === true
+  );
+}
+
+export function canExportAudit(identity: AuthIdentity): boolean {
+  return (
+    (identity.orgRole === 'owner' || identity.orgRole === 'admin') &&
+    (identity.scopes?.includes('flows:read') === true || identity.scopes?.includes('flows:write') === true)
+  );
+}
+
+function toSafeNumber(value: unknown, fallback = 0): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && /^-?\d+$/.test(value)) {
+    const parsed = Number(value);
+    if (Number.isSafeInteger(parsed)) return parsed;
+  }
+  return fallback;
+}
+
+export function utcPeriodKeys(nowSec: number): { day: string; month: string } {
+  const iso = new Date(nowSec * 1000).toISOString();
+  return { day: iso.slice(0, 10), month: iso.slice(0, 7) };
+}
+
+export function validateQuotaUpdate(
+  input: unknown,
+  current: OrgQuota,
+): { ok: true; quota: OrgQuota } | { ok: false; error: string } {
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+    return { ok: false, error: 'Invalid quota payload' };
+  }
+  const body = input as Record<string, unknown>;
+  const allowedKeys = new Set([
+    'max_runs_per_day',
+    'max_runs_per_month',
+    'max_steps_per_month',
+    'max_concurrent_runs',
+  ]);
+  const keys = Object.keys(body);
+  if (keys.length === 0 || keys.some(k => !allowedKeys.has(k))) {
+    return { ok: false, error: 'Invalid quota fields' };
+  }
+  const checkInt = (field: QuotaMetric, min: number, max: number): number | null => {
+    const raw = body[field];
+    if (raw === undefined) return current[field];
+    if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < min || raw > max) return null;
+    return raw;
+  };
+  const max_runs_per_day = checkInt('max_runs_per_day', 0, 100_000_000);
+  const max_runs_per_month = checkInt('max_runs_per_month', 0, 1_000_000_000);
+  const max_steps_per_month = checkInt('max_steps_per_month', 0, 1_000_000_000_000);
+  const max_concurrent_runs = checkInt('max_concurrent_runs', 1, 100_000);
+  if (
+    max_runs_per_day === null ||
+    max_runs_per_month === null ||
+    max_steps_per_month === null ||
+    max_concurrent_runs === null
+  ) {
+    return { ok: false, error: 'Quota values out of bounds' };
+  }
+  return {
+    ok: true,
+    quota: {
+      max_runs_per_day,
+      max_runs_per_month,
+      max_steps_per_month,
+      max_concurrent_runs,
+    },
+  };
+}
+
+export async function readOrgQuota(
+  client: PoolClient,
+): Promise<{ quota: OrgQuota; is_default: boolean; updated_by: string | null; updated_at: string | null }> {
+  const res = await client.query<{
+    max_runs_per_day: number;
+    max_runs_per_month: number;
+    max_steps_per_month: number | string;
+    max_concurrent_runs: number;
+    updated_by: string;
+    updated_at: Date | string;
+  }>('SELECT max_runs_per_day,max_runs_per_month,max_steps_per_month,max_concurrent_runs,updated_by,updated_at FROM fl_org_quotas LIMIT 1');
+  const row = res.rows[0];
+  if (!row) {
+    return { quota: DEFAULT_ORG_QUOTA, is_default: true, updated_by: null, updated_at: null };
+  }
+  return {
+    quota: {
+      max_runs_per_day: toSafeNumber(row.max_runs_per_day, DEFAULT_ORG_QUOTA.max_runs_per_day),
+      max_runs_per_month: toSafeNumber(row.max_runs_per_month, DEFAULT_ORG_QUOTA.max_runs_per_month),
+      max_steps_per_month: toSafeNumber(row.max_steps_per_month, DEFAULT_ORG_QUOTA.max_steps_per_month),
+      max_concurrent_runs: toSafeNumber(row.max_concurrent_runs, DEFAULT_ORG_QUOTA.max_concurrent_runs),
+    },
+    is_default: false,
+    updated_by: row.updated_by,
+    updated_at: row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at),
+  };
+}
+
+export async function consumeRunQuota(
+  client: PoolClient,
+  orgId: string,
+  nowSec: number,
+  options?: { excludeRunId?: string },
+): Promise<void> {
+  await client.query("SELECT pg_advisory_xact_lock(hashtextextended('flows-quota:' || $1, 0))", [orgId]);
+  const { quota } = await readOrgQuota(client);
+  const { day, month } = utcPeriodKeys(nowSec);
+  const activeRes = options?.excludeRunId
+    ? await client.query<{ active: number | string }>(
+        "SELECT COUNT(*)::integer AS active FROM fl_runs WHERE status IN ('pending','queued','running','waiting','waiting_approval') AND id <> $1",
+        [options.excludeRunId],
+      )
+    : await client.query<{ active: number | string }>(
+        "SELECT COUNT(*)::integer AS active FROM fl_runs WHERE status IN ('pending','queued','running','waiting','waiting_approval')",
+      );
+  const active = toSafeNumber(activeRes.rows[0]?.active, 0);
+  if (active >= quota.max_concurrent_runs) {
+    throw new QuotaExceededError('max_concurrent_runs', quota.max_concurrent_runs, active);
+  }
+  const meterRes = await client.query<{ period_kind: string; runs_started: number | string; steps_recorded: number | string }>(
+    "SELECT period_kind,runs_started,steps_recorded FROM fl_usage_meters WHERE (period_kind='day' AND period_key=$1) OR (period_kind='month' AND period_key=$2) ORDER BY period_kind FOR UPDATE",
+    [day, month],
+  );
+  const dayRow = meterRes.rows.find(r => r.period_kind === 'day');
+  const monthRow = meterRes.rows.find(r => r.period_kind === 'month');
+  const dayRuns = toSafeNumber(dayRow?.runs_started, 0);
+  const monthRuns = toSafeNumber(monthRow?.runs_started, 0);
+  const monthSteps = toSafeNumber(monthRow?.steps_recorded, 0);
+  if (dayRuns >= quota.max_runs_per_day) {
+    throw new QuotaExceededError('max_runs_per_day', quota.max_runs_per_day, dayRuns);
+  }
+  if (monthRuns >= quota.max_runs_per_month) {
+    throw new QuotaExceededError('max_runs_per_month', quota.max_runs_per_month, monthRuns);
+  }
+  if (monthSteps >= quota.max_steps_per_month) {
+    throw new QuotaExceededError('max_steps_per_month', quota.max_steps_per_month, monthSteps);
+  }
+  for (const [kind, key] of [['day', day], ['month', month]] as const) {
+    await client.query(
+      `INSERT INTO fl_usage_meters (org_id,period_kind,period_key,runs_started,steps_recorded,updated_at)
+       VALUES ($1,$2,$3,1,0,now())
+       ON CONFLICT (org_id,period_kind,period_key) DO UPDATE
+         SET runs_started=fl_usage_meters.runs_started + 1, updated_at=now()`,
+      [orgId, kind, key],
+    );
+  }
+}
+
+export async function recordStepUsage(
+  client: PoolClient,
+  orgId: string,
+  stepCount: number,
+  nowSec: number,
+): Promise<void> {
+  if (!Number.isSafeInteger(stepCount) || stepCount <= 0) return;
+  const { day, month } = utcPeriodKeys(nowSec);
+  for (const [kind, key] of [['day', day], ['month', month]] as const) {
+    await client.query(
+      `INSERT INTO fl_usage_meters (org_id,period_kind,period_key,runs_started,steps_recorded,updated_at)
+       VALUES ($1,$2,$3,0,$4,now())
+       ON CONFLICT (org_id,period_kind,period_key) DO UPDATE
+         SET steps_recorded=fl_usage_meters.steps_recorded + EXCLUDED.steps_recorded, updated_at=now()`,
+      [orgId, kind, key, stepCount],
+    );
+  }
+}
+
+export async function readUsageSummary(client: PoolClient, nowSec: number, days: number) {
+  const { quota, is_default } = await readOrgQuota(client);
+  const { day, month } = utcPeriodKeys(nowSec);
+  const activeRes = await client.query<{ active: number | string }>(
+    "SELECT COUNT(*)::integer AS active FROM fl_runs WHERE status IN ('pending','queued','running','waiting','waiting_approval')",
+  );
+  const currentRes = await client.query<{ period_kind: string; runs_started: number | string; steps_recorded: number | string }>(
+    "SELECT period_kind,runs_started,steps_recorded FROM fl_usage_meters WHERE (period_kind='day' AND period_key=$1) OR (period_kind='month' AND period_key=$2)",
+    [day, month],
+  );
+  const historyRes = await client.query<{ period_key: string; runs_started: number | string; steps_recorded: number | string }>(
+    "SELECT period_key,runs_started,steps_recorded FROM fl_usage_meters WHERE period_kind='day' ORDER BY period_key DESC LIMIT $1",
+    [days],
+  );
+  const dayRow = currentRes.rows.find(r => r.period_kind === 'day');
+  const monthRow = currentRes.rows.find(r => r.period_kind === 'month');
+  return {
+    period_day: day,
+    period_month: month,
+    active_runs: toSafeNumber(activeRes.rows[0]?.active, 0),
+    day: {
+      runs_started: toSafeNumber(dayRow?.runs_started, 0),
+      steps_recorded: toSafeNumber(dayRow?.steps_recorded, 0),
+    },
+    month: {
+      runs_started: toSafeNumber(monthRow?.runs_started, 0),
+      steps_recorded: toSafeNumber(monthRow?.steps_recorded, 0),
+    },
+    quotas: quota,
+    quotas_default: is_default,
+    daily_history: historyRes.rows.map(row => ({
+      day: row.period_key,
+      runs_started: toSafeNumber(row.runs_started, 0),
+      steps_recorded: toSafeNumber(row.steps_recorded, 0),
+    })),
+  };
+}
+
+export interface AuditEventInput {
+  readonly orgId: string;
+  readonly actorId: string;
+  readonly actorRole: string;
+  readonly action: string;
+  readonly resourceType: string;
+  readonly resourceId: string;
+  readonly summary?: string;
+  readonly metadata?: Record<string, unknown>;
+}
+
+export async function recordAuditEvent(client: PoolClient, event: AuditEventInput): Promise<void> {
+  const safeMetadata = event.metadata && scanRawSecrets(event.metadata).length === 0 ? event.metadata : {};
+  const safeSummary =
+    typeof event.summary === 'string' && scanRawSecrets(event.summary).length === 0
+      ? event.summary.slice(0, 500)
+      : null;
+  await client.query(
+    `INSERT INTO fl_audit_log (id,org_id,actor_id,actor_role,action,resource_type,resource_id,summary,metadata_json)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+    [
+      randomUUID(),
+      event.orgId,
+      event.actorId,
+      event.actorRole,
+      event.action,
+      event.resourceType,
+      event.resourceId,
+      safeSummary,
+      JSON.stringify(safeMetadata),
+    ],
+  );
+}
+
+export interface AuditExportQuery {
+  readonly since?: string;
+  readonly until?: string;
+  readonly action?: string;
+  readonly limit: number;
+}
+
+export interface AuditExportEntry {
+  readonly id: string;
+  readonly org_id: string;
+  readonly actor_id: string;
+  readonly actor_role: string;
+  readonly action: string;
+  readonly resource_type: string;
+  readonly resource_id: string;
+  readonly summary: string | null;
+  readonly metadata_json: unknown;
+  readonly created_at: string;
+}
+
+export async function queryAuditLog(
+  client: PoolClient,
+  filter: AuditExportQuery,
+): Promise<AuditExportEntry[]> {
+  const res = await client.query<{
+    id: string;
+    org_id: string;
+    actor_id: string;
+    actor_role: string;
+    action: string;
+    resource_type: string;
+    resource_id: string;
+    summary: string | null;
+    metadata_json: unknown;
+    created_at: Date | string;
+  }>(
+    `SELECT id,org_id,actor_id,actor_role,action,resource_type,resource_id,summary,metadata_json,created_at
+     FROM fl_audit_log
+     WHERE ($1::timestamptz IS NULL OR created_at >= $1::timestamptz)
+       AND ($2::timestamptz IS NULL OR created_at <= $2::timestamptz)
+       AND ($3::text IS NULL OR action = $3)
+     ORDER BY created_at DESC, id DESC
+     LIMIT $4`,
+    [filter.since ?? null, filter.until ?? null, filter.action ?? null, filter.limit],
+  );
+  return res.rows.map(row => ({
+    id: row.id,
+    org_id: row.org_id,
+    actor_id: row.actor_id,
+    actor_role: row.actor_role,
+    action: row.action,
+    resource_type: row.resource_type,
+    resource_id: row.resource_id,
+    summary: row.summary,
+    metadata_json: row.metadata_json,
+    created_at: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
+  }));
+}
+
+export function formatAuditNdjson(entries: readonly AuditExportEntry[]): string {
+  return entries.map(entry => JSON.stringify(entry)).join('\n') + (entries.length > 0 ? '\n' : '');
+}

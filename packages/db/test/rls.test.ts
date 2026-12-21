@@ -8,7 +8,7 @@ import { applyControlPlaneSchema, assertNonPrivilegedRuntimeRole, createPool, lo
 const url = process.env.FLOWS_TEST_DATABASE_URL ?? process.env.DATABASE_URL ?? 'postgres://flows_admin:flows_dev_password@127.0.0.1:15439/archway_flows_dev';
 const password = process.env.FLOWS_TEST_APP_PASSWORD ?? 'flows_test_app_password_2026';
 const required = process.env.FLOWS_REQUIRE_PG === '1' || Boolean(process.env.FLOWS_TEST_DATABASE_URL);
-const tables = ['fl_flows', 'fl_flow_versions', 'fl_trigger_subscriptions', 'fl_runs', 'fl_run_steps', 'fl_state_kv', 'fl_dedupe_keys', 'fl_pinned_data', 'fl_config_revisions'];
+const tables = ['fl_flows', 'fl_flow_versions', 'fl_trigger_subscriptions', 'fl_runs', 'fl_run_steps', 'fl_state_kv', 'fl_dedupe_keys', 'fl_pinned_data', 'fl_config_revisions', 'fl_org_quotas', 'fl_usage_meters', 'fl_audit_log'];
 
 test('Postgres 18 enforces tenant isolation and immutable records', async (t) => {
   const admin = createPool(url, { connectionTimeoutMillis: 2000 });
@@ -45,7 +45,7 @@ test('Postgres 18 enforces tenant isolation and immutable records', async (t) =>
       const suffix = randomUUID().replaceAll('-', '');
       const orgA = `a_${suffix}`;
       const orgB = `b_${suffix}`;
-      const ids = (org: string) => ({ flow: `f_${org}`, version: `v_${org}`, sub: `s_${org}`, run: `r_${org}`, step: `st_${org}`, rev: `c_${org}`, token: `hash_${org}` });
+      const ids = (org: string) => ({ flow: `f_${org}`, version: `v_${org}`, sub: `s_${org}`, run: `r_${org}`, step: `st_${org}`, rev: `c_${org}`, audit: `au_${org}`, token: `hash_${org}` });
       async function seed(org: string) {
         const id = ids(org);
         await withOrgTx(pool, org, async (c) => {
@@ -63,6 +63,9 @@ test('Postgres 18 enforces tenant isolation and immutable records', async (t) =>
           await c.query("INSERT INTO fl_dedupe_keys (org_id,scope,dedupe_key) VALUES ($1,'scope','key')", [org]);
           await c.query("INSERT INTO fl_pinned_data (org_id,flow_id,node_id,payload_json,updated_by) VALUES ($1,$2,'node','{}','test')", [org, id.flow]);
           await c.query("INSERT INTO fl_config_revisions (id,org_id,revision,plan_hash,content_sha256,snapshot_json,applied_by) VALUES ($1,$2,'rev','plan','sha','{}','test')", [id.rev, org]);
+          await c.query("INSERT INTO fl_org_quotas (org_id,max_runs_per_day,max_runs_per_month,max_steps_per_month,max_concurrent_runs,updated_by) VALUES ($1,100,1000,10000,10,'test')", [org]);
+          await c.query("INSERT INTO fl_usage_meters (org_id,period_kind,period_key,runs_started,steps_recorded) VALUES ($1,'day','2026-12-20',1,5)", [org]);
+          await c.query("INSERT INTO fl_audit_log (id,org_id,actor_id,actor_role,action,resource_type,resource_id,summary,metadata_json) VALUES ($1,$2,'actor','admin','flow.created','flow',$3,'created','{}')", [id.audit, org, id.flow]);
         });
       }
       // Hold a fresh connection before any transaction assigns this custom GUC.
@@ -93,6 +96,9 @@ test('Postgres 18 enforces tenant isolation and immutable records', async (t) =>
         ['fl_dedupe_keys', "(org_id,scope,dedupe_key) VALUES ($1,'missing','key')", [orgB]],
         ['fl_pinned_data', "(org_id,flow_id,node_id,payload_json,updated_by) VALUES ($1,$2,'missing','{}','test')", [orgB,b.flow]],
         ['fl_config_revisions', "(id,org_id,revision,plan_hash,content_sha256,snapshot_json,applied_by) VALUES ('missing_rev',$1,'rev','plan','sha','{}','test')", [orgB]],
+        ['fl_org_quotas', "(org_id,updated_by) VALUES ($1,'test')", [orgB]],
+        ['fl_usage_meters', "(org_id,period_kind,period_key) VALUES ($1,'day','2026-12-21')", [orgB]],
+        ['fl_audit_log', "(id,org_id,actor_id,actor_role,action,resource_type,resource_id) VALUES ('missing_au',$1,'actor','admin','flow.created','flow','f')", [orgB]],
       ];
       for (const setting of [null, '', '   ']) {
         const client = unscoped;
@@ -135,13 +141,13 @@ test('Postgres 18 enforces tenant isolation and immutable records', async (t) =>
         assert.ok(visibleRuns.every(run => run.org_id === orgA));
         for (const table of tables) {
           assert.equal((await c.query(`SELECT * FROM ${table} WHERE org_id=$1`, [orgB])).rowCount, 0, table);
-          if (!['fl_flow_versions', 'fl_config_revisions'].includes(table)) {
+          if (!['fl_flow_versions', 'fl_config_revisions', 'fl_audit_log'].includes(table)) {
             assert.equal((await c.query(`UPDATE ${table} SET org_id=org_id WHERE org_id=$1`, [orgB])).rowCount, 0, table);
             assert.equal((await c.query(`DELETE FROM ${table} WHERE org_id=$1`, [orgB])).rowCount, 0, table);
           }
         }
       });
-      for (const table of ['fl_flow_versions', 'fl_config_revisions']) {
+      for (const table of ['fl_flow_versions', 'fl_config_revisions', 'fl_audit_log']) {
         for (const verb of ['UPDATE', 'DELETE']) {
           await assert.rejects(withOrgTx(pool, orgA, (c) => c.query(verb === 'UPDATE' ? `UPDATE ${table} SET org_id=org_id` : `DELETE FROM ${table}`)), /permission denied/);
           await assert.rejects(withOrgTx(pool, orgA, (c) => c.query(verb === 'UPDATE' ? `UPDATE ${table} SET org_id=org_id WHERE org_id=$1` : `DELETE FROM ${table} WHERE org_id=$1`, [orgB])), /permission denied/);
@@ -151,7 +157,7 @@ test('Postgres 18 enforces tenant isolation and immutable records', async (t) =>
         // The version table is referenced by other tables, so PostgreSQL rejects
         // TRUNCATE before firing its trigger unless referencing tables are included.
         // Inspect its trigger instead of issuing a multi-table destructive command.
-        if (table === 'fl_config_revisions') {
+        if (table === 'fl_config_revisions' || table === 'fl_audit_log') {
           const adminClient = await admin.connect();
           try {
             await adminClient.query('BEGIN');
@@ -222,7 +228,8 @@ test('bootstrap applies migrations before refreshing app role grants in one tran
   assert.equal(statements[0], 'BEGIN');
   const schemaIndex = statements.findIndex(sql => sql.includes('CREATE TABLE IF NOT EXISTS public.fl_runs'));
   const migrationIndex = statements.findIndex(sql => sql.includes('idx_fl_runs_active_person_withdrawal'));
+  const phase4Index = statements.findIndex(sql => sql.includes('CREATE TABLE IF NOT EXISTS public.fl_audit_log'));
   const setupIndex = statements.findIndex(sql => sql.includes('flows.app_password') && !sql.startsWith('SELECT set_config'));
-  assert.ok(schemaIndex > 0 && migrationIndex > schemaIndex && setupIndex > migrationIndex);
+  assert.ok(schemaIndex > 0 && migrationIndex > schemaIndex && phase4Index > migrationIndex && setupIndex > phase4Index);
   assert.equal(statements.at(-1), 'COMMIT');
 });
