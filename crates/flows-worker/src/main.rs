@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, env};
+use std::{collections::BTreeMap, env, time::Duration};
 
 use flows_worker::{
     activities::HttpAgentExecutor,
@@ -23,6 +23,26 @@ fn setting(name: &str, fallback: &str) -> String {
 
 fn optional_seconds(name: &str) -> Result<Option<u64>, std::num::ParseIntError> {
     env::var(name).ok().map(|s| s.parse()).transpose()
+}
+
+fn worker_services(
+    threads: Option<&str>,
+    cache_ttl_sec: Option<u64>,
+) -> Result<WorkerServices, Error> {
+    let worker_threads = threads
+        .map(|value| {
+            value
+                .parse::<usize>()
+                .ok()
+                .filter(|count| (1..=64).contains(count))
+                .ok_or("ARCHWAY_FLOWS_WORKER_THREADS must be an integer from 1 to 64")
+        })
+        .transpose()?;
+    Ok(WorkerServices {
+        worker_threads,
+        connect_schema_cache_ttl: Some(Duration::from_secs(cache_ttl_sec.unwrap_or(0))),
+        ..WorkerServices::default()
+    })
 }
 
 #[derive(Deserialize)]
@@ -92,16 +112,10 @@ async fn main() -> Result<(), Error> {
         env::var("ARCHWAY_FLOWS_SINGLE_TENANT_DEV").as_deref() == Ok("1"),
         required,
     )?;
-    let mut services = WorkerServices {
-        worker_threads: env::var("ARCHWAY_FLOWS_WORKER_THREADS")
-            .ok()
-            .map(|s| s.parse())
-            .transpose()?,
-        connect_schema_cache_ttl: Some(std::time::Duration::from_secs(
-            optional_seconds("ARCHWAY_FLOWS_CONNECT_SCHEMA_CACHE_TTL_SEC")?.unwrap_or(30),
-        )),
-        ..WorkerServices::default()
-    };
+    let mut services = worker_services(
+        env::var("ARCHWAY_FLOWS_WORKER_THREADS").as_deref().ok(),
+        optional_seconds("ARCHWAY_FLOWS_CONNECT_SCHEMA_CACHE_TTL_SEC")?,
+    )?;
     if env::var_os("ARCHWAY_FLOWS_AGENT_WORKER_URL").is_some() {
         let url = required("ARCHWAY_FLOWS_AGENT_WORKER_URL")?;
         services.agent_executor = Some(std::sync::Arc::new(HttpAgentExecutor::new(
@@ -160,6 +174,34 @@ async fn main() -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thread_count_must_be_between_one_and_sixty_four() {
+        flows_worker::init_crypto_provider();
+        for count in [1, 64] {
+            let services = worker_services(Some(&count.to_string()), None).unwrap();
+            assert_eq!(services.worker_threads, Some(count));
+        }
+        for value in ["0", "65", "invalid"] {
+            let Err(error) = worker_services(Some(value), None) else {
+                panic!("accepted invalid thread count {value}");
+            };
+            assert!(error.to_string().contains("ARCHWAY_FLOWS_WORKER_THREADS"));
+        }
+    }
+
+    #[test]
+    fn schema_cache_requires_explicit_opt_in() {
+        flows_worker::init_crypto_provider();
+        let defaults = worker_services(None, None).unwrap();
+        assert_eq!(defaults.worker_threads, None);
+        assert_eq!(defaults.connect_schema_cache_ttl, Some(Duration::ZERO));
+        let enabled = worker_services(None, Some(30)).unwrap();
+        assert_eq!(
+            enabled.connect_schema_cache_ttl,
+            Some(Duration::from_secs(30))
+        );
+    }
 
     #[test]
     fn explicit_bindings_use_named_tokens_without_a_fallback() {

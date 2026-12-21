@@ -19,6 +19,7 @@ use flows_worker::{
 };
 use serde_json::{Value, json};
 use temporalio_client::{Connection, ConnectionOptions, Url};
+use temporalio_common::protos::temporal::api::history::v1::history_event::Attributes;
 use tokio::{net::TcpListener, time::sleep};
 
 struct BenchDns(std::net::SocketAddr);
@@ -170,7 +171,7 @@ async fn main() {
         .into_future(),
     );
 
-    // B1 counts all MCP POSTs after session warmup.
+    // B1 counts all MCP POSTs for read-only calls after session warmup.
     let pin_read = tool_digest(&tool_def("bench_read")).unwrap();
     let pin_enrich = tool_digest(&tool_def("bench_enrich")).unwrap();
     for ttl in [0, 30] {
@@ -188,13 +189,12 @@ async fn main() {
         // Warmup
         for _ in 0..3 {
             connect
-                .prepare(
+                .prepare_read(
                     "org-bench",
                     "store-primary",
                     "bench_read",
                     &pin_read,
                     json!({"id": 1}),
-                    None,
                 )
                 .await
                 .unwrap()
@@ -208,13 +208,12 @@ async fn main() {
         for i in 0..100 {
             let s = Instant::now();
             let output = connect
-                .prepare(
+                .prepare_read(
                     "org-bench",
                     "store-primary",
                     "bench_read",
                     &pin_read,
                     json!({"id": i}),
-                    Some(&format!("key-{i}")),
                 )
                 .await
                 .unwrap()
@@ -227,6 +226,7 @@ async fn main() {
         let total = t0.elapsed();
         latencies.sort_by(f64::total_cmp);
         let reqs = connect_reqs.load(Ordering::Relaxed);
+        assert_eq!(reqs, if ttl == 0 { 200 } else { 100 });
         println!(
             "B1_CONNECT_SEQ_100: ttl_sec={ttl} total_ms={:.2} mean_ms={:.2} p50_ms={:.2} p95_ms={:.2} calls_per_sec={:.1} http_reqs_per_call={:.2}",
             total.as_secs_f64() * 1000.0,
@@ -275,7 +275,9 @@ async fn main() {
     );
 
     // === Start Temporal + Worker for End-to-End Benchmarks ===
-    for ttl in [0, 30] {
+    // Include the default (remote reads) alongside both bounded local-read cases.
+    for (activity_timeout_sec, ttl) in [(None, 0), (Some(30), 0), (Some(30), 30)] {
+        let timeout = activity_timeout_sec.unwrap_or(90);
         let (_temporal, temporal_addr) = Temporal::start().await;
         let bridge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bridge_addr = bridge_listener.local_addr().unwrap();
@@ -305,7 +307,7 @@ async fn main() {
             ledger_url: cp_url.clone(),
             ledger_token: "bench-ledger-token".into(),
             poll_interval_sec: None,
-            activity_timeout_sec: None,
+            activity_timeout_sec,
         };
         let worker = start_worker_and_bridge(config).await.unwrap();
         let reqwest_client = reqwest::Client::new();
@@ -386,12 +388,22 @@ async fn main() {
                 let handle = wf_client.get_workflow_handle::<FlowRun>(&wf_id);
                 let res = handle.get_result(Default::default()).await.unwrap();
                 assert_eq!(res["status"], "succeeded");
-                handle
+                let events = handle
                     .fetch_history(Default::default())
                     .into_events()
                     .await
-                    .unwrap()
-                    .len()
+                    .unwrap();
+                let remote = events
+                    .iter()
+                    .filter(|event| {
+                        matches!(
+                            event.attributes,
+                            Some(Attributes::ActivityTaskScheduledEventAttributes(_))
+                        )
+                    })
+                    .count();
+                assert_eq!(remote, if activity_timeout_sec.is_none() { 2 } else { 0 });
+                events.len()
             }
         };
 
@@ -414,7 +426,7 @@ async fn main() {
         let total = t0.elapsed();
         flow_lat.sort_by(f64::total_cmp);
         println!(
-            "A1_E2E_8STEP_SEQ_20: ttl_sec={ttl} total_ms={:.2} mean_ms={:.2} p50_ms={:.2} p95_ms={:.2} flows_per_sec={:.1} history_events={} step_http_per_flow={:.1} connect_http_per_flow={:.1}",
+            "A1_E2E_8STEP_SEQ_20: timeout_sec={timeout} ttl_sec={ttl} total_ms={:.2} mean_ms={:.2} p50_ms={:.2} p95_ms={:.2} flows_per_sec={:.1} history_events={} step_http_per_flow={:.1} connect_http_per_flow={:.1}",
             total.as_secs_f64() * 1000.0,
             total.as_secs_f64() * 1000.0 / 20.0,
             percentile(&flow_lat, 0.50),
@@ -426,6 +438,10 @@ async fn main() {
         );
 
         assert_eq!(step_reqs.load(Ordering::Relaxed), 20);
+        assert_eq!(
+            connect_reqs.load(Ordering::Relaxed),
+            if ttl == 0 { 80 } else { 40 }
+        );
         if ttl != 0 {
             worker.shutdown().await.unwrap();
             continue;
@@ -440,13 +456,17 @@ async fn main() {
         futures::future::join_all(futs).await;
         let total = t0.elapsed();
         println!(
-            "A2_E2E_8STEP_CONC_20: total_ms={:.2} flows_per_sec={:.1} step_http_total={}",
+            "A2_E2E_8STEP_CONC_20: timeout_sec={timeout} total_ms={:.2} flows_per_sec={:.1} step_http_total={}",
             total.as_secs_f64() * 1000.0,
             20.0 / total.as_secs_f64(),
             step_reqs.load(Ordering::Relaxed),
         );
 
         assert_eq!(step_reqs.load(Ordering::Relaxed), 20);
+        if activity_timeout_sec.is_none() {
+            worker.shutdown().await.unwrap();
+            continue;
+        }
 
         // Bench E: 20 sequential sync webhook flows (start-sync -> respond_to_webhook)
         let sync_def = json!({

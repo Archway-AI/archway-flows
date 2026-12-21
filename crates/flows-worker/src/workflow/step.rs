@@ -458,9 +458,20 @@ fn prepare_call<'a>(
         tool: tool.clone(),
         schema_hash: schema_hash.clone(),
         args,
+        read_only: node.side_effects == Some(SideEffects::None)
+            && warrant_ref.is_none()
+            && idempotency_key.is_none(),
         idempotency_key,
     };
     Ok((call, warrant_ref))
+}
+
+fn within_local_read_limits(timeout: Duration, options: &ActivityOptions) -> bool {
+    timeout <= Duration::from_secs(30)
+        && options
+            .retry_policy
+            .as_ref()
+            .is_some_and(|policy| (1..=3).contains(&policy.maximum_attempts()))
 }
 
 pub(super) async fn invoke(
@@ -480,10 +491,12 @@ pub(super) async fn invoke(
     let value = if let Some(reference) = warrant_ref {
         let warrant = ctx.state_mut(|s| s.flow_mut().consume(reference, data, &call))?;
         execute_governed(ctx, step, call, warrant, opts).await?
-    } else if node.side_effects == Some(SideEffects::None)
+    } else if call.read_only
         && node.retry.is_none()
-        && node.idempotency_key.is_none()
         && ctx.patched(RUNTIME_PATCH)
+        // Older batch-v1 histories recorded long reads as local activities.
+        && (within_local_read_limits(step.run.timeout(), &opts)
+            || !ctx.patched("flows-bounded-local-reads-v1"))
     {
         // Local activities may execute again after a workflow-task failure.
         // Only explicitly side-effect-free reads qualify. Keep the same retry policy.

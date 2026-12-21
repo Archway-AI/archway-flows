@@ -20,6 +20,7 @@ pub const DEFAULT_MAX_CONCURRENCY: usize = 16;
 // interruptible on long runs, with finer checks near the deadline.
 const MAX_FUEL_PER_CHECK: u64 = 256 * 1024;
 const INLINE_TRANSFORM_BYTES: usize = 1024;
+const INLINE_TRANSFORM_FUEL: u64 = 64_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SandboxExecutionResult {
@@ -126,6 +127,7 @@ impl WasmSandbox {
         // Only our emitter produces these bounded transforms. Keep all
         // user-supplied bytecode and compilation on the blocking pool.
         let inline = matches!(source, Source::Transform(_))
+            && limits.max_fuel <= INLINE_TRANSFORM_FUEL
             && input_bytes.len() <= INLINE_TRANSFORM_BYTES
             && matches!(prepared, PreparedModule::Cached {module_bytes, ..} if module_bytes <= INLINE_TRANSFORM_BYTES);
         let cache = self.cache.clone();

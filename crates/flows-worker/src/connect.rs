@@ -241,6 +241,11 @@ pub struct PreparedCall {
     params: CallToolRequestParams,
 }
 
+enum CallMode<'a> {
+    ReadOnly,
+    Live { key: Option<&'a str> },
+}
+
 impl ConnectClient {
     pub fn new(url: &str, bearer: &str) -> Self {
         Self::with_resolver(ConnectEndpointResolver::single_tenant_dev(
@@ -258,7 +263,6 @@ impl ConnectClient {
             .retry(reqwest::retry::never())
             .pool_max_idle_per_host(32)
             .tcp_nodelay(true)
-            .timeout(TIMEOUT)
             .build()
             .ok();
         Self {
@@ -274,6 +278,27 @@ impl ConnectClient {
         self
     }
 
+    /// Only explicitly side-effect-free reads may use cached schema pins.
+    pub async fn prepare_read(
+        &self,
+        org_id: &str,
+        connect_profile_slug: &str,
+        tool: &str,
+        pin: &str,
+        args: Value,
+    ) -> Result<PreparedCall, ConnectError> {
+        self.prepare_call(
+            org_id,
+            connect_profile_slug,
+            tool,
+            pin,
+            args,
+            CallMode::ReadOnly,
+        )
+        .await
+    }
+
+    /// Always verify the live schema, including for writes without idempotency keys.
     pub async fn prepare(
         &self,
         org_id: &str,
@@ -283,11 +308,35 @@ impl ConnectClient {
         args: Value,
         key: Option<&str>,
     ) -> Result<PreparedCall, ConnectError> {
+        self.prepare_call(
+            org_id,
+            connect_profile_slug,
+            tool,
+            pin,
+            args,
+            CallMode::Live { key },
+        )
+        .await
+    }
+
+    async fn prepare_call(
+        &self,
+        org_id: &str,
+        connect_profile_slug: &str,
+        tool: &str,
+        pin: &str,
+        args: Value,
+        mode: CallMode<'_>,
+    ) -> Result<PreparedCall, ConnectError> {
         let endpoint = self.resolver.resolve(org_id, connect_profile_slug)?;
         let Value::Object(args) = args else {
             return Err(ConnectError::InvalidArgs);
         };
         let mut params = CallToolRequestParams::new(tool.to_owned()).with_arguments(args);
+        let (key, ttl) = match mode {
+            CallMode::ReadOnly => (None, self.schema_ttl),
+            CallMode::Live { key } => (key, Duration::ZERO),
+        };
         if let Some(key) = key {
             if key.is_empty() || key.trim() != key || HeaderValue::from_str(key).is_err() {
                 return Err(ConnectError::InvalidArgs);
@@ -318,11 +367,7 @@ impl ConnectClient {
             )
             .await
             .map_err(|_| ConnectError::Timeout)??;
-            let result = timeout_at(
-                deadline,
-                session.verify_pin(client, tool, pin, self.schema_ttl),
-            )
-            .await;
+            let result = timeout_at(deadline, session.verify_pin(client, tool, pin, ttl)).await;
             match result {
                 Ok(Ok(())) => {
                     return Ok(PreparedCall {
@@ -439,14 +484,17 @@ impl PreparedCall {
 
     pub async fn invoke(self) -> Result<Value, ConnectError> {
         // RunningService::call_tool may send another tools/call for input_required.
-        let error = match timeout(TIMEOUT, self.client.call_tool_once(self.params)).await {
-            Ok(Ok(CallToolResponse::Complete(result))) => return output(result),
-            Ok(_) => ConnectError::Transport,
-            Err(_) => ConnectError::Timeout,
+        let result = match timeout(TIMEOUT, self.client.call_tool_once(self.params)).await {
+            Ok(Ok(CallToolResponse::Complete(result))) => output(result),
+            Ok(Err(ServiceError::McpError(_))) => Err(ConnectError::ToolError),
+            Ok(Err(ServiceError::Timeout { .. })) | Err(_) => Err(ConnectError::Timeout),
+            Ok(_) => Err(ConnectError::Transport),
         };
-        // Retire for future calls without interrupting any concurrent writes.
-        self.session.invalid.store(true, Ordering::Release);
-        Err(error)
+        if matches!(result, Err(ConnectError::Transport | ConnectError::Timeout)) {
+            // Retire for future calls without interrupting any concurrent writes.
+            self.session.invalid.store(true, Ordering::Release);
+        }
+        result
     }
 }
 

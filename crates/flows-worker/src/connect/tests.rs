@@ -25,6 +25,7 @@ struct Log {
     listings: usize,
     tools: Option<Vec<Value>>,
     fail_next: Option<&'static str>,
+    rpc_error: bool,
     require_input: bool,
     keys: BTreeMap<u64, (Option<String>, Option<String>)>,
 }
@@ -101,6 +102,13 @@ async fn rpc(
         }
         "tools/call" if request["params"]["name"] == "echo" => {
             log.calls += 1;
+            if log.rpc_error {
+                return Json(json!({
+                    "jsonrpc":"2.0","id":request["id"],
+                    "error":{"code":-32602,"message":"Invalid arguments"}
+                }))
+                .into_response();
+            }
             if let Some(index) = request["params"]["arguments"]["index"].as_u64() {
                 log.keys.insert(index, (key, meta));
             }
@@ -258,14 +266,7 @@ async fn invalid_routing_identifiers_are_rejected_even_with_a_dev_fallback() {
 
 async fn echo(client: &ConnectClient) -> Result<Value, ConnectError> {
     client
-        .prepare(
-            "org",
-            "primary",
-            "echo",
-            &MockConnect::pin(),
-            json!({}),
-            None,
-        )
+        .prepare_read("org", "primary", "echo", &MockConnect::pin(), json!({}))
         .await?
         .invoke()
         .await
@@ -287,6 +288,19 @@ async fn session_reuse_reduces_warm_requests_to_list_and_call_or_just_call() {
         assert_eq!(log.sessions.len(), 1);
         assert_eq!(log.calls, 5);
     }
+}
+
+#[tokio::test]
+async fn rpc_tool_error_keeps_the_session_for_the_next_call() {
+    let mock = MockConnect::start_server(Some(("org", "primary")), "dev", true).await;
+    let client = ConnectClient::new(&mock.endpoint.url, "dev");
+    mock.log.lock().unwrap().rpc_error = true;
+    assert!(matches!(echo(&client).await, Err(ConnectError::ToolError)));
+    mock.log.lock().unwrap().rpc_error = false;
+    assert_eq!(echo(&client).await.unwrap(), json!({}));
+    let log = mock.log.lock().unwrap();
+    assert_eq!(log.calls, 2);
+    assert_eq!(log.sessions.len(), 1);
 }
 
 #[tokio::test]
@@ -317,7 +331,7 @@ async fn concurrent_keys_are_per_call_and_absent_from_discovery() {
     let log = mock.log.lock().unwrap();
     assert_eq!(log.invalid_headers, 0);
     assert_eq!(log.sessions.len(), 1);
-    assert_eq!(log.listings, 1);
+    assert_eq!(log.listings, keys.len());
     for (index, key) in keys.iter().enumerate() {
         let (header, meta) = &log.keys[&(index as u64)];
         assert_eq!(header.as_deref(), *key);
@@ -337,7 +351,7 @@ async fn same_endpoint_and_bearer_still_isolate_sessions_and_schema_by_org_and_p
     ];
     for (org, profile) in routes.iter().chain(routes.iter()) {
         let prepared = client
-            .prepare(org, profile, "echo", &MockConnect::pin(), json!({}), None)
+            .prepare_read(org, profile, "echo", &MockConnect::pin(), json!({}))
             .await
             .unwrap();
         prepared.invoke().await.unwrap();
@@ -356,6 +370,33 @@ fn drifted() -> Value {
     let mut tool = echo_tool();
     tool["description"] = json!("changed");
     tool
+}
+
+#[tokio::test]
+async fn writes_always_check_live_schema_even_after_a_cached_read() {
+    let mock = MockConnect::start("org", "primary", "dev").await;
+    let client = ConnectClient::new(&mock.endpoint.url, "dev")
+        .with_schema_cache_ttl(Duration::from_secs(30));
+    echo(&client).await.unwrap();
+    mock.log.lock().unwrap().tools = Some(vec![drifted()]);
+    echo(&client).await.unwrap();
+    assert_eq!(mock.log.lock().unwrap().listings, 1);
+    for key in [Some("write"), None] {
+        let write = client
+            .prepare(
+                "org",
+                "primary",
+                "echo",
+                &MockConnect::pin(),
+                json!({}),
+                key,
+            )
+            .await;
+        assert!(matches!(write, Err(ConnectError::SchemaHashMismatch)));
+    }
+    let log = mock.log.lock().unwrap();
+    assert_eq!(log.listings, 3);
+    assert_eq!(log.calls, 2);
 }
 
 #[tokio::test]
@@ -390,7 +431,7 @@ async fn mismatching_or_missing_cached_pin_forces_one_live_check() {
     mock.log.lock().unwrap().tools = Some(vec![drifted()]);
     let new_pin = tool_digest(&drifted()).unwrap();
     client
-        .prepare("org", "primary", "echo", &new_pin, json!({}), None)
+        .prepare_read("org", "primary", "echo", &new_pin, json!({}))
         .await
         .unwrap()
         .close()
@@ -451,4 +492,62 @@ async fn input_required_is_not_an_authorization_to_send_a_second_call() {
     mock.log.lock().unwrap().require_input = true;
     assert!(matches!(echo(&client).await, Err(ConnectError::Transport)));
     assert_eq!(mock.count(), 1);
+}
+
+#[tokio::test]
+async fn only_the_get_stream_outlives_the_request_deadline() {
+    use axum::response::sse::{Event, Sse};
+    use futures::StreamExt;
+    use rmcp::transport::streamable_http_client::{
+        StreamableHttpClient, StreamableHttpError, StreamableHttpPostResponse,
+    };
+
+    async fn delayed_event() -> impl IntoResponse {
+        Sse::new(futures::stream::once(async {
+            tokio::time::sleep(TIMEOUT * 2).await;
+            Ok::<_, std::convert::Infallible>(Event::default().data("alive"))
+        }))
+    }
+
+    let app = Router::new()
+        .route("/", post(delayed_event).get(delayed_event))
+        .route(
+            "/stalled",
+            post(std::future::pending::<StatusCode>).delete(std::future::pending::<StatusCode>),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url: Arc<str> = format!("http://{}/", listener.local_addr().unwrap()).into();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = ConnectClient::new(&url, "dev");
+    let http = PooledConnectHttp::new(client.http.unwrap(), "org", "primary").unwrap();
+    let mut stream = http
+        .get_stream(url.clone(), None, None, None, HashMap::new())
+        .await
+        .unwrap();
+    let ping = || serde_json::from_value(json!({"jsonrpc":"2.0","id":1,"method":"ping"})).unwrap();
+    let response = http
+        .post_message(url.clone(), ping(), None, None, HashMap::new())
+        .await
+        .unwrap();
+    let StreamableHttpPostResponse::Sse(mut post, _) = response else {
+        panic!("expected a request-scoped SSE stream");
+    };
+    tokio::time::pause();
+    tokio::time::advance(TIMEOUT + Duration::from_secs(1)).await;
+    let event = stream.next().await.unwrap().unwrap();
+    assert_eq!(event.data.as_deref(), Some("alive"));
+    assert!(!matches!(post.next().await, Some(Ok(_))));
+
+    let stalled: Arc<str> = format!("{url}stalled").into();
+    let post = http.post_message(stalled.clone(), ping(), None, None, HashMap::new());
+    assert!(matches!(
+        timeout(TIMEOUT * 2, post).await,
+        Ok(Err(StreamableHttpError::Io(error))) if error.kind() == std::io::ErrorKind::TimedOut
+    ));
+    let delete = http.delete_session(stalled, "session".into(), None, HashMap::new());
+    assert!(matches!(
+        timeout(TIMEOUT * 2, delete).await,
+        Ok(Err(StreamableHttpError::Io(error))) if error.kind() == std::io::ErrorKind::TimedOut
+    ));
+    server.abort();
 }

@@ -47,6 +47,7 @@ fn call() -> ToolCall {
         schema_hash: "pin".into(),
         args: json!({"x":1,"y":2}),
         idempotency_key: None,
+        read_only: false,
     }
 }
 

@@ -102,24 +102,31 @@ async fn main() {
         .execute_transform(&spec, json!(100), limits.clone())
         .await
         .unwrap();
-    let hits = sandbox.cache().hits();
-    let start = Instant::now();
-    for i in 0..t_iters {
-        let result = sandbox
-            .execute_transform(&spec, json!(100 + i), limits.clone())
-            .await
-            .unwrap();
-        assert_eq!(result.output, (100 + i) * 108);
+    // Keep the original high-fuel comparison and time the bounded inline case separately.
+    for max_fuel in [limits.max_fuel, 64_000] {
+        let cached_limits = SandboxLimits {
+            max_fuel,
+            ..limits.clone()
+        };
+        let hits = sandbox.cache().hits();
+        let start = Instant::now();
+        for i in 0..t_iters {
+            let result = sandbox
+                .execute_transform(&spec, json!(100 + i), cached_limits.clone())
+                .await
+                .unwrap();
+            assert_eq!(result.output, (100 + i) * 108);
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(sandbox.cache().hits() - hits, t_iters as u64);
+        println!(
+            "D2_TRANSFORM_SPEC_CACHED: max_fuel={max_fuel} iters={} total_ms={:.2} avg_us={:.1} calls_per_sec={:.1}",
+            t_iters,
+            elapsed.as_secs_f64() * 1000.0,
+            elapsed.as_secs_f64() * 1e6 / t_iters as f64,
+            t_iters as f64 / elapsed.as_secs_f64(),
+        );
     }
-    let elapsed = start.elapsed();
-    assert_eq!(sandbox.cache().hits() - hits, t_iters as u64);
-    println!(
-        "D2_TRANSFORM_SPEC_CACHED: iters={} total_ms={:.2} avg_us={:.1} calls_per_sec={:.1}",
-        t_iters,
-        elapsed.as_secs_f64() * 1000.0,
-        elapsed.as_secs_f64() * 1e6 / t_iters as f64,
-        t_iters as f64 / elapsed.as_secs_f64(),
-    );
 
     // D3: 64 concurrent compute calls
     let conc = 64;

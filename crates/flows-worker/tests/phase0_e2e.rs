@@ -333,6 +333,10 @@ async fn replay(worker: &WorkerHandle, approved: &Run, rejected: &Run) -> TestRe
             if timer.start_to_fire_timeout.as_ref().is_some_and(|ttl| ttl.seconds == 86400)
         )));
         if run.workflow_id == approved.workflow_id {
+            // The default 90-second timeout requires a remote read.
+            assert!(events.iter().any(|e| matches!(&e.attributes,
+                Some(Attributes::ActivityTaskScheduledEventAttributes(task))
+                    if task.activity_type.as_ref().unwrap().name == "connect.invoke_tool")));
             let signals = events
                 .iter()
                 .filter(|event| {
@@ -928,6 +932,10 @@ async fn phase0_e2e() -> TestResult<()> {
     assert_eq!(conflict.status(), 403);
     assert_eq!(h.get(&approved, "").await?["status"], "waiting_approval");
     let (started, resume) = connect.pause_next(WRITE);
+    connect.reply_once(
+        WRITE,
+        json!({"added":true,"ticket":"Example header: Bearer test-1234"}),
+    );
     ledger.fail_completions(&action, 2);
     tokio::try_join!(
         h.signal(&approved, &decision),
@@ -941,7 +949,7 @@ async fn phase0_e2e() -> TestResult<()> {
     assert_eq!(steps["hold_order_and_note"]["ledger_action_id"], action);
     assert_eq!(
         steps["hold_order_and_note"]["output_json"],
-        json!({"added":true})
+        json!({"added":true, "ticket":null})
     );
     assert_eq!(ledger.attempts(&action), 3);
     let completion = &steps["hold_order_and_note"]["ledger_receipt_id"];

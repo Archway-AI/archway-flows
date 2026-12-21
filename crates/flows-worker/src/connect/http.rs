@@ -1,6 +1,6 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, io::ErrorKind, sync::Arc};
 
-use futures::stream::BoxStream;
+use futures::{StreamExt, stream::BoxStream};
 use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::{
     model::{ClientJsonRpcMessage, ClientRequest, GetMeta},
@@ -10,8 +10,9 @@ use rmcp::{
     },
 };
 use sse_stream::Sse;
+use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
-use super::ConnectError;
+use super::{ConnectError, TIMEOUT};
 
 type Headers = HashMap<HeaderName, HeaderValue>;
 type HttpError = StreamableHttpError<reqwest::Error>;
@@ -97,9 +98,22 @@ impl StreamableHttpClient for PooledConnectHttp {
             header.set_sensitive(true);
             headers.insert(HeaderName::from_static("idempotency-key"), header);
         }
-        self.http
-            .post_message_with_response_limits(uri, message, session_id, auth, headers, limits)
+        // rmcp owns the request builder. Bound this POST, including any response
+        // stream, without imposing a lifetime on the standalone SSE listener.
+        let deadline = Instant::now() + TIMEOUT;
+        let post = self
+            .http
+            .post_message_with_response_limits(uri, message, session_id, auth, headers, limits);
+        let response = timeout_at(deadline, post)
             .await
+            .map_err(|_| HttpError::Io(ErrorKind::TimedOut.into()))??;
+        Ok(match response {
+            StreamableHttpPostResponse::Sse(stream, session) => StreamableHttpPostResponse::Sse(
+                stream.take_until(sleep_until(deadline)).boxed(),
+                session,
+            ),
+            other => other,
+        })
     }
 
     async fn delete_session(
@@ -109,9 +123,12 @@ impl StreamableHttpClient for PooledConnectHttp {
         auth: Option<String>,
         headers: Headers,
     ) -> Result<(), HttpError> {
-        self.http
-            .delete_session(uri, session_id, auth, self.headers(headers))
+        let delete = self
+            .http
+            .delete_session(uri, session_id, auth, self.headers(headers));
+        timeout(TIMEOUT, delete)
             .await
+            .map_err(|_| HttpError::Io(ErrorKind::TimedOut.into()))?
     }
 
     async fn get_stream(

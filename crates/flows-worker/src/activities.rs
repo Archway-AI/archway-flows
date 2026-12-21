@@ -109,6 +109,9 @@ pub struct ToolCall {
     pub schema_hash: String,
     pub args: Value,
     pub idempotency_key: Option<String>,
+    // Older activity payloads must continue to use live schema discovery.
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -192,8 +195,14 @@ impl ActionState {
             approval_url: action.approval_url,
             receipt_id,
         };
-        flows_kernel::validate::secrets::inspect(&json!(state))
-            .map_err(|_| failure("RAW_SECRET_IN_RESPONSE", true))?;
+        if state
+            .warrant
+            .as_ref()
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.starts_with("war_v1."))
+        {
+            return Err(failure("RAW_SECRET_IN_RESPONSE", true));
+        }
         Ok(state)
     }
 }
@@ -304,10 +313,13 @@ impl CompleteAction {
         };
         let token = if self.warrant_token.starts_with("sha256:") {
             let detail = ledger.get_action(&self.action_id).await?;
-            // Completed actions no longer expose a warrant. A compensation
-            // may race with the original activity sealing the same action.
-            if matches!(attempt, CompletionAttempt::Compensation) && detail.warrant.is_none() {
-                return self.reconcile(detail, None);
+            // A lost completion reply or a racing compensation can leave only a receipt.
+            if detail.warrant.is_none() {
+                return match attempt {
+                    CompletionAttempt::First => Err(LedgerError::Response),
+                    CompletionAttempt::Retry => self.reconcile(detail, Some(expected)),
+                    CompletionAttempt::Compensation => self.reconcile(detail, None),
+                };
             }
             detail.resolve_warrant(&self.org_id, &self.action_id, &self.warrant_token)?
         } else {
@@ -516,8 +528,6 @@ impl FlowActivities {
     }
 
     async fn externalize(&self, org_id: &str, value: Value) -> Result<Value, ActivityError> {
-        flows_kernel::validate::secrets::inspect(&value)
-            .map_err(|_| failure("RAW_SECRET_IN_RESPONSE", true))?;
         externalize_if_large(
             &*self.blob_store,
             org_id,
@@ -620,17 +630,29 @@ impl FlowActivities {
         let args = hydrate(&*self.blob_store, &call.org_id, call.args)
             .await
             .map_err(data_error)?;
-        let output = self
-            .connect
-            .prepare(
-                &call.org_id,
-                &call.connect_profile_slug,
-                &call.tool,
-                &call.schema_hash,
-                args,
-                call.idempotency_key.as_deref(),
-            )
-            .await
+        let prepared = if call.read_only && call.idempotency_key.is_none() {
+            self.connect
+                .prepare_read(
+                    &call.org_id,
+                    &call.connect_profile_slug,
+                    &call.tool,
+                    &call.schema_hash,
+                    args,
+                )
+                .await
+        } else {
+            self.connect
+                .prepare(
+                    &call.org_id,
+                    &call.connect_profile_slug,
+                    &call.tool,
+                    &call.schema_hash,
+                    args,
+                    call.idempotency_key.as_deref(),
+                )
+                .await
+        };
+        let output = prepared
             .map_err(connect_error)?
             .invoke()
             .await
@@ -699,14 +721,6 @@ impl FlowActivities {
     ) -> Result<GovernedResult, ActivityError> {
         let org_id = input.call.org_id.clone();
         let mut result = execute_governed_tool(&self.ledger, &self.connect, input).await?;
-        if flows_kernel::validate::secrets::inspect(&result.output).is_err() {
-            return Err(ApplicationFailure::builder("RAW_SECRET_IN_RESPONSE")
-                .type_name("RAW_SECRET_IN_RESPONSE".to_owned())
-                .non_retryable(true)
-                .details(result.receipt_id)
-                .build()
-                .into());
-        }
         // Sealing precedes storage. Preserve the receipt even if writing the blob fails.
         result.output = externalize_if_large(
             &*self.blob_store,

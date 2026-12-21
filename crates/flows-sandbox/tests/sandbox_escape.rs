@@ -128,8 +128,15 @@ async fn check_deadline() {
     assert!(complete.fuel_consumed > 100_000 && complete.fuel_consumed < HARD_MAX_FUEL);
     limits.timeout_ms = 1;
     let start = Instant::now();
-    let result = sandbox.execute(&wasm, json!(4), limits).await;
-    assert_eq!(result, Err(SandboxError::TimedOut));
+    let cached_loop = sandbox.execute(&wasm, json!(4), limits);
+    tokio::pin!(cached_loop);
+    // The only runtime thread must be free to poll other work during the loop.
+    tokio::select! {
+        biased;
+        result = &mut cached_loop => panic!("loop did not yield: {result:?}"),
+        _ = std::future::ready(()) => (),
+    }
+    assert_eq!(cached_loop.await, Err(SandboxError::TimedOut));
     tokio::time::timeout(
         Duration::from_millis(150),
         tokio::task::spawn_blocking(|| ()),
@@ -140,6 +147,45 @@ async fn check_deadline() {
     let elapsed = start.elapsed();
     assert!(elapsed < Duration::from_millis(151), "{elapsed:?}");
     assert_eq!(sandbox.cache().hits(), 1);
+}
+
+#[test]
+fn cached_transform_above_64000_fuel_obeys_the_blocking_pool_deadline() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let sandbox = WasmSandbox::new();
+        let spec = TransformSpec::IntArithmetic {
+            op: ArithmeticOp::Mul,
+            operand: 2,
+        };
+        let run = |max_fuel, timeout_ms| {
+            sandbox.execute_transform(
+                &spec,
+                json!(21),
+                SandboxLimits {
+                    max_fuel,
+                    timeout_ms,
+                    ..Default::default()
+                },
+            )
+        };
+        let cold = run(64_000, 250).await.unwrap();
+        assert_eq!(cold.output, json!(42));
+
+        // Occupy the sole blocking worker so only inline calls can finish.
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let worker = tokio::task::spawn_blocking(move || wait.blocking_recv());
+        assert_eq!(run(64_000, 250).await.unwrap(), cold);
+        assert_eq!(run(64_001, 5).await, Err(SandboxError::TimedOut));
+        assert_eq!(sandbox.cache().hits(), 2);
+        release.send(()).unwrap();
+        worker.await.unwrap().unwrap();
+        assert_eq!(run(64_001, 250).await.unwrap(), cold);
+    });
 }
 
 #[tokio::test]

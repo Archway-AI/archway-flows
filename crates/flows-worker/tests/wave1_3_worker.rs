@@ -118,24 +118,8 @@ async fn batched_inline_data(h: &Harness, store: &dyn flows_data::BlobStore) -> 
     let rows = flows_data::hydrate_if_ref(store, ORG, blob.clone()).await?;
     assert_eq!(rows[3]["item"], 4);
     assert_eq!(rows[3]["text"], "x".repeat(17_000));
-    let mut local = Vec::new();
-    for event in run.history.events() {
-        match &event.attributes {
-            Some(Attributes::ActivityTaskScheduledEventAttributes(_)) => {
-                panic!("unexpected remote activity")
-            }
-            Some(Attributes::MarkerRecordedEventAttributes(marker))
-                if marker.marker_name == "core_local_activity" =>
-            {
-                assert!(!marker.details.contains_key("input"));
-                let data = &marker.details["data"].payloads[0].data;
-                local.push(serde_json::from_slice::<Value>(data)?["activity_type"].clone());
-            }
-            _ => (),
-        }
-    }
     assert_eq!(
-        local,
+        run.local_activities()?,
         [
             "control_plane.record_steps_batch",
             "blob.externalize",

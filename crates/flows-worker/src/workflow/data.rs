@@ -262,6 +262,9 @@ impl<W: State> Execution<'_, W> {
         };
         let request = ShapeInput { org_id, operation };
         step.input = shape_input_summary(&request)?;
+        // Replay recomputes inline results and the decision to externalize them.
+        // Any behavior change to inline flows_data operations or
+        // DEFAULT_EXTERNALIZE_THRESHOLD_BYTES MUST use a new Temporal patch ID.
         if self.ctx.patched(super::step::RUNTIME_PATCH) && inline(&request.operation)? {
             flows_data::validate_org_id(&request.org_id).map_err(|_| INVALID)?;
             let output = request

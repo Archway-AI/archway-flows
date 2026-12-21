@@ -10,7 +10,7 @@ use harness::{Harness, ORG, Result as TestResult};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use temporalio_client::WorkflowExecutionStatus;
-use temporalio_common::protos::temporal::api::history::v1::history_event::Attributes;
+use temporalio_common::protos::temporal::api::history::v1::{History, history_event::Attributes};
 use temporalio_macros::{workflow, workflow_methods};
 use temporalio_sdk::{
     WorkflowContext, WorkflowResult,
@@ -791,6 +791,53 @@ fn check_error(run: &harness::Run, code: &str) {
     assert_eq!(run.step("call")["run_status"], "running");
 }
 
+async fn replay_inline_shape_and_local_read(h: &Harness) -> TestResult<()> {
+    let definition = flow(
+        json!([
+            {"id":"shape","type":"transform","input":{},
+             "fields":{"id":{"$expr":"concat('order-', trigger.number)"}}},
+            {"id":"read","type":"connect_tool","tool":READ,"schemaHash":h.pins[READ],
+             "sideEffects":"none","args":{"orderId":{"$expr":"steps.shape.output.id"}}}
+        ]),
+        &[("shape", "out", "read")],
+    );
+    let before = h.connect.count(READ);
+    h.connect.reply_once(
+        READ,
+        json!({"found":true,"body":"Example header: Bearer test-1234"}),
+    );
+    // Harness::finish runs WorkflowReplayer against the recorded history.
+    let run = h
+        .run("shape-read-batch", definition, json!({"number":"42"}))
+        .await?;
+    assert_eq!(h.connect.count(READ), before + 1);
+    assert_eq!(h.connect.args(READ)[before], json!({"orderId":"order-42"}));
+    assert_eq!(run.output, json!({"found":true,"body":null}));
+    assert_eq!(run.step("read")["output_json"], run.output);
+    assert_eq!(run.step("shape")["output_json"]["id"], "order-42");
+
+    assert_eq!(
+        run.local_activities()?,
+        ["connect.invoke_tool", "control_plane.record_steps_batch"]
+    );
+
+    // Simulate a batch-v1 history from before long reads moved to remote
+    // activities. Only the input timeout changes, leaving local markers intact.
+    let mut events = run.history.events().to_vec();
+    let Some(Attributes::WorkflowExecutionStartedEventAttributes(start)) =
+        &mut events[0].attributes
+    else {
+        panic!("missing workflow start")
+    };
+    let input = &mut start.input.as_mut().unwrap().payloads[0].data;
+    let mut request: Value = serde_json::from_slice(input)?;
+    assert_eq!(request["activity_timeout_sec"], 2);
+    request["activity_timeout_sec"] = json!(90);
+    *input = serde_json::to_vec(&request)?;
+    h.replay.replay_workflow(History { events }.into()).await?;
+    Ok(())
+}
+
 async fn error_and_retry(h: &Harness) -> TestResult<()> {
     let read = json!({"id":"call","type":"query","tool":READ, "schemaHash":h.pins[READ],
         "query":{"orderId":"B2"},"retry":{"maxAttempts":2,"initialIntervalMs":100,
@@ -845,7 +892,13 @@ async fn error_and_retry(h: &Harness) -> TestResult<()> {
         vec![(Some("write-once".into()), Some("write-once".into()))]
     );
 
-    for (run, attempts) in [(&retry, 2), (&once, 1)] {
+    let mut long_retry = read;
+    long_retry["sideEffects"] = json!("none");
+    long_retry["retry"] = json!({"maxAttempts":4});
+    let remote = h
+        .run("four-attempts", flow(json!([long_retry]), &[]), json!({}))
+        .await?;
+    for (run, attempts) in [(&retry, 2), (&once, 1), (&remote, 4)] {
         let mut policies = run
             .history
             .events()
@@ -920,6 +973,7 @@ async fn wave1_1_control_flow() -> TestResult<()> {
     unreachable_merge(&h).await?;
     subflows(&h).await?;
     error_and_retry(&h).await?;
+    replay_inline_shape_and_local_read(&h).await?;
     negative_control(&h).await?;
     h.shutdown().await
 }

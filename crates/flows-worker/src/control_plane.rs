@@ -189,7 +189,19 @@ impl ControlPlaneClient {
         if let Some(output) = body.get_mut("output_json") {
             sanitize_output(output);
         }
-        self.post_steps(org_id, run_id, "", &body).await
+        let response = self.post_steps(org_id, run_id, "", &body).await?;
+        let status = response.status();
+        if status == StatusCode::OK
+            || (status == StatusCode::CONFLICT
+                && response
+                    .json::<Value>()
+                    .await
+                    .is_ok_and(|v| v["error"] == "step_already_terminal"))
+        {
+            Ok(())
+        } else {
+            Err(ControlPlaneError::Rejected(status))
+        }
     }
 
     pub async fn record_steps_batch(
@@ -223,14 +235,23 @@ impl ControlPlaneClient {
             run_id,
             steps: &steps,
         };
-        match self.post_steps(org_id, run_id, "/batch", &body).await {
-            Err(ControlPlaneError::Rejected(StatusCode::NOT_FOUND)) => {
+        let response = self.post_steps(org_id, run_id, "/batch", &body).await?;
+        match response.status() {
+            StatusCode::OK => Ok(()),
+            StatusCode::NOT_FOUND => {
+                if response
+                    .json::<Value>()
+                    .await
+                    .is_ok_and(|v| v["error"] == "not_found")
+                {
+                    return Err(ControlPlaneError::Rejected(StatusCode::NOT_FOUND));
+                }
                 for step in steps {
                     self.record_step(org_id, run_id, step).await?;
                 }
                 Ok(())
             }
-            result => result,
+            status => Err(ControlPlaneError::Rejected(status)),
         }
     }
 
@@ -240,7 +261,7 @@ impl ControlPlaneClient {
         run_id: &str,
         suffix: &str,
         body: &impl serde::Serialize,
-    ) -> Result<(), ControlPlaneError> {
+    ) -> Result<reqwest::Response, ControlPlaneError> {
         if self.secret.is_empty()
             || run_id.is_empty()
             || !run_id
@@ -262,8 +283,7 @@ impl ControlPlaneClient {
             .send()
             .await
             .map_err(|_| ControlPlaneError::Transport)?;
-        let status = response.status();
-        if status == StatusCode::OK {
+        if response.status() == StatusCode::OK {
             // Drain the small acknowledgement so reqwest can reuse this connection.
             while response
                 .chunk()
@@ -271,26 +291,60 @@ impl ControlPlaneClient {
                 .map_err(|_| ControlPlaneError::Transport)?
                 .is_some()
             {}
-            return Ok(());
         }
-        if suffix.is_empty()
-            && status == StatusCode::CONFLICT
-            && response
-                .json::<Value>()
-                .await
-                .is_ok_and(|v| v["error"] == "step_already_terminal")
-        {
-            Ok(())
-        } else {
-            Err(ControlPlaneError::Rejected(status))
-        }
+        Ok(response)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{Router, routing::post};
     use serde_json::json;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[tokio::test]
+    async fn batch_falls_back_only_when_the_route_is_missing() {
+        for (body, expected_singles) in [
+            (r#"{"ok":false,"error":"not_found"}"#, 0),
+            (r#"{"error":"not_found"}"#, 0),
+            ("404 Not Found", 2),
+        ] {
+            let singles = Arc::new(AtomicUsize::new(0));
+            let count = singles.clone();
+            let router = Router::new()
+                .route(
+                    "/internal/runs/run/steps/batch",
+                    post(async move || (StatusCode::NOT_FOUND, body)),
+                )
+                .route(
+                    "/internal/runs/run/steps",
+                    post(async move || {
+                        count.fetch_add(1, Ordering::Relaxed);
+                        StatusCode::OK
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let client = ControlPlaneClient::new(&url, "test").unwrap();
+            let steps = vec![json!({"node_id": "a"}), json!({"node_id": "b"})];
+            let result = client.record_steps_batch("org", "run", steps).await;
+            server.abort();
+            assert_eq!(singles.load(Ordering::Relaxed), expected_singles, "{body}");
+            if expected_singles == 0 {
+                assert!(matches!(
+                    result,
+                    Err(ControlPlaneError::Rejected(StatusCode::NOT_FOUND))
+                ));
+            } else {
+                result.unwrap();
+            }
+        }
+    }
 
     #[test]
     fn node_signature_covers_exact_wire_bytes_and_timestamp() {
