@@ -186,8 +186,7 @@ impl BatchInput {
         context: &Value,
         start_index: usize,
         items: Value,
-        inherit_cancel: bool,
-        inherit_person: Option<String>,
+        (inherit_cancel, inherit_person): (bool, Option<String>),
     ) -> StepResult<Self> {
         let batch = Self {
             run: FlowRunInput {
@@ -507,8 +506,7 @@ impl<W: State> Execution<'_, W> {
                             &context,
                             start_index,
                             batch_payloads[idx].clone(),
-                            inherit_cancel,
-                            inherit_person.clone(),
+                            (inherit_cancel, inherit_person.clone()),
                         )?;
                         let id =
                             self.scope

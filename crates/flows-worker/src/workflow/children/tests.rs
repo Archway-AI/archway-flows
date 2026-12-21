@@ -131,8 +131,7 @@ fn batch_size_counts_the_entire_serialized_input_in_bytes() {
             &context,
             42,
             Value::Array(vec![item]),
-            false,
-            None,
+            (false, None),
         )
     };
     let inherited = BatchInput::new(
@@ -142,8 +141,7 @@ fn batch_size_counts_the_entire_serialized_input_in_bytes() {
         &context,
         0,
         Value::Array(vec![]),
-        true,
-        Some("person-batch".into()),
+        (true, Some("person-batch".into())),
     )
     .unwrap();
     assert_eq!(inherited.run.cancel_on_withdrawal, Some(true));
