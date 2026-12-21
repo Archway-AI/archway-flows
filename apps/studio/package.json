@@ -4,10 +4,13 @@
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
-  "exports": { ".": "./src/index.ts", "./studio.css": "./src/studio.css" },
+  "exports": {
+    ".": "./src/index.ts",
+    "./studio.css": "./src/studio.css"
+  },
   "scripts": {
     "dev": "next dev -p 4102",
-    "build": "next build",
+    "build": "next build --webpack",
     "start": "next start -p 4102",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"

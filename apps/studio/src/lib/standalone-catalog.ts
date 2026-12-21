@@ -1,34 +1,64 @@
-import { scanRawSecrets, simulateFlowDryRun, validateFlowDefinition } from '@archwayai/flows-config';
-import { BUILTIN_ESTATE_MANIFESTS, type ExtensionManifest } from '@archwayai/flows-extensions';
-import commerce from '../../../../examples/commerce-order-review.flow.json';
-import followup from '../../../../examples/extensions/commerce-unfulfilled-order-followup.flow.json';
-import dunning from '../../../../examples/extensions/subscriptions-dunning-escalation.flow.json';
-import reviews from '../../../../examples/extensions/reviews-sla-escalation.flow.json';
+import { canonicalizeJson, scanRawSecrets, sha256Hex, simulateFlowDryRun, validateFlowDefinition } from '@archwayai/flows-config';
+import { BUILTIN_ESTATE_MANIFESTS, listFlowTemplates, type ExtensionManifest } from './browser-extensions';
 import { ensureBrowserBuffer } from './browser-shims/ensure-buffer';
-import type { StudioDataSource, StudioFlow, StudioRun, StudioRunStep } from './types';
+import type { StudioDataSource, StudioFlow, StudioFlowVersion, StudioRun, StudioRunStep } from './types';
 
 ensureBrowserBuffer();
-const initialFlows = [commerce, followup, dunning, reviews] as unknown as StudioFlow[];
-export const STANDALONE_FLOWS: readonly StudioFlow[] = initialFlows;
+const templates = listFlowTemplates();
+export const STANDALONE_FLOWS: readonly StudioFlow[] = templates.map(template => template.definition as unknown as StudioFlow);
+
 export function createStandaloneDataSource(): StudioDataSource {
-  const flows = new Map(initialFlows.map(flow => [flow.slug, structuredClone(flow)]));
-  const published = new Map<string, StudioFlow>();
+  const flows = new Map(STANDALONE_FLOWS.map(flow => [flow.slug, structuredClone(flow)]));
+  const versions = new Map<string, StudioFlowVersion[]>();
   const runs = new Map<string, StudioRun>();
   let sequence = 0;
   const get = (slug: string): StudioFlow => { const flow = flows.get(slug); if (!flow) throw new Error(`Flow not found: ${slug}`); return flow; };
   const run = (id: string): StudioRun => { const value = runs.get(id); if (!value) throw new Error(`Run not found: ${id}`); return value; };
+  const save = (flow: StudioFlow): StudioFlow => {
+    if (scanRawSecrets(flow).length) throw new Error('Raw secrets are forbidden in flow definitions');
+    const snapshot = structuredClone(flow);
+    const history = versions.get(flow.slug) ?? [];
+    const version = history.length + 1;
+    history.push({ id: `${flow.slug}-v${version}`, version, createdAt: new Date().toISOString(), contentSha256: sha256Hex(canonicalizeJson(snapshot)), definition: snapshot, published: false });
+    versions.set(flow.slug, history);
+    flows.set(flow.slug, structuredClone(snapshot));
+    return structuredClone(snapshot);
+  };
   return {
-    async listFlowSummaries() { return [...flows.values()].map(flow => ({ slug: flow.slug, title: flow.title, ...(flow.description ? { description: flow.description } : {}), status: published.has(flow.slug) ? 'active' : 'draft' })); },
+    async listFlowSummaries() { return [...flows.values()].map(flow => ({ slug: flow.slug, title: flow.title, ...(flow.description ? { description: flow.description } : {}), status: versions.get(flow.slug)?.some(v => v.published) ? 'active' : 'draft' })); },
     async listFlows() { return structuredClone([...flows.values()]); },
     async getFlow(slug) { return structuredClone(get(slug)); },
-    async saveDraft(flow) {
-      if (scanRawSecrets(flow).length) throw new Error('Raw secrets are forbidden in flow definitions');
-      flows.set(flow.slug, structuredClone(flow)); return structuredClone(flow);
+    async listTemplates() { return listFlowTemplates(); },
+    async createFlowFromTemplate(templateSlug, newSlug, title) {
+      const template = templates.find(entry => entry.slug === templateSlug);
+      if (!template) throw new Error('Template not found');
+      if (!/^[a-z][a-z0-9-]{1,62}$/.test(newSlug) || flows.has(newSlug)) throw new Error('Choose a unique valid flow slug');
+      if (!title.trim()) throw new Error('Title is required');
+      return save({ ...structuredClone(template.definition) as unknown as StudioFlow, slug: newSlug, title: title.trim() });
     },
-    async publishFlow(slug) {
-      const flow = get(slug); const validation = validateFlowDefinition(flow);
+    async saveDraft(flow) { return save(flow); },
+    async listVersions(slug) { get(slug); return structuredClone(versions.get(slug) ?? []); },
+    async publishFlow(slug, versionId) {
+      const current = get(slug);
+      const selected = versionId ? (versions.get(slug) ?? []).find(v => v.id === versionId) : undefined;
+      if (versionId && !selected) throw new Error('Version not found');
+      const definition = selected?.definition ?? current;
+      const validation = validateFlowDefinition(definition);
       if (!validation.ok) throw new Error(`Cannot publish invalid flow: ${validation.findings.map(f => f.message).join('; ')}`);
-      published.set(slug, structuredClone(flow));
+      if (!selected) save(current);
+      const saved = versions.get(slug) ?? [];
+      const published = selected ?? saved.at(-1)!;
+      for (const version of saved) version.published = version.id === published.id;
+      flows.set(slug, structuredClone(published.definition));
+    },
+    async setPinData(slug, nodeId, payload) {
+      if (['__proto__', 'constructor', 'prototype'].includes(nodeId)) throw new Error('Reserved node ID');
+      const flow = get(slug);
+      if (nodeId !== flow.trigger.id && !flow.nodes.some(node => node.id === nodeId)) throw new Error('Node not found');
+      if (payload !== null && scanRawSecrets(payload).length) throw new Error('Raw secrets are forbidden in pin data');
+      const pinData = { ...flow.pinData };
+      if (payload === null) delete pinData[nodeId]; else Object.defineProperty(pinData, nodeId, { value: structuredClone(payload), writable: true, enumerable: true, configurable: true });
+      flows.set(slug, { ...flow, pinData });
     },
     async listRuns(filters = {}) { return structuredClone([...runs.values()].filter(item => (!filters.flow || item.flowSlug === filters.flow) && (!filters.status || item.status === filters.status)).reverse()); },
     async getRun(id) { return structuredClone(run(id)); },
@@ -36,8 +66,8 @@ export function createStandaloneDataSource(): StudioDataSource {
     async replayRun() { throw new Error('Step replay requires a connected Flows API'); },
     async simulateFlow(slug) {
       const started = new Date(); const result = await simulateFlowDryRun(get(slug)); const finished = new Date();
-      const steps: StudioRunStep[] = result.steps.map(step => ({ nodeId: step.nodeId, type: step.type, status: step.status, ...(step.output !== undefined ? { output: step.output } : {}), ...(step.error ? { error: step.error } : {}) }));
-      const value: StudioRun = { id: `dry-run-${++sequence}`, flowSlug: slug, status: result.finalStatus, startedAt: started.toISOString(), finishedAt: finished.toISOString(), durationMs: finished.getTime() - started.getTime(), dryRun: true, steps, ...(result.error ? { errorSummary: result.error } : {}) };
+      const steps: StudioRunStep[] = result.steps.map(step => ({ ...step }));
+      const value: StudioRun = { id: `dry-run-${++sequence}`, flowSlug: slug, status: result.finalStatus, startedAt: started.toISOString(), finishedAt: finished.toISOString(), durationMs: finished.getTime() - started.getTime(), dryRun: true, executedExternalWrites: result.executedExternalWrites, steps, ...(result.webhookResponse ? { webhookResponse: result.webhookResponse } : {}), ...(result.error ? { errorSummary: result.error } : {}) };
       runs.set(value.id, value); return structuredClone(value);
     },
     async listExtensions() { return structuredClone(BUILTIN_ESTATE_MANIFESTS) as unknown as ExtensionManifest[]; },

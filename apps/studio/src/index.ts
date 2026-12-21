@@ -23,6 +23,8 @@ export * from './lib/graph';
 export * from './lib/history';
 export * from './lib/palette';
 export * from './lib/validation';
+export * from './lib/upstream-schema';
+export * from './lib/gitops';
 
 export const CONSOLE_APP_MANIFEST = {
   schema: 'archway.console-app.v1',

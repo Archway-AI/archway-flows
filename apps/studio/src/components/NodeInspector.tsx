@@ -4,7 +4,9 @@ import { AlertCircle, AlertTriangle, ExternalLink, RefreshCw, Trash2 } from 'luc
 import { useMemo, useState } from 'react';
 import type { ExtensionPicker } from '@archwayai/flows-extensions';
 import { buildConnectKeysUrl } from '../lib/api-client';
-import type { FlowValidationFinding, PaletteItem, StudioNode } from '../lib/types';
+import type { FlowValidationFinding, PaletteItem, StudioNode, StudioFlow, StudioDataSource, StudioRunStep, ExtensionManifest } from '../lib/types';
+import { computeUpstreamPaths, upstreamIds } from '../lib/upstream-schema';
+import { PinDataPanel } from './PinDataPanel';
 import { SchemaForm, type JsonSchema } from './SchemaForm';
 
 interface LoadOptionChoice {
@@ -14,6 +16,11 @@ interface LoadOptionChoice {
 
 interface NodeInspectorProps {
   node: StudioNode;
+  flow: StudioFlow;
+  dataSource: StudioDataSource;
+  manifests: readonly ExtensionManifest[];
+  runSteps: readonly StudioRunStep[];
+  commitFlow: (flow: StudioFlow) => void;
   isTrigger: boolean;
   palette: readonly PaletteItem[];
   pickers: readonly ExtensionPicker[];
@@ -28,6 +35,7 @@ interface NodeInspectorProps {
 
 export function NodeInspector({
   node,
+  flow, dataSource, manifests, runSteps, commitFlow,
   isTrigger,
   palette,
   pickers,
@@ -53,6 +61,8 @@ export function NodeInspector({
     [palette, node.tool, node.type, node.schemaHash],
   );
 
+  const expressionPaths = useMemo(() => computeUpstreamPaths(flow, node.id, manifests, runSteps), [flow, node.id, manifests, runSteps]);
+  const allowedIds = useMemo(() => upstreamIds(flow, node.id), [flow, node.id]);
   const schema = match?.inputSchema as JsonSchema | undefined;
   const relevantPickers = useMemo(() => {
     if (match?.pickers && match.pickers.length > 0) return match.pickers;
@@ -216,6 +226,8 @@ export function NodeInspector({
           <SchemaForm
             key={node.id}
             label="Arguments"
+            expressionPaths={expressionPaths}
+            allowedIds={allowedIds}
             schema={schema}
             value={node.args ?? {}}
             disabled={disabled}
@@ -319,6 +331,8 @@ export function NodeInspector({
 
           <SchemaForm
             key={`${node.id}-idempotency`}
+            expressionPaths={expressionPaths}
+            allowedIds={allowedIds}
             label="Idempotency key"
             schema={{ type: 'string', description: 'Required when side effects are non-idempotent.' }}
             value={node.idempotencyKey ?? ''}
@@ -352,6 +366,8 @@ export function NodeInspector({
           </div>
         </section>
       )}
+
+      <PinDataPanel key={node.id} flow={flow} node={node} disabled={disabled} dataSource={dataSource} onChange={commitFlow} />
 
       {!isTrigger && onDelete && (
         <div className="studio-inspector-footer">

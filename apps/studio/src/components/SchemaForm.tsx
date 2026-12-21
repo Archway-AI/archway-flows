@@ -2,6 +2,8 @@
 
 import { Plus, Trash2 } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { ExpressionEditor } from './ExpressionEditor';
+import type { UpstreamPath } from '../lib/upstream-schema';
 import { generateDefaultsFromSchema } from '../lib/palette';
 
 export type JsonSchema = {
@@ -24,6 +26,8 @@ interface SchemaFormProps {
   label?: string;
   disabled?: boolean;
   required?: boolean;
+  expressionPaths?: readonly UpstreamPath[];
+  allowedIds?: Iterable<string>;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -39,6 +43,8 @@ export function SchemaForm({
   label,
   disabled,
   required,
+  expressionPaths,
+  allowedIds,
 }: SchemaFormProps) {
   const expression = isExprObject(value);
   const [mode, setMode] = useState<'literal' | 'expr'>(expression ? 'expr' : 'literal');
@@ -99,14 +105,7 @@ export function SchemaForm({
       {schema.description && <p className="studio-help">{schema.description}</p>}
 
       {mode === 'expr' ? (
-        <input
-          aria-label={`${name} expression`}
-          className="studio-input mono"
-          disabled={disabled}
-          placeholder="trigger.properties.order_id"
-          value={expression ? value.$expr : ''}
-          onChange={event => onChange({ $expr: event.target.value })}
-        />
+        <ExpressionEditor label={name} value={expression ? value.$expr : ''} disabled={disabled} paths={expressionPaths} allowedIds={allowedIds} onChange={next => onChange({ $expr: next })} />
       ) : schema.enum ? (
         <select
           aria-label={name}
@@ -138,6 +137,8 @@ export function SchemaForm({
               <SchemaForm
                 key={key}
                 label={property.title ?? key}
+                expressionPaths={expressionPaths}
+                allowedIds={allowedIds}
                 schema={property}
                 value={objectValue[key]}
                 disabled={disabled}
@@ -154,6 +155,8 @@ export function SchemaForm({
           {values.map((item, index) => (
             <div key={index} className="studio-array-item">
               <SchemaForm
+                expressionPaths={expressionPaths}
+                allowedIds={allowedIds}
                 schema={schema.items ?? { type: 'string' }}
                 label={`${name} ${index + 1}`}
                 value={item}

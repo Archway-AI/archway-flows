@@ -68,6 +68,7 @@ function CanvasInner({
             ...node.data,
             errorCount: findings.filter(finding => finding.severity === 'error').length,
             warningCount: findings.filter(finding => finding.severity === 'warning').length,
+            pinned: Object.hasOwn(flow.pinData ?? {}, node.id),
             runStatus: step?.status,
             durationMs: step?.durationMs,
           },
@@ -80,7 +81,7 @@ function CanvasInner({
         label: edge.sourceHandle && edge.sourceHandle !== 'out' ? edge.sourceHandle : undefined,
       })),
     );
-  }, [converted, validation, stepsByNode, selectedNodeId, setNodes, setEdges]);
+  }, [converted, flow.pinData, validation, stepsByNode, selectedNodeId, setNodes, setEdges]);
 
   function handleConnect(connection: Connection) {
     if (!editable || !isValidPortConnection(connection, flow)) return;

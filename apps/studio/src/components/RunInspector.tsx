@@ -73,6 +73,7 @@ export function RunInspector({
   const [revision, setRevision] = useState(0);
   const overrideButtonRef = useRef<HTMLButtonElement>(null);
   const cancelButtonRef = useRef<HTMLButtonElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
   const onRunChangeRef = useRef(onRunChange);
   const onStepsLoadedRef = useRef(onStepsLoaded);
   onRunChangeRef.current = onRunChange;
@@ -127,6 +128,13 @@ export function RunInspector({
     cancelButtonRef.current?.focus();
     const trigger = overrideButtonRef.current;
     function onKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Tab') {
+        const buttons = [...(dialogRef.current?.querySelectorAll<HTMLElement>('a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])') ?? [])];
+        if (!buttons.length) { event.preventDefault(); return; }
+        const first = buttons[0]!; const last = buttons[buttons.length - 1]!;
+        if (event.shiftKey && (document.activeElement === first || !dialogRef.current?.contains(document.activeElement))) { event.preventDefault(); last.focus(); }
+        else if (!event.shiftKey && (document.activeElement === last || !dialogRef.current?.contains(document.activeElement))) { event.preventDefault(); first.focus(); }
+      }
       if (event.key === 'Escape') {
         event.preventDefault();
         setConfirmOverride(false);
@@ -310,6 +318,7 @@ export function RunInspector({
 
         {confirmOverride && (
           <div
+            ref={dialogRef}
             role="dialog"
             aria-modal="true"
             aria-label="Confirm replay policy override"

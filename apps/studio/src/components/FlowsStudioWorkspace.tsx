@@ -39,9 +39,12 @@ import type {
   StudioFlow,
   StudioNode,
   StudioRunStep,
+  StudioRun,
   StudioStickyNote,
 } from '../lib/types';
 import { validateStudioFlow } from '../lib/validation';
+import { DryRunDrawer } from './DryRunDrawer';
+import { GitOpsPanel } from './GitOpsPanel';
 import { FlowCanvas } from './FlowCanvas';
 import { NodeInspector } from './NodeInspector';
 import { NodePalette } from './NodePalette';
@@ -49,7 +52,7 @@ import { RunInspector } from './RunInspector';
 
 ensureBrowserBuffer();
 
-export type StudioTab = 'editor' | 'runs' | 'json';
+export type StudioTab = 'editor' | 'runs' | 'gitops' | 'json';
 export type StudioMode = 'view' | 'edit';
 
 export interface StudioQueryState {
@@ -71,7 +74,7 @@ export interface FlowsStudioWorkspaceProps {
 }
 
 const normalizeTab = (raw?: string): StudioTab =>
-  raw === 'runs' || raw === 'json' ? raw : 'editor';
+  raw === 'runs' || raw === 'gitops' || raw === 'json' ? raw : 'editor';
 
 const normalizeMode = (raw?: string): StudioMode =>
   raw === 'edit' ? 'edit' : 'view';
@@ -86,12 +89,15 @@ export function FlowsStudioWorkspace({
   connectTools = [],
 }: FlowsStudioWorkspaceProps) {
   const rootRef = useRef<HTMLElement>(null);
+  const flowRevision = useRef(0);
   const [extensionsUnavailable, setExtensionsUnavailable] = useState(false);
   const [history, setHistory] = useState(() => createHistory(initialFlow));
   const [mode, setMode] = useState<StudioMode>(() => normalizeMode(initialQuery?.mode));
   const [tab, setTab] = useState<StudioTab>(() => normalizeTab(initialQuery?.tab));
   const [selectedNodeId, setSelectedNodeId] = useState<string>(initialQuery?.node ?? '');
   const [selectedRunId, setSelectedRunId] = useState<string>(initialQuery?.run ?? '');
+  const [dryRun, setDryRun] = useState<StudioRun | null>(null);
+  const [revealCount, setRevealCount] = useState(0);
   const [runSteps, setRunSteps] = useState<StudioRunStep[]>([]);
   const [runRefreshToken, setRunRefreshToken] = useState(0);
   const [paletteOpen, setPaletteOpen] = useState(true);
@@ -106,6 +112,8 @@ export function FlowsStudioWorkspace({
   const editable = mode === 'edit';
 
   useEffect(() => {
+    flowRevision.current += 1;
+    setDryRun(null);
     setHistory(createHistory(initialFlow));
     setJsonDraft(JSON.stringify(initialFlow, null, 2));
     setJsonDirty(false);
@@ -134,13 +142,14 @@ export function FlowsStudioWorkspace({
     }
   }, [flow, jsonDirty]);
 
-  const palette = useMemo(
-    () => buildNodePalette(manifests, connectTools),
-    [manifests, connectTools],
-  );
+  const { palette, paletteWarnings } = useMemo(() => {
+    const paletteWarnings: string[] = [];
+    const palette = buildNodePalette(manifests, connectTools, message => paletteWarnings.push(message));
+    return { palette, paletteWarnings };
+  }, [manifests, connectTools]);
 
   const allPickers = useMemo<ExtensionPicker[]>(
-    () => (manifests ?? []).flatMap(manifest => manifest.pickers),
+    () => (manifests ?? []).flatMap(manifest => Array.isArray(manifest?.pickers) ? manifest.pickers : []),
     [manifests],
   );
 
@@ -155,18 +164,24 @@ export function FlowsStudioWorkspace({
   }, [flow]);
 
   const commitFlow = useCallback((next: StudioFlow) => {
+    flowRevision.current += 1;
     setHistory(prev => pushHistory(prev, next));
+    setDryRun(null);
     setJsonDirty(false);
     setErrorMessage('');
   }, []);
 
   const handleUndo = useCallback(() => {
+    flowRevision.current += 1;
     setHistory(prev => undoHistory(prev));
+    setDryRun(null);
     setJsonDirty(false);
   }, []);
 
   const handleRedo = useCallback(() => {
+    flowRevision.current += 1;
     setHistory(prev => redoHistory(prev));
+    setDryRun(null);
     setJsonDirty(false);
   }, []);
 
@@ -323,6 +338,7 @@ export function FlowsStudioWorkspace({
   }
 
   const handleDryRun = useCallback(async () => {
+    const revision = flowRevision.current;
     setBusyAction('simulate');
     setErrorMessage('');
     setStatusMessage('');
@@ -331,11 +347,13 @@ export function FlowsStudioWorkspace({
         await dataSource.saveDraft(flow);
       }
       const run = await dataSource.simulateFlow(flow.slug);
+      if (revision !== flowRevision.current) { setStatusMessage('Flow changed during the dry run. Run it again to see the current trace.'); return; }
       setRunSteps(run.steps ?? []);
       setRunRefreshToken(value => value + 1);
       setSelectedRunId(run.id);
-      setTab('runs');
-      onQueryChange?.({ tab: 'runs', run: run.id });
+      setDryRun(run);
+      setTab('editor');
+      onQueryChange?.({ tab: 'editor', run: run.id });
       setStatusMessage(`Dry run ${run.id} finished (${run.status}).`);
     } catch (reason) {
       setErrorMessage(reason instanceof Error ? reason.message : 'Unable to run simulation');
@@ -424,7 +442,7 @@ export function FlowsStudioWorkspace({
     setStatusMessage('Deleted sticky note.');
   }
 
-  const showPalette = editable && tab !== 'json' && paletteOpen;
+  const showPalette = editable && tab !== 'json' && tab !== 'gitops' && paletteOpen;
 
   return (
     <section ref={rootRef} className="studio-workspace" aria-label={`Flow studio for ${flow.title}`}>
@@ -545,6 +563,7 @@ export function FlowsStudioWorkspace({
             >
               Run trace
             </button>
+            <button type="button" role="tab" className="studio-segment-btn" aria-selected={tab === 'gitops'} onClick={() => updateTab('gitops')}>GitOps</button>
             <button
               type="button"
               role="tab"
@@ -598,6 +617,8 @@ export function FlowsStudioWorkspace({
         </div>
       )}
 
+      {paletteWarnings.length > 0 && <div className="studio-banner" role="status">{paletteWarnings.join(' ')}</div>}
+
       {(statusMessage || errorMessage) && (
         <div
           className={errorMessage ? 'studio-banner is-error' : 'studio-banner'}
@@ -621,7 +642,7 @@ export function FlowsStudioWorkspace({
         {showPalette && <NodePalette items={palette} onAdd={addPaletteItem} />}
 
         <div className="studio-stage">
-          {tab === 'json' ? (
+          {tab === 'gitops' ? <GitOpsPanel flow={flow} editable={editable} dataSource={dataSource} onChange={commitFlow} onReplaceFlow={next => { flowRevision.current += 1; setHistory(createHistory(next)); setDryRun(null); setJsonDirty(false); setErrorMessage(''); }} /> : tab === 'json' ? (
             <div className="studio-json-pane">
               <div className="studio-json-bar">
                 <span className="studio-muted mono">SHA-256 {contentSha256}</span>
@@ -648,17 +669,20 @@ export function FlowsStudioWorkspace({
               />
             </div>
           ) : (
+            <>
             <FlowCanvas
               flow={flow}
               editable={editable}
               selectedNodeId={selectedNodeId}
               validation={validation}
-              steps={tab === 'runs' ? runSteps : []}
+              steps={tab === 'runs' ? runSteps : dryRun ? (dryRun.steps ?? []).slice(0, revealCount) : []}
               palette={palette}
               onChange={commitFlow}
               onSelect={updateSelectedNode}
               onDropItem={addDropItem}
             />
+            {dryRun && tab === 'editor' && <DryRunDrawer run={dryRun} onSelect={updateSelectedNode} onProgress={setRevealCount} />}
+            </>
           )}
         </div>
 
@@ -706,6 +730,11 @@ export function FlowsStudioWorkspace({
           </aside>
         ) : selectedNode ? (
           <NodeInspector
+            flow={flow}
+            dataSource={dataSource}
+            manifests={manifests ?? []}
+            runSteps={runSteps}
+            commitFlow={commitFlow}
             node={selectedNode}
             isTrigger={isSelectedTrigger}
             palette={palette}

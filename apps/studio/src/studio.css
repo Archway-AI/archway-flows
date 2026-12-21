@@ -121,7 +121,7 @@ a {
 .studio-env-badge {
   padding: 0.25rem 0.5rem;
   border: 1px solid var(--ds-line);
-  border-radius: var(--ds-radius-sm);
+  border-radius: var(--ds-radius-full);
   background-color: var(--ds-subtle);
   color: var(--ds-muted);
   font-size: 0.75rem;
@@ -761,7 +761,8 @@ a {
   overflow-wrap: break-word;
 }
 
-.studio-node-disabled-tag {
+.studio-node-disabled-tag,
+.studio-node-pinned-tag {
   font-size: 0.75rem;
   color: var(--ds-muted);
 }

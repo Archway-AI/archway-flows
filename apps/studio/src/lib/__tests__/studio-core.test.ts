@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { canonicalizeJson, sha256Hex } from '@archwayai/flows-config';
-import { BUILTIN_ESTATE_MANIFESTS, computeToolDigest, type ExtensionManifest } from '@archwayai/flows-extensions';
+import { BUILTIN_ESTATE_MANIFESTS, computeToolDigest, listFlowTemplates, type ExtensionManifest } from '@archwayai/flows-extensions';
 import {
   FlowsApiClient,
   ReplayConflictError,
@@ -410,13 +410,13 @@ describe('Browser SHA-256 shim parity and API client replay handling', () => {
   it('standalone data source starts with empty runs and executes dry-run simulations', async () => {
     const ds = createStandaloneDataSource();
     const flows = await ds.listFlows();
-    expect(flows.length).toBe(4);
+    expect(flows.length).toBe(listFlowTemplates().length);
     expect(await ds.listRuns()).toEqual([]);
 
-    const run = await ds.simulateFlow('reviews-sla-escalation');
-    expect(run.flowSlug).toBe('reviews-sla-escalation');
+    const run = await ds.simulateFlow('reviews-negative-sla-alert');
+    expect(run.flowSlug).toBe('reviews-negative-sla-alert');
     expect(run.dryRun).toBe(true);
-    expect((await ds.listRuns({ flow: 'reviews-sla-escalation' })).length).toBe(1);
+    expect((await ds.listRuns({ flow: 'reviews-negative-sla-alert' })).length).toBe(1);
   });
 });
 

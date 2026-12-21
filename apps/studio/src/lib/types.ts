@@ -1,5 +1,5 @@
-import type { FlowValidationFinding, DryRunSimulationResult } from '@archwayai/flows-config';
-import type { ExtensionManifest, ExtensionPicker, JsonSchema } from '@archwayai/flows-extensions';
+import type { FlowValidationFinding, DryRunSimulationResult, DryRunWebhookResponse } from '@archwayai/flows-config';
+import type { ExtensionManifest, ExtensionPicker, JsonSchema, FlowTemplateDescriptor } from '@archwayai/flows-extensions';
 
 export interface StudioNode extends Record<string, unknown> { id: string; type: string }
 export interface StudioEdge extends Record<string, unknown> { from: string; port: string; to: string }
@@ -48,6 +48,8 @@ export interface ValidationSummary {
 export type StudioRunStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'waiting_approval' | 'cancelled' | 'skipped' | string;
 export interface StudioRunStep {
   nodeId: string;
+  usedPinData?: boolean;
+  skippedWrite?: boolean;
   status: StudioRunStatus;
   type?: string;
   input?: unknown;
@@ -67,14 +69,28 @@ export interface StudioRun {
   errorSummary?: string;
   steps?: StudioRunStep[];
   dryRun?: boolean;
+  executedExternalWrites?: 0;
+  webhookResponse?: DryRunWebhookResponse;
 }
 export interface StudioFlowSummary { slug: string; title: string; description?: string; status: string }
+export interface StudioFlowVersion {
+  id: string;
+  version: number;
+  createdAt: string;
+  contentSha256: string;
+  definition: StudioFlow;
+  published: boolean;
+}
 export interface StudioDataSource {
   listFlowSummaries(): Promise<StudioFlowSummary[]>;
   listFlows(): Promise<StudioFlow[]>;
   getFlow(slug: string): Promise<StudioFlow>;
   saveDraft(flow: StudioFlow): Promise<StudioFlow>;
-  publishFlow(slug: string): Promise<void>;
+  publishFlow(slug: string, versionId?: string): Promise<void>;
+  listVersions?(slug: string): Promise<StudioFlowVersion[]>;
+  listTemplates?(): Promise<FlowTemplateDescriptor[]>;
+  createFlowFromTemplate?(templateSlug: string, newSlug: string, title: string): Promise<StudioFlow>;
+  setPinData?(slug: string, nodeId: string, payload: unknown | null): Promise<void>;
   listRuns(filters?: { flow?: string; status?: string }): Promise<StudioRun[]>;
   getRun(id: string): Promise<StudioRun>;
   getRunSteps(id: string): Promise<StudioRunStep[]>;

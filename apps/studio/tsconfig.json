@@ -21,7 +21,15 @@
         "name": "next"
       }
     ],
-    "allowJs": true
+    "allowJs": true,
+    "paths": {
+      "@archwayai/flows-config": [
+        "../../packages/config/src/index.ts"
+      ],
+      "@archwayai/flows-extensions": [
+        "./src/lib/browser-extensions.ts"
+      ]
+    }
   },
   "include": [
     "next-env.d.ts",

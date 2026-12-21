@@ -19,6 +19,7 @@ type FlowNodeViewData = Record<string, unknown> & {
   warningCount?: number;
   runStatus?: string;
   durationMs?: number;
+  pinned?: boolean;
 };
 
 export function FlowNodeCard({ data, selected }: NodeProps<Node<FlowNodeViewData>>) {
@@ -53,6 +54,7 @@ export function FlowNodeCard({ data, selected }: NodeProps<Node<FlowNodeViewData
       <div className="studio-node-head">
         <span className="studio-node-type">{typeLabel}</span>
         {isDisabled && <span className="studio-node-disabled-tag">Disabled</span>}
+        {data.pinned && <span className="studio-node-pinned-tag">Pinned</span>}
       </div>
       <div className="studio-node-title">{displayName}</div>
       {toolName && <div className="studio-node-sub mono">{toolName}</div>}

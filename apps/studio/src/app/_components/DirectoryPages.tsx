@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { ExternalLink } from 'lucide-react';
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
-import { ExtensionRegistry } from '@archwayai/flows-extensions';
+import { ExtensionRegistry, listFlowTemplates } from '../../lib/browser-extensions';
 import { buildActionLedgerUrl } from '../../lib/api-client';
 import { ensureBrowserBuffer } from '../../lib/browser-shims/ensure-buffer';
 import { standaloneDataSource } from '../../lib/standalone-catalog';
@@ -117,6 +117,24 @@ export function FlowsDirectory() {
   const { search, setParam } = useUrlFilters();
   const query = search.get('q') ?? '';
   const statusFilter = search.get('status') ?? '';
+  const category = search.get('category') ?? '';
+  const app = search.get('app') ?? '';
+  const router = useRouter();
+  const templates = listFlowTemplates();
+  const [templateError, setTemplateError] = useState('');
+  const [cloningSlug, setCloningSlug] = useState<string | null>(null);
+  async function cloneTemplate(slug: string, title: string) {
+    if (cloningSlug) return;
+    setCloningSlug(slug); setTemplateError('');
+    try {
+      if (!standaloneDataSource.createFlowFromTemplate) throw new Error('Template cloning is unavailable');
+      const existing = new Set((await standaloneDataSource.listFlows()).map(flow => flow.slug));
+      let suffix = 2; let newSlug = `${slug.slice(0, 55)}-copy`;
+      while (existing.has(newSlug)) newSlug = `${slug.slice(0, 52)}-copy-${suffix++}`;
+      const flow = await standaloneDataSource.createFlowFromTemplate(slug, newSlug, `${title} copy`);
+      router.push(`/flows/${encodeURIComponent(flow.slug)}?mode=edit`);
+    } catch (reason) { setTemplateError(reason instanceof Error ? reason.message : 'Unable to create flow'); } finally { setCloningSlug(null); }
+  }
 
   return (
     <main className="studio-page">
@@ -126,6 +144,16 @@ export function FlowsDirectory() {
           <p>Inspect, validate, and edit workflow definitions in this workspace.</p>
         </div>
       </div>
+
+      <section aria-label="Starter templates">
+        <h2>Starter templates</h2>
+        <div className="studio-filters">
+          <select className="studio-input" aria-label="Template category" value={category} onChange={event => setParam({ category: event.target.value })}><option value="">All categories</option>{[...new Set(templates.map(template => template.category))].sort().map(value => <option key={value}>{value}</option>)}</select>
+          <select className="studio-input" aria-label="Template app" value={app} onChange={event => setParam({ app: event.target.value })}><option value="">All apps</option>{[...new Set(templates.flatMap(template => [...template.apps]))].sort().map(value => <option key={value}>{value}</option>)}</select>
+        </div>
+        {templateError && <p className="studio-error" role="alert">{templateError}</p>}
+        <div className="studio-table-wrap"><table className="studio-table"><thead><tr><th>Template</th><th>Category</th><th>Apps</th><th>Action</th></tr></thead><tbody>{templates.filter(template => (!category || template.category === category) && (!app || template.apps.includes(app))).map(template => <tr key={template.slug}><td><strong>{template.title}</strong><p className="studio-muted">{template.description}</p></td><td>{template.category}</td><td>{template.apps.join(', ')}</td><td><button type="button" className="studio-button" disabled={cloningSlug !== null} onClick={() => void cloneTemplate(template.slug, template.title)}>Use template</button></td></tr>)}</tbody></table></div>
+      </section>
 
       <div className="studio-filters">
         <input

@@ -1,4 +1,4 @@
-import { BUILTIN_ESTATE_MANIFESTS, ExtensionRegistry, computeToolDigest, type ExtensionManifest, type JsonSchema, type PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
+import { BUILTIN_ESTATE_MANIFESTS, ExtensionRegistry, computeToolDigest, type ExtensionManifest, type JsonSchema, type PinnedConnectToolDescriptor } from './browser-extensions';
 import { ensureBrowserBuffer } from './browser-shims/ensure-buffer';
 import type { PaletteCategory, PaletteItem, StudioNode } from './types';
 ensureBrowserBuffer();
@@ -52,7 +52,7 @@ export function generateUniqueNodeId(base: string, existingIds: Iterable<string>
   return `${root}_${counter}`;
 }
 
-export function buildNodePalette(manifests: readonly ExtensionManifest[] = BUILTIN_ESTATE_MANIFESTS as unknown as readonly ExtensionManifest[], connectTools: readonly PinnedConnectToolDescriptor[] = []): PaletteItem[] {
+export function buildNodePalette(manifests: readonly ExtensionManifest[] = BUILTIN_ESTATE_MANIFESTS as unknown as readonly ExtensionManifest[], connectTools: readonly PinnedConnectToolDescriptor[] = [], onWarning?: (message: string) => void): PaletteItem[] {
   const items: PaletteItem[] = core.map(([category, type, title]) => ({
     id: `core:${type}:${category}`,
     title,
@@ -61,12 +61,14 @@ export function buildNodePalette(manifests: readonly ExtensionManifest[] = BUILT
     ...(coreDefaults[type] ? { defaults: structuredClone(coreDefaults[type]) } : {}),
   }));
   const registry = new ExtensionRegistry();
+  const validManifests: ExtensionManifest[] = [];
   for (const manifest of manifests) {
     const result = registry.register(manifest);
-    if (!result.ok) throw new Error(`Invalid extension manifest: ${manifest.appSlug}`);
+    if (result.ok) validManifests.push(result.manifest);
+    else onWarning?.(`Skipped invalid extension: ${result.findings.map(finding => finding.message).join('; ')}`);
   }
   const descriptors = registry.exportConnectToolDescriptors();
-  for (const manifest of manifests) {
+  for (const manifest of validManifests) {
     for (const trigger of manifest.triggers) {
       items.push({
         id: `extension:${trigger.id}`,
@@ -82,7 +84,7 @@ export function buildNodePalette(manifests: readonly ExtensionManifest[] = BUILT
     for (const [kind, entries] of [['query', manifest.queries], ['action', manifest.actions]] as const) {
       for (const entry of entries) {
         const descriptor = descriptors[entry.connectToolName ?? entry.toolOrOperation];
-        if (!descriptor) throw new Error(`Missing Connect tool descriptor for ${entry.id}`);
+        if (!descriptor) { onWarning?.(`Missing tool descriptor for ${entry.id}`); continue; }
         items.push({
           id: `extension:${entry.id}`,
           title: entry.title,

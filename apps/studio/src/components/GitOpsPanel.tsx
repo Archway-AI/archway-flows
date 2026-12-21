@@ -1,0 +1,69 @@
+'use client';
+import { useEffect, useMemo, useState } from 'react';
+import { planStudioConfig, exportStudioConfig } from '../lib/gitops';
+import type { StudioDataSource, StudioFlow, StudioFlowVersion } from '../lib/types';
+
+export function GitOpsPanel({ flow, editable, dataSource, onChange, onReplaceFlow }: { flow: StudioFlow; editable: boolean; dataSource: StudioDataSource; onChange: (flow: StudioFlow) => void; onReplaceFlow: (flow: StudioFlow) => void }) {
+  const [versions, setVersions] = useState<StudioFlowVersion[]>([]);
+  const [versionRefresh, setVersionRefresh] = useState(0);
+  const [rollbackId, setRollbackId] = useState<string | null>(null);
+  const [workspaceFlows, setWorkspaceFlows] = useState<StudioFlow[]>([flow]);
+  const [workspaceReady, setWorkspaceReady] = useState(false);
+  const [source, setSource] = useState(''); const [error, setError] = useState(''); const [notice, setNotice] = useState('');
+  const exported = useMemo(() => exportStudioConfig(flow), [flow]);
+  const text = JSON.stringify(exported.envelope, null, 2);
+  const result = useMemo(() => {
+    if (!workspaceReady || !source.trim()) return { plan: null, error: '' };
+    try { return { plan: planStudioConfig([...workspaceFlows.filter(item => item.slug !== flow.slug), flow], JSON.parse(source)), error: '' }; }
+    catch (reason) { return { plan: null, error: reason instanceof Error ? reason.message : 'Unable to plan config' }; }
+  }, [flow, workspaceFlows, workspaceReady, source]);
+  const { plan } = result;
+  const hasDeletes = !!plan?.ok && plan.operations.some(operation => operation.action === 'delete');
+  useEffect(() => {
+    let live = true;
+    setVersions([]); setRollbackId(null);
+    dataSource.listVersions?.(flow.slug).then(items => { if (live) setVersions(items); }).catch(reason => { if (live) setError(reason instanceof Error ? reason.message : 'Unable to load versions'); });
+    return () => { live = false; };
+  }, [dataSource, flow.slug, versionRefresh]);
+  useEffect(() => {
+    let live = true; setWorkspaceReady(false);
+    dataSource.listFlows().then(flows => { if (live) { setWorkspaceFlows(flows); setWorkspaceReady(true); } }).catch(reason => { if (live) setError(reason instanceof Error ? reason.message : 'Unable to load workspace flows'); });
+    return () => { live = false; };
+  }, [dataSource, flow.slug]);
+  async function rollback(id: string) {
+    if (!editable) return;
+    try { await dataSource.publishFlow(flow.slug, id); onReplaceFlow(await dataSource.getFlow(flow.slug)); setVersionRefresh(value => value + 1); setRollbackId(null); setError(''); setNotice('Version published.'); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : 'Unable to publish version'); }
+  }
+  async function apply() {
+    if (!editable || !plan?.ok || hasDeletes) return;
+    if ((plan.effective_resources.schedules?.length ?? 0) > 0) { setError('Schedules cannot be applied from this workspace.'); return; }
+    const candidates = plan.effective_resources.flows as StudioFlow[];
+    const changes = new Set(plan.operations.filter(operation => operation.resource === 'flow' && operation.action !== 'delete').map(operation => operation.slug));
+    const completed: string[] = [];
+    try {
+      for (const candidate of candidates) if (changes.has(candidate.slug)) {
+        const saved = await dataSource.saveDraft(candidate); completed.push(saved.slug);
+        if (saved.slug === flow.slug) onChange(saved);
+      }
+      setWorkspaceFlows(await dataSource.listFlows()); setError(''); setNotice('Plan applied as drafts.'); setVersionRefresh(value => value + 1);
+    } catch (reason) { setError(`${reason instanceof Error ? reason.message : 'Unable to apply plan'}${completed.length ? `. Saved before the error: ${completed.join(', ')}` : ''}`); }
+  }
+  async function copy() {
+    try { await navigator.clipboard.writeText(text); setError(''); setNotice('JSON copied.'); }
+    catch (reason) { setNotice(''); setError(reason instanceof Error ? reason.message : 'Unable to copy JSON'); }
+  }
+  return <div className="studio-json-pane">
+    <h2>GitOps</h2>
+    {error && <p className="studio-error" role="alert">{error}</p>}{notice && <p role="status">{notice}</p>}
+    <section><h3>Version history</h3>{versions.length ? <ul>{versions.map(version => <li key={version.id}><strong>v{version.version}</strong> {version.published ? 'Published' : 'Draft'} <time>{version.createdAt}</time> <code className="mono">{version.contentSha256}</code> <button type="button" className="studio-button" disabled={!editable || version.published} onClick={() => setRollbackId(version.id)}>Rollback &amp; publish</button>{rollbackId === version.id && <span> Publish this version and replace the current flow? <button type="button" className="studio-button" onClick={() => void rollback(version.id)}>Confirm rollback</button> <button type="button" className="studio-button" onClick={() => setRollbackId(null)}>Cancel</button></span>}</li>)}</ul> : <p>{dataSource.listVersions ? 'No saved versions.' : 'Version history is unavailable from this data source.'}</p>}</section>
+    <section><h3>Export config</h3><p className="mono">{exported.envelope.content_sha256} {exported.revision}</p><div className="studio-toolbar-group"><button type="button" className="studio-button" onClick={() => void copy()}>Copy JSON</button><button type="button" className="studio-button" onClick={() => { const url = URL.createObjectURL(new Blob([text], { type: 'application/json' })); const link = document.createElement('a'); link.href = url; link.download = `${flow.slug}.flows-config.json`; document.body.appendChild(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000); }}>Download JSON</button></div><pre className="studio-pre mono">{text}</pre></section>
+    <section><h3>Import and plan</h3><textarea className="studio-input mono" rows={8} aria-label="Config JSON" value={source} onChange={event => setSource(event.target.value)} /><input type="file" accept="application/json,.json" aria-label="Upload config JSON" onChange={event => { const file = event.target.files?.[0]; event.target.value = ''; if (file) void file.text().then(value => { setSource(value); setError(''); }).catch(reason => setError(reason instanceof Error ? reason.message : 'Unable to read file')); }} />
+      {result.error && <p className="studio-error" role="alert">{result.error}</p>}
+      {plan && !plan.ok && <pre className="studio-pre">{JSON.stringify(plan, null, 2)}</pre>}
+      {plan?.ok && <><p>Risk: {plan.risk}</p><p className="mono">Plan {plan.plan_hash}</p><p className="mono">{plan.before_content_sha256} → {plan.after_content_sha256}</p><ul>{plan.operations.map(operation => <li key={`${operation.resource}:${operation.slug}`}>{operation.action} {operation.resource} {operation.slug}</li>)}</ul></>}
+      {hasDeletes && <p className="studio-error">Destructive deletes must be reviewed and executed via <code>archway-flows apply --prune</code>.</p>}
+      <button type="button" className="studio-button studio-primary" disabled={!editable || !plan?.ok || hasDeletes} onClick={() => void apply()}>Apply plan to workspace</button>
+    </section>
+  </div>;
+}
