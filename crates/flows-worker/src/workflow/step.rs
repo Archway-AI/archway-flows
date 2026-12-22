@@ -9,7 +9,9 @@ use flows_kernel::{
 };
 use serde_json::{Value, json};
 use std::time::{Duration, SystemTime};
-use temporalio_common::{RetryPolicy, error::IncomingError};
+use temporalio_common::{
+    RetryPolicy, error::IncomingError, protos::temporal::api::failure::v1::failure::FailureInfo,
+};
 use temporalio_sdk::{
     ActivityExecutionError, ActivityOptions, LocalActivityOptions, WorkflowCancellationToken,
     WorkflowContext,
@@ -18,6 +20,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub(super) const BATCH_V1_REPLAY_PATCH: &str = "flows-runtime-batch-v1";
 const STEP_TIMING_V1_PATCH: &str = "flows-step-timing-v1";
+const LOCAL_ACTIVITY_ERROR_V1_PATCH: &str = "flows-local-activity-error-v1";
 
 #[derive(Default)]
 pub(super) struct StepBuffer {
@@ -192,45 +195,92 @@ impl<'a> Step<'a> {
         Ok(())
     }
 
-    pub(super) fn activity_error(&mut self, err: ActivityExecutionError) -> &'static str {
-        if let Some(IncomingError::Application(failure)) = err.reason() {
+    fn decode_activity_error(
+        &mut self,
+        err: &ActivityExecutionError,
+        decode_local_unwrapped: bool,
+    ) -> &'static str {
+        let code = if let Some(IncomingError::Application(failure)) = err.reason() {
             if let Ok(Some(receipt_id)) = failure.details::<String>() {
                 self.receipt_id = Some(receipt_id);
             }
-            if let Some(code) = failure.type_name()
-                && let Some(known) = NON_RETRYABLE
-                    .iter()
-                    .copied()
-                    .chain([
-                        "CLI_CREDENTIAL_PROVIDER",
-                        "CLI_JOURNAL_ERROR",
-                        "CLI_SETUP_FAILED",
-                        "CLI_SPAWN_FAILED",
-                        "CLI_WAIT_FAILED",
-                        "CLI_TIMED_OUT",
-                        "CLI_COMPLETION_FAILED",
-                        "CONNECTOR_RATE_LIMITED",
-                        "TENANT_CONCURRENCY_LIMITED",
-                        "AGENT_MODEL_ERROR",
-                        "AGENT_TIMEOUT",
-                        "TIMEOUT",
-                        "DNS_RESOLUTION_FAILED",
-                        "REQUEST_FAILED",
-                        "CONNECT_TRANSPORT",
-                        "CONNECT_TIMEOUT",
-                        "CONNECT_TOOL_ERROR",
-                        "LEDGER_ERROR",
-                        "ACTION_MISMATCH",
-                        "LEDGER_COMPLETION_UNCONFIRMED",
-                        "GOVERNED_OUTCOME_UNKNOWN",
-                        "DEDUPE_BACKEND_UNAVAILABLE",
-                    ])
-                    .find(|known| *known == code)
+            failure.type_name()
+        } else if decode_local_unwrapped && let Some(app) = extract_local_application_failure(err) {
+            if let Some(payload) = app.details.as_ref().and_then(|p| p.payloads.first())
+                && let Ok(receipt_id) = serde_json::from_slice::<String>(&payload.data)
             {
-                return known;
+                self.receipt_id = Some(receipt_id);
             }
+            Some(app.r#type.as_str())
+        } else {
+            None
+        };
+        if let Some(code) = code
+            && let Some(known) = NON_RETRYABLE
+                .iter()
+                .copied()
+                .chain([
+                    "CLI_CREDENTIAL_PROVIDER",
+                    "CLI_JOURNAL_ERROR",
+                    "CLI_SETUP_FAILED",
+                    "CLI_SPAWN_FAILED",
+                    "CLI_WAIT_FAILED",
+                    "CLI_TIMED_OUT",
+                    "CLI_COMPLETION_FAILED",
+                    "CONNECTOR_RATE_LIMITED",
+                    "TENANT_CONCURRENCY_LIMITED",
+                    "AGENT_MODEL_ERROR",
+                    "AGENT_TIMEOUT",
+                    "TIMEOUT",
+                    "DNS_RESOLUTION_FAILED",
+                    "REQUEST_FAILED",
+                    "CONNECT_TRANSPORT",
+                    "CONNECT_TIMEOUT",
+                    "CONNECT_TOOL_ERROR",
+                    "LEDGER_ERROR",
+                    "ACTION_MISMATCH",
+                    "LEDGER_COMPLETION_UNCONFIRMED",
+                    "GOVERNED_OUTCOME_UNKNOWN",
+                    "DEDUPE_BACKEND_UNAVAILABLE",
+                ])
+                .find(|known| *known == code)
+        {
+            return known;
         }
         "ACTIVITY_FAILED"
+    }
+
+    pub(super) fn activity_error(&mut self, err: ActivityExecutionError) -> &'static str {
+        self.decode_activity_error(&err, false)
+    }
+
+    pub(super) fn local_activity_error(
+        &mut self,
+        ctx: &WorkflowContext<impl State>,
+        err: ActivityExecutionError,
+    ) -> &'static str {
+        // Pre-change histories surfaced unwrapped local activity ApplicationFailureInfo as
+        // ACTIVITY_FAILED; gate decoding behind a replay patch only when needed.
+        let decode_local = err.reason().is_none()
+            && extract_local_application_failure(&err).is_some()
+            && ctx.patched(LOCAL_ACTIVITY_ERROR_V1_PATCH);
+        self.decode_activity_error(&err, decode_local)
+    }
+}
+
+fn extract_local_application_failure(
+    err: &ActivityExecutionError,
+) -> Option<&temporalio_common::protos::temporal::api::failure::v1::ApplicationFailureInfo> {
+    let failure = err.failure()?;
+    match failure.failure_info.as_ref() {
+        Some(FailureInfo::ApplicationFailureInfo(app)) => Some(app),
+        _ => failure
+            .cause
+            .as_deref()
+            .and_then(|cause| match cause.failure_info.as_ref() {
+                Some(FailureInfo::ApplicationFailureInfo(app)) => Some(app),
+                _ => None,
+            }),
     }
 }
 
@@ -534,8 +584,8 @@ pub(super) async fn invoke(
     } else if call.read_only
         && node.retry.is_none()
         && ctx.patched(BATCH_V1_REPLAY_PATCH)
-        // Older batch-v1 histories recorded long reads as local activities.
         && (within_local_read_limits(step.run.timeout(), &opts)
+            // Older batch-v1 histories recorded long reads as local activities.
             || !ctx.patched("flows-bounded-local-reads-v1"))
     {
         // Local activities may execute again after a workflow-task failure.
@@ -548,7 +598,7 @@ pub(super) async fn invoke(
             .build();
         ctx.execute_local_activity(FlowActivities::invoke_tool, call, local)
             .await
-            .map_err(|e| step.activity_error(e))?
+            .map_err(|e| step.local_activity_error(ctx, e))?
     } else {
         ctx.execute_activity(FlowActivities::invoke_tool, call, opts)
             .await

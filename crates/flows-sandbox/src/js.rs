@@ -4,21 +4,26 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
+use tokio::process::{Child, ChildStdout, Command};
 use tokio::sync::oneshot;
 use tokio::time::timeout_at;
 
 pub const PROTOCOL_MAGIC: &[u8; 5] = b"FJSR1";
 pub const MAX_HEADER_BYTES: usize = 4 * 1024;
+pub const PHASE_READY: u8 = b'P';
 pub const PHASE_EXECUTION_STARTED: u8 = b'E';
 pub const PHASE_RESPONSE: u8 = b'R';
 pub(crate) const MAX_JS_CACHE_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+const MAX_STANDBY_POOL_SIZE: usize = 4;
+const STANDBY_MAX_AGE: Duration = Duration::from_secs(300);
+const STANDBY_REAP_INTERVAL: Duration = Duration::from_secs(30);
+const STANDBY_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(windows)]
 const RUNNER_BIN_NAME: &str = "flows-js-runner.exe";
@@ -319,194 +324,489 @@ fn phase_error(execution_started: bool) -> SandboxError {
     }
 }
 
-pub(crate) async fn execute_js_subprocess_with_cancel(
-    mode: RunnerMode,
-    language: JsLanguage,
-    code_bytes: &[u8],
-    input_bytes: &[u8],
-    limits: &SandboxLimits,
-    deadline: Instant,
-    mut cancel_rx: oneshot::Receiver<()>,
-) -> Result<(SandboxExecutionResult, Option<String>), SandboxError> {
-    if cancel_rx.try_recv().is_ok() {
-        return Err(SandboxError::TimedOut);
+struct StandbyChild {
+    bin: PathBuf,
+    child: Child,
+    stdout: ChildStdout,
+    spawned_at: Instant,
+}
+
+#[derive(Default)]
+struct StandbyPoolState {
+    idle: VecDeque<StandbyChild>,
+    spawning: usize,
+    hits: u64,
+    reaper_running: bool,
+    closed: bool,
+}
+
+pub(crate) struct JsStandbyPool {
+    target_size: usize,
+    state: Mutex<StandbyPoolState>,
+}
+
+impl JsStandbyPool {
+    pub(crate) fn new(max_concurrency: usize) -> Self {
+        Self {
+            target_size: max_concurrency.clamp(1, MAX_STANDBY_POOL_SIZE),
+            state: Mutex::default(),
+        }
     }
-    let Some(remaining) = deadline
-        .checked_duration_since(Instant::now())
-        .filter(|d| !d.is_zero())
-    else {
-        return Err(SandboxError::TimedOut);
-    };
-    let runner_bin = resolve_js_runner_bin()?;
+
+    pub(crate) fn hits(&self) -> u64 {
+        self.lock().hits
+    }
+
+    fn lock(&self) -> MutexGuard<'_, StandbyPoolState> {
+        self.state.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn checkout(self: &Arc<Self>, runner_bin: &Path) -> Option<StandbyChild> {
+        let mut chosen = None;
+        let mut discarded = Vec::new();
+        let needed = {
+            let mut state = self.lock();
+            if state.closed {
+                return None;
+            }
+            while let Some(mut entry) = state.idle.pop_front() {
+                if entry.bin == runner_bin
+                    && entry.spawned_at.elapsed() < STANDBY_MAX_AGE
+                    && matches!(entry.child.try_wait(), Ok(None))
+                {
+                    state.hits = state.hits.saturating_add(1);
+                    chosen = Some(entry);
+                    break;
+                }
+                discarded.push(entry);
+            }
+            let mut keep = VecDeque::with_capacity(state.idle.len());
+            while let Some(mut entry) = state.idle.pop_front() {
+                if entry.bin == runner_bin
+                    && entry.spawned_at.elapsed() < STANDBY_MAX_AGE
+                    && matches!(entry.child.try_wait(), Ok(None))
+                {
+                    keep.push_back(entry);
+                } else {
+                    discarded.push(entry);
+                }
+            }
+            state.idle = keep;
+            let deficit = self
+                .target_size
+                .saturating_sub(state.idle.len().saturating_add(state.spawning));
+            state.spawning = state.spawning.saturating_add(deficit);
+            deficit
+        };
+
+        if !discarded.is_empty() {
+            tokio::spawn(async move {
+                for mut entry in discarded {
+                    let _ = entry.child.stdin.take();
+                    let _ = entry.child.kill().await;
+                    let _ = entry.child.wait().await;
+                }
+            });
+        }
+
+        if needed > 0 {
+            let weak = Arc::downgrade(self);
+            let bin = runner_bin.to_path_buf();
+            tokio::spawn(async move {
+                replenish_standby(weak, bin, needed).await;
+            });
+        }
+
+        chosen
+    }
+
+    pub(crate) async fn execute_with_cancel(
+        self: &Arc<Self>,
+        req: JsExecRequest<'_>,
+        mut cancel_rx: oneshot::Receiver<()>,
+    ) -> Result<(SandboxExecutionResult, Option<String>), SandboxError> {
+        let JsExecRequest {
+            mode,
+            language,
+            code_bytes,
+            input_bytes,
+            limits,
+            deadline,
+        } = req;
+        if cancel_rx.try_recv().is_ok() {
+            return Err(SandboxError::TimedOut);
+        }
+        let Some(remaining) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            return Err(SandboxError::TimedOut);
+        };
+        let header = RunnerRequestHeader {
+            mode,
+            language,
+            limits: limits.clone(),
+            remaining_ms: (remaining.as_millis() as u64).max(1),
+            code_len: code_bytes.len(),
+            input_len: input_bytes.len(),
+        };
+        let header_bytes = serde_json::to_vec(&header).map_err(|_| SandboxError::Trap)?;
+        if header_bytes.len() > MAX_HEADER_BYTES {
+            return Err(SandboxError::Trap);
+        }
+
+        let runner_bin = resolve_js_runner_bin()?;
+        let (mut child, mut stdout, already_ready) =
+            if let Some(standby) = self.checkout(&runner_bin) {
+                (standby.child, standby.stdout, true)
+            } else {
+                let mut spawned = spawn_js_runner_child(&runner_bin, false)?;
+                let Some(stdout) = spawned.stdout.take() else {
+                    let _ = spawned.kill().await;
+                    let _ = spawned.wait().await;
+                    return Err(SandboxError::Trap);
+                };
+                (spawned, stdout, false)
+            };
+
+        let max_compiled = max_compiled_bytes(limits.max_module_bytes);
+
+        let io_future = async {
+            if let Some(mut stdin) = child.stdin.take() {
+                let mut request_frame = Vec::with_capacity(
+                    PROTOCOL_MAGIC.len()
+                        + 4
+                        + header_bytes.len()
+                        + code_bytes.len()
+                        + input_bytes.len(),
+                );
+                request_frame.extend_from_slice(PROTOCOL_MAGIC);
+                request_frame.extend_from_slice(&(header_bytes.len() as u32).to_be_bytes());
+                request_frame.extend_from_slice(&header_bytes);
+                request_frame.extend_from_slice(code_bytes);
+                request_frame.extend_from_slice(input_bytes);
+                let write_res = async {
+                    stdin.write_all(&request_frame).await?;
+                    stdin.flush().await?;
+                    Ok::<(), std::io::Error>(())
+                }
+                .await;
+                drop(stdin);
+                if let Err(err) = write_res
+                    && err.kind() != std::io::ErrorKind::BrokenPipe
+                {
+                    return Err(SandboxError::Trap);
+                }
+            }
+
+            let mut saw_ready = already_ready;
+            let mut execution_started = mode == RunnerMode::RunCompiled;
+            let mut marker = [0u8; 1];
+            loop {
+                match stdout.read_exact(&mut marker).await {
+                    Ok(_) => match marker[0] {
+                        PHASE_READY
+                            if !saw_ready
+                                && (mode == RunnerMode::RunCompiled || !execution_started) =>
+                        {
+                            saw_ready = true;
+                        }
+                        PHASE_EXECUTION_STARTED => {
+                            saw_ready = true;
+                            execution_started = true;
+                        }
+                        PHASE_RESPONSE => break,
+                        _ => return Err(phase_error(execution_started)),
+                    },
+                    Err(_) => return Err(phase_error(execution_started)),
+                }
+            }
+            let mut len_buf = [0u8; 4];
+            if stdout.read_exact(&mut len_buf).await.is_err() {
+                return Err(phase_error(execution_started));
+            }
+            let meta_len = u32::from_be_bytes(len_buf) as usize;
+            if meta_len == 0 || meta_len > MAX_HEADER_BYTES {
+                return Err(phase_error(execution_started));
+            }
+            let mut meta_buf = vec![0u8; meta_len];
+            if stdout.read_exact(&mut meta_buf).await.is_err() {
+                return Err(phase_error(execution_started));
+            }
+            let meta: RunnerResponseMeta =
+                serde_json::from_slice(&meta_buf).map_err(|_| phase_error(execution_started))?;
+
+            match meta {
+                RunnerResponseMeta::Err { error } => {
+                    let status = child
+                        .wait()
+                        .await
+                        .map_err(|_| phase_error(execution_started))?;
+                    if !status.success() {
+                        return Err(phase_error(execution_started));
+                    }
+                    Err(error)
+                }
+                RunnerResponseMeta::Ok {
+                    output_bytes,
+                    fuel_consumed,
+                    output_json_len,
+                    compiled_len,
+                } => {
+                    if output_json_len > limits.max_output_bytes
+                        || output_bytes > limits.max_output_bytes
+                    {
+                        return Err(SandboxError::OutputTooLarge);
+                    }
+                    if compiled_len > max_compiled {
+                        return Err(SandboxError::ModuleTooLarge);
+                    }
+                    let mut output_buf = vec![0u8; output_json_len];
+                    if stdout.read_exact(&mut output_buf).await.is_err() {
+                        return Err(phase_error(execution_started));
+                    }
+                    let compiled_module = if compiled_len > 0 {
+                        let mut compiled_buf = vec![0u8; compiled_len];
+                        if stdout.read_exact(&mut compiled_buf).await.is_err() {
+                            return Err(phase_error(execution_started));
+                        }
+                        Some(
+                            String::from_utf8(compiled_buf)
+                                .map_err(|_| phase_error(execution_started))?,
+                        )
+                    } else {
+                        None
+                    };
+                    let status = child
+                        .wait()
+                        .await
+                        .map_err(|_| phase_error(execution_started))?;
+                    if !status.success() {
+                        return Err(phase_error(execution_started));
+                    }
+                    Ok((output_buf, output_bytes, fuel_consumed, compiled_module))
+                }
+            }
+        };
+
+        let outcome = tokio::select! {
+            biased;
+            _ = &mut cancel_rx => Err(SandboxError::TimedOut),
+            timed = timeout_at(deadline.into(), io_future) => match timed {
+                Ok(inner) => inner,
+                Err(_) => Err(SandboxError::TimedOut),
+            }
+        };
+
+        let (output_buf, output_bytes, fuel_consumed, compiled_module) = match outcome {
+            Ok(ok) => ok,
+            Err(err) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                if Instant::now() >= deadline {
+                    return Err(SandboxError::TimedOut);
+                }
+                return Err(err);
+            }
+        };
+
+        if Instant::now() >= deadline {
+            return Err(SandboxError::TimedOut);
+        }
+
+        let output = parse_output(&output_buf)?;
+        if Instant::now() >= deadline {
+            return Err(SandboxError::TimedOut);
+        }
+        Ok((
+            SandboxExecutionResult {
+                output,
+                fuel_consumed: fuel_consumed.clamp(1, limits.max_fuel),
+                output_bytes,
+            },
+            compiled_module,
+        ))
+    }
+}
+
+pub(crate) struct JsExecRequest<'a> {
+    pub(crate) mode: RunnerMode,
+    pub(crate) language: JsLanguage,
+    pub(crate) code_bytes: &'a [u8],
+    pub(crate) input_bytes: &'a [u8],
+    pub(crate) limits: &'a SandboxLimits,
+    pub(crate) deadline: Instant,
+}
+
+impl Drop for JsStandbyPool {
+    fn drop(&mut self) {
+        let children = {
+            let mut state = self.lock();
+            state.closed = true;
+            std::mem::take(&mut state.idle)
+        };
+        let mut pending_reap = Vec::new();
+        for mut entry in children {
+            let _ = entry.child.stdin.take();
+            let _ = entry.child.start_kill();
+            if matches!(entry.child.try_wait(), Ok(None)) {
+                pending_reap.push(entry.child);
+            }
+        }
+        if !pending_reap.is_empty()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                for mut child in pending_reap {
+                    let _ = child.wait().await;
+                }
+            });
+        }
+    }
+}
+
+async fn reap_idle_standby(weak: Weak<JsStandbyPool>) {
+    loop {
+        tokio::time::sleep(STANDBY_REAP_INTERVAL).await;
+        let Some(pool) = weak.upgrade() else {
+            return;
+        };
+        let (stale, keep_running) = {
+            let mut state = pool.lock();
+            if state.closed {
+                state.reaper_running = false;
+                return;
+            }
+            let mut stale = Vec::new();
+            let mut keep = VecDeque::with_capacity(state.idle.len());
+            while let Some(mut entry) = state.idle.pop_front() {
+                if entry.spawned_at.elapsed() < STANDBY_MAX_AGE
+                    && matches!(entry.child.try_wait(), Ok(None))
+                {
+                    keep.push_back(entry);
+                } else {
+                    stale.push(entry);
+                }
+            }
+            state.idle = keep;
+            let keep_running = !state.idle.is_empty() || state.spawning > 0;
+            if !keep_running {
+                state.reaper_running = false;
+            }
+            (stale, keep_running)
+        };
+        for mut entry in stale {
+            let _ = entry.child.stdin.take();
+            let _ = entry.child.kill().await;
+            let _ = entry.child.wait().await;
+        }
+        if !keep_running {
+            return;
+        }
+    }
+}
+
+struct SpawningBudget {
+    pool: Weak<JsStandbyPool>,
+    remaining: usize,
+}
+
+impl Drop for SpawningBudget {
+    fn drop(&mut self) {
+        if self.remaining > 0
+            && let Some(pool) = self.pool.upgrade()
+        {
+            let mut state = pool.lock();
+            state.spawning = state.spawning.saturating_sub(self.remaining);
+        }
+    }
+}
+
+fn spawn_js_runner_child(runner_bin: &Path, ready_signal: bool) -> Result<Child, SandboxError> {
     let mut cmd = Command::new(runner_bin);
+    if ready_signal {
+        cmd.arg("--ready-signal");
+    }
     cmd.env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    cmd.spawn().map_err(|_| SandboxError::Trap)
+}
 
-    let mut child = cmd.spawn().map_err(|_| SandboxError::Trap)?;
-    let header = RunnerRequestHeader {
-        mode,
-        language,
-        limits: limits.clone(),
-        remaining_ms: (remaining.as_millis() as u64).max(1),
-        code_len: code_bytes.len(),
-        input_len: input_bytes.len(),
+async fn replenish_standby(weak: Weak<JsStandbyPool>, bin: PathBuf, count: usize) {
+    let mut budget = SpawningBudget {
+        pool: weak.clone(),
+        remaining: count,
     };
-    let header_bytes = serde_json::to_vec(&header).map_err(|_| SandboxError::Trap)?;
-    if header_bytes.len() > MAX_HEADER_BYTES {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        return Err(SandboxError::Trap);
-    }
-
-    let max_compiled = max_compiled_bytes(limits.max_module_bytes);
-
-    let io_future = async {
-        if let Some(mut stdin) = child.stdin.take() {
-            let write_res = async {
-                stdin.write_all(PROTOCOL_MAGIC).await?;
-                stdin
-                    .write_all(&(header_bytes.len() as u32).to_be_bytes())
-                    .await?;
-                stdin.write_all(&header_bytes).await?;
-                stdin.write_all(code_bytes).await?;
-                stdin.write_all(input_bytes).await?;
-                stdin.flush().await?;
-                Ok::<(), std::io::Error>(())
-            }
-            .await;
-            drop(stdin);
-            if let Err(err) = write_res
-                && err.kind() != std::io::ErrorKind::BrokenPipe
-            {
-                return Err(SandboxError::Trap);
-            }
-        }
-
-        let Some(mut stdout) = child.stdout.take() else {
-            return Err(SandboxError::Trap);
+    for _ in 0..count {
+        let Some(pool) = weak.upgrade() else {
+            return;
         };
-        let mut execution_started = mode == RunnerMode::RunCompiled;
-        let mut marker = [0u8; 1];
-        loop {
-            match stdout.read_exact(&mut marker).await {
-                Ok(_) => match marker[0] {
-                    PHASE_EXECUTION_STARTED => {
-                        execution_started = true;
-                    }
-                    PHASE_RESPONSE => break,
-                    _ => return Err(phase_error(execution_started)),
-                },
-                Err(_) => return Err(phase_error(execution_started)),
-            }
+        if pool.lock().closed {
+            return;
         }
-        let mut len_buf = [0u8; 4];
-        if stdout.read_exact(&mut len_buf).await.is_err() {
-            return Err(phase_error(execution_started));
-        }
-        let meta_len = u32::from_be_bytes(len_buf) as usize;
-        if meta_len == 0 || meta_len > MAX_HEADER_BYTES {
-            return Err(phase_error(execution_started));
-        }
-        let mut meta_buf = vec![0u8; meta_len];
-        if stdout.read_exact(&mut meta_buf).await.is_err() {
-            return Err(phase_error(execution_started));
-        }
-        let meta: RunnerResponseMeta =
-            serde_json::from_slice(&meta_buf).map_err(|_| phase_error(execution_started))?;
-
-        match meta {
-            RunnerResponseMeta::Err { error } => {
-                let status = child
-                    .wait()
-                    .await
-                    .map_err(|_| phase_error(execution_started))?;
-                if !status.success() {
-                    return Err(phase_error(execution_started));
-                }
-                Err(error)
-            }
-            RunnerResponseMeta::Ok {
-                output_bytes,
-                fuel_consumed,
-                output_json_len,
-                compiled_len,
-            } => {
-                if output_json_len > limits.max_output_bytes
-                    || output_bytes > limits.max_output_bytes
-                {
-                    return Err(SandboxError::OutputTooLarge);
-                }
-                if compiled_len > max_compiled {
-                    return Err(SandboxError::ModuleTooLarge);
-                }
-                let mut output_buf = vec![0u8; output_json_len];
-                if stdout.read_exact(&mut output_buf).await.is_err() {
-                    return Err(phase_error(execution_started));
-                }
-                let compiled_module = if compiled_len > 0 {
-                    let mut compiled_buf = vec![0u8; compiled_len];
-                    if stdout.read_exact(&mut compiled_buf).await.is_err() {
-                        return Err(phase_error(execution_started));
-                    }
-                    Some(
-                        String::from_utf8(compiled_buf)
-                            .map_err(|_| phase_error(execution_started))?,
-                    )
-                } else {
-                    None
-                };
-                let status = child
-                    .wait()
-                    .await
-                    .map_err(|_| phase_error(execution_started))?;
-                if !status.success() {
-                    return Err(phase_error(execution_started));
-                }
-                Ok((output_buf, output_bytes, fuel_consumed, compiled_module))
-            }
-        }
-    };
-
-    let outcome = tokio::select! {
-        biased;
-        _ = &mut cancel_rx => Err(SandboxError::TimedOut),
-        timed = timeout_at(deadline.into(), io_future) => match timed {
-            Ok(inner) => inner,
-            Err(_) => Err(SandboxError::TimedOut),
-        }
-    };
-
-    let (output_buf, output_bytes, fuel_consumed, compiled_module) = match outcome {
-        Ok(ok) => ok,
-        Err(err) => {
+        drop(pool);
+        let Ok(mut child) = spawn_js_runner_child(&bin, true) else {
+            return;
+        };
+        let Some(mut stdout) = child.stdout.take() else {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            if Instant::now() >= deadline {
-                return Err(SandboxError::TimedOut);
-            }
-            return Err(err);
+            return;
+        };
+        let mut ready = [0u8; 1];
+        let ready_ok = matches!(
+            tokio::time::timeout(STANDBY_READY_TIMEOUT, stdout.read_exact(&mut ready)).await,
+            Ok(Ok(_)) if ready[0] == PHASE_READY
+        );
+        if !ready_ok {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return;
         }
-    };
-
-    if Instant::now() >= deadline {
-        return Err(SandboxError::TimedOut);
+        let entry = StandbyChild {
+            bin: bin.clone(),
+            child,
+            stdout,
+            spawned_at: Instant::now(),
+        };
+        let Some(pool) = weak.upgrade() else {
+            let mut entry = entry;
+            let _ = entry.child.stdin.take();
+            let _ = entry.child.kill().await;
+            let _ = entry.child.wait().await;
+            return;
+        };
+        let (rejected, spawn_reaper) = {
+            let mut state = pool.lock();
+            budget.remaining = budget.remaining.saturating_sub(1);
+            state.spawning = state.spawning.saturating_sub(1);
+            if state.closed || state.idle.len() >= pool.target_size {
+                (Some(entry), false)
+            } else {
+                state.idle.push_back(entry);
+                let start = !state.reaper_running;
+                if start {
+                    state.reaper_running = true;
+                }
+                (None, start)
+            }
+        };
+        if spawn_reaper {
+            let weak_reaper = weak.clone();
+            tokio::spawn(async move {
+                reap_idle_standby(weak_reaper).await;
+            });
+        }
+        if let Some(mut entry) = rejected {
+            let _ = entry.child.stdin.take();
+            let _ = entry.child.kill().await;
+            let _ = entry.child.wait().await;
+            return;
+        }
     }
-
-    let output = parse_output(&output_buf)?;
-    if Instant::now() >= deadline {
-        return Err(SandboxError::TimedOut);
-    }
-    Ok((
-        SandboxExecutionResult {
-            output,
-            fuel_consumed: fuel_consumed.clamp(1, limits.max_fuel),
-            output_bytes,
-        },
-        compiled_module,
-    ))
 }
 
 #[cfg(test)]

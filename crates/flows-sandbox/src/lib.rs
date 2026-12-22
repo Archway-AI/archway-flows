@@ -36,9 +36,9 @@ pub use js::{JsLanguage, JsSource};
 #[doc(hidden)]
 pub mod js_protocol {
     pub use crate::js::{
-        MAX_HEADER_BYTES, PHASE_EXECUTION_STARTED, PHASE_RESPONSE, PROTOCOL_MAGIC, RunnerMode,
-        RunnerRequestHeader, RunnerResponseMeta, max_compiled_bytes, remaining_deadline,
-        trim_ascii_ws, validate_js_sizes,
+        MAX_HEADER_BYTES, PHASE_EXECUTION_STARTED, PHASE_READY, PHASE_RESPONSE, PROTOCOL_MAGIC,
+        RunnerMode, RunnerRequestHeader, RunnerResponseMeta, max_compiled_bytes,
+        remaining_deadline, trim_ascii_ws, validate_js_sizes,
     };
     pub use crate::validation::{serialize_bounded, validate_output};
 }

@@ -23,6 +23,7 @@ use flows_kernel::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock, RwLock};
 use temporalio_macros::{workflow, workflow_methods};
@@ -85,15 +86,136 @@ pub struct FlowRunInput {
     pub strict_trigger_validation: Option<bool>,
 }
 
+const MAX_VALIDATED_FLOW_CACHE_GENERATION: usize = 512;
+const MAX_VALIDATED_FLOW_CACHE_ENTRY_BYTES: usize = 512 * 1024;
+const MAX_VALIDATED_FLOW_CACHE_GENERATION_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct ValidatedFlowKey([u8; 32]);
+
+impl ValidatedFlowKey {
+    fn compute(
+        flow_slug: &str,
+        flow_version_id: &str,
+        inline_js: bool,
+        strict_triggers: bool,
+        definition_bytes: &[u8],
+    ) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update((flow_slug.len() as u64).to_be_bytes());
+        hasher.update(flow_slug.as_bytes());
+        hasher.update((flow_version_id.len() as u64).to_be_bytes());
+        hasher.update(flow_version_id.as_bytes());
+        hasher.update([u8::from(inline_js), u8::from(strict_triggers)]);
+        hasher.update((definition_bytes.len() as u64).to_be_bytes());
+        hasher.update(definition_bytes);
+        Self(hasher.finalize().into())
+    }
+}
+
+#[derive(Clone)]
+struct CachedValidatedFlow {
+    flow: Arc<FlowDefinitionV1>,
+    approx_bytes: usize,
+}
+
+#[derive(Default)]
+struct ValidatedFlowCache {
+    hot: HashMap<ValidatedFlowKey, CachedValidatedFlow>,
+    hot_bytes: usize,
+    warm: HashMap<ValidatedFlowKey, CachedValidatedFlow>,
+}
+
+impl ValidatedFlowCache {
+    fn insert(&mut self, key: ValidatedFlowKey, flow: Arc<FlowDefinitionV1>, approx_bytes: usize) {
+        if approx_bytes > MAX_VALIDATED_FLOW_CACHE_ENTRY_BYTES {
+            return;
+        }
+        if let Some(prev) = self.hot.remove(&key) {
+            self.hot_bytes = self.hot_bytes.saturating_sub(prev.approx_bytes);
+        }
+        if self.hot.len() >= MAX_VALIDATED_FLOW_CACHE_GENERATION
+            || self.hot_bytes.saturating_add(approx_bytes)
+                > MAX_VALIDATED_FLOW_CACHE_GENERATION_BYTES
+        {
+            self.warm = std::mem::take(&mut self.hot);
+            self.hot_bytes = 0;
+        }
+        self.hot_bytes = self.hot_bytes.saturating_add(approx_bytes);
+        self.hot
+            .insert(key, CachedValidatedFlow { flow, approx_bytes });
+    }
+}
+
+fn validated_flow_cache() -> &'static RwLock<ValidatedFlowCache> {
+    static CACHE: OnceLock<RwLock<ValidatedFlowCache>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(ValidatedFlowCache::default()))
+}
+
+fn cached_validated_flow(key: &ValidatedFlowKey) -> Option<Arc<FlowDefinitionV1>> {
+    let cache = validated_flow_cache();
+    let warm_hit = if let Ok(guard) = cache.read() {
+        if let Some(entry) = guard.hot.get(key) {
+            return Some(Arc::clone(&entry.flow));
+        }
+        guard.warm.get(key).cloned()
+    } else {
+        None
+    };
+    if let Some(entry) = warm_hit {
+        if let Ok(mut guard) = cache.write() {
+            guard.insert(*key, Arc::clone(&entry.flow), entry.approx_bytes);
+        }
+        return Some(entry.flow);
+    }
+    None
+}
+
+fn store_validated_flow(key: ValidatedFlowKey, flow: Arc<FlowDefinitionV1>, approx_bytes: usize) {
+    if approx_bytes > MAX_VALIDATED_FLOW_CACHE_ENTRY_BYTES {
+        return;
+    }
+    let cache = validated_flow_cache();
+    if let Ok(mut guard) = cache.write() {
+        guard.insert(key, flow, approx_bytes);
+    }
+}
+
 impl FlowRunInput {
     fn take_definition(
         &mut self,
         inline_js: bool,
         strict_triggers: bool,
-    ) -> StepResult<FlowDefinitionV1> {
+    ) -> StepResult<Arc<FlowDefinitionV1>> {
+        let raw_definition = self.definition.take();
+        if self.flow_version_id.is_empty() {
+            return Err("INVALID_DEFINITION");
+        }
+        let cache_entry = serde_json::to_vec(&raw_definition).ok().and_then(|bytes| {
+            let approx_bytes = bytes
+                .len()
+                .saturating_add(self.flow_slug.len())
+                .saturating_add(self.flow_version_id.len());
+            if approx_bytes > MAX_VALIDATED_FLOW_CACHE_ENTRY_BYTES {
+                return None;
+            }
+            let key = ValidatedFlowKey::compute(
+                &self.flow_slug,
+                &self.flow_version_id,
+                inline_js,
+                strict_triggers,
+                &bytes,
+            );
+            Some((key, approx_bytes))
+        });
+        if let Some((ref key, _)) = cache_entry
+            && let Some(cached) = cached_validated_flow(key)
+        {
+            return Ok(cached);
+        }
         let flow: FlowDefinitionV1 =
-            serde_json::from_value(self.definition.take()).map_err(|_| "INVALID_DEFINITION")?;
-        if self.flow_version_id.is_empty() || flow.slug != self.flow_slug {
+            serde_json::from_value(raw_definition).map_err(|_| "INVALID_DEFINITION")?;
+        if flow.slug != self.flow_slug {
             return Err("INVALID_DEFINITION");
         }
         let report = validate_flow_with_schemas_opts(
@@ -106,6 +228,10 @@ impl FlowRunInput {
             },
         );
         if report.valid {
+            let flow = Arc::new(flow);
+            if let Some((key, approx_bytes)) = cache_entry {
+                store_validated_flow(key, Arc::clone(&flow), approx_bytes);
+            }
             return Ok(flow);
         }
         if let Some(issue) = report.errors.first() {
@@ -610,5 +736,38 @@ mod tests {
             make().take_definition(true, true).err(),
             Some("INVALID_DEFINITION")
         );
+    }
+
+    #[test]
+    fn validated_flow_cache_hits_on_repeat_and_misses_on_flag_or_content_change() {
+        let def = json!({
+            "schema": "archway.flows.definition.v1",
+            "slug": "cache-hit-test",
+            "title": "Cache Hit Test",
+            "tenant": {"connectProfileSlug": "primary"},
+            "trigger": {"id": "start", "type": "manual"},
+            "nodes": [{"id": "done", "type": "noop"}],
+            "edges": [{"from": "start", "port": "out", "to": "done"}]
+        });
+        let make = |title: &str| {
+            let mut d = def.clone();
+            d["title"] = json!(title);
+            serde_json::from_value::<FlowRunInput>(json!({
+                "org_id": "ours", "flow_slug": "cache-hit-test", "flow_version_id": "v1",
+                "run_record_id": "r1", "definition": d, "trigger_event": {}
+            }))
+            .unwrap()
+        };
+        let first = make("Cache Hit Test").take_definition(true, true).unwrap();
+        let second = make("Cache Hit Test").take_definition(true, true).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+
+        let different_flags = make("Cache Hit Test").take_definition(false, true).unwrap();
+        assert!(!Arc::ptr_eq(&first, &different_flags));
+
+        let different_body = make("Cache Hit Test V2")
+            .take_definition(true, true)
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &different_body));
     }
 }

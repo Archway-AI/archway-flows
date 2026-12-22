@@ -6,6 +6,7 @@ import { buildFlowsConfigEnvelope } from '@archwayai/flows-config';
 import { applyControlPlaneSchema, createPool, withOrgTx } from '@archwayai/flows-db';
 import { TOP25_CONNECTOR_PACK, TOP25_STARTER_TEMPLATES, exportTop25ConnectTools } from '@archwayai/flows-extensions';
 import {
+  WorkflowBridgeError,
   createApp,
   createStaticTokenAuthResolver,
   signInternalOrgRequest,
@@ -1667,6 +1668,356 @@ test('Wave 5.3 polling auto-schedules, internal poll HMAC, form/chat ingress, an
     assert.equal((await applyConfig(buildFlowsConfigEnvelope({ flows: [reassignB] }))).status, 500);
     failDeleteScheduleIds.delete('nightly-reassign');
     assert.equal((await app.request('/v1/flows/reassign-b/publish', { method: 'POST', headers: authA, body: '{}' })).status, 200);
+
+    // Bulk poll admission edge cases: intra-batch duplicates, partial quota exhaustion rollback,
+    // and partial workflow start failure refund without advancing cursor.
+    const bulkOrg = `org_bulk_poll_${randomUUID().slice(0, 8)}`;
+    const bulkStarted: string[] = [];
+    const failKeys = new Set<string>();
+    const bulkApp = createApp({
+      pool: appPool,
+      authResolver: createStaticTokenAuthResolver({
+        bulkAdmin: { orgId: bulkOrg, actorId: 'bulk_adm', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+      }),
+      ingressResolver: () => null,
+      internalAuthSecret: internalSecret,
+      nowSec: () => nowSec,
+      workflowStarter: {
+        async startWorkflow(req) {
+          for (const key of failKeys) {
+            if (req.workflowId.endsWith(`:${key}`)) {
+              throw new WorkflowBridgeError('confirmed failure', 400, true);
+            }
+          }
+          bulkStarted.push(req.workflowId);
+          return { workflowId: req.workflowId, runId: `brun_${bulkStarted.length}` };
+        },
+        async syncSchedule() {},
+        async deleteSchedule() {},
+      },
+    });
+    const bulkAuth = { authorization: 'Bearer bulkAdmin', 'content-type': 'application/json' };
+    const bulkPollDef = { ...pollDef, slug: 'bulk-edge-poll', title: 'Bulk Edge Poll' };
+    assert.equal((await bulkApp.request('/v1/flows', { method: 'POST', headers: bulkAuth, body: JSON.stringify({ slug: bulkPollDef.slug, title: bulkPollDef.title }) })).status, 201);
+    assert.equal((await bulkApp.request(`/v1/flows/${bulkPollDef.slug}/versions`, { method: 'POST', headers: bulkAuth, body: JSON.stringify(bulkPollDef) })).status, 201);
+    assert.equal((await bulkApp.request(`/v1/flows/${bulkPollDef.slug}/publish`, { method: 'POST', headers: bulkAuth, body: '{}' })).status, 200);
+
+    // Intra-batch duplicate keys deduplicated cleanly
+    const dupBatch = await bulkApp.request(`/v1/triggers/poll/${bulkPollDef.slug}`, {
+      method: 'POST',
+      headers: bulkAuth,
+      body: JSON.stringify({
+        items: [
+          { key: 'b1', payload: { dispute_id: 'b1' } },
+          { key: 'b2', payload: { dispute_id: 'b2' } },
+          { key: 'b1', payload: { dispute_id: 'b1' } },
+          { key: 'b3', payload: { dispute_id: 'b3' } },
+        ],
+        nextCursor: 'bulk_c1',
+      }),
+    });
+    assert.equal(dupBatch.status, 202);
+    const dupBatchBody = (await dupBatch.json()) as { started: unknown[]; duplicates: unknown[]; cursor: string; revision: number };
+    assert.equal(dupBatchBody.started.length, 3);
+    assert.equal(dupBatchBody.duplicates.length, 1);
+    assert.equal(dupBatchBody.cursor, 'bulk_c1');
+    assert.equal(dupBatchBody.revision, 1);
+
+    // Partial failure refunds quota for confirmed_not_started item, keeps successful items deduped, and leaves cursor unchanged
+    failKeys.add('b5');
+    const partialFailRes = await bulkApp.request(`/v1/triggers/poll/${bulkPollDef.slug}`, {
+      method: 'POST',
+      headers: bulkAuth,
+      body: JSON.stringify({
+        items: [
+          { key: 'b4', payload: { dispute_id: 'b4' } },
+          { key: 'b5', payload: { dispute_id: 'b5' } },
+          { key: 'b6', payload: { dispute_id: 'b6' } },
+        ],
+        nextCursor: 'bulk_c2',
+      }),
+    });
+    assert.equal(partialFailRes.status, 503);
+    const partialFailBody = (await partialFailRes.json()) as { started: unknown[]; failures: Array<{ key: string }> };
+    assert.equal(partialFailBody.started.length, 2);
+    assert.equal(partialFailBody.failures.length, 1);
+    assert.equal(partialFailBody.failures[0]?.key, 'b5');
+
+    // Retry succeeds: b4 & b6 deduplicated, b5 started, cursor advances to bulk_c2
+    failKeys.delete('b5');
+    const retryRes = await bulkApp.request(`/v1/triggers/poll/${bulkPollDef.slug}`, {
+      method: 'POST',
+      headers: bulkAuth,
+      body: JSON.stringify({
+        items: [
+          { key: 'b4', payload: { dispute_id: 'b4' } },
+          { key: 'b5', payload: { dispute_id: 'b5' } },
+          { key: 'b6', payload: { dispute_id: 'b6' } },
+        ],
+        nextCursor: 'bulk_c2',
+      }),
+    });
+    assert.equal(retryRes.status, 202);
+    const retryBody = (await retryRes.json()) as { started: Array<{ key: string }>; duplicates: unknown[]; cursor: string; revision: number };
+    assert.deepEqual(retryBody.started.map(s => s.key), ['b5']);
+    assert.equal(retryBody.duplicates.length, 2);
+    assert.equal(retryBody.cursor, 'bulk_c2');
+    assert.equal(retryBody.revision, 2);
+
+    // Partial quota exhaustion: allow only 2 more runs today (6 already started -> cap at 8),
+    // send 4 fresh items -> admits exact 2, leaves zero phantom pending rows for q3/q4, and keeps cursor at bulk_c2
+    const setQuotaRes = await bulkApp.request('/v1/quotas', {
+      method: 'PUT',
+      headers: bulkAuth,
+      body: JSON.stringify({ max_runs_per_day: 8 }),
+    });
+    assert.equal(setQuotaRes.status, 200);
+    const quotaBatchRes = await bulkApp.request(`/v1/triggers/poll/${bulkPollDef.slug}`, {
+      method: 'POST',
+      headers: bulkAuth,
+      body: JSON.stringify({
+        items: [
+          { key: 'q1', payload: { dispute_id: 'q1' } },
+          { key: 'q2', payload: { dispute_id: 'q2' } },
+          { key: 'q3', payload: { dispute_id: 'q3' } },
+          { key: 'q4', payload: { dispute_id: 'q4' } },
+        ],
+        nextCursor: 'bulk_c3',
+      }),
+    });
+    assert.equal(quotaBatchRes.status, 429);
+    const quotaBatchBody = (await quotaBatchRes.json()) as { started: Array<{ key: string }>; cursor: string; revision: number };
+    assert.deepEqual(quotaBatchBody.started.map(s => s.key), ['q1', 'q2']);
+    assert.equal(quotaBatchBody.cursor, 'bulk_c2');
+    assert.equal(quotaBatchBody.revision, 2);
+    const phantomRows = await withOrgTx(appPool, bulkOrg, client =>
+      client.query<{ workflow_id: string }>("SELECT workflow_id FROM fl_runs WHERE workflow_id LIKE '%:q3' OR workflow_id LIKE '%:q4'"),
+    );
+    assert.equal(phantomRows.rows.length, 0, 'unadmitted poll items after quota cutoff must leave zero fl_runs rows');
+
+    // H2 regression: concurrency=1 with stale pending run X in DB + ordered batch [fresh Y, X]
+    // must reap stale X and admit Y without stalling in an infinite retry loop.
+    const stallOrg = `org_stall_poll_${randomUUID().slice(0, 8)}`;
+    const stallStarted: string[] = [];
+    const stallApp = createApp({
+      pool: appPool,
+      authResolver: createStaticTokenAuthResolver({
+        stallAdmin: { orgId: stallOrg, actorId: 'stall_adm', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+      }),
+      ingressResolver: () => null,
+      internalAuthSecret: internalSecret,
+      nowSec: () => nowSec,
+      workflowStarter: {
+        async startWorkflow(req) {
+          stallStarted.push(req.workflowId);
+          return { workflowId: req.workflowId, runId: `srun_${stallStarted.length}` };
+        },
+        async syncSchedule() {},
+        async deleteSchedule() {},
+      },
+    });
+    const stallAuth = { authorization: 'Bearer stallAdmin', 'content-type': 'application/json' };
+    const stallPollDef = { ...pollDef, slug: 'stall-edge-poll', title: 'Stall Edge Poll' };
+    const stallFlowRes = await stallApp.request('/v1/flows', { method: 'POST', headers: stallAuth, body: JSON.stringify({ slug: stallPollDef.slug, title: stallPollDef.title }) });
+    assert.equal(stallFlowRes.status, 201);
+    const { id: stallFlowId } = (await stallFlowRes.json()) as { id: string };
+    const stallVerRes = await stallApp.request(`/v1/flows/${stallPollDef.slug}/versions`, { method: 'POST', headers: stallAuth, body: JSON.stringify(stallPollDef) });
+    assert.equal(stallVerRes.status, 201);
+    const { id: stallVerId } = (await stallVerRes.json()) as { id: string };
+    assert.equal((await stallApp.request(`/v1/flows/${stallPollDef.slug}/publish`, { method: 'POST', headers: stallAuth, body: '{}' })).status, 200);
+    assert.equal((await stallApp.request('/v1/quotas', { method: 'PUT', headers: stallAuth, body: JSON.stringify({ max_concurrent_runs: 1 }) })).status, 200);
+
+    // Seed stale pending run X (started 600s ago, lease expired 540s ago) for key "stale_x"
+    await withOrgTx(appPool, stallOrg, async client => {
+      const staleRunId = randomUUID();
+      await client.query(
+        "INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,started_at,lease_expires_at) VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,'{}'::jsonb,to_timestamp($8::double precision - 600),to_timestamp($8::double precision - 540))",
+        [staleRunId, stallOrg, stallFlowId, stallVerId, `${stallOrg}:${stallPollDef.slug}:poll:placeholder_x`, `pending:${staleRunId}`, 'evt_stale_x', nowSec],
+      );
+    });
+    // Replace placeholder_x with the exact source-scoped workflow_id used by stallPollDef
+    const scopedProbe = await stallApp.request(`/v1/triggers/poll/${stallPollDef.slug}`, {
+      method: 'POST',
+      headers: stallAuth,
+      body: JSON.stringify({
+        items: [
+          { key: 'fresh_y', payload: { dispute_id: 'fresh_y' } },
+          { key: 'stale_x', payload: { dispute_id: 'stale_x' } },
+        ],
+        nextCursor: 'stall_c1',
+      }),
+    });
+    assert.equal(scopedProbe.status, 429);
+    const scopedProbeBody = (await scopedProbe.json()) as { started: Array<{ key: string; workflow_id: string }> };
+    assert.deepEqual(scopedProbeBody.started.map(s => s.key), ['fresh_y']);
+    const scopePrefix = scopedProbeBody.started[0]!.workflow_id.replace(/:fresh_y$/, '');
+    // Now mark fresh_y succeeded and seed an exact-matching stale pending run for "stale_x2" so [fresh_y2, stale_x2] hits the exact collision!
+    await withOrgTx(appPool, stallOrg, async client => {
+      await client.query("UPDATE fl_runs SET status='succeeded',finished_at=now() WHERE workflow_id=$1", [scopedProbeBody.started[0]!.workflow_id]);
+      const stale2Id = randomUUID();
+      await client.query(
+        "INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,started_at,lease_expires_at) VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,'{}'::jsonb,to_timestamp($8::double precision - 600),to_timestamp($8::double precision - 540))",
+        [stale2Id, stallOrg, stallFlowId, stallVerId, `${scopePrefix}:stale_x2`, `pending:${stale2Id}`, 'evt_stale_x2', nowSec],
+      );
+    });
+    const exactCollisionRes = await stallApp.request(`/v1/triggers/poll/${stallPollDef.slug}`, {
+      method: 'POST',
+      headers: stallAuth,
+      body: JSON.stringify({
+        items: [
+          { key: 'fresh_y2', payload: { dispute_id: 'fresh_y2' } },
+          { key: 'stale_x2', payload: { dispute_id: 'stale_x2' } },
+        ],
+        nextCursor: 'stall_c2',
+      }),
+    });
+    assert.equal(exactCollisionRes.status, 429);
+    const exactCollisionBody = (await exactCollisionRes.json()) as { started: Array<{ key: string }> };
+    assert.deepEqual(exactCollisionBody.started.map(s => s.key), ['fresh_y2']);
+    const stale2Row = await withOrgTx(appPool, stallOrg, client =>
+      client.query<{ status: string }>('SELECT status FROM fl_runs WHERE workflow_id=$1', [`${scopePrefix}:stale_x2`]),
+    );
+    assert.equal(stale2Row.rows[0]?.status, 'timed_out');
+
+    const waveOrg = `org_wave_poll_${randomUUID().slice(0, 8)}`;
+    const waveApp = createApp({
+      pool: appPool,
+      authResolver: createStaticTokenAuthResolver({
+        waveAdmin: { orgId: waveOrg, actorId: 'wave_adm', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+      }),
+      ingressResolver: () => null,
+      internalAuthSecret: internalSecret,
+      nowSec: () => nowSec,
+      workflowStarter: {
+        async startWorkflow(req) {
+          if (req.workflowId.endsWith(':w19')) {
+            const err = new Error('simulated_not_started') as Error & { code?: string };
+            err.code = 'ECONNREFUSED';
+            throw err;
+          }
+          return { workflowId: req.workflowId, runId: `wrun_${req.workflowId}` };
+        },
+        async syncSchedule() {},
+        async deleteSchedule() {},
+      },
+    });
+    const waveAuth = { authorization: 'Bearer waveAdmin', 'content-type': 'application/json' };
+    const wavePollDef = { ...pollDef, slug: 'wave-stop-poll', title: 'Wave Stop Poll' };
+    assert.equal((await waveApp.request('/v1/flows', { method: 'POST', headers: waveAuth, body: JSON.stringify({ slug: wavePollDef.slug, title: wavePollDef.title }) })).status, 201);
+    assert.equal((await waveApp.request(`/v1/flows/${wavePollDef.slug}/versions`, { method: 'POST', headers: waveAuth, body: JSON.stringify(wavePollDef) })).status, 201);
+    assert.equal((await waveApp.request(`/v1/flows/${wavePollDef.slug}/publish`, { method: 'POST', headers: waveAuth, body: '{}' })).status, 200);
+    const waveItems = [
+      ...Array.from({ length: 20 }, (_, i) => ({ key: `w${i}`, payload: { dispute_id: `w${i}` } })),
+      { key: 'w20', payload: { dispute_id: 'w20' } },
+      { key: 'w0', payload: { dispute_id: 'w0' } },
+    ];
+    const waveRes = await waveApp.request(`/v1/triggers/poll/${wavePollDef.slug}`, {
+      method: 'POST',
+      headers: waveAuth,
+      body: JSON.stringify({ items: waveItems, nextCursor: 'wave_c1' }),
+    });
+    assert.equal(waveRes.status, 503);
+    const waveBody = (await waveRes.json()) as { started: Array<{ key: string }>; duplicates: Array<{ key: string }>; failures: Array<{ key: string }> };
+    assert.equal(waveBody.started.length, 19);
+    assert.deepEqual(waveBody.failures.map(f => f.key), ['w19']);
+    assert.deepEqual(waveBody.duplicates, []);
+
+    const twoFlowOrg = `org_two_flow_${randomUUID().slice(0, 8)}`;
+    const twoFlowApp = createApp({
+      pool: appPool,
+      authResolver: createStaticTokenAuthResolver({
+        tfAdmin: { orgId: twoFlowOrg, actorId: 'tf_adm', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+      }),
+      ingressResolver: () => null,
+      internalAuthSecret: internalSecret,
+      nowSec: () => nowSec,
+      workflowStarter: {
+        async startWorkflow(req) {
+          return { workflowId: req.workflowId, runId: `tfrun_${req.workflowId}` };
+        },
+        async syncSchedule() {},
+        async deleteSchedule() {},
+      },
+    });
+    const tfAuth = { authorization: 'Bearer tfAdmin', 'content-type': 'application/json' };
+    const tfDefA = { ...pollDef, slug: 'two-flow-a', title: 'Two Flow A' };
+    const tfDefB = { ...pollDef, slug: 'two-flow-b', title: 'Two Flow B' };
+    const tfFlowARes = await twoFlowApp.request('/v1/flows', { method: 'POST', headers: tfAuth, body: JSON.stringify({ slug: tfDefA.slug, title: tfDefA.title }) });
+    const tfFlowBRes = await twoFlowApp.request('/v1/flows', { method: 'POST', headers: tfAuth, body: JSON.stringify({ slug: tfDefB.slug, title: tfDefB.title }) });
+    const { id: tfFlowAId } = (await tfFlowARes.json()) as { id: string };
+    const { id: tfFlowBId } = (await tfFlowBRes.json()) as { id: string };
+    const tfVerARes = await twoFlowApp.request(`/v1/flows/${tfDefA.slug}/versions`, { method: 'POST', headers: tfAuth, body: JSON.stringify(tfDefA) });
+    const tfVerBRes = await twoFlowApp.request(`/v1/flows/${tfDefB.slug}/versions`, { method: 'POST', headers: tfAuth, body: JSON.stringify(tfDefB) });
+    const { id: tfVerAId } = (await tfVerARes.json()) as { id: string };
+    const { id: tfVerBId } = (await tfVerBRes.json()) as { id: string };
+    assert.equal((await twoFlowApp.request(`/v1/flows/${tfDefA.slug}/publish`, { method: 'POST', headers: tfAuth, body: '{}' })).status, 200);
+    assert.equal((await twoFlowApp.request(`/v1/flows/${tfDefB.slug}/publish`, { method: 'POST', headers: tfAuth, body: '{}' })).status, 200);
+
+    const probeA = await twoFlowApp.request(`/v1/triggers/poll/${tfDefA.slug}`, {
+      method: 'POST',
+      headers: tfAuth,
+      body: JSON.stringify({ items: [{ key: 'seed_a', payload: { dispute_id: 'seed_a' } }] }),
+    });
+    const probeB = await twoFlowApp.request(`/v1/triggers/poll/${tfDefB.slug}`, {
+      method: 'POST',
+      headers: tfAuth,
+      body: JSON.stringify({ items: [{ key: 'seed_b', payload: { dispute_id: 'seed_b' } }] }),
+    });
+    const prefixA = ((await probeA.json()) as { started: Array<{ workflow_id: string }> }).started[0]!.workflow_id.replace(/:seed_a$/, '');
+    const prefixB = ((await probeB.json()) as { started: Array<{ workflow_id: string }> }).started[0]!.workflow_id.replace(/:seed_b$/, '');
+
+    assert.equal((await twoFlowApp.request('/v1/quotas', { method: 'PUT', headers: tfAuth, body: JSON.stringify({ max_concurrent_runs: 2 }) })).status, 200);
+    await withOrgTx(appPool, twoFlowOrg, async client => {
+      await client.query("UPDATE fl_runs SET status='succeeded',finished_at=now()");
+      for (const [fId, vId, wfId] of [
+        [tfFlowAId, tfVerAId, `${prefixA}:stale_a`],
+        [tfFlowBId, tfVerBId, `${prefixB}:stale_b`],
+      ] as const) {
+        const rid = randomUUID();
+        await client.query(
+          "INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,started_at,lease_expires_at) VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,'{}'::jsonb,to_timestamp($8::double precision - 600),to_timestamp($8::double precision - 540))",
+          [rid, twoFlowOrg, fId, vId, wfId, `pending:${rid}`, `evt_${rid}`, nowSec],
+        );
+      }
+    });
+    const [resA, resB] = await Promise.all([
+      twoFlowApp.request(`/v1/triggers/poll/${tfDefA.slug}`, {
+        method: 'POST',
+        headers: tfAuth,
+        body: JSON.stringify({
+          items: [
+            { key: 'fresh_a', payload: { dispute_id: 'fresh_a' } },
+            { key: 'stale_a', payload: { dispute_id: 'stale_a' } },
+          ],
+        }),
+      }),
+      twoFlowApp.request(`/v1/triggers/poll/${tfDefB.slug}`, {
+        method: 'POST',
+        headers: tfAuth,
+        body: JSON.stringify({
+          items: [
+            { key: 'fresh_b', payload: { dispute_id: 'fresh_b' } },
+            { key: 'stale_b', payload: { dispute_id: 'stale_b' } },
+          ],
+        }),
+      }),
+    ]);
+    assert.ok(resA.status === 202 || resA.status === 429, `Flow A unexpected status ${resA.status}`);
+    assert.ok(resB.status === 202 || resB.status === 429, `Flow B unexpected status ${resB.status}`);
+    const bodyA = (await resA.json()) as { started: Array<{ key: string }> };
+    const bodyB = (await resB.json()) as { started: Array<{ key: string }> };
+    assert.equal(
+      bodyA.started.length + bodyB.started.length,
+      2,
+      `expected exactly 2 runs admitted across concurrent flows under max_concurrent_runs=2, got A=${bodyA.started.length} B=${bodyB.started.length}`,
+    );
+    const remainingExpired = await withOrgTx(appPool, twoFlowOrg, client =>
+      client.query<{ workflow_id: string }>(
+        "SELECT workflow_id FROM fl_runs WHERE status='pending' AND lease_expires_at <= to_timestamp($1::double precision)",
+        [nowSec],
+      ),
+    );
+    assert.equal(remainingExpired.rows.length, 0, 'both stale pending rows must be reaped or reclaimed');
   } finally {
     if (appPool) await appPool.end();
     await adminPool.end();

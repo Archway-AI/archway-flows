@@ -197,3 +197,57 @@ fn missing_write_key_is_reported_even_if_governance_is_incomplete() {
         Some("MISSING_IDEMPOTENCY_KEY")
     );
 }
+
+#[test]
+fn local_activity_error_decoder_requires_patch_for_unwrapped_failures() {
+    use temporalio_common::{
+        data_converters::{
+            ActivityExecutionDecodeHint, DataConverter, SerializationContextData,
+            WorkflowSerializationContext,
+        },
+        protos::temporal::api::{
+            common::v1::{Payload, Payloads},
+            failure::v1::{ApplicationFailureInfo, Failure, failure::FailureInfo},
+        },
+    };
+
+    let failure = Failure {
+        message: "SANDBOX_OUT_OF_FUEL".into(),
+        failure_info: Some(FailureInfo::ApplicationFailureInfo(
+            ApplicationFailureInfo {
+                r#type: "SANDBOX_OUT_OF_FUEL".into(),
+                non_retryable: true,
+                details: Some(Payloads {
+                    payloads: vec![Payload {
+                        data: br#""rcpt_local_1""#.to_vec(),
+                        ..Default::default()
+                    }],
+                }),
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    };
+    let err = DataConverter::default()
+        .to_error(
+            &SerializationContextData::Workflow(WorkflowSerializationContext::new()),
+            failure,
+            ActivityExecutionDecodeHint::new(false),
+        )
+        .unwrap();
+    let input = serde_json::from_value::<FlowRunInput>(json!({
+        "org_id": "org", "flow_slug": "f", "flow_version_id": "v1",
+        "run_record_id": "r1", "definition": {}, "trigger_event": {}
+    }))
+    .unwrap();
+    let mut step = Step::new(&input, "n1", WorkflowCancellationToken::new());
+    // Unpatched replay preserves pre-change ACTIVITY_FAILED classification.
+    assert_eq!(step.decode_activity_error(&err, false), "ACTIVITY_FAILED");
+    assert_eq!(step.receipt_id, None);
+    // Patched local activity decoding extracts exact error code and receipt id.
+    assert_eq!(
+        step.decode_activity_error(&err, true),
+        "SANDBOX_OUT_OF_FUEL"
+    );
+    assert_eq!(step.receipt_id.as_deref(), Some("rcpt_local_1"));
+}

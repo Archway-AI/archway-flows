@@ -20,14 +20,24 @@ function freePort() {
   });
 }
 
-async function waitReady(url, deadlineMs = 30_000) {
+async function waitReady(url, signal, deadlineMs = 30_000) {
   const deadline = Date.now() + deadlineMs;
   while (Date.now() < deadline) {
+    if (signal?.aborted) throw signal.reason ?? new Error('aborted');
     try {
-      const res = await fetch(url);
+      const res = await fetch(url, { signal });
       if (res.ok) return;
-    } catch {}
-    await new Promise(r => setTimeout(r, 150));
+    } catch {
+      if (signal?.aborted) throw signal.reason ?? new Error('aborted');
+    }
+    await new Promise(resolve => {
+      const timer = setTimeout(resolve, 150);
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
   }
   throw new Error(`Timed out waiting for ${url}`);
 }
@@ -164,7 +174,10 @@ test('real TS API HttpWorkflowStarter <-> Rust flows-worker bridge sync webhook 
 
   const apiServer = serve({ fetch: apiApp.fetch, hostname: '127.0.0.1', port: apiPort });
   const repoRoot = path.resolve(import.meta.dirname, '../../..');
-  const workerBin = path.join(repoRoot, 'target/debug/flows-worker');
+  const targetDir = process.env.CARGO_TARGET_DIR
+    ? path.resolve(process.env.CARGO_TARGET_DIR)
+    : path.join(repoRoot, 'target');
+  const workerBin = path.join(targetDir, 'debug/flows-worker');
   const workerProc = spawn(workerBin, [], {
     cwd: repoRoot,
     env: {
@@ -187,15 +200,29 @@ test('real TS API HttpWorkflowStarter <-> Rust flows-worker bridge sync webhook 
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let workerStderr = '';
+  const readyAbort = new AbortController();
   workerProc.stderr.on('data', chunk => { workerStderr += chunk.toString(); });
   const workerExit = new Promise(resolve => {
-    if (workerProc.exitCode !== null || workerProc.signalCode !== null) resolve();
-    else workerProc.once('exit', resolve);
+    if (workerProc.exitCode !== null || workerProc.signalCode !== null) {
+      readyAbort.abort(new Error(`flows-worker exited early: ${workerStderr}`));
+      resolve();
+      return;
+    }
+    workerProc.once('exit', (code, sig) => {
+      readyAbort.abort(new Error(`flows-worker exited early (${code ?? sig}): ${workerStderr}`));
+      resolve();
+    });
+    workerProc.once('error', err => {
+      readyAbort.abort(err);
+      resolve();
+    });
   });
 
   try {
-    await waitReady(`http://127.0.0.1:${apiPort}/healthz`);
-    await waitReady(`http://127.0.0.1:${bridgePort}/healthz`);
+    await Promise.all([
+      waitReady(`http://127.0.0.1:${apiPort}/healthz`, readyAbort.signal),
+      waitReady(`http://127.0.0.1:${bridgePort}/healthz`, readyAbort.signal),
+    ]);
 
     const hookRes = await fetch(`http://127.0.0.1:${apiPort}/v1/ingress/webhooks/${webhookToken}`, {
       method: 'POST',

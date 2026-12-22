@@ -6,6 +6,7 @@ import { applyControlPlaneSchema, createPool, withOrgTx } from '@archwayai/flows
 import {
   createApp,
   createStaticTokenAuthResolver,
+  signInternalRequest,
   TenantRateLimiter,
 } from '../dist/index.js';
 
@@ -412,6 +413,130 @@ test('GET /v1/runs/:runId/stream enforces Postgres 18 FORCE RLS, incremental met
     orgBCtrl.abort();
     await orgAStream1.body?.cancel().catch(() => {});
     await orgBStream1.body?.cancel().catch(() => {});
+
+    // Event-driven SSE wakeup: with a 5s fallback poll timer, writing via /internal/runs/:runId/steps/batch
+    // wakes the stream immediately instead of waiting for the 5s poll interval.
+    const wakeRunId = randomUUID();
+    await withOrgTx(appPool, orgA, async client => {
+      await client.query(
+        "INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,started_at) VALUES ($1,$2,$3,$4,$5,$6,'running','evt_sse_wake','{}',now())",
+        [wakeRunId, orgA, flowId, versionId, `${orgA}:sse:wake`, `run_${wakeRunId}`],
+      );
+    });
+    const wakeApp = createApp({
+      pool: appPool,
+      authResolver: createStaticTokenAuthResolver({
+        tokenA: { orgId: orgA, actorId: 'user_a', orgRole: 'viewer', scopes: ['flows:read'] },
+      }),
+      ingressResolver: () => null,
+      internalAuthSecret: 'secret',
+      ssePollIntervalMs: 5_000,
+      sseHeartbeatMs: 10_000,
+      sseMaxDurationMs: 15_000,
+      workflowStarter: { async startWorkflow() { throw new Error('unused'); } },
+    });
+    const wakeStreamRes = await wakeApp.request(`/v1/runs/${wakeRunId}/stream`, {
+      headers: { authorization: 'Bearer tokenA' },
+    });
+    assert.equal(wakeStreamRes.status, 200);
+    const wakeStartedAt = Date.now();
+    const wakeWriteTimer = setTimeout(() => {
+      const stepPath = `/internal/runs/${wakeRunId}/steps/batch`;
+      const payload = JSON.stringify({
+        org_id: orgA,
+        run_id: wakeRunId,
+        steps: [
+          {
+            node_id: 'step_1',
+            attempt: 1,
+            status: 'succeeded',
+            output_json: { instant: true },
+            duration_ms: 4,
+            run_status: 'succeeded',
+          },
+        ],
+      });
+      void wakeApp.request(stepPath, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-archway-org-id': orgA,
+          'x-archway-internal-signature': signInternalRequest('POST', stepPath, payload, 'secret', Math.floor(Date.now() / 1000)),
+        },
+        body: payload,
+      });
+    }, 40);
+    const wakeEvents = await parseSseEvents(wakeStreamRes);
+    clearTimeout(wakeWriteTimer);
+    const wakeElapsedMs = Date.now() - wakeStartedAt;
+    assert.ok(wakeElapsedMs < 1_500, `Expected event-driven SSE wakeup well under 5s poll timer, took ${wakeElapsedMs}ms`);
+    assert.equal(wakeEvents.find(ev => ev.event === 'step')?.event, 'step');
+    assert.equal(wakeEvents.at(-1)?.event, 'done');
+
+    const bpRunId = randomUUID();
+    await withOrgTx(appPool, orgA, async client => {
+      await client.query(
+        "INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,started_at) VALUES ($1,$2,$3,$4,$5,$6,'running','evt_sse_bp','{}',now())",
+        [bpRunId, orgA, flowId, versionId, `${orgA}:sse:bp`, `run_${bpRunId}`],
+      );
+      for (let i = 0; i < 6; i++) {
+        await client.query(
+          "INSERT INTO fl_run_steps (id,org_id,run_record_id,node_id,attempt,status,output_json,started_at,finished_at) VALUES ($1,$2,$3,$4,1,'succeeded',$5::jsonb,now(),now())",
+          [randomUUID(), orgA, bpRunId, `seed_${i}`, JSON.stringify({ pad: 'x'.repeat(13_000) })],
+        );
+      }
+    });
+    const bpApp = createApp({
+      pool: appPool,
+      authResolver: createStaticTokenAuthResolver({
+        tokenA: { orgId: orgA, actorId: 'user_a', orgRole: 'viewer', scopes: ['flows:read'] },
+      }),
+      ingressResolver: () => null,
+      internalAuthSecret: 'secret',
+      ssePollIntervalMs: 5_000,
+      sseHeartbeatMs: 10_000,
+      sseMaxDurationMs: 2_000,
+      workflowStarter: { async startWorkflow() { throw new Error('unused'); } },
+    });
+    const bpStreamRes = await bpApp.request(`/v1/runs/${bpRunId}/stream`, {
+      headers: { authorization: 'Bearer tokenA' },
+    });
+    assert.equal(bpStreamRes.status, 200);
+    await new Promise(r => setTimeout(r, 25));
+    const bpStepPath = `/internal/runs/${bpRunId}/steps/batch`;
+    const bpPayload = JSON.stringify({
+      org_id: orgA,
+      run_id: bpRunId,
+      steps: [
+        {
+          node_id: 'finish_bp',
+          attempt: 1,
+          status: 'succeeded',
+          output_json: { ok: true },
+          duration_ms: 2,
+          run_status: 'succeeded',
+        },
+      ],
+    });
+    const bpWriteRes = await bpApp.request(bpStepPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-archway-org-id': orgA,
+        'x-archway-internal-signature': signInternalRequest('POST', bpStepPath, bpPayload, 'secret', Math.floor(Date.now() / 1000)),
+      },
+      body: bpPayload,
+    });
+    assert.equal(bpWriteRes.status, 200);
+    await new Promise(r => setTimeout(r, 25));
+    const bpEvents = await parseSseEvents(bpStreamRes);
+    const bpDone = bpEvents.at(-1);
+    assert.ok(
+      bpEvents.some(ev => ev.event === 'step' && (ev.data as { node_id?: string }).node_id === 'finish_bp'),
+      'draining >64KiB backpressured snapshot must wake and deliver finish_bp step',
+    );
+    assert.equal(bpDone?.event, 'done');
+    assert.equal((bpDone?.data as { reason?: string }).reason, 'terminal');
   } finally {
     if (appPool) await appPool.end();
     await adminPool.end();

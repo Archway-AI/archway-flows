@@ -2,7 +2,7 @@ use crate::{
     ABI_ALLOC_EXPORT, ABI_MEMORY_EXPORT, ABI_RUN_EXPORT, CacheStats, CompiledModuleCache,
     DEFAULT_CACHE_CAPACITY, JsSource, SandboxError, SandboxLimits, TransformSpec,
     cache::Source,
-    js::{JsSourceCache, RunnerMode, execute_js_subprocess_with_cancel},
+    js::{JsExecRequest, JsSourceCache, JsStandbyPool, RunnerMode},
     limiter::Limiter,
     validation::{parse_output, serialize_bounded},
 };
@@ -39,6 +39,7 @@ pub struct SandboxExecutionResult {
 pub struct WasmSandbox {
     cache: Arc<CompiledModuleCache>,
     js_cache: Arc<JsSourceCache>,
+    js_standby: Arc<JsStandbyPool>,
     semaphore: Arc<Semaphore>,
 }
 
@@ -65,6 +66,7 @@ impl WasmSandbox {
         Self {
             cache: Arc::new(CompiledModuleCache::new(capacity)),
             js_cache: Arc::new(JsSourceCache::new(capacity)),
+            js_standby: Arc::new(JsStandbyPool::new(max_concurrency)),
             semaphore: Arc::new(Semaphore::new(
                 max_concurrency.clamp(1, Semaphore::MAX_PERMITS),
             )),
@@ -81,6 +83,10 @@ impl WasmSandbox {
 
     pub fn js_cache_stats(&self) -> CacheStats {
         self.js_cache.stats()
+    }
+
+    pub fn js_standby_hits(&self) -> u64 {
+        self.js_standby.hits()
     }
 
     pub async fn execute_js(
@@ -113,6 +119,7 @@ impl WasmSandbox {
 
         let source_owned = source.clone();
         let js_cache = self.js_cache.clone();
+        let js_standby = self.js_standby.clone();
         let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
         let (done_tx, done_rx) = oneshot::channel::<Result<SandboxExecutionResult, SandboxError>>();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -187,16 +194,19 @@ impl WasmSandbox {
                 None => (RunnerMode::CompileAndRun, source_owned.code.as_bytes()),
             };
 
-            let outcome = execute_js_subprocess_with_cancel(
-                mode,
-                source_owned.language,
-                code_bytes,
-                &input_bytes,
-                &limits,
-                deadline,
-                cancel_rx,
-            )
-            .await;
+            let outcome = js_standby
+                .execute_with_cancel(
+                    JsExecRequest {
+                        mode,
+                        language: source_owned.language,
+                        code_bytes,
+                        input_bytes: &input_bytes,
+                        limits: &limits,
+                        deadline,
+                    },
+                    cancel_rx,
+                )
+                .await;
 
             match outcome {
                 Ok((exec_result, compiled_module)) => {

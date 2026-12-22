@@ -2,9 +2,9 @@ use crate::compiler::compile_js_source;
 use flows_sandbox::{
     HARD_MAX_INPUT_BYTES, HARD_MAX_MODULE_BYTES, SandboxError, SandboxLimits,
     js_protocol::{
-        MAX_HEADER_BYTES, PHASE_EXECUTION_STARTED, PHASE_RESPONSE, PROTOCOL_MAGIC, RunnerMode,
-        RunnerRequestHeader, RunnerResponseMeta, max_compiled_bytes, remaining_deadline,
-        serialize_bounded, validate_js_sizes, validate_output,
+        MAX_HEADER_BYTES, PHASE_EXECUTION_STARTED, PHASE_READY, PHASE_RESPONSE, PROTOCOL_MAGIC,
+        RunnerMode, RunnerRequestHeader, RunnerResponseMeta, max_compiled_bytes,
+        remaining_deadline, serialize_bounded, validate_js_sizes, validate_output,
     },
 };
 use rquickjs::{
@@ -15,7 +15,7 @@ use rquickjs::{
     object::Filter,
 };
 use serde_json::{Map, Number, Value};
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::process::ExitCode;
 use std::sync::{
     Arc,
@@ -400,7 +400,38 @@ impl<'a, 'js> ExtractState<'a, 'js> {
     }
 }
 
+struct PrewarmedJsEngine {
+    runtime: Runtime,
+    context: Context,
+}
+
+impl PrewarmedJsEngine {
+    fn new() -> Result<Self, SandboxError> {
+        let runtime = Runtime::new().map_err(|_| SandboxError::MemoryLimitExceeded)?;
+        runtime.set_max_stack_size(JS_STACK_LIMIT_BYTES);
+        runtime.set_loader(DenyResolver, DenyLoader);
+        let context = Context::builder()
+            .with::<(
+                intrinsic::Date,
+                intrinsic::Eval,
+                intrinsic::RegExpCompiler,
+                intrinsic::RegExp,
+                intrinsic::Json,
+                intrinsic::Proxy,
+                intrinsic::MapSet,
+                intrinsic::TypedArrays,
+                intrinsic::Promise,
+                intrinsic::WeakRef,
+                intrinsic::DOMException,
+            )>()
+            .build(&runtime)
+            .map_err(|_| SandboxError::MemoryLimitExceeded)?;
+        Ok(Self { runtime, context })
+    }
+}
+
 fn execute_compiled(
+    engine: &PrewarmedJsEngine,
     compiled_module: &str,
     input_json: &str,
     limits: &SandboxLimits,
@@ -409,10 +440,12 @@ fn execute_compiled(
     let reason = Arc::new(AtomicU8::new(INTERRUPT_NONE));
     check_deadline(deadline, &reason)?;
 
-    let runtime = Runtime::new().map_err(|_| SandboxError::MemoryLimitExceeded)?;
+    let PrewarmedJsEngine { runtime, context } = engine;
+    let baseline_bytes = usize::try_from(runtime.memory_usage().malloc_size).unwrap_or(usize::MAX);
+    if baseline_bytes > limits.max_memory_bytes {
+        return Err(SandboxError::MemoryLimitExceeded);
+    }
     runtime.set_memory_limit(limits.max_memory_bytes);
-    runtime.set_max_stack_size(JS_STACK_LIMIT_BYTES);
-    runtime.set_loader(DenyResolver, DenyLoader);
 
     let ticks = Arc::new(AtomicU64::new(0));
     let max_ticks = (limits.max_fuel / FUEL_PER_INTERRUPT_TICK).max(1);
@@ -429,23 +462,6 @@ fn execute_compiled(
         }
         false
     })));
-
-    let context = Context::builder()
-        .with::<(
-            intrinsic::Date,
-            intrinsic::Eval,
-            intrinsic::RegExpCompiler,
-            intrinsic::RegExp,
-            intrinsic::Json,
-            intrinsic::Proxy,
-            intrinsic::MapSet,
-            intrinsic::TypedArrays,
-            intrinsic::Promise,
-            intrinsic::WeakRef,
-            intrinsic::DOMException,
-        )>()
-        .build(&runtime)
-        .map_err(|_| SandboxError::MemoryLimitExceeded)?;
 
     let value_result = context.with(|ctx| -> Result<Value, InternalExecErr> {
         check_deadline(deadline, &reason)?;
@@ -594,9 +610,11 @@ fn execute_compiled(
 
 fn write_err(stdout: &mut impl Write, error: SandboxError) -> io::Result<()> {
     let meta = serde_json::to_vec(&RunnerResponseMeta::Err { error }).map_err(io::Error::other)?;
-    stdout.write_all(&[PHASE_RESPONSE])?;
-    stdout.write_all(&(meta.len() as u32).to_be_bytes())?;
-    stdout.write_all(&meta)?;
+    let mut frame = Vec::with_capacity(5 + meta.len());
+    frame.push(PHASE_RESPONSE);
+    frame.extend_from_slice(&(meta.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&meta);
+    stdout.write_all(&frame)?;
     stdout.flush()
 }
 
@@ -615,19 +633,27 @@ fn write_ok(
         compiled_len: compiled.len(),
     })
     .map_err(io::Error::other)?;
-    stdout.write_all(&[PHASE_RESPONSE])?;
-    stdout.write_all(&(meta.len() as u32).to_be_bytes())?;
-    stdout.write_all(&meta)?;
-    stdout.write_all(output_json)?;
+    let mut frame = Vec::with_capacity(5 + meta.len() + output_json.len() + compiled.len());
+    frame.push(PHASE_RESPONSE);
+    frame.extend_from_slice(&(meta.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&meta);
+    frame.extend_from_slice(output_json);
     if !compiled.is_empty() {
-        stdout.write_all(compiled)?;
+        frame.extend_from_slice(compiled);
     }
+    stdout.write_all(&frame)?;
     stdout.flush()
 }
 
 pub fn run_js_runner_stdio() -> ExitCode {
-    let mut stdin = io::stdin().lock();
+    let emit_ready = std::env::args().skip(1).any(|arg| arg == "--ready-signal");
+    let mut prewarmed = PrewarmedJsEngine::new().ok();
+    let mut stdin = BufReader::new(io::stdin().lock());
     let mut stdout = io::stdout().lock();
+
+    if emit_ready && (stdout.write_all(&[PHASE_READY]).is_err() || stdout.flush().is_err()) {
+        return ExitCode::FAILURE;
+    }
 
     let mut magic = [0u8; 5];
     if stdin.read_exact(&mut magic).is_err() || &magic != PROTOCOL_MAGIC {
@@ -714,7 +740,29 @@ pub fn run_js_runner_stdio() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    match execute_compiled(&compiled_module, &input_str, &header.limits, deadline) {
+    let exec_result = match prewarmed.as_ref() {
+        Some(engine) => execute_compiled(
+            engine,
+            &compiled_module,
+            &input_str,
+            &header.limits,
+            deadline,
+        ),
+        None => match PrewarmedJsEngine::new() {
+            Ok(engine) => {
+                let engine_ref = prewarmed.insert(engine);
+                execute_compiled(
+                    engine_ref,
+                    &compiled_module,
+                    &input_str,
+                    &header.limits,
+                    deadline,
+                )
+            }
+            Err(error) => Err(error),
+        },
+    };
+    match exec_result {
         Ok((output_json, output_bytes, fuel_consumed)) => {
             let _ = write_ok(
                 &mut stdout,
@@ -728,5 +776,7 @@ pub fn run_js_runner_stdio() -> ExitCode {
             let _ = write_err(&mut stdout, error);
         }
     }
+    // Single-use process exits immediately; let the OS reclaim QuickJS pages in O(1).
+    std::mem::forget(prewarmed);
     ExitCode::SUCCESS
 }

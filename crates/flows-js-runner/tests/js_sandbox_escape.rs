@@ -727,3 +727,59 @@ fn cold_typescript_prep_runs_off_async_executor_and_cancellation_reaps_child_bef
         assert_eq!(recovered.output, json!({"y": 100}));
     });
 }
+
+#[tokio::test]
+async fn standby_pool_preserves_single_use_isolation_and_tight_memory_limits() {
+    let sandbox = WasmSandbox::with_cache_and_concurrency(8, 4);
+    let writer = JsSource::javascript(
+        "globalThis.tenantSecret = input.tag; return { tag: input.tag, prev: typeof globalThis.prev };",
+    );
+    let probe = JsSource::javascript("return { leaked: typeof globalThis.tenantSecret };");
+
+    for i in 0..8 {
+        let tag = format!("tenant-{i}");
+        let res = sandbox
+            .execute_js(&writer, json!({"tag": tag}), test_limits())
+            .await
+            .unwrap();
+        assert_eq!(
+            res.output,
+            json!({"tag": format!("tenant-{i}"), "prev": "undefined"})
+        );
+
+        let check = sandbox
+            .execute_js(&probe, Value::Null, test_limits())
+            .await
+            .unwrap();
+        assert_eq!(check.output, json!({"leaked": "undefined"}));
+    }
+
+    for _ in 0..40 {
+        if sandbox.js_standby_hits() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let check = sandbox
+            .execute_js(&probe, Value::Null, test_limits())
+            .await
+            .unwrap();
+        assert_eq!(check.output, json!({"leaked": "undefined"}));
+    }
+    assert!(
+        sandbox.js_standby_hits() > 0,
+        "expected at least one pre-warmed standby checkout"
+    );
+
+    let tight = sandbox
+        .execute_js(
+            &JsSource::javascript("return 1;"),
+            Value::Null,
+            SandboxLimits {
+                max_memory_bytes: 1024,
+                timeout_ms: 1_500,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(tight, Err(SandboxError::MemoryLimitExceeded));
+}

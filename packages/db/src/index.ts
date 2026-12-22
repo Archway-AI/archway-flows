@@ -3,7 +3,7 @@ import pg from 'pg';
 import type { Pool, PoolClient, PoolConfig, QueryResultRow } from 'pg';
 
 export function createPool(connectionString: string, opts: Omit<PoolConfig, 'connectionString'> = {}): Pool {
-  return new pg.Pool({ ...opts, connectionString });
+  return new pg.Pool({ max: 32, ...opts, connectionString });
 }
 
 declare const orgScopedBrand: unique symbol;

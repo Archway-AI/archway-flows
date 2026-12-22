@@ -407,6 +407,8 @@ impl ActionLedgerClient {
                 .timeout(Duration::from_secs(15))
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())
+                .pool_max_idle_per_host(32)
+                .tcp_nodelay(true)
                 .build()?,
             base_url: url.trim_end_matches('/').to_owned(),
             bearer: bearer.to_owned(),

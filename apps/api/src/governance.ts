@@ -207,6 +207,230 @@ export async function refundRunQuota(
   await decrementRunMetersLocked(client, orgId, startedAtSec);
 }
 
+export async function refundRunQuotaBatch(
+  client: PoolClient,
+  orgId: string,
+  startedAtSecs: readonly number[],
+): Promise<void> {
+  const valid = startedAtSecs.filter(Number.isFinite);
+  if (valid.length === 0) return;
+  const counts = new Map<string, { periodKind: 'day' | 'month'; periodKey: string; count: number }>();
+  for (const sec of valid) {
+    const { day, month } = utcPeriodKeys(sec);
+    const dk = `day:${day}`;
+    const mk = `month:${month}`;
+    const d = counts.get(dk);
+    if (d) d.count += 1;
+    else counts.set(dk, { periodKind: 'day', periodKey: day, count: 1 });
+    const m = counts.get(mk);
+    if (m) m.count += 1;
+    else counts.set(mk, { periodKind: 'month', periodKey: month, count: 1 });
+  }
+  await acquireQuotaLock(client, orgId);
+  const entries = [...counts.values()].sort((a, b) =>
+    a.periodKind === b.periodKind ? a.periodKey.localeCompare(b.periodKey) : a.periodKind.localeCompare(b.periodKind),
+  );
+  await client.query(
+    `WITH deltas(period_kind, period_key, dec_count) AS (
+       SELECT * FROM UNNEST($2::text[], $3::text[], $4::bigint[])
+     ),
+     target AS MATERIALIZED (
+       SELECT m.org_id, m.period_kind, m.period_key, d.dec_count
+       FROM fl_usage_meters m
+       JOIN deltas d ON d.period_kind = m.period_kind AND d.period_key = m.period_key
+       WHERE m.org_id = $1
+       ORDER BY m.period_kind ASC, m.period_key ASC
+       FOR UPDATE OF m
+     )
+     UPDATE fl_usage_meters m
+     SET runs_started = GREATEST(m.runs_started - t.dec_count, 0), updated_at = now()
+     FROM target t
+     WHERE m.org_id = t.org_id AND m.period_kind = t.period_kind AND m.period_key = t.period_key`,
+    [orgId, entries.map(e => e.periodKind), entries.map(e => e.periodKey), entries.map(e => e.count)],
+  );
+}
+
+export interface BatchQuotaItem {
+  readonly id: string;
+  readonly needsConcurrency: boolean;
+  readonly chargeRun: boolean;
+}
+
+export interface BatchQuotaResult {
+  readonly admittedCount: number;
+  readonly chargedCount: number;
+  readonly exceeded: QuotaExceededError | null;
+}
+
+export async function chargeRunMetersLocked(
+  client: PoolClient,
+  orgId: string,
+  nowSec: number,
+  runCount: number,
+): Promise<void> {
+  if (!Number.isSafeInteger(runCount) || runCount <= 0) return;
+  const { day, month } = utcPeriodKeys(nowSec);
+  await client.query(
+    `INSERT INTO public.fl_usage_meters (org_id, period_kind, period_key, runs_started, steps_recorded, updated_at)
+     VALUES
+       ($1, 'day', $2, $4, 0, now()),
+       ($1, 'month', $3, $4, 0, now())
+     ON CONFLICT (org_id, period_kind, period_key) DO UPDATE
+       SET runs_started = public.fl_usage_meters.runs_started + EXCLUDED.runs_started, updated_at = now()`,
+    [orgId, day, month, runCount],
+  );
+}
+
+export async function reapStalePendingRuns(
+  client: PoolClient,
+  orgId: string,
+  nowSec: number,
+  stalePendingSec = 300,
+  excludeIds: readonly string[] = [],
+  onlyWorkflowIds?: readonly string[],
+): Promise<number> {
+  if (onlyWorkflowIds !== undefined && onlyWorkflowIds.length === 0) return 0;
+  const scopedFilter = onlyWorkflowIds !== undefined ? '\n           AND workflow_id = ANY($5::text[])' : '';
+  const params: unknown[] = onlyWorkflowIds !== undefined
+    ? [orgId, nowSec, stalePendingSec, excludeIds, onlyWorkflowIds]
+    : [orgId, nowSec, stalePendingSec, excludeIds];
+  const reaped = await client.query(
+    `UPDATE fl_runs
+     SET status='timed_out', finished_at=now(), lease_expires_at=NULL,
+         error_summary=COALESCE(error_summary, 'Reaped stale pending run')
+     WHERE org_id=$1
+       AND id IN (
+         SELECT id FROM fl_runs
+         WHERE org_id=$1
+           AND status='pending'
+           AND run_id LIKE 'pending:%'
+           AND started_at <= to_timestamp($2::double precision - $3::double precision)
+           AND (
+             error_summary='uncertain_start'
+             OR COALESCE(lease_expires_at, started_at + interval '60 seconds') <= to_timestamp($2::double precision)
+           )
+           AND NOT (id = ANY($4::text[]))${scopedFilter}
+         ORDER BY id ASC
+         FOR UPDATE SKIP LOCKED
+       )`,
+    params,
+  );
+  return reaped.rowCount ?? 0;
+}
+
+export async function consumeRunQuotaBatch(
+  client: PoolClient,
+  orgId: string,
+  nowSec: number,
+  items: readonly BatchQuotaItem[],
+  options?: { stalePendingSec?: number; defaultQuota?: OrgQuota; deferCharge?: boolean },
+): Promise<BatchQuotaResult> {
+  if (items.length === 0) return { admittedCount: 0, chargedCount: 0, exceeded: null };
+  const excludeIds = items.filter(i => i.needsConcurrency).map(i => i.id);
+  if (excludeIds.length === 0) {
+    return { admittedCount: items.length, chargedCount: 0, exceeded: null };
+  }
+  const defaults = options?.defaultQuota ?? DEFAULT_ORG_QUOTA;
+  const staleSec = options?.stalePendingSec ?? 300;
+  const { day, month } = utcPeriodKeys(nowSec);
+
+  await acquireQuotaLock(client, orgId);
+
+  const snapshotRes = await client.query<{
+    max_runs_per_day: number | string;
+    max_runs_per_month: number | string;
+    max_steps_per_month: number | string;
+    max_concurrent_runs: number | string;
+    active_runs: number | string;
+    day_runs: number | string;
+    month_runs: number | string;
+    month_steps: number | string;
+  }>(
+    `SELECT
+       COALESCE((SELECT max_runs_per_day FROM fl_org_quotas WHERE org_id=$1 LIMIT 1), $4) AS max_runs_per_day,
+       COALESCE((SELECT max_runs_per_month FROM fl_org_quotas WHERE org_id=$1 LIMIT 1), $5) AS max_runs_per_month,
+       COALESCE((SELECT max_steps_per_month FROM fl_org_quotas WHERE org_id=$1 LIMIT 1), $6) AS max_steps_per_month,
+       COALESCE((SELECT max_concurrent_runs FROM fl_org_quotas WHERE org_id=$1 LIMIT 1), $7) AS max_concurrent_runs,
+       (SELECT COUNT(*)::integer FROM fl_runs
+        WHERE org_id=$1
+          AND status IN ('pending','queued','running','waiting','waiting_approval')
+          AND NOT (id = ANY($8::text[]))) AS active_runs,
+       COALESCE((SELECT runs_started FROM fl_usage_meters WHERE org_id=$1 AND period_kind='day' AND period_key=$2), 0) AS day_runs,
+       COALESCE((SELECT runs_started FROM fl_usage_meters WHERE org_id=$1 AND period_kind='month' AND period_key=$3), 0) AS month_runs,
+       COALESCE((SELECT steps_recorded FROM fl_usage_meters WHERE org_id=$1 AND period_kind='month' AND period_key=$3), 0) AS month_steps`,
+    [
+      orgId,
+      day,
+      month,
+      defaults.max_runs_per_day,
+      defaults.max_runs_per_month,
+      defaults.max_steps_per_month,
+      defaults.max_concurrent_runs,
+      excludeIds,
+    ],
+  );
+  const snap = snapshotRes.rows[0];
+  if (!snap) throw new Error('quota batch snapshot returned no row');
+  const maxRunsDay = toSafeNumber(snap.max_runs_per_day, defaults.max_runs_per_day);
+  const maxRunsMonth = toSafeNumber(snap.max_runs_per_month, defaults.max_runs_per_month);
+  const maxStepsMonth = toSafeNumber(snap.max_steps_per_month, defaults.max_steps_per_month);
+  const maxConcurrent = toSafeNumber(snap.max_concurrent_runs, defaults.max_concurrent_runs);
+  let active = toSafeNumber(snap.active_runs, 0);
+  let dayRuns = toSafeNumber(snap.day_runs, 0);
+  let monthRuns = toSafeNumber(snap.month_runs, 0);
+  const monthSteps = toSafeNumber(snap.month_steps, 0);
+
+  if (active + excludeIds.length > maxConcurrent) {
+    const reapedCount = await reapStalePendingRuns(client, orgId, nowSec, staleSec, excludeIds);
+    if (reapedCount > 0) {
+      const recounted = await client.query<{ active_runs: number | string }>(
+        `SELECT COUNT(*)::integer AS active_runs FROM fl_runs
+         WHERE org_id=$1
+           AND status IN ('pending','queued','running','waiting','waiting_approval')
+           AND NOT (id = ANY($2::text[]))`,
+        [orgId, excludeIds],
+      );
+      active = toSafeNumber(recounted.rows[0]?.active_runs, active);
+    }
+  }
+
+  let admittedCount = 0;
+  let chargedCount = 0;
+  let exceeded: QuotaExceededError | null = null;
+  for (const item of items) {
+    if (item.needsConcurrency) {
+      if (active >= maxConcurrent) {
+        exceeded = new QuotaExceededError('max_concurrent_runs', maxConcurrent, active);
+        break;
+      }
+      if (item.chargeRun) {
+        if (dayRuns >= maxRunsDay) {
+          exceeded = new QuotaExceededError('max_runs_per_day', maxRunsDay, dayRuns);
+          break;
+        }
+        if (monthRuns >= maxRunsMonth) {
+          exceeded = new QuotaExceededError('max_runs_per_month', maxRunsMonth, monthRuns);
+          break;
+        }
+        if (monthSteps >= maxStepsMonth) {
+          exceeded = new QuotaExceededError('max_steps_per_month', maxStepsMonth, monthSteps);
+          break;
+        }
+        dayRuns += 1;
+        monthRuns += 1;
+        chargedCount += 1;
+      }
+      active += 1;
+    }
+    admittedCount += 1;
+  }
+
+  if (options?.deferCharge !== true && chargedCount > 0) {
+    await chargeRunMetersLocked(client, orgId, nowSec, chargedCount);
+  }
+  return { admittedCount, chargedCount, exceeded };
+}
+
 export async function consumeRunQuota(
   client: PoolClient,
   orgId: string,

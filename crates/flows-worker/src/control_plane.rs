@@ -209,6 +209,8 @@ impl ControlPlaneClient {
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())
                 .timeout(Duration::from_secs(12))
+                .pool_max_idle_per_host(32)
+                .tcp_nodelay(true)
                 .build()?,
             url: url.trim_end_matches('/').to_owned(),
             secret: secret.to_owned(),

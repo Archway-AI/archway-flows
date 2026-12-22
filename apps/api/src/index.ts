@@ -47,16 +47,20 @@ import {
   canAdminWrite,
   canAuthor,
   canExportAudit,
+  chargeRunMetersLocked,
   consumeRunQuota,
+  consumeRunQuotaBatch,
   decodeAuditCursor,
   formatAuditNdjson,
   isValidRfc3339,
   queryAuditLog,
   readOrgQuota,
   readUsageSummary,
+  reapStalePendingRuns,
   recordAuditEvent,
   recordStepUsage,
   refundRunQuota,
+  refundRunQuotaBatch,
   validateQuotaUpdate,
   type OrgQuota,
 } from './governance.js';
@@ -965,6 +969,32 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   };
   const activeSseStreams = new Map<string, number>();
   let totalActiveSseStreams = 0;
+  let runUpdateSeq = 0;
+  const runStreamWaiters = new Map<string, Set<() => void>>();
+  const runStreamKey = (orgId: string, runRecordId: string) => `${orgId}\0${runRecordId}`;
+  const subscribeRunUpdate = (orgId: string, runRecordId: string, listener: () => void): (() => void) => {
+    const key = runStreamKey(orgId, runRecordId);
+    let listeners = runStreamWaiters.get(key);
+    if (!listeners) {
+      listeners = new Set();
+      runStreamWaiters.set(key, listeners);
+    }
+    listeners.add(listener);
+    return () => {
+      const current = runStreamWaiters.get(key);
+      if (!current) return;
+      current.delete(listener);
+      if (current.size === 0) runStreamWaiters.delete(key);
+    };
+  };
+  const notifyRunUpdate = (orgId: string, runRecordId: string): void => {
+    runUpdateSeq += 1;
+    const listeners = runStreamWaiters.get(runStreamKey(orgId, runRecordId));
+    if (!listeners) return;
+    for (const listener of [...listeners]) {
+      try { listener(); } catch {}
+    }
+  };
   const ssePollIntervalMs = clampFinite(deps.ssePollIntervalMs, 500, 250, 10_000);
   const sseHeartbeatMs = clampFinite(deps.sseHeartbeatMs, 5_000, 250, 30_000);
   const sseMaxDurationMs = clampFinite(deps.sseMaxDurationMs, 60_000, 500, 300_000);
@@ -1951,166 +1981,622 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
 
     const dedupeScope = sourceScope ? `poll_item:${flowSlug}:${sourceScope}` : `poll_item:${flowSlug}`;
     const started: Array<{ key: string; workflow_id: string; run_id: string }> = [];
-    const duplicates: Array<{ key: string; workflow_id: string }> = [];
+    const duplicateEntries: Array<{ idx: number; key: string; workflow_id: string }> = [];
     const failures: Array<{ key: string; workflow_id: string; error: string }> = [];
     let quotaFailure: QuotaExceededError | null = null;
 
-    for (const item of items) {
+    type PollCursorLockPrep =
+      | { ok: true; cursor: string | null; revision: number }
+      | { ok: false; error: 'flow_version_superseded' | 'poll_cursor_conflict'; cursor: string | null; revision: number };
+
+    // Always acquired BEFORE any fl_runs locks so every transaction follows the global lock order:
+    // poll-cursor -> fl_flows -> fl_state_kv -> fl_runs -> flows-quota -> fl_usage_meters.
+    const preparePollCursorLock = async (client: PoolClient): Promise<PollCursorLockPrep> => {
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended('poll-cursor:' || $1 || ':' || $2, 0))", [orgId, flowSlug]);
+      if (options?.flowId !== undefined || options?.flowVersionId !== undefined || options?.requirePollTrigger) {
+        const curFlow = options?.requirePollTrigger
+          ? await client.query<{ id: string; active_version_id: string | null; definition_json?: ObjectValue }>(
+              "SELECT f.id,f.active_version_id,v.definition_json FROM fl_flows f JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=f.active_version_id WHERE f.slug=$1 AND f.status='active' FOR SHARE OF f",
+              [flowSlug],
+            )
+          : await client.query<{ id: string; active_version_id: string | null; definition_json?: ObjectValue }>(
+              "SELECT id,active_version_id FROM fl_flows WHERE slug=$1 AND status='active' FOR SHARE",
+              [flowSlug],
+            );
+        const row = curFlow.rows[0];
+        if (
+          !row ||
+          row.id !== state.flow.id ||
+          row.active_version_id !== state.flow.active_version_id ||
+          (options?.requirePollTrigger && (!object(row.definition_json?.trigger) || row.definition_json.trigger.type !== 'poll')) ||
+          (options?.flowId !== undefined && row.id !== options.flowId) ||
+          (options?.flowVersionId !== undefined && row.active_version_id !== options.flowVersionId)
+        ) {
+          const curRow = await client.query<{ value_json: unknown }>("SELECT value_json FROM fl_state_kv WHERE namespace='poll_cursor' AND key=$1 FOR UPDATE", [cursorKey]);
+          const parsed = parsePollCursorRow(curRow.rows[0]?.value_json);
+          return { ok: false, error: 'flow_version_superseded', cursor: parsed.cursor, revision: parsed.revision };
+        }
+      }
+      const curRow = await client.query<{ value_json: unknown }>("SELECT value_json FROM fl_state_kv WHERE namespace='poll_cursor' AND key=$1 FOR UPDATE", [cursorKey]);
+      const current = parsePollCursorRow(curRow.rows[0]?.value_json);
+      if (options?.expectedRevision !== undefined && current.revision !== options.expectedRevision) {
+        return { ok: false, error: 'poll_cursor_conflict', cursor: current.cursor, revision: current.revision };
+      }
+      return { ok: true, cursor: nextCursor as string | null, revision: current.revision + 1 };
+    };
+
+    const writePollCursorLocked = async (client: PoolClient, nextRevision: number): Promise<void> => {
+      await client.query(
+        "INSERT INTO fl_state_kv (org_id,namespace,key,value_json,expires_at) VALUES ($1,'poll_cursor',$2,$3,NULL) ON CONFLICT (org_id,namespace,key) DO UPDATE SET value_json=EXCLUDED.value_json,expires_at=NULL,updated_at=now()",
+        [orgId, cursorKey, JSON.stringify({ cursor: nextCursor, revision: nextRevision })],
+      );
+    };
+
+    interface PollUniqueEntry {
+      readonly firstIdx: number;
+      readonly item: PollSourceItem;
+      readonly workflowId: string;
+      readonly triggerEventId: string;
+      readonly runRecordId: string;
+      readonly attemptRunId: string;
+    }
+    interface ClaimedPollItem {
+      readonly entry: PollUniqueEntry;
+      readonly id: string;
+      readonly attemptRunId: string;
+      readonly versionId: string;
+      readonly definition: ObjectValue;
+      readonly subflows: Record<string, ObjectValue>;
+      readonly payload: ObjectValue;
+      readonly person: string | undefined;
+      readonly cancel: boolean;
+    }
+
+    const uniqueEntries: PollUniqueEntry[] = [];
+    const seenBatchKeys = new Map<string, PollUniqueEntry>();
+    const intraBatchRepeats: Array<{ idx: number; key: string; workflowId: string }> = [];
+    for (let idx = 0; idx < items.length; idx++) {
+      const item = items[idx]!;
       const workflowId = sourceScope ? `${orgId}:${flowSlug}:poll:${sourceScope}:${item.key}` : `${orgId}:${flowSlug}:poll:${item.key}`;
+      if (seenBatchKeys.has(item.key)) {
+        intraBatchRepeats.push({ idx, key: item.key, workflowId });
+        continue;
+      }
       const triggerEventId = sourceScope ? `poll:${flowSlug}:${sourceScope}:${item.key}` : `poll:${flowSlug}:${item.key}`;
       const runRecordId = randomUUID();
-      const attemptRunId = `pending:${runRecordId}`;
-      let claimed;
-      try {
-        claimed = await withOrgTx(deps.pool, orgId, async client => {
-          if (enforceLockGuards) {
-            const check = await verifyLockedPollState(client);
-            if (!check.ok) {
-              return { kind: 'conflict' as const, error: check.error, cursor: check.cursor, revision: check.revision };
-            }
+      const entry: PollUniqueEntry = {
+        firstIdx: idx,
+        item,
+        workflowId,
+        triggerEventId,
+        runRecordId,
+        attemptRunId: `pending:${runRecordId}`,
+      };
+      seenBatchKeys.set(item.key, entry);
+      uniqueEntries.push(entry);
+    }
+
+    type Stage1Result =
+      | { kind: 'conflict'; error: 'flow_version_superseded' | 'poll_cursor_conflict'; cursor: string | null; revision: number }
+      | {
+          kind: 'claimed_batch';
+          dedupedKeys: Set<string>;
+          claimed: ClaimedPollItem[];
+          unclaimableStatus: Map<string, { status: string; error_summary?: string | null }>;
+          quotaFailure: QuotaExceededError | null;
+          quotaStopIdx: number;
+        };
+
+    type StartOutcome =
+      | { kind: 'started'; item: ClaimedPollItem; run: StartWorkflowResult }
+      | { kind: 'failed'; item: ClaimedPollItem; failureClass: 'confirmed_not_started' | 'confirmed_started' | 'uncertain'; summary: string };
+
+    // Single parallel wave per claim chunk keeps worst-case settlement (15s HTTP starter timeout)
+    // well below the 60s fl_runs pending lease.
+    const POLL_WAVE_SIZE = 20;
+    let quotaStopIdx = Infinity;
+    let processedStopIdx = 0;
+    let cursorCommitResult: PollCursorLockPrep | null = null;
+
+    for (let waveStart = 0; waveStart < uniqueEntries.length; waveStart += POLL_WAVE_SIZE) {
+      const waveEntries = uniqueEntries.slice(waveStart, waveStart + POLL_WAVE_SIZE);
+      const isFinalWave = waveStart + POLL_WAVE_SIZE >= uniqueEntries.length;
+      const nextWaveStartOriginalIdx = isFinalWave
+        ? items.length
+        : (uniqueEntries[waveStart + POLL_WAVE_SIZE]?.firstIdx ?? items.length);
+
+      const stage1: Stage1Result = await withOrgTx(deps.pool, orgId, async client => {
+        if (enforceLockGuards) {
+          const check = await verifyLockedPollState(client);
+          if (!check.ok) {
+            return { kind: 'conflict' as const, error: check.error, cursor: check.cursor, revision: check.revision };
           }
-          const now = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
-          const alreadyDeduped = await client.query<{ dedupe_key: string }>(
-            "SELECT dedupe_key FROM fl_dedupe_keys WHERE scope=$1 AND dedupe_key=$2 AND metadata_json->>'state'='accepted' AND (expires_at IS NULL OR expires_at > to_timestamp($3::double precision))",
-            [dedupeScope, item.key, now],
-          );
-          if (alreadyDeduped.rows[0]) return { kind: 'duplicate' as const };
-          const res = await client.query<{ id: string; flow_version_id: string; trigger_payload_json: unknown; person_key: string | null; cancel_on_withdrawal: boolean; prev_status?: string | null }>(
+        } else {
+          await client.query("SELECT pg_advisory_xact_lock(hashtextextended('poll-cursor:' || $1 || ':' || $2, 0))", [orgId, flowSlug]);
+        }
+        const now = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
+        const claimWallStartMs = Date.now();
+        const dedupedRes = await client.query<{ dedupe_key: string }>(
+          "SELECT dedupe_key FROM fl_dedupe_keys WHERE scope=$1 AND dedupe_key = ANY($2::text[]) AND metadata_json->>'state'='accepted' AND (expires_at IS NULL OR expires_at > to_timestamp($3::double precision))",
+          [dedupeScope, waveEntries.map(e => e.item.key), now],
+        );
+        const dedupedKeys = new Set(dedupedRes.rows.map(r => r.dedupe_key));
+        const candidates = waveEntries.filter(e => !dedupedKeys.has(e.item.key));
+        if (candidates.length === 0) {
+          return {
+            kind: 'claimed_batch' as const,
+            dedupedKeys,
+            claimed: [],
+            unclaimableStatus: new Map(),
+            quotaFailure: null,
+            quotaStopIdx: Infinity,
+          };
+        }
+
+        const cancelFlag = cancelOnWithdrawal(state.flow.definition_json);
+        const bulkInsertRuns = async (rows: readonly PollUniqueEntry[]) => {
+          if (rows.length === 0) return [];
+          const sorted = [...rows].sort((a, b) => a.workflowId.localeCompare(b.workflowId));
+          const res = await client.query<{
+            id: string;
+            workflow_id: string;
+            flow_version_id: string;
+            trigger_payload_json: unknown;
+            person_key: string | null;
+            cancel_on_withdrawal: boolean;
+            prev_status?: string | null;
+          }>(
             `INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,person_key,cancel_on_withdrawal,started_at,lease_expires_at)
-             VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,to_timestamp($11::double precision),to_timestamp($11::double precision + 60))
+             SELECT u.id,$1::text,$2::text,$3::text,u.workflow_id,u.run_id,'pending',u.trigger_event_id,u.trigger_payload_json,u.person_key,$4::boolean,to_timestamp($5::double precision),to_timestamp($5::double precision + 60)
+             FROM UNNEST($6::text[],$7::text[],$8::text[],$9::text[],$10::jsonb[],$11::text[])
+               WITH ORDINALITY AS u(id,workflow_id,run_id,trigger_event_id,trigger_payload_json,person_key,ord)
+             ORDER BY u.ord
              ON CONFLICT (org_id,workflow_id) DO UPDATE
                SET run_id=EXCLUDED.run_id,
                    status='pending',
-                   started_at=CASE WHEN fl_runs.status='start_failed' THEN to_timestamp($11::double precision) ELSE fl_runs.started_at END,
-                   lease_expires_at=to_timestamp($11::double precision + 60),
+                   started_at=CASE WHEN fl_runs.status='start_failed' THEN to_timestamp($5::double precision) ELSE fl_runs.started_at END,
+                   lease_expires_at=to_timestamp($5::double precision + 60),
                    finished_at=NULL,
                    error_summary=CASE WHEN fl_runs.status='start_failed' THEN NULL ELSE 'uncertain_in_flight' END
                WHERE fl_runs.status='start_failed'
                   OR (fl_runs.status='pending' AND fl_runs.error_summary='uncertain_start')
-                  OR (fl_runs.status='pending' AND fl_runs.error_summary IS DISTINCT FROM 'confirmed_started_unrecorded' AND COALESCE(fl_runs.lease_expires_at, fl_runs.started_at + interval '60 seconds') <= to_timestamp($11::double precision))
+                  OR (fl_runs.status='pending' AND fl_runs.error_summary IS DISTINCT FROM 'confirmed_started_unrecorded' AND COALESCE(fl_runs.lease_expires_at, fl_runs.started_at + interval '60 seconds') <= to_timestamp($5::double precision))
                   OR (fl_runs.status='timed_out' AND fl_runs.run_id LIKE 'pending:%' AND fl_runs.error_summary IS DISTINCT FROM 'confirmed_started_unrecorded')
-             RETURNING id,flow_version_id,trigger_payload_json,person_key,cancel_on_withdrawal,OLD.status AS prev_status`,
-            [runRecordId, orgId, state.flow.id, state.flow.active_version_id, workflowId, attemptRunId, triggerEventId, JSON.stringify(item.payload), personKey(item.payload) ?? null, cancelOnWithdrawal(state.flow.definition_json), now],
+             RETURNING id,workflow_id,flow_version_id,trigger_payload_json,person_key,cancel_on_withdrawal,OLD.status AS prev_status`,
+            [
+              orgId,
+              state.flow.id,
+              state.flow.active_version_id,
+              cancelFlag,
+              now,
+              sorted.map(r => r.runRecordId),
+              sorted.map(r => r.workflowId),
+              sorted.map(r => r.attemptRunId),
+              sorted.map(r => r.triggerEventId),
+              sorted.map(r => JSON.stringify(r.item.payload)),
+              sorted.map(r => personKey(r.item.payload) ?? null),
+            ],
           );
-          const row = res.rows[0];
-          if (!row) {
-            const currentRun = await client.query<{ status: string; error_summary?: string | null }>('SELECT status,error_summary FROM fl_runs WHERE workflow_id=$1', [workflowId]);
-            return currentRun.rows[0]?.status === 'pending' && currentRun.rows[0]?.error_summary !== 'confirmed_started_unrecorded' ? { kind: 'in_progress' as const } : { kind: 'duplicate' as const };
+          return res.rows;
+        };
+
+        let reapedBeforeRetry = false;
+        let rowByWorkflowId = new Map<string, Awaited<ReturnType<typeof bulkInsertRuns>>[number]>();
+        let finalClaimed: Array<{ candidate: PollUniqueEntry; row: Awaited<ReturnType<typeof bulkInsertRuns>>[number] }> = [];
+        let stageQuotaFailure: QuotaExceededError | null = null;
+        let waveQuotaStopIdx = Infinity;
+
+        for (;;) {
+          await client.query('SAVEPOINT poll_bulk_claim');
+          const insertedRows = await bulkInsertRuns(candidates);
+          rowByWorkflowId = new Map(insertedRows.map(r => [r.workflow_id, r]));
+          const orderedClaimed = candidates
+            .map(candidate => ({ candidate, row: rowByWorkflowId.get(candidate.workflowId) }))
+            .filter((x): x is { candidate: PollUniqueEntry; row: (typeof insertedRows)[number] } => x.row !== undefined);
+
+          const quotaResult = await consumeRunQuotaBatch(
+            client,
+            orgId,
+            now,
+            orderedClaimed.map(({ row }) => ({
+              id: row.id,
+              needsConcurrency: row.prev_status !== 'pending',
+              chargeRun: row.prev_status !== 'pending' && row.prev_status !== 'timed_out',
+            })),
+            { defaultQuota: defaultFreshQuota, deferCharge: true },
+          );
+
+          finalClaimed = orderedClaimed;
+          stageQuotaFailure = quotaResult.exceeded;
+          waveQuotaStopIdx = Infinity;
+
+          if (stageQuotaFailure) {
+            const rejected = orderedClaimed[quotaResult.admittedCount];
+            waveQuotaStopIdx = rejected ? rejected.candidate.firstIdx : Infinity;
+            let admittedCandidates = orderedClaimed.slice(0, quotaResult.admittedCount).map(x => x.candidate);
+            await client.query('ROLLBACK TO SAVEPOINT poll_bulk_claim');
+
+            if (stageQuotaFailure.metric === 'max_concurrent_runs' && !reapedBeforeRetry) {
+              reapedBeforeRetry = true;
+              const reaped = await reapStalePendingRuns(
+                client,
+                orgId,
+                now,
+                300,
+                [],
+                candidates.map(c => c.workflowId),
+              );
+              if (reaped > 0) {
+                await client.query('RELEASE SAVEPOINT poll_bulk_claim');
+                continue;
+              }
+            }
+
+            finalClaimed = [];
+            rowByWorkflowId = new Map();
+            while (admittedCandidates.length > 0) {
+              const reInserted = await bulkInsertRuns(admittedCandidates);
+              const reMap = new Map(reInserted.map(r => [r.workflow_id, r]));
+              const reOrdered = admittedCandidates
+                .map(candidate => ({ candidate, row: reMap.get(candidate.workflowId) }))
+                .filter((x): x is { candidate: PollUniqueEntry; row: (typeof reInserted)[number] } => x.row !== undefined);
+              const reQuota = await consumeRunQuotaBatch(
+                client,
+                orgId,
+                now,
+                reOrdered.map(({ row }) => ({
+                  id: row.id,
+                  needsConcurrency: row.prev_status !== 'pending',
+                  chargeRun: row.prev_status !== 'pending' && row.prev_status !== 'timed_out',
+                })),
+                { defaultQuota: defaultFreshQuota, deferCharge: true },
+              );
+              if (!reQuota.exceeded) {
+                if (reQuota.chargedCount > 0) {
+                  await chargeRunMetersLocked(client, orgId, now, reQuota.chargedCount);
+                }
+                rowByWorkflowId = reMap;
+                finalClaimed = reOrdered;
+                break;
+              }
+              stageQuotaFailure = reQuota.exceeded;
+              const nextRejected = reOrdered[reQuota.admittedCount];
+              if (nextRejected) waveQuotaStopIdx = Math.min(waveQuotaStopIdx, nextRejected.candidate.firstIdx);
+              admittedCandidates = reOrdered.slice(0, reQuota.admittedCount).map(x => x.candidate);
+              await client.query('ROLLBACK TO SAVEPOINT poll_bulk_claim');
+            }
+          } else if (quotaResult.chargedCount > 0) {
+            await chargeRunMetersLocked(client, orgId, now, quotaResult.chargedCount);
           }
-          if (row.prev_status === 'timed_out') {
-            await consumeQuota(client, orgId, now, row.id, false);
-          } else if (row.prev_status !== 'pending') {
-            await consumeQuota(client, orgId, now, row.id, true);
-          }
-          const storedPayload = object(row.trigger_payload_json) ? row.trigger_payload_json : item.payload;
-          if (row.flow_version_id === state.flow.active_version_id) {
-            return { kind: 'claimed' as const, id: row.id, attemptRunId, versionId: row.flow_version_id, definition: state.flow.definition_json, subflows: state.subflows, payload: storedPayload, person: row.person_key ?? personKey(storedPayload), cancel: row.cancel_on_withdrawal };
-          }
-          const pinned = await client.query<{ definition_json: ObjectValue }>('SELECT definition_json FROM fl_flow_versions WHERE flow_id=$1 AND id=$2', [state.flow.id, row.flow_version_id]);
-          const def = pinned.rows[0]?.definition_json ?? state.flow.definition_json;
-          return { kind: 'claimed' as const, id: row.id, attemptRunId, versionId: row.flow_version_id, definition: def, subflows: await resolveSubflowSnapshots(client, def), payload: storedPayload, person: row.person_key ?? personKey(storedPayload), cancel: row.cancel_on_withdrawal };
-        });
-      } catch (error) {
-        if (error instanceof QuotaExceededError) {
-          quotaFailure ??= error;
+          await client.query('RELEASE SAVEPOINT poll_bulk_claim');
           break;
         }
-        throw error;
-      }
-      if (claimed.kind === 'conflict') {
-        return { kind: 'conflict', error: claimed.error, cursor: claimed.cursor, revision: claimed.revision };
-      }
-      if (claimed.kind === 'in_progress') { failures.push({ key: item.key, workflow_id: workflowId, error: 'delivery_in_progress' }); continue; }
-      if (claimed.kind === 'duplicate') { duplicates.push({ key: item.key, workflow_id: workflowId }); continue; }
-      const claimedId = claimed.id;
-      const claimedAttempt = claimed.attemptRunId;
-      let run: StartWorkflowResult;
-      try {
-        run = await deps.workflowStarter.startWorkflow({
-          workflowId, orgId, flowId: state.flow.id, flowSlug, flowVersionId: claimed.versionId,
-          runRecordId: claimedId, definition: claimed.definition, ...(Object.keys(claimed.subflows).length > 0 ? { subflows: claimed.subflows } : {}), triggerEventId, event: claimed.payload, ...(claimed.person ? { personKey: claimed.person } : {}), cancelOnWithdrawal: claimed.cancel,
-        });
-        if (run.workflowId !== workflowId || !nonempty(run.runId)) throw new Error('Invalid workflow starter result');
-      } catch (error) {
-        const summary = (error instanceof Error ? error.message : String(error)).slice(0, 500);
-        if (isConfirmedNotStarted(error)) {
-          await withOrgTx(deps.pool, orgId, async client => {
-            const transitioned = await markRunStartFailedAndRefund(client, orgId, claimedId, claimedAttempt, summary, deps.nowSec?.() ?? Math.floor(Date.now() / 1000));
-            if (!transitioned) await markRunUncertainStart(client, claimedId, claimedAttempt);
-          });
-        } else if (isConfirmedStarted(error)) {
-          await withOrgTx(deps.pool, orgId, client => markRunConfirmedStartedUnrecorded(client, claimedId, claimedAttempt));
-        } else {
-          await withOrgTx(deps.pool, orgId, client => markRunUncertainStart(client, claimedId, claimedAttempt));
-        }
-        failures.push({ key: item.key, workflow_id: workflowId, error: summary });
-        continue;
-      }
-      try {
-        const now = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
-        await withOrgTx(deps.pool, orgId, async client => {
-          await client.query("UPDATE fl_runs SET run_id=$2,status=CASE WHEN status='pending' OR status='timed_out' THEN 'running' ELSE status END,error_summary=CASE WHEN status='pending' OR status='timed_out' THEN NULL ELSE error_summary END,finished_at=CASE WHEN status='timed_out' THEN NULL ELSE finished_at END,lease_expires_at=NULL WHERE id=$1 AND (run_id=$3 OR (run_id LIKE 'pending:%' AND status='timed_out'))", [claimedId, run.runId, claimedAttempt]);
+
+        // If waiting on the quota lock consumed significant wall or logical time, refresh
+        // lease_expires_at on our already-locked claimed rows before releasing the transaction.
+        const postQuotaNow = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
+        if (finalClaimed.length > 0 && (Date.now() - claimWallStartMs >= 5_000 || postQuotaNow - now >= 5)) {
+          const refreshIds = [...finalClaimed]
+            .sort((a, b) => a.candidate.workflowId.localeCompare(b.candidate.workflowId))
+            .map(x => x.row.id);
           await client.query(
-            `INSERT INTO fl_dedupe_keys (org_id,scope,dedupe_key,metadata_json,created_at,expires_at)
-             VALUES ($1,$2,$3,$4,to_timestamp($5::double precision),to_timestamp($5::double precision + 2592000))
-             ON CONFLICT (org_id,scope,dedupe_key) DO UPDATE SET metadata_json=EXCLUDED.metadata_json,expires_at=EXCLUDED.expires_at`,
-            [orgId, dedupeScope, item.key, JSON.stringify({ state: 'accepted', workflow_id: workflowId }), now],
+            "UPDATE fl_runs SET lease_expires_at = to_timestamp($2::double precision + 60) WHERE id = ANY($1::text[]) AND status = 'pending'",
+            [refreshIds, postQuotaNow],
           );
-        });
-      } catch (error) {
-        await withOrgTx(deps.pool, orgId, client => markRunConfirmedStartedUnrecorded(client, claimedId, claimedAttempt)).catch(() => {});
-        const summary = (error instanceof Error ? error.message : String(error)).slice(0, 500);
-        failures.push({ key: item.key, workflow_id: workflowId, error: summary });
-        continue;
-      }
-      if (run.alreadyExists) duplicates.push({ key: item.key, workflow_id: workflowId });
-      else started.push({ key: item.key, workflow_id: workflowId, run_id: run.runId });
-    }
-    if (failures.length > 0) return { kind: 'retryable_error', started, duplicates, failures };
-    if (quotaFailure) return { kind: 'quota_exceeded', error: quotaFailure, cursor: state.cursor, revision: state.revision, started, duplicates };
-    if (nextCursor !== undefined) {
-      const committed = await withOrgTx(deps.pool, orgId, async client => {
-        await client.query("SELECT pg_advisory_xact_lock(hashtextextended('poll-cursor:' || $1 || ':' || $2, 0))", [orgId, flowSlug]);
-        if (options?.flowId !== undefined || options?.flowVersionId !== undefined || options?.requirePollTrigger) {
-          const curFlow = options?.requirePollTrigger
-            ? await client.query<{ id: string; active_version_id: string | null; definition_json?: ObjectValue }>(
-                "SELECT f.id,f.active_version_id,v.definition_json FROM fl_flows f JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=f.active_version_id WHERE f.slug=$1 AND f.status='active' FOR SHARE OF f",
-                [flowSlug],
-              )
-            : await client.query<{ id: string; active_version_id: string | null; definition_json?: ObjectValue }>(
-                "SELECT id,active_version_id FROM fl_flows WHERE slug=$1 AND status='active' FOR SHARE",
-                [flowSlug],
-              );
-          const row = curFlow.rows[0];
-          if (
-            !row ||
-            row.id !== state.flow.id ||
-            row.active_version_id !== state.flow.active_version_id ||
-            (options?.requirePollTrigger && (!object(row.definition_json?.trigger) || row.definition_json.trigger.type !== 'poll')) ||
-            (options?.flowId !== undefined && row.id !== options.flowId) ||
-            (options?.flowVersionId !== undefined && row.active_version_id !== options.flowVersionId)
-          ) {
-            const curRow = await client.query<{ value_json: unknown }>("SELECT value_json FROM fl_state_kv WHERE namespace='poll_cursor' AND key=$1 FOR UPDATE", [cursorKey]);
-            const parsed = parsePollCursorRow(curRow.rows[0]?.value_json);
-            return { ok: false as const, error: 'flow_version_superseded' as const, cursor: parsed.cursor, revision: parsed.revision };
+        }
+
+        const unclaimableWfIds = candidates
+          .filter(c => c.firstIdx < waveQuotaStopIdx && !rowByWorkflowId.has(c.workflowId))
+          .map(c => c.workflowId);
+        const unclaimableStatus = new Map<string, { status: string; error_summary?: string | null }>();
+        if (unclaimableWfIds.length > 0) {
+          const currentRuns = await client.query<{ workflow_id: string; status: string; error_summary?: string | null }>(
+            'SELECT workflow_id, status, error_summary FROM fl_runs WHERE workflow_id = ANY($1::text[])',
+            [unclaimableWfIds],
+          );
+          for (const row of currentRuns.rows) unclaimableStatus.set(row.workflow_id, row);
+        }
+
+        const extraVersionIds = [...new Set(
+          finalClaimed
+            .map(x => x.row.flow_version_id)
+            .filter(vid => vid !== state.flow.active_version_id),
+        )];
+        const versionDefs = new Map<string, { definition: ObjectValue; subflows: Record<string, ObjectValue> }>();
+        if (extraVersionIds.length > 0) {
+          const pinnedRes = await client.query<{ id: string; definition_json: ObjectValue }>(
+            'SELECT id, definition_json FROM fl_flow_versions WHERE flow_id=$1 AND id = ANY($2::text[])',
+            [state.flow.id, extraVersionIds],
+          );
+          for (const pr of pinnedRes.rows) {
+            versionDefs.set(pr.id, {
+              definition: pr.definition_json,
+              subflows: await resolveSubflowSnapshots(client, pr.definition_json),
+            });
           }
         }
-        const curRow = await client.query<{ value_json: unknown }>("SELECT value_json FROM fl_state_kv WHERE namespace='poll_cursor' AND key=$1 FOR UPDATE", [cursorKey]);
-        const current = parsePollCursorRow(curRow.rows[0]?.value_json);
-        if (options?.expectedRevision !== undefined && current.revision !== options.expectedRevision) {
-          return { ok: false as const, error: 'poll_cursor_conflict' as const, cursor: current.cursor, revision: current.revision };
-        }
-        const nextRevision = current.revision + 1;
-        await client.query(
-          "INSERT INTO fl_state_kv (org_id,namespace,key,value_json,expires_at) VALUES ($1,'poll_cursor',$2,$3,NULL) ON CONFLICT (org_id,namespace,key) DO UPDATE SET value_json=EXCLUDED.value_json,expires_at=NULL,updated_at=now()",
-          [orgId, cursorKey, JSON.stringify({ cursor: nextCursor, revision: nextRevision })],
-        );
-        return { ok: true as const, cursor: nextCursor, revision: nextRevision };
+
+        const claimed: ClaimedPollItem[] = finalClaimed.map(({ candidate, row }) => {
+          const storedPayload = object(row.trigger_payload_json) ? row.trigger_payload_json : candidate.item.payload;
+          const pinned = row.flow_version_id === state.flow.active_version_id
+            ? { definition: state.flow.definition_json, subflows: state.subflows }
+            : (versionDefs.get(row.flow_version_id) ?? { definition: state.flow.definition_json, subflows: state.subflows });
+          return {
+            entry: candidate,
+            id: row.id,
+            attemptRunId: candidate.attemptRunId,
+            versionId: row.flow_version_id,
+            definition: pinned.definition,
+            subflows: pinned.subflows,
+            payload: storedPayload,
+            person: row.person_key ?? personKey(storedPayload),
+            cancel: row.cancel_on_withdrawal,
+          };
+        });
+
+        return {
+          kind: 'claimed_batch' as const,
+          dedupedKeys,
+          claimed,
+          unclaimableStatus,
+          quotaFailure: stageQuotaFailure,
+          quotaStopIdx: waveQuotaStopIdx,
+        };
       });
-      if (!committed.ok) {
-        return { kind: 'conflict', error: committed.error, cursor: committed.cursor, revision: committed.revision };
+
+      if (stage1.kind === 'conflict') {
+        return { kind: 'conflict', error: stage1.error, cursor: stage1.cursor, revision: stage1.revision };
       }
-      return { kind: 'ok', cursor: committed.cursor, revision: committed.revision, started, duplicates };
+
+      if (stage1.quotaFailure) {
+        quotaFailure = stage1.quotaFailure;
+        quotaStopIdx = Math.min(quotaStopIdx, stage1.quotaStopIdx);
+      }
+
+      const claimedWfSet = new Set(stage1.claimed.map(c => c.entry.workflowId));
+      for (const entry of waveEntries) {
+        if (entry.firstIdx >= stage1.quotaStopIdx) break;
+        if (stage1.dedupedKeys.has(entry.item.key)) {
+          duplicateEntries.push({ idx: entry.firstIdx, key: entry.item.key, workflow_id: entry.workflowId });
+        } else if (!claimedWfSet.has(entry.workflowId)) {
+          const cur = stage1.unclaimableStatus.get(entry.workflowId);
+          if (cur?.status === 'pending' && cur.error_summary !== 'confirmed_started_unrecorded') {
+            failures.push({ key: entry.item.key, workflow_id: entry.workflowId, error: 'delivery_in_progress' });
+          } else {
+            duplicateEntries.push({ idx: entry.firstIdx, key: entry.item.key, workflow_id: entry.workflowId });
+          }
+        }
+      }
+
+      const claimedItems = stage1.claimed;
+      const startOutcomes: StartOutcome[] = new Array(claimedItems.length);
+      if (claimedItems.length > 0) {
+        await Promise.all(
+          claimedItems.map(async (claimed, idx) => {
+            try {
+              const run = await deps.workflowStarter.startWorkflow({
+                workflowId: claimed.entry.workflowId,
+                orgId,
+                flowId: state.flow.id,
+                flowSlug,
+                flowVersionId: claimed.versionId,
+                runRecordId: claimed.id,
+                definition: claimed.definition,
+                ...(Object.keys(claimed.subflows).length > 0 ? { subflows: claimed.subflows } : {}),
+                triggerEventId: claimed.entry.triggerEventId,
+                event: claimed.payload,
+                ...(claimed.person ? { personKey: claimed.person } : {}),
+                cancelOnWithdrawal: claimed.cancel,
+              });
+              if (run.workflowId !== claimed.entry.workflowId || !nonempty(run.runId)) {
+                throw new Error('Invalid workflow starter result');
+              }
+              startOutcomes[idx] = { kind: 'started', item: claimed, run };
+            } catch (error) {
+              const summary = (error instanceof Error ? error.message : String(error)).slice(0, 500);
+              const failureClass = isConfirmedNotStarted(error)
+                ? 'confirmed_not_started'
+                : isConfirmedStarted(error)
+                  ? 'confirmed_started'
+                  : 'uncertain';
+              startOutcomes[idx] = { kind: 'failed', item: claimed, failureClass, summary };
+            }
+          }),
+        );
+      }
+
+      const startedOutcomes = startOutcomes.filter((o): o is Extract<StartOutcome, { kind: 'started' }> => o?.kind === 'started');
+      const failedOutcomes = startOutcomes.filter((o): o is Extract<StartOutcome, { kind: 'failed' }> => o?.kind === 'failed');
+
+      const commitCursorThisWave =
+        isFinalWave && failedOutcomes.length === 0 && failures.length === 0 && !quotaFailure && nextCursor !== undefined;
+      if (startedOutcomes.length > 0 || commitCursorThisWave) {
+        const now = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
+        const sortedStarted = [...startedOutcomes].sort((a, b) =>
+          a.item.entry.workflowId.localeCompare(b.item.entry.workflowId),
+        );
+        const sortedDedupe = [...startedOutcomes].sort((a, b) => a.item.entry.item.key.localeCompare(b.item.entry.item.key));
+        try {
+          const waveCursorRes = await withOrgTx(deps.pool, orgId, async client => {
+            const cursorPrep = commitCursorThisWave ? await preparePollCursorLock(client) : null;
+            if (!commitCursorThisWave) {
+              await client.query("SELECT pg_advisory_xact_lock(hashtextextended('poll-cursor:' || $1 || ':' || $2, 0))", [orgId, flowSlug]);
+            }
+            if (sortedStarted.length > 0) {
+              await client.query(
+                `WITH locked AS MATERIALIZED (
+                   SELECT r.id, u.run_id
+                   FROM fl_runs r
+                   JOIN UNNEST($1::text[], $2::text[], $3::text[])
+                     WITH ORDINALITY AS u(id, run_id, attempt, ord)
+                     ON r.id = u.id
+                   WHERE r.run_id = u.attempt OR (r.run_id LIKE 'pending:%' AND r.status = 'timed_out')
+                   ORDER BY u.ord
+                   FOR UPDATE OF r
+                 )
+                 UPDATE fl_runs r
+                 SET run_id = l.run_id,
+                     status = CASE WHEN r.status = 'pending' OR r.status = 'timed_out' THEN 'running' ELSE r.status END,
+                     error_summary = CASE WHEN r.status = 'pending' OR r.status = 'timed_out' THEN NULL ELSE r.error_summary END,
+                     finished_at = CASE WHEN r.status = 'timed_out' THEN NULL ELSE r.finished_at END,
+                     lease_expires_at = NULL
+                 FROM locked l
+                 WHERE r.id = l.id`,
+                [
+                  sortedStarted.map(s => s.item.id),
+                  sortedStarted.map(s => s.run.runId),
+                  sortedStarted.map(s => s.item.attemptRunId),
+                ],
+              );
+              await client.query(
+                `INSERT INTO fl_dedupe_keys (org_id,scope,dedupe_key,metadata_json,created_at,expires_at)
+                 SELECT $1::text,$2::text,u.dedupe_key,u.metadata_json,to_timestamp($3::double precision),to_timestamp($3::double precision + 2592000)
+                 FROM UNNEST($4::text[], $5::jsonb[]) AS u(dedupe_key, metadata_json)
+                 ON CONFLICT (org_id,scope,dedupe_key) DO UPDATE SET metadata_json=EXCLUDED.metadata_json,expires_at=EXCLUDED.expires_at`,
+                [
+                  orgId,
+                  dedupeScope,
+                  now,
+                  sortedDedupe.map(s => s.item.entry.item.key),
+                  sortedDedupe.map(s => JSON.stringify({ state: 'accepted', workflow_id: s.item.entry.workflowId })),
+                ],
+              );
+            }
+            if (cursorPrep?.ok) {
+              await writePollCursorLocked(client, cursorPrep.revision);
+            }
+            return cursorPrep;
+          });
+          if (commitCursorThisWave) cursorCommitResult = waveCursorRes;
+          for (const s of startedOutcomes) {
+            notifyRunUpdate(orgId, s.item.id);
+            if (s.run.alreadyExists) {
+              duplicateEntries.push({ idx: s.item.entry.firstIdx, key: s.item.entry.item.key, workflow_id: s.item.entry.workflowId });
+            } else {
+              started.push({ key: s.item.entry.item.key, workflow_id: s.item.entry.workflowId, run_id: s.run.runId });
+            }
+          }
+        } catch (error) {
+          if (startedOutcomes.length > 0) {
+            await withOrgTx(deps.pool, orgId, async client => {
+              await client.query("SELECT pg_advisory_xact_lock(hashtextextended('poll-cursor:' || $1 || ':' || $2, 0))", [orgId, flowSlug]);
+              await client.query(
+                `WITH locked AS MATERIALIZED (
+                   SELECT r.id
+                   FROM fl_runs r
+                   JOIN UNNEST($1::text[], $2::text[])
+                     WITH ORDINALITY AS u(id, attempt, ord)
+                     ON r.id = u.id
+                   WHERE r.status = 'pending' AND r.run_id = u.attempt
+                   ORDER BY u.ord
+                   FOR UPDATE OF r
+                 )
+                 UPDATE fl_runs r
+                 SET status = 'running', error_summary = 'confirmed_started_unrecorded', lease_expires_at = NULL
+                 FROM locked l
+                 WHERE r.id = l.id`,
+                [sortedStarted.map(s => s.item.id), sortedStarted.map(s => s.item.attemptRunId)],
+              );
+            }).catch(() => {});
+            const summary = (error instanceof Error ? error.message : String(error)).slice(0, 500);
+            for (const s of startedOutcomes) {
+              failures.push({ key: s.item.entry.item.key, workflow_id: s.item.entry.workflowId, error: summary });
+            }
+          } else {
+            throw error;
+          }
+        }
+      }
+
+      if (failedOutcomes.length > 0) {
+        const sortedFailures = [...failedOutcomes].sort((a, b) =>
+          a.item.entry.workflowId.localeCompare(b.item.entry.workflowId),
+        );
+        await withOrgTx(deps.pool, orgId, async client => {
+          await client.query("SELECT pg_advisory_xact_lock(hashtextextended('poll-cursor:' || $1 || ':' || $2, 0))", [orgId, flowSlug]);
+          const updated = await client.query<{ id: string; status: string; started_sec: number | string }>(
+            `WITH locked AS MATERIALIZED (
+               SELECT r.id, u.kind, u.summary
+               FROM fl_runs r
+               JOIN UNNEST($1::text[], $2::text[], $3::text[], $4::text[])
+                 WITH ORDINALITY AS u(id, attempt, kind, summary, ord)
+                 ON r.id = u.id
+               WHERE r.status = 'pending' AND r.run_id = u.attempt
+               ORDER BY u.ord
+               FOR UPDATE OF r
+             )
+             UPDATE fl_runs r
+             SET status = CASE
+                   WHEN l.kind = 'confirmed_not_started' AND r.error_summary IS DISTINCT FROM 'uncertain_in_flight' THEN 'start_failed'
+                   WHEN l.kind = 'confirmed_started' THEN 'running'
+                   ELSE r.status
+                 END,
+                 finished_at = CASE
+                   WHEN l.kind = 'confirmed_not_started' AND r.error_summary IS DISTINCT FROM 'uncertain_in_flight' THEN now()
+                   ELSE r.finished_at
+                 END,
+                 error_summary = CASE
+                   WHEN l.kind = 'confirmed_not_started' AND r.error_summary IS DISTINCT FROM 'uncertain_in_flight' THEN l.summary
+                   WHEN l.kind = 'confirmed_started' THEN 'confirmed_started_unrecorded'
+                   ELSE 'uncertain_start'
+                 END,
+                 lease_expires_at = NULL
+             FROM locked l
+             WHERE r.id = l.id
+             RETURNING r.id, r.status, FLOOR(EXTRACT(EPOCH FROM r.started_at))::bigint AS started_sec`,
+            [
+              sortedFailures.map(f => f.item.id),
+              sortedFailures.map(f => f.item.attemptRunId),
+              sortedFailures.map(f => f.failureClass),
+              sortedFailures.map(f => f.summary),
+            ],
+          );
+          const startedSecs = updated.rows
+            .filter(r => r.status === 'start_failed')
+            .map(r => Number(r.started_sec))
+            .filter(Number.isFinite);
+          if (startedSecs.length > 0) {
+            await refundRunQuotaBatch(client, orgId, startedSecs);
+          }
+        });
+        for (const f of failedOutcomes) {
+          failures.push({ key: f.item.entry.item.key, workflow_id: f.item.entry.workflowId, error: f.summary });
+        }
+      }
+
+      processedStopIdx = nextWaveStartOriginalIdx;
+      if (quotaFailure || failures.length > 0) break;
+    }
+
+    if (uniqueEntries.length === 0 && nextCursor !== undefined && failures.length === 0 && !quotaFailure) {
+      cursorCommitResult = await withOrgTx(deps.pool, orgId, async client => {
+        const cursorPrep = await preparePollCursorLock(client);
+        if (cursorPrep.ok) {
+          await writePollCursorLocked(client, cursorPrep.revision);
+        }
+        return cursorPrep;
+      });
+    }
+
+    if (intraBatchRepeats.length > 0) {
+      const failedWfIds = new Set(failures.map(f => f.workflow_id));
+      const effectiveStopIdx = Math.min(processedStopIdx, quotaStopIdx);
+      for (const repeat of intraBatchRepeats) {
+        if (repeat.idx < effectiveStopIdx && !failedWfIds.has(repeat.workflowId)) {
+          duplicateEntries.push({ idx: repeat.idx, key: repeat.key, workflow_id: repeat.workflowId });
+        }
+      }
+    }
+    const duplicates = duplicateEntries
+      .sort((a, b) => a.idx - b.idx)
+      .map(({ key, workflow_id }) => ({ key, workflow_id }));
+    if (failures.length > 0) return { kind: 'retryable_error', started, duplicates, failures };
+    if (quotaFailure) return { kind: 'quota_exceeded', error: quotaFailure, cursor: state.cursor, revision: state.revision, started, duplicates };
+    if (cursorCommitResult) {
+      if (!cursorCommitResult.ok) {
+        return { kind: 'conflict', error: cursorCommitResult.error, cursor: cursorCommitResult.cursor, revision: cursorCommitResult.revision };
+      }
+      return { kind: 'ok', cursor: cursorCommitResult.cursor, revision: cursorCommitResult.revision, started, duplicates };
     }
     return { kind: 'ok', cursor: state.cursor, revision: state.revision, started, duplicates };
   };
@@ -3464,6 +3950,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         return res.rows;
       });
 
+    const seqBeforeSnapshot = runUpdateSeq;
     let initial: { run: ObjectValue; steps: ObjectValue[] } | null;
     try {
       activeSseStreams.set(identity.orgId, activeCount + 1);
@@ -3501,9 +3988,27 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       JSON.stringify([row.status ?? null, row.finished_at ?? null, row.error_summary ?? null]);
 
     let closed = false;
+    let pendingWake = false;
     let wakeCancel: (() => void) | null = null;
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let wakeOnUpdate: (() => void) | null = null;
+    const tryWake = () => {
+      if (closed || signal.aborted) return;
+      if (pendingWake && (streamController?.desiredSize ?? 1) > 0) {
+        wakeOnUpdate?.();
+      }
+    };
+    const unsubscribeRunUpdate = subscribeRunUpdate(identity.orgId, runRecordId, () => {
+      if (closed || signal.aborted) return;
+      pendingWake = true;
+      tryWake();
+    });
+    if (runUpdateSeq !== seqBeforeSnapshot) {
+      pendingWake = true;
+    }
     const stop = () => {
       closed = true;
+      unsubscribeRunUpdate();
       wakeCancel?.();
     };
     const onAbort = () => stop();
@@ -3512,201 +4017,223 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const waitCancelable = (ms: number) =>
       new Promise<void>(resolve => {
         if (closed || signal.aborted) { resolve(); return; }
+        if (pendingWake && (streamController?.desiredSize ?? 1) > 0) {
+          resolve();
+          return;
+        }
         const timer = setTimeout(() => {
           wakeCancel = null;
+          wakeOnUpdate = null;
           resolve();
         }, ms);
-        wakeCancel = () => {
+        const finish = () => {
           clearTimeout(timer);
           wakeCancel = null;
+          wakeOnUpdate = null;
           resolve();
         };
+        wakeCancel = finish;
+        wakeOnUpdate = finish;
       });
+
+    const pump = async (controller: ReadableStreamDefaultController<Uint8Array>) => {
+      const sendEvent = (event: string, data: unknown) => {
+        if (closed || signal.aborted) return;
+        try {
+          controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+        } catch {
+          closed = true;
+        }
+      };
+      const sendComment = (text: string) => {
+        if (closed || signal.aborted) return;
+        try {
+          controller.enqueue(encoder.encode(`: ${text}\n\n`));
+        } catch {
+          closed = true;
+        }
+      };
+
+      try {
+        sendComment('ok');
+        const seenMeta = new Map<string, string>();
+        const seenOutput = new Map<string, string>();
+        const safeRun = sanitizeSseRun(initial!.run);
+        const runOverhead = encoder.encode(JSON.stringify(safeRun)).byteLength + 128;
+        let outputBudget = SSE_MAX_SNAPSHOT_OUTPUT_BYTES;
+        let frameBytesRemaining = Math.max(0, SSE_MAX_SNAPSHOT_OUTPUT_BYTES - runOverhead);
+        const snapshotSteps: ObjectValue[] = [];
+        const overflowSteps: ObjectValue[] = [];
+        for (const row of initial!.steps) {
+          const key = stepKey(row);
+          seenMeta.set(key, stepMetaDigest(row));
+          seenOutput.set(key, stepOutputKey(row));
+          const rawBytes = typeof row.output_bytes === 'number'
+            ? row.output_bytes
+            : typeof row.output_bytes === 'string' && /^\d+$/.test(row.output_bytes)
+              ? Number(row.output_bytes)
+              : row.output_json !== null && row.output_json !== undefined
+                ? encoder.encode(JSON.stringify(row.output_json)).byteLength
+                : 0;
+          const sqlTruncated = row.sql_truncated === true;
+          let prepared: ObjectValue;
+          if (sqlTruncated || rawBytes > SSE_MAX_STEP_OUTPUT_BYTES || (rawBytes > 0 && rawBytes > outputBudget)) {
+            prepared = normalizeSseStep(row, true);
+          } else {
+            prepared = normalizeSseStep(row, false);
+            if (rawBytes > 0) outputBudget -= rawBytes;
+          }
+          const stepFrameBytes = encoder.encode(JSON.stringify(prepared)).byteLength + 1;
+          if (overflowSteps.length === 0 && stepFrameBytes <= frameBytesRemaining) {
+            frameBytesRemaining -= stepFrameBytes;
+            snapshotSteps.push(prepared);
+          } else {
+            overflowSteps.push(prepared);
+          }
+        }
+        let lastRunDigest = runDigest(safeRun);
+        sendEvent('snapshot', { run: safeRun, steps: snapshotSteps });
+        for (const stepPayload of overflowSteps) {
+          if (closed || signal.aborted) break;
+          sendEvent('step', stepPayload);
+        }
+
+        const initialStatus = String(safeRun.status ?? '');
+        if (TERMINAL_RUN_STATUSES.has(initialStatus)) {
+          sendEvent('done', { run: safeRun, reason: 'terminal' });
+          return;
+        }
+
+        const startedAt = Date.now();
+        let lastHeartbeatAt = startedAt;
+        while (!closed && !signal.aborted) {
+          const elapsed = Date.now() - startedAt;
+          const remaining = sseMaxDurationMs - elapsed;
+          if (remaining <= 0) {
+            sendEvent('done', { reason: 'timeout' });
+            break;
+          }
+          await waitCancelable(Math.min(remaining, ssePollIntervalMs));
+          if (closed || signal.aborted) break;
+          if (Date.now() - startedAt >= sseMaxDurationMs) {
+            sendEvent('done', { reason: 'timeout' });
+            break;
+          }
+          if ((controller.desiredSize ?? 1) <= 0) {
+            continue;
+          }
+          pendingWake = false;
+
+          const latest = await loadStepMetadata(runRecordId);
+          if (!latest) {
+            sendEvent('done', { reason: 'not_found' });
+            break;
+          }
+
+          const changedMetaEntries: Array<{ row: ObjectValue; key: string; digest: string; outKey: string }> = [];
+          const changedFullEntries: Array<{ id: string; key: string; digest: string; outKey: string }> = [];
+          for (const row of latest.meta) {
+            const key = stepKey(row);
+            const digest = stepMetaDigest(row);
+            if (seenMeta.get(key) === digest) continue;
+            const outKey = stepOutputKey(row);
+            const outputChanged = seenOutput.get(key) !== outKey;
+            if (outputChanged && row.has_output === true && typeof row.id === 'string') {
+              changedFullEntries.push({ id: row.id, key, digest, outKey });
+            } else {
+              changedMetaEntries.push({ row, key, digest, outKey });
+            }
+          }
+
+          let emitted = false;
+          let backpressured = false;
+          for (const entry of changedMetaEntries) {
+            if (closed || signal.aborted) break;
+            if ((controller.desiredSize ?? 1) <= 0) {
+              backpressured = true;
+              break;
+            }
+            sendEvent('step', normalizeSseStep(entry.row));
+            seenMeta.set(entry.key, entry.digest);
+            seenOutput.set(entry.key, entry.outKey);
+            emitted = true;
+          }
+          if (!backpressured && changedFullEntries.length > 0 && !closed && !signal.aborted) {
+            const fullById = new Map(changedFullEntries.map(e => [e.id, e]));
+            const fullRows = await loadChangedStepsByIds(changedFullEntries.map(e => e.id));
+            let pollOutputBudget = SSE_MAX_SNAPSHOT_OUTPUT_BYTES;
+            for (const fullRow of fullRows) {
+              if (closed || signal.aborted) break;
+              if ((controller.desiredSize ?? 1) <= 0) {
+                backpressured = true;
+                break;
+              }
+              const rawBytes = typeof fullRow.output_bytes === 'number'
+                ? fullRow.output_bytes
+                : typeof fullRow.output_bytes === 'string' && /^\d+$/.test(fullRow.output_bytes)
+                  ? Number(fullRow.output_bytes)
+                  : fullRow.output_json !== null && fullRow.output_json !== undefined
+                    ? encoder.encode(JSON.stringify(fullRow.output_json)).byteLength
+                    : 0;
+              const forceTruncate =
+                fullRow.sql_truncated === true ||
+                rawBytes > SSE_MAX_STEP_OUTPUT_BYTES ||
+                (rawBytes > 0 && rawBytes > pollOutputBudget);
+              if (!forceTruncate && rawBytes > 0) pollOutputBudget -= rawBytes;
+              sendEvent('step', normalizeSseStep(fullRow, forceTruncate));
+              const meta = typeof fullRow.id === 'string' ? fullById.get(fullRow.id) : undefined;
+              if (meta) {
+                seenMeta.set(meta.key, meta.digest);
+                seenOutput.set(meta.key, meta.outKey);
+              }
+              emitted = true;
+            }
+          }
+
+          if (!backpressured) {
+            const nextRunDigest = runDigest(latest.run);
+            if (nextRunDigest !== lastRunDigest) {
+              lastRunDigest = nextRunDigest;
+              sendEvent('status', { run: latest.run });
+              emitted = true;
+            }
+            if (TERMINAL_RUN_STATUSES.has(String(latest.run.status ?? ''))) {
+              sendEvent('done', { run: latest.run, reason: 'terminal' });
+              break;
+            }
+          } else {
+            pendingWake = true;
+          }
+          const now = Date.now();
+          if (emitted) {
+            lastHeartbeatAt = now;
+          } else if (now - lastHeartbeatAt >= sseHeartbeatMs) {
+            sendComment('heartbeat');
+            lastHeartbeatAt = now;
+          }
+        }
+      } catch {
+        if (!closed && !signal.aborted) {
+          sendEvent('error', { ok: false, error: 'stream_error' });
+        }
+      } finally {
+        closed = true;
+        unsubscribeRunUpdate();
+        signal.removeEventListener('abort', onAbort);
+        releaseSlot();
+        try { controller.close(); } catch {}
+      }
+    };
 
     const stream = new ReadableStream<Uint8Array>(
       {
-        async start(controller) {
-          const sendEvent = (event: string, data: unknown) => {
-            if (closed || signal.aborted) return;
-            try {
-              controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
-            } catch {
-              closed = true;
-            }
-          };
-          const sendComment = (text: string) => {
-            if (closed || signal.aborted) return;
-            try {
-              controller.enqueue(encoder.encode(`: ${text}\n\n`));
-            } catch {
-              closed = true;
-            }
-          };
-
-          try {
-            sendComment('ok');
-            const seenMeta = new Map<string, string>();
-            const seenOutput = new Map<string, string>();
-            const safeRun = sanitizeSseRun(initial!.run);
-            const runOverhead = encoder.encode(JSON.stringify(safeRun)).byteLength + 128;
-            let outputBudget = SSE_MAX_SNAPSHOT_OUTPUT_BYTES;
-            let frameBytesRemaining = Math.max(0, SSE_MAX_SNAPSHOT_OUTPUT_BYTES - runOverhead);
-            const snapshotSteps: ObjectValue[] = [];
-            const overflowSteps: ObjectValue[] = [];
-            for (const row of initial!.steps) {
-              const key = stepKey(row);
-              seenMeta.set(key, stepMetaDigest(row));
-              seenOutput.set(key, stepOutputKey(row));
-              const rawBytes = typeof row.output_bytes === 'number'
-                ? row.output_bytes
-                : typeof row.output_bytes === 'string' && /^\d+$/.test(row.output_bytes)
-                  ? Number(row.output_bytes)
-                  : row.output_json !== null && row.output_json !== undefined
-                    ? encoder.encode(JSON.stringify(row.output_json)).byteLength
-                    : 0;
-              const sqlTruncated = row.sql_truncated === true;
-              let prepared: ObjectValue;
-              if (sqlTruncated || rawBytes > SSE_MAX_STEP_OUTPUT_BYTES || (rawBytes > 0 && rawBytes > outputBudget)) {
-                prepared = normalizeSseStep(row, true);
-              } else {
-                prepared = normalizeSseStep(row, false);
-                if (rawBytes > 0) outputBudget -= rawBytes;
-              }
-              const stepFrameBytes = encoder.encode(JSON.stringify(prepared)).byteLength + 1;
-              if (overflowSteps.length === 0 && stepFrameBytes <= frameBytesRemaining) {
-                frameBytesRemaining -= stepFrameBytes;
-                snapshotSteps.push(prepared);
-              } else {
-                overflowSteps.push(prepared);
-              }
-            }
-            let lastRunDigest = runDigest(safeRun);
-            sendEvent('snapshot', { run: safeRun, steps: snapshotSteps });
-            for (const stepPayload of overflowSteps) {
-              if (closed || signal.aborted) break;
-              sendEvent('step', stepPayload);
-            }
-
-            const initialStatus = String(safeRun.status ?? '');
-            if (TERMINAL_RUN_STATUSES.has(initialStatus)) {
-              sendEvent('done', { run: safeRun, reason: 'terminal' });
-              return;
-            }
-
-            const startedAt = Date.now();
-            let lastHeartbeatAt = startedAt;
-            while (!closed && !signal.aborted) {
-              const elapsed = Date.now() - startedAt;
-              const remaining = sseMaxDurationMs - elapsed;
-              if (remaining <= 0) {
-                sendEvent('done', { reason: 'timeout' });
-                break;
-              }
-              if (remaining < ssePollIntervalMs) {
-                await waitCancelable(remaining);
-                if (!closed && !signal.aborted) sendEvent('done', { reason: 'timeout' });
-                break;
-              }
-              await waitCancelable(ssePollIntervalMs);
-              if (closed || signal.aborted) break;
-              if ((controller.desiredSize ?? 1) <= 0) continue;
-
-              const latest = await loadStepMetadata(runRecordId);
-              if (!latest) {
-                sendEvent('done', { reason: 'not_found' });
-                break;
-              }
-
-              const changedMetaEntries: Array<{ row: ObjectValue; key: string; digest: string; outKey: string }> = [];
-              const changedFullEntries: Array<{ id: string; key: string; digest: string; outKey: string }> = [];
-              for (const row of latest.meta) {
-                const key = stepKey(row);
-                const digest = stepMetaDigest(row);
-                if (seenMeta.get(key) === digest) continue;
-                const outKey = stepOutputKey(row);
-                const outputChanged = seenOutput.get(key) !== outKey;
-                if (outputChanged && row.has_output === true && typeof row.id === 'string') {
-                  changedFullEntries.push({ id: row.id, key, digest, outKey });
-                } else {
-                  changedMetaEntries.push({ row, key, digest, outKey });
-                }
-              }
-
-              let emitted = false;
-              let backpressured = false;
-              for (const entry of changedMetaEntries) {
-                if (closed || signal.aborted) break;
-                if ((controller.desiredSize ?? 1) <= 0) {
-                  backpressured = true;
-                  break;
-                }
-                sendEvent('step', normalizeSseStep(entry.row));
-                seenMeta.set(entry.key, entry.digest);
-                seenOutput.set(entry.key, entry.outKey);
-                emitted = true;
-              }
-              if (!backpressured && changedFullEntries.length > 0 && !closed && !signal.aborted) {
-                const fullById = new Map(changedFullEntries.map(e => [e.id, e]));
-                const fullRows = await loadChangedStepsByIds(changedFullEntries.map(e => e.id));
-                let pollOutputBudget = SSE_MAX_SNAPSHOT_OUTPUT_BYTES;
-                for (const fullRow of fullRows) {
-                  if (closed || signal.aborted) break;
-                  if ((controller.desiredSize ?? 1) <= 0) {
-                    backpressured = true;
-                    break;
-                  }
-                  const rawBytes = typeof fullRow.output_bytes === 'number'
-                    ? fullRow.output_bytes
-                    : typeof fullRow.output_bytes === 'string' && /^\d+$/.test(fullRow.output_bytes)
-                      ? Number(fullRow.output_bytes)
-                      : fullRow.output_json !== null && fullRow.output_json !== undefined
-                        ? encoder.encode(JSON.stringify(fullRow.output_json)).byteLength
-                        : 0;
-                  const forceTruncate =
-                    fullRow.sql_truncated === true ||
-                    rawBytes > SSE_MAX_STEP_OUTPUT_BYTES ||
-                    (rawBytes > 0 && rawBytes > pollOutputBudget);
-                  if (!forceTruncate && rawBytes > 0) pollOutputBudget -= rawBytes;
-                  sendEvent('step', normalizeSseStep(fullRow, forceTruncate));
-                  const meta = typeof fullRow.id === 'string' ? fullById.get(fullRow.id) : undefined;
-                  if (meta) {
-                    seenMeta.set(meta.key, meta.digest);
-                    seenOutput.set(meta.key, meta.outKey);
-                  }
-                  emitted = true;
-                }
-              }
-
-              if (!backpressured) {
-                const nextRunDigest = runDigest(latest.run);
-                if (nextRunDigest !== lastRunDigest) {
-                  lastRunDigest = nextRunDigest;
-                  sendEvent('status', { run: latest.run });
-                  emitted = true;
-                }
-                if (TERMINAL_RUN_STATUSES.has(String(latest.run.status ?? ''))) {
-                  sendEvent('done', { run: latest.run, reason: 'terminal' });
-                  break;
-                }
-              }
-              const now = Date.now();
-              if (emitted) {
-                lastHeartbeatAt = now;
-              } else if (now - lastHeartbeatAt >= sseHeartbeatMs) {
-                sendComment('heartbeat');
-                lastHeartbeatAt = now;
-              }
-            }
-          } catch {
-            if (!closed && !signal.aborted) {
-              sendEvent('error', { ok: false, error: 'stream_error' });
-            }
-          } finally {
-            closed = true;
-            signal.removeEventListener('abort', onAbort);
-            releaseSlot();
-            try { controller.close(); } catch {}
-          }
+        start(controller) {
+          streamController = controller;
+          void pump(controller);
+        },
+        pull(controller) {
+          streamController = controller;
+          tryWake();
         },
         cancel() {
           stop();
@@ -4145,6 +4672,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       const run = await lookupRun(client, c.req.param('runId'));
       if (!run.rows[0]) return null;
       const runRow = run.rows[0];
+      await client.query('SELECT id FROM fl_runs WHERE id=$1 FOR UPDATE', [runRow.id]);
       const temporalRunId = records.map(r => nonempty(r.body.temporal_run_id) ? r.body.temporal_run_id : null).find((id): id is string => id !== null) ?? null;
       if (temporalRunId && typeof runRow.run_id === 'string' && runRow.run_id.startsWith('pending:')) {
         const backfilled = await client.query<{ run_id: string }>("UPDATE fl_runs SET run_id=$2,lease_expires_at=NULL WHERE id=$1 AND run_id LIKE 'pending:%' RETURNING run_id", [runRow.id, temporalRunId]);
@@ -4159,36 +4687,12 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       let newStepsCount = 0;
       let failure: { nodeId: string; summary: string | null } | undefined;
       let lockedRunStatus: string | undefined;
-      for (const { body: record, nodeId, attempt } of records) {
-        const step = await client.query<ObjectValue>(
-          `INSERT INTO fl_run_steps (id,org_id,run_record_id,node_id,attempt,status,input_sha256,output_sha256,output_blob_ref,output_json,ledger_action_id,ledger_receipt_id,duration_ms,error_summary,started_at,finished_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,COALESCE($15::timestamptz,${batch ? 'clock_timestamp()' : 'now()'}),$16)
-           ON CONFLICT (org_id,run_record_id,node_id,attempt) DO UPDATE SET
-             status=EXCLUDED.status,input_sha256=EXCLUDED.input_sha256,output_sha256=EXCLUDED.output_sha256,
-             output_blob_ref=EXCLUDED.output_blob_ref,output_json=EXCLUDED.output_json,
-             ledger_action_id=COALESCE(fl_run_steps.ledger_action_id,EXCLUDED.ledger_action_id),
-             ledger_receipt_id=COALESCE(fl_run_steps.ledger_receipt_id,EXCLUDED.ledger_receipt_id),
-             duration_ms=EXCLUDED.duration_ms,error_summary=EXCLUDED.error_summary,finished_at=EXCLUDED.finished_at
-           WHERE fl_run_steps.status NOT IN ('succeeded','failed','cancelled') RETURNING ${batch ? 'id' : '*'}, (xmax = 0) AS is_new`,
-          [randomUUID(), orgId, runRow.id, nodeId, attempt, record.status, record.input_sha256 ?? null,
-            record.output_sha256 ?? null, record.output_blob_ref ?? null, record.output_json === undefined ? null : JSON.stringify(record.output_json),
-            record.ledger_action_id ?? null, record.ledger_receipt_id ?? null, record.duration_ms ?? null, record.error_summary ?? null,
-            record.started_at ?? null, record.finished_at ?? null],
-        );
-        if (!step.rows[0]) {
-          if (batch) continue;
-          const existing = await client.query('SELECT * FROM fl_run_steps WHERE run_record_id=$1 AND node_id=$2 AND attempt=$3', [runRow.id, nodeId, attempt]);
-          return { terminal: true as const, step: existing.rows[0] };
-        }
-        savedStep = step.rows[0];
-        if (step.rows[0].is_new !== false) {
-          newStepsCount++;
-        }
-        if (record.run_status === undefined && record.run_finished_at === undefined && record.run_error_summary === undefined) continue;
+      const applyRunTransition = async (record: ObjectValue, nodeId: string) => {
+        if (record.run_status === undefined && record.run_finished_at === undefined && record.run_error_summary === undefined) return;
         const runTerminal = record.run_status === 'succeeded' || record.run_status === 'failed' || record.run_status === 'cancelled';
         const finishedAt = record.run_finished_at ?? (runTerminal ? record.finished_at : null) ?? null;
         const summary = record.run_error_summary ?? (runTerminal ? record.error_summary : null) ?? null;
-        if (lockedRunStatus !== undefined && lockedRunStatus === record.run_status && finishedAt === null && summary === null) continue;
+        if (lockedRunStatus !== undefined && lockedRunStatus === record.run_status && finishedAt === null && summary === null) return;
         const updated = await client.query<{ status: string; error_summary: string | null }>(
           `UPDATE fl_runs
            SET status=COALESCE($2,status),
@@ -4210,6 +4714,102 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           if (lockedRunStatus === 'failed' && runRow.is_error_handler !== true && runRow.is_embedded_child !== true) {
             failure = { nodeId, summary: updated.rows[0].error_summary ?? (typeof record.error_summary === 'string' ? record.error_summary : null) };
           }
+        }
+      };
+
+      const distinctBatchKeys = batch && records.length > 1
+        ? new Set(records.map(r => `${r.nodeId}\0${r.attempt}`))
+        : null;
+      if (distinctBatchKeys !== null && distinctBatchKeys.size === records.length) {
+        const ids: string[] = [];
+        const nodeIds: string[] = [];
+        const attempts: number[] = [];
+        const statuses: string[] = [];
+        const inputShas: unknown[] = [];
+        const outputShas: unknown[] = [];
+        const blobRefs: unknown[] = [];
+        const outputJsons: Array<string | null> = [];
+        const actionIds: unknown[] = [];
+        const receiptIds: unknown[] = [];
+        const durations: unknown[] = [];
+        const errorSummaries: unknown[] = [];
+        const startedAts: unknown[] = [];
+        const finishedAts: unknown[] = [];
+        for (const { body: record, nodeId, attempt } of records) {
+          ids.push(randomUUID());
+          nodeIds.push(nodeId);
+          attempts.push(attempt);
+          statuses.push(String(record.status));
+          inputShas.push(record.input_sha256 ?? null);
+          outputShas.push(record.output_sha256 ?? null);
+          blobRefs.push(record.output_blob_ref ?? null);
+          outputJsons.push(record.output_json === undefined ? null : JSON.stringify(record.output_json));
+          actionIds.push(record.ledger_action_id ?? null);
+          receiptIds.push(record.ledger_receipt_id ?? null);
+          durations.push(record.duration_ms ?? null);
+          errorSummaries.push(record.error_summary ?? null);
+          startedAts.push(record.started_at ?? null);
+          finishedAts.push(record.finished_at ?? null);
+        }
+        const bulk = await client.query<{ id: string; node_id: string; attempt: number; is_new: boolean }>(
+          `INSERT INTO fl_run_steps (id,org_id,run_record_id,node_id,attempt,status,input_sha256,output_sha256,output_blob_ref,output_json,ledger_action_id,ledger_receipt_id,duration_ms,error_summary,started_at,finished_at)
+           SELECT u.id,$1::text,$2::text,u.node_id,u.attempt,u.status,u.input_sha256,u.output_sha256,u.output_blob_ref,u.output_json,u.ledger_action_id,u.ledger_receipt_id,u.duration_ms,u.error_summary,COALESCE(u.started_at,clock_timestamp()),u.finished_at
+           FROM UNNEST($3::text[],$4::text[],$5::integer[],$6::text[],$7::text[],$8::text[],$9::text[],$10::jsonb[],$11::text[],$12::text[],$13::bigint[],$14::text[],$15::timestamptz[],$16::timestamptz[])
+             WITH ORDINALITY AS u(id,node_id,attempt,status,input_sha256,output_sha256,output_blob_ref,output_json,ledger_action_id,ledger_receipt_id,duration_ms,error_summary,started_at,finished_at,ord)
+           ORDER BY u.ord
+           ON CONFLICT (org_id,run_record_id,node_id,attempt) DO UPDATE SET
+             status=EXCLUDED.status,input_sha256=EXCLUDED.input_sha256,output_sha256=EXCLUDED.output_sha256,
+             output_blob_ref=EXCLUDED.output_blob_ref,output_json=EXCLUDED.output_json,
+             ledger_action_id=COALESCE(fl_run_steps.ledger_action_id,EXCLUDED.ledger_action_id),
+             ledger_receipt_id=COALESCE(fl_run_steps.ledger_receipt_id,EXCLUDED.ledger_receipt_id),
+             duration_ms=EXCLUDED.duration_ms,error_summary=EXCLUDED.error_summary,finished_at=EXCLUDED.finished_at
+           WHERE fl_run_steps.status NOT IN ('succeeded','failed','cancelled')
+           RETURNING id, node_id, attempt, (xmax = 0) AS is_new`,
+          [orgId, runRow.id, ids, nodeIds, attempts, statuses, inputShas, outputShas, blobRefs, outputJsons, actionIds, receiptIds, durations, errorSummaries, startedAts, finishedAts],
+        );
+        const appliedByKey = new Map<string, { id: string; node_id: string; attempt: number; is_new: boolean }>();
+        for (const row of bulk.rows) {
+          appliedByKey.set(`${row.node_id}\0${row.attempt}`, row);
+          if (row.is_new !== false) newStepsCount++;
+        }
+        for (let i = records.length - 1; i >= 0; i--) {
+          const hit = appliedByKey.get(`${records[i]!.nodeId}\0${records[i]!.attempt}`);
+          if (hit) {
+            savedStep = hit as unknown as ObjectValue;
+            break;
+          }
+        }
+        for (const { body: record, nodeId, attempt } of records) {
+          if (!appliedByKey.has(`${nodeId}\0${attempt}`)) continue;
+          await applyRunTransition(record, nodeId);
+        }
+      } else {
+        for (const { body: record, nodeId, attempt } of records) {
+          const step = await client.query<ObjectValue>(
+            `INSERT INTO fl_run_steps (id,org_id,run_record_id,node_id,attempt,status,input_sha256,output_sha256,output_blob_ref,output_json,ledger_action_id,ledger_receipt_id,duration_ms,error_summary,started_at,finished_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,COALESCE($15::timestamptz,${batch ? 'clock_timestamp()' : 'now()'}),$16)
+             ON CONFLICT (org_id,run_record_id,node_id,attempt) DO UPDATE SET
+               status=EXCLUDED.status,input_sha256=EXCLUDED.input_sha256,output_sha256=EXCLUDED.output_sha256,
+               output_blob_ref=EXCLUDED.output_blob_ref,output_json=EXCLUDED.output_json,
+               ledger_action_id=COALESCE(fl_run_steps.ledger_action_id,EXCLUDED.ledger_action_id),
+               ledger_receipt_id=COALESCE(fl_run_steps.ledger_receipt_id,EXCLUDED.ledger_receipt_id),
+               duration_ms=EXCLUDED.duration_ms,error_summary=EXCLUDED.error_summary,finished_at=EXCLUDED.finished_at
+             WHERE fl_run_steps.status NOT IN ('succeeded','failed','cancelled') RETURNING ${batch ? 'id' : '*'}, (xmax = 0) AS is_new`,
+            [randomUUID(), orgId, runRow.id, nodeId, attempt, record.status, record.input_sha256 ?? null,
+              record.output_sha256 ?? null, record.output_blob_ref ?? null, record.output_json === undefined ? null : JSON.stringify(record.output_json),
+              record.ledger_action_id ?? null, record.ledger_receipt_id ?? null, record.duration_ms ?? null, record.error_summary ?? null,
+              record.started_at ?? null, record.finished_at ?? null],
+          );
+          if (!step.rows[0]) {
+            if (batch) continue;
+            const existing = await client.query('SELECT * FROM fl_run_steps WHERE run_record_id=$1 AND node_id=$2 AND attempt=$3', [runRow.id, nodeId, attempt]);
+            return { terminal: true as const, step: existing.rows[0] };
+          }
+          savedStep = step.rows[0];
+          if (step.rows[0].is_new !== false) {
+            newStepsCount++;
+          }
+          await applyRunTransition(record, nodeId);
         }
       }
       if (newStepsCount > 0) {
@@ -4281,10 +4881,11 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           }
         }
       }
-      return { terminal: false as const, step: savedStep, errorLaunch };
+      return { terminal: false as const, runRecordId: String(runRow.id), step: savedStep, errorLaunch };
     });
     if (result?.terminal) return c.json({ ok: false, error: 'step_already_terminal', step: result.step ? normalizeStepRow(result.step) : result.step }, 409);
     if (!result) return c.json({ ok: false, error: 'not_found' }, 404);
+    notifyRunUpdate(orgId, result.runRecordId);
     if (result.errorLaunch) {
       const { attemptRunId, ...launch } = result.errorLaunch;
       let started: StartWorkflowResult | null = null;

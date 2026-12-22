@@ -219,7 +219,7 @@ impl<W: State> Execution<'_, W> {
                 .ctx
                 .execute_local_activity(FlowActivities::externalize_blob, request, options)
                 .await
-                .map_err(|e| step.activity_error(e));
+                .map_err(|e| step.local_activity_error(self.ctx, e));
         }
         let mut options = self.run.options(None);
         options.cancellation_token = Some(step.cancel.clone());

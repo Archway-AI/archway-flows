@@ -536,6 +536,7 @@ async fn sandbox_activity_round_trips_blobs_and_marks_guest_errors_permanent() {
 
 #[tokio::test]
 async fn sandbox_holds_tenant_permit_during_execution_and_releases_it_afterwards() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
     use flows_sandbox::{SandboxLimits, TransformSpec};
 
     let services = WorkerServices {
@@ -549,7 +550,24 @@ async fn sandbox_holds_tenant_permit_during_execution_and_releases_it_afterwards
         ActionLedgerClient::new("", "").unwrap(),
         ControlPlaneClient::new("", "").unwrap(),
     );
-    let run = |org: &str| {
+    let slow_echo_wasm = STANDARD.encode(
+        wat::parse_str(
+            r#"(module
+                (memory (export "memory") 1)
+                (func (export "alloc") (param i32) (result i32) i32.const 0)
+                (func (export "run") (param i32 i32) (result i64)
+                    (local $i i32)
+                    (loop $spin
+                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                        (br_if $spin (i32.lt_u (local.get $i) (i32.const 150000)))
+                    )
+                    (i64.extend_i32_u (local.get 1))
+                )
+            )"#,
+        )
+        .unwrap(),
+    );
+    let run_fast = |org: &str| {
         activities.run_sandbox(SandboxRunInput {
             org_id: org.into(),
             wasm_base64: None,
@@ -559,10 +577,21 @@ async fn sandbox_holds_tenant_permit_during_execution_and_releases_it_afterwards
             limits: SandboxLimits::default(),
         })
     };
-    let mut first = Box::pin(run("busy"));
+    let mut first = Box::pin(activities.run_sandbox(SandboxRunInput {
+        org_id: "busy".into(),
+        wasm_base64: Some(slow_echo_wasm),
+        transform_spec: None,
+        js_source: None,
+        input: json!(42),
+        limits: SandboxLimits {
+            max_fuel: 5_000_000,
+            timeout_ms: 4_000,
+            ..SandboxLimits::default()
+        },
+    }));
     assert!(futures::poll!(&mut first).is_pending());
-    assert_error(run("busy").await, "TENANT_CONCURRENCY_LIMITED", false);
-    assert_eq!(run("other").await.unwrap(), json!(42));
+    assert_error(run_fast("busy").await, "TENANT_CONCURRENCY_LIMITED", false);
+    assert_eq!(run_fast("other").await.unwrap(), json!(42));
     assert_eq!(first.await.unwrap(), json!(42));
-    assert_eq!(run("busy").await.unwrap(), json!(42));
+    assert_eq!(run_fast("busy").await.unwrap(), json!(42));
 }

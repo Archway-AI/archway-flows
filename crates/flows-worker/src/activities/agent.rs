@@ -223,6 +223,8 @@ impl HttpAgentExecutor {
             client: Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())
+                .pool_max_idle_per_host(16)
+                .tcp_nodelay(true)
                 .build()
                 .map_err(|_| "invalid agent HTTP client configuration")?,
             endpoint,
