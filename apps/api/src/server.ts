@@ -36,6 +36,15 @@ if (!databaseUrl || !ingressSecret || !internalSecret || (!hasStatic && !hasCons
     'DATABASE_URL, ARCHWAY_FLOWS_WEBHOOK_SECRET, ARCHWAY_FLOWS_INTERNAL_SECRET, and either (ARCHWAY_FLOWS_TOKEN + ARCHWAY_FLOWS_ORG_ID) or (ARCHWAY_CONSOLE_ISSUER + ARCHWAY_CONSOLE_JWKS_URL + ARCHWAY_CONSOLE_RESOURCE_URI) are required',
   );
 }
+if (
+  consoleClientIds?.length &&
+  consoleFirstPartyClientIds?.length &&
+  consoleFirstPartyClientIds.some(id => !consoleClientIds.includes(id))
+) {
+  throw new Error(
+    'Every client ID in ARCHWAY_CONSOLE_FIRST_PARTY_CLIENT_IDS must also appear in ARCHWAY_CONSOLE_ALLOWED_CLIENT_IDS when both are set',
+  );
+}
 
 const staticResolver = hasStatic
   ? createStaticTokenAuthResolver({ [token!]: { orgId: orgId!, actorId: 'environment' } })

@@ -61,6 +61,13 @@ test('fine-grained RBAC distinguishes owner/admin, editor, and viewer roles and 
         scopes: ['profile'],
         consoleAuth: { ok: true, actorKind: 'person', expiresAtMs: (fixedNow + 300) * 1000, subject: 'cmem', orgId: 'org', orgRole: 'member', scopes: ['profile'], clientId: 'flows-app', firstPartyProfileSession: true },
       },
+      consoleUnknownRoleProfile: {
+        orgId: 'org',
+        actorId: 'cunk',
+        orgRole: 'guest',
+        scopes: ['profile'],
+        consoleAuth: { ok: true, actorKind: 'person', expiresAtMs: (fixedNow + 300) * 1000, subject: 'cunk', orgId: 'org', orgRole: 'guest', scopes: ['profile'], clientId: 'flows-app', firstPartyProfileSession: true },
+      },
       viewer: { orgId: 'org', actorId: 'vw', orgRole: 'viewer', scopes: ['flows:read'] },
       editorReadOnly: { orgId: 'org', actorId: 'ed2', orgRole: 'editor', scopes: ['flows:read'] },
     }),
@@ -79,11 +86,14 @@ test('fine-grained RBAC distinguishes owner/admin, editor, and viewer roles and 
   assert.equal((await app.request('/v1/flows', { method: 'POST', headers: auth('editorReadOnly'), body: JSON.stringify({ slug: 'editor-draft', title: 'Draft' }) })).status, 403);
   assert.equal((await app.request('/v1/flows', { method: 'POST', headers: auth('viewer'), body: JSON.stringify({ slug: 'viewer-draft', title: 'Draft' }) })).status, 403);
   assert.equal((await app.request('/v1/flows', { headers: auth('consoleMemberProfile') })).status, 200);
+  assert.equal((await app.request('/v1/flows', { headers: auth('consoleUntrustedProfile') })).status, 403);
+  assert.equal((await app.request('/v1/flows', { headers: auth('consoleUnknownRoleProfile') })).status, 403);
   assert.equal((await app.request('/v1/runs', { headers: auth('consoleMemberProfile') })).status, 200);
   assert.equal((await app.request('/v1/extensions', { headers: auth('consoleMemberProfile') })).status, 200);
   assert.equal((await app.request('/v1/quotas', { headers: auth('consoleMemberProfile') })).status, 200);
   assert.equal((await app.request('/v1/runs/missing-run/steps', { headers: auth('consoleMemberProfile') })).status, 404);
   assert.equal((await app.request('/v1/runs/missing-run/steps', { headers: auth('consoleUntrustedProfile') })).status, 403);
+  assert.equal((await app.request('/v1/runs/missing-run/steps', { headers: auth('consoleUnknownRoleProfile') })).status, 403);
 
   assert.equal((await app.request('/v1/flows/editor-draft/publish', { method: 'POST', headers: auth('editor'), body: '{}' })).status, 403);
   assert.equal((await app.request('/v1/flows/member-draft/publish', { method: 'POST', headers: auth('member'), body: '{}' })).status, 403);
@@ -229,6 +239,9 @@ test('Phase 4 quotas, operator ceilings, start_failed refunds, step dedup, sched
       const versionBody = await verRes.json() as { id: string };
       assert.equal((await app.request(`/v1/flows/${hookFlow.slug}/publish`, { method: 'POST', headers: auth('editorA'), body: '{}' })).status, 403);
       assert.equal((await app.request(`/v1/flows/${hookFlow.slug}/publish`, { method: 'POST', headers: auth('adminA'), body: '{}' })).status, 200);
+      assert.equal((await app.request(`/v1/flows/${hookFlow.slug}/versions`, { method: 'POST', headers: auth('editorA'), body: JSON.stringify(hookFlow) })).status, 201);
+      const flowsSummaryA = await (await app.request('/v1/flows', { headers: auth('adminA') })).json() as { flows: Array<{ slug: string; active_version_num: number | null }> };
+      assert.equal(flowsSummaryA.flows.find(item => item.slug === hookFlow.slug)?.active_version_num, 1);
       const mintA = await (await app.request(`/v1/flows/${hookFlow.slug}/webhook-token`, { method: 'POST', headers: auth('adminA'), body: JSON.stringify({ webhook_secret_ref: 'env:p4-wh' }) })).json() as { token: string };
 
       const packB = buildFlowsConfigEnvelope({ flows: [hookFlow] });

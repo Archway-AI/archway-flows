@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { planStudioConfig, exportStudioConfig } from '../lib/gitops';
 import type { StudioDataSource, StudioFlow, StudioFlowVersion } from '../lib/types';
 
-export function GitOpsPanel({ flow, editable, dataSource, onChange, onReplaceFlow }: { flow: StudioFlow; editable: boolean; dataSource: StudioDataSource; onChange: (flow: StudioFlow) => void; onReplaceFlow: (flow: StudioFlow) => void }) {
+export function GitOpsPanel({ flow, editable, canPublish = editable, dataSource, onChange, onReplaceFlow, onPublished }: { flow: StudioFlow; editable: boolean; canPublish?: boolean; dataSource: StudioDataSource; onChange: (flow: StudioFlow) => void; onReplaceFlow: (flow: StudioFlow) => void; onPublished?: () => void }) {
   const [versions, setVersions] = useState<StudioFlowVersion[]>([]);
   const [versionRefresh, setVersionRefresh] = useState(0);
   const [rollbackId, setRollbackId] = useState<string | null>(null);
@@ -31,8 +31,8 @@ export function GitOpsPanel({ flow, editable, dataSource, onChange, onReplaceFlo
     return () => { live = false; };
   }, [dataSource, flow.slug]);
   async function rollback(id: string) {
-    if (!editable) return;
-    try { await dataSource.publishFlow(flow.slug, id); onReplaceFlow(await dataSource.getFlow(flow.slug)); setVersionRefresh(value => value + 1); setRollbackId(null); setError(''); setNotice('Version published.'); }
+    if (!editable || !canPublish) return;
+    try { await dataSource.publishFlow(flow.slug, id); onReplaceFlow(await dataSource.getFlow(flow.slug)); onPublished?.(); setVersionRefresh(value => value + 1); setRollbackId(null); setError(''); setNotice('Version published.'); }
     catch (reason) { setError(reason instanceof Error ? reason.message : 'Unable to publish version'); }
   }
   async function apply() {
@@ -56,7 +56,7 @@ export function GitOpsPanel({ flow, editable, dataSource, onChange, onReplaceFlo
   return <div className="studio-json-pane">
     <h2>GitOps</h2>
     {error && <p className="studio-error" role="alert">{error}</p>}{notice && <p role="status">{notice}</p>}
-    <section><h3>Version history</h3>{versions.length ? <ul>{versions.map(version => <li key={version.id}><strong>v{version.version}</strong> {version.published ? 'Published' : 'Draft'} <time>{version.createdAt}</time> <code className="mono">{version.contentSha256}</code> <button type="button" className="studio-button" disabled={!editable || version.published} onClick={() => setRollbackId(version.id)}>Rollback &amp; publish</button>{rollbackId === version.id && <span> Publish this version and replace the current flow? <button type="button" className="studio-button" onClick={() => void rollback(version.id)}>Confirm rollback</button> <button type="button" className="studio-button" onClick={() => setRollbackId(null)}>Cancel</button></span>}</li>)}</ul> : <p>{dataSource.listVersions ? 'No saved versions.' : 'Version history is unavailable from this data source.'}</p>}</section>
+    <section><h3>Version history</h3>{versions.length ? <ul>{versions.map(version => <li key={version.id}><strong>v{version.version}</strong> {version.published ? 'Published' : 'Draft'} <time>{version.createdAt}</time> <code className="mono">{version.contentSha256}</code> {canPublish && <button type="button" className="studio-button" disabled={!editable || version.published} onClick={() => setRollbackId(version.id)}>Rollback &amp; publish</button>}{canPublish && rollbackId === version.id && <span> Publish this version and replace the current flow? <button type="button" className="studio-button" onClick={() => void rollback(version.id)}>Confirm rollback</button> <button type="button" className="studio-button" onClick={() => setRollbackId(null)}>Cancel</button></span>}</li>)}</ul> : <p>{dataSource.listVersions ? 'No saved versions.' : 'Version history is unavailable from this data source.'}</p>}</section>
     <section><h3>Export config</h3><p className="mono">{exported.envelope.content_sha256} {exported.revision}</p><div className="studio-toolbar-group"><button type="button" className="studio-button" onClick={() => void copy()}>Copy JSON</button><button type="button" className="studio-button" onClick={() => { const url = URL.createObjectURL(new Blob([text], { type: 'application/json' })); const link = document.createElement('a'); link.href = url; link.download = `${flow.slug}.flows-config.json`; document.body.appendChild(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000); }}>Download JSON</button></div><pre className="studio-pre mono">{text}</pre></section>
     <section><h3>Import and plan</h3><textarea className="studio-input mono" rows={8} aria-label="Config JSON" value={source} onChange={event => setSource(event.target.value)} /><input type="file" accept="application/json,.json" aria-label="Upload config JSON" onChange={event => { const file = event.target.files?.[0]; event.target.value = ''; if (file) void file.text().then(value => { setSource(value); setError(''); }).catch(reason => setError(reason instanceof Error ? reason.message : 'Unable to read file')); }} />
       {result.error && <p className="studio-error" role="alert">{result.error}</p>}

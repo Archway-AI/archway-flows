@@ -41,10 +41,14 @@ export class QuotaExceededError extends Error {
   }
 }
 
+const CONSOLE_READ_ROLES = new Set(['owner', 'admin', 'editor', 'member', 'viewer']);
+
 function hasFirstPartyProfileScope(identity: AuthIdentity): boolean {
   return (
     identity.consoleAuth?.ok === true &&
-    identity.consoleAuth.firstPartyProfileSession === true
+    identity.consoleAuth.firstPartyProfileSession === true &&
+    typeof identity.orgRole === 'string' &&
+    CONSOLE_READ_ROLES.has(identity.orgRole)
   );
 }
 

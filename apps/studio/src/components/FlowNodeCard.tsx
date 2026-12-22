@@ -119,7 +119,10 @@ export function classifyFlowStep(
         ? def.flowSlug.toLowerCase()
         : '';
 
-  if (nodeType === 'subflow' && toolName.includes('campaign')) {
+  if (
+    nodeType === 'subflow' &&
+    /^campaigns[._-](?:send|notify|message|transactional|email|sms|push)(?:[._-]|$)/.test(toolName)
+  ) {
     return { shape: 'message', appSlug: 'campaigns', subtitle: 'Flow in Campaigns' };
   }
 
@@ -129,7 +132,9 @@ export function classifyFlowStep(
         const isCustomerMessage =
           nodeType !== 'query' &&
           nodeType !== 'refresh_entity' &&
-          /(?:^|[._])(send|message|email|sms|push|notify|start_flow|trigger_flow)/.test(toolName);
+          /^campaigns[._](?:trigger_transactional|send|notify|start_flow|trigger_flow)(?:[._]|$)/.test(
+            toolName,
+          );
         return {
           shape: isCustomerMessage ? 'message' : 'action',
           appSlug: 'campaigns',

@@ -21,6 +21,7 @@ interface RunInspectorProps {
   selectedNodeId?: string;
   refreshToken?: number;
   editable?: boolean;
+  canReplay?: boolean;
   onRunChange: (runId: string) => void;
   onNodeChange: (nodeId: string) => void;
   onStepsLoaded?: (steps: StudioRunStep[]) => void;
@@ -113,6 +114,7 @@ export function RunInspector({
   selectedNodeId,
   refreshToken = 0,
   editable,
+  canReplay = true,
   onRunChange,
   onNodeChange,
   onStepsLoaded,
@@ -389,7 +391,7 @@ export function RunInspector({
       : null;
 
   async function replay(overridePolicy: boolean) {
-    if (!runVerified || !runId || !selectedStepNode) return;
+    if (!canReplay || !runVerified || !runId || !selectedStepNode) return;
     setError('');
     setReplayNotice('');
     setReplaying(true);
@@ -758,15 +760,17 @@ export function RunInspector({
                 <span>{pinning ? 'Pinning' : 'Pin this output'}</span>
               </button>
             )}
-            <button
-              type="button"
-              className="studio-button"
-              disabled={replaying}
-              onClick={() => void replay(false)}
-            >
-              <RotateCcw size={14} aria-hidden="true" />
-              <span>{replaying ? 'Replaying' : 'Replay from this step'}</span>
-            </button>
+            {canReplay && (
+              <button
+                type="button"
+                className="studio-button"
+                disabled={replaying}
+                onClick={() => void replay(false)}
+              >
+                <RotateCcw size={14} aria-hidden="true" />
+                <span>{replaying ? 'Replaying' : 'Replay from this step'}</span>
+              </button>
+            )}
           </div>
         </section>
       )}

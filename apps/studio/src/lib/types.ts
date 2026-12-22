@@ -83,7 +83,7 @@ export interface StudioRun {
   executedExternalWrites?: 0;
   webhookResponse?: DryRunWebhookResponse;
 }
-export interface StudioFlowSummary { slug: string; title: string; description?: string; status: string }
+export interface StudioFlowSummary { slug: string; title: string; description?: string; status: string; activeVersionNum?: number }
 export interface StudioFlowVersion {
   id: string;
   version: number;

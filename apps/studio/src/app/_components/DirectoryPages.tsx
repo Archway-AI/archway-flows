@@ -195,7 +195,11 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
           if (!entries.length) {
             return (
               <div className="studio-empty">
-                <p>No automations yet. Choose a starter template above to create your first flow.</p>
+                <p>
+                  {canCreateFlow
+                    ? 'No automations yet. Choose a starter template above to create your first flow.'
+                    : 'No automations in this organization yet.'}
+                </p>
               </div>
             );
           }

@@ -43,15 +43,39 @@ export function checkSameOriginRequest(
     } catch {
       return Response.json({ ok: false, error: 'invalid_origin' }, { status: 403 });
     }
+    if (
+      originUrl.origin === 'null' ||
+      (originUrl.protocol !== 'http:' && originUrl.protocol !== 'https:') ||
+      originUrl.username !== '' ||
+      originUrl.password !== '' ||
+      originUrl.pathname !== '/' ||
+      originUrl.search !== '' ||
+      originUrl.hash !== '' ||
+      origin.endsWith('/')
+    ) {
+      return Response.json({ ok: false, error: 'invalid_origin' }, { status: 403 });
+    }
     if (options.expectedOrigin) {
-      if (originUrl.origin.toLowerCase() !== options.expectedOrigin.toLowerCase()) {
+      let expected: string;
+      try {
+        expected = new URL(options.expectedOrigin).origin.toLowerCase();
+      } catch {
+        return Response.json({ ok: false, error: 'invalid_origin' }, { status: 403 });
+      }
+      if (originUrl.origin.toLowerCase() !== expected) {
         return Response.json({ ok: false, error: 'cross_origin_forbidden' }, { status: 403 });
       }
     } else {
       const protocolOk = isLoopbackHost(normalizedHost)
         ? originUrl.protocol === 'http:' || originUrl.protocol === 'https:'
         : originUrl.protocol === 'https:';
-      if (!protocolOk || originUrl.host.toLowerCase() !== normalizedHost) {
+      let hostUrl: URL;
+      try {
+        hostUrl = new URL(`${originUrl.protocol}//${normalizedHost}`);
+      } catch {
+        return Response.json({ ok: false, error: 'forbidden_host' }, { status: 403 });
+      }
+      if (!protocolOk || hostUrl.origin.toLowerCase() !== originUrl.origin.toLowerCase()) {
         return Response.json({ ok: false, error: 'cross_origin_forbidden' }, { status: 403 });
       }
     }

@@ -24,7 +24,12 @@ export default async function SignInPage({
         ? ERROR_COPY[params.error]
         : 'Sign-in could not be completed.'
       : null;
-  const returnTo = typeof params.returnTo === 'string' && params.returnTo.startsWith('/') ? params.returnTo : '/';
+  const returnTo =
+    typeof params.returnTo === 'string' &&
+    params.returnTo.startsWith('/') &&
+    !params.returnTo.startsWith('//')
+      ? params.returnTo
+      : '/';
 
   return (
     <section className="studio-sign-in-card" aria-label="Sign in">

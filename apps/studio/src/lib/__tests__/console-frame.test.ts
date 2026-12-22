@@ -13,6 +13,7 @@ import {
   type ConsoleSignInEnvConfig,
 } from '../console-session';
 import { classifyFlowStep } from '../../components/FlowNodeCard';
+import { checkSameOriginRequest } from '../request-guard';
 import { GET as proxyGet } from '../../app/api/flows/[...path]/route';
 import { POST as signOutPost } from '../../app/api/auth/sign-out/route';
 
@@ -396,9 +397,28 @@ describe('Step shape classification', () => {
     expect(approval.appSlug).toBe('action-ledger');
     expect(approval.subtitle).toBe('Approval · Action Ledger');
 
-    const campaignsFlow = classifyFlowStep('subflow', { type: 'subflow', flowSlug: 'campaigns-order-delay' });
+    const campaignsFlow = classifyFlowStep('subflow', { type: 'subflow', flowSlug: 'campaigns-send-order-delay' });
     expect(campaignsFlow.shape).toBe('message');
     expect(campaignsFlow.appSlug).toBe('campaigns');
+
+    const campaignsOpsSubflow = classifyFlowStep('subflow', {
+      type: 'subflow',
+      flowSlug: 'campaigns-deliverability-circuit-breaker',
+    });
+    expect(campaignsOpsSubflow.shape).toBe('action');
+
+    const localCleanupSubflow = classifyFlowStep('subflow', {
+      type: 'subflow',
+      flowSlug: 'campaign-cleanup',
+    });
+    expect(localCleanupSubflow.shape).toBe('action');
+
+    const campaignsTransactional = classifyFlowStep('connect_tool', {
+      type: 'connect_tool',
+      tool: 'campaigns_trigger_transactional',
+    });
+    expect(campaignsTransactional.shape).toBe('message');
+    expect(campaignsTransactional.appSlug).toBe('campaigns');
 
     const campaignsSend = classifyFlowStep('connect_tool', { type: 'connect_tool', tool: 'campaigns_send_email' });
     expect(campaignsSend.shape).toBe('message');
@@ -411,6 +431,21 @@ describe('Step shape classification', () => {
     const campaignsLookup = classifyFlowStep('query', { type: 'query', tool: 'campaigns_get_campaign' });
     expect(campaignsLookup.shape).toBe('action');
     expect(campaignsLookup.appSlug).toBe('campaigns');
+
+    const campaignsSegmentStats = classifyFlowStep('query', { type: 'query', tool: 'campaigns_get_segment_stats' });
+    expect(campaignsSegmentStats.shape).toBe('action');
+    expect(campaignsSegmentStats.appSlug).toBe('campaigns');
+
+    const campaignsReadMsg = classifyFlowStep('connect_tool', { type: 'connect_tool', tool: 'campaigns_get_message' });
+    expect(campaignsReadMsg.shape).toBe('action');
+    expect(campaignsReadMsg.appSlug).toBe('campaigns');
+
+    const campaignsTemplates = classifyFlowStep('connect_tool', {
+      type: 'connect_tool',
+      tool: 'campaigns_list_email_templates',
+    });
+    expect(campaignsTemplates.shape).toBe('action');
+    expect(campaignsTemplates.appSlug).toBe('campaigns');
 
     const klaviyoAction = classifyFlowStep('connect_tool', { type: 'connect_tool', tool: 'klaviyo_track_event' });
     expect(klaviyoAction.shape).toBe('action');
@@ -436,5 +471,76 @@ describe('Step shape classification', () => {
     const exitEnd = classifyFlowStep('stop_and_error', { type: 'stop_and_error' }, false);
     expect(exitEnd.shape).toBe('end');
     expect(exitEnd.isExitEnd).toBe(true);
+  });
+});
+
+describe('checkSameOriginRequest', () => {
+  it('enforces https fallback, RFC 6454 default-port equivalence, and strict Origin grammar', () => {
+    process.env.ARCHWAY_FLOWS_STUDIO_ALLOWED_HOSTS = 'flows.archwayai.com,flows.archwayai.com:443';
+
+    expect(
+      checkSameOriginRequest(
+        new Headers({ host: 'flows.archwayai.com', origin: 'https://flows.archwayai.com' }),
+        { requireSameOriginHeader: true },
+      ),
+    ).toBeNull();
+    expect(
+      checkSameOriginRequest(
+        new Headers({ host: 'flows.archwayai.com', origin: 'https://flows.archwayai.com:443' }),
+        { requireSameOriginHeader: true },
+      ),
+    ).toBeNull();
+    expect(
+      checkSameOriginRequest(
+        new Headers({ host: 'flows.archwayai.com:443', origin: 'https://flows.archwayai.com' }),
+        { requireSameOriginHeader: true },
+      ),
+    ).toBeNull();
+    expect(
+      checkSameOriginRequest(
+        new Headers({ host: 'flows.archwayai.com', origin: 'http://flows.archwayai.com' }),
+        { requireSameOriginHeader: true },
+      )?.status,
+    ).toBe(403);
+    expect(
+      checkSameOriginRequest(
+        new Headers({ host: 'flows.archwayai.com', origin: 'https://flows.archwayai.com/path' }),
+        { requireSameOriginHeader: true },
+      )?.status,
+    ).toBe(403);
+    expect(
+      checkSameOriginRequest(
+        new Headers({ host: 'flows.archwayai.com', origin: 'https://flows.archwayai.com/' }),
+        { requireSameOriginHeader: true },
+      )?.status,
+    ).toBe(403);
+    expect(
+      checkSameOriginRequest(
+        new Headers({ host: 'flows.archwayai.com', origin: 'https://user@flows.archwayai.com' }),
+        { requireSameOriginHeader: true },
+      )?.status,
+    ).toBe(403);
+
+    // Console-configured expectedOrigin rejects scheme-only mismatch on identical host
+    expect(
+      checkSameOriginRequest(
+        new Headers({ host: 'flows.archwayai.com', origin: 'https://flows.archwayai.com:443' }),
+        { requireSameOriginHeader: true, expectedOrigin: 'https://flows.archwayai.com' },
+      ),
+    ).toBeNull();
+    expect(
+      checkSameOriginRequest(
+        new Headers({ host: 'flows.archwayai.com', origin: 'http://flows.archwayai.com' }),
+        { requireSameOriginHeader: true, expectedOrigin: 'https://flows.archwayai.com' },
+      )?.status,
+    ).toBe(403);
+
+    // Loopback default HTTP port equivalence
+    expect(
+      checkSameOriginRequest(
+        new Headers({ host: '127.0.0.1:80', origin: 'http://127.0.0.1' }),
+        { requireSameOriginHeader: true },
+      ),
+    ).toBeNull();
   });
 });

@@ -151,7 +151,7 @@ export function FlowsStudioWorkspace({
   const [manifests, setManifests] = useState<ExtensionManifest[] | undefined>(undefined);
   const [flowMeta, setFlowMeta] = useState<{
     status: string;
-    versionNum?: number;
+    versionLabel?: string;
     totalRuns: number;
     runsCapped: boolean;
     heldRuns: number;
@@ -837,18 +837,28 @@ export function FlowsStudioWorkspace({
         return;
       }
       const summary = summariesRes.value.find(item => item.slug === flow.slug);
-      const runs = runsRes.value;
+      if (!summary) {
+        setFlowMeta(null);
+        return;
+      }
+      const serverRuns = runsRes.value.filter(run => !run.dryRun);
       const versions = versionsRes.status === 'fulfilled' ? versionsRes.value : [];
-      const publishedVersion = versions.find(item => item.published)?.version;
+      const publishedVersion =
+        summary.activeVersionNum ?? versions.find(item => item.published)?.version;
       const latestVersion = versions.reduce((max, item) => Math.max(max, item.version), 0);
-      const versionNum = publishedVersion ?? (latestVersion > 0 ? latestVersion : undefined);
+      const versionLabel =
+        publishedVersion !== undefined
+          ? `Version ${publishedVersion}`
+          : summary.status === 'draft' && latestVersion > 0
+            ? `Draft v${latestVersion}`
+            : undefined;
       setFlowMeta({
-        status: summary?.status ?? 'draft',
-        ...(versionNum !== undefined ? { versionNum } : {}),
-        totalRuns: runs.length,
-        runsCapped: runs.length >= 50,
-        heldRuns: runs.filter(r => r.status === 'waiting_approval' || r.status === 'waiting').length,
-        failedRuns: runs.filter(r => r.status === 'failed' || r.status === 'start_failed').length,
+        status: summary.status,
+        ...(versionLabel ? { versionLabel } : {}),
+        totalRuns: serverRuns.length,
+        runsCapped: serverRuns.length >= 50,
+        heldRuns: serverRuns.filter(r => r.status === 'waiting_approval' || r.status === 'waiting').length,
+        failedRuns: serverRuns.filter(r => r.status === 'failed' || r.status === 'start_failed').length,
       });
     });
     return () => {
@@ -885,7 +895,7 @@ export function FlowsStudioWorkspace({
             }
           : {}),
       },
-      ...(dataSource.draftWithCopilot
+      ...(dataSource.draftWithCopilot && canEditFlow
         ? {
             assistant: {
               name: 'Eve',
@@ -899,6 +909,7 @@ export function FlowsStudioWorkspace({
                   hasUnappliedJson={jsonDirty}
                   dataSource={dataSource}
                   editable={editable}
+                  canAuthor={canEditFlow}
                   connectTools={effectiveConnectTools}
                   onApply={(nextFlow, summary, expectedFingerprint) =>
                     applyCopilotRef.current(nextFlow, summary, expectedFingerprint)
@@ -949,11 +960,11 @@ export function FlowsStudioWorkspace({
                   <span className="studio-live-dot" aria-hidden="true" />
                   <span>{flowMeta.status === 'active' ? 'On' : flowMeta.status === 'draft' ? 'Draft' : 'Off'}</span>
                 </span>
-                {flowMeta.versionNum !== undefined && (
-                  <strong className="studio-version-label">Version {flowMeta.versionNum}</strong>
+                {flowMeta.versionLabel && (
+                  <strong className="studio-version-label">{flowMeta.versionLabel}</strong>
                 )}
                 <span className="studio-muted">Recent runs</span>
-                <span className="studio-run-counts mono">
+                <span className="studio-run-counts">
                   <span>
                     {flowMeta.totalRuns}
                     {flowMeta.runsCapped ? '+' : ''} run{flowMeta.totalRuns === 1 && !flowMeta.runsCapped ? '' : 's'}
@@ -1106,7 +1117,7 @@ export function FlowsStudioWorkspace({
           </div>
 
           <div className="studio-toolbar-group">
-            {!frame && dataSource.draftWithCopilot && (
+            {!frame && dataSource.draftWithCopilot && canEditFlow && (
               <button
                 type="button"
                 className="studio-button"
@@ -1187,7 +1198,7 @@ export function FlowsStudioWorkspace({
         {showPalette && <NodePalette items={palette} onAdd={addPaletteItem} />}
 
         <div className="studio-stage">
-          {tab === 'gitops' ? <GitOpsPanel flow={flow} editable={editable} dataSource={dataSource} onChange={commitFlow} onReplaceFlow={next => { latestFlowRef.current = next; flowRevision.current += 1; setHistory(createHistory(next)); setDryRun(null); setJsonDirty(false); setCodeDrafts({}); setCodeInputDrafts({}); setCodeInputModes({}); setFilterDrafts({}); setErrorMessage(''); }} /> : tab === 'json' ? (
+          {tab === 'gitops' ? <GitOpsPanel flow={flow} editable={editable} canPublish={canPublishFlow} dataSource={dataSource} onChange={commitFlow} onPublished={() => setRunRefreshToken(count => count + 1)} onReplaceFlow={next => { latestFlowRef.current = next; flowRevision.current += 1; setHistory(createHistory(next)); setDryRun(null); setJsonDirty(false); setCodeDrafts({}); setCodeInputDrafts({}); setCodeInputModes({}); setFilterDrafts({}); setErrorMessage(''); }} /> : tab === 'json' ? (
             <div className="studio-json-pane">
               <div className="studio-json-bar">
                 <span className="studio-muted mono">SHA-256 {contentSha256}</span>
@@ -1240,13 +1251,14 @@ export function FlowsStudioWorkspace({
           )}
         </div>
 
-        {!frame && copilotOpen ? (
+        {!frame && copilotOpen && canEditFlow ? (
           <CopilotPanel
             flow={flow}
             flowFingerprint={contentSha256}
             hasUnappliedJson={jsonDirty}
             dataSource={dataSource}
             editable={editable}
+            canAuthor={canEditFlow}
             connectTools={effectiveConnectTools}
             onApply={handleApplyCopilotDraft}
             onClose={() => setCopilotOpen(false)}
@@ -1259,6 +1271,7 @@ export function FlowsStudioWorkspace({
             selectedNodeId={selectedNodeId || undefined}
             refreshToken={runRefreshToken}
             editable={editable}
+            canReplay={canPublishFlow}
             onRunChange={updateSelectedRun}
             onNodeChange={updateSelectedNode}
             onStepsLoaded={setRunSteps}

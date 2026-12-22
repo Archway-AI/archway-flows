@@ -267,6 +267,7 @@ a {
   gap: 0.875rem;
   color: var(--ds-muted);
   font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
 }
 
 .studio-heading {
@@ -914,7 +915,8 @@ a {
 }
 
 .studio-flow-node.is-shape-check > .studio-step-check-body,
-.studio-flow-node.is-shape-check > .studio-node-meta {
+.studio-flow-node.is-shape-check > .studio-node-meta,
+.studio-flow-node.is-shape-check .studio-port-label {
   position: relative;
   z-index: 1;
 }

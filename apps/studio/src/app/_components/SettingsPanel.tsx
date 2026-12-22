@@ -36,7 +36,7 @@ export function SettingsPanel({
               </>
             )}
             <dt>Control plane API</dt>
-            <dd>{apiEnabled ? 'Connected' : 'In-memory standalone catalog'}</dd>
+            <dd>{apiEnabled ? 'Configured' : 'In-memory standalone catalog'}</dd>
           </dl>
           {consoleObj?.links.orgSettings && (
             <p>

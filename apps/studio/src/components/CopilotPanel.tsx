@@ -16,6 +16,7 @@ interface CopilotPanelProps {
   hasUnappliedJson?: boolean;
   dataSource: StudioDataSource;
   editable: boolean;
+  canAuthor?: boolean;
   connectTools?: readonly PinnedConnectToolDescriptor[];
   onApply: (nextFlow: StudioFlow, summary: string, expectedFingerprint: string) => void;
   onClose: () => void;
@@ -39,6 +40,7 @@ export function CopilotPanel({
   hasUnappliedJson = false,
   dataSource,
   editable,
+  canAuthor = true,
   connectTools = [],
   onApply,
   onClose,
@@ -57,6 +59,7 @@ export function CopilotPanel({
   }, [flowFingerprint]);
 
   async function handleGenerate(overridePrompt?: string) {
+    if (!canAuthor) return;
     const text = (overridePrompt ?? prompt).trim();
     if (!text) return;
     if (!dataSource.draftWithCopilot) {
@@ -119,13 +122,18 @@ export function CopilotPanel({
       </div>
 
       <section className="studio-inspector-section">
+        {!canAuthor && (
+          <p className="studio-muted">
+            Your organization role has read-only access. Ask an editor or admin to generate or modify automation drafts.
+          </p>
+        )}
         <label className="studio-field">
           <span className="studio-field-label">Describe the automation</span>
           <textarea
             aria-label="Copilot flow prompt"
             className="studio-input"
             rows={4}
-            disabled={busy}
+            disabled={busy || !canAuthor}
             placeholder="Describe trigger, conditions, approvals, JS shaping, and pinned actions..."
             value={prompt}
             onChange={event => {
@@ -141,7 +149,7 @@ export function CopilotPanel({
               key={sample}
               type="button"
               className="studio-data-pill"
-              disabled={busy}
+              disabled={busy || !canAuthor}
               onClick={() => {
                 setPrompt(sample);
                 void handleGenerate(sample);
@@ -155,7 +163,7 @@ export function CopilotPanel({
         <button
           type="button"
           className="studio-button studio-primary"
-          disabled={busy || prompt.trim().length < 3}
+          disabled={busy || !canAuthor || prompt.trim().length < 3}
           onClick={() => void handleGenerate()}
         >
           <Wand2 size={14} aria-hidden="true" />

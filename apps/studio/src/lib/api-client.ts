@@ -262,7 +262,23 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
   let simulationSequence = 0;
   const simulations = new Map<string, StudioRun>();
   return {
-    async listFlowSummaries() { return (await client.listFlows()).flows.map(row => ({ slug: String(row.slug ?? ''), title: String(row.title ?? ''), ...(str(row.description) ? { description: String(row.description) } : {}), status: String(row.status ?? 'draft') })); },
+    async listFlowSummaries() {
+      return (await client.listFlows()).flows.map(row => {
+        const activeVersionNum =
+          typeof row.active_version_num === 'number' && Number.isInteger(row.active_version_num) && row.active_version_num > 0
+            ? row.active_version_num
+            : typeof row.active_version_num === 'string' && /^\d+$/.test(row.active_version_num) && Number(row.active_version_num) > 0
+              ? Number(row.active_version_num)
+              : undefined;
+        return {
+          slug: String(row.slug ?? ''),
+          title: String(row.title ?? ''),
+          ...(str(row.description) ? { description: String(row.description) } : {}),
+          status: String(row.status ?? 'draft'),
+          ...(activeVersionNum !== undefined ? { activeVersionNum } : {}),
+        };
+      });
+    },
     async listFlows() {
       const [{ resources }, summaryRes] = await Promise.all([client.exportConfig(), client.listFlows()]);
       const items = new Map(resources.flows.map(f => [f.slug, f]));

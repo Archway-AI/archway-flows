@@ -1201,6 +1201,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const identity = token ? await deps.authResolver(token) : null;
     if (identity && !('orgId' in identity)) return c.json({ ok: false, error: identity.error }, identity.status);
     if (!identity || !orgPattern.test(identity.orgId)) return unauthorized();
+    if (c.req.path !== '/v1/mcp' && !canRead(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
     c.set('identity', identity);
     return next();
   });
@@ -1434,7 +1435,11 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     return c.json(rpcResponse, 200);
   });
   app.get('/v1/flows', async (c) => {
-    const result = await withOrgTx(deps.pool, c.get('identity').orgId, (client) => client.query<FlowRow>('SELECT id, slug, title, description, status, active_version_id FROM fl_flows ORDER BY slug'));
+    const result = await withOrgTx(deps.pool, c.get('identity').orgId, (client) =>
+      client.query<FlowRow & { active_version_num: number | null }>(
+        'SELECT f.id, f.slug, f.title, f.description, f.status, f.active_version_id, v.version_num AS active_version_num FROM fl_flows f LEFT JOIN fl_flow_versions v ON v.org_id = f.org_id AND v.flow_id = f.id AND v.id = f.active_version_id ORDER BY f.slug',
+      ),
+    );
     return c.json({ flows: result.rows });
   });
   app.get('/v1/flows/:slug', async (c) => {
