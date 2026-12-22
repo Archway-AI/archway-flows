@@ -65,6 +65,17 @@ describe('Studio /api/flows proxy CSRF, host pinning, and caller auth isolation'
       body: '{"slug":"x","title":"y"}',
     });
     expect((await POST(plainPost, { params: Promise.resolve({ path: ['v1', 'flows'] }) })).status).toBe(415);
+
+    const bearerWithoutCsrf = new NextRequest('http://127.0.0.1:4102/api/flows/v1/flows', {
+      method: 'POST',
+      headers: {
+        host: '127.0.0.1:4102',
+        authorization: 'Bearer caller-oidc-jwt',
+        'content-type': 'application/json',
+      },
+      body: '{}',
+    });
+    expect((await POST(bearerWithoutCsrf, { params: Promise.resolve({ path: ['v1', 'flows'] }) })).status).toBe(403);
   });
 
   it('forwards caller Authorization and fails closed without explicit single-tenant proxy opt-in', async () => {

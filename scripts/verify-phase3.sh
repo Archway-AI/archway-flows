@@ -70,7 +70,7 @@ if [[ -z "${FLOWS_TEST_DATABASE_URL:-}" ]]; then
   unset POSTGRES_PASSWORD
   wait_ready Postgres docker exec "$postgres_id" pg_isready -h 127.0.0.1 -U postgres
 fi
-export FLOWS_REQUIRE_PG=1 FLOWS_TEST_BOOTSTRAP=1
+export FLOWS_REQUIRE_PG=1 FLOWS_TEST_BOOTSTRAP=1 FLOWS_REQUIRE_WASM=1
 pnpm -r --workspace-concurrency=1 test
 
 echo "=== 4. Estate Starter Flows & All 12 Templates CLI Dry-Run + Phase 2 Burst/Fairness Soak ==="
@@ -107,6 +107,19 @@ const base = `http://127.0.0.1:${process.argv[1]}`;
   const healthBody = await health.json();
   if (healthBody.ok !== true) throw new Error(`/api/health body invalid: ${JSON.stringify(healthBody)}`);
   console.log(`OK GET /api/health -> 200 ${JSON.stringify(healthBody)}`);
+  const wasmRes = await fetch(`${base}/api/kernel-wasm`, { headers: { "sec-fetch-site": "same-origin" } });
+  const wasmBytes = new Uint8Array(await wasmRes.arrayBuffer());
+  const wasmCt = wasmRes.headers.get("content-type") ?? "";
+  if (
+    wasmRes.status !== 200 ||
+    !wasmCt.startsWith("application/wasm") ||
+    wasmBytes.byteLength < 8 ||
+    wasmBytes[0] !== 0x00 || wasmBytes[1] !== 0x61 || wasmBytes[2] !== 0x73 || wasmBytes[3] !== 0x6d ||
+    wasmBytes[4] !== 0x01 || wasmBytes[5] !== 0x00 || wasmBytes[6] !== 0x00 || wasmBytes[7] !== 0x00
+  ) {
+    throw new Error(`GET /api/kernel-wasm failed: status=${wasmRes.status} ct=${wasmCt} bytes=${wasmBytes.byteLength}`);
+  }
+  console.log(`OK GET /api/kernel-wasm -> 200 (${wasmBytes.byteLength} bytes, ${wasmCt})`);
   for (const route of ["/", "/runs", "/extensions", "/flows/commerce-high-value-order-hold"]) {
     const res = await fetch(`${base}${route}`);
     const html = await res.text();

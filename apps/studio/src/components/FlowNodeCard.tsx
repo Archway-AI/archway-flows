@@ -19,6 +19,7 @@ type FlowNodeViewData = Record<string, unknown> & {
   warningCount?: number;
   runStatus?: string;
   durationMs?: number;
+  receiptId?: string;
   pinned?: boolean;
 };
 
@@ -78,6 +79,11 @@ export function FlowNodeCard({ data, selected }: NodeProps<Node<FlowNodeViewData
               {statusIcon}
               <span>{status.replaceAll('_', ' ')}</span>
               {typeof data.durationMs === 'number' && <span>{data.durationMs} ms</span>}
+            </span>
+          )}
+          {typeof data.receiptId === 'string' && data.receiptId && (
+            <span className="studio-node-receipt mono" title={`Action Ledger receipt ${data.receiptId}`}>
+              Receipt {data.receiptId.slice(0, 12)}
             </span>
           )}
         </div>

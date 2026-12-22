@@ -3,31 +3,120 @@ import { scanRawSecrets } from '@archwayai/flows-config';
 import { useEffect, useRef, useState } from 'react';
 import type { StudioDataSource, StudioFlow, StudioNode } from '../lib/types';
 
-export function PinDataPanel({ flow, node, disabled, dataSource, onChange }: { flow: StudioFlow; node: StudioNode; disabled: boolean; dataSource: StudioDataSource; onChange: (flow: StudioFlow) => void }) {
+export function PinDataPanel({
+  flow,
+  node,
+  disabled,
+  dataSource,
+  onChange,
+  onCommitPin,
+}: {
+  flow: StudioFlow;
+  node: StudioNode;
+  disabled: boolean;
+  dataSource: StudioDataSource;
+  onChange: (flow: StudioFlow) => void;
+  onCommitPin?: (nodeId: string, payload: unknown | null) => Promise<void>;
+}) {
   const [text, setText] = useState(() => JSON.stringify(flow.pinData?.[node.id] ?? {}, null, 2));
   const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const latestFlowRef = useRef(flow);
+  latestFlowRef.current = flow;
   const serialized = JSON.stringify(flow.pinData?.[node.id] ?? {}, null, 2);
   const lastPin = useRef({ nodeId: node.id, serialized });
+  const editSeqRef = useRef(0);
+  const saveSeqRef = useRef(0);
+  const dirtyRef = useRef(false);
   useEffect(() => {
-    if (lastPin.current.nodeId !== node.id || lastPin.current.serialized !== serialized) {
-      lastPin.current = { nodeId: node.id, serialized }; setText(serialized); setError('');
+    if (lastPin.current.nodeId !== node.id) {
+      lastPin.current = { nodeId: node.id, serialized };
+      dirtyRef.current = false;
+      setText(serialized);
+      setError('');
+      return;
+    }
+    if (lastPin.current.serialized !== serialized) {
+      lastPin.current = { nodeId: node.id, serialized };
+      if (!dirtyRef.current) {
+        setText(serialized);
+        setError('');
+      }
     }
   }, [node.id, serialized]);
+
   async function save(clear: boolean) {
-    if (disabled) return;
+    if (disabled || saving) return;
+    const seqAtSave = editSeqRef.current;
+    const currentSaveSeq = ++saveSeqRef.current;
+    setSaving(true);
     try {
       const parsed: unknown = clear ? null : JSON.parse(text);
       if (!clear && parsed === null) throw new Error('Use Clear to remove fixture data.');
       if (!clear && scanRawSecrets(parsed).length) throw new Error('Raw secrets are forbidden in fixture data.');
-      const pinData = { ...flow.pinData };
-      if (clear) delete pinData[node.id]; else pinData[node.id] = parsed;
-      await dataSource.setPinData?.(flow.slug, node.id, parsed);
-      onChange({ ...flow, pinData }); setError('');
-    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Unable to save fixture'); }
+      if (onCommitPin) {
+        await onCommitPin(node.id, parsed);
+      } else {
+        const startSlug = latestFlowRef.current.slug;
+        await dataSource.setPinData?.(startSlug, node.id, parsed);
+        if (saveSeqRef.current !== currentSaveSeq) return;
+        const current = latestFlowRef.current;
+        if (current.slug !== startSlug) return;
+        const pinData = { ...current.pinData };
+        if (clear) delete pinData[node.id];
+        else Object.defineProperty(pinData, node.id, { value: structuredClone(parsed), enumerable: true, writable: true, configurable: true });
+        onChange({ ...current, pinData });
+      }
+      if (saveSeqRef.current === currentSaveSeq && editSeqRef.current === seqAtSave) {
+        dirtyRef.current = false;
+        if (clear) setText('{}');
+        setError('');
+      }
+    } catch (reason) {
+      if (saveSeqRef.current === currentSaveSeq && editSeqRef.current === seqAtSave) {
+        setError(reason instanceof Error ? reason.message : 'Unable to save fixture');
+      }
+    } finally {
+      if (saveSeqRef.current === currentSaveSeq) {
+        setSaving(false);
+      }
+    }
   }
-  return <section className="studio-inspector-section"><h3>Pin data</h3><p className="studio-help">Use JSON as a fixture during simulation.</p>
-    <textarea aria-label="Pinned JSON" className="studio-input mono" rows={6} disabled={disabled} value={text} onChange={event => setText(event.target.value)} />
-    {error && <p className="studio-error" role="alert">{error}</p>}
-    <div className="studio-toolbar-group"><button type="button" className="studio-button" disabled={disabled} onClick={() => void save(false)}>Save fixture</button><button type="button" className="studio-button" disabled={disabled || !Object.hasOwn(flow.pinData ?? {}, node.id)} onClick={() => void save(true)}>Clear</button></div>
-  </section>;
+
+  return (
+    <section className="studio-inspector-section">
+      <h3>Pin data</h3>
+      <p className="studio-help">Use JSON as a fixture during simulation.</p>
+      <textarea
+        aria-label="Pinned JSON"
+        className="studio-input mono"
+        rows={6}
+        disabled={disabled}
+        value={text}
+        onChange={event => {
+          editSeqRef.current += 1;
+          dirtyRef.current = true;
+          setText(event.target.value);
+        }}
+      />
+      {error && (
+        <p className="studio-error" role="alert">
+          {error}
+        </p>
+      )}
+      <div className="studio-toolbar-group">
+        <button type="button" className="studio-button" disabled={disabled || saving} onClick={() => void save(false)}>
+          Save fixture
+        </button>
+        <button
+          type="button"
+          className="studio-button"
+          disabled={disabled || saving || !Object.hasOwn(flow.pinData ?? {}, node.id)}
+          onClick={() => void save(true)}
+        >
+          Clear
+        </button>
+      </div>
+    </section>
+  );
 }

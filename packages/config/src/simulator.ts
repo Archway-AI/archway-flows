@@ -1,6 +1,7 @@
 import { canonicalizeJson } from './canonical-json.js';
 import { scanRawSecrets } from './secret-scanner.js';
-import { evaluateFilter, readPath } from './filter.js';
+import { evaluateFilter } from './filter.js';
+import { evaluateKernelExpr, parseKernelExpr } from './kernel-expr.js';
 import { PureTsFlowValidator, type FlowValidationResult, type FlowValidatorPort } from './validator.js';
 
 type RecordValue = Record<string, unknown>;
@@ -13,6 +14,7 @@ export interface DryRunSimulationOptions {
   readonly onReadOnlyTool?: (node: Node, args: unknown) => unknown | Promise<unknown>;
   readonly onApprovalDryRun?: (node: Node, args: unknown) => unknown | Promise<unknown>;
   readonly maxSteps?: number;
+  readonly strictKernelExpr?: boolean;
 }
 export interface DryRunStepTrace { readonly nodeId: string; readonly type: string; readonly status: 'succeeded' | 'failed'; readonly usedPinData: boolean; readonly output?: unknown; readonly error?: string; readonly skippedWrite?: boolean }
 export interface DryRunWebhookResponse { readonly status: number; readonly headers: Record<string, string>; readonly body: unknown }
@@ -85,79 +87,330 @@ function expression(source: string, context: RecordValue): unknown {
     if (!match || tokens.length >= 1024) throw new Error('Invalid expression token');
     tokens.push(match[1] ?? match[2] ?? match[3] ?? match[4] ?? ''); position = pattern.lastIndex;
   }
+  const SIM_RAW_INT = Symbol('sim_raw_int');
+  const SIM_I64_MIN = -9223372036854775808n;
+  const SIM_I64_MAX = 9223372036854775807n;
+  const SIM_U64_MAX = 18446744073709551615n;
+  const unaryPrefixTokens = new Set(['(', ',', '!', '+', '-', '*', '/', '%', '==', '!=', '===', '!==', '<', '<=', '>', '>=', '&&', '||']);
+  for (let ti = 0; ti < tokens.length; ti++) {
+    const tok = tokens[ti]!;
+    if (!/^\d+$/.test(tok)) continue;
+    const isUnaryNeg = ti > 0 && tokens[ti - 1] === '-' && (ti === 1 || unaryPrefixTokens.has(tokens[ti - 2]!));
+    const bi = isUnaryNeg ? -BigInt(tok) : BigInt(tok);
+    if (bi < SIM_I64_MIN || bi > SIM_U64_MAX) {
+      throw new Error('Integer literal out of range');
+    }
+  }
   let index = 0; let depth = 0;
   const accept = (token: string) => tokens[index] === token ? (++index, true) : false;
+  type SimRawInt = { readonly [SIM_RAW_INT]: true; readonly raw: string; readonly num: number };
+  const isRawInt = (v: unknown): v is SimRawInt =>
+    v !== null && typeof v === 'object' && SIM_RAW_INT in (v as Record<symbol, unknown>);
+  const assertRawIntInRange = (v: SimRawInt): SimRawInt => {
+    const bi = BigInt(v.raw);
+    if (bi < SIM_I64_MIN || bi > SIM_U64_MAX) {
+      throw new Error('Integer literal out of range');
+    }
+    return v;
+  };
+  const unwrapSim = (v: unknown): unknown => (isRawInt(v) ? assertRawIntInRange(v).num : v);
+  const makeRawInt = (raw: string): SimRawInt => ({ [SIM_RAW_INT]: true, raw, num: Number(raw) });
+  const stringifyValue = (value: unknown): string => {
+    if (isRawInt(value)) return assertRawIntInRange(value).raw;
+    if (value === null || value === undefined) return '';
+    if (typeof value === 'string') return value;
+    if (typeof value === 'object') return canonicalizeJson(value);
+    return String(value);
+  };
   const call = (name: string, args: unknown[]): unknown => {
     switch (name) {
-      case 'concat': return args.map(v => String(v ?? '')).join('');
-      case 'coalesce': return args.find(v => v !== null && v !== undefined) ?? null;
-      case 'lower': return String(args[0] ?? '').toLowerCase();
-      case 'upper': return String(args[0] ?? '').toUpperCase();
-      case 'length': return typeof args[0] === 'string' || Array.isArray(args[0]) ? args[0].length : 0;
-      case 'string': return String(args[0] ?? '');
-      case 'number': return Number(args[0]);
-      case 'contains': return typeof args[0] === 'string' ? args[0].includes(String(args[1])) : Array.isArray(args[0]) && args[0].includes(args[1]);
-      case 'startsWith': return String(args[0] ?? '').startsWith(String(args[1] ?? ''));
-      case 'endsWith': return String(args[0] ?? '').endsWith(String(args[1] ?? ''));
+      case 'concat': {
+        if (args.length < 1) throw new Error('concat requires at least 1 argument');
+        return args.map(stringifyValue).join('');
+      }
+      case 'coalesce': {
+        if (args.length < 1) throw new Error('coalesce requires at least 1 argument');
+        return args.find(v => v !== null && v !== undefined) ?? null;
+      }
+      case 'lower': {
+        if (args.length !== 1) throw new Error('lower requires exactly 1 argument');
+        const v = unwrapSim(args[0]);
+        if (typeof v !== 'string') throw new Error('invalid argument: lower and upper require a string');
+        return v.toLowerCase();
+      }
+      case 'upper': {
+        if (args.length !== 1) throw new Error('upper requires exactly 1 argument');
+        const v = unwrapSim(args[0]);
+        if (typeof v !== 'string') throw new Error('invalid argument: lower and upper require a string');
+        return v.toUpperCase();
+      }
+      case 'len': {
+        if (args.length !== 1) throw new Error('len requires exactly 1 argument');
+        const v = unwrapSim(args[0]);
+        if (typeof v === 'string') return [...v].length;
+        if (Array.isArray(v)) return v.length;
+        if (isRecord(v)) return Object.keys(v).length;
+        throw new Error('invalid argument: len requires a string, array or object');
+      }
+      case 'length': {
+        const v = unwrapSim(args[0]);
+        return typeof v === 'string' || Array.isArray(v) ? v.length : 0;
+      }
+      case 'str': {
+        if (args.length !== 1) throw new Error('str requires exactly 1 argument');
+        return stringifyValue(args[0]);
+      }
+      case 'string': return stringifyValue(args[0]);
+      case 'int': {
+        if (args.length !== 1) throw new Error('int requires exactly 1 argument');
+        const raw = args[0];
+        if (isRawInt(raw)) {
+          const bi = BigInt(raw.raw);
+          if (bi >= SIM_I64_MIN && bi <= SIM_I64_MAX) return makeRawInt(bi.toString());
+          throw new Error('int requires a whole number or boolean');
+        }
+        const v = raw;
+        if (typeof v === 'boolean') return v ? 1 : 0;
+        if (typeof v === 'number') {
+          if (
+            !Number.isFinite(v) ||
+            Math.trunc(v) !== v ||
+            v < -9223372036854775808 ||
+            v >= 9223372036854775808
+          ) {
+            throw new Error('int requires a whole number or boolean');
+          }
+          const bi = BigInt(Object.is(v, -0) ? 0 : v);
+          return makeRawInt(bi.toString());
+        }
+        if (typeof v === 'string') {
+          const trimmed = v.trim();
+          const dot = trimmed.indexOf('.');
+          const whole = dot >= 0 && trimmed.slice(dot + 1).length > 0 && /^0+$/.test(trimmed.slice(dot + 1)) ? trimmed.slice(0, dot) : trimmed;
+          if (/^[+-]?\d+$/.test(whole)) {
+            const bi = BigInt(whole);
+            if (bi >= SIM_I64_MIN && bi <= SIM_I64_MAX) return makeRawInt(bi.toString());
+          }
+        }
+        throw new Error('int requires a whole number or boolean');
+      }
+      case 'number': return Number(unwrapSim(args[0]));
+      case 'contains': {
+        const a = unwrapSim(args[0]);
+        const b = unwrapSim(args[1]);
+        return typeof a === 'string' ? a.includes(String(b)) : Array.isArray(a) && a.includes(b);
+      }
+      case 'startsWith': return stringifyValue(args[0]).startsWith(stringifyValue(args[1]));
+      case 'endsWith': return stringifyValue(args[0]).endsWith(stringifyValue(args[1]));
       default: throw new Error('Unknown expression function');
     }
   };
-  const primary = (): unknown => {
+  const validateCallArity = (name: string, count: number): void => {
+    switch (name) {
+      case 'concat':
+      case 'coalesce':
+        if (count < 1) throw new Error(`${name} requires at least 1 argument`);
+        return;
+      case 'lower':
+      case 'upper':
+      case 'len':
+      case 'str':
+      case 'int':
+        if (count !== 1) throw new Error(`${name} requires exactly 1 argument`);
+        return;
+      case 'contains':
+      case 'startsWith':
+      case 'endsWith':
+        if (count !== 2) throw new Error(`${name} requires exactly 2 arguments`);
+        return;
+      default:
+        throw new Error('Unknown expression function');
+    }
+  };
+  const STEP_ID_RE = /^[a-z_][a-z0-9_]{0,62}$/;
+  const validateScopePath = (path: readonly string[]): void => {
+    if (path.some(p => forbidden.has(p))) throw new Error('Forbidden path');
+    if (path[0] === 'trigger') return;
+    if (path[0] === 'steps' && path.length >= 2 && STEP_ID_RE.test(path[1]!)) return;
+    if (path[0] === 'vars' && path.length >= 2) return;
+    if (path[0] === 'loop' && ((path[1] === 'item' && path.length >= 2) || (path[1] === 'index' && path.length === 2))) return;
+    throw new Error('Invalid or incomplete path scope');
+  };
+  const primary = (evaluate: boolean): unknown => {
     if (++depth > 64) throw new Error('Expression too deep');
     let result: unknown;
-    if (accept('!')) result = !primary();
-    else if (accept('-')) result = -Number(primary());
-    else if (accept('+')) result = Number(primary());
-    else if (accept('(')) { result = parse(0); if (!accept(')')) throw new Error('Missing parenthesis'); }
+    if (accept('!')) {
+      const inner = primary(evaluate);
+      result = evaluate ? !unwrapSim(inner) : null;
+    }
+    else if (accept('-')) {
+      const inner = primary(evaluate);
+      if (!evaluate) {
+        result = null;
+      } else if (isRawInt(inner)) {
+        const bi = -BigInt(inner.raw);
+        if (bi < SIM_I64_MIN || bi > SIM_U64_MAX) {
+          throw new Error('Integer literal out of range');
+        }
+        result = makeRawInt(bi.toString());
+      } else {
+        result = -Number(inner);
+      }
+    }
+    else if (accept('+')) {
+      const inner = primary(evaluate);
+      result = evaluate ? Number(unwrapSim(inner)) : null;
+    }
+    else if (accept('(')) { result = parse(0, evaluate); if (!accept(')')) throw new Error('Missing parenthesis'); }
     else {
       const token = tokens[index++]; if (!token) throw new Error('Missing operand');
-      if (/^\d/.test(token)) result = Number(token);
+      if (/^\d+$/.test(token)) {
+        if (/^0\d+$/.test(token)) throw new Error('Invalid integer literal with leading zero');
+        const bi = BigInt(token);
+        if (bi > SIM_U64_MAX) throw new Error('Integer literal out of range');
+        result = makeRawInt(token);
+      }
+      else if (/^\d/.test(token)) {
+        if (!/^(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(token)) throw new Error('Invalid number literal');
+        const parsedNum = Number(token);
+        if (!Number.isFinite(parsedNum)) throw new Error('Non-finite number literal');
+        result = parsedNum;
+      }
       else if (token.startsWith('"')) result = JSON.parse(token) as unknown;
       else if (token.startsWith("'")) result = token.slice(1, -1).replace(/\\(['"\\/bfnrt])/g, (_match, char: string) => ({ b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' } as Record<string, string>)[char] ?? char);
       else if (token === 'true' || token === 'false' || token === 'null') result = token === 'null' ? null : token === 'true';
       else if (/^[A-Za-z_]/.test(token)) {
-        if (accept('(')) { const args: unknown[] = []; if (!accept(')')) { do { args.push(parse(0)); } while (accept(',')); if (!accept(')')) throw new Error('Missing parenthesis'); } result = call(token, args); }
+        if (accept('(')) {
+          if (token === 'coalesce') {
+            let chosen: unknown = null;
+            let resolved = false;
+            if (accept(')')) throw new Error('coalesce requires at least 1 argument');
+            do {
+              if (!evaluate || resolved) {
+                parse(0, false);
+              } else {
+                const candidate = parse(0, true);
+                if (candidate !== null && candidate !== undefined) {
+                  chosen = candidate;
+                  resolved = true;
+                }
+              }
+            } while (accept(','));
+            if (!accept(')')) throw new Error('Missing parenthesis');
+            result = chosen;
+          } else {
+            const args: unknown[] = [];
+            if (!accept(')')) { do { args.push(parse(0, evaluate)); } while (accept(',')); if (!accept(')')) throw new Error('Missing parenthesis'); }
+            validateCallArity(token, args.length);
+            result = evaluate ? call(token, args) : null;
+          }
+        }
         else {
           const path = [token]; while (accept('.')) { const part = tokens[index++]; if (!part || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(part)) throw new Error('Invalid path'); path.push(part); }
-          if (!['trigger', 'steps', 'vars', 'loop'].includes(path[0] ?? '') || path.some(p => forbidden.has(p))) throw new Error('Forbidden path');
-          result = readPath(context, path.join('.'));
+          validateScopePath(path);
+          result = evaluate ? readDeepPath(context, path.join('.')) : null;
         }
       } else throw new Error('Invalid operand');
     }
     depth--; return result;
   };
   const precedence: Record<string, number> = { '||': 1, '&&': 2, '==': 3, '!=': 3, '===': 3, '!==': 3, '<': 4, '<=': 4, '>': 4, '>=': 4, '+': 5, '-': 5, '*': 6, '/': 6, '%': 6 };
-  const parse = (minimum: number): unknown => {
-    let left = primary();
+  const parse = (minimum: number, evaluate: boolean): unknown => {
+    let left = primary(evaluate);
     for (;;) {
       const op = tokens[index] ?? ''; const p = precedence[op]; if (p === undefined || p < minimum) break;
-      index++; const right = parse(p + 1);
+      index++; const right = parse(p + 1, evaluate);
+      if (!evaluate) {
+        left = null;
+        continue;
+      }
+      const l = unwrapSim(left);
+      const r = unwrapSim(right);
       switch (op) {
-        case '||': left = left || right; break; case '&&': left = left && right; break;
-        case '==': left = left == right; break; case '!=': left = left != right; break;
-        case '===': left = left === right; break; case '!==': left = left !== right; break;
-        case '<': left = (left as number) < (right as number); break; case '<=': left = (left as number) <= (right as number); break;
-        case '>': left = (left as number) > (right as number); break; case '>=': left = (left as number) >= (right as number); break;
-        case '+': left = typeof left === 'string' || typeof right === 'string' ? String(left) + String(right) : Number(left) + Number(right); break;
-        case '-': left = Number(left) - Number(right); break; case '*': left = Number(left) * Number(right); break;
-        case '/': left = Number(left) / Number(right); break; case '%': left = Number(left) % Number(right); break;
+        case '||': left = l || r; break; case '&&': left = l && r; break;
+        case '==': left = l == r; break; case '!=': left = l != r; break;
+        case '===': left = l === r; break; case '!==': left = l !== r; break;
+        case '<': left = (l as number) < (r as number); break; case '<=': left = (l as number) <= (r as number); break;
+        case '>': left = (l as number) > (r as number); break; case '>=': left = (l as number) >= (r as number); break;
+        case '+': left = typeof l === 'string' || typeof r === 'string' ? stringifyValue(left) + stringifyValue(right) : Number(l) + Number(r); break;
+        case '-': left = Number(l) - Number(r); break; case '*': left = Number(l) * Number(r); break;
+        case '/': left = Number(l) / Number(r); break; case '%': left = Number(l) % Number(r); break;
       }
     }
     return left;
   };
-  const result = parse(0); if (index !== tokens.length) throw new Error('Unexpected expression token'); return result;
+  const result = unwrapSim(parse(0, true)); if (index !== tokens.length) throw new Error('Unexpected expression token'); return result;
 }
-function resolve(value: unknown, context: RecordValue): unknown {
-  if (Array.isArray(value)) return value.map(item => resolve(item, context));
+export function evaluateExpression(source: string, context: RecordValue): unknown {
+  return expression(source, context);
+}
+
+function readDeepPath(value: unknown, path: string): unknown {
+  if (!path || path.length > 2048) return undefined;
+  const parts = path.split('.');
+  if (parts.length > 64) return undefined;
+  let current: unknown = value;
+  for (const part of parts) {
+    if (!part || forbidden.has(part) || !isRecord(current) || !Object.hasOwn(current, part)) return undefined;
+    const desc = Object.getOwnPropertyDescriptor(current, part);
+    if (!desc || !('value' in desc)) return undefined;
+    current = desc.value;
+  }
+  return current;
+}
+
+function assertSafeCanonicalNumberTree(value: unknown, depth = 0): void {
+  if (depth > 64) throw new Error('JSON exceeds structural limits');
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || Math.abs(value) > Number.MAX_SAFE_INTEGER || Object.is(value, -0)) {
+      throw new Error('INVALID_CANONICAL_NUMBER');
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) assertSafeCanonicalNumberTree(item, depth + 1);
+    return;
+  }
+  if (isRecord(value)) {
+    for (const val of Object.values(value)) assertSafeCanonicalNumberTree(val, depth + 1);
+  }
+}
+
+function resolve(value: unknown, context: RecordValue, strictKernelExpr = false): unknown {
+  if (Array.isArray(value)) return value.map(item => resolve(item, context, strictKernelExpr));
   if (!isRecord(value)) return value;
-  if (Object.hasOwn(value, '$expr')) { if (Object.keys(value).length !== 1 || typeof value.$expr !== 'string') throw new Error('Invalid expression'); return expression(value.$expr, context); }
+  if (Object.hasOwn(value, '$expr')) {
+    if (Object.keys(value).length !== 1 || typeof value.$expr !== 'string') {
+      throw new Error(strictKernelExpr ? 'INVALID_EXPRESSION' : 'Invalid expression');
+    }
+    if (strictKernelExpr) {
+      try {
+        const evaluated = evaluateKernelExpr(value.$expr, context);
+        assertSafeCanonicalNumberTree(evaluated);
+        return evaluated;
+      } catch {
+        throw new Error('INVALID_EXPRESSION');
+      }
+    }
+    return expression(value.$expr, context);
+  }
   const output: RecordValue = {};
-  for (const [key, item] of Object.entries(value)) { if (forbidden.has(key)) throw new Error('Forbidden key'); Object.defineProperty(output, key, { value: resolve(item, context), enumerable: true, writable: true, configurable: true }); }
+  for (const [key, item] of Object.entries(value)) {
+    if (forbidden.has(key)) throw new Error(strictKernelExpr ? 'InvalidPath' : 'Forbidden key');
+    Object.defineProperty(output, key, {
+      value: resolve(item, context, strictKernelExpr),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
   return output;
 }
 
 export async function simulateFlowDryRun(definition: unknown, options: DryRunSimulationOptions = {}): Promise<DryRunSimulationResult> {
-  const validation = (options.validator ?? new PureTsFlowValidator()).validateFlow(definition);
+  const strictKernelExpr = options.strictKernelExpr === true;
+  const resolveVal = (value: unknown, ctx: RecordValue): unknown => resolve(value, ctx, strictKernelExpr);
+  const validation = (options.validator ?? new PureTsFlowValidator({ strict: strictKernelExpr })).validateFlow(definition);
   if (!validation.ok) return { ok: false, dryRun: true, executedExternalWrites: 0, executedReadOnlyHooks: 0, finalStatus: 'failed', steps: [], error: 'Invalid flow definition', validation };
   const steps: DryRunStepTrace[] = []; let executedReadOnlyHooks = 0; let webhookResponse: DryRunWebhookResponse | undefined;
   const result = (error?: string): DryRunSimulationResult => ({ ok: !error, dryRun: true, executedExternalWrites: 0, executedReadOnlyHooks, finalStatus: error ? 'failed' : 'succeeded', steps, ...(error ? { error } : {}), ...(webhookResponse ? { webhookResponse } : {}) });
@@ -171,23 +424,304 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
     const maxSteps = Math.max(1, Math.min(options.maxSteps ?? 10_000, 100_000));
     let count = 0;
     const outgoing = (id: string, port?: string) => edges.filter(edge => edge.from === id && (port === undefined || edge.port === port));
-    const choose = (value: unknown): boolean => isRecord(value) && !Object.hasOwn(value, '$expr') ? evaluateFilter(value, context) : Boolean(resolve(value, context));
-    const field = (value: unknown, item: unknown): unknown => typeof value === 'string' ? readPath(item, value) : value === undefined ? item : resolve(value, context);
-    const input = (value: unknown): unknown => typeof value === 'string' && /^(trigger|steps|vars|loop)(\.|$)/.test(value) ? readPath(context, value) : resolve(value, context);
+    const choose = (value: unknown): boolean => {
+      if (isRecord(value) && !Object.hasOwn(value, '$expr')) return evaluateFilter(value, context);
+      const resolved = resolveVal(value, context);
+      if (typeof resolved !== 'boolean') throw new Error('EXPECTED_BOOLEAN');
+      return resolved;
+    };
+    const field = (value: unknown, item: unknown): unknown => typeof value === 'string' ? readDeepPath(item, value) : value === undefined ? item : resolveVal(value, context);
+    const input = (value: unknown): unknown => typeof value === 'string' && /^(trigger|steps|vars|loop)(\.|$)/.test(value) ? readDeepPath(context, value) : resolveVal(value, context);
     const array = (value: unknown): unknown[] => { const resolved = input(value); return Array.isArray(resolved) ? resolved : []; };
-    const key = (value: unknown): string => canonicalizeJson(value === undefined ? null : value);
-    const setStep = (node: Node, trace: DryRunStepTrace) => { steps.push(trace); (context.steps as RecordValue)[node.id] = trace.status === 'failed' ? { error: trace.error } : { output: trace.output }; };
-    const execute = async (id: string, stop?: string, localNodes = nodes, localEdges = edges, visited = new Set<string>()): Promise<void> => {
-      if (id === stop || visited.has(id)) return;
-      visited.add(id);
-      const node = localNodes.get(id); if (!node) return;
-      if (++count > maxSteps) throw new Error('Simulation step limit exceeded');
+    const assertSafeCanonicalKey = assertSafeCanonicalNumberTree;
+    const key = (value: unknown): string => {
+      const normalized = value === undefined ? null : value;
+      assertSafeCanonicalKey(normalized);
+      return canonicalizeJson(normalized);
+    };
+    const mapStrictCode = (raw: string): string => {
+      switch (raw) {
+        case 'MissingPath': return 'MISSING_PATH';
+        case 'DuplicateKey': return 'DUPLICATE_KEY';
+        case 'ItemLimitExceeded': return 'ITEM_LIMIT_EXCEEDED';
+        case 'ByteLimitExceeded': return 'BYTE_LIMIT_EXCEEDED';
+        case 'NotANumber':
+        case 'NotAnArray':
+        case 'NotAnObject':
+        case 'InvalidTemplate':
+        case 'NestingTooDeep':
+        case 'NumericOverflow':
+        case 'NonFiniteNumber':
+        case 'InvalidConfig':
+        case 'InvalidPath':
+        case 'DepthLimitExceeded':
+          return 'DATA_ERROR';
+        default:
+          return raw;
+      }
+    };
+    const isNonRecoverable = (code: string): boolean =>
+      code === 'RAW_SECRET_IN_RESPONSE' ||
+      code === 'LEDGER_COMPLETION_UNCONFIRMED' ||
+      code === 'GOVERNED_OUTCOME_UNKNOWN' ||
+      code === 'CLI_COMPLETION_FAILED' ||
+      code === 'SANDBOX_OUTPUT_SECRET_DETECTED' ||
+      code === 'AGENT_SECRET_DETECTED' ||
+      code === 'AGENT_SELF_APPROVAL_BLOCKED' ||
+      code === 'CANCELLED' ||
+      code === 'CONSENT_WITHDRAWN';
+    const orderNodes = (entryId: string, localNodes: Map<string, Node>, localEdges: Edge[]): Node[] => {
+      const incoming = new Map<string, number>();
+      const successors = new Map<string, string[]>();
+      for (const id of localNodes.keys()) incoming.set(id, 0);
+      for (const edge of localEdges) {
+        if (!localNodes.has(edge.to)) continue;
+        if (edge.from === entryId) continue;
+        if (!localNodes.has(edge.from)) continue;
+        incoming.set(edge.to, (incoming.get(edge.to) ?? 0) + 1);
+        const list = successors.get(edge.from) ?? [];
+        list.push(edge.to);
+        successors.set(edge.from, list);
+      }
+      const ready = [...incoming.entries()]
+        .filter(([, deg]) => deg === 0)
+        .map(([id]) => id)
+        .sort(compareStringsByScalar);
+      const ordered: Node[] = [];
+      while (ready.length > 0) {
+        const id = ready.shift()!;
+        const node = localNodes.get(id);
+        if (node) ordered.push(node);
+        for (const next of successors.get(id) ?? []) {
+          const deg = (incoming.get(next) ?? 0) - 1;
+          incoming.set(next, deg);
+          if (deg === 0) {
+            ready.push(next);
+            ready.sort(compareStringsByScalar);
+          }
+        }
+      }
+      return ordered;
+    };
+    const setStep = (node: Node, trace: DryRunStepTrace) => {
+      steps.push(trace);
+      if (trace.status === 'failed') {
+        const code = trace.error ?? 'ERROR';
+        (context.steps as RecordValue)[node.id] = strictKernelExpr
+          ? { error: { code, message: code.replace(/_/g, ' ').toLowerCase() } }
+          : { error: code };
+      } else {
+        (context.steps as RecordValue)[node.id] = { output: trace.output };
+      }
+    };
+    const findMergeForParallel = (
+      ordered: Node[],
+      localEdges: Edge[],
+      node: Node,
+    ): { mergeNode: Node; sortedBranchEntries: Array<[string, string[]]> } => {
+      const routesErrors = isRecord(node.onError) && node.onError.strategy === 'route';
+      const rawBranchEdges = localEdges.filter(e => e.from === node.id && !(routesErrors && e.port === 'error'));
+      const hasExplicitBranches = Array.isArray(node.branches);
+      const groupedBranches = new Map<string, string[]>();
+      for (const edge of rawBranchEdges) {
+        const branchName = edge.port === 'out' && !hasExplicitBranches ? edge.to : edge.port;
+        const targets = groupedBranches.get(branchName) ?? [];
+        if (!targets.includes(edge.to)) targets.push(edge.to);
+        groupedBranches.set(branchName, targets);
+      }
+      if (groupedBranches.size < 2) throw new Error('INVALID_BRANCH');
+      const sortedBranchEntries = [...groupedBranches.entries()].sort(([a], [b]) => compareStringsByScalar(a, b));
+      const reachableFrom = new Map<string, Set<string>>();
+      for (const id of new Set(rawBranchEdges.map(e => e.to))) {
+        reachableFrom.set(id, new Set([id]));
+      }
+      const targetCount = reachableFrom.size;
+      let mergeNode: Node | undefined;
+      for (const candidate of ordered) {
+        const sources = reachableFrom.get(candidate.id);
+        if (!sources) continue;
+        reachableFrom.delete(candidate.id);
+        if (sources.size === targetCount && candidate.type === 'merge') {
+          mergeNode = candidate;
+          break;
+        }
+        for (const edge of localEdges) {
+          if (edge.from !== candidate.id) continue;
+          if (candidate.type === 'for_each' && (edge.port === 'item' || edge.port === 'body')) continue;
+          const nextSources = reachableFrom.get(edge.to) ?? new Set<string>();
+          for (const s of sources) nextSources.add(s);
+          reachableFrom.set(edge.to, nextSources);
+        }
+      }
+      if (!mergeNode) throw new Error('MISSING_MERGE');
+      return { mergeNode, sortedBranchEntries };
+    };
+    const requireStrictArray = (value: unknown, errCode: string): unknown[] => {
+      const resolved = strictKernelExpr ? resolveVal(value, context) : input(value);
+      if (!Array.isArray(resolved)) {
+        if (strictKernelExpr) throw new Error(errCode);
+        return [];
+      }
+      if (strictKernelExpr && resolved.length > 10_000) {
+        throw new Error(errCode === 'INVALID_FOREACH' ? 'INVALID_FOREACH' : 'ItemLimitExceeded');
+      }
+      return resolved;
+    };
+    const dataKeyEncoder = new TextEncoder();
+    const assertValidDataKey = (k: string): void => {
+      if (forbidden.has(k) || dataKeyEncoder.encode(k).byteLength > 1024) throw new Error('InvalidPath');
+    };
+    const assertValidDataKeys = (val: unknown, depth = 0): void => {
+      if (depth > 64) throw new Error('DepthLimitExceeded');
+      if (Array.isArray(val)) {
+        for (const item of val) assertValidDataKeys(item, depth + 1);
+      } else if (isRecord(val)) {
+        for (const [k, v] of Object.entries(val)) {
+          assertValidDataKey(k);
+          assertValidDataKeys(v, depth + 1);
+        }
+      }
+    };
+    const validateSpecExprSyntax = (val: unknown, depth = 0): void => {
+      if (depth > 64) throw new Error('DepthLimitExceeded');
+      if (Array.isArray(val)) {
+        for (const item of val) validateSpecExprSyntax(item, depth + 1);
+      } else if (isRecord(val)) {
+        if (Object.hasOwn(val, '$expr')) {
+          if (Object.keys(val).length !== 1 || typeof val.$expr !== 'string') {
+            throw new Error(strictKernelExpr ? 'INVALID_EXPRESSION' : 'InvalidTemplate');
+          }
+          if (strictKernelExpr) {
+            try {
+              parseKernelExpr(val.$expr);
+            } catch {
+              throw new Error('INVALID_EXPRESSION');
+            }
+          }
+          return;
+        }
+        for (const child of Object.values(val)) validateSpecExprSyntax(child, depth + 1);
+      }
+    };
+    const resolveTransformValue = (val: unknown): unknown => {
+      if (!strictKernelExpr) return resolveVal(val, context);
+      try {
+        return resolveVal(val, context);
+      } catch {
+        throw new Error('DATA_ERROR');
+      }
+    };
+    const runTransformNode = (node: Node): unknown => {
+      const rawInput =
+        node.output !== undefined
+          ? resolveVal(node.output, context)
+          : node.input !== undefined
+            ? resolveVal(node.input, context)
+            : strictKernelExpr
+              ? {}
+              : resolveVal(node.mapping ?? node.template ?? {}, context);
+      if (node.pick !== undefined && node.pick !== null && (!Array.isArray(node.pick) || node.pick.some(k => typeof k !== 'string'))) {
+        throw new Error('InvalidConfig');
+      }
+      if (node.omit !== undefined && (!Array.isArray(node.omit) || node.omit.some(k => typeof k !== 'string'))) {
+        throw new Error('InvalidConfig');
+      }
+      if (node.merge !== undefined && !Array.isArray(node.merge)) {
+        throw new Error('InvalidConfig');
+      }
+      if (node.fields !== undefined && !isRecord(node.fields)) {
+        throw new Error('InvalidConfig');
+      }
+      if (node.rename !== undefined && (!isRecord(node.rename) || Object.values(node.rename).some(v => typeof v !== 'string'))) {
+        throw new Error('InvalidConfig');
+      }
+      if (node.merge !== undefined) validateSpecExprSyntax(node.merge, 0);
+      if (node.fields !== undefined) validateSpecExprSyntax(node.fields, 0);
+      const isDefaultSpec =
+        (node.pick === undefined || node.pick === null) &&
+        (node.omit === undefined || node.omit.length === 0) &&
+        (node.merge === undefined || node.merge.length === 0) &&
+        (node.fields === undefined || Object.keys(node.fields).length === 0) &&
+        (node.rename === undefined || Object.keys(node.rename).length === 0);
+      if (isDefaultSpec) {
+        return rawInput;
+      }
+      if (!isRecord(rawInput)) throw new Error('NotAnObject');
+      assertValidDataKeys(rawInput, 0);
+      const out: RecordValue = Object.create(null) as RecordValue;
+      if (node.pick !== undefined && node.pick !== null) {
+        for (const k of node.pick as string[]) {
+          assertValidDataKey(k);
+          if (Object.hasOwn(rawInput, k)) out[k] = rawInput[k];
+        }
+      } else {
+        for (const [k, v] of Object.entries(rawInput)) {
+          assertValidDataKey(k);
+          out[k] = v;
+        }
+      }
+      if (node.omit !== undefined) {
+        for (const k of node.omit as string[]) {
+          assertValidDataKey(k);
+          delete out[k];
+        }
+      }
+      if (node.merge !== undefined) {
+        for (const source of node.merge as unknown[]) {
+          const resolvedSource = resolveTransformValue(source);
+          if (!isRecord(resolvedSource)) throw new Error('NotAnObject');
+          assertValidDataKeys(resolvedSource, 0);
+          for (const [k, v] of Object.entries(resolvedSource)) {
+            assertValidDataKey(k);
+            out[k] = v;
+          }
+        }
+      }
+      if (node.fields !== undefined) {
+        for (const [k, v] of Object.entries(node.fields as RecordValue)) {
+          assertValidDataKey(k);
+          const resolvedField = resolveTransformValue(v);
+          assertValidDataKeys(resolvedField, 1);
+          out[k] = resolvedField;
+        }
+      }
+      if (node.rename !== undefined) {
+        const moved: RecordValue = Object.create(null) as RecordValue;
+        for (const [fromKey, toKey] of Object.entries(node.rename as Record<string, string>)) {
+          assertValidDataKey(fromKey);
+          assertValidDataKey(toKey);
+          if (Object.hasOwn(out, fromKey)) {
+            const val = out[fromKey];
+            delete out[fromKey];
+            if (Object.hasOwn(moved, toKey)) throw new Error('DuplicateKey');
+            moved[toKey] = val;
+          }
+        }
+        for (const [k, v] of Object.entries(moved)) {
+          if (Object.hasOwn(out, k)) throw new Error('DuplicateKey');
+          out[k] = v;
+        }
+      }
+      const plain: RecordValue = {};
+      for (const [k, v] of Object.entries(out)) {
+        Object.defineProperty(plain, k, { value: v, enumerable: true, writable: true, configurable: true });
+      }
+      if (strictKernelExpr) {
+        assertSafeCanonicalNumberTree(plain);
+        canonicalizeJson(plain);
+      }
+      return plain;
+    };
+    const executeSingleNode = async (
+      node: Node,
+      localNodes: Map<string, Node>,
+      localEdges: Edge[],
+    ): Promise<{ port: string; output: unknown; usedPin: boolean; skippedWrite: boolean }> => {
       const hasPin = Object.hasOwn(pins, node.id); let usedPin = hasPin; let output: unknown = hasPin ? pins[node.id] : undefined;
-      let skippedWrite = false; let port = 'out'; let failed: string | undefined;
-      const args = () => resolve(node.args ?? node.params ?? node.query ?? node.input ?? {}, context);
+      let skippedWrite = false; let port = 'out';
+      const args = () => resolveVal(node.args ?? node.params ?? node.query ?? node.input ?? {}, context);
       const readOnly = node.type === 'query' || node.type === 'refresh_entity';
       const external = ['connect_tool', 'query', 'refresh_entity', 'http_request', 'subflow', 'code', 'agent', 'cli'].includes(node.type);
-      try {
       if (external) {
         skippedWrite = !readOnly;
         if (!hasPin) output = readOnly ? options.onReadOnlyTool ? (executedReadOnlyHooks++, await options.onReadOnlyTool(node, args())) : { dryRun: true, simulated: true, nodeId: node.id, tool: node.tool ?? node.type, args: args() } : { dryRun: true, skippedWrite: true, nodeId: node.id, args: args() };
@@ -195,14 +729,33 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         if (!hasPin) output = options.onApprovalDryRun ? await options.onApprovalDryRun(node, args()) : { decision: 'approved', warrant: { actionId: `dry_run_action_${node.id}`, warrantId: `dry_run_warrant_${node.id}` }, dryRun: true };
         const decision = isRecord(output) ? output.decision : undefined;
         port = decision === 'rejected' || decision === 'expired' ? decision : 'approved';
-      } else if (node.type === 'branch') { output = choose(node.condition); port = output ? 'true' : 'false'; usedPin = false; }
+      } else if (node.type === 'branch') {
+        const matched = choose(node.condition);
+        output = { result: matched };
+        port = matched ? 'true' : 'false';
+        usedPin = false;
+      }
       else if (node.type === 'switch') {
-        port = 'default'; for (const entry of Array.isArray(node.cases) ? node.cases : []) if (isRecord(entry) && choose(entry.condition ?? entry.when)) { port = typeof entry.port === 'string' ? entry.port : 'default'; break; } output = { port }; usedPin = false;
-      } else if (node.type === 'stop_and_error') { failed = String(resolve(node.message ?? node.error ?? 'Flow stopped', context)); usedPin = false; }
+        port = 'default';
+        let matched = false;
+        for (const entry of Array.isArray(node.cases) ? node.cases : []) {
+          if (isRecord(entry) && choose(entry.condition ?? entry.when)) {
+            port = typeof entry.port === 'string' ? entry.port : typeof entry.name === 'string' ? entry.name : 'default';
+            matched = true;
+            break;
+          }
+        }
+        output = { port, matched };
+        usedPin = false;
+      } else if (node.type === 'stop_and_error') {
+        usedPin = false;
+        if (strictKernelExpr) throw new Error('STOP_AND_ERROR');
+        throw new Error(String(resolveVal(node.message ?? node.error ?? 'Flow stopped', context)));
+      }
       else if (node.type === 'hold_until') { if (!hasPin) output = { matched: true, dryRun: true }; port = isRecord(output) && (output.timeout === true || output.matched === false) ? 'timeout' : 'matched'; }
       else if (node.type === 'wait') { if (!hasPin) output = { dryRun: true }; }
-      else if (node.type === 'noop') { if (!hasPin) output = resolve(node.output ?? {}, context); }
-      else if (node.type === 'transform') { if (!hasPin) output = resolve(node.output ?? node.mapping ?? node.template ?? {}, context); }
+      else if (node.type === 'noop') { if (!hasPin) output = strictKernelExpr ? {} : resolveVal(node.output ?? {}, context); }
+      else if (node.type === 'transform') { if (!hasPin) output = runTransformNode(node); }
       else if (node.type === 'split_out') { if (!hasPin) {
         if (node.input === undefined && node.source === undefined) throw new Error('InvalidConfig');
         if (node.includeParentFields !== undefined && !Array.isArray(node.includeParentFields)) throw new Error('InvalidConfig');
@@ -273,7 +826,9 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           }
           return current;
         };
-        const sourceValue = input(node.input ?? node.source);
+        const sourceValue = strictKernelExpr
+          ? resolveVal(node.input !== undefined ? node.input : node.source, context)
+          : input(node.input ?? node.source);
         const rawList = readSplitPath(sourceValue, node.path);
         if (rawList === undefined) throw new Error('MissingPath');
         if (!Array.isArray(rawList)) throw new Error('NotAnArray');
@@ -326,7 +881,10 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       } }
       else if (node.type === 'sort') {
         if (!hasPin) {
-          const list = array(node.items ?? node.input ?? node.path);
+          const list = requireStrictArray(
+            strictKernelExpr ? (node.input !== undefined ? node.input : node.items) : (node.items ?? node.input ?? node.path),
+            'DATA_ERROR',
+          );
           const keys = Array.isArray(node.keys) && node.keys.length > 0
             ? node.keys.filter(isRecord).map(entry => ({ by: entry.field ?? entry.by ?? entry.key, direction: entry.direction === 'desc' || entry.order === 'desc' ? -1 : 1 }))
             : [{ by: node.by ?? node.field ?? node.key, direction: node.order === 'desc' || node.direction === 'desc' ? -1 : 1 }];
@@ -340,48 +898,161 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           }).map(item => item.value);
         }
       } else if (node.type === 'limit') {
-        if (!hasPin) { const list = array(node.items ?? node.input ?? node.path); const offset = Math.max(0, Math.trunc(Number(node.offset ?? 0))); const limit = Math.max(0, Math.trunc(Number(node.limit ?? node.maxItems ?? node.count ?? list.length))); output = list.slice(offset, offset + limit); }
+        if (!hasPin) {
+          const list = requireStrictArray(
+            strictKernelExpr ? (node.input !== undefined ? node.input : node.items) : (node.items ?? node.input ?? node.path),
+            'DATA_ERROR',
+          );
+          const hasOffset = Object.hasOwn(node, 'offset') && node.offset !== undefined;
+          const rawOffset = hasOffset ? resolveVal(node.offset, context) : 0;
+          const limitKey = ['limit', 'count', 'maxItems'].find(k => Object.hasOwn(node, k) && node[k] !== undefined);
+          const rawLimit = limitKey !== undefined ? resolveVal(node[limitKey], context) : undefined;
+          let offset: number;
+          let limit: number | undefined;
+          if (strictKernelExpr) {
+            if (typeof rawOffset !== 'number' || !Number.isSafeInteger(rawOffset) || rawOffset < 0) {
+              throw new Error('DATA_ERROR');
+            }
+            offset = rawOffset;
+            if (limitKey !== undefined) {
+              if (typeof rawLimit !== 'number' || !Number.isSafeInteger(rawLimit) || rawLimit < 0) {
+                throw new Error('DATA_ERROR');
+              }
+              limit = rawLimit;
+            }
+          } else {
+            const parsedOffset = Number(rawOffset);
+            offset = Number.isFinite(parsedOffset) ? Math.max(0, Math.trunc(parsedOffset)) : 0;
+            if (limitKey !== undefined && rawLimit !== null) {
+              const parsedLimit = Number(rawLimit);
+              limit = Number.isFinite(parsedLimit) ? Math.max(0, Math.trunc(parsedLimit)) : list.length;
+            }
+          }
+          output = limit === undefined ? list.slice(offset) : list.slice(offset, offset + limit);
+        }
       } else if (node.type === 'dedupe') {
         if (!hasPin) {
           const seen = new Set<string>();
-          const keyExprSource = typeof node.keyExpr === 'string' ? node.keyExpr : isRecord(node.keyExpr) && typeof node.keyExpr.$expr === 'string' ? node.keyExpr.$expr : typeof node.key === 'string' && /^(loop|trigger|steps|vars)(\.|$)/.test(node.key) ? node.key : isRecord(node.key) && typeof node.key.$expr === 'string' ? node.key.$expr : null;
+          const rawKeyExpr =
+            typeof node.keyExpr === 'string'
+              ? node.keyExpr
+              : isRecord(node.keyExpr) && typeof node.keyExpr.$expr === 'string'
+                ? node.keyExpr.$expr
+                : null;
+          const rawKey =
+            typeof node.key === 'string'
+              ? node.key
+              : isRecord(node.key) && typeof node.key.$expr === 'string'
+                ? node.key.$expr
+                : null;
+          if (strictKernelExpr) {
+            if (node.keyExpr !== undefined && rawKeyExpr === null) throw new Error('DATA_ERROR');
+            if (node.key !== undefined && rawKey === null) throw new Error('DATA_ERROR');
+            try {
+              if (rawKeyExpr !== null) parseKernelExpr(rawKeyExpr);
+              if (rawKey !== null) parseKernelExpr(rawKey);
+            } catch {
+              throw new Error('INVALID_EXPRESSION');
+            }
+            if (node.field !== undefined) {
+              const validField =
+                typeof node.field === 'string' &&
+                node.field.length > 0 &&
+                node.field.length <= 2038 &&
+                !node.field.includes('-') &&
+                node.field.split('.').every(seg => /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(seg) && !forbidden.has(seg));
+              if (!validField) throw new Error('DATA_ERROR');
+            }
+          }
+          const keyExprSource = rawKeyExpr ?? rawKey;
+          const fieldSpec = strictKernelExpr ? node.field : (node.field ?? node.by);
+          if (keyExprSource === null && strictKernelExpr && (typeof fieldSpec !== 'string' || !fieldSpec.trim())) {
+            throw new Error('DATA_ERROR');
+          }
+          let keyIsKernelExpr = strictKernelExpr;
+          if (!keyIsKernelExpr && keyExprSource !== null) {
+            try {
+              parseKernelExpr(keyExprSource);
+              keyIsKernelExpr = true;
+            } catch {
+              keyIsKernelExpr = false;
+            }
+          }
+          const list = requireStrictArray(
+            strictKernelExpr ? (node.input !== undefined ? node.input : node.items) : (node.items ?? node.input ?? node.path),
+            'DATA_ERROR',
+          );
           const priorLoop = context.loop;
-          output = array(node.items ?? node.input ?? node.path).filter((item, index) => {
-            let raw: unknown;
-            if (keyExprSource !== null) { context.loop = { item, index }; raw = expression(keyExprSource, context); }
-            else raw = field(node.by ?? node.key ?? node.field, item);
-            const k = key(raw); if (seen.has(k)) return false; seen.add(k); return true;
-          });
-          context.loop = priorLoop;
+          try {
+            output = list.filter((item, index) => {
+              context.loop = { item, index };
+              let raw: unknown;
+              if (keyExprSource !== null) {
+                if (strictKernelExpr) {
+                  try {
+                    raw = evaluateKernelExpr(keyExprSource, context);
+                  } catch {
+                    throw new Error('DATA_ERROR');
+                  }
+                } else {
+                  raw = keyIsKernelExpr ? evaluateKernelExpr(keyExprSource, context) : expression(keyExprSource, context);
+                }
+              } else {
+                raw = field(fieldSpec, item);
+              }
+              let k: string;
+              try {
+                k = key(raw);
+              } catch {
+                throw new Error(strictKernelExpr ? 'DATA_ERROR' : 'Invalid canonical key');
+              }
+              if (seen.has(k)) return false;
+              seen.add(k);
+              return true;
+            });
+          } finally {
+            context.loop = priorLoop;
+          }
         }
       } else if (node.type === 'aggregate') {
         if (!hasPin) {
-          const list = array(node.items ?? node.input ?? node.path);
+          const list = requireStrictArray(
+            strictKernelExpr ? (node.input !== undefined ? node.input : node.items) : (node.items ?? node.input ?? node.path),
+            'DATA_ERROR',
+          );
           const spec = isRecord(node.spec) ? node.spec : node;
-          const computeAgg = (rows: unknown[], aggSpec: RecordValue): unknown => {
+          const computeAgg = (rows: unknown[], aggSpec: RecordValue, depth = 0): unknown => {
             const op = String(aggSpec.op ?? aggSpec.operation ?? 'count');
             const targetField = aggSpec.valueField ?? aggSpec.field;
             if (op === 'group_by' || aggSpec.groupBy !== undefined) {
+              if (strictKernelExpr && depth >= 4) throw new Error('DATA_ERROR');
               const groupField = aggSpec.groupBy ?? aggSpec.field;
               const buckets = new Map<string, unknown[]>();
+              const bucketIsString = new Map<string, boolean>();
               for (const item of rows) {
                 const rawGroup = field(groupField, item);
-                const bucketKey = typeof rawGroup === 'string' ? rawGroup : key(rawGroup);
+                if (strictKernelExpr && rawGroup === undefined) throw new Error('MissingPath');
+                const isStr = typeof rawGroup === 'string';
+                const bucketKey = isStr ? rawGroup : key(rawGroup);
+                if (bucketIsString.has(bucketKey) && bucketIsString.get(bucketKey) !== isStr) {
+                  throw new Error('DuplicateKey');
+                }
+                bucketIsString.set(bucketKey, isStr);
                 const bucket = buckets.get(bucketKey) ?? []; bucket.push(item); buckets.set(bucketKey, bucket);
               }
               const subAggs = isRecord(aggSpec.aggregations) ? aggSpec.aggregations : null;
               const grouped: RecordValue = Object.create(null) as RecordValue;
               for (const [bucketKey, bucketRows] of buckets) {
-                if (forbidden.has(bucketKey)) throw new Error('Forbidden key');
+                if (forbidden.has(bucketKey)) throw new Error('InvalidPath');
                 if (subAggs && Object.keys(subAggs).length > 0) {
                   const rowObj: RecordValue = Object.create(null) as RecordValue;
                   for (const [name, childSpec] of Object.entries(subAggs)) {
-                    if (forbidden.has(name) || !isRecord(childSpec)) throw new Error('Invalid aggregation');
-                    rowObj[name] = computeAgg(bucketRows, childSpec);
+                    if (forbidden.has(name) || !isRecord(childSpec)) throw new Error('InvalidConfig');
+                    rowObj[name] = computeAgg(bucketRows, childSpec, depth + 1);
                   }
                   grouped[bucketKey] = rowObj;
                 } else if (aggSpec.groupBy !== undefined && op !== 'group_by') {
-                  grouped[bucketKey] = computeAgg(bucketRows, { ...aggSpec, groupBy: undefined });
+                  grouped[bucketKey] = computeAgg(bucketRows, { ...aggSpec, groupBy: undefined }, depth + 1);
                 } else {
                   grouped[bucketKey] = bucketRows;
                 }
@@ -394,17 +1065,53 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
             if (op === 'collect') return aggSpec.skipNulls === true ? nonNull : rawValues;
             if (op === 'min') return nonNull.length ? nonNull.reduce((a, b) => compareJsonValues(a, b) <= 0 ? a : b) : null;
             if (op === 'max') return nonNull.length ? nonNull.reduce((a, b) => compareJsonValues(a, b) >= 0 ? a : b) : null;
-            const nums = nonNull.map(Number).filter(Number.isFinite);
-            if (op === 'sum') return nums.reduce((a, b) => a + b, 0);
-            if (op === 'avg') return nums.length ? nums.reduce((a, b) => a + b, 0) / nums.length : null;
+            if (op === 'sum' || (!strictKernelExpr && op === 'avg')) {
+              let intSum = 0n;
+              const floats: number[] = [];
+              let numCount = 0;
+              for (const v of nonNull) {
+                if (typeof v !== 'number') {
+                  if (strictKernelExpr) throw new Error('NotANumber');
+                  const coerced = Number(v);
+                  if (!Number.isFinite(coerced)) continue;
+                  floats.push(coerced);
+                  numCount += 1;
+                  continue;
+                }
+                if (!Number.isFinite(v)) throw new Error('NonFiniteNumber');
+                if (Number.isInteger(v) && Math.abs(v) <= Number.MAX_SAFE_INTEGER) {
+                  intSum += BigInt(Object.is(v, -0) ? 0 : v);
+                } else {
+                  floats.push(v);
+                }
+                numCount += 1;
+              }
+              const MAX_SAFE_BI = 9007199254740991n;
+              let total: number;
+              if (floats.length === 0) {
+                if (intSum < -MAX_SAFE_BI || intSum > MAX_SAFE_BI) {
+                  throw new Error('NumericOverflow');
+                }
+                total = Number(intSum);
+              } else {
+                floats.sort((a, b) => Math.abs(a) - Math.abs(b) || a - b);
+                const floatSum = floats.reduce((a, b) => a + b, 0);
+                total = Number(intSum) + floatSum;
+                if (!Number.isFinite(total)) throw new Error('NonFiniteNumber');
+                if (Math.abs(total) > Number.MAX_SAFE_INTEGER) throw new Error('NumericOverflow');
+              }
+              if (op === 'sum') return total;
+              return numCount > 0 ? total / numCount : null;
+            }
+            if (strictKernelExpr) throw new Error('DATA_ERROR');
             return null;
           };
           output = computeAgg(list, spec);
         }
       } else if (node.type === 'compare_datasets') {
         if (!hasPin) {
-          const left = array(node.a ?? node.left ?? node.datasetA ?? node.sourceA);
-          const right = array(node.b ?? node.right ?? node.datasetB ?? node.sourceB);
+          const left = requireStrictArray(node.a ?? node.left ?? node.datasetA ?? node.sourceA, 'DATA_ERROR');
+          const right = requireStrictArray(node.b ?? node.right ?? node.datasetB ?? node.sourceB, 'DATA_ERROR');
           const by = node.keyField ?? node.key ?? node.by ?? node.joinKey;
           const indexDataset = (rows: unknown[]) => {
             const indexed = new Map<string, { rawKey: unknown; item: unknown }>();
@@ -433,69 +1140,394 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           output = { only_in_a, only_in_b, same, changed };
         }
       } else if (node.type === 'respond_to_webhook') {
-        if (!hasPin) output = resolve({ status: node.status ?? 200, headers: node.headers ?? {}, body: node.body ?? null }, context);
+        if (!hasPin) output = resolveVal({ status: node.status ?? 200, headers: node.headers ?? {}, body: node.body ?? null }, context);
         if (!isRecord(output) || typeof output.status !== 'number' || !Number.isInteger(output.status) || output.status < 200 || output.status > 599 || !isRecord(output.headers) || Object.values(output.headers).some(v => typeof v !== 'string')) throw new Error('Invalid webhook response');
         if (scanRawSecrets({ headers: output.headers, body: output.body }).length) throw new UnsafeSimulationData('Raw secrets forbidden in webhook response');
         if (Object.entries(output.headers).some(([name, value]) => !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name) || /[\x00-\x1f\x7f]/.test(String(value)))) throw new Error('Invalid webhook response headers');
         webhookResponse = { status: output.status, headers: output.headers as Record<string, string>, body: output.body };
       } else if (node.type === 'for_each') {
-        const items = array(node.items ?? node.input); output = hasPin ? output : { items }; setStep(node, { nodeId: node.id, type: node.type, status: 'succeeded', usedPinData: hasPin, output });
-        const priorLoop = context.loop;
-        for (const [index, item] of items.entries()) {
-          context.loop = { item, index };
-          const loopVisited = new Set<string>();
-          if (Array.isArray(node.body)) { const inline = new Map((node.body as Node[]).map(n => [n.id, n])); for (const n of inline.values()) await execute(n.id, undefined, inline, [], loopVisited); }
-          else if (isRecord(node.body) && Array.isArray(node.body.nodes)) { const inline = new Map((node.body.nodes as Node[]).map(n => [n.id, n])); const inlineEdges = Array.isArray(node.body.edges) ? node.body.edges as Edge[] : []; if (typeof node.body.entry === 'string') await execute(node.body.entry, undefined, inline, inlineEdges, loopVisited); }
-          else for (const edge of localEdges.filter(e => e.from === node.id && (e.port === 'body' || e.port === 'item'))) await execute(edge.to, node.id, localNodes, localEdges, loopVisited);
-        }
-        context.loop = priorLoop;
-        for (const edge of localEdges.filter(e => e.from === node.id && (e.port === 'after_loop' || e.port === 'out'))) await execute(edge.to, stop, localNodes, localEdges, visited);
-        return;
-      } else if (node.type === 'parallel') {
-        if (!hasPin) output = {};
-        setStep(node, { nodeId: node.id, type: node.type, status: 'succeeded', usedPinData: hasPin, output });
-        const branches = localEdges.filter(e => e.from === node.id);
-        const reachable = (start: string): Set<string> => { const seen = new Set<string>(); const pending = [start]; while (pending.length) { const next = pending.shift(); if (!next || seen.has(next)) continue; seen.add(next); pending.push(...localEdges.filter(e => e.from === next).map(e => e.to)); } return seen; };
-        const reachableSets = branches.map(edge => reachable(edge.to));
-        const merge = [...(reachableSets[0] ?? [])].find(candidate => localNodes.get(candidate)?.type === 'merge' && reachableSets.every(set => set.has(candidate)));
-        if (!merge) throw new Error('Parallel branches have no matching merge');
-        const mergeNode = localNodes.get(merge); if (!mergeNode) throw new Error('Missing merge');
-        const mode = mergeNode.mode ?? mergeNode.strategy ?? mergeNode.mergeStrategy ?? 'wait_all_reachable';
-        const requested = mergeNode.n ?? mergeNode.count;
-        const limit = mode === 'first_completed' ? 1 : mode === 'n_of' && typeof requested === 'number' && Number.isInteger(requested) && requested > 0 ? Math.min(branches.length, requested) : branches.length;
-        const branchOutputs: unknown[] = [];
-        for (const edge of branches.slice(0, limit)) { const before = steps.length; await execute(edge.to, merge, localNodes, localEdges, visited); branchOutputs.push(steps.slice(before).at(-1)?.output); }
-        let computedMerge: unknown = { branches: branchOutputs };
-        if (mode === 'join_by_key' && mergeNode.joinKey !== undefined) {
-          const buckets = new Map<string, unknown[]>();
-          const priorLoop = context.loop;
-          for (const branchOut of branchOutputs) {
-            const entries = Array.isArray(branchOut) ? branchOut : [branchOut];
-            for (const entry of entries) {
-              context.loop = { item: entry };
-              const k = key(typeof mergeNode.joinKey === 'string' ? readPath(entry, mergeNode.joinKey) : resolve(mergeNode.joinKey, context));
-              const group = buckets.get(k) ?? []; group.push(entry); buckets.set(k, group);
+        const validateLoopSize = (raw: unknown, def: number, max: number): number => {
+          if (raw === undefined) return def;
+          if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 && raw <= max) return raw;
+          if (strictKernelExpr) throw new Error('INVALID_FOREACH');
+          return def;
+        };
+        const batchSize = validateLoopSize(node.batchSize, 25, 100);
+        validateLoopSize(node.maxConcurrency, 5, 20);
+        const items = requireStrictArray(strictKernelExpr ? node.items : (node.items ?? node.input), 'INVALID_FOREACH');
+        let bodyNodesMap: Map<string, Node>;
+        let bodyEdgesList: Edge[];
+        const bodyEntryId = node.id;
+        let bodyRoots: Set<string>;
+        if (Array.isArray(node.body)) {
+          const bodyNodes = node.body as Node[];
+          bodyNodesMap = new Map(bodyNodes.map(n => [n.id, n]));
+          bodyEdgesList = bodyNodes.slice(1).map((child, idx) => ({ from: bodyNodes[idx]!.id, port: 'out', to: child.id }));
+          bodyRoots = new Set(bodyNodes.length > 0 ? [bodyNodes[0]!.id] : []);
+        } else if (isRecord(node.body) && Array.isArray(node.body.nodes)) {
+          const bodyNodes = node.body.nodes as Node[];
+          bodyNodesMap = new Map(bodyNodes.map(n => [n.id, n]));
+          bodyEdgesList = Array.isArray(node.body.edges)
+            ? (node.body.edges as Edge[])
+            : bodyNodes.slice(1).map((child, idx) => ({ from: bodyNodes[idx]!.id, port: 'out', to: child.id }));
+          const explicitEntryEdges = bodyEdgesList.filter(e => e.from === bodyEntryId);
+          if (explicitEntryEdges.length > 0) {
+            bodyRoots = new Set(explicitEntryEdges.map(e => e.to));
+          } else {
+            const entryTarget =
+              typeof node.body.entry === 'string'
+                ? node.body.entry
+                : bodyNodes.length > 0 && isRecord(bodyNodes[0]) && typeof bodyNodes[0].id === 'string'
+                  ? bodyNodes[0].id
+                  : undefined;
+            bodyRoots = new Set(entryTarget ? [entryTarget] : []);
+          }
+        } else {
+          const isBodyEdge = (e: Edge) =>
+            e.from === node.id && (strictKernelExpr ? e.port === 'item' : (e.port === 'body' || e.port === 'item'));
+          const initialTargets = localEdges.filter(isBodyEdge).map(e => e.to);
+          const reachableBody = new Set<string>(initialTargets);
+          const queue = [...initialTargets];
+          while (queue.length > 0) {
+            const curr = queue.pop()!;
+            for (const e of localEdges) {
+              if (e.from === curr && e.to !== node.id && !reachableBody.has(e.to)) {
+                reachableBody.add(e.to);
+                queue.push(e.to);
+              }
             }
           }
-          context.loop = priorLoop;
-          computedMerge = { joined: [...buckets.values()].map(group => Object.assign({}, ...group.filter(isRecord))) };
+          bodyNodesMap = new Map([...reachableBody].flatMap(bid => {
+            const found = localNodes.get(bid);
+            return found ? [[bid, found] as const] : [];
+          }));
+          bodyEdgesList = localEdges.filter(
+            e => isBodyEdge(e) || reachableBody.has(e.from),
+          );
+          bodyRoots = new Set(initialTargets);
         }
-        const mergeOutput = Object.hasOwn(pins, merge) ? pins[merge] : computedMerge;
-        visited.add(merge);
-        setStep(mergeNode, { nodeId: merge, type: 'merge', status: 'succeeded', usedPinData: Object.hasOwn(pins, merge), output: mergeOutput });
-        for (const edge of localEdges.filter(e => e.from === merge && e.port === 'out')) await execute(edge.to, stop, localNodes, localEdges, visited);
-        return;
-      } else if (node.type === 'merge') { if (!hasPin) output = {}; }
-      else throw new Error(`Unsupported node type: ${node.type}`);
-      } catch (error) { if (error instanceof UnsafeSimulationData) throw error; failed = error instanceof Error ? error.message : String(error); }
-      if (failed !== undefined) {
-        setStep(node, { nodeId: node.id, type: node.type, status: 'failed', usedPinData: false, error: failed });
-        if (isRecord(node.onError) && node.onError.strategy === 'route') port = 'error'; else if (!(isRecord(node.onError) && node.onError.strategy === 'continue')) throw new Error(failed);
-      } else setStep(node, { nodeId: node.id, type: node.type, status: 'succeeded', usedPinData: usedPin, output, ...(skippedWrite ? { skippedWrite: true } : {}) });
-      for (const edge of localEdges.filter(e => e.from === node.id && e.port === port)) await execute(edge.to, stop, localNodes, localEdges, visited);
+        if (strictKernelExpr && items.length > 0 && (bodyRoots.size === 0 || bodyNodesMap.size === 0)) {
+          throw new Error('INVALID_FOREACH');
+        }
+        const priorLoop = context.loop;
+        const iterationResults: unknown[] = [];
+        try {
+          for (const [index, item] of items.entries()) {
+            context.loop = { item, index };
+            for (const bodyId of bodyNodesMap.keys()) {
+              delete (context.steps as RecordValue)[bodyId];
+            }
+            const iterOutcome = await walk(bodyEntryId, new Set(bodyRoots), undefined, bodyNodesMap, bodyEdgesList);
+            iterationResults.push(iterOutcome.value ?? null);
+          }
+        } finally {
+          context.loop = priorLoop;
+        }
+        const batchCount = items.length === 0 ? 0 : Math.ceil(items.length / batchSize);
+        output = hasPin
+          ? output
+          : { count: iterationResults.length, batchCount, results: iterationResults };
+        port = 'after_loop';
+      } else if (node.type === 'merge') {
+        if (!hasPin) output = {};
+      } else {
+        throw new Error(`Unsupported node type: ${node.type}`);
+      }
+      return { port, output, usedPin, skippedWrite };
     };
-    const visited = new Set<string>();
-    for (const edge of outgoing(definition.trigger.id, 'out')) await execute(edge.to, undefined, nodes, edges, visited);
+    const runParallelMerge = async (
+      entryId: string,
+      mergeNode: Node,
+      sortedBranchEntries: Array<[string, string[]]>,
+      localNodes: Map<string, Node>,
+      localEdges: Edge[],
+    ): Promise<unknown> => {
+      const mode = mergeNode.mode ?? mergeNode.strategy ?? mergeNode.mergeStrategy ?? 'wait_all_reachable';
+      const requested = mergeNode.n ?? mergeNode.count;
+      const validN = typeof requested === 'number' && Number.isInteger(requested) && requested > 0 ? requested : null;
+      const quorum: number | null = mode === 'first_completed' ? 1 : mode === 'n_of' ? validN : null;
+      if (mode === 'n_of' && strictKernelExpr && validN === null) {
+        throw new Error('INVALID_MERGE');
+      }
+      if (mode === 'join_by_key' && mergeNode.joinKey === undefined) {
+        throw new Error('INVALID_MERGE');
+      }
+
+      const baseStepsSnapshot: RecordValue = Object.create(null) as RecordValue;
+      const baseStepKeys = new Set<string>(Object.keys(context.steps as RecordValue));
+      for (const [stepId, stepVal] of Object.entries(context.steps as RecordValue)) {
+        baseStepsSnapshot[stepId] = stepVal;
+      }
+
+      const reachedByBranch: Array<[string, unknown]> = [];
+      const skippedBranches: string[] = [];
+      const branchErrors: Record<string, string> = {};
+      const committedDeltas: Array<RecordValue> = [];
+      let branchAbortError: string | undefined;
+
+      for (let bIdx = 0; bIdx < sortedBranchEntries.length; bIdx += 1) {
+        const remaining = sortedBranchEntries.length - bIdx;
+        if (quorum !== null) {
+          if (reachedByBranch.length >= quorum) break;
+          if (reachedByBranch.length + remaining < quorum) {
+            branchAbortError = mode === 'first_completed' ? 'MERGE_NO_REACHABLE_BRANCH' : 'MERGE_QUORUM_NOT_MET';
+            break;
+          }
+        }
+        const [branchName, targets] = sortedBranchEntries[bIdx]!;
+        const branchSteps: RecordValue = Object.create(null) as RecordValue;
+        for (const [stepId, stepVal] of Object.entries(baseStepsSnapshot)) {
+          branchSteps[stepId] = stepVal;
+        }
+        const priorStepsRef = context.steps;
+        const beforeTraceCount = steps.length;
+        context.steps = branchSteps;
+        let branchOutcome: { reached: boolean; value: unknown };
+        try {
+          branchOutcome = await walk(entryId, new Set(targets), mergeNode.id, localNodes, localEdges);
+        } catch (err) {
+          context.steps = priorStepsRef;
+          if (err instanceof UnsafeSimulationData) throw err;
+          const rawCode = err instanceof Error ? err.message : String(err);
+          const code = strictKernelExpr ? mapStrictCode(rawCode) : rawCode;
+          steps.length = beforeTraceCount;
+          if (isNonRecoverable(code)) {
+            branchAbortError = code;
+            break;
+          }
+          if (quorum !== null) {
+            branchErrors[branchName] = code;
+            continue;
+          }
+          branchAbortError = code;
+          break;
+        }
+        context.steps = priorStepsRef;
+        const delta: RecordValue = Object.create(null) as RecordValue;
+        for (const [stepId, stepVal] of Object.entries(branchSteps)) {
+          if (!baseStepKeys.has(stepId)) delta[stepId] = stepVal;
+        }
+        committedDeltas.push(delta);
+        if (branchOutcome.reached) {
+          reachedByBranch.push([branchName, branchOutcome.value]);
+        } else {
+          skippedBranches.push(branchName);
+        }
+      }
+
+      for (const delta of committedDeltas) {
+        for (const [stepId, stepVal] of Object.entries(delta)) {
+          (context.steps as RecordValue)[stepId] = stepVal;
+        }
+      }
+      if (branchAbortError !== undefined) throw new Error(branchAbortError);
+
+      const reachedSorted = [...reachedByBranch].sort(([a], [b]) => compareStringsByScalar(a, b));
+      const reachedMap = Object.fromEntries(reachedSorted);
+      const skippedSorted = [...new Set(skippedBranches)].sort(compareStringsByScalar);
+
+      let computedMerge: unknown;
+      if (mode === 'first_completed') {
+        if (reachedByBranch.length === 0) throw new Error('MERGE_NO_REACHABLE_BRANCH');
+        const [winner, winVal] = reachedByBranch[0]!;
+        computedMerge = strictKernelExpr
+          ? { mode: 'first_completed', winner, output: winVal, branches: { [winner]: winVal } }
+          : { branches: [winVal] };
+      } else if (mode === 'n_of') {
+        if (strictKernelExpr && validN === null) throw new Error('INVALID_MERGE');
+        if (validN !== null && reachedByBranch.length < validN) throw new Error('MERGE_QUORUM_NOT_MET');
+        const kept = validN !== null ? reachedByBranch.slice(0, validN) : reachedByBranch;
+        const keptSorted = [...kept].sort(([a], [b]) => compareStringsByScalar(a, b));
+        computedMerge = strictKernelExpr
+          ? {
+              mode: 'n_of',
+              n: validN,
+              completed: kept.map(([name]) => name),
+              branches: Object.fromEntries(keptSorted),
+            }
+          : { branches: kept.map(([, val]) => val) };
+      } else if (mode === 'join_by_key') {
+        if (mergeNode.joinKey === undefined) throw new Error('INVALID_MERGE');
+        const groups = new Map<string, RecordValue>();
+        const priorLoop = context.loop;
+        const priorTrigger = context.trigger;
+        const joinKeyExpr = isRecord(mergeNode.joinKey) && typeof mergeNode.joinKey.$expr === 'string'
+          ? mergeNode.joinKey
+          : null;
+        const joinKeyLabel = typeof mergeNode.joinKey === 'string'
+          ? mergeNode.joinKey
+          : joinKeyExpr ? joinKeyExpr.$expr : '';
+        try {
+          for (const [, branchOut] of reachedSorted) {
+            const entries = Array.isArray(branchOut) ? branchOut : [branchOut];
+            for (const [entryIndex, entry] of entries.entries()) {
+              if (!isRecord(entry)) throw new Error('INVALID_JOIN_RECORD');
+              let rawKey: unknown;
+              if (joinKeyExpr) {
+                context.trigger = entry;
+                context.loop = { item: entry, index: entryIndex };
+                rawKey = resolveVal(joinKeyExpr, context);
+              } else if (typeof mergeNode.joinKey === 'string') {
+                rawKey = readDeepPath(entry, mergeNode.joinKey);
+              } else {
+                throw new Error('INVALID_JOIN_KEY');
+              }
+              if (rawKey === null || rawKey === undefined) throw new Error('INVALID_JOIN_KEY');
+              assertSafeCanonicalKey(rawKey);
+              let taggedKey: string;
+              if (typeof rawKey === 'string') taggedKey = `s:${rawKey}`;
+              else if (typeof rawKey === 'boolean') taggedKey = `b:${rawKey}`;
+              else if (typeof rawKey === 'number') taggedKey = `n:${canonicalizeJson(rawKey)}`;
+              else if (Array.isArray(rawKey)) taggedKey = `a:${canonicalizeJson(rawKey)}`;
+              else taggedKey = `o:${canonicalizeJson(rawKey)}`;
+              const group = groups.get(taggedKey) ?? {};
+              Object.assign(group, entry);
+              groups.set(taggedKey, group);
+            }
+          }
+        } finally {
+          context.loop = priorLoop;
+          context.trigger = priorTrigger;
+        }
+        const sortedGroupKeys = [...groups.keys()].sort(compareStringsByScalar);
+        computedMerge = {
+          mode: 'join_by_key',
+          key: joinKeyLabel,
+          branches: reachedMap,
+          items: sortedGroupKeys.map(k => groups.get(k)!),
+          byKey: Object.fromEntries(sortedGroupKeys.map(k => [k, groups.get(k)!])),
+        };
+      } else {
+        computedMerge = strictKernelExpr
+          ? { mode: 'wait_all_reachable', branches: reachedMap, skipped: skippedSorted }
+          : { branches: reachedByBranch.map(([, val]) => val) };
+      }
+      if (Object.keys(branchErrors).length > 0 && isRecord(computedMerge)) {
+        computedMerge.errors = { ...branchErrors };
+      }
+      return computedMerge;
+    };
+    const walk = async (
+      entryId: string,
+      active: Set<string>,
+      stop: string | undefined,
+      localNodes: Map<string, Node>,
+      localEdges: Edge[],
+    ): Promise<{ reached: boolean; value: unknown }> => {
+      const ordered = orderNodes(entryId, localNodes, localEdges);
+      let last: unknown = null;
+      let mergeInput: unknown = null;
+      for (const node of ordered) {
+        if (!active.has(node.id)) continue;
+        active.delete(node.id);
+        if (stop === node.id) {
+          return { reached: true, value: mergeInput };
+        }
+        if (++count > maxSteps) throw new Error('Simulation step limit exceeded');
+
+        let targetNode = node;
+        let stepPort = 'out';
+        let stepOutput: unknown = null;
+        let stepUsedPin = false;
+        let stepSkippedWrite = false;
+        let stepError: string | undefined;
+
+        if (node.type === 'parallel') {
+          let pair: { mergeNode: Node; sortedBranchEntries: Array<[string, string[]]> } | undefined;
+          try {
+            pair = findMergeForParallel(ordered, localEdges, node);
+          } catch (err) {
+            if (err instanceof UnsafeSimulationData) throw err;
+            stepError = err instanceof Error ? err.message : String(err);
+          }
+          if (pair) {
+            const hasForkPin = Object.hasOwn(pins, node.id);
+            setStep(node, {
+              nodeId: node.id,
+              type: 'parallel',
+              status: 'succeeded',
+              usedPinData: hasForkPin,
+              output: hasForkPin ? pins[node.id] : {},
+            });
+            targetNode = pair.mergeNode;
+            try {
+              const computed = await runParallelMerge(
+                entryId,
+                pair.mergeNode,
+                pair.sortedBranchEntries,
+                localNodes,
+                localEdges,
+              );
+              const hasMergePin = Object.hasOwn(pins, pair.mergeNode.id);
+              stepUsedPin = hasMergePin;
+              stepOutput = hasMergePin ? pins[pair.mergeNode.id] : computed;
+            } catch (err) {
+              if (err instanceof UnsafeSimulationData) throw err;
+              const rawCode = err instanceof Error ? err.message : String(err);
+              stepError = strictKernelExpr ? mapStrictCode(rawCode) : rawCode;
+            }
+          }
+        } else {
+          try {
+            const res = await executeSingleNode(node, localNodes, localEdges);
+            stepPort = res.port;
+            stepOutput = res.output;
+            stepUsedPin = res.usedPin;
+            stepSkippedWrite = res.skippedWrite;
+          } catch (err) {
+            if (err instanceof UnsafeSimulationData) throw err;
+            const rawCode = err instanceof Error ? err.message : String(err);
+            stepError = strictKernelExpr ? mapStrictCode(rawCode) : rawCode;
+          }
+        }
+
+        if (stepError !== undefined) {
+          setStep(targetNode, {
+            nodeId: targetNode.id,
+            type: targetNode.type,
+            status: 'failed',
+            usedPinData: false,
+            error: stepError,
+          });
+          const strategy = isRecord(targetNode.onError) ? targetNode.onError.strategy : undefined;
+          if (!isNonRecoverable(stepError) && strategy === 'route') {
+            stepPort = 'error';
+            stepOutput = null;
+          } else if (!isNonRecoverable(stepError) && strategy === 'continue') {
+            stepPort = targetNode.type === 'for_each' ? 'after_loop' : 'out';
+            stepOutput = null;
+          } else {
+            throw new Error(stepError);
+          }
+        } else {
+          setStep(targetNode, {
+            nodeId: targetNode.id,
+            type: targetNode.type,
+            status: 'succeeded',
+            usedPinData: stepUsedPin,
+            output: stepOutput,
+            ...(stepSkippedWrite ? { skippedWrite: true } : {}),
+          });
+        }
+
+        const activatePort = (p: string) => {
+          for (const edge of localEdges) {
+            if (edge.from !== targetNode.id || edge.port !== p) continue;
+            if (stop === edge.to) mergeInput = stepOutput;
+            active.add(edge.to);
+          }
+        };
+        activatePort(stepPort);
+        if (stepPort === 'after_loop' && targetNode.type === 'for_each') {
+          activatePort('done');
+          activatePort('out');
+        }
+        last = stepOutput;
+      }
+      return { reached: stop === undefined, value: stop === undefined ? last : null };
+    };
+    const initialActive = new Set(outgoing(definition.trigger.id, 'out').map(edge => edge.to));
+    await walk(definition.trigger.id, initialActive, undefined, nodes, edges);
     return result();
   } catch (error) { return result(error instanceof Error ? error.message : String(error)); }
 }

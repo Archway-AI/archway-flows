@@ -1,0 +1,541 @@
+import { canonicalizeJson } from './canonical-json.js';
+
+export const KERNEL_MAX_EXPR_LEN = 2048;
+export const KERNEL_MAX_EXPR_DEPTH = 32;
+export const KERNEL_MAX_EXPR_NODES = 128;
+export const KERNEL_CANONICAL_MAX_BYTES = 16 * 1024 * 1024;
+export const KERNEL_MAX_FILTER_DEPTH = 10;
+export const KERNEL_MAX_FILTER_NODES = 64;
+export const KERNEL_MAX_PATH_SEGMENTS = 8;
+export const KERNEL_MAX_PATH_LEN = 256;
+
+export const KERNEL_EXPR_FUNCTIONS = [
+  'concat',
+  'coalesce',
+  'len',
+  'lower',
+  'upper',
+  'str',
+  'int',
+] as const;
+
+type UnaryFn = 'len' | 'lower' | 'upper' | 'str' | 'int';
+
+type Term =
+  | { kind: 'literal'; value: unknown; rawNumber?: string }
+  | { kind: 'path'; segments: string[] }
+  | { kind: 'concat'; args: Term[] }
+  | { kind: 'coalesce'; args: Term[] }
+  | { kind: 'unary'; fn: UnaryFn; arg: Term };
+
+export interface KernelStepRef {
+  readonly stepId: string;
+  readonly isOutput: boolean;
+  readonly inCoalesce: boolean;
+}
+
+export interface ParsedKernelExpr {
+  readonly root: Term;
+  readonly paths: readonly (readonly string[])[];
+  readonly stepRefs: readonly KernelStepRef[];
+}
+
+const FORBIDDEN_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
+const ID_RE = /^[a-z_][a-z0-9_]{0,62}$/;
+const SEGMENT_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
+
+export function isValidKernelSegment(segment: string): boolean {
+  return segment.length > 0 && segment.length <= 64 && !FORBIDDEN_SEGMENTS.has(segment) && SEGMENT_RE.test(segment);
+}
+
+export function isValidKernelPath(path: unknown): path is string {
+  if (typeof path !== 'string' || path.length === 0 || path.length > KERNEL_MAX_PATH_LEN) return false;
+  const parts = path.split('.');
+  return parts.length <= KERNEL_MAX_PATH_SEGMENTS && parts.every(isValidKernelSegment);
+}
+
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function parseKernelExpr(input: string): ParsedKernelExpr {
+  if (typeof input !== 'string') throw new Error('invalid expression: expected string');
+  let charCount = 0;
+  for (const _ch of input) {
+    if (++charCount > KERNEL_MAX_EXPR_LEN) throw new Error('expression exceeds the length limit');
+  }
+
+  let rest = input;
+  let nodes = 0;
+  const paths: string[][] = [];
+
+  const consume = (ch: string): boolean => {
+    const trimmed = rest.trimStart();
+    if (trimmed.startsWith(ch)) {
+      rest = trimmed.slice(ch.length);
+      return true;
+    }
+    return false;
+  };
+
+  const parseString = (quote: string): Term => {
+    let out = '';
+    let i = 1;
+    while (i < rest.length) {
+      const ch = rest[i]!;
+      if (ch === quote) {
+        rest = rest.slice(i + 1);
+        return { kind: 'literal', value: out };
+      }
+      if (ch === '\\') {
+        const next = rest[i + 1];
+        if (next === 'n') out += '\n';
+        else if (next === 'r') out += '\r';
+        else if (next === 't') out += '\t';
+        else if (next === '\\' || next === '\'' || next === '"') out += next;
+        else throw new Error('invalid expression: invalid escape');
+        i += 2;
+      } else {
+        out += ch;
+        i += 1;
+      }
+    }
+    throw new Error('invalid expression: unterminated string');
+  };
+
+  const parseNumber = (token: string): number => {
+    if (!/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(token)) {
+      throw new Error('invalid expression: invalid number');
+    }
+    const parsed = Number(token);
+    if (!Number.isFinite(parsed)) throw new Error('invalid expression: invalid number');
+    if (!token.includes('.') && !token.includes('e') && !token.includes('E') && token !== '-0') {
+      const big = BigInt(token);
+      if (big < -9223372036854775808n || big > 18446744073709551615n) {
+        throw new Error('invalid expression: integer out of range');
+      }
+    }
+    return parsed;
+  };
+
+  const parsePath = (token: string): Term => {
+    const parts = token.split('.');
+    if (!parts.every(isValidKernelSegment)) {
+      throw new Error('invalid expression: invalid or blocked path segment');
+    }
+    if (parts[0] === 'trigger') {
+      paths.push(parts);
+      return { kind: 'path', segments: parts };
+    }
+    if (parts[0] === 'steps' && parts.length >= 2 && ID_RE.test(parts[1]!)) {
+      paths.push(parts);
+      return { kind: 'path', segments: parts };
+    }
+    if (parts[0] === 'vars' && parts.length >= 2) {
+      paths.push(parts);
+      return { kind: 'path', segments: parts };
+    }
+    if (parts[0] === 'loop' && ((parts[1] === 'item' && parts.length >= 2) || (parts[1] === 'index' && parts.length === 2))) {
+      paths.push(parts);
+      return { kind: 'path', segments: parts };
+    }
+    throw new Error('invalid expression: unknown or incomplete scope');
+  };
+
+  const parseTerm = (depth: number): Term => {
+    if (depth > KERNEL_MAX_EXPR_DEPTH) throw new Error('expression exceeds the depth limit');
+    if (++nodes > KERNEL_MAX_EXPR_NODES) throw new Error('expression exceeds the node count limit');
+    rest = rest.trimStart();
+    if (!rest.length) throw new Error('invalid expression: expected a value');
+    const first = rest[0]!;
+    if (first === '\'' || first === '"') return parseString(first);
+
+    let end = rest.length;
+    for (let i = 0; i < rest.length; i++) {
+      const ch = rest[i]!;
+      if (/\s/.test(ch) || ch === '(' || ch === ')' || ch === ',') {
+        end = i;
+        break;
+      }
+    }
+    const token = rest.slice(0, end);
+    rest = rest.slice(end);
+    if (!token.length) throw new Error('invalid expression: expected a value');
+
+    if (consume('(')) {
+      const firstArg = parseTerm(depth + 1);
+      let term: Term;
+      if (token === 'concat' || token === 'coalesce') {
+        const args = [firstArg];
+        while (consume(',')) {
+          args.push(parseTerm(depth + 1));
+        }
+        term = { kind: token, args };
+      } else if (token === 'len' || token === 'lower' || token === 'upper' || token === 'str' || token === 'int') {
+        term = { kind: 'unary', fn: token, arg: firstArg };
+      } else {
+        throw new Error('invalid expression: unknown function');
+      }
+      if (!consume(')')) throw new Error('invalid expression: expected closing parenthesis');
+      return term;
+    }
+
+    if (token === 'true') return { kind: 'literal', value: true };
+    if (token === 'false') return { kind: 'literal', value: false };
+    if (token === 'null') return { kind: 'literal', value: null };
+    if (token[0] === '-' || (token[0]! >= '0' && token[0]! <= '9')) {
+      const num = parseNumber(token);
+      const isIntLiteral = !token.includes('.') && !token.includes('e') && !token.includes('E') && token !== '-0';
+      return { kind: 'literal', value: num, ...(isIntLiteral ? { rawNumber: token } : {}) };
+    }
+    return parsePath(token);
+  };
+
+  const root = parseTerm(1);
+  if (rest.trim().length > 0) throw new Error('invalid expression: unexpected trailing input');
+  const stepRefs: KernelStepRef[] = [];
+  const collectStepRefs = (term: Term, inCoalesce: boolean): void => {
+    switch (term.kind) {
+      case 'path':
+        if (term.segments[0] === 'steps' && term.segments.length >= 2) {
+          stepRefs.push({
+            stepId: term.segments[1]!,
+            isOutput: term.segments[2] === 'output',
+            inCoalesce,
+          });
+        }
+        return;
+      case 'coalesce':
+        for (const arg of term.args) collectStepRefs(arg, true);
+        return;
+      case 'concat':
+        for (const arg of term.args) collectStepRefs(arg, false);
+        return;
+      case 'unary':
+        collectStepRefs(term.arg, false);
+        return;
+      case 'literal':
+        return;
+    }
+  };
+  collectStepRefs(root, false);
+  return { root, paths, stepRefs };
+}
+
+function kernelLookup(context: unknown, segments: readonly string[]): unknown {
+  let current: unknown = context;
+  for (const key of segments) {
+    if (!isObjectRecord(current) || !Object.hasOwn(current, key)) return null;
+    const desc = Object.getOwnPropertyDescriptor(current, key);
+    if (!desc || !('value' in desc)) return null;
+    current = desc.value;
+    if (current === undefined) return null;
+  }
+  return current === undefined ? null : current;
+}
+
+function assertCanonicalSafeNumbers(value: unknown, depth = 0): void {
+  if (depth > 64) throw new Error('JSON exceeds structural limits');
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || Math.abs(value) > Number.MAX_SAFE_INTEGER || Object.is(value, -0)) {
+      throw new Error('invalid argument: value cannot be represented as canonical JSON');
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) assertCanonicalSafeNumbers(item, depth + 1);
+    return;
+  }
+  if (isObjectRecord(value)) {
+    for (const val of Object.values(value)) assertCanonicalSafeNumbers(val, depth + 1);
+  }
+}
+
+function kernelStringify(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'string') {
+    if (new TextEncoder().encode(value).byteLength > KERNEL_CANONICAL_MAX_BYTES) {
+      throw new Error('expression exceeds the string output limit');
+    }
+    return value;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new Error('invalid argument: value cannot be represented as canonical JSON');
+    if (value === 0) return '0';
+    if (Math.abs(value) > Number.MAX_SAFE_INTEGER) return String(value);
+  }
+  assertCanonicalSafeNumbers(value);
+  const encoded = canonicalizeJson(value);
+  if (new TextEncoder().encode(encoded).byteLength > KERNEL_CANONICAL_MAX_BYTES) {
+    throw new Error('expression exceeds the string output limit');
+  }
+  return encoded;
+}
+
+const I64_MIN = -9223372036854775808n;
+const I64_MAX = 9223372036854775807n;
+
+function kernelIntegerBigInt(value: unknown, rawInt?: string): bigint {
+  if (rawInt !== undefined) {
+    const bi = BigInt(rawInt);
+    if (bi >= I64_MIN && bi <= I64_MAX) return bi;
+    throw new Error('invalid argument: int requires a whole number in i64 range or a boolean');
+  }
+  if (typeof value === 'boolean') return value ? 1n : 0n;
+  if (typeof value === 'number') {
+    if (
+      Number.isFinite(value) &&
+      Math.trunc(value) === value &&
+      value >= -9223372036854775808 &&
+      value < 9223372036854775808
+    ) {
+      return BigInt(Object.is(value, -0) ? 0 : value);
+    }
+    throw new Error('invalid argument: int requires a whole number in i64 range or a boolean');
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    const dot = trimmed.indexOf('.');
+    const whole = dot >= 0 && trimmed.slice(dot + 1).length > 0 && /^0+$/.test(trimmed.slice(dot + 1))
+      ? trimmed.slice(0, dot)
+      : trimmed;
+    if (/^[+-]?\d+$/.test(whole)) {
+      const bi = BigInt(whole);
+      if (bi >= I64_MIN && bi <= I64_MAX) return bi;
+    }
+  }
+  throw new Error('invalid argument: int requires a whole number in i64 range or a boolean');
+}
+
+interface RawEvalResult {
+  readonly value: unknown;
+  readonly rawInt?: string;
+}
+
+function evalTermRaw(term: Term, ctx: unknown): RawEvalResult {
+  switch (term.kind) {
+    case 'literal':
+      return term.rawNumber !== undefined
+        ? { value: term.value, rawInt: term.rawNumber }
+        : { value: term.value };
+    case 'path':
+      return { value: kernelLookup(ctx, term.segments) };
+    case 'coalesce': {
+      for (const arg of term.args) {
+        const res = evalTermRaw(arg, ctx);
+        if (res.value !== null && res.value !== undefined) return res;
+      }
+      return { value: null };
+    }
+    case 'concat': {
+      let out = '';
+      let outBytes = 0;
+      const encoder = new TextEncoder();
+      for (const arg of term.args) {
+        const res = evalTermRaw(arg, ctx);
+        const piece = res.rawInt !== undefined ? res.rawInt : kernelStringify(res.value);
+        const pieceBytes = encoder.encode(piece).byteLength;
+        if (pieceBytes > KERNEL_CANONICAL_MAX_BYTES - outBytes) {
+          throw new Error('expression exceeds the string output limit');
+        }
+        out += piece;
+        outBytes += pieceBytes;
+      }
+      return { value: out };
+    }
+    case 'unary': {
+      const argRes = evalTermRaw(term.arg, ctx);
+      switch (term.fn) {
+        case 'str':
+          return { value: argRes.rawInt !== undefined ? argRes.rawInt : kernelStringify(argRes.value) };
+        case 'len':
+          if (typeof argRes.value === 'string') return { value: [...argRes.value].length };
+          if (Array.isArray(argRes.value)) return { value: argRes.value.length };
+          if (isObjectRecord(argRes.value)) return { value: Object.keys(argRes.value).length };
+          throw new Error('invalid argument: len requires a string, array or object');
+        case 'lower':
+          if (typeof argRes.value !== 'string') throw new Error('invalid argument: lower and upper require a string');
+          return { value: argRes.value.toLowerCase() };
+        case 'upper':
+          if (typeof argRes.value !== 'string') throw new Error('invalid argument: lower and upper require a string');
+          return { value: argRes.value.toUpperCase() };
+        case 'int': {
+          const bi = kernelIntegerBigInt(argRes.value, argRes.rawInt);
+          return { value: Number(bi), rawInt: bi.toString() };
+        }
+      }
+    }
+  }
+}
+
+const SAFE_INT_MIN_BI = -9007199254740991n;
+const SAFE_INT_MAX_BI = 9007199254740991n;
+
+export function evaluateKernelExpr(source: string, context: unknown): unknown {
+  const parsed = parseKernelExpr(source);
+  const res = evalTermRaw(parsed.root, context);
+  if (res.rawInt !== undefined) {
+    const bi = BigInt(res.rawInt);
+    if (bi < SAFE_INT_MIN_BI || bi > SAFE_INT_MAX_BI) {
+      throw new Error('INVALID_CANONICAL_NUMBER: Integer result exceeds safe canonical range');
+    }
+  }
+  assertCanonicalSafeNumbers(res.value);
+  return res.value;
+}
+
+function isKernelScalar(value: unknown): boolean {
+  if (value === null || typeof value === 'boolean') return true;
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (typeof value === 'string') return value.length <= 512;
+  return false;
+}
+
+export function validateKernelFilter(raw: unknown): { ok: true } | { ok: false; error: string } {
+  try {
+    canonicalizeJson(raw);
+  } catch {
+    return { ok: false, error: 'invalid filter shape or operand type' };
+  }
+
+  let count = 0;
+  const check = (node: unknown, depth: number): string | null => {
+    if (depth > KERNEL_MAX_FILTER_DEPTH) return `filter exceeds maximum depth of ${KERNEL_MAX_FILTER_DEPTH}`;
+    if (++count > KERNEL_MAX_FILTER_NODES) return `filter exceeds maximum of ${KERNEL_MAX_FILTER_NODES} nodes`;
+    if (!isObjectRecord(node) || typeof node.op !== 'string') return 'invalid filter shape or operand type';
+    const keys = Object.keys(node);
+    if (keys.some(k => FORBIDDEN_SEGMENTS.has(k))) return 'invalid or blocked filter path';
+    const onlyKeys = (allowed: readonly string[]) => keys.every(k => allowed.includes(k));
+
+    switch (node.op) {
+      case 'and':
+      case 'or': {
+        if (!onlyKeys(['op', 'children']) || !Array.isArray(node.children)) return 'invalid filter shape or operand type';
+        if (node.children.length < 1 || node.children.length > 32) return 'expected 1 to 32 child filters';
+        for (const child of node.children) {
+          const err = check(child, depth + 1);
+          if (err) return err;
+        }
+        return null;
+      }
+      case 'not': {
+        if (!onlyKeys(['op', 'child'])) return 'invalid filter shape or operand type';
+        return check(node.child, depth + 1);
+      }
+      case 'any':
+      case 'all':
+      case 'none': {
+        if (!onlyKeys(['op', 'path', 'where'])) return 'invalid filter shape or operand type';
+        if (!isValidKernelPath(node.path)) return 'invalid or blocked filter path';
+        return check(node.where, depth + 1);
+      }
+      case 'eq':
+      case 'neq': {
+        if (!onlyKeys(['op', 'path', 'value']) || !Object.hasOwn(node, 'value')) return 'invalid filter shape or operand type';
+        if (!isValidKernelPath(node.path)) return 'invalid or blocked filter path';
+        if (!isKernelScalar(node.value)) return 'expected a scalar with at most 512 UTF-16 code units for strings';
+        return null;
+      }
+      case 'in':
+      case 'not_in': {
+        if (!onlyKeys(['op', 'path', 'values']) || !Array.isArray(node.values)) return 'invalid filter shape or operand type';
+        if (!isValidKernelPath(node.path)) return 'invalid or blocked filter path';
+        if (node.values.length < 1 || node.values.length > 64) return 'expected 1 to 64 scalar choices';
+        if (!node.values.every(isKernelScalar)) return 'expected a scalar with at most 512 UTF-16 code units for strings';
+        return null;
+      }
+      case 'gt':
+      case 'gte':
+      case 'lt':
+      case 'lte': {
+        if (!onlyKeys(['op', 'path', 'value']) || typeof node.value !== 'number' || !Number.isFinite(node.value)) {
+          return 'invalid filter shape or operand type';
+        }
+        if (!isValidKernelPath(node.path)) return 'invalid or blocked filter path';
+        return null;
+      }
+      case 'contains':
+      case 'starts_with':
+      case 'ends_with': {
+        if (!onlyKeys(['op', 'path', 'value', 'caseInsensitive']) || typeof node.value !== 'string') {
+          return 'invalid filter shape or operand type';
+        }
+        if (node.caseInsensitive !== undefined && typeof node.caseInsensitive !== 'boolean') {
+          return 'invalid filter shape or operand type';
+        }
+        if (node.value.length > 256) return 'filter text exceeds 256 UTF-16 code units';
+        if (!isValidKernelPath(node.path)) return 'invalid or blocked filter path';
+        return null;
+      }
+      case 'exists': {
+        if (!onlyKeys(['op', 'path', 'value']) || typeof node.value !== 'boolean') {
+          return 'invalid filter shape or operand type';
+        }
+        if (!isValidKernelPath(node.path)) return 'invalid or blocked filter path';
+        return null;
+      }
+      default:
+        return 'invalid filter shape or operand type';
+    }
+  };
+
+  const err = check(raw, 1);
+  return err ? { ok: false, error: err } : { ok: true };
+}
+
+function kernelEquals(actual: unknown, expected: unknown): boolean {
+  if (typeof actual === 'number' && typeof expected === 'number') {
+    return actual === expected;
+  }
+  return actual === expected;
+}
+
+export function evaluateKernelFilter(raw: unknown, context: unknown): boolean {
+  const valid = validateKernelFilter(raw);
+  if (!valid.ok) throw new Error(valid.error);
+
+  const run = (node: Record<string, unknown>, ctx: unknown): boolean => {
+    const op = String(node.op);
+    if (op === 'and') return (node.children as Record<string, unknown>[]).every(child => run(child, ctx));
+    if (op === 'or') return (node.children as Record<string, unknown>[]).some(child => run(child, ctx));
+    if (op === 'not') return !run(node.child as Record<string, unknown>, ctx);
+
+    const actual = kernelLookup(ctx, String(node.path).split('.'));
+    if (op === 'exists') return (actual === null) !== Boolean(node.value);
+    if (op === 'eq') return kernelEquals(actual, node.value);
+    if (op === 'neq') return !kernelEquals(actual, node.value);
+    if (op === 'in') return (node.values as unknown[]).some(v => kernelEquals(actual, v));
+    if (op === 'not_in') return !(node.values as unknown[]).some(v => kernelEquals(actual, v));
+    if (op === 'gt' || op === 'gte' || op === 'lt' || op === 'lte') {
+      if (typeof actual !== 'number' || typeof node.value !== 'number') return false;
+      if (op === 'gt') return actual > node.value;
+      if (op === 'gte') return actual >= node.value;
+      if (op === 'lt') return actual < node.value;
+      return actual <= node.value;
+    }
+    if (op === 'contains' || op === 'starts_with' || op === 'ends_with') {
+      const fold = node.caseInsensitive === true;
+      const needle = fold ? String(node.value).toLowerCase() : String(node.value);
+      if (typeof actual === 'string') {
+        const hay = fold ? actual.toLowerCase() : actual;
+        if (op === 'contains') return hay.includes(needle);
+        if (op === 'starts_with') return hay.startsWith(needle);
+        return hay.endsWith(needle);
+      }
+      if (op === 'contains' && Array.isArray(actual)) {
+        return actual.some(item => typeof item === 'string' && (fold ? item.toLowerCase() : item) === needle);
+      }
+      return false;
+    }
+    if (op === 'any' || op === 'all' || op === 'none') {
+      if (!Array.isArray(actual)) return false;
+      const predicate = node.where as Record<string, unknown>;
+      if (op === 'any') return actual.some(item => run(predicate, item));
+      if (op === 'all') return actual.every(item => run(predicate, item));
+      return !actual.some(item => run(predicate, item));
+    }
+    return false;
+  };
+
+  return run(raw as Record<string, unknown>, context);
+}

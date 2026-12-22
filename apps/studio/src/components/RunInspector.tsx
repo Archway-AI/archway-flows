@@ -5,12 +5,13 @@ import {
   CheckCircle2,
   Clock3,
   ExternalLink,
+  Pin,
   Play,
   RotateCcw,
   XCircle,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { buildActionLedgerUrl, ReplayConflictError } from '../lib/api-client';
+import { buildActionLedgerUrl, FlowsApiError, ReplayConflictError } from '../lib/api-client';
 import type { StudioDataSource, StudioRun, StudioRunStep } from '../lib/types';
 
 interface RunInspectorProps {
@@ -19,11 +20,68 @@ interface RunInspectorProps {
   runId?: string;
   selectedNodeId?: string;
   refreshToken?: number;
+  editable?: boolean;
   onRunChange: (runId: string) => void;
   onNodeChange: (nodeId: string) => void;
   onStepsLoaded?: (steps: StudioRunStep[]) => void;
   onRunDrySimulation?: () => void;
+  onPinOutput?: (nodeId: string, output: unknown) => Promise<void> | void;
   actionLedgerUrl?: string;
+}
+
+const TERMINAL_RUN_STATUSES = new Set([
+  'succeeded',
+  'failed',
+  'cancelled',
+  'timed_out',
+  'start_failed',
+]);
+
+function stepKey(step: Pick<StudioRunStep, 'nodeId' | 'attempt'>): string {
+  return `${step.nodeId}:${step.attempt ?? 1}`;
+}
+
+function stepSelectionKey(step: Pick<StudioRunStep, 'nodeId' | 'attempt'>, index: number): string {
+  return `${stepKey(step)}:${index}`;
+}
+
+function mergeStepUpdate(steps: readonly StudioRunStep[], incoming: StudioRunStep): StudioRunStep[] {
+  const key = stepKey(incoming);
+  const index = steps.findIndex(item => stepKey(item) === key);
+  if (index === -1) {
+    if (incoming.outputCleared) {
+      const cleaned: StudioRunStep = { ...incoming };
+      delete cleaned.output;
+      delete cleaned.outputTruncated;
+      return [...steps, cleaned];
+    }
+    return [...steps, incoming];
+  }
+  const existing = steps[index]!;
+  if (incoming.outputCleared) {
+    const merged: StudioRunStep = { ...existing, ...incoming };
+    delete merged.output;
+    delete merged.outputTruncated;
+    return steps.map((item, i) => (i === index ? merged : item));
+  }
+  if (incoming.outputTruncated) {
+    const merged: StudioRunStep = { ...existing, ...incoming };
+    delete merged.output;
+    delete merged.outputCleared;
+    return steps.map((item, i) => (i === index ? merged : item));
+  }
+  const merged: StudioRunStep = {
+    ...existing,
+    ...incoming,
+    ...(incoming.output === undefined && existing.output !== undefined
+      ? { output: existing.output }
+      : {}),
+  };
+  if (incoming.output !== undefined) {
+    delete merged.outputCleared;
+    delete merged.outputTruncated;
+  }
+  return steps.map((item, i) => (i === index ? merged : item));
 }
 
 interface DiffLine {
@@ -54,17 +112,24 @@ export function RunInspector({
   runId,
   selectedNodeId,
   refreshToken = 0,
+  editable,
   onRunChange,
   onNodeChange,
   onStepsLoaded,
   onRunDrySimulation,
+  onPinOutput,
   actionLedgerUrl,
 }: RunInspectorProps) {
   const [runs, setRuns] = useState<StudioRun[]>([]);
   const [steps, setSteps] = useState<StudioRunStep[]>([]);
-  const [selectedStepNode, setSelectedStepNode] = useState('');
+  const [verifiedRunId, setVerifiedRunId] = useState('');
+  const [selectedStepKey, setSelectedStepKey] = useState('');
   const [viewMode, setViewMode] = useState<'io' | 'diff'>('io');
   const [loading, setLoading] = useState(true);
+  const [streamState, setStreamState] = useState<'idle' | 'live' | 'reconnecting'>('idle');
+  const [streamEpoch, setStreamEpoch] = useState(0);
+  const [pinning, setPinning] = useState(false);
+  const [pinNotice, setPinNotice] = useState('');
   const [replaying, setReplaying] = useState(false);
   const [replayNotice, setReplayNotice] = useState('');
   const [error, setError] = useState('');
@@ -76,36 +141,99 @@ export function RunInspector({
   const dialogRef = useRef<HTMLDivElement>(null);
   const onRunChangeRef = useRef(onRunChange);
   const onStepsLoadedRef = useRef(onStepsLoaded);
+  const stepsRef = useRef<StudioRunStep[]>([]);
+  const reconnectAttemptRef = useRef(0);
+  const liveStepSeqRef = useRef(0);
+  const liveRunSeqRef = useRef(0);
   onRunChangeRef.current = onRunChange;
   onStepsLoadedRef.current = onStepsLoaded;
+  stepsRef.current = steps;
 
   useEffect(() => {
     let live = true;
+    const seqAtStart = liveStepSeqRef.current;
+    const runSeqAtStart = liveRunSeqRef.current;
     setLoading(true);
     setError('');
     setBlocked([]);
     setConfirmOverride(false);
+    setVerifiedRunId('');
+    stepsRef.current = [];
+    setSteps([]);
+    onStepsLoadedRef.current?.([]);
+    setSelectedStepKey('');
     Promise.all([
       dataSource.listRuns({ flow: flowSlug }),
       runId ? dataSource.getRunSteps(runId) : Promise.resolve([]),
     ])
-      .then(([list, detail]) => {
+      .then(async ([list, detail]) => {
         if (!live) return;
-        setRuns(list);
-        setSteps(detail);
-        onStepsLoadedRef.current?.(detail);
+        let fetchedMissingRun: StudioRun | null = null;
+        let ownershipFailure: string | null = null;
+        if (runId && !list.some(item => item.id === runId)) {
+          try {
+            const fetched = await dataSource.getRun(runId);
+            if (!fetched || typeof fetched.flowSlug !== 'string' || !fetched.flowSlug.trim()) {
+              ownershipFailure = 'Unable to verify run ownership for this flow.';
+            } else if (fetched.flowSlug !== flowSlug) {
+              ownershipFailure = 'Run belongs to another flow.';
+            } else {
+              fetchedMissingRun = fetched;
+            }
+          } catch {
+            ownershipFailure = 'Unable to verify run ownership for this flow.';
+          }
+        }
+        if (!live) return;
+        if (ownershipFailure) {
+          setRuns(list);
+          setVerifiedRunId('');
+          stepsRef.current = [];
+          setSteps([]);
+          onStepsLoadedRef.current?.([]);
+          setSelectedStepKey('');
+          setError(ownershipFailure);
+          return;
+        }
+        const canonicalRunId = fetchedMissingRun?.id ?? runId;
+        if (fetchedMissingRun && runId && fetchedMissingRun.id !== runId) {
+          onRunChangeRef.current(fetchedMissingRun.id);
+        }
+        setRuns(prev => {
+          if (!canonicalRunId) return list;
+          const liveRun = prev.find(item => item.id === canonicalRunId || item.id === runId);
+          const inList = list.some(item => item.id === canonicalRunId);
+          if (!inList) {
+            const seed = liveRun ?? fetchedMissingRun;
+            return seed ? [seed, ...list] : list;
+          }
+          if (!liveRun || liveRunSeqRef.current === runSeqAtStart) return list;
+          return list.map(item => (item.id === canonicalRunId ? { ...item, ...liveRun, flowSlug: liveRun.flowSlug || item.flowSlug } : item));
+        });
+        setVerifiedRunId(canonicalRunId ?? '');
+        if (liveStepSeqRef.current === seqAtStart) {
+          stepsRef.current = detail;
+          setSteps(detail);
+          onStepsLoadedRef.current?.(detail);
+          setSelectedStepKey(current => {
+            if (current && detail.some((entry, idx) => stepSelectionKey(entry, idx) === current)) {
+              return current;
+            }
+            const latestIdx = detail.length - 1;
+            return latestIdx >= 0 ? stepSelectionKey(detail[latestIdx]!, latestIdx) : '';
+          });
+        }
         if (!runId && list[0]) {
           onRunChangeRef.current(list[0].id);
         }
-        setSelectedStepNode(current => {
-          if (current && detail.some(step => step.nodeId === current)) {
-            return current;
-          }
-          return detail[0]?.nodeId ?? '';
-        });
       })
       .catch((reason: unknown) => {
         if (live) {
+          setVerifiedRunId('');
+          stepsRef.current = [];
+          setSteps([]);
+          onStepsLoadedRef.current?.([]);
+          setSelectedStepKey('');
           setError(reason instanceof Error ? reason.message : 'Unable to load runs');
         }
       })
@@ -118,9 +246,17 @@ export function RunInspector({
   }, [dataSource, flowSlug, runId, revision, refreshToken]);
 
   useEffect(() => {
-    if (selectedNodeId && steps.some(step => step.nodeId === selectedNodeId)) {
-      setSelectedStepNode(selectedNodeId);
-    }
+    if (!selectedNodeId) return;
+    setSelectedStepKey(current => {
+      const existing = steps.find((entry, idx) => stepSelectionKey(entry, idx) === current);
+      if (existing?.nodeId === selectedNodeId) return current;
+      for (let idx = steps.length - 1; idx >= 0; idx -= 1) {
+        if (steps[idx]?.nodeId === selectedNodeId) {
+          return stepSelectionKey(steps[idx]!, idx);
+        }
+      }
+      return current;
+    });
   }, [selectedNodeId, steps]);
 
   useEffect(() => {
@@ -148,7 +284,101 @@ export function RunInspector({
   }, [confirmOverride]);
 
   const activeRun = runs.find(item => item.id === runId);
-  const step = steps.find(entry => entry.nodeId === selectedStepNode);
+  const runVerified = Boolean(runId && verifiedRunId === runId);
+  const [streamingRunId, setStreamingRunId] = useState<string | null>(null);
+  const wantsStreamStart = Boolean(
+    runVerified &&
+      activeRun &&
+      !activeRun.dryRun &&
+      !TERMINAL_RUN_STATUSES.has(activeRun.status) &&
+      dataSource.subscribeRunStream,
+  );
+  const shouldStream = Boolean(
+    runVerified &&
+      activeRun &&
+      !activeRun.dryRun &&
+      dataSource.subscribeRunStream &&
+      (wantsStreamStart || streamingRunId === runId),
+  );
+
+  useEffect(() => {
+    reconnectAttemptRef.current = 0;
+    setStreamingRunId(null);
+  }, [runId]);
+
+  useEffect(() => {
+    if (!shouldStream || !runId || !dataSource.subscribeRunStream) {
+      setStreamState('idle');
+      return;
+    }
+    setStreamingRunId(runId);
+    let active = true;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    setStreamState('live');
+
+    const scheduleReconnect = (retryAfterSec?: number) => {
+      if (!active) return;
+      const attempt = reconnectAttemptRef.current++;
+      const backoffMs = Math.min(15_000, 1000 * 2 ** Math.min(attempt, 4));
+      const delayMs = retryAfterSec !== undefined ? Math.max(backoffMs, Math.min(retryAfterSec * 1000, 60_000)) : backoffMs;
+      setStreamState('reconnecting');
+      reconnectTimer = setTimeout(() => {
+        if (active) setStreamEpoch(epoch => epoch + 1);
+      }, delayMs);
+    };
+
+    const unsubscribe = dataSource.subscribeRunStream(runId, {
+      onSnapshot(runUpdate, snapshotSteps) {
+        if (!active) return;
+        if (runUpdate.flowSlug && runUpdate.flowSlug !== flowSlug) return;
+        liveStepSeqRef.current += 1;
+        liveRunSeqRef.current += 1;
+        reconnectAttemptRef.current = 0;
+        setStreamState('live');
+        setRuns(prev => prev.map(item => (item.id === runId ? { ...item, ...runUpdate, flowSlug: runUpdate.flowSlug || item.flowSlug } : item)));
+        stepsRef.current = snapshotSteps;
+        setSteps(snapshotSteps);
+        onStepsLoadedRef.current?.(snapshotSteps);
+      },
+      onStep(stepUpdate) {
+        if (!active) return;
+        liveStepSeqRef.current += 1;
+        const nextSteps = mergeStepUpdate(stepsRef.current, stepUpdate);
+        stepsRef.current = nextSteps;
+        setSteps(nextSteps);
+        onStepsLoadedRef.current?.(nextSteps);
+      },
+      onStatus(runUpdate) {
+        if (!active) return;
+        liveRunSeqRef.current += 1;
+        setRuns(prev => prev.map(item => (item.id === runId ? { ...item, ...runUpdate, flowSlug: runUpdate.flowSlug || item.flowSlug } : item)));
+      },
+      onDone(reason) {
+        if (!active) return;
+        if (reason === 'terminal' || reason === 'not_found') {
+          setStreamingRunId(current => (current === runId ? null : current));
+          setStreamState('idle');
+        } else {
+          scheduleReconnect();
+        }
+      },
+      onError(err) {
+        const retrySec = err instanceof FlowsApiError ? err.retryAfterSec : undefined;
+        scheduleReconnect(retrySec);
+      },
+    });
+    return () => {
+      active = false;
+      if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+      setStreamState('idle');
+      unsubscribe();
+    };
+  }, [dataSource, runId, shouldStream, streamEpoch]);
+
+  const step = runVerified
+    ? steps.find((entry, idx) => stepSelectionKey(entry, idx) === selectedStepKey)
+    : undefined;
+  const selectedStepNode = step?.nodeId ?? '';
   const diffLines = useMemo(
     () => (step ? buildJsonDiff(step.input, step.output) : []),
     [step],
@@ -159,7 +389,7 @@ export function RunInspector({
       : null;
 
   async function replay(overridePolicy: boolean) {
-    if (!runId || !selectedStepNode) return;
+    if (!runVerified || !runId || !selectedStepNode) return;
     setError('');
     setReplayNotice('');
     setReplaying(true);
@@ -178,6 +408,20 @@ export function RunInspector({
       }
     } finally {
       setReplaying(false);
+    }
+  }
+
+  async function handlePinOutput() {
+    if (!runVerified || !step || !onPinOutput || step.output === undefined || step.output === null) return;
+    setPinning(true);
+    setPinNotice('');
+    try {
+      await onPinOutput(step.nodeId, step.output);
+      setPinNotice(`Pinned output for ${step.nodeId}.`);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Unable to pin output');
+    } finally {
+      setPinning(false);
     }
   }
 
@@ -249,7 +493,19 @@ export function RunInspector({
     <aside className="studio-inspector studio-panel" aria-label="Run trace inspector">
       <div className="studio-panel-header">
         <h2>Run trace</h2>
-        <span className="studio-count mono">{runs.length}</span>
+        <div className="studio-toolbar-group">
+          {streamState === 'live' && (
+            <span className="studio-live-badge mono" role="status">
+              Live
+            </span>
+          )}
+          {streamState === 'reconnecting' && (
+            <span className="studio-live-badge mono" role="status">
+              Reconnecting
+            </span>
+          )}
+          <span className="studio-count mono">{runs.length}</span>
+        </div>
       </div>
 
       <div className="studio-inspector-section">
@@ -364,20 +620,24 @@ export function RunInspector({
                   ) : (
                     <Clock3 size={14} aria-hidden="true" />
                   );
+                const key = stepSelectionKey(entry, index);
                 return (
-                  <li key={`${entry.nodeId}-${index}`}>
+                  <li key={key}>
                     <button
                       type="button"
                       className="studio-step-btn"
-                      aria-pressed={entry.nodeId === selectedStepNode}
+                      aria-pressed={key === selectedStepKey}
                       onClick={() => {
-                        setSelectedStepNode(entry.nodeId);
+                        setSelectedStepKey(key);
                         onNodeChange(entry.nodeId);
                       }}
                     >
                       <span className="studio-step-name">
                         {icon}
-                        <strong className="mono">{entry.nodeId}</strong>
+                        <strong className="mono">
+                          {entry.nodeId}
+                          {entry.attempt && entry.attempt > 1 ? ` #${entry.attempt}` : ''}
+                        </strong>
                       </span>
                       <span className="studio-step-meta mono">
                         {entry.status.replaceAll('_', ' ')}
@@ -453,33 +713,61 @@ export function RunInspector({
               </div>
               <div className="studio-json-block">
                 <span className="studio-field-label">Output</span>
-                <pre className="studio-pre mono">{JSON.stringify(step.output ?? null, null, 2)}</pre>
+                {step.outputTruncated && step.output === undefined ? (
+                  <p className="studio-muted">Output omitted (exceeds size limit).</p>
+                ) : (
+                  <pre className="studio-pre mono">{JSON.stringify(step.output ?? null, null, 2)}</pre>
+                )}
               </div>
             </>
           ) : (
             <div className="studio-json-block">
               <span className="studio-field-label">Input to output diff</span>
-              <pre className="studio-pre studio-diff mono">
-                {diffLines.map((line, index) => (
-                  <span key={index} className={`studio-diff-line is-${line.kind}`}>
-                    {line.kind === 'removed' ? '- ' : line.kind === 'added' ? '+ ' : '  '}
-                    {line.text}
-                    {'\n'}
-                  </span>
-                ))}
-              </pre>
+              {step.outputTruncated && step.output === undefined ? (
+                <p className="studio-muted">Diff unavailable because output exceeded the size limit and was omitted.</p>
+              ) : (
+                <pre className="studio-pre studio-diff mono">
+                  {diffLines.map((line, index) => (
+                    <span key={index} className={`studio-diff-line is-${line.kind}`}>
+                      {line.kind === 'removed' ? '- ' : line.kind === 'added' ? '+ ' : '  '}
+                      {line.text}
+                      {'\n'}
+                    </span>
+                  ))}
+                </pre>
+              )}
             </div>
           )}
 
-          <button
-            type="button"
-            className="studio-button"
-            disabled={replaying}
-            onClick={() => void replay(false)}
-          >
-            <RotateCcw size={14} aria-hidden="true" />
-            <span>{replaying ? 'Replaying' : 'Replay from this step'}</span>
-          </button>
+          {pinNotice && (
+            <p className="studio-notice" role="status">
+              {pinNotice}
+            </p>
+          )}
+
+          <div className="studio-toolbar-group">
+            {onPinOutput && (
+              <button
+                type="button"
+                className="studio-button"
+                disabled={pinning || editable === false || step.output === undefined || step.output === null}
+                title={step.output === undefined || step.output === null ? 'Null or absent step outputs cannot be pinned as fixtures' : undefined}
+                onClick={() => void handlePinOutput()}
+              >
+                <Pin size={14} aria-hidden="true" />
+                <span>{pinning ? 'Pinning' : 'Pin this output'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="studio-button"
+              disabled={replaying}
+              onClick={() => void replay(false)}
+            >
+              <RotateCcw size={14} aria-hidden="true" />
+              <span>{replaying ? 'Replaying' : 'Replay from this step'}</span>
+            </button>
+          </div>
         </section>
       )}
     </aside>

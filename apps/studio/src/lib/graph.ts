@@ -9,11 +9,35 @@ export function getOutputPortsForNode(node: StudioNode, usedPorts: readonly stri
     case 'branch': ports = ['true', 'false']; break;
     case 'approval': ports = ['approved', 'rejected', 'expired']; break;
     case 'hold_until': ports = ['matched', 'timeout']; break;
-    case 'switch': ports = [...(Array.isArray(node.cases) ? node.cases.flatMap((entry: unknown) => typeof entry === 'string' ? [entry] : entry && typeof entry === 'object' && typeof (entry as { port?: unknown }).port === 'string' ? [(entry as { port: string }).port] : []) : []), 'default']; break;
-    case 'parallel': ports = ['out', ...(Array.isArray(node.branches) ? node.branches.filter((branch): branch is string => typeof branch === 'string') : [])]; break;
+    case 'switch': ports = [...(Array.isArray(node.cases) ? node.cases.flatMap((entry: unknown) => {
+      if (typeof entry === 'string') return [entry];
+      if (!entry || typeof entry !== 'object') return [];
+      const rec = entry as { port?: unknown; name?: unknown };
+      if (typeof rec.port === 'string') return [rec.port];
+      if (typeof rec.name === 'string') return [rec.name];
+      return [];
+    }) : []), 'default']; break;
+    case 'parallel': {
+      if (Array.isArray(node.branches)) {
+        ports = node.branches.flatMap((branch: unknown) => {
+          if (typeof branch === 'string') return [branch];
+          if (branch && typeof branch === 'object' && !Array.isArray(branch)) {
+            const rec = branch as { name?: unknown; port?: unknown };
+            if (typeof rec.name === 'string') return [rec.name];
+            if (typeof rec.port === 'string') return [rec.port];
+          }
+          return [];
+        });
+      } else {
+        const implicitBranchPorts = usedPorts.filter(
+          port => typeof port === 'string' && port.startsWith('branch_') && port.length > 'branch_'.length,
+        );
+        ports = implicitBranchPorts.length > 0 ? implicitBranchPorts : ['out'];
+      }
+      break;
+    }
     case 'for_each': {
-      ports = ['item', 'after_loop'];
-      if (node.body !== undefined || usedPorts.includes('body')) ports.push('body');
+      ports = ['item', 'done', 'after_loop'];
       if (usedPorts.includes('out')) ports.push('out');
       break;
     }
@@ -136,8 +160,11 @@ export function isValidPortConnection(connection: Connection, flow: StudioFlow):
   const source = [flow.trigger, ...flow.nodes].find(node => node.id === connection.source);
   const port = connection.sourceHandle ?? 'out';
   if (!source) return false;
+  const usedPorts = flow.edges
+    .filter(edge => edge.from === connection.source && typeof edge.port === 'string')
+    .map(edge => edge.port);
   const allowed = source.type === 'for_each'
-    ? [...new Set([...getOutputPortsForNode(source), 'body', 'out'])]
-    : getOutputPortsForNode(source);
+    ? [...new Set([...getOutputPortsForNode(source, usedPorts), 'done', 'out'])]
+    : getOutputPortsForNode(source, usedPorts);
   return allowed.includes(port) && !flow.edges.some(edge => edge.from === connection.source && edge.port === port && edge.to === connection.target);
 }

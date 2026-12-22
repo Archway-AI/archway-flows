@@ -44,7 +44,7 @@ export function validateFilterAst(input: unknown): boolean {
       return Object.hasOwn(v, 'value');
     }
     if (!allowedKeys(v, ['op', 'path', 'value'])) return false;
-    if (v.op === 'exists') return v.value === undefined || typeof v.value === 'boolean';
+    if (v.op === 'exists') return typeof v.value === 'boolean';
     return Object.hasOwn(v, 'value');
   };
   return visit(input, 1);
@@ -53,7 +53,7 @@ export function readPath(input: unknown, path: string): unknown {
   if (!safePath(path)) return undefined;
   let current: unknown = input;
   for (const key of path.split('.')) {
-    if (current === null || typeof current !== 'object' || !Object.hasOwn(current, key)) return undefined;
+    if (current === null || typeof current !== 'object' || Array.isArray(current) || !Object.hasOwn(current, key)) return undefined;
     const descriptor = Object.getOwnPropertyDescriptor(current, key);
     if (!descriptor || !('value' in descriptor)) return undefined;
     current = descriptor.value;
@@ -66,7 +66,8 @@ export function evaluateFilter(input: unknown, data: unknown): boolean {
     if (node.op === 'and') return node.children.every(c => run(c, context));
     if (node.op === 'or') return node.children.some(c => run(c, context));
     if (node.op === 'not') return !run(node.child, context);
-    const actual = readPath(context, node.path);
+    const rawActual = readPath(context, node.path);
+    const actual = rawActual === undefined ? null : rawActual;
     if (node.op === 'any' || node.op === 'all' || node.op === 'none') {
       if (!Array.isArray(actual)) return false;
       if (node.op === 'any') return actual.some(item => run(node.where, item));
@@ -85,7 +86,7 @@ export function evaluateFilter(input: unknown, data: unknown): boolean {
         const list = node.values ?? expected;
         return Array.isArray(list) && !list.includes(actual);
       }
-      case 'exists': return (actual !== undefined && actual !== null) === (expected !== false);
+      case 'exists': return (actual !== null) === (expected !== false);
       case 'contains': {
         if (Array.isArray(actual)) {
           if (node.caseInsensitive && typeof expected === 'string') {

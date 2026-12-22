@@ -1,7 +1,7 @@
 import { canonicalizeJson, scanRawSecrets, sha256Hex, simulateFlowDryRun, validateFlowDefinition } from '@archwayai/flows-config';
-import { BUILTIN_ESTATE_MANIFESTS, listFlowTemplates, type ExtensionManifest } from '@archwayai/flows-extensions';
+import { BUILTIN_ESTATE_MANIFESTS, generateSchemaLockedFlowDraft, listFlowTemplates, type ExtensionManifest } from '@archwayai/flows-extensions';
 import { ensureBrowserBuffer } from './browser-shims/ensure-buffer';
-import type { StudioDataSource, StudioFlow, StudioFlowVersion, StudioRun, StudioRunStep } from './types';
+import type { StudioCopilotDraftRequest, StudioCopilotDraftResponse, StudioDataSource, StudioFlow, StudioFlowVersion, StudioRun, StudioRunStep } from './types';
 
 ensureBrowserBuffer();
 const templates = listFlowTemplates();
@@ -43,7 +43,7 @@ export function createStandaloneDataSource(): StudioDataSource {
       const selected = versionId ? (versions.get(slug) ?? []).find(v => v.id === versionId) : undefined;
       if (versionId && !selected) throw new Error('Version not found');
       const definition = selected?.definition ?? current;
-      const validation = validateFlowDefinition(definition);
+      const validation = validateFlowDefinition(definition, { strict: true });
       if (!validation.ok) throw new Error(`Cannot publish invalid flow: ${validation.findings.map(f => f.message).join('; ')}`);
       if (!selected) save(current);
       const saved = versions.get(slug) ?? [];
@@ -54,10 +54,15 @@ export function createStandaloneDataSource(): StudioDataSource {
     async setPinData(slug, nodeId, payload) {
       if (['__proto__', 'constructor', 'prototype'].includes(nodeId)) throw new Error('Reserved node ID');
       const flow = get(slug);
-      if (nodeId !== flow.trigger.id && !flow.nodes.some(node => node.id === nodeId)) throw new Error('Node not found');
-      if (payload !== null && scanRawSecrets(payload).length) throw new Error('Raw secrets are forbidden in pin data');
       const pinData = { ...flow.pinData };
-      if (payload === null) delete pinData[nodeId]; else Object.defineProperty(pinData, nodeId, { value: structuredClone(payload), writable: true, enumerable: true, configurable: true });
+      if (payload === null) {
+        delete pinData[nodeId];
+        flows.set(slug, { ...flow, pinData });
+        return;
+      }
+      if (nodeId !== flow.trigger.id && !flow.nodes.some(node => node.id === nodeId)) throw new Error('Node not found');
+      if (scanRawSecrets(payload).length) throw new Error('Raw secrets are forbidden in pin data');
+      Object.defineProperty(pinData, nodeId, { value: structuredClone(payload), writable: true, enumerable: true, configurable: true });
       flows.set(slug, { ...flow, pinData });
     },
     async listRuns(filters = {}) { return structuredClone([...runs.values()].filter(item => (!filters.flow || item.flowSlug === filters.flow) && (!filters.status || item.status === filters.status)).reverse()); },
@@ -65,10 +70,20 @@ export function createStandaloneDataSource(): StudioDataSource {
     async getRunSteps(id) { return structuredClone(run(id).steps ?? []); },
     async replayRun() { throw new Error('Step replay requires a connected Flows API'); },
     async simulateFlow(slug) {
-      const started = new Date(); const result = await simulateFlowDryRun(get(slug)); const finished = new Date();
+      const started = new Date(); const result = await simulateFlowDryRun(get(slug), { strictKernelExpr: true }); const finished = new Date();
       const steps: StudioRunStep[] = result.steps.map(step => ({ ...step }));
       const value: StudioRun = { id: `dry-run-${++sequence}`, flowSlug: slug, status: result.finalStatus, startedAt: started.toISOString(), finishedAt: finished.toISOString(), durationMs: finished.getTime() - started.getTime(), dryRun: true, executedExternalWrites: result.executedExternalWrites, steps, ...(result.webhookResponse ? { webhookResponse: result.webhookResponse } : {}), ...(result.error ? { errorSummary: result.error } : {}) };
       runs.set(value.id, value); return structuredClone(value);
+    },
+    async draftWithCopilot(request: StudioCopilotDraftRequest): Promise<StudioCopilotDraftResponse> {
+      const result = await generateSchemaLockedFlowDraft(request, {
+        manifests: BUILTIN_ESTATE_MANIFESTS as unknown as ExtensionManifest[],
+      });
+      if (!result.ok) throw new Error(result.error);
+      return {
+        ...result,
+        definition: result.definition as unknown as StudioFlow,
+      };
     },
     async listExtensions() { return structuredClone(BUILTIN_ESTATE_MANIFESTS) as unknown as ExtensionManifest[]; },
   };

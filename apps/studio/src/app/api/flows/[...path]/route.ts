@@ -1,29 +1,10 @@
 import { NextRequest } from 'next/server';
+import { checkSameOriginRequest } from '../../../../lib/request-guard';
+
+export const dynamic = 'force-dynamic';
+export const runtime = 'nodejs';
 
 const SAFE_SEGMENT = /^[A-Za-z0-9_.:-]{1,128}$/;
-
-function isLoopbackHost(hostHeader: string): boolean {
-  const lower = hostHeader.trim().toLowerCase();
-  return (
-    lower === 'localhost' ||
-    /^localhost:\d{1,5}$/.test(lower) ||
-    lower === '127.0.0.1' ||
-    /^127\.0\.0\.1:\d{1,5}$/.test(lower) ||
-    lower === '[::1]' ||
-    /^\[::1\]:\d{1,5}$/.test(lower)
-  );
-}
-
-function isAllowedHost(hostHeader: string | null): boolean {
-  if (!hostHeader || !hostHeader.trim()) return false;
-  const trimmed = hostHeader.trim().toLowerCase();
-  if (isLoopbackHost(trimmed)) return true;
-  const configured = (process.env.ARCHWAY_FLOWS_STUDIO_ALLOWED_HOSTS ?? '')
-    .split(',')
-    .map(entry => entry.trim().toLowerCase())
-    .filter(Boolean);
-  return configured.includes(trimmed);
-}
 
 function isAllowedUpstreamRoute(method: string, segments: readonly string[]): boolean {
   if (segments.length < 2 || segments[0] !== 'v1') return false;
@@ -40,10 +21,11 @@ function isAllowedUpstreamRoute(method: string, segments: readonly string[]): bo
   if (resource === 'runs') {
     if (segments.length === 2) return method === 'GET';
     if (segments.length === 3 && id) return method === 'GET';
-    if (segments.length === 4 && id && sub === 'steps') return method === 'GET';
+    if (segments.length === 4 && id && (sub === 'steps' || sub === 'stream')) return method === 'GET';
     if (segments.length === 4 && id && sub === 'replay') return method === 'POST';
     return false;
   }
+  if (resource === 'copilot' && segments.length === 3 && id === 'draft') return method === 'POST';
   if (resource === 'extensions' && segments.length === 2) return method === 'GET';
   if (resource === 'config' && segments.length === 3) {
     if (id === 'export') return method === 'GET';
@@ -57,26 +39,15 @@ async function proxyRequest(
   request: NextRequest,
   context: { params: Promise<{ path: string[] }> },
 ): Promise<Response> {
-  const host = request.headers.get('host');
-  if (!isAllowedHost(host)) {
-    return Response.json({ ok: false, error: 'forbidden_host' }, { status: 403 });
-  }
-  const secFetchSite = request.headers.get('sec-fetch-site')?.trim().toLowerCase();
-  if (secFetchSite && secFetchSite !== 'same-origin') {
-    return Response.json({ ok: false, error: 'cross_origin_forbidden' }, { status: 403 });
-  }
-  const origin = request.headers.get('origin')?.trim();
-  if (origin) {
-    let originHost: string;
-    try {
-      originHost = new URL(origin).host.toLowerCase();
-    } catch {
-      return Response.json({ ok: false, error: 'invalid_origin' }, { status: 403 });
-    }
-    if (originHost !== host!.trim().toLowerCase()) {
-      return Response.json({ ok: false, error: 'cross_origin_forbidden' }, { status: 403 });
-    }
-  }
+  const incomingAuth = request.headers.get('authorization')?.trim();
+  const hasCallerBearer = Boolean(incomingAuth?.toLowerCase().startsWith('bearer '));
+  const singleTenantFallback = process.env.ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY === '1';
+  const isStateChanging = request.method === 'POST' || request.method === 'PUT' || request.method === 'DELETE';
+  const requireSameOriginHeader = isStateChanging;
+
+  const originFailure = checkSameOriginRequest(request.headers, { requireSameOriginHeader });
+  if (originFailure) return originFailure;
+
   if (request.method === 'POST' || request.method === 'PUT') {
     const ct = request.headers.get('content-type')?.trim().toLowerCase() ?? '';
     if (!ct.startsWith('application/json')) {
@@ -103,11 +74,9 @@ async function proxyRequest(
     return Response.json({ ok: false, error: 'forbidden_proxy_route' }, { status: 403 });
   }
 
-  const incomingAuth = request.headers.get('authorization')?.trim();
-  const singleTenantFallback = process.env.ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY === '1';
   const serverToken = singleTenantFallback ? process.env.ARCHWAY_FLOWS_TOKEN?.trim() : undefined;
-  const effectiveAuth = incomingAuth?.toLowerCase().startsWith('bearer ')
-    ? incomingAuth
+  const effectiveAuth = hasCallerBearer
+    ? incomingAuth!
     : serverToken
       ? `Bearer ${serverToken}`
       : null;
@@ -122,8 +91,15 @@ async function proxyRequest(
     target.searchParams.append(key, value);
   });
 
+  const isSseRoute =
+    request.method === 'GET' &&
+    path.length === 4 &&
+    path[0] === 'v1' &&
+    path[1] === 'runs' &&
+    path[3] === 'stream';
+
   const headers = new Headers({
-    Accept: 'application/json',
+    Accept: isSseRoute ? 'text/event-stream' : 'application/json',
     Authorization: effectiveAuth,
   });
   const contentType = request.headers.get('content-type');
@@ -136,13 +112,32 @@ async function proxyRequest(
       method: request.method,
       headers,
       redirect: 'manual',
+      signal: request.signal,
       ...(body !== undefined ? { body } : {}),
     });
-    const text = await upstream.text();
+    const upstreamContentType = upstream.headers.get('content-type') ?? 'application/json';
+    const retryAfter = upstream.headers.get('retry-after');
+    if (isSseRoute && upstream.ok && upstreamContentType.toLowerCase().includes('text/event-stream') && upstream.body) {
+      return new Response(upstream.body, {
+        status: upstream.status,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          'Connection': 'keep-alive',
+          'X-Accel-Buffering': 'no',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
+    }
     const outHeaders = new Headers({
-      'Content-Type': upstream.headers.get('content-type') ?? 'application/json',
+      'Content-Type': upstreamContentType,
       'X-Content-Type-Options': 'nosniff',
     });
+    if (retryAfter) outHeaders.set('Retry-After', retryAfter);
+    if (upstream.body) {
+      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+    const text = await upstream.text();
     return new Response(text, { status: upstream.status, headers: outHeaders });
   } catch {
     return Response.json({ ok: false, error: 'upstream_unavailable' }, { status: 502 });

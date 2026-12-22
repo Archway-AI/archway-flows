@@ -8,11 +8,21 @@ import {
   exportFlowsConfig, planApply, scanRawSecrets, simulateFlowDryRun, SECRET_REF_RE,
 } from '@archwayai/flows-config';
 import type { FlowDefinition, FlowValidatorPort, FlowsConfigResources } from '@archwayai/flows-config';
-import { createEstateExtensionRegistry, handleFlowMcpJsonRpc, type ConsoleAuthSuccess, type ExtensionRegistry, type PublishedFlowRecord } from '@archwayai/flows-extensions';
+import {
+  COPILOT_PROFILE_RE,
+  createEstateExtensionRegistry,
+  generateSchemaLockedFlowDraft,
+  handleFlowMcpJsonRpc,
+  type ConsoleAuthSuccess,
+  type CopilotProvider,
+  type ExtensionRegistry,
+  type PinnedConnectToolDescriptor,
+  type PublishedFlowRecord,
+} from '@archwayai/flows-extensions';
 import { bearer } from './auth.js';
 import type { AuthIdentity, AuthResolver } from './auth.js';
 import { verifyWebhookSignature, verifyWebhookSignatureDetailed, verifyInternalSignature } from './webhook-signature.js';
-import type { TenantRateLimiter } from './rate-limit.js';
+import { TenantRateLimiter } from './rate-limit.js';
 import {
   DEFAULT_ORG_QUOTA,
   QuotaExceededError,
@@ -121,6 +131,12 @@ export interface ApiDependencies {
   readonly webhookSecretResolver?: (ref: string, orgId: string) => string | null | Promise<string | null>;
   readonly pollSource?: PollSourceAdapter;
   readonly quotaCeiling?: Partial<OrgQuota>;
+  readonly copilotProvider?: CopilotProvider;
+  readonly ssePollIntervalMs?: number;
+  readonly sseHeartbeatMs?: number;
+  readonly sseMaxDurationMs?: number;
+  readonly sseMaxStreamsPerOrg?: number;
+  readonly sseMaxTotalStreams?: number;
 }
 
 type ObjectValue = Record<string, unknown>;
@@ -406,6 +422,26 @@ async function lookupRun(client: PoolClient, id: string) {
   return direct.rows[0] ? direct : client.query('SELECT r.*,f.slug AS flow_slug FROM fl_runs r JOIN fl_flows f ON f.org_id=r.org_id AND f.id=r.flow_id WHERE r.run_id=$1 ORDER BY r.started_at DESC,r.id DESC LIMIT 1', [id]);
 }
 
+async function lookupRunSummary(client: PoolClient, id: string) {
+  const cols = 'r.id,r.org_id,r.flow_id,f.slug AS flow_slug,r.flow_version_id,r.workflow_id,r.run_id,r.status,r.trigger_event_id,r.started_at,r.finished_at,r.error_summary';
+  const direct = await client.query(`SELECT ${cols} FROM fl_runs r JOIN fl_flows f ON f.org_id=r.org_id AND f.id=r.flow_id WHERE r.id=$1`, [id]);
+  return direct.rows[0] ? direct : client.query(`SELECT ${cols} FROM fl_runs r JOIN fl_flows f ON f.org_id=r.org_id AND f.id=r.flow_id WHERE r.run_id=$1 ORDER BY r.started_at DESC,r.id DESC LIMIT 1`, [id]);
+}
+
+function sanitizeSseRun(row: ObjectValue): ObjectValue {
+  const keys = ['id', 'org_id', 'flow_id', 'flow_slug', 'flow_version_id', 'workflow_id', 'run_id', 'status', 'trigger_event_id', 'started_at', 'finished_at', 'error_summary'] as const;
+  const out: ObjectValue = {};
+  for (const key of keys) {
+    if (Object.hasOwn(row, key) && row[key] !== undefined) {
+      const val = row[key];
+      out[key] = key === 'error_summary' && typeof val === 'string' && val.length > 2048
+        ? val.slice(0, 2048)
+        : val;
+    }
+  }
+  return out;
+}
+
 async function publishDefinition(client: PoolClient, orgId: string, actorId: string, definition: ObjectValue): Promise<void> {
   const slug = definition.slug;
   const title = definition.title;
@@ -444,11 +480,31 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   const consumeQuota = (client: PoolClient, orgId: string, nowSec: number, excludeRunId?: string, chargeRun = true) =>
     consumeRunQuota(client, orgId, nowSec, { ...(excludeRunId ? { excludeRunId } : {}), defaultQuota: defaultFreshQuota, chargeRun });
   const app = new Hono<{ Variables: Variables }>();
-  const rateLimit = (routeClass: 'connections' | 'webhook' | 'ledger' | 'mcp', orgId: string): Response | null => {
-    const decision = deps.ingressRateLimiter?.consume(`${routeClass}:${orgId}`);
+  const defaultCopilotLimiter = new TenantRateLimiter({ capacity: 30, refillPerSec: 0.5 });
+  const defaultStreamLimiter = new TenantRateLimiter({ capacity: 60, refillPerSec: 1 });
+  const rateLimit = (routeClass: 'connections' | 'webhook' | 'ledger' | 'mcp' | 'stream' | 'copilot', key: string): Response | null => {
+    const limiter =
+      deps.ingressRateLimiter ??
+      (routeClass === 'copilot' ? defaultCopilotLimiter : routeClass === 'stream' ? defaultStreamLimiter : undefined);
+    const decision = limiter?.consume(`${routeClass}:${key}`);
     return decision && !decision.allowed ? new Response(JSON.stringify({ ok: false, error: 'rate_limited', retry_after_sec: decision.retryAfterSec }), { status: 429, headers: { 'content-type': 'application/json', 'Retry-After': String(decision.retryAfterSec) } }) : null;
   };
-  const validator = deps.validator ?? new PureTsFlowValidator();
+  const clampFinite = (raw: number | undefined, fallback: number, min: number, max: number): number => {
+    const num = typeof raw === 'number' && Number.isFinite(raw) ? raw : fallback;
+    return Math.max(min, Math.min(num, max));
+  };
+  const activeSseStreams = new Map<string, number>();
+  let totalActiveSseStreams = 0;
+  const ssePollIntervalMs = clampFinite(deps.ssePollIntervalMs, 500, 250, 10_000);
+  const sseHeartbeatMs = clampFinite(deps.sseHeartbeatMs, 5_000, 250, 30_000);
+  const sseMaxDurationMs = clampFinite(deps.sseMaxDurationMs, 60_000, 500, 300_000);
+  const sseMaxStreamsPerOrg = Math.trunc(clampFinite(deps.sseMaxStreamsPerOrg, 8, 1, 64));
+  const sseMaxTotalStreams = Math.trunc(clampFinite(deps.sseMaxTotalStreams, 32, 1, 256));
+  const SSE_MAX_STEP_OUTPUT_BYTES = 262_144;
+  const SSE_MAX_SNAPSHOT_OUTPUT_BYTES = 512 * 1024;
+  const ALLOWED_RUN_STATUSES = new Set(['pending', 'queued', 'running', 'waiting', 'waiting_approval', 'succeeded', 'failed', 'cancelled', 'timed_out', 'start_failed']);
+  const TERMINAL_RUN_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'timed_out', 'start_failed']);
+  const validator = deps.validator ?? new PureTsFlowValidator({ strict: true });
   const extensionRegistry = deps.extensionRegistry ?? createEstateExtensionRegistry();
   const signalWithdrawal = async (orgId: string, person: string, eventId: string, reason?: string): Promise<string[]> => {
     const trimmedPerson = person.trim();
@@ -580,10 +636,12 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     };
   };
   const ingressLimit = limited(1024 * 1024);
+  const copilotLimit = limited(256 * 1024);
   const v1Limit = limited(4 * 1024 * 1024);
   app.use('/v1/ingress/*', ingressLimit);
+  app.use('/v1/copilot/*', copilotLimit);
   app.use('/internal/*', ingressLimit);
-  app.use('/v1/*', async (c, next) => c.req.path.startsWith('/v1/ingress/') ? next() : v1Limit(c, next));
+  app.use('/v1/*', async (c, next) => c.req.path.startsWith('/v1/ingress/') || c.req.path.startsWith('/v1/copilot/') ? next() : v1Limit(c, next));
   app.get('/healthz', (c) => c.json({ ok: true, status: 'ok' }));
   app.get('/readyz', async (c) => {
     try { await deps.pool.query('SELECT 1'); return c.json({ ok: true, db: 'ok' }); }
@@ -599,6 +657,106 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     return next();
   });
   app.get('/v1/extensions', c => c.json({ ok: true, extensions: extensionRegistry.listManifests(), palette: extensionRegistry.exportPaletteMetadata() }));
+  app.post('/v1/copilot/draft', async (c) => {
+    const identity = c.get('identity');
+    if (!canAuthor(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
+    const limited = rateLimit('copilot', identity.orgId); if (limited) return limited;
+    const body = await jsonBody(c.req.raw);
+    if (!object(body) || typeof body.prompt !== 'string') return invalid('Invalid copilot request');
+    const promptText = body.prompt;
+    if (body.currentFlow !== undefined && !object(body.currentFlow)) return invalid('Invalid currentFlow');
+    if (body.currentFlowSlug !== undefined && (typeof body.currentFlowSlug !== 'string' || !slugPattern.test(body.currentFlowSlug))) return invalid('Invalid currentFlowSlug');
+    if (body.connectTools !== undefined && !Array.isArray(body.connectTools)) return invalid('Invalid connectTools');
+    if (body.slug !== undefined && (typeof body.slug !== 'string' || !slugPattern.test(body.slug))) return invalid('Invalid slug');
+    if (body.title !== undefined && (typeof body.title !== 'string' || body.title.length > 160)) return invalid('Invalid title');
+    if (body.connectProfileSlug !== undefined && (typeof body.connectProfileSlug !== 'string' || !COPILOT_PROFILE_RE.test(body.connectProfileSlug))) return invalid('Invalid connectProfileSlug');
+
+    let currentFlow = object(body.currentFlow) ? body.currentFlow : undefined;
+    if (!currentFlow && typeof body.currentFlowSlug === 'string') {
+      const loaded = await withOrgTx(deps.pool, identity.orgId, async client => {
+        const flow = await client.query<{ id: string; active_version_id: string | null }>('SELECT id,active_version_id FROM fl_flows WHERE slug=$1', [body.currentFlowSlug]);
+        const row = flow.rows[0];
+        if (!row) return null;
+        const version = row.active_version_id
+          ? await client.query<{ definition_json: ObjectValue }>('SELECT definition_json FROM fl_flow_versions WHERE flow_id=$1 AND id=$2', [row.id, row.active_version_id])
+          : await client.query<{ definition_json: ObjectValue }>('SELECT definition_json FROM fl_flow_versions WHERE flow_id=$1 ORDER BY version_num DESC LIMIT 1', [row.id]);
+        return version.rows[0]?.definition_json ?? null;
+      });
+      if (!loaded) return c.json({ ok: false, error: 'not_found' }, 404);
+      currentFlow = loaded;
+    }
+
+    const result = await generateSchemaLockedFlowDraft(
+      {
+        prompt: body.prompt,
+        ...(currentFlow ? { currentFlow } : {}),
+        ...(Array.isArray(body.connectTools) ? { connectTools: body.connectTools as PinnedConnectToolDescriptor[] } : {}),
+        ...(typeof body.slug === 'string' ? { slug: body.slug } : {}),
+        ...(typeof body.title === 'string' ? { title: body.title } : {}),
+        ...(typeof body.connectProfileSlug === 'string' ? { connectProfileSlug: body.connectProfileSlug } : {}),
+      },
+      {
+        manifests: extensionRegistry.listManifests(),
+        validator,
+        ...(deps.copilotProvider ? { provider: deps.copilotProvider } : {}),
+      },
+    );
+
+    if (!result.ok) {
+      await withOrgTx(deps.pool, identity.orgId, client =>
+        recordAuditEvent(client, {
+          orgId: identity.orgId,
+          actorId: identity.actorId,
+          actorRole: identity.orgRole ?? 'editor',
+          action: 'copilot.draft_rejected',
+          resourceType: 'flow',
+          resourceId: typeof body.slug === 'string' ? body.slug : typeof body.currentFlowSlug === 'string' ? body.currentFlowSlug : 'copilot',
+          summary: `Rejected copilot draft (${result.code})`,
+          metadata: {
+            code: result.code,
+            finding_count: result.findings?.length ?? 0,
+            prompt_length: promptText.trim().length,
+          },
+        }),
+      );
+      const status =
+        result.code === 'invalid_request'
+          ? 400
+          : result.code === 'copilot_provider_failed'
+            ? 502
+            : 422;
+      return c.json(
+        {
+          ok: false,
+          code: result.code,
+          error: result.error,
+          ...(result.findings ? { findings: result.findings } : {}),
+        },
+        status,
+      );
+    }
+
+    await withOrgTx(deps.pool, identity.orgId, client =>
+      recordAuditEvent(client, {
+        orgId: identity.orgId,
+        actorId: identity.actorId,
+        actorRole: identity.orgRole ?? 'editor',
+        action: 'copilot.draft_generated',
+        resourceType: 'flow',
+        resourceId: result.definition.slug,
+        summary: `Generated schema-locked draft (${result.mode})`,
+        metadata: {
+          mode: result.mode,
+          prompt_length: promptText.trim().length,
+          node_count: result.definition.nodes.length,
+          tool_count: result.usedTools.length,
+          used_tools: result.usedTools.slice(0, 50),
+        },
+      }),
+    );
+
+    return c.json(result, 200);
+  });
   app.post('/v1/mcp', async (c) => {
     const identity = c.get('identity');
     const auth = verifiedConsoleAuth(identity);
@@ -800,7 +958,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       return { definition: resolved.definition ?? flow.rows[0].definition_json, pinData: resolved.pinData };
     });
     if (!data) return c.json({ ok: false, error: 'not_found' }, 404);
-    return c.json(await simulateFlowDryRun(data.definition, { validator, pinData: { ...data.pinData, ...(object(body.pinData) ? body.pinData : {}) }, ...(body.triggerPayload !== undefined ? { triggerPayload: body.triggerPayload } : {}) }));
+    return c.json(await simulateFlowDryRun(data.definition, { validator, strictKernelExpr: true, pinData: { ...data.pinData, ...(object(body.pinData) ? body.pinData : {}) }, ...(body.triggerPayload !== undefined ? { triggerPayload: body.triggerPayload } : {}) }));
   });
   app.post('/v1/flows/:slug/webhook-token', async (c) => {
     const identity = c.get('identity'); if (!canWrite(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
@@ -1695,6 +1853,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   app.get('/v1/runs', async (c) => {
     const flow = c.req.query('flow');
     const status = c.req.query('status');
+    if (status !== undefined && !ALLOWED_RUN_STATUSES.has(status)) return invalid('Invalid status');
     const limitText = c.req.query('limit');
     const limit = limitText === undefined ? 50 : Number(limitText);
     if (!Number.isInteger(limit) || limit < 1 || limit > 500) return invalid('Invalid limit');
@@ -1706,12 +1865,451 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     return result.rows[0] ? c.json(result.rows[0]) : c.json({ ok: false, error: 'not_found' }, 404);
   });
   app.get('/v1/runs/:runId/steps', async (c) => {
-    const result = await withOrgTx(deps.pool, c.get('identity').orgId, async (client) => {
-      const run = await lookupRun(client, c.req.param('runId'));
+    const identity = c.get('identity');
+    if (identity.scopes && !identity.scopes.includes('flows:read') && !identity.scopes.includes('flows:write')) {
+      return c.json({ ok: false, error: 'forbidden' }, 403);
+    }
+    const result = await withOrgTx(deps.pool, identity.orgId, async (client) => {
+      const run = await lookupRunSummary(client, c.req.param('runId'));
       if (!run.rows[0]) return null;
-      return client.query<ObjectValue>('SELECT * FROM fl_run_steps WHERE run_record_id=$1 ORDER BY started_at,node_id,attempt', [run.rows[0].id]);
+      return client.query<ObjectValue>(
+        `WITH sized AS (
+           SELECT id, org_id, run_record_id, node_id, attempt, status, input_sha256, output_sha256, output_blob_ref,
+                  CASE WHEN output_json IS NULL THEN NULL ELSE octet_length(output_json::text) END AS output_bytes,
+                  CASE WHEN output_json IS NULL OR octet_length(output_json::text) > $2 THEN NULL ELSE output_json END AS raw_output_json,
+                  ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
+           FROM fl_run_steps WHERE run_record_id=$1
+         ),
+         budgeted AS (
+           SELECT *,
+                  SUM(CASE WHEN raw_output_json IS NULL THEN 0 ELSE COALESCE(output_bytes, 0) END)
+                    OVER (ORDER BY started_at, node_id, attempt ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cum_bytes
+           FROM sized
+         )
+         SELECT id, org_id, run_record_id, node_id, attempt, status, input_sha256, output_sha256, output_blob_ref,
+                output_bytes,
+                CASE WHEN output_bytes IS NOT NULL AND (output_bytes > $2 OR cum_bytes > $3) THEN TRUE ELSE FALSE END AS sql_truncated,
+                CASE WHEN raw_output_json IS NOT NULL AND cum_bytes <= $3 THEN raw_output_json ELSE NULL END AS output_json,
+                ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
+         FROM budgeted ORDER BY started_at,node_id,attempt`,
+        [run.rows[0].id, SSE_MAX_STEP_OUTPUT_BYTES, SSE_MAX_SNAPSHOT_OUTPUT_BYTES],
+      );
     });
-    return result ? c.json({ steps: result.rows.map(normalizeStepRow) }) : c.json({ ok: false, error: 'not_found' }, 404);
+    if (!result) return c.json({ ok: false, error: 'not_found' }, 404);
+    const stepsEncoder = new TextEncoder();
+    let budget = SSE_MAX_SNAPSHOT_OUTPUT_BYTES;
+    const steps: ObjectValue[] = [];
+    for (const row of result.rows) {
+      const sqlTruncated = row.sql_truncated === true;
+      const clean = normalizeStepRow(row);
+      const rawBytes = typeof clean.output_bytes === 'number'
+        ? clean.output_bytes
+        : typeof clean.output_bytes === 'string' && /^\d+$/.test(clean.output_bytes)
+          ? Number(clean.output_bytes)
+          : clean.output_json !== undefined && clean.output_json !== null
+            ? stepsEncoder.encode(JSON.stringify(clean.output_json)).byteLength
+            : null;
+      const { output_bytes: _ignoredBytes, sql_truncated: _ignoredSql, ...stripped } = clean;
+      if (sqlTruncated || (rawBytes !== null && rawBytes > SSE_MAX_STEP_OUTPUT_BYTES)) {
+        const { output_json: _dropped, ...rest } = stripped;
+        steps.push({ ...rest, output_truncated: true, ...(rawBytes !== null ? { output_bytes: rawBytes } : {}) });
+      } else if (rawBytes !== null && rawBytes > 0 && rawBytes > budget) {
+        const { output_json: _dropped, ...rest } = stripped;
+        steps.push({ ...rest, output_truncated: true, output_bytes: rawBytes });
+      } else {
+        if (rawBytes !== null && rawBytes > 0) budget -= rawBytes;
+        steps.push(stripped);
+      }
+    }
+    return c.json({ steps });
+  });
+  app.get('/v1/runs/:runId/stream', async (c) => {
+    const identity = c.get('identity');
+    if (identity.scopes && !identity.scopes.includes('flows:read') && !identity.scopes.includes('flows:write')) {
+      return c.json({ ok: false, error: 'forbidden' }, 403);
+    }
+    const limited = rateLimit('stream', `${identity.orgId}:${identity.actorId}`); if (limited) return limited;
+    const runIdParam = c.req.param('runId');
+    if (!nonempty(runIdParam) || runIdParam.length > 128) return invalid('Invalid run ID');
+
+    const activeCount = activeSseStreams.get(identity.orgId) ?? 0;
+    if (activeCount >= sseMaxStreamsPerOrg || totalActiveSseStreams >= sseMaxTotalStreams) {
+      return new Response(
+        JSON.stringify({ ok: false, error: 'too_many_streams' }),
+        { status: 429, headers: { 'content-type': 'application/json', 'Retry-After': '5' } },
+      );
+    }
+
+    let slotAcquired = false;
+    let slotReleased = false;
+    const releaseSlot = () => {
+      if (!slotAcquired || slotReleased) return;
+      slotReleased = true;
+      totalActiveSseStreams = Math.max(0, totalActiveSseStreams - 1);
+      const current = activeSseStreams.get(identity.orgId) ?? 0;
+      if (current <= 1) activeSseStreams.delete(identity.orgId);
+      else activeSseStreams.set(identity.orgId, current - 1);
+    };
+
+    const normalizeSseStep = (row: ObjectValue, forceTruncate = false): ObjectValue => {
+      const clean = normalizeStepRow(row);
+      const rawBytes = typeof clean.output_bytes === 'number'
+        ? clean.output_bytes
+        : typeof clean.output_bytes === 'string' && /^\d+$/.test(clean.output_bytes)
+          ? Number(clean.output_bytes)
+          : null;
+      const { output_bytes: _ignoredBytes, has_output: _ignoredHas, sql_truncated: _ignoredSql, ...withoutHas } = clean;
+      if (typeof withoutHas.error_summary === 'string' && withoutHas.error_summary.length > 2048) {
+        withoutHas.error_summary = withoutHas.error_summary.slice(0, 2048);
+      }
+      if (forceTruncate || row.sql_truncated === true || (rawBytes !== null && rawBytes > SSE_MAX_STEP_OUTPUT_BYTES)) {
+        const { output_json: _dropped, ...rest } = withoutHas;
+        return { ...rest, output_truncated: true, ...(rawBytes !== null ? { output_bytes: rawBytes } : {}) };
+      }
+      if (row.has_output === false) {
+        const { output_json: _dropped, ...rest } = withoutHas;
+        return { ...rest, output_cleared: true };
+      }
+      return withoutHas;
+    };
+
+    const loadInitialSnapshot = async () =>
+      withOrgTx(deps.pool, identity.orgId, async client => {
+        const runRes = await lookupRunSummary(client, runIdParam);
+        const run = runRes.rows[0];
+        if (!run) return null;
+        const stepsRes = await client.query<ObjectValue>(
+          `WITH sized AS (
+             SELECT id, org_id, run_record_id, node_id, attempt, status, input_sha256, output_sha256, output_blob_ref,
+                    (output_json IS NOT NULL) AS has_output,
+                    CASE WHEN output_json IS NULL THEN NULL ELSE octet_length(output_json::text) END AS output_bytes,
+                    CASE WHEN output_json IS NULL OR octet_length(output_json::text) > $2 THEN NULL ELSE output_json END AS raw_output_json,
+                    ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
+             FROM fl_run_steps WHERE run_record_id=$1
+           ),
+           budgeted AS (
+             SELECT *,
+                    SUM(CASE WHEN raw_output_json IS NULL THEN 0 ELSE COALESCE(output_bytes, 0) END)
+                      OVER (ORDER BY started_at, node_id, attempt ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cum_bytes
+             FROM sized
+           )
+           SELECT id, org_id, run_record_id, node_id, attempt, status, input_sha256, output_sha256, output_blob_ref,
+                  has_output, output_bytes,
+                  CASE WHEN output_bytes IS NOT NULL AND (output_bytes > $2 OR cum_bytes > $3) THEN TRUE ELSE FALSE END AS sql_truncated,
+                  CASE WHEN raw_output_json IS NOT NULL AND cum_bytes <= $3 THEN raw_output_json ELSE NULL END AS output_json,
+                  ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
+           FROM budgeted ORDER BY started_at,node_id,attempt`,
+          [run.id, SSE_MAX_STEP_OUTPUT_BYTES, SSE_MAX_SNAPSHOT_OUTPUT_BYTES],
+        );
+        return { run: sanitizeSseRun(run), steps: stepsRes.rows };
+      });
+
+    const loadStepMetadata = async (runRecordId: string) =>
+      withOrgTx(deps.pool, identity.orgId, async client => {
+        const runRes = await lookupRunSummary(client, runRecordId);
+        const run = runRes.rows[0];
+        if (!run) return null;
+        const metaRes = await client.query<ObjectValue>(
+          `SELECT id, node_id, attempt, status, output_sha256, output_blob_ref,
+                  (output_json IS NOT NULL) AS has_output,
+                  ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
+           FROM fl_run_steps WHERE run_record_id=$1 ORDER BY started_at,node_id,attempt`,
+          [runRecordId],
+        );
+        return { run: sanitizeSseRun(run), meta: metaRes.rows };
+      });
+
+    const loadChangedStepsByIds = async (stepIds: readonly string[]) =>
+      withOrgTx(deps.pool, identity.orgId, async client => {
+        const res = await client.query<ObjectValue>(
+          `WITH sized AS (
+             SELECT id, org_id, run_record_id, node_id, attempt, status, input_sha256, output_sha256, output_blob_ref,
+                    (output_json IS NOT NULL) AS has_output,
+                    CASE WHEN output_json IS NULL THEN NULL ELSE octet_length(output_json::text) END AS output_bytes,
+                    CASE WHEN output_json IS NULL OR octet_length(output_json::text) > $2 THEN NULL ELSE output_json END AS raw_output_json,
+                    ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
+             FROM fl_run_steps WHERE id = ANY($1::text[])
+           ),
+           budgeted AS (
+             SELECT *,
+                    SUM(CASE WHEN raw_output_json IS NULL THEN 0 ELSE COALESCE(output_bytes, 0) END)
+                      OVER (ORDER BY started_at, node_id, attempt ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cum_bytes
+             FROM sized
+           )
+           SELECT id, org_id, run_record_id, node_id, attempt, status, input_sha256, output_sha256, output_blob_ref,
+                  has_output, output_bytes,
+                  CASE WHEN output_bytes IS NOT NULL AND (output_bytes > $2 OR cum_bytes > $3) THEN TRUE ELSE FALSE END AS sql_truncated,
+                  CASE WHEN raw_output_json IS NOT NULL AND cum_bytes <= $3 THEN raw_output_json ELSE NULL END AS output_json,
+                  ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
+           FROM budgeted ORDER BY started_at,node_id,attempt`,
+          [stepIds, SSE_MAX_STEP_OUTPUT_BYTES, SSE_MAX_SNAPSHOT_OUTPUT_BYTES],
+        );
+        return res.rows;
+      });
+
+    let initial: { run: ObjectValue; steps: ObjectValue[] } | null;
+    try {
+      activeSseStreams.set(identity.orgId, activeCount + 1);
+      totalActiveSseStreams += 1;
+      slotAcquired = true;
+      initial = await loadInitialSnapshot();
+    } catch (error) {
+      releaseSlot();
+      throw error;
+    }
+    if (!initial) {
+      releaseSlot();
+      return c.json({ ok: false, error: 'not_found' }, 404);
+    }
+
+    const runRecordId = String(initial.run.id);
+    const encoder = new TextEncoder();
+    const signal = c.req.raw.signal;
+    const stepKey = (row: ObjectValue) => `${String(row.node_id ?? '')}:${String(row.attempt ?? 1)}`;
+    const stepMetaDigest = (row: ObjectValue) =>
+      JSON.stringify([
+        row.status ?? null,
+        row.duration_ms ?? null,
+        row.finished_at ?? null,
+        row.ledger_action_id ?? null,
+        row.ledger_receipt_id ?? null,
+        row.error_summary ?? null,
+        row.output_sha256 ?? null,
+        row.output_blob_ref ?? null,
+        Boolean(row.has_output),
+      ]);
+    const stepOutputKey = (row: ObjectValue) =>
+      JSON.stringify([row.output_sha256 ?? null, Boolean(row.has_output)]);
+    const runDigest = (row: ObjectValue) =>
+      JSON.stringify([row.status ?? null, row.finished_at ?? null, row.error_summary ?? null]);
+
+    let closed = false;
+    let wakeCancel: (() => void) | null = null;
+    const stop = () => {
+      closed = true;
+      wakeCancel?.();
+    };
+    const onAbort = () => stop();
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    const waitCancelable = (ms: number) =>
+      new Promise<void>(resolve => {
+        if (closed || signal.aborted) { resolve(); return; }
+        const timer = setTimeout(() => {
+          wakeCancel = null;
+          resolve();
+        }, ms);
+        wakeCancel = () => {
+          clearTimeout(timer);
+          wakeCancel = null;
+          resolve();
+        };
+      });
+
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        async start(controller) {
+          const sendEvent = (event: string, data: unknown) => {
+            if (closed || signal.aborted) return;
+            try {
+              controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+            } catch {
+              closed = true;
+            }
+          };
+          const sendComment = (text: string) => {
+            if (closed || signal.aborted) return;
+            try {
+              controller.enqueue(encoder.encode(`: ${text}\n\n`));
+            } catch {
+              closed = true;
+            }
+          };
+
+          try {
+            sendComment('ok');
+            const seenMeta = new Map<string, string>();
+            const seenOutput = new Map<string, string>();
+            const safeRun = sanitizeSseRun(initial!.run);
+            const runOverhead = encoder.encode(JSON.stringify(safeRun)).byteLength + 128;
+            let outputBudget = SSE_MAX_SNAPSHOT_OUTPUT_BYTES;
+            let frameBytesRemaining = Math.max(0, SSE_MAX_SNAPSHOT_OUTPUT_BYTES - runOverhead);
+            const snapshotSteps: ObjectValue[] = [];
+            const overflowSteps: ObjectValue[] = [];
+            for (const row of initial!.steps) {
+              const key = stepKey(row);
+              seenMeta.set(key, stepMetaDigest(row));
+              seenOutput.set(key, stepOutputKey(row));
+              const rawBytes = typeof row.output_bytes === 'number'
+                ? row.output_bytes
+                : typeof row.output_bytes === 'string' && /^\d+$/.test(row.output_bytes)
+                  ? Number(row.output_bytes)
+                  : row.output_json !== null && row.output_json !== undefined
+                    ? encoder.encode(JSON.stringify(row.output_json)).byteLength
+                    : 0;
+              const sqlTruncated = row.sql_truncated === true;
+              let prepared: ObjectValue;
+              if (sqlTruncated || rawBytes > SSE_MAX_STEP_OUTPUT_BYTES || (rawBytes > 0 && rawBytes > outputBudget)) {
+                prepared = normalizeSseStep(row, true);
+              } else {
+                prepared = normalizeSseStep(row, false);
+                if (rawBytes > 0) outputBudget -= rawBytes;
+              }
+              const stepFrameBytes = encoder.encode(JSON.stringify(prepared)).byteLength + 1;
+              if (overflowSteps.length === 0 && stepFrameBytes <= frameBytesRemaining) {
+                frameBytesRemaining -= stepFrameBytes;
+                snapshotSteps.push(prepared);
+              } else {
+                overflowSteps.push(prepared);
+              }
+            }
+            let lastRunDigest = runDigest(safeRun);
+            sendEvent('snapshot', { run: safeRun, steps: snapshotSteps });
+            for (const stepPayload of overflowSteps) {
+              if (closed || signal.aborted) break;
+              sendEvent('step', stepPayload);
+            }
+
+            const initialStatus = String(safeRun.status ?? '');
+            if (TERMINAL_RUN_STATUSES.has(initialStatus)) {
+              sendEvent('done', { run: safeRun, reason: 'terminal' });
+              return;
+            }
+
+            const startedAt = Date.now();
+            let lastHeartbeatAt = startedAt;
+            while (!closed && !signal.aborted) {
+              const elapsed = Date.now() - startedAt;
+              const remaining = sseMaxDurationMs - elapsed;
+              if (remaining <= 0) {
+                sendEvent('done', { reason: 'timeout' });
+                break;
+              }
+              if (remaining < ssePollIntervalMs) {
+                await waitCancelable(remaining);
+                if (!closed && !signal.aborted) sendEvent('done', { reason: 'timeout' });
+                break;
+              }
+              await waitCancelable(ssePollIntervalMs);
+              if (closed || signal.aborted) break;
+              if ((controller.desiredSize ?? 1) <= 0) continue;
+
+              const latest = await loadStepMetadata(runRecordId);
+              if (!latest) {
+                sendEvent('done', { reason: 'not_found' });
+                break;
+              }
+
+              const changedMetaEntries: Array<{ row: ObjectValue; key: string; digest: string; outKey: string }> = [];
+              const changedFullEntries: Array<{ id: string; key: string; digest: string; outKey: string }> = [];
+              for (const row of latest.meta) {
+                const key = stepKey(row);
+                const digest = stepMetaDigest(row);
+                if (seenMeta.get(key) === digest) continue;
+                const outKey = stepOutputKey(row);
+                const outputChanged = seenOutput.get(key) !== outKey;
+                if (outputChanged && row.has_output === true && typeof row.id === 'string') {
+                  changedFullEntries.push({ id: row.id, key, digest, outKey });
+                } else {
+                  changedMetaEntries.push({ row, key, digest, outKey });
+                }
+              }
+
+              let emitted = false;
+              let backpressured = false;
+              for (const entry of changedMetaEntries) {
+                if (closed || signal.aborted) break;
+                if ((controller.desiredSize ?? 1) <= 0) {
+                  backpressured = true;
+                  break;
+                }
+                sendEvent('step', normalizeSseStep(entry.row));
+                seenMeta.set(entry.key, entry.digest);
+                seenOutput.set(entry.key, entry.outKey);
+                emitted = true;
+              }
+              if (!backpressured && changedFullEntries.length > 0 && !closed && !signal.aborted) {
+                const fullById = new Map(changedFullEntries.map(e => [e.id, e]));
+                const fullRows = await loadChangedStepsByIds(changedFullEntries.map(e => e.id));
+                let pollOutputBudget = SSE_MAX_SNAPSHOT_OUTPUT_BYTES;
+                for (const fullRow of fullRows) {
+                  if (closed || signal.aborted) break;
+                  if ((controller.desiredSize ?? 1) <= 0) {
+                    backpressured = true;
+                    break;
+                  }
+                  const rawBytes = typeof fullRow.output_bytes === 'number'
+                    ? fullRow.output_bytes
+                    : typeof fullRow.output_bytes === 'string' && /^\d+$/.test(fullRow.output_bytes)
+                      ? Number(fullRow.output_bytes)
+                      : fullRow.output_json !== null && fullRow.output_json !== undefined
+                        ? encoder.encode(JSON.stringify(fullRow.output_json)).byteLength
+                        : 0;
+                  const forceTruncate =
+                    fullRow.sql_truncated === true ||
+                    rawBytes > SSE_MAX_STEP_OUTPUT_BYTES ||
+                    (rawBytes > 0 && rawBytes > pollOutputBudget);
+                  if (!forceTruncate && rawBytes > 0) pollOutputBudget -= rawBytes;
+                  sendEvent('step', normalizeSseStep(fullRow, forceTruncate));
+                  const meta = typeof fullRow.id === 'string' ? fullById.get(fullRow.id) : undefined;
+                  if (meta) {
+                    seenMeta.set(meta.key, meta.digest);
+                    seenOutput.set(meta.key, meta.outKey);
+                  }
+                  emitted = true;
+                }
+              }
+
+              if (!backpressured) {
+                const nextRunDigest = runDigest(latest.run);
+                if (nextRunDigest !== lastRunDigest) {
+                  lastRunDigest = nextRunDigest;
+                  sendEvent('status', { run: latest.run });
+                  emitted = true;
+                }
+                if (TERMINAL_RUN_STATUSES.has(String(latest.run.status ?? ''))) {
+                  sendEvent('done', { run: latest.run, reason: 'terminal' });
+                  break;
+                }
+              }
+              const now = Date.now();
+              if (emitted) {
+                lastHeartbeatAt = now;
+              } else if (now - lastHeartbeatAt >= sseHeartbeatMs) {
+                sendComment('heartbeat');
+                lastHeartbeatAt = now;
+              }
+            }
+          } catch {
+            if (!closed && !signal.aborted) {
+              sendEvent('error', { ok: false, error: 'stream_error' });
+            }
+          } finally {
+            closed = true;
+            signal.removeEventListener('abort', onAbort);
+            releaseSlot();
+            try { controller.close(); } catch {}
+          }
+        },
+        cancel() {
+          stop();
+          signal.removeEventListener('abort', onAbort);
+          releaseSlot();
+        },
+      },
+      new ByteLengthQueuingStrategy({ highWaterMark: 64 * 1024 }),
+    );
+
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        'Connection': 'keep-alive',
+        'X-Accel-Buffering': 'no',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
   });
   app.post('/v1/runs/:runId/replay', async (c) => {
     const identity = c.get('identity');
@@ -1731,7 +2329,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       const traverse = (start: string, reverse: boolean) => { const seen = new Set<string>(); const pending = [start]; while (pending.length) { const id = pending.pop(); if (!id || seen.has(id)) continue; seen.add(id); for (const edge of edges) { const from = reverse ? edge.to : edge.from; const to = reverse ? edge.from : edge.to; if (from === id && typeof to === 'string') pending.push(to); } } return seen; };
       const downstream = traverse(body.fromNodeId as string, false); const upstream = traverse(body.fromNodeId as string, true);
       const candidates: ObjectValue[] = [];
-      const nestedValidator = new PureTsFlowValidator();
+      const nestedValidator = new PureTsFlowValidator({ strict: true });
       const collect = (node: ObjectValue) => {
         candidates.push(node);
         if (node.type === 'for_each') {

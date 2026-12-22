@@ -1,3 +1,5 @@
+import { validateKernelFilter } from '@archwayai/flows-config';
+
 export interface CodeSourceDraft {
   code?: string;
   wasmBase64?: string;
@@ -52,6 +54,86 @@ export function derivePendingCodeInputErrors(
       errors[node.id] = view.error;
     }
   }
+  return errors;
+}
+
+export function getFilterFieldKey(
+  node: { type: string; filter?: unknown },
+  isTrigger: boolean,
+): 'filter' | 'condition' | null {
+  if (isTrigger) return node.filter !== undefined ? 'filter' : null;
+  if (node.type === 'branch') return 'condition';
+  if (node.type === 'hold_until') return 'filter';
+  return null;
+}
+
+export function formatFilterLiteral(value: unknown, isTrigger: boolean): string {
+  const effective = value ?? { op: 'exists', path: isTrigger ? 'properties' : 'trigger', value: true };
+  return JSON.stringify(effective, null, 2);
+}
+
+export function resolveFilterDraftView(
+  filterValue: unknown,
+  draft: CodeInputDraftEntry | undefined,
+  isTrigger: boolean,
+): { raw: string; error: string; formatted: string } {
+  const formatted = formatFilterLiteral(filterValue, isTrigger);
+  if (draft && draft.syncedFrom === formatted) {
+    return { raw: draft.raw, error: draft.error, formatted };
+  }
+  return { raw: formatted, error: '', formatted };
+}
+
+export function applyFilterDraftEdit(
+  raw: string,
+  previousFormatted: string,
+  isTrigger: boolean,
+): { ok: true; parsed: unknown; entry: CodeInputDraftEntry } | { ok: false; entry: CodeInputDraftEntry } {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    const astCheck = validateKernelFilter(parsed);
+    if (!astCheck.ok) {
+      return {
+        ok: false,
+        entry: {
+          raw,
+          syncedFrom: previousFormatted,
+          error: astCheck.error,
+        },
+      };
+    }
+    return {
+      ok: true,
+      parsed,
+      entry: { raw, syncedFrom: formatFilterLiteral(parsed, isTrigger), error: '' },
+    };
+  } catch (reason) {
+    return {
+      ok: false,
+      entry: {
+        raw,
+        syncedFrom: previousFormatted,
+        error: reason instanceof Error ? reason.message : 'Enter valid filter JSON.',
+      },
+    };
+  }
+}
+
+export function derivePendingFilterDraftErrors(
+  flow: { trigger: { id: string; type: string; filter?: unknown; condition?: unknown }; nodes: readonly { id: string; type: string; filter?: unknown; condition?: unknown }[] },
+  drafts: Readonly<Record<string, CodeInputDraftEntry>>,
+): Record<string, string> {
+  const errors: Record<string, string> = {};
+  const check = (node: { id: string; type: string; filter?: unknown; condition?: unknown }, isTrigger: boolean) => {
+    const key = getFilterFieldKey(node, isTrigger);
+    if (!key) return;
+    const rawVal = key === 'filter' ? node.filter : node.condition;
+    if (key === 'condition' && isCodeInputExpr(rawVal)) return;
+    const view = resolveFilterDraftView(rawVal, drafts[node.id], isTrigger);
+    if (view.error) errors[node.id] = view.error;
+  };
+  check(flow.trigger, true);
+  for (const node of flow.nodes) check(node, false);
   return errors;
 }
 

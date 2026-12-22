@@ -21,6 +21,23 @@ COPY packages/kernel-wasm/package.json packages/kernel-wasm/package.json
 
 RUN pnpm install --frozen-lockfile --prod=false
 
+FROM node:24-bookworm-slim AS ts-prod-deps
+
+WORKDIR /app
+RUN corepack enable && corepack prepare pnpm@10.30.3 --activate || corepack enable
+
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY apps/api/package.json apps/api/package.json
+COPY apps/studio/package.json apps/studio/package.json
+COPY packages/agent-worker/package.json packages/agent-worker/package.json
+COPY packages/cli/package.json packages/cli/package.json
+COPY packages/config/package.json packages/config/package.json
+COPY packages/db/package.json packages/db/package.json
+COPY packages/extensions/package.json packages/extensions/package.json
+COPY packages/kernel-wasm/package.json packages/kernel-wasm/package.json
+
+RUN pnpm install --frozen-lockfile --prod
+
 FROM ts-deps AS api-build
 
 COPY packages/config packages/config
@@ -36,12 +53,20 @@ FROM node:24-bookworm-slim AS api
 ENV NODE_ENV=production
 WORKDIR /app
 
-COPY --from=api-build /app/package.json /app/pnpm-workspace.yaml ./
-COPY --from=api-build /app/node_modules ./node_modules
-COPY --from=api-build /app/packages/config ./packages/config
-COPY --from=api-build /app/packages/db ./packages/db
-COPY --from=api-build /app/packages/extensions ./packages/extensions
-COPY --from=api-build /app/apps/api ./apps/api
+COPY --from=ts-prod-deps /app/package.json /app/pnpm-workspace.yaml ./
+COPY --from=ts-prod-deps /app/node_modules ./node_modules
+COPY --from=api-build /app/packages/config/package.json ./packages/config/package.json
+COPY --from=api-build /app/packages/config/dist ./packages/config/dist
+COPY --from=ts-prod-deps /app/packages/config/node_modules ./packages/config/node_modules
+COPY --from=api-build /app/packages/db/package.json ./packages/db/package.json
+COPY --from=api-build /app/packages/db/dist ./packages/db/dist
+COPY --from=ts-prod-deps /app/packages/db/node_modules ./packages/db/node_modules
+COPY --from=api-build /app/packages/extensions/package.json ./packages/extensions/package.json
+COPY --from=api-build /app/packages/extensions/dist ./packages/extensions/dist
+COPY --from=ts-prod-deps /app/packages/extensions/node_modules ./packages/extensions/node_modules
+COPY --from=api-build /app/apps/api/package.json ./apps/api/package.json
+COPY --from=api-build /app/apps/api/dist ./apps/api/dist
+COPY --from=ts-prod-deps /app/apps/api/node_modules ./apps/api/node_modules
 COPY --from=api-build /app/sql ./sql
 COPY LICENSE NOTICE THIRD_PARTY_NOTICES.txt ./
 
@@ -58,17 +83,32 @@ COPY apps/studio apps/studio
 
 RUN pnpm --filter @archwayai/flows-config --filter @archwayai/flows-extensions --filter @archwayai/flows-studio build
 
+FROM rust:1.95-bookworm AS kernel-wasm-builder
+
+WORKDIR /src
+RUN rustup target add wasm32-unknown-unknown
+COPY Cargo.toml Cargo.lock ./
+COPY crates crates
+RUN cargo build --release --locked -p flows-kernel --target wasm32-unknown-unknown
+
 FROM node:24-bookworm-slim AS studio
 
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
 WORKDIR /app
 
-COPY --from=studio-build /app/package.json /app/pnpm-workspace.yaml ./
-COPY --from=studio-build /app/node_modules ./node_modules
-COPY --from=studio-build /app/packages/config ./packages/config
-COPY --from=studio-build /app/packages/extensions ./packages/extensions
-COPY --from=studio-build /app/apps/studio ./apps/studio
+COPY --from=ts-prod-deps /app/package.json /app/pnpm-workspace.yaml ./
+COPY --from=ts-prod-deps /app/node_modules ./node_modules
+COPY --from=studio-build /app/packages/config/package.json ./packages/config/package.json
+COPY --from=studio-build /app/packages/config/dist ./packages/config/dist
+COPY --from=ts-prod-deps /app/packages/config/node_modules ./packages/config/node_modules
+COPY --from=studio-build /app/packages/extensions/package.json ./packages/extensions/package.json
+COPY --from=studio-build /app/packages/extensions/dist ./packages/extensions/dist
+COPY --from=ts-prod-deps /app/packages/extensions/node_modules ./packages/extensions/node_modules
+COPY --from=studio-build /app/apps/studio/package.json ./apps/studio/package.json
+COPY --from=studio-build /app/apps/studio/.next ./apps/studio/.next
+COPY --from=ts-prod-deps /app/apps/studio/node_modules ./apps/studio/node_modules
+COPY --from=kernel-wasm-builder /src/target/wasm32-unknown-unknown/release/flows_kernel.wasm ./packages/kernel-wasm/dist/flows_kernel.wasm
 COPY LICENSE NOTICE THIRD_PARTY_NOTICES.txt ./
 RUN install -d -o node -g node -m 0755 /app/apps/studio/.next/cache
 

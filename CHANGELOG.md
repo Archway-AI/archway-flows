@@ -4,6 +4,12 @@ All notable changes to Archway Flows are documented in this file.
 
 ## [Unreleased]
 
+### Zero-Guessing Studio Authoring
+- Added local browser-side Rust/WASM expression (`$expr`) and `FilterNode` live preview in Flows Studio (`GET /api/kernel-wasm`, `apps/studio/src/lib/wasm-preview.ts`) backed by compiled `flows_kernel.wasm` with pure-TS fallback before hydration.
+- Added clickable upstream data-pill mapping (`DataPillPicker`) in `SchemaForm` and `ExpressionEditor` displaying field types and live sample values from `pinData`, recorded runs, and extension schemas, plus 1-click "Pin this output" from both `DryRunDrawer` and `RunInspector`.
+- Added authenticated, Postgres 18 `FORCE RLS` tenant-isolated Server-Sent Events run streaming (`GET /v1/runs/:runId/stream` with per-org concurrency caps and abort cleanup), streaming passthrough in Studio's `/api/flows` proxy, and live status/timing/Action Ledger receipt badges on React Flow canvas nodes.
+- Added schema-locked Flow Copilot (`POST /v1/copilot/draft` + Studio `CopilotPanel`) that reads registered extension manifests and Connect `tools/list` descriptors, pins exact `connect-tool-digest/v1` hashes, enforces secret scanning, configured flow validation (plus browser WASM kernel verification when loaded), and zero-write dry-run simulation, and presents an Undo-safe canvas diff.
+
 ### Inline Sandboxed JavaScript/TypeScript `code` Nodes
 - Added inline JavaScript and TypeScript support on `type: "code"` nodes (`language: "javascript" | "js" | "typescript" | "ts"`, `code`, 512 KiB limit) with process-isolated execution in the dedicated `flows-js-runner` binary (`env_clear()`, zero inherited worker secrets, pre-parse structural bounds, OXC TypeScript stripping + semantic validation, QuickJS-NG memory/stack/interrupt limits, lossless recursive JSON output validation, parent-side defense-in-depth canonical/secret re-validation, and hard `SIGKILL` deadline enforcement).
 - Gated strict `code` node validation and source selection in Temporal workflows behind patch ID `flows-inline-js-code-v1` to preserve replay compatibility for pre-existing workflow histories.

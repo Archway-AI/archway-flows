@@ -23,13 +23,18 @@ export function generateDefaultsFromSchema(schema: JsonSchema | undefined): unkn
   }
 }
 const coreDefaults: Record<string, Record<string, unknown>> = {
-  branch: { condition: { op: 'exists', path: 'trigger.properties' } },
-  switch: { cases: ['case_a', 'case_b'] },
+  branch: { condition: { op: 'exists', path: 'trigger.properties', value: true } },
+  switch: {
+    cases: [
+      { port: 'case_a', condition: { op: 'exists', path: 'trigger.properties', value: true } },
+      { port: 'case_b', condition: { op: 'exists', path: 'trigger.properties', value: false } },
+    ],
+  },
   wait: { durationSec: 3600 },
   hold_until: { eventName: 'order_paid', timeoutSec: 86400 },
   for_each: { items: { $expr: 'trigger.properties.items' } },
   parallel: { branches: ['branch_a', 'branch_b'] },
-  merge: { strategy: 'wait_all_reachable' },
+  merge: { mode: 'wait_all_reachable' },
   approval: { ledgerAction: 'org.action.review', risk: 'high', expiresInSec: 86400 },
   http_request: { method: 'GET', url: 'https://example.com', sideEffects: 'none' },
   agent: { allowedTools: ['commerce_get_order'], maxSteps: 6, timeoutMs: 30000, outputSchema: { type: 'object', properties: {}, additionalProperties: false } },

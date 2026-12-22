@@ -2,12 +2,15 @@
 
 import { AlertCircle, AlertTriangle, ExternalLink, RefreshCw, Trash2 } from 'lucide-react';
 import { useMemo, useState, type Dispatch, type SetStateAction } from 'react';
-import type { ExtensionPicker } from '@archwayai/flows-extensions';
+import type { ExtensionPicker, PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
 import { buildConnectKeysUrl } from '../lib/api-client';
 import {
   applyCodeInputEdit,
+  applyFilterDraftEdit,
+  getFilterFieldKey,
   isCodeInputExpr,
   resolveCodeInputView,
+  resolveFilterDraftView,
   switchCodeInputMode,
   type CodeInputDraftEntry,
   type CodeInputModeCache,
@@ -15,6 +18,12 @@ import {
 } from '../lib/code-input-draft';
 import type { FlowValidationFinding, PaletteItem, StudioNode, StudioFlow, StudioDataSource, StudioRunStep, ExtensionManifest } from '../lib/types';
 import { computeUpstreamPaths, upstreamIds } from '../lib/upstream-schema';
+import {
+  buildHoldUntilPreviewPayload,
+  buildPreviewContext,
+  previewFilter,
+  useBrowserWasmKernel,
+} from '../lib/wasm-preview';
 import { PinDataPanel } from './PinDataPanel';
 import { ExpressionEditor } from './ExpressionEditor';
 import { SchemaForm, type JsonSchema } from './SchemaForm';
@@ -29,6 +38,7 @@ interface NodeInspectorProps {
   flow: StudioFlow;
   dataSource: StudioDataSource;
   manifests: readonly ExtensionManifest[];
+  connectTools?: readonly PinnedConnectToolDescriptor[];
   runSteps: readonly StudioRunStep[];
   commitFlow: (flow: StudioFlow) => void;
   isTrigger: boolean;
@@ -45,13 +55,16 @@ interface NodeInspectorProps {
   onCodeInputDraftsChange?: Dispatch<SetStateAction<Record<string, CodeInputDraftEntry>>>;
   codeInputModes?: Record<string, CodeInputModeCache>;
   onCodeInputModesChange?: Dispatch<SetStateAction<Record<string, CodeInputModeCache>>>;
+  filterDrafts?: Record<string, CodeInputDraftEntry>;
+  onFilterDraftsChange?: Dispatch<SetStateAction<Record<string, CodeInputDraftEntry>>>;
+  onCommitPin?: (nodeId: string, payload: unknown | null) => Promise<void>;
   onChange: (node: StudioNode) => void;
   onDelete?: () => void;
 }
 
 export function NodeInspector({
   node,
-  flow, dataSource, manifests, runSteps, commitFlow,
+  flow, dataSource, manifests, connectTools = [], runSteps, commitFlow,
   isTrigger,
   palette,
   pickers,
@@ -66,12 +79,16 @@ export function NodeInspector({
   onCodeInputDraftsChange,
   codeInputModes: controlledCodeInputModes,
   onCodeInputModesChange,
+  filterDrafts: controlledFilterDrafts,
+  onFilterDraftsChange,
+  onCommitPin,
   onChange,
   onDelete,
 }: NodeInspectorProps) {
   const [loadedChoices, setLoadedChoices] = useState<Record<string, LoadOptionChoice[]>>({});
   const [loadingPickerId, setLoadingPickerId] = useState<string | null>(null);
   const [pickerError, setPickerError] = useState<string>('');
+  const [localFilterDrafts, setLocalFilterDrafts] = useState<Record<string, CodeInputDraftEntry>>({});
   const [localCodeDrafts, setLocalCodeDrafts] = useState<Record<string, CodeSourceDraft>>({});
   const [localCodeInputDrafts, setLocalCodeInputDrafts] = useState<Record<string, CodeInputDraftEntry>>({});
   const [localCodeInputModes, setLocalCodeInputModes] = useState<Record<string, CodeInputModeCache>>({});
@@ -82,6 +99,8 @@ export function NodeInspector({
   const setCodeInputDrafts = onCodeInputDraftsChange ?? setLocalCodeInputDrafts;
   const codeInputModes = controlledCodeInputModes ?? localCodeInputModes;
   const setCodeInputModes = onCodeInputModesChange ?? setLocalCodeInputModes;
+  const filterDrafts = controlledFilterDrafts ?? localFilterDrafts;
+  const setFilterDrafts = onFilterDraftsChange ?? setLocalFilterDrafts;
 
   const isCodeNode = node.type === 'code' && !isTrigger;
   const codeExprInput = isCodeNode && isCodeInputExpr(node.input);
@@ -100,8 +119,34 @@ export function NodeInspector({
     [palette, node.tool, node.type, node.schemaHash],
   );
 
-  const expressionPaths = useMemo(() => computeUpstreamPaths(flow, node.id, manifests, runSteps), [flow, node.id, manifests, runSteps]);
+  const expressionPaths = useMemo(
+    () => computeUpstreamPaths(flow, node.id, manifests, runSteps, connectTools),
+    [flow, node.id, manifests, runSteps, connectTools],
+  );
   const allowedIds = useMemo(() => upstreamIds(flow, node.id), [flow, node.id]);
+  const { kernel: wasmKernel } = useBrowserWasmKernel();
+  const previewBundle = useMemo(
+    () => buildPreviewContext(flow, node.id, manifests, runSteps, connectTools),
+    [flow, node.id, manifests, runSteps, connectTools],
+  );
+  const filterFieldKey = getFilterFieldKey(node, isTrigger);
+  const activeFilterValue = filterFieldKey ? node[filterFieldKey] : undefined;
+  const isExprCondition = filterFieldKey === 'condition' && isCodeInputExpr(activeFilterValue);
+  const filterView = filterFieldKey && !isExprCondition
+    ? resolveFilterDraftView(activeFilterValue, filterDrafts[node.id], isTrigger)
+    : null;
+  const activeFilterPreview = useMemo(() => {
+    if (!filterFieldKey || activeFilterValue === undefined || isExprCondition || filterView?.error) return null;
+    const targetContext = isTrigger
+      ? previewBundle.triggerPayload
+      : node.type === 'hold_until'
+        ? buildHoldUntilPreviewPayload(node, previewBundle.triggerPayload, {
+            context: previewBundle.context,
+            pinData: flow.pinData,
+          })
+        : previewBundle.context;
+    return previewFilter(activeFilterValue, targetContext, wasmKernel);
+  }, [filterFieldKey, activeFilterValue, isExprCondition, filterView?.error, isTrigger, node, flow.pinData, previewBundle, wasmKernel]);
   const schema = match?.inputSchema as JsonSchema | undefined;
   const relevantPickers = useMemo(() => {
     if (match?.pickers && match.pickers.length > 0) return match.pickers;
@@ -259,6 +304,53 @@ export function NodeInspector({
         )}
       </section>
 
+      {filterFieldKey && !isExprCondition && filterView && (
+        <section className="studio-inspector-section" aria-label="Condition filter preview">
+          <div className="studio-field-heading">
+            <h3>{isTrigger ? 'Trigger filter' : node.type === 'hold_until' ? 'Resume event filter' : 'Condition filter'}</h3>
+            {activeFilterPreview && (
+              <span
+                className={`studio-validation-pill${activeFilterPreview.ok ? (activeFilterPreview.matched ? ' is-ok' : ' is-warn') : ' is-error'}`}
+                role="status"
+              >
+                <span className="mono">{activeFilterPreview.engine.toUpperCase()}</span>
+                <span>
+                  {activeFilterPreview.ok
+                    ? activeFilterPreview.matched
+                      ? 'Matches (true)'
+                      : 'No match (false)'
+                    : activeFilterPreview.error}
+                </span>
+              </span>
+            )}
+          </div>
+          <textarea
+            aria-label={isTrigger ? 'Trigger filter JSON' : node.type === 'hold_until' ? 'Resume event filter JSON' : 'Condition filter JSON'}
+            className="studio-textarea mono"
+            rows={5}
+            spellCheck={false}
+            disabled={disabled}
+            value={filterView.raw}
+            onChange={event => {
+              const result = applyFilterDraftEdit(event.target.value, filterView.formatted, isTrigger);
+              setFilterDrafts(current => ({ ...current, [node.id]: result.entry }));
+              if (result.ok) {
+                const nextNode: StudioNode = { ...node, [filterFieldKey]: result.parsed };
+                if (node.type === 'hold_until' && Object.hasOwn(nextNode, 'condition')) {
+                  delete nextNode.condition;
+                }
+                onChange(nextNode);
+              }
+            }}
+          />
+          {filterView.error && (
+            <p className="studio-help" role="alert">
+              {filterView.error}
+            </p>
+          )}
+        </section>
+      )}
+
       {isCodeNode && (() => {
         const isWasmMode = typeof node.wasmBase64 === 'string' || node.transformSpec !== undefined;
         const literalValue = codeInputView?.raw ?? 'null';
@@ -407,6 +499,8 @@ export function NodeInspector({
                 disabled={disabled}
                 paths={expressionPaths}
                 allowedIds={allowedIds}
+                previewContext={previewBundle.context}
+                wasmKernel={wasmKernel}
                 onChange={nextExpr => onChange({ ...node, input: { $expr: nextExpr } })}
               />
             ) : (
@@ -446,6 +540,8 @@ export function NodeInspector({
             label="Arguments"
             expressionPaths={expressionPaths}
             allowedIds={allowedIds}
+            previewContext={previewBundle.context}
+            wasmKernel={wasmKernel}
             schema={schema}
             value={node.args ?? {}}
             disabled={disabled}
@@ -551,6 +647,8 @@ export function NodeInspector({
             key={`${node.id}-idempotency`}
             expressionPaths={expressionPaths}
             allowedIds={allowedIds}
+            previewContext={previewBundle.context}
+            wasmKernel={wasmKernel}
             label="Idempotency key"
             schema={{ type: 'string', description: 'Required when side effects are non-idempotent.' }}
             value={node.idempotencyKey ?? ''}
@@ -585,7 +683,15 @@ export function NodeInspector({
         </section>
       )}
 
-      <PinDataPanel key={node.id} flow={flow} node={node} disabled={disabled} dataSource={dataSource} onChange={commitFlow} />
+      <PinDataPanel
+        key={node.id}
+        flow={flow}
+        node={node}
+        disabled={disabled}
+        dataSource={dataSource}
+        onChange={commitFlow}
+        onCommitPin={onCommitPin}
+      />
 
       {!isTrigger && onDelete && (
         <div className="studio-inspector-footer">

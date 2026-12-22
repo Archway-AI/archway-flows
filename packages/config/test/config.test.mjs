@@ -488,3 +488,1121 @@ test('code node validation parity covers sources, 512 KiB cap, ASCII whitespace,
   assert.equal(embeddedRes.ok, false);
   assert.ok(embeddedRes.findings.some(f => f.rule === 'INVALID_CODE' && f.path.includes('nodes.0.definition')), JSON.stringify(embeddedRes));
 });
+
+test('simulator and kernel-expr preserve 64-bit integer precision and loop.index validation', async () => {
+  const { simulateFlowDryRun, evaluateKernelExpr, validateFlowDefinition } = await import('../dist/index.js');
+  const wrap = (node) => ({
+    schema: 'archway.flows.definition.v1',
+    slug: 'bigint-parity',
+    title: 'Bigint Parity',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [node],
+    edges: [{ from: 'start', port: 'out', to: node.id }],
+  });
+  const bigIntFlow = wrap({
+    id: 'big',
+    type: 'transform',
+    output: {
+      a: { $expr: 'concat("id-", 9007199254740993)' },
+      b: { $expr: 'concat(coalesce(null, coalesce(null, 9007199254740993)))' },
+      c: { $expr: 'concat(int("9007199254740993"))' },
+      d: { $expr: 'str(int(1e16))' },
+      e: { $expr: 'str(int(9007199254740992.0))' },
+    },
+  });
+  const bigSim = await simulateFlowDryRun(bigIntFlow);
+  assert.equal(bigSim.ok, true, JSON.stringify(bigSim));
+  assert.deepEqual(bigSim.steps[0].output, {
+    a: evaluateKernelExpr('concat("id-", 9007199254740993)', {}),
+    b: evaluateKernelExpr('concat(coalesce(null, coalesce(null, 9007199254740993)))', {}),
+    c: evaluateKernelExpr('concat(int("9007199254740993"))', {}),
+    d: evaluateKernelExpr('str(int(1e16))', {}),
+    e: evaluateKernelExpr('str(int(9007199254740992.0))', {}),
+  });
+  assert.equal(bigSim.steps[0].output.a, 'id-9007199254740993');
+  assert.equal(bigSim.steps[0].output.b, '9007199254740993');
+  assert.equal(bigSim.steps[0].output.c, '9007199254740993');
+  assert.equal(bigSim.steps[0].output.d, '10000000000000000');
+  assert.equal(bigSim.steps[0].output.e, '9007199254740992');
+
+  const underflowSim = await simulateFlowDryRun(wrap({
+    id: 'underflow',
+    type: 'transform',
+    output: { x: { $expr: 'str(int(-9223372036854775809))' } },
+  }));
+  assert.equal(underflowSim.ok, false);
+  const rawUnderflowSim = await simulateFlowDryRun(wrap({
+    id: 'raw_underflow',
+    type: 'transform',
+    output: { x: { $expr: 'str(-9223372036854775809)' } },
+  }));
+  assert.equal(rawUnderflowSim.ok, false);
+  const rawU64Sim = await simulateFlowDryRun(wrap({
+    id: 'raw_u64',
+    type: 'transform',
+    output: { a: { $expr: 'str(9223372036854775808)' }, b: { $expr: 'str(18446744073709551615)' } },
+  }));
+  assert.equal(rawU64Sim.ok, true, JSON.stringify(rawU64Sim));
+  assert.deepEqual(rawU64Sim.steps[0].output, {
+    a: evaluateKernelExpr('str(9223372036854775808)', {}),
+    b: evaluateKernelExpr('str(18446744073709551615)', {}),
+  });
+  const rawU64OverflowSim = await simulateFlowDryRun(wrap({
+    id: 'raw_u64_over',
+    type: 'transform',
+    output: { x: { $expr: 'str(18446744073709551616)' } },
+  }));
+  assert.equal(rawU64OverflowSim.ok, false);
+  const badLenSim = await simulateFlowDryRun(wrap({
+    id: 'bad_len',
+    type: 'transform',
+    output: { x: { $expr: 'len(trigger.missing)' } },
+  }));
+  assert.equal(badLenSim.ok, false);
+  const badLowerSim = await simulateFlowDryRun(wrap({
+    id: 'bad_lower',
+    type: 'transform',
+    output: { x: { $expr: 'lower(123)' } },
+  }));
+  assert.equal(badLowerSim.ok, false);
+  for (const badExpr of [
+    'len("abc", 2)',
+    'lower("HELLO", 2)',
+    'upper("hi", 2)',
+    'coalesce("ok", 18446744073709551616)',
+    'coalesce("ok", -9223372036854775809)',
+    'coalesce("ok", len("a", 2))',
+    'coalesce("ok", lower("a", 2))',
+    'coalesce("ok", upper("a", 2))',
+    'coalesce("ok", str("a", 2))',
+    'coalesce("ok", int(1, 2))',
+    'coalesce("ok", concat())',
+    'coalesce("ok", coalesce())',
+    'coalesce("ok", vars)',
+    'coalesce("ok", length("hi"))',
+    'coalesce("ok", 01)',
+    'coalesce("ok", 1e999)',
+    `steps.${'a'.repeat(64)}.output`,
+  ]) {
+    const sim = await simulateFlowDryRun(wrap({
+      id: 'bad_parity',
+      type: 'transform',
+      output: { x: { $expr: badExpr } },
+    }));
+    assert.equal(sim.ok, false, `Expected simulator to reject ${badExpr}`);
+    assert.throws(() => evaluateKernelExpr(badExpr, {}), `Expected kernel-expr to reject ${badExpr}`);
+  }
+
+  const chainedBranchFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'chained-branch',
+    title: 'Chained branch',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'alpha', type: 'branch', condition: { op: 'exists', path: 'trigger', value: true } },
+      { id: 'beta', type: 'branch', condition: { $expr: 'steps.alpha.output.result' } },
+      { id: 'done', type: 'noop' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'alpha' },
+      { from: 'alpha', port: 'true', to: 'beta' },
+      { from: 'beta', port: 'true', to: 'done' },
+    ],
+  };
+  const chainedBranchSim = await simulateFlowDryRun(chainedBranchFlow, { triggerPayload: { ok: true } });
+  assert.equal(chainedBranchSim.ok, true, JSON.stringify(chainedBranchSim));
+  assert.deepEqual(chainedBranchSim.steps[0]?.output, { result: true });
+  assert.deepEqual(chainedBranchSim.steps.map(s => s.nodeId), ['alpha', 'beta', 'done']);
+
+  const nonBoolSwitchSim = await simulateFlowDryRun({
+    schema: 'archway.flows.definition.v1',
+    slug: 'non-bool-switch',
+    title: 'Non-bool switch',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [{ id: 'sw', type: 'switch', cases: [{ port: 'a', condition: { $expr: '"false"' } }] }],
+    edges: [{ from: 'start', port: 'out', to: 'sw' }],
+  });
+  assert.equal(nonBoolSwitchSim.ok, false);
+  assert.equal(nonBoolSwitchSim.steps[0]?.error, 'EXPECTED_BOOLEAN');
+
+  const implicitLoopEntryFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'implicit-loop-entry',
+    title: 'Implicit loop entry',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [{
+      id: 'each',
+      type: 'for_each',
+      items: { $expr: 'trigger.items' },
+      body: {
+        nodes: [
+          { id: 'step_one', type: 'transform', output: { seen: { $expr: 'loop.item' } } },
+          { id: 'step_two', type: 'transform', output: { next: { $expr: 'steps.step_one.output.seen' } } },
+        ],
+      },
+    }],
+    edges: [{ from: 'start', port: 'out', to: 'each' }],
+  };
+  assert.equal(validateFlowDefinition(implicitLoopEntryFlow).ok, true);
+  const implicitLoopSim = await simulateFlowDryRun(implicitLoopEntryFlow, { triggerPayload: { items: ['a', 'b'] } });
+  assert.equal(implicitLoopSim.ok, true, JSON.stringify(implicitLoopSim));
+  assert.deepEqual(
+    implicitLoopSim.steps.filter(s => s.nodeId === 'step_two').map(s => s.output),
+    [{ next: 'a' }, { next: 'b' }],
+  );
+
+  const loopClearStateFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'loop-clear-steps',
+    title: 'Loop clear steps',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [{
+      id: 'each',
+      type: 'for_each',
+      items: { $expr: 'trigger.items' },
+      body: {
+        entry: 'gate',
+        nodes: [
+          { id: 'gate', type: 'branch', condition: { op: 'eq', path: 'loop.item.flag', value: true } },
+          { id: 'set_val', type: 'transform', output: { seen: { $expr: 'loop.item.id' } } },
+          { id: 'read_val', type: 'transform', output: { val: { $expr: 'coalesce(steps.set_val.output.seen, "none")' } } },
+        ],
+        edges: [
+          { from: 'gate', port: 'true', to: 'set_val' },
+          { from: 'set_val', port: 'out', to: 'read_val' },
+          { from: 'gate', port: 'false', to: 'read_val' },
+        ],
+      },
+    }],
+    edges: [{ from: 'start', port: 'out', to: 'each' }],
+  };
+  const loopClearSim = await simulateFlowDryRun(loopClearStateFlow, {
+    triggerPayload: { items: [{ id: 'first', flag: true }, { id: 'second', flag: false }] },
+    strictKernelExpr: true,
+  });
+  assert.equal(loopClearSim.ok, true, JSON.stringify(loopClearSim));
+  assert.deepEqual(
+    loopClearSim.steps.filter(s => s.nodeId === 'read_val').map(s => s.output),
+    [{ val: 'first' }, { val: 'none' }],
+  );
+
+  assert.throws(() => evaluateKernelExpr('str(trigger)', { trigger: { id: 9007199254740992 } }));
+
+  const strictDedupeHyphen = await simulateFlowDryRun(wrap({
+    id: 'dd',
+    type: 'dedupe',
+    items: { $expr: 'trigger.items' },
+    keyExpr: 'loop.item.order-id',
+  }), {
+    triggerPayload: { items: [{ 'order-id': 'a' }, { 'order-id': 'a' }, { 'order-id': 'b' }] },
+    strictKernelExpr: true,
+  });
+  assert.equal(strictDedupeHyphen.ok, true, JSON.stringify(strictDedupeHyphen));
+  assert.equal(strictDedupeHyphen.steps[0]?.output?.length, 2);
+
+  const strictDedupeExprObj = await simulateFlowDryRun(wrap({
+    id: 'dd2',
+    type: 'dedupe',
+    items: { $expr: 'trigger.items' },
+    keyExpr: { $expr: 'loop.item.order-id' },
+  }), {
+    triggerPayload: { items: [{ 'order-id': 'x' }, { 'order-id': 'x' }, { 'order-id': 'y' }] },
+    strictKernelExpr: true,
+  });
+  assert.equal(strictDedupeExprObj.ok, true, JSON.stringify(strictDedupeExprObj));
+  assert.equal(strictDedupeExprObj.steps[0]?.output?.length, 2);
+
+  const strictDedupeLowerKey = await simulateFlowDryRun(wrap({
+    id: 'dd_lower',
+    type: 'dedupe',
+    items: { $expr: 'trigger.items' },
+    key: 'lower(loop.item.id)',
+  }), {
+    triggerPayload: { items: [{ id: 'A' }, { id: 'a' }, { id: 'B' }] },
+    strictKernelExpr: true,
+  });
+  assert.equal(strictDedupeLowerKey.ok, true, JSON.stringify(strictDedupeLowerKey));
+  assert.equal(strictDedupeLowerKey.steps[0]?.output?.length, 2);
+
+  const badDedupeByLoopExpr = validateFlowDefinition(wrap({
+    id: 'dd3',
+    type: 'dedupe',
+    items: { $expr: 'trigger.items' },
+    by: { $expr: 'loop.item.id' },
+  }));
+  assert.equal(badDedupeByLoopExpr.ok, false);
+
+  const joinByKeyFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'join-key-parity',
+    title: 'Join key parity',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'fork', type: 'parallel', branches: ['left', 'right'] },
+      { id: 'l', type: 'transform', output: [{ id: 'k1', a: 1 }] },
+      { id: 'r', type: 'transform', output: [{ id: 'k1', b: 2 }] },
+      { id: 'join', type: 'merge', mode: 'join_by_key', joinKey: { $expr: 'concat(trigger.id, "-", str(loop.index))' } },
+      { id: 'after', type: 'transform', output: { items: { $expr: 'steps.join.output.items' } } },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'fork' },
+      { from: 'fork', port: 'left', to: 'l' },
+      { from: 'fork', port: 'right', to: 'r' },
+      { from: 'l', port: 'out', to: 'join' },
+      { from: 'r', port: 'out', to: 'join' },
+      { from: 'join', port: 'out', to: 'after' },
+    ],
+  };
+  const joinSim = await simulateFlowDryRun(joinByKeyFlow, { strictKernelExpr: true });
+  assert.equal(joinSim.ok, true, JSON.stringify(joinSim));
+  assert.deepEqual(joinSim.steps.find(s => s.nodeId === 'after')?.output, { items: [{ id: 'k1', a: 1, b: 2 }] });
+  assert.equal(joinSim.steps.find(s => s.nodeId === 'join')?.output?.mode, 'join_by_key');
+  assert.deepEqual(joinSim.steps.find(s => s.nodeId === 'join')?.output?.byKey, { 's:k1-0': { id: 'k1', a: 1, b: 2 } });
+
+  const ghostDedupeKey = validateFlowDefinition(wrap({
+    id: 'dd_ghost',
+    type: 'dedupe',
+    items: { $expr: 'trigger.items' },
+    keyExpr: 'steps.ghost.output.id',
+  }));
+  assert.equal(ghostDedupeKey.ok, false);
+
+  const emptyBadDedupeKey = await simulateFlowDryRun(wrap({
+    id: 'dd_empty_bad',
+    type: 'dedupe',
+    items: { $expr: 'trigger.items' },
+    key: 'length(loop.item.id)',
+  }), { triggerPayload: { items: [] }, strictKernelExpr: true });
+  assert.equal(emptyBadDedupeKey.ok, false);
+
+  const unsafeIntDedupeKey = await simulateFlowDryRun(wrap({
+    id: 'dd_unsafe_int',
+    type: 'dedupe',
+    items: { $expr: 'trigger.items' },
+    key: 'int(loop.item.id)',
+  }), {
+    triggerPayload: { items: [{ id: '9007199254740992' }, { id: '9007199254740993' }] },
+    strictKernelExpr: true,
+  });
+  assert.equal(unsafeIntDedupeKey.ok, false);
+
+  const implicitUnreachedMerge = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'implicit-branch-merge',
+    title: 'Implicit branch merge',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'fork', type: 'parallel' },
+      { id: 'left_branch', type: 'transform', output: [{ id: 'a', src: 'left' }] },
+      { id: 'right_gate', type: 'branch', condition: { op: 'eq', path: 'trigger.takeRight', value: true } },
+      { id: 'right_branch', type: 'transform', output: [{ id: 'b', src: 'right' }] },
+      { id: 'right_skip', type: 'transform', output: [{ id: 'skip', src: 'skipped' }] },
+      { id: 'join', type: 'merge', mode: 'join_by_key', joinKey: 'id' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'fork' },
+      { from: 'fork', port: 'out', to: 'left_branch' },
+      { from: 'fork', port: 'out', to: 'right_gate' },
+      { from: 'left_branch', port: 'out', to: 'join' },
+      { from: 'right_gate', port: 'true', to: 'right_branch' },
+      { from: 'right_gate', port: 'false', to: 'right_skip' },
+      { from: 'right_branch', port: 'out', to: 'join' },
+    ],
+  };
+  const implicitMergeSim = await simulateFlowDryRun(implicitUnreachedMerge, {
+    triggerPayload: { takeRight: false },
+    strictKernelExpr: true,
+  });
+  assert.equal(implicitMergeSim.ok, true, JSON.stringify(implicitMergeSim));
+  const mergeOut = implicitMergeSim.steps.find(s => s.nodeId === 'join')?.output;
+  assert.deepEqual(Object.keys(mergeOut.branches), ['left_branch']);
+  assert.deepEqual(mergeOut.items, [{ id: 'a', src: 'left' }]);
+
+  const nonDominatingRefFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'non-dom-ref',
+    title: 'Non dom ref',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'br', type: 'branch', condition: { op: 'eq', path: 'trigger.ok', value: true } },
+      { id: 'only_true', type: 'transform', output: { id: '1' } },
+      { id: 'dd', type: 'dedupe', items: { $expr: 'trigger.items' }, keyExpr: 'steps.only_true.output.id' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'br' },
+      { from: 'br', port: 'true', to: 'only_true' },
+      { from: 'only_true', port: 'out', to: 'dd' },
+      { from: 'br', port: 'false', to: 'dd' },
+    ],
+  };
+  assert.equal(validateFlowDefinition(nonDominatingRefFlow).ok, false);
+
+  const validKeyExprBadKey = await simulateFlowDryRun(wrap({
+    id: 'dd_both',
+    type: 'dedupe',
+    items: { $expr: 'trigger.items' },
+    keyExpr: 'loop.item.id',
+    key: 'length(loop.item.id)',
+  }), { triggerPayload: { items: [] }, strictKernelExpr: true });
+  assert.equal(validKeyExprBadKey.ok, false);
+
+  const hyphenDedupeField = validateFlowDefinition(wrap({
+    id: 'dd_hyphen_field',
+    type: 'dedupe',
+    items: { $expr: 'trigger.items' },
+    field: 'order-id',
+  }));
+  assert.equal(hyphenDedupeField.ok, false);
+
+  const unsafeBoundaryInt = await simulateFlowDryRun(wrap({
+    id: 'bad_int_out',
+    type: 'transform',
+    output: { id: { $expr: 'int("9007199254740993")' } },
+  }), { strictKernelExpr: true });
+  assert.equal(unsafeBoundaryInt.ok, false);
+
+  const deepPath = 'a.b.c.d.e.f.g.h.id';
+  const mkDeep = (id) => ({ a: { b: { c: { d: { e: { f: { g: { h: { id } } } } } } } } });
+  const deepDedupe = await simulateFlowDryRun(wrap({
+    id: 'dd_deep',
+    type: 'dedupe',
+    items: { $expr: 'trigger.items' },
+    field: deepPath,
+  }), { triggerPayload: { items: [mkDeep('1'), mkDeep('2')] }, strictKernelExpr: true });
+  assert.equal(deepDedupe.ok, true, JSON.stringify(deepDedupe));
+  assert.equal(deepDedupe.steps[0]?.output?.length, 2);
+
+  const makeMergeParityFlow = (mode, extra = {}) => ({
+    schema: 'archway.flows.definition.v1',
+    slug: `merge-${mode.replaceAll('_', '-')}`,
+    title: `Merge ${mode}`,
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'fork', type: 'parallel' },
+      { id: 'b1_gate', type: 'branch', condition: { op: 'eq', path: 'trigger.first', value: true } },
+      { id: 'b1_hit', type: 'transform', output: { v: 1 } },
+      { id: 'b1_skip', type: 'noop' },
+      { id: 'b2_hit', type: 'transform', output: { v: 2 } },
+      { id: 'join', type: 'merge', mode, ...extra },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'fork' },
+      { from: 'fork', port: 'branch_a', to: 'b1_gate' },
+      { from: 'fork', port: 'branch_b', to: 'b2_hit' },
+      { from: 'b1_gate', port: 'true', to: 'b1_hit' },
+      { from: 'b1_gate', port: 'false', to: 'b1_skip' },
+      { from: 'b1_hit', port: 'out', to: 'join' },
+      { from: 'b2_hit', port: 'out', to: 'join' },
+    ],
+  });
+  const firstCompletedSim = await simulateFlowDryRun(makeMergeParityFlow('first_completed'), {
+    triggerPayload: { first: false },
+    strictKernelExpr: true,
+  });
+  assert.equal(firstCompletedSim.ok, true, JSON.stringify(firstCompletedSim));
+  assert.equal(firstCompletedSim.steps.find(s => s.nodeId === 'join')?.output?.winner, 'branch_b');
+
+  const nOfFailSim = await simulateFlowDryRun(makeMergeParityFlow('n_of', { n: 2 }), {
+    triggerPayload: { first: false },
+    strictKernelExpr: true,
+  });
+  assert.equal(nOfFailSim.ok, false);
+  assert.match(nOfFailSim.error ?? '', /MERGE_QUORUM_NOT_MET/);
+
+  const waitAllSim = await simulateFlowDryRun(makeMergeParityFlow('wait_all_reachable'), {
+    triggerPayload: { first: false },
+    strictKernelExpr: true,
+  });
+  assert.equal(waitAllSim.ok, true, JSON.stringify(waitAllSim));
+  assert.deepEqual(waitAllSim.steps.find(s => s.nodeId === 'join')?.output, {
+    mode: 'wait_all_reachable',
+    branches: { branch_b: { v: 2 } },
+    skipped: ['branch_a'],
+  });
+
+  const strictDedupeBadPlus = await simulateFlowDryRun(wrap({
+    id: 'dd_bad',
+    type: 'dedupe',
+    items: { $expr: 'trigger.items' },
+    keyExpr: 'loop.item.id + 1',
+  }), {
+    triggerPayload: { items: [{ id: 1 }] },
+    strictKernelExpr: true,
+  });
+  assert.equal(strictDedupeBadPlus.ok, false);
+  assert.throws(() => evaluateKernelExpr('str(int(-9223372036854775809))', {}));
+  assert.throws(() => evaluateKernelExpr('str(-9223372036854775809)', {}));
+  assert.throws(() => evaluateKernelExpr('str(18446744073709551616)', {}));
+  assert.throws(() => evaluateKernelExpr('len(trigger.missing)', { trigger: {} }));
+  assert.throws(() => evaluateKernelExpr('lower(123)', {}));
+
+  const nameOnlySwitch = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'name-switch',
+    title: 'Name Switch',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'sw', type: 'switch', cases: [{ name: 'gold', condition: { op: 'exists', path: 'trigger', value: true } }] },
+      { id: 'done', type: 'noop', output: { routed: 'gold' } },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'sw' },
+      { from: 'sw', port: 'gold', to: 'done' },
+    ],
+  };
+  assert.equal(validateFlowDefinition(nameOnlySwitch).ok, true);
+  const nameSwitchSim = await simulateFlowDryRun(nameOnlySwitch, { triggerPayload: { tier: 'gold' } });
+  assert.equal(nameSwitchSim.ok, true, JSON.stringify(nameSwitchSim));
+  assert.deepEqual(nameSwitchSim.steps.map(s => s.nodeId), ['sw', 'done']);
+  assert.deepEqual(nameSwitchSim.steps[0].output, { port: 'gold', matched: true });
+
+  const loopIndexFlow = wrap({
+    id: 'each',
+    type: 'for_each',
+    items: { $expr: 'trigger.items' },
+    body: [{
+      id: 'inner',
+      type: 'connect_tool',
+      tool: 't',
+      schemaHash: `sha256:${'a'.repeat(64)}`,
+      sideEffects: 'non_idempotent',
+      idempotencyKey: { $expr: 'concat("row-", str(loop.index))' },
+      args: { item: { $expr: 'loop.item' } },
+    }],
+  });
+  assert.equal(validateFlowDefinition(loopIndexFlow).ok, true);
+
+  const badLoopIndexProp = wrap({
+    id: 'each',
+    type: 'for_each',
+    items: { $expr: 'trigger.items' },
+    body: [{ id: 'inner', type: 'transform', output: { x: { $expr: 'loop.index.fake' } } }],
+  });
+  assert.equal(validateFlowDefinition(badLoopIndexProp).ok, false);
+
+  const invalidSecondaryDedupeKey = wrap({
+    id: 'dd_sec',
+    type: 'dedupe',
+    items: { $expr: 'trigger.items' },
+    keyExpr: 'loop.item.id',
+    key: 'length(loop.item.id)',
+  });
+  assert.equal(validateFlowDefinition(invalidSecondaryDedupeKey).ok, false);
+
+  const mixedParallelPorts = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'mixed-parallel',
+    title: 'Mixed parallel',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'fork', type: 'parallel' },
+      { id: 'a', type: 'noop' },
+      { id: 'b', type: 'noop' },
+      { id: 'join', type: 'merge', mode: 'wait_all_reachable' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'fork' },
+      { from: 'fork', port: 'branch_a', to: 'a' },
+      { from: 'fork', port: 'out', to: 'b' },
+      { from: 'a', port: 'out', to: 'join' },
+      { from: 'b', port: 'out', to: 'join' },
+    ],
+  };
+  assert.equal(validateFlowDefinition(mixedParallelPorts).ok, false);
+
+  const bareStepRefNonDom = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'bare-step-ref',
+    title: 'Bare step ref',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'br', type: 'branch', condition: { op: 'eq', path: 'trigger.go', value: true } },
+      { id: 'a', type: 'transform', output: { x: 1 } },
+      { id: 'b', type: 'noop' },
+      { id: 'after', type: 'transform', output: { ref: { $expr: 'steps.a' } } },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'br' },
+      { from: 'br', port: 'true', to: 'a' },
+      { from: 'br', port: 'false', to: 'b' },
+      { from: 'a', port: 'out', to: 'after' },
+      { from: 'b', port: 'out', to: 'after' },
+    ],
+  };
+  assert.equal(validateFlowDefinition(bareStepRefNonDom).ok, true);
+
+  assert.throws(() => evaluateKernelExpr('int("9007199254740993")', {}));
+  assert.equal(evaluateKernelExpr('str(int("9007199254740993"))', {}), '9007199254740993');
+
+  const defaultDeepDedupe = await simulateFlowDryRun(wrap({
+    id: 'dd_deep_default',
+    type: 'dedupe',
+    items: { $expr: 'trigger.items' },
+    keyExpr: 'loop.item.a.b.c.d.e.f.g.h.id',
+  }), {
+    triggerPayload: {
+      items: [
+        { a: { b: { c: { d: { e: { f: { g: { h: { id: 'x' } } } } } } } } },
+        { a: { b: { c: { d: { e: { f: { g: { h: { id: 'y' } } } } } } } } },
+      ],
+    },
+  });
+  assert.equal(defaultDeepDedupe.ok, true, JSON.stringify(defaultDeepDedupe));
+  assert.equal(defaultDeepDedupe.steps[0]?.output?.length, 2);
+
+  const firstCompletedIsolation = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'first-completed-isolation',
+    title: 'First completed isolation',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'fork', type: 'parallel' },
+      { id: 'a_step', type: 'transform', output: { from: 'a' } },
+      { id: 'b_step', type: 'transform', output: { from: 'b' } },
+      { id: 'join', type: 'merge', mode: 'first_completed' },
+      { id: 'after', type: 'transform', output: { leaked: { $expr: 'coalesce(steps.b_step.output.from, "clean")' } } },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'fork' },
+      { from: 'fork', port: 'branch_a', to: 'a_step' },
+      { from: 'fork', port: 'branch_b', to: 'b_step' },
+      { from: 'a_step', port: 'out', to: 'join' },
+      { from: 'b_step', port: 'out', to: 'join' },
+      { from: 'join', port: 'out', to: 'after' },
+    ],
+  };
+  const isoSim = await simulateFlowDryRun(firstCompletedIsolation, { strictKernelExpr: true });
+  assert.equal(isoSim.ok, true, JSON.stringify(isoSim));
+  assert.equal(isoSim.steps.find(s => s.nodeId === 'after')?.output?.leaked, 'clean');
+
+  const firstCompletedWithFailedBranch = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'first-completed-fail',
+    title: 'First completed fail tolerance',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'fork', type: 'parallel' },
+      { id: 'a_fail', type: 'aggregate', items: { $expr: 'trigger.bad' }, op: 'sum' },
+      { id: 'b_ok', type: 'transform', output: { ok: true } },
+      { id: 'join', type: 'merge', mode: 'first_completed' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'fork' },
+      { from: 'fork', port: 'branch_a', to: 'a_fail' },
+      { from: 'fork', port: 'branch_b', to: 'b_ok' },
+      { from: 'a_fail', port: 'out', to: 'join' },
+      { from: 'b_ok', port: 'out', to: 'join' },
+    ],
+  };
+  const failTolSim = await simulateFlowDryRun(firstCompletedWithFailedBranch, {
+    triggerPayload: { bad: ['not-a-num'] },
+    strictKernelExpr: true,
+  });
+  assert.equal(failTolSim.ok, true, JSON.stringify(failTolSim));
+  assert.equal(failTolSim.steps.find(s => s.nodeId === 'join')?.output?.winner, 'branch_b');
+  assert.equal(failTolSim.steps.find(s => s.nodeId === 'join')?.output?.errors?.branch_a, 'DATA_ERROR');
+
+  const mergeRouteErrorFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'merge-route-error',
+    title: 'Merge route error',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'fork', type: 'parallel' },
+      { id: 'a_fail', type: 'aggregate', items: { $expr: 'trigger.bad' }, op: 'sum' },
+      { id: 'b_ok', type: 'transform', output: { ok: true } },
+      { id: 'join', type: 'merge', mode: 'n_of', n: 2, onError: { strategy: 'route' } },
+      { id: 'fallback', type: 'transform', output: { errCode: { $expr: 'steps.join.error.code' }, bRan: { $expr: 'coalesce(steps.b_ok.output.ok, false)' } } },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'fork' },
+      { from: 'fork', port: 'branch_a', to: 'a_fail' },
+      { from: 'fork', port: 'branch_b', to: 'b_ok' },
+      { from: 'a_fail', port: 'out', to: 'join' },
+      { from: 'b_ok', port: 'out', to: 'join' },
+      { from: 'join', port: 'error', to: 'fallback' },
+    ],
+  };
+  const routeErrSim = await simulateFlowDryRun(mergeRouteErrorFlow, {
+    triggerPayload: { bad: ['x'] },
+    strictKernelExpr: true,
+  });
+  assert.equal(routeErrSim.ok, true, JSON.stringify(routeErrSim));
+  assert.deepEqual(routeErrSim.steps.find(s => s.nodeId === 'fallback')?.output, {
+    errCode: 'MERGE_QUORUM_NOT_MET',
+    bRan: false,
+  });
+
+  const duplicatePortQuorum = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'dup-port-quorum',
+    title: 'Dup port quorum',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'fork', type: 'parallel', branches: ['branch_a', 'branch_b'] },
+      { id: 'a1', type: 'transform', output: { n: 1 } },
+      { id: 'a2', type: 'transform', output: { n: 2 } },
+      { id: 'b_fail', type: 'aggregate', items: { $expr: 'trigger.bad' }, op: 'sum' },
+      { id: 'join', type: 'merge', mode: 'n_of', n: 2 },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'fork' },
+      { from: 'fork', port: 'branch_a', to: 'a1' },
+      { from: 'fork', port: 'branch_a', to: 'a2' },
+      { from: 'fork', port: 'branch_b', to: 'b_fail' },
+      { from: 'a1', port: 'out', to: 'join' },
+      { from: 'a2', port: 'out', to: 'join' },
+      { from: 'b_fail', port: 'out', to: 'join' },
+    ],
+  };
+  const dupPortSim = await simulateFlowDryRun(duplicatePortQuorum, {
+    triggerPayload: { bad: ['x'] },
+    strictKernelExpr: true,
+  });
+  assert.equal(dupPortSim.ok, false);
+  assert.match(dupPortSim.error ?? '', /MERGE_QUORUM_NOT_MET/);
+
+  const missingJoinKeyFlow = makeMergeParityFlow('join_by_key');
+  assert.equal(validateFlowDefinition(missingJoinKeyFlow).ok, false);
+
+  const loopContractFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'loop-contract',
+    title: 'Loop contract',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'each',
+        type: 'for_each',
+        items: { $expr: 'trigger.items' },
+        body: [{ id: 'fmt', type: 'transform', output: { doubled: { $expr: 'concat("v:", str(loop.item.id))' } } }],
+      },
+      { id: 'after', type: 'transform', output: { count: { $expr: 'steps.each.output.count' }, results: { $expr: 'steps.each.output.results' } } },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'each' },
+      { from: 'each', port: 'after_loop', to: 'after' },
+    ],
+  };
+  const loopSim = await simulateFlowDryRun(loopContractFlow, {
+    triggerPayload: { items: [{ id: 1 }, { id: 2 }] },
+    strictKernelExpr: true,
+  });
+  assert.equal(loopSim.ok, true, JSON.stringify(loopSim));
+  assert.deepEqual(loopSim.steps.find(s => s.nodeId === 'each')?.output, {
+    count: 2,
+    batchCount: 1,
+    results: [{ doubled: 'v:1' }, { doubled: 'v:2' }],
+  });
+  assert.deepEqual(loopSim.steps.find(s => s.nodeId === 'after')?.output, {
+    count: 2,
+    results: [{ doubled: 'v:1' }, { doubled: 'v:2' }],
+  });
+
+  const exprLimitSim = await simulateFlowDryRun(wrap({
+    id: 'lim',
+    type: 'limit',
+    items: { $expr: 'trigger.items' },
+    limit: { $expr: 'trigger.n' },
+  }), {
+    triggerPayload: { items: ['a', 'b', 'c'], n: 2 },
+    strictKernelExpr: true,
+  });
+  assert.equal(exprLimitSim.ok, true, JSON.stringify(exprLimitSim));
+  assert.deepEqual(exprLimitSim.steps[0]?.output, ['a', 'b']);
+
+  const aggBadType = await simulateFlowDryRun(wrap({
+    id: 'agg',
+    type: 'aggregate',
+    items: { $expr: 'trigger.items' },
+    op: 'sum',
+  }), {
+    triggerPayload: { items: ['12', true] },
+    strictKernelExpr: true,
+  });
+  assert.equal(aggBadType.ok, false);
+
+  const aggOverflow = await simulateFlowDryRun(wrap({
+    id: 'agg_ov',
+    type: 'aggregate',
+    items: { $expr: 'trigger.items' },
+    op: 'sum',
+  }), {
+    triggerPayload: { items: [9007199254740991, 2] },
+    strictKernelExpr: true,
+  });
+  assert.equal(aggOverflow.ok, false);
+
+  const strictNoop = await simulateFlowDryRun(wrap({
+    id: 'np',
+    type: 'noop',
+    output: { skipped: true },
+  }), { strictKernelExpr: true });
+  assert.equal(strictNoop.ok, true);
+  assert.deepEqual(strictNoop.steps[0]?.output, {});
+
+  const nestedCoalesceNonDom = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'nested-coalesce-dom',
+    title: 'Nested coalesce dom',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'br', type: 'branch', condition: { op: 'eq', path: 'trigger.go', value: true } },
+      { id: 'a', type: 'transform', output: { x: 1 } },
+      { id: 'b', type: 'noop' },
+      { id: 'after', type: 'transform', output: { v: { $expr: 'coalesce(str(steps.a.output), "fallback")' } } },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'br' },
+      { from: 'br', port: 'true', to: 'a' },
+      { from: 'br', port: 'false', to: 'b' },
+      { from: 'a', port: 'out', to: 'after' },
+      { from: 'b', port: 'out', to: 'after' },
+    ],
+  };
+  assert.equal(validateFlowDefinition(nestedCoalesceNonDom).ok, false);
+
+  const directEdgeMergeFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'direct-edge-merge',
+    title: 'Direct edge merge',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'fork', type: 'parallel', branches: ['branch_a', 'branch_b'] },
+      { id: 'a_step', type: 'transform', output: { ok: 1 } },
+      { id: 'join', type: 'merge', mode: 'n_of', n: 2 },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'fork' },
+      { from: 'fork', port: 'branch_a', to: 'a_step' },
+      { from: 'a_step', port: 'out', to: 'join' },
+      { from: 'fork', port: 'branch_b', to: 'join' },
+    ],
+  };
+  const directEdgeSim = await simulateFlowDryRun(directEdgeMergeFlow, { strictKernelExpr: true });
+  assert.equal(directEdgeSim.ok, true, JSON.stringify(directEdgeSim));
+  assert.deepEqual(directEdgeSim.steps.find(s => s.nodeId === 'join')?.output?.branches, {
+    branch_a: { ok: 1 },
+    branch_b: null,
+  });
+
+  const forkErrorNotCatchingMerge = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'fork-err-no-double',
+    title: 'Fork err no double',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'fork', type: 'parallel', branches: ['branch_a', 'branch_b'], onError: { strategy: 'route' } },
+      { id: 'a_fail', type: 'aggregate', items: { $expr: 'trigger.bad' }, op: 'sum' },
+      { id: 'b_ok', type: 'transform', output: { ok: true } },
+      { id: 'join', type: 'merge', mode: 'n_of', n: 2 },
+      { id: 'fork_recover', type: 'transform', output: { wrong: true } },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'fork' },
+      { from: 'fork', port: 'branch_a', to: 'a_fail' },
+      { from: 'fork', port: 'branch_b', to: 'b_ok' },
+      { from: 'fork', port: 'error', to: 'fork_recover' },
+      { from: 'a_fail', port: 'out', to: 'join' },
+      { from: 'b_ok', port: 'out', to: 'join' },
+    ],
+  };
+  assert.equal(validateFlowDefinition(forkErrorNotCatchingMerge).ok, true);
+  const noDoubleSim = await simulateFlowDryRun(forkErrorNotCatchingMerge, {
+    triggerPayload: { bad: ['x'] },
+    strictKernelExpr: true,
+  });
+  assert.equal(noDoubleSim.ok, false);
+  assert.equal(noDoubleSim.steps.some(s => s.nodeId === 'fork_recover'), false);
+
+  const defaultHyphenDedupe = await simulateFlowDryRun(wrap({
+    id: 'dd_hyphen',
+    type: 'dedupe',
+    items: { $expr: 'trigger.items' },
+    keyExpr: 'loop.item.a.b.c.order-id',
+  }), {
+    triggerPayload: {
+      items: [
+        { a: { b: { c: { 'order-id': '1' } } } },
+        { a: { b: { c: { 'order-id': '2' } } } },
+      ],
+    },
+  });
+  assert.equal(defaultHyphenDedupe.ok, true, JSON.stringify(defaultHyphenDedupe));
+  assert.equal(defaultHyphenDedupe.steps[0]?.output?.length, 2);
+
+  const nestedLoopFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'nested-loop-envelope',
+    title: 'Nested loop envelope',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'outer',
+        type: 'for_each',
+        items: { $expr: 'trigger.groups' },
+        body: [
+          {
+            id: 'inner',
+            type: 'for_each',
+            items: { $expr: 'loop.item' },
+            body: [{ id: 'leaf', type: 'transform', output: { v: { $expr: 'loop.item' } } }],
+          },
+        ],
+      },
+      { id: 'after', type: 'transform', output: { res: { $expr: 'steps.outer.output' } } },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'outer' },
+      { from: 'outer', port: 'done', to: 'after' },
+    ],
+  };
+  const nestedLoopSim = await simulateFlowDryRun(nestedLoopFlow, {
+    triggerPayload: { groups: [[1, 2], [3]] },
+    strictKernelExpr: true,
+  });
+  assert.equal(nestedLoopSim.ok, true, JSON.stringify(nestedLoopSim));
+  assert.deepEqual(nestedLoopSim.steps.find(s => s.nodeId === 'after')?.output?.res, {
+    count: 2,
+    batchCount: 1,
+    results: [
+      { count: 2, batchCount: 1, results: [{ v: 1 }, { v: 2 }] },
+      { count: 1, batchCount: 1, results: [{ v: 3 }] },
+    ],
+  });
+
+  const badBatchLoop = await simulateFlowDryRun(wrap({
+    id: 'bad_loop',
+    type: 'for_each',
+    items: { $expr: 'trigger.items' },
+    batchSize: 0,
+    body: [{ id: 'leaf', type: 'noop' }],
+  }), { triggerPayload: { items: [1] }, strictKernelExpr: true });
+  assert.equal(badBatchLoop.ok, false);
+
+  const badNullLimit = await simulateFlowDryRun(wrap({
+    id: 'bad_lim',
+    type: 'limit',
+    items: { $expr: 'trigger.items' },
+    limit: null,
+  }), { triggerPayload: { items: [1, 2] }, strictKernelExpr: true });
+  assert.equal(badNullLimit.ok, false);
+
+  const strictAvgRejected = await simulateFlowDryRun(wrap({
+    id: 'bad_avg',
+    type: 'aggregate',
+    items: { $expr: 'trigger.items' },
+    op: 'avg',
+  }), { triggerPayload: { items: [1, 2] }, strictKernelExpr: true });
+  assert.equal(strictAvgRejected.ok, false);
+
+  assert.throws(() => evaluateKernelExpr('-0', {}));
+  assert.throws(() => evaluateKernelExpr('-0.0', {}));
+
+  const transformSpecFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'transform-spec-parity',
+    title: 'Transform spec parity',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'shape',
+        type: 'transform',
+        input: { a: 1, dropMe: 2, oldKey: 'v' },
+        pick: ['a', 'oldKey'],
+        fields: { hold: true, doubled: { $expr: 'trigger.x' } },
+        rename: { oldKey: 'newKey' },
+      },
+      { id: 'check', type: 'branch', condition: { op: 'eq', path: 'steps.shape.output.hold', value: true } },
+      { id: 'yes', type: 'noop' },
+      { id: 'no', type: 'noop' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'shape' },
+      { from: 'shape', port: 'out', to: 'check' },
+      { from: 'check', port: 'true', to: 'yes' },
+      { from: 'check', port: 'false', to: 'no' },
+    ],
+  };
+  const transformSim = await simulateFlowDryRun(transformSpecFlow, {
+    triggerPayload: { x: 42 },
+    strictKernelExpr: true,
+  });
+  assert.equal(transformSim.ok, true, JSON.stringify(transformSim));
+  assert.deepEqual(transformSim.steps.find(s => s.nodeId === 'shape')?.output, {
+    a: 1,
+    hold: true,
+    doubled: 42,
+    newKey: 'v',
+  });
+  assert.equal(transformSim.steps.some(s => s.nodeId === 'yes'), true);
+
+  const exprRecoveryFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'expr-recovery-code',
+    title: 'Expr recovery code',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'bad', type: 'transform', output: { x: { $expr: 'int("not_a_number")' } }, onError: { strategy: 'route' } },
+      { id: 'caught', type: 'transform', output: { code: { $expr: 'steps.bad.error.code' } } },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'bad' },
+      { from: 'bad', port: 'error', to: 'caught' },
+    ],
+  };
+  const exprRecSim = await simulateFlowDryRun(exprRecoveryFlow, { triggerPayload: {}, strictKernelExpr: true });
+  assert.equal(exprRecSim.ok, true, JSON.stringify(exprRecSim));
+  assert.equal(exprRecSim.steps.find(s => s.nodeId === 'caught')?.output?.code, 'INVALID_EXPRESSION');
+
+  const namedBranchParallel = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'named-branch-parallel',
+    title: 'Named branch parallel',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'fork', type: 'parallel', branches: [{ name: 'alpha' }, { port: 'beta' }] },
+      { id: 'a', type: 'noop' },
+      { id: 'b', type: 'noop' },
+      { id: 'join', type: 'merge', mode: 'wait_all_reachable' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'fork' },
+      { from: 'fork', port: 'alpha', to: 'a' },
+      { from: 'fork', port: 'beta', to: 'b' },
+      { from: 'a', port: 'out', to: 'join' },
+      { from: 'b', port: 'out', to: 'join' },
+    ],
+  };
+  assert.equal(validateFlowDefinition(namedBranchParallel, { strict: true }).ok, true);
+
+  const strategyOnlyMerge = {
+    ...namedBranchParallel,
+    nodes: [
+      { id: 'fork', type: 'parallel', branches: ['alpha', 'beta'] },
+      { id: 'a', type: 'noop' },
+      { id: 'b', type: 'noop' },
+      { id: 'join', type: 'merge', strategy: 'wait_all_reachable' },
+    ],
+  };
+  assert.equal(validateFlowDefinition(strategyOnlyMerge, { strict: true }).ok, false);
+
+  const countOnlyNofMerge = {
+    ...namedBranchParallel,
+    nodes: [
+      { id: 'fork', type: 'parallel', branches: ['alpha', 'beta'] },
+      { id: 'a', type: 'noop' },
+      { id: 'b', type: 'noop' },
+      { id: 'join', type: 'merge', mode: 'n_of', count: 1 },
+    ],
+  };
+  assert.equal(validateFlowDefinition(countOnlyNofMerge, { strict: true }).ok, false);
+
+  const emptyBodyLoop = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'empty-body-loop',
+    title: 'Empty body loop',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [{ id: 'loop', type: 'for_each', items: { $expr: 'trigger.items' } }],
+    edges: [{ from: 'start', port: 'out', to: 'loop' }],
+  };
+  const emptyBodySim = await simulateFlowDryRun(emptyBodyLoop, { triggerPayload: { items: [1] }, strictKernelExpr: true });
+  assert.equal(emptyBodySim.ok, false);
+  assert.equal(emptyBodySim.error, 'INVALID_FOREACH');
+
+  const bareLimitSim = await simulateFlowDryRun(wrap({
+    id: 'lim',
+    type: 'limit',
+    items: 'trigger.items',
+    limit: 1,
+  }), { triggerPayload: { items: [1, 2] }, strictKernelExpr: true });
+  assert.equal(bareLimitSim.ok, false);
+  assert.equal(bareLimitSim.error, 'DATA_ERROR');
+
+  const inputOverItemsLimit = await simulateFlowDryRun(wrap({
+    id: 'lim',
+    type: 'limit',
+    items: [1],
+    input: [2],
+    limit: 1,
+  }), { strictKernelExpr: true });
+  assert.equal(inputOverItemsLimit.ok, true);
+  assert.deepEqual(inputOverItemsLimit.steps.find(s => s.nodeId === 'lim')?.output, [2]);
+
+  const mixedGroupBy = await simulateFlowDryRun(wrap({
+    id: 'agg',
+    type: 'aggregate',
+    input: [{ k: 1 }, { k: '1' }],
+    op: 'group_by',
+    field: 'k',
+  }), { strictKernelExpr: true });
+  assert.equal(mixedGroupBy.ok, false);
+  assert.equal(mixedGroupBy.error, 'DUPLICATE_KEY');
+
+  const emptyFieldsArrayTransform = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'empty-fields-array-transform',
+    title: 'Empty fields array transform',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 't', type: 'transform', output: [1, 2], fields: {}, onError: { strategy: 'route' } },
+      { id: 'ok_next', type: 'noop' },
+      { id: 'err_next', type: 'noop' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 't' },
+      { from: 't', port: 'out', to: 'ok_next' },
+      { from: 't', port: 'error', to: 'err_next' },
+    ],
+  };
+  const emptyFieldsSim = await simulateFlowDryRun(emptyFieldsArrayTransform, { strictKernelExpr: true });
+  assert.equal(emptyFieldsSim.ok, true, JSON.stringify(emptyFieldsSim));
+  assert.deepEqual(emptyFieldsSim.steps.find(s => s.nodeId === 't')?.output, [1, 2]);
+  assert.equal(emptyFieldsSim.steps.some(s => s.nodeId === 'ok_next'), true);
+  assert.equal(emptyFieldsSim.steps.some(s => s.nodeId === 'err_next'), false);
+
+  const fieldsExprErrorFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'fields-expr-error-code',
+    title: 'Fields expr error code',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 't', type: 'transform', input: { a: 1 }, fields: { bad: { $expr: 'int("oops")' } }, onError: { strategy: 'route' } },
+      { id: 'caught', type: 'transform', output: { code: { $expr: 'steps.t.error.code' } } },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 't' },
+      { from: 't', port: 'error', to: 'caught' },
+    ],
+  };
+  const fieldsErrSim = await simulateFlowDryRun(fieldsExprErrorFlow, { strictKernelExpr: true });
+  assert.equal(fieldsErrSim.ok, true, JSON.stringify(fieldsErrSim));
+  assert.equal(fieldsErrSim.steps.find(s => s.nodeId === 'caught')?.output?.code, 'DATA_ERROR');
+});

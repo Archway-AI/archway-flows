@@ -1,5 +1,13 @@
 import type { FlowValidationFinding, DryRunSimulationResult, DryRunWebhookResponse } from '@archwayai/flows-config';
-import type { ExtensionManifest, ExtensionPicker, JsonSchema, FlowTemplateDescriptor } from '@archwayai/flows-extensions';
+import type {
+  CopilotDraftRequest,
+  CopilotFlowDiff,
+  ExtensionManifest,
+  ExtensionPicker,
+  FlowTemplateDescriptor,
+  JsonSchema,
+  PinnedConnectToolDescriptor,
+} from '@archwayai/flows-extensions';
 
 export interface StudioNode extends Record<string, unknown> { id: string; type: string }
 export interface StudioEdge extends Record<string, unknown> { from: string; port: string; to: string }
@@ -48,8 +56,11 @@ export interface ValidationSummary {
 export type StudioRunStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'waiting_approval' | 'cancelled' | 'skipped' | string;
 export interface StudioRunStep {
   nodeId: string;
+  attempt?: number;
   usedPinData?: boolean;
   skippedWrite?: boolean;
+  outputTruncated?: boolean;
+  outputCleared?: boolean;
   status: StudioRunStatus;
   type?: string;
   input?: unknown;
@@ -81,6 +92,31 @@ export interface StudioFlowVersion {
   definition: StudioFlow;
   published: boolean;
 }
+export interface StudioRunStreamHandlers {
+  onSnapshot?: (run: StudioRun, steps: StudioRunStep[]) => void;
+  onStep?: (step: StudioRunStep) => void;
+  onStatus?: (run: StudioRun) => void;
+  onDone?: (reason: string) => void;
+  onError?: (error: Error) => void;
+}
+export interface StudioCopilotDraftRequest {
+  prompt: string;
+  currentFlow?: StudioFlow;
+  connectTools?: readonly PinnedConnectToolDescriptor[];
+  slug?: string;
+  title?: string;
+  connectProfileSlug?: string;
+}
+export interface StudioCopilotDraftResponse {
+  ok: true;
+  mode: 'deterministic' | 'llm';
+  summary: string;
+  definition: StudioFlow;
+  validation: { ok: boolean; findings: readonly FlowValidationFinding[] };
+  simulation: DryRunSimulationResult;
+  diff: CopilotFlowDiff;
+  usedTools: string[];
+}
 export interface StudioDataSource {
   listFlowSummaries(): Promise<StudioFlowSummary[]>;
   listFlows(): Promise<StudioFlow[]>;
@@ -94,8 +130,10 @@ export interface StudioDataSource {
   listRuns(filters?: { flow?: string; status?: string }): Promise<StudioRun[]>;
   getRun(id: string): Promise<StudioRun>;
   getRunSteps(id: string): Promise<StudioRunStep[]>;
+  subscribeRunStream?(id: string, handlers: StudioRunStreamHandlers): () => void;
   replayRun(id: string, fromNodeId: string, overridePolicy?: boolean): Promise<unknown>;
   simulateFlow(slug: string): Promise<StudioRun>;
+  draftWithCopilot?(request: StudioCopilotDraftRequest): Promise<StudioCopilotDraftResponse>;
   listExtensions(): Promise<ExtensionManifest[]>;
 }
-export type { DryRunSimulationResult, FlowValidationFinding, ExtensionManifest };
+export type { CopilotDraftRequest, CopilotFlowDiff, DryRunSimulationResult, FlowValidationFinding, ExtensionManifest };

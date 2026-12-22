@@ -54,7 +54,16 @@ function CanvasInner({
   const [nodes, setNodes, onNodesChange] = useNodesState(converted.nodes);
   const [edges, setEdges, onEdgesChange] = useEdgesState(converted.edges);
 
-  const stepsByNode = useMemo(() => new Map(steps.map(step => [step.nodeId, step])), [steps]);
+  const stepsByNode = useMemo(() => {
+    const map = new Map<string, StudioRunStep>();
+    for (const step of steps) {
+      const existing = map.get(step.nodeId);
+      if (!existing || (step.attempt ?? 1) >= (existing.attempt ?? 1)) {
+        map.set(step.nodeId, step);
+      }
+    }
+    return map;
+  }, [steps]);
 
   useEffect(() => {
     setNodes(
@@ -71,6 +80,7 @@ function CanvasInner({
             pinned: Object.hasOwn(flow.pinData ?? {}, node.id),
             runStatus: step?.status,
             durationMs: step?.durationMs,
+            receiptId: step?.receiptId,
           },
         };
       }),

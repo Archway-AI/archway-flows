@@ -3,7 +3,9 @@
 import { Plus, Trash2 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { ExpressionEditor } from './ExpressionEditor';
+import { DataPillPicker } from './DataPillPicker';
 import type { UpstreamPath } from '../lib/upstream-schema';
+import type { BrowserWasmKernel } from '../lib/wasm-preview';
 import { generateDefaultsFromSchema } from '../lib/palette';
 
 export type JsonSchema = {
@@ -28,6 +30,8 @@ interface SchemaFormProps {
   required?: boolean;
   expressionPaths?: readonly UpstreamPath[];
   allowedIds?: Iterable<string>;
+  previewContext?: Record<string, unknown>;
+  wasmKernel?: BrowserWasmKernel | null;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -45,9 +49,12 @@ export function SchemaForm({
   required,
   expressionPaths,
   allowedIds,
+  previewContext,
+  wasmKernel,
 }: SchemaFormProps) {
   const expression = isExprObject(value);
   const [mode, setMode] = useState<'literal' | 'expr'>(expression ? 'expr' : 'literal');
+  const [mapperOpen, setMapperOpen] = useState(false);
 
   useEffect(() => {
     setMode(expression ? 'expr' : 'literal');
@@ -57,6 +64,8 @@ export function SchemaForm({
   const objectValue = isRecord(value) && !expression ? value : {};
   const values = Array.isArray(value) ? value : [];
   const requiredFields = new Set(schema.required ?? []);
+  const isLeafField = schema.type !== 'object' && !schema.properties && schema.type !== 'array';
+  const hasMapFields = Boolean(expressionPaths?.some(item => item.group !== 'functions'));
 
   function switchToLiteral() {
     setMode('literal');
@@ -80,32 +89,66 @@ export function SchemaForm({
           {name}
           {required ? <span className="studio-required"> required</span> : null}
         </span>
-        <div className="studio-segmented" role="group" aria-label={`${name} value mode`}>
-          <button
-            type="button"
-            className="studio-segment-btn"
-            disabled={disabled}
-            aria-pressed={mode === 'literal'}
-            onClick={switchToLiteral}
-          >
-            Literal
-          </button>
-          <button
-            type="button"
-            className="studio-segment-btn mono"
-            disabled={disabled}
-            aria-pressed={mode === 'expr'}
-            onClick={switchToExpr}
-          >
-            $expr
-          </button>
+        <div className="studio-toolbar-group">
+          {mode === 'literal' && isLeafField && hasMapFields && !disabled && (
+            <button
+              type="button"
+              className="studio-segment-btn"
+              aria-expanded={mapperOpen}
+              onClick={() => setMapperOpen(prev => !prev)}
+            >
+              Map field
+            </button>
+          )}
+          <div className="studio-segmented" role="group" aria-label={`${name} value mode`}>
+            <button
+              type="button"
+              className="studio-segment-btn"
+              disabled={disabled}
+              aria-pressed={mode === 'literal'}
+              onClick={switchToLiteral}
+            >
+              Literal
+            </button>
+            <button
+              type="button"
+              className="studio-segment-btn mono"
+              disabled={disabled}
+              aria-pressed={mode === 'expr'}
+              onClick={switchToExpr}
+            >
+              $expr
+            </button>
+          </div>
         </div>
       </div>
 
       {schema.description && <p className="studio-help">{schema.description}</p>}
 
+      {mode === 'literal' && mapperOpen && isLeafField && hasMapFields && !disabled && (
+        <DataPillPicker
+          paths={expressionPaths ?? []}
+          disabled={disabled}
+          label={`Map ${name} from upstream data`}
+          onPick={path => {
+            setMapperOpen(false);
+            setMode('expr');
+            onChange({ $expr: path });
+          }}
+        />
+      )}
+
       {mode === 'expr' ? (
-        <ExpressionEditor label={name} value={expression ? value.$expr : ''} disabled={disabled} paths={expressionPaths} allowedIds={allowedIds} onChange={next => onChange({ $expr: next })} />
+        <ExpressionEditor
+          label={name}
+          value={expression ? value.$expr : ''}
+          disabled={disabled}
+          paths={expressionPaths}
+          allowedIds={allowedIds}
+          previewContext={previewContext}
+          wasmKernel={wasmKernel}
+          onChange={next => onChange({ $expr: next })}
+        />
       ) : schema.enum ? (
         <select
           aria-label={name}
@@ -139,6 +182,8 @@ export function SchemaForm({
                 label={property.title ?? key}
                 expressionPaths={expressionPaths}
                 allowedIds={allowedIds}
+                previewContext={previewContext}
+                wasmKernel={wasmKernel}
                 schema={property}
                 value={objectValue[key]}
                 disabled={disabled}
@@ -157,6 +202,8 @@ export function SchemaForm({
               <SchemaForm
                 expressionPaths={expressionPaths}
                 allowedIds={allowedIds}
+                previewContext={previewContext}
+                wasmKernel={wasmKernel}
                 schema={schema.items ?? { type: 'string' }}
                 label={`${name} ${index + 1}`}
                 value={item}

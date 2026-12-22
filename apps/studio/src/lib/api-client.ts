@@ -1,6 +1,17 @@
 import { scanRawSecrets } from '@archwayai/flows-config';
 import { getFlowTemplate } from '@archwayai/flows-extensions';
-import type { DryRunSimulationResult, ExtensionManifest, StudioDataSource, StudioFlow, StudioFlowVersion, StudioRun, StudioRunStep } from './types';
+import type {
+  DryRunSimulationResult,
+  ExtensionManifest,
+  StudioCopilotDraftRequest,
+  StudioCopilotDraftResponse,
+  StudioDataSource,
+  StudioFlow,
+  StudioFlowVersion,
+  StudioRun,
+  StudioRunStep,
+  StudioRunStreamHandlers,
+} from './types';
 
 function safeBase(raw: string): URL | null {
   try {
@@ -29,7 +40,15 @@ export function buildConnectKeysUrl(connectConsoleUrl: string): string | null {
   return base ? appendPath(base, '/connect/keys') : null;
 }
 export class FlowsApiError extends Error {
-  constructor(message: string, public readonly status: number, public readonly body: unknown) { super(message); this.name = 'FlowsApiError'; }
+  constructor(
+    message: string,
+    public readonly status: number,
+    public readonly body: unknown,
+    public readonly retryAfterSec?: number,
+  ) {
+    super(message);
+    this.name = 'FlowsApiError';
+  }
 }
 export class ReplayConflictError extends FlowsApiError {
   readonly code = 'REPLAY_NON_IDEMPOTENT_REFUSED';
@@ -48,7 +67,24 @@ function apiStep(row: ApiRecord): StudioRunStep {
   const started = str(row.started_at); const finished = str(row.finished_at);
   const parsedDuration = typeof row.duration_ms === 'number' ? row.duration_ms : typeof row.duration_ms === 'string' && /^\d+$/.test(row.duration_ms) ? Number(row.duration_ms) : NaN;
   const duration = Number.isFinite(parsedDuration) ? parsedDuration : started && finished ? Date.parse(finished) - Date.parse(started) : NaN;
-  return { nodeId: String(row.node_id ?? ''), status: String(row.status ?? ''), ...(row.input_json !== undefined ? { input: row.input_json } : {}), ...(row.output_json !== undefined ? { output: row.output_json } : {}), ...(Number.isFinite(duration) && duration >= 0 ? { durationMs: duration } : {}), ...(str(row.ledger_action_id) ? { actionId: String(row.ledger_action_id) } : {}), ...(str(row.ledger_receipt_id) ? { receiptId: String(row.ledger_receipt_id) } : {}), ...(str(row.error_summary) ? { error: String(row.error_summary) } : {}) };
+  const parsedAttempt = typeof row.attempt === 'number' && Number.isInteger(row.attempt) && row.attempt > 0
+    ? row.attempt
+    : typeof row.attempt === 'string' && /^\d+$/.test(row.attempt) && Number(row.attempt) > 0
+      ? Number(row.attempt)
+      : undefined;
+  return {
+    nodeId: String(row.node_id ?? ''),
+    ...(parsedAttempt !== undefined ? { attempt: parsedAttempt } : {}),
+    status: String(row.status ?? ''),
+    ...(row.output_truncated === true ? { outputTruncated: true } : {}),
+    ...(row.output_cleared === true ? { outputCleared: true } : {}),
+    ...(row.input_json !== undefined ? { input: row.input_json } : {}),
+    ...(row.output_json !== undefined ? { output: row.output_json } : {}),
+    ...(Number.isFinite(duration) && duration >= 0 ? { durationMs: duration } : {}),
+    ...(str(row.ledger_action_id) ? { actionId: String(row.ledger_action_id) } : {}),
+    ...(str(row.ledger_receipt_id) ? { receiptId: String(row.ledger_receipt_id) } : {}),
+    ...(str(row.error_summary) ? { error: String(row.error_summary) } : {}),
+  };
 }
 export interface FlowsApiClientOptions { baseUrl: string; token?: string | (() => string | Promise<string>); fetch?: Fetch }
 export class FlowsApiClient {
@@ -94,6 +130,118 @@ export class FlowsApiClient {
   planConfig(config: unknown) { return this.request<ApiRecord>('/v1/config/plan', 'POST', config); }
   applyConfig(config: unknown) { return this.request<ApiRecord>('/v1/config/apply', 'POST', config); }
   simulateFlow(slug: string, options: Record<string, unknown> = {}) { return this.request<DryRunSimulationResult>(`/v1/flows/${safeSegment(slug, 'slug')}/simulate`, 'POST', options); }
+  draftWithCopilot(request: StudioCopilotDraftRequest) { return this.request<StudioCopilotDraftResponse>('/v1/copilot/draft', 'POST', request); }
+  streamRun(id: string, handlers: StudioRunStreamHandlers): () => void {
+    const MAX_SSE_BUFFER_BYTES = 1_048_576;
+    const controller = new AbortController();
+    const runPath = `/v1/runs/${safeSegment(id, 'runId')}/stream`;
+    let stopped = false;
+    let completed = false;
+
+    const finishDone = (reason: string) => {
+      if (stopped || completed) return;
+      completed = true;
+      handlers.onDone?.(reason);
+    };
+    const finishError = (error: Error) => {
+      if (stopped || completed) return;
+      completed = true;
+      handlers.onError?.(error);
+    };
+
+    const dispatchBlock = (block: string) => {
+      if (stopped || completed || controller.signal.aborted) return;
+      let eventName = 'message';
+      const dataLines: string[] = [];
+      for (const rawLine of block.split(/\r?\n/)) {
+        if (!rawLine || rawLine.startsWith(':')) continue;
+        if (rawLine.startsWith('event:')) eventName = rawLine.slice(6).trim();
+        else if (rawLine.startsWith('data:')) dataLines.push(rawLine.slice(5).trimStart());
+      }
+      if (!dataLines.length) return;
+      let parsed: unknown;
+      try { parsed = JSON.parse(dataLines.join('\n')); } catch { return; }
+      if (stopped || completed || controller.signal.aborted) return;
+      if (eventName === 'snapshot' && object(parsed) && object(parsed.run)) {
+        const steps = Array.isArray(parsed.steps) ? parsed.steps.filter(object).map(apiStep) : [];
+        handlers.onSnapshot?.(apiRun(parsed.run), steps);
+      } else if (eventName === 'step' && object(parsed)) {
+        handlers.onStep?.(apiStep(parsed));
+      } else if (eventName === 'status' && object(parsed) && object(parsed.run)) {
+        handlers.onStatus?.(apiRun(parsed.run));
+      } else if (eventName === 'done' && object(parsed)) {
+        if (object(parsed.run)) handlers.onStatus?.(apiRun(parsed.run));
+        finishDone(typeof parsed.reason === 'string' ? parsed.reason : 'terminal');
+      } else if (eventName === 'error' && object(parsed)) {
+        finishError(new Error(typeof parsed.error === 'string' ? parsed.error : 'Run stream error'));
+      }
+    };
+
+    void (async () => {
+      try {
+        const headers = new Headers({ Accept: 'text/event-stream' });
+        const token = typeof this.token === 'function' ? await this.token() : this.token;
+        if (token) headers.set('Authorization', `Bearer ${token}`);
+        const response = await this.fetcher(`${this.baseUrl}${runPath}`, {
+          method: 'GET',
+          headers,
+          signal: controller.signal,
+        });
+        if (!response.ok) {
+          const retryRaw = response.headers.get('retry-after')?.trim();
+          const retryAfterSec = retryRaw && /^\d+$/.test(retryRaw) ? Number(retryRaw) : undefined;
+          throw new FlowsApiError(`Run stream failed (${response.status})`, response.status, null, retryAfterSec);
+        }
+        if (!response.body) {
+          finishDone('eof');
+          return;
+        }
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        const byteEncoder = new TextEncoder();
+        let buffer = '';
+        while (!stopped && !completed && !controller.signal.aborted) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let boundary = buffer.search(/\r?\n\r?\n/);
+          while (boundary !== -1 && !stopped && !completed && !controller.signal.aborted) {
+            const sepMatch = /\r?\n\r?\n/.exec(buffer.slice(boundary));
+            const sepLen = sepMatch ? sepMatch[0].length : 2;
+            const block = buffer.slice(0, boundary);
+            if (byteEncoder.encode(block).byteLength > MAX_SSE_BUFFER_BYTES) {
+              controller.abort();
+              finishError(new Error('Run stream buffer limit exceeded'));
+              return;
+            }
+            buffer = buffer.slice(boundary + sepLen);
+            if (block.trim()) dispatchBlock(block);
+            boundary = buffer.search(/\r?\n\r?\n/);
+          }
+          const residual = buffer.replace(/(?:\r\n\r|\n\r|\r\n|\r|\n)$/, '');
+          if (!stopped && !completed && !controller.signal.aborted && byteEncoder.encode(residual).byteLength > MAX_SSE_BUFFER_BYTES) {
+            controller.abort();
+            finishError(new Error('Run stream buffer limit exceeded'));
+            return;
+          }
+        }
+        if (!stopped && !completed && !controller.signal.aborted) {
+          buffer += decoder.decode();
+          if (buffer.trim()) dispatchBlock(buffer);
+          finishDone('eof');
+        }
+      } catch (error) {
+        if (!stopped && !completed && !controller.signal.aborted) {
+          finishError(error instanceof Error ? error : new Error('Run stream disconnected'));
+        }
+      }
+    })();
+
+    return () => {
+      stopped = true;
+      controller.abort();
+    };
+  }
 }
 function apiVersion(row: ApiRecord): StudioFlowVersion {
   return {
@@ -108,6 +256,9 @@ function apiVersion(row: ApiRecord): StudioFlowVersion {
 export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
   const sessionDrafts = new Map<string, StudioFlow>();
   const sessionDraftVersions = new Map<string, string>();
+  const pinWriteChains = new Map<string, Promise<void>>();
+  const latestServerPins = new Map<string, Map<string, { epoch: number; value: unknown | null }>>();
+  let pinEpoch = 0;
   let simulationSequence = 0;
   const simulations = new Map<string, StudioRun>();
   return {
@@ -159,7 +310,38 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
       if (!flow) throw new Error('Flow has no saved definition');
       return flow;
     },
-    async saveDraft(flow) { const list = await client.listFlows(); if (!list.flows.some(item => item.slug === flow.slug)) await client.createFlow({ slug: flow.slug, title: flow.title, ...(flow.description ? { description: flow.description } : {}) }); const version = await client.createVersion(flow.slug, flow); sessionDraftVersions.set(flow.slug, version.id); sessionDrafts.set(flow.slug, structuredClone(flow)); return structuredClone(flow); },
+    async saveDraft(flow) {
+      const startEpoch = pinEpoch;
+      const list = await client.listFlows();
+      if (!list.flows.some(item => item.slug === flow.slug)) {
+        await client.createFlow({ slug: flow.slug, title: flow.title, ...(flow.description ? { description: flow.description } : {}) });
+      }
+      const version = await client.createVersion(flow.slug, flow);
+      const cached = structuredClone(flow);
+      const recentPins = latestServerPins.get(flow.slug);
+      if (recentPins) {
+        const mergedPins: Record<string, unknown> = { ...(cached.pinData ?? {}) };
+        let mutated = false;
+        for (const [nodeId, entry] of recentPins) {
+          if (entry.epoch <= startEpoch) continue;
+          mutated = true;
+          if (entry.value === null) {
+            delete mergedPins[nodeId];
+          } else {
+            Object.defineProperty(mergedPins, nodeId, {
+              value: structuredClone(entry.value),
+              enumerable: true,
+              writable: true,
+              configurable: true,
+            });
+          }
+        }
+        if (mutated) cached.pinData = mergedPins;
+      }
+      sessionDraftVersions.set(flow.slug, version.id);
+      sessionDrafts.set(flow.slug, cached);
+      return structuredClone(cached);
+    },
     async publishFlow(slug, versionId) {
       const targetVersionId = versionId ?? sessionDraftVersions.get(slug);
       const published = await client.publishFlow(slug, targetVersionId);
@@ -172,22 +354,54 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
     async listVersions(slug) { return (await client.listVersions(slug)).versions.map(apiVersion); },
     async setPinData(slug, nodeId, payload) {
       if (['__proto__', 'constructor', 'prototype'].includes(nodeId)) throw new Error('Reserved node ID');
-      if (payload === null) {
-        await client.deletePinData(slug, nodeId);
-        const draft = sessionDrafts.get(slug);
-        if (draft?.pinData) { const pinData = { ...draft.pinData }; delete pinData[nodeId]; sessionDrafts.set(slug, { ...draft, pinData }); }
-        return;
+      if (payload !== null && scanRawSecrets(payload).length) throw new Error('Raw secrets are forbidden in pin data');
+      const key = `${slug}:${nodeId}`;
+      const previous = pinWriteChains.get(key) ?? Promise.resolve();
+      const snapshot = payload === null ? null : structuredClone(payload);
+      const next = previous
+        .catch(() => {})
+        .then(async () => {
+          let slugPins = latestServerPins.get(slug);
+          if (!slugPins) {
+            slugPins = new Map();
+            latestServerPins.set(slug, slugPins);
+          }
+          if (snapshot === null) {
+            await client.deletePinData(slug, nodeId);
+            slugPins.set(nodeId, { epoch: ++pinEpoch, value: null });
+            const draft = sessionDrafts.get(slug);
+            if (draft?.pinData) { const pinData = { ...draft.pinData }; delete pinData[nodeId]; sessionDrafts.set(slug, { ...draft, pinData }); }
+            return;
+          }
+          await client.setPinData(slug, nodeId, snapshot);
+          slugPins.set(nodeId, { epoch: ++pinEpoch, value: structuredClone(snapshot) });
+          const draft = sessionDrafts.get(slug);
+          if (draft) sessionDrafts.set(slug, { ...draft, pinData: { ...draft.pinData, [nodeId]: structuredClone(snapshot) } });
+        });
+      pinWriteChains.set(key, next);
+      try {
+        await next;
+      } finally {
+        if (pinWriteChains.get(key) === next) pinWriteChains.delete(key);
       }
-      if (scanRawSecrets(payload).length) throw new Error('Raw secrets are forbidden in pin data');
-      await client.setPinData(slug, nodeId, payload);
-      const draft = sessionDrafts.get(slug);
-      if (draft) sessionDrafts.set(slug, { ...draft, pinData: { ...draft.pinData, [nodeId]: structuredClone(payload) } });
     },
     async listRuns(filters = {}) { const live = (await client.listRuns(filters)).runs.map(apiRun); const local = [...simulations.values()].filter(item => (!filters.flow || item.flowSlug === filters.flow) && (!filters.status || item.status === filters.status)); return [...local.reverse(), ...live]; },
     async getRun(id) { const local = simulations.get(id); if (local) return structuredClone(local); const run = apiRun(await client.getRun(id)); if (!run.flowSlug) run.flowSlug = (await client.listRuns()).runs.map(apiRun).find(item => item.id === run.id)?.flowSlug ?? ''; return run; },
     async getRunSteps(id) { const local = simulations.get(id); return local ? structuredClone(local.steps ?? []) : (await client.getRunSteps(id)).steps.map(apiStep); },
+    subscribeRunStream(id, handlers) {
+      const local = simulations.get(id);
+      if (local) {
+        queueMicrotask(() => {
+          handlers.onSnapshot?.(structuredClone(local), structuredClone(local.steps ?? []));
+          handlers.onDone?.('terminal');
+        });
+        return () => {};
+      }
+      return client.streamRun(id, handlers);
+    },
     async replayRun(id, fromNodeId, overridePolicy) { return client.replayRun(id, fromNodeId, overridePolicy); },
     async simulateFlow(slug) { const versionId = sessionDraftVersions.get(slug); const result = await client.simulateFlow(slug, versionId ? { flow_version_id: versionId, ...(sessionDrafts.get(slug)?.pinData ? { pinData: sessionDrafts.get(slug)!.pinData } : {}) } : {}); const run: StudioRun = { id: `simulation-${++simulationSequence}`, flowSlug: slug, status: result.finalStatus, dryRun: true, executedExternalWrites: result.executedExternalWrites, webhookResponse: result.webhookResponse, steps: result.steps.map(s => ({ nodeId: s.nodeId, type: s.type, status: s.status, output: s.output, error: s.error, usedPinData: s.usedPinData, skippedWrite: s.skippedWrite })), ...(result.error ? { errorSummary: result.error } : {}) }; simulations.set(run.id, run); return structuredClone(run); },
+    async draftWithCopilot(request) { return client.draftWithCopilot(request); },
     async listExtensions() { return (await client.listExtensions()).extensions; },
   };
 }

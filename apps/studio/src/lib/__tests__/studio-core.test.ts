@@ -110,12 +110,14 @@ describe('Studio graph conversion and lossless round-trip', () => {
       'default',
     ]);
     expect(getOutputPortsForNode({ id: 'par', type: 'parallel', branches: ['a', 'b'] })).toEqual([
-      'out',
       'a',
       'b',
     ]);
+    expect(
+      getOutputPortsForNode({ id: 'par2', type: 'parallel', branches: [{ name: 'left' }, { port: 'right' }] }),
+    ).toEqual(['left', 'right']);
     expect(getOutputPortsForNode({ id: 'hold', type: 'hold_until' })).toEqual(['matched', 'timeout']);
-    expect(getOutputPortsForNode({ id: 'loop', type: 'for_each' })).toEqual(['item', 'after_loop']);
+    expect(getOutputPortsForNode({ id: 'loop', type: 'for_each' })).toEqual(['item', 'done', 'after_loop']);
     expect(
       getOutputPortsForNode({ id: 'step', type: 'connect_tool', onError: { strategy: 'route' } }),
     ).toEqual(['out', 'error']);
