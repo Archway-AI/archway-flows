@@ -5,7 +5,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -266,6 +266,33 @@ pub enum RunnerResponseMeta {
     },
 }
 
+fn resolve_js_runner_bin_from_exe(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    let sibling = dir.join(RUNNER_BIN_NAME);
+    if sibling.is_file() {
+        return Some(sibling);
+    }
+    if dir.file_name().and_then(|n| n.to_str()) == Some("deps")
+        && let Some(parent) = dir.parent()
+    {
+        let target_bin = parent.join(RUNNER_BIN_NAME);
+        if target_bin.is_file() {
+            return Some(target_bin);
+        }
+    }
+    if dir.file_name().and_then(|n| n.to_str()) == Some("out")
+        && let Some(build_dir) = dir.parent().and_then(Path::parent).and_then(Path::parent)
+        && build_dir.file_name().and_then(|n| n.to_str()) == Some("build")
+        && let Some(profile_dir) = build_dir.parent()
+    {
+        let target_bin = profile_dir.join(RUNNER_BIN_NAME);
+        if target_bin.is_file() {
+            return Some(target_bin);
+        }
+    }
+    None
+}
+
 fn resolve_js_runner_bin() -> Result<PathBuf, SandboxError> {
     if let Some(override_path) = std::env::var_os("ARCHWAY_FLOWS_JS_RUNNER_BIN")
         && !override_path.is_empty()
@@ -277,20 +304,9 @@ fn resolve_js_runner_bin() -> Result<PathBuf, SandboxError> {
         return Err(SandboxError::Trap);
     }
     if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
+        && let Some(found) = resolve_js_runner_bin_from_exe(&exe)
     {
-        let sibling = dir.join(RUNNER_BIN_NAME);
-        if sibling.is_file() {
-            return Ok(sibling);
-        }
-        if dir.file_name().and_then(|n| n.to_str()) == Some("deps")
-            && let Some(parent) = dir.parent()
-        {
-            let target_bin = parent.join(RUNNER_BIN_NAME);
-            if target_bin.is_file() {
-                return Ok(target_bin);
-            }
-        }
+        return Ok(found);
     }
     Ok(PathBuf::from(RUNNER_BIN_NAME))
 }
@@ -534,5 +550,47 @@ mod tests {
             big_cache.lookup_key(&k3, 16 * 1024),
             Err(SandboxError::ModuleTooLarge)
         );
+    }
+
+    #[test]
+    fn resolves_runner_bin_across_sibling_deps_and_cargo_build_dir_layouts() {
+        let unique = format!(
+            "flows-js-runner-resolve-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let profile = root.join("target/debug");
+        let deps = profile.join("deps");
+        let build_out = profile.join("build/flows-worker/ea7e46d38f5f940a/out");
+        let unrelated = profile.join("other/flows-worker/ea7e46d38f5f940a/out");
+        std::fs::create_dir_all(&deps).unwrap();
+        std::fs::create_dir_all(&build_out).unwrap();
+        std::fs::create_dir_all(&unrelated).unwrap();
+
+        let runner = profile.join(RUNNER_BIN_NAME);
+        std::fs::write(&runner, b"").unwrap();
+
+        assert_eq!(
+            resolve_js_runner_bin_from_exe(&profile.join("flows-worker")),
+            Some(runner.clone())
+        );
+        assert_eq!(
+            resolve_js_runner_bin_from_exe(&deps.join("test-bin")),
+            Some(runner.clone())
+        );
+        assert_eq!(
+            resolve_js_runner_bin_from_exe(&build_out.join("test-bin")),
+            Some(runner)
+        );
+        assert_eq!(
+            resolve_js_runner_bin_from_exe(&unrelated.join("test-bin")),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
