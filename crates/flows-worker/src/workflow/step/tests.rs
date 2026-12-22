@@ -7,24 +7,51 @@ fn tool(kind: &str) -> Value {
 }
 
 fn prepare(spec: &Value, data: &Value) -> StepResult<ToolCall> {
+    prepare_with_mode(spec, data, false)
+}
+
+fn prepare_with_mode(spec: &Value, data: &Value, strict_http: bool) -> StepResult<ToolCall> {
     let node: NodeSpec = serde_json::from_value(spec.clone()).unwrap();
     let graph = Graph::new("start", std::slice::from_ref(&node), &[], "primary")?;
-    prepare_call(&node, data, "org", &graph).map(|(call, _)| call)
+    prepare_call(&node, data, "org", &graph, strict_http).map(|(call, _)| call)
 }
 
 #[test]
 fn schema_cache_requires_an_explicit_unkeyed_read() {
     for kind in ["connect_tool", "query", "refresh_entity"] {
         let mut spec = tool(kind);
-        assert!(!prepare(&spec, &Value::Null).unwrap().read_only);
+        let legacy_call = prepare(&spec, &Value::Null).unwrap();
+        assert!(!legacy_call.read_only);
+        assert_eq!(legacy_call.enforce_classification, None);
+        assert!(json!(legacy_call).get("enforce_classification").is_none());
+
+        let strict_omitted = prepare_with_mode(&spec, &Value::Null, true).unwrap();
+        assert!(!strict_omitted.read_only);
+        if kind != "connect_tool" {
+            assert_eq!(
+                strict_omitted.enforce_classification,
+                Some(SideEffects::None)
+            );
+        }
+
         spec["sideEffects"] = json!("none");
         assert!(prepare(&spec, &Value::Null).unwrap().read_only);
+        assert_eq!(
+            prepare_with_mode(&spec, &Value::Null, true)
+                .unwrap()
+                .enforce_classification,
+            Some(SideEffects::None)
+        );
         spec["idempotencyKey"] = json!("key");
-        assert!(!prepare(&spec, &Value::Null).unwrap().read_only);
+        let keyed_strict = prepare_with_mode(&spec, &Value::Null, true).unwrap();
+        assert!(!keyed_strict.read_only);
+        assert_eq!(keyed_strict.enforce_classification, Some(SideEffects::None));
     }
     let mut spec = tool("connect_tool");
     spec["sideEffects"] = json!("idempotent");
-    assert!(!prepare(&spec, &Value::Null).unwrap().read_only);
+    let idemp = prepare_with_mode(&spec, &Value::Null, true).unwrap();
+    assert!(!idemp.read_only);
+    assert_eq!(idemp.enforce_classification, Some(SideEffects::Idempotent));
     let mut legacy = json!(prepare(&spec, &Value::Null).unwrap());
     legacy.as_object_mut().unwrap().remove("read_only");
     assert!(
@@ -152,7 +179,7 @@ fn declared_governance_cannot_fall_back_to_an_ordinary_write() {
     spec["warrantRef"] = json!({"$expr":"steps.approve.output.warrant"});
     let node = serde_json::from_value(spec).unwrap();
     let graph = Graph::new("start", &[], &[], "primary").unwrap();
-    let (_, reference) = prepare_call(&node, &data, "org", &graph).unwrap();
+    let (_, reference) = prepare_call(&node, &data, "org", &graph, true).unwrap();
     assert_eq!(reference.unwrap().as_str(), "steps.approve.output.warrant");
 }
 
@@ -182,7 +209,7 @@ fn approved_writes_require_a_warrant_even_when_the_reference_is_omitted() {
         .find(|n| n.id == "hold_order_and_note")
         .unwrap();
     assert_eq!(
-        prepare_call(node, &data, "org", &graph).err(),
+        prepare_call(node, &data, "org", &graph, true).err(),
         Some("WARRANT_INVALID")
     );
 }
@@ -250,4 +277,52 @@ fn local_activity_error_decoder_requires_patch_for_unwrapped_failures() {
         "SANDBOX_OUT_OF_FUEL"
     );
     assert_eq!(step.receipt_id.as_deref(), Some("rcpt_local_1"));
+}
+
+#[test]
+fn exhausted_secret_resolution_unavailable_preserves_retryable_code() {
+    use temporalio_common::{
+        data_converters::{
+            ActivityExecutionDecodeHint, DataConverter, SerializationContextData,
+            WorkflowSerializationContext,
+        },
+        protos::temporal::api::failure::v1::{
+            ActivityFailureInfo, ApplicationFailureInfo, Failure, failure::FailureInfo,
+        },
+    };
+
+    assert!(!NON_RETRYABLE.contains(&"SECRET_RESOLUTION_UNAVAILABLE"));
+    let cause = Failure {
+        message: "SECRET_RESOLUTION_UNAVAILABLE".into(),
+        failure_info: Some(FailureInfo::ApplicationFailureInfo(
+            ApplicationFailureInfo {
+                r#type: "SECRET_RESOLUTION_UNAVAILABLE".into(),
+                non_retryable: false,
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    };
+    let failure = Failure {
+        message: "activity failed".into(),
+        failure_info: Some(FailureInfo::ActivityFailureInfo(ActivityFailureInfo {
+            ..Default::default()
+        })),
+        cause: Some(Box::new(cause)),
+        ..Default::default()
+    };
+    let err = DataConverter::default()
+        .to_error(
+            &SerializationContextData::Workflow(WorkflowSerializationContext::new()),
+            failure,
+            ActivityExecutionDecodeHint::new(false),
+        )
+        .unwrap();
+    let input = serde_json::from_value::<FlowRunInput>(json!({
+        "org_id": "org", "flow_slug": "f", "flow_version_id": "v1",
+        "run_record_id": "r1", "definition": {}, "trigger_event": {}
+    }))
+    .unwrap();
+    let mut step = Step::new(&input, "http1", WorkflowCancellationToken::new());
+    assert_eq!(step.activity_error(err), "SECRET_RESOLUTION_UNAVAILABLE");
 }

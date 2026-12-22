@@ -48,6 +48,7 @@ fn call() -> ToolCall {
         args: json!({"x":1,"y":2}),
         idempotency_key: None,
         read_only: false,
+        enforce_classification: None,
     }
 }
 

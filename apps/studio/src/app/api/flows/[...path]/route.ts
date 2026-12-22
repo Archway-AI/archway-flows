@@ -18,6 +18,7 @@ function isAllowedUpstreamRoute(method: string, segments: readonly string[]): bo
     if (segments.length === 2) return method === 'GET' || method === 'POST';
     if (segments.length === 3 && id) return method === 'GET';
     if (segments.length === 4 && id && sub === 'versions') return method === 'GET' || method === 'POST';
+    if (segments.length === 4 && id && sub === 'observed-schemas') return method === 'GET';
     if (segments.length === 4 && id && (sub === 'publish' || sub === 'simulate')) return method === 'POST';
     if (segments.length === 5 && id && sub === 'pin-data' && tail) return method === 'PUT' || method === 'DELETE';
     return false;
@@ -31,6 +32,7 @@ function isAllowedUpstreamRoute(method: string, segments: readonly string[]): bo
   }
   if (resource === 'copilot' && segments.length === 3 && id === 'draft') return method === 'POST';
   if (resource === 'extensions' && segments.length === 2) return method === 'GET';
+  if (resource === 'connect' && segments.length === 3 && id === 'tools') return method === 'GET';
   if (resource === 'config' && segments.length === 3) {
     if (id === 'export') return method === 'GET';
     if (id === 'plan' || id === 'apply') return method === 'POST';

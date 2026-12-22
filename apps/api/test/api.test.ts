@@ -106,6 +106,33 @@ test('Postgres control plane and webhook integration', async (t) => {
           if (starterHook) return starterHook(request);
           return { workflowId: request.workflowId, runId: `temporal-run-${calls.length}` };
         },
+        async listConnectTools() {
+          return {
+            liveAvailable: true,
+            tools: [
+              {
+                name: 'shopify_getOrder',
+                schemaHash: 'sha256:0000000000000000000000000000000000000000000000000000000000000000',
+                inputSchema: { type: 'object' },
+                annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+              },
+              {
+                name: 'gorgias_addInternalNote',
+                schemaHash: 'sha256:1111111111111111111111111111111111111111111111111111111111111111',
+                inputSchema: { type: 'object' },
+                annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+              },
+              {
+                name: 'slack_postMessage',
+                schemaHash: 'sha256:2222222222222222222222222222222222222222222222222222222222222222',
+                inputSchema: { type: 'object' },
+                annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+              },
+            ],
+            skippedCount: 0,
+            truncated: false,
+          };
+        },
       },
       nowSec: () => now,
     });
@@ -286,6 +313,14 @@ test('Postgres control plane and webhook integration', async (t) => {
     assert.equal(draftVersions.versions.length, 1);
     assert.equal(draftVersions.versions[0].published, false);
     assert.equal((await app.request(`/v1/flows/${manualFlow.slug}/versions`, { headers: otherHeaders })).status, 404);
+
+    // Real Postgres 18 FORCE RLS check for GET /v1/flows/:slug/observed-schemas (embedded child exclusion + pin clear precedence)
+    const obsRes = await app.request(`/v1/flows/${example.slug}/observed-schemas`, { headers });
+    assert.equal(obsRes.status, 200);
+    const obsBody = (await obsRes.json()) as { ok: boolean; byNodeId: Record<string, unknown>; byToolName: Record<string, unknown> };
+    assert.equal(obsBody.ok, true);
+    assert.equal(typeof obsBody.byNodeId, 'object');
+    assert.equal((await app.request(`/v1/flows/${example.slug}/observed-schemas`, { headers: otherHeaders })).status, 404);
     const published = await post(`/v1/flows/${manualFlow.slug}/publish`, { flow_version_id: versionBody.id });
     assert.equal(published.status, 200);
     assert.equal((await published.json()).flow_version_id, versionBody.id);
@@ -380,6 +415,29 @@ test('Postgres control plane and webhook integration', async (t) => {
     const regSecond = await signed('POST', regPath, regBody);
     assert.equal(regSecond.status, 200);
     assert.equal((await regSecond.json() as { id: string }).id, regId);
+
+    // Registered external child subflow (with parent_run_record_id) persists child marker in fl_state_kv and is refused for standalone replay on real Postgres
+    const extChildRegBody = {
+      org_id: org,
+      flow_slug: example.slug,
+      flow_version_id: regBody.flow_version_id,
+      workflow_id: `parent:${org}:call_child:ext_sub`,
+      run_id: 'pending:ext-child-run-1',
+      trigger_event_id: regId,
+      trigger_payload_json: { itemId: 'item:' },
+      parent_run_record_id: regId,
+      cancel_on_withdrawal: true,
+      is_embedded_child: false,
+    };
+    const extChildReg = await signed('POST', regPath, extChildRegBody);
+    assert.equal(extChildReg.status, 200, await extChildReg.clone().text());
+    const extChildRunId = (await extChildReg.json() as { id: string }).id;
+    const extChildReplay = await post(`/v1/runs/${extChildRunId}/replay`, {
+      fromNodeId: 'approve_hold',
+      overridePolicy: true,
+    });
+    assert.equal(extChildReplay.status, 422);
+    assert.deepEqual(await extChildReplay.json(), { ok: false, error: 'child_subflow_replay_unsupported' });
 
     const pinFlow = { ...manualFlow, slug: 'pin-tombstone-flow', title: 'Pin Tombstone', pinData: { done: { embedded: 1 } } };
     assert.equal((await post('/v1/flows', { slug: pinFlow.slug, title: pinFlow.title })).status, 201);
@@ -562,15 +620,18 @@ test('schedule outbox retries after bridge failure even when config diff is empt
   const desired = buildFlowsConfigEnvelope({ flows: [flowDef], schedules: [{ slug: 'daily-run', flowSlug: 'daily-flow', cron: '0 3 * * *', timezone: 'UTC' }] });
   const plan1 = await (await app.request('/v1/config/plan', { method: 'POST', headers: { authorization: 'Bearer tok', 'content-type': 'application/json' }, body: JSON.stringify({ config: desired }) })).json() as { before_revision: string; plan_hash: string };
   const firstApply = await app.request('/v1/config/apply', { method: 'POST', headers: { authorization: 'Bearer tok', 'content-type': 'application/json' }, body: JSON.stringify({ config: desired, dry_run: false, expected_revision: plan1.before_revision, plan_hash: plan1.plan_hash }) });
+  const countNamespace = (ns: string) => [...kv.keys()].filter(k => k.startsWith(`${ns}:`)).length;
   assert.equal(firstApply.status, 500);
   assert.equal(syncCalls, 1);
-  assert.equal(kv.size, 1);
+  assert.equal(countNamespace('_schedule_outbox'), 1);
+  assert.equal(countNamespace('_strict_http_v1_versions'), 0);
   const plan2 = await (await app.request('/v1/config/plan', { method: 'POST', headers: { authorization: 'Bearer tok', 'content-type': 'application/json' }, body: JSON.stringify({ config: desired }) })).json() as { before_revision: string; plan_hash: string; has_changes: boolean };
   assert.equal(plan2.has_changes, false);
   const secondApply = await app.request('/v1/config/apply', { method: 'POST', headers: { authorization: 'Bearer tok', 'content-type': 'application/json' }, body: JSON.stringify({ config: desired, dry_run: false, expected_revision: plan2.before_revision, plan_hash: plan2.plan_hash }) });
   assert.equal(secondApply.status, 200);
   assert.equal(syncCalls, 2);
-  assert.equal(kv.size, 0);
+  assert.equal(countNamespace('_schedule_outbox'), 0);
+  assert.equal(countNamespace('_strict_http_v1_versions'), 0);
 });
 
 test('consent withdrawal signals pending and waiting_approval runs and eager start preserves run_id', async () => {

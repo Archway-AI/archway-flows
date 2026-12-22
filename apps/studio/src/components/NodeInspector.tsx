@@ -5,6 +5,7 @@ import { useMemo, useState, type Dispatch, type SetStateAction } from 'react';
 import { DEFAULT_CHAT_MAX_MESSAGE_BYTES } from '@archwayai/flows-config';
 import { type ExtensionPicker, type PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
 import { buildConnectKeysUrl } from '../lib/api-client';
+import { scopedToolObservationKey } from '../lib/upstream-schema';
 import { buildConnectPollTriggerNode, buildPollArgsSchema, inferPollToolConfig, isPollableConnectTool, sanitizePollArgs } from '../lib/poll-config';
 import {
   applyCodeInputEdit,
@@ -18,7 +19,31 @@ import {
   type CodeInputModeCache,
   type CodeSourceDraft,
 } from '../lib/code-input-draft';
-import type { FlowValidationFinding, PaletteItem, StudioNode, StudioFlow, StudioDataSource, StudioRunStep, ExtensionManifest } from '../lib/types';
+import {
+  applyHttpAuthConfig,
+  applyHttpPaginationConfig,
+  computeLoopDepth,
+  defaultHttpIdempotencyKeyForNode,
+  extractHttpAuthConfig,
+  extractHttpPaginationConfig,
+  HTTP_AUTH_PREFIXES,
+  HTTP_METHODS,
+  isAutoDefaultHttpIdempotencyKey,
+  isDynamicHttpMethod,
+  isReadOnlyHttpMethod,
+  type HttpAuthKind,
+  type HttpPaginationModeValue,
+} from '../lib/http-node-config';
+import type {
+  FlowValidationFinding,
+  PaletteItem,
+  StudioNode,
+  StudioFlow,
+  StudioDataSource,
+  StudioObservedSchemas,
+  StudioRunStep,
+  ExtensionManifest,
+} from '../lib/types';
 import { computeUpstreamPaths, upstreamIds } from '../lib/upstream-schema';
 import {
   buildHoldUntilPreviewPayload,
@@ -41,6 +66,10 @@ interface NodeInspectorProps {
   dataSource: StudioDataSource;
   manifests: readonly ExtensionManifest[];
   connectTools?: readonly PinnedConnectToolDescriptor[];
+  liveConnectTools?: readonly PinnedConnectToolDescriptor[];
+  liveConnectToolNames?: ReadonlySet<string>;
+  observedSchemas?: StudioObservedSchemas | null;
+  onRefreshConnectTools?: () => void;
   runSteps: readonly StudioRunStep[];
   commitFlow: (flow: StudioFlow) => void;
   isTrigger: boolean;
@@ -66,7 +95,7 @@ interface NodeInspectorProps {
 
 export function NodeInspector({
   node,
-  flow, dataSource, manifests, connectTools = [], runSteps, commitFlow,
+  flow, dataSource, manifests, connectTools = [], liveConnectTools = [], liveConnectToolNames, observedSchemas, onRefreshConnectTools, runSteps, commitFlow,
   isTrigger,
   palette,
   pickers,
@@ -90,6 +119,7 @@ export function NodeInspector({
   const [loadedChoices, setLoadedChoices] = useState<Record<string, LoadOptionChoice[]>>({});
   const [loadingPickerId, setLoadingPickerId] = useState<string | null>(null);
   const [pickerError, setPickerError] = useState<string>('');
+  const [confirmRepinKey, setConfirmRepinKey] = useState<string | null>(null);
   const [localFilterDrafts, setLocalFilterDrafts] = useState<Record<string, CodeInputDraftEntry>>({});
   const [localCodeDrafts, setLocalCodeDrafts] = useState<Record<string, CodeSourceDraft>>({});
   const [localCodeInputDrafts, setLocalCodeInputDrafts] = useState<Record<string, CodeInputDraftEntry>>({});
@@ -122,14 +152,14 @@ export function NodeInspector({
   );
 
   const expressionPaths = useMemo(
-    () => computeUpstreamPaths(flow, node.id, manifests, runSteps, connectTools),
-    [flow, node.id, manifests, runSteps, connectTools],
+    () => computeUpstreamPaths(flow, node.id, manifests, runSteps, connectTools, observedSchemas),
+    [flow, node.id, manifests, runSteps, connectTools, observedSchemas],
   );
   const allowedIds = useMemo(() => upstreamIds(flow, node.id), [flow, node.id]);
   const { kernel: wasmKernel } = useBrowserWasmKernel();
   const previewBundle = useMemo(
-    () => buildPreviewContext(flow, node.id, manifests, runSteps, connectTools),
-    [flow, node.id, manifests, runSteps, connectTools],
+    () => buildPreviewContext(flow, node.id, manifests, runSteps, connectTools, observedSchemas),
+    [flow, node.id, manifests, runSteps, connectTools, observedSchemas],
   );
   const filterFieldKey = getFilterFieldKey(node, isTrigger);
   const activeFilterValue = filterFieldKey ? node[filterFieldKey] : undefined;
@@ -643,16 +673,674 @@ export function NodeInspector({
           </>
         )}
 
-        {typeof node.tool === 'string' && (
-          <div className="studio-meta-block">
-            <span className="studio-field-label">Pinned tool</span>
-            <code className="mono">{node.tool}</code>
-            {typeof node.schemaHash === 'string' && (
-              <code className="studio-hash mono">{node.schemaHash}</code>
-            )}
-          </div>
-        )}
+        {typeof node.tool === 'string' && (() => {
+          const liveMatch = liveConnectTools.find(item => item.name === node.tool);
+          const isLive = Boolean(liveMatch) || (liveConnectToolNames?.has(node.tool) ?? false);
+          const hashDrifted =
+            Boolean(liveMatch?.schemaHash) &&
+            typeof node.schemaHash === 'string' &&
+            liveMatch!.schemaHash !== node.schemaHash;
+          const liveHasAnnotations =
+            liveMatch?.annotations !== undefined && liveMatch?.annotations !== null;
+          const liveIsReadOnly =
+            liveHasAnnotations &&
+            liveMatch!.annotations!.readOnlyHint === true &&
+            liveMatch!.annotations!.destructiveHint !== true;
+          const liveIsIdempotent =
+            liveHasAnnotations &&
+            (liveMatch!.annotations!.idempotentHint === true ||
+              liveMatch!.annotations!.readOnlyHint === true) &&
+            liveMatch!.annotations!.destructiveHint !== true;
+          const nextSideEffects: 'idempotent' | 'non_idempotent' | null = (() => {
+            if (node.type !== 'connect_tool' || !liveMatch) return null;
+            if (node.sideEffects === 'none' && !liveIsReadOnly) {
+              return liveIsIdempotent ? 'idempotent' : 'non_idempotent';
+            }
+            if (node.sideEffects === 'idempotent' && !liveIsIdempotent) {
+              return 'non_idempotent';
+            }
+            return null;
+          })();
+          const readOnlyNodeBroken =
+            (node.type === 'query' || node.type === 'refresh_entity') &&
+            Boolean(liveMatch) &&
+            !liveIsReadOnly;
+          const hasStaleApprovalBinding = (() => {
+            if (typeof node.schemaHash !== 'string') return false;
+            const scanApprovals = (nodes: readonly unknown[], depth = 0): boolean => {
+              if (depth > 4) return false;
+              const stack: unknown[] = [nodes];
+              let visited = 0;
+              while (stack.length > 0 && visited < 500) {
+                const group = stack.pop();
+                if (!Array.isArray(group)) continue;
+                for (const raw of group) {
+                  if (++visited > 500) break;
+                  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+                  const entry = raw as Record<string, unknown>;
+                  if (
+                    entry.type === 'approval' &&
+                    entry.governedTool === node.tool &&
+                    entry.governedSchemaHash === node.schemaHash
+                  ) {
+                    return true;
+                  }
+                  if (entry.type === 'for_each') {
+                    if (Array.isArray(entry.body)) stack.push(entry.body);
+                    else if (entry.body && typeof entry.body === 'object' && Array.isArray((entry.body as Record<string, unknown>).nodes)) {
+                      stack.push((entry.body as Record<string, unknown>).nodes);
+                    }
+                  } else if (
+                    entry.type === 'subflow' &&
+                    entry.definition &&
+                    typeof entry.definition === 'object' &&
+                    Array.isArray((entry.definition as Record<string, unknown>).nodes) &&
+                    scanApprovals((entry.definition as Record<string, unknown>).nodes as readonly unknown[], depth + 1)
+                  ) {
+                    return true;
+                  }
+                }
+              }
+              return false;
+            };
+            return scanApprovals(flow.nodes);
+          })();
+          const repinKey = `${connectProfileSlug ?? ''}:${node.id}:${node.tool}:${liveMatch?.schemaHash ?? ''}`;
+          const confirmingRepin = hashDrifted && confirmRepinKey === repinKey;
+          const hasPinnedHash = typeof node.schemaHash === 'string' && node.schemaHash.trim().length > 0;
+          const scopedObsKey = scopedToolObservationKey(
+            node.type,
+            node.tool,
+            hasPinnedHash ? (node.schemaHash as string) : undefined,
+          );
+          const observedEntry =
+            (observedSchemas && Object.hasOwn(observedSchemas.byNodeId, node.id)
+              ? observedSchemas.byNodeId[node.id]
+              : undefined) ??
+            (observedSchemas?.byScopedTool && Object.hasOwn(observedSchemas.byScopedTool, scopedObsKey)
+              ? observedSchemas.byScopedTool[scopedObsKey]
+              : undefined) ??
+            (!hasPinnedHash && observedSchemas && Object.hasOwn(observedSchemas.byToolName, node.tool)
+              ? observedSchemas.byToolName[node.tool]
+              : undefined);
+          return (
+            <div className="studio-meta-block">
+              <div className="studio-field-heading">
+                <span className="studio-field-label">Pinned tool</span>
+                <span className="studio-code-tag mono">{isLive ? 'Live Connect' : 'Catalog'}</span>
+              </div>
+              <code className="mono">{node.tool}</code>
+              {typeof node.schemaHash === 'string' && (
+                <code className="studio-hash mono">{node.schemaHash}</code>
+              )}
+              {observedEntry && (
+                <span className="studio-muted">
+                  Observed output schema from {observedEntry.sampleCount} sample
+                  {observedEntry.sampleCount === 1 ? '' : 's'} ({observedEntry.sources.join(', ')})
+                </span>
+              )}
+              <div className="studio-toolbar-group">
+                {onRefreshConnectTools && (
+                  <button
+                    type="button"
+                    className="studio-button"
+                    onClick={onRefreshConnectTools}
+                  >
+                    <RefreshCw size={13} aria-hidden="true" />
+                    <span>Refresh Connect tools</span>
+                  </button>
+                )}
+                {hashDrifted && !disabled && liveMatch?.schemaHash && !confirmingRepin && (
+                  <button
+                    type="button"
+                    className="studio-button studio-primary"
+                    onClick={() => setConfirmRepinKey(repinKey)}
+                  >
+                    <span>Re-pin live schema</span>
+                  </button>
+                )}
+              </div>
+              {confirmingRepin && liveMatch?.schemaHash && (
+                <div className="studio-meta-block" role="alert">
+                  <span className="studio-field-label">Confirm schema hash update</span>
+                  <span className="studio-muted">
+                    Current: <code className="mono">{String(node.schemaHash).slice(0, 19)}...</code>
+                    {' -> '}
+                    Live: <code className="mono">{liveMatch.schemaHash.slice(0, 19)}...</code>
+                  </span>
+                  {nextSideEffects !== null && (
+                    <span className="studio-help">
+                      Live tool annotations require stricter side effects. Confirming will change sideEffects from {String(node.sideEffects)} to {nextSideEffects}
+                      {nextSideEffects === 'non_idempotent' ? ' (a dynamic $expr idempotencyKey is required before saving or publishing)' : ''}.
+                    </span>
+                  )}
+                  {readOnlyNodeBroken && (
+                    <span className="studio-help">
+                      Live tool annotations no longer permit read-only execution. Replace this {node.type} node with a connect_tool node before saving.
+                    </span>
+                  )}
+                  {hasStaleApprovalBinding && (
+                    <span className="studio-help">
+                      An approval node binds the previous schemaHash. Review and update governedSchemaHash before publishing.
+                    </span>
+                  )}
+                  <div className="studio-toolbar-group">
+                    <button
+                      type="button"
+                      className="studio-button studio-primary"
+                      onClick={() => {
+                        const nextNode: StudioNode = { ...node, schemaHash: liveMatch.schemaHash };
+                        if (nextSideEffects !== null) {
+                          nextNode.sideEffects = nextSideEffects;
+                        }
+                        onChange(nextNode);
+                        setConfirmRepinKey(null);
+                      }}
+                    >
+                      <span>Confirm re-pin</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="studio-button"
+                      onClick={() => setConfirmRepinKey(null)}
+                    >
+                      <span>Cancel</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })()}
       </section>
+
+      {!isTrigger && node.type === 'http_request' && (() => {
+        const authConfig = extractHttpAuthConfig(node, connectProfileSlug);
+        const paginationConfig = extractHttpPaginationConfig(node);
+        const dynamicMethod = isDynamicHttpMethod(node.method);
+        const hasExplicitLiteralMethod = typeof node.method === 'string' && node.method.trim().length > 0;
+        const currentMethod = hasExplicitLiteralMethod
+          ? (node.method as string).toUpperCase()
+          : dynamicMethod
+            ? '__dynamic__'
+            : '';
+        const readOnlyMethod = hasExplicitLiteralMethod && isReadOnlyHttpMethod(currentMethod);
+        const paginationEligible =
+          readOnlyMethod && (node.sideEffects === undefined || node.sideEffects === 'none');
+        const loopDepth = computeLoopDepth(flow, node.id);
+        const observedHttp =
+          observedSchemas && Object.hasOwn(observedSchemas.byNodeId, node.id)
+            ? observedSchemas.byNodeId[node.id]
+            : undefined;
+        const defaultHttpIdempotencyKey = defaultHttpIdempotencyKeyForNode(flow, node.id);
+        return (
+          <section className="studio-inspector-section" aria-label="HTTP request configuration">
+            <h3>HTTP request</h3>
+            <label className="studio-field">
+              <span className="studio-field-label">Method</span>
+              <select
+                aria-label="HTTP method"
+                className="studio-input"
+                disabled={disabled}
+                value={currentMethod}
+                onChange={event => {
+                  const nextMethod = event.target.value;
+                  if (nextMethod === '__dynamic__') return;
+                  const nextNode: StudioNode = { ...node, method: nextMethod };
+                  if (!isReadOnlyHttpMethod(nextMethod)) {
+                    delete nextNode.paginate;
+                    delete nextNode.pagination;
+                    if (nextNode.sideEffects === undefined || nextNode.sideEffects === 'none') {
+                      nextNode.sideEffects =
+                        nextMethod === 'PUT' || nextMethod === 'DELETE'
+                          ? 'idempotent'
+                          : 'non_idempotent';
+                    }
+                    if (
+                      (nextMethod === 'POST' || nextMethod === 'PATCH') &&
+                      nextNode.idempotencyKey === undefined &&
+                      defaultHttpIdempotencyKey !== undefined
+                    ) {
+                      nextNode.idempotencyKey = defaultHttpIdempotencyKey;
+                    }
+                  } else {
+                    if (!readOnlyMethod) {
+                      nextNode.sideEffects = 'none';
+                      if (isAutoDefaultHttpIdempotencyKey(flow, node.id, nextNode.idempotencyKey)) {
+                        delete nextNode.idempotencyKey;
+                      }
+                    } else if (nextNode.sideEffects === 'non_idempotent' && nextNode.idempotencyKey === undefined) {
+                      nextNode.sideEffects = 'none';
+                    }
+                    if (
+                      nextMethod === 'HEAD' &&
+                      nextNode.pagination &&
+                      typeof nextNode.pagination === 'object' &&
+                      !Array.isArray(nextNode.pagination) &&
+                      ['json_cursor', 'offset'].includes(
+                        String((nextNode.pagination as Record<string, unknown>).mode),
+                      )
+                    ) {
+                      delete nextNode.pagination;
+                    }
+                  }
+                  onChange(nextNode);
+                }}
+              >
+                {!hasExplicitLiteralMethod && !dynamicMethod && (
+                  <option value="">Select HTTP method</option>
+                )}
+                {dynamicMethod && (
+                  <option value="__dynamic__">
+                    Dynamic ($expr: {(node.method as { $expr: string }).$expr})
+                  </option>
+                )}
+                {HTTP_METHODS.map(verb => (
+                  <option key={verb} value={verb}>
+                    {verb}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {dynamicMethod && (
+              <p className="studio-muted">
+                Dynamic HTTP methods require an explicit sideEffects classification and cannot enable pagination.
+              </p>
+            )}
+            {loopDepth >= 2 && !readOnlyMethod && (
+              <p className="studio-muted">
+                Inside nested for_each loops, bind a globally unique per-item field (such as loop.item.id) as idempotencyKey because inner loop.index resets per outer iteration.
+              </p>
+            )}
+
+            {(!readOnlyMethod || node.sideEffects !== 'none' || node.idempotencyKey !== undefined) && (
+              <>
+                <label className="studio-field">
+                  <span className="studio-field-label">Side effects</span>
+                  <select
+                    aria-label="HTTP side effects"
+                    className="studio-input"
+                    disabled={disabled}
+                    value={typeof node.sideEffects === 'string' ? node.sideEffects : readOnlyMethod ? 'none' : 'non_idempotent'}
+                    onChange={event => {
+                      const nextEffects = event.target.value;
+                      const nextNode: StudioNode = { ...node, sideEffects: nextEffects };
+                      if (nextEffects !== 'none') {
+                        delete nextNode.paginate;
+                        delete nextNode.pagination;
+                      }
+                      if (
+                        nextEffects === 'non_idempotent' &&
+                        nextNode.idempotencyKey === undefined &&
+                        defaultHttpIdempotencyKey !== undefined
+                      ) {
+                        nextNode.idempotencyKey = defaultHttpIdempotencyKey;
+                      }
+                      onChange(nextNode);
+                    }}
+                  >
+                    {readOnlyMethod && <option value="none">none (read-only)</option>}
+                    <option value="idempotent">idempotent</option>
+                    <option value="non_idempotent">non_idempotent</option>
+                  </select>
+                </label>
+                {(!readOnlyMethod && !(node.sideEffects === 'idempotent' && (currentMethod === 'PUT' || currentMethod === 'DELETE'))) ||
+                node.sideEffects === 'non_idempotent' ? (
+                  <SchemaForm
+                    key={`${node.id}-http-idempotency-key`}
+                    expressionPaths={expressionPaths}
+                    allowedIds={allowedIds}
+                    previewContext={previewBundle.context}
+                    wasmKernel={wasmKernel}
+                    label="Idempotency key ($expr)"
+                    schema={{
+                      type: 'string',
+                      description: 'Dynamic $expr (trigger, steps, or loop) required for non-idempotent HTTP writes.',
+                    }}
+                    value={node.idempotencyKey ?? ''}
+                    disabled={disabled}
+                    required
+                    onChange={value => updateField('idempotencyKey', value)}
+                  />
+                ) : null}
+              </>
+            )}
+
+            <SchemaForm
+              key={`${node.id}-http-url`}
+              expressionPaths={expressionPaths}
+              allowedIds={allowedIds}
+              previewContext={previewBundle.context}
+              wasmKernel={wasmKernel}
+              label="URL"
+              schema={{ type: 'string', description: 'HTTPS endpoint URL or $expr.' }}
+              value={node.url ?? ''}
+              disabled={disabled}
+              required
+              onChange={value => updateField('url', value)}
+            />
+
+            <label className="studio-field">
+              <span className="studio-field-label">Authentication</span>
+              <select
+                aria-label="HTTP authentication"
+                className="studio-input"
+                disabled={disabled}
+                value={authConfig.kind}
+                onChange={event => {
+                  const nextKind = event.target.value as HttpAuthKind;
+                  onChange(
+                    applyHttpAuthConfig(
+                      node,
+                      { ...authConfig, kind: nextKind },
+                      connectProfileSlug,
+                      authConfig.headerName,
+                    ),
+                  );
+                }}
+              >
+                <option value="none">None</option>
+                <option value="connect">Connect credential ($secretRef)</option>
+                <option value="env">Local dev secret binding (env:$NAME)</option>
+              </select>
+            </label>
+
+            {authConfig.profileMismatch && (
+              <p className="studio-help" role="alert">
+                Connect secret profile &quot;{authConfig.configuredProfile}&quot; does not match flow profile &quot;{connectProfileSlug}&quot;.
+              </p>
+            )}
+
+            {authConfig.kind !== 'none' && (
+              <>
+                <label className="studio-field">
+                  <span className="studio-field-label">Auth header</span>
+                  <input
+                    aria-label="HTTP auth header name"
+                    className="studio-input mono"
+                    disabled={disabled}
+                    value={authConfig.headerName}
+                    onChange={event =>
+                      onChange(
+                        applyHttpAuthConfig(
+                          node,
+                          { ...authConfig, headerName: event.target.value },
+                          connectProfileSlug,
+                          authConfig.headerName,
+                        ),
+                      )
+                    }
+                  />
+                </label>
+                <label className="studio-field">
+                  <span className="studio-field-label">Auth scheme prefix</span>
+                  <select
+                    aria-label="HTTP auth prefix"
+                    className="studio-input mono"
+                    disabled={disabled}
+                    value={authConfig.prefix}
+                    onChange={event =>
+                      onChange(
+                        applyHttpAuthConfig(
+                          node,
+                          { ...authConfig, prefix: event.target.value },
+                          connectProfileSlug,
+                          authConfig.headerName,
+                        ),
+                      )
+                    }
+                  >
+                    {HTTP_AUTH_PREFIXES.map(pref => (
+                      <option key={pref || 'raw'} value={pref}>
+                        {pref ? pref.trim() : 'Raw header value (no prefix)'}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="studio-field">
+                  <span className="studio-field-label">
+                    {authConfig.kind === 'connect' ? 'Connect credential key' : 'Secret binding key (env:<NAME>)'}
+                  </span>
+                  <input
+                    aria-label="HTTP auth credential key"
+                    className="studio-input mono"
+                    disabled={disabled}
+                    placeholder={authConfig.kind === 'connect' ? 'stripe.api_key' : 'PARTNER_API_KEY'}
+                    value={authConfig.key}
+                    onChange={event =>
+                      onChange(
+                        applyHttpAuthConfig(
+                          node,
+                          { ...authConfig, key: event.target.value },
+                          connectProfileSlug,
+                          authConfig.headerName,
+                        ),
+                      )
+                    }
+                  />
+                </label>
+              </>
+            )}
+
+            <label className="studio-field">
+              <span className="studio-field-label">Pagination</span>
+              <select
+                aria-label="HTTP pagination mode"
+                className="studio-input"
+                disabled={disabled || !paginationEligible}
+                value={paginationEligible ? paginationConfig.mode : 'none'}
+                onChange={event =>
+                  onChange(
+                    applyHttpPaginationConfig(node, {
+                      ...paginationConfig,
+                      mode: event.target.value as HttpPaginationModeValue,
+                    }),
+                  )
+                }
+              >
+                <option value="none">None (single request)</option>
+                <option value="link_header">Link header (RFC 8288)</option>
+                {currentMethod !== 'HEAD' && <option value="json_cursor">JSON cursor</option>}
+                {currentMethod !== 'HEAD' && <option value="offset">Offset / limit</option>}
+              </select>
+            </label>
+
+            {!paginationEligible && (
+              <p className="studio-muted">
+                Pagination is only available for literal GET, HEAD, or OPTIONS requests with read-only (none) side effects.
+              </p>
+            )}
+
+            {paginationEligible && paginationConfig.mode !== 'none' && (
+              <label className="studio-field">
+                <span className="studio-field-label">Max pages (1-10)</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={10}
+                  aria-label="HTTP max pages"
+                  className="studio-input mono"
+                  disabled={disabled}
+                  value={paginationConfig.maxPages ?? ''}
+                  placeholder="10"
+                  onChange={event => {
+                    const raw = event.target.value.trim();
+                    const parsed = raw ? Number(raw) : undefined;
+                    onChange(
+                      applyHttpPaginationConfig(node, {
+                        ...paginationConfig,
+                        maxPages: parsed && Number.isInteger(parsed) ? parsed : undefined,
+                      }),
+                    );
+                  }}
+                />
+              </label>
+            )}
+
+            {readOnlyMethod && paginationConfig.mode === 'json_cursor' && (
+              <>
+                <label className="studio-field">
+                  <span className="studio-field-label">Cursor JSON path</span>
+                  <input
+                    aria-label="Cursor JSON path"
+                    className="studio-input mono"
+                    disabled={disabled}
+                    placeholder="meta.next_cursor"
+                    value={paginationConfig.cursorPath ?? ''}
+                    onChange={event =>
+                      onChange(
+                        applyHttpPaginationConfig(node, {
+                          ...paginationConfig,
+                          cursorPath: event.target.value,
+                        }),
+                      )
+                    }
+                  />
+                </label>
+                <label className="studio-field">
+                  <span className="studio-field-label">Cursor query parameter</span>
+                  <input
+                    aria-label="Cursor query parameter"
+                    className="studio-input mono"
+                    disabled={disabled}
+                    placeholder="cursor"
+                    value={paginationConfig.queryParam ?? ''}
+                    onChange={event =>
+                      onChange(
+                        applyHttpPaginationConfig(node, {
+                          ...paginationConfig,
+                          queryParam: event.target.value,
+                        }),
+                      )
+                    }
+                  />
+                </label>
+              </>
+            )}
+
+            {readOnlyMethod && paginationConfig.mode === 'offset' && (
+              <>
+                <label className="studio-field">
+                  <span className="studio-field-label">Offset query parameter</span>
+                  <input
+                    aria-label="Offset query parameter"
+                    className="studio-input mono"
+                    disabled={disabled}
+                    placeholder="offset"
+                    value={paginationConfig.offsetParam ?? ''}
+                    onChange={event =>
+                      onChange(
+                        applyHttpPaginationConfig(node, {
+                          ...paginationConfig,
+                          offsetParam: event.target.value,
+                        }),
+                      )
+                    }
+                  />
+                </label>
+                <label className="studio-field">
+                  <span className="studio-field-label">Limit query parameter</span>
+                  <input
+                    aria-label="Limit query parameter"
+                    className="studio-input mono"
+                    disabled={disabled}
+                    placeholder="limit"
+                    value={paginationConfig.limitParam ?? ''}
+                    onChange={event =>
+                      onChange(
+                        applyHttpPaginationConfig(node, {
+                          ...paginationConfig,
+                          limitParam: event.target.value,
+                        }),
+                      )
+                    }
+                  />
+                </label>
+                <label className="studio-field">
+                  <span className="studio-field-label">Page size (limit)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={10000}
+                    aria-label="Offset page limit"
+                    className="studio-input mono"
+                    disabled={disabled}
+                    value={paginationConfig.limit ?? 50}
+                    onChange={event => {
+                      const n = Number(event.target.value);
+                      if (Number.isInteger(n) && n >= 1) {
+                        onChange(applyHttpPaginationConfig(node, { ...paginationConfig, limit: n }));
+                      }
+                    }}
+                  />
+                </label>
+                <label className="studio-field">
+                  <span className="studio-field-label">Start offset (optional)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    aria-label="Offset start offset"
+                    className="studio-input mono"
+                    disabled={disabled}
+                    placeholder="0"
+                    value={paginationConfig.startOffset ?? ''}
+                    onChange={event => {
+                      const raw = event.target.value.trim();
+                      const n = raw === '' ? undefined : Number(raw);
+                      if (n === undefined || (Number.isSafeInteger(n) && n >= 0)) {
+                        onChange(applyHttpPaginationConfig(node, { ...paginationConfig, startOffset: n }));
+                      }
+                    }}
+                  />
+                </label>
+                <label className="studio-field">
+                  <span className="studio-field-label">Items JSON path</span>
+                  <input
+                    aria-label="Offset items path"
+                    className="studio-input mono"
+                    disabled={disabled}
+                    placeholder="items or $"
+                    value={paginationConfig.itemsPath ?? ''}
+                    onChange={event =>
+                      onChange(
+                        applyHttpPaginationConfig(node, {
+                          ...paginationConfig,
+                          itemsPath: event.target.value,
+                        }),
+                      )
+                    }
+                  />
+                </label>
+                <label className="studio-field">
+                  <span className="studio-field-label">Has-more boolean path (optional)</span>
+                  <input
+                    aria-label="Offset has-more path"
+                    className="studio-input mono"
+                    disabled={disabled}
+                    placeholder="has_more"
+                    value={paginationConfig.hasMorePath ?? ''}
+                    onChange={event =>
+                      onChange(
+                        applyHttpPaginationConfig(node, {
+                          ...paginationConfig,
+                          hasMorePath: event.target.value,
+                        }),
+                      )
+                    }
+                  />
+                </label>
+              </>
+            )}
+
+            {observedHttp && (
+              <p className="studio-muted">
+                Observed response schema from {observedHttp.sampleCount} sample
+                {observedHttp.sampleCount === 1 ? '' : 's'} ({observedHttp.sources.join(', ')})
+              </p>
+            )}
+          </section>
+        );
+      })()}
 
       {filterFieldKey && !isExprCondition && filterView && (
         <section className="studio-inspector-section" aria-label="Condition filter preview">
@@ -985,7 +1673,15 @@ export function NodeInspector({
               className="studio-input"
               value={String(node.sideEffects ?? 'none')}
               disabled={disabled}
-              onChange={event => onChange({ ...node, sideEffects: event.target.value })}
+              onChange={event => {
+                const nextEffects = event.target.value;
+                const nextNode: StudioNode = { ...node, sideEffects: nextEffects };
+                if (node.type === 'http_request' && nextEffects !== 'none') {
+                  delete nextNode.paginate;
+                  delete nextNode.pagination;
+                }
+                onChange(nextNode);
+              }}
             >
               <option value="none">None (read-only)</option>
               <option value="idempotent">Idempotent write</option>

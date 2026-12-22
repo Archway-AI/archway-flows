@@ -8,14 +8,17 @@ import {
   PureTsFlowValidator, canonicalizeJson, sha256Hex, evaluateFilter,
   exportFlowsConfig, planApply, scanRawSecrets, simulateFlowDryRun, SECRET_REF_RE,
 } from '@archwayai/flows-config';
-import type { FlowDefinition, FlowValidatorPort, FlowsConfigResources } from '@archwayai/flows-config';
+import type { FlowDefinition, FlowValidatorPort, FlowsConfigResources, ToolSchemaPinDescriptor } from '@archwayai/flows-config';
 import {
   COPILOT_PROFILE_RE,
   TOP25_STARTER_TEMPLATES,
+  computeToolDigest,
   createEstateExtensionRegistry,
   exportTop25ConnectTools,
   generateSchemaLockedFlowDraft,
   handleFlowMcpJsonRpc,
+  inferJsonSchemaFromSamples,
+  isValidCopilotConnectTool,
   listTop25Connectors,
   matchesJsonSchema,
   validateJsonSchema,
@@ -24,6 +27,7 @@ import {
   type CopilotProvider,
   type ExtensionRegistry,
   type JsonSchema,
+  type ObservedSchemaEntry,
   type PinnedConnectToolDescriptor,
   type PublishedFlowRecord,
 } from '@archwayai/flows-extensions';
@@ -68,7 +72,12 @@ import {
 export { TenantRateLimiter, type TenantRateLimiterOptions, type RateLimitDecision } from './rate-limit.js';
 export { DEFAULT_ORG_QUOTA, HARD_MAX_QUOTA, QuotaExceededError, type OrgQuota, type QuotaMetric } from './governance.js';
 
-import { HttpWorkflowStarter, WorkflowBridgeError, type HttpWorkflowStarterOptions } from './starter-http.js';
+import {
+  HttpWorkflowStarter,
+  WorkflowBridgeError,
+  definitionRequiresV2Bridge,
+  type HttpWorkflowStarterOptions,
+} from './starter-http.js';
 export { HttpWorkflowStarter, WorkflowBridgeError, type HttpWorkflowStarterOptions };
 export { createStaticTokenAuthResolver, createConsoleJwtAuthResolver } from './auth.js';
 export {
@@ -95,6 +104,7 @@ export interface StartWorkflowRequest {
   readonly event: Record<string, unknown>;
   readonly personKey?: string;
   readonly cancelOnWithdrawal?: boolean;
+  readonly strictHttpV1?: boolean;
   readonly replay?: { readonly startFromNodeId: string; readonly seededSteps: Record<string, unknown>; readonly overrideNonIdempotent: boolean };
 }
 export interface StartWorkflowResult {
@@ -147,6 +157,27 @@ export interface EventSignalRequest {
   readonly correlationKey?: string;
   readonly payload: Record<string, unknown>;
 }
+export interface DiscoveredConnectTool {
+  readonly name: string;
+  readonly title?: string;
+  readonly description?: string;
+  readonly inputSchema: Record<string, unknown> | boolean;
+  readonly outputSchema?: Record<string, unknown>;
+  readonly annotations?: {
+    readonly readOnlyHint?: boolean;
+    readonly destructiveHint?: boolean;
+    readonly idempotentHint?: boolean;
+    readonly openWorldHint?: boolean;
+  };
+  readonly schemaHash: string;
+}
+export interface ConnectToolsDiscoveryResult {
+  readonly liveAvailable: boolean;
+  readonly tools: readonly DiscoveredConnectTool[];
+  readonly skippedCount: number;
+  readonly truncated: boolean;
+  readonly reason?: string;
+}
 export interface WorkflowStarter {
   signalDecision?(req: DecisionSignalRequest): Promise<void>;
   signalEvent?(req: EventSignalRequest): Promise<void>;
@@ -155,6 +186,7 @@ export interface WorkflowStarter {
   deleteSchedule?(orgId: string, scheduleId: string): Promise<void>;
   signalConsentWithdrawal?(req: ConsentWithdrawalSignalRequest): Promise<void>;
   startSyncWebhook?(req: StartWorkflowRequest & { readonly timeoutMs?: number }): Promise<SyncWebhookResult>;
+  listConnectTools?(req: { readonly orgId: string; readonly connectProfileSlug: string }): Promise<ConnectToolsDiscoveryResult>;
 }
 export interface ApiDependencies {
   readonly pool: Pool;
@@ -177,6 +209,8 @@ export interface ApiDependencies {
   readonly sseMaxDurationMs?: number;
   readonly sseMaxStreamsPerOrg?: number;
   readonly sseMaxTotalStreams?: number;
+  readonly strictHttpActivation?: boolean;
+  readonly strictHttpCutoverIso?: string;
 }
 
 type ObjectValue = Record<string, unknown>;
@@ -203,8 +237,12 @@ function normalizedRunStatus(status: unknown): string {
 const SCHEDULE_OUTBOX_NAMESPACE = '_schedule_outbox';
 const SCHEDULE_OUTBOX_LEASE_NAMESPACE = '_schedule_outbox_lease';
 const HUMAN_INPUT_TOKEN_NAMESPACE = '_human_input_token';
+const CHILD_SUBFLOW_RUN_NAMESPACE = '_child_subflow_run';
+const STRICT_HTTP_VERSIONS_NAMESPACE = '_strict_http_v1_versions';
+const ACTIVATED_VERSIONS_NAMESPACE = '_activated_versions';
 const POLL_SCHEDULE_PREFIX = 'poll.';
-const POLL_ACTION_VERSION = 1;
+const LEGACY_POLL_ACTION_VERSION = 1;
+const POLL_ACTION_VERSION = 2;
 const PIN_CLEARED_MARKER = '__archwayPinCleared';
 const CONNECTOR_CATEGORIES = new Set<string>([
   'commerce', 'payments', 'messaging', 'support', 'marketing', 'engineering', 'crm', 'data', 'operations',
@@ -222,6 +260,14 @@ const DEFAULT_KNOWN_TOOL_SCHEMAS = new Map(
         tool.annotations.readOnlyHint === true &&
         tool.annotations.destructiveHint !== true &&
         tool.sideEffects === 'none',
+      idempotent:
+        (tool.annotations.idempotentHint === true || tool.annotations.readOnlyHint === true) &&
+        tool.annotations.destructiveHint !== true &&
+        tool.sideEffects !== 'non_idempotent',
+      nonIdempotent:
+        tool.annotations.idempotentHint === false ||
+        tool.annotations.destructiveHint === true ||
+        tool.sideEffects === 'non_idempotent',
     },
   ]),
 );
@@ -491,6 +537,22 @@ function applyStoredPins(
     : undefined;
   return { definition: cleanDefinition, pinData: merged };
 }
+function resolveExternalSubflowPin(
+  node: ObjectValue,
+): { slug: string; versionId: string; pin: string } | null {
+  const slug =
+    typeof node.flowSlug === 'string' && node.flowSlug.trim()
+      ? node.flowSlug.trim()
+      : typeof node.slug === 'string' && node.slug.trim()
+        ? node.slug.trim()
+        : null;
+  const versionId =
+    typeof node.flowVersionId === 'string' && node.flowVersionId.trim()
+      ? node.flowVersionId.trim()
+      : null;
+  return slug && versionId ? { slug, versionId, pin: `${slug}:${versionId}` } : null;
+}
+
 async function resolveSubflowSnapshots(
   client: PoolClient,
   definition: ObjectValue,
@@ -515,29 +577,70 @@ async function resolveSubflowSnapshots(
   collectNodes(definition.nodes);
   for (const node of pending) {
     if (node.type !== 'subflow' || object(node.definition)) continue;
-    const slug = typeof node.flowSlug === 'string' ? node.flowSlug : typeof node.slug === 'string' ? node.slug : null;
-    const versionId = typeof node.flowVersionId === 'string' ? node.flowVersionId : null;
-    if (!slug || !versionId) continue;
-    const key = `${slug}:${versionId}`;
-    if (Object.hasOwn(resolved, key)) continue;
+    const ref = resolveExternalSubflowPin(node);
+    if (!ref) continue;
+    if (Object.hasOwn(resolved, ref.pin)) continue;
     const row = await client.query<{ definition_json: ObjectValue }>(
       'SELECT v.definition_json FROM fl_flow_versions v JOIN fl_flows f ON f.org_id=v.org_id AND f.id=v.flow_id WHERE f.slug=$1 AND v.id=$2',
-      [slug, versionId],
+      [ref.slug, ref.versionId],
     );
     const snapshot = row.rows[0]?.definition_json;
     if (snapshot && object(snapshot)) {
-      resolved[key] = snapshot;
+      resolved[ref.pin] = snapshot;
       await resolveSubflowSnapshots(client, snapshot, depth + 1, resolved);
     }
   }
   return resolved;
 }
+async function markVersionStrictHttpV1(client: PoolClient, orgId: string, versionId: string): Promise<void> {
+  await client.query(
+    'INSERT INTO fl_state_kv (org_id,namespace,key,value_json,expires_at) VALUES ($1,$2,$3,$4,NULL) ON CONFLICT (org_id,namespace,key) DO UPDATE SET value_json=EXCLUDED.value_json,expires_at=NULL,updated_at=now()',
+    [orgId, STRICT_HTTP_VERSIONS_NAMESPACE, versionId, JSON.stringify({ strict: true })],
+  );
+}
+async function hasStrictHttpV1Marker(client: PoolClient, versionId: string): Promise<boolean> {
+  const res = await client.query<{ key: string }>(
+    'SELECT key FROM fl_state_kv WHERE namespace=$1 AND key=$2 LIMIT 1',
+    [STRICT_HTTP_VERSIONS_NAMESPACE, versionId],
+  );
+  return res.rows.length > 0;
+}
+async function markVersionActivated(client: PoolClient, orgId: string, versionId: string): Promise<void> {
+  await client.query(
+    'INSERT INTO fl_state_kv (org_id,namespace,key,value_json,expires_at) VALUES ($1,$2,$3,$4,NULL) ON CONFLICT (org_id,namespace,key) DO UPDATE SET value_json=EXCLUDED.value_json,expires_at=NULL,updated_at=now()',
+    [orgId, ACTIVATED_VERSIONS_NAMESPACE, versionId, JSON.stringify({ activated: true })],
+  );
+}
+async function wasVersionPreviouslyActivated(client: PoolClient, flowId: string, versionId: string): Promise<boolean> {
+  const marked = await client.query<{ key: string }>(
+    'SELECT key FROM fl_state_kv WHERE namespace=$1 AND key=$2 LIMIT 1',
+    [ACTIVATED_VERSIONS_NAMESPACE, versionId],
+  );
+  if (marked.rows.length > 0) return true;
+  const sub = await client.query<{ id: string }>(
+    'SELECT id FROM fl_trigger_subscriptions WHERE flow_id=$1 AND flow_version_id=$2 LIMIT 1',
+    [flowId, versionId],
+  );
+  if (sub.rows.length > 0) return true;
+  const audit = await client.query<{ id: string }>(
+    "SELECT id FROM fl_audit_log WHERE action='flow.published' AND metadata_json->>'flow_version_id'=$1 LIMIT 1",
+    [versionId],
+  );
+  return audit.rows.length > 0;
+}
 async function enqueueScheduleOutbox(client: PoolClient, orgId: string, ops: ScheduleSyncPlan): Promise<void> {
   for (const req of ops.toSync) {
     const key = req.scheduleId;
+    const isPoll = req.scheduleId.startsWith(POLL_SCHEDULE_PREFIX);
+    const actionVer = typeof req.actionVersion === 'number' ? req.actionVersion : 0;
+    const def = object(req.definition) ? req.definition : undefined;
+    const needsV2 =
+      (isPoll && actionVer >= 2) ||
+      (!isPoll && actionVer >= 3) ||
+      definitionRequiresV2Bridge(def, req.subflows);
     await client.query(
       'INSERT INTO fl_state_kv (org_id,namespace,key,value_json,expires_at) VALUES ($1,$2,$3,$4,NULL) ON CONFLICT (org_id,namespace,key) DO UPDATE SET value_json=EXCLUDED.value_json,expires_at=NULL,updated_at=now()',
-      [orgId, SCHEDULE_OUTBOX_NAMESPACE, key, JSON.stringify({ op: 'sync', request: req, ownerFlowId: req.flowId, ownerFlowSlug: req.flowSlug })],
+      [orgId, SCHEDULE_OUTBOX_NAMESPACE, key, JSON.stringify({ op: needsV2 ? 'sync_v2' : 'sync', request: req, ownerFlowId: req.flowId, ownerFlowSlug: req.flowSlug })],
     );
   }
   for (const del of ops.toDelete) {
@@ -742,9 +845,27 @@ interface ScheduleSyncPlan {
   readonly toDelete: ScheduleDeleteOp[];
 }
 
-const SCHEDULE_ACTION_VERSION = 2;
+const LEGACY_SCHEDULE_ACTION_VERSION = 2;
+const SCHEDULE_ACTION_VERSION = 4;
 
-async function syncSchedules(client: PoolClient, orgId: string, schedules: NonNullable<FlowsConfigResources['schedules']>, flowScope?: string): Promise<ScheduleSyncPlan> {
+interface SyncSchedulesOptions {
+  readonly actionVersion?: number;
+  readonly markStrict?: boolean;
+  readonly allowDowngrade?: boolean;
+  readonly skipLegacyUpgradeScheduleIds?: ReadonlySet<string>;
+}
+
+async function syncSchedules(
+  client: PoolClient,
+  orgId: string,
+  schedules: NonNullable<FlowsConfigResources['schedules']>,
+  flowScope?: string,
+  options: SyncSchedulesOptions = {},
+): Promise<ScheduleSyncPlan> {
+  const targetActionVersion = options.actionVersion ?? SCHEDULE_ACTION_VERSION;
+  const markStrict = options.markStrict ?? targetActionVersion >= 3;
+  const allowDowngrade = options.allowDowngrade === true;
+  const skipLegacyUpgradeScheduleIds = options.skipLegacyUpgradeScheduleIds;
   const latest = await client.query<{ snapshot_json: FlowsConfigResources }>('SELECT snapshot_json FROM fl_config_revisions ORDER BY applied_at DESC,id DESC LIMIT 1');
   const previous = new Map((latest.rows[0]?.snapshot_json.schedules ?? []).map(schedule => [schedule.slug, schedule]));
   const rows = await client.query<{ id: string; flow_id: string; flow_version_id: string; schedule_id: string; filter_ast: unknown }>("SELECT id,flow_id,flow_version_id,schedule_id,filter_ast FROM fl_trigger_subscriptions WHERE schedule_id IS NOT NULL AND trigger_kind='schedule' AND enabled=TRUE AND ($1::text IS NULL OR flow_id=$1) ORDER BY id FOR UPDATE", [flowScope ?? null]);
@@ -754,8 +875,21 @@ async function syncSchedules(client: PoolClient, orgId: string, schedules: NonNu
   const toSync: SyncScheduleRequest[] = [];
   for (const row of rows.rows) {
     const schedule = schedules.find(item => item.slug === row.schedule_id && item.enabled !== false);
-    const flow = schedule ? await client.query<{ id: string; active_version_id: string }>("SELECT id,active_version_id FROM fl_flows WHERE slug=$1 AND status='active'", [schedule.flowSlug]) : null;
-    const actionVersionCurrent = object(row.filter_ast) && row.filter_ast.actionVersion === SCHEDULE_ACTION_VERSION;
+    const flow = schedule ? await client.query<{ id: string; active_version_id: string; definition_json: ObjectValue }>("SELECT f.id,f.active_version_id,v.definition_json FROM fl_flows f JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=f.active_version_id WHERE f.slug=$1 AND f.status='active'", [schedule.flowSlug]) : null;
+    const rowActionVer = object(row.filter_ast) && typeof row.filter_ast.actionVersion === 'number' ? row.filter_ast.actionVersion : 0;
+    const isSkippedLegacy = skipLegacyUpgradeScheduleIds?.has(row.schedule_id) === true;
+    let actionVersionCurrent = isSkippedLegacy || rowActionVer === targetActionVersion;
+    if (!actionVersionCurrent && !allowDowngrade && flow?.rows[0]?.active_version_id && rowActionVer >= SCHEDULE_ACTION_VERSION) {
+      const markedStrict = await hasStrictHttpV1Marker(client, flow.rows[0].active_version_id);
+      if (markedStrict) {
+        actionVersionCurrent = true;
+      } else {
+        const subflows = await resolveSubflowSnapshots(client, flow.rows[0].definition_json);
+        if (definitionRequiresV2Bridge(flow.rows[0].definition_json, subflows)) {
+          actionVersionCurrent = true;
+        }
+      }
+    }
     if (schedule && actionVersionCurrent && flow?.rows[0]?.id === row.flow_id && flow.rows[0].active_version_id === row.flow_version_id && previous.has(schedule.slug) && canonicalizeJson(previous.get(schedule.slug)) === canonicalizeJson(schedule) && !retained.has(schedule.slug)) retained.add(schedule.slug);
     else {
       await client.query('UPDATE fl_trigger_subscriptions SET enabled=FALSE,updated_at=now() WHERE id=$1', [row.id]);
@@ -769,14 +903,27 @@ async function syncSchedules(client: PoolClient, orgId: string, schedules: NonNu
     if (object(flow.rows[0].definition_json.trigger) && flow.rows[0].definition_json.trigger.type === 'poll') {
       throw new Error('Poll flows manage their own poll schedule and cannot attach explicit schedules');
     }
-    await client.query("INSERT INTO fl_trigger_subscriptions (id,org_id,flow_id,flow_version_id,trigger_kind,schedule_id,filter_ast,enabled) VALUES ($1,$2,$3,$4,'schedule',$5,$6,TRUE)", [randomUUID(), orgId, flow.rows[0].id, flow.rows[0].active_version_id, schedule.slug, JSON.stringify({ actionVersion: SCHEDULE_ACTION_VERSION })]);
     const subflows = await resolveSubflowSnapshots(client, flow.rows[0].definition_json);
+    const requiresV2 = definitionRequiresV2Bridge(flow.rows[0].definition_json, subflows);
+    const alreadyStrict = !allowDowngrade && (await hasStrictHttpV1Marker(client, flow.rows[0].active_version_id));
+    const isSkippedLegacy = skipLegacyUpgradeScheduleIds?.has(schedule.slug) === true;
+    const effectiveRowVersion =
+      requiresV2 || alreadyStrict
+        ? SCHEDULE_ACTION_VERSION
+        : isSkippedLegacy
+          ? LEGACY_SCHEDULE_ACTION_VERSION
+          : targetActionVersion;
+    await client.query("INSERT INTO fl_trigger_subscriptions (id,org_id,flow_id,flow_version_id,trigger_kind,schedule_id,filter_ast,enabled) VALUES ($1,$2,$3,$4,'schedule',$5,$6,TRUE)", [randomUUID(), orgId, flow.rows[0].id, flow.rows[0].active_version_id, schedule.slug, JSON.stringify({ actionVersion: effectiveRowVersion })]);
+    if ((!isSkippedLegacy && markStrict) || requiresV2) {
+      await markVersionStrictHttpV1(client, orgId, flow.rows[0].active_version_id);
+    }
     toSync.push({
       orgId,
       scheduleId: schedule.slug,
       flowId: flow.rows[0].id,
       flowSlug: schedule.flowSlug,
       flowVersionId: flow.rows[0].active_version_id,
+      actionVersion: effectiveRowVersion,
       cron: schedule.cron,
       timezone: schedule.timezone,
       ...(schedule.overlapPolicy === undefined ? {} : { overlapPolicy: schedule.overlapPolicy }),
@@ -791,7 +938,21 @@ async function syncSchedules(client: PoolClient, orgId: string, schedules: NonNu
   };
 }
 
-async function syncPollSchedules(client: PoolClient, orgId: string, flowScope?: string): Promise<ScheduleSyncPlan> {
+async function syncPollSchedules(
+  client: PoolClient,
+  orgId: string,
+  flowScope?: string,
+  options: {
+    readonly actionVersion?: number;
+    readonly markStrict?: boolean;
+    readonly allowDowngrade?: boolean;
+    readonly skipLegacyUpgradeScheduleIds?: ReadonlySet<string>;
+  } = {},
+): Promise<ScheduleSyncPlan> {
+  const defaultPollActionVersion = options.actionVersion ?? POLL_ACTION_VERSION;
+  const markStrict = options.markStrict ?? defaultPollActionVersion >= POLL_ACTION_VERSION;
+  const allowDowngrade = options.allowDowngrade === true;
+  const skipLegacyUpgradeScheduleIds = options.skipLegacyUpgradeScheduleIds;
   const existingRows = await client.query<{ id: string; flow_id: string; flow_version_id: string; schedule_id: string; filter_ast: unknown }>(
     "SELECT id,flow_id,flow_version_id,schedule_id,filter_ast FROM fl_trigger_subscriptions WHERE schedule_id IS NOT NULL AND trigger_kind='poll' AND enabled=TRUE AND ($1::text IS NULL OR flow_id=$1) ORDER BY id FOR UPDATE",
     [flowScope ?? null],
@@ -800,7 +961,7 @@ async function syncPollSchedules(client: PoolClient, orgId: string, flowScope?: 
     "SELECT f.id,f.slug,f.active_version_id,v.definition_json FROM fl_flows f JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=f.active_version_id WHERE f.status='active' AND ($1::text IS NULL OR f.id=$1) ORDER BY f.slug",
     [flowScope ?? null],
   );
-  const desiredPoll = new Map<string, { flowId: string; flowSlug: string; versionId: string; definition: ObjectValue; fingerprint: ObjectValue; cron?: string; intervalSec?: number; timezone?: string }>();
+  const desiredPoll = new Map<string, { flowId: string; flowSlug: string; versionId: string; definition: ObjectValue; subflows: Record<string, ObjectValue>; fingerprint: ObjectValue; actionVersion: number; requiresV2: boolean; isSkippedLegacy: boolean; cron?: string; intervalSec?: number; timezone?: string }>();
   for (const flow of activeFlows.rows) {
     const trig = object(flow.definition_json.trigger) ? flow.definition_json.trigger : null;
     if (!trig || trig.type !== 'poll') continue;
@@ -809,8 +970,17 @@ async function syncPollSchedules(client: PoolClient, orgId: string, flowScope?: 
     const intervalSec = typeof trig.intervalSec === 'number' && Number.isSafeInteger(trig.intervalSec) ? trig.intervalSec : undefined;
     if ((cron === undefined) === (intervalSec === undefined)) continue;
     const timezone = typeof trig.timezone === 'string' ? trig.timezone : undefined;
+    const subflows = await resolveSubflowSnapshots(client, flow.definition_json);
+    const requiresV2 = definitionRequiresV2Bridge(flow.definition_json, subflows);
+    const alreadyStrict = !allowDowngrade && (await hasStrictHttpV1Marker(client, flow.active_version_id));
+    const isSkippedLegacy = skipLegacyUpgradeScheduleIds?.has(scheduleId) === true;
+    const effectiveActionVersion = requiresV2 || alreadyStrict
+      ? POLL_ACTION_VERSION
+      : isSkippedLegacy
+        ? LEGACY_POLL_ACTION_VERSION
+        : defaultPollActionVersion;
     const fingerprint: ObjectValue = {
-      actionVersion: POLL_ACTION_VERSION,
+      actionVersion: effectiveActionVersion,
       flowVersionId: flow.active_version_id,
       ...(cron !== undefined ? { cron } : {}),
       ...(intervalSec !== undefined ? { intervalSec } : {}),
@@ -821,7 +991,11 @@ async function syncPollSchedules(client: PoolClient, orgId: string, flowScope?: 
       flowSlug: flow.slug,
       versionId: flow.active_version_id,
       definition: flow.definition_json,
+      subflows,
       fingerprint,
+      actionVersion: effectiveActionVersion,
+      requiresV2,
+      isSkippedLegacy,
       ...(cron !== undefined ? { cron } : {}),
       ...(intervalSec !== undefined ? { intervalSec } : {}),
       ...(timezone !== undefined ? { timezone } : {}),
@@ -832,12 +1006,20 @@ async function syncPollSchedules(client: PoolClient, orgId: string, flowScope?: 
   const toSync: SyncScheduleRequest[] = [];
   for (const row of existingRows.rows) {
     const want = desiredPoll.get(row.schedule_id);
+    const isSkippedLegacy = skipLegacyUpgradeScheduleIds?.has(row.schedule_id) === true;
+    const cadenceMatches =
+      want !== undefined &&
+      object(row.filter_ast) &&
+      row.filter_ast.flowVersionId === want.versionId &&
+      row.filter_ast.cron === want.cron &&
+      row.filter_ast.intervalSec === want.intervalSec &&
+      row.filter_ast.timezone === want.timezone;
     if (
       want &&
       row.flow_id === want.flowId &&
       row.flow_version_id === want.versionId &&
       object(row.filter_ast) &&
-      canonicalizeJson(row.filter_ast) === canonicalizeJson(want.fingerprint) &&
+      (canonicalizeJson(row.filter_ast) === canonicalizeJson(want.fingerprint) || (isSkippedLegacy && cadenceMatches)) &&
       !retained.has(row.schedule_id)
     ) {
       retained.add(row.schedule_id);
@@ -852,16 +1034,21 @@ async function syncPollSchedules(client: PoolClient, orgId: string, flowScope?: 
       "INSERT INTO fl_trigger_subscriptions (id,org_id,flow_id,flow_version_id,trigger_kind,schedule_id,filter_ast,enabled) VALUES ($1,$2,$3,$4,'poll',$5,$6,TRUE)",
       [randomUUID(), orgId, want.flowId, want.versionId, scheduleId, JSON.stringify(want.fingerprint)],
     );
+    if ((!want.isSkippedLegacy && markStrict && want.actionVersion >= POLL_ACTION_VERSION) || want.requiresV2) {
+      await markVersionStrictHttpV1(client, orgId, want.versionId);
+    }
     toSync.push({
       orgId,
       scheduleId,
       flowId: want.flowId,
       flowSlug: want.flowSlug,
       flowVersionId: want.versionId,
+      actionVersion: want.actionVersion,
       ...(want.cron !== undefined ? { cron: want.cron } : { intervalSec: want.intervalSec }),
       ...(want.timezone !== undefined ? { timezone: want.timezone } : {}),
       overlapPolicy: 'skip',
       definition: want.definition,
+      ...(Object.keys(want.subflows).length > 0 ? { subflows: want.subflows } : {}),
       enabled: true,
     });
   }
@@ -877,13 +1064,13 @@ async function lookupRun(client: PoolClient, id: string) {
 }
 
 async function lookupRunSummary(client: PoolClient, id: string) {
-  const cols = 'r.id,r.org_id,r.flow_id,f.slug AS flow_slug,r.flow_version_id,r.workflow_id,r.run_id,r.status,r.trigger_event_id,r.started_at,r.finished_at,r.error_summary';
+  const cols = 'r.id,r.org_id,r.flow_id,f.slug AS flow_slug,r.flow_version_id,r.workflow_id,r.run_id,r.status,r.trigger_event_id,r.started_at,r.finished_at,r.error_summary,r.is_embedded_child';
   const direct = await client.query(`SELECT ${cols} FROM fl_runs r JOIN fl_flows f ON f.org_id=r.org_id AND f.id=r.flow_id WHERE r.id=$1`, [id]);
   return direct.rows[0] ? direct : client.query(`SELECT ${cols} FROM fl_runs r JOIN fl_flows f ON f.org_id=r.org_id AND f.id=r.flow_id WHERE r.run_id=$1 ORDER BY r.started_at DESC,r.id DESC LIMIT 1`, [id]);
 }
 
 function sanitizeSseRun(row: ObjectValue): ObjectValue {
-  const keys = ['id', 'org_id', 'flow_id', 'flow_slug', 'flow_version_id', 'workflow_id', 'run_id', 'status', 'trigger_event_id', 'started_at', 'finished_at', 'error_summary'] as const;
+  const keys = ['id', 'org_id', 'flow_id', 'flow_slug', 'flow_version_id', 'workflow_id', 'run_id', 'status', 'trigger_event_id', 'started_at', 'finished_at', 'error_summary', 'is_embedded_child'] as const;
   const out: ObjectValue = {};
   for (const key of keys) {
     if (Object.hasOwn(row, key) && row[key] !== undefined) {
@@ -896,7 +1083,7 @@ function sanitizeSseRun(row: ObjectValue): ObjectValue {
   return out;
 }
 
-async function publishDefinition(client: PoolClient, orgId: string, actorId: string, definition: ObjectValue): Promise<void> {
+async function publishDefinition(client: PoolClient, orgId: string, actorId: string, definition: ObjectValue, markStrict = false): Promise<void> {
   const slug = definition.slug;
   const title = definition.title;
   if (typeof slug !== 'string' || typeof title !== 'string') throw new Error('Validated flow has no slug or title');
@@ -915,6 +1102,10 @@ async function publishDefinition(client: PoolClient, orgId: string, actorId: str
     await client.query(`INSERT INTO fl_flow_versions (id, org_id, flow_id, version_num, definition_json, content_sha256, schema_pins_json, published_by) VALUES ($1,$2,$3,(SELECT COALESCE(MAX(version_num),0)+1 FROM fl_flow_versions WHERE flow_id=$3),$4,$5,$6,$7)`, [versionId, orgId, flowId, JSON.stringify(definition), hash, '{}', actorId]);
   }
   await client.query(`UPDATE fl_flows SET title=$2, description=$3, status='active', active_version_id=$4, updated_at=now() WHERE id=$1`, [flowId, title, description, versionId]);
+  await markVersionActivated(client, orgId, versionId);
+  if (markStrict) {
+    await markVersionStrictHttpV1(client, orgId, versionId);
+  }
   await syncSubscription(client, orgId, flowId, versionId, definition);
 }
 
@@ -935,22 +1126,28 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     consumeRunQuota(client, orgId, nowSec, { ...(excludeRunId ? { excludeRunId } : {}), defaultQuota: defaultFreshQuota, chargeRun });
   const app = new Hono<{ Variables: Variables }>();
   const defaultCopilotLimiter = new TenantRateLimiter({ capacity: 30, refillPerSec: 0.5 });
+  const defaultConnectDiscoveryUiLimiter = new TenantRateLimiter({ capacity: 30, refillPerSec: 0.5 });
+  const defaultConnectDiscoveryValLimiter = new TenantRateLimiter({ capacity: 60, refillPerSec: 2 });
   const defaultStreamLimiter = new TenantRateLimiter({ capacity: 60, refillPerSec: 1 });
   const defaultPublicIngressLimiter = new TenantRateLimiter({ capacity: 60, refillPerSec: 1 });
   const defaultPreAuthLimiter = new TenantRateLimiter({ capacity: 120, refillPerSec: 2 });
   const activeSyncIngressByOrg = new Map<string, number>();
-  const rateLimit = (routeClass: 'connections' | 'webhook' | 'form' | 'chat' | 'human_input' | 'preauth' | 'ledger' | 'mcp' | 'stream' | 'copilot', key: string): Response | null => {
+  const rateLimit = (routeClass: 'connections' | 'webhook' | 'form' | 'chat' | 'human_input' | 'preauth' | 'ledger' | 'mcp' | 'stream' | 'copilot' | 'connect_discovery_ui' | 'connect_discovery_val', key: string): Response | null => {
     const limiter =
       routeClass === 'preauth'
         ? (deps.ingressRateLimiter ?? defaultPreAuthLimiter)
         : deps.ingressRateLimiter ??
           (routeClass === 'copilot'
             ? defaultCopilotLimiter
-            : routeClass === 'stream'
-              ? defaultStreamLimiter
-              : routeClass === 'form' || routeClass === 'chat' || routeClass === 'human_input'
-                ? defaultPublicIngressLimiter
-                : undefined);
+            : routeClass === 'connect_discovery_ui'
+              ? defaultConnectDiscoveryUiLimiter
+              : routeClass === 'connect_discovery_val'
+                ? defaultConnectDiscoveryValLimiter
+                : routeClass === 'stream'
+                  ? defaultStreamLimiter
+                  : routeClass === 'form' || routeClass === 'chat' || routeClass === 'human_input'
+                    ? defaultPublicIngressLimiter
+                    : undefined);
     const decision = limiter?.consume(`${routeClass}:${key}`);
     return decision && !decision.allowed
       ? new Response(JSON.stringify({ ok: false, error: 'rate_limited', retry_after_sec: decision.retryAfterSec }), {
@@ -964,6 +1161,55 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       status,
       headers: { 'content-type': 'application/json', 'Referrer-Policy': 'no-referrer', ...(extraHeaders ?? {}) },
     });
+  let strictHttpActivation = false;
+  if (deps.strictHttpActivation !== undefined) {
+    strictHttpActivation = deps.strictHttpActivation;
+  } else {
+    const rawActivation = process.env.ARCHWAY_FLOWS_STRICT_HTTP_ACTIVATION?.trim().toLowerCase();
+    if (rawActivation === undefined || rawActivation === '' || rawActivation === 'off' || rawActivation === '0' || rawActivation === 'false') {
+      strictHttpActivation = false;
+    } else if (rawActivation === 'on' || rawActivation === '1' || rawActivation === 'true') {
+      strictHttpActivation = true;
+    } else {
+      throw new Error(`Invalid ARCHWAY_FLOWS_STRICT_HTTP_ACTIVATION value: ${process.env.ARCHWAY_FLOWS_STRICT_HTTP_ACTIVATION}`);
+    }
+  }
+  const effectiveScheduleActionVersion = strictHttpActivation
+    ? SCHEDULE_ACTION_VERSION
+    : LEGACY_SCHEDULE_ACTION_VERSION;
+  const effectivePollActionVersion = strictHttpActivation
+    ? POLL_ACTION_VERSION
+    : LEGACY_POLL_ACTION_VERSION;
+  const strictHttpCutoverRaw = deps.strictHttpCutoverIso ?? process.env.ARCHWAY_FLOWS_STRICT_HTTP_CUTOVER_ISO;
+  let strictHttpCutoverMs: number | null = null;
+  if (typeof strictHttpCutoverRaw === 'string' && strictHttpCutoverRaw.trim().length > 0) {
+    const trimmed = strictHttpCutoverRaw.trim();
+    const parsed = isValidRfc3339(trimmed) ? Date.parse(trimmed) : Number.NaN;
+    if (!Number.isFinite(parsed)) {
+      throw new Error(`Invalid ARCHWAY_FLOWS_STRICT_HTTP_CUTOVER_ISO timestamp: ${trimmed}`);
+    }
+    strictHttpCutoverMs = parsed;
+  }
+  const resolveStrictHttpV1 = (
+    definition: ObjectValue,
+    subflows: Record<string, ObjectValue>,
+    versionPublishedAt?: unknown,
+    hasStrictMarker = false,
+  ): boolean => {
+    if (definitionRequiresV2Bridge(definition, subflows)) return true;
+    if (hasStrictMarker) return true;
+    if (!strictHttpActivation) return false;
+    if (strictHttpCutoverMs !== null) {
+      const publishedMs =
+        versionPublishedAt instanceof Date
+          ? versionPublishedAt.getTime()
+          : typeof versionPublishedAt === 'string'
+            ? Date.parse(versionPublishedAt)
+            : Number.NaN;
+      return Number.isFinite(publishedMs) && publishedMs >= strictHttpCutoverMs;
+    }
+    return false;
+  };
   const clampFinite = (raw: number | undefined, fallback: number, min: number, max: number): number => {
     const num = typeof raw === 'number' && Number.isFinite(raw) ? raw : fallback;
     return Math.max(min, Math.min(num, max));
@@ -1006,6 +1252,633 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   const ALLOWED_RUN_STATUSES = new Set(['pending', 'queued', 'running', 'waiting', 'waiting_approval', 'succeeded', 'failed', 'cancelled', 'timed_out', 'start_failed']);
   const TERMINAL_RUN_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'timed_out', 'start_failed']);
   const validator = deps.validator ?? new PureTsFlowValidator({ strict: true, toolSchemas: DEFAULT_KNOWN_TOOL_SCHEMAS });
+  const LIVE_TOOL_SCHEMA_TTL_MS = 30_000;
+  const NEGATIVE_LIVE_TOOL_SCHEMA_TTL_MS = 5_000;
+  const MAX_LIVE_TOOL_SCHEMA_CACHE_ENTRIES = 128;
+  const MAX_GLOBAL_DISCOVERY_IN_FLIGHT = 8;
+  const MAX_PER_ORG_DISCOVERY_IN_FLIGHT = 2;
+  const MAX_GLOBAL_DISCOVERY_WAITERS = 32;
+  const MAX_PER_ORG_DISCOVERY_WAITERS = 8;
+  const DISCOVERY_QUEUE_TIMEOUT_MS = 5_000;
+  class DiscoveryBusyError extends Error {
+    constructor() {
+      super('connect_discovery_busy');
+      this.name = 'DiscoveryBusyError';
+    }
+  }
+  class DiscoverySupersededError extends Error {
+    constructor() {
+      super('connect_discovery_superseded');
+      this.name = 'DiscoverySupersededError';
+    }
+  }
+  type LiveDiscoverySnapshot =
+    | {
+        readonly liveAvailable: true;
+        readonly tools: readonly DiscoveredConnectTool[];
+        readonly schemas: Map<string, ToolSchemaPinDescriptor>;
+        readonly truncated: boolean;
+        readonly skippedCount: number;
+        readonly fingerprint: string;
+      }
+    | { readonly liveAvailable: false; readonly reason?: string; readonly fingerprint?: string };
+  type LiveDiscoveryResult = {
+    readonly snapshot: LiveDiscoverySnapshot;
+    readonly gen: number;
+    readonly expiresAtMs: number;
+  };
+  type LiveToolCacheEntry = LiveDiscoveryResult;
+  const liveToolSchemaCache = new Map<string, LiveToolCacheEntry>();
+  const latestCompletedDiscoveryGen = new Map<string, number>();
+  const activeDiscoveryFlightsByKey = new Map<string, number>();
+  const MAX_DISCOVERY_WATERMARK_ENTRIES = 4096;
+  const inFlightLiveToolDiscoveries = new Map<string, Promise<LiveDiscoveryResult>>();
+  const inFlightRefreshDiscoveries = new Map<string, Promise<LiveDiscoveryResult>>();
+  let discoverySeq = 0;
+  let activeGlobalDiscoveries = 0;
+  const activeOrgDiscoveries = new Map<string, number>();
+  type DiscoveryWaiter = {
+    readonly orgId: string;
+    readonly resolve: () => void;
+    readonly reject: (err: Error) => void;
+    readonly timer: ReturnType<typeof setTimeout>;
+  };
+  const discoverySlotWaiters: DiscoveryWaiter[] = [];
+  const releaseDiscoverySlot = (orgId: string): void => {
+    const curOrg = activeOrgDiscoveries.get(orgId) ?? 0;
+    if (curOrg <= 1) activeOrgDiscoveries.delete(orgId);
+    else activeOrgDiscoveries.set(orgId, curOrg - 1);
+    for (let i = 0; i < discoverySlotWaiters.length; i += 1) {
+      const waiter = discoverySlotWaiters[i]!;
+      const waiterOrgCount = activeOrgDiscoveries.get(waiter.orgId) ?? 0;
+      if (waiterOrgCount < MAX_PER_ORG_DISCOVERY_IN_FLIGHT) {
+        discoverySlotWaiters.splice(i, 1);
+        clearTimeout(waiter.timer);
+        activeOrgDiscoveries.set(waiter.orgId, waiterOrgCount + 1);
+        waiter.resolve();
+        return;
+      }
+    }
+    activeGlobalDiscoveries = Math.max(0, activeGlobalDiscoveries - 1);
+  };
+  const acquireDiscoverySlot = async (orgId: string): Promise<void> => {
+    const orgCount = activeOrgDiscoveries.get(orgId) ?? 0;
+    if (activeGlobalDiscoveries < MAX_GLOBAL_DISCOVERY_IN_FLIGHT && orgCount < MAX_PER_ORG_DISCOVERY_IN_FLIGHT) {
+      activeGlobalDiscoveries += 1;
+      activeOrgDiscoveries.set(orgId, orgCount + 1);
+      return;
+    }
+    const orgWaiters = discoverySlotWaiters.filter(w => w.orgId === orgId).length;
+    if (discoverySlotWaiters.length >= MAX_GLOBAL_DISCOVERY_WAITERS || orgWaiters >= MAX_PER_ORG_DISCOVERY_WAITERS) {
+      throw new DiscoveryBusyError();
+    }
+    await new Promise<void>((resolve, reject) => {
+      const waiter: DiscoveryWaiter = {
+        orgId,
+        resolve,
+        reject,
+        timer: setTimeout(() => {
+          const idx = discoverySlotWaiters.indexOf(waiter);
+          if (idx !== -1) discoverySlotWaiters.splice(idx, 1);
+          reject(new DiscoveryBusyError());
+        }, DISCOVERY_QUEUE_TIMEOUT_MS),
+      };
+      waiter.timer.unref?.();
+      discoverySlotWaiters.push(waiter);
+    });
+  };
+  const withDiscoverySlot = async <T>(orgId: string, fn: () => Promise<T>): Promise<T> => {
+    await acquireDiscoverySlot(orgId);
+    try {
+      return await fn();
+    } finally {
+      releaseDiscoverySlot(orgId);
+    }
+  };
+  const currentTimeMs = () => (deps.nowSec ? deps.nowSec() * 1000 : Date.now());
+  const overlayLiveToolSchemas = (
+    tools: readonly DiscoveredConnectTool[],
+  ): { readonly schemas: Map<string, ToolSchemaPinDescriptor>; readonly malformedCount: number } => {
+    const liveSchemas = new Map<string, ToolSchemaPinDescriptor>();
+    let malformedCount = 0;
+    for (const tool of tools) {
+      if (!tool || typeof tool.name !== 'string' || !tool.name.trim()) {
+        malformedCount += 1;
+        continue;
+      }
+      try {
+        const schemaHash =
+          typeof tool.schemaHash === 'string' && /^sha256:[0-9a-f]{64}$/.test(tool.schemaHash)
+            ? tool.schemaHash
+            : computeToolDigest(tool as PinnedConnectToolDescriptor);
+        const inputSchema =
+          tool.inputSchema === true
+            ? {}
+            : object(tool.inputSchema)
+              ? tool.inputSchema
+              : { type: 'object', properties: {}, additionalProperties: false };
+        const outputSchema = object(tool.outputSchema) ? tool.outputSchema : undefined;
+        const staticEntry = DEFAULT_KNOWN_TOOL_SCHEMAS.get(tool.name);
+        const hasAnnotations = tool.annotations !== undefined && tool.annotations !== null && typeof tool.annotations === 'object';
+        const liveReadOnly =
+          hasAnnotations &&
+          tool.annotations?.readOnlyHint === true &&
+          tool.annotations?.destructiveHint !== true;
+        const liveIdempotent =
+          hasAnnotations &&
+          (tool.annotations?.idempotentHint === true || tool.annotations?.readOnlyHint === true) &&
+          tool.annotations?.destructiveHint !== true;
+        const effectiveReadOnly = staticEntry
+          ? Boolean(staticEntry.readOnly) && liveReadOnly
+          : liveReadOnly;
+        const effectiveIdempotent = staticEntry
+          ? Boolean(staticEntry.idempotent) && liveIdempotent
+          : liveIdempotent;
+        liveSchemas.set(tool.name, {
+          name: tool.name,
+          schemaHash,
+          inputSchema,
+          ...(outputSchema ? { outputSchema } : {}),
+          readOnly: effectiveReadOnly,
+          idempotent: effectiveIdempotent,
+          nonIdempotent: !effectiveIdempotent,
+        });
+      } catch {
+        malformedCount += 1;
+      }
+    }
+    return { schemas: liveSchemas, malformedCount };
+  };
+  const recordCompletedDiscoveryGen = (key: string, seq: number): void => {
+    const prev = latestCompletedDiscoveryGen.get(key) ?? 0;
+    const next = Math.max(prev, seq);
+    latestCompletedDiscoveryGen.delete(key);
+    latestCompletedDiscoveryGen.set(key, next);
+    if (latestCompletedDiscoveryGen.size > MAX_DISCOVERY_WATERMARK_ENTRIES) {
+      for (const candidateKey of latestCompletedDiscoveryGen.keys()) {
+        if (candidateKey === key) continue;
+        if (liveToolSchemaCache.has(candidateKey)) continue;
+        if ((activeDiscoveryFlightsByKey.get(candidateKey) ?? 0) === 0) {
+          latestCompletedDiscoveryGen.delete(candidateKey);
+          if (latestCompletedDiscoveryGen.size <= MAX_DISCOVERY_WATERMARK_ENTRIES) break;
+        }
+      }
+    }
+  };
+  const freshWinningEntry = (key: string, minGen: number): LiveDiscoveryResult | null => {
+    const existing = liveToolSchemaCache.get(key);
+    if (existing && existing.gen >= minGen && existing.expiresAtMs > currentTimeMs()) {
+      return { snapshot: existing.snapshot, gen: existing.gen, expiresAtMs: existing.expiresAtMs };
+    }
+    return null;
+  };
+  const setLiveToolCacheEntry = (
+    key: string,
+    snapshot: LiveDiscoverySnapshot,
+    ttlMs: number,
+    seq: number,
+  ): LiveDiscoveryResult => {
+    const now = currentTimeMs();
+    const completedGen = latestCompletedDiscoveryGen.get(key) ?? 0;
+    if (seq < completedGen) {
+      return freshWinningEntry(key, completedGen) ?? {
+        snapshot: { liveAvailable: false, reason: 'connect_discovery_superseded' },
+        gen: completedGen,
+        expiresAtMs: 0,
+      };
+    }
+    const existing = liveToolSchemaCache.get(key);
+    if (existing && existing.gen > seq && existing.expiresAtMs > now) {
+      return { snapshot: existing.snapshot, gen: existing.gen, expiresAtMs: existing.expiresAtMs };
+    }
+    liveToolSchemaCache.delete(key);
+    if (liveToolSchemaCache.size >= MAX_LIVE_TOOL_SCHEMA_CACHE_ENTRIES) {
+      const oldest = liveToolSchemaCache.keys().next().value;
+      if (oldest !== undefined) liveToolSchemaCache.delete(oldest);
+    }
+    const entry: LiveDiscoveryResult = { expiresAtMs: now + ttlMs, gen: seq, snapshot };
+    liveToolSchemaCache.set(key, entry);
+    return entry;
+  };
+  const cacheLiveDiscovery = (
+    orgId: string,
+    profile: string,
+    discovery: { readonly tools: readonly DiscoveredConnectTool[]; readonly truncated: boolean; readonly skippedCount: number },
+    seq: number,
+  ): LiveDiscoveryResult => {
+    const key = `${orgId}\0${profile}`;
+    const overlaid = overlayLiveToolSchemas(discovery.tools);
+    const totalSkipped = discovery.skippedCount + overlaid.malformedCount;
+    const fingerprint = sha256Hex(
+      canonicalizeJson({
+        liveAvailable: true,
+        truncated: discovery.truncated,
+        skippedCount: totalSkipped,
+        tools: [...overlaid.schemas.entries()]
+          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+          .map(([name, desc]) => [name, desc.schemaHash, desc.readOnly, desc.idempotent, desc.nonIdempotent]),
+      }),
+    );
+    const snapshot: LiveDiscoverySnapshot = {
+      liveAvailable: true,
+      tools: discovery.tools,
+      schemas: overlaid.schemas,
+      truncated: discovery.truncated,
+      skippedCount: totalSkipped,
+      fingerprint,
+    };
+    const existing = liveToolSchemaCache.get(key);
+    const now = currentTimeMs();
+    if (
+      existing &&
+      existing.expiresAtMs > now &&
+      existing.snapshot.liveAvailable &&
+      existing.snapshot.fingerprint === fingerprint
+    ) {
+      const refreshed: LiveDiscoveryResult = {
+        snapshot,
+        gen: existing.gen,
+        expiresAtMs: now + LIVE_TOOL_SCHEMA_TTL_MS,
+      };
+      liveToolSchemaCache.delete(key);
+      liveToolSchemaCache.set(key, refreshed);
+      return refreshed;
+    }
+    recordCompletedDiscoveryGen(key, seq);
+    return setLiveToolCacheEntry(key, snapshot, LIVE_TOOL_SCHEMA_TTL_MS, seq);
+  };
+  const cacheUnavailableDiscovery = (
+    orgId: string,
+    profile: string,
+    seq: number,
+    reason?: string,
+  ): LiveDiscoveryResult => {
+    const key = `${orgId}\0${profile}`;
+    recordCompletedDiscoveryGen(key, seq);
+    return setLiveToolCacheEntry(
+      key,
+      { liveAvailable: false, ...(reason ? { reason } : {}) },
+      NEGATIVE_LIVE_TOOL_SCHEMA_TTL_MS,
+      seq,
+    );
+  };
+  const runLiveDiscoveryFlight = async (orgId: string, profile: string): Promise<LiveDiscoveryResult> => {
+    const key = `${orgId}\0${profile}`;
+    const seq = ++discoverySeq;
+    activeDiscoveryFlightsByKey.set(key, (activeDiscoveryFlightsByKey.get(key) ?? 0) + 1);
+    try {
+      return await withDiscoverySlot(orgId, async (): Promise<LiveDiscoveryResult> => {
+        try {
+          const discovery = await deps.workflowStarter.listConnectTools!({ orgId, connectProfileSlug: profile });
+          const completedGen = latestCompletedDiscoveryGen.get(key) ?? 0;
+          if (seq < completedGen) {
+            return freshWinningEntry(key, completedGen) ?? {
+              snapshot: { liveAvailable: false, reason: 'connect_discovery_superseded' },
+              gen: completedGen,
+              expiresAtMs: 0,
+            };
+          }
+          if (!discovery.liveAvailable) {
+            return cacheUnavailableDiscovery(orgId, profile, seq, discovery.reason);
+          }
+          return cacheLiveDiscovery(orgId, profile, discovery, seq);
+        } catch (err) {
+          if (err instanceof DiscoveryBusyError) throw err;
+          const completedGen = latestCompletedDiscoveryGen.get(key) ?? 0;
+          if (seq < completedGen) {
+            return freshWinningEntry(key, completedGen) ?? {
+              snapshot: { liveAvailable: false, reason: 'connect_discovery_superseded' },
+              gen: completedGen,
+              expiresAtMs: 0,
+            };
+          }
+          cacheUnavailableDiscovery(orgId, profile, seq, 'connect_discovery_unavailable');
+          throw err;
+        }
+      });
+    } finally {
+      const remaining = (activeDiscoveryFlightsByKey.get(key) ?? 1) - 1;
+      if (remaining <= 0) activeDiscoveryFlightsByKey.delete(key);
+      else activeDiscoveryFlightsByKey.set(key, remaining);
+    }
+  };
+  const startOrdinaryDiscoveryFlight = (orgId: string, profile: string): Promise<LiveDiscoveryResult> => {
+    const key = `${orgId}\0${profile}`;
+    const existing = inFlightLiveToolDiscoveries.get(key);
+    if (existing) return existing;
+    const flight = runLiveDiscoveryFlight(orgId, profile);
+    inFlightLiveToolDiscoveries.set(key, flight);
+    void flight.finally(() => {
+      if (inFlightLiveToolDiscoveries.get(key) === flight) {
+        inFlightLiveToolDiscoveries.delete(key);
+      }
+    }).catch(() => {});
+    return flight;
+  };
+  type CapturedDiscoveryGen = { readonly gen: number; readonly expiresAtMs: number };
+  type LiveSchemaLookupResult =
+    | {
+        readonly ok: true;
+        readonly snapshot: LiveDiscoverySnapshot;
+        readonly gen: number;
+        readonly expiresAtMs: number;
+      }
+    | { readonly ok: false; readonly errorResponse: Response };
+  const areCapturedGenerationsCurrent = (captured: ReadonlyMap<string, CapturedDiscoveryGen>): boolean => {
+    const now = currentTimeMs();
+    for (const [key, cap] of captured) {
+      if ((latestCompletedDiscoveryGen.get(key) ?? 0) !== cap.gen || cap.expiresAtMs <= now) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const assertCapturedGenerationsCurrent = (captured: ReadonlyMap<string, CapturedDiscoveryGen>): void => {
+    if (!areCapturedGenerationsCurrent(captured)) {
+      throw new DiscoverySupersededError();
+    }
+  };
+  const getLiveToolSchemas = async (orgId: string, profile: string): Promise<LiveSchemaLookupResult> => {
+    const key = `${orgId}\0${profile}`;
+    const cached = liveToolSchemaCache.get(key);
+    if (cached && cached.expiresAtMs > currentTimeMs()) {
+      return { ok: true, snapshot: cached.snapshot, gen: cached.gen, expiresAtMs: cached.expiresAtMs };
+    }
+    if (cached) liveToolSchemaCache.delete(key);
+    if (!deps.workflowStarter.listConnectTools) {
+      return { ok: true, snapshot: { liveAvailable: false }, gen: 0, expiresAtMs: 0 };
+    }
+    const existingFlight = inFlightLiveToolDiscoveries.get(key);
+    if (existingFlight) {
+      try {
+        const res = await existingFlight;
+        return { ok: true, snapshot: res.snapshot, gen: res.gen, expiresAtMs: res.expiresAtMs };
+      } catch (err) {
+        if (err instanceof DiscoveryBusyError) {
+          return {
+            ok: false,
+            errorResponse: new Response(JSON.stringify({ ok: false, error: 'connect_discovery_busy' }), {
+              status: 503,
+              headers: { 'content-type': 'application/json' },
+            }),
+          };
+        }
+        return { ok: true, snapshot: { liveAvailable: false }, gen: 0, expiresAtMs: 0 };
+      }
+    }
+    const limited = rateLimit('connect_discovery_val', orgId);
+    if (limited) return { ok: false, errorResponse: limited };
+    const flight = startOrdinaryDiscoveryFlight(orgId, profile);
+    try {
+      const res = await flight;
+      return { ok: true, snapshot: res.snapshot, gen: res.gen, expiresAtMs: res.expiresAtMs };
+    } catch (err) {
+      if (err instanceof DiscoveryBusyError) {
+        return {
+          ok: false,
+          errorResponse: new Response(JSON.stringify({ ok: false, error: 'connect_discovery_busy' }), {
+            status: 503,
+            headers: { 'content-type': 'application/json' },
+          }),
+        };
+      }
+      return { ok: true, snapshot: { liveAvailable: false }, gen: 0, expiresAtMs: 0 };
+    }
+  };
+  const hasExternalSubflowRef = (def: unknown, depth = 0): boolean => {
+    if (!object(def)) return false;
+    if (depth > 4) return true;
+    const stack: unknown[] = [];
+    if (Array.isArray(def.nodes)) stack.push(def.nodes);
+    let visited = 0;
+    while (stack.length > 0 && visited < 500) {
+      const group = stack.pop();
+      if (!Array.isArray(group)) continue;
+      for (const raw of group) {
+        if (++visited > 500) return true;
+        if (!object(raw)) continue;
+        if (raw.type === 'subflow') {
+          if (object(raw.definition)) {
+            if (hasExternalSubflowRef(raw.definition, depth + 1)) return true;
+          } else {
+            return true;
+          }
+        } else if (raw.type === 'for_each') {
+          if (Array.isArray(raw.body)) stack.push(raw.body);
+          else if (object(raw.body) && Array.isArray(raw.body.nodes)) stack.push(raw.body.nodes);
+        }
+      }
+    }
+    return stack.length > 0;
+  };
+  const loadExternalSubflowsForDefinitions = async (
+    orgId: string,
+    definitions: readonly unknown[],
+  ): Promise<Record<string, ObjectValue>> => {
+    const candidates = definitions.filter((def): def is ObjectValue => object(def) && hasExternalSubflowRef(def));
+    if (candidates.length === 0) return {};
+    return withOrgTx(deps.pool, orgId, async (client) => {
+      const resolved: Record<string, ObjectValue> = {};
+      for (const def of candidates) {
+        await resolveSubflowSnapshots(client, def, 0, resolved);
+      }
+      return resolved;
+    });
+  };
+  const validateExternalSubflows = (
+    flowValidator: FlowValidatorPort,
+    subflows: Record<string, ObjectValue>,
+  ): { ok: true } | { ok: false; findings: Array<{ rule: string; severity: 'error'; path: string; message: string }> } => {
+    const errors: Array<{ rule: string; severity: 'error'; path: string; message: string }> = [];
+    for (const [key, snapshot] of Object.entries(subflows)) {
+      const checked = flowValidator.validateFlow(snapshot);
+      if (!checked.ok) {
+        let added = false;
+        for (const finding of checked.findings) {
+          if (finding.severity === 'error') {
+            added = true;
+            errors.push({
+              rule: finding.rule,
+              severity: 'error',
+              path: `$.subflows.${key}${finding.path.startsWith('$') ? finding.path.slice(1) : `.${finding.path}`}`,
+              message: finding.message,
+            });
+          }
+        }
+        if (!added) {
+          errors.push({
+            rule: 'FLOW_VALIDATOR_REJECTED',
+            severity: 'error',
+            path: `$.subflows.${key}`,
+            message: `Referenced subflow "${key}" failed live validation`,
+          });
+        }
+      }
+    }
+    return errors.length > 0 ? { ok: false, findings: errors } : { ok: true };
+  };
+  const extractConnectProfileSlug = (def: unknown): string | null => {
+    if (!object(def) || !object(def.tenant) || typeof def.tenant.connectProfileSlug !== 'string') return null;
+    const slug = def.tenant.connectProfileSlug.trim();
+    return /^[a-z][a-z0-9_-]{1,62}$/.test(slug) ? slug : null;
+  };
+  const collectToolProfiles = (
+    def: unknown,
+    out: Set<string>,
+    state: { missingValidProfile: boolean },
+    depth = 0,
+  ): void => {
+    if (!object(def)) return;
+    if (depth > 4) {
+      state.missingValidProfile = true;
+      return;
+    }
+    let usesConnectTools = false;
+    if (object(def.trigger) && def.trigger.type === 'poll' && object(def.trigger.source) && def.trigger.source.kind === 'connect_tool') {
+      usesConnectTools = true;
+    }
+    const stack: unknown[] = [];
+    if (Array.isArray(def.nodes)) stack.push(def.nodes);
+    let visitedNodes = 0;
+    while (stack.length > 0 && visitedNodes < 500) {
+      const group = stack.pop();
+      if (!Array.isArray(group)) continue;
+      for (const raw of group) {
+        if (++visitedNodes > 500) {
+          usesConnectTools = true;
+          break;
+        }
+        if (!object(raw)) continue;
+        if (raw.type === 'connect_tool' || raw.type === 'query' || raw.type === 'refresh_entity') {
+          usesConnectTools = true;
+        }
+        if (raw.type === 'for_each') {
+          if (Array.isArray(raw.body)) stack.push(raw.body);
+          else if (object(raw.body) && Array.isArray(raw.body.nodes)) stack.push(raw.body.nodes);
+        } else if (raw.type === 'subflow' && object(raw.definition)) {
+          collectToolProfiles(raw.definition, out, state, depth + 1);
+        }
+      }
+    }
+    if (visitedNodes >= 500 && stack.length > 0) {
+      usesConnectTools = true;
+    }
+    if (usesConnectTools) {
+      const profile = extractConnectProfileSlug(def);
+      if (profile) out.add(profile);
+      else state.missingValidProfile = true;
+    }
+  };
+  const composeValidators = (
+    primary: FlowValidatorPort,
+    secondary: FlowValidatorPort,
+  ): FlowValidatorPort => ({
+    validateFlow(definition: unknown) {
+      const a = primary.validateFlow(definition);
+      const b = secondary.validateFlow(definition);
+      return { ok: a.ok && b.ok, findings: [...a.findings, ...b.findings] };
+    },
+  });
+  type ResolvedValidatorResult =
+    | {
+        readonly ok: true;
+        readonly validator: FlowValidatorPort;
+        readonly capturedGenerations: ReadonlyMap<string, CapturedDiscoveryGen>;
+      }
+    | { readonly ok: false; readonly errorResponse: Response };
+  const makeLegacyMainValidator = (): FlowValidatorPort => {
+    const legacy = new PureTsFlowValidator({
+      strict: true,
+      legacyHttpCompat: true,
+      toolSchemas: DEFAULT_KNOWN_TOOL_SCHEMAS,
+    });
+    return deps.validator ? composeValidators(deps.validator, legacy) : legacy;
+  };
+  const resolveValidatorForDefinitions = async (
+    orgId: string,
+    definitions: readonly unknown[],
+    externalSubflows?: Readonly<Record<string, ObjectValue>>,
+    options?: { readonly forceStrict?: boolean },
+  ): Promise<ResolvedValidatorResult> => {
+    const requiresV2 = definitions.some(
+      def => object(def) && definitionRequiresV2Bridge(def, externalSubflows),
+    );
+    if (!strictHttpActivation && !options?.forceStrict && !requiresV2) {
+      return {
+        ok: true,
+        validator: makeLegacyMainValidator(),
+        capturedGenerations: new Map(),
+      };
+    }
+    const profiles = new Set<string>();
+    const state = { missingValidProfile: false };
+    for (const def of definitions) collectToolProfiles(def, profiles, state);
+    const hasSubflowRefs = externalSubflows !== undefined && definitions.some(def => hasExternalSubflowRef(def));
+    if (profiles.size === 0 && !state.missingValidProfile) {
+      if (hasSubflowRefs) {
+        const subflowValidator = new PureTsFlowValidator({
+          strict: true,
+          toolSchemas: DEFAULT_KNOWN_TOOL_SCHEMAS,
+          externalSubflows,
+        });
+        return {
+          ok: true,
+          validator: deps.validator ? composeValidators(deps.validator, subflowValidator) : subflowValidator,
+          capturedGenerations: new Map(),
+        };
+      }
+      return { ok: true, validator, capturedGenerations: new Map() };
+    }
+    if (profiles.size > 0 && !deps.workflowStarter.listConnectTools) {
+      return {
+        ok: false,
+        errorResponse: new Response(
+          JSON.stringify({ ok: false, error: 'connect_discovery_unavailable', profile: [...profiles][0] }),
+          { status: 503, headers: { 'content-type': 'application/json' } },
+        ),
+      };
+    }
+    const profileList = [...profiles];
+    const toolSchemasByProfile = new Map<string, Map<string, ToolSchemaPinDescriptor>>();
+    const incompleteDiscoveryProfiles = new Set<string>();
+    const capturedGenerations = new Map<string, CapturedDiscoveryGen>();
+    for (let i = 0; i < profileList.length; i += MAX_PER_ORG_DISCOVERY_IN_FLIGHT) {
+      const batch = profileList.slice(i, i + MAX_PER_ORG_DISCOVERY_IN_FLIGHT);
+      const results = await Promise.all(
+        batch.map(async (profile) => [profile, await getLiveToolSchemas(orgId, profile)] as const),
+      );
+      for (const [profile, res] of results) {
+        if (!res.ok) return { ok: false, errorResponse: res.errorResponse };
+        if (!res.snapshot.liveAvailable) {
+          return {
+            ok: false,
+            errorResponse: new Response(
+              JSON.stringify({ ok: false, error: 'connect_discovery_unavailable', profile }),
+              { status: 503, headers: { 'content-type': 'application/json' } },
+            ),
+          };
+        }
+        capturedGenerations.set(`${orgId}\0${profile}`, { gen: res.gen, expiresAtMs: res.expiresAtMs });
+        toolSchemasByProfile.set(profile, res.snapshot.schemas);
+        if (res.snapshot.truncated || res.snapshot.skippedCount > 0) {
+          incompleteDiscoveryProfiles.add(profile);
+        }
+      }
+    }
+    const liveValidator = new PureTsFlowValidator({
+      strict: true,
+      toolSchemas: DEFAULT_KNOWN_TOOL_SCHEMAS,
+      toolSchemasByProfile,
+      incompleteDiscoveryProfiles,
+      requireLiveReadOnlyVerification: true,
+      ...(externalSubflows !== undefined ? { externalSubflows } : {}),
+    });
+    return {
+      ok: true,
+      validator: deps.validator ? composeValidators(deps.validator, liveValidator) : liveValidator,
+      capturedGenerations,
+    };
+  };
   const extensionRegistry = deps.extensionRegistry ?? createEstateExtensionRegistry();
   const signalWithdrawal = async (orgId: string, person: string, eventId: string, reason?: string): Promise<string[]> => {
     const trimmedPerson = person.trim();
@@ -1094,7 +1967,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
               continue;
             }
             if (failedSnapshots.get(entry.key) === snapshotJson) continue;
-            if (item.op === 'sync' && object(item.request)) {
+            if ((item.op === 'sync' || item.op === 'sync_v2') && object(item.request)) {
               if (!deps.workflowStarter.syncSchedule) continue;
               await renewLease();
               try {
@@ -1206,6 +2079,92 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     return next();
   });
   app.get('/v1/extensions', c => c.json({ ok: true, extensions: extensionRegistry.listManifests(), palette: extensionRegistry.exportPaletteMetadata() }));
+  app.get('/v1/connect/tools', async (c) => {
+    const identity = c.get('identity');
+    const limited = rateLimit('connect_discovery_ui', identity.orgId);
+    if (limited) return limited;
+    const profile = c.req.query('profile')?.trim();
+    if (!profile || !/^[a-z][a-z0-9_-]{1,62}$/.test(profile)) {
+      return invalid('Valid profile query parameter is required');
+    }
+    const refreshRaw = c.req.query('refresh');
+    const forceRefresh = refreshRaw === '1' || refreshRaw === 'true';
+    if (forceRefresh && !canAuthor(identity)) {
+      return c.json({ ok: false, error: 'forbidden' }, 403);
+    }
+    if (!deps.workflowStarter.listConnectTools) {
+      return c.json({
+        ok: true,
+        profile,
+        liveAvailable: false,
+        reason: 'bridge_discovery_unavailable',
+        tools: [],
+        skippedCount: 0,
+        truncated: false,
+      });
+    }
+    const key = `${identity.orgId}\0${profile}`;
+    const formatSnapshot = (snap: LiveDiscoverySnapshot) =>
+      snap.liveAvailable
+        ? c.json({
+            ok: true,
+            profile,
+            liveAvailable: true,
+            tools: snap.tools,
+            skippedCount: snap.skippedCount,
+            truncated: snap.truncated,
+          })
+        : c.json({
+            ok: true,
+            profile,
+            liveAvailable: false,
+            tools: [],
+            skippedCount: 0,
+            truncated: false,
+            ...(snap.reason ? { reason: snap.reason } : {}),
+          });
+    if (!forceRefresh) {
+      const cached = liveToolSchemaCache.get(key);
+      if (cached && cached.expiresAtMs > currentTimeMs()) {
+        return formatSnapshot(cached.snapshot);
+      }
+      if (cached) liveToolSchemaCache.delete(key);
+      try {
+        const res = await startOrdinaryDiscoveryFlight(identity.orgId, profile);
+        return formatSnapshot(res.snapshot);
+      } catch (error) {
+        if (error instanceof DiscoveryBusyError) {
+          return c.json({ ok: false, error: 'connect_discovery_busy' }, 503);
+        }
+        if (error instanceof WorkflowBridgeError && error.status === 504) {
+          return c.json({ ok: false, error: 'connect_timeout' }, 504);
+        }
+        return c.json({ ok: false, error: 'connect_discovery_unavailable' }, 502);
+      }
+    }
+    let refreshFlight = inFlightRefreshDiscoveries.get(key);
+    if (!refreshFlight) {
+      refreshFlight = runLiveDiscoveryFlight(identity.orgId, profile);
+      inFlightRefreshDiscoveries.set(key, refreshFlight);
+      void refreshFlight.finally(() => {
+        if (inFlightRefreshDiscoveries.get(key) === refreshFlight) {
+          inFlightRefreshDiscoveries.delete(key);
+        }
+      }).catch(() => {});
+    }
+    try {
+      const res = await refreshFlight;
+      return formatSnapshot(res.snapshot);
+    } catch (error) {
+      if (error instanceof DiscoveryBusyError) {
+        return c.json({ ok: false, error: 'connect_discovery_busy' }, 503);
+      }
+      if (error instanceof WorkflowBridgeError && error.status === 504) {
+        return c.json({ ok: false, error: 'connect_timeout' }, 504);
+      }
+      return c.json({ ok: false, error: 'connect_discovery_unavailable' }, 502);
+    }
+  });
   app.get('/v1/connectors', (c) => {
     const categoryRaw = c.req.query('category');
     if (categoryRaw !== undefined && !CONNECTOR_CATEGORIES.has(categoryRaw)) {
@@ -1237,7 +2196,11 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (body.connectTools !== undefined && !Array.isArray(body.connectTools)) return invalid('Invalid connectTools');
     if (body.slug !== undefined && (typeof body.slug !== 'string' || !slugPattern.test(body.slug))) return invalid('Invalid slug');
     if (body.title !== undefined && (typeof body.title !== 'string' || body.title.length > 160)) return invalid('Invalid title');
-    if (body.connectProfileSlug !== undefined && (typeof body.connectProfileSlug !== 'string' || !COPILOT_PROFILE_RE.test(body.connectProfileSlug))) return invalid('Invalid connectProfileSlug');
+    const explicitCopilotProfile =
+      typeof body.connectProfileSlug === 'string' ? body.connectProfileSlug.trim() : null;
+    if (body.connectProfileSlug !== undefined && (explicitCopilotProfile === null || !COPILOT_PROFILE_RE.test(explicitCopilotProfile))) {
+      return c.json({ ok: false, code: 'invalid_request', error: 'Invalid connectProfileSlug' }, 400);
+    }
 
     let currentFlow = object(body.currentFlow) ? body.currentFlow : undefined;
     if (!currentFlow && typeof body.currentFlowSlug === 'string') {
@@ -1254,18 +2217,93 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       currentFlow = loaded;
     }
 
+    const derivedCopilotProfile =
+      !explicitCopilotProfile && currentFlow ? extractConnectProfileSlug(currentFlow) : null;
+    const effectiveCopilotProfile = explicitCopilotProfile ?? derivedCopilotProfile;
+    let copilotValidator: FlowValidatorPort = validator;
+    let copilotConnectToolsInput: readonly PinnedConnectToolDescriptor[] | undefined =
+      Array.isArray(body.connectTools) ? (body.connectTools as PinnedConnectToolDescriptor[]) : undefined;
+    let allowLiveOverrides = false;
+    if (effectiveCopilotProfile && deps.workflowStarter.listConnectTools) {
+      const liveLookup = await getLiveToolSchemas(identity.orgId, effectiveCopilotProfile);
+      const discoveryUnavailable = !liveLookup.ok || !liveLookup.snapshot.liveAvailable;
+      if (discoveryUnavailable) {
+        if (explicitCopilotProfile) {
+          if (!liveLookup.ok) return liveLookup.errorResponse;
+          return c.json({ ok: false, error: 'connect_discovery_unavailable', profile: effectiveCopilotProfile }, 503);
+        }
+      } else {
+        if (Array.isArray(body.connectTools)) {
+          for (const rawTool of body.connectTools) {
+            if (!isValidCopilotConnectTool(rawTool)) {
+              return c.json({ ok: false, code: 'invalid_request', error: 'Invalid Connect tool descriptor' }, 400);
+            }
+            const liveDesc = liveLookup.snapshot.schemas.get(rawTool.name);
+            const computedHash = computeToolDigest(rawTool);
+            const providedHash =
+              typeof rawTool.schemaHash === 'string' && /^sha256:[0-9a-f]{64}$/.test(rawTool.schemaHash)
+                ? rawTool.schemaHash
+                : undefined;
+            if (!liveDesc || liveDesc.schemaHash !== computedHash || (providedHash !== undefined && providedHash !== computedHash)) {
+              return c.json({ ok: false, code: 'invalid_request', error: `Connect tool "${rawTool.name}" does not match live discovery` }, 400);
+            }
+          }
+        }
+        const serverLiveTools: PinnedConnectToolDescriptor[] = [];
+        for (const liveTool of liveLookup.snapshot.tools) {
+          if (serverLiveTools.length >= 100) break;
+          if (!object(liveTool) || typeof liveTool.name !== 'string') continue;
+          const candidate: PinnedConnectToolDescriptor = {
+            name: liveTool.name,
+            ...(typeof liveTool.description === 'string' ? { description: liveTool.description } : {}),
+            inputSchema: liveTool.inputSchema as JsonSchema,
+            ...(liveTool.outputSchema !== undefined ? { outputSchema: liveTool.outputSchema as JsonSchema } : {}),
+            ...(liveTool.annotations ? { annotations: liveTool.annotations } : {}),
+          };
+          if (isValidCopilotConnectTool(candidate)) serverLiveTools.push(candidate);
+        }
+        copilotConnectToolsInput = serverLiveTools;
+        allowLiveOverrides = true;
+        const toolSchemasByProfile = new Map<string, Map<string, ToolSchemaPinDescriptor>>([
+          [effectiveCopilotProfile, liveLookup.snapshot.schemas],
+        ]);
+        const incompleteDiscoveryProfiles = new Set<string>();
+        if (liveLookup.snapshot.truncated || liveLookup.snapshot.skippedCount > 0) {
+          incompleteDiscoveryProfiles.add(effectiveCopilotProfile);
+        }
+        const liveValidator = new PureTsFlowValidator({
+          strict: true,
+          toolSchemas: DEFAULT_KNOWN_TOOL_SCHEMAS,
+          toolSchemasByProfile,
+          incompleteDiscoveryProfiles,
+          requireLiveReadOnlyVerification: true,
+        });
+        copilotValidator = deps.validator ? composeValidators(deps.validator, liveValidator) : liveValidator;
+      }
+    } else if (Array.isArray(body.connectTools) && body.connectTools.length > 0 && !deps.workflowStarter.listConnectTools) {
+      const overlaid = overlayLiveToolSchemas(body.connectTools as DiscoveredConnectTool[]);
+      const mergedSchemas = new Map<string, ToolSchemaPinDescriptor>(DEFAULT_KNOWN_TOOL_SCHEMAS);
+      for (const [name, desc] of overlaid.schemas) mergedSchemas.set(name, desc);
+      const overlayValidator = new PureTsFlowValidator({
+        strict: true,
+        toolSchemas: mergedSchemas,
+      });
+      copilotValidator = deps.validator ? composeValidators(deps.validator, overlayValidator) : overlayValidator;
+    }
+
     const result = await generateSchemaLockedFlowDraft(
       {
         prompt: body.prompt,
         ...(currentFlow ? { currentFlow } : {}),
-        ...(Array.isArray(body.connectTools) ? { connectTools: body.connectTools as PinnedConnectToolDescriptor[] } : {}),
+        ...(copilotConnectToolsInput ? { connectTools: copilotConnectToolsInput } : {}),
         ...(typeof body.slug === 'string' ? { slug: body.slug } : {}),
         ...(typeof body.title === 'string' ? { title: body.title } : {}),
-        ...(typeof body.connectProfileSlug === 'string' ? { connectProfileSlug: body.connectProfileSlug } : {}),
+        ...(explicitCopilotProfile ? { connectProfileSlug: explicitCopilotProfile } : {}),
       },
       {
         manifests: extensionRegistry.listManifests(),
-        validator,
+        validator: copilotValidator,
+        allowLiveOverrides,
         ...(deps.copilotProvider ? { provider: deps.copilotProvider } : {}),
       },
     );
@@ -1332,14 +2370,14 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const limited = rateLimit('mcp', identity.orgId); if (limited) return limited;
     let rpcRequest: unknown;
     try { rpcRequest = JSON.parse(await c.req.text()); } catch { return c.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, 400); }
-    const flowIndex = new Map<string, { flowId: string; flowSlug: string; versionId: string; definition: ObjectValue }>();
+    const flowIndex = new Map<string, { flowId: string; flowSlug: string; versionId: string; definition: ObjectValue; versionCreatedAt?: unknown }>();
     let mcpQuotaError: QuotaExceededError | null = null;
     const rpcResponse = await handleFlowMcpJsonRpc(rpcRequest, {
       auth,
       async listFlows(orgId) {
         if (orgId !== identity.orgId) return [];
-        const rows = await withOrgTx(deps.pool, identity.orgId, client => client.query<{ id: string; slug: string; active_version_id: string; definition_json: ObjectValue; trigger_enabled: boolean }>(
-          `SELECT f.id, f.slug, f.active_version_id, v.definition_json, COALESCE(s.enabled, FALSE) AS trigger_enabled
+        const rows = await withOrgTx(deps.pool, identity.orgId, client => client.query<{ id: string; slug: string; active_version_id: string; definition_json: ObjectValue; trigger_enabled: boolean; version_created_at?: unknown }>(
+          `SELECT f.id, f.slug, f.active_version_id, v.definition_json, COALESCE(s.enabled, FALSE) AS trigger_enabled, v.published_at AS version_created_at
            FROM fl_flows f
            JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=f.active_version_id
            LEFT JOIN fl_trigger_subscriptions s ON s.org_id=f.org_id AND s.flow_id=f.id AND s.flow_version_id=f.active_version_id AND s.trigger_kind='mcp_tool' AND s.enabled=TRUE
@@ -1350,7 +2388,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         for (const row of rows.rows) {
           const toolName = mcpToolNameForFlow(row.definition_json);
           if (toolName && row.trigger_enabled) {
-            flowIndex.set(toolName, { flowId: row.id, flowSlug: row.slug, versionId: row.active_version_id, definition: row.definition_json });
+            flowIndex.set(toolName, { flowId: row.id, flowSlug: row.slug, versionId: row.active_version_id, definition: row.definition_json, versionCreatedAt: row.version_created_at });
           }
           records.push({ flow: row.definition_json as FlowDefinition, published: true, enabled: row.trigger_enabled });
         }
@@ -1366,7 +2404,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         const workflowId = `${identity.orgId}:${target.flowSlug}:mcp:${randomUUID()}`;
         const eventPayload: ObjectValue = { trigger: 'mcp_tool', toolName, arguments: args, actor: { subject: callerAuth.subject, orgRole: callerAuth.orgRole } };
         const person = object(args) ? personKey(args) : undefined;
-        const subflows = await withOrgTx(deps.pool, identity.orgId, async client => {
+        const mcpExec = await withOrgTx(deps.pool, identity.orgId, async client => {
           const now = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
           try {
             await consumeQuota(client, identity.orgId, now);
@@ -1375,13 +2413,15 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             throw error;
           }
           const resolved = await resolveSubflowSnapshots(client, target.definition);
+          const strictMarker = await hasStrictHttpV1Marker(client, target.versionId);
           await client.query(
             "INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,person_key,cancel_on_withdrawal,started_at,lease_expires_at) VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,to_timestamp($11::double precision),to_timestamp($11::double precision + 60))",
             [runRecordId, identity.orgId, target.flowId, target.versionId, workflowId, attemptRunId, eventId, JSON.stringify(eventPayload), person ?? null, cancelOnWithdrawal(target.definition), now],
           );
-          return resolved;
+          return { subflows: resolved, strictMarker };
         });
-        const request: StartWorkflowRequest = { workflowId, orgId: identity.orgId, flowId: target.flowId, flowSlug: target.flowSlug, flowVersionId: target.versionId, runRecordId, definition: target.definition, ...(Object.keys(subflows).length > 0 ? { subflows } : {}), triggerEventId: eventId, event: eventPayload, ...(person ? { personKey: person } : {}), cancelOnWithdrawal: cancelOnWithdrawal(target.definition) };
+        const { subflows, strictMarker } = mcpExec;
+        const request: StartWorkflowRequest = { workflowId, orgId: identity.orgId, flowId: target.flowId, flowSlug: target.flowSlug, flowVersionId: target.versionId, runRecordId, definition: target.definition, ...(Object.keys(subflows).length > 0 ? { subflows } : {}), triggerEventId: eventId, event: eventPayload, ...(person ? { personKey: person } : {}), cancelOnWithdrawal: cancelOnWithdrawal(target.definition), strictHttpV1: resolveStrictHttpV1(target.definition, subflows, target.versionCreatedAt, strictMarker) };
         if (deps.workflowStarter.startSyncWebhook) {
           let syncRes: SyncWebhookResult;
           try {
@@ -1448,13 +2488,328 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       const row = flow.rows[0];
       if (!row) return null;
       const version = row.active_version_id
-        ? await client.query<{ definition_json: ObjectValue }>('SELECT definition_json FROM fl_flow_versions WHERE flow_id=$1 AND id=$2', [row.id, row.active_version_id])
-        : await client.query<{ definition_json: ObjectValue }>('SELECT definition_json FROM fl_flow_versions WHERE flow_id=$1 ORDER BY version_num DESC LIMIT 1', [row.id]);
+        ? await client.query<{ id: string; definition_json: ObjectValue }>('SELECT id,definition_json FROM fl_flow_versions WHERE flow_id=$1 AND id=$2', [row.id, row.active_version_id])
+        : await client.query<{ id: string; definition_json: ObjectValue }>('SELECT id,definition_json FROM fl_flow_versions WHERE flow_id=$1 ORDER BY version_num DESC LIMIT 1', [row.id]);
       const pins = await client.query<{ node_id: string; payload_json: unknown }>('SELECT node_id,payload_json FROM fl_pinned_data WHERE flow_id=$1 ORDER BY node_id', [row.id]);
       const resolved = applyStoredPins(version.rows[0]?.definition_json, pins.rows);
-      return { ...row, ...(resolved.definition ? { definition: resolved.definition } : {}), pin_data: resolved.pinData };
+      return { ...row, ...(version.rows[0]?.id ? { loaded_version_id: version.rows[0].id } : {}), ...(resolved.definition ? { definition: resolved.definition } : {}), pin_data: resolved.pinData };
     });
     return result ? c.json(result) : c.json({ ok: false, error: 'not_found' }, 404);
+  });
+  app.get('/v1/flows/:slug/observed-schemas', async (c) => {
+    const slug = c.req.param('slug');
+    const result = await withOrgTx(deps.pool, c.get('identity').orgId, async (client) => {
+      const flowRes = await client.query<FlowRow>(
+        'SELECT id, slug, title, description, status, active_version_id FROM fl_flows WHERE slug=$1',
+        [slug],
+      );
+      const flow = flowRes.rows[0];
+      if (!flow) return null;
+      const versionRes = flow.active_version_id
+        ? await client.query<{ id: string; definition_json: ObjectValue }>(
+            'SELECT id, definition_json FROM fl_flow_versions WHERE flow_id=$1 AND id=$2',
+            [flow.id, flow.active_version_id],
+          )
+        : await client.query<{ id: string; definition_json: ObjectValue }>(
+            'SELECT id, definition_json FROM fl_flow_versions WHERE flow_id=$1 ORDER BY version_num DESC LIMIT 1',
+            [flow.id],
+          );
+      const selectedVersion = versionRes.rows[0] ?? null;
+      const embeddedPinKeys =
+        selectedVersion?.definition_json && object(selectedVersion.definition_json.pinData)
+          ? Object.keys(selectedVersion.definition_json.pinData)
+          : [];
+      const pinsRes = await client.query<{ node_id: string; payload_json: unknown }>(
+        `WITH raw_pins AS (
+           SELECT node_id,
+                  (node_id = ANY($2::text[])) AS overrides_embedded,
+                  CASE
+                    WHEN payload_json IS NULL
+                      OR (payload_json ? '$blobRef')
+                      OR octet_length(payload_json::text) > 65536
+                    THEN '{"__archwayPinCleared":true}'::jsonb
+                    ELSE payload_json
+                  END AS effective_json,
+                  CASE
+                    WHEN payload_json IS NULL
+                      OR (payload_json ? '$blobRef')
+                      OR octet_length(payload_json::text) > 65536
+                    THEN 0
+                    ELSE octet_length(payload_json::text)
+                  END AS payload_bytes,
+                  ROW_NUMBER() OVER (ORDER BY (node_id = ANY($2::text[])) DESC, node_id ASC) AS rn
+           FROM fl_pinned_data
+           WHERE flow_id = $1
+         ),
+         selected_pins AS (
+           SELECT node_id, overrides_embedded, effective_json, payload_bytes
+           FROM raw_pins
+           WHERE overrides_embedded OR rn <= 200
+         ),
+         budgeted AS (
+           SELECT node_id, effective_json,
+                  SUM(payload_bytes) OVER (ORDER BY node_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cum_bytes
+           FROM selected_pins
+         )
+         SELECT node_id,
+                CASE WHEN cum_bytes <= 524288 THEN effective_json ELSE '{"__archwayPinCleared":true}'::jsonb END AS payload_json
+         FROM budgeted
+         ORDER BY node_id`,
+        [flow.id, embeddedPinKeys],
+      );
+      const stepsRes = selectedVersion
+        ? await client.query<{ node_id: string; output_json: unknown }>(
+            `WITH recent_runs AS (
+               SELECT org_id, id
+               FROM fl_runs
+               WHERE flow_id = $1
+                 AND flow_version_id = $2
+                 AND NOT COALESCE(is_embedded_child, FALSE)
+               ORDER BY started_at DESC, id DESC
+               LIMIT 100
+             ),
+             ranked AS (
+               SELECT s.node_id, s.output_json,
+                      octet_length(s.output_json::text) AS output_bytes,
+                      ROW_NUMBER() OVER (PARTITION BY s.node_id ORDER BY s.finished_at DESC NULLS LAST, s.id DESC) AS rn
+               FROM fl_run_steps s
+               JOIN recent_runs r ON r.org_id = s.org_id AND r.id = s.run_record_id
+               WHERE s.status = 'succeeded'
+                 AND s.output_blob_ref IS NULL
+                 AND s.output_json IS NOT NULL
+                 AND NOT (s.output_json ? '$blobRef')
+                 AND octet_length(s.output_json::text) <= 65536
+             ),
+             capped AS (
+               SELECT node_id, output_json, output_bytes, rn
+               FROM ranked
+               WHERE rn <= 10
+             ),
+             budgeted AS (
+               SELECT node_id, output_json, rn,
+                      SUM(output_bytes) OVER (ORDER BY rn, node_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cum_bytes
+               FROM capped
+             )
+             SELECT node_id, output_json
+             FROM budgeted
+             WHERE cum_bytes <= 524288
+             ORDER BY rn, node_id
+             LIMIT 500`,
+            [flow.id, selectedVersion.id],
+          )
+        : { rows: [] as Array<{ node_id: string; output_json: unknown }> };
+      return {
+        flowVersionId: selectedVersion?.id ?? null,
+        connectProfileSlug:
+          selectedVersion?.definition_json &&
+          object(selectedVersion.definition_json.tenant) &&
+          typeof selectedVersion.definition_json.tenant.connectProfileSlug === 'string'
+            ? selectedVersion.definition_json.tenant.connectProfileSlug
+            : null,
+        definition: selectedVersion?.definition_json ?? null,
+        pins: pinsRes.rows,
+        steps: stepsRes.rows,
+      };
+    });
+    if (!result) return c.json({ ok: false, error: 'not_found' }, 404);
+
+    const toolByNodeId = new Map<string, string>();
+    const nodeMetadata: Record<string, { type: string; tool?: string; schemaHash?: string; method?: string | { $expr: string }; paginationMode?: string; url?: string | { $expr: string } }> = {};
+    const collectNodes = (rootNodes: unknown) => {
+      if (!Array.isArray(rootNodes)) return;
+      const stack: unknown[] = [rootNodes];
+      let visited = 0;
+      while (stack.length > 0 && visited < 500) {
+        const group = stack.pop();
+        if (!Array.isArray(group)) continue;
+        for (const raw of group) {
+          if (++visited > 500) break;
+          if (!object(raw)) continue;
+          if (
+            typeof raw.id === 'string' &&
+            typeof raw.type === 'string' &&
+            !['__proto__', 'constructor', 'prototype'].includes(raw.id)
+          ) {
+            const meta: { type: string; tool?: string; schemaHash?: string; method?: string | { $expr: string }; paginationMode?: string; url?: string | { $expr: string } } = { type: raw.type };
+            if (typeof raw.tool === 'string') meta.tool = raw.tool;
+            if (typeof raw.schemaHash === 'string') meta.schemaHash = raw.schemaHash;
+            if (raw.type === 'http_request') {
+              if (typeof raw.method === 'string') meta.method = raw.method.toUpperCase();
+              else if (object(raw.method) && typeof raw.method.$expr === 'string') meta.method = { $expr: raw.method.$expr };
+              if (typeof raw.url === 'string') meta.url = raw.url.trim();
+              else if (object(raw.url) && typeof raw.url.$expr === 'string') meta.url = { $expr: raw.url.$expr };
+              meta.paginationMode =
+                raw.paginate === true
+                  ? 'link_header'
+                  : object(raw.pagination) && typeof raw.pagination.mode === 'string'
+                    ? raw.pagination.mode
+                    : 'none';
+            }
+            Object.defineProperty(nodeMetadata, raw.id, {
+              value: meta,
+              enumerable: true,
+              writable: true,
+              configurable: true,
+            });
+          }
+          if (
+            typeof raw.id === 'string' &&
+            typeof raw.tool === 'string' &&
+            (raw.type === 'connect_tool' || raw.type === 'query' || raw.type === 'refresh_entity')
+          ) {
+            toolByNodeId.set(raw.id, raw.tool);
+          }
+          if (raw.type === 'for_each') {
+            if (Array.isArray(raw.body)) stack.push(raw.body);
+            else if (object(raw.body) && Array.isArray(raw.body.nodes)) stack.push(raw.body.nodes);
+          }
+        }
+      }
+    };
+    if (result.definition) collectNodes(result.definition.nodes);
+
+    const MAX_OBSERVED_SAMPLE_BYTES = 65_536;
+    const MAX_OBSERVED_SOURCE_BYTES = 524_288;
+    const observedBytesBySource = { pinned: 0, recorded: 0 };
+    const samplesByNode = new Map<string, { samples: unknown[]; sources: Set<'pinned' | 'recorded'> }>();
+    const pushSample = (nodeId: string, sample: unknown, source: 'pinned' | 'recorded') => {
+      if (sample === undefined || sample === null || ['__proto__', 'constructor', 'prototype'].includes(nodeId)) return;
+      if (object(sample) && Object.hasOwn(sample, '$blobRef')) return;
+      let sampleBytes = 0;
+      try {
+        sampleBytes = Buffer.byteLength(JSON.stringify(sample), 'utf8');
+      } catch {
+        return;
+      }
+      if (sampleBytes > MAX_OBSERVED_SAMPLE_BYTES || observedBytesBySource[source] + sampleBytes > MAX_OBSERVED_SOURCE_BYTES) {
+        return;
+      }
+      let bucket = samplesByNode.get(nodeId);
+      if (!bucket) {
+        bucket = { samples: [], sources: new Set() };
+        samplesByNode.set(nodeId, bucket);
+      }
+      if (bucket.samples.length < 25) {
+        bucket.samples.push(sample);
+        bucket.sources.add(source);
+        observedBytesBySource[source] += sampleBytes;
+      }
+    };
+    const effectivePins = applyStoredPins(result.definition ?? undefined, result.pins).pinData;
+    for (const nodeId of Object.keys(effectivePins).sort()) {
+      const payload = effectivePins[nodeId];
+      if (isPinCleared(payload)) continue;
+      pushSample(nodeId, payload, 'pinned');
+    }
+    for (const step of result.steps) {
+      pushSample(step.node_id, step.output_json, 'recorded');
+    }
+
+    const byNodeId: Record<string, ObservedSchemaEntry> = {};
+    const toolSamples = new Map<string, { samples: unknown[]; sources: Set<'pinned' | 'recorded'> }>();
+    const scopedToolSamples = new Map<string, { samples: unknown[]; sources: Set<'pinned' | 'recorded'> }>();
+    const toolIdentitySignatures = new Map<string, Set<string>>();
+    for (const [nodeId, bucket] of samplesByNode) {
+      const schema = inferJsonSchemaFromSamples(bucket.samples);
+      if (!schema) continue;
+      Object.defineProperty(byNodeId, nodeId, {
+        value: {
+          schema,
+          sampleCount: bucket.samples.length,
+          sources: [...bucket.sources].sort(),
+        },
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+      const toolName = toolByNodeId.get(nodeId);
+      const nodeMeta = Object.hasOwn(nodeMetadata, nodeId) ? nodeMetadata[nodeId] : undefined;
+      if (toolName && nodeMeta && !['__proto__', 'constructor', 'prototype'].includes(toolName)) {
+        const scopedKey = JSON.stringify([nodeMeta.type, toolName, nodeMeta.schemaHash ?? '']);
+        let stb = scopedToolSamples.get(scopedKey);
+        if (!stb) {
+          stb = { samples: [], sources: new Set() };
+          scopedToolSamples.set(scopedKey, stb);
+        }
+        let sAdded = false;
+        for (const s of bucket.samples) {
+          if (stb.samples.length < 25) {
+            stb.samples.push(s);
+            sAdded = true;
+          }
+        }
+        if (sAdded) {
+          for (const src of bucket.sources) stb.sources.add(src);
+        }
+
+        let sigs = toolIdentitySignatures.get(toolName);
+        if (!sigs) {
+          sigs = new Set();
+          toolIdentitySignatures.set(toolName, sigs);
+        }
+        sigs.add(scopedKey);
+
+        let tb = toolSamples.get(toolName);
+        if (!tb) {
+          tb = { samples: [], sources: new Set() };
+          toolSamples.set(toolName, tb);
+        }
+        let added = false;
+        for (const s of bucket.samples) {
+          if (tb.samples.length < 25) {
+            tb.samples.push(s);
+            added = true;
+          }
+        }
+        if (added) {
+          for (const src of bucket.sources) tb.sources.add(src);
+        }
+      }
+    }
+
+    const byToolName: Record<string, ObservedSchemaEntry> = {};
+    for (const [toolName, bucket] of toolSamples) {
+      if ((toolIdentitySignatures.get(toolName)?.size ?? 0) > 1) continue;
+      const schema = inferJsonSchemaFromSamples(bucket.samples);
+      if (!schema) continue;
+      Object.defineProperty(byToolName, toolName, {
+        value: {
+          schema,
+          sampleCount: bucket.samples.length,
+          sources: [...bucket.sources].sort(),
+        },
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+
+    const byScopedTool: Record<string, ObservedSchemaEntry> = {};
+    for (const [scopedKey, bucket] of scopedToolSamples) {
+      const schema = inferJsonSchemaFromSamples(bucket.samples);
+      if (!schema) continue;
+      Object.defineProperty(byScopedTool, scopedKey, {
+        value: {
+          schema,
+          sampleCount: bucket.samples.length,
+          sources: [...bucket.sources].sort(),
+        },
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+
+    return c.json({
+      ok: true,
+      flowSlug: slug,
+      flowVersionId: result.flowVersionId,
+      connectProfileSlug: result.connectProfileSlug,
+      nodeMetadata,
+      byNodeId,
+      byToolName,
+      byScopedTool,
+    });
   });
   app.get('/v1/flows/:slug/versions', async (c) => {
     const limitText = c.req.query('limit');
@@ -1530,7 +2885,12 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       return { definition: resolved.definition ?? flow.rows[0].definition_json, pinData: resolved.pinData };
     });
     if (!data) return c.json({ ok: false, error: 'not_found' }, 404);
-    return c.json(await simulateFlowDryRun(data.definition, { validator, strictKernelExpr: true, pinData: { ...data.pinData, ...(object(body.pinData) ? body.pinData : {}) }, ...(body.triggerPayload !== undefined ? { triggerPayload: body.triggerPayload } : {}) }));
+    const simSubflows = await loadExternalSubflowsForDefinitions(c.get('identity').orgId, [data.definition]);
+    const resolvedSim = await resolveValidatorForDefinitions(c.get('identity').orgId, [data.definition, ...Object.values(simSubflows)], simSubflows);
+    if (!resolvedSim.ok) return resolvedSim.errorResponse;
+    const simSubflowCheck = validateExternalSubflows(resolvedSim.validator, simSubflows);
+    if (!simSubflowCheck.ok) return c.json({ ok: false, findings: simSubflowCheck.findings }, 422);
+    return c.json(await simulateFlowDryRun(data.definition, { validator: resolvedSim.validator, strictKernelExpr: true, pinData: { ...data.pinData, ...(object(body.pinData) ? body.pinData : {}) }, ...(body.triggerPayload !== undefined ? { triggerPayload: body.triggerPayload } : {}) }));
   });
   app.post('/v1/flows/:slug/webhook-token', async (c) => {
     const identity = c.get('identity'); if (!canWrite(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
@@ -1585,20 +2945,42 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const definition = object(input) && 'definition' in input ? input.definition : input;
     const secrets = scanRawSecrets(definition);
     if (secrets.length) return c.json({ ok: false, findings: secrets.map((finding) => ({ ...finding, severity: 'error', rule: 'R10_NO_RAW_SECRETS' })) }, 422);
-    const result = validator.validateFlow(definition);
-    if (!result.ok) return c.json(result, 422);
     if (!object(definition) || definition.slug !== c.req.param('slug')) return invalid('Flow slug mismatch');
-    const version = await withOrgTx(deps.pool, identity.orgId, async (client) => {
-      await client.query("SELECT pg_advisory_xact_lock(hashtextextended('flows-config:' || $1, 0))", [identity.orgId]);
-      const flow = await client.query<FlowRow>('SELECT id,slug,title,description,status,active_version_id FROM fl_flows WHERE slug=$1 FOR UPDATE', [c.req.param('slug')]);
-      if (!flow.rows[0]) return null;
-      const inserted = await client.query<VersionRow>(`INSERT INTO fl_flow_versions (id,org_id,flow_id,version_num,definition_json,content_sha256,schema_pins_json,published_by) VALUES ($1,$2,$3,(SELECT COALESCE(MAX(version_num),0)+1 FROM fl_flow_versions WHERE flow_id=$3),$4,$5,$6,$7) RETURNING id,definition_json,content_sha256`, [randomUUID(), identity.orgId, flow.rows[0].id, JSON.stringify(definition), sha256Hex(canonicalizeJson(definition)), '{}', identity.actorId]);
-      if (inserted.rows[0]) {
-        await recordAuditEvent(client, { orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'editor', action: 'flow.version_created', resourceType: 'flow_version', resourceId: inserted.rows[0].id, summary: `Created version for ${flow.rows[0].slug}`, metadata: { flow_slug: flow.rows[0].slug, content_sha256: inserted.rows[0].content_sha256 } });
-      }
-      return inserted.rows[0];
-    });
-    return version ? c.json(version, 201) : c.json({ ok: false, error: 'not_found' }, 404);
+    const verSubflows = await loadExternalSubflowsForDefinitions(identity.orgId, [definition]);
+    let versionResult:
+      | null
+      | { readonly retryDiscovery: true }
+      | { readonly ok: true; readonly row: VersionRow } = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const resolvedVal = await resolveValidatorForDefinitions(identity.orgId, [definition, ...Object.values(verSubflows)], verSubflows);
+      if (!resolvedVal.ok) return resolvedVal.errorResponse;
+      const result = resolvedVal.validator.validateFlow(definition);
+      if (!result.ok) return c.json(result, 422);
+      const subflowCheck = validateExternalSubflows(resolvedVal.validator, verSubflows);
+      if (!subflowCheck.ok) return c.json({ ok: false, findings: subflowCheck.findings }, 422);
+      versionResult = await withOrgTx(deps.pool, identity.orgId, async (client) => {
+        await client.query("SELECT pg_advisory_xact_lock(hashtextextended('flows-config:' || $1, 0))", [identity.orgId]);
+        assertCapturedGenerationsCurrent(resolvedVal.capturedGenerations);
+        const flow = await client.query<FlowRow>('SELECT id,slug,title,description,status,active_version_id FROM fl_flows WHERE slug=$1 FOR UPDATE', [c.req.param('slug')]);
+        assertCapturedGenerationsCurrent(resolvedVal.capturedGenerations);
+        if (!flow.rows[0]) return null;
+        const inserted = await client.query<VersionRow>(`INSERT INTO fl_flow_versions (id,org_id,flow_id,version_num,definition_json,content_sha256,schema_pins_json,published_by) VALUES ($1,$2,$3,(SELECT COALESCE(MAX(version_num),0)+1 FROM fl_flow_versions WHERE flow_id=$3),$4,$5,$6,$7) RETURNING id,definition_json,content_sha256`, [randomUUID(), identity.orgId, flow.rows[0].id, JSON.stringify(definition), sha256Hex(canonicalizeJson(definition)), '{}', identity.actorId]);
+        if (inserted.rows[0]) {
+          await recordAuditEvent(client, { orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'editor', action: 'flow.version_created', resourceType: 'flow_version', resourceId: inserted.rows[0].id, summary: `Created version for ${flow.rows[0].slug}`, metadata: { flow_slug: flow.rows[0].slug, content_sha256: inserted.rows[0].content_sha256 } });
+        }
+        assertCapturedGenerationsCurrent(resolvedVal.capturedGenerations);
+        return inserted.rows[0] ? { ok: true as const, row: inserted.rows[0] } : null;
+      }).catch((err: unknown) => {
+        if (err instanceof DiscoverySupersededError) return { retryDiscovery: true as const };
+        throw err;
+      });
+      if (versionResult && 'retryDiscovery' in versionResult) continue;
+      break;
+    }
+    if (versionResult && 'retryDiscovery' in versionResult) {
+      return c.json({ ok: false, error: 'connect_discovery_superseded' }, 503);
+    }
+    return versionResult ? c.json(versionResult.row, 201) : c.json({ ok: false, error: 'not_found' }, 404);
   });
   app.post('/v1/flows/:slug/publish', async (c) => {
     const identity = c.get('identity');
@@ -1611,61 +2993,184 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         (body.version_id !== undefined && !nonempty(body.version_id)) ||
         (body.flow_version_id !== undefined && body.version_id !== undefined && body.flow_version_id !== body.version_id)) return invalid('Invalid version ID');
     const requestedVersion = object(body) && typeof body.flow_version_id === 'string' ? body.flow_version_id : object(body) && typeof body.version_id === 'string' ? body.version_id : null;
-    const result = await withOrgTx(deps.pool, identity.orgId, async (client) => {
-      await client.query("SELECT pg_advisory_xact_lock(hashtextextended('flows-config:' || $1, 0))", [identity.orgId]);
-      const flow = await client.query<FlowRow>('SELECT id,slug,title,description,status,active_version_id FROM fl_flows WHERE slug=$1 FOR UPDATE', [c.req.param('slug')]);
-      if (!flow.rows[0]) return null;
-      const versions = await client.query<VersionRow>('SELECT id,definition_json,content_sha256 FROM fl_flow_versions WHERE flow_id=$1 AND ($2::text IS NULL OR id=$2) ORDER BY version_num DESC LIMIT 1', [flow.rows[0].id, requestedVersion]);
-      const version = versions.rows[0];
-      if (!version) return null;
-      const secrets = scanRawSecrets(version.definition_json);
-      if (secrets.length) return { findings: { ok: false, findings: secrets.map((finding) => ({ ...finding, severity: 'error', rule: 'R10_NO_RAW_SECRETS' })) } };
-      const findings = validator.validateFlow(version.definition_json);
-      if (!findings.ok) return { findings };
-      const errorFlow = await resolveErrorFlowId(client, flow.rows[0].slug, version.definition_json);
-      if (!errorFlow.ok) return { findings: { ok: false, error: errorFlow.error, findings: [{ rule: 'ERROR_FLOW_REF', severity: 'error', path: '$.errorFlowSlug', message: errorFlow.error }] } };
-      if (object(version.definition_json.trigger) && version.definition_json.trigger.type === 'poll') {
-        const existingResources = await currentResources(client);
-        const hasConflictingSchedule = (existingResources.schedules ?? []).some(
-          schedule => schedule.flowSlug === flow.rows[0]?.slug,
+    const loadCandidate = async (versionId: string | null) =>
+      withOrgTx(deps.pool, identity.orgId, async (client) => {
+        const row = await client.query<{
+          flow_id: string;
+          id: string;
+          definition_json: ObjectValue;
+          version_num: number;
+          active_version_id: string | null;
+          active_version_num: number | null;
+        }>(
+          `SELECT f.id AS flow_id, v.id, v.definition_json, v.version_num, f.active_version_id, av.version_num AS active_version_num
+           FROM fl_flows f
+           JOIN fl_flow_versions v ON v.org_id = f.org_id AND v.flow_id = f.id
+           LEFT JOIN fl_flow_versions av ON av.org_id = f.org_id AND av.flow_id = f.id AND av.id = f.active_version_id
+           WHERE f.slug = $1 AND ($2::text IS NULL OR v.id = $2)
+           ORDER BY v.version_num DESC LIMIT 1`,
+          [c.req.param('slug'), versionId],
         );
-        if (hasConflictingSchedule) {
+        const found = row.rows[0];
+        if (!found) return null;
+        const hasStrictMarker = await hasStrictHttpV1Marker(client, found.id);
+        const wasPreviouslyActivated = await wasVersionPreviouslyActivated(client, found.flow_id, found.id);
+        return { ...found, hasStrictMarker, wasPreviouslyActivated };
+      });
+    let candidate = await loadCandidate(requestedVersion);
+    let result:
+      | null
+      | { readonly findings: unknown }
+      | { readonly retryDiscovery: true }
+      | { readonly retryCandidate: { flow_id: string; id: string; definition_json: ObjectValue; version_num: number; active_version_id: string | null; active_version_num: number | null; hasStrictMarker: boolean; wasPreviouslyActivated: boolean } }
+      | { readonly ok: true; readonly flow_version_id: string; readonly targetScheduleIds: string[] } = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const pubSubflows = candidate
+        ? await loadExternalSubflowsForDefinitions(identity.orgId, [candidate.definition_json])
+        : {};
+      const candidateRequiresV2 =
+        candidate !== null && definitionRequiresV2Bridge(candidate.definition_json, pubSubflows);
+      const isLegacyRollback =
+        requestedVersion !== null &&
+        candidate !== null &&
+        candidate.wasPreviouslyActivated &&
+        candidate.active_version_num !== null &&
+        candidate.version_num < candidate.active_version_num &&
+        !candidate.hasStrictMarker &&
+        !candidateRequiresV2;
+      const resolvedPub =
+        candidate && !isLegacyRollback
+          ? await resolveValidatorForDefinitions(identity.orgId, [candidate.definition_json, ...Object.values(pubSubflows)], pubSubflows)
+          : {
+              ok: true as const,
+              validator: isLegacyRollback ? makeLegacyMainValidator() : validator,
+              capturedGenerations: new Map<string, CapturedDiscoveryGen>(),
+            };
+      if (!resolvedPub.ok) return resolvedPub.errorResponse;
+      const publishValidator = resolvedPub.validator;
+      const expectedVersionId = candidate?.id ?? null;
+      result = await withOrgTx(deps.pool, identity.orgId, async (client) => {
+        await client.query("SELECT pg_advisory_xact_lock(hashtextextended('flows-config:' || $1, 0))", [identity.orgId]);
+        assertCapturedGenerationsCurrent(resolvedPub.capturedGenerations);
+        const flow = await client.query<FlowRow>('SELECT id,slug,title,description,status,active_version_id FROM fl_flows WHERE slug=$1 FOR UPDATE', [c.req.param('slug')]);
+        if (!flow.rows[0]) return null;
+        const versions = await client.query<VersionRow & { version_num?: number }>('SELECT id,definition_json,content_sha256,version_num FROM fl_flow_versions WHERE flow_id=$1 AND ($2::text IS NULL OR id=$2) ORDER BY version_num DESC LIMIT 1', [flow.rows[0].id, requestedVersion]);
+        const version = versions.rows[0];
+        if (!version) return null;
+        const activeVerRes = flow.rows[0].active_version_id
+          ? await client.query<{ version_num: number }>('SELECT version_num FROM fl_flow_versions WHERE id=$1', [flow.rows[0].active_version_id])
+          : null;
+        const activeVersionNumNow = activeVerRes?.rows[0] ? Number(activeVerRes.rows[0].version_num) : null;
+        const versionNumNow = Number(version.version_num ?? 0);
+        const markerNow = await hasStrictHttpV1Marker(client, version.id);
+        const wasActivatedNow = await wasVersionPreviouslyActivated(client, flow.rows[0].id, version.id);
+        const isLegacyRollbackNow =
+          requestedVersion !== null &&
+          wasActivatedNow &&
+          activeVersionNumNow !== null &&
+          versionNumNow < activeVersionNumNow &&
+          !markerNow &&
+          !definitionRequiresV2Bridge(version.definition_json, pubSubflows);
+        if (expectedVersionId !== version.id || isLegacyRollbackNow !== isLegacyRollback) {
           return {
-            findings: {
-              ok: false,
-              findings: [
-                {
-                  rule: 'CONFIG_POLL_SCHEDULE_CONFLICT',
-                  severity: 'error',
-                  path: '$.trigger',
-                  message: 'Remove explicit schedules targeting this flow before publishing a poll trigger',
-                },
-              ],
+            retryCandidate: {
+              flow_id: flow.rows[0].id,
+              id: version.id,
+              definition_json: version.definition_json,
+              version_num: versionNumNow,
+              active_version_id: flow.rows[0].active_version_id,
+              active_version_num: activeVersionNumNow,
+              hasStrictMarker: markerNow,
+              wasPreviouslyActivated: wasActivatedNow,
             },
           };
         }
+        assertCapturedGenerationsCurrent(resolvedPub.capturedGenerations);
+        const secrets = scanRawSecrets(version.definition_json);
+        if (secrets.length) return { findings: { ok: false, findings: secrets.map((finding) => ({ ...finding, severity: 'error', rule: 'R10_NO_RAW_SECRETS' })) } };
+        const findings = publishValidator.validateFlow(version.definition_json);
+        if (!findings.ok) return { findings };
+        const pubSubflowCheck = validateExternalSubflows(publishValidator, pubSubflows);
+        if (!pubSubflowCheck.ok) return { findings: { ok: false, findings: pubSubflowCheck.findings } };
+        const errorFlow = await resolveErrorFlowId(client, flow.rows[0].slug, version.definition_json);
+        if (!errorFlow.ok) return { findings: { ok: false, error: errorFlow.error, findings: [{ rule: 'ERROR_FLOW_REF', severity: 'error', path: '$.errorFlowSlug', message: errorFlow.error }] } };
+        if (object(version.definition_json.trigger) && version.definition_json.trigger.type === 'poll') {
+          const existingResources = await currentResources(client);
+          const hasConflictingSchedule = (existingResources.schedules ?? []).some(
+            schedule => schedule.flowSlug === flow.rows[0]?.slug,
+          );
+          if (hasConflictingSchedule) {
+            return {
+              findings: {
+                ok: false,
+                findings: [
+                  {
+                    rule: 'CONFIG_POLL_SCHEDULE_CONFLICT',
+                    severity: 'error',
+                    path: '$.trigger',
+                    message: 'Remove explicit schedules targeting this flow before publishing a poll trigger',
+                  },
+                ],
+              },
+            };
+          }
+        }
+        assertCapturedGenerationsCurrent(resolvedPub.capturedGenerations);
+        await client.query(`UPDATE fl_flows SET active_version_id=$2,error_flow_id=$3,status='active',updated_at=now() WHERE id=$1`, [flow.rows[0].id, version.id, errorFlow.errorFlowId]);
+        await markVersionActivated(client, identity.orgId, version.id);
+        const shouldMarkStrict = (strictHttpActivation || candidateRequiresV2) && !isLegacyRollback;
+        if (shouldMarkStrict) {
+          await markVersionStrictHttpV1(client, identity.orgId, version.id);
+        }
+        await syncSubscription(client, identity.orgId, flow.rows[0].id, version.id, version.definition_json);
+        const current = await currentResources(client);
+        const regularScheduleOps = await syncSchedules(
+          client,
+          identity.orgId,
+          (current.schedules ?? []).filter((schedule) => schedule.flowSlug === flow.rows[0]?.slug),
+          flow.rows[0].id,
+          {
+            actionVersion: isLegacyRollback ? LEGACY_SCHEDULE_ACTION_VERSION : effectiveScheduleActionVersion,
+            markStrict: shouldMarkStrict,
+            allowDowngrade: isLegacyRollback,
+          },
+        );
+        const pollScheduleOps = await syncPollSchedules(client, identity.orgId, flow.rows[0].id, {
+          actionVersion: isLegacyRollback ? LEGACY_POLL_ACTION_VERSION : effectivePollActionVersion,
+          markStrict: shouldMarkStrict,
+          allowDowngrade: isLegacyRollback,
+        });
+        const scheduleOps = mergeSchedulePlans(regularScheduleOps, pollScheduleOps);
+        await enqueueScheduleOutbox(client, identity.orgId, scheduleOps);
+        const explicitScheduleIds = new Set<string>([
+          ...scheduleOps.toSync.map(req => req.scheduleId),
+          ...scheduleOps.toDelete.map(del => del.scheduleId),
+        ]);
+        const owned = await collectOwnedOutboxScheduleIds(
+          client,
+          new Set([flow.rows[0].id]),
+          new Set([flow.rows[0].slug]),
+          explicitScheduleIds,
+        );
+        await recordAuditEvent(client, { orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'admin', action: 'flow.published', resourceType: 'flow', resourceId: flow.rows[0].slug, summary: `Published flow ${flow.rows[0].slug}`, metadata: { flow_version_id: version.id, content_sha256: version.content_sha256 } });
+        assertCapturedGenerationsCurrent(resolvedPub.capturedGenerations);
+        return { ok: true as const, flow_version_id: version.id, targetScheduleIds: [...owned] };
+      }).catch((err: unknown) => {
+        if (err instanceof DiscoverySupersededError) return { retryDiscovery: true as const };
+        throw err;
+      });
+      if (result && 'retryCandidate' in result) {
+        candidate = result.retryCandidate;
+        continue;
       }
-      await client.query(`UPDATE fl_flows SET active_version_id=$2,error_flow_id=$3,status='active',updated_at=now() WHERE id=$1`, [flow.rows[0].id, version.id, errorFlow.errorFlowId]);
-      await syncSubscription(client, identity.orgId, flow.rows[0].id, version.id, version.definition_json);
-      const current = await currentResources(client);
-      const regularScheduleOps = await syncSchedules(client, identity.orgId, (current.schedules ?? []).filter((schedule) => schedule.flowSlug === flow.rows[0]?.slug), flow.rows[0].id);
-      const pollScheduleOps = await syncPollSchedules(client, identity.orgId, flow.rows[0].id);
-      const scheduleOps = mergeSchedulePlans(regularScheduleOps, pollScheduleOps);
-      await enqueueScheduleOutbox(client, identity.orgId, scheduleOps);
-      const explicitScheduleIds = new Set<string>([
-        ...scheduleOps.toSync.map(req => req.scheduleId),
-        ...scheduleOps.toDelete.map(del => del.scheduleId),
-      ]);
-      const owned = await collectOwnedOutboxScheduleIds(
-        client,
-        new Set([flow.rows[0].id]),
-        new Set([flow.rows[0].slug]),
-        explicitScheduleIds,
-      );
-      await recordAuditEvent(client, { orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'admin', action: 'flow.published', resourceType: 'flow', resourceId: flow.rows[0].slug, summary: `Published flow ${flow.rows[0].slug}`, metadata: { flow_version_id: version.id, content_sha256: version.content_sha256 } });
-      return { ok: true, flow_version_id: version.id, targetScheduleIds: [...owned] };
-    });
+      if (result && 'retryDiscovery' in result) {
+        continue;
+      }
+      break;
+    }
     if (!result) return c.json({ ok: false, error: 'not_found' }, 404);
+    if ('retryDiscovery' in result) return c.json({ ok: false, error: 'connect_discovery_superseded' }, 503);
+    if ('retryCandidate' in result) return c.json({ ok: false, error: 'publish_version_changed' }, 409);
     if ('findings' in result) return c.json(result.findings, 422);
     await drainScheduleOutbox(identity.orgId, new Set(result.targetScheduleIds));
     return c.json({ ok: true, flow_version_id: result.flow_version_id });
@@ -1718,63 +3223,562 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       }
       return collectOwnedOutboxScheduleIds(client, desiredFlowIds, desiredFlowSlugs, explicitScheduleIds);
     };
-    const result = await withOrgTx(deps.pool, identity.orgId, async (client) => {
-      await client.query("SELECT pg_advisory_xact_lock(hashtextextended('flows-config:' || $1, 0))", [identity.orgId]);
-      const current = await currentResources(client);
-      const plan = planApply(current, desired, { dryRun, prune: body.prune === true, expectedPlanHash: typeof body.plan_hash === 'string' ? body.plan_hash : undefined, expectedRevision: typeof body.expected_revision === 'string' ? body.expected_revision : undefined, validator });
-      if (!plan.ok || dryRun) return plan;
-      if (!plan.has_changes) {
-        const legacy = await client.query<{ id: string }>(
-          "SELECT id FROM fl_trigger_subscriptions WHERE schedule_id IS NOT NULL AND enabled=TRUE AND (filter_ast IS NULL OR COALESCE((filter_ast->>'actionVersion')::int, 0) < $1) LIMIT 1",
-          [SCHEDULE_ACTION_VERSION],
-        );
-        if (legacy.rows.length > 0) {
-          scheduleOps = await syncSchedules(client, identity.orgId, plan.effective_resources.schedules ?? []);
-          await enqueueScheduleOutbox(client, identity.orgId, scheduleOps);
+    const desiredFlows =
+      object(desired) && object(desired.resources) && Array.isArray(desired.resources.flows)
+        ? desired.resources.flows
+        : [];
+    const desiredSchedules =
+      object(desired) && object(desired.resources) && Array.isArray(desired.resources.schedules)
+        ? desired.resources.schedules
+        : [];
+    const desiredFlowSlugSet = new Set<string>();
+    for (const fl of desiredFlows) {
+      if (object(fl) && typeof fl.slug === 'string') desiredFlowSlugSet.add(fl.slug);
+    }
+    const desiredScheduleBySlug = new Map<string, Record<string, unknown>>();
+    for (const sched of desiredSchedules) {
+      if (object(sched) && typeof sched.slug === 'string') {
+        desiredScheduleBySlug.set(sched.slug, sched);
+      }
+    }
+    const isEffectiveLegacyRepair = (row: { schedule_id: string; flow_slug: string }): boolean => {
+      const managed = desiredScheduleBySlug.get(row.schedule_id);
+      if (!managed) return body.prune !== true;
+      if (managed.enabled === false) return false;
+      return typeof managed.flowSlug === 'string' && managed.flowSlug === row.flow_slug;
+    };
+    const referencedExistingSlugs = new Set<string>();
+    if (body.prune !== true) {
+      for (const sched of desiredSchedules) {
+        if (
+          object(sched) &&
+          typeof sched.flowSlug === 'string' &&
+          sched.enabled !== false &&
+          !desiredFlowSlugSet.has(sched.flowSlug)
+        ) {
+          referencedExistingSlugs.add(sched.flowSlug);
         }
-        ownedConfigScheduleIds = await collectOwnedConfigSchedules(client, scheduleOps);
-        return plan;
       }
-      for (const flow of plan.effective_resources.flows) {
-        if (!object(flow)) throw new Error('Invalid effective flow');
-        await publishDefinition(client, identity.orgId, identity.actorId, flow);
-      }
-      for (const flow of plan.effective_resources.flows) {
-        if (!object(flow) || typeof flow.slug !== 'string') throw new Error('Invalid effective flow');
-        const resolved = await resolveErrorFlowId(client, flow.slug, flow);
-        if (!resolved.ok) {
-          errorFlowFailure = { ok: false, conflict: false, code: 'VALIDATION_ERROR', error: resolved.error, findings: [{ rule: 'ERROR_FLOW_REF', severity: 'error', path: `$.resources.flows.${flow.slug}.errorFlowSlug`, message: resolved.error }] };
-          throw new Error('ROLLBACK_ERROR_FLOW');
+    }
+    const loadReferencedExistingFlows = async (
+      client: PoolClient,
+    ): Promise<{
+      flows: Map<string, { definition: ObjectValue; sha256: string }>;
+      changedScheduleTargetSlugs: Set<string>;
+    }> => {
+      const out = new Map<string, { definition: ObjectValue; sha256: string }>();
+      const changedScheduleTargetSlugs = new Set<string>();
+      const latestSnapRes = await client.query<{ snapshot_json: FlowsConfigResources }>(
+        'SELECT snapshot_json FROM fl_config_revisions ORDER BY applied_at DESC, id DESC LIMIT 1',
+      );
+      const priorSchedulesBySlug = new Map<string, Record<string, unknown>>();
+      for (const sched of latestSnapRes.rows[0]?.snapshot_json?.schedules ?? []) {
+        if (object(sched) && typeof sched.slug === 'string') {
+          priorSchedulesBySlug.set(sched.slug, sched);
         }
-        await client.query('UPDATE fl_flows SET error_flow_id=$2,updated_at=now() WHERE slug=$1', [flow.slug, resolved.errorFlowId]);
       }
-      scheduleOps = await syncSchedules(client, identity.orgId, plan.effective_resources.schedules ?? []);
-      if (body.prune === true) {
-        const slugs = plan.effective_resources.flows.map((flow) => { if (!object(flow) || typeof flow.slug !== 'string') throw new Error('Invalid effective flow slug'); return flow.slug; });
-        const locked = await client.query<{ id: string }>('SELECT id FROM fl_flows WHERE NOT (slug = ANY($1::text[])) ORDER BY id FOR UPDATE', [slugs]);
-        const prunedIds = locked.rows.map(row => row.id);
-        if (prunedIds.length > 0) {
-          const prunedSchedules = await client.query<{ schedule_id: string; flow_id: string }>('SELECT DISTINCT schedule_id, flow_id FROM fl_trigger_subscriptions WHERE flow_id = ANY($1::text[]) AND schedule_id IS NOT NULL AND enabled=TRUE', [prunedIds]);
-          for (const row of prunedSchedules.rows) {
-            if (!scheduleOps.toDelete.some(del => del.scheduleId === row.schedule_id)) {
-              scheduleOps.toDelete.push({ scheduleId: row.schedule_id, ownerFlowId: row.flow_id });
+      if (body.prune !== true) {
+        for (const sched of desiredSchedules) {
+          if (
+            !object(sched) ||
+            typeof sched.slug !== 'string' ||
+            typeof sched.flowSlug !== 'string' ||
+            sched.enabled === false ||
+            desiredFlowSlugSet.has(sched.flowSlug)
+          ) {
+            continue;
+          }
+          const prior = priorSchedulesBySlug.get(sched.slug);
+          let changed = !prior || prior.enabled === false;
+          if (!changed) {
+            try {
+              changed = canonicalizeJson(prior) !== canonicalizeJson(sched);
+            } catch {
+              changed = true;
             }
           }
-          await client.query(`UPDATE fl_flows SET status='inactive',error_flow_id=NULL,updated_at=now() WHERE id = ANY($1::text[]) AND status='active'`, [prunedIds]);
-          await client.query(`UPDATE fl_trigger_subscriptions SET enabled=FALSE,updated_at=now() WHERE flow_id = ANY($1::text[]) AND enabled=TRUE`, [prunedIds]);
+          if (changed) changedScheduleTargetSlugs.add(sched.flowSlug);
         }
       }
-      const pollOps = await syncPollSchedules(client, identity.orgId);
-      scheduleOps = mergeSchedulePlans(scheduleOps, pollOps);
-      await enqueueScheduleOutbox(client, identity.orgId, scheduleOps);
-      ownedConfigScheduleIds = await collectOwnedConfigSchedules(client, scheduleOps);
-      await client.query(`INSERT INTO fl_config_revisions (id,org_id,revision,plan_hash,content_sha256,snapshot_json,applied_by,applied_at) VALUES ($1,$2,$3,$4,$5,$6,$7,GREATEST(clock_timestamp(),COALESCE((SELECT MAX(applied_at) + interval '1 microsecond' FROM fl_config_revisions),'-infinity'::timestamptz)))`, [randomUUID(), identity.orgId, plan.after_revision, plan.plan_hash, plan.after_content_sha256, JSON.stringify(plan.effective_resources), identity.actorId]);
-      await recordAuditEvent(client, { orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'admin', action: 'config.applied', resourceType: 'config_revision', resourceId: plan.after_revision, summary: `Applied config revision ${plan.after_revision}`, metadata: { plan_hash: plan.plan_hash, operations: plan.operations.length, prune: body.prune === true } });
-      return plan;
-    }).catch((err: unknown) => {
-      if (errorFlowFailure && err instanceof Error && err.message === 'ROLLBACK_ERROR_FLOW') return errorFlowFailure;
-      throw err;
-    });
+      const slugsToLoad = new Set<string>(referencedExistingSlugs);
+      if (body.prune !== true && strictHttpActivation) {
+        const legacyTargets = await client.query<{ schedule_id: string; flow_slug: string }>(
+          `SELECT s.schedule_id, f.slug AS flow_slug
+           FROM fl_trigger_subscriptions s
+           JOIN fl_flows f ON f.org_id = s.org_id AND f.id = s.flow_id
+           WHERE s.schedule_id IS NOT NULL
+             AND s.trigger_kind = 'schedule'
+             AND s.enabled = TRUE
+             AND f.status = 'active'
+             AND (s.filter_ast IS NULL OR COALESCE((s.filter_ast->>'actionVersion')::int, 0) < $1)`,
+          [effectiveScheduleActionVersion],
+        );
+        for (const row of legacyTargets.rows) {
+          if (isEffectiveLegacyRepair(row) && !desiredFlowSlugSet.has(row.flow_slug)) {
+            slugsToLoad.add(row.flow_slug);
+          }
+        }
+        const legacyPollTargets = await client.query<{ schedule_id: string; flow_slug: string }>(
+          `SELECT s.schedule_id, f.slug AS flow_slug
+           FROM fl_trigger_subscriptions s
+           JOIN fl_flows f ON f.org_id = s.org_id AND f.id = s.flow_id
+           WHERE s.schedule_id IS NOT NULL
+             AND s.trigger_kind = 'poll'
+             AND s.enabled = TRUE
+             AND f.status = 'active'
+             AND (s.filter_ast IS NULL OR COALESCE((s.filter_ast->>'actionVersion')::int, 0) < $1)`,
+          [effectivePollActionVersion],
+        );
+        for (const row of legacyPollTargets.rows) {
+          if (!desiredFlowSlugSet.has(row.flow_slug)) {
+            slugsToLoad.add(row.flow_slug);
+          }
+        }
+      }
+      if (slugsToLoad.size === 0) return { flows: out, changedScheduleTargetSlugs };
+      const rows = await client.query<{ slug: string; definition_json: ObjectValue }>(
+        `SELECT f.slug, v.definition_json
+         FROM fl_flows f
+         JOIN fl_flow_versions v ON v.org_id = f.org_id AND v.id = f.active_version_id
+         WHERE f.status = 'active' AND f.slug = ANY($1::text[])
+         ORDER BY f.slug`,
+        [[...slugsToLoad]],
+      );
+      for (const row of rows.rows) {
+        out.set(row.slug, {
+          definition: row.definition_json,
+          sha256: sha256Hex(canonicalizeJson(row.definition_json)),
+        });
+      }
+      return { flows: out, changedScheduleTargetSlugs };
+    };
+    const initialPreload =
+      body.prune !== true
+        ? await withOrgTx(deps.pool, identity.orgId, loadReferencedExistingFlows)
+        : {
+            flows: new Map<string, { definition: ObjectValue; sha256: string }>(),
+            changedScheduleTargetSlugs: new Set<string>(),
+          };
+    let preloadedReferenced = initialPreload.flows;
+    let preloadedChangedScheduleSlugs = initialPreload.changedScheduleTargetSlugs;
+    let result:
+      | (ReturnType<typeof planApply> & { warnings?: Array<{ rule: string; path: string; message: string }> })
+      | { ok: false; conflict: false; code: 'VALIDATION_ERROR'; error: string; findings: Array<{ rule: string; severity: 'error'; path: string; message: string }> }
+      | { ok: false; conflict: true; code: 'CONFIG_TARGET_FLOW_CHANGED'; error: string }
+      | { retryDiscovery: true }
+      | { retryReferenced: { flows: Map<string, { definition: ObjectValue; sha256: string }>; changedScheduleTargetSlugs: Set<string> } }
+      | null = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const explicitReferencedDefs: unknown[] = [];
+      const legacyOnlyReferencedBySlug = new Map<string, ObjectValue>();
+      for (const [slug, entry] of preloadedReferenced) {
+        if (preloadedChangedScheduleSlugs.has(slug)) {
+          explicitReferencedDefs.push(entry.definition);
+        } else {
+          legacyOnlyReferencedBySlug.set(slug, entry.definition);
+        }
+      }
+      const requiredBaseDefs: unknown[] = [...desiredFlows, ...explicitReferencedDefs];
+      const requiredSubflows = await loadExternalSubflowsForDefinitions(identity.orgId, requiredBaseDefs);
+      const strictBaseDefs = strictHttpActivation
+        ? requiredBaseDefs
+        : requiredBaseDefs.filter(def => object(def) && definitionRequiresV2Bridge(def, requiredSubflows));
+      const strictSubflows = strictHttpActivation
+        ? requiredSubflows
+        : strictBaseDefs.length > 0
+          ? await loadExternalSubflowsForDefinitions(identity.orgId, strictBaseDefs)
+          : {};
+      const requiredDefsToValidate: unknown[] = [...strictBaseDefs, ...Object.values(strictSubflows)];
+      const resolvedConfig =
+        strictBaseDefs.length > 0
+          ? await resolveValidatorForDefinitions(identity.orgId, requiredDefsToValidate, strictSubflows, { forceStrict: true })
+          : {
+              ok: true as const,
+              validator: makeLegacyMainValidator(),
+              capturedGenerations: new Map<string, CapturedDiscoveryGen>(),
+            };
+      if (!resolvedConfig.ok) return resolvedConfig.errorResponse;
+      const legacyMainConfigValidator = makeLegacyMainValidator();
+      const configValidator: FlowValidatorPort = strictHttpActivation
+        ? resolvedConfig.validator
+        : {
+            validateFlow(def: unknown) {
+              if (object(def) && definitionRequiresV2Bridge(def, requiredSubflows)) {
+                return resolvedConfig.validator.validateFlow(def);
+              }
+              return legacyMainConfigValidator.validateFlow(def);
+            },
+          };
+      const legacyValidatorBySlug = new Map<
+        string,
+        {
+          validator: FlowValidatorPort;
+          subflows: Record<string, ObjectValue>;
+          capturedGenerations: ReadonlyMap<string, CapturedDiscoveryGen>;
+        }
+      >();
+      const legacyDiscoveryFailedSlugs = new Set<string>();
+      for (const [slug, def] of legacyOnlyReferencedBySlug) {
+        const subMap = await loadExternalSubflowsForDefinitions(identity.orgId, [def]);
+        const resolvedLegacy = await resolveValidatorForDefinitions(identity.orgId, [def, ...Object.values(subMap)], subMap, { forceStrict: true });
+        if (resolvedLegacy.ok) {
+          legacyValidatorBySlug.set(slug, {
+            validator: resolvedLegacy.validator,
+            subflows: subMap,
+            capturedGenerations: resolvedLegacy.capturedGenerations,
+          });
+        } else {
+          legacyDiscoveryFailedSlugs.add(slug);
+        }
+      }
+      errorFlowFailure = null;
+      scheduleOps = { toSync: [], toDelete: [] };
+      ownedConfigScheduleIds = undefined;
+      result = await withOrgTx(deps.pool, identity.orgId, async (client) => {
+        await client.query("SELECT pg_advisory_xact_lock(hashtextextended('flows-config:' || $1, 0))", [identity.orgId]);
+        assertCapturedGenerationsCurrent(resolvedConfig.capturedGenerations);
+        const current = await currentResources(client);
+        const legacySubsRes = strictHttpActivation
+          ? await client.query<{ schedule_id: string; flow_slug: string }>(
+              `SELECT s.schedule_id, f.slug AS flow_slug
+               FROM fl_trigger_subscriptions s
+               JOIN fl_flows f ON f.org_id = s.org_id AND f.id = s.flow_id
+               WHERE s.schedule_id IS NOT NULL
+                 AND s.trigger_kind = 'schedule'
+                 AND s.enabled = TRUE
+                 AND f.status = 'active'
+                 AND (s.filter_ast IS NULL OR COALESCE((s.filter_ast->>'actionVersion')::int, 0) < $1)`,
+              [effectiveScheduleActionVersion],
+            )
+          : { rows: [] as Array<{ schedule_id: string; flow_slug: string }> };
+        const legacyPollsRes = strictHttpActivation
+          ? await client.query<{ schedule_id: string; flow_slug: string }>(
+              `SELECT s.schedule_id, f.slug AS flow_slug
+               FROM fl_trigger_subscriptions s
+               JOIN fl_flows f ON f.org_id = s.org_id AND f.id = s.flow_id
+               WHERE s.schedule_id IS NOT NULL
+                 AND s.trigger_kind = 'poll'
+                 AND s.enabled = TRUE
+                 AND f.status = 'active'
+                 AND (s.filter_ast IS NULL OR COALESCE((s.filter_ast->>'actionVersion')::int, 0) < $1)`,
+              [effectivePollActionVersion],
+            )
+          : { rows: [] as Array<{ schedule_id: string; flow_slug: string }> };
+        assertCapturedGenerationsCurrent(resolvedConfig.capturedGenerations);
+        const effectiveLegacyRepairRows = legacySubsRes.rows.filter(isEffectiveLegacyRepair);
+        const legacyRepairSlugs = new Set<string>(effectiveLegacyRepairRows.map(r => r.flow_slug));
+        const allTargetExistingSlugs = new Set<string>(referencedExistingSlugs);
+        if (body.prune !== true) {
+          for (const slug of legacyRepairSlugs) {
+            if (!desiredFlowSlugSet.has(slug)) allTargetExistingSlugs.add(slug);
+          }
+          for (const row of legacyPollsRes.rows) {
+            if (!desiredFlowSlugSet.has(row.flow_slug)) allTargetExistingSlugs.add(row.flow_slug);
+          }
+        }
+        const strictlyValidatedConfigSlugs = new Set<string>(desiredFlowSlugSet);
+        const skipLegacyUpgradeScheduleIds = new Set<string>();
+        const skipLegacyUpgradePollScheduleIds = new Set<string>();
+        const legacyRepairWarnings: Array<{ rule: string; path: string; message: string }> = [];
+        const repairCapturedGenerations = new Map<string, CapturedDiscoveryGen>();
+        const addRepairGenerations = (gens: ReadonlyMap<string, CapturedDiscoveryGen>) => {
+          for (const [k, v] of gens) {
+            const configGen = resolvedConfig.capturedGenerations.get(k);
+            if (configGen && configGen.gen !== v.gen) {
+              throw new DiscoverySupersededError();
+            }
+            const prior = repairCapturedGenerations.get(k);
+            if (prior && prior.gen !== v.gen) {
+              throw new DiscoverySupersededError();
+            }
+            repairCapturedGenerations.set(k, v);
+          }
+        };
+        if (allTargetExistingSlugs.size > 0) {
+          const currentBySlug = new Map<string, { definition: ObjectValue; sha256: string }>();
+          for (const fl of current.flows) {
+            if (object(fl) && typeof fl.slug === 'string' && allTargetExistingSlugs.has(fl.slug)) {
+              currentBySlug.set(fl.slug, {
+                definition: fl,
+                sha256: sha256Hex(canonicalizeJson(fl)),
+              });
+            }
+          }
+          const currentSchedulesBySlug = new Map<string, Record<string, unknown>>();
+          for (const sched of current.schedules ?? []) {
+            if (object(sched) && typeof sched.slug === 'string') {
+              currentSchedulesBySlug.set(sched.slug, sched);
+            }
+          }
+          const explicitActivatedSlugs = new Set<string>();
+          for (const sched of desiredSchedules) {
+            if (
+              !object(sched) ||
+              typeof sched.slug !== 'string' ||
+              typeof sched.flowSlug !== 'string' ||
+              sched.enabled === false ||
+              !allTargetExistingSlugs.has(sched.flowSlug)
+            ) {
+              continue;
+            }
+            const prior = currentSchedulesBySlug.get(sched.slug);
+            let scheduleChanged = !prior || prior.enabled === false;
+            if (!scheduleChanged) {
+              try {
+                scheduleChanged = canonicalizeJson(prior) !== canonicalizeJson(sched);
+              } catch {
+                scheduleChanged = true;
+              }
+            }
+            if (scheduleChanged) {
+              explicitActivatedSlugs.add(sched.flowSlug);
+            }
+          }
+          let changed = currentBySlug.size !== preloadedReferenced.size;
+          if (!changed) {
+            for (const [slug, cur] of currentBySlug) {
+              if (preloadedReferenced.get(slug)?.sha256 !== cur.sha256) {
+                changed = true;
+                break;
+              }
+            }
+          }
+          if (!changed) {
+            for (const slug of explicitActivatedSlugs) {
+              if (!preloadedChangedScheduleSlugs.has(slug)) {
+                changed = true;
+                break;
+              }
+            }
+          }
+          if (changed) {
+            return { retryReferenced: { flows: currentBySlug, changedScheduleTargetSlugs: explicitActivatedSlugs } };
+          }
+          const targetFindings: Array<{ rule: string; severity: 'error'; path: string; message: string }> = [];
+          for (const flowSlug of explicitActivatedSlugs) {
+            strictlyValidatedConfigSlugs.add(flowSlug);
+            const entry = currentBySlug.get(flowSlug);
+            if (!entry) {
+              targetFindings.push({
+                rule: 'CONFIG_SCHEDULE_FLOW',
+                severity: 'error',
+                path: '$.resources.schedules',
+                message: 'Schedule references an unknown flow',
+              });
+              continue;
+            }
+            const checked = configValidator.validateFlow(entry.definition);
+            if (!checked.ok) {
+              let added = false;
+              for (const finding of checked.findings) {
+                if (finding.severity === 'error') {
+                  added = true;
+                  targetFindings.push({
+                    rule: finding.rule,
+                    severity: 'error',
+                    path: `$.resources.flows.${flowSlug}${finding.path.startsWith('$') ? finding.path.slice(1) : `.${finding.path}`}`,
+                    message: finding.message,
+                  });
+                }
+              }
+              if (!added) {
+                targetFindings.push({
+                  rule: 'FLOW_VALIDATOR_REJECTED',
+                  severity: 'error',
+                  path: `$.resources.flows.${flowSlug}`,
+                  message: `Target flow "${flowSlug}" failed live validation`,
+                });
+              }
+            }
+          }
+          if (targetFindings.length > 0) {
+            return {
+              ok: false as const,
+              conflict: false as const,
+              code: 'VALIDATION_ERROR' as const,
+              error: 'Target flow referenced by schedule failed live validation',
+              findings: targetFindings,
+            };
+          }
+          for (const row of effectiveLegacyRepairRows) {
+            if (desiredFlowSlugSet.has(row.flow_slug) || explicitActivatedSlugs.has(row.flow_slug)) continue;
+            const entry = currentBySlug.get(row.flow_slug);
+            if (!entry || legacyDiscoveryFailedSlugs.has(row.flow_slug)) {
+              skipLegacyUpgradeScheduleIds.add(row.schedule_id);
+              legacyRepairWarnings.push({
+                rule: 'LEGACY_SCHEDULE_REPAIR_SKIPPED',
+                path: `$.resources.schedules.${row.schedule_id}`,
+                message: `Skipped upgrading unchanged legacy schedule "${row.schedule_id}" because live discovery for flow "${row.flow_slug}" was unavailable.`,
+              });
+              continue;
+            }
+            const legacyEntry = legacyValidatorBySlug.get(row.flow_slug);
+            const legacyVal = legacyEntry?.validator ?? configValidator;
+            const checked = legacyVal.validateFlow(entry.definition);
+            const legacySubCheck = legacyEntry
+              ? validateExternalSubflows(legacyVal, legacyEntry.subflows)
+              : { ok: true as const };
+            if (!checked.ok || !legacySubCheck.ok) {
+              skipLegacyUpgradeScheduleIds.add(row.schedule_id);
+              legacyRepairWarnings.push({
+                rule: 'LEGACY_SCHEDULE_REPAIR_SKIPPED',
+                path: `$.resources.schedules.${row.schedule_id}`,
+                message: `Skipped upgrading unchanged legacy schedule "${row.schedule_id}" because flow "${row.flow_slug}" did not pass strict validation.`,
+              });
+            } else {
+              if (legacyEntry) addRepairGenerations(legacyEntry.capturedGenerations);
+              strictlyValidatedConfigSlugs.add(row.flow_slug);
+            }
+          }
+          for (const row of legacyPollsRes.rows) {
+            if (desiredFlowSlugSet.has(row.flow_slug)) continue;
+            const entry = currentBySlug.get(row.flow_slug);
+            if (!entry || legacyDiscoveryFailedSlugs.has(row.flow_slug)) {
+              skipLegacyUpgradePollScheduleIds.add(row.schedule_id);
+              legacyRepairWarnings.push({
+                rule: 'LEGACY_POLL_REPAIR_SKIPPED',
+                path: `$.resources.flows.${row.flow_slug}.trigger`,
+                message: `Skipped upgrading unchanged legacy poll "${row.schedule_id}" because live discovery for flow "${row.flow_slug}" was unavailable.`,
+              });
+              continue;
+            }
+            const legacyEntry = legacyValidatorBySlug.get(row.flow_slug);
+            const legacyVal = legacyEntry?.validator ?? configValidator;
+            const checked = legacyVal.validateFlow(entry.definition);
+            const legacySubCheck = legacyEntry
+              ? validateExternalSubflows(legacyVal, legacyEntry.subflows)
+              : { ok: true as const };
+            if (!checked.ok || !legacySubCheck.ok) {
+              skipLegacyUpgradePollScheduleIds.add(row.schedule_id);
+              legacyRepairWarnings.push({
+                rule: 'LEGACY_POLL_REPAIR_SKIPPED',
+                path: `$.resources.flows.${row.flow_slug}.trigger`,
+                message: `Skipped upgrading unchanged legacy poll "${row.schedule_id}" because flow "${row.flow_slug}" did not pass strict validation.`,
+              });
+            } else {
+              if (legacyEntry) addRepairGenerations(legacyEntry.capturedGenerations);
+              strictlyValidatedConfigSlugs.add(row.flow_slug);
+            }
+          }
+        }
+        const subflowCheck = validateExternalSubflows(resolvedConfig.validator, strictSubflows);
+        if (!subflowCheck.ok) {
+          return {
+            ok: false as const,
+            conflict: false as const,
+            code: 'VALIDATION_ERROR' as const,
+            error: 'Referenced subflow failed live validation',
+            findings: subflowCheck.findings,
+          };
+        }
+        assertCapturedGenerationsCurrent(resolvedConfig.capturedGenerations);
+        assertCapturedGenerationsCurrent(repairCapturedGenerations);
+        const plan = planApply(current, desired, { dryRun, prune: body.prune === true, expectedPlanHash: typeof body.plan_hash === 'string' ? body.plan_hash : undefined, expectedRevision: typeof body.expected_revision === 'string' ? body.expected_revision : undefined, validator: configValidator });
+        assertCapturedGenerationsCurrent(resolvedConfig.capturedGenerations);
+        assertCapturedGenerationsCurrent(repairCapturedGenerations);
+        const planWithWarnings =
+          legacyRepairWarnings.length > 0 ? { ...plan, warnings: legacyRepairWarnings } : plan;
+        if (!plan.ok || dryRun) return planWithWarnings;
+        if (!plan.has_changes) {
+          const hasRegularRepair = effectiveLegacyRepairRows.some(r => !skipLegacyUpgradeScheduleIds.has(r.schedule_id));
+          if (hasRegularRepair) {
+            scheduleOps = await syncSchedules(client, identity.orgId, plan.effective_resources.schedules ?? [], undefined, {
+              actionVersion: effectiveScheduleActionVersion,
+              markStrict: strictHttpActivation,
+              skipLegacyUpgradeScheduleIds,
+            });
+          }
+          const hasPollRepair = legacyPollsRes.rows.some(r => !skipLegacyUpgradePollScheduleIds.has(r.schedule_id));
+          if (hasPollRepair) {
+            const pollOps = await syncPollSchedules(client, identity.orgId, undefined, {
+              actionVersion: effectivePollActionVersion,
+              markStrict: strictHttpActivation,
+              skipLegacyUpgradeScheduleIds: skipLegacyUpgradePollScheduleIds,
+            });
+            scheduleOps = mergeSchedulePlans(scheduleOps, pollOps);
+          }
+          if (scheduleOps.toSync.length > 0 || scheduleOps.toDelete.length > 0) {
+            await enqueueScheduleOutbox(client, identity.orgId, scheduleOps);
+          }
+          ownedConfigScheduleIds = await collectOwnedConfigSchedules(client, scheduleOps);
+          assertCapturedGenerationsCurrent(resolvedConfig.capturedGenerations);
+          assertCapturedGenerationsCurrent(repairCapturedGenerations);
+          return planWithWarnings;
+        }
+        for (const flow of plan.effective_resources.flows) {
+          if (!object(flow)) throw new Error('Invalid effective flow');
+          const flowSubflows = await resolveSubflowSnapshots(client, flow);
+          const flowRequiresV2 = definitionRequiresV2Bridge(flow, flowSubflows);
+          const shouldMarkStrict =
+            (strictHttpActivation &&
+              typeof flow.slug === 'string' &&
+              strictlyValidatedConfigSlugs.has(flow.slug)) ||
+            flowRequiresV2;
+          await publishDefinition(client, identity.orgId, identity.actorId, flow, shouldMarkStrict);
+        }
+        for (const flow of plan.effective_resources.flows) {
+          if (!object(flow) || typeof flow.slug !== 'string') throw new Error('Invalid effective flow');
+          const resolved = await resolveErrorFlowId(client, flow.slug, flow);
+          if (!resolved.ok) {
+            errorFlowFailure = { ok: false, conflict: false, code: 'VALIDATION_ERROR', error: resolved.error, findings: [{ rule: 'ERROR_FLOW_REF', severity: 'error', path: `$.resources.flows.${flow.slug}.errorFlowSlug`, message: resolved.error }] };
+            throw new Error('ROLLBACK_ERROR_FLOW');
+          }
+          await client.query('UPDATE fl_flows SET error_flow_id=$2,updated_at=now() WHERE slug=$1', [flow.slug, resolved.errorFlowId]);
+        }
+        scheduleOps = await syncSchedules(client, identity.orgId, plan.effective_resources.schedules ?? [], undefined, {
+          actionVersion: effectiveScheduleActionVersion,
+          markStrict: strictHttpActivation,
+          skipLegacyUpgradeScheduleIds,
+        });
+        if (body.prune === true) {
+          const slugs = plan.effective_resources.flows.map((flow) => { if (!object(flow) || typeof flow.slug !== 'string') throw new Error('Invalid effective flow slug'); return flow.slug; });
+          const locked = await client.query<{ id: string }>('SELECT id FROM fl_flows WHERE NOT (slug = ANY($1::text[])) ORDER BY id FOR UPDATE', [slugs]);
+          const prunedIds = locked.rows.map(row => row.id);
+          if (prunedIds.length > 0) {
+            const prunedSchedules = await client.query<{ schedule_id: string; flow_id: string }>('SELECT DISTINCT schedule_id, flow_id FROM fl_trigger_subscriptions WHERE flow_id = ANY($1::text[]) AND schedule_id IS NOT NULL AND enabled=TRUE', [prunedIds]);
+            for (const row of prunedSchedules.rows) {
+              if (!scheduleOps.toDelete.some(del => del.scheduleId === row.schedule_id)) {
+                scheduleOps.toDelete.push({ scheduleId: row.schedule_id, ownerFlowId: row.flow_id });
+              }
+            }
+            await client.query(`UPDATE fl_flows SET status='inactive',error_flow_id=NULL,updated_at=now() WHERE id = ANY($1::text[]) AND status='active'`, [prunedIds]);
+            await client.query(`UPDATE fl_trigger_subscriptions SET enabled=FALSE,updated_at=now() WHERE flow_id = ANY($1::text[]) AND enabled=TRUE`, [prunedIds]);
+          }
+        }
+        const pollOps = await syncPollSchedules(client, identity.orgId, undefined, {
+          actionVersion: effectivePollActionVersion,
+          markStrict: strictHttpActivation,
+          skipLegacyUpgradeScheduleIds: skipLegacyUpgradePollScheduleIds,
+        });
+        scheduleOps = mergeSchedulePlans(scheduleOps, pollOps);
+        await enqueueScheduleOutbox(client, identity.orgId, scheduleOps);
+        ownedConfigScheduleIds = await collectOwnedConfigSchedules(client, scheduleOps);
+        await client.query(`INSERT INTO fl_config_revisions (id,org_id,revision,plan_hash,content_sha256,snapshot_json,applied_by,applied_at) VALUES ($1,$2,$3,$4,$5,$6,$7,GREATEST(clock_timestamp(),COALESCE((SELECT MAX(applied_at) + interval '1 microsecond' FROM fl_config_revisions),'-infinity'::timestamptz)))`, [randomUUID(), identity.orgId, plan.after_revision, plan.plan_hash, plan.after_content_sha256, JSON.stringify(plan.effective_resources), identity.actorId]);
+        await recordAuditEvent(client, { orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'admin', action: 'config.applied', resourceType: 'config_revision', resourceId: plan.after_revision, summary: `Applied config revision ${plan.after_revision}`, metadata: { plan_hash: plan.plan_hash, operations: plan.operations.length, prune: body.prune === true } });
+        assertCapturedGenerationsCurrent(resolvedConfig.capturedGenerations);
+        assertCapturedGenerationsCurrent(repairCapturedGenerations);
+        return planWithWarnings;
+      }).catch((err: unknown) => {
+        if (err instanceof DiscoverySupersededError) return { retryDiscovery: true as const };
+        if (errorFlowFailure && err instanceof Error && err.message === 'ROLLBACK_ERROR_FLOW') return errorFlowFailure;
+        throw err;
+      });
+      if (result && 'retryDiscovery' in result) {
+        continue;
+      }
+      if (result && 'retryReferenced' in result) {
+        preloadedReferenced = result.retryReferenced.flows;
+        preloadedChangedScheduleSlugs = result.retryReferenced.changedScheduleTargetSlugs;
+        continue;
+      }
+      break;
+    }
+    if (result && 'retryDiscovery' in result) {
+      return c.json({ ok: false, error: 'connect_discovery_superseded' }, 503);
+    }
+    if (!result || 'retryReferenced' in result) {
+      return c.json({ ok: false, conflict: true, code: 'CONFIG_TARGET_FLOW_CHANGED', error: 'Target flow changed during validation' }, 409);
+    }
     if (!result.ok) return c.json(result, result.conflict ? 409 : 422);
     if (!dryRun) {
       await drainScheduleOutbox(identity.orgId, ownedConfigScheduleIds);
@@ -1910,7 +3914,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       readonly flowVersionId?: string;
       readonly expectedRevision?: number;
       readonly requirePollTrigger?: boolean;
-      readonly preloaded?: { flow: { id: string; slug: string; active_version_id: string; definition_json: ObjectValue }; subflows: Record<string, ObjectValue>; cursor: string | null; revision: number };
+      readonly preloaded?: { flow: { id: string; slug: string; active_version_id: string; definition_json: ObjectValue; version_created_at?: unknown; strict_http_marker?: boolean }; subflows: Record<string, ObjectValue>; cursor: string | null; revision: number };
     },
   ): Promise<PollAdmitResult> => {
     if (items.length > 100) return { kind: 'invalid', message: 'Poll batch exceeds 100 item limit' };
@@ -1924,8 +3928,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       return { kind: 'invalid', message: 'Invalid nextCursor' };
     }
     const state = options?.preloaded ?? await withOrgTx(deps.pool, orgId, async client => {
-      const flow = await client.query<{ id: string; slug: string; active_version_id: string; definition_json: ObjectValue }>(
-        "SELECT f.id,f.slug,f.active_version_id,v.definition_json FROM fl_flows f JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=f.active_version_id WHERE f.slug=$1 AND f.status='active'",
+      const flow = await client.query<{ id: string; slug: string; active_version_id: string; definition_json: ObjectValue; version_created_at?: unknown }>(
+        "SELECT f.id,f.slug,f.active_version_id,v.definition_json,v.published_at AS version_created_at FROM fl_flows f JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=f.active_version_id WHERE f.slug=$1 AND f.status='active'",
         [flowSlug],
       );
       if (!flow.rows[0]) return null;
@@ -1934,9 +3938,10 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         if (!object(trig) || trig.type !== 'poll') return null;
       }
       const subflows = await resolveSubflowSnapshots(client, flow.rows[0].definition_json);
+      const strictMarker = await hasStrictHttpV1Marker(client, flow.rows[0].active_version_id);
       const cursorRow = await client.query<{ value_json: unknown }>("SELECT value_json FROM fl_state_kv WHERE namespace='poll_cursor' AND key=$1", [pollCursorKey(flowSlug, flow.rows[0].definition_json)]);
       const parsed = parsePollCursorRow(cursorRow.rows[0]?.value_json);
-      return { flow: flow.rows[0], subflows, cursor: parsed.cursor, revision: parsed.revision };
+      return { flow: { ...flow.rows[0], strict_http_marker: strictMarker }, subflows, cursor: parsed.cursor, revision: parsed.revision };
     });
     if (!state) return { kind: 'not_found' };
     const sourceScope = computePollSourceScope(state.flow.definition_json);
@@ -2053,6 +4058,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       readonly versionId: string;
       readonly definition: ObjectValue;
       readonly subflows: Record<string, ObjectValue>;
+      readonly versionCreatedAt?: unknown;
+      readonly strictMarker: boolean;
       readonly payload: ObjectValue;
       readonly person: string | undefined;
       readonly cancel: boolean;
@@ -2308,16 +4315,18 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             .map(x => x.row.flow_version_id)
             .filter(vid => vid !== state.flow.active_version_id),
         )];
-        const versionDefs = new Map<string, { definition: ObjectValue; subflows: Record<string, ObjectValue> }>();
+        const versionDefs = new Map<string, { definition: ObjectValue; subflows: Record<string, ObjectValue>; versionCreatedAt?: unknown; strictMarker: boolean }>();
         if (extraVersionIds.length > 0) {
-          const pinnedRes = await client.query<{ id: string; definition_json: ObjectValue }>(
-            'SELECT id, definition_json FROM fl_flow_versions WHERE flow_id=$1 AND id = ANY($2::text[])',
+          const pinnedRes = await client.query<{ id: string; definition_json: ObjectValue; published_at?: unknown }>(
+            'SELECT id, definition_json, published_at FROM fl_flow_versions WHERE flow_id=$1 AND id = ANY($2::text[])',
             [state.flow.id, extraVersionIds],
           );
           for (const pr of pinnedRes.rows) {
             versionDefs.set(pr.id, {
               definition: pr.definition_json,
               subflows: await resolveSubflowSnapshots(client, pr.definition_json),
+              versionCreatedAt: pr.published_at,
+              strictMarker: await hasStrictHttpV1Marker(client, pr.id),
             });
           }
         }
@@ -2325,8 +4334,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         const claimed: ClaimedPollItem[] = finalClaimed.map(({ candidate, row }) => {
           const storedPayload = object(row.trigger_payload_json) ? row.trigger_payload_json : candidate.item.payload;
           const pinned = row.flow_version_id === state.flow.active_version_id
-            ? { definition: state.flow.definition_json, subflows: state.subflows }
-            : (versionDefs.get(row.flow_version_id) ?? { definition: state.flow.definition_json, subflows: state.subflows });
+            ? { definition: state.flow.definition_json, subflows: state.subflows, versionCreatedAt: state.flow.version_created_at, strictMarker: state.flow.strict_http_marker === true }
+            : (versionDefs.get(row.flow_version_id) ?? { definition: state.flow.definition_json, subflows: state.subflows, versionCreatedAt: state.flow.version_created_at, strictMarker: state.flow.strict_http_marker === true });
           return {
             entry: candidate,
             id: row.id,
@@ -2334,6 +4343,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             versionId: row.flow_version_id,
             definition: pinned.definition,
             subflows: pinned.subflows,
+            versionCreatedAt: pinned.versionCreatedAt,
+            strictMarker: pinned.strictMarker,
             payload: storedPayload,
             person: row.person_key ?? personKey(storedPayload),
             cancel: row.cancel_on_withdrawal,
@@ -2393,6 +4404,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                 event: claimed.payload,
                 ...(claimed.person ? { personKey: claimed.person } : {}),
                 cancelOnWithdrawal: claimed.cancel,
+                strictHttpV1: resolveStrictHttpV1(claimed.definition, claimed.subflows, claimed.versionCreatedAt, claimed.strictMarker),
               });
               if (run.workflowId !== claimed.entry.workflowId || !nonempty(run.runId)) {
                 throw new Error('Invalid workflow starter result');
@@ -2619,15 +4631,16 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     }
     const flowSlug = c.req.param('flowSlug');
     const state = await withOrgTx(deps.pool, identity.orgId, async client => {
-      const flow = await client.query<{ id: string; slug: string; active_version_id: string; definition_json: ObjectValue }>(
-        "SELECT f.id,f.slug,f.active_version_id,v.definition_json FROM fl_flows f JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=f.active_version_id WHERE f.slug=$1 AND f.status='active'",
+      const flow = await client.query<{ id: string; slug: string; active_version_id: string; definition_json: ObjectValue; version_created_at?: unknown }>(
+        "SELECT f.id,f.slug,f.active_version_id,v.definition_json,v.published_at AS version_created_at FROM fl_flows f JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=f.active_version_id WHERE f.slug=$1 AND f.status='active'",
         [flowSlug],
       );
       if (!flow.rows[0]) return null;
       const subflows = await resolveSubflowSnapshots(client, flow.rows[0].definition_json);
+      const strictMarker = await hasStrictHttpV1Marker(client, flow.rows[0].active_version_id);
       const cursorRow = await client.query<{ value_json: unknown }>("SELECT value_json FROM fl_state_kv WHERE namespace='poll_cursor' AND key=$1", [pollCursorKey(flowSlug, flow.rows[0].definition_json)]);
       const parsed = parsePollCursorRow(cursorRow.rows[0]?.value_json);
-      return { flow: flow.rows[0], subflows, cursor: parsed.cursor, revision: parsed.revision };
+      return { flow: { ...flow.rows[0], strict_http_marker: strictMarker }, subflows, cursor: parsed.cursor, revision: parsed.revision };
     });
     if (!state) return c.json({ ok: false, error: 'not_found' }, 404);
     let items: readonly PollSourceItem[];
@@ -2771,8 +4784,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const lookup = await lookupSubscriptionByTokenHash(deps.pool, tokenHash);
     if (!lookup) return noReferrerJson({ ok: false, error: 'unauthorized' }, 401);
     const flow = await withOrgTx(deps.pool, lookup.org_id, async client => {
-      const rows = await client.query<{ id: string; slug: string; version_id: string; definition_json: ObjectValue; webhook_secret_ref: string | null }>(
-        `SELECT f.id,f.slug,v.id AS version_id,v.definition_json,s.webhook_secret_ref
+      const rows = await client.query<{ id: string; slug: string; version_id: string; definition_json: ObjectValue; webhook_secret_ref: string | null; version_created_at?: unknown }>(
+        `SELECT f.id,f.slug,v.id AS version_id,v.definition_json,s.webhook_secret_ref,v.published_at AS version_created_at
          FROM fl_trigger_subscriptions s
          JOIN fl_flows f ON f.org_id=s.org_id AND f.id=s.flow_id
          JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=f.active_version_id
@@ -2781,7 +4794,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       );
       if (!rows.rows[0]) return null;
       const subflows = await resolveSubflowSnapshots(client, rows.rows[0].definition_json);
-      return { ...rows.rows[0], subflows };
+      const strictMarker = await hasStrictHttpV1Marker(client, rows.rows[0].version_id);
+      return { ...rows.rows[0], subflows, strictMarker };
     });
     if (!flow) return noReferrerJson({ ok: false, error: 'unauthorized' }, 401);
     const trigger = object(flow.definition_json.trigger) ? flow.definition_json.trigger : {};
@@ -2941,7 +4955,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         | { kind: 'duplicate' }
         | { kind: 'in_progress' }
         | { kind: 'unauthorized' }
-        | { kind: 'claimed'; id: string; attemptRunId: string; workflowId: string; eventId: string; versionId: string; definition: ObjectValue; subflows: Record<string, ObjectValue>; event: ObjectValue; personKey: string | undefined; cancel: boolean };
+        | { kind: 'claimed'; id: string; attemptRunId: string; workflowId: string; eventId: string; versionId: string; definition: ObjectValue; subflows: Record<string, ObjectValue>; versionCreatedAt?: unknown; strictMarker: boolean; event: ObjectValue; personKey: string | undefined; cancel: boolean };
       try {
         claimed = await withOrgTx(deps.pool, lookup.org_id, async client => {
           let resolvedEventId = defaultEventId;
@@ -2998,6 +5012,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
               versionId: flow.version_id,
               definition: flow.definition_json,
               subflows: flow.subflows,
+              versionCreatedAt: flow.version_created_at,
+              strictMarker: flow.strictMarker,
               event: eventPayload,
               personKey: derivedPersonKey,
               cancel: cancelOnWithdrawal(flow.definition_json),
@@ -3021,11 +5037,15 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
               const row = reclaimed.rows[0];
               let definition = flow.definition_json;
               let subflows = flow.subflows;
+              let versionCreatedAt = flow.version_created_at;
+              let strictMarker = flow.strictMarker;
               if (row.flow_version_id !== flow.version_id) {
-                const ver = await client.query<{ definition_json: ObjectValue }>('SELECT definition_json FROM fl_flow_versions WHERE id=$1', [row.flow_version_id]);
+                const ver = await client.query<{ definition_json: ObjectValue; published_at?: unknown }>('SELECT definition_json,published_at FROM fl_flow_versions WHERE id=$1', [row.flow_version_id]);
                 if (ver.rows[0]) {
                   definition = ver.rows[0].definition_json;
                   subflows = await resolveSubflowSnapshots(client, definition);
+                  versionCreatedAt = ver.rows[0].published_at;
+                  strictMarker = await hasStrictHttpV1Marker(client, row.flow_version_id);
                 }
               }
               if (row.prev_status === 'timed_out') {
@@ -3042,6 +5062,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                 versionId: row.flow_version_id,
                 definition,
                 subflows,
+                versionCreatedAt,
+                strictMarker,
                 event: object(row.trigger_payload_json) ? row.trigger_payload_json : eventPayload,
                 personKey: row.person_key ?? undefined,
                 cancel: Boolean(row.cancel_on_withdrawal),
@@ -3103,6 +5125,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         event: claimed.event,
         ...(claimed.personKey ? { personKey: claimed.personKey } : {}),
         cancelOnWithdrawal: claimed.cancel,
+        strictHttpV1: resolveStrictHttpV1(claimed.definition, claimed.subflows, claimed.versionCreatedAt, claimed.strictMarker),
       };
 
       const isSyncRun = hasRespondToWebhookNode(claimed.definition);
@@ -3310,10 +5333,11 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const raw = Buffer.from(await c.req.arrayBuffer()); const tokenHash = sha256Hex(c.req.param('token'));
     const lookup = await lookupSubscriptionByTokenHash(deps.pool, tokenHash); if (!lookup) return unauthorized();
     const flow = await withOrgTx(deps.pool, lookup.org_id, async client => {
-      const rows = await client.query<{ id: string; slug: string; version_id: string; definition_json: ObjectValue; webhook_secret_ref: string | null }>(`SELECT f.id,f.slug,v.id AS version_id,v.definition_json,s.webhook_secret_ref FROM fl_trigger_subscriptions s JOIN fl_flows f ON f.org_id=s.org_id AND f.id=s.flow_id JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=f.active_version_id WHERE s.id=$1 AND s.subscription_token_hash=$2 AND s.enabled AND s.trigger_kind='webhook' AND s.flow_version_id=f.active_version_id AND f.status='active'`, [lookup.subscription_id, tokenHash]);
+      const rows = await client.query<{ id: string; slug: string; version_id: string; definition_json: ObjectValue; webhook_secret_ref: string | null; version_created_at?: unknown }>(`SELECT f.id,f.slug,v.id AS version_id,v.definition_json,s.webhook_secret_ref,v.published_at AS version_created_at FROM fl_trigger_subscriptions s JOIN fl_flows f ON f.org_id=s.org_id AND f.id=s.flow_id JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=f.active_version_id WHERE s.id=$1 AND s.subscription_token_hash=$2 AND s.enabled AND s.trigger_kind='webhook' AND s.flow_version_id=f.active_version_id AND f.status='active'`, [lookup.subscription_id, tokenHash]);
       if (!rows.rows[0]) return null;
       const subflows = await resolveSubflowSnapshots(client, rows.rows[0].definition_json);
-      return { ...rows.rows[0], subflows };
+      const strictMarker = await hasStrictHttpV1Marker(client, rows.rows[0].version_id);
+      return { ...rows.rows[0], subflows, strictMarker };
     });
     if (!flow) return unauthorized();
     const webhookSignature = c.req.header('x-archway-signature');
@@ -3340,7 +5364,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     type WebhookClaimResult =
       | { kind: 'duplicate' }
       | { kind: 'in_progress' }
-      | { kind: 'claimed'; id: string; attemptRunId: string; versionId: string; definition: ObjectValue; subflows: Record<string, ObjectValue>; event: ObjectValue; personKey: string | undefined; cancel: boolean };
+      | { kind: 'claimed'; id: string; attemptRunId: string; versionId: string; definition: ObjectValue; subflows: Record<string, ObjectValue>; versionCreatedAt?: unknown; strictMarker: boolean; event: ObjectValue; personKey: string | undefined; cancel: boolean };
     let claimed: WebhookClaimResult;
     try {
       claimed = await withOrgTx(deps.pool, lookup.org_id, async client => {
@@ -3373,7 +5397,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         if (inserted.rows[0]) {
           if (isSyncDef(flow.definition_json) && !deps.workflowStarter.startSyncWebhook) throw new SyncWebhookUnavailable();
           await consumeQuota(client, lookup.org_id, now, inserted.rows[0].id, true);
-          return { kind: 'claimed' as const, id: inserted.rows[0].id, attemptRunId, versionId: flow.version_id, definition: flow.definition_json, subflows: flow.subflows, event: event as ObjectValue, personKey: personKey(event), cancel: cancelOnWithdrawal(flow.definition_json) };
+          return { kind: 'claimed' as const, id: inserted.rows[0].id, attemptRunId, versionId: flow.version_id, definition: flow.definition_json, subflows: flow.subflows, versionCreatedAt: flow.version_created_at, strictMarker: flow.strictMarker, event: event as ObjectValue, personKey: personKey(event), cancel: cancelOnWithdrawal(flow.definition_json) };
         }
         if (sigDigest) {
           const reclaimed = await client.query<{ id: string; flow_version_id: string; trigger_payload_json: ObjectValue; person_key: string | null; cancel_on_withdrawal: boolean; prev_status?: string | null }>(
@@ -3393,11 +5417,15 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             const row = reclaimed.rows[0];
             let definition = flow.definition_json;
             let subflows = flow.subflows;
+            let versionCreatedAt = flow.version_created_at;
+            let strictMarker = flow.strictMarker;
             if (row.flow_version_id !== flow.version_id) {
-              const ver = await client.query<{ definition_json: ObjectValue }>('SELECT definition_json FROM fl_flow_versions WHERE id=$1', [row.flow_version_id]);
+              const ver = await client.query<{ definition_json: ObjectValue; published_at?: unknown }>('SELECT definition_json,published_at FROM fl_flow_versions WHERE id=$1', [row.flow_version_id]);
               if (ver.rows[0]) {
                 definition = ver.rows[0].definition_json;
                 subflows = await resolveSubflowSnapshots(client, definition);
+                versionCreatedAt = ver.rows[0].published_at;
+                strictMarker = await hasStrictHttpV1Marker(client, row.flow_version_id);
               }
             }
             if (isSyncDef(definition) && !deps.workflowStarter.startSyncWebhook) throw new SyncWebhookUnavailable();
@@ -3406,7 +5434,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             } else if (row.prev_status !== 'pending') {
               await consumeQuota(client, lookup.org_id, now, row.id, true);
             }
-            return { kind: 'claimed' as const, id: row.id, attemptRunId, versionId: row.flow_version_id, definition, subflows, event: object(row.trigger_payload_json) ? row.trigger_payload_json : event as ObjectValue, personKey: row.person_key ?? undefined, cancel: Boolean(row.cancel_on_withdrawal) };
+            return { kind: 'claimed' as const, id: row.id, attemptRunId, versionId: row.flow_version_id, definition, subflows, versionCreatedAt, strictMarker, event: object(row.trigger_payload_json) ? row.trigger_payload_json : event as ObjectValue, personKey: row.person_key ?? undefined, cancel: Boolean(row.cancel_on_withdrawal) };
           }
           const activeSub = await client.query('SELECT 1 FROM fl_flows f JOIN fl_trigger_subscriptions s ON s.org_id=f.org_id AND s.flow_id=f.id AND s.flow_version_id=f.active_version_id WHERE f.id=$1 AND f.status=\'active\' AND s.id=$2 AND s.enabled AND s.subscription_token_hash=$3 AND f.active_version_id=$4', [flow.id, lookup.subscription_id, tokenHash, flow.version_id]);
           if (activeSub.rows[0]) throw new DuplicateWebhookClaim();
@@ -3456,7 +5484,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         await markGuardUncertain(client);
       }
     });
-    const request: StartWorkflowRequest = { workflowId, orgId: lookup.org_id, flowId: flow.id, flowSlug: flow.slug, flowVersionId: claimed.versionId, runRecordId: id, definition: claimed.definition, ...(Object.keys(claimed.subflows).length > 0 ? { subflows: claimed.subflows } : {}), triggerEventId: eventId, event: claimed.event, ...(claimed.personKey ? { personKey: claimed.personKey } : {}), cancelOnWithdrawal: claimed.cancel };
+    const request: StartWorkflowRequest = { workflowId, orgId: lookup.org_id, flowId: flow.id, flowSlug: flow.slug, flowVersionId: claimed.versionId, runRecordId: id, definition: claimed.definition, ...(Object.keys(claimed.subflows).length > 0 ? { subflows: claimed.subflows } : {}), triggerEventId: eventId, event: claimed.event, ...(claimed.personKey ? { personKey: claimed.personKey } : {}), cancelOnWithdrawal: claimed.cancel, strictHttpV1: resolveStrictHttpV1(claimed.definition, claimed.subflows, claimed.versionCreatedAt, claimed.strictMarker) };
     if (effectiveSync && deps.workflowStarter.startSyncWebhook) {
       let response: SyncWebhookResult;
       try {
@@ -3642,10 +5670,10 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           );
           const lockedFlow = flowRes.rows[0];
           if (!lockedFlow || lockedFlow.status !== 'active') return { kind: 'skipped' as const };
-          const activeVersionDef = lockedFlow.active_version_id
-            ? (await client.query<{ definition_json: ObjectValue }>('SELECT definition_json FROM fl_flow_versions WHERE flow_id=$1 AND id=$2', [lockedFlow.id, lockedFlow.active_version_id])).rows[0]?.definition_json ?? null
+          const activeVersionRow = lockedFlow.active_version_id
+            ? (await client.query<{ definition_json: ObjectValue; published_at?: unknown }>('SELECT definition_json,published_at FROM fl_flow_versions WHERE flow_id=$1 AND id=$2', [lockedFlow.id, lockedFlow.active_version_id])).rows[0] ?? null
             : null;
-          const flow = { ...lockedFlow, definition_json: activeVersionDef };
+          const flow = { ...lockedFlow, definition_json: activeVersionRow?.definition_json ?? null, version_created_at: activeVersionRow?.published_at };
           const workflowId = `${ingress.orgId}:${flow.slug}:${eventId}`;
           const existingRun = await client.query<{ id: string; flow_version_id: string; status: string }>('SELECT id,flow_version_id,status FROM fl_runs WHERE workflow_id=$1', [workflowId]);
           if (!existingRun.rows[0]) {
@@ -3689,16 +5717,20 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           }
           const effectiveVersionId = row.flow_version_id;
           let effectiveDefinition = effectiveVersionId === flow.active_version_id ? flow.definition_json : null;
+          let effectiveVersionCreatedAt = effectiveVersionId === flow.active_version_id ? flow.version_created_at : undefined;
           if (!effectiveDefinition) {
-            const pinned = await client.query<{ definition_json: ObjectValue }>('SELECT definition_json FROM fl_flow_versions WHERE flow_id=$1 AND id=$2', [flow.id, effectiveVersionId]);
+            const pinned = await client.query<{ definition_json: ObjectValue; published_at?: unknown }>('SELECT definition_json,published_at FROM fl_flow_versions WHERE flow_id=$1 AND id=$2', [flow.id, effectiveVersionId]);
             effectiveDefinition = pinned.rows[0]?.definition_json ?? null;
+            effectiveVersionCreatedAt = pinned.rows[0]?.published_at;
           }
           if (!effectiveDefinition) return { kind: 'skipped' as const };
           const storedEvent = object(row.trigger_payload_json) ? row.trigger_payload_json : event;
           const subflows = await resolveSubflowSnapshots(client, effectiveDefinition);
+          const strictMarker = await hasStrictHttpV1Marker(client, effectiveVersionId);
           return {
             kind: 'claimed' as const, id: row.id, attemptRunId, workflowId,
             flowId: flow.id, slug: flow.slug, versionId: effectiveVersionId, definition: effectiveDefinition, subflows,
+            versionCreatedAt: effectiveVersionCreatedAt, strictMarker,
             event: storedEvent, person: row.person_key ?? personKey(storedEvent), cancel: row.cancel_on_withdrawal,
           };
         });
@@ -3718,6 +5750,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           workflowId: claim.workflowId, orgId: ingress.orgId, runRecordId: claim.id,
           flowId: claim.flowId, flowSlug: claim.slug, flowVersionId: claim.versionId,
           definition: claim.definition, ...(Object.keys(claim.subflows).length > 0 ? { subflows: claim.subflows } : {}), triggerEventId: eventId, event: claim.event, ...(claim.person ? { personKey: claim.person } : {}), cancelOnWithdrawal: claim.cancel,
+          strictHttpV1: resolveStrictHttpV1(claim.definition, claim.subflows, claim.versionCreatedAt, claim.strictMarker),
         });
         if (run.workflowId !== claim.workflowId || !nonempty(run.runId)) throw new Error('Invalid workflow starter result');
       } catch (error) {
@@ -4460,15 +6493,113 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       const found = await lookupRun(client, c.req.param('runId'));
       const run = found.rows[0]; if (!run) return { kind: 'missing' as const };
       if (run.is_embedded_child === true) return { kind: 'embedded' as const };
-      const version = await client.query<{ definition_json: ObjectValue; slug: string }>('SELECT v.definition_json,f.slug FROM fl_flow_versions v JOIN fl_flows f ON f.org_id=v.org_id AND f.id=v.flow_id WHERE v.id=$1 AND v.flow_id=$2', [run.flow_version_id, run.flow_id]);
+      const childMarker = await client.query<{ key: string }>(
+        'SELECT key FROM fl_state_kv WHERE namespace=$1 AND key=$2',
+        [CHILD_SUBFLOW_RUN_NAMESPACE, run.id],
+      );
+      const legacyChildMatch =
+        childMarker.rows.length === 0 &&
+        typeof run.workflow_id === 'string' &&
+        run.workflow_id.endsWith(':subflow') &&
+        typeof run.trigger_event_id === 'string' &&
+        run.trigger_event_id.length > 0
+          ? await client.query<{ id: string }>(
+              "SELECT id FROM fl_runs WHERE id=$1 AND starts_with($2, workflow_id || ':') AND right($2, 8) = ':subflow' LIMIT 1",
+              [run.trigger_event_id, run.workflow_id],
+            )
+          : { rows: [] };
+      if (childMarker.rows.length > 0 || legacyChildMatch.rows.length > 0) {
+        return { kind: 'child_subflow' as const };
+      }
+      const version = await client.query<{ definition_json: ObjectValue; slug: string; version_created_at?: unknown }>('SELECT v.definition_json,f.slug,v.published_at AS version_created_at FROM fl_flow_versions v JOIN fl_flows f ON f.org_id=v.org_id AND f.id=v.flow_id WHERE v.id=$1 AND v.flow_id=$2', [run.flow_version_id, run.flow_id]);
       const source = version.rows[0]; if (!source || !Array.isArray(source.definition_json.nodes) || !Array.isArray(source.definition_json.edges)) return { kind: 'invalid' as const };
+      if (object(source.definition_json.trigger) && source.definition_json.trigger.type === 'subflow') {
+        return { kind: 'child_subflow' as const };
+      }
       const nodes = source.definition_json.nodes.filter(object); const edges = source.definition_json.edges.filter(object);
       const targetNode = nodes.find(node => node.id === body.fromNodeId);
       if (!targetNode || targetNode.type === 'merge') return { kind: 'invalid' as const };
+      const subflows = await resolveSubflowSnapshots(client, source.definition_json);
       const traverse = (start: string, reverse: boolean) => { const seen = new Set<string>(); const pending = [start]; while (pending.length) { const id = pending.pop(); if (!id || seen.has(id)) continue; seen.add(id); for (const edge of edges) { const from = reverse ? edge.to : edge.from; const to = reverse ? edge.from : edge.to; if (from === id && typeof to === 'string') pending.push(to); } } return seen; };
       const downstream = traverse(body.fromNodeId as string, false); const upstream = traverse(body.fromNodeId as string, true);
       const candidates: ObjectValue[] = [];
+      const conflictingIdempotencyNodes = new Set<string>();
       const nestedValidator = new PureTsFlowValidator({ strict: true });
+      const checkHttpIdempotencyConflict = (node: ObjectValue) => {
+        if (node.type !== 'http_request' || node.idempotencyKey === undefined || !object(node.headers)) return;
+        for (const [headerName, headerVal] of Object.entries(node.headers)) {
+          if (headerName.toLowerCase() !== 'idempotency-key') continue;
+          let same = false;
+          try {
+            same = canonicalizeJson(headerVal) === canonicalizeJson(node.idempotencyKey);
+          } catch {
+            same = false;
+          }
+          if (!same && typeof node.id === 'string') {
+            conflictingIdempotencyNodes.add(node.id);
+          }
+        }
+      };
+      const maxScannedDepthByPin = new Map<string, number>();
+      const MAX_CONFLICT_SCAN_NODES = 10_000;
+      let scannedConflictNodes = 0;
+      let conflictScanIncomplete = false;
+      const collectConflictNodes = (rootNode: ObjectValue) => {
+        const stack: Array<{ node: ObjectValue; subflowDepth: number }> = [{ node: rootNode, subflowDepth: 0 }];
+        while (stack.length > 0) {
+          if (++scannedConflictNodes > MAX_CONFLICT_SCAN_NODES) {
+            conflictScanIncomplete = true;
+            return;
+          }
+          const frame = stack.pop()!;
+          const current = frame.node;
+          checkHttpIdempotencyConflict(current);
+          if (current.type === 'for_each') {
+            const nested = Array.isArray(current.body) ? current.body : object(current.body) && Array.isArray(current.body.nodes) ? current.body.nodes : [];
+            for (const child of nested) {
+              if (object(child)) stack.push({ node: child, subflowDepth: frame.subflowDepth });
+            }
+          } else if (current.type === 'subflow') {
+            if (frame.subflowDepth >= 4) {
+              conflictScanIncomplete = true;
+              continue;
+            }
+            if (object(current.definition)) {
+              if (!Array.isArray(current.definition.nodes)) {
+                conflictScanIncomplete = true;
+                continue;
+              }
+              for (const child of current.definition.nodes) {
+                if (object(child)) stack.push({ node: child, subflowDepth: frame.subflowDepth + 1 });
+              }
+            } else {
+              const ref = resolveExternalSubflowPin(current);
+              const hasExternalRefAttempt =
+                current.flowSlug !== undefined || current.slug !== undefined || current.flowVersionId !== undefined;
+              if (!ref) {
+                if (hasExternalRefAttempt || body.overridePolicy === true) {
+                  conflictScanIncomplete = true;
+                }
+              } else if (!Object.hasOwn(subflows, ref.pin)) {
+                conflictScanIncomplete = true;
+              } else {
+                const extDef = subflows[ref.pin];
+                if (!object(extDef) || !Array.isArray(extDef.nodes)) {
+                  conflictScanIncomplete = true;
+                } else {
+                  const prevDepth = maxScannedDepthByPin.get(ref.pin);
+                  if (prevDepth === undefined || frame.subflowDepth > prevDepth) {
+                    maxScannedDepthByPin.set(ref.pin, frame.subflowDepth);
+                    for (const child of extDef.nodes) {
+                      if (object(child)) stack.push({ node: child, subflowDepth: frame.subflowDepth + 1 });
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      };
       const collect = (node: ObjectValue) => {
         candidates.push(node);
         if (node.type === 'for_each') {
@@ -4479,7 +6610,16 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           for (const child of node.definition.nodes) if (object(child)) collect(child); else candidates.push({ id: node.id, type: 'invalid' });
         }
       };
-      for (const node of nodes) if (typeof node.id === 'string' && downstream.has(node.id)) collect(node);
+      for (const node of nodes) {
+        if (typeof node.id === 'string' && downstream.has(node.id)) {
+          collectConflictNodes(node);
+          collect(node);
+        }
+      }
+      if (conflictingIdempotencyNodes.size > 0) {
+        return { kind: 'idempotency_conflict' as const, conflictingNodes: [...conflictingIdempotencyNodes].sort() };
+      }
+      if (conflictScanIncomplete) return { kind: 'invalid' as const };
       const pureTypes = new Set(['branch', 'switch', 'merge', 'wait', 'hold_until', 'transform', 'split_out', 'aggregate', 'sort', 'limit', 'dedupe', 'compare_datasets', 'for_each', 'parallel', 'noop', 'stop_and_error', 'respond_to_webhook', 'query', 'refresh_entity']);
       const safe = (node: ObjectValue): boolean => {
         if (Object.hasOwn(node, 'warrantRef') || Object.hasOwn(node, 'governance')) return false;
@@ -4494,14 +6634,16 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       if (blockedNodes.length && body.overridePolicy !== true) return { kind: 'blocked' as const, blockedNodes };
       const recorded = await client.query<{ node_id: string; output_json: unknown }>("SELECT DISTINCT ON (node_id) node_id,output_json FROM fl_run_steps WHERE run_record_id=$1 AND status='succeeded' ORDER BY node_id,attempt DESC", [run.id]);
       const seededSteps = Object.fromEntries(recorded.rows.filter(step => upstream.has(step.node_id) && !downstream.has(step.node_id)).map(step => [step.node_id, { output: step.output_json }]));
-      const subflows = await resolveSubflowSnapshots(client, source.definition_json);
       const id = randomUUID(); const attemptRunId = `pending:${id}`; const workflowId = `${identity.orgId}:${source.slug}:replay:${run.id}:${body.fromNodeId}:${randomUUID()}`;
-      const auditPayload = { ...(object(run.trigger_payload_json) ? run.trigger_payload_json : {}), _replayAudit: { actorId: identity.actorId, orgRole: identity.orgRole, sourceRunId: run.id, fromNodeId: body.fromNodeId, overridePolicy: body.overridePolicy === true, blockedNodes } };
+      const basePayload: ObjectValue = object(run.trigger_payload_json) ? { ...run.trigger_payload_json } : {};
+      delete basePayload._replayAudit;
+      const auditPayload = { ...basePayload, _replayAudit: { actorId: identity.actorId, orgRole: identity.orgRole, sourceRunId: run.id, fromNodeId: body.fromNodeId, overridePolicy: body.overridePolicy === true, blockedNodes } };
       const now = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
       await consumeQuota(client, identity.orgId, now);
       await client.query("INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,person_key,cancel_on_withdrawal,is_error_handler,is_embedded_child,started_at,lease_expires_at) VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,$11,FALSE,to_timestamp($12::double precision),to_timestamp($12::double precision + 60))", [id, identity.orgId, run.flow_id, run.flow_version_id, workflowId, attemptRunId, run.trigger_event_id, JSON.stringify(auditPayload), run.person_key ?? null, Boolean(run.cancel_on_withdrawal), Boolean(run.is_error_handler), now]);
       await recordAuditEvent(client, { orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'admin', action: 'run.replayed', resourceType: 'run', resourceId: id, summary: `Replayed run ${run.id} from ${body.fromNodeId}`, metadata: { source_run_id: run.id, from_node_id: body.fromNodeId, override_policy: body.overridePolicy === true, blocked_nodes: blockedNodes } });
-      return { kind: 'claimed' as const, id, attemptRunId, workflowId, slug: source.slug, definition: source.definition_json, subflows, flowId: run.flow_id as string, versionId: run.flow_version_id as string, event: object(run.trigger_payload_json) ? run.trigger_payload_json : {}, eventId: typeof run.trigger_event_id === 'string' ? run.trigger_event_id : id, seededSteps, personKey: typeof run.person_key === 'string' ? run.person_key : undefined, cancelOnWithdrawal: Boolean(run.cancel_on_withdrawal) };
+      const strictMarker = await hasStrictHttpV1Marker(client, run.flow_version_id as string);
+      return { kind: 'claimed' as const, id, attemptRunId, workflowId, slug: source.slug, definition: source.definition_json, subflows, versionCreatedAt: source.version_created_at, strictMarker, flowId: run.flow_id as string, versionId: run.flow_version_id as string, event: basePayload, eventId: typeof run.trigger_event_id === 'string' ? run.trigger_event_id : id, seededSteps, personKey: typeof run.person_key === 'string' ? run.person_key : undefined, cancelOnWithdrawal: Boolean(run.cancel_on_withdrawal) };
     }).catch((error: unknown) => {
       if (error instanceof QuotaExceededError) return { kind: 'quota_exceeded' as const, error };
       throw error;
@@ -4509,11 +6651,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (claim.kind === 'quota_exceeded') return quotaExceededResponse(claim.error);
     if (claim.kind === 'missing') return c.json({ ok: false, error: 'not_found' }, 404);
     if (claim.kind === 'embedded') return c.json({ ok: false, error: 'embedded_child_replay_unsupported' }, 422);
+    if (claim.kind === 'child_subflow') return c.json({ ok: false, error: 'child_subflow_replay_unsupported' }, 422);
     if (claim.kind === 'invalid') return c.json({ ok: false, error: 'invalid_replay_node' }, 422);
+    if (claim.kind === 'idempotency_conflict') return c.json({ ok: false, code: 'REPLAY_LEGACY_IDEMPOTENCY_KEY_CONFLICT', conflictingNodes: claim.conflictingNodes }, 409);
     if (claim.kind === 'blocked') return c.json({ ok: false, code: 'REPLAY_NON_IDEMPOTENT_REFUSED', blockedNodes: claim.blockedNodes }, 409);
     let run: StartWorkflowResult;
     try {
-      run = await deps.workflowStarter.startWorkflow({ workflowId: claim.workflowId, orgId: identity.orgId, flowId: claim.flowId, flowSlug: claim.slug, flowVersionId: claim.versionId, runRecordId: claim.id, definition: claim.definition, ...(Object.keys(claim.subflows).length > 0 ? { subflows: claim.subflows } : {}), event: claim.event, triggerEventId: claim.eventId, ...(claim.personKey ? { personKey: claim.personKey } : {}), cancelOnWithdrawal: claim.cancelOnWithdrawal, replay: { startFromNodeId: body.fromNodeId, seededSteps: claim.seededSteps, overrideNonIdempotent: body.overridePolicy === true } });
+      run = await deps.workflowStarter.startWorkflow({ workflowId: claim.workflowId, orgId: identity.orgId, flowId: claim.flowId, flowSlug: claim.slug, flowVersionId: claim.versionId, runRecordId: claim.id, definition: claim.definition, ...(Object.keys(claim.subflows).length > 0 ? { subflows: claim.subflows } : {}), event: claim.event, triggerEventId: claim.eventId, ...(claim.personKey ? { personKey: claim.personKey } : {}), cancelOnWithdrawal: claim.cancelOnWithdrawal, strictHttpV1: resolveStrictHttpV1(claim.definition, claim.subflows, claim.versionCreatedAt, claim.strictMarker), replay: { startFromNodeId: body.fromNodeId, seededSteps: claim.seededSteps, overrideNonIdempotent: body.overridePolicy === true } });
       if (run.workflowId !== claim.workflowId || !nonempty(run.runId)) throw new Error('Invalid workflow starter result');
     } catch (error) {
       if (isConfirmedNotStarted(error)) {
@@ -4540,7 +6684,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const orgId = c.req.param('orgId'); const orgHeader = c.req.header('x-archway-org-id');
     if (!orgPattern.test(orgId) || (orgHeader !== undefined && orgHeader !== orgId) || !verifyInternalSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'), deps.internalAuthSecret, { nowSec: deps.nowSec?.() })) return unauthorized();
     const namespace = c.req.param('namespace'); const key = c.req.param('key');
-    if (namespace === 'poll_cursor' || namespace === SCHEDULE_OUTBOX_NAMESPACE || namespace === SCHEDULE_OUTBOX_LEASE_NAMESPACE || namespace === HUMAN_INPUT_TOKEN_NAMESPACE) return c.json({ ok: false, error: 'forbidden' }, 403);
+    if (namespace === 'poll_cursor' || namespace === SCHEDULE_OUTBOX_NAMESPACE || namespace === SCHEDULE_OUTBOX_LEASE_NAMESPACE || namespace === HUMAN_INPUT_TOKEN_NAMESPACE || namespace === CHILD_SUBFLOW_RUN_NAMESPACE || namespace === STRICT_HTTP_VERSIONS_NAMESPACE || namespace === ACTIVATED_VERSIONS_NAMESPACE) return c.json({ ok: false, error: 'forbidden' }, 403);
     if (!nonempty(namespace) || !nonempty(key) || namespace.length > 128 || key.length > 128) return invalid('Invalid state key');
     const now = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
     if (c.req.method === 'GET') {
@@ -4639,14 +6783,30 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
          RETURNING id, (xmax = 0) AS is_new`,
         [newId, orgId, resolvedFlowId, resolvedVersionId, workflowId, runId, triggerEventId, JSON.stringify(triggerPayload), resolvedPerson, Boolean(explicitCancel) || defCancel, embeddedChild],
       );
-      if (inserted.rows[0]) {
-        if (!embeddedChild && inserted.rows[0].is_new !== false) {
+      const resolvedRunRecordId =
+        inserted.rows[0]?.id ??
+        (await client.query<{ id: string }>('SELECT id FROM fl_runs WHERE workflow_id=$1', [workflowId])).rows[0]?.id ??
+        null;
+      if (resolvedRunRecordId) {
+        if (parentRunRecordId) {
+          await client.query(
+            `INSERT INTO fl_state_kv (org_id,namespace,key,value_json,expires_at)
+             VALUES ($1,$2,$3,$4,NULL)
+             ON CONFLICT (org_id,namespace,key) DO UPDATE SET value_json=EXCLUDED.value_json,updated_at=now()`,
+            [
+              orgId,
+              CHILD_SUBFLOW_RUN_NAMESPACE,
+              resolvedRunRecordId,
+              JSON.stringify({ parent_run_record_id: parentRunRecordId, workflow_id: workflowId }),
+            ],
+          );
+        }
+        if (inserted.rows[0] && !embeddedChild && inserted.rows[0].is_new !== false) {
           await consumeQuota(client, orgId, deps.nowSec?.() ?? Math.floor(Date.now() / 1000), inserted.rows[0].id);
         }
-        return { kind: 'ok' as const, id: inserted.rows[0].id };
+        return { kind: 'ok' as const, id: resolvedRunRecordId };
       }
-      const existing = await client.query<{ id: string }>('SELECT id FROM fl_runs WHERE workflow_id=$1', [workflowId]);
-      return existing.rows[0]?.id ? { kind: 'ok' as const, id: existing.rows[0].id } : { kind: 'missing' as const };
+      return { kind: 'missing' as const };
     }).catch((error: unknown) => {
       if (error instanceof QuotaExceededError) return { kind: 'quota_exceeded' as const, error };
       throw error;
@@ -4826,8 +6986,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       }
       let errorLaunch: (StartWorkflowRequest & { attemptRunId: string }) | null = null;
       if (failure) {
-        const target = await client.query<{ failed_slug: string; error_flow_id: string; error_flow_slug: string; error_version_id: string; error_definition: ObjectValue }>(
-          `SELECT f.slug AS failed_slug, ef.id AS error_flow_id, ef.slug AS error_flow_slug, ef.active_version_id AS error_version_id, ev.definition_json AS error_definition
+        const target = await client.query<{ failed_slug: string; error_flow_id: string; error_flow_slug: string; error_version_id: string; error_definition: ObjectValue; error_version_created_at?: unknown }>(
+          `SELECT f.slug AS failed_slug, ef.id AS error_flow_id, ef.slug AS error_flow_slug, ef.active_version_id AS error_version_id, ev.definition_json AS error_definition, ev.published_at AS error_version_created_at
            FROM fl_flows f
            JOIN fl_flows ef ON ef.org_id=f.org_id AND ef.id=f.error_flow_id
            JOIN fl_flow_versions ev ON ev.org_id=ef.org_id AND ev.flow_id=ef.id AND ev.id=ef.active_version_id
@@ -4857,6 +7017,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             if (claimed.rows[0]) {
               await consumeQuota(client, orgId, now, claimed.rows[0].id);
               const subflows = await resolveSubflowSnapshots(client, ef.error_definition);
+              const strictMarker = await hasStrictHttpV1Marker(client, ef.error_version_id);
               errorLaunch = {
                 orgId,
                 runRecordId: claimed.rows[0].id,
@@ -4871,6 +7032,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                 event: errorEvent,
                 ...(typeof runRow.person_key === 'string' ? { personKey: runRow.person_key } : {}),
                 cancelOnWithdrawal: cancelOnWithdrawal(ef.error_definition),
+                strictHttpV1: resolveStrictHttpV1(ef.error_definition, subflows, ef.error_version_created_at, strictMarker),
               };
             }
             await client.query('RELEASE SAVEPOINT error_handler_quota');

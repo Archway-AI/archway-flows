@@ -96,6 +96,20 @@ test('Wave 5.3 polling auto-schedules, internal poll HMAC, form/chat ingress, an
     let pollSourceHook: ((cursor: string | null) => Promise<void>) | null = null;
     let nowSec = 1_760_000_000;
 
+    const listTop25ConnectTools = async () => ({
+      liveAvailable: true as const,
+      tools: exportTop25ConnectTools().map(tool => ({
+        name: tool.name,
+        ...(tool.description ? { description: tool.description } : {}),
+        inputSchema: tool.inputSchema,
+        ...(tool.outputSchema ? { outputSchema: tool.outputSchema } : {}),
+        ...(tool.annotations ? { annotations: tool.annotations } : {}),
+        schemaHash: tool.schemaHash,
+      })),
+      skippedCount: 0,
+      truncated: false,
+    });
+
     const app = createApp({
       pool: appPool,
       nowSec: () => nowSec,
@@ -169,6 +183,7 @@ test('Wave 5.3 polling auto-schedules, internal poll HMAC, form/chat ingress, an
         },
         async signalEvent(req) { eventSignals.push(req); },
         async signalDecision(req) { decisionSignals.push(req); },
+        listConnectTools: listTop25ConnectTools,
       },
     });
 
@@ -1694,6 +1709,7 @@ test('Wave 5.3 polling auto-schedules, internal poll HMAC, form/chat ingress, an
         },
         async syncSchedule() {},
         async deleteSchedule() {},
+        listConnectTools: listTop25ConnectTools,
       },
     });
     const bulkAuth = { authorization: 'Bearer bulkAdmin', 'content-type': 'application/json' };
@@ -1814,6 +1830,7 @@ test('Wave 5.3 polling auto-schedules, internal poll HMAC, form/chat ingress, an
         },
         async syncSchedule() {},
         async deleteSchedule() {},
+        listConnectTools: listTop25ConnectTools,
       },
     });
     const stallAuth = { authorization: 'Bearer stallAdmin', 'content-type': 'application/json' };
@@ -1899,6 +1916,7 @@ test('Wave 5.3 polling auto-schedules, internal poll HMAC, form/chat ingress, an
         },
         async syncSchedule() {},
         async deleteSchedule() {},
+        listConnectTools: listTop25ConnectTools,
       },
     });
     const waveAuth = { authorization: 'Bearer waveAdmin', 'content-type': 'application/json' };
@@ -1937,6 +1955,7 @@ test('Wave 5.3 polling auto-schedules, internal poll HMAC, form/chat ingress, an
         },
         async syncSchedule() {},
         async deleteSchedule() {},
+        listConnectTools: listTop25ConnectTools,
       },
     });
     const tfAuth = { authorization: 'Bearer tfAdmin', 'content-type': 'application/json' };

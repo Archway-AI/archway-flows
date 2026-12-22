@@ -18,6 +18,8 @@ pub enum HttpError {
     Timeout,
     #[error("header secret resolution failed")]
     SecretResolutionFailed,
+    #[error("header secret resolution temporarily unavailable")]
+    SecretResolutionUnavailable,
     #[error("invalid HTTP configuration")]
     InvalidConfig,
     #[error("HTTP request failed")]
@@ -37,6 +39,7 @@ impl HttpError {
             Self::RedirectBlocked => "REDIRECT_BLOCKED",
             Self::Timeout => "TIMEOUT",
             Self::SecretResolutionFailed => "SECRET_RESOLUTION_FAILED",
+            Self::SecretResolutionUnavailable => "SECRET_RESOLUTION_UNAVAILABLE",
             Self::InvalidConfig => "INVALID_CONFIG",
             Self::RequestFailed => "REQUEST_FAILED",
             Self::PaginationError => "PAGINATION_ERROR",

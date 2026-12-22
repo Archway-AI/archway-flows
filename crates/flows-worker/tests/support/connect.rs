@@ -274,11 +274,13 @@ async fn rpc(
                     let read_only = tool
                         .read_only_override
                         .unwrap_or(name == "shopify_getOrder");
+                    let idempotent = read_only || name == "slack_postMessage";
                     json!({
                         "name": name,
                         "inputSchema": schema,
                         "annotations": {
                             "readOnlyHint": read_only,
+                            "idempotentHint": idempotent,
                             "destructiveHint": false
                         }
                     })

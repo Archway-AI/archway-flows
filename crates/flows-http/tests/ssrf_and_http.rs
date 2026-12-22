@@ -10,6 +10,7 @@ use std::{
 use async_trait::async_trait;
 use axum::{
     Json, Router,
+    response::IntoResponse,
     routing::{any, get},
 };
 use bytes::Bytes;
@@ -232,8 +233,16 @@ struct SyntheticSecrets;
 
 #[async_trait]
 impl SecretResolver for SyntheticSecrets {
-    async fn resolve(&self, org_id: &str, secret_ref: &str) -> Result<SecretValue, HttpError> {
+    async fn resolve_for_host(
+        &self,
+        org_id: &str,
+        secret_ref: &str,
+        target_host: &str,
+    ) -> Result<SecretValue, HttpError> {
         assert_eq!(org_id, ORG);
+        if target_host != "source.test" {
+            return Err(HttpError::SecretResolutionFailed);
+        }
         match secret_ref {
             "connect:test/token" => Ok(SecretValue::new(SECRET)),
             "connect:test/invalid" => Ok(SecretValue::new(format!("{SECRET}\r\n"))),
@@ -478,14 +487,30 @@ async fn cross_origin_redirects_and_links_do_not_replay_writes() {
             .execute_paginated(ORG, write("/link"), PaginationMode::LinkHeader)
             .await
             .unwrap_err(),
-        HttpError::RedirectBlocked
+        HttpError::InvalidConfig
+    );
+    let mut marked_idempotent = write("/link");
+    marked_idempotent.side_effects = Some(SideEffects::Idempotent);
+    assert_eq!(
+        client
+            .execute_paginated(ORG, marked_idempotent, PaginationMode::LinkHeader)
+            .await
+            .unwrap_err(),
+        HttpError::InvalidConfig
+    );
+    let mut non_idempotent_get = server.request("/link");
+    non_idempotent_get.side_effects = Some(SideEffects::NonIdempotent);
+    assert_eq!(
+        client
+            .execute_paginated(ORG, non_idempotent_get, PaginationMode::LinkHeader)
+            .await
+            .unwrap_err(),
+        HttpError::InvalidConfig
     );
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 
-    let mut safe = write("/link");
-    safe.side_effects = Some(SideEffects::Idempotent);
     let pages = client
-        .execute_paginated(ORG, safe, PaginationMode::LinkHeader)
+        .execute_paginated(ORG, server.request("/link"), PaginationMode::LinkHeader)
         .await
         .unwrap();
     assert_eq!(hits.load(Ordering::SeqCst), 1);
@@ -778,7 +803,12 @@ async fn total_deadline_includes_dns_and_secret_resolution() {
 
     #[async_trait]
     impl SecretResolver for Slow {
-        async fn resolve(&self, _: &str, _: &str) -> Result<SecretValue, HttpError> {
+        async fn resolve_for_host(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<SecretValue, HttpError> {
             sleep(Duration::from_millis(60)).await;
             Err(HttpError::SecretResolutionFailed)
         }
@@ -847,4 +877,288 @@ async fn rejects_invalid_configuration_and_times_out_stalled_servers() {
             HttpError::InvalidConfig
         );
     }
+}
+
+#[tokio::test]
+async fn offset_pagination_honors_short_page_has_more_and_per_request_max_pages() {
+    let server = TestServer::start(Router::new().route(
+        "/items",
+        get(|uri: Uri| async move {
+            let parsed = url::Url::parse(&format!("http://source.test{uri}")).unwrap();
+            let offset: usize = parsed
+                .query_pairs()
+                .find(|(k, _)| k == "offset")
+                .and_then(|(_, v)| v.parse().ok())
+                .unwrap_or(0);
+            let limit: usize = parsed
+                .query_pairs()
+                .find(|(k, _)| k == "limit")
+                .and_then(|(_, v)| v.parse().ok())
+                .unwrap_or(2);
+            let all = ["a", "b", "c", "d", "e"];
+            let slice: Vec<&str> = all.iter().skip(offset).take(limit).copied().collect();
+            let has_more = offset + slice.len() < all.len();
+            Json(json!({ "items": slice, "has_more": has_more, "offset": offset }))
+        }),
+    ))
+    .await;
+    let client = server.client(server.config());
+    let mode = PaginationMode::Offset {
+        offset_param: "offset".into(),
+        limit_param: Some("limit".into()),
+        limit: 2,
+        start_offset: Some(0),
+        items_path: Some("items".into()),
+        has_more_path: Some("has_more".into()),
+    };
+
+    let full = client
+        .execute_paginated_with_limit(
+            ORG,
+            server.request("/items?status=open"),
+            mode.clone(),
+            Some(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(full.pages.len(), 3);
+    assert!(!full.truncated);
+    let collected: Vec<Value> = full
+        .pages
+        .iter()
+        .map(|p| serde_json::from_slice(&p.body).unwrap())
+        .collect();
+    assert_eq!(collected[0]["items"], json!(["a", "b"]));
+    assert_eq!(collected[1]["items"], json!(["c", "d"]));
+    assert_eq!(collected[2]["items"], json!(["e"]));
+
+    let capped = client
+        .execute_paginated_with_limit(ORG, server.request("/items"), mode.clone(), Some(2))
+        .await
+        .unwrap();
+    assert_eq!(capped.pages.len(), 2);
+    assert!(capped.truncated);
+
+    assert_eq!(
+        client
+            .execute_paginated_with_limit(ORG, server.request("/items"), mode.clone(), Some(0))
+            .await
+            .unwrap_err(),
+        HttpError::InvalidConfig
+    );
+    assert_eq!(
+        client
+            .execute_paginated_with_limit(ORG, server.request("/items"), mode, Some(99))
+            .await
+            .unwrap_err(),
+        HttpError::InvalidConfig
+    );
+}
+
+#[tokio::test]
+async fn retry_after_http_date_retries_read_only_requests() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counter = attempts.clone();
+    let server = TestServer::start(Router::new().route(
+        "/dated",
+        get(move || {
+            let counter = counter.clone();
+            async move {
+                if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [(RETRY_AFTER, "Thu, 01 Jan 1970 00:00:00 GMT")],
+                        "slow down",
+                    )
+                        .into_response()
+                } else {
+                    (StatusCode::OK, "ok").into_response()
+                }
+            }
+        }),
+    ))
+    .await;
+    let client = server.client(server.config());
+    let res = client.execute(ORG, server.request("/dated")).await.unwrap();
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.trace.retries, 1);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn offset_pagination_continues_short_page_when_has_more_is_true() {
+    let seen_offsets = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+    let seen_offsets_ref = seen_offsets.clone();
+    let server = TestServer::start(
+        Router::new()
+            .route(
+                "/filtered",
+                get(move |uri: Uri| {
+                    let seen = seen_offsets_ref.clone();
+                    async move {
+                        let parsed = url::Url::parse(&format!("http://source.test{uri}")).unwrap();
+                        let offset: usize = parsed
+                            .query_pairs()
+                            .find(|(k, _)| k == "page[offset]")
+                            .and_then(|(_, v)| v.parse().ok())
+                            .unwrap_or(0);
+                        seen.lock().unwrap().push(offset);
+                        match offset {
+                            0 => Json(json!({ "items": ["a", "b"], "has_more": true })),
+                            2 => Json(json!({ "items": ["c"], "has_more": false })),
+                            _ => Json(json!({ "items": [], "has_more": false })),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/stalled",
+                get(|| async { Json(json!({ "items": [], "has_more": true })) }),
+            ),
+    )
+    .await;
+    let client = server.client(server.config());
+    let mode = PaginationMode::Offset {
+        offset_param: "page[offset]".into(),
+        limit_param: Some("page[limit]".into()),
+        limit: 5,
+        start_offset: Some(0),
+        items_path: Some("items".into()),
+        has_more_path: Some("has_more".into()),
+    };
+    let res = client
+        .execute_paginated_with_limit(ORG, server.request("/filtered"), mode.clone(), Some(4))
+        .await
+        .unwrap();
+    assert_eq!(res.pages.len(), 2);
+    assert!(!res.truncated);
+    assert_eq!(*seen_offsets.lock().unwrap(), vec![0, 2]);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&res.pages[1].body).unwrap()["items"],
+        json!(["c"])
+    );
+    assert_eq!(
+        client
+            .execute_paginated_with_limit(ORG, server.request("/stalled"), mode, Some(4))
+            .await
+            .unwrap_err(),
+        HttpError::PaginationError
+    );
+}
+
+#[tokio::test]
+async fn secret_resolver_receives_validated_target_host() {
+    struct HostBoundSecrets;
+
+    #[async_trait]
+    impl SecretResolver for HostBoundSecrets {
+        async fn resolve_for_host(
+            &self,
+            org_id: &str,
+            secret_ref: &str,
+            target_host: &str,
+        ) -> Result<SecretValue, HttpError> {
+            assert_eq!(org_id, ORG);
+            if secret_ref == "connect:test/token" && target_host == "source.test" {
+                Ok(SecretValue::new(SECRET))
+            } else {
+                Err(HttpError::SecretResolutionFailed)
+            }
+        }
+    }
+
+    let server = TestServer::start(
+        Router::new()
+            .route(
+                "/check",
+                get(|headers: HeaderMap| async move {
+                    Json(json!({
+                        "auth": headers
+                            .get(AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default(),
+                        "custom": headers
+                            .get("x-custom-token")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default(),
+                    }))
+                }),
+            )
+            .route(
+                "/redirect-cross",
+                get(|| async { (StatusCode::FOUND, [(LOCATION, "http://other.test/check")]) }),
+            )
+            .route(
+                "/link-cross",
+                get(|| async {
+                    (
+                        [(LINK, "<http://other.test/check>; rel=\"next\"")],
+                        Json(json!({ "page": 1 })),
+                    )
+                }),
+            ),
+    )
+    .await;
+    let client = server
+        .client(server.config())
+        .with_secret_resolver(Arc::new(HostBoundSecrets));
+
+    let attach_secrets = |mut req: HttpRequest| {
+        req.headers.insert(
+            "Authorization".into(),
+            HeaderValueSpec::SecretRef {
+                secret_ref: "connect:test/token".into(),
+                prefix: Some("Bearer ".into()),
+            },
+        );
+        req.headers.insert(
+            "X-Custom-Token".into(),
+            HeaderValueSpec::SecretRef {
+                secret_ref: "connect:test/token".into(),
+                prefix: None,
+            },
+        );
+        req
+    };
+
+    let ok = client
+        .execute(ORG, attach_secrets(server.request("/check")))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&ok.body).unwrap(),
+        json!({ "auth": format!("Bearer {SECRET}"), "custom": SECRET })
+    );
+
+    let redirected = client
+        .execute(ORG, attach_secrets(server.request("/redirect-cross")))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&redirected.body).unwrap(),
+        json!({ "auth": "", "custom": "" })
+    );
+
+    let linked = client
+        .execute_paginated(
+            ORG,
+            attach_secrets(server.request("/link-cross")),
+            PaginationMode::LinkHeader,
+        )
+        .await
+        .unwrap();
+    assert_eq!(linked.pages.len(), 2);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&linked.pages[1].body).unwrap(),
+        json!({ "auth": "", "custom": "" })
+    );
+
+    let blocked = attach_secrets(HttpRequest::new(
+        Method::GET,
+        format!("http://other.test:{}/check", server.addr.port()),
+    ));
+    assert_eq!(
+        client.execute(ORG, blocked).await.unwrap_err(),
+        HttpError::SecretResolutionFailed
+    );
 }

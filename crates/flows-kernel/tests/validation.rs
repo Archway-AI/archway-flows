@@ -295,7 +295,14 @@ fn write_defaults_and_runtime_keys() {
         rejects(&flow(json!([node])), "MISSING_IDEMPOTENCY_KEY");
         node["idempotencyKey"] = json!({"$expr":"concat('key:', steps.lookup.output.id)"});
         clean(&flow(json!([read(), node])));
-        node["idempotencyKey"] = json!({"$expr":"loop.index"});
+        if node["type"] == "http_request" {
+            node["idempotencyKey"] = json!({"$expr":"loop.index"});
+            rejects(
+                &flow(json!([{"id":"items","type":"for_each","body":[node]}])),
+                "INVALID_IDEMPOTENCY_KEY",
+            );
+        }
+        node["idempotencyKey"] = json!({"$expr":"concat('key:', loop.index)"});
         clean(&flow(
             json!([{"id":"items","type":"for_each","body":[node]}]),
         ));
@@ -313,7 +320,11 @@ fn strict_tools_and_descriptor_pins_apply_in_inline_bodies() {
         strict_tools: true,
         ..ValidateOptions::default()
     };
-    let descriptor = json!({"name":"read","inputSchema":{"type":"object"}});
+    let descriptor = json!({
+        "name": "read",
+        "inputSchema": {"type": "object"},
+        "annotations": {"readOnlyHint": true, "destructiveHint": false}
+    });
     let mut tool = read();
     tool["schemaHash"] = json!(tool_digest(&descriptor).unwrap());
     let mut v = flow(json!([{"id":"items","type":"for_each","body":[tool]}]));
@@ -439,7 +450,11 @@ fn refresh_argument_names_are_mutually_exclusive_even_for_null() {
 
 #[test]
 fn refresh_tools_check_descriptor_pins_and_effective_arguments() {
-    let descriptor = json!({"name":"read","inputSchema":{"type":"object","required":["id"]}});
+    let descriptor = json!({
+        "name": "read",
+        "inputSchema": {"type": "object", "required": ["id"]},
+        "annotations": {"readOnlyHint": true, "destructiveHint": false}
+    });
     let schemas = BTreeMap::from([("read".into(), descriptor.clone())]);
     let check = |v: &Value| {
         validate_flow_with_schemas_opts(

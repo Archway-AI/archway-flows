@@ -12,6 +12,7 @@ pub struct ValidateOptions {
     pub strict_tools: bool,
     pub allow_legacy_code: bool,
     pub allow_legacy_triggers: bool,
+    pub allow_legacy_http: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -85,23 +86,64 @@ pub fn validate_flow_with_schemas_opts(
     schemas: &BTreeMap<String, Value>,
     options: ValidateOptions,
 ) -> ValidationReport {
-    validate_definition(raw, schemas, options, 0)
+    let mut memo = graph::SubflowValidationMemo::default();
+    validate_definition(
+        raw,
+        graph::CheckContext {
+            connect_profile_slug: "",
+            schemas,
+            external_subflows: None,
+            options,
+            depth: 0,
+            caller_loop: None,
+        },
+        false,
+        &mut memo,
+    )
+}
+
+pub fn validate_flow_with_schemas_and_subflows_opts(
+    raw: &Value,
+    schemas: &BTreeMap<String, Value>,
+    external_subflows: &BTreeMap<String, Value>,
+    options: ValidateOptions,
+) -> ValidationReport {
+    let mut memo = graph::SubflowValidationMemo::default();
+    validate_definition(
+        raw,
+        graph::CheckContext {
+            connect_profile_slug: "",
+            schemas,
+            external_subflows: Some(external_subflows),
+            options,
+            depth: 0,
+            caller_loop: None,
+        },
+        false,
+        &mut memo,
+    )
 }
 
 pub const MAX_SUBFLOW_DEPTH: usize = 4;
+pub const MAX_SUBFLOW_EXPANSIONS: usize = 64;
 
 fn validate_definition(
     raw: &Value,
-    schemas: &BTreeMap<String, Value>,
-    options: ValidateOptions,
-    depth: usize,
+    ctx: graph::CheckContext<'_>,
+    inspect_secrets: bool,
+    memo: &mut graph::SubflowValidationMemo,
 ) -> ValidationReport {
+    let schemas = ctx.schemas;
+    let external_subflows = ctx.external_subflows;
+    let options = ctx.options;
+    let depth = ctx.depth;
+    let caller_loop = ctx.caller_loop;
     let mut report = ValidationReport {
         valid: true,
         errors: vec![],
         warnings: vec![],
     };
-    if depth == 0
+    if (depth == 0 || inspect_secrets)
         && let Err(code) = secrets::inspect(raw)
     {
         let message = match code {
@@ -148,7 +190,19 @@ fn validate_definition(
         None,
         &mut report,
     );
-    let mut checker = graph::Checker::new(trigger, schemas, options, depth, &mut report);
+    let mut checker = graph::Checker::new(
+        trigger,
+        graph::CheckContext {
+            connect_profile_slug: &def.tenant.connect_profile_slug,
+            schemas,
+            external_subflows,
+            options,
+            depth,
+            caller_loop,
+        },
+        memo,
+        &mut report,
+    );
     checker.check(&def, raw);
     report
 }
@@ -228,6 +282,23 @@ fn preflight(raw: &Value, options: ValidateOptions, report: &mut ValidationRepor
             if !node.is_object() {
                 report.error("INVALID_NODE", &base, None, "Expected a node object.");
                 continue;
+            }
+            if !options.allow_legacy_http && node.get("sideEffects").is_some_and(Value::is_null) {
+                report.error(
+                    "INVALID_SIDE_EFFECTS",
+                    &format!("{base}.sideEffects"),
+                    id,
+                    "sideEffects cannot be null.",
+                );
+            }
+            if !options.allow_legacy_http && node.get("idempotencyKey").is_some_and(Value::is_null)
+            {
+                report.error(
+                    "INVALID_IDEMPOTENCY_KEY",
+                    &format!("{base}.idempotencyKey"),
+                    id,
+                    "idempotencyKey cannot be null.",
+                );
             }
             match node["type"].as_str() {
                 Some("query" | "refresh_entity")
@@ -496,7 +567,13 @@ fn envelope(
             );
         }
     }
-    check_trigger_config(trigger, schemas, options, report);
+    check_trigger_config(
+        trigger,
+        &def.tenant.connect_profile_slug,
+        schemas,
+        options,
+        report,
+    );
 }
 
 fn valid_cron_atom(atom: &str, min: u32, max: u32) -> bool {
@@ -991,10 +1068,13 @@ fn valid_tool_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
-fn valid_query_param(s: &str) -> bool {
+fn valid_query_param(s: &str, allow_brackets: bool) -> bool {
     (1..=64).contains(&s.len())
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'_' | b'.' | b'-')
+                || (allow_brackets && matches!(b, b'[' | b']'))
+        })
 }
 
 fn is_secret_ref_object(v: &Value) -> bool {
@@ -1191,6 +1271,7 @@ fn resolve_schema_dot_path<'a>(root: &'a Value, dot_path: &str) -> Result<Option
 
 fn check_trigger_config(
     trigger: &TriggerSpec,
+    connect_profile_slug: &str,
     schemas: &BTreeMap<String, Value>,
     options: ValidateOptions,
     report: &mut ValidationReport,
@@ -1530,10 +1611,22 @@ fn check_trigger_config(
                                     id,
                                     "HTTP poll headers must map unique safe header names to strings or $secretRef objects.",
                                 );
+                            } else if !options.allow_legacy_http
+                                && let Some(map) = headers.as_object()
+                            {
+                                validate_connect_secret_profiles(
+                                    map,
+                                    connect_profile_slug,
+                                    "trigger.source.headers",
+                                    id,
+                                    report,
+                                );
                             }
                         }
                         if let Some(qp) = source.get("cursorQueryParam")
-                            && qp.as_str().is_none_or(|s| !valid_query_param(s))
+                            && qp
+                                .as_str()
+                                .is_none_or(|s| !valid_query_param(s, !options.allow_legacy_http))
                         {
                             report.error(
                                 "INVALID_POLL_TRIGGER",
@@ -1605,7 +1698,9 @@ fn check_trigger_config(
                             if source
                                 .get("cursorQueryParam")
                                 .and_then(Value::as_str)
-                                .is_none_or(|s| !valid_query_param(s)) =>
+                                .is_none_or(|s| {
+                                    !valid_query_param(s, !options.allow_legacy_http)
+                                }) =>
                         {
                             report.error(
                                 "INVALID_POLL_TRIGGER",
@@ -2205,6 +2300,7 @@ pub fn dedupe_field_expr(field: &Value) -> Result<String, &'static str> {
 
 fn node_config(
     node: &NodeSpec,
+    connect_profile_slug: &str,
     path: &str,
     schemas: &BTreeMap<String, Value>,
     options: ValidateOptions,
@@ -2281,7 +2377,367 @@ fn node_config(
                 "CLI requires a flows-runner- queue and high risk.",
             );
         }
+        NodeKind::HttpRequest { headers, extra, .. } => {
+            if !options.allow_legacy_http {
+                if let Some(map) = headers.as_ref().and_then(Value::as_object) {
+                    validate_connect_secret_profiles(
+                        map,
+                        connect_profile_slug,
+                        &format!("{path}.headers"),
+                        id,
+                        report,
+                    );
+                    if let Some(key_spec) = &node.idempotency_key
+                        && let Ok(key_val) = serde_json::to_value(key_spec)
+                        && let Ok(key_canon) = crate::canonical::canonicalize_json(&key_val)
+                    {
+                        for (header_name, header_val) in map {
+                            if !header_name.eq_ignore_ascii_case("idempotency-key") {
+                                continue;
+                            }
+                            let same = crate::canonical::canonicalize_json(header_val)
+                                .is_ok_and(|hdr_canon| hdr_canon == key_canon);
+                            if !same {
+                                report.error(
+                                    "INVALID_IDEMPOTENCY_KEY",
+                                    &format!("{path}.headers.{header_name}"),
+                                    id,
+                                    "Explicit Idempotency-Key header conflicts with idempotencyKey; remove the header or match idempotencyKey.",
+                                );
+                            }
+                        }
+                    }
+                }
+                validate_http_pagination(node, extra, path, id, report);
+            }
+        }
         _ => validate_tool(node, path, schemas, options, report),
+    }
+}
+
+fn valid_connect_secret_key(key: &str) -> bool {
+    (1..=128).contains(&key.len())
+        && key.as_bytes()[0].is_ascii_alphabetic()
+        && !key.contains("..")
+        && !key.starts_with('/')
+        && !key.ends_with('/')
+        && !key.contains("//")
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'))
+}
+
+fn validate_connect_secret_profiles(
+    headers: &serde_json::Map<String, Value>,
+    connect_profile_slug: &str,
+    headers_path: &str,
+    id: Option<&str>,
+    report: &mut ValidationReport,
+) {
+    for (name, value) in headers {
+        let Some(secret_ref) = value.get("$secretRef").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(rest) = secret_ref.strip_prefix("connect:") else {
+            continue;
+        };
+        let Some((profile, key)) = rest.split_once('/') else {
+            report.error(
+                "FORBIDDEN_SECRET_PROFILE",
+                &format!("{headers_path}.{name}"),
+                id,
+                "Connect secretRef must use connect:<profile>/<key> matching tenant.connectProfileSlug.",
+            );
+            continue;
+        };
+        if rest.len() > 161 {
+            report.error(
+                "INVALID_SECRET_REF",
+                &format!("{headers_path}.{name}"),
+                id,
+                "Connect secretRef path must be at most 161 characters.",
+            );
+        } else if profile != connect_profile_slug {
+            report.error(
+                "FORBIDDEN_SECRET_PROFILE",
+                &format!("{headers_path}.{name}"),
+                id,
+                "Connect secretRef profile must match tenant.connectProfileSlug.",
+            );
+        } else if !valid_connect_secret_key(key) {
+            report.error(
+                "INVALID_SECRET_REF",
+                &format!("{headers_path}.{name}"),
+                id,
+                "Connect secretRef key must be 1..=128 safe path characters starting with an ASCII letter.",
+            );
+        }
+    }
+}
+
+fn valid_http_query_param(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'[' | b']'))
+}
+
+fn valid_http_dot_path(path: &str, allow_root: bool) -> bool {
+    if allow_root && path == "$" {
+        return true;
+    }
+    let mut segments = 0usize;
+    for key in path.split('.') {
+        segments += 1;
+        if segments > 8
+            || key.is_empty()
+            || key.encode_utf16().count() > 64
+            || matches!(key, "__proto__" | "constructor" | "prototype")
+        {
+            return false;
+        }
+    }
+    segments > 0
+}
+
+fn validate_http_pagination(
+    node: &NodeSpec,
+    extra: &Config,
+    path: &str,
+    id: Option<&str>,
+    report: &mut ValidationReport,
+) {
+    if extra.contains_key("maxPages") {
+        report.error(
+            "INVALID_HTTP_PAGINATION",
+            &format!("{path}.maxPages"),
+            id,
+            "maxPages must be nested inside pagination, not at the top level of http_request.",
+        );
+    }
+    let legacy = extra.get("paginate");
+    let structured = extra.get("pagination").filter(|v| !v.is_null());
+    if legacy.is_some() && structured.is_some() {
+        report.error(
+            "INVALID_HTTP_PAGINATION",
+            &format!("{path}.pagination"),
+            id,
+            "Specify either paginate or pagination, not both.",
+        );
+        return;
+    }
+    let read_only =
+        is_read_only_http(node) && matches!(node.side_effects, None | Some(SideEffects::None));
+    if let Some(flag) = legacy {
+        match flag.as_bool() {
+            None => report.error(
+                "INVALID_HTTP_PAGINATION",
+                &format!("{path}.paginate"),
+                id,
+                "paginate must be a boolean.",
+            ),
+            Some(true) if !read_only => report.error(
+                "INVALID_HTTP_PAGINATION",
+                &format!("{path}.paginate"),
+                id,
+                "Paginated http_request nodes must use a read-only method (GET, HEAD, OPTIONS) and sideEffects: none.",
+            ),
+            _ => {}
+        }
+        return;
+    }
+    let Some(raw) = structured else {
+        return;
+    };
+    let ppath = format!("{path}.pagination");
+    let Some(obj) = raw.as_object() else {
+        report.error(
+            "INVALID_HTTP_PAGINATION",
+            &ppath,
+            id,
+            "pagination must be an object.",
+        );
+        return;
+    };
+    let Some(mode) = obj.get("mode").and_then(Value::as_str) else {
+        report.error(
+            "INVALID_HTTP_PAGINATION",
+            &format!("{ppath}.mode"),
+            id,
+            "pagination.mode must be none, link_header, json_cursor, or offset.",
+        );
+        return;
+    };
+    let allowed_keys: &[&str] = match mode {
+        "none" => &["mode"],
+        "link_header" => &["mode", "maxPages"],
+        "json_cursor" => &["mode", "maxPages", "cursorPath", "queryParam"],
+        "offset" => &[
+            "mode",
+            "maxPages",
+            "offsetParam",
+            "limitParam",
+            "limit",
+            "startOffset",
+            "itemsPath",
+            "hasMorePath",
+        ],
+        _ => {
+            report.error(
+                "INVALID_HTTP_PAGINATION",
+                &format!("{ppath}.mode"),
+                id,
+                "pagination.mode must be none, link_header, json_cursor, or offset.",
+            );
+            return;
+        }
+    };
+    if mode != "none" && !read_only {
+        report.error(
+            "INVALID_HTTP_PAGINATION",
+            &ppath,
+            id,
+            "Paginated http_request nodes must use a read-only method (GET, HEAD, OPTIONS) and sideEffects: none.",
+        );
+    }
+    if matches!(mode, "json_cursor" | "offset")
+        && http_method(node).is_some_and(|m| m.eq_ignore_ascii_case("HEAD"))
+    {
+        report.error(
+            "INVALID_HTTP_PAGINATION",
+            &ppath,
+            id,
+            "HEAD requests cannot use body-dependent pagination (json_cursor or offset); use link_header.",
+        );
+    }
+    if let Some(max_pages) = obj.get("maxPages") {
+        let valid = max_pages.as_u64().is_some_and(|n| (1..=10).contains(&n));
+        if !valid || mode == "none" {
+            report.error(
+                "INVALID_HTTP_PAGINATION",
+                &format!("{ppath}.maxPages"),
+                id,
+                "pagination.maxPages must be an integer from 1 to 10 on paginated modes.",
+            );
+        }
+    }
+    for key in obj.keys() {
+        if !allowed_keys.contains(&key.as_str()) {
+            report.error(
+                "INVALID_HTTP_PAGINATION",
+                &format!("{ppath}.{key}"),
+                id,
+                "Unknown pagination option for the selected mode.",
+            );
+        }
+    }
+    match mode {
+        "json_cursor" => {
+            if !obj
+                .get("cursorPath")
+                .and_then(Value::as_str)
+                .is_some_and(|p| valid_http_dot_path(p, false))
+            {
+                report.error(
+                    "INVALID_HTTP_PAGINATION",
+                    &format!("{ppath}.cursorPath"),
+                    id,
+                    "json_cursor pagination requires a valid cursorPath.",
+                );
+            }
+            if !obj
+                .get("queryParam")
+                .and_then(Value::as_str)
+                .is_some_and(valid_http_query_param)
+            {
+                report.error(
+                    "INVALID_HTTP_PAGINATION",
+                    &format!("{ppath}.queryParam"),
+                    id,
+                    "json_cursor pagination requires a valid queryParam.",
+                );
+            }
+        }
+        "offset" => {
+            let offset_param = obj.get("offsetParam").and_then(Value::as_str);
+            if !offset_param.is_some_and(valid_http_query_param) {
+                report.error(
+                    "INVALID_HTTP_PAGINATION",
+                    &format!("{ppath}.offsetParam"),
+                    id,
+                    "offset pagination requires a valid offsetParam.",
+                );
+            }
+            if let Some(lp) = obj.get("limitParam")
+                && !lp
+                    .as_str()
+                    .is_some_and(|p| valid_http_query_param(p) && Some(p) != offset_param)
+            {
+                report.error(
+                    "INVALID_HTTP_PAGINATION",
+                    &format!("{ppath}.limitParam"),
+                    id,
+                    "offset pagination limitParam must be a valid query param distinct from offsetParam.",
+                );
+            }
+            if !obj
+                .get("limit")
+                .and_then(Value::as_u64)
+                .is_some_and(|n| (1..=10_000).contains(&n))
+            {
+                report.error(
+                    "INVALID_HTTP_PAGINATION",
+                    &format!("{ppath}.limit"),
+                    id,
+                    "offset pagination requires an integer limit from 1 to 10000.",
+                );
+            }
+            if let Some(start) = obj.get("startOffset")
+                && start.as_u64().is_none_or(|n| n > 9_007_199_254_740_991)
+            {
+                report.error(
+                    "INVALID_HTTP_PAGINATION",
+                    &format!("{ppath}.startOffset"),
+                    id,
+                    "offset pagination startOffset must be a non-negative safe integer.",
+                );
+            }
+            let has_items = obj.contains_key("itemsPath");
+            let has_more = obj.contains_key("hasMorePath");
+            if !has_items {
+                report.error(
+                    "INVALID_HTTP_PAGINATION",
+                    &format!("{ppath}.itemsPath"),
+                    id,
+                    "offset pagination requires itemsPath.",
+                );
+            } else if !obj
+                .get("itemsPath")
+                .and_then(Value::as_str)
+                .is_some_and(|p| valid_http_dot_path(p, true))
+            {
+                report.error(
+                    "INVALID_HTTP_PAGINATION",
+                    &format!("{ppath}.itemsPath"),
+                    id,
+                    "offset pagination itemsPath must be a valid dot path or $.",
+                );
+            }
+            if has_more
+                && !obj
+                    .get("hasMorePath")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| valid_http_dot_path(p, false))
+            {
+                report.error(
+                    "INVALID_HTTP_PAGINATION",
+                    &format!("{ppath}.hasMorePath"),
+                    id,
+                    "offset pagination hasMorePath must be a valid dot path.",
+                );
+            }
+        }
+        _ => {}
     }
 }
 
@@ -2390,6 +2846,38 @@ fn validate_tool(
                 id,
                 "Static arguments violate the tool input schema.",
             );
+        }
+        if !options.allow_legacy_http && entry.get("name").is_some() {
+            let ann = entry.get("annotations").and_then(Value::as_object);
+            let read_only = ann.is_some_and(|a| {
+                a.get("readOnlyHint") == Some(&Value::Bool(true))
+                    && a.get("destructiveHint") != Some(&Value::Bool(true))
+            });
+            let idempotent = ann.is_some_and(|a| {
+                (a.get("idempotentHint") == Some(&Value::Bool(true))
+                    || a.get("readOnlyHint") == Some(&Value::Bool(true)))
+                    && a.get("destructiveHint") != Some(&Value::Bool(true))
+            });
+            let claims_read_only = matches!(
+                node.kind,
+                NodeKind::Query { .. } | NodeKind::RefreshEntity { .. }
+            ) || node.side_effects == Some(SideEffects::None);
+            if !read_only && claims_read_only {
+                report.error(
+                    "INVALID_SIDE_EFFECTS",
+                    path,
+                    id,
+                    "Tool annotations do not permit read-only execution; sideEffects cannot be none.",
+                );
+            }
+            if !idempotent && node.side_effects == Some(SideEffects::Idempotent) {
+                report.error(
+                    "INVALID_SIDE_EFFECTS",
+                    path,
+                    id,
+                    "Tool annotations do not establish idempotency; use sideEffects: non_idempotent with an idempotencyKey.",
+                );
+            }
         }
     } else if options.strict_tools {
         report.error(
@@ -3254,6 +3742,294 @@ mod tests {
                 }
             )
             .valid
+        );
+    }
+
+    #[test]
+    fn http_pagination_and_connect_secret_profile_rules_enforce_strict_parity_and_legacy_opt_out() {
+        let make = |node_extra: Value| {
+            let mut node = json!({
+                "id": "fetch",
+                "type": "http_request",
+                "method": "GET",
+                "url": "https://api.example.com/items",
+                "sideEffects": "none"
+            });
+            for (k, v) in node_extra.as_object().unwrap() {
+                node[k] = v.clone();
+            }
+            json!({
+                "schema": "archway.flows.definition.v1",
+                "slug": "http-strict-parity",
+                "title": "HTTP Strict Parity",
+                "tenant": {"connectProfileSlug": "primary"},
+                "trigger": {"id": "start", "type": "manual"},
+                "nodes": [node],
+                "edges": [{"from": "start", "port": "out", "to": "fetch"}]
+            })
+        };
+
+        assert!(
+            validate_flow_value(&make(json!({
+                "headers": {"Authorization": {"$secretRef": "connect:primary/stripe.key", "prefix": "Bearer "}},
+                "pagination": {"mode": "json_cursor", "cursorPath": "meta.next", "queryParam": "page[cursor]", "maxPages": 10}
+            })))
+            .valid
+        );
+
+        let over_cap = validate_flow_value(&make(json!({
+            "pagination": {"mode": "link_header", "maxPages": 11}
+        })));
+        assert!(!over_cap.valid);
+        assert!(
+            over_cap
+                .errors
+                .iter()
+                .any(|e| e.code == "INVALID_HTTP_PAGINATION")
+        );
+
+        let post_paginated = make(json!({
+            "method": "POST",
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {"$expr": "trigger.id"},
+            "pagination": {"mode": "link_header"}
+        }));
+        assert!(!validate_flow_value(&post_paginated).valid);
+        assert!(
+            validate_flow_with_schemas_opts(
+                &post_paginated,
+                &BTreeMap::new(),
+                ValidateOptions {
+                    allow_legacy_http: true,
+                    ..ValidateOptions::default()
+                }
+            )
+            .valid
+        );
+
+        let wrong_profile = make(json!({
+            "headers": {"Authorization": {"$secretRef": "connect:other/stripe.key", "prefix": "Bearer "}}
+        }));
+        let report = validate_flow_value(&wrong_profile);
+        assert!(!report.valid);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.code == "FORBIDDEN_SECRET_PROFILE")
+        );
+
+        for bad_key in [
+            "connect:primary/1key",
+            "connect:primary/key/",
+            &format!("connect:primary/{}", "a".repeat(129)),
+        ] {
+            let bad_ref = make(json!({
+                "headers": {"Authorization": {"$secretRef": bad_key, "prefix": "Bearer "}}
+            }));
+            assert!(!validate_flow_value(&bad_ref).valid, "accepted {bad_key}");
+        }
+
+        let null_effects = make(json!({
+            "sideEffects": null,
+            "pagination": {"mode": "link_header"}
+        }));
+        assert!(!validate_flow_value(&null_effects).valid);
+
+        let destructive_desc = json!({
+            "name": "shopify_get_order",
+            "inputSchema": {"type": "object"},
+            "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false}
+        });
+        let destructive_hash = canonical::tool_digest(&destructive_desc).unwrap();
+        let read_only_call = json!({
+            "schema": "archway.flows.definition.v1",
+            "slug": "repin-write-check",
+            "title": "Repin Write Check",
+            "tenant": {"connectProfileSlug": "primary"},
+            "trigger": {"id": "start", "type": "manual"},
+            "nodes": [{
+                "id": "call",
+                "type": "connect_tool",
+                "tool": "shopify_get_order",
+                "schemaHash": destructive_hash,
+                "sideEffects": "none",
+                "args": {}
+            }],
+            "edges": [{"from": "start", "port": "out", "to": "call"}]
+        });
+        let repin_report = validate_flow_with_schemas(
+            &read_only_call,
+            &BTreeMap::from([("shopify_get_order".into(), destructive_desc.clone())]),
+        );
+        assert!(!repin_report.valid);
+        assert!(
+            repin_report
+                .errors
+                .iter()
+                .any(|e| e.code == "INVALID_SIDE_EFFECTS")
+        );
+
+        let mut idempotent_call = read_only_call.clone();
+        idempotent_call["nodes"][0]["sideEffects"] = json!("idempotent");
+        let idemp_report = validate_flow_with_schemas(
+            &idempotent_call,
+            &BTreeMap::from([("shopify_get_order".into(), destructive_desc)]),
+        );
+        assert!(!idemp_report.valid);
+        assert!(
+            idemp_report
+                .errors
+                .iter()
+                .any(|e| e.code == "INVALID_SIDE_EFFECTS")
+        );
+
+        for incomplete_desc in [
+            json!({"name": "custom_q", "inputSchema": {"type": "object"}}),
+            json!({"name": "custom_q", "inputSchema": {"type": "object"}, "annotations": {}}),
+            json!({"name": "custom_q", "inputSchema": {"type": "object"}, "annotations": {"idempotentHint": true}}),
+        ] {
+            let h = canonical::tool_digest(&incomplete_desc).unwrap();
+            let q_flow = json!({
+                "schema": "archway.flows.definition.v1",
+                "slug": "partial-ann-check",
+                "title": "Partial Ann Check",
+                "tenant": {"connectProfileSlug": "primary"},
+                "trigger": {"id": "start", "type": "manual"},
+                "nodes": [{
+                    "id": "q",
+                    "type": "query",
+                    "tool": "custom_q",
+                    "schemaHash": h,
+                    "args": {}
+                }],
+                "edges": [{"from": "start", "port": "out", "to": "q"}]
+            });
+            let r = validate_flow_with_schemas(
+                &q_flow,
+                &BTreeMap::from([("custom_q".into(), incomplete_desc)]),
+            );
+            assert!(!r.valid);
+            assert!(r.errors.iter().any(|e| e.code == "INVALID_SIDE_EFFECTS"));
+        }
+
+        assert!(
+            validate_flow_value(&make(json!({
+                "method": "HEAD",
+                "pagination": {"mode": "link_header"}
+            })))
+            .valid
+        );
+        for bad_head in [
+            json!({"method": "HEAD", "pagination": {"mode": "json_cursor", "cursorPath": "next", "queryParam": "c"}}),
+            json!({"method": "HEAD", "pagination": {"mode": "offset", "offsetParam": "o", "limit": 10, "itemsPath": "items"}}),
+        ] {
+            let r = validate_flow_value(&make(bad_head));
+            assert!(!r.valid);
+            assert!(r.errors.iter().any(|e| e.code == "INVALID_HTTP_PAGINATION"));
+        }
+
+        // Unannotated tool cannot claim sideEffects: idempotent without affirmative idempotentHint: true
+        let unann_idemp_desc = json!({"name": "custom_write", "inputSchema": {"type": "object"}});
+        let unann_idemp_hash = canonical::tool_digest(&unann_idemp_desc).unwrap();
+        let unann_idemp_flow = json!({
+            "schema": "archway.flows.definition.v1",
+            "slug": "unann-idemp-check",
+            "title": "Unann Idemp Check",
+            "tenant": {"connectProfileSlug": "primary"},
+            "trigger": {"id": "start", "type": "manual"},
+            "nodes": [{
+                "id": "call",
+                "type": "connect_tool",
+                "tool": "custom_write",
+                "schemaHash": unann_idemp_hash,
+                "sideEffects": "idempotent",
+                "args": {}
+            }],
+            "edges": [{"from": "start", "port": "out", "to": "call"}]
+        });
+        let unann_report = validate_flow_with_schemas(
+            &unann_idemp_flow,
+            &BTreeMap::from([("custom_write".into(), unann_idemp_desc)]),
+        );
+        assert!(!unann_report.valid);
+        assert!(
+            unann_report
+                .errors
+                .iter()
+                .any(|e| e.code == "INVALID_SIDE_EFFECTS")
+        );
+
+        // Bracketed poll cursorQueryParam is rejected in legacy mode for replay parity and allowed in strict mode
+        let bracket_poll = json!({
+            "schema": "archway.flows.definition.v1",
+            "slug": "bracket-poll-check",
+            "title": "Bracket Poll Check",
+            "tenant": {"connectProfileSlug": "primary"},
+            "trigger": {
+                "id": "start",
+                "type": "poll",
+                "intervalSec": 60,
+                "source": {
+                    "kind": "http_request",
+                    "method": "GET",
+                    "url": "https://api.example.com/events",
+                    "cursorQueryParam": "page[after]"
+                },
+                "itemsPath": "items",
+                "cursorPath": "next",
+                "dedupeKeyPath": "id"
+            },
+            "nodes": [{"id": "done", "type": "noop"}],
+            "edges": [{"from": "start", "port": "out", "to": "done"}]
+        });
+        assert!(validate_flow_value(&bracket_poll).valid);
+        assert!(
+            !validate_flow_with_schemas_opts(
+                &bracket_poll,
+                &BTreeMap::new(),
+                ValidateOptions {
+                    allow_legacy_http: true,
+                    ..ValidateOptions::default()
+                },
+            )
+            .valid
+        );
+
+        let unknown_mode = validate_flow_value(&make(json!({
+            "pagination": {"mode": "bogus", "maxPages": 99}
+        })));
+        assert_eq!(unknown_mode.errors.len(), 1);
+        assert_eq!(unknown_mode.errors[0].path, "nodes[0].pagination.mode");
+
+        let poll_wrong_profile = json!({
+            "schema": "archway.flows.definition.v1",
+            "slug": "poll-profile-check",
+            "title": "Poll Profile Check",
+            "tenant": {"connectProfileSlug": "primary"},
+            "trigger": {
+                "id": "start",
+                "type": "poll",
+                "intervalSec": 60,
+                "source": {
+                    "kind": "http_request",
+                    "method": "GET",
+                    "url": "https://api.example.com/events",
+                    "headers": {"Authorization": {"$secretRef": "connect:other/api.key", "prefix": "Bearer "}}
+                },
+                "itemsPath": "items",
+                "dedupeKeyPath": "id"
+            },
+            "nodes": [{"id": "done", "type": "noop"}],
+            "edges": [{"from": "start", "port": "out", "to": "done"}]
+        });
+        let poll_report = validate_flow_value(&poll_wrong_profile);
+        assert!(!poll_report.valid);
+        assert!(
+            poll_report
+                .errors
+                .iter()
+                .any(|e| e.code == "FORBIDDEN_SECRET_PROFILE")
         );
     }
 }

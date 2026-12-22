@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use flows_data::{
     AggregateSpec, BlobStore, DEFAULT_EXTERNALIZE_THRESHOLD_BYTES, DataError, DedupeDecision,
@@ -13,10 +13,24 @@ use flows_kernel::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use temporalio_sdk::activities::ActivityError;
 
 use super::failure;
 use crate::workflow::join_by_key_values;
+
+pub(crate) fn http_key_digest_16(key: &str) -> [u8; 16] {
+    let hash = Sha256::digest(key.as_bytes());
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&hash[..16]);
+    out
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct LoopHttpKeyCheck {
+    pub qualified_node_id: String,
+    pub key_expr: String,
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct ExternalizeInput {
@@ -93,6 +107,10 @@ pub struct PartitionBlobInput {
     pub value: Value,
     pub batch_size: usize,
     pub max_items: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub http_key_checks: Vec<LoopHttpKeyCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<Value>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -106,32 +124,70 @@ impl PartitionBlobInput {
         self,
         store: &dyn BlobStore,
         threshold: usize,
-    ) -> Result<PartitionBlobOutput, DataError> {
+    ) -> Result<PartitionBlobOutput, ActivityError> {
         if self.batch_size == 0 || self.max_items == 0 {
-            return Err(DataError::InvalidKey);
+            return Err(data_error(DataError::InvalidKey));
         }
-        let hydrated = hydrate_if_ref(store, &self.org_id, self.value).await?;
-        let rows = items(hydrated)?;
+        let hydrated = hydrate_if_ref(store, &self.org_id, self.value)
+            .await
+            .map_err(data_error)?;
+        let rows = items(hydrated).map_err(data_error)?;
         if rows.len() > self.max_items {
-            return Err(DataError::ItemLimitExceeded);
+            return Err(data_error(DataError::ItemLimitExceeded));
+        }
+        if !self.http_key_checks.is_empty() {
+            let compiled = self
+                .http_key_checks
+                .iter()
+                .map(|check| {
+                    parse_expr(&check.key_expr)
+                        .map(|expr| (check.qualified_node_id.as_str(), expr))
+                        .map_err(|_| failure("INVALID_IDEMPOTENCY_KEY", true))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut local_seen: BTreeMap<&str, HashSet<[u8; 16]>> = BTreeMap::new();
+            let mut iter_data = self
+                .context
+                .unwrap_or_else(|| json!({"trigger":{}, "vars":{}, "steps":{}}));
+            for (index, item) in rows.iter().enumerate() {
+                iter_data["loop"] = json!({"index": index, "item": item});
+                for (node_key, expr) in &compiled {
+                    if let Ok(Value::String(raw_key)) = eval_expr(expr, &iter_data) {
+                        if raw_key.trim().is_empty() {
+                            continue;
+                        }
+                        let digest = http_key_digest_16(&raw_key);
+                        if !local_seen.entry(*node_key).or_default().insert(digest) {
+                            return Err(failure("DUPLICATE_IDEMPOTENCY_KEY", true));
+                        }
+                    }
+                }
+            }
         }
         let count = rows.len();
         let mut inline_budget = threshold.min(DEFAULT_EXTERNALIZE_THRESHOLD_BYTES);
         let mut batches = Vec::with_capacity(count.div_ceil(self.batch_size));
         for chunk in rows.chunks(self.batch_size) {
             let chunk_val = Value::Array(chunk.to_vec());
-            let stored = match flows_data::bounded_json_size(&chunk_val, inline_budget)? {
+            let stored = match flows_data::bounded_json_size(&chunk_val, inline_budget)
+                .map_err(data_error)?
+            {
                 Some(bytes) => {
                     inline_budget = inline_budget.saturating_sub(bytes);
                     chunk_val
                 }
-                None => externalize_if_large(store, &self.org_id, chunk_val, 0).await?,
+                None => externalize_if_large(store, &self.org_id, chunk_val, 0)
+                    .await
+                    .map_err(data_error)?,
             };
             batches.push(stored);
         }
         let output = PartitionBlobOutput { count, batches };
-        if flows_data::bounded_json_size(&output, 512 * 1024)?.is_none() {
-            return Err(DataError::ByteLimitExceeded);
+        if flows_data::bounded_json_size(&output, 512 * 1024)
+            .map_err(data_error)?
+            .is_none()
+        {
+            return Err(data_error(DataError::ByteLimitExceeded));
         }
         Ok(output)
     }
@@ -297,6 +353,9 @@ impl ShapeOperation {
         else {
             return self.compute();
         };
+        if scope.starts_with("_http_idemp:") {
+            return Err(DataError::InvalidKey);
+        }
         let rows = items(input)?;
         let unique = dedupe_items(&rows, &key_expr, base_ctx.as_ref())?;
         let expr = parse_expr(&key_expr)?;
@@ -359,5 +418,65 @@ impl ShapeOperation {
                 scope_key: Some(_), ..
             } => Err(DataError::InvalidKey),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flows_data::InMemoryBlobStore;
+
+    #[tokio::test]
+    async fn partition_blob_rejects_duplicate_http_idempotency_keys_across_batches() {
+        let store = InMemoryBlobStore::default();
+        let raw_items = json!([
+            {"id": "k1"},
+            {"id": "k2"},
+            {"id": "k1"}
+        ]);
+        let blob_ref = externalize_if_large(&store, "org_blob", raw_items, 0)
+            .await
+            .expect("externalize blob");
+        assert!(blob_ref.get("$blobRef").is_some());
+
+        let dup_err = PartitionBlobInput {
+            org_id: "org_blob".into(),
+            value: blob_ref,
+            batch_size: 1,
+            max_items: 100,
+            http_key_checks: vec![LoopHttpKeyCheck {
+                qualified_node_id: "send".into(),
+                key_expr: "concat('evt:', loop.item.id)".into(),
+            }],
+            context: Some(json!({"trigger": {}, "vars": {}, "steps": {}})),
+        }
+        .execute(&store, 1024)
+        .await
+        .err()
+        .expect("duplicate key across blob batches must fail closed");
+        assert!(
+            format!("{dup_err:?}").contains("DUPLICATE_IDEMPOTENCY_KEY"),
+            "expected DUPLICATE_IDEMPOTENCY_KEY, got {dup_err:?}"
+        );
+
+        let distinct_ref =
+            externalize_if_large(&store, "org_blob", json!([{"id": "k1"}, {"id": "k2"}]), 0)
+                .await
+                .expect("externalize distinct blob");
+        let ok = PartitionBlobInput {
+            org_id: "org_blob".into(),
+            value: distinct_ref,
+            batch_size: 1,
+            max_items: 100,
+            http_key_checks: vec![LoopHttpKeyCheck {
+                qualified_node_id: "send".into(),
+                key_expr: "concat('evt:', loop.item.id)".into(),
+            }],
+            context: Some(json!({"trigger": {}, "vars": {}, "steps": {}})),
+        }
+        .execute(&store, 1024)
+        .await
+        .expect("distinct keys across blob batches should pass");
+        assert_eq!(ok.count, 2);
     }
 }

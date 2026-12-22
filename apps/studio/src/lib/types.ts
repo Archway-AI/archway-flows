@@ -6,6 +6,7 @@ import type {
   ExtensionPicker,
   FlowTemplateDescriptor,
   JsonSchema,
+  ObservedSchemaEntry,
   PinnedConnectToolDescriptor,
 } from '@archwayai/flows-extensions';
 
@@ -57,6 +58,9 @@ export type StudioRunStatus = 'pending' | 'running' | 'succeeded' | 'failed' | '
 export interface StudioRunStep {
   nodeId: string;
   attempt?: number;
+  flowVersionId?: string;
+  toolName?: string;
+  schemaHash?: string;
   usedPinData?: boolean;
   skippedWrite?: boolean;
   outputTruncated?: boolean;
@@ -73,6 +77,8 @@ export interface StudioRunStep {
 export interface StudioRun {
   id: string;
   flowSlug: string;
+  flowVersionId?: string;
+  isEmbeddedChild?: boolean;
   status: StudioRunStatus;
   startedAt?: string;
   finishedAt?: string;
@@ -117,11 +123,37 @@ export interface StudioCopilotDraftResponse {
   diff: CopilotFlowDiff;
   usedTools: string[];
 }
+export interface StudioConnectToolsDiscovery {
+  liveAvailable: boolean;
+  tools: PinnedConnectToolDescriptor[];
+  skippedCount: number;
+  truncated: boolean;
+  reason?: string;
+}
+export interface StudioObservedNodeMetadata {
+  type: string;
+  tool?: string;
+  schemaHash?: string;
+  method?: string | { $expr: string };
+  url?: string | { $expr: string };
+  paginationMode?: string;
+}
+export interface StudioObservedSchemas {
+  flowVersionId?: string | null;
+  connectProfileSlug?: string | null;
+  nodeMetadata?: Record<string, StudioObservedNodeMetadata>;
+  byNodeId: Record<string, ObservedSchemaEntry>;
+  byToolName: Record<string, ObservedSchemaEntry>;
+  byScopedTool?: Record<string, ObservedSchemaEntry>;
+  suppressedPinNodeIds?: readonly string[];
+}
 export interface StudioDataSource {
   listFlowSummaries(): Promise<StudioFlowSummary[]>;
   listFlows(): Promise<StudioFlow[]>;
   getFlow(slug: string): Promise<StudioFlow>;
+  getLoadedVersionId?(slug: string): string | undefined;
   saveDraft(flow: StudioFlow): Promise<StudioFlow>;
+  saveDraftWithVersion?(flow: StudioFlow): Promise<{ flow: StudioFlow; versionId?: string }>;
   publishFlow(slug: string, versionId?: string): Promise<void>;
   listVersions?(slug: string): Promise<StudioFlowVersion[]>;
   listTemplates?(): Promise<FlowTemplateDescriptor[]>;
@@ -135,5 +167,7 @@ export interface StudioDataSource {
   simulateFlow(slug: string): Promise<StudioRun>;
   draftWithCopilot?(request: StudioCopilotDraftRequest): Promise<StudioCopilotDraftResponse>;
   listExtensions(): Promise<ExtensionManifest[]>;
+  listConnectTools?(profileSlug: string, options?: { refresh?: boolean }): Promise<StudioConnectToolsDiscovery>;
+  getObservedSchemas?(slug: string): Promise<StudioObservedSchemas>;
 }
-export type { CopilotDraftRequest, CopilotFlowDiff, DryRunSimulationResult, FlowValidationFinding, ExtensionManifest };
+export type { CopilotDraftRequest, CopilotFlowDiff, DryRunSimulationResult, FlowValidationFinding, ExtensionManifest, ObservedSchemaEntry };

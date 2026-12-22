@@ -5,7 +5,7 @@ import type { ConsoleAuthSuccess } from './console-auth.js';
 export const CONNECT_TOOL_DIGEST_ALGORITHM = 'connect-tool-digest/v1';
 export const PINNED_TOOL_FIELDS = ['name', 'description', 'inputSchema', 'outputSchema', 'annotations'] as const;
 export interface ToolAnnotations { readOnlyHint: boolean; destructiveHint: boolean; idempotentHint: boolean; openWorldHint: boolean }
-export interface PinnedConnectToolDescriptor { name: string; description?: string; inputSchema?: JsonSchema; outputSchema?: JsonSchema; annotations?: ToolAnnotations }
+export interface PinnedConnectToolDescriptor { name: string; title?: string; description?: string; inputSchema?: JsonSchema; outputSchema?: JsonSchema; annotations?: Partial<ToolAnnotations>; schemaHash?: string }
 export interface FlowToolDescriptor extends PinnedConnectToolDescriptor { inputSchema: JsonSchema; annotations: ToolAnnotations; schemaHash: string }
 export interface PublishedFlowRecord { flow: FlowDefinition; published: boolean; enabled: boolean }
 const compare = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0;

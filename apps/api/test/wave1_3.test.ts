@@ -102,6 +102,33 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
           starts.push(req);
           return { workflowId: req.workflowId, runId: `run-${starts.length}` };
         },
+        async listConnectTools() {
+          return {
+            liveAvailable: true,
+            tools: [
+              {
+                name: 'commerce_get_order',
+                schemaHash: `sha256:${'a'.repeat(64)}`,
+                inputSchema: { type: 'object' },
+                annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+              },
+              {
+                name: 'commerce_hold_fulfillment',
+                schemaHash: `sha256:${'b'.repeat(64)}`,
+                inputSchema: { type: 'object' },
+                annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+              },
+              {
+                name: 'mutate_op',
+                schemaHash: `sha256:${'c'.repeat(64)}`,
+                inputSchema: { type: 'object' },
+                annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+              },
+            ],
+            skippedCount: 0,
+            truncated: false,
+          };
+        },
         async syncSchedule(req) {
           syncedSchedules.push(req);
         },

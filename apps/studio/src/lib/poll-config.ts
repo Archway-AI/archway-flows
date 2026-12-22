@@ -686,7 +686,10 @@ export function buildConnectPollTriggerNode(
     kind: 'connect_tool',
     sideEffects: 'none',
     tool: tool.name,
-    schemaHash: computeToolDigest(tool),
+    schemaHash:
+      typeof tool.schemaHash === 'string' && /^sha256:[0-9a-f]{64}$/.test(tool.schemaHash)
+        ? tool.schemaHash
+        : computeToolDigest(tool),
     ...(inferred.cursorParam ? { cursorParam: inferred.cursorParam } : {}),
     ...(Object.keys(inferred.defaultArgs).length > 0 ? { args: inferred.defaultArgs } : {}),
   };

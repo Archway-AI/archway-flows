@@ -137,3 +137,148 @@ test('HTTP starter classifies ambiguous 5xx and headerless errors fail-closed', 
     );
   }
 });
+
+test('HTTP starter routes strict/V2 starts and v3 schedules to -v2 bridge endpoints and fails closed on 404', async () => {
+  const seenPaths: string[] = [];
+  const starter = new HttpWorkflowStarter({
+    url: 'http://bridge/',
+    authSecret: 'secret',
+    async fetch(url, init) {
+      const request = new Request(url, init);
+      const path = new URL(request.url).pathname;
+      const body = await request.text();
+      assert.ok(verifyInternalSignature(request.method, path, body, request.headers.get('x-archway-internal-signature'), 'secret'));
+      seenPaths.push(path);
+      if (path === '/workflows/start-sync-v2') {
+        return Response.json({
+          workflowId: 'wf-sync-v2',
+          runId: 'run-sync-v2',
+          alreadyExists: false,
+          response: { status: 200, headers: {}, body: { ok: true } },
+        });
+      }
+      if (path === '/workflows/start-v2') {
+        return Response.json({ workflowId: 'wf-v2', runId: 'run-v2', alreadyExists: false });
+      }
+      return new Response(null, { status: 204 });
+    },
+  });
+  await starter.startWorkflow({
+    orgId: 'org', workflowId: 'wf-v2', flowId: 'flow', flowSlug: 'slug',
+    flowVersionId: 'v1', runRecordId: 'rec', triggerEventId: 'evt', event: {}, strictHttpV1: true,
+  });
+  await starter.startSyncWebhook({
+    orgId: 'org', workflowId: 'wf-sync-v2', flowId: 'flow', flowSlug: 'slug',
+    flowVersionId: 'v1', runRecordId: 'rec', triggerEventId: 'evt', event: {},
+    definition: { nodes: [{ id: 'h', type: 'http_request', pagination: { mode: 'link_header' } }] },
+  });
+  await starter.syncSchedule({ orgId: 'org', scheduleId: 'sched-v3', actionVersion: 3 });
+  await starter.syncSchedule({ orgId: 'org', scheduleId: 'poll.orders', actionVersion: 2 });
+  await starter.syncSchedule({
+    orgId: 'org',
+    scheduleId: 'poll.bracket',
+    actionVersion: 1,
+    definition: {
+      trigger: { type: 'poll', source: { kind: 'http_request', cursorQueryParam: 'page[after]' } },
+      nodes: [],
+    },
+  });
+  await starter.syncSchedule({
+    orgId: 'org',
+    scheduleId: 'sched-exec-id',
+    actionVersion: 2,
+    definition: {
+      trigger: { id: 't', type: 'schedule' },
+      nodes: [
+        {
+          id: 'send',
+          type: 'http_request',
+          method: 'POST',
+          url: 'https://api.example.test/send',
+          idempotencyKey: { $expr: "concat('main:send:', trigger.executionId)" },
+        },
+      ],
+    },
+  });
+  await starter.syncSchedule({
+    orgId: 'org',
+    scheduleId: 'sched-blank-sub',
+    actionVersion: 2,
+    definition: {
+      trigger: { id: 't', type: 'schedule' },
+      nodes: [
+        {
+          id: 'sub',
+          type: 'subflow',
+          flowSlug: '   ',
+          slug: 'child-flow',
+          flowVersionId: 'v1',
+        },
+      ],
+    },
+  });
+  assert.deepEqual(seenPaths, [
+    '/workflows/start-v2',
+    '/workflows/start-sync-v2',
+    '/schedules/sync-v2',
+    '/schedules/sync-v2',
+    '/schedules/sync-v2',
+    '/schedules/sync-v2',
+    '/schedules/sync-v2',
+  ]);
+
+  // Explicit legacy actionVersion=2 is preserved on /schedules/sync so the bridge distinguishes rollback from legacy replicas
+  let legacyScheduleBody = '';
+  const legacySchedStarter = new HttpWorkflowStarter({
+    url: 'http://bridge/',
+    authSecret: 'secret',
+    async fetch(url, init) {
+      const request = new Request(url, init);
+      assert.equal(new URL(request.url).pathname, '/schedules/sync');
+      legacyScheduleBody = await request.text();
+      return new Response(null, { status: 204 });
+    },
+  });
+  await legacySchedStarter.syncSchedule({
+    orgId: 'org',
+    scheduleId: 'sched-rollback',
+    actionVersion: 2,
+    definition: { trigger: { id: 't', type: 'schedule' }, nodes: [{ id: 'n', type: 'noop' }] },
+  });
+  assert.equal((JSON.parse(legacyScheduleBody) as { actionVersion?: number }).actionVersion, 2);
+
+  // Legacy strictHttpV1: false omits strictHttpV1 from wire payload so old bridges see legacy shape
+  let legacyBody = '';
+  const legacyStarter = new HttpWorkflowStarter({
+    url: 'http://bridge/',
+    authSecret: 'secret',
+    async fetch(url, init) {
+      const request = new Request(url, init);
+      assert.equal(new URL(request.url).pathname, '/workflows/start');
+      legacyBody = await request.text();
+      return Response.json({ workflowId: 'wf-leg', runId: 'run-leg', alreadyExists: false });
+    },
+  });
+  await legacyStarter.startWorkflow({
+    orgId: 'org', workflowId: 'wf-leg', flowId: 'flow', flowSlug: 'slug',
+    flowVersionId: 'v1', runRecordId: 'rec', triggerEventId: 'evt', event: {}, strictHttpV1: false,
+  });
+  assert.equal(Object.hasOwn(JSON.parse(legacyBody) as Record<string, unknown>, 'strictHttpV1'), false);
+
+  const oldBridgeStarter = new HttpWorkflowStarter({
+    url: 'http://bridge/',
+    authSecret: 'secret',
+    async fetch() { return new Response('not found', { status: 404 }); },
+  });
+  await assert.rejects(
+    oldBridgeStarter.startWorkflow({
+      orgId: 'org', workflowId: 'wf-old', flowId: 'flow', flowSlug: 'slug',
+      flowVersionId: 'v1', runRecordId: 'rec', triggerEventId: 'evt', event: {}, strictHttpV1: true,
+    }),
+    (err: unknown) =>
+      err instanceof WorkflowBridgeError &&
+      err.status === 404 &&
+      err.confirmedNotStarted === true &&
+      err.confirmedStarted === false,
+  );
+});

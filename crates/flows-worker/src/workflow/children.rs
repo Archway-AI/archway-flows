@@ -1,13 +1,17 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::activities::{
-    ExternalizeInput, ExternalizeRequest, FlowActivities, HydrateInput, PartitionBlobInput,
-    combine_batches,
+    ExternalizeInput, ExternalizeRequest, FlowActivities, HydrateInput, LoopHttpKeyCheck,
+    PartitionBlobInput, combine_batches,
 };
 use flows_data::{BlobRefEnvelope, DEFAULT_EXTERNALIZE_THRESHOLD_BYTES};
 use flows_kernel::{
-    expr::{extract_step_refs, parse_expr},
-    ir::{Config, EdgeSpec, InlineBody, NodeSpec},
+    expr::{
+        TriggerIdentityContext, collect_for_each_trigger_identity,
+        collect_subflow_trigger_identity, eval_expr, extract_step_refs, parse_expr,
+    },
+    ir::{Config, EdgeSpec, ExprOrString, InlineBody, NodeKind, NodeSpec, OnErrorStrategy},
+    validate::needs_idempotency_key,
 };
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
@@ -20,9 +24,196 @@ use temporalio_sdk::{
 };
 
 use super::{
-    ConnectionsEventSignal, Execution, FlowRun, FlowRunInput, Graph, LedgerDecisionSignal, Output,
-    State, Step, StepResult, data::json_size, template, termination,
+    ConnectionsEventSignal, Execution, FlowRun, FlowRunInput, FlowRunV2, Graph,
+    LedgerDecisionSignal, Output, State, Step, StepResult, data::json_size,
+    definition_requires_v2_worker, http_key_digest_16, qualified_http_node_key, template,
+    termination,
 };
+
+fn resolve_strict_subflow_pin(config: &serde_json::Map<String, Value>) -> Option<(&str, &str)> {
+    let version = config
+        .get("flowVersionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())?;
+    let slug = config
+        .get("flowSlug")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            config
+                .get("slug")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            config
+                .get("definition")?
+                .get("slug")?
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })?;
+    Some((slug, version))
+}
+
+fn value_has_non_idempotent_http_nodes(
+    nodes: &[Value],
+    subflows: &BTreeMap<String, Value>,
+    depth: usize,
+) -> bool {
+    if depth > 8 {
+        return true;
+    }
+    for raw in nodes {
+        let Some(obj) = raw.as_object() else {
+            continue;
+        };
+        match obj.get("type").and_then(Value::as_str) {
+            Some("http_request")
+                if serde_json::from_value::<NodeSpec>(raw.clone())
+                    .ok()
+                    .is_some_and(|spec| needs_idempotency_key(&spec)) =>
+            {
+                return true;
+            }
+            Some("for_each") => {
+                if let Some(body) = obj.get("body") {
+                    if let Some(arr) = body.as_array()
+                        && value_has_non_idempotent_http_nodes(arr, subflows, depth + 1)
+                    {
+                        return true;
+                    }
+                    if let Some(arr) = body.get("nodes").and_then(Value::as_array)
+                        && value_has_non_idempotent_http_nodes(arr, subflows, depth + 1)
+                    {
+                        return true;
+                    }
+                }
+            }
+            Some("subflow") => {
+                if let Some(def_nodes) = obj
+                    .get("definition")
+                    .and_then(|d| d.get("nodes"))
+                    .and_then(Value::as_array)
+                    && value_has_non_idempotent_http_nodes(def_nodes, subflows, depth + 1)
+                {
+                    return true;
+                }
+                if let Some((slug, version)) = resolve_strict_subflow_pin(obj)
+                    && let Some(ext_nodes) = subflows
+                        .get(&format!("{slug}:{version}"))
+                        .and_then(|d| d.get("nodes"))
+                        .and_then(Value::as_array)
+                    && value_has_non_idempotent_http_nodes(ext_nodes, subflows, depth + 1)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn definition_has_non_idempotent_http(
+    definition: &Value,
+    subflows: &BTreeMap<String, Value>,
+) -> bool {
+    definition
+        .get("nodes")
+        .and_then(Value::as_array)
+        .is_some_and(|nodes| value_has_non_idempotent_http_nodes(nodes, subflows, 0))
+}
+
+#[derive(Default)]
+struct BodyHttpWriteAnalysis {
+    unconditional_checks: Vec<LoopHttpKeyCheck>,
+    has_any_http_writes: bool,
+}
+
+fn analyze_body_http_writes(
+    body: &Body,
+    subflows: &BTreeMap<String, Value>,
+    parent_scope: &str,
+) -> BodyHttpWriteAnalysis {
+    let body_node_ids: BTreeSet<&str> = body.nodes.iter().map(|n| n.id.as_str()).collect();
+    let has_conditional_flow = body.nodes.iter().any(|n| {
+        matches!(
+            n.kind,
+            NodeKind::Branch { .. }
+                | NodeKind::Switch { .. }
+                | NodeKind::Approval { .. }
+                | NodeKind::HoldUntil { .. }
+        ) || n.on_error.as_ref().is_some_and(|p| {
+            matches!(
+                p.strategy,
+                OnErrorStrategy::Route | OnErrorStrategy::Continue
+            )
+        })
+    });
+    let mut out = BodyHttpWriteAnalysis::default();
+    for node in &body.nodes {
+        match &node.kind {
+            NodeKind::HttpRequest { .. } if needs_idempotency_key(node) => {
+                out.has_any_http_writes = true;
+                let qualified = qualified_http_node_key(parent_scope, &node.id);
+                let direct_static = !has_conditional_flow
+                    && matches!(
+                        &node.idempotency_key,
+                        Some(ExprOrString::Expr(key_expr))
+                            if parse_expr(&key_expr.source).ok().is_some_and(|parsed| {
+                                extract_step_refs(&parsed)
+                                    .iter()
+                                    .all(|step_id| !body_node_ids.contains(step_id.as_str()))
+                            })
+                    );
+                if direct_static && let Some(ExprOrString::Expr(key_expr)) = &node.idempotency_key {
+                    out.unconditional_checks.push(LoopHttpKeyCheck {
+                        qualified_node_id: qualified,
+                        key_expr: key_expr.source.clone(),
+                    });
+                }
+            }
+            NodeKind::ForEach {
+                body: nested_body, ..
+            } => {
+                let nested_has_http = match nested_body {
+                    Some(InlineBody::Sequence(nodes)) | Some(InlineBody::Graph { nodes, .. }) => {
+                        serde_json::to_value(nodes)
+                            .ok()
+                            .and_then(|v| v.as_array().cloned())
+                            .is_some_and(|arr| {
+                                value_has_non_idempotent_http_nodes(&arr, subflows, 1)
+                            })
+                    }
+                    None => true,
+                };
+                if nested_has_http {
+                    out.has_any_http_writes = true;
+                }
+            }
+            NodeKind::Subflow(cfg) => {
+                let mut sub_has_http = cfg
+                    .get("definition")
+                    .is_some_and(|def| definition_has_non_idempotent_http(def, subflows));
+                if !sub_has_http
+                    && let Some((slug, version)) = resolve_strict_subflow_pin(cfg)
+                    && let Some(ext) = subflows.get(&format!("{slug}:{version}"))
+                {
+                    sub_has_http = definition_has_non_idempotent_http(ext, subflows);
+                }
+                if sub_has_http {
+                    out.has_any_http_writes = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
 
 const INVALID: &str = "INVALID_FOREACH";
 const MAX_FOREACH_ITEMS: usize = 10_000;
@@ -41,7 +232,7 @@ impl ChildScope {
         Self(format!("{}:branch:{fork}:{name}", self.0))
     }
 
-    fn id(&self, parent: &str, step: &str, suffix: &str) -> String {
+    pub(super) fn id(&self, parent: &str, step: &str, suffix: &str) -> String {
         format!("{parent}:{step}{}:{suffix}", self.0)
     }
 }
@@ -176,6 +367,24 @@ pub struct BatchInput {
     data: Value,
     start_index: usize,
     items: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    http_key_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    http_dedupe_run_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    http_dedupe_deadline_ms: Option<i64>,
+}
+
+#[derive(Default)]
+struct BatchInherit {
+    cancel: bool,
+    person: Option<String>,
+    inline_js: bool,
+    strict_http: bool,
+    trigger_identity: Option<TriggerIdentityContext>,
+    http_key_scope: Option<String>,
+    http_dedupe_run_scope: Option<String>,
+    http_dedupe_deadline_ms: Option<i64>,
 }
 
 impl BatchInput {
@@ -186,15 +395,28 @@ impl BatchInput {
         context: &Value,
         start_index: usize,
         items: Value,
-        (inherit_cancel, inherit_person, inherit_inline_js): (bool, Option<String>, bool),
+        inherit: BatchInherit,
     ) -> StepResult<Self> {
         let batch = Self {
             run: FlowRunInput {
                 record_steps: Some(false),
                 register_run: None,
-                cancel_on_withdrawal: if inherit_cancel { Some(true) } else { None },
-                person_key: inherit_person.or_else(|| run.person_key.clone()),
-                inline_js_code: if inherit_inline_js { Some(true) } else { None },
+                cancel_on_withdrawal: if inherit.cancel { Some(true) } else { None },
+                person_key: inherit.person.or_else(|| run.person_key.clone()),
+                inline_js_code: if inherit.inline_js { Some(true) } else { None },
+                strict_http_v1: if inherit.strict_http {
+                    Some(true)
+                } else {
+                    None
+                },
+                trigger_identity: if inherit.strict_http {
+                    inherit.trigger_identity
+                } else {
+                    None
+                },
+                http_key_scope: None,
+                http_dedupe_run_scope: None,
+                http_dedupe_deadline_ms: None,
                 ..run.clone()
             },
             profile: profile.to_owned(),
@@ -202,6 +424,9 @@ impl BatchInput {
             data: context.clone(),
             start_index,
             items,
+            http_key_scope: inherit.http_key_scope,
+            http_dedupe_run_scope: inherit.http_dedupe_run_scope,
+            http_dedupe_deadline_ms: inherit.http_dedupe_deadline_ms,
         };
         if json_size(&batch, MAX_BATCH_BYTES)
             .map_err(|_| INVALID)?
@@ -229,10 +454,37 @@ impl State for FlowBatchChild {
     }
 }
 
-#[workflow_methods]
+trait BatchState: State {
+    fn take_batch_input(&mut self) -> Option<BatchInput>;
+}
+
+impl BatchState for FlowBatchChild {
+    fn take_batch_input(&mut self) -> Option<BatchInput> {
+        self.input.take()
+    }
+}
+
+#[workflow]
+#[derive(Default)]
+pub struct FlowBatchChildV2(FlowBatchChild);
+
+impl State for FlowBatchChildV2 {
+    fn flow(&self) -> &FlowRun {
+        self.0.flow()
+    }
+    fn flow_mut(&mut self) -> &mut FlowRun {
+        self.0.flow_mut()
+    }
+}
+
+impl BatchState for FlowBatchChildV2 {
+    fn take_batch_input(&mut self) -> Option<BatchInput> {
+        self.0.input.take()
+    }
+}
+
 impl FlowBatchChild {
-    #[init]
-    fn new(_ctx: &WorkflowContextView, input: BatchInput) -> Self {
+    fn from_input(input: BatchInput) -> Self {
         let cancel_on_withdrawal = input.run.cancel_on_withdrawal.unwrap_or(false)
             || input
                 .run
@@ -250,6 +502,50 @@ impl FlowBatchChild {
             },
             input: Some(input),
         }
+    }
+}
+
+#[workflow_methods]
+impl FlowBatchChildV2 {
+    #[init]
+    fn new(_ctx: &WorkflowContextView, input: BatchInput) -> Self {
+        Self(FlowBatchChild::from_input(input))
+    }
+
+    #[query(name = "org_id")]
+    pub fn org_id(&self, _ctx: &WorkflowContextView) -> Option<String> {
+        self.0.state.org_id.clone()
+    }
+
+    #[signal(name = "connections.event")]
+    pub fn connections_event(
+        &mut self,
+        _ctx: &mut SyncWorkflowContext<Self>,
+        signal: ConnectionsEventSignal,
+    ) {
+        self.0.state.receive_event(signal);
+    }
+
+    #[signal(name = "ledger.decision")]
+    pub fn ledger_decision(
+        &mut self,
+        _ctx: &mut SyncWorkflowContext<Self>,
+        signal: LedgerDecisionSignal,
+    ) {
+        self.0.state.receive_decision(signal);
+    }
+
+    #[run]
+    pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<Value> {
+        run_batch_child(ctx).await
+    }
+}
+
+#[workflow_methods]
+impl FlowBatchChild {
+    #[init]
+    fn new(_ctx: &WorkflowContextView, input: BatchInput) -> Self {
+        Self::from_input(input)
     }
 
     #[query(name = "org_id")]
@@ -277,72 +573,103 @@ impl FlowBatchChild {
 
     #[run]
     pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<Value> {
-        let mut input = ctx
-            .state_mut(|s| s.input.take())
-            .ok_or_else(|| termination(INVALID))?;
-        input.run.validate_org().map_err(termination)?;
-        input.run.record_steps = Some(false);
-        let inline_js = input.run.inline_js_code == Some(true);
-        ctx.state_mut(|s| s.state.inline_js_code = inline_js);
-        let body = &input.body;
-        let graph = Graph::new(&body.entry, &body.nodes, &body.edges, &input.profile)
-            .map_err(termination)?;
-        let mut exec = Execution::new(ctx, &input.run, &graph);
-        let roots = graph
-            .targets(&body.entry, "item")
-            .chain(graph.targets(&body.entry, "out"))
-            .collect::<BTreeSet<_>>();
-        let raw_items = if input.items.get("$blobRef").is_some() {
-            let options = LocalActivityOptions::builder()
-                .schedule_to_close_timeout(input.run.timeout())
-                .include_arguments_in_marker(false)
-                .cancellation_token(exec.cancel.clone())
-                .build();
-            ctx.execute_local_activity(
-                FlowActivities::hydrate_blob,
-                HydrateInput {
-                    org_id: input.run.org_id.clone(),
-                    value: input.items,
-                },
-                options,
-            )
-            .await
-            .map_err(|_| termination("BLOB_NOT_FOUND"))?
-        } else {
-            input.items
-        };
-        let Value::Array(items) = raw_items else {
-            return Err(termination(INVALID));
-        };
-        let mut results = Vec::with_capacity(items.len());
-        let mut data = input.data;
-        for (local_idx, item) in items.into_iter().enumerate() {
-            let index = input
-                .start_index
-                .checked_add(local_idx)
-                .ok_or_else(|| termination(INVALID))?;
-            exec.scope = ChildScope::item(index);
-            data["loop"] = json!({"item":item,"index":index});
-            let value = exec
-                .walk(roots.clone(), &mut data)
-                .await
-                .map_err(termination)?;
-            results.push(value.unwrap_or_default());
-            let steps = data["steps"]
-                .as_object_mut()
-                .ok_or_else(|| termination(INVALID))?;
-            for node in &body.nodes {
-                steps.remove(&node.id);
-            }
-            ctx.state_mut(|s| {
-                s.state.approvals.clear();
-                s.state.consumed_approvals.clear();
-            });
-        }
-        exec.child_value(Value::Array(results))
-            .await
-            .map_err(termination)
+        run_batch_child(ctx).await
     }
+}
+
+async fn run_batch_child<W: BatchState>(ctx: &mut WorkflowContext<W>) -> WorkflowResult<Value> {
+    let mut input = ctx
+        .state_mut(|s| s.take_batch_input())
+        .ok_or_else(|| termination(INVALID))?;
+    input.run.validate_org().map_err(termination)?;
+    input.run.record_steps = Some(false);
+    let inline_js = input.run.inline_js_code == Some(true);
+    let strict_http =
+        input.run.strict_http_v1 == Some(true) && ctx.patched(super::HTTP_PAGINATION_V1_PATCH);
+    let trigger_identity = if strict_http {
+        input.run.trigger_identity.clone()
+    } else {
+        None
+    };
+    let initial_scope = input.http_key_scope.clone().unwrap_or_default();
+    let initial_dedupe_scope = if strict_http {
+        input.http_dedupe_run_scope.clone().unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let initial_dedupe_deadline = if strict_http {
+        input.http_dedupe_deadline_ms
+    } else {
+        None
+    };
+    ctx.state_mut(|s| {
+        let flow = s.flow_mut();
+        flow.inline_js_code = inline_js;
+        flow.strict_http_v1 = strict_http;
+        flow.trigger_identity = trigger_identity;
+        flow.http_key_scope = initial_scope;
+        flow.http_dedupe_run_scope = initial_dedupe_scope;
+        flow.http_dedupe_deadline_ms = initial_dedupe_deadline;
+    });
+    let body = &input.body;
+    let graph =
+        Graph::new(&body.entry, &body.nodes, &body.edges, &input.profile).map_err(termination)?;
+    let mut exec = Execution::new(ctx, &input.run, &graph);
+    let roots = graph
+        .targets(&body.entry, "item")
+        .chain(graph.targets(&body.entry, "out"))
+        .collect::<BTreeSet<_>>();
+    let raw_items = if input.items.get("$blobRef").is_some() {
+        let options = LocalActivityOptions::builder()
+            .schedule_to_close_timeout(input.run.timeout())
+            .include_arguments_in_marker(false)
+            .cancellation_token(exec.cancel.clone())
+            .build();
+        ctx.execute_local_activity(
+            FlowActivities::hydrate_blob,
+            HydrateInput {
+                org_id: input.run.org_id.clone(),
+                value: input.items,
+            },
+            options,
+        )
+        .await
+        .map_err(|_| termination("BLOB_NOT_FOUND"))?
+    } else {
+        input.items
+    };
+    let Value::Array(items) = raw_items else {
+        return Err(termination(INVALID));
+    };
+    let mut results = Vec::with_capacity(items.len());
+    let mut data = input.data;
+    for (local_idx, item) in items.into_iter().enumerate() {
+        let index = input
+            .start_index
+            .checked_add(local_idx)
+            .ok_or_else(|| termination(INVALID))?;
+        exec.scope = ChildScope::item(index);
+        data["loop"] = json!({"item":item,"index":index});
+        let value = exec
+            .walk(roots.clone(), &mut data)
+            .await
+            .map_err(termination)?;
+        results.push(value.unwrap_or_default());
+        let steps = data["steps"]
+            .as_object_mut()
+            .ok_or_else(|| termination(INVALID))?;
+        for node in &body.nodes {
+            steps.remove(&node.id);
+        }
+        ctx.state_mut(|s| {
+            let flow = s.flow_mut();
+            flow.approvals.clear();
+            flow.consumed_approvals.clear();
+        });
+    }
+    exec.child_value(Value::Array(results))
+        .await
+        .map_err(termination)
 }
 
 enum ChildOutput {
@@ -390,6 +717,7 @@ fn child_error(error: ChildWorkflowExecutionError) -> &'static str {
         match failure.message.as_str() {
             "LEDGER_COMPLETION_UNCONFIRMED" => return "LEDGER_COMPLETION_UNCONFIRMED",
             "GOVERNED_OUTCOME_UNKNOWN" => return "GOVERNED_OUTCOME_UNKNOWN",
+            "DUPLICATE_IDEMPOTENCY_KEY" => return "DUPLICATE_IDEMPOTENCY_KEY",
             _ => {}
         }
         cause = failure.cause.as_deref();
@@ -452,12 +780,57 @@ impl<W: State> Execution<'_, W> {
         let batch_size = size(extra, "batchSize", 25, 100)?;
         let concurrency = size(extra, "maxConcurrency", 5, 20)?;
         let raw_items = template(extra.get("items").ok_or(INVALID)?, data).map_err(|_| INVALID)?;
+        let (
+            parent_cancel,
+            parent_person,
+            parent_inline_js,
+            parent_strict_http,
+            parent_trigger_identity,
+            parent_key_scope,
+            parent_dedupe_scope,
+            parent_dedupe_deadline,
+        ) = self.ctx.state(|s| {
+            let flow = s.flow();
+            (
+                flow.cancel_on_withdrawal,
+                flow.person_key.clone(),
+                flow.inline_js_code,
+                flow.strict_http_v1,
+                flow.trigger_identity.clone(),
+                flow.http_key_scope.clone(),
+                flow.http_dedupe_run_scope.clone(),
+                flow.http_dedupe_deadline_ms,
+            )
+        });
+        let dedupe_patched = parent_strict_http && !parent_dedupe_scope.is_empty();
+        let prebuilt_body = if dedupe_patched {
+            Body::new(self.graph, step.id, body).ok()
+        } else {
+            None
+        };
+        let prebuilt_context = match &prebuilt_body {
+            Some(b) => b.context(data).ok(),
+            None => None,
+        };
+        let body_http_analysis = prebuilt_body
+            .as_ref()
+            .map(|b| analyze_body_http_writes(b, &self.run.subflows, &parent_key_scope))
+            .unwrap_or_default();
         let (total_count, batch_payloads): (usize, Vec<Value>) =
             if raw_items.get("$blobRef").is_some()
                 && self.ctx.patched(super::BLOB_CONSUMER_V1_PATCH)
             {
                 let mut opts = self.run.options(None);
                 opts.cancellation_token = Some(step.cancel.clone());
+                let (http_key_checks, context) =
+                    if dedupe_patched && !body_http_analysis.unconditional_checks.is_empty() {
+                        (
+                            body_http_analysis.unconditional_checks.clone(),
+                            prebuilt_context.clone(),
+                        )
+                    } else {
+                        (Vec::new(), None)
+                    };
                 let partitioned = self
                     .ctx
                     .execute_activity(
@@ -467,6 +840,8 @@ impl<W: State> Execution<'_, W> {
                             value: raw_items,
                             batch_size,
                             max_items: MAX_FOREACH_ITEMS,
+                            http_key_checks,
+                            context,
                         },
                         opts,
                     )
@@ -475,6 +850,37 @@ impl<W: State> Execution<'_, W> {
                 (partitioned.count, partitioned.batches)
             } else {
                 let items = parse_loop_items(raw_items)?;
+                if dedupe_patched
+                    && !items.is_empty()
+                    && !body_http_analysis.unconditional_checks.is_empty()
+                    && let Some(ctx_val) = prebuilt_context.as_ref()
+                {
+                    let compiled = body_http_analysis
+                        .unconditional_checks
+                        .iter()
+                        .map(|check| {
+                            parse_expr(&check.key_expr)
+                                .map(|expr| (check.qualified_node_id.as_str(), expr))
+                                .map_err(|_| "INVALID_IDEMPOTENCY_KEY")
+                        })
+                        .collect::<StepResult<Vec<_>>>()?;
+                    let mut local_seen: BTreeMap<&str, HashSet<[u8; 16]>> = BTreeMap::new();
+                    let mut iter_data = ctx_val.clone();
+                    for (index, item) in items.iter().enumerate() {
+                        iter_data["loop"] = json!({"index": index, "item": item});
+                        for (node_key, expr) in &compiled {
+                            if let Ok(Value::String(raw_key)) = eval_expr(expr, &iter_data) {
+                                if raw_key.trim().is_empty() {
+                                    continue;
+                                }
+                                let digest = http_key_digest_16(&raw_key);
+                                if !local_seen.entry(*node_key).or_default().insert(digest) {
+                                    return Err("DUPLICATE_IDEMPOTENCY_KEY");
+                                }
+                            }
+                        }
+                    }
+                }
                 let count = items.len();
                 let chunks = items
                     .chunks(batch_size)
@@ -487,15 +893,29 @@ impl<W: State> Execution<'_, W> {
         step.input =
             json!({"count":total_count,"batchSize":batch_size,"maxConcurrency":concurrency});
         if !batch_payloads.is_empty() {
-            let body = Body::new(self.graph, step.id, body)?;
-            let context = body.context(data)?;
-            let (parent_cancel, parent_person, parent_inline_js) = self.ctx.state(|s| {
-                (
-                    s.flow().cancel_on_withdrawal,
-                    s.flow().person_key.clone(),
-                    s.flow().inline_js_code,
+            let body = match prebuilt_body {
+                Some(b) => b,
+                None => Body::new(self.graph, step.id, body)?,
+            };
+            let context = match prebuilt_context {
+                Some(c) => c,
+                None => body.context(data)?,
+            };
+            let batch_trigger_identity = if parent_strict_http {
+                collect_for_each_trigger_identity(
+                    extra.get("items"),
+                    data,
+                    parent_trigger_identity.as_ref(),
                 )
-            });
+            } else {
+                None
+            };
+            let track_http_dedupe = dedupe_patched && body_http_analysis.has_any_http_writes;
+            let batch_uses_v2 = parent_strict_http
+                && (track_http_dedupe
+                    || serde_json::to_value(&body.nodes).is_ok_and(|nodes| {
+                        definition_requires_v2_worker(&json!({"nodes": nodes}), &self.run.subflows)
+                    }));
             let pre_reg_patched = self.ctx.patched(super::CHILD_PRE_REGISTER_V1_PATCH);
             let inherit_cancel = parent_cancel && pre_reg_patched;
             let inherit_person = if pre_reg_patched { parent_person } else { None };
@@ -513,19 +933,50 @@ impl<W: State> Execution<'_, W> {
                             &context,
                             start_index,
                             batch_payloads[idx].clone(),
-                            (inherit_cancel, inherit_person.clone(), parent_inline_js),
+                            BatchInherit {
+                                cancel: inherit_cancel,
+                                person: inherit_person.clone(),
+                                inline_js: parent_inline_js,
+                                strict_http: parent_strict_http,
+                                trigger_identity: batch_trigger_identity.clone(),
+                                http_key_scope: if track_http_dedupe && !parent_key_scope.is_empty()
+                                {
+                                    Some(parent_key_scope.clone())
+                                } else {
+                                    None
+                                },
+                                http_dedupe_run_scope: if track_http_dedupe {
+                                    Some(parent_dedupe_scope.clone())
+                                } else {
+                                    None
+                                },
+                                http_dedupe_deadline_ms: if track_http_dedupe {
+                                    parent_dedupe_deadline
+                                } else {
+                                    None
+                                },
+                            },
                         )?;
                         let id =
                             self.scope
                                 .id(self.ctx.workflow_id(), step.id, &format!("batch:{idx}"));
                         let opts = child_options(id, &self.cancel, true, false);
                         Ok(async move {
-                            let child = self
-                                .ctx
-                                .start_child_workflow(FlowBatchChild::run, batch, opts)
-                                .await
-                                .map_err(|_| "CHILD_START_FAILED")?;
-                            child.result().await.map_err(child_error)
+                            if batch_uses_v2 {
+                                let child = self
+                                    .ctx
+                                    .start_child_workflow(FlowBatchChildV2::run, batch, opts)
+                                    .await
+                                    .map_err(|_| "CHILD_START_FAILED")?;
+                                child.result().await.map_err(child_error)
+                            } else {
+                                let child = self
+                                    .ctx
+                                    .start_child_workflow(FlowBatchChild::run, batch, opts)
+                                    .await
+                                    .map_err(|_| "CHILD_START_FAILED")?;
+                                child.result().await.map_err(child_error)
+                            }
                         })
                     })
                     .collect::<StepResult<Vec<_>>>()?;
@@ -533,6 +984,7 @@ impl<W: State> Execution<'_, W> {
                 for code in [
                     "LEDGER_COMPLETION_UNCONFIRMED",
                     "GOVERNED_OUTCOME_UNKNOWN",
+                    "DUPLICATE_IDEMPOTENCY_KEY",
                     "CANCELLED",
                 ] {
                     if outputs.iter().any(|r| r.as_ref().err() == Some(&code)) {
@@ -558,17 +1010,51 @@ impl<W: State> Execution<'_, W> {
         data: &Value,
         step: &mut Step<'_>,
     ) -> StepResult<Output> {
-        let (mut input, wait) = subflow_input(self.graph.profile, config, data, step)?;
         let is_embedded_child = config.get("definition").is_some();
-        let (parent_cancel, parent_person, parent_inline_js) = self.ctx.state(|s| {
+        let (
+            parent_cancel,
+            parent_person,
+            parent_inline_js,
+            parent_strict_http,
+            parent_trigger_identity,
+            parent_key_scope,
+            parent_dedupe_scope,
+            parent_dedupe_deadline,
+        ) = self.ctx.state(|s| {
+            let flow = s.flow();
             (
-                s.flow().cancel_on_withdrawal,
-                s.flow().person_key.clone(),
-                s.flow().inline_js_code,
+                flow.cancel_on_withdrawal,
+                flow.person_key.clone(),
+                flow.inline_js_code,
+                flow.strict_http_v1,
+                flow.trigger_identity.clone(),
+                flow.http_key_scope.clone(),
+                flow.http_dedupe_run_scope.clone(),
+                flow.http_dedupe_deadline_ms,
             )
         });
+        let (mut input, wait) = subflow_input(
+            self.graph.profile,
+            config,
+            data,
+            step,
+            parent_strict_http,
+            parent_trigger_identity.as_ref(),
+        )?;
         if parent_inline_js {
             input.inline_js_code = Some(true);
+        }
+        if parent_strict_http {
+            input.strict_http_v1 = Some(true);
+        }
+        let track_subflow_http_keys = parent_strict_http
+            && !parent_dedupe_scope.is_empty()
+            && definition_has_non_idempotent_http(&input.definition, &input.subflows);
+        if track_subflow_http_keys {
+            let child_scope = qualified_http_node_key(&parent_key_scope, step.id);
+            input.http_key_scope = Some(child_scope);
+            input.http_dedupe_run_scope = Some(parent_dedupe_scope);
+            input.http_dedupe_deadline_ms = parent_dedupe_deadline;
         }
         let child_self_cancel = input
             .definition
@@ -619,77 +1105,124 @@ impl<W: State> Execution<'_, W> {
             input.record_steps = Some(true);
         }
         let opts = child_options(id.clone(), &self.cancel, wait, detached_consent);
-        let child = match self
-            .ctx
-            .start_child_workflow(FlowRun::run, input.clone(), opts)
-            .await
-        {
-            Ok(child) => child,
-            Err(_) => {
-                if needs_pre_registration {
-                    let finished_at = self.ctx.workflow_time().and_then(|t| {
-                        time::OffsetDateTime::from(t)
-                            .format(&time::format_description::well_known::Rfc3339)
-                            .ok()
-                    });
-                    let mut body = json!({
-                        "node_id": "_child_start",
-                        "status": "failed",
-                        "run_status": "failed",
-                        "error_summary": "CHILD_START_FAILED",
-                    });
-                    if let Some(ts) = finished_at {
-                        body["finished_at"] = Value::String(ts.clone());
-                        body["run_finished_at"] = Value::String(ts);
-                    }
-                    let record = crate::activities::StepRecord {
-                        org_id: input.org_id.clone(),
-                        run_id: input.run_record_id.clone(),
-                        body,
-                        skip_run_id_backfill: true,
-                    };
-                    let mut opts = self.run.options(None);
-                    opts.cancellation_token = Some(WorkflowCancellationToken::new());
-                    let _ = self
-                        .ctx
-                        .execute_activity(FlowActivities::record_step, record, opts)
+        let child_uses_v2 = parent_strict_http
+            && (track_subflow_http_keys
+                || definition_requires_v2_worker(&input.definition, &input.subflows));
+        let value = if child_uses_v2 {
+            let child = match self
+                .ctx
+                .start_child_workflow(FlowRunV2::run, input.clone(), opts)
+                .await
+            {
+                Ok(child) => child,
+                Err(_) => {
+                    self.record_child_start_failure(needs_pre_registration, &input)
                         .await;
+                    return Err("CHILD_START_FAILED");
                 }
-                return Err("CHILD_START_FAILED");
+            };
+            if wait {
+                let result = child.result().await.map_err(child_error)?;
+                self.persist_child(ChildOutput::subflow(&self.run.org_id, result)?)
+                    .await?
+            } else {
+                json!({"workflowId":id,"started":true,"waitForResult":false})
+            }
+        } else {
+            let child = match self
+                .ctx
+                .start_child_workflow(FlowRun::run, input.clone(), opts)
+                .await
+            {
+                Ok(child) => child,
+                Err(_) => {
+                    self.record_child_start_failure(needs_pre_registration, &input)
+                        .await;
+                    return Err("CHILD_START_FAILED");
+                }
+            };
+            if wait {
+                let result = child.result().await.map_err(child_error)?;
+                self.persist_child(ChildOutput::subflow(&self.run.org_id, result)?)
+                    .await?
+            } else {
+                json!({"workflowId":id,"started":true,"waitForResult":false})
             }
         };
-        let value = if wait {
-            let result = child.result().await.map_err(child_error)?;
-            self.persist_child(ChildOutput::subflow(&self.run.org_id, result)?)
-                .await?
-        } else {
-            json!({"workflowId":id,"started":true,"waitForResult":false})
-        };
         Ok(Output::out(value))
+    }
+
+    async fn record_child_start_failure(&self, needs_pre_registration: bool, input: &FlowRunInput) {
+        if !needs_pre_registration {
+            return;
+        }
+        let finished_at = self.ctx.workflow_time().and_then(|t| {
+            time::OffsetDateTime::from(t)
+                .format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        });
+        let mut body = json!({
+            "node_id": "_child_start",
+            "status": "failed",
+            "run_status": "failed",
+            "error_summary": "CHILD_START_FAILED",
+        });
+        if let Some(ts) = finished_at {
+            body["finished_at"] = Value::String(ts.clone());
+            body["run_finished_at"] = Value::String(ts);
+        }
+        let record = crate::activities::StepRecord {
+            org_id: input.org_id.clone(),
+            run_id: input.run_record_id.clone(),
+            body,
+            skip_run_id_backfill: true,
+        };
+        let mut opts = self.run.options(None);
+        opts.cancellation_token = Some(WorkflowCancellationToken::new());
+        let _ = self
+            .ctx
+            .execute_activity(FlowActivities::record_step, record, opts)
+            .await;
     }
 }
 
 pub(super) fn pinned_definition<'a>(
     config: &'a Config,
     subflows: &mut BTreeMap<String, Value>,
+    strict_http: bool,
 ) -> StepResult<(&'a str, &'a str, Value)> {
-    let version = config
-        .get("flowVersionId")
-        .and_then(Value::as_str)
-        .filter(|v| !v.trim().is_empty())
-        .ok_or("INVALID_DEFINITION")?;
-    let slug = config
-        .get("flowSlug")
-        .or_else(|| config.get("slug"))
-        .and_then(Value::as_str)
-        .or_else(|| config.get("definition")?.get("slug")?.as_str())
-        .ok_or("INVALID_SUBFLOW")?;
+    let (slug, version) = if strict_http {
+        resolve_strict_subflow_pin(config).ok_or_else(|| {
+            if config
+                .get("flowVersionId")
+                .and_then(Value::as_str)
+                .is_none_or(|v| v.trim().is_empty())
+            {
+                "INVALID_DEFINITION"
+            } else {
+                "INVALID_SUBFLOW"
+            }
+        })?
+    } else {
+        let raw_version = config
+            .get("flowVersionId")
+            .and_then(Value::as_str)
+            .filter(|v| !v.trim().is_empty())
+            .ok_or("INVALID_DEFINITION")?;
+        let raw_slug = config
+            .get("flowSlug")
+            .or_else(|| config.get("slug"))
+            .and_then(Value::as_str)
+            .or_else(|| config.get("definition")?.get("slug")?.as_str())
+            .ok_or("INVALID_SUBFLOW")?;
+        (raw_slug, raw_version)
+    };
     let pin = format!("{slug}:{version}");
     let definition = config
         .get("definition")
         .cloned()
         .or_else(|| subflows.remove(&pin))
-        .or_else(|| subflows.remove(slug))
+        .or_else(|| (!strict_http).then(|| subflows.remove(slug)).flatten())
         .ok_or("SUBFLOW_NOT_FOUND")?;
     Ok((slug, version, definition))
 }
@@ -699,10 +1232,12 @@ fn subflow_input(
     config: &Config,
     data: &Value,
     step: &mut Step<'_>,
+    strict_http: bool,
+    parent_trigger_identity: Option<&TriggerIdentityContext>,
 ) -> StepResult<(FlowRunInput, bool)> {
     let run = step.run;
     let mut subflows = run.subflows.clone();
-    let (slug, version, definition) = pinned_definition(config, &mut subflows)?;
+    let (slug, version, definition) = pinned_definition(config, &mut subflows, strict_http)?;
     if definition
         .pointer("/tenant/connectProfileSlug")
         .and_then(Value::as_str)
@@ -717,6 +1252,15 @@ fn subflow_input(
     step.input = match config.get("input") {
         None => json!({}),
         Some(input) => template(input, data)?,
+    };
+    let trigger_identity = if strict_http {
+        Some(collect_subflow_trigger_identity(
+            config.get("input"),
+            data,
+            parent_trigger_identity,
+        ))
+    } else {
+        None
     };
     let input = FlowRunInput {
         org_id: run.org_id.clone(),
@@ -737,6 +1281,11 @@ fn subflow_input(
         replay: None,
         inline_js_code: None,
         strict_trigger_validation: None,
+        strict_http_v1: None,
+        trigger_identity,
+        http_key_scope: None,
+        http_dedupe_run_scope: None,
+        http_dedupe_deadline_ms: None,
     };
     Ok((input, wait))
 }

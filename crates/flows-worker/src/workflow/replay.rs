@@ -48,6 +48,7 @@ impl FlowRunInput {
         node: &NodeSpec,
         pins: &BTreeMap<String, Value>,
         depth: usize,
+        strict_http: bool,
     ) -> StepResult<()> {
         if requires_replay_override(node) {
             return Err(REFUSED);
@@ -58,7 +59,7 @@ impl FlowRunInput {
                 ..
             } => {
                 for inner in nodes {
-                    Self::inspect_replay_node(inner, pins, depth)?;
+                    Self::inspect_replay_node(inner, pins, depth, strict_http)?;
                 }
             }
             NodeKind::Subflow(config) => {
@@ -66,12 +67,13 @@ impl FlowRunInput {
                     return Err(REFUSED);
                 }
                 let mut remaining = pins.clone();
-                let (_, _, definition) = super::children::pinned_definition(config, &mut remaining)
-                    .map_err(|_| REFUSED)?;
+                let (_, _, definition) =
+                    super::children::pinned_definition(config, &mut remaining, strict_http)
+                        .map_err(|_| REFUSED)?;
                 let child =
                     flows_kernel::FlowDefinitionV1::deserialize(definition).map_err(|_| REFUSED)?;
                 for inner in &child.nodes {
-                    Self::inspect_replay_node(inner, &remaining, depth + 1)?;
+                    Self::inspect_replay_node(inner, &remaining, depth + 1, strict_http)?;
                 }
             }
             _ => {}
@@ -84,6 +86,7 @@ impl FlowRunInput {
         graph: &Graph<'a>,
         trigger: &str,
         data: &mut Value,
+        strict_http: bool,
     ) -> StepResult<BTreeSet<&'a str>> {
         let Some(seed) = &self.replay else {
             return Ok(graph.targets(trigger, "out").collect());
@@ -99,7 +102,7 @@ impl FlowRunInput {
             let mut reachable = BTreeSet::from([start]);
             for &node in &graph.ordered {
                 if reachable.contains(node.id.as_str()) {
-                    Self::inspect_replay_node(node, &self.subflows, 0)?;
+                    Self::inspect_replay_node(node, &self.subflows, 0, strict_http)?;
                     reachable.extend(
                         graph
                             .edges
@@ -166,12 +169,12 @@ mod tests {
             let graph = Graph::new("trigger", &nodes, &[], "primary").unwrap();
             let mut input = run("start");
             assert_eq!(
-                input.start_nodes(&graph, "trigger", &mut json!({})),
+                input.start_nodes(&graph, "trigger", &mut json!({}), true),
                 Err(REFUSED)
             );
             input.replay.as_mut().unwrap().override_non_idempotent = true;
             assert_eq!(
-                input.start_nodes(&graph, "trigger", &mut json!({})),
+                input.start_nodes(&graph, "trigger", &mut json!({}), true),
                 Ok(BTreeSet::from(["start"]))
             );
         }
@@ -199,7 +202,7 @@ mod tests {
                 let node = serde_json::from_value(spec.clone()).unwrap();
                 assert!(run.refuses(&node), "{spec}");
                 assert_eq!(
-                    FlowRunInput::inspect_replay_node(&node, &BTreeMap::new(), 0),
+                    FlowRunInput::inspect_replay_node(&node, &BTreeMap::new(), 0, true),
                     Err(REFUSED)
                 );
             }
@@ -250,7 +253,7 @@ mod tests {
             seed.seeded_steps.insert(id.into(), json!(2));
             let mut data = json!({"steps":{}});
             assert_eq!(
-                input.start_nodes(&graph, "origin", &mut data),
+                input.start_nodes(&graph, "origin", &mut data, true),
                 Err("INVALID_REPLAY"),
                 "{id}"
             );
@@ -286,7 +289,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            input.start_nodes(&graph, "trigger", &mut data),
+            input.start_nodes(&graph, "trigger", &mut data, true),
             Ok(BTreeSet::from(["start_here"]))
         );
         assert_eq!(
@@ -297,11 +300,11 @@ mod tests {
             })
         );
         assert_eq!(
-            run("before").start_nodes(&graph, "trigger", &mut data),
+            run("before").start_nodes(&graph, "trigger", &mut data, true),
             Err(REFUSED)
         );
         assert_eq!(
-            run("missing").start_nodes(&graph, "trigger", &mut data),
+            run("missing").start_nodes(&graph, "trigger", &mut data, true),
             Err("INVALID_REPLAY")
         );
     }
@@ -330,15 +333,67 @@ mod tests {
             let graph = Graph::new("trigger", &nodes, &edges, "primary").unwrap();
             let mut input = run("read");
             assert_eq!(
-                input.start_nodes(&graph, "trigger", &mut json!({"steps":{}})),
+                input.start_nodes(&graph, "trigger", &mut json!({"steps":{}}), true),
                 Err(REFUSED)
             );
             input.replay.as_mut().unwrap().override_non_idempotent = true;
             assert!(
                 input
-                    .start_nodes(&graph, "trigger", &mut json!({"steps":{}}))
+                    .start_nodes(&graph, "trigger", &mut json!({"steps":{}}), true)
                     .is_ok()
             );
         }
+    }
+
+    #[test]
+    fn strict_replay_trims_subflow_pins_and_blocks_bare_slug_fallback() {
+        let safe_child = json!({
+            "schema": "archway.flows.definition.v1",
+            "slug": "child",
+            "title": "Child",
+            "tenant": {"connectProfileSlug": "primary"},
+            "trigger": {"id": "c_start", "type": "subflow"},
+            "nodes": [{"id": "c_ok", "type": "noop"}],
+            "edges": [{"from": "c_start", "port": "out", "to": "c_ok"}]
+        });
+        let node: NodeSpec = serde_json::from_value(json!({
+            "id": "call",
+            "type": "subflow",
+            "slug": " child ",
+            "flowVersionId": " v1 "
+        }))
+        .unwrap();
+        let nodes = [node];
+        let graph = Graph::new("trigger", &nodes, &[], "primary").unwrap();
+
+        let mut bare_only = run("call");
+        bare_only
+            .subflows
+            .insert("child".into(), safe_child.clone());
+        assert_eq!(
+            bare_only.start_nodes(&graph, "trigger", &mut json!({"steps":{}}), true),
+            Err(REFUSED)
+        );
+
+        let unpadded: NodeSpec = serde_json::from_value(json!({
+            "id": "call",
+            "type": "subflow",
+            "slug": "child",
+            "flowVersionId": "v1"
+        }))
+        .unwrap();
+        let legacy_nodes = [unpadded];
+        let legacy_graph = Graph::new("trigger", &legacy_nodes, &[], "primary").unwrap();
+        assert_eq!(
+            bare_only.start_nodes(&legacy_graph, "trigger", &mut json!({"steps":{}}), false),
+            Ok(BTreeSet::from(["call"]))
+        );
+
+        let mut pinned = run("call");
+        pinned.subflows.insert("child:v1".into(), safe_child);
+        assert_eq!(
+            pinned.start_nodes(&graph, "trigger", &mut json!({"steps":{}}), true),
+            Ok(BTreeSet::from(["call"]))
+        );
     }
 }

@@ -22,34 +22,69 @@ const DEFAULT_STUDIO_TOOL_SCHEMAS: ReadonlyMap<string, ToolSchemaPinDescriptor> 
         tool.annotations.readOnlyHint === true &&
         tool.annotations.destructiveHint !== true &&
         tool.sideEffects === 'none',
+      idempotent:
+        (tool.annotations.idempotentHint === true || tool.annotations.readOnlyHint === true) &&
+        tool.annotations.destructiveHint !== true &&
+        tool.sideEffects !== 'non_idempotent',
+      nonIdempotent:
+        tool.annotations.idempotentHint === false ||
+        tool.annotations.destructiveHint === true ||
+        tool.sideEffects === 'non_idempotent',
     },
   ]),
 );
 
 export function buildStudioToolSchemas(
   connectTools?: readonly PinnedConnectToolDescriptor[],
+  options?: { readonly liveOnly?: boolean },
 ): ReadonlyMap<string, ToolSchemaPinDescriptor> {
-  if (!connectTools || connectTools.length === 0) return DEFAULT_STUDIO_TOOL_SCHEMAS;
-  const schemas = new Map<string, ToolSchemaPinDescriptor>(DEFAULT_STUDIO_TOOL_SCHEMAS);
-  for (const tool of connectTools) {
+  const liveOnly = options?.liveOnly === true;
+  if (!liveOnly && (!connectTools || connectTools.length === 0)) return DEFAULT_STUDIO_TOOL_SCHEMAS;
+  const schemas = liveOnly
+    ? new Map<string, ToolSchemaPinDescriptor>()
+    : new Map<string, ToolSchemaPinDescriptor>(DEFAULT_STUDIO_TOOL_SCHEMAS);
+  for (const tool of connectTools ?? []) {
     if (!tool || typeof tool.name !== 'string' || !tool.name.trim()) continue;
     try {
+      const rawInputSchema: unknown = tool.inputSchema;
       const inputSchema =
-        tool.inputSchema && typeof tool.inputSchema === 'object' && !Array.isArray(tool.inputSchema)
-          ? (tool.inputSchema as Record<string, unknown>)
-          : { type: 'object', properties: {}, additionalProperties: false };
+        rawInputSchema === true
+          ? {}
+          : rawInputSchema && typeof rawInputSchema === 'object' && !Array.isArray(rawInputSchema)
+            ? (rawInputSchema as Record<string, unknown>)
+            : { type: 'object', properties: {}, additionalProperties: false };
       const outputSchema =
         tool.outputSchema && typeof tool.outputSchema === 'object' && !Array.isArray(tool.outputSchema)
           ? (tool.outputSchema as Record<string, unknown>)
           : undefined;
+      const schemaHash =
+        typeof tool.schemaHash === 'string' && /^sha256:[0-9a-f]{64}$/.test(tool.schemaHash)
+          ? tool.schemaHash
+          : computeToolDigest(tool);
+      const staticEntry = DEFAULT_STUDIO_TOOL_SCHEMAS.get(tool.name);
+      const hasAnnotations = tool.annotations !== undefined && tool.annotations !== null && typeof tool.annotations === 'object';
+      const liveReadOnly =
+        hasAnnotations &&
+        tool.annotations?.readOnlyHint === true &&
+        tool.annotations?.destructiveHint !== true;
+      const liveIdempotent =
+        hasAnnotations &&
+        (tool.annotations?.idempotentHint === true || tool.annotations?.readOnlyHint === true) &&
+        tool.annotations?.destructiveHint !== true;
+      const readOnly = staticEntry
+        ? Boolean(staticEntry.readOnly) && liveReadOnly
+        : liveReadOnly;
+      const idempotent = staticEntry
+        ? Boolean(staticEntry.idempotent) && liveIdempotent
+        : liveIdempotent;
       schemas.set(tool.name, {
         name: tool.name,
-        schemaHash: computeToolDigest(tool),
+        schemaHash,
         inputSchema,
         ...(outputSchema ? { outputSchema } : {}),
-        readOnly:
-          tool.annotations?.readOnlyHint === true &&
-          tool.annotations?.destructiveHint !== true,
+        readOnly,
+        idempotent,
+        nonIdempotent: !idempotent,
       });
     } catch {
       // Skip malformed descriptors from live discovery
@@ -238,10 +273,12 @@ function collectKernelParityFindings(flow: StudioFlow): FlowValidationFinding[] 
 export function validateStudioFlow(
   flow: StudioFlow,
   connectTools?: readonly PinnedConnectToolDescriptor[],
+  options?: { readonly liveOnly?: boolean },
 ): ValidationSummary {
   const result = validateFlowDefinition(flow, {
     strict: true,
-    toolSchemas: buildStudioToolSchemas(connectTools),
+    toolSchemas: buildStudioToolSchemas(connectTools, options),
+    ...(options?.liveOnly ? { requireLiveReadOnlyVerification: true } : {}),
   });
   const seen = new Set(result.findings.map(f => `${f.rule}:${f.path}:${f.message}`));
   const merged: FlowValidationFinding[] = [...result.findings];

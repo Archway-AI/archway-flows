@@ -1,14 +1,99 @@
-use super::{Execution, Output, State, Step, StepResult, step::idempotency_key, template};
-use crate::activities::{FlowActivities, HttpInput};
-use flows_http::HeaderValueSpec;
+use super::{
+    Execution, LEGACY_PAGINATION_REJECT_V1_PATCH, Output, State, Step, StepResult,
+    step::idempotency_key, template,
+};
+use crate::{
+    activities::{FlowActivities, HttpInput},
+    secrets::parse_connect_secret_ref,
+};
+use flows_http::{HeaderValueSpec, PaginationMode};
 use flows_kernel::{
+    expr::TriggerIdentityContext,
     ir::{NodeKind, NodeSpec, SideEffects},
     validate::needs_idempotency_key,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-fn prepare_request(org_id: &str, node: &NodeSpec, data: &Value) -> StepResult<HttpInput> {
+fn has_active_structured_pagination(extra: &serde_json::Map<String, Value>) -> bool {
+    let Some(pag) = extra.get("pagination") else {
+        return false;
+    };
+    if pag.is_null() {
+        return false;
+    }
+    if let Some(obj) = pag.as_object()
+        && obj.len() == 1
+        && obj.get("mode").and_then(Value::as_str) == Some("none")
+    {
+        return false;
+    }
+    true
+}
+
+fn parse_pagination(
+    extra: &serde_json::Map<String, Value>,
+) -> StepResult<(Option<bool>, Option<PaginationMode>, Option<usize>)> {
+    let legacy = extra
+        .get("paginate")
+        .map(|value| value.as_bool().ok_or("INVALID_CONFIG"))
+        .transpose()?;
+    let Some(raw) = extra.get("pagination").filter(|value| !value.is_null()) else {
+        return Ok((legacy, None, None));
+    };
+    if legacy.is_some() {
+        return Err("INVALID_CONFIG");
+    }
+    let mut obj = raw.as_object().ok_or("INVALID_CONFIG")?.clone();
+    let max_pages = match obj.remove("maxPages") {
+        Some(value) => {
+            let n = value
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&v| (1..=10).contains(&v))
+                .ok_or("INVALID_CONFIG")?;
+            Some(n)
+        }
+        None => None,
+    };
+    let mode: PaginationMode =
+        serde_json::from_value(Value::Object(obj)).map_err(|_| "INVALID_CONFIG")?;
+    mode.validate().map_err(|_| "INVALID_CONFIG")?;
+    if matches!(mode, PaginationMode::None) && max_pages.is_some() {
+        return Err("INVALID_CONFIG");
+    }
+    Ok((None, Some(mode), max_pages))
+}
+
+#[cfg(test)]
+fn prepare_request(
+    org_id: &str,
+    connect_profile_slug: &str,
+    strict_http: bool,
+    reject_legacy_pagination: bool,
+    node: &NodeSpec,
+    data: &Value,
+) -> StepResult<HttpInput> {
+    prepare_request_with_identity(
+        org_id,
+        connect_profile_slug,
+        strict_http,
+        reject_legacy_pagination,
+        None,
+        node,
+        data,
+    )
+}
+
+pub(super) fn prepare_request_with_identity(
+    org_id: &str,
+    connect_profile_slug: &str,
+    strict_http: bool,
+    reject_legacy_pagination: bool,
+    trigger_identity: Option<&TriggerIdentityContext>,
+    node: &NodeSpec,
+    data: &Value,
+) -> StepResult<HttpInput> {
     let NodeKind::HttpRequest {
         headers,
         body,
@@ -49,30 +134,97 @@ fn prepare_request(org_id: &str, node: &NodeSpec, data: &Value) -> StepResult<Ht
         &json!({"nodes":[{"type":"http_request", "headers":values}]}),
     )
     .map_err(|_| "INVALID_CONFIG")?;
+    if strict_http {
+        if connect_profile_slug.trim().is_empty() {
+            return Err("INVALID_CONFIG");
+        }
+        for spec in values.values() {
+            if let HeaderValueSpec::SecretRef { secret_ref, .. } = spec
+                && secret_ref.starts_with("connect:")
+            {
+                let Some((profile, _)) = parse_connect_secret_ref(secret_ref) else {
+                    return Err("INVALID_CONFIG");
+                };
+                if profile != connect_profile_slug {
+                    return Err("FORBIDDEN_SECRET_PROFILE");
+                }
+            }
+        }
+    }
     let side_effects = if needs_idempotency_key(node) {
         Some(SideEffects::NonIdempotent)
     } else {
         node.side_effects
     };
     if let Some(key) = idempotency_key(node, data)? {
-        let header = values
-            .entry("idempotency-key".into())
-            .or_insert(HeaderValueSpec::Literal(key));
-        if matches!(header, HeaderValueSpec::Literal(value) if value.trim().is_empty()) {
-            return Err("MISSING_IDEMPOTENCY_KEY");
+        if strict_http {
+            if key.trim().is_empty() {
+                return Err("MISSING_IDEMPOTENCY_KEY");
+            }
+            if needs_idempotency_key(node)
+                && let Some(flows_kernel::ir::ExprOrString::Expr(expr_spec)) = &node.idempotency_key
+            {
+                let parsed = flows_kernel::expr::parse_expr(&expr_spec.source)
+                    .map_err(|_| "INVALID_IDEMPOTENCY_KEY")?;
+                if !parsed.has_resolved_dynamic_identity_in_context(data, trigger_identity) {
+                    return Err("MISSING_IDEMPOTENCY_KEY");
+                }
+            }
+            values.insert("idempotency-key".into(), HeaderValueSpec::Literal(key));
+        } else {
+            let header = values
+                .entry("idempotency-key".into())
+                .or_insert(HeaderValueSpec::Literal(key));
+            if matches!(header, HeaderValueSpec::Literal(value) if value.trim().is_empty()) {
+                return Err("MISSING_IDEMPOTENCY_KEY");
+            }
         }
     }
+    let body = body.as_ref().map(|body| template(body, data)).transpose()?;
+    let (paginate, pagination, max_pages) = if strict_http {
+        let (paginate, pagination, max_pages) = parse_pagination(extra)?;
+        let active_pagination = paginate == Some(true)
+            || pagination
+                .as_ref()
+                .is_some_and(|mode| !matches!(mode, PaginationMode::None));
+        let body_dependent_head = method == "HEAD"
+            && matches!(
+                pagination,
+                Some(PaginationMode::JsonCursor { .. } | PaginationMode::Offset { .. })
+            );
+        if (active_pagination
+            && (!matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS")
+                || !matches!(side_effects, None | Some(SideEffects::None))))
+            || body_dependent_head
+        {
+            return Err("INVALID_CONFIG");
+        }
+        (paginate, pagination, max_pages)
+    } else {
+        if reject_legacy_pagination && has_active_structured_pagination(extra) {
+            return Err("INVALID_CONFIG");
+        }
+        let paginate = extra
+            .get("paginate")
+            .map(|value| value.as_bool().ok_or("INVALID_CONFIG"))
+            .transpose()?;
+        (paginate, None, None)
+    };
     Ok(HttpInput {
         org_id: org_id.to_owned(),
+        connect_profile_slug: strict_http.then(|| connect_profile_slug.to_owned()),
         url,
         method,
         headers: values,
-        body: body.as_ref().map(|body| template(body, data)).transpose()?,
+        body,
         side_effects,
-        paginate: extra
-            .get("paginate")
-            .map(|value| value.as_bool().ok_or("INVALID_CONFIG"))
-            .transpose()?,
+        paginate,
+        pagination,
+        max_pages,
+        idempotency_dedupe_scope: None,
+        idempotency_dedupe_key: None,
+        idempotency_dedupe_owner: None,
+        idempotency_dedupe_deadline_ms: None,
     })
 }
 
@@ -83,15 +235,108 @@ impl<W: State> Execution<'_, W> {
         data: &Value,
         step: &mut Step<'_>,
     ) -> StepResult<Output> {
-        let request = prepare_request(&self.run.org_id, node, data)?;
+        let (
+            strict_http,
+            trigger_identity,
+            http_key_scope,
+            http_dedupe_run_scope,
+            http_dedupe_deadline_ms,
+        ) = self.ctx.state(|state| {
+            let flow = state.flow();
+            (
+                flow.strict_http_v1,
+                flow.trigger_identity.clone(),
+                flow.http_key_scope.clone(),
+                flow.http_dedupe_run_scope.clone(),
+                flow.http_dedupe_deadline_ms,
+            )
+        });
+        let has_legacy_pagination = !strict_http
+            && matches!(
+                &node.kind,
+                NodeKind::HttpRequest { extra, .. } if has_active_structured_pagination(extra)
+            );
+        let reject_legacy_pagination =
+            has_legacy_pagination && self.ctx.patched(LEGACY_PAGINATION_REJECT_V1_PATCH);
+        let mut request = prepare_request_with_identity(
+            &self.run.org_id,
+            self.graph.profile,
+            strict_http,
+            reject_legacy_pagination,
+            trigger_identity.as_ref(),
+            node,
+            data,
+        )?;
+        let mut remaining_dedupe_window: Option<std::time::Duration> = None;
+        if strict_http
+            && needs_idempotency_key(node)
+            && !http_dedupe_run_scope.is_empty()
+            && let Some(HeaderValueSpec::Literal(key)) = request.headers.get("idempotency-key")
+        {
+            if let Some(deadline_ms) = http_dedupe_deadline_ms {
+                let now_ms = self
+                    .ctx
+                    .workflow_time()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .and_then(|d| i64::try_from(d.as_millis()).ok());
+                if let Some(now_ms) = now_ms {
+                    if now_ms >= deadline_ms {
+                        return Err("IDEMPOTENCY_WINDOW_EXCEEDED");
+                    }
+                    remaining_dedupe_window = Some(std::time::Duration::from_millis(
+                        (deadline_ms - now_ms) as u64,
+                    ));
+                }
+                request.idempotency_dedupe_deadline_ms = Some(deadline_ms);
+            }
+            let qualified = super::qualified_http_node_key(&http_key_scope, &node.id);
+            let info = self.ctx.info();
+            let step_instance = self.scope.id(info.workflow_id(), &node.id, "http");
+            request.idempotency_dedupe_scope = Some(http_dedupe_run_scope);
+            request.idempotency_dedupe_key =
+                Some(super::http_dedupe_sha256_hex(&[&qualified, key]));
+            request.idempotency_dedupe_owner = Some(super::http_dedupe_sha256_hex(&[
+                info.workflow_id(),
+                info.first_execution_run_id(),
+                &step_instance,
+                &node.id,
+            ]));
+        }
         step.input = json!(request);
         let mut options = self.run.options(Some(node));
+        if let Some(remaining) = remaining_dedupe_window {
+            let start_to_close = self.run.timeout().min(remaining);
+            options.close_timeouts =
+                temporalio_sdk::ActivityCloseTimeouts::ScheduleAndStartToClose {
+                    schedule_to_close: remaining,
+                    start_to_close,
+                };
+        }
         options.cancellation_token = Some(step.cancel.clone());
-        self.ctx
-            .execute_activity(FlowActivities::http_request, request, options)
-            .await
-            .map(Output::out)
-            .map_err(|e| step.activity_error(e))
+        let use_v2_http = strict_http
+            && (request.idempotency_dedupe_scope.is_some()
+                || request
+                    .pagination
+                    .as_ref()
+                    .is_some_and(|mode| !matches!(mode, PaginationMode::None))
+                || request.max_pages.is_some()
+                || request.headers.values().any(|v| {
+                    matches!(
+                        v,
+                        HeaderValueSpec::SecretRef { secret_ref, .. }
+                            if secret_ref.starts_with("connect:")
+                    )
+                }));
+        let result = if use_v2_http {
+            self.ctx
+                .execute_activity(FlowActivities::http_request_v2, request, options)
+                .await
+        } else {
+            self.ctx
+                .execute_activity(FlowActivities::http_request, request, options)
+                .await
+        };
+        result.map(Output::out).map_err(|e| step.activity_error(e))
     }
 }
 
@@ -135,7 +380,8 @@ mod tests {
                     1
                 );
                 if spec["type"] == "http_request" {
-                    let input = prepare_request("org", &node, &data).unwrap();
+                    let input =
+                        prepare_request("org", "primary", true, false, &node, &data).unwrap();
                     assert_eq!(input.side_effects, Some(SideEffects::NonIdempotent));
                     assert_eq!(json!(input.headers)["idempotency-key"], "once");
                 }
@@ -159,11 +405,11 @@ mod tests {
         .unwrap();
         let mut data = json!({"trigger":{"url":"https://example.test", "account":"test"}});
         assert_eq!(
-            prepare_request("org", &node, &data).err(),
+            prepare_request("org", "primary", true, false, &node, &data).err(),
             Some("MISSING_IDEMPOTENCY_KEY")
         );
         data["trigger"]["id"] = json!("once");
-        let input = prepare_request("org", &node, &data).unwrap();
+        let input = prepare_request("org", "primary", true, false, &node, &data).unwrap();
         assert_eq!(input.method, "POST");
         assert_eq!(input.side_effects, Some(SideEffects::NonIdempotent));
         assert_eq!(
@@ -179,6 +425,433 @@ mod tests {
                 .unwrap()
                 .maximum_attempts(),
             1
+        );
+    }
+
+    #[test]
+    fn connect_secret_profile_boundary_and_structured_pagination_are_enforced() {
+        let data = json!({});
+        let ok_node: NodeSpec = serde_json::from_value(json!({
+            "id": "fetch",
+            "type": "http_request",
+            "method": "GET",
+            "url": "https://api.example.test/items",
+            "sideEffects": "none",
+            "headers": {
+                "Authorization": { "$secretRef": "connect:primary/stripe.key", "prefix": "Bearer " }
+            },
+            "pagination": {
+                "mode": "offset",
+                "offsetParam": "offset",
+                "limitParam": "limit",
+                "limit": 25,
+                "itemsPath": "items",
+                "maxPages": 4
+            }
+        }))
+        .unwrap();
+        let input = prepare_request("org", "primary", true, false, &ok_node, &data).unwrap();
+        assert_eq!(input.connect_profile_slug.as_deref(), Some("primary"));
+        assert_eq!(input.max_pages, Some(4));
+        assert!(matches!(
+            input.pagination,
+            Some(PaginationMode::Offset { limit: 25, .. })
+        ));
+
+        assert_eq!(
+            prepare_request("org", "other-profile", true, false, &ok_node, &data).err(),
+            Some("FORBIDDEN_SECRET_PROFILE")
+        );
+
+        let post_paginated: NodeSpec = serde_json::from_value(json!({
+            "id": "post_pag",
+            "type": "http_request",
+            "method": "POST",
+            "url": "https://api.example.test/items",
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {"$expr": "trigger.id"},
+            "pagination": { "mode": "link_header" }
+        }))
+        .unwrap();
+        assert_eq!(
+            prepare_request(
+                "org",
+                "primary",
+                true,
+                false,
+                &post_paginated,
+                &json!({"trigger":{"id":"k1"}})
+            )
+            .err(),
+            Some("INVALID_CONFIG")
+        );
+
+        // Historical unpatched replay preserves pre-deploy behavior (ignores pagination)
+        let historical_replay = prepare_request(
+            "org",
+            "primary",
+            false,
+            false,
+            &post_paginated,
+            &json!({"trigger":{"id":"k1"}}),
+        )
+        .unwrap();
+        assert_eq!(historical_replay.connect_profile_slug, None);
+        assert_eq!(historical_replay.pagination, None);
+        assert_eq!(historical_replay.max_pages, None);
+
+        // Newly executing patched legacy ticks fail closed on structured pagination
+        assert_eq!(
+            prepare_request(
+                "org",
+                "primary",
+                false,
+                true,
+                &post_paginated,
+                &json!({"trigger":{"id":"k1"}}),
+            )
+            .err(),
+            Some("INVALID_CONFIG")
+        );
+
+        let legacy_post: NodeSpec = serde_json::from_value(json!({
+            "id": "legacy_post",
+            "type": "http_request",
+            "method": "POST",
+            "url": "https://api.example.test/items",
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {"$expr": "trigger.id"}
+        }))
+        .unwrap();
+        let legacy_input = prepare_request(
+            "org",
+            "primary",
+            false,
+            true,
+            &legacy_post,
+            &json!({"trigger":{"id":"k1"}}),
+        )
+        .unwrap();
+        assert_eq!(legacy_input.connect_profile_slug, None);
+        assert_eq!(legacy_input.pagination, None);
+        assert_eq!(legacy_input.max_pages, None);
+
+        for malformed in [json!("yes"), json!(0), json!(null)] {
+            let bad_legacy: NodeSpec = serde_json::from_value(json!({
+                "id": "bad_pag",
+                "type": "http_request",
+                "method": "GET",
+                "url": "https://api.example.test/items",
+                "paginate": malformed
+            }))
+            .unwrap();
+            assert_eq!(
+                prepare_request("org", "primary", false, false, &bad_legacy, &data).err(),
+                Some("INVALID_CONFIG")
+            );
+        }
+
+        let bad_body_and_paginate: NodeSpec = serde_json::from_value(json!({
+            "id": "bad_both",
+            "type": "http_request",
+            "method": "GET",
+            "url": "https://api.example.test/items",
+            "body": { "$expr": "len(trigger.missing)" },
+            "paginate": "yes"
+        }))
+        .unwrap();
+        assert_eq!(
+            prepare_request(
+                "org",
+                "primary",
+                false,
+                false,
+                &bad_body_and_paginate,
+                &data
+            )
+            .err(),
+            Some("INVALID_EXPRESSION")
+        );
+
+        let head_link: NodeSpec = serde_json::from_value(json!({
+            "id": "head_link",
+            "type": "http_request",
+            "method": "HEAD",
+            "url": "https://api.example.test/items",
+            "pagination": { "mode": "link_header" }
+        }))
+        .unwrap();
+        assert!(prepare_request("org", "primary", true, false, &head_link, &data).is_ok());
+
+        for bad_head_pag in [
+            json!({"mode": "json_cursor", "cursorPath": "next", "queryParam": "cursor"}),
+            json!({"mode": "offset", "offsetParam": "offset", "limit": 10, "itemsPath": "items"}),
+        ] {
+            let head_bad: NodeSpec = serde_json::from_value(json!({
+                "id": "head_bad",
+                "type": "http_request",
+                "method": "HEAD",
+                "url": "https://api.example.test/items",
+                "pagination": bad_head_pag
+            }))
+            .unwrap();
+            assert_eq!(
+                prepare_request("org", "primary", true, false, &head_bad, &data).err(),
+                Some("INVALID_CONFIG")
+            );
+        }
+
+        let conflict: NodeSpec = serde_json::from_value(json!({
+            "id": "conflict",
+            "type": "http_request",
+            "method": "GET",
+            "url": "https://api.example.test/items",
+            "paginate": true,
+            "pagination": { "mode": "link_header" }
+        }))
+        .unwrap();
+        assert_eq!(
+            prepare_request("org", "primary", true, false, &conflict, &data).err(),
+            Some("INVALID_CONFIG")
+        );
+
+        let override_header: NodeSpec = serde_json::from_value(json!({
+            "id": "post_hdr",
+            "type": "http_request",
+            "method": "POST",
+            "url": "https://api.example.test/items",
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {"$expr": "trigger.id"},
+            "headers": {"Idempotency-Key": "constant-stale-header"}
+        }))
+        .unwrap();
+        let strict_overridden = prepare_request(
+            "org",
+            "primary",
+            true,
+            false,
+            &override_header,
+            &json!({"trigger": {"id": "evt_dynamic"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            json!(strict_overridden.headers)["idempotency-key"],
+            "evt_dynamic"
+        );
+        let legacy_preserved = prepare_request(
+            "org",
+            "primary",
+            false,
+            false,
+            &override_header,
+            &json!({"trigger": {"id": "evt_dynamic"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            json!(legacy_preserved.headers)["idempotency-key"],
+            "constant-stale-header"
+        );
+
+        let scheduled_form_key: NodeSpec = serde_json::from_value(json!({
+            "id": "post_sched",
+            "type": "http_request",
+            "method": "POST",
+            "url": "https://api.example.test/items",
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {"$expr": "concat('slug:post_sched:', trigger.submissionId)"}
+        }))
+        .unwrap();
+        assert_eq!(
+            prepare_request(
+                "org",
+                "primary",
+                true,
+                false,
+                &scheduled_form_key,
+                &json!({"trigger": {"type": "schedule", "scheduleId": "nightly", "executionId": "sched:org:flow:nightly-1"}}),
+            )
+            .err(),
+            Some("MISSING_IDEMPOTENCY_KEY")
+        );
+
+        // Unresolved dynamic segment fails even when another trigger field resolves (concat(trigger.type, ':', trigger.submissionId))
+        let partial_unresolved_key: NodeSpec = serde_json::from_value(json!({
+            "id": "post_partial",
+            "type": "http_request",
+            "method": "POST",
+            "url": "https://api.example.test/items",
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {"$expr": "concat(trigger.type, ':', trigger.submissionId)"}
+        }))
+        .unwrap();
+        assert_eq!(
+            prepare_request(
+                "org",
+                "primary",
+                true,
+                false,
+                &partial_unresolved_key,
+                &json!({"trigger": {"type": "schedule", "scheduleId": "nightly", "executionId": "sched:org:flow:nightly-1"}}),
+            )
+            .err(),
+            Some("MISSING_IDEMPOTENCY_KEY")
+        );
+
+        // Unused coalesce loop branch cannot satisfy runtime loop identity
+        let coalesce_unused_loop: NodeSpec = serde_json::from_value(json!({
+            "id": "post_coalesce_loop",
+            "type": "http_request",
+            "method": "POST",
+            "url": "https://api.example.test/items",
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {"$expr": "coalesce(trigger.id, loop.item.id)"}
+        }))
+        .unwrap();
+        assert_eq!(
+            prepare_request(
+                "org",
+                "primary",
+                true,
+                false,
+                &coalesce_unused_loop,
+                &json!({"trigger": {"id": "evt-01"}, "loop": {"item": {"id": "item-1"}, "index": 0}}),
+            )
+            .err(),
+            Some("MISSING_IDEMPOTENCY_KEY")
+        );
+
+        // Null in-loop step ref fails closed even when trigger.id resolves
+        let null_step_key: NodeSpec = serde_json::from_value(json!({
+            "id": "post_null_step",
+            "type": "http_request",
+            "method": "POST",
+            "url": "https://api.example.test/items",
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {"$expr": "concat(trigger.id, ':', steps.lookup.output.id)"}
+        }))
+        .unwrap();
+        assert_eq!(
+            prepare_request(
+                "org",
+                "primary",
+                true,
+                false,
+                &null_step_key,
+                &json!({"trigger": {"id": "evt-01"}, "loop": {"item": {"id": "item-1"}, "index": 0}, "steps": {"lookup": {"output": {"id": null}}}}),
+            )
+            .err(),
+            Some("MISSING_IDEMPOTENCY_KEY")
+        );
+
+        // Resolved in-loop step ref still fails closed without loop identity
+        assert_eq!(
+            prepare_request(
+                "org",
+                "primary",
+                true,
+                false,
+                &null_step_key,
+                &json!({"trigger": {"id": "evt-01"}, "loop": {"item": {"id": "item-1"}, "index": 0}, "steps": {"lookup": {"output": {"id": "const-1"}}}}),
+            )
+            .err(),
+            Some("MISSING_IDEMPOTENCY_KEY")
+        );
+
+        // Resolved numeric transforms (len/int) do not invalidate another resolved dynamic identity
+        let len_key_node: NodeSpec = serde_json::from_value(json!({
+            "id": "post_len_ok",
+            "type": "http_request",
+            "method": "POST",
+            "url": "https://api.example.test/items",
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {"$expr": "concat(trigger.event_id, ':', len(trigger.items))"}
+        }))
+        .unwrap();
+        let len_ok = prepare_request(
+            "org",
+            "primary",
+            true,
+            false,
+            &len_key_node,
+            &json!({"trigger": {"event_id": "evt-9", "items": ["a", "b"]}}),
+        )
+        .unwrap();
+        assert_eq!(json!(len_ok.headers)["idempotency-key"], "evt-9:2");
+        let len_only_node: NodeSpec = serde_json::from_value(json!({
+            "id": "post_len_only",
+            "type": "http_request",
+            "method": "POST",
+            "url": "https://api.example.test/items",
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {"$expr": "concat('prefix:', len(trigger.items))"}
+        }))
+        .unwrap();
+        assert_eq!(
+            prepare_request(
+                "org",
+                "primary",
+                true,
+                false,
+                &len_only_node,
+                &json!({"trigger": {"items": ["a", "b"]}}),
+            )
+            .err(),
+            Some("MISSING_IDEMPOTENCY_KEY")
+        );
+
+        let coalesced_sched_key: NodeSpec = serde_json::from_value(json!({
+            "id": "post_sched_ok",
+            "type": "http_request",
+            "method": "POST",
+            "url": "https://api.example.test/items",
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {"$expr": "concat('slug:post_sched_ok:', coalesce(trigger.submissionId, trigger.executionId))"}
+        }))
+        .unwrap();
+        let resolved_sched = prepare_request(
+            "org",
+            "primary",
+            true,
+            false,
+            &coalesced_sched_key,
+            &json!({"trigger": {"type": "schedule", "scheduleId": "nightly", "executionId": "sched:org:flow:nightly-1"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            json!(resolved_sched.headers)["idempotency-key"],
+            "slug:post_sched_ok:sched:org:flow:nightly-1"
+        );
+
+        let structured_legacy_reject: NodeSpec = serde_json::from_value(json!({
+            "id": "pag_legacy",
+            "type": "http_request",
+            "method": "GET",
+            "url": "https://api.example.test/items",
+            "pagination": {"mode": "link_header"}
+        }))
+        .unwrap();
+        assert!(
+            prepare_request(
+                "org",
+                "primary",
+                false,
+                false,
+                &structured_legacy_reject,
+                &data
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            prepare_request(
+                "org",
+                "primary",
+                false,
+                true,
+                &structured_legacy_reject,
+                &data
+            )
+            .err(),
+            Some("INVALID_CONFIG")
         );
     }
 }

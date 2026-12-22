@@ -138,7 +138,10 @@ export function buildNodePalette(manifests: readonly ExtensionManifest[] = BUILT
     }
   }
   for (const tool of connectTools) {
-    const digest = computeToolDigest(tool);
+    const digest =
+      typeof tool.schemaHash === 'string' && /^sha256:[0-9a-f]{64}$/.test(tool.schemaHash)
+        ? tool.schemaHash
+        : computeToolDigest(tool);
     const curated = TOP25_TOOL_BY_NAME.get(tool.name);
     const verifiedCurated = curated && curated.schemaHash === digest ? curated : undefined;
     items.push({

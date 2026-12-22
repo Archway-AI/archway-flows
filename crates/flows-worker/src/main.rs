@@ -5,6 +5,7 @@ use flows_worker::{
     bridge::{WorkerConfig, WorkerServices, start_worker_and_bridge},
     connect::{ConnectEndpoint, ConnectEndpointResolver},
     control_plane::{ControlPlaneClient, ControlPlaneDedupeStore},
+    secrets::{BoundSecret, BoundSecretSource, normalize_allowed_hosts},
 };
 use serde::Deserialize;
 use tracing_subscriber::EnvFilter;
@@ -92,6 +93,82 @@ fn connect_bindings(
     Ok(Some(ConnectEndpointResolver::multi_tenant(bindings)))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SecretBinding {
+    org_id: String,
+    secret_ref: String,
+    value_env: String,
+    allowed_hosts: Vec<String>,
+}
+
+fn dev_secret_bindings(
+    raw: Option<&str>,
+    single_tenant_dev: bool,
+) -> Result<BTreeMap<(String, String), BoundSecret>, Error> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(BTreeMap::new());
+    };
+    if !single_tenant_dev {
+        return Err(
+            "ARCHWAY_FLOWS_DEV_SECRET_BINDINGS is restricted to ARCHWAY_FLOWS_SINGLE_TENANT_DEV=1; store third-party credentials in Archway Connect"
+                .into(),
+        );
+    }
+    let entries: Vec<SecretBinding> =
+        serde_json::from_str(raw).map_err(|_| "invalid ARCHWAY_FLOWS_DEV_SECRET_BINDINGS")?;
+    let mut bindings = BTreeMap::new();
+    for entry in entries {
+        if !(1..=128).contains(&entry.org_id.len())
+            || !entry
+                .org_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || !entry.value_env.starts_with("ARCHWAY_FLOWS_DEV_SECRET_")
+            || entry.value_env == "ARCHWAY_FLOWS_DEV_SECRET_BINDINGS"
+            || !entry
+                .value_env
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return Err(
+                "invalid ARCHWAY_FLOWS_DEV_SECRET_BINDINGS entry (expected ARCHWAY_FLOWS_DEV_SECRET_* env ref)"
+                    .into(),
+            );
+        }
+        let allowed_hosts = normalize_allowed_hosts(&entry.allowed_hosts)
+            .map_err(|_| "invalid allowedHosts in ARCHWAY_FLOWS_DEV_SECRET_BINDINGS")?;
+        if !entry.secret_ref.starts_with("env:") {
+            return Err(
+                "ARCHWAY_FLOWS_DEV_SECRET_BINDINGS only supports env:<NAME> local dev refs; connect: refs resolve via Archway Connect"
+                    .into(),
+            );
+        }
+        let secret_check = serde_json::json!({
+            "nodes": [{
+                "type": "http_request",
+                "headers": { "Authorization": { "$secretRef": entry.secret_ref } }
+            }]
+        });
+        if flows_kernel::validate::secrets::inspect(&secret_check).is_err() {
+            return Err("invalid secretRef in ARCHWAY_FLOWS_DEV_SECRET_BINDINGS".into());
+        }
+        if bindings
+            .insert(
+                (entry.org_id, entry.secret_ref),
+                BoundSecret {
+                    source: BoundSecretSource::EnvVar(entry.value_env),
+                    allowed_hosts,
+                },
+            )
+            .is_some()
+        {
+            return Err("duplicate dev secret binding".into());
+        }
+    }
+    Ok(bindings)
+}
+
 fn configure_blob_store(
     services: &mut WorkerServices,
     blob_dir: Option<OsString>,
@@ -113,6 +190,27 @@ fn configure_blob_store(
         return Ok(());
     }
     Err("ARCHWAY_FLOWS_BLOB_DIR is required (or set ARCHWAY_FLOWS_ALLOW_IN_MEMORY_BLOBS=1 for ephemeral dev)".into())
+}
+
+fn configure_dedupe_store(
+    services: &mut WorkerServices,
+    control_plane_url: &str,
+    internal_secret: &str,
+    allow_in_memory: bool,
+    single_tenant_dev: bool,
+) -> Result<(), Error> {
+    if allow_in_memory {
+        if !single_tenant_dev {
+            return Err(
+                "ARCHWAY_FLOWS_ALLOW_IN_MEMORY_DEDUPE=1 is restricted to ARCHWAY_FLOWS_SINGLE_TENANT_DEV=1; shared control-plane deduplication is required for multi-worker atomicity and restart durability"
+                    .into(),
+            );
+        }
+        return Ok(());
+    }
+    let client = ControlPlaneClient::new(control_plane_url, internal_secret)?;
+    services.dedupe_store = Arc::new(ControlPlaneDedupeStore::new(client));
+    Ok(())
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -149,6 +247,23 @@ async fn main() -> Result<(), Error> {
         env::var("ARCHWAY_FLOWS_WORKER_THREADS").as_deref().ok(),
         optional_seconds("ARCHWAY_FLOWS_CONNECT_SCHEMA_CACHE_TTL_SEC")?,
     )?;
+    if env::var_os("ARCHWAY_FLOWS_SECRET_BINDINGS")
+        .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+    {
+        return Err(
+            "ARCHWAY_FLOWS_SECRET_BINDINGS is unsupported; store third-party credentials in Archway Connect (or use ARCHWAY_FLOWS_DEV_SECRET_BINDINGS in single-tenant dev)"
+                .into(),
+        );
+    }
+    let raw_dev_secret_bindings = env::var_os("ARCHWAY_FLOWS_DEV_SECRET_BINDINGS")
+        .map(|value| {
+            value
+                .into_string()
+                .map_err(|_| "invalid ARCHWAY_FLOWS_DEV_SECRET_BINDINGS")
+        })
+        .transpose()?;
+    services.dev_secret_bindings =
+        dev_secret_bindings(raw_dev_secret_bindings.as_deref(), single_tenant_dev)?;
     if env::var_os("ARCHWAY_FLOWS_AGENT_WORKER_URL").is_some() {
         let url = required("ARCHWAY_FLOWS_AGENT_WORKER_URL")?;
         services.agent_executor = Some(Arc::new(HttpAgentExecutor::new(url, &internal_secret)?));
@@ -166,10 +281,13 @@ async fn main() -> Result<(), Error> {
         env::var("ARCHWAY_FLOWS_ALLOW_IN_MEMORY_BLOBS").as_deref() == Ok("1"),
         single_tenant_dev,
     )?;
-    if env::var("ARCHWAY_FLOWS_ALLOW_IN_MEMORY_DEDUPE").as_deref() != Ok("1") {
-        let client = ControlPlaneClient::new(&control_plane_url, &internal_secret)?;
-        services.dedupe_store = Arc::new(ControlPlaneDedupeStore::new(client));
-    }
+    configure_dedupe_store(
+        &mut services,
+        &control_plane_url,
+        &internal_secret,
+        env::var("ARCHWAY_FLOWS_ALLOW_IN_MEMORY_DEDUPE").as_deref() == Ok("1"),
+        single_tenant_dev,
+    )?;
     let config = WorkerConfig {
         services,
         temporal_address: setting("TEMPORAL_ADDRESS", "127.0.0.1:7233"),
@@ -276,6 +394,36 @@ mod tests {
             configure_blob_store(
                 &mut services,
                 Some(OsString::from("/tmp/flows-blobs")),
+                false,
+                false
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn in_memory_dedupe_requires_single_tenant_dev() {
+        flows_worker::init_crypto_provider();
+        let mut services = WorkerServices::default();
+        assert!(
+            configure_dedupe_store(
+                &mut services,
+                "http://127.0.0.1:3000",
+                "secret",
+                true,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            configure_dedupe_store(&mut services, "http://127.0.0.1:3000", "secret", true, true)
+                .is_ok()
+        );
+        assert!(
+            configure_dedupe_store(
+                &mut services,
+                "http://127.0.0.1:3000",
+                "secret",
                 false,
                 false
             )
