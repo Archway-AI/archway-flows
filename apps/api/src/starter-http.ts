@@ -1,4 +1,4 @@
-import type { DecisionSignalRequest, ConsentWithdrawalSignalRequest, StartWorkflowRequest, StartWorkflowResult, SyncScheduleRequest, SyncWebhookResult, WorkflowStarter } from './index.js';
+import type { DecisionSignalRequest, ConsentWithdrawalSignalRequest, EventSignalRequest, StartWorkflowRequest, StartWorkflowResult, SyncScheduleRequest, SyncWebhookResult, WorkflowStarter } from './index.js';
 import { signInternalRequest } from './webhook-signature.js';
 
 export interface HttpWorkflowStarterOptions {
@@ -72,6 +72,16 @@ export class HttpWorkflowStarter implements WorkflowStarter {
 
   async signalConsentWithdrawal(request: ConsentWithdrawalSignalRequest): Promise<void> {
     await this.send('POST', `/workflows/${encodeURIComponent(request.workflowId)}/signal/consent-withdrawal`, request.orgId, request);
+  }
+
+  async signalEvent(request: EventSignalRequest): Promise<void> {
+    await this.send('POST', `/workflows/${encodeURIComponent(request.workflowId)}/signal/event`, request.orgId, {
+      orgId: request.orgId,
+      eventName: request.eventName,
+      ...(request.eventId !== undefined ? { eventId: request.eventId } : {}),
+      ...(request.correlationKey !== undefined ? { correlationKey: request.correlationKey } : {}),
+      payload: request.payload,
+    });
   }
 
   async signalDecision(request: DecisionSignalRequest): Promise<void> {

@@ -23,6 +23,7 @@ const consoleClientIds = process.env.ARCHWAY_CONSOLE_ALLOWED_CLIENT_IDS
 const ingressSecret = process.env.ARCHWAY_FLOWS_WEBHOOK_SECRET;
 const ledgerSecret = process.env.ARCHWAY_FLOWS_LEDGER_WEBHOOK_SECRET;
 const internalSecret = process.env.ARCHWAY_FLOWS_INTERNAL_SECRET;
+const humanInputTokenSecret = process.env.ARCHWAY_FLOWS_HUMAN_INPUT_TOKEN_SECRET?.trim() || undefined;
 
 const hasStatic = Boolean(token && orgId);
 const hasConsoleJwt = Boolean(consoleIssuer && consoleJwksUri && consoleResourceUri);
@@ -98,6 +99,7 @@ const app = createApp({
     ? { ledgerWebhookResolver: (slug: string) => (slug === ingressSlug ? { orgId, webhookSecret: ledgerSecret } : null) }
     : {}),
   internalAuthSecret: internalSecret,
+  ...(humanInputTokenSecret ? { humanInputTokenSecret } : {}),
   workflowStarter: bridgeUrl
     ? new HttpWorkflowStarter({ url: bridgeUrl, authSecret: bridgeSecret })
     : { async startWorkflow() { throw new Error('Workflow starter is not configured'); } },

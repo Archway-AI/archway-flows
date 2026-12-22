@@ -348,6 +348,8 @@ pub fn inspect(raw: &Value) -> Result<(), &'static str> {
     enum Location {
         Other,
         Graph,
+        Trigger,
+        PollSource,
         Nodes,
         Node,
         HttpHeaders,
@@ -386,7 +388,8 @@ pub fn inspect(raw: &Value) -> Result<(), &'static str> {
                     continue;
                 }
                 let node_type = match location {
-                    Location::Node => map.get("type").and_then(Value::as_str),
+                    Location::Node | Location::Trigger => map.get("type").and_then(Value::as_str),
+                    Location::PollSource => map.get("kind").and_then(Value::as_str),
                     _ => None,
                 };
                 for (key, item) in map {
@@ -400,12 +403,18 @@ pub fn inspect(raw: &Value) -> Result<(), &'static str> {
                         return Err("RAW_SECRET");
                     }
                     let next = match (location, key.as_str(), node_type) {
+                        (Location::Graph, "trigger", _) => Location::Trigger,
+                        (Location::Trigger, "source", Some("poll")) => Location::PollSource,
                         (Location::Graph, "nodes", _) => Location::Nodes,
                         (_, "body", Some("for_each")) if item.is_array() => Location::Nodes,
                         (_, "body", Some("for_each")) | (_, "definition", Some("subflow")) => {
                             Location::Graph
                         }
-                        (_, "headers", Some("http_request")) => Location::HttpHeaders,
+                        (
+                            Location::Node | Location::PollSource,
+                            "headers",
+                            Some("http_request"),
+                        ) => Location::HttpHeaders,
                         (Location::HttpHeaders, _, _) => Location::HttpHeader,
                         _ => Location::Other,
                     };
@@ -454,6 +463,22 @@ mod tests {
             json!({"nodes":[{"type":"http_request","headers":{"X":{"nested":auth}}}]}),
         ] {
             assert_eq!(inspect(&invalid), Err("INVALID_SECRET_REF"));
+        }
+        assert_eq!(
+            inspect(&json!({
+                "trigger": {
+                    "type": "poll",
+                    "source": {"kind": "http_request", "headers": {"Authorization": auth}}
+                }
+            })),
+            Ok(())
+        );
+        for invalid_poll in [
+            json!({"trigger": {"type": "webhook", "source": {"kind": "http_request", "headers": {"Authorization": auth}}}}),
+            json!({"trigger": {"type": "poll", "source": {"kind": "connect_tool", "headers": {"Authorization": auth}}}}),
+            json!({"trigger": {"type": "poll", "source": {"kind": "http_request", "headers": {"X": {"nested": auth}}}}}),
+        ] {
+            assert_eq!(inspect(&invalid_poll), Err("INVALID_SECRET_REF"));
         }
     }
 

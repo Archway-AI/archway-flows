@@ -1,6 +1,9 @@
 import { hasLoneSurrogate } from './canonical-json.js';
 
 export const SECRET_REF_RE = /^(?:env|custody|connect|vault|secret):[A-Za-z][A-Za-z0-9._/-]{1,160}$/;
+export const ALLOWED_SECRET_PREFIXES: ReadonlySet<string> = new Set([
+  'Bearer ', 'Basic ', 'Token ', 'Bot ', 'ApiKey ', 'SSWS ',
+]);
 const secrets = [
   /\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/,
   /\bsk-(?:proj-|svcacct-|ant-api\d*-)?[A-Za-z0-9_-]{20,}\b/,
@@ -14,25 +17,40 @@ const secrets = [
   /\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b/,
   /(?:https?|postgres(?:ql)?):\/\/[^/\s:@?#]+:[^/\s@?#]+@/i,
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/,
-  /\bAuthorization\s*:\s*(?:Bearer|Basic)\s+\S{8,}/i,
 ];
+const hasAuthorizationSecret = (value: string): boolean => {
+  if (/\bAuthorization\s*[:=]\s*(?:Bearer|Basic)\s+\S/i.test(value)) return true;
+  for (const match of value.matchAll(/\b(?:Bearer|Basic)\s+([A-Za-z0-9_+/.=~-]+)/gi)) {
+    const token = (match[1] ?? '').replace(/\.+$/, '');
+    if (token.length < 8) continue;
+    const plainWord = /^[A-Z]+$/.test(token) || /^[A-Za-z][a-z]+$/.test(token);
+    if (token.length >= 24 || !plainWord) return true;
+  }
+  return false;
+};
 const isSensitiveKey = (key: string): boolean => {
   const norm = key.replace(/[-_]/g, '').toLowerCase();
-  if (norm === 'webhooksecretref' || norm === 'secretref' || norm === '$secretref') return false;
+  if (norm.endsWith('secretref')) return false;
   return (
-    norm === 'authorization' || norm.endsWith('authorization') ||
-    norm === 'cookie' || norm === 'setcookie' ||
-    norm === 'passwd' || norm.endsWith('passwd') ||
-    norm === 'password' || norm.endsWith('password') ||
-    norm === 'passphrase' || norm.endsWith('passphrase') ||
-    norm === 'secret' || norm.endsWith('secret') ||
-    norm === 'token' || norm.endsWith('token') ||
-    norm === 'apikey' || norm.endsWith('apikey') ||
-    norm === 'privatekey' || norm.endsWith('privatekey')
+    norm.endsWith('authorization') ||
+    norm.endsWith('cookie') ||
+    norm.endsWith('passwd') ||
+    norm.endsWith('password') ||
+    norm.endsWith('passphrase') ||
+    norm.endsWith('secret') ||
+    norm.endsWith('token') ||
+    norm.endsWith('apikey') ||
+    norm.endsWith('privatekey')
   );
 };
 const forbidden = new Set(['__proto__', 'constructor', 'prototype']);
-const hasSecret = (value: string): boolean => secrets.some(pattern => pattern.test(value));
+const hasSecret = (value: string): boolean => hasAuthorizationSecret(value) || secrets.some(pattern => pattern.test(value));
+export const isValidSecretRef = (value: unknown): value is string =>
+  typeof value === 'string' &&
+  SECRET_REF_RE.test(value) &&
+  !value.includes('..') &&
+  !hasSecret(value) &&
+  !hasSecret(value.slice(value.indexOf(':') + 1));
 
 function foldExpression(source: string): { value: string | null; constants: string[] } {
   let pos = 0;
@@ -123,10 +141,21 @@ function foldExpression(source: string): { value: string | null; constants: stri
 }
 
 export interface SecretFinding { readonly path: string; readonly message: string }
+type SecretScanLocation =
+  | 'other'
+  | 'graph'
+  | 'config_resources'
+  | 'config_flows'
+  | 'trigger'
+  | 'poll_source'
+  | 'nodes'
+  | 'node'
+  | 'http_headers'
+  | 'http_header';
 export function scanRawSecrets(input: unknown): SecretFinding[] {
   const findings: SecretFinding[] = [];
   const seen = new Set<object>(); let count = 0;
-  const visit = (value: unknown, path: string, depth: number, sensitiveValue = false): void => {
+  const visit = (value: unknown, path: string, depth: number, sensitiveValue = false, location: SecretScanLocation = 'graph'): void => {
     if (++count > 100_000 || depth > 64) { findings.push({ path, message: 'Document exceeds structural limits' }); return; }
     if (typeof value === 'string') {
       if (hasLoneSurrogate(value)) findings.push({ path, message: 'Lone surrogate is forbidden' });
@@ -135,26 +164,76 @@ export function scanRawSecrets(input: unknown): SecretFinding[] {
       if (seen.has(value)) { findings.push({ path, message: 'Cyclic document' }); return; }
       seen.add(value);
       const entries = Object.entries(Object.getOwnPropertyDescriptors(value));
-      if (!Array.isArray(value) && entries.length === 1 && entries[0]?.[0] === '$secretRef') {
-        const descriptor = entries[0][1];
-        if (!('value' in descriptor) || typeof descriptor.value !== 'string' || !SECRET_REF_RE.test(descriptor.value) || hasSecret(descriptor.value) || hasSecret(descriptor.value.slice(descriptor.value.indexOf(':') + 1))) findings.push({ path, message: 'Invalid secret reference' });
+      const secretRefEntry = !Array.isArray(value) ? entries.find(([k]) => k === '$secretRef') : undefined;
+      if (secretRefEntry) {
+        const refDesc = secretRefEntry[1];
+        const validRef = 'value' in refDesc && isValidSecretRef(refDesc.value);
+        const prefixEntry = entries.length === 2 ? entries.find(([k]) => k === 'prefix') : undefined;
+        const prefixed =
+          location === 'http_header' &&
+          entries.length === 2 &&
+          prefixEntry !== undefined &&
+          'value' in prefixEntry[1] &&
+          typeof prefixEntry[1].value === 'string' &&
+          ALLOWED_SECRET_PREFIXES.has(prefixEntry[1].value);
+        if (!validRef || !(entries.length === 1 || prefixed)) {
+          findings.push({ path, message: 'Invalid secret reference' });
+        }
       } else if (!Array.isArray(value) && entries.length === 1 && entries[0]?.[0] === '$expr' && 'value' in entries[0][1] && typeof entries[0][1].value === 'string') {
         const expression = entries[0][1].value;
         const folded = foldExpression(expression);
         if ((sensitiveValue && (folded.value !== null || folded.constants.length > 0)) || hasSecret(expression) || folded.constants.some(hasSecret)) findings.push({ path, message: 'Raw credential is forbidden' });
         if (hasLoneSurrogate(expression)) findings.push({ path, message: 'Lone surrogate is forbidden' });
-      } else for (const [key, descriptor] of entries) {
-        if (Array.isArray(value) && key === 'length') continue;
-        const secretKey = hasSecret(key);
-        const child = `${path}.${secretKey ? '[REDACTED_KEY]' : key}`;
-        if (forbidden.has(key) || hasLoneSurrogate(key)) findings.push({ path: child, message: 'Forbidden property name' });
-        if (secretKey) findings.push({ path: child, message: 'Raw credential is forbidden' });
-        if (!('value' in descriptor)) findings.push({ path: child, message: 'Accessors are forbidden' });
-        else visit(descriptor.value, child, depth + 1, Array.isArray(value) ? sensitiveValue : isSensitiveKey(key));
+      } else {
+        const ownStringField = (field: string): string | undefined => {
+          if (Array.isArray(value)) return undefined;
+          const found = entries.find(([k]) => k === field);
+          return found && 'value' in found[1] && typeof found[1].value === 'string' ? found[1].value : undefined;
+        };
+        const kindTag =
+          location === 'node' || location === 'trigger'
+            ? ownStringField('type')
+            : location === 'poll_source'
+              ? ownStringField('kind')
+              : undefined;
+        for (const [key, descriptor] of entries) {
+          if (Array.isArray(value) && key === 'length') continue;
+          const secretKey = hasSecret(key);
+          const child = `${path}.${secretKey ? '[REDACTED_KEY]' : key}`;
+          if (forbidden.has(key) || hasLoneSurrogate(key)) findings.push({ path: child, message: 'Forbidden property name' });
+          if (secretKey) findings.push({ path: child, message: 'Raw credential is forbidden' });
+          if (!('value' in descriptor)) {
+            findings.push({ path: child, message: 'Accessors are forbidden' });
+          } else {
+            let nextLoc: SecretScanLocation = 'other';
+            if (Array.isArray(value)) {
+              nextLoc = location === 'nodes' ? 'node' : location === 'config_flows' ? 'graph' : 'other';
+            } else if (location === 'graph' && key === 'resources') {
+              nextLoc = 'config_resources';
+            } else if (location === 'config_resources' && key === 'flows') {
+              nextLoc = 'config_flows';
+            } else if (location === 'graph' && key === 'trigger') {
+              nextLoc = 'trigger';
+            } else if (location === 'trigger' && key === 'source' && kindTag === 'poll') {
+              nextLoc = 'poll_source';
+            } else if (location === 'graph' && key === 'nodes') {
+              nextLoc = 'nodes';
+            } else if (key === 'body' && kindTag === 'for_each') {
+              nextLoc = Array.isArray(descriptor.value) ? 'nodes' : 'graph';
+            } else if (key === 'definition' && kindTag === 'subflow') {
+              nextLoc = 'graph';
+            } else if ((location === 'node' || location === 'poll_source') && key === 'headers' && kindTag === 'http_request') {
+              nextLoc = 'http_headers';
+            } else if (location === 'http_headers') {
+              nextLoc = 'http_header';
+            }
+            visit(descriptor.value, child, depth + 1, Array.isArray(value) ? sensitiveValue : isSensitiveKey(key), nextLoc);
+          }
+        }
       }
       seen.delete(value);
     }
   };
-  visit(input, '$', 0);
+  visit(input, '$', 0, false, 'graph');
   return findings;
 }

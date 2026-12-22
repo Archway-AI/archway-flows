@@ -1606,3 +1606,585 @@ test('simulator and kernel-expr preserve 64-bit integer precision and loop.index
   assert.equal(fieldsErrSim.ok, true, JSON.stringify(fieldsErrSim));
   assert.equal(fieldsErrSim.steps.find(s => s.nodeId === 'caught')?.output?.code, 'DATA_ERROR');
 });
+
+test('validator validates poll, form, and chat triggers with strict parity', () => {
+  const hash = `sha256:${'a'.repeat(64)}`;
+  const wrapTrigger = (trigger) => ({
+    schema: 'archway.flows.definition.v1',
+    slug: 'trigger-parity-check',
+    title: 'Trigger Parity Check',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger,
+    nodes: [{ id: 'done', type: 'noop' }],
+    edges: [{ from: 'start', port: 'out', to: 'done' }],
+  });
+
+  assert.equal(validateFlowDefinition(wrapTrigger({
+    id: 'start',
+    type: 'poll',
+    intervalSec: 120,
+    source: {
+      kind: 'connect_tool',
+      tool: 'stripe_list_disputes',
+      schemaHash: hash,
+      cursorParam: 'starting_after',
+      sideEffects: 'none',
+    },
+    itemsPath: 'disputes',
+    cursorPath: 'next_cursor',
+    dedupeKeyPath: 'dispute_id',
+    maxItemsPerPoll: 50,
+  }), { strict: true }).ok, true);
+
+  assert.equal(validateFlowDefinition(wrapTrigger({
+    id: 'start',
+    type: 'poll',
+    cron: '*/5 * * * *',
+    source: {
+      kind: 'http_request',
+      method: 'GET',
+      url: 'https://api.example.com/events',
+      headers: { Authorization: { $secretRef: 'vault:example/token' } },
+      cursorQueryParam: 'since',
+    },
+    itemsPath: '$',
+    dedupeKeyPath: 'id',
+  }), { strict: true }).ok, true);
+
+  for (const badCron of ['     ', '* * * * * *', '*/0 * * * *', '60 * * * *']) {
+    const res = validateFlowDefinition(wrapTrigger({
+      id: 'start',
+      type: 'poll',
+      cron: badCron,
+      source: { kind: 'http_request', url: 'https://api.example.com' },
+      itemsPath: '$',
+      dedupeKeyPath: 'id',
+    }), { strict: true });
+    assert.equal(res.ok, false, JSON.stringify(badCron));
+    assert.ok(res.findings.some(f => f.path === '$.trigger.cron'), JSON.stringify(res.findings));
+  }
+
+  for (const badPoll of [
+    { id: 'start', type: 'poll', cron: '*/5 * * * *', intervalSec: 60, source: { kind: 'http_request', url: 'https://api.example.com' }, itemsPath: '$', dedupeKeyPath: 'id' },
+    { id: 'start', type: 'poll', intervalSec: 10, source: { kind: 'http_request', url: 'https://api.example.com' }, itemsPath: '$', dedupeKeyPath: 'id' },
+    { id: 'start', type: 'poll', intervalSec: 60, source: { kind: 'http_request', method: 'POST', url: 'https://api.example.com' }, itemsPath: '$', dedupeKeyPath: 'id' },
+    { id: 'start', type: 'poll', intervalSec: 60, source: { kind: 'http_request', url: `https://api.example.com/${'é'.repeat(1100)}` }, itemsPath: '$', dedupeKeyPath: 'id' },
+    { id: 'start', type: 'poll', intervalSec: 60, source: { kind: 'http_request', url: 'https://api.example.com', headers: { Host: 'evil.example' } }, itemsPath: '$', dedupeKeyPath: 'id' },
+    { id: 'start', type: 'poll', intervalSec: 60, source: { kind: 'http_request', url: 'https://api.example.com', headers: { 'X-Forwarded-For': '127.0.0.1' } }, itemsPath: '$', dedupeKeyPath: 'id' },
+    { id: 'start', type: 'poll', intervalSec: 60, source: { kind: 'connect_tool', tool: 'stripe_list_disputes', schemaHash: hash, sideEffects: 'non_idempotent' }, itemsPath: 'disputes', dedupeKeyPath: 'id' },
+    { id: 'start', type: 'poll', intervalSec: 60, source: { kind: 'connect_tool', tool: 'stripe_list_disputes', schemaHash: 'bad' }, itemsPath: 'disputes', dedupeKeyPath: 'id' },
+    { id: 'start', type: 'poll', intervalSec: 60, source: { kind: 'connect_tool', tool: 'stripe_list_disputes', schemaHash: hash, sideEffects: 'none' }, itemsPath: 'disputes', cursorPath: 'next_cursor', dedupeKeyPath: 'id' },
+    { id: 'start', type: 'poll', intervalSec: 60, source: { kind: 'http_request', url: 'https://api.example.com' }, itemsPath: 'items', cursorPath: 'next_cursor', dedupeKeyPath: 'id' },
+    { id: 'start', type: 'poll', intervalSec: 60, source: { kind: 'http_request', url: 'https://api.example.com' }, itemsPath: '__proto__', dedupeKeyPath: 'id' },
+  ]) {
+    const res = validateFlowDefinition(wrapTrigger(badPoll), { strict: true });
+    assert.equal(res.ok, false, JSON.stringify(badPoll));
+    assert.ok(res.findings.some(f => f.rule === 'INVALID_POLL_TRIGGER'), JSON.stringify(res.findings));
+  }
+
+  // Descriptor-aware toolSchemas parity (M3 + H11): catches wrong pin, static minimum, missing readOnly, unknown tool
+  const stripeSchemas = new Map([[
+    'stripe_list_disputes',
+    {
+      name: 'stripe_list_disputes',
+      schemaHash: hash,
+      inputSchema: {
+        type: 'object',
+        properties: { limit: { type: 'integer', minimum: 1, maximum: 100 } },
+        additionalProperties: false,
+      },
+      readOnly: true,
+    },
+  ]]);
+  const badMinPoll = validateFlowDefinition(wrapTrigger({
+    id: 'start',
+    type: 'poll',
+    intervalSec: 60,
+    source: { kind: 'connect_tool', tool: 'stripe_list_disputes', schemaHash: hash, args: { limit: 0 }, sideEffects: 'none' },
+    itemsPath: 'disputes',
+    dedupeKeyPath: 'id',
+  }), { strict: true, toolSchemas: stripeSchemas });
+  assert.equal(badMinPoll.ok, false);
+  assert.ok(badMinPoll.findings.some(f => f.rule === 'INVALID_ARGUMENTS'));
+
+  const badHashPoll = validateFlowDefinition(wrapTrigger({
+    id: 'start',
+    type: 'poll',
+    intervalSec: 60,
+    source: { kind: 'connect_tool', tool: 'stripe_list_disputes', schemaHash: `sha256:${'b'.repeat(64)}`, sideEffects: 'none' },
+    itemsPath: 'disputes',
+    dedupeKeyPath: 'id',
+  }), { strict: true, toolSchemas: stripeSchemas });
+  assert.equal(badHashPoll.ok, false);
+  assert.ok(badHashPoll.findings.some(f => f.rule === 'SCHEMA_HASH_MISMATCH'));
+
+  // H11: mutating, unannotated (readOnly omitted), and unknown tools rejected for poll source
+  const mutatingSchemas = new Map([
+    [
+      'stripe_create_refund',
+      {
+        name: 'stripe_create_refund',
+        schemaHash: hash,
+        inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+        readOnly: false,
+      },
+    ],
+    [
+      'unannotated_tool',
+      {
+        name: 'unannotated_tool',
+        schemaHash: hash,
+        inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      },
+    ],
+  ]);
+  const mutatingPoll = validateFlowDefinition(wrapTrigger({
+    id: 'start',
+    type: 'poll',
+    intervalSec: 60,
+    source: { kind: 'connect_tool', tool: 'stripe_create_refund', schemaHash: hash, sideEffects: 'none' },
+    itemsPath: 'items',
+    dedupeKeyPath: 'id',
+  }), { strict: true, toolSchemas: mutatingSchemas });
+  assert.equal(mutatingPoll.ok, false);
+  assert.ok(mutatingPoll.findings.some(f => f.rule === 'INVALID_POLL_TRIGGER'));
+
+  const unannotatedPoll = validateFlowDefinition(wrapTrigger({
+    id: 'start',
+    type: 'poll',
+    intervalSec: 60,
+    source: { kind: 'connect_tool', tool: 'unannotated_tool', schemaHash: hash, sideEffects: 'none' },
+    itemsPath: 'items',
+    dedupeKeyPath: 'id',
+  }), { strict: true, toolSchemas: mutatingSchemas });
+  assert.equal(unannotatedPoll.ok, false);
+  assert.ok(unannotatedPoll.findings.some(f => f.rule === 'INVALID_POLL_TRIGGER'));
+
+  const unknownToolPoll = validateFlowDefinition(wrapTrigger({
+    id: 'start',
+    type: 'poll',
+    intervalSec: 60,
+    source: { kind: 'connect_tool', tool: 'unknown_custom_tool', schemaHash: hash, sideEffects: 'none' },
+    itemsPath: 'items',
+    dedupeKeyPath: 'id',
+  }), { strict: true, toolSchemas: stripeSchemas });
+  assert.equal(unknownToolPoll.ok, false);
+  assert.ok(unknownToolPoll.findings.some(f => f.rule === 'UNKNOWN_TOOL'));
+
+  // Static poll args enforce minLength/maxLength and reject $expr / $secretRef templates
+  const slackSchemas = new Map([[
+    'slack_list_channel_messages',
+    {
+      name: 'slack_list_channel_messages',
+      schemaHash: hash,
+      inputSchema: {
+        type: 'object',
+        properties: { channel: { type: 'string', minLength: 1, maxLength: 64 } },
+        required: ['channel'],
+        additionalProperties: false,
+      },
+      readOnly: true,
+    },
+  ]]);
+  for (const badArgs of [
+    { channel: '' },
+    { channel: 'c'.repeat(65) },
+    { channel: { $expr: 'vars.channel' } },
+    { channel: { $secretRef: 'vault:slack/channel' } },
+  ]) {
+    const res = validateFlowDefinition(wrapTrigger({
+      id: 'start',
+      type: 'poll',
+      intervalSec: 60,
+      source: { kind: 'connect_tool', tool: 'slack_list_channel_messages', schemaHash: hash, args: badArgs, sideEffects: 'none' },
+      itemsPath: 'messages',
+      dedupeKeyPath: 'ts',
+    }), { strict: true, toolSchemas: slackSchemas });
+    assert.equal(res.ok, false, JSON.stringify(badArgs));
+    assert.ok(res.findings.some(f => f.rule === 'INVALID_ARGUMENTS'), JSON.stringify(res.findings));
+  }
+  const exprWithoutSchemas = validateFlowDefinition(wrapTrigger({
+    id: 'start',
+    type: 'poll',
+    intervalSec: 60,
+    source: { kind: 'connect_tool', tool: 'slack_list_channel_messages', schemaHash: hash, args: { channel: { $expr: 'vars.channel' } }, sideEffects: 'none' },
+    itemsPath: 'messages',
+    dedupeKeyPath: 'ts',
+  }), { strict: true });
+  assert.equal(exprWithoutSchemas.ok, false);
+  assert.ok(exprWithoutSchemas.findings.some(f => f.rule === 'INVALID_ARGUMENTS'));
+
+  // cursorParam colliding with static args, single-record outputSchema, and duplicate-case HTTP headers rejected
+  const collidingCursorRes = validateFlowDefinition(wrapTrigger({
+    id: 'start',
+    type: 'poll',
+    intervalSec: 60,
+    source: { kind: 'connect_tool', tool: 'slack_list_channel_messages', schemaHash: hash, args: { channel: '#ops' }, cursorParam: 'channel', sideEffects: 'none' },
+    itemsPath: 'messages',
+    cursorPath: 'next_cursor',
+    dedupeKeyPath: 'ts',
+  }), { strict: true, toolSchemas: slackSchemas });
+  assert.equal(collidingCursorRes.ok, false);
+  assert.ok(collidingCursorRes.findings.some(f => f.rule === 'INVALID_POLL_TRIGGER' && f.path === '$.trigger.source.cursorParam'));
+
+  const singleObjSchemas = new Map([[
+    'shopify_get_order',
+    {
+      name: 'shopify_get_order',
+      schemaHash: hash,
+      inputSchema: { type: 'object', properties: { order_id: { type: 'string', minLength: 1 } }, required: ['order_id'], additionalProperties: false },
+      outputSchema: { type: 'object', properties: { order_id: { type: 'string' } }, additionalProperties: false },
+      readOnly: true,
+    },
+  ]]);
+  const singleObjRes = validateFlowDefinition(wrapTrigger({
+    id: 'start',
+    type: 'poll',
+    intervalSec: 60,
+    source: { kind: 'connect_tool', tool: 'shopify_get_order', schemaHash: hash, args: { order_id: 'ord_1' }, sideEffects: 'none' },
+    itemsPath: 'orders',
+    dedupeKeyPath: 'order_id',
+  }), { strict: true, toolSchemas: singleObjSchemas });
+  assert.equal(singleObjRes.ok, false);
+  assert.ok(singleObjRes.findings.some(f => f.rule === 'INVALID_POLL_TRIGGER' && f.path === '$.trigger.itemsPath'));
+
+  for (const badHeaders of [
+    { 'X-Account': 'a', 'x-account': 'b' },
+    { __PROTO__: 'a' },
+    { CONSTRUCTOR: 'a' },
+  ]) {
+    const dupHeaderRes = validateFlowDefinition(wrapTrigger({
+      id: 'start',
+      type: 'poll',
+      intervalSec: 60,
+      source: { kind: 'http_request', method: 'GET', url: 'https://api.example.com/events', headers: badHeaders },
+      itemsPath: '$',
+      dedupeKeyPath: 'id',
+    }), { strict: true });
+    assert.equal(dupHeaderRes.ok, false, JSON.stringify(badHeaders));
+    assert.ok(dupHeaderRes.findings.some(f => f.rule === 'INVALID_POLL_TRIGGER' && f.path === '$.trigger.source.headers'));
+  }
+
+  // Prefixed $secretRef HTTP poll header parity (standalone + config envelope); unsupported prefix rejected
+  const prefixedHttpPollFlow = wrapTrigger({
+    id: 'start',
+    type: 'poll',
+    intervalSec: 60,
+    source: {
+      kind: 'http_request',
+      method: 'GET',
+      url: 'https://api.example.com/events',
+      headers: { Authorization: { $secretRef: 'vault:poller/token', prefix: 'Bearer ' } },
+    },
+    itemsPath: '$',
+    dedupeKeyPath: 'id',
+  });
+  assert.equal(validateFlowDefinition(prefixedHttpPollFlow, { strict: true }).ok, true);
+  assert.equal(validateFlowsConfig(buildFlowsConfigEnvelope({ flows: [prefixedHttpPollFlow] })).ok, true);
+  const badPrefixHttpPollFlow = wrapTrigger({
+    id: 'start',
+    type: 'poll',
+    intervalSec: 60,
+    source: {
+      kind: 'http_request',
+      method: 'GET',
+      url: 'https://api.example.com/events',
+      headers: { Authorization: { $secretRef: 'vault:poller/token', prefix: 'Custom ' } },
+    },
+    itemsPath: '$',
+    dedupeKeyPath: 'id',
+  });
+  assert.equal(validateFlowDefinition(badPrefixHttpPollFlow, { strict: true }).ok, false);
+  // Parity with Rust secrets::inspect: reject double-dot secretRef and literal X-Session-Cookie header
+  assert.equal(
+    validateFlowDefinition(wrapTrigger({
+      id: 'start',
+      type: 'poll',
+      intervalSec: 60,
+      source: {
+        kind: 'http_request',
+        method: 'GET',
+        url: 'https://api.example.com/events',
+        headers: { Authorization: { $secretRef: 'vault:foo..bar', prefix: 'Bearer ' } },
+      },
+      itemsPath: '$',
+      dedupeKeyPath: 'id',
+    }), { strict: true }).ok,
+    false,
+  );
+  assert.equal(
+    validateFlowDefinition(wrapTrigger({
+      id: 'start',
+      type: 'poll',
+      intervalSec: 60,
+      source: {
+        kind: 'http_request',
+        method: 'GET',
+        url: 'https://api.example.com/events',
+        headers: { 'X-Session-Cookie': 'sid=12345' },
+      },
+      itemsPath: '$',
+      dedupeKeyPath: 'id',
+    }), { strict: true }).ok,
+    false,
+  );
+  assert.ok(scanRawSecrets({ headers: { 'X-Custom-Header': 'Bearer abcdef12' } }).length > 0);
+  assert.equal(scanRawSecrets({ note: 'Basic authentication.' }).length, 0);
+  // Secret scanner must never invoke accessor getters on type/kind
+  let getterCalls = 0;
+  const accessorNode = {};
+  Object.defineProperty(accessorNode, 'type', {
+    enumerable: true,
+    get() {
+      getterCalls += 1;
+      return 'http_request';
+    },
+  });
+  const accessorFindings = scanRawSecrets({ nodes: [accessorNode] });
+  assert.equal(getterCalls, 0);
+  assert.ok(accessorFindings.some(f => f.message === 'Accessors are forbidden'));
+
+  // Schema-valued additionalProperties, contradictory const+enum cursor, and empty scalar outputs rejected
+  const weirdToolSchemas = new Map([[
+    'weird_poll_tool',
+    {
+      name: 'weird_poll_tool',
+      schemaHash: hash,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          bad_enum_cursor: { enum: [1, 2] },
+          contradictory_cursor: { const: 'a', enum: ['b'] },
+        },
+        additionalProperties: { type: 'integer' },
+      },
+      outputSchema: {
+        type: 'object',
+        properties: {
+          str_enum: { enum: ['a', 'b'] },
+          empty_const_cursor: { const: '' },
+          items: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'string' },
+                flag: { enum: [true, false] },
+                empty_enum: { enum: [''] },
+              },
+              additionalProperties: false,
+            },
+          },
+        },
+        additionalProperties: false,
+      },
+      readOnly: true,
+    },
+  ]]);
+  for (const [badCursor, badItems, badDedupe, badCursorOut, expectedPath] of [
+    ['extra_int_cursor', 'items', 'id', undefined, '$.trigger.source.cursorParam'],
+    ['bad_enum_cursor', 'items', 'id', undefined, '$.trigger.source.cursorParam'],
+    ['contradictory_cursor', 'items', 'id', undefined, '$.trigger.source.cursorParam'],
+    [undefined, 'str_enum', 'id', undefined, '$.trigger.itemsPath'],
+    [undefined, 'items', 'flag', undefined, '$.trigger.dedupeKeyPath'],
+    [undefined, 'items', 'empty_enum', undefined, '$.trigger.dedupeKeyPath'],
+    [undefined, 'items', 'id', 'empty_const_cursor', '$.trigger.cursorPath'],
+  ]) {
+    const res = validateFlowDefinition(wrapTrigger({
+      id: 'start',
+      type: 'poll',
+      intervalSec: 60,
+      source: {
+        kind: 'connect_tool',
+        tool: 'weird_poll_tool',
+        schemaHash: hash,
+        ...(badCursor ? { cursorParam: badCursor } : {}),
+        sideEffects: 'none',
+      },
+      itemsPath: badItems,
+      ...(badCursorOut ? { cursorPath: badCursorOut } : {}),
+      dedupeKeyPath: badDedupe,
+    }), { strict: true, toolSchemas: weirdToolSchemas });
+    assert.equal(res.ok, false, expectedPath);
+    assert.ok(res.findings.some(f => f.rule === 'INVALID_POLL_TRIGGER' && f.path === expectedPath), JSON.stringify(res.findings));
+  }
+
+  const contradictoryAddlSchemas = new Map([[
+    'contradictory_addl_tool',
+    {
+      name: 'contradictory_addl_tool',
+      schemaHash: hash,
+      inputSchema: {
+        type: 'object',
+        properties: {},
+        additionalProperties: { const: 'a', enum: ['b'] },
+      },
+      outputSchema: {
+        type: 'object',
+        properties: {
+          items: {
+            type: 'array',
+            items: { type: 'object', properties: { id: { type: 'string' } }, additionalProperties: false },
+          },
+        },
+        additionalProperties: false,
+      },
+      readOnly: true,
+    },
+  ]]);
+  const contradictoryAddlRes = validateFlowDefinition(wrapTrigger({
+    id: 'start',
+    type: 'poll',
+    intervalSec: 60,
+    source: {
+      kind: 'connect_tool',
+      tool: 'contradictory_addl_tool',
+      schemaHash: hash,
+      cursorParam: 'extra_cursor',
+      sideEffects: 'none',
+    },
+    itemsPath: 'items',
+    dedupeKeyPath: 'id',
+  }), { strict: true, toolSchemas: contradictoryAddlSchemas });
+  assert.equal(contradictoryAddlRes.ok, false);
+  assert.ok(contradictoryAddlRes.findings.some(f => f.rule === 'INVALID_POLL_TRIGGER' && f.path === '$.trigger.source.cursorParam'));
+
+  // M3: explicit params: null is preserved (not coerced to {}) and fails object inputSchema
+  const nullParamsQuery = validateFlowDefinition({
+    schema: 'archway.flows.definition.v1',
+    slug: 'null-params-check',
+    title: 'Null Params Check',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [{ id: 'q', type: 'query', tool: 'stripe_list_disputes', schemaHash: hash, params: null }],
+    edges: [{ from: 'start', port: 'out', to: 'q' }],
+  }, { strict: true, toolSchemas: stripeSchemas });
+  assert.equal(nullParamsQuery.ok, false);
+  assert.ok(nullParamsQuery.findings.some(f => f.rule === 'INVALID_ARGUMENTS'));
+
+  assert.equal(validateFlowDefinition(wrapTrigger({
+    id: 'start',
+    type: 'form',
+    authMode: 'public_signed',
+    title: 'Intake',
+    submitLabel: 'Submit',
+    fields: [
+      { name: 'email', label: 'Email', type: 'email', required: true },
+      { name: 'priority', label: 'Priority', type: 'select', options: ['low', 'urgent'] },
+    ],
+    inputSchema: {
+      type: 'object',
+      properties: {
+        email: { type: 'string', minLength: 3 },
+        priority: { type: 'string', enum: ['low', 'urgent'] },
+      },
+      required: ['email'],
+      additionalProperties: false,
+    },
+  }), { strict: true }).ok, true);
+
+  for (const badForm of [
+    { id: 'start', type: 'form' },
+    { id: 'start', type: 'form', authMode: 'anonymous', fields: [{ name: 'a', label: 'A', type: 'string' }] },
+    { id: 'start', type: 'form', fields: [] },
+    { id: 'start', type: 'form', fields: [{ name: 'a', label: 'A', type: 'string' }, { name: 'a', label: 'B', type: 'string' }] },
+    { id: 'start', type: 'form', fields: [{ name: 'tier', label: 'Tier', type: 'select', options: [] }] },
+    { id: 'start', type: 'form', inputSchema: { type: 'array' } },
+    { id: 'start', type: 'form', inputSchema: { type: 'object' } },
+    { id: 'start', type: 'form', inputSchema: { type: 'object', properties: { email: { type: 'string', format: 'email' } } } },
+    { id: 'start', type: 'form', inputSchema: { type: 'object', $ref: '#/defs/x', properties: { a: { type: 'string' } } } },
+    { id: 'start', type: 'form', inputSchema: { type: 'object', properties: { a: { type: 'string', enum: 'not-array' } } } },
+    { id: 'start', type: 'form', inputSchema: { type: 'object', properties: { a: { type: 'string', enum: [] } } } },
+    { id: 'start', type: 'form', inputSchema: { type: 'object', properties: { a: { type: 'integer', enum: ['wrong'] } } } },
+    { id: 'start', type: 'form', inputSchema: { type: 'object', properties: { a: { type: 'integer', minimum: 5, const: 4 } } } },
+    { id: 'start', type: 'form', inputSchema: { type: 'object', properties: { a: { type: 'integer', minimum: 5, enum: [4] } } } },
+    { id: 'start', type: 'form', inputSchema: { type: 'object', properties: { a: { type: 'string', minLength: 5, const: 'ab' } } } },
+    { id: 'start', type: 'form', inputSchema: { type: 'object', properties: { a: { type: 'string', enum: ['x'], const: 'y' } }, required: ['a'] } },
+    { id: 'start', type: 'form', inputSchema: { type: 'object', properties: { a: { type: 'integer', minimum: 5, maximum: 2 } } } },
+    { id: 'start', type: 'form', inputSchema: { type: 'object', properties: { a: { type: 'string' } }, required: ['missing'], additionalProperties: false } },
+    { id: 'start', type: 'form', inputSchema: { type: 'object', properties: { a: { type: 'string', pattern: '^(a+)+$' } } } },
+  ]) {
+    const res = validateFlowDefinition(wrapTrigger(badForm), { strict: true });
+    assert.equal(res.ok, false, JSON.stringify(badForm));
+    assert.ok(res.findings.some(f => f.rule === 'INVALID_FORM_TRIGGER'), JSON.stringify(res.findings));
+  }
+  assert.equal(
+    validateFlowDefinition(
+      wrapTrigger({ id: 'start', type: 'form', inputSchema: { type: 'object', properties: { a: { type: 'string', enum: ['x', 'y'], const: 'y' } }, required: ['a'] } }),
+      { strict: true },
+    ).ok,
+    true,
+  );
+  assert.equal(
+    validateFlowDefinition(
+      wrapTrigger({ id: 'start', type: 'form', inputSchema: JSON.parse('{"type":"object","properties":{"__proto__":{"type":"string"}}}') }),
+      { strict: true },
+    ).ok,
+    false,
+  );
+
+  assert.equal(validateFlowDefinition(wrapTrigger({
+    id: 'start',
+    type: 'chat',
+    authMode: 'authenticated',
+    sessionKeyPath: 'metadata.session_id',
+    welcomeMessage: 'Hello',
+    maxMessageBytes: 4096,
+  }), { strict: true }).ok, true);
+
+  for (const badChat of [
+    { id: 'start', type: 'chat', authMode: 'open' },
+    { id: 'start', type: 'chat', sessionKeyPath: 'constructor.polluted' },
+    { id: 'start', type: 'chat', maxMessageBytes: 32 },
+    { id: 'start', type: 'chat', maxMessageBytes: 100_000 },
+  ]) {
+    const res = validateFlowDefinition(wrapTrigger(badChat), { strict: true });
+    assert.equal(res.ok, false, JSON.stringify(badChat));
+    assert.ok(res.findings.some(f => f.rule === 'INVALID_CHAT_TRIGGER'), JSON.stringify(res.findings));
+  }
+
+  // Config-as-code rejects explicit schedules targeting poll flows (including partial-update retention in both directions) and invalid 5-field cron
+  const pollFlowDef = wrapTrigger({
+    id: 'start',
+    type: 'poll',
+    intervalSec: 120,
+    source: { kind: 'http_request', url: 'https://api.example.com/events' },
+    itemsPath: '$',
+    dedupeKeyPath: 'id',
+  });
+  const pollConflictEnv = buildFlowsConfigEnvelope({
+    flows: [pollFlowDef],
+    schedules: [{ slug: 'manual-dup', flowSlug: pollFlowDef.slug, cron: '*/5 * * * *', timezone: 'UTC' }],
+  });
+  const pollConflictPlan = planApply({ flows: [] }, pollConflictEnv);
+  assert.equal(pollConflictPlan.ok, false);
+  assert.ok(pollConflictPlan.findings.some(f => f.rule === 'CONFIG_POLL_SCHEDULE_CONFLICT'));
+
+  // Partial-update direction 1: adding a schedule targeting an existing retained poll flow
+  const partialAddSchedEnv = buildFlowsConfigEnvelope({
+    flows: [],
+    schedules: [{ slug: 'retained-poll-sched', flowSlug: pollFlowDef.slug, cron: '*/5 * * * *', timezone: 'UTC' }],
+  });
+  const partialAddSchedPlan = planApply({ flows: [pollFlowDef] }, partialAddSchedEnv, { prune: false });
+  assert.equal(partialAddSchedPlan.ok, false);
+  assert.ok(partialAddSchedPlan.findings.some(f => f.rule === 'CONFIG_POLL_SCHEDULE_CONFLICT'));
+
+  // Partial-update direction 2: updating an existing scheduled flow to poll while its schedule is retained
+  const manualFlowDef = wrapTrigger({ id: 'start', type: 'manual' });
+  const partialSwitchPollEnv = buildFlowsConfigEnvelope({ flows: [pollFlowDef] });
+  const partialSwitchPollPlan = planApply(
+    { flows: [manualFlowDef], schedules: [{ slug: 'existing-sched', flowSlug: manualFlowDef.slug, cron: '*/5 * * * *', timezone: 'UTC' }] },
+    partialSwitchPollEnv,
+    { prune: false },
+  );
+  assert.equal(partialSwitchPollPlan.ok, false);
+  assert.ok(partialSwitchPollPlan.findings.some(f => f.rule === 'CONFIG_POLL_SCHEDULE_CONFLICT'));
+
+  const badCronEnv = buildFlowsConfigEnvelope({
+    flows: [manualFlowDef],
+    schedules: [{ slug: 'bad-cron', flowSlug: manualFlowDef.slug, cron: '* * * * * *', timezone: 'UTC' }],
+  });
+  const badCronPlan = planApply({ flows: [] }, badCronEnv);
+  assert.equal(badCronPlan.ok, false);
+  assert.ok(badCronPlan.findings.some(f => f.rule === 'CONFIG_INVALID_CRON'));
+});

@@ -4,9 +4,10 @@ import Link from 'next/link';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { ExternalLink } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { ExtensionRegistry, listFlowTemplates } from '@archwayai/flows-extensions';
+import { ExtensionRegistry } from '@archwayai/flows-extensions';
 import { buildActionLedgerUrl } from '../../lib/api-client';
 import { ensureBrowserBuffer } from '../../lib/browser-shims/ensure-buffer';
+import { listAllStudioTemplates } from '../../lib/standalone-catalog';
 import { getStudioDataSource } from '../../lib/studio-data-source';
 import type { ExtensionManifest, StudioFlow, StudioFlowSummary, StudioRun } from '../../lib/types';
 
@@ -121,7 +122,7 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
   const category = search.get('category') ?? '';
   const app = search.get('app') ?? '';
   const router = useRouter();
-  const templates = listFlowTemplates();
+  const templates = listAllStudioTemplates();
   const [templateError, setTemplateError] = useState('');
   const [cloningSlug, setCloningSlug] = useState<string | null>(null);
   async function cloneTemplate(slug: string, title: string) {

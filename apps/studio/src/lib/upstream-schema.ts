@@ -169,6 +169,108 @@ export function computeUpstreamPaths(
           ...(sampleValue !== undefined ? { sampleValue, sampleSource: 'pinned' } : {}),
         });
       }
+    } else if (flow.trigger.type === 'form') {
+      for (const key of ['submissionId', 'submittedAt']) {
+        const sampleValue = pinnedTrigger !== undefined ? readPath(pinnedTrigger, key) : undefined;
+        add(`trigger.${key}`, 'typed', 'string', undefined, {
+          sourceId: flow.trigger.id,
+          sourceLabel: triggerLabel,
+          fieldLabel: key,
+          ...(sampleValue !== undefined ? { sampleValue, sampleSource: 'pinned' } : {}),
+        });
+      }
+      if (Array.isArray(flow.trigger.fields)) {
+        for (const rawField of flow.trigger.fields) {
+          if (!rawField || typeof rawField !== 'object') continue;
+          const field = rawField as { name?: unknown; label?: unknown; type?: unknown };
+          if (typeof field.name !== 'string' || !safeFieldKey(field.name)) continue;
+          const rel = `fields.${field.name}`;
+          const sampleValue = pinnedTrigger !== undefined ? readPath(pinnedTrigger, rel) : undefined;
+          add(`trigger.${rel}`, 'typed', typeof field.type === 'string' ? field.type : 'string', typeof field.label === 'string' ? field.label : undefined, {
+            sourceId: flow.trigger.id,
+            sourceLabel: triggerLabel,
+            fieldLabel: rel,
+            ...(sampleValue !== undefined ? { sampleValue, sampleSource: 'pinned' } : {}),
+          });
+        }
+      }
+      if (flow.trigger.inputSchema && typeof flow.trigger.inputSchema === 'object') {
+        schema(
+          flow.trigger.inputSchema,
+          'trigger.fields',
+          {
+            sourceId: flow.trigger.id,
+            sourceLabel: triggerLabel,
+            sampleRoot: pinnedTrigger !== undefined ? readPath(pinnedTrigger, 'fields') : undefined,
+            sampleSource: hasPinnedTrigger ? 'pinned' : 'schema',
+          },
+        );
+      }
+    } else if (flow.trigger.type === 'chat') {
+      for (const [key, fieldType] of [
+        ['messageId', 'string'],
+        ['sessionId', 'string'],
+        ['message', 'string'],
+        ['metadata', 'object'],
+      ] as const) {
+        const sampleValue = pinnedTrigger !== undefined ? readPath(pinnedTrigger, key) : undefined;
+        add(`trigger.${key}`, 'typed', fieldType, undefined, {
+          sourceId: flow.trigger.id,
+          sourceLabel: triggerLabel,
+          fieldLabel: key,
+          ...(sampleValue !== undefined ? { sampleValue, sampleSource: 'pinned' } : {}),
+        });
+      }
+    } else if (flow.trigger.type === 'poll') {
+      const source = flow.trigger.source && typeof flow.trigger.source === 'object' ? (flow.trigger.source as Record<string, unknown>) : null;
+      const pollToolName = source?.kind === 'connect_tool' && typeof source.tool === 'string' ? source.tool : undefined;
+      const itemsPath = typeof flow.trigger.itemsPath === 'string' ? flow.trigger.itemsPath : undefined;
+      if (pollToolName && itemsPath) {
+        let outSchema: unknown = connectOutputByName.get(pollToolName);
+        if (!outSchema) {
+          for (const manifest of manifests) {
+            for (const tool of [...(manifest.queries ?? []), ...(manifest.actions ?? [])]) {
+              if ((tool.connectToolName ?? tool.toolOrOperation) === pollToolName) {
+                outSchema = tool.outputSchema;
+                break;
+              }
+            }
+          }
+        }
+        let cursorSchema: unknown = outSchema;
+        if (cursorSchema && itemsPath !== '$') {
+          for (const seg of itemsPath.split('.')) {
+            if (!cursorSchema || typeof cursorSchema !== 'object') { cursorSchema = undefined; break; }
+            const props = (cursorSchema as { properties?: Record<string, unknown> }).properties;
+            cursorSchema = props && Object.hasOwn(props, seg) ? props[seg] : undefined;
+          }
+        }
+        const itemSchema = cursorSchema && typeof cursorSchema === 'object'
+          ? (cursorSchema as { items?: unknown }).items
+          : undefined;
+        if (itemSchema && typeof itemSchema === 'object') {
+          schema(
+            itemSchema,
+            'trigger',
+            {
+              sourceId: flow.trigger.id,
+              sourceLabel: triggerLabel,
+              sampleRoot: pinnedTrigger,
+              sampleSource: hasPinnedTrigger ? 'pinned' : 'schema',
+            },
+          );
+        }
+      }
+      const dedupePath = typeof flow.trigger.dedupeKeyPath === 'string' ? flow.trigger.dedupeKeyPath : undefined;
+      if (dedupePath && dedupePath.split('.').every(safeFieldKey)) {
+        const sampleValue = pinnedTrigger !== undefined ? readPath(pinnedTrigger, dedupePath) : undefined;
+        add(`trigger.${dedupePath}`, 'typed', 'string', 'Poll item deduplication key', {
+          sourceId: flow.trigger.id,
+          sourceLabel: triggerLabel,
+          fieldLabel: dedupePath,
+          ...(sampleValue !== undefined ? { sampleValue, sampleSource: 'pinned' } : {}),
+        });
+      }
     }
     if (hasPinnedTrigger) {
       json(pinnedTrigger, 'trigger', {

@@ -35,6 +35,8 @@ struct Call {
 #[derive(Default)]
 struct Tool {
     drift: bool,
+    read_only_override: Option<bool>,
+    input_schema_override: Option<Value>,
     next_output: Option<Value>,
     fail_after_send: bool,
     pause: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
@@ -54,6 +56,8 @@ pub struct Connect {
     pub url: String,
     org: String,
     catalog: Catalog,
+    #[allow(dead_code)]
+    list_calls: Arc<AtomicUsize>,
     server: JoinHandle<()>,
 }
 
@@ -83,18 +87,21 @@ impl Connect {
                 .map(|name| (name.to_owned(), Tool::default()))
                 .collect(),
         ));
+        let list_calls = Arc::new(AtomicUsize::new(0));
         let app = Router::new()
             .route("/api/mcp", post(rpc))
             .with_state(Endpoint {
                 catalog: catalog.clone(),
                 org: org.to_owned(),
                 tracker,
+                list_calls: list_calls.clone(),
             });
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self {
             url,
             org: org.into(),
             catalog,
+            list_calls,
             server,
         }
     }
@@ -129,6 +136,31 @@ impl Connect {
 
     pub fn drift(&self, tool: &str, enabled: bool) {
         self.catalog.lock().unwrap().get_mut(tool).unwrap().drift = enabled;
+    }
+
+    #[allow(dead_code)]
+    pub fn set_read_only(&self, tool: &str, read_only: bool) {
+        self.catalog
+            .lock()
+            .unwrap()
+            .get_mut(tool)
+            .unwrap()
+            .read_only_override = Some(read_only);
+    }
+
+    #[allow(dead_code)]
+    pub fn set_input_schema(&self, tool: &str, schema: Value) {
+        self.catalog
+            .lock()
+            .unwrap()
+            .get_mut(tool)
+            .unwrap()
+            .input_schema_override = Some(schema);
+    }
+
+    #[allow(dead_code)]
+    pub fn list_count(&self) -> usize {
+        self.list_calls.load(Ordering::SeqCst)
     }
 
     pub fn reply_once(&self, tool: &str, output: Value) {
@@ -186,6 +218,7 @@ struct Endpoint {
     catalog: Catalog,
     org: String,
     tracker: Option<Arc<InFlight>>,
+    list_calls: Arc<AtomicUsize>,
 }
 
 async fn rpc(
@@ -193,6 +226,7 @@ async fn rpc(
         catalog,
         org,
         tracker,
+        list_calls,
     }): State<Endpoint>,
     headers: HeaderMap,
     Json(request): Json<Value>,
@@ -224,16 +258,30 @@ async fn rpc(
         }),
         Some("notifications/initialized") => return StatusCode::ACCEPTED.into_response(),
         Some("tools/list") => {
+            list_calls.fetch_add(1, Ordering::SeqCst);
             let tools: Vec<_> = catalog
                 .lock()
                 .unwrap()
                 .iter()
                 .map(|(name, tool)| {
-                    let mut schema = json!({"type":"object","properties":{}});
+                    let mut schema = tool
+                        .input_schema_override
+                        .clone()
+                        .unwrap_or_else(|| json!({"type":"object","properties":{}}));
                     if tool.drift {
                         schema["properties"]["newField"] = json!({"type":"string"});
                     }
-                    json!({"name":name,"inputSchema":schema})
+                    let read_only = tool
+                        .read_only_override
+                        .unwrap_or(name == "shopify_getOrder");
+                    json!({
+                        "name": name,
+                        "inputSchema": schema,
+                        "annotations": {
+                            "readOnlyHint": read_only,
+                            "destructiveHint": false
+                        }
+                    })
                 })
                 .collect();
             json!({ "tools": tools })

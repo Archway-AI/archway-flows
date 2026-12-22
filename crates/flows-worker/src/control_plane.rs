@@ -30,6 +30,41 @@ fn digest(secret: &str, method: &str, path: &str, body: &[u8], timestamp: i64) -
     mac.finalize().into_bytes().into()
 }
 
+pub fn derive_org_internal_key(secret: &str, org_id: &str) -> String {
+    if secret.is_empty() || org_id.is_empty() {
+        return String::new();
+    }
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(format!("archway.flows.org_key.v1:{org_id}").as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+pub fn sign_internal_org_request(
+    secret: &str,
+    org_id: &str,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    timestamp: i64,
+) -> String {
+    let subkey = derive_org_internal_key(secret, org_id);
+    sign_internal_request(&subkey, method, path, body, timestamp)
+}
+
+pub fn verify_internal_org_signature(
+    secret: &str,
+    org_id: &str,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    signature: &str,
+    now: i64,
+) -> bool {
+    let subkey = derive_org_internal_key(secret, org_id);
+    verify_internal_signature(&subkey, method, path, body, signature, now)
+}
+
 pub fn sign_internal_request(
     secret: &str,
     method: &str,
@@ -136,6 +171,12 @@ pub fn sanitize_output(value: &mut Value) {
         Value::Array(items) => items.iter_mut().for_each(sanitize_output),
         _ => {}
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PollCursorState {
+    pub cursor: Option<String>,
+    pub revision: u64,
 }
 
 #[derive(Debug, Error)]
@@ -419,6 +460,109 @@ impl ControlPlaneClient {
             .ok_or(ControlPlaneError::Transport)
     }
 
+    pub async fn get_poll_cursor(
+        &self,
+        org_id: &str,
+        flow_slug: &str,
+        flow_id: &str,
+        flow_version_id: &str,
+    ) -> Result<PollCursorState, ControlPlaneError> {
+        let valid_seg = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                && s != "."
+                && s != ".."
+        };
+        if self.secret.is_empty()
+            || !valid_seg(org_id)
+            || !valid_seg(flow_slug)
+            || flow_id.trim().is_empty()
+            || flow_version_id.trim().is_empty()
+        {
+            return Err(ControlPlaneError::InvalidRequest);
+        }
+        let path = format!("/internal/triggers/poll/{org_id}/{flow_slug}/cursor");
+        let payload = serde_json::json!({
+            "flowId": flow_id,
+            "flowVersionId": flow_version_id,
+        });
+        let bytes = serde_json::to_vec(&payload).map_err(|_| ControlPlaneError::InvalidRequest)?;
+        let signature =
+            sign_internal_org_request(&self.secret, org_id, "POST", &path, &bytes, unix_secs_now());
+        let response = self
+            .http
+            .post(format!("{}{path}", self.url))
+            .header("x-archway-internal-signature", signature)
+            .header("x-archway-org-id", org_id)
+            .header("content-type", "application/json")
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|_| ControlPlaneError::Transport)?;
+        if response.status() != StatusCode::OK {
+            return Err(ControlPlaneError::Rejected(response.status()));
+        }
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|_| ControlPlaneError::Transport)?;
+        let cursor = match body.get("cursor") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => return Err(ControlPlaneError::Transport),
+        };
+        let revision = body.get("revision").and_then(Value::as_u64).unwrap_or(0);
+        Ok(PollCursorState { cursor, revision })
+    }
+
+    pub async fn submit_poll_batch(
+        &self,
+        org_id: &str,
+        flow_slug: &str,
+        mut body: Value,
+    ) -> Result<Value, ControlPlaneError> {
+        let valid_seg = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                && s != "."
+                && s != ".."
+        };
+        if self.secret.is_empty()
+            || !valid_seg(org_id)
+            || !valid_seg(flow_slug)
+            || !body.is_object()
+        {
+            return Err(ControlPlaneError::InvalidRequest);
+        }
+        sanitize_output(&mut body);
+        let path = format!("/internal/triggers/poll/{org_id}/{flow_slug}");
+        let bytes = serde_json::to_vec(&body).map_err(|_| ControlPlaneError::InvalidRequest)?;
+        let signature =
+            sign_internal_org_request(&self.secret, org_id, "POST", &path, &bytes, unix_secs_now());
+        let response = self
+            .http
+            .post(format!("{}{path}", self.url))
+            .header("x-archway-internal-signature", signature)
+            .header("x-archway-org-id", org_id)
+            .header("content-type", "application/json")
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|_| ControlPlaneError::Transport)?;
+        let status = response.status();
+        if status != StatusCode::OK && status != StatusCode::ACCEPTED {
+            return Err(ControlPlaneError::Rejected(status));
+        }
+        response
+            .json::<Value>()
+            .await
+            .map_err(|_| ControlPlaneError::Transport)
+    }
+
     async fn post_steps(
         &self,
         org_id: &str,
@@ -652,5 +796,98 @@ mod tests {
                 "items":[{"allowed":true},null,null,null],
             })
         );
+    }
+
+    #[tokio::test]
+    async fn poll_cursor_and_batch_sign_requests_and_surface_rejections() {
+        use axum::{body::Bytes, http::HeaderMap};
+
+        let secret = "poll-internal-secret";
+        let router = Router::new()
+            .route(
+                "/internal/triggers/poll/org-1/stripe-poll/cursor",
+                post(move |headers: HeaderMap, body: Bytes| async move {
+                    let sig = headers
+                        .get("x-archway-internal-signature")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if verify_internal_org_signature(
+                        secret,
+                        "org-1",
+                        "POST",
+                        "/internal/triggers/poll/org-1/stripe-poll/cursor",
+                        &body,
+                        sig,
+                        unix_secs_now(),
+                    ) {
+                        (
+                            StatusCode::OK,
+                            r#"{"ok":true,"cursor":"cur_42","revision":3}"#,
+                        )
+                    } else {
+                        (StatusCode::UNAUTHORIZED, "{}")
+                    }
+                }),
+            )
+            .route(
+                "/internal/triggers/poll/org-1/stripe-poll",
+                post(move |headers: HeaderMap, body: Bytes| async move {
+                    let sig = headers
+                        .get("x-archway-internal-signature")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if verify_internal_org_signature(
+                        secret,
+                        "org-1",
+                        "POST",
+                        "/internal/triggers/poll/org-1/stripe-poll",
+                        &body,
+                        sig,
+                        unix_secs_now(),
+                    ) {
+                        (
+                            StatusCode::ACCEPTED,
+                            r#"{"ok":true,"started":[{"key":"dp_1"}],"duplicates":[],"cursor":"cur_43","revision":4}"#,
+                        )
+                    } else {
+                        (StatusCode::UNAUTHORIZED, "{}")
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let client = ControlPlaneClient::new(&url, secret).unwrap();
+        assert_eq!(
+            client
+                .get_poll_cursor("org-1", "stripe-poll", "flow-1", "ver-1")
+                .await
+                .unwrap(),
+            PollCursorState {
+                cursor: Some("cur_42".into()),
+                revision: 3,
+            }
+        );
+        let batch = client
+            .submit_poll_batch(
+                "org-1",
+                "stripe-poll",
+                json!({"flowId":"flow-1","flowVersionId":"ver-1","expectedRevision":3,"items":[{"key":"dp_1","payload":{"id":"dp_1"}}],"nextCursor":"cur_43"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch["cursor"], "cur_43");
+        assert!(matches!(
+            client
+                .get_poll_cursor("../bad", "stripe-poll", "flow-1", "ver-1")
+                .await,
+            Err(ControlPlaneError::InvalidRequest)
+        ));
+        assert_ne!(
+            derive_org_internal_key(secret, "org-1"),
+            derive_org_internal_key(secret, "org-2")
+        );
+        server.abort();
     }
 }

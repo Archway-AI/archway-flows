@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { scanRawSecrets } from './secret-scanner.js';
+import { ALLOWED_SECRET_PREFIXES, isValidSecretRef, scanRawSecrets } from './secret-scanner.js';
 import { canonicalizeJson } from './canonical-json.js';
 import { validateFilterAst } from './filter.js';
 import { parseKernelExpr } from './kernel-expr.js';
@@ -9,7 +9,7 @@ export interface FlowValidationResult { readonly ok: boolean; readonly findings:
 export interface FlowValidatorPort { validateFlow(definition: unknown): FlowValidationResult }
 const id = z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/);
 const slug = z.string().regex(/^[a-z][a-z0-9-]{1,62}$/);
-const triggerTypes = ['connections_event', 'webhook', 'schedule', 'manual', 'subflow', 'mcp_tool'] as const;
+const triggerTypes = ['connections_event', 'webhook', 'schedule', 'manual', 'subflow', 'mcp_tool', 'poll', 'form', 'chat'] as const;
 const nodeTypes = ['branch', 'switch', 'connect_tool', 'query', 'refresh_entity', 'approval', 'wait', 'hold_until', 'transform', 'http_request', 'for_each', 'parallel', 'merge', 'subflow', 'code', 'agent', 'cli', 'respond_to_webhook', 'stop_and_error', 'noop', 'split_out', 'aggregate', 'sort', 'limit', 'dedupe', 'compare_datasets'] as const;
 const record = z.record(z.unknown());
 export const flowDefinitionSchema = z.object({
@@ -72,7 +72,281 @@ function expressionPaths(source: string): string[][] {
 
 const MAX_SUBFLOW_DEPTH = 4;
 const MAX_INLINE_CODE_BYTES = 512 * 1024;
+export const DEFAULT_CHAT_MAX_MESSAGE_BYTES = 4096;
 const trimAsciiWs = (s: string): string => s.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '');
+const utf8ByteLength = (s: string): number => new TextEncoder().encode(s).byteLength;
+
+function validCronAtom(atom: string, min: number, max: number): boolean {
+  if (!atom) return false;
+  const slashIdx = atom.indexOf('/');
+  let rangePart = atom;
+  if (slashIdx !== -1) {
+    if (atom.indexOf('/', slashIdx + 1) !== -1) return false;
+    rangePart = atom.slice(0, slashIdx);
+    const stepStr = atom.slice(slashIdx + 1);
+    if (!/^\d+$/.test(stepStr)) return false;
+    const step = Number(stepStr);
+    if (!Number.isSafeInteger(step) || step <= 0 || step > Math.max(1, max - min)) return false;
+  }
+  if (rangePart === '*') return true;
+  const dashIdx = rangePart.indexOf('-');
+  if (dashIdx !== -1) {
+    if (rangePart.indexOf('-', dashIdx + 1) !== -1) return false;
+    const startStr = rangePart.slice(0, dashIdx);
+    const endStr = rangePart.slice(dashIdx + 1);
+    if (!/^\d+$/.test(startStr) || !/^\d+$/.test(endStr)) return false;
+    const start = Number(startStr);
+    const end = Number(endStr);
+    return start >= min && end <= max && start <= end;
+  }
+  if (!/^\d+$/.test(rangePart)) return false;
+  const val = Number(rangePart);
+  return val >= min && val <= max;
+}
+
+export function isValidFiveFieldCron(expr: string): boolean {
+  const trimmed = trimAsciiWs(expr);
+  const codepoints = [...expr].length;
+  if (!trimmed || codepoints < 5 || codepoints > 128 || /[\x00-\x1f\x7f]/.test(expr)) return false;
+  const parts = trimmed.split(/[ \t\r\n]+/);
+  if (parts.length !== 5) return false;
+  const bounds: ReadonlyArray<readonly [number, number]> = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 7]];
+  return parts.every((field, idx) => {
+    if (!field) return false;
+    const [min, max] = bounds[idx]!;
+    return field.split(',').every(atom => validCronAtom(atom, min, max));
+  });
+}
+
+const FORBIDDEN_POLL_HEADERS = new Set([
+  'host', 'connection', 'content-length', 'transfer-encoding', 'forwarded', 'via',
+  'te', 'trailer', 'upgrade', 'proxy-connection', '__proto__', 'prototype', 'constructor',
+]);
+function isForbiddenPollHeader(name: string): boolean {
+  const lower = name.toLowerCase();
+  return FORBIDDEN_POLL_HEADERS.has(lower) || lower.startsWith('x-forwarded-') || lower.startsWith('cf-');
+}
+
+function hasForbiddenKeysRecursive(value: unknown, depth = 0): boolean {
+  if (depth > 64) return true;
+  if (Array.isArray(value)) return value.some(v => hasForbiddenKeysRecursive(v, depth + 1));
+  if (value && typeof value === 'object') {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (k === '__proto__' || k === 'prototype' || k === 'constructor') return true;
+      if (hasForbiddenKeysRecursive(v, depth + 1)) return true;
+    }
+  }
+  return false;
+}
+
+const ALLOWED_FORM_SCHEMA_KEYS = new Set([
+  'type', 'properties', 'required', 'items', 'additionalProperties', 'description', 'title',
+  'enum', 'const', 'minLength', 'maxLength', 'minimum', 'maximum', 'minItems', 'maxItems',
+  'pattern', 'format', 'default', 'examples', '$schema',
+]);
+const ALLOWED_SCHEMA_TYPES = new Set(['null', 'boolean', 'object', 'array', 'number', 'integer', 'string']);
+const ALLOWED_SCHEMA_FORMATS = new Set(['date-time', 'uuid', 'uri']);
+
+function isBacktrackingSafePattern(pattern: string): boolean {
+  if (!pattern || pattern.length > 256 || /\\[1-9]|\(\?(?:[=!]|<[=!])/.test(pattern)) return false;
+  let inClass = false;
+  let escaped = false;
+  let unbounded = 0;
+  const groups: Array<{ complex: boolean }> = [];
+  let lastGroupComplex = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const c = pattern[i]!;
+    if (escaped) { escaped = false; lastGroupComplex = false; continue; }
+    if (c === '\\') { escaped = true; continue; }
+    if (c === '[') { inClass = true; continue; }
+    if (c === ']' && inClass) { inClass = false; continue; }
+    if (inClass) continue;
+    if (c === '(') { groups.push({ complex: false }); lastGroupComplex = false; if (pattern.slice(i, i + 3) === '(?:') i += 2; continue; }
+    if (c === ')') { const g = groups.pop(); lastGroupComplex = g?.complex ?? true; if (g?.complex && groups.length) groups[groups.length - 1]!.complex = true; continue; }
+    if (c === '|') { if (groups.length) groups[groups.length - 1]!.complex = true; lastGroupComplex = false; continue; }
+    const braceMatch = c === '{' ? /^\{(\d+)(?:,(\d*))?\}/.exec(pattern.slice(i)) : null;
+    if (c === '*' || c === '+' || c === '?' || braceMatch) {
+      if (lastGroupComplex) return false;
+      if (groups.length) groups[groups.length - 1]!.complex = true;
+      if (c === '*' || c === '+' || (braceMatch && braceMatch[0].includes(',') && !braceMatch[2])) {
+        if (++unbounded > 1) return false;
+      }
+      if (braceMatch) i += braceMatch[0].length - 1;
+      lastGroupComplex = false;
+      continue;
+    }
+    lastGroupComplex = false;
+  }
+  return true;
+}
+
+function matchesStaticType(value: unknown, kind: string): boolean {
+  switch (kind) {
+    case 'object': return value !== null && typeof value === 'object' && !Array.isArray(value);
+    case 'array': return Array.isArray(value);
+    case 'string': return typeof value === 'string';
+    case 'boolean': return typeof value === 'boolean';
+    case 'null': return value === null;
+    case 'number': return typeof value === 'number' && Number.isFinite(value);
+    case 'integer': return typeof value === 'number' && Number.isSafeInteger(value) && !Object.is(value, -0);
+    default: return false;
+  }
+}
+
+function isRuntimeTemplateValue(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const rec = value as Record<string, unknown>;
+  const keys = Object.keys(rec);
+  return keys.length === 1 && (typeof rec.$expr === 'string' || typeof rec.$secretRef === 'string');
+}
+
+function containsRuntimeTemplate(value: unknown, depth = 0): boolean {
+  if (depth > 64 || !value || typeof value !== 'object') return false;
+  if (Array.isArray(value)) return value.some(item => containsRuntimeTemplate(item, depth + 1));
+  const rec = value as Record<string, unknown>;
+  if (Object.hasOwn(rec, '$expr') || Object.hasOwn(rec, '$secretRef')) return true;
+  return Object.values(rec).some(child => containsRuntimeTemplate(child, depth + 1));
+}
+
+function matchesStaticToolSchema(value: unknown, schema: unknown, depth = 0, allowRuntimeTemplates = true): boolean {
+  if (depth > 64) return false;
+  if (allowRuntimeTemplates && isRuntimeTemplateValue(value)) return true;
+  if (typeof schema === 'boolean') return schema;
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return false;
+  const rec = schema as Record<string, unknown>;
+  if (rec.type !== undefined) {
+    const types = Array.isArray(rec.type) ? rec.type : [rec.type];
+    if (!types.every(t => typeof t === 'string') || !types.some(t => matchesStaticType(value, t as string))) return false;
+  }
+  if (Array.isArray(rec.enum)) {
+    const eq = (a: unknown, b: unknown): boolean => {
+      try { return canonicalizeJson(a) === canonicalizeJson(b); } catch { return Object.is(a, b); }
+    };
+    if (!rec.enum.some(choice => eq(value, choice))) return false;
+  }
+  if (Object.hasOwn(rec, 'const')) {
+    try { if (canonicalizeJson(value) !== canonicalizeJson(rec.const)) return false; } catch { return false; }
+  }
+  if (typeof value === 'string') {
+    const len = [...value].length;
+    if (typeof rec.minLength === 'number' && len < rec.minLength) return false;
+    if (typeof rec.maxLength === 'number' && len > rec.maxLength) return false;
+    return true;
+  }
+  if (typeof value === 'number') {
+    if (typeof rec.minimum === 'number' && value < rec.minimum) return false;
+    if (typeof rec.maximum === 'number' && value > rec.maximum) return false;
+    return true;
+  }
+  if (Array.isArray(value)) {
+    if (typeof rec.minItems === 'number' && value.length < rec.minItems) return false;
+    if (typeof rec.maxItems === 'number' && value.length > rec.maxItems) return false;
+    return rec.items === undefined || value.every(item => matchesStaticToolSchema(item, rec.items, depth + 1, allowRuntimeTemplates));
+  }
+  if (value && typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    if (Array.isArray(rec.required)) {
+      for (const reqKey of rec.required) {
+        if (typeof reqKey !== 'string' || !Object.hasOwn(obj, reqKey)) return false;
+      }
+    }
+    const props = rec.properties && typeof rec.properties === 'object' && !Array.isArray(rec.properties)
+      ? (rec.properties as Record<string, unknown>)
+      : undefined;
+    for (const [key, child] of Object.entries(obj)) {
+      if (props && Object.hasOwn(props, key)) {
+        if (!matchesStaticToolSchema(child, props[key], depth + 1, allowRuntimeTemplates)) return false;
+      } else if (rec.additionalProperties === false) {
+        return false;
+      } else if (rec.additionalProperties !== undefined && rec.additionalProperties !== true) {
+        if (!matchesStaticToolSchema(child, rec.additionalProperties, depth + 1, allowRuntimeTemplates)) return false;
+      }
+    }
+    return true;
+  }
+  return true;
+}
+
+function valueSatisfiesLeafConstraints(value: unknown, rec: Record<string, unknown>, typeList: string[] | null): boolean {
+  if (typeList && !typeList.some(t => matchesStaticType(value, t))) return false;
+  if (typeof value === 'number') {
+    if (typeof rec.minimum === 'number' && value < rec.minimum) return false;
+    if (typeof rec.maximum === 'number' && value > rec.maximum) return false;
+  } else if (typeof value === 'string') {
+    const len = [...value].length;
+    if (typeof rec.minLength === 'number' && len < rec.minLength) return false;
+    if (typeof rec.maxLength === 'number' && len > rec.maxLength) return false;
+  } else if (Array.isArray(value)) {
+    if (typeof rec.minItems === 'number' && value.length < rec.minItems) return false;
+    if (typeof rec.maxItems === 'number' && value.length > rec.maxItems) return false;
+  }
+  return true;
+}
+
+function validFormInputSchema(schema: unknown, depth = 0): boolean {
+  if (depth > 32 || !schema || typeof schema !== 'object' || Array.isArray(schema)) return false;
+  const rec = schema as Record<string, unknown>;
+  for (const key of Object.keys(rec)) {
+    if (key === '__proto__' || key === 'prototype' || key === 'constructor' || !ALLOWED_FORM_SCHEMA_KEYS.has(key)) return false;
+  }
+  if (depth === 0) {
+    if (rec.type !== 'object') return false;
+    const hasProps = Boolean(rec.properties && typeof rec.properties === 'object' && !Array.isArray(rec.properties) && Object.keys(rec.properties as Record<string, unknown>).length > 0);
+    const closed = rec.additionalProperties === false;
+    if (!hasProps && !closed) return false;
+  }
+  if (rec.type !== undefined) {
+    const types = Array.isArray(rec.type) ? rec.type : [rec.type];
+    if (!types.length || types.some(t => typeof t !== 'string' || !ALLOWED_SCHEMA_TYPES.has(t)) || new Set(types).size !== types.length) return false;
+  }
+  for (const k of ['description', 'title', 'format', '$schema']) {
+    if (rec[k] !== undefined && typeof rec[k] !== 'string') return false;
+  }
+  if (rec.format !== undefined && !ALLOWED_SCHEMA_FORMATS.has(rec.format as string)) return false;
+  if (rec.pattern !== undefined) {
+    if (typeof rec.pattern !== 'string' || !isBacktrackingSafePattern(rec.pattern)) return false;
+    try { new RegExp(rec.pattern, 'u'); } catch { return false; }
+  }
+  for (const k of ['minLength', 'maxLength', 'minItems', 'maxItems']) {
+    if (rec[k] !== undefined && (typeof rec[k] !== 'number' || !Number.isSafeInteger(rec[k]) || (rec[k] as number) < 0)) return false;
+  }
+  for (const k of ['minimum', 'maximum']) {
+    if (rec[k] !== undefined && (typeof rec[k] !== 'number' || !Number.isSafeInteger(rec[k]))) return false;
+  }
+  for (const [lo, hi] of [['minimum', 'maximum'], ['minLength', 'maxLength'], ['minItems', 'maxItems']] as const) {
+    if (typeof rec[lo] === 'number' && typeof rec[hi] === 'number' && (rec[lo] as number) > (rec[hi] as number)) return false;
+  }
+  const typeList = rec.type === undefined ? null : (Array.isArray(rec.type) ? rec.type : [rec.type]) as string[];
+  if (rec.enum !== undefined) {
+    if (!Array.isArray(rec.enum) || rec.enum.length === 0 || rec.enum.length > 100) return false;
+    if (rec.enum.some(v => !valueSatisfiesLeafConstraints(v, rec, typeList))) return false;
+  }
+  if (Object.hasOwn(rec, 'const')) {
+    if (!valueSatisfiesLeafConstraints(rec.const, rec, typeList)) return false;
+    if (Array.isArray(rec.enum)) {
+      const same = (a: unknown, b: unknown): boolean => {
+        try { return canonicalizeJson(a) === canonicalizeJson(b); } catch { return Object.is(a, b); }
+      };
+      if (!rec.enum.some(v => same(v, rec.const))) return false;
+    }
+  }
+  if (rec.required !== undefined) {
+    if (!Array.isArray(rec.required) || rec.required.some(k => typeof k !== 'string' || k === '__proto__' || k === 'prototype' || k === 'constructor') || new Set(rec.required).size !== rec.required.length) return false;
+    if (rec.additionalProperties === false) {
+      const props = rec.properties && typeof rec.properties === 'object' && !Array.isArray(rec.properties) ? (rec.properties as Record<string, unknown>) : null;
+      if (rec.required.some(k => !props || !Object.hasOwn(props, k as string))) return false;
+    }
+  }
+  if (rec.properties !== undefined) {
+    if (!rec.properties || typeof rec.properties !== 'object' || Array.isArray(rec.properties)) return false;
+    for (const [k, v] of Object.entries(rec.properties as Record<string, unknown>)) {
+      if (k === '__proto__' || k === 'prototype' || k === 'constructor' || !validFormInputSchema(v, depth + 1)) return false;
+    }
+  }
+  if (rec.items !== undefined && !validFormInputSchema(rec.items, depth + 1)) return false;
+  if (rec.additionalProperties !== undefined && typeof rec.additionalProperties !== 'boolean' && !validFormInputSchema(rec.additionalProperties, depth + 1)) return false;
+  return depth > 0 || !hasForbiddenKeysRecursive(schema, 0);
+}
 
 function validTransformSpec(spec: unknown): boolean {
   if (spec === 'Identity') return true;
@@ -97,8 +371,107 @@ function validTransformSpec(spec: unknown): boolean {
   return false;
 }
 
+export interface ToolSchemaPinDescriptor {
+  readonly name: string;
+  readonly schemaHash: string;
+  readonly inputSchema: Record<string, unknown>;
+  readonly outputSchema?: Record<string, unknown>;
+  readonly readOnly?: boolean;
+}
+
+function canonicalValuesEqual(a: unknown, b: unknown): boolean {
+  try {
+    return canonicalizeJson(a) === canonicalizeJson(b);
+  } catch {
+    return Object.is(a, b);
+  }
+}
+
+export function schemaAllowsType(schema: unknown, target: string, nonEmptyString = false): boolean {
+  if (typeof schema === 'boolean') return schema;
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return false;
+  const rec = schema as Record<string, unknown>;
+  if (rec.type !== undefined) {
+    const typeMatches =
+      typeof rec.type === 'string'
+        ? rec.type === target
+        : Array.isArray(rec.type) && rec.type.includes(target);
+    if (!typeMatches) return false;
+  }
+  if (target === 'string') {
+    const minLen = typeof rec.minLength === 'number' && Number.isSafeInteger(rec.minLength) ? rec.minLength : undefined;
+    const maxLen = typeof rec.maxLength === 'number' && Number.isSafeInteger(rec.maxLength) ? rec.maxLength : undefined;
+    if (minLen !== undefined && maxLen !== undefined && minLen > maxLen) return false;
+    if (nonEmptyString && maxLen !== undefined && maxLen < 1) return false;
+  } else if (target === 'integer' || target === 'number') {
+    const min = typeof rec.minimum === 'number' && Number.isFinite(rec.minimum) ? rec.minimum : undefined;
+    const max = typeof rec.maximum === 'number' && Number.isFinite(rec.maximum) ? rec.maximum : undefined;
+    if (min !== undefined && max !== undefined && min > max) return false;
+  } else if (target === 'array') {
+    const minItems = typeof rec.minItems === 'number' && Number.isSafeInteger(rec.minItems) ? rec.minItems : undefined;
+    const maxItems = typeof rec.maxItems === 'number' && Number.isSafeInteger(rec.maxItems) ? rec.maxItems : undefined;
+    if (minItems !== undefined && maxItems !== undefined && minItems > maxItems) return false;
+  }
+  const valueFits = (value: unknown): boolean => {
+    if (!matchesStaticType(value, target)) return false;
+    if (typeof value === 'string') {
+      const len = [...value].length;
+      if (nonEmptyString && len < 1) return false;
+      if (typeof rec.minLength === 'number' && len < rec.minLength) return false;
+      if (typeof rec.maxLength === 'number' && len > rec.maxLength) return false;
+    } else if (typeof value === 'number') {
+      if (typeof rec.minimum === 'number' && value < rec.minimum) return false;
+      if (typeof rec.maximum === 'number' && value > rec.maximum) return false;
+    } else if (Array.isArray(value)) {
+      if (typeof rec.minItems === 'number' && value.length < rec.minItems) return false;
+      if (typeof rec.maxItems === 'number' && value.length > rec.maxItems) return false;
+    }
+    return true;
+  };
+  const hasConst = Object.hasOwn(rec, 'const');
+  const hasEnum = Array.isArray(rec.enum);
+  if (hasConst && hasEnum) {
+    return (rec.enum as unknown[]).some(v => canonicalValuesEqual(v, rec.const)) && valueFits(rec.const);
+  }
+  if (hasConst) return valueFits(rec.const);
+  if (hasEnum) return (rec.enum as unknown[]).some(valueFits);
+  return true;
+}
+
+export function schemaAllowsScalarKey(schema: unknown): boolean {
+  return (
+    schemaAllowsType(schema, 'string', true) ||
+    schemaAllowsType(schema, 'integer') ||
+    schemaAllowsType(schema, 'number')
+  );
+}
+
+function resolveSchemaDotPath(root: unknown, dotPath: string): { ok: true; schema: unknown } | { ok: false } {
+  if (dotPath === '$') return { ok: true, schema: root };
+  let current: unknown = root;
+  for (const seg of dotPath.split('.')) {
+    if (!current || typeof current !== 'object' || Array.isArray(current)) return { ok: false };
+    const rec = current as Record<string, unknown>;
+    if (!schemaAllowsType(rec, 'object')) return { ok: false };
+    const props = rec.properties && typeof rec.properties === 'object' && !Array.isArray(rec.properties)
+      ? (rec.properties as Record<string, unknown>)
+      : undefined;
+    if (props && Object.hasOwn(props, seg)) {
+      current = props[seg];
+    } else if (rec.additionalProperties === false) {
+      return { ok: false };
+    } else if (rec.additionalProperties && typeof rec.additionalProperties === 'object' && !Array.isArray(rec.additionalProperties)) {
+      current = rec.additionalProperties;
+    } else {
+      return { ok: true, schema: undefined };
+    }
+  }
+  return { ok: true, schema: current };
+}
+
 export interface PureTsValidatorOptions {
   readonly strict?: boolean;
+  readonly toolSchemas?: ReadonlyMap<string, ToolSchemaPinDescriptor>;
 }
 
 function extractParallelBranchName(entry: unknown): string | null {
@@ -323,7 +696,265 @@ export class PureTsFlowValidator implements FlowValidatorPort {
       for (const [key, child] of Object.entries(obj)) if (key !== '$expr') inspect(child, `${path}.${key}`, nodeId, inLoop, strictKernel);
     };
     inspect(flow.trigger, '$.trigger', undefined, false);
+    if (flow.trigger.cron !== undefined && !isValidFiveFieldCron(flow.trigger.cron)) {
+      add('R01_GRAPH_IDS_AND_PORTS', '$.trigger.cron', 'Cron must be a valid 5-field cron expression.');
+    }
+    if (flow.trigger.timezone !== undefined && (!trimAsciiWs(flow.trigger.timezone) || [...flow.trigger.timezone].length > 64)) {
+      add('R01_GRAPH_IDS_AND_PORTS', '$.trigger.timezone', 'Timezone must be a non-empty string up to 64 characters.');
+    }
     if (flow.trigger.filter !== undefined && !validateFilterAst(flow.trigger.filter)) add('R04_FILTER_AST', '$.trigger.filter', 'Invalid filter');
+    const isValidIdentSeg = (s: unknown): s is string =>
+      typeof s === 'string' &&
+      s.length >= 1 &&
+      s.length <= 64 &&
+      !/^(?:__proto__|prototype|constructor)$/.test(s) &&
+      /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(s);
+    const isSafeTriggerPath = (s: unknown): s is string => {
+      if (typeof s !== 'string' || s.length === 0 || s.length > 256) return false;
+      const parts = s.split('.');
+      return parts.length >= 1 && parts.length <= 8 && parts.every(isValidIdentSeg);
+    };
+    const isSafeIntInRange = (v: unknown, min: number, max: number): boolean =>
+      typeof v === 'number' && Number.isSafeInteger(v) && !Object.is(v, -0) && v >= min && v <= max;
+    if (flow.trigger.type === 'poll') {
+      const trig = flow.trigger as Record<string, unknown>;
+      const hasCron = trig.cron !== undefined;
+      const hasInterval = trig.intervalSec !== undefined;
+      if (hasCron === hasInterval) {
+        add('INVALID_POLL_TRIGGER', '$.trigger', 'Poll trigger requires exactly one of cron or intervalSec.');
+      }
+      if (hasInterval && !isSafeIntInRange(trig.intervalSec, 30, 86_400)) {
+        add('INVALID_POLL_TRIGGER', '$.trigger.intervalSec', 'intervalSec must be an integer between 30 and 86400.');
+      }
+      const source = trig.source;
+      if (!source || typeof source !== 'object' || Array.isArray(source)) {
+        add('INVALID_POLL_TRIGGER', '$.trigger.source', 'Poll trigger requires a source object.');
+      } else {
+        const src = source as Record<string, unknown>;
+        if (src.kind === 'connect_tool') {
+          if (typeof src.tool !== 'string' || !/^[A-Za-z0-9_.-]{1,128}$/.test(src.tool)) {
+            add('INVALID_POLL_TRIGGER', '$.trigger.source.tool', 'Connect poll source requires a valid tool name.');
+          }
+          if (typeof src.schemaHash !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(src.schemaHash)) {
+            add('INVALID_POLL_TRIGGER', '$.trigger.source.schemaHash', 'Connect poll source requires a pinned sha256 schemaHash.');
+          }
+          if (src.args !== undefined && (!src.args || typeof src.args !== 'object' || Array.isArray(src.args))) {
+            add('INVALID_POLL_TRIGGER', '$.trigger.source.args', 'Connect poll source args must be an object.');
+          } else if (src.args !== undefined && containsRuntimeTemplate(src.args)) {
+            add('INVALID_ARGUMENTS', '$.trigger.source.args', 'Static poll arguments cannot contain $expr or $secretRef objects.');
+          }
+          if (src.cursorParam !== undefined) {
+            if (!isValidIdentSeg(src.cursorParam)) {
+              add('INVALID_POLL_TRIGGER', '$.trigger.source.cursorParam', 'cursorParam must be a safe identifier.');
+            } else if (src.args && typeof src.args === 'object' && !Array.isArray(src.args) && Object.hasOwn(src.args, src.cursorParam)) {
+              add('INVALID_POLL_TRIGGER', '$.trigger.source.cursorParam', 'cursorParam cannot collide with a static key in source.args.');
+            }
+          }
+          if (src.sideEffects !== undefined && src.sideEffects !== 'none') {
+            add('INVALID_POLL_TRIGGER', '$.trigger.source.sideEffects', 'Poll sources must be read-only (sideEffects: none).');
+          }
+          if (typeof src.tool === 'string' && this.options.toolSchemas) {
+            const desc = this.options.toolSchemas.get(src.tool);
+            if (!desc) {
+              add('UNKNOWN_TOOL', '$.trigger.source.tool', 'Connect poll source must reference a known trusted read-only tool.');
+            } else {
+              if (desc.readOnly !== true) {
+                add('INVALID_POLL_TRIGGER', '$.trigger.source.tool', 'Connect poll source must reference a tool with trusted readOnly metadata.');
+              }
+              if (typeof src.schemaHash === 'string' && src.schemaHash !== desc.schemaHash) {
+                add('SCHEMA_HASH_MISMATCH', '$.trigger.source', 'Poll tool name or schema hash does not match the Connect descriptor.');
+              }
+              const pollArgs = Object.hasOwn(src, 'args') ? src.args : {};
+              if (!matchesStaticToolSchema(pollArgs, desc.inputSchema, 0, false)) {
+                add('INVALID_ARGUMENTS', '$.trigger.source.args', 'Static poll arguments violate the tool input schema.');
+              }
+              if (typeof src.cursorParam === 'string' && isValidIdentSeg(src.cursorParam)) {
+                const inSchema = desc.inputSchema as Record<string, unknown>;
+                const required = Array.isArray(inSchema.required) ? inSchema.required : [];
+                const inProps = inSchema.properties && typeof inSchema.properties === 'object' && !Array.isArray(inSchema.properties)
+                  ? (inSchema.properties as Record<string, unknown>)
+                  : undefined;
+                if (required.includes(src.cursorParam)) {
+                  add('INVALID_POLL_TRIGGER', '$.trigger.source.cursorParam', 'cursorParam cannot reference a required static input parameter.');
+                } else if (inProps && Object.hasOwn(inProps, src.cursorParam)) {
+                  if (!schemaAllowsType(inProps[src.cursorParam], 'string', true)) {
+                    add('INVALID_POLL_TRIGGER', '$.trigger.source.cursorParam', 'cursorParam must accept non-empty string cursor values.');
+                  }
+                } else if (inSchema.additionalProperties === false) {
+                  add('INVALID_POLL_TRIGGER', '$.trigger.source.cursorParam', 'cursorParam is not accepted by the tool input schema.');
+                } else if (inSchema.additionalProperties !== undefined && inSchema.additionalProperties !== true) {
+                  if (!schemaAllowsType(inSchema.additionalProperties, 'string', true)) {
+                    add('INVALID_POLL_TRIGGER', '$.trigger.source.cursorParam', 'cursorParam must satisfy additionalProperties string constraint.');
+                  }
+                }
+              }
+              if (desc.outputSchema) {
+                if (trig.itemsPath === '$' || isSafeTriggerPath(trig.itemsPath)) {
+                  const itemsResolved = resolveSchemaDotPath(desc.outputSchema, trig.itemsPath as string);
+                  if (!itemsResolved.ok || (itemsResolved.schema !== undefined && !schemaAllowsType(itemsResolved.schema, 'array'))) {
+                    add('INVALID_POLL_TRIGGER', '$.trigger.itemsPath', 'Poll itemsPath must resolve to an array in the tool outputSchema.');
+                  } else if (itemsResolved.schema && typeof itemsResolved.schema === 'object' && !Array.isArray(itemsResolved.schema) && isSafeTriggerPath(trig.dedupeKeyPath)) {
+                    const itemSchema = (itemsResolved.schema as Record<string, unknown>).items;
+                    if (itemSchema && typeof itemSchema === 'object' && !Array.isArray(itemSchema)) {
+                      const dedupeResolved = resolveSchemaDotPath(itemSchema, trig.dedupeKeyPath);
+                      if (!dedupeResolved.ok || (dedupeResolved.schema !== undefined && !schemaAllowsScalarKey(dedupeResolved.schema))) {
+                        add('INVALID_POLL_TRIGGER', '$.trigger.dedupeKeyPath', 'Poll dedupeKeyPath must resolve to a scalar field in array items.');
+                      }
+                    }
+                  }
+                }
+                if (isSafeTriggerPath(trig.cursorPath)) {
+                  const cursorResolved = resolveSchemaDotPath(desc.outputSchema, trig.cursorPath);
+                  if (!cursorResolved.ok || (cursorResolved.schema !== undefined && !schemaAllowsScalarKey(cursorResolved.schema))) {
+                    add('INVALID_POLL_TRIGGER', '$.trigger.cursorPath', 'Poll cursorPath must resolve to a scalar field in the tool outputSchema.');
+                  }
+                }
+              }
+            }
+          }
+        } else if (src.kind === 'http_request') {
+          if (src.method !== undefined && src.method !== 'GET') {
+            add('INVALID_POLL_TRIGGER', '$.trigger.source.method', 'HTTP poll source only allows GET.');
+          }
+          if (
+            typeof src.url !== 'string' ||
+            utf8ByteLength(src.url) > 2048 ||
+            !(src.url.startsWith('https://') || src.url.startsWith('http://')) ||
+            /[\x00-\x20\x7f]/.test(src.url)
+          ) {
+            add('INVALID_POLL_TRIGGER', '$.trigger.source.url', 'HTTP poll source requires a valid http(s) URL.');
+          }
+          if (src.headers !== undefined) {
+            const seenHeaders = new Set<string>();
+            const validHeaders =
+              Boolean(src.headers) &&
+              typeof src.headers === 'object' &&
+              !Array.isArray(src.headers) &&
+              Object.entries(src.headers as Record<string, unknown>).every(([k, v]) => {
+                if (!k || isForbiddenPollHeader(k)) return false;
+                const lower = k.toLowerCase();
+                if (seenHeaders.has(lower)) return false;
+                seenHeaders.add(lower);
+                if (typeof v === 'string') return true;
+                if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+                const rec = v as Record<string, unknown>;
+                const keys = Object.keys(rec);
+                if (!isValidSecretRef(rec.$secretRef)) return false;
+                if (keys.length === 1) return true;
+                return (
+                  keys.length === 2 &&
+                  typeof rec.prefix === 'string' &&
+                  ALLOWED_SECRET_PREFIXES.has(rec.prefix)
+                );
+              });
+            if (!validHeaders) {
+              add('INVALID_POLL_TRIGGER', '$.trigger.source.headers', 'HTTP poll headers must map unique safe header names to strings or $secretRef objects.');
+            }
+          }
+          if (src.cursorQueryParam !== undefined && (typeof src.cursorQueryParam !== 'string' || !/^[A-Za-z0-9_.-]{1,64}$/.test(src.cursorQueryParam))) {
+            add('INVALID_POLL_TRIGGER', '$.trigger.source.cursorQueryParam', 'cursorQueryParam must be a safe query parameter name.');
+          }
+        } else {
+          add('INVALID_POLL_TRIGGER', '$.trigger.source.kind', 'Poll source kind must be connect_tool or http_request.');
+        }
+      }
+      if (trig.itemsPath !== '$' && !isSafeTriggerPath(trig.itemsPath)) {
+        add('INVALID_POLL_TRIGGER', '$.trigger.itemsPath', 'Poll trigger requires itemsPath (safe dot path or $).');
+      }
+      if (!isSafeTriggerPath(trig.dedupeKeyPath)) {
+        add('INVALID_POLL_TRIGGER', '$.trigger.dedupeKeyPath', 'Poll trigger requires a safe dedupeKeyPath.');
+      }
+      if (trig.cursorPath !== undefined) {
+        if (!isSafeTriggerPath(trig.cursorPath)) {
+          add('INVALID_POLL_TRIGGER', '$.trigger.cursorPath', 'cursorPath must be a safe dot path.');
+        } else if (source && typeof source === 'object' && !Array.isArray(source)) {
+          const src = source as Record<string, unknown>;
+          if (src.kind === 'connect_tool' && !isValidIdentSeg(src.cursorParam)) {
+            add('INVALID_POLL_TRIGGER', '$.trigger.source.cursorParam', 'cursorPath requires source.cursorParam on connect_tool polls.');
+          } else if (
+            src.kind === 'http_request' &&
+            (typeof src.cursorQueryParam !== 'string' || !/^[A-Za-z0-9_.-]{1,64}$/.test(src.cursorQueryParam))
+          ) {
+            add('INVALID_POLL_TRIGGER', '$.trigger.source.cursorQueryParam', 'cursorPath requires source.cursorQueryParam on http_request polls.');
+          }
+        }
+      }
+      if (trig.maxItemsPerPoll !== undefined && !isSafeIntInRange(trig.maxItemsPerPoll, 1, 100)) {
+        add('INVALID_POLL_TRIGGER', '$.trigger.maxItemsPerPoll', 'maxItemsPerPoll must be an integer between 1 and 100.');
+      }
+    } else if (flow.trigger.type === 'form') {
+      const trig = flow.trigger as Record<string, unknown>;
+      if (trig.authMode !== undefined && trig.authMode !== 'public_signed' && trig.authMode !== 'authenticated') {
+        add('INVALID_FORM_TRIGGER', '$.trigger.authMode', 'authMode must be public_signed or authenticated.');
+      }
+      if (trig.title !== undefined && (typeof trig.title !== 'string' || [...trig.title].length < 1 || [...trig.title].length > 160)) {
+        add('INVALID_FORM_TRIGGER', '$.trigger.title', 'Form title must be 1..=160 characters.');
+      }
+      if (trig.submitLabel !== undefined && (typeof trig.submitLabel !== 'string' || [...trig.submitLabel].length < 1 || [...trig.submitLabel].length > 80)) {
+        add('INVALID_FORM_TRIGGER', '$.trigger.submitLabel', 'submitLabel must be 1..=80 characters.');
+      }
+      if (trig.fields !== undefined) {
+        if (!Array.isArray(trig.fields) || trig.fields.length < 1 || trig.fields.length > 50) {
+          add('INVALID_FORM_TRIGGER', '$.trigger.fields', 'Form fields must be a non-empty array of at most 50 fields.');
+        } else {
+          const seenFieldNames = new Set<string>();
+          const allowedFieldTypes = new Set(['string', 'number', 'integer', 'boolean', 'email', 'select', 'textarea']);
+          for (let fi = 0; fi < trig.fields.length; fi++) {
+            const f = trig.fields[fi];
+            const fpath = `$.trigger.fields.${fi}`;
+            if (!f || typeof f !== 'object' || Array.isArray(f)) {
+              add('INVALID_FORM_TRIGGER', fpath, 'Form field must be an object.');
+              continue;
+            }
+            const rec = f as Record<string, unknown>;
+            if (!isValidIdentSeg(rec.name) || seenFieldNames.has(rec.name)) {
+              add('INVALID_FORM_TRIGGER', fpath, 'Form field names must be unique safe identifiers.');
+            } else {
+              seenFieldNames.add(rec.name);
+            }
+            if (typeof rec.label !== 'string' || [...rec.label].length < 1 || [...rec.label].length > 120) {
+              add('INVALID_FORM_TRIGGER', fpath, 'Form field requires a 1..=120 character label.');
+            }
+            if (typeof rec.type !== 'string' || !allowedFieldTypes.has(rec.type)) {
+              add('INVALID_FORM_TRIGGER', fpath, 'Unsupported form field type.');
+            }
+            if (rec.required !== undefined && typeof rec.required !== 'boolean') {
+              add('INVALID_FORM_TRIGGER', fpath, 'Form field required flag must be boolean.');
+            }
+            if (rec.type === 'select') {
+              const okOpts =
+                Array.isArray(rec.options) &&
+                rec.options.length >= 1 &&
+                rec.options.length <= 50 &&
+                rec.options.every(o => typeof o === 'string' && [...o].length >= 1 && [...o].length <= 120);
+              if (!okOpts) {
+                add('INVALID_FORM_TRIGGER', fpath, 'Select form field requires 1..=50 non-empty options.');
+              }
+            }
+          }
+        }
+      }
+      if (trig.fields === undefined && trig.inputSchema === undefined) {
+        add('INVALID_FORM_TRIGGER', '$.trigger', 'Form trigger requires fields or inputSchema.');
+      }
+      if (trig.inputSchema !== undefined && !validFormInputSchema(trig.inputSchema, 0)) {
+        add('INVALID_FORM_TRIGGER', '$.trigger.inputSchema', 'Form inputSchema must be a valid constrained JSON object schema.');
+      }
+    } else if (flow.trigger.type === 'chat') {
+      const trig = flow.trigger as Record<string, unknown>;
+      if (trig.authMode !== undefined && trig.authMode !== 'public_signed' && trig.authMode !== 'authenticated') {
+        add('INVALID_CHAT_TRIGGER', '$.trigger.authMode', 'authMode must be public_signed or authenticated.');
+      }
+      if (trig.sessionKeyPath !== undefined && !isSafeTriggerPath(trig.sessionKeyPath)) {
+        add('INVALID_CHAT_TRIGGER', '$.trigger.sessionKeyPath', 'sessionKeyPath must be a safe dot path.');
+      }
+      if (trig.welcomeMessage !== undefined && (typeof trig.welcomeMessage !== 'string' || [...trig.welcomeMessage].length < 1 || [...trig.welcomeMessage].length > 500)) {
+        add('INVALID_CHAT_TRIGGER', '$.trigger.welcomeMessage', 'welcomeMessage must be 1..=500 characters.');
+      }
+      if (trig.maxMessageBytes !== undefined && !isSafeIntInRange(trig.maxMessageBytes, 64, 65_536)) {
+        add('INVALID_CHAT_TRIGGER', '$.trigger.maxMessageBytes', 'maxMessageBytes must be an integer between 64 and 65536.');
+      }
+    }
     for (const [i, n] of flow.nodes.entries()) {
       const path = `$.nodes.${i}`;
       const inLoop = flow.nodes.filter(loop => loop.type === 'for_each').some(loop => {
@@ -415,6 +1046,26 @@ export class PureTsFlowValidator implements FlowValidatorPort {
       if (n.sideEffects === 'non_idempotent' && !(typeof n.idempotencyKey === 'string' && n.idempotencyKey.trim()) && !(n.idempotencyKey && typeof n.idempotencyKey === 'object' && '$expr' in n.idempotencyKey && typeof n.idempotencyKey.$expr === 'string' && n.idempotencyKey.$expr.trim())) add('R05_NON_IDEMPOTENT_KEY', path, 'Non-idempotent node requires idempotencyKey');
       if ((n.type === 'query' || n.type === 'refresh_entity') && ((n.sideEffects !== undefined && n.sideEffects !== 'none') || typeof n.tool !== 'string' || !n.tool.trim() || typeof n.schemaHash !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(n.schemaHash) || ['args', 'params', 'query', 'input'].filter(key => n[key] !== undefined).length > 1)) add('R06_CONNECT_TOOL_SCHEMA_PIN', path, 'Read-only tool requires a tool name, schema pin, and at most one argument source');
       if (n.type === 'connect_tool' && (typeof n.schemaHash !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(n.schemaHash) || !n.args || typeof n.args !== 'object' || Array.isArray(n.args))) add('R06_CONNECT_TOOL_SCHEMA_PIN', path, 'Connect tool requires a schema pin and object arguments');
+      if (
+        (n.type === 'connect_tool' || n.type === 'query' || n.type === 'refresh_entity') &&
+        typeof n.tool === 'string' &&
+        this.options.toolSchemas?.has(n.tool)
+      ) {
+        const desc = this.options.toolSchemas.get(n.tool)!;
+        if (typeof n.schemaHash === 'string' && n.schemaHash !== desc.schemaHash) {
+          add('SCHEMA_HASH_MISMATCH', path, 'Tool name or schema hash does not match the Connect descriptor.');
+        }
+        const toolArgs = Object.hasOwn(n, 'args')
+          ? n.args
+          : Object.hasOwn(n, 'params')
+            ? n.params
+            : Object.hasOwn(n, 'query')
+              ? n.query
+              : {};
+        if (!matchesStaticToolSchema(toolArgs, desc.inputSchema)) {
+          add('INVALID_ARGUMENTS', path, 'Static arguments violate the tool input schema.');
+        }
+      }
       if (n.type === 'code') {
         const hasCode = n.code !== undefined;
         const hasWasm = n.wasmBase64 !== undefined;

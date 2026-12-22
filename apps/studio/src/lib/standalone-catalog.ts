@@ -1,11 +1,30 @@
 import { canonicalizeJson, scanRawSecrets, sha256Hex, simulateFlowDryRun, validateFlowDefinition } from '@archwayai/flows-config';
-import { BUILTIN_ESTATE_MANIFESTS, generateSchemaLockedFlowDraft, listFlowTemplates, type ExtensionManifest } from '@archwayai/flows-extensions';
+import { BUILTIN_ESTATE_MANIFESTS, TOP25_STARTER_TEMPLATES, generateSchemaLockedFlowDraft, listFlowTemplates, type ExtensionManifest, type FlowTemplateDescriptor } from '@archwayai/flows-extensions';
 import { ensureBrowserBuffer } from './browser-shims/ensure-buffer';
 import type { StudioCopilotDraftRequest, StudioCopilotDraftResponse, StudioDataSource, StudioFlow, StudioFlowVersion, StudioRun, StudioRunStep } from './types';
+import { buildStudioToolSchemas } from './validation';
 
 ensureBrowserBuffer();
-const templates = listFlowTemplates();
+const coreTemplates = listFlowTemplates();
+const connectorTemplates: FlowTemplateDescriptor[] = TOP25_STARTER_TEMPLATES.map(tpl => ({
+  id: tpl.slug,
+  slug: tpl.slug,
+  title: tpl.title,
+  description: tpl.description,
+  category: tpl.category,
+  apps: [...tpl.connectors],
+  tags: [tpl.category, 'connector-pack'],
+  definition: structuredClone(tpl.definition),
+}));
+const templates: readonly FlowTemplateDescriptor[] = [...coreTemplates, ...connectorTemplates];
 export const STANDALONE_FLOWS: readonly StudioFlow[] = templates.map(template => template.definition as unknown as StudioFlow);
+export function listAllStudioTemplates(): FlowTemplateDescriptor[] {
+  return structuredClone([...templates]);
+}
+export function getStudioTemplate(slug: string): FlowTemplateDescriptor | undefined {
+  const found = templates.find(entry => entry.slug === slug);
+  return found ? structuredClone(found) : undefined;
+}
 
 export function createStandaloneDataSource(): StudioDataSource {
   const flows = new Map(STANDALONE_FLOWS.map(flow => [flow.slug, structuredClone(flow)]));
@@ -28,7 +47,7 @@ export function createStandaloneDataSource(): StudioDataSource {
     async listFlowSummaries() { return [...flows.values()].map(flow => ({ slug: flow.slug, title: flow.title, ...(flow.description ? { description: flow.description } : {}), status: versions.get(flow.slug)?.some(v => v.published) ? 'active' : 'draft' })); },
     async listFlows() { return structuredClone([...flows.values()]); },
     async getFlow(slug) { return structuredClone(get(slug)); },
-    async listTemplates() { return listFlowTemplates(); },
+    async listTemplates() { return structuredClone([...templates]); },
     async createFlowFromTemplate(templateSlug, newSlug, title) {
       const template = templates.find(entry => entry.slug === templateSlug);
       if (!template) throw new Error('Template not found');
@@ -43,7 +62,7 @@ export function createStandaloneDataSource(): StudioDataSource {
       const selected = versionId ? (versions.get(slug) ?? []).find(v => v.id === versionId) : undefined;
       if (versionId && !selected) throw new Error('Version not found');
       const definition = selected?.definition ?? current;
-      const validation = validateFlowDefinition(definition, { strict: true });
+      const validation = validateFlowDefinition(definition, { strict: true, toolSchemas: buildStudioToolSchemas() });
       if (!validation.ok) throw new Error(`Cannot publish invalid flow: ${validation.findings.map(f => f.message).join('; ')}`);
       if (!selected) save(current);
       const saved = versions.get(slug) ?? [];

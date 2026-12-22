@@ -32,8 +32,8 @@ use crate::{
     control_plane::{ControlPlaneClient, unix_secs_now, verify_internal_signature},
     ledger::ActionLedgerClient,
     workflow::{
-        ConnectionsEventSignal, ConsentWithdrawalSignal, FlowBatchChild, FlowRun, FlowRunInput,
-        LedgerDecisionSignal, ReplaySeed, WebhookResponse, WebhookWaiterGuard,
+        ConnectionsEventSignal, ConsentWithdrawalSignal, FlowBatchChild, FlowPollTick, FlowRun,
+        FlowRunInput, LedgerDecisionSignal, ReplaySeed, WebhookResponse, WebhookWaiterGuard,
         register_webhook_waiter,
     },
 };
@@ -292,6 +292,7 @@ async fn start_workflow(
         agent_task_queue: bridge.agent_task_queue.clone(),
         org_runner_queues: bridge.runner_queues(&org_id),
         inline_js_code: None,
+        strict_trigger_validation: Some(true),
     };
     let opts = WorkflowStartOptions::new(&bridge.task_queue, &req.workflow_id)
         .enable_eager_workflow_start(true)
@@ -776,6 +777,7 @@ async fn run(
         .max_heartbeat_throttle_interval(Duration::from_millis(250))
         .register_workflow::<FlowRun>()?
         .register_workflow::<FlowBatchChild>()?
+        .register_workflow::<FlowPollTick>()?
         .register_activities(activities)
         .build();
     let mut worker = Worker::new(&runtime, client.clone(), options)?;

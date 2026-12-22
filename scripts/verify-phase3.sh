@@ -153,6 +153,7 @@ cargo test -p flows-worker --test phase0_e2e -- --nocapture
 cargo test -p flows-worker --test wave1_1_control_flow -- --nocapture
 cargo test -p flows-worker --test wave1_3_worker -- --nocapture
 cargo test -p flows-worker --test wave2_4_phase2_e2e -- --nocapture
+cargo test -p flows-worker --test wave5_3_triggers -- --nocapture
 cargo build --locked -p flows-worker --bin flows-worker
 cargo build --locked -p flows-js-runner --bin flows-js-runner
 FLOWS_REQUIRE_TEMPORAL=1 node --test apps/api/test/bridge-contract.test.mjs

@@ -4,6 +4,13 @@ All notable changes to Archway Flows are documented in this file.
 
 ## [Unreleased]
 
+### Durable Polling, Form & Chat Triggers, Mid-Flow Human Resume, and Top-25 Connector Pack
+- Added `trigger.type: "poll" | "form" | "chat"` across the Rust kernel (`crates/flows-kernel`), WASM bundle (`packages/kernel-wasm`), and pure-TS validator (`packages/config`) with strict publish-time parity validation.
+- Added durable Temporal polling (`FlowPollTick` workflow, `poll.execute_tick` activity, interval and cron `ScheduleSpec` support in `crates/flows-worker`, automatic `poll.<slug>` schedule sync/delete on publish and `config/apply`, HMAC-authenticated `/internal/triggers/poll/:orgId/:flowSlug{/cursor}`, `fl_state_kv` crash-safe cursor advancement, `fl_dedupe_keys` item deduplication, and `cursorOverride` backfill support).
+- Added signed/authenticated Form and Chat triggers (`POST /v1/flows/:slug/form-token`, `POST /v1/flows/:slug/chat-token`, `POST /v1/ingress/forms/:token`, `POST /v1/ingress/chat/:token`) with field/JSON Schema validation, `maxMessageBytes` caps, optional `respond_to_webhook` synchronous replies, and optional HMAC replay protection.
+- Added mid-flow human resume routes (`POST /v1/runs/:runId/human-input` signaling `hold_until` events or `approval` decisions, plus dedicated-secret single-use signed public resume tokens via `POST /v1/runs/:runId/human-input-token` and `POST /v1/ingress/human-input/:token` enforced under Postgres 18 `FORCE RLS` without `SECURITY DEFINER` SQL).
+- Added the curated Top-25 typed connector schema pack (`TOP25_CONNECTOR_PACK`, `exportTop25ConnectTools`, `TOP25_STARTER_TEMPLATES`) in `@archwayai/flows-extensions`, exposed via `GET /v1/connectors`, and wired `poll`, `form`, and `chat` trigger authoring and typed Data-Pill mapping into Flows Studio.
+
 ### Zero-Guessing Studio Authoring
 - Added local browser-side Rust/WASM expression (`$expr`) and `FilterNode` live preview in Flows Studio (`GET /api/kernel-wasm`, `apps/studio/src/lib/wasm-preview.ts`) backed by compiled `flows_kernel.wasm` with pure-TS fallback before hydration.
 - Added clickable upstream data-pill mapping (`DataPillPicker`) in `SchemaForm` and `ExpressionEditor` displaying field types and live sample values from `pinData`, recorded runs, and extension schemas, plus 1-click "Pin this output" from both `DryRunDrawer` and `RunInspector`.

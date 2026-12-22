@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { canonicalizeJson, sha256Hex } from './canonical-json.js';
 import { scanRawSecrets } from './secret-scanner.js';
-import { PureTsFlowValidator, type FlowValidatorPort, type FlowValidationFinding, type FlowValidationResult } from './validator.js';
+import { PureTsFlowValidator, isValidFiveFieldCron, type FlowValidatorPort, type FlowValidationFinding, type FlowValidationResult } from './validator.js';
 
 const slug = z.string().regex(/^[a-z][a-z0-9-]{1,62}$/);
 const scheduleSchema = z.object({ slug, flowSlug: slug, cron: z.string().min(5).max(128), timezone: z.string().min(1).max(64), overlapPolicy: z.enum(['skip', 'buffer', 'cancel']).optional(), enabled: z.boolean().optional() }).strict();
@@ -38,6 +38,7 @@ export function validateFlowsConfig(rawInput: unknown, opts: { validator?: FlowV
   catch (e) { add('CONFIG_CANONICAL_JSON', '$.resources', e instanceof Error ? e.message : 'Invalid JSON'); }
   const validator = opts.validator ?? new PureTsFlowValidator();
   const flowSlugs = new Set<string>();
+  const pollFlowSlugs = new Set<string>();
   resources.flows.forEach((flow, index) => {
     const result = validator.validateFlow(flow);
     if (!result.ok && !result.findings.some(f => f.severity === 'error')) add('FLOW_VALIDATOR_REJECTED', `$.resources.flows.${index}`, 'Flow validator rejected this definition');
@@ -45,13 +46,19 @@ export function validateFlowsConfig(rawInput: unknown, opts: { validator?: FlowV
     if (flow && typeof flow === 'object' && 'slug' in flow && typeof flow.slug === 'string') {
       if (flowSlugs.has(flow.slug)) add('CONFIG_DUPLICATE_SLUG', `$.resources.flows.${index}.slug`, 'Duplicate flow slug');
       flowSlugs.add(flow.slug);
+      const trig = (flow as Record<string, unknown>).trigger;
+      if (trig && typeof trig === 'object' && (trig as Record<string, unknown>).type === 'poll') {
+        pollFlowSlugs.add(flow.slug);
+      }
     }
   });
   const scheduleSlugs = new Set<string>();
   for (const [i, schedule] of (resources.schedules ?? []).entries()) {
     if (scheduleSlugs.has(schedule.slug)) add('CONFIG_DUPLICATE_SLUG', `$.resources.schedules.${i}.slug`, 'Duplicate schedule slug');
     scheduleSlugs.add(schedule.slug);
+    if (!isValidFiveFieldCron(schedule.cron)) add('CONFIG_INVALID_CRON', `$.resources.schedules.${i}.cron`, 'Schedule cron must be a valid 5-field cron expression');
     if (!flowSlugs.has(schedule.flowSlug) && !opts.existingFlowSlugs?.has(schedule.flowSlug)) add('CONFIG_SCHEDULE_FLOW', `$.resources.schedules.${i}.flowSlug`, 'Schedule references an unknown flow');
+    if (pollFlowSlugs.has(schedule.flowSlug)) add('CONFIG_POLL_SCHEDULE_CONFLICT', `$.resources.schedules.${i}.flowSlug`, 'Poll flows manage their own poll schedule and cannot attach explicit schedules');
   }
   return { ok: !findings.some(f => f.severity === 'error'), findings };
 }
@@ -102,6 +109,13 @@ export function planApply(currentResources: FlowsConfigResources, desiredInput: 
   const effectiveFlowSlugs = new Set(effective_resources.flows.map(getSlug));
   const invalidSchedule = (effective_resources.schedules ?? []).find(schedule => !effectiveFlowSlugs.has(schedule.flowSlug));
   if (invalidSchedule) return { ok: false as const, conflict: false as const, code: 'VALIDATION_ERROR' as const, findings: [{ rule: 'CONFIG_SCHEDULE_FLOW', severity: 'error' as const, path: '$.resources.schedules', message: 'Schedule references an unknown flow' }] };
+  const effectivePollFlowSlugs = new Set(
+    effective_resources.flows
+      .filter(f => f && typeof f === 'object' && 'trigger' in f && (f as { trigger?: { type?: unknown } }).trigger?.type === 'poll')
+      .map(getSlug),
+  );
+  const pollConflictSchedule = (effective_resources.schedules ?? []).find(schedule => effectivePollFlowSlugs.has(schedule.flowSlug));
+  if (pollConflictSchedule) return { ok: false as const, conflict: false as const, code: 'VALIDATION_ERROR' as const, findings: [{ rule: 'CONFIG_POLL_SCHEDULE_CONFLICT', severity: 'error' as const, path: '$.resources.schedules', message: 'Poll flows manage their own poll schedule and cannot attach explicit schedules' }] };
   const after_content_sha256 = computeFlowsConfigContentSha256(effective_resources);
   const after_revision = revisionFromSha256(after_content_sha256);
   const summary = { create: operations.filter(o => o.action === 'create').length, update: operations.filter(o => o.action === 'update').length, delete: operations.filter(o => o.action === 'delete').length };

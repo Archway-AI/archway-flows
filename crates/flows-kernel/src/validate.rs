@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct ValidateOptions {
     pub strict_tools: bool,
     pub allow_legacy_code: bool,
+    pub allow_legacy_triggers: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -136,7 +137,7 @@ fn validate_definition(
         }
         return report;
     };
-    envelope(&def, &mut report);
+    envelope(&def, schemas, options, &mut report);
     let trigger = &def.trigger.id;
     expressions(
         &raw["trigger"],
@@ -429,7 +430,12 @@ fn slug(s: &str, profile: bool) -> bool {
         })
 }
 
-fn envelope(def: &FlowDefinitionV1, report: &mut ValidationReport) {
+fn envelope(
+    def: &FlowDefinitionV1,
+    schemas: &BTreeMap<String, Value>,
+    options: ValidateOptions,
+    report: &mut ValidationReport,
+) {
     let trigger = &def.trigger;
     let checks = [
         ("schema", def.schema == "archway.flows.definition.v1"),
@@ -461,17 +467,23 @@ fn envelope(def: &FlowDefinitionV1, report: &mut ValidationReport) {
         ),
         (
             "trigger.cron",
-            trigger
-                .cron
-                .as_ref()
-                .is_none_or(|s| (5..=128).contains(&s.chars().count())),
+            trigger.cron.as_ref().is_none_or(|s| {
+                if options.allow_legacy_triggers {
+                    (5..=128).contains(&s.chars().count())
+                } else {
+                    valid_cron(s)
+                }
+            }),
         ),
         (
             "trigger.timezone",
-            trigger
-                .timezone
-                .as_ref()
-                .is_none_or(|s| (1..=64).contains(&s.chars().count())),
+            trigger.timezone.as_ref().is_none_or(|s| {
+                if options.allow_legacy_triggers {
+                    (1..=64).contains(&s.chars().count())
+                } else {
+                    !trim_ascii_ws(s).is_empty() && (1..=64).contains(&s.chars().count())
+                }
+            }),
         ),
     ];
     for (path, ok) in checks {
@@ -483,6 +495,1342 @@ fn envelope(def: &FlowDefinitionV1, report: &mut ValidationReport) {
                 "Field does not match the v1 definition schema.",
             );
         }
+    }
+    check_trigger_config(trigger, schemas, options, report);
+}
+
+fn valid_cron_atom(atom: &str, min: u32, max: u32) -> bool {
+    if atom.is_empty() {
+        return false;
+    }
+    let (range_part, step) = match atom.split_once('/') {
+        Some((lhs, rhs)) => {
+            if rhs.is_empty() || !rhs.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            let Ok(s) = rhs.parse::<u32>() else {
+                return false;
+            };
+            if s == 0 || s > max.saturating_sub(min).max(1) {
+                return false;
+            }
+            (lhs, Some(s))
+        }
+        None => (atom, None),
+    };
+    if range_part == "*" {
+        return true;
+    }
+    if let Some((start_s, end_s)) = range_part.split_once('-') {
+        if start_s.is_empty()
+            || end_s.is_empty()
+            || !start_s.bytes().all(|b| b.is_ascii_digit())
+            || !end_s.bytes().all(|b| b.is_ascii_digit())
+        {
+            return false;
+        }
+        let (Ok(start), Ok(end)) = (start_s.parse::<u32>(), end_s.parse::<u32>()) else {
+            return false;
+        };
+        return start >= min && end <= max && start <= end;
+    }
+    if !range_part.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(val) = range_part.parse::<u32>() else {
+        return false;
+    };
+    let _ = step;
+    val >= min && val <= max
+}
+
+pub fn valid_cron(expr: &str) -> bool {
+    let trimmed = trim_ascii_ws(expr);
+    if trimmed.is_empty()
+        || !(5..=128).contains(&expr.chars().count())
+        || expr.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split_ascii_whitespace().collect();
+    if parts.len() != 5 {
+        return false;
+    }
+    let bounds = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 7)];
+    parts.into_iter().zip(bounds).all(|(field, (min, max))| {
+        !field.is_empty() && field.split(',').all(|atom| valid_cron_atom(atom, min, max))
+    })
+}
+
+pub fn is_forbidden_poll_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "host"
+            | "connection"
+            | "content-length"
+            | "transfer-encoding"
+            | "forwarded"
+            | "via"
+            | "te"
+            | "trailer"
+            | "upgrade"
+            | "proxy-connection"
+            | "__proto__"
+            | "prototype"
+            | "constructor"
+    ) || lower.starts_with("x-forwarded-")
+        || lower.starts_with("cf-")
+}
+
+fn safe_schema_pattern(pattern: &str) -> bool {
+    if pattern.is_empty() || pattern.len() > 256 {
+        return false;
+    }
+    let bytes = pattern.as_bytes();
+    let mut in_class = false;
+    let mut escaped = false;
+    let mut unbounded = 0usize;
+    let mut groups: Vec<bool> = Vec::new();
+    let mut last_group_complex = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if escaped {
+            if (b'1'..=b'9').contains(&c) {
+                return false;
+            }
+            escaped = false;
+            last_group_complex = false;
+            i += 1;
+            continue;
+        }
+        if c == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if c == b'[' {
+            in_class = true;
+            i += 1;
+            continue;
+        }
+        if c == b']' && in_class {
+            in_class = false;
+            i += 1;
+            continue;
+        }
+        if in_class {
+            i += 1;
+            continue;
+        }
+        if c == b'(' {
+            if bytes.get(i + 1) == Some(&b'?') {
+                if matches!(bytes.get(i + 2), Some(b'=' | b'!')) {
+                    return false;
+                }
+                if bytes.get(i + 2) == Some(&b'<') && matches!(bytes.get(i + 3), Some(b'=' | b'!'))
+                {
+                    return false;
+                }
+                if bytes.get(i + 2) == Some(&b':') {
+                    i += 2;
+                }
+            }
+            groups.push(false);
+            last_group_complex = false;
+            i += 1;
+            continue;
+        }
+        if c == b')' {
+            let complex = groups.pop().unwrap_or(true);
+            last_group_complex = complex;
+            if complex && let Some(parent) = groups.last_mut() {
+                *parent = true;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'|' {
+            if let Some(parent) = groups.last_mut() {
+                *parent = true;
+            }
+            last_group_complex = false;
+            i += 1;
+            continue;
+        }
+        let brace_quantifier = if c == b'{' {
+            pattern[i..].find('}').and_then(|rel| {
+                let inner = &pattern[i + 1..i + rel];
+                let ok = if let Some((a, b)) = inner.split_once(',') {
+                    !a.is_empty()
+                        && a.bytes().all(|d| d.is_ascii_digit())
+                        && b.bytes().all(|d| d.is_ascii_digit())
+                } else {
+                    !inner.is_empty() && inner.bytes().all(|d| d.is_ascii_digit())
+                };
+                if ok {
+                    Some((rel, inner.ends_with(',')))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        if matches!(c, b'*' | b'+' | b'?') || brace_quantifier.is_some() {
+            if last_group_complex {
+                return false;
+            }
+            if let Some(parent) = groups.last_mut() {
+                *parent = true;
+            }
+            if matches!(c, b'*' | b'+') || brace_quantifier.is_some_and(|(_, unb)| unb) {
+                unbounded += 1;
+                if unbounded > 1 {
+                    return false;
+                }
+            }
+            if let Some((rel, _)) = brace_quantifier {
+                i += rel;
+            }
+            last_group_complex = false;
+            i += 1;
+            continue;
+        }
+        last_group_complex = false;
+        i += 1;
+    }
+    true
+}
+
+fn value_matches_schema_type(value: &Value, kind: &Value) -> bool {
+    match kind {
+        Value::String(name) => matches_type(value, name),
+        Value::Array(types) => types
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|name| matches_type(value, name)),
+        _ => false,
+    }
+}
+
+fn value_satisfies_leaf_constraints(value: &Value, map: &serde_json::Map<String, Value>) -> bool {
+    if let Some(kind) = map.get("type")
+        && !value_matches_schema_type(value, kind)
+    {
+        return false;
+    }
+    match value {
+        Value::Number(num) => {
+            if let Some(x) = num.as_f64() {
+                if let Some(lo) = map.get("minimum").and_then(safe_integer_value)
+                    && x < lo as f64
+                {
+                    return false;
+                }
+                if let Some(hi) = map.get("maximum").and_then(safe_integer_value)
+                    && x > hi as f64
+                {
+                    return false;
+                }
+            }
+        }
+        Value::String(s) => {
+            let len = s.chars().count() as i64;
+            if let Some(lo) = map.get("minLength").and_then(safe_integer_value)
+                && len < lo
+            {
+                return false;
+            }
+            if let Some(hi) = map.get("maxLength").and_then(safe_integer_value)
+                && len > hi
+            {
+                return false;
+            }
+        }
+        Value::Array(arr) => {
+            let len = arr.len() as i64;
+            if let Some(lo) = map.get("minItems").and_then(safe_integer_value)
+                && len < lo
+            {
+                return false;
+            }
+            if let Some(hi) = map.get("maxItems").and_then(safe_integer_value)
+                && len > hi
+            {
+                return false;
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+fn valid_form_input_schema(schema: &Value, depth: usize) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let Some(map) = schema.as_object() else {
+        return false;
+    };
+    const ALLOWED_KEYS: &[&str] = &[
+        "type",
+        "properties",
+        "required",
+        "items",
+        "additionalProperties",
+        "description",
+        "title",
+        "enum",
+        "const",
+        "minLength",
+        "maxLength",
+        "minimum",
+        "maximum",
+        "minItems",
+        "maxItems",
+        "pattern",
+        "format",
+        "default",
+        "examples",
+        "$schema",
+    ];
+    if map.keys().any(|k| {
+        matches!(k.as_str(), "__proto__" | "prototype" | "constructor")
+            || !ALLOWED_KEYS.contains(&k.as_str())
+    }) {
+        return false;
+    }
+    if depth == 0 {
+        if map.get("type").and_then(Value::as_str) != Some("object") {
+            return false;
+        }
+        let has_props = map
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(|p| !p.is_empty());
+        let closed = map.get("additionalProperties") == Some(&Value::Bool(false));
+        if !has_props && !closed {
+            return false;
+        }
+    }
+    if let Some(kind) = map.get("type") {
+        let ok = match kind {
+            Value::String(s) => matches!(
+                s.as_str(),
+                "null" | "boolean" | "object" | "array" | "number" | "integer" | "string"
+            ),
+            Value::Array(arr) => {
+                let mut seen = BTreeSet::new();
+                !arr.is_empty()
+                    && arr.iter().all(|v| {
+                        v.as_str().is_some_and(|s| {
+                            seen.insert(s)
+                                && matches!(
+                                    s,
+                                    "null"
+                                        | "boolean"
+                                        | "object"
+                                        | "array"
+                                        | "number"
+                                        | "integer"
+                                        | "string"
+                                )
+                        })
+                    })
+            }
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    for k in ["description", "title", "format", "$schema"] {
+        if let Some(v) = map.get(k)
+            && !v.is_string()
+        {
+            return false;
+        }
+    }
+    if let Some(fmt) = map.get("format")
+        && !matches!(fmt.as_str(), Some("date-time" | "uuid" | "uri"))
+    {
+        return false;
+    }
+    if let Some(pat) = map.get("pattern")
+        && pat.as_str().is_none_or(|p| !safe_schema_pattern(p))
+    {
+        return false;
+    }
+    for k in ["minLength", "maxLength", "minItems", "maxItems"] {
+        if let Some(v) = map.get(k)
+            && safe_integer_value(v).is_none_or(|n| n < 0)
+        {
+            return false;
+        }
+    }
+    for k in ["minimum", "maximum"] {
+        if let Some(v) = map.get(k)
+            && safe_integer_value(v).is_none()
+        {
+            return false;
+        }
+    }
+    for (lo_k, hi_k) in [
+        ("minimum", "maximum"),
+        ("minLength", "maxLength"),
+        ("minItems", "maxItems"),
+    ] {
+        if let (Some(lo), Some(hi)) = (
+            map.get(lo_k).and_then(safe_integer_value),
+            map.get(hi_k).and_then(safe_integer_value),
+        ) && lo > hi
+        {
+            return false;
+        }
+    }
+    if let Some(en) = map.get("enum") {
+        let Some(arr) = en.as_array() else {
+            return false;
+        };
+        if arr.is_empty() || arr.len() > 100 {
+            return false;
+        }
+        if arr
+            .iter()
+            .any(|v| !value_satisfies_leaf_constraints(v, map))
+        {
+            return false;
+        }
+    }
+    if let Some(constant) = map.get("const") {
+        if !value_satisfies_leaf_constraints(constant, map) {
+            return false;
+        }
+        if let Some(arr) = map.get("enum").and_then(Value::as_array) {
+            let Ok(const_canon) = canonical::canonicalize_json(constant) else {
+                return false;
+            };
+            if !arr
+                .iter()
+                .any(|v| canonical::canonicalize_json(v).is_ok_and(|c| c == const_canon))
+            {
+                return false;
+            }
+        }
+    }
+    if let Some(req) = map.get("required") {
+        let Some(arr) = req.as_array() else {
+            return false;
+        };
+        let mut seen = BTreeSet::new();
+        for v in arr {
+            let Some(k) = v.as_str() else {
+                return false;
+            };
+            if matches!(k, "__proto__" | "prototype" | "constructor") || !seen.insert(k) {
+                return false;
+            }
+        }
+        if map.get("additionalProperties") == Some(&Value::Bool(false)) {
+            let props = map.get("properties").and_then(Value::as_object);
+            if arr
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|k| props.is_none_or(|p| !p.contains_key(k)))
+            {
+                return false;
+            }
+        }
+    }
+    if let Some(props) = map.get("properties") {
+        let Some(pmap) = props.as_object() else {
+            return false;
+        };
+        if pmap.iter().any(|(k, v)| {
+            matches!(k.as_str(), "__proto__" | "prototype" | "constructor")
+                || !valid_form_input_schema(v, depth + 1)
+        }) {
+            return false;
+        }
+    }
+    if let Some(items) = map.get("items")
+        && !valid_form_input_schema(items, depth + 1)
+    {
+        return false;
+    }
+    if let Some(ap) = map.get("additionalProperties")
+        && !ap.is_boolean()
+        && !valid_form_input_schema(ap, depth + 1)
+    {
+        return false;
+    }
+    depth > 0 || !has_forbidden_keys_recursive(schema, 0)
+}
+
+fn valid_ident_segment(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && !matches!(s, "__proto__" | "prototype" | "constructor")
+        && (s.as_bytes()[0].is_ascii_alphabetic() || s.as_bytes()[0] == b'_')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn safe_trigger_path(s: &str) -> bool {
+    if s.is_empty() || s.len() > 256 {
+        return false;
+    }
+    let parts: Vec<&str> = s.split('.').collect();
+    (1..=8).contains(&parts.len()) && parts.into_iter().all(valid_ident_segment)
+}
+
+fn valid_tool_name(s: &str) -> bool {
+    (1..=128).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+fn valid_query_param(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+fn is_secret_ref_object(v: &Value) -> bool {
+    let Some(m) = v.as_object() else {
+        return false;
+    };
+    let has_ref = m
+        .get("$secretRef")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    if !has_ref {
+        return false;
+    }
+    match m.len() {
+        1 => true,
+        2 => matches!(
+            m.get("prefix").and_then(Value::as_str),
+            Some("Bearer " | "Basic " | "Token " | "Bot " | "ApiKey " | "SSWS ")
+        ),
+        _ => false,
+    }
+}
+
+fn has_forbidden_keys_recursive(value: &Value, depth: usize) -> bool {
+    if depth > 64 {
+        return true;
+    }
+    match value {
+        Value::Object(map) => map.iter().any(|(k, v)| {
+            matches!(k.as_str(), "__proto__" | "prototype" | "constructor")
+                || has_forbidden_keys_recursive(v, depth + 1)
+        }),
+        Value::Array(items) => items
+            .iter()
+            .any(|v| has_forbidden_keys_recursive(v, depth + 1)),
+        _ => false,
+    }
+}
+
+fn schema_allows_type(schema: &Value, target: &str) -> bool {
+    schema_allows_type_opts(schema, target, false)
+}
+
+fn schema_allows_type_opts(schema: &Value, target: &str, non_empty_string: bool) -> bool {
+    if let Value::Bool(allowed) = schema {
+        return *allowed;
+    }
+    let Some(map) = schema.as_object() else {
+        return false;
+    };
+    let type_ok = match map.get("type") {
+        None => true,
+        Some(Value::String(s)) => s == target,
+        Some(Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some(target)),
+        _ => false,
+    };
+    if !type_ok {
+        return false;
+    }
+    match target {
+        "string" => {
+            let min_len = map.get("minLength").and_then(safe_integer_value);
+            let max_len = map.get("maxLength").and_then(safe_integer_value);
+            if let (Some(lo), Some(hi)) = (min_len, max_len)
+                && lo > hi
+            {
+                return false;
+            }
+            if non_empty_string && max_len.is_some_and(|hi| hi < 1) {
+                return false;
+            }
+        }
+        "integer" | "number" => {
+            if let (Some(lo), Some(hi)) = (
+                map.get("minimum").and_then(Value::as_f64),
+                map.get("maximum").and_then(Value::as_f64),
+            ) && lo > hi
+            {
+                return false;
+            }
+        }
+        "array" => {
+            if let (Some(lo), Some(hi)) = (
+                map.get("minItems").and_then(safe_integer_value),
+                map.get("maxItems").and_then(safe_integer_value),
+            ) && lo > hi
+            {
+                return false;
+            }
+        }
+        _ => {}
+    }
+    let value_fits = |v: &Value| -> bool {
+        if !matches_type(v, target) {
+            return false;
+        }
+        match v {
+            Value::String(s) => {
+                let len = s.chars().count() as i64;
+                if non_empty_string && len < 1 {
+                    return false;
+                }
+                if let Some(lo) = map.get("minLength").and_then(safe_integer_value)
+                    && len < lo
+                {
+                    return false;
+                }
+                if let Some(hi) = map.get("maxLength").and_then(safe_integer_value)
+                    && len > hi
+                {
+                    return false;
+                }
+            }
+            Value::Number(n) => {
+                if let Some(x) = n.as_f64() {
+                    if let Some(lo) = map.get("minimum").and_then(Value::as_f64)
+                        && x < lo
+                    {
+                        return false;
+                    }
+                    if let Some(hi) = map.get("maximum").and_then(Value::as_f64)
+                        && x > hi
+                    {
+                        return false;
+                    }
+                }
+            }
+            Value::Array(items) => {
+                let len = items.len() as i64;
+                if let Some(lo) = map.get("minItems").and_then(safe_integer_value)
+                    && len < lo
+                {
+                    return false;
+                }
+                if let Some(hi) = map.get("maxItems").and_then(safe_integer_value)
+                    && len > hi
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        true
+    };
+    match (map.get("const"), map.get("enum").and_then(Value::as_array)) {
+        (Some(constant), Some(en)) => {
+            let Ok(const_canon) = canonical::canonicalize_json(constant) else {
+                return false;
+            };
+            en.iter()
+                .any(|v| canonical::canonicalize_json(v).is_ok_and(|c| c == const_canon))
+                && value_fits(constant)
+        }
+        (Some(constant), None) => value_fits(constant),
+        (None, Some(en)) => en.iter().any(value_fits),
+        (None, None) => true,
+    }
+}
+
+fn schema_allows_scalar_key(schema: &Value) -> bool {
+    schema_allows_type_opts(schema, "string", true)
+        || schema_allows_type(schema, "integer")
+        || schema_allows_type(schema, "number")
+}
+
+fn resolve_schema_dot_path<'a>(root: &'a Value, dot_path: &str) -> Result<Option<&'a Value>, ()> {
+    if dot_path == "$" {
+        return Ok(Some(root));
+    }
+    let mut current = root;
+    for seg in dot_path.split('.') {
+        let Some(map) = current.as_object() else {
+            return Err(());
+        };
+        if !schema_allows_type(current, "object") {
+            return Err(());
+        }
+        if let Some(sub) = map
+            .get("properties")
+            .and_then(Value::as_object)
+            .and_then(|props| props.get(seg))
+        {
+            current = sub;
+        } else if map.get("additionalProperties") == Some(&Value::Bool(false)) {
+            return Err(());
+        } else if let Some(ap) = map.get("additionalProperties").filter(|v| v.is_object()) {
+            current = ap;
+        } else {
+            return Ok(None);
+        }
+    }
+    Ok(Some(current))
+}
+
+fn check_trigger_config(
+    trigger: &TriggerSpec,
+    schemas: &BTreeMap<String, Value>,
+    options: ValidateOptions,
+    report: &mut ValidationReport,
+) {
+    let id = Some(trigger.id.as_str());
+    match trigger.kind {
+        TriggerType::Poll => {
+            let has_cron = trigger.cron.is_some();
+            let interval_val = trigger.extra.get("intervalSec");
+            let has_interval = interval_val.is_some();
+            if has_cron == has_interval {
+                report.error(
+                    "INVALID_POLL_TRIGGER",
+                    "trigger",
+                    id,
+                    "Poll trigger requires exactly one of cron or intervalSec.",
+                );
+            }
+            if let Some(val) = interval_val
+                && safe_integer_value(val).is_none_or(|n| !(30..=86_400).contains(&n))
+            {
+                report.error(
+                    "INVALID_POLL_TRIGGER",
+                    "trigger.intervalSec",
+                    id,
+                    "intervalSec must be an integer between 30 and 86400.",
+                );
+            }
+            match trigger.extra.get("source").and_then(Value::as_object) {
+                None => report.error(
+                    "INVALID_POLL_TRIGGER",
+                    "trigger.source",
+                    id,
+                    "Poll trigger requires a source object.",
+                ),
+                Some(source) => match source.get("kind").and_then(Value::as_str) {
+                    Some("connect_tool") => {
+                        if source
+                            .get("tool")
+                            .and_then(Value::as_str)
+                            .is_none_or(|s| !valid_tool_name(s))
+                        {
+                            report.error(
+                                "INVALID_POLL_TRIGGER",
+                                "trigger.source.tool",
+                                id,
+                                "Connect poll source requires a valid tool name.",
+                            );
+                        }
+                        if source
+                            .get("schemaHash")
+                            .and_then(Value::as_str)
+                            .is_none_or(|s| !valid_schema_hash(s))
+                        {
+                            report.error(
+                                "INVALID_POLL_TRIGGER",
+                                "trigger.source.schemaHash",
+                                id,
+                                "Connect poll source requires a pinned sha256 schemaHash.",
+                            );
+                        }
+                        if source.get("args").is_some_and(|v| !v.is_object()) {
+                            report.error(
+                                "INVALID_POLL_TRIGGER",
+                                "trigger.source.args",
+                                id,
+                                "Connect poll source args must be an object.",
+                            );
+                        } else if source
+                            .get("args")
+                            .is_some_and(|v| contains_runtime_template(v, 0))
+                        {
+                            report.error(
+                                "INVALID_ARGUMENTS",
+                                "trigger.source.args",
+                                id,
+                                "Static poll arguments cannot contain $expr or $secretRef objects.",
+                            );
+                        }
+                        if let Some(cp) = source.get("cursorParam") {
+                            if cp.as_str().is_none_or(|s| !valid_ident_segment(s)) {
+                                report.error(
+                                    "INVALID_POLL_TRIGGER",
+                                    "trigger.source.cursorParam",
+                                    id,
+                                    "cursorParam must be a safe identifier.",
+                                );
+                            } else if let (Some(cp_str), Some(args_obj)) =
+                                (cp.as_str(), source.get("args").and_then(Value::as_object))
+                                && args_obj.contains_key(cp_str)
+                            {
+                                report.error(
+                                    "INVALID_POLL_TRIGGER",
+                                    "trigger.source.cursorParam",
+                                    id,
+                                    "cursorParam cannot collide with a static key in source.args.",
+                                );
+                            }
+                        }
+                        if let Some(se) = source.get("sideEffects")
+                            && se.as_str() != Some("none")
+                        {
+                            report.error(
+                                "INVALID_POLL_TRIGGER",
+                                "trigger.source.sideEffects",
+                                id,
+                                "Poll sources must be read-only (sideEffects: none).",
+                            );
+                        }
+                        if let Some(tool) = source.get("tool").and_then(Value::as_str) {
+                            let hash = source.get("schemaHash").and_then(Value::as_str);
+                            if let Some(entry) = schemas.get(tool) {
+                                if let Some(name) = entry.get("name")
+                                    && (name != tool
+                                        || hash.is_some_and(|pin| {
+                                            canonical::tool_digest(entry).as_deref() != Ok(pin)
+                                        }))
+                                {
+                                    report.error(
+                                        "SCHEMA_HASH_MISMATCH",
+                                        "trigger.source",
+                                        id,
+                                        "Poll tool name or schema hash does not match the Connect descriptor.",
+                                    );
+                                }
+                                if !static_arguments_match(source.get("args"), entry) {
+                                    report.error(
+                                        "INVALID_ARGUMENTS",
+                                        "trigger.source.args",
+                                        id,
+                                        "Static poll arguments violate the tool input schema.",
+                                    );
+                                }
+                                if let Some(cp_str) = source
+                                    .get("cursorParam")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| valid_ident_segment(s))
+                                    && let Some(in_schema) =
+                                        entry.get("inputSchema").and_then(Value::as_object)
+                                {
+                                    let is_req = in_schema
+                                        .get("required")
+                                        .and_then(Value::as_array)
+                                        .is_some_and(|req| {
+                                            req.iter().any(|v| v.as_str() == Some(cp_str))
+                                        });
+                                    let prop = in_schema
+                                        .get("properties")
+                                        .and_then(Value::as_object)
+                                        .and_then(|p| p.get(cp_str));
+                                    if is_req {
+                                        report.error(
+                                            "INVALID_POLL_TRIGGER",
+                                            "trigger.source.cursorParam",
+                                            id,
+                                            "cursorParam cannot reference a required static input parameter.",
+                                        );
+                                    } else if let Some(prop_schema) = prop {
+                                        if !schema_allows_type_opts(prop_schema, "string", true) {
+                                            report.error(
+                                                "INVALID_POLL_TRIGGER",
+                                                "trigger.source.cursorParam",
+                                                id,
+                                                "cursorParam must accept non-empty string cursor values.",
+                                            );
+                                        }
+                                    } else if in_schema.get("additionalProperties")
+                                        == Some(&Value::Bool(false))
+                                    {
+                                        report.error(
+                                            "INVALID_POLL_TRIGGER",
+                                            "trigger.source.cursorParam",
+                                            id,
+                                            "cursorParam is not accepted by the tool input schema.",
+                                        );
+                                    } else if let Some(ap) = in_schema
+                                        .get("additionalProperties")
+                                        .filter(|v| *v != &Value::Bool(true))
+                                        && !schema_allows_type_opts(ap, "string", true)
+                                    {
+                                        report.error(
+                                            "INVALID_POLL_TRIGGER",
+                                            "trigger.source.cursorParam",
+                                            id,
+                                            "cursorParam must satisfy additionalProperties string constraint.",
+                                        );
+                                    }
+                                }
+                                let is_read_only = entry
+                                    .get("annotations")
+                                    .and_then(Value::as_object)
+                                    .is_some_and(|a| {
+                                        a.get("readOnlyHint") == Some(&Value::Bool(true))
+                                            && a.get("destructiveHint") != Some(&Value::Bool(true))
+                                    });
+                                if !is_read_only {
+                                    report.error(
+                                        "INVALID_POLL_TRIGGER",
+                                        "trigger.source.tool",
+                                        id,
+                                        "Connect poll source must reference a tool with readOnlyHint: true and non-destructive annotations.",
+                                    );
+                                }
+                                if let Some(out_schema) =
+                                    entry.get("outputSchema").filter(|v| v.is_object())
+                                {
+                                    if let Some(ip) = trigger
+                                        .extra
+                                        .get("itemsPath")
+                                        .and_then(Value::as_str)
+                                        .filter(|p| *p == "$" || safe_trigger_path(p))
+                                    {
+                                        match resolve_schema_dot_path(out_schema, ip) {
+                                            Err(()) => report.error(
+                                                "INVALID_POLL_TRIGGER",
+                                                "trigger.itemsPath",
+                                                id,
+                                                "Poll itemsPath must resolve to an array in the tool outputSchema.",
+                                            ),
+                                            Ok(Some(target)) => {
+                                                if !schema_allows_type(target, "array") {
+                                                    report.error(
+                                                        "INVALID_POLL_TRIGGER",
+                                                        "trigger.itemsPath",
+                                                        id,
+                                                        "Poll itemsPath must resolve to an array in the tool outputSchema.",
+                                                    );
+                                                } else if let Some(item_schema) = target
+                                                    .get("items")
+                                                    .filter(|v| v.is_object())
+                                                    && let Some(dk) = trigger
+                                                        .extra
+                                                        .get("dedupeKeyPath")
+                                                        .and_then(Value::as_str)
+                                                        .filter(|p| safe_trigger_path(p))
+                                                {
+                                                    match resolve_schema_dot_path(item_schema, dk) {
+                                                        Err(()) => report.error(
+                                                            "INVALID_POLL_TRIGGER",
+                                                            "trigger.dedupeKeyPath",
+                                                            id,
+                                                            "Poll dedupeKeyPath must resolve to a scalar field in array items.",
+                                                        ),
+                                                        Ok(Some(dk_schema))
+                                                            if !schema_allows_scalar_key(
+                                                                dk_schema,
+                                                            ) =>
+                                                        {
+                                                            report.error(
+                                                                "INVALID_POLL_TRIGGER",
+                                                                "trigger.dedupeKeyPath",
+                                                                id,
+                                                                "Poll dedupeKeyPath must resolve to a scalar field in array items.",
+                                                            );
+                                                        }
+                                                        Ok(_) => {}
+                                                    }
+                                                }
+                                            }
+                                            Ok(None) => {}
+                                        }
+                                    }
+                                    if let Some(cp) = trigger
+                                        .extra
+                                        .get("cursorPath")
+                                        .and_then(Value::as_str)
+                                        .filter(|p| safe_trigger_path(p))
+                                    {
+                                        match resolve_schema_dot_path(out_schema, cp) {
+                                            Err(()) => report.error(
+                                                "INVALID_POLL_TRIGGER",
+                                                "trigger.cursorPath",
+                                                id,
+                                                "Poll cursorPath must resolve to a scalar field in the tool outputSchema.",
+                                            ),
+                                            Ok(Some(cp_schema))
+                                                if !schema_allows_scalar_key(cp_schema) =>
+                                            {
+                                                report.error(
+                                                    "INVALID_POLL_TRIGGER",
+                                                    "trigger.cursorPath",
+                                                    id,
+                                                    "Poll cursorPath must resolve to a scalar field in the tool outputSchema.",
+                                                );
+                                            }
+                                            Ok(_) => {}
+                                        }
+                                    }
+                                }
+                            } else if options.strict_tools || !schemas.is_empty() {
+                                report.error(
+                                    "UNKNOWN_TOOL",
+                                    "trigger.source.tool",
+                                    id,
+                                    "Poll tool is absent from the supplied schemas.",
+                                );
+                            }
+                        }
+                    }
+                    Some("http_request") => {
+                        if let Some(method) = source.get("method")
+                            && method.as_str() != Some("GET")
+                        {
+                            report.error(
+                                "INVALID_POLL_TRIGGER",
+                                "trigger.source.method",
+                                id,
+                                "HTTP poll source only allows GET.",
+                            );
+                        }
+                        if source.get("url").and_then(Value::as_str).is_none_or(|u| {
+                            u.len() > 2048
+                                || !(u.starts_with("https://") || u.starts_with("http://"))
+                                || u.bytes().any(|b| b <= 0x20 || b == 0x7f)
+                        }) {
+                            report.error(
+                                "INVALID_POLL_TRIGGER",
+                                "trigger.source.url",
+                                id,
+                                "HTTP poll source requires a valid http(s) URL.",
+                            );
+                        }
+                        if let Some(headers) = source.get("headers") {
+                            let ok = headers.as_object().is_some_and(|map| {
+                                let mut seen = BTreeSet::new();
+                                map.iter().all(|(k, v)| {
+                                    !k.is_empty()
+                                        && !is_forbidden_poll_header(k)
+                                        && seen.insert(k.to_ascii_lowercase())
+                                        && (v.is_string() || is_secret_ref_object(v))
+                                })
+                            });
+                            if !ok {
+                                report.error(
+                                    "INVALID_POLL_TRIGGER",
+                                    "trigger.source.headers",
+                                    id,
+                                    "HTTP poll headers must map unique safe header names to strings or $secretRef objects.",
+                                );
+                            }
+                        }
+                        if let Some(qp) = source.get("cursorQueryParam")
+                            && qp.as_str().is_none_or(|s| !valid_query_param(s))
+                        {
+                            report.error(
+                                "INVALID_POLL_TRIGGER",
+                                "trigger.source.cursorQueryParam",
+                                id,
+                                "cursorQueryParam must be a safe query parameter name.",
+                            );
+                        }
+                    }
+                    _ => report.error(
+                        "INVALID_POLL_TRIGGER",
+                        "trigger.source.kind",
+                        id,
+                        "Poll source kind must be connect_tool or http_request.",
+                    ),
+                },
+            }
+            if trigger
+                .extra
+                .get("itemsPath")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s != "$" && !safe_trigger_path(s))
+            {
+                report.error(
+                    "INVALID_POLL_TRIGGER",
+                    "trigger.itemsPath",
+                    id,
+                    "Poll trigger requires itemsPath (safe dot path or $).",
+                );
+            }
+            if trigger
+                .extra
+                .get("dedupeKeyPath")
+                .and_then(Value::as_str)
+                .is_none_or(|s| !safe_trigger_path(s))
+            {
+                report.error(
+                    "INVALID_POLL_TRIGGER",
+                    "trigger.dedupeKeyPath",
+                    id,
+                    "Poll trigger requires a safe dedupeKeyPath.",
+                );
+            }
+            if let Some(cp) = trigger.extra.get("cursorPath") {
+                if cp.as_str().is_none_or(|s| !safe_trigger_path(s)) {
+                    report.error(
+                        "INVALID_POLL_TRIGGER",
+                        "trigger.cursorPath",
+                        id,
+                        "cursorPath must be a safe dot path.",
+                    );
+                } else if let Some(source) = trigger.extra.get("source").and_then(Value::as_object)
+                {
+                    match source.get("kind").and_then(Value::as_str) {
+                        Some("connect_tool")
+                            if source
+                                .get("cursorParam")
+                                .and_then(Value::as_str)
+                                .is_none_or(|s| !valid_ident_segment(s)) =>
+                        {
+                            report.error(
+                                "INVALID_POLL_TRIGGER",
+                                "trigger.source.cursorParam",
+                                id,
+                                "cursorPath requires source.cursorParam on connect_tool polls.",
+                            );
+                        }
+                        Some("http_request")
+                            if source
+                                .get("cursorQueryParam")
+                                .and_then(Value::as_str)
+                                .is_none_or(|s| !valid_query_param(s)) =>
+                        {
+                            report.error(
+                                "INVALID_POLL_TRIGGER",
+                                "trigger.source.cursorQueryParam",
+                                id,
+                                "cursorPath requires source.cursorQueryParam on http_request polls.",
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(max) = trigger.extra.get("maxItemsPerPoll")
+                && safe_integer_value(max).is_none_or(|n| !(1..=100).contains(&n))
+            {
+                report.error(
+                    "INVALID_POLL_TRIGGER",
+                    "trigger.maxItemsPerPoll",
+                    id,
+                    "maxItemsPerPoll must be an integer between 1 and 100.",
+                );
+            }
+        }
+        TriggerType::Form => {
+            if let Some(mode) = trigger.extra.get("authMode")
+                && !matches!(mode.as_str(), Some("public_signed" | "authenticated"))
+            {
+                report.error(
+                    "INVALID_FORM_TRIGGER",
+                    "trigger.authMode",
+                    id,
+                    "authMode must be public_signed or authenticated.",
+                );
+            }
+            if let Some(title) = trigger.extra.get("title")
+                && title
+                    .as_str()
+                    .is_none_or(|s| !(1..=160).contains(&s.chars().count()))
+            {
+                report.error(
+                    "INVALID_FORM_TRIGGER",
+                    "trigger.title",
+                    id,
+                    "Form title must be 1..=160 characters.",
+                );
+            }
+            if let Some(label) = trigger.extra.get("submitLabel")
+                && label
+                    .as_str()
+                    .is_none_or(|s| !(1..=80).contains(&s.chars().count()))
+            {
+                report.error(
+                    "INVALID_FORM_TRIGGER",
+                    "trigger.submitLabel",
+                    id,
+                    "submitLabel must be 1..=80 characters.",
+                );
+            }
+            if let Some(fields_val) = trigger.extra.get("fields") {
+                match fields_val.as_array() {
+                    Some(fields) if (1..=50).contains(&fields.len()) => {
+                        let mut seen = BTreeSet::new();
+                        for (idx, field) in fields.iter().enumerate() {
+                            let fpath = format!("trigger.fields[{idx}]");
+                            let Some(obj) = field.as_object() else {
+                                report.error(
+                                    "INVALID_FORM_TRIGGER",
+                                    &fpath,
+                                    id,
+                                    "Form field must be an object.",
+                                );
+                                continue;
+                            };
+                            let Some(name) = obj.get("name").and_then(Value::as_str) else {
+                                report.error(
+                                    "INVALID_FORM_TRIGGER",
+                                    &fpath,
+                                    id,
+                                    "Form field requires a safe name.",
+                                );
+                                continue;
+                            };
+                            if !valid_ident_segment(name) || !seen.insert(name) {
+                                report.error(
+                                    "INVALID_FORM_TRIGGER",
+                                    &fpath,
+                                    id,
+                                    "Form field names must be unique safe identifiers.",
+                                );
+                            }
+                            if obj
+                                .get("label")
+                                .and_then(Value::as_str)
+                                .is_none_or(|s| !(1..=120).contains(&s.chars().count()))
+                            {
+                                report.error(
+                                    "INVALID_FORM_TRIGGER",
+                                    &fpath,
+                                    id,
+                                    "Form field requires a 1..=120 character label.",
+                                );
+                            }
+                            let kind = obj.get("type").and_then(Value::as_str);
+                            if !matches!(
+                                kind,
+                                Some(
+                                    "string"
+                                        | "number"
+                                        | "integer"
+                                        | "boolean"
+                                        | "email"
+                                        | "select"
+                                        | "textarea"
+                                )
+                            ) {
+                                report.error(
+                                    "INVALID_FORM_TRIGGER",
+                                    &fpath,
+                                    id,
+                                    "Unsupported form field type.",
+                                );
+                            }
+                            if obj.get("required").is_some_and(|v| !v.is_boolean()) {
+                                report.error(
+                                    "INVALID_FORM_TRIGGER",
+                                    &fpath,
+                                    id,
+                                    "Form field required flag must be boolean.",
+                                );
+                            }
+                            if kind == Some("select") {
+                                let valid_opts = obj
+                                    .get("options")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|opts| {
+                                        (1..=50).contains(&opts.len())
+                                            && opts.iter().all(|o| {
+                                                o.as_str().is_some_and(|s| {
+                                                    (1..=120).contains(&s.chars().count())
+                                                })
+                                            })
+                                    });
+                                if !valid_opts {
+                                    report.error(
+                                        "INVALID_FORM_TRIGGER",
+                                        &fpath,
+                                        id,
+                                        "Select form field requires 1..=50 non-empty options.",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    _ => report.error(
+                        "INVALID_FORM_TRIGGER",
+                        "trigger.fields",
+                        id,
+                        "Form fields must be a non-empty array of at most 50 fields.",
+                    ),
+                }
+            }
+            if trigger.extra.get("fields").is_none() && trigger.extra.get("inputSchema").is_none() {
+                report.error(
+                    "INVALID_FORM_TRIGGER",
+                    "trigger",
+                    id,
+                    "Form trigger requires fields or inputSchema.",
+                );
+            }
+            if let Some(schema) = trigger.extra.get("inputSchema")
+                && !valid_form_input_schema(schema, 0)
+            {
+                report.error(
+                    "INVALID_FORM_TRIGGER",
+                    "trigger.inputSchema",
+                    id,
+                    "Form inputSchema must be a valid constrained JSON object schema.",
+                );
+            }
+        }
+        TriggerType::Chat => {
+            if let Some(mode) = trigger.extra.get("authMode")
+                && !matches!(mode.as_str(), Some("public_signed" | "authenticated"))
+            {
+                report.error(
+                    "INVALID_CHAT_TRIGGER",
+                    "trigger.authMode",
+                    id,
+                    "authMode must be public_signed or authenticated.",
+                );
+            }
+            if let Some(sk) = trigger.extra.get("sessionKeyPath")
+                && sk.as_str().is_none_or(|s| !safe_trigger_path(s))
+            {
+                report.error(
+                    "INVALID_CHAT_TRIGGER",
+                    "trigger.sessionKeyPath",
+                    id,
+                    "sessionKeyPath must be a safe dot path.",
+                );
+            }
+            if let Some(msg) = trigger.extra.get("welcomeMessage")
+                && msg
+                    .as_str()
+                    .is_none_or(|s| !(1..=500).contains(&s.chars().count()))
+            {
+                report.error(
+                    "INVALID_CHAT_TRIGGER",
+                    "trigger.welcomeMessage",
+                    id,
+                    "welcomeMessage must be 1..=500 characters.",
+                );
+            }
+            if let Some(max) = trigger.extra.get("maxMessageBytes")
+                && safe_integer_value(max).is_none_or(|n| !(64..=65_536).contains(&n))
+            {
+                report.error(
+                    "INVALID_CHAT_TRIGGER",
+                    "trigger.maxMessageBytes",
+                    id,
+                    "maxMessageBytes must be an integer between 64 and 65536.",
+                );
+            }
+        }
+        _ => {}
     }
 }
 
@@ -654,11 +2002,49 @@ fn matches_type(value: &Value, kind: &str) -> bool {
     }
 }
 
+fn contains_runtime_template(value: &Value, depth: usize) -> bool {
+    if depth > MAX_SCHEMA_DEPTH {
+        return true;
+    }
+    match value {
+        Value::Object(map) => {
+            map.contains_key("$expr")
+                || map.contains_key("$secretRef")
+                || map
+                    .values()
+                    .any(|child| contains_runtime_template(child, depth + 1))
+        }
+        Value::Array(items) => items
+            .iter()
+            .any(|item| contains_runtime_template(item, depth + 1)),
+        _ => false,
+    }
+}
+
+pub fn validate_static_tool_arguments(args: &Value, input_schema: &Value) -> bool {
+    !contains_runtime_template(args, 0) && matches_schema_opts(args, input_schema, 0, false)
+}
+
+fn static_arguments_match(args: Option<&Value>, entry: &Value) -> bool {
+    let schema = entry.get("inputSchema").unwrap_or(entry);
+    let empty = Value::Object(serde_json::Map::new());
+    matches_schema_opts(args.unwrap_or(&empty), schema, 0, false)
+}
+
 fn matches_schema(value: &Value, schema: &Value, depth: usize) -> bool {
+    matches_schema_opts(value, schema, depth, true)
+}
+
+fn matches_schema_opts(
+    value: &Value,
+    schema: &Value,
+    depth: usize,
+    allow_runtime_templates: bool,
+) -> bool {
     if depth > MAX_SCHEMA_DEPTH {
         return false;
     }
-    if runtime_value(value) {
+    if allow_runtime_templates && runtime_value(value) {
         return true;
     }
     if let Value::Bool(allowed) = schema {
@@ -696,11 +2082,53 @@ fn matches_schema(value: &Value, schema: &Value, depth: usize) -> bool {
         return false;
     }
     match value {
-        Value::Array(items) => fields.get("items").is_none_or(|sub| {
-            items
-                .iter()
-                .all(|item| matches_schema(item, sub, depth + 1))
-        }),
+        Value::String(s) => {
+            let len = s.chars().count() as i64;
+            if let Some(min_len) = fields.get("minLength").and_then(safe_integer_value)
+                && len < min_len
+            {
+                return false;
+            }
+            if let Some(max_len) = fields.get("maxLength").and_then(safe_integer_value)
+                && len > max_len
+            {
+                return false;
+            }
+            true
+        }
+        Value::Number(num) => {
+            if let Some(x) = num.as_f64() {
+                if let Some(min) = fields.get("minimum").and_then(Value::as_f64)
+                    && x < min
+                {
+                    return false;
+                }
+                if let Some(max) = fields.get("maximum").and_then(Value::as_f64)
+                    && x > max
+                {
+                    return false;
+                }
+            }
+            true
+        }
+        Value::Array(items) => {
+            let len = items.len() as i64;
+            if let Some(min_items) = fields.get("minItems").and_then(safe_integer_value)
+                && len < min_items
+            {
+                return false;
+            }
+            if let Some(max_items) = fields.get("maxItems").and_then(safe_integer_value)
+                && len > max_items
+            {
+                return false;
+            }
+            fields.get("items").is_none_or(|sub| {
+                items
+                    .iter()
+                    .all(|item| matches_schema_opts(item, sub, depth + 1, allow_runtime_templates))
+            })
+        }
         Value::Object(object) => {
             if let Some(required) = fields.get("required")
                 && !required.as_array().is_some_and(|names| {
@@ -713,12 +2141,14 @@ fn matches_schema(value: &Value, schema: &Value, depth: usize) -> bool {
             }
             object.iter().all(|(key, child)| {
                 if let Some(sub) = schema["properties"].get(key) {
-                    return matches_schema(child, sub, depth + 1);
+                    return matches_schema_opts(child, sub, depth + 1, allow_runtime_templates);
                 }
                 match fields.get("additionalProperties") {
                     None => true,
                     Some(Value::Bool(allowed)) => *allowed,
-                    Some(sub) => matches_schema(child, sub, depth + 1),
+                    Some(sub) => {
+                        matches_schema_opts(child, sub, depth + 1, allow_runtime_templates)
+                    }
                 }
             })
         }
@@ -989,5 +2419,841 @@ mod tests {
             Some(&json!({"$expr":"vars.input"})),
             &schema
         ));
+    }
+
+    #[test]
+    fn poll_form_and_chat_trigger_validation() {
+        let hash = format!("sha256:{}", "a".repeat(64));
+        let wrap = |trigger: Value| {
+            json!({
+                "schema": "archway.flows.definition.v1",
+                "slug": "trigger-check",
+                "title": "Trigger Check",
+                "tenant": {"connectProfileSlug": "store-primary"},
+                "trigger": trigger,
+                "nodes": [{"id": "done", "type": "noop"}],
+                "edges": [{"from": "start", "port": "out", "to": "done"}]
+            })
+        };
+        let valid_poll_connect = wrap(json!({
+            "id": "start",
+            "type": "poll",
+            "intervalSec": 60,
+            "source": {
+                "kind": "connect_tool",
+                "tool": "stripe_list_disputes",
+                "schemaHash": hash,
+                "cursorParam": "starting_after",
+                "sideEffects": "none"
+            },
+            "itemsPath": "disputes",
+            "cursorPath": "next_cursor",
+            "dedupeKeyPath": "dispute_id",
+            "maxItemsPerPoll": 25
+        }));
+        assert!(validate_flow_value(&valid_poll_connect).valid);
+
+        let valid_poll_http = wrap(json!({
+            "id": "start",
+            "type": "poll",
+            "cron": "*/5 * * * *",
+            "source": {
+                "kind": "http_request",
+                "method": "GET",
+                "url": "https://api.example.com/events",
+                "headers": {"Authorization": {"$secretRef": "vault:api/token"}},
+                "cursorQueryParam": "after"
+            },
+            "itemsPath": "$",
+            "dedupeKeyPath": "id"
+        }));
+        assert!(validate_flow_value(&valid_poll_http).valid);
+
+        let invalid_poll_both = wrap(json!({
+            "id": "start",
+            "type": "poll",
+            "cron": "*/5 * * * *",
+            "intervalSec": 60,
+            "source": {"kind": "http_request", "method": "POST", "url": "https://api.example.com/events"},
+            "itemsPath": "items",
+            "dedupeKeyPath": "id"
+        }));
+        let report = validate_flow_value(&invalid_poll_both);
+        assert!(!report.valid);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.code == "INVALID_POLL_TRIGGER")
+        );
+
+        let valid_form = wrap(json!({
+            "id": "start",
+            "type": "form",
+            "authMode": "public_signed",
+            "title": "Support Intake",
+            "submitLabel": "Send",
+            "fields": [
+                {"name": "email", "label": "Email", "type": "email", "required": true},
+                {"name": "tier", "label": "Tier", "type": "select", "options": ["standard", "vip"]}
+            ],
+            "inputSchema": {"type": "object", "properties": {"email": {"type": "string"}}}
+        }));
+        assert!(validate_flow_value(&valid_form).valid);
+
+        let invalid_form = wrap(json!({
+            "id": "start",
+            "type": "form",
+            "authMode": "open",
+            "fields": [{"name": "tier", "label": "Tier", "type": "select", "options": []}]
+        }));
+        let form_report = validate_flow_value(&invalid_form);
+        assert!(!form_report.valid);
+        assert!(
+            form_report
+                .errors
+                .iter()
+                .any(|e| e.code == "INVALID_FORM_TRIGGER")
+        );
+
+        let valid_chat = wrap(json!({
+            "id": "start",
+            "type": "chat",
+            "authMode": "authenticated",
+            "sessionKeyPath": "metadata.session_id",
+            "welcomeMessage": "How can I help?",
+            "maxMessageBytes": 4096
+        }));
+        assert!(validate_flow_value(&valid_chat).valid);
+
+        let invalid_chat = wrap(json!({
+            "id": "start",
+            "type": "chat",
+            "maxMessageBytes": 16
+        }));
+        let chat_report = validate_flow_value(&invalid_chat);
+        assert!(!chat_report.valid);
+        assert!(
+            chat_report
+                .errors
+                .iter()
+                .any(|e| e.code == "INVALID_CHAT_TRIGGER")
+        );
+
+        // Strict 5-field cron rejection (blank, 6-field, */0) and forbidden HTTP poll headers
+        for bad_cron in [
+            "     ",
+            "* * * * * *",
+            "*/0 * * * *",
+            "60 * * * *",
+            "*/5 * *",
+        ] {
+            let bad = wrap(json!({
+                "id": "start",
+                "type": "poll",
+                "cron": bad_cron,
+                "source": {"kind": "http_request", "method": "GET", "url": "https://api.example.com/events"},
+                "itemsPath": "$",
+                "dedupeKeyPath": "id"
+            }));
+            let rep = validate_flow_value(&bad);
+            assert!(!rep.valid, "expected cron {bad_cron:?} to fail");
+            assert!(
+                rep.errors
+                    .iter()
+                    .any(|e| e.code == "INVALID_FIELD" && e.path == "trigger.cron"),
+                "unexpected errors for {bad_cron:?}: {:?}",
+                rep.errors
+            );
+        }
+        for bad_header in ["Host", "X-Forwarded-For", "Transfer-Encoding", "Connection"] {
+            let bad = wrap(json!({
+                "id": "start",
+                "type": "poll",
+                "intervalSec": 60,
+                "source": {
+                    "kind": "http_request",
+                    "method": "GET",
+                    "url": "https://api.example.com/events",
+                    "headers": { bad_header: "injected" }
+                },
+                "itemsPath": "$",
+                "dedupeKeyPath": "id"
+            }));
+            let rep = validate_flow_value(&bad);
+            assert!(!rep.valid, "expected header {bad_header} to fail");
+            assert!(rep.errors.iter().any(|e| e.code == "INVALID_POLL_TRIGGER"));
+        }
+
+        // UTF-8 URL length cap
+        let long_utf8_url = format!("https://api.example.com/{}", "é".repeat(1100));
+        assert!(
+            !validate_flow_value(&wrap(json!({
+                "id": "start",
+                "type": "poll",
+                "intervalSec": 60,
+                "source": {"kind": "http_request", "method": "GET", "url": long_utf8_url},
+                "itemsPath": "$",
+                "dedupeKeyPath": "id"
+            })))
+            .valid
+        );
+
+        // Strict Connect tool validation on poll connect_tool source (including minimum/maximum and outputSchema array checks)
+        let tool_desc = json!({
+            "name": "stripe_list_disputes",
+            "description": "List Stripe disputes",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "starting_after": {"type": "string"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+                },
+                "additionalProperties": false
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "disputes": {
+                        "type": "array",
+                        "items": {"type": "object", "properties": {"id": {"type": "string"}}, "additionalProperties": false}
+                    },
+                    "next_cursor": {"type": "string"}
+                },
+                "additionalProperties": false
+            },
+            "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true}
+        });
+        let real_hash = canonical::tool_digest(&tool_desc).unwrap();
+        let mut schemas = BTreeMap::new();
+        schemas.insert("stripe_list_disputes".to_owned(), tool_desc);
+        let opts = ValidateOptions {
+            strict_tools: true,
+            ..ValidateOptions::default()
+        };
+
+        let good_strict_poll = wrap(json!({
+            "id": "start",
+            "type": "poll",
+            "intervalSec": 60,
+            "source": {
+                "kind": "connect_tool",
+                "tool": "stripe_list_disputes",
+                "schemaHash": real_hash,
+                "args": {"limit": 25},
+                "sideEffects": "none"
+            },
+            "itemsPath": "disputes",
+            "dedupeKeyPath": "id"
+        }));
+        assert!(validate_flow_with_schemas_opts(&good_strict_poll, &schemas, opts).valid);
+
+        let bad_min_poll = wrap(json!({
+            "id": "start",
+            "type": "poll",
+            "intervalSec": 60,
+            "source": {
+                "kind": "connect_tool",
+                "tool": "stripe_list_disputes",
+                "schemaHash": real_hash,
+                "args": {"limit": 0},
+                "sideEffects": "none"
+            },
+            "itemsPath": "disputes",
+            "dedupeKeyPath": "id"
+        }));
+        let bad_min_rep = validate_flow_with_schemas_opts(&bad_min_poll, &schemas, opts);
+        assert!(
+            bad_min_rep
+                .errors
+                .iter()
+                .any(|e| e.code == "INVALID_ARGUMENTS")
+        );
+
+        // Static poll args reject minLength/maxLength violations and $expr/$secretRef templates
+        let slack_desc = json!({
+            "name": "slack_list_channel_messages",
+            "description": "List Slack channel messages",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "channel": {"type": "string", "minLength": 1, "maxLength": 64},
+                    "cursor": {"type": "string"}
+                },
+                "required": ["channel"],
+                "additionalProperties": false
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "messages": {
+                        "type": "array",
+                        "items": {"type": "object", "properties": {"ts": {"type": "string"}}, "additionalProperties": false}
+                    },
+                    "next_cursor": {"type": "string"}
+                },
+                "additionalProperties": false
+            },
+            "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true}
+        });
+        let single_order_desc = json!({
+            "name": "shopify_get_order",
+            "description": "Fetch a single Shopify order",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"order_id": {"type": "string", "minLength": 1}},
+                "required": ["order_id"],
+                "additionalProperties": false
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {"order_id": {"type": "string"}},
+                "additionalProperties": false
+            },
+            "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true}
+        });
+        let slack_hash = canonical::tool_digest(&slack_desc).unwrap();
+        let single_order_hash = canonical::tool_digest(&single_order_desc).unwrap();
+        let mut slack_schemas = schemas.clone();
+        slack_schemas.insert("slack_list_channel_messages".to_owned(), slack_desc);
+        slack_schemas.insert("shopify_get_order".to_owned(), single_order_desc);
+        // cursorParam colliding with static arg or required param rejected
+        let colliding_cursor_poll = wrap(json!({
+            "id": "start",
+            "type": "poll",
+            "intervalSec": 60,
+            "source": {
+                "kind": "connect_tool",
+                "tool": "slack_list_channel_messages",
+                "schemaHash": slack_hash,
+                "args": {"channel": "#ops"},
+                "cursorParam": "channel",
+                "sideEffects": "none"
+            },
+            "itemsPath": "messages",
+            "cursorPath": "next_cursor",
+            "dedupeKeyPath": "ts"
+        }));
+        assert!(
+            validate_flow_with_schemas_opts(&colliding_cursor_poll, &slack_schemas, opts)
+                .errors
+                .iter()
+                .any(|e| e.code == "INVALID_POLL_TRIGGER" && e.path == "trigger.source.cursorParam")
+        );
+        // Single-record outputSchema rejected for polling
+        let single_obj_poll = wrap(json!({
+            "id": "start",
+            "type": "poll",
+            "intervalSec": 60,
+            "source": {
+                "kind": "connect_tool",
+                "tool": "shopify_get_order",
+                "schemaHash": single_order_hash,
+                "args": {"order_id": "ord_1"},
+                "sideEffects": "none"
+            },
+            "itemsPath": "orders",
+            "dedupeKeyPath": "order_id"
+        }));
+        assert!(
+            validate_flow_with_schemas_opts(&single_obj_poll, &slack_schemas, opts)
+                .errors
+                .iter()
+                .any(|e| e.code == "INVALID_POLL_TRIGGER" && e.path == "trigger.itemsPath")
+        );
+        // Duplicate case-insensitive and reserved prototype HTTP poll headers rejected
+        for bad_headers in [
+            json!({"X-Account": "a", "x-account": "b"}),
+            json!({"__PROTO__": "a"}),
+            json!({"CONSTRUCTOR": "a"}),
+        ] {
+            let bad_hdr_poll = wrap(json!({
+                "id": "start",
+                "type": "poll",
+                "intervalSec": 60,
+                "source": {
+                    "kind": "http_request",
+                    "method": "GET",
+                    "url": "https://api.example.com/events",
+                    "headers": bad_headers
+                },
+                "itemsPath": "$",
+                "dedupeKeyPath": "id"
+            }));
+            assert!(
+                validate_flow_value(&bad_hdr_poll)
+                    .errors
+                    .iter()
+                    .any(|e| e.code == "INVALID_POLL_TRIGGER" && e.path == "trigger.source.headers"),
+                "expected header rejection for {bad_headers}"
+            );
+        }
+
+        // Prefixed $secretRef HTTP poll header accepted for allowlisted prefixes and rejected for unsupported prefix
+        let valid_prefixed_http_poll = wrap(json!({
+            "id": "start",
+            "type": "poll",
+            "intervalSec": 60,
+            "source": {
+                "kind": "http_request",
+                "method": "GET",
+                "url": "https://api.example.com/events",
+                "headers": {"Authorization": {"$secretRef": "vault:poller/token", "prefix": "Bearer "}}
+            },
+            "itemsPath": "$",
+            "dedupeKeyPath": "id"
+        }));
+        assert!(validate_flow_value(&valid_prefixed_http_poll).valid);
+        let bad_prefix_http_poll = wrap(json!({
+            "id": "start",
+            "type": "poll",
+            "intervalSec": 60,
+            "source": {
+                "kind": "http_request",
+                "method": "GET",
+                "url": "https://api.example.com/events",
+                "headers": {"Authorization": {"$secretRef": "vault:poller/token", "prefix": "Custom "}}
+            },
+            "itemsPath": "$",
+            "dedupeKeyPath": "id"
+        }));
+        assert!(!validate_flow_value(&bad_prefix_http_poll).valid);
+
+        // Schema-valued additionalProperties, contradictory const+enum cursor, and empty scalar output constraints enforced
+        let weird_tool_desc = json!({
+            "name": "weird_poll_tool",
+            "description": "Tests schema-valued additionalProperties, contradictory const+enum, and empty scalars",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bad_enum_cursor": {"enum": [1, 2]},
+                    "contradictory_cursor": {"const": "a", "enum": ["b"]}
+                },
+                "additionalProperties": {"type": "integer"}
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "str_enum": {"enum": ["a", "b"]},
+                    "empty_const_cursor": {"const": ""},
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "string"},
+                                "flag": {"enum": [true, false]},
+                                "empty_enum": {"enum": [""]}
+                            },
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "additionalProperties": false
+            },
+            "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true}
+        });
+        let weird_hash = canonical::tool_digest(&weird_tool_desc).unwrap();
+        let mut weird_schemas = schemas.clone();
+        weird_schemas.insert("weird_poll_tool".to_owned(), weird_tool_desc);
+        for (bad_cursor, bad_items, bad_dedupe, bad_cursor_out, expected_path) in [
+            (
+                Some("extra_int_cursor"),
+                "items",
+                "id",
+                None,
+                "trigger.source.cursorParam",
+            ),
+            (
+                Some("bad_enum_cursor"),
+                "items",
+                "id",
+                None,
+                "trigger.source.cursorParam",
+            ),
+            (
+                Some("contradictory_cursor"),
+                "items",
+                "id",
+                None,
+                "trigger.source.cursorParam",
+            ),
+            (None, "str_enum", "id", None, "trigger.itemsPath"),
+            (None, "items", "flag", None, "trigger.dedupeKeyPath"),
+            (None, "items", "empty_enum", None, "trigger.dedupeKeyPath"),
+            (
+                None,
+                "items",
+                "id",
+                Some("empty_const_cursor"),
+                "trigger.cursorPath",
+            ),
+        ] {
+            let mut src = json!({
+                "kind": "connect_tool",
+                "tool": "weird_poll_tool",
+                "schemaHash": weird_hash,
+                "sideEffects": "none"
+            });
+            if let Some(cp) = bad_cursor {
+                src["cursorParam"] = json!(cp);
+            }
+            let mut trig = json!({
+                "id": "start",
+                "type": "poll",
+                "intervalSec": 60,
+                "source": src,
+                "itemsPath": bad_items,
+                "dedupeKeyPath": bad_dedupe
+            });
+            if let Some(co) = bad_cursor_out {
+                trig["cursorPath"] = json!(co);
+            }
+            let weird_poll = wrap(trig);
+            let rep = validate_flow_with_schemas_opts(&weird_poll, &weird_schemas, opts);
+            assert!(
+                rep.errors
+                    .iter()
+                    .any(|e| e.code == "INVALID_POLL_TRIGGER" && e.path == expected_path),
+                "expected INVALID_POLL_TRIGGER at {expected_path}, got {:?}",
+                rep.errors
+            );
+        }
+
+        let contradictory_addl_desc = json!({
+            "name": "contradictory_addl_tool",
+            "description": "Rejects contradictory const+enum in additionalProperties",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": {"const": "a", "enum": ["b"]}
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {"id": {"type": "string"}},
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "additionalProperties": false
+            },
+            "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true}
+        });
+        let contradictory_addl_hash = canonical::tool_digest(&contradictory_addl_desc).unwrap();
+        let mut contradictory_addl_schemas = schemas.clone();
+        contradictory_addl_schemas.insert(
+            "contradictory_addl_tool".to_owned(),
+            contradictory_addl_desc,
+        );
+        let contradictory_addl_poll = wrap(json!({
+            "id": "start",
+            "type": "poll",
+            "intervalSec": 60,
+            "source": {
+                "kind": "connect_tool",
+                "tool": "contradictory_addl_tool",
+                "schemaHash": contradictory_addl_hash,
+                "cursorParam": "extra_cursor",
+                "sideEffects": "none"
+            },
+            "itemsPath": "items",
+            "dedupeKeyPath": "id"
+        }));
+        let contradictory_addl_rep = validate_flow_with_schemas_opts(
+            &contradictory_addl_poll,
+            &contradictory_addl_schemas,
+            opts,
+        );
+        assert!(
+            contradictory_addl_rep.errors.iter().any(|e| {
+                e.code == "INVALID_POLL_TRIGGER" && e.path == "trigger.source.cursorParam"
+            }),
+            "expected INVALID_POLL_TRIGGER at trigger.source.cursorParam, got {:?}",
+            contradictory_addl_rep.errors
+        );
+        for bad_args in [
+            json!({"channel": ""}),
+            json!({"channel": "c".repeat(65)}),
+            json!({"channel": {"$expr": "vars.ch"}}),
+            json!({"channel": {"$secretRef": "vault:slack/ch"}}),
+        ] {
+            let bad_poll = wrap(json!({
+                "id": "start",
+                "type": "poll",
+                "intervalSec": 60,
+                "source": {
+                    "kind": "connect_tool",
+                    "tool": "slack_list_channel_messages",
+                    "schemaHash": slack_hash,
+                    "args": bad_args,
+                    "sideEffects": "none"
+                },
+                "itemsPath": "messages",
+                "dedupeKeyPath": "ts"
+            }));
+            assert!(
+                validate_flow_with_schemas_opts(&bad_poll, &slack_schemas, opts)
+                    .errors
+                    .iter()
+                    .any(|e| e.code == "INVALID_ARGUMENTS"),
+                "expected INVALID_ARGUMENTS for {bad_args}"
+            );
+        }
+        // $expr inside poll source.args is rejected even without supplied schemas
+        assert!(
+            validate_flow_value(&wrap(json!({
+                "id": "start",
+                "type": "poll",
+                "intervalSec": 60,
+                "source": {
+                    "kind": "connect_tool",
+                    "tool": "slack_list_channel_messages",
+                    "schemaHash": slack_hash,
+                    "args": {"channel": {"$expr": "vars.ch"}},
+                    "sideEffects": "none"
+                },
+                "itemsPath": "messages",
+                "dedupeKeyPath": "ts"
+            })))
+            .errors
+            .iter()
+            .any(|e| e.code == "INVALID_ARGUMENTS")
+        );
+
+        let bad_hash_poll = wrap(json!({
+            "id": "start",
+            "type": "poll",
+            "intervalSec": 60,
+            "source": {
+                "kind": "connect_tool",
+                "tool": "stripe_list_disputes",
+                "schemaHash": hash,
+                "sideEffects": "none"
+            },
+            "itemsPath": "disputes",
+            "dedupeKeyPath": "id"
+        }));
+        assert!(
+            validate_flow_with_schemas_opts(&bad_hash_poll, &schemas, opts)
+                .errors
+                .iter()
+                .any(|e| e.code == "SCHEMA_HASH_MISMATCH")
+        );
+
+        let unknown_tool_poll = wrap(json!({
+            "id": "start",
+            "type": "poll",
+            "intervalSec": 60,
+            "source": {
+                "kind": "connect_tool",
+                "tool": "missing_tool",
+                "schemaHash": hash,
+                "sideEffects": "none"
+            },
+            "itemsPath": "items",
+            "dedupeKeyPath": "id"
+        }));
+        assert!(
+            validate_flow_with_schemas_opts(&unknown_tool_poll, &schemas, opts)
+                .errors
+                .iter()
+                .any(|e| e.code == "UNKNOWN_TOOL")
+        );
+
+        // Form requires fields or constrained inputSchema; date-time/uuid/uri allowed, unsupported format and open object rejected
+        assert!(!validate_flow_value(&wrap(json!({"id": "start", "type": "form"}))).valid);
+        assert!(
+            !validate_flow_value(&wrap(json!({
+                "id": "start",
+                "type": "form",
+                "inputSchema": {"type": "object"}
+            })))
+            .valid
+        );
+        assert!(
+            !validate_flow_value(&wrap(json!({
+                "id": "start",
+                "type": "form",
+                "inputSchema": {"type": "object", "properties": {"a": {"type": "string", "format": "email"}}}
+            })))
+            .valid
+        );
+        assert!(
+            validate_flow_value(&wrap(json!({
+                "id": "start",
+                "type": "form",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"requestId": {"type": "string", "format": "uuid"}},
+                    "required": ["requestId"],
+                    "additionalProperties": false
+                }
+            })))
+            .valid
+        );
+        // Reject malformed enum/const/bounds/contradictory required in form inputSchema
+        for bad_schema in [
+            json!({"type": "object", "properties": {"a": {"type": "string", "enum": "not-array"}}}),
+            json!({"type": "object", "properties": {"a": {"type": "string", "enum": []}}}),
+            json!({"type": "object", "properties": {"a": {"type": "integer", "enum": ["wrong"]}}}),
+            json!({"type": "object", "properties": {"a": {"type": "integer", "minimum": 5, "const": 4}}}),
+            json!({"type": "object", "properties": {"a": {"type": "integer", "minimum": 5, "enum": [4]}}}),
+            json!({"type": "object", "properties": {"a": {"type": "string", "minLength": 5, "const": "ab"}}}),
+            json!({"type": "object", "properties": {"a": {"type": "string", "enum": ["x"], "const": "y"}}, "required": ["a"]}),
+            json!({"type": "object", "properties": {"a": {"type": "integer", "minimum": 5, "maximum": 2}}}),
+            json!({"type": "object", "properties": {"a": {"type": "string"}}, "required": ["missing"], "additionalProperties": false}),
+            json!({"type": "object", "properties": {"a": {"type": "string", "pattern": "^(a+)+$"}}}),
+        ] {
+            assert!(
+                !validate_flow_value(&wrap(json!({
+                    "id": "start",
+                    "type": "form",
+                    "inputSchema": bad_schema
+                })))
+                .valid,
+                "expected bad inputSchema to fail: {bad_schema}"
+            );
+        }
+        assert!(
+            validate_flow_value(&wrap(json!({
+                "id": "start",
+                "type": "form",
+                "inputSchema": {"type": "object", "properties": {"a": {"type": "string", "enum": ["x", "y"], "const": "y"}}, "required": ["a"]}
+            })))
+            .valid
+        );
+
+        // H11: mutating, unannotated, destructive, and unknown Connect tools rejected as poll sources
+        let mutating_desc = json!({
+            "name": "stripe_refund_charge",
+            "description": "Refund a charge",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+            "outputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+            "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true}
+        });
+        let unannotated_desc = json!({
+            "name": "custom_unannotated_tool",
+            "description": "No annotations",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+            "outputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+        });
+        let destructive_ro_desc = json!({
+            "name": "contradictory_ro_tool",
+            "description": "Claims readOnly and destructive",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+            "outputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+            "annotations": {"readOnlyHint": true, "destructiveHint": true}
+        });
+        let mutating_hash = canonical::tool_digest(&mutating_desc).unwrap();
+        let unannotated_hash = canonical::tool_digest(&unannotated_desc).unwrap();
+        let destructive_ro_hash = canonical::tool_digest(&destructive_ro_desc).unwrap();
+        let mut mutating_schemas = schemas.clone();
+        mutating_schemas.insert("stripe_refund_charge".to_owned(), mutating_desc);
+        mutating_schemas.insert("custom_unannotated_tool".to_owned(), unannotated_desc);
+        mutating_schemas.insert("contradictory_ro_tool".to_owned(), destructive_ro_desc);
+        for (tool_name, tool_pin) in [
+            ("stripe_refund_charge", mutating_hash.as_str()),
+            ("custom_unannotated_tool", unannotated_hash.as_str()),
+            ("contradictory_ro_tool", destructive_ro_hash.as_str()),
+        ] {
+            let bad_poll = wrap(json!({
+                "id": "start",
+                "type": "poll",
+                "intervalSec": 60,
+                "source": {
+                    "kind": "connect_tool",
+                    "tool": tool_name,
+                    "schemaHash": tool_pin,
+                    "sideEffects": "none"
+                },
+                "itemsPath": "items",
+                "dedupeKeyPath": "id"
+            }));
+            assert!(
+                validate_flow_with_schemas_opts(
+                    &bad_poll,
+                    &mutating_schemas,
+                    ValidateOptions::default()
+                )
+                .errors
+                .iter()
+                .any(|e| e.code == "INVALID_POLL_TRIGGER"),
+                "expected INVALID_POLL_TRIGGER for {tool_name}"
+            );
+        }
+        let non_strict_unknown_poll = wrap(json!({
+            "id": "start",
+            "type": "poll",
+            "intervalSec": 60,
+            "source": {
+                "kind": "connect_tool",
+                "tool": "unknown_poll_tool",
+                "schemaHash": mutating_hash,
+                "sideEffects": "none"
+            },
+            "itemsPath": "items",
+            "dedupeKeyPath": "id"
+        }));
+        assert!(
+            validate_flow_with_schemas_opts(
+                &non_strict_unknown_poll,
+                &mutating_schemas,
+                ValidateOptions::default()
+            )
+            .errors
+            .iter()
+            .any(|e| e.code == "UNKNOWN_TOOL")
+        );
+
+        // H9: cursorPath requires cursorParam / cursorQueryParam
+        assert!(
+            !validate_flow_value(&wrap(json!({
+                "id": "start",
+                "type": "poll",
+                "intervalSec": 60,
+                "source": {"kind": "connect_tool", "tool": "stripe_list_disputes", "schemaHash": hash, "sideEffects": "none"},
+                "itemsPath": "disputes",
+                "cursorPath": "next_cursor",
+                "dedupeKeyPath": "dispute_id"
+            })))
+            .valid
+        );
+        assert!(
+            !validate_flow_value(&wrap(json!({
+                "id": "start",
+                "type": "poll",
+                "intervalSec": 60,
+                "source": {"kind": "http_request", "method": "GET", "url": "https://api.example.com/events"},
+                "itemsPath": "items",
+                "cursorPath": "next_cursor",
+                "dedupeKeyPath": "id"
+            })))
+            .valid
+        );
+
+        // B3: Legacy schedule cron passes only with allow_legacy_triggers
+        let legacy_cron_flow = wrap(json!({
+            "id": "start",
+            "type": "schedule",
+            "cron": "0 9 * * MON-FRI",
+            "timezone": "UTC"
+        }));
+        assert!(!validate_flow_value(&legacy_cron_flow).valid);
+        assert!(
+            validate_flow_with_schemas_opts(
+                &legacy_cron_flow,
+                &BTreeMap::new(),
+                ValidateOptions {
+                    allow_legacy_triggers: true,
+                    ..ValidateOptions::default()
+                }
+            )
+            .valid
+        );
     }
 }

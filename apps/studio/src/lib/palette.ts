@@ -1,10 +1,12 @@
-import { BUILTIN_ESTATE_MANIFESTS, ExtensionRegistry, computeToolDigest, type ExtensionManifest, type JsonSchema, type PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
+import { BUILTIN_ESTATE_MANIFESTS, ExtensionRegistry, computeToolDigest, exportTop25ConnectTools, type ExtensionManifest, type JsonSchema, type PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
 import { ensureBrowserBuffer } from './browser-shims/ensure-buffer';
 import type { PaletteCategory, PaletteItem, StudioNode } from './types';
 ensureBrowserBuffer();
 
+const TOP25_TOOL_BY_NAME = new Map(exportTop25ConnectTools().map(tool => [tool.name, tool]));
+
 const core: [PaletteCategory, string, string][] = [
-  ['Triggers', 'manual', 'Manual trigger'], ['Triggers', 'webhook', 'Webhook trigger'], ['Triggers', 'schedule', 'Schedule trigger'], ['Triggers', 'connections_event', 'Connections event'], ['Triggers', 'subflow', 'Subflow trigger'], ['Triggers', 'mcp_tool', 'MCP tool trigger'],
+  ['Triggers', 'manual', 'Manual trigger'], ['Triggers', 'webhook', 'Webhook trigger'], ['Triggers', 'schedule', 'Schedule trigger'], ['Triggers', 'poll', 'Polling trigger'], ['Triggers', 'form', 'Form trigger'], ['Triggers', 'chat', 'Chat trigger'], ['Triggers', 'connections_event', 'Connections event'], ['Triggers', 'subflow', 'Subflow trigger'], ['Triggers', 'mcp_tool', 'MCP tool trigger'],
   ['Control flow', 'branch', 'Branch'], ['Control flow', 'switch', 'Switch'], ['Control flow', 'wait', 'Wait'], ['Control flow', 'hold_until', 'Hold until'], ['Control flow', 'for_each', 'For each'], ['Control flow', 'parallel', 'Parallel'], ['Control flow', 'merge', 'Merge'], ['Control flow', 'subflow', 'Run subflow'], ['Control flow', 'stop_and_error', 'Stop with error'], ['Control flow', 'noop', 'No operation'],
   ['Data shaping', 'transform', 'Transform'], ['Data shaping', 'split_out', 'Split out'], ['Data shaping', 'aggregate', 'Aggregate'], ['Data shaping', 'sort', 'Sort'], ['Data shaping', 'limit', 'Limit'], ['Data shaping', 'dedupe', 'Deduplicate'], ['Data shaping', 'compare_datasets', 'Compare datasets'],
   ['Governance', 'approval', 'Approval'], ['HTTP & webhooks', 'http_request', 'HTTP request'], ['HTTP & webhooks', 'respond_to_webhook', 'Respond to webhook'], ['AI & compute', 'agent', 'Agent'], ['AI & compute', 'code', 'Code'], ['AI & compute', 'cli', 'CLI'],
@@ -23,6 +25,30 @@ export function generateDefaultsFromSchema(schema: JsonSchema | undefined): unkn
   }
 }
 const coreDefaults: Record<string, Record<string, unknown>> = {
+  poll: {
+    intervalSec: 300,
+    source: {
+      kind: 'http_request',
+      method: 'GET',
+      url: 'https://api.example.com/events',
+      cursorQueryParam: 'after',
+    },
+    itemsPath: 'items',
+    cursorPath: 'next_cursor',
+    dedupeKeyPath: 'id',
+    maxItemsPerPoll: 50,
+  },
+  form: {
+    authMode: 'public_signed',
+    title: 'Intake form',
+    submitLabel: 'Submit',
+    fields: [{ name: 'summary', label: 'Summary', type: 'string', required: true }],
+  },
+  chat: {
+    authMode: 'public_signed',
+    welcomeMessage: 'How can I help?',
+    maxMessageBytes: 4096,
+  },
   branch: { condition: { op: 'exists', path: 'trigger.properties', value: true } },
   switch: {
     cases: [
@@ -112,6 +138,9 @@ export function buildNodePalette(manifests: readonly ExtensionManifest[] = BUILT
     }
   }
   for (const tool of connectTools) {
+    const digest = computeToolDigest(tool);
+    const curated = TOP25_TOOL_BY_NAME.get(tool.name);
+    const verifiedCurated = curated && curated.schemaHash === digest ? curated : undefined;
     items.push({
       id: `connect:${tool.name}`,
       title: tool.name,
@@ -120,9 +149,12 @@ export function buildNodePalette(manifests: readonly ExtensionManifest[] = BUILT
       type: 'connect_tool',
       inputSchema: tool.inputSchema,
       outputSchema: tool.outputSchema,
-      schemaHash: computeToolDigest(tool),
+      schemaHash: digest,
       toolName: tool.name,
-      sideEffects: 'non_idempotent',
+      sideEffects: verifiedCurated ? verifiedCurated.sideEffects : 'non_idempotent',
+      ...(verifiedCurated
+        ? { appSlug: verifiedCurated.connectorSlug, defaultRisk: verifiedCurated.defaultRisk, kind: verifiedCurated.kind }
+        : {}),
     });
   }
   return items;
@@ -131,6 +163,24 @@ export function filterNodePalette(items: readonly PaletteItem[], query = '', cat
   const search = query.trim().toLocaleLowerCase();
   return items.filter(item => (!category || category === 'All' || item.category === category) && (!search || `${item.title} ${item.description ?? ''} ${item.type} ${item.toolName ?? ''} ${item.appSlug ?? ''} ${item.category}`.toLocaleLowerCase().includes(search)));
 }
+export function buildTop25ConnectorPaletteItems(): PaletteItem[] {
+  return exportTop25ConnectTools().map(tool => ({
+    id: `top25:${tool.name}`,
+    title: tool.name,
+    description: tool.description,
+    category: 'Connect tools',
+    type: 'connect_tool',
+    inputSchema: tool.inputSchema,
+    outputSchema: tool.outputSchema,
+    schemaHash: tool.schemaHash,
+    appSlug: tool.connectorSlug,
+    toolName: tool.name,
+    sideEffects: tool.sideEffects,
+    defaultRisk: tool.defaultRisk,
+    kind: tool.kind,
+  }));
+}
+
 export function createNodeFromPaletteItem(item: PaletteItem, id: string): StudioNode {
   const defaults = generateDefaultsFromSchema(item.inputSchema);
   return {

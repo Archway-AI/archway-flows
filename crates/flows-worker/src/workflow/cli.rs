@@ -248,12 +248,12 @@ mod tests {
         ] {
             let node = json!({"id":"command","type":"cli","risk":risk,"runnerQueue":queue,
                 "idempotencyKey":{"$expr":"trigger.id"}});
-            assert_eq!(input(node).take_definition(true).err(), Some(code));
+            assert_eq!(input(node).take_definition(true, true).err(), Some(code));
         }
         let agent = json!({"id":"command","type":"agent","maxSteps":0,"allowedTools":["read"],
             "timeoutMs":1000,"outputSchema":{"type":"object"}});
         assert_eq!(
-            input(agent).take_definition(true).err(),
+            input(agent).take_definition(true, true).err(),
             Some("INVALID_AGENT")
         );
     }

@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use flows_kernel::canonical::tool_digest;
+use flows_kernel::{canonical::tool_digest, validate::validate_static_tool_arguments};
 use reqwest::header::HeaderValue;
 use rmcp::{
     ClientLifecycleMode, ClientServiceExt, RoleClient, ServiceExt,
@@ -39,6 +39,7 @@ pub enum ConnectError {
     ProfileUnconfigured,
     SchemaHashMismatch,
     ToolNotFound,
+    MutatingToolForbidden,
     InvalidArgs,
     Transport,
     Timeout,
@@ -51,6 +52,7 @@ impl ConnectError {
             Self::ProfileUnconfigured => "CONNECT_PROFILE_UNCONFIGURED",
             Self::SchemaHashMismatch => "SCHEMA_HASH_MISMATCH",
             Self::ToolNotFound => "TOOL_NOT_FOUND",
+            Self::MutatingToolForbidden => "POLL_MUTATING_TOOL_FORBIDDEN",
             Self::InvalidArgs => "INVALID_ARGS",
             Self::Transport => "CONNECT_TRANSPORT",
             Self::Timeout => "CONNECT_TIMEOUT",
@@ -64,6 +66,7 @@ impl ConnectError {
             Self::ProfileUnconfigured
                 | Self::SchemaHashMismatch
                 | Self::ToolNotFound
+                | Self::MutatingToolForbidden
                 | Self::InvalidArgs
         )
     }
@@ -177,7 +180,11 @@ struct Session {
 }
 
 enum ToolPin {
-    Digest(String),
+    Digest {
+        digest: String,
+        read_only: bool,
+        input_schema: Option<Value>,
+    },
     Invalid,
 }
 
@@ -187,11 +194,33 @@ struct Schema {
 }
 
 impl Schema {
-    fn verify(&self, name: &str, pin: &str) -> Result<(), ConnectError> {
+    fn verify(
+        &self,
+        name: &str,
+        pin: &str,
+        require_read_only: bool,
+        static_args: Option<&Value>,
+    ) -> Result<(), ConnectError> {
         match self.digests.get(name) {
             None => Err(ConnectError::ToolNotFound),
-            Some(ToolPin::Digest(digest)) if digest == pin => Ok(()),
-            Some(ToolPin::Digest(_) | ToolPin::Invalid) => Err(ConnectError::SchemaHashMismatch),
+            Some(ToolPin::Digest {
+                digest,
+                read_only,
+                input_schema,
+            }) if digest == pin => {
+                if require_read_only && !*read_only {
+                    return Err(ConnectError::MutatingToolForbidden);
+                }
+                if let (Some(args), Some(schema)) = (static_args, input_schema)
+                    && !validate_static_tool_arguments(args, schema)
+                {
+                    return Err(ConnectError::InvalidArgs);
+                }
+                Ok(())
+            }
+            Some(ToolPin::Digest { .. } | ToolPin::Invalid) => {
+                Err(ConnectError::SchemaHashMismatch)
+            }
         }
     }
 }
@@ -247,6 +276,7 @@ pub struct PreparedCall {
 
 enum CallMode<'a> {
     ReadOnly,
+    PollRead,
     Live { key: Option<&'a str> },
 }
 
@@ -303,6 +333,26 @@ impl ConnectClient {
         .await
     }
 
+    /// Durable polling always refreshes live MCP discovery and requires an explicit non-destructive read-only tool.
+    pub async fn prepare_poll_read(
+        &self,
+        org_id: &str,
+        connect_profile_slug: &str,
+        tool: &str,
+        pin: &str,
+        args: Value,
+    ) -> Result<PreparedCall, ConnectError> {
+        self.prepare_call(
+            org_id,
+            connect_profile_slug,
+            tool,
+            pin,
+            args,
+            CallMode::PollRead,
+        )
+        .await
+    }
+
     /// Always verify the live schema, including for writes without idempotency keys.
     pub async fn prepare(
         &self,
@@ -337,10 +387,13 @@ impl ConnectClient {
         let Value::Object(args) = args else {
             return Err(ConnectError::InvalidArgs);
         };
+        let static_args_check =
+            matches!(mode, CallMode::PollRead).then(|| Value::Object(args.clone()));
         let mut params = CallToolRequestParams::new(tool.to_owned()).with_arguments(args);
-        let (key, ttl) = match mode {
-            CallMode::ReadOnly => (None, self.schema_ttl),
-            CallMode::Live { key } => (key, Duration::ZERO),
+        let (key, ttl, require_read_only) = match mode {
+            CallMode::ReadOnly => (None, self.schema_ttl, false),
+            CallMode::PollRead => (None, Duration::ZERO, true),
+            CallMode::Live { key } => (key, Duration::ZERO, false),
         };
         if let Some(key) = key {
             if key.is_empty() || key.trim() != key || HeaderValue::from_str(key).is_err() {
@@ -372,7 +425,18 @@ impl ConnectClient {
             )
             .await
             .map_err(|_| ConnectError::Timeout)??;
-            let result = timeout_at(deadline, session.verify_pin(client, tool, pin, ttl)).await;
+            let result = timeout_at(
+                deadline,
+                session.verify_pin(
+                    client,
+                    tool,
+                    pin,
+                    ttl,
+                    require_read_only,
+                    static_args_check.as_ref(),
+                ),
+            )
+            .await;
             match result {
                 Ok(Ok(())) => {
                     return Ok(PreparedCall {
@@ -430,6 +494,8 @@ impl Session {
         name: &str,
         pin: &str,
         ttl: Duration,
+        require_read_only: bool,
+        static_args: Option<&Value>,
     ) -> Result<(), ConnectError> {
         let cache = if ttl.is_zero() {
             None
@@ -440,9 +506,16 @@ impl Session {
             }
             if let Some(schema) = cache.as_ref()
                 && schema.listed_at.elapsed() < ttl
-                && schema.verify(name, pin).is_ok()
             {
-                return Ok(());
+                match schema.verify(name, pin, require_read_only, static_args) {
+                    Ok(()) => return Ok(()),
+                    Err(
+                        err @ (ConnectError::MutatingToolForbidden | ConnectError::InvalidArgs),
+                    ) => {
+                        return Err(err);
+                    }
+                    Err(_) => {}
+                }
             }
             *cache = None;
             Some(cache)
@@ -461,10 +534,23 @@ impl Session {
             if ttl.is_zero() && tool.name != name {
                 continue;
             }
-            let pin = serde_json::to_value(&tool)
-                .ok()
-                .and_then(|value| tool_digest(&value).ok())
-                .map_or(ToolPin::Invalid, ToolPin::Digest);
+            let read_only = tool.annotations.as_ref().is_some_and(|a| {
+                a.read_only_hint == Some(true) && a.destructive_hint != Some(true)
+            });
+            let tool_json = serde_json::to_value(&tool).ok();
+            let input_schema = tool_json
+                .as_ref()
+                .and_then(|value| value.get("inputSchema"))
+                .filter(|v| v.is_object() || v.is_boolean())
+                .cloned();
+            let pin = tool_json
+                .as_ref()
+                .and_then(|value| tool_digest(value).ok())
+                .map_or(ToolPin::Invalid, |digest| ToolPin::Digest {
+                    digest,
+                    read_only,
+                    input_schema,
+                });
             digests
                 .entry(tool.name.into_owned())
                 .and_modify(|entry| *entry = ToolPin::Invalid)
@@ -474,7 +560,7 @@ impl Session {
             listed_at: Instant::now(),
             digests,
         };
-        let verified = schema.verify(name, pin);
+        let verified = schema.verify(name, pin, require_read_only, static_args);
         if let Some(mut cache) = cache {
             *cache = Some(schema);
         }

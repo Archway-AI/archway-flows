@@ -1,5 +1,5 @@
 import { scanRawSecrets } from '@archwayai/flows-config';
-import { getFlowTemplate } from '@archwayai/flows-extensions';
+import { getStudioTemplate } from './standalone-catalog';
 import type {
   DryRunSimulationResult,
   ExtensionManifest,
@@ -282,7 +282,7 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
       return [...items.values()];
     },
     async createFlowFromTemplate(templateSlug, newSlug, title) {
-      const template = getFlowTemplate(templateSlug);
+      const template = getStudioTemplate(templateSlug);
       if (!template) throw new Error(`Unknown template "${templateSlug}"`);
       const cloned = structuredClone(template.definition) as StudioFlow;
       cloned.slug = newSlug;

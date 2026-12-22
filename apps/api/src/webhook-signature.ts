@@ -57,6 +57,30 @@ export function verifyWebhookSignature(
   return verifyWebhookSignatureDetailed(rawBody, signatureHeader, secret, options).ok;
 }
 
+export function deriveOrgInternalKey(secret: string, orgId: string): string {
+  if (!secret || !orgId) return '';
+  return createHmac('sha256', secret).update(`archway.flows.org_key.v1:${orgId}`).digest('hex');
+}
+
+export function signInternalOrgRequest(method: string, path: string, rawBody: Body, secret: string, orgId: string, timestampSec: number): string {
+  const subkey = deriveOrgInternalKey(secret, orgId);
+  return signInternalRequest(method, path, rawBody, subkey, timestampSec);
+}
+
+export function verifyInternalOrgSignature(
+  method: string,
+  path: string,
+  rawBody: Body,
+  signatureHeader: string | null | undefined,
+  secret: string,
+  orgId: string,
+  options: { nowSec?: number; toleranceSec?: number } = {},
+): boolean {
+  const subkey = deriveOrgInternalKey(secret, orgId);
+  if (!subkey) return false;
+  return verifyInternalSignature(method, path, rawBody, signatureHeader, subkey, options);
+}
+
 export function signInternalRequest(method: string, path: string, rawBody: Body, secret: string, timestampSec: number): string {
   return signWebhookBody(Buffer.concat([Buffer.from(`${method.toUpperCase()} ${path}\n`), Buffer.from(rawBody)]), secret, timestampSec);
 }

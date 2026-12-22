@@ -32,7 +32,7 @@
       "properties": {
         "id": { "type": "string", "pattern": "^[a-z_][a-z0-9_]{0,62}$" },
         "type": {
-          "enum": ["connections_event", "webhook", "schedule", "manual", "subflow", "mcp_tool"]
+          "enum": ["connections_event", "webhook", "schedule", "manual", "subflow", "mcp_tool", "poll", "form", "chat"]
         },
         "eventName": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,127}$" },
         "cron": { "type": "string", "minLength": 5, "maxLength": 128 },

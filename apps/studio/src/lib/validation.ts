@@ -3,10 +3,60 @@ import {
   validateFlowDefinition,
   validateKernelFilter,
   type FlowValidationFinding,
+  type ToolSchemaPinDescriptor,
 } from '@archwayai/flows-config';
+import { computeToolDigest, exportTop25ConnectTools, type PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
 import { ensureBrowserBuffer } from './browser-shims/ensure-buffer';
 import type { StudioFlow, ValidationSummary } from './types';
 ensureBrowserBuffer();
+
+const DEFAULT_STUDIO_TOOL_SCHEMAS: ReadonlyMap<string, ToolSchemaPinDescriptor> = new Map(
+  exportTop25ConnectTools().map(tool => [
+    tool.name,
+    {
+      name: tool.name,
+      schemaHash: tool.schemaHash,
+      inputSchema: tool.inputSchema,
+      outputSchema: tool.outputSchema,
+      readOnly:
+        tool.annotations.readOnlyHint === true &&
+        tool.annotations.destructiveHint !== true &&
+        tool.sideEffects === 'none',
+    },
+  ]),
+);
+
+export function buildStudioToolSchemas(
+  connectTools?: readonly PinnedConnectToolDescriptor[],
+): ReadonlyMap<string, ToolSchemaPinDescriptor> {
+  if (!connectTools || connectTools.length === 0) return DEFAULT_STUDIO_TOOL_SCHEMAS;
+  const schemas = new Map<string, ToolSchemaPinDescriptor>(DEFAULT_STUDIO_TOOL_SCHEMAS);
+  for (const tool of connectTools) {
+    if (!tool || typeof tool.name !== 'string' || !tool.name.trim()) continue;
+    try {
+      const inputSchema =
+        tool.inputSchema && typeof tool.inputSchema === 'object' && !Array.isArray(tool.inputSchema)
+          ? (tool.inputSchema as Record<string, unknown>)
+          : { type: 'object', properties: {}, additionalProperties: false };
+      const outputSchema =
+        tool.outputSchema && typeof tool.outputSchema === 'object' && !Array.isArray(tool.outputSchema)
+          ? (tool.outputSchema as Record<string, unknown>)
+          : undefined;
+      schemas.set(tool.name, {
+        name: tool.name,
+        schemaHash: computeToolDigest(tool),
+        inputSchema,
+        ...(outputSchema ? { outputSchema } : {}),
+        readOnly:
+          tool.annotations?.readOnlyHint === true &&
+          tool.annotations?.destructiveHint !== true,
+      });
+    } catch {
+      // Skip malformed descriptors from live discovery
+    }
+  }
+  return schemas;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -185,8 +235,14 @@ function collectKernelParityFindings(flow: StudioFlow): FlowValidationFinding[] 
   return extra;
 }
 
-export function validateStudioFlow(flow: StudioFlow): ValidationSummary {
-  const result = validateFlowDefinition(flow, { strict: true });
+export function validateStudioFlow(
+  flow: StudioFlow,
+  connectTools?: readonly PinnedConnectToolDescriptor[],
+): ValidationSummary {
+  const result = validateFlowDefinition(flow, {
+    strict: true,
+    toolSchemas: buildStudioToolSchemas(connectTools),
+  });
   const seen = new Set(result.findings.map(f => `${f.rule}:${f.path}:${f.message}`));
   const merged: FlowValidationFinding[] = [...result.findings];
   for (const finding of collectKernelParityFindings(flow)) {

@@ -407,7 +407,9 @@ describe('Browser SHA-256 shim parity and API client replay handling', () => {
   it('standalone data source starts with empty runs and executes dry-run simulations', async () => {
     const ds = createStandaloneDataSource();
     const flows = await ds.listFlows();
-    expect(flows.length).toBe(listFlowTemplates().length);
+    const templates = await ds.listTemplates!();
+    expect(flows.length).toBe(templates.length);
+    expect(templates.length).toBeGreaterThanOrEqual(listFlowTemplates().length);
     expect(await ds.listRuns()).toEqual([]);
 
     const run = await ds.simulateFlow('reviews-negative-sla-alert');

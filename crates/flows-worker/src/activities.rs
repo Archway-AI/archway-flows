@@ -29,6 +29,7 @@ use crate::{
 mod agent;
 mod cli;
 mod data;
+mod poll;
 mod request;
 mod sandbox;
 #[cfg(test)]
@@ -48,6 +49,7 @@ pub use data::{
 };
 pub(crate) use data::{combine_batches, data_code};
 use data::{data_error, hydrate};
+pub use poll::{PollTickInput, PollTickOutput};
 pub use request::HttpInput;
 pub use sandbox::SandboxRunInput;
 
@@ -897,6 +899,15 @@ impl FlowActivities {
             .record_steps_batch(&batch.org_id, &batch.run_id, batch.steps)
             .await
             .map_err(|_| failure("STEP_RECORD_FAILED", false))
+    }
+
+    #[activity(name = "poll.execute_tick")]
+    pub async fn execute_poll_tick(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PollTickInput,
+    ) -> Result<PollTickOutput, ActivityError> {
+        self.run_poll_tick(input).await
     }
 
     #[activity(name = "control_plane.record_step")]

@@ -28,6 +28,7 @@ interface SchemaFormProps {
   label?: string;
   disabled?: boolean;
   required?: boolean;
+  allowExpressions?: boolean;
   expressionPaths?: readonly UpstreamPath[];
   allowedIds?: Iterable<string>;
   previewContext?: Record<string, unknown>;
@@ -47,12 +48,13 @@ export function SchemaForm({
   label,
   disabled,
   required,
+  allowExpressions = true,
   expressionPaths,
   allowedIds,
   previewContext,
   wasmKernel,
 }: SchemaFormProps) {
-  const expression = isExprObject(value);
+  const expression = allowExpressions && isExprObject(value);
   const [mode, setMode] = useState<'literal' | 'expr'>(expression ? 'expr' : 'literal');
   const [mapperOpen, setMapperOpen] = useState(false);
 
@@ -65,7 +67,7 @@ export function SchemaForm({
   const values = Array.isArray(value) ? value : [];
   const requiredFields = new Set(schema.required ?? []);
   const isLeafField = schema.type !== 'object' && !schema.properties && schema.type !== 'array';
-  const hasMapFields = Boolean(expressionPaths?.some(item => item.group !== 'functions'));
+  const hasMapFields = allowExpressions && Boolean(expressionPaths?.some(item => item.group !== 'functions'));
 
   function switchToLiteral() {
     setMode('literal');
@@ -89,38 +91,40 @@ export function SchemaForm({
           {name}
           {required ? <span className="studio-required"> required</span> : null}
         </span>
-        <div className="studio-toolbar-group">
-          {mode === 'literal' && isLeafField && hasMapFields && !disabled && (
-            <button
-              type="button"
-              className="studio-segment-btn"
-              aria-expanded={mapperOpen}
-              onClick={() => setMapperOpen(prev => !prev)}
-            >
-              Map field
-            </button>
-          )}
-          <div className="studio-segmented" role="group" aria-label={`${name} value mode`}>
-            <button
-              type="button"
-              className="studio-segment-btn"
-              disabled={disabled}
-              aria-pressed={mode === 'literal'}
-              onClick={switchToLiteral}
-            >
-              Literal
-            </button>
-            <button
-              type="button"
-              className="studio-segment-btn mono"
-              disabled={disabled}
-              aria-pressed={mode === 'expr'}
-              onClick={switchToExpr}
-            >
-              $expr
-            </button>
+        {allowExpressions && (
+          <div className="studio-toolbar-group">
+            {mode === 'literal' && isLeafField && hasMapFields && !disabled && (
+              <button
+                type="button"
+                className="studio-segment-btn"
+                aria-expanded={mapperOpen}
+                onClick={() => setMapperOpen(prev => !prev)}
+              >
+                Map field
+              </button>
+            )}
+            <div className="studio-segmented" role="group" aria-label={`${name} value mode`}>
+              <button
+                type="button"
+                className="studio-segment-btn"
+                disabled={disabled}
+                aria-pressed={mode === 'literal'}
+                onClick={switchToLiteral}
+              >
+                Literal
+              </button>
+              <button
+                type="button"
+                className="studio-segment-btn mono"
+                disabled={disabled}
+                aria-pressed={mode === 'expr'}
+                onClick={switchToExpr}
+              >
+                $expr
+              </button>
+            </div>
           </div>
-        </div>
+        )}
       </div>
 
       {schema.description && <p className="studio-help">{schema.description}</p>}
@@ -180,6 +184,7 @@ export function SchemaForm({
               <SchemaForm
                 key={key}
                 label={property.title ?? key}
+                allowExpressions={allowExpressions}
                 expressionPaths={expressionPaths}
                 allowedIds={allowedIds}
                 previewContext={previewContext}
@@ -188,7 +193,12 @@ export function SchemaForm({
                 value={objectValue[key]}
                 disabled={disabled}
                 required={requiredFields.has(key)}
-                onChange={next => onChange({ ...objectValue, [key]: next })}
+                onChange={next => {
+                  const updated = { ...objectValue };
+                  if (next === undefined) delete updated[key];
+                  else updated[key] = next;
+                  onChange(updated);
+                }}
               />
             ))
           ) : (
@@ -200,6 +210,7 @@ export function SchemaForm({
           {values.map((item, index) => (
             <div key={index} className="studio-array-item">
               <SchemaForm
+                allowExpressions={allowExpressions}
                 expressionPaths={expressionPaths}
                 allowedIds={allowedIds}
                 previewContext={previewContext}
@@ -260,9 +271,9 @@ export function SchemaForm({
           value={typeof value === 'string' || typeof value === 'number' ? value : ''}
           onChange={event => {
             if (schema.type === 'number' || schema.type === 'integer') {
-              onChange(event.target.value === '' ? '' : Number(event.target.value));
+              onChange(event.target.value === '' ? (!allowExpressions && !required ? undefined : '') : Number(event.target.value));
             } else {
-              onChange(event.target.value);
+              onChange(!allowExpressions && !required && event.target.value === '' ? undefined : event.target.value);
             }
           }}
         />

@@ -736,6 +736,7 @@ fn subflow_input(
         person_key: run.person_key.clone(),
         replay: None,
         inline_js_code: None,
+        strict_trigger_validation: None,
     };
     Ok((input, wait))
 }

@@ -2,8 +2,10 @@
 
 import { AlertCircle, AlertTriangle, ExternalLink, RefreshCw, Trash2 } from 'lucide-react';
 import { useMemo, useState, type Dispatch, type SetStateAction } from 'react';
-import type { ExtensionPicker, PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
+import { DEFAULT_CHAT_MAX_MESSAGE_BYTES } from '@archwayai/flows-config';
+import { type ExtensionPicker, type PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
 import { buildConnectKeysUrl } from '../lib/api-client';
+import { buildConnectPollTriggerNode, buildPollArgsSchema, inferPollToolConfig, isPollableConnectTool, sanitizePollArgs } from '../lib/poll-config';
 import {
   applyCodeInputEdit,
   applyFilterDraftEdit,
@@ -288,6 +290,354 @@ export function NodeInspector({
                 disabled={disabled}
                 value={typeof node.timezone === 'string' ? node.timezone : 'UTC'}
                 onChange={event => updateField('timezone', event.target.value)}
+              />
+            </label>
+          </>
+        )}
+
+        {isTrigger && node.type === 'poll' && (() => {
+          const pollSource = node.source && typeof node.source === 'object' && !Array.isArray(node.source)
+            ? (node.source as Record<string, unknown>)
+            : { kind: 'http_request', method: 'GET', url: 'https://api.example.com/events' };
+          const sourceKind = pollSource.kind === 'connect_tool' ? 'connect_tool' : 'http_request';
+          const cadenceMode = typeof node.cron === 'string' ? 'cron' : 'interval';
+          return (
+            <>
+              <label className="studio-field">
+                <span className="studio-field-label">Polling cadence</span>
+                <select
+                  aria-label="Polling cadence"
+                  className="studio-input"
+                  disabled={disabled}
+                  value={cadenceMode}
+                  onChange={event => {
+                    const next = { ...node };
+                    if (event.target.value === 'cron') {
+                      delete next.intervalSec;
+                      next.cron = typeof node.cron === 'string' && node.cron ? node.cron : '*/5 * * * *';
+                    } else {
+                      delete next.cron;
+                      next.intervalSec = typeof node.intervalSec === 'number' ? node.intervalSec : 300;
+                    }
+                    onChange(next);
+                  }}
+                >
+                  <option value="interval">Interval (seconds)</option>
+                  <option value="cron">Cron schedule</option>
+                </select>
+              </label>
+
+              {cadenceMode === 'cron' ? (
+                <label className="studio-field">
+                  <span className="studio-field-label">Cron expression</span>
+                  <input
+                    className="studio-input mono"
+                    disabled={disabled}
+                    value={typeof node.cron === 'string' ? node.cron : ''}
+                    onChange={event => updateField('cron', event.target.value)}
+                  />
+                </label>
+              ) : (
+                <label className="studio-field">
+                  <span className="studio-field-label">Interval seconds (30 - 86400)</span>
+                  <input
+                    type="number"
+                    min={30}
+                    max={86400}
+                    className="studio-input mono"
+                    disabled={disabled}
+                    value={typeof node.intervalSec === 'number' ? node.intervalSec : 300}
+                    onChange={event => {
+                      const n = Number(event.target.value);
+                      if (Number.isSafeInteger(n)) updateField('intervalSec', n);
+                    }}
+                  />
+                </label>
+              )}
+
+              <label className="studio-field">
+                <span className="studio-field-label">Poll source</span>
+                <select
+                  aria-label="Poll source"
+                  className="studio-input"
+                  disabled={disabled}
+                  value={sourceKind}
+                  onChange={event => {
+                    const nextKind = event.target.value;
+                    if (nextKind === 'connect_tool') {
+                      const pollTools = connectTools.filter(isPollableConnectTool);
+                      const first =
+                        pollTools.find(t => {
+                          const inferred = inferPollToolConfig(t);
+                          return Boolean(inferred.itemsPath && inferred.cursorParam && inferred.cursorPath);
+                        }) ?? pollTools[0];
+                      if (first) {
+                        onChange(buildConnectPollTriggerNode(node, first));
+                      } else {
+                        const nextNode: StudioNode = {
+                          ...node,
+                          source: { kind: 'connect_tool', tool: '', schemaHash: '', sideEffects: 'none' },
+                        };
+                        delete nextNode.cursorPath;
+                        onChange(nextNode);
+                      }
+                    } else {
+                      const nextNode: StudioNode = {
+                        ...node,
+                        source: {
+                          kind: 'http_request',
+                          method: 'GET',
+                          url: 'https://api.example.com/events',
+                          cursorQueryParam: 'after',
+                        },
+                        itemsPath: 'items',
+                        dedupeKeyPath: 'id',
+                        cursorPath: 'next_cursor',
+                      };
+                      onChange(nextNode);
+                    }
+                  }}
+                >
+                  <option value="http_request">HTTP GET endpoint</option>
+                  <option value="connect_tool">Connect read-only tool</option>
+                </select>
+              </label>
+
+              {sourceKind === 'http_request' ? (
+                <>
+                  <label className="studio-field">
+                    <span className="studio-field-label">GET URL</span>
+                    <input
+                      className="studio-input mono"
+                      disabled={disabled}
+                      value={typeof pollSource.url === 'string' ? pollSource.url : ''}
+                      onChange={event => updateField('source', { ...pollSource, kind: 'http_request', method: 'GET', url: event.target.value })}
+                    />
+                  </label>
+                  <label className="studio-field">
+                    <span className="studio-field-label">Cursor query param</span>
+                    <input
+                      className="studio-input mono"
+                      disabled={disabled}
+                      placeholder="after"
+                      value={typeof pollSource.cursorQueryParam === 'string' ? pollSource.cursorQueryParam : ''}
+                      onChange={event => {
+                        const nextSrc: Record<string, unknown> = { ...pollSource, kind: 'http_request', method: 'GET' };
+                        const trimmed = event.target.value.trim();
+                        if (trimmed) nextSrc.cursorQueryParam = trimmed;
+                        else delete nextSrc.cursorQueryParam;
+                        updateField('source', nextSrc);
+                      }}
+                    />
+                  </label>
+                </>
+              ) : (() => {
+                const pollTools = connectTools.filter(isPollableConnectTool);
+                const selectedToolName = typeof pollSource.tool === 'string' ? pollSource.tool : '';
+                const selectedTool = pollTools.find(t => t.name === selectedToolName);
+                const hasUnlistedSelected = Boolean(selectedToolName && !selectedTool);
+                const activeCursorParam = typeof pollSource.cursorParam === 'string' && pollSource.cursorParam.trim()
+                  ? pollSource.cursorParam.trim()
+                  : undefined;
+                const pollArgsSchema = buildPollArgsSchema(selectedTool, activeCursorParam);
+                const currentPollArgs =
+                  pollSource.args && typeof pollSource.args === 'object' && !Array.isArray(pollSource.args)
+                    ? (pollSource.args as Record<string, unknown>)
+                    : {};
+                return (
+                  <>
+                    <label className="studio-field">
+                      <span className="studio-field-label">Connect polling tool</span>
+                      <select
+                        aria-label="Connect polling tool"
+                        className="studio-input mono"
+                        disabled={disabled}
+                        value={selectedToolName}
+                        onChange={event => {
+                          const chosen = pollTools.find(t => t.name === event.target.value);
+                          if (!chosen) return;
+                          onChange(buildConnectPollTriggerNode(node, chosen));
+                        }}
+                      >
+                        <option value="">Select a pinned polling tool</option>
+                        {hasUnlistedSelected && (
+                          <option value={selectedToolName} disabled>
+                            {selectedToolName} (not a list/polling tool)
+                          </option>
+                        )}
+                        {pollTools.map(tool => (
+                          <option key={tool.name} value={tool.name}>
+                            {tool.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="studio-field">
+                      <span className="studio-field-label">Cursor input param</span>
+                      <input
+                        className="studio-input mono"
+                        disabled={disabled}
+                        placeholder="starting_after"
+                        value={typeof pollSource.cursorParam === 'string' ? pollSource.cursorParam : ''}
+                        onChange={event => {
+                          const nextSrc: Record<string, unknown> = { ...pollSource, kind: 'connect_tool', sideEffects: 'none' };
+                          const trimmed = event.target.value.trim();
+                          if (trimmed) nextSrc.cursorParam = trimmed;
+                          else delete nextSrc.cursorParam;
+                          updateField('source', nextSrc);
+                        }}
+                      />
+                    </label>
+                    {pollArgsSchema && (
+                      <SchemaForm
+                        key={`poll-args:${selectedToolName}:${activeCursorParam ?? ''}`}
+                        label="Poll arguments"
+                        allowExpressions={false}
+                        schema={pollArgsSchema}
+                        value={currentPollArgs}
+                        disabled={disabled}
+                        onChange={nextValue => {
+                          const cleaned = sanitizePollArgs(nextValue, activeCursorParam);
+                          const nextSrc: Record<string, unknown> = { ...pollSource, kind: 'connect_tool', sideEffects: 'none' };
+                          if (Object.keys(cleaned).length > 0) nextSrc.args = cleaned;
+                          else delete nextSrc.args;
+                          updateField('source', nextSrc);
+                        }}
+                      />
+                    )}
+                    {typeof pollSource.schemaHash === 'string' && pollSource.schemaHash && (
+                      <div className="studio-meta-block">
+                        <span className="studio-field-label">Pinned poll schemaHash</span>
+                        <code className="studio-hash mono">{pollSource.schemaHash}</code>
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
+
+              <label className="studio-field">
+                <span className="studio-field-label">Items path</span>
+                <input
+                  className="studio-input mono"
+                  disabled={disabled}
+                  placeholder="items or $"
+                  value={typeof node.itemsPath === 'string' ? node.itemsPath : ''}
+                  onChange={event => updateField('itemsPath', event.target.value)}
+                />
+              </label>
+              <label className="studio-field">
+                <span className="studio-field-label">Dedupe key path</span>
+                <input
+                  className="studio-input mono"
+                  disabled={disabled}
+                  placeholder="id"
+                  value={typeof node.dedupeKeyPath === 'string' ? node.dedupeKeyPath : ''}
+                  onChange={event => updateField('dedupeKeyPath', event.target.value)}
+                />
+              </label>
+              <label className="studio-field">
+                <span className="studio-field-label">Cursor path</span>
+                <input
+                  className="studio-input mono"
+                  disabled={disabled}
+                  placeholder="next_cursor"
+                  value={typeof node.cursorPath === 'string' ? node.cursorPath : ''}
+                  onChange={event => {
+                    const trimmed = event.target.value.trim();
+                    if (trimmed) {
+                      updateField('cursorPath', trimmed);
+                    } else {
+                      const nextNode: StudioNode = { ...node };
+                      delete nextNode.cursorPath;
+                      onChange(nextNode);
+                    }
+                  }}
+                />
+              </label>
+            </>
+          );
+        })()}
+
+        {isTrigger && node.type === 'form' && (
+          <>
+            <label className="studio-field">
+              <span className="studio-field-label">Access mode</span>
+              <select
+                aria-label="Form access mode"
+                className="studio-input"
+                disabled={disabled}
+                value={node.authMode === 'authenticated' ? 'authenticated' : 'public_signed'}
+                onChange={event => updateField('authMode', event.target.value)}
+              >
+                <option value="public_signed">Public signed token</option>
+                <option value="authenticated">Authenticated org member</option>
+              </select>
+            </label>
+            <label className="studio-field">
+              <span className="studio-field-label">Submit button label</span>
+              <input
+                className="studio-input"
+                disabled={disabled}
+                value={typeof node.submitLabel === 'string' ? node.submitLabel : 'Submit'}
+                onChange={event => updateField('submitLabel', event.target.value)}
+              />
+            </label>
+            {Array.isArray(node.fields) && (
+              <div className="studio-meta-block">
+                <span className="studio-field-label">Form fields</span>
+                <code className="mono">{node.fields.length} configured</code>
+              </div>
+            )}
+          </>
+        )}
+
+        {isTrigger && node.type === 'chat' && (
+          <>
+            <label className="studio-field">
+              <span className="studio-field-label">Access mode</span>
+              <select
+                aria-label="Chat access mode"
+                className="studio-input"
+                disabled={disabled}
+                value={node.authMode === 'authenticated' ? 'authenticated' : 'public_signed'}
+                onChange={event => updateField('authMode', event.target.value)}
+              >
+                <option value="public_signed">Public signed token</option>
+                <option value="authenticated">Authenticated org member</option>
+              </select>
+            </label>
+            <label className="studio-field">
+              <span className="studio-field-label">Welcome message</span>
+              <input
+                className="studio-input"
+                disabled={disabled}
+                value={typeof node.welcomeMessage === 'string' ? node.welcomeMessage : ''}
+                onChange={event => updateField('welcomeMessage', event.target.value)}
+              />
+            </label>
+            <label className="studio-field">
+              <span className="studio-field-label">Session key path</span>
+              <input
+                className="studio-input mono"
+                disabled={disabled}
+                placeholder="metadata.session_id"
+                value={typeof node.sessionKeyPath === 'string' ? node.sessionKeyPath : ''}
+                onChange={event => updateField('sessionKeyPath', event.target.value)}
+              />
+            </label>
+            <label className="studio-field">
+              <span className="studio-field-label">Max message bytes</span>
+              <input
+                type="number"
+                min={64}
+                max={65536}
+                className="studio-input mono"
+                disabled={disabled}
+                value={typeof node.maxMessageBytes === 'number' ? node.maxMessageBytes : DEFAULT_CHAT_MAX_MESSAGE_BYTES}
+                onChange={event => {
+                  const n = Number(event.target.value);
+                  if (Number.isSafeInteger(n)) updateField('maxMessageBytes', n);
+                }}
               />
             </label>
           </>

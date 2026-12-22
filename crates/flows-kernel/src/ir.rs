@@ -8,6 +8,7 @@ pub type Config = Map<String, Value>;
 
 pub(crate) fn valid_id(id: &str) -> bool {
     id.len() <= 63
+        && !matches!(id, "__proto__" | "prototype" | "constructor")
         && id.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
         && id
             .bytes()
@@ -98,6 +99,9 @@ pub enum TriggerType {
     Manual,
     Subflow,
     McpTool,
+    Poll,
+    Form,
+    Chat,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -459,6 +463,9 @@ mod tests {
             "manual",
             "subflow",
             "mcp_tool",
+            "poll",
+            "form",
+            "chat",
         ] {
             let raw = json!({"id":"start","type":kind,"custom":123});
             let trigger: TriggerSpec = serde_json::from_value(raw.clone()).unwrap();

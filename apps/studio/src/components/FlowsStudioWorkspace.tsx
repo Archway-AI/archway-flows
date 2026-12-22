@@ -1,7 +1,7 @@
 'use client';
 
 import { canonicalizeJson, scanRawSecrets, sha256Hex } from '@archwayai/flows-config';
-import type { ExtensionManifest, ExtensionPicker, PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
+import { exportTop25ConnectTools, type ExtensionManifest, type ExtensionPicker, type PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
 import {
   AlertCircle,
   AlertTriangle,
@@ -89,6 +89,33 @@ const normalizeTab = (raw?: string): StudioTab =>
 const normalizeMode = (raw?: string): StudioMode =>
   raw === 'edit' ? 'edit' : 'view';
 
+const DEFAULT_TOP25_CONNECT_TOOLS: readonly PinnedConnectToolDescriptor[] = exportTop25ConnectTools();
+const TRIGGER_SPECIFIC_KEYS = [
+  'eventName', 'cron', 'intervalSec', 'timezone', 'source', 'itemsPath', 'cursorPath',
+  'dedupeKeyPath', 'maxItemsPerPoll', 'authMode', 'title', 'submitLabel', 'fields', 'inputSchema',
+  'sessionKeyPath', 'welcomeMessage', 'maxMessageBytes', 'toolName', 'webhookSecretRef', 'filter',
+] as const;
+
+export function replaceTriggerType(current: StudioNode, item: PaletteItem): StudioNode {
+  const next: StudioNode = { ...current };
+  for (const key of TRIGGER_SPECIFIC_KEYS) {
+    delete next[key];
+  }
+  return {
+    ...next,
+    type: item.type,
+    ...(item.defaults ? structuredClone(item.defaults) : {}),
+  };
+}
+
+export function resolveWorkspaceConnectTools(
+  customTools?: readonly PinnedConnectToolDescriptor[],
+): readonly PinnedConnectToolDescriptor[] {
+  if (!customTools || customTools.length === 0) return DEFAULT_TOP25_CONNECT_TOOLS;
+  const seen = new Set(customTools.map(tool => tool.name));
+  return [...customTools, ...DEFAULT_TOP25_CONNECT_TOOLS.filter(tool => !seen.has(tool.name))];
+}
+
 export function FlowsStudioWorkspace({
   initialFlow,
   dataSource,
@@ -96,8 +123,12 @@ export function FlowsStudioWorkspace({
   onQueryChange,
   actionLedgerUrl,
   connectConsoleUrl,
-  connectTools = [],
+  connectTools,
 }: FlowsStudioWorkspaceProps) {
+  const effectiveConnectTools = useMemo(
+    () => resolveWorkspaceConnectTools(connectTools),
+    [connectTools],
+  );
   const rootRef = useRef<HTMLElement>(null);
   const flowRevision = useRef(0);
   const [extensionsUnavailable, setExtensionsUnavailable] = useState(false);
@@ -171,16 +202,16 @@ export function FlowsStudioWorkspace({
 
   const { palette, paletteWarnings } = useMemo(() => {
     const paletteWarnings: string[] = [];
-    const palette = buildNodePalette(manifests, connectTools, message => paletteWarnings.push(message));
+    const palette = buildNodePalette(manifests, effectiveConnectTools, message => paletteWarnings.push(message));
     return { palette, paletteWarnings };
-  }, [manifests, connectTools]);
+  }, [manifests, effectiveConnectTools]);
 
   const allPickers = useMemo<ExtensionPicker[]>(
     () => (manifests ?? []).flatMap(manifest => Array.isArray(manifest?.pickers) ? manifest.pickers : []),
     [manifests],
   );
 
-  const validation = useMemo(() => validateStudioFlow(flow), [flow]);
+  const validation = useMemo(() => validateStudioFlow(flow, effectiveConnectTools), [flow, effectiveConnectTools]);
 
   const pendingInspectorErrors = useMemo(
     () => ({
@@ -373,11 +404,7 @@ export function FlowsStudioWorkspace({
   function addPaletteItem(item: PaletteItem) {
     if (!editable) return;
     if (item.category === 'Triggers') {
-      const nextTrigger: StudioNode = {
-        ...flow.trigger,
-        type: item.type,
-        ...(item.defaults ? structuredClone(item.defaults) : {}),
-      };
+      const nextTrigger = replaceTriggerType(flow.trigger, item);
       commitFlow({ ...flow, trigger: nextTrigger });
       updateSelectedNode(nextTrigger.id);
       setStatusMessage(`Updated trigger to ${item.title}.`);
@@ -617,7 +644,7 @@ export function FlowsStudioWorkspace({
       setErrorMessage('Refused Copilot draft containing raw secrets.');
       return;
     }
-    const checked = validateStudioFlow(nextFlow);
+    const checked = validateStudioFlow(nextFlow, effectiveConnectTools);
     if (!checked.ok) {
       setErrorMessage('Refused Copilot draft that failed Studio validation.');
       return;
@@ -1043,7 +1070,7 @@ export function FlowsStudioWorkspace({
             hasUnappliedJson={jsonDirty}
             dataSource={dataSource}
             editable={editable}
-            connectTools={connectTools}
+            connectTools={effectiveConnectTools}
             onApply={handleApplyCopilotDraft}
             onClose={() => setCopilotOpen(false)}
           />
@@ -1096,7 +1123,7 @@ export function FlowsStudioWorkspace({
             flow={flow}
             dataSource={dataSource}
             manifests={manifests ?? []}
-            connectTools={connectTools}
+            connectTools={effectiveConnectTools}
             runSteps={runSteps}
             commitFlow={commitFlow}
             node={selectedNode}

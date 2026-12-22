@@ -8,6 +8,7 @@ mod data;
 mod graph;
 mod http;
 mod parallel;
+mod poll;
 mod replay;
 mod step;
 mod wait;
@@ -36,6 +37,7 @@ pub use cli::expected_runner_queue;
 pub use consent::ConsentWithdrawalSignal;
 use graph::{Execution, Graph};
 pub(crate) use parallel::join_by_key_values;
+pub use poll::FlowPollTick;
 pub use replay::ReplaySeed;
 use step::Step;
 pub use wait::ConnectionsEventSignal;
@@ -48,6 +50,7 @@ pub(super) const REGISTER_RUN_V1_PATCH: &str = "flows-register-run-v1";
 pub(super) const CHILD_PRE_REGISTER_V1_PATCH: &str = "flows-child-pre-register-v1";
 pub(super) const BLOB_CONSUMER_V1_PATCH: &str = "flows-blob-consumer-v1";
 pub(super) const INLINE_JS_CODE_V1_PATCH: &str = "flows-inline-js-code-v1";
+pub(super) const STRICT_TRIGGER_VALIDATION_V1_PATCH: &str = "flows-strict-trigger-validation-v1";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct FlowRunInput {
@@ -78,10 +81,16 @@ pub struct FlowRunInput {
     pub org_runner_queues: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_js_code: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict_trigger_validation: Option<bool>,
 }
 
 impl FlowRunInput {
-    fn take_definition(&mut self, inline_js: bool) -> StepResult<FlowDefinitionV1> {
+    fn take_definition(
+        &mut self,
+        inline_js: bool,
+        strict_triggers: bool,
+    ) -> StepResult<FlowDefinitionV1> {
         let flow: FlowDefinitionV1 =
             serde_json::from_value(self.definition.take()).map_err(|_| "INVALID_DEFINITION")?;
         if self.flow_version_id.is_empty() || flow.slug != self.flow_slug {
@@ -93,6 +102,7 @@ impl FlowRunInput {
             ValidateOptions {
                 strict_tools: false,
                 allow_legacy_code: !inline_js,
+                allow_legacy_triggers: !strict_triggers,
             },
         );
         if report.valid {
@@ -447,7 +457,14 @@ impl FlowRun {
             ctx.patched(INLINE_JS_CODE_V1_PATCH)
         };
         ctx.state_mut(|state| state.inline_js_code = inline_js);
-        let flow = match input.take_definition(inline_js) {
+        // Legacy pre-Wave-5.3 Temporal Schedules omit strict_trigger_validation so both
+        // replays AND fresh ticks of previously published schedule snapshots keep working.
+        let strict_triggers = if input.strict_trigger_validation == Some(true) {
+            ctx.patched(STRICT_TRIGGER_VALIDATION_V1_PATCH)
+        } else {
+            false
+        };
+        let flow = match input.take_definition(inline_js, strict_triggers) {
             Ok(flow) => flow,
             Err(code) => {
                 Step::new(&input, "_definition", ctx.cancellation_token())
@@ -563,9 +580,34 @@ mod tests {
             }))
             .unwrap()
         };
-        assert!(make().take_definition(false).is_ok());
+        assert!(make().take_definition(false, true).is_ok());
         assert_eq!(
-            make().take_definition(true).err(),
+            make().take_definition(true, true).err(),
+            Some("INVALID_DEFINITION")
+        );
+    }
+
+    #[test]
+    fn unpatched_take_definition_preserves_legacy_cron_replay_compatibility() {
+        let legacy_cron_def = json!({
+            "schema": "archway.flows.definition.v1",
+            "slug": "test",
+            "title": "Legacy Cron Replay",
+            "tenant": {"connectProfileSlug": "primary"},
+            "trigger": {"id": "start", "type": "schedule", "cron": "0 9 * * MON-FRI", "timezone": "UTC"},
+            "nodes": [{"id": "done", "type": "noop"}],
+            "edges": [{"from": "start", "port": "out", "to": "done"}]
+        });
+        let make = || {
+            serde_json::from_value::<FlowRunInput>(json!({
+                "org_id": "ours", "flow_slug": "test", "flow_version_id": "v1",
+                "run_record_id": "r1", "definition": legacy_cron_def, "trigger_event": {}
+            }))
+            .unwrap()
+        };
+        assert!(make().take_definition(true, false).is_ok());
+        assert_eq!(
+            make().take_definition(true, true).err(),
             Some("INVALID_DEFINITION")
         );
     }

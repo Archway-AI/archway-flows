@@ -964,6 +964,7 @@ fn code_node_validates_sources_sizes_ascii_whitespace_and_legacy_option() {
         flows_kernel::ValidateOptions {
             strict_tools: false,
             allow_legacy_code: true,
+            ..flows_kernel::ValidateOptions::default()
         },
     );
     assert!(report.valid, "{report:?}");
