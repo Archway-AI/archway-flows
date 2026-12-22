@@ -1216,12 +1216,23 @@ mod tests {
                                 if should_fail {
                                     return Err(Status::failed_precondition("query rejected"));
                                 }
-                                let reply = if skip_hits
-                                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                                        n.checked_sub(1)
-                                    })
-                                    .is_ok()
-                                {
+                                let mut skipped = false;
+                                let mut current = skip_hits.load(Ordering::Relaxed);
+                                while let Some(next) = current.checked_sub(1) {
+                                    match skip_hits.compare_exchange_weak(
+                                        current,
+                                        next,
+                                        Ordering::Relaxed,
+                                        Ordering::Relaxed,
+                                    ) {
+                                        Ok(_) => {
+                                            skipped = true;
+                                            break;
+                                        }
+                                        Err(observed) => current = observed,
+                                    }
+                                }
+                                let reply = if skipped {
                                     None::<WebhookResponse>
                                 } else {
                                     Some(response_value)

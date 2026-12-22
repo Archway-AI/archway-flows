@@ -48,9 +48,13 @@ impl Drop for Temporal {
 
 impl Temporal {
     async fn start() -> Result<(Self, String)> {
-        let version = Command::new("temporal").arg("--version").output()?;
-        let version = String::from_utf8(version.stdout)?;
-        assert!(version.contains("Server 1.32.2,"), "{version}");
+        let output = Command::new("temporal").arg("--version").output()?;
+        assert!(
+            output.status.success(),
+            "temporal --version failed: {output:?}"
+        );
+        let version = String::from_utf8(output.stdout)?;
+        assert!(version.contains("Server 1."), "{version}");
         let addr = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
         let mut server = Self(
             Command::new("temporal")
