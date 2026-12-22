@@ -58,7 +58,7 @@ export function StandaloneWorkspace({
 
   if (error) {
     return (
-      <main className="studio-page">
+      <div className="studio-page">
         <div role="alert" className="studio-error">
           <p>{error}</p>
           <button
@@ -69,16 +69,16 @@ export function StandaloneWorkspace({
             Try again
           </button>
         </div>
-      </main>
+      </div>
     );
   }
 
   if (!flow) {
     return (
-      <main className="studio-page" aria-busy="true" aria-label="Loading flow">
+      <div className="studio-page" aria-busy="true" aria-label="Loading flow">
         <div className="studio-skeleton" />
         <div className="studio-skeleton" />
-      </main>
+      </div>
     );
   }
 

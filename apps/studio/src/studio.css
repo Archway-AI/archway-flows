@@ -2,6 +2,7 @@
 @import "@xyflow/react/dist/style.css";
 
 .studio-workspace,
+.studio-frame-body,
 .studio-shell {
 & {
   --studio-ground: var(--ds-ground);
@@ -127,11 +128,145 @@ a {
   font-size: 0.75rem;
 }
 
+.studio-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.studio-frame-body {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+  min-width: 0;
+}
+
 .studio-page {
   width: 100%;
   max-width: 80rem;
   margin: 0 auto;
+  padding: 0 0 2rem;
+}
+
+.studio-page-lead {
+  margin: 0 0 1.25rem;
+  color: var(--ds-muted);
+  font-size: 0.9375rem;
+}
+
+.studio-sign-in-card {
+  max-width: 30rem;
+  margin: 2rem auto;
   padding: 1.5rem;
+  border: 1px solid var(--ds-line-strong);
+  border-radius: var(--ds-radius-lg);
+  background-color: var(--studio-panel);
+  box-shadow: var(--ds-shadow-card);
+  display: grid;
+  gap: 0.875rem;
+}
+
+.studio-sign-in-card h2 {
+  margin: 0;
+  font-size: 1.125rem;
+  font-weight: 600;
+}
+
+.studio-sign-in-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-top: 0.25rem;
+}
+
+.studio-settings-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(18rem, 1fr));
+  gap: 1rem;
+  margin-top: 1.25rem;
+}
+
+.studio-settings-card {
+  padding: 1.25rem;
+  border: 1px solid var(--ds-line);
+  border-radius: var(--ds-radius-sm);
+  background-color: var(--ds-subtle);
+  display: grid;
+  gap: 0.75rem;
+  align-content: start;
+}
+
+.studio-settings-card h2 {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.studio-settings-dl {
+  display: grid;
+  grid-template-columns: minmax(7rem, auto) 1fr;
+  gap: 0.5rem 1rem;
+  margin: 0;
+  font-size: 0.875rem;
+}
+
+.studio-settings-dl dt {
+  color: var(--ds-muted);
+}
+
+.studio-settings-dl dd {
+  margin: 0;
+  font-weight: 500;
+}
+
+.studio-status-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  font-size: 0.8125rem;
+}
+
+.studio-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  padding: 0.25rem 0.625rem;
+  border: 1px solid var(--ds-line);
+  border-radius: var(--ds-radius-full);
+  background-color: var(--ds-subtle);
+  color: var(--ds-muted);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.studio-live-pill.is-on {
+  border-color: color-mix(in srgb, var(--ds-success) 35%, transparent);
+  background-color: color-mix(in srgb, var(--ds-success) 12%, transparent);
+  color: var(--ds-success);
+}
+
+.studio-live-dot {
+  width: 0.4375rem;
+  height: 0.4375rem;
+  border-radius: var(--ds-radius-full);
+  background-color: currentColor;
+}
+
+.studio-version-label {
+  font-weight: 600;
+  color: var(--ds-foreground);
+}
+
+.studio-run-counts {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.875rem;
+  color: var(--ds-muted);
+  font-size: 0.8125rem;
 }
 
 .studio-heading {
@@ -716,9 +851,9 @@ a {
 
 .studio-flow-node {
   position: relative;
-  width: 256px;
-  min-height: 96px;
-  padding: 0.75rem;
+  width: 260px;
+  min-height: 60px;
+  padding: 0.75rem 0.875rem;
   border: 1px solid var(--studio-node-border);
   border-radius: var(--ds-radius-md);
   background-color: var(--studio-node-bg);
@@ -726,8 +861,181 @@ a {
   box-shadow: var(--ds-shadow-card);
 }
 
-.studio-flow-node.is-trigger {
-  border-color: var(--studio-accent);
+.studio-flow-node.is-shape-start {
+  width: auto;
+  min-width: 176px;
+  max-width: 264px;
+  min-height: 44px;
+  padding: 0.625rem 1.125rem;
+  border-color: var(--ds-brand);
+  border-radius: var(--ds-radius-full);
+  background-color: var(--ds-brand);
+  color: var(--ds-on-brand);
+}
+
+.studio-flow-node.is-shape-start .studio-node-meta,
+.studio-flow-node.is-shape-start .studio-port-label {
+  color: var(--ds-on-brand);
+}
+
+.studio-flow-node.is-shape-check {
+  width: 248px;
+  min-height: 54px;
+  padding: 0.625rem 1.5rem;
+  border: 0;
+  border-radius: 0;
+  background-color: transparent;
+  box-shadow: none;
+  overflow: visible;
+}
+
+.studio-check-outline {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.studio-check-outline polygon {
+  fill: var(--studio-node-bg);
+  stroke: var(--ds-line-strong);
+  stroke-width: 1.25;
+}
+
+.studio-flow-node.is-shape-check.is-selected {
+  outline: none;
+}
+
+.studio-flow-node.is-shape-check.is-selected .studio-check-outline polygon {
+  stroke: var(--studio-node-selected);
+  stroke-width: 2;
+}
+
+.studio-flow-node.is-shape-check > .studio-step-check-body,
+.studio-flow-node.is-shape-check > .studio-node-meta {
+  position: relative;
+  z-index: 1;
+}
+
+.studio-flow-node.is-shape-check .studio-handle {
+  z-index: 2;
+}
+
+.studio-flow-node.is-shape-wait {
+  width: auto;
+  min-width: 164px;
+  max-width: 256px;
+  min-height: 40px;
+  padding: 0.5rem 1rem;
+  border-color: var(--ds-line);
+  border-radius: var(--ds-radius-full);
+  background-color: var(--ds-subtle);
+  box-shadow: none;
+}
+
+.studio-flow-node.is-shape-message {
+  border-color: color-mix(in srgb, var(--ds-app-campaigns) 42%, var(--ds-line));
+}
+
+.studio-flow-node.is-shape-approval {
+  border-color: var(--ds-line-strong);
+}
+
+.studio-flow-node.is-shape-end {
+  width: auto;
+  min-width: 96px;
+  min-height: 36px;
+  padding: 0.375rem 0.75rem;
+  border-color: transparent;
+  background-color: transparent;
+  box-shadow: none;
+}
+
+.studio-step-pill-body,
+.studio-step-check-body,
+.studio-step-end-body {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  width: 100%;
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.studio-step-pill-label,
+.studio-step-check-label {
+  overflow-wrap: break-word;
+  min-width: 0;
+}
+
+.studio-step-end-label {
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--ds-muted);
+}
+
+.studio-step-end-mark {
+  display: inline-block;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 2px;
+  background-color: var(--ds-muted);
+  flex-shrink: 0;
+}
+
+.studio-step-end-mark.is-exit {
+  background-color: transparent;
+  border: 1.5px solid var(--ds-muted);
+}
+
+.studio-step-card-body {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  min-width: 0;
+}
+
+.studio-step-tile {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  border: 1px solid var(--ds-line);
+  border-radius: var(--ds-radius-xs);
+  background-color: var(--ds-subtle);
+  color: var(--ds-foreground);
+  flex-shrink: 0;
+}
+
+.studio-step-service-mark {
+  font-size: 0.6875rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.studio-step-card-copy {
+  display: grid;
+  gap: 0.125rem;
+  min-width: 0;
+  flex: 1;
+}
+
+.studio-step-subtitle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem;
+  font-size: 0.75rem;
+  color: var(--ds-muted);
+  overflow-wrap: anywhere;
+}
+
+.studio-step-detail {
+  opacity: 0.85;
 }
 
 .studio-flow-node.is-selected {

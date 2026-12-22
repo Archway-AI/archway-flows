@@ -39,6 +39,28 @@ test('fine-grained RBAC distinguishes owner/admin, editor, and viewer roles and 
     authResolver: createStaticTokenAuthResolver({
       admin: { orgId: 'org', actorId: 'adm', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
       editor: { orgId: 'org', actorId: 'ed', orgRole: 'editor', scopes: ['flows:read', 'flows:write'] },
+      member: { orgId: 'org', actorId: 'mem', orgRole: 'member', scopes: ['flows:read', 'flows:write'] },
+      consoleAdminProfile: {
+        orgId: 'org',
+        actorId: 'cadm',
+        orgRole: 'admin',
+        scopes: ['profile'],
+        consoleAuth: { ok: true, actorKind: 'person', expiresAtMs: (fixedNow + 300) * 1000, subject: 'cadm', orgId: 'org', orgRole: 'admin', scopes: ['profile'], clientId: 'flows-app', firstPartyProfileSession: true },
+      },
+      consoleUntrustedProfile: {
+        orgId: 'org',
+        actorId: 'cuadm',
+        orgRole: 'admin',
+        scopes: ['profile'],
+        consoleAuth: { ok: true, actorKind: 'person', expiresAtMs: (fixedNow + 300) * 1000, subject: 'cuadm', orgId: 'org', orgRole: 'admin', scopes: ['profile'] },
+      },
+      consoleMemberProfile: {
+        orgId: 'org',
+        actorId: 'cmem',
+        orgRole: 'member',
+        scopes: ['profile'],
+        consoleAuth: { ok: true, actorKind: 'person', expiresAtMs: (fixedNow + 300) * 1000, subject: 'cmem', orgId: 'org', orgRole: 'member', scopes: ['profile'], clientId: 'flows-app', firstPartyProfileSession: true },
+      },
       viewer: { orgId: 'org', actorId: 'vw', orgRole: 'viewer', scopes: ['flows:read'] },
       editorReadOnly: { orgId: 'org', actorId: 'ed2', orgRole: 'editor', scopes: ['flows:read'] },
     }),
@@ -50,13 +72,26 @@ test('fine-grained RBAC distinguishes owner/admin, editor, and viewer roles and 
 
   const auth = (token: string) => ({ authorization: `Bearer ${token}`, 'content-type': 'application/json' });
   assert.equal((await app.request('/v1/flows', { method: 'POST', headers: auth('editor'), body: JSON.stringify({ slug: 'editor-draft', title: 'Draft' }) })).status, 201);
+  assert.equal((await app.request('/v1/flows', { method: 'POST', headers: auth('consoleAdminProfile'), body: JSON.stringify({ slug: 'console-admin-draft', title: 'Draft' }) })).status, 201);
+  assert.equal((await app.request('/v1/flows', { method: 'POST', headers: auth('consoleUntrustedProfile'), body: JSON.stringify({ slug: 'untrusted-draft', title: 'Draft' }) })).status, 403);
+  assert.equal((await app.request('/v1/flows', { method: 'POST', headers: auth('member'), body: JSON.stringify({ slug: 'member-draft', title: 'Draft' }) })).status, 403);
+  assert.equal((await app.request('/v1/flows', { method: 'POST', headers: auth('consoleMemberProfile'), body: JSON.stringify({ slug: 'console-member-draft', title: 'Draft' }) })).status, 403);
   assert.equal((await app.request('/v1/flows', { method: 'POST', headers: auth('editorReadOnly'), body: JSON.stringify({ slug: 'editor-draft', title: 'Draft' }) })).status, 403);
   assert.equal((await app.request('/v1/flows', { method: 'POST', headers: auth('viewer'), body: JSON.stringify({ slug: 'viewer-draft', title: 'Draft' }) })).status, 403);
+  assert.equal((await app.request('/v1/flows', { headers: auth('consoleMemberProfile') })).status, 200);
+  assert.equal((await app.request('/v1/runs', { headers: auth('consoleMemberProfile') })).status, 200);
+  assert.equal((await app.request('/v1/extensions', { headers: auth('consoleMemberProfile') })).status, 200);
+  assert.equal((await app.request('/v1/quotas', { headers: auth('consoleMemberProfile') })).status, 200);
+  assert.equal((await app.request('/v1/runs/missing-run/steps', { headers: auth('consoleMemberProfile') })).status, 404);
+  assert.equal((await app.request('/v1/runs/missing-run/steps', { headers: auth('consoleUntrustedProfile') })).status, 403);
 
   assert.equal((await app.request('/v1/flows/editor-draft/publish', { method: 'POST', headers: auth('editor'), body: '{}' })).status, 403);
+  assert.equal((await app.request('/v1/flows/member-draft/publish', { method: 'POST', headers: auth('member'), body: '{}' })).status, 403);
+  assert.equal((await app.request('/v1/flows/console-member-draft/publish', { method: 'POST', headers: auth('consoleMemberProfile'), body: '{}' })).status, 403);
   assert.equal((await app.request('/v1/flows/editor-draft/webhook-token', { method: 'POST', headers: auth('editor'), body: '{}' })).status, 403);
   assert.equal((await app.request('/v1/quotas', { method: 'PUT', headers: auth('editor'), body: JSON.stringify({ max_runs_per_day: 5 }) })).status, 403);
   assert.equal((await app.request('/v1/audit/export', { headers: auth('editor') })).status, 403);
+  assert.equal((await app.request('/v1/audit/export', { headers: auth('consoleMemberProfile') })).status, 403);
   assert.equal((await app.request('/v1/audit/export', { headers: auth('viewer') })).status, 403);
 
   // Tenant admin cannot raise quota above operator ceiling

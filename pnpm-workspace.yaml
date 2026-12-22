@@ -1,3 +1,5 @@
 packages:
   - "packages/*"
   - "apps/*"
+minimumReleaseAgeExclude:
+  - '@archwayai/ui@0.12.0'

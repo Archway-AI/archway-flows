@@ -41,24 +41,44 @@ export class QuotaExceededError extends Error {
   }
 }
 
+function hasFirstPartyProfileScope(identity: AuthIdentity): boolean {
+  return (
+    identity.consoleAuth?.ok === true &&
+    identity.consoleAuth.firstPartyProfileSession === true
+  );
+}
+
+export function canRead(identity: AuthIdentity): boolean {
+  return (
+    !identity.scopes ||
+    identity.scopes.includes('flows:read') ||
+    identity.scopes.includes('flows:write') ||
+    hasFirstPartyProfileScope(identity)
+  );
+}
+
 export function canAuthor(identity: AuthIdentity): boolean {
   return (
-    (identity.orgRole === 'owner' || identity.orgRole === 'admin' || identity.orgRole === 'editor') &&
-    identity.scopes?.includes('flows:write') === true
+    (identity.orgRole === 'owner' ||
+      identity.orgRole === 'admin' ||
+      identity.orgRole === 'editor') &&
+    (identity.scopes?.includes('flows:write') === true || hasFirstPartyProfileScope(identity))
   );
 }
 
 export function canAdminWrite(identity: AuthIdentity): boolean {
   return (
     (identity.orgRole === 'owner' || identity.orgRole === 'admin') &&
-    identity.scopes?.includes('flows:write') === true
+    (identity.scopes?.includes('flows:write') === true || hasFirstPartyProfileScope(identity))
   );
 }
 
 export function canExportAudit(identity: AuthIdentity): boolean {
   return (
     (identity.orgRole === 'owner' || identity.orgRole === 'admin') &&
-    (identity.scopes?.includes('flows:read') === true || identity.scopes?.includes('flows:write') === true)
+    (identity.scopes?.includes('flows:read') === true ||
+      identity.scopes?.includes('flows:write') === true ||
+      hasFirstPartyProfileScope(identity))
   );
 }
 

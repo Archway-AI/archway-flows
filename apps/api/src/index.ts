@@ -47,6 +47,7 @@ import {
   canAdminWrite,
   canAuthor,
   canExportAudit,
+  canRead,
   chargeRunMetersLocked,
   consumeRunQuota,
   consumeRunQuotaBatch,
@@ -3772,7 +3773,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   });
   app.get('/v1/runs/:runId/steps', async (c) => {
     const identity = c.get('identity');
-    if (identity.scopes && !identity.scopes.includes('flows:read') && !identity.scopes.includes('flows:write')) {
+    if (!canRead(identity)) {
       return c.json({ ok: false, error: 'forbidden' }, 403);
     }
     const result = await withOrgTx(deps.pool, identity.orgId, async (client) => {
@@ -3831,7 +3832,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   });
   app.get('/v1/runs/:runId/stream', async (c) => {
     const identity = c.get('identity');
-    if (identity.scopes && !identity.scopes.includes('flows:read') && !identity.scopes.includes('flows:write')) {
+    if (!canRead(identity)) {
       return c.json({ ok: false, error: 'forbidden' }, 403);
     }
     const limited = rateLimit('stream', `${identity.orgId}:${identity.actorId}`); if (limited) return limited;

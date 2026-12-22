@@ -1,0 +1,38 @@
+# Flows design
+
+This app follows the [Archway app design guide](https://github.com/Archway-AI/archway-ui/blob/main/DESIGN.md). Read that first. This file holds only what is true for Flows.
+
+## Today, 22 December 2026
+
+- Uses `@archwayai/ui` 0.12.0 and wraps every screen in `AppFrame` (`apps/studio/src/components/FlowsAppFrame.tsx`).
+- Signs in through Archway Console's OAuth 2.1 PKCE flow (`/api/auth/sign-in`, `/api/auth/callback`, `/api/auth/sign-out`) when `ARCHWAY_CONSOLE_URL` is configured, keeping the access token sealed in an `HttpOnly` server cookie.
+- Reads Console frame data from `GET /api/apps/v1/frame` on the server and derives the on-screen app name from Console's data (`Automations` fallback when Console is configured; `Flows` when running standalone with `console="none"`).
+- Renders flow steps with distinct shapes by role (dark pill Start, hexagonal Check, neutral pill Wait or rule, Action Ledger Approval, purple Campaigns Message card, neutral Action card with `AppIcon` or service badge, and terminal Done/Exit markers).
+- Attention items (`archway.console-attention.v1`) are not reported by Flows yet.
+
+## Where it is in the code
+
+| Part | Path |
+| --- | --- |
+| Frame shell | `apps/studio/src/components/FlowsAppFrame.tsx` |
+| Server frame loader | `apps/studio/src/lib/server-frame.ts` |
+| Console PKCE sign-in and frame client | `apps/studio/src/lib/console-session.ts` |
+| Auth routes | `apps/studio/src/app/api/auth/{sign-in,callback,sign-out}/route.ts` |
+| Root layout | `apps/studio/src/app/layout.tsx` |
+| Step shapes | `apps/studio/src/components/FlowNodeCard.tsx` |
+| Automation editor | `apps/studio/src/components/FlowsStudioWorkspace.tsx` |
+
+## The design for this app
+
+What the shared design asks of this app and not of every app.
+
+- The app's name on screen comes from Console's data. The repository, the slug, and the packages stay `flows`.
+- A store is optional; organizations without stores run automations at organization scope.
+- Each kind of step has its own shape. Purple marks Archway Campaigns customer-facing message steps; connected third-party services keep a neutral card.
+- It also runs standalone without Console by passing `console="none"`.
+
+## Look at it
+
+`pnpm --filter ./apps/studio dev`, then open port 4102.
+
+Change this file in the same pull request as the screens.

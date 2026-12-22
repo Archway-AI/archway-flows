@@ -3,8 +3,8 @@ import { canonicalizeJson } from '@archwayai/flows-config';
 import { isObject } from './json-schema.js';
 
 export interface ConsoleJwks { keys: JsonWebKey[] }
-export interface ConsoleAuthConfig { issuerUrl: string; resourceUri: string; jwks?: ConsoleJwks; jwksUri?: string; clockSkewSeconds?: number; requiredScopes?: readonly string[]; jwksCacheTtlSeconds?: number; jwksCooldownSeconds?: number; jwksRefreshCooldownMs?: number; allowedJwksOrigins?: readonly string[]; allowedClientIds?: readonly string[]; maxTokenLifetimeSeconds?: number; now?: () => number }
-export type ConsoleAuthSuccess = { ok: true; actorKind: 'person'; expiresAtMs: number; subject: string; orgId: string; orgRole: string; storeId?: string; storeRole?: string; scopes: string[] };
+export interface ConsoleAuthConfig { issuerUrl: string; resourceUri: string; jwks?: ConsoleJwks; jwksUri?: string; clockSkewSeconds?: number; requiredScopes?: readonly string[]; acceptProfileScope?: boolean; firstPartyClientIds?: readonly string[]; allowLoopbackHttp?: boolean; jwksCacheTtlSeconds?: number; jwksCooldownSeconds?: number; jwksRefreshCooldownMs?: number; allowedJwksOrigins?: readonly string[]; allowedClientIds?: readonly string[]; maxTokenLifetimeSeconds?: number; now?: () => number }
+export type ConsoleAuthSuccess = { ok: true; actorKind: 'person'; expiresAtMs: number; subject: string; orgId: string; orgRole: string; storeId?: string; storeRole?: string; scopes: string[]; clientId?: string; firstPartyProfileSession?: boolean };
 /** Failure reason is internal audit data. HTTP callers must expose only error, never reason, in response bodies or WWW-Authenticate. */
 export type ConsoleAuthResult = ConsoleAuthSuccess | { ok: false; status: 401 | 403 | 503; error: string; reason: string };
 const unauthorized = (reason: string): ConsoleAuthResult => ({ ok: false, status: 401, error: 'invalid_token', reason });
@@ -16,9 +16,14 @@ const cache = new Map<string, CacheEntry>();
 export interface ConsoleAuthOptions { now?: () => number; fetch?: typeof fetch; timeoutMs?: number }
 export function clearConsoleJwksCache(): void { cache.clear(); }
 export function extractBearerToken(header: string | null | undefined): string | null { const match = /^Bearer ([A-Za-z0-9._~-]+)$/i.exec(header ?? ''); return match?.[1] ?? null; }
-function urlValid(value: unknown): value is string {
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
+function urlValid(value: unknown, allowLoopbackHttp = false): value is string {
   if (typeof value !== 'string' || value.includes('?') || value.includes('#')) return false;
-  try { const url = new URL(value); return url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash && (url.href === value || (url.pathname === '/' && url.origin === value)); } catch { return false; }
+  try {
+    const url = new URL(value);
+    const schemeOk = url.protocol === 'https:' || (allowLoopbackHttp && url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname));
+    return schemeOk && !url.username && !url.password && !url.search && !url.hash && (url.href === value || (url.pathname === '/' && url.origin === value));
+  } catch { return false; }
 }
 function safeObject(value: unknown): value is Record<string, unknown> {
   try { canonicalizeJson(value); } catch { return false; }
@@ -108,7 +113,8 @@ export async function verifyConsoleToken(token: string, config: ConsoleAuthConfi
     const skew = config.clockSkewSeconds ?? 30;
     const cooldown = config.jwksRefreshCooldownMs ?? (config.jwksCooldownSeconds === undefined ? 10000 : config.jwksCooldownSeconds * 1000);
     const maxLifetime = config.maxTokenLifetimeSeconds ?? 86400;
-    if (options.timeoutMs !== undefined && (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1 || options.timeoutMs > 2147483647) || !urlValid(config.issuerUrl) || !urlValid(config.resourceUri) || (config.jwks === undefined) === (config.jwksUri === undefined) || config.jwksUri !== undefined && (!urlValid(config.jwksUri) || new URL(config.jwksUri).origin !== new URL(config.issuerUrl).origin && !config.allowedJwksOrigins?.includes(new URL(config.jwksUri).origin)) || !Number.isInteger(skew) || skew < 0 || skew > 30 || !Number.isFinite(config.jwksCacheTtlSeconds ?? 300) || (config.jwksCacheTtlSeconds ?? 300) < 0 || !Number.isFinite(cooldown) || cooldown < 5000 || !Number.isSafeInteger(maxLifetime) || maxLifetime < 1 || config.allowedClientIds !== undefined && (!Array.isArray(config.allowedClientIds) || config.allowedClientIds.length === 0 || config.allowedClientIds.some(x => typeof x !== 'string' || !x))) return unauthorized('invalid_config');
+    const allowLoopback = config.allowLoopbackHttp === true;
+    if (options.timeoutMs !== undefined && (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1 || options.timeoutMs > 2147483647) || !urlValid(config.issuerUrl, allowLoopback) || !urlValid(config.resourceUri, allowLoopback) || (config.jwks === undefined) === (config.jwksUri === undefined) || config.jwksUri !== undefined && (!urlValid(config.jwksUri, allowLoopback) || new URL(config.jwksUri).origin !== new URL(config.issuerUrl).origin && !config.allowedJwksOrigins?.includes(new URL(config.jwksUri).origin)) || !Number.isInteger(skew) || skew < 0 || skew > 30 || !Number.isFinite(config.jwksCacheTtlSeconds ?? 300) || (config.jwksCacheTtlSeconds ?? 300) < 0 || !Number.isFinite(cooldown) || cooldown < 5000 || !Number.isSafeInteger(maxLifetime) || maxLifetime < 1 || config.allowedClientIds !== undefined && (!Array.isArray(config.allowedClientIds) || config.allowedClientIds.length === 0 || config.allowedClientIds.some(x => typeof x !== 'string' || !x)) || config.firstPartyClientIds !== undefined && (!Array.isArray(config.firstPartyClientIds) || config.firstPartyClientIds.length === 0 || config.firstPartyClientIds.some(x => typeof x !== 'string' || !x)) || config.acceptProfileScope === true && (!Array.isArray(config.firstPartyClientIds) || config.firstPartyClientIds.length === 0)) return unauthorized('invalid_config');
     if (typeof token !== 'string' || token.length > 8192) return unauthorized('malformed_token');
     const parts = token.split('.'); if (parts.length !== 3) return unauthorized('malformed_token');
     const header = decodeObject(parts[0]!); const payload = decodeObject(parts[1]!); const signature = decode(parts[2]!);
@@ -129,8 +135,11 @@ export async function verifyConsoleToken(token: string, config: ConsoleAuthConfi
     }
     if (payload.scope !== undefined && typeof payload.scope !== 'string') return unauthorized('invalid_scope');
     const scopes = typeof payload.scope === 'string' ? payload.scope.split(/\s+/).filter(Boolean) : [];
-    if ((config.requiredScopes?.length ? config.requiredScopes : ['flows:read']).some(scope => !scopes.includes(scope))) return { ok: false, status: 403, error: 'insufficient_scope', reason: 'insufficient_scope' };
-    return { ok: true, actorKind: 'person', expiresAtMs: payload.exp * 1000, subject: payload.sub, orgId: payload.org_id, orgRole: payload.org_role, storeId: hasStoreId ? payload.store_id as string : undefined, storeRole: hasStoreRole ? payload.store_role as string : undefined, scopes };
+    const clientIdClaim = typeof (payload.client_id ?? payload.azp) === 'string' ? ((payload.client_id ?? payload.azp) as string) : undefined;
+    const isFirstPartyProfile = config.acceptProfileScope === true && Boolean(clientIdClaim && config.firstPartyClientIds?.includes(clientIdClaim)) && scopes.includes('profile') && !scopes.some(s => s.startsWith('flows:'));
+    const required = config.requiredScopes?.length ? config.requiredScopes : (isFirstPartyProfile ? [] : ['flows:read']);
+    if (required.some(scope => !scopes.includes(scope))) return { ok: false, status: 403, error: 'insufficient_scope', reason: 'insufficient_scope' };
+    return { ok: true, actorKind: 'person', expiresAtMs: payload.exp * 1000, subject: payload.sub, orgId: payload.org_id, orgRole: payload.org_role, storeId: hasStoreId ? payload.store_id as string : undefined, storeRole: hasStoreRole ? payload.store_role as string : undefined, scopes, ...(clientIdClaim ? { clientId: clientIdClaim } : {}), ...(isFirstPartyProfile ? { firstPartyProfileSession: true } : {}) };
   } catch (error) { return error instanceof JwksUnavailable ? { ok: false, status: 503, error: 'temporarily_unavailable', reason: 'jwks_unavailable' } : unauthorized('invalid_token'); }
 }
 export const FLOWS_CONSOLE_APP_MANIFEST = {
@@ -152,8 +161,8 @@ export const FLOWS_CONSOLE_APP_MANIFEST = {
   auth: {
     mode: 'oidc_jwt_v1',
     actorKinds: ['person'],
-    allowedRoles: ['owner', 'admin', 'editor', 'viewer'],
-    roleMap: { owner: 'operator', admin: 'operator', editor: 'author', viewer: 'read_only' },
+    allowedRoles: ['owner', 'admin', 'editor', 'member', 'viewer'],
+    roleMap: { owner: 'operator', admin: 'operator', editor: 'author', member: 'read_only', viewer: 'read_only' },
   },
   config: { schema: 'archway.flows.config.v1', supportsPlanHash: true, supportsDryRun: true },
   deepLinks: { flows: '/flows', runs: '/runs', extensions: '/extensions' },

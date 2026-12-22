@@ -1,0 +1,86 @@
+import { cache } from 'react';
+import { cookies } from 'next/headers';
+import type { FrameConsole } from '@archwayai/ui/frame';
+import {
+  fetchConsoleFrameData,
+  getConsoleSessionCookieName,
+  readConsoleSessionFromCookieValueDetailed,
+  readConsoleSignInEnvConfig,
+} from './console-session';
+
+export interface ServerFrameContext {
+  readonly consoleConfigured: boolean;
+  readonly consoleState: FrameConsole | 'unavailable' | 'none';
+  readonly appName: string;
+  readonly signedIn: boolean;
+  readonly authUnavailable?: boolean;
+  readonly accountName?: string;
+  readonly orgRole?: string;
+  readonly storeId?: string;
+  readonly consoleUrl?: string;
+}
+
+export const readServerFrameContext = cache(async (): Promise<ServerFrameContext> => {
+  let config;
+  try {
+    config = readConsoleSignInEnvConfig();
+  } catch {
+    return {
+      consoleConfigured: true,
+      consoleState: 'unavailable',
+      appName: 'Automations',
+      signedIn: false,
+      authUnavailable: true,
+    };
+  }
+
+  if (!config) {
+    return {
+      consoleConfigured: false,
+      consoleState: 'none',
+      appName: 'Flows',
+      signedIn: false,
+    };
+  }
+
+  const cookieStore = await cookies();
+  const rawSession = cookieStore.get(getConsoleSessionCookieName(config))?.value;
+  const sessionRes = await readConsoleSessionFromCookieValueDetailed(rawSession, config);
+  if (sessionRes.status === 'unavailable') {
+    return {
+      consoleConfigured: true,
+      consoleState: 'unavailable',
+      appName: 'Automations',
+      signedIn: false,
+      authUnavailable: true,
+      consoleUrl: config.consoleUrl,
+    };
+  }
+  if (sessionRes.status !== 'authenticated') {
+    return {
+      consoleConfigured: true,
+      consoleState: 'unavailable',
+      appName: 'Automations',
+      signedIn: false,
+      consoleUrl: config.consoleUrl,
+    };
+  }
+
+  const { session } = sessionRes;
+  const frame = await fetchConsoleFrameData(config, session.accessToken, {
+    expectedOrgId: session.auth.orgId,
+  });
+  const flowsApp = frame?.apps.find(app => app.slug === 'flows');
+  const appName = flowsApp?.name ?? 'Automations';
+
+  return {
+    consoleConfigured: true,
+    consoleState: frame ?? 'unavailable',
+    appName,
+    signedIn: true,
+    accountName: session.auth.subject,
+    orgRole: session.auth.orgRole,
+    storeId: session.auth.storeId,
+    consoleUrl: config.consoleUrl,
+  };
+});

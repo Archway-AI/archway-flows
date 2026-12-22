@@ -27,7 +27,7 @@ export function GitOpsPanel({ flow, editable, dataSource, onChange, onReplaceFlo
   }, [dataSource, flow.slug, versionRefresh]);
   useEffect(() => {
     let live = true; setWorkspaceReady(false);
-    dataSource.listFlows().then(flows => { if (live) { setWorkspaceFlows(flows); setWorkspaceReady(true); } }).catch(reason => { if (live) setError(reason instanceof Error ? reason.message : 'Unable to load workspace flows'); });
+    dataSource.listFlows().then(flows => { if (live) { setWorkspaceFlows(flows); setWorkspaceReady(true); } }).catch(reason => { if (live) setError(reason instanceof Error ? reason.message : 'Unable to load organization flows'); });
     return () => { live = false; };
   }, [dataSource, flow.slug]);
   async function rollback(id: string) {
@@ -37,7 +37,7 @@ export function GitOpsPanel({ flow, editable, dataSource, onChange, onReplaceFlo
   }
   async function apply() {
     if (!editable || !plan?.ok || hasDeletes) return;
-    if ((plan.effective_resources.schedules?.length ?? 0) > 0) { setError('Schedules cannot be applied from this workspace.'); return; }
+    if ((plan.effective_resources.schedules?.length ?? 0) > 0) { setError('Schedules cannot be applied from this organization.'); return; }
     const candidates = plan.effective_resources.flows as StudioFlow[];
     const changes = new Set(plan.operations.filter(operation => operation.resource === 'flow' && operation.action !== 'delete').map(operation => operation.slug));
     const completed: string[] = [];
@@ -63,7 +63,7 @@ export function GitOpsPanel({ flow, editable, dataSource, onChange, onReplaceFlo
       {plan && !plan.ok && <pre className="studio-pre">{JSON.stringify(plan, null, 2)}</pre>}
       {plan?.ok && <><p>Risk: {plan.risk}</p><p className="mono">Plan {plan.plan_hash}</p><p className="mono">{plan.before_content_sha256} → {plan.after_content_sha256}</p><ul>{plan.operations.map(operation => <li key={`${operation.resource}:${operation.slug}`}>{operation.action} {operation.resource} {operation.slug}</li>)}</ul></>}
       {hasDeletes && <p className="studio-error">Destructive deletes must be reviewed and executed via <code>archway-flows apply --prune</code>.</p>}
-      <button type="button" className="studio-button studio-primary" disabled={!editable || !plan?.ok || hasDeletes} onClick={() => void apply()}>Apply plan to workspace</button>
+      <button type="button" className="studio-button studio-primary whitespace-nowrap" disabled={!editable || !plan?.ok || hasDeletes} onClick={() => void apply()}>Apply plan</button>
     </section>
   </div>;
 }

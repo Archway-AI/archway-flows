@@ -5,6 +5,7 @@ import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { ExternalLink } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { ExtensionRegistry } from '@archwayai/flows-extensions';
+import { useFlowsFrame } from '../../components/FlowsAppFrame';
 import { buildActionLedgerUrl } from '../../lib/api-client';
 import { ensureBrowserBuffer } from '../../lib/browser-shims/ensure-buffer';
 import { listAllStudioTemplates } from '../../lib/standalone-catalog';
@@ -100,6 +101,12 @@ interface FlowDirectoryEntry {
 }
 
 export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean }) {
+  const frame = useFlowsFrame();
+  const canCreateFlow =
+    !frame?.consoleConfigured ||
+    frame.orgRole === 'owner' ||
+    frame.orgRole === 'admin' ||
+    frame.orgRole === 'editor';
   const dataSource = useMemo(() => getStudioDataSource(apiEnabled), [apiEnabled]);
   const loadFlows = useCallback(async (): Promise<FlowDirectoryEntry[]> => {
     const [flows, summaries] = await Promise.all([
@@ -139,13 +146,10 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
   }
 
   return (
-    <main className="studio-page">
-      <div className="studio-heading">
-        <div>
-          <h1>Flows</h1>
-          <p>Inspect, validate, and edit workflow definitions in this workspace.</p>
-        </div>
-      </div>
+    <div className="studio-page">
+      <p className="studio-page-lead">
+        Inspect, validate, and edit automations in this organization.
+      </p>
 
       <section aria-label="Starter templates">
         <h2>Starter templates</h2>
@@ -154,7 +158,7 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
           <select className="studio-input" aria-label="Template app" value={app} onChange={event => setParam({ app: event.target.value })}><option value="">All apps</option>{[...new Set(templates.flatMap(template => [...template.apps]))].sort().map(value => <option key={value}>{value}</option>)}</select>
         </div>
         {templateError && <p className="studio-error" role="alert">{templateError}</p>}
-        <div className="studio-table-wrap"><table className="studio-table"><thead><tr><th>Template</th><th>Category</th><th>Apps</th><th>Action</th></tr></thead><tbody>{templates.filter(template => (!category || template.category === category) && (!app || template.apps.includes(app))).map(template => <tr key={template.slug}><td><strong>{template.title}</strong><p className="studio-muted">{template.description}</p></td><td>{template.category}</td><td>{template.apps.join(', ')}</td><td><button type="button" className="studio-button" disabled={cloningSlug !== null} onClick={() => void cloneTemplate(template.slug, template.title)}>Use template</button></td></tr>)}</tbody></table></div>
+        <div className="studio-table-wrap"><table className="studio-table"><thead><tr><th>Template</th><th>Category</th><th>Apps</th><th>Action</th></tr></thead><tbody>{templates.filter(template => (!category || template.category === category) && (!app || template.apps.includes(app))).map(template => <tr key={template.slug}><td><strong>{template.title}</strong><p className="studio-muted">{template.description}</p></td><td>{template.category}</td><td>{template.apps.join(', ')}</td><td>{canCreateFlow ? <button type="button" className="studio-button" disabled={cloningSlug !== null} onClick={() => void cloneTemplate(template.slug, template.title)}>Use template</button> : <span className="studio-muted">Read-only</span>}</td></tr>)}</tbody></table></div>
       </section>
 
       <div className="studio-filters">
@@ -188,10 +192,18 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
             return matchesQuery && matchesStatus;
           });
 
+          if (!entries.length) {
+            return (
+              <div className="studio-empty">
+                <p>No automations yet. Choose a starter template above to create your first flow.</p>
+              </div>
+            );
+          }
+
           if (!filtered.length) {
             return (
               <div className="studio-empty">
-                <p>No flows match the active filters.</p>
+                <p>No automations match the active filters.</p>
                 <button
                   type="button"
                   className="studio-button"
@@ -242,7 +254,7 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
           );
         }}
       </ResourceView>
-    </main>
+    </div>
   );
 }
 
@@ -262,13 +274,10 @@ export function RunsDirectory({
   const flowFilter = search.get('flow') ?? '';
 
   return (
-    <main className="studio-page">
-      <div className="studio-heading">
-        <div>
-          <h1>Runs</h1>
-          <p>Inspect workflow executions, step traces, and governance receipts.</p>
-        </div>
-      </div>
+    <div className="studio-page">
+      <p className="studio-page-lead">
+        Inspect automation executions, step traces, and Action Ledger receipts.
+      </p>
 
       <div className="studio-filters">
         <input
@@ -387,7 +396,7 @@ export function RunsDirectory({
           );
         }}
       </ResourceView>
-    </main>
+    </div>
   );
 }
 
@@ -398,13 +407,10 @@ export function ExtensionsDirectory({ apiEnabled = false }: { apiEnabled?: boole
   );
 
   return (
-    <main className="studio-page">
-      <div className="studio-heading">
-        <div>
-          <h1>Extensions</h1>
-          <p>Registered estate manifests, operations, pickers, and pinned schema hashes.</p>
-        </div>
-      </div>
+    <div className="studio-page">
+      <p className="studio-page-lead">
+        Registered estate manifests, operations, pickers, and pinned schema hashes.
+      </p>
 
       <ResourceView value={resource} retry={retry}>
         {(manifests: ExtensionManifest[]) => {
@@ -461,6 +467,6 @@ export function ExtensionsDirectory({ apiEnabled = false }: { apiEnabled?: boole
           );
         }}
       </ResourceView>
-    </main>
+    </div>
   );
 }

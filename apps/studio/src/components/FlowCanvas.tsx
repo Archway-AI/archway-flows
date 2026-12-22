@@ -66,6 +66,7 @@ function CanvasInner({
   }, [steps]);
 
   useEffect(() => {
+    const outgoingNodeIds = new Set(converted.edges.map(edge => edge.source));
     setNodes(
       converted.nodes.map(node => {
         const findings = validation.findingsByNode.get(node.id) ?? [];
@@ -75,6 +76,7 @@ function CanvasInner({
           selected: selectedNodeId === node.id,
           data: {
             ...node.data,
+            isTerminal: !outgoingNodeIds.has(node.id),
             errorCount: findings.filter(finding => finding.severity === 'error').length,
             warningCount: findings.filter(finding => finding.severity === 'warning').length,
             pinned: Object.hasOwn(flow.pinData ?? {}, node.id),

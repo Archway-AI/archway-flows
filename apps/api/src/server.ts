@@ -20,6 +20,10 @@ const consoleClientIds = process.env.ARCHWAY_CONSOLE_ALLOWED_CLIENT_IDS
   ?.split(',')
   .map(v => v.trim())
   .filter(Boolean);
+const consoleFirstPartyClientIds = process.env.ARCHWAY_CONSOLE_FIRST_PARTY_CLIENT_IDS
+  ?.split(',')
+  .map(v => v.trim())
+  .filter(Boolean);
 const ingressSecret = process.env.ARCHWAY_FLOWS_WEBHOOK_SECRET;
 const ledgerSecret = process.env.ARCHWAY_FLOWS_LEDGER_WEBHOOK_SECRET;
 const internalSecret = process.env.ARCHWAY_FLOWS_INTERNAL_SECRET;
@@ -41,6 +45,9 @@ const consoleResolver = hasConsoleJwt
       issuerUrl: consoleIssuer!,
       jwksUri: consoleJwksUri!,
       resourceUri: consoleResourceUri!,
+      acceptProfileScope: Boolean(consoleFirstPartyClientIds?.length),
+      ...(consoleFirstPartyClientIds?.length ? { firstPartyClientIds: consoleFirstPartyClientIds } : {}),
+      allowLoopbackHttp: process.env.ARCHWAY_CONSOLE_ALLOW_LOOPBACK_HTTP === '1',
       ...(consoleClientIds?.length ? { allowedClientIds: consoleClientIds } : {}),
     })
   : null;

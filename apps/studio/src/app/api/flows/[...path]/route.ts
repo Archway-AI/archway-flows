@@ -1,4 +1,8 @@
 import { NextRequest } from 'next/server';
+import {
+  readConsoleSessionDetailed,
+  readConsoleSignInEnvConfig,
+} from '../../../../lib/console-session';
 import { checkSameOriginRequest } from '../../../../lib/request-guard';
 
 export const dynamic = 'force-dynamic';
@@ -43,9 +47,20 @@ async function proxyRequest(
   const hasCallerBearer = Boolean(incomingAuth?.toLowerCase().startsWith('bearer '));
   const singleTenantFallback = process.env.ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY === '1';
   const isStateChanging = request.method === 'POST' || request.method === 'PUT' || request.method === 'DELETE';
-  const requireSameOriginHeader = isStateChanging;
+  const requireSameOriginHeader = isStateChanging || !hasCallerBearer;
 
-  const originFailure = checkSameOriginRequest(request.headers, { requireSameOriginHeader });
+  let consoleConfig;
+  try {
+    consoleConfig = readConsoleSignInEnvConfig();
+  } catch {
+    return Response.json({ ok: false, error: 'console_auth_misconfigured' }, { status: 500 });
+  }
+
+  const expectedOrigin = consoleConfig ? new URL(consoleConfig.redirectUri).origin : undefined;
+  const originFailure = checkSameOriginRequest(request.headers, {
+    requireSameOriginHeader,
+    expectedOrigin,
+  });
   if (originFailure) return originFailure;
 
   if (request.method === 'POST' || request.method === 'PUT') {
@@ -74,12 +89,23 @@ async function proxyRequest(
     return Response.json({ ok: false, error: 'forbidden_proxy_route' }, { status: 403 });
   }
 
-  const serverToken = singleTenantFallback ? process.env.ARCHWAY_FLOWS_TOKEN?.trim() : undefined;
-  const effectiveAuth = hasCallerBearer
-    ? incomingAuth!
-    : serverToken
-      ? `Bearer ${serverToken}`
-      : null;
+  let effectiveAuth: string | null = null;
+  if (hasCallerBearer) {
+    effectiveAuth = incomingAuth!;
+  } else if (consoleConfig) {
+    const sessionRes = await readConsoleSessionDetailed(request, consoleConfig);
+    if (sessionRes.status === 'unavailable') {
+      return Response.json({ ok: false, error: 'console_auth_unavailable' }, { status: 503 });
+    }
+    if (sessionRes.status !== 'authenticated') {
+      return Response.json({ ok: false, error: 'unauthorized' }, { status: 401 });
+    }
+    effectiveAuth = `Bearer ${sessionRes.session.accessToken}`;
+  } else if (singleTenantFallback) {
+    const serverToken = process.env.ARCHWAY_FLOWS_TOKEN?.trim();
+    effectiveAuth = serverToken ? `Bearer ${serverToken}` : null;
+  }
+
   if (!effectiveAuth) {
     return Response.json({ ok: false, error: 'unauthorized' }, { status: 401 });
   }

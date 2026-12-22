@@ -14,6 +14,10 @@
     "./browser": {
       "types": "./dist/browser.d.ts",
       "import": "./dist/browser.js"
+    },
+    "./console-auth": {
+      "types": "./dist/console-auth.d.ts",
+      "import": "./dist/console-auth.js"
     }
   },
   "scripts": {

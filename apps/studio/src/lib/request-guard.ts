@@ -23,7 +23,7 @@ export function isAllowedHost(hostHeader: string | null): boolean {
 
 export function checkSameOriginRequest(
   headers: Headers,
-  options: { requireSameOriginHeader?: boolean } = {},
+  options: { requireSameOriginHeader?: boolean; expectedOrigin?: string } = {},
 ): Response | null {
   const host = headers.get('host');
   if (!isAllowedHost(host)) {
@@ -37,14 +37,23 @@ export function checkSameOriginRequest(
   const origin = headers.get('origin')?.trim();
   let originMatches = false;
   if (origin) {
-    let originHost: string;
+    let originUrl: URL;
     try {
-      originHost = new URL(origin).host.toLowerCase();
+      originUrl = new URL(origin);
     } catch {
       return Response.json({ ok: false, error: 'invalid_origin' }, { status: 403 });
     }
-    if (originHost !== normalizedHost) {
-      return Response.json({ ok: false, error: 'cross_origin_forbidden' }, { status: 403 });
+    if (options.expectedOrigin) {
+      if (originUrl.origin.toLowerCase() !== options.expectedOrigin.toLowerCase()) {
+        return Response.json({ ok: false, error: 'cross_origin_forbidden' }, { status: 403 });
+      }
+    } else {
+      const protocolOk = isLoopbackHost(normalizedHost)
+        ? originUrl.protocol === 'http:' || originUrl.protocol === 'https:'
+        : originUrl.protocol === 'https:';
+      if (!protocolOk || originUrl.host.toLowerCase() !== normalizedHost) {
+        return Response.json({ ok: false, error: 'cross_origin_forbidden' }, { status: 403 });
+      }
     }
     originMatches = true;
   }

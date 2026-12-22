@@ -17,11 +17,12 @@
   "auth": {
     "mode": "oidc_jwt_v1",
     "actorKinds": ["person"],
-    "allowedRoles": ["owner", "admin", "editor", "viewer"],
+    "allowedRoles": ["owner", "admin", "editor", "member", "viewer"],
     "roleMap": {
       "owner": "operator",
       "admin": "operator",
       "editor": "author",
+      "member": "read_only",
       "viewer": "read_only"
     }
   },

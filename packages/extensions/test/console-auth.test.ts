@@ -114,3 +114,82 @@ test('JWKS origin, content type, limits and outages fail closed',async()=>{
   const allowed=await run({...remote,jwksUri:'https://other.example/jwks',allowedJwksOrigins:['https://other.example']},async()=>new Response(JSON.stringify({keys:[publicRsa]}),{headers:{'content-type':'application/jwk-set+json'}})); assert.equal(allowed.ok,true);
   const badCooldown=await run({...remote,jwksRefreshCooldownMs:4999},async()=>new Response()); assert.equal(badCooldown.ok,false);if(!badCooldown.ok)assert.equal(badCooldown.reason,'invalid_config');
 });
+
+test('first-party Console profile scope requires firstPartyClientIds and respects explicit requiredScopes', async () => {
+  const profileToken = token({ ...payload, org_role: 'member', client_id: 'flows-first-party', scope: 'profile' });
+  const deniedDefault = await verify(profileToken);
+  assert.equal(deniedDefault.ok, false);
+  if (!deniedDefault.ok) assert.equal(deniedDefault.reason, 'insufficient_scope');
+
+  const misconfiguredNoFirstParty = await verify(profileToken, {
+    ...config,
+    acceptProfileScope: true,
+    allowedClientIds: ['flows-first-party'],
+  });
+  assert.equal(misconfiguredNoFirstParty.ok, false);
+  if (!misconfiguredNoFirstParty.ok) assert.equal(misconfiguredNoFirstParty.reason, 'invalid_config');
+
+  // An allowlisted non-first-party client (e.g. CLI or third-party app) does NOT get implicit profile scope
+  const allowlistedNonFirstParty = await verify(
+    token({ ...payload, org_role: 'admin', client_id: 'partner-cli', scope: 'profile' }),
+    {
+      ...config,
+      acceptProfileScope: true,
+      allowedClientIds: ['flows-first-party', 'partner-cli'],
+      firstPartyClientIds: ['flows-first-party'],
+    },
+  );
+  assert.equal(allowlistedNonFirstParty.ok, false);
+  if (!allowlistedNonFirstParty.ok) assert.equal(allowlistedNonFirstParty.reason, 'insufficient_scope');
+
+  const allowedProfile = await verify(profileToken, {
+    ...config,
+    acceptProfileScope: true,
+    allowedClientIds: ['flows-first-party', 'partner-cli'],
+    firstPartyClientIds: ['flows-first-party'],
+  });
+  assert.equal(allowedProfile.ok, true);
+  if (allowedProfile.ok) {
+    assert.equal(allowedProfile.orgRole, 'member');
+    assert.equal(allowedProfile.clientId, 'flows-first-party');
+    assert.equal(allowedProfile.firstPartyProfileSession, true);
+    assert.deepEqual(allowedProfile.scopes, ['profile']);
+  }
+
+  const explicitScopeEnforced = await verify(profileToken, {
+    ...config,
+    acceptProfileScope: true,
+    firstPartyClientIds: ['flows-first-party'],
+    requiredScopes: ['flows:write'],
+  });
+  assert.equal(explicitScopeEnforced.ok, false);
+  if (!explicitScopeEnforced.ok) assert.equal(explicitScopeEnforced.reason, 'insufficient_scope');
+
+  const restrictedWithExplicitScope = await verify(
+    token({ ...payload, org_role: 'member', client_id: 'flows-first-party', scope: 'profile flows:read' }),
+    { ...config, acceptProfileScope: true, firstPartyClientIds: ['flows-first-party'], requiredScopes: ['flows:write'] },
+  );
+  assert.equal(restrictedWithExplicitScope.ok, false);
+  if (!restrictedWithExplicitScope.ok) assert.equal(restrictedWithExplicitScope.reason, 'insufficient_scope');
+
+  const loopbackConfig: ConsoleAuthConfig = {
+    issuerUrl: 'http://127.0.0.1:4100',
+    resourceUri: 'http://127.0.0.1:4101/v1',
+    jwks: { keys: [publicRsa] },
+    allowLoopbackHttp: true,
+    acceptProfileScope: true,
+    firstPartyClientIds: ['flows-first-party'],
+  };
+  const loopbackToken = token({
+    ...payload,
+    iss: loopbackConfig.issuerUrl,
+    aud: loopbackConfig.resourceUri,
+    client_id: 'flows-first-party',
+    scope: 'profile',
+  });
+  assert.equal((await verify(loopbackToken, loopbackConfig)).ok, true);
+  assert.equal(
+    (await verify(loopbackToken, { ...loopbackConfig, issuerUrl: 'http://example.com' })).ok,
+    false,
+  );
+});
