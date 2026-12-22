@@ -1,0 +1,163 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "crm-b2b-deal-to-quote",
+  "title": "Governed B2B Deal Proposal to Quote Issuance",
+  "description": "When a B2B deal advances to proposal, refreshes live deal state, gates quote issuance through Action Ledger approval, executes governed Lane 2 send with a cryptographic warrant, or alerts RevOps if declined or expired.",
+  "tenant": {
+    "connectProfileSlug": "store-primary"
+  },
+  "trigger": {
+    "id": "on_stage_changed",
+    "type": "connections_event",
+    "eventName": "crm_deal_stage_changed",
+    "filter": {
+      "op": "eq",
+      "path": "properties.to_stage",
+      "value": "proposal"
+    },
+    "idempotencyKey": {
+      "$expr": "trigger.event_id"
+    }
+  },
+  "nodes": [
+    {
+      "id": "refresh_deal",
+      "type": "refresh_entity",
+      "tool": "crm_get_deal",
+      "schemaHash": "sha256:d923f20567168cac9757fe64aa232e024aff3c9b9d414fb4de1f958678442ea7",
+      "sideEffects": "none",
+      "args": {
+        "deal_id": {
+          "$expr": "trigger.properties.deal_id"
+        }
+      }
+    },
+    {
+      "id": "check_proposal_qualified",
+      "type": "branch",
+      "condition": {
+        "op": "and",
+        "children": [
+          {
+            "op": "eq",
+            "path": "steps.refresh_deal.output.stage_slug",
+            "value": "proposal"
+          },
+          {
+            "op": "gte",
+            "path": "steps.refresh_deal.output.amount_cents",
+            "value": 100000
+          }
+        ]
+      }
+    },
+    {
+      "id": "approve_quote_issue",
+      "type": "approval",
+      "ledgerAction": "crm.issue.quote",
+      "governedTool": "crm_issue_quote",
+      "governedSchemaHash": "sha256:4aaab34ecdbfbc0f372d1309b73c82b04a89bf642a0240590c7a0eb1219e50c7",
+      "governedArgs": {
+        "quote_id": "01944444-5000-7000-8000-000000000001",
+        "recipient_email": "buyer@northstarroasters.com"
+      },
+      "risk": "high",
+      "target": {
+        "$expr": "steps.refresh_deal.output.id"
+      },
+      "amountCents": {
+        "$expr": "steps.refresh_deal.output.amount_cents"
+      },
+      "expiresInSec": 86400,
+      "input": {
+        "deal_id": {
+          "$expr": "steps.refresh_deal.output.id"
+        },
+        "deal_title": {
+          "$expr": "steps.refresh_deal.output.title"
+        },
+        "amount_cents": {
+          "$expr": "steps.refresh_deal.output.amount_cents"
+        },
+        "currency": {
+          "$expr": "steps.refresh_deal.output.currency"
+        }
+      }
+    },
+    {
+      "id": "issue_quote",
+      "type": "connect_tool",
+      "tool": "crm_issue_quote",
+      "schemaHash": "sha256:4aaab34ecdbfbc0f372d1309b73c82b04a89bf642a0240590c7a0eb1219e50c7",
+      "sideEffects": "non_idempotent",
+      "args": {
+        "quote_id": "01944444-5000-7000-8000-000000000001",
+        "recipient_email": "buyer@northstarroasters.com"
+      },
+      "warrantRef": {
+        "$expr": "steps.approve_quote_issue.output.warrant"
+      },
+      "idempotencyKey": {
+        "$expr": "steps.approve_quote_issue.output.warrant.actionId"
+      }
+    },
+    {
+      "id": "notify_declined",
+      "type": "connect_tool",
+      "tool": "slack_postMessage",
+      "schemaHash": "sha256:ee623f4098f7c59f50bd8b3a6d2a790606016d99b2b676cc76df62fd2acb9fbb",
+      "sideEffects": "idempotent",
+      "args": {
+        "channel": "#revops-deals",
+        "text": {
+          "$expr": "concat('Quote issuance for deal ', steps.refresh_deal.output.title, ' was ', steps.approve_quote_issue.output.decision)"
+        }
+      },
+      "idempotencyKey": {
+        "$expr": "concat('notify_declined:', trigger.event_id)"
+      }
+    }
+  ],
+  "edges": [
+    { "from": "on_stage_changed", "port": "out", "to": "refresh_deal" },
+    { "from": "refresh_deal", "port": "out", "to": "check_proposal_qualified" },
+    { "from": "check_proposal_qualified", "port": "true", "to": "approve_quote_issue" },
+    { "from": "approve_quote_issue", "port": "approved", "to": "issue_quote" },
+    { "from": "approve_quote_issue", "port": "rejected", "to": "notify_declined" },
+    { "from": "approve_quote_issue", "port": "expired", "to": "notify_declined" }
+  ],
+  "pinData": {
+    "on_stage_changed": {
+      "event_id": "evt_crm_deal_stage_changed_001",
+      "properties": {
+        "deal_id": "01944444-3000-7000-8000-000000000001",
+        "pipeline_slug": "wholesale",
+        "from_stage": "sample_review",
+        "to_stage": "proposal",
+        "amount_cents": 4800000,
+        "currency": "USD",
+        "company_id": "01944444-1000-7000-8000-000000000001",
+        "occurred_at": "2026-12-22T12:00:00Z"
+      }
+    },
+    "refresh_deal": {
+      "id": "01944444-3000-7000-8000-000000000001",
+      "title": "Northstar Q1 Regional Wholesale Rollout",
+      "pipeline_slug": "wholesale",
+      "stage_slug": "proposal",
+      "status": "open",
+      "amount_cents": 4800000,
+      "currency": "USD"
+    }
+  },
+  "ui": {
+    "positions": {
+      "on_stage_changed": { "x": 0, "y": 200 },
+      "refresh_deal": { "x": 320, "y": 200 },
+      "check_proposal_qualified": { "x": 640, "y": 200 },
+      "approve_quote_issue": { "x": 960, "y": 200 },
+      "issue_quote": { "x": 1280, "y": 140 },
+      "notify_declined": { "x": 1280, "y": 320 }
+    }
+  }
+}

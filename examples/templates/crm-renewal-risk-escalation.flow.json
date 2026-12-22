@@ -1,0 +1,83 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "crm-renewal-risk-escalation",
+  "title": "Cross-Estate Renewal Risk Escalation",
+  "description": "Listens for a Subscriptions billing failure event, immediately opens an urgent CRM follow-up task surfacing in /today, and alerts the account team.",
+  "tenant": {
+    "connectProfileSlug": "store-primary"
+  },
+  "trigger": {
+    "id": "on_billing_failed",
+    "type": "connections_event",
+    "eventName": "billing_attempt_failed",
+    "idempotencyKey": {
+      "$expr": "trigger.event_id"
+    }
+  },
+  "nodes": [
+    {
+      "id": "create_urgent_crm_task",
+      "type": "connect_tool",
+      "tool": "crm_create_task",
+      "schemaHash": "sha256:821e17fecb8ba4150f09573ae0b5adc9eb64d3f654cda78f874dde0abac178ac",
+      "sideEffects": "idempotent",
+      "args": {
+        "title": {
+          "$expr": "concat('Renewal billing failed for contract ', trigger.properties.contract_id, ' — reach out to buyer')"
+        },
+        "priority": "urgent",
+        "assignee_id": "alice"
+      },
+      "idempotencyKey": {
+        "$expr": "concat('renewal_task:', trigger.event_id)"
+      }
+    },
+    {
+      "id": "alert_account_team",
+      "type": "connect_tool",
+      "tool": "slack_postMessage",
+      "schemaHash": "sha256:ee623f4098f7c59f50bd8b3a6d2a790606016d99b2b676cc76df62fd2acb9fbb",
+      "sideEffects": "idempotent",
+      "args": {
+        "channel": "#revops-renewals",
+        "text": {
+          "$expr": "concat('Opened urgent CRM /today task for failed billing on contract ', trigger.properties.contract_id)"
+        }
+      },
+      "idempotencyKey": {
+        "$expr": "concat('renewal_slack:', trigger.event_id)"
+      }
+    }
+  ],
+  "edges": [
+    { "from": "on_billing_failed", "port": "out", "to": "create_urgent_crm_task" },
+    { "from": "create_urgent_crm_task", "port": "out", "to": "alert_account_team" }
+  ],
+  "pinData": {
+    "on_billing_failed": {
+      "event_id": "evt_billing_attempt_failed_771",
+      "properties": {
+        "contract_id": "contract_pacific_2026",
+        "billing_attempt_id": "attempt_pacific_2026_02",
+        "attempt_number": 2,
+        "failure_reason_code": "insufficient_funds",
+        "amount_cents": 1250000,
+        "currency": "USD",
+        "status": "past_due",
+        "selling_plan_id": "plan_wholesale_net30",
+        "occurred_at": "2026-12-22T12:00:00Z"
+      }
+    },
+    "create_urgent_crm_task": {
+      "id": "01944444-6000-7000-8000-000000000099",
+      "status": "open"
+    }
+  },
+  "ui": {
+    "positions": {
+      "on_billing_failed": { "x": 0, "y": 200 },
+      "create_urgent_crm_task": { "x": 340, "y": 200 },
+      "alert_account_team": { "x": 680, "y": 200 }
+    }
+  }
+}

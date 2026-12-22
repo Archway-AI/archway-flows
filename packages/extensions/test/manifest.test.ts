@@ -4,8 +4,8 @@ import { readFileSync } from 'node:fs';
 import { validateFlowDefinition } from '@archwayai/flows-config';
 import {
   BUILTIN_ESTATE_MANIFESTS, CAMPAIGNS_EXTENSION_MANIFEST, CONVERT_EXTENSION_MANIFEST,
-  HELPDESK_EXTENSION_MANIFEST, createEstateExtensionRegistry, ExtensionRegistry,
-  validateExtensionManifest, validateFlowExtensionManifest,
+  CRM_EXTENSION_MANIFEST, HELPDESK_EXTENSION_MANIFEST, createEstateExtensionRegistry,
+  ExtensionRegistry, validateExtensionManifest, validateFlowExtensionManifest,
 } from '../dist/index.js';
 import { isObject, matchesJsonSchema, validateJsonSchema } from '../dist/json-schema.js';
 
@@ -27,7 +27,8 @@ test('estate manifests validate and hash is independent of object key order', ()
 test('Campaigns, Convert and Helpdesk register their refresh queries and action policies', () => {
   const registry = createEstateExtensionRegistry();
   const manifests = [CAMPAIGNS_EXTENSION_MANIFEST, CONVERT_EXTENSION_MANIFEST, HELPDESK_EXTENSION_MANIFEST];
-  assert.deepEqual(BUILTIN_ESTATE_MANIFESTS.slice(3), manifests);
+  assert.deepEqual(BUILTIN_ESTATE_MANIFESTS.slice(3, 6), manifests);
+  assert.equal(BUILTIN_ESTATE_MANIFESTS[6], CRM_EXTENSION_MANIFEST);
   assert.deepEqual(manifests.flatMap(m => m.triggers.map(t => [t.eventName, t.refreshQueryId])), [
     ['campaign_sent', 'campaigns.get_campaign'],
     ['deliverability_alert', 'campaigns.get_campaign'],
@@ -185,11 +186,15 @@ test('JSON Schema matching enforces scalar, object, array and prototype constrai
 
 test('registry exports isolated metadata and detects cross-app collisions', () => {
   const registry = createEstateExtensionRegistry();
-  assert.equal(registry.listManifests().length, 6);
+  assert.equal(registry.listManifests().length, 7);
   assert.equal(registry.getTriggerByEventName('order_created')?.refreshQueryId,'commerce.get_order');
+  assert.equal(registry.getTriggerByEventName('crm_deal_stage_changed')?.refreshQueryId,'crm.get_deal');
   assert.ok(registry.getAction('reviews.publish_review'));
+  assert.equal(registry.getAction('crm.issue_quote')?.defaultRisk, 'high');
+  assert.equal(registry.getAction('crm.issue_quote')?.sideEffects, 'non_idempotent');
   assert.equal(registry.getPicker('commerce.locations')?.labelPath,'name');
-  assert.equal(registry.exportPaletteMetadata().triggers.length, 19);
+  assert.equal(registry.getPicker('crm.pipelines')?.valuePath,'slug');
+  assert.equal(registry.exportPaletteMetadata().triggers.length, 23);
   const tools = registry.exportConnectToolDescriptors();
   assert.equal(tools.commerce_get_order?.kind,'query');
   assert.equal(registry.exportKernelToolSchemas().commerce_get_order?.name,'commerce_get_order');

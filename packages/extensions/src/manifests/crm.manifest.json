@@ -1,0 +1,339 @@
+{
+  "schema": "archway.flow-extension.v1",
+  "appSlug": "crm",
+  "version": "1.0.0",
+  "title": "CRM",
+  "description": "Agent-driven B2B CRM triggers, queries, and governed revenue actions for Archway Flows.",
+  "triggers": [
+    {
+      "id": "crm.deal_stage_changed",
+      "eventName": "crm_deal_stage_changed",
+      "title": "Deal Stage Changed",
+      "description": "Emitted when a deal transitions between pipeline stages.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "deal_id": { "type": "string", "maxLength": 128 },
+          "pipeline_slug": { "type": "string", "maxLength": 64 },
+          "from_stage": { "type": "string", "maxLength": 64 },
+          "to_stage": { "type": "string", "maxLength": 64 },
+          "amount_cents": { "type": "integer", "minimum": 0 },
+          "currency": { "type": "string", "maxLength": 3 },
+          "company_id": { "type": "string", "maxLength": 128 },
+          "occurred_at": { "type": "string", "format": "date-time" }
+        },
+        "required": ["deal_id", "pipeline_slug", "from_stage", "to_stage", "amount_cents", "currency", "occurred_at"],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "deal_id": "01944444-1111-7222-8333-444444444444",
+        "pipeline_slug": "wholesale",
+        "from_stage": "sample_review",
+        "to_stage": "proposal",
+        "amount_cents": 4800000,
+        "currency": "USD",
+        "company_id": "01944444-1111-7222-8333-555555555555",
+        "occurred_at": "2026-12-22T12:00:00Z"
+      },
+      "refreshQueryId": "crm.get_deal"
+    },
+    {
+      "id": "crm.deal_won",
+      "eventName": "crm_deal_won",
+      "title": "Deal Won",
+      "description": "Emitted when a deal closes won and is eligible for B2B provisioning.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "deal_id": { "type": "string", "maxLength": 128 },
+          "company_id": { "type": "string", "maxLength": 128 },
+          "amount_cents": { "type": "integer", "minimum": 0 },
+          "currency": { "type": "string", "maxLength": 3 },
+          "occurred_at": { "type": "string", "format": "date-time" }
+        },
+        "required": ["deal_id", "amount_cents", "currency", "occurred_at"],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "deal_id": "01944444-1111-7222-8333-444444444444",
+        "company_id": "01944444-1111-7222-8333-555555555555",
+        "amount_cents": 4800000,
+        "currency": "USD",
+        "occurred_at": "2026-12-22T12:00:00Z"
+      },
+      "refreshQueryId": "crm.get_deal"
+    },
+    {
+      "id": "crm.quote_issued",
+      "eventName": "crm_quote_issued",
+      "title": "Quote Issued",
+      "description": "Emitted when a versioned B2B quote is sent to a buyer under Action Ledger governance.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "quote_id": { "type": "string", "maxLength": 128 },
+          "deal_id": { "type": "string", "maxLength": 128 },
+          "version_num": { "type": "integer", "minimum": 1 },
+          "total_cents": { "type": "integer", "minimum": 0 },
+          "currency": { "type": "string", "maxLength": 3 },
+          "occurred_at": { "type": "string", "format": "date-time" }
+        },
+        "required": ["quote_id", "deal_id", "version_num", "total_cents", "currency", "occurred_at"],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "quote_id": "01944444-1111-7222-8333-666666666666",
+        "deal_id": "01944444-1111-7222-8333-444444444444",
+        "version_num": 1,
+        "total_cents": 4800000,
+        "currency": "USD",
+        "occurred_at": "2026-12-22T12:00:00Z"
+      },
+      "refreshQueryId": "crm.get_deal"
+    },
+    {
+      "id": "crm.lead_routed",
+      "eventName": "crm_lead_routed",
+      "title": "Inbound Lead Routed",
+      "description": "Emitted when an inbound B2B lead is deterministically matched, deduplicated, and assigned to an owner.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "person_id": { "type": "string", "maxLength": 128 },
+          "company_id": { "type": "string", "maxLength": 128 },
+          "deal_id": { "type": "string", "maxLength": 128 },
+          "assigned_owner_id": { "type": "string", "maxLength": 128 },
+          "routing_reason": { "type": "string", "maxLength": 128 },
+          "source": { "type": "string", "maxLength": 128 },
+          "occurred_at": { "type": "string", "format": "date-time" }
+        },
+        "required": ["person_id", "company_id", "assigned_owner_id", "routing_reason", "source", "occurred_at"],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "person_id": "01944444-1111-7222-8333-777777777777",
+        "company_id": "01944444-1111-7222-8333-555555555555",
+        "assigned_owner_id": "alice",
+        "routing_reason": "existing_account_owner",
+        "source": "wholesale_form",
+        "occurred_at": "2026-12-22T12:00:00Z"
+      }
+    }
+  ],
+  "queries": [
+    {
+      "id": "crm.get_deal",
+      "title": "Get Deal",
+      "description": "Fetch current deal stage, value, currency, and ownership.",
+      "toolOrOperation": "crm_get_deal",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "deal_id": { "type": "string", "maxLength": 128 }
+        },
+        "required": ["deal_id"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "title": { "type": "string" },
+          "pipeline_slug": { "type": "string" },
+          "stage_slug": { "type": "string" },
+          "status": { "type": "string" },
+          "amount_cents": { "type": "integer", "minimum": 0 },
+          "currency": { "type": "string" }
+        },
+        "required": ["id", "title", "pipeline_slug", "stage_slug", "status", "amount_cents", "currency"],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "crm.list_pipelines",
+      "title": "List Pipelines",
+      "description": "List configured sales and wholesale pipelines for Flow pickers.",
+      "toolOrOperation": "crm_list_pipelines",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "slug": { "type": "string" },
+                "name": { "type": "string" }
+              },
+              "required": ["slug", "name"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": ["items"],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    }
+  ],
+  "actions": [
+    {
+      "id": "crm.upsert_company",
+      "title": "Upsert Company",
+      "description": "Idempotently create or update a company matched by normalized domain.",
+      "toolOrOperation": "crm_upsert_company",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "domain": { "type": "string", "maxLength": 255 },
+          "name": { "type": "string", "maxLength": 255 },
+          "industry": { "type": "string", "maxLength": 128 }
+        },
+        "required": ["domain", "name"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "action": { "type": "string" }
+        },
+        "required": ["id", "action"],
+        "additionalProperties": false
+      },
+      "sideEffects": "idempotent",
+      "defaultRisk": "low"
+    },
+    {
+      "id": "crm.move_deal_stage",
+      "title": "Move Deal Stage",
+      "description": "Transition a deal to a target pipeline stage after evaluating Stage-Gate Blueprints.",
+      "toolOrOperation": "crm_move_deal_stage",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "deal_id": { "type": "string", "maxLength": 128 },
+          "stage_slug": { "type": "string", "maxLength": 64 }
+        },
+        "required": ["deal_id", "stage_slug"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "stage_slug": { "type": "string" }
+        },
+        "required": ["id", "stage_slug"],
+        "additionalProperties": false
+      },
+      "sideEffects": "idempotent",
+      "defaultRisk": "standard"
+    },
+    {
+      "id": "crm.issue_quote",
+      "title": "Issue Versioned Quote",
+      "description": "Send a versioned B2B quote via Lane 2 transactional mail under Action Ledger warrant governance.",
+      "toolOrOperation": "crm_issue_quote",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "quote_id": { "type": "string", "maxLength": 128 },
+          "recipient_email": { "type": "string", "maxLength": 255 }
+        },
+        "required": ["quote_id", "recipient_email"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "quote_id": { "type": "string" },
+          "status": { "type": "string" },
+          "provider_message_id": { "type": "string" }
+        },
+        "required": ["quote_id", "status", "provider_message_id"],
+        "additionalProperties": false
+      },
+      "sideEffects": "non_idempotent",
+      "defaultRisk": "high"
+    },
+    {
+      "id": "crm.route_inbound_lead",
+      "title": "Route Inbound Lead",
+      "description": "Deterministically normalize, deduplicate, match account hierarchy/territory, upsert Company + Person, and assign SLA task.",
+      "toolOrOperation": "crm_route_inbound_lead",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "email": { "type": "string", "maxLength": 255 },
+          "first_name": { "type": "string", "maxLength": 128 },
+          "last_name": { "type": "string", "maxLength": 128 },
+          "company_name": { "type": "string", "maxLength": 255 },
+          "domain": { "type": "string", "maxLength": 255 },
+          "industry": { "type": "string", "maxLength": 128 },
+          "source": { "type": "string", "maxLength": 128 }
+        },
+        "required": ["email", "source"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "assigned_owner_id": { "type": "string" },
+          "routing_reason": { "type": "string" },
+          "company_id": { "type": "string" },
+          "person_id": { "type": "string" }
+        },
+        "required": ["assigned_owner_id", "routing_reason", "company_id", "person_id"],
+        "additionalProperties": false
+      },
+      "sideEffects": "idempotent",
+      "defaultRisk": "low"
+    },
+    {
+      "id": "crm.create_task",
+      "title": "Create Follow-Up Task",
+      "description": "Create an assigned CRM follow-up task surfacing in /today.",
+      "toolOrOperation": "crm_create_task",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "object_slug": { "type": "string", "maxLength": 64 },
+          "record_id": { "type": "string", "maxLength": 128 },
+          "title": { "type": "string", "maxLength": 300 },
+          "priority": { "type": "string", "enum": ["low", "normal", "high", "urgent"] },
+          "assignee_id": { "type": "string", "maxLength": 128 }
+        },
+        "required": ["title", "priority"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "status": { "type": "string" }
+        },
+        "required": ["id", "status"],
+        "additionalProperties": false
+      },
+      "sideEffects": "idempotent",
+      "defaultRisk": "low"
+    }
+  ],
+  "pickers": [
+    {
+      "id": "crm.pipelines",
+      "title": "Pipelines",
+      "queryId": "crm.list_pipelines",
+      "labelPath": "name",
+      "valuePath": "slug"
+    }
+  ]
+}

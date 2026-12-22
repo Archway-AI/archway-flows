@@ -446,7 +446,7 @@ test('extension catalog requires authentication and auth failures expose only pu
   const result = await response.json() as { ok: boolean; extensions: unknown[]; palette: { triggers: unknown[] } };
   assert.equal(result.ok, true);
   assert.equal(result.extensions.length, BUILTIN_ESTATE_MANIFESTS.length);
-  assert.equal(result.extensions.length, 6);
+  assert.equal(result.extensions.length, 7);
   const expectedTriggerCount = BUILTIN_ESTATE_MANIFESTS.reduce((sum, manifest) => sum + manifest.triggers.length, 0);
   assert.equal(result.palette.triggers.length, expectedTriggerCount);
 });
