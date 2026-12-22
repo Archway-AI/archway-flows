@@ -4,6 +4,7 @@ import reviews from './reviews.manifest.json' with { type: 'json' };
 import campaigns from './campaigns.manifest.json' with { type: 'json' };
 import convert from './convert.manifest.json' with { type: 'json' };
 import helpdesk from './helpdesk.manifest.json' with { type: 'json' };
+import crm from './crm.manifest.json' with { type: 'json' };
 import { ExtensionRegistry } from '../manifest.js';
 
 export const COMMERCE_EXTENSION_MANIFEST = commerce;
@@ -12,7 +13,8 @@ export const REVIEWS_EXTENSION_MANIFEST = reviews;
 export const CAMPAIGNS_EXTENSION_MANIFEST = campaigns;
 export const CONVERT_EXTENSION_MANIFEST = convert;
 export const HELPDESK_EXTENSION_MANIFEST = helpdesk;
-export const BUILTIN_ESTATE_MANIFESTS = [commerce, subscriptions, reviews, campaigns, convert, helpdesk] as const;
+export const CRM_EXTENSION_MANIFEST = crm;
+export const BUILTIN_ESTATE_MANIFESTS = [commerce, subscriptions, reviews, campaigns, convert, helpdesk, crm] as const;
 export const ESTATE_EXTENSION_MANIFESTS = BUILTIN_ESTATE_MANIFESTS;
 export function createEstateExtensionRegistry(): ExtensionRegistry {
   const registry = new ExtensionRegistry();

@@ -22,8 +22,8 @@ import {
 } from '../dist/index.js';
 
 test('curated Top-25 connector pack leaves estate manifests and core templates untouched', () => {
-  assert.equal(ESTATE_EXTENSION_MANIFESTS.length, 6);
-  assert.equal(FLOW_TEMPLATES.length, 12);
+  assert.equal(ESTATE_EXTENSION_MANIFESTS.length, 7);
+  assert.equal(FLOW_TEMPLATES.length, 15);
   assert.equal(TOP25_CONNECTOR_PACK.length, 25);
   assert.equal(new Set(TOP25_CONNECTOR_PACK.map(c => c.slug)).size, 25);
 });

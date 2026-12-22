@@ -16,7 +16,7 @@ const tools = registry.exportConnectToolDescriptors();
 const schemas = registry.exportKernelToolSchemas();
 const slackHash = 'sha256:ee623f4098f7c59f50bd8b3a6d2a790606016d99b2b676cc76df62fd2acb9fbb';
 
-test('all six estate manifests validate and register together without collisions', () => {
+test('all seven estate manifests validate and register together without collisions', () => {
   const extensions = new ExtensionRegistry();
   for (const manifest of ESTATE_EXTENSION_MANIFESTS) {
     const result = validateFlowExtensionManifest(manifest);
@@ -27,7 +27,7 @@ test('all six estate manifests validate and register together without collisions
     assert.ok(registration.ok);
   }
   assert.deepEqual(extensions.listManifests().map(m => m.appSlug),
-    ['commerce', 'subscriptions', 'reviews', 'campaigns', 'convert', 'helpdesk']);
+    ['commerce', 'subscriptions', 'reviews', 'campaigns', 'convert', 'helpdesk', 'crm']);
   assert.deepEqual(extensions.listManifests(), registry.listManifests());
 });
 
@@ -70,14 +70,17 @@ const routes: Record<string, string[]> = {
     'helpdesk_tag_ticket', 'helpdesk_assign_queue',
   ],
   'ops-webhook-sync-enrichment': ['webhook', 'transform', 'branch', 'GET', 'respond_to_webhook'],
+  'crm-inbound-lead-routing': ['webhook', 'crm_route_inbound_lead', 'slack_postMessage', 'respond_to_webhook'],
+  'crm-b2b-deal-to-quote': ['crm_deal_stage_changed', 'crm_get_deal', 'branch', 'approval', 'crm_issue_quote'],
+  'crm-renewal-risk-escalation': ['billing_attempt_failed', 'crm_create_task', 'slack_postMessage'],
 };
 
 test('the catalog, packaged JSON and example JSON agree byte for byte and lookups are isolated', () => {
   const examples = new URL('../../../examples/templates/', import.meta.url);
   const packaged = new URL('../src/templates/', import.meta.url);
   const filenames = Object.keys(routes).map(slug => slug + '.flow.json').sort();
-  assert.equal(FLOW_TEMPLATES.length, 12);
-  assert.equal(new Set(FLOW_TEMPLATES.map(t => t.id)).size, 12);
+  assert.equal(FLOW_TEMPLATES.length, 15);
+  assert.equal(new Set(FLOW_TEMPLATES.map(t => t.id)).size, 15);
   assert.deepEqual(FLOW_TEMPLATES.map(t => t.slug).sort(), Object.keys(routes).sort());
   for (const dir of [examples, packaged]) {
     assert.deepEqual(readdirSync(dir).filter(s => s.endsWith('.flow.json')).sort(), filenames);

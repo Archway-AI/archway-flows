@@ -11,6 +11,9 @@ import deliverability from './templates/campaigns-deliverability-circuit-breaker
 import guardrail from './templates/convert-guardrail-auto-pause.flow.json' with { type: 'json' };
 import triage from './templates/helpdesk-vip-ai-triage.flow.json' with { type: 'json' };
 import enrichment from './templates/ops-webhook-sync-enrichment.flow.json' with { type: 'json' };
+import crmInboundLeadRouting from './templates/crm-inbound-lead-routing.flow.json' with { type: 'json' };
+import crmDealToQuote from './templates/crm-b2b-deal-to-quote.flow.json' with { type: 'json' };
+import crmRenewalRiskEscalation from './templates/crm-renewal-risk-escalation.flow.json' with { type: 'json' };
 
 export interface FlowTemplateDescriptor {
   readonly id: string;
@@ -42,6 +45,9 @@ export const FLOW_TEMPLATES: readonly FlowTemplateDescriptor[] = [
   { definition: guardrail, category: 'Convert', apps: ['convert', 'slack'], tags: ['experiment', 'approval'] },
   { definition: triage, category: 'Helpdesk', apps: ['helpdesk'], tags: ['vip', 'ai', 'triage'] },
   { definition: enrichment, category: 'Operations', apps: ['flows'], tags: ['webhook', 'http', 'enrichment'] },
+  { definition: crmInboundLeadRouting, category: 'CRM', apps: ['crm', 'slack'], tags: ['inbound', 'routing', 'webhook'] },
+  { definition: crmDealToQuote, category: 'CRM', apps: ['crm', 'slack'], tags: ['deals', 'quotes', 'approval'] },
+  { definition: crmRenewalRiskEscalation, category: 'CRM', apps: ['subscriptions', 'crm', 'slack'], tags: ['renewals', 'billing', 'sla'] },
 ].map(({ definition, category, apps, tags }) => ({
   id: definition.slug,
   slug: definition.slug,

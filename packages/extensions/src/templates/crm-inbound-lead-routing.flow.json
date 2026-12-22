@@ -1,0 +1,132 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "crm-inbound-lead-routing",
+  "title": "Deterministic B2B Inbound Lead Routing",
+  "description": "Normalizes an inbound B2B inquiry webhook, deduplicates and routes deterministically via account owner stickiness, territory filter, or round-robin, notifies the assigned rep, and returns the routing assignment.",
+  "tenant": {
+    "connectProfileSlug": "store-primary"
+  },
+  "trigger": {
+    "id": "on_inbound_webhook",
+    "type": "webhook",
+    "webhookSecretRef": {
+      "$secretRef": "vault:webhooks/crm-inbound-signing"
+    },
+    "idempotencyKey": {
+      "$expr": "trigger.submission_id"
+    }
+  },
+  "nodes": [
+    {
+      "id": "route_lead",
+      "type": "connect_tool",
+      "tool": "crm_route_inbound_lead",
+      "schemaHash": "sha256:41da6a5f1623785505d2a88b5a8647e1aaea7f622399e92ddb5e761c6e304dd1",
+      "sideEffects": "idempotent",
+      "args": {
+        "email": {
+          "$expr": "trigger.email"
+        },
+        "first_name": {
+          "$expr": "trigger.first_name"
+        },
+        "last_name": {
+          "$expr": "trigger.last_name"
+        },
+        "company_name": {
+          "$expr": "trigger.company_name"
+        },
+        "domain": {
+          "$expr": "trigger.domain"
+        },
+        "industry": {
+          "$expr": "trigger.industry"
+        },
+        "source": "inbound_wholesale_form"
+      },
+      "idempotencyKey": {
+        "$expr": "concat('route_lead:', trigger.submission_id)"
+      }
+    },
+    {
+      "id": "notify_sales_channel",
+      "type": "connect_tool",
+      "tool": "slack_postMessage",
+      "schemaHash": "sha256:ee623f4098f7c59f50bd8b3a6d2a790606016d99b2b676cc76df62fd2acb9fbb",
+      "sideEffects": "idempotent",
+      "args": {
+        "channel": "#revops-inbound",
+        "text": {
+          "$expr": "concat('Routed inbound lead ', trigger.company_name, ' to ', steps.route_lead.output.assigned_owner_id, ' via ', steps.route_lead.output.routing_reason)"
+        }
+      },
+      "idempotencyKey": {
+        "$expr": "concat('notify_inbound:', trigger.submission_id)"
+      }
+    },
+    {
+      "id": "respond_ok",
+      "type": "respond_to_webhook",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "assigned_owner_id": {
+          "$expr": "steps.route_lead.output.assigned_owner_id"
+        },
+        "routing_reason": {
+          "$expr": "steps.route_lead.output.routing_reason"
+        },
+        "company_id": {
+          "$expr": "steps.route_lead.output.company_id"
+        },
+        "person_id": {
+          "$expr": "steps.route_lead.output.person_id"
+        }
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "on_inbound_webhook",
+      "port": "out",
+      "to": "route_lead"
+    },
+    {
+      "from": "route_lead",
+      "port": "out",
+      "to": "notify_sales_channel"
+    },
+    {
+      "from": "notify_sales_channel",
+      "port": "out",
+      "to": "respond_ok"
+    }
+  ],
+  "pinData": {
+    "on_inbound_webhook": {
+      "submission_id": "sub_01944444_001",
+      "email": "maya@northstarroasters.com",
+      "first_name": "Maya",
+      "last_name": "Chen",
+      "company_name": "Northstar Roasters",
+      "domain": "northstarroasters.com",
+      "industry": "Specialty Beverage"
+    },
+    "route_lead": {
+      "assigned_owner_id": "alice",
+      "routing_reason": "existing_account_owner",
+      "company_id": "01944444-1000-7000-8000-000000000001",
+      "person_id": "01944444-2000-7000-8000-000000000001"
+    }
+  },
+  "ui": {
+    "positions": {
+      "on_inbound_webhook": { "x": 0, "y": 200 },
+      "route_lead": { "x": 320, "y": 200 },
+      "notify_sales_channel": { "x": 640, "y": 200 },
+      "respond_ok": { "x": 960, "y": 200 }
+    }
+  }
+}
