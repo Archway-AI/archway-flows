@@ -3630,13 +3630,16 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       let claim;
       try {
         claim = await withOrgTx(deps.pool, ingress.orgId, async (client) => {
-          const result = await client.query<Pick<FlowRow, 'id' | 'slug' | 'active_version_id' | 'status'> & { definition_json: ObjectValue | null }>(
-            `SELECT f.id,f.slug,f.active_version_id,f.status,v.definition_json
-             FROM fl_flows f LEFT JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=f.active_version_id
-             WHERE f.id=$1 FOR SHARE OF f`, [candidate.flow_id],
+          const flowRes = await client.query<Pick<FlowRow, 'id' | 'slug' | 'active_version_id' | 'status'>>(
+            'SELECT id,slug,active_version_id,status FROM fl_flows WHERE id=$1 FOR SHARE',
+            [candidate.flow_id],
           );
-          const flow = result.rows[0];
-          if (!flow || flow.status !== 'active') return { kind: 'skipped' as const };
+          const lockedFlow = flowRes.rows[0];
+          if (!lockedFlow || lockedFlow.status !== 'active') return { kind: 'skipped' as const };
+          const activeVersionDef = lockedFlow.active_version_id
+            ? (await client.query<{ definition_json: ObjectValue }>('SELECT definition_json FROM fl_flow_versions WHERE flow_id=$1 AND id=$2', [lockedFlow.id, lockedFlow.active_version_id])).rows[0]?.definition_json ?? null
+            : null;
+          const flow = { ...lockedFlow, definition_json: activeVersionDef };
           const workflowId = `${ingress.orgId}:${flow.slug}:${eventId}`;
           const existingRun = await client.query<{ id: string; flow_version_id: string; status: string }>('SELECT id,flow_version_id,status FROM fl_runs WHERE workflow_id=$1', [workflowId]);
           if (!existingRun.rows[0]) {
