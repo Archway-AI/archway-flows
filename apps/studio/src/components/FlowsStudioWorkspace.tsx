@@ -203,6 +203,13 @@ export function FlowsStudioWorkspace({
     [liveConnectTools],
   );
   const rootRef = useRef<HTMLElement>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const flowRevision = useRef(0);
   const [extensionsUnavailable, setExtensionsUnavailable] = useState(false);
   const [history, setHistory] = useState(() => createHistory(initialFlow));
@@ -494,7 +501,7 @@ export function FlowsStudioWorkspace({
         .catch(() => {})
         .then(async () => {
           await dataSource.setPinData?.(slug, nodeId, snapshot);
-          if (latestFlowRef.current.slug !== slug) return;
+          if (!mountedRef.current || latestFlowRef.current.slug !== slug) return;
           if (snapshot === null) {
             delete serverPinsRef.current[nodeId];
           } else {
@@ -567,7 +574,7 @@ export function FlowsStudioWorkspace({
       if (!dataSource.setPinData) return;
       await awaitPendingPinWrites();
       const latest = latestFlowRef.current;
-      if (latest.slug !== targetFlow.slug) return;
+      if (!mountedRef.current || latest.slug !== targetFlow.slug) return;
       const rawLatestPins = latest.pinData ?? {};
       const latestPins: Record<string, unknown> = {};
       for (const [nodeId, value] of Object.entries(rawLatestPins)) {
@@ -599,7 +606,7 @@ export function FlowsStudioWorkspace({
       }
       if (tasks.length > 0) {
         await Promise.all(tasks);
-        if (latestFlowRef.current.slug !== targetFlow.slug) return;
+        if (!mountedRef.current || latestFlowRef.current.slug !== targetFlow.slug) return;
         observedRequestSeqRef.current += 1;
         setServerObservedSchemas(null);
         setDryRun(null);
@@ -772,12 +779,13 @@ export function FlowsStudioWorkspace({
     setStatusMessage('');
     try {
       await awaitPendingPinWrites();
-      if (latestFlowRef.current.slug !== initiatingSlug) return;
+      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
       const revision = flowRevision.current;
       const { flow: flowToSave, suppressedNodeIds } = sanitizeFlowPinsForPersistence(latestFlowRef.current);
       const saved = await dataSource.saveDraft(flowToSave);
+      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
       await syncPinsToServer(flowToSave, suppressedNodeIds);
-      if (latestFlowRef.current.slug !== initiatingSlug) return;
+      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
       const cleanSaved = pruneSuppressedFlowPins(saved, [...suppressedNodeIds]);
       setBaselineFlow(cleanSaved);
       setCurrentFlowVersionId(dataSource.getLoadedVersionId?.(cleanSaved.slug));
@@ -792,7 +800,7 @@ export function FlowsStudioWorkspace({
       }
       setRunRefreshToken(value => value + 1);
     } catch (reason) {
-      if (latestFlowRef.current.slug === initiatingSlug) {
+      if (mountedRef.current && latestFlowRef.current.slug === initiatingSlug) {
         setErrorMessage(reason instanceof Error ? reason.message : 'Unable to save draft');
       }
     } finally {
@@ -816,16 +824,17 @@ export function FlowsStudioWorkspace({
     setStatusMessage('');
     try {
       await awaitPendingPinWrites();
-      if (latestFlowRef.current.slug !== initiatingSlug) return;
+      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
       const revision = flowRevision.current;
       const { flow: flowToPublish, suppressedNodeIds } = sanitizeFlowPinsForPersistence(latestFlowRef.current);
       const savedResult = dataSource.saveDraftWithVersion
         ? await dataSource.saveDraftWithVersion(flowToPublish)
         : { flow: await dataSource.saveDraft(flowToPublish), versionId: dataSource.getLoadedVersionId?.(flowToPublish.slug) };
+      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
       await syncPinsToServer(flowToPublish, suppressedNodeIds);
-      if (latestFlowRef.current.slug !== initiatingSlug) return;
+      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
       await dataSource.publishFlow(flowToPublish.slug, savedResult.versionId);
-      if (latestFlowRef.current.slug !== initiatingSlug) return;
+      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
       const cleanPublished = pruneSuppressedFlowPins(savedResult.flow, [...suppressedNodeIds]);
       setBaselineFlow(cleanPublished);
       setCurrentFlowVersionId(savedResult.versionId ?? dataSource.getLoadedVersionId?.(flowToPublish.slug));
@@ -842,7 +851,7 @@ export function FlowsStudioWorkspace({
         setFilterDrafts({});
       }
     } catch (reason) {
-      if (latestFlowRef.current.slug === initiatingSlug) {
+      if (mountedRef.current && latestFlowRef.current.slug === initiatingSlug) {
         setErrorMessage(reason instanceof Error ? reason.message : 'Unable to publish flow');
       }
     } finally {
@@ -887,10 +896,12 @@ export function FlowsStudioWorkspace({
           const currentAfterWrite = latestFlowRef.current;
           const nodeAfterWrite = currentAfterWrite.nodes.find(node => node.id === nodeId);
           const identityDriftedDuringWrite =
+            mountedRef.current &&
             capturedStartIdentity !== null &&
             currentAfterWrite.slug === startSlug &&
             (!nodeAfterWrite || !nodeIdentityMatches(nodeAfterWrite, capturedStartIdentity));
           const triggerDriftedDuringWrite =
+            mountedRef.current &&
             capturedTriggerShape !== null &&
             currentAfterWrite.slug === startSlug &&
             (currentAfterWrite.trigger.id !== nodeId ||
@@ -905,7 +916,7 @@ export function FlowsStudioWorkspace({
             } catch {
               cleanedUp = false;
             }
-            if (latestFlowRef.current.slug === startSlug) {
+            if (mountedRef.current && latestFlowRef.current.slug === startSlug) {
               if (cleanedUp) {
                 delete serverPinsRef.current[nodeId];
               } else {
@@ -928,7 +939,7 @@ export function FlowsStudioWorkspace({
             }
             return;
           }
-          if (latestFlowRef.current.slug !== startSlug) {
+          if (!mountedRef.current || latestFlowRef.current.slug !== startSlug) {
             return;
           }
           if (snapshotPayload === null) {
@@ -1069,13 +1080,14 @@ export function FlowsStudioWorkspace({
     setStatusMessage('');
     try {
       await awaitPendingPinWrites();
-      if (latestFlowRef.current.slug !== initiatingSlug) return;
+      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
       const revision = flowRevision.current;
       const { flow: flowForDryRun, suppressedNodeIds } = sanitizeFlowPinsForPersistence(latestFlowRef.current);
       if (editable) {
         const savedForDryRun = await dataSource.saveDraft(flowForDryRun);
+        if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
         await syncPinsToServer(flowForDryRun, suppressedNodeIds);
-        if (latestFlowRef.current.slug !== initiatingSlug) return;
+        if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
         const cleanSavedForDryRun = pruneSuppressedFlowPins(savedForDryRun, [...suppressedNodeIds]);
         setBaselineFlow(cleanSavedForDryRun);
         if (revision === flowRevision.current) {
@@ -1083,9 +1095,9 @@ export function FlowsStudioWorkspace({
           setHistory(prev => ({ ...prev, present: cleanSavedForDryRun }));
         }
       }
-      if (latestFlowRef.current.slug !== initiatingSlug) return;
+      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
       const run = await dataSource.simulateFlow(flowForDryRun.slug);
-      if (latestFlowRef.current.slug !== initiatingSlug) return;
+      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
       if (revision !== flowRevision.current) { setStatusMessage('Flow changed during the dry run. Run it again to see the current trace.'); return; }
       setRunSteps(run.steps ?? []);
       setRunStepsSource('simulated');
@@ -1096,7 +1108,7 @@ export function FlowsStudioWorkspace({
       onQueryChange?.({ tab: 'editor', run: run.id });
       setStatusMessage(`Dry run ${run.id} finished (${run.status}).`);
     } catch (reason) {
-      if (latestFlowRef.current.slug === initiatingSlug) {
+      if (mountedRef.current && latestFlowRef.current.slug === initiatingSlug) {
         setErrorMessage(reason instanceof Error ? reason.message : 'Unable to run simulation');
       }
     } finally {
