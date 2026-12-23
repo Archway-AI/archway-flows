@@ -33,13 +33,9 @@
         "id": { "type": "string", "pattern": "^[a-z_][a-z0-9_]{0,62}$" },
         "type": {
           "enum": ["connections_event", "webhook", "schedule", "manual", "subflow", "mcp_tool", "poll", "form", "chat"]
-        },
-        "eventName": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,127}$" },
-        "cron": { "type": "string", "minLength": 5, "maxLength": 128 },
-        "timezone": { "type": "string", "minLength": 1, "maxLength": 64 },
-        "idempotencyKey": { "$ref": "#/$defs/exprOrString" },
-        "filter": { "$ref": "#/$defs/filterNode" }
-      }
+        }
+      },
+      "$ref": "#/$defs/trigger"
     },
     "nodes": {
       "type": "array",
@@ -72,7 +68,8 @@
               "noop"
             ]
           }
-        }
+        },
+        "$ref": "#/$defs/embeddedFlowHost"
       }
     },
     "edges": {
@@ -93,6 +90,106 @@
     "ui": { "type": "object", "additionalProperties": true }
   },
   "$defs": {
+    "trigger": {
+      "type": "object",
+      "required": ["id", "type"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z_][a-z0-9_]{0,62}$" },
+        "type": {
+          "enum": ["connections_event", "webhook", "schedule", "manual", "subflow", "mcp_tool", "poll", "form", "chat"]
+        },
+        "eventName": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,127}$" },
+        "cron": { "type": "string", "minLength": 5, "maxLength": 128 },
+        "timezone": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "idempotencyKey": { "$ref": "#/$defs/exprOrString" },
+        "filter": { "$ref": "#/$defs/filterNode" },
+        "provider": {
+          "enum": [
+            "archway", "shopify", "stripe", "slack", "github", "linear",
+            "gorgias", "zendesk", "intercom", "hubspot", "klaviyo",
+            "resend", "postmark", "twilio", "standard_webhooks"
+          ]
+        },
+        "eventTypes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 50,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._:/-]+$"
+          }
+        }
+      },
+      "if": {
+        "properties": { "type": { "const": "webhook" } },
+        "required": ["type"]
+      },
+      "else": {
+        "not": {
+          "anyOf": [
+            { "required": ["provider"] },
+            { "required": ["eventTypes"] }
+          ]
+        }
+      }
+    },
+    "embeddedFlowHost": {
+      "type": "object",
+      "allOf": [
+        {
+          "if": {
+            "properties": { "type": { "const": "subflow" } },
+            "required": ["type", "definition"]
+          },
+          "then": {
+            "properties": {
+              "definition": { "$ref": "#/$defs/embeddedDefinition" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "type": { "const": "for_each" } },
+            "required": ["type", "body"]
+          },
+          "then": {
+            "properties": {
+              "body": {
+                "anyOf": [
+                  {
+                    "type": "array",
+                    "items": { "$ref": "#/$defs/embeddedFlowHost" }
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "nodes": {
+                        "type": "array",
+                        "items": { "$ref": "#/$defs/embeddedFlowHost" }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "embeddedDefinition": {
+      "type": "object",
+      "required": ["trigger"],
+      "properties": {
+        "trigger": { "$ref": "#/$defs/trigger" },
+        "nodes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/embeddedFlowHost" }
+        }
+      }
+    },
     "exprOrString": {
       "oneOf": [
         { "type": "string" },

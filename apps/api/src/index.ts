@@ -7,6 +7,7 @@ import {
   DEFAULT_CHAT_MAX_MESSAGE_BYTES,
   PureTsFlowValidator, canonicalizeJson, sha256Hex, evaluateFilter,
   exportFlowsConfig, planApply, scanRawSecrets, simulateFlowDryRun, SECRET_REF_RE,
+  WEBHOOK_PROVIDERS, getWebhookProvider,
 } from '@archwayai/flows-config';
 import type { FlowDefinition, FlowValidatorPort, FlowsConfigResources, ToolSchemaPinDescriptor } from '@archwayai/flows-config';
 import {
@@ -43,6 +44,12 @@ import {
   verifyWebhookSignature,
   verifyWebhookSignatureDetailed,
 } from './webhook-signature.js';
+import {
+  resolveTriggerWebhookProvider,
+  verifyProviderWebhook,
+  type ProviderWebhookInput,
+  type ProviderWebhookVerification,
+} from './webhook-providers.js';
 import { TenantRateLimiter } from './rate-limit.js';
 import {
   DEFAULT_ORG_QUOTA,
@@ -89,6 +96,12 @@ export {
   verifyInternalSignature,
   verifyWebhookSignature,
 } from './webhook-signature.js';
+export {
+  resolveTriggerWebhookProvider,
+  verifyProviderWebhook,
+  type ProviderWebhookInput,
+  type ProviderWebhookVerification,
+} from './webhook-providers.js';
 export type { AuthIdentity, AuthFailure, AuthResolution, AuthResolver } from './auth.js';
 
 export interface StartWorkflowRequest {
@@ -211,6 +224,7 @@ export interface ApiDependencies {
   readonly sseMaxTotalStreams?: number;
   readonly strictHttpActivation?: boolean;
   readonly strictHttpCutoverIso?: string;
+  readonly publicBaseUrl?: string;
 }
 
 type ObjectValue = Record<string, unknown>;
@@ -2173,6 +2187,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     return next();
   });
   app.get('/v1/extensions', c => c.json({ ok: true, extensions: extensionRegistry.listManifests(), palette: extensionRegistry.exportPaletteMetadata() }));
+  app.get('/v1/webhook-providers', c => c.json({ ok: true, providers: WEBHOOK_PROVIDERS }));
   app.get('/v1/connect/tools', async (c) => {
     const identity = c.get('identity');
     const limited = rateLimit('connect_discovery_ui', identity.orgId);
@@ -2991,14 +3006,49 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const text = await c.req.text(); let body: unknown; try { body = text.trim() ? JSON.parse(text) : {}; } catch { return invalid('Invalid JSON'); }
     if (!object(body) || (body.webhook_secret_ref !== undefined && (typeof body.webhook_secret_ref !== 'string' || !SECRET_REF_RE.test(body.webhook_secret_ref)))) return invalid('Invalid webhook secret reference');
     const token = `flw_${randomBytes(24).toString('base64url')}`;
-    const subscription = await withOrgTx(deps.pool, identity.orgId, async client => {
-      const updated = await client.query<{ id: string }>(`UPDATE fl_trigger_subscriptions s SET subscription_token_hash=$2,webhook_secret_ref=$3,updated_at=now() FROM fl_flows f WHERE s.org_id=f.org_id AND s.flow_id=f.id AND f.slug=$1 AND f.status='active' AND s.flow_version_id=f.active_version_id AND s.trigger_kind='webhook' AND s.enabled=TRUE RETURNING s.id`, [c.req.param('slug'), sha256Hex(token), body.webhook_secret_ref ?? null]);
-      if (updated.rows[0]) {
-        await recordAuditEvent(client, { orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'admin', action: 'webhook.token_minted', resourceType: 'flow', resourceId: c.req.param('slug'), summary: 'Minted webhook trigger token', metadata: { subscription_id: updated.rows[0].id, has_secret_ref: body.webhook_secret_ref !== undefined } });
+    const outcome = await withOrgTx(deps.pool, identity.orgId, async client => {
+      const active = await client.query<{ id: string; definition_json: ObjectValue }>(
+        `SELECT s.id, v.definition_json
+         FROM fl_trigger_subscriptions s
+         JOIN fl_flows f ON f.org_id=s.org_id AND f.id=s.flow_id AND f.active_version_id=s.flow_version_id
+         JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=f.active_version_id
+         WHERE f.slug=$1 AND f.status='active' AND s.trigger_kind='webhook' AND s.enabled=TRUE
+         LIMIT 1 FOR UPDATE OF s`,
+        [c.req.param('slug')],
+      );
+      if (!active.rows[0]) return { kind: 'not_found' as const };
+      const providerConfig = resolveTriggerWebhookProvider(active.rows[0].definition_json);
+      const descriptor = getWebhookProvider(providerConfig.provider);
+      if (descriptor?.requiresSecretRef && !body.webhook_secret_ref) {
+        return { kind: 'secret_required' as const, provider: providerConfig.provider };
       }
-      return updated;
+      await client.query(
+        'UPDATE fl_trigger_subscriptions SET subscription_token_hash=$2,webhook_secret_ref=$3,updated_at=now() WHERE id=$1',
+        [active.rows[0].id, sha256Hex(token), body.webhook_secret_ref ?? null],
+      );
+      await recordAuditEvent(client, { orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'admin', action: 'webhook.token_minted', resourceType: 'flow', resourceId: c.req.param('slug'), summary: 'Minted webhook trigger token', metadata: { subscription_id: active.rows[0].id, has_secret_ref: body.webhook_secret_ref !== undefined, provider: providerConfig.provider } });
+      return {
+        kind: 'ok' as const,
+        id: active.rows[0].id,
+        provider: providerConfig.provider,
+        requiresSecretRef: Boolean(descriptor?.requiresSecretRef),
+        signatureHeader: descriptor?.signatureHeader ?? 'X-Archway-Signature',
+      };
     });
-    return subscription.rows[0] ? c.json({ ok: true, token, subscription_id: subscription.rows[0].id, flow_slug: c.req.param('slug') }, 201) : c.json({ ok: false, error: 'not_found' }, 404);
+    if (outcome.kind === 'not_found') return c.json({ ok: false, error: 'not_found' }, 404);
+    if (outcome.kind === 'secret_required') {
+      return c.json({ ok: false, error: 'webhook_secret_ref_required', provider: outcome.provider }, 422);
+    }
+    return c.json({
+      ok: true,
+      token,
+      subscription_id: outcome.id,
+      flow_slug: c.req.param('slug'),
+      provider: outcome.provider,
+      requires_secret_ref: outcome.requiresSecretRef,
+      signature_header: outcome.signatureHeader,
+      ingress_path: `/v1/ingress/webhooks/${token}`,
+    }, 201);
   });
   const mintTriggerTokenRoute = (triggerKind: 'form' | 'chat', prefix: string) => async (c: import('hono').Context<{ Variables: Variables }>) => {
     const identity = c.get('identity'); if (!canWrite(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
@@ -5475,19 +5525,103 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       return { ...rows.rows[0], subflows, strictMarker };
     });
     if (!flow) return unauthorized();
-    const webhookSignature = c.req.header('x-archway-signature');
-    let verifiedSignature: { timestamp: number; matchedSignatureHex: string } | null = null;
+    const providerConfig = resolveTriggerWebhookProvider(flow.definition_json);
+    const nowSec = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
+    let resolvedSecret: string | null = null;
     if (flow.webhook_secret_ref) {
-      let secret: string | null = null; try { secret = await deps.webhookSecretResolver?.(flow.webhook_secret_ref, lookup.org_id) ?? null; } catch { return unauthorized(); }
-      const checked = secret ? verifyWebhookSignatureDetailed(raw, webhookSignature, secret, { nowSec: deps.nowSec?.() }) : { ok: false as const };
-      if (!checked.ok) return unauthorized();
-      verifiedSignature = { timestamp: checked.timestamp, matchedSignatureHex: checked.matchedSignatureHex };
+      try { resolvedSecret = await deps.webhookSecretResolver?.(flow.webhook_secret_ref, lookup.org_id) ?? null; } catch { return unauthorized(); }
+      if (!resolvedSecret) return unauthorized();
+    } else if (providerConfig.provider !== 'archway') {
+      return unauthorized();
     }
+    let canonicalUrl = c.req.url;
+    if (deps.publicBaseUrl) {
+      try {
+        const parsedReq = new URL(c.req.url);
+        canonicalUrl = `${deps.publicBaseUrl.replace(/\/$/, '')}${parsedReq.pathname}${parsedReq.search}`;
+      } catch {
+        canonicalUrl = c.req.url;
+      }
+    }
+    const verified = verifyProviderWebhook({
+      provider: providerConfig.provider,
+      rawBody: raw,
+      headers: c.req.raw.headers,
+      secret: resolvedSecret,
+      canonicalUrl,
+      nowSec,
+    });
+    if (!verified.ok) return verified.status === 401 ? unauthorized() : invalid(verified.error);
     const limited = rateLimit('webhook', lookup.org_id); if (limited) return limited;
-    let event: unknown; try { event = raw.length ? JSON.parse(raw.toString('utf8')) : {}; } catch { return invalid('Invalid JSON'); }
-    if (!object(event) || scanRawSecrets(event).length) return invalid('Invalid webhook payload');
+    if (verified.kind === 'challenge') {
+      return c.json(verified.responseBody, verified.status);
+    }
+    const candidateEventTypes =
+      verified.eventTypes && verified.eventTypes.length > 0
+        ? verified.eventTypes
+        : [verified.eventType];
+    const matchedEventTypes = providerConfig.eventTypes
+      ? candidateEventTypes.filter(item => providerConfig.eventTypes!.includes(item))
+      : candidateEventTypes;
+    if (providerConfig.eventTypes && matchedEventTypes.length === 0) {
+      return c.json({ ok: true, ignored: true, provider: verified.provider, eventType: verified.eventType }, 202);
+    }
+    const effectiveEventType = matchedEventTypes[0] ?? verified.eventType;
+    let normalizedPayload: ObjectValue = verified.payload;
+    if (
+      verified.provider === 'hubspot' &&
+      providerConfig.eventTypes &&
+      Array.isArray(verified.payload.items)
+    ) {
+      normalizedPayload = {
+        ...verified.payload,
+        items: verified.payload.items.filter(entry => {
+          if (!object(entry)) return false;
+          const entryType =
+            typeof entry.subscriptionType === 'string'
+              ? entry.subscriptionType
+              : typeof entry.eventType === 'string'
+                ? entry.eventType
+                : '';
+          return providerConfig.eventTypes!.includes(entryType);
+        }),
+      };
+    }
+    const event: ObjectValue = providerConfig.explicit
+      ? {
+          provider: verified.provider,
+          eventType: effectiveEventType,
+          ...(verified.deliveryId ? { deliveryId: verified.deliveryId } : {}),
+          verified: verified.verified,
+          receivedAt: new Date(nowSec * 1000).toISOString(),
+          payload: normalizedPayload,
+        }
+      : normalizedPayload;
+    if (scanRawSecrets(event).length) return invalid('Invalid webhook payload');
+    const triggerFilter = object(flow.definition_json.trigger) && object(flow.definition_json.trigger.filter)
+      ? flow.definition_json.trigger.filter
+      : null;
+    if (triggerFilter && !evaluateFilter(triggerFilter, event)) {
+      return c.json({ ok: true, filtered: true, provider: verified.provider, eventType: effectiveEventType }, 202);
+    }
     const isSyncDef = (def: ObjectValue) => Array.isArray(def.nodes) && def.nodes.some(node => object(node) && node.type === 'respond_to_webhook');
-    const sigDigest = verifiedSignature ? sha256Hex(`${tokenHash}:${verifiedSignature.timestamp}:${verifiedSignature.matchedSignatureHex}`) : null;
+    const providerDescriptor = getWebhookProvider(verified.provider);
+    const verifiedSignature = verified.verified && verified.dedupeDigest
+      ? {
+          timestamp: verified.timestamp,
+          ttlSec:
+            verified.deliveryId || !providerDescriptor?.replayWindowSec
+              ? 86_400
+              : 301,
+        }
+      : null;
+    const sigDigest = verifiedSignature
+      ? sha256Hex(
+          providerConfig.explicit
+            ? `${tokenHash}:${verified.provider}:${verified.dedupeDigest}`
+            : `${tokenHash}:${verified.dedupeDigest}`,
+        )
+      : null;
     const replayNonce = sigDigest ? randomUUID() : null;
     const initialId = randomUUID();
     const attemptRunId = `pending:${initialId}`;
@@ -5591,7 +5725,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const sealAcceptedGuard = async (client: PoolClient) => {
       if (!verifiedSignature || !sigDigest || !replayNonce) return;
       const now = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
-      const expiresAtSec = Math.max(now + 301, verifiedSignature.timestamp + 301);
+      const expiresAtSec = Math.max(now + verifiedSignature.ttlSec, verifiedSignature.timestamp + verifiedSignature.ttlSec);
       await client.query(
         `UPDATE fl_dedupe_keys SET metadata_json=$3,expires_at=to_timestamp($4::double precision)
          WHERE scope='webhook_signature' AND dedupe_key=$1 AND metadata_json->>'nonce'=$2`,
@@ -5601,7 +5735,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const markGuardUncertain = async (client: PoolClient) => {
       if (!verifiedSignature || !sigDigest || !replayNonce) return;
       const now = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
-      const expiresAtSec = Math.max(now + 301, verifiedSignature.timestamp + 301);
+      const expiresAtSec = Math.max(now + verifiedSignature.ttlSec, verifiedSignature.timestamp + verifiedSignature.ttlSec);
       await client.query(
         `UPDATE fl_dedupe_keys SET metadata_json=$3,expires_at=to_timestamp($4::double precision)
          WHERE scope='webhook_signature' AND dedupe_key=$1 AND metadata_json->>'nonce'=$2`,

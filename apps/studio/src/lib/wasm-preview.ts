@@ -1,8 +1,10 @@
 'use client';
 
 import {
+  buildWebhookProviderSampleEnvelope,
   evaluateKernelExpr,
   evaluateKernelFilter,
+  getWebhookProvider,
   validateKernelFilter,
 } from '@archwayai/flows-config';
 import type { PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
@@ -462,6 +464,19 @@ export function buildPreviewContext(
   let triggerPayload: unknown = {};
   if (Object.hasOwn(flow.pinData ?? {}, flow.trigger.id)) {
     triggerPayload = structuredClone(flow.pinData![flow.trigger.id]);
+    if (
+      flow.trigger.type === 'webhook' &&
+      typeof flow.trigger.provider === 'string' &&
+      triggerPayload &&
+      typeof triggerPayload === 'object' &&
+      !Array.isArray(triggerPayload) &&
+      Object.hasOwn(triggerPayload, 'deliveryId')
+    ) {
+      const providerMeta = getWebhookProvider(flow.trigger.provider);
+      if (providerMeta && !providerMeta.supportsDeliveryId) {
+        delete (triggerPayload as Record<string, unknown>).deliveryId;
+      }
+    }
     sources[flow.trigger.id] = 'pinned';
   } else if (flow.trigger.type === 'connections_event') {
     let propsSample: unknown = {};
@@ -480,7 +495,10 @@ export function buildPreviewContext(
     };
     sources[flow.trigger.id] = 'schema';
   } else if (flow.trigger.type === 'webhook') {
-    triggerPayload = { body: {}, headers: {}, query: {} };
+    const providerMeta = typeof flow.trigger.provider === 'string' ? getWebhookProvider(flow.trigger.provider) : undefined;
+    triggerPayload = providerMeta
+      ? buildWebhookProviderSampleEnvelope(providerMeta)
+      : { body: {}, headers: {}, query: {} };
     sources[flow.trigger.id] = 'schema';
   } else {
     triggerPayload = {};
