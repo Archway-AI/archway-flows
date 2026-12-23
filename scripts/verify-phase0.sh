@@ -13,7 +13,7 @@ cleanup() {
     wait "$temporal_pid" 2>/dev/null || true
   fi
   if [[ -n "$postgres_id" ]]; then
-    docker rm --force "$postgres_id" >/dev/null || result=1
+    docker rm --force --volumes "$postgres_id" >/dev/null || result=1
   fi
   exit "$result"
 }
