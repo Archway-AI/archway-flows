@@ -20,6 +20,10 @@ pub enum HttpError {
     SecretResolutionFailed,
     #[error("header secret resolution temporarily unavailable")]
     SecretResolutionUnavailable,
+    #[error(
+        "configured Connect host does not expose the credential-broker endpoint /api/credentials/resolve; use env: secrets or Connect-proxied MCP tool calls instead"
+    )]
+    ConnectSecretBrokerUnsupported,
     #[error("invalid HTTP configuration")]
     InvalidConfig,
     #[error("HTTP request failed")]
@@ -42,6 +46,7 @@ impl HttpError {
             Self::Timeout => "TIMEOUT",
             Self::SecretResolutionFailed => "SECRET_RESOLUTION_FAILED",
             Self::SecretResolutionUnavailable => "SECRET_RESOLUTION_UNAVAILABLE",
+            Self::ConnectSecretBrokerUnsupported => "CONNECT_SECRET_BROKER_UNSUPPORTED",
             Self::InvalidConfig => "INVALID_CONFIG",
             Self::RequestFailed => "REQUEST_FAILED",
             Self::PaginationError => "PAGINATION_ERROR",
