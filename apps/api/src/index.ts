@@ -102,6 +102,21 @@ import {
   definitionRequiresV2Bridge,
   type HttpWorkflowStarterOptions,
 } from './starter-http.js';
+import {
+  buildFlowsAgentCard,
+  buildFlowsLlmsTxt,
+  buildFlowsOpenApiSpec,
+  resolveDiscoveryBaseUrl,
+} from './agent-discovery.js';
+export {
+  DEFAULT_DISCOVERY_BASE_URL,
+  FLOWS_API_VERSION,
+  MCP_DISCOVERY_PROTOCOL_VERSION,
+  buildFlowsAgentCard,
+  buildFlowsLlmsTxt,
+  buildFlowsOpenApiSpec,
+  resolveDiscoveryBaseUrl,
+} from './agent-discovery.js';
 export { HttpWorkflowStarter, WorkflowBridgeError, type HttpWorkflowStarterOptions };
 export { createStaticTokenAuthResolver, createConsoleJwtAuthResolver } from './auth.js';
 export {
@@ -2266,6 +2281,30 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     try { await deps.pool.query('SELECT 1'); return c.json({ ok: true, db: 'ok' }); }
     catch { return c.json({ ok: false, db: 'error' }, 503); }
   });
+  const discoveryOrigin = (c: import('hono').Context<{ Variables: Variables }>) =>
+    resolveDiscoveryBaseUrl(c.req.url, c.req.raw.headers, deps.publicBaseUrl);
+  const discoveryJson = (payload: Record<string, unknown>) =>
+    new Response(JSON.stringify(payload), {
+      status: 200,
+      headers: {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'public, max-age=300',
+        'x-content-type-options': 'nosniff',
+      },
+    });
+  app.get('/.well-known/agent-card.json', (c) => discoveryJson(buildFlowsAgentCard(discoveryOrigin(c))));
+  app.get('/.well-known/agent.json', (c) => discoveryJson(buildFlowsAgentCard(discoveryOrigin(c))));
+  app.get('/llms.txt', (c) =>
+    new Response(buildFlowsLlmsTxt(discoveryOrigin(c)), {
+      status: 200,
+      headers: {
+        'content-type': 'text/plain; charset=utf-8',
+        'cache-control': 'public, max-age=300',
+        'x-content-type-options': 'nosniff',
+      },
+    }),
+  );
+  app.get('/v1/openapi.json', (c) => discoveryJson(buildFlowsOpenApiSpec(discoveryOrigin(c))));
   app.use('/v1/*', async (c, next) => {
     if (c.req.path.startsWith('/v1/ingress/')) return next();
     const token = bearer(c.req.header('authorization'));

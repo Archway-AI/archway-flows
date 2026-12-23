@@ -1162,3 +1162,38 @@ async fn secret_resolver_receives_validated_target_host() {
         HttpError::SecretResolutionFailed
     );
 }
+
+#[tokio::test]
+async fn http_client_preserves_connect_secret_broker_unsupported_error() {
+    struct UnsupportedBrokerResolver;
+
+    #[async_trait]
+    impl SecretResolver for UnsupportedBrokerResolver {
+        async fn resolve_for_host(
+            &self,
+            _org_id: &str,
+            _secret_ref: &str,
+            _target_host: &str,
+        ) -> Result<SecretValue, HttpError> {
+            Err(HttpError::ConnectSecretBrokerUnsupported)
+        }
+    }
+
+    let server =
+        TestServer::start(Router::new().route("/ok", get(|| async { StatusCode::OK }))).await;
+    let client = server
+        .client(server.config())
+        .with_secret_resolver(Arc::new(UnsupportedBrokerResolver));
+    let mut req = server.request("/ok");
+    req.headers.insert(
+        "authorization".into(),
+        HeaderValueSpec::SecretRef {
+            secret_ref: "connect:primary/stripe.key".into(),
+            prefix: Some("Bearer ".into()),
+        },
+    );
+    let err = client.execute(ORG, req).await.unwrap_err();
+    assert_eq!(err, HttpError::ConnectSecretBrokerUnsupported);
+    assert_eq!(err.code(), "CONNECT_SECRET_BROKER_UNSUPPORTED");
+    assert!(err.to_string().contains("/api/credentials/resolve"));
+}

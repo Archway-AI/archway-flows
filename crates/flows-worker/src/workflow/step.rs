@@ -242,6 +242,7 @@ impl<'a> Step<'a> {
                     "DNS_RESOLUTION_FAILED",
                     "REQUEST_FAILED",
                     "SECRET_RESOLUTION_UNAVAILABLE",
+                    "CONNECT_SECRET_BROKER_UNSUPPORTED",
                     "CONNECT_TRANSPORT",
                     "CONNECT_TIMEOUT",
                     "CONNECT_TOOL_ERROR",

@@ -12,16 +12,18 @@
     "healthPath": "/healthz",
     "readyPath": "/readyz",
     "configBasePath": "/v1/config",
-    "mcpPath": "/v1/mcp"
+    "mcpPath": "/v1/mcp",
+    "openapiPath": "/v1/openapi.json",
+    "agentCardPath": "/.well-known/agent-card.json",
+    "llmsTxtPath": "/llms.txt"
   },
   "auth": {
     "mode": "oidc_jwt_v1",
     "actorKinds": ["person"],
-    "allowedRoles": ["owner", "admin", "editor", "member", "viewer"],
+    "allowedRoles": ["owner", "admin", "member", "viewer"],
     "roleMap": {
       "owner": "operator",
       "admin": "operator",
-      "editor": "author",
       "member": "read_only",
       "viewer": "read_only"
     }
@@ -36,5 +38,15 @@
     "runs": "/runs",
     "extensions": "/extensions"
   },
-  "pairedApps": ["connections", "commerce", "subscriptions", "reviews", "campaigns", "convert", "helpdesk"]
+  "pairedApps": [
+    "connections",
+    "commerce",
+    "subscriptions",
+    "reviews",
+    "campaigns",
+    "convert",
+    "helpdesk",
+    "crm",
+    "action-ledger"
+  ]
 }
