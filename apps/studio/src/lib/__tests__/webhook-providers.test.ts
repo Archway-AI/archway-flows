@@ -69,6 +69,22 @@ describe('Provider webhook Studio integration', () => {
     expect(postmarkPaths.some(p => p.path === 'trigger.deliveryId')).toBe(false);
     const postmarkCtx = buildPreviewContext(postmarkFlow, 'step_noop', []);
     expect(Object.hasOwn(postmarkCtx.context.trigger as Record<string, unknown>, 'deliveryId')).toBe(false);
+
+    const legacyPinnedHubspot = makeWebhookFlow(
+      { provider: 'hubspot' },
+      {
+        trig: {
+          provider: 'hubspot',
+          eventType: 'deal.propertyChange',
+          deliveryId: 'stale_fake_id',
+          verified: true,
+          receivedAt: '2026-12-23T00:00:00.000Z',
+          payload: { items: [{ eventId: 1, subscriptionType: 'deal.propertyChange' }] },
+        },
+      },
+    );
+    expect(computeUpstreamPaths(legacyPinnedHubspot, 'step_noop', []).some(p => p.path === 'trigger.deliveryId')).toBe(false);
+    expect(Object.hasOwn(buildPreviewContext(legacyPinnedHubspot, 'step_noop', []).context.trigger as Record<string, unknown>, 'deliveryId')).toBe(false);
   });
 
   it('prunes trigger pinData without leaving undefined keys and clears webhook config on trigger type switch', () => {

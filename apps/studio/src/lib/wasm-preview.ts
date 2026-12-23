@@ -464,6 +464,19 @@ export function buildPreviewContext(
   let triggerPayload: unknown = {};
   if (Object.hasOwn(flow.pinData ?? {}, flow.trigger.id)) {
     triggerPayload = structuredClone(flow.pinData![flow.trigger.id]);
+    if (
+      flow.trigger.type === 'webhook' &&
+      typeof flow.trigger.provider === 'string' &&
+      triggerPayload &&
+      typeof triggerPayload === 'object' &&
+      !Array.isArray(triggerPayload) &&
+      Object.hasOwn(triggerPayload, 'deliveryId')
+    ) {
+      const providerMeta = getWebhookProvider(flow.trigger.provider);
+      if (providerMeta && !providerMeta.supportsDeliveryId) {
+        delete (triggerPayload as Record<string, unknown>).deliveryId;
+      }
+    }
     sources[flow.trigger.id] = 'pinned';
   } else if (flow.trigger.type === 'connections_event') {
     let propsSample: unknown = {};

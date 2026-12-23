@@ -916,7 +916,23 @@ export function computeUpstreamPaths(
       }
     }
     if (hasPinnedTrigger) {
-      json(pinnedTrigger, 'trigger', {
+      let effectivePinnedTrigger = pinnedTrigger;
+      if (
+        flow.trigger.type === 'webhook' &&
+        typeof flow.trigger.provider === 'string' &&
+        effectivePinnedTrigger &&
+        typeof effectivePinnedTrigger === 'object' &&
+        !Array.isArray(effectivePinnedTrigger) &&
+        Object.hasOwn(effectivePinnedTrigger, 'deliveryId')
+      ) {
+        const providerMeta = getWebhookProvider(flow.trigger.provider);
+        if (providerMeta && !providerMeta.supportsDeliveryId) {
+          const sanitized = { ...(effectivePinnedTrigger as Record<string, unknown>) };
+          delete sanitized.deliveryId;
+          effectivePinnedTrigger = sanitized;
+        }
+      }
+      json(effectivePinnedTrigger, 'trigger', {
         sourceId: flow.trigger.id,
         sourceLabel: triggerLabel,
         sampleSource: 'pinned',

@@ -886,8 +886,22 @@ export function FlowsStudioWorkspace({
                 ? currentAfterWrite.trigger.provider
                 : undefined) !== capturedTriggerShape.provider);
           if (identityDriftedDuringWrite || triggerDriftedDuringWrite) {
-            await dataSource.setPinData?.(startSlug, nodeId, null).catch(() => {});
-            delete serverPinsRef.current[nodeId];
+            let cleanedUp = true;
+            try {
+              await dataSource.setPinData?.(startSlug, nodeId, null);
+            } catch {
+              cleanedUp = false;
+            }
+            if (cleanedUp) {
+              delete serverPinsRef.current[nodeId];
+            } else {
+              Object.defineProperty(serverPinsRef.current, nodeId, {
+                value: structuredClone(snapshotPayload),
+                enumerable: true,
+                writable: true,
+                configurable: true,
+              });
+            }
             pinnedNodeIdentityRef.current.delete(nodeId);
             setServerObservedSchemas(null);
             observedRequestSeqRef.current += 1;
