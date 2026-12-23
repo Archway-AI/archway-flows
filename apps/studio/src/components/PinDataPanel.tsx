@@ -1,7 +1,43 @@
 'use client';
 import { scanRawSecrets } from '@archwayai/flows-config';
+import { Download, Paperclip } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { StudioDataSource, StudioFlow, StudioNode } from '../lib/types';
+
+const MAX_UPLOAD_BLOB_BYTES = 5 * 1024 * 1024;
+const VALID_BLOB_DIGEST_RE = /^(?:[0-9a-f]{64}|[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$/;
+
+function extractBlobRefInfo(value: unknown): { sha256: string; bytes: number; storageKey: string } | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const raw = (value as Record<string, unknown>).$blobRef;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const ref = raw as Record<string, unknown>;
+  if (
+    typeof ref.sha256 !== 'string' ||
+    !VALID_BLOB_DIGEST_RE.test(ref.sha256) ||
+    typeof ref.bytes !== 'number' ||
+    !Number.isFinite(ref.bytes) ||
+    typeof ref.storageKey !== 'string'
+  ) {
+    return null;
+  }
+  return { sha256: ref.sha256, bytes: ref.bytes, storageKey: ref.storageKey };
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function formatByteSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+}
 
 export function PinDataPanel({
   flow,
@@ -103,10 +139,77 @@ export function PinDataPanel({
     }
   }
 
+  async function attachBlobFile(file: File) {
+    if (disabled || saving || !dataSource.uploadBlob) return;
+    if (file.size < 1 || file.size > MAX_UPLOAD_BLOB_BYTES) {
+      setError(`File must be between 1 byte and ${formatByteSize(MAX_UPLOAD_BLOB_BYTES)}.`);
+      return;
+    }
+    const seqAtSave = editSeqRef.current;
+    const currentSaveSeq = ++saveSeqRef.current;
+    const startSlug = latestFlowRef.current.slug;
+    setSaving(true);
+    setError('');
+    try {
+      const buffer = new Uint8Array(await file.arrayBuffer());
+      const uploaded = await dataSource.uploadBlob(bytesToBase64(buffer));
+      if (!mountedRef.current || saveSeqRef.current !== currentSaveSeq || latestFlowRef.current.slug !== startSlug) return;
+      const envelope = uploaded.blobRef;
+      if (onCommitPin) {
+        await onCommitPin(node.id, envelope);
+      } else {
+        await dataSource.setPinData?.(startSlug, node.id, envelope);
+        if (!mountedRef.current || saveSeqRef.current !== currentSaveSeq || latestFlowRef.current.slug !== startSlug) return;
+        const current = latestFlowRef.current;
+        const pinData = { ...current.pinData };
+        Object.defineProperty(pinData, node.id, { value: structuredClone(envelope), enumerable: true, writable: true, configurable: true });
+        onChange({ ...current, pinData });
+      }
+      if (
+        mountedRef.current &&
+        saveSeqRef.current === currentSaveSeq &&
+        editSeqRef.current === seqAtSave &&
+        latestFlowRef.current.slug === startSlug
+      ) {
+        dirtyRef.current = false;
+        setText(JSON.stringify(envelope, null, 2));
+        setError('');
+      }
+    } catch (reason) {
+      if (
+        mountedRef.current &&
+        saveSeqRef.current === currentSaveSeq &&
+        latestFlowRef.current.slug === startSlug
+      ) {
+        setError(reason instanceof Error ? reason.message : 'Unable to upload file blob');
+      }
+    } finally {
+      if (mountedRef.current && saveSeqRef.current === currentSaveSeq) {
+        setSaving(false);
+      }
+    }
+  }
+
+  const pinnedBlob = extractBlobRefInfo(flow.pinData?.[node.id]);
+  const blobUrl = pinnedBlob && dataSource.blobDownloadUrl ? dataSource.blobDownloadUrl(pinnedBlob.sha256) : null;
+
   return (
     <section className="studio-inspector-section">
       <h3>Pin data</h3>
-      <p className="studio-help">Use JSON as a fixture during simulation.</p>
+      <p className="studio-help">Use JSON or a content-addressed file blob as a fixture during simulation.</p>
+      {pinnedBlob && (
+        <div className="studio-blob-pill">
+          <span className="mono">
+            $blobRef {pinnedBlob.sha256.slice(0, 12)}… ({formatByteSize(pinnedBlob.bytes)})
+          </span>
+          {blobUrl && (
+            <a className="studio-button" href={blobUrl} download={`${pinnedBlob.sha256}.blob`}>
+              <Download size={13} aria-hidden="true" />
+              <span>Download</span>
+            </a>
+          )}
+        </div>
+      )}
       <textarea
         aria-label="Pinned JSON"
         className="studio-input mono"
@@ -128,6 +231,23 @@ export function PinDataPanel({
         <button type="button" className="studio-button" disabled={disabled || saving} onClick={() => void save(false)}>
           Save fixture
         </button>
+        {dataSource.uploadBlob && (
+          <label className={`studio-button${disabled || saving ? ' is-disabled' : ''}`}>
+            <Paperclip size={13} aria-hidden="true" />
+            <span>Attach file</span>
+            <input
+              type="file"
+              aria-label="Attach file blob"
+              hidden
+              disabled={disabled || saving}
+              onChange={event => {
+                const file = event.target.files?.[0];
+                event.target.value = '';
+                if (file) void attachBlobFile(file);
+              }}
+            />
+          </label>
+        )}
         <button
           type="button"
           className="studio-button"

@@ -7,6 +7,7 @@ Wants=network-online.target
 Type=simple
 User=flows-api
 Group=flows-api
+SupplementaryGroups=flows-blobs
 WorkingDirectory=/opt/archway-flows
 EnvironmentFile=/etc/archway-flows/api.env
 ExecStart=/usr/bin/node /opt/archway-flows/apps/api/dist/server.js
@@ -20,7 +21,8 @@ PrivateDevices=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-UMask=0077
+UMask=0007
+ReadWritePaths=/var/lib/archway-flows/blobs
 StandardOutput=journal
 StandardError=journal
 

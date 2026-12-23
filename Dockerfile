@@ -69,6 +69,9 @@ COPY --from=api-build /app/apps/api/dist ./apps/api/dist
 COPY --from=ts-prod-deps /app/apps/api/node_modules ./apps/api/node_modules
 COPY --from=api-build /app/sql ./sql
 COPY LICENSE NOTICE THIRD_PARTY_NOTICES.txt ./
+RUN groupadd --gid 1050 flows-blobs \
+  && usermod -aG flows-blobs node \
+  && install -d -o node -g flows-blobs -m 2770 /var/lib/archway-flows/blobs
 
 USER node
 EXPOSE 3000
@@ -136,8 +139,10 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates \
   && rm -rf /var/lib/apt/lists/* \
   && groupadd --system flows \
-  && useradd --system --gid flows --home-dir /var/lib/archway-flows --shell /usr/sbin/nologin flows \
-  && install -d -o flows -g flows -m 0750 /var/lib/archway-flows /var/lib/archway-flows/blobs \
+  && groupadd --gid 1050 flows-blobs \
+  && useradd --system --gid flows --groups flows-blobs --home-dir /var/lib/archway-flows --shell /usr/sbin/nologin flows \
+  && install -d -o flows -g flows-blobs -m 2750 /var/lib/archway-flows \
+  && install -d -o flows -g flows-blobs -m 2770 /var/lib/archway-flows/blobs \
   && install -d -m 0755 /usr/share/doc/archway-flows
 
 COPY --from=worker-builder /src/target/release/flows-worker /usr/local/bin/flows-worker

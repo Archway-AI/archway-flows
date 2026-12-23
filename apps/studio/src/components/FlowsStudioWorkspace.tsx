@@ -16,6 +16,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Play,
+  Plus,
   Redo2,
   Save,
   StickyNote,
@@ -77,6 +78,7 @@ import { GitOpsPanel } from './GitOpsPanel';
 import { FlowCanvas } from './FlowCanvas';
 import { NodeInspector } from './NodeInspector';
 import { NodePalette } from './NodePalette';
+import { QuickAddPaletteModal } from './QuickAddPaletteModal';
 import { RunInspector } from './RunInspector';
 
 ensureBrowserBuffer();
@@ -235,6 +237,7 @@ export function FlowsStudioWorkspace({
   );
   const [runRefreshToken, setRunRefreshToken] = useState(0);
   const [paletteOpen, setPaletteOpen] = useState(true);
+  const [quickAddOpen, setQuickAddOpen] = useState(false);
   const [copilotOpen, setCopilotOpen] = useState(false);
   const [manifests, setManifests] = useState<ExtensionManifest[] | undefined>(undefined);
   const [flowMeta, setFlowMeta] = useState<{
@@ -651,6 +654,11 @@ export function FlowsStudioWorkspace({
     function onKeyDown(event: KeyboardEvent) {
       if (!rootRef.current?.contains(event.target as Node)) return;
       const target = event.target as HTMLElement | null;
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        setQuickAddOpen(open => !open);
+        return;
+      }
       if (
         target &&
         (target.tagName === 'INPUT' ||
@@ -1458,6 +1466,14 @@ export function FlowsStudioWorkspace({
               <button
                 type="button"
                 className="studio-button"
+                onClick={() => setQuickAddOpen(true)}
+              >
+                <Plus size={14} aria-hidden="true" />
+                <span>Quick add</span>
+              </button>
+              <button
+                type="button"
+                className="studio-button"
                 onClick={handleAutoLayout}
               >
                 <LayoutGrid size={14} aria-hidden="true" />
@@ -1901,6 +1917,12 @@ export function FlowsStudioWorkspace({
           </aside>
         )}
       </div>
+      <QuickAddPaletteModal
+        open={editable && quickAddOpen}
+        items={palette}
+        onSelect={addPaletteItem}
+        onClose={() => setQuickAddOpen(false)}
+      />
     </section>
   );
 }

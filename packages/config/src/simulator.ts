@@ -15,6 +15,28 @@ export interface DryRunSimulationOptions {
   readonly onApprovalDryRun?: (node: Node, args: unknown) => unknown | Promise<unknown>;
   readonly maxSteps?: number;
   readonly strictKernelExpr?: boolean;
+  readonly stopAfterNodeId?: string;
+  readonly restrictToAncestorsByEntry?: ReadonlyMap<string, ReadonlySet<string>>;
+}
+export interface InferredOutputField {
+  readonly path: string;
+  readonly type: string;
+  readonly sample?: unknown;
+}
+export interface SingleStepSimulationResult {
+  readonly ok: boolean;
+  readonly dryRun: true;
+  readonly executedExternalWrites: 0;
+  readonly nodeId: string;
+  readonly type?: string;
+  readonly status: 'succeeded' | 'failed' | 'not_reached';
+  readonly durationMs: number;
+  readonly usedPinData: boolean;
+  readonly skippedWrite?: boolean;
+  readonly output?: unknown;
+  readonly error?: string;
+  readonly inferredFields: readonly InferredOutputField[];
+  readonly upstreamStepsExecuted: number;
 }
 export interface DryRunStepTrace { readonly nodeId: string; readonly type: string; readonly status: 'succeeded' | 'failed'; readonly usedPinData: boolean; readonly output?: unknown; readonly error?: string; readonly skippedWrite?: boolean }
 export interface DryRunWebhookResponse { readonly status: number; readonly headers: Record<string, string>; readonly body: unknown }
@@ -1211,6 +1233,9 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         }
         const priorLoop = context.loop;
         const iterationResults: unknown[] = [];
+        const singleStepInsideLoop = Boolean(
+          options.stopAfterNodeId && options.restrictToAncestorsByEntry?.has(node.id),
+        );
         try {
           for (const [index, item] of items.entries()) {
             context.loop = { item, index };
@@ -1218,6 +1243,12 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
               delete (context.steps as RecordValue)[bodyId];
             }
             const iterOutcome = await walk(bodyEntryId, new Set(bodyRoots), undefined, bodyNodesMap, bodyEdgesList);
+            if (stoppedAtTarget) {
+              return { port: 'after_loop', output: null, usedPin: false, skippedWrite: false };
+            }
+            if (singleStepInsideLoop) {
+              break;
+            }
             iterationResults.push(iterOutcome.value ?? null);
           }
         } finally {
@@ -1241,15 +1272,23 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       sortedBranchEntries: Array<[string, string[]]>,
       localNodes: Map<string, Node>,
       localEdges: Edge[],
+      targetInsideParallelBranches = false,
+      allowedBranchNodes?: ReadonlySet<string>,
     ): Promise<unknown> => {
       const mode = mergeNode.mode ?? mergeNode.strategy ?? mergeNode.mergeStrategy ?? 'wait_all_reachable';
       const requested = mergeNode.n ?? mergeNode.count;
       const validN = typeof requested === 'number' && Number.isInteger(requested) && requested > 0 ? requested : null;
-      const quorum: number | null = mode === 'first_completed' ? 1 : mode === 'n_of' ? validN : null;
-      if (mode === 'n_of' && strictKernelExpr && validN === null) {
+      const quorum: number | null = targetInsideParallelBranches
+        ? null
+        : mode === 'first_completed'
+          ? 1
+          : mode === 'n_of'
+            ? validN
+            : null;
+      if (!targetInsideParallelBranches && mode === 'n_of' && strictKernelExpr && validN === null) {
         throw new Error('INVALID_MERGE');
       }
-      if (mode === 'join_by_key' && mergeNode.joinKey === undefined) {
+      if (!targetInsideParallelBranches && mode === 'join_by_key' && mergeNode.joinKey === undefined) {
         throw new Error('INVALID_MERGE');
       }
 
@@ -1275,6 +1314,10 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           }
         }
         const [branchName, targets] = sortedBranchEntries[bIdx]!;
+        if (targetInsideParallelBranches && allowedBranchNodes && !targets.some(t => allowedBranchNodes.has(t))) {
+          skippedBranches.push(branchName);
+          continue;
+        }
         const branchSteps: RecordValue = Object.create(null) as RecordValue;
         for (const [stepId, stepVal] of Object.entries(baseStepsSnapshot)) {
           branchSteps[stepId] = stepVal;
@@ -1303,6 +1346,9 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           break;
         }
         context.steps = priorStepsRef;
+        if (stoppedAtTarget) {
+          return null;
+        }
         const delta: RecordValue = Object.create(null) as RecordValue;
         for (const [stepId, stepVal] of Object.entries(branchSteps)) {
           if (!baseStepKeys.has(stepId)) delta[stepId] = stepVal;
@@ -1407,6 +1453,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       }
       return computedMerge;
     };
+    let stoppedAtTarget = false;
     const walk = async (
       entryId: string,
       active: Set<string>,
@@ -1414,15 +1461,18 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       localNodes: Map<string, Node>,
       localEdges: Edge[],
     ): Promise<{ reached: boolean; value: unknown }> => {
+      const allowedIds = options.restrictToAncestorsByEntry?.get(entryId);
       const ordered = orderNodes(entryId, localNodes, localEdges);
       let last: unknown = null;
       let mergeInput: unknown = null;
       for (const node of ordered) {
+        if (stoppedAtTarget) break;
         if (!active.has(node.id)) continue;
         active.delete(node.id);
         if (stop === node.id) {
           return { reached: true, value: mergeInput };
         }
+        if (allowedIds && !allowedIds.has(node.id)) continue;
         if (++count > maxSteps) throw new Error('Simulation step limit exceeded');
 
         let targetNode = node;
@@ -1442,14 +1492,20 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           }
           if (pair) {
             const hasForkPin = Object.hasOwn(pins, node.id);
+            const forkOutput = hasForkPin ? pins[node.id] : {};
             setStep(node, {
               nodeId: node.id,
               type: 'parallel',
               status: 'succeeded',
               usedPinData: hasForkPin,
-              output: hasForkPin ? pins[node.id] : {},
+              output: forkOutput,
             });
+            if (options.stopAfterNodeId === node.id) {
+              stoppedAtTarget = true;
+              return { reached: true, value: forkOutput };
+            }
             targetNode = pair.mergeNode;
+            const targetInsideParallel = Boolean(allowedIds && !allowedIds.has(pair.mergeNode.id));
             try {
               const computed = await runParallelMerge(
                 entryId,
@@ -1457,12 +1513,23 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
                 pair.sortedBranchEntries,
                 localNodes,
                 localEdges,
+                targetInsideParallel,
+                allowedIds,
               );
+              if (stoppedAtTarget) {
+                return { reached: true, value: null };
+              }
+              if (targetInsideParallel) {
+                return { reached: false, value: null };
+              }
               const hasMergePin = Object.hasOwn(pins, pair.mergeNode.id);
               stepUsedPin = hasMergePin;
               stepOutput = hasMergePin ? pins[pair.mergeNode.id] : computed;
             } catch (err) {
               if (err instanceof UnsafeSimulationData) throw err;
+              if (allowedIds && !allowedIds.has(pair.mergeNode.id)) {
+                return { reached: false, value: null };
+              }
               const rawCode = err instanceof Error ? err.message : String(err);
               stepError = strictKernelExpr ? mapStrictCode(rawCode) : rawCode;
             }
@@ -1470,6 +1537,9 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         } else {
           try {
             const res = await executeSingleNode(node, localNodes, localEdges);
+            if (stoppedAtTarget) {
+              return { reached: true, value: null };
+            }
             stepPort = res.port;
             stepOutput = res.output;
             stepUsedPin = res.usedPin;
@@ -1489,6 +1559,10 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
             usedPinData: false,
             error: stepError,
           });
+          if (options.stopAfterNodeId && targetNode.id === options.stopAfterNodeId) {
+            stoppedAtTarget = true;
+            return { reached: true, value: null };
+          }
           const strategy = isRecord(targetNode.onError) ? targetNode.onError.strategy : undefined;
           if (!isNonRecoverable(stepError) && strategy === 'route') {
             stepPort = 'error';
@@ -1510,6 +1584,10 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           });
         }
 
+        if (options.stopAfterNodeId && targetNode.id === options.stopAfterNodeId) {
+          stoppedAtTarget = true;
+          return { reached: true, value: stepOutput };
+        }
         const activatePort = (p: string) => {
           for (const edge of localEdges) {
             if (edge.from !== targetNode.id || edge.port !== p) continue;
@@ -1530,4 +1608,301 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
     await walk(definition.trigger.id, initialActive, undefined, nodes, edges);
     return result();
   } catch (error) { return result(error instanceof Error ? error.message : String(error)); }
+}
+
+function inferOutputFields(value: unknown, prefix = '', depth = 0, out: InferredOutputField[] = []): InferredOutputField[] {
+  if (out.length >= 50 || depth > 4 || value === undefined) return out;
+  if (value === null) {
+    if (prefix) out.push({ path: prefix, type: 'null', sample: null });
+    return out;
+  }
+  if (Array.isArray(value)) {
+    if (prefix) out.push({ path: prefix, type: 'array', sample: `Array(${value.length})` });
+    if (value.length > 0 && isRecord(value[0])) {
+      inferOutputFields(value[0], prefix ? `${prefix}[0]` : '[0]', depth + 1, out);
+    }
+    return out;
+  }
+  if (isRecord(value)) {
+    if (prefix) out.push({ path: prefix, type: 'object' });
+    for (const [key, child] of Object.entries(value)) {
+      if (out.length >= 50) break;
+      if (forbidden.has(key) || !/^[A-Za-z0-9_-]{1,64}$/.test(key)) continue;
+      inferOutputFields(child, prefix ? `${prefix}.${key}` : key, depth + 1, out);
+    }
+    return out;
+  }
+  if (prefix) {
+    out.push({ path: prefix, type: typeof value, sample: value });
+  }
+  return out;
+}
+
+interface InlineLoopFrame {
+  readonly loopId: string;
+  readonly bodyNodes: Node[];
+  readonly bodyEdges: Edge[];
+}
+
+function extractInlineForEachBody(node: Node): { bodyNodes: Node[]; bodyEdges: Edge[] } | null {
+  if (node.type !== 'for_each') return null;
+  if (Array.isArray(node.body)) {
+    const bodyNodes = (node.body as unknown[]).filter(
+      (entry): entry is Node => isRecord(entry) && typeof entry.id === 'string' && typeof entry.type === 'string',
+    );
+    const bodyEdges = bodyNodes.slice(1).map((child, idx) => ({ from: bodyNodes[idx]!.id, port: 'out', to: child.id }));
+    return { bodyNodes, bodyEdges };
+  }
+  if (isRecord(node.body) && Array.isArray(node.body.nodes)) {
+    const bodyNodes = (node.body.nodes as unknown[]).filter(
+      (entry): entry is Node => isRecord(entry) && typeof entry.id === 'string' && typeof entry.type === 'string',
+    );
+    const bodyEdges = Array.isArray(node.body.edges)
+      ? (node.body.edges as unknown[]).filter(
+          (entry): entry is Edge =>
+            isRecord(entry) &&
+            typeof entry.from === 'string' &&
+            typeof entry.to === 'string' &&
+            typeof entry.port === 'string',
+        )
+      : bodyNodes.slice(1).map((child, idx) => ({ from: bodyNodes[idx]!.id, port: 'out', to: child.id }));
+    return { bodyNodes, bodyEdges };
+  }
+  return null;
+}
+
+function findNodeWithInlineScope(
+  nodes: readonly Node[],
+  targetId: string,
+  depth = 0,
+): { targetNode: Node; scopeChain: InlineLoopFrame[] } | null {
+  if (depth > 16) return null;
+  for (const node of nodes) {
+    if (node.id === targetId) return { targetNode: node, scopeChain: [] };
+  }
+  for (const node of nodes) {
+    const inlineBody = extractInlineForEachBody(node);
+    if (!inlineBody) continue;
+    const nested = findNodeWithInlineScope(inlineBody.bodyNodes, targetId, depth + 1);
+    if (nested) {
+      return {
+        targetNode: nested.targetNode,
+        scopeChain: [
+          { loopId: node.id, bodyNodes: inlineBody.bodyNodes, bodyEdges: inlineBody.bodyEdges },
+          ...nested.scopeChain,
+        ],
+      };
+    }
+  }
+  return null;
+}
+
+function backwardClosure(edges: readonly Edge[], targetId: string): Set<string> {
+  const rev = new Map<string, string[]>();
+  for (const edge of edges) {
+    const list = rev.get(edge.to) ?? [];
+    list.push(edge.from);
+    rev.set(edge.to, list);
+  }
+  const visited = new Set<string>([targetId]);
+  const queue = [targetId];
+  while (queue.length > 0) {
+    const curr = queue.shift()!;
+    for (const prev of rev.get(curr) ?? []) {
+      if (!visited.has(prev)) {
+        visited.add(prev);
+        queue.push(prev);
+      }
+    }
+  }
+  return visited;
+}
+
+function addEdgeDefinedLoopRestrictions(
+  scopeNodes: readonly Node[],
+  scopeEdges: readonly Edge[],
+  scopeTargetId: string,
+  scopeAllowed: Set<string>,
+  map: Map<string, Set<string>>,
+): void {
+  for (const node of scopeNodes) {
+    if (node.type !== 'for_each' || extractInlineForEachBody(node)) continue;
+    if (!scopeAllowed.has(node.id)) continue;
+    const bodyStarts = scopeEdges
+      .filter(e => e.from === node.id && (e.port === 'item' || e.port === 'body'))
+      .map(e => e.to);
+    const reachableBody = new Set<string>(bodyStarts);
+    const q = [...bodyStarts];
+    while (q.length > 0) {
+      const curr = q.shift()!;
+      for (const e of scopeEdges) {
+        if (e.from === curr && e.to !== node.id && !reachableBody.has(e.to)) {
+          reachableBody.add(e.to);
+          q.push(e.to);
+        }
+      }
+    }
+    if (reachableBody.has(scopeTargetId)) {
+      map.set(node.id, scopeAllowed);
+    }
+  }
+}
+
+function buildAncestorRestrictionMap(
+  triggerId: string,
+  topNodes: readonly Node[],
+  topEdges: readonly Edge[],
+  targetId: string,
+  scopeChain: readonly InlineLoopFrame[],
+): Map<string, Set<string>> {
+  const map = new Map<string, Set<string>>();
+  if (scopeChain.length === 0) {
+    const topAllowed = backwardClosure(topEdges, targetId);
+    map.set(triggerId, topAllowed);
+    addEdgeDefinedLoopRestrictions(topNodes, topEdges, targetId, topAllowed, map);
+    return map;
+  }
+
+  const topTarget = scopeChain[0]!.loopId;
+  const topAllowed = backwardClosure(topEdges, topTarget);
+  map.set(triggerId, topAllowed);
+  addEdgeDefinedLoopRestrictions(topNodes, topEdges, topTarget, topAllowed, map);
+  for (let i = 0; i < scopeChain.length; i++) {
+    const frame = scopeChain[i]!;
+    const frameTarget = i + 1 < scopeChain.length ? scopeChain[i + 1]!.loopId : targetId;
+    const frameAllowed = backwardClosure(frame.bodyEdges, frameTarget);
+    map.set(frame.loopId, frameAllowed);
+    addEdgeDefinedLoopRestrictions(frame.bodyNodes, frame.bodyEdges, frameTarget, frameAllowed, map);
+  }
+  return map;
+}
+
+export async function simulateSingleStep(
+  rawDefinition: unknown,
+  nodeId: string,
+  options: Omit<DryRunSimulationOptions, 'stopAfterNodeId' | 'restrictToAncestorsByEntry'> & { readonly ignoreTargetPin?: boolean } = {},
+): Promise<SingleStepSimulationResult> {
+  const startedAt = Date.now();
+  if (!nodeId || typeof nodeId !== 'string' || forbidden.has(nodeId)) {
+    return {
+      ok: false,
+      dryRun: true,
+      executedExternalWrites: 0,
+      nodeId: String(nodeId ?? ''),
+      status: 'failed',
+      durationMs: Math.max(0, Date.now() - startedAt),
+      usedPinData: false,
+      error: 'Invalid nodeId',
+      inferredFields: [],
+      upstreamStepsExecuted: 0,
+    };
+  }
+  if (
+    !isRecord(rawDefinition) ||
+    !isRecord(rawDefinition.trigger) ||
+    typeof rawDefinition.trigger.id !== 'string' ||
+    !Array.isArray(rawDefinition.nodes) ||
+    !Array.isArray(rawDefinition.edges)
+  ) {
+    return {
+      ok: false,
+      dryRun: true,
+      executedExternalWrites: 0,
+      nodeId,
+      status: 'failed',
+      durationMs: Math.max(0, Date.now() - startedAt),
+      usedPinData: false,
+      error: 'Invalid flow definition',
+      inferredFields: [],
+      upstreamStepsExecuted: 0,
+    };
+  }
+  const topNodes = rawDefinition.nodes.filter(
+    (entry): entry is Node => isRecord(entry) && typeof entry.id === 'string' && typeof entry.type === 'string',
+  );
+  const topEdges = rawDefinition.edges.filter(
+    (entry): entry is Edge =>
+      isRecord(entry) && typeof entry.from === 'string' && typeof entry.to === 'string' && typeof entry.port === 'string',
+  );
+  const located = findNodeWithInlineScope(topNodes, nodeId);
+  if (!located) {
+    return {
+      ok: false,
+      dryRun: true,
+      executedExternalWrites: 0,
+      nodeId,
+      status: 'failed',
+      durationMs: Math.max(0, Date.now() - startedAt),
+      usedPinData: false,
+      error: `Node "${nodeId}" not found in flow`,
+      inferredFields: [],
+      upstreamStepsExecuted: 0,
+    };
+  }
+  const { targetNode, scopeChain } = located;
+
+  const ignoreTargetPin = options.ignoreTargetPin !== false;
+  let effectiveDefinition: unknown = rawDefinition;
+  let effectivePinData = options.pinData ? { ...options.pinData } : undefined;
+  if (ignoreTargetPin) {
+    if (effectivePinData && Object.hasOwn(effectivePinData, nodeId)) {
+      delete effectivePinData[nodeId];
+    }
+    if (isRecord(rawDefinition.pinData) && Object.hasOwn(rawDefinition.pinData, nodeId)) {
+      const strippedPins = { ...rawDefinition.pinData };
+      delete strippedPins[nodeId];
+      const clonedDef = { ...rawDefinition };
+      if (Object.keys(strippedPins).length > 0) clonedDef.pinData = strippedPins;
+      else delete clonedDef.pinData;
+      effectiveDefinition = clonedDef;
+    }
+  }
+
+  const restrictToAncestorsByEntry = buildAncestorRestrictionMap(
+    rawDefinition.trigger.id,
+    topNodes,
+    topEdges,
+    nodeId,
+    scopeChain,
+  );
+
+  const sim = await simulateFlowDryRun(effectiveDefinition, {
+    ...options,
+    ...(effectivePinData !== undefined ? { pinData: effectivePinData } : {}),
+    stopAfterNodeId: nodeId,
+    restrictToAncestorsByEntry,
+  });
+  const durationMs = Math.max(0, Date.now() - startedAt);
+  const matchedIdx = sim.steps.findIndex(step => step.nodeId === nodeId);
+  const matched = matchedIdx >= 0 ? sim.steps[matchedIdx] : undefined;
+  if (!matched) {
+    return {
+      ok: false,
+      dryRun: true,
+      executedExternalWrites: 0,
+      nodeId,
+      type: targetNode.type,
+      status: sim.error ? 'failed' : 'not_reached',
+      durationMs,
+      usedPinData: false,
+      error: sim.error ?? `Step "${nodeId}" was not reached along the active path for the current trigger or pinned fixtures.`,
+      inferredFields: [],
+      upstreamStepsExecuted: sim.steps.length,
+    };
+  }
+  return {
+    ok: matched.status === 'succeeded',
+    dryRun: true,
+    executedExternalWrites: 0,
+    nodeId: matched.nodeId,
+    type: matched.type,
+    status: matched.status,
+    durationMs,
+    usedPinData: matched.usedPinData,
+    ...(matched.skippedWrite ? { skippedWrite: true } : {}),
+    ...(matched.output !== undefined ? { output: matched.output } : {}),
+    ...(matched.error ? { error: matched.error } : {}),
+    inferredFields: matched.output !== undefined ? inferOutputFields(matched.output) : [],
+    upstreamStepsExecuted: matchedIdx,
+  };
 }

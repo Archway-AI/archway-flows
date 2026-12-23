@@ -1,3 +1,4 @@
+import { WEBHOOK_PROVIDERS } from '@archwayai/flows-config';
 import { BUILTIN_ESTATE_MANIFESTS, ExtensionRegistry, computeToolDigest, exportTop25ConnectTools, type ExtensionManifest, type JsonSchema, type PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
 import { ensureBrowserBuffer } from './browser-shims/ensure-buffer';
 import type { PaletteCategory, PaletteItem, StudioNode } from './types';
@@ -92,6 +93,17 @@ export function buildNodePalette(manifests: readonly ExtensionManifest[] = BUILT
     type,
     ...(coreDefaults[type] ? { defaults: structuredClone(coreDefaults[type]) } : {}),
   }));
+  for (const provider of WEBHOOK_PROVIDERS) {
+    if (provider.id === 'archway') continue;
+    items.push({
+      id: `webhook-provider:${provider.id}`,
+      title: `${provider.name} webhook`,
+      description: provider.setupSummary,
+      category: 'Triggers',
+      type: 'webhook',
+      defaults: { provider: provider.id },
+    });
+  }
   const registry = new ExtensionRegistry();
   const validManifests: ExtensionManifest[] = [];
   for (const manifest of manifests) {

@@ -1,4 +1,4 @@
-import type { FlowValidationFinding, DryRunSimulationResult, DryRunWebhookResponse } from '@archwayai/flows-config';
+import type { FlowValidationFinding, DryRunSimulationResult, DryRunWebhookResponse, SingleStepSimulationResult, InferredOutputField } from '@archwayai/flows-config';
 import type {
   CopilotDraftRequest,
   CopilotFlowDiff,
@@ -148,11 +148,25 @@ export interface StudioObservedSchemas {
   byScopedTool?: Record<string, ObservedSchemaEntry>;
   suppressedPinNodeIds?: readonly string[];
 }
+export interface StudioBlobUploadResult {
+  readonly blobRef: {
+    readonly $blobRef: {
+      readonly sha256: string;
+      readonly bytes: number;
+      readonly orgId: string;
+      readonly storageKey: string;
+    };
+  };
+  readonly sha256: string;
+  readonly bytes: number;
+  readonly storageKey: string;
+}
 export interface StudioDataSource {
   listFlowSummaries(): Promise<StudioFlowSummary[]>;
   listFlows(): Promise<StudioFlow[]>;
   getFlow(slug: string): Promise<StudioFlow>;
   getLoadedVersionId?(slug: string): string | undefined;
+  createNewFlow?(flow: StudioFlow): Promise<StudioFlow>;
   saveDraft(flow: StudioFlow): Promise<StudioFlow>;
   saveDraftWithVersion?(flow: StudioFlow): Promise<{ flow: StudioFlow; versionId?: string }>;
   publishFlow(slug: string, versionId?: string): Promise<void>;
@@ -166,9 +180,21 @@ export interface StudioDataSource {
   subscribeRunStream?(id: string, handlers: StudioRunStreamHandlers): () => void;
   replayRun(id: string, fromNodeId: string, overridePolicy?: boolean): Promise<unknown>;
   simulateFlow(slug: string): Promise<StudioRun>;
+  testStep?(
+    slug: string,
+    nodeId: string,
+    options?: {
+      definition?: StudioFlow;
+      pinData?: Record<string, unknown>;
+      triggerPayload?: unknown;
+      ignoreTargetPin?: boolean;
+    },
+  ): Promise<SingleStepSimulationResult>;
+  uploadBlob?(contentBase64: string): Promise<StudioBlobUploadResult>;
+  blobDownloadUrl?(sha256: string): string;
   draftWithCopilot?(request: StudioCopilotDraftRequest): Promise<StudioCopilotDraftResponse>;
   listExtensions(): Promise<ExtensionManifest[]>;
   listConnectTools?(profileSlug: string, options?: { refresh?: boolean }): Promise<StudioConnectToolsDiscovery>;
   getObservedSchemas?(slug: string): Promise<StudioObservedSchemas>;
 }
-export type { CopilotDraftRequest, CopilotFlowDiff, DryRunSimulationResult, FlowValidationFinding, ExtensionManifest, ObservedSchemaEntry };
+export type { CopilotDraftRequest, CopilotFlowDiff, DryRunSimulationResult, SingleStepSimulationResult, InferredOutputField, FlowValidationFinding, ExtensionManifest, ObservedSchemaEntry };

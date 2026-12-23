@@ -5,6 +5,7 @@ import {
   createConsoleJwtAuthResolver,
   createStaticTokenAuthResolver,
   HttpWorkflowStarter,
+  LocalDiskBlobStore,
   TenantRateLimiter,
   type AuthResolver,
   type OrgQuota,
@@ -105,9 +106,12 @@ const resolveWebhookSecret = (ref: string): string | null => {
   return typeof value === 'string' && value.length > 0 ? value : null;
 };
 const publicBaseUrl = process.env.ARCHWAY_FLOWS_PUBLIC_URL?.trim() || consoleResourceUri || undefined;
+const blobDir = process.env.ARCHWAY_FLOWS_BLOB_DIR?.trim();
+const blobStore = blobDir ? new LocalDiskBlobStore(blobDir) : undefined;
 const app = createApp({
   pool,
   ingressRateLimiter,
+  ...(blobStore ? { blobStore } : {}),
   quotaCeiling,
   authResolver,
   ingressResolver: (slug) => (orgId && slug === ingressSlug ? { orgId, webhookSecret: ingressSecret } : null),

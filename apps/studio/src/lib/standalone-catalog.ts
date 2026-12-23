@@ -1,4 +1,4 @@
-import { canonicalizeJson, scanRawSecrets, sha256Hex, simulateFlowDryRun, validateFlowDefinition } from '@archwayai/flows-config';
+import { canonicalizeJson, scanRawSecrets, sha256Hex, simulateFlowDryRun, simulateSingleStep, validateFlowDefinition } from '@archwayai/flows-config';
 import { BUILTIN_ESTATE_MANIFESTS, TOP25_STARTER_TEMPLATES, generateSchemaLockedFlowDraft, listFlowTemplates, type ExtensionManifest, type FlowTemplateDescriptor } from '@archwayai/flows-extensions';
 import { ensureBrowserBuffer } from './browser-shims/ensure-buffer';
 import type { StudioCopilotDraftRequest, StudioCopilotDraftResponse, StudioDataSource, StudioFlow, StudioFlowVersion, StudioRun, StudioRunStep } from './types';
@@ -55,6 +55,13 @@ export function createStandaloneDataSource(): StudioDataSource {
       if (!title.trim()) throw new Error('Title is required');
       return save({ ...structuredClone(template.definition) as unknown as StudioFlow, slug: newSlug, title: title.trim() });
     },
+    async createNewFlow(flow) {
+      if (!/^[a-z][a-z0-9-]{1,62}$/.test(flow.slug)) throw new Error('Choose a valid flow slug');
+      if (flows.has(flow.slug)) {
+        throw Object.assign(new Error(`Flow slug "${flow.slug}" already exists.`), { status: 409 });
+      }
+      return save(flow);
+    },
     async saveDraft(flow) { return save(flow); },
     async listVersions(slug) { get(slug); return structuredClone(versions.get(slug) ?? []); },
     async publishFlow(slug, versionId) {
@@ -93,6 +100,15 @@ export function createStandaloneDataSource(): StudioDataSource {
       const steps: StudioRunStep[] = result.steps.map(step => ({ ...step }));
       const value: StudioRun = { id: `dry-run-${++sequence}`, flowSlug: slug, status: result.finalStatus, startedAt: started.toISOString(), finishedAt: finished.toISOString(), durationMs: finished.getTime() - started.getTime(), dryRun: true, executedExternalWrites: result.executedExternalWrites, steps, ...(result.webhookResponse ? { webhookResponse: result.webhookResponse } : {}), ...(result.error ? { errorSummary: result.error } : {}) };
       runs.set(value.id, value); return structuredClone(value);
+    },
+    async testStep(slug, nodeId, options = {}) {
+      const def = options.definition ?? get(slug);
+      return simulateSingleStep(def, nodeId, {
+        strictKernelExpr: true,
+        ...(options.pinData ? { pinData: options.pinData } : {}),
+        ...(options.triggerPayload !== undefined ? { triggerPayload: options.triggerPayload } : {}),
+        ...(options.ignoreTargetPin !== undefined ? { ignoreTargetPin: options.ignoreTargetPin } : {}),
+      });
     },
     async draftWithCopilot(request: StudioCopilotDraftRequest): Promise<StudioCopilotDraftResponse> {
       const result = await generateSchemaLockedFlowDraft(request, {

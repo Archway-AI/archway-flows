@@ -3,7 +3,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildFlowsConfigEnvelope, simulateFlowDryRun, validateFlowDefinition, validateFlowsConfig } from '@archwayai/flows-config';
+import { buildFlowsConfigEnvelope, importN8nWorkflow, simulateFlowDryRun, validateFlowDefinition, validateFlowsConfig } from '@archwayai/flows-config';
 
 export interface CliIo {
   stdout: (text: string) => void;
@@ -22,6 +22,8 @@ type Options = {
   expectedRevision?: string;
   trigger?: string;
   from?: string;
+  slug?: string;
+  profile?: string;
   stdout: boolean;
   prune: boolean;
   live: boolean;
@@ -29,10 +31,10 @@ type Options = {
   overridePolicy: boolean;
 };
 
-const valueOptions = new Map<string, 'api' | 'token' | 'out' | 'flow' | 'limit' | 'expectedRevision' | 'trigger' | 'from'>([
+const valueOptions = new Map<string, 'api' | 'token' | 'out' | 'flow' | 'limit' | 'expectedRevision' | 'trigger' | 'from' | 'slug' | 'profile'>([
   ['--api', 'api'], ['--token', 'token'], ['--out', 'out'], ['--flow', 'flow'],
   ['--limit', 'limit'], ['--expected-revision', 'expectedRevision'],
-  ['--trigger', 'trigger'], ['--from', 'from'],
+  ['--trigger', 'trigger'], ['--from', 'from'], ['--slug', 'slug'], ['--profile', 'profile'],
 ] as const);
 const flagOptions = new Map<string, 'stdout' | 'prune' | 'live' | 'dryRun' | 'overridePolicy'>([['--stdout', 'stdout'], ['--prune', 'prune'], ['--live', 'live'], ['--dry-run', 'dryRun'], ['--override-policy', 'overridePolicy']] as const);
 
@@ -134,7 +136,23 @@ export async function runCli(argv: readonly string[], io: CliIo = {
       io.stdout(json(result));
       return result.ok ? 0 : 1;
     }
-    if (!command || !['plan', 'apply', 'export', 'runs', 'replay'].includes(command)) throw new Error('Usage: archway-flows <init|validate|test|plan|apply|export|runs|replay>');
+    if (command === 'import-n8n') {
+      const raw = await readJson(options.path);
+      const imported = importN8nWorkflow(raw, {
+        ...(options.slug ? { slug: options.slug } : {}),
+        ...(options.profile ? { connectProfileSlug: options.profile } : {}),
+      });
+      if (options.out) {
+        if (imported.ok) {
+          await writeFile(options.out, json(imported.definition), { flag: 'wx' });
+        }
+        io.stdout(json({ ok: imported.ok, ...(imported.ok ? { out: options.out } : {}), report: imported.report }));
+      } else {
+        io.stdout(json(options.stdout ? imported.definition : imported));
+      }
+      return imported.ok ? 0 : 1;
+    }
+    if (!command || !['plan', 'apply', 'export', 'runs', 'replay'].includes(command)) throw new Error('Usage: archway-flows <init|validate|test|import-n8n|plan|apply|export|runs|replay>');
     const env = io.env ?? process.env;
     const api = options.api ?? env.ARCHWAY_FLOWS_API_URL;
     if (!api) throw new Error('API URL required (--api or ARCHWAY_FLOWS_API_URL)');

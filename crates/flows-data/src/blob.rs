@@ -7,7 +7,7 @@ use std::{
 };
 
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -211,11 +211,27 @@ impl LocalDiskBlobStore {
 fn checked_directory(root: &Path, org_id: &str, create: bool) -> Result<PathBuf, DataError> {
     let name = hex::encode(Sha256::digest(org_id.as_bytes()));
     if create {
-        fs::create_dir_all(root.join(&name))?;
+        let dir_path = root.join(&name);
+        if fs::symlink_metadata(&dir_path).is_err() {
+            #[cfg(unix)]
+            {
+                let mut builder = fs::DirBuilder::new();
+                builder.recursive(true).mode(0o2770);
+                builder.create(&dir_path)?;
+                let _ = fs::set_permissions(&dir_path, fs::Permissions::from_mode(0o2770));
+            }
+            #[cfg(not(unix))]
+            fs::create_dir_all(&dir_path)?;
+        }
     }
     let directory = fs::canonicalize(root)?.join(name);
-    if !fs::symlink_metadata(&directory)?.is_dir() || fs::canonicalize(&directory)? != directory {
+    let meta = fs::symlink_metadata(&directory)?;
+    if !meta.is_dir() || fs::canonicalize(&directory)? != directory {
         return Err(DataError::InvalidBlobRef);
+    }
+    #[cfg(unix)]
+    if create && (meta.permissions().mode() & 0o2770) != 0o2770 {
+        let _ = fs::set_permissions(&directory, fs::Permissions::from_mode(0o2770));
     }
     Ok(directory)
 }
@@ -224,6 +240,13 @@ fn write_atomic(directory: &Path, storage_key: &str, bytes: &[u8]) -> io::Result
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let temporary = directory.join(format!(".{}-{id}.tmp", std::process::id()));
+    #[cfg(unix)]
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o640)
+        .open(&temporary)?;
+    #[cfg(not(unix))]
     let mut file = File::create_new(&temporary)?;
     if let Err(error) = file
         .write_all(bytes)
@@ -397,6 +420,31 @@ mod tests {
             read_blob(&path, &reference),
             Err(DataError::InvalidBlobRef)
         ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tenant_directory_and_blob_modes_support_shared_group_writers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let store = LocalDiskBlobStore::new(dir.path());
+        let blob_ref = store
+            .put("org_shared", Bytes::from_static(b"shared-payload"))
+            .await?;
+        let org_dir = checked_directory(dir.path(), "org_shared", false)?;
+        let dir_mode = fs::metadata(&org_dir)?.permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o770);
+        let file_mode = fs::metadata(org_dir.join(blob_ref.file_name()))?
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o640);
+        fs::set_permissions(&org_dir, fs::Permissions::from_mode(0o750))?;
+        store
+            .put("org_shared", Bytes::from_static(b"second-payload"))
+            .await?;
+        assert_eq!(fs::metadata(&org_dir)?.permissions().mode() & 0o777, 0o770);
         Ok(())
     }
 }

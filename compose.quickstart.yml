@@ -89,6 +89,18 @@ services:
       timeout: 5s
       retries: 20
 
+  blobs-init:
+    image: postgres:18-alpine
+    restart: "no"
+    user: "0:0"
+    volumes:
+      - quickstart-blobs:/blobs
+    entrypoint:
+      - /bin/sh
+      - -eu
+      - -c
+      - "mkdir -p /blobs && chown 1000:1050 /blobs && chmod 2770 /blobs && find /blobs -mindepth 1 -maxdepth 1 -type d ! -type l -exec chgrp 1050 {} + -exec chmod 2770 {} + && find /blobs -mindepth 2 -maxdepth 2 -type f -name '*.blob' ! -type l -exec chgrp 1050 {} + -exec chmod 0640 {} +"
+
   flows-api:
     build:
       context: .
@@ -97,14 +109,19 @@ services:
     depends_on:
       db-init:
         condition: service_completed_successfully
+      blobs-init:
+        condition: service_completed_successfully
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
       - "127.0.0.1:${FLOWS_API_PORT:-4101}:3000"
+    volumes:
+      - quickstart-blobs:/var/lib/archway-flows/blobs
     environment:
       HOST: "0.0.0.0"
       PORT: "3000"
       DATABASE_URL: "postgresql://flows_app:${FLOWS_APP_PASSWORD:?Set FLOWS_APP_PASSWORD in .env}@postgres:5432/archway_flows"
+      ARCHWAY_FLOWS_BLOB_DIR: "/var/lib/archway-flows/blobs"
       ARCHWAY_FLOWS_ORG_ID: "${ARCHWAY_FLOWS_ORG_ID:-org_demo}"
       ARCHWAY_FLOWS_INGRESS_ORG_SLUG: "${ARCHWAY_FLOWS_INGRESS_ORG_SLUG:-demo}"
       ARCHWAY_FLOWS_TOKEN: "${ARCHWAY_FLOWS_TOKEN:-}"
@@ -140,6 +157,8 @@ services:
       dockerfile: Dockerfile
       target: worker
     depends_on:
+      blobs-init:
+        condition: service_completed_successfully
       flows-api:
         condition: service_healthy
       temporal:

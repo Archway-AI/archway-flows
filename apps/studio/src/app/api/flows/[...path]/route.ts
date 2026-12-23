@@ -19,8 +19,14 @@ function isAllowedUpstreamRoute(method: string, segments: readonly string[]): bo
     if (segments.length === 3 && id) return method === 'GET';
     if (segments.length === 4 && id && sub === 'versions') return method === 'GET' || method === 'POST';
     if (segments.length === 4 && id && sub === 'observed-schemas') return method === 'GET';
-    if (segments.length === 4 && id && (sub === 'publish' || sub === 'simulate')) return method === 'POST';
+    if (segments.length === 4 && id && (sub === 'publish' || sub === 'simulate' || sub === 'test-step')) return method === 'POST';
     if (segments.length === 5 && id && sub === 'pin-data' && tail) return method === 'PUT' || method === 'DELETE';
+    return false;
+  }
+  if (resource === 'webhook-providers' && segments.length === 2) return method === 'GET';
+  if (resource === 'blobs') {
+    if (segments.length === 2) return method === 'POST';
+    if (segments.length === 3 && id) return method === 'GET';
     return false;
   }
   if (resource === 'runs') {
@@ -126,8 +132,14 @@ async function proxyRequest(
     path[1] === 'runs' &&
     path[3] === 'stream';
 
+  const isBlobDownload =
+    request.method === 'GET' &&
+    path.length === 3 &&
+    path[0] === 'v1' &&
+    path[1] === 'blobs';
+
   const headers = new Headers({
-    Accept: isSseRoute ? 'text/event-stream' : 'application/json',
+    Accept: isSseRoute ? 'text/event-stream' : isBlobDownload ? 'application/octet-stream' : 'application/json',
     Authorization: effectiveAuth,
   });
   const contentType = request.headers.get('content-type');
@@ -161,6 +173,11 @@ async function proxyRequest(
       'Content-Type': upstreamContentType,
       'X-Content-Type-Options': 'nosniff',
     });
+    if (isBlobDownload && upstream.ok) {
+      const disposition = upstream.headers.get('content-disposition');
+      if (disposition) outHeaders.set('Content-Disposition', disposition);
+      outHeaders.set('Cache-Control', 'private, no-store');
+    }
     if (retryAfter) outHeaders.set('Retry-After', retryAfter);
     if (upstream.body) {
       return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
