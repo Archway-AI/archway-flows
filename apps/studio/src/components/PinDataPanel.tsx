@@ -40,6 +40,8 @@ export function PinDataPanel({
       lastPin.current = { slug: flow.slug, nodeId: node.id, serialized };
       dirtyRef.current = false;
       editSeqRef.current += 1;
+      saveSeqRef.current += 1;
+      setSaving(false);
       setText(serialized);
       setError('');
       return;

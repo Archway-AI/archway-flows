@@ -500,6 +500,7 @@ export function FlowsStudioWorkspace({
       const queued = previous
         .catch(() => {})
         .then(async () => {
+          if (!mountedRef.current || latestFlowRef.current.slug !== slug) return;
           await dataSource.setPinData?.(slug, nodeId, snapshot);
           if (!mountedRef.current || latestFlowRef.current.slug !== slug) return;
           if (snapshot === null) {
@@ -892,6 +893,7 @@ export function FlowsStudioWorkspace({
       const queued = previous
         .catch(() => {})
         .then(async () => {
+          if (!mountedRef.current || latestFlowRef.current.slug !== startSlug) return;
           await dataSource.setPinData?.(startSlug, nodeId, snapshotPayload);
           const currentAfterWrite = latestFlowRef.current;
           const nodeAfterWrite = currentAfterWrite.nodes.find(node => node.id === nodeId);
