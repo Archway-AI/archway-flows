@@ -482,3 +482,168 @@ test('agent CLI commands support discover-tools, trigger, watch, mint-token, and
     assert.notEqual(cap.err(), '');
   }
 });
+
+const openApiYaml = [
+  'openapi: 3.0.3',
+  'info:',
+  '  title: Acme Billing',
+  '  version: "1.0"',
+  'servers:',
+  '  - url: https://api.acme.example/v1',
+  'components:',
+  '  securitySchemes:',
+  '    oauth: { type: oauth2, flows: {} }',
+  'paths:',
+  '  /customers/{customerId}:',
+  '    get:',
+  '      operationId: getCustomer',
+  '      parameters:',
+  '        - name: customerId',
+  '          in: path',
+  '          required: true',
+  '          schema: { type: string, maxLength: 64 }',
+  '      responses:',
+  "        '200':",
+  '          description: ok',
+  '          content:',
+  '            application/json:',
+  '              schema:',
+  '                type: object',
+  '                properties:',
+  '                  id: { type: string }',
+  '    delete:',
+  '      operationId: deleteCustomer',
+  '      parameters:',
+  '        - name: customerId',
+  '          in: path',
+  '          required: true',
+  '          schema: { type: string }',
+  '      responses:',
+  "        '204': { description: gone }",
+].join('\n');
+
+test('import-openapi converts a YAML spec into a deterministic hash-pinned Connect pack', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'flows-cli-openapi-'));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const specPath = join(dir, 'acme.yaml');
+  await writeFile(specPath, openApiYaml);
+
+  const printed = capture();
+  assert.equal(await runCli(['import-openapi', specPath, '--prefix', 'acme', '--slug', 'acme-billing'], printed.io), 0);
+  const result = JSON.parse(printed.out()) as {
+    ok: boolean;
+    pack: { slug: string; authKind: string; packDigest: string; tools: Array<{ name: string; schemaHash: string; annotations: { destructiveHint: boolean } }> };
+    report: { authKind: string; totalOperations: number; generatedTools: number; packDigest: string; baseUrl: string };
+  };
+  assert.equal(result.ok, true);
+  assert.equal(result.pack.slug, 'acme-billing');
+  assert.equal(result.pack.authKind, 'oauth2');
+  assert.deepEqual(result.pack.tools.map(tool => tool.name), ['acme_delete_customer', 'acme_get_customer']);
+  assert.equal(result.pack.tools[0]!.annotations.destructiveHint, true);
+  for (const tool of result.pack.tools) assert.match(tool.schemaHash, /^sha256:[0-9a-f]{64}$/);
+  assert.equal(result.report.totalOperations, 2);
+  assert.equal(result.report.generatedTools, 2);
+  assert.equal(result.report.baseUrl, 'https://api.acme.example/v1');
+  assert.equal(result.report.packDigest, result.pack.packDigest);
+
+  const again = capture();
+  assert.equal(await runCli(['import-openapi', specPath, '--prefix', 'acme', '--slug', 'acme-billing'], again.io), 0);
+  assert.equal(again.out(), printed.out());
+
+  const outPath = join(dir, 'acme.pack.json');
+  const written = capture();
+  assert.equal(await runCli(['import-openapi', specPath, '--out', outPath, '--prefix', 'acme', '--slug', 'acme-billing', '--auth', 'api_key', '--max-tools', '2'], written.io), 0);
+  const summary = JSON.parse(written.out()) as { ok: boolean; out: string; report: { authKind: string; packDigest: string } };
+  assert.equal(summary.ok, true);
+  assert.equal(summary.out, outPath);
+  assert.equal(summary.report.authKind, 'api_key');
+  const pack = JSON.parse(await readFile(outPath, 'utf8')) as { authKind: string; packDigest: string };
+  assert.equal(pack.authKind, 'api_key');
+  assert.equal(pack.packDigest, summary.report.packDigest);
+  assert.notEqual(pack.packDigest, result.pack.packDigest);
+
+  const overwrite = capture();
+  assert.equal(await runCli(['import-openapi', specPath, '--out', outPath], overwrite.io), 1);
+  assert.match(JSON.parse(overwrite.err()).error, /EEXIST/);
+
+  const jsonPath = join(dir, 'acme.json');
+  await writeFile(jsonPath, JSON.stringify({ openapi: '3.1.0', info: { title: 'Acme Json', version: '1' }, paths: { '/ping': { get: { responses: { '204': { description: 'ok' } } } } } }));
+  const fromJson = capture();
+  assert.equal(await runCli(['import-openapi', jsonPath], fromJson.io), 0);
+  assert.deepEqual(JSON.parse(fromJson.out()).pack.tools.map((tool: { name: string }) => tool.name), ['acme_json_get_ping']);
+});
+
+test('import-openapi rejects invalid flags, incompatible options, secrets and malformed specs', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'flows-cli-openapi-bad-'));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const specPath = join(dir, 'acme.yaml');
+  await writeFile(specPath, openApiYaml);
+
+  const failures: Array<[string[], RegExp]> = [
+    [['import-openapi'], /requires an OpenAPI spec file path/],
+    [['import-openapi', specPath, '--auth', 'basic'], /--auth must be oauth2, api_key, connection_string, or signed_webhook/],
+    [['import-openapi', specPath, '--max-tools', '0'], /--max-tools must be an integer between 1 and 200/],
+    [['import-openapi', specPath, '--max-tools', '201'], /--max-tools must be an integer between 1 and 200/],
+    [['import-openapi', specPath, '--max-tools', 'ten'], /--max-tools must be an integer between 1 and 200/],
+    [['import-openapi', specPath, '--max-tools', '1'], /produces 2 tools; the limit is 1/],
+    [['import-openapi', specPath, '--prefix', 'Bad-Prefix'], /--prefix must match/],
+    [['import-openapi', specPath, '--slug', 'Bad Slug'], /--slug must match/],
+    [['import-openapi', specPath, '--api', 'https://flows.example'], /--api is not supported by import-openapi/],
+    [['import-openapi', specPath, '--profile', 'store'], /--profile is not supported by import-openapi/],
+    [['import-openapi', specPath, '--live'], /--live is not supported by import-openapi/],
+    [['import-openapi', specPath, '--stdout'], /--stdout is not supported by import-openapi/],
+    [['import-openapi', specPath, '--dry-run'], /--dry-run is only supported by test, plan and apply/],
+    [['import-openapi', specPath, '--auth'], /Missing value for --auth/],
+    [['import-openapi', specPath, 'extra'], /Unexpected positional argument/],
+    [['import-openapi', dir], /OpenAPI spec path must be a file/],
+    [['import-openapi', join(dir, 'missing.yaml')], /ENOENT/],
+    [['import-n8n', specPath, '--prefix', 'acme'], /--prefix, --auth and --max-tools are only supported by import-openapi/],
+    [['plan', specPath, '--max-tools', '5'], /--prefix, --auth and --max-tools are only supported by import-openapi/],
+    [['validate', specPath, '--auth', 'oauth2'], /--prefix, --auth and --max-tools are only supported by import-openapi/],
+  ];
+  for (const [argv, pattern] of failures) {
+    const captured = capture();
+    assert.equal(await runCli(argv, captured.io), 1, argv.join(' '));
+    assert.equal(captured.out(), '', argv.join(' '));
+    const error = JSON.parse(captured.err()) as { ok: boolean; error: string };
+    assert.equal(error.ok, false);
+    assert.match(error.error, pattern, argv.join(' '));
+  }
+
+  const stripeKey = ['sk', 'live', '123456789012345678901234'].join('_');
+  const leakPath = join(dir, 'leak.yaml');
+  await writeFile(leakPath, `${openApiYaml}\n      description: "Use ${stripeKey}"\n`.replace("        '204': { description: gone }\n      description", "        '204': { description: gone }\n      summary"));
+  const leak = capture();
+  assert.equal(await runCli(['import-openapi', leakPath], leak.io), 1);
+  const leakError = JSON.parse(leak.err()) as { error: string };
+  assert.match(leakError.error, /Raw credential is forbidden/);
+  assert.ok(!leak.err().includes(stripeKey));
+
+  const anchorPath = join(dir, 'anchor.yaml');
+  await writeFile(anchorPath, 'openapi: &v 3.0.3\ninfo:\n  title: x\n');
+  const anchor = capture();
+  assert.equal(await runCli(['import-openapi', anchorPath], anchor.io), 1);
+  assert.match(JSON.parse(anchor.err()).error, /Invalid YAML at line 1: anchors and aliases are not supported/);
+
+  const refPath = join(dir, 'ref.json');
+  await writeFile(refPath, JSON.stringify({ openapi: '3.0.3', info: { title: 'x', version: '1' }, paths: { '/a': { get: { responses: { '200': { description: 'ok', content: { 'application/json': { schema: { $ref: 'https://evil.example/s.json' } } } } } } } } }));
+  const ref = capture();
+  assert.equal(await runCli(['import-openapi', refPath], ref.io), 1);
+  assert.match(JSON.parse(ref.err()).error, /External or remote \$ref is not allowed/);
+
+  const swaggerPath = join(dir, 'swagger.json');
+  await writeFile(swaggerPath, JSON.stringify({ swagger: '2.0', info: { title: 'x' }, paths: {} }));
+  const swagger = capture();
+  assert.equal(await runCli(['import-openapi', swaggerPath], swagger.io), 1);
+  assert.match(JSON.parse(swagger.err()).error, /Unsupported OpenAPI version/);
+
+  const bigPath = join(dir, 'big.yaml');
+  await writeFile(bigPath, `a: ${'x'.repeat(2 * 1024 * 1024)}`);
+  const big = capture();
+  assert.equal(await runCli(['import-openapi', bigPath], big.io), 1);
+  assert.match(JSON.parse(big.err()).error, /OpenAPI spec exceeds 2097152 bytes/);
+
+  const usage = capture();
+  assert.equal(await runCli(['nope'], usage.io), 1);
+  assert.match(JSON.parse(usage.err()).error, /import-openapi/);
+});
