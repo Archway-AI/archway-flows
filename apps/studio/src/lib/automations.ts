@@ -1,0 +1,134 @@
+import { WEBHOOK_PROVIDERS } from '@archwayai/flows-config';
+import type { StatusTone } from '../components/list-parts';
+import type { StudioDataSource, StudioFlow, StudioFlowSummary, StudioTriggerSummary } from './types';
+
+function triggerOf(flow: StudioFlow): StudioTriggerSummary {
+  const { type, eventName, provider } = flow.trigger;
+  return {
+    type,
+    ...(typeof eventName === 'string' ? { eventName } : {}),
+    ...(typeof provider === 'string' ? { provider } : {}),
+  };
+}
+
+/** The organization's automations, each with what starts it where that is known. */
+export async function loadAutomations(source: StudioDataSource): Promise<StudioFlowSummary[]> {
+  const summaries = await source.listFlowSummaries();
+  // A server that says when an automation last ran also says what starts it.
+  if (summaries.every(summary => summary.trigger || summary.lastRun !== undefined)) return summaries;
+  // Without the definitions the list is still worth showing.
+  const flows = await source.listFlows().catch(() => []);
+  const definitions = new Map(flows.map(flow => [flow.slug, flow]));
+  return summaries.map(summary => {
+    const flow = definitions.get(summary.slug);
+    return summary.trigger || !flow ? summary : { ...summary, trigger: triggerOf(flow) };
+  });
+}
+
+export interface Word {
+  readonly label: string;
+  readonly tone: 'ok' | 'warn' | 'neutral';
+}
+
+/** The three states the server writes, in the order the filters show them. */
+export const FLOW_STATES: readonly (Word & { value: string })[] = [
+  { value: 'active', label: 'On', tone: 'ok' },
+  { value: 'inactive', label: 'Paused', tone: 'neutral' },
+  { value: 'draft', label: 'Draft', tone: 'warn' },
+];
+
+export function flowState(status: string): Word {
+  return FLOW_STATES.find(state => state.value === status) ?? { label: 'Unknown', tone: 'neutral' };
+}
+
+const RUN_RESULTS: Readonly<Record<string, readonly [string, StatusTone]>> = {
+  pending: ['Starting', 'running'],
+  queued: ['Starting', 'running'],
+  running: ['Running', 'running'],
+  waiting: ['Waiting', 'waiting'],
+  waiting_approval: ['Waiting for approval', 'waiting'],
+  succeeded: ['Succeeded', 'ok'],
+  failed: ['Failed', 'failed'],
+  timed_out: ['Timed out', 'failed'],
+  start_failed: ['Did not start', 'failed'],
+  cancelled: ['Cancelled', 'neutral'],
+  skipped: ['Skipped', 'neutral'],
+};
+
+export function runResult(status: string): { label: string; tone: StatusTone } {
+  const [label, tone] = RUN_RESULTS[status] ?? ['Result not known', 'neutral'];
+  return { label, tone };
+}
+
+export function whenText(iso: string, now: Date = new Date()): string {
+  const then = new Date(iso);
+  if (Number.isNaN(then.getTime())) return '';
+  const minutes = Math.floor((now.getTime() - then.getTime()) / 60_000);
+  if (minutes < 1) return 'Just now';
+  if (minutes < 60) return `${minutes} min ago`;
+  const time = then.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (then.toDateString() === now.toDateString()) return `Today, ${time}`;
+  if (then.toDateString() === yesterday.toDateString()) return `Yesterday, ${time}`;
+  return then.toLocaleDateString('en-GB', {
+    day: 'numeric',
+    month: 'short',
+    ...(then.getFullYear() === now.getFullYear() ? {} : { year: 'numeric' }),
+  });
+}
+
+const EVENTS: Readonly<Record<string, readonly [app: string, words: string]>> = {
+  order_created: ['commerce', 'When an order is placed'],
+  order_paid: ['commerce', 'When an order is paid'],
+  order_fulfilled: ['commerce', 'When an order is shipped'],
+  inventory_low: ['commerce', 'When stock runs low'],
+  campaign_sent: ['campaigns', 'When a campaign is sent'],
+  deliverability_alert: ['campaigns', 'When a campaign has delivery trouble'],
+  segment_threshold_crossed: ['campaigns', 'When an audience reaches a set size'],
+  experiment_significant: ['convert', 'When a test has a clear result'],
+  guardrail_breached: ['convert', 'When a test crosses a safety limit'],
+  rollout_completed: ['convert', 'When a rollout finishes'],
+  crm_deal_stage_changed: ['crm', 'When a deal moves to a new stage'],
+  crm_deal_won: ['crm', 'When a deal is won'],
+  crm_quote_issued: ['crm', 'When a quote is sent'],
+  crm_lead_routed: ['crm', 'When a new lead is assigned'],
+  ticket_created: ['helpdesk', 'When a ticket is opened'],
+  sla_breach_imminent: ['helpdesk', 'When a reply is nearly overdue'],
+  vip_escalation: ['helpdesk', 'When a VIP ticket is escalated'],
+  moderation_sla_breached: ['reviews', 'When a review check is overdue'],
+  moderation_flagged_day_3: ['reviews', 'When a review is still flagged on day 3'],
+  review_published: ['reviews', 'When a review is published'],
+  billing_attempt_failed: ['subscriptions', 'When a payment fails'],
+  subscription_paused: ['subscriptions', 'When a subscription is paused'],
+  subscription_cancelled: ['subscriptions', 'When a subscription is cancelled'],
+};
+
+const OTHER_STARTS: Readonly<Record<string, string>> = {
+  manual: 'When someone starts it',
+  schedule: 'On a schedule',
+  poll: 'When a regular check finds something new',
+  form: 'When someone sends the form',
+  chat: 'When someone sends a chat message',
+  subflow: 'When another automation runs it',
+  mcp_tool: 'When an AI assistant asks for it',
+};
+
+function sender(provider: string | undefined): string | undefined {
+  if (!provider || provider === 'archway' || provider === 'standard_webhooks') return undefined;
+  return WEBHOOK_PROVIDERS.find(entry => entry.id === provider)?.name.replace(/ (\(.*\)|Events API)$/, '');
+}
+
+/** What starts an automation in words, and the app whose icon stands beside them. */
+export function startsWhen(trigger: StudioTriggerSummary): { words: string; app?: string } {
+  if (trigger.type === 'connections_event') {
+    const known = EVENTS[trigger.eventName ?? ''];
+    return known ? { app: known[0], words: known[1] } : { words: 'When an app reports something' };
+  }
+  if (trigger.type === 'webhook') {
+    const name = sender(trigger.provider);
+    return name
+      ? { app: trigger.provider, words: `When ${name} sends an update` }
+      : { words: 'When another system sends data' };
+  }
+  return { words: OTHER_STARTS[trigger.type] ?? 'Starts another way' };
+}
