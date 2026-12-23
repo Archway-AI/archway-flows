@@ -1239,6 +1239,9 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
               delete (context.steps as RecordValue)[bodyId];
             }
             const iterOutcome = await walk(bodyEntryId, new Set(bodyRoots), undefined, bodyNodesMap, bodyEdgesList);
+            if (stoppedAtTarget) {
+              return { port: 'after_loop', output: null, usedPin: false, skippedWrite: false };
+            }
             iterationResults.push(iterOutcome.value ?? null);
           }
         } finally {
@@ -1324,6 +1327,9 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           break;
         }
         context.steps = priorStepsRef;
+        if (stoppedAtTarget) {
+          return null;
+        }
         const delta: RecordValue = Object.create(null) as RecordValue;
         for (const [stepId, stepVal] of Object.entries(branchSteps)) {
           if (!baseStepKeys.has(stepId)) delta[stepId] = stepVal;
@@ -1428,6 +1434,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       }
       return computedMerge;
     };
+    let stoppedAtTarget = false;
     const walk = async (
       entryId: string,
       active: Set<string>,
@@ -1439,6 +1446,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       let last: unknown = null;
       let mergeInput: unknown = null;
       for (const node of ordered) {
+        if (stoppedAtTarget) break;
         if (!active.has(node.id)) continue;
         active.delete(node.id);
         if (stop === node.id) {
@@ -1463,13 +1471,18 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           }
           if (pair) {
             const hasForkPin = Object.hasOwn(pins, node.id);
+            const forkOutput = hasForkPin ? pins[node.id] : {};
             setStep(node, {
               nodeId: node.id,
               type: 'parallel',
               status: 'succeeded',
               usedPinData: hasForkPin,
-              output: hasForkPin ? pins[node.id] : {},
+              output: forkOutput,
             });
+            if (options.stopAfterNodeId === node.id) {
+              stoppedAtTarget = true;
+              return { reached: true, value: forkOutput };
+            }
             targetNode = pair.mergeNode;
             try {
               const computed = await runParallelMerge(
@@ -1479,6 +1492,9 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
                 localNodes,
                 localEdges,
               );
+              if (stoppedAtTarget) {
+                return { reached: true, value: null };
+              }
               const hasMergePin = Object.hasOwn(pins, pair.mergeNode.id);
               stepUsedPin = hasMergePin;
               stepOutput = hasMergePin ? pins[pair.mergeNode.id] : computed;
@@ -1491,6 +1507,9 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         } else {
           try {
             const res = await executeSingleNode(node, localNodes, localEdges);
+            if (stoppedAtTarget) {
+              return { reached: true, value: null };
+            }
             stepPort = res.port;
             stepOutput = res.output;
             stepUsedPin = res.usedPin;
@@ -1510,6 +1529,10 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
             usedPinData: false,
             error: stepError,
           });
+          if (options.stopAfterNodeId && targetNode.id === options.stopAfterNodeId) {
+            stoppedAtTarget = true;
+            return { reached: true, value: null };
+          }
           const strategy = isRecord(targetNode.onError) ? targetNode.onError.strategy : undefined;
           if (!isNonRecoverable(stepError) && strategy === 'route') {
             stepPort = 'error';
@@ -1532,6 +1555,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         }
 
         if (options.stopAfterNodeId && targetNode.id === options.stopAfterNodeId) {
+          stoppedAtTarget = true;
           return { reached: true, value: stepOutput };
         }
         const activatePort = (p: string) => {
@@ -1657,7 +1681,8 @@ export async function simulateSingleStep(
     stopAfterNodeId: nodeId,
   });
   const durationMs = Math.max(0, Date.now() - startedAt);
-  const matched = [...sim.steps].reverse().find(step => step.nodeId === nodeId);
+  const matchedIdx = sim.steps.findIndex(step => step.nodeId === nodeId);
+  const matched = matchedIdx >= 0 ? sim.steps[matchedIdx] : undefined;
   if (!matched) {
     return {
       ok: false,
@@ -1686,6 +1711,6 @@ export async function simulateSingleStep(
     ...(matched.output !== undefined ? { output: matched.output } : {}),
     ...(matched.error ? { error: matched.error } : {}),
     inferredFields: matched.output !== undefined ? inferOutputFields(matched.output) : [],
-    upstreamStepsExecuted: Math.max(0, sim.steps.length - 1),
+    upstreamStepsExecuted: matchedIdx,
   };
 }

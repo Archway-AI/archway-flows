@@ -6,6 +6,7 @@ type RecordValue = Record<string, unknown>;
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 const MAX_N8N_NODES = 200;
+const PASSTHROUGH_NODE_TYPES = new Set(['branch', 'switch', 'wait', 'noop']);
 
 export interface N8nImportOptions {
   readonly slug?: string;
@@ -35,7 +36,7 @@ export interface N8nImportReport {
 }
 
 export interface N8nImportResult {
-  readonly ok: true;
+  readonly ok: boolean;
   readonly definition: RecordValue;
   readonly report: N8nImportReport;
 }
@@ -89,15 +90,15 @@ function toSafeNodeId(name: string, used: Set<string>): string {
 }
 
 function toSafePathSegments(rawPath: string): string | null {
+  if (/\[\s*\d+\s*\]/.test(rawPath)) return null;
   const cleaned = rawPath
     .replace(/\[['"]([^'"]+)['"]\]/g, '.$1')
-    .replace(/\[(\d+)\]/g, '.$1')
     .replace(/^\.+|\.+$/g, '');
   if (!cleaned) return '';
   const parts = cleaned.split('.').filter(Boolean);
   if (parts.length > 16) return null;
   for (const part of parts) {
-    if (FORBIDDEN_KEYS.has(part) || !/^[A-Za-z0-9_-]{1,64}$/.test(part)) return null;
+    if (FORBIDDEN_KEYS.has(part) || !/^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(part)) return null;
   }
   return parts.join('.');
 }
@@ -152,6 +153,51 @@ function isTriggerNodeType(rawType: string): boolean {
   );
 }
 
+function classifyActionNodeType(rawType: string): string {
+  switch (rawType.toLowerCase()) {
+    case 'n8n-nodes-base.if':
+      return 'branch';
+    case 'n8n-nodes-base.switch':
+      return 'switch';
+    case 'n8n-nodes-base.set':
+      return 'transform';
+    case 'n8n-nodes-base.code':
+    case 'n8n-nodes-base.function':
+    case 'n8n-nodes-base.functionitem':
+      return 'code';
+    case 'n8n-nodes-base.httprequest':
+      return 'http_request';
+    case 'n8n-nodes-base.splitout':
+    case 'n8n-nodes-base.itemlists':
+      return 'split_out';
+    case 'n8n-nodes-base.sort':
+      return 'sort';
+    case 'n8n-nodes-base.limit':
+      return 'limit';
+    case 'n8n-nodes-base.aggregate':
+    case 'n8n-nodes-base.summarize':
+      return 'aggregate';
+    case 'n8n-nodes-base.removeduplicates':
+      return 'dedupe';
+    case 'n8n-nodes-base.comparedatasets':
+      return 'compare_datasets';
+    case 'n8n-nodes-base.merge':
+      return 'merge';
+    case 'n8n-nodes-base.wait':
+      return 'wait';
+    case 'n8n-nodes-base.respondtowebhook':
+      return 'respond_to_webhook';
+    case 'n8n-nodes-base.stopanderror':
+      return 'stop_and_error';
+    case 'n8n-nodes-base.noop':
+      return 'noop';
+    case '@n8n/n8n-nodes-langchain.agent':
+      return 'agent';
+    default:
+      return 'noop';
+  }
+}
+
 function isSafeHttpUrl(url: string): boolean {
   try {
     const parsed = new URL(url);
@@ -194,7 +240,7 @@ function mapWaitSeconds(params: RecordValue): number {
 }
 
 function isSensitiveKey(key: string): boolean {
-  return /(secret|token|password|passwd|api[_-]?key|authorization|bearer|private[_-]?key|credential)/i.test(key);
+  return /(secret|token|password|passwd|api[_-]?key|authorization|bearer|private[_-]?key|credential|cookie)/i.test(key);
 }
 
 export function isN8nWorkflowDocument(value: unknown): boolean {
@@ -291,77 +337,22 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   const nameToId = new Map<string, string>();
   if (triggerRaw) nameToId.set(triggerRaw.name, triggerId);
   const actionRawNodes = rawNodes.filter((_, idx) => idx !== triggerIndex);
+  const switchCasePortsById = new Map<string, string[]>();
+  const nodeTypeById = new Map<string, string>();
+
   for (const node of actionRawNodes) {
-    nameToId.set(node.name, toSafeNodeId(node.name, usedIds));
-  }
-
-  const incomingFrom = new Map<string, string[]>();
-  const rawConnections = isRecord(rawWorkflow.connections) ? rawWorkflow.connections : {};
-  for (const [fromName, connSpec] of Object.entries(rawConnections)) {
-    const fromId = nameToId.get(fromName);
-    if (!fromId || !isRecord(connSpec) || !Array.isArray(connSpec.main)) continue;
-    for (const branchOutputs of connSpec.main) {
-      if (!Array.isArray(branchOutputs)) continue;
-      for (const target of branchOutputs) {
-        if (!isRecord(target) || typeof target.node !== 'string') continue;
-        const toId = nameToId.get(target.node);
-        if (!toId) continue;
-        const list = incomingFrom.get(toId) ?? [];
-        if (!list.includes(fromId)) list.push(fromId);
-        incomingFrom.set(toId, list);
-      }
+    const id = toSafeNodeId(node.name, usedIds);
+    nameToId.set(node.name, id);
+    const mappedType = classifyActionNodeType(node.type);
+    nodeTypeById.set(id, mappedType);
+    if (mappedType === 'switch') {
+      const rules = isRecord(node.parameters.rules) && Array.isArray(node.parameters.rules.values)
+        ? node.parameters.rules.values
+        : [];
+      const caseCount = Math.max(2, Math.min(8, rules.length || 2));
+      switchCasePortsById.set(id, Array.from({ length: caseCount }, (_, idx) => `case_${idx}`));
     }
   }
-
-  let translatedExpressions = 0;
-  const translateExpressionValue = (value: unknown, currentNodeId: string): unknown => {
-    if (typeof value !== 'string') return value;
-    const trimmed = value.trim();
-    const exprBody = trimmed.startsWith('={{') && trimmed.endsWith('}}')
-      ? trimmed.slice(3, -2).trim()
-      : trimmed.startsWith('=')
-        ? trimmed.slice(1).trim()
-        : null;
-    if (!exprBody) return value;
-
-    const resolveUpstreamBase = (): string => {
-      const parents = incomingFrom.get(currentNodeId) ?? [];
-      const firstParent = parents[0];
-      if (!firstParent || firstParent === triggerId) return 'trigger';
-      return `steps.${firstParent}.output`;
-    };
-
-    const jsonMatch = /^\$json(?:\.([A-Za-z0-9_.\[\]'"]+))?$/.exec(exprBody);
-    if (jsonMatch) {
-      const segs = jsonMatch[1] ? toSafePathSegments(jsonMatch[1]) : '';
-      if (segs !== null) {
-        translatedExpressions += 1;
-        const base = resolveUpstreamBase();
-        return { $expr: segs ? `${base}.${segs}` : base };
-      }
-    }
-
-    const namedNodeMatch =
-      /^\$\(\s*['"]([^'"]+)['"]\s*\)\.(?:item|first\(\))\.json(?:\.([A-Za-z0-9_.\[\]'"]+))?$/.exec(exprBody) ??
-      /^\$node\[['"]([^'"]+)['"]\]\.json(?:\.([A-Za-z0-9_.\[\]'"]+))?$/.exec(exprBody);
-    if (namedNodeMatch) {
-      const targetName = namedNodeMatch[1]!;
-      const targetId = nameToId.get(targetName);
-      const segs = namedNodeMatch[2] ? toSafePathSegments(namedNodeMatch[2]) : '';
-      if (targetId && segs !== null) {
-        translatedExpressions += 1;
-        const base = targetId === triggerId ? 'trigger' : `steps.${targetId}.output`;
-        return { $expr: segs ? `${base}.${segs}` : base };
-      }
-    }
-
-    warnings.push({
-      nodeId: currentNodeId,
-      code: 'N8N_UNTRANSLATED_EXPRESSION',
-      message: `Expression "${value.slice(0, 80)}" could not be automatically translated; review manually.`,
-    });
-    return value.replace(/^=+/, '');
-  };
 
   const positions: Record<string, { x: number; y: number }> = {};
   if (triggerRaw?.position) {
@@ -429,12 +420,253 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       });
     }
   }
+  nodeTypeById.set(triggerId, String(trigger.type));
+
+  const rawOutgoing = new Map<string, Array<{ port: string; to: string }>>();
+  const rawEdgeKeys = new Set<string>();
+  const rawConnections = isRecord(rawWorkflow.connections) ? rawWorkflow.connections : {};
+  for (const [fromName, connSpec] of Object.entries(rawConnections)) {
+    const fromId = nameToId.get(fromName);
+    if (!fromId || !isRecord(connSpec) || !Array.isArray(connSpec.main)) continue;
+    const fromType = nodeTypeById.get(fromId);
+    for (let branchIdx = 0; branchIdx < connSpec.main.length; branchIdx++) {
+      const branchOutputs = connSpec.main[branchIdx];
+      if (!Array.isArray(branchOutputs)) continue;
+      let port = 'out';
+      if (fromType === 'branch') {
+        port = branchIdx === 0 ? 'true' : 'false';
+      } else if (fromType === 'switch') {
+        const ports = switchCasePortsById.get(fromId) ?? [];
+        port = ports[branchIdx] ?? 'default';
+      }
+      for (const target of branchOutputs) {
+        if (!isRecord(target) || typeof target.node !== 'string') continue;
+        const toId = nameToId.get(target.node);
+        if (!toId || toId === triggerId || toId === fromId) continue;
+        const key = `${fromId}:${port}:${toId}`;
+        if (rawEdgeKeys.has(key)) continue;
+        rawEdgeKeys.add(key);
+        const list = rawOutgoing.get(fromId) ?? [];
+        list.push({ port, to: toId });
+        rawOutgoing.set(fromId, list);
+      }
+    }
+  }
+
+  const edges: Array<{ from: string; port: string; to: string }> = [];
+  const edgeKeys = new Set<string>();
+  const visited = new Set<string>();
+  const onStack = new Set<string>();
+  let droppedCycles = 0;
+
+  const dfsBuildDag = (current: string) => {
+    visited.add(current);
+    onStack.add(current);
+    for (const outEdge of rawOutgoing.get(current) ?? []) {
+      if (onStack.has(outEdge.to)) {
+        droppedCycles += 1;
+        warnings.push({
+          nodeId: current,
+          code: 'N8N_CYCLE_DROPPED',
+          message: `Dropped cyclic edge ${current} to ${outEdge.to}; use a for_each node for bounded loops.`,
+        });
+        continue;
+      }
+      const key = `${current}:${outEdge.port}:${outEdge.to}`;
+      if (!edgeKeys.has(key)) {
+        edgeKeys.add(key);
+        edges.push({ from: current, port: outEdge.port, to: outEdge.to });
+      }
+      if (!visited.has(outEdge.to)) {
+        dfsBuildDag(outEdge.to);
+      }
+    }
+    onStack.delete(current);
+  };
+
+  dfsBuildDag(triggerId);
+  const allActionIds = actionRawNodes.map(n => nameToId.get(n.name)!);
+  for (const id of allActionIds) {
+    if (!visited.has(id)) {
+      dfsBuildDag(id);
+    }
+  }
+
+  const reachableFromTrigger = new Set<string>();
+  const bfsQueue = [triggerId];
+  reachableFromTrigger.add(triggerId);
+  const dagOut = new Map<string, string[]>();
+  for (const edge of edges) {
+    const list = dagOut.get(edge.from) ?? [];
+    list.push(edge.to);
+    dagOut.set(edge.from, list);
+  }
+  while (bfsQueue.length > 0) {
+    const cur = bfsQueue.shift()!;
+    for (const next of dagOut.get(cur) ?? []) {
+      if (!reachableFromTrigger.has(next)) {
+        reachableFromTrigger.add(next);
+        bfsQueue.push(next);
+      }
+    }
+  }
+
+  const inDegree = new Map<string, number>(allActionIds.map(id => [id, 0]));
+  for (const edge of edges) {
+    inDegree.set(edge.to, (inDegree.get(edge.to) ?? 0) + 1);
+  }
+  for (const id of allActionIds) {
+    if (!reachableFromTrigger.has(id) && (inDegree.get(id) ?? 0) === 0) {
+      const key = `${triggerId}:out:${id}`;
+      if (!edgeKeys.has(key)) {
+        edgeKeys.add(key);
+        edges.push({ from: triggerId, port: 'out', to: id });
+        const list = dagOut.get(triggerId) ?? [];
+        list.push(id);
+        dagOut.set(triggerId, list);
+        warnings.push({
+          nodeId: id,
+          code: 'N8N_ORPHAN_CONNECTED',
+          message: `Unreachable node "${id}" had no path from the trigger and was connected to "${triggerId}".`,
+        });
+      }
+      const q = [id];
+      reachableFromTrigger.add(id);
+      while (q.length > 0) {
+        const cur = q.shift()!;
+        for (const next of dagOut.get(cur) ?? []) {
+          if (!reachableFromTrigger.has(next)) {
+            reachableFromTrigger.add(next);
+            q.push(next);
+          }
+        }
+      }
+    }
+  }
+
+  const incomingFrom = new Map<string, string[]>();
+  for (const edge of edges) {
+    const list = incomingFrom.get(edge.to) ?? [];
+    if (!list.includes(edge.from)) list.push(edge.from);
+    incomingFrom.set(edge.to, list);
+  }
+
+  const resolveDataSourceBase = (currentNodeId: string): string => {
+    const seen = new Set<string>([currentNodeId]);
+    let cursor = (incomingFrom.get(currentNodeId) ?? [])[0];
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor);
+      if (cursor === triggerId) return 'trigger';
+      const parentType = nodeTypeById.get(cursor);
+      if (!parentType || !PASSTHROUGH_NODE_TYPES.has(parentType)) {
+        return `steps.${cursor}.output`;
+      }
+      cursor = (incomingFrom.get(cursor) ?? [])[0];
+    }
+    return 'trigger';
+  };
+
+  let translatedExpressions = 0;
+  const translateExpressionValue = (value: unknown, currentNodeId: string): unknown => {
+    if (typeof value !== 'string') return value;
+    const trimmed = value.trim();
+    const exprBody = trimmed.startsWith('={{') && trimmed.endsWith('}}')
+      ? trimmed.slice(3, -2).trim()
+      : trimmed.startsWith('=')
+        ? trimmed.slice(1).trim()
+        : null;
+    if (!exprBody) return value;
+
+    const jsonMatch = /^\$json(?:\.([A-Za-z0-9_.\[\]'"]+))?$/.exec(exprBody);
+    if (jsonMatch) {
+      const segs = jsonMatch[1] ? toSafePathSegments(jsonMatch[1]) : '';
+      if (segs !== null) {
+        translatedExpressions += 1;
+        const base = resolveDataSourceBase(currentNodeId);
+        return { $expr: segs ? `${base}.${segs}` : base };
+      }
+    }
+
+    const namedNodeMatch =
+      /^\$\(\s*['"]([^'"]+)['"]\s*\)\.(?:item|first\(\))\.json(?:\.([A-Za-z0-9_.\[\]'"]+))?$/.exec(exprBody) ??
+      /^\$node\[['"]([^'"]+)['"]\]\.json(?:\.([A-Za-z0-9_.\[\]'"]+))?$/.exec(exprBody);
+    if (namedNodeMatch) {
+      const targetName = namedNodeMatch[1]!;
+      const targetId = nameToId.get(targetName);
+      const segs = namedNodeMatch[2] ? toSafePathSegments(namedNodeMatch[2]) : '';
+      if (targetId && segs !== null) {
+        translatedExpressions += 1;
+        const base = targetId === triggerId ? 'trigger' : `steps.${targetId}.output`;
+        return { $expr: segs ? `${base}.${segs}` : base };
+      }
+    }
+
+    warnings.push({
+      nodeId: currentNodeId,
+      code: 'N8N_UNTRANSLATED_EXPRESSION',
+      message: `Expression "${value.slice(0, 80)}" could not be automatically translated; review manually.`,
+    });
+    return value.replace(/^=+/, '');
+  };
+
+  const translateBranchCondition = (cond: RecordValue, nodeName: string, nodeId: string): RecordValue => {
+    const leftExpr = translateExpressionValue(cond.leftValue, nodeId);
+    const rightVal = cond.rightValue;
+    const leftPath =
+      isRecord(leftExpr) && typeof leftExpr.$expr === 'string' && /^[A-Za-z_][A-Za-z0-9_.-]{0,120}$/.test(leftExpr.$expr)
+        ? leftExpr.$expr
+        : 'trigger';
+    const opSpec = isRecord(cond.operator) ? cond.operator : null;
+    const opName = typeof opSpec?.operation === 'string'
+      ? opSpec.operation
+      : typeof cond.operation === 'string'
+        ? cond.operation
+        : 'exists';
+    if (opName === 'equals' && rightVal !== undefined && !isRecord(rightVal)) {
+      return { op: 'eq', path: leftPath, value: rightVal };
+    }
+    if (opName === 'notEquals' && rightVal !== undefined && !isRecord(rightVal)) {
+      return { op: 'neq', path: leftPath, value: rightVal };
+    }
+    if (opName === 'contains' && typeof rightVal === 'string') {
+      return { op: 'contains', path: leftPath, value: rightVal };
+    }
+    if (opName === 'startsWith' && typeof rightVal === 'string') {
+      return { op: 'starts_with', path: leftPath, value: rightVal };
+    }
+    if (opName === 'endsWith' && typeof rightVal === 'string') {
+      return { op: 'ends_with', path: leftPath, value: rightVal };
+    }
+    if (opName === 'gt' && typeof rightVal === 'number') {
+      return { op: 'gt', path: leftPath, value: rightVal };
+    }
+    if (opName === 'gte' && typeof rightVal === 'number') {
+      return { op: 'gte', path: leftPath, value: rightVal };
+    }
+    if (opName === 'lt' && typeof rightVal === 'number') {
+      return { op: 'lt', path: leftPath, value: rightVal };
+    }
+    if (opName === 'lte' && typeof rightVal === 'number') {
+      return { op: 'lte', path: leftPath, value: rightVal };
+    }
+    if (opName === 'exists' || opName === 'notEmpty') {
+      return { op: 'exists', path: leftPath, value: true };
+    }
+    if (opName === 'notExists' || opName === 'empty') {
+      return { op: 'exists', path: leftPath, value: false };
+    }
+    warnings.push({
+      nodeName,
+      nodeId,
+      code: 'N8N_BRANCH_CONDITION_SIMPLIFIED',
+      message: `Branch "${nodeName}" condition "${opName}" simplified to exists(${leftPath}); refine filter in Studio.`,
+    });
+    return { op: 'exists', path: leftPath, value: true };
+  };
 
   let mappedNodes = triggerRaw ? 1 : 0;
   let fallbackNodes = 0;
   const convertedNodes: RecordValue[] = [];
-  const nodeTypeById = new Map<string, string>([[triggerId, String(trigger.type)]]);
-  const switchCasePortsById = new Map<string, string[]>();
 
   for (const rawNode of actionRawNodes) {
     const nodeId = nameToId.get(rawNode.name)!;
@@ -448,56 +680,46 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     if (lower === 'n8n-nodes-base.if') {
       mappedNodes += 1;
       const condObj = isRecord(params.conditions) ? params.conditions : null;
-      const condList = condObj && Array.isArray(condObj.conditions) ? condObj.conditions : [];
-      const firstCond = condList.length > 0 && isRecord(condList[0]) ? condList[0] : null;
-      const leftExpr = firstCond ? translateExpressionValue(firstCond.leftValue, nodeId) : undefined;
-      const rightVal = firstCond ? firstCond.rightValue : undefined;
-      const leftPath =
-        isRecord(leftExpr) && typeof leftExpr.$expr === 'string' && /^[A-Za-z_][A-Za-z0-9_.-]{0,120}$/.test(leftExpr.$expr)
-          ? leftExpr.$expr
-          : 'trigger';
-      const opSpec = firstCond && isRecord(firstCond.operator) ? firstCond.operator : null;
-      const opName = typeof opSpec?.operation === 'string' ? opSpec.operation : 'exists';
-      let filter: RecordValue;
-      if (opName === 'equals' && rightVal !== undefined && !isRecord(rightVal)) {
-        filter = { op: 'eq', path: leftPath, value: rightVal };
-      } else if (opName === 'notEquals' && rightVal !== undefined && !isRecord(rightVal)) {
-        filter = { op: 'neq', path: leftPath, value: rightVal };
-      } else if (opName === 'contains' && typeof rightVal === 'string') {
-        filter = { op: 'contains', path: leftPath, value: rightVal };
-      } else if (opName === 'gt' && typeof rightVal === 'number') {
-        filter = { op: 'gt', path: leftPath, value: rightVal };
-      } else if (opName === 'lt' && typeof rightVal === 'number') {
-        filter = { op: 'lt', path: leftPath, value: rightVal };
-      } else {
-        filter = { op: 'exists', path: leftPath, value: true };
-        if (condList.length > 0) {
-          warnings.push({
-            nodeName: rawNode.name,
-            nodeId,
-            code: 'N8N_BRANCH_CONDITION_SIMPLIFIED',
-            message: `Branch "${rawNode.name}" condition simplified to exists(${leftPath}); refine filter in Studio.`,
-          });
+      const condList: RecordValue[] = [];
+      if (condObj && Array.isArray(condObj.conditions)) {
+        for (const item of condObj.conditions) {
+          if (isRecord(item)) condList.push(item);
+        }
+      } else if (condObj) {
+        for (const legacyBucket of ['string', 'number', 'boolean']) {
+          const entries = condObj[legacyBucket];
+          if (!Array.isArray(entries)) continue;
+          for (const item of entries) {
+            if (!isRecord(item)) continue;
+            condList.push({
+              leftValue: item.value1,
+              rightValue: item.value2,
+              operation: item.operation ?? 'equals',
+            });
+          }
         }
       }
+      const combinator = condObj?.combinator === 'or' || params.combineOperation === 'any' ? 'or' : 'and';
+      const translatedConds = condList.map(c => translateBranchCondition(c, rawNode.name, nodeId));
+      const filter: RecordValue =
+        translatedConds.length === 0
+          ? { op: 'exists', path: 'trigger', value: true }
+          : translatedConds.length === 1
+            ? translatedConds[0]!
+            : { op: combinator, children: translatedConds };
       converted = { id: nodeId, type: 'branch', title: rawNode.name, condition: filter };
     } else if (lower === 'n8n-nodes-base.switch') {
       mappedNodes += 1;
-      const rules = isRecord(params.rules) && Array.isArray(params.rules.values) ? params.rules.values : [];
-      const caseCount = Math.max(2, Math.min(8, rules.length || 2));
-      const ports: string[] = [];
-      const cases: RecordValue[] = [];
-      for (let c = 0; c < caseCount; c++) {
-        const port = `case_${c}`;
-        ports.push(port);
-        cases.push({ port, condition: { op: 'exists', path: 'trigger', value: true } });
-      }
-      switchCasePortsById.set(nodeId, ports);
+      const ports = switchCasePortsById.get(nodeId) ?? ['case_0', 'case_1'];
+      const cases: RecordValue[] = ports.map(port => ({
+        port,
+        condition: { op: 'exists', path: 'trigger', value: true },
+      }));
       warnings.push({
         nodeName: rawNode.name,
         nodeId,
         code: 'N8N_SWITCH_CONDITIONS_REVIEW',
-        message: `Switch "${rawNode.name}" created ${caseCount} placeholder cases; configure case conditions in Studio.`,
+        message: `Switch "${rawNode.name}" created ${ports.length} placeholder cases; configure case conditions in Studio.`,
       });
       converted = { id: nodeId, type: 'switch', title: rawNode.name, cases };
     } else if (lower === 'n8n-nodes-base.set') {
@@ -510,7 +732,10 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       for (const item of assignments) {
         if (!isRecord(item) || typeof item.name !== 'string') continue;
         const safeKey = toSafePathSegments(item.name);
-        if (!safeKey || isSensitiveKey(safeKey)) continue;
+        if (!safeKey || isSensitiveKey(safeKey)) {
+          if (safeKey && isSensitiveKey(safeKey)) strippedCredentials += 1;
+          continue;
+        }
         const translated = translateExpressionValue(item.value, nodeId);
         if (scanRawSecrets(translated).length === 0) {
           setMap[safeKey] = translated;
@@ -558,15 +783,13 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
           message: `Code node "${rawNode.name}" references n8n helpers ($input/$items/$node); adapt to run(input) signature.`,
         });
       }
-      const parents = incomingFrom.get(nodeId) ?? [];
-      const inputExpr = parents[0] && parents[0] !== triggerId ? `steps.${parents[0]}.output` : 'trigger';
       converted = {
         id: nodeId,
         type: 'code',
         title: rawNode.name,
         language: 'javascript',
         code: safeCode,
-        input: { $expr: inputExpr },
+        input: { $expr: resolveDataSourceBase(nodeId) },
       };
     } else if (lower === 'n8n-nodes-base.httprequest') {
       mappedNodes += 1;
@@ -587,6 +810,112 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
           message: `HTTP request "${rawNode.name}" URL could not be imported verbatim; review URL and authentication.`,
         });
       }
+
+      const headersOut: RecordValue = {};
+      if (params.sendHeaders === true && isRecord(params.headerParameters) && Array.isArray(params.headerParameters.parameters)) {
+        for (const entry of params.headerParameters.parameters) {
+          if (!isRecord(entry) || typeof entry.name !== 'string') continue;
+          const hName = entry.name.trim();
+          if (!hName || FORBIDDEN_KEYS.has(hName)) continue;
+          const hVal = translateExpressionValue(entry.value, nodeId);
+          if (isSensitiveKey(hName) || scanRawSecrets(hVal).length > 0) {
+            strippedCredentials += 1;
+            warnings.push({
+              nodeName: rawNode.name,
+              nodeId,
+              code: 'N8N_HTTP_SENSITIVE_FIELD_STRIPPED',
+              message: `Stripped sensitive HTTP header "${hName}" on "${rawNode.name}". Configure $secretRef in Studio.`,
+            });
+            continue;
+          }
+          if (typeof hVal === 'string' || (isRecord(hVal) && typeof hVal.$expr === 'string')) {
+            headersOut[hName] = hVal;
+          }
+        }
+      }
+
+      const queryOut: RecordValue = {};
+      if (params.sendQuery === true && isRecord(params.queryParameters) && Array.isArray(params.queryParameters.parameters)) {
+        for (const entry of params.queryParameters.parameters) {
+          if (!isRecord(entry) || typeof entry.name !== 'string') continue;
+          const qName = entry.name.trim();
+          if (!qName || FORBIDDEN_KEYS.has(qName)) continue;
+          const qVal = translateExpressionValue(entry.value, nodeId);
+          if (isSensitiveKey(qName) || scanRawSecrets(qVal).length > 0) {
+            strippedCredentials += 1;
+            warnings.push({
+              nodeName: rawNode.name,
+              nodeId,
+              code: 'N8N_HTTP_SENSITIVE_FIELD_STRIPPED',
+              message: `Stripped sensitive HTTP query param "${qName}" on "${rawNode.name}".`,
+            });
+            continue;
+          }
+          if (typeof qVal === 'string' || typeof qVal === 'number' || typeof qVal === 'boolean' || (isRecord(qVal) && typeof qVal.$expr === 'string')) {
+            queryOut[qName] = qVal;
+          }
+        }
+      }
+
+      let bodyOut: unknown;
+      if (params.sendBody === true) {
+        if (typeof params.jsonBody === 'string' && params.jsonBody.trim()) {
+          const translatedBody = translateExpressionValue(params.jsonBody, nodeId);
+          if (isRecord(translatedBody) && typeof translatedBody.$expr === 'string') {
+            bodyOut = translatedBody;
+          } else if (typeof translatedBody === 'string') {
+            try {
+              const parsedBody: unknown = JSON.parse(translatedBody);
+              if (scanRawSecrets(parsedBody).length > 0) {
+                strippedCredentials += 1;
+                warnings.push({
+                  nodeName: rawNode.name,
+                  nodeId,
+                  code: 'N8N_HTTP_SENSITIVE_FIELD_STRIPPED',
+                  message: `Stripped HTTP JSON body containing raw secrets on "${rawNode.name}".`,
+                });
+              } else {
+                bodyOut = parsedBody;
+              }
+            } catch {
+              warnings.push({
+                nodeName: rawNode.name,
+                nodeId,
+                code: 'N8N_HTTP_PARAMS_REVIEW',
+                message: `HTTP JSON body on "${rawNode.name}" uses non-JSON syntax or expressions; configure body in Studio.`,
+              });
+            }
+          }
+        } else if (isRecord(params.bodyParameters) && Array.isArray(params.bodyParameters.parameters)) {
+          const mapBody: RecordValue = {};
+          for (const entry of params.bodyParameters.parameters) {
+            if (!isRecord(entry) || typeof entry.name !== 'string') continue;
+            const bName = entry.name.trim();
+            if (!bName || FORBIDDEN_KEYS.has(bName)) continue;
+            const bVal = translateExpressionValue(entry.value, nodeId);
+            if (isSensitiveKey(bName) || scanRawSecrets(bVal).length > 0) {
+              strippedCredentials += 1;
+              warnings.push({
+                nodeName: rawNode.name,
+                nodeId,
+                code: 'N8N_HTTP_SENSITIVE_FIELD_STRIPPED',
+                message: `Stripped sensitive HTTP body field "${bName}" on "${rawNode.name}".`,
+              });
+              continue;
+            }
+            mapBody[bName] = bVal;
+          }
+          if (Object.keys(mapBody).length > 0) bodyOut = mapBody;
+        } else {
+          warnings.push({
+            nodeName: rawNode.name,
+            nodeId,
+            code: 'N8N_HTTP_PARAMS_REVIEW',
+            message: `HTTP request "${rawNode.name}" has sendBody enabled in a format that needs review in Studio.`,
+          });
+        }
+      }
+
       const isReadOnly = method === 'GET' || method === 'HEAD';
       converted = {
         id: nodeId,
@@ -594,11 +923,14 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         title: rawNode.name,
         method,
         url,
+        ...(Object.keys(headersOut).length > 0 ? { headers: headersOut } : {}),
+        ...(Object.keys(queryOut).length > 0 ? { query: queryOut } : {}),
+        ...(bodyOut !== undefined ? { body: bodyOut } : {}),
         sideEffects: isReadOnly ? 'none' : 'non_idempotent',
         ...(!isReadOnly
           ? {
               idempotencyKey: {
-                $expr: `concat('${slug}:${nodeId}:', coalesce(trigger.deliveryId, trigger.event_id, trigger.executionId, trigger.id))`,
+                $expr: `concat('${slug}:${nodeId}:', coalesce(trigger.deliveryId, trigger.event_id, trigger.submissionId, trigger.messageId, trigger.executionId, trigger.id))`,
               },
             }
           : {}),
@@ -608,58 +940,48 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       const field = typeof params.fieldToSplitOut === 'string' && toSafePathSegments(params.fieldToSplitOut)
         ? toSafePathSegments(params.fieldToSplitOut)!
         : 'items';
-      const parents = incomingFrom.get(nodeId) ?? [];
-      const base = parents[0] && parents[0] !== triggerId ? `steps.${parents[0]}.output` : 'trigger';
       converted = {
         id: nodeId,
         type: 'split_out',
         title: rawNode.name,
-        input: { $expr: base },
+        input: { $expr: resolveDataSourceBase(nodeId) },
         path: field,
       };
     } else if (lower === 'n8n-nodes-base.sort') {
       mappedNodes += 1;
-      const parents = incomingFrom.get(nodeId) ?? [];
-      const base = parents[0] && parents[0] !== triggerId ? `steps.${parents[0]}.output` : 'trigger';
       converted = {
         id: nodeId,
         type: 'sort',
         title: rawNode.name,
-        input: { $expr: base },
+        input: { $expr: resolveDataSourceBase(nodeId) },
         keys: [{ field: 'id', direction: 'asc' }],
       };
     } else if (lower === 'n8n-nodes-base.limit') {
       mappedNodes += 1;
       const maxItems = typeof params.maxItems === 'number' && params.maxItems >= 1 ? Math.min(1000, Math.floor(params.maxItems)) : 10;
-      const parents = incomingFrom.get(nodeId) ?? [];
-      const base = parents[0] && parents[0] !== triggerId ? `steps.${parents[0]}.output` : 'trigger';
       converted = {
         id: nodeId,
         type: 'limit',
         title: rawNode.name,
-        input: { $expr: base },
+        input: { $expr: resolveDataSourceBase(nodeId) },
         limit: maxItems,
       };
     } else if (lower === 'n8n-nodes-base.aggregate' || lower === 'n8n-nodes-base.summarize') {
       mappedNodes += 1;
-      const parents = incomingFrom.get(nodeId) ?? [];
-      const base = parents[0] && parents[0] !== triggerId ? `steps.${parents[0]}.output` : 'trigger';
       converted = {
         id: nodeId,
         type: 'aggregate',
         title: rawNode.name,
-        input: { $expr: base },
-        metrics: [{ op: 'count', as: 'total' }],
+        input: { $expr: resolveDataSourceBase(nodeId) },
+        op: 'count',
       };
     } else if (lower === 'n8n-nodes-base.removeduplicates') {
       mappedNodes += 1;
-      const parents = incomingFrom.get(nodeId) ?? [];
-      const base = parents[0] && parents[0] !== triggerId ? `steps.${parents[0]}.output` : 'trigger';
       converted = {
         id: nodeId,
         type: 'dedupe',
         title: rawNode.name,
-        input: { $expr: base },
+        input: { $expr: resolveDataSourceBase(nodeId) },
         field: 'id',
       };
     } else if (lower === 'n8n-nodes-base.comparedatasets') {
@@ -684,14 +1006,12 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     } else if (lower === 'n8n-nodes-base.respondtowebhook') {
       mappedNodes += 1;
       const status = typeof params.responseCode === 'number' && params.responseCode >= 200 && params.responseCode <= 599 ? Math.floor(params.responseCode) : 200;
-      const parents = incomingFrom.get(nodeId) ?? [];
-      const bodyExpr = parents[0] && parents[0] !== triggerId ? `steps.${parents[0]}.output` : 'trigger';
       converted = {
         id: nodeId,
         type: 'respond_to_webhook',
         title: rawNode.name,
         status,
-        body: { $expr: bodyExpr },
+        body: { $expr: resolveDataSourceBase(nodeId) },
       };
     } else if (lower === 'n8n-nodes-base.stopanderror') {
       mappedNodes += 1;
@@ -743,90 +1063,13 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       converted = { id: nodeId, type: 'noop', title: rawNode.name };
     }
 
-    nodeTypeById.set(nodeId, String(converted.type));
     convertedNodes.push(converted);
   }
 
   if (convertedNodes.length === 0) {
     const doneId = toSafeNodeId('done', usedIds);
     convertedNodes.push({ id: doneId, type: 'noop', title: 'Done' });
-    nodeTypeById.set(doneId, 'noop');
-  }
-
-  const candidateEdges: Array<{ from: string; port: string; to: string }> = [];
-  const edgeKeys = new Set<string>();
-  const addEdge = (from: string, port: string, to: string) => {
-    if (from === to) return;
-    const key = `${from}:${port}:${to}`;
-    if (edgeKeys.has(key)) return;
-    edgeKeys.add(key);
-    candidateEdges.push({ from, port, to });
-  };
-
-  for (const [fromName, connSpec] of Object.entries(rawConnections)) {
-    const fromId = nameToId.get(fromName);
-    if (!fromId || !isRecord(connSpec) || !Array.isArray(connSpec.main)) continue;
-    const fromType = nodeTypeById.get(fromId);
-    for (let branchIdx = 0; branchIdx < connSpec.main.length; branchIdx++) {
-      const branchOutputs = connSpec.main[branchIdx];
-      if (!Array.isArray(branchOutputs)) continue;
-      let port = 'out';
-      if (fromType === 'branch') {
-        port = branchIdx === 0 ? 'true' : 'false';
-      } else if (fromType === 'switch') {
-        const ports = switchCasePortsById.get(fromId) ?? [];
-        port = ports[branchIdx] ?? 'default';
-      }
-      for (const target of branchOutputs) {
-        if (!isRecord(target) || typeof target.node !== 'string') continue;
-        const toId = nameToId.get(target.node);
-        if (!toId || toId === triggerId) continue;
-        addEdge(fromId, port, toId);
-      }
-    }
-  }
-
-  const adj = new Map<string, string[]>();
-  const edges: Array<{ from: string; port: string; to: string }> = [];
-  let droppedCycles = 0;
-  const createsCycle = (from: string, to: string): boolean => {
-    const stack = [to];
-    const visited = new Set<string>();
-    while (stack.length > 0) {
-      const cur = stack.pop()!;
-      if (cur === from) return true;
-      if (visited.has(cur)) continue;
-      visited.add(cur);
-      for (const next of adj.get(cur) ?? []) stack.push(next);
-    }
-    return false;
-  };
-  for (const edge of candidateEdges) {
-    if (createsCycle(edge.from, edge.to)) {
-      droppedCycles += 1;
-      warnings.push({
-        nodeId: edge.from,
-        code: 'N8N_CYCLE_DROPPED',
-        message: `Dropped cyclic edge ${edge.from} -> ${edge.to}; use a for_each node for bounded loops.`,
-      });
-      continue;
-    }
-    edges.push(edge);
-    const list = adj.get(edge.from) ?? [];
-    list.push(edge.to);
-    adj.set(edge.from, list);
-  }
-
-  const inDegree = new Map<string, number>(convertedNodes.map(n => [String(n.id), 0]));
-  for (const edge of edges) {
-    inDegree.set(edge.to, (inDegree.get(edge.to) ?? 0) + 1);
-  }
-  const hasTriggerOut = edges.some(e => e.from === triggerId);
-  for (const node of convertedNodes) {
-    const id = String(node.id);
-    if ((inDegree.get(id) ?? 0) === 0 && (!hasTriggerOut || !triggerRaw)) {
-      edges.push({ from: triggerId, port: 'out', to: id });
-    }
+    edges.push({ from: triggerId, port: 'out', to: doneId });
   }
 
   const ui: RecordValue = {};
@@ -847,7 +1090,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   const validation = validateFlowDefinition(definition, { strict: false });
 
   return {
-    ok: true,
+    ok: validation.ok,
     definition,
     report: {
       sourceName,

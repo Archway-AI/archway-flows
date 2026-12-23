@@ -154,3 +154,142 @@ test('simulateSingleStep runs a single step against upstream pinData, ignores ta
   assert.equal(untaken.ok, false);
   assert.equal(untaken.status, 'not_reached');
 });
+
+test('importN8nWorkflow preserves multi-condition IF, HTTP bodies/headers, Rust aggregate op, form/chat keys, branch passthrough $json, cycle order independence, and rejects array index paths', () => {
+  const wf = {
+    name: 'Form Order Pipeline',
+    nodes: [
+      { name: 'Intake Form', type: 'n8n-nodes-base.formTrigger', parameters: { formTitle: 'Order Intake' }, position: [0, 0] },
+      {
+        name: 'Paid And High',
+        type: 'n8n-nodes-base.if',
+        position: [200, 0],
+        parameters: {
+          conditions: {
+            combinator: 'and',
+            conditions: [
+              { leftValue: '={{ $json.amount }}', rightValue: 50, operator: { operation: 'gt' } },
+              { leftValue: '={{ $json.status }}', rightValue: 'paid', operator: { operation: 'equals' } },
+            ],
+          },
+        },
+      },
+      {
+        name: 'Shape After IF',
+        type: 'n8n-nodes-base.set',
+        position: [400, 0],
+        parameters: {
+          assignments: {
+            assignments: [
+              { name: 'amountCopy', value: '={{ $json.amount }}' },
+              { name: 'indexedVal', value: '={{ $json.items[0].name }}' },
+            ],
+          },
+        },
+      },
+      {
+        name: 'Send Order',
+        type: 'n8n-nodes-base.httpRequest',
+        position: [600, 0],
+        parameters: {
+          method: 'POST',
+          url: 'https://ops.example.com/orders',
+          sendHeaders: true,
+          headerParameters: {
+            parameters: [
+              { name: 'X-Tenant-Hint', value: 'vip' },
+              { name: 'Authorization', value: 'Bearer raw_secret_value_123456' },
+            ],
+          },
+          sendBody: true,
+          jsonBody: '{"kind":"vip"}',
+        },
+      },
+      { name: 'Count Rows', type: 'n8n-nodes-base.aggregate', position: [800, 0], parameters: {} },
+      { name: 'Orphan Node', type: 'n8n-nodes-base.noOp', position: [800, 200], parameters: {} },
+    ],
+    connections: {
+      'Count Rows': { main: [[{ node: 'Paid And High', type: 'main', index: 0 }]] },
+      'Intake Form': { main: [[{ node: 'Paid And High', type: 'main', index: 0 }]] },
+      'Paid And High': { main: [[{ node: 'Shape After IF', type: 'main', index: 0 }]] },
+      'Shape After IF': { main: [[{ node: 'Send Order', type: 'main', index: 0 }]] },
+      'Send Order': { main: [[{ node: 'Count Rows', type: 'main', index: 0 }]] },
+    },
+  };
+  const imported = importN8nWorkflow(wf);
+  assert.equal(imported.ok, true, JSON.stringify(imported.report.validation.findings));
+  assert.equal(imported.report.droppedCycles, 1);
+  assert.ok(imported.report.warnings.some(w => w.code === 'N8N_ORPHAN_CONNECTED'));
+  assert.ok(imported.report.warnings.some(w => w.code === 'N8N_UNTRANSLATED_EXPRESSION'));
+  assert.ok(imported.report.warnings.some(w => w.code === 'N8N_HTTP_SENSITIVE_FIELD_STRIPPED'));
+
+  const nodesById = new Map(imported.definition.nodes.map(n => [n.id, n]));
+  const branch = nodesById.get('paid_and_high');
+  assert.equal(branch.condition.op, 'and');
+  assert.equal(branch.condition.children.length, 2);
+
+  const shape = nodesById.get('shape_after_if');
+  assert.deepEqual(shape.fields.amountCopy, { $expr: 'trigger.amount' });
+  assert.equal(typeof shape.fields.indexedVal, 'string');
+
+  const httpNode = nodesById.get('send_order');
+  assert.deepEqual(httpNode.headers, { 'X-Tenant-Hint': 'vip' });
+  assert.deepEqual(httpNode.body, { kind: 'vip' });
+  assert.ok(httpNode.idempotencyKey.$expr.includes('trigger.submissionId'));
+  assert.ok(httpNode.idempotencyKey.$expr.includes('trigger.messageId'));
+
+  const aggNode = nodesById.get('count_rows');
+  assert.equal(aggNode.op, 'count');
+  assert.equal(aggNode.metrics, undefined);
+});
+
+test('simulateSingleStep stops immediately on parallel forks and first for_each iteration', async () => {
+  const parallelFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'single-step-parallel',
+    title: 'Parallel single step',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'fork', type: 'parallel', branches: ['a', 'b'] },
+      { id: 'branch_a', type: 'transform', input: {}, fields: { branch: 'a' } },
+      { id: 'branch_b', type: 'transform', input: {}, fields: { branch: 'b' } },
+      { id: 'join', type: 'merge', mode: 'wait_all_reachable' },
+      { id: 'after', type: 'noop' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'fork' },
+      { from: 'fork', port: 'a', to: 'branch_a' },
+      { from: 'fork', port: 'b', to: 'branch_b' },
+      { from: 'branch_a', port: 'out', to: 'join' },
+      { from: 'branch_b', port: 'out', to: 'join' },
+      { from: 'join', port: 'out', to: 'after' },
+    ],
+  };
+  const forkRes = await simulateSingleStep(parallelFlow, 'fork', { strictKernelExpr: true });
+  assert.equal(forkRes.ok, true);
+  assert.equal(forkRes.upstreamStepsExecuted, 0);
+
+  const loopFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'single-step-loop',
+    title: 'Loop single step',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'each_item', type: 'for_each', items: { $expr: 'trigger.items' } },
+      { id: 'body_step', type: 'transform', input: {}, fields: { val: { $expr: 'loop.item' } } },
+      { id: 'done', type: 'noop' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'each_item' },
+      { from: 'each_item', port: 'item', to: 'body_step' },
+      { from: 'each_item', port: 'after_loop', to: 'done' },
+    ],
+    pinData: { start: { items: ['first', 'second', 'third'] } },
+  };
+  const loopRes = await simulateSingleStep(loopFlow, 'body_step', { strictKernelExpr: true });
+  assert.equal(loopRes.ok, true);
+  assert.deepEqual(loopRes.output, { val: 'first' });
+  assert.equal(loopRes.upstreamStepsExecuted, 0);
+});

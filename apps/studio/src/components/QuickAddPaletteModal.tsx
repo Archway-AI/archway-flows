@@ -106,8 +106,7 @@ export function QuickAddPaletteModal({ open, items, onSelect, onClose }: QuickAd
                   <strong>{item.title}</strong>
                   <span className="studio-muted">
                     {item.category}
-                    {item.appSlug ? ` · ${item.appSlug}` : ''}
-                    {item.toolName ? ` · ${item.toolName}` : ''}
+                    {item.toolName ? ` (${item.toolName})` : item.appSlug ? ` (${item.appSlug})` : ''}
                   </span>
                 </div>
                 <Plus size={14} aria-hidden="true" />

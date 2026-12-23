@@ -148,6 +148,12 @@ export function NodeInspector({
     };
   }, []);
   const currentStepKey = `${flow.slug}:${node.id}`;
+  useEffect(() => {
+    stepTestSeqRef.current += 1;
+    setStepTestState(prev =>
+      prev.key === currentStepKey ? prev : { key: currentStepKey, running: false, result: null, error: '' },
+    );
+  }, [currentStepKey]);
   const visibleStepTest = stepTestState.key === currentStepKey ? stepTestState : null;
 
   async function handleRunSingleStep() {
@@ -159,8 +165,8 @@ export function NodeInspector({
     setStepTestState({ key, running: true, result: null, error: '' });
     try {
       const result = await dataSource.testStep(startSlug, startNodeId, {
-        definition: flow,
-        ...(flow.pinData ? { pinData: flow.pinData } : {}),
+        ...(!disabled ? { definition: flow } : {}),
+        ...(!disabled && flow.pinData ? { pinData: flow.pinData } : {}),
         ignoreTargetPin: true,
       });
       if (

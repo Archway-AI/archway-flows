@@ -12,6 +12,9 @@ export interface FlowVersionDiffSummary {
   readonly triggerChanged: boolean;
   readonly triggerFrom: string;
   readonly triggerTo: string;
+  readonly tenantChanged: boolean;
+  readonly errorFlowChanged: boolean;
+  readonly metadataChanged: boolean;
   readonly addedNodes: readonly FlowVersionNodeDiffItem[];
   readonly removedNodes: readonly FlowVersionNodeDiffItem[];
   readonly modifiedNodes: readonly FlowVersionNodeDiffItem[];
@@ -50,6 +53,10 @@ function toDiffItem(node: StudioNode): FlowVersionNodeDiffItem {
 
 export function diffStudioFlowVersions(base: StudioFlow, draft: StudioFlow): FlowVersionDiffSummary {
   const triggerChanged = safeCanonical(base.trigger) !== safeCanonical(draft.trigger);
+  const tenantChanged = safeCanonical(base.tenant ?? null) !== safeCanonical(draft.tenant ?? null);
+  const errorFlowChanged = (base.errorFlowSlug ?? '') !== (draft.errorFlowSlug ?? '');
+  const metadataChanged =
+    base.title !== draft.title || (base.description ?? '') !== (draft.description ?? '');
   const baseNodes = new Map(base.nodes.map(node => [node.id, node]));
   const draftNodes = new Map(draft.nodes.map(node => [node.id, node]));
 
@@ -84,6 +91,9 @@ export function diffStudioFlowVersions(base: StudioFlow, draft: StudioFlow): Flo
 
   const hasChanges =
     triggerChanged ||
+    tenantChanged ||
+    errorFlowChanged ||
+    metadataChanged ||
     addedNodes.length > 0 ||
     removedNodes.length > 0 ||
     modifiedNodes.length > 0 ||
@@ -95,6 +105,9 @@ export function diffStudioFlowVersions(base: StudioFlow, draft: StudioFlow): Flo
     triggerChanged,
     triggerFrom: describeTrigger(base.trigger),
     triggerTo: describeTrigger(draft.trigger),
+    tenantChanged,
+    errorFlowChanged,
+    metadataChanged,
     addedNodes,
     removedNodes,
     modifiedNodes,

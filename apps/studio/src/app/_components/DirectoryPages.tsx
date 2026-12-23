@@ -9,6 +9,7 @@ import {
   importN8nWorkflow,
   isN8nWorkflowDocument,
   scanRawSecrets,
+  validateFlowDefinition,
   type N8nImportResult,
 } from '@archwayai/flows-config';
 import { ExtensionRegistry } from '@archwayai/flows-extensions';
@@ -160,11 +161,28 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
         return { kind: 'n8n', result };
       }
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (parsed as Record<string, unknown>).schema === 'archway.flows.definition.v1') {
+        const rec = parsed as Record<string, unknown>;
+        if (
+          typeof rec.slug !== 'string' ||
+          typeof rec.title !== 'string' ||
+          !rec.trigger ||
+          typeof rec.trigger !== 'object' ||
+          Array.isArray(rec.trigger) ||
+          !Array.isArray(rec.nodes) ||
+          !Array.isArray(rec.edges)
+        ) {
+          return { kind: 'error', message: 'Flow JSON must include slug, title, trigger, nodes, and edges.' };
+        }
         if (scanRawSecrets(parsed).length > 0) {
           return { kind: 'error', message: 'Raw secrets are forbidden in imported flow definitions.' };
         }
         const def = structuredClone(parsed as StudioFlow);
         if (importSlug.trim()) def.slug = importSlug.trim();
+        const check = validateFlowDefinition(def, { strict: false });
+        if (!check.ok) {
+          const firstError = check.findings.find(f => f.severity === 'error')?.message ?? 'Invalid flow definition.';
+          return { kind: 'error', message: firstError };
+        }
         return { kind: 'native', definition: def };
       }
       return { kind: 'error', message: 'Paste an n8n workflow export JSON or an archway.flows.definition.v1 JSON.' };
@@ -211,7 +229,14 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
   }
 
   async function commitImportedFlow() {
-    if (importBusy || !importPreview || importPreview.kind === 'error') return;
+    if (
+      importBusy ||
+      !importPreview ||
+      importPreview.kind === 'error' ||
+      (importPreview.kind === 'n8n' && !importPreview.result.ok)
+    ) {
+      return;
+    }
     setImportBusy(true);
     setTemplateError('');
     try {
@@ -372,11 +397,29 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
           {importPreview?.kind === 'n8n' && (
             <div className="studio-diff-box">
               <p>
-                <strong>n8n workflow detected:</strong> {importPreview.result.report.sourceName} ·{' '}
-                {importPreview.result.report.mappedNodes} mapped · {importPreview.result.report.fallbackNodes} placeholder ·{' '}
-                {importPreview.result.report.translatedExpressions} expressions translated ·{' '}
-                {importPreview.result.report.strippedCredentials} credentials stripped
+                <strong>{importPreview.result.report.sourceName}</strong> (n8n workflow)
               </p>
+              <div className="studio-chip-row">
+                <span className="studio-badge">{importPreview.result.report.mappedNodes} mapped</span>
+                <span className="studio-badge">{importPreview.result.report.fallbackNodes} placeholder</span>
+                <span className="studio-badge">{importPreview.result.report.translatedExpressions} expressions</span>
+                <span className="studio-badge">{importPreview.result.report.strippedCredentials} credentials stripped</span>
+              </div>
+              {!importPreview.result.ok && (
+                <div className="studio-error" role="alert">
+                  <p>Imported draft has validation errors that must be resolved before saving:</p>
+                  <ul>
+                    {importPreview.result.report.validation.findings
+                      .filter(finding => finding.severity === 'error')
+                      .slice(0, 8)
+                      .map((finding, idx) => (
+                        <li key={`${finding.rule}-${idx}`}>
+                          <code className="mono">{finding.rule}</code>: {finding.message}
+                        </li>
+                      ))}
+                  </ul>
+                </div>
+              )}
               {importPreview.result.report.warnings.length > 0 && (
                 <ul>
                   {importPreview.result.report.warnings.slice(0, 8).map((warning, idx) => (
@@ -397,7 +440,12 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
             <button
               type="button"
               className="studio-button studio-primary"
-              disabled={importBusy || !importPreview || importPreview.kind === 'error'}
+              disabled={
+                importBusy ||
+                !importPreview ||
+                importPreview.kind === 'error' ||
+                (importPreview.kind === 'n8n' && !importPreview.result.ok)
+              }
               onClick={() => void commitImportedFlow()}
             >
               {importBusy ? 'Importing…' : 'Import & open in Studio'}

@@ -101,10 +101,13 @@ services:
       - "host.docker.internal:host-gateway"
     ports:
       - "127.0.0.1:${FLOWS_API_PORT:-4101}:3000"
+    volumes:
+      - quickstart-blobs:/var/lib/archway-flows/blobs
     environment:
       HOST: "0.0.0.0"
       PORT: "3000"
       DATABASE_URL: "postgresql://flows_app:${FLOWS_APP_PASSWORD:?Set FLOWS_APP_PASSWORD in .env}@postgres:5432/archway_flows"
+      ARCHWAY_FLOWS_BLOB_DIR: "/var/lib/archway-flows/blobs"
       ARCHWAY_FLOWS_ORG_ID: "${ARCHWAY_FLOWS_ORG_ID:-org_demo}"
       ARCHWAY_FLOWS_INGRESS_ORG_SLUG: "${ARCHWAY_FLOWS_INGRESS_ORG_SLUG:-demo}"
       ARCHWAY_FLOWS_TOKEN: "${ARCHWAY_FLOWS_TOKEN:-}"

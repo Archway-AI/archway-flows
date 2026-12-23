@@ -143,12 +143,14 @@ export async function runCli(argv: readonly string[], io: CliIo = {
         ...(options.profile ? { connectProfileSlug: options.profile } : {}),
       });
       if (options.out) {
-        await writeFile(options.out, json(imported.definition), { flag: 'wx' });
-        io.stdout(json({ ok: true, out: options.out, report: imported.report }));
+        if (imported.ok) {
+          await writeFile(options.out, json(imported.definition), { flag: 'wx' });
+        }
+        io.stdout(json({ ok: imported.ok, ...(imported.ok ? { out: options.out } : {}), report: imported.report }));
       } else {
         io.stdout(json(options.stdout ? imported.definition : imported));
       }
-      return 0;
+      return imported.ok ? 0 : 1;
     }
     if (!command || !['plan', 'apply', 'export', 'runs', 'replay'].includes(command)) throw new Error('Usage: archway-flows <init|validate|test|import-n8n|plan|apply|export|runs|replay>');
     const env = io.env ?? process.env;

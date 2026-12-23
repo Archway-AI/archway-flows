@@ -58,6 +58,15 @@ describe('Parity #3 Studio capabilities', () => {
     expect(diff.removedNodes).toEqual([]);
     expect(diff.addedEdges).toBe(1);
     expect(diff.removedEdges).toBe(0);
+
+    const tenantOnly = makeFlow({
+      tenant: { connectProfileSlug: 'billing-prod' },
+      errorFlowSlug: 'ops-error-handler',
+    });
+    const metaDiff = diffStudioFlowVersions(base, tenantOnly);
+    expect(metaDiff.hasChanges).toBe(true);
+    expect(metaDiff.tenantChanged).toBe(true);
+    expect(metaDiff.errorFlowChanged).toBe(true);
   });
 
   it('executes single-step tests via standaloneDataSource without external writes', async () => {

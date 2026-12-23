@@ -71,12 +71,11 @@ function matchesDigest(bytes: Uint8Array, expectedDigest: string): boolean {
 }
 
 export function decodeStrictBase64Blob(encoded: string, maxBytes = MAX_BLOB_BYTES): Buffer | null {
-  const trimmed = encoded.trim();
-  if (!trimmed || trimmed.length > Math.ceil((maxBytes * 4) / 3) + 4) return null;
-  if (trimmed.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(trimmed)) return null;
-  const decoded = Buffer.from(trimmed, 'base64');
+  if (!encoded || encoded.length > Math.ceil((maxBytes * 4) / 3) + 4) return null;
+  if (encoded.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) return null;
+  const decoded = Buffer.from(encoded, 'base64');
   if (decoded.byteLength < 1 || decoded.byteLength > maxBytes) return null;
-  if (decoded.toString('base64') !== trimmed) return null;
+  if (decoded.toString('base64') !== encoded) return null;
   return decoded;
 }
 
@@ -125,7 +124,7 @@ export class LocalDiskBlobStore implements BlobStorePort {
   private async checkedOrgDir(orgId: string, create: boolean): Promise<string | null> {
     const dirName = sha256Bytes(orgId).toString('hex');
     if (create) {
-      await mkdir(join(this.root, dirName), { recursive: true, mode: 0o700 });
+      await mkdir(join(this.root, dirName), { recursive: true, mode: 0o750 });
     }
     let realRoot: string;
     try {
@@ -159,7 +158,7 @@ export class LocalDiskBlobStore implements BlobStorePort {
     const handle = await open(
       tmpPath,
       fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
-      0o600,
+      0o640,
     );
     try {
       await handle.writeFile(bytes);

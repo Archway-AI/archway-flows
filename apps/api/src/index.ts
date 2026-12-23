@@ -2190,7 +2190,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   const copilotLimit = limited(256 * 1024);
   const blobLimit = limited(7 * 1024 * 1024);
   const v1Limit = limited(4 * 1024 * 1024);
-  const blobStore: BlobStorePort = deps.blobStore ?? new InMemoryBlobStore();
+  const blobStore: BlobStorePort | null = deps.blobStore ?? null;
   app.use('/v1/ingress/*', ingressLimit);
   app.use('/v1/copilot/*', copilotLimit);
   app.use('/v1/blobs', blobLimit);
@@ -2222,6 +2222,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   app.post('/v1/blobs', async (c) => {
     const identity = c.get('identity');
     if (!canAuthor(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
+    if (!blobStore) return c.json({ ok: false, error: 'blob_storage_not_configured' }, 503);
     const throttled = rateLimit('blobs', identity.orgId);
     if (throttled) return throttled;
     const text = await c.req.text();
@@ -2248,6 +2249,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   });
   app.get('/v1/blobs/:digest', async (c) => {
     const identity = c.get('identity');
+    if (!blobStore) return c.json({ ok: false, error: 'blob_storage_not_configured' }, 503);
     const throttled = rateLimit('blobs', identity.orgId);
     if (throttled) return throttled;
     const digest = c.req.param('digest');

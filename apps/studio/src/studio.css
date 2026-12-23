@@ -22,6 +22,7 @@
   --studio-note-bg: var(--ds-warning-soft);
   --studio-note-border: var(--ds-warning);
   --studio-focus: var(--ds-accent);
+  --studio-backdrop: color-mix(in srgb, var(--ds-foreground) 45%, transparent);
   --dur-micro: 100ms;
   --dur-short: 160ms;
 }
@@ -1455,7 +1456,7 @@ a {
   align-items: flex-start;
   justify-content: center;
   padding: 4.5rem 1rem 1rem;
-  background-color: rgba(12, 13, 16, 0.52);
+  background-color: var(--studio-backdrop);
 }
 
 .studio-cmd-modal {
@@ -1465,8 +1466,7 @@ a {
   flex-direction: column;
   border: 1px solid var(--ds-line-strong);
   border-radius: var(--ds-radius-lg, 0.75rem);
-  background-color: var(--ds-surface, var(--ds-ground));
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.28);
+  background-color: var(--ds-card);
   overflow: hidden;
 }
 
@@ -1494,7 +1494,7 @@ a {
   padding: 0.5rem 0.625rem;
   border: 0;
   border-radius: var(--ds-radius-md, 0.5rem);
-  background: transparent;
+  background-color: transparent;
   color: inherit;
   text-align: left;
   cursor: pointer;
@@ -1502,7 +1502,7 @@ a {
 
 .studio-cmd-item.is-active,
 .studio-cmd-item:hover {
-  background-color: var(--ds-surface-muted, rgba(128, 128, 128, 0.12));
+  background-color: var(--ds-hover);
 }
 
 .studio-cmd-item-copy {
@@ -1517,16 +1517,25 @@ a {
 }
 
 .studio-step-result,
-.studio-diff-box,
-.studio-card-panel {
+.studio-diff-box {
   margin-top: 0.5rem;
-  padding: 0.75rem;
-  border: 1px solid var(--ds-line);
-  border-radius: var(--ds-radius-md, 0.5rem);
-  background-color: var(--ds-surface-subtle, transparent);
+  padding: 0.625rem 0.75rem;
+  border-left: 2px solid var(--ds-line-strong);
+  background-color: var(--ds-subtle);
   display: flex;
   flex-direction: column;
   gap: 0.5rem;
+}
+
+.studio-card-panel {
+  margin-bottom: 1rem;
+  padding: 1rem;
+  border: 1px solid var(--ds-line);
+  border-radius: var(--ds-radius-md, 0.5rem);
+  background-color: var(--ds-card);
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
 }
 
 .studio-blob-pill {

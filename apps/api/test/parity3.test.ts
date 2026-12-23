@@ -53,6 +53,7 @@ test('LocalDiskBlobStore matches Rust disk layout, supports long org compact dig
 
   assert.equal(decodeStrictBase64Blob('not!base64'), null);
   assert.equal(decodeStrictBase64Blob(''), null);
+  assert.equal(decodeStrictBase64Blob(' YQ== '), null);
   const computed = computeBlobRef(shortOrg, payload);
   assert.equal(computed.sha256, ref.sha256);
 });
@@ -193,6 +194,16 @@ test('Postgres 18 API: /v1/blobs org isolation + RBAC and /v1/flows/:slug/test-s
   assert.equal(stepJson.output.label, 'count:21');
   assert.equal(stepJson.executedExternalWrites, 0);
 
+  const viewerSavedStep = await app.request(`/v1/flows/${slug}/test-step`, {
+    method: 'POST',
+    headers: hViewerA,
+    body: JSON.stringify({ nodeId: 'compute' }),
+  });
+  assert.equal(viewerSavedStep.status, 200);
+  const viewerSavedJson = (await viewerSavedStep.json()) as { ok: boolean; output: { label: string } };
+  assert.equal(viewerSavedJson.ok, true);
+  assert.equal(viewerSavedJson.output.label, 'count:21');
+
   const viewerCustomDef = await app.request(`/v1/flows/${slug}/test-step`, {
     method: 'POST',
     headers: hViewerA,
@@ -206,4 +217,28 @@ test('Postgres 18 API: /v1/blobs org isolation + RBAC and /v1/flows/:slug/test-s
     body: JSON.stringify({ nodeId: 'compute' }),
   });
   assert.equal(crossOrgStep.status, 404);
+
+  const appNoBlobs = createApp({
+    pool,
+    authResolver: createStaticTokenAuthResolver({
+      [tokAdminA]: { orgId: orgA, actorId: 'admin-a', orgRole: 'admin' },
+    }),
+    ingressResolver: () => null,
+    internalAuthSecret: 'internal-p3-secret',
+    workflowStarter: {
+      async startWorkflow(req) {
+        return { workflowId: req.workflowId, runId: `run_${randomUUID()}`, alreadyExists: false };
+      },
+    },
+  });
+  const unconfiguredPost = await appNoBlobs.request('/v1/blobs', {
+    method: 'POST',
+    headers: hAdminA,
+    body: JSON.stringify({ contentBase64: bytes.toString('base64') }),
+  });
+  assert.equal(unconfiguredPost.status, 503);
+  assert.equal(((await unconfiguredPost.json()) as { error: string }).error, 'blob_storage_not_configured');
+  const unconfiguredGet = await appNoBlobs.request(`/v1/blobs/${uploaded.sha256}`, { headers: hAdminA });
+  assert.equal(unconfiguredGet.status, 503);
+  assert.equal(((await unconfiguredGet.json()) as { error: string }).error, 'blob_storage_not_configured');
 });
