@@ -944,7 +944,7 @@ export class PureTsFlowValidator implements FlowValidatorPort {
         if (graphSizeExceeded) return;
         if (child) {
           expandedNodes.push(child);
-          if (expandedNodes.length > 200) {
+          if (!legacyCompat && expandedNodes.length > 200) {
             add('GRAPH_SIZE', `${path}.nodes.${i}`, 'Too many nodes including loop bodies (max 200).');
             graphSizeExceeded = true;
             return;
@@ -957,7 +957,7 @@ export class PureTsFlowValidator implements FlowValidatorPort {
       expandBody(node, `$.nodes.${i}.body`);
       if (graphSizeExceeded) return { ok: false, findings };
     }
-    if (expandedNodes.length > 200) {
+    if (!legacyCompat && expandedNodes.length > 200) {
       add('GRAPH_SIZE', '$.nodes', 'Too many nodes including loop bodies (max 200).');
       return { ok: false, findings };
     }
@@ -1776,7 +1776,7 @@ export class PureTsFlowValidator implements FlowValidatorPort {
         (n.type === 'http_request' &&
           !isLiteralReadOnlyHttp &&
           !(n.sideEffects === 'idempotent' && typeof n.method === 'string' && /^(?:PUT|DELETE)$/i.test(n.method)));
-      if (this.options.strict && nodeNeedsDynamicKey) {
+      if (this.options.strict && !legacyHttpCompat && nodeNeedsDynamicKey) {
         const keyObj = n.idempotencyKey;
         if (keyObj === undefined) {
           add(
@@ -1864,7 +1864,7 @@ export class PureTsFlowValidator implements FlowValidatorPort {
             }
           }
         }
-      } else if (suppliedKeyReprValid && n.sideEffects === 'non_idempotent' && !(typeof n.idempotencyKey === 'string' && n.idempotencyKey.trim()) && !(suppliedKeyIsExprObj && ((n.idempotencyKey as Record<string, unknown>).$expr as string).trim())) {
+      } else if (n.sideEffects === 'non_idempotent' && !(typeof n.idempotencyKey === 'string' && n.idempotencyKey.trim()) && !(suppliedKeyIsExprObj && ((n.idempotencyKey as Record<string, unknown>).$expr as string).trim())) {
         add('R05_NON_IDEMPOTENT_KEY', path, 'Non-idempotent node requires idempotencyKey');
       }
       if ((n.type === 'query' || n.type === 'refresh_entity') && ((n.sideEffects !== undefined && n.sideEffects !== 'none') || typeof n.tool !== 'string' || !n.tool.trim() || typeof n.schemaHash !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(n.schemaHash) || ['args', 'params', 'query', 'input'].filter(key => n[key] !== undefined).length > 1)) add('R06_CONNECT_TOOL_SCHEMA_PIN', path, 'Read-only tool requires a tool name, schema pin, and at most one argument source');
@@ -1925,13 +1925,13 @@ export class PureTsFlowValidator implements FlowValidatorPort {
         if (!legacyHttpCompat && Object.hasOwn(n, 'maxPages')) {
           add('INVALID_HTTP_PAGINATION', `${path}.maxPages`, 'maxPages must be nested inside pagination, not at the top level of http_request.');
         }
-        if (n.paginate !== undefined && structuredPagination !== undefined) {
+        if (!legacyHttpCompat && n.paginate !== undefined && structuredPagination !== undefined) {
           add('INVALID_HTTP_PAGINATION', `${path}.pagination`, 'Specify either paginate or pagination, not both.');
         } else if (n.paginate !== undefined && typeof n.paginate !== 'boolean') {
           add('INVALID_HTTP_PAGINATION', `${path}.paginate`, 'paginate must be a boolean.');
         } else if (!legacyHttpCompat && n.paginate === true && !readOnlyHttp) {
           add('INVALID_HTTP_PAGINATION', `${path}.paginate`, 'Paginated http_request nodes must use a read-only method (GET, HEAD, OPTIONS) and sideEffects: none.');
-        } else if (structuredPagination !== undefined) {
+        } else if (!legacyHttpCompat && structuredPagination !== undefined) {
           const ppath = `${path}.pagination`;
           if (!structuredPagination || typeof structuredPagination !== 'object' || Array.isArray(structuredPagination)) {
             add('INVALID_HTTP_PAGINATION', ppath, 'pagination must be an object.');

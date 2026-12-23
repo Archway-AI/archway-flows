@@ -1183,6 +1183,112 @@ mod http_dedupe_tests {
         assert!(failure.is_non_retryable());
         assert_eq!(hits.load(Ordering::Acquire), 1);
 
+        // Delayed blob hydration and delayed secret resolution must NOT dispatch after deadline_ms
+        struct SlowBlobStore;
+        #[async_trait::async_trait]
+        impl flows_data::BlobStore for SlowBlobStore {
+            async fn put(
+                &self,
+                _org_id: &str,
+                _bytes: bytes::Bytes,
+            ) -> Result<flows_data::BlobRef, flows_data::DataError> {
+                unreachable!()
+            }
+            async fn get(
+                &self,
+                _org_id: &str,
+                _blob_ref: &flows_data::BlobRef,
+            ) -> Result<bytes::Bytes, flows_data::DataError> {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                Ok(bytes::Bytes::from_static(br#"{"hydrated":true}"#))
+            }
+        }
+        struct SlowSecretResolver;
+        #[async_trait::async_trait]
+        impl flows_http::SecretResolver for SlowSecretResolver {
+            async fn resolve_for_host(
+                &self,
+                _org_id: &str,
+                _secret_ref: &str,
+                _target_host: &str,
+            ) -> Result<flows_http::SecretValue, flows_http::HttpError> {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                Ok(flows_http::SecretValue::new("resolved-token"))
+            }
+        }
+
+        let slow_http_client = HttpClient::new(HttpClientConfig {
+            ssrf: SsrfPolicy {
+                allow_insecure_http_for_test: true,
+                allowed_test_addrs: [addr].into(),
+                ..SsrfPolicy::default()
+            },
+            ..HttpClientConfig::default()
+        })
+        .unwrap()
+        .with_dns_resolver(Arc::new(FixedDns(addr)))
+        .with_secret_resolver(Arc::new(SlowSecretResolver));
+        let slow_services = WorkerServices {
+            http_client: slow_http_client,
+            blob_store: Arc::new(SlowBlobStore),
+            dedupe_store: Arc::new(InMemoryDedupeStore::new()),
+            ..WorkerServices::default()
+        };
+        let slow_worker = FlowActivities::new(
+            &slow_services,
+            crate::connect::ConnectClient::new("http://127.0.0.1:1", "tok"),
+            crate::ledger::ActionLedgerClient::new("http://127.0.0.1:1", "tok").unwrap(),
+            crate::control_plane::ControlPlaneClient::new("http://127.0.0.1:1", "tok").unwrap(),
+        );
+        let seed_store = flows_data::InMemoryBlobStore::new();
+        let valid_blob_ref = seed_store
+            .put(
+                "org_multi",
+                bytes::Bytes::from_static(br#"{"hydrated":true}"#),
+            )
+            .await
+            .unwrap();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let mut slow_blob_req = make_req("owner_slow_blob");
+        slow_blob_req.body = Some(json!({ "$blobRef": valid_blob_ref }));
+        slow_blob_req.idempotency_dedupe_deadline_ms = Some(now_ms + 30);
+        let slow_blob_res = slow_worker.run_http_request(slow_blob_req).await;
+        let Err(ActivityError::Application(blob_fail)) = slow_blob_res else {
+            panic!(
+                "expected IDEMPOTENCY_WINDOW_EXCEEDED after slow hydration, got {slow_blob_res:?}"
+            );
+        };
+        assert_eq!(blob_fail.type_name(), Some("IDEMPOTENCY_WINDOW_EXCEEDED"));
+        assert!(blob_fail.is_non_retryable());
+        assert_eq!(hits.load(Ordering::Acquire), 1);
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let mut slow_secret_req = make_req("owner_slow_secret");
+        slow_secret_req.idempotency_dedupe_key = Some("b".repeat(64));
+        slow_secret_req.headers.insert(
+            "authorization".into(),
+            flows_http::HeaderValueSpec::SecretRef {
+                secret_ref: "env:DEMO_KEY".into(),
+                prefix: Some("Bearer ".into()),
+            },
+        );
+        slow_secret_req.idempotency_dedupe_deadline_ms = Some(now_ms + 30);
+        let slow_secret_res = slow_worker.run_http_request(slow_secret_req).await;
+        let Err(ActivityError::Application(secret_fail)) = slow_secret_res else {
+            panic!(
+                "expected IDEMPOTENCY_WINDOW_EXCEEDED after slow secret resolution, got {slow_secret_res:?}"
+            );
+        };
+        assert_eq!(secret_fail.type_name(), Some("IDEMPOTENCY_WINDOW_EXCEEDED"));
+        assert!(secret_fail.is_non_retryable());
+        assert_eq!(hits.load(Ordering::Acquire), 1);
+
         srv.abort();
     }
 }

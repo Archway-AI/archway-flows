@@ -53,7 +53,6 @@ pub(super) const BLOB_CONSUMER_V1_PATCH: &str = "flows-blob-consumer-v1";
 pub(super) const INLINE_JS_CODE_V1_PATCH: &str = "flows-inline-js-code-v1";
 pub(super) const STRICT_TRIGGER_VALIDATION_V1_PATCH: &str = "flows-strict-trigger-validation-v1";
 pub(super) const HTTP_PAGINATION_V1_PATCH: &str = "flows-http-pagination-v1";
-pub(super) const LEGACY_PAGINATION_REJECT_V1_PATCH: &str = "flows-legacy-pagination-reject-v1";
 pub(super) const SCHEDULE_IDENTITY_V1_PATCH: &str = "flows-schedule-identity-v1";
 pub(super) const HTTP_LOOP_KEY_DEDUPE_V2_PATCH: &str = "flows-http-loop-key-dedupe-v2";
 pub(crate) const HTTP_DEDUPE_TTL_SEC: u64 = 31_536_000;
@@ -631,6 +630,14 @@ pub fn definition_requires_v2_worker(
     definition: &Value,
     subflows: &BTreeMap<String, Value>,
 ) -> bool {
+    definition_requires_v2_worker_with_context(definition, subflows, false)
+}
+
+pub fn definition_requires_v2_worker_with_context(
+    definition: &Value,
+    subflows: &BTreeMap<String, Value>,
+    is_schedule_invocation: bool,
+) -> bool {
     if let Some(trigger) = definition.get("trigger").and_then(Value::as_object)
         && trigger.get("type").and_then(Value::as_str) == Some("poll")
         && let Some(source) = trigger.get("source").and_then(Value::as_object)
@@ -694,8 +701,9 @@ pub fn definition_requires_v2_worker(
                 {
                     return true;
                 }
-                let trigger_is_schedule =
-                    definition.pointer("/trigger/type").and_then(Value::as_str) == Some("schedule");
+                let trigger_is_schedule = is_schedule_invocation
+                    || definition.pointer("/trigger/type").and_then(Value::as_str)
+                        == Some("schedule");
                 if let Some(key_src) = obj
                     .get("idempotencyKey")
                     .and_then(|k| k.get("$expr"))

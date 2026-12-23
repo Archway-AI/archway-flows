@@ -95,7 +95,11 @@ async fn sync_impl(
     let use_v2_queue = force_v2
         || (is_poll && req.action_version.unwrap_or(0) >= 2)
         || (!is_poll && req.action_version.unwrap_or(0) >= 3)
-        || crate::workflow::definition_requires_v2_worker(&req.definition, &req.subflows);
+        || crate::workflow::definition_requires_v2_worker_with_context(
+            &req.definition,
+            &req.subflows,
+            !is_poll,
+        );
     let validation_opts = flows_kernel::validate::ValidateOptions {
         allow_legacy_http: !use_v2_queue,
         ..flows_kernel::validate::ValidateOptions::default()
@@ -195,7 +199,7 @@ async fn sync_impl(
                 cancel_on_withdrawal: None,
                 inline_js_code: None,
                 strict_trigger_validation: Some(true),
-                strict_http_v1: Some(for_v2),
+                strict_http_v1: for_v2.then_some(true),
                 trigger_identity: None,
                 http_key_scope: None,
                 http_dedupe_run_scope: None,

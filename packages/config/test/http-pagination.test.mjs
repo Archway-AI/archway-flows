@@ -1007,7 +1007,57 @@ test('http_request pagination validates link_header, json_cursor, offset, maxPag
     ],
     edges: [{ from: 'start', port: 'out', to: 'post_static' }],
   };
-  assert.equal(validateFlowDefinition(staticKeyPostFlow, { strict: true, legacyHttpCompat: true }).ok, false);
+  // Matches origin/main TS validator: literal non-idempotent key accepted in legacyHttpCompat, rejected in strict
+  assert.equal(validateFlowDefinition(staticKeyPostFlow, { strict: true, legacyHttpCompat: true }).ok, true);
+  assert.equal(validateFlowDefinition(staticKeyPostFlow, { strict: true }).ok, false);
+
+  // Explicit non-idempotent POST with idempotencyKey:null is rejected in BOTH legacyHttpCompat and strict
+  const nullKeyPostFlow = {
+    ...staticKeyPostFlow,
+    nodes: [{ ...staticKeyPostFlow.nodes[0], idempotencyKey: null }],
+  };
+  assert.equal(validateFlowDefinition(nullKeyPostFlow, { strict: true, legacyHttpCompat: true }).ok, false);
+  assert.equal(validateFlowDefinition(nullKeyPostFlow, { strict: true }).ok, false);
+
+  // GET with paginate:false and pagination:{mode:'none'} matches origin/main in legacyHttpCompat
+  const legacyNonePagFlow = {
+    ...legacyPostPaginateFlow,
+    nodes: [
+      {
+        id: 'fetch_none',
+        type: 'http_request',
+        method: 'GET',
+        url: 'https://api.example.com/items',
+        paginate: false,
+        pagination: { mode: 'none' },
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'fetch_none' }],
+  };
+  assert.equal(validateFlowDefinition(legacyNonePagFlow, { strict: true, legacyHttpCompat: true }).ok, true);
+  assert.equal(validateFlowDefinition(legacyNonePagFlow, { strict: true }).ok, false);
+
+  // Loop with 200 inline nodes matches origin/main in legacyHttpCompat, capped in strict
+  const loopChildren = Array.from({ length: 200 }, (_, i) => ({ id: `n${i}`, type: 'noop' }));
+  const loopEdges = Array.from({ length: 199 }, (_, i) => ({ from: `n${i}`, port: 'out', to: `n${i + 1}` }));
+  const largeLoopFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'legacy-large-loop',
+    title: 'Legacy Large Loop',
+    tenant: { connectProfileSlug: 'primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'loop1',
+        type: 'for_each',
+        items: { $expr: 'trigger.items' },
+        body: { entry: 'n0', nodes: loopChildren, edges: loopEdges },
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'loop1' }],
+  };
+  assert.equal(validateFlowDefinition(largeLoopFlow, { strict: true, legacyHttpCompat: true }).ok, true);
+  assert.equal(validateFlowDefinition(largeLoopFlow, { strict: true }).ok, false);
 
   // legacyHttpCompat preserves origin/main acceptance for GET sideEffects:null, GET idempotencyKey:null,
   // and >64 sequential embedded subflows

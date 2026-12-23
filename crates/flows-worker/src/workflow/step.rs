@@ -241,6 +241,8 @@ impl<'a> Step<'a> {
                     "POLL_MUTATING_TOOL_FORBIDDEN",
                     "MUTATING_TOOL_FORBIDDEN",
                     "DUPLICATE_IDEMPOTENCY_KEY",
+                    "IDEMPOTENCY_WINDOW_EXCEEDED",
+                    "FORBIDDEN_SECRET_PROFILE",
                     "LEDGER_ERROR",
                     "ACTION_MISMATCH",
                     "LEDGER_COMPLETION_UNCONFIRMED",

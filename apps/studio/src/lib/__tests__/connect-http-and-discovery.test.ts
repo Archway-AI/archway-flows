@@ -974,10 +974,29 @@ describe('Live Connect tool merging and observed output schema data pills', () =
     const pathsAfterSave = computeUpstreamPaths(pruned, 'after', [], [], [], mergedAfterSave);
     expect(pathsAfterSave.some(p => p.path.includes('oldOnlyField'))).toBe(false);
 
-    // Newly pinned HTTP node identity invalidates immediately when URL changes before first save
+    // Newly pinned HTTP node identity invalidates immediately when URL, $expr URL, or pagination options change
     const { captureNodeObservationIdentity, nodeIdentityMatches } = await import('../upstream-schema');
     const pinIdentity = captureNodeObservationIdentity(baseline.nodes[0]!);
     expect(nodeIdentityMatches(baseline.nodes[0]!, pinIdentity)).toBe(true);
     expect(nodeIdentityMatches(edited.nodes[0]!, pinIdentity)).toBe(false);
+
+    const exprUrlNode = {
+      id: 'expr_req',
+      type: 'http_request',
+      method: { $expr: 'trigger.method' },
+      url: { $expr: 'trigger.url' },
+      pagination: { mode: 'link_header', maxPages: 2 },
+    };
+    const exprIdentity = captureNodeObservationIdentity(exprUrlNode);
+    // Unchanged $expr node (even with title edit) keeps its pin
+    expect(nodeIdentityMatches({ ...exprUrlNode, title: 'Renamed' }, exprIdentity)).toBe(true);
+    // Changing $expr URL invalidates
+    expect(
+      nodeIdentityMatches({ ...exprUrlNode, url: { $expr: 'trigger.otherUrl' } }, exprIdentity),
+    ).toBe(false);
+    // Changing maxPages invalidates
+    expect(
+      nodeIdentityMatches({ ...exprUrlNode, pagination: { mode: 'link_header', maxPages: 7 } }, exprIdentity),
+    ).toBe(false);
   });
 });

@@ -553,6 +553,95 @@ function resolveExternalSubflowPin(
   return slug && versionId ? { slug, versionId, pin: `${slug}:${versionId}` } : null;
 }
 
+function canonicalizeExternalSubflowPins(definition: ObjectValue, depth = 0): ObjectValue {
+  if (depth >= 8) return definition;
+  const rewriteNodes = (nodes: unknown): { changed: boolean; value: unknown } => {
+    if (!Array.isArray(nodes)) return { changed: false, value: nodes };
+    let anyChanged = false;
+    const out = nodes.map((raw) => {
+      if (!object(raw)) return raw;
+      if (raw.type === 'for_each') {
+        if (Array.isArray(raw.body)) {
+          const inner = rewriteNodes(raw.body);
+          if (inner.changed) {
+            anyChanged = true;
+            return { ...raw, body: inner.value };
+          }
+          return raw;
+        }
+        if (object(raw.body) && Array.isArray(raw.body.nodes)) {
+          const inner = rewriteNodes(raw.body.nodes);
+          if (inner.changed) {
+            anyChanged = true;
+            return { ...raw, body: { ...raw.body, nodes: inner.value } };
+          }
+        }
+        return raw;
+      }
+      if (raw.type === 'subflow') {
+        if (object(raw.definition)) {
+          const nextDef = canonicalizeExternalSubflowPins(raw.definition, depth + 1);
+          if (nextDef !== raw.definition) {
+            anyChanged = true;
+            return { ...raw, definition: nextDef };
+          }
+          return raw;
+        }
+        const ref = resolveExternalSubflowPin(raw);
+        if (!ref) return raw;
+        const alreadyCanonical =
+          raw.flowSlug === ref.slug &&
+          raw.flowVersionId === ref.versionId &&
+          !Object.hasOwn(raw, 'slug');
+        if (alreadyCanonical) return raw;
+        const next: ObjectValue = { ...raw, flowSlug: ref.slug, flowVersionId: ref.versionId };
+        delete next.slug;
+        anyChanged = true;
+        return next;
+      }
+      return raw;
+    });
+    return anyChanged ? { changed: true, value: out } : { changed: false, value: nodes };
+  };
+  const rewritten = rewriteNodes(definition.nodes);
+  return rewritten.changed ? { ...definition, nodes: rewritten.value } : definition;
+}
+
+function selectSubflowsForDefinition(
+  definition: ObjectValue,
+  pool: Readonly<Record<string, ObjectValue>>,
+  depth = 0,
+  out: Record<string, ObjectValue> = {},
+): Record<string, ObjectValue> {
+  if (depth >= 8) return out;
+  const pending: ObjectValue[] = [];
+  const collectNodes = (nodes: unknown) => {
+    if (!Array.isArray(nodes)) return;
+    for (const raw of nodes) {
+      if (!object(raw)) continue;
+      pending.push(raw);
+      if (raw.type === 'for_each') {
+        if (Array.isArray(raw.body)) collectNodes(raw.body);
+        else if (object(raw.body) && Array.isArray(raw.body.nodes)) collectNodes(raw.body.nodes);
+      } else if (raw.type === 'subflow' && object(raw.definition)) {
+        collectNodes(raw.definition.nodes);
+      }
+    }
+  };
+  collectNodes(definition.nodes);
+  for (const node of pending) {
+    if (node.type !== 'subflow' || object(node.definition)) continue;
+    const ref = resolveExternalSubflowPin(node);
+    if (!ref || Object.hasOwn(out, ref.pin)) continue;
+    const snapshot = Object.hasOwn(pool, ref.pin) ? pool[ref.pin] : undefined;
+    if (snapshot && object(snapshot)) {
+      out[ref.pin] = snapshot;
+      selectSubflowsForDefinition(snapshot, pool, depth + 1, out);
+    }
+  }
+  return out;
+}
+
 async function resolveSubflowSnapshots(
   client: PoolClient,
   definition: ObjectValue,
@@ -904,17 +993,19 @@ async function syncSchedules(
       throw new Error('Poll flows manage their own poll schedule and cannot attach explicit schedules');
     }
     const subflows = await resolveSubflowSnapshots(client, flow.rows[0].definition_json);
-    const requiresV2 = definitionRequiresV2Bridge(flow.rows[0].definition_json, subflows);
+    const requiresV2 = definitionRequiresV2Bridge(flow.rows[0].definition_json, subflows, { isScheduleInvocation: true });
     const alreadyStrict = !allowDowngrade && (await hasStrictHttpV1Marker(client, flow.rows[0].active_version_id));
     const isSkippedLegacy = skipLegacyUpgradeScheduleIds?.has(schedule.slug) === true;
     const effectiveRowVersion =
-      requiresV2 || alreadyStrict
+      alreadyStrict
         ? SCHEDULE_ACTION_VERSION
         : isSkippedLegacy
           ? LEGACY_SCHEDULE_ACTION_VERSION
-          : targetActionVersion;
+          : requiresV2
+            ? SCHEDULE_ACTION_VERSION
+            : targetActionVersion;
     await client.query("INSERT INTO fl_trigger_subscriptions (id,org_id,flow_id,flow_version_id,trigger_kind,schedule_id,filter_ast,enabled) VALUES ($1,$2,$3,$4,'schedule',$5,$6,TRUE)", [randomUUID(), orgId, flow.rows[0].id, flow.rows[0].active_version_id, schedule.slug, JSON.stringify({ actionVersion: effectiveRowVersion })]);
-    if ((!isSkippedLegacy && markStrict) || requiresV2) {
+    if (!isSkippedLegacy && (markStrict || requiresV2)) {
       await markVersionStrictHttpV1(client, orgId, flow.rows[0].active_version_id);
     }
     toSync.push({
@@ -974,11 +1065,13 @@ async function syncPollSchedules(
     const requiresV2 = definitionRequiresV2Bridge(flow.definition_json, subflows);
     const alreadyStrict = !allowDowngrade && (await hasStrictHttpV1Marker(client, flow.active_version_id));
     const isSkippedLegacy = skipLegacyUpgradeScheduleIds?.has(scheduleId) === true;
-    const effectiveActionVersion = requiresV2 || alreadyStrict
+    const effectiveActionVersion = alreadyStrict
       ? POLL_ACTION_VERSION
       : isSkippedLegacy
         ? LEGACY_POLL_ACTION_VERSION
-        : defaultPollActionVersion;
+        : requiresV2
+          ? POLL_ACTION_VERSION
+          : defaultPollActionVersion;
     const fingerprint: ObjectValue = {
       actionVersion: effectiveActionVersion,
       flowVersionId: flow.active_version_id,
@@ -1034,7 +1127,7 @@ async function syncPollSchedules(
       "INSERT INTO fl_trigger_subscriptions (id,org_id,flow_id,flow_version_id,trigger_kind,schedule_id,filter_ast,enabled) VALUES ($1,$2,$3,$4,'poll',$5,$6,TRUE)",
       [randomUUID(), orgId, want.flowId, want.versionId, scheduleId, JSON.stringify(want.fingerprint)],
     );
-    if ((!want.isSkippedLegacy && markStrict && want.actionVersion >= POLL_ACTION_VERSION) || want.requiresV2) {
+    if (!want.isSkippedLegacy && ((markStrict && want.actionVersion >= POLL_ACTION_VERSION) || want.requiresV2)) {
       await markVersionStrictHttpV1(client, orgId, want.versionId);
     }
     toSync.push({
@@ -1093,6 +1186,7 @@ async function publishDefinition(client: PoolClient, orgId: string, actorId: str
   if (existing.rows.length === 0) {
     await client.query(`INSERT INTO fl_flows (id, org_id, slug, title, description, status) VALUES ($1,$2,$3,$4,$5,'draft')`, [flowId, orgId, slug, title, description]);
   }
+  definition = canonicalizeExternalSubflowPins(definition);
   const hash = sha256Hex(canonicalizeJson(definition));
   const active = existing.rows[0]?.active_version_id;
   const previous = active ? await client.query<VersionRow>('SELECT id, definition_json, content_sha256 FROM fl_flow_versions WHERE id = $1', [active]) : null;
@@ -2964,7 +3058,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         const flow = await client.query<FlowRow>('SELECT id,slug,title,description,status,active_version_id FROM fl_flows WHERE slug=$1 FOR UPDATE', [c.req.param('slug')]);
         assertCapturedGenerationsCurrent(resolvedVal.capturedGenerations);
         if (!flow.rows[0]) return null;
-        const inserted = await client.query<VersionRow>(`INSERT INTO fl_flow_versions (id,org_id,flow_id,version_num,definition_json,content_sha256,schema_pins_json,published_by) VALUES ($1,$2,$3,(SELECT COALESCE(MAX(version_num),0)+1 FROM fl_flow_versions WHERE flow_id=$3),$4,$5,$6,$7) RETURNING id,definition_json,content_sha256`, [randomUUID(), identity.orgId, flow.rows[0].id, JSON.stringify(definition), sha256Hex(canonicalizeJson(definition)), '{}', identity.actorId]);
+        const canonicalDefinition = canonicalizeExternalSubflowPins(definition);
+        const inserted = await client.query<VersionRow>(`INSERT INTO fl_flow_versions (id,org_id,flow_id,version_num,definition_json,content_sha256,schema_pins_json,published_by) VALUES ($1,$2,$3,(SELECT COALESCE(MAX(version_num),0)+1 FROM fl_flow_versions WHERE flow_id=$3),$4,$5,$6,$7) RETURNING id,definition_json,content_sha256`, [randomUUID(), identity.orgId, flow.rows[0].id, JSON.stringify(canonicalDefinition), sha256Hex(canonicalizeJson(canonicalDefinition)), '{}', identity.actorId]);
         if (inserted.rows[0]) {
           await recordAuditEvent(client, { orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'editor', action: 'flow.version_created', resourceType: 'flow_version', resourceId: inserted.rows[0].id, summary: `Created version for ${flow.rows[0].slug}`, metadata: { flow_slug: flow.rows[0].slug, content_sha256: inserted.rows[0].content_sha256 } });
         }
@@ -3014,7 +3109,14 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         const found = row.rows[0];
         if (!found) return null;
         const hasStrictMarker = await hasStrictHttpV1Marker(client, found.id);
-        const wasPreviouslyActivated = await wasVersionPreviouslyActivated(client, found.flow_id, found.id);
+        const mayBeLegacyRollback =
+          versionId !== null &&
+          found.active_version_num !== null &&
+          Number(found.version_num) < Number(found.active_version_num) &&
+          !hasStrictMarker;
+        const wasPreviouslyActivated = mayBeLegacyRollback
+          ? await wasVersionPreviouslyActivated(client, found.flow_id, found.id)
+          : false;
         return { ...found, hasStrictMarker, wasPreviouslyActivated };
       });
     let candidate = await loadCandidate(requestedVersion);
@@ -3063,7 +3165,14 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         const activeVersionNumNow = activeVerRes?.rows[0] ? Number(activeVerRes.rows[0].version_num) : null;
         const versionNumNow = Number(version.version_num ?? 0);
         const markerNow = await hasStrictHttpV1Marker(client, version.id);
-        const wasActivatedNow = await wasVersionPreviouslyActivated(client, flow.rows[0].id, version.id);
+        const mayBeLegacyRollbackNow =
+          requestedVersion !== null &&
+          activeVersionNumNow !== null &&
+          versionNumNow < activeVersionNumNow &&
+          !markerNow;
+        const wasActivatedNow = mayBeLegacyRollbackNow
+          ? await wasVersionPreviouslyActivated(client, flow.rows[0].id, version.id)
+          : false;
         const isLegacyRollbackNow =
           requestedVersion !== null &&
           wasActivatedNow &&
@@ -3378,15 +3487,30 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           legacyOnlyReferencedBySlug.set(slug, entry.definition);
         }
       }
+      const desiredScheduleTargetSlugs = new Set<string>(
+        desiredSchedules
+          .filter((s): s is ObjectValue => object(s) && s.enabled !== false && typeof s.flowSlug === 'string')
+          .map(s => s.flowSlug as string),
+      );
       const requiredBaseDefs: unknown[] = [...desiredFlows, ...explicitReferencedDefs];
       const requiredSubflows = await loadExternalSubflowsForDefinitions(identity.orgId, requiredBaseDefs);
+      const defRequiresV2InBatch = (def: unknown): boolean => {
+        if (!object(def)) return false;
+        const ownSubflows = selectSubflowsForDefinition(def, requiredSubflows);
+        const isScheduled =
+          typeof def.slug === 'string' && desiredScheduleTargetSlugs.has(def.slug);
+        return definitionRequiresV2Bridge(def, ownSubflows, { isScheduleInvocation: isScheduled });
+      };
       const strictBaseDefs = strictHttpActivation
         ? requiredBaseDefs
-        : requiredBaseDefs.filter(def => object(def) && definitionRequiresV2Bridge(def, requiredSubflows));
+        : requiredBaseDefs.filter(def => defRequiresV2InBatch(def));
       const strictSubflows = strictHttpActivation
         ? requiredSubflows
         : strictBaseDefs.length > 0
-          ? await loadExternalSubflowsForDefinitions(identity.orgId, strictBaseDefs)
+          ? strictBaseDefs.reduce<Record<string, ObjectValue>>((acc, def) => {
+              if (object(def)) selectSubflowsForDefinition(def, requiredSubflows, 0, acc);
+              return acc;
+            }, {})
           : {};
       const requiredDefsToValidate: unknown[] = [...strictBaseDefs, ...Object.values(strictSubflows)];
       const resolvedConfig =
@@ -3403,7 +3527,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         ? resolvedConfig.validator
         : {
             validateFlow(def: unknown) {
-              if (object(def) && definitionRequiresV2Bridge(def, requiredSubflows)) {
+              if (defRequiresV2InBatch(def)) {
                 return resolvedConfig.validator.validateFlow(def);
               }
               return legacyMainConfigValidator.validateFlow(def);
@@ -3707,13 +3831,24 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         }
         for (const flow of plan.effective_resources.flows) {
           if (!object(flow)) throw new Error('Invalid effective flow');
+          const flowSlug = typeof flow.slug === 'string' ? flow.slug : '';
+          const isSkippedPoll = flowSlug ? skipLegacyUpgradePollScheduleIds.has(`${POLL_SCHEDULE_PREFIX}${flowSlug}`) : false;
+          const isSkippedSchedule = flowSlug
+            ? (plan.effective_resources.schedules ?? []).some(
+                s => object(s) && s.flowSlug === flowSlug && typeof s.slug === 'string' && skipLegacyUpgradeScheduleIds.has(s.slug),
+              )
+            : false;
           const flowSubflows = await resolveSubflowSnapshots(client, flow);
-          const flowRequiresV2 = definitionRequiresV2Bridge(flow, flowSubflows);
+          const isScheduledTarget = flowSlug
+            ? (plan.effective_resources.schedules ?? []).some(s => object(s) && s.enabled !== false && s.flowSlug === flowSlug)
+            : false;
+          const flowRequiresV2 = definitionRequiresV2Bridge(flow, flowSubflows, { isScheduleInvocation: isScheduledTarget });
+          const isStrictlyValidated = Boolean(flowSlug && strictlyValidatedConfigSlugs.has(flowSlug));
           const shouldMarkStrict =
-            (strictHttpActivation &&
-              typeof flow.slug === 'string' &&
-              strictlyValidatedConfigSlugs.has(flow.slug)) ||
-            flowRequiresV2;
+            !isSkippedPoll &&
+            !isSkippedSchedule &&
+            isStrictlyValidated &&
+            (strictHttpActivation || flowRequiresV2);
           await publishDefinition(client, identity.orgId, identity.actorId, flow, shouldMarkStrict);
         }
         for (const flow of plan.effective_resources.flows) {

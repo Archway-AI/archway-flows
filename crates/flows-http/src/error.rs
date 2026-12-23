@@ -26,6 +26,8 @@ pub enum HttpError {
     RequestFailed,
     #[error("invalid pagination response")]
     PaginationError,
+    #[error("idempotency deduplication window exceeded")]
+    IdempotencyWindowExceeded,
 }
 
 impl HttpError {
@@ -43,6 +45,7 @@ impl HttpError {
             Self::InvalidConfig => "INVALID_CONFIG",
             Self::RequestFailed => "REQUEST_FAILED",
             Self::PaginationError => "PAGINATION_ERROR",
+            Self::IdempotencyWindowExceeded => "IDEMPOTENCY_WINDOW_EXCEEDED",
         }
     }
 }

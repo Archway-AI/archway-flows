@@ -74,6 +74,21 @@ fn response_json(
     output
 }
 
+fn check_dedupe_deadline(deadline_ms: Option<i64>) -> Result<(), ActivityError> {
+    let Some(deadline_ms) = deadline_ms else {
+        return Ok(());
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .ok_or_else(|| failure("IDEMPOTENCY_WINDOW_EXCEEDED", true))?;
+    if now_ms >= deadline_ms {
+        return Err(failure("IDEMPOTENCY_WINDOW_EXCEEDED", true));
+    }
+    Ok(())
+}
+
 impl HttpInput {
     fn validate_connect_profiles(&self) -> Result<(), ActivityError> {
         for spec in self.headers.values() {
@@ -97,16 +112,20 @@ impl HttpInput {
         client: &HttpClient,
         blobs: &dyn BlobStore,
     ) -> Result<Value, ActivityError> {
+        let deadline_ms = self.idempotency_dedupe_deadline_ms;
+        check_dedupe_deadline(deadline_ms)?;
         self.validate_connect_profiles()?;
         let method = Method::from_bytes(self.method.as_bytes())
             .map_err(|_| http_error(HttpError::InvalidConfig))?;
         let mut request = HttpRequest::new(method, self.url);
         request.headers = self.headers;
         request.side_effects = self.side_effects;
+        request.deadline_ms = deadline_ms;
         if let Some(body) = self.body {
             let body = hydrate(blobs, &self.org_id, body)
                 .await
                 .map_err(data_error)?;
+            check_dedupe_deadline(deadline_ms)?;
             if !request
                 .headers
                 .keys()
@@ -124,6 +143,7 @@ impl HttpInput {
                 ),
             });
         }
+        check_dedupe_deadline(deadline_ms)?;
 
         let legacy_link = self.connect_profile_slug.is_none()
             && self.pagination.is_none()
@@ -192,6 +212,7 @@ mod tests {
             (HttpError::SecretResolutionFailed, true),
             (HttpError::InvalidConfig, true),
             (HttpError::PaginationError, true),
+            (HttpError::IdempotencyWindowExceeded, true),
             (HttpError::Timeout, false),
             (HttpError::DnsResolutionFailed, false),
             (HttpError::RequestFailed, false),

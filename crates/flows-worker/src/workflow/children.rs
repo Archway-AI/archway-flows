@@ -718,6 +718,8 @@ fn child_error(error: ChildWorkflowExecutionError) -> &'static str {
             "LEDGER_COMPLETION_UNCONFIRMED" => return "LEDGER_COMPLETION_UNCONFIRMED",
             "GOVERNED_OUTCOME_UNKNOWN" => return "GOVERNED_OUTCOME_UNKNOWN",
             "DUPLICATE_IDEMPOTENCY_KEY" => return "DUPLICATE_IDEMPOTENCY_KEY",
+            "IDEMPOTENCY_WINDOW_EXCEEDED" => return "IDEMPOTENCY_WINDOW_EXCEEDED",
+            "FORBIDDEN_SECRET_PROFILE" => return "FORBIDDEN_SECRET_PROFILE",
             _ => {}
         }
         cause = failure.cause.as_deref();

@@ -11,6 +11,7 @@ import {
   WorkflowBridgeError,
   type DiscoveredConnectTool,
 } from '../dist/index.js';
+import { definitionRequiresV2Bridge } from '../dist/starter-http.js';
 
 test('GET /v1/connect/tools validates profile, enforces RBAC, and forwards live discovery via HttpWorkflowStarter', async () => {
   let receivedBridgeUrl = '';
@@ -2769,7 +2770,7 @@ test('discovery fails closed when unavailable, truncated, nested >8 loops, or no
   });
   assert.equal(unactivatedRes.status, 422);
 
-  // Static-key POST fails legacy worker validation too, so rollback rejects 422
+  // Explicit non_idempotent POST with null key fails legacy validator too, so rollback rejects 422
   rollbackWasPreviouslyActivated = true;
   rollbackDefUnderTest = {
     ...legacyRollbackDef,
@@ -2780,16 +2781,16 @@ test('discovery fails closed when unavailable, truncated, nested >8 loops, or no
         method: 'POST',
         url: 'https://api.example.test/legacy',
         sideEffects: 'non_idempotent',
-        idempotencyKey: 'static-legacy-key',
+        idempotencyKey: null,
       },
     ],
   };
-  const staticKeyRbRes = await rollbackApp.request('/v1/flows/legacy-rollback/publish', {
+  const nullKeyRbRes = await rollbackApp.request('/v1/flows/legacy-rollback/publish', {
     method: 'POST',
     headers: adminHeaders,
     body: JSON.stringify({ flow_version_id: 'v_legacy_1' }),
   });
-  assert.equal(staticKeyRbRes.status, 422);
+  assert.equal(nullKeyRbRes.status, 422);
 
   // Previously-activated legacy-worker-compatible version succeeds during Connect outage without stamping strict
   rollbackDefUnderTest = legacyRollbackDef;
@@ -3052,4 +3053,138 @@ test('discovery fails closed when unavailable, truncated, nested >8 loops, or no
     }),
   });
   assert.equal(mixedBatchRes.status, 200, await mixedBatchRes.clone().text());
+
+  // 40) Stage 2 mixed config batch with a V2 feature in a sibling's external subflow does NOT taint unrelated legacy flows
+  const subflowChildV2 = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'paginated-child',
+    title: 'Paginated Child',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'child_fetch',
+        type: 'http_request',
+        method: 'GET',
+        url: 'https://api.example.test/child-pages',
+        pagination: { mode: 'link_header', maxPages: 3 },
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'child_fetch' }],
+  };
+  const siblingSubflowClient = {
+    async query(sql: string, params?: unknown[]) {
+      if (sql.includes('FROM fl_flow_versions v JOIN fl_flows f') && params?.[0] === 'paginated-child' && params?.[1] === 'v_child_1') {
+        return { rows: [{ definition_json: subflowChildV2 }] };
+      }
+      return { rows: [] };
+    },
+    release() {},
+  };
+  const siblingStage2App = createApp({
+    pool: { connect: async () => siblingSubflowClient } as unknown as Pool,
+    authResolver: createStaticTokenAuthResolver({
+      editor: { orgId: 'org_stage2_sub', actorId: 'u1', orgRole: 'editor', scopes: ['flows:read', 'flows:write'] },
+    }),
+    ingressResolver: () => null,
+    internalAuthSecret: 'secret',
+    strictHttpActivation: false,
+    workflowStarter: { async startWorkflow() { throw new Error('unused'); } },
+  });
+  const siblingMixedRes = await siblingStage2App.request('/v1/config/plan', {
+    method: 'POST',
+    headers: { authorization: 'Bearer editor', 'content-type': 'application/json' },
+    body: JSON.stringify({
+      config: buildFlowsConfigEnvelope({
+        flows: [
+          stage2Def,
+          {
+            schema: 'archway.flows.definition.v1',
+            slug: 'parent-calling-v2-child',
+            title: 'Parent Calling V2 Child',
+            tenant: { connectProfileSlug: 'store-primary' },
+            trigger: { id: 'start', type: 'manual' },
+            nodes: [
+              { id: 'call_child', type: 'subflow', flowSlug: 'paginated-child', flowVersionId: 'v_child_1' },
+            ],
+            edges: [{ from: 'start', port: 'out', to: 'call_child' }],
+          },
+        ],
+      }),
+    }),
+  });
+  assert.equal(siblingMixedRes.status, 200, await siblingMixedRes.clone().text());
+
+  // 41) Noncanonical external subflow pin is canonicalized before persisting immutable flow versions
+  let savedVersionDef: Record<string, unknown> | null = null;
+  const canonClient = {
+    async query(sql: string, params?: unknown[]) {
+      if (sql.includes('FROM fl_flows WHERE slug=$1 FOR UPDATE')) {
+        return { rows: [{ id: 'f_canon', slug: 'canon-parent', title: 'Canon', description: null, status: 'draft', active_version_id: null }] };
+      }
+      if (sql.includes('FROM fl_flow_versions v JOIN fl_flows f') && params?.[0] === 'paginated-child' && params?.[1] === 'v_child_1') {
+        return { rows: [{ definition_json: subflowChildV2 }] };
+      }
+      if (sql.includes('INSERT INTO fl_flow_versions')) {
+        savedVersionDef = JSON.parse(String(params?.[3] ?? '{}')) as Record<string, unknown>;
+        return { rows: [{ id: 'v_canon_1', definition_json: savedVersionDef, content_sha256: String(params?.[4] ?? '') }] };
+      }
+      return { rows: [] };
+    },
+    release() {},
+  };
+  const canonApp = createApp({
+    pool: { connect: async () => canonClient } as unknown as Pool,
+    authResolver: createStaticTokenAuthResolver({
+      editor: { orgId: 'org_canon', actorId: 'u1', orgRole: 'editor', scopes: ['flows:read', 'flows:write'] },
+    }),
+    ingressResolver: () => null,
+    internalAuthSecret: 'secret',
+    strictHttpActivation: true,
+    workflowStarter: { async startWorkflow() { throw new Error('unused'); } },
+  });
+  const canonRes = await canonApp.request('/v1/flows/canon-parent/versions', {
+    method: 'POST',
+    headers: { authorization: 'Bearer editor', 'content-type': 'application/json' },
+    body: JSON.stringify({
+      definition: {
+        schema: 'archway.flows.definition.v1',
+        slug: 'canon-parent',
+        title: 'Canon Parent',
+        tenant: { connectProfileSlug: 'store-primary' },
+        trigger: { id: 'start', type: 'manual' },
+        nodes: [
+          { id: 'call_child', type: 'subflow', flowSlug: '', slug: ' paginated-child ', flowVersionId: ' v_child_1 ' },
+        ],
+        edges: [{ from: 'start', port: 'out', to: 'call_child' }],
+      },
+    }),
+  });
+  assert.equal(canonRes.status, 201, await canonRes.clone().text());
+  const savedSubNode = ((savedVersionDef as unknown as { nodes?: Array<Record<string, unknown>> })?.nodes ?? [])[0];
+  assert.equal(savedSubNode?.flowSlug, 'paginated-child');
+  assert.equal(savedSubNode?.flowVersionId, 'v_child_1');
+  assert.equal(Object.hasOwn(savedSubNode ?? {}, 'slug'), false);
+
+  // 42) Explicit schedule targeting manual flow with trigger.event_id routes to V2
+  const manualWithEventId = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'manual-scheduled-event-id',
+    title: 'Manual Scheduled Event ID',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'post_it',
+        type: 'http_request',
+        method: 'POST',
+        url: 'https://api.example.test/write',
+        sideEffects: 'non_idempotent',
+        idempotencyKey: { $expr: 'trigger.event_id' },
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'post_it' }],
+  };
+  assert.equal(definitionRequiresV2Bridge(manualWithEventId, {}), false);
+  assert.equal(definitionRequiresV2Bridge(manualWithEventId, {}, { isScheduleInvocation: true }), true);
 });

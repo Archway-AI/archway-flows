@@ -137,6 +137,7 @@ export interface StudioObservedNodeMetadata {
   method?: string | { $expr: string };
   url?: string | { $expr: string };
   paginationMode?: string;
+  paginationSignature?: string;
 }
 export interface StudioObservedSchemas {
   flowVersionId?: string | null;

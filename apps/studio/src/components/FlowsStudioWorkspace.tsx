@@ -267,6 +267,11 @@ export function FlowsStudioWorkspace({
   useEffect(() => {
     latestFlowRef.current = initialFlow;
     serverPinsRef.current = structuredClone(initialFlow.pinData ?? {});
+    pinnedNodeIdentityRef.current = new Map(
+      initialFlow.nodes
+        .filter(n => n.type === 'http_request' && Object.hasOwn(initialFlow.pinData ?? {}, n.id))
+        .map(n => [n.id, captureNodeObservationIdentity(n)]),
+    );
     flowRevision.current += 1;
     setDryRun(null);
     setRunSteps([]);
@@ -499,20 +504,43 @@ export function FlowsStudioWorkspace({
     }
   }, []);
 
+  const pruneStaleHttpPins = useCallback(
+    (candidate: StudioFlow): { flow: StudioFlow; prunedIds: string[] } => {
+      if (!candidate.pinData) return { flow: candidate, prunedIds: [] };
+      const prunedIds: string[] = [];
+      for (const node of candidate.nodes) {
+        if (node.type !== 'http_request' || !Object.hasOwn(candidate.pinData, node.id)) continue;
+        const recordedMeta = pinnedNodeIdentityRef.current.get(node.id);
+        const baselineNode = baselineFlow.nodes.find(entry => entry.id === node.id);
+        const refMeta = recordedMeta ?? (baselineNode ? captureNodeObservationIdentity(baselineNode) : undefined);
+        if (refMeta && !nodeIdentityMatches(node, refMeta)) {
+          prunedIds.push(node.id);
+        }
+      }
+      if (prunedIds.length === 0) return { flow: candidate, prunedIds };
+      for (const id of prunedIds) {
+        pinnedNodeIdentityRef.current.delete(id);
+      }
+      return { flow: pruneSuppressedFlowPins(candidate, prunedIds), prunedIds };
+    },
+    [baselineFlow],
+  );
+
   const sanitizeFlowPinsForPersistence = useCallback(
     (candidate: StudioFlow): { flow: StudioFlow; suppressedNodeIds: Set<string> } => {
-      const merged = mergeLocalObservedSchemas(candidate, recordedRunSteps, serverObservedSchemas, {
+      const { flow: afterLocalPrune, prunedIds } = pruneStaleHttpPins(candidate);
+      const merged = mergeLocalObservedSchemas(afterLocalPrune, recordedRunSteps, serverObservedSchemas, {
         baselineFlow,
         runFlowVersionId: runStepsVersionId,
         currentFlowVersionId,
       });
-      const suppressed = merged.suppressedPinNodeIds ?? [];
+      const suppressed = [...new Set([...prunedIds, ...(merged.suppressedPinNodeIds ?? [])])];
       return {
-        flow: pruneSuppressedFlowPins(candidate, suppressed),
+        flow: pruneSuppressedFlowPins(afterLocalPrune, suppressed),
         suppressedNodeIds: new Set(suppressed),
       };
     },
-    [baselineFlow, currentFlowVersionId, recordedRunSteps, runStepsVersionId, serverObservedSchemas],
+    [baselineFlow, currentFlowVersionId, pruneStaleHttpPins, recordedRunSteps, runStepsVersionId, serverObservedSchemas],
   );
 
   const syncPinsToServer = useCallback(
@@ -807,11 +835,33 @@ export function FlowsStudioWorkspace({
       }
       const saveKey = `${startSlug}:${nodeId}`;
       const snapshotPayload = payload === null ? null : structuredClone(payload);
+      const startNode = latestFlowRef.current.nodes.find(node => node.id === nodeId);
+      const capturedStartIdentity =
+        snapshotPayload !== null && startNode?.type === 'http_request'
+          ? captureNodeObservationIdentity(startNode)
+          : null;
       const previous = pinQueueByNodeRef.current.get(saveKey) ?? Promise.resolve();
       const queued = previous
         .catch(() => {})
         .then(async () => {
           await dataSource.setPinData?.(startSlug, nodeId, snapshotPayload);
+          const currentAfterWrite = latestFlowRef.current;
+          const nodeAfterWrite = currentAfterWrite.nodes.find(node => node.id === nodeId);
+          const identityDriftedDuringWrite =
+            capturedStartIdentity !== null &&
+            (currentAfterWrite.slug !== startSlug ||
+              !nodeAfterWrite ||
+              !nodeIdentityMatches(nodeAfterWrite, capturedStartIdentity));
+          if (identityDriftedDuringWrite) {
+            await dataSource.setPinData?.(startSlug, nodeId, null).catch(() => {});
+            delete serverPinsRef.current[nodeId];
+            pinnedNodeIdentityRef.current.delete(nodeId);
+            setServerObservedSchemas(null);
+            observedRequestSeqRef.current += 1;
+            setObservedRefreshToken(value => value + 1);
+            setStatusMessage(`Discarded stale fixture for ${nodeId} because the HTTP node changed while saving.`);
+            return;
+          }
           if (snapshotPayload === null) {
             delete serverPinsRef.current[nodeId];
             pinnedNodeIdentityRef.current.delete(nodeId);
@@ -823,9 +873,8 @@ export function FlowsStudioWorkspace({
               writable: true,
               configurable: true,
             });
-            const pinnedNode = latestFlowRef.current.nodes.find(node => node.id === nodeId);
-            if (pinnedNode?.type === 'http_request') {
-              pinnedNodeIdentityRef.current.set(nodeId, captureNodeObservationIdentity(pinnedNode));
+            if (capturedStartIdentity !== null) {
+              pinnedNodeIdentityRef.current.set(nodeId, capturedStartIdentity);
             }
           }
           observedRequestSeqRef.current += 1;
@@ -921,7 +970,7 @@ export function FlowsStudioWorkspace({
       setErrorMessage('Refused Copilot draft that failed Studio validation.');
       return;
     }
-    const laidOut = applyAutoLayoutToFlow(nextFlow);
+    const laidOut = pruneStaleHttpPins(applyAutoLayoutToFlow(nextFlow)).flow;
     commitFlow(laidOut);
     setCopilotOpen(false);
     updateTab('editor');
@@ -1014,7 +1063,7 @@ export function FlowsStudioWorkspace({
           throw new Error('Flow JSON tenant.connectProfileSlug must be a string.');
         }
       }
-      const nextFlow = parsed as unknown as StudioFlow;
+      const nextFlow = pruneStaleHttpPins(parsed as unknown as StudioFlow).flow;
       commitFlow(nextFlow);
       setStatusMessage('Applied JSON changes to canvas.');
     } catch (reason) {
@@ -1042,26 +1091,11 @@ export function FlowsStudioWorkspace({
     if (isSelectedTrigger) {
       commitFlow({ ...flow, trigger: updated });
     } else {
-      let nextPinData = flow.pinData;
-      if (updated.type === 'http_request' && nextPinData && Object.hasOwn(nextPinData, updated.id)) {
-        const recordedMeta = pinnedNodeIdentityRef.current.get(updated.id);
-        const baselineNode = baselineFlow.nodes.find(entry => entry.id === updated.id);
-        const refMeta = recordedMeta ?? (baselineNode ? captureNodeObservationIdentity(baselineNode) : undefined);
-        if (refMeta && !nodeIdentityMatches(updated, refMeta)) {
-          const pruned = pruneSuppressedFlowPins(flow, [updated.id]);
-          nextPinData = pruned.pinData;
-          pinnedNodeIdentityRef.current.delete(updated.id);
-        }
-      }
-      const nextFlow: StudioFlow = {
+      const candidateFlow: StudioFlow = {
         ...flow,
         nodes: flow.nodes.map(entry => (entry.id === updated.id ? updated : entry)),
-        ...(nextPinData !== undefined ? { pinData: nextPinData } : {}),
       };
-      if (nextPinData === undefined && 'pinData' in nextFlow) {
-        delete nextFlow.pinData;
-      }
-      commitFlow(nextFlow);
+      commitFlow(pruneStaleHttpPins(candidateFlow).flow);
     }
   }
 

@@ -955,8 +955,9 @@ async fn wave5_3_durable_polling_schedules_and_human_signal_resume() -> TestResu
         )
         .await?;
 
-    // Fresh legacy execution with structured pagination fails closed with INVALID_CONFIG and replays cleanly
-    let fresh_legacy_pag_id = format!("legacy-pag-reject-{}", Uuid::new_v4());
+    // Fresh legacy execution with structured pagination preserves origin/main single-page
+    // behavior with ZERO new patch markers (safe for mixed old/new worker handoff) and replays cleanly.
+    let fresh_legacy_pag_id = format!("legacy-pag-compat-{}", Uuid::new_v4());
     let fresh_legacy_pag_input: FlowRunInput = serde_json::from_value(json!({
         "org_id": ORG,
         "flow_slug": "legacy-pag-flow",
@@ -978,26 +979,20 @@ async fn wave5_3_durable_polling_schedules_and_human_signal_resume() -> TestResu
         DEADLINE,
         fresh_legacy_pag_handle.get_result(Default::default()),
     )
-    .await?;
-    assert!(
-        fresh_legacy_pag_res
-            .as_ref()
-            .err()
-            .is_some_and(|e| e.to_string().contains("INVALID_CONFIG")),
-        "expected INVALID_CONFIG for fresh legacy structured pagination, got {fresh_legacy_pag_res:?}"
-    );
+    .await??;
+    assert_eq!(fresh_legacy_pag_res["status"], "succeeded");
     let fresh_legacy_pag_events = fresh_legacy_pag_handle
         .fetch_history(Default::default())
         .into_events()
         .await?;
     assert!(
-        fresh_legacy_pag_events.iter().any(|e| {
+        !fresh_legacy_pag_events.iter().any(|e| {
             matches!(&e.attributes, Some(Attributes::MarkerRecordedEventAttributes(m))
                 if m.details.values().any(|p| p.payloads.iter().any(|pl| {
                     std::str::from_utf8(&pl.data).is_ok_and(|s| s.contains("flows-legacy-pagination-reject-v1"))
                 })))
         }),
-        "fresh legacy structured pagination must record flows-legacy-pagination-reject-v1 marker"
+        "legacy FlowRun must not record unmatched pagination patch markers on the legacy queue"
     );
     replayer
         .replay_workflow(
@@ -2464,6 +2459,58 @@ async fn wave5_3_durable_polling_schedules_and_human_signal_resume() -> TestResu
         fallback_wf.task_queue(),
         task_queue,
         "unversioned legacy-only definition must not be installed as strict FlowRunV2"
+    );
+
+    // Bridge rejects V2 starts with missing external subflow snapshots BEFORE calling Temporal start_workflow
+    let missing_sub_wf_id = format!("missing-sub-{}", Uuid::new_v4());
+    let missing_sub_body = serde_json::to_vec(&json!({
+        "workflowId": missing_sub_wf_id,
+        "orgId": ORG,
+        "flowSlug": "parent-missing-sub",
+        "flowVersionId": "v1",
+        "runRecordId": missing_sub_wf_id,
+        "definition": {
+            "schema": "archway.flows.definition.v1",
+            "slug": "parent-missing-sub",
+            "title": "Parent Missing Sub",
+            "tenant": {"connectProfileSlug": "store-primary"},
+            "trigger": {"id": "start", "type": "manual"},
+            "nodes": [{
+                "id": "call_sub",
+                "type": "subflow",
+                "flowSlug": "",
+                "slug": "missing-child",
+                "flowVersionId": " v1 "
+            }],
+            "edges": [{"from": "start", "port": "out", "to": "call_sub"}]
+        },
+        "event": {"type": "manual"},
+        "subflows": {}
+    }))?;
+    let missing_sub_res = req_client
+        .post(format!("http://{}/workflows/start", worker.addr))
+        .header("content-type", "application/json")
+        .header("x-archway-org-id", ORG)
+        .header(
+            "x-archway-internal-signature",
+            sign_internal_request(
+                BRIDGE_SECRET,
+                "POST",
+                "/workflows/start",
+                &missing_sub_body,
+                unix_secs_now(),
+            ),
+        )
+        .body(missing_sub_body)
+        .send()
+        .await?;
+    assert_eq!(missing_sub_res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        missing_sub_res
+            .headers()
+            .get("x-archway-workflow-not-started")
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
     );
 
     // Forwarded distinct literal loop.item.id combined with dynamic trigger.reqId succeeds in subflow,

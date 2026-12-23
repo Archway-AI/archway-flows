@@ -141,15 +141,30 @@ export function NodeInspector({
     : null;
   const activeCodeInputError = codeInputView?.error ?? '';
 
-  const match = useMemo(
-    () =>
-      palette.find(
+  const match = useMemo(() => {
+    if (typeof node.tool === 'string') {
+      const liveExact = palette.find(
         item =>
-          (typeof node.tool === 'string' && item.toolName === node.tool) ||
-          (item.type === node.type && (!item.schemaHash || item.schemaHash === node.schemaHash)),
-      ),
-    [palette, node.tool, node.type, node.schemaHash],
-  );
+          item.id.startsWith('connect:') &&
+          item.toolName === node.tool &&
+          typeof node.schemaHash === 'string' &&
+          item.schemaHash === node.schemaHash,
+      );
+      if (liveExact) return liveExact;
+      const anyExact = palette.find(
+        item =>
+          item.toolName === node.tool &&
+          typeof node.schemaHash === 'string' &&
+          item.schemaHash === node.schemaHash,
+      );
+      if (anyExact) return anyExact;
+      const byTool = palette.find(item => item.toolName === node.tool);
+      if (byTool) return byTool;
+    }
+    return palette.find(
+      item => item.type === node.type && (!item.schemaHash || item.schemaHash === node.schemaHash),
+    );
+  }, [palette, node.tool, node.type, node.schemaHash]);
 
   const expressionPaths = useMemo(
     () => computeUpstreamPaths(flow, node.id, manifests, runSteps, connectTools, observedSchemas),
@@ -1574,7 +1589,7 @@ export function NodeInspector({
         <section className="studio-inspector-section">
           <h3>Parameters</h3>
           <SchemaForm
-            key={node.id}
+            key={`${node.id}:${typeof node.tool === 'string' ? node.tool : ''}:${typeof node.schemaHash === 'string' ? node.schemaHash : ''}`}
             label="Arguments"
             expressionPaths={expressionPaths}
             allowedIds={allowedIds}

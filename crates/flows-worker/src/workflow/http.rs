@@ -1,7 +1,4 @@
-use super::{
-    Execution, LEGACY_PAGINATION_REJECT_V1_PATCH, Output, State, Step, StepResult,
-    step::idempotency_key, template,
-};
+use super::{Execution, Output, State, Step, StepResult, step::idempotency_key, template};
 use crate::{
     activities::{FlowActivities, HttpInput},
     secrets::parse_connect_secret_ref,
@@ -14,22 +11,6 @@ use flows_kernel::{
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-
-fn has_active_structured_pagination(extra: &serde_json::Map<String, Value>) -> bool {
-    let Some(pag) = extra.get("pagination") else {
-        return false;
-    };
-    if pag.is_null() {
-        return false;
-    }
-    if let Some(obj) = pag.as_object()
-        && obj.len() == 1
-        && obj.get("mode").and_then(Value::as_str) == Some("none")
-    {
-        return false;
-    }
-    true
-}
 
 fn parse_pagination(
     extra: &serde_json::Map<String, Value>,
@@ -70,26 +51,16 @@ fn prepare_request(
     org_id: &str,
     connect_profile_slug: &str,
     strict_http: bool,
-    reject_legacy_pagination: bool,
     node: &NodeSpec,
     data: &Value,
 ) -> StepResult<HttpInput> {
-    prepare_request_with_identity(
-        org_id,
-        connect_profile_slug,
-        strict_http,
-        reject_legacy_pagination,
-        None,
-        node,
-        data,
-    )
+    prepare_request_with_identity(org_id, connect_profile_slug, strict_http, None, node, data)
 }
 
 pub(super) fn prepare_request_with_identity(
     org_id: &str,
     connect_profile_slug: &str,
     strict_http: bool,
-    reject_legacy_pagination: bool,
     trigger_identity: Option<&TriggerIdentityContext>,
     node: &NodeSpec,
     data: &Value,
@@ -201,9 +172,6 @@ pub(super) fn prepare_request_with_identity(
         }
         (paginate, pagination, max_pages)
     } else {
-        if reject_legacy_pagination && has_active_structured_pagination(extra) {
-            return Err("INVALID_CONFIG");
-        }
         let paginate = extra
             .get("paginate")
             .map(|value| value.as_bool().ok_or("INVALID_CONFIG"))
@@ -251,18 +219,10 @@ impl<W: State> Execution<'_, W> {
                 flow.http_dedupe_deadline_ms,
             )
         });
-        let has_legacy_pagination = !strict_http
-            && matches!(
-                &node.kind,
-                NodeKind::HttpRequest { extra, .. } if has_active_structured_pagination(extra)
-            );
-        let reject_legacy_pagination =
-            has_legacy_pagination && self.ctx.patched(LEGACY_PAGINATION_REJECT_V1_PATCH);
         let mut request = prepare_request_with_identity(
             &self.run.org_id,
             self.graph.profile,
             strict_http,
-            reject_legacy_pagination,
             trigger_identity.as_ref(),
             node,
             data,
@@ -297,7 +257,7 @@ impl<W: State> Execution<'_, W> {
                 Some(super::http_dedupe_sha256_hex(&[&qualified, key]));
             request.idempotency_dedupe_owner = Some(super::http_dedupe_sha256_hex(&[
                 info.workflow_id(),
-                info.first_execution_run_id(),
+                info.run_id(),
                 &step_instance,
                 &node.id,
             ]));
@@ -380,8 +340,7 @@ mod tests {
                     1
                 );
                 if spec["type"] == "http_request" {
-                    let input =
-                        prepare_request("org", "primary", true, false, &node, &data).unwrap();
+                    let input = prepare_request("org", "primary", true, &node, &data).unwrap();
                     assert_eq!(input.side_effects, Some(SideEffects::NonIdempotent));
                     assert_eq!(json!(input.headers)["idempotency-key"], "once");
                 }
@@ -405,11 +364,11 @@ mod tests {
         .unwrap();
         let mut data = json!({"trigger":{"url":"https://example.test", "account":"test"}});
         assert_eq!(
-            prepare_request("org", "primary", true, false, &node, &data).err(),
+            prepare_request("org", "primary", true, &node, &data).err(),
             Some("MISSING_IDEMPOTENCY_KEY")
         );
         data["trigger"]["id"] = json!("once");
-        let input = prepare_request("org", "primary", true, false, &node, &data).unwrap();
+        let input = prepare_request("org", "primary", true, &node, &data).unwrap();
         assert_eq!(input.method, "POST");
         assert_eq!(input.side_effects, Some(SideEffects::NonIdempotent));
         assert_eq!(
@@ -450,7 +409,7 @@ mod tests {
             }
         }))
         .unwrap();
-        let input = prepare_request("org", "primary", true, false, &ok_node, &data).unwrap();
+        let input = prepare_request("org", "primary", true, &ok_node, &data).unwrap();
         assert_eq!(input.connect_profile_slug.as_deref(), Some("primary"));
         assert_eq!(input.max_pages, Some(4));
         assert!(matches!(
@@ -459,7 +418,7 @@ mod tests {
         ));
 
         assert_eq!(
-            prepare_request("org", "other-profile", true, false, &ok_node, &data).err(),
+            prepare_request("org", "other-profile", true, &ok_node, &data).err(),
             Some("FORBIDDEN_SECRET_PROFILE")
         );
 
@@ -478,7 +437,6 @@ mod tests {
                 "org",
                 "primary",
                 true,
-                false,
                 &post_paginated,
                 &json!({"trigger":{"id":"k1"}})
             )
@@ -486,11 +444,10 @@ mod tests {
             Some("INVALID_CONFIG")
         );
 
-        // Historical unpatched replay preserves pre-deploy behavior (ignores pagination)
+        // Legacy FlowRun preserves pre-deploy behavior (ignores pagination) with zero patch markers
         let historical_replay = prepare_request(
             "org",
             "primary",
-            false,
             false,
             &post_paginated,
             &json!({"trigger":{"id":"k1"}}),
@@ -499,20 +456,6 @@ mod tests {
         assert_eq!(historical_replay.connect_profile_slug, None);
         assert_eq!(historical_replay.pagination, None);
         assert_eq!(historical_replay.max_pages, None);
-
-        // Newly executing patched legacy ticks fail closed on structured pagination
-        assert_eq!(
-            prepare_request(
-                "org",
-                "primary",
-                false,
-                true,
-                &post_paginated,
-                &json!({"trigger":{"id":"k1"}}),
-            )
-            .err(),
-            Some("INVALID_CONFIG")
-        );
 
         let legacy_post: NodeSpec = serde_json::from_value(json!({
             "id": "legacy_post",
@@ -527,7 +470,6 @@ mod tests {
             "org",
             "primary",
             false,
-            true,
             &legacy_post,
             &json!({"trigger":{"id":"k1"}}),
         )
@@ -546,7 +488,7 @@ mod tests {
             }))
             .unwrap();
             assert_eq!(
-                prepare_request("org", "primary", false, false, &bad_legacy, &data).err(),
+                prepare_request("org", "primary", false, &bad_legacy, &data).err(),
                 Some("INVALID_CONFIG")
             );
         }
@@ -561,15 +503,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            prepare_request(
-                "org",
-                "primary",
-                false,
-                false,
-                &bad_body_and_paginate,
-                &data
-            )
-            .err(),
+            prepare_request("org", "primary", false, &bad_body_and_paginate, &data).err(),
             Some("INVALID_EXPRESSION")
         );
 
@@ -581,7 +515,7 @@ mod tests {
             "pagination": { "mode": "link_header" }
         }))
         .unwrap();
-        assert!(prepare_request("org", "primary", true, false, &head_link, &data).is_ok());
+        assert!(prepare_request("org", "primary", true, &head_link, &data).is_ok());
 
         for bad_head_pag in [
             json!({"mode": "json_cursor", "cursorPath": "next", "queryParam": "cursor"}),
@@ -596,7 +530,7 @@ mod tests {
             }))
             .unwrap();
             assert_eq!(
-                prepare_request("org", "primary", true, false, &head_bad, &data).err(),
+                prepare_request("org", "primary", true, &head_bad, &data).err(),
                 Some("INVALID_CONFIG")
             );
         }
@@ -611,7 +545,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            prepare_request("org", "primary", true, false, &conflict, &data).err(),
+            prepare_request("org", "primary", true, &conflict, &data).err(),
             Some("INVALID_CONFIG")
         );
 
@@ -629,7 +563,6 @@ mod tests {
             "org",
             "primary",
             true,
-            false,
             &override_header,
             &json!({"trigger": {"id": "evt_dynamic"}}),
         )
@@ -641,7 +574,6 @@ mod tests {
         let legacy_preserved = prepare_request(
             "org",
             "primary",
-            false,
             false,
             &override_header,
             &json!({"trigger": {"id": "evt_dynamic"}}),
@@ -666,7 +598,6 @@ mod tests {
                 "org",
                 "primary",
                 true,
-                false,
                 &scheduled_form_key,
                 &json!({"trigger": {"type": "schedule", "scheduleId": "nightly", "executionId": "sched:org:flow:nightly-1"}}),
             )
@@ -689,7 +620,6 @@ mod tests {
                 "org",
                 "primary",
                 true,
-                false,
                 &partial_unresolved_key,
                 &json!({"trigger": {"type": "schedule", "scheduleId": "nightly", "executionId": "sched:org:flow:nightly-1"}}),
             )
@@ -712,7 +642,6 @@ mod tests {
                 "org",
                 "primary",
                 true,
-                false,
                 &coalesce_unused_loop,
                 &json!({"trigger": {"id": "evt-01"}, "loop": {"item": {"id": "item-1"}, "index": 0}}),
             )
@@ -735,7 +664,6 @@ mod tests {
                 "org",
                 "primary",
                 true,
-                false,
                 &null_step_key,
                 &json!({"trigger": {"id": "evt-01"}, "loop": {"item": {"id": "item-1"}, "index": 0}, "steps": {"lookup": {"output": {"id": null}}}}),
             )
@@ -749,7 +677,6 @@ mod tests {
                 "org",
                 "primary",
                 true,
-                false,
                 &null_step_key,
                 &json!({"trigger": {"id": "evt-01"}, "loop": {"item": {"id": "item-1"}, "index": 0}, "steps": {"lookup": {"output": {"id": "const-1"}}}}),
             )
@@ -771,7 +698,6 @@ mod tests {
             "org",
             "primary",
             true,
-            false,
             &len_key_node,
             &json!({"trigger": {"event_id": "evt-9", "items": ["a", "b"]}}),
         )
@@ -791,7 +717,6 @@ mod tests {
                 "org",
                 "primary",
                 true,
-                false,
                 &len_only_node,
                 &json!({"trigger": {"items": ["a", "b"]}}),
             )
@@ -812,7 +737,6 @@ mod tests {
             "org",
             "primary",
             true,
-            false,
             &coalesced_sched_key,
             &json!({"trigger": {"type": "schedule", "scheduleId": "nightly", "executionId": "sched:org:flow:nightly-1"}}),
         )
@@ -822,7 +746,7 @@ mod tests {
             "slug:post_sched_ok:sched:org:flow:nightly-1"
         );
 
-        let structured_legacy_reject: NodeSpec = serde_json::from_value(json!({
+        let structured_legacy_ok: NodeSpec = serde_json::from_value(json!({
             "id": "pag_legacy",
             "type": "http_request",
             "method": "GET",
@@ -830,28 +754,6 @@ mod tests {
             "pagination": {"mode": "link_header"}
         }))
         .unwrap();
-        assert!(
-            prepare_request(
-                "org",
-                "primary",
-                false,
-                false,
-                &structured_legacy_reject,
-                &data
-            )
-            .is_ok()
-        );
-        assert_eq!(
-            prepare_request(
-                "org",
-                "primary",
-                false,
-                true,
-                &structured_legacy_reject,
-                &data
-            )
-            .err(),
-            Some("INVALID_CONFIG")
-        );
+        assert!(prepare_request("org", "primary", false, &structured_legacy_ok, &data).is_ok());
     }
 }

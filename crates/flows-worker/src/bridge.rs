@@ -322,7 +322,13 @@ async fn start_workflow(
     let requires_v2 =
         crate::workflow::definition_requires_v2_worker(&req.definition, &req.subflows);
     let use_v2 = force_v2 || requires_v2 || req.strict_http_v1 == Some(true);
-    let strict_http = use_v2;
+    if use_v2 && has_missing_external_subflow_snapshots(&req.definition, &req.subflows) {
+        return Err(status_err_with_header(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "x-archway-workflow-not-started",
+            "1",
+        ));
+    }
     let target_queue = if use_v2 {
         bridge.v2_task_queue()
     } else {
@@ -347,7 +353,7 @@ async fn start_workflow(
         org_runner_queues: bridge.runner_queues(&org_id),
         inline_js_code: None,
         strict_trigger_validation: Some(true),
-        strict_http_v1: Some(strict_http),
+        strict_http_v1: use_v2.then_some(true),
         trigger_identity: None,
         http_key_scope: None,
         http_dedupe_run_scope: None,
@@ -431,6 +437,86 @@ async fn start_workflow(
             .map_err(|_| started_err(StatusCode::GATEWAY_TIMEOUT))?,
         None => finish.await,
     }
+}
+
+fn has_missing_external_subflow_snapshots(
+    definition: &Value,
+    subflows: &BTreeMap<String, Value>,
+) -> bool {
+    fn check_def(
+        def: &Value,
+        subflows: &BTreeMap<String, Value>,
+        depth: usize,
+        visited_pins: &mut std::collections::BTreeSet<String>,
+    ) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let mut stack: Vec<&Value> = Vec::new();
+        if let Some(nodes) = def.get("nodes").and_then(Value::as_array) {
+            stack.extend(nodes);
+        }
+        let mut steps = 0usize;
+        while let Some(node) = stack.pop() {
+            steps += 1;
+            if steps > 10_000 {
+                return true;
+            }
+            let Some(obj) = node.as_object() else {
+                continue;
+            };
+            match obj.get("type").and_then(Value::as_str) {
+                Some("for_each") => {
+                    if let Some(body) = obj.get("body") {
+                        if let Some(arr) = body.as_array() {
+                            stack.extend(arr);
+                        } else if let Some(nodes) = body.get("nodes").and_then(Value::as_array) {
+                            stack.extend(nodes);
+                        }
+                    }
+                }
+                Some("subflow") => {
+                    if let Some(inline) = obj.get("definition").filter(|v| v.is_object()) {
+                        if check_def(inline, subflows, depth + 1, visited_pins) {
+                            return true;
+                        }
+                        continue;
+                    }
+                    let slug = obj
+                        .get("flowSlug")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            obj.get("slug")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        });
+                    let version = obj
+                        .get("flowVersionId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let (Some(slug), Some(version)) = (slug, version) {
+                        let pin = format!("{slug}:{version}");
+                        let Some(snapshot) = subflows.get(&pin) else {
+                            return true;
+                        };
+                        if visited_pins.insert(pin)
+                            && check_def(snapshot, subflows, depth + 1, visited_pins)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+    let mut visited = std::collections::BTreeSet::new();
+    check_def(definition, subflows, 0, &mut visited)
 }
 
 fn definition_has_respond_node(definition: &Value) -> bool {

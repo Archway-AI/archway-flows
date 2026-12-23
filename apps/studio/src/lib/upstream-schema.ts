@@ -216,6 +216,15 @@ export interface ObservedSchemaFilterOptions {
   currentFlowVersionId?: string | null;
 }
 
+function canonicalizeStableValue(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalizeStableValue).join(',')}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalizeStableValue(v)}`).join(',')}}`;
+}
+
 function nodeHttpPaginationMode(node: Record<string, unknown>): string {
   if (node.paginate === true) return 'link_header';
   if (node.pagination && typeof node.pagination === 'object' && !Array.isArray(node.pagination)) {
@@ -223,6 +232,18 @@ function nodeHttpPaginationMode(node: Record<string, unknown>): string {
     return typeof mode === 'string' ? mode : 'none';
   }
   return 'none';
+}
+
+function nodeHttpPaginationSignature(node: Record<string, unknown>): string {
+  if (node.paginate === true) return canonicalizeStableValue({ mode: 'link_header', legacy: true });
+  if (node.pagination && typeof node.pagination === 'object' && !Array.isArray(node.pagination)) {
+    const p = node.pagination as Record<string, unknown>;
+    if (p.mode === 'none' && Object.keys(p).filter(k => p[k] !== undefined).length === 1) {
+      return canonicalizeStableValue({ mode: 'none' });
+    }
+    return canonicalizeStableValue(p);
+  }
+  return canonicalizeStableValue({ mode: 'none' });
 }
 
 function normalizeHttpMethodIdentity(method: unknown): string {
@@ -243,9 +264,26 @@ function normalizeHttpUrlIdentity(url: unknown): string {
   return 'none';
 }
 
+function captureHttpValueField(value: unknown): string | { $expr: string } | undefined {
+  if (typeof value === 'string') return value;
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const expr = (value as Record<string, unknown>).$expr;
+    if (typeof expr === 'string') return { $expr: expr };
+  }
+  return undefined;
+}
+
 function nodesMatchObservationIdentity(
   current: Record<string, unknown>,
-  reference: { type: string; tool?: string; schemaHash?: string; method?: unknown; url?: unknown; paginationMode?: string },
+  reference: {
+    type: string;
+    tool?: string;
+    schemaHash?: string;
+    method?: unknown;
+    url?: unknown;
+    paginationMode?: string;
+    paginationSignature?: string;
+  },
 ): boolean {
   if (current.type !== reference.type) return false;
   const curTool = typeof current.tool === 'string' ? current.tool : undefined;
@@ -262,7 +300,11 @@ function nodesMatchObservationIdentity(
       return false;
     }
   }
-  if (reference.paginationMode !== undefined && nodeHttpPaginationMode(current) !== reference.paginationMode) {
+  if (reference.paginationSignature !== undefined) {
+    if (nodeHttpPaginationSignature(current) !== reference.paginationSignature) {
+      return false;
+    }
+  } else if (reference.paginationMode !== undefined && nodeHttpPaginationMode(current) !== reference.paginationMode) {
     return false;
   }
   return true;
@@ -337,13 +379,20 @@ export function filterCompatibleRecordedSteps(
 }
 
 export function captureNodeObservationIdentity(node: StudioNode): StudioObservedNodeMetadata {
+  const method = captureHttpValueField(node.method);
+  const url = captureHttpValueField(node.url);
   return {
     type: node.type,
     ...(typeof node.tool === 'string' ? { tool: node.tool } : {}),
     ...(typeof node.schemaHash === 'string' ? { schemaHash: node.schemaHash } : {}),
-    ...(typeof node.method === 'string' ? { method: node.method } : {}),
-    ...(typeof node.url === 'string' ? { url: node.url } : {}),
-    ...(node.type === 'http_request' ? { paginationMode: nodeHttpPaginationMode(node) } : {}),
+    ...(method !== undefined ? { method } : {}),
+    ...(url !== undefined ? { url } : {}),
+    ...(node.type === 'http_request'
+      ? {
+          paginationMode: nodeHttpPaginationMode(node),
+          paginationSignature: nodeHttpPaginationSignature(node),
+        }
+      : {}),
   };
 }
 
@@ -394,14 +443,7 @@ export function isNodePinEligible(
       : undefined;
   const baseMismatch =
     baseNode !== undefined &&
-    !nodesMatchObservationIdentity(node, {
-      type: baseNode.type,
-      tool: typeof baseNode.tool === 'string' ? baseNode.tool : undefined,
-      schemaHash: typeof baseNode.schemaHash === 'string' ? baseNode.schemaHash : undefined,
-      method: baseNode.method,
-      url: baseNode.url,
-      paginationMode: nodeHttpPaginationMode(baseNode),
-    });
+    !nodesMatchObservationIdentity(node, captureNodeObservationIdentity(baseNode));
   const serverRef =
     options?.serverNodeMeta && Object.hasOwn(options.serverNodeMeta, node.id)
       ? options.serverNodeMeta[node.id]

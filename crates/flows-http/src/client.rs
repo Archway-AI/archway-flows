@@ -176,6 +176,7 @@ pub struct HttpRequest {
     pub headers: BTreeMap<String, HeaderValueSpec>,
     pub body: Option<Bytes>,
     pub side_effects: Option<SideEffects>,
+    pub deadline_ms: Option<i64>,
 }
 
 impl HttpRequest {
@@ -186,6 +187,7 @@ impl HttpRequest {
             headers: BTreeMap::new(),
             body: None,
             side_effects: None,
+            deadline_ms: None,
         }
     }
 
@@ -279,6 +281,22 @@ struct PendingRequest {
     body: Option<Bytes>,
     side_effects: SideEffects,
     scrubber: SecretScrubber,
+    deadline_ms: Option<i64>,
+}
+
+fn remaining_dedupe_window(deadline_ms: Option<i64>) -> Result<Option<Duration>, HttpError> {
+    let Some(deadline_ms) = deadline_ms else {
+        return Ok(None);
+    };
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .ok_or(HttpError::IdempotencyWindowExceeded)?;
+    if now_ms >= deadline_ms {
+        return Err(HttpError::IdempotencyWindowExceeded);
+    }
+    Ok(Some(Duration::from_millis((deadline_ms - now_ms) as u64)))
 }
 
 enum Follow {
@@ -439,7 +457,10 @@ impl HttpClient {
         {
             return Err(HttpError::InvalidConfig);
         }
+        let deadline_ms = request.deadline_ms;
+        remaining_dedupe_window(deadline_ms)?;
         let target = self.target(&request.url).await?;
+        remaining_dedupe_window(deadline_ms)?;
         let side_effects = request.effective_side_effects();
         let mut headers = HeaderMap::new();
         let mut scrubber = SecretScrubber::new();
@@ -454,6 +475,7 @@ impl HttpClient {
             let value = self
                 .header(org_id, spec, &target.host, &mut scrubber)
                 .await?;
+            remaining_dedupe_window(deadline_ms)?;
             headers
                 .try_insert(name, value)
                 .map_err(|_| HttpError::InvalidConfig)?;
@@ -465,6 +487,7 @@ impl HttpClient {
             body: request.body,
             side_effects,
             scrubber,
+            deadline_ms,
         })
     }
 
@@ -556,8 +579,12 @@ impl HttpClient {
             Some(limit) => limit,
             None => self.config.max_pages,
         };
+        let deadline_ms = request.deadline_ms;
+        let dedupe_remaining = remaining_dedupe_window(deadline_ms)?;
+        let budget = Duration::from_millis(self.config.max_total_ms);
+        let effective_budget = dedupe_remaining.map_or(budget, |rem| budget.min(rem));
         let deadline = Instant::now()
-            .checked_add(Duration::from_millis(self.config.max_total_ms))
+            .checked_add(effective_budget)
             .ok_or(HttpError::InvalidConfig)?;
         timeout_at(
             deadline,
@@ -571,7 +598,13 @@ impl HttpClient {
             ),
         )
         .await
-        .map_err(|_| HttpError::Timeout)?
+        .map_err(|_| {
+            if remaining_dedupe_window(deadline_ms).is_err() {
+                HttpError::IdempotencyWindowExceeded
+            } else {
+                HttpError::Timeout
+            }
+        })?
     }
 
     async fn paginate(
@@ -632,13 +665,14 @@ impl HttpClient {
     fn build_unpooled_hop_client(
         &self,
         target: &ValidatedTarget,
+        hop_timeout: Duration,
     ) -> Result<reqwest::Client, HttpError> {
         Ok(reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .tls_backend_preconfigured((*self.tls).clone())
             .no_proxy()
-            .timeout(self.timeout())
+            .timeout(hop_timeout)
             .resolve_to_addrs(&target.host, &target.pinned_addrs)
             .build()?)
     }
@@ -652,18 +686,32 @@ impl HttpClient {
         let mut redirects = 0;
         let mut retries = 0;
         loop {
+            let dedupe_rem = remaining_dedupe_window(pending.deadline_ms)?;
+            let hop_timeout =
+                dedupe_rem.map_or_else(|| self.timeout(), |rem| self.timeout().min(rem));
             let target = &pending.target;
-            let client = self.build_unpooled_hop_client(target)?;
+            let client = self.build_unpooled_hop_client(target, hop_timeout)?;
             let mut request = client
                 .request(pending.method.clone(), target.url.clone())
                 .headers(pending.headers.clone());
             if let Some(body) = &pending.body {
                 request = request.body(body.clone());
             }
+            remaining_dedupe_window(pending.deadline_ms)?;
             if Instant::now() >= deadline {
-                return Err(HttpError::Timeout);
+                return Err(if remaining_dedupe_window(pending.deadline_ms).is_err() {
+                    HttpError::IdempotencyWindowExceeded
+                } else {
+                    HttpError::Timeout
+                });
             }
-            let mut response = request.send().await?;
+            let mut response = request.send().await.map_err(|err| {
+                if err.is_timeout() && remaining_dedupe_window(pending.deadline_ms).is_err() {
+                    HttpError::IdempotencyWindowExceeded
+                } else {
+                    HttpError::from(err)
+                }
+            })?;
             let status = response.status();
             let limit = self.config.max_response_bytes.min(*remaining);
             let body = read_body(&mut response, limit).await?;
@@ -1387,6 +1435,7 @@ mod tests {
             body: Some(Bytes::from_static(b"private")),
             side_effects,
             scrubber: SecretScrubber::new(),
+            deadline_ms: None,
         }
     }
 

@@ -23,6 +23,7 @@ export class WorkflowBridgeError extends Error {
 export function definitionRequiresV2Bridge(
   definition: Record<string, unknown> | undefined,
   subflows?: Record<string, Record<string, unknown>>,
+  options?: { readonly isScheduleInvocation?: boolean },
 ): boolean {
   if (definition && definition.trigger && typeof definition.trigger === 'object' && !Array.isArray(definition.trigger)) {
     const trig = definition.trigger as Record<string, unknown>;
@@ -91,11 +92,12 @@ export function definitionRequiresV2Bridge(
         try {
           const parsed = parseKernelExpr((node.idempotencyKey as Record<string, unknown>).$expr as string);
           const triggerIsSchedule =
-            definition &&
-            definition.trigger &&
-            typeof definition.trigger === 'object' &&
-            !Array.isArray(definition.trigger) &&
-            (definition.trigger as Record<string, unknown>).type === 'schedule';
+            options?.isScheduleInvocation === true ||
+            (definition &&
+              definition.trigger &&
+              typeof definition.trigger === 'object' &&
+              !Array.isArray(definition.trigger) &&
+              (definition.trigger as Record<string, unknown>).type === 'schedule');
           if (
             parsed.paths.some(
               p =>
