@@ -221,6 +221,12 @@ function isFiveFieldCron(expr: string): boolean {
   return parts.length === 5 && parts.every(part => /^[0-9*,/-]+$/.test(part));
 }
 
+function parseOptionalIntInRange(value: unknown, min: number, max: number, fallback: number): number | null {
+  if (value === undefined) return fallback;
+  if (typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max) return value;
+  return null;
+}
+
 function deriveCronFromScheduleParams(
   params: RecordValue,
 ): { cron: string; supported: boolean; reason?: string } {
@@ -245,55 +251,63 @@ function deriveCronFromScheduleParams(
       };
     }
     if (first.field === 'minutes') {
-      const interval = typeof first.minutesInterval === 'number' ? first.minutesInterval : 5;
-      if (Number.isInteger(interval) && interval >= 1 && interval <= 59) {
-        return { cron: `*/${interval} * * * *`, supported: true };
-      }
+      const interval = parseOptionalIntInRange(first.minutesInterval, 1, 59, 5);
+      if (interval !== null) return { cron: `*/${interval} * * * *`, supported: true };
       return { cron: '0 * * * *', supported: false, reason: `invalid minutesInterval "${String(first.minutesInterval)}"` };
     }
     if (first.field === 'hours') {
-      const interval = typeof first.hoursInterval === 'number' ? first.hoursInterval : 1;
-      const minute = typeof first.triggerAtMinute === 'number' && Number.isInteger(first.triggerAtMinute) && first.triggerAtMinute >= 0 && first.triggerAtMinute <= 59 ? first.triggerAtMinute : 0;
-      if (Number.isInteger(interval) && interval >= 1 && interval <= 23) {
+      const interval = parseOptionalIntInRange(first.hoursInterval, 1, 23, 1);
+      const minute = parseOptionalIntInRange(first.triggerAtMinute, 0, 59, 0);
+      if (interval !== null && minute !== null) {
         return { cron: `${minute} */${interval} * * *`, supported: true };
       }
-      return { cron: '0 * * * *', supported: false, reason: `invalid hoursInterval "${String(first.hoursInterval)}"` };
+      return { cron: '0 * * * *', supported: false, reason: 'invalid hours schedule interval or triggerAtMinute' };
     }
     if (first.field === 'days') {
       const daysInterval = first.daysInterval;
       if (daysInterval !== undefined && daysInterval !== 1) {
-        return { cron: '0 9 * * *', supported: false, reason: `daysInterval=${String(daysInterval)} cannot be represented cleanly in 5-field cron` };
+        return { cron: '0 0 * * *', supported: false, reason: `daysInterval=${String(daysInterval)} cannot be represented cleanly in 5-field cron` };
       }
-      const hour = typeof first.triggerAtHour === 'number' && Number.isInteger(first.triggerAtHour) && first.triggerAtHour >= 0 && first.triggerAtHour <= 23 ? first.triggerAtHour : 9;
-      const minute = typeof first.triggerAtMinute === 'number' && Number.isInteger(first.triggerAtMinute) && first.triggerAtMinute >= 0 && first.triggerAtMinute <= 59 ? first.triggerAtMinute : 0;
+      const hour = parseOptionalIntInRange(first.triggerAtHour, 0, 23, 0);
+      const minute = parseOptionalIntInRange(first.triggerAtMinute, 0, 59, 0);
+      if (hour === null || minute === null) {
+        return { cron: '0 0 * * *', supported: false, reason: 'invalid daily schedule triggerAtHour or triggerAtMinute' };
+      }
       return { cron: `${minute} ${hour} * * *`, supported: true };
     }
     if (first.field === 'weeks') {
       const weeksInterval = first.weeksInterval;
       if (weeksInterval !== undefined && weeksInterval !== 1) {
-        return { cron: '0 9 * * 1', supported: false, reason: `weeksInterval=${String(weeksInterval)} cannot be represented cleanly in 5-field cron` };
+        return { cron: '0 0 * * 0', supported: false, reason: `weeksInterval=${String(weeksInterval)} cannot be represented cleanly in 5-field cron` };
       }
-      const rawDays = Array.isArray(first.triggerAtDay)
-        ? first.triggerAtDay.filter((d): d is number => typeof d === 'number' && Number.isInteger(d) && d >= 0 && d <= 6)
-        : typeof first.triggerAtDay === 'number' && Number.isInteger(first.triggerAtDay) && first.triggerAtDay >= 0 && first.triggerAtDay <= 6
-          ? [first.triggerAtDay]
-          : [1];
-      if (rawDays.length === 0) {
-        return { cron: '0 9 * * 1', supported: false, reason: 'weekly schedule has invalid triggerAtDay' };
+      let rawDays: number[] | null = null;
+      if (first.triggerAtDay === undefined) {
+        rawDays = [0];
+      } else if (Array.isArray(first.triggerAtDay)) {
+        const allValid = first.triggerAtDay.length > 0 && first.triggerAtDay.every(d => typeof d === 'number' && Number.isInteger(d) && d >= 0 && d <= 6);
+        rawDays = allValid ? (first.triggerAtDay as number[]) : null;
+      } else if (typeof first.triggerAtDay === 'number' && Number.isInteger(first.triggerAtDay) && first.triggerAtDay >= 0 && first.triggerAtDay <= 6) {
+        rawDays = [first.triggerAtDay];
       }
-      const hour = typeof first.triggerAtHour === 'number' && Number.isInteger(first.triggerAtHour) && first.triggerAtHour >= 0 && first.triggerAtHour <= 23 ? first.triggerAtHour : 9;
-      const minute = typeof first.triggerAtMinute === 'number' && Number.isInteger(first.triggerAtMinute) && first.triggerAtMinute >= 0 && first.triggerAtMinute <= 59 ? first.triggerAtMinute : 0;
+      const hour = parseOptionalIntInRange(first.triggerAtHour, 0, 23, 0);
+      const minute = parseOptionalIntInRange(first.triggerAtMinute, 0, 59, 0);
+      if (!rawDays || hour === null || minute === null) {
+        return { cron: '0 0 * * 0', supported: false, reason: 'invalid weekly schedule triggerAtDay, triggerAtHour, or triggerAtMinute' };
+      }
       const daySpec = [...new Set(rawDays)].sort((a, b) => a - b).join(',');
       return { cron: `${minute} ${hour} * * ${daySpec}`, supported: true };
     }
     if (first.field === 'months') {
       const monthsInterval = first.monthsInterval;
       if (monthsInterval !== undefined && monthsInterval !== 1) {
-        return { cron: '0 9 1 * *', supported: false, reason: `monthsInterval=${String(monthsInterval)} cannot be represented cleanly in 5-field cron` };
+        return { cron: '0 0 1 * *', supported: false, reason: `monthsInterval=${String(monthsInterval)} cannot be represented cleanly in 5-field cron` };
       }
-      const dom = typeof first.triggerAtDayOfMonth === 'number' && Number.isInteger(first.triggerAtDayOfMonth) && first.triggerAtDayOfMonth >= 1 && first.triggerAtDayOfMonth <= 31 ? first.triggerAtDayOfMonth : 1;
-      const hour = typeof first.triggerAtHour === 'number' && Number.isInteger(first.triggerAtHour) && first.triggerAtHour >= 0 && first.triggerAtHour <= 23 ? first.triggerAtHour : 9;
-      const minute = typeof first.triggerAtMinute === 'number' && Number.isInteger(first.triggerAtMinute) && first.triggerAtMinute >= 0 && first.triggerAtMinute <= 59 ? first.triggerAtMinute : 0;
+      const dom = parseOptionalIntInRange(first.triggerAtDayOfMonth, 1, 31, 1);
+      const hour = parseOptionalIntInRange(first.triggerAtHour, 0, 23, 0);
+      const minute = parseOptionalIntInRange(first.triggerAtMinute, 0, 59, 0);
+      if (dom === null || hour === null || minute === null) {
+        return { cron: '0 0 1 * *', supported: false, reason: 'invalid monthly schedule triggerAtDayOfMonth, triggerAtHour, or triggerAtMinute' };
+      }
       return { cron: `${minute} ${hour} ${dom} * *`, supported: true };
     }
     return {
@@ -336,16 +350,17 @@ function planAggregateNode(lower: string, params: RecordValue): PlannedAggregate
       if (list.length === 1 && typeof list[0]!.fieldToAggregate === 'string') {
         const safeField = toSafePathSegments(list[0]!.fieldToAggregate);
         if (safeField) {
+          const leafSegment = safeField.split('.').at(-1) ?? safeField;
           const renamed =
             list[0]!.renameField === true &&
             typeof list[0]!.outputFieldName === 'string' &&
             toSafePathSegments(list[0]!.outputFieldName)
               ? toSafePathSegments(list[0]!.outputFieldName)!
-              : safeField;
+              : leafSegment;
           return {
             supported: true,
             spec: { op: 'collect', field: safeField },
-            scalarOutputKeys: [...new Set([renamed, safeField])],
+            scalarOutputKeys: [...new Set([renamed, leafSegment, safeField])],
           };
         }
         return { supported: false, reason: `field "${list[0]!.fieldToAggregate}" is not a valid dot path` };
@@ -428,7 +443,7 @@ function mapWaitSeconds(params: RecordValue): number {
 }
 
 function isSensitiveKey(key: string): boolean {
-  return /(secret|token|password|passwd|api[_-]?key|authorization|bearer|private[_-]?key|credential|cookie)/i.test(key);
+  return /(secret|token|password|passwd|passphrase|api[_-]?key|access[_-]?key|authorization|bearer|private[_-]?key|credential|cookie)/i.test(key);
 }
 
 export function isN8nWorkflowDocument(value: unknown): boolean {
@@ -521,7 +536,9 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   }
 
   const usedIds = new Set<string>();
-  const triggerIndex = rawNodes.findIndex(node => isTriggerNodeType(node.type));
+  const triggerIndex = rawNodes.findIndex(node => isTriggerNodeType(node.type) && node.disabled !== true);
+  const disabledTriggerNode =
+    triggerIndex < 0 ? rawNodes.find(node => isTriggerNodeType(node.type) && node.disabled === true) : undefined;
   const triggerRaw = triggerIndex >= 0 ? rawNodes[triggerIndex]! : null;
   const triggerId = triggerRaw ? toSafeNodeId(triggerRaw.name, usedIds) : toSafeNodeId('trigger', usedIds);
 
@@ -570,11 +587,21 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   const formFieldByRawKey = new Map<string, string>();
   if (!triggerRaw) {
     trigger = { id: triggerId, type: 'manual' };
-    warnings.push({
-      nodeId: triggerId,
-      code: 'N8N_SYNTHETIC_MANUAL_TRIGGER',
-      message: 'No trigger node found in n8n workflow; added a manual trigger.',
-    });
+    if (disabledTriggerNode) {
+      pushImportError(
+        'N8N_DISABLED_TRIGGER',
+        '$.trigger',
+        `Trigger "${disabledTriggerNode.name}" is disabled in n8n and cannot be imported as an active trigger; enable it or replace the trigger in Studio.`,
+        disabledTriggerNode.name,
+        triggerId,
+      );
+    } else {
+      warnings.push({
+        nodeId: triggerId,
+        code: 'N8N_SYNTHETIC_MANUAL_TRIGGER',
+        message: 'No trigger node found in n8n workflow; added a manual trigger.',
+      });
+    }
   } else {
     const tLower = triggerRaw.type.toLowerCase();
     const provider = SAAS_TRIGGER_PROVIDER_MAP[tLower];
@@ -874,7 +901,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     warnings.push({
       nodeId: currentNodeId,
       code: 'N8N_UNTRANSLATED_EXPRESSION',
-      message: `Expression "${value.slice(0, 80)}" could not be automatically translated; review manually.`,
+      message: `Expression on node "${currentNodeId}" could not be automatically translated; review manually.`,
     });
     return value.replace(/^=+/, '');
   };
@@ -1186,10 +1213,25 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       const rawMethod = typeof params.method === 'string' ? params.method.toUpperCase() : 'GET';
       const method = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'].includes(rawMethod) ? rawMethod : 'GET';
       const isReadOnly = method === 'GET' || method === 'HEAD';
-      const rawUrl = typeof params.url === 'string' ? translateExpressionValue(params.url, nodeId) : 'https://api.example.com';
+      const rawParamUrl = typeof params.url === 'string' ? params.url : undefined;
+      const rawUrl = rawParamUrl !== undefined ? translateExpressionValue(rawParamUrl, nodeId) : 'https://api.example.com';
       let url: string | RecordValue = 'https://api.example.com';
+      const hasInlineTemplate =
+        rawParamUrl !== undefined &&
+        (isN8nExpressionString(rawParamUrl) || /\{\{[\s\S]*?\}\}/.test(rawParamUrl));
       if (isRecord(rawUrl) && typeof rawUrl.$expr === 'string') {
         url = rawUrl;
+      } else if (hasInlineTemplate) {
+        const hasQueryTemplate = rawParamUrl.includes('?');
+        pushImportError(
+          hasQueryTemplate ? 'N8N_HTTP_QUERY_UNSUPPORTED' : 'N8N_HTTP_URL_UNSUPPORTED',
+          `$.nodes.${nodeId}.url`,
+          hasQueryTemplate
+            ? `HTTP request "${rawNode.name}" embeds a dynamic expression inside the URL query string; build the URL with concat(...) in Studio.`
+            : `HTTP request "${rawNode.name}" uses an interpolated URL expression that cannot be translated automatically; build the URL with concat(...) in Studio.`,
+          rawNode.name,
+          nodeId,
+        );
       } else if (typeof rawUrl === 'string' && isSafeHttpUrl(rawUrl)) {
         const parsedUrl = new URL(rawUrl);
         if (parsedUrl.username || parsedUrl.password) {

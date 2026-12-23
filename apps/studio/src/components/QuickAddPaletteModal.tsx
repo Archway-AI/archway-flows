@@ -18,6 +18,8 @@ export function QuickAddPaletteModal({ open, items, onSelect, onClose }: QuickAd
   const inputRef = useRef<HTMLInputElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const optionRefs = useRef<Array<HTMLLIElement | null>>([]);
 
   const matches = useMemo(() => filterNodePalette(items, query, 'All').slice(0, 40), [items, query]);
@@ -31,8 +33,16 @@ export function QuickAddPaletteModal({ open, items, onSelect, onClose }: QuickAd
     const frame = requestAnimationFrame(() => {
       inputRef.current?.focus();
     });
+    const onWindowKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener('keydown', onWindowKeyDown);
     return () => {
       cancelAnimationFrame(frame);
+      window.removeEventListener('keydown', onWindowKeyDown);
       const prev = previousFocusRef.current;
       previousFocusRef.current = null;
       if (prev && prev.isConnected) {
@@ -74,10 +84,14 @@ export function QuickAddPaletteModal({ open, items, onSelect, onClose }: QuickAd
           if (focusables.length >= 2) {
             const first = focusables[0]!;
             const last = focusables[focusables.length - 1]!;
-            if (event.shiftKey && document.activeElement === first) {
+            const active = document.activeElement;
+            if (active !== first && active !== last) {
+              event.preventDefault();
+              (event.shiftKey ? last : first).focus();
+            } else if (event.shiftKey && active === first) {
               event.preventDefault();
               last.focus();
-            } else if (!event.shiftKey && document.activeElement === last) {
+            } else if (!event.shiftKey && active === last) {
               event.preventDefault();
               first.focus();
             }
@@ -142,7 +156,6 @@ export function QuickAddPaletteModal({ open, items, onSelect, onClose }: QuickAd
               className={`studio-cmd-item${idx === activeIndex ? ' is-active' : ''}`}
               role="option"
               aria-selected={idx === activeIndex}
-              tabIndex={-1}
               onMouseDown={event => event.preventDefault()}
               onMouseEnter={() => setActiveIndex(idx)}
               onClick={() => {

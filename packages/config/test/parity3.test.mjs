@@ -638,6 +638,131 @@ test('simulateSingleStep handles n_of merges cleanly and stops after first inlin
   const iterRes = await simulateSingleStep(firstIterOnlyFlow, 'hit', { strictKernelExpr: true });
   assert.equal(iterRes.ok, false);
   assert.equal(iterRes.status, 'not_reached');
+
+  const nestedEdgeLoopInInline = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'nested-edge-in-inline-loop',
+    title: 'Nested edge loop inside inline loop',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'outer_loop',
+        type: 'for_each',
+        items: { $expr: 'trigger.groups' },
+        body: {
+          nodes: [
+            { id: 'inner_loop', type: 'for_each', items: { $expr: 'loop.item' } },
+            { id: 'inner_gate', type: 'branch', condition: { op: 'eq', path: 'loop.item', value: 'second' } },
+            { id: 'inner_hit', type: 'transform', input: {}, fields: { val: { $expr: 'loop.item' } } },
+            { id: 'inner_done', type: 'noop' },
+          ],
+          edges: [
+            { from: 'inner_loop', port: 'item', to: 'inner_gate' },
+            { from: 'inner_gate', port: 'true', to: 'inner_hit' },
+            { from: 'inner_loop', port: 'after_loop', to: 'inner_done' },
+          ],
+        },
+      },
+      { id: 'done', type: 'noop' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'outer_loop' },
+      { from: 'outer_loop', port: 'after_loop', to: 'done' },
+    ],
+    pinData: { start: { groups: [['first', 'second']] } },
+  };
+  const nestedRes = await simulateSingleStep(nestedEdgeLoopInInline, 'inner_hit', { strictKernelExpr: true });
+  assert.equal(nestedRes.ok, false);
+  assert.equal(nestedRes.status, 'not_reached');
+});
+
+test('importN8nWorkflow blocks disabled triggers, inline URL query templates, invalid monthly schedules, redacts untranslated secrets, and maps nested aggregate leaf keys and Sunday midnight defaults', async () => {
+  const disabledTrigger = importN8nWorkflow({
+    name: 'Disabled Trigger Flow',
+    nodes: [
+      { name: 'Disabled Weekly', type: 'n8n-nodes-base.scheduleTrigger', disabled: true, parameters: { rule: { interval: [{ field: 'weeks' }] } } },
+      { name: 'Post', type: 'n8n-nodes-base.httpRequest', parameters: { method: 'POST', url: 'https://ops.example.com/run' } },
+    ],
+    connections: { 'Disabled Weekly': { main: [[{ node: 'Post', type: 'main', index: 0 }]] } },
+  });
+  assert.equal(disabledTrigger.ok, false);
+  assert.ok(disabledTrigger.report.validation.findings.some(f => f.rule === 'N8N_DISABLED_TRIGGER'));
+
+  const inlineUrlTemplate = importN8nWorkflow({
+    name: 'Inline Query Template',
+    nodes: [
+      { name: 'Start', type: 'n8n-nodes-base.manualTrigger', parameters: {} },
+      { name: 'Fetch', type: 'n8n-nodes-base.httpRequest', parameters: { method: 'GET', url: '=https://example.org/?page={{ $json.page }}&passphrase=secret' } },
+    ],
+    connections: { Start: { main: [[{ node: 'Fetch', type: 'main', index: 0 }]] } },
+  });
+  assert.equal(inlineUrlTemplate.ok, false);
+  assert.ok(inlineUrlTemplate.report.validation.findings.some(f => f.rule === 'N8N_HTTP_QUERY_UNSUPPORTED'));
+  assert.equal(inlineUrlTemplate.report.warnings.some(w => w.message.includes('passphrase=secret')), false);
+
+  const passphraseQuery = importN8nWorkflow({
+    name: 'Passphrase Strip',
+    nodes: [
+      { name: 'Start', type: 'n8n-nodes-base.manualTrigger', parameters: {} },
+      { name: 'Fetch', type: 'n8n-nodes-base.httpRequest', parameters: { method: 'GET', url: 'https://ops.example.com/items?passphrase=topsecret&ok=1' } },
+    ],
+    connections: { Start: { main: [[{ node: 'Fetch', type: 'main', index: 0 }]] } },
+  });
+  assert.equal(passphraseQuery.ok, true);
+  assert.equal(passphraseQuery.definition.nodes[0].url, 'https://ops.example.com/items?ok=1');
+
+  const weeklyDefault = importN8nWorkflow({
+    name: 'Weekly Default',
+    nodes: [
+      { name: 'Weekly', type: 'n8n-nodes-base.scheduleTrigger', parameters: { rule: { interval: [{ field: 'weeks' }] } } },
+      { name: 'Done', type: 'n8n-nodes-base.noOp', parameters: {} },
+    ],
+    connections: { Weekly: { main: [[{ node: 'Done', type: 'main', index: 0 }]] } },
+  });
+  assert.equal(weeklyDefault.ok, true);
+  assert.equal(weeklyDefault.definition.trigger.cron, '0 0 * * 0');
+
+  const badMonthDay = importN8nWorkflow({
+    name: 'Bad Monthly Day',
+    nodes: [
+      { name: 'Monthly', type: 'n8n-nodes-base.scheduleTrigger', parameters: { rule: { interval: [{ field: 'months', triggerAtDayOfMonth: 32 }] } } },
+      { name: 'Done', type: 'n8n-nodes-base.noOp', parameters: {} },
+    ],
+    connections: { Monthly: { main: [[{ node: 'Done', type: 'main', index: 0 }]] } },
+  });
+  assert.equal(badMonthDay.ok, false);
+  assert.ok(badMonthDay.report.validation.findings.some(f => f.rule === 'N8N_SCHEDULE_UNSUPPORTED'));
+
+  const nestedAgg = importN8nWorkflow({
+    name: 'Nested Field Aggregate',
+    nodes: [
+      { name: 'Start', type: 'n8n-nodes-base.manualTrigger', parameters: {} },
+      {
+        name: 'Collect Prices',
+        type: 'n8n-nodes-base.aggregate',
+        parameters: {
+          aggregate: 'aggregateIndividualFields',
+          fieldsToAggregate: { fieldToAggregate: [{ fieldToAggregate: 'line.price' }] },
+        },
+      },
+      {
+        name: 'Read Prices',
+        type: 'n8n-nodes-base.set',
+        parameters: { assignments: { assignments: [{ name: 'prices', value: '={{ $json.price }}' }] } },
+      },
+    ],
+    connections: {
+      Start: { main: [[{ node: 'Collect Prices', type: 'main', index: 0 }]] },
+      'Collect Prices': { main: [[{ node: 'Read Prices', type: 'main', index: 0 }]] },
+    },
+  });
+  assert.equal(nestedAgg.ok, true);
+  const aggSim = await simulateFlowDryRun(nestedAgg.definition, {
+    strictKernelExpr: true,
+    triggerPayload: [{ line: { price: 1 } }, { line: { price: 2 } }],
+  });
+  assert.deepEqual(aggSim.steps.find(s => s.nodeId === 'read_prices')?.output, { prices: [1, 2] });
 });
 
 test('simulateSingleStep stops immediately on parallel forks and first for_each iteration', async () => {

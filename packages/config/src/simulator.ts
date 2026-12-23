@@ -1640,6 +1640,7 @@ function inferOutputFields(value: unknown, prefix = '', depth = 0, out: Inferred
 
 interface InlineLoopFrame {
   readonly loopId: string;
+  readonly bodyNodes: Node[];
   readonly bodyEdges: Edge[];
 }
 
@@ -1686,7 +1687,10 @@ function findNodeWithInlineScope(
     if (nested) {
       return {
         targetNode: nested.targetNode,
-        scopeChain: [{ loopId: node.id, bodyEdges: inlineBody.bodyEdges }, ...nested.scopeChain],
+        scopeChain: [
+          { loopId: node.id, bodyNodes: inlineBody.bodyNodes, bodyEdges: inlineBody.bodyEdges },
+          ...nested.scopeChain,
+        ],
       };
     }
   }
@@ -1714,6 +1718,36 @@ function backwardClosure(edges: readonly Edge[], targetId: string): Set<string> 
   return visited;
 }
 
+function addEdgeDefinedLoopRestrictions(
+  scopeNodes: readonly Node[],
+  scopeEdges: readonly Edge[],
+  scopeTargetId: string,
+  scopeAllowed: Set<string>,
+  map: Map<string, Set<string>>,
+): void {
+  for (const node of scopeNodes) {
+    if (node.type !== 'for_each' || extractInlineForEachBody(node)) continue;
+    if (!scopeAllowed.has(node.id)) continue;
+    const bodyStarts = scopeEdges
+      .filter(e => e.from === node.id && (e.port === 'item' || e.port === 'body'))
+      .map(e => e.to);
+    const reachableBody = new Set<string>(bodyStarts);
+    const q = [...bodyStarts];
+    while (q.length > 0) {
+      const curr = q.shift()!;
+      for (const e of scopeEdges) {
+        if (e.from === curr && e.to !== node.id && !reachableBody.has(e.to)) {
+          reachableBody.add(e.to);
+          q.push(e.to);
+        }
+      }
+    }
+    if (reachableBody.has(scopeTargetId)) {
+      map.set(node.id, scopeAllowed);
+    }
+  }
+}
+
 function buildAncestorRestrictionMap(
   triggerId: string,
   topNodes: readonly Node[],
@@ -1725,35 +1759,20 @@ function buildAncestorRestrictionMap(
   if (scopeChain.length === 0) {
     const topAllowed = backwardClosure(topEdges, targetId);
     map.set(triggerId, topAllowed);
-    for (const node of topNodes) {
-      if (node.type !== 'for_each' || extractInlineForEachBody(node)) continue;
-      if (!topAllowed.has(node.id)) continue;
-      const bodyStarts = topEdges
-        .filter(e => e.from === node.id && (e.port === 'item' || e.port === 'body'))
-        .map(e => e.to);
-      const reachableBody = new Set<string>(bodyStarts);
-      const q = [...bodyStarts];
-      while (q.length > 0) {
-        const curr = q.shift()!;
-        for (const e of topEdges) {
-          if (e.from === curr && e.to !== node.id && !reachableBody.has(e.to)) {
-            reachableBody.add(e.to);
-            q.push(e.to);
-          }
-        }
-      }
-      if (reachableBody.has(targetId)) {
-        map.set(node.id, topAllowed);
-      }
-    }
+    addEdgeDefinedLoopRestrictions(topNodes, topEdges, targetId, topAllowed, map);
     return map;
   }
 
-  map.set(triggerId, backwardClosure(topEdges, scopeChain[0]!.loopId));
+  const topTarget = scopeChain[0]!.loopId;
+  const topAllowed = backwardClosure(topEdges, topTarget);
+  map.set(triggerId, topAllowed);
+  addEdgeDefinedLoopRestrictions(topNodes, topEdges, topTarget, topAllowed, map);
   for (let i = 0; i < scopeChain.length; i++) {
     const frame = scopeChain[i]!;
     const frameTarget = i + 1 < scopeChain.length ? scopeChain[i + 1]!.loopId : targetId;
-    map.set(frame.loopId, backwardClosure(frame.bodyEdges, frameTarget));
+    const frameAllowed = backwardClosure(frame.bodyEdges, frameTarget);
+    map.set(frame.loopId, frameAllowed);
+    addEdgeDefinedLoopRestrictions(frame.bodyNodes, frame.bodyEdges, frameTarget, frameAllowed, map);
   }
   return map;
 }
