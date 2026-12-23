@@ -718,7 +718,14 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
   assert.equal(badOutRetry.body.result.structuredContent.deduplicated, true);
   assert.equal(badOutRetry.body.result.structuredContent.status, 'failed');
 
-  let releaseRaceOut: () => void = () => {};
+  let markRaceWorkerCommitted: () => void = () => {};
+  const raceWorkerCommitted = new Promise<void>(resolve => {
+    markRaceWorkerCommitted = resolve;
+  });
+  let releaseRaceOut: (() => void) | null = null;
+  const raceReleaseBarrier = new Promise<void>(resolve => {
+    releaseRaceOut = resolve;
+  });
   nextSyncStatus = 'succeeded';
   nextSyncOutput = { wrongField: 'race' };
   nextSyncError = async req => {
@@ -738,21 +745,19 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
       headers: { 'content-type': 'application/json', 'x-archway-org-id': orgA, 'x-archway-internal-signature': s },
       body: b,
     });
-    await new Promise<void>(resolve => {
-      releaseRaceOut = resolve;
-    });
+    markRaceWorkerCommitted();
+    await raceReleaseBarrier;
   };
   const raceFirstPromise = rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
     name: 'archway_flows_trigger_run',
     arguments: { slug: 'lookup-order', payload: { orderId: 'ord_race' }, mode: 'sync', idempotencyKey: 'idem_race_out_1' },
   });
-  await new Promise(resolve => setTimeout(resolve, 40));
+  await raceWorkerCommitted;
   const raceDupPromise = rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
     name: 'archway_flows_trigger_run',
     arguments: { slug: 'lookup-order', payload: { orderId: 'ord_race' }, mode: 'sync', idempotencyKey: 'idem_race_out_1' },
   });
-  await new Promise(resolve => setTimeout(resolve, 25));
-  releaseRaceOut();
+  releaseRaceOut!();
   const [raceFirst, raceDup] = await Promise.all([raceFirstPromise, raceDupPromise]);
   assert.equal(raceFirst.body.result.isError, true);
   assert.equal(raceDup.body.result.isError, true);
@@ -848,6 +853,15 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
     arguments: { runId: crossRunRecordId },
   });
   assert.equal(getWhilePending.body.result.structuredContent.run.status, 'running');
+  const restListWhilePending = await (await app.request('/v1/runs?flow=lookup-order&status=succeeded&limit=50', {
+    headers: { authorization: `Bearer ${tokViewerA}` },
+  })).json() as { runs: Array<{ id: string }> };
+  assert.ok(!restListWhilePending.runs.some(r => r.id === crossRunRecordId));
+  const mcpListWhilePending = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+    name: 'archway_flows_list_runs',
+    arguments: { flowSlug: 'lookup-order', status: 'running', limit: 1 },
+  });
+  assert.equal(mcpListWhilePending.body.result.structuredContent.runs[0]?.id, crossRunRecordId);
   const waitWhilePending = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
     name: 'archway_flows_wait_run',
     arguments: { runId: crossRunRecordId, timeoutMs: 120 },
@@ -1131,7 +1145,8 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
         release() {},
         async query(sql: string) {
           if (sql.includes('WHERE r.id=$1')) {
-            await new Promise(resolve => setTimeout(resolve, 120));
+            const spinUntil = Date.now() + 115;
+            while (Date.now() < spinUntil) {}
             return { rows: [] };
           }
           if (sql.includes('WHERE r.run_id=$1')) {
@@ -1296,4 +1311,20 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
   });
   const pfAfterExpiry = (await pfAfterExpiryRes.json()) as any;
   assert.equal(pfAfterExpiry.result.structuredContent.run.status, 'failed');
+  assert.equal(pfAfterExpiry.result.structuredContent.run.error_summary, 'output_rejected');
+
+  storedMarker = { pending: true, lease_until: fakeNowSec - 10 };
+  const expiredPendingRes = await persistFailApp.request('/v1/mcp/agent', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${tokEditorA}`, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 93,
+      method: 'tools/call',
+      params: { name: 'archway_flows_get_run', arguments: { runId: 'tr-pf' } },
+    }),
+  });
+  const expiredPending = (await expiredPendingRes.json()) as any;
+  assert.equal(expiredPending.result.structuredContent.run.status, 'failed');
+  assert.equal(expiredPending.result.structuredContent.run.error_summary, 'output_validation_incomplete');
 });
