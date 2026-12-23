@@ -1194,15 +1194,19 @@ async function syncPollSchedules(
   };
 }
 
-async function lookupRun(client: PoolClient, id: string) {
+async function lookupRun(client: PoolClient, id: string, abortSignal?: AbortSignal) {
+  if (abortSignal?.aborted) return { rows: [] as ObjectValue[] };
   const direct = await client.query('SELECT r.*,f.slug AS flow_slug FROM fl_runs r JOIN fl_flows f ON f.org_id=r.org_id AND f.id=r.flow_id WHERE r.id=$1', [id]);
-  return direct.rows[0] ? direct : client.query('SELECT r.*,f.slug AS flow_slug FROM fl_runs r JOIN fl_flows f ON f.org_id=r.org_id AND f.id=r.flow_id WHERE r.run_id=$1 ORDER BY r.started_at DESC,r.id DESC LIMIT 1', [id]);
+  if (direct.rows[0] || abortSignal?.aborted) return direct;
+  return client.query('SELECT r.*,f.slug AS flow_slug FROM fl_runs r JOIN fl_flows f ON f.org_id=r.org_id AND f.id=r.flow_id WHERE r.run_id=$1 ORDER BY r.started_at DESC,r.id DESC LIMIT 1', [id]);
 }
 
-async function lookupRunSummary(client: PoolClient, id: string) {
+async function lookupRunSummary(client: PoolClient, id: string, abortSignal?: AbortSignal) {
+  if (abortSignal?.aborted) return { rows: [] as ObjectValue[] };
   const cols = 'r.id,r.org_id,r.flow_id,f.slug AS flow_slug,r.flow_version_id,r.workflow_id,r.run_id,r.status,r.trigger_event_id,r.started_at,r.finished_at,r.error_summary,r.is_embedded_child';
   const direct = await client.query(`SELECT ${cols} FROM fl_runs r JOIN fl_flows f ON f.org_id=r.org_id AND f.id=r.flow_id WHERE r.id=$1`, [id]);
-  return direct.rows[0] ? direct : client.query(`SELECT ${cols} FROM fl_runs r JOIN fl_flows f ON f.org_id=r.org_id AND f.id=r.flow_id WHERE r.run_id=$1 ORDER BY r.started_at DESC,r.id DESC LIMIT 1`, [id]);
+  if (direct.rows[0] || abortSignal?.aborted) return direct;
+  return client.query(`SELECT ${cols} FROM fl_runs r JOIN fl_flows f ON f.org_id=r.org_id AND f.id=r.flow_id WHERE r.run_id=$1 ORDER BY r.started_at DESC,r.id DESC LIMIT 1`, [id]);
 }
 
 function sanitizeSseRun(row: ObjectValue): ObjectValue {
@@ -1357,6 +1361,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   let totalActiveMcpWaits = 0;
   const MAX_MCP_WAITS_PER_ORG = 16;
   const MAX_TOTAL_MCP_WAITS = 64;
+  const pendingSyncOutputValidations = new Map<string, Promise<void>>();
   let runUpdateSeq = 0;
   const runStreamWaiters = new Map<string, Set<() => void>>();
   const runStreamKey = (orgId: string, runRecordId: string) => `${orgId}\0${runRecordId}`;
@@ -2566,10 +2571,16 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
 
     return c.json(result, 200);
   });
-  const loadBudgetedRunSteps = async (orgId: string, runIdOrRecordId: string): Promise<ObjectValue[] | null> => {
+  const loadBudgetedRunSteps = async (
+    orgId: string,
+    runIdOrRecordId: string,
+    abortSignal?: AbortSignal,
+  ): Promise<ObjectValue[] | null> => {
+    if (abortSignal?.aborted) return null;
     const result = await withOrgTx(deps.pool, orgId, async (client) => {
-      const run = await lookupRunSummary(client, runIdOrRecordId);
-      if (!run.rows[0]) return null;
+      if (abortSignal?.aborted) return null;
+      const run = await lookupRunSummary(client, runIdOrRecordId, abortSignal);
+      if (!run.rows[0] || abortSignal?.aborted) return null;
       return client.query<ObjectValue>(
         `WITH sized AS (
            SELECT id, org_id, run_record_id, node_id, attempt, status, input_sha256, output_sha256, output_blob_ref,
@@ -2593,7 +2604,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         [run.rows[0].id, SSE_MAX_STEP_OUTPUT_BYTES, SSE_MAX_SNAPSHOT_OUTPUT_BYTES],
       );
     });
-    if (!result) return null;
+    if (!result || abortSignal?.aborted) return null;
     const stepsEncoder = new TextEncoder();
     let budget = SSE_MAX_SNAPSHOT_OUTPUT_BYTES;
     const steps: ObjectValue[] = [];
@@ -2707,6 +2718,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     let unsubscribe: (() => void) | null = null;
     let wakeResolve: (() => void) | null = null;
     let pendingWake = false;
+    const waitCtrl = new AbortController();
     const triggerWake = () => {
       pendingWake = true;
       if (wakeResolve) {
@@ -2716,12 +2728,17 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       }
     };
     const onAbort = () => {
+      waitCtrl.abort();
       triggerWake();
     };
     abortSignal?.addEventListener('abort', onAbort, { once: true });
+    const deadlineTimer = setTimeout(() => {
+      waitCtrl.abort();
+      triggerWake();
+    }, timeoutMs);
     try {
       const initialRace = await raceDeadlineOrAbort(
-        withOrgTx(deps.pool, orgId, client => lookupRun(client, runIdOrRecordId)),
+        withOrgTx(deps.pool, orgId, client => lookupRun(client, runIdOrRecordId, waitCtrl.signal)),
         deadline,
         abortSignal,
       );
@@ -2748,9 +2765,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       };
       if (!isSettled(latest) && Date.now() < deadline && !abortSignal?.aborted) {
         unsubscribe = subscribeRunUpdate(orgId, runRecordId, triggerWake);
-        while (!abortSignal?.aborted && Date.now() < deadline) {
+        while (!abortSignal?.aborted && !waitCtrl.signal.aborted && Date.now() < deadline) {
           const checkRace = await raceDeadlineOrAbort(
-            withOrgTx(deps.pool, orgId, client => lookupRun(client, runRecordId)),
+            withOrgTx(deps.pool, orgId, client => lookupRun(client, runRecordId, waitCtrl.signal)),
             deadline,
             abortSignal,
           );
@@ -2777,7 +2794,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
               resolve();
             };
             wakeResolve = done;
-            if (abortSignal?.aborted) {
+            if (abortSignal?.aborted || waitCtrl.signal.aborted) {
               done();
               return;
             }
@@ -2793,15 +2810,20 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       const completed = TERMINAL_RUN_STATUSES.has(status);
       const pendingApproval = status === 'waiting_approval';
       const timedOut = !completed && !pendingApproval;
-      const stepsRace = await raceDeadlineOrAbort(
-        loadBudgetedRunSteps(orgId, runRecordId),
-        completed || pendingApproval ? Math.max(deadline, Date.now() + 2_000) : deadline,
-        abortSignal,
-      );
-      if (stepsRace.kind === 'aborted' || abortSignal?.aborted) {
-        throw new McpControlPlaneError('tool_error', 'request_aborted');
+      let steps: ObjectValue[] = [];
+      if (!waitCtrl.signal.aborted && Date.now() < deadline) {
+        const stepsRace = await raceDeadlineOrAbort(
+          loadBudgetedRunSteps(orgId, runRecordId, waitCtrl.signal),
+          deadline,
+          abortSignal,
+        );
+        if (stepsRace.kind === 'aborted' || abortSignal?.aborted) {
+          throw new McpControlPlaneError('tool_error', 'request_aborted');
+        }
+        if (stepsRace.kind === 'value') {
+          steps = stepsRace.value ?? [];
+        }
       }
-      const steps = stepsRace.kind === 'value' ? (stepsRace.value ?? []) : [];
       return {
         ok: true,
         completed,
@@ -2812,6 +2834,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         ...(timedOut || pendingApproval ? { pollTool: 'archway_flows_get_run' } : {}),
       };
     } finally {
+      clearTimeout(deadlineTimer);
+      waitCtrl.abort();
       abortSignal?.removeEventListener('abort', onAbort);
       if (unsubscribe) unsubscribe();
       releaseWaitSlot();
@@ -2996,8 +3020,32 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           const runId = nonempty(syncRes.runId) ? syncRes.runId : runRecordId;
           const status = normalizedRunStatus(syncRes.runStatus);
           const output = syncRes.output !== undefined ? syncRes.output : syncRes.body;
+          let expectedOutputSchema: JsonSchema | undefined;
           try {
-            await withOrgTx(deps.pool, identity.orgId, client => client.query("UPDATE fl_runs SET run_id=COALESCE($2,run_id),status=CASE WHEN status='pending' OR status='timed_out' THEN $3 ELSE status END,error_summary=CASE WHEN status='pending' OR status='timed_out' THEN NULL ELSE error_summary END,finished_at=CASE WHEN (status='pending' OR status='timed_out') AND $3 IN ('succeeded','failed','cancelled','timed_out') THEN now() WHEN status='timed_out' THEN NULL ELSE finished_at END,lease_expires_at=NULL WHERE id=$1 AND (run_id=$4 OR (run_id LIKE 'pending:%' AND status='timed_out'))", [runRecordId, runId, status, attemptRunId]));
+            expectedOutputSchema = flowToMcpToolDescriptor({
+              flow: target.definition as FlowDefinition,
+              published: true,
+              enabled: true,
+            }).outputSchema;
+          } catch {
+            expectedOutputSchema = undefined;
+          }
+          const outputRejected =
+            scanRawSecrets(output).length > 0 ||
+            (['succeeded', 'completed'].includes(status) &&
+              expectedOutputSchema !== undefined &&
+              !matchesJsonSchema(output, expectedOutputSchema));
+          try {
+            if (outputRejected) {
+              await withOrgTx(deps.pool, identity.orgId, client =>
+                client.query(
+                  "UPDATE fl_runs SET run_id=COALESCE($2,run_id),status='failed',error_summary='output_rejected',finished_at=COALESCE(finished_at,now()),lease_expires_at=NULL WHERE id=$1",
+                  [runRecordId, runId],
+                ),
+              );
+            } else {
+              await withOrgTx(deps.pool, identity.orgId, client => client.query("UPDATE fl_runs SET run_id=COALESCE($2,run_id),status=CASE WHEN status='pending' OR status='timed_out' THEN $3 ELSE status END,error_summary=CASE WHEN status='pending' OR status='timed_out' THEN NULL ELSE error_summary END,finished_at=CASE WHEN (status='pending' OR status='timed_out') AND $3 IN ('succeeded','failed','cancelled','timed_out') THEN now() WHEN status='timed_out' THEN NULL ELSE finished_at END,lease_expires_at=NULL WHERE id=$1 AND (run_id=$4 OR (run_id LIKE 'pending:%' AND status='timed_out'))", [runRecordId, runId, status, attemptRunId]));
+            }
           } catch (error) {
             await withOrgTx(deps.pool, identity.orgId, client => markRunConfirmedStartedUnrecorded(client, runRecordId, attemptRunId)).catch(() => {});
             throw error;
@@ -3005,9 +3053,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           return {
             workflowId,
             runId,
-            status,
+            status: outputRejected ? 'failed' : status,
             output,
-            ...(status === 'waiting_approval' ? { pendingApproval: true } : {}),
+            ...(status === 'waiting_approval' && !outputRejected ? { pendingApproval: true } : {}),
           };
         }
         let started: StartWorkflowResult;
@@ -3539,20 +3587,27 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         });
         if (claim.kind === 'duplicate') {
           if (!claim.run) throw new McpControlPlaneError('tool_error', 'duplicate_run_unavailable');
-          const dupStatus = typeof claim.run.status === 'string' ? claim.run.status : 'running';
+          let dupRun = claim.run;
+          const dupId = String(dupRun.id);
+          const pendingKey = `${identity.orgId}\0${dupId}`;
+          if (dupRun.status === 'succeeded' && pendingSyncOutputValidations.has(pendingKey)) {
+            await pendingSyncOutputValidations.get(pendingKey);
+            const refreshed = await withOrgTx(deps.pool, identity.orgId, client => lookupRun(client, dupId));
+            if (refreshed.rows[0]) dupRun = refreshed.rows[0] as ObjectValue;
+          }
+          const dupStatus = typeof dupRun.status === 'string' ? dupRun.status : 'running';
           const dupFailed = ['failed', 'cancelled', 'timed_out', 'start_failed'].includes(dupStatus);
-          const dupId = String(claim.run.id);
-          const rawDupRunId = typeof claim.run.run_id === 'string' ? claim.run.run_id : dupId;
+          const rawDupRunId = typeof dupRun.run_id === 'string' ? dupRun.run_id : dupId;
           const stableRunId = rawDupRunId.startsWith('pending:') ? dupId : rawDupRunId;
           const steps = (await loadBudgetedRunSteps(identity.orgId, dupId)) ?? [];
-          const sanitizedDup = sanitizeSseRun(claim.run);
+          const sanitizedDup = sanitizeSseRun(dupRun);
           if (typeof sanitizedDup.run_id === 'string' && sanitizedDup.run_id.startsWith('pending:')) {
             sanitizedDup.run_id = dupId;
           }
           return {
             ok: !dupFailed,
             deduplicated: true,
-            workflowId: String(claim.run.workflow_id),
+            workflowId: String(dupRun.workflow_id),
             runId: stableRunId,
             runRecordId: dupId,
             status: dupStatus,
@@ -3582,155 +3637,166 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           strictHttpV1: resolveStrictHttpV1(definition, claim.subflows, loaded.version_created_at, claim.strictMarker),
         };
         if (effectiveMode === 'sync' && deps.workflowStarter.startSyncWebhook) {
-          const startSync = deps.workflowStarter.startSyncWebhook.bind(deps.workflowStarter);
-          const syncRequest = {
-            ...request,
-            ...(args.waitTimeoutMs !== undefined ? { timeoutMs: args.waitTimeoutMs } : {}),
-          };
-          const syncOutcome = await raceSyncWithApprovalWatch(identity.orgId, runRecordId, () => startSync(syncRequest));
-          if (syncOutcome.kind === 'waiting_approval') {
-            const persistedRunId =
-              typeof syncOutcome.row.run_id === 'string' && !syncOutcome.row.run_id.startsWith('pending:')
-                ? syncOutcome.row.run_id
-                : runRecordId;
-            const steps = (await loadBudgetedRunSteps(identity.orgId, runRecordId)) ?? [];
-            return {
-              ok: true,
-              mode: 'sync',
-              workflowId,
-              runId: persistedRunId,
-              runRecordId,
-              status: 'waiting_approval',
-              pendingApproval: true,
-              pollTool: 'archway_flows_get_run',
-              run: sanitizeSseRun(syncOutcome.row),
-              steps,
-            };
-          }
-          if (syncOutcome.kind === 'error') {
-            const error = syncOutcome.error;
-            if (isConfirmedNotStarted(error)) {
-              await withOrgTx(deps.pool, identity.orgId, client => markRunStartFailedAndRefund(client, identity.orgId, runRecordId, attemptRunId, 'Agent flow start failed', deps.nowSec?.() ?? Math.floor(Date.now() / 1000)));
-              throw new McpControlPlaneError('tool_error', 'workflow_start_failed');
-            }
-            if (isConfirmedStarted(error)) {
-              const bridgeStatus = error instanceof WorkflowBridgeError ? error.status : undefined;
-              const reconciled = await withOrgTx(deps.pool, identity.orgId, async client => {
-                if (bridgeStatus === 422) {
-                  await client.query(
-                    "UPDATE fl_runs SET status='failed',error_summary='workflow_execution_failed',finished_at=COALESCE(finished_at,now()),lease_expires_at=NULL WHERE id=$1 AND status NOT IN ('failed','cancelled','waiting_approval')",
-                    [runRecordId],
-                  );
-                } else {
-                  await markRunConfirmedStartedUnrecorded(client, runRecordId, attemptRunId);
-                }
-                return (await lookupRun(client, runRecordId)).rows[0] as ObjectValue | undefined;
-              });
-              if (reconciled) {
-                const persistedStatus = typeof reconciled.status === 'string' ? reconciled.status : 'running';
-                const persistedRunId =
-                  typeof reconciled.run_id === 'string' && !reconciled.run_id.startsWith('pending:')
-                    ? reconciled.run_id
-                    : runRecordId;
-                const steps = (await loadBudgetedRunSteps(identity.orgId, runRecordId)) ?? [];
-                const isPendingApproval = persistedStatus === 'waiting_approval';
-                const isCompleted = TERMINAL_RUN_STATUSES.has(persistedStatus);
-                const isFailed = ['failed', 'cancelled', 'timed_out', 'start_failed'].includes(persistedStatus);
-                if (isPendingApproval || isCompleted) {
-                  return {
-                    ok: !isFailed,
-                    mode: 'sync',
-                    workflowId,
-                    runId: persistedRunId,
-                    runRecordId,
-                    status: persistedStatus,
-                    completed: isCompleted,
-                    pendingApproval: isPendingApproval,
-                    timedOut: false,
-                    run: sanitizeSseRun(reconciled),
-                    steps,
-                    ...(isPendingApproval ? { pollTool: 'archway_flows_get_run' } : {}),
-                  };
-                }
-                if (bridgeStatus === 504) {
-                  return {
-                    ok: true,
-                    mode: 'sync',
-                    workflowId,
-                    runId: persistedRunId,
-                    runRecordId,
-                    status: persistedStatus,
-                    completed: false,
-                    pendingApproval: false,
-                    timedOut: true,
-                    asyncAccepted: true,
-                    pollTool: 'archway_flows_get_run',
-                    run: sanitizeSseRun(reconciled),
-                    steps,
-                  };
-                }
-                throw new McpControlPlaneError('tool_error', 'workflow_sync_failed', {
-                  workflowId,
-                  runId: persistedRunId,
-                  runRecordId,
-                  status: persistedStatus,
-                  ...(bridgeStatus !== undefined ? { bridgeStatus } : {}),
-                });
-              }
-            } else {
-              await withOrgTx(deps.pool, identity.orgId, client => markRunUncertainStart(client, runRecordId, attemptRunId));
-            }
-            throw new McpControlPlaneError('tool_error', 'workflow_start_uncertain');
-          }
-          const syncRes = syncOutcome.result;
-          const runId = nonempty(syncRes.runId) ? syncRes.runId : runRecordId;
-          const status = normalizedRunStatus(syncRes.runStatus);
-          const output = syncRes.output !== undefined ? syncRes.output : syncRes.body;
-          const outputRejected =
-            scanRawSecrets(output).length > 0 ||
-            (triggerType === 'mcp_tool' &&
-              ['succeeded', 'completed'].includes(status) &&
-              mcpDescriptor?.outputSchema !== undefined &&
-              !matchesJsonSchema(output, mcpDescriptor.outputSchema));
+          const pendingKey = `${identity.orgId}\0${runRecordId}`;
+          let resolveValidation: () => void = () => {};
+          const validationBarrier = new Promise<void>(resolve => {
+            resolveValidation = resolve;
+          });
+          pendingSyncOutputValidations.set(pendingKey, validationBarrier);
           try {
-            if (outputRejected) {
-              await withOrgTx(deps.pool, identity.orgId, client =>
-                client.query(
-                  "UPDATE fl_runs SET run_id=COALESCE($2,run_id),status='failed',error_summary='output_rejected',finished_at=COALESCE(finished_at,now()),lease_expires_at=NULL WHERE id=$1",
-                  [runRecordId, runId],
-                ),
-              );
-            } else {
-              await withOrgTx(deps.pool, identity.orgId, client =>
-                client.query(
-                  "UPDATE fl_runs SET run_id=COALESCE($2,run_id),status=CASE WHEN status='pending' OR status='timed_out' THEN $3 ELSE status END,error_summary=CASE WHEN status='pending' OR status='timed_out' THEN NULL ELSE error_summary END,finished_at=CASE WHEN (status='pending' OR status='timed_out') AND $3 IN ('succeeded','failed','cancelled','timed_out') THEN now() WHEN status='timed_out' THEN NULL ELSE finished_at END,lease_expires_at=NULL WHERE id=$1 AND (run_id=$4 OR (run_id LIKE 'pending:%' AND status='timed_out'))",
-                  [runRecordId, runId, status, attemptRunId],
-                ),
-              );
+            const startSync = deps.workflowStarter.startSyncWebhook.bind(deps.workflowStarter);
+            const syncRequest = {
+              ...request,
+              ...(args.waitTimeoutMs !== undefined ? { timeoutMs: args.waitTimeoutMs } : {}),
+            };
+            const syncOutcome = await raceSyncWithApprovalWatch(identity.orgId, runRecordId, () => startSync(syncRequest));
+            if (syncOutcome.kind === 'waiting_approval') {
+              const persistedRunId =
+                typeof syncOutcome.row.run_id === 'string' && !syncOutcome.row.run_id.startsWith('pending:')
+                  ? syncOutcome.row.run_id
+                  : runRecordId;
+              const steps = (await loadBudgetedRunSteps(identity.orgId, runRecordId)) ?? [];
+              return {
+                ok: true,
+                mode: 'sync',
+                workflowId,
+                runId: persistedRunId,
+                runRecordId,
+                status: 'waiting_approval',
+                pendingApproval: true,
+                pollTool: 'archway_flows_get_run',
+                run: sanitizeSseRun(syncOutcome.row),
+                steps,
+              };
             }
-          } catch {
-            await withOrgTx(deps.pool, identity.orgId, client => markRunConfirmedStartedUnrecorded(client, runRecordId, attemptRunId)).catch(() => {});
-            throw new McpControlPlaneError('tool_error', 'run_persistence_failed');
-          }
-          if (outputRejected) {
-            throw new McpControlPlaneError('tool_error', 'Flow output was rejected.', {
+            if (syncOutcome.kind === 'error') {
+              const error = syncOutcome.error;
+              if (isConfirmedNotStarted(error)) {
+                await withOrgTx(deps.pool, identity.orgId, client => markRunStartFailedAndRefund(client, identity.orgId, runRecordId, attemptRunId, 'Agent flow start failed', deps.nowSec?.() ?? Math.floor(Date.now() / 1000)));
+                throw new McpControlPlaneError('tool_error', 'workflow_start_failed');
+              }
+              if (isConfirmedStarted(error)) {
+                const bridgeStatus = error instanceof WorkflowBridgeError ? error.status : undefined;
+                const reconciled = await withOrgTx(deps.pool, identity.orgId, async client => {
+                  if (bridgeStatus === 422) {
+                    await client.query(
+                      "UPDATE fl_runs SET status='failed',error_summary='workflow_execution_failed',finished_at=COALESCE(finished_at,now()),lease_expires_at=NULL WHERE id=$1 AND status NOT IN ('failed','cancelled','waiting_approval')",
+                      [runRecordId],
+                    );
+                  } else {
+                    await markRunConfirmedStartedUnrecorded(client, runRecordId, attemptRunId);
+                  }
+                  return (await lookupRun(client, runRecordId)).rows[0] as ObjectValue | undefined;
+                });
+                if (reconciled) {
+                  const persistedStatus = typeof reconciled.status === 'string' ? reconciled.status : 'running';
+                  const persistedRunId =
+                    typeof reconciled.run_id === 'string' && !reconciled.run_id.startsWith('pending:')
+                      ? reconciled.run_id
+                      : runRecordId;
+                  const steps = (await loadBudgetedRunSteps(identity.orgId, runRecordId)) ?? [];
+                  const isPendingApproval = persistedStatus === 'waiting_approval';
+                  const isCompleted = TERMINAL_RUN_STATUSES.has(persistedStatus);
+                  const isFailed = ['failed', 'cancelled', 'timed_out', 'start_failed'].includes(persistedStatus);
+                  if (isPendingApproval || isCompleted) {
+                    return {
+                      ok: !isFailed,
+                      mode: 'sync',
+                      workflowId,
+                      runId: persistedRunId,
+                      runRecordId,
+                      status: persistedStatus,
+                      completed: isCompleted,
+                      pendingApproval: isPendingApproval,
+                      timedOut: false,
+                      run: sanitizeSseRun(reconciled),
+                      steps,
+                      ...(isPendingApproval ? { pollTool: 'archway_flows_get_run' } : {}),
+                    };
+                  }
+                  if (bridgeStatus === 504) {
+                    return {
+                      ok: true,
+                      mode: 'sync',
+                      workflowId,
+                      runId: persistedRunId,
+                      runRecordId,
+                      status: persistedStatus,
+                      completed: false,
+                      pendingApproval: false,
+                      timedOut: true,
+                      asyncAccepted: true,
+                      pollTool: 'archway_flows_get_run',
+                      run: sanitizeSseRun(reconciled),
+                      steps,
+                    };
+                  }
+                  throw new McpControlPlaneError('tool_error', 'workflow_sync_failed', {
+                    workflowId,
+                    runId: persistedRunId,
+                    runRecordId,
+                    status: persistedStatus,
+                    ...(bridgeStatus !== undefined ? { bridgeStatus } : {}),
+                  });
+                }
+              } else {
+                await withOrgTx(deps.pool, identity.orgId, client => markRunUncertainStart(client, runRecordId, attemptRunId));
+              }
+              throw new McpControlPlaneError('tool_error', 'workflow_start_uncertain');
+            }
+            const syncRes = syncOutcome.result;
+            const runId = nonempty(syncRes.runId) ? syncRes.runId : runRecordId;
+            const status = normalizedRunStatus(syncRes.runStatus);
+            const output = syncRes.output !== undefined ? syncRes.output : syncRes.body;
+            const outputRejected =
+              scanRawSecrets(output).length > 0 ||
+              (triggerType === 'mcp_tool' &&
+                ['succeeded', 'completed'].includes(status) &&
+                mcpDescriptor?.outputSchema !== undefined &&
+                !matchesJsonSchema(output, mcpDescriptor.outputSchema));
+            try {
+              if (outputRejected) {
+                await withOrgTx(deps.pool, identity.orgId, client =>
+                  client.query(
+                    "UPDATE fl_runs SET run_id=COALESCE($2,run_id),status='failed',error_summary='output_rejected',finished_at=COALESCE(finished_at,now()),lease_expires_at=NULL WHERE id=$1",
+                    [runRecordId, runId],
+                  ),
+                );
+              } else {
+                await withOrgTx(deps.pool, identity.orgId, client =>
+                  client.query(
+                    "UPDATE fl_runs SET run_id=COALESCE($2,run_id),status=CASE WHEN status='pending' OR status='timed_out' THEN $3 ELSE status END,error_summary=CASE WHEN status='pending' OR status='timed_out' THEN NULL ELSE error_summary END,finished_at=CASE WHEN (status='pending' OR status='timed_out') AND $3 IN ('succeeded','failed','cancelled','timed_out') THEN now() WHEN status='timed_out' THEN NULL ELSE finished_at END,lease_expires_at=NULL WHERE id=$1 AND (run_id=$4 OR (run_id LIKE 'pending:%' AND status='timed_out'))",
+                    [runRecordId, runId, status, attemptRunId],
+                  ),
+                );
+              }
+            } catch {
+              await withOrgTx(deps.pool, identity.orgId, client => markRunConfirmedStartedUnrecorded(client, runRecordId, attemptRunId)).catch(() => {});
+              throw new McpControlPlaneError('tool_error', 'run_persistence_failed');
+            }
+            if (outputRejected) {
+              throw new McpControlPlaneError('tool_error', 'Flow output was rejected.', {
+                workflowId,
+                runId,
+                runRecordId,
+                status: 'failed',
+              });
+            }
+            return {
+              ok: !['failed', 'cancelled', 'timed_out', 'start_failed'].includes(status),
+              mode: 'sync',
               workflowId,
               runId,
               runRecordId,
-              status: 'failed',
-            });
+              status,
+              output,
+              ...(status === 'waiting_approval' ? { pendingApproval: true, pollTool: 'archway_flows_get_run' } : {}),
+              ...(status === 'running' ? { asyncAccepted: true, pollTool: 'archway_flows_get_run' } : {}),
+            };
+          } finally {
+            pendingSyncOutputValidations.delete(pendingKey);
+            resolveValidation();
           }
-          return {
-            ok: !['failed', 'cancelled', 'timed_out', 'start_failed'].includes(status),
-            mode: 'sync',
-            workflowId,
-            runId,
-            runRecordId,
-            status,
-            output,
-            ...(status === 'waiting_approval' ? { pendingApproval: true, pollTool: 'archway_flows_get_run' } : {}),
-            ...(status === 'running' ? { asyncAccepted: true, pollTool: 'archway_flows_get_run' } : {}),
-          };
         }
         let started: StartWorkflowResult;
         try {

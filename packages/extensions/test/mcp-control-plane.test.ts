@@ -369,4 +369,52 @@ test('handleAgentMcpJsonRpc blocks archway_flows_ shadowing and supports async a
     },
   );
   assert.equal(directBadNamespaced.error.code, -32602);
+
+  for (const badMeta of [
+    { progressToken: true },
+    { progressToken: 'sk_live_12345678901234567890' },
+    { token: 'sk_live_12345678901234567890' },
+  ]) {
+    const rejected: any = await handleFlowMcpJsonRpc(
+      {
+        jsonrpc: '2.0',
+        id: 5,
+        method: 'tools/call',
+        params: { name: 'lookup_order', arguments: { orderId: 'ord_5' }, _meta: badMeta },
+      },
+      {
+        auth: makeAuth(),
+        listFlows: () => [makePublishedFlow('lookup_order')],
+        invokeFlow: () => ({ workflowId: 'w', runId: 'r', status: 'succeeded', output: { totalCents: 1 } }),
+      },
+    );
+    assert.equal(rejected.error.code, -32602, JSON.stringify(badMeta));
+  }
+
+  let deepSchema: Record<string, unknown> = { type: 'string' };
+  for (let i = 0; i < 31; i += 1) {
+    deepSchema = { type: 'object', properties: { n: deepSchema }, additionalProperties: false };
+  }
+  assert.equal(validateJsonSchema(deepSchema), true);
+  const deepFlow = makePublishedFlow('deep_flow');
+  deepFlow.flow.trigger.outputSchema = deepSchema;
+  const deepLegacyList: any = await handleFlowMcpJsonRpc(
+    { jsonrpc: '2.0', id: 6, method: 'tools/list' },
+    {
+      auth: makeAuth(),
+      listFlows: () => [deepFlow],
+      invokeFlow: () => ({ workflowId: 'w', runId: 'r', status: 'succeeded', output: {} }),
+    },
+  );
+  assert.equal(validateJsonSchema(deepLegacyList.result.tools[0].outputSchema), true);
+  const deepAgentList: any = await handleAgentMcpJsonRpc(
+    { jsonrpc: '2.0', id: 7, method: 'tools/list' },
+    {
+      ...makeHandlers(makeAuth()),
+      listPublishedMcpFlows: () => [deepFlow],
+      invokePublishedMcpFlow: () => ({ workflowId: 'w', runId: 'r', status: 'succeeded', output: {} }),
+    },
+  );
+  const deepAgentTool = deepAgentList.result.tools.find((t: any) => t.name === 'deep_flow');
+  assert.equal(validateJsonSchema(deepAgentTool.outputSchema), true);
 });

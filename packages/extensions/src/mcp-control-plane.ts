@@ -7,6 +7,7 @@ import {
   computeConnectorDigest,
   computeToolDigest,
   flowToMcpToolDescriptor,
+  hasUnsafeMetaSecrets,
   type FlowInvocation,
   type FlowInvokeOptions,
   type JsonRpcResponse,
@@ -647,22 +648,6 @@ function parseRpcEnvelope(request: unknown):
     return { kind: 'error', response: err(-32600, 'Invalid Request') };
   }
   return { kind: 'request', id, method: request.method, params: request.params };
-}
-
-function hasUnsafeMetaSecrets(meta: Record<string, unknown>): boolean {
-  for (const [key, value] of Object.entries(meta)) {
-    if (key === 'progressToken') {
-      if (
-        (typeof value !== 'string' && !(typeof value === 'number' && Number.isSafeInteger(value))) ||
-        scanRawSecrets(value).length > 0
-      ) {
-        return true;
-      }
-      continue;
-    }
-    if (scanRawSecrets({ [key]: value }).length > 0) return true;
-  }
-  return false;
 }
 
 function hasUnsafeControlPlaneArgs(toolName: ControlPlaneToolName, args: Record<string, unknown>): boolean {

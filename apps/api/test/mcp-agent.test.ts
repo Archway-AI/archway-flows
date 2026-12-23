@@ -718,6 +718,61 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
   assert.equal(badOutRetry.body.result.structuredContent.deduplicated, true);
   assert.equal(badOutRetry.body.result.structuredContent.status, 'failed');
 
+  let releaseRaceOut: () => void = () => {};
+  nextSyncStatus = 'succeeded';
+  nextSyncOutput = { wrongField: 'race' };
+  nextSyncError = async req => {
+    const p = `/internal/runs/${req.runRecordId}/steps`;
+    const b = JSON.stringify({
+      org_id: orgA,
+      run_id: req.runRecordId,
+      temporal_run_id: 'trun_race_out',
+      node_id: 'done',
+      attempt: 1,
+      status: 'succeeded',
+      run_status: 'succeeded',
+    });
+    const s = signInternalRequest('POST', p, Buffer.from(b), internalSecret, Math.floor(Date.now() / 1000));
+    await app.request(p, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-archway-org-id': orgA, 'x-archway-internal-signature': s },
+      body: b,
+    });
+    await new Promise<void>(resolve => {
+      releaseRaceOut = resolve;
+    });
+  };
+  const raceFirstPromise = rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+    name: 'archway_flows_trigger_run',
+    arguments: { slug: 'lookup-order', payload: { orderId: 'ord_race' }, mode: 'sync', idempotencyKey: 'idem_race_out_1' },
+  });
+  await new Promise(resolve => setTimeout(resolve, 40));
+  const raceDupPromise = rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+    name: 'archway_flows_trigger_run',
+    arguments: { slug: 'lookup-order', payload: { orderId: 'ord_race' }, mode: 'sync', idempotencyKey: 'idem_race_out_1' },
+  });
+  await new Promise(resolve => setTimeout(resolve, 25));
+  releaseRaceOut();
+  const [raceFirst, raceDup] = await Promise.all([raceFirstPromise, raceDupPromise]);
+  assert.equal(raceFirst.body.result.isError, true);
+  assert.equal(raceDup.body.result.isError, true);
+  assert.equal(raceDup.body.result.structuredContent.status, 'failed');
+
+  nextSyncStatus = 'succeeded';
+  nextSyncOutput = { wrongField: 'direct-bad' };
+  const directBadOut = await rpc('/v1/mcp', tokEditorA, 'tools/call', {
+    name: 'lookup_order',
+    arguments: { orderId: 'ord_direct_bad' },
+  });
+  assert.equal(directBadOut.body.result.isError, true);
+  const recentLookupRuns = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+    name: 'archway_flows_list_runs',
+    arguments: { flowSlug: 'lookup-order', limit: 10 },
+  });
+  const latestDirectBad = recentLookupRuns.body.result.structuredContent.runs[0];
+  assert.equal(latestDirectBad.status, 'failed');
+  assert.equal(latestDirectBad.error_summary, 'output_rejected');
+
   nextSyncOutput = { totalCents: 2500 };
   const prefixedHttpFlow = {
     schema: 'archway.flows.definition.v1',
@@ -909,4 +964,55 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
   assert.equal(slowWaitBody.result.isError, false);
   assert.equal(slowWaitBody.result.structuredContent.timedOut, true);
   assert.ok(elapsedMs < 280, `expected bounded wait deadline near 100ms, took ${elapsedMs}ms`);
+
+  let stepQueryCount = 0;
+  const slowStepsPool = {
+    async connect() {
+      return {
+        release() {},
+        async query(sql: string) {
+          if (sql.includes('FROM fl_run_steps')) {
+            stepQueryCount += 1;
+            await new Promise(resolve => setTimeout(resolve, 350));
+            return { rows: [] };
+          }
+          if (sql.includes('FROM fl_runs')) {
+            return { rows: [{ id: 'run-done-1', org_id: orgA, flow_id: 'f1', flow_slug: 'agent-echo', flow_version_id: 'v1', workflow_id: 'wf-done', run_id: 'tr-done', status: 'succeeded' }] };
+          }
+          return { rows: [] };
+        },
+      };
+    },
+  };
+  const slowStepsApp = createApp({
+    pool: slowStepsPool as any,
+    internalAuthSecret: internalSecret,
+    ingressResolver: async () => null,
+    authResolver: createStaticTokenAuthResolver({
+      [tokViewerA]: { orgId: orgA, actorId: 'viewer-a', orgRole: 'viewer', scopes: ['flows:read'] },
+    }),
+    workflowStarter: {
+      async startWorkflow(req) {
+        return { workflowId: req.workflowId, runId: 'tr-done' };
+      },
+    },
+  });
+  const t1 = Date.now();
+  const slowStepsRes = await slowStepsApp.request('/v1/mcp/agent', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${tokViewerA}`, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 12,
+      method: 'tools/call',
+      params: { name: 'archway_flows_wait_run', arguments: { runId: 'run-done-1', timeoutMs: 100 } },
+    }),
+  });
+  const stepsElapsedMs = Date.now() - t1;
+  const slowStepsBody = (await slowStepsRes.json()) as any;
+  assert.equal(slowStepsRes.status, 200);
+  assert.equal(slowStepsBody.result.isError, false);
+  assert.equal(slowStepsBody.result.structuredContent.completed, true);
+  assert.ok(stepsElapsedMs < 260, `expected bounded step loading near 100ms, took ${stepsElapsedMs}ms`);
+  assert.equal(stepQueryCount, 1);
 });

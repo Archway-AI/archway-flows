@@ -104,17 +104,32 @@ export interface McpBridgeServices {
   onSkippedFlow?: (record: PublishedFlowRecord, error: unknown) => void;
 }
 export type JsonRpcResponse = { jsonrpc: '2.0'; id: string | number | null; result?: unknown; error?: { code: number; message: string } };
+export function hasUnsafeMetaSecrets(meta: Record<string, unknown>): boolean {
+  for (const [key, value] of Object.entries(meta)) {
+    if (key === 'progressToken') {
+      if (
+        (typeof value !== 'string' && !(typeof value === 'number' && Number.isSafeInteger(value))) ||
+        scanRawSecrets(value).length > 0
+      ) {
+        return true;
+      }
+      continue;
+    }
+    if (scanRawSecrets({ [key]: value }).length > 0) return true;
+  }
+  return false;
+}
 export function buildMcpEnvelopeOutputSchema(
   flowOutputSchema: JsonSchema,
   publishedOnly = false,
 ): JsonSchema {
-  return {
+  const build = (outputProp: JsonSchema): JsonSchema => ({
     type: 'object',
     properties: {
       workflowId: { type: 'string' },
       runId: { type: 'string' },
       status: { type: 'string' },
-      output: flowOutputSchema,
+      output: outputProp,
       asyncAccepted: { type: 'boolean' },
       pendingApproval: { type: 'boolean' },
       pollTool: { type: 'string' },
@@ -127,7 +142,9 @@ export function buildMcpEnvelopeOutputSchema(
     },
     required: ['workflowId', 'runId', 'status'],
     additionalProperties: false,
-  };
+  });
+  const wrapped = build(flowOutputSchema);
+  return validateJsonSchema(wrapped) ? wrapped : build({});
 }
 export async function handleFlowMcpJsonRpc(request: unknown, services: McpBridgeServices): Promise<JsonRpcResponse | null> {
   const validId = (id: unknown): id is string | number | null => id === null || typeof id === 'string' || typeof id === 'number' && Number.isSafeInteger(id);
@@ -187,7 +204,7 @@ export async function handleFlowMcpJsonRpc(request: unknown, services: McpBridge
     const rawNamespacedMode = meta && Object.hasOwn(meta, 'archway.flows/executionMode') ? meta['archway.flows/executionMode'] : undefined;
     const executionMode = rawNamespacedMode === 'async' || rawNamespacedMode === 'sync' ? rawNamespacedMode : undefined;
     if (meta && Object.hasOwn(meta, 'archway.flows/executionMode') && executionMode === undefined) return error(-32602, 'Invalid params');
-    if (!found || scanRawSecrets(args).length || !matchesJsonSchema(args, found.descriptor.inputSchema)) return error(-32602, 'Invalid params');
+    if (!found || scanRawSecrets(args).length || (meta && hasUnsafeMetaSecrets(meta)) || !matchesJsonSchema(args, found.descriptor.inputSchema)) return error(-32602, 'Invalid params');
     if (found.descriptor.annotations.readOnlyHint ? !['owner', 'admin', 'editor'].includes(auth.orgRole) || !auth.scopes.includes('flows:read') : !['owner', 'admin'].includes(auth.orgRole) || !auth.scopes.includes('flows:write')) return error(-32003, 'Forbidden');
     const result = await services.invokeFlow(
       auth.orgId,
