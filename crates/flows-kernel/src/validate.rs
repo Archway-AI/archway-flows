@@ -2406,6 +2406,20 @@ fn node_config(
         }
     }
     match &node.kind {
+        NodeKind::Approval { .. } => {
+            if let Some(ExprOrString::String(key)) = &node.idempotency_key
+                && (key.trim().is_empty()
+                    || key.len() > 256
+                    || key.bytes().any(|b| b < 0x20 || b == 0x7f))
+            {
+                report.error(
+                    "INVALID_IDEMPOTENCY_KEY",
+                    &format!("{path}.idempotencyKey"),
+                    id,
+                    "Approval idempotencyKey must be a non-empty string up to 256 bytes without control characters.",
+                );
+            }
+        }
         NodeKind::Dedupe(config) => {
             if let Some(field) = config.get("field")
                 && let Err(code) = dedupe_field_expr(field)
@@ -4111,5 +4125,82 @@ mod tests {
                 .iter()
                 .any(|e| e.code == "FORBIDDEN_SECRET_PROFILE")
         );
+    }
+
+    #[test]
+    fn approval_idempotency_key_validates_expressions_literals_and_secrets() {
+        let make = |idempotency_key: Option<Value>| {
+            let mut approval = json!({
+                "id": "approve_action",
+                "type": "approval",
+                "ledgerAction": "subscriptions.apply.retention.offer.if.unchanged",
+                "risk": "high",
+                "target": {"$expr": "trigger.contract_id"},
+                "input": {"contract_id": {"$expr": "trigger.contract_id"}}
+            });
+            if let Some(key) = idempotency_key {
+                approval["idempotencyKey"] = key;
+            }
+            json!({
+                "schema": "archway.flows.definition.v1",
+                "slug": "approval-idem-check",
+                "title": "Approval Idempotency Check",
+                "tenant": {"connectProfileSlug": "primary"},
+                "trigger": {"id": "start", "type": "manual"},
+                "nodes": [
+                    {"id": "prep", "type": "transform", "output": {"key": {"$expr": "trigger.contract_id"}}},
+                    approval,
+                    {"id": "after", "type": "noop"}
+                ],
+                "edges": [
+                    {"from": "start", "port": "out", "to": "prep"},
+                    {"from": "prep", "port": "out", "to": "approve_action"},
+                    {"from": "approve_action", "port": "approved", "to": "after"}
+                ]
+            })
+        };
+
+        assert!(validate_flow_value(&make(None)).valid);
+        assert!(validate_flow_value(&make(Some(json!({"$expr": "steps.prep.output.key"})))).valid);
+        assert!(validate_flow_value(&make(Some(json!("static-key-1")))).valid);
+        assert!(validate_flow_value(&make(Some(json!("a".repeat(256))))).valid);
+
+        for invalid in [
+            json!(""),
+            json!("   "),
+            json!("bad\nkey"),
+            json!("bad\rkey"),
+            json!("bad\x00key"),
+            json!("bad\x7fkey"),
+            json!("a".repeat(257)),
+            json!(null),
+        ] {
+            let report = validate_flow_value(&make(Some(invalid.clone())));
+            assert!(!report.valid, "{invalid}");
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .any(|e| e.code == "INVALID_IDEMPOTENCY_KEY"),
+                "{invalid}: {:?}",
+                report.errors
+            );
+        }
+
+        let downstream =
+            validate_flow_value(&make(Some(json!({"$expr": "steps.after.output.key"}))));
+        assert!(!downstream.valid);
+        assert!(downstream.errors.iter().any(|e| e.code == "NOT_UPSTREAM"));
+
+        let empty_expr = validate_flow_value(&make(Some(json!({"$expr": ""}))));
+        assert!(!empty_expr.valid);
+        assert!(empty_expr.errors.iter().any(|e| e.code == "INVALID_EXPR"));
+
+        let raw_secret = validate_flow_value(&make(Some(json!("sk_live_1234567890abcdef123456"))));
+        assert!(!raw_secret.valid);
+        assert!(raw_secret.errors.iter().any(|e| e.code == "RAW_SECRET"));
+
+        let secret_ref = validate_flow_value(&make(Some(json!({"$secretRef": "env:API_KEY"}))));
+        assert!(!secret_ref.valid);
     }
 }

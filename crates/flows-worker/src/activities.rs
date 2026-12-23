@@ -210,6 +210,12 @@ pub struct Proposal {
     pub org_id: String,
     pub node_id: String,
     pub spec: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_profile_slug: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -599,6 +605,47 @@ fn is_read_only_connect_call(call: &ToolCall) -> bool {
         )
 }
 
+const MAX_APPROVAL_IDEMPOTENCY_KEY_BYTES: usize = 256;
+
+pub(crate) fn approval_idempotency_key(
+    workflow_id: &str,
+    input: &Proposal,
+) -> Result<String, ActivityError> {
+    match input.idempotency_key.as_deref() {
+        Some(custom) => {
+            if custom.trim().is_empty()
+                || custom.len() > MAX_APPROVAL_IDEMPOTENCY_KEY_BYTES
+                || custom.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
+                return Err(failure("INVALID_IDEMPOTENCY_KEY", true));
+            }
+            let flow_slug = input
+                .flow_slug
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| failure("INVALID_IDEMPOTENCY_KEY", true))?;
+            let connect_profile_slug = input
+                .connect_profile_slug
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| failure("INVALID_IDEMPOTENCY_KEY", true))?;
+            let digest = canonical_digest(
+                "archway.approval.idempotency.v1",
+                &json!({
+                    "orgId": input.org_id,
+                    "flowSlug": flow_slug,
+                    "connectProfileSlug": connect_profile_slug,
+                    "nodeId": input.node_id,
+                    "key": custom,
+                }),
+            )
+            .map_err(|_| failure("INVALID_IDEMPOTENCY_KEY", true))?;
+            Ok(format!("appr_{digest}"))
+        }
+        None => Ok(format!("{workflow_id}:{}", input.node_id)),
+    }
+}
+
 fn http_connector_key(url: &str) -> String {
     let parsed = reqwest::Url::parse(url).ok();
     let host = parsed
@@ -662,6 +709,35 @@ impl FlowActivities {
         )
         .await
         .map_err(data_error)
+    }
+
+    async fn run_propose_action(
+        &self,
+        workflow_id: &str,
+        input: Proposal,
+    ) -> Result<ActionState, ActivityError> {
+        let key = approval_idempotency_key(workflow_id, &input)?;
+        let spec = input.spec;
+        let digest = canonical_digest(
+            "action_ledger.action_payload.v1",
+            &json!({
+                "action": spec["action"], "target": spec["target"], "input": spec["input"],
+                "amountCents": spec["amountCents"], "currency": spec["currency"]
+            }),
+        )
+        .map_err(|_| failure("INVALID_ARGS", true))?;
+        let res = self
+            .ledger
+            .propose_action(&spec, &key)
+            .await
+            .map_err(ledger_error)?;
+        if res.action.org_id != input.org_id
+            || res.action.payload_sha256 != digest
+            || res.action.action != spec["action"]
+        {
+            return Err(failure("ACTION_MISMATCH", true));
+        }
+        ActionState::from_snapshot(res.action, res.warrant, Some(res.receipt.id))
     }
 }
 
@@ -1019,28 +1095,7 @@ impl FlowActivities {
             .workflow_id
             .as_deref()
             .ok_or_else(|| failure("INVALID_ARGS", true))?;
-        let key = format!("{workflow_id}:{}", input.node_id);
-        let spec = input.spec;
-        let digest = canonical_digest(
-            "action_ledger.action_payload.v1",
-            &json!({
-                "action": spec["action"], "target": spec["target"], "input": spec["input"],
-                "amountCents": spec["amountCents"], "currency": spec["currency"]
-            }),
-        )
-        .map_err(|_| failure("INVALID_ARGS", true))?;
-        let res = self
-            .ledger
-            .propose_action(&spec, &key)
-            .await
-            .map_err(ledger_error)?;
-        if res.action.org_id != input.org_id
-            || res.action.payload_sha256 != digest
-            || res.action.action != spec["action"]
-        {
-            return Err(failure("ACTION_MISMATCH", true));
-        }
-        ActionState::from_snapshot(res.action, res.warrant, Some(res.receipt.id))
+        self.run_propose_action(workflow_id, input).await
     }
 
     #[activity(name = "ledger.poll_action")]

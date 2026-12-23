@@ -1,0 +1,916 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "estate-vip-churn-rescue",
+  "title": "Rescue a VIP subscriber who asks to cancel",
+  "description": "When a subscriber asks to cancel, refresh the contract and CRM account. If the refreshed contract, customer and active cancellation request match the event and the subscriber is VIP, strategic or worth at least 250,000 cents, open an urgent Helpdesk ticket, create a CRM owner task and pause promotions, keyed to the contract and request so repeats reuse them. Compute a retention offer up to 15% at the largest whole percent within 1,500 cents and propose approval with an idempotency key bound to every approval payload field, including customer and billing date, so retries and duplicates share one Action Ledger proposal. If that shared approval already executed, exit cleanly; otherwise recheck the contract and apply the offer if request, customer, revision, amount, currency and billing date are unchanged. Tag the ticket discounted only when Connect confirms the offer applied to that contract, otherwise tag it not applied.",
+  "tenant": {
+    "connectProfileSlug": "store-primary"
+  },
+  "trigger": {
+    "id": "on_event",
+    "type": "connections_event",
+    "eventName": "cancellation_requested",
+    "idempotencyKey": {
+      "$expr": "trigger.event_id"
+    }
+  },
+  "nodes": [
+    {
+      "id": "refresh_subscription",
+      "type": "refresh_entity",
+      "tool": "subscriptions_get_contract_health",
+      "schemaHash": "sha256:a4b7f3bd07529e0eaa8ee204f31b79da50bd3c36a7f91e3588872c2465fc300a",
+      "sideEffects": "none",
+      "args": {
+        "contract_id": {
+          "$expr": "trigger.properties.contract_id"
+        }
+      }
+    },
+    {
+      "id": "refresh_account",
+      "type": "refresh_entity",
+      "tool": "crm_get_account_health",
+      "schemaHash": "sha256:f8b59d0248e74f6ec780ee330c85051f1f244d7711def9a50a784e870cfa4c2e",
+      "sideEffects": "none",
+      "args": {
+        "account_ref": {
+          "$expr": "concat('contract:', steps.refresh_subscription.output.contract_id)"
+        }
+      }
+    },
+    {
+      "id": "compare_request",
+      "type": "compare_datasets",
+      "a": [
+        {
+          "contract_id": {
+            "$expr": "coalesce(trigger.properties.contract_id, '')"
+          },
+          "customer_id": {
+            "$expr": "coalesce(trigger.properties.customer_id, '')"
+          },
+          "cancellation_request_id": {
+            "$expr": "coalesce(trigger.properties.cancellation_request_id, '')"
+          }
+        }
+      ],
+      "b": [
+        {
+          "contract_id": {
+            "$expr": "coalesce(steps.refresh_subscription.output.contract_id, '')"
+          },
+          "customer_id": {
+            "$expr": "coalesce(steps.refresh_subscription.output.customer_id, '')"
+          },
+          "cancellation_request_id": {
+            "$expr": "coalesce(steps.refresh_subscription.output.active_cancellation_request_id, '')"
+          }
+        }
+      ],
+      "keyField": "cancellation_request_id"
+    },
+    {
+      "id": "vip_still_cancelling",
+      "type": "branch",
+      "condition": {
+        "op": "and",
+        "children": [
+          {
+            "op": "eq",
+            "path": "steps.refresh_subscription.output.cancellation_requested",
+            "value": true
+          },
+          {
+            "op": "eq",
+            "path": "steps.refresh_subscription.output.status",
+            "value": "active"
+          },
+          {
+            "op": "any",
+            "path": "steps.compare_request.output.same",
+            "where": {
+              "op": "and",
+              "children": [
+                {
+                  "op": "neq",
+                  "path": "cancellation_request_id",
+                  "value": ""
+                },
+                {
+                  "op": "neq",
+                  "path": "contract_id",
+                  "value": ""
+                },
+                {
+                  "op": "neq",
+                  "path": "customer_id",
+                  "value": ""
+                }
+              ]
+            }
+          },
+          {
+            "op": "or",
+            "children": [
+              {
+                "op": "eq",
+                "path": "steps.refresh_subscription.output.tier",
+                "value": "vip"
+              },
+              {
+                "op": "eq",
+                "path": "steps.refresh_account.output.tier",
+                "value": "strategic"
+              },
+              {
+                "op": "gte",
+                "path": "steps.refresh_subscription.output.lifetime_value_cents",
+                "value": 250000
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "derive_rescue_keys",
+      "type": "code",
+      "language": "javascript",
+      "sideEffects": "none",
+      "code": "const sha256Hex = (text) => {\n  const bytes = [];\n  for (const symbol of text) {\n    const point = symbol.codePointAt(0);\n    if (point < 0x80) bytes.push(point);\n    else if (point < 0x800) bytes.push(0xc0 | (point >> 6), 0x80 | (point & 63));\n    else if (point < 0x10000) bytes.push(0xe0 | (point >> 12), 0x80 | ((point >> 6) & 63), 0x80 | (point & 63));\n    else bytes.push(0xf0 | (point >> 18), 0x80 | ((point >> 12) & 63), 0x80 | ((point >> 6) & 63), 0x80 | (point & 63));\n  }\n  const bitLength = bytes.length * 8;\n  bytes.push(0x80);\n  while (bytes.length % 64 !== 56) bytes.push(0);\n  for (let shift = 56; shift >= 0; shift -= 8) bytes.push(Math.floor(bitLength / 2 ** shift) % 256);\n  const table = '428a2f9871374491b5c0fbcfe9b5dba53956c25b59f111f1923f82a4ab1c5ed5d807aa9812835b01243185be550c7dc372be5d7480deb1fe9bdc06a7c19bf174e49b69c1efbe47860fc19dc6240ca1cc2de92c6f4a7484aa5cb0a9dc76f988da983e5152a831c66db00327c8bf597fc7c6e00bf3d5a7914706ca63511429296727b70a852e1b21384d2c6dfc53380d13650a7354766a0abb81c2c92e92722c85a2bfe8a1a81a664bc24b8b70c76c51a3d192e819d6990624f40e3585106aa07019a4c1161e376c082748774c34b0bcb5391c0cb34ed8aa4a5b9cca4f682e6ff3748f82ee78a5636f84c878148cc7020890befffaa4506cebbef9a3f7c67178f2';\n  const k = Array.from({ length: 64 }, (_, index) => parseInt(table.slice(index * 8, index * 8 + 8), 16));\n  const rotate = (value, bits) => (value >>> bits) | (value << (32 - bits));\n  let state = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];\n  for (let offset = 0; offset < bytes.length; offset += 64) {\n    const w = [];\n    for (let index = 0; index < 64; index += 1) {\n      if (index < 16) {\n        const at = offset + index * 4;\n        w.push((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]);\n      } else {\n        const low = rotate(w[index - 15], 7) ^ rotate(w[index - 15], 18) ^ (w[index - 15] >>> 3);\n        const high = rotate(w[index - 2], 17) ^ rotate(w[index - 2], 19) ^ (w[index - 2] >>> 10);\n        w.push((w[index - 16] + low + w[index - 7] + high) | 0);\n      }\n    }\n    let [a, b, c, d, e, f, g, h] = state;\n    for (let index = 0; index < 64; index += 1) {\n      const first = (h + (rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25)) + ((e & f) ^ (~e & g)) + k[index] + w[index]) | 0;\n      const second = ((rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;\n      h = g;\n      g = f;\n      f = e;\n      e = (d + first) | 0;\n      d = c;\n      c = b;\n      b = a;\n      a = (first + second) | 0;\n    }\n    const mixed = [a, b, c, d, e, f, g, h];\n    state = state.map((word, index) => (word + mixed[index]) | 0);\n  }\n  return state.map((word) => (word >>> 0).toString(16).padStart(8, '0')).join('');\n};\nconst contractId = input.contract_id;\nconst requestId = input.cancellation_request_id;\nif (typeof contractId !== 'string' || contractId === '' || typeof requestId !== 'string' || requestId === '') throw new Error('contract_id and cancellation_request_id must be non-empty strings');\nconst digest = sha256Hex(JSON.stringify([contractId, requestId]));\nreturn { ticket_key: 'vip-rescue-ticket:' + digest, task_key: 'vip-rescue-task:' + digest, pause_key: 'vip-rescue-pause:' + digest, applied_key: 'vip-rescue-applied:' + digest, declined_key: 'vip-rescue-declined:' + digest, stale_key: 'vip-rescue-stale:' + digest };",
+      "input": {
+        "contract_id": {
+          "$expr": "steps.refresh_subscription.output.contract_id"
+        },
+        "cancellation_request_id": {
+          "$expr": "steps.refresh_subscription.output.active_cancellation_request_id"
+        }
+      }
+    },
+    {
+      "id": "open_rescue_ticket",
+      "type": "connect_tool",
+      "tool": "helpdesk_create_ticket",
+      "schemaHash": "sha256:56c37c0a9ee8ea6c331949a75cff56a5fd2477fe893d6945f1f8a5baaf86660f",
+      "sideEffects": "non_idempotent",
+      "args": {
+        "external_ref": {
+          "$expr": "concat('contract:', steps.refresh_subscription.output.contract_id)"
+        },
+        "customer_id": {
+          "$expr": "steps.refresh_subscription.output.customer_id"
+        },
+        "subject": {
+          "$expr": "concat('VIP cancellation requested on contract ', steps.refresh_subscription.output.contract_id)"
+        },
+        "priority": "urgent",
+        "queue_id": "vip_support",
+        "sla_tier": "vip",
+        "note": {
+          "$expr": "concat('Cancellation reason: ', steps.refresh_subscription.output.cancellation_reason_code, '. Account health: ', steps.refresh_account.output.health_status, '.')"
+        }
+      },
+      "idempotencyKey": {
+        "$expr": "steps.derive_rescue_keys.output.ticket_key"
+      }
+    },
+    {
+      "id": "create_owner_task",
+      "type": "connect_tool",
+      "tool": "crm_create_task",
+      "schemaHash": "sha256:821e17fecb8ba4150f09573ae0b5adc9eb64d3f654cda78f874dde0abac178ac",
+      "sideEffects": "idempotent",
+      "args": {
+        "object_slug": "company",
+        "record_id": {
+          "$expr": "steps.refresh_account.output.company_id"
+        },
+        "title": {
+          "$expr": "concat('Call VIP subscriber before contract ', steps.refresh_subscription.output.contract_id, ' cancels')"
+        },
+        "priority": "urgent",
+        "assignee_id": {
+          "$expr": "steps.refresh_account.output.owner_id"
+        }
+      },
+      "idempotencyKey": {
+        "$expr": "steps.derive_rescue_keys.output.task_key"
+      }
+    },
+    {
+      "id": "pause_promotions",
+      "type": "connect_tool",
+      "tool": "campaigns_pause_profile_promotions",
+      "schemaHash": "sha256:8c7673e53e98382063e6e76e4d1c09394721e8e2da26e582c358c78926996668",
+      "sideEffects": "idempotent",
+      "args": {
+        "profile_id": {
+          "$expr": "concat('customer:', steps.refresh_subscription.output.customer_id)"
+        },
+        "reason": "churn_risk",
+        "pause_days": 14
+      },
+      "idempotencyKey": {
+        "$expr": "steps.derive_rescue_keys.output.pause_key"
+      }
+    },
+    {
+      "id": "compute_discount",
+      "type": "code",
+      "language": "javascript",
+      "code": "const amount = input.amount_cents;\nif (!Number.isSafeInteger(amount) || amount < 0) throw new Error('amount_cents must be a non-negative integer');\nconst discount_percent = amount === 0 ? 0 : Math.min(15, Math.floor(150000 / amount));\nreturn { discount_percent, discount_cents: Math.floor(amount * discount_percent / 100) };",
+      "input": {
+        "amount_cents": {
+          "$expr": "steps.refresh_subscription.output.amount_cents"
+        }
+      }
+    },
+    {
+      "id": "offer_has_value",
+      "type": "branch",
+      "condition": {
+        "op": "and",
+        "children": [
+          {
+            "op": "gte",
+            "path": "steps.compute_discount.output.discount_percent",
+            "value": 1
+          },
+          {
+            "op": "gte",
+            "path": "steps.compute_discount.output.discount_cents",
+            "value": 1
+          }
+        ]
+      }
+    },
+    {
+      "id": "derive_approval_key",
+      "type": "code",
+      "language": "javascript",
+      "sideEffects": "none",
+      "code": "const sha256Hex = (text) => {\n  const bytes = [];\n  for (const symbol of text) {\n    const point = symbol.codePointAt(0);\n    if (point < 0x80) bytes.push(point);\n    else if (point < 0x800) bytes.push(0xc0 | (point >> 6), 0x80 | (point & 63));\n    else if (point < 0x10000) bytes.push(0xe0 | (point >> 12), 0x80 | ((point >> 6) & 63), 0x80 | (point & 63));\n    else bytes.push(0xf0 | (point >> 18), 0x80 | ((point >> 12) & 63), 0x80 | ((point >> 6) & 63), 0x80 | (point & 63));\n  }\n  const bitLength = bytes.length * 8;\n  bytes.push(0x80);\n  while (bytes.length % 64 !== 56) bytes.push(0);\n  for (let shift = 56; shift >= 0; shift -= 8) bytes.push(Math.floor(bitLength / 2 ** shift) % 256);\n  const table = '428a2f9871374491b5c0fbcfe9b5dba53956c25b59f111f1923f82a4ab1c5ed5d807aa9812835b01243185be550c7dc372be5d7480deb1fe9bdc06a7c19bf174e49b69c1efbe47860fc19dc6240ca1cc2de92c6f4a7484aa5cb0a9dc76f988da983e5152a831c66db00327c8bf597fc7c6e00bf3d5a7914706ca63511429296727b70a852e1b21384d2c6dfc53380d13650a7354766a0abb81c2c92e92722c85a2bfe8a1a81a664bc24b8b70c76c51a3d192e819d6990624f40e3585106aa07019a4c1161e376c082748774c34b0bcb5391c0cb34ed8aa4a5b9cca4f682e6ff3748f82ee78a5636f84c878148cc7020890befffaa4506cebbef9a3f7c67178f2';\n  const k = Array.from({ length: 64 }, (_, index) => parseInt(table.slice(index * 8, index * 8 + 8), 16));\n  const rotate = (value, bits) => (value >>> bits) | (value << (32 - bits));\n  let state = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];\n  for (let offset = 0; offset < bytes.length; offset += 64) {\n    const w = [];\n    for (let index = 0; index < 64; index += 1) {\n      if (index < 16) {\n        const at = offset + index * 4;\n        w.push((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]);\n      } else {\n        const low = rotate(w[index - 15], 7) ^ rotate(w[index - 15], 18) ^ (w[index - 15] >>> 3);\n        const high = rotate(w[index - 2], 17) ^ rotate(w[index - 2], 19) ^ (w[index - 2] >>> 10);\n        w.push((w[index - 16] + low + w[index - 7] + high) | 0);\n      }\n    }\n    let [a, b, c, d, e, f, g, h] = state;\n    for (let index = 0; index < 64; index += 1) {\n      const first = (h + (rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25)) + ((e & f) ^ (~e & g)) + k[index] + w[index]) | 0;\n      const second = ((rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;\n      h = g;\n      g = f;\n      f = e;\n      e = (d + first) | 0;\n      d = c;\n      c = b;\n      b = a;\n      a = (first + second) | 0;\n    }\n    const mixed = [a, b, c, d, e, f, g, h];\n    state = state.map((word, index) => (word + mixed[index]) | 0);\n  }\n  return state.map((word) => (word >>> 0).toString(16).padStart(8, '0')).join('');\n};\nconst nonEmpty = (value, name) => {\n  if (typeof value !== 'string' || value.trim() === '') throw new Error(name + ' must be a non-empty string');\n  return value;\n};\nconst nonNegInt = (value, name) => {\n  if (!Number.isSafeInteger(value) || value < 0) throw new Error(name + ' must be a non-negative integer');\n  return value;\n};\nconst payload = [\n  nonEmpty(input.contract_id, 'contract_id'),\n  nonEmpty(input.customer_id, 'customer_id'),\n  nonEmpty(input.active_cancellation_request_id, 'active_cancellation_request_id'),\n  nonEmpty(input.contract_revision, 'contract_revision'),\n  nonNegInt(input.amount_cents, 'amount_cents'),\n  nonEmpty(input.currency, 'currency'),\n  nonNegInt(input.discount_percent, 'discount_percent'),\n  nonNegInt(input.discount_cents, 'discount_cents'),\n  nonEmpty(input.tier, 'tier'),\n  nonNegInt(input.lifetime_value_cents, 'lifetime_value_cents'),\n  nonEmpty(input.health_status, 'health_status'),\n  nonEmpty(input.next_billing_at, 'next_billing_at')\n];\nreturn { approval_key: 'vip-rescue-approval:' + sha256Hex(JSON.stringify(payload)) };",
+      "input": {
+        "contract_id": {
+          "$expr": "steps.refresh_subscription.output.contract_id"
+        },
+        "customer_id": {
+          "$expr": "steps.refresh_subscription.output.customer_id"
+        },
+        "active_cancellation_request_id": {
+          "$expr": "steps.refresh_subscription.output.active_cancellation_request_id"
+        },
+        "contract_revision": {
+          "$expr": "steps.refresh_subscription.output.contract_revision"
+        },
+        "amount_cents": {
+          "$expr": "steps.refresh_subscription.output.amount_cents"
+        },
+        "currency": {
+          "$expr": "steps.refresh_subscription.output.currency"
+        },
+        "discount_percent": {
+          "$expr": "steps.compute_discount.output.discount_percent"
+        },
+        "discount_cents": {
+          "$expr": "steps.compute_discount.output.discount_cents"
+        },
+        "tier": {
+          "$expr": "steps.refresh_subscription.output.tier"
+        },
+        "lifetime_value_cents": {
+          "$expr": "steps.refresh_subscription.output.lifetime_value_cents"
+        },
+        "health_status": {
+          "$expr": "steps.refresh_account.output.health_status"
+        },
+        "next_billing_at": {
+          "$expr": "coalesce(steps.refresh_subscription.output.next_billing_at, 'unscheduled')"
+        }
+      }
+    },
+    {
+      "id": "approve_retention",
+      "type": "approval",
+      "idempotencyKey": {
+        "$expr": "steps.derive_approval_key.output.approval_key"
+      },
+      "ledgerAction": "subscriptions.apply.retention.offer.if.unchanged",
+      "governedTool": "subscriptions_apply_retention_offer_if_unchanged",
+      "governedSchemaHash": "sha256:afe9af915884659fed6d66c89387c80339a7357ecf5204930aee34b252156ca0",
+      "governedArgs": {
+        "contract_id": {
+          "$expr": "steps.refresh_subscription.output.contract_id"
+        },
+        "offer_code": "save_15_pct",
+        "discount_percent": {
+          "$expr": "steps.compute_discount.output.discount_percent"
+        },
+        "expected_cancellation_request_id": {
+          "$expr": "steps.refresh_subscription.output.active_cancellation_request_id"
+        },
+        "expected_contract_revision": {
+          "$expr": "steps.refresh_subscription.output.contract_revision"
+        }
+      },
+      "risk": "high",
+      "target": {
+        "$expr": "steps.refresh_subscription.output.contract_id"
+      },
+      "amountCents": {
+        "$expr": "steps.compute_discount.output.discount_cents"
+      },
+      "currency": {
+        "$expr": "steps.refresh_subscription.output.currency"
+      },
+      "expiresInSec": 86400,
+      "input": {
+        "contract_id": {
+          "$expr": "steps.refresh_subscription.output.contract_id"
+        },
+        "customer_id": {
+          "$expr": "steps.refresh_subscription.output.customer_id"
+        },
+        "cancellation_request_id": {
+          "$expr": "steps.refresh_subscription.output.active_cancellation_request_id"
+        },
+        "expected_cancellation_request_id": {
+          "$expr": "steps.refresh_subscription.output.active_cancellation_request_id"
+        },
+        "expected_contract_revision": {
+          "$expr": "steps.refresh_subscription.output.contract_revision"
+        },
+        "offer_code": "save_15_pct",
+        "discount_percent": {
+          "$expr": "steps.compute_discount.output.discount_percent"
+        },
+        "discount_cents": {
+          "$expr": "steps.compute_discount.output.discount_cents"
+        },
+        "currency": {
+          "$expr": "steps.refresh_subscription.output.currency"
+        },
+        "tier": {
+          "$expr": "steps.refresh_subscription.output.tier"
+        },
+        "lifetime_value_cents": {
+          "$expr": "steps.refresh_subscription.output.lifetime_value_cents"
+        },
+        "health_status": {
+          "$expr": "steps.refresh_account.output.health_status"
+        },
+        "amount_cents": {
+          "$expr": "steps.refresh_subscription.output.amount_cents"
+        },
+        "next_billing_at": {
+          "$expr": "coalesce(steps.refresh_subscription.output.next_billing_at, 'unscheduled')"
+        }
+      }
+    },
+    {
+      "id": "offer_already_executed",
+      "type": "branch",
+      "condition": {
+        "op": "eq",
+        "path": "steps.approve_retention.output.alreadyExecuted",
+        "value": true
+      }
+    },
+    {
+      "id": "recheck_subscription",
+      "type": "refresh_entity",
+      "tool": "subscriptions_get_contract_health",
+      "schemaHash": "sha256:a4b7f3bd07529e0eaa8ee204f31b79da50bd3c36a7f91e3588872c2465fc300a",
+      "sideEffects": "none",
+      "args": {
+        "contract_id": {
+          "$expr": "steps.refresh_subscription.output.contract_id"
+        }
+      }
+    },
+    {
+      "id": "compare_terms",
+      "type": "compare_datasets",
+      "a": [
+        {
+          "contract_id": {
+            "$expr": "steps.refresh_subscription.output.contract_id"
+          },
+          "customer_id": {
+            "$expr": "coalesce(steps.refresh_subscription.output.customer_id, '')"
+          },
+          "active_cancellation_request_id": {
+            "$expr": "coalesce(steps.refresh_subscription.output.active_cancellation_request_id, '')"
+          },
+          "contract_revision": {
+            "$expr": "steps.refresh_subscription.output.contract_revision"
+          },
+          "amount_cents": {
+            "$expr": "steps.refresh_subscription.output.amount_cents"
+          },
+          "currency": {
+            "$expr": "steps.refresh_subscription.output.currency"
+          },
+          "next_billing_at": {
+            "$expr": "coalesce(steps.refresh_subscription.output.next_billing_at, 'unscheduled')"
+          }
+        }
+      ],
+      "b": [
+        {
+          "contract_id": {
+            "$expr": "steps.recheck_subscription.output.contract_id"
+          },
+          "customer_id": {
+            "$expr": "coalesce(steps.recheck_subscription.output.customer_id, '')"
+          },
+          "active_cancellation_request_id": {
+            "$expr": "coalesce(steps.recheck_subscription.output.active_cancellation_request_id, '')"
+          },
+          "contract_revision": {
+            "$expr": "steps.recheck_subscription.output.contract_revision"
+          },
+          "amount_cents": {
+            "$expr": "steps.recheck_subscription.output.amount_cents"
+          },
+          "currency": {
+            "$expr": "steps.recheck_subscription.output.currency"
+          },
+          "next_billing_at": {
+            "$expr": "coalesce(steps.recheck_subscription.output.next_billing_at, 'unscheduled')"
+          }
+        }
+      ],
+      "keyField": "contract_id"
+    },
+    {
+      "id": "still_eligible_after_approval",
+      "type": "branch",
+      "condition": {
+        "op": "and",
+        "children": [
+          {
+            "op": "eq",
+            "path": "steps.recheck_subscription.output.status",
+            "value": "active"
+          },
+          {
+            "op": "eq",
+            "path": "steps.recheck_subscription.output.cancellation_requested",
+            "value": true
+          },
+          {
+            "op": "any",
+            "path": "steps.compare_terms.output.same",
+            "where": {
+              "op": "exists",
+              "path": "contract_id",
+              "value": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "apply_retention_offer",
+      "type": "connect_tool",
+      "tool": "subscriptions_apply_retention_offer_if_unchanged",
+      "schemaHash": "sha256:afe9af915884659fed6d66c89387c80339a7357ecf5204930aee34b252156ca0",
+      "sideEffects": "non_idempotent",
+      "args": {
+        "contract_id": {
+          "$expr": "steps.refresh_subscription.output.contract_id"
+        },
+        "offer_code": "save_15_pct",
+        "discount_percent": {
+          "$expr": "steps.compute_discount.output.discount_percent"
+        },
+        "expected_cancellation_request_id": {
+          "$expr": "steps.refresh_subscription.output.active_cancellation_request_id"
+        },
+        "expected_contract_revision": {
+          "$expr": "steps.refresh_subscription.output.contract_revision"
+        }
+      },
+      "idempotencyKey": {
+        "$expr": "steps.approve_retention.output.warrant.actionId"
+      },
+      "warrantRef": {
+        "$expr": "steps.approve_retention.output.warrant"
+      }
+    },
+    {
+      "id": "verify_applied_contract",
+      "type": "compare_datasets",
+      "a": [
+        {
+          "contract_id": {
+            "$expr": "coalesce(steps.apply_retention_offer.output.contract_id, '')"
+          }
+        }
+      ],
+      "b": [
+        {
+          "contract_id": {
+            "$expr": "coalesce(steps.recheck_subscription.output.contract_id, '')"
+          }
+        }
+      ],
+      "keyField": "contract_id"
+    },
+    {
+      "id": "offer_was_applied",
+      "type": "branch",
+      "condition": {
+        "op": "and",
+        "children": [
+          {
+            "op": "eq",
+            "path": "steps.apply_retention_offer.output.applied",
+            "value": true
+          },
+          {
+            "op": "any",
+            "path": "steps.verify_applied_contract.output.same",
+            "where": {
+              "op": "neq",
+              "path": "contract_id",
+              "value": ""
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "tag_offer_applied",
+      "type": "connect_tool",
+      "tool": "helpdesk_tag_ticket",
+      "schemaHash": "sha256:1c4e948be4f5313484150034c45220a807f70c3698dfd779293a10c2229a73d7",
+      "sideEffects": "idempotent",
+      "args": {
+        "ticket_id": {
+          "$expr": "steps.open_rescue_ticket.output.ticket_id"
+        },
+        "tag": "retention-offer-applied"
+      },
+      "idempotencyKey": {
+        "$expr": "steps.derive_rescue_keys.output.applied_key"
+      }
+    },
+    {
+      "id": "note_offer_declined",
+      "type": "connect_tool",
+      "tool": "helpdesk_add_internal_note",
+      "schemaHash": "sha256:9f13c689c200f78b1d74846ea50c09b12ff3aa8caa1b96e98a73f77a9754fa13",
+      "sideEffects": "non_idempotent",
+      "args": {
+        "ticket_id": {
+          "$expr": "steps.open_rescue_ticket.output.ticket_id"
+        },
+        "note": "The retention offer was not approved. Continue the rescue conversation without a discount."
+      },
+      "idempotencyKey": {
+        "$expr": "steps.derive_rescue_keys.output.declined_key"
+      }
+    },
+    {
+      "id": "tag_offer_stale",
+      "type": "connect_tool",
+      "tool": "helpdesk_tag_ticket",
+      "schemaHash": "sha256:1c4e948be4f5313484150034c45220a807f70c3698dfd779293a10c2229a73d7",
+      "sideEffects": "idempotent",
+      "args": {
+        "ticket_id": {
+          "$expr": "steps.open_rescue_ticket.output.ticket_id"
+        },
+        "tag": "retention-offer-not-applied-terms-changed"
+      },
+      "idempotencyKey": {
+        "$expr": "steps.derive_rescue_keys.output.stale_key"
+      }
+    },
+    {
+      "id": "duplicate_rescue_request",
+      "type": "noop",
+      "output": {
+        "reason": "duplicate-rescue-request"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "on_event",
+      "port": "out",
+      "to": "refresh_subscription"
+    },
+    {
+      "from": "refresh_subscription",
+      "port": "out",
+      "to": "refresh_account"
+    },
+    {
+      "from": "refresh_account",
+      "port": "out",
+      "to": "compare_request"
+    },
+    {
+      "from": "compare_request",
+      "port": "out",
+      "to": "vip_still_cancelling"
+    },
+    {
+      "from": "vip_still_cancelling",
+      "port": "true",
+      "to": "derive_rescue_keys"
+    },
+    {
+      "from": "derive_rescue_keys",
+      "port": "out",
+      "to": "open_rescue_ticket"
+    },
+    {
+      "from": "open_rescue_ticket",
+      "port": "out",
+      "to": "create_owner_task"
+    },
+    {
+      "from": "create_owner_task",
+      "port": "out",
+      "to": "pause_promotions"
+    },
+    {
+      "from": "pause_promotions",
+      "port": "out",
+      "to": "compute_discount"
+    },
+    {
+      "from": "compute_discount",
+      "port": "out",
+      "to": "offer_has_value"
+    },
+    {
+      "from": "offer_has_value",
+      "port": "true",
+      "to": "derive_approval_key"
+    },
+    {
+      "from": "derive_approval_key",
+      "port": "out",
+      "to": "approve_retention"
+    },
+    {
+      "from": "approve_retention",
+      "port": "approved",
+      "to": "offer_already_executed"
+    },
+    {
+      "from": "approve_retention",
+      "port": "rejected",
+      "to": "note_offer_declined"
+    },
+    {
+      "from": "approve_retention",
+      "port": "expired",
+      "to": "note_offer_declined"
+    },
+    {
+      "from": "offer_already_executed",
+      "port": "true",
+      "to": "duplicate_rescue_request"
+    },
+    {
+      "from": "offer_already_executed",
+      "port": "false",
+      "to": "recheck_subscription"
+    },
+    {
+      "from": "recheck_subscription",
+      "port": "out",
+      "to": "compare_terms"
+    },
+    {
+      "from": "compare_terms",
+      "port": "out",
+      "to": "still_eligible_after_approval"
+    },
+    {
+      "from": "still_eligible_after_approval",
+      "port": "true",
+      "to": "apply_retention_offer"
+    },
+    {
+      "from": "still_eligible_after_approval",
+      "port": "false",
+      "to": "tag_offer_stale"
+    },
+    {
+      "from": "apply_retention_offer",
+      "port": "out",
+      "to": "verify_applied_contract"
+    },
+    {
+      "from": "verify_applied_contract",
+      "port": "out",
+      "to": "offer_was_applied"
+    },
+    {
+      "from": "offer_was_applied",
+      "port": "true",
+      "to": "tag_offer_applied"
+    },
+    {
+      "from": "offer_was_applied",
+      "port": "false",
+      "to": "tag_offer_stale"
+    }
+  ],
+  "pinData": {
+    "on_event": {
+      "event_id": "evt_cancellation_requested_5127",
+      "properties": {
+        "contract_id": "contract_456",
+        "customer_id": "customer_456",
+        "cancellation_request_id": "cancel_req_456",
+        "reason_code": "too_expensive",
+        "amount_cents": 12000,
+        "currency": "USD",
+        "effective_at": "2026-01-15T00:00:00Z",
+        "occurred_at": "2026-01-01T12:00:00Z"
+      }
+    },
+    "refresh_subscription": {
+      "contract_id": "contract_456",
+      "customer_id": "customer_456",
+      "status": "active",
+      "cancellation_requested": true,
+      "active_cancellation_request_id": "cancel_req_456",
+      "contract_revision": "rev_0007",
+      "cancellation_reason_code": "too_expensive",
+      "tier": "vip",
+      "lifetime_value_cents": 384000,
+      "amount_cents": 12000,
+      "currency": "USD",
+      "renewal_count": 32,
+      "next_billing_at": "2026-01-15T00:00:00Z",
+      "updated_at": "2026-01-01T12:00:05Z"
+    },
+    "refresh_account": {
+      "company_id": "company_456",
+      "owner_id": "alice",
+      "health_status": "at_risk",
+      "health_score": 41,
+      "tier": "strategic",
+      "lifetime_value_cents": 384000,
+      "open_deal_count": 0,
+      "open_task_count": 1,
+      "renewal_at": "2026-01-15T00:00:00Z",
+      "updated_at": "2026-01-01T12:00:05Z"
+    },
+    "derive_rescue_keys": {
+      "ticket_key": "vip-rescue-ticket:b3c0118a3390a56e2d243f616d7fa84c3b9725c9657456bb9e7d3f953a377446",
+      "task_key": "vip-rescue-task:b3c0118a3390a56e2d243f616d7fa84c3b9725c9657456bb9e7d3f953a377446",
+      "pause_key": "vip-rescue-pause:b3c0118a3390a56e2d243f616d7fa84c3b9725c9657456bb9e7d3f953a377446",
+      "applied_key": "vip-rescue-applied:b3c0118a3390a56e2d243f616d7fa84c3b9725c9657456bb9e7d3f953a377446",
+      "declined_key": "vip-rescue-declined:b3c0118a3390a56e2d243f616d7fa84c3b9725c9657456bb9e7d3f953a377446",
+      "stale_key": "vip-rescue-stale:b3c0118a3390a56e2d243f616d7fa84c3b9725c9657456bb9e7d3f953a377446"
+    },
+    "open_rescue_ticket": {
+      "ticket_id": "ticket_9001",
+      "status": "open"
+    },
+    "create_owner_task": {
+      "id": "task_9001",
+      "status": "open"
+    },
+    "compute_discount": {
+      "discount_percent": 12,
+      "discount_cents": 1440
+    },
+    "derive_approval_key": {
+      "approval_key": "vip-rescue-approval:f272cadcae2fd9e463c207b06af9fcdedc4bd32b78b82a436d4e5e7a6656df40"
+    },
+    "recheck_subscription": {
+      "contract_id": "contract_456",
+      "customer_id": "customer_456",
+      "status": "active",
+      "cancellation_requested": true,
+      "active_cancellation_request_id": "cancel_req_456",
+      "contract_revision": "rev_0007",
+      "cancellation_reason_code": "too_expensive",
+      "tier": "vip",
+      "lifetime_value_cents": 384000,
+      "amount_cents": 12000,
+      "currency": "USD",
+      "renewal_count": 32,
+      "next_billing_at": "2026-01-15T00:00:00Z",
+      "updated_at": "2026-01-01T18:30:00Z"
+    },
+    "apply_retention_offer": {
+      "applied": true,
+      "contract_id": "contract_456",
+      "contract_revision": "rev_0008",
+      "conflict_reason": null
+    }
+  },
+  "ui": {
+    "positions": {
+      "on_event": {
+        "x": 0,
+        "y": 200
+      },
+      "refresh_subscription": {
+        "x": 320,
+        "y": 200
+      },
+      "refresh_account": {
+        "x": 640,
+        "y": 200
+      },
+      "compare_request": {
+        "x": 960,
+        "y": 200
+      },
+      "vip_still_cancelling": {
+        "x": 1280,
+        "y": 200
+      },
+      "derive_rescue_keys": {
+        "x": 1600,
+        "y": 200
+      },
+      "open_rescue_ticket": {
+        "x": 1920,
+        "y": 200
+      },
+      "create_owner_task": {
+        "x": 2240,
+        "y": 200
+      },
+      "pause_promotions": {
+        "x": 2560,
+        "y": 200
+      },
+      "compute_discount": {
+        "x": 2880,
+        "y": 200
+      },
+      "offer_has_value": {
+        "x": 3200,
+        "y": 200
+      },
+      "derive_approval_key": {
+        "x": 3520,
+        "y": 200
+      },
+      "approve_retention": {
+        "x": 3840,
+        "y": 200
+      },
+      "offer_already_executed": {
+        "x": 4160,
+        "y": 200
+      },
+      "recheck_subscription": {
+        "x": 4480,
+        "y": 200
+      },
+      "compare_terms": {
+        "x": 4800,
+        "y": 200
+      },
+      "still_eligible_after_approval": {
+        "x": 5120,
+        "y": 200
+      },
+      "apply_retention_offer": {
+        "x": 5440,
+        "y": 200
+      },
+      "verify_applied_contract": {
+        "x": 5760,
+        "y": 200
+      },
+      "offer_was_applied": {
+        "x": 6080,
+        "y": 200
+      },
+      "tag_offer_applied": {
+        "x": 6400,
+        "y": 200
+      },
+      "note_offer_declined": {
+        "x": 4160,
+        "y": 400
+      },
+      "tag_offer_stale": {
+        "x": 6400,
+        "y": 400
+      },
+      "duplicate_rescue_request": {
+        "x": 4480,
+        "y": 600
+      }
+    }
+  }
+}

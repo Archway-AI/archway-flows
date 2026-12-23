@@ -599,3 +599,307 @@ async fn sandbox_holds_tenant_permit_during_execution_and_releases_it_afterwards
     assert_eq!(first.await.unwrap(), json!(42));
     assert_eq!(run_fast("busy").await.unwrap(), json!(42));
 }
+
+#[tokio::test]
+async fn propose_action_idempotency_key_scopes_custom_keys_and_preserves_legacy() {
+    use axum::http::HeaderMap;
+
+    let captured_keys: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let keys_srv = Arc::clone(&captured_keys);
+    let receipt = conformance_vectors()["receiptChains"]["valid"]["receipts"][0].clone();
+    let router = Router::new().route(
+        "/v1/actions",
+        post(move |headers: HeaderMap, Json(spec): Json<Value>| {
+            let keys_srv = Arc::clone(&keys_srv);
+            let receipt = receipt.clone();
+            async move {
+                let header_key = headers
+                    .get("idempotency-key")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                keys_srv.lock().unwrap().push(header_key);
+                let digest = canonical_digest(
+                    "action_ledger.action_payload.v1",
+                    &json!({
+                        "action": spec["action"],
+                        "target": spec["target"],
+                        "input": spec["input"],
+                        "amountCents": spec["amountCents"],
+                        "currency": spec["currency"],
+                    }),
+                )
+                .unwrap();
+                let org_id = spec["input"]["org_for_test"]
+                    .as_str()
+                    .unwrap_or("org_01")
+                    .to_owned();
+                Json(json!({
+                    "action": {
+                        "id": "act_custom_1",
+                        "orgId": org_id,
+                        "action": spec["action"],
+                        "payloadSha256": digest,
+                        "status": "pending_approval",
+                        "approvalUrl": "https://review.example/act_custom_1"
+                    },
+                    "warrant": null,
+                    "receipt": receipt,
+                    "replayed": false
+                }))
+            }
+        }),
+    );
+    let ledger = MockLedger::serve(router, Arc::new(Mutex::new(Vec::new()))).await;
+    let services = WorkerServices::default();
+    let activities = FlowActivities::new(
+        &services,
+        ConnectClient::new("http://127.0.0.1:1", "tok"),
+        ledger.client.clone(),
+        ControlPlaneClient::new("http://127.0.0.1:1", "tok").unwrap(),
+    );
+
+    let make_proposal = |org_id: &str,
+                         flow_slug: Option<&str>,
+                         connect_profile_slug: Option<&str>,
+                         node_id: &str,
+                         idempotency_key: Option<&str>| Proposal {
+        org_id: org_id.to_owned(),
+        node_id: node_id.to_owned(),
+        spec: json!({
+            "action": "subscriptions.apply.retention.offer.if.unchanged",
+            "target": "contract_456",
+            "input": {"org_for_test": org_id},
+            "amountCents": 1440,
+            "currency": "USD"
+        }),
+        idempotency_key: idempotency_key.map(str::to_owned),
+        flow_slug: flow_slug.map(str::to_owned),
+        connect_profile_slug: connect_profile_slug.map(str::to_owned),
+    };
+
+    let legacy_json = serde_json::to_value(make_proposal(
+        "org_01",
+        None,
+        None,
+        "approve_retention",
+        None,
+    ))
+    .unwrap();
+    assert!(legacy_json.get("idempotency_key").is_none());
+    assert!(legacy_json.get("flow_slug").is_none());
+    assert!(legacy_json.get("connect_profile_slug").is_none());
+    let roundtrip: Proposal = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(roundtrip.idempotency_key, None);
+    assert_eq!(roundtrip.flow_slug, None);
+    assert_eq!(roundtrip.connect_profile_slug, None);
+
+    let legacy_res = activities
+        .run_propose_action(
+            "wf_legacy_1",
+            make_proposal("org_01", None, None, "approve_retention", None),
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy_res.action_id, "act_custom_1");
+
+    let custom_a = activities
+        .run_propose_action(
+            "wf_run_1",
+            make_proposal(
+                "org_01",
+                Some("estate-vip-churn-rescue"),
+                Some("store-primary"),
+                "approve_retention",
+                Some("vip-rescue-approval:abc"),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(custom_a.action_id, "act_custom_1");
+
+    let custom_b_same_key_other_wf = activities
+        .run_propose_action(
+            "wf_run_2",
+            make_proposal(
+                "org_01",
+                Some("estate-vip-churn-rescue"),
+                Some("store-primary"),
+                "approve_retention",
+                Some("vip-rescue-approval:abc"),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(custom_b_same_key_other_wf.action_id, "act_custom_1");
+
+    activities
+        .run_propose_action(
+            "wf_run_1",
+            make_proposal(
+                "org_02",
+                Some("estate-vip-churn-rescue"),
+                Some("store-primary"),
+                "approve_retention",
+                Some("vip-rescue-approval:abc"),
+            ),
+        )
+        .await
+        .unwrap();
+    activities
+        .run_propose_action(
+            "wf_run_1",
+            make_proposal(
+                "org_01",
+                Some("other-flow"),
+                Some("store-primary"),
+                "approve_retention",
+                Some("vip-rescue-approval:abc"),
+            ),
+        )
+        .await
+        .unwrap();
+    activities
+        .run_propose_action(
+            "wf_run_1",
+            make_proposal(
+                "org_01",
+                Some("estate-vip-churn-rescue"),
+                Some("store-secondary"),
+                "approve_retention",
+                Some("vip-rescue-approval:abc"),
+            ),
+        )
+        .await
+        .unwrap();
+    activities
+        .run_propose_action(
+            "wf_run_1",
+            make_proposal(
+                "org_01",
+                Some("estate-vip-churn-rescue"),
+                Some("store-primary"),
+                "approve_other",
+                Some("vip-rescue-approval:abc"),
+            ),
+        )
+        .await
+        .unwrap();
+    activities
+        .run_propose_action(
+            "wf_run_1",
+            make_proposal(
+                "org_01",
+                Some("estate-vip-churn-rescue"),
+                Some("store-primary"),
+                "approve_retention",
+                Some("vip-rescue-approval:def"),
+            ),
+        )
+        .await
+        .unwrap();
+
+    let expected_custom = format!(
+        "appr_{}",
+        canonical_digest(
+            "archway.approval.idempotency.v1",
+            &json!({
+                "orgId": "org_01",
+                "flowSlug": "estate-vip-churn-rescue",
+                "connectProfileSlug": "store-primary",
+                "nodeId": "approve_retention",
+                "key": "vip-rescue-approval:abc"
+            }),
+        )
+        .unwrap()
+    );
+    let sent = captured_keys.lock().unwrap().clone();
+    assert_eq!(sent.len(), 8);
+    assert_eq!(sent[0], "wf_legacy_1:approve_retention");
+    assert_eq!(sent[1], expected_custom);
+    assert_eq!(sent[2], expected_custom);
+    assert!(sent[1].starts_with("appr_"));
+    assert_eq!(sent[1].len(), 69);
+    assert_eq!(
+        std::collections::BTreeSet::from([
+            sent[1].clone(),
+            sent[3].clone(),
+            sent[4].clone(),
+            sent[5].clone(),
+            sent[6].clone(),
+            sent[7].clone(),
+        ])
+        .len(),
+        6
+    );
+
+    let delim_left = approval_idempotency_key(
+        "wf",
+        &make_proposal("org:a", Some("flow"), Some("prof"), "b", Some("c")),
+    )
+    .unwrap();
+    let delim_right = approval_idempotency_key(
+        "wf",
+        &make_proposal("org", Some("flow"), Some("prof"), "a:b", Some("c")),
+    )
+    .unwrap();
+    assert_ne!(delim_left, delim_right);
+
+    for bad_scope in [
+        make_proposal("org_01", None, Some("store-primary"), "n", Some("k")),
+        make_proposal("org_01", Some("  "), Some("store-primary"), "n", Some("k")),
+        make_proposal("org_01", Some("flow"), None, "n", Some("k")),
+        make_proposal("org_01", Some("flow"), Some("  "), "n", Some("k")),
+    ] {
+        assert_error(
+            activities.run_propose_action("wf_bad", bad_scope).await,
+            "INVALID_IDEMPOTENCY_KEY",
+            true,
+        );
+    }
+
+    for bad in [
+        "",
+        "   ",
+        "\t\n",
+        "bad\nkey",
+        "bad\rkey",
+        "bad\0key",
+        "bad\x7fkey",
+    ] {
+        assert_error(
+            activities
+                .run_propose_action(
+                    "wf_bad",
+                    make_proposal(
+                        "org_01",
+                        Some("estate-vip-churn-rescue"),
+                        Some("store-primary"),
+                        "approve_retention",
+                        Some(bad),
+                    ),
+                )
+                .await,
+            "INVALID_IDEMPOTENCY_KEY",
+            true,
+        );
+    }
+    let oversized = "k".repeat(257);
+    assert_error(
+        activities
+            .run_propose_action(
+                "wf_bad",
+                make_proposal(
+                    "org_01",
+                    Some("estate-vip-churn-rescue"),
+                    Some("store-primary"),
+                    "approve_retention",
+                    Some(&oversized),
+                ),
+            )
+            .await,
+        "INVALID_IDEMPOTENCY_KEY",
+        true,
+    );
+    assert_eq!(captured_keys.lock().unwrap().len(), 8);
+}

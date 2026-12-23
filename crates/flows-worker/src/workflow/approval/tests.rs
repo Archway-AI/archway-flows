@@ -300,3 +300,255 @@ fn cli_and_agent_consume_only_matching_approvals_and_share_replay_protection() {
         Some("WARRANT_ALREADY_CONSUMED")
     );
 }
+
+#[test]
+fn approval_idempotency_key_resolution_rejects_invalid_and_accepts_valid_values() {
+    let make_node = |key: Option<Value>| -> NodeSpec {
+        let mut spec = json!({
+            "id": "approve_retention",
+            "type": "approval",
+            "ledgerAction": "subscriptions.apply.retention.offer.if.unchanged",
+            "target": "contract_456"
+        });
+        if let Some(value) = key {
+            spec["idempotencyKey"] = value;
+        }
+        serde_json::from_value(spec).unwrap()
+    };
+    let data = json!({
+        "steps": {
+            "derive": {
+                "output": {
+                    "key": "vip-rescue-approval:1234",
+                    "blank": "   ",
+                    "num": 42,
+                    "flag": true,
+                    "obj": {"a": 1},
+                    "ctrl": "line1\nline2",
+                    "max": "x".repeat(256),
+                    "too_long": "x".repeat(257)
+                }
+            }
+        }
+    });
+
+    assert_eq!(resolve_idempotency_key(&make_node(None), &data), Ok(None));
+    assert_eq!(
+        resolve_idempotency_key(&make_node(Some(json!("literal-key"))), &data),
+        Ok(Some("literal-key".to_owned()))
+    );
+    assert_eq!(
+        resolve_idempotency_key(
+            &make_node(Some(json!({"$expr": "steps.derive.output.key"}))),
+            &data,
+        ),
+        Ok(Some("vip-rescue-approval:1234".to_owned()))
+    );
+    assert_eq!(
+        resolve_idempotency_key(
+            &make_node(Some(json!({"$expr": "steps.derive.output.max"}))),
+            &data,
+        ),
+        Ok(Some("x".repeat(256)))
+    );
+
+    for invalid in [
+        json!(""),
+        json!("   "),
+        json!("\u{00a0}"),
+        json!("a\nb"),
+        json!("a\rb"),
+        json!("a\tb"),
+        json!("a\0b"),
+        json!("a\x7fb"),
+        json!("x".repeat(257)),
+        json!({"$expr": "steps.derive.output.blank"}),
+        json!({"$expr": "steps.derive.output.num"}),
+        json!({"$expr": "steps.derive.output.flag"}),
+        json!({"$expr": "steps.derive.output.obj"}),
+        json!({"$expr": "steps.derive.output.ctrl"}),
+        json!({"$expr": "steps.derive.output.too_long"}),
+        json!({"$expr": "steps.derive.output.missing"}),
+        json!({"$expr": ""}),
+    ] {
+        assert_eq!(
+            resolve_idempotency_key(&make_node(Some(invalid.clone())), &data),
+            Err("INVALID_IDEMPOTENCY_KEY"),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn timed_out_poll_and_propose_outcome_handle_already_executed_and_unpatched_replay() {
+    let digest = "a".repeat(64);
+    let make_state = |status: &str, payload_sha256: &str| ActionState {
+        status: status.to_owned(),
+        action_id: "act_shared_1".to_owned(),
+        payload_sha256: payload_sha256.to_owned(),
+        warrant: Some(json!({"sha256": "sha256:abc"})),
+        approval_url: "https://review.example/act_shared_1".to_owned(),
+        receipt_id: Some("rcpt_1".to_owned()),
+    };
+
+    assert_eq!(
+        resolve_timed_out_poll(make_state("approved", "wrong"), &digest, true).err(),
+        Some("ACTION_MISMATCH")
+    );
+
+    let ActionOutcome::Signal(approved) =
+        resolve_timed_out_poll(make_state("approved", &digest), &digest, true).unwrap()
+    else {
+        panic!("expected approved signal");
+    };
+    assert!(matches!(approved.decision, Decision::Approved));
+    assert_eq!(approved.action_id, "act_shared_1");
+    assert_eq!(approved.receipt_id.as_deref(), Some("rcpt_1"));
+
+    let ActionOutcome::Signal(rejected) =
+        resolve_timed_out_poll(make_state("rejected", &digest), &digest, true).unwrap()
+    else {
+        panic!("expected rejected signal");
+    };
+    assert!(matches!(rejected.decision, Decision::Rejected));
+
+    let ActionOutcome::Signal(denied) =
+        resolve_timed_out_poll(make_state("denied", &digest), &digest, true).unwrap()
+    else {
+        panic!("expected denied signal");
+    };
+    assert!(matches!(denied.decision, Decision::Rejected));
+
+    let ActionOutcome::Signal(still_pending) =
+        resolve_timed_out_poll(make_state("pending_approval", &digest), &digest, true).unwrap()
+    else {
+        panic!("expected expired signal");
+    };
+    assert!(matches!(still_pending.decision, Decision::Expired));
+    assert!(still_pending.warrant.is_none());
+    assert!(still_pending.receipt_id.is_none());
+
+    for executed_status in ["succeeded", "completed", "executed"] {
+        let from_propose = outcome_from_state(make_state(executed_status, &digest), true).unwrap();
+        let ActionOutcome::AlreadyExecuted {
+            action_id,
+            receipt_id,
+        } = from_propose
+        else {
+            panic!("expected already executed from propose for {executed_status}");
+        };
+        assert_eq!(action_id, "act_shared_1");
+        assert_eq!(receipt_id.as_deref(), Some("rcpt_1"));
+
+        let from_poll =
+            resolve_timed_out_poll(make_state(executed_status, &digest), &digest, true).unwrap();
+        let ActionOutcome::AlreadyExecuted {
+            action_id: poll_id,
+            receipt_id: poll_rcpt,
+        } = from_poll
+        else {
+            panic!("expected already executed from poll for {executed_status}");
+        };
+        let mut step_receipt = None;
+        let out = already_executed_output(
+            poll_id,
+            poll_rcpt,
+            Some("rcpt_proposal".into()),
+            &mut step_receipt,
+        );
+        assert_eq!(out.port, "approved");
+        assert_eq!(
+            out.value,
+            json!({
+                "decision": "approved",
+                "actionId": "act_shared_1",
+                "alreadyExecuted": true,
+                "receiptId": "rcpt_1"
+            })
+        );
+        assert_eq!(step_receipt.as_deref(), Some("rcpt_1"));
+
+        assert_eq!(
+            outcome_from_state(make_state(executed_status, &digest), false).err(),
+            Some("ACTION_NOT_EXECUTABLE")
+        );
+        assert_eq!(
+            resolve_timed_out_poll(make_state(executed_status, &digest), &digest, false).err(),
+            Some("ACTION_NOT_EXECUTABLE")
+        );
+    }
+
+    for failed_status in ["failed", "outcome_unknown"] {
+        assert_eq!(
+            outcome_from_state(make_state(failed_status, &digest), true).err(),
+            Some("ACTION_NOT_EXECUTABLE")
+        );
+        assert_eq!(
+            resolve_timed_out_poll(make_state(failed_status, &digest), &digest, true).err(),
+            Some("ACTION_NOT_EXECUTABLE")
+        );
+    }
+
+    let run: FlowRunInput = serde_json::from_value(json!({
+        "org_id": "org_01",
+        "flow_slug": "estate-vip-churn-rescue",
+        "flow_version_id": "v1",
+        "run_record_id": "run_1",
+        "definition": {
+            "tenant": {"connectProfileSlug": "store-primary"}
+        },
+        "trigger_event": {}
+    }))
+    .unwrap();
+    let bad_node: NodeSpec = serde_json::from_value(json!({
+        "id": "approve_retention",
+        "type": "approval",
+        "ledgerAction": "subscriptions.apply.retention.offer.if.unchanged",
+        "target": "contract_456",
+        "idempotencyKey": {"$expr": "steps.missing.output.key"}
+    }))
+    .unwrap();
+    let legacy_proposal =
+        build_proposal(&run, &bad_node, &json!({}), json!({"a": 1}), false).unwrap();
+    assert_eq!(legacy_proposal.idempotency_key, None);
+    assert_eq!(legacy_proposal.flow_slug, None);
+    assert_eq!(legacy_proposal.connect_profile_slug, None);
+    let legacy_serialized = serde_json::to_value(&legacy_proposal).unwrap();
+    assert!(legacy_serialized.get("idempotency_key").is_none());
+    assert!(legacy_serialized.get("flow_slug").is_none());
+    assert!(legacy_serialized.get("connect_profile_slug").is_none());
+
+    assert_eq!(
+        build_proposal(&run, &bad_node, &json!({}), json!({"a": 1}), true).err(),
+        Some("INVALID_IDEMPOTENCY_KEY")
+    );
+
+    let valid_node: NodeSpec = serde_json::from_value(json!({
+        "id": "approve_retention",
+        "type": "approval",
+        "ledgerAction": "subscriptions.apply.retention.offer.if.unchanged",
+        "target": "contract_456",
+        "idempotencyKey": {"$expr": "steps.derive.output.key"}
+    }))
+    .unwrap();
+    let patched_proposal = build_proposal(
+        &run,
+        &valid_node,
+        &json!({"steps": {"derive": {"output": {"key": "vip-rescue-approval:abc"}}}}),
+        json!({"a": 1}),
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        patched_proposal.idempotency_key.as_deref(),
+        Some("vip-rescue-approval:abc")
+    );
+    assert_eq!(
+        patched_proposal.flow_slug.as_deref(),
+        Some("estate-vip-churn-rescue")
+    );
+    assert_eq!(
+        patched_proposal.connect_profile_slug.as_deref(),
+        Some("store-primary")
+    );
+}

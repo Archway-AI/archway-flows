@@ -1,0 +1,439 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "estate-negative-review-escalation",
+  "title": "Escalate a negative review across support, CRM and marketing",
+  "description": "When a low rating from a verified purchase is published, immediately or after moderation, refresh the review, its order and the CRM account. If the refreshed review is the one the event names, is still published, comes from a verified purchase and still has a pending alert, and the refreshed order is the one that review names and its payment still stands, follow what the review reports about its Helpdesk ticket. When it explicitly reports none open, open a priority ticket, record the risk on the CRM account and tag the profile so promotions skip it. When it names an open ticket, open no second ticket and finish the CRM record and the promotion tag. Every write is keyed to the review and its alert, so a repeat changes nothing. A review whose refreshed state does not say whether a ticket is open, names a different review or returns a different order exits without a write.",
+  "tenant": {
+    "connectProfileSlug": "store-primary"
+  },
+  "trigger": {
+    "id": "on_event",
+    "type": "connections_event",
+    "eventName": "review_published",
+    "idempotencyKey": {
+      "$expr": "trigger.event_id"
+    },
+    "filter": {
+      "op": "and",
+      "children": [
+        {
+          "op": "lte",
+          "path": "properties.rating",
+          "value": 2
+        },
+        {
+          "op": "eq",
+          "path": "properties.verified_purchase",
+          "value": true
+        }
+      ]
+    }
+  },
+  "nodes": [
+    {
+      "id": "refresh_review",
+      "type": "refresh_entity",
+      "tool": "reviews_get_review_state",
+      "schemaHash": "sha256:90cada08a762f5804c08711e8cc906b30cee81bb102a4830179b2f982f7f7865",
+      "sideEffects": "none",
+      "args": {
+        "review_id": {
+          "$expr": "trigger.properties.review_id"
+        }
+      }
+    },
+    {
+      "id": "prepare_escalation",
+      "type": "code",
+      "language": "javascript",
+      "sideEffects": "none",
+      "code": "const sha256Hex = (text) => {\n  const bytes = [];\n  for (const symbol of text) {\n    const point = symbol.codePointAt(0);\n    if (point < 0x80) bytes.push(point);\n    else if (point < 0x800) bytes.push(0xc0 | (point >> 6), 0x80 | (point & 63));\n    else if (point < 0x10000) bytes.push(0xe0 | (point >> 12), 0x80 | ((point >> 6) & 63), 0x80 | (point & 63));\n    else bytes.push(0xf0 | (point >> 18), 0x80 | ((point >> 12) & 63), 0x80 | ((point >> 6) & 63), 0x80 | (point & 63));\n  }\n  const bitLength = bytes.length * 8;\n  bytes.push(0x80);\n  while (bytes.length % 64 !== 56) bytes.push(0);\n  for (let shift = 56; shift >= 0; shift -= 8) bytes.push(Math.floor(bitLength / 2 ** shift) % 256);\n  const table = '428a2f9871374491b5c0fbcfe9b5dba53956c25b59f111f1923f82a4ab1c5ed5d807aa9812835b01243185be550c7dc372be5d7480deb1fe9bdc06a7c19bf174e49b69c1efbe47860fc19dc6240ca1cc2de92c6f4a7484aa5cb0a9dc76f988da983e5152a831c66db00327c8bf597fc7c6e00bf3d5a7914706ca63511429296727b70a852e1b21384d2c6dfc53380d13650a7354766a0abb81c2c92e92722c85a2bfe8a1a81a664bc24b8b70c76c51a3d192e819d6990624f40e3585106aa07019a4c1161e376c082748774c34b0bcb5391c0cb34ed8aa4a5b9cca4f682e6ff3748f82ee78a5636f84c878148cc7020890befffaa4506cebbef9a3f7c67178f2';\n  const k = Array.from({ length: 64 }, (_, index) => parseInt(table.slice(index * 8, index * 8 + 8), 16));\n  const rotate = (value, bits) => (value >>> bits) | (value << (32 - bits));\n  let state = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];\n  for (let offset = 0; offset < bytes.length; offset += 64) {\n    const w = [];\n    for (let index = 0; index < 64; index += 1) {\n      if (index < 16) {\n        const at = offset + index * 4;\n        w.push((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]);\n      } else {\n        const low = rotate(w[index - 15], 7) ^ rotate(w[index - 15], 18) ^ (w[index - 15] >>> 3);\n        const high = rotate(w[index - 2], 17) ^ rotate(w[index - 2], 19) ^ (w[index - 2] >>> 10);\n        w.push((w[index - 16] + low + w[index - 7] + high) | 0);\n      }\n    }\n    let [a, b, c, d, e, f, g, h] = state;\n    for (let index = 0; index < 64; index += 1) {\n      const first = (h + (rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25)) + ((e & f) ^ (~e & g)) + k[index] + w[index]) | 0;\n      const second = ((rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;\n      h = g;\n      g = f;\n      f = e;\n      e = (d + first) | 0;\n      d = c;\n      c = b;\n      b = a;\n      a = (first + second) | 0;\n    }\n    const mixed = [a, b, c, d, e, f, g, h];\n    state = state.map((word, index) => (word + mixed[index]) | 0);\n  }\n  return state.map((word) => (word >>> 0).toString(16).padStart(8, '0')).join('');\n};\nconst review = input.review;\nconst state = review !== null && typeof review === 'object' ? review : {};\nconst alertId = typeof state.alert_id === 'string' && state.alert_id.trim().length > 0 ? state.alert_id : '';\nconst reviewId = typeof input.review_id === 'string' && input.review_id.trim().length > 0 ? input.review_id : '';\nconst isRequestedReview = typeof state.review_id === 'string' && state.review_id === reviewId;\nconst needsEscalation = alertId !== '' && reviewId !== '' && isRequestedReview && state.status === 'published' && state.verified_purchase === true && typeof state.rating === 'number' && state.rating <= 2;\nconst hasExplicitNullTicket = Object.hasOwn(state, 'open_ticket_id') && state.open_ticket_id === null;\nconst openTicketId = typeof state.open_ticket_id === 'string' && state.open_ticket_id.trim().length > 0 ? state.open_ticket_id : '';\nconst mode = !needsEscalation ? 'skip' : hasExplicitNullTicket ? 'create_ticket' : openTicketId !== '' ? 'recover_downstream' : 'skip';\nconst digest = mode === 'skip' ? '' : sha256Hex(JSON.stringify([reviewId, alertId]));\nconst keyed = (prefix) => (digest === '' ? '' : prefix + digest);\nreturn { mode, existingTicketId: mode === 'recover_downstream' ? openTicketId : '', idempotencyKey: keyed('neg-review:'), activityKey: keyed('neg-review-activity:'), suppressionKey: keyed('neg-review-suppress:') };",
+      "input": {
+        "review": {
+          "$expr": "steps.refresh_review.output"
+        },
+        "review_id": {
+          "$expr": "trigger.properties.review_id"
+        }
+      }
+    },
+    {
+      "id": "refresh_order",
+      "type": "refresh_entity",
+      "tool": "commerce_get_order",
+      "schemaHash": "sha256:976328e0a37258ca90ed1f211a5b0a6378e97c06c97f9fd80e30c38df53f8e7d",
+      "sideEffects": "none",
+      "args": {
+        "order_id": {
+          "$expr": "steps.refresh_review.output.order_id"
+        }
+      }
+    },
+    {
+      "id": "compare_order",
+      "type": "compare_datasets",
+      "a": [
+        {
+          "order_id": {
+            "$expr": "coalesce(steps.refresh_review.output.order_id, '')"
+          }
+        }
+      ],
+      "b": [
+        {
+          "order_id": {
+            "$expr": "coalesce(steps.refresh_order.output.order_id, '')"
+          }
+        }
+      ],
+      "keyField": "order_id"
+    },
+    {
+      "id": "refresh_account",
+      "type": "refresh_entity",
+      "tool": "crm_get_account_health",
+      "schemaHash": "sha256:f8b59d0248e74f6ec780ee330c85051f1f244d7711def9a50a784e870cfa4c2e",
+      "sideEffects": "none",
+      "args": {
+        "account_ref": {
+          "$expr": "concat('customer:', steps.refresh_review.output.customer_id)"
+        }
+      }
+    },
+    {
+      "id": "still_needs_recovery",
+      "type": "branch",
+      "condition": {
+        "op": "and",
+        "children": [
+          {
+            "op": "lte",
+            "path": "steps.refresh_review.output.rating",
+            "value": 2
+          },
+          {
+            "op": "eq",
+            "path": "steps.refresh_review.output.status",
+            "value": "published"
+          },
+          {
+            "op": "eq",
+            "path": "steps.refresh_review.output.verified_purchase",
+            "value": true
+          },
+          {
+            "op": "eq",
+            "path": "steps.refresh_review.output.alert_status",
+            "value": "pending"
+          },
+          {
+            "op": "exists",
+            "path": "steps.refresh_review.output.alert_id",
+            "value": true
+          },
+          {
+            "op": "any",
+            "path": "steps.compare_order.output.same",
+            "where": {
+              "op": "neq",
+              "path": "order_id",
+              "value": ""
+            }
+          },
+          {
+            "op": "or",
+            "children": [
+              {
+                "op": "eq",
+                "path": "steps.refresh_order.output.financial_status",
+                "value": "paid"
+              },
+              {
+                "op": "eq",
+                "path": "steps.refresh_order.output.financial_status",
+                "value": "partially_paid"
+              },
+              {
+                "op": "eq",
+                "path": "steps.refresh_order.output.financial_status",
+                "value": "partially_refunded"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "route_escalation",
+      "type": "switch",
+      "cases": [
+        {
+          "port": "create_ticket",
+          "condition": {
+            "op": "eq",
+            "path": "steps.prepare_escalation.output.mode",
+            "value": "create_ticket"
+          }
+        },
+        {
+          "port": "recover_downstream",
+          "condition": {
+            "op": "eq",
+            "path": "steps.prepare_escalation.output.mode",
+            "value": "recover_downstream"
+          }
+        }
+      ]
+    },
+    {
+      "id": "open_sla_ticket",
+      "type": "connect_tool",
+      "tool": "helpdesk_create_ticket",
+      "schemaHash": "sha256:56c37c0a9ee8ea6c331949a75cff56a5fd2477fe893d6945f1f8a5baaf86660f",
+      "sideEffects": "non_idempotent",
+      "args": {
+        "external_ref": {
+          "$expr": "concat('review:', steps.refresh_review.output.review_id)"
+        },
+        "customer_id": {
+          "$expr": "steps.refresh_review.output.customer_id"
+        },
+        "subject": "Negative review escalation",
+        "priority": "high",
+        "queue_id": "review_recovery",
+        "sla_tier": "priority",
+        "note": {
+          "$expr": "concat('Order ', steps.refresh_review.output.order_id, ' is ', steps.refresh_order.output.financial_status, '. Reply within the priority service window.')"
+        }
+      },
+      "idempotencyKey": {
+        "$expr": "steps.prepare_escalation.output.idempotencyKey"
+      }
+    },
+    {
+      "id": "log_account_risk",
+      "type": "connect_tool",
+      "tool": "crm_log_activity",
+      "schemaHash": "sha256:8b2d58dd55d90d2965a7b7cca570201995b3edb7c00ff16d4a6b4da0cafef307",
+      "sideEffects": "idempotent",
+      "args": {
+        "external_id": {
+          "$expr": "steps.prepare_escalation.output.activityKey"
+        },
+        "object_slug": "company",
+        "record_id": {
+          "$expr": "steps.refresh_account.output.company_id"
+        },
+        "activity_type": "note",
+        "subject": "Negative review escalation",
+        "body": {
+          "$expr": "concat('A low rating on order ', steps.refresh_review.output.order_id, ' opened Helpdesk ticket ', coalesce(steps.open_sla_ticket.output.ticket_id, steps.prepare_escalation.output.existingTicketId), '. Account health was ', steps.refresh_account.output.health_status, ' at the time.')"
+        }
+      },
+      "idempotencyKey": {
+        "$expr": "steps.prepare_escalation.output.activityKey"
+      }
+    },
+    {
+      "id": "tag_suppression",
+      "type": "connect_tool",
+      "tool": "campaigns_add_suppression_tag",
+      "schemaHash": "sha256:6b511bc9ca269fb26420d24949d536bb3df51b66795d8f929c9392364d49d658",
+      "sideEffects": "idempotent",
+      "args": {
+        "profile_id": {
+          "$expr": "concat('customer:', steps.refresh_review.output.customer_id)"
+        },
+        "tag": "open-review-escalation",
+        "reason": "negative_review"
+      },
+      "idempotencyKey": {
+        "$expr": "steps.prepare_escalation.output.suppressionKey"
+      }
+    },
+    {
+      "id": "ticket_not_opened",
+      "type": "noop",
+      "output": {
+        "reason": "open-ticket-not-ruled-out"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "on_event",
+      "port": "out",
+      "to": "refresh_review"
+    },
+    {
+      "from": "refresh_review",
+      "port": "out",
+      "to": "prepare_escalation"
+    },
+    {
+      "from": "prepare_escalation",
+      "port": "out",
+      "to": "refresh_order"
+    },
+    {
+      "from": "refresh_order",
+      "port": "out",
+      "to": "compare_order"
+    },
+    {
+      "from": "compare_order",
+      "port": "out",
+      "to": "refresh_account"
+    },
+    {
+      "from": "refresh_account",
+      "port": "out",
+      "to": "still_needs_recovery"
+    },
+    {
+      "from": "still_needs_recovery",
+      "port": "true",
+      "to": "route_escalation"
+    },
+    {
+      "from": "route_escalation",
+      "port": "create_ticket",
+      "to": "open_sla_ticket"
+    },
+    {
+      "from": "route_escalation",
+      "port": "recover_downstream",
+      "to": "log_account_risk"
+    },
+    {
+      "from": "route_escalation",
+      "port": "default",
+      "to": "ticket_not_opened"
+    },
+    {
+      "from": "open_sla_ticket",
+      "port": "out",
+      "to": "log_account_risk"
+    },
+    {
+      "from": "log_account_risk",
+      "port": "out",
+      "to": "tag_suppression"
+    }
+  ],
+  "pinData": {
+    "on_event": {
+      "event_id": "evt_review_published_7719",
+      "properties": {
+        "review_id": "review_789",
+        "product_id": "product_321",
+        "store_id": "store_123",
+        "rating": 1,
+        "verified_purchase": true,
+        "published_at": "2026-01-01T12:00:00Z"
+      }
+    },
+    "refresh_review": {
+      "review_id": "review_789",
+      "product_id": "product_321",
+      "store_id": "store_123",
+      "order_id": "ord_789",
+      "customer_id": "customer_789",
+      "rating": 1,
+      "status": "published",
+      "alert_status": "pending",
+      "alert_id": "alert_789",
+      "open_ticket_id": null,
+      "response_status": "none",
+      "verified_purchase": true,
+      "helpful_count": 3,
+      "updated_at": "2026-01-01T12:00:04Z"
+    },
+    "prepare_escalation": {
+      "mode": "create_ticket",
+      "existingTicketId": "",
+      "idempotencyKey": "neg-review:13db13936d72c2f40ae685d1aaa7b63324b0180de4c7b379af4e473a75b7c84a",
+      "activityKey": "neg-review-activity:13db13936d72c2f40ae685d1aaa7b63324b0180de4c7b379af4e473a75b7c84a",
+      "suppressionKey": "neg-review-suppress:13db13936d72c2f40ae685d1aaa7b63324b0180de4c7b379af4e473a75b7c84a"
+    },
+    "refresh_order": {
+      "order_id": "ord_789",
+      "order_number": "1789",
+      "total_cents": 18400,
+      "currency": "USD",
+      "financial_status": "paid",
+      "fulfillment_status": "fulfilled",
+      "risk_level": "low",
+      "tags": [],
+      "created_at": "2025-12-20T09:00:00Z",
+      "updated_at": "2025-12-23T16:30:00Z"
+    },
+    "refresh_account": {
+      "company_id": "company_789",
+      "owner_id": "alice",
+      "health_status": "watch",
+      "health_score": 62,
+      "tier": "growth",
+      "lifetime_value_cents": 96500,
+      "open_deal_count": 1,
+      "open_task_count": 0,
+      "updated_at": "2026-01-01T12:00:04Z"
+    },
+    "open_sla_ticket": {
+      "ticket_id": "ticket_9102",
+      "status": "open"
+    }
+  },
+  "ui": {
+    "positions": {
+      "on_event": {
+        "x": 0,
+        "y": 200
+      },
+      "refresh_review": {
+        "x": 320,
+        "y": 200
+      },
+      "prepare_escalation": {
+        "x": 640,
+        "y": 200
+      },
+      "refresh_order": {
+        "x": 960,
+        "y": 200
+      },
+      "compare_order": {
+        "x": 1280,
+        "y": 200
+      },
+      "refresh_account": {
+        "x": 1600,
+        "y": 200
+      },
+      "still_needs_recovery": {
+        "x": 1920,
+        "y": 200
+      },
+      "route_escalation": {
+        "x": 2240,
+        "y": 200
+      },
+      "open_sla_ticket": {
+        "x": 2560,
+        "y": 200
+      },
+      "log_account_risk": {
+        "x": 2880,
+        "y": 200
+      },
+      "tag_suppression": {
+        "x": 3200,
+        "y": 200
+      },
+      "ticket_not_opened": {
+        "x": 2560,
+        "y": 400
+      }
+    }
+  }
+}

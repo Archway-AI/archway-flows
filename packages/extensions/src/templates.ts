@@ -14,6 +14,9 @@ import enrichment from './templates/ops-webhook-sync-enrichment.flow.json' with 
 import crmInboundLeadRouting from './templates/crm-inbound-lead-routing.flow.json' with { type: 'json' };
 import crmDealToQuote from './templates/crm-b2b-deal-to-quote.flow.json' with { type: 'json' };
 import crmRenewalRiskEscalation from './templates/crm-renewal-risk-escalation.flow.json' with { type: 'json' };
+import estateVipChurnRescue from './templates/estate-vip-churn-rescue.flow.json' with { type: 'json' };
+import estateNegativeReviewEscalation from './templates/estate-negative-review-escalation.flow.json' with { type: 'json' };
+import estateHighIntentHandoff from './templates/estate-convert-high-intent-crm-handoff.flow.json' with { type: 'json' };
 
 export interface FlowTemplateDescriptor {
   readonly id: string;
@@ -32,7 +35,29 @@ function deepFreeze(value: unknown): void {
   Object.freeze(value);
 }
 
-export const FLOW_TEMPLATES: readonly FlowTemplateDescriptor[] = [
+interface FlowTemplateSource {
+  readonly definition: { readonly slug: string; readonly title: string; readonly description: string };
+  readonly category: string;
+  readonly apps: readonly string[];
+  readonly tags: readonly string[];
+}
+
+function describeTemplates(sources: readonly FlowTemplateSource[]): readonly FlowTemplateDescriptor[] {
+  const templates = sources.map(({ definition, category, apps, tags }) => ({
+    id: definition.slug,
+    slug: definition.slug,
+    title: definition.title,
+    description: definition.description,
+    category,
+    apps,
+    tags,
+    definition: definition as FlowDefinition,
+  }));
+  deepFreeze(templates);
+  return templates;
+}
+
+export const FLOW_TEMPLATES: readonly FlowTemplateDescriptor[] = describeTemplates([
   { definition: orderHold, category: 'Commerce', apps: ['commerce', 'slack'], tags: ['fulfillment', 'approval'] },
   { definition: restock, category: 'Commerce', apps: ['commerce'], tags: ['inventory', 'webhook'] },
   { definition: tierTag, category: 'Commerce', apps: ['commerce'], tags: ['vip', 'tagging'] },
@@ -48,23 +73,21 @@ export const FLOW_TEMPLATES: readonly FlowTemplateDescriptor[] = [
   { definition: crmInboundLeadRouting, category: 'CRM', apps: ['crm', 'slack'], tags: ['inbound', 'routing', 'webhook'] },
   { definition: crmDealToQuote, category: 'CRM', apps: ['crm', 'slack'], tags: ['deals', 'quotes', 'approval'] },
   { definition: crmRenewalRiskEscalation, category: 'CRM', apps: ['subscriptions', 'crm', 'slack'], tags: ['renewals', 'billing', 'sla'] },
-].map(({ definition, category, apps, tags }) => ({
-  id: definition.slug,
-  slug: definition.slug,
-  title: definition.title,
-  description: definition.description,
-  category,
-  apps,
-  tags,
-  definition: definition as FlowDefinition,
-}));
-deepFreeze(FLOW_TEMPLATES);
+]);
+
+export const CROSS_ESTATE_FLOW_TEMPLATES: readonly FlowTemplateDescriptor[] = describeTemplates([
+  { definition: estateVipChurnRescue, category: 'Estate', apps: ['subscriptions', 'crm', 'helpdesk', 'campaigns'], tags: ['retention', 'vip', 'approval'] },
+  { definition: estateNegativeReviewEscalation, category: 'Estate', apps: ['reviews', 'commerce', 'crm', 'helpdesk', 'campaigns'], tags: ['ratings', 'sla', 'suppression'] },
+  { definition: estateHighIntentHandoff, category: 'Estate', apps: ['convert', 'crm', 'campaigns'], tags: ['intent', 'deals', 'journey'] },
+]);
+
+const ALL_FLOW_TEMPLATES: readonly FlowTemplateDescriptor[] = [...FLOW_TEMPLATES, ...CROSS_ESTATE_FLOW_TEMPLATES];
 
 export function listFlowTemplates(): FlowTemplateDescriptor[] {
-  return FLOW_TEMPLATES.map(template => structuredClone(template));
+  return ALL_FLOW_TEMPLATES.map(template => structuredClone(template));
 }
 
 export function getFlowTemplate(slug: string): FlowTemplateDescriptor | undefined {
-  const template = FLOW_TEMPLATES.find(entry => entry.slug === slug);
+  const template = ALL_FLOW_TEMPLATES.find(entry => entry.slug === slug);
   return template && structuredClone(template);
 }

@@ -2188,3 +2188,89 @@ test('validator validates poll, form, and chat triggers with strict parity', () 
   assert.equal(badCronPlan.ok, false);
   assert.ok(badCronPlan.findings.some(f => f.rule === 'CONFIG_INVALID_CRON'));
 });
+
+test('approval idempotencyKey passes strict validation for expressions and rejects empty, control, oversized, and secret values', async () => {
+  const { simulateFlowDryRun } = await import('../dist/index.js');
+  const makeFlow = (idempotencyKey) => {
+    const approval = {
+      id: 'approve_action',
+      type: 'approval',
+      ledgerAction: 'subscriptions.apply.retention.offer.if.unchanged',
+      risk: 'high',
+      target: { $expr: 'trigger.contract_id' },
+      input: { contract_id: { $expr: 'trigger.contract_id' } },
+      ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+    };
+    return {
+      schema: 'archway.flows.definition.v1',
+      slug: 'approval-idem-ts',
+      title: 'Approval Idempotency TS',
+      tenant: { connectProfileSlug: 'store-primary' },
+      trigger: { id: 'start', type: 'manual' },
+      nodes: [
+        { id: 'prep', type: 'transform', output: { key: { $expr: 'trigger.contract_id' } } },
+        approval,
+        { id: 'after', type: 'noop' },
+      ],
+      edges: [
+        { from: 'start', port: 'out', to: 'prep' },
+        { from: 'prep', port: 'out', to: 'approve_action' },
+        { from: 'approve_action', port: 'approved', to: 'after' },
+      ],
+    };
+  };
+
+  assert.equal(validateFlowDefinition(makeFlow(undefined), { strict: true }).ok, true);
+  assert.equal(validateFlowDefinition(makeFlow({ $expr: 'steps.prep.output.key' }), { strict: true }).ok, true);
+  assert.equal(validateFlowDefinition(makeFlow('static-key-1'), { strict: true }).ok, true);
+  assert.equal(validateFlowDefinition(makeFlow('a'.repeat(256)), { strict: true }).ok, true);
+
+  for (const bad of ['', '   ', 'bad\nkey', 'bad\rkey', 'bad\0key', 'bad\x7fkey', 'a'.repeat(257), null, { $secretRef: 'env:KEY' }]) {
+    const res = validateFlowDefinition(makeFlow(bad), { strict: true });
+    assert.equal(res.ok, false, JSON.stringify(bad));
+    assert.ok(res.findings.some(f => f.rule === 'INVALID_IDEMPOTENCY_KEY'), JSON.stringify(res.findings));
+  }
+
+  const secretRes = validateFlowDefinition(makeFlow('sk_live_1234567890abcdef123456'), { strict: true });
+  assert.equal(secretRes.ok, false);
+  assert.ok(secretRes.findings.some(f => f.rule === 'R10_NO_RAW_SECRETS'), JSON.stringify(secretRes.findings));
+
+  const downstreamRes = validateFlowDefinition(makeFlow({ $expr: 'steps.after.output.key' }), { strict: true });
+  assert.equal(downstreamRes.ok, false);
+  assert.ok(downstreamRes.findings.some(f => f.rule === 'R03_EXPR_SYNTAX_AND_REFS'), JSON.stringify(downstreamRes.findings));
+
+  const sim = await simulateFlowDryRun(makeFlow({ $expr: 'steps.prep.output.key' }), { triggerPayload: { contract_id: 'c_1' } });
+  assert.equal(sim.ok, true, sim.error);
+  const approvalStep = sim.steps.find(step => step.nodeId === 'approve_action');
+  assert.equal(approvalStep?.output?.actionId, 'dry_run_action_approve_action');
+  assert.equal(approvalStep?.output?.alreadyExecuted, false);
+  assert.equal(approvalStep?.output?.warrant?.actionId, 'dry_run_action_approve_action');
+
+  const noKeySim = await simulateFlowDryRun(makeFlow(undefined), { triggerPayload: { contract_id: 'c_1' } });
+  assert.equal(noKeySim.ok, true, noKeySim.error);
+  assert.equal(Object.hasOwn(noKeySim.steps.find(step => step.nodeId === 'approve_action')?.output ?? {}, 'alreadyExecuted'), false);
+
+  for (const badPayload of [
+    {},
+    { contract_id: null },
+    { contract_id: 42 },
+    { contract_id: true },
+    { contract_id: '' },
+    { contract_id: '   ' },
+    { contract_id: 'line1\nline2' },
+    { contract_id: 'bad\rkey' },
+    { contract_id: 'bad\0key' },
+    { contract_id: 'bad\x7fkey' },
+    { contract_id: 'a'.repeat(257) },
+    { contract_id: 'é'.repeat(129) },
+  ]) {
+    const failed = await simulateFlowDryRun(makeFlow({ $expr: 'steps.prep.output.key' }), { triggerPayload: badPayload });
+    assert.equal(failed.ok, false, JSON.stringify(badPayload));
+    assert.equal(failed.finalStatus, 'failed', JSON.stringify(badPayload));
+    assert.equal(failed.error, 'INVALID_IDEMPOTENCY_KEY', JSON.stringify(badPayload));
+    assert.equal(failed.steps.find(step => step.nodeId === 'approve_action')?.error, 'INVALID_IDEMPOTENCY_KEY', JSON.stringify(badPayload));
+  }
+
+  const exactMax = await simulateFlowDryRun(makeFlow({ $expr: 'steps.prep.output.key' }), { triggerPayload: { contract_id: 'a'.repeat(256) } });
+  assert.equal(exactMax.ok, true, exactMax.error);
+});

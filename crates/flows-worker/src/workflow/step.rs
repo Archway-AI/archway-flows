@@ -248,6 +248,7 @@ impl<'a> Step<'a> {
                     "CONNECT_TOOL_ERROR",
                     "POLL_MUTATING_TOOL_FORBIDDEN",
                     "MUTATING_TOOL_FORBIDDEN",
+                    "INVALID_IDEMPOTENCY_KEY",
                     "DUPLICATE_IDEMPOTENCY_KEY",
                     "IDEMPOTENCY_WINDOW_EXCEEDED",
                     "FORBIDDEN_SECRET_PROFILE",

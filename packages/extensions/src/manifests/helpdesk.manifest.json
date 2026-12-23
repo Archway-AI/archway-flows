@@ -1,7 +1,7 @@
 {
   "schema": "archway.flow-extension.v1",
   "appSlug": "helpdesk",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "title": "Helpdesk",
   "description": "Triage support tickets, monitor service deadlines and route escalations.",
   "triggers": [
@@ -130,6 +130,99 @@
         "occurred_at": "2026-01-01T12:00:00Z"
       },
       "refreshQueryId": "helpdesk.get_ticket"
+    },
+    {
+      "id": "helpdesk.sla_breached",
+      "eventName": "sla_breached",
+      "title": "SLA Breached",
+      "description": "Emitted when a ticket passes its service deadline without the required response.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "ticket_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "priority": {
+            "type": "string",
+            "enum": [
+              "low",
+              "normal",
+              "high",
+              "urgent"
+            ]
+          },
+          "queue_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "sla_due_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "ticket_id",
+          "priority",
+          "queue_id",
+          "sla_due_at",
+          "occurred_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "ticket_id": "ticket_123",
+        "priority": "high",
+        "queue_id": "vip_support",
+        "sla_due_at": "2026-01-01T12:15:00Z",
+        "occurred_at": "2026-01-01T12:15:01Z"
+      },
+      "refreshQueryId": "helpdesk.get_ticket_sla"
+    },
+    {
+      "id": "helpdesk.ticket_resolved",
+      "eventName": "ticket_resolved",
+      "title": "Ticket Resolved",
+      "description": "Emitted when an agent marks a ticket as solved.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "ticket_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "customer_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "resolution_code": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "ticket_id",
+          "customer_id",
+          "resolution_code",
+          "occurred_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "ticket_id": "ticket_123",
+        "customer_id": "customer_123",
+        "resolution_code": "refund_issued",
+        "occurred_at": "2026-01-02T08:00:00Z"
+      },
+      "refreshQueryId": "helpdesk.get_ticket_sla"
     }
   ],
   "queries": [
@@ -227,6 +320,97 @@
           "vip",
           "open_ticket_count",
           "resolved_ticket_count"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "helpdesk.get_ticket_sla",
+      "title": "Get Ticket SLA State",
+      "description": "Fetch live ticket status, priority, queue and service deadline standing.",
+      "toolOrOperation": "helpdesk_get_ticket_sla",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "ticket_id": {
+            "type": "string",
+            "description": "Helpdesk ticket ID or linked external reference such as order:<id>, contract:<id> or review:<id>.",
+            "maxLength": 160
+          }
+        },
+        "required": [
+          "ticket_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ticket_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "customer_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "open",
+              "pending",
+              "on_hold",
+              "solved",
+              "closed"
+            ]
+          },
+          "priority": {
+            "type": "string",
+            "enum": [
+              "low",
+              "normal",
+              "high",
+              "urgent"
+            ]
+          },
+          "queue_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "sla_status": {
+            "type": "string",
+            "enum": [
+              "within_target",
+              "at_risk",
+              "breached",
+              "paused",
+              "met"
+            ]
+          },
+          "sla_due_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "reopen_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "ticket_id",
+          "customer_id",
+          "status",
+          "priority",
+          "queue_id",
+          "sla_status",
+          "sla_due_at",
+          "reopen_count",
+          "updated_at"
         ],
         "additionalProperties": false
       },
@@ -388,6 +572,83 @@
       },
       "sideEffects": "non_idempotent",
       "defaultRisk": "high"
+    },
+    {
+      "id": "helpdesk.create_ticket",
+      "title": "Create Ticket",
+      "description": "Open a support ticket linked to an external record with a priority, queue and service tier.",
+      "toolOrOperation": "helpdesk_create_ticket",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "external_ref": {
+            "type": "string",
+            "description": "Linked external reference such as order:<id>, contract:<id> or review:<id>.",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "customer_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "subject": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "priority": {
+            "type": "string",
+            "enum": [
+              "low",
+              "normal",
+              "high",
+              "urgent"
+            ]
+          },
+          "queue_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "sla_tier": {
+            "type": "string",
+            "enum": [
+              "standard",
+              "priority",
+              "vip"
+            ]
+          },
+          "note": {
+            "type": "string",
+            "maxLength": 2000
+          }
+        },
+        "required": [
+          "external_ref",
+          "subject",
+          "priority",
+          "queue_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ticket_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticket_id",
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "non_idempotent",
+      "defaultRisk": "standard"
     }
   ],
   "pickers": []

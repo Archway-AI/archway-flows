@@ -419,14 +419,50 @@ impl FlowRun {
     }
 }
 
+const APPROVAL_IDEMPOTENCY_V1_PATCH: &str = "approval-idempotency-v1";
+const MAX_IDEMPOTENCY_KEY_BYTES: usize = 256;
+
+enum ActionOutcome {
+    Signal(LedgerDecisionSignal),
+    AlreadyExecuted {
+        action_id: String,
+        receipt_id: Option<String>,
+    },
+}
+
+impl ActionOutcome {
+    fn action_id(&self) -> &str {
+        match self {
+            Self::Signal(signal) => &signal.action_id,
+            Self::AlreadyExecuted { action_id, .. } => action_id,
+        }
+    }
+}
+
+fn outcome_from_state(state: ActionState, custom_key_active: bool) -> StepResult<ActionOutcome> {
+    if custom_key_active
+        && matches!(
+            state.status.as_str(),
+            "succeeded" | "completed" | "executed"
+        )
+    {
+        return Ok(ActionOutcome::AlreadyExecuted {
+            action_id: state.action_id,
+            receipt_id: state.receipt_id,
+        });
+    }
+    from_state(state).map(ActionOutcome::Signal)
+}
+
 async fn poll(
     ctx: &WorkflowContext<impl State>,
     action_id: &str,
     digest: &str,
     run: &FlowRunInput,
     node: &NodeSpec,
+    custom_key_active: bool,
     cancel: WorkflowCancellationToken,
-) -> StepResult<LedgerDecisionSignal> {
+) -> StepResult<ActionOutcome> {
     let Some(seconds) = run.poll_interval_sec.filter(|&n| n > 0 && n <= 604800) else {
         return std::future::pending().await;
     };
@@ -447,9 +483,113 @@ async fn poll(
             return Err("ACTION_MISMATCH");
         }
         if state.status != "pending_approval" {
-            return from_state(state);
+            return outcome_from_state(state, custom_key_active);
         }
     }
+}
+
+fn resolve_idempotency_key(node: &NodeSpec, data: &Value) -> StepResult<Option<String>> {
+    let Some(expr) = &node.idempotency_key else {
+        return Ok(None);
+    };
+    let resolved = super::resolve(expr, data).map_err(|_| "INVALID_IDEMPOTENCY_KEY")?;
+    let Some(key) = resolved.as_str() else {
+        return Err("INVALID_IDEMPOTENCY_KEY");
+    };
+    if key.trim().is_empty()
+        || key.len() > MAX_IDEMPOTENCY_KEY_BYTES
+        || key.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err("INVALID_IDEMPOTENCY_KEY");
+    }
+    Ok(Some(key.to_owned()))
+}
+
+fn build_proposal(
+    run: &FlowRunInput,
+    node: &NodeSpec,
+    data: &Value,
+    spec: Value,
+    custom_key_active: bool,
+) -> StepResult<Proposal> {
+    if !custom_key_active {
+        return Ok(Proposal {
+            org_id: run.org_id.clone(),
+            node_id: node.id.clone(),
+            spec,
+            idempotency_key: None,
+            flow_slug: None,
+            connect_profile_slug: None,
+        });
+    }
+    let idempotency_key = resolve_idempotency_key(node, data)?;
+    let flow_slug = (!run.flow_slug.trim().is_empty())
+        .then(|| run.flow_slug.clone())
+        .ok_or("INVALID_IDEMPOTENCY_KEY")?;
+    let connect_profile_slug = run
+        .definition
+        .pointer("/tenant/connectProfileSlug")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or("INVALID_IDEMPOTENCY_KEY")?;
+    Ok(Proposal {
+        org_id: run.org_id.clone(),
+        node_id: node.id.clone(),
+        spec,
+        idempotency_key,
+        flow_slug: Some(flow_slug),
+        connect_profile_slug: Some(connect_profile_slug),
+    })
+}
+
+fn expired_signal(action_id: &str) -> LedgerDecisionSignal {
+    LedgerDecisionSignal {
+        org_id: None,
+        action_id: action_id.to_owned(),
+        decision: Decision::Expired,
+        warrant: None,
+        approver: None,
+        receipt_id: None,
+        reason: None,
+    }
+}
+
+fn resolve_timed_out_poll(
+    state: ActionState,
+    digest: &str,
+    custom_key_active: bool,
+) -> StepResult<ActionOutcome> {
+    if state.payload_sha256 != digest {
+        return Err("ACTION_MISMATCH");
+    }
+    if state.status != "pending_approval" {
+        return outcome_from_state(state, custom_key_active);
+    }
+    Ok(ActionOutcome::Signal(expired_signal(&state.action_id)))
+}
+
+fn already_executed_output(
+    action_id: String,
+    receipt_id: Option<String>,
+    proposal_receipt: Option<String>,
+    step_receipt_id: &mut Option<String>,
+) -> Output {
+    *step_receipt_id = receipt_id.or(proposal_receipt);
+    Output {
+        port: "approved".into(),
+        value: json!({
+            "decision": "approved",
+            "actionId": action_id,
+            "alreadyExecuted": true,
+            "receiptId": *step_receipt_id
+        }),
+    }
+}
+
+enum WaitOutcome {
+    Resolved(ActionOutcome),
+    TimedOut,
 }
 
 async fn wait(
@@ -459,7 +599,8 @@ async fn wait(
     ttl: u64,
     node: &NodeSpec,
     step: &Step<'_>,
-) -> StepResult<LedgerDecisionSignal> {
+    custom_key_active: bool,
+) -> StepResult<ActionOutcome> {
     let expiry = ctx.timer(
         TimerOptions::builder(Duration::from_secs(ttl))
             .cancellation_token(step.cancel.clone())
@@ -472,25 +613,37 @@ async fn wait(
         .build();
     let result = tokio::select! {
         biased;
-        ready = ctx.wait_condition_with_options(|s| s.flow().inboxes.get(step.id).is_some_and(Inbox::ready),options) => {
+        ready = ctx.wait_condition_with_options(|s| s.flow().inboxes.get(step.id).is_some_and(Inbox::ready), options) => {
             expiry.cancel();
             ready.map_err(|_| "CANCELLED").and_then(|()|
                 ctx.state_mut(|s| s.flow_mut().inboxes.get_mut(step.id).and_then(Inbox::take)).ok_or("ACTION_MISMATCH"))
+                .map(|signal| WaitOutcome::Resolved(ActionOutcome::Signal(signal)))
         }
         elapsed = &mut expiry => match elapsed {
             TimerResult::Cancelled => Err("CANCELLED"),
-            TimerResult::Fired => Ok(LedgerDecisionSignal {
-                org_id: None, action_id: action_id.to_owned(), decision: Decision::Expired, warrant: None,
-                approver: None, receipt_id: None, reason: None,
-            }),
+            TimerResult::Fired => Ok(WaitOutcome::TimedOut),
         },
-        polled = poll(ctx, action_id, digest, step.run, node, cancel.clone()) => {
+        polled = poll(ctx, action_id, digest, step.run, node, custom_key_active, cancel.clone()) => {
             expiry.cancel();
-            polled
+            polled.map(WaitOutcome::Resolved)
         }
     };
     cancel.cancel();
-    result
+    match result? {
+        WaitOutcome::Resolved(outcome) => Ok(outcome),
+        WaitOutcome::TimedOut => {
+            if custom_key_active {
+                let mut opts = step.run.options(Some(node));
+                opts.cancellation_token = Some(step.cancel.clone());
+                let state = ctx
+                    .execute_activity(FlowActivities::poll_action, action_id.to_owned(), opts)
+                    .await
+                    .map_err(|_| "LEDGER_POLL_FAILED")?;
+                return resolve_timed_out_poll(state, digest, custom_key_active);
+            }
+            Ok(ActionOutcome::Signal(expired_signal(action_id)))
+        }
+    }
 }
 
 pub(super) async fn decide(
@@ -517,6 +670,8 @@ pub(super) async fn decide(
     if ttl == 0 || ttl > 604800 {
         return Err("INVALID_EXPIRY");
     }
+    let custom_key_active =
+        node.idempotency_key.is_some() && ctx.patched(APPROVAL_IDEMPOTENCY_V1_PATCH);
     let mut input = match input {
         Some(value) => template(value, data)?,
         None => json!({}),
@@ -540,12 +695,8 @@ pub(super) async fn decide(
                 .insert(name.into(), template(value, data)?);
         }
     }
-    step.input = spec.clone();
-    let proposal = Proposal {
-        org_id: step.run.org_id.clone(),
-        node_id: node.id.clone(),
-        spec,
-    };
+    let proposal = build_proposal(step.run, node, data, spec.clone(), custom_key_active)?;
+    step.input = spec;
     ctx.state_mut(|s| {
         s.flow_mut()
             .inboxes
@@ -570,7 +721,7 @@ pub(super) async fn decide(
     step.action_id = Some(action.action_id.clone());
     let digest = action.payload_sha256.clone();
     let proposal_receipt = action.receipt_id.clone();
-    let mut signal = if action.status == "pending_approval" {
+    let outcome = if action.status == "pending_approval" {
         ctx.state_mut(|s| {
             s.flow_mut()
                 .inboxes
@@ -582,17 +733,40 @@ pub(super) async fn decide(
         step.record(ctx, "waiting_approval", "waiting_approval", &pending, None)
             .await
             .map_err(|_| "STEP_RECORD_FAILED")?;
-        wait(ctx, &action.action_id, &digest, ttl, node, step).await?
+        wait(
+            ctx,
+            &action.action_id,
+            &digest,
+            ttl,
+            node,
+            step,
+            custom_key_active,
+        )
+        .await?
     } else {
-        from_state(action)?
+        outcome_from_state(action, custom_key_active)?
     };
     ctx.state_mut(|s| {
         s.flow_mut()
             .inboxes
             .entry(node.id.clone())
             .or_default()
-            .finish(&signal.action_id)
+            .finish(outcome.action_id())
     });
+    let mut signal = match outcome {
+        ActionOutcome::AlreadyExecuted {
+            action_id,
+            receipt_id,
+        } => {
+            return Ok(already_executed_output(
+                action_id,
+                receipt_id,
+                proposal_receipt,
+                &mut step.receipt_id,
+            ));
+        }
+        ActionOutcome::Signal(signal) => signal,
+    };
     if matches!(signal.decision, Decision::Approved) && signal.warrant.is_none() {
         let refreshed = ctx
             .execute_activity(
@@ -605,7 +779,22 @@ pub(super) async fn decide(
         if refreshed.payload_sha256 != digest {
             return Err("ACTION_MISMATCH");
         }
-        signal = from_state(refreshed)?;
+        match outcome_from_state(refreshed, custom_key_active)? {
+            ActionOutcome::AlreadyExecuted {
+                action_id,
+                receipt_id,
+            } => {
+                return Ok(already_executed_output(
+                    action_id,
+                    receipt_id,
+                    proposal_receipt,
+                    &mut step.receipt_id,
+                ));
+            }
+            ActionOutcome::Signal(refreshed_signal) => {
+                signal = refreshed_signal;
+            }
+        }
     }
     step.receipt_id = signal.receipt_id.or(proposal_receipt);
     let port = match signal.decision {
@@ -626,10 +815,11 @@ pub(super) async fn decide(
             binding,
             risk,
         )?;
-        value
-            .as_object_mut()
-            .ok_or("INVALID_APPROVAL")?
-            .insert("warrant".into(), json!(approved.claims));
+        let fields = value.as_object_mut().ok_or("INVALID_APPROVAL")?;
+        fields.insert("warrant".into(), json!(approved.claims));
+        if custom_key_active {
+            fields.insert("alreadyExecuted".into(), Value::Bool(false));
+        }
         ctx.state_mut(|s| {
             s.flow_mut().approvals.insert(node.id.clone(), approved);
         });

@@ -908,9 +908,16 @@ fn reads_mutable_trigger(kind: &NodeKind, raw: &Value) -> bool {
             selector(raw) || array(&raw["cases"]).iter().any(selector)
         }
         NodeKind::ConnectTool { .. } => reads_template(&raw["args"]),
-        NodeKind::Approval { .. } => ["target", "subject", "amountCents", "currency", "input"]
-            .iter()
-            .any(|&key| reads_template(&raw[key])),
+        NodeKind::Approval { .. } => [
+            "target",
+            "subject",
+            "amountCents",
+            "currency",
+            "input",
+            "idempotencyKey",
+        ]
+        .iter()
+        .any(|&key| reads_template(&raw[key])),
         _ => false,
     }
 }

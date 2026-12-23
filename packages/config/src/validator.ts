@@ -1771,6 +1771,20 @@ export class PureTsFlowValidator implements FlowValidatorPort {
         );
       }
       if (
+        !legacyHttpCompat &&
+        n.type === 'approval' &&
+        suppliedKeyIsString &&
+        (!(n.idempotencyKey as string).trim() ||
+          utf8ByteLength(n.idempotencyKey as string) > 256 ||
+          /[\x00-\x1f\x7f]/.test(n.idempotencyKey as string))
+      ) {
+        add(
+          'INVALID_IDEMPOTENCY_KEY',
+          `${path}.idempotencyKey`,
+          'Approval idempotencyKey must be a non-empty string up to 256 bytes without control characters.',
+        );
+      }
+      if (
         this.options.strict &&
         !legacyHttpCompat &&
         n.type === 'http_request' &&
