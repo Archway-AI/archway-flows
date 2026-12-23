@@ -892,25 +892,30 @@ export function FlowsStudioWorkspace({
             } catch {
               cleanedUp = false;
             }
-            if (cleanedUp) {
-              delete serverPinsRef.current[nodeId];
-            } else {
-              Object.defineProperty(serverPinsRef.current, nodeId, {
-                value: structuredClone(snapshotPayload),
-                enumerable: true,
-                writable: true,
-                configurable: true,
-              });
+            if (latestFlowRef.current.slug === startSlug) {
+              if (cleanedUp) {
+                delete serverPinsRef.current[nodeId];
+              } else {
+                Object.defineProperty(serverPinsRef.current, nodeId, {
+                  value: structuredClone(snapshotPayload),
+                  enumerable: true,
+                  writable: true,
+                  configurable: true,
+                });
+              }
+              pinnedNodeIdentityRef.current.delete(nodeId);
+              setServerObservedSchemas(null);
+              observedRequestSeqRef.current += 1;
+              setObservedRefreshToken(value => value + 1);
+              setStatusMessage(
+                triggerDriftedDuringWrite
+                  ? `Discarded stale fixture for ${nodeId} because the trigger changed while saving.`
+                  : `Discarded stale fixture for ${nodeId} because the HTTP node changed while saving.`,
+              );
             }
-            pinnedNodeIdentityRef.current.delete(nodeId);
-            setServerObservedSchemas(null);
-            observedRequestSeqRef.current += 1;
-            setObservedRefreshToken(value => value + 1);
-            setStatusMessage(
-              triggerDriftedDuringWrite
-                ? `Discarded stale fixture for ${nodeId} because the trigger changed while saving.`
-                : `Discarded stale fixture for ${nodeId} because the HTTP node changed while saving.`,
-            );
+            return;
+          }
+          if (latestFlowRef.current.slug !== startSlug) {
             return;
           }
           if (snapshotPayload === null) {
