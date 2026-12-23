@@ -58,6 +58,19 @@ export class ReplayConflictError extends FlowsApiError {
   readonly code = 'REPLAY_NON_IDEMPOTENT_REFUSED';
   constructor(public readonly blockedNodes: string[], body: unknown) { super('Replay blocked by non-idempotent nodes', 409, body); this.name = 'ReplayConflictError'; }
 }
+const NO_ANSWER = 'The server is not answering. Try again in a moment.';
+const MESSAGE_BY_CODE = new Map([
+  ['upstream_unavailable', NO_ANSWER],
+  ['flows_api_not_configured', 'No server is set for this site. An administrator sets ARCHWAY_FLOWS_API_URL.'],
+  ['console_auth_unavailable', 'Archway Console is not answering, so your sign-in cannot be checked. Try again in a moment.'],
+  ['unauthorized', 'You are not signed in, or your sign-in has ended. Sign in again.'],
+  ['forbidden', 'You do not have access to this.'],
+]);
+function errorMessage(status: number, body: unknown): string {
+  if (!object(body)) return status >= 500 ? NO_ANSWER : `The server refused this request (${status}).`;
+  const said = String(body.message ?? body.error ?? body.code ?? `The server refused this request (${status}).`);
+  return MESSAGE_BY_CODE.get(said) ?? said;
+}
 type ApiRecord = Record<string, unknown>;
 type Fetch = typeof fetch;
 const object = (x: unknown): x is ApiRecord => typeof x === 'object' && x !== null && !Array.isArray(x);
@@ -110,12 +123,13 @@ export class FlowsApiClient {
     const token = typeof this.token === 'function' ? await this.token() : this.token;
     if (token) headers.set('Authorization', `Bearer ${token}`);
     if (body !== undefined) headers.set('Content-Type', 'application/json');
-    const response = await this.fetcher(`${this.baseUrl}${path}`, { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
-    const text = await response.text(); let result: unknown;
-    try { result = text ? JSON.parse(text) : null; } catch { result = { error: text || response.statusText }; }
+    const response = await this.fetcher(`${this.baseUrl}${path}`, { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) })
+      .catch(() => { throw new FlowsApiError(NO_ANSWER, 0, null); });
+    const text = await response.text(); let result: unknown; let readable = true;
+    try { result = text ? JSON.parse(text) : null; } catch { result = { error: text || response.statusText }; readable = false; }
     if (!response.ok) {
       if (response.status === 409 && object(result) && result.code === 'REPLAY_NON_IDEMPOTENT_REFUSED') throw new ReplayConflictError(Array.isArray(result.blockedNodes) ? result.blockedNodes.filter((x): x is string => typeof x === 'string') : [], result);
-      throw new FlowsApiError(object(result) ? String(result.message ?? result.error ?? result.code ?? response.statusText) : response.statusText, response.status, result);
+      throw new FlowsApiError(errorMessage(response.status, readable ? result : null), response.status, result);
     }
     return result as T;
   }

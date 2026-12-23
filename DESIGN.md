@@ -9,6 +9,9 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 - Reads Console frame data from `GET /api/apps/v1/frame` on the server and derives the on-screen app name from Console's data (`Automations` fallback when Console is configured; `Flows` when running standalone with `console="none"`).
 - Renders flow steps with distinct shapes by role (dark pill Start, hexagonal Check, neutral pill Wait or rule, Action Ledger Approval, purple Campaigns Message card, neutral Action card with `AppIcon` or service badge, and terminal Done/Exit markers).
 - Hydrates live Connect `tools/list` descriptors and observed output schemas into the Studio inspector and data-pill picker, and provides structured HTTP auth (`$secretRef`), pagination, single-step testing, `$blobRef` attachment upload/download, `Cmd+K` quick-add, blank flow creation, n8n workflow import, and inline version diffs.
+- The start page lists the organization's own automations first and the starter templates below them. Apps and categories are written by name (`apps/studio/src/lib/app-names.ts`), and amounts in template texts are written as money.
+- An error says what happened in one sentence. A page from a gateway is never shown as text (`errorMessage` in `apps/studio/src/lib/api-client.ts`).
+- The account shows the person's name from Console's token, or "Your account" when the token has none.
 - Attention items (`archway.console-attention.v1`) are not reported by Flows yet.
 
 ## Where it is in the code

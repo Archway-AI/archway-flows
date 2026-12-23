@@ -15,6 +15,7 @@ import {
 import { ExtensionRegistry } from '@archwayai/flows-extensions';
 import { useFlowsFrame } from '../../components/FlowsAppFrame';
 import { buildActionLedgerUrl } from '../../lib/api-client';
+import { appName, categoryName } from '../../lib/app-names';
 import { ensureBrowserBuffer } from '../../lib/browser-shims/ensure-buffer';
 import { validateStudioUiMetadata } from '../../lib/graph';
 import { listAllStudioTemplates } from '../../lib/standalone-catalog';
@@ -143,7 +144,12 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
   const app = search.get('app') ?? '';
   const router = useRouter();
   const templates = listAllStudioTemplates();
-  const [templateError, setTemplateError] = useState('');
+  const categories = [...new Set(templates.map(template => categoryName(template.category)))]
+    .sort((a, b) => a.localeCompare(b));
+  const templateApps = [...new Set(templates.flatMap(template => [...template.apps]))]
+    .sort((a, b) => appName(a).localeCompare(appName(b)));
+  const [newError, setNewError] = useState('');
+  const [templateError, setTemplateError] = useState<{ slug: string; message: string } | null>(null);
   const [cloningSlug, setCloningSlug] = useState<string | null>(null);
   const [showNewBlank, setShowNewBlank] = useState(false);
   const [blankTitle, setBlankTitle] = useState('');
@@ -206,7 +212,7 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
     const rawSlug = blankSlug.trim() || title.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
     const slug = /^[a-z][a-z0-9-]{1,62}$/.test(rawSlug) ? rawSlug : `flow-${Date.now().toString(36)}`;
     setBlankBusy(true);
-    setTemplateError('');
+    setNewError('');
     try {
       const trigger: StudioFlow['trigger'] = blankTrigger.startsWith('webhook:')
         ? { id: 'start', type: 'webhook', provider: blankTrigger.slice('webhook:'.length) }
@@ -231,7 +237,7 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
         : await dataSource.saveDraft(draft);
       router.push(`/flows/${encodeURIComponent(saved.slug)}?mode=edit`);
     } catch (reason) {
-      setTemplateError(
+      setNewError(
         isSlugConflictError(reason)
           ? `Flow slug "${slug}" already exists.`
           : reason instanceof Error
@@ -253,7 +259,7 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
       return;
     }
     setImportBusy(true);
-    setTemplateError('');
+    setNewError('');
     const explicitSlug = importSlug.trim();
     try {
       const baseCandidate = structuredClone(
@@ -294,7 +300,7 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
       }
       throw new Error(`Unable to allocate a unique slug for "${baseCandidate.slug}".`);
     } catch (reason) {
-      setTemplateError(
+      setNewError(
         isSlugConflictError(reason) && explicitSlug
           ? `Flow slug "${explicitSlug}" already exists.`
           : reason instanceof Error
@@ -308,7 +314,7 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
 
   async function cloneTemplate(slug: string, title: string) {
     if (cloningSlug) return;
-    setCloningSlug(slug); setTemplateError('');
+    setCloningSlug(slug); setTemplateError(null);
     try {
       if (!dataSource.createFlowFromTemplate) throw new Error('Template cloning is unavailable');
       const existing = new Set((await dataSource.listFlowSummaries()).map(flow => flow.slug));
@@ -316,7 +322,7 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
       while (existing.has(newSlug)) newSlug = `${slug.slice(0, 52)}-copy-${suffix++}`;
       const flow = await dataSource.createFlowFromTemplate(slug, newSlug, `${title} copy`);
       router.push(`/flows/${encodeURIComponent(flow.slug)}?mode=edit`);
-    } catch (reason) { setTemplateError(reason instanceof Error ? reason.message : 'Unable to create flow'); } finally { setCloningSlug(null); }
+    } catch (reason) { setTemplateError({ slug, message: reason instanceof Error ? reason.message : 'Unable to create the automation' }); } finally { setCloningSlug(null); }
   }
 
   return (
@@ -333,11 +339,11 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
             onClick={() => {
               setShowNewBlank(open => !open);
               setShowImport(false);
-              setTemplateError('');
+              setNewError('');
             }}
           >
             <Plus size={14} aria-hidden="true" />
-            <span>New blank flow</span>
+            <span>New automation</span>
           </button>
           <button
             type="button"
@@ -345,7 +351,7 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
             onClick={() => {
               setShowImport(open => !open);
               setShowNewBlank(false);
-              setTemplateError('');
+              setNewError('');
             }}
           >
             <FileUp size={14} aria-hidden="true" />
@@ -354,9 +360,11 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
         </div>
       )}
 
+      {newError && <p className="studio-error" role="alert">{newError}</p>}
+
       {canCreateFlow && showNewBlank && (
-        <section className="studio-card-panel" aria-label="Create blank flow">
-          <h2>New blank flow</h2>
+        <section className="studio-card-panel" aria-label="Create an automation">
+          <h2>New automation</h2>
           <div className="studio-filters">
             <input
               className="studio-input"
@@ -416,7 +424,7 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
                 const file = event.target.files?.[0];
                 event.target.value = '';
                 if (file) {
-                  void file.text().then(text => setImportText(text)).catch(() => setTemplateError('Unable to read file'));
+                  void file.text().then(text => setImportText(text)).catch(() => setNewError('Unable to read file'));
                 }
               }}
             />
@@ -499,27 +507,17 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
         </section>
       )}
 
-      <section aria-label="Starter templates">
-        <h2>Starter templates</h2>
-        <div className="studio-filters">
-          <select className="studio-input" aria-label="Template category" value={category} onChange={event => setParam({ category: event.target.value })}><option value="">All categories</option>{[...new Set(templates.map(template => template.category))].sort().map(value => <option key={value}>{value}</option>)}</select>
-          <select className="studio-input" aria-label="Template app" value={app} onChange={event => setParam({ app: event.target.value })}><option value="">All apps</option>{[...new Set(templates.flatMap(template => [...template.apps]))].sort().map(value => <option key={value}>{value}</option>)}</select>
-        </div>
-        {templateError && <p className="studio-error" role="alert">{templateError}</p>}
-        <div className="studio-table-wrap"><table className="studio-table"><thead><tr><th>Template</th><th>Category</th><th>Apps</th><th>Action</th></tr></thead><tbody>{templates.filter(template => (!category || template.category === category) && (!app || template.apps.includes(app))).map(template => <tr key={template.slug}><td><strong>{template.title}</strong><p className="studio-muted">{template.description}</p></td><td>{template.category}</td><td>{template.apps.join(', ')}</td><td>{canCreateFlow ? <button type="button" className="studio-button" disabled={cloningSlug !== null} onClick={() => void cloneTemplate(template.slug, template.title)}>Use template</button> : <span className="studio-muted">Read-only</span>}</td></tr>)}</tbody></table></div>
-      </section>
-
       <div className="studio-filters">
         <input
           className="studio-input"
-          aria-label="Search flows"
-          placeholder="Search flows by title or slug"
+          aria-label="Search automations"
+          placeholder="Search automations"
           value={query}
           onChange={event => setParam({ q: event.target.value })}
         />
         <select
           className="studio-input"
-          aria-label="Flow status"
+          aria-label="Automation status"
           value={statusFilter}
           onChange={event => setParam({ status: event.target.value })}
         >
@@ -545,7 +543,7 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
               <div className="studio-empty">
                 <p>
                   {canCreateFlow
-                    ? 'No automations yet. Choose a starter template above to create your first flow.'
+                    ? 'No automations yet. Start from a template below, or make a new one.'
                     : 'No automations in this organization yet.'}
                 </p>
               </div>
@@ -572,7 +570,7 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
               <table className="studio-table">
                 <thead>
                   <tr>
-                    <th>Flow</th>
+                    <th>Automation</th>
                     <th>Slug</th>
                     <th>Trigger</th>
                     <th>Steps</th>
@@ -606,6 +604,75 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
           );
         }}
       </ResourceView>
+
+      <section className="studio-section" aria-label="Starter templates">
+        <h2>Start from a template</h2>
+        <div className="studio-filters">
+          <select
+            className="studio-input"
+            aria-label="Template category"
+            value={category}
+            onChange={event => setParam({ category: event.target.value })}
+          >
+            <option value="">All categories</option>
+            {categories.map(value => <option key={value}>{value}</option>)}
+          </select>
+          <select
+            className="studio-input"
+            aria-label="Template app"
+            value={app}
+            onChange={event => setParam({ app: event.target.value })}
+          >
+            <option value="">All apps</option>
+            {templateApps.map(slug => <option key={slug} value={slug}>{appName(slug)}</option>)}
+          </select>
+        </div>
+        <div className="studio-table-wrap">
+          <table className="studio-table">
+            <thead>
+              <tr>
+                <th>Template</th>
+                <th>Category</th>
+                <th>Apps</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {templates
+                .filter(template =>
+                  (!category || categoryName(template.category) === category) &&
+                  (!app || template.apps.includes(app)))
+                .map(template => (
+                  <tr key={template.slug}>
+                    <td>
+                      <strong>{template.title}</strong>
+                      <p className="studio-muted">{template.description}</p>
+                      {templateError?.slug === template.slug && (
+                        <p className="studio-error" role="alert">{templateError.message}</p>
+                      )}
+                    </td>
+                    <td>{categoryName(template.category)}</td>
+                    <td>{template.apps.map(appName).join(', ')}</td>
+                    <td>
+                      {canCreateFlow ? (
+                        <button
+                          type="button"
+                          className="studio-button"
+                          disabled={cloningSlug !== null}
+                          onClick={() => void cloneTemplate(template.slug, template.title)}
+                        >
+                          Use template
+                        </button>
+                      ) : (
+                        <span className="studio-muted">Read-only</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
     </div>
   );
 }
@@ -665,9 +732,9 @@ export function RunsDirectory({
           if (!runs.length) {
             return (
               <div className="studio-empty">
-                <p>No runs recorded yet. Open a flow and trigger a dry run to inspect a trace.</p>
+                <p>No runs yet. Open an automation and start a test run to see one here.</p>
                 <Link className="studio-button" href="/">
-                  Browse flows
+                  See automations
                 </Link>
               </div>
             );
@@ -694,7 +761,7 @@ export function RunsDirectory({
                 <thead>
                   <tr>
                     <th>Run</th>
-                    <th>Flow</th>
+                    <th>Automation</th>
                     <th>Status</th>
                     <th>Started</th>
                     <th>Duration</th>

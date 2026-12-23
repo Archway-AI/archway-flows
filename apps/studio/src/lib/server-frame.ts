@@ -78,7 +78,7 @@ export const readServerFrameContext = cache(async (): Promise<ServerFrameContext
     consoleState: frame ?? 'unavailable',
     appName,
     signedIn: true,
-    accountName: session.auth.subject,
+    accountName: session.auth.name ?? 'Your account',
     orgRole: session.auth.orgRole,
     storeId: session.auth.storeId,
     consoleUrl: config.consoleUrl,

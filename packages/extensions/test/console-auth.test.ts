@@ -30,6 +30,11 @@ test('verifies real RSA and EC tokens and the supported claims',async()=>{
   assert.equal((await verify(token({...payload,exp:now-20}))).ok,true);
   assert.equal((await verify(token(payload,{alg:'RS256',kid:'key',typ:'APPLICATION/AT+JWT'}))).ok,true);
 });
+test('gives the name of the person only for the profile scope, and only a readable one',async()=>{
+  const nameOf=async(claims:Record<string,unknown>)=>{const result=await verify(token({...payload,...claims}));assert.equal(result.ok,true);return result.ok?result.name:undefined;};
+  assert.equal(await nameOf({scope:'flows:read profile',name:' Ada\u202e Example '}),'Ada Example');
+  for(const claims of [{name:'Ada Example'},{scope:'flows:read profile'},{scope:'flows:read profile',name:7},{scope:'flows:read profile',name:'\n'},{scope:'flows:read profile',name:'a'.repeat(201)}]) assert.equal(await nameOf(claims),undefined);
+});
 test('rejects invalid tokens, keys, claims and configuration',async()=>{
   const unauthorized: Array<[string,string,ConsoleAuthConfig?]>=[
     [token({...payload,exp:now-31,iat:now-100}),'invalid_claims'], [token({...payload,nbf:now+31}),'invalid_claims'], [token({...payload,iat:now+31}),'invalid_claims'],

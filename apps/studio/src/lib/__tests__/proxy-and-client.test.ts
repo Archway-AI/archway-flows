@@ -25,6 +25,47 @@ describe('FlowsApiClient browser fetch receiver safety', () => {
   });
 });
 
+describe('What a person reads when the API fails', () => {
+  const failure = async (answer: () => Promise<Response>): Promise<{ message: string; status: number }> => {
+    const client = new FlowsApiClient({ baseUrl: '/api/flows', fetch: answer });
+    return client.listFlows().then(
+      () => { throw new Error('expected a failure'); },
+      (reason: { message: string; status: number }) => ({ message: reason.message, status: reason.status }),
+    );
+  };
+  const json = (status: number, body: unknown) => async () => new Response(JSON.stringify(body), { status });
+
+  it('never shows the page of a gateway', async () => {
+    const page = '<!DOCTYPE html><html><body>upstream connect error</body></html>';
+    expect(await failure(async () => new Response(page, { status: 503 }))).toEqual({
+      message: 'The server is not answering. Try again in a moment.',
+      status: 503,
+    });
+    expect((await failure(async () => new Response(page, { status: 404 }))).message).toBe(
+      'The server refused this request (404).',
+    );
+  });
+
+  it('says it when there is no answer at all', async () => {
+    expect(await failure(() => Promise.reject(new TypeError('Failed to fetch')))).toEqual({
+      message: 'The server is not answering. Try again in a moment.',
+      status: 0,
+    });
+  });
+
+  it('puts the codes a person meets into words and keeps every other message', async () => {
+    expect((await failure(json(502, { ok: false, error: 'upstream_unavailable' }))).message).toBe(
+      'The server is not answering. Try again in a moment.',
+    );
+    expect((await failure(json(401, { ok: false, error: 'unauthorized' }))).message).toBe(
+      'You are not signed in, or your sign-in has ended. Sign in again.',
+    );
+    expect((await failure(json(400, { error: 'invalid', message: 'Cron needs five fields.' }))).message).toBe(
+      'Cron needs five fields.',
+    );
+  });
+});
+
 describe('Studio /api/flows proxy CSRF, host pinning, and caller auth isolation', () => {
   const originalEnv = { ...process.env };
   const originalFetch = globalThis.fetch;

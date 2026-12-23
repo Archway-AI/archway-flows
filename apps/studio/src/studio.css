@@ -152,6 +152,20 @@ a {
   padding: 0 0 2rem;
 }
 
+.studio-section {
+  margin-top: 2rem;
+}
+
+.studio-section > h2 {
+  margin: 0 0 0.75rem;
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.studio-table .studio-button {
+  white-space: nowrap;
+}
+
 .studio-page-lead {
   margin: 0 0 1.25rem;
   color: var(--ds-muted);
