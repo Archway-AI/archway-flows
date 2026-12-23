@@ -186,3 +186,28 @@ test('HTTP errors preserve status and plain-text response for normal and plan re
     assert.match(captured.out() + captured.err(), /service unavailable/);
   }
 });
+
+test('import-n8n converts an n8n workflow file into a validated Archway Flow JSON', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'flows-cli-n8n-'));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const inputPath = join(dir, 'sample.n8n.json');
+  const outPath = join(dir, 'converted.flow.json');
+  await writeFile(inputPath, JSON.stringify({
+    name: 'Stripe Failed Payment Alert',
+    nodes: [
+      { name: 'Stripe', type: 'n8n-nodes-base.stripeTrigger', parameters: {}, position: [0, 0] },
+      { name: 'Done', type: 'n8n-nodes-base.noOp', parameters: {}, position: [200, 0] },
+    ],
+    connections: { Stripe: { main: [[{ node: 'Done', type: 'main', index: 0 }]] } },
+  }));
+  const captured = capture();
+  assert.equal(await runCli(['import-n8n', inputPath, '--out', outPath, '--slug', 'stripe-alert', '--profile', 'billing'], captured.io), 0);
+  const summary = JSON.parse(captured.out()) as { ok: boolean; out: string; report: { validation: { ok: boolean } } };
+  assert.equal(summary.ok, true);
+  assert.equal(summary.out, outPath);
+  assert.equal(summary.report.validation.ok, true);
+  const written = JSON.parse(await readFile(outPath, 'utf8')) as { slug: string; trigger: { provider: string }; tenant: { connectProfileSlug: string } };
+  assert.equal(written.slug, 'stripe-alert');
+  assert.equal(written.trigger.provider, 'stripe');
+  assert.equal(written.tenant.connectProfileSlug, 'billing');
+});

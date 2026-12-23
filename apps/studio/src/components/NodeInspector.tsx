@@ -1,7 +1,7 @@
 'use client';
 
-import { AlertCircle, AlertTriangle, ExternalLink, RefreshCw, Trash2 } from 'lucide-react';
-import { useMemo, useState, type Dispatch, type SetStateAction } from 'react';
+import { AlertCircle, AlertTriangle, ExternalLink, Pin, Play, RefreshCw, Trash2 } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import {
   DEFAULT_CHAT_MAX_MESSAGE_BYTES,
   WEBHOOK_PROVIDERS,
@@ -42,6 +42,7 @@ import {
 import type {
   FlowValidationFinding,
   PaletteItem,
+  SingleStepSimulationResult,
   StudioNode,
   StudioFlow,
   StudioDataSource,
@@ -130,6 +131,64 @@ export function NodeInspector({
   const [localCodeInputDrafts, setLocalCodeInputDrafts] = useState<Record<string, CodeInputDraftEntry>>({});
   const [localCodeInputModes, setLocalCodeInputModes] = useState<Record<string, CodeInputModeCache>>({});
   const [webhookEventDraft, setWebhookEventDraft] = useState<{ key: string; value: string } | null>(null);
+  const [stepTestState, setStepTestState] = useState<{
+    key: string;
+    running: boolean;
+    result: SingleStepSimulationResult | null;
+    error: string;
+  }>({ key: `${flow.slug}:${node.id}`, running: false, result: null, error: '' });
+  const stepTestSeqRef = useRef(0);
+  const inspectorMountedRef = useRef(true);
+  const latestInspectorTargetRef = useRef({ slug: flow.slug, nodeId: node.id });
+  latestInspectorTargetRef.current = { slug: flow.slug, nodeId: node.id };
+  useEffect(() => {
+    inspectorMountedRef.current = true;
+    return () => {
+      inspectorMountedRef.current = false;
+    };
+  }, []);
+  const currentStepKey = `${flow.slug}:${node.id}`;
+  const visibleStepTest = stepTestState.key === currentStepKey ? stepTestState : null;
+
+  async function handleRunSingleStep() {
+    if (isTrigger || !dataSource.testStep) return;
+    const reqSeq = ++stepTestSeqRef.current;
+    const startSlug = flow.slug;
+    const startNodeId = node.id;
+    const key = `${startSlug}:${startNodeId}`;
+    setStepTestState({ key, running: true, result: null, error: '' });
+    try {
+      const result = await dataSource.testStep(startSlug, startNodeId, {
+        definition: flow,
+        ...(flow.pinData ? { pinData: flow.pinData } : {}),
+        ignoreTargetPin: true,
+      });
+      if (
+        !inspectorMountedRef.current ||
+        stepTestSeqRef.current !== reqSeq ||
+        latestInspectorTargetRef.current.slug !== startSlug ||
+        latestInspectorTargetRef.current.nodeId !== startNodeId
+      ) {
+        return;
+      }
+      setStepTestState({ key, running: false, result, error: '' });
+    } catch (reason) {
+      if (
+        !inspectorMountedRef.current ||
+        stepTestSeqRef.current !== reqSeq ||
+        latestInspectorTargetRef.current.slug !== startSlug ||
+        latestInspectorTargetRef.current.nodeId !== startNodeId
+      ) {
+        return;
+      }
+      setStepTestState({
+        key,
+        running: false,
+        result: null,
+        error: reason instanceof Error ? reason.message : 'Unable to execute step test',
+      });
+    }
+  }
 
   const codeDrafts = controlledCodeDrafts ?? localCodeDrafts;
   const setCodeDrafts = onCodeDraftsChange ?? setLocalCodeDrafts;
@@ -252,6 +311,72 @@ export function NodeInspector({
         </div>
         <span className="studio-code-tag mono">{node.id}</span>
       </div>
+
+      {!isTrigger && dataSource.testStep && (
+        <section className="studio-inspector-section" aria-label="Single step test">
+          <div className="studio-toolbar-group">
+            <button
+              type="button"
+              className="studio-button"
+              disabled={visibleStepTest?.running}
+              onClick={() => void handleRunSingleStep()}
+            >
+              <Play size={13} aria-hidden="true" />
+              <span>{visibleStepTest?.running ? 'Running step…' : 'Run this step'}</span>
+            </button>
+            {visibleStepTest?.result && (
+              <span className="studio-badge mono">
+                {visibleStepTest.result.status} · {visibleStepTest.result.durationMs}ms
+              </span>
+            )}
+          </div>
+          {visibleStepTest?.error && (
+            <p className="studio-error" role="alert">
+              {visibleStepTest.error}
+            </p>
+          )}
+          {visibleStepTest?.result && (
+            <div className="studio-step-result">
+              {visibleStepTest.result.error && (
+                <p className="studio-error" role="alert">
+                  {visibleStepTest.result.error}
+                </p>
+              )}
+              {visibleStepTest.result.skippedWrite && (
+                <p className="studio-muted">Dry-run mode: external write skipped (0 side effects).</p>
+              )}
+              {visibleStepTest.result.output !== undefined && (
+                <>
+                  <pre className="studio-pre mono">
+                    {JSON.stringify(visibleStepTest.result.output, null, 2)}
+                  </pre>
+                  {!disabled && visibleStepTest.result.output !== null && (
+                    <button
+                      type="button"
+                      className="studio-button"
+                      onClick={() => {
+                        const out = visibleStepTest.result?.output;
+                        if (out === undefined || out === null) return;
+                        if (onCommitPin) {
+                          void onCommitPin(node.id, out);
+                        } else {
+                          commitFlow({
+                            ...flow,
+                            pinData: { ...(flow.pinData ?? {}), [node.id]: structuredClone(out) },
+                          });
+                        }
+                      }}
+                    >
+                      <Pin size={13} aria-hidden="true" />
+                      <span>Pin output</span>
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+        </section>
+      )}
 
       {findings.length > 0 && (
         <section className="studio-inspector-section" aria-label="Validation findings">

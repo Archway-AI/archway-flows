@@ -746,6 +746,34 @@ export function RunInspector({
               </div>
               <div className="studio-json-block">
                 <span className="studio-field-label">Output</span>
+                {Boolean(
+                  step.output &&
+                    typeof step.output === 'object' &&
+                    !Array.isArray(step.output) &&
+                    Object.hasOwn(step.output, '$blobRef') &&
+                    typeof (step.output as { $blobRef?: { sha256?: unknown } }).$blobRef?.sha256 === 'string',
+                ) && (
+                    <div className="studio-blob-pill">
+                      <span className="mono">
+                        $blobRef{' '}
+                        {((step.output as { $blobRef: { sha256: string; bytes?: number } }).$blobRef.sha256).slice(0, 12)}…
+                        {typeof (step.output as { $blobRef: { bytes?: number } }).$blobRef.bytes === 'number'
+                          ? ` (${(step.output as { $blobRef: { bytes: number } }).$blobRef.bytes} B)`
+                          : ''}
+                      </span>
+                      {dataSource.blobDownloadUrl && (
+                        <a
+                          className="studio-button"
+                          href={dataSource.blobDownloadUrl(
+                            (step.output as { $blobRef: { sha256: string } }).$blobRef.sha256,
+                          )}
+                          download={`${(step.output as { $blobRef: { sha256: string } }).$blobRef.sha256}.blob`}
+                        >
+                          Download blob
+                        </a>
+                      )}
+                    </div>
+                  )}
                 {step.outputTruncated && step.output === undefined ? (
                   <p className="studio-muted">Output omitted (exceeds size limit).</p>
                 ) : (

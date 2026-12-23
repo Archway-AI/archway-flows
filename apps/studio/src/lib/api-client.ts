@@ -3,6 +3,8 @@ import { getStudioTemplate } from './standalone-catalog';
 import type {
   DryRunSimulationResult,
   ExtensionManifest,
+  SingleStepSimulationResult,
+  StudioBlobUploadResult,
   StudioConnectToolsDiscovery,
   StudioCopilotDraftRequest,
   StudioCopilotDraftResponse,
@@ -145,6 +147,15 @@ export class FlowsApiClient {
   planConfig(config: unknown) { return this.request<ApiRecord>('/v1/config/plan', 'POST', config); }
   applyConfig(config: unknown) { return this.request<ApiRecord>('/v1/config/apply', 'POST', config); }
   simulateFlow(slug: string, options: Record<string, unknown> = {}) { return this.request<DryRunSimulationResult>(`/v1/flows/${safeSegment(slug, 'slug')}/simulate`, 'POST', options); }
+  testStep(slug: string, body: { nodeId: string; definition?: StudioFlow; flow_version_id?: string; pinData?: Record<string, unknown>; triggerPayload?: unknown; ignoreTargetPin?: boolean }) {
+    return this.request<SingleStepSimulationResult>(`/v1/flows/${safeSegment(slug, 'slug')}/test-step`, 'POST', body);
+  }
+  uploadBlob(contentBase64: string) {
+    return this.request<StudioBlobUploadResult & { ok: true }>('/v1/blobs', 'POST', { contentBase64 });
+  }
+  blobDownloadUrl(sha256: string) {
+    return `${this.baseUrl}/v1/blobs/${safeSegment(sha256, 'digest')}`;
+  }
   draftWithCopilot(request: StudioCopilotDraftRequest) { return this.request<StudioCopilotDraftResponse>('/v1/copilot/draft', 'POST', request); }
   streamRun(id: string, handlers: StudioRunStreamHandlers): () => void {
     const MAX_SSE_BUFFER_BYTES = 1_048_576;
@@ -456,6 +467,28 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
     },
     async replayRun(id, fromNodeId, overridePolicy) { return client.replayRun(id, fromNodeId, overridePolicy); },
     async simulateFlow(slug) { const versionId = sessionDraftVersions.get(slug); const result = await client.simulateFlow(slug, versionId ? { flow_version_id: versionId, ...(sessionDrafts.get(slug)?.pinData ? { pinData: sessionDrafts.get(slug)!.pinData } : {}) } : {}); const run: StudioRun = { id: `simulation-${++simulationSequence}`, flowSlug: slug, status: result.finalStatus, dryRun: true, executedExternalWrites: result.executedExternalWrites, webhookResponse: result.webhookResponse, steps: result.steps.map(s => ({ nodeId: s.nodeId, type: s.type, status: s.status, output: s.output, error: s.error, usedPinData: s.usedPinData, skippedWrite: s.skippedWrite })), ...(result.error ? { errorSummary: result.error } : {}) }; simulations.set(run.id, run); return structuredClone(run); },
+    async testStep(slug, nodeId, options = {}) {
+      const versionId = sessionDraftVersions.get(slug);
+      return client.testStep(slug, {
+        nodeId,
+        ...(options.definition ? { definition: options.definition } : versionId ? { flow_version_id: versionId } : {}),
+        ...(options.pinData ? { pinData: options.pinData } : {}),
+        ...(options.triggerPayload !== undefined ? { triggerPayload: options.triggerPayload } : {}),
+        ...(options.ignoreTargetPin !== undefined ? { ignoreTargetPin: options.ignoreTargetPin } : {}),
+      });
+    },
+    async uploadBlob(contentBase64) {
+      const res = await client.uploadBlob(contentBase64);
+      return {
+        blobRef: res.blobRef,
+        sha256: res.sha256,
+        bytes: res.bytes,
+        storageKey: res.storageKey,
+      };
+    },
+    blobDownloadUrl(sha256) {
+      return client.blobDownloadUrl(sha256);
+    },
     async draftWithCopilot(request) { return client.draftWithCopilot(request); },
     async listExtensions() { return (await client.listExtensions()).extensions; },
     async listConnectTools(profileSlug, options) {

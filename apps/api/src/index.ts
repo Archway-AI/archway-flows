@@ -6,7 +6,7 @@ import { lookupSubscriptionByTokenHash, withOrgTx } from '@archwayai/flows-db';
 import {
   DEFAULT_CHAT_MAX_MESSAGE_BYTES,
   PureTsFlowValidator, canonicalizeJson, sha256Hex, evaluateFilter,
-  exportFlowsConfig, planApply, scanRawSecrets, simulateFlowDryRun, SECRET_REF_RE,
+  exportFlowsConfig, planApply, scanRawSecrets, simulateFlowDryRun, simulateSingleStep, SECRET_REF_RE,
   WEBHOOK_PROVIDERS, getWebhookProvider,
 } from '@archwayai/flows-config';
 import type { FlowDefinition, FlowValidatorPort, FlowsConfigResources, ToolSchemaPinDescriptor } from '@archwayai/flows-config';
@@ -50,6 +50,16 @@ import {
   type ProviderWebhookInput,
   type ProviderWebhookVerification,
 } from './webhook-providers.js';
+import {
+  InMemoryBlobStore,
+  LocalDiskBlobStore,
+  MAX_BLOB_BYTES,
+  decodeStrictBase64Blob,
+  isValidBlobDigest,
+  type BlobRef,
+  type BlobRefEnvelope,
+  type BlobStorePort,
+} from './blobs.js';
 import { TenantRateLimiter } from './rate-limit.js';
 import {
   DEFAULT_ORG_QUOTA,
@@ -102,6 +112,17 @@ export {
   type ProviderWebhookInput,
   type ProviderWebhookVerification,
 } from './webhook-providers.js';
+export {
+  InMemoryBlobStore,
+  LocalDiskBlobStore,
+  MAX_BLOB_BYTES,
+  computeBlobRef,
+  decodeStrictBase64Blob,
+  isValidBlobDigest,
+  type BlobRef,
+  type BlobRefEnvelope,
+  type BlobStorePort,
+} from './blobs.js';
 export type { AuthIdentity, AuthFailure, AuthResolution, AuthResolver } from './auth.js';
 
 export interface StartWorkflowRequest {
@@ -225,6 +246,7 @@ export interface ApiDependencies {
   readonly strictHttpActivation?: boolean;
   readonly strictHttpCutoverIso?: string;
   readonly publicBaseUrl?: string;
+  readonly blobStore?: BlobStorePort;
 }
 
 type ObjectValue = Record<string, unknown>;
@@ -1240,7 +1262,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   const defaultPublicIngressLimiter = new TenantRateLimiter({ capacity: 60, refillPerSec: 1 });
   const defaultPreAuthLimiter = new TenantRateLimiter({ capacity: 120, refillPerSec: 2 });
   const activeSyncIngressByOrg = new Map<string, number>();
-  const rateLimit = (routeClass: 'connections' | 'webhook' | 'form' | 'chat' | 'human_input' | 'preauth' | 'ledger' | 'mcp' | 'stream' | 'copilot' | 'connect_discovery_ui' | 'connect_discovery_val', key: string): Response | null => {
+  const rateLimit = (routeClass: 'connections' | 'webhook' | 'form' | 'chat' | 'human_input' | 'preauth' | 'ledger' | 'mcp' | 'stream' | 'copilot' | 'connect_discovery_ui' | 'connect_discovery_val' | 'blobs' | 'test_step', key: string): Response | null => {
     const limiter =
       routeClass === 'preauth'
         ? (deps.ingressRateLimiter ?? defaultPreAuthLimiter)
@@ -2166,11 +2188,20 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   };
   const ingressLimit = limited(1024 * 1024);
   const copilotLimit = limited(256 * 1024);
+  const blobLimit = limited(7 * 1024 * 1024);
   const v1Limit = limited(4 * 1024 * 1024);
+  const blobStore: BlobStorePort = deps.blobStore ?? new InMemoryBlobStore();
   app.use('/v1/ingress/*', ingressLimit);
   app.use('/v1/copilot/*', copilotLimit);
+  app.use('/v1/blobs', blobLimit);
   app.use('/internal/*', ingressLimit);
-  app.use('/v1/*', async (c, next) => c.req.path.startsWith('/v1/ingress/') || c.req.path.startsWith('/v1/copilot/') ? next() : v1Limit(c, next));
+  app.use('/v1/*', async (c, next) =>
+    c.req.path.startsWith('/v1/ingress/') ||
+    c.req.path.startsWith('/v1/copilot/') ||
+    c.req.path === '/v1/blobs'
+      ? next()
+      : v1Limit(c, next),
+  );
   app.get('/healthz', (c) => c.json({ ok: true, status: 'ok' }));
   app.get('/readyz', async (c) => {
     try { await deps.pool.query('SELECT 1'); return c.json({ ok: true, db: 'ok' }); }
@@ -2188,6 +2219,51 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   });
   app.get('/v1/extensions', c => c.json({ ok: true, extensions: extensionRegistry.listManifests(), palette: extensionRegistry.exportPaletteMetadata() }));
   app.get('/v1/webhook-providers', c => c.json({ ok: true, providers: WEBHOOK_PROVIDERS }));
+  app.post('/v1/blobs', async (c) => {
+    const identity = c.get('identity');
+    if (!canAuthor(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
+    const throttled = rateLimit('blobs', identity.orgId);
+    if (throttled) return throttled;
+    const text = await c.req.text();
+    let body: unknown;
+    try {
+      body = text.trim() ? JSON.parse(text) : null;
+    } catch {
+      return invalid('Invalid JSON');
+    }
+    if (!object(body) || typeof body.contentBase64 !== 'string') {
+      return invalid('contentBase64 string is required');
+    }
+    const decoded = decodeStrictBase64Blob(body.contentBase64, MAX_BLOB_BYTES);
+    if (!decoded) {
+      return invalid(`Blob must be valid non-empty base64 up to ${MAX_BLOB_BYTES} bytes`);
+    }
+    try {
+      const ref = await blobStore.put(identity.orgId, decoded);
+      const envelope: BlobRefEnvelope = { $blobRef: ref };
+      return c.json({ ok: true, blobRef: envelope, sha256: ref.sha256, bytes: ref.bytes, storageKey: ref.storageKey }, 201);
+    } catch {
+      return c.json({ ok: false, error: 'blob_storage_unavailable' }, 503);
+    }
+  });
+  app.get('/v1/blobs/:digest', async (c) => {
+    const identity = c.get('identity');
+    const throttled = rateLimit('blobs', identity.orgId);
+    if (throttled) return throttled;
+    const digest = c.req.param('digest');
+    if (!isValidBlobDigest(digest)) return invalid('Invalid blob digest');
+    const bytes = await blobStore.get(identity.orgId, digest);
+    if (!bytes) return c.json({ ok: false, error: 'not_found' }, 404);
+    return new Response(new Uint8Array(bytes), {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'Content-Disposition': `attachment; filename="${digest}.blob"`,
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'private, no-store',
+      },
+    });
+  });
   app.get('/v1/connect/tools', async (c) => {
     const identity = c.get('identity');
     const limited = rateLimit('connect_discovery_ui', identity.orgId);
@@ -3000,6 +3076,80 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const simSubflowCheck = validateExternalSubflows(resolvedSim.validator, simSubflows);
     if (!simSubflowCheck.ok) return c.json({ ok: false, findings: simSubflowCheck.findings }, 422);
     return c.json(await simulateFlowDryRun(data.definition, { validator: resolvedSim.validator, strictKernelExpr: true, pinData: { ...data.pinData, ...(object(body.pinData) ? body.pinData : {}) }, ...(body.triggerPayload !== undefined ? { triggerPayload: body.triggerPayload } : {}) }));
+  });
+  app.post('/v1/flows/:slug/test-step', async (c) => {
+    const identity = c.get('identity');
+    const throttled = rateLimit('test_step', identity.orgId);
+    if (throttled) return throttled;
+    const text = await c.req.text();
+    let body: unknown;
+    try {
+      body = text.trim() ? JSON.parse(text) : null;
+    } catch {
+      return invalid('Invalid JSON');
+    }
+    if (
+      !object(body) ||
+      !nonempty(body.nodeId) ||
+      (body.pinData !== undefined && !object(body.pinData)) ||
+      (body.flow_version_id !== undefined && !nonempty(body.flow_version_id)) ||
+      (body.definition !== undefined && !object(body.definition)) ||
+      (body.ignoreTargetPin !== undefined && typeof body.ignoreTargetPin !== 'boolean')
+    ) {
+      return invalid('Invalid test-step request');
+    }
+    const customDefinition: ObjectValue | undefined = object(body.definition) ? body.definition : undefined;
+    if (customDefinition !== undefined && !canAuthor(identity)) {
+      return c.json({ ok: false, error: 'forbidden' }, 403);
+    }
+    if (
+      scanRawSecrets(customDefinition).length ||
+      scanRawSecrets(body.pinData).length ||
+      scanRawSecrets(body.triggerPayload).length
+    ) {
+      return c.json({ ok: false, error: 'raw_secrets_forbidden' }, 422);
+    }
+    const slug = c.req.param('slug');
+    if (customDefinition && customDefinition.slug !== slug) {
+      return invalid('Definition slug must match route slug');
+    }
+    const data = await withOrgTx(deps.pool, identity.orgId, async client => {
+      const flow = await client.query<{ id: string; definition_json: ObjectValue | null }>(
+        `SELECT f.id, v.definition_json
+         FROM fl_flows f
+         LEFT JOIN fl_flow_versions v
+           ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=COALESCE(
+             $2,
+             f.active_version_id,
+             (SELECT id FROM fl_flow_versions WHERE org_id=f.org_id AND flow_id=f.id ORDER BY version_num DESC LIMIT 1)
+           )
+         WHERE f.slug=$1`,
+        [slug, body.flow_version_id ?? null],
+      );
+      if (!flow.rows[0]) return null;
+      const baseDef = customDefinition ?? flow.rows[0].definition_json;
+      if (!baseDef) return null;
+      const pins = await client.query<{ node_id: string; payload_json: unknown }>(
+        'SELECT node_id, payload_json FROM fl_pinned_data WHERE flow_id=$1',
+        [flow.rows[0].id],
+      );
+      const resolved = applyStoredPins(baseDef, pins.rows);
+      return { definition: resolved.definition ?? baseDef, pinData: resolved.pinData };
+    });
+    if (!data) return c.json({ ok: false, error: 'not_found' }, 404);
+    const simSubflows = await loadExternalSubflowsForDefinitions(identity.orgId, [data.definition]);
+    const resolvedSim = await resolveValidatorForDefinitions(identity.orgId, [data.definition, ...Object.values(simSubflows)], simSubflows);
+    if (!resolvedSim.ok) return resolvedSim.errorResponse;
+    const simSubflowCheck = validateExternalSubflows(resolvedSim.validator, simSubflows);
+    if (!simSubflowCheck.ok) return c.json({ ok: false, findings: simSubflowCheck.findings }, 422);
+    const stepResult = await simulateSingleStep(data.definition, body.nodeId, {
+      validator: resolvedSim.validator,
+      strictKernelExpr: true,
+      pinData: { ...data.pinData, ...(object(body.pinData) ? body.pinData : {}) },
+      ...(body.triggerPayload !== undefined ? { triggerPayload: body.triggerPayload } : {}),
+      ...(body.ignoreTargetPin !== undefined ? { ignoreTargetPin: body.ignoreTargetPin } : {}),
+    });
+    return c.json(stepResult);
   });
   app.post('/v1/flows/:slug/webhook-token', async (c) => {
     const identity = c.get('identity'); if (!canWrite(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);

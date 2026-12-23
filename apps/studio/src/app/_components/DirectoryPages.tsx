@@ -2,8 +2,15 @@
 
 import Link from 'next/link';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
-import { ExternalLink } from 'lucide-react';
+import { ExternalLink, FileUp, Plus } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import {
+  WEBHOOK_PROVIDERS,
+  importN8nWorkflow,
+  isN8nWorkflowDocument,
+  scanRawSecrets,
+  type N8nImportResult,
+} from '@archwayai/flows-config';
 import { ExtensionRegistry } from '@archwayai/flows-extensions';
 import { useFlowsFrame } from '../../components/FlowsAppFrame';
 import { buildActionLedgerUrl } from '../../lib/api-client';
@@ -132,6 +139,103 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
   const templates = listAllStudioTemplates();
   const [templateError, setTemplateError] = useState('');
   const [cloningSlug, setCloningSlug] = useState<string | null>(null);
+  const [showNewBlank, setShowNewBlank] = useState(false);
+  const [blankTitle, setBlankTitle] = useState('');
+  const [blankSlug, setBlankSlug] = useState('');
+  const [blankTrigger, setBlankTrigger] = useState('manual');
+  const [blankBusy, setBlankBusy] = useState(false);
+  const [showImport, setShowImport] = useState(false);
+  const [importText, setImportText] = useState('');
+  const [importSlug, setImportSlug] = useState('');
+  const [importBusy, setImportBusy] = useState(false);
+
+  const importPreview = useMemo<{ kind: 'n8n'; result: N8nImportResult } | { kind: 'native'; definition: StudioFlow } | { kind: 'error'; message: string } | null>(() => {
+    if (!importText.trim()) return null;
+    try {
+      const parsed: unknown = JSON.parse(importText);
+      if (isN8nWorkflowDocument(parsed)) {
+        const result = importN8nWorkflow(parsed, {
+          ...(importSlug.trim() ? { slug: importSlug.trim() } : {}),
+        });
+        return { kind: 'n8n', result };
+      }
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (parsed as Record<string, unknown>).schema === 'archway.flows.definition.v1') {
+        if (scanRawSecrets(parsed).length > 0) {
+          return { kind: 'error', message: 'Raw secrets are forbidden in imported flow definitions.' };
+        }
+        const def = structuredClone(parsed as StudioFlow);
+        if (importSlug.trim()) def.slug = importSlug.trim();
+        return { kind: 'native', definition: def };
+      }
+      return { kind: 'error', message: 'Paste an n8n workflow export JSON or an archway.flows.definition.v1 JSON.' };
+    } catch (reason) {
+      return { kind: 'error', message: reason instanceof Error ? reason.message : 'Invalid JSON' };
+    }
+  }, [importText, importSlug]);
+
+  async function createBlankFlow() {
+    if (blankBusy) return;
+    const title = blankTitle.trim() || 'Untitled automation';
+    const rawSlug = blankSlug.trim() || title.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
+    const slug = /^[a-z][a-z0-9-]{1,62}$/.test(rawSlug) ? rawSlug : `flow-${Date.now().toString(36)}`;
+    setBlankBusy(true);
+    setTemplateError('');
+    try {
+      const existing = new Set((await dataSource.listFlowSummaries()).map(f => f.slug));
+      if (existing.has(slug)) throw new Error(`Flow slug "${slug}" already exists.`);
+      const trigger: StudioFlow['trigger'] = blankTrigger.startsWith('webhook:')
+        ? { id: 'start', type: 'webhook', provider: blankTrigger.slice('webhook:'.length) }
+        : blankTrigger === 'schedule'
+          ? { id: 'start', type: 'schedule', cron: '0 9 * * *', timezone: 'UTC' }
+          : blankTrigger === 'form'
+            ? { id: 'start', type: 'form', authMode: 'public_signed', title, submitLabel: 'Submit', fields: [{ name: 'summary', label: 'Summary', type: 'string', required: true }] }
+            : blankTrigger === 'chat'
+              ? { id: 'start', type: 'chat', authMode: 'public_signed', welcomeMessage: 'How can I help?', maxMessageBytes: 4096 }
+              : { id: 'start', type: blankTrigger };
+      const draft: StudioFlow = {
+        schema: 'archway.flows.definition.v1',
+        slug,
+        title,
+        tenant: { connectProfileSlug: 'default' },
+        trigger,
+        nodes: [{ id: 'done', type: 'noop', title: 'Done' }],
+        edges: [{ from: 'start', port: 'out', to: 'done' }],
+      };
+      const saved = await dataSource.saveDraft(draft);
+      router.push(`/flows/${encodeURIComponent(saved.slug)}?mode=edit`);
+    } catch (reason) {
+      setTemplateError(reason instanceof Error ? reason.message : 'Unable to create flow');
+    } finally {
+      setBlankBusy(false);
+    }
+  }
+
+  async function commitImportedFlow() {
+    if (importBusy || !importPreview || importPreview.kind === 'error') return;
+    setImportBusy(true);
+    setTemplateError('');
+    try {
+      const candidate = structuredClone(
+        importPreview.kind === 'n8n'
+          ? (importPreview.result.definition as unknown as StudioFlow)
+          : importPreview.definition,
+      );
+      const existing = new Set((await dataSource.listFlowSummaries()).map(f => f.slug));
+      let nextSlug = candidate.slug;
+      let suffix = 2;
+      while (existing.has(nextSlug)) {
+        nextSlug = `${candidate.slug.slice(0, 56)}-${suffix++}`;
+      }
+      candidate.slug = nextSlug;
+      const saved = await dataSource.saveDraft(candidate);
+      router.push(`/flows/${encodeURIComponent(saved.slug)}?mode=edit`);
+    } catch (reason) {
+      setTemplateError(reason instanceof Error ? reason.message : 'Unable to import flow');
+    } finally {
+      setImportBusy(false);
+    }
+  }
+
   async function cloneTemplate(slug: string, title: string) {
     if (cloningSlug) return;
     setCloningSlug(slug); setTemplateError('');
@@ -150,6 +254,157 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
       <p className="studio-page-lead">
         Inspect, validate, and edit automations in this organization.
       </p>
+
+      {canCreateFlow && (
+        <div className="studio-dir-actions">
+          <button
+            type="button"
+            className="studio-button studio-primary"
+            onClick={() => {
+              setShowNewBlank(open => !open);
+              setShowImport(false);
+              setTemplateError('');
+            }}
+          >
+            <Plus size={14} aria-hidden="true" />
+            <span>New blank flow</span>
+          </button>
+          <button
+            type="button"
+            className="studio-button"
+            onClick={() => {
+              setShowImport(open => !open);
+              setShowNewBlank(false);
+              setTemplateError('');
+            }}
+          >
+            <FileUp size={14} aria-hidden="true" />
+            <span>Import n8n / JSON</span>
+          </button>
+        </div>
+      )}
+
+      {canCreateFlow && showNewBlank && (
+        <section className="studio-card-panel" aria-label="Create blank flow">
+          <h2>New blank flow</h2>
+          <div className="studio-filters">
+            <input
+              className="studio-input"
+              aria-label="New flow title"
+              placeholder="Order escalation flow"
+              value={blankTitle}
+              onChange={event => setBlankTitle(event.target.value)}
+            />
+            <input
+              className="studio-input mono"
+              aria-label="New flow slug"
+              placeholder="order-escalation (auto if empty)"
+              value={blankSlug}
+              onChange={event => setBlankSlug(event.target.value)}
+            />
+            <select
+              className="studio-input"
+              aria-label="Initial trigger"
+              value={blankTrigger}
+              onChange={event => setBlankTrigger(event.target.value)}
+            >
+              <option value="manual">Manual trigger</option>
+              <option value="webhook">Webhook trigger (Archway)</option>
+              {WEBHOOK_PROVIDERS.filter(p => p.id !== 'archway').map(provider => (
+                <option key={provider.id} value={`webhook:${provider.id}`}>
+                  {provider.name} webhook ({provider.category})
+                </option>
+              ))}
+              <option value="schedule">Schedule trigger (cron)</option>
+              <option value="form">Form trigger</option>
+              <option value="chat">Chat trigger</option>
+            </select>
+            <button
+              type="button"
+              className="studio-button studio-primary"
+              disabled={blankBusy}
+              onClick={() => void createBlankFlow()}
+            >
+              {blankBusy ? 'Creating…' : 'Create & open'}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {canCreateFlow && showImport && (
+        <section className="studio-card-panel" aria-label="Import n8n or Flow JSON">
+          <h2>Import n8n workflow or Flow JSON</h2>
+          <p className="studio-muted">
+            Paste an n8n export JSON (nodes + connections) or native archway.flows.definition.v1 JSON. Raw n8n credentials are stripped automatically.
+          </p>
+          <div className="studio-filters">
+            <input
+              type="file"
+              accept="application/json,.json"
+              aria-label="Upload n8n or Flow JSON file"
+              onChange={event => {
+                const file = event.target.files?.[0];
+                event.target.value = '';
+                if (file) {
+                  void file.text().then(text => setImportText(text)).catch(() => setTemplateError('Unable to read file'));
+                }
+              }}
+            />
+            <input
+              className="studio-input mono"
+              aria-label="Override imported flow slug"
+              placeholder="Optional custom slug"
+              value={importSlug}
+              onChange={event => setImportSlug(event.target.value)}
+            />
+          </div>
+          <textarea
+            className="studio-input mono"
+            rows={7}
+            aria-label="Workflow JSON to import"
+            placeholder='{"name": "Shopify Paid Orders", "nodes": [...], "connections": {...}}'
+            value={importText}
+            onChange={event => setImportText(event.target.value)}
+          />
+          {importPreview?.kind === 'error' && (
+            <p className="studio-error" role="alert">{importPreview.message}</p>
+          )}
+          {importPreview?.kind === 'n8n' && (
+            <div className="studio-diff-box">
+              <p>
+                <strong>n8n workflow detected:</strong> {importPreview.result.report.sourceName} ·{' '}
+                {importPreview.result.report.mappedNodes} mapped · {importPreview.result.report.fallbackNodes} placeholder ·{' '}
+                {importPreview.result.report.translatedExpressions} expressions translated ·{' '}
+                {importPreview.result.report.strippedCredentials} credentials stripped
+              </p>
+              {importPreview.result.report.warnings.length > 0 && (
+                <ul>
+                  {importPreview.result.report.warnings.slice(0, 8).map((warning, idx) => (
+                    <li key={`${warning.code}-${idx}`} className="studio-muted">
+                      <code className="mono">{warning.code}</code>: {warning.message}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+          {importPreview?.kind === 'native' && (
+            <p className="studio-muted">
+              Native Archway Flow detected: <code className="mono">{importPreview.definition.slug}</code> ({importPreview.definition.nodes.length} nodes).
+            </p>
+          )}
+          <div className="studio-toolbar-group">
+            <button
+              type="button"
+              className="studio-button studio-primary"
+              disabled={importBusy || !importPreview || importPreview.kind === 'error'}
+              onClick={() => void commitImportedFlow()}
+            >
+              {importBusy ? 'Importing…' : 'Import & open in Studio'}
+            </button>
+          </div>
+        </section>
+      )}
 
       <section aria-label="Starter templates">
         <h2>Starter templates</h2>

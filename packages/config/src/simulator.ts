@@ -15,6 +15,27 @@ export interface DryRunSimulationOptions {
   readonly onApprovalDryRun?: (node: Node, args: unknown) => unknown | Promise<unknown>;
   readonly maxSteps?: number;
   readonly strictKernelExpr?: boolean;
+  readonly stopAfterNodeId?: string;
+}
+export interface InferredOutputField {
+  readonly path: string;
+  readonly type: string;
+  readonly sample?: unknown;
+}
+export interface SingleStepSimulationResult {
+  readonly ok: boolean;
+  readonly dryRun: true;
+  readonly executedExternalWrites: 0;
+  readonly nodeId: string;
+  readonly type?: string;
+  readonly status: 'succeeded' | 'failed' | 'not_reached';
+  readonly durationMs: number;
+  readonly usedPinData: boolean;
+  readonly skippedWrite?: boolean;
+  readonly output?: unknown;
+  readonly error?: string;
+  readonly inferredFields: readonly InferredOutputField[];
+  readonly upstreamStepsExecuted: number;
 }
 export interface DryRunStepTrace { readonly nodeId: string; readonly type: string; readonly status: 'succeeded' | 'failed'; readonly usedPinData: boolean; readonly output?: unknown; readonly error?: string; readonly skippedWrite?: boolean }
 export interface DryRunWebhookResponse { readonly status: number; readonly headers: Record<string, string>; readonly body: unknown }
@@ -1510,6 +1531,9 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           });
         }
 
+        if (options.stopAfterNodeId && targetNode.id === options.stopAfterNodeId) {
+          return { reached: true, value: stepOutput };
+        }
         const activatePort = (p: string) => {
           for (const edge of localEdges) {
             if (edge.from !== targetNode.id || edge.port !== p) continue;
@@ -1530,4 +1554,138 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
     await walk(definition.trigger.id, initialActive, undefined, nodes, edges);
     return result();
   } catch (error) { return result(error instanceof Error ? error.message : String(error)); }
+}
+
+function inferOutputFields(value: unknown, prefix = '', depth = 0, out: InferredOutputField[] = []): InferredOutputField[] {
+  if (out.length >= 50 || depth > 4 || value === undefined) return out;
+  if (value === null) {
+    if (prefix) out.push({ path: prefix, type: 'null', sample: null });
+    return out;
+  }
+  if (Array.isArray(value)) {
+    if (prefix) out.push({ path: prefix, type: 'array', sample: `Array(${value.length})` });
+    if (value.length > 0 && isRecord(value[0])) {
+      inferOutputFields(value[0], prefix ? `${prefix}[0]` : '[0]', depth + 1, out);
+    }
+    return out;
+  }
+  if (isRecord(value)) {
+    if (prefix) out.push({ path: prefix, type: 'object' });
+    for (const [key, child] of Object.entries(value)) {
+      if (out.length >= 50) break;
+      if (forbidden.has(key) || !/^[A-Za-z0-9_-]{1,64}$/.test(key)) continue;
+      inferOutputFields(child, prefix ? `${prefix}.${key}` : key, depth + 1, out);
+    }
+    return out;
+  }
+  if (prefix) {
+    out.push({ path: prefix, type: typeof value, sample: value });
+  }
+  return out;
+}
+
+export async function simulateSingleStep(
+  rawDefinition: unknown,
+  nodeId: string,
+  options: Omit<DryRunSimulationOptions, 'stopAfterNodeId'> & { readonly ignoreTargetPin?: boolean } = {},
+): Promise<SingleStepSimulationResult> {
+  const startedAt = Date.now();
+  if (!nodeId || typeof nodeId !== 'string' || forbidden.has(nodeId)) {
+    return {
+      ok: false,
+      dryRun: true,
+      executedExternalWrites: 0,
+      nodeId: String(nodeId ?? ''),
+      status: 'failed',
+      durationMs: Math.max(0, Date.now() - startedAt),
+      usedPinData: false,
+      error: 'Invalid nodeId',
+      inferredFields: [],
+      upstreamStepsExecuted: 0,
+    };
+  }
+  if (!isRecord(rawDefinition) || !Array.isArray(rawDefinition.nodes)) {
+    return {
+      ok: false,
+      dryRun: true,
+      executedExternalWrites: 0,
+      nodeId,
+      status: 'failed',
+      durationMs: Math.max(0, Date.now() - startedAt),
+      usedPinData: false,
+      error: 'Invalid flow definition',
+      inferredFields: [],
+      upstreamStepsExecuted: 0,
+    };
+  }
+  const targetNode = rawDefinition.nodes.find(entry => isRecord(entry) && entry.id === nodeId) as Node | undefined;
+  if (!targetNode) {
+    return {
+      ok: false,
+      dryRun: true,
+      executedExternalWrites: 0,
+      nodeId,
+      status: 'failed',
+      durationMs: Math.max(0, Date.now() - startedAt),
+      usedPinData: false,
+      error: `Node "${nodeId}" not found in flow`,
+      inferredFields: [],
+      upstreamStepsExecuted: 0,
+    };
+  }
+
+  const ignoreTargetPin = options.ignoreTargetPin !== false;
+  let effectiveDefinition: unknown = rawDefinition;
+  let effectivePinData = options.pinData ? { ...options.pinData } : undefined;
+  if (ignoreTargetPin) {
+    if (effectivePinData && Object.hasOwn(effectivePinData, nodeId)) {
+      delete effectivePinData[nodeId];
+    }
+    if (isRecord(rawDefinition.pinData) && Object.hasOwn(rawDefinition.pinData, nodeId)) {
+      const strippedPins = { ...rawDefinition.pinData };
+      delete strippedPins[nodeId];
+      const clonedDef = { ...rawDefinition };
+      if (Object.keys(strippedPins).length > 0) clonedDef.pinData = strippedPins;
+      else delete clonedDef.pinData;
+      effectiveDefinition = clonedDef;
+    }
+  }
+
+  const sim = await simulateFlowDryRun(effectiveDefinition, {
+    ...options,
+    ...(effectivePinData !== undefined ? { pinData: effectivePinData } : {}),
+    stopAfterNodeId: nodeId,
+  });
+  const durationMs = Math.max(0, Date.now() - startedAt);
+  const matched = [...sim.steps].reverse().find(step => step.nodeId === nodeId);
+  if (!matched) {
+    return {
+      ok: false,
+      dryRun: true,
+      executedExternalWrites: 0,
+      nodeId,
+      type: targetNode.type,
+      status: sim.error ? 'failed' : 'not_reached',
+      durationMs,
+      usedPinData: false,
+      error: sim.error ?? `Step "${nodeId}" was not reached along the active path for the current trigger or pinned fixtures.`,
+      inferredFields: [],
+      upstreamStepsExecuted: sim.steps.length,
+    };
+  }
+  return {
+    ok: matched.status === 'succeeded',
+    dryRun: true,
+    executedExternalWrites: 0,
+    nodeId: matched.nodeId,
+    type: matched.type,
+    status: matched.status,
+    durationMs,
+    usedPinData: matched.usedPinData,
+    ...(matched.skippedWrite ? { skippedWrite: true } : {}),
+    ...(matched.output !== undefined ? { output: matched.output } : {}),
+    ...(matched.error ? { error: matched.error } : {}),
+    inferredFields: matched.output !== undefined ? inferOutputFields(matched.output) : [],
+    upstreamStepsExecuted: Math.max(0, sim.steps.length - 1),
+  };
 }
