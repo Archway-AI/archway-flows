@@ -5,6 +5,7 @@ import { useMemo, useState, type Dispatch, type SetStateAction } from 'react';
 import {
   DEFAULT_CHAT_MAX_MESSAGE_BYTES,
   WEBHOOK_PROVIDERS,
+  buildWebhookProviderSampleEnvelope,
   getWebhookProvider,
 } from '@archwayai/flows-config';
 import { type ExtensionPicker, type PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
@@ -128,6 +129,7 @@ export function NodeInspector({
   const [localCodeDrafts, setLocalCodeDrafts] = useState<Record<string, CodeSourceDraft>>({});
   const [localCodeInputDrafts, setLocalCodeInputDrafts] = useState<Record<string, CodeInputDraftEntry>>({});
   const [localCodeInputModes, setLocalCodeInputModes] = useState<Record<string, CodeInputModeCache>>({});
+  const [webhookEventDraft, setWebhookEventDraft] = useState<{ key: string; value: string } | null>(null);
 
   const codeDrafts = controlledCodeDrafts ?? localCodeDrafts;
   const setCodeDrafts = onCodeDraftsChange ?? setLocalCodeDrafts;
@@ -613,25 +615,32 @@ export function NodeInspector({
           const activeEventTypes = Array.isArray(node.eventTypes)
             ? node.eventTypes.filter((v): v is string => typeof v === 'string')
             : [];
+          const eventTypesKey = `${node.id}:${JSON.stringify(activeEventTypes)}`;
+          const eventTypesInputValue =
+            webhookEventDraft && webhookEventDraft.key === eventTypesKey
+              ? webhookEventDraft.value
+              : activeEventTypes.join(', ');
+          const commitEventTypesDraft = (raw: string) => {
+            const parsed = raw
+              .split(',')
+              .map(item => item.trim())
+              .filter(Boolean);
+            setWebhookEventDraft(null);
+            updateField('eventTypes', parsed.length > 0 ? [...new Set(parsed)] : undefined);
+          };
           const toggleEventType = (eventType: string) => {
             const exists = activeEventTypes.includes(eventType);
             const next = exists
               ? activeEventTypes.filter(item => item !== eventType)
               : [...activeEventTypes, eventType];
+            setWebhookEventDraft(null);
             updateField('eventTypes', next.length > 0 ? next : undefined);
           };
           const loadProviderSamplePin = () => {
             const sampleEnvelope =
               typeof node.provider === 'string'
-                ? {
-                    provider: providerMeta.id,
-                    eventType: providerMeta.commonEventTypes[0] ?? 'webhook',
-                    deliveryId: `del_${providerMeta.id}_sample_01`,
-                    verified: true,
-                    receivedAt: '2026-12-23T00:00:00.000Z',
-                    payload: providerMeta.samplePayload,
-                  }
-                : providerMeta.samplePayload;
+                ? buildWebhookProviderSampleEnvelope(providerMeta)
+                : structuredClone(providerMeta.samplePayload);
             if (onCommitPin) {
               void onCommitPin(node.id, sampleEnvelope);
             } else {
@@ -659,6 +668,7 @@ export function NodeInspector({
                       delete next.provider;
                     }
                     delete next.eventTypes;
+                    setWebhookEventDraft(null);
                     onChange(next);
                   }}
                 >
@@ -706,13 +716,18 @@ export function NodeInspector({
                   className="studio-input mono"
                   disabled={disabled}
                   placeholder="Leave empty to accept all verified events"
-                  value={activeEventTypes.join(', ')}
+                  value={eventTypesInputValue}
                   onChange={event => {
-                    const parsed = event.target.value
-                      .split(',')
-                      .map(item => item.trim())
-                      .filter(Boolean);
-                    updateField('eventTypes', parsed.length > 0 ? [...new Set(parsed)] : undefined);
+                    setWebhookEventDraft({ key: eventTypesKey, value: event.target.value });
+                  }}
+                  onBlur={event => {
+                    commitEventTypesDraft(event.target.value);
+                  }}
+                  onKeyDown={event => {
+                    if (event.key === 'Enter') {
+                      event.preventDefault();
+                      commitEventTypesDraft(event.currentTarget.value);
+                    }
                   }}
                 />
               </div>

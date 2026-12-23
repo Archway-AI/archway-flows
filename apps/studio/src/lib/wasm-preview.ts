@@ -1,8 +1,10 @@
 'use client';
 
 import {
+  buildWebhookProviderSampleEnvelope,
   evaluateKernelExpr,
   evaluateKernelFilter,
+  getWebhookProvider,
   validateKernelFilter,
 } from '@archwayai/flows-config';
 import type { PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
@@ -480,7 +482,10 @@ export function buildPreviewContext(
     };
     sources[flow.trigger.id] = 'schema';
   } else if (flow.trigger.type === 'webhook') {
-    triggerPayload = { body: {}, headers: {}, query: {} };
+    const providerMeta = typeof flow.trigger.provider === 'string' ? getWebhookProvider(flow.trigger.provider) : undefined;
+    triggerPayload = providerMeta
+      ? buildWebhookProviderSampleEnvelope(providerMeta)
+      : { body: {}, headers: {}, query: {} };
     sources[flow.trigger.id] = 'schema';
   } else {
     triggerPayload = {};

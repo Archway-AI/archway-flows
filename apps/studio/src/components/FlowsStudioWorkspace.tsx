@@ -1089,7 +1089,20 @@ export function FlowsStudioWorkspace({
   function handleUpdateNode(updated: StudioNode) {
     if (!editable) return;
     if (isSelectedTrigger) {
-      commitFlow({ ...flow, trigger: updated });
+      const triggerShapeChanged =
+        flow.trigger.type !== updated.type ||
+        flow.trigger.provider !== updated.provider;
+      let nextPinData = flow.pinData;
+      if (triggerShapeChanged && flow.pinData && Object.hasOwn(flow.pinData, flow.trigger.id)) {
+        const rest = { ...flow.pinData };
+        delete rest[flow.trigger.id];
+        nextPinData = Object.keys(rest).length > 0 ? rest : undefined;
+      }
+      commitFlow({
+        ...flow,
+        trigger: updated,
+        ...(nextPinData !== flow.pinData ? { pinData: nextPinData } : {}),
+      });
     } else {
       const candidateFlow: StudioFlow = {
         ...flow,

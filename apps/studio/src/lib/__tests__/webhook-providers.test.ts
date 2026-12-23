@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { WEBHOOK_PROVIDERS, getWebhookProvider } from '@archwayai/flows-config';
+import {
+  WEBHOOK_PROVIDERS,
+  buildWebhookProviderSampleEnvelope,
+  getWebhookProvider,
+} from '@archwayai/flows-config';
 import { computeUpstreamPaths } from '../upstream-schema';
 import { validateStudioFlow } from '../validation';
+import { buildPreviewContext } from '../wasm-preview';
 import type { StudioFlow } from '../types';
 
 function makeWebhookFlow(triggerExtras: Record<string, unknown>, pinData?: Record<string, unknown>): StudioFlow {
@@ -42,7 +47,22 @@ describe('Provider webhook Studio integration', () => {
     expect(byPath.get('trigger.payload.total_price')?.sampleValue).toBe('249.00');
   });
 
-  it('preserves legacy raw body/headers/query pills when provider is omitted', () => {
+  it('builds unpinned preview context matching provider envelope and HubSpot batch shape', () => {
+    const shopifyFlow = makeWebhookFlow({ provider: 'shopify' });
+    const shopifyCtx = buildPreviewContext(shopifyFlow, 'step_noop', []);
+    expect((shopifyCtx.context.trigger as Record<string, unknown>).provider).toBe('shopify');
+    expect((shopifyCtx.context.trigger as Record<string, unknown>).eventType).toBe('orders/paid');
+    expect(((shopifyCtx.context.trigger as Record<string, unknown>).payload as Record<string, unknown>).name).toBe('#1042');
+
+    const hubspotFlow = makeWebhookFlow({ provider: 'hubspot' });
+    const hubspotPaths = computeUpstreamPaths(hubspotFlow, 'step_noop', []);
+    expect(hubspotPaths.some(p => p.path === 'trigger.payload.items')).toBe(true);
+    const hubspotCtx = buildPreviewContext(hubspotFlow, 'step_noop', []);
+    const items = ((hubspotCtx.context.trigger as Record<string, unknown>).payload as Record<string, unknown>).items;
+    expect(Array.isArray(items)).toBe(true);
+  });
+
+  it('preserves legacy raw body/headers/query pills and preview context when provider is omitted', () => {
     const flow = makeWebhookFlow({});
     const paths = computeUpstreamPaths(flow, 'step_noop', []);
     const names = new Set(paths.map(p => p.path));
@@ -50,6 +70,8 @@ describe('Provider webhook Studio integration', () => {
     expect(names.has('trigger.headers')).toBe(true);
     expect(names.has('trigger.query')).toBe(true);
     expect(names.has('trigger.eventType')).toBe(false);
+    const ctx = buildPreviewContext(flow, 'step_noop', []);
+    expect(ctx.context.trigger).toEqual({ body: {}, headers: {}, query: {} });
   });
 
   it('prefers pinned trigger payload sample values over static defaults', () => {
@@ -73,10 +95,12 @@ describe('Provider webhook Studio integration', () => {
     expect(byPath.get('trigger.payload.id')?.sampleValue).toBe('evt_custom_99');
   });
 
-  it('validates every declared provider in the catalog and rejects invalid eventTypes', () => {
+  it('validates every declared provider in the catalog, aligns sampleEventType, and rejects invalid triggers', () => {
     expect(WEBHOOK_PROVIDERS.length).toBe(15);
     for (const provider of WEBHOOK_PROVIDERS) {
       expect(getWebhookProvider(provider.id)?.id).toBe(provider.id);
+      const envelope = buildWebhookProviderSampleEnvelope(provider);
+      expect(envelope.eventType).toBe(provider.sampleEventType);
       const validFlow = makeWebhookFlow({
         provider: provider.id,
         eventTypes: provider.commonEventTypes.slice(0, 2),

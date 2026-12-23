@@ -4,19 +4,20 @@ import {
   PureTsFlowValidator,
   WEBHOOK_PROVIDERS,
   WEBHOOK_PROVIDER_IDS,
+  buildWebhookProviderSampleEnvelope,
   getWebhookProvider,
   isWebhookProviderId,
 } from '../dist/index.js';
 
 const validator = new PureTsFlowValidator();
 
-function webhookFlow(triggerExtra = {}) {
+function webhookFlow(triggerExtra = {}, triggerType = 'webhook') {
   return {
     schema: 'archway.flows.definition.v1',
     slug: 'webhook-pack-check',
     title: 'Webhook Pack Check',
     tenant: { connectProfileSlug: 'store-primary' },
-    trigger: { id: 'start', type: 'webhook', ...triggerExtra },
+    trigger: { id: 'start', type: triggerType, ...triggerExtra },
     nodes: [{ id: 'done', type: 'noop' }],
     edges: [{ from: 'start', port: 'out', to: 'done' }],
   };
@@ -34,9 +35,15 @@ test('webhook provider catalog exposes all 15 providers with complete metadata',
     seen.add(id);
     assert.ok(descriptor.signatureHeader.length > 0);
     assert.ok(descriptor.commonEventTypes.length > 0);
+    assert.ok(descriptor.commonEventTypes.includes(descriptor.sampleEventType), `${id} sampleEventType must be in commonEventTypes`);
     assert.equal(descriptor.requiresSecretRef, id !== 'archway');
     assert.equal(typeof descriptor.samplePayload, 'object');
+    const env = buildWebhookProviderSampleEnvelope(descriptor);
+    assert.equal(env.provider, id);
+    assert.equal(env.eventType, descriptor.sampleEventType);
   }
+  const hubspot = getWebhookProvider('hubspot');
+  assert.ok(Array.isArray(hubspot?.samplePayload.items));
   assert.equal(isWebhookProviderId('unknown_vendor'), false);
   assert.equal(getWebhookProvider('unknown_vendor'), undefined);
 });
@@ -51,6 +58,7 @@ test('TS validator enforces webhook provider and eventTypes rules with Rust pari
 
   for (const invalidExtra of [
     { provider: 'unknown_saas' },
+    { provider: null },
     { provider: 42 },
     { provider: 'shopify', eventTypes: [] },
     { provider: 'shopify', eventTypes: ['dup', 'dup'] },
@@ -59,6 +67,21 @@ test('TS validator enforces webhook provider and eventTypes rules with Rust pari
   ]) {
     const res = validator.validateFlow(webhookFlow(invalidExtra));
     assert.equal(res.ok, false, JSON.stringify(invalidExtra));
+    assert.ok(
+      res.findings.some(f => f.rule === 'INVALID_WEBHOOK_TRIGGER'),
+      JSON.stringify(res.findings),
+    );
+  }
+
+  for (const nonWebhookExtra of [
+    { provider: 'shopify' },
+    { provider: null },
+    { provider: 'constructor' },
+    { eventTypes: [] },
+    { eventTypes: ['orders/create'] },
+  ]) {
+    const res = validator.validateFlow(webhookFlow(nonWebhookExtra, 'manual'));
+    assert.equal(res.ok, false, JSON.stringify(nonWebhookExtra));
     assert.ok(
       res.findings.some(f => f.rule === 'INVALID_WEBHOOK_TRIGGER'),
       JSON.stringify(res.findings),

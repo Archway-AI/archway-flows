@@ -213,8 +213,42 @@ test('all 15 SaaS webhook providers verify authentic signatures and reject tampe
     assert.equal(ok.ok, true);
     if (ok.ok && ok.kind === 'event') {
       assert.equal(ok.eventType, 'deal.propertyChange');
-      assert.equal(ok.deliveryId, '4001');
+      assert.deepEqual(ok.eventTypes, ['deal.propertyChange']);
+      assert.equal(ok.deliveryId, null);
       assert.ok(Array.isArray(ok.payload.items));
+    }
+
+    const batchA = Buffer.from(JSON.stringify([
+      { eventId: 4001, subscriptionType: 'contact.creation', objectId: 10 },
+      { eventId: 4002, subscriptionType: 'deal.propertyChange', objectId: 20 },
+    ]));
+    const batchB = Buffer.from(JSON.stringify([
+      { eventId: 4001, subscriptionType: 'contact.creation', objectId: 10 },
+      { eventId: 4003, subscriptionType: 'deal.creation', objectId: 30 },
+    ]));
+    const sigA = createHmac('sha256', SECRET).update(`POST${BASE_URL}${batchA.toString('utf8')}${tsMs}`).digest('base64');
+    const sigB = createHmac('sha256', SECRET).update(`POST${BASE_URL}${batchB.toString('utf8')}${tsMs}`).digest('base64');
+    const resA = verifyProviderWebhook({
+      provider: 'hubspot',
+      rawBody: batchA,
+      headers: h({ 'x-hubspot-signature-v3': sigA, 'x-hubspot-request-timestamp': tsMs }),
+      secret: SECRET,
+      canonicalUrl: BASE_URL,
+      nowSec: NOW,
+    });
+    const resB = verifyProviderWebhook({
+      provider: 'hubspot',
+      rawBody: batchB,
+      headers: h({ 'x-hubspot-signature-v3': sigB, 'x-hubspot-request-timestamp': tsMs }),
+      secret: SECRET,
+      canonicalUrl: BASE_URL,
+      nowSec: NOW,
+    });
+    assert.equal(resA.ok && resA.kind === 'event', true);
+    assert.equal(resB.ok && resB.kind === 'event', true);
+    if (resA.ok && resA.kind === 'event' && resB.ok && resB.kind === 'event') {
+      assert.deepEqual(resA.eventTypes, ['contact.creation', 'deal.propertyChange']);
+      assert.notEqual(resA.dedupeDigest, resB.dedupeDigest);
     }
   }
 
@@ -247,39 +281,62 @@ test('all 15 SaaS webhook providers verify authentic signatures and reject tampe
   }
 
   {
-    const raw = Buffer.from(JSON.stringify({ RecordType: 'Bounce', MessageID: 'pm_1' }));
-    const sig = createHmac('sha256', SECRET).update(raw).digest('base64');
-    const ok = verifyProviderWebhook({ provider: 'postmark', rawBody: raw, headers: h({ 'x-postmark-signature': sig }), secret: SECRET, canonicalUrl: BASE_URL, nowSec: NOW });
-    assert.equal(ok.ok, true);
-    if (ok.ok && ok.kind === 'event') {
-      assert.equal(ok.eventType, 'Bounce');
-      assert.equal(ok.deliveryId, 'pm_1');
+    const rawDelivery = Buffer.from(JSON.stringify({ RecordType: 'Delivery', MessageID: 'pm_1' }));
+    const sigDelivery = createHmac('sha256', SECRET).update(rawDelivery).digest('base64');
+    const rawOpen = Buffer.from(JSON.stringify({ RecordType: 'Open', MessageID: 'pm_1' }));
+    const sigOpen = createHmac('sha256', SECRET).update(rawOpen).digest('base64');
+    const okDelivery = verifyProviderWebhook({ provider: 'postmark', rawBody: rawDelivery, headers: h({ 'x-postmark-signature': sigDelivery }), secret: SECRET, canonicalUrl: BASE_URL, nowSec: NOW });
+    const okRetryLater = verifyProviderWebhook({ provider: 'postmark', rawBody: rawDelivery, headers: h({ 'x-postmark-signature': sigDelivery }), secret: SECRET, canonicalUrl: BASE_URL, nowSec: NOW + 15 });
+    const okOpen = verifyProviderWebhook({ provider: 'postmark', rawBody: rawOpen, headers: h({ 'x-postmark-signature': sigOpen }), secret: SECRET, canonicalUrl: BASE_URL, nowSec: NOW });
+    assert.equal(okDelivery.ok, true);
+    assert.equal(okRetryLater.ok, true);
+    assert.equal(okOpen.ok, true);
+    if (okDelivery.ok && okDelivery.kind === 'event' && okRetryLater.ok && okRetryLater.kind === 'event' && okOpen.ok && okOpen.kind === 'event') {
+      assert.equal(okDelivery.eventType, 'Delivery');
+      assert.equal(okDelivery.deliveryId, null);
+      assert.equal(okDelivery.dedupeDigest, okRetryLater.dedupeDigest);
+      assert.notEqual(okDelivery.dedupeDigest, okOpen.dedupeDigest);
     }
   }
 
   {
-    const formRaw = Buffer.from('To=%2B15550100200&From=%2B15550100100&Body=YES&MessageSid=SM123&MessageStatus=received');
-    const sortedConcat = `${BASE_URL}BodyYESFrom+15550100100MessageSidSM123MessageStatusreceivedTo+15550100200`;
-    const sig = createHmac('sha1', SECRET).update(sortedConcat, 'utf8').digest('base64');
-    const ok = verifyProviderWebhook({
+    const formSent = Buffer.from('To=%2B15550100200&From=%2B15550100100&Body=YES&MessageSid=SM123&MessageStatus=sent');
+    const sortedSent = `${BASE_URL}BodyYESFrom+15550100100MessageSidSM123MessageStatussentTo+15550100200`;
+    const sigSent = createHmac('sha1', SECRET).update(sortedSent, 'utf8').digest('base64');
+    const okSent = verifyProviderWebhook({
       provider: 'twilio',
-      rawBody: formRaw,
-      headers: h({ 'content-type': 'application/x-www-form-urlencoded; charset=utf-8', 'x-twilio-signature': sig }),
+      rawBody: formSent,
+      headers: h({ 'content-type': 'application/x-www-form-urlencoded; charset=utf-8', 'x-twilio-signature': sigSent }),
       secret: SECRET,
       canonicalUrl: BASE_URL,
       nowSec: NOW,
     });
-    assert.equal(ok.ok, true);
-    if (ok.ok && ok.kind === 'event') {
-      assert.equal(ok.eventType, 'received');
-      assert.equal(ok.deliveryId, 'SM123');
-      assert.equal(ok.payload.Body, 'YES');
+    const formDelivered = Buffer.from('To=%2B15550100200&From=%2B15550100100&Body=YES&MessageSid=SM123&MessageStatus=delivered');
+    const sortedDelivered = `${BASE_URL}BodyYESFrom+15550100100MessageSidSM123MessageStatusdeliveredTo+15550100200`;
+    const sigDelivered = createHmac('sha1', SECRET).update(sortedDelivered, 'utf8').digest('base64');
+    const okDelivered = verifyProviderWebhook({
+      provider: 'twilio',
+      rawBody: formDelivered,
+      headers: h({ 'content-type': 'application/x-www-form-urlencoded; charset=utf-8', 'x-twilio-signature': sigDelivered, 'i-twilio-idempotency-token': 'tw_idem_deliv_1' }),
+      secret: SECRET,
+      canonicalUrl: BASE_URL,
+      nowSec: NOW,
+    });
+    assert.equal(okSent.ok, true);
+    assert.equal(okDelivered.ok, true);
+    if (okSent.ok && okSent.kind === 'event' && okDelivered.ok && okDelivered.kind === 'event') {
+      assert.equal(okSent.eventType, 'sent');
+      assert.equal(okSent.deliveryId, null);
+      assert.equal(okSent.payload.Body, 'YES');
+      assert.equal(okDelivered.eventType, 'delivered');
+      assert.equal(okDelivered.deliveryId, 'tw_idem_deliv_1');
+      assert.notEqual(okSent.dedupeDigest, okDelivered.dedupeDigest);
     }
     const protoForm = Buffer.from('__proto__=bad&MessageSid=SM999');
     const badProto = verifyProviderWebhook({
       provider: 'twilio',
       rawBody: protoForm,
-      headers: h({ 'content-type': 'application/x-www-form-urlencoded', 'x-twilio-signature': sig }),
+      headers: h({ 'content-type': 'application/x-www-form-urlencoded', 'x-twilio-signature': sigSent }),
       secret: SECRET,
       canonicalUrl: BASE_URL,
       nowSec: NOW,
@@ -384,6 +441,7 @@ test('Postgres 18 provider webhook ingress: catalog, secret enforcement, topic/f
     ingressResolver: () => null,
     webhookSecretResolver: (ref) => secrets.get(ref) ?? null,
     internalAuthSecret: 'internal-whp-secret',
+    publicBaseUrl: 'https://flows.example.com',
     nowSec: () => NOW,
     workflowStarter: {
       async startWorkflow(req) {
@@ -500,4 +558,39 @@ test('Postgres 18 provider webhook ingress: catalog, secret enforcement, topic/f
   assert.equal(signedChal.status, 200);
   assert.deepEqual(await signedChal.json(), { challenge: 'slack_chal_99' });
   assert.equal(started.length, 1);
+
+  secrets.set('env:ARCHWAY_FLOWS_WH_HUBSPOT', SECRET);
+  const hsSlug = `hubspot-deals-${randomUUID().slice(0, 6)}`;
+  const hsDef = {
+    schema: 'archway.flows.definition.v1',
+    slug: hsSlug,
+    title: 'HubSpot Deals',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'on_hs', type: 'webhook', provider: 'hubspot', eventTypes: ['deal.propertyChange'] },
+    nodes: [{ id: 'done', type: 'noop' }],
+    edges: [{ from: 'on_hs', port: 'out', to: 'done' }],
+  };
+  assert.equal((await app.request('/v1/flows', { method: 'POST', headers: authHeaders, body: JSON.stringify({ slug: hsSlug, title: 'HubSpot Deals' }) })).status, 201);
+  const hsVer = (await (await app.request(`/v1/flows/${hsSlug}/versions`, { method: 'POST', headers: authHeaders, body: JSON.stringify({ definition: hsDef }) })).json()) as { id: string };
+  assert.equal((await app.request(`/v1/flows/${hsSlug}/publish`, { method: 'POST', headers: authHeaders, body: JSON.stringify({ version_id: hsVer.id }) })).status, 200);
+  const hsMint = (await (await app.request(`/v1/flows/${hsSlug}/webhook-token`, { method: 'POST', headers: authHeaders, body: JSON.stringify({ webhook_secret_ref: 'env:ARCHWAY_FLOWS_WH_HUBSPOT' }) })).json()) as { ingress_path: string };
+
+  const hsBatchRaw = JSON.stringify([
+    { eventId: 7001, subscriptionType: 'contact.creation', objectId: 11 },
+    { eventId: 7002, subscriptionType: 'deal.propertyChange', objectId: 22, propertyValue: 'closedwon' },
+  ]);
+  const hsTsMs = String(NOW * 1000);
+  const hsCanonical = `https://flows.example.com${hsMint.ingress_path}`;
+  const hsSig = createHmac('sha256', SECRET).update(`POST${hsCanonical}${hsBatchRaw}${hsTsMs}`).digest('base64');
+  const hsRes = await app.request(hsMint.ingress_path, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-hubspot-signature-v3': hsSig, 'x-hubspot-request-timestamp': hsTsMs },
+    body: hsBatchRaw,
+  });
+  assert.equal(hsRes.status, 202);
+  assert.equal(started.length, 2);
+  assert.equal(started[1]!.event.eventType, 'deal.propertyChange');
+  assert.deepEqual((started[1]!.event.payload as { items: unknown[] }).items, [
+    { eventId: 7002, subscriptionType: 'deal.propertyChange', objectId: 22, propertyValue: 'closedwon' },
+  ]);
 });

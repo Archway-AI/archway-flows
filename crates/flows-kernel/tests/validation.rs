@@ -1016,11 +1016,16 @@ fn webhook_trigger_validates_declared_providers_and_event_types() {
 
     for bad_trigger in [
         json!({"id":"start","type":"webhook","provider":"unknown_saas"}),
+        json!({"id":"start","type":"webhook","provider":null}),
         json!({"id":"start","type":"webhook","provider":123}),
         json!({"id":"start","type":"webhook","provider":"shopify","eventTypes":[]}),
         json!({"id":"start","type":"webhook","provider":"shopify","eventTypes":["dup","dup"]}),
         json!({"id":"start","type":"webhook","provider":"shopify","eventTypes":["bad space"]}),
         json!({"id":"start","type":"webhook","provider":"shopify","eventTypes":"orders/create"}),
+        json!({"id":"start","type":"manual","provider":"shopify"}),
+        json!({"id":"start","type":"manual","provider":null}),
+        json!({"id":"start","type":"manual","provider":"constructor"}),
+        json!({"id":"start","type":"manual","eventTypes":[]}),
     ] {
         let mut f = flow(json!([{"id":"done","type":"noop"}]));
         f["trigger"] = bad_trigger;

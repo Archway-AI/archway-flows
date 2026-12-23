@@ -1416,10 +1416,10 @@ export class PureTsFlowValidator implements FlowValidatorPort {
       }
     } else if (flow.trigger.type === 'webhook') {
       const trig = flow.trigger as Record<string, unknown>;
-      if (trig.provider !== undefined && !isWebhookProviderId(trig.provider)) {
+      if (Object.hasOwn(trig, 'provider') && trig.provider !== undefined && !isWebhookProviderId(trig.provider)) {
         add('INVALID_WEBHOOK_TRIGGER', '$.trigger.provider', 'Unsupported webhook provider.');
       }
-      if (trig.eventTypes !== undefined) {
+      if (Object.hasOwn(trig, 'eventTypes') && trig.eventTypes !== undefined) {
         if (!Array.isArray(trig.eventTypes) || trig.eventTypes.length < 1 || trig.eventTypes.length > 50) {
           add('INVALID_WEBHOOK_TRIGGER', '$.trigger.eventTypes', 'eventTypes must be a non-empty array of at most 50 event types.');
         } else {
@@ -1439,6 +1439,15 @@ export class PureTsFlowValidator implements FlowValidatorPort {
             }
           }
         }
+      }
+    }
+    if (flow.trigger.type !== 'webhook') {
+      const trig = flow.trigger as Record<string, unknown>;
+      if (Object.hasOwn(trig, 'provider') && trig.provider !== undefined) {
+        add('INVALID_WEBHOOK_TRIGGER', '$.trigger.provider', 'provider is only valid on webhook triggers.');
+      }
+      if (Object.hasOwn(trig, 'eventTypes') && trig.eventTypes !== undefined) {
+        add('INVALID_WEBHOOK_TRIGGER', '$.trigger.eventTypes', 'eventTypes is only valid on webhook triggers.');
       }
     }
     const loopIncomingEdges = new Map<string, Array<{ from: string; port: string }>>();

@@ -1989,6 +1989,24 @@ fn check_trigger_config(
         }
         _ => {}
     }
+    if trigger.kind != TriggerType::Webhook {
+        if trigger.extra.contains_key("provider") {
+            report.error(
+                "INVALID_WEBHOOK_TRIGGER",
+                "trigger.provider",
+                id,
+                "provider is only valid on webhook triggers.",
+            );
+        }
+        if trigger.extra.contains_key("eventTypes") {
+            report.error(
+                "INVALID_WEBHOOK_TRIGGER",
+                "trigger.eventTypes",
+                id,
+                "eventTypes is only valid on webhook triggers.",
+            );
+        }
+    }
 }
 
 #[derive(Clone, Default)]

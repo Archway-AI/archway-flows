@@ -32,6 +32,7 @@ export interface WebhookProviderDescriptor {
   readonly replayWindowSec?: number;
   readonly contentType: 'application/json' | 'application/x-www-form-urlencoded';
   readonly commonEventTypes: readonly string[];
+  readonly sampleEventType: string;
   readonly setupSummary: string;
   readonly samplePayload: Record<string, unknown>;
 }
@@ -54,6 +55,7 @@ export const WEBHOOK_PROVIDERS: readonly WebhookProviderDescriptor[] = [
     replayWindowSec: 300,
     contentType: 'application/json',
     commonEventTypes: ['custom.event', 'order.updated', 'record.synced'],
+    sampleEventType: 'custom.event',
     setupSummary: 'Default Archway webhook ingress with optional timestamped HMAC-SHA256 signing.',
     samplePayload: { event_id: 'evt_sample_01', type: 'custom.event', amount_cents: 12500, customer_id: 'cust_42' },
   },
@@ -69,6 +71,7 @@ export const WEBHOOK_PROVIDERS: readonly WebhookProviderDescriptor[] = [
     requiresSecretRef: true,
     contentType: 'application/json',
     commonEventTypes: ['orders/create', 'orders/paid', 'orders/fulfilled', 'orders/cancelled', 'refunds/create', 'customers/create', 'inventory_levels/update'],
+    sampleEventType: 'orders/paid',
     setupSummary: 'Verify Shopify Admin API webhooks using the app client secret or webhook signing secret.',
     samplePayload: { id: 820982911946154500, name: '#1042', total_price: '249.00', currency: 'USD', financial_status: 'paid', email: 'buyer@example.com' },
   },
@@ -83,6 +86,7 @@ export const WEBHOOK_PROVIDERS: readonly WebhookProviderDescriptor[] = [
     replayWindowSec: 300,
     contentType: 'application/json',
     commonEventTypes: ['payment_intent.succeeded', 'payment_intent.payment_failed', 'invoice.payment_failed', 'customer.subscription.deleted', 'charge.dispute.created', 'checkout.session.completed'],
+    sampleEventType: 'payment_intent.succeeded',
     setupSummary: 'Verify Stripe webhook endpoint signing secret (whsec_...) with 5-minute replay protection.',
     samplePayload: { id: 'evt_1QSample0001', type: 'payment_intent.succeeded', created: 1735000000, data: { object: { id: 'pi_sample_1', amount: 4900, currency: 'usd', status: 'succeeded' } } },
   },
@@ -98,6 +102,7 @@ export const WEBHOOK_PROVIDERS: readonly WebhookProviderDescriptor[] = [
     replayWindowSec: 300,
     contentType: 'application/json',
     commonEventTypes: ['app_mention', 'message', 'reaction_added', 'channel_created', 'team_join'],
+    sampleEventType: 'app_mention',
     setupSummary: 'Verify Slack Signing Secret and automatically answer signed url_verification challenges.',
     samplePayload: { event_id: 'Ev01SAMPLE', type: 'event_callback', team_id: 'T01SAMPLE', event: { type: 'app_mention', user: 'U01SAMPLE', channel: 'C01OPS', text: '<@U0BOT> check order #1042' } },
   },
@@ -113,6 +118,7 @@ export const WEBHOOK_PROVIDERS: readonly WebhookProviderDescriptor[] = [
     requiresSecretRef: true,
     contentType: 'application/json',
     commonEventTypes: ['push', 'pull_request.opened', 'pull_request.closed', 'issues.opened', 'release.published', 'workflow_run.completed'],
+    sampleEventType: 'pull_request.opened',
     setupSummary: 'Verify GitHub repository or org webhook secret and acknowledge signed ping deliveries.',
     samplePayload: { action: 'opened', number: 42, pull_request: { id: 1042, title: 'Ship automated webhook packs', state: 'open' }, repository: { full_name: 'Archway-AI/archway-flows' } },
   },
@@ -128,6 +134,7 @@ export const WEBHOOK_PROVIDERS: readonly WebhookProviderDescriptor[] = [
     replayWindowSec: 300,
     contentType: 'application/json',
     commonEventTypes: ['Issue.create', 'Issue.update', 'Comment.create', 'Project.update', 'Cycle.update'],
+    sampleEventType: 'Issue.create',
     setupSummary: 'Verify Linear webhook signing secret with optional webhookTimestamp replay check.',
     samplePayload: { action: 'create', type: 'Issue', webhookId: 'wh_linear_01', data: { id: 'iss_1', identifier: 'ARC-101', title: 'Investigate checkout latency', priority: 1 } },
   },
@@ -142,6 +149,7 @@ export const WEBHOOK_PROVIDERS: readonly WebhookProviderDescriptor[] = [
     requiresSecretRef: true,
     contentType: 'application/json',
     commonEventTypes: ['ticket-created', 'ticket-updated', 'ticket-message-created', 'customer-updated'],
+    sampleEventType: 'ticket-created',
     setupSummary: 'Verify Gorgias HTTP integration webhook signature for helpdesk ticket automations.',
     samplePayload: { event: 'ticket-created', ticket: { id: 9012, status: 'open', subject: 'Where is my order #1042?', customer: { email: 'vip@example.com' } } },
   },
@@ -158,6 +166,7 @@ export const WEBHOOK_PROVIDERS: readonly WebhookProviderDescriptor[] = [
     replayWindowSec: 300,
     contentType: 'application/json',
     commonEventTypes: ['zen:event-type:ticket.created', 'zen:event-type:ticket.status_changed', 'zen:event-type:ticket.comment_created'],
+    sampleEventType: 'zen:event-type:ticket.created',
     setupSummary: 'Verify Zendesk webhook signing secret with timestamped HMAC-SHA256.',
     samplePayload: { id: 'zd_evt_01', type: 'zen:event-type:ticket.created', detail: { id: '5510', subject: 'Order damaged in transit', priority: 'high' } },
   },
@@ -171,6 +180,7 @@ export const WEBHOOK_PROVIDERS: readonly WebhookProviderDescriptor[] = [
     requiresSecretRef: true,
     contentType: 'application/json',
     commonEventTypes: ['conversation.user.created', 'conversation.user.replied', 'conversation.admin.closed', 'contact.created'],
+    sampleEventType: 'conversation.user.created',
     setupSummary: 'Verify Intercom app client secret signature over raw webhook payload.',
     samplePayload: { id: 'notif_01', topic: 'conversation.user.created', data: { item: { id: 'conv_88', state: 'open' } } },
   },
@@ -186,8 +196,19 @@ export const WEBHOOK_PROVIDERS: readonly WebhookProviderDescriptor[] = [
     replayWindowSec: 300,
     contentType: 'application/json',
     commonEventTypes: ['contact.creation', 'contact.propertyChange', 'deal.creation', 'deal.propertyChange', 'company.creation'],
+    sampleEventType: 'deal.propertyChange',
     setupSummary: 'Verify HubSpot v3 signature using client secret, request URI, body, and millisecond timestamp.',
-    samplePayload: { eventId: 4001, subscriptionType: 'deal.propertyChange', objectId: 91234, propertyName: 'dealstage', propertyValue: 'closedwon' },
+    samplePayload: {
+      items: [
+        {
+          eventId: 4001,
+          subscriptionType: 'deal.propertyChange',
+          objectId: 91234,
+          propertyName: 'dealstage',
+          propertyValue: 'closedwon',
+        },
+      ],
+    },
   },
   {
     id: 'klaviyo',
@@ -200,6 +221,7 @@ export const WEBHOOK_PROVIDERS: readonly WebhookProviderDescriptor[] = [
     replayWindowSec: 300,
     contentType: 'application/json',
     commonEventTypes: ['profile.created', 'profile.unsubscribed', 'campaign.sent', 'flow.triggered'],
+    sampleEventType: 'profile.unsubscribed',
     setupSummary: 'Verify Klaviyo webhook signing secret for campaign and profile lifecycle triggers.',
     samplePayload: { data: { id: 'klv_evt_01', type: 'profile.unsubscribed', attributes: { email: 'user@example.com' } } },
   },
@@ -216,6 +238,7 @@ export const WEBHOOK_PROVIDERS: readonly WebhookProviderDescriptor[] = [
     replayWindowSec: 300,
     contentType: 'application/json',
     commonEventTypes: ['email.sent', 'email.delivered', 'email.bounced', 'email.complained', 'email.clicked'],
+    sampleEventType: 'email.bounced',
     setupSummary: 'Verify Resend Svix webhook signing secret (whsec_...) with 5-minute replay protection.',
     samplePayload: { type: 'email.bounced', created_at: '2026-12-23T00:00:00Z', data: { email_id: 're_01', to: ['customer@example.com'], bounce: { type: 'Permanent' } } },
   },
@@ -229,6 +252,7 @@ export const WEBHOOK_PROVIDERS: readonly WebhookProviderDescriptor[] = [
     requiresSecretRef: true,
     contentType: 'application/json',
     commonEventTypes: ['Delivery', 'Bounce', 'SpamComplaint', 'Open', 'Click', 'SubscriptionChange'],
+    sampleEventType: 'Bounce',
     setupSummary: 'Verify Postmark webhook HMAC-SHA256 signature for transactional email delivery events.',
     samplePayload: { RecordType: 'Bounce', MessageID: 'pm_msg_01', Email: 'customer@example.com', Type: 'HardBounce', Description: 'Address rejected' },
   },
@@ -242,6 +266,7 @@ export const WEBHOOK_PROVIDERS: readonly WebhookProviderDescriptor[] = [
     requiresSecretRef: true,
     contentType: 'application/x-www-form-urlencoded',
     commonEventTypes: ['received', 'delivered', 'undelivered', 'failed', 'completed'],
+    sampleEventType: 'received',
     setupSummary: 'Verify Twilio X-Twilio-Signature over canonical webhook URL and sorted form parameters.',
     samplePayload: { MessageSid: 'SM00000000000000000000000000000001', From: '+15550100100', To: '+15550100200', Body: 'YES', MessageStatus: 'received' },
   },
@@ -258,6 +283,7 @@ export const WEBHOOK_PROVIDERS: readonly WebhookProviderDescriptor[] = [
     replayWindowSec: 300,
     contentType: 'application/json',
     commonEventTypes: ['event.created', 'order.created', 'subscription.updated', 'user.created'],
+    sampleEventType: 'order.created',
     setupSummary: 'Verify Standard Webhooks spec (Clerk, Polar, Supabase, Svix, and 50+ SaaS APIs) with whsec_ secret.',
     samplePayload: { id: 'evt_std_01', type: 'order.created', timestamp: '2026-12-23T00:00:00Z', data: { orderId: 'ord_1042', totalCents: 19900 } },
   },
@@ -266,4 +292,15 @@ export const WEBHOOK_PROVIDERS: readonly WebhookProviderDescriptor[] = [
 export function getWebhookProvider(id: string | null | undefined): WebhookProviderDescriptor | undefined {
   if (!id) return undefined;
   return WEBHOOK_PROVIDERS.find(provider => provider.id === id);
+}
+
+export function buildWebhookProviderSampleEnvelope(provider: WebhookProviderDescriptor): Record<string, unknown> {
+  return {
+    provider: provider.id,
+    eventType: provider.sampleEventType,
+    deliveryId: `del_${provider.id}_sample_01`,
+    verified: true,
+    receivedAt: '2026-12-23T00:00:00.000Z',
+    payload: structuredClone(provider.samplePayload),
+  };
 }

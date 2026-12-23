@@ -32,6 +32,7 @@ export type ProviderWebhookVerification =
       readonly kind: 'event';
       readonly provider: WebhookProviderId;
       readonly eventType: string;
+      readonly eventTypes?: readonly string[];
       readonly deliveryId: string | null;
       readonly timestamp: number;
       readonly dedupeDigest: string;
@@ -233,7 +234,7 @@ export function verifyProviderWebhook(input: ProviderWebhookInput): ProviderWebh
       if (!timingSafeBytesEqual(actual, expected)) return { ok: false, status: 401, error: 'unauthorized' };
       const eventType =
         cleanString(form.params.MessageStatus ?? form.params.CallStatus ?? form.params.SmsStatus) ?? 'webhook';
-      const deliveryId = cleanString(form.params.MessageSid ?? form.params.CallSid ?? form.params.SmsSid);
+      const deliveryId = cleanId(headers.get('i-twilio-idempotency-token'));
       const sigHex = expected.toString('hex');
       return {
         ok: true,
@@ -264,7 +265,7 @@ export function verifyProviderWebhook(input: ProviderWebhookInput): ProviderWebh
     const parsed = parseJsonBody(rawBody);
     if (!parsed.ok || !isPlainObject(parsed.value)) return { ok: false, status: 400, error: 'Invalid JSON' };
     const eventType = cleanString(parsed.value.eventType ?? parsed.value.type) ?? 'webhook';
-    const deliveryId = cleanId(parsed.value.id ?? parsed.value.MessageSid ?? parsed.value.CallSid);
+    const deliveryId = cleanId(headers.get('i-twilio-idempotency-token'));
     return {
       ok: true,
       kind: 'event',
@@ -279,6 +280,7 @@ export function verifyProviderWebhook(input: ProviderWebhookInput): ProviderWebh
   }
 
   let verifiedTimestamp = nowSec;
+  let hasProviderTimestamp = false;
   let verifiedSigHex = '';
   let headerDeliveryId: string | null = null;
   let headerEventType: string | null = null;
@@ -299,6 +301,7 @@ export function verifyProviderWebhook(input: ProviderWebhookInput): ProviderWebh
       });
       if (!checked.ok) return { ok: false, status: 401, error: 'unauthorized' };
       verifiedTimestamp = checked.timestamp;
+      hasProviderTimestamp = true;
       verifiedSigHex = checked.matchedSignatureHex;
       break;
     }
@@ -319,6 +322,7 @@ export function verifyProviderWebhook(input: ProviderWebhookInput): ProviderWebh
         return { ok: false, status: 401, error: 'unauthorized' };
       }
       verifiedTimestamp = ts;
+      hasProviderTimestamp = true;
       verifiedSigHex = expected.toString('hex');
       break;
     }
@@ -367,6 +371,7 @@ export function verifyProviderWebhook(input: ProviderWebhookInput): ProviderWebh
       const digest = verifyBase64HmacSha256(signed, secret, sigHeader);
       if (!digest) return { ok: false, status: 401, error: 'unauthorized' };
       verifiedTimestamp = tsSec;
+      hasProviderTimestamp = true;
       verifiedSigHex = digest.toString('hex');
       headerDeliveryId = cleanString(headers.get('x-zendesk-webhook-invocation-id'));
       break;
@@ -414,6 +419,7 @@ export function verifyProviderWebhook(input: ProviderWebhookInput): ProviderWebh
       const digest = verifyBase64HmacSha256(signed, secret, sigHeader);
       if (!digest) return { ok: false, status: 401, error: 'unauthorized' };
       verifiedTimestamp = tsSec;
+      hasProviderTimestamp = true;
       verifiedSigHex = digest.toString('hex');
       break;
     }
@@ -424,6 +430,7 @@ export function verifyProviderWebhook(input: ProviderWebhookInput): ProviderWebh
         const checked = verifyWebhookSignatureDetailed(rawBody, sigHeader, secret, { nowSec, toleranceSec });
         if (!checked.ok) return { ok: false, status: 401, error: 'unauthorized' };
         verifiedTimestamp = checked.timestamp;
+        hasProviderTimestamp = true;
         verifiedSigHex = checked.matchedSignatureHex;
       } else {
         const digest = verifyHexHmacSha256(rawBody, secret, sigHeader);
@@ -436,6 +443,7 @@ export function verifyProviderWebhook(input: ProviderWebhookInput): ProviderWebh
       const checked = verifyStandardWebhooks(rawBody, headers, secret, nowSec, toleranceSec, 'svix');
       if (!checked.ok) return { ok: false, status: 401, error: 'unauthorized' };
       verifiedTimestamp = checked.timestamp;
+      hasProviderTimestamp = true;
       verifiedSigHex = checked.signatureHex;
       headerDeliveryId = checked.deliveryId;
       break;
@@ -444,6 +452,7 @@ export function verifyProviderWebhook(input: ProviderWebhookInput): ProviderWebh
       const checked = verifyStandardWebhooks(rawBody, headers, secret, nowSec, toleranceSec, 'webhook');
       if (!checked.ok) return { ok: false, status: 401, error: 'unauthorized' };
       verifiedTimestamp = checked.timestamp;
+      hasProviderTimestamp = true;
       verifiedSigHex = checked.signatureHex;
       headerDeliveryId = checked.deliveryId;
       break;
@@ -482,6 +491,7 @@ export function verifyProviderWebhook(input: ProviderWebhookInput): ProviderWebh
       return { ok: false, status: 401, error: 'unauthorized' };
     }
     verifiedTimestamp = tsSec;
+    hasProviderTimestamp = true;
   }
 
   if (provider === 'slack' && payload.type === 'url_verification') {
@@ -510,6 +520,7 @@ export function verifyProviderWebhook(input: ProviderWebhookInput): ProviderWebh
   }
 
   let eventType = headerEventType ?? 'webhook';
+  let eventTypes: string[] | undefined;
   let deliveryId = headerDeliveryId;
 
   switch (provider) {
@@ -557,9 +568,20 @@ export function verifyProviderWebhook(input: ProviderWebhookInput): ProviderWebh
       break;
     }
     case 'hubspot': {
-      const first = Array.isArray(payload.items) && isPlainObject(payload.items[0]) ? payload.items[0] : payload;
-      eventType = cleanString(first.subscriptionType ?? first.eventType) ?? 'webhook';
-      deliveryId = cleanId(first.eventId ?? first.id);
+      const items = Array.isArray(payload.items) ? payload.items : [payload];
+      const types: string[] = [];
+      const seenTypes = new Set<string>();
+      for (const entry of items) {
+        if (!isPlainObject(entry)) continue;
+        const itemType = cleanString(entry.subscriptionType ?? entry.eventType);
+        if (itemType && !seenTypes.has(itemType)) {
+          seenTypes.add(itemType);
+          types.push(itemType);
+        }
+      }
+      eventTypes = types.length > 0 ? types : ['webhook'];
+      eventType = eventTypes[0]!;
+      deliveryId = null;
       break;
     }
     case 'klaviyo': {
@@ -576,20 +598,23 @@ export function verifyProviderWebhook(input: ProviderWebhookInput): ProviderWebh
     }
     case 'postmark': {
       eventType = cleanString(payload.RecordType) ?? 'webhook';
-      deliveryId = cleanId(payload.MessageID);
+      deliveryId = null;
       break;
     }
   }
 
   const dedupeDigest = deliveryId
     ? `delivery:${deliveryId}`
-    : `sig:${verifiedTimestamp}:${verifiedSigHex}:${sha256Hex(rawBody)}`;
+    : hasProviderTimestamp
+      ? `sig:${verifiedTimestamp}:${verifiedSigHex}:${sha256Hex(rawBody)}`
+      : `sig:${verifiedSigHex}:${sha256Hex(rawBody)}`;
 
   return {
     ok: true,
     kind: 'event',
     provider,
     eventType,
+    ...(eventTypes ? { eventTypes } : {}),
     deliveryId,
     timestamp: verifiedTimestamp,
     dedupeDigest,

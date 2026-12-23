@@ -5556,25 +5556,53 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (verified.kind === 'challenge') {
       return c.json(verified.responseBody, verified.status);
     }
+    const candidateEventTypes =
+      verified.eventTypes && verified.eventTypes.length > 0
+        ? verified.eventTypes
+        : [verified.eventType];
+    const matchedEventTypes = providerConfig.eventTypes
+      ? candidateEventTypes.filter(item => providerConfig.eventTypes!.includes(item))
+      : candidateEventTypes;
+    if (providerConfig.eventTypes && matchedEventTypes.length === 0) {
+      return c.json({ ok: true, ignored: true, provider: verified.provider, eventType: verified.eventType }, 202);
+    }
+    const effectiveEventType = matchedEventTypes[0] ?? verified.eventType;
+    let normalizedPayload: ObjectValue = verified.payload;
+    if (
+      verified.provider === 'hubspot' &&
+      providerConfig.eventTypes &&
+      Array.isArray(verified.payload.items)
+    ) {
+      normalizedPayload = {
+        ...verified.payload,
+        items: verified.payload.items.filter(entry => {
+          if (!object(entry)) return false;
+          const entryType =
+            typeof entry.subscriptionType === 'string'
+              ? entry.subscriptionType
+              : typeof entry.eventType === 'string'
+                ? entry.eventType
+                : '';
+          return providerConfig.eventTypes!.includes(entryType);
+        }),
+      };
+    }
     const event: ObjectValue = providerConfig.explicit
       ? {
           provider: verified.provider,
-          eventType: verified.eventType,
+          eventType: effectiveEventType,
           ...(verified.deliveryId ? { deliveryId: verified.deliveryId } : {}),
           verified: verified.verified,
           receivedAt: new Date(nowSec * 1000).toISOString(),
-          payload: verified.payload,
+          payload: normalizedPayload,
         }
-      : verified.payload;
+      : normalizedPayload;
     if (scanRawSecrets(event).length) return invalid('Invalid webhook payload');
-    if (providerConfig.eventTypes && !providerConfig.eventTypes.includes(verified.eventType)) {
-      return c.json({ ok: true, ignored: true, provider: verified.provider, eventType: verified.eventType }, 202);
-    }
     const triggerFilter = object(flow.definition_json.trigger) && object(flow.definition_json.trigger.filter)
       ? flow.definition_json.trigger.filter
       : null;
     if (triggerFilter && !evaluateFilter(triggerFilter, event)) {
-      return c.json({ ok: true, filtered: true, provider: verified.provider, eventType: verified.eventType }, 202);
+      return c.json({ ok: true, filtered: true, provider: verified.provider, eventType: effectiveEventType }, 202);
     }
     const isSyncDef = (def: ObjectValue) => Array.isArray(def.nodes) && def.nodes.some(node => object(node) && node.type === 'respond_to_webhook');
     const providerDescriptor = getWebhookProvider(verified.provider);
