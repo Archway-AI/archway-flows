@@ -1,6 +1,6 @@
 import { Suspense } from 'react';
 import { ConsoleSignInGate } from '../_components/ConsoleSignInGate';
-import { RunsDirectory } from '../_components/DirectoryPages';
+import { RunsPage } from '../_components/RunsPage';
 import { readStudioRuntimeConfig } from '../../lib/runtime-config';
 import { readServerFrameContext } from '../../lib/server-frame';
 
@@ -14,7 +14,7 @@ export default async function Page() {
   const runtime = readStudioRuntimeConfig();
   return (
     <Suspense fallback={<div className="studio-page">Loading runs</div>}>
-      <RunsDirectory apiEnabled={runtime.apiEnabled} actionLedgerUrl={runtime.actionLedgerUrl} />
+      <RunsPage apiEnabled={runtime.apiEnabled} actionLedgerUrl={runtime.actionLedgerUrl} />
     </Suspense>
   );
 }

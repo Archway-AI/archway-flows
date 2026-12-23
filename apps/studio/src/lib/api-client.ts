@@ -12,9 +12,11 @@ import type {
   StudioFlow,
   StudioFlowVersion,
   StudioObservedSchemas,
+  StudioLastRun,
   StudioRun,
   StudioRunStep,
   StudioRunStreamHandlers,
+  StudioTriggerSummary,
 } from './types';
 
 function safeBase(raw: string): URL | null {
@@ -75,12 +77,32 @@ type ApiRecord = Record<string, unknown>;
 type Fetch = typeof fetch;
 const object = (x: unknown): x is ApiRecord => typeof x === 'object' && x !== null && !Array.isArray(x);
 const str = (x: unknown): string | undefined => typeof x === 'string' ? x : undefined;
+function apiTrigger(value: unknown): StudioTriggerSummary | undefined {
+  if (!object(value) || !str(value.type)) return undefined;
+  return {
+    type: String(value.type),
+    ...(str(value.event_name) ? { eventName: String(value.event_name) } : {}),
+    ...(str(value.provider) ? { provider: String(value.provider) } : {}),
+  };
+}
+function apiLastRun(value: unknown): StudioLastRun | null | undefined {
+  if (value === null) return null;
+  if (!object(value) || !str(value.id) || !str(value.status)) return undefined;
+  return {
+    id: String(value.id),
+    status: String(value.status),
+    ...(str(value.started_at) ? { startedAt: String(value.started_at) } : {}),
+    ...(str(value.finished_at) ? { finishedAt: String(value.finished_at) } : {}),
+    ...(str(value.error_summary) ? { errorSummary: String(value.error_summary) } : {}),
+  };
+}
 function apiRun(row: ApiRecord): StudioRun {
+  const trigger = apiTrigger(row.trigger);
   const startedAt = str(row.started_at); const finishedAt = str(row.finished_at);
   const elapsed = startedAt && finishedAt ? Date.parse(finishedAt) - Date.parse(startedAt) : NaN;
   const flowVersionId = str(row.flow_version_id);
   const isEmbeddedChild = row.is_embedded_child === true;
-  return { id: String(row.id ?? row.run_record_id ?? row.run_id ?? ''), flowSlug: String(row.flow_slug ?? ''), ...(flowVersionId ? { flowVersionId } : {}), ...(isEmbeddedChild ? { isEmbeddedChild: true } : {}), status: String(row.status ?? 'pending'), ...(startedAt ? { startedAt } : {}), ...(finishedAt ? { finishedAt } : {}), ...(Number.isFinite(elapsed) && elapsed >= 0 ? { durationMs: elapsed } : {}), ...(str(row.error_summary) ? { errorSummary: String(row.error_summary) } : {}) };
+  return { id: String(row.id ?? row.run_record_id ?? row.run_id ?? ''), flowSlug: String(row.flow_slug ?? ''), ...(flowVersionId ? { flowVersionId } : {}), ...(isEmbeddedChild ? { isEmbeddedChild: true } : {}), status: String(row.status ?? 'pending'), ...(startedAt ? { startedAt } : {}), ...(finishedAt ? { finishedAt } : {}), ...(Number.isFinite(elapsed) && elapsed >= 0 ? { durationMs: elapsed } : {}), ...(str(row.error_summary) ? { errorSummary: String(row.error_summary) } : {}), ...(str(row.flow_title) ? { flowTitle: String(row.flow_title) } : {}), ...(trigger ? { trigger } : {}), ...(str(row.pending_action_id) ? { pendingActionId: String(row.pending_action_id) } : {}) };
 }
 function apiStep(row: ApiRecord): StudioRunStep {
   const started = str(row.started_at); const finished = str(row.finished_at);
@@ -344,12 +366,16 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
             : typeof row.active_version_num === 'string' && /^\d+$/.test(row.active_version_num) && Number(row.active_version_num) > 0
               ? Number(row.active_version_num)
               : undefined;
+        const trigger = apiTrigger(row.trigger);
+        const lastRun = apiLastRun(row.last_run);
         return {
           slug: String(row.slug ?? ''),
           title: String(row.title ?? ''),
           ...(str(row.description) ? { description: String(row.description) } : {}),
           status: String(row.status ?? 'draft'),
           ...(activeVersionNum !== undefined ? { activeVersionNum } : {}),
+          ...(trigger ? { trigger } : {}),
+          ...(lastRun !== undefined ? { lastRun } : {}),
         };
       });
     },

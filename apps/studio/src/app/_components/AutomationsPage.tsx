@@ -1,9 +1,9 @@
 'use client';
 
 import Link from 'next/link';
-import { usePathname, useRouter, useSearchParams } from 'next/navigation';
-import { ExternalLink, FileUp, Plus } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useRouter } from 'next/navigation';
+import { FileUp, Plus } from 'lucide-react';
+import { useCallback, useMemo, useState } from 'react';
 import {
   WEBHOOK_PROVIDERS,
   importN8nWorkflow,
@@ -12,101 +12,19 @@ import {
   validateFlowDefinition,
   type N8nImportResult,
 } from '@archwayai/flows-config';
-import { ExtensionRegistry } from '@archwayai/flows-extensions';
 import { useFlowsFrame } from '../../components/FlowsAppFrame';
-import { buildActionLedgerUrl } from '../../lib/api-client';
 import { appName, categoryName } from '../../lib/app-names';
 import { ensureBrowserBuffer } from '../../lib/browser-shims/ensure-buffer';
 import { validateStudioUiMetadata } from '../../lib/graph';
 import { listAllStudioTemplates } from '../../lib/standalone-catalog';
 import { getStudioDataSource } from '../../lib/studio-data-source';
-import type { ExtensionManifest, StudioFlow, StudioFlowSummary, StudioRun } from '../../lib/types';
-
-function isSlugConflictError(reason: unknown): boolean {
-  return reason instanceof Error && (reason as { status?: number }).status === 409;
-}
+import type { StudioFlow, StudioFlowSummary } from '../../lib/types';
+import { ResourceView, useResource, useUrlFilters } from './resource';
 
 ensureBrowserBuffer();
 
-type Resource<T> =
-  | { state: 'loading' }
-  | { state: 'error'; message: string }
-  | { state: 'ready'; data: T };
-
-function useResource<T>(load: () => Promise<T>) {
-  const [value, setValue] = useState<Resource<T>>({ state: 'loading' });
-  const [attempt, setAttempt] = useState(0);
-
-  useEffect(() => {
-    let live = true;
-    setValue({ state: 'loading' });
-    load().then(
-      data => {
-        if (live) setValue({ state: 'ready', data });
-      },
-      error => {
-        if (live) {
-          setValue({
-            state: 'error',
-            message: error instanceof Error ? error.message : 'Unable to load data',
-          });
-        }
-      },
-    );
-    return () => {
-      live = false;
-    };
-  }, [load, attempt]);
-
-  return [value, () => setAttempt(count => count + 1)] as const;
-}
-
-function ResourceView<T>({
-  value,
-  retry,
-  children,
-}: {
-  value: Resource<T>;
-  retry: () => void;
-  children: (data: T) => ReactNode;
-}) {
-  if (value.state === 'loading') {
-    return (
-      <div aria-busy="true" aria-label="Loading">
-        <div className="studio-skeleton" />
-        <div className="studio-skeleton" />
-        <div className="studio-skeleton" />
-      </div>
-    );
-  }
-  if (value.state === 'error') {
-    return (
-      <div className="studio-error" role="alert">
-        <p>{value.message}</p>
-        <button type="button" className="studio-button" onClick={retry}>
-          Try again
-        </button>
-      </div>
-    );
-  }
-  return children(value.data);
-}
-
-function useUrlFilters() {
-  const search = useSearchParams();
-  const router = useRouter();
-  const pathname = usePathname();
-
-  function setParam(updates: Record<string, string>) {
-    const params = new URLSearchParams(search.toString());
-    for (const [key, value] of Object.entries(updates)) {
-      if (value) params.set(key, value);
-      else params.delete(key);
-    }
-    router.replace(`${pathname}${params.size ? `?${params}` : ''}`, { scroll: false });
-  }
-
-  return { search, setParam };
+function isSlugConflictError(reason: unknown): boolean {
+  return reason instanceof Error && (reason as { status?: number }).status === 409;
 }
 
 interface FlowDirectoryEntry {
@@ -114,7 +32,7 @@ interface FlowDirectoryEntry {
   status: string;
 }
 
-export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean }) {
+export function AutomationsPage({ apiEnabled = false }: { apiEnabled?: boolean }) {
   const frame = useFlowsFrame();
   const canCreateFlow =
     !frame?.consoleConfigured ||
@@ -675,219 +593,6 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
           </table>
         </div>
       </section>
-    </div>
-  );
-}
-
-export function RunsDirectory({
-  apiEnabled = false,
-  actionLedgerUrl,
-}: {
-  apiEnabled?: boolean;
-  actionLedgerUrl?: string;
-}) {
-  const dataSource = useMemo(() => getStudioDataSource(apiEnabled), [apiEnabled]);
-  const [resource, retry] = useResource(
-    useCallback(() => dataSource.listRuns(), [dataSource]),
-  );
-  const { search, setParam } = useUrlFilters();
-  const statusFilter = search.get('status') ?? '';
-  const flowFilter = search.get('flow') ?? '';
-
-  return (
-    <div className="studio-page">
-      <p className="studio-page-lead">
-        Inspect automation executions, step traces, and Action Ledger receipts.
-      </p>
-
-      <div className="studio-filters">
-        <input
-          className="studio-input"
-          aria-label="Filter by flow slug"
-          placeholder="Filter by flow slug"
-          value={flowFilter}
-          onChange={event => setParam({ flow: event.target.value })}
-        />
-        <select
-          className="studio-input"
-          aria-label="Run status"
-          value={statusFilter}
-          onChange={event => setParam({ status: event.target.value })}
-        >
-          <option value="">All statuses</option>
-          {['succeeded', 'failed', 'running', 'waiting_approval', 'cancelled'].map(status => (
-            <option key={status} value={status}>
-              {status.replaceAll('_', ' ')}
-            </option>
-          ))}
-        </select>
-      </div>
-
-      <ResourceView value={resource} retry={retry}>
-        {(runs: StudioRun[]) => {
-          const filtered = runs.filter(
-            run =>
-              (!statusFilter || run.status === statusFilter) &&
-              (!flowFilter || run.flowSlug.toLowerCase().includes(flowFilter.toLowerCase())),
-          );
-
-          if (!runs.length) {
-            return (
-              <div className="studio-empty">
-                <p>No runs yet. Open an automation and start a test run to see one here.</p>
-                <Link className="studio-button" href="/">
-                  See automations
-                </Link>
-              </div>
-            );
-          }
-
-          if (!filtered.length) {
-            return (
-              <div className="studio-empty">
-                <p>No runs match the active filters.</p>
-                <button
-                  type="button"
-                  className="studio-button"
-                  onClick={() => setParam({ flow: '', status: '' })}
-                >
-                  Clear filters
-                </button>
-              </div>
-            );
-          }
-
-          return (
-            <div className="studio-table-wrap">
-              <table className="studio-table">
-                <thead>
-                  <tr>
-                    <th>Run</th>
-                    <th>Automation</th>
-                    <th>Status</th>
-                    <th>Started</th>
-                    <th>Duration</th>
-                    <th>Action Ledger</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filtered.map(run => {
-                    const actionStep = run.steps?.find(step => Boolean(step.actionId));
-                    const ledgerHref =
-                      actionStep?.actionId && actionLedgerUrl
-                        ? buildActionLedgerUrl(actionLedgerUrl, actionStep.actionId)
-                        : null;
-                    return (
-                      <tr key={run.id}>
-                        <td>
-                          <Link
-                            href={`/flows/${encodeURIComponent(run.flowSlug)}?tab=runs&run=${encodeURIComponent(run.id)}`}
-                            className="mono"
-                          >
-                            {run.id}
-                          </Link>
-                        </td>
-                        <td className="mono">{run.flowSlug}</td>
-                        <td>{run.status.replaceAll('_', ' ')}</td>
-                        <td className="mono">{run.startedAt ?? 'Pending'}</td>
-                        <td className="mono">
-                          {run.durationMs === undefined ? 'Pending' : `${run.durationMs} ms`}
-                        </td>
-                        <td>
-                          {ledgerHref ? (
-                            <a
-                              className="studio-inline-link"
-                              href={ledgerHref}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                            >
-                              <span>Inspect request</span>
-                              <ExternalLink size={13} aria-hidden="true" />
-                            </a>
-                          ) : (
-                            <span className="studio-muted">None</span>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          );
-        }}
-      </ResourceView>
-    </div>
-  );
-}
-
-export function ExtensionsDirectory({ apiEnabled = false }: { apiEnabled?: boolean }) {
-  const dataSource = useMemo(() => getStudioDataSource(apiEnabled), [apiEnabled]);
-  const [resource, retry] = useResource(
-    useCallback(() => dataSource.listExtensions(), [dataSource]),
-  );
-
-  return (
-    <div className="studio-page">
-      <p className="studio-page-lead">
-        Registered estate manifests, operations, pickers, and pinned schema hashes.
-      </p>
-
-      <ResourceView value={resource} retry={retry}>
-        {(manifests: ExtensionManifest[]) => {
-          if (!manifests.length) {
-            return (
-              <div className="studio-empty">
-                <p>No extensions are registered.</p>
-                <button type="button" className="studio-button" onClick={retry}>
-                  Refresh catalog
-                </button>
-              </div>
-            );
-          }
-
-          const registry = new ExtensionRegistry();
-          manifests.forEach(manifest => registry.register(manifest));
-          const descriptors = registry.exportConnectToolDescriptors();
-
-          return (
-            <div className="studio-table-wrap">
-              <table className="studio-table">
-                <thead>
-                  <tr>
-                    <th>Extension</th>
-                    <th>Kind</th>
-                    <th>Operation</th>
-                    <th>Schema hash</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {manifests.flatMap(manifest =>
-                    (['triggers', 'queries', 'actions', 'pickers'] as const).flatMap(kind =>
-                      manifest[kind].map(item => (
-                        <tr key={`${manifest.appSlug}-${item.id}`}>
-                          <td>{manifest.title}</td>
-                          <td>{kind}</td>
-                          <td>
-                            <strong>{item.title}</strong>
-                            <p className="studio-muted mono">{item.id}</p>
-                          </td>
-                          <td className="mono studio-hash-cell">
-                            {'toolOrOperation' in item
-                              ? descriptors[item.connectToolName ?? item.toolOrOperation]
-                                  ?.schemaHash ?? 'Not pinned'
-                              : 'Not applicable'}
-                          </td>
-                        </tr>
-                      )),
-                    ),
-                  )}
-                </tbody>
-              </table>
-            </div>
-          );
-        }}
-      </ResourceView>
     </div>
   );
 }

@@ -23,6 +23,8 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 | Console PKCE sign-in and frame client | `apps/studio/src/lib/console-session.ts` |
 | Auth routes | `apps/studio/src/app/api/auth/{sign-in,callback,sign-out}/route.ts` |
 | Root layout | `apps/studio/src/app/layout.tsx` |
+| List pages | `apps/studio/src/app/_components/{AutomationsPage,RunsPage,AppStepsPage}.tsx` |
+| Search, filters, status and icons of a list | `apps/studio/src/components/list-parts.tsx` |
 | Step shapes | `apps/studio/src/components/FlowNodeCard.tsx` |
 | Node inspector (HTTP auth, pagination, live Connect tools) | `apps/studio/src/components/NodeInspector.tsx` |
 | Automation editor | `apps/studio/src/components/FlowsStudioWorkspace.tsx` |
