@@ -3082,6 +3082,16 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           return { subflows: resolved, strictMarker };
         });
         const { subflows, strictMarker } = mcpExec;
+        let expectedOutputSchema: JsonSchema | undefined;
+        try {
+          expectedOutputSchema = flowToMcpToolDescriptor({
+            flow: target.definition as FlowDefinition,
+            published: true,
+            enabled: true,
+          }).outputSchema;
+        } catch {
+          expectedOutputSchema = undefined;
+        }
         const request: StartWorkflowRequest = { workflowId, orgId: identity.orgId, flowId: target.flowId, flowSlug: target.flowSlug, flowVersionId: target.versionId, runRecordId, definition: target.definition, ...(Object.keys(subflows).length > 0 ? { subflows } : {}), triggerEventId: eventId, event: eventPayload, ...(person ? { personKey: person } : {}), cancelOnWithdrawal: cancelOnWithdrawal(target.definition), strictHttpV1: resolveStrictHttpV1(target.definition, subflows, target.versionCreatedAt, strictMarker) };
         if (options?.executionMode !== 'async' && deps.workflowStarter.startSyncWebhook) {
           let keepValidationMarker = false;
@@ -3090,8 +3100,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             const startSync = deps.workflowStarter.startSyncWebhook.bind(deps.workflowStarter);
             const syncOutcome = await raceSyncWithApprovalWatch(identity.orgId, runRecordId, () => startSync(request));
             if (syncOutcome.kind === 'waiting_approval') {
-              await withOrgTx(deps.pool, identity.orgId, client => clearBridgeValidationLease(client, runRecordId));
-              leaseCleared = true;
+              if (expectedOutputSchema !== undefined) {
+                keepValidationMarker = true;
+                await withOrgTx(deps.pool, identity.orgId, client => markValidationIncomplete(client, identity.orgId, runRecordId));
+              } else {
+                await withOrgTx(deps.pool, identity.orgId, client => clearBridgeValidationLease(client, runRecordId));
+                leaseCleared = true;
+              }
               notifyRunUpdate(identity.orgId, runRecordId);
               const persistedRunId =
                 typeof syncOutcome.row.run_id === 'string' && !syncOutcome.row.run_id.startsWith('pending:')
@@ -3136,7 +3151,12 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                       "UPDATE fl_runs SET status='failed',error_summary=$2,finished_at=COALESCE(finished_at,now()),lease_expires_at=NULL WHERE id=$1 AND status NOT IN ('failed','cancelled','waiting_approval')",
                       [runRecordId, bridgeOutputRejected ? 'output_rejected' : 'workflow_execution_failed'],
                     );
-                    await clearBridgeValidationLease(client, runRecordId);
+                    if (lockedStatus === 'waiting_approval' && expectedOutputSchema !== undefined) {
+                      await markValidationIncomplete(client, identity.orgId, runRecordId);
+                      preservedIncompleteMarker = true;
+                    } else {
+                      await clearBridgeValidationLease(client, runRecordId);
+                    }
                   } else {
                     if (lockedStatus === 'pending') {
                       await markRunConfirmedStartedUnrecorded(client, runRecordId, attemptRunId);
@@ -3147,13 +3167,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                         [runRecordId],
                       );
                       await clearBridgeValidationLease(client, runRecordId);
-                    } else if (
-                      lockedStatus === 'failed' ||
-                      lockedStatus === 'cancelled' ||
-                      lockedStatus === 'timed_out' ||
-                      lockedStatus === 'start_failed' ||
-                      lockedStatus === 'waiting_approval'
-                    ) {
+                    } else if (lockedStatus === 'failed' || lockedStatus === 'cancelled') {
+                      await clearBridgeValidationLease(client, runRecordId);
+                    } else if (lockedStatus === 'waiting_approval' && expectedOutputSchema === undefined) {
                       await clearBridgeValidationLease(client, runRecordId);
                     } else {
                       await markValidationIncomplete(client, identity.orgId, runRecordId);
@@ -3206,26 +3222,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             const runId = nonempty(syncRes.runId) ? syncRes.runId : runRecordId;
             const status = normalizedRunStatus(syncRes.runStatus);
             const output = syncRes.output !== undefined ? syncRes.output : syncRes.body;
-            let expectedOutputSchema: JsonSchema | undefined;
-            try {
-              expectedOutputSchema = flowToMcpToolDescriptor({
-                flow: target.definition as FlowDefinition,
-                published: true,
-                enabled: true,
-              }).outputSchema;
-            } catch {
-              expectedOutputSchema = undefined;
-            }
             const outputRejected =
               scanRawSecrets(output).length > 0 ||
               (['succeeded', 'completed'].includes(status) &&
                 expectedOutputSchema !== undefined &&
                 !matchesJsonSchema(output, expectedOutputSchema));
-            const schemaPendingOnEarlyReturn =
-              !outputRejected &&
-              expectedOutputSchema !== undefined &&
-              !['succeeded', 'completed', 'failed', 'cancelled', 'timed_out', 'start_failed', 'waiting_approval'].includes(status);
-            if (outputRejected || schemaPendingOnEarlyReturn) keepValidationMarker = true;
+            const syncOutputValidated = !outputRejected && ['succeeded', 'completed'].includes(status);
+            if (!syncOutputValidated) keepValidationMarker = true;
             let earlyReturnMarkedIncomplete = false;
             let earlyReturnFailedIncomplete = false;
             try {
@@ -3236,7 +3239,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                     [runRecordId, runId],
                   );
                   await clearBridgeValidationLease(client, runRecordId);
-                } else if (schemaPendingOnEarlyReturn) {
+                } else if (!syncOutputValidated) {
                   const locked = await client.query<{ status: string }>(
                     'SELECT status FROM fl_runs WHERE id=$1 FOR UPDATE',
                     [runRecordId],
@@ -3250,21 +3253,21 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                     await clearBridgeValidationLease(client, runRecordId);
                     earlyReturnFailedIncomplete = true;
                   } else {
-                    await client.query(
-                      "UPDATE fl_runs SET run_id=COALESCE($2,run_id),status=CASE WHEN status='pending' OR status='timed_out' THEN $3 ELSE status END,error_summary=CASE WHEN status='pending' OR status='timed_out' THEN NULL ELSE error_summary END,finished_at=CASE WHEN status='timed_out' THEN NULL ELSE finished_at END,lease_expires_at=NULL WHERE id=$1 AND (run_id=$4 OR (run_id LIKE 'pending:%' AND status='timed_out'))",
+                    const updated = await client.query<{ status: string }>(
+                      "UPDATE fl_runs SET run_id=COALESCE($2,run_id),status=CASE WHEN status='pending' OR status='timed_out' THEN $3 ELSE status END,error_summary=CASE WHEN status='pending' OR status='timed_out' THEN NULL ELSE error_summary END,finished_at=CASE WHEN (status='pending' OR status='timed_out') AND $3 IN ('succeeded','failed','cancelled','timed_out') THEN now() WHEN status='timed_out' THEN NULL ELSE finished_at END,lease_expires_at=NULL WHERE id=$1 AND (run_id=$4 OR (run_id LIKE 'pending:%' AND status='timed_out')) RETURNING status",
                       [runRecordId, runId, status, attemptRunId],
                     );
-                    if (
-                      lockedStatus === 'failed' ||
-                      lockedStatus === 'cancelled' ||
-                      lockedStatus === 'timed_out' ||
-                      lockedStatus === 'start_failed' ||
-                      lockedStatus === 'waiting_approval'
-                    ) {
+                    const postStatus = updated.rows[0]?.status ?? lockedStatus;
+                    if (postStatus === 'failed' || postStatus === 'cancelled') {
                       await clearBridgeValidationLease(client, runRecordId);
-                    } else {
+                    } else if (
+                      expectedOutputSchema !== undefined ||
+                      ['failed', 'cancelled', 'timed_out', 'start_failed'].includes(status)
+                    ) {
                       await markValidationIncomplete(client, identity.orgId, runRecordId);
                       earlyReturnMarkedIncomplete = true;
+                    } else {
+                      await clearBridgeValidationLease(client, runRecordId);
                     }
                   }
                 } else {
@@ -3284,7 +3287,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                     [SYNC_OUTPUT_VALIDATION_NAMESPACE, runRecordId],
                   ),
                 ).catch(() => {});
-              } else if (schemaPendingOnEarlyReturn) {
+              } else if (!syncOutputValidated) {
                 await withOrgTx(deps.pool, identity.orgId, client =>
                   markValidationIncomplete(client, identity.orgId, runRecordId),
                 ).catch(() => {});
@@ -4017,6 +4020,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           cancelOnWithdrawal: cancelOnWithdrawal(definition),
           strictHttpV1: resolveStrictHttpV1(definition, claim.subflows, loaded.version_created_at, claim.strictMarker),
         };
+        const requiresSyncOutputSchema = triggerType === 'mcp_tool' && mcpDescriptor?.outputSchema !== undefined;
         if (effectiveMode === 'sync' && deps.workflowStarter.startSyncWebhook) {
           let keepValidationMarker = false;
           let leaseCleared = false;
@@ -4028,8 +4032,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             };
             const syncOutcome = await raceSyncWithApprovalWatch(identity.orgId, runRecordId, () => startSync(syncRequest));
             if (syncOutcome.kind === 'waiting_approval') {
-              await withOrgTx(deps.pool, identity.orgId, client => clearValidationLease(client, runRecordId));
-              leaseCleared = true;
+              if (requiresSyncOutputSchema) {
+                keepValidationMarker = true;
+                await withOrgTx(deps.pool, identity.orgId, client => markValidationIncomplete(client, identity.orgId, runRecordId));
+              } else {
+                await withOrgTx(deps.pool, identity.orgId, client => clearValidationLease(client, runRecordId));
+                leaseCleared = true;
+              }
               notifyRunUpdate(identity.orgId, runRecordId);
               const persistedRunId =
                 typeof syncOutcome.row.run_id === 'string' && !syncOutcome.row.run_id.startsWith('pending:')
@@ -4076,7 +4085,12 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                       "UPDATE fl_runs SET status='failed',error_summary=$2,finished_at=COALESCE(finished_at,now()),lease_expires_at=NULL WHERE id=$1 AND status NOT IN ('failed','cancelled','waiting_approval')",
                       [runRecordId, bridgeOutputRejected ? 'output_rejected' : 'workflow_execution_failed'],
                     );
-                    await clearValidationLease(client, runRecordId);
+                    if (lockedStatus === 'waiting_approval' && requiresSyncOutputSchema) {
+                      await markValidationIncomplete(client, identity.orgId, runRecordId);
+                      preservedIncompleteMarker = true;
+                    } else {
+                      await clearValidationLease(client, runRecordId);
+                    }
                   } else {
                     if (lockedStatus === 'pending') {
                       await markRunConfirmedStartedUnrecorded(client, runRecordId, attemptRunId);
@@ -4087,18 +4101,11 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                         [runRecordId],
                       );
                       await clearValidationLease(client, runRecordId);
-                    } else if (
-                      lockedStatus === 'failed' ||
-                      lockedStatus === 'cancelled' ||
-                      lockedStatus === 'timed_out' ||
-                      lockedStatus === 'start_failed' ||
-                      lockedStatus === 'waiting_approval'
-                    ) {
+                    } else if (lockedStatus === 'failed' || lockedStatus === 'cancelled') {
                       await clearValidationLease(client, runRecordId);
-                    } else if (
-                      bridgeStatus !== 504 ||
-                      (triggerType === 'mcp_tool' && mcpDescriptor?.outputSchema !== undefined)
-                    ) {
+                    } else if (lockedStatus === 'waiting_approval' && !requiresSyncOutputSchema) {
+                      await clearValidationLease(client, runRecordId);
+                    } else if (bridgeStatus !== 504 || requiresSyncOutputSchema) {
                       await markValidationIncomplete(client, identity.orgId, runRecordId);
                       preservedIncompleteMarker = true;
                     } else {
@@ -4178,16 +4185,11 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             const output = syncRes.output !== undefined ? syncRes.output : syncRes.body;
             const outputRejected =
               scanRawSecrets(output).length > 0 ||
-              (triggerType === 'mcp_tool' &&
+              (requiresSyncOutputSchema &&
                 ['succeeded', 'completed'].includes(status) &&
-                mcpDescriptor?.outputSchema !== undefined &&
-                !matchesJsonSchema(output, mcpDescriptor.outputSchema));
-            const schemaPendingOnEarlyReturn =
-              !outputRejected &&
-              triggerType === 'mcp_tool' &&
-              mcpDescriptor?.outputSchema !== undefined &&
-              !['succeeded', 'completed', 'failed', 'cancelled', 'timed_out', 'start_failed', 'waiting_approval'].includes(status);
-            if (outputRejected || schemaPendingOnEarlyReturn) keepValidationMarker = true;
+                !matchesJsonSchema(output, mcpDescriptor!.outputSchema!));
+            const syncOutputValidated = !outputRejected && ['succeeded', 'completed'].includes(status);
+            if (!syncOutputValidated) keepValidationMarker = true;
             let earlyReturnMarkedIncomplete = false;
             let earlyReturnFailedIncomplete = false;
             try {
@@ -4198,7 +4200,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                     [runRecordId, runId],
                   );
                   await clearValidationLease(client, runRecordId);
-                } else if (schemaPendingOnEarlyReturn) {
+                } else if (!syncOutputValidated) {
                   const locked = await client.query<{ status: string }>(
                     'SELECT status FROM fl_runs WHERE id=$1 FOR UPDATE',
                     [runRecordId],
@@ -4212,21 +4214,21 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                     await clearValidationLease(client, runRecordId);
                     earlyReturnFailedIncomplete = true;
                   } else {
-                    await client.query(
-                      "UPDATE fl_runs SET run_id=COALESCE($2,run_id),status=CASE WHEN status='pending' OR status='timed_out' THEN $3 ELSE status END,error_summary=CASE WHEN status='pending' OR status='timed_out' THEN NULL ELSE error_summary END,finished_at=CASE WHEN status='timed_out' THEN NULL ELSE finished_at END,lease_expires_at=NULL WHERE id=$1 AND (run_id=$4 OR (run_id LIKE 'pending:%' AND status='timed_out'))",
+                    const updated = await client.query<{ status: string }>(
+                      "UPDATE fl_runs SET run_id=COALESCE($2,run_id),status=CASE WHEN status='pending' OR status='timed_out' THEN $3 ELSE status END,error_summary=CASE WHEN status='pending' OR status='timed_out' THEN NULL ELSE error_summary END,finished_at=CASE WHEN (status='pending' OR status='timed_out') AND $3 IN ('succeeded','failed','cancelled','timed_out') THEN now() WHEN status='timed_out' THEN NULL ELSE finished_at END,lease_expires_at=NULL WHERE id=$1 AND (run_id=$4 OR (run_id LIKE 'pending:%' AND status='timed_out')) RETURNING status",
                       [runRecordId, runId, status, attemptRunId],
                     );
-                    if (
-                      lockedStatus === 'failed' ||
-                      lockedStatus === 'cancelled' ||
-                      lockedStatus === 'timed_out' ||
-                      lockedStatus === 'start_failed' ||
-                      lockedStatus === 'waiting_approval'
-                    ) {
+                    const postStatus = updated.rows[0]?.status ?? lockedStatus;
+                    if (postStatus === 'failed' || postStatus === 'cancelled') {
                       await clearValidationLease(client, runRecordId);
-                    } else {
+                    } else if (
+                      requiresSyncOutputSchema ||
+                      ['failed', 'cancelled', 'timed_out', 'start_failed'].includes(status)
+                    ) {
                       await markValidationIncomplete(client, identity.orgId, runRecordId);
                       earlyReturnMarkedIncomplete = true;
+                    } else {
+                      await clearValidationLease(client, runRecordId);
                     }
                   }
                 } else {
@@ -4249,7 +4251,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                     [SYNC_OUTPUT_VALIDATION_NAMESPACE, runRecordId],
                   ),
                 ).catch(() => {});
-              } else if (schemaPendingOnEarlyReturn) {
+              } else if (!syncOutputValidated) {
                 await withOrgTx(deps.pool, identity.orgId, client =>
                   markValidationIncomplete(client, identity.orgId, runRecordId),
                 ).catch(() => {});
@@ -4269,6 +4271,10 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                 status: 'failed',
               });
             }
+            const includeOutput =
+              syncOutputValidated ||
+              !requiresSyncOutputSchema ||
+              matchesJsonSchema(output, mcpDescriptor!.outputSchema!);
             return {
               ok: !['failed', 'cancelled', 'timed_out', 'start_failed'].includes(status),
               mode: 'sync',
@@ -4276,7 +4282,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
               runId,
               runRecordId,
               status,
-              output,
+              ...(includeOutput ? { output } : {}),
               ...(status === 'waiting_approval' ? { pendingApproval: true, pollTool: 'archway_flows_get_run' } : {}),
               ...(status === 'running' ? { asyncAccepted: true, pollTool: 'archway_flows_get_run' } : {}),
             };
