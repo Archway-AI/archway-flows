@@ -2,7 +2,7 @@
   "schema": "archway.flows.definition.v1",
   "slug": "commerce-inventory-low-restock",
   "title": "Send a low-stock restock alert",
-  "description": "When inventory runs low, check for active fulfillment locations before sending the SKU, stock level and location to the restock webhook.",
+  "description": "When stock runs low and you have an active location, send the item code, stock count and location to your restock system.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },

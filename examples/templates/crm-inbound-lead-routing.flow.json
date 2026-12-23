@@ -1,8 +1,8 @@
 {
   "schema": "archway.flows.definition.v1",
   "slug": "crm-inbound-lead-routing",
-  "title": "Deterministic B2B Inbound Lead Routing",
-  "description": "Normalizes an inbound B2B inquiry webhook, deduplicates and routes deterministically via account owner stickiness, territory filter, or round-robin, notifies the assigned rep, and returns the routing assignment.",
+  "title": "Route new sales inquiries to a rep",
+  "description": "When another system sends in a sales inquiry, pick a rep in CRM, tell the sales channel in Slack and send back who got it.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },

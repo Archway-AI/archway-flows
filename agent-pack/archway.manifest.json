@@ -9,8 +9,8 @@
       "sha256": "sha256:0a278667afa3eff8bb7e056811b8401c35c8d26020f7f3b5b8baea568c8c08de"
     },
     "config.json": {
-      "bytes": 6992,
-      "sha256": "sha256:6a28860bb0d8c80bb88b9699341623ae524ac47513d74b2661aab82957d15d3e"
+      "bytes": 6974,
+      "sha256": "sha256:a176d9ffddcbaa3128603296e3d5c5dc7e973ebad44fe42f7293675bc4ec90e0"
     },
     "connect-federation.json": {
       "bytes": 2108,

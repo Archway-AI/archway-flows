@@ -2,7 +2,7 @@
   "schema": "archway.flows.definition.v1",
   "slug": "subscriptions-dunning-recovery",
   "title": "Review a failed subscription payment",
-  "description": "Wait 24 hours, then check that the contract is active. Request approval for the current amount and alert billing if the retry is rejected or expires.",
+  "description": "Wait 24 hours after a failed payment. If the subscription is still active, ask for approval to charge again. If not approved, alert billing in Slack.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },
