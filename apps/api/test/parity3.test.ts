@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { applyControlPlaneSchema, createPool } from '@archwayai/flows-db';
@@ -33,6 +33,12 @@ test('LocalDiskBlobStore matches Rust disk layout, supports long org compact dig
   assert.equal(dirStat.mode & 0o777, 0o770);
   const blobStat = await stat(join(root, orgHash, `${ref.sha256}.blob`));
   assert.equal(blobStat.mode & 0o777, 0o640);
+  const preExistingOrg = 'org_legacy_2750';
+  const legacyHash = createHash('sha256').update(preExistingOrg).digest('hex');
+  await mkdir(join(root, legacyHash), { recursive: true, mode: 0o750 });
+  await chmod(join(root, legacyHash), 0o750);
+  await store.put(preExistingOrg, payload);
+  assert.equal((await stat(join(root, legacyHash))).mode & 0o777, 0o770);
   const onDisk = await readFile(join(root, orgHash, `${ref.sha256}.blob`));
   assert.deepEqual(onDisk, payload);
 

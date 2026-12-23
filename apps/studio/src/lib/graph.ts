@@ -141,12 +141,17 @@ export function validateStudioUiMetadata(ui: unknown): string | null {
   if (ui.notes !== undefined) {
     if (!Array.isArray(ui.notes)) return 'Flow ui.notes must be an array.';
     if (ui.notes.length > 200) return 'Flow ui.notes cannot exceed 200 notes.';
+    const seenNoteIds = new Set<string>();
     for (let i = 0; i < ui.notes.length; i++) {
       const note = ui.notes[i];
       if (!isPlainUiRecord(note)) return `Flow ui.notes[${i}] must be an object.`;
       if (typeof note.id !== 'string' || !note.id.trim() || FORBIDDEN_UI_KEYS.has(note.id)) {
         return `Flow ui.notes[${i}].id must be a non-empty string.`;
       }
+      if (seenNoteIds.has(note.id)) {
+        return `Flow ui.notes contains duplicate note id "${note.id}".`;
+      }
+      seenNoteIds.add(note.id);
       if (note.text !== undefined && typeof note.text !== 'string') {
         return `Flow ui.notes[${i}].text must be a string.`;
       }
@@ -171,8 +176,10 @@ export function flowToReactFlow(flow: StudioFlow, options: { forceLayout?: boole
   }
   const nodes: StudioGraphNode[] = [flow.trigger, ...flow.nodes].map((node, index) => ({ id: node.id, type: 'flow', position: positions[node.id]!, ...(index === 0 ? { deletable: false } : {}), data: { node: structuredClone(node), definition: structuredClone(node), kind: index === 0 ? 'trigger' : 'node', isTrigger: index === 0, ports: getOutputPortsForNode(node, usedBySource.get(node.id) ?? []) } }));
   const safeNotes = Array.isArray(flow.ui?.notes) ? flow.ui.notes : [];
+  const seenNotes = new Set<string>();
   for (const note of safeNotes) {
-    if (!isPlainUiRecord(note) || typeof note.id !== 'string' || !note.id.trim()) continue;
+    if (!isPlainUiRecord(note) || typeof note.id !== 'string' || !note.id.trim() || seenNotes.has(note.id)) continue;
+    seenNotes.add(note.id);
     const placeholder: StudioNode = { id: note.id, type: 'note' };
     const x = typeof note.x === 'number' && Number.isFinite(note.x) ? note.x : 0;
     const y = typeof note.y === 'number' && Number.isFinite(note.y) ? note.y : 0;

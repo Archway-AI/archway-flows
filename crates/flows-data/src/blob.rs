@@ -225,8 +225,13 @@ fn checked_directory(root: &Path, org_id: &str, create: bool) -> Result<PathBuf,
         }
     }
     let directory = fs::canonicalize(root)?.join(name);
-    if !fs::symlink_metadata(&directory)?.is_dir() || fs::canonicalize(&directory)? != directory {
+    let meta = fs::symlink_metadata(&directory)?;
+    if !meta.is_dir() || fs::canonicalize(&directory)? != directory {
         return Err(DataError::InvalidBlobRef);
+    }
+    #[cfg(unix)]
+    if create && (meta.permissions().mode() & 0o2770) != 0o2770 {
+        let _ = fs::set_permissions(&directory, fs::Permissions::from_mode(0o2770));
     }
     Ok(directory)
 }
@@ -435,6 +440,11 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(file_mode, 0o640);
+        fs::set_permissions(&org_dir, fs::Permissions::from_mode(0o750))?;
+        store
+            .put("org_shared", Bytes::from_static(b"second-payload"))
+            .await?;
+        assert_eq!(fs::metadata(&org_dir)?.permissions().mode() & 0o777, 0o770);
         Ok(())
     }
 }

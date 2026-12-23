@@ -252,12 +252,13 @@ test('importN8nWorkflow preserves multi-condition IF, HTTP bodies/headers, Rust 
   const imported = importN8nWorkflow(wf);
   assert.equal(imported.ok, true, JSON.stringify(imported.report.validation.findings));
   assert.equal(imported.report.droppedCycles, 1);
-  assert.ok(imported.report.warnings.some(w => w.code === 'N8N_ORPHAN_CONNECTED'));
+  assert.ok(imported.report.warnings.some(w => w.code === 'N8N_ORPHAN_SKIPPED'));
   assert.ok(imported.report.warnings.some(w => w.code === 'N8N_UNTRANSLATED_EXPRESSION'));
   assert.ok(imported.report.warnings.some(w => w.code === 'N8N_HTTP_SENSITIVE_FIELD_STRIPPED'));
   assert.ok(imported.report.warnings.some(w => w.code === 'N8N_HTTP_IDEMPOTENCY_HEADER_NORMALIZED'));
 
   const nodesById = new Map(imported.definition.nodes.map(n => [n.id, n]));
+  assert.equal(nodesById.has('orphan_node'), false);
   const branch = nodesById.get('paid_and_high');
   assert.equal(branch.condition.op, 'and');
   assert.equal(branch.condition.children.length, 3);
@@ -417,6 +418,226 @@ test('simulateSingleStep isolates unrelated sibling branches and supports inline
   assert.equal(inlineRes.ok, true, inlineRes.error);
   assert.deepEqual(inlineRes.output, { item: 'alpha' });
   assert.equal(inlineRes.upstreamStepsExecuted, 0);
+});
+
+test('importN8nWorkflow blocks disabled/orphan execution, URL secrets, dynamic/json queries, legacy date/case-insensitive IF, unsupported schedules, and resolves collisions/aggregates/Postmark keys', async () => {
+  const disabledAndOrphan = importN8nWorkflow({
+    name: 'Disabled And Orphan Guard',
+    nodes: [
+      { name: 'Start', type: 'n8n-nodes-base.manualTrigger', parameters: {} },
+      { name: 'Disabled Connected Post', type: 'n8n-nodes-base.httpRequest', disabled: true, parameters: { method: 'POST', url: 'https://ops.example.com/a' } },
+      { name: 'Disabled Orphan Post', type: 'n8n-nodes-base.httpRequest', disabled: true, parameters: { method: 'POST', url: 'https://ops.example.com/b' } },
+    ],
+    connections: { Start: { main: [[{ node: 'Disabled Connected Post', type: 'main', index: 0 }]] } },
+  });
+  assert.equal(disabledAndOrphan.ok, true);
+  assert.equal(disabledAndOrphan.definition.nodes.length, 1);
+  assert.equal(disabledAndOrphan.definition.nodes[0].type, 'noop');
+  assert.ok(disabledAndOrphan.report.warnings.some(w => w.code === 'N8N_DISABLED_NODE'));
+  assert.ok(disabledAndOrphan.report.warnings.some(w => w.code === 'N8N_ORPHAN_SKIPPED'));
+
+  const urlCreds = importN8nWorkflow({
+    name: 'URL Secret Strip',
+    nodes: [
+      { name: 'Start', type: 'n8n-nodes-base.manualTrigger', parameters: {} },
+      { name: 'Fetch', type: 'n8n-nodes-base.httpRequest', parameters: { method: 'GET', url: 'https://user:pass@ops.example.com/items?api_key=example-value&page=2' } },
+    ],
+    connections: { Start: { main: [[{ node: 'Fetch', type: 'main', index: 0 }]] } },
+  });
+  assert.equal(urlCreds.ok, true);
+  assert.equal(urlCreds.definition.nodes[0].url, 'https://ops.example.com/items?page=2');
+  assert.ok(urlCreds.report.strippedCredentials >= 2);
+
+  for (const queryParams of [
+    { sendQuery: true, queryParameters: { parameters: [{ name: 'page', value: '={{ $json.page + 1 }}' }] } },
+    { sendQuery: true, queryParameters: { parameters: [{ name: '={{ $json.key }}', value: '1' }] } },
+    { sendQuery: true, specifyQuery: 'json', jsonQuery: '={{ $json }}' },
+  ]) {
+    const res = importN8nWorkflow({
+      name: 'Bad Query',
+      nodes: [
+        { name: 'Start', type: 'n8n-nodes-base.manualTrigger', parameters: {} },
+        { name: 'Fetch', type: 'n8n-nodes-base.httpRequest', parameters: { method: 'GET', url: 'https://ops.example.com/items', ...queryParams } },
+      ],
+      connections: { Start: { main: [[{ node: 'Fetch', type: 'main', index: 0 }]] } },
+    });
+    assert.equal(res.ok, false);
+    assert.ok(res.report.validation.findings.some(f => f.rule === 'N8N_HTTP_QUERY_UNSUPPORTED'));
+  }
+
+  const legacyDateIf = importN8nWorkflow({
+    name: 'Legacy Date IF',
+    nodes: [
+      { name: 'Start', type: 'n8n-nodes-base.manualTrigger', parameters: {} },
+      { name: 'Check Date', type: 'n8n-nodes-base.if', parameters: { conditions: { dateTime: [{ value1: '={{ $json.at }}', value2: '2026-01-01', operation: 'after' }] } } },
+    ],
+    connections: { Start: { main: [[{ node: 'Check Date', type: 'main', index: 0 }]] } },
+  });
+  assert.equal(legacyDateIf.ok, false);
+  assert.ok(legacyDateIf.report.validation.findings.some(f => f.rule === 'N8N_BRANCH_CONDITION_UNSUPPORTED'));
+
+  const ciEqIf = importN8nWorkflow({
+    name: 'CI Eq IF',
+    nodes: [
+      { name: 'Start', type: 'n8n-nodes-base.manualTrigger', parameters: {} },
+      {
+        name: 'Check CI',
+        type: 'n8n-nodes-base.if',
+        parameters: {
+          conditions: {
+            options: { caseSensitive: false },
+            conditions: [{ leftValue: '={{ $json.code }}', rightValue: 'VIP', operator: { type: 'string', operation: 'equals' } }],
+          },
+        },
+      },
+    ],
+    connections: { Start: { main: [[{ node: 'Check CI', type: 'main', index: 0 }]] } },
+  });
+  assert.equal(ciEqIf.ok, false);
+  assert.ok(ciEqIf.report.validation.findings.some(f => f.rule === 'N8N_BRANCH_CONDITION_UNSUPPORTED'));
+
+  const weeklySchedule = importN8nWorkflow({
+    name: 'Weekly Digest',
+    nodes: [
+      { name: 'Weekly', type: 'n8n-nodes-base.scheduleTrigger', parameters: { rule: { interval: [{ field: 'weeks', triggerAtDay: [1], triggerAtHour: 8, triggerAtMinute: 30 }] } } },
+      { name: 'Done', type: 'n8n-nodes-base.noOp', parameters: {} },
+    ],
+    connections: { Weekly: { main: [[{ node: 'Done', type: 'main', index: 0 }]] } },
+  });
+  assert.equal(weeklySchedule.ok, true);
+  assert.equal(weeklySchedule.definition.trigger.cron, '30 8 * * 1');
+
+  const secondsSchedule = importN8nWorkflow({
+    name: 'Subminute Schedule',
+    nodes: [
+      { name: 'Fast', type: 'n8n-nodes-base.scheduleTrigger', parameters: { rule: { interval: [{ field: 'seconds', secondsInterval: 10 }] } } },
+      { name: 'Done', type: 'n8n-nodes-base.noOp', parameters: {} },
+    ],
+    connections: { Fast: { main: [[{ node: 'Done', type: 'main', index: 0 }]] } },
+  });
+  assert.equal(secondsSchedule.ok, false);
+  assert.ok(secondsSchedule.report.validation.findings.some(f => f.rule === 'N8N_SCHEDULE_UNSUPPORTED'));
+
+  const collisionForm = importN8nWorkflow({
+    name: 'Form Metadata Collision',
+    nodes: [
+      { name: 'Intake', type: 'n8n-nodes-base.formTrigger', parameters: { formFields: { values: [{ fieldLabel: 'metadata', fieldType: 'text' }] } } },
+      { name: 'Copy', type: 'n8n-nodes-base.set', parameters: { assignments: { assignments: [{ name: 'val', value: '={{ $json.metadata }}' }] } } },
+    ],
+    connections: { Intake: { main: [[{ node: 'Copy', type: 'main', index: 0 }]] } },
+  });
+  assert.equal(collisionForm.ok, true);
+  assert.deepEqual(collisionForm.definition.nodes[0].fields.val, { $expr: 'trigger.fields.metadata' });
+
+  const collisionProvider = importN8nWorkflow({
+    name: 'Provider Field Collision',
+    nodes: [
+      { name: 'Postmark In', type: 'n8n-nodes-base.postmarkTrigger', parameters: {} },
+      { name: 'Copy', type: 'n8n-nodes-base.set', parameters: { assignments: { assignments: [{ name: 'prov', value: '={{ $json.provider }}' }] } } },
+      { name: 'Forward', type: 'n8n-nodes-base.httpRequest', parameters: { method: 'POST', url: 'https://ops.example.com/hook' } },
+    ],
+    connections: {
+      'Postmark In': { main: [[{ node: 'Copy', type: 'main', index: 0 }]] },
+      Copy: { main: [[{ node: 'Forward', type: 'main', index: 0 }]] },
+    },
+  });
+  assert.equal(collisionProvider.ok, true);
+  assert.deepEqual(collisionProvider.definition.nodes[0].fields.prov, { $expr: 'trigger.payload.provider' });
+  assert.ok(collisionProvider.definition.nodes[1].idempotencyKey.$expr.includes('trigger.receivedAt'));
+
+  const sumWorkflow = importN8nWorkflow({
+    name: 'Summarize Downstream Ref',
+    nodes: [
+      { name: 'Start', type: 'n8n-nodes-base.manualTrigger', parameters: {} },
+      { name: 'Sum Prices', type: 'n8n-nodes-base.summarize', parameters: { fieldsToSummarize: { values: [{ aggregation: 'sum', field: 'price' }] } } },
+      { name: 'Read Sum', type: 'n8n-nodes-base.set', parameters: { assignments: { assignments: [{ name: 'total', value: '={{ $json.sum_price }}' }] } } },
+    ],
+    connections: {
+      Start: { main: [[{ node: 'Sum Prices', type: 'main', index: 0 }]] },
+      'Sum Prices': { main: [[{ node: 'Read Sum', type: 'main', index: 0 }]] },
+    },
+  });
+  assert.equal(sumWorkflow.ok, true);
+  const sumSim = await simulateFlowDryRun(sumWorkflow.definition, {
+    strictKernelExpr: true,
+    triggerPayload: [{ price: 2 }, { price: 3 }],
+  });
+  assert.deepEqual(sumSim.steps.find(s => s.nodeId === 'read_sum')?.output, { total: 5 });
+
+  const fallbackAggPassthrough = importN8nWorkflow({
+    name: 'Fallback Aggregate Passthrough',
+    nodes: [
+      { name: 'Start', type: 'n8n-nodes-base.manualTrigger', parameters: {} },
+      { name: 'Avg', type: 'n8n-nodes-base.summarize', parameters: { fieldsToSummarize: { values: [{ aggregation: 'average', field: 'price' }] } } },
+      { name: 'After', type: 'n8n-nodes-base.set', parameters: { assignments: { assignments: [{ name: 'val', value: '={{ $("Avg").item.json.amount }}' }] } } },
+    ],
+    connections: {
+      Start: { main: [[{ node: 'Avg', type: 'main', index: 0 }]] },
+      Avg: { main: [[{ node: 'After', type: 'main', index: 0 }]] },
+    },
+  });
+  assert.equal(fallbackAggPassthrough.ok, true);
+  assert.deepEqual(fallbackAggPassthrough.definition.nodes[1].fields.val, { $expr: 'trigger.amount' });
+});
+
+test('simulateSingleStep handles n_of merges cleanly and stops after first inline loop iteration', async () => {
+  const nOfFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'single-step-n-of',
+    title: 'Single step n_of',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'fork', type: 'parallel', branches: ['a', 'b', 'c'] },
+      { id: 'branch_a', type: 'stop_and_error', message: 'a failed' },
+      { id: 'branch_b', type: 'transform', input: {}, fields: { v: 'b' } },
+      { id: 'branch_c', type: 'transform', input: {}, fields: { v: 'c' } },
+      { id: 'join', type: 'merge', mode: 'n_of', n: 2 },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'fork' },
+      { from: 'fork', port: 'a', to: 'branch_a' },
+      { from: 'fork', port: 'b', to: 'branch_b' },
+      { from: 'fork', port: 'c', to: 'branch_c' },
+      { from: 'branch_a', port: 'out', to: 'join' },
+      { from: 'branch_b', port: 'out', to: 'join' },
+      { from: 'branch_c', port: 'out', to: 'join' },
+    ],
+  };
+  const cRes = await simulateSingleStep(nOfFlow, 'branch_c', { strictKernelExpr: true });
+  assert.equal(cRes.ok, true, cRes.error);
+  assert.deepEqual(cRes.output, { v: 'c' });
+
+  const firstIterOnlyFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'inline-first-iter-only',
+    title: 'Inline first iter only',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'loop_items',
+        type: 'for_each',
+        items: { $expr: 'trigger.items' },
+        body: {
+          nodes: [
+            { id: 'gate', type: 'branch', condition: { op: 'eq', path: 'loop.item', value: 'second' } },
+            { id: 'hit', type: 'transform', input: {}, fields: { item: { $expr: 'loop.item' } } },
+          ],
+          edges: [{ from: 'gate', port: 'true', to: 'hit' }],
+        },
+      },
+      { id: 'after', type: 'noop' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'loop_items' },
+      { from: 'loop_items', port: 'after_loop', to: 'after' },
+    ],
+    pinData: { start: { items: ['first', 'second'] } },
+  };
+  const iterRes = await simulateSingleStep(firstIterOnlyFlow, 'hit', { strictKernelExpr: true });
+  assert.equal(iterRes.ok, false);
+  assert.equal(iterRes.status, 'not_reached');
 });
 
 test('simulateSingleStep stops immediately on parallel forks and first for_each iteration', async () => {

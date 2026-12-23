@@ -81,12 +81,30 @@ describe('Parity #3 Studio capabilities', () => {
     expect(notesDiff.notesChanged).toBe(true);
   });
 
-  it('rejects malformed Studio ui metadata and guards flowToReactFlow rendering', () => {
+  it('rejects malformed Studio ui metadata and duplicate note ids while guarding flowToReactFlow rendering', () => {
     expect(validateStudioUiMetadata({ notes: {} })).toContain('array');
     expect(validateStudioUiMetadata({ positions: { start: { x: 'bad', y: 0 } } })).toContain('finite');
+    expect(
+      validateStudioUiMetadata({
+        notes: [
+          { id: 'dup', text: 'first', x: 0, y: 0 },
+          { id: 'dup', text: 'second', x: 20, y: 20 },
+        ],
+      }),
+    ).toContain('duplicate');
     expect(validateStudioUiMetadata({ notes: [{ id: 'n1', text: 'ok', x: 10, y: 20 }] })).toBeNull();
     const malformed = makeFlow({ ui: { notes: {} as unknown as [] } });
     expect(() => flowToReactFlow(malformed)).not.toThrow();
+    const dupNotes = makeFlow({
+      ui: {
+        notes: [
+          { id: 'dup', text: 'first', x: 0, y: 0 },
+          { id: 'dup', text: 'second', x: 20, y: 20 },
+        ],
+      },
+    });
+    const rendered = flowToReactFlow(dupNotes);
+    expect(rendered.nodes.filter(n => n.id === '__note__:dup').length).toBe(1);
   });
 
   it('pins loadedVersionBySlug on viewer testStep and uses create-only semantics on createNewFlow', async () => {

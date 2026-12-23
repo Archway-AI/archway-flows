@@ -99,7 +99,7 @@ services:
       - /bin/sh
       - -eu
       - -c
-      - "mkdir -p /blobs && chown 1000:1050 /blobs && chmod 2770 /blobs"
+      - "mkdir -p /blobs && chown 1000:1050 /blobs && chmod 2770 /blobs && find /blobs -mindepth 1 -maxdepth 1 -type d ! -type l -exec chgrp 1050 {} + -exec chmod 2770 {} + && find /blobs -mindepth 2 -maxdepth 2 -type f -name '*.blob' ! -type l -exec chgrp 1050 {} + -exec chmod 0640 {} +"
 
   flows-api:
     build:

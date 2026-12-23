@@ -146,6 +146,9 @@ export class LocalDiskBlobStore implements BlobStorePort {
     if (!stat.isDirectory() || stat.isSymbolicLink()) return null;
     const realCandidate = await realpath(candidate);
     if (realCandidate !== candidate) return null;
+    if (create && (stat.mode & 0o2770) !== 0o2770) {
+      await chmod(candidate, 0o2770).catch(() => {});
+    }
     return candidate;
   }
 

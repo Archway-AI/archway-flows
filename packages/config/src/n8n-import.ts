@@ -216,29 +216,208 @@ function isSafeHttpUrl(url: string): boolean {
   }
 }
 
-function deriveCronFromScheduleParams(params: RecordValue): string {
+function isFiveFieldCron(expr: string): boolean {
+  const parts = expr.trim().split(/\s+/);
+  return parts.length === 5 && parts.every(part => /^[0-9*,/-]+$/.test(part));
+}
+
+function deriveCronFromScheduleParams(
+  params: RecordValue,
+): { cron: string; supported: boolean; reason?: string } {
   const rule = isRecord(params.rule) ? params.rule : null;
   const intervals = rule && Array.isArray(rule.interval) ? rule.interval : [];
-  const first = intervals.length > 0 && isRecord(intervals[0]) ? intervals[0] : null;
+  if (intervals.length > 1) {
+    return {
+      cron: '0 * * * *',
+      supported: false,
+      reason: `schedule trigger defines ${intervals.length} separate interval rules; configure one 5-field cron expression`,
+    };
+  }
+  const first = intervals.length === 1 && isRecord(intervals[0]) ? intervals[0] : null;
   if (first) {
-    if (typeof first.expression === 'string' && first.expression.trim().length >= 5) {
-      return first.expression.trim();
+    if (typeof first.expression === 'string' && first.expression.trim().length > 0) {
+      const expr = first.expression.trim();
+      if (isFiveFieldCron(expr)) return { cron: expr, supported: true };
+      return {
+        cron: '0 * * * *',
+        supported: false,
+        reason: `cron expression "${expr}" is not a valid 5-field cron expression`,
+      };
     }
-    if (first.field === 'minutes' && typeof first.minutesInterval === 'number' && first.minutesInterval >= 1 && first.minutesInterval <= 59) {
-      return `*/${Math.floor(first.minutesInterval)} * * * *`;
+    if (first.field === 'minutes') {
+      const interval = typeof first.minutesInterval === 'number' ? first.minutesInterval : 5;
+      if (Number.isInteger(interval) && interval >= 1 && interval <= 59) {
+        return { cron: `*/${interval} * * * *`, supported: true };
+      }
+      return { cron: '0 * * * *', supported: false, reason: `invalid minutesInterval "${String(first.minutesInterval)}"` };
     }
-    if (first.field === 'hours' && typeof first.hoursInterval === 'number' && first.hoursInterval >= 1 && first.hoursInterval <= 23) {
-      return `0 */${Math.floor(first.hoursInterval)} * * *`;
+    if (first.field === 'hours') {
+      const interval = typeof first.hoursInterval === 'number' ? first.hoursInterval : 1;
+      const minute = typeof first.triggerAtMinute === 'number' && Number.isInteger(first.triggerAtMinute) && first.triggerAtMinute >= 0 && first.triggerAtMinute <= 59 ? first.triggerAtMinute : 0;
+      if (Number.isInteger(interval) && interval >= 1 && interval <= 23) {
+        return { cron: `${minute} */${interval} * * *`, supported: true };
+      }
+      return { cron: '0 * * * *', supported: false, reason: `invalid hoursInterval "${String(first.hoursInterval)}"` };
     }
     if (first.field === 'days') {
-      const hour = typeof first.triggerAtHour === 'number' && first.triggerAtHour >= 0 && first.triggerAtHour <= 23 ? Math.floor(first.triggerAtHour) : 9;
-      return `0 ${hour} * * *`;
+      const daysInterval = first.daysInterval;
+      if (daysInterval !== undefined && daysInterval !== 1) {
+        return { cron: '0 9 * * *', supported: false, reason: `daysInterval=${String(daysInterval)} cannot be represented cleanly in 5-field cron` };
+      }
+      const hour = typeof first.triggerAtHour === 'number' && Number.isInteger(first.triggerAtHour) && first.triggerAtHour >= 0 && first.triggerAtHour <= 23 ? first.triggerAtHour : 9;
+      const minute = typeof first.triggerAtMinute === 'number' && Number.isInteger(first.triggerAtMinute) && first.triggerAtMinute >= 0 && first.triggerAtMinute <= 59 ? first.triggerAtMinute : 0;
+      return { cron: `${minute} ${hour} * * *`, supported: true };
     }
+    if (first.field === 'weeks') {
+      const weeksInterval = first.weeksInterval;
+      if (weeksInterval !== undefined && weeksInterval !== 1) {
+        return { cron: '0 9 * * 1', supported: false, reason: `weeksInterval=${String(weeksInterval)} cannot be represented cleanly in 5-field cron` };
+      }
+      const rawDays = Array.isArray(first.triggerAtDay)
+        ? first.triggerAtDay.filter((d): d is number => typeof d === 'number' && Number.isInteger(d) && d >= 0 && d <= 6)
+        : typeof first.triggerAtDay === 'number' && Number.isInteger(first.triggerAtDay) && first.triggerAtDay >= 0 && first.triggerAtDay <= 6
+          ? [first.triggerAtDay]
+          : [1];
+      if (rawDays.length === 0) {
+        return { cron: '0 9 * * 1', supported: false, reason: 'weekly schedule has invalid triggerAtDay' };
+      }
+      const hour = typeof first.triggerAtHour === 'number' && Number.isInteger(first.triggerAtHour) && first.triggerAtHour >= 0 && first.triggerAtHour <= 23 ? first.triggerAtHour : 9;
+      const minute = typeof first.triggerAtMinute === 'number' && Number.isInteger(first.triggerAtMinute) && first.triggerAtMinute >= 0 && first.triggerAtMinute <= 59 ? first.triggerAtMinute : 0;
+      const daySpec = [...new Set(rawDays)].sort((a, b) => a - b).join(',');
+      return { cron: `${minute} ${hour} * * ${daySpec}`, supported: true };
+    }
+    if (first.field === 'months') {
+      const monthsInterval = first.monthsInterval;
+      if (monthsInterval !== undefined && monthsInterval !== 1) {
+        return { cron: '0 9 1 * *', supported: false, reason: `monthsInterval=${String(monthsInterval)} cannot be represented cleanly in 5-field cron` };
+      }
+      const dom = typeof first.triggerAtDayOfMonth === 'number' && Number.isInteger(first.triggerAtDayOfMonth) && first.triggerAtDayOfMonth >= 1 && first.triggerAtDayOfMonth <= 31 ? first.triggerAtDayOfMonth : 1;
+      const hour = typeof first.triggerAtHour === 'number' && Number.isInteger(first.triggerAtHour) && first.triggerAtHour >= 0 && first.triggerAtHour <= 23 ? first.triggerAtHour : 9;
+      const minute = typeof first.triggerAtMinute === 'number' && Number.isInteger(first.triggerAtMinute) && first.triggerAtMinute >= 0 && first.triggerAtMinute <= 59 ? first.triggerAtMinute : 0;
+      return { cron: `${minute} ${hour} ${dom} * *`, supported: true };
+    }
+    return {
+      cron: '0 * * * *',
+      supported: false,
+      reason: `schedule interval field "${String(first.field ?? 'unknown')}" is not supported`,
+    };
   }
-  if (typeof params.cronExpression === 'string' && params.cronExpression.trim().length >= 5) {
-    return params.cronExpression.trim();
+  if (typeof params.cronExpression === 'string' && params.cronExpression.trim().length > 0) {
+    const expr = params.cronExpression.trim();
+    if (isFiveFieldCron(expr)) return { cron: expr, supported: true };
+    return { cron: '0 * * * *', supported: false, reason: `cronExpression "${expr}" is not a valid 5-field cron expression` };
   }
-  return '0 * * * *';
+  return {
+    cron: '0 * * * *',
+    supported: false,
+    reason: 'schedule trigger has no supported interval or 5-field cronExpression',
+  };
+}
+
+type PlannedAggregate =
+  | { readonly supported: true; readonly spec: RecordValue; readonly scalarOutputKeys?: readonly string[] }
+  | { readonly supported: false; readonly reason: string };
+
+function planAggregateNode(lower: string, params: RecordValue): PlannedAggregate {
+  if (lower === 'n8n-nodes-base.aggregate') {
+    const mode = typeof params.aggregate === 'string' ? params.aggregate : 'aggregateAllItemData';
+    if (mode === 'aggregateAllItemData') {
+      const dest =
+        typeof params.destinationFieldName === 'string' && toSafePathSegments(params.destinationFieldName)
+          ? toSafePathSegments(params.destinationFieldName)!
+          : 'data';
+      return { supported: true, spec: { op: 'collect' }, scalarOutputKeys: [dest] };
+    }
+    if (mode === 'aggregateIndividualFields') {
+      const list =
+        isRecord(params.fieldsToAggregate) && Array.isArray(params.fieldsToAggregate.fieldToAggregate)
+          ? params.fieldsToAggregate.fieldToAggregate.filter(isRecord)
+          : [];
+      if (list.length === 1 && typeof list[0]!.fieldToAggregate === 'string') {
+        const safeField = toSafePathSegments(list[0]!.fieldToAggregate);
+        if (safeField) {
+          const renamed =
+            list[0]!.renameField === true &&
+            typeof list[0]!.outputFieldName === 'string' &&
+            toSafePathSegments(list[0]!.outputFieldName)
+              ? toSafePathSegments(list[0]!.outputFieldName)!
+              : safeField;
+          return {
+            supported: true,
+            spec: { op: 'collect', field: safeField },
+            scalarOutputKeys: [...new Set([renamed, safeField])],
+          };
+        }
+        return { supported: false, reason: `field "${list[0]!.fieldToAggregate}" is not a valid dot path` };
+      }
+      return { supported: false, reason: 'aggregateIndividualFields with multiple or missing fields' };
+    }
+    return { supported: false, reason: `aggregate mode "${mode}"` };
+  }
+
+  const opMap: Readonly<Record<string, string>> = {
+    count: 'count',
+    sum: 'sum',
+    min: 'min',
+    max: 'max',
+    append: 'collect',
+  };
+  const rawVals =
+    isRecord(params.fieldsToSummarize) && Array.isArray(params.fieldsToSummarize.values)
+      ? params.fieldsToSummarize.values.filter(isRecord)
+      : [];
+  const splitRaw = typeof params.fieldsToSplitBy === 'string' ? params.fieldsToSplitBy.trim() : '';
+  const splitFields = splitRaw ? splitRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
+  if (rawVals.length === 0) {
+    return { supported: false, reason: 'summarize node has no aggregations configured' };
+  }
+  if (splitFields.length > 1) {
+    return { supported: false, reason: 'multi-field fieldsToSplitBy grouping' };
+  }
+  const translatedSpecs: Array<{ key: string; n8nKeys: string[]; spec: RecordValue }> = [];
+  for (let idx = 0; idx < rawVals.length; idx++) {
+    const item = rawVals[idx]!;
+    const rawOp = typeof item.aggregation === 'string' ? item.aggregation : '';
+    const mappedOp = opMap[rawOp];
+    if (!mappedOp) {
+      return { supported: false, reason: `summarize aggregation "${rawOp || 'unknown'}"` };
+    }
+    const rawField = typeof item.field === 'string' && item.field.trim() ? item.field.trim() : '';
+    const safeField = rawField ? toSafePathSegments(rawField) : '';
+    if (rawField && !safeField) {
+      return { supported: false, reason: `field "${rawField}" is not a valid dot path` };
+    }
+    const fieldKeyPart = safeField ? safeField.replace(/\./g, '_') : '';
+    const aggKey = fieldKeyPart ? `${mappedOp}_${fieldKeyPart}` : `${mappedOp}_${idx}`;
+    const n8nKeys = fieldKeyPart
+      ? [...new Set([`${rawOp}_${fieldKeyPart}`, `${mappedOp}_${fieldKeyPart}`, rawOp === 'append' ? `appended_${fieldKeyPart}` : aggKey])]
+      : [aggKey, rawOp, mappedOp];
+    translatedSpecs.push({
+      key: aggKey,
+      n8nKeys,
+      spec: { op: mappedOp, ...(safeField ? { field: safeField } : {}) },
+    });
+  }
+  if (splitFields.length === 1) {
+    const safeSplit = toSafePathSegments(splitFields[0]!);
+    if (!safeSplit) {
+      return { supported: false, reason: `split field "${splitFields[0]}" is not a valid dot path` };
+    }
+    const aggregations: RecordValue = {};
+    for (const entry of translatedSpecs) aggregations[entry.key] = entry.spec;
+    return {
+      supported: true,
+      spec: { op: 'group_by', field: safeSplit, aggregations },
+    };
+  }
+  if (translatedSpecs.length === 1) {
+    return {
+      supported: true,
+      spec: translatedSpecs[0]!.spec,
+      scalarOutputKeys: translatedSpecs[0]!.n8nKeys,
+    };
+  }
+  return { supported: false, reason: 'multiple summarize aggregations without fieldsToSplitBy' };
 }
 
 function mapWaitSeconds(params: RecordValue): number {
@@ -283,6 +462,16 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   const rawNodes: RawN8nNode[] = [];
   const stickyNotes: Array<{ id: string; text: string; x: number; y: number }> = [];
   const warnings: N8nImportWarning[] = [];
+  const importErrorFindings: FlowValidationFinding[] = [];
+  const pushImportError = (rule: string, path: string, message: string, nodeName?: string, nodeId?: string) => {
+    importErrorFindings.push({ rule, severity: 'error', path, message });
+    warnings.push({
+      ...(nodeName ? { nodeName } : {}),
+      ...(nodeId ? { nodeId } : {}),
+      code: rule,
+      message,
+    });
+  };
   let strippedCredentials = 0;
 
   for (let i = 0; i < rawWorkflow.nodes.length; i++) {
@@ -312,13 +501,6 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       continue;
     }
 
-    if (entry.disabled === true) {
-      warnings.push({
-        nodeName: entry.name,
-        code: 'N8N_DISABLED_NODE',
-        message: `Disabled n8n node "${entry.name}" was imported as active; review before publishing.`,
-      });
-    }
     if (isRecord(entry.credentials) && Object.keys(entry.credentials).length > 0) {
       strippedCredentials += Object.keys(entry.credentials).length;
       warnings.push({
@@ -348,11 +530,27 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   const actionRawNodes = rawNodes.filter((_, idx) => idx !== triggerIndex);
   const switchCasePortsById = new Map<string, string[]>();
   const nodeTypeById = new Map<string, string>();
+  const aggregatePlansById = new Map<string, PlannedAggregate>();
+  const scalarAggregateOutputKeys = new Map<string, Set<string>>();
 
   for (const node of actionRawNodes) {
     const id = toSafeNodeId(node.name, usedIds);
     nameToId.set(node.name, id);
-    const mappedType = classifyActionNodeType(node.type);
+    if (node.disabled === true) {
+      nodeTypeById.set(id, 'noop');
+      continue;
+    }
+    const lower = node.type.toLowerCase();
+    let mappedType = classifyActionNodeType(node.type);
+    if (lower === 'n8n-nodes-base.aggregate' || lower === 'n8n-nodes-base.summarize') {
+      const plan = planAggregateNode(lower, node.parameters);
+      aggregatePlansById.set(id, plan);
+      if (!plan.supported) {
+        mappedType = 'noop';
+      } else if (plan.scalarOutputKeys && plan.scalarOutputKeys.length > 0) {
+        scalarAggregateOutputKeys.set(id, new Set(plan.scalarOutputKeys));
+      }
+    }
     nodeTypeById.set(id, mappedType);
     if (mappedType === 'switch') {
       const rules = isRecord(node.parameters.rules) && Array.isArray(node.parameters.rules.values)
@@ -385,7 +583,17 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     } else if (tLower === 'n8n-nodes-base.webhook') {
       trigger = { id: triggerId, type: 'webhook' };
     } else if (tLower === 'n8n-nodes-base.scheduletrigger' || tLower === 'n8n-nodes-base.cron') {
-      trigger = { id: triggerId, type: 'schedule', cron: deriveCronFromScheduleParams(triggerRaw.parameters), timezone: 'UTC' };
+      const derived = deriveCronFromScheduleParams(triggerRaw.parameters);
+      trigger = { id: triggerId, type: 'schedule', cron: derived.cron, timezone: 'UTC' };
+      if (!derived.supported) {
+        pushImportError(
+          'N8N_SCHEDULE_UNSUPPORTED',
+          '$.trigger.cron',
+          `Schedule trigger "${triggerRaw.name}" could not be converted accurately (${derived.reason ?? 'unsupported schedule'}); configure a 5-field cron expression in Studio.`,
+          triggerRaw.name,
+          triggerId,
+        );
+      }
     } else if (tLower === 'n8n-nodes-base.manualtrigger' || tLower === 'n8n-nodes-base.start') {
       trigger = { id: triggerId, type: 'manual' };
     } else if (tLower === 'n8n-nodes-base.formtrigger') {
@@ -499,62 +707,20 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   };
 
   dfsBuildDag(triggerId);
-  const allActionIds = actionRawNodes.map(n => nameToId.get(n.name)!);
-  for (const id of allActionIds) {
-    if (!visited.has(id)) {
-      dfsBuildDag(id);
-    }
-  }
 
-  const reachableFromTrigger = new Set<string>();
-  const bfsQueue = [triggerId];
-  reachableFromTrigger.add(triggerId);
-  const dagOut = new Map<string, string[]>();
-  for (const edge of edges) {
-    const list = dagOut.get(edge.from) ?? [];
-    list.push(edge.to);
-    dagOut.set(edge.from, list);
-  }
-  while (bfsQueue.length > 0) {
-    const cur = bfsQueue.shift()!;
-    for (const next of dagOut.get(cur) ?? []) {
-      if (!reachableFromTrigger.has(next)) {
-        reachableFromTrigger.add(next);
-        bfsQueue.push(next);
-      }
-    }
-  }
-
-  const inDegree = new Map<string, number>(allActionIds.map(id => [id, 0]));
-  for (const edge of edges) {
-    inDegree.set(edge.to, (inDegree.get(edge.to) ?? 0) + 1);
-  }
-  for (const id of allActionIds) {
-    if (!reachableFromTrigger.has(id) && (inDegree.get(id) ?? 0) === 0) {
-      const key = `${triggerId}:out:${id}`;
-      if (!edgeKeys.has(key)) {
-        edgeKeys.add(key);
-        edges.push({ from: triggerId, port: 'out', to: id });
-        const list = dagOut.get(triggerId) ?? [];
-        list.push(id);
-        dagOut.set(triggerId, list);
-        warnings.push({
-          nodeId: id,
-          code: 'N8N_ORPHAN_CONNECTED',
-          message: `Unreachable node "${id}" had no path from the trigger and was connected to "${triggerId}".`,
-        });
-      }
-      const q = [id];
-      reachableFromTrigger.add(id);
-      while (q.length > 0) {
-        const cur = q.shift()!;
-        for (const next of dagOut.get(cur) ?? []) {
-          if (!reachableFromTrigger.has(next)) {
-            reachableFromTrigger.add(next);
-            q.push(next);
-          }
-        }
-      }
+  const reachableFromTrigger = new Set<string>(visited);
+  const reachableActionRawNodes: RawN8nNode[] = [];
+  for (const rawNode of actionRawNodes) {
+    const id = nameToId.get(rawNode.name)!;
+    if (reachableFromTrigger.has(id)) {
+      reachableActionRawNodes.push(rawNode);
+    } else {
+      warnings.push({
+        nodeName: rawNode.name,
+        nodeId: id,
+        code: 'N8N_ORPHAN_SKIPPED',
+        message: `Unreachable node "${rawNode.name}" had no path from the trigger and was skipped.`,
+      });
     }
   }
 
@@ -564,17 +730,6 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     if (!list.includes(edge.from)) list.push(edge.from);
     incomingFrom.set(edge.to, list);
   }
-
-  const importErrorFindings: FlowValidationFinding[] = [];
-  const pushImportError = (rule: string, path: string, message: string, nodeName?: string, nodeId?: string) => {
-    importErrorFindings.push({ rule, severity: 'error', path, message });
-    warnings.push({
-      ...(nodeName ? { nodeName } : {}),
-      ...(nodeId ? { nodeId } : {}),
-      code: rule,
-      message,
-    });
-  };
 
   const resolveDataSourceId = (startId: string | undefined): string => {
     const seen = new Set<string>();
@@ -607,19 +762,6 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         const full = rawSegments ? `trigger.fields.${first}.${rawSegments}` : `trigger.fields.${first}`;
         return isValidKernelPath(full) ? full : null;
       }
-      if (
-        rawSegments === 'fields' ||
-        rawSegments.startsWith('fields.') ||
-        rawSegments === 'submissionId' ||
-        rawSegments === 'submittedAt' ||
-        rawSegments === 'metadata' ||
-        rawSegments.startsWith('metadata.') ||
-        rawSegments === 'actor' ||
-        rawSegments.startsWith('actor.')
-      ) {
-        const full = `trigger.${rawSegments}`;
-        return isValidKernelPath(full) ? full : null;
-      }
       const dotIdx = rawSegments.indexOf('.');
       const firstRaw = dotIdx >= 0 ? rawSegments.slice(0, dotIdx) : rawSegments;
       const tail = dotIdx >= 0 ? rawSegments.slice(dotIdx + 1) : '';
@@ -636,18 +778,6 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         ? toSafePathSegments(rawSegments ? `${leadingBracketKey}.${rawSegments}` : leadingBracketKey)
         : rawSegments;
       if (combined === null) return null;
-      if (
-        combined === 'payload' ||
-        combined.startsWith('payload.') ||
-        combined === 'provider' ||
-        combined === 'eventType' ||
-        combined === 'deliveryId' ||
-        combined === 'verified' ||
-        combined === 'receivedAt'
-      ) {
-        const full = `trigger.${combined}`;
-        return isValidKernelPath(full) ? full : null;
-      }
       const full = combined ? `trigger.payload.${combined}` : 'trigger.payload';
       return isValidKernelPath(full) ? full : null;
     }
@@ -677,6 +807,13 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       ? toSafePathSegments(rawSegments ? `${leadingBracketKey}.${rawSegments}` : leadingBracketKey)
       : rawSegments;
     if (combined === null) return null;
+    const scalarKeys = scalarAggregateOutputKeys.get(sourceId);
+    if (scalarKeys) {
+      if (!combined || scalarKeys.has(combined)) {
+        return `steps.${sourceId}.output`;
+      }
+      return null;
+    }
     const full = combined ? `steps.${sourceId}.output.${combined}` : `steps.${sourceId}.output`;
     return isValidKernelPath(full) ? full : null;
   };
@@ -742,7 +879,12 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     return value.replace(/^=+/, '');
   };
 
-  const translateBranchCondition = (cond: RecordValue, nodeName: string, nodeId: string): RecordValue => {
+  const translateBranchCondition = (
+    cond: RecordValue,
+    nodeName: string,
+    nodeId: string,
+    inheritedCaseInsensitive: boolean,
+  ): RecordValue => {
     const leftExpr = translateExpressionValue(cond.leftValue, nodeId);
     const rightVal = cond.rightValue;
     const leftPath =
@@ -766,6 +908,9 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       : typeof cond.operation === 'string'
         ? cond.operation
         : 'exists';
+    const caseInsensitive =
+      inheritedCaseInsensitive ||
+      (isRecord(cond.options) && cond.options.caseSensitive === false);
 
     const dynamicRight = isN8nExpressionString(rightVal);
     const isStaticPrimitive = (v: unknown): v is string | number | boolean | null =>
@@ -776,28 +921,48 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         v === null);
 
     if ((opName === 'equals' || opName === 'equal') && isStaticPrimitive(rightVal)) {
+      if (caseInsensitive && typeof rightVal === 'string') {
+        pushImportError(
+          'N8N_BRANCH_CONDITION_UNSUPPORTED',
+          `$.nodes.${nodeId}.condition`,
+          `Branch "${nodeName}" uses case-insensitive equality, which static filters cannot represent; normalize with lower() before branching.`,
+          nodeName,
+          nodeId,
+        );
+        return { op: 'eq', path: leftPath, value: rightVal };
+      }
       return { op: 'eq', path: leftPath, value: rightVal };
     }
     if ((opName === 'notEquals' || opName === 'notEqual') && isStaticPrimitive(rightVal)) {
+      if (caseInsensitive && typeof rightVal === 'string') {
+        pushImportError(
+          'N8N_BRANCH_CONDITION_UNSUPPORTED',
+          `$.nodes.${nodeId}.condition`,
+          `Branch "${nodeName}" uses case-insensitive inequality, which static filters cannot represent; normalize with lower() before branching.`,
+          nodeName,
+          nodeId,
+        );
+        return { op: 'neq', path: leftPath, value: rightVal };
+      }
       return { op: 'neq', path: leftPath, value: rightVal };
     }
     if (opName === 'contains' && !dynamicRight && typeof rightVal === 'string') {
-      return { op: 'contains', path: leftPath, value: rightVal };
+      return { op: 'contains', path: leftPath, value: rightVal, ...(caseInsensitive ? { caseInsensitive: true } : {}) };
     }
     if (opName === 'notContains' && !dynamicRight && typeof rightVal === 'string') {
-      return { op: 'not', child: { op: 'contains', path: leftPath, value: rightVal } };
+      return { op: 'not', child: { op: 'contains', path: leftPath, value: rightVal, ...(caseInsensitive ? { caseInsensitive: true } : {}) } };
     }
     if (opName === 'startsWith' && !dynamicRight && typeof rightVal === 'string') {
-      return { op: 'starts_with', path: leftPath, value: rightVal };
+      return { op: 'starts_with', path: leftPath, value: rightVal, ...(caseInsensitive ? { caseInsensitive: true } : {}) };
     }
     if (opName === 'notStartsWith' && !dynamicRight && typeof rightVal === 'string') {
-      return { op: 'not', child: { op: 'starts_with', path: leftPath, value: rightVal } };
+      return { op: 'not', child: { op: 'starts_with', path: leftPath, value: rightVal, ...(caseInsensitive ? { caseInsensitive: true } : {}) } };
     }
     if (opName === 'endsWith' && !dynamicRight && typeof rightVal === 'string') {
-      return { op: 'ends_with', path: leftPath, value: rightVal };
+      return { op: 'ends_with', path: leftPath, value: rightVal, ...(caseInsensitive ? { caseInsensitive: true } : {}) };
     }
     if (opName === 'notEndsWith' && !dynamicRight && typeof rightVal === 'string') {
-      return { op: 'not', child: { op: 'ends_with', path: leftPath, value: rightVal } };
+      return { op: 'not', child: { op: 'ends_with', path: leftPath, value: rightVal, ...(caseInsensitive ? { caseInsensitive: true } : {}) } };
     }
     if ((opName === 'gt' || opName === 'larger') && typeof rightVal === 'number' && Number.isFinite(rightVal)) {
       return { op: 'gt', path: leftPath, value: rightVal };
@@ -858,7 +1023,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   let fallbackNodes = 0;
   const convertedNodes: RecordValue[] = [];
 
-  for (const rawNode of actionRawNodes) {
+  for (const rawNode of reachableActionRawNodes) {
     const nodeId = nameToId.get(rawNode.name)!;
     if (rawNode.position) {
       positions[nodeId] = { x: rawNode.position[0], y: rawNode.position[1] };
@@ -867,30 +1032,65 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     const params = rawNode.parameters;
     let converted: RecordValue;
 
-    if (lower === 'n8n-nodes-base.if') {
+    if (rawNode.disabled === true) {
+      fallbackNodes += 1;
+      warnings.push({
+        nodeName: rawNode.name,
+        nodeId,
+        code: 'N8N_DISABLED_NODE',
+        message: `Disabled n8n node "${rawNode.name}" was converted to a noop placeholder so it will not execute.`,
+      });
+      converted = { id: nodeId, type: 'noop', title: rawNode.name };
+    } else if (lower === 'n8n-nodes-base.if') {
       mappedNodes += 1;
       const condObj = isRecord(params.conditions) ? params.conditions : null;
+      const inheritedCaseInsensitive =
+        (isRecord(condObj?.options) && condObj.options.caseSensitive === false) ||
+        (isRecord(params.options) && params.options.ignoreCase === true);
       const condList: RecordValue[] = [];
+      let unsupportedLegacyBucket = false;
       if (condObj && Array.isArray(condObj.conditions)) {
         for (const item of condObj.conditions) {
           if (isRecord(item)) condList.push(item);
         }
       } else if (condObj) {
-        for (const legacyBucket of ['string', 'number', 'boolean']) {
-          const entries = condObj[legacyBucket];
-          if (!Array.isArray(entries)) continue;
+        for (const [bucket, entries] of Object.entries(condObj)) {
+          if (bucket === 'combinator' || bucket === 'options') continue;
+          if (!Array.isArray(entries) || entries.length === 0) continue;
+          if (bucket !== 'string' && bucket !== 'number' && bucket !== 'boolean') {
+            unsupportedLegacyBucket = true;
+            pushImportError(
+              'N8N_BRANCH_CONDITION_UNSUPPORTED',
+              `$.nodes.${nodeId}.condition`,
+              `Branch "${rawNode.name}" uses unsupported legacy condition type "${bucket}"; replace with a code node or edit in Studio.`,
+              rawNode.name,
+              nodeId,
+            );
+            continue;
+          }
           for (const item of entries) {
             if (!isRecord(item)) continue;
             condList.push({
               leftValue: item.value1,
               rightValue: item.value2,
-              operation: item.operation ?? 'equals',
+              operator: { type: bucket, operation: typeof item.operation === 'string' ? item.operation : 'equals' },
             });
           }
         }
       }
+      if (condList.length === 0 && !unsupportedLegacyBucket) {
+        pushImportError(
+          'N8N_BRANCH_CONDITION_UNSUPPORTED',
+          `$.nodes.${nodeId}.condition`,
+          `Branch "${rawNode.name}" has no translatable conditions; configure the branch filter in Studio.`,
+          rawNode.name,
+          nodeId,
+        );
+      }
       const combinator = condObj?.combinator === 'or' || params.combineOperation === 'any' ? 'or' : 'and';
-      const translatedConds = condList.map(c => translateBranchCondition(c, rawNode.name, nodeId));
+      const translatedConds = condList.map(c =>
+        translateBranchCondition(c, rawNode.name, nodeId, inheritedCaseInsensitive),
+      );
       const filter: RecordValue =
         translatedConds.length === 0
           ? { op: 'exists', path: 'trigger', value: true }
@@ -987,12 +1187,51 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       const method = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'].includes(rawMethod) ? rawMethod : 'GET';
       const isReadOnly = method === 'GET' || method === 'HEAD';
       const rawUrl = typeof params.url === 'string' ? translateExpressionValue(params.url, nodeId) : 'https://api.example.com';
-      let url: string | RecordValue =
-        isRecord(rawUrl) && typeof rawUrl.$expr === 'string'
-          ? rawUrl
-          : typeof rawUrl === 'string' && isSafeHttpUrl(rawUrl) && scanRawSecrets(rawUrl).length === 0
-            ? rawUrl
-            : 'https://api.example.com';
+      let url: string | RecordValue = 'https://api.example.com';
+      if (isRecord(rawUrl) && typeof rawUrl.$expr === 'string') {
+        url = rawUrl;
+      } else if (typeof rawUrl === 'string' && isSafeHttpUrl(rawUrl)) {
+        const parsedUrl = new URL(rawUrl);
+        if (parsedUrl.username || parsedUrl.password) {
+          parsedUrl.username = '';
+          parsedUrl.password = '';
+          strippedCredentials += 1;
+          warnings.push({
+            nodeName: rawNode.name,
+            nodeId,
+            code: 'N8N_HTTP_SENSITIVE_FIELD_STRIPPED',
+            message: `Stripped embedded credentials from URL on "${rawNode.name}". Configure $secretRef in Studio.`,
+          });
+        }
+        const sensitiveQueryKeys: string[] = [];
+        for (const [k, v] of parsedUrl.searchParams.entries()) {
+          if (isSensitiveKey(k) || scanRawSecrets(v).length > 0) {
+            sensitiveQueryKeys.push(k);
+          }
+        }
+        for (const k of new Set(sensitiveQueryKeys)) {
+          parsedUrl.searchParams.delete(k);
+          strippedCredentials += 1;
+          warnings.push({
+            nodeName: rawNode.name,
+            nodeId,
+            code: 'N8N_HTTP_SENSITIVE_FIELD_STRIPPED',
+            message: `Stripped sensitive URL query param "${k}" on "${rawNode.name}". Configure $secretRef in Studio.`,
+          });
+        }
+        const cleanedUrl = parsedUrl.toString();
+        if (scanRawSecrets(cleanedUrl).length === 0) {
+          url = cleanedUrl;
+        } else {
+          strippedCredentials += 1;
+          warnings.push({
+            nodeName: rawNode.name,
+            nodeId,
+            code: 'N8N_HTTP_SENSITIVE_FIELD_STRIPPED',
+            message: `Stripped URL containing embedded secret on "${rawNode.name}". Configure URL and $secretRef in Studio.`,
+          });
+        }
+      }
       if (url === 'https://api.example.com' && typeof params.url === 'string' && params.url !== url) {
         warnings.push({
           nodeName: rawNode.name,
@@ -1003,17 +1242,24 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       }
 
       const headersOut: RecordValue = {};
+      let promotedIdempotencyKey: RecordValue | undefined;
       if (params.sendHeaders === true && isRecord(params.headerParameters) && Array.isArray(params.headerParameters.parameters)) {
         for (const entry of params.headerParameters.parameters) {
           if (!isRecord(entry) || typeof entry.name !== 'string') continue;
           const hName = entry.name.trim();
           if (!hName || FORBIDDEN_KEYS.has(hName)) continue;
           if (!isReadOnly && hName.toLowerCase() === 'idempotency-key') {
+            const candidateKey = translateExpressionValue(entry.value, nodeId);
+            if (isRecord(candidateKey) && typeof candidateKey.$expr === 'string' && scanRawSecrets(candidateKey).length === 0) {
+              promotedIdempotencyKey = candidateKey;
+            }
             warnings.push({
               nodeName: rawNode.name,
               nodeId,
               code: 'N8N_HTTP_IDEMPOTENCY_HEADER_NORMALIZED',
-              message: `Removed explicit Idempotency-Key header on "${rawNode.name}" in favor of node.idempotencyKey.`,
+              message: promotedIdempotencyKey
+                ? `Promoted dynamic Idempotency-Key header on "${rawNode.name}" to node.idempotencyKey.`
+                : `Removed explicit Idempotency-Key header on "${rawNode.name}" in favor of node.idempotencyKey.`,
             });
             continue;
           }
@@ -1034,35 +1280,81 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         }
       }
 
-      if (params.sendQuery === true && isRecord(params.queryParameters) && Array.isArray(params.queryParameters.parameters)) {
+      if (params.sendQuery === true) {
         const staticQueryEntries: Array<[string, string]> = [];
         let hasDynamicOrUnsupportedQuery = false;
-        for (const entry of params.queryParameters.parameters) {
-          if (!isRecord(entry) || typeof entry.name !== 'string') continue;
-          const qName = entry.name.trim();
-          if (!qName || FORBIDDEN_KEYS.has(qName)) continue;
-          const qVal = translateExpressionValue(entry.value, nodeId);
-          if (isSensitiveKey(qName) || scanRawSecrets(qVal).length > 0) {
-            strippedCredentials += 1;
-            warnings.push({
-              nodeName: rawNode.name,
-              nodeId,
-              code: 'N8N_HTTP_SENSITIVE_FIELD_STRIPPED',
-              message: `Stripped sensitive HTTP query param "${qName}" on "${rawNode.name}".`,
-            });
-            continue;
-          }
-          if (typeof qVal === 'string' || (typeof qVal === 'number' && Number.isFinite(qVal)) || typeof qVal === 'boolean') {
-            staticQueryEntries.push([qName, String(qVal)]);
-          } else if (qVal !== undefined) {
+        if (params.specifyQuery === 'json' || (typeof params.jsonQuery === 'string' && !isRecord(params.queryParameters))) {
+          if (typeof params.jsonQuery !== 'string' || !params.jsonQuery.trim() || isN8nExpressionString(params.jsonQuery)) {
             hasDynamicOrUnsupportedQuery = true;
+          } else {
+            try {
+              const parsedQuery: unknown = JSON.parse(params.jsonQuery);
+              if (!isRecord(parsedQuery)) {
+                hasDynamicOrUnsupportedQuery = true;
+              } else {
+                for (const [qName, rawQVal] of Object.entries(parsedQuery)) {
+                  if (FORBIDDEN_KEYS.has(qName) || isN8nExpressionString(qName) || isN8nExpressionString(rawQVal)) {
+                    hasDynamicOrUnsupportedQuery = true;
+                    continue;
+                  }
+                  if (isSensitiveKey(qName) || scanRawSecrets(rawQVal).length > 0) {
+                    strippedCredentials += 1;
+                    warnings.push({
+                      nodeName: rawNode.name,
+                      nodeId,
+                      code: 'N8N_HTTP_SENSITIVE_FIELD_STRIPPED',
+                      message: `Stripped sensitive HTTP query param "${qName}" on "${rawNode.name}".`,
+                    });
+                    continue;
+                  }
+                  if (typeof rawQVal === 'string' || (typeof rawQVal === 'number' && Number.isFinite(rawQVal)) || typeof rawQVal === 'boolean') {
+                    staticQueryEntries.push([qName, String(rawQVal)]);
+                  } else {
+                    hasDynamicOrUnsupportedQuery = true;
+                  }
+                }
+              }
+            } catch {
+              hasDynamicOrUnsupportedQuery = true;
+            }
           }
+        } else if (isRecord(params.queryParameters) && Array.isArray(params.queryParameters.parameters)) {
+          for (const entry of params.queryParameters.parameters) {
+            if (!isRecord(entry) || typeof entry.name !== 'string') {
+              hasDynamicOrUnsupportedQuery = true;
+              continue;
+            }
+            const qName = entry.name.trim();
+            if (!qName || FORBIDDEN_KEYS.has(qName)) continue;
+            if (isN8nExpressionString(qName) || isN8nExpressionString(entry.value)) {
+              hasDynamicOrUnsupportedQuery = true;
+              continue;
+            }
+            const qVal = entry.value;
+            if (isSensitiveKey(qName) || scanRawSecrets(qVal).length > 0) {
+              strippedCredentials += 1;
+              warnings.push({
+                nodeName: rawNode.name,
+                nodeId,
+                code: 'N8N_HTTP_SENSITIVE_FIELD_STRIPPED',
+                message: `Stripped sensitive HTTP query param "${qName}" on "${rawNode.name}".`,
+              });
+              continue;
+            }
+            if (typeof qVal === 'string' || (typeof qVal === 'number' && Number.isFinite(qVal)) || typeof qVal === 'boolean') {
+              staticQueryEntries.push([qName, String(qVal)]);
+            } else if (qVal !== undefined) {
+              hasDynamicOrUnsupportedQuery = true;
+            }
+          }
+        } else {
+          hasDynamicOrUnsupportedQuery = true;
         }
         if (hasDynamicOrUnsupportedQuery || (staticQueryEntries.length > 0 && typeof url !== 'string')) {
           pushImportError(
             'N8N_HTTP_QUERY_UNSUPPORTED',
             `$.nodes.${nodeId}.url`,
-            `HTTP request "${rawNode.name}" uses dynamic query parameters or a dynamic URL with query parameters; inline query parameters into the URL expression.`,
+            `HTTP request "${rawNode.name}" uses dynamic or unsupported query parameters; inline query parameters into the URL expression.`,
             rawNode.name,
             nodeId,
           );
@@ -1145,9 +1437,10 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         sideEffects: isReadOnly ? 'none' : 'non_idempotent',
         ...(!isReadOnly
           ? {
-              idempotencyKey: {
-                $expr: `concat('${slug}:${nodeId}:', coalesce(trigger.deliveryId, trigger.event_id, trigger.submissionId, trigger.messageId, trigger.executionId, trigger.id))`,
-              },
+              idempotencyKey:
+                promotedIdempotencyKey ?? {
+                  $expr: `concat('${slug}:${nodeId}:', coalesce(trigger.deliveryId, trigger.event_id, trigger.submissionId, trigger.messageId, trigger.executionId, trigger.id, trigger.payload.MessageID, trigger.payload.id, trigger.receivedAt))`,
+                },
             }
           : {}),
       };
@@ -1184,112 +1477,23 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       };
     } else if (lower === 'n8n-nodes-base.aggregate' || lower === 'n8n-nodes-base.summarize') {
       const aggregateInput = { $expr: resolveDataSourceBase(nodeId) };
-      let builtAggregate: RecordValue | null = null;
-      let unsupportedReason: string | null = null;
-
-      if (lower === 'n8n-nodes-base.aggregate') {
-        const mode = typeof params.aggregate === 'string' ? params.aggregate : 'aggregateAllItemData';
-        if (mode === 'aggregateAllItemData') {
-          builtAggregate = { id: nodeId, type: 'aggregate', title: rawNode.name, input: aggregateInput, op: 'collect' };
-        } else if (mode === 'aggregateIndividualFields') {
-          const list = isRecord(params.fieldsToAggregate) && Array.isArray(params.fieldsToAggregate.fieldToAggregate)
-            ? params.fieldsToAggregate.fieldToAggregate.filter(isRecord)
-            : [];
-          if (list.length === 1 && typeof list[0]!.fieldToAggregate === 'string') {
-            const safeField = toSafePathSegments(list[0]!.fieldToAggregate);
-            if (safeField) {
-              builtAggregate = { id: nodeId, type: 'aggregate', title: rawNode.name, input: aggregateInput, op: 'collect', field: safeField };
-            } else {
-              unsupportedReason = `field "${list[0]!.fieldToAggregate}" is not a valid dot path`;
-            }
-          } else {
-            unsupportedReason = 'aggregateIndividualFields with multiple or missing fields';
-          }
-        } else {
-          unsupportedReason = `aggregate mode "${mode}"`;
-        }
-      } else {
-        const opMap: Readonly<Record<string, string>> = {
-          count: 'count',
-          sum: 'sum',
-          min: 'min',
-          max: 'max',
-          append: 'collect',
-        };
-        const rawVals = isRecord(params.fieldsToSummarize) && Array.isArray(params.fieldsToSummarize.values)
-          ? params.fieldsToSummarize.values.filter(isRecord)
-          : [];
-        const splitRaw = typeof params.fieldsToSplitBy === 'string' ? params.fieldsToSplitBy.trim() : '';
-        const splitFields = splitRaw ? splitRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
-        if (rawVals.length === 0) {
-          unsupportedReason = 'summarize node has no aggregations configured';
-        } else if (splitFields.length > 1) {
-          unsupportedReason = 'multi-field fieldsToSplitBy grouping';
-        } else {
-          const translatedSpecs: Array<{ key: string; spec: RecordValue }> = [];
-          for (let idx = 0; idx < rawVals.length; idx++) {
-            const item = rawVals[idx]!;
-            const rawOp = typeof item.aggregation === 'string' ? item.aggregation : '';
-            const mappedOp = opMap[rawOp];
-            if (!mappedOp) {
-              unsupportedReason = `summarize aggregation "${rawOp || 'unknown'}"`;
-              break;
-            }
-            const rawField = typeof item.field === 'string' && item.field.trim() ? item.field.trim() : '';
-            const safeField = rawField ? toSafePathSegments(rawField) : '';
-            if (rawField && !safeField) {
-              unsupportedReason = `field "${rawField}" is not a valid dot path`;
-              break;
-            }
-            const aggKey = safeField ? `${mappedOp}_${safeField.replace(/\./g, '_')}` : `${mappedOp}_${idx}`;
-            translatedSpecs.push({
-              key: aggKey,
-              spec: { op: mappedOp, ...(safeField ? { field: safeField } : {}) },
-            });
-          }
-          if (!unsupportedReason) {
-            if (splitFields.length === 1) {
-              const safeSplit = toSafePathSegments(splitFields[0]!);
-              if (!safeSplit) {
-                unsupportedReason = `split field "${splitFields[0]}" is not a valid dot path`;
-              } else {
-                const aggregations: RecordValue = {};
-                for (const entry of translatedSpecs) aggregations[entry.key] = entry.spec;
-                builtAggregate = {
-                  id: nodeId,
-                  type: 'aggregate',
-                  title: rawNode.name,
-                  input: aggregateInput,
-                  op: 'group_by',
-                  field: safeSplit,
-                  aggregations,
-                };
-              }
-            } else if (translatedSpecs.length === 1) {
-              builtAggregate = {
-                id: nodeId,
-                type: 'aggregate',
-                title: rawNode.name,
-                input: aggregateInput,
-                ...translatedSpecs[0]!.spec,
-              };
-            } else {
-              unsupportedReason = 'multiple summarize aggregations without fieldsToSplitBy';
-            }
-          }
-        }
-      }
-
-      if (builtAggregate) {
+      const plan = aggregatePlansById.get(nodeId) ?? planAggregateNode(lower, params);
+      if (plan.supported) {
         mappedNodes += 1;
-        converted = builtAggregate;
+        converted = {
+          id: nodeId,
+          type: 'aggregate',
+          title: rawNode.name,
+          input: aggregateInput,
+          ...plan.spec,
+        };
       } else {
         fallbackNodes += 1;
         warnings.push({
           nodeName: rawNode.name,
           nodeId,
           code: 'N8N_AGGREGATE_UNSUPPORTED',
-          message: `Node "${rawNode.name}" (${unsupportedReason ?? 'unsupported aggregate operation'}) converted to noop placeholder; implement with aggregate or code node in Studio.`,
+          message: `Node "${rawNode.name}" (${plan.reason}) converted to noop placeholder; implement with aggregate or code node in Studio.`,
         });
         converted = { id: nodeId, type: 'noop', title: rawNode.name };
       }

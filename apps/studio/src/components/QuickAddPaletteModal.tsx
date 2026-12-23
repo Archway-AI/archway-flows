@@ -16,6 +16,8 @@ export function QuickAddPaletteModal({ open, items, onSelect, onClose }: QuickAd
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
   const optionRefs = useRef<Array<HTMLLIElement | null>>([]);
 
   const matches = useMemo(() => filterNodePalette(items, query, 'All').slice(0, 40), [items, query]);
@@ -23,12 +25,20 @@ export function QuickAddPaletteModal({ open, items, onSelect, onClose }: QuickAd
 
   useEffect(() => {
     if (!open) return;
+    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setQuery('');
     setActiveIndex(0);
     const frame = requestAnimationFrame(() => {
       inputRef.current?.focus();
     });
-    return () => cancelAnimationFrame(frame);
+    return () => {
+      cancelAnimationFrame(frame);
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prev && prev.isConnected) {
+        prev.focus();
+      }
+    };
   }, [open]);
 
   useEffect(() => {
@@ -53,6 +63,27 @@ export function QuickAddPaletteModal({ open, items, onSelect, onClose }: QuickAd
       onClick={event => {
         if (event.target === event.currentTarget) onClose();
       }}
+      onKeyDown={event => {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          onClose();
+        } else if (event.key === 'Tab') {
+          const focusables = [inputRef.current, closeButtonRef.current].filter(
+            (el): el is HTMLInputElement | HTMLButtonElement => Boolean(el),
+          );
+          if (focusables.length >= 2) {
+            const first = focusables[0]!;
+            const last = focusables[focusables.length - 1]!;
+            if (event.shiftKey && document.activeElement === first) {
+              event.preventDefault();
+              last.focus();
+            } else if (!event.shiftKey && document.activeElement === last) {
+              event.preventDefault();
+              first.focus();
+            }
+          }
+        }
+      }}
     >
       <div className="studio-cmd-modal">
         <div className="studio-cmd-search">
@@ -73,10 +104,7 @@ export function QuickAddPaletteModal({ open, items, onSelect, onClose }: QuickAd
               setActiveIndex(0);
             }}
             onKeyDown={event => {
-              if (event.key === 'Escape') {
-                event.preventDefault();
-                onClose();
-              } else if (event.key === 'ArrowDown') {
+              if (event.key === 'ArrowDown') {
                 event.preventDefault();
                 if (matches.length > 0) setActiveIndex(idx => (idx + 1) % matches.length);
               } else if (event.key === 'ArrowUp') {
@@ -93,6 +121,7 @@ export function QuickAddPaletteModal({ open, items, onSelect, onClose }: QuickAd
             }}
           />
           <button
+            ref={closeButtonRef}
             type="button"
             className="studio-icon-button"
             aria-label="Close quick add"
@@ -110,27 +139,25 @@ export function QuickAddPaletteModal({ open, items, onSelect, onClose }: QuickAd
               ref={el => {
                 optionRefs.current[idx] = el;
               }}
+              className={`studio-cmd-item${idx === activeIndex ? ' is-active' : ''}`}
               role="option"
               aria-selected={idx === activeIndex}
+              tabIndex={-1}
+              onMouseDown={event => event.preventDefault()}
+              onMouseEnter={() => setActiveIndex(idx)}
+              onClick={() => {
+                onSelect(item);
+                onClose();
+              }}
             >
-              <button
-                type="button"
-                className={`studio-cmd-item${idx === activeIndex ? ' is-active' : ''}`}
-                onMouseEnter={() => setActiveIndex(idx)}
-                onClick={() => {
-                  onSelect(item);
-                  onClose();
-                }}
-              >
-                <div className="studio-cmd-item-copy">
-                  <strong>{item.title}</strong>
-                  <span className="studio-muted">
-                    {item.category}
-                    {item.toolName ? ` (${item.toolName})` : item.appSlug ? ` (${item.appSlug})` : ''}
-                  </span>
-                </div>
-                <Plus size={14} aria-hidden="true" />
-              </button>
+              <div className="studio-cmd-item-copy">
+                <strong>{item.title}</strong>
+                <span className="studio-muted">
+                  {item.category}
+                  {item.toolName ? ` (${item.toolName})` : item.appSlug ? ` (${item.appSlug})` : ''}
+                </span>
+              </div>
+              <Plus size={14} aria-hidden="true" />
             </li>
           ))}
           {matches.length === 0 && (

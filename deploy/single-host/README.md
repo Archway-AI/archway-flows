@@ -21,6 +21,8 @@ for svc in flows-api flows-worker flows-studio flows-backup; do
 done
 sudo install -d -o flows-worker -g flows-blobs -m 2750 /var/lib/archway-flows
 sudo install -d -o flows-worker -g flows-blobs -m 2770 /var/lib/archway-flows/blobs
+# Upgrading an existing host from 2750 tenant directories:
+# sudo chgrp -R flows-blobs /var/lib/archway-flows/blobs && sudo find /var/lib/archway-flows/blobs -type d -exec chmod 2770 {} +
 sudo install -d -o flows-backup -g flows-backup -m 0700 /var/backups/archway-flows
 sudo install -d -o root -g root -m 0755 /etc/archway-flows
 ```

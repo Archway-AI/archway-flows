@@ -5,13 +5,20 @@ import { useEffect, useRef, useState } from 'react';
 import type { StudioDataSource, StudioFlow, StudioNode } from '../lib/types';
 
 const MAX_UPLOAD_BLOB_BYTES = 5 * 1024 * 1024;
+const VALID_BLOB_DIGEST_RE = /^(?:[0-9a-f]{64}|[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$/;
 
 function extractBlobRefInfo(value: unknown): { sha256: string; bytes: number; storageKey: string } | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const raw = (value as Record<string, unknown>).$blobRef;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const ref = raw as Record<string, unknown>;
-  if (typeof ref.sha256 !== 'string' || typeof ref.bytes !== 'number' || typeof ref.storageKey !== 'string') {
+  if (
+    typeof ref.sha256 !== 'string' ||
+    !VALID_BLOB_DIGEST_RE.test(ref.sha256) ||
+    typeof ref.bytes !== 'number' ||
+    !Number.isFinite(ref.bytes) ||
+    typeof ref.storageKey !== 'string'
+  ) {
     return null;
   }
   return { sha256: ref.sha256, bytes: ref.bytes, storageKey: ref.storageKey };

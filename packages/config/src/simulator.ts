@@ -1233,6 +1233,9 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         }
         const priorLoop = context.loop;
         const iterationResults: unknown[] = [];
+        const singleStepInsideLoop = Boolean(
+          options.stopAfterNodeId && options.restrictToAncestorsByEntry?.has(node.id),
+        );
         try {
           for (const [index, item] of items.entries()) {
             context.loop = { item, index };
@@ -1242,6 +1245,9 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
             const iterOutcome = await walk(bodyEntryId, new Set(bodyRoots), undefined, bodyNodesMap, bodyEdgesList);
             if (stoppedAtTarget) {
               return { port: 'after_loop', output: null, usedPin: false, skippedWrite: false };
+            }
+            if (singleStepInsideLoop) {
+              break;
             }
             iterationResults.push(iterOutcome.value ?? null);
           }
@@ -1266,15 +1272,23 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       sortedBranchEntries: Array<[string, string[]]>,
       localNodes: Map<string, Node>,
       localEdges: Edge[],
+      targetInsideParallelBranches = false,
+      allowedBranchNodes?: ReadonlySet<string>,
     ): Promise<unknown> => {
       const mode = mergeNode.mode ?? mergeNode.strategy ?? mergeNode.mergeStrategy ?? 'wait_all_reachable';
       const requested = mergeNode.n ?? mergeNode.count;
       const validN = typeof requested === 'number' && Number.isInteger(requested) && requested > 0 ? requested : null;
-      const quorum: number | null = mode === 'first_completed' ? 1 : mode === 'n_of' ? validN : null;
-      if (mode === 'n_of' && strictKernelExpr && validN === null) {
+      const quorum: number | null = targetInsideParallelBranches
+        ? null
+        : mode === 'first_completed'
+          ? 1
+          : mode === 'n_of'
+            ? validN
+            : null;
+      if (!targetInsideParallelBranches && mode === 'n_of' && strictKernelExpr && validN === null) {
         throw new Error('INVALID_MERGE');
       }
-      if (mode === 'join_by_key' && mergeNode.joinKey === undefined) {
+      if (!targetInsideParallelBranches && mode === 'join_by_key' && mergeNode.joinKey === undefined) {
         throw new Error('INVALID_MERGE');
       }
 
@@ -1300,6 +1314,10 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           }
         }
         const [branchName, targets] = sortedBranchEntries[bIdx]!;
+        if (targetInsideParallelBranches && allowedBranchNodes && !targets.some(t => allowedBranchNodes.has(t))) {
+          skippedBranches.push(branchName);
+          continue;
+        }
         const branchSteps: RecordValue = Object.create(null) as RecordValue;
         for (const [stepId, stepVal] of Object.entries(baseStepsSnapshot)) {
           branchSteps[stepId] = stepVal;
@@ -1487,6 +1505,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
               return { reached: true, value: forkOutput };
             }
             targetNode = pair.mergeNode;
+            const targetInsideParallel = Boolean(allowedIds && !allowedIds.has(pair.mergeNode.id));
             try {
               const computed = await runParallelMerge(
                 entryId,
@@ -1494,11 +1513,13 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
                 pair.sortedBranchEntries,
                 localNodes,
                 localEdges,
+                targetInsideParallel,
+                allowedIds,
               );
               if (stoppedAtTarget) {
                 return { reached: true, value: null };
               }
-              if (allowedIds && !allowedIds.has(pair.mergeNode.id)) {
+              if (targetInsideParallel) {
                 return { reached: false, value: null };
               }
               const hasMergePin = Object.hasOwn(pins, pair.mergeNode.id);

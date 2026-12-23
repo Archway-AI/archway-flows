@@ -746,34 +746,40 @@ export function RunInspector({
               </div>
               <div className="studio-json-block">
                 <span className="studio-field-label">Output</span>
-                {Boolean(
-                  step.output &&
+                {(() => {
+                  const blobDigest =
+                    step.output &&
                     typeof step.output === 'object' &&
                     !Array.isArray(step.output) &&
                     Object.hasOwn(step.output, '$blobRef') &&
-                    typeof (step.output as { $blobRef?: { sha256?: unknown } }).$blobRef?.sha256 === 'string',
-                ) && (
+                    typeof (step.output as { $blobRef?: { sha256?: unknown } }).$blobRef?.sha256 === 'string'
+                      ? (step.output as { $blobRef: { sha256: string; bytes?: unknown } }).$blobRef
+                      : null;
+                  const validDigest =
+                    blobDigest && /^(?:[0-9a-f]{64}|[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$/.test(blobDigest.sha256)
+                      ? blobDigest
+                      : null;
+                  if (!validDigest) return null;
+                  return (
                     <div className="studio-blob-pill">
                       <span className="mono">
-                        $blobRef{' '}
-                        {((step.output as { $blobRef: { sha256: string; bytes?: number } }).$blobRef.sha256).slice(0, 12)}…
-                        {typeof (step.output as { $blobRef: { bytes?: number } }).$blobRef.bytes === 'number'
-                          ? ` (${(step.output as { $blobRef: { bytes: number } }).$blobRef.bytes} B)`
+                        $blobRef {validDigest.sha256.slice(0, 12)}…
+                        {typeof validDigest.bytes === 'number' && Number.isFinite(validDigest.bytes)
+                          ? ` (${validDigest.bytes} B)`
                           : ''}
                       </span>
                       {dataSource.blobDownloadUrl && (
                         <a
                           className="studio-button"
-                          href={dataSource.blobDownloadUrl(
-                            (step.output as { $blobRef: { sha256: string } }).$blobRef.sha256,
-                          )}
-                          download={`${(step.output as { $blobRef: { sha256: string } }).$blobRef.sha256}.blob`}
+                          href={dataSource.blobDownloadUrl(validDigest.sha256)}
+                          download={`${validDigest.sha256}.blob`}
                         >
                           Download blob
                         </a>
                       )}
                     </div>
-                  )}
+                  );
+                })()}
                 {step.outputTruncated && step.output === undefined ? (
                   <p className="studio-muted">Output omitted (exceeds size limit).</p>
                 ) : (
