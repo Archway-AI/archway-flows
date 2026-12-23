@@ -72,8 +72,8 @@ make no production calls.
   disabled.
 * Keep `flows-runtime-batch-v1`, `flows-bounded-local-reads-v1`,
   `flows-default-local-reads-v1`, `flows-local-code-v1`,
-  `flows-local-http-read-v1`, and `flows-local-task-budget-v1` until older
-  histories drain. Replay recomputes inline results and checks their size to
+  `flows-local-http-read-v1`, `flows-local-task-budget-v1`, and
+  `flows-local-timeout-error-v1` until older histories drain. Replay recomputes inline results and checks their size to
   decide whether to schedule blob storage. Any change to inline `flows_data`
   behavior or `DEFAULT_EXTERNALIZE_THRESHOLD_BYTES` requires a new Temporal
   patch ID and must preserve the old behavior during replay.

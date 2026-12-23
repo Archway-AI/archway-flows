@@ -269,11 +269,14 @@ fn local_activity_error_decoder_requires_patch_for_unwrapped_failures() {
     .unwrap();
     let mut step = Step::new(&input, "n1", WorkflowCancellationToken::new());
     // Unpatched replay preserves pre-change ACTIVITY_FAILED classification.
-    assert_eq!(step.decode_activity_error(&err, false), "ACTIVITY_FAILED");
+    assert_eq!(
+        step.decode_activity_error(&err, false, false),
+        "ACTIVITY_FAILED"
+    );
     assert_eq!(step.receipt_id, None);
     // Patched local activity decoding extracts exact error code and receipt id.
     assert_eq!(
-        step.decode_activity_error(&err, true),
+        step.decode_activity_error(&err, true, false),
         "SANDBOX_OUT_OF_FUEL"
     );
     assert_eq!(step.receipt_id.as_deref(), Some("rcpt_local_1"));
@@ -412,14 +415,22 @@ fn local_timeout_failure_preserves_timeout_code_and_budget_checkpoints_task() {
     .unwrap();
     let mut step = Step::new(&input, "http1", WorkflowCancellationToken::new());
     assert!(is_timeout_failure(&err));
-    assert_eq!(step.decode_activity_error(&err, true), "TIMEOUT");
+    assert_eq!(
+        step.decode_activity_error(&err, true, false),
+        "ACTIVITY_FAILED"
+    );
+    assert_eq!(step.decode_activity_error(&err, false, true), "TIMEOUT");
 
     let mut flow = FlowRun::default();
-    assert!(flow.can_run_local_activity());
-    for _ in 0..17 {
-        flow.record_local_activity_bytes(64 * 1024);
+    let mut reserved = 0usize;
+    while flow.try_reserve_local_activity().is_some() {
+        reserved += 1;
     }
-    assert!(!flow.can_run_local_activity());
+    assert_eq!(reserved, 15);
+    assert!(!flow.can_reserve_local_activity());
     flow.mark_workflow_task_yield();
-    assert!(flow.can_run_local_activity());
+    assert!(flow.can_reserve_local_activity());
+    let epoch = flow.try_reserve_local_activity().unwrap();
+    flow.reconcile_local_activity_bytes(epoch, 1024);
+    assert!(flow.can_reserve_local_activity());
 }

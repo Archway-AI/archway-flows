@@ -189,7 +189,8 @@ impl<W: State> Execution<'_, W> {
         } else {
             100
         };
-        let response = WebhookResponse::evaluate(config, data, min_status)?;
+        let response =
+            sanitize_webhook_response(WebhookResponse::evaluate(config, data, min_status)?);
         let mut output = json!(response);
         let first = self.ctx.state_mut(|state| {
             let slot = &mut state.flow_mut().webhook_response;

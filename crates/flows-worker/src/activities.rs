@@ -109,7 +109,7 @@ pub struct FlowActivities {
     pub connector_rate_limiter: ConnectorRateLimiter,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ToolCall {
     pub org_id: String,
     pub connect_profile_slug: String,

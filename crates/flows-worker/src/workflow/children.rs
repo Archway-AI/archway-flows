@@ -982,6 +982,10 @@ impl<W: State> Execution<'_, W> {
                         })
                     })
                     .collect::<StepResult<Vec<_>>>()?;
+                if !wave.is_empty() {
+                    self.ctx
+                        .state_mut(|s| s.flow_mut().mark_workflow_task_yield());
+                }
                 let outputs = join_all(wave).await;
                 for code in [
                     "LEDGER_COMPLETION_UNCONFIRMED",
@@ -1107,6 +1111,8 @@ impl<W: State> Execution<'_, W> {
             input.record_steps = Some(true);
         }
         let opts = child_options(id.clone(), &self.cancel, wait, detached_consent);
+        self.ctx
+            .state_mut(|s| s.flow_mut().mark_workflow_task_yield());
         let child_uses_v2 = parent_strict_http
             && (track_subflow_http_keys
                 || definition_requires_v2_worker(&input.definition, &input.subflows));

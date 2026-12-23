@@ -347,6 +347,8 @@ impl FlowRunInput {
 
 const MAX_LOCAL_TASK_BYTES: usize = 1024 * 1024;
 const LOCAL_ACTIVITY_MARKER_OVERHEAD_BYTES: usize = 256;
+const MAX_LOCAL_RESULT_RESERVATION: usize =
+    flows_data::DEFAULT_EXTERNALIZE_THRESHOLD_BYTES + LOCAL_ACTIVITY_MARKER_OVERHEAD_BYTES;
 
 #[workflow]
 #[derive(Default)]
@@ -360,6 +362,7 @@ pub struct FlowRun {
     webhook_response: Option<WebhookResponse>,
     webhook_response_pending_commit: bool,
     local_task_bytes: usize,
+    local_task_epoch: u64,
     events: wait::EventInbox,
     inboxes: BTreeMap<String, approval::Inbox>,
     approvals: BTreeMap<String, approval::ApprovedWarrant>,
@@ -373,20 +376,39 @@ pub struct FlowRun {
 }
 
 impl FlowRun {
-    pub(super) fn can_run_local_activity(&self) -> bool {
-        !self.webhook_response_pending_commit && self.local_task_bytes < MAX_LOCAL_TASK_BYTES
+    pub(super) fn can_reserve_local_activity(&self) -> bool {
+        !self.webhook_response_pending_commit
+            && self
+                .local_task_bytes
+                .saturating_add(MAX_LOCAL_RESULT_RESERVATION)
+                <= MAX_LOCAL_TASK_BYTES
     }
 
-    pub(super) fn record_local_activity_bytes(&mut self, payload_bytes: usize) {
+    pub(super) fn try_reserve_local_activity(&mut self) -> Option<u64> {
+        if !self.can_reserve_local_activity() {
+            return None;
+        }
         self.local_task_bytes = self
             .local_task_bytes
-            .saturating_add(payload_bytes)
+            .saturating_add(MAX_LOCAL_RESULT_RESERVATION);
+        Some(self.local_task_epoch)
+    }
+
+    pub(super) fn reconcile_local_activity_bytes(&mut self, epoch: u64, payload_bytes: usize) {
+        if self.local_task_epoch != epoch {
+            return;
+        }
+        let actual = payload_bytes
+            .min(flows_data::DEFAULT_EXTERNALIZE_THRESHOLD_BYTES)
             .saturating_add(LOCAL_ACTIVITY_MARKER_OVERHEAD_BYTES);
+        let refund = MAX_LOCAL_RESULT_RESERVATION.saturating_sub(actual);
+        self.local_task_bytes = self.local_task_bytes.saturating_sub(refund);
     }
 
     pub(super) fn mark_workflow_task_yield(&mut self) {
         self.local_task_bytes = 0;
         self.webhook_response_pending_commit = false;
+        self.local_task_epoch = self.local_task_epoch.wrapping_add(1);
     }
 }
 
@@ -1078,7 +1100,7 @@ async fn run_flow<W: State>(ctx: &mut WorkflowContext<W>) -> WorkflowResult<Valu
     }
     let mut result = json!({"status":"succeeded","output":output});
     if let Some(webhook_response) = ctx.state(|s| s.flow().webhook_response.clone()) {
-        result["webhookResponse"] = json!(webhook::sanitize_webhook_response(webhook_response));
+        result["webhookResponse"] = json!(webhook_response);
     }
     Ok(result)
 }

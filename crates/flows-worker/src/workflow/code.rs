@@ -1,6 +1,6 @@
 use super::{
     Execution, Output, State, Step, StepResult,
-    step::{local_activity_timeout, record_local_payload, within_local_read_limits},
+    step::{local_activity_timeout, reconcile_local_payload, within_local_read_limits},
     template,
 };
 use crate::activities::{FlowActivities, SandboxRunInput};
@@ -154,8 +154,11 @@ impl<W: State> Execution<'_, W> {
         options.cancellation_token = Some(step.cancel.clone());
         let local_timeout = local_activity_timeout(self.run, LOCAL_CODE_ACTIVITY_TIMEOUT);
         if eligible_local_code(node, &request, local_timeout, &options)
-            && self.ctx.state(|s| s.flow().can_run_local_activity())
+            && self.ctx.state(|s| s.flow().can_reserve_local_activity())
             && self.ctx.patched(LOCAL_CODE_V1_PATCH)
+            && let Some(epoch) = self
+                .ctx
+                .state_mut(|s| s.flow_mut().try_reserve_local_activity())
         {
             let local = LocalActivityOptions::builder()
                 .start_to_close_timeout(local_timeout)
@@ -169,10 +172,12 @@ impl<W: State> Execution<'_, W> {
                 .await
             {
                 Ok(value) => {
-                    record_local_payload(self.ctx, &value)?;
+                    reconcile_local_payload(self.ctx, epoch, &value)?;
                     return Ok(Output::out(value));
                 }
                 Err(e) => {
+                    self.ctx
+                        .state_mut(|s| s.flow_mut().reconcile_local_activity_bytes(epoch, 0));
                     if step.cancel.is_cancelled() {
                         return Err("CANCELLED");
                     }

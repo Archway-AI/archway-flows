@@ -213,19 +213,6 @@ impl<'a, W: State> Execution<'a, W> {
                 (node, self.execute(node, data, &mut step).await)
             };
 
-            if matches!(
-                node.kind,
-                NodeKind::Wait { .. }
-                    | NodeKind::HoldUntil { .. }
-                    | NodeKind::Approval { .. }
-                    | NodeKind::Agent { .. }
-                    | NodeKind::Cli { .. }
-                    | NodeKind::ForEach { .. }
-                    | NodeKind::Subflow(_)
-            ) {
-                self.ctx
-                    .state_mut(|s| s.flow_mut().mark_workflow_task_yield());
-            }
             let (output, error) = self.resolve_result(node, &mut step, result).await?;
             let Output { port, value } = output;
             let mut activate = |port: &str| {

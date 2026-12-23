@@ -275,6 +275,8 @@ impl<W: State> Execution<'_, W> {
         let mut options = self.run.options(Some(node));
         options.cancellation_token = Some(step.cancel.clone());
         self.ctx
+            .state_mut(|s| s.flow_mut().mark_workflow_task_yield());
+        self.ctx
             .execute_activity(FlowActivities::shape_data, request, options)
             .await
             .map(Output::out)

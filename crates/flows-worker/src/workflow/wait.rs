@@ -137,6 +137,7 @@ pub(super) async fn delay(
         let timer = TimerOptions::builder(delay)
             .cancellation_token(step.cancel.clone())
             .build();
+        ctx.state_mut(|s| s.flow_mut().mark_workflow_task_yield());
         if ctx.timer(timer).await == TimerResult::Cancelled {
             return Err("CANCELLED");
         }
@@ -193,6 +194,7 @@ async fn wait_for_matching_event(
         let options = WaitConditionOptions::builder()
             .cancellation_token(cancel.clone())
             .build();
+        ctx.state_mut(|s| s.flow_mut().mark_workflow_task_yield());
         ctx.wait_condition_with_options(
             |state| {
                 state

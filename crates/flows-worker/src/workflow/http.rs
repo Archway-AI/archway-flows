@@ -1,7 +1,7 @@
 use super::{
     Execution, Output, State, Step, StepResult,
     step::{
-        LOCAL_READ_TIMEOUT, idempotency_key, local_activity_timeout, record_local_payload,
+        LOCAL_READ_TIMEOUT, idempotency_key, local_activity_timeout, reconcile_local_payload,
         within_local_read_limits,
     },
     template,
@@ -320,8 +320,11 @@ impl<W: State> Execution<'_, W> {
                 }));
         let local_timeout = local_activity_timeout(self.run, LOCAL_READ_TIMEOUT);
         if eligible_local_http_read(node, &request, local_timeout, &options)
-            && self.ctx.state(|s| s.flow().can_run_local_activity())
+            && self.ctx.state(|s| s.flow().can_reserve_local_activity())
             && self.ctx.patched(LOCAL_HTTP_READ_V1_PATCH)
+            && let Some(epoch) = self
+                .ctx
+                .state_mut(|s| s.flow_mut().try_reserve_local_activity())
         {
             let local = LocalActivityOptions::builder()
                 .start_to_close_timeout(local_timeout)
@@ -340,10 +343,12 @@ impl<W: State> Execution<'_, W> {
             };
             match result {
                 Ok(value) => {
-                    record_local_payload(self.ctx, &value)?;
+                    reconcile_local_payload(self.ctx, epoch, &value)?;
                     return Ok(Output::out(value));
                 }
                 Err(e) => {
+                    self.ctx
+                        .state_mut(|s| s.flow_mut().reconcile_local_activity_bytes(epoch, 0));
                     if step.cancel.is_cancelled() {
                         return Err("CANCELLED");
                     }
