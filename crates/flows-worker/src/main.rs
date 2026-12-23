@@ -6,6 +6,7 @@ use flows_worker::{
     connect::{ConnectEndpoint, ConnectEndpointResolver},
     control_plane::{ControlPlaneClient, ControlPlaneDedupeStore},
     secrets::{BoundSecret, BoundSecretSource, normalize_allowed_hosts},
+    shadow::ShadowSink,
 };
 use serde::Deserialize;
 use tracing_subscriber::EnvFilter;
@@ -213,6 +214,28 @@ fn configure_dedupe_store(
     Ok(())
 }
 
+fn configure_shadow_sink(
+    services: &mut WorkerServices,
+    shadow_mode_raw: Option<&str>,
+    shadow_sink_url_raw: Option<&str>,
+) -> Result<(), Error> {
+    let mode_flag = shadow_mode_raw.is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    });
+    let sink_url = shadow_sink_url_raw
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if !mode_flag && sink_url.is_none() {
+        return Ok(());
+    }
+    services.shadow_sink = Some(ShadowSink::new(sink_url)?);
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Error> {
     flows_worker::init_crypto_provider();
@@ -288,6 +311,17 @@ async fn main() -> Result<(), Error> {
         env::var("ARCHWAY_FLOWS_ALLOW_IN_MEMORY_DEDUPE").as_deref() == Ok("1"),
         single_tenant_dev,
     )?;
+    configure_shadow_sink(
+        &mut services,
+        env::var("ARCHWAY_FLOWS_SHADOW_MODE").as_deref().ok(),
+        env::var("ARCHWAY_FLOWS_SHADOW_SINK_URL").as_deref().ok(),
+    )?;
+    if let Some(sink) = &services.shadow_sink {
+        tracing::info!(
+            sink_url = sink.sink_url().unwrap_or("local-log-only"),
+            "Flows worker shadow-sink mode enabled; mutating HTTP and Connect steps will be intercepted"
+        );
+    }
     let config = WorkerConfig {
         services,
         temporal_address: setting("TEMPORAL_ADDRESS", "127.0.0.1:7233"),
@@ -429,5 +463,27 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn shadow_sink_activates_on_flag_or_url_and_validates_sink_url() {
+        flows_worker::init_crypto_provider();
+        let mut off = WorkerServices::default();
+        configure_shadow_sink(&mut off, None, None).unwrap();
+        assert!(off.shadow_sink.is_none());
+
+        let mut by_flag = WorkerServices::default();
+        configure_shadow_sink(&mut by_flag, Some("1"), None).unwrap();
+        assert!(by_flag.shadow_sink.is_some());
+
+        let mut by_url = WorkerServices::default();
+        configure_shadow_sink(&mut by_url, None, Some("http://127.0.0.1:8080/")).unwrap();
+        assert_eq!(
+            by_url.shadow_sink.as_ref().and_then(|s| s.sink_url()),
+            Some("http://127.0.0.1:8080")
+        );
+
+        let mut bad = WorkerServices::default();
+        assert!(configure_shadow_sink(&mut bad, Some("1"), Some("ftp://bad.test")).is_err());
     }
 }

@@ -224,6 +224,9 @@ pub(super) fn prepare_request_with_identity(
         idempotency_dedupe_key: None,
         idempotency_dedupe_owner: None,
         idempotency_dedupe_deadline_ms: None,
+        flow_slug: None,
+        run_id: None,
+        step_id: None,
     })
 }
 
@@ -294,6 +297,9 @@ impl<W: State> Execution<'_, W> {
             ]));
         }
         step.input = json!(request);
+        request.flow_slug = Some(self.run.flow_slug.clone());
+        request.run_id = Some(self.run.run_record_id.clone());
+        request.step_id = Some(node.id.clone());
         let mut options = self.run.options(Some(node));
         if let Some(remaining) = remaining_dedupe_window {
             let start_to_close = self.run.timeout().min(remaining);

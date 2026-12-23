@@ -7,7 +7,12 @@ import { assertNoSelfApprovalInArgs, isSelfApprovalForbidden, validateWarrant, t
 import { sanitizeTelemetryAttributes, sanitizeTelemetryString, type OtelSpan, type OtelSpanExporter } from './otel.js';
 import { assertSafeObject, raceAbort } from './util.js';
 export interface AgentRunRequest { orgId: string; connectProfileSlug: string; instructions: string; input?: unknown; allowedTools: string[]; maxSteps: number; timeoutMs: number; maxTotalTokens?: number; outputSchema: JsonSchema; allowGovernedWrites?: boolean; warrant?: AgentWarrant; schemaHashes?: Record<string, string>; maxToolOutputBytes?: number; preloadToolSchemas?: boolean; toolResultSecretPolicy?: 'redact' | 'fail_closed'; model?: string; workflowId?: string; nodeId?: string; maxOutputTokens?: number; maxToolCallsPerTurn?: number; temperature?: number }
-export interface AgentWorkerDeps { provider: AgentModelProvider; toolExecutor: AgentToolExecutor; otelExporter?: OtelSpanExporter }
+export interface AgentWorkerDeps { provider: AgentModelProvider; toolExecutor: AgentToolExecutor; otelExporter?: OtelSpanExporter; shadowMode?: boolean }
+export function isFlowsShadowModeEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const mode = (env.ARCHWAY_FLOWS_SHADOW_MODE ?? '').trim().toLowerCase();
+  if (mode === '1' || mode === 'true' || mode === 'yes') return true;
+  return Boolean(env.ARCHWAY_FLOWS_SHADOW_SINK_URL?.trim());
+}
 export interface AgentToolAuditEntry { step: number; tool: string; ok: boolean; errorCode?: AgentErrorCode; durationMs: number }
 export interface AgentUsage { steps: number; inputTokens: number; outputTokens: number; durationMs: number }
 export type AgentRunResult = { ok: true; output: unknown; usage: AgentUsage; toolAudit: AgentToolAuditEntry[]; traceId: string } | { ok: false; code: AgentErrorCode; message: string; usage: AgentUsage; toolAudit: AgentToolAuditEntry[]; traceId: string };
@@ -32,14 +37,17 @@ export async function runBoundedAgent(request: AgentRunRequest, deps: AgentWorke
     if (scanRawSecrets(allowedTools).length || scanRawSecrets(request.instructions).length || scanRawSecrets(request.input).length) throw new AgentError('AGENT_SECRET_DETECTED', 'Request contains a secret');
     if (request.input !== undefined) { try { canonicalizeJson(request.input); } catch { bad(); } if (!assertSafeObject(request.input)) bad(); }
     if (request.maxToolCallsPerTurn !== undefined && !validInt(request.maxToolCallsPerTurn, 1, 16)) bad();
-    if (request.allowGovernedWrites) validateWarrant(request.warrant, request.orgId);
+    const shadowMode = deps.shadowMode ?? isFlowsShadowModeEnabled();
+    const effectiveAllowGovernedWrites = shadowMode ? false : request.allowGovernedWrites === true;
+    const effectiveWarrant = effectiveAllowGovernedWrites ? request.warrant : undefined;
+    if (effectiveAllowGovernedWrites) validateWarrant(effectiveWarrant, request.orgId);
     const consumedActionIds = new Set<string>();
-    const ctx: AgentToolContext = { consumedActionIds, orgId: request.orgId, connectProfileSlug: request.connectProfileSlug, allowedTools, schemaHashes: request.schemaHashes, allowGovernedWrites: request.allowGovernedWrites, warrant: request.warrant, maxToolOutputBytes: request.maxToolOutputBytes, toolResultSecretPolicy: request.toolResultSecretPolicy };
+    const ctx: AgentToolContext = { consumedActionIds, orgId: request.orgId, connectProfileSlug: request.connectProfileSlug, allowedTools, schemaHashes: request.schemaHashes, allowGovernedWrites: effectiveAllowGovernedWrites, warrant: effectiveWarrant, maxToolOutputBytes: request.maxToolOutputBytes, toolResultSecretPolicy: request.toolResultSecretPolicy };
     timer = setTimeout(() => controller.abort(), request.timeoutMs);
     let tools: ModelToolDefinition[] = allowedTools.map(name => ({ name, parameters: { type: 'object', additionalProperties: true } }));
     const listed = request.preloadToolSchemas || request.allowGovernedWrites ? await raceAbort(deps.toolExecutor.listTools(ctx, controller.signal), controller.signal) : [];
     if (request.preloadToolSchemas) {
-      tools = listed.filter(t => allowedTools.includes(t.name) && !isSelfApprovalForbidden(t.name) && (request.allowGovernedWrites === true || (t.annotations?.readOnlyHint === true && t.annotations?.destructiveHint !== true)) && !scanRawSecrets(t).length && validateJsonSchema(t.inputSchema ?? { type: 'object' })).map(t => ({ name: t.name, description: t.description, parameters: t.inputSchema ?? { type: 'object' } }));
+      tools = listed.filter(t => allowedTools.includes(t.name) && !isSelfApprovalForbidden(t.name) && (effectiveAllowGovernedWrites === true || (t.annotations?.readOnlyHint === true && t.annotations?.destructiveHint !== true)) && !scanRawSecrets(t).length && validateJsonSchema(t.inputSchema ?? { type: 'object' })).map(t => ({ name: t.name, description: t.description, parameters: t.inputSchema ?? { type: 'object' } }));
     }
     const messages: ModelMessage[] = [{ role: 'system', content: request.instructions }, { role: 'user', content: JSON.stringify(request.input ?? null) }];
     let totalToolCalls = 0;
@@ -67,7 +75,7 @@ export async function runBoundedAgent(request: AgentRunRequest, deps: AgentWorke
       if (response.toolCalls?.length) {
         if (usage.steps >= request.maxSteps) throw new AgentError('AGENT_MAX_STEPS_EXCEEDED', 'Agent step limit exceeded');
         if (!Array.isArray(response.toolCalls) || response.toolCalls.length > (request.maxToolCallsPerTurn ?? 8) || totalToolCalls + response.toolCalls.length > Math.min(request.maxSteps * 4, 32)) throw new AgentError('AGENT_MODEL_ERROR', 'Tool call limit exceeded');
-        if (request.allowGovernedWrites && response.toolCalls.some(call => !listed.some(t => t.name === call.name))) throw new AgentError('AGENT_TOOL_NOT_ALLOWED', 'Tool not found');
+        if (effectiveAllowGovernedWrites && response.toolCalls.some(call => !listed.some(t => t.name === call.name))) throw new AgentError('AGENT_TOOL_NOT_ALLOWED', 'Tool not found');
         const writes = response.toolCalls.filter(call => { const d = listed.find(t => t.name === call.name); return !!d && (d.annotations?.readOnlyHint !== true || d.annotations?.destructiveHint === true); });
         if (writes.length && response.toolCalls.length !== 1) throw new AgentError('AGENT_TOOL_NOT_READ_ONLY', 'Governed write must be the only tool call');
         totalToolCalls += response.toolCalls.length;
@@ -82,12 +90,13 @@ export async function runBoundedAgent(request: AgentRunRequest, deps: AgentWorke
             if (!allowedTools.includes(call.name)) throw new AgentError('AGENT_TOOL_NOT_ALLOWED', 'Tool is not allowed');
             if (!isObject(call.arguments) || !assertSafeObject(call.arguments) || scanRawSecrets(call.arguments).length) throw new AgentError('AGENT_SECRET_DETECTED', 'Tool arguments rejected');
             if (write) {
-              validateWarrant(request.warrant, request.orgId, call.name);
+              if (!effectiveAllowGovernedWrites) throw new AgentError('AGENT_TOOL_NOT_READ_ONLY', 'Governed writes are disabled in shadow mode');
+              validateWarrant(effectiveWarrant, request.orgId, call.name);
               if (!ctx.schemaHashes?.[call.name] || consumedActionIds.size) throw new AgentError('AGENT_TOOL_NOT_READ_ONLY', 'Governed write rejected');
               try { if (computeToolDigest(listed.find(t => t.name === call.name)!) !== ctx.schemaHashes[call.name]) throw new Error('mismatch'); } catch { throw new AgentError('AGENT_TOOL_NOT_ALLOWED', 'Tool digest mismatch'); }
             }
             let result;
-            try { result = await raceAbort(deps.toolExecutor.callTool(ctx, call, controller.signal), controller.signal); } finally { if (write && request.warrant) consumedActionIds.add(request.warrant.actionId); }
+            try { result = await raceAbort(deps.toolExecutor.callTool(ctx, call, controller.signal), controller.signal); } finally { if (write && effectiveWarrant) consumedActionIds.add(effectiveWarrant.actionId); }
             if (!isObject(result) || !assertSafeObject(result) || typeof result.content !== 'string') throw new AgentError('AGENT_MODEL_ERROR', 'Invalid tool result');
             if (scanRawSecrets(result).length) throw new AgentError('AGENT_SECRET_DETECTED', 'Tool result rejected');
             if (write && result.isError === true) throw new AgentError('AGENT_MODEL_ERROR', 'Governed write tool returned error');

@@ -24,6 +24,9 @@ fn governed() -> GovernedCall {
             idempotency_key: None,
             read_only: false,
             enforce_classification: None,
+            flow_slug: None,
+            run_id: None,
+            step_id: None,
         },
     }
 }

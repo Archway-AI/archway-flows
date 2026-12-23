@@ -37,6 +37,12 @@ pub struct HttpInput {
     pub idempotency_dedupe_owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_dedupe_deadline_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
 }
 
 fn http_error(error: HttpError) -> ActivityError {
@@ -261,6 +267,9 @@ mod tests {
             idempotency_dedupe_key: None,
             idempotency_dedupe_owner: None,
             idempotency_dedupe_deadline_ms: None,
+            flow_slug: None,
+            run_id: None,
+            step_id: None,
         };
         assert!(make(Some("primary")).validate_connect_profiles().is_ok());
         for bad in [None, Some("other")] {
@@ -379,6 +388,9 @@ mod tests {
             idempotency_dedupe_key: None,
             idempotency_dedupe_owner: None,
             idempotency_dedupe_deadline_ms: None,
+            flow_slug: None,
+            run_id: None,
+            step_id: None,
         };
         let blobs = InMemoryBlobStore::new();
         let output = input.execute(&client, &blobs).await.unwrap();
