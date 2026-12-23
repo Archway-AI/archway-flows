@@ -494,6 +494,7 @@ export function FlowsStudioWorkspace({
         .catch(() => {})
         .then(async () => {
           await dataSource.setPinData?.(slug, nodeId, snapshot);
+          if (latestFlowRef.current.slug !== slug) return;
           if (snapshot === null) {
             delete serverPinsRef.current[nodeId];
           } else {
@@ -566,7 +567,8 @@ export function FlowsStudioWorkspace({
       if (!dataSource.setPinData) return;
       await awaitPendingPinWrites();
       const latest = latestFlowRef.current;
-      const rawLatestPins = latest.slug === targetFlow.slug ? (latest.pinData ?? {}) : (targetFlow.pinData ?? {});
+      if (latest.slug !== targetFlow.slug) return;
+      const rawLatestPins = latest.pinData ?? {};
       const latestPins: Record<string, unknown> = {};
       for (const [nodeId, value] of Object.entries(rawLatestPins)) {
         if (suppressedNodeIds?.has(nodeId)) continue;
@@ -597,6 +599,7 @@ export function FlowsStudioWorkspace({
       }
       if (tasks.length > 0) {
         await Promise.all(tasks);
+        if (latestFlowRef.current.slug !== targetFlow.slug) return;
         observedRequestSeqRef.current += 1;
         setServerObservedSchemas(null);
         setDryRun(null);
