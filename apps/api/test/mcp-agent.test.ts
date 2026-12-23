@@ -1451,7 +1451,7 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
   assert.equal(expiredPending.result.structuredContent.run.status, 'failed');
   assert.equal(expiredPending.result.structuredContent.run.error_summary, 'output_validation_incomplete');
 
-  const postStep = async (runId: string, runStatus: 'running' | 'waiting_approval' | 'succeeded') => {
+  const postStepOn = async (targetApp: typeof app, runId: string, runStatus: 'running' | 'waiting_approval' | 'succeeded' | 'failed') => {
     const p = `/internal/runs/${runId}/steps`;
     const b = JSON.stringify({
       org_id: orgA,
@@ -1459,16 +1459,18 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
       temporal_run_id: `trun_rec_${runId}`,
       node_id: runStatus === 'waiting_approval' ? 'gate' : 'done',
       attempt: 1,
-      status: runStatus === 'succeeded' ? 'succeeded' : runStatus === 'waiting_approval' ? 'waiting_approval' : 'running',
+      status: runStatus === 'succeeded' ? 'succeeded' : runStatus === 'waiting_approval' ? 'waiting_approval' : runStatus === 'failed' ? 'failed' : 'running',
       run_status: runStatus,
     });
     const s = signInternalRequest('POST', p, Buffer.from(b), internalSecret, Math.floor(Date.now() / 1000));
-    await app.request(p, {
+    await targetApp.request(p, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-archway-org-id': orgA, 'x-archway-internal-signature': s },
       body: b,
     });
   };
+  const postStep = (runId: string, runStatus: 'running' | 'waiting_approval' | 'succeeded' | 'failed') =>
+    postStepOn(app, runId, runStatus);
   for (const bridgeStatus of [502, 504] as const) {
     let trigRunId = '';
     nextSyncError = async req => {
@@ -1582,7 +1584,7 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
   nextSyncStatus = 'waiting_approval';
   nextSyncOutput = { warrantId: 'war_schema_trig' };
   nextSyncError = async req => {
-    await postStep(req.runRecordId!, 'waiting_approval');
+    await postStepOn(secondInstanceApp, req.runRecordId!, 'waiting_approval');
   };
   const schemaApprTrig = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
     name: 'archway_flows_trigger_run',
@@ -1599,6 +1601,9 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
   assert.equal(schemaApprTrigAfter.body.result.structuredContent.run.status, 'failed');
   assert.equal(schemaApprTrigAfter.body.result.structuredContent.run.error_summary, 'output_validation_incomplete');
 
+  nextSyncError = async req => {
+    await postStepOn(secondInstanceApp, req.runRecordId!, 'waiting_approval');
+  };
   const schemaApprDirect = await rpc('/v1/mcp', tokEditorA, 'tools/call', {
     name: 'lookup_order',
     arguments: { orderId: 'ord_appr_direct' },
@@ -1649,4 +1654,149 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
   });
   assert.equal(pendDirectAfter.body.result.structuredContent.run.status, 'failed');
   assert.equal(pendDirectAfter.body.result.structuredContent.run.error_summary, 'output_validation_incomplete');
+
+  let releaseWatchTrig: () => void = () => {};
+  nextSyncError = async req => {
+    await postStep(req.runRecordId!, 'waiting_approval');
+    await new Promise<void>(resolve => {
+      releaseWatchTrig = resolve;
+    });
+  };
+  const watchApprTrig = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+    name: 'archway_flows_trigger_run',
+    arguments: { slug: 'lookup-order', payload: { orderId: 'ord_watch_appr_trig' }, mode: 'sync' },
+  });
+  assert.equal(watchApprTrig.body.result.isError, false);
+  assert.equal(watchApprTrig.body.result.structuredContent.status, 'waiting_approval');
+  const watchApprTrigId = watchApprTrig.body.result.structuredContent.runRecordId;
+  await postStep(watchApprTrigId, 'succeeded');
+  const watchApprTrigAfter = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+    name: 'archway_flows_get_run',
+    arguments: { runId: watchApprTrigId },
+  });
+  assert.equal(watchApprTrigAfter.body.result.structuredContent.run.status, 'failed');
+  assert.equal(watchApprTrigAfter.body.result.structuredContent.run.error_summary, 'output_validation_incomplete');
+  releaseWatchTrig();
+
+  let releaseWatchDirect: () => void = () => {};
+  let watchApprDirectId = '';
+  nextSyncError = async req => {
+    watchApprDirectId = req.runRecordId!;
+    await postStep(watchApprDirectId, 'waiting_approval');
+    await new Promise<void>(resolve => {
+      releaseWatchDirect = resolve;
+    });
+  };
+  const watchApprDirect = await rpc('/v1/mcp', tokEditorA, 'tools/call', {
+    name: 'lookup_order',
+    arguments: { orderId: 'ord_watch_appr_direct' },
+  });
+  assert.equal(watchApprDirect.body.result.isError, false);
+  assert.equal(watchApprDirect.body.result.structuredContent.status, 'waiting_approval');
+  await postStep(watchApprDirectId, 'succeeded');
+  const watchApprDirectAfter = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+    name: 'archway_flows_get_run',
+    arguments: { runId: watchApprDirectId },
+  });
+  assert.equal(watchApprDirectAfter.body.result.structuredContent.run.status, 'failed');
+  assert.equal(watchApprDirectAfter.body.result.structuredContent.run.error_summary, 'output_validation_incomplete');
+  releaseWatchDirect();
+
+  for (const apprErrStatus of [422, 502, 504] as const) {
+    let apprErrTrigId = '';
+    nextSyncError = async req => {
+      apprErrTrigId = req.runRecordId!;
+      await postStepOn(secondInstanceApp, apprErrTrigId, 'waiting_approval');
+      throw new WorkflowBridgeError(`approval err ${apprErrStatus}`, apprErrStatus, false, true);
+    };
+    const apprErrTrig = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+      name: 'archway_flows_trigger_run',
+      arguments: { slug: 'lookup-order', payload: { orderId: `ord_appr_err_trig_${apprErrStatus}` }, mode: 'sync' },
+    });
+    assert.equal(apprErrTrig.body.result.isError, false);
+    assert.equal(apprErrTrig.body.result.structuredContent.status, 'waiting_approval');
+    await postStep(apprErrTrigId, 'succeeded');
+    const apprErrTrigAfter = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+      name: 'archway_flows_get_run',
+      arguments: { runId: apprErrTrigId },
+    });
+    assert.equal(apprErrTrigAfter.body.result.structuredContent.run.status, 'failed');
+    assert.equal(apprErrTrigAfter.body.result.structuredContent.run.error_summary, 'output_validation_incomplete');
+
+    let apprErrDirectId = '';
+    nextSyncError = async req => {
+      apprErrDirectId = req.runRecordId!;
+      await postStepOn(secondInstanceApp, apprErrDirectId, 'waiting_approval');
+      throw new WorkflowBridgeError(`approval direct err ${apprErrStatus}`, apprErrStatus, false, true);
+    };
+    const apprErrDirect = await rpc('/v1/mcp', tokEditorA, 'tools/call', {
+      name: 'lookup_order',
+      arguments: { orderId: `ord_appr_err_direct_${apprErrStatus}` },
+    });
+    assert.equal(apprErrDirect.body.result.isError, false);
+    assert.equal(apprErrDirect.body.result.structuredContent.status, 'waiting_approval');
+    await postStep(apprErrDirectId, 'succeeded');
+    const apprErrDirectAfter = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+      name: 'archway_flows_get_run',
+      arguments: { runId: apprErrDirectId },
+    });
+    assert.equal(apprErrDirectAfter.body.result.structuredContent.run.status, 'failed');
+    assert.equal(apprErrDirectAfter.body.result.structuredContent.run.error_summary, 'output_validation_incomplete');
+  }
+
+  for (const nonPermittedStatus of ['queued', 'waiting'] as const) {
+    nextSyncStatus = nonPermittedStatus;
+    nextSyncOutput = { ok: true };
+    nextSyncError = null;
+    const npTrig = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+      name: 'archway_flows_trigger_run',
+      arguments: { slug: 'agent-echo', payload: { note: `np_${nonPermittedStatus}` }, mode: 'sync' },
+    });
+    const npTrigId = npTrig.body.result.structuredContent.runRecordId;
+    await postStep(npTrigId, 'succeeded');
+    const npTrigAfter = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+      name: 'archway_flows_get_run',
+      arguments: { runId: npTrigId },
+    });
+    assert.equal(npTrigAfter.body.result.structuredContent.run.status, 'failed');
+    assert.equal(npTrigAfter.body.result.structuredContent.run.error_summary, 'output_validation_incomplete');
+
+    const npDirect = await rpc('/v1/mcp', tokEditorA, 'tools/call', {
+      name: 'no_schema_mcp',
+      arguments: {},
+    });
+    assert.equal(npDirect.body.result.isError, true);
+    const npDirectId = startedSync[startedSync.length - 1]!.runRecordId!;
+    await postStep(npDirectId, 'succeeded');
+    const npDirectAfter = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+      name: 'archway_flows_get_run',
+      arguments: { runId: npDirectId },
+    });
+    assert.equal(npDirectAfter.body.result.structuredContent.run.status, 'failed');
+    assert.equal(npDirectAfter.body.result.structuredContent.run.error_summary, 'output_validation_incomplete');
+  }
+
+  nextSyncStatus = 'waiting_approval';
+  nextSyncOutput = { warrantId: 'war_stale_fail' };
+  nextSyncError = async req => {
+    await postStep(req.runRecordId!, 'failed');
+  };
+  const staleTrigRes = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+    name: 'archway_flows_trigger_run',
+    arguments: { slug: 'agent-echo', payload: { note: 'stale_fail_trig' }, mode: 'sync' },
+  });
+  assert.equal(staleTrigRes.body.result.isError, true);
+  assert.equal(staleTrigRes.body.result.structuredContent.status, 'failed');
+  assert.equal(staleTrigRes.body.result.structuredContent.pendingApproval, undefined);
+
+  nextSyncError = async req => {
+    await postStep(req.runRecordId!, 'failed');
+  };
+  const staleDirectRes = await rpc('/v1/mcp', tokEditorA, 'tools/call', {
+    name: 'no_schema_mcp',
+    arguments: {},
+  });
+  assert.equal(staleDirectRes.body.result.isError, true);
+  assert.equal(staleDirectRes.body.result.structuredContent.status, 'failed');
+  assert.equal(staleDirectRes.body.result.structuredContent.pendingApproval, undefined);
 });

@@ -3231,6 +3231,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             if (!syncOutputValidated) keepValidationMarker = true;
             let earlyReturnMarkedIncomplete = false;
             let earlyReturnFailedIncomplete = false;
+            let reconciledTerminalStatus: 'failed' | 'cancelled' | undefined;
             try {
               await withOrgTx(deps.pool, identity.orgId, async client => {
                 if (outputRejected) {
@@ -3259,15 +3260,17 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                     );
                     const postStatus = updated.rows[0]?.status ?? lockedStatus;
                     if (postStatus === 'failed' || postStatus === 'cancelled') {
+                      reconciledTerminalStatus = postStatus;
                       await clearBridgeValidationLease(client, runRecordId);
                     } else if (
-                      expectedOutputSchema !== undefined ||
-                      ['failed', 'cancelled', 'timed_out', 'start_failed'].includes(status)
+                      expectedOutputSchema === undefined &&
+                      (status === 'running' || status === 'waiting_approval') &&
+                      (postStatus === 'running' || postStatus === 'waiting_approval')
                     ) {
+                      await clearBridgeValidationLease(client, runRecordId);
+                    } else {
                       await markValidationIncomplete(client, identity.orgId, runRecordId);
                       earlyReturnMarkedIncomplete = true;
-                    } else {
-                      await clearBridgeValidationLease(client, runRecordId);
                     }
                   }
                 } else {
@@ -3306,12 +3309,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                 outputRejected: true,
               };
             }
+            const responseStatus = reconciledTerminalStatus ?? (outputRejected ? 'failed' : status);
             return {
               workflowId,
               runId,
-              status: outputRejected ? 'failed' : status,
-              output,
-              ...(status === 'waiting_approval' && !outputRejected ? { pendingApproval: true } : {}),
+              status: responseStatus,
+              output: reconciledTerminalStatus ? null : output,
+              ...(responseStatus === 'waiting_approval' && !outputRejected ? { pendingApproval: true } : {}),
             };
           } finally {
             if (!leaseCleared && !keepValidationMarker) {
@@ -4192,6 +4196,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             if (!syncOutputValidated) keepValidationMarker = true;
             let earlyReturnMarkedIncomplete = false;
             let earlyReturnFailedIncomplete = false;
+            let reconciledTerminalStatus: 'failed' | 'cancelled' | undefined;
             try {
               await withOrgTx(deps.pool, identity.orgId, async client => {
                 if (outputRejected) {
@@ -4220,15 +4225,17 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                     );
                     const postStatus = updated.rows[0]?.status ?? lockedStatus;
                     if (postStatus === 'failed' || postStatus === 'cancelled') {
+                      reconciledTerminalStatus = postStatus;
                       await clearValidationLease(client, runRecordId);
                     } else if (
-                      requiresSyncOutputSchema ||
-                      ['failed', 'cancelled', 'timed_out', 'start_failed'].includes(status)
+                      !requiresSyncOutputSchema &&
+                      (status === 'running' || status === 'waiting_approval') &&
+                      (postStatus === 'running' || postStatus === 'waiting_approval')
                     ) {
+                      await clearValidationLease(client, runRecordId);
+                    } else {
                       await markValidationIncomplete(client, identity.orgId, runRecordId);
                       earlyReturnMarkedIncomplete = true;
-                    } else {
-                      await clearValidationLease(client, runRecordId);
                     }
                   }
                 } else {
@@ -4271,20 +4278,22 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                 status: 'failed',
               });
             }
+            const responseStatus = reconciledTerminalStatus ?? status;
             const includeOutput =
-              syncOutputValidated ||
-              !requiresSyncOutputSchema ||
-              matchesJsonSchema(output, mcpDescriptor!.outputSchema!);
+              !reconciledTerminalStatus &&
+              (syncOutputValidated ||
+                !requiresSyncOutputSchema ||
+                matchesJsonSchema(output, mcpDescriptor!.outputSchema!));
             return {
-              ok: !['failed', 'cancelled', 'timed_out', 'start_failed'].includes(status),
+              ok: !['failed', 'cancelled', 'timed_out', 'start_failed'].includes(responseStatus),
               mode: 'sync',
               workflowId,
               runId,
               runRecordId,
-              status,
+              status: responseStatus,
               ...(includeOutput ? { output } : {}),
-              ...(status === 'waiting_approval' ? { pendingApproval: true, pollTool: 'archway_flows_get_run' } : {}),
-              ...(status === 'running' ? { asyncAccepted: true, pollTool: 'archway_flows_get_run' } : {}),
+              ...(responseStatus === 'waiting_approval' ? { pendingApproval: true, pollTool: 'archway_flows_get_run' } : {}),
+              ...(responseStatus === 'running' ? { asyncAccepted: true, pollTool: 'archway_flows_get_run' } : {}),
             };
           } finally {
             if (!leaseCleared && !keepValidationMarker) {
