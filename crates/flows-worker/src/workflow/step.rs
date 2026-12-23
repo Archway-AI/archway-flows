@@ -614,12 +614,15 @@ pub(super) fn local_activity_timeout(run: &FlowRunInput, default_cap: Duration) 
 
 pub(super) fn reconcile_local_payload(
     ctx: &WorkflowContext<impl State>,
-    epoch: u64,
+    reserved_history_length: u32,
     value: &Value,
 ) -> StepResult<()> {
     let limit = flows_data::DEFAULT_EXTERNALIZE_THRESHOLD_BYTES;
     let bytes = super::data::json_size(value, limit)?.unwrap_or(limit);
-    ctx.state_mut(|s| s.flow_mut().reconcile_local_activity_bytes(epoch, bytes));
+    ctx.state_mut(|s| {
+        s.flow_mut()
+            .reconcile_local_activity_bytes(reserved_history_length, bytes)
+    });
     Ok(())
 }
 
@@ -640,9 +643,7 @@ pub(super) async fn invoke(
     opts.cancellation_token = Some(step.cancel.clone());
     let value = if let Some(reference) = warrant_ref {
         let warrant = ctx.state_mut(|s| s.flow_mut().consume(reference, data, &call))?;
-        let out = execute_governed(ctx, step, call, warrant, opts).await;
-        ctx.state_mut(|s| s.flow_mut().mark_workflow_task_yield());
-        out?
+        execute_governed(ctx, step, call, warrant, opts).await?
     } else if call.read_only && node.retry.is_none() && ctx.patched(BATCH_V1_REPLAY_PATCH) {
         let default_bounded =
             step.run.activity_timeout_sec.is_none() && ctx.patched(DEFAULT_LOCAL_READS_V1_PATCH);
@@ -655,8 +656,10 @@ pub(super) async fn invoke(
         let local_result = if within_local_read_limits(local_timeout, &opts)
             || !ctx.patched("flows-bounded-local-reads-v1")
         {
-            let reserved_epoch = ctx.state_mut(|s| s.flow_mut().try_reserve_local_activity());
-            let allow_local = reserved_epoch.is_some()
+            let history_length = ctx.history_length();
+            let reserved_task =
+                ctx.state_mut(|s| s.flow_mut().try_reserve_local_activity(history_length));
+            let allow_local = reserved_task.is_some()
                 || !(default_bounded || ctx.patched(LOCAL_TASK_BUDGET_V1_PATCH));
             if allow_local {
                 let local_retry = if default_bounded {
@@ -675,15 +678,15 @@ pub(super) async fn invoke(
                     .await
                 {
                     Ok(value) => {
-                        if let Some(epoch) = reserved_epoch {
-                            reconcile_local_payload(ctx, epoch, &value)?;
+                        if let Some(task_len) = reserved_task {
+                            reconcile_local_payload(ctx, task_len, &value)?;
                         }
                         Some(value)
                     }
                     Err(e) => {
-                        if let Some(epoch) = reserved_epoch {
+                        if let Some(task_len) = reserved_task {
                             ctx.state_mut(|s| {
-                                s.flow_mut().reconcile_local_activity_bytes(epoch, 0)
+                                s.flow_mut().reconcile_local_activity_bytes(task_len, 0)
                             });
                         }
                         if step.cancel.is_cancelled() {
@@ -720,18 +723,14 @@ pub(super) async fn invoke(
             value
         } else {
             debug_assert!(fallback_remote);
-            let res = ctx
-                .execute_activity(FlowActivities::invoke_tool, call, opts)
-                .await;
-            ctx.state_mut(|s| s.flow_mut().mark_workflow_task_yield());
-            res.map_err(|e| step.activity_error(e))?
+            ctx.execute_activity(FlowActivities::invoke_tool, call, opts)
+                .await
+                .map_err(|e| step.activity_error(e))?
         }
     } else {
-        let res = ctx
-            .execute_activity(FlowActivities::invoke_tool, call, opts)
-            .await;
-        ctx.state_mut(|s| s.flow_mut().mark_workflow_task_yield());
-        res.map_err(|e| step.activity_error(e))?
+        ctx.execute_activity(FlowActivities::invoke_tool, call, opts)
+            .await
+            .map_err(|e| step.activity_error(e))?
     };
     Ok(Output::out(value))
 }

@@ -360,9 +360,9 @@ pub struct FlowRun {
     consent_withdrawn: bool,
     consent_cancel: Option<WorkflowCancellationToken>,
     webhook_response: Option<WebhookResponse>,
-    webhook_response_pending_commit: bool,
+    webhook_response_pending_history_length: Option<u32>,
+    local_task_history_length: u32,
     local_task_bytes: usize,
-    local_task_epoch: u64,
     events: wait::EventInbox,
     inboxes: BTreeMap<String, approval::Inbox>,
     approvals: BTreeMap<String, approval::ApprovedWarrant>,
@@ -376,26 +376,49 @@ pub struct FlowRun {
 }
 
 impl FlowRun {
-    pub(super) fn can_reserve_local_activity(&self) -> bool {
-        !self.webhook_response_pending_commit
-            && self
-                .local_task_bytes
-                .saturating_add(MAX_LOCAL_RESULT_RESERVATION)
-                <= MAX_LOCAL_TASK_BYTES
+    fn sync_workflow_task(&mut self, history_length: u32) {
+        if history_length > self.local_task_history_length {
+            self.local_task_history_length = history_length;
+            self.local_task_bytes = 0;
+        }
+        if self
+            .webhook_response_pending_history_length
+            .is_some_and(|recorded| history_length > recorded)
+        {
+            self.webhook_response_pending_history_length = None;
+        }
     }
 
-    pub(super) fn try_reserve_local_activity(&mut self) -> Option<u64> {
-        if !self.can_reserve_local_activity() {
+    pub(super) fn can_reserve_local_activity(&self, history_length: u32) -> bool {
+        let webhook_pending = self
+            .webhook_response_pending_history_length
+            .is_some_and(|recorded| history_length <= recorded);
+        let current_bytes = if history_length > self.local_task_history_length {
+            0
+        } else {
+            self.local_task_bytes
+        };
+        !webhook_pending
+            && current_bytes.saturating_add(MAX_LOCAL_RESULT_RESERVATION) <= MAX_LOCAL_TASK_BYTES
+    }
+
+    pub(super) fn try_reserve_local_activity(&mut self, history_length: u32) -> Option<u32> {
+        self.sync_workflow_task(history_length);
+        if !self.can_reserve_local_activity(history_length) {
             return None;
         }
         self.local_task_bytes = self
             .local_task_bytes
             .saturating_add(MAX_LOCAL_RESULT_RESERVATION);
-        Some(self.local_task_epoch)
+        Some(history_length)
     }
 
-    pub(super) fn reconcile_local_activity_bytes(&mut self, epoch: u64, payload_bytes: usize) {
-        if self.local_task_epoch != epoch {
+    pub(super) fn reconcile_local_activity_bytes(
+        &mut self,
+        reserved_history_length: u32,
+        payload_bytes: usize,
+    ) {
+        if self.local_task_history_length != reserved_history_length {
             return;
         }
         let actual = payload_bytes
@@ -403,12 +426,6 @@ impl FlowRun {
             .saturating_add(LOCAL_ACTIVITY_MARKER_OVERHEAD_BYTES);
         let refund = MAX_LOCAL_RESULT_RESERVATION.saturating_sub(actual);
         self.local_task_bytes = self.local_task_bytes.saturating_sub(refund);
-    }
-
-    pub(super) fn mark_workflow_task_yield(&mut self) {
-        self.local_task_bytes = 0;
-        self.webhook_response_pending_commit = false;
-        self.local_task_epoch = self.local_task_epoch.wrapping_add(1);
     }
 }
 

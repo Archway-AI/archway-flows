@@ -137,13 +137,11 @@ impl<W: State> Execution<'_, W> {
                 .timeout()
                 .max(Duration::from_millis(limits.timeout_ms) + Duration::from_secs(10)),
         );
-        let res = self
+        let output = match self
             .ctx
             .execute_activity(CliRunnerActivities::cli_run, input, opts)
-            .await;
-        self.ctx
-            .state_mut(|s| s.flow_mut().mark_workflow_task_yield());
-        let output = match res {
+            .await
+        {
             Ok(output) => output,
             Err(err) => {
                 let code = step.activity_error(err);

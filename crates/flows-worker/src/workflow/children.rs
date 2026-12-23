@@ -983,10 +983,6 @@ impl<W: State> Execution<'_, W> {
                     })
                     .collect::<StepResult<Vec<_>>>()?;
                 let outputs = join_all(wave).await;
-                if !outputs.is_empty() {
-                    self.ctx
-                        .state_mut(|s| s.flow_mut().mark_workflow_task_yield());
-                }
                 for code in [
                     "LEDGER_COMPLETION_UNCONFIRMED",
                     "GOVERNED_OUTCOME_UNKNOWN",
@@ -1115,13 +1111,11 @@ impl<W: State> Execution<'_, W> {
             && (track_subflow_http_keys
                 || definition_requires_v2_worker(&input.definition, &input.subflows));
         let value = if child_uses_v2 {
-            let started = self
+            let child = match self
                 .ctx
                 .start_child_workflow(FlowRunV2::run, input.clone(), opts)
-                .await;
-            self.ctx
-                .state_mut(|s| s.flow_mut().mark_workflow_task_yield());
-            let child = match started {
+                .await
+            {
                 Ok(child) => child,
                 Err(_) => {
                     self.record_child_start_failure(needs_pre_registration, &input)
@@ -1137,13 +1131,11 @@ impl<W: State> Execution<'_, W> {
                 json!({"workflowId":id,"started":true,"waitForResult":false})
             }
         } else {
-            let started = self
+            let child = match self
                 .ctx
                 .start_child_workflow(FlowRun::run, input.clone(), opts)
-                .await;
-            self.ctx
-                .state_mut(|s| s.flow_mut().mark_workflow_task_yield());
-            let child = match started {
+                .await
+            {
                 Ok(child) => child,
                 Err(_) => {
                     self.record_child_start_failure(needs_pre_registration, &input)

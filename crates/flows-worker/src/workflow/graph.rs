@@ -233,8 +233,10 @@ impl<'a, W: State> Execution<'a, W> {
                 && value.get("responded") == Some(&Value::Bool(true))
                 && (self.stop.is_some() || !active.is_empty() || self.ctx.info().parent().is_some())
             {
-                self.ctx
-                    .state_mut(|s| s.flow_mut().webhook_response_pending_commit = true);
+                let history_length = self.ctx.history_length();
+                self.ctx.state_mut(|s| {
+                    s.flow_mut().webhook_response_pending_history_length = Some(history_length);
+                });
                 if !self.ctx.is_replaying() {
                     let info = self.ctx.info();
                     super::webhook::notify_waiters(

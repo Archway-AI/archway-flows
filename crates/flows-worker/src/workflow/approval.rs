@@ -557,9 +557,8 @@ pub(super) async fn decide(
     options.cancellation_token = Some(step.cancel.clone());
     let action = ctx
         .execute_activity(FlowActivities::propose_action, proposal, options.clone())
-        .await;
-    ctx.state_mut(|s| s.flow_mut().mark_workflow_task_yield());
-    let action = action.map_err(|e| step.activity_error(e))?;
+        .await
+        .map_err(|e| step.activity_error(e))?;
     if ctx.state(|s| {
         s.flow()
             .inboxes

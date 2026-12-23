@@ -423,14 +423,20 @@ fn local_timeout_failure_preserves_timeout_code_and_budget_checkpoints_task() {
 
     let mut flow = FlowRun::default();
     let mut reserved = 0usize;
-    while flow.try_reserve_local_activity().is_some() {
+    while flow.try_reserve_local_activity(10).is_some() {
         reserved += 1;
     }
     assert_eq!(reserved, 15);
-    assert!(!flow.can_reserve_local_activity());
-    flow.mark_workflow_task_yield();
-    assert!(flow.can_reserve_local_activity());
-    let epoch = flow.try_reserve_local_activity().unwrap();
-    flow.reconcile_local_activity_bytes(epoch, 1024);
-    assert!(flow.can_reserve_local_activity());
+    assert!(!flow.can_reserve_local_activity(10));
+    // Simultaneous sibling completion in the same workflow task (history_length = 10) cannot reset.
+    assert!(flow.try_reserve_local_activity(10).is_none());
+    // Advancing to a new workflow task (history_length = 24) resets exactly once.
+    assert!(flow.can_reserve_local_activity(24));
+    let task_len = flow.try_reserve_local_activity(24).unwrap();
+    assert_eq!(task_len, 24);
+    flow.reconcile_local_activity_bytes(task_len, 1024);
+    assert!(flow.can_reserve_local_activity(24));
+    // Stale reconciliation from task 10 cannot alter task 24's budget.
+    flow.reconcile_local_activity_bytes(10, 0);
+    assert!(flow.can_reserve_local_activity(24));
 }

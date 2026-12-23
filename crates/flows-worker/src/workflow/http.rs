@@ -319,12 +319,15 @@ impl<W: State> Execution<'_, W> {
                     )
                 }));
         let local_timeout = local_activity_timeout(self.run, LOCAL_READ_TIMEOUT);
+        let history_length = self.ctx.history_length();
         if eligible_local_http_read(node, &request, local_timeout, &options)
-            && self.ctx.state(|s| s.flow().can_reserve_local_activity())
-            && self.ctx.patched(LOCAL_HTTP_READ_V1_PATCH)
-            && let Some(epoch) = self
+            && self
                 .ctx
-                .state_mut(|s| s.flow_mut().try_reserve_local_activity())
+                .state(|s| s.flow().can_reserve_local_activity(history_length))
+            && self.ctx.patched(LOCAL_HTTP_READ_V1_PATCH)
+            && let Some(reserved_task) = self
+                .ctx
+                .state_mut(|s| s.flow_mut().try_reserve_local_activity(history_length))
         {
             let local = LocalActivityOptions::builder()
                 .start_to_close_timeout(local_timeout)
@@ -343,12 +346,14 @@ impl<W: State> Execution<'_, W> {
             };
             match result {
                 Ok(value) => {
-                    reconcile_local_payload(self.ctx, epoch, &value)?;
+                    reconcile_local_payload(self.ctx, reserved_task, &value)?;
                     return Ok(Output::out(value));
                 }
                 Err(e) => {
-                    self.ctx
-                        .state_mut(|s| s.flow_mut().reconcile_local_activity_bytes(epoch, 0));
+                    self.ctx.state_mut(|s| {
+                        s.flow_mut()
+                            .reconcile_local_activity_bytes(reserved_task, 0)
+                    });
                     if step.cancel.is_cancelled() {
                         return Err("CANCELLED");
                     }
@@ -376,8 +381,6 @@ impl<W: State> Execution<'_, W> {
                 .execute_activity(FlowActivities::http_request, request, options)
                 .await
         };
-        self.ctx
-            .state_mut(|s| s.flow_mut().mark_workflow_task_yield());
         result.map(Output::out).map_err(|e| step.activity_error(e))
     }
 }
