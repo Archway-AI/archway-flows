@@ -1,4 +1,11 @@
-use super::{Execution, Output, State, Step, StepResult, step::idempotency_key, template};
+use super::{
+    Execution, Output, State, Step, StepResult,
+    step::{
+        LOCAL_READ_TIMEOUT, idempotency_key, local_activity_timeout, reconcile_local_payload,
+        within_local_read_limits,
+    },
+    template,
+};
 use crate::{
     activities::{FlowActivities, HttpInput},
     secrets::parse_connect_secret_ref,
@@ -10,7 +17,31 @@ use flows_kernel::{
     validate::needs_idempotency_key,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
+use temporalio_common::RetryPolicy;
+use temporalio_sdk::{ActivityOptions, LocalActivityOptions};
+
+const LOCAL_HTTP_READ_V1_PATCH: &str = "flows-local-http-read-v1";
+
+fn eligible_local_http_read(
+    node: &NodeSpec,
+    request: &HttpInput,
+    local_timeout: Duration,
+    options: &ActivityOptions,
+) -> bool {
+    matches!(request.method.as_str(), "GET" | "HEAD" | "OPTIONS")
+        && request.side_effects == Some(SideEffects::None)
+        && !needs_idempotency_key(node)
+        && node.retry.is_none()
+        && request.idempotency_dedupe_scope.is_none()
+        && request.paginate != Some(true)
+        && !request
+            .pagination
+            .as_ref()
+            .is_some_and(|mode| !matches!(mode, PaginationMode::None))
+        && request.max_pages.is_none()
+        && within_local_read_limits(local_timeout, options)
+}
 
 fn parse_pagination(
     extra: &serde_json::Map<String, Value>,
@@ -287,6 +318,60 @@ impl<W: State> Execution<'_, W> {
                             if secret_ref.starts_with("connect:")
                     )
                 }));
+        let local_timeout = local_activity_timeout(self.run, LOCAL_READ_TIMEOUT);
+        let history_length = self.ctx.history_length();
+        if eligible_local_http_read(node, &request, local_timeout, &options)
+            && self
+                .ctx
+                .state(|s| s.flow().can_reserve_local_activity(history_length))
+            && self.ctx.patched(LOCAL_HTTP_READ_V1_PATCH)
+            && let Some(reserved_task) = self
+                .ctx
+                .state_mut(|s| s.flow_mut().try_reserve_local_activity(history_length))
+        {
+            let local = LocalActivityOptions::builder()
+                .start_to_close_timeout(local_timeout)
+                .retry_policy(RetryPolicy::builder().maximum_attempts(1).build())
+                .include_arguments_in_marker(false)
+                .cancellation_token(step.cancel.clone())
+                .build();
+            let result = if use_v2_http {
+                self.ctx
+                    .execute_local_activity(FlowActivities::http_request_v2, request.clone(), local)
+                    .await
+            } else {
+                self.ctx
+                    .execute_local_activity(FlowActivities::http_request, request.clone(), local)
+                    .await
+            };
+            match result {
+                Ok(value) => {
+                    reconcile_local_payload(self.ctx, reserved_task, &value)?;
+                    return Ok(Output::out(value));
+                }
+                Err(e) => {
+                    self.ctx.state_mut(|s| {
+                        s.flow_mut()
+                            .reconcile_local_activity_bytes(reserved_task, 0)
+                    });
+                    if step.cancel.is_cancelled() {
+                        return Err("CANCELLED");
+                    }
+                    let code = step.local_activity_error(self.ctx, e);
+                    if !matches!(
+                        code,
+                        "TIMEOUT"
+                            | "REQUEST_FAILED"
+                            | "DNS_RESOLUTION_FAILED"
+                            | "SECRET_RESOLUTION_UNAVAILABLE"
+                            | "TENANT_CONCURRENCY_LIMITED"
+                            | "CONNECTOR_RATE_LIMITED"
+                    ) {
+                        return Err(code);
+                    }
+                }
+            }
+        }
         let result = if use_v2_http {
             self.ctx
                 .execute_activity(FlowActivities::http_request_v2, request, options)
@@ -755,5 +840,81 @@ mod tests {
         }))
         .unwrap();
         assert!(prepare_request("org", "primary", false, &structured_legacy_ok, &data).is_ok());
+    }
+
+    #[test]
+    fn local_http_read_eligibility_strictly_gates_writes_pagination_and_retries() {
+        let run = |timeout_sec: Option<u64>| {
+            serde_json::from_value::<FlowRunInput>(json!({
+                "org_id": "org",
+                "flow_slug": "f",
+                "flow_version_id": "v1",
+                "run_record_id": "r1",
+                "definition": {},
+                "trigger_event": {},
+                "activity_timeout_sec": timeout_sec
+            }))
+            .unwrap()
+        };
+        let default_run = run(None);
+        let data = json!({"trigger": {"id": "k1"}});
+
+        for method in ["GET", "HEAD", "OPTIONS"] {
+            let node: NodeSpec = serde_json::from_value(json!({
+                "id": "read",
+                "type": "http_request",
+                "method": method,
+                "url": "https://api.example.test/items",
+                "sideEffects": "none"
+            }))
+            .unwrap();
+            let req = prepare_request("org", "primary", true, &node, &data).unwrap();
+            assert!(
+                eligible_local_http_read(
+                    &node,
+                    &req,
+                    local_activity_timeout(&default_run, LOCAL_READ_TIMEOUT),
+                    &default_run.options(Some(&node)),
+                ),
+                "{method} with explicit sideEffects=none should qualify"
+            );
+        }
+
+        for ineligible in [
+            json!({"id":"omitted","type":"http_request","method":"GET","url":"https://api.example.test/items"}),
+            json!({"id":"post","type":"http_request","method":"POST","url":"https://api.example.test/items","sideEffects":"non_idempotent","idempotencyKey":{"$expr":"trigger.id"}}),
+            json!({"id":"pag_legacy","type":"http_request","method":"GET","url":"https://api.example.test/items","sideEffects":"none","paginate":true}),
+            json!({"id":"pag_v2","type":"http_request","method":"GET","url":"https://api.example.test/items","sideEffects":"none","pagination":{"mode":"link_header","maxPages":3}}),
+            json!({"id":"retry","type":"http_request","method":"GET","url":"https://api.example.test/items","sideEffects":"none","retry":{"maxAttempts":2}}),
+        ] {
+            let node: NodeSpec = serde_json::from_value(ineligible.clone()).unwrap();
+            let req = prepare_request("org", "primary", true, &node, &data).unwrap();
+            assert!(
+                !eligible_local_http_read(
+                    &node,
+                    &req,
+                    local_activity_timeout(&default_run, LOCAL_READ_TIMEOUT),
+                    &default_run.options(Some(&node)),
+                ),
+                "{ineligible} must remain remote"
+            );
+        }
+
+        let explicit_long = run(Some(60));
+        let read_node: NodeSpec = serde_json::from_value(json!({
+            "id": "read",
+            "type": "http_request",
+            "method": "GET",
+            "url": "https://api.example.test/items",
+            "sideEffects": "none"
+        }))
+        .unwrap();
+        let req = prepare_request("org", "primary", true, &read_node, &data).unwrap();
+        assert!(!eligible_local_http_read(
+            &read_node,
+            &req,
+            local_activity_timeout(&explicit_long, LOCAL_READ_TIMEOUT),
+            &explicit_long.options(Some(&read_node)),
+        ));
     }
 }

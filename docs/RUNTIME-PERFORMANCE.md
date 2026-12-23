@@ -50,11 +50,30 @@ make no production calls.
 * Temporal may repeat local work after a workflow task fails. Local Connect
   execution requires a read declared with `sideEffects: "none"`, no warrant, no
   retry override, no idempotency key, at most three attempts, and a timeout of
-  at most 30 seconds. With the default 90-second timeout, reads run remotely.
-  The benchmark also runs `ARCHWAY_FLOWS_ACTIVITY_TIMEOUT_SEC=30`. Writes always
-  run remotely.
-* Keep `flows-runtime-batch-v1` and `flows-bounded-local-reads-v1` until older
-  histories drain. Replay recomputes inline results and checks their size to
+  at most 30 seconds. When `ARCHWAY_FLOWS_ACTIVITY_TIMEOUT_SEC` is unset,
+  read-only local Connect calls cap their local activity timeout at 30 seconds
+  (`flows-default-local-reads-v1`), while explicit settings above 30 seconds
+  stay remote. Pure `code` nodes with no retry override and `timeoutMs <= 250`
+  (matching the default budget and 250 ms remote heartbeat cancellation window)
+  attempt a single 15-second local activity (`flows-local-code-v1`) with a
+  250 ms permit wait and transparent remote fallback on contention. Unpaginated
+  read-only `http_request` nodes (`GET`/`HEAD`/`OPTIONS`, explicit
+  `sideEffects: "none"`, no retry override, no dedupe scope) attempt a single
+  30-second local activity (`flows-local-http-read-v1`) with transparent remote
+  fallback on transient/timeout errors so longer redirect/429 budgets remain
+  intact. Consecutive local activities checkpoint to a remote activity once a
+  workflow task accumulates 1 MiB of marker payloads (`flows-local-task-budget-v1`)
+  or immediately after an early `respond_to_webhook` so queries are never
+  blocked behind open workflow tasks. Writes always run remotely.
+* `flows-http` pools `reqwest::Client` instances per `(org_id, host,
+  ordered_pinned_addrs)` with a 30-second TTL, 32-entry per-org cap, and
+  256-entry global cap while preserving DNS resolver preference order, running
+  fresh DNS + SSRF validation on every hop, and keeping TLS session resumption
+  disabled.
+* Keep `flows-runtime-batch-v1`, `flows-bounded-local-reads-v1`,
+  `flows-default-local-reads-v1`, `flows-local-code-v1`,
+  `flows-local-http-read-v1`, `flows-local-task-budget-v1`, and
+  `flows-local-timeout-error-v1` until older histories drain. Replay recomputes inline results and checks their size to
   decide whether to schedule blob storage. Any change to inline `flows_data`
   behavior or `DEFAULT_EXTERNALIZE_THRESHOLD_BYTES` requires a new Temporal
   patch ID and must preserve the old behavior during replay.
@@ -71,6 +90,20 @@ make no production calls.
   Only cached transforms from the built-in emitter with a module and input each
   at most 1 KiB and a fuel budget of at most 64,000 may run inline. Higher
   budgets always use the blocking pool and watchdog, including on cache hits.
+
+## Release measurements on 2026-12-23 (default local fast paths + pooled HTTP)
+
+Measured on the 12-core arm64 macOS host (`--release --locked`, `perf_bench`)
+comparing `c0a2027` against `perf/runtime-10x`:
+
+| Workload | Before (`c0a2027`) | After (`perf/runtime-10x`) | Speedup |
+| --- | ---: | ---: | ---: |
+| A1 default (`timeout=90`, live) | 77.24 ms (p50 99.96 ms, 12.9/s, 28 events) | 6.17 ms (p50 6.01 ms, 162.0/s, 18 events) | 12.5x mean / 16.6x p50 |
+| A2 default (`timeout=90`, 20 conc) | 150.90 ms (132.5/s) | 67.37 ms (296.9/s) | 2.24x |
+| C1 HTTP (100 seq, SSRF-pinned) | 12.68 ms (0.13 ms, 7,886/s, 100 TCP) | 6.03 ms (0.06 ms, 16,592/s, 1 TCP) | 2.10x |
+| D1 `code` E2E (20 seq, 2-step) | Remote activity baseline (~100 ms) | 4.75 ms (p50 4.26 ms, 210.7/s, 0 remote) | ~20x |
+| D2 HTTP read E2E (20 seq, 2-step) | Remote activity baseline (~100 ms) | 5.25 ms (p50 4.63 ms, 190.3/s, 0 remote) | ~19x |
+| E1 sync webhook (20 seq) | 8.26 ms (p50 6.40 ms, p95 15.26 ms) | 4.75 ms (p50 3.22 ms, p95 8.98 ms) | 1.74x mean / 2.0x p50 |
 
 ## Release measurements after review, 2026-12-20
 

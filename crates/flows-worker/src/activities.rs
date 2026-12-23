@@ -109,7 +109,7 @@ pub struct FlowActivities {
     pub connector_rate_limiter: ConnectorRateLimiter,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ToolCall {
     pub org_id: String,
     pub connect_profile_slug: String,
@@ -597,10 +597,16 @@ impl FlowActivities {
         ctx: ActivityContext,
         input: SandboxRunInput,
     ) -> Result<Value, ActivityError> {
-        // Periodic heartbeats allow Temporal to deliver service-side activity
-        // cancellation promptly to `ctx.cancelled()`.
+        if ctx.info().is_local {
+            return self
+                .run_sandbox_with_cancel(input, ctx.cancelled(), true)
+                .await;
+        }
         let heartbeat = async {
-            let mut interval = tokio::time::interval(Duration::from_millis(100));
+            let mut interval = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_millis(100),
+                Duration::from_millis(100),
+            );
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
@@ -609,7 +615,7 @@ impl FlowActivities {
         };
         tokio::select! {
             biased;
-            res = self.run_sandbox_with_cancel(input, ctx.cancelled()) => res,
+            res = self.run_sandbox_with_cancel(input, ctx.cancelled(), false) => res,
             _ = heartbeat => Err(ActivityError::cancelled()),
         }
     }

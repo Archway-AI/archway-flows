@@ -21,6 +21,10 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 pub(super) const BATCH_V1_REPLAY_PATCH: &str = "flows-runtime-batch-v1";
 const STEP_TIMING_V1_PATCH: &str = "flows-step-timing-v1";
 const LOCAL_ACTIVITY_ERROR_V1_PATCH: &str = "flows-local-activity-error-v1";
+const LOCAL_TIMEOUT_ERROR_V1_PATCH: &str = "flows-local-timeout-error-v1";
+const DEFAULT_LOCAL_READS_V1_PATCH: &str = "flows-default-local-reads-v1";
+const LOCAL_TASK_BUDGET_V1_PATCH: &str = "flows-local-task-budget-v1";
+pub(super) const LOCAL_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(super) struct StepBuffer {
@@ -199,6 +203,7 @@ impl<'a> Step<'a> {
         &mut self,
         err: &ActivityExecutionError,
         decode_local_unwrapped: bool,
+        decode_local_timeout: bool,
     ) -> &'static str {
         let code = if let Some(IncomingError::Application(failure)) = err.reason() {
             if let Ok(Some(receipt_id)) = failure.details::<String>() {
@@ -212,6 +217,8 @@ impl<'a> Step<'a> {
                 self.receipt_id = Some(receipt_id);
             }
             Some(app.r#type.as_str())
+        } else if decode_local_timeout && is_timeout_failure(err) {
+            Some("TIMEOUT")
         } else {
             None
         };
@@ -257,7 +264,7 @@ impl<'a> Step<'a> {
     }
 
     pub(super) fn activity_error(&mut self, err: ActivityExecutionError) -> &'static str {
-        self.decode_activity_error(&err, false)
+        self.decode_activity_error(&err, false, false)
     }
 
     pub(super) fn local_activity_error(
@@ -265,13 +272,29 @@ impl<'a> Step<'a> {
         ctx: &WorkflowContext<impl State>,
         err: ActivityExecutionError,
     ) -> &'static str {
-        // Pre-change histories surfaced unwrapped local activity ApplicationFailureInfo as
-        // ACTIVITY_FAILED; gate decoding behind a replay patch only when needed.
-        let decode_local = err.reason().is_none()
+        let decode_local_unwrapped = err.reason().is_none()
             && extract_local_application_failure(&err).is_some()
             && ctx.patched(LOCAL_ACTIVITY_ERROR_V1_PATCH);
-        self.decode_activity_error(&err, decode_local)
+        let decode_local_timeout =
+            is_timeout_failure(&err) && ctx.patched(LOCAL_TIMEOUT_ERROR_V1_PATCH);
+        self.decode_activity_error(&err, decode_local_unwrapped, decode_local_timeout)
     }
+}
+
+fn is_timeout_failure(err: &ActivityExecutionError) -> bool {
+    if err.as_timeout().is_some() {
+        return true;
+    }
+    let Some(failure) = err.failure() else {
+        return false;
+    };
+    matches!(
+        failure.failure_info,
+        Some(FailureInfo::TimeoutFailureInfo(_))
+    ) || failure
+        .cause
+        .as_deref()
+        .is_some_and(|cause| matches!(cause.failure_info, Some(FailureInfo::TimeoutFailureInfo(_))))
 }
 
 fn extract_local_application_failure(
@@ -573,12 +596,34 @@ fn prepare_call<'a>(
     Ok((call, warrant_ref))
 }
 
-fn within_local_read_limits(timeout: Duration, options: &ActivityOptions) -> bool {
-    timeout <= Duration::from_secs(30)
+pub(super) fn within_local_read_limits(timeout: Duration, options: &ActivityOptions) -> bool {
+    timeout <= LOCAL_READ_TIMEOUT
         && options
             .retry_policy
             .as_ref()
             .is_some_and(|policy| (1..=3).contains(&policy.maximum_attempts()))
+}
+
+pub(super) fn local_activity_timeout(run: &FlowRunInput, default_cap: Duration) -> Duration {
+    if run.activity_timeout_sec.is_none() {
+        default_cap
+    } else {
+        run.timeout()
+    }
+}
+
+pub(super) fn reconcile_local_payload(
+    ctx: &WorkflowContext<impl State>,
+    reserved_history_length: u32,
+    value: &Value,
+) -> StepResult<()> {
+    let limit = flows_data::DEFAULT_EXTERNALIZE_THRESHOLD_BYTES;
+    let bytes = super::data::json_size(value, limit)?.unwrap_or(limit);
+    ctx.state_mut(|s| {
+        s.flow_mut()
+            .reconcile_local_activity_bytes(reserved_history_length, bytes)
+    });
+    Ok(())
 }
 
 pub(super) async fn invoke(
@@ -599,24 +644,89 @@ pub(super) async fn invoke(
     let value = if let Some(reference) = warrant_ref {
         let warrant = ctx.state_mut(|s| s.flow_mut().consume(reference, data, &call))?;
         execute_governed(ctx, step, call, warrant, opts).await?
-    } else if call.read_only
-        && node.retry.is_none()
-        && ctx.patched(BATCH_V1_REPLAY_PATCH)
-        && (within_local_read_limits(step.run.timeout(), &opts)
-            // Older batch-v1 histories recorded long reads as local activities.
-            || !ctx.patched("flows-bounded-local-reads-v1"))
-    {
-        // Local activities may execute again after a workflow-task failure.
-        // Only explicitly side-effect-free reads qualify. Keep the same retry policy.
-        let local = LocalActivityOptions::builder()
-            .start_to_close_timeout(step.run.timeout())
-            .retry_policy(opts.retry_policy.unwrap_or_default())
-            .include_arguments_in_marker(false)
-            .cancellation_token(step.cancel.clone())
-            .build();
-        ctx.execute_local_activity(FlowActivities::invoke_tool, call, local)
-            .await
-            .map_err(|e| step.local_activity_error(ctx, e))?
+    } else if call.read_only && node.retry.is_none() && ctx.patched(BATCH_V1_REPLAY_PATCH) {
+        let default_bounded =
+            step.run.activity_timeout_sec.is_none() && ctx.patched(DEFAULT_LOCAL_READS_V1_PATCH);
+        let local_timeout = if default_bounded {
+            LOCAL_READ_TIMEOUT
+        } else {
+            step.run.timeout()
+        };
+        let mut fallback_remote = false;
+        let local_result = if within_local_read_limits(local_timeout, &opts)
+            || !ctx.patched("flows-bounded-local-reads-v1")
+        {
+            let history_length = ctx.history_length();
+            let reserved_task =
+                ctx.state_mut(|s| s.flow_mut().try_reserve_local_activity(history_length));
+            let allow_local = reserved_task.is_some()
+                || !(default_bounded || ctx.patched(LOCAL_TASK_BUDGET_V1_PATCH));
+            if allow_local {
+                let local_retry = if default_bounded {
+                    RetryPolicy::builder().maximum_attempts(1).build()
+                } else {
+                    opts.retry_policy.clone().unwrap_or_default()
+                };
+                let local = LocalActivityOptions::builder()
+                    .start_to_close_timeout(local_timeout)
+                    .retry_policy(local_retry)
+                    .include_arguments_in_marker(false)
+                    .cancellation_token(step.cancel.clone())
+                    .build();
+                match ctx
+                    .execute_local_activity(FlowActivities::invoke_tool, call.clone(), local)
+                    .await
+                {
+                    Ok(value) => {
+                        if let Some(task_len) = reserved_task {
+                            reconcile_local_payload(ctx, task_len, &value)?;
+                        }
+                        Some(value)
+                    }
+                    Err(e) => {
+                        if let Some(task_len) = reserved_task {
+                            ctx.state_mut(|s| {
+                                s.flow_mut().reconcile_local_activity_bytes(task_len, 0)
+                            });
+                        }
+                        if step.cancel.is_cancelled() {
+                            return Err("CANCELLED");
+                        }
+                        let code = step.local_activity_error(ctx, e);
+                        if default_bounded
+                            && matches!(
+                                code,
+                                "TIMEOUT"
+                                    | "CONNECT_TIMEOUT"
+                                    | "CONNECT_TRANSPORT"
+                                    | "CONNECT_TOOL_ERROR"
+                                    | "TENANT_CONCURRENCY_LIMITED"
+                                    | "CONNECTOR_RATE_LIMITED"
+                            )
+                        {
+                            fallback_remote = true;
+                            None
+                        } else {
+                            return Err(code);
+                        }
+                    }
+                }
+            } else {
+                fallback_remote = true;
+                None
+            }
+        } else {
+            fallback_remote = true;
+            None
+        };
+        if let Some(value) = local_result {
+            value
+        } else {
+            debug_assert!(fallback_remote);
+            ctx.execute_activity(FlowActivities::invoke_tool, call, opts)
+                .await
+                .map_err(|e| step.activity_error(e))?
+        }
     } else {
         ctx.execute_activity(FlowActivities::invoke_tool, call, opts)
             .await

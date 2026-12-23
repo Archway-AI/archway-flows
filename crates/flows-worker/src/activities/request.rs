@@ -13,7 +13,7 @@ use temporalio_sdk::activities::ActivityError;
 
 use super::{data_error, failure, hydrate};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct HttpInput {
     pub org_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

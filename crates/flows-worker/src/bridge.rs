@@ -683,14 +683,28 @@ async fn await_webhook(
         flows_kernel::validate::secrets::inspect(value)
             .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
     }
-    if may_have_respond_node
-        && let Some(response) = query().await.map_err(|_| StatusCode::BAD_GATEWAY)?
-    {
-        return Ok(SyncWebhookOutcome {
-            response,
-            run_status,
-            output,
-        });
+    if may_have_respond_node {
+        if let Some(raw_response) = result.get_mut("webhookResponse").map(Value::take) {
+            let response: WebhookResponse =
+                serde_json::from_value(raw_response).map_err(|_| StatusCode::BAD_GATEWAY)?;
+            flows_kernel::validate::secrets::inspect(&json!({
+                "headers": &response.headers,
+                "body": &response.body
+            }))
+            .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+            return Ok(SyncWebhookOutcome {
+                response,
+                run_status,
+                output,
+            });
+        }
+        if let Some(response) = query().await.map_err(|_| StatusCode::BAD_GATEWAY)? {
+            return Ok(SyncWebhookOutcome {
+                response,
+                run_status,
+                output,
+            });
+        }
     }
     let body = output.clone().unwrap_or_default();
     Ok(SyncWebhookOutcome {

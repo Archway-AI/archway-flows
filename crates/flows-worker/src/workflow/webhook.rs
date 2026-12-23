@@ -110,6 +110,26 @@ pub struct WebhookResponse {
     pub body: Value,
 }
 
+pub(super) fn sanitize_webhook_response(mut response: WebhookResponse) -> WebhookResponse {
+    crate::control_plane::sanitize_output(&mut response.body);
+    let mut header_map = serde_json::Map::with_capacity(response.headers.len());
+    for (k, v) in response.headers {
+        header_map.insert(k, Value::String(v));
+    }
+    let mut header_val = Value::Object(header_map);
+    crate::control_plane::sanitize_output(&mut header_val);
+    let mut headers = BTreeMap::new();
+    if let Value::Object(map) = header_val {
+        for (k, v) in map {
+            if let Value::String(s) = v {
+                headers.insert(k, s);
+            }
+        }
+    }
+    response.headers = headers;
+    response
+}
+
 fn forbidden_header(name: &HeaderName) -> bool {
     let name = name.as_str();
     matches!(
@@ -171,18 +191,15 @@ impl<W: State> Execution<'_, W> {
         };
         let response = WebhookResponse::evaluate(config, data, min_status)?;
         let mut output = json!(response);
+        let sanitized = sanitize_webhook_response(response);
         let first = self.ctx.state_mut(|state| {
             let slot = &mut state.flow_mut().webhook_response;
             if slot.is_some() {
                 return false;
             }
-            *slot = Some(response);
+            *slot = Some(sanitized);
             true
         });
-        if first && !self.ctx.is_replaying() {
-            let info = self.ctx.info();
-            notify_waiters(&self.run.org_id, info.workflow_id(), info.run_id());
-        }
         output["responded"] = Value::Bool(first);
         Ok(Output::out(output))
     }
@@ -318,5 +335,29 @@ mod tests {
             register_waiter("org-cap-tenant", "wf-recovered").is_some(),
             "dropping org guards restores per-org capacity"
         );
+    }
+
+    #[test]
+    fn sanitize_webhook_response_redacts_sensitive_body_and_headers() {
+        let mut headers = BTreeMap::new();
+        headers.insert("X-Safe".into(), "ok".into());
+        headers.insert("X-Api-Token".into(), "opaque-token".into());
+        headers.insert("X-Echo".into(), "Bearer secret-token-1234567890".into());
+        let resp = WebhookResponse {
+            status: 200,
+            headers,
+            body: json!({
+                "ok": true,
+                "access_token": "should-drop",
+                "nested": "Bearer secret-token-1234567890"
+            }),
+        };
+        let sanitized = sanitize_webhook_response(resp);
+        assert_eq!(sanitized.status, 200);
+        assert_eq!(sanitized.headers.len(), 1);
+        assert_eq!(sanitized.headers["X-Safe"], "ok");
+        assert_eq!(sanitized.body["ok"], true);
+        assert!(sanitized.body.get("access_token").is_none());
+        assert_eq!(sanitized.body["nested"], Value::Null);
     }
 }

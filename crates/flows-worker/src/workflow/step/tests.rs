@@ -269,11 +269,14 @@ fn local_activity_error_decoder_requires_patch_for_unwrapped_failures() {
     .unwrap();
     let mut step = Step::new(&input, "n1", WorkflowCancellationToken::new());
     // Unpatched replay preserves pre-change ACTIVITY_FAILED classification.
-    assert_eq!(step.decode_activity_error(&err, false), "ACTIVITY_FAILED");
+    assert_eq!(
+        step.decode_activity_error(&err, false, false),
+        "ACTIVITY_FAILED"
+    );
     assert_eq!(step.receipt_id, None);
     // Patched local activity decoding extracts exact error code and receipt id.
     assert_eq!(
-        step.decode_activity_error(&err, true),
+        step.decode_activity_error(&err, true, false),
         "SANDBOX_OUT_OF_FUEL"
     );
     assert_eq!(step.receipt_id.as_deref(), Some("rcpt_local_1"));
@@ -325,4 +328,115 @@ fn exhausted_secret_resolution_unavailable_preserves_retryable_code() {
     .unwrap();
     let mut step = Step::new(&input, "http1", WorkflowCancellationToken::new());
     assert_eq!(step.activity_error(err), "SECRET_RESOLUTION_UNAVAILABLE");
+}
+
+#[test]
+fn default_local_timeout_caps_unset_timeout_while_respecting_explicit_long_timeouts() {
+    let base = |timeout_sec: Option<u64>| {
+        serde_json::from_value::<FlowRunInput>(json!({
+            "org_id": "org",
+            "flow_slug": "f",
+            "flow_version_id": "v1",
+            "run_record_id": "r1",
+            "definition": {},
+            "trigger_event": {},
+            "activity_timeout_sec": timeout_sec
+        }))
+        .unwrap()
+    };
+    let unset = base(None);
+    assert_eq!(unset.timeout(), Duration::from_secs(90));
+    let default_local = local_activity_timeout(&unset, LOCAL_READ_TIMEOUT);
+    assert_eq!(default_local, Duration::from_secs(30));
+    assert!(within_local_read_limits(
+        default_local,
+        &unset.options(None)
+    ));
+
+    let explicit_short = base(Some(15));
+    assert_eq!(
+        local_activity_timeout(&explicit_short, LOCAL_READ_TIMEOUT),
+        Duration::from_secs(15)
+    );
+    assert!(within_local_read_limits(
+        local_activity_timeout(&explicit_short, LOCAL_READ_TIMEOUT),
+        &explicit_short.options(None)
+    ));
+
+    let explicit_long = base(Some(60));
+    assert_eq!(
+        local_activity_timeout(&explicit_long, LOCAL_READ_TIMEOUT),
+        Duration::from_secs(60)
+    );
+    assert!(!within_local_read_limits(
+        local_activity_timeout(&explicit_long, LOCAL_READ_TIMEOUT),
+        &explicit_long.options(None)
+    ));
+}
+
+#[test]
+fn local_timeout_failure_preserves_timeout_code_and_budget_checkpoints_task() {
+    use crate::workflow::FlowRun;
+    use temporalio_common::{
+        data_converters::{
+            ActivityExecutionDecodeHint, DataConverter, SerializationContextData,
+            WorkflowSerializationContext,
+        },
+        protos::temporal::api::failure::v1::{
+            ActivityFailureInfo, Failure, TimeoutFailureInfo, failure::FailureInfo,
+        },
+    };
+
+    let failure = Failure {
+        message: "activity timed out".into(),
+        failure_info: Some(FailureInfo::ActivityFailureInfo(ActivityFailureInfo {
+            ..Default::default()
+        })),
+        cause: Some(Box::new(Failure {
+            message: "start to close timeout".into(),
+            failure_info: Some(FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo {
+                ..Default::default()
+            })),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let err = DataConverter::default()
+        .to_error(
+            &SerializationContextData::Workflow(WorkflowSerializationContext::new()),
+            failure,
+            ActivityExecutionDecodeHint::new(false),
+        )
+        .unwrap();
+    let input = serde_json::from_value::<FlowRunInput>(json!({
+        "org_id": "org", "flow_slug": "f", "flow_version_id": "v1",
+        "run_record_id": "r1", "definition": {}, "trigger_event": {}
+    }))
+    .unwrap();
+    let mut step = Step::new(&input, "http1", WorkflowCancellationToken::new());
+    assert!(is_timeout_failure(&err));
+    assert_eq!(
+        step.decode_activity_error(&err, true, false),
+        "ACTIVITY_FAILED"
+    );
+    assert_eq!(step.decode_activity_error(&err, false, true), "TIMEOUT");
+
+    let mut flow = FlowRun::default();
+    let mut reserved = 0usize;
+    while flow.try_reserve_local_activity(10).is_some() {
+        reserved += 1;
+    }
+    assert_eq!(reserved, 15);
+    assert!(!flow.can_reserve_local_activity(10));
+    // Simultaneous sibling completion in the same workflow task (history_length = 10) cannot reset.
+    assert!(flow.try_reserve_local_activity(10).is_none());
+    // Advancing to a new workflow task (history_length = 24) resets exactly once.
+    assert!(flow.can_reserve_local_activity(24));
+    let task_len = flow.try_reserve_local_activity(24).unwrap();
+    assert_eq!(task_len, 24);
+    flow.reconcile_local_activity_bytes(task_len, 1024);
+    assert!(flow.can_reserve_local_activity(24));
+    // Stale reconciliation from task 10 cannot alter task 24's budget.
+    flow.reconcile_local_activity_bytes(10, 0);
+    assert!(flow.can_reserve_local_activity(24));
 }

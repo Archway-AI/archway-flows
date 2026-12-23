@@ -1,8 +1,30 @@
-use super::{Execution, Output, State, Step, StepResult, template};
+use super::{
+    Execution, Output, State, Step, StepResult,
+    step::{local_activity_timeout, reconcile_local_payload, within_local_read_limits},
+    template,
+};
 use crate::activities::{FlowActivities, SandboxRunInput};
 use flows_kernel::ir::{Config, NodeKind, NodeSpec};
-use flows_sandbox::{JsLanguage, JsSource, SandboxLimits};
+use flows_sandbox::{DEFAULT_TIMEOUT_MS, JsLanguage, JsSource, SandboxLimits};
 use serde_json::Value;
+use std::time::Duration;
+use temporalio_common::RetryPolicy;
+use temporalio_sdk::{ActivityOptions, LocalActivityOptions};
+
+const LOCAL_CODE_V1_PATCH: &str = "flows-local-code-v1";
+const MAX_LOCAL_CODE_TIMEOUT_MS: u64 = DEFAULT_TIMEOUT_MS;
+const LOCAL_CODE_ACTIVITY_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn eligible_local_code(
+    node: &NodeSpec,
+    request: &SandboxRunInput,
+    local_timeout: Duration,
+    options: &ActivityOptions,
+) -> bool {
+    node.retry.is_none()
+        && request.limits.timeout_ms <= MAX_LOCAL_CODE_TIMEOUT_MS
+        && within_local_read_limits(local_timeout, options)
+}
 
 fn trim_ascii_ws(s: &str) -> &str {
     s.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r'))
@@ -130,6 +152,47 @@ impl<W: State> Execution<'_, W> {
         step.input = request.input.clone();
         let mut options = self.run.options(Some(node));
         options.cancellation_token = Some(step.cancel.clone());
+        let local_timeout = local_activity_timeout(self.run, LOCAL_CODE_ACTIVITY_TIMEOUT);
+        let history_length = self.ctx.history_length();
+        if eligible_local_code(node, &request, local_timeout, &options)
+            && self
+                .ctx
+                .state(|s| s.flow().can_reserve_local_activity(history_length))
+            && self.ctx.patched(LOCAL_CODE_V1_PATCH)
+            && let Some(reserved_task) = self
+                .ctx
+                .state_mut(|s| s.flow_mut().try_reserve_local_activity(history_length))
+        {
+            let local = LocalActivityOptions::builder()
+                .start_to_close_timeout(local_timeout)
+                .retry_policy(RetryPolicy::builder().maximum_attempts(1).build())
+                .include_arguments_in_marker(false)
+                .cancellation_token(step.cancel.clone())
+                .build();
+            match self
+                .ctx
+                .execute_local_activity(FlowActivities::sandbox_run, request.clone(), local)
+                .await
+            {
+                Ok(value) => {
+                    reconcile_local_payload(self.ctx, reserved_task, &value)?;
+                    return Ok(Output::out(value));
+                }
+                Err(e) => {
+                    self.ctx.state_mut(|s| {
+                        s.flow_mut()
+                            .reconcile_local_activity_bytes(reserved_task, 0)
+                    });
+                    if step.cancel.is_cancelled() {
+                        return Err("CANCELLED");
+                    }
+                    let code = step.local_activity_error(self.ctx, e);
+                    if !matches!(code, "TENANT_CONCURRENCY_LIMITED" | "TIMEOUT") {
+                        return Err(code);
+                    }
+                }
+            }
+        }
         self.ctx
             .execute_activity(FlowActivities::sandbox_run, request, options)
             .await
@@ -280,5 +343,83 @@ mod tests {
             }
         );
         assert_eq!(req.limits.validate(), Err(SandboxError::InvalidLimits));
+    }
+
+    #[test]
+    fn local_code_eligibility_bounds_timeout_and_respects_retry_and_explicit_long_timeouts() {
+        use crate::workflow::FlowRunInput;
+
+        let run = |timeout_sec: Option<u64>| {
+            serde_json::from_value::<FlowRunInput>(json!({
+                "org_id": "org",
+                "flow_slug": "f",
+                "flow_version_id": "v1",
+                "run_record_id": "r1",
+                "definition": {},
+                "trigger_event": {},
+                "activity_timeout_sec": timeout_sec
+            }))
+            .unwrap()
+        };
+        let default_run = run(None);
+        let fast_node: NodeSpec = serde_json::from_value(json!({
+            "id": "c1",
+            "type": "code",
+            "language": "javascript",
+            "code": "return { ok: true };"
+        }))
+        .unwrap();
+        let NodeKind::Code(ref cfg) = fast_node.kind else {
+            unreachable!()
+        };
+        let fast_req = prepare_sandbox("org", cfg, &Value::Null, true).unwrap();
+        let fast_opts = default_run.options(Some(&fast_node));
+        assert!(eligible_local_code(
+            &fast_node,
+            &fast_req,
+            local_activity_timeout(&default_run, LOCAL_CODE_ACTIVITY_TIMEOUT),
+            &fast_opts
+        ));
+
+        let slow_node: NodeSpec = serde_json::from_value(json!({
+            "id": "c2",
+            "type": "code",
+            "language": "javascript",
+            "code": "return { ok: true };",
+            "limits": { "timeoutMs": 5000 }
+        }))
+        .unwrap();
+        let NodeKind::Code(ref slow_cfg) = slow_node.kind else {
+            unreachable!()
+        };
+        let slow_req = prepare_sandbox("org", slow_cfg, &Value::Null, true).unwrap();
+        assert!(!eligible_local_code(
+            &slow_node,
+            &slow_req,
+            local_activity_timeout(&default_run, LOCAL_CODE_ACTIVITY_TIMEOUT),
+            &default_run.options(Some(&slow_node))
+        ));
+
+        let retry_node: NodeSpec = serde_json::from_value(json!({
+            "id": "c3",
+            "type": "code",
+            "transformSpec": "Identity",
+            "retry": { "maxAttempts": 2 }
+        }))
+        .unwrap();
+        assert!(!eligible_local_code(
+            &retry_node,
+            &fast_req,
+            local_activity_timeout(&default_run, LOCAL_CODE_ACTIVITY_TIMEOUT),
+            &default_run.options(Some(&retry_node))
+        ));
+
+        let long_run = run(Some(60));
+        assert!(!eligible_local_code(
+            &fast_node,
+            &fast_req,
+            local_activity_timeout(&long_run, LOCAL_CODE_ACTIVITY_TIMEOUT),
+            &long_run.options(Some(&fast_node))
+        ));
     }
 }

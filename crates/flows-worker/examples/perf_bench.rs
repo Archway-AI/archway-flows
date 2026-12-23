@@ -114,19 +114,27 @@ async fn step_sink(State(counter): State<Arc<AtomicUsize>>, Json(body): Json<Val
             .iter()
             .map(|s| s["node_id"].as_str().unwrap())
             .collect();
-        assert_eq!(
-            ids,
-            [
-                "check", "split", "sort", "top", "shape", "read1", "read2", "done"
-            ]
-        );
-        assert!(steps.iter().all(|s| s["status"] == "succeeded"));
-        assert_eq!(steps[3]["output_json"][0]["price"], 80);
-        assert_eq!(steps[4]["output_json"]["summary"], "order:ord-1");
-        assert_eq!(steps[6]["output_json"]["echo"]["orderId"], "ord-1");
-        assert_eq!(steps[7]["run_status"], "succeeded");
+        if ids.len() == 8 {
+            assert_eq!(
+                ids,
+                [
+                    "check", "split", "sort", "top", "shape", "read1", "read2", "done"
+                ]
+            );
+            assert!(steps.iter().all(|s| s["status"] == "succeeded"));
+            assert_eq!(steps[3]["output_json"][0]["price"], 80);
+            assert_eq!(steps[4]["output_json"]["summary"], "order:ord-1");
+            assert_eq!(steps[6]["output_json"]["echo"]["orderId"], "ord-1");
+            assert_eq!(steps[7]["run_status"], "succeeded");
+        } else {
+            assert!(steps.iter().all(|s| s["status"] == "succeeded"));
+            assert_eq!(steps.last().unwrap()["run_status"], "succeeded");
+        }
     } else {
-        assert_eq!(body["node_id"], "reply");
+        assert!(matches!(
+            body["node_id"].as_str(),
+            Some("reply" | "code1" | "code2" | "http1" | "http2" | "done")
+        ));
     }
     counter.fetch_add(1, Ordering::Relaxed);
     StatusCode::OK
@@ -155,6 +163,10 @@ async fn main() {
     );
 
     let step_reqs = Arc::new(AtomicUsize::new(0));
+    let ping_peers = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<
+        std::net::SocketAddr,
+    >::new()));
+    let ping_peers_route = ping_peers.clone();
     let cp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let cp_addr = cp_listener.local_addr().unwrap();
     let cp_url = format!("http://{cp_addr}");
@@ -166,9 +178,20 @@ async fn main() {
                 .route("/internal/runs/{run_id}/steps/batch", post(step_sink))
                 .route(
                     "/ping",
-                    axum::routing::get(|| async { Json(json!({"ok": true})) }),
+                    axum::routing::get(
+                        move |axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<
+                            std::net::SocketAddr,
+                        >| {
+                            let peers = ping_peers_route.clone();
+                            async move {
+                                peers.lock().unwrap().insert(peer);
+                                Json(json!({"ok": true}))
+                            }
+                        },
+                    ),
                 )
-                .with_state(step_reqs.clone()),
+                .with_state(step_reqs.clone())
+                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
         .into_future(),
     );
@@ -257,6 +280,7 @@ async fn main() {
             .unwrap();
         assert_eq!(response.status, StatusCode::OK);
     }
+    ping_peers.lock().unwrap().clear();
     let t0 = Instant::now();
     for _ in 0..100 {
         let response = http_client
@@ -266,8 +290,10 @@ async fn main() {
         assert_eq!(response.status, StatusCode::OK);
     }
     let total = t0.elapsed();
+    let tcp_conns = ping_peers.lock().unwrap().len();
+    assert_eq!(tcp_conns, 1, "expected HTTP keep-alive reuse");
     println!(
-        "C1_HTTP_SEQ_100: total_ms={:.2} mean_ms={:.2} reqs_per_sec={:.1}",
+        "C1_HTTP_SEQ_100: total_ms={:.2} mean_ms={:.2} reqs_per_sec={:.1} tcp_conns={tcp_conns}",
         total.as_secs_f64() * 1000.0,
         total.as_secs_f64() * 1000.0 / 100.0,
         100.0 / total.as_secs_f64(),
@@ -283,6 +309,7 @@ async fn main() {
         let config = WorkerConfig {
             services: WorkerServices {
                 connect_schema_cache_ttl: Some(Duration::from_secs(ttl)),
+                http_client: http_client.clone(),
                 ..WorkerServices::default()
             },
             temporal_address: temporal_addr,
@@ -397,7 +424,14 @@ async fn main() {
                         )
                     })
                     .count();
-                assert_eq!(remote, if activity_timeout_sec.is_none() { 2 } else { 0 });
+                assert_eq!(
+                    remote,
+                    if activity_timeout_sec.is_some_and(|s| s > 30) {
+                        2
+                    } else {
+                        0
+                    }
+                );
                 events.len()
             }
         };
@@ -456,6 +490,83 @@ async fn main() {
 
         assert_eq!(step_reqs.load(Ordering::Relaxed), 20);
         if activity_timeout_sec.is_none() {
+            let code_def = json!({
+                "schema": "archway.flows.definition.v1",
+                "slug": "bench-code-2step",
+                "title": "Bench Code 2 step",
+                "tenant": {"connectProfileSlug": "store-primary"},
+                "trigger": {"id": "start", "type": "manual"},
+                "nodes": [
+                    {"id": "code1", "type": "code", "transformSpec": {"IntArithmetic": {"op": "Add", "operand": 10}}, "input": {"$expr": "trigger.n"}},
+                    {"id": "code2", "type": "code", "transformSpec": {"IntArithmetic": {"op": "Mul", "operand": 2}}, "input": {"$expr": "steps.code1.output"}}
+                ],
+                "edges": [
+                    {"from": "start", "port": "out", "to": "code1"},
+                    {"from": "code1", "port": "out", "to": "code2"}
+                ]
+            });
+            assert!(flows_kernel::validate_flow_value(&code_def).valid);
+            for i in 0..2 {
+                run_one(format!("code-warm-{i}"), code_def.clone(), json!({"n": i})).await;
+            }
+            let mut code_lat = Vec::with_capacity(20);
+            let mut code_hist = 0usize;
+            let t0 = Instant::now();
+            for i in 0..20 {
+                let s = Instant::now();
+                code_hist =
+                    run_one(format!("code-seq-{i}"), code_def.clone(), json!({"n": i})).await;
+                code_lat.push(s.elapsed().as_secs_f64() * 1000.0);
+            }
+            let total = t0.elapsed();
+            code_lat.sort_by(f64::total_cmp);
+            println!(
+                "D1_CODE_E2E_SEQ_20: total_ms={:.2} mean_ms={:.2} p50_ms={:.2} p95_ms={:.2} flows_per_sec={:.1} history_events={code_hist}",
+                total.as_secs_f64() * 1000.0,
+                total.as_secs_f64() * 1000.0 / 20.0,
+                percentile(&code_lat, 0.50),
+                percentile(&code_lat, 0.95),
+                20.0 / total.as_secs_f64(),
+            );
+
+            let http_def = json!({
+                "schema": "archway.flows.definition.v1",
+                "slug": "bench-http-read-2step",
+                "title": "Bench HTTP Read 2 step",
+                "tenant": {"connectProfileSlug": "store-primary"},
+                "trigger": {"id": "start", "type": "manual"},
+                "nodes": [
+                    {"id": "http1", "type": "http_request", "method": "GET", "url": ping_url, "sideEffects": "none"},
+                    {"id": "http2", "type": "http_request", "method": "GET", "url": ping_url, "sideEffects": "none"}
+                ],
+                "edges": [
+                    {"from": "start", "port": "out", "to": "http1"},
+                    {"from": "http1", "port": "out", "to": "http2"}
+                ]
+            });
+            assert!(flows_kernel::validate_flow_value(&http_def).valid);
+            for i in 0..2 {
+                run_one(format!("http-warm-{i}"), http_def.clone(), json!({})).await;
+            }
+            let mut http_lat = Vec::with_capacity(20);
+            let mut http_hist = 0usize;
+            let t0 = Instant::now();
+            for i in 0..20 {
+                let s = Instant::now();
+                http_hist = run_one(format!("http-seq-{i}"), http_def.clone(), json!({})).await;
+                http_lat.push(s.elapsed().as_secs_f64() * 1000.0);
+            }
+            let total = t0.elapsed();
+            http_lat.sort_by(f64::total_cmp);
+            println!(
+                "D2_HTTP_READ_E2E_SEQ_20: total_ms={:.2} mean_ms={:.2} p50_ms={:.2} p95_ms={:.2} flows_per_sec={:.1} history_events={http_hist}",
+                total.as_secs_f64() * 1000.0,
+                total.as_secs_f64() * 1000.0 / 20.0,
+                percentile(&http_lat, 0.50),
+                percentile(&http_lat, 0.95),
+                20.0 / total.as_secs_f64(),
+            );
+
             worker.shutdown().await.unwrap();
             continue;
         }

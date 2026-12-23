@@ -1146,13 +1146,35 @@ async fn wave5_3_durable_polling_schedules_and_human_signal_resume() -> TestResu
         .fetch_history(Default::default())
         .into_events()
         .await?;
+    let has_http_activity =
+        |events: &[temporalio_common::protos::temporal::api::history::v1::HistoryEvent]| {
+            events.iter().any(|e| match &e.attributes {
+                Some(Attributes::ActivityTaskScheduledEventAttributes(a)) => a
+                    .activity_type
+                    .as_ref()
+                    .is_some_and(|t| t.name == "http.request"),
+                Some(Attributes::MarkerRecordedEventAttributes(marker))
+                    if marker.marker_name == "core_local_activity" =>
+                {
+                    marker
+                        .details
+                        .get("data")
+                        .and_then(|payloads| payloads.payloads.first())
+                        .and_then(|p| serde_json::from_slice::<Value>(&p.data).ok())
+                        .and_then(|v| {
+                            v.get("activity_type")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .as_deref()
+                        == Some("http.request")
+                }
+                _ => false,
+            })
+        };
     assert!(
-        !mixed_sched_events.iter().any(|e| matches!(
-            &e.attributes,
-            Some(Attributes::ActivityTaskScheduledEventAttributes(a))
-                if a.activity_type.as_ref().is_some_and(|t| t.name == "http.request")
-        )),
-        "legacy branch must not schedule http.request"
+        !has_http_activity(&mixed_sched_events),
+        "legacy branch must not execute http.request"
     );
     let Some(Attributes::WorkflowExecutionStartedEventAttributes(sched_start)) =
         &mut mixed_sched_events[0].attributes
@@ -1198,18 +1220,14 @@ async fn wave5_3_durable_polling_schedules_and_human_signal_resume() -> TestResu
     )
     .await??;
     assert_eq!(strict_branch_out["status"], "succeeded");
+    assert_eq!(strict_branch_out["output"]["status"], 200);
+    assert_eq!(strict_branch_out["output"]["body"]["ok"], true);
     let strict_branch_events = strict_branch_handle
         .fetch_history(Default::default())
         .into_events()
         .await?;
     assert!(
-        strict_branch_events.iter().any(|e| matches!(
-            &e.attributes,
-            Some(Attributes::ActivityTaskScheduledEventAttributes(a))
-                if a.input.as_ref().is_some_and(|i| i.payloads.iter().any(|p|
-                    std::str::from_utf8(&p.data).is_ok_and(|s| s.contains("branch=strict"))
-                ))
-        )),
+        has_http_activity(&strict_branch_events),
         "fresh strict schedule run must populate executionId and take strict_path"
     );
 
