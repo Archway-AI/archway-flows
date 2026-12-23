@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { ALLOWED_SECRET_PREFIXES, isValidSecretRef, scanRawSecrets } from './secret-scanner.js';
 import { canonicalizeJson } from './canonical-json.js';
 import { validateFilterAst } from './filter.js';
+import { isWebhookProviderId } from './webhook-providers.js';
 import { parseKernelExpr, type KernelExprTerm, type ParsedKernelExpr } from './kernel-expr.js';
 
 export interface FlowValidationFinding { readonly rule: string; readonly severity: 'error' | 'warning'; readonly path: string; readonly message: string }
@@ -1412,6 +1413,32 @@ export class PureTsFlowValidator implements FlowValidatorPort {
       }
       if (trig.maxMessageBytes !== undefined && !isSafeIntInRange(trig.maxMessageBytes, 64, 65_536)) {
         add('INVALID_CHAT_TRIGGER', '$.trigger.maxMessageBytes', 'maxMessageBytes must be an integer between 64 and 65536.');
+      }
+    } else if (flow.trigger.type === 'webhook') {
+      const trig = flow.trigger as Record<string, unknown>;
+      if (trig.provider !== undefined && !isWebhookProviderId(trig.provider)) {
+        add('INVALID_WEBHOOK_TRIGGER', '$.trigger.provider', 'Unsupported webhook provider.');
+      }
+      if (trig.eventTypes !== undefined) {
+        if (!Array.isArray(trig.eventTypes) || trig.eventTypes.length < 1 || trig.eventTypes.length > 50) {
+          add('INVALID_WEBHOOK_TRIGGER', '$.trigger.eventTypes', 'eventTypes must be a non-empty array of at most 50 event types.');
+        } else {
+          const seen = new Set<string>();
+          for (let ei = 0; ei < trig.eventTypes.length; ei++) {
+            const rawType = trig.eventTypes[ei];
+            if (
+              typeof rawType !== 'string' ||
+              rawType.length < 1 ||
+              rawType.length > 128 ||
+              !/^[A-Za-z0-9._:/-]+$/.test(rawType) ||
+              seen.has(rawType)
+            ) {
+              add('INVALID_WEBHOOK_TRIGGER', `$.trigger.eventTypes.${ei}`, 'eventTypes entries must be unique valid event type identifiers.');
+            } else {
+              seen.add(rawType);
+            }
+          }
+        }
       }
     }
     const loopIncomingEdges = new Map<string, Array<{ from: string; port: string }>>();

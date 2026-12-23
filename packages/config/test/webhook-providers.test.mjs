@@ -1,0 +1,67 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  PureTsFlowValidator,
+  WEBHOOK_PROVIDERS,
+  WEBHOOK_PROVIDER_IDS,
+  getWebhookProvider,
+  isWebhookProviderId,
+} from '../dist/index.js';
+
+const validator = new PureTsFlowValidator();
+
+function webhookFlow(triggerExtra = {}) {
+  return {
+    schema: 'archway.flows.definition.v1',
+    slug: 'webhook-pack-check',
+    title: 'Webhook Pack Check',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'webhook', ...triggerExtra },
+    nodes: [{ id: 'done', type: 'noop' }],
+    edges: [{ from: 'start', port: 'out', to: 'done' }],
+  };
+}
+
+test('webhook provider catalog exposes all 15 providers with complete metadata', () => {
+  assert.equal(WEBHOOK_PROVIDER_IDS.length, 15);
+  assert.equal(WEBHOOK_PROVIDERS.length, 15);
+  const seen = new Set();
+  for (const id of WEBHOOK_PROVIDER_IDS) {
+    assert.equal(isWebhookProviderId(id), true);
+    const descriptor = getWebhookProvider(id);
+    assert.ok(descriptor, `missing descriptor for ${id}`);
+    assert.equal(seen.has(id), false);
+    seen.add(id);
+    assert.ok(descriptor.signatureHeader.length > 0);
+    assert.ok(descriptor.commonEventTypes.length > 0);
+    assert.equal(descriptor.requiresSecretRef, id !== 'archway');
+    assert.equal(typeof descriptor.samplePayload, 'object');
+  }
+  assert.equal(isWebhookProviderId('unknown_vendor'), false);
+  assert.equal(getWebhookProvider('unknown_vendor'), undefined);
+});
+
+test('TS validator enforces webhook provider and eventTypes rules with Rust parity', () => {
+  for (const provider of WEBHOOK_PROVIDER_IDS) {
+    const res = validator.validateFlow(
+      webhookFlow({ provider, eventTypes: ['orders/create', 'payment_intent.succeeded'] }),
+    );
+    assert.equal(res.ok, true, `${provider}: ${JSON.stringify(res.findings)}`);
+  }
+
+  for (const invalidExtra of [
+    { provider: 'unknown_saas' },
+    { provider: 42 },
+    { provider: 'shopify', eventTypes: [] },
+    { provider: 'shopify', eventTypes: ['dup', 'dup'] },
+    { provider: 'shopify', eventTypes: ['invalid space'] },
+    { provider: 'shopify', eventTypes: 'orders/create' },
+  ]) {
+    const res = validator.validateFlow(webhookFlow(invalidExtra));
+    assert.equal(res.ok, false, JSON.stringify(invalidExtra));
+    assert.ok(
+      res.findings.some(f => f.rule === 'INVALID_WEBHOOK_TRIGGER'),
+      JSON.stringify(res.findings),
+    );
+  }
+});

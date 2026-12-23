@@ -104,6 +104,7 @@ const resolveWebhookSecret = (ref: string): string | null => {
   const value = process.env[envName];
   return typeof value === 'string' && value.length > 0 ? value : null;
 };
+const publicBaseUrl = process.env.ARCHWAY_FLOWS_PUBLIC_URL?.trim() || consoleResourceUri || undefined;
 const app = createApp({
   pool,
   ingressRateLimiter,
@@ -111,6 +112,7 @@ const app = createApp({
   authResolver,
   ingressResolver: (slug) => (orgId && slug === ingressSlug ? { orgId, webhookSecret: ingressSecret } : null),
   webhookSecretResolver: (ref) => resolveWebhookSecret(ref),
+  ...(publicBaseUrl ? { publicBaseUrl } : {}),
   ...(ledgerSecret && orgId
     ? { ledgerWebhookResolver: (slug: string) => (slug === ingressSlug ? { orgId, webhookSecret: ledgerSecret } : null) }
     : {}),

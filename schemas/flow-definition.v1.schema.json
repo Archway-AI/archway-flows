@@ -38,7 +38,26 @@
         "cron": { "type": "string", "minLength": 5, "maxLength": 128 },
         "timezone": { "type": "string", "minLength": 1, "maxLength": 64 },
         "idempotencyKey": { "$ref": "#/$defs/exprOrString" },
-        "filter": { "$ref": "#/$defs/filterNode" }
+        "filter": { "$ref": "#/$defs/filterNode" },
+        "provider": {
+          "enum": [
+            "archway", "shopify", "stripe", "slack", "github", "linear",
+            "gorgias", "zendesk", "intercom", "hubspot", "klaviyo",
+            "resend", "postmark", "twilio", "standard_webhooks"
+          ]
+        },
+        "eventTypes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 50,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._:/-]+$"
+          }
+        }
       }
     },
     "nodes": {

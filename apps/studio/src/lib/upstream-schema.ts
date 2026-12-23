@@ -1,4 +1,4 @@
-import { KERNEL_EXPR_FUNCTIONS, parseKernelExpr, readPath } from '@archwayai/flows-config';
+import { KERNEL_EXPR_FUNCTIONS, getWebhookProvider, parseKernelExpr, readPath } from '@archwayai/flows-config';
 import {
   computeToolDigest,
   inferJsonSchemaFromSamples,
@@ -771,14 +771,50 @@ export function computeUpstreamPaths(
         }
       }
     } else if (flow.trigger.type === 'webhook') {
-      for (const key of ['body', 'headers', 'query']) {
-        const sampleValue = pinnedTrigger !== undefined ? readPath(pinnedTrigger, key) : undefined;
-        add(`trigger.${key}`, 'typed', 'object', undefined, {
-          sourceId: flow.trigger.id,
-          sourceLabel: triggerLabel,
-          fieldLabel: key,
-          ...(sampleValue !== undefined ? { sampleValue, sampleSource: 'pinned' } : {}),
-        });
+      const providerMeta = typeof flow.trigger.provider === 'string' ? getWebhookProvider(flow.trigger.provider) : undefined;
+      if (providerMeta) {
+        const envelopeFields: ReadonlyArray<readonly [string, string]> = [
+          ['provider', 'string'],
+          ['eventType', 'string'],
+          ['deliveryId', 'string'],
+          ['receivedAt', 'string'],
+          ['verified', 'boolean'],
+          ['payload', 'object'],
+        ];
+        for (const [key, fieldType] of envelopeFields) {
+          const sampleValue = pinnedTrigger !== undefined ? readPath(pinnedTrigger, key) : undefined;
+          add(`trigger.${key}`, 'typed', fieldType, undefined, {
+            sourceId: flow.trigger.id,
+            sourceLabel: `${providerMeta.name} webhook`,
+            fieldLabel: key,
+            ...(sampleValue !== undefined ? { sampleValue, sampleSource: 'pinned' } : {}),
+          });
+        }
+        const samplePayload =
+          pinnedTrigger !== undefined && readPath(pinnedTrigger, 'payload') !== undefined
+            ? readPath(pinnedTrigger, 'payload')
+            : providerMeta.samplePayload;
+        const sampleSource: 'pinned' | 'schema' =
+          pinnedTrigger !== undefined && readPath(pinnedTrigger, 'payload') !== undefined ? 'pinned' : 'schema';
+        const inferred = inferJsonSchemaFromSamples([providerMeta.samplePayload]);
+        if (inferred) {
+          schema(inferred, 'trigger.payload', {
+            sourceId: flow.trigger.id,
+            sourceLabel: `${providerMeta.name} webhook`,
+            sampleRoot: samplePayload,
+            sampleSource,
+          });
+        }
+      } else {
+        for (const key of ['body', 'headers', 'query']) {
+          const sampleValue = pinnedTrigger !== undefined ? readPath(pinnedTrigger, key) : undefined;
+          add(`trigger.${key}`, 'typed', 'object', undefined, {
+            sourceId: flow.trigger.id,
+            sourceLabel: triggerLabel,
+            fieldLabel: key,
+            ...(sampleValue !== undefined ? { sampleValue, sampleSource: 'pinned' } : {}),
+          });
+        }
       }
     } else if (flow.trigger.type === 'form') {
       for (const key of ['submissionId', 'submittedAt']) {

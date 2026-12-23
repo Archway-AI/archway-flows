@@ -984,3 +984,46 @@ fn code_node_validates_sources_sizes_ascii_whitespace_and_legacy_option() {
     );
     assert!(report.valid, "{report:?}");
 }
+
+#[test]
+fn webhook_trigger_validates_declared_providers_and_event_types() {
+    for provider in [
+        "archway",
+        "shopify",
+        "stripe",
+        "slack",
+        "github",
+        "linear",
+        "gorgias",
+        "zendesk",
+        "intercom",
+        "hubspot",
+        "klaviyo",
+        "resend",
+        "postmark",
+        "twilio",
+        "standard_webhooks",
+    ] {
+        let mut f = flow(json!([{"id":"done","type":"noop"}]));
+        f["trigger"] = json!({
+            "id": "start",
+            "type": "webhook",
+            "provider": provider,
+            "eventTypes": ["orders/create", "payment_intent.succeeded", "zen:event-type:ticket.created"]
+        });
+        clean(&f);
+    }
+
+    for bad_trigger in [
+        json!({"id":"start","type":"webhook","provider":"unknown_saas"}),
+        json!({"id":"start","type":"webhook","provider":123}),
+        json!({"id":"start","type":"webhook","provider":"shopify","eventTypes":[]}),
+        json!({"id":"start","type":"webhook","provider":"shopify","eventTypes":["dup","dup"]}),
+        json!({"id":"start","type":"webhook","provider":"shopify","eventTypes":["bad space"]}),
+        json!({"id":"start","type":"webhook","provider":"shopify","eventTypes":"orders/create"}),
+    ] {
+        let mut f = flow(json!([{"id":"done","type":"noop"}]));
+        f["trigger"] = bad_trigger;
+        rejects(&f, "INVALID_WEBHOOK_TRIGGER");
+    }
+}

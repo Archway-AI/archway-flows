@@ -2,7 +2,11 @@
 
 import { AlertCircle, AlertTriangle, ExternalLink, RefreshCw, Trash2 } from 'lucide-react';
 import { useMemo, useState, type Dispatch, type SetStateAction } from 'react';
-import { DEFAULT_CHAT_MAX_MESSAGE_BYTES } from '@archwayai/flows-config';
+import {
+  DEFAULT_CHAT_MAX_MESSAGE_BYTES,
+  WEBHOOK_PROVIDERS,
+  getWebhookProvider,
+} from '@archwayai/flows-config';
 import { type ExtensionPicker, type PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
 import { buildConnectKeysUrl } from '../lib/api-client';
 import { scopedToolObservationKey } from '../lib/upstream-schema';
@@ -599,6 +603,127 @@ export function NodeInspector({
                   }}
                 />
               </label>
+            </>
+          );
+        })()}
+
+        {isTrigger && node.type === 'webhook' && (() => {
+          const activeProviderId = typeof node.provider === 'string' ? node.provider : 'archway';
+          const providerMeta = getWebhookProvider(activeProviderId) ?? WEBHOOK_PROVIDERS[0]!;
+          const activeEventTypes = Array.isArray(node.eventTypes)
+            ? node.eventTypes.filter((v): v is string => typeof v === 'string')
+            : [];
+          const toggleEventType = (eventType: string) => {
+            const exists = activeEventTypes.includes(eventType);
+            const next = exists
+              ? activeEventTypes.filter(item => item !== eventType)
+              : [...activeEventTypes, eventType];
+            updateField('eventTypes', next.length > 0 ? next : undefined);
+          };
+          const loadProviderSamplePin = () => {
+            const sampleEnvelope =
+              typeof node.provider === 'string'
+                ? {
+                    provider: providerMeta.id,
+                    eventType: providerMeta.commonEventTypes[0] ?? 'webhook',
+                    deliveryId: `del_${providerMeta.id}_sample_01`,
+                    verified: true,
+                    receivedAt: '2026-12-23T00:00:00.000Z',
+                    payload: providerMeta.samplePayload,
+                  }
+                : providerMeta.samplePayload;
+            if (onCommitPin) {
+              void onCommitPin(node.id, sampleEnvelope);
+            } else {
+              commitFlow({
+                ...flow,
+                pinData: { ...(flow.pinData ?? {}), [node.id]: sampleEnvelope },
+              });
+            }
+          };
+          return (
+            <>
+              <label className="studio-field">
+                <span className="studio-field-label">Webhook provider</span>
+                <select
+                  aria-label="Webhook provider"
+                  className="studio-input"
+                  disabled={disabled}
+                  value={typeof node.provider === 'string' ? node.provider : ''}
+                  onChange={event => {
+                    const value = event.target.value;
+                    const next: StudioNode = { ...node };
+                    if (value) {
+                      next.provider = value;
+                    } else {
+                      delete next.provider;
+                    }
+                    delete next.eventTypes;
+                    onChange(next);
+                  }}
+                >
+                  <option value="">Default (Archway Signed Webhook)</option>
+                  {WEBHOOK_PROVIDERS.map(provider => (
+                    <option key={provider.id} value={provider.id}>
+                      {provider.name} ({provider.category})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <div className="studio-meta-block">
+                <span className="studio-field-label">Signature verification</span>
+                <p className="studio-muted">{providerMeta.setupSummary}</p>
+                <div className="studio-chip-row">
+                  <code className="mono">{providerMeta.signatureHeader}</code>
+                  {providerMeta.requiresSecretRef && (
+                    <span className="studio-badge studio-badge-warn">Secret ref required</span>
+                  )}
+                  {providerMeta.supportsChallenge && (
+                    <span className="studio-badge">Auto challenge</span>
+                  )}
+                </div>
+              </div>
+              <div className="studio-field">
+                <span className="studio-field-label">Allowed event types (optional)</span>
+                <div className="studio-chip-row">
+                  {providerMeta.commonEventTypes.map(eventType => {
+                    const selected = activeEventTypes.includes(eventType);
+                    return (
+                      <button
+                        key={eventType}
+                        type="button"
+                        disabled={disabled}
+                        className={selected ? 'studio-button studio-button-primary' : 'studio-button'}
+                        onClick={() => toggleEventType(eventType)}
+                      >
+                        {eventType}
+                      </button>
+                    );
+                  })}
+                </div>
+                <input
+                  aria-label="Allowed webhook event types"
+                  className="studio-input mono"
+                  disabled={disabled}
+                  placeholder="Leave empty to accept all verified events"
+                  value={activeEventTypes.join(', ')}
+                  onChange={event => {
+                    const parsed = event.target.value
+                      .split(',')
+                      .map(item => item.trim())
+                      .filter(Boolean);
+                    updateField('eventTypes', parsed.length > 0 ? [...new Set(parsed)] : undefined);
+                  }}
+                />
+              </div>
+              <button
+                type="button"
+                className="studio-button"
+                disabled={disabled}
+                onClick={loadProviderSamplePin}
+              >
+                Load {providerMeta.name} sample pinData
+              </button>
             </>
           );
         })()}

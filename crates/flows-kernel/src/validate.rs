@@ -1925,6 +1925,68 @@ fn check_trigger_config(
                 );
             }
         }
+        TriggerType::Webhook => {
+            if let Some(provider) = trigger.extra.get("provider")
+                && !matches!(
+                    provider.as_str(),
+                    Some(
+                        "archway"
+                            | "shopify"
+                            | "stripe"
+                            | "slack"
+                            | "github"
+                            | "linear"
+                            | "gorgias"
+                            | "zendesk"
+                            | "intercom"
+                            | "hubspot"
+                            | "klaviyo"
+                            | "resend"
+                            | "postmark"
+                            | "twilio"
+                            | "standard_webhooks"
+                    )
+                )
+            {
+                report.error(
+                    "INVALID_WEBHOOK_TRIGGER",
+                    "trigger.provider",
+                    id,
+                    "Unsupported webhook provider.",
+                );
+            }
+            if let Some(event_types_val) = trigger.extra.get("eventTypes") {
+                match event_types_val.as_array() {
+                    Some(items) if (1..=50).contains(&items.len()) => {
+                        let mut seen = BTreeSet::new();
+                        for (idx, item) in items.iter().enumerate() {
+                            let ok = item.as_str().is_some_and(|s| {
+                                (1..=128).contains(&s.len())
+                                    && s.bytes().all(|b| {
+                                        b.is_ascii_alphanumeric()
+                                            || matches!(b, b'.' | b'_' | b':' | b'/' | b'-')
+                                    })
+                                    && seen.insert(s)
+                            });
+                            if !ok {
+                                report.error(
+                                    "INVALID_WEBHOOK_TRIGGER",
+                                    &format!("trigger.eventTypes[{idx}]"),
+                                    id,
+                                    "eventTypes entries must be unique valid event type identifiers.",
+                                );
+                            }
+                        }
+                    }
+                    _ => report.error(
+                        "INVALID_WEBHOOK_TRIGGER",
+                        "trigger.eventTypes",
+                        id,
+                        "eventTypes must be a non-empty array of at most 50 event types.",
+                    ),
+                }
+            }
+        }
         _ => {}
     }
 }
