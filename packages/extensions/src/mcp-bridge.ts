@@ -104,6 +104,31 @@ export interface McpBridgeServices {
   onSkippedFlow?: (record: PublishedFlowRecord, error: unknown) => void;
 }
 export type JsonRpcResponse = { jsonrpc: '2.0'; id: string | number | null; result?: unknown; error?: { code: number; message: string } };
+export function buildMcpEnvelopeOutputSchema(
+  flowOutputSchema: JsonSchema,
+  publishedOnly = false,
+): JsonSchema {
+  return {
+    type: 'object',
+    properties: {
+      workflowId: { type: 'string' },
+      runId: { type: 'string' },
+      status: { type: 'string' },
+      output: flowOutputSchema,
+      asyncAccepted: { type: 'boolean' },
+      pendingApproval: { type: 'boolean' },
+      pollTool: { type: 'string' },
+      ...(publishedOnly
+        ? {
+            controlPlaneEndpoint: { type: 'string' },
+            pollPath: { type: 'string' },
+          }
+        : {}),
+    },
+    required: ['workflowId', 'runId', 'status'],
+    additionalProperties: false,
+  };
+}
 export async function handleFlowMcpJsonRpc(request: unknown, services: McpBridgeServices): Promise<JsonRpcResponse | null> {
   const validId = (id: unknown): id is string | number | null => id === null || typeof id === 'string' || typeof id === 'number' && Number.isSafeInteger(id);
   const id = isObject(request) && validId(request.id) ? request.id : null;
@@ -127,7 +152,34 @@ export async function handleFlowMcpJsonRpc(request: unknown, services: McpBridge
     }
     available.sort((a, b) => compare(a.descriptor.name, b.descriptor.name));
     if (available.some((v, i) => i > 0 && available[i - 1]?.descriptor.name === v.descriptor.name)) throw new Error('Duplicate tool name');
-    if (request.method === 'tools/list') return respond({ tools: available.map(({ record, descriptor }) => { const { schemaHash, ...tool } = descriptor; return { ...tool, _meta: { digest: schemaHash, digestAlgorithm: CONNECT_TOOL_DIGEST_ALGORITHM, flowSlug: record.flow.slug } }; }), _meta: { digestAlgorithm: CONNECT_TOOL_DIGEST_ALGORITHM, connectorDigest: computeConnectorDigest(available.map(x => x.descriptor)) } });
+    if (request.method === 'tools/list') {
+      const listed = available.map(({ record, descriptor }) => {
+        const { schemaHash: _flowHash, outputSchema, ...rest } = descriptor;
+        const advertised: PinnedConnectToolDescriptor = outputSchema
+          ? { ...rest, outputSchema: buildMcpEnvelopeOutputSchema(outputSchema, true) }
+          : rest;
+        const digest = computeToolDigest(advertised);
+        return {
+          advertised,
+          entry: {
+            ...advertised,
+            _meta: {
+              digest,
+              digestAlgorithm: CONNECT_TOOL_DIGEST_ALGORITHM,
+              flowSlug: record.flow.slug,
+              ...(outputSchema ? { flowOutputSchema: outputSchema } : {}),
+            },
+          },
+        };
+      });
+      return respond({
+        tools: listed.map(item => item.entry),
+        _meta: {
+          digestAlgorithm: CONNECT_TOOL_DIGEST_ALGORITHM,
+          connectorDigest: computeConnectorDigest(listed.map(item => item.advertised)),
+        },
+      });
+    }
     if (!isObject(request.params) || typeof request.params.name !== 'string' || Object.keys(request.params).some(k => !['name', 'arguments', '_meta'].includes(k)) || (Object.hasOwn(request.params, 'arguments') && !isObject(request.params.arguments)) || (Object.hasOwn(request.params, '_meta') && !isObject(request.params._meta))) return error(-32602, 'Invalid params');
     const found = available.find(x => x.descriptor.name === (request.params as Record<string, unknown>).name);
     const args = isObject(request.params.arguments) ? request.params.arguments : {};
@@ -135,7 +187,7 @@ export async function handleFlowMcpJsonRpc(request: unknown, services: McpBridge
     const rawNamespacedMode = meta && Object.hasOwn(meta, 'archway.flows/executionMode') ? meta['archway.flows/executionMode'] : undefined;
     const executionMode = rawNamespacedMode === 'async' || rawNamespacedMode === 'sync' ? rawNamespacedMode : undefined;
     if (meta && Object.hasOwn(meta, 'archway.flows/executionMode') && executionMode === undefined) return error(-32602, 'Invalid params');
-    if (!found || scanRawSecrets(args).length || (meta && scanRawSecrets(meta).length) || !matchesJsonSchema(args, found.descriptor.inputSchema)) return error(-32602, 'Invalid params');
+    if (!found || scanRawSecrets(args).length || !matchesJsonSchema(args, found.descriptor.inputSchema)) return error(-32602, 'Invalid params');
     if (found.descriptor.annotations.readOnlyHint ? !['owner', 'admin', 'editor'].includes(auth.orgRole) || !auth.scopes.includes('flows:read') : !['owner', 'admin'].includes(auth.orgRole) || !auth.scopes.includes('flows:write')) return error(-32003, 'Forbidden');
     const result = await services.invokeFlow(
       auth.orgId,
@@ -155,11 +207,15 @@ export async function handleFlowMcpJsonRpc(request: unknown, services: McpBridge
       pollTool: 'archway_flows_get_run',
       pollPath: `/v1/runs/${encodeURIComponent(result.runId)}`,
     };
+    const includeOutput =
+      isCompleted ||
+      (!found.descriptor.outputSchema) ||
+      matchesJsonSchema(result.output, found.descriptor.outputSchema);
     const structuredContent = {
       workflowId: result.workflowId,
       runId: result.runId,
       status: result.status,
-      output: result.output,
+      ...(includeOutput ? { output: result.output } : {}),
       ...(isAsyncAccepted ? { asyncAccepted: true, ...pollHints } : {}),
       ...(isPendingApproval ? { pendingApproval: true, ...pollHints } : {}),
     };

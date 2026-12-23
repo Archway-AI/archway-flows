@@ -3,6 +3,7 @@ import type { ConsoleAuthSuccess } from './console-auth.js';
 import { isObject, matchesJsonSchema, validateJsonSchema, type JsonSchema } from './json-schema.js';
 import {
   CONNECT_TOOL_DIGEST_ALGORITHM,
+  buildMcpEnvelopeOutputSchema,
   computeConnectorDigest,
   computeToolDigest,
   flowToMcpToolDescriptor,
@@ -648,6 +649,54 @@ function parseRpcEnvelope(request: unknown):
   return { kind: 'request', id, method: request.method, params: request.params };
 }
 
+function hasUnsafeMetaSecrets(meta: Record<string, unknown>): boolean {
+  for (const [key, value] of Object.entries(meta)) {
+    if (key === 'progressToken') {
+      if (
+        (typeof value !== 'string' && !(typeof value === 'number' && Number.isSafeInteger(value))) ||
+        scanRawSecrets(value).length > 0
+      ) {
+        return true;
+      }
+      continue;
+    }
+    if (scanRawSecrets({ [key]: value }).length > 0) return true;
+  }
+  return false;
+}
+
+function hasUnsafeControlPlaneArgs(toolName: ControlPlaneToolName, args: Record<string, unknown>): boolean {
+  if (
+    (toolName === 'archway_flows_validate' ||
+      toolName === 'archway_flows_save_draft' ||
+      toolName === 'archway_flows_test_step') &&
+    isObject(args.definition)
+  ) {
+    if (scanRawSecrets(args.definition).length > 0) return true;
+    const { definition: _omitted, ...rest } = args;
+    return scanRawSecrets(rest).length > 0;
+  }
+  return scanRawSecrets(args).length > 0;
+}
+
+function hasUnsafeControlPlaneOutput(
+  toolName: ControlPlaneToolName,
+  output: Record<string, unknown>,
+): boolean {
+  if (toolName === 'archway_flows_get' && isObject(output.flow) && isObject(output.flow.definition)) {
+    if (scanRawSecrets(output.flow.definition).length > 0) return true;
+    const { definition: _omittedDef, ...restFlow } = output.flow;
+    const { flow: _omittedFlow, ...restOutput } = output;
+    return scanRawSecrets({ ...restOutput, flow: restFlow }).length > 0;
+  }
+  if (toolName === 'archway_flows_import_n8n' && isObject(output.definition)) {
+    if (scanRawSecrets(output.definition).length > 0) return true;
+    const { definition: _omitted, ...rest } = output;
+    return scanRawSecrets(rest).length > 0;
+  }
+  return scanRawSecrets(output).length > 0;
+}
+
 export async function handleControlPlaneMcpJsonRpc(
   request: unknown,
   handlers: ControlPlaneMcpHandlers,
@@ -702,14 +751,19 @@ export async function handleControlPlaneMcpJsonRpc(
   const descriptor = CONTROL_PLANE_BY_NAME.get(params.name);
   const args = isObject(params.arguments) ? params.arguments : {};
   const meta = isObject(params._meta) ? params._meta : undefined;
-  if (!descriptor || scanRawSecrets(args).length > 0 || (meta && scanRawSecrets(meta).length > 0) || !matchesJsonSchema(args, descriptor.inputSchema)) {
+  if (
+    !descriptor ||
+    hasUnsafeControlPlaneArgs(descriptor.name, args) ||
+    (meta && hasUnsafeMetaSecrets(meta)) ||
+    !matchesJsonSchema(args, descriptor.inputSchema)
+  ) {
     return error(-32602, 'Invalid params');
   }
 
   try {
     assertControlPlaneAccess(descriptor, args, auth);
     const structuredContent = await dispatchControlPlaneTool(descriptor, args, handlers);
-    if (scanRawSecrets(structuredContent).length > 0) {
+    if (hasUnsafeControlPlaneOutput(descriptor.name, structuredContent)) {
       return respond({
         content: [{ type: 'text', text: 'Tool output was rejected.' }],
         isError: true,
@@ -808,24 +862,32 @@ export async function handleAgentMcpJsonRpc(
     }
 
     if (method === 'tools/list') {
-      const flowEntries = publishedFlows.map(({ record, descriptor }) => {
-        const { schemaHash, ...tool } = descriptor;
+      const flowListed = publishedFlows.map(({ record, descriptor }) => {
+        const { schemaHash: _flowHash, outputSchema, ...rest } = descriptor;
+        const advertised: PinnedConnectToolDescriptor = outputSchema
+          ? { ...rest, outputSchema: buildMcpEnvelopeOutputSchema(outputSchema, false) }
+          : rest;
+        const digest = computeToolDigest(advertised);
         return {
-          ...tool,
-          _meta: {
-            digest: schemaHash,
-            digestAlgorithm: CONNECT_TOOL_DIGEST_ALGORITHM,
-            flowSlug: record.flow.slug,
-            surface: 'published-flow',
+          advertised,
+          entry: {
+            ...advertised,
+            _meta: {
+              digest,
+              digestAlgorithm: CONNECT_TOOL_DIGEST_ALGORITHM,
+              flowSlug: record.flow.slug,
+              surface: 'published-flow',
+              ...(outputSchema ? { flowOutputSchema: outputSchema } : {}),
+            },
           },
         };
       });
-      const allEntries = [...CONTROL_PLANE_MCP_TOOLS.map(formatControlPlaneToolEntry), ...flowEntries].sort(
+      const allEntries = [...CONTROL_PLANE_MCP_TOOLS.map(formatControlPlaneToolEntry), ...flowListed.map(x => x.entry)].sort(
         (a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
       );
       const allPinned: PinnedConnectToolDescriptor[] = [
         ...CONTROL_PLANE_MCP_TOOLS,
-        ...publishedFlows.map(x => x.descriptor),
+        ...flowListed.map(x => x.advertised),
       ];
       return respond({
         tools: allEntries,
@@ -850,7 +912,7 @@ export async function handleAgentMcpJsonRpc(
     if ((hasNamespacedMode || hasDirectMode) && executionMode === undefined) {
       return error(-32602, 'Invalid params');
     }
-    if (!found || scanRawSecrets(args).length > 0 || (meta && scanRawSecrets(meta).length > 0) || !matchesJsonSchema(args, found.descriptor.inputSchema)) {
+    if (!found || scanRawSecrets(args).length > 0 || (meta && hasUnsafeMetaSecrets(meta)) || !matchesJsonSchema(args, found.descriptor.inputSchema)) {
       return error(-32602, 'Invalid params');
     }
     if (
@@ -876,11 +938,15 @@ export async function handleAgentMcpJsonRpc(
     ) {
       return respond({ content: [{ type: 'text', text: 'Flow output was rejected.' }], isError: true });
     }
+    const includeOutput =
+      isCompleted ||
+      (!found.descriptor.outputSchema) ||
+      matchesJsonSchema(result.output, found.descriptor.outputSchema);
     const structuredContent = {
       workflowId: result.workflowId,
       runId: result.runId,
       status: result.status,
-      output: result.output,
+      ...(includeOutput ? { output: result.output } : {}),
       ...(isAsyncAccepted ? { asyncAccepted: true, pollTool: 'archway_flows_get_run' } : {}),
       ...(isPendingApproval ? { pendingApproval: true, pollTool: 'archway_flows_get_run' } : {}),
     };

@@ -7,6 +7,7 @@ import {
   handleAgentMcpJsonRpc,
   handleControlPlaneMcpJsonRpc,
   handleFlowMcpJsonRpc,
+  matchesJsonSchema,
   validateJsonSchema,
   type AgentMcpServices,
   type ConsoleAuthSuccess,
@@ -140,6 +141,33 @@ test('handleControlPlaneMcpJsonRpc enforces JSON-RPC, RBAC, confirm gates, and s
 
   assert.equal((await call('tools/call', { name: 'archway_flows_validate', arguments: { definition: { apiKey: 'sk_live_12345678901234567890' } } })).error.code, -32602);
   assert.equal((await call('tools/call', { name: 'archway_flows_list', arguments: {}, _meta: { token: 'sk_live_12345678901234567890' } })).error.code, -32602);
+  assert.equal((await call('tools/call', { name: 'archway_flows_list', arguments: {}, _meta: { progressToken: 'job-42' } })).result.isError, false);
+  assert.equal((await call('tools/call', { name: 'archway_flows_list', arguments: {}, _meta: { progressToken: 42 } })).result.isError, false);
+  assert.equal((await call('tools/call', { name: 'archway_flows_list', arguments: {}, _meta: { progressToken: 'sk_live_12345678901234567890' } })).error.code, -32602);
+
+  const prefixedSecretDef = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'prefixed-http',
+    title: 'Prefixed HTTP',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'call_api',
+        type: 'http_request',
+        method: 'GET',
+        url: 'https://api.example.com/v1/items',
+        headers: { Authorization: { $secretRef: 'env:API_KEY', prefix: 'Bearer ' } },
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'call_api' }],
+  };
+  const prefixedHandlers = makeHandlers(makeAuth(), {
+    async getFlow() { return { ok: true, flow: { slug: 'prefixed-http', definition: prefixedSecretDef } }; },
+  });
+  assert.equal((await call('tools/call', { name: 'archway_flows_validate', arguments: { definition: prefixedSecretDef } }, prefixedHandlers)).result.isError, false);
+  assert.equal((await call('tools/call', { name: 'archway_flows_save_draft', arguments: { definition: prefixedSecretDef } }, prefixedHandlers)).result.isError, false);
+  assert.equal((await call('tools/call', { name: 'archway_flows_get', arguments: { slug: 'prefixed-http' } }, prefixedHandlers)).result.isError, false);
 
   const leakyHandlers = makeHandlers(makeAuth(), {
     async getRun() { return { ok: true, secret: 'sk_live_12345678901234567890' }; },
@@ -207,10 +235,17 @@ test('handleAgentMcpJsonRpc blocks archway_flows_ shadowing and supports async a
   assert.ok(names.includes('archway_flows_publish'));
   assert.ok(!names.includes('archway_flows_shadow'));
   assert.deepEqual(skipped.sort(), ['archway_flows_publish', 'archway_flows_shadow']);
+  const advertisedLookup = listed.result.tools.find((t: any) => t.name === 'lookup_order');
+  assert.equal(validateJsonSchema(advertisedLookup.outputSchema), true);
 
-  const syncRes = await call('tools/call', { name: 'lookup_order', arguments: { orderId: 'ord_1' } });
+  const syncRes = await call('tools/call', {
+    name: 'lookup_order',
+    arguments: { orderId: 'ord_1' },
+    _meta: { progressToken: 'job-42' },
+  });
   assert.equal(syncRes.result.isError, false);
   assert.equal(capturedMode, undefined);
+  assert.equal(matchesJsonSchema(syncRes.result.structuredContent, advertisedLookup.outputSchema), true);
 
   flowStatus = 'running';
   flowAsyncAccepted = true;
@@ -218,12 +253,13 @@ test('handleAgentMcpJsonRpc blocks archway_flows_ shadowing and supports async a
   const asyncRes = await call('tools/call', {
     name: 'lookup_order',
     arguments: { orderId: 'ord_1' },
-    _meta: { executionMode: 'async' },
+    _meta: { executionMode: 'async', progressToken: 'job-43' },
   });
   assert.equal(capturedMode, 'async');
   assert.equal(asyncRes.result.isError, false);
   assert.equal(asyncRes.result.structuredContent.asyncAccepted, true);
   assert.equal(asyncRes.result.structuredContent.pollTool, 'archway_flows_get_run');
+  assert.equal(matchesJsonSchema(asyncRes.result.structuredContent, advertisedLookup.outputSchema), true);
 
   const unrequestedRunning = await call('tools/call', { name: 'lookup_order', arguments: { orderId: 'ord_1' } });
   assert.equal(unrequestedRunning.result.isError, true);
@@ -235,6 +271,7 @@ test('handleAgentMcpJsonRpc blocks archway_flows_ shadowing and supports async a
   assert.equal(approvalRes.result.isError, false);
   assert.equal(approvalRes.result.structuredContent.pendingApproval, true);
   assert.equal(approvalRes.result.structuredContent.pollTool, 'archway_flows_get_run');
+  assert.equal(matchesJsonSchema(approvalRes.result.structuredContent, advertisedLookup.outputSchema), true);
 
   flowOutput = { token: 'sk_live_12345678901234567890' };
   const leakedApproval = await call('tools/call', { name: 'lookup_order', arguments: { orderId: 'ord_1' } });
@@ -249,7 +286,11 @@ test('handleAgentMcpJsonRpc blocks archway_flows_ shadowing and supports async a
       jsonrpc: '2.0',
       id: 2,
       method: 'tools/call',
-      params: { name: 'lookup_order', arguments: { orderId: 'ord_2' }, _meta: { executionMode: 'background' } },
+      params: {
+        name: 'lookup_order',
+        arguments: { orderId: 'ord_2' },
+        _meta: { executionMode: 'background', progressToken: 'job-legacy-2' },
+      },
     },
     {
       auth: makeAuth(),
@@ -268,6 +309,18 @@ test('handleAgentMcpJsonRpc blocks archway_flows_ shadowing and supports async a
   assert.equal(directLegacyIgnored.result.isError, false);
   assert.equal(directLegacyIgnored.result.structuredContent.status, 'succeeded');
 
+  const directList: any = await handleFlowMcpJsonRpc(
+    { jsonrpc: '2.0', id: 20, method: 'tools/list' },
+    {
+      auth: makeAuth(),
+      listFlows: () => [makePublishedFlow('lookup_order')],
+      invokeFlow: () => ({ workflowId: 'w', runId: 'r', status: 'succeeded', output: { totalCents: 1 } }),
+    },
+  );
+  const directOutputSchema = directList.result.tools[0].outputSchema;
+  assert.equal(validateJsonSchema(directOutputSchema), true);
+  assert.equal(matchesJsonSchema(directLegacyIgnored.result.structuredContent, directOutputSchema), true);
+
   const directAsync: any = await handleFlowMcpJsonRpc(
     {
       jsonrpc: '2.0',
@@ -276,7 +329,7 @@ test('handleAgentMcpJsonRpc blocks archway_flows_ shadowing and supports async a
       params: {
         name: 'lookup_order',
         arguments: { orderId: 'ord_3' },
-        _meta: { 'archway.flows/executionMode': 'async' },
+        _meta: { 'archway.flows/executionMode': 'async', progressToken: 'job-legacy-3' },
       },
     },
     {
@@ -296,6 +349,7 @@ test('handleAgentMcpJsonRpc blocks archway_flows_ shadowing and supports async a
   assert.equal(directAsync.result.structuredContent.controlPlaneEndpoint, '/v1/mcp/control-plane');
   assert.equal(directAsync.result.structuredContent.pollTool, 'archway_flows_get_run');
   assert.equal(directAsync.result.structuredContent.pollPath, '/v1/runs/run_3');
+  assert.equal(matchesJsonSchema(directAsync.result.structuredContent, directOutputSchema), true);
 
   const directBadNamespaced: any = await handleFlowMcpJsonRpc(
     {
