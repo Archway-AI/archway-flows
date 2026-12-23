@@ -507,26 +507,28 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
         </section>
       )}
 
-      <div className="studio-filters">
-        <input
-          className="studio-input"
-          aria-label="Search automations"
-          placeholder="Search automations"
-          value={query}
-          onChange={event => setParam({ q: event.target.value })}
-        />
-        <select
-          className="studio-input"
-          aria-label="Automation status"
-          value={statusFilter}
-          onChange={event => setParam({ status: event.target.value })}
-        >
-          <option value="">All statuses</option>
-          <option value="active">Active</option>
-          <option value="draft">Draft</option>
-          <option value="inactive">Inactive</option>
-        </select>
-      </div>
+      {!(resource.state === 'ready' && resource.data.length === 0) && (
+        <div className="studio-filters">
+          <input
+            className="studio-input"
+            aria-label="Search automations"
+            placeholder="Search automations"
+            value={query}
+            onChange={event => setParam({ q: event.target.value })}
+          />
+          <select
+            className="studio-input"
+            aria-label="Automation status"
+            value={statusFilter}
+            onChange={event => setParam({ status: event.target.value })}
+          >
+            <option value="">All statuses</option>
+            <option value="active">Active</option>
+            <option value="draft">Draft</option>
+            <option value="inactive">Inactive</option>
+          </select>
+        </div>
+      )}
 
       <ResourceView value={resource} retry={retry}>
         {entries => {
