@@ -219,7 +219,7 @@ export async function handleFlowMcpJsonRpc(request: unknown, services: McpBridge
     const isAsyncAccepted =
       result.asyncAccepted === true &&
       ((executionMode === 'async' && result.status === 'running') ||
-        (result.resumedFromApproval === true && ['pending', 'queued', 'running', 'waiting'].includes(result.status)));
+        (result.resumedFromApproval === true && ['queued', 'running', 'waiting'].includes(result.status)));
     const isPendingApproval = result.status === 'waiting_approval';
     if (result.outputRejected === true || scanRawSecrets(result.output).length || (isCompleted && found.descriptor.outputSchema && !matchesJsonSchema(result.output, found.descriptor.outputSchema))) {
       return respond({ content: [{ type: 'text', text: 'Flow output was rejected.' }], isError: true });

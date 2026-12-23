@@ -3120,7 +3120,10 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                   await clearBridgeValidationLease(client, runRecordId);
                 } else if (
                   expectedOutputSchema === undefined &&
-                  (lockedStatus === 'waiting_approval' || lockedStatus === 'running')
+                  (lockedStatus === 'waiting_approval' ||
+                    lockedStatus === 'running' ||
+                    lockedStatus === 'waiting' ||
+                    lockedStatus === 'queued')
                 ) {
                   await clearBridgeValidationLease(client, runRecordId);
                 } else {
@@ -3163,13 +3166,14 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                   },
                 };
               }
-              const watchIsTerminal = TERMINAL_RUN_STATUSES.has(watchStatus);
+              const watchIsAsyncResumed =
+                watchStatus === 'running' || watchStatus === 'waiting' || watchStatus === 'queued';
               return {
                 workflowId,
                 runId: persistedRunId,
                 status: watchStatus,
                 output: undefined,
-                ...(!watchIsTerminal ? { asyncAccepted: true, resumedFromApproval: true } : {}),
+                ...(watchIsAsyncResumed ? { asyncAccepted: true, resumedFromApproval: true } : {}),
               };
             }
             if (syncOutcome.kind === 'error') {
@@ -4102,7 +4106,10 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                   await clearValidationLease(client, runRecordId);
                 } else if (
                   !requiresSyncOutputSchema &&
-                  (lockedStatus === 'waiting_approval' || lockedStatus === 'running')
+                  (lockedStatus === 'waiting_approval' ||
+                    lockedStatus === 'running' ||
+                    lockedStatus === 'waiting' ||
+                    lockedStatus === 'queued')
                 ) {
                   await clearValidationLease(client, runRecordId);
                 } else {
@@ -4132,9 +4139,11 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
               const steps = (await loadBudgetedRunSteps(identity.orgId, runRecordId)) ?? [];
               const watchIsApproval = watchStatus === 'waiting_approval';
               const watchIsCompleted = TERMINAL_RUN_STATUSES.has(watchStatus);
+              const watchIsAsyncResumed =
+                watchStatus === 'running' || watchStatus === 'waiting' || watchStatus === 'queued';
               const watchIsFailed = ['failed', 'cancelled', 'timed_out', 'start_failed'].includes(watchStatus);
               return {
-                ok: !watchIsFailed,
+                ok: !watchIsFailed && (watchIsApproval || watchIsAsyncResumed || watchIsCompleted),
                 mode: 'sync',
                 workflowId,
                 runId: persistedRunId,
@@ -4142,7 +4151,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                 status: watchStatus,
                 ...(watchIsCompleted ? { completed: true } : {}),
                 ...(watchIsApproval ? { pendingApproval: true, pollTool: 'archway_flows_get_run' } : {}),
-                ...(!watchIsApproval && !watchIsCompleted ? { asyncAccepted: true, pollTool: 'archway_flows_get_run' } : {}),
+                ...(watchIsAsyncResumed ? { asyncAccepted: true, pollTool: 'archway_flows_get_run' } : {}),
                 run: sanitizeSseRun(watchOutcome.row),
                 steps,
               };

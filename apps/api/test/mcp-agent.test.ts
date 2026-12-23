@@ -1823,7 +1823,7 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
     assert.equal(t504After.body.result.structuredContent.run.error_summary, 'output_validation_incomplete');
   }
 
-  for (const postWatchStatus of ['failed', 'cancelled', 'running'] as const) {
+  for (const postWatchStatus of ['failed', 'cancelled', 'running', 'waiting', 'queued'] as const) {
     let watchRaceArmed = false;
     let watchRaceRunId = '';
     let releaseWatchRace: () => void = () => {};
@@ -1871,7 +1871,7 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
         },
       },
     });
-    const isResumed = postWatchStatus === 'running';
+    const isResumed = postWatchStatus === 'running' || postWatchStatus === 'waiting' || postWatchStatus === 'queued';
     const wrTrigRes = await Promise.resolve(
       watchRaceApp.request('/v1/mcp/agent', {
         method: 'POST',
@@ -1894,6 +1894,12 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
     if (isResumed) {
       assert.equal(wrTrigRes.result.structuredContent.asyncAccepted, true);
       assert.equal(wrTrigRes.result.structuredContent.pollTool, 'archway_flows_get_run');
+      await postStep(watchRaceRunId, 'succeeded');
+      const wrTrigPolled = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+        name: 'archway_flows_get_run',
+        arguments: { runId: watchRaceRunId },
+      });
+      assert.equal(wrTrigPolled.body.result.structuredContent.run.status, 'succeeded');
     }
 
     for (const mcpEndpoint of ['/v1/mcp', '/v1/mcp/agent'] as const) {
@@ -1917,6 +1923,12 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
       if (isResumed) {
         assert.equal(wrPubRes.result.structuredContent.asyncAccepted, true);
         assert.equal(wrPubRes.result.structuredContent.pollTool, 'archway_flows_get_run');
+        await postStep(watchRaceRunId, 'succeeded');
+        const wrPubPolled = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+          name: 'archway_flows_get_run',
+          arguments: { runId: watchRaceRunId },
+        });
+        assert.equal(wrPubPolled.body.result.structuredContent.run.status, 'succeeded');
       }
     }
   }
