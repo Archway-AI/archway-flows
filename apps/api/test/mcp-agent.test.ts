@@ -1,0 +1,571 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { applyControlPlaneSchema, createPool } from '@archwayai/flows-db';
+import {
+  createApp,
+  createStaticTokenAuthResolver,
+  signInternalRequest,
+  type StartWorkflowRequest,
+} from '../dist/index.js';
+
+test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, async handoff, RBAC, and RLS', async (t) => {
+  const adminUrl = process.env.FLOWS_TEST_DATABASE_URL ?? process.env.DATABASE_URL;
+  if (!adminUrl) {
+    t.skip('DATABASE_URL not configured');
+    return;
+  }
+  const appUrlRaw = process.env.FLOWS_APP_DATABASE_URL;
+  const parsedAppUrl = appUrlRaw ? new URL(appUrlRaw) : new URL(adminUrl);
+  const appPassword = appUrlRaw
+    ? decodeURIComponent(parsedAppUrl.password)
+    : (process.env.FLOWS_TEST_APP_PASSWORD ?? 'flows_test_app_password_2026');
+  if (!appUrlRaw) {
+    parsedAppUrl.username = 'flows_app';
+    parsedAppUrl.password = appPassword;
+  }
+  const adminPool = createPool(adminUrl, { connectionTimeoutMillis: 1000 });
+  try {
+    await adminPool.query('SELECT 1');
+  } catch (error) {
+    await adminPool.end();
+    if (process.env.FLOWS_REQUIRE_PG === '1' || process.env.FLOWS_TEST_DATABASE_URL) throw error;
+    t.skip('Postgres unavailable');
+    return;
+  }
+  try {
+    const existingRole = await adminPool.query("SELECT 1 FROM pg_roles WHERE rolname='flows_app'");
+    if (!existingRole.rows.length || process.env.FLOWS_TEST_BOOTSTRAP === '1') {
+      await applyControlPlaneSchema(adminPool, { appPassword });
+    }
+  } finally {
+    await adminPool.end();
+  }
+  const pool = createPool(parsedAppUrl.toString());
+  t.after(async () => {
+    await pool.end();
+  });
+
+  const orgA = `org_mcp_a_${randomUUID().slice(0, 8)}`;
+  const orgB = `org_mcp_b_${randomUUID().slice(0, 8)}`;
+  const tokAdminA = `tok_adm_a_${randomUUID()}`;
+  const tokEditorA = `tok_ed_a_${randomUUID()}`;
+  const tokViewerA = `tok_vw_a_${randomUUID()}`;
+  const tokNoScopeA = `tok_ns_a_${randomUUID()}`;
+  const tokAdminB = `tok_adm_b_${randomUUID()}`;
+  const internalSecret = 'internal_test_secret_agent_mcp_123456';
+
+  const startedAsync: StartWorkflowRequest[] = [];
+  const startedSync: StartWorkflowRequest[] = [];
+  let nextSyncStatus = 'succeeded';
+  let nextSyncOutput: unknown = { totalCents: 2500 };
+
+  const app = createApp({
+    pool,
+    internalAuthSecret: internalSecret,
+    ingressResolver: async () => null,
+    authResolver: createStaticTokenAuthResolver({
+      [tokAdminA]: { orgId: orgA, actorId: 'admin-a', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+      [tokEditorA]: { orgId: orgA, actorId: 'editor-a', orgRole: 'editor', scopes: ['flows:read', 'flows:write'] },
+      [tokViewerA]: { orgId: orgA, actorId: 'viewer-a', orgRole: 'viewer', scopes: ['flows:read'] },
+      [tokNoScopeA]: { orgId: orgA, actorId: 'noscope-a', orgRole: 'member', scopes: [] },
+      [tokAdminB]: { orgId: orgB, actorId: 'admin-b', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+    }),
+    workflowStarter: {
+      async startWorkflow(req) {
+        startedAsync.push(req);
+        return { workflowId: req.workflowId, runId: `trun_async_${startedAsync.length}` };
+      },
+      async startSyncWebhook(req) {
+        startedSync.push(req);
+        return {
+          status: 200,
+          headers: {},
+          body: nextSyncOutput,
+          output: nextSyncOutput,
+          runId: `trun_sync_${startedSync.length}`,
+          runStatus: nextSyncStatus,
+        };
+      },
+      async listConnectTools(req) {
+        return {
+          liveAvailable: true,
+          skippedCount: 0,
+          truncated: false,
+          tools: [
+            {
+              name: 'shopify.get_order',
+              description: `Fetch order for ${req.connectProfileSlug}`,
+              schemaHash: `sha256:${'a'.repeat(64)}`,
+              inputSchema: { type: 'object', properties: { orderId: { type: 'string' } }, required: ['orderId'], additionalProperties: false },
+              annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+            },
+          ],
+        };
+      },
+    },
+  });
+
+  const rpc = async (path: string, token: string, method: string, params?: unknown) => {
+    const res = await app.request(path, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, ...(params === undefined ? {} : { params }) }),
+    });
+    return { status: res.status, body: (await res.json()) as any };
+  };
+
+  assert.equal((await app.request('/v1/mcp/control-plane', { method: 'POST', body: '{}' })).status, 401);
+  assert.equal((await app.request('/v1/mcp/agent', { method: 'POST', body: '{}' })).status, 401);
+
+  const noScopeRes = await rpc('/v1/mcp/agent', tokNoScopeA, 'tools/list');
+  assert.equal(noScopeRes.status, 200);
+  assert.equal(noScopeRes.body.error.code, -32003);
+
+  const discoverViewer = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+    name: 'archway_flows_discover_tools',
+    arguments: { connectProfileSlug: 'store-primary', includeWebhookProviders: true },
+  });
+  assert.equal(discoverViewer.status, 200);
+  assert.equal(discoverViewer.body.result.isError, false);
+  assert.equal(discoverViewer.body.result.structuredContent.liveAvailable, true);
+  assert.ok(discoverViewer.body.result.structuredContent.webhookProviders.length >= 15);
+
+  const discoverRefreshViewer = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+    name: 'archway_flows_discover_tools',
+    arguments: { connectProfileSlug: 'store-primary', refresh: true },
+  });
+  assert.equal(discoverRefreshViewer.body.error.code, -32003);
+
+  const imported = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+    name: 'archway_flows_import_n8n',
+    arguments: {
+      slug: 'imported-agent-flow',
+      title: 'Imported Agent Flow',
+      workflow: {
+        name: 'Demo',
+        nodes: [
+          { id: '1', name: 'Manual Trigger', type: 'n8n-nodes-base.manualTrigger', typeVersion: 1, position: [0, 0], parameters: {} },
+          { id: '2', name: 'Set Fields', type: 'n8n-nodes-base.set', typeVersion: 3, position: [240, 0], parameters: { assignments: { assignments: [{ name: 'ok', value: 'yes', type: 'string' }] } } },
+        ],
+        connections: {
+          'Manual Trigger': { main: [[{ node: 'Set Fields', type: 'main', index: 0 }]] },
+        },
+      },
+    },
+  });
+  assert.equal(imported.body.result.isError, false);
+  assert.equal(imported.body.result.structuredContent.definition.slug, 'imported-agent-flow');
+
+  const invalidDraft = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'never-orphaned',
+    title: 'Broken',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [{ id: 'done', type: 'noop' }],
+    edges: [{ from: 'start', port: 'out', to: 'missing_node' }],
+  };
+  const valBad = await rpc('/v1/mcp/control-plane', tokViewerA, 'tools/call', {
+    name: 'archway_flows_validate',
+    arguments: { definition: invalidDraft },
+  });
+  assert.equal(valBad.body.result.isError, true);
+  assert.equal(valBad.body.result.structuredContent.ok, false);
+
+  const saveBad = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+    name: 'archway_flows_save_draft',
+    arguments: { definition: invalidDraft, createOnly: true },
+  });
+  assert.equal(saveBad.body.result.isError, true);
+  const checkOrphan = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+    name: 'archway_flows_get',
+    arguments: { slug: 'never-orphaned' },
+  });
+  assert.equal(checkOrphan.body.result.isError, true);
+  assert.equal(checkOrphan.body.result.structuredContent.error, 'not_found');
+
+  const manualFlowDef = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'agent-echo',
+    title: 'Agent Echo',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'shape',
+        type: 'transform',
+        input: {},
+        fields: {
+          echoed: { $expr: 'trigger.note' },
+          tag: 'v1',
+        },
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'shape' }],
+  };
+
+  const viewerSave = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+    name: 'archway_flows_save_draft',
+    arguments: { definition: manualFlowDef, createOnly: true },
+  });
+  assert.equal(viewerSave.body.error.code, -32003);
+
+  const savedV1 = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+    name: 'archway_flows_save_draft',
+    arguments: { definition: manualFlowDef, createOnly: true },
+  });
+  assert.equal(savedV1.body.result.isError, false);
+  assert.equal(savedV1.body.result.structuredContent.created, true);
+  assert.equal(savedV1.body.result.structuredContent.versionNum, 1);
+  const version1Id = savedV1.body.result.structuredContent.flowVersionId;
+
+  const conflictCreateOnly = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+    name: 'archway_flows_save_draft',
+    arguments: { definition: manualFlowDef, createOnly: true },
+  });
+  assert.equal(conflictCreateOnly.body.result.isError, true);
+  assert.equal(conflictCreateOnly.body.result.structuredContent.error, 'slug_already_exists');
+
+  const savedV2 = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+    name: 'archway_flows_save_draft',
+    arguments: { definition: manualFlowDef },
+  });
+  assert.equal(savedV2.body.result.isError, false);
+  assert.equal(savedV2.body.result.structuredContent.created, false);
+  assert.equal(savedV2.body.result.structuredContent.versionNum, 2);
+  const version2Id = savedV2.body.result.structuredContent.flowVersionId;
+  assert.notEqual(version2Id, version1Id);
+
+  const listedDrafts = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+    name: 'archway_flows_list',
+    arguments: { status: 'draft' },
+  });
+  assert.equal(listedDrafts.body.result.structuredContent.count, 1);
+  assert.equal(listedDrafts.body.result.structuredContent.flows[0].trigger_type, 'manual');
+
+  const testStepDraft = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+    name: 'archway_flows_test_step',
+    arguments: { slug: 'agent-echo', nodeId: 'shape', triggerPayload: { note: 'hello-agent' } },
+  });
+  assert.equal(testStepDraft.body.result.isError, false);
+  assert.equal(testStepDraft.body.result.structuredContent.executedExternalWrites, 0);
+  assert.deepEqual(testStepDraft.body.result.structuredContent.output, { echoed: 'hello-agent', tag: 'v1' });
+
+  const simDraft = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+    name: 'archway_flows_simulate',
+    arguments: { slug: 'agent-echo', triggerPayload: { note: 'sim-agent' } },
+  });
+  assert.equal(simDraft.body.result.isError, false);
+  assert.equal(simDraft.body.result.structuredContent.executedExternalWrites, 0);
+
+  const editorPublish = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+    name: 'archway_flows_publish',
+    arguments: { slug: 'agent-echo', flowVersionId: version2Id, confirm: true },
+  });
+  assert.equal(editorPublish.body.error.code, -32003);
+
+  const adminPublish = await rpc('/v1/mcp/agent', tokAdminA, 'tools/call', {
+    name: 'archway_flows_publish',
+    arguments: { slug: 'agent-echo', flowVersionId: version2Id, confirm: true },
+  });
+  assert.equal(adminPublish.body.result.isError, false);
+
+  const syncRun = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+    name: 'archway_flows_trigger_run',
+    arguments: { slug: 'agent-echo', payload: { note: 'sync-1' }, mode: 'sync', idempotencyKey: 'idem_001' },
+  });
+  assert.equal(syncRun.body.result.isError, false);
+  assert.equal(syncRun.body.result.structuredContent.mode, 'sync');
+  assert.equal(syncRun.body.result.structuredContent.status, 'succeeded');
+  const syncCountAfterFirst = startedSync.length;
+
+  const dedupedRun = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+    name: 'archway_flows_trigger_run',
+    arguments: { slug: 'agent-echo', payload: { note: 'sync-1' }, mode: 'sync', idempotencyKey: 'idem_001' },
+  });
+  assert.equal(dedupedRun.body.result.isError, false);
+  assert.equal(dedupedRun.body.result.structuredContent.deduplicated, true);
+  assert.equal(dedupedRun.body.result.structuredContent.runRecordId, syncRun.body.result.structuredContent.runRecordId);
+  assert.equal(startedSync.length, syncCountAfterFirst);
+
+  const asyncRun = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+    name: 'archway_flows_trigger_run',
+    arguments: { slug: 'agent-echo', payload: { note: 'async-1' }, mode: 'async', idempotencyKey: 'idem_async_1' },
+  });
+  assert.equal(asyncRun.body.result.isError, false);
+  assert.equal(asyncRun.body.result.structuredContent.asyncAccepted, true);
+  assert.equal(asyncRun.body.result.structuredContent.pollTool, 'archway_flows_get_run');
+  const asyncRunRecordId = asyncRun.body.result.structuredContent.runRecordId;
+
+  const waitPromise = rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+    name: 'archway_flows_wait_run',
+    arguments: { runId: asyncRunRecordId, timeoutMs: 3000 },
+  });
+
+  await new Promise(resolve => setTimeout(resolve, 40));
+  const stepPath = `/internal/runs/${asyncRunRecordId}/steps`;
+  const stepPayload = JSON.stringify({
+    org_id: orgA,
+    run_id: asyncRunRecordId,
+    node_id: 'shape',
+    attempt: 1,
+    status: 'succeeded',
+    output_json: { echoed: 'async-1', tag: 'v1' },
+    ledger_action_id: 'act_agent_001',
+    ledger_receipt_id: 'rcpt_agent_001',
+    duration_ms: 12,
+    run_status: 'succeeded',
+  });
+  const sig = signInternalRequest('POST', stepPath, Buffer.from(stepPayload), internalSecret, Math.floor(Date.now() / 1000));
+  const stepRes = await app.request(stepPath, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-archway-org-id': orgA,
+      'x-archway-internal-signature': sig,
+    },
+    body: stepPayload,
+  });
+  assert.equal(stepRes.status, 200);
+
+  const waited = await waitPromise;
+  assert.equal(waited.body.result.isError, false);
+  assert.equal(waited.body.result.structuredContent.completed, true);
+  assert.equal(waited.body.result.structuredContent.run.status, 'succeeded');
+  assert.equal(waited.body.result.structuredContent.steps[0].ledger_receipt_id, 'rcpt_agent_001');
+
+  const getRunOrgA = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+    name: 'archway_flows_get_run',
+    arguments: { runId: asyncRunRecordId },
+  });
+  assert.equal(getRunOrgA.body.result.isError, false);
+  assert.equal(getRunOrgA.body.result.structuredContent.steps[0].ledger_receipt_id, 'rcpt_agent_001');
+
+  const getRunOrgB = await rpc('/v1/mcp/agent', tokAdminB, 'tools/call', {
+    name: 'archway_flows_get_run',
+    arguments: { runId: asyncRunRecordId },
+  });
+  assert.equal(getRunOrgB.body.result.isError, true);
+  assert.equal(getRunOrgB.body.result.structuredContent.error, 'not_found');
+
+  const listRunsA = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+    name: 'archway_flows_list_runs',
+    arguments: { flowSlug: 'agent-echo', status: 'succeeded', limit: 10 },
+  });
+  assert.equal(listRunsA.body.result.structuredContent.count, 2);
+
+  const mutatingDef = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'agent-mutate',
+    title: 'Agent Mutate',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'post_it',
+        type: 'http_request',
+        method: 'POST',
+        url: 'https://api.example.com/v1/orders',
+        sideEffects: 'non_idempotent',
+        idempotencyKey: 'ord_static_1',
+        body: { ok: true },
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'post_it' }],
+  };
+  const mutDraft = await rpc('/v1/mcp/agent', tokAdminA, 'tools/call', {
+    name: 'archway_flows_save_draft',
+    arguments: { definition: mutatingDef, createOnly: true },
+  });
+  await rpc('/v1/mcp/agent', tokAdminA, 'tools/call', {
+    name: 'archway_flows_publish',
+    arguments: { slug: 'agent-mutate', flowVersionId: mutDraft.body.result.structuredContent.flowVersionId, confirm: true },
+  });
+  const editorMutateBlocked = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+    name: 'archway_flows_trigger_run',
+    arguments: { slug: 'agent-mutate', mode: 'async' },
+  });
+  assert.equal(editorMutateBlocked.body.error.code, -32003);
+  const adminMutateOk = await rpc('/v1/mcp/agent', tokAdminA, 'tools/call', {
+    name: 'archway_flows_trigger_run',
+    arguments: { slug: 'agent-mutate', mode: 'async' },
+  });
+  assert.equal(adminMutateOk.body.result.isError, false);
+  assert.equal(adminMutateOk.body.result.structuredContent.asyncAccepted, true);
+
+  const webhookDef = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'webhook-only',
+    title: 'Webhook Only',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'webhook', authMode: 'hmac' },
+    nodes: [{ id: 'done', type: 'noop' }],
+    edges: [{ from: 'start', port: 'out', to: 'done' }],
+  };
+  const whDraft = await rpc('/v1/mcp/agent', tokAdminA, 'tools/call', {
+    name: 'archway_flows_save_draft',
+    arguments: { definition: webhookDef, createOnly: true },
+  });
+  await rpc('/v1/mcp/agent', tokAdminA, 'tools/call', {
+    name: 'archway_flows_publish',
+    arguments: { slug: 'webhook-only', flowVersionId: whDraft.body.result.structuredContent.flowVersionId, confirm: true },
+  });
+  const triggerWebhookBlocked = await rpc('/v1/mcp/agent', tokAdminA, 'tools/call', {
+    name: 'archway_flows_trigger_run',
+    arguments: { slug: 'webhook-only' },
+  });
+  assert.equal(triggerWebhookBlocked.body.result.isError, true);
+  assert.equal(triggerWebhookBlocked.body.result.structuredContent.error, 'trigger_not_supported');
+
+  const mcpToolDef = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'lookup-order',
+    title: 'Lookup Order',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: {
+      id: 'start',
+      type: 'mcp_tool',
+      toolName: 'lookup_order',
+      inputSchema: { type: 'object', properties: { orderId: { type: 'string' } }, required: ['orderId'], additionalProperties: false },
+      outputSchema: { type: 'object', properties: { totalCents: { type: 'integer' } }, required: ['totalCents'], additionalProperties: false },
+    },
+    nodes: [{ id: 'done', type: 'noop' }],
+    edges: [{ from: 'start', port: 'out', to: 'done' }],
+  };
+  const shadowDef = {
+    ...mcpToolDef,
+    slug: 'shadow-attempt',
+    title: 'Shadow Attempt',
+    trigger: { ...mcpToolDef.trigger, toolName: 'archway_flows_shadow' },
+  };
+  for (const def of [mcpToolDef, shadowDef]) {
+    const d = await rpc('/v1/mcp/agent', tokAdminA, 'tools/call', {
+      name: 'archway_flows_save_draft',
+      arguments: { definition: def, createOnly: true },
+    });
+    await rpc('/v1/mcp/agent', tokAdminA, 'tools/call', {
+      name: 'archway_flows_publish',
+      arguments: { slug: def.slug, flowVersionId: d.body.result.structuredContent.flowVersionId, confirm: true },
+    });
+  }
+
+  const legacyList = await rpc('/v1/mcp', tokViewerA, 'tools/list');
+  const legacyNames = legacyList.body.result.tools.map((x: any) => x.name);
+  assert.ok(legacyNames.includes('lookup_order'));
+  assert.ok(!legacyNames.includes('archway_flows_publish'));
+
+  const agentList = await rpc('/v1/mcp/agent', tokViewerA, 'tools/list');
+  const agentNames = agentList.body.result.tools.map((x: any) => x.name);
+  assert.equal(agentNames.length, 15);
+  assert.ok(agentNames.includes('lookup_order'));
+  assert.ok(agentNames.includes('archway_flows_publish'));
+  assert.ok(!agentNames.includes('archway_flows_shadow'));
+
+  const asyncBefore = startedAsync.length;
+  const agentAsyncCall = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+    name: 'lookup_order',
+    arguments: { orderId: 'ord_99' },
+    _meta: { executionMode: 'async' },
+  });
+  assert.equal(agentAsyncCall.body.result.isError, false);
+  assert.equal(agentAsyncCall.body.result.structuredContent.asyncAccepted, true);
+  assert.equal(startedAsync.length, asyncBefore + 1);
+
+  nextSyncStatus = 'waiting_approval';
+  nextSyncOutput = { warrantId: 'war_42' };
+  const legacyApproval = await rpc('/v1/mcp', tokEditorA, 'tools/call', {
+    name: 'lookup_order',
+    arguments: { orderId: 'ord_100' },
+  });
+  assert.equal(legacyApproval.body.result.isError, false);
+  assert.equal(legacyApproval.body.result.structuredContent.pendingApproval, true);
+  assert.equal(legacyApproval.body.result.structuredContent.pollTool, 'archway_flows_get_run');
+
+  const fallbackStarted: StartWorkflowRequest[] = [];
+  const fallbackApp = createApp({
+    pool,
+    internalAuthSecret: internalSecret,
+    ingressResolver: async () => null,
+    authResolver: createStaticTokenAuthResolver({
+      [tokAdminA]: { orgId: orgA, actorId: 'admin-a', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+    }),
+    workflowStarter: {
+      async startWorkflow(req) {
+        fallbackStarted.push(req);
+        const runId = `trun_fb_${fallbackStarted.length}`;
+        setTimeout(async () => {
+          const path = `/internal/runs/${req.runRecordId}/steps`;
+          const body = JSON.stringify({
+            org_id: orgA,
+            run_id: req.runRecordId,
+            node_id: 'shape',
+            attempt: 1,
+            status: 'succeeded',
+            output_json: { echoed: 'fallback-ok', tag: 'v1' },
+            ledger_receipt_id: 'rcpt_fb_001',
+            duration_ms: 8,
+            run_status: 'succeeded',
+          });
+          const s = signInternalRequest('POST', path, Buffer.from(body), internalSecret, Math.floor(Date.now() / 1000));
+          await fallbackApp.request(path, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-archway-org-id': orgA, 'x-archway-internal-signature': s },
+            body,
+          });
+        }, 30);
+        return { workflowId: req.workflowId, runId };
+      },
+    },
+  });
+  const fbRes = await fallbackApp.request('/v1/mcp/agent', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${tokAdminA}`, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 9,
+      method: 'tools/call',
+      params: {
+        name: 'archway_flows_trigger_run',
+        arguments: { slug: 'agent-echo', payload: { note: 'fallback-ok' }, mode: 'sync', waitTimeoutMs: 2000 },
+      },
+    }),
+  });
+  const fbBody = (await fbRes.json()) as any;
+  assert.equal(fbRes.status, 200);
+  assert.equal(fbBody.result.isError, false);
+  assert.equal(fbBody.result.structuredContent.completed, true);
+  assert.equal(fbBody.result.structuredContent.steps[0].ledger_receipt_id, 'rcpt_fb_001');
+
+  const quotaApp = createApp({
+    pool,
+    internalAuthSecret: internalSecret,
+    ingressResolver: async () => null,
+    quotaCeiling: { max_runs_per_day: 1, max_runs_per_month: 1, max_steps_per_month: 100, max_concurrent_runs: 1 },
+    authResolver: createStaticTokenAuthResolver({
+      [tokAdminA]: { orgId: orgA, actorId: 'admin-a', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+    }),
+    workflowStarter: {
+      async startWorkflow(req) {
+        return { workflowId: req.workflowId, runId: `trun_q_${randomUUID()}` };
+      },
+    },
+  });
+  const quotaRes = await quotaApp.request('/v1/mcp/agent', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${tokAdminA}`, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 10,
+      method: 'tools/call',
+      params: {
+        name: 'archway_flows_trigger_run',
+        arguments: { slug: 'agent-echo', mode: 'async' },
+      },
+    }),
+  });
+  assert.equal(quotaRes.status, 429);
+});

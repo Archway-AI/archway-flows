@@ -1,0 +1,268 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  CONTROL_PLANE_MCP_TOOLS,
+  CONTROL_PLANE_TOOL_PREFIX,
+  McpControlPlaneError,
+  handleAgentMcpJsonRpc,
+  handleControlPlaneMcpJsonRpc,
+  handleFlowMcpJsonRpc,
+  validateJsonSchema,
+  type AgentMcpServices,
+  type ConsoleAuthSuccess,
+  type ControlPlaneMcpHandlers,
+  type PublishedFlowRecord,
+} from '../dist/index.js';
+
+function makeAuth(overrides: Partial<ConsoleAuthSuccess> = {}): ConsoleAuthSuccess {
+  return {
+    ok: true,
+    actorKind: 'person',
+    subject: 'agent-1',
+    orgId: 'org-a',
+    orgRole: 'admin',
+    scopes: ['flows:read', 'flows:write'],
+    expiresAtMs: 9_999_999_999_999,
+    ...overrides,
+  };
+}
+
+function makePublishedFlow(toolName: string, overrides: Partial<PublishedFlowRecord> = {}): PublishedFlowRecord {
+  return {
+    published: true,
+    enabled: true,
+    flow: {
+      schema: 'archway.flows.definition.v1',
+      slug: toolName.replace(/_/g, '-'),
+      title: toolName,
+      tenant: { connectProfileSlug: 'store-primary' },
+      trigger: {
+        id: 'start',
+        type: 'mcp_tool',
+        toolName,
+        inputSchema: {
+          type: 'object',
+          properties: { orderId: { type: 'string' } },
+          additionalProperties: false,
+        },
+        outputSchema: {
+          type: 'object',
+          properties: { totalCents: { type: 'integer' } },
+          required: ['totalCents'],
+          additionalProperties: false,
+        },
+      },
+      nodes: [{ id: 'done', type: 'noop' }],
+      edges: [{ from: 'start', port: 'out', to: 'done' }],
+    },
+    ...overrides,
+  };
+}
+
+function makeHandlers(auth: ConsoleAuthSuccess, overrides: Partial<ControlPlaneMcpHandlers> = {}): ControlPlaneMcpHandlers {
+  return {
+    auth,
+    async listFlows(_orgId, args) { return { ok: true, status: args.status ?? null, flows: [] }; },
+    async getFlow(_orgId, args) { return { ok: true, slug: args.slug }; },
+    async discoverTools(_orgId, args) { return { ok: true, profile: args.connectProfileSlug, refresh: args.refresh === true }; },
+    async getObservedSchemas(_orgId, args) { return { ok: true, slug: args.slug }; },
+    async validateFlow(_orgId, _args) { return { ok: true, findings: [] }; },
+    async importN8n(_orgId, _args) { return { ok: true, definition: {} }; },
+    async saveDraft(_orgId, args) { return { ok: true, created: true, createOnly: args.createOnly === true }; },
+    async testStep(_orgId, args) { return { ok: true, nodeId: args.nodeId }; },
+    async simulateFlow(_orgId, args) { return { ok: true, slug: args.slug }; },
+    async publishFlow(_orgId, args) { return { ok: true, slug: args.slug, flowVersionId: args.flowVersionId }; },
+    async triggerRun(_orgId, args) { return { ok: true, slug: args.slug, mode: args.mode ?? 'sync' }; },
+    async listRuns(_orgId, args) { return { ok: true, limit: args.limit ?? 50, runs: [] }; },
+    async getRun(_orgId, args) { return { ok: true, runId: args.runId }; },
+    async waitRun(_orgId, args) { return { ok: true, runId: args.runId, completed: true }; },
+    ...overrides,
+  };
+}
+
+test('CONTROL_PLANE_MCP_TOOLS defines 14 sorted valid tools with pinned digests', () => {
+  assert.equal(CONTROL_PLANE_MCP_TOOLS.length, 14);
+  const names = CONTROL_PLANE_MCP_TOOLS.map(t => t.name);
+  assert.deepEqual(names, [...names].sort());
+  assert.equal(new Set(names).size, 14);
+  for (const tool of CONTROL_PLANE_MCP_TOOLS) {
+    assert.ok(tool.name.startsWith(CONTROL_PLANE_TOOL_PREFIX));
+    assert.equal(validateJsonSchema(tool.inputSchema), true);
+    assert.match(tool.schemaHash, /^sha256:[a-f0-9]{64}$/);
+  }
+});
+
+test('handleControlPlaneMcpJsonRpc enforces JSON-RPC, RBAC, confirm gates, and secret guards', async () => {
+  const adminHandlers = makeHandlers(makeAuth({ orgRole: 'admin' }));
+  const call = async (method: string, params?: unknown, handlers = adminHandlers): Promise<any> =>
+    handleControlPlaneMcpJsonRpc(
+      { jsonrpc: '2.0', id: 1, method, ...(params === undefined ? {} : { params }) },
+      handlers,
+    );
+
+  const init = await call('initialize');
+  assert.equal(init.result.serverInfo.name, 'archway-flows-control-plane');
+  assert.deepEqual((await call('ping')).result, {});
+  assert.equal(await handleControlPlaneMcpJsonRpc({ jsonrpc: '2.0', method: 'notifications/initialized' }, adminHandlers), null);
+  assert.equal((await call('unknown/method')).error.code, -32601);
+  assert.equal(((await handleControlPlaneMcpJsonRpc({ jsonrpc: '1.0', id: 1, method: 'ping' }, adminHandlers)) as any).error.code, -32600);
+  assert.equal((await call('tools/call', { name: 'archway_flows_list', _meta: 'bad' })).error.code, -32602);
+
+  const listed = await call('tools/list');
+  assert.equal(listed.result.tools.length, 14);
+  assert.match(listed.result._meta.connectorDigest, /^sha256:[a-f0-9]{64}$/);
+
+  const noScopeHandlers = makeHandlers(makeAuth({ orgRole: 'viewer', scopes: [] }));
+  assert.equal((await call('tools/list', undefined, noScopeHandlers)).error.code, -32003);
+
+  const firstPartyViewer = makeHandlers(makeAuth({ orgRole: 'viewer', scopes: [], firstPartyProfileSession: true }));
+  assert.equal((await call('tools/list', undefined, firstPartyViewer)).result.tools.length, 14);
+
+  const viewerHandlers = makeHandlers(makeAuth({ orgRole: 'viewer', scopes: ['flows:read'] }));
+  assert.equal((await call('tools/call', { name: 'archway_flows_list', arguments: {} }, viewerHandlers)).result.isError, false);
+  assert.equal((await call('tools/call', { name: 'archway_flows_discover_tools', arguments: { connectProfileSlug: 'store-primary' } }, viewerHandlers)).result.isError, false);
+  assert.equal((await call('tools/call', { name: 'archway_flows_discover_tools', arguments: { connectProfileSlug: 'store-primary', refresh: true } }, viewerHandlers)).error.code, -32003);
+  assert.equal((await call('tools/call', { name: 'archway_flows_simulate', arguments: { slug: 'demo-flow' } }, viewerHandlers)).result.isError, false);
+  assert.equal((await call('tools/call', { name: 'archway_flows_simulate', arguments: { slug: 'demo-flow', pinData: { n1: {} } } }, viewerHandlers)).error.code, -32003);
+  assert.equal((await call('tools/call', { name: 'archway_flows_test_step', arguments: { slug: 'demo-flow', nodeId: 'step_1' } }, viewerHandlers)).result.isError, false);
+  assert.equal((await call('tools/call', { name: 'archway_flows_test_step', arguments: { slug: 'demo-flow', nodeId: 'step_1', definition: {} } }, viewerHandlers)).error.code, -32003);
+  assert.equal((await call('tools/call', { name: 'archway_flows_save_draft', arguments: { definition: {} } }, viewerHandlers)).error.code, -32003);
+  assert.equal((await call('tools/call', { name: 'archway_flows_publish', arguments: { slug: 'demo-flow', flowVersionId: 'ver_1', confirm: true } }, viewerHandlers)).error.code, -32003);
+
+  const editorHandlers = makeHandlers(makeAuth({ orgRole: 'editor', scopes: ['flows:read', 'flows:write'] }));
+  assert.equal((await call('tools/call', { name: 'archway_flows_save_draft', arguments: { definition: {} } }, editorHandlers)).result.isError, false);
+  assert.equal((await call('tools/call', { name: 'archway_flows_discover_tools', arguments: { connectProfileSlug: 'store-primary', refresh: true } }, editorHandlers)).result.isError, false);
+  assert.equal((await call('tools/call', { name: 'archway_flows_publish', arguments: { slug: 'demo-flow', flowVersionId: 'ver_1', confirm: true } }, editorHandlers)).error.code, -32003);
+
+  assert.equal((await call('tools/call', { name: 'archway_flows_publish', arguments: { slug: 'demo-flow', flowVersionId: 'ver_1', confirm: false } })).error.code, -32602);
+  assert.equal((await call('tools/call', { name: 'archway_flows_publish', arguments: { slug: 'demo-flow', flowVersionId: 'ver_1' } })).error.code, -32602);
+  assert.equal((await call('tools/call', { name: 'archway_flows_publish', arguments: { slug: 'demo-flow', flowVersionId: 'ver_1', confirm: true } })).result.isError, false);
+
+  assert.equal((await call('tools/call', { name: 'archway_flows_validate', arguments: { definition: { apiKey: 'sk_live_12345678901234567890' } } })).error.code, -32602);
+  assert.equal((await call('tools/call', { name: 'archway_flows_list', arguments: {}, _meta: { token: 'sk_live_12345678901234567890' } })).error.code, -32602);
+
+  const leakyHandlers = makeHandlers(makeAuth(), {
+    async getRun() { return { ok: true, secret: 'sk_live_12345678901234567890' }; },
+    async getFlow() { throw new McpControlPlaneError('tool_error', 'not_found', { token: 'sk_live_12345678901234567890' }); },
+  });
+  const leaked = await call('tools/call', { name: 'archway_flows_get_run', arguments: { runId: 'run-1' } }, leakyHandlers);
+  assert.equal(leaked.result.isError, true);
+  assert.doesNotMatch(JSON.stringify(leaked), /sk_live_/);
+
+  const leakedErr = await call('tools/call', { name: 'archway_flows_get', arguments: { slug: 'demo-flow' } }, leakyHandlers);
+  assert.equal(leakedErr.result.isError, true);
+  assert.doesNotMatch(JSON.stringify(leakedErr), /sk_live_/);
+
+  const typedErrHandlers = makeHandlers(makeAuth(), {
+    async getFlow() { throw new McpControlPlaneError('tool_error', 'not_found', { slug: 'missing-flow' }); },
+    async listFlows() { throw new McpControlPlaneError('forbidden', 'Forbidden'); },
+    async listRuns() { throw new McpControlPlaneError('invalid_params', 'Bad filter'); },
+  });
+  const notFound = await call('tools/call', { name: 'archway_flows_get', arguments: { slug: 'missing-flow' } }, typedErrHandlers);
+  assert.equal(notFound.result.isError, true);
+  assert.equal(notFound.result.structuredContent.error, 'not_found');
+  assert.equal((await call('tools/call', { name: 'archway_flows_list', arguments: {} }, typedErrHandlers)).error.code, -32003);
+  assert.equal((await call('tools/call', { name: 'archway_flows_list_runs', arguments: {} }, typedErrHandlers)).error.code, -32602);
+});
+
+test('handleAgentMcpJsonRpc blocks archway_flows_ shadowing and supports async and waiting_approval handoff', async () => {
+  const skipped: string[] = [];
+  let capturedMode: string | undefined;
+  let flowStatus = 'succeeded';
+  let flowAsyncAccepted = false;
+  let flowOutput: unknown = { totalCents: 4200 };
+
+  const services: AgentMcpServices = {
+    ...makeHandlers(makeAuth({ orgRole: 'admin' })),
+    listPublishedMcpFlows() {
+      return [
+        makePublishedFlow('lookup_order'),
+        makePublishedFlow('archway_flows_publish'),
+        makePublishedFlow('archway_flows_shadow'),
+      ];
+    },
+    onSkippedFlow(rec) {
+      skipped.push(String(rec.flow.trigger.toolName ?? rec.flow.slug));
+    },
+    invokePublishedMcpFlow(_orgId, _toolName, _args, _auth, options) {
+      capturedMode = options?.executionMode;
+      return {
+        workflowId: 'wf_1',
+        runId: 'run_1',
+        status: flowStatus,
+        output: flowOutput,
+        ...(flowAsyncAccepted ? { asyncAccepted: true } : {}),
+      };
+    },
+  };
+
+  const call = async (method: string, params?: unknown): Promise<any> =>
+    handleAgentMcpJsonRpc({ jsonrpc: '2.0', id: 1, method, ...(params === undefined ? {} : { params }) }, services);
+
+  assert.equal((await call('initialize')).result.serverInfo.name, 'archway-flows-agent');
+  const listed = await call('tools/list');
+  const names = listed.result.tools.map((t: any) => t.name);
+  assert.equal(names.length, 15);
+  assert.ok(names.includes('lookup_order'));
+  assert.ok(names.includes('archway_flows_publish'));
+  assert.ok(!names.includes('archway_flows_shadow'));
+  assert.deepEqual(skipped.sort(), ['archway_flows_publish', 'archway_flows_shadow']);
+
+  const syncRes = await call('tools/call', { name: 'lookup_order', arguments: { orderId: 'ord_1' } });
+  assert.equal(syncRes.result.isError, false);
+  assert.equal(capturedMode, undefined);
+
+  flowStatus = 'running';
+  flowAsyncAccepted = true;
+  flowOutput = { accepted: true, status: 'running' };
+  const asyncRes = await call('tools/call', {
+    name: 'lookup_order',
+    arguments: { orderId: 'ord_1' },
+    _meta: { executionMode: 'async' },
+  });
+  assert.equal(capturedMode, 'async');
+  assert.equal(asyncRes.result.isError, false);
+  assert.equal(asyncRes.result.structuredContent.asyncAccepted, true);
+  assert.equal(asyncRes.result.structuredContent.pollTool, 'archway_flows_get_run');
+
+  const unrequestedRunning = await call('tools/call', { name: 'lookup_order', arguments: { orderId: 'ord_1' } });
+  assert.equal(unrequestedRunning.result.isError, true);
+
+  flowStatus = 'waiting_approval';
+  flowAsyncAccepted = false;
+  flowOutput = { pendingWarrantId: 'war_1' };
+  const approvalRes = await call('tools/call', { name: 'lookup_order', arguments: { orderId: 'ord_1' } });
+  assert.equal(approvalRes.result.isError, false);
+  assert.equal(approvalRes.result.structuredContent.pendingApproval, true);
+  assert.equal(approvalRes.result.structuredContent.pollTool, 'archway_flows_get_run');
+
+  flowOutput = { token: 'sk_live_12345678901234567890' };
+  const leakedApproval = await call('tools/call', { name: 'lookup_order', arguments: { orderId: 'ord_1' } });
+  assert.equal(leakedApproval.result.isError, true);
+  assert.doesNotMatch(JSON.stringify(leakedApproval), /sk_live_/);
+
+  assert.equal((await call('tools/call', { name: 'lookup_order', arguments: {}, _meta: { executionMode: 'bogus' } })).error.code, -32602);
+  assert.equal((await call('tools/call', { name: 'lookup_order', arguments: {}, _meta: [] })).error.code, -32602);
+
+  const directAsync: any = await handleFlowMcpJsonRpc(
+    {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'lookup_order', arguments: { orderId: 'ord_2' }, _meta: { executionMode: 'async' } },
+    },
+    {
+      auth: makeAuth(),
+      listFlows: () => [makePublishedFlow('lookup_order')],
+      invokeFlow: (_o, _n, _a, _auth, opts) => ({
+        workflowId: 'wf_2',
+        runId: 'run_2',
+        status: 'running',
+        asyncAccepted: opts?.executionMode === 'async',
+        output: { accepted: true },
+      }),
+    },
+  );
+  assert.equal(directAsync.result.isError, false);
+  assert.equal(directAsync.result.structuredContent.asyncAccepted, true);
+});

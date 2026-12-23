@@ -6,17 +6,21 @@ import { lookupSubscriptionByTokenHash, withOrgTx } from '@archwayai/flows-db';
 import {
   DEFAULT_CHAT_MAX_MESSAGE_BYTES,
   PureTsFlowValidator, canonicalizeJson, sha256Hex, evaluateFilter,
-  exportFlowsConfig, planApply, scanRawSecrets, simulateFlowDryRun, simulateSingleStep, SECRET_REF_RE,
+  exportFlowsConfig, importN8nWorkflow, planApply, scanRawSecrets, simulateFlowDryRun, simulateSingleStep, SECRET_REF_RE,
   WEBHOOK_PROVIDERS, getWebhookProvider,
 } from '@archwayai/flows-config';
 import type { FlowDefinition, FlowValidatorPort, FlowsConfigResources, ToolSchemaPinDescriptor } from '@archwayai/flows-config';
 import {
   COPILOT_PROFILE_RE,
   TOP25_STARTER_TEMPLATES,
+  McpControlPlaneError,
   computeToolDigest,
   createEstateExtensionRegistry,
+  deriveFlowToolAnnotations,
   exportTop25ConnectTools,
   generateSchemaLockedFlowDraft,
+  handleAgentMcpJsonRpc,
+  handleControlPlaneMcpJsonRpc,
   handleFlowMcpJsonRpc,
   inferJsonSchemaFromSamples,
   isValidCopilotConnectTool,
@@ -25,8 +29,10 @@ import {
   validateJsonSchema,
   type ConnectorCategory,
   type ConsoleAuthSuccess,
+  type ControlPlaneMcpHandlers,
   type CopilotProvider,
   type ExtensionRegistry,
+  type FlowInvokeOptions,
   type JsonSchema,
   type ObservedSchemaEntry,
   type PinnedConnectToolDescriptor,
@@ -1346,6 +1352,10 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   };
   const activeSseStreams = new Map<string, number>();
   let totalActiveSseStreams = 0;
+  const activeMcpWaitsByOrg = new Map<string, number>();
+  let totalActiveMcpWaits = 0;
+  const MAX_MCP_WAITS_PER_ORG = 16;
+  const MAX_TOTAL_MCP_WAITS = 64;
   let runUpdateSeq = 0;
   const runStreamWaiters = new Map<string, Set<() => void>>();
   const runStreamKey = (orgId: string, runRecordId: string) => `${orgId}\0${runRecordId}`;
@@ -2213,7 +2223,12 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const identity = token ? await deps.authResolver(token) : null;
     if (identity && !('orgId' in identity)) return c.json({ ok: false, error: identity.error }, identity.status);
     if (!identity || !orgPattern.test(identity.orgId)) return unauthorized();
-    if (c.req.path !== '/v1/mcp' && !canRead(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
+    if (
+      c.req.path !== '/v1/mcp' &&
+      c.req.path !== '/v1/mcp/control-plane' &&
+      c.req.path !== '/v1/mcp/agent' &&
+      !canRead(identity)
+    ) return c.json({ ok: false, error: 'forbidden' }, 403);
     c.set('identity', identity);
     return next();
   });
@@ -2550,18 +2565,162 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
 
     return c.json(result, 200);
   });
-  app.post('/v1/mcp', async (c) => {
-    const identity = c.get('identity');
-    const auth = verifiedConsoleAuth(identity);
-    if (!auth) return c.json({ ok: false, error: 'forbidden' }, 403);
-    const limited = rateLimit('mcp', identity.orgId); if (limited) return limited;
-    let rpcRequest: unknown;
-    try { rpcRequest = JSON.parse(await c.req.text()); } catch { return c.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, 400); }
+  const loadBudgetedRunSteps = async (orgId: string, runIdOrRecordId: string): Promise<ObjectValue[] | null> => {
+    const result = await withOrgTx(deps.pool, orgId, async (client) => {
+      const run = await lookupRunSummary(client, runIdOrRecordId);
+      if (!run.rows[0]) return null;
+      return client.query<ObjectValue>(
+        `WITH sized AS (
+           SELECT id, org_id, run_record_id, node_id, attempt, status, input_sha256, output_sha256, output_blob_ref,
+                  CASE WHEN output_json IS NULL THEN NULL ELSE octet_length(output_json::text) END AS output_bytes,
+                  CASE WHEN output_json IS NULL OR octet_length(output_json::text) > $2 THEN NULL ELSE output_json END AS raw_output_json,
+                  ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
+           FROM fl_run_steps WHERE run_record_id=$1
+         ),
+         budgeted AS (
+           SELECT *,
+                  SUM(CASE WHEN raw_output_json IS NULL THEN 0 ELSE COALESCE(output_bytes, 0) END)
+                    OVER (ORDER BY started_at, node_id, attempt ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cum_bytes
+           FROM sized
+         )
+         SELECT id, org_id, run_record_id, node_id, attempt, status, input_sha256, output_sha256, output_blob_ref,
+                output_bytes,
+                CASE WHEN output_bytes IS NOT NULL AND (output_bytes > $2 OR cum_bytes > $3) THEN TRUE ELSE FALSE END AS sql_truncated,
+                CASE WHEN raw_output_json IS NOT NULL AND cum_bytes <= $3 THEN raw_output_json ELSE NULL END AS output_json,
+                ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
+         FROM budgeted ORDER BY started_at,node_id,attempt`,
+        [run.rows[0].id, SSE_MAX_STEP_OUTPUT_BYTES, SSE_MAX_SNAPSHOT_OUTPUT_BYTES],
+      );
+    });
+    if (!result) return null;
+    const stepsEncoder = new TextEncoder();
+    let budget = SSE_MAX_SNAPSHOT_OUTPUT_BYTES;
+    const steps: ObjectValue[] = [];
+    for (const row of result.rows) {
+      const sqlTruncated = row.sql_truncated === true;
+      const clean = normalizeStepRow(row);
+      const rawBytes = typeof clean.output_bytes === 'number'
+        ? clean.output_bytes
+        : typeof clean.output_bytes === 'string' && /^\d+$/.test(clean.output_bytes)
+          ? Number(clean.output_bytes)
+          : clean.output_json !== undefined && clean.output_json !== null
+            ? stepsEncoder.encode(JSON.stringify(clean.output_json)).byteLength
+            : null;
+      const { output_bytes: _ignoredBytes, sql_truncated: _ignoredSql, ...stripped } = clean;
+      if (sqlTruncated || (rawBytes !== null && rawBytes > SSE_MAX_STEP_OUTPUT_BYTES)) {
+        const { output_json: _dropped, ...rest } = stripped;
+        steps.push({ ...rest, output_truncated: true, ...(rawBytes !== null ? { output_bytes: rawBytes } : {}) });
+      } else if (rawBytes !== null && rawBytes > 0 && rawBytes > budget) {
+        const { output_json: _dropped, ...rest } = stripped;
+        steps.push({ ...rest, output_truncated: true, output_bytes: rawBytes });
+      } else {
+        if (rawBytes !== null && rawBytes > 0) budget -= rawBytes;
+        steps.push(stripped);
+      }
+    }
+    return steps;
+  };
+
+  const waitForRunCompletion = async (
+    orgId: string,
+    runIdOrRecordId: string,
+    requestedTimeoutMs?: number,
+  ): Promise<Record<string, unknown>> => {
+    const orgWaits = activeMcpWaitsByOrg.get(orgId) ?? 0;
+    if (orgWaits >= MAX_MCP_WAITS_PER_ORG || totalActiveMcpWaits >= MAX_TOTAL_MCP_WAITS) {
+      throw new McpControlPlaneError('tool_error', 'too_many_concurrent_waits');
+    }
+    activeMcpWaitsByOrg.set(orgId, orgWaits + 1);
+    totalActiveMcpWaits += 1;
+    let released = false;
+    const releaseWaitSlot = () => {
+      if (released) return;
+      released = true;
+      totalActiveMcpWaits = Math.max(0, totalActiveMcpWaits - 1);
+      const current = activeMcpWaitsByOrg.get(orgId) ?? 0;
+      if (current <= 1) activeMcpWaitsByOrg.delete(orgId);
+      else activeMcpWaitsByOrg.set(orgId, current - 1);
+    };
+    const timeoutMs = Math.trunc(clampFinite(requestedTimeoutMs, 5_000, 100, 15_000));
+    let unsubscribe: (() => void) | null = null;
+    try {
+      const initialRes = await withOrgTx(deps.pool, orgId, client => lookupRun(client, runIdOrRecordId));
+      let latest = initialRes.rows[0] as ObjectValue | undefined;
+      if (!latest) throw new McpControlPlaneError('tool_error', 'not_found');
+      const runRecordId = String(latest.id);
+      const isSettled = (row: ObjectValue): boolean => {
+        const status = typeof row.status === 'string' ? row.status : '';
+        return TERMINAL_RUN_STATUSES.has(status) || status === 'waiting_approval';
+      };
+      if (!isSettled(latest)) {
+        let wakeResolve: (() => void) | null = null;
+        let pendingWake = false;
+        unsubscribe = subscribeRunUpdate(orgId, runRecordId, () => {
+          pendingWake = true;
+          if (wakeResolve) {
+            const fn = wakeResolve;
+            wakeResolve = null;
+            fn();
+          }
+        });
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          const checkRes = await withOrgTx(deps.pool, orgId, client => lookupRun(client, runRecordId));
+          if (checkRes.rows[0]) latest = checkRes.rows[0] as ObjectValue;
+          if (!latest || isSettled(latest)) break;
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) break;
+          if (pendingWake) {
+            pendingWake = false;
+            continue;
+          }
+          await new Promise<void>(resolve => {
+            let timer: ReturnType<typeof setTimeout> | null = null;
+            const done = () => {
+              if (timer !== null) {
+                clearTimeout(timer);
+                timer = null;
+              }
+              if (wakeResolve === done) wakeResolve = null;
+              resolve();
+            };
+            wakeResolve = done;
+            timer = setTimeout(done, Math.min(250, remaining));
+          });
+          pendingWake = false;
+        }
+        if (!isSettled(latest)) {
+          const finalRes = await withOrgTx(deps.pool, orgId, client => lookupRun(client, runRecordId));
+          if (finalRes.rows[0]) latest = finalRes.rows[0] as ObjectValue;
+        }
+      }
+      const status = typeof latest.status === 'string' ? latest.status : 'running';
+      const completed = TERMINAL_RUN_STATUSES.has(status);
+      const pendingApproval = status === 'waiting_approval';
+      const timedOut = !completed && !pendingApproval;
+      const steps = (await loadBudgetedRunSteps(orgId, runRecordId)) ?? [];
+      return {
+        ok: true,
+        completed,
+        pendingApproval,
+        timedOut,
+        run: sanitizeSseRun(latest),
+        steps,
+        ...(timedOut || pendingApproval ? { pollTool: 'archway_flows_get_run' } : {}),
+      };
+    } finally {
+      if (unsubscribe) unsubscribe();
+      releaseWaitSlot();
+    }
+  };
+
+  const createPublishedMcpFlowBridge = (
+    identity: AuthIdentity,
+    quotaRef: { error: QuotaExceededError | null },
+  ) => {
     const flowIndex = new Map<string, { flowId: string; flowSlug: string; versionId: string; definition: ObjectValue; versionCreatedAt?: unknown }>();
-    let mcpQuotaError: QuotaExceededError | null = null;
-    const rpcResponse = await handleFlowMcpJsonRpc(rpcRequest, {
-      auth,
-      async listFlows(orgId) {
+    return {
+      async listFlows(orgId: string): Promise<PublishedFlowRecord[]> {
         if (orgId !== identity.orgId) return [];
         const rows = await withOrgTx(deps.pool, identity.orgId, client => client.query<{ id: string; slug: string; active_version_id: string; definition_json: ObjectValue; trigger_enabled: boolean; version_created_at?: unknown }>(
           `SELECT f.id, f.slug, f.active_version_id, v.definition_json, COALESCE(s.enabled, FALSE) AS trigger_enabled, v.published_at AS version_created_at
@@ -2581,7 +2740,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         }
         return records;
       },
-      async invokeFlow(orgId, toolName, args, callerAuth) {
+      async invokeFlow(
+        orgId: string,
+        toolName: string,
+        args: Record<string, unknown>,
+        callerAuth: ConsoleAuthSuccess,
+        options?: FlowInvokeOptions,
+      ) {
         if (orgId !== identity.orgId || callerAuth.orgId !== identity.orgId) throw new Error('Forbidden');
         const target = flowIndex.get(toolName);
         if (!target) throw new Error('Unknown MCP flow');
@@ -2596,7 +2761,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           try {
             await consumeQuota(client, identity.orgId, now);
           } catch (error) {
-            if (error instanceof QuotaExceededError) mcpQuotaError = error;
+            if (error instanceof QuotaExceededError) quotaRef.error = error;
             throw error;
           }
           const resolved = await resolveSubflowSnapshots(client, target.definition);
@@ -2609,7 +2774,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         });
         const { subflows, strictMarker } = mcpExec;
         const request: StartWorkflowRequest = { workflowId, orgId: identity.orgId, flowId: target.flowId, flowSlug: target.flowSlug, flowVersionId: target.versionId, runRecordId, definition: target.definition, ...(Object.keys(subflows).length > 0 ? { subflows } : {}), triggerEventId: eventId, event: eventPayload, ...(person ? { personKey: person } : {}), cancelOnWithdrawal: cancelOnWithdrawal(target.definition), strictHttpV1: resolveStrictHttpV1(target.definition, subflows, target.versionCreatedAt, strictMarker) };
-        if (deps.workflowStarter.startSyncWebhook) {
+        if (options?.executionMode !== 'async' && deps.workflowStarter.startSyncWebhook) {
           let syncRes: SyncWebhookResult;
           try {
             syncRes = await deps.workflowStarter.startSyncWebhook(request);
@@ -2632,7 +2797,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             await withOrgTx(deps.pool, identity.orgId, client => markRunConfirmedStartedUnrecorded(client, runRecordId, attemptRunId)).catch(() => {});
             throw error;
           }
-          return { workflowId, runId, status, output };
+          return {
+            workflowId,
+            runId,
+            status,
+            output,
+            ...(status === 'waiting_approval' ? { pendingApproval: true } : {}),
+          };
         }
         let started: StartWorkflowResult;
         try {
@@ -2654,10 +2825,723 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           await withOrgTx(deps.pool, identity.orgId, client => markRunConfirmedStartedUnrecorded(client, runRecordId, attemptRunId)).catch(() => {});
           throw error;
         }
+        if (options?.executionMode === 'async') {
+          return {
+            workflowId: started.workflowId,
+            runId: started.runId,
+            status: 'running',
+            asyncAccepted: true,
+            output: {
+              accepted: true,
+              workflowId: started.workflowId,
+              runId: started.runId,
+              runRecordId,
+              status: 'running',
+              pollTool: 'archway_flows_get_run',
+            },
+          };
+        }
         return { workflowId: started.workflowId, runId: started.runId, status: 'running', output: { workflowId: started.workflowId, runId: started.runId, status: 'running' } };
       },
+    };
+  };
+
+  const createControlPlaneMcpHandlers = (
+    identity: AuthIdentity,
+    auth: ConsoleAuthSuccess,
+    rawAuthHeader: string | undefined,
+    quotaRef: { error: QuotaExceededError | null },
+    rateLimitRef: { response: Response | null },
+  ): ControlPlaneMcpHandlers => {
+    const callInternalApi = async (
+      method: 'GET' | 'POST',
+      path: string,
+      body?: unknown,
+    ): Promise<Record<string, unknown>> => {
+      const headers = new Headers();
+      if (rawAuthHeader) headers.set('authorization', rawAuthHeader);
+      if (body !== undefined) headers.set('content-type', 'application/json');
+      const res = await app.request(new URL(path, 'http://internal.flows.local').toString(), {
+        method,
+        headers,
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+      const text = await res.text();
+      let parsed: unknown = null;
+      if (text.trim()) {
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          parsed = null;
+        }
+      }
+      if (res.status === 429) {
+        const safeHeaders = new Headers({ 'content-type': res.headers.get('content-type') ?? 'application/json' });
+        const retryAfter = res.headers.get('retry-after');
+        if (retryAfter) safeHeaders.set('retry-after', retryAfter);
+        const refPolicy = res.headers.get('referrer-policy');
+        if (refPolicy) safeHeaders.set('referrer-policy', refPolicy);
+        rateLimitRef.response = new Response(text, { status: 429, headers: safeHeaders });
+        throw new McpControlPlaneError('tool_error', 'rate_limited', object(parsed) ? parsed : undefined);
+      }
+      if (res.status === 403) {
+        throw new McpControlPlaneError('forbidden', 'Forbidden');
+      }
+      if (res.status === 400) {
+        const msg = object(parsed) && typeof parsed.error === 'string' ? parsed.error : 'Invalid params';
+        throw new McpControlPlaneError('invalid_params', msg);
+      }
+      if (!res.ok) {
+        const msg = object(parsed) && typeof parsed.error === 'string' ? parsed.error : `http_${res.status}`;
+        throw new McpControlPlaneError('tool_error', msg, object(parsed) ? parsed : undefined);
+      }
+      return object(parsed) ? parsed : { ok: true, data: parsed };
+    };
+
+    const parseErrorResponse = async (res: Response): Promise<Record<string, unknown>> => {
+      const text = await res.text();
+      if (res.status === 429) {
+        const safeHeaders = new Headers({ 'content-type': res.headers.get('content-type') ?? 'application/json' });
+        const retryAfter = res.headers.get('retry-after');
+        if (retryAfter) safeHeaders.set('retry-after', retryAfter);
+        rateLimitRef.response = new Response(text, { status: 429, headers: safeHeaders });
+      }
+      try {
+        const parsed = JSON.parse(text);
+        return object(parsed) ? parsed : { ok: false, error: `http_${res.status}` };
+      } catch {
+        return { ok: false, error: `http_${res.status}` };
+      }
+    };
+
+    return {
+      auth,
+      async listFlows(orgId, args) {
+        if (orgId !== identity.orgId) throw new McpControlPlaneError('forbidden', 'Forbidden');
+        const rows = await withOrgTx(deps.pool, identity.orgId, client =>
+          client.query<{
+            id: string;
+            slug: string;
+            title: string;
+            description: string | null;
+            status: string;
+            active_version_id: string | null;
+            active_version_num: number | null;
+            latest_version_id: string | null;
+            latest_version_num: number | null;
+            trigger_type: string | null;
+          }>(
+            `SELECT f.id, f.slug, f.title, f.description, f.status, f.active_version_id,
+                    av.version_num AS active_version_num,
+                    lv.id AS latest_version_id,
+                    lv.version_num AS latest_version_num,
+                    COALESCE(av.definition_json->'trigger'->>'type', lv.definition_json->'trigger'->>'type') AS trigger_type
+             FROM fl_flows f
+             LEFT JOIN fl_flow_versions av ON av.org_id = f.org_id AND av.flow_id = f.id AND av.id = f.active_version_id
+             LEFT JOIN LATERAL (
+               SELECT id, version_num, definition_json
+               FROM fl_flow_versions
+               WHERE org_id = f.org_id AND flow_id = f.id
+               ORDER BY version_num DESC
+               LIMIT 1
+             ) lv ON TRUE
+             WHERE ($1::text IS NULL OR f.status = $1)
+             ORDER BY f.slug`,
+            [args.status ?? null],
+          ),
+        );
+        return { ok: true, count: rows.rows.length, flows: rows.rows };
+      },
+      async getFlow(orgId, args) {
+        if (orgId !== identity.orgId) throw new McpControlPlaneError('forbidden', 'Forbidden');
+        const flow = await callInternalApi('GET', `/v1/flows/${encodeURIComponent(args.slug)}`);
+        return { ok: true, flow };
+      },
+      async discoverTools(orgId, args) {
+        if (orgId !== identity.orgId) throw new McpControlPlaneError('forbidden', 'Forbidden');
+        const qs = new URLSearchParams({ profile: args.connectProfileSlug });
+        if (args.refresh === true) qs.set('refresh', '1');
+        const data = await callInternalApi('GET', `/v1/connect/tools?${qs.toString()}`);
+        return {
+          ...data,
+          ...(args.includeWebhookProviders === true ? { webhookProviders: WEBHOOK_PROVIDERS } : {}),
+        };
+      },
+      async getObservedSchemas(orgId, args) {
+        if (orgId !== identity.orgId) throw new McpControlPlaneError('forbidden', 'Forbidden');
+        return callInternalApi('GET', `/v1/flows/${encodeURIComponent(args.slug)}/observed-schemas`);
+      },
+      async validateFlow(orgId, args) {
+        if (orgId !== identity.orgId) throw new McpControlPlaneError('forbidden', 'Forbidden');
+        const secrets = scanRawSecrets(args.definition);
+        if (secrets.length > 0) {
+          return {
+            ok: false,
+            findings: secrets.map(finding => ({ ...finding, severity: 'error', rule: 'R10_NO_RAW_SECRETS' })),
+          };
+        }
+        const subflows = await loadExternalSubflowsForDefinitions(identity.orgId, [args.definition]);
+        const resolved = await resolveValidatorForDefinitions(
+          identity.orgId,
+          [args.definition, ...Object.values(subflows)],
+          subflows,
+        );
+        if (!resolved.ok) {
+          const details = await parseErrorResponse(resolved.errorResponse);
+          throw new McpControlPlaneError(
+            'tool_error',
+            typeof details.error === 'string' ? details.error : 'connect_discovery_unavailable',
+            details,
+          );
+        }
+        const result = resolved.validator.validateFlow(args.definition);
+        const subflowCheck = validateExternalSubflows(resolved.validator, subflows);
+        const findings = [...result.findings, ...(subflowCheck.ok ? [] : subflowCheck.findings)];
+        return { ok: result.ok && subflowCheck.ok, findings };
+      },
+      async importN8n(orgId, args) {
+        if (orgId !== identity.orgId) throw new McpControlPlaneError('forbidden', 'Forbidden');
+        try {
+          const imported = importN8nWorkflow(args.workflow, {
+            ...(args.slug ? { slug: args.slug } : {}),
+            ...(args.title ? { title: args.title } : {}),
+            ...(args.connectProfileSlug ? { connectProfileSlug: args.connectProfileSlug } : {}),
+          });
+          return { ok: true, definition: imported.definition, report: imported.report };
+        } catch (cause) {
+          throw new McpControlPlaneError(
+            'tool_error',
+            cause instanceof Error ? cause.message : 'n8n_import_failed',
+          );
+        }
+      },
+      async saveDraft(orgId, args, callerAuth) {
+        if (orgId !== identity.orgId || callerAuth.orgId !== identity.orgId || !canAuthor(identity)) {
+          throw new McpControlPlaneError('forbidden', 'Forbidden');
+        }
+        const definition = args.definition;
+        const secrets = scanRawSecrets(definition);
+        if (secrets.length > 0) {
+          return {
+            ok: false,
+            findings: secrets.map(finding => ({ ...finding, severity: 'error', rule: 'R10_NO_RAW_SECRETS' })),
+          };
+        }
+        if (
+          typeof definition.slug !== 'string' ||
+          !slugPattern.test(definition.slug) ||
+          !nonempty(definition.title) ||
+          definition.title.length > 160 ||
+          (definition.description !== undefined &&
+            (typeof definition.description !== 'string' || definition.description.length > 1000))
+        ) {
+          throw new McpControlPlaneError('invalid_params', 'Flow definition requires valid slug and title');
+        }
+        const slug = definition.slug;
+        const title = definition.title;
+        const description = typeof definition.description === 'string' ? definition.description : null;
+        const verSubflows = await loadExternalSubflowsForDefinitions(identity.orgId, [definition]);
+        let outcome:
+          | { readonly retryDiscovery: true }
+          | { readonly kind: 'conflict' }
+          | {
+              readonly kind: 'ok';
+              readonly created: boolean;
+              readonly flowId: string;
+              readonly flowVersionId: string;
+              readonly versionNum: number;
+              readonly contentSha256: string;
+            } = { retryDiscovery: true };
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const resolvedVal = await resolveValidatorForDefinitions(
+            identity.orgId,
+            [definition, ...Object.values(verSubflows)],
+            verSubflows,
+          );
+          if (!resolvedVal.ok) {
+            const details = await parseErrorResponse(resolvedVal.errorResponse);
+            throw new McpControlPlaneError(
+              'tool_error',
+              typeof details.error === 'string' ? details.error : 'connect_discovery_unavailable',
+              details,
+            );
+          }
+          const validation = resolvedVal.validator.validateFlow(definition);
+          if (!validation.ok) return { ok: false, findings: validation.findings };
+          const subflowCheck = validateExternalSubflows(resolvedVal.validator, verSubflows);
+          if (!subflowCheck.ok) return { ok: false, findings: subflowCheck.findings };
+          outcome = await withOrgTx(deps.pool, identity.orgId, async (client) => {
+            await client.query("SELECT pg_advisory_xact_lock(hashtextextended('flows-config:' || $1, 0))", [identity.orgId]);
+            assertCapturedGenerationsCurrent(resolvedVal.capturedGenerations);
+            const existing = await client.query<FlowRow>(
+              'SELECT id,slug,title,description,status,active_version_id FROM fl_flows WHERE slug=$1 FOR UPDATE',
+              [slug],
+            );
+            assertCapturedGenerationsCurrent(resolvedVal.capturedGenerations);
+            if (existing.rows[0] && args.createOnly === true) {
+              return { kind: 'conflict' as const };
+            }
+            let flowId = existing.rows[0]?.id;
+            let created = false;
+            if (!flowId) {
+              flowId = randomUUID();
+              created = true;
+              await client.query(
+                `INSERT INTO fl_flows (id, org_id, slug, title, description, status) VALUES ($1,$2,$3,$4,$5,'draft')`,
+                [flowId, identity.orgId, slug, title, description],
+              );
+              await recordAuditEvent(client, {
+                orgId: identity.orgId,
+                actorId: identity.actorId,
+                actorRole: identity.orgRole ?? 'editor',
+                action: 'flow.created',
+                resourceType: 'flow',
+                resourceId: slug,
+                summary: `Created flow ${slug}`,
+                metadata: { flow_id: flowId, via: 'mcp_control_plane' },
+              });
+            }
+            const canonicalDefinition = canonicalizeExternalSubflowPins(definition);
+            const inserted = await client.query<{ id: string; version_num: number; content_sha256: string }>(
+              `INSERT INTO fl_flow_versions (id,org_id,flow_id,version_num,definition_json,content_sha256,schema_pins_json,published_by)
+               VALUES ($1,$2,$3,(SELECT COALESCE(MAX(version_num),0)+1 FROM fl_flow_versions WHERE flow_id=$3),$4,$5,$6,$7)
+               RETURNING id,version_num,content_sha256`,
+              [
+                randomUUID(),
+                identity.orgId,
+                flowId,
+                JSON.stringify(canonicalDefinition),
+                sha256Hex(canonicalizeJson(canonicalDefinition)),
+                '{}',
+                identity.actorId,
+              ],
+            );
+            const ver = inserted.rows[0]!;
+            await recordAuditEvent(client, {
+              orgId: identity.orgId,
+              actorId: identity.actorId,
+              actorRole: identity.orgRole ?? 'editor',
+              action: 'flow.version_created',
+              resourceType: 'flow_version',
+              resourceId: ver.id,
+              summary: `Created version for ${slug}`,
+              metadata: { flow_slug: slug, content_sha256: ver.content_sha256, via: 'mcp_control_plane' },
+            });
+            assertCapturedGenerationsCurrent(resolvedVal.capturedGenerations);
+            return {
+              kind: 'ok' as const,
+              created,
+              flowId,
+              flowVersionId: ver.id,
+              versionNum: Number(ver.version_num),
+              contentSha256: ver.content_sha256,
+            };
+          }).catch((err: unknown) => {
+            if (err instanceof DiscoverySupersededError) return { retryDiscovery: true as const };
+            throw err;
+          });
+          if ('retryDiscovery' in outcome) continue;
+          break;
+        }
+        if ('retryDiscovery' in outcome) {
+          throw new McpControlPlaneError('tool_error', 'connect_discovery_superseded');
+        }
+        if (outcome.kind === 'conflict') {
+          throw new McpControlPlaneError('tool_error', 'slug_already_exists', { slug });
+        }
+        return {
+          ok: true,
+          created: outcome.created,
+          flowId: outcome.flowId,
+          slug,
+          flowVersionId: outcome.flowVersionId,
+          versionNum: outcome.versionNum,
+          contentSha256: outcome.contentSha256,
+        };
+      },
+      async testStep(orgId, args) {
+        if (orgId !== identity.orgId) throw new McpControlPlaneError('forbidden', 'Forbidden');
+        return callInternalApi('POST', `/v1/flows/${encodeURIComponent(args.slug)}/test-step`, {
+          nodeId: args.nodeId,
+          ...(args.flowVersionId ? { flow_version_id: args.flowVersionId } : {}),
+          ...(args.definition ? { definition: args.definition } : {}),
+          ...(args.pinData ? { pinData: args.pinData } : {}),
+          ...(args.triggerPayload !== undefined ? { triggerPayload: args.triggerPayload } : {}),
+          ...(args.ignoreTargetPin !== undefined ? { ignoreTargetPin: args.ignoreTargetPin } : {}),
+        });
+      },
+      async simulateFlow(orgId, args) {
+        if (orgId !== identity.orgId) throw new McpControlPlaneError('forbidden', 'Forbidden');
+        return callInternalApi('POST', `/v1/flows/${encodeURIComponent(args.slug)}/simulate`, {
+          ...(args.flowVersionId ? { flow_version_id: args.flowVersionId } : {}),
+          ...(args.pinData ? { pinData: args.pinData } : {}),
+          ...(args.triggerPayload !== undefined ? { triggerPayload: args.triggerPayload } : {}),
+        });
+      },
+      async publishFlow(orgId, args) {
+        if (orgId !== identity.orgId) throw new McpControlPlaneError('forbidden', 'Forbidden');
+        return callInternalApi('POST', `/v1/flows/${encodeURIComponent(args.slug)}/publish`, {
+          flow_version_id: args.flowVersionId,
+        });
+      },
+      async triggerRun(orgId, args, callerAuth) {
+        if (orgId !== identity.orgId || callerAuth.orgId !== identity.orgId) {
+          throw new McpControlPlaneError('forbidden', 'Forbidden');
+        }
+        const loaded = await withOrgTx(deps.pool, identity.orgId, async client => {
+          const row = await client.query<{
+            id: string;
+            slug: string;
+            status: string;
+            active_version_id: string | null;
+            definition_json: ObjectValue | null;
+            version_created_at?: unknown;
+            mcp_trigger_enabled: boolean;
+          }>(
+            `SELECT f.id, f.slug, f.status, f.active_version_id, v.definition_json, v.published_at AS version_created_at,
+                    COALESCE(s.enabled, FALSE) AS mcp_trigger_enabled
+             FROM fl_flows f
+             LEFT JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=f.active_version_id
+             LEFT JOIN fl_trigger_subscriptions s ON s.org_id=f.org_id AND s.flow_id=f.id AND s.flow_version_id=f.active_version_id AND s.trigger_kind='mcp_tool' AND s.enabled=TRUE
+             WHERE f.slug=$1`,
+            [args.slug],
+          );
+          return row.rows[0] ?? null;
+        });
+        if (!loaded) throw new McpControlPlaneError('tool_error', 'not_found', { slug: args.slug });
+        if (loaded.status !== 'active' || !loaded.active_version_id || !loaded.definition_json) {
+          throw new McpControlPlaneError('tool_error', 'flow_not_active', { slug: args.slug });
+        }
+        const definition = loaded.definition_json;
+        const trigger = object(definition.trigger) ? definition.trigger : null;
+        const triggerType = trigger && typeof trigger.type === 'string' ? trigger.type : 'unknown';
+        if (triggerType !== 'manual' && triggerType !== 'mcp_tool') {
+          throw new McpControlPlaneError('tool_error', 'trigger_not_supported', { triggerType });
+        }
+        const payload = object(args.payload) ? args.payload : {};
+        if (triggerType === 'mcp_tool') {
+          if (!loaded.mcp_trigger_enabled) {
+            throw new McpControlPlaneError('tool_error', 'trigger_disabled', { slug: args.slug });
+          }
+          if (object(trigger?.inputSchema) && !matchesJsonSchema(payload, trigger.inputSchema as JsonSchema)) {
+            throw new McpControlPlaneError('invalid_params', 'Payload does not match flow inputSchema');
+          }
+        }
+        const annotations = deriveFlowToolAnnotations(definition as FlowDefinition);
+        const canTrigger = annotations.readOnlyHint
+          ? ['owner', 'admin', 'editor'].includes(callerAuth.orgRole) &&
+            (callerAuth.scopes.includes('flows:read') || callerAuth.firstPartyProfileSession === true)
+          : ['owner', 'admin'].includes(callerAuth.orgRole) &&
+            (callerAuth.scopes.includes('flows:write') || callerAuth.firstPartyProfileSession === true);
+        if (!canTrigger) {
+          throw new McpControlPlaneError('forbidden', 'Forbidden');
+        }
+        const keySuffix = args.idempotencyKey ?? randomUUID();
+        const workflowId = `${identity.orgId}:${loaded.slug}:agent:${keySuffix}`;
+        const triggerEventId = `agent:${keySuffix}`;
+        const runRecordId = randomUUID();
+        const attemptRunId = `pending:${runRecordId}`;
+        const eventPayload: ObjectValue =
+          triggerType === 'mcp_tool'
+            ? {
+                trigger: 'mcp_tool',
+                toolName: mcpToolNameForFlow(definition) ?? loaded.slug,
+                arguments: payload,
+                actor: { subject: callerAuth.subject, orgRole: callerAuth.orgRole },
+              }
+            : {
+                ...payload,
+                trigger: 'manual',
+                actor: { subject: callerAuth.subject, orgRole: callerAuth.orgRole },
+              };
+        const person = personKey(payload);
+        const claim = await withOrgTx(deps.pool, identity.orgId, async client => {
+          const now = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
+          const inserted = await client.query<{ id: string }>(
+            `INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,person_key,cancel_on_withdrawal,started_at,lease_expires_at)
+             VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,to_timestamp($11::double precision),to_timestamp($11::double precision + 60))
+             ON CONFLICT (org_id,workflow_id) DO NOTHING
+             RETURNING id`,
+            [
+              runRecordId,
+              identity.orgId,
+              loaded.id,
+              loaded.active_version_id,
+              workflowId,
+              attemptRunId,
+              triggerEventId,
+              JSON.stringify(eventPayload),
+              person ?? null,
+              cancelOnWithdrawal(definition),
+              now,
+            ],
+          );
+          if (!inserted.rows[0]) {
+            const existing = await client.query<ObjectValue>(
+              'SELECT r.*, f.slug AS flow_slug FROM fl_runs r JOIN fl_flows f ON f.org_id=r.org_id AND f.id=r.flow_id WHERE r.workflow_id=$1',
+              [workflowId],
+            );
+            return { kind: 'duplicate' as const, run: existing.rows[0] ?? null };
+          }
+          try {
+            await consumeQuota(client, identity.orgId, now, runRecordId);
+          } catch (error) {
+            if (error instanceof QuotaExceededError) quotaRef.error = error;
+            throw error;
+          }
+          await recordAuditEvent(client, {
+            orgId: identity.orgId,
+            actorId: identity.actorId,
+            actorRole: identity.orgRole ?? 'editor',
+            action: 'run.triggered_by_agent',
+            resourceType: 'run',
+            resourceId: runRecordId,
+            summary: `Triggered ${loaded.slug} via MCP control plane`,
+            metadata: {
+              flow_slug: loaded.slug,
+              mode: args.mode ?? 'sync',
+              has_idempotency_key: args.idempotencyKey !== undefined,
+            },
+          });
+          const subflows = await resolveSubflowSnapshots(client, definition);
+          const strictMarker = await hasStrictHttpV1Marker(client, loaded.active_version_id!);
+          return { kind: 'claimed' as const, subflows, strictMarker };
+        });
+        if (claim.kind === 'duplicate') {
+          if (!claim.run) throw new McpControlPlaneError('tool_error', 'duplicate_run_unavailable');
+          const dupStatus = typeof claim.run.status === 'string' ? claim.run.status : 'running';
+          const dupId = String(claim.run.id);
+          const steps = (await loadBudgetedRunSteps(identity.orgId, dupId)) ?? [];
+          return {
+            ok: true,
+            deduplicated: true,
+            workflowId: String(claim.run.workflow_id),
+            runId: String(claim.run.run_id),
+            runRecordId: dupId,
+            status: dupStatus,
+            run: sanitizeSseRun(claim.run),
+            steps,
+            ...(dupStatus === 'waiting_approval' ? { pendingApproval: true, pollTool: 'archway_flows_get_run' } : {}),
+            ...(!TERMINAL_RUN_STATUSES.has(dupStatus) && dupStatus !== 'waiting_approval'
+              ? { asyncAccepted: true, pollTool: 'archway_flows_get_run' }
+              : {}),
+          };
+        }
+        const effectiveMode = args.mode ?? 'sync';
+        const request: StartWorkflowRequest = {
+          workflowId,
+          orgId: identity.orgId,
+          flowId: loaded.id,
+          flowSlug: loaded.slug,
+          flowVersionId: loaded.active_version_id,
+          runRecordId,
+          definition,
+          ...(Object.keys(claim.subflows).length > 0 ? { subflows: claim.subflows } : {}),
+          triggerEventId,
+          event: eventPayload,
+          ...(person ? { personKey: person } : {}),
+          cancelOnWithdrawal: cancelOnWithdrawal(definition),
+          strictHttpV1: resolveStrictHttpV1(definition, claim.subflows, loaded.version_created_at, claim.strictMarker),
+        };
+        if (effectiveMode === 'sync' && deps.workflowStarter.startSyncWebhook) {
+          let syncRes: SyncWebhookResult;
+          try {
+            syncRes = await deps.workflowStarter.startSyncWebhook(request);
+          } catch (error) {
+            if (isConfirmedNotStarted(error)) {
+              await withOrgTx(deps.pool, identity.orgId, client => markRunStartFailedAndRefund(client, identity.orgId, runRecordId, attemptRunId, 'Agent flow start failed', deps.nowSec?.() ?? Math.floor(Date.now() / 1000)));
+              throw new McpControlPlaneError('tool_error', 'workflow_start_failed');
+            }
+            if (isConfirmedStarted(error)) {
+              await withOrgTx(deps.pool, identity.orgId, client => markRunConfirmedStartedUnrecorded(client, runRecordId, attemptRunId));
+            } else {
+              await withOrgTx(deps.pool, identity.orgId, client => markRunUncertainStart(client, runRecordId, attemptRunId));
+            }
+            throw new McpControlPlaneError('tool_error', 'workflow_start_uncertain');
+          }
+          const runId = nonempty(syncRes.runId) ? syncRes.runId : runRecordId;
+          const status = normalizedRunStatus(syncRes.runStatus);
+          const output = syncRes.output !== undefined ? syncRes.output : syncRes.body;
+          try {
+            await withOrgTx(deps.pool, identity.orgId, client => client.query("UPDATE fl_runs SET run_id=COALESCE($2,run_id),status=CASE WHEN status='pending' OR status='timed_out' THEN $3 ELSE status END,error_summary=CASE WHEN status='pending' OR status='timed_out' THEN NULL ELSE error_summary END,finished_at=CASE WHEN (status='pending' OR status='timed_out') AND $3 IN ('succeeded','failed','cancelled','timed_out') THEN now() WHEN status='timed_out' THEN NULL ELSE finished_at END,lease_expires_at=NULL WHERE id=$1 AND (run_id=$4 OR (run_id LIKE 'pending:%' AND status='timed_out'))", [runRecordId, runId, status, attemptRunId]));
+          } catch {
+            await withOrgTx(deps.pool, identity.orgId, client => markRunConfirmedStartedUnrecorded(client, runRecordId, attemptRunId)).catch(() => {});
+            throw new McpControlPlaneError('tool_error', 'run_persistence_failed');
+          }
+          if (scanRawSecrets(output).length > 0) {
+            throw new McpControlPlaneError('tool_error', 'Flow output was rejected.');
+          }
+          if (
+            triggerType === 'mcp_tool' &&
+            ['succeeded', 'completed'].includes(status) &&
+            object(trigger?.outputSchema) &&
+            !matchesJsonSchema(output, trigger.outputSchema as JsonSchema)
+          ) {
+            throw new McpControlPlaneError('tool_error', 'Flow output was rejected.');
+          }
+          return {
+            ok: !['failed', 'cancelled', 'timed_out', 'start_failed'].includes(status),
+            mode: 'sync',
+            workflowId,
+            runId,
+            runRecordId,
+            status,
+            output,
+            ...(status === 'waiting_approval' ? { pendingApproval: true, pollTool: 'archway_flows_get_run' } : {}),
+            ...(status === 'running' ? { asyncAccepted: true, pollTool: 'archway_flows_get_run' } : {}),
+          };
+        }
+        let started: StartWorkflowResult;
+        try {
+          started = await deps.workflowStarter.startWorkflow(request);
+          if (started.workflowId !== workflowId || !nonempty(started.runId)) throw new Error('Invalid workflow starter result');
+        } catch (error) {
+          if (isConfirmedNotStarted(error)) {
+            await withOrgTx(deps.pool, identity.orgId, client => markRunStartFailedAndRefund(client, identity.orgId, runRecordId, attemptRunId, 'Agent flow start failed', deps.nowSec?.() ?? Math.floor(Date.now() / 1000)));
+            throw new McpControlPlaneError('tool_error', 'workflow_start_failed');
+          }
+          if (isConfirmedStarted(error)) {
+            await withOrgTx(deps.pool, identity.orgId, client => markRunConfirmedStartedUnrecorded(client, runRecordId, attemptRunId));
+          } else {
+            await withOrgTx(deps.pool, identity.orgId, client => markRunUncertainStart(client, runRecordId, attemptRunId));
+          }
+          throw new McpControlPlaneError('tool_error', 'workflow_start_uncertain');
+        }
+        try {
+          await withOrgTx(deps.pool, identity.orgId, client => client.query("UPDATE fl_runs SET run_id=$2,status=CASE WHEN status='pending' OR status='timed_out' THEN 'running' ELSE status END,error_summary=CASE WHEN status='pending' OR status='timed_out' THEN NULL ELSE error_summary END,finished_at=CASE WHEN status='timed_out' THEN NULL ELSE finished_at END,lease_expires_at=NULL WHERE id=$1 AND (run_id=$3 OR (run_id LIKE 'pending:%' AND status='timed_out'))", [runRecordId, started.runId, attemptRunId]));
+        } catch {
+          await withOrgTx(deps.pool, identity.orgId, client => markRunConfirmedStartedUnrecorded(client, runRecordId, attemptRunId)).catch(() => {});
+          throw new McpControlPlaneError('tool_error', 'run_persistence_failed');
+        }
+        if (effectiveMode === 'async') {
+          return {
+            ok: true,
+            mode: 'async',
+            asyncAccepted: true,
+            workflowId: started.workflowId,
+            runId: started.runId,
+            runRecordId,
+            status: 'running',
+            pollTool: 'archway_flows_get_run',
+          };
+        }
+        try {
+          const waited = await waitForRunCompletion(identity.orgId, runRecordId, args.waitTimeoutMs ?? 5_000);
+          const runObj = object(waited.run) ? waited.run : null;
+          const runStatus = runObj && typeof runObj.status === 'string' ? runObj.status : 'running';
+          return {
+            ...waited,
+            ok: !['failed', 'cancelled', 'timed_out', 'start_failed'].includes(runStatus),
+            mode: 'sync',
+            workflowId: started.workflowId,
+            runId: started.runId,
+            runRecordId,
+            status: runStatus,
+            ...(waited.timedOut === true ? { asyncAccepted: true, pollTool: 'archway_flows_get_run' } : {}),
+          };
+        } catch (cause) {
+          if (cause instanceof McpControlPlaneError && cause.message === 'too_many_concurrent_waits') {
+            return {
+              ok: true,
+              mode: 'sync',
+              asyncAccepted: true,
+              workflowId: started.workflowId,
+              runId: started.runId,
+              runRecordId,
+              status: 'running',
+              pollTool: 'archway_flows_get_run',
+            };
+          }
+          throw cause;
+        }
+      },
+      async listRuns(orgId, args) {
+        if (orgId !== identity.orgId) throw new McpControlPlaneError('forbidden', 'Forbidden');
+        const qs = new URLSearchParams();
+        if (args.flowSlug) qs.set('flow', args.flowSlug);
+        if (args.status) qs.set('status', args.status);
+        if (args.limit !== undefined) qs.set('limit', String(args.limit));
+        const querySuffix = qs.toString();
+        const data = await callInternalApi('GET', querySuffix ? `/v1/runs?${querySuffix}` : '/v1/runs');
+        const runs = Array.isArray(data.runs)
+          ? data.runs.filter(object).map(sanitizeSseRun)
+          : [];
+        return { ok: true, count: runs.length, runs };
+      },
+      async getRun(orgId, args) {
+        if (orgId !== identity.orgId) throw new McpControlPlaneError('forbidden', 'Forbidden');
+        const found = await withOrgTx(deps.pool, identity.orgId, client => lookupRun(client, args.runId));
+        const row = found.rows[0] as ObjectValue | undefined;
+        if (!row) throw new McpControlPlaneError('tool_error', 'not_found');
+        const includeSteps = args.includeSteps !== false;
+        const steps = includeSteps ? ((await loadBudgetedRunSteps(identity.orgId, String(row.id))) ?? []) : undefined;
+        return {
+          ok: true,
+          run: sanitizeSseRun(row),
+          ...(includeSteps ? { steps } : {}),
+        };
+      },
+      async waitRun(orgId, args) {
+        if (orgId !== identity.orgId) throw new McpControlPlaneError('forbidden', 'Forbidden');
+        return waitForRunCompletion(identity.orgId, args.runId, args.timeoutMs ?? 5_000);
+      },
+    };
+  };
+
+  app.post('/v1/mcp', async (c) => {
+    const identity = c.get('identity');
+    const auth = verifiedConsoleAuth(identity);
+    if (!auth) return c.json({ ok: false, error: 'forbidden' }, 403);
+    const limited = rateLimit('mcp', identity.orgId); if (limited) return limited;
+    let rpcRequest: unknown;
+    try { rpcRequest = JSON.parse(await c.req.text()); } catch { return c.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, 400); }
+    const quotaRef: { error: QuotaExceededError | null } = { error: null };
+    const bridge = createPublishedMcpFlowBridge(identity, quotaRef);
+    const rpcResponse = await handleFlowMcpJsonRpc(rpcRequest, {
+      auth,
+      listFlows: bridge.listFlows,
+      invokeFlow: bridge.invokeFlow,
     });
-    if (mcpQuotaError) return quotaExceededResponse(mcpQuotaError);
+    if (quotaRef.error) return quotaExceededResponse(quotaRef.error);
+    if (rpcResponse === null) return new Response(null, { status: 202 });
+    return c.json(rpcResponse, 200);
+  });
+
+  app.post('/v1/mcp/control-plane', async (c) => {
+    const identity = c.get('identity');
+    const auth = verifiedConsoleAuth(identity);
+    if (!auth) return c.json({ ok: false, error: 'forbidden' }, 403);
+    const limited = rateLimit('mcp', identity.orgId); if (limited) return limited;
+    let rpcRequest: unknown;
+    try { rpcRequest = JSON.parse(await c.req.text()); } catch { return c.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, 400); }
+    const quotaRef: { error: QuotaExceededError | null } = { error: null };
+    const rateLimitRef: { response: Response | null } = { response: null };
+    const handlers = createControlPlaneMcpHandlers(identity, auth, c.req.header('authorization'), quotaRef, rateLimitRef);
+    const rpcResponse = await handleControlPlaneMcpJsonRpc(rpcRequest, handlers);
+    if (quotaRef.error) return quotaExceededResponse(quotaRef.error);
+    if (rateLimitRef.response) return rateLimitRef.response;
+    if (rpcResponse === null) return new Response(null, { status: 202 });
+    return c.json(rpcResponse, 200);
+  });
+
+  app.post('/v1/mcp/agent', async (c) => {
+    const identity = c.get('identity');
+    const auth = verifiedConsoleAuth(identity);
+    if (!auth) return c.json({ ok: false, error: 'forbidden' }, 403);
+    const limited = rateLimit('mcp', identity.orgId); if (limited) return limited;
+    let rpcRequest: unknown;
+    try { rpcRequest = JSON.parse(await c.req.text()); } catch { return c.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, 400); }
+    const quotaRef: { error: QuotaExceededError | null } = { error: null };
+    const rateLimitRef: { response: Response | null } = { response: null };
+    const bridge = createPublishedMcpFlowBridge(identity, quotaRef);
+    const handlers = createControlPlaneMcpHandlers(identity, auth, c.req.header('authorization'), quotaRef, rateLimitRef);
+    const rpcResponse = await handleAgentMcpJsonRpc(rpcRequest, {
+      ...handlers,
+      listPublishedMcpFlows: bridge.listFlows,
+      invokePublishedMcpFlow: bridge.invokeFlow,
+    });
+    if (quotaRef.error) return quotaExceededResponse(quotaRef.error);
+    if (rateLimitRef.response) return rateLimitRef.response;
     if (rpcResponse === null) return new Response(null, { status: 202 });
     return c.json(rpcResponse, 200);
   });
@@ -3065,7 +3949,18 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (!object(body) || (body.pinData !== undefined && !object(body.pinData)) || (body.flow_version_id !== undefined && !nonempty(body.flow_version_id))) return invalid('Invalid simulation request');
     if (scanRawSecrets(body.pinData).length || scanRawSecrets(body.triggerPayload).length) return c.json({ ok: false, error: 'raw_secrets_forbidden' }, 422);
     const data = await withOrgTx(deps.pool, c.get('identity').orgId, async client => {
-      const flow = await client.query<{ id: string; definition_json: ObjectValue }>(`SELECT f.id,v.definition_json FROM fl_flows f JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=COALESCE($2,f.active_version_id) WHERE f.slug=$1`, [c.req.param('slug'), body.flow_version_id ?? null]);
+      const flow = await client.query<{ id: string; definition_json: ObjectValue }>(
+        `SELECT f.id, v.definition_json
+         FROM fl_flows f
+         JOIN fl_flow_versions v
+           ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=COALESCE(
+             $2,
+             f.active_version_id,
+             (SELECT id FROM fl_flow_versions WHERE org_id=f.org_id AND flow_id=f.id ORDER BY version_num DESC LIMIT 1)
+           )
+         WHERE f.slug=$1`,
+        [c.req.param('slug'), body.flow_version_id ?? null],
+      );
       if (!flow.rows[0]) return null;
       const pins = await client.query<{ node_id: string; payload_json: unknown }>('SELECT node_id,payload_json FROM fl_pinned_data WHERE flow_id=$1', [flow.rows[0].id]);
       const resolved = applyStoredPins(flow.rows[0].definition_json, pins.rows);
@@ -6243,58 +7138,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (!canRead(identity)) {
       return c.json({ ok: false, error: 'forbidden' }, 403);
     }
-    const result = await withOrgTx(deps.pool, identity.orgId, async (client) => {
-      const run = await lookupRunSummary(client, c.req.param('runId'));
-      if (!run.rows[0]) return null;
-      return client.query<ObjectValue>(
-        `WITH sized AS (
-           SELECT id, org_id, run_record_id, node_id, attempt, status, input_sha256, output_sha256, output_blob_ref,
-                  CASE WHEN output_json IS NULL THEN NULL ELSE octet_length(output_json::text) END AS output_bytes,
-                  CASE WHEN output_json IS NULL OR octet_length(output_json::text) > $2 THEN NULL ELSE output_json END AS raw_output_json,
-                  ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
-           FROM fl_run_steps WHERE run_record_id=$1
-         ),
-         budgeted AS (
-           SELECT *,
-                  SUM(CASE WHEN raw_output_json IS NULL THEN 0 ELSE COALESCE(output_bytes, 0) END)
-                    OVER (ORDER BY started_at, node_id, attempt ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cum_bytes
-           FROM sized
-         )
-         SELECT id, org_id, run_record_id, node_id, attempt, status, input_sha256, output_sha256, output_blob_ref,
-                output_bytes,
-                CASE WHEN output_bytes IS NOT NULL AND (output_bytes > $2 OR cum_bytes > $3) THEN TRUE ELSE FALSE END AS sql_truncated,
-                CASE WHEN raw_output_json IS NOT NULL AND cum_bytes <= $3 THEN raw_output_json ELSE NULL END AS output_json,
-                ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
-         FROM budgeted ORDER BY started_at,node_id,attempt`,
-        [run.rows[0].id, SSE_MAX_STEP_OUTPUT_BYTES, SSE_MAX_SNAPSHOT_OUTPUT_BYTES],
-      );
-    });
-    if (!result) return c.json({ ok: false, error: 'not_found' }, 404);
-    const stepsEncoder = new TextEncoder();
-    let budget = SSE_MAX_SNAPSHOT_OUTPUT_BYTES;
-    const steps: ObjectValue[] = [];
-    for (const row of result.rows) {
-      const sqlTruncated = row.sql_truncated === true;
-      const clean = normalizeStepRow(row);
-      const rawBytes = typeof clean.output_bytes === 'number'
-        ? clean.output_bytes
-        : typeof clean.output_bytes === 'string' && /^\d+$/.test(clean.output_bytes)
-          ? Number(clean.output_bytes)
-          : clean.output_json !== undefined && clean.output_json !== null
-            ? stepsEncoder.encode(JSON.stringify(clean.output_json)).byteLength
-            : null;
-      const { output_bytes: _ignoredBytes, sql_truncated: _ignoredSql, ...stripped } = clean;
-      if (sqlTruncated || (rawBytes !== null && rawBytes > SSE_MAX_STEP_OUTPUT_BYTES)) {
-        const { output_json: _dropped, ...rest } = stripped;
-        steps.push({ ...rest, output_truncated: true, ...(rawBytes !== null ? { output_bytes: rawBytes } : {}) });
-      } else if (rawBytes !== null && rawBytes > 0 && rawBytes > budget) {
-        const { output_json: _dropped, ...rest } = stripped;
-        steps.push({ ...rest, output_truncated: true, output_bytes: rawBytes });
-      } else {
-        if (rawBytes !== null && rawBytes > 0) budget -= rawBytes;
-        steps.push(stripped);
-      }
-    }
+    const steps = await loadBudgetedRunSteps(identity.orgId, c.req.param('runId'));
+    if (!steps) return c.json({ ok: false, error: 'not_found' }, 404);
     return c.json({ steps });
   });
   app.get('/v1/runs/:runId/stream', async (c) => {

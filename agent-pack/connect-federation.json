@@ -1,0 +1,71 @@
+{
+  "schema": "archway.connect.federation.v1",
+  "provider": "archway-flows",
+  "digestAlgorithm": "connect-tool-digest/v1",
+  "reservedControlPlanePrefix": "archway_flows_",
+  "auth": {
+    "type": "oauth2_bearer",
+    "resourceBinding": "rfc8707",
+    "tokenHeader": "Authorization",
+    "scopes": {
+      "read": "flows:read",
+      "write": "flows:write"
+    }
+  },
+  "servers": [
+    {
+      "id": "archway-flows-agent",
+      "description": "Unified MCP server exposing built-in Flows control plane tools and organization-published mcp_tool flows.",
+      "transport": "streamable_http",
+      "url": "https://api.flows.example.com/v1/mcp/agent",
+      "requiredScopes": [
+        "flows:read"
+      ],
+      "optionalScopes": [
+        "flows:write"
+      ],
+      "capabilities": {
+        "controlPlaneTools": true,
+        "publishedFlowTools": true,
+        "asyncExecutionMeta": true,
+        "approvalHandoff": true
+      }
+    },
+    {
+      "id": "archway-flows-control-plane",
+      "description": "Control plane MCP server exposing the 14 built-in archway_flows_* tools for authoring, validation, simulation, publishing, and run observation.",
+      "transport": "streamable_http",
+      "url": "https://api.flows.example.com/v1/mcp/control-plane",
+      "requiredScopes": [
+        "flows:read"
+      ],
+      "optionalScopes": [
+        "flows:write"
+      ],
+      "capabilities": {
+        "controlPlaneTools": true,
+        "publishedFlowTools": false,
+        "asyncExecutionMeta": false,
+        "approvalHandoff": true
+      }
+    },
+    {
+      "id": "archway-flows-published",
+      "description": "Published-only MCP server exposing organization-published mcp_tool flows without control plane tools.",
+      "transport": "streamable_http",
+      "url": "https://api.flows.example.com/v1/mcp",
+      "requiredScopes": [
+        "flows:read"
+      ],
+      "optionalScopes": [
+        "flows:write"
+      ],
+      "capabilities": {
+        "controlPlaneTools": false,
+        "publishedFlowTools": true,
+        "asyncExecutionMeta": true,
+        "approvalHandoff": true
+      }
+    }
+  ]
+}

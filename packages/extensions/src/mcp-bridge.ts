@@ -80,8 +80,29 @@ export function flowToMcpToolDescriptor(record: PublishedFlowRecord): FlowToolDe
   if (isObject(outputSchema)) pinned.outputSchema = outputSchema;
   return { ...pinned, schemaHash: computeToolDigest(pinned) };
 }
-export interface FlowInvocation { workflowId: string; runId: string; status: string; output: unknown }
-export interface McpBridgeServices { auth: ConsoleAuthSuccess; listFlows: (orgId: string) => Promise<readonly PublishedFlowRecord[]> | readonly PublishedFlowRecord[]; invokeFlow: (orgId: string, toolName: string, args: Record<string, unknown>, auth: ConsoleAuthSuccess) => Promise<FlowInvocation> | FlowInvocation; onSkippedFlow?: (record: PublishedFlowRecord, error: unknown) => void }
+export interface FlowInvocation {
+  workflowId: string;
+  runId: string;
+  status: string;
+  output: unknown;
+  asyncAccepted?: boolean;
+  pendingApproval?: boolean;
+}
+export interface FlowInvokeOptions {
+  executionMode?: 'sync' | 'async';
+}
+export interface McpBridgeServices {
+  auth: ConsoleAuthSuccess;
+  listFlows: (orgId: string) => Promise<readonly PublishedFlowRecord[]> | readonly PublishedFlowRecord[];
+  invokeFlow: (
+    orgId: string,
+    toolName: string,
+    args: Record<string, unknown>,
+    auth: ConsoleAuthSuccess,
+    options?: FlowInvokeOptions,
+  ) => Promise<FlowInvocation> | FlowInvocation;
+  onSkippedFlow?: (record: PublishedFlowRecord, error: unknown) => void;
+}
 export type JsonRpcResponse = { jsonrpc: '2.0'; id: string | number | null; result?: unknown; error?: { code: number; message: string } };
 export async function handleFlowMcpJsonRpc(request: unknown, services: McpBridgeServices): Promise<JsonRpcResponse | null> {
   const validId = (id: unknown): id is string | number | null => id === null || typeof id === 'string' || typeof id === 'number' && Number.isSafeInteger(id);
@@ -107,14 +128,42 @@ export async function handleFlowMcpJsonRpc(request: unknown, services: McpBridge
     available.sort((a, b) => compare(a.descriptor.name, b.descriptor.name));
     if (available.some((v, i) => i > 0 && available[i - 1]?.descriptor.name === v.descriptor.name)) throw new Error('Duplicate tool name');
     if (request.method === 'tools/list') return respond({ tools: available.map(({ record, descriptor }) => { const { schemaHash, ...tool } = descriptor; return { ...tool, _meta: { digest: schemaHash, digestAlgorithm: CONNECT_TOOL_DIGEST_ALGORITHM, flowSlug: record.flow.slug } }; }), _meta: { digestAlgorithm: CONNECT_TOOL_DIGEST_ALGORITHM, connectorDigest: computeConnectorDigest(available.map(x => x.descriptor)) } });
-    if (!isObject(request.params) || typeof request.params.name !== 'string' || Object.keys(request.params).some(k => !['name', 'arguments', '_meta'].includes(k)) || (Object.hasOwn(request.params, 'arguments') && !isObject(request.params.arguments))) return error(-32602, 'Invalid params');
+    if (!isObject(request.params) || typeof request.params.name !== 'string' || Object.keys(request.params).some(k => !['name', 'arguments', '_meta'].includes(k)) || (Object.hasOwn(request.params, 'arguments') && !isObject(request.params.arguments)) || (Object.hasOwn(request.params, '_meta') && !isObject(request.params._meta))) return error(-32602, 'Invalid params');
     const found = available.find(x => x.descriptor.name === (request.params as Record<string, unknown>).name);
     const args = isObject(request.params.arguments) ? request.params.arguments : {};
-    if (!found || scanRawSecrets(args).length || !matchesJsonSchema(args, found.descriptor.inputSchema)) return error(-32602, 'Invalid params');
+    const meta = isObject(request.params._meta) ? request.params._meta : undefined;
+    const executionMode =
+      meta && (meta.executionMode === 'async' || meta.executionMode === 'sync')
+        ? meta.executionMode
+        : undefined;
+    if (meta && Object.hasOwn(meta, 'executionMode') && executionMode === undefined) return error(-32602, 'Invalid params');
+    if (!found || scanRawSecrets(args).length || (meta && scanRawSecrets(meta).length) || !matchesJsonSchema(args, found.descriptor.inputSchema)) return error(-32602, 'Invalid params');
     if (found.descriptor.annotations.readOnlyHint ? !['owner', 'admin', 'editor'].includes(auth.orgRole) || !auth.scopes.includes('flows:read') : !['owner', 'admin'].includes(auth.orgRole) || !auth.scopes.includes('flows:write')) return error(-32003, 'Forbidden');
-    const result = await services.invokeFlow(auth.orgId, found.descriptor.name, args, auth);
-    if (scanRawSecrets(result.output).length || found.descriptor.outputSchema && !matchesJsonSchema(result.output, found.descriptor.outputSchema)) return respond({ content: [{ type: 'text', text: 'Flow output was rejected.' }], isError: true });
-    const structuredContent = { workflowId: result.workflowId, runId: result.runId, status: result.status, output: result.output };
-    return respond({ content: [{ type: 'text', text: JSON.stringify(structuredContent) }], structuredContent, isError: !['succeeded', 'completed'].includes(result.status) });
+    const result = await services.invokeFlow(
+      auth.orgId,
+      found.descriptor.name,
+      args,
+      auth,
+      executionMode ? { executionMode } : undefined,
+    );
+    const isCompleted = ['succeeded', 'completed'].includes(result.status);
+    const isAsyncAccepted = executionMode === 'async' && result.status === 'running' && result.asyncAccepted === true;
+    const isPendingApproval = result.status === 'waiting_approval';
+    if (scanRawSecrets(result.output).length || (isCompleted && found.descriptor.outputSchema && !matchesJsonSchema(result.output, found.descriptor.outputSchema))) {
+      return respond({ content: [{ type: 'text', text: 'Flow output was rejected.' }], isError: true });
+    }
+    const structuredContent = {
+      workflowId: result.workflowId,
+      runId: result.runId,
+      status: result.status,
+      output: result.output,
+      ...(isAsyncAccepted ? { asyncAccepted: true, pollTool: 'archway_flows_get_run' } : {}),
+      ...(isPendingApproval ? { pendingApproval: true, pollTool: 'archway_flows_get_run' } : {}),
+    };
+    return respond({
+      content: [{ type: 'text', text: JSON.stringify(structuredContent) }],
+      structuredContent,
+      isError: !isCompleted && !isAsyncAccepted && !isPendingApproval,
+    });
   } catch { return error(-32603, 'Internal error'); }
 }
