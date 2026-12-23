@@ -297,6 +297,10 @@ impl FlowActivities {
             .as_ref()
             .ok_or_else(|| failure("AGENT_EXECUTOR_UNCONFIGURED", true))?;
         let org_id = req.org_id.clone();
+        if self.shadow_sink.is_some() {
+            req.allow_governed_writes = Some(false);
+            req.warrant = None;
+        }
         if let Some(input) = req.input.take() {
             req.input = Some(
                 hydrate(&*self.blob_store, &org_id, input)

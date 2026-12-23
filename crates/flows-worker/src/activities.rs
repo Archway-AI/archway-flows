@@ -24,6 +24,7 @@ use crate::{
         ConnectorRateLimiter, DEFAULT_ACQUIRE_TIMEOUT, TenantConcurrencyLimiter,
         TenantConcurrencyPermit,
     },
+    shadow::{ShadowContext, ShadowSink},
 };
 
 mod agent;
@@ -70,6 +71,7 @@ pub struct WorkerServices {
     pub tenant_limiter: TenantConcurrencyLimiter,
     pub tenant_acquire_timeout: Duration,
     pub connector_rate_limiter: ConnectorRateLimiter,
+    pub shadow_sink: Option<ShadowSink>,
 }
 
 impl Default for WorkerServices {
@@ -90,6 +92,7 @@ impl Default for WorkerServices {
             http_client: HttpClient::new(HttpClientConfig::default())
                 .expect("valid default HttpClientConfig"),
             dev_secret_bindings: Default::default(),
+            shadow_sink: None,
         }
     }
 }
@@ -107,6 +110,7 @@ pub struct FlowActivities {
     pub tenant_limiter: TenantConcurrencyLimiter,
     pub tenant_acquire_timeout: Duration,
     pub connector_rate_limiter: ConnectorRateLimiter,
+    pub shadow_sink: Option<ShadowSink>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -122,6 +126,12 @@ pub struct ToolCall {
     pub read_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enforce_classification: Option<flows_kernel::ir::SideEffects>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -255,7 +265,15 @@ pub struct StepBatch {
 }
 
 fn failure(code: &'static str, permanent: bool) -> ActivityError {
-    ApplicationFailure::builder(code)
+    failure_with_message(code, code, permanent)
+}
+
+fn failure_with_message(
+    code: &'static str,
+    message: impl Into<String>,
+    permanent: bool,
+) -> ActivityError {
+    ApplicationFailure::builder(message.into())
         .type_name(code.to_owned())
         .non_retryable(permanent)
         .build()
@@ -436,9 +454,22 @@ impl CompleteAction {
     }
 }
 
+#[cfg(test)]
 async fn execute_governed_tool(
     ledger: &ActionLedgerClient,
     connect: &ConnectClient,
+    input: GovernedCall,
+) -> Result<GovernedResult, ActivityError> {
+    execute_governed_tool_with_shadow(ledger, connect, None, None, ShadowContext::default(), input)
+        .await
+}
+
+async fn execute_governed_tool_with_shadow(
+    ledger: &ActionLedgerClient,
+    connect: &ConnectClient,
+    blob_store: Option<&dyn BlobStore>,
+    shadow_sink: Option<&ShadowSink>,
+    shadow_ctx: ShadowContext,
     input: GovernedCall,
 ) -> Result<GovernedResult, ActivityError> {
     let GovernedCall { call, mut warrant } = input;
@@ -463,36 +494,77 @@ async fn execute_governed_tool(
     verify(ledger, &warrant)
         .await
         .map_err(|code| failure(code, true))?;
-    let policy = CallPolicy {
-        require_read_only: call.enforce_classification == Some(flows_kernel::ir::SideEffects::None),
-        require_idempotent: call.enforce_classification
-            == Some(flows_kernel::ir::SideEffects::Idempotent),
-    };
-    let prepared = connect
-        .prepare_classified(
-            &call.org_id,
-            &call.connect_profile_slug,
-            &call.tool,
-            &call.schema_hash,
-            call.args,
-            LiveCallOptions {
-                idempotency_key: Some(&warrant.action_id),
-                policy,
+    let (outcome, result) = if let Some(sink) = shadow_sink {
+        let args = match blob_store {
+            Some(store) => hydrate(store, &call.org_id, call.args)
+                .await
+                .map_err(data_error)?,
+            None => call.args,
+        };
+        let flow_slug = call
+            .flow_slug
+            .as_deref()
+            .or(shadow_ctx.flow_slug.as_deref())
+            .unwrap_or("unknown");
+        let run_id = call
+            .run_id
+            .as_deref()
+            .or(shadow_ctx.run_id.as_deref())
+            .unwrap_or("unknown");
+        let step_id = call
+            .step_id
+            .as_deref()
+            .or(shadow_ctx.step_id.as_deref())
+            .unwrap_or(call.tool.as_str());
+        match sink
+            .sink_connect_mutation(
+                &call.org_id,
+                &call.connect_profile_slug,
+                flow_slug,
+                run_id,
+                step_id,
+                &call.tool,
+                args,
+                Some(&warrant.action_id),
+            )
+            .await
+        {
+            Ok(output) => ("succeeded", Ok(output)),
+            Err(_) => ("failed", Err("SHADOW_SINK_ERROR")),
+        }
+    } else {
+        let policy = CallPolicy {
+            require_read_only: call.enforce_classification
+                == Some(flows_kernel::ir::SideEffects::None),
+            require_idempotent: call.enforce_classification
+                == Some(flows_kernel::ir::SideEffects::Idempotent),
+        };
+        let prepared = connect
+            .prepare_classified(
+                &call.org_id,
+                &call.connect_profile_slug,
+                &call.tool,
+                &call.schema_hash,
+                call.args,
+                LiveCallOptions {
+                    idempotency_key: Some(&warrant.action_id),
+                    policy,
+                },
+            )
+            .await;
+        match prepared {
+            Err(error) => ("failed", Err(error.code())),
+            Ok(prepared) => match verify(ledger, &warrant).await {
+                Err(code) => {
+                    drop(prepared);
+                    ("failed", Err(code))
+                }
+                Ok(()) => match prepared.invoke().await {
+                    Ok(output) => ("succeeded", Ok(output)),
+                    Err(error) => ("unknown", Err(error.code())),
+                },
             },
-        )
-        .await;
-    let (outcome, result) = match prepared {
-        Err(error) => ("failed", Err(error.code())),
-        Ok(prepared) => match verify(ledger, &warrant).await {
-            Err(code) => {
-                drop(prepared);
-                ("failed", Err(code))
-            }
-            Ok(()) => match prepared.invoke().await {
-                Ok(output) => ("succeeded", Ok(output)),
-                Err(error) => ("unknown", Err(error.code())),
-            },
-        },
+        }
     };
     let completion = CompleteAction::new(warrant, outcome, result.as_ref().err().copied());
     match (result, completion.seal(ledger, &[100, 200, 400, 800]).await) {
@@ -513,6 +585,18 @@ async fn execute_governed_tool(
         (_, Err(LedgerError::Response)) => Err(failure("ACTION_MISMATCH", true)),
         (_, Err(_)) => Err(failure("LEDGER_COMPLETION_UNCONFIRMED", true)),
     }
+}
+
+fn is_read_only_connect_call(call: &ToolCall) -> bool {
+    call.read_only
+        && call.idempotency_key.is_none()
+        && !matches!(
+            call.enforce_classification,
+            Some(
+                flows_kernel::ir::SideEffects::Idempotent
+                    | flows_kernel::ir::SideEffects::NonIdempotent
+            )
+        )
 }
 
 fn http_connector_key(url: &str) -> String {
@@ -544,6 +628,7 @@ impl FlowActivities {
             tenant_limiter: services.tenant_limiter.clone(),
             tenant_acquire_timeout: services.tenant_acquire_timeout,
             connector_rate_limiter: services.connector_rate_limiter.clone(),
+            shadow_sink: services.shadow_sink.clone(),
         }
     }
 
@@ -689,7 +774,17 @@ impl FlowActivities {
         self.externalize(&input.org_id, output).await
     }
 
+    #[cfg(test)]
     async fn run_http_request(&self, input: HttpInput) -> Result<Value, ActivityError> {
+        self.run_http_request_with_context(input, ShadowContext::default())
+            .await
+    }
+
+    async fn run_http_request_with_context(
+        &self,
+        input: HttpInput,
+        shadow_ctx: ShadowContext,
+    ) -> Result<Value, ActivityError> {
         let _permit = self
             .acquire_connector(&input.org_id, &http_connector_key(&input.url))
             .await?;
@@ -748,6 +843,50 @@ impl FlowActivities {
             _ => return Err(failure("INVALID_CONFIG", true)),
         }
         let org_id = input.org_id.clone();
+        if let Some(sink) = &self.shadow_sink {
+            let method = http::Method::from_bytes(input.method.as_bytes())
+                .map_err(|_| failure("INVALID_CONFIG", true))?;
+            let method_str = method.as_str().to_ascii_uppercase();
+            let is_read_only = ShadowSink::is_read_only_http_method(&method_str)
+                && input.side_effects != Some(flows_kernel::ir::SideEffects::NonIdempotent);
+            if !is_read_only {
+                let body = match input.body {
+                    Some(raw_body) => hydrate(&*self.blob_store, &org_id, raw_body)
+                        .await
+                        .map_err(data_error)?,
+                    None => Value::Null,
+                };
+                check_dedupe_deadline(dedupe_deadline)?;
+                let flow_slug = input
+                    .flow_slug
+                    .as_deref()
+                    .or(shadow_ctx.flow_slug.as_deref())
+                    .unwrap_or("unknown");
+                let run_id = input
+                    .run_id
+                    .as_deref()
+                    .or(shadow_ctx.run_id.as_deref())
+                    .unwrap_or("unknown");
+                let step_id = input
+                    .step_id
+                    .as_deref()
+                    .or(shadow_ctx.step_id.as_deref())
+                    .unwrap_or("http_request");
+                let output = sink
+                    .sink_http_mutation(
+                        &org_id,
+                        flow_slug,
+                        run_id,
+                        step_id,
+                        &input.url,
+                        &method_str,
+                        body,
+                    )
+                    .await
+                    .map_err(|msg| failure_with_message("SHADOW_SINK_ERROR", msg, false))?;
+                return self.externalize(&org_id, output).await;
+            }
+        }
         let output = input.execute(&self.http_client, &*self.blob_store).await?;
         self.externalize(&org_id, output).await
     }
@@ -755,26 +894,27 @@ impl FlowActivities {
     #[activity(name = "http.request")]
     pub async fn http_request(
         self: Arc<Self>,
-        _ctx: ActivityContext,
+        ctx: ActivityContext,
         input: HttpInput,
     ) -> Result<Value, ActivityError> {
-        self.run_http_request(input).await
+        self.run_http_request_with_context(input, ShadowContext::from_activity(&ctx))
+            .await
     }
 
     #[activity(name = "http.request.v2")]
     pub async fn http_request_v2(
         self: Arc<Self>,
-        _ctx: ActivityContext,
+        ctx: ActivityContext,
         input: HttpInput,
     ) -> Result<Value, ActivityError> {
-        self.run_http_request(input).await
+        self.run_http_request_with_context(input, ShadowContext::from_activity(&ctx))
+            .await
     }
 
-    #[activity(name = "connect.invoke_tool")]
-    pub async fn invoke_tool(
-        self: Arc<Self>,
-        _ctx: ActivityContext,
+    async fn run_invoke_tool_with_context(
+        &self,
         call: ToolCall,
+        shadow_ctx: ShadowContext,
     ) -> Result<Value, ActivityError> {
         let _permit = self
             .acquire_connector(
@@ -782,12 +922,45 @@ impl FlowActivities {
                 &format!("connect:{}", call.connect_profile_slug),
             )
             .await?;
-        let args = hydrate(&*self.blob_store, &call.org_id, call.args)
+        let args = hydrate(&*self.blob_store, &call.org_id, call.args.clone())
             .await
             .map_err(data_error)?;
+        if let Some(sink) = &self.shadow_sink
+            && !is_read_only_connect_call(&call)
+        {
+            let flow_slug = call
+                .flow_slug
+                .as_deref()
+                .or(shadow_ctx.flow_slug.as_deref())
+                .unwrap_or("unknown");
+            let run_id = call
+                .run_id
+                .as_deref()
+                .or(shadow_ctx.run_id.as_deref())
+                .unwrap_or("unknown");
+            let step_id = call
+                .step_id
+                .as_deref()
+                .or(shadow_ctx.step_id.as_deref())
+                .unwrap_or(call.tool.as_str());
+            let output = sink
+                .sink_connect_mutation(
+                    &call.org_id,
+                    &call.connect_profile_slug,
+                    flow_slug,
+                    run_id,
+                    step_id,
+                    &call.tool,
+                    args,
+                    call.idempotency_key.as_deref(),
+                )
+                .await
+                .map_err(|msg| failure_with_message("SHADOW_SINK_ERROR", msg, false))?;
+            return self.externalize(&call.org_id, output).await;
+        }
         let policy = CallPolicy {
-            require_read_only: call.enforce_classification
-                == Some(flows_kernel::ir::SideEffects::None),
+            require_read_only: self.shadow_sink.is_some()
+                || call.enforce_classification == Some(flows_kernel::ir::SideEffects::None),
             require_idempotent: call.enforce_classification
                 == Some(flows_kernel::ir::SideEffects::Idempotent),
         };
@@ -823,6 +996,16 @@ impl FlowActivities {
             .await
             .map_err(connect_error)?;
         self.externalize(&call.org_id, output).await
+    }
+
+    #[activity(name = "connect.invoke_tool")]
+    pub async fn invoke_tool(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        call: ToolCall,
+    ) -> Result<Value, ActivityError> {
+        self.run_invoke_tool_with_context(call, ShadowContext::from_activity(&ctx))
+            .await
     }
 
     #[activity(name = "ledger.propose_action")]
@@ -881,11 +1064,19 @@ impl FlowActivities {
     #[activity(name = "ledger.execute_governed_tool")]
     pub async fn execute_governed_tool(
         self: Arc<Self>,
-        _ctx: ActivityContext,
+        ctx: ActivityContext,
         input: GovernedCall,
     ) -> Result<GovernedResult, ActivityError> {
         let org_id = input.call.org_id.clone();
-        let mut result = execute_governed_tool(&self.ledger, &self.connect, input).await?;
+        let mut result = execute_governed_tool_with_shadow(
+            &self.ledger,
+            &self.connect,
+            Some(&*self.blob_store),
+            self.shadow_sink.as_ref(),
+            ShadowContext::from_activity(&ctx),
+            input,
+        )
+        .await?;
         result.output = externalize_if_large(
             &*self.blob_store,
             &org_id,
@@ -1156,6 +1347,9 @@ mod http_dedupe_tests {
             idempotency_dedupe_key: Some("a".repeat(64)),
             idempotency_dedupe_owner: Some(owner.into()),
             idempotency_dedupe_deadline_ms: None,
+            flow_slug: None,
+            run_id: None,
+            step_id: None,
         };
 
         // Expired activity-level deadline rejects before claiming or dispatching HTTP
@@ -1296,5 +1490,404 @@ mod http_dedupe_tests {
         assert_eq!(hits.load(Ordering::Acquire), 1);
 
         srv.abort();
+    }
+}
+
+#[cfg(test)]
+mod shadow_sink_tests {
+    use super::*;
+    use crate::connect::tests::MockConnect;
+    use crate::shadow::{ShadowContext, ShadowSink};
+    use axum::{
+        Json, Router,
+        extract::Path,
+        http::HeaderMap,
+        routing::{any, post},
+    };
+    use flows_http::{DnsResolver, HttpClient, HttpClientConfig, HttpError, SsrfPolicy};
+    use serde_json::json;
+    use std::{
+        collections::BTreeMap,
+        net::SocketAddr,
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+    use tokio::net::TcpListener;
+
+    struct FixedDns(SocketAddr);
+    #[async_trait::async_trait]
+    impl DnsResolver for FixedDns {
+        async fn resolve(&self, _host: &str, _port: u16) -> Result<Vec<SocketAddr>, HttpError> {
+            Ok(vec![self.0])
+        }
+    }
+
+    #[tokio::test]
+    async fn http_reads_execute_live_while_mutations_hit_only_shadow_sink() {
+        let target_reads = Arc::new(AtomicUsize::new(0));
+        let target_writes = Arc::new(AtomicUsize::new(0));
+        let tr = Arc::clone(&target_reads);
+        let tw = Arc::clone(&target_writes);
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_app = Router::new().route(
+            "/resource",
+            any(move |method: http::Method| {
+                let tr = Arc::clone(&tr);
+                let tw = Arc::clone(&tw);
+                async move {
+                    if matches!(method, http::Method::GET | http::Method::HEAD) {
+                        tr.fetch_add(1, Ordering::AcqRel);
+                        Json(json!({"live": true, "method": method.as_str()}))
+                    } else {
+                        tw.fetch_add(1, Ordering::AcqRel);
+                        Json(json!({"leaked": true}))
+                    }
+                }
+            }),
+        );
+        let target_srv =
+            tokio::spawn(async move { axum::serve(target_listener, target_app).await.unwrap() });
+
+        type CapturedSinkCall = (String, Value, Option<String>);
+        let captured: Arc<Mutex<Vec<CapturedSinkCall>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_srv = Arc::clone(&captured);
+        let sink_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = sink_listener.local_addr().unwrap();
+        let sink_app = Router::new().route(
+            "/webhook/flows/{step_id}",
+            post(
+                move |Path(step_id): Path<String>, headers: HeaderMap, Json(body): Json<Value>| {
+                    let cap_srv = Arc::clone(&cap_srv);
+                    async move {
+                        let shadow_hdr = headers
+                            .get("x-archway-shadow-sink")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        cap_srv.lock().unwrap().push((step_id, body, shadow_hdr));
+                        Json(json!({"ok": true}))
+                    }
+                },
+            ),
+        );
+        let sink_srv =
+            tokio::spawn(async move { axum::serve(sink_listener, sink_app).await.unwrap() });
+
+        let http_client = HttpClient::new(HttpClientConfig {
+            ssrf: SsrfPolicy {
+                allow_insecure_http_for_test: true,
+                allowed_test_addrs: [target_addr].into(),
+                ..SsrfPolicy::default()
+            },
+            ..HttpClientConfig::default()
+        })
+        .unwrap()
+        .with_dns_resolver(Arc::new(FixedDns(target_addr)));
+
+        let sink_url = format!("http://{sink_addr}");
+        let services = WorkerServices {
+            http_client,
+            shadow_sink: Some(ShadowSink::new(Some(sink_url)).unwrap()),
+            ..WorkerServices::default()
+        };
+        let activities = FlowActivities::new(
+            &services,
+            crate::connect::ConnectClient::new("http://127.0.0.1:1", "tok"),
+            crate::ledger::ActionLedgerClient::new("http://127.0.0.1:1", "tok").unwrap(),
+            crate::control_plane::ControlPlaneClient::new("http://127.0.0.1:1", "tok").unwrap(),
+        );
+
+        let make_http = |method: &str, step: &str| HttpInput {
+            org_id: "org_shadow".into(),
+            connect_profile_slug: Some("primary".into()),
+            method: method.into(),
+            url: format!("http://target.test:{}/resource", target_addr.port()),
+            headers: BTreeMap::new(),
+            body: if matches!(method, "GET" | "HEAD") {
+                None
+            } else {
+                Some(json!({"op": method}))
+            },
+            side_effects: if matches!(method, "GET" | "HEAD") {
+                Some(flows_kernel::ir::SideEffects::None)
+            } else {
+                Some(flows_kernel::ir::SideEffects::NonIdempotent)
+            },
+            paginate: None,
+            pagination: None,
+            max_pages: None,
+            idempotency_dedupe_scope: None,
+            idempotency_dedupe_key: None,
+            idempotency_dedupe_owner: None,
+            idempotency_dedupe_deadline_ms: None,
+            flow_slug: Some("magic-story-soak".into()),
+            run_id: Some("run_42".into()),
+            step_id: Some(step.into()),
+        };
+
+        // GET and HEAD execute live against target_addr.
+        let get_out = activities
+            .run_http_request_with_context(
+                make_http("GET", "fetch_order"),
+                ShadowContext::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_out["status"], 200);
+        assert_eq!(get_out["body"]["live"], true);
+
+        let head_out = activities
+            .run_http_request_with_context(
+                make_http("HEAD", "head_order"),
+                ShadowContext::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(head_out["status"], 200);
+        assert_eq!(target_reads.load(Ordering::Acquire), 2);
+        assert_eq!(captured.lock().unwrap().len(), 0);
+
+        // POST, PUT, PATCH, DELETE NEVER reach target_addr and hit ONLY shadow sink!
+        for (method, step) in [
+            ("POST", "step_post"),
+            ("PUT", "step_put"),
+            ("PATCH", "step_patch"),
+            ("DELETE", "step_delete"),
+        ] {
+            let out = activities
+                .run_http_request_with_context(make_http(method, step), ShadowContext::default())
+                .await
+                .unwrap();
+            assert_eq!(out["status"], 200);
+            assert_eq!(out["shadow"], true);
+            assert_eq!(out["simulated"], true);
+            assert!(
+                out["receiptId"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("shdw_"))
+            );
+            assert_eq!(out["body"]["shadow"], true);
+            assert_eq!(out["body"]["simulated"], true);
+        }
+
+        assert_eq!(
+            target_writes.load(Ordering::Acquire),
+            0,
+            "zero mutating HTTP calls may reach the original target URL"
+        );
+        let seen = captured.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        assert_eq!(seen[0].0, "step_post");
+        assert_eq!(seen[0].1["flow_slug"], "magic-story-soak");
+        assert_eq!(seen[0].1["run_id"], "run_42");
+        assert_eq!(seen[0].1["step_id"], "step_post");
+        assert_eq!(seen[0].1["method"], "POST");
+        assert_eq!(
+            seen[0].1["original_url"],
+            format!("http://target.test:{}/resource", target_addr.port())
+        );
+        assert_eq!(seen[0].1["body"], json!({"op": "POST"}));
+        assert_eq!(seen[0].2.as_deref(), Some("1"));
+        assert_eq!(seen[3].0, "step_delete");
+        assert_eq!(seen[3].1["method"], "DELETE");
+
+        target_srv.abort();
+        sink_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn mutating_connect_tool_hits_only_shadow_sink_while_read_only_connect_tool_runs_live() {
+        let connect_srv = MockConnect::start("org_01", "primary", "dev").await;
+        let captured: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_srv = Arc::clone(&captured);
+        let sink_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = sink_listener.local_addr().unwrap();
+        let sink_app = Router::new().route(
+            "/webhook/flows/{step_id}",
+            post(
+                move |Path(step_id): Path<String>, Json(body): Json<Value>| {
+                    let cap_srv = Arc::clone(&cap_srv);
+                    async move {
+                        cap_srv.lock().unwrap().push((step_id, body));
+                        Json(json!({"ok": true}))
+                    }
+                },
+            ),
+        );
+        let sink_srv =
+            tokio::spawn(async move { axum::serve(sink_listener, sink_app).await.unwrap() });
+
+        let services = WorkerServices {
+            shadow_sink: Some(ShadowSink::new(Some(format!("http://{sink_addr}"))).unwrap()),
+            ..WorkerServices::default()
+        };
+        let activities = FlowActivities::new(
+            &services,
+            crate::connect::ConnectClient::new(
+                &connect_srv.endpoint.url,
+                &connect_srv.endpoint.bearer,
+            ),
+            crate::ledger::ActionLedgerClient::new("http://127.0.0.1:1", "tok").unwrap(),
+            crate::control_plane::ControlPlaneClient::new("http://127.0.0.1:1", "tok").unwrap(),
+        );
+
+        // 1. Mutating connect_tool NEVER reaches Connect endpoint!
+        let mutating_call = ToolCall {
+            org_id: "org_01".into(),
+            connect_profile_slug: "primary".into(),
+            tool: "shopify.refund_order".into(),
+            schema_hash: MockConnect::pin(),
+            args: json!({"orderId": "ord-99", "amountCents": 1500}),
+            idempotency_key: Some("idem-1".into()),
+            read_only: false,
+            enforce_classification: Some(flows_kernel::ir::SideEffects::NonIdempotent),
+            flow_slug: Some("refund-flow".into()),
+            run_id: Some("run_99".into()),
+            step_id: Some("issue_refund".into()),
+        };
+        let shadow_out = activities
+            .run_invoke_tool_with_context(mutating_call, ShadowContext::default())
+            .await
+            .unwrap();
+        assert_eq!(shadow_out["status"], 200);
+        assert_eq!(shadow_out["shadow"], true);
+        assert_eq!(shadow_out["simulated"], true);
+        assert!(
+            shadow_out["receiptId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("shdw_"))
+        );
+        assert_eq!(
+            connect_srv.requests(),
+            0,
+            "mutating connect_tool must never contact Connect in shadow mode"
+        );
+        let seen = captured.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, "issue_refund");
+        assert_eq!(seen[0].1["flow_slug"], "refund-flow");
+        assert_eq!(seen[0].1["run_id"], "run_99");
+        assert_eq!(seen[0].1["step_id"], "issue_refund");
+        assert_eq!(seen[0].1["tool_name"], "shopify.refund_order");
+        assert_eq!(
+            seen[0].1["body"],
+            json!({"orderId": "ord-99", "amountCents": 1500})
+        );
+
+        // 2. Read-only connect_tool still executes live against Connect!
+        let read_call = ToolCall {
+            org_id: "org_01".into(),
+            connect_profile_slug: "primary".into(),
+            tool: "echo".into(),
+            schema_hash: MockConnect::pin(),
+            args: json!({"lookup": "ord-99"}),
+            idempotency_key: None,
+            read_only: true,
+            enforce_classification: Some(flows_kernel::ir::SideEffects::None),
+            flow_slug: Some("refund-flow".into()),
+            run_id: Some("run_99".into()),
+            step_id: Some("fetch_order".into()),
+        };
+        let live_out = activities
+            .run_invoke_tool_with_context(read_call, ShadowContext::default())
+            .await
+            .unwrap();
+        assert_eq!(live_out, json!({"lookup": "ord-99"}));
+        assert_eq!(connect_srv.count(), 1);
+        assert_eq!(captured.lock().unwrap().len(), 1);
+
+        // 3. Local-only shadow mode (no sink URL) also sinks writes without touching Connect.
+        let local_services = WorkerServices {
+            shadow_sink: Some(ShadowSink::new(None).unwrap()),
+            ..WorkerServices::default()
+        };
+        let local_activities = FlowActivities::new(
+            &local_services,
+            crate::connect::ConnectClient::new(
+                &connect_srv.endpoint.url,
+                &connect_srv.endpoint.bearer,
+            ),
+            crate::ledger::ActionLedgerClient::new("http://127.0.0.1:1", "tok").unwrap(),
+            crate::control_plane::ControlPlaneClient::new("http://127.0.0.1:1", "tok").unwrap(),
+        );
+        let local_out = local_activities
+            .run_invoke_tool_with_context(
+                ToolCall {
+                    org_id: "org_01".into(),
+                    connect_profile_slug: "primary".into(),
+                    tool: "shopify.cancel_order".into(),
+                    schema_hash: MockConnect::pin(),
+                    args: json!({"orderId": "ord-100"}),
+                    idempotency_key: None,
+                    read_only: false,
+                    enforce_classification: None,
+                    flow_slug: Some("cancel-flow".into()),
+                    run_id: Some("run_100".into()),
+                    step_id: Some("cancel_step".into()),
+                },
+                ShadowContext::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(local_out["shadow"], true);
+        assert_eq!(local_out["simulated"], true);
+        assert_eq!(
+            connect_srv.count(),
+            1,
+            "local shadow mode never invokes Connect"
+        );
+
+        // 4. Governed Connect tool execution under shadow mode verifies warrant & seals ledger,
+        //    but NEVER invokes live Connect — hits ONLY the shadow sink.
+        let ledger = tests::MockLedger::start("org_01", &[], "succeeded").await;
+        let valid = &crate::ledger::conformance_vectors()["warrants"]["valid"];
+        let mut warrant_val = valid["claims"].clone();
+        warrant_val["token"] = valid["expectedToken"].clone();
+        let governed_call = GovernedCall {
+            warrant: serde_json::from_value(warrant_val).unwrap(),
+            call: ToolCall {
+                org_id: "org_01".into(),
+                connect_profile_slug: "primary".into(),
+                tool: "shopify.create_refund".into(),
+                schema_hash: MockConnect::pin(),
+                args: json!({"order": 77}),
+                idempotency_key: None,
+                read_only: false,
+                enforce_classification: Some(flows_kernel::ir::SideEffects::NonIdempotent),
+                flow_slug: Some("governed-refund".into()),
+                run_id: Some("run_gov_1".into()),
+                step_id: Some("gov_refund".into()),
+            },
+        };
+        let connect_calls_before = connect_srv.count();
+        let gov_res = execute_governed_tool_with_shadow(
+            &ledger.client,
+            &activities.connect,
+            Some(&*activities.blob_store),
+            activities.shadow_sink.as_ref(),
+            ShadowContext::default(),
+            governed_call,
+        )
+        .await
+        .unwrap();
+        assert_eq!(gov_res.output["shadow"], true);
+        assert_eq!(gov_res.output["simulated"], true);
+        assert!(
+            gov_res.output["receiptId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("shdw_"))
+        );
+        assert_eq!(
+            connect_srv.count(),
+            connect_calls_before,
+            "governed write must never invoke live Connect in shadow mode"
+        );
+        assert_eq!(captured.lock().unwrap().len(), 2);
+        assert_eq!(captured.lock().unwrap()[1].0, "gov_refund");
+
+        sink_srv.abort();
     }
 }

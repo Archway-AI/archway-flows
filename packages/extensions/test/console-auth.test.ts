@@ -66,7 +66,17 @@ test('JWKS cache enforces TTL, rotation, cooldown and failed fetch retention',as
 test('bearer extraction and estate console manifest',()=>{
   assert.equal(extractBearerToken('Bearer abc.def'), 'abc.def');assert.equal(extractBearerToken('bearer abc'), 'abc');
   for(const bad of [null,'Basic abc','Bearer ','Bearer a b'])assert.equal(extractBearerToken(bad),null);
-  assert.equal(FLOWS_CONSOLE_APP_MANIFEST.schema,'archway.console-app.v1');assert.equal(FLOWS_CONSOLE_APP_MANIFEST.tier,1);assert.equal(FLOWS_CONSOLE_APP_MANIFEST.surfaces.mcpPath,'/v1/mcp');assert.equal(FLOWS_CONSOLE_APP_MANIFEST.auth.roleMap.editor,'author');assert.deepEqual(FLOWS_CONSOLE_APP_MANIFEST.deepLinks,{flows:'/flows',runs:'/runs',extensions:'/extensions'});
+  assert.equal(FLOWS_CONSOLE_APP_MANIFEST.schema,'archway.console-app.v1');
+  assert.equal(FLOWS_CONSOLE_APP_MANIFEST.tier,1);
+  assert.equal(FLOWS_CONSOLE_APP_MANIFEST.surfaces.mcpPath,'/v1/mcp');
+  assert.equal(FLOWS_CONSOLE_APP_MANIFEST.surfaces.openapiPath,'/v1/openapi.json');
+  assert.equal(FLOWS_CONSOLE_APP_MANIFEST.surfaces.agentCardPath,'/.well-known/agent-card.json');
+  assert.equal(FLOWS_CONSOLE_APP_MANIFEST.surfaces.llmsTxtPath,'/llms.txt');
+  assert.deepEqual(FLOWS_CONSOLE_APP_MANIFEST.auth.allowedRoles,['owner','admin','member','viewer']);
+  assert.deepEqual(FLOWS_CONSOLE_APP_MANIFEST.auth.roleMap,{owner:'operator',admin:'operator',member:'read_only',viewer:'read_only'});
+  assert.ok(FLOWS_CONSOLE_APP_MANIFEST.pairedApps.includes('crm'));
+  assert.ok(FLOWS_CONSOLE_APP_MANIFEST.pairedApps.includes('action-ledger'));
+  assert.deepEqual(FLOWS_CONSOLE_APP_MANIFEST.deepLinks,{flows:'/flows',runs:'/runs',extensions:'/extensions'});
   const rootManifest = JSON.parse(readFileSync(new URL('../../../console-app.manifest.json', import.meta.url), 'utf8'));
   assert.deepEqual(rootManifest, FLOWS_CONSOLE_APP_MANIFEST);
 });

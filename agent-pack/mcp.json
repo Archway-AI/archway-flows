@@ -3,21 +3,21 @@
   "mcpServers": {
     "archway-flows": {
       "transport": "http",
-      "url": "https://api.flows.example.com/v1/mcp",
+      "url": "${ARCHWAY_FLOWS_API_URL}/v1/mcp",
       "headers": {
         "Authorization": "Bearer ${ARCHWAY_FLOWS_TOKEN}"
       }
     },
     "archway-flows-agent": {
       "transport": "http",
-      "url": "https://api.flows.example.com/v1/mcp/agent",
+      "url": "${ARCHWAY_FLOWS_API_URL}/v1/mcp/agent",
       "headers": {
         "Authorization": "Bearer ${ARCHWAY_FLOWS_TOKEN}"
       }
     },
     "archway-flows-control-plane": {
       "transport": "http",
-      "url": "https://api.flows.example.com/v1/mcp/control-plane",
+      "url": "${ARCHWAY_FLOWS_API_URL}/v1/mcp/control-plane",
       "headers": {
         "Authorization": "Bearer ${ARCHWAY_FLOWS_TOKEN}"
       }

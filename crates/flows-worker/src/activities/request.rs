@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use temporalio_sdk::activities::ActivityError;
 
-use super::{data_error, failure, hydrate};
+use super::{data_error, failure, failure_with_message, hydrate};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct HttpInput {
@@ -37,9 +37,18 @@ pub struct HttpInput {
     pub idempotency_dedupe_owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_dedupe_deadline_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
 }
 
 fn http_error(error: HttpError) -> ActivityError {
+    if error == HttpError::ConnectSecretBrokerUnsupported {
+        return failure_with_message(error.code(), error.to_string(), true);
+    }
     let permanent = !matches!(
         error,
         HttpError::Timeout
@@ -210,6 +219,7 @@ mod tests {
             (HttpError::TooManyRedirects, true),
             (HttpError::ResponseTooLarge, true),
             (HttpError::SecretResolutionFailed, true),
+            (HttpError::ConnectSecretBrokerUnsupported, true),
             (HttpError::InvalidConfig, true),
             (HttpError::PaginationError, true),
             (HttpError::IdempotencyWindowExceeded, true),
@@ -223,6 +233,12 @@ mod tests {
             };
             assert_eq!(failure.type_name(), Some(error.code()));
             assert_eq!(failure.is_non_retryable(), permanent);
+            if error == HttpError::ConnectSecretBrokerUnsupported {
+                let message = failure.to_string();
+                assert!(message.contains("/api/credentials/resolve"));
+                assert!(message.contains("env:"));
+                assert!(message.contains("MCP"));
+            }
         }
     }
 
@@ -251,6 +267,9 @@ mod tests {
             idempotency_dedupe_key: None,
             idempotency_dedupe_owner: None,
             idempotency_dedupe_deadline_ms: None,
+            flow_slug: None,
+            run_id: None,
+            step_id: None,
         };
         assert!(make(Some("primary")).validate_connect_profiles().is_ok());
         for bad in [None, Some("other")] {
@@ -369,6 +388,9 @@ mod tests {
             idempotency_dedupe_key: None,
             idempotency_dedupe_owner: None,
             idempotency_dedupe_deadline_ms: None,
+            flow_slug: None,
+            run_id: None,
+            step_id: None,
         };
         let blobs = InMemoryBlobStore::new();
         let output = input.execute(&client, &blobs).await.unwrap();
