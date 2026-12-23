@@ -893,9 +893,11 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
   assert.equal(fetchedBridge422.body.result.structuredContent.run.status, 'failed');
   assert.equal(fetchedBridge422.body.result.structuredContent.run.error_summary, 'output_rejected');
 
+  let secondInstClockOffsetSec = 0;
   const secondInstanceApp = createApp({
     pool,
     internalAuthSecret: internalSecret,
+    nowSec: () => Math.floor(Date.now() / 1000) + secondInstClockOffsetSec,
     ingressResolver: async () => null,
     authResolver: createStaticTokenAuthResolver({
       [tokEditorA]: { orgId: orgA, actorId: 'editor-a', orgRole: 'editor', scopes: ['flows:read', 'flows:write'] },
@@ -955,6 +957,7 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
     headers: { authorization: `Bearer ${tokViewerA}` },
   })).json() as { runs: Array<{ id: string }> };
   assert.ok(!restListWhilePending.runs.some(r => r.id === crossRunRecordId));
+  secondInstClockOffsetSec = 5;
   const newerFailedRun = await Promise.resolve(
     secondInstanceApp.request('/v1/mcp/agent', {
       method: 'POST',
@@ -970,7 +973,13 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
       }),
     }),
   ).then(r => r.json() as Promise<any>);
+  secondInstClockOffsetSec = 0;
   assert.equal(newerFailedRun.result.isError, true);
+  const unfilteredTopRun = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+    name: 'archway_flows_list_runs',
+    arguments: { flowSlug: 'lookup-order', limit: 1 },
+  });
+  assert.equal(unfilteredTopRun.body.result.structuredContent.runs[0]?.id, newerFailedRun.result.structuredContent.runRecordId);
   const mcpListWhilePending = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
     name: 'archway_flows_list_runs',
     arguments: { flowSlug: 'lookup-order', status: 'running', limit: 1 },
@@ -1517,5 +1526,54 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
     });
     assert.equal(preSuccAfter.body.result.structuredContent.run.status, 'failed');
     assert.equal(preSuccAfter.body.result.structuredContent.run.error_summary, 'output_validation_incomplete');
+
+    let preSuccDirectId = '';
+    nextSyncError = async req => {
+      preSuccDirectId = req.runRecordId!;
+      await postStep(preSuccDirectId, 'succeeded');
+      throw new WorkflowBridgeError(`confirmed pre-succeeded direct ${bridgeStatus}`, bridgeStatus, false, true);
+    };
+    const preSuccDirectRes = await rpc('/v1/mcp', tokEditorA, 'tools/call', {
+      name: 'lookup_order',
+      arguments: { orderId: `ord_pre_succ_direct_${bridgeStatus}` },
+    });
+    assert.equal(preSuccDirectRes.body.error?.code, -32603);
+    const preSuccDirectAfter = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+      name: 'archway_flows_get_run',
+      arguments: { runId: preSuccDirectId },
+    });
+    assert.equal(preSuccDirectAfter.body.result.structuredContent.run.status, 'failed');
+    assert.equal(preSuccDirectAfter.body.result.structuredContent.run.error_summary, 'output_validation_incomplete');
   }
+
+  nextSyncStatus = 'running';
+  nextSyncOutput = { accepted: true };
+  nextSyncError = null;
+  const earlyTrigRes = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+    name: 'archway_flows_trigger_run',
+    arguments: { slug: 'lookup-order', payload: { orderId: 'ord_early_trig' }, mode: 'sync' },
+  });
+  assert.equal(earlyTrigRes.body.result.structuredContent.status, 'running');
+  const earlyTrigRunId = earlyTrigRes.body.result.structuredContent.runRecordId;
+  await postStep(earlyTrigRunId, 'succeeded');
+  const earlyTrigAfter = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+    name: 'archway_flows_get_run',
+    arguments: { runId: earlyTrigRunId },
+  });
+  assert.equal(earlyTrigAfter.body.result.structuredContent.run.status, 'failed');
+  assert.equal(earlyTrigAfter.body.result.structuredContent.run.error_summary, 'output_validation_incomplete');
+
+  const earlyDirectRes = await rpc('/v1/mcp', tokEditorA, 'tools/call', {
+    name: 'lookup_order',
+    arguments: { orderId: 'ord_early_direct' },
+  });
+  assert.equal(earlyDirectRes.body.result.structuredContent.status, 'running');
+  const earlyDirectRunId = startedSync[startedSync.length - 1]!.runRecordId!;
+  await postStep(earlyDirectRunId, 'succeeded');
+  const earlyDirectAfter = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+    name: 'archway_flows_get_run',
+    arguments: { runId: earlyDirectRunId },
+  });
+  assert.equal(earlyDirectAfter.body.result.structuredContent.run.status, 'failed');
+  assert.equal(earlyDirectAfter.body.result.structuredContent.run.error_summary, 'output_validation_incomplete');
 });
