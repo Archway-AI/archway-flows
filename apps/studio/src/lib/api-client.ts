@@ -3,11 +3,13 @@ import { getStudioTemplate } from './standalone-catalog';
 import type {
   DryRunSimulationResult,
   ExtensionManifest,
+  StudioConnectToolsDiscovery,
   StudioCopilotDraftRequest,
   StudioCopilotDraftResponse,
   StudioDataSource,
   StudioFlow,
   StudioFlowVersion,
+  StudioObservedSchemas,
   StudioRun,
   StudioRunStep,
   StudioRunStreamHandlers,
@@ -61,7 +63,9 @@ const str = (x: unknown): string | undefined => typeof x === 'string' ? x : unde
 function apiRun(row: ApiRecord): StudioRun {
   const startedAt = str(row.started_at); const finishedAt = str(row.finished_at);
   const elapsed = startedAt && finishedAt ? Date.parse(finishedAt) - Date.parse(startedAt) : NaN;
-  return { id: String(row.id ?? row.run_record_id ?? row.run_id ?? ''), flowSlug: String(row.flow_slug ?? ''), status: String(row.status ?? 'pending'), ...(startedAt ? { startedAt } : {}), ...(finishedAt ? { finishedAt } : {}), ...(Number.isFinite(elapsed) && elapsed >= 0 ? { durationMs: elapsed } : {}), ...(str(row.error_summary) ? { errorSummary: String(row.error_summary) } : {}) };
+  const flowVersionId = str(row.flow_version_id);
+  const isEmbeddedChild = row.is_embedded_child === true;
+  return { id: String(row.id ?? row.run_record_id ?? row.run_id ?? ''), flowSlug: String(row.flow_slug ?? ''), ...(flowVersionId ? { flowVersionId } : {}), ...(isEmbeddedChild ? { isEmbeddedChild: true } : {}), status: String(row.status ?? 'pending'), ...(startedAt ? { startedAt } : {}), ...(finishedAt ? { finishedAt } : {}), ...(Number.isFinite(elapsed) && elapsed >= 0 ? { durationMs: elapsed } : {}), ...(str(row.error_summary) ? { errorSummary: String(row.error_summary) } : {}) };
 }
 function apiStep(row: ApiRecord): StudioRunStep {
   const started = str(row.started_at); const finished = str(row.finished_at);
@@ -126,6 +130,17 @@ export class FlowsApiClient {
   getRunSteps(id: string) { return this.request<{ steps: ApiRecord[] }>(`/v1/runs/${safeSegment(id, 'runId')}/steps`); }
   replayRun(id: string, fromNodeId: string, overridePolicy = false) { safeSegment(fromNodeId, 'nodeId'); return this.request<ApiRecord>(`/v1/runs/${safeSegment(id, 'runId')}/replay`, 'POST', { fromNodeId, overridePolicy }); }
   listExtensions() { return this.request<{ extensions: ExtensionManifest[] }>('/v1/extensions'); }
+  listConnectTools(profile: string, options?: { refresh?: boolean }) {
+    const refreshQuery = options?.refresh ? '&refresh=1' : '';
+    return this.request<StudioConnectToolsDiscovery & { ok: true; profile: string }>(
+      `/v1/connect/tools?profile=${encodeURIComponent(profile)}${refreshQuery}`,
+    );
+  }
+  getObservedSchemas(slug: string) {
+    return this.request<StudioObservedSchemas & { ok: true; flowSlug: string }>(
+      `/v1/flows/${safeSegment(slug, 'slug')}/observed-schemas`,
+    );
+  }
   exportConfig() { return this.request<{ resources: { flows: StudioFlow[] } }>('/v1/config/export'); }
   planConfig(config: unknown) { return this.request<ApiRecord>('/v1/config/plan', 'POST', config); }
   applyConfig(config: unknown) { return this.request<ApiRecord>('/v1/config/apply', 'POST', config); }
@@ -256,11 +271,45 @@ function apiVersion(row: ApiRecord): StudioFlowVersion {
 export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
   const sessionDrafts = new Map<string, StudioFlow>();
   const sessionDraftVersions = new Map<string, string>();
+  const loadedVersionBySlug = new Map<string, string>();
   const pinWriteChains = new Map<string, Promise<void>>();
   const latestServerPins = new Map<string, Map<string, { epoch: number; value: unknown | null }>>();
   let pinEpoch = 0;
   let simulationSequence = 0;
   const simulations = new Map<string, StudioRun>();
+  const saveDraftWithVersionImpl = async (flow: StudioFlow): Promise<{ flow: StudioFlow; versionId: string }> => {
+    const startEpoch = pinEpoch;
+    const list = await client.listFlows();
+    if (!list.flows.some(item => item.slug === flow.slug)) {
+      await client.createFlow({ slug: flow.slug, title: flow.title, ...(flow.description ? { description: flow.description } : {}) });
+    }
+    const version = await client.createVersion(flow.slug, flow);
+    const cached = structuredClone(flow);
+    const recentPins = latestServerPins.get(flow.slug);
+    if (recentPins) {
+      const mergedPins: Record<string, unknown> = { ...(cached.pinData ?? {}) };
+      let mutated = false;
+      for (const [nodeId, entry] of recentPins) {
+        if (entry.epoch <= startEpoch) continue;
+        mutated = true;
+        if (entry.value === null) {
+          delete mergedPins[nodeId];
+        } else {
+          Object.defineProperty(mergedPins, nodeId, {
+            value: structuredClone(entry.value),
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        }
+      }
+      if (mutated) cached.pinData = mergedPins;
+    }
+    sessionDraftVersions.set(flow.slug, version.id);
+    loadedVersionBySlug.set(flow.slug, version.id);
+    sessionDrafts.set(flow.slug, cached);
+    return { flow: structuredClone(cached), versionId: version.id };
+  };
   return {
     async listFlowSummaries() {
       return (await client.listFlows()).flows.map(row => {
@@ -309,13 +358,19 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
       }
       const version = await client.createVersion(newSlug, cloned);
       sessionDraftVersions.set(newSlug, version.id);
+      loadedVersionBySlug.set(newSlug, version.id);
       sessionDrafts.set(newSlug, structuredClone(cloned));
       return structuredClone(cloned);
+    },
+    getLoadedVersionId(slug) {
+      return sessionDraftVersions.get(slug) ?? loadedVersionBySlug.get(slug);
     },
     async getFlow(slug) {
       const draft = sessionDrafts.get(slug);
       if (draft) return structuredClone(draft);
       const record = await client.getFlow(slug);
+      const verId = str(record.loaded_version_id) ?? str(record.active_version_id) ?? str(record.latest_version_id) ?? str(record.version_id);
+      if (verId) loadedVersionBySlug.set(slug, verId);
       if (object(record.definition)) {
         const flow = structuredClone(record.definition as unknown as StudioFlow);
         if (object(record.pin_data)) flow.pinData = { ...(flow.pinData ?? {}), ...structuredClone(record.pin_data) };
@@ -327,45 +382,29 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
       return flow;
     },
     async saveDraft(flow) {
-      const startEpoch = pinEpoch;
-      const list = await client.listFlows();
-      if (!list.flows.some(item => item.slug === flow.slug)) {
-        await client.createFlow({ slug: flow.slug, title: flow.title, ...(flow.description ? { description: flow.description } : {}) });
-      }
-      const version = await client.createVersion(flow.slug, flow);
-      const cached = structuredClone(flow);
-      const recentPins = latestServerPins.get(flow.slug);
-      if (recentPins) {
-        const mergedPins: Record<string, unknown> = { ...(cached.pinData ?? {}) };
-        let mutated = false;
-        for (const [nodeId, entry] of recentPins) {
-          if (entry.epoch <= startEpoch) continue;
-          mutated = true;
-          if (entry.value === null) {
-            delete mergedPins[nodeId];
-          } else {
-            Object.defineProperty(mergedPins, nodeId, {
-              value: structuredClone(entry.value),
-              enumerable: true,
-              writable: true,
-              configurable: true,
-            });
-          }
-        }
-        if (mutated) cached.pinData = mergedPins;
-      }
-      sessionDraftVersions.set(flow.slug, version.id);
-      sessionDrafts.set(flow.slug, cached);
-      return structuredClone(cached);
+      return (await saveDraftWithVersionImpl(flow)).flow;
     },
+    saveDraftWithVersion: saveDraftWithVersionImpl,
     async publishFlow(slug, versionId) {
-      const targetVersionId = versionId ?? sessionDraftVersions.get(slug);
+      const priorDraftVersion = sessionDraftVersions.get(slug);
+      const targetVersionId = versionId ?? priorDraftVersion;
       const published = await client.publishFlow(slug, targetVersionId);
       if (targetVersionId && typeof published.flow_version_id === 'string' && published.flow_version_id !== targetVersionId) {
         throw new Error('Published flow version mismatch');
       }
-      sessionDrafts.delete(slug);
-      sessionDraftVersions.delete(slug);
+      const publishedVersionId =
+        typeof published.flow_version_id === 'string' ? published.flow_version_id : targetVersionId;
+      if (typeof publishedVersionId === 'string') {
+        loadedVersionBySlug.set(slug, publishedVersionId);
+      }
+      if (
+        !publishedVersionId ||
+        sessionDraftVersions.get(slug) === publishedVersionId ||
+        sessionDraftVersions.get(slug) === priorDraftVersion
+      ) {
+        sessionDrafts.delete(slug);
+        sessionDraftVersions.delete(slug);
+      }
     },
     async listVersions(slug) { return (await client.listVersions(slug)).versions.map(apiVersion); },
     async setPinData(slug, nodeId, payload) {
@@ -419,5 +458,26 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
     async simulateFlow(slug) { const versionId = sessionDraftVersions.get(slug); const result = await client.simulateFlow(slug, versionId ? { flow_version_id: versionId, ...(sessionDrafts.get(slug)?.pinData ? { pinData: sessionDrafts.get(slug)!.pinData } : {}) } : {}); const run: StudioRun = { id: `simulation-${++simulationSequence}`, flowSlug: slug, status: result.finalStatus, dryRun: true, executedExternalWrites: result.executedExternalWrites, webhookResponse: result.webhookResponse, steps: result.steps.map(s => ({ nodeId: s.nodeId, type: s.type, status: s.status, output: s.output, error: s.error, usedPinData: s.usedPinData, skippedWrite: s.skippedWrite })), ...(result.error ? { errorSummary: result.error } : {}) }; simulations.set(run.id, run); return structuredClone(run); },
     async draftWithCopilot(request) { return client.draftWithCopilot(request); },
     async listExtensions() { return (await client.listExtensions()).extensions; },
+    async listConnectTools(profileSlug, options) {
+      const res = await client.listConnectTools(profileSlug, options);
+      return {
+        liveAvailable: Boolean(res.liveAvailable),
+        tools: Array.isArray(res.tools) ? res.tools : [],
+        skippedCount: typeof res.skippedCount === 'number' ? res.skippedCount : 0,
+        truncated: res.truncated === true,
+        ...(typeof res.reason === 'string' ? { reason: res.reason } : {}),
+      };
+    },
+    async getObservedSchemas(slug) {
+      const res = await client.getObservedSchemas(slug);
+      return {
+        ...(typeof res.flowVersionId === 'string' || res.flowVersionId === null ? { flowVersionId: res.flowVersionId } : {}),
+        ...(typeof res.connectProfileSlug === 'string' || res.connectProfileSlug === null ? { connectProfileSlug: res.connectProfileSlug } : {}),
+        ...(res.nodeMetadata && typeof res.nodeMetadata === 'object' ? { nodeMetadata: res.nodeMetadata as StudioObservedSchemas['nodeMetadata'] } : {}),
+        byNodeId: res.byNodeId && typeof res.byNodeId === 'object' ? res.byNodeId : {},
+        byToolName: res.byToolName && typeof res.byToolName === 'object' ? res.byToolName : {},
+        ...(res.byScopedTool && typeof res.byScopedTool === 'object' ? { byScopedTool: res.byScopedTool } : {}),
+      };
+    },
   };
 }

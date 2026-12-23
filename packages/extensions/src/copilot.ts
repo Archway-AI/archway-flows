@@ -80,6 +80,7 @@ export interface CopilotDraftOptions {
   readonly manifests?: readonly ExtensionManifest[];
   readonly validator?: FlowValidatorPort;
   readonly provider?: CopilotProvider;
+  readonly allowLiveOverrides?: boolean;
 }
 
 export type CopilotDraftResult =
@@ -473,9 +474,54 @@ function sampleForSchema(schema: JsonSchema | undefined, depth = 0): unknown {
   return 'sample';
 }
 
+const COPILOT_REQUIRED_ANNOTATION_KEYS = [
+  'readOnlyHint',
+  'destructiveHint',
+  'idempotentHint',
+  'openWorldHint',
+] as const;
+const COPILOT_ALLOWED_ANNOTATION_KEYS = new Set<string>(COPILOT_REQUIRED_ANNOTATION_KEYS);
+
+export function validateCopilotConnectToolDescriptor(raw: unknown): string | null {
+  if (!isObject(raw) || typeof raw.name !== 'string' || !TOOL_NAME_RE.test(raw.name)) {
+    return 'Invalid Connect tool descriptor name';
+  }
+  if (raw.description !== undefined && typeof raw.description !== 'string') {
+    return `Invalid description for Connect tool ${raw.name}`;
+  }
+  if (!isObject(raw.annotations)) {
+    return `Missing or invalid annotations for Connect tool ${raw.name}`;
+  }
+  for (const [k, v] of Object.entries(raw.annotations)) {
+    if (!COPILOT_ALLOWED_ANNOTATION_KEYS.has(k) || typeof v !== 'boolean') {
+      return `Invalid annotation "${k}" for Connect tool ${raw.name}`;
+    }
+  }
+  for (const reqKey of COPILOT_REQUIRED_ANNOTATION_KEYS) {
+    if (typeof raw.annotations[reqKey] !== 'boolean') {
+      return `Incomplete annotations for Connect tool ${raw.name}: missing ${reqKey}`;
+    }
+  }
+  if (raw.annotations.readOnlyHint === true && raw.annotations.destructiveHint === true) {
+    return `Contradictory annotations for Connect tool ${raw.name}: readOnlyHint and destructiveHint cannot both be true`;
+  }
+  if (!validateJsonSchema(raw.inputSchema)) {
+    return `Invalid inputSchema for Connect tool ${raw.name}`;
+  }
+  if (raw.outputSchema !== undefined && !validateJsonSchema(raw.outputSchema)) {
+    return `Invalid outputSchema for Connect tool ${raw.name}`;
+  }
+  return null;
+}
+
+export function isValidCopilotConnectTool(raw: unknown): raw is PinnedConnectToolDescriptor {
+  return validateCopilotConnectToolDescriptor(raw) === null;
+}
+
 export function buildCopilotToolCatalog(
   manifests: readonly ExtensionManifest[] = BUILTIN_ESTATE_MANIFESTS as unknown as readonly ExtensionManifest[],
   connectTools: readonly PinnedConnectToolDescriptor[] = [],
+  options?: { readonly allowLiveOverrides?: boolean },
 ): CopilotCatalog {
   const registry = new ExtensionRegistry();
   for (const manifest of manifests) {
@@ -507,73 +553,66 @@ export function buildCopilotToolCatalog(
       defaultRisk: desc.defaultRisk,
     });
   }
+  const sideEffectRank = (value: 'none' | 'idempotent' | 'non_idempotent'): number =>
+    value === 'non_idempotent' ? 2 : value === 'idempotent' ? 1 : 0;
+  const riskRank = (value: 'low' | 'standard' | 'high'): number =>
+    value === 'high' ? 2 : value === 'standard' ? 1 : 0;
+  const seenConnectTools = new Set<string>();
   for (const raw of connectTools) {
-    if (!raw || typeof raw.name !== 'string' || !TOOL_NAME_RE.test(raw.name)) {
-      throw new Error('Invalid Connect tool descriptor name');
+    const descriptorError = validateCopilotConnectToolDescriptor(raw);
+    if (descriptorError) {
+      throw new Error(descriptorError);
     }
-    if (raw.description !== undefined && typeof raw.description !== 'string') {
-      throw new Error(`Invalid description for Connect tool ${raw.name}`);
-    }
-    if (!isObject(raw.annotations)) {
-      throw new Error(`Missing or invalid annotations for Connect tool ${raw.name}`);
-    }
-    const requiredAnnotationKeys = [
-      'readOnlyHint',
-      'destructiveHint',
-      'idempotentHint',
-      'openWorldHint',
-    ] as const;
-    const allowedAnnotationKeys = new Set<string>(requiredAnnotationKeys);
-    for (const [k, v] of Object.entries(raw.annotations)) {
-      if (!allowedAnnotationKeys.has(k) || typeof v !== 'boolean') {
-        throw new Error(`Invalid annotation "${k}" for Connect tool ${raw.name}`);
-      }
-    }
-    for (const reqKey of requiredAnnotationKeys) {
-      if (typeof raw.annotations[reqKey] !== 'boolean') {
-        throw new Error(`Incomplete annotations for Connect tool ${raw.name}: missing ${reqKey}`);
-      }
-    }
-    if (raw.annotations.readOnlyHint === true && raw.annotations.destructiveHint === true) {
-      throw new Error(`Contradictory annotations for Connect tool ${raw.name}: readOnlyHint and destructiveHint cannot both be true`);
-    }
-    if (!validateJsonSchema(raw.inputSchema)) {
-      throw new Error(`Invalid inputSchema for Connect tool ${raw.name}`);
-    }
-    if (raw.outputSchema !== undefined && !validateJsonSchema(raw.outputSchema)) {
-      throw new Error(`Invalid outputSchema for Connect tool ${raw.name}`);
-    }
-    if (tools.has(raw.name)) {
+    if (seenConnectTools.has(raw.name) || (options?.allowLiveOverrides !== true && tools.has(raw.name))) {
       throw new Error(`Duplicate Connect tool name: ${raw.name}`);
     }
+    seenConnectTools.add(raw.name);
+    const inputSchema = raw.inputSchema as JsonSchema;
+    const outputSchema = raw.outputSchema as JsonSchema | undefined;
     const pinned: PinnedConnectToolDescriptor = {
       name: raw.name,
       ...(raw.description !== undefined ? { description: raw.description } : {}),
-      inputSchema: raw.inputSchema,
-      ...(raw.outputSchema ? { outputSchema: raw.outputSchema } : {}),
+      inputSchema,
+      ...(outputSchema ? { outputSchema } : {}),
       ...(raw.annotations ? { annotations: raw.annotations } : {}),
     };
     const readOnly = raw.annotations?.readOnlyHint === true;
     const destructive = raw.annotations?.destructiveHint === true;
     const idempotent = raw.annotations?.idempotentHint === true;
-    const sideEffects: 'none' | 'idempotent' | 'non_idempotent' = readOnly
+    const liveSideEffects: 'none' | 'idempotent' | 'non_idempotent' = readOnly
       ? 'none'
       : destructive
         ? 'non_idempotent'
         : idempotent
           ? 'idempotent'
           : 'non_idempotent';
+    const liveRisk: 'low' | 'standard' | 'high' = destructive ? 'high' : readOnly ? 'low' : 'standard';
+    const existing = tools.get(raw.name);
+    const effectiveSideEffects =
+      existing && sideEffectRank(existing.sideEffects) > sideEffectRank(liveSideEffects)
+        ? existing.sideEffects
+        : liveSideEffects;
+    const effectiveRisk =
+      existing && riskRank(existing.defaultRisk) > riskRank(liveRisk)
+        ? existing.defaultRisk
+        : liveRisk;
+    const effectiveKind: 'query' | 'action' =
+      existing?.kind === 'action' || effectiveSideEffects !== 'none' ? 'action' : 'query';
+    const liveHash = computeToolDigest(pinned);
+    const effectiveOutputSchema =
+      outputSchema ?? (existing && liveHash === existing.schemaHash ? existing.outputSchema : undefined);
     tools.set(raw.name, {
       name: raw.name,
-      title: pinned.description || raw.name,
-      description: pinned.description ?? raw.name,
-      kind: readOnly ? 'query' : 'action',
-      appSlug: 'connect',
-      inputSchema: raw.inputSchema,
-      ...(raw.outputSchema ? { outputSchema: raw.outputSchema } : {}),
-      schemaHash: computeToolDigest(pinned),
-      sideEffects,
-      defaultRisk: destructive ? 'high' : readOnly ? 'low' : 'standard',
+      ...(existing?.extensionId ? { extensionId: existing.extensionId } : {}),
+      title: pinned.description || existing?.title || raw.name,
+      description: pinned.description ?? existing?.description ?? raw.name,
+      kind: effectiveKind,
+      appSlug: existing?.appSlug ?? 'connect',
+      inputSchema,
+      ...(effectiveOutputSchema ? { outputSchema: effectiveOutputSchema } : {}),
+      schemaHash: liveHash,
+      sideEffects: effectiveSideEffects,
+      defaultRisk: effectiveRisk,
     });
   }
   return { triggers, tools };
@@ -2651,6 +2690,7 @@ export async function generateSchemaLockedFlowDraft(
     catalog = buildCopilotToolCatalog(
       options.manifests ?? (BUILTIN_ESTATE_MANIFESTS as unknown as readonly ExtensionManifest[]),
       request.connectTools ?? [],
+      { allowLiveOverrides: options.allowLiveOverrides === true },
     );
   } catch (error) {
     return {

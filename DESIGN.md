@@ -8,6 +8,7 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 - Signs in through Archway Console's OAuth 2.1 PKCE flow (`/api/auth/sign-in`, `/api/auth/callback`, `/api/auth/sign-out`) when `ARCHWAY_CONSOLE_URL` is configured, keeping the access token sealed in an `HttpOnly` server cookie.
 - Reads Console frame data from `GET /api/apps/v1/frame` on the server and derives the on-screen app name from Console's data (`Automations` fallback when Console is configured; `Flows` when running standalone with `console="none"`).
 - Renders flow steps with distinct shapes by role (dark pill Start, hexagonal Check, neutral pill Wait or rule, Action Ledger Approval, purple Campaigns Message card, neutral Action card with `AppIcon` or service badge, and terminal Done/Exit markers).
+- Hydrates live Connect `tools/list` descriptors and observed output schemas into the Studio inspector and data-pill picker, and provides structured HTTP auth (`$secretRef`) and pagination controls.
 - Attention items (`archway.console-attention.v1`) are not reported by Flows yet.
 
 ## Where it is in the code
@@ -20,6 +21,7 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 | Auth routes | `apps/studio/src/app/api/auth/{sign-in,callback,sign-out}/route.ts` |
 | Root layout | `apps/studio/src/app/layout.tsx` |
 | Step shapes | `apps/studio/src/components/FlowNodeCard.tsx` |
+| Node inspector (HTTP auth, pagination, live Connect tools) | `apps/studio/src/components/NodeInspector.tsx` |
 | Automation editor | `apps/studio/src/components/FlowsStudioWorkspace.tsx` |
 
 ## The design for this app

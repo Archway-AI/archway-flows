@@ -24,8 +24,9 @@ interface RunInspectorProps {
   canReplay?: boolean;
   onRunChange: (runId: string) => void;
   onNodeChange: (nodeId: string) => void;
-  onStepsLoaded?: (steps: StudioRunStep[]) => void;
+  onStepsLoaded?: (steps: StudioRunStep[], source: 'recorded' | 'simulated', flowVersionId?: string) => void;
   onRunDrySimulation?: () => void;
+  simulationDisabled?: boolean;
   onPinOutput?: (nodeId: string, output: unknown) => Promise<void> | void;
   actionLedgerUrl?: string;
 }
@@ -37,6 +38,12 @@ const TERMINAL_RUN_STATUSES = new Set([
   'timed_out',
   'start_failed',
 ]);
+
+export function resolveRunStepsSource(
+  run?: Pick<StudioRun, 'dryRun' | 'isEmbeddedChild'> | null,
+): 'recorded' | 'simulated' {
+  return run?.dryRun || run?.isEmbeddedChild ? 'simulated' : 'recorded';
+}
 
 function stepKey(step: Pick<StudioRunStep, 'nodeId' | 'attempt'>): string {
   return `${step.nodeId}:${step.attempt ?? 1}`;
@@ -119,6 +126,7 @@ export function RunInspector({
   onNodeChange,
   onStepsLoaded,
   onRunDrySimulation,
+  simulationDisabled = false,
   onPinOutput,
   actionLedgerUrl,
 }: RunInspectorProps) {
@@ -144,6 +152,8 @@ export function RunInspector({
   const onRunChangeRef = useRef(onRunChange);
   const onStepsLoadedRef = useRef(onStepsLoaded);
   const stepsRef = useRef<StudioRunStep[]>([]);
+  const runSourceRef = useRef<'recorded' | 'simulated'>('recorded');
+  const runVersionRef = useRef<string | undefined>(undefined);
   const reconnectAttemptRef = useRef(0);
   const liveStepSeqRef = useRef(0);
   const liveRunSeqRef = useRef(0);
@@ -162,7 +172,9 @@ export function RunInspector({
     setVerifiedRunId('');
     stepsRef.current = [];
     setSteps([]);
-    onStepsLoadedRef.current?.([]);
+    runSourceRef.current = 'recorded';
+    runVersionRef.current = undefined;
+    onStepsLoadedRef.current?.([], 'recorded', undefined);
     setSelectedStepKey('');
     Promise.all([
       dataSource.listRuns({ flow: flowSlug }),
@@ -192,12 +204,19 @@ export function RunInspector({
           setVerifiedRunId('');
           stepsRef.current = [];
           setSteps([]);
-          onStepsLoadedRef.current?.([]);
+          runSourceRef.current = 'recorded';
+          runVersionRef.current = undefined;
+          onStepsLoadedRef.current?.([], 'recorded', undefined);
           setSelectedStepKey('');
           setError(ownershipFailure);
           return;
         }
         const canonicalRunId = fetchedMissingRun?.id ?? runId;
+        const verifiedRun =
+          fetchedMissingRun ??
+          (canonicalRunId ? list.find(item => item.id === canonicalRunId) : undefined);
+        const stepSource = resolveRunStepsSource(verifiedRun);
+        const stepVersionId = verifiedRun?.flowVersionId;
         if (fetchedMissingRun && runId && fetchedMissingRun.id !== runId) {
           onRunChangeRef.current(fetchedMissingRun.id);
         }
@@ -216,7 +235,9 @@ export function RunInspector({
         if (liveStepSeqRef.current === seqAtStart) {
           stepsRef.current = detail;
           setSteps(detail);
-          onStepsLoadedRef.current?.(detail);
+          runSourceRef.current = stepSource;
+          runVersionRef.current = stepVersionId;
+          onStepsLoadedRef.current?.(detail, stepSource, stepVersionId);
           setSelectedStepKey(current => {
             if (current && detail.some((entry, idx) => stepSelectionKey(entry, idx) === current)) {
               return current;
@@ -234,7 +255,9 @@ export function RunInspector({
           setVerifiedRunId('');
           stepsRef.current = [];
           setSteps([]);
-          onStepsLoadedRef.current?.([]);
+          runSourceRef.current = 'recorded';
+          runVersionRef.current = undefined;
+          onStepsLoadedRef.current?.([], 'recorded', undefined);
           setSelectedStepKey('');
           setError(reason instanceof Error ? reason.message : 'Unable to load runs');
         }
@@ -338,9 +361,16 @@ export function RunInspector({
         reconnectAttemptRef.current = 0;
         setStreamState('live');
         setRuns(prev => prev.map(item => (item.id === runId ? { ...item, ...runUpdate, flowSlug: runUpdate.flowSlug || item.flowSlug } : item)));
+        const snapshotSource = resolveRunStepsSource({
+          dryRun: runUpdate.dryRun ?? activeRun?.dryRun,
+          isEmbeddedChild: runUpdate.isEmbeddedChild ?? activeRun?.isEmbeddedChild,
+        });
+        const snapshotVersion = runUpdate.flowVersionId ?? activeRun?.flowVersionId;
+        runSourceRef.current = snapshotSource;
+        runVersionRef.current = snapshotVersion;
         stepsRef.current = snapshotSteps;
         setSteps(snapshotSteps);
-        onStepsLoadedRef.current?.(snapshotSteps);
+        onStepsLoadedRef.current?.(snapshotSteps, snapshotSource, snapshotVersion);
       },
       onStep(stepUpdate) {
         if (!active) return;
@@ -348,7 +378,7 @@ export function RunInspector({
         const nextSteps = mergeStepUpdate(stepsRef.current, stepUpdate);
         stepsRef.current = nextSteps;
         setSteps(nextSteps);
-        onStepsLoadedRef.current?.(nextSteps);
+        onStepsLoadedRef.current?.(nextSteps, runSourceRef.current, runVersionRef.current);
       },
       onStatus(runUpdate) {
         if (!active) return;
@@ -479,6 +509,7 @@ export function RunInspector({
               <button
                 type="button"
                 className="studio-button studio-primary"
+                disabled={simulationDisabled}
                 onClick={onRunDrySimulation}
               >
                 <Play size={14} aria-hidden="true" />

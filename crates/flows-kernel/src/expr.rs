@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
 use thiserror::Error;
 
@@ -30,6 +31,7 @@ struct References {
     trigger: bool,
     mutable_trigger: bool,
     in_loop: bool,
+    loop_item: bool,
     literal: bool,
 }
 
@@ -62,6 +64,739 @@ impl Expr {
 
     pub(crate) fn is_dynamic(&self) -> bool {
         self.references.trigger || self.references.in_loop || !self.references.steps.is_empty()
+    }
+
+    pub(crate) fn is_statically_non_string(&self) -> bool {
+        self.root.is_statically_non_string()
+    }
+
+    pub(crate) fn guarantees_dynamic_identity_excluding(
+        &self,
+        literal_only_item_paths: &BTreeSet<Vec<String>>,
+        literal_only_trigger_paths: &BTreeSet<Vec<String>>,
+    ) -> bool {
+        self.root.guarantees(&|parts| match parts {
+            [first, rest @ ..] if first == "trigger" => !literal_only_trigger_paths
+                .iter()
+                .any(|lit| lit.len() <= rest.len() && lit.as_slice() == &rest[..lit.len()]),
+            [first, ..] if first == "steps" => true,
+            [first, second, rest @ ..] if first == "loop" => {
+                if second == "item" {
+                    !literal_only_item_paths
+                        .iter()
+                        .any(|lit| lit.len() <= rest.len() && lit.as_slice() == &rest[..lit.len()])
+                } else {
+                    true
+                }
+            }
+            _ => false,
+        })
+    }
+
+    pub fn references_schedule_identity(&self, trigger_is_schedule: bool) -> bool {
+        fn has_sched_ref(term: &Term, trigger_is_schedule: bool) -> bool {
+            match term {
+                Term::Literal(_) => false,
+                Term::Path(parts) => {
+                    parts.len() >= 2
+                        && parts[0] == "trigger"
+                        && (matches!(parts[1].as_str(), "executionId" | "scheduledAt")
+                            || (trigger_is_schedule && parts[1] == "event_id"))
+                }
+                Term::Concat(args) | Term::Coalesce(args) => {
+                    args.iter().any(|a| has_sched_ref(a, trigger_is_schedule))
+                }
+                Term::Unary(_, inner) => has_sched_ref(inner, trigger_is_schedule),
+            }
+        }
+        has_sched_ref(&self.root, trigger_is_schedule)
+    }
+
+    pub(crate) fn guarantees_loop_identity_excluding(
+        &self,
+        require_loop_item: bool,
+        excluded_item_paths: &BTreeSet<Vec<String>>,
+    ) -> bool {
+        self.root.guarantees(&|parts| match parts {
+            [first, second, rest @ ..] if first == "loop" => {
+                if second == "item" {
+                    !excluded_item_paths.iter().any(|excl| {
+                        excl.len() <= rest.len() && excl.as_slice() == &rest[..excl.len()]
+                    })
+                } else {
+                    !require_loop_item
+                }
+            }
+            _ => false,
+        })
+    }
+
+    pub(crate) fn guarantees_trigger_paths(&self, varying_paths: &BTreeSet<Vec<String>>) -> bool {
+        if varying_paths.is_empty() {
+            return false;
+        }
+        self.root.guarantees(&|parts| {
+            let Some(first) = parts.first() else {
+                return false;
+            };
+            if first != "trigger" {
+                return false;
+            }
+            let suffix = &parts[1..];
+            varying_paths.iter().any(|prefix| {
+                suffix.len() >= prefix.len() && &suffix[..prefix.len()] == prefix.as_slice()
+            })
+        })
+    }
+
+    pub(crate) fn forwarded_trigger_descendants(
+        &self,
+        varying_paths: &BTreeSet<Vec<String>>,
+    ) -> BTreeSet<Vec<String>> {
+        if varying_paths.is_empty() {
+            return BTreeSet::new();
+        }
+        self.root.forwarded_trigger_descendants(varying_paths)
+    }
+
+    pub fn has_resolved_dynamic_identity(&self, ctx: &Value) -> bool {
+        self.has_resolved_dynamic_identity_in_context(ctx, None)
+    }
+
+    pub fn has_resolved_dynamic_identity_in_context(
+        &self,
+        ctx: &Value,
+        trigger_id: Option<&TriggerIdentityContext>,
+    ) -> bool {
+        let Some(identity) = self.root.eval_runtime_identity(ctx, trigger_id) else {
+            return false;
+        };
+        if !identity.has_dynamic || !identity.all_dynamic_resolved {
+            return false;
+        }
+        let caller_loop_depth = trigger_id.map_or(0, |t| t.caller_loop_depth);
+        let in_local_loop = ctx.get("loop").is_some_and(Value::is_object);
+        match (caller_loop_depth, in_local_loop) {
+            (0, false) => true,
+            (0, true) => identity.has_local_loop,
+            (_, false) => identity.has_outer_loop,
+            (_, true) => {
+                identity.has_local_loop_item || (identity.has_outer_loop && identity.has_local_loop)
+            }
+        }
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerPathEntry {
+    pub path: Vec<String>,
+    pub resolved: bool,
+    pub has_loop: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub duplicate_values: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub distinct_literal: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerIdentityContext {
+    pub caller_loop_depth: u32,
+    #[serde(default)]
+    pub from_subflow: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<TriggerPathEntry>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub loop_item_from_template: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub loop_item_unresolved: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loop_item_entries: Vec<TriggerPathEntry>,
+}
+
+pub fn collect_subflow_trigger_identity(
+    raw_input: Option<&Value>,
+    data: &Value,
+    parent_ti: Option<&TriggerIdentityContext>,
+) -> TriggerIdentityContext {
+    let parent_caller_depth = parent_ti.map_or(0, |t| t.caller_loop_depth);
+    let parent_in_local_loop = data.get("loop").is_some_and(Value::is_object);
+    let caller_loop_depth = parent_caller_depth.saturating_add(u32::from(parent_in_local_loop));
+    let mut walker = SubflowIdentityWalker {
+        data,
+        parent_ti,
+        parent_caller_depth,
+        parent_in_local_loop,
+        entries: Vec::new(),
+    };
+    if let Some(input) = raw_input {
+        let mut prefix = Vec::new();
+        walker.walk(input, &mut prefix, 0);
+    }
+    TriggerIdentityContext {
+        caller_loop_depth,
+        from_subflow: true,
+        entries: walker.entries,
+        loop_item_from_template: false,
+        loop_item_unresolved: false,
+        loop_item_entries: Vec::new(),
+    }
+}
+
+fn resolve_selected_term<'a>(term: &'a Term, data: &Value) -> Option<&'a Term> {
+    match term {
+        Term::Coalesce(args) => {
+            for arg in args {
+                let value = arg.eval(data).ok()?;
+                if !value.is_null() {
+                    return resolve_selected_term(arg, data);
+                }
+            }
+            None
+        }
+        other => Some(other),
+    }
+}
+
+pub fn collect_for_each_trigger_identity(
+    raw_items: Option<&Value>,
+    data: &Value,
+    parent_ti: Option<&TriggerIdentityContext>,
+) -> Option<TriggerIdentityContext> {
+    let parent_caller_depth = parent_ti.map_or(0, |t| t.caller_loop_depth);
+    let in_local_loop = data.get("loop").is_some_and(Value::is_object);
+    let caller_loop_depth = parent_caller_depth.saturating_add(u32::from(in_local_loop));
+    let from_subflow = parent_ti.is_some_and(|t| t.from_subflow);
+    let entries = parent_ti.map(|t| t.entries.clone()).unwrap_or_default();
+
+    let mut loop_item_from_template = false;
+    let mut loop_item_unresolved = false;
+    let mut loop_item_entries = Vec::new();
+
+    if let Some(items_spec) = raw_items {
+        if let Some(map) = items_spec.as_object()
+            && map.len() == 1
+            && let Some(src) = map.get("$expr").and_then(Value::as_str)
+        {
+            match parse_expr(src) {
+                Err(_) => {
+                    loop_item_unresolved = true;
+                }
+                Ok(parsed) => match resolve_selected_term(&parsed.root, data) {
+                    None => {
+                        loop_item_unresolved = true;
+                    }
+                    Some(Term::Path(parts))
+                        if parts.first().map(String::as_str) == Some("trigger") =>
+                    {
+                        if let Some(ti) = parent_ti
+                            && ti.from_subflow
+                        {
+                            let rest = &parts[1..];
+                            transfer_array_provenance(
+                                &ti.entries,
+                                rest,
+                                &mut loop_item_from_template,
+                                &mut loop_item_unresolved,
+                                &mut loop_item_entries,
+                            );
+                        }
+                    }
+                    Some(Term::Path(parts))
+                        if parts.first().map(String::as_str) == Some("loop")
+                            && parts.get(1).map(String::as_str) == Some("item") =>
+                    {
+                        if let Some(ti) = parent_ti {
+                            if ti.loop_item_unresolved {
+                                loop_item_unresolved = true;
+                            } else if ti.loop_item_from_template {
+                                let rest = &parts[2..];
+                                transfer_array_provenance(
+                                    &ti.loop_item_entries,
+                                    rest,
+                                    &mut loop_item_from_template,
+                                    &mut loop_item_unresolved,
+                                    &mut loop_item_entries,
+                                );
+                            }
+                        }
+                    }
+                    Some(Term::Path(parts))
+                        if parts.first().map(String::as_str) == Some("steps") =>
+                    {
+                        match parsed.root.eval_runtime_identity(data, parent_ti) {
+                            None => loop_item_unresolved = true,
+                            Some(id) if id.has_dynamic && !id.all_dynamic_resolved => {
+                                loop_item_unresolved = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(_) => match parsed.root.eval_runtime_identity(data, parent_ti) {
+                        None => loop_item_unresolved = true,
+                        Some(id) => {
+                            if id.has_dynamic && !id.all_dynamic_resolved {
+                                loop_item_unresolved = true;
+                            } else if caller_loop_depth >= 1
+                                && from_subflow
+                                && !id.has_outer_loop
+                                && !id.has_local_loop_item
+                            {
+                                loop_item_from_template = true;
+                            }
+                        }
+                    },
+                },
+            }
+        } else if items_spec.is_array() {
+            let mut walker = SubflowIdentityWalker {
+                data,
+                parent_ti,
+                parent_caller_depth,
+                parent_in_local_loop: in_local_loop,
+                entries: Vec::new(),
+            };
+            let mut prefix = Vec::new();
+            walker.walk(items_spec, &mut prefix, 0);
+            loop_item_from_template = true;
+            for entry in walker.entries {
+                if entry.path.first().map(String::as_str) == Some("*") {
+                    loop_item_entries.push(TriggerPathEntry {
+                        path: entry.path[1..].to_vec(),
+                        resolved: entry.resolved,
+                        has_loop: entry.has_loop,
+                        duplicate_values: entry.duplicate_values,
+                        distinct_literal: entry.distinct_literal,
+                    });
+                }
+            }
+        }
+    }
+
+    if caller_loop_depth == 0
+        && !from_subflow
+        && !loop_item_from_template
+        && !loop_item_unresolved
+        && loop_item_entries.is_empty()
+    {
+        return None;
+    }
+
+    Some(TriggerIdentityContext {
+        caller_loop_depth,
+        from_subflow,
+        entries,
+        loop_item_from_template,
+        loop_item_unresolved,
+        loop_item_entries,
+    })
+}
+
+fn transfer_array_provenance(
+    source_entries: &[TriggerPathEntry],
+    rest: &[String],
+    loop_item_from_template: &mut bool,
+    loop_item_unresolved: &mut bool,
+    loop_item_entries: &mut Vec<TriggerPathEntry>,
+) {
+    let mut found_wildcard = false;
+    for entry in source_entries {
+        if entry.path.len() > rest.len()
+            && &entry.path[..rest.len()] == rest
+            && entry.path[rest.len()] == "*"
+        {
+            found_wildcard = true;
+            loop_item_entries.push(TriggerPathEntry {
+                path: entry.path[rest.len() + 1..].to_vec(),
+                resolved: entry.resolved,
+                has_loop: entry.has_loop,
+                duplicate_values: entry.duplicate_values,
+                distinct_literal: entry.distinct_literal,
+            });
+        }
+    }
+    if found_wildcard {
+        *loop_item_from_template = true;
+        return;
+    }
+    let best_prefix = source_entries
+        .iter()
+        .filter(|entry| {
+            !entry.path.iter().any(|seg| seg == "*")
+                && entry.path.len() <= rest.len()
+                && entry.path.as_slice() == &rest[..entry.path.len()]
+        })
+        .max_by_key(|entry| entry.path.len());
+    if let Some(entry) = best_prefix {
+        *loop_item_from_template = true;
+        if !entry.resolved {
+            *loop_item_unresolved = true;
+        } else {
+            loop_item_entries.push(TriggerPathEntry {
+                path: Vec::new(),
+                resolved: true,
+                has_loop: entry.has_loop,
+                duplicate_values: entry.duplicate_values,
+                distinct_literal: entry.distinct_literal,
+            });
+        }
+    } else {
+        *loop_item_from_template = true;
+    }
+}
+
+struct SubflowIdentityWalker<'a> {
+    data: &'a Value,
+    parent_ti: Option<&'a TriggerIdentityContext>,
+    parent_caller_depth: u32,
+    parent_in_local_loop: bool,
+    entries: Vec<TriggerPathEntry>,
+}
+
+impl SubflowIdentityWalker<'_> {
+    fn eval_binding(&self, source: &str) -> (bool, bool, bool) {
+        let Ok(parsed) = parse_expr(source) else {
+            return (false, false, false);
+        };
+        let Some(id) = parsed.root.eval_runtime_identity(self.data, self.parent_ti) else {
+            return (false, false, false);
+        };
+        if !id.has_dynamic && id.distinct_literal && id.all_dynamic_resolved {
+            let has_loop = match (self.parent_caller_depth, self.parent_in_local_loop) {
+                (0, false) => false,
+                (0, true) => id.has_local_loop,
+                (_, false) => id.has_outer_loop,
+                (_, true) => id.has_outer_loop && id.has_local_loop,
+            };
+            return (true, has_loop, true);
+        }
+        let resolved = id.has_dynamic && id.all_dynamic_resolved;
+        let has_loop = resolved
+            && match (self.parent_caller_depth, self.parent_in_local_loop) {
+                (0, false) => false,
+                (0, true) => id.has_local_loop,
+                (_, false) => id.has_outer_loop,
+                (_, true) => id.has_local_loop_item || (id.has_outer_loop && id.has_local_loop),
+            };
+        (resolved, has_loop, false)
+    }
+
+    fn collect_array_exprs(&self, value: &Value, depth: usize, out: &mut Vec<(bool, bool)>) {
+        if depth > 16 {
+            return;
+        }
+        match value {
+            Value::Object(map) => {
+                if map.len() == 1
+                    && let Some(src) = map.get("$expr").and_then(Value::as_str)
+                {
+                    let (resolved, has_loop, distinct_literal) = self.eval_binding(src);
+                    out.push((resolved && !distinct_literal, has_loop && !distinct_literal));
+                    return;
+                }
+                if map.contains_key("$expr") || map.contains_key("$secretRef") {
+                    return;
+                }
+                for child in map.values() {
+                    self.collect_array_exprs(child, depth + 1, out);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    self.collect_array_exprs(item, depth + 1, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn try_propagate_forwarded(&mut self, src: &str, prefix: &[String]) -> bool {
+        let Ok(parsed) = parse_expr(src) else {
+            return false;
+        };
+        let Some(ti) = self.parent_ti else {
+            return false;
+        };
+        let Some(Term::Path(parts)) = resolve_selected_term(&parsed.root, self.data) else {
+            return false;
+        };
+        let (source_entries, src_prefix, from_loop_item): (&[TriggerPathEntry], &[String], bool) =
+            if parts.first().map(String::as_str) == Some("trigger") && ti.from_subflow {
+                (&ti.entries, &parts[1..], false)
+            } else if parts.first().map(String::as_str) == Some("loop")
+                && parts.get(1).map(String::as_str) == Some("item")
+                && ti.loop_item_from_template
+            {
+                (&ti.loop_item_entries, &parts[2..], true)
+            } else {
+                return false;
+            };
+        let has_match = source_entries.iter().any(|e| {
+            e.path.len() >= src_prefix.len()
+                && &e.path[..src_prefix.len()] == src_prefix
+                && (e.path.len() > src_prefix.len() || e.distinct_literal || e.duplicate_values)
+        });
+        if !has_match {
+            return false;
+        }
+        let val = parts
+            .iter()
+            .try_fold(self.data, |node, key| node.get(key))
+            .unwrap_or(&Value::Null);
+        let val_present = !val.is_null();
+        for entry in source_entries {
+            if entry.path.len() >= src_prefix.len() && &entry.path[..src_prefix.len()] == src_prefix
+            {
+                let mut dest = prefix.to_vec();
+                dest.extend_from_slice(&entry.path[src_prefix.len()..]);
+                let resolved = val_present
+                    && (entry.resolved || entry.distinct_literal)
+                    && !(from_loop_item && ti.loop_item_unresolved);
+                let has_loop = resolved
+                    && !entry.duplicate_values
+                    && if from_loop_item {
+                        self.parent_caller_depth == 0 || (!entry.distinct_literal && entry.has_loop)
+                    } else {
+                        !self.parent_in_local_loop && entry.has_loop
+                    };
+                self.entries.push(TriggerPathEntry {
+                    path: dest,
+                    resolved: if entry.distinct_literal {
+                        false
+                    } else {
+                        resolved
+                    },
+                    has_loop,
+                    duplicate_values: entry.duplicate_values,
+                    distinct_literal: entry.distinct_literal && resolved,
+                });
+            }
+        }
+        true
+    }
+
+    fn collect_eval_leaves(
+        value: &Value,
+        data: &Value,
+        prefix: &mut Vec<String>,
+        depth: usize,
+        out: &mut std::collections::BTreeMap<Vec<String>, Value>,
+    ) {
+        if depth > 16 {
+            return;
+        }
+        match value {
+            Value::Object(map) => {
+                if map.len() == 1
+                    && let Some(src) = map.get("$expr").and_then(Value::as_str)
+                {
+                    let evaluated = parse_expr(src)
+                        .and_then(|parsed| eval_expr(&parsed, data))
+                        .unwrap_or(Value::Null);
+                    out.insert(prefix.clone(), evaluated);
+                    return;
+                }
+                if map.contains_key("$expr") || map.contains_key("$secretRef") {
+                    return;
+                }
+                for (key, child) in map {
+                    prefix.push(key.clone());
+                    Self::collect_eval_leaves(child, data, prefix, depth + 1, out);
+                    prefix.pop();
+                }
+            }
+            _ => {
+                out.insert(prefix.clone(), value.clone());
+            }
+        }
+    }
+
+    fn walk(&mut self, value: &Value, prefix: &mut Vec<String>, depth: usize) {
+        if depth > 16 {
+            return;
+        }
+        match value {
+            Value::Object(map) => {
+                if map.len() == 1
+                    && let Some(src) = map.get("$expr").and_then(Value::as_str)
+                {
+                    if !self.try_propagate_forwarded(src, prefix) {
+                        let (resolved, has_loop, distinct_literal) = self.eval_binding(src);
+                        self.entries.push(TriggerPathEntry {
+                            path: prefix.clone(),
+                            resolved,
+                            has_loop,
+                            duplicate_values: false,
+                            distinct_literal,
+                        });
+                    }
+                    return;
+                }
+                if map.contains_key("$expr") || map.contains_key("$secretRef") {
+                    return;
+                }
+                for (key, child) in map {
+                    prefix.push(key.clone());
+                    self.walk(child, prefix, depth + 1);
+                    prefix.pop();
+                }
+            }
+            Value::Array(items) if !items.is_empty() => {
+                let mut all_items_resolved = true;
+                let mut all_items_loop = true;
+                let mut saw_any_expr = false;
+                for item in items {
+                    let mut found = Vec::new();
+                    self.collect_array_exprs(item, depth + 1, &mut found);
+                    if found.is_empty() {
+                        all_items_resolved = false;
+                        all_items_loop = false;
+                    } else {
+                        saw_any_expr = true;
+                        let item_res = found.iter().all(|(r, _)| *r);
+                        let item_loop = item_res && found.iter().any(|(_, l)| *l);
+                        all_items_resolved &= item_res;
+                        all_items_loop &= item_loop;
+                    }
+                }
+                if saw_any_expr {
+                    self.entries.push(TriggerPathEntry {
+                        path: prefix.clone(),
+                        resolved: all_items_resolved,
+                        has_loop: all_items_resolved && all_items_loop,
+                        duplicate_values: false,
+                        distinct_literal: false,
+                    });
+                }
+                let mut elem_agg: std::collections::BTreeMap<Vec<String>, (usize, bool, bool)> =
+                    std::collections::BTreeMap::new();
+                let mut leaf_vals: std::collections::BTreeMap<
+                    Vec<String>,
+                    (usize, bool, BTreeSet<String>),
+                > = std::collections::BTreeMap::new();
+                for item in items {
+                    let mut sub_walker = SubflowIdentityWalker {
+                        data: self.data,
+                        parent_ti: self.parent_ti,
+                        parent_caller_depth: self.parent_caller_depth,
+                        parent_in_local_loop: self.parent_in_local_loop,
+                        entries: Vec::new(),
+                    };
+                    let mut sub_prefix = Vec::new();
+                    sub_walker.walk(item, &mut sub_prefix, depth + 1);
+                    for entry in sub_walker.entries {
+                        let slot = elem_agg.entry(entry.path).or_insert((0, true, true));
+                        slot.0 += 1;
+                        slot.1 &= entry.resolved;
+                        slot.2 &= entry.has_loop;
+                    }
+                    let mut leaves = std::collections::BTreeMap::new();
+                    let mut leaf_prefix = Vec::new();
+                    Self::collect_eval_leaves(
+                        item,
+                        self.data,
+                        &mut leaf_prefix,
+                        depth + 1,
+                        &mut leaves,
+                    );
+                    for (leaf_path, leaf_val) in leaves {
+                        let slot = leaf_vals
+                            .entry(leaf_path)
+                            .or_insert_with(|| (0, true, BTreeSet::new()));
+                        slot.0 += 1;
+                        slot.1 &= value_has_identity(&leaf_val);
+                        if let Ok(canon) = crate::canonical::canonicalize_json(&leaf_val) {
+                            slot.2.insert(canon);
+                        }
+                    }
+                }
+                let elem_count = items.len();
+                for (sub_path, (count, all_res, all_loop)) in &elem_agg {
+                    let mut full = prefix.clone();
+                    full.push("*".into());
+                    full.extend(sub_path.clone());
+                    let duplicate_values = elem_count >= 2
+                        && leaf_vals.get(sub_path).is_none_or(|(c, ok, uniq)| {
+                            *c != elem_count || !*ok || uniq.len() < elem_count
+                        });
+                    let resolved = *all_res && *count == elem_count && !duplicate_values;
+                    self.entries.push(TriggerPathEntry {
+                        path: full,
+                        resolved,
+                        has_loop: resolved && *all_loop,
+                        duplicate_values,
+                        distinct_literal: false,
+                    });
+                }
+                for (sub_path, (count, all_ok, uniq)) in &leaf_vals {
+                    if !elem_agg.contains_key(sub_path)
+                        && elem_count >= 1
+                        && *count == elem_count
+                        && *all_ok
+                        && uniq.len() == elem_count
+                    {
+                        let mut full = prefix.clone();
+                        full.push("*".into());
+                        full.extend(sub_path.clone());
+                        self.entries.push(TriggerPathEntry {
+                            path: full,
+                            resolved: false,
+                            has_loop: false,
+                            duplicate_values: false,
+                            distinct_literal: true,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct RuntimeIdentity {
+    value: Value,
+    has_dynamic: bool,
+    all_dynamic_resolved: bool,
+    has_local_loop: bool,
+    has_local_loop_item: bool,
+    has_outer_loop: bool,
+    distinct_literal: bool,
+}
+
+fn intersect_prefix_aware(
+    left: &BTreeSet<Vec<String>>,
+    right: &BTreeSet<Vec<String>>,
+) -> BTreeSet<Vec<String>> {
+    let mut out = BTreeSet::new();
+    for p in left {
+        if right
+            .iter()
+            .any(|q| q.len() <= p.len() && q.as_slice() == &p[..q.len()])
+        {
+            out.insert(p.clone());
+        }
+    }
+    for q in right {
+        if left
+            .iter()
+            .any(|p| p.len() <= q.len() && p.as_slice() == &q[..p.len()])
+        {
+            out.insert(q.clone());
+        }
+    }
+    out
+}
+
+fn value_has_identity(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Number(_) | Value::Bool(_) => true,
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
     }
 }
 
@@ -282,7 +1017,11 @@ impl Parser<'_> {
                 });
             }
             ["vars", _, ..] => {}
-            ["loop", "item", ..] | ["loop", "index"] => self.references.in_loop = true,
+            ["loop", "item", ..] => {
+                self.references.in_loop = true;
+                self.references.loop_item = true;
+            }
+            ["loop", "index"] => self.references.in_loop = true,
             _ => return Err(ExprError::Syntax("unknown or incomplete scope")),
         }
         Ok(Term::Path(parts.into_iter().map(String::from).collect()))
@@ -295,6 +1034,417 @@ pub fn eval_expr(expr: &Expr, ctx: &Value) -> Result<Value, ExprError> {
 }
 
 impl Term {
+    fn is_always_non_null(&self) -> bool {
+        match self {
+            Self::Literal(value) => !value.is_null(),
+            Self::Path(parts) => parts.len() == 2 && parts[0] == "loop" && parts[1] == "index",
+            Self::Concat(_) | Self::Unary(_, _) => true,
+            Self::Coalesce(args) => args.iter().any(Self::is_always_non_null),
+        }
+    }
+
+    fn is_statically_non_string(&self) -> bool {
+        match self {
+            Self::Literal(value) => !value.is_string(),
+            Self::Path(parts) => parts.len() == 2 && parts[0] == "loop" && parts[1] == "index",
+            Self::Concat(_) => false,
+            Self::Coalesce(args) => {
+                if args.is_empty() {
+                    return false;
+                }
+                for arg in args {
+                    if matches!(arg, Self::Literal(Value::Null)) {
+                        continue;
+                    }
+                    if !arg.is_statically_non_string() {
+                        return false;
+                    }
+                    if arg.is_always_non_null() {
+                        return true;
+                    }
+                }
+                true
+            }
+            Self::Unary(Unary::Len | Unary::Int, _) => true,
+            Self::Unary(Unary::Lower | Unary::Upper | Unary::Str, _) => false,
+        }
+    }
+
+    fn guarantees(&self, matcher: &impl Fn(&[String]) -> bool) -> bool {
+        match self {
+            Self::Literal(_) => false,
+            Self::Path(parts) => matcher(parts),
+            Self::Concat(args) => args.iter().any(|arg| arg.guarantees(matcher)),
+            Self::Coalesce(args) => {
+                let mut saw_non_null = false;
+                for arg in args {
+                    if matches!(arg, Self::Literal(Value::Null)) {
+                        continue;
+                    }
+                    saw_non_null = true;
+                    if !arg.guarantees(matcher) {
+                        return false;
+                    }
+                    if arg.is_always_non_null() {
+                        return true;
+                    }
+                }
+                saw_non_null
+            }
+            Self::Unary(Unary::Lower | Unary::Upper | Unary::Str, inner) => {
+                inner.guarantees(matcher)
+            }
+            Self::Unary(Unary::Len | Unary::Int, _) => false,
+        }
+    }
+
+    fn forwarded_trigger_descendants(
+        &self,
+        varying_paths: &BTreeSet<Vec<String>>,
+    ) -> BTreeSet<Vec<String>> {
+        match self {
+            Self::Path(parts) if parts.first().map(String::as_str) == Some("trigger") => {
+                let src = &parts[1..];
+                let mut out = BTreeSet::new();
+                for path in varying_paths {
+                    if path.len() <= src.len() && path.as_slice() == &src[..path.len()] {
+                        out.insert(Vec::new());
+                    } else if path.len() > src.len() && &path[..src.len()] == src {
+                        out.insert(path[src.len()..].to_vec());
+                    }
+                }
+                out
+            }
+            Self::Coalesce(args) => {
+                let mut acc: Option<BTreeSet<Vec<String>>> = None;
+                for arg in args {
+                    if matches!(arg, Self::Literal(Value::Null)) {
+                        continue;
+                    }
+                    let next = arg.forwarded_trigger_descendants(varying_paths);
+                    acc = Some(match acc {
+                        None => next,
+                        Some(prev) => intersect_prefix_aware(&prev, &next),
+                    });
+                    if arg.is_always_non_null() {
+                        break;
+                    }
+                }
+                acc.unwrap_or_default()
+            }
+            _ => BTreeSet::new(),
+        }
+    }
+
+    fn eval_runtime_identity(
+        &self,
+        ctx: &Value,
+        trigger_id: Option<&TriggerIdentityContext>,
+    ) -> Option<RuntimeIdentity> {
+        match self {
+            Self::Literal(value) => Some(RuntimeIdentity {
+                value: value.clone(),
+                has_dynamic: false,
+                all_dynamic_resolved: true,
+                has_local_loop: false,
+                has_local_loop_item: false,
+                has_outer_loop: false,
+                distinct_literal: false,
+            }),
+            Self::Path(path) => {
+                let value = path
+                    .iter()
+                    .try_fold(ctx, |node, key| node.get(key))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let val_ok = value_has_identity(&value);
+                let root = path.first().map(String::as_str);
+                if root == Some("trigger")
+                    && let Some(ti) = trigger_id
+                    && ti.from_subflow
+                {
+                    let rest = &path[1..];
+                    let best_prefix = ti
+                        .entries
+                        .iter()
+                        .filter(|entry| {
+                            entry.path.len() <= rest.len()
+                                && entry.path.as_slice() == &rest[..entry.path.len()]
+                        })
+                        .max_by_key(|entry| entry.path.len());
+                    if let Some(entry) = best_prefix {
+                        if entry.duplicate_values {
+                            return Some(RuntimeIdentity {
+                                value,
+                                has_dynamic: true,
+                                all_dynamic_resolved: false,
+                                has_local_loop: false,
+                                has_local_loop_item: false,
+                                has_outer_loop: false,
+                                distinct_literal: false,
+                            });
+                        }
+                        if entry.distinct_literal {
+                            return Some(RuntimeIdentity {
+                                value,
+                                has_dynamic: false,
+                                all_dynamic_resolved: true,
+                                has_local_loop: false,
+                                has_local_loop_item: false,
+                                has_outer_loop: val_ok && entry.has_loop,
+                                distinct_literal: val_ok,
+                            });
+                        }
+                        let resolved = val_ok && entry.resolved;
+                        return Some(RuntimeIdentity {
+                            value,
+                            has_dynamic: true,
+                            all_dynamic_resolved: resolved,
+                            has_local_loop: false,
+                            has_local_loop_item: false,
+                            has_outer_loop: resolved && entry.has_loop,
+                            distinct_literal: false,
+                        });
+                    }
+                    let mut saw_descendant = false;
+                    let mut all_desc_resolved = true;
+                    let mut any_desc_loop = false;
+                    let mut any_desc_dynamic = false;
+                    let mut any_desc_distinct_lit = false;
+                    for entry in &ti.entries {
+                        if entry.path.len() > rest.len() && &entry.path[..rest.len()] == rest {
+                            saw_descendant = true;
+                            all_desc_resolved &= (entry.resolved || entry.distinct_literal)
+                                && !entry.duplicate_values;
+                            any_desc_loop |= entry.has_loop;
+                            if entry.distinct_literal {
+                                any_desc_distinct_lit = true;
+                            } else {
+                                any_desc_dynamic = true;
+                            }
+                        }
+                    }
+                    if saw_descendant {
+                        let resolved = val_ok && all_desc_resolved;
+                        return Some(RuntimeIdentity {
+                            value,
+                            has_dynamic: any_desc_dynamic,
+                            all_dynamic_resolved: resolved,
+                            has_local_loop: false,
+                            has_local_loop_item: false,
+                            has_outer_loop: resolved && any_desc_loop,
+                            distinct_literal: !any_desc_dynamic
+                                && any_desc_distinct_lit
+                                && resolved,
+                        });
+                    }
+                    return Some(RuntimeIdentity {
+                        value,
+                        has_dynamic: false,
+                        all_dynamic_resolved: true,
+                        has_local_loop: false,
+                        has_local_loop_item: false,
+                        has_outer_loop: false,
+                        distinct_literal: false,
+                    });
+                }
+                let is_dynamic = matches!(root, Some("trigger" | "loop" | "steps"));
+                let is_loop = root == Some("loop");
+                let is_loop_item = is_loop && path.get(1).is_some_and(|seg| seg == "item");
+                if is_loop_item && let Some(ti) = trigger_id {
+                    if ti.loop_item_unresolved {
+                        return Some(RuntimeIdentity {
+                            value,
+                            has_dynamic: true,
+                            all_dynamic_resolved: false,
+                            has_local_loop: false,
+                            has_local_loop_item: false,
+                            has_outer_loop: false,
+                            distinct_literal: false,
+                        });
+                    }
+                    if ti.loop_item_from_template {
+                        let rest = &path[2..];
+                        let best_prefix = ti
+                            .loop_item_entries
+                            .iter()
+                            .filter(|entry| {
+                                !entry.path.iter().any(|seg| seg == "*")
+                                    && entry.path.len() <= rest.len()
+                                    && entry.path.as_slice() == &rest[..entry.path.len()]
+                            })
+                            .max_by_key(|entry| entry.path.len());
+                        if let Some(entry) = best_prefix {
+                            if entry.duplicate_values {
+                                return Some(RuntimeIdentity {
+                                    value,
+                                    has_dynamic: true,
+                                    all_dynamic_resolved: false,
+                                    has_local_loop: false,
+                                    has_local_loop_item: false,
+                                    has_outer_loop: false,
+                                    distinct_literal: false,
+                                });
+                            }
+                            if entry.distinct_literal {
+                                return Some(RuntimeIdentity {
+                                    value,
+                                    has_dynamic: false,
+                                    all_dynamic_resolved: true,
+                                    has_local_loop: ti.caller_loop_depth == 0 && val_ok,
+                                    has_local_loop_item: false,
+                                    has_outer_loop: false,
+                                    distinct_literal: val_ok,
+                                });
+                            }
+                            let resolved = val_ok && entry.resolved;
+                            let varies_outer = ti.caller_loop_depth == 0 || entry.has_loop;
+                            return Some(RuntimeIdentity {
+                                value,
+                                has_dynamic: true,
+                                all_dynamic_resolved: resolved,
+                                has_local_loop: resolved,
+                                has_local_loop_item: resolved && varies_outer,
+                                has_outer_loop: false,
+                                distinct_literal: false,
+                            });
+                        }
+                        let mut saw_descendant = false;
+                        let mut all_desc_resolved = true;
+                        let mut any_desc_loop = false;
+                        let mut any_desc_dynamic = false;
+                        let mut any_desc_distinct_lit = false;
+                        for entry in &ti.loop_item_entries {
+                            if !entry.path.iter().any(|seg| seg == "*")
+                                && entry.path.len() > rest.len()
+                                && &entry.path[..rest.len()] == rest
+                            {
+                                saw_descendant = true;
+                                all_desc_resolved &= (entry.resolved || entry.distinct_literal)
+                                    && !entry.duplicate_values;
+                                any_desc_loop |= entry.has_loop;
+                                if entry.distinct_literal {
+                                    any_desc_distinct_lit = true;
+                                } else {
+                                    any_desc_dynamic = true;
+                                }
+                            }
+                        }
+                        if saw_descendant {
+                            let resolved = val_ok && all_desc_resolved;
+                            let varies_outer = ti.caller_loop_depth == 0 || any_desc_loop;
+                            return Some(RuntimeIdentity {
+                                value,
+                                has_dynamic: any_desc_dynamic,
+                                all_dynamic_resolved: resolved,
+                                has_local_loop: resolved
+                                    && (any_desc_dynamic || ti.caller_loop_depth == 0),
+                                has_local_loop_item: resolved && any_desc_dynamic && varies_outer,
+                                has_outer_loop: false,
+                                distinct_literal: !any_desc_dynamic
+                                    && any_desc_distinct_lit
+                                    && resolved,
+                            });
+                        }
+                        return Some(RuntimeIdentity {
+                            value,
+                            has_dynamic: false,
+                            all_dynamic_resolved: true,
+                            has_local_loop: false,
+                            has_local_loop_item: false,
+                            has_outer_loop: false,
+                            distinct_literal: false,
+                        });
+                    }
+                }
+                Some(RuntimeIdentity {
+                    value,
+                    has_dynamic: is_dynamic,
+                    all_dynamic_resolved: !is_dynamic || val_ok,
+                    has_local_loop: is_loop && val_ok,
+                    has_local_loop_item: is_loop_item && val_ok,
+                    has_outer_loop: false,
+                    distinct_literal: false,
+                })
+            }
+            Self::Coalesce(args) => {
+                for arg in args {
+                    let branch = arg.eval_runtime_identity(ctx, trigger_id)?;
+                    if !branch.value.is_null() {
+                        return Some(branch);
+                    }
+                }
+                Some(RuntimeIdentity {
+                    value: Value::Null,
+                    has_dynamic: true,
+                    all_dynamic_resolved: false,
+                    has_local_loop: false,
+                    has_local_loop_item: false,
+                    has_outer_loop: false,
+                    distinct_literal: false,
+                })
+            }
+            Self::Concat(args) => {
+                let mut output = String::new();
+                let mut has_dynamic = false;
+                let mut all_dynamic_resolved = true;
+                let mut has_local_loop = false;
+                let mut has_local_loop_item = false;
+                let mut has_outer_loop = false;
+                let mut distinct_literal = false;
+                for arg in args {
+                    let part = arg.eval_runtime_identity(ctx, trigger_id)?;
+                    let piece = stringify(part.value).ok()?;
+                    if piece.len() > CANONICAL_MAX_BYTES - output.len() {
+                        return None;
+                    }
+                    output.push_str(&piece);
+                    has_dynamic |= part.has_dynamic;
+                    all_dynamic_resolved &= part.all_dynamic_resolved;
+                    has_local_loop |= part.has_local_loop;
+                    has_local_loop_item |= part.has_local_loop_item;
+                    has_outer_loop |= part.has_outer_loop;
+                    distinct_literal |= part.distinct_literal;
+                }
+                Some(RuntimeIdentity {
+                    value: Value::String(output),
+                    has_dynamic,
+                    all_dynamic_resolved,
+                    has_local_loop,
+                    has_local_loop_item,
+                    has_outer_loop,
+                    distinct_literal: !has_dynamic && distinct_literal,
+                })
+            }
+            Self::Unary(function, inner) => {
+                let child = inner.eval_runtime_identity(ctx, trigger_id)?;
+                let value = function.apply(child.value).ok()?;
+                if matches!(function, Unary::Len | Unary::Int) {
+                    return Some(RuntimeIdentity {
+                        value,
+                        has_dynamic: false,
+                        all_dynamic_resolved: true,
+                        has_local_loop: false,
+                        has_local_loop_item: false,
+                        has_outer_loop: false,
+                        distinct_literal: false,
+                    });
+                }
+                let keeps_identity = value_has_identity(&value);
+                Some(RuntimeIdentity {
+                    value,
+                    has_dynamic: child.has_dynamic,
+                    all_dynamic_resolved: child.all_dynamic_resolved
+                        && (!child.has_dynamic || keeps_identity),
+                    has_local_loop: child.has_local_loop && keeps_identity,
+                    has_local_loop_item: child.has_local_loop_item && keeps_identity,
+                    has_outer_loop: child.has_outer_loop && keeps_identity,
+                    distinct_literal: child.distinct_literal && keeps_identity,
+                })
+            }
+        }
+    }
+
     fn eval(&self, ctx: &Value) -> Result<Value, ExprError> {
         match self {
             Self::Literal(value) => Ok(value.clone()),
@@ -616,5 +1766,304 @@ mod tests {
         for over in [nested(32), wide(128), literal(2047)] {
             assert!(matches!(parse_expr(&over), Err(ExprError::Limit(_))));
         }
+    }
+
+    #[test]
+    fn runtime_identity_handles_numeric_transforms_in_loop_steps_and_subflow_provenance() {
+        let len_with_id = parse_expr("concat(trigger.event_id, ':', len(trigger.items))").unwrap();
+        assert!(len_with_id.has_resolved_dynamic_identity(
+            &serde_json::json!({"trigger": {"event_id": "evt-1", "items": ["a", "b"]}})
+        ));
+        assert!(len_with_id.has_resolved_dynamic_identity(
+            &serde_json::json!({"trigger": {"event_id": "evt-1", "items": []}})
+        ));
+        assert!(!len_with_id.has_resolved_dynamic_identity(
+            &serde_json::json!({"trigger": {"event_id": "evt-1", "items": null}})
+        ));
+        let len_only = parse_expr("concat('prefix:', len(trigger.items))").unwrap();
+        assert!(
+            !len_only.has_resolved_dynamic_identity(
+                &serde_json::json!({"trigger": {"items": ["a", "b"]}})
+            )
+        );
+        let int_with_id = parse_expr("concat(trigger.event_id, ':', int(trigger.count))").unwrap();
+        assert!(int_with_id.has_resolved_dynamic_identity(
+            &serde_json::json!({"trigger": {"event_id": "evt-1", "count": 5}})
+        ));
+
+        let step_in_loop = parse_expr("concat(trigger.id, ':', steps.pack.output.idx)").unwrap();
+        assert!(
+            !step_in_loop.has_resolved_dynamic_identity(&serde_json::json!({
+                "trigger": {"id": "evt-1"},
+                "loop": {"item": {"id": "item-1"}, "index": 0},
+                "steps": {"pack": {"output": {"idx": 0}}}
+            }))
+        );
+
+        let coal_num = parse_expr("coalesce(loop.index, loop.item.id)").unwrap();
+        assert!(coal_num.is_statically_non_string());
+
+        let child_key = parse_expr("concat('sub:', trigger.itemId)").unwrap();
+        let raw_input = serde_json::json!({
+            "itemId": { "$expr": "concat('item:', loop.item.id)" }
+        });
+        for bad_item in [
+            serde_json::json!({}),
+            serde_json::json!({"id": null}),
+            serde_json::json!({"id": ""}),
+            serde_json::json!({"id": "   "}),
+        ] {
+            let parent_data = serde_json::json!({"loop": {"item": bad_item, "index": 0}});
+            let ti = collect_subflow_trigger_identity(Some(&raw_input), &parent_data, None);
+            assert!(!child_key.has_resolved_dynamic_identity_in_context(
+                &serde_json::json!({"trigger": {"itemId": "item:"}}),
+                Some(&ti),
+            ));
+        }
+        let ok_parent = serde_json::json!({"loop": {"item": {"id": "42"}, "index": 0}});
+        let ok_ti = collect_subflow_trigger_identity(Some(&raw_input), &ok_parent, None);
+        assert!(child_key.has_resolved_dynamic_identity_in_context(
+            &serde_json::json!({"trigger": {"itemId": "item:42"}}),
+            Some(&ok_ti),
+        ));
+
+        // coalesce(trigger.rows, trigger.backup) preserves field-specific provenance
+        let mixed_row_input = serde_json::json!({
+            "rows": [
+                {
+                    "id": "const-id",
+                    "customer": { "$expr": "loop.item.customerId" }
+                }
+            ]
+        });
+        let outer_ctx = serde_json::json!({"loop": {"item": {"customerId": "cust-1"}, "index": 0}});
+        let sub_ti = collect_subflow_trigger_identity(Some(&mixed_row_input), &outer_ctx, None);
+        let child_ctx = serde_json::json!({
+            "trigger": {
+                "rows": [{"id": "const-id", "customer": "cust-1"}],
+                "backup": []
+            }
+        });
+        let coalesce_items = serde_json::json!({"$expr": "coalesce(trigger.rows, trigger.backup)"});
+        let batch_ti =
+            collect_for_each_trigger_identity(Some(&coalesce_items), &child_ctx, Some(&sub_ti));
+        let iter_ctx = serde_json::json!({
+            "trigger": child_ctx["trigger"],
+            "loop": {"item": {"id": "const-id", "customer": "cust-1"}, "index": 0}
+        });
+        assert!(
+            !parse_expr("loop.item.id")
+                .unwrap()
+                .has_resolved_dynamic_identity_in_context(&iter_ctx, batch_ti.as_ref())
+        );
+        assert!(
+            parse_expr("loop.item.customer")
+                .unwrap()
+                .has_resolved_dynamic_identity_in_context(&iter_ctx, batch_ti.as_ref())
+        );
+
+        // Step-derived array inside a loop-invoked subflow allows outer+inner key
+        let order_input = serde_json::json!({"orderId": {"$expr": "loop.item.orderId"}});
+        let outer_order = serde_json::json!({"loop": {"item": {"orderId": "ord-9"}, "index": 0}});
+        let order_sub_ti = collect_subflow_trigger_identity(Some(&order_input), &outer_order, None);
+        let step_items_ctx = serde_json::json!({
+            "trigger": {"orderId": "ord-9"},
+            "steps": {"fetch": {"output": {"items": [{"id": "line-1"}]}}}
+        });
+        let step_items_spec = serde_json::json!({"$expr": "steps.fetch.output.items"});
+        let step_batch_ti = collect_for_each_trigger_identity(
+            Some(&step_items_spec),
+            &step_items_ctx,
+            Some(&order_sub_ti),
+        );
+        let step_iter_ctx = serde_json::json!({
+            "trigger": {"orderId": "ord-9"},
+            "steps": step_items_ctx["steps"],
+            "loop": {"item": {"id": "line-1"}, "index": 0}
+        });
+        assert!(
+            parse_expr("concat(trigger.orderId, ':', loop.item.id)")
+                .unwrap()
+                .has_resolved_dynamic_identity_in_context(&step_iter_ctx, step_batch_ti.as_ref())
+        );
+
+        // Two-subflow forwarding preserves field-specific element provenance for constant vs varying siblings
+        let forward_input = serde_json::json!({
+            "forwardedRows": {"$expr": "coalesce(trigger.rows, trigger.backup)"}
+        });
+        let sub_b_ti =
+            collect_subflow_trigger_identity(Some(&forward_input), &child_ctx, Some(&sub_ti));
+        let sub_b_ctx = serde_json::json!({
+            "trigger": {
+                "forwardedRows": [{"id": "const-id", "customer": "cust-1"}]
+            }
+        });
+        let sub_b_items = serde_json::json!({"$expr": "trigger.forwardedRows"});
+        let sub_b_batch_ti =
+            collect_for_each_trigger_identity(Some(&sub_b_items), &sub_b_ctx, Some(&sub_b_ti));
+        let sub_b_iter_ctx = serde_json::json!({
+            "trigger": sub_b_ctx["trigger"],
+            "loop": {"item": {"id": "const-id", "customer": "cust-1"}, "index": 0}
+        });
+        assert!(
+            !parse_expr("loop.item.id")
+                .unwrap()
+                .has_resolved_dynamic_identity_in_context(&sub_b_iter_ctx, sub_b_batch_ti.as_ref())
+        );
+        assert!(
+            parse_expr("loop.item.customer")
+                .unwrap()
+                .has_resolved_dynamic_identity_in_context(&sub_b_iter_ctx, sub_b_batch_ti.as_ref())
+        );
+
+        // Forwarding loop.item from for_each into a child subflow preserves field-specific provenance
+        let row_forward_input = serde_json::json!({"row": {"$expr": "loop.item"}});
+        let row_sub_ti = collect_subflow_trigger_identity(
+            Some(&row_forward_input),
+            &sub_b_iter_ctx,
+            sub_b_batch_ti.as_ref(),
+        );
+        let row_sub_ctx = serde_json::json!({
+            "trigger": {"row": {"id": "const-id", "customer": "cust-1"}}
+        });
+        assert!(
+            !parse_expr("trigger.row.id")
+                .unwrap()
+                .has_resolved_dynamic_identity_in_context(&row_sub_ctx, Some(&row_sub_ti))
+        );
+        assert!(
+            parse_expr("trigger.row.customer")
+                .unwrap()
+                .has_resolved_dynamic_identity_in_context(&row_sub_ctx, Some(&row_sub_ti))
+        );
+
+        // Heterogeneous array template (1 dynamic + 2 fixed literal elements) must NOT establish dynamic identity
+        let mixed_array_spec = serde_json::json!([
+            {"id": {"$expr": "trigger.id"}},
+            {"id": "fixed"},
+            {"id": "fixed"}
+        ]);
+        let mixed_root_ctx = serde_json::json!({"trigger": {"id": "evt-1"}});
+        let mixed_batch_ti =
+            collect_for_each_trigger_identity(Some(&mixed_array_spec), &mixed_root_ctx, None);
+        let mixed_iter_ctx = serde_json::json!({
+            "trigger": {"id": "evt-1"},
+            "loop": {"item": {"id": "fixed"}, "index": 1}
+        });
+        assert!(
+            !parse_expr("loop.item.id")
+                .unwrap()
+                .has_resolved_dynamic_identity_in_context(&mixed_iter_ctx, mixed_batch_ti.as_ref())
+        );
+        let mixed_sub_in = serde_json::json!({"row": {"$expr": "loop.item"}});
+        let mixed_sub_ti = collect_subflow_trigger_identity(
+            Some(&mixed_sub_in),
+            &mixed_iter_ctx,
+            mixed_batch_ti.as_ref(),
+        );
+        assert!(
+            !parse_expr("trigger.row.id")
+                .unwrap()
+                .has_resolved_dynamic_identity_in_context(
+                    &serde_json::json!({"trigger": {"row": {"id": "fixed"}}}),
+                    Some(&mixed_sub_ti),
+                )
+        );
+
+        // Constant literal field in an array template with dynamic sibling must NOT satisfy loop identity even with dynamic trigger prefix
+        let literal_id_spec = serde_json::json!([
+            {"id": "fixed", "customer": {"$expr": "trigger.a"}},
+            {"id": "fixed", "customer": {"$expr": "trigger.b"}}
+        ]);
+        let literal_root_ctx = serde_json::json!({"trigger": {"id": "evt-1", "a": "A", "b": "B"}});
+        let literal_batch_ti =
+            collect_for_each_trigger_identity(Some(&literal_id_spec), &literal_root_ctx, None);
+        let literal_iter_ctx = serde_json::json!({
+            "trigger": {"id": "evt-1", "a": "A", "b": "B"},
+            "loop": {"item": {"id": "fixed", "customer": "A"}, "index": 0}
+        });
+        assert!(
+            !parse_expr("concat(trigger.id, ':', loop.item.id)")
+                .unwrap()
+                .has_resolved_dynamic_identity_in_context(
+                    &literal_iter_ctx,
+                    literal_batch_ti.as_ref(),
+                )
+        );
+        assert!(
+            parse_expr("concat(trigger.id, ':', loop.item.customer)")
+                .unwrap()
+                .has_resolved_dynamic_identity_in_context(
+                    &literal_iter_ctx,
+                    literal_batch_ti.as_ref(),
+                )
+        );
+
+        // Repeated dynamic array bindings (same $expr or distinct $exprs resolving to equal values) must NOT establish loop identity
+        let dup_expr_spec = serde_json::json!([
+            {"id": {"$expr": "trigger.account"}, "customer": {"$expr": "trigger.a"}},
+            {"id": {"$expr": "trigger.account"}, "customer": {"$expr": "trigger.b"}}
+        ]);
+        let dup_root_ctx =
+            serde_json::json!({"trigger": {"id": "ev1", "account": "shop1", "a": "A", "b": "B"}});
+        let dup_batch_ti =
+            collect_for_each_trigger_identity(Some(&dup_expr_spec), &dup_root_ctx, None);
+        let dup_iter_ctx = serde_json::json!({
+            "trigger": dup_root_ctx["trigger"],
+            "loop": {"item": {"id": "shop1", "customer": "A"}, "index": 0}
+        });
+        assert!(
+            !parse_expr("concat(trigger.id, ':', loop.item.id)")
+                .unwrap()
+                .has_resolved_dynamic_identity_in_context(&dup_iter_ctx, dup_batch_ti.as_ref())
+        );
+        assert!(
+            parse_expr("concat(trigger.id, ':', loop.item.customer)")
+                .unwrap()
+                .has_resolved_dynamic_identity_in_context(&dup_iter_ctx, dup_batch_ti.as_ref())
+        );
+
+        // Distinct expressions resolving to identical runtime values are also rejected
+        let equal_expr_spec = serde_json::json!([
+            {"id": {"$expr": "trigger.x"}},
+            {"id": {"$expr": "trigger.y"}}
+        ]);
+        let equal_ctx = serde_json::json!({"trigger": {"id": "ev1", "x": "shop1", "y": "shop1"}});
+        let equal_batch_ti =
+            collect_for_each_trigger_identity(Some(&equal_expr_spec), &equal_ctx, None);
+        let equal_iter = serde_json::json!({
+            "trigger": equal_ctx["trigger"],
+            "loop": {"item": {"id": "shop1"}, "index": 0}
+        });
+        assert!(
+            !parse_expr("concat(trigger.id, ':', loop.item.id)")
+                .unwrap()
+                .has_resolved_dynamic_identity_in_context(&equal_iter, equal_batch_ti.as_ref())
+        );
+
+        // Pairwise-distinct literal array fields satisfy loop identity with dynamic prefix, not alone
+        let distinct_lit_spec = serde_json::json!([{"id": "a"}, {"id": "b"}]);
+        let distinct_lit_ti =
+            collect_for_each_trigger_identity(Some(&distinct_lit_spec), &dup_root_ctx, None);
+        let distinct_lit_iter = serde_json::json!({
+            "trigger": dup_root_ctx["trigger"],
+            "loop": {"item": {"id": "a"}, "index": 0}
+        });
+        assert!(
+            parse_expr("concat(trigger.id, ':', loop.item.id)")
+                .unwrap()
+                .has_resolved_dynamic_identity_in_context(
+                    &distinct_lit_iter,
+                    distinct_lit_ti.as_ref(),
+                )
+        );
+        assert!(
+            !parse_expr("loop.item.id")
+                .unwrap()
+                .has_resolved_dynamic_identity_in_context(
+                    &distinct_lit_iter,
+                    distinct_lit_ti.as_ref(),
+                )
+        );
     }
 }

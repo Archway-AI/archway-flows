@@ -23,6 +23,7 @@ fn governed() -> GovernedCall {
             args: json!({"order":42}),
             idempotency_key: None,
             read_only: false,
+            enforce_classification: None,
         },
     }
 }

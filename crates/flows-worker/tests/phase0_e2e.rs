@@ -310,10 +310,24 @@ impl MutatedFlowRun {
     }
 }
 
+#[workflow]
+#[derive(Default)]
+struct MutatedFlowRunV2 {}
+
+#[workflow_methods]
+impl MutatedFlowRunV2 {
+    #[run(name = "FlowRunV2")]
+    pub async fn run(ctx: &mut WorkflowContext<Self>, _input: Value) -> WorkflowResult<Value> {
+        ctx.timer(Duration::from_secs(1)).await;
+        Ok(Value::Null)
+    }
+}
+
 async fn replay(worker: &WorkerHandle, approved: &Run, rejected: &Run) -> TestResult<()> {
     let replayer = WorkflowReplayer::new(
         WorkflowReplayerOptions::new()
             .register_workflow::<FlowRun>()?
+            .register_workflow::<flows_worker::workflow::FlowRunV2>()?
             .build(),
     )?;
     for run in [approved, rejected] {
@@ -395,6 +409,7 @@ async fn replay(worker: &WorkerHandle, approved: &Run, rejected: &Run) -> TestRe
     let mutated = WorkflowReplayer::new(
         WorkflowReplayerOptions::new()
             .register_workflow::<MutatedFlowRun>()?
+            .register_workflow::<MutatedFlowRunV2>()?
             .build(),
     )?;
     let result = mutated
@@ -554,6 +569,7 @@ async fn warrant_regressions(
         assert_eq!(connect.count(WRITE), writes);
     }
 
+    let pins = connect.pins().await;
     for (field, value) in [
         ("governedTool", None),
         ("governedSchemaHash", None),
@@ -566,14 +582,25 @@ async fn warrant_regressions(
         ("args", Some(json!({"orderId":"other"}))),
     ] {
         let mut altered = flow.clone();
-        if let Some(value) = value {
-            node(&mut altered, "hold_order_and_note")[field] = value;
-        } else {
-            node(&mut altered, "approve_hold")
-                .as_object_mut()
-                .unwrap()
-                .remove(field)
-                .unwrap();
+        match (field, value) {
+            ("tool", Some(value)) => {
+                let target = node(&mut altered, "hold_order_and_note");
+                target["tool"] = value;
+                target["schemaHash"] = json!(pins[NOTIFY]);
+            }
+            ("schemaHash", Some(value)) => {
+                node(&mut altered, "approve_hold")["governedSchemaHash"] = value;
+            }
+            (field, Some(value)) => {
+                node(&mut altered, "hold_order_and_note")[field] = value;
+            }
+            (field, None) => {
+                node(&mut altered, "approve_hold")
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(field)
+                    .unwrap();
+            }
         }
         h.services.apply(&altered)?;
         let run = h.start(&format!("evt_mismatch_{field}")).await?;

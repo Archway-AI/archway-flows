@@ -1,4 +1,5 @@
-import type { DecisionSignalRequest, ConsentWithdrawalSignalRequest, EventSignalRequest, StartWorkflowRequest, StartWorkflowResult, SyncScheduleRequest, SyncWebhookResult, WorkflowStarter } from './index.js';
+import { parseKernelExpr } from '@archwayai/flows-config';
+import type { ConnectToolsDiscoveryResult, DecisionSignalRequest, ConsentWithdrawalSignalRequest, EventSignalRequest, StartWorkflowRequest, StartWorkflowResult, SyncScheduleRequest, SyncWebhookResult, WorkflowStarter } from './index.js';
 import { signInternalRequest } from './webhook-signature.js';
 
 export interface HttpWorkflowStarterOptions {
@@ -17,6 +18,123 @@ export class WorkflowBridgeError extends Error {
     super(message);
     this.name = 'WorkflowBridgeError';
   }
+}
+
+export function definitionRequiresV2Bridge(
+  definition: Record<string, unknown> | undefined,
+  subflows?: Record<string, Record<string, unknown>>,
+  options?: { readonly isScheduleInvocation?: boolean },
+): boolean {
+  if (definition && definition.trigger && typeof definition.trigger === 'object' && !Array.isArray(definition.trigger)) {
+    const trig = definition.trigger as Record<string, unknown>;
+    if (trig.type === 'poll' && trig.source && typeof trig.source === 'object' && !Array.isArray(trig.source)) {
+      const src = trig.source as Record<string, unknown>;
+      if (src.kind === 'http_request') {
+        if (typeof src.cursorQueryParam === 'string' && (src.cursorQueryParam.includes('[') || src.cursorQueryParam.includes(']'))) {
+          return true;
+        }
+        if (src.headers && typeof src.headers === 'object' && !Array.isArray(src.headers)) {
+          for (const val of Object.values(src.headers as Record<string, unknown>)) {
+            if (val && typeof val === 'object' && !Array.isArray(val)) {
+              const ref = (val as Record<string, unknown>).$secretRef;
+              if (typeof ref === 'string' && ref.startsWith('connect:')) return true;
+            }
+          }
+        }
+      }
+    }
+  }
+  const stack: unknown[] = [];
+  if (definition && Array.isArray(definition.nodes)) stack.push(...definition.nodes);
+  if (subflows) {
+    for (const sub of Object.values(subflows)) {
+      if (sub && Array.isArray(sub.nodes)) stack.push(...sub.nodes);
+    }
+  }
+  let visited = 0;
+  while (stack.length > 0) {
+    if (++visited > 10_000) return true;
+    const raw = stack.pop();
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const node = raw as Record<string, unknown>;
+    if (node.type === 'http_request') {
+      const pag = node.pagination;
+      const isExplicitNone =
+        pag !== null &&
+        typeof pag === 'object' &&
+        !Array.isArray(pag) &&
+        Object.keys(pag as Record<string, unknown>).length === 1 &&
+        (pag as Record<string, unknown>).mode === 'none';
+      if (pag !== undefined && pag !== null && !isExplicitNone) {
+        return true;
+      }
+      const headers = node.headers;
+      if (headers && typeof headers === 'object' && !Array.isArray(headers)) {
+        for (const val of Object.values(headers as Record<string, unknown>)) {
+          if (val && typeof val === 'object' && !Array.isArray(val)) {
+            const ref = (val as Record<string, unknown>).$secretRef;
+            if (typeof ref === 'string' && ref.startsWith('connect:')) return true;
+          }
+        }
+      }
+      const method = typeof node.method === 'string' ? node.method : undefined;
+      const isReadOnly = method !== undefined && /^(?:GET|HEAD|OPTIONS)$/i.test(method);
+      const isIdempotentPutDelete =
+        node.sideEffects === 'idempotent' && method !== undefined && /^(?:PUT|DELETE)$/i.test(method);
+      const isHttpWrite = node.sideEffects === 'non_idempotent' || (!isReadOnly && !isIdempotentPutDelete);
+      if (
+        isHttpWrite &&
+        node.idempotencyKey &&
+        typeof node.idempotencyKey === 'object' &&
+        !Array.isArray(node.idempotencyKey) &&
+        typeof (node.idempotencyKey as Record<string, unknown>).$expr === 'string'
+      ) {
+        try {
+          const parsed = parseKernelExpr((node.idempotencyKey as Record<string, unknown>).$expr as string);
+          const triggerIsSchedule =
+            options?.isScheduleInvocation === true ||
+            (definition &&
+              definition.trigger &&
+              typeof definition.trigger === 'object' &&
+              !Array.isArray(definition.trigger) &&
+              (definition.trigger as Record<string, unknown>).type === 'schedule');
+          if (
+            parsed.paths.some(
+              p =>
+                p.length >= 2 &&
+                p[0] === 'trigger' &&
+                (p[1] === 'executionId' || p[1] === 'scheduledAt' || (triggerIsSchedule && p[1] === 'event_id')),
+            )
+          ) {
+            return true;
+          }
+        } catch {
+          // Invalid expressions fail normal validation.
+        }
+      }
+    } else if (node.type === 'for_each') {
+      if (Array.isArray(node.body)) stack.push(...node.body);
+      else if (node.body && typeof node.body === 'object' && Array.isArray((node.body as Record<string, unknown>).nodes)) {
+        stack.push(...((node.body as Record<string, unknown>).nodes as unknown[]));
+      }
+    } else if (node.type === 'subflow') {
+      const rawFlowSlug = typeof node.flowSlug === 'string' ? node.flowSlug : undefined;
+      const rawSlug = typeof node.slug === 'string' ? node.slug : undefined;
+      const rawVersion = typeof node.flowVersionId === 'string' ? node.flowVersionId : undefined;
+      if (
+        (rawFlowSlug !== undefined && (rawFlowSlug.trim().length === 0 || rawFlowSlug.trim() !== rawFlowSlug)) ||
+        (rawSlug !== undefined && rawSlug.trim() !== rawSlug) ||
+        (rawVersion !== undefined && rawVersion.trim() !== rawVersion)
+      ) {
+        return true;
+      }
+      const def = node.definition;
+      if (def && typeof def === 'object' && Array.isArray((def as Record<string, unknown>).nodes)) {
+        stack.push(...((def as Record<string, unknown>).nodes as unknown[]));
+      }
+    }
+  }
+  return false;
 }
 
 export class HttpWorkflowStarter implements WorkflowStarter {
@@ -43,7 +161,13 @@ export class HttpWorkflowStarter implements WorkflowStarter {
       } else if (notStartedHeader === '1') {
         confirmedNotStarted = true;
       } else {
-        confirmedNotStarted = response.status === 400 || response.status === 401 || response.status === 403 || response.status === 413;
+        const isV2Start = path === '/workflows/start-v2' || path === '/workflows/start-sync-v2';
+        confirmedNotStarted =
+          response.status === 400 ||
+          response.status === 401 ||
+          response.status === 403 ||
+          response.status === 413 ||
+          (isV2Start && response.status === 404);
       }
       throw new WorkflowBridgeError(`Workflow bridge returned HTTP ${response.status}`, response.status, confirmedNotStarted, confirmedStarted);
     }
@@ -51,7 +175,14 @@ export class HttpWorkflowStarter implements WorkflowStarter {
   }
 
   async startWorkflow(request: StartWorkflowRequest): Promise<StartWorkflowResult> {
-    const response = await this.send('POST', '/workflows/start', request.orgId, request);
+    const useV2 = request.strictHttpV1 === true || definitionRequiresV2Bridge(request.definition, request.subflows);
+    const wireRequest = useV2
+      ? request
+      : (() => {
+          const { strictHttpV1: _omitted, ...legacy } = request;
+          return legacy;
+        })();
+    const response = await this.send('POST', useV2 ? '/workflows/start-v2' : '/workflows/start', request.orgId, wireRequest);
     const result: unknown = await response.json();
     if (!result || typeof result !== 'object' ||
         !('workflowId' in result) || result.workflowId !== request.workflowId ||
@@ -63,7 +194,16 @@ export class HttpWorkflowStarter implements WorkflowStarter {
   }
 
   async syncSchedule(request: SyncScheduleRequest): Promise<void> {
-    await this.send('POST', '/schedules/sync', request.orgId, request);
+    const actionVersion = typeof request.actionVersion === 'number' ? request.actionVersion : 0;
+    const isPoll = typeof request.scheduleId === 'string' && request.scheduleId.startsWith('poll.');
+    const def = request.definition && typeof request.definition === 'object' && !Array.isArray(request.definition)
+      ? (request.definition as Record<string, unknown>)
+      : undefined;
+    const useV2 =
+      (isPoll && actionVersion >= 2) ||
+      (!isPoll && actionVersion >= 3) ||
+      definitionRequiresV2Bridge(def, request.subflows);
+    await this.send('POST', useV2 ? '/schedules/sync-v2' : '/schedules/sync', request.orgId, request);
   }
 
   async deleteSchedule(orgId: string, scheduleId: string): Promise<void> {
@@ -96,7 +236,14 @@ export class HttpWorkflowStarter implements WorkflowStarter {
 
   async startSyncWebhook(request: StartWorkflowRequest & { readonly timeoutMs?: number }): Promise<SyncWebhookResult> {
     const timeoutMs = Math.max(15_000, (request.timeoutMs ?? 15_000) + 5_000);
-    const response = await this.send('POST', '/workflows/start-sync', request.orgId, request, timeoutMs);
+    const useV2 = request.strictHttpV1 === true || definitionRequiresV2Bridge(request.definition, request.subflows);
+    const wireRequest = useV2
+      ? request
+      : (() => {
+          const { strictHttpV1: _omitted, ...legacy } = request;
+          return legacy;
+        })();
+    const response = await this.send('POST', useV2 ? '/workflows/start-sync-v2' : '/workflows/start-sync', request.orgId, wireRequest, timeoutMs);
     const result: unknown = await response.json();
     if (!result || typeof result !== 'object' || Array.isArray(result)) {
       throw new Error('Invalid workflow bridge response');
@@ -130,6 +277,35 @@ export class HttpWorkflowStarter implements WorkflowStarter {
       alreadyExists: envelope.alreadyExists,
       ...(typeof envelope.runStatus === 'string' ? { runStatus: envelope.runStatus } : {}),
       ...(Object.hasOwn(envelope, 'output') ? { output: envelope.output } : {}),
+    };
+  }
+
+  async listConnectTools(request: { readonly orgId: string; readonly connectProfileSlug: string }): Promise<ConnectToolsDiscoveryResult> {
+    const response = await this.send(
+      'POST',
+      '/connect/tools',
+      request.orgId,
+      { orgId: request.orgId, connectProfileSlug: request.connectProfileSlug },
+      15_000,
+    );
+    const result: unknown = await response.json();
+    if (!result || typeof result !== 'object' || Array.isArray(result)) {
+      throw new Error('Invalid Connect discovery response');
+    }
+    const envelope = result as Record<string, unknown>;
+    if (
+      envelope.ok !== true ||
+      typeof envelope.liveAvailable !== 'boolean' ||
+      !Array.isArray(envelope.tools)
+    ) {
+      throw new Error('Invalid Connect discovery response');
+    }
+    return {
+      liveAvailable: envelope.liveAvailable,
+      tools: envelope.tools as ConnectToolsDiscoveryResult['tools'],
+      skippedCount: typeof envelope.skippedCount === 'number' ? envelope.skippedCount : 0,
+      truncated: envelope.truncated === true,
+      ...(typeof envelope.reason === 'string' ? { reason: envelope.reason } : {}),
     };
   }
 }

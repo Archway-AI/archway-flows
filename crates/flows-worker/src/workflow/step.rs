@@ -234,9 +234,15 @@ impl<'a> Step<'a> {
                     "TIMEOUT",
                     "DNS_RESOLUTION_FAILED",
                     "REQUEST_FAILED",
+                    "SECRET_RESOLUTION_UNAVAILABLE",
                     "CONNECT_TRANSPORT",
                     "CONNECT_TIMEOUT",
                     "CONNECT_TOOL_ERROR",
+                    "POLL_MUTATING_TOOL_FORBIDDEN",
+                    "MUTATING_TOOL_FORBIDDEN",
+                    "DUPLICATE_IDEMPOTENCY_KEY",
+                    "IDEMPOTENCY_WINDOW_EXCEEDED",
+                    "FORBIDDEN_SECRET_PROFILE",
                     "LEDGER_ERROR",
                     "ACTION_MISMATCH",
                     "LEDGER_COMPLETION_UNCONFIRMED",
@@ -487,6 +493,7 @@ fn prepare_call<'a>(
     data: &Value,
     org_id: &str,
     graph: &Graph<'_>,
+    strict_http: bool,
 ) -> StepResult<(ToolCall, Option<&'a ExprOrString>)> {
     let write = node.side_effects == Some(SideEffects::NonIdempotent);
     let (tool, schema_hash, args, warrant_ref) = match &node.kind {
@@ -542,6 +549,15 @@ fn prepare_call<'a>(
         Some(t) => template(t, data)?,
         None => json!({}),
     };
+    let enforce_classification = if strict_http {
+        match &node.kind {
+            NodeKind::Query { .. } | NodeKind::RefreshEntity { .. } => Some(SideEffects::None),
+            NodeKind::ConnectTool { .. } => node.side_effects,
+            _ => None,
+        }
+    } else {
+        None
+    };
     let call = ToolCall {
         org_id: org_id.to_owned(),
         connect_profile_slug: graph.profile.to_owned(),
@@ -551,6 +567,7 @@ fn prepare_call<'a>(
         read_only: node.side_effects == Some(SideEffects::None)
             && warrant_ref.is_none()
             && idempotency_key.is_none(),
+        enforce_classification,
         idempotency_key,
     };
     Ok((call, warrant_ref))
@@ -571,7 +588,8 @@ pub(super) async fn invoke(
     step: &mut Step<'_>,
     graph: &Graph<'_>,
 ) -> StepResult<Output> {
-    let (call, warrant_ref) = prepare_call(node, data, &step.run.org_id, graph)?;
+    let strict_http = ctx.state(|state| state.flow().strict_http_v1);
+    let (call, warrant_ref) = prepare_call(node, data, &step.run.org_id, graph, strict_http)?;
     step.input = json!(call);
     if ctx.patched(BATCH_V1_REPLAY_PATCH) {
         flows_kernel::validate::secrets::inspect(&step.input).map_err(|_| "INVALID_ARGS")?;

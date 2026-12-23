@@ -21,12 +21,14 @@ export const KERNEL_EXPR_FUNCTIONS = [
 
 type UnaryFn = 'len' | 'lower' | 'upper' | 'str' | 'int';
 
-type Term =
+export type KernelExprTerm =
   | { kind: 'literal'; value: unknown; rawNumber?: string }
   | { kind: 'path'; segments: string[] }
-  | { kind: 'concat'; args: Term[] }
-  | { kind: 'coalesce'; args: Term[] }
-  | { kind: 'unary'; fn: UnaryFn; arg: Term };
+  | { kind: 'concat'; args: KernelExprTerm[] }
+  | { kind: 'coalesce'; args: KernelExprTerm[] }
+  | { kind: 'unary'; fn: UnaryFn; arg: KernelExprTerm };
+
+type Term = KernelExprTerm;
 
 export interface KernelStepRef {
   readonly stepId: string;

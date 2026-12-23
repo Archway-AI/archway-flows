@@ -6,7 +6,7 @@ pub use cli::{
     start_cli_runner_worker,
 };
 
-use std::{collections::BTreeMap, net::SocketAddr, thread, time::Duration};
+use std::{collections::BTreeMap, net::SocketAddr, sync::Arc, thread, time::Duration};
 
 use axum::{
     Json, Router,
@@ -28,9 +28,10 @@ use tokio::{net::TcpListener, sync::oneshot, task::LocalSet};
 pub use crate::activities::WorkerServices;
 use crate::{
     activities::FlowActivities,
-    connect::{ConnectClient, ConnectEndpointResolver},
+    connect::{ConnectClient, ConnectEndpoint, ConnectEndpointResolver, ConnectError},
     control_plane::{ControlPlaneClient, unix_secs_now, verify_internal_signature},
     ledger::ActionLedgerClient,
+    secrets::CompositeSecretResolver,
     workflow::{
         ConnectionsEventSignal, ConsentWithdrawalSignal, FlowBatchChild, FlowPollTick, FlowRun,
         FlowRunInput, LedgerDecisionSignal, ReplaySeed, WebhookResponse, WebhookWaiterGuard,
@@ -113,6 +114,7 @@ struct Bridge {
     agent_task_queue: Option<String>,
     org_runner_queues: BTreeMap<String, String>,
     client: Client,
+    connect: ConnectClient,
     task_queue: String,
     secret: String,
     poll_interval_sec: Option<u64>,
@@ -120,6 +122,10 @@ struct Bridge {
 }
 
 impl Bridge {
+    pub(super) fn v2_task_queue(&self) -> String {
+        format!("{}:v2", self.task_queue)
+    }
+
     fn runner_queues(&self, org: &str) -> BTreeMap<String, String> {
         self.org_runner_queues
             .get_key_value(org)
@@ -175,6 +181,8 @@ struct StartRequest {
     replay: Option<ReplaySeed>,
     #[serde(default)]
     subflows: BTreeMap<String, Value>,
+    #[serde(default)]
+    strict_http_v1: Option<bool>,
 }
 
 async fn start(
@@ -184,7 +192,17 @@ async fn start(
     body: Bytes,
 ) -> StartResponse {
     let req: StartRequest = bridge.decode(uri.path(), &headers, &body)?;
-    start_workflow(&bridge, &headers, req, None).await
+    start_workflow(&bridge, &headers, req, None, false).await
+}
+
+async fn start_v2(
+    State(bridge): State<Bridge>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> StartResponse {
+    let req: StartRequest = bridge.decode(uri.path(), &headers, &body)?;
+    start_workflow(&bridge, &headers, req, None, true).await
 }
 
 #[derive(Deserialize)]
@@ -216,6 +234,32 @@ async fn start_sync(
         &headers,
         req.start,
         Some(Duration::from_millis(timeout_ms)),
+        false,
+    )
+    .await
+}
+
+async fn start_sync_v2(
+    State(bridge): State<Bridge>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> StartResponse {
+    let req: SyncRequest = bridge.decode(uri.path(), &headers, &body)?;
+    let timeout_ms = req.timeout_ms.unwrap_or(10_000).min(30_000);
+    if timeout_ms == 0 {
+        return Err(status_err_with_header(
+            StatusCode::BAD_REQUEST,
+            "x-archway-workflow-not-started",
+            "1",
+        ));
+    }
+    start_workflow(
+        &bridge,
+        &headers,
+        req.start,
+        Some(Duration::from_millis(timeout_ms)),
+        true,
     )
     .await
 }
@@ -225,6 +269,7 @@ async fn start_workflow(
     headers: &HeaderMap,
     req: StartRequest,
     sync_timeout: Option<Duration>,
+    force_v2: bool,
 ) -> StartResponse {
     let org_id = signal_org(headers, Some(req.org_id)).map_err(status_err)?;
     if [
@@ -274,6 +319,21 @@ async fn start_workflow(
     let local_waiter = (sync_timeout.is_some() && has_respond_node)
         .then(|| register_webhook_waiter(&org_id, &req.workflow_id))
         .flatten();
+    let requires_v2 =
+        crate::workflow::definition_requires_v2_worker(&req.definition, &req.subflows);
+    let use_v2 = force_v2 || requires_v2 || req.strict_http_v1 == Some(true);
+    if use_v2 && has_missing_external_subflow_snapshots(&req.definition, &req.subflows) {
+        return Err(status_err_with_header(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "x-archway-workflow-not-started",
+            "1",
+        ));
+    }
+    let target_queue = if use_v2 {
+        bridge.v2_task_queue()
+    } else {
+        bridge.task_queue.clone()
+    };
     let input = FlowRunInput {
         org_id: org_id.clone(),
         person_key: req.person_key,
@@ -293,18 +353,32 @@ async fn start_workflow(
         org_runner_queues: bridge.runner_queues(&org_id),
         inline_js_code: None,
         strict_trigger_validation: Some(true),
+        strict_http_v1: use_v2.then_some(true),
+        trigger_identity: None,
+        http_key_scope: None,
+        http_dedupe_run_scope: None,
+        http_dedupe_deadline_ms: None,
     };
-    let opts = WorkflowStartOptions::new(&bridge.task_queue, &req.workflow_id)
+    let opts = WorkflowStartOptions::new(&target_queue, &req.workflow_id)
         .enable_eager_workflow_start(true)
         .id_reuse_policy(WorkflowIdReusePolicy::RejectDuplicate)
         .id_conflict_policy(WorkflowIdConflictPolicy::Fail)
         .build();
-    let (run_id, duplicate) = match bridge
-        .client
-        .start_workflow(FlowRun::run, input, opts)
-        .await
-    {
-        Ok(handle) => (handle.run_id().map(str::to_owned), false),
+    let start_res = if use_v2 {
+        bridge
+            .client
+            .start_workflow(crate::workflow::FlowRunV2::run, input, opts)
+            .await
+            .map(|handle| handle.run_id().map(str::to_owned))
+    } else {
+        bridge
+            .client
+            .start_workflow(FlowRun::run, input, opts)
+            .await
+            .map(|handle| handle.run_id().map(str::to_owned))
+    };
+    let (run_id, duplicate) = match start_res {
+        Ok(run_id) => (run_id, false),
         Err(WorkflowStartError::AlreadyStarted { run_id, .. }) => (run_id, true),
         Err(_) => return Err(status_err(StatusCode::BAD_GATEWAY)),
     };
@@ -363,6 +437,86 @@ async fn start_workflow(
             .map_err(|_| started_err(StatusCode::GATEWAY_TIMEOUT))?,
         None => finish.await,
     }
+}
+
+fn has_missing_external_subflow_snapshots(
+    definition: &Value,
+    subflows: &BTreeMap<String, Value>,
+) -> bool {
+    fn check_def(
+        def: &Value,
+        subflows: &BTreeMap<String, Value>,
+        depth: usize,
+        visited_pins: &mut std::collections::BTreeSet<String>,
+    ) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let mut stack: Vec<&Value> = Vec::new();
+        if let Some(nodes) = def.get("nodes").and_then(Value::as_array) {
+            stack.extend(nodes);
+        }
+        let mut steps = 0usize;
+        while let Some(node) = stack.pop() {
+            steps += 1;
+            if steps > 10_000 {
+                return true;
+            }
+            let Some(obj) = node.as_object() else {
+                continue;
+            };
+            match obj.get("type").and_then(Value::as_str) {
+                Some("for_each") => {
+                    if let Some(body) = obj.get("body") {
+                        if let Some(arr) = body.as_array() {
+                            stack.extend(arr);
+                        } else if let Some(nodes) = body.get("nodes").and_then(Value::as_array) {
+                            stack.extend(nodes);
+                        }
+                    }
+                }
+                Some("subflow") => {
+                    if let Some(inline) = obj.get("definition").filter(|v| v.is_object()) {
+                        if check_def(inline, subflows, depth + 1, visited_pins) {
+                            return true;
+                        }
+                        continue;
+                    }
+                    let slug = obj
+                        .get("flowSlug")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            obj.get("slug")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        });
+                    let version = obj
+                        .get("flowVersionId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let (Some(slug), Some(version)) = (slug, version) {
+                        let pin = format!("{slug}:{version}");
+                        let Some(snapshot) = subflows.get(&pin) else {
+                            return true;
+                        };
+                        if visited_pins.insert(pin)
+                            && check_def(snapshot, subflows, depth + 1, visited_pins)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+    let mut visited = std::collections::BTreeSet::new();
+    check_def(definition, subflows, 0, &mut visited)
 }
 
 fn definition_has_respond_node(definition: &Value) -> bool {
@@ -658,11 +812,57 @@ async fn decision(
     Ok(Json(json!({"ok":true})))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ConnectToolsRequest {
+    org_id: String,
+    connect_profile_slug: String,
+}
+
+async fn connect_tools(
+    State(bridge): State<Bridge>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let req: ConnectToolsRequest = bridge.decode(uri.path(), &headers, &body)?;
+    let org_id = signal_org(&headers, Some(req.org_id))?;
+    match bridge
+        .connect
+        .list_tools(&org_id, &req.connect_profile_slug)
+        .await
+    {
+        Ok(discovery) => Ok(Json(json!({
+            "ok": true,
+            "liveAvailable": true,
+            "profile": req.connect_profile_slug,
+            "tools": discovery.tools,
+            "skippedCount": discovery.skipped_count,
+            "truncated": discovery.truncated,
+        }))),
+        Err(ConnectError::ProfileUnconfigured) => Ok(Json(json!({
+            "ok": true,
+            "liveAvailable": false,
+            "reason": "connect_profile_unconfigured",
+            "profile": req.connect_profile_slug,
+            "tools": [],
+            "skippedCount": 0,
+            "truncated": false,
+        }))),
+        Err(ConnectError::InvalidArgs) => Err(StatusCode::BAD_REQUEST),
+        Err(ConnectError::Timeout) => Err(StatusCode::GATEWAY_TIMEOUT),
+        Err(_) => Err(StatusCode::BAD_GATEWAY),
+    }
+}
+
 fn router(bridge: Bridge) -> Router {
     Router::new()
         .route("/healthz", get(async || Json(json!({"ok":true}))))
+        .route("/connect/tools", post(connect_tools))
         .route("/workflows/start", post(start))
+        .route("/workflows/start-v2", post(start_v2))
         .route("/workflows/start-sync", post(start_sync))
+        .route("/workflows/start-sync-v2", post(start_sync_v2))
         .route(
             "/workflows/{workflow_id}/signal/consent-withdrawal",
             post(consent_withdrawal),
@@ -672,6 +872,10 @@ fn router(bridge: Bridge) -> Router {
         .route(
             "/schedules/sync",
             post(schedules::sync).delete(schedules::delete),
+        )
+        .route(
+            "/schedules/sync-v2",
+            post(schedules::sync_v2).delete(schedules::delete),
         )
         .route("/schedules/{schedule_id}", delete(schedules::delete))
         .route("/schedules/", delete(schedules::delete))
@@ -749,14 +953,28 @@ async fn run(
     {
         return Err("missing worker authentication settings".into());
     }
-    let connect = match config.connect_resolver {
-        Some(resolver) => ConnectClient::with_resolver(resolver),
+    let connect_resolver = match config.connect_resolver {
+        Some(resolver) => Arc::new(resolver),
         None if config.connect_url.trim().is_empty() || config.connect_token.trim().is_empty() => {
             return Err("missing Connect URL or token".into());
         }
-        None => ConnectClient::new(&config.connect_url, &config.connect_token),
+        None => Arc::new(ConnectEndpointResolver::single_tenant_dev(
+            ConnectEndpoint {
+                url: config.connect_url.clone(),
+                bearer: config.connect_token.clone(),
+            },
+        )),
+    };
+    let connect = ConnectClient::with_shared_resolver(connect_resolver.clone())
+        .with_schema_cache_ttl(config.services.connect_schema_cache_ttl.unwrap_or_default());
+    let mut services = config.services;
+    if !services.http_client.has_secret_resolver() {
+        let resolver = Arc::new(CompositeSecretResolver::new(
+            services.dev_secret_bindings.clone(),
+            Some(connect_resolver),
+        ));
+        services.http_client = services.http_client.with_secret_resolver(resolver);
     }
-    .with_schema_cache_ttl(config.services.connect_schema_cache_ttl.unwrap_or_default());
     let address = if config.temporal_address.contains("://") {
         config.temporal_address
     } else {
@@ -766,25 +984,49 @@ async fn run(
     let connection =
         Connection::connect(ConnectionOptions::new(Url::parse(&address)?).build()).await?;
     let client = Client::new(connection, ClientOptions::new(config.namespace).build())?;
-    let activities = FlowActivities::new(
-        &config.services,
-        connect,
-        ActionLedgerClient::new(&config.ledger_url, &config.ledger_token)?,
-        ControlPlaneClient::new(&config.control_plane_url, &config.internal_secret)?,
+    let ledger_client = ActionLedgerClient::new(&config.ledger_url, &config.ledger_token)?;
+    let control_plane_client =
+        ControlPlaneClient::new(&config.control_plane_url, &config.internal_secret)?;
+    let activities_v1 = FlowActivities::new(
+        &services,
+        connect.clone(),
+        ledger_client.clone(),
+        control_plane_client.clone(),
     );
+    let activities_v2 = FlowActivities::new(
+        &services,
+        connect.clone(),
+        ledger_client,
+        control_plane_client,
+    );
+    let v2_queue = format!("{}:v2", config.task_queue);
     let options = WorkerOptions::new(&config.task_queue)
         .default_heartbeat_throttle_interval(Duration::from_millis(250))
         .max_heartbeat_throttle_interval(Duration::from_millis(250))
         .register_workflow::<FlowRun>()?
+        .register_workflow::<crate::workflow::FlowRunV2>()?
         .register_workflow::<FlowBatchChild>()?
+        .register_workflow::<crate::workflow::FlowBatchChildV2>()?
         .register_workflow::<FlowPollTick>()?
-        .register_activities(activities)
+        .register_activities(activities_v1)
+        .build();
+    let options_v2 = WorkerOptions::new(&v2_queue)
+        .default_heartbeat_throttle_interval(Duration::from_millis(250))
+        .max_heartbeat_throttle_interval(Duration::from_millis(250))
+        .register_workflow::<FlowRun>()?
+        .register_workflow::<crate::workflow::FlowRunV2>()?
+        .register_workflow::<FlowBatchChild>()?
+        .register_workflow::<crate::workflow::FlowBatchChildV2>()?
+        .register_workflow::<FlowPollTick>()?
+        .register_activities(activities_v2)
         .build();
     let mut worker = Worker::new(&runtime, client.clone(), options)?;
+    let mut worker_v2 = Worker::new(&runtime, client.clone(), options_v2)?;
     let bridge = Bridge {
-        agent_task_queue: config.services.agent_task_queue,
-        org_runner_queues: config.services.org_runner_queues,
+        agent_task_queue: services.agent_task_queue,
+        org_runner_queues: services.org_runner_queues,
         client: client.clone(),
+        connect,
         task_queue: config.task_queue,
         secret: config.bridge_secret,
         poll_interval_sec: config.poll_interval_sec,
@@ -801,26 +1043,45 @@ async fn run(
             .into_future(),
     );
     let drain = worker.shutdown_handle();
+    let drain_v2 = worker_v2.shutdown_handle();
     let work = worker.run();
-    tokio::pin!(server, work);
+    let work_v2 = worker_v2.run();
+    tokio::pin!(server, work, work_v2);
     let _ = ready.send((addr, client));
     tokio::select! {
         _ = shutdown => {
             let _ = close.send(());
             drain();
-            let (http,worker) = tokio::join!(server, work);
+            drain_v2();
+            let (http, w1, w2) = tokio::join!(server, work, work_v2);
             http??;
-            worker?;
+            w1?;
+            w2?;
         }
         exit = &mut work => {
             let _ = close.send(());
-            server.await??;
+            drain_v2();
+            let (http, w2) = tokio::join!(server, work_v2);
+            http??;
+            w2?;
             exit?;
             return Err("worker exited unexpectedly".into());
         }
+        exit = &mut work_v2 => {
+            let _ = close.send(());
+            drain();
+            let (http, w1) = tokio::join!(server, work);
+            http??;
+            w1?;
+            exit?;
+            return Err("v2 worker exited unexpectedly".into());
+        }
         exit = &mut server => {
             drain();
-            work.await?;
+            drain_v2();
+            let (w1, w2) = tokio::join!(work, work_v2);
+            w1?;
+            w2?;
             exit??;
             return Err("bridge exited unexpectedly".into());
         }
@@ -969,6 +1230,7 @@ mod tests {
             agent_task_queue: None,
             org_runner_queues: BTreeMap::new(),
             client: Client::connect(options, ClientOptions::new("default").build()).await?,
+            connect: ConnectClient::with_resolver(ConnectEndpointResolver::new()),
             task_queue: "test".into(),
             secret: "test".into(),
             poll_interval_sec: None,
@@ -1112,6 +1374,7 @@ mod tests {
             agent_task_queue: None,
             org_runner_queues: BTreeMap::new(),
             client: Client::connect(options, ClientOptions::new("default").build()).await?,
+            connect: ConnectClient::with_resolver(ConnectEndpointResolver::new()),
             task_queue: "test".into(),
             secret: "test".into(),
             poll_interval_sec: None,

@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { ALLOWED_SECRET_PREFIXES, isValidSecretRef, scanRawSecrets } from './secret-scanner.js';
 import { canonicalizeJson } from './canonical-json.js';
 import { validateFilterAst } from './filter.js';
-import { parseKernelExpr } from './kernel-expr.js';
+import { parseKernelExpr, type KernelExprTerm, type ParsedKernelExpr } from './kernel-expr.js';
 
 export interface FlowValidationFinding { readonly rule: string; readonly severity: 'error' | 'warning'; readonly path: string; readonly message: string }
 export interface FlowValidationResult { readonly ok: boolean; readonly findings: readonly FlowValidationFinding[] }
@@ -377,6 +377,8 @@ export interface ToolSchemaPinDescriptor {
   readonly inputSchema: Record<string, unknown>;
   readonly outputSchema?: Record<string, unknown>;
   readonly readOnly?: boolean;
+  readonly idempotent?: boolean;
+  readonly nonIdempotent?: boolean;
 }
 
 function canonicalValuesEqual(a: unknown, b: unknown): boolean {
@@ -469,9 +471,359 @@ function resolveSchemaDotPath(root: unknown, dotPath: string): { ok: true; schem
   return { ok: true, schema: current };
 }
 
+export interface CallerLoopContext {
+  readonly depth: number;
+  readonly ambiguousScope: boolean;
+  readonly varyingTriggerPaths: readonly (readonly string[])[];
+  readonly nestedVaryingTriggerPaths: readonly (readonly string[])[];
+  readonly literalOnlyTriggerPaths?: readonly (readonly string[])[];
+}
+
 export interface PureTsValidatorOptions {
   readonly strict?: boolean;
+  readonly legacyHttpCompat?: boolean;
   readonly toolSchemas?: ReadonlyMap<string, ToolSchemaPinDescriptor>;
+  readonly toolSchemasByProfile?: ReadonlyMap<string, ReadonlyMap<string, ToolSchemaPinDescriptor>>;
+  readonly incompleteDiscoveryProfiles?: ReadonlySet<string>;
+  readonly requireLiveReadOnlyVerification?: boolean;
+  readonly externalSubflows?: Readonly<Record<string, unknown>>;
+}
+
+function isAlwaysNonNullTerm(term: KernelExprTerm): boolean {
+  switch (term.kind) {
+    case 'literal':
+      return term.value !== null;
+    case 'path':
+      return term.segments.length === 2 && term.segments[0] === 'loop' && term.segments[1] === 'index';
+    case 'concat':
+    case 'unary':
+      return true;
+    case 'coalesce':
+      return term.args.some(isAlwaysNonNullTerm);
+  }
+}
+
+function isStaticallyNonStringTerm(term: KernelExprTerm): boolean {
+  switch (term.kind) {
+    case 'literal':
+      return typeof term.value !== 'string';
+    case 'path':
+      return term.segments.length === 2 && term.segments[0] === 'loop' && term.segments[1] === 'index';
+    case 'concat':
+      return false;
+    case 'coalesce': {
+      if (term.args.length === 0) return false;
+      for (const arg of term.args) {
+        if (arg.kind === 'literal' && arg.value === null) continue;
+        if (!isStaticallyNonStringTerm(arg)) return false;
+        if (isAlwaysNonNullTerm(arg)) return true;
+      }
+      return true;
+    }
+    case 'unary':
+      return term.fn === 'len' || term.fn === 'int';
+  }
+}
+
+function termGuarantees(term: KernelExprTerm, matcher: (segments: readonly string[]) => boolean): boolean {
+  switch (term.kind) {
+    case 'literal':
+      return false;
+    case 'path':
+      return matcher(term.segments);
+    case 'concat':
+      return term.args.some(arg => termGuarantees(arg, matcher));
+    case 'coalesce': {
+      let sawNonNull = false;
+      for (const arg of term.args) {
+        if (arg.kind === 'literal' && arg.value === null) continue;
+        sawNonNull = true;
+        if (!termGuarantees(arg, matcher)) return false;
+        if (isAlwaysNonNullTerm(arg)) return true;
+      }
+      return sawNonNull;
+    }
+    case 'unary':
+      return (term.fn === 'lower' || term.fn === 'upper' || term.fn === 'str') && termGuarantees(term.arg, matcher);
+  }
+}
+
+function exprGuaranteesDynamicIdentity(
+  parsed: ParsedKernelExpr,
+  literalOnlyItemPaths: readonly (readonly string[])[] = [],
+  literalOnlyTriggerPaths: readonly (readonly string[])[] = [],
+): boolean {
+  return termGuarantees(parsed.root, segments => {
+    if (segments[0] === 'trigger') {
+      const rest = segments.slice(1);
+      return !literalOnlyTriggerPaths.some(
+        lit => lit.length <= rest.length && lit.every((part, idx) => rest[idx] === part),
+      );
+    }
+    if (segments[0] === 'steps') return true;
+    if (segments[0] !== 'loop') return false;
+    if (segments[1] === 'item') {
+      const rest = segments.slice(2);
+      return !literalOnlyItemPaths.some(
+        lit => lit.length <= rest.length && lit.every((part, idx) => rest[idx] === part),
+      );
+    }
+    return true;
+  });
+}
+
+function collectStaticLeafCanon(
+  value: unknown,
+  prefix: string[],
+  depth: number,
+  out: Map<string, { path: string[]; canon: string; isExpr: boolean; nonEmptyLit: boolean }>,
+): void {
+  if (depth > 12) return;
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const rec = value as Record<string, unknown>;
+    const keys = Object.keys(rec);
+    if (keys.length === 1 && typeof rec.$expr === 'string') {
+      try {
+        out.set(JSON.stringify(prefix), { path: [...prefix], canon: canonicalizeJson(rec), isExpr: true, nonEmptyLit: false });
+      } catch {
+        // Ignore uncanonicalizable fragments; reported separately.
+      }
+      return;
+    }
+    if (Object.hasOwn(rec, '$expr') || Object.hasOwn(rec, '$secretRef')) return;
+    for (const [k, v] of Object.entries(rec)) {
+      collectStaticLeafCanon(v, [...prefix, k], depth + 1, out);
+    }
+    return;
+  }
+  const nonEmptyLit =
+    (typeof value === 'string' && value.trim().length > 0) ||
+    typeof value === 'number' ||
+    typeof value === 'boolean';
+  try {
+    out.set(JSON.stringify(prefix), { path: [...prefix], canon: canonicalizeJson(value), isExpr: false, nonEmptyLit });
+  } catch {
+    // Ignore uncanonicalizable fragments; reported separately.
+  }
+}
+
+function analyzeInlineArrayItemPaths(itemsVal: unknown): { excluded: string[][]; literalOnly: string[][] } {
+  if (!Array.isArray(itemsVal) || itemsVal.length === 0) return { excluded: [], literalOnly: [] };
+  const byPath = new Map<string, { path: string[]; count: number; uniq: Set<string>; hasExpr: boolean; hasLiteral: boolean; allNonEmptyLit: boolean }>();
+  for (const item of itemsVal) {
+    const leaves = new Map<string, { path: string[]; canon: string; isExpr: boolean; nonEmptyLit: boolean }>();
+    collectStaticLeafCanon(item, [], 0, leaves);
+    for (const [key, { path, canon, isExpr, nonEmptyLit }] of leaves) {
+      let slot = byPath.get(key);
+      if (!slot) {
+        slot = { path, count: 0, uniq: new Set(), hasExpr: false, hasLiteral: false, allNonEmptyLit: true };
+        byPath.set(key, slot);
+      }
+      slot.count += 1;
+      slot.uniq.add(canon);
+      if (isExpr) {
+        slot.hasExpr = true;
+      } else {
+        slot.hasLiteral = true;
+        if (!nonEmptyLit) slot.allNonEmptyLit = false;
+      }
+    }
+  }
+  const elemCount = itemsVal.length;
+  const excluded: string[][] = [];
+  const literalOnly: string[][] = [];
+  for (const { path, count, uniq, hasExpr, hasLiteral, allNonEmptyLit } of byPath.values()) {
+    if (!hasExpr) literalOnly.push(path);
+    const mixed = hasExpr && hasLiteral;
+    const missing = count < elemCount;
+    const duplicate = elemCount >= 2 && uniq.size < elemCount;
+    const emptyLit = !hasExpr && !allNonEmptyLit;
+    if (mixed || missing || duplicate || emptyLit) excluded.push(path);
+  }
+  return { excluded, literalOnly };
+}
+
+function itemsOuterIndependent(itemsVal: unknown): boolean {
+  const hasOuterDep = (val: unknown, depth: number): boolean => {
+    if (depth > 12) return true;
+    if (Array.isArray(val)) return val.some(item => hasOuterDep(item, depth + 1));
+    if (val && typeof val === 'object') {
+      const rec = val as Record<string, unknown>;
+      if (typeof rec.$expr === 'string') {
+        try {
+          const parsed = parseKernelExpr(rec.$expr);
+          return parsed.paths.some(p => p[0] === 'loop' || p[0] === 'steps');
+        } catch {
+          return true;
+        }
+      }
+      return Object.values(rec).some(v => hasOuterDep(v, depth + 1));
+    }
+    return false;
+  };
+  return itemsVal !== undefined && !hasOuterDep(itemsVal, 0);
+}
+
+function exprGuaranteesLoopIdentity(
+  parsed: ParsedKernelExpr,
+  requireLoopItem: boolean,
+  excludedItemPaths: readonly (readonly string[])[] = [],
+): boolean {
+  return termGuarantees(parsed.root, segments => {
+    if (segments[0] !== 'loop') return false;
+    if (segments[1] === 'item') {
+      const rest = segments.slice(2);
+      return !excludedItemPaths.some(
+        excl => excl.length <= rest.length && excl.every((seg, idx) => rest[idx] === seg),
+      );
+    }
+    return !requireLoopItem;
+  });
+}
+
+function exprGuaranteesTriggerPaths(
+  parsed: ParsedKernelExpr,
+  varyingPaths: readonly (readonly string[])[],
+): boolean {
+  if (varyingPaths.length === 0) return false;
+  return termGuarantees(parsed.root, segments => {
+    if (segments[0] !== 'trigger') return false;
+    const suffix = segments.slice(1);
+    return varyingPaths.some(
+      prefix => suffix.length >= prefix.length && prefix.every((part, idx) => suffix[idx] === part),
+    );
+  });
+}
+
+function intersectPrefixAware(left: readonly string[][], right: readonly string[][]): string[][] {
+  const out = new Map<string, string[]>();
+  const isPrefix = (a: readonly string[], b: readonly string[]) =>
+    a.length <= b.length && a.every((seg, idx) => seg === b[idx]);
+  for (const p of left) {
+    if (right.some(q => isPrefix(q, p))) out.set(JSON.stringify(p), p);
+  }
+  for (const q of right) {
+    if (left.some(p => isPrefix(p, q))) out.set(JSON.stringify(q), q);
+  }
+  return [...out.values()];
+}
+
+function forwardedTriggerDescendants(
+  term: KernelExprTerm,
+  varyingPaths: readonly (readonly string[])[],
+): string[][] {
+  if (varyingPaths.length === 0) return [];
+  if (term.kind === 'path') {
+    if (term.segments[0] !== 'trigger') return [];
+    const src = term.segments.slice(1);
+    const out = new Map<string, string[]>();
+    for (const p of varyingPaths) {
+      if (p.length <= src.length && p.every((seg, idx) => src[idx] === seg)) {
+        out.set('[]', []);
+      } else if (p.length > src.length && src.every((seg, idx) => p[idx] === seg)) {
+        const tail = p.slice(src.length);
+        out.set(JSON.stringify(tail), tail);
+      }
+    }
+    return [...out.values()];
+  }
+  if (term.kind === 'coalesce') {
+    let acc: string[][] | null = null;
+    for (const arg of term.args) {
+      if (arg.kind === 'literal' && arg.value === null) continue;
+      const nextList = forwardedTriggerDescendants(arg, varyingPaths);
+      acc = acc === null ? nextList : intersectPrefixAware(acc, nextList);
+      if (isAlwaysNonNullTerm(arg)) break;
+    }
+    return acc ?? [];
+  }
+  return [];
+}
+
+function setsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const item of a) if (!b.has(item)) return false;
+  return true;
+}
+
+function extractSubflowCallerLoop(
+  rawInput: unknown,
+  localLoopDepth: number,
+  totalAmbiguous: boolean,
+  callerLoop: CallerLoopContext | undefined,
+  localExcluded: readonly (readonly string[])[] = [],
+  localLiteralOnly: readonly (readonly string[])[] = [],
+  localOuterIndependent = false,
+): CallerLoopContext | undefined {
+  const totalDepth = localLoopDepth + (callerLoop?.depth ?? 0);
+  if (totalDepth === 0 && !totalAmbiguous) return undefined;
+  const varying: string[][] = [];
+  const nestedVarying: string[][] = [];
+  const literalOnlyTriggers: string[][] = [];
+  const callerLit = callerLoop?.literalOnlyTriggerPaths ?? [];
+  const walk = (value: unknown, prefix: string[], depth: number): void => {
+    if (depth > 8) return;
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      if (prefix.length > 0) literalOnlyTriggers.push([...prefix]);
+      return;
+    }
+    const rec = value as Record<string, unknown>;
+    const keys = Object.keys(rec);
+    if (keys.length === 1 && typeof rec.$expr === 'string') {
+      try {
+        const parsed = parseKernelExpr(rec.$expr);
+        const callerPaths = callerLoop
+          ? (callerLoop.depth >= 2 ? callerLoop.nestedVaryingTriggerPaths : callerLoop.varyingTriggerPaths)
+          : undefined;
+        const uniqueLocal = !localOuterIndependent && exprGuaranteesLoopIdentity(parsed, true, localExcluded);
+        const localAny = exprGuaranteesLoopIdentity(parsed, false, localExcluded);
+        let varies1 = false;
+        let variesNested = false;
+        if (localLoopDepth === 0) {
+          varies1 = callerPaths ? exprGuaranteesTriggerPaths(parsed, callerPaths) : false;
+          variesNested = varies1;
+        } else if (!callerPaths) {
+          varies1 = localLoopDepth === 1 ? localAny : uniqueLocal;
+          variesNested = uniqueLocal;
+        } else if (localLoopDepth === 1) {
+          const outerAndInner =
+            exprGuaranteesTriggerPaths(parsed, callerPaths) && localAny;
+          varies1 = uniqueLocal || outerAndInner;
+          variesNested = varies1;
+        } else {
+          varies1 = uniqueLocal;
+          variesNested = uniqueLocal;
+        }
+        if (varies1) varying.push([...prefix]);
+        if (variesNested) nestedVarying.push([...prefix]);
+        if (prefix.length > 0 && !exprGuaranteesDynamicIdentity(parsed, localLiteralOnly, callerLit)) {
+          literalOnlyTriggers.push([...prefix]);
+        }
+        if (localLoopDepth === 0 && callerPaths) {
+          for (const tail of forwardedTriggerDescendants(parsed.root, callerPaths)) {
+            const dest = [...prefix, ...tail];
+            varying.push(dest);
+            nestedVarying.push(dest);
+          }
+        }
+      } catch {
+        // Expression syntax errors are reported by inspect().
+      }
+      return;
+    }
+    if (Object.hasOwn(rec, '$expr') || Object.hasOwn(rec, '$secretRef')) return;
+    for (const [k, child] of Object.entries(rec)) {
+      walk(child, [...prefix, k], depth + 1);
+    }
+  };
+  if (rawInput !== undefined) walk(rawInput, [], 0);
+  return {
+    depth: totalDepth,
+    ambiguousScope: totalAmbiguous,
+    varyingTriggerPaths: varying,
+    nestedVaryingTriggerPaths: nestedVarying,
+    literalOnlyTriggerPaths: literalOnlyTriggers,
+  };
 }
 
 function extractParallelBranchName(entry: unknown): string | null {
@@ -484,11 +836,39 @@ function extractParallelBranchName(entry: unknown): string | null {
   return null;
 }
 
+interface SubflowValidationMemo {
+  expansions: number;
+  readonly cache: Map<string, FlowValidationResult>;
+}
+
+const MAX_SUBFLOW_EXPANSIONS = 64;
+const MAX_SUBFLOW_FINDINGS = 200;
+
+function callerLoopMemoKey(callerLoop: CallerLoopContext | undefined): string {
+  if (!callerLoop) return 'null';
+  const sortPaths = (paths: readonly (readonly string[])[]): string[] =>
+    paths.map(p => JSON.stringify(p)).sort();
+  return JSON.stringify([
+    callerLoop.depth,
+    callerLoop.ambiguousScope,
+    sortPaths(callerLoop.varyingTriggerPaths),
+    sortPaths(callerLoop.nestedVaryingTriggerPaths),
+    sortPaths(callerLoop.literalOnlyTriggerPaths ?? []),
+  ]);
+}
+
 export class PureTsFlowValidator implements FlowValidatorPort {
   constructor(private readonly options: PureTsValidatorOptions = {}) {}
 
-  validateFlow(definition: unknown, depth = 0): FlowValidationResult {
+  validateFlow(
+    definition: unknown,
+    depth = 0,
+    callerLoop?: CallerLoopContext,
+    memo?: SubflowValidationMemo,
+  ): FlowValidationResult {
+    const activeMemo: SubflowValidationMemo = memo ?? { expansions: 0, cache: new Map() };
     const findings: FlowValidationFinding[] = [];
+    let forcedInvalid = false;
     const add = (rule: string, path: string, message: string, severity: 'error' | 'warning' = 'error'): void => { findings.push({ rule, severity, path, message }); };
     try { canonicalizeJson(definition); } catch (e) { add('R10_NO_RAW_SECRETS', '$', e instanceof Error ? e.message : 'Invalid JSON'); return { ok: false, findings }; }
     for (const f of scanRawSecrets(definition)) add('R10_NO_RAW_SECRETS', f.path, f.message);
@@ -503,11 +883,19 @@ export class PureTsFlowValidator implements FlowValidatorPort {
     const expandedEdges = [...original.edges];
     const nodeSchema = z.object({ id, type: z.enum(nodeTypes) }).passthrough();
     const edgeSchema = z.object({ from: id, port: z.string().min(1).max(64), to: id }).strict();
+    const legacyCompat = this.options.legacyHttpCompat === true;
+    let graphSizeExceeded = !legacyCompat && expandedNodes.length > 200;
     const expandBody = (node: typeof original.nodes[number], path: string): void => {
-      if (node.type !== 'for_each' || node.body === undefined) return;
+      if (graphSizeExceeded || node.type !== 'for_each' || node.body === undefined) return;
       let children: unknown[]; let rawEdges: unknown[]; let entry: unknown;
       if (Array.isArray(node.body)) {
-        children = node.body; rawEdges = []; entry = (children[0] as { id?: unknown } | undefined)?.id;
+        children = node.body;
+        if (!legacyCompat && expandedNodes.length + children.length > 200) {
+          add('GRAPH_SIZE', path, 'Too many nodes including loop bodies (max 200).');
+          graphSizeExceeded = true;
+          return;
+        }
+        rawEdges = []; entry = (children[0] as { id?: unknown } | undefined)?.id;
         for (let i = 1; i < children.length; i++) rawEdges.push({ from: (children[i - 1] as { id?: unknown })?.id, port: 'out', to: (children[i] as { id?: unknown })?.id });
       } else if (
         node.body &&
@@ -518,6 +906,11 @@ export class PureTsFlowValidator implements FlowValidatorPort {
       ) {
         const body = node.body as { nodes: unknown[]; edges?: unknown[]; entry?: unknown };
         children = body.nodes;
+        if (!legacyCompat && expandedNodes.length + children.length > 200) {
+          add('GRAPH_SIZE', path, 'Too many nodes including loop bodies (max 200).');
+          graphSizeExceeded = true;
+          return;
+        }
         if (body.edges === undefined) {
           rawEdges = [];
           for (let i = 1; i < children.length; i++) {
@@ -532,22 +925,42 @@ export class PureTsFlowValidator implements FlowValidatorPort {
         }
         entry = body.entry === undefined ? (children[0] as { id?: unknown } | undefined)?.id : body.entry;
       } else { add('R01_GRAPH_IDS_AND_PORTS', path, 'Invalid inline loop body'); return; }
+      const childIds = new Set<string>();
       const childrenParsed = children.map((child, i) => {
         const parsedChild = nodeSchema.safeParse(child);
         if (!parsedChild.success) { add('R01_GRAPH_IDS_AND_PORTS', `${path}.nodes.${i}`, 'Invalid inline node'); return null; }
+        childIds.add(parsedChild.data.id);
         return parsedChild.data;
       });
-      if (children.length && (typeof entry !== 'string' || !childrenParsed.some(child => child?.id === entry))) add('R01_GRAPH_IDS_AND_PORTS', path, 'Invalid inline entry');
+      if (children.length && (typeof entry !== 'string' || !childIds.has(entry))) add('R01_GRAPH_IDS_AND_PORTS', path, 'Invalid inline entry');
       else if (typeof entry === 'string') expandedEdges.push({ from: node.id, port: 'item', to: entry });
       for (const [i, edge] of rawEdges.entries()) {
         const parsedEdge = edgeSchema.safeParse(edge);
         if (!parsedEdge.success) add('R01_GRAPH_IDS_AND_PORTS', `${path}.edges.${i}`, 'Invalid inline edge');
-        else if (!childrenParsed.some(child => child?.id === parsedEdge.data.from) || !childrenParsed.some(child => child?.id === parsedEdge.data.to)) add('R01_GRAPH_IDS_AND_PORTS', `${path}.edges.${i}`, 'Edge endpoint outside inline body');
+        else if (!childIds.has(parsedEdge.data.from) || !childIds.has(parsedEdge.data.to)) add('R01_GRAPH_IDS_AND_PORTS', `${path}.edges.${i}`, 'Edge endpoint outside inline body');
         else expandedEdges.push(parsedEdge.data);
       }
-      for (const [i, child] of childrenParsed.entries()) if (child) { expandedNodes.push(child); expandBody(child, `${path}.nodes.${i}.body`); }
+      for (const [i, child] of childrenParsed.entries()) {
+        if (graphSizeExceeded) return;
+        if (child) {
+          expandedNodes.push(child);
+          if (!legacyCompat && expandedNodes.length > 200) {
+            add('GRAPH_SIZE', `${path}.nodes.${i}`, 'Too many nodes including loop bodies (max 200).');
+            graphSizeExceeded = true;
+            return;
+          }
+          expandBody(child, `${path}.nodes.${i}.body`);
+        }
+      }
     };
-    for (const [i, node] of original.nodes.entries()) expandBody(node, `$.nodes.${i}.body`);
+    for (const [i, node] of original.nodes.entries()) {
+      expandBody(node, `$.nodes.${i}.body`);
+      if (graphSizeExceeded) return { ok: false, findings };
+    }
+    if (!legacyCompat && expandedNodes.length > 200) {
+      add('GRAPH_SIZE', '$.nodes', 'Too many nodes including loop bodies (max 200).');
+      return { ok: false, findings };
+    }
     const flow = { ...original, nodes: expandedNodes, edges: expandedEdges };
     const nodes = new Map(flow.nodes.map(n => [n.id, n]));
     const ids = new Set<string>([flow.trigger.id]);
@@ -716,6 +1129,46 @@ export class PureTsFlowValidator implements FlowValidatorPort {
     };
     const isSafeIntInRange = (v: unknown, min: number, max: number): boolean =>
       typeof v === 'number' && Number.isSafeInteger(v) && !Object.is(v, -0) && v >= min && v <= max;
+    const isValidConnectSecretKey = (key: string): boolean =>
+      key.length >= 1 &&
+      key.length <= 128 &&
+      /^[A-Za-z][A-Za-z0-9._/-]{0,127}$/.test(key) &&
+      !key.includes('..') &&
+      !key.startsWith('/') &&
+      !key.endsWith('/') &&
+      !key.includes('//');
+    const activeToolSchemas =
+      this.options.toolSchemasByProfile !== undefined
+        ? (this.options.toolSchemasByProfile.get(flow.tenant.connectProfileSlug) ??
+          (this.options.requireLiveReadOnlyVerification ? new Map<string, ToolSchemaPinDescriptor>() : this.options.toolSchemas))
+        : this.options.toolSchemas;
+    const profileDiscoveryIncomplete =
+      this.options.incompleteDiscoveryProfiles?.has(flow.tenant.connectProfileSlug) === true;
+    const checkConnectSecretHeaders = (headersObj: Record<string, unknown>, basePath: string): void => {
+      for (const [hk, hv] of Object.entries(headersObj)) {
+        if (hv && typeof hv === 'object' && !Array.isArray(hv) && typeof (hv as Record<string, unknown>).$secretRef === 'string') {
+          const ref = (hv as Record<string, unknown>).$secretRef as string;
+          if (!ref.startsWith('connect:')) continue;
+          const tail = ref.slice('connect:'.length);
+          if (tail.length > 161) {
+            add('INVALID_SECRET_REF', `${basePath}.${hk}`, 'Connect secretRef path must be at most 161 characters.');
+            continue;
+          }
+          const slash = tail.indexOf('/');
+          if (slash <= 0) {
+            add('FORBIDDEN_SECRET_PROFILE', `${basePath}.${hk}`, 'Connect secretRef must use connect:<profile>/<key> matching tenant.connectProfileSlug.');
+            continue;
+          }
+          const profile = tail.slice(0, slash);
+          const key = tail.slice(slash + 1);
+          if (profile !== flow.tenant.connectProfileSlug) {
+            add('FORBIDDEN_SECRET_PROFILE', `${basePath}.${hk}`, 'Connect secretRef profile must match tenant.connectProfileSlug.');
+          } else if (!isValidConnectSecretKey(key)) {
+            add('INVALID_SECRET_REF', `${basePath}.${hk}`, 'Connect secretRef key must be 1..=128 safe path characters starting with an ASCII letter.');
+          }
+        }
+      }
+    };
     if (flow.trigger.type === 'poll') {
       const trig = flow.trigger as Record<string, unknown>;
       const hasCron = trig.cron !== undefined;
@@ -753,10 +1206,14 @@ export class PureTsFlowValidator implements FlowValidatorPort {
           if (src.sideEffects !== undefined && src.sideEffects !== 'none') {
             add('INVALID_POLL_TRIGGER', '$.trigger.source.sideEffects', 'Poll sources must be read-only (sideEffects: none).');
           }
-          if (typeof src.tool === 'string' && this.options.toolSchemas) {
-            const desc = this.options.toolSchemas.get(src.tool);
+          if (typeof src.tool === 'string' && activeToolSchemas) {
+            const desc = activeToolSchemas.get(src.tool);
             if (!desc) {
-              add('UNKNOWN_TOOL', '$.trigger.source.tool', 'Connect poll source must reference a known trusted read-only tool.');
+              if (profileDiscoveryIncomplete) {
+                add('CONNECT_DISCOVERY_INCOMPLETE', '$.trigger.source.tool', 'Live Connect tool discovery was truncated or skipped tools; cannot verify poll tool classification.');
+              } else {
+                add('UNKNOWN_TOOL', '$.trigger.source.tool', 'Connect poll source must reference a known trusted read-only tool.');
+              }
             } else {
               if (desc.readOnly !== true) {
                 add('INVALID_POLL_TRIGGER', '$.trigger.source.tool', 'Connect poll source must reference a tool with trusted readOnly metadata.');
@@ -849,9 +1306,11 @@ export class PureTsFlowValidator implements FlowValidatorPort {
               });
             if (!validHeaders) {
               add('INVALID_POLL_TRIGGER', '$.trigger.source.headers', 'HTTP poll headers must map unique safe header names to strings or $secretRef objects.');
+            } else {
+              checkConnectSecretHeaders(src.headers as Record<string, unknown>, '$.trigger.source.headers');
             }
           }
-          if (src.cursorQueryParam !== undefined && (typeof src.cursorQueryParam !== 'string' || !/^[A-Za-z0-9_.-]{1,64}$/.test(src.cursorQueryParam))) {
+          if (src.cursorQueryParam !== undefined && (typeof src.cursorQueryParam !== 'string' || !/^[A-Za-z0-9_.\[\]-]{1,64}$/.test(src.cursorQueryParam))) {
             add('INVALID_POLL_TRIGGER', '$.trigger.source.cursorQueryParam', 'cursorQueryParam must be a safe query parameter name.');
           }
         } else {
@@ -873,7 +1332,7 @@ export class PureTsFlowValidator implements FlowValidatorPort {
             add('INVALID_POLL_TRIGGER', '$.trigger.source.cursorParam', 'cursorPath requires source.cursorParam on connect_tool polls.');
           } else if (
             src.kind === 'http_request' &&
-            (typeof src.cursorQueryParam !== 'string' || !/^[A-Za-z0-9_.-]{1,64}$/.test(src.cursorQueryParam))
+            (typeof src.cursorQueryParam !== 'string' || !/^[A-Za-z0-9_.\[\]-]{1,64}$/.test(src.cursorQueryParam))
           ) {
             add('INVALID_POLL_TRIGGER', '$.trigger.source.cursorQueryParam', 'cursorPath requires source.cursorQueryParam on http_request polls.');
           }
@@ -955,6 +1414,90 @@ export class PureTsFlowValidator implements FlowValidatorPort {
         add('INVALID_CHAT_TRIGGER', '$.trigger.maxMessageBytes', 'maxMessageBytes must be an integer between 64 and 65536.');
       }
     }
+    const loopIncomingEdges = new Map<string, Array<{ from: string; port: string }>>();
+    for (const edge of flow.edges) {
+      if (!ids.has(edge.from) || !nodes.has(edge.to)) continue;
+      const list = loopIncomingEdges.get(edge.to) ?? [];
+      list.push({ from: edge.from, port: edge.port });
+      loopIncomingEdges.set(edge.to, list);
+    }
+    const guaranteedLoopBindings = new Map<string, Set<string>>([[flow.trigger.id, new Set()]]);
+    const possibleLoopBindings = new Map<string, Set<string>>([[flow.trigger.id, new Set()]]);
+    const loopDepthByNodeId = new Map<string, number>([[flow.trigger.id, 0]]);
+    const ambiguousLoopByNodeId = new Map<string, boolean>([[flow.trigger.id, false]]);
+    const excludedLoopPathsByNodeId = new Map<string, Map<string, string[]>>([[flow.trigger.id, new Map()]]);
+    const literalOnlyLoopPathsByNodeId = new Map<string, Map<string, string[]>>([[flow.trigger.id, new Map()]]);
+    const outerIndependentLoopByNodeId = new Map<string, boolean>([[flow.trigger.id, false]]);
+    const mergeExcludedPaths = (target: Map<string, string[]>, paths: Iterable<readonly string[]>) => {
+      for (const p of paths) target.set(JSON.stringify(p), [...p]);
+    };
+    {
+      const indeg = new Map<string, number>([[flow.trigger.id, 0]]);
+      const adj = new Map<string, string[]>();
+      for (const n of flow.nodes) indeg.set(n.id, 0);
+      for (const edge of flow.edges) {
+        if (!ids.has(edge.from) || !nodes.has(edge.to)) continue;
+        indeg.set(edge.to, (indeg.get(edge.to) ?? 0) + 1);
+        const list = adj.get(edge.from) ?? [];
+        list.push(edge.to);
+        adj.set(edge.from, list);
+      }
+      const topoQueue: string[] = [];
+      for (const [idKey, deg] of indeg) if (deg === 0) topoQueue.push(idKey);
+      while (topoQueue.length > 0) {
+        const cur = topoQueue.shift()!;
+        if (cur !== flow.trigger.id) {
+          const preds = (loopIncomingEdges.get(cur) ?? []).filter(e => guaranteedLoopBindings.has(e.from));
+          let guaranteed: Set<string> | null = null;
+          const possible = new Set<string>();
+          const curExcluded = new Map<string, string[]>();
+          const curLiteralOnly = new Map<string, string[]>();
+          let curOuterIndependent = false;
+          let predAmbiguous = false;
+          for (const edge of preds) {
+            if (ambiguousLoopByNodeId.get(edge.from)) predAmbiguous = true;
+            const nextGuaranteed = new Set(guaranteedLoopBindings.get(edge.from)!);
+            const nextPossible = new Set(possibleLoopBindings.get(edge.from)!);
+            if (edge.port === 'item' && nodes.get(edge.from)?.type === 'for_each') {
+              const srcDepth = (loopDepthByNodeId.get(edge.from) ?? 0) + (callerLoop ? 1 : 0);
+              nextGuaranteed.add(edge.from);
+              nextPossible.add(edge.from);
+              const analysis = analyzeInlineArrayItemPaths(nodes.get(edge.from)?.items);
+              mergeExcludedPaths(curExcluded, analysis.excluded);
+              mergeExcludedPaths(curLiteralOnly, analysis.literalOnly);
+              if (outerIndependentLoopByNodeId.get(edge.from) || (srcDepth >= 1 && itemsOuterIndependent(nodes.get(edge.from)?.items))) {
+                curOuterIndependent = true;
+              }
+            } else {
+              mergeExcludedPaths(curExcluded, (excludedLoopPathsByNodeId.get(edge.from) ?? new Map()).values());
+              mergeExcludedPaths(curLiteralOnly, (literalOnlyLoopPathsByNodeId.get(edge.from) ?? new Map()).values());
+              if (outerIndependentLoopByNodeId.get(edge.from)) curOuterIndependent = true;
+            }
+            for (const item of nextPossible) possible.add(item);
+            if (guaranteed === null) {
+              guaranteed = nextGuaranteed;
+            } else {
+              for (const item of [...guaranteed]) {
+                if (!nextGuaranteed.has(item)) guaranteed.delete(item);
+              }
+            }
+          }
+          const finalGuaranteed = guaranteed ?? new Set<string>();
+          guaranteedLoopBindings.set(cur, finalGuaranteed);
+          possibleLoopBindings.set(cur, possible);
+          loopDepthByNodeId.set(cur, possible.size);
+          ambiguousLoopByNodeId.set(cur, predAmbiguous || !setsEqual(possible, finalGuaranteed));
+          excludedLoopPathsByNodeId.set(cur, curExcluded);
+          literalOnlyLoopPathsByNodeId.set(cur, curLiteralOnly);
+          outerIndependentLoopByNodeId.set(cur, curOuterIndependent);
+        }
+        for (const nxt of adj.get(cur) ?? []) {
+          const rem = (indeg.get(nxt) ?? 1) - 1;
+          indeg.set(nxt, rem);
+          if (rem === 0) topoQueue.push(nxt);
+        }
+      }
+    }
     for (const [i, n] of flow.nodes.entries()) {
       const path = `$.nodes.${i}`;
       const inLoop = flow.nodes.filter(loop => loop.type === 'for_each').some(loop => {
@@ -967,17 +1510,133 @@ export class PureTsFlowValidator implements FlowValidatorPort {
         }
         return !seen.has(n.id);
       });
+      const nodeLocalLoopDepth = loopDepthByNodeId.get(n.id) ?? 0;
+      const nodeAmbiguousLocal = ambiguousLoopByNodeId.get(n.id) === true;
+      const nodeTotalAmbiguous = nodeAmbiguousLocal || callerLoop?.ambiguousScope === true;
       if (n.type === 'for_each' && n.body !== undefined) { const { body: _body, ...rest } = n; inspect(rest, path, n.id, inLoop); }
-      else if (n.type === 'subflow' && n.definition !== undefined) {
+      else if (n.type === 'subflow') {
         const { definition: childDef, ...rest } = n;
         inspect(rest, path, n.id, inLoop);
-        if (depth >= MAX_SUBFLOW_DEPTH) {
-          add('SUBFLOW_DEPTH', `${path}.definition`, 'Embedded subflow nesting limit exceeded');
-        } else {
-          const childResult = this.validateFlow(childDef, depth + 1);
-          for (const f of childResult.findings) {
-            const suffix = f.path.startsWith('$.') ? f.path.slice(2) : f.path === '$' ? '' : f.path;
-            add(f.rule, suffix ? `${path}.definition.${suffix}` : `${path}.definition`, f.message, f.severity);
+        const childCallerLoop = extractSubflowCallerLoop(
+          n.input,
+          nodeLocalLoopDepth,
+          nodeTotalAmbiguous,
+          callerLoop,
+          [...(excludedLoopPathsByNodeId.get(n.id)?.values() ?? [])],
+          [...(literalOnlyLoopPathsByNodeId.get(n.id)?.values() ?? [])],
+          outerIndependentLoopByNodeId.get(n.id) === true,
+        );
+        if (childDef !== undefined) {
+          if (depth >= MAX_SUBFLOW_DEPTH) {
+            add('SUBFLOW_DEPTH', `${path}.definition`, 'Embedded subflow nesting limit exceeded');
+          } else if (!legacyCompat && activeMemo.expansions >= MAX_SUBFLOW_EXPANSIONS) {
+            add('SUBFLOW_DEPTH', `${path}.definition`, 'Subflow validation expansion limit exceeded.');
+          } else {
+            if (
+              this.options.strict &&
+              !legacyCompat &&
+              childDef &&
+              typeof childDef === 'object' &&
+              !Array.isArray(childDef) &&
+              (childDef as Record<string, unknown>).tenant &&
+              typeof (childDef as Record<string, unknown>).tenant === 'object' &&
+              !Array.isArray((childDef as Record<string, unknown>).tenant) &&
+              typeof ((childDef as Record<string, unknown>).tenant as Record<string, unknown>).connectProfileSlug === 'string' &&
+              ((childDef as Record<string, unknown>).tenant as Record<string, unknown>).connectProfileSlug !== flow.tenant.connectProfileSlug
+            ) {
+              add('TENANT_MISMATCH', `${path}.definition.tenant.connectProfileSlug`, 'Embedded subflow connectProfileSlug must match the parent flow.');
+            }
+            activeMemo.expansions += 1;
+            const childResult = this.validateFlow(childDef, depth + 1, childCallerLoop, activeMemo);
+            if (!childResult.ok) forcedInvalid = true;
+            let pushedChildError = false;
+            for (const f of childResult.findings) {
+              if (findings.length >= MAX_SUBFLOW_FINDINGS) break;
+              const suffix = f.path.startsWith('$.') ? f.path.slice(2) : f.path === '$' ? '' : f.path;
+              add(f.rule, suffix ? `${path}.definition.${suffix}` : `${path}.definition`, f.message, f.severity);
+              if (f.severity === 'error') pushedChildError = true;
+            }
+            if (!childResult.ok && !pushedChildError) {
+              const firstErr = childResult.findings.find(f => f.severity === 'error');
+              const suffix = firstErr
+                ? (firstErr.path.startsWith('$.') ? firstErr.path.slice(2) : firstErr.path === '$' ? '' : firstErr.path)
+                : '';
+              add(
+                firstErr?.rule ?? 'SUBFLOW_INVALID',
+                suffix ? `${path}.definition.${suffix}` : `${path}.definition`,
+                firstErr?.message ?? 'Embedded subflow failed validation.',
+                'error',
+              );
+            }
+          }
+        } else if (this.options.externalSubflows !== undefined) {
+          const subSlug =
+            typeof n.flowSlug === 'string' && n.flowSlug.trim()
+              ? n.flowSlug.trim()
+              : typeof n.slug === 'string' && n.slug.trim()
+                ? n.slug.trim()
+                : null;
+          const subVersionId =
+            typeof n.flowVersionId === 'string' && n.flowVersionId.trim() ? n.flowVersionId.trim() : null;
+          if (!subSlug || !subVersionId) {
+            add('INVALID_SUBFLOW', path, 'External subflow requires flowSlug and flowVersionId.');
+          } else {
+            const pinKey = `${subSlug}:${subVersionId}`;
+            const snapshot = Object.hasOwn(this.options.externalSubflows, pinKey)
+              ? this.options.externalSubflows[pinKey]
+              : undefined;
+            if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
+              add('SUBFLOW_NOT_FOUND', path, `Referenced subflow "${pinKey}" was not found.`);
+            } else if (depth >= MAX_SUBFLOW_DEPTH) {
+              add('SUBFLOW_DEPTH', path, 'External subflow nesting limit exceeded.');
+            } else {
+              const childTenant = (snapshot as Record<string, unknown>).tenant;
+              const childProfile =
+                childTenant && typeof childTenant === 'object' && !Array.isArray(childTenant)
+                  ? (childTenant as Record<string, unknown>).connectProfileSlug
+                  : undefined;
+              if (this.options.strict && typeof childProfile === 'string' && childProfile !== flow.tenant.connectProfileSlug) {
+                add(
+                  'TENANT_MISMATCH',
+                  `${path}.tenant.connectProfileSlug`,
+                  'External subflow connectProfileSlug must match the parent flow.',
+                );
+              }
+              const memoKey = `${pinKey}\0${depth + 1}\0${callerLoopMemoKey(childCallerLoop)}`;
+              let childResult = activeMemo.cache.get(memoKey);
+              if (!childResult) {
+                if (activeMemo.expansions >= MAX_SUBFLOW_EXPANSIONS) {
+                  add('SUBFLOW_DEPTH', path, 'Subflow validation expansion limit exceeded.');
+                  childResult = undefined;
+                } else {
+                  activeMemo.expansions += 1;
+                  childResult = this.validateFlow(snapshot, depth + 1, childCallerLoop, activeMemo);
+                  activeMemo.cache.set(memoKey, childResult);
+                }
+              }
+              if (childResult) {
+                if (!childResult.ok) forcedInvalid = true;
+                let pushedChildError = false;
+                for (const f of childResult.findings) {
+                  if (findings.length >= MAX_SUBFLOW_FINDINGS) break;
+                  const suffix = f.path.startsWith('$.') ? f.path.slice(2) : f.path === '$' ? '' : f.path;
+                  add(f.rule, suffix ? `${path}.subflow.${suffix}` : `${path}.subflow`, f.message, f.severity);
+                  if (f.severity === 'error') pushedChildError = true;
+                }
+                if (!childResult.ok && !pushedChildError) {
+                  const firstErr = childResult.findings.find(f => f.severity === 'error');
+                  const suffix = firstErr
+                    ? (firstErr.path.startsWith('$.') ? firstErr.path.slice(2) : firstErr.path === '$' ? '' : firstErr.path)
+                    : '';
+                  add(
+                    firstErr?.rule ?? 'SUBFLOW_INVALID',
+                    suffix ? `${path}.subflow.${suffix}` : `${path}.subflow`,
+                    firstErr?.message ?? 'External subflow failed validation.',
+                    'error',
+                  );
+                }
+              }
+            }
           }
         }
       }
@@ -1043,27 +1702,290 @@ export class PureTsFlowValidator implements FlowValidatorPort {
       }
       else inspect(n, path, n.id, inLoop);
       for (const key of ['condition', 'filter']) if (n[key] !== undefined && !(key === 'condition' && n[key] !== null && typeof n[key] === 'object' && '$expr' in n[key]) && !validateFilterAst(n[key])) add('R04_FILTER_AST', `${path}.${key}`, 'Invalid filter');
-      if (n.sideEffects === 'non_idempotent' && !(typeof n.idempotencyKey === 'string' && n.idempotencyKey.trim()) && !(n.idempotencyKey && typeof n.idempotencyKey === 'object' && '$expr' in n.idempotencyKey && typeof n.idempotencyKey.$expr === 'string' && n.idempotencyKey.$expr.trim())) add('R05_NON_IDEMPOTENT_KEY', path, 'Non-idempotent node requires idempotencyKey');
+      const legacyHttpCompat = this.options.legacyHttpCompat === true;
+      if (this.options.strict && !legacyHttpCompat) {
+        if (n.sideEffects === null) {
+          add('INVALID_SIDE_EFFECTS', `${path}.sideEffects`, 'sideEffects cannot be null.');
+        } else if (
+          n.sideEffects !== undefined &&
+          n.sideEffects !== 'none' &&
+          n.sideEffects !== 'idempotent' &&
+          n.sideEffects !== 'non_idempotent'
+        ) {
+          add('INVALID_SIDE_EFFECTS', `${path}.sideEffects`, 'sideEffects must be none, idempotent, or non_idempotent.');
+        }
+        if (n.type === 'connect_tool' && n.sideEffects === undefined) {
+          add('MISSING_SIDE_EFFECTS', path, 'Connect tools require explicit sideEffects.');
+        }
+      }
+      const hasSuppliedKey = n.idempotencyKey !== undefined;
+      const suppliedKeyIsString = typeof n.idempotencyKey === 'string';
+      const suppliedKeyIsExprObj =
+        n.idempotencyKey !== null &&
+        typeof n.idempotencyKey === 'object' &&
+        !Array.isArray(n.idempotencyKey) &&
+        Object.keys(n.idempotencyKey as Record<string, unknown>).length === 1 &&
+        typeof (n.idempotencyKey as Record<string, unknown>).$expr === 'string';
+      const suppliedKeyReprValid = !hasSuppliedKey || suppliedKeyIsString || suppliedKeyIsExprObj;
+      if (!legacyHttpCompat && !suppliedKeyReprValid) {
+        add(
+          'INVALID_IDEMPOTENCY_KEY',
+          `${path}.idempotencyKey`,
+          'idempotencyKey must be a string or a {$expr: string} object.',
+        );
+      }
+      if (
+        this.options.strict &&
+        !legacyHttpCompat &&
+        n.type === 'http_request' &&
+        hasSuppliedKey &&
+        suppliedKeyReprValid &&
+        n.headers &&
+        typeof n.headers === 'object' &&
+        !Array.isArray(n.headers)
+      ) {
+        let keyCanon: string | null = null;
+        try {
+          keyCanon = canonicalizeJson(n.idempotencyKey);
+        } catch {
+          keyCanon = null;
+        }
+        if (keyCanon !== null) {
+          for (const [headerName, headerVal] of Object.entries(n.headers as Record<string, unknown>)) {
+            if (headerName.toLowerCase() !== 'idempotency-key') continue;
+            let same = false;
+            try {
+              same = canonicalizeJson(headerVal) === keyCanon;
+            } catch {
+              same = false;
+            }
+            if (!same) {
+              add(
+                'INVALID_IDEMPOTENCY_KEY',
+                `${path}.headers.${headerName}`,
+                'Explicit Idempotency-Key header conflicts with idempotencyKey; remove the header or match idempotencyKey.',
+              );
+            }
+          }
+        }
+      }
+      const isLiteralReadOnlyHttp = typeof n.method === 'string' && /^(?:GET|HEAD|OPTIONS)$/i.test(n.method);
+      const nodeNeedsDynamicKey =
+        n.sideEffects === 'non_idempotent' ||
+        n.type === 'cli' ||
+        (n.type === 'http_request' &&
+          !isLiteralReadOnlyHttp &&
+          !(n.sideEffects === 'idempotent' && typeof n.method === 'string' && /^(?:PUT|DELETE)$/i.test(n.method)));
+      if (this.options.strict && !legacyHttpCompat && nodeNeedsDynamicKey) {
+        const keyObj = n.idempotencyKey;
+        if (keyObj === undefined) {
+          add(
+            n.type === 'http_request' ? 'MISSING_IDEMPOTENCY_KEY' : 'R05_NON_IDEMPOTENT_KEY',
+            path,
+            'Non-idempotent actions require a dynamic $expr idempotencyKey.',
+          );
+        } else if (suppliedKeyReprValid) {
+          let dynamicExpr = false;
+          let parsedKey: ParsedKernelExpr | null = null;
+          if (suppliedKeyIsExprObj) {
+            try {
+              parsedKey = parseKernelExpr((keyObj as Record<string, unknown>).$expr as string);
+              dynamicExpr = parsedKey.paths.some(p => p[0] === 'trigger' || p[0] === 'steps' || p[0] === 'loop');
+            } catch {
+              dynamicExpr = false;
+              parsedKey = null;
+            }
+          }
+          if (!dynamicExpr || !parsedKey) {
+            add('INVALID_IDEMPOTENCY_KEY', path, 'Expected an idempotencyKey $expr using trigger, steps, or loop data.');
+          } else if (n.type === 'http_request' && !legacyHttpCompat) {
+            const nodeLiteralOnly = [...(literalOnlyLoopPathsByNodeId.get(n.id)?.values() ?? [])];
+            const nodeOuterIndependent = outerIndependentLoopByNodeId.get(n.id) === true;
+            const callerLiteralOnly = callerLoop?.literalOnlyTriggerPaths ?? [];
+            if (isStaticallyNonStringTerm(parsedKey.root) || !exprGuaranteesDynamicIdentity(parsedKey, nodeLiteralOnly, callerLiteralOnly)) {
+              add(
+                'INVALID_IDEMPOTENCY_KEY',
+                `${path}.idempotencyKey`,
+                "idempotencyKey must evaluate to a non-empty string with dynamic identity (such as concat(trigger.event_id, ':', loop.index)).",
+              );
+            } else if (nodeTotalAmbiguous) {
+              add(
+                'AMBIGUOUS_LOOP_SCOPE',
+                `${path}.idempotencyKey`,
+                'Non-idempotent HTTP write cannot be shared across both loop-item and post-loop/non-loop paths; split into separate nodes.',
+              );
+            } else if (callerLoop) {
+              const callerPaths =
+                callerLoop.depth >= 2 ? callerLoop.nestedVaryingTriggerPaths : callerLoop.varyingTriggerPaths;
+              if (nodeLocalLoopDepth === 0) {
+                if (!exprGuaranteesTriggerPaths(parsedKey, callerPaths)) {
+                  add(
+                    callerLoop.depth >= 2 ? 'NESTED_LOOP_IDEMPOTENCY_KEY' : 'LOOP_INVARIANT_IDEMPOTENCY_KEY',
+                    `${path}.idempotencyKey`,
+                    callerLoop.depth >= 2
+                      ? "Non-idempotent HTTP write in a subflow invoked from nested loops must include a per-item trigger input bound by the caller (such as concat(trigger.itemId, ':', 'write'))."
+                      : "Non-idempotent HTTP write in a subflow invoked inside a loop must include a loop-varying trigger input bound by the caller (such as concat(trigger.itemId, ':', 'write')).",
+                  );
+                }
+              } else {
+                const nodeExcluded = [...(excludedLoopPathsByNodeId.get(n.id)?.values() ?? [])];
+                const hasUniqueInner = !nodeOuterIndependent && exprGuaranteesLoopIdentity(parsedKey, true, nodeExcluded);
+                const hasOuterAndInner =
+                  nodeLocalLoopDepth === 1 &&
+                  exprGuaranteesTriggerPaths(parsedKey, callerPaths) &&
+                  exprGuaranteesLoopIdentity(parsedKey, false, nodeExcluded);
+                if (!hasUniqueInner && !hasOuterAndInner) {
+                  add(
+                    'NESTED_LOOP_IDEMPOTENCY_KEY',
+                    `${path}.idempotencyKey`,
+                    "Non-idempotent HTTP write inside nested loop/subflow scopes must include a globally unique per-item field (such as concat(trigger.event_id, ':', loop.item.id)) or both a caller loop-varying input and loop.index.",
+                  );
+                }
+              }
+            } else if (nodeLocalLoopDepth === 1) {
+              const nodeExcluded = [...(excludedLoopPathsByNodeId.get(n.id)?.values() ?? [])];
+              if (!exprGuaranteesLoopIdentity(parsedKey, false, nodeExcluded)) {
+                add(
+                  'LOOP_INVARIANT_IDEMPOTENCY_KEY',
+                  `${path}.idempotencyKey`,
+                  "Non-idempotent HTTP write inside a for_each loop must include per-item identity (such as concat(trigger.event_id, ':', loop.item.id) or concat(trigger.event_id, ':', loop.index)) in idempotencyKey.",
+                );
+              }
+            } else if (
+              nodeLocalLoopDepth >= 2 &&
+              (nodeOuterIndependent ||
+                !exprGuaranteesLoopIdentity(parsedKey, true, [...(excludedLoopPathsByNodeId.get(n.id)?.values() ?? [])]))
+            ) {
+              add(
+                'NESTED_LOOP_IDEMPOTENCY_KEY',
+                `${path}.idempotencyKey`,
+                "Non-idempotent HTTP write inside nested for_each loops must include a globally unique per-item field (such as concat(trigger.event_id, ':', loop.item.id)) because inner loop.index resets per outer iteration.",
+              );
+            }
+          }
+        }
+      } else if (n.sideEffects === 'non_idempotent' && !(typeof n.idempotencyKey === 'string' && n.idempotencyKey.trim()) && !(suppliedKeyIsExprObj && ((n.idempotencyKey as Record<string, unknown>).$expr as string).trim())) {
+        add('R05_NON_IDEMPOTENT_KEY', path, 'Non-idempotent node requires idempotencyKey');
+      }
       if ((n.type === 'query' || n.type === 'refresh_entity') && ((n.sideEffects !== undefined && n.sideEffects !== 'none') || typeof n.tool !== 'string' || !n.tool.trim() || typeof n.schemaHash !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(n.schemaHash) || ['args', 'params', 'query', 'input'].filter(key => n[key] !== undefined).length > 1)) add('R06_CONNECT_TOOL_SCHEMA_PIN', path, 'Read-only tool requires a tool name, schema pin, and at most one argument source');
-      if (n.type === 'connect_tool' && (typeof n.schemaHash !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(n.schemaHash) || !n.args || typeof n.args !== 'object' || Array.isArray(n.args))) add('R06_CONNECT_TOOL_SCHEMA_PIN', path, 'Connect tool requires a schema pin and object arguments');
+      if (n.type === 'connect_tool' && (typeof n.tool !== 'string' || !n.tool.trim() || typeof n.schemaHash !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(n.schemaHash) || !n.args || typeof n.args !== 'object' || Array.isArray(n.args))) add('R06_CONNECT_TOOL_SCHEMA_PIN', path, 'Connect tool requires a tool name, schema pin, and object arguments');
       if (
         (n.type === 'connect_tool' || n.type === 'query' || n.type === 'refresh_entity') &&
         typeof n.tool === 'string' &&
-        this.options.toolSchemas?.has(n.tool)
+        n.tool.trim() &&
+        activeToolSchemas
       ) {
-        const desc = this.options.toolSchemas.get(n.tool)!;
-        if (typeof n.schemaHash === 'string' && n.schemaHash !== desc.schemaHash) {
-          add('SCHEMA_HASH_MISMATCH', path, 'Tool name or schema hash does not match the Connect descriptor.');
+        const claimsReadOnly = n.type === 'query' || n.type === 'refresh_entity' || n.sideEffects === 'none';
+        const desc = activeToolSchemas.get(n.tool);
+        if (desc) {
+          if (typeof n.schemaHash === 'string' && n.schemaHash !== desc.schemaHash) {
+            add('SCHEMA_HASH_MISMATCH', path, 'Tool name or schema hash does not match the Connect descriptor.');
+          }
+          const toolArgs = Object.hasOwn(n, 'args')
+            ? n.args
+            : Object.hasOwn(n, 'params')
+              ? n.params
+              : Object.hasOwn(n, 'query')
+                ? n.query
+                : {};
+          if (!matchesStaticToolSchema(toolArgs, desc.inputSchema)) {
+            add('INVALID_ARGUMENTS', path, 'Static arguments violate the tool input schema.');
+          }
+          if (!legacyHttpCompat && claimsReadOnly && desc.readOnly !== true) {
+            add('INVALID_SIDE_EFFECTS', path, 'Tool annotations do not permit read-only execution; sideEffects cannot be none.');
+          }
+          const permitsIdempotent =
+            desc.nonIdempotent !== true &&
+            (desc.idempotent === true || (desc.idempotent === undefined && desc.readOnly === true));
+          if (!legacyHttpCompat && n.sideEffects === 'idempotent' && !permitsIdempotent) {
+            add('INVALID_SIDE_EFFECTS', path, 'Tool annotations do not establish idempotency; use sideEffects: non_idempotent with an idempotencyKey.');
+          }
+        } else if (profileDiscoveryIncomplete) {
+          add('CONNECT_DISCOVERY_INCOMPLETE', path, 'Live Connect tool discovery was truncated or skipped tools; cannot verify tool descriptor.');
+        } else if (!legacyHttpCompat && this.options.requireLiveReadOnlyVerification) {
+          add('UNKNOWN_TOOL', path, 'Tool is absent from live Connect discovery.');
         }
-        const toolArgs = Object.hasOwn(n, 'args')
-          ? n.args
-          : Object.hasOwn(n, 'params')
-            ? n.params
-            : Object.hasOwn(n, 'query')
-              ? n.query
-              : {};
-        if (!matchesStaticToolSchema(toolArgs, desc.inputSchema)) {
-          add('INVALID_ARGUMENTS', path, 'Static arguments violate the tool input schema.');
+      }
+      if (n.type === 'http_request') {
+        if (n.headers && typeof n.headers === 'object' && !Array.isArray(n.headers)) {
+          checkConnectSecretHeaders(n.headers as Record<string, unknown>, `${path}.headers`);
+        }
+        const readOnlyHttp =
+          typeof n.method === 'string' &&
+          /^(?:GET|HEAD|OPTIONS)$/i.test(n.method) &&
+          (n.sideEffects === undefined || n.sideEffects === 'none');
+        const validQueryParam = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9_.\[\]-]{1,64}$/.test(v);
+        const validDotPath = (v: unknown, allowRoot: boolean): v is string => {
+          if (typeof v !== 'string') return false;
+          if (allowRoot && v === '$') return true;
+          const parts = v.split('.');
+          return parts.length >= 1 && parts.length <= 8 && parts.every(p => p.length >= 1 && p.length <= 64 && p !== '__proto__' && p !== 'constructor' && p !== 'prototype');
+        };
+        const structuredPagination = n.pagination === null ? undefined : n.pagination;
+        if (!legacyHttpCompat && Object.hasOwn(n, 'maxPages')) {
+          add('INVALID_HTTP_PAGINATION', `${path}.maxPages`, 'maxPages must be nested inside pagination, not at the top level of http_request.');
+        }
+        if (!legacyHttpCompat && n.paginate !== undefined && structuredPagination !== undefined) {
+          add('INVALID_HTTP_PAGINATION', `${path}.pagination`, 'Specify either paginate or pagination, not both.');
+        } else if (n.paginate !== undefined && typeof n.paginate !== 'boolean') {
+          add('INVALID_HTTP_PAGINATION', `${path}.paginate`, 'paginate must be a boolean.');
+        } else if (!legacyHttpCompat && n.paginate === true && !readOnlyHttp) {
+          add('INVALID_HTTP_PAGINATION', `${path}.paginate`, 'Paginated http_request nodes must use a read-only method (GET, HEAD, OPTIONS) and sideEffects: none.');
+        } else if (!legacyHttpCompat && structuredPagination !== undefined) {
+          const ppath = `${path}.pagination`;
+          if (!structuredPagination || typeof structuredPagination !== 'object' || Array.isArray(structuredPagination)) {
+            add('INVALID_HTTP_PAGINATION', ppath, 'pagination must be an object.');
+          } else {
+            const p = structuredPagination as Record<string, unknown>;
+            const mode = typeof p.mode === 'string' ? p.mode : '';
+            const allowed: Record<string, string[]> = {
+              none: ['mode'],
+              link_header: ['mode', 'maxPages'],
+              json_cursor: ['mode', 'maxPages', 'cursorPath', 'queryParam'],
+              offset: ['mode', 'maxPages', 'offsetParam', 'limitParam', 'limit', 'startOffset', 'itemsPath', 'hasMorePath'],
+            };
+            if (!Object.hasOwn(allowed, mode)) {
+              add('INVALID_HTTP_PAGINATION', `${ppath}.mode`, 'pagination.mode must be none, link_header, json_cursor, or offset.');
+            } else {
+              if (mode !== 'none' && !readOnlyHttp) {
+                add('INVALID_HTTP_PAGINATION', ppath, 'Paginated http_request nodes must use a read-only method (GET, HEAD, OPTIONS) and sideEffects: none.');
+              }
+              if ((mode === 'json_cursor' || mode === 'offset') && typeof n.method === 'string' && /^HEAD$/i.test(n.method)) {
+                add('INVALID_HTTP_PAGINATION', ppath, 'HEAD requests cannot use body-dependent pagination (json_cursor or offset); use link_header.');
+              }
+              if (p.maxPages !== undefined && (mode === 'none' || typeof p.maxPages !== 'number' || !Number.isInteger(p.maxPages) || p.maxPages < 1 || p.maxPages > 10)) {
+                add('INVALID_HTTP_PAGINATION', `${ppath}.maxPages`, 'pagination.maxPages must be an integer from 1 to 10 on paginated modes.');
+              }
+              for (const key of Object.keys(p)) {
+                if (!allowed[mode]!.includes(key)) {
+                  add('INVALID_HTTP_PAGINATION', `${ppath}.${key}`, 'Unknown pagination option for the selected mode.');
+                }
+              }
+              if (mode === 'json_cursor') {
+                if (!validDotPath(p.cursorPath, false)) add('INVALID_HTTP_PAGINATION', `${ppath}.cursorPath`, 'json_cursor pagination requires a valid cursorPath.');
+                if (!validQueryParam(p.queryParam)) add('INVALID_HTTP_PAGINATION', `${ppath}.queryParam`, 'json_cursor pagination requires a valid queryParam.');
+              } else if (mode === 'offset') {
+                if (!validQueryParam(p.offsetParam)) add('INVALID_HTTP_PAGINATION', `${ppath}.offsetParam`, 'offset pagination requires a valid offsetParam.');
+                if (p.limitParam !== undefined && (!validQueryParam(p.limitParam) || p.limitParam === p.offsetParam)) {
+                  add('INVALID_HTTP_PAGINATION', `${ppath}.limitParam`, 'offset pagination limitParam must be a valid query param distinct from offsetParam.');
+                }
+                if (typeof p.limit !== 'number' || !Number.isInteger(p.limit) || p.limit < 1 || p.limit > 10_000) {
+                  add('INVALID_HTTP_PAGINATION', `${ppath}.limit`, 'offset pagination requires an integer limit from 1 to 10000.');
+                }
+                if (p.startOffset !== undefined && (typeof p.startOffset !== 'number' || !Number.isSafeInteger(p.startOffset) || Object.is(p.startOffset, -0) || p.startOffset < 0)) {
+                  add('INVALID_HTTP_PAGINATION', `${ppath}.startOffset`, 'offset pagination startOffset must be a non-negative safe integer.');
+                }
+                if (p.itemsPath === undefined) {
+                  add('INVALID_HTTP_PAGINATION', `${ppath}.itemsPath`, 'offset pagination requires itemsPath.');
+                } else if (!validDotPath(p.itemsPath, true)) {
+                  add('INVALID_HTTP_PAGINATION', `${ppath}.itemsPath`, 'offset pagination itemsPath must be a valid dot path or $.');
+                }
+                if (p.hasMorePath !== undefined && !validDotPath(p.hasMorePath, false)) {
+                  add('INVALID_HTTP_PAGINATION', `${ppath}.hasMorePath`, 'offset pagination hasMorePath must be a valid dot path.');
+                }
+              }
+            }
+          }
         }
       }
       if (n.type === 'code') {
@@ -1142,7 +2064,7 @@ export class PureTsFlowValidator implements FlowValidatorPort {
         pending.push(...(outgoing.get(id) ?? []));
       }
     }
-    return { ok: !findings.some(f => f.severity === 'error'), findings };
+    return { ok: !forcedInvalid && !findings.some(f => f.severity === 'error'), findings };
   }
 }
 export function validateFlowDefinition(definition: unknown, options?: PureTsValidatorOptions): FlowValidationResult { return new PureTsFlowValidator(options).validateFlow(definition); }

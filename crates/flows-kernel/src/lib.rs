@@ -9,5 +9,6 @@ pub mod wasm;
 pub use ir::FlowDefinitionV1;
 pub use validate::{
     ValidateOptions, ValidationReport, validate_flow, validate_flow_value,
-    validate_flow_with_schemas, validate_flow_with_schemas_opts,
+    validate_flow_with_schemas, validate_flow_with_schemas_and_subflows_opts,
+    validate_flow_with_schemas_opts,
 };

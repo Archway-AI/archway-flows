@@ -7,8 +7,14 @@ import {
 } from '@archwayai/flows-config';
 import type { PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
 import { useEffect, useState } from 'react';
-import type { ExtensionManifest, StudioFlow, StudioNode, StudioRunStep } from './types';
-import { upstreamIds, validateExpressionPreview } from './upstream-schema';
+import type { ExtensionManifest, StudioFlow, StudioNode, StudioObservedSchemas, StudioRunStep } from './types';
+import {
+  isEligibleRecordedStep,
+  isNodePinEligible,
+  resolveStudioToolOutputSchema,
+  upstreamIds,
+  validateExpressionPreview,
+} from './upstream-schema';
 
 const MAX_WASM_INPUT_BYTES = 16 * 1024 * 1024;
 
@@ -448,15 +454,10 @@ export function buildPreviewContext(
   manifests: readonly ExtensionManifest[],
   runSteps: readonly StudioRunStep[] = [],
   connectTools: readonly PinnedConnectToolDescriptor[] = [],
+  observedSchemas?: StudioObservedSchemas | null,
 ): PreviewContextBundle {
   const ancestors = upstreamIds(flow, nodeId);
   const sources: Record<string, 'pinned' | 'recorded' | 'schema'> = {};
-  const connectOutputByName = new Map<string, unknown>();
-  for (const descriptor of connectTools) {
-    if (descriptor?.name && descriptor.outputSchema) {
-      connectOutputByName.set(descriptor.name, descriptor.outputSchema);
-    }
-  }
 
   let triggerPayload: unknown = {};
   if (Object.hasOwn(flow.pinData ?? {}, flow.trigger.id)) {
@@ -490,19 +491,35 @@ export function buildPreviewContext(
   for (const node of flow.nodes) {
     if (!ancestors.has(node.id)) continue;
     if (['__proto__', 'constructor', 'prototype'].includes(node.id)) continue;
-    if (Object.hasOwn(flow.pinData ?? {}, node.id)) {
+    if (
+      isNodePinEligible(node, flow, {
+        suppressedPinNodeIds: observedSchemas?.suppressedPinNodeIds,
+      })
+    ) {
       steps[node.id] = { output: structuredClone(flow.pinData![node.id]) };
       sources[node.id] = 'pinned';
       continue;
     }
     let latestRecorded: StudioRunStep | undefined;
     for (const step of runSteps) {
-      if (step.nodeId !== node.id) continue;
+      if (
+        step.nodeId !== node.id ||
+        step.usedPinData ||
+        step.skippedWrite ||
+        step.status === 'skipped' ||
+        (step.output &&
+          typeof step.output === 'object' &&
+          !Array.isArray(step.output) &&
+          (step.output as Record<string, unknown>).dryRun === true &&
+          (step.output as Record<string, unknown>).simulated === true)
+      ) {
+        continue;
+      }
       if (!latestRecorded || (step.attempt ?? 1) >= (latestRecorded.attempt ?? 1)) {
         latestRecorded = step;
       }
     }
-    if (latestRecorded && !latestRecorded.outputCleared && !latestRecorded.outputTruncated && latestRecorded.output !== undefined) {
+    if (latestRecorded && isEligibleRecordedStep(latestRecorded)) {
       steps[node.id] = { output: structuredClone(latestRecorded.output) };
       sources[node.id] = 'recorded';
       continue;
@@ -520,20 +537,17 @@ export function buildPreviewContext(
       continue;
     }
     if (node.type === 'connect_tool' || node.type === 'query' || node.type === 'refresh_entity') {
-      let matched = false;
-      for (const manifest of manifests) {
-        const match = [...(manifest.queries ?? []), ...(manifest.actions ?? [])].find(
-          tool => (tool.connectToolName ?? tool.toolOrOperation) === node.tool,
-        );
-        if (match?.outputSchema) {
-          steps[node.id] = { output: sampleFromSchema(match.outputSchema) ?? {} };
-          sources[node.id] = 'schema';
-          matched = true;
-          break;
-        }
-      }
-      if (!matched && typeof node.tool === 'string' && connectOutputByName.has(node.tool)) {
-        steps[node.id] = { output: sampleFromSchema(connectOutputByName.get(node.tool)) ?? {} };
+      const resolvedOutput =
+        typeof node.tool === 'string'
+          ? resolveStudioToolOutputSchema(
+              node.tool,
+              manifests,
+              connectTools,
+              typeof node.schemaHash === 'string' ? node.schemaHash : undefined,
+            )
+          : undefined;
+      if (resolvedOutput) {
+        steps[node.id] = { output: sampleFromSchema(resolvedOutput) ?? {} };
         sources[node.id] = 'schema';
       }
     } else if (node.type === 'agent' && node.outputSchema) {

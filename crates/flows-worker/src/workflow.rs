@@ -16,10 +16,10 @@ mod webhook;
 
 use flows_kernel::{
     ValidateOptions,
-    expr::{Expr, eval_expr, parse_expr},
+    expr::{Expr, TriggerIdentityContext, eval_expr, parse_expr},
     filter::evaluate_filter,
     ir::{Condition, ExprOrString, FlowDefinitionV1, NodeKind, NodeSpec},
-    validate_flow_with_schemas_opts,
+    validate_flow_with_schemas_and_subflows_opts, validate_flow_with_schemas_opts,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -33,7 +33,7 @@ use temporalio_sdk::{
 };
 
 pub use approval::{Decision, LedgerDecisionSignal};
-pub use children::FlowBatchChild;
+pub use children::{FlowBatchChild, FlowBatchChildV2};
 pub use cli::expected_runner_queue;
 pub use consent::ConsentWithdrawalSignal;
 use graph::{Execution, Graph};
@@ -52,6 +52,46 @@ pub(super) const CHILD_PRE_REGISTER_V1_PATCH: &str = "flows-child-pre-register-v
 pub(super) const BLOB_CONSUMER_V1_PATCH: &str = "flows-blob-consumer-v1";
 pub(super) const INLINE_JS_CODE_V1_PATCH: &str = "flows-inline-js-code-v1";
 pub(super) const STRICT_TRIGGER_VALIDATION_V1_PATCH: &str = "flows-strict-trigger-validation-v1";
+pub(super) const HTTP_PAGINATION_V1_PATCH: &str = "flows-http-pagination-v1";
+pub(super) const SCHEDULE_IDENTITY_V1_PATCH: &str = "flows-schedule-identity-v1";
+pub(super) const HTTP_LOOP_KEY_DEDUPE_V2_PATCH: &str = "flows-http-loop-key-dedupe-v2";
+pub(crate) const HTTP_DEDUPE_TTL_SEC: u64 = 31_536_000;
+const HTTP_DEDUPE_WINDOW_MS: i64 = 360 * 86_400 * 1_000;
+
+pub(super) fn http_key_digest_16(key: &str) -> [u8; 16] {
+    let hash = Sha256::digest(key.as_bytes());
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&hash[..16]);
+    out
+}
+
+pub(super) fn http_dedupe_sha256_hex(parts: &[&str]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    let hash = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in hash {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+pub(super) fn http_dedupe_run_scope(workflow_id: &str, run_id: &str) -> String {
+    let full = http_dedupe_sha256_hex(&[workflow_id, run_id]);
+    format!("_http_idemp:{}", &full[..32])
+}
+
+pub(super) fn qualified_http_node_key(scope: &str, node_id: &str) -> String {
+    if scope.is_empty() {
+        node_id.to_owned()
+    } else {
+        format!("{scope}/{node_id}")
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct FlowRunInput {
@@ -84,6 +124,16 @@ pub struct FlowRunInput {
     pub inline_js_code: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strict_trigger_validation: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict_http_v1: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_identity: Option<TriggerIdentityContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_key_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_dedupe_run_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_dedupe_deadline_ms: Option<i64>,
 }
 
 const MAX_VALIDATED_FLOW_CACHE_GENERATION: usize = 512;
@@ -99,16 +149,24 @@ impl ValidatedFlowKey {
         flow_version_id: &str,
         inline_js: bool,
         strict_triggers: bool,
+        strict_http: bool,
         definition_bytes: &[u8],
+        subflows_bytes: &[u8],
     ) -> Self {
         let mut hasher = Sha256::new();
         hasher.update((flow_slug.len() as u64).to_be_bytes());
         hasher.update(flow_slug.as_bytes());
         hasher.update((flow_version_id.len() as u64).to_be_bytes());
         hasher.update(flow_version_id.as_bytes());
-        hasher.update([u8::from(inline_js), u8::from(strict_triggers)]);
+        hasher.update([
+            u8::from(inline_js),
+            u8::from(strict_triggers),
+            u8::from(strict_http),
+        ]);
         hasher.update((definition_bytes.len() as u64).to_be_bytes());
         hasher.update(definition_bytes);
+        hasher.update((subflows_bytes.len() as u64).to_be_bytes());
+        hasher.update(subflows_bytes);
         Self(hasher.finalize().into())
     }
 }
@@ -186,47 +244,73 @@ impl FlowRunInput {
         &mut self,
         inline_js: bool,
         strict_triggers: bool,
+        strict_http: bool,
     ) -> StepResult<Arc<FlowDefinitionV1>> {
         let raw_definition = self.definition.take();
         if self.flow_version_id.is_empty() {
             return Err("INVALID_DEFINITION");
         }
-        let cache_entry = serde_json::to_vec(&raw_definition).ok().and_then(|bytes| {
-            let approx_bytes = bytes
-                .len()
-                .saturating_add(self.flow_slug.len())
-                .saturating_add(self.flow_version_id.len());
-            if approx_bytes > MAX_VALIDATED_FLOW_CACHE_ENTRY_BYTES {
-                return None;
-            }
-            let key = ValidatedFlowKey::compute(
-                &self.flow_slug,
-                &self.flow_version_id,
-                inline_js,
-                strict_triggers,
-                &bytes,
-            );
-            Some((key, approx_bytes))
-        });
+        let subflows_bytes = if strict_http && !self.subflows.is_empty() {
+            serde_json::to_vec(&self.subflows).ok()
+        } else {
+            Some(Vec::new())
+        };
+        let cache_entry = serde_json::to_vec(&raw_definition)
+            .ok()
+            .zip(subflows_bytes)
+            .and_then(|(bytes, sub_bytes)| {
+                let approx_bytes = bytes
+                    .len()
+                    .saturating_add(sub_bytes.len())
+                    .saturating_add(self.flow_slug.len())
+                    .saturating_add(self.flow_version_id.len());
+                if approx_bytes > MAX_VALIDATED_FLOW_CACHE_ENTRY_BYTES {
+                    return None;
+                }
+                let key = ValidatedFlowKey::compute(
+                    &self.flow_slug,
+                    &self.flow_version_id,
+                    inline_js,
+                    strict_triggers,
+                    strict_http,
+                    &bytes,
+                    &sub_bytes,
+                );
+                Some((key, approx_bytes))
+            });
         if let Some((ref key, _)) = cache_entry
             && let Some(cached) = cached_validated_flow(key)
         {
             return Ok(cached);
         }
         let flow: FlowDefinitionV1 =
-            serde_json::from_value(raw_definition).map_err(|_| "INVALID_DEFINITION")?;
+            serde_json::from_value(raw_definition.clone()).map_err(|_| "INVALID_DEFINITION")?;
         if flow.slug != self.flow_slug {
             return Err("INVALID_DEFINITION");
         }
-        let report = validate_flow_with_schemas_opts(
-            &serde_json::to_value(&flow).expect("flow fields are JSON values"),
-            &BTreeMap::new(),
-            ValidateOptions {
-                strict_tools: false,
-                allow_legacy_code: !inline_js,
-                allow_legacy_triggers: !strict_triggers,
-            },
-        );
+        let normalized;
+        let validation_target = if strict_http {
+            &raw_definition
+        } else {
+            normalized = serde_json::to_value(&flow).expect("flow fields are JSON values");
+            &normalized
+        };
+        let opts = ValidateOptions {
+            strict_tools: false,
+            allow_legacy_code: !inline_js,
+            allow_legacy_triggers: !strict_triggers,
+            allow_legacy_http: !strict_http,
+        };
+        let report = if strict_http {
+            validate_flow_with_schemas_and_subflows_opts(
+                validation_target,
+                &BTreeMap::new(),
+                &self.subflows,
+                opts,
+            )
+        } else {
+            validate_flow_with_schemas_opts(validation_target, &BTreeMap::new(), opts)
+        };
         if report.valid {
             let flow = Arc::new(flow);
             if let Some((key, approx_bytes)) = cache_entry {
@@ -276,6 +360,11 @@ pub struct FlowRun {
     approvals: BTreeMap<String, approval::ApprovedWarrant>,
     consumed_approvals: BTreeSet<String>,
     inline_js_code: bool,
+    strict_http_v1: bool,
+    trigger_identity: Option<TriggerIdentityContext>,
+    http_key_scope: String,
+    http_dedupe_run_scope: String,
+    http_dedupe_deadline_ms: Option<i64>,
 }
 
 trait State {
@@ -340,6 +429,48 @@ fn cached_parse_expr(source: &str) -> StepResult<Arc<Expr>> {
         guard.insert(source, Arc::clone(&parsed));
     }
     Ok(parsed)
+}
+
+fn should_populate_schedule_identity(
+    strict_http: bool,
+    is_replay: bool,
+    has_parent: bool,
+    register_run: bool,
+    trigger_is_schedule: bool,
+) -> bool {
+    strict_http && !is_replay && !has_parent && register_run && trigger_is_schedule
+}
+
+fn populate_schedule_identity(
+    trigger_event: &mut Value,
+    workflow_id: &str,
+    workflow_time: Option<std::time::SystemTime>,
+) {
+    if let Some(obj) = trigger_event.as_object_mut()
+        && obj.get("type").and_then(Value::as_str) == Some("schedule")
+    {
+        for key in ["executionId", "event_id"] {
+            if obj
+                .get(key)
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                obj.insert(key.into(), Value::String(workflow_id.to_owned()));
+            }
+        }
+        if obj
+            .get("scheduledAt")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+            && let Some(ts) = workflow_time.and_then(|t| {
+                time::OffsetDateTime::from(t)
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .ok()
+            })
+        {
+            obj.insert("scheduledAt".into(), Value::String(ts));
+        }
+    }
 }
 
 fn evaluate(source: &str, data: &Value) -> StepResult<Value> {
@@ -465,6 +596,21 @@ impl<W: State> Execution<'_, W> {
 }
 
 impl FlowRun {
+    fn from_input(input: FlowRunInput) -> Self {
+        Self {
+            org_id: Some(input.org_id.clone()),
+            person_key: input.person(),
+            cancel_on_withdrawal: input.cancel_on_withdrawal.unwrap_or(false)
+                || input
+                    .definition
+                    .pointer("/tenant/consentPolicy/cancelOnWithdrawal")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            input: Some(input),
+            ..Self::default()
+        }
+    }
+
     fn receive_event(&mut self, signal: ConnectionsEventSignal) {
         if self.org_id.is_some() && signal.org_id.as_deref() == self.org_id.as_deref() {
             self.events.receive(signal);
@@ -480,22 +626,200 @@ impl FlowRun {
     }
 }
 
+pub fn definition_requires_v2_worker(
+    definition: &Value,
+    subflows: &BTreeMap<String, Value>,
+) -> bool {
+    definition_requires_v2_worker_with_context(definition, subflows, false)
+}
+
+pub fn definition_requires_v2_worker_with_context(
+    definition: &Value,
+    subflows: &BTreeMap<String, Value>,
+    is_schedule_invocation: bool,
+) -> bool {
+    if let Some(trigger) = definition.get("trigger").and_then(Value::as_object)
+        && trigger.get("type").and_then(Value::as_str) == Some("poll")
+        && let Some(source) = trigger.get("source").and_then(Value::as_object)
+        && source.get("kind").and_then(Value::as_str) == Some("http_request")
+    {
+        if source
+            .get("cursorQueryParam")
+            .and_then(Value::as_str)
+            .is_some_and(|param| param.contains('[') || param.contains(']'))
+        {
+            return true;
+        }
+        if source
+            .get("headers")
+            .and_then(Value::as_object)
+            .is_some_and(|headers| {
+                headers.values().any(|v| {
+                    v.get("$secretRef")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.starts_with("connect:"))
+                })
+            })
+        {
+            return true;
+        }
+    }
+    let mut stack: Vec<&Value> = Vec::new();
+    if let Some(nodes) = definition.get("nodes").and_then(Value::as_array) {
+        stack.extend(nodes);
+    }
+    for sub in subflows.values() {
+        if let Some(nodes) = sub.get("nodes").and_then(Value::as_array) {
+            stack.extend(nodes);
+        }
+    }
+    let mut visited = 0usize;
+    while let Some(node) = stack.pop() {
+        visited += 1;
+        if visited > 10_000 {
+            return true;
+        }
+        let Some(obj) = node.as_object() else {
+            continue;
+        };
+        match obj.get("type").and_then(Value::as_str) {
+            Some("http_request") => {
+                if let Some(pag) = obj.get("pagination")
+                    && !pag.is_null()
+                    && !pag.as_object().is_some_and(|m| {
+                        m.len() == 1 && m.get("mode").and_then(Value::as_str) == Some("none")
+                    })
+                {
+                    return true;
+                }
+                if let Some(headers) = obj.get("headers").and_then(Value::as_object)
+                    && headers.values().any(|v| {
+                        v.get("$secretRef")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.starts_with("connect:"))
+                    })
+                {
+                    return true;
+                }
+                let trigger_is_schedule = is_schedule_invocation
+                    || definition.pointer("/trigger/type").and_then(Value::as_str)
+                        == Some("schedule");
+                if let Some(key_src) = obj
+                    .get("idempotencyKey")
+                    .and_then(|k| k.get("$expr"))
+                    .and_then(Value::as_str)
+                    && serde_json::from_value::<flows_kernel::ir::NodeSpec>(node.clone())
+                        .ok()
+                        .is_some_and(|spec| flows_kernel::validate::needs_idempotency_key(&spec))
+                    && flows_kernel::expr::parse_expr(key_src).is_ok_and(|parsed| {
+                        parsed.references_schedule_identity(trigger_is_schedule)
+                    })
+                {
+                    return true;
+                }
+            }
+            Some("for_each") => {
+                if let Some(body) = obj.get("body") {
+                    if let Some(arr) = body.as_array() {
+                        stack.extend(arr);
+                    } else if let Some(nodes) = body.get("nodes").and_then(Value::as_array) {
+                        stack.extend(nodes);
+                    }
+                }
+            }
+            Some("subflow") => {
+                let raw_flow_slug = obj.get("flowSlug").and_then(Value::as_str);
+                let raw_slug = obj.get("slug").and_then(Value::as_str);
+                let raw_version = obj.get("flowVersionId").and_then(Value::as_str);
+                let needs_pin_normalization = raw_flow_slug
+                    .is_some_and(|s| s.trim().is_empty() || s.trim() != s)
+                    || raw_slug.is_some_and(|s| s.trim() != s)
+                    || raw_version.is_some_and(|s| s.trim() != s);
+                if needs_pin_normalization {
+                    return true;
+                }
+                if let Some(nodes) = obj
+                    .get("definition")
+                    .and_then(|d| d.get("nodes"))
+                    .and_then(Value::as_array)
+                {
+                    stack.extend(nodes);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+#[workflow]
+#[derive(Default)]
+pub struct FlowRunV2(FlowRun);
+
+impl State for FlowRunV2 {
+    fn flow(&self) -> &FlowRun {
+        &self.0
+    }
+    fn flow_mut(&mut self) -> &mut FlowRun {
+        &mut self.0
+    }
+}
+
+#[workflow_methods]
+impl FlowRunV2 {
+    #[init]
+    fn new(_ctx: &WorkflowContextView, input: FlowRunInput) -> Self {
+        Self(FlowRun::from_input(input))
+    }
+
+    #[query(name = "org_id")]
+    pub fn org_id(&self, _ctx: &WorkflowContextView) -> Option<String> {
+        self.0.org_id.clone()
+    }
+
+    #[query(name = "webhook_response")]
+    pub fn webhook_response(&self, _ctx: &WorkflowContextView) -> Option<WebhookResponse> {
+        self.0.webhook_response.clone()
+    }
+
+    #[signal(name = "connections.consent_withdrawn")]
+    pub fn consent_withdrawn(
+        &mut self,
+        _ctx: &mut SyncWorkflowContext<Self>,
+        signal: ConsentWithdrawalSignal,
+    ) {
+        self.0.withdraw(signal);
+    }
+
+    #[signal(name = "ledger.decision")]
+    pub fn ledger_decision(
+        &mut self,
+        _ctx: &mut SyncWorkflowContext<Self>,
+        signal: LedgerDecisionSignal,
+    ) {
+        self.0.receive_decision(signal);
+    }
+
+    #[signal(name = "connections.event")]
+    pub fn connections_event(
+        &mut self,
+        _ctx: &mut SyncWorkflowContext<Self>,
+        signal: ConnectionsEventSignal,
+    ) {
+        self.0.receive_event(signal);
+    }
+
+    #[run]
+    pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<Value> {
+        run_flow(ctx).await
+    }
+}
+
 #[workflow_methods]
 impl FlowRun {
     #[init]
     fn new(_ctx: &WorkflowContextView, input: FlowRunInput) -> Self {
-        Self {
-            org_id: Some(input.org_id.clone()),
-            person_key: input.person(),
-            cancel_on_withdrawal: input.cancel_on_withdrawal.unwrap_or(false)
-                || input
-                    .definition
-                    .pointer("/tenant/consentPolicy/cancelOnWithdrawal")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            input: Some(input),
-            ..Self::default()
-        }
+        Self::from_input(input)
     }
 
     #[query(name = "org_id")]
@@ -537,127 +861,198 @@ impl FlowRun {
 
     #[run]
     pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<Value> {
-        let mut input = ctx
-            .state_mut(|s| s.input.take())
-            .ok_or_else(|| termination("INVALID_DEFINITION"))?;
-        input.validate_org().map_err(termination)?;
-        if input.register_run == Some(true) && ctx.patched(REGISTER_RUN_V1_PATCH) {
-            let register = crate::activities::RegisterRunInput {
-                org_id: input.org_id.clone(),
-                flow_slug: input.flow_slug.clone(),
-                flow_version_id: input.flow_version_id.clone(),
-                trigger_event_id: input.run_record_id.clone(),
-                trigger_payload: input.trigger_event.clone(),
-                person_key: input.person(),
-                workflow_id: None,
-                run_id: None,
-                parent_run_record_id: None,
-                cancel_on_withdrawal: input.cancel_on_withdrawal,
-                is_embedded_child: None,
-            };
-            let mut opts = input.options(None);
-            opts.cancellation_token = Some(WorkflowCancellationToken::new());
-            let registered_id = ctx
-                .execute_activity(
-                    crate::activities::FlowActivities::register_run,
-                    register,
-                    opts,
-                )
-                .await
-                .map_err(|err| {
-                    let msg = err.to_string();
-                    if msg.contains("QUOTA_EXCEEDED") {
-                        termination("QUOTA_EXCEEDED")
-                    } else {
-                        termination("RUN_REGISTER_FAILED")
-                    }
-                })?;
-            input.run_record_id = registered_id;
+        run_flow(ctx).await
+    }
+}
+
+async fn run_flow<W: State>(ctx: &mut WorkflowContext<W>) -> WorkflowResult<Value> {
+    let mut input = ctx
+        .state_mut(|s| s.flow_mut().input.take())
+        .ok_or_else(|| termination("INVALID_DEFINITION"))?;
+    input.validate_org().map_err(termination)?;
+    let trigger_is_schedule = input
+        .definition
+        .pointer("/trigger/type")
+        .and_then(Value::as_str)
+        == Some("schedule");
+    let is_schedule_invocation = trigger_is_schedule
+        || (input.trigger_event.get("type").and_then(Value::as_str) == Some("schedule")
+            && input
+                .trigger_event
+                .get("scheduleId")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty()));
+    let mut enrich_schedule_identity = false;
+    if input.register_run == Some(true) && ctx.patched(REGISTER_RUN_V1_PATCH) {
+        enrich_schedule_identity = should_populate_schedule_identity(
+            input.strict_http_v1 == Some(true),
+            input.replay.is_some(),
+            ctx.info().parent().is_some(),
+            true,
+            is_schedule_invocation,
+        ) && ctx.patched(SCHEDULE_IDENTITY_V1_PATCH);
+        if enrich_schedule_identity {
+            populate_schedule_identity(
+                &mut input.trigger_event,
+                ctx.workflow_id(),
+                ctx.workflow_time(),
+            );
         }
-        // Root workflows latch the patch decision once; child subflows inherit their
-        // parent's mode via `inline_js_code` so an unpatched legacy parent that starts
-        // a new child after deployment preserves legacy code-node compatibility.
-        let inline_js = if ctx.info().parent().is_some() {
-            input.inline_js_code == Some(true)
+        let register = crate::activities::RegisterRunInput {
+            org_id: input.org_id.clone(),
+            flow_slug: input.flow_slug.clone(),
+            flow_version_id: input.flow_version_id.clone(),
+            trigger_event_id: input.run_record_id.clone(),
+            trigger_payload: input.trigger_event.clone(),
+            person_key: input.person(),
+            workflow_id: None,
+            run_id: None,
+            parent_run_record_id: None,
+            cancel_on_withdrawal: input.cancel_on_withdrawal,
+            is_embedded_child: None,
+        };
+        let mut opts = input.options(None);
+        opts.cancellation_token = Some(WorkflowCancellationToken::new());
+        let registered_id = ctx
+            .execute_activity(
+                crate::activities::FlowActivities::register_run,
+                register,
+                opts,
+            )
+            .await
+            .map_err(|err| {
+                let msg = err.to_string();
+                if msg.contains("QUOTA_EXCEEDED") {
+                    termination("QUOTA_EXCEEDED")
+                } else {
+                    termination("RUN_REGISTER_FAILED")
+                }
+            })?;
+        input.run_record_id = registered_id;
+    }
+    // Root workflows latch the patch decision once; child subflows inherit their
+    // parent's mode via `inline_js_code` so an unpatched legacy parent that starts
+    // a new child after deployment preserves legacy code-node compatibility.
+    let inline_js = if ctx.info().parent().is_some() {
+        input.inline_js_code == Some(true)
+    } else {
+        ctx.patched(INLINE_JS_CODE_V1_PATCH)
+    };
+    ctx.state_mut(|state| state.flow_mut().inline_js_code = inline_js);
+    // Legacy pre-Wave-5.3 Temporal Schedules omit strict_trigger_validation so both
+    // replays AND fresh ticks of previously published schedule snapshots keep working.
+    let strict_triggers = if input.strict_trigger_validation == Some(true) {
+        ctx.patched(STRICT_TRIGGER_VALIDATION_V1_PATCH)
+    } else {
+        false
+    };
+    let strict_http = if input.strict_http_v1 == Some(true) {
+        ctx.patched(HTTP_PAGINATION_V1_PATCH)
+    } else {
+        false
+    };
+    let trigger_identity = if strict_http {
+        input.trigger_identity.clone()
+    } else {
+        None
+    };
+    let initial_http_key_scope = input.http_key_scope.clone().unwrap_or_default();
+    let (initial_http_dedupe_run_scope, initial_http_dedupe_deadline_ms) =
+        if strict_http && ctx.patched(HTTP_LOOP_KEY_DEDUPE_V2_PATCH) {
+            let scope = input.http_dedupe_run_scope.clone().unwrap_or_else(|| {
+                let info = ctx.info();
+                http_dedupe_run_scope(info.workflow_id(), info.first_execution_run_id())
+            });
+            let deadline_ms = input.http_dedupe_deadline_ms.or_else(|| {
+                ctx.workflow_time()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .and_then(|d| i64::try_from(d.as_millis()).ok())
+                    .map(|now_ms| now_ms.saturating_add(HTTP_DEDUPE_WINDOW_MS))
+            });
+            (scope, deadline_ms)
         } else {
-            ctx.patched(INLINE_JS_CODE_V1_PATCH)
+            (String::new(), None)
         };
-        ctx.state_mut(|state| state.inline_js_code = inline_js);
-        // Legacy pre-Wave-5.3 Temporal Schedules omit strict_trigger_validation so both
-        // replays AND fresh ticks of previously published schedule snapshots keep working.
-        let strict_triggers = if input.strict_trigger_validation == Some(true) {
-            ctx.patched(STRICT_TRIGGER_VALIDATION_V1_PATCH)
-        } else {
-            false
-        };
-        let flow = match input.take_definition(inline_js, strict_triggers) {
-            Ok(flow) => flow,
-            Err(code) => {
-                Step::new(&input, "_definition", ctx.cancellation_token())
-                    .record(ctx, "failed", "failed", &Value::Null, Some(code))
-                    .await
-                    .map_err(termination)?;
-                return Err(termination(code));
-            }
-        };
-        let graph = Graph::new(
-            &flow.trigger.id,
-            &flow.nodes,
-            &flow.edges,
-            &flow.tenant.connect_profile_slug,
-        )
-        .map_err(termination)?;
-        let mut data = json!({"trigger":input.trigger_event.take(),"steps":{},"vars":{}});
-        let exec = Execution::new(ctx, &input, &graph);
-        ctx.state_mut(|state| {
-            state.cancel_on_withdrawal = input.cancel_on_withdrawal.unwrap_or(false)
-                || flow
-                    .tenant
-                    .consent_policy
-                    .as_ref()
-                    .and_then(|policy| policy.cancel_on_withdrawal)
-                    .unwrap_or(false);
-            if state.consent_withdrawn {
-                exec.cancel.cancel();
-            }
-            state.consent_cancel = Some(exec.cancel.clone());
-        });
-        let active = match input.start_nodes(&graph, &flow.trigger.id, &mut data) {
-            Ok(active) => active,
-            Err(code) => {
-                let id = input
-                    .replay
-                    .as_ref()
-                    .filter(|_| code == replay::REFUSED)
-                    .map_or("_replay", |seed| seed.start_from_node_id.as_str());
-                Step::new(&input, id, exec.cancel.clone())
-                    .record(ctx, "failed", "failed", &Value::Null, Some(code))
-                    .await
-                    .map_err(termination)?;
-                return Err(termination(code));
-            }
-        };
-        if active.is_empty() {
-            Step::new(&input, &flow.trigger.id, ctx.cancellation_token())
-                .record(ctx, "succeeded", "succeeded", &Value::Null, None)
+    ctx.state_mut(|state| {
+        let flow = state.flow_mut();
+        flow.strict_http_v1 = strict_http;
+        flow.trigger_identity = trigger_identity;
+        flow.http_key_scope = initial_http_key_scope;
+        flow.http_dedupe_run_scope = initial_http_dedupe_run_scope;
+        flow.http_dedupe_deadline_ms = initial_http_dedupe_deadline_ms;
+    });
+    let flow = match input.take_definition(inline_js, strict_triggers, strict_http) {
+        Ok(flow) => flow,
+        Err(code) => {
+            Step::new(&input, "_definition", ctx.cancellation_token())
+                .record(ctx, "failed", "failed", &Value::Null, Some(code))
                 .await
                 .map_err(termination)?;
+            return Err(termination(code));
         }
-        let mut output = match exec.walk(active, &mut data).await {
-            Err("CONSENT_WITHDRAWN") => {
-                return Ok(json!({
-                    "status":"cancelled", "error":{"code":"CONSENT_WITHDRAWN"}, "output":null
-                }));
-            }
-            result => result.map_err(termination)?.unwrap_or_default(),
-        };
-        crate::control_plane::sanitize_output(&mut output);
-        if ctx.info().parent().is_some() {
-            // A parent cannot shrink a result already committed to child history.
-            output = exec.child_value(output).await.map_err(termination)?;
-        }
-        Ok(json!({"status":"succeeded","output":output}))
+    };
+    let graph = Graph::new(
+        &flow.trigger.id,
+        &flow.nodes,
+        &flow.edges,
+        &flow.tenant.connect_profile_slug,
+    )
+    .map_err(termination)?;
+    let mut trigger_event = input.trigger_event.take();
+    if enrich_schedule_identity && strict_http && is_schedule_invocation {
+        populate_schedule_identity(&mut trigger_event, ctx.workflow_id(), ctx.workflow_time());
     }
+    let mut data = json!({"trigger":trigger_event,"steps":{},"vars":{}});
+    let exec = Execution::new(ctx, &input, &graph);
+    ctx.state_mut(|state| {
+        let flow_state = state.flow_mut();
+        flow_state.cancel_on_withdrawal = input.cancel_on_withdrawal.unwrap_or(false)
+            || flow
+                .tenant
+                .consent_policy
+                .as_ref()
+                .and_then(|policy| policy.cancel_on_withdrawal)
+                .unwrap_or(false);
+        if flow_state.consent_withdrawn {
+            exec.cancel.cancel();
+        }
+        flow_state.consent_cancel = Some(exec.cancel.clone());
+    });
+    let active = match input.start_nodes(&graph, &flow.trigger.id, &mut data, strict_http) {
+        Ok(active) => active,
+        Err(code) => {
+            let id = input
+                .replay
+                .as_ref()
+                .filter(|_| code == replay::REFUSED)
+                .map_or("_replay", |seed| seed.start_from_node_id.as_str());
+            Step::new(&input, id, exec.cancel.clone())
+                .record(ctx, "failed", "failed", &Value::Null, Some(code))
+                .await
+                .map_err(termination)?;
+            return Err(termination(code));
+        }
+    };
+    if active.is_empty() {
+        Step::new(&input, &flow.trigger.id, ctx.cancellation_token())
+            .record(ctx, "succeeded", "succeeded", &Value::Null, None)
+            .await
+            .map_err(termination)?;
+    }
+    let mut output = match exec.walk(active, &mut data).await {
+        Err("CONSENT_WITHDRAWN") => {
+            return Ok(json!({
+                "status":"cancelled", "error":{"code":"CONSENT_WITHDRAWN"}, "output":null
+            }));
+        }
+        result => result.map_err(termination)?.unwrap_or_default(),
+    };
+    crate::control_plane::sanitize_output(&mut output);
+    if ctx.info().parent().is_some() {
+        // A parent cannot shrink a result already committed to child history.
+        output = exec.child_value(output).await.map_err(termination)?;
+    }
+    Ok(json!({"status":"succeeded","output":output}))
 }
 
 #[cfg(test)]
@@ -706,9 +1101,9 @@ mod tests {
             }))
             .unwrap()
         };
-        assert!(make().take_definition(false, true).is_ok());
+        assert!(make().take_definition(false, true, true).is_ok());
         assert_eq!(
-            make().take_definition(true, true).err(),
+            make().take_definition(true, true, true).err(),
             Some("INVALID_DEFINITION")
         );
     }
@@ -731,9 +1126,70 @@ mod tests {
             }))
             .unwrap()
         };
-        assert!(make().take_definition(true, false).is_ok());
+        assert!(make().take_definition(true, false, true).is_ok());
         assert_eq!(
-            make().take_definition(true, true).err(),
+            make().take_definition(true, true, true).err(),
+            Some("INVALID_DEFINITION")
+        );
+    }
+
+    #[test]
+    fn unpatched_take_definition_preserves_legacy_http_replay_compatibility() {
+        let legacy_http_def = json!({
+            "schema": "archway.flows.definition.v1",
+            "slug": "test",
+            "title": "Legacy HTTP Replay",
+            "tenant": {"connectProfileSlug": "primary"},
+            "trigger": {"id": "start", "type": "manual"},
+            "nodes": [{
+                "id": "fetch",
+                "type": "http_request",
+                "method": "POST",
+                "url": "https://api.example.test/items",
+                "sideEffects": "non_idempotent",
+                "idempotencyKey": {"$expr": "trigger.id"},
+                "paginate": true
+            }],
+            "edges": [{"from": "start", "port": "out", "to": "fetch"}]
+        });
+        let make = || {
+            serde_json::from_value::<FlowRunInput>(json!({
+                "org_id": "ours", "flow_slug": "test", "flow_version_id": "v1",
+                "run_record_id": "r1", "definition": legacy_http_def, "trigger_event": {}
+            }))
+            .unwrap()
+        };
+        assert!(make().take_definition(true, true, false).is_ok());
+        assert_eq!(
+            make().take_definition(true, true, true).err(),
+            Some("INVALID_DEFINITION")
+        );
+
+        let null_effects_def = json!({
+            "schema": "archway.flows.definition.v1",
+            "slug": "test",
+            "title": "Null Side Effects Check",
+            "tenant": {"connectProfileSlug": "primary"},
+            "trigger": {"id": "start", "type": "manual"},
+            "nodes": [{
+                "id": "fetch",
+                "type": "http_request",
+                "method": "GET",
+                "url": "https://api.example.test/items",
+                "sideEffects": null
+            }],
+            "edges": [{"from": "start", "port": "out", "to": "fetch"}]
+        });
+        let make_null = || {
+            serde_json::from_value::<FlowRunInput>(json!({
+                "org_id": "ours", "flow_slug": "test", "flow_version_id": "v1",
+                "run_record_id": "r1", "definition": null_effects_def, "trigger_event": {}
+            }))
+            .unwrap()
+        };
+        assert!(make_null().take_definition(true, true, false).is_ok());
+        assert_eq!(
+            make_null().take_definition(true, true, true).err(),
             Some("INVALID_DEFINITION")
         );
     }
@@ -758,16 +1214,151 @@ mod tests {
             }))
             .unwrap()
         };
-        let first = make("Cache Hit Test").take_definition(true, true).unwrap();
-        let second = make("Cache Hit Test").take_definition(true, true).unwrap();
+        let first = make("Cache Hit Test")
+            .take_definition(true, true, true)
+            .unwrap();
+        let second = make("Cache Hit Test")
+            .take_definition(true, true, true)
+            .unwrap();
         assert!(Arc::ptr_eq(&first, &second));
 
-        let different_flags = make("Cache Hit Test").take_definition(false, true).unwrap();
+        let different_flags = make("Cache Hit Test")
+            .take_definition(false, true, true)
+            .unwrap();
         assert!(!Arc::ptr_eq(&first, &different_flags));
 
+        let different_http_flag = make("Cache Hit Test")
+            .take_definition(true, true, false)
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &different_http_flag));
+
         let different_body = make("Cache Hit Test V2")
-            .take_definition(true, true)
+            .take_definition(true, true, true)
             .unwrap();
         assert!(!Arc::ptr_eq(&first, &different_body));
+    }
+
+    #[test]
+    fn strict_take_definition_validates_external_subflows_with_caller_loop_context() {
+        let child_def = json!({
+            "schema": "archway.flows.definition.v1",
+            "slug": "child-ext",
+            "title": "Child External",
+            "tenant": {"connectProfileSlug": "primary"},
+            "trigger": {"id": "c_start", "type": "subflow"},
+            "nodes": [{
+                "id": "c_post",
+                "type": "http_request",
+                "method": "POST",
+                "url": "https://api.example.test/items",
+                "sideEffects": "non_idempotent",
+                "idempotencyKey": {"$expr": "concat('sub:', trigger.itemId)"}
+            }],
+            "edges": [{"from": "c_start", "port": "out", "to": "c_post"}]
+        });
+        let make_parent = |input_expr: &str, subflows: Value| {
+            serde_json::from_value::<FlowRunInput>(json!({
+                "org_id": "ours",
+                "flow_slug": "parent-ext",
+                "flow_version_id": "v1",
+                "run_record_id": "r1",
+                "definition": {
+                    "schema": "archway.flows.definition.v1",
+                    "slug": "parent-ext",
+                    "title": "Parent External",
+                    "tenant": {"connectProfileSlug": "primary"},
+                    "trigger": {"id": "start", "type": "manual"},
+                    "nodes": [{
+                        "id": "each",
+                        "type": "for_each",
+                        "items": {"$expr": "trigger.items"},
+                        "body": [{
+                            "id": "call_child",
+                            "type": "subflow",
+                            "flowSlug": "child-ext",
+                            "flowVersionId": "v1",
+                            "input": {"itemId": {"$expr": input_expr}}
+                        }]
+                    }],
+                    "edges": [{"from": "start", "port": "out", "to": "each"}]
+                },
+                "subflows": subflows,
+                "trigger_event": {}
+            }))
+            .unwrap()
+        };
+
+        assert_eq!(
+            make_parent("trigger.id", json!({"child-ext:v1": child_def}))
+                .take_definition(true, true, true)
+                .err(),
+            Some("INVALID_DEFINITION")
+        );
+        assert!(
+            make_parent("trigger.id", json!({"child-ext:v1": child_def}))
+                .take_definition(true, true, false)
+                .is_ok()
+        );
+        assert!(
+            make_parent("loop.item.id", json!({"child-ext:v1": child_def}))
+                .take_definition(true, true, true)
+                .is_ok()
+        );
+        assert_eq!(
+            make_parent("loop.item.id", json!({}))
+                .take_definition(true, true, true)
+                .err(),
+            Some("INVALID_DEFINITION")
+        );
+    }
+
+    #[test]
+    fn populate_schedule_identity_sets_once_and_preserves_original_on_replay() {
+        let mut payload = json!({"type": "schedule", "scheduleId": "nightly"});
+        populate_schedule_identity(
+            &mut payload,
+            "sched:org:flow:nightly-2026-12-22T00:00:00Z",
+            Some(std::time::UNIX_EPOCH),
+        );
+        assert_eq!(
+            payload["executionId"],
+            "sched:org:flow:nightly-2026-12-22T00:00:00Z"
+        );
+        assert_eq!(
+            payload["event_id"],
+            "sched:org:flow:nightly-2026-12-22T00:00:00Z"
+        );
+        assert_eq!(payload["scheduledAt"], "1970-01-01T00:00:00Z");
+        populate_schedule_identity(
+            &mut payload,
+            "org:flow:replay:run1:post:uuid",
+            Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(60)),
+        );
+        assert_eq!(
+            payload["executionId"],
+            "sched:org:flow:nightly-2026-12-22T00:00:00Z"
+        );
+        assert_eq!(
+            payload["event_id"],
+            "sched:org:flow:nightly-2026-12-22T00:00:00Z"
+        );
+        assert_eq!(payload["scheduledAt"], "1970-01-01T00:00:00Z");
+
+        // Non-schedule triggers (webhooks, child subflows, manual starts) must never be enriched
+        assert!(should_populate_schedule_identity(
+            true, false, false, true, true
+        ));
+        assert!(!should_populate_schedule_identity(
+            true, false, false, false, false
+        ));
+        assert!(!should_populate_schedule_identity(
+            true, false, true, true, true
+        ));
+        assert!(!should_populate_schedule_identity(
+            true, true, false, true, true
+        ));
+        assert!(!should_populate_schedule_identity(
+            true, false, false, false, true
+        ));
     }
 }

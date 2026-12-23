@@ -13,7 +13,11 @@ use tokio::{net::TcpListener, task::JoinHandle};
 use super::*;
 
 fn echo_tool() -> Value {
-    json!({"name":"echo","inputSchema":{"type":"object"}})
+    json!({
+        "name": "echo",
+        "inputSchema": {"type": "object"},
+        "annotations": {"readOnlyHint": true, "destructiveHint": false}
+    })
 }
 
 #[derive(Default)]
@@ -550,4 +554,241 @@ async fn only_the_get_stream_outlives_the_request_deadline() {
         Ok(Err(StreamableHttpError::Io(error))) if error.kind() == std::io::ErrorKind::TimedOut
     ));
     server.abort();
+}
+
+#[tokio::test]
+async fn list_tools_returns_canonical_digests_skips_duplicates_and_enforces_tenant_isolation() {
+    let valid_tool = json!({
+        "name": "shopify_get_order",
+        "title": "Get Order",
+        "description": "Fetch an order by ID",
+        "inputSchema": {
+            "type": "object",
+            "properties": { "order_id": { "type": "string" } },
+            "required": ["order_id"]
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": { "id": { "type": "string" }, "total_cents": { "type": "integer" } }
+        },
+        "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        }
+    });
+    let expected_hash = tool_digest(&valid_tool).unwrap();
+    let unannotated_tool = json!({
+        "name": "plain_lookup",
+        "description": "  Keep leading and trailing whitespace  ",
+        "inputSchema": { "type": "object", "properties": { "id": { "type": "string" } } }
+    });
+    let expected_unannotated_hash = tool_digest(&unannotated_tool).unwrap();
+    let dup_a = json!({"name": "dup_tool", "inputSchema": {"type": "object"}});
+    let dup_b = json!({"name": "dup_tool", "inputSchema": {"type": "object"}});
+    let bad_name = json!({"name": "bad tool name!", "inputSchema": {"type": "object"}});
+    let server = MockConnect::start_server(Some(("org_a", "primary")), "tok", true).await;
+    server.log.lock().unwrap().tools =
+        Some(vec![valid_tool, unannotated_tool, dup_a, dup_b, bad_name]);
+
+    let mut resolver = ConnectEndpointResolver::new();
+    resolver.bind("org_a", "primary", server.endpoint.clone());
+    let client = ConnectClient::with_resolver(resolver);
+
+    let discovery = client.list_tools("org_a", "primary").await.unwrap();
+    assert_eq!(discovery.tools.len(), 2);
+    assert_eq!(discovery.skipped_count, 3);
+    assert!(!discovery.truncated);
+
+    assert_eq!(discovery.tools[0].name, "shopify_get_order");
+    assert_eq!(discovery.tools[0].schema_hash, expected_hash);
+    assert_eq!(
+        tool_digest(&serde_json::to_value(&discovery.tools[0]).unwrap()).unwrap(),
+        expected_hash
+    );
+    assert_eq!(
+        discovery.tools[0]
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get("readOnlyHint")),
+        Some(&json!(true))
+    );
+    assert!(discovery.tools[0].output_schema.is_some());
+
+    assert_eq!(discovery.tools[1].name, "plain_lookup");
+    assert_eq!(
+        expected_unannotated_hash,
+        "sha256:4024f2b3f31425b37019f4b0efae1843db554cef52d8bda9f0b355e5c69db3d2"
+    );
+    assert_eq!(discovery.tools[1].schema_hash, expected_unannotated_hash);
+    assert_eq!(discovery.tools[1].annotations, None);
+    assert_eq!(
+        discovery.tools[1].description.as_deref(),
+        Some("  Keep leading and trailing whitespace  ")
+    );
+    assert_eq!(
+        tool_digest(&serde_json::to_value(&discovery.tools[1]).unwrap()).unwrap(),
+        expected_unannotated_hash
+    );
+
+    // Unannotated tools must fail closed on read-only execution and only run on the live write path.
+    let read_rejected = client
+        .prepare_read(
+            "org_a",
+            "primary",
+            "plain_lookup",
+            &expected_unannotated_hash,
+            json!({"id": "1"}),
+        )
+        .await;
+    assert!(matches!(
+        read_rejected,
+        Err(ConnectError::MutatingToolForbidden)
+    ));
+    assert_eq!(server.count(), 0);
+
+    // Discovery uses a dedicated session pool separate from workflow execution sessions.
+    let exec_call = client
+        .prepare(
+            "org_a",
+            "primary",
+            "plain_lookup",
+            &expected_unannotated_hash,
+            json!({"id": "1"}),
+            None,
+        )
+        .await;
+    assert!(exec_call.is_ok());
+    assert_eq!(server.log.lock().unwrap().sessions.len(), 2);
+
+    assert!(matches!(
+        client.list_tools("org_b", "primary").await,
+        Err(ConnectError::ProfileUnconfigured)
+    ));
+}
+
+#[tokio::test]
+async fn prepare_read_rejects_mutating_destructive_and_partial_annotations() {
+    for annotations in [
+        json!({"readOnlyHint": false, "destructiveHint": false}),
+        json!({"readOnlyHint": true, "destructiveHint": true}),
+        json!({"idempotentHint": true}),
+        json!({}),
+    ] {
+        let tool = json!({
+            "name": "echo",
+            "inputSchema": {"type": "object"},
+            "annotations": annotations
+        });
+        let pin = tool_digest(&tool).unwrap();
+        let mock = MockConnect::start("org", "primary", "dev").await;
+        mock.log.lock().unwrap().tools = Some(vec![tool]);
+        let client = ConnectClient::new(&mock.endpoint.url, "dev");
+        let res = client
+            .prepare_read("org", "primary", "echo", &pin, json!({}))
+            .await;
+        assert!(matches!(res, Err(ConnectError::MutatingToolForbidden)));
+        let live_ro_res = client
+            .prepare_classified(
+                "org",
+                "primary",
+                "echo",
+                &pin,
+                json!({}),
+                LiveCallOptions {
+                    idempotency_key: Some("k1"),
+                    policy: CallPolicy {
+                        require_read_only: true,
+                        require_idempotent: false,
+                    },
+                },
+            )
+            .await;
+        assert!(matches!(
+            live_ro_res,
+            Err(ConnectError::MutatingToolForbidden)
+        ));
+        assert_eq!(mock.count(), 0);
+    }
+
+    for non_idemp_tool in [
+        json!({"name": "echo", "inputSchema": {"type": "object"}}),
+        json!({"name": "echo", "inputSchema": {"type": "object"}, "annotations": {}}),
+        json!({"name": "echo", "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": false, "destructiveHint": false}}),
+        json!({"name": "echo", "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": false, "idempotentHint": false, "destructiveHint": false}}),
+        json!({"name": "echo", "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": false, "idempotentHint": true, "destructiveHint": true}}),
+    ] {
+        let pin = tool_digest(&non_idemp_tool).unwrap();
+        let mock = MockConnect::start("org", "primary", "dev").await;
+        mock.log.lock().unwrap().tools = Some(vec![non_idemp_tool]);
+        let client = ConnectClient::new(&mock.endpoint.url, "dev");
+        let rejected = client
+            .prepare_classified(
+                "org",
+                "primary",
+                "echo",
+                &pin,
+                json!({}),
+                LiveCallOptions {
+                    idempotency_key: None,
+                    policy: CallPolicy {
+                        require_read_only: false,
+                        require_idempotent: true,
+                    },
+                },
+            )
+            .await;
+        assert!(matches!(rejected, Err(ConnectError::MutatingToolForbidden)));
+        assert_eq!(mock.count(), 0);
+    }
+
+    // Legacy read preparation without strict policy stays compatible with pre-deploy unannotated tools.
+    let legacy_unannotated = json!({"name": "echo", "inputSchema": {"type": "object"}});
+    let legacy_pin = tool_digest(&legacy_unannotated).unwrap();
+    let legacy_mock = MockConnect::start("org", "primary", "dev").await;
+    legacy_mock.log.lock().unwrap().tools = Some(vec![legacy_unannotated]);
+    let legacy_client = ConnectClient::new(&legacy_mock.endpoint.url, "dev");
+    assert!(
+        legacy_client
+            .prepare_read_with_policy(
+                "org",
+                "primary",
+                "echo",
+                &legacy_pin,
+                json!({}),
+                CallPolicy::default(),
+            )
+            .await
+            .is_ok()
+    );
+
+    let idemp_tool = json!({
+        "name": "echo",
+        "inputSchema": {"type": "object"},
+        "annotations": {"readOnlyHint": false, "idempotentHint": true, "destructiveHint": false}
+    });
+    let idemp_pin = tool_digest(&idemp_tool).unwrap();
+    let mock = MockConnect::start("org", "primary", "dev").await;
+    mock.log.lock().unwrap().tools = Some(vec![idemp_tool]);
+    let client = ConnectClient::new(&mock.endpoint.url, "dev");
+    assert!(
+        client
+            .prepare_classified(
+                "org",
+                "primary",
+                "echo",
+                &idemp_pin,
+                json!({}),
+                LiveCallOptions {
+                    idempotency_key: None,
+                    policy: CallPolicy {
+                        require_read_only: false,
+                        require_idempotent: true,
+                    },
+                },
+            )
+            .await
+            .is_ok()
+    );
 }

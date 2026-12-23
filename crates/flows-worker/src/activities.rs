@@ -14,7 +14,7 @@ use temporalio_macros::activities;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 
 use crate::{
-    connect::{ConnectClient, ConnectError},
+    connect::{CallPolicy, ConnectClient, ConnectError, LiveCallOptions},
     control_plane::ControlPlaneClient,
     ledger::{
         ActionDetailResponse, ActionLedgerClient, ActionSnapshot, LedgerError, ReceiptRecord,
@@ -44,8 +44,8 @@ pub use cli::{
     LedgerCliWarrantVerifier,
 };
 pub use data::{
-    ExternalizeInput, ExternalizeRequest, HydrateInput, PartitionBlobInput, PartitionBlobOutput,
-    ShapeInput, ShapeOperation,
+    ExternalizeInput, ExternalizeRequest, HydrateInput, LoopHttpKeyCheck, PartitionBlobInput,
+    PartitionBlobOutput, ShapeInput, ShapeOperation,
 };
 pub(crate) use data::{combine_batches, data_code};
 use data::{data_error, hydrate};
@@ -63,6 +63,8 @@ pub struct WorkerServices {
     pub blob_threshold_bytes: usize,
     pub dedupe_store: Arc<dyn DedupeStore>,
     pub http_client: HttpClient,
+    pub dev_secret_bindings:
+        std::collections::BTreeMap<(String, String), crate::secrets::BoundSecret>,
     pub sandbox: flows_sandbox::WasmSandbox,
     pub agent_executor: Option<Arc<dyn AgentExecutor>>,
     pub tenant_limiter: TenantConcurrencyLimiter,
@@ -87,6 +89,7 @@ impl Default for WorkerServices {
             dedupe_store: Arc::new(InMemoryDedupeStore::new()),
             http_client: HttpClient::new(HttpClientConfig::default())
                 .expect("valid default HttpClientConfig"),
+            dev_secret_bindings: Default::default(),
         }
     }
 }
@@ -117,6 +120,8 @@ pub struct ToolCall {
     // Older activity payloads must continue to use live schema discovery.
     #[serde(default)]
     pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforce_classification: Option<flows_kernel::ir::SideEffects>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -458,14 +463,22 @@ async fn execute_governed_tool(
     verify(ledger, &warrant)
         .await
         .map_err(|code| failure(code, true))?;
+    let policy = CallPolicy {
+        require_read_only: call.enforce_classification == Some(flows_kernel::ir::SideEffects::None),
+        require_idempotent: call.enforce_classification
+            == Some(flows_kernel::ir::SideEffects::Idempotent),
+    };
     let prepared = connect
-        .prepare(
+        .prepare_classified(
             &call.org_id,
             &call.connect_profile_slug,
             &call.tool,
             &call.schema_hash,
             call.args,
-            Some(&warrant.action_id),
+            LiveCallOptions {
+                idempotency_key: Some(&warrant.action_id),
+                policy,
+            },
         )
         .await;
     let (outcome, result) = match prepared {
@@ -641,7 +654,6 @@ impl FlowActivities {
                     .min(DEFAULT_EXTERNALIZE_THRESHOLD_BYTES),
             )
             .await
-            .map_err(data_error)
     }
 
     #[activity(name = "data.shape")]
@@ -671,18 +683,85 @@ impl FlowActivities {
         self.externalize(&input.org_id, output).await
     }
 
+    async fn run_http_request(&self, input: HttpInput) -> Result<Value, ActivityError> {
+        let _permit = self
+            .acquire_connector(&input.org_id, &http_connector_key(&input.url))
+            .await?;
+        let check_dedupe_deadline = |deadline_ms: Option<i64>| -> Result<(), ActivityError> {
+            let Some(deadline_ms) = deadline_ms else {
+                return Ok(());
+            };
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|d| i64::try_from(d.as_millis()).ok())
+                .ok_or_else(|| failure("IDEMPOTENCY_WINDOW_EXCEEDED", true))?;
+            if now_ms >= deadline_ms {
+                return Err(failure("IDEMPOTENCY_WINDOW_EXCEEDED", true));
+            }
+            Ok(())
+        };
+        let dedupe_deadline = input.idempotency_dedupe_deadline_ms;
+        let dedupe_fields = (
+            input.idempotency_dedupe_scope.as_deref(),
+            input.idempotency_dedupe_key.as_deref(),
+            input.idempotency_dedupe_owner.as_deref(),
+        );
+        match dedupe_fields {
+            (Some(scope), Some(key_hash), Some(owner)) => {
+                check_dedupe_deadline(dedupe_deadline)?;
+                let mut attempt = 0u32;
+                let decision = loop {
+                    check_dedupe_deadline(dedupe_deadline)?;
+                    match self
+                        .dedupe_store
+                        .check_and_mark_owned(
+                            &input.org_id,
+                            scope,
+                            key_hash,
+                            crate::workflow::HTTP_DEDUPE_TTL_SEC,
+                            owner,
+                        )
+                        .await
+                    {
+                        Ok(decision) => break decision,
+                        Err(flows_data::DataError::BackendUnavailable) if attempt < 2 => {
+                            let delay_ms = if attempt == 0 { 150 } else { 400 };
+                            attempt += 1;
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        }
+                        Err(err) => return Err(data_error(err)),
+                    }
+                };
+                if decision == flows_data::DedupeDecision::Duplicate {
+                    return Err(failure("DUPLICATE_IDEMPOTENCY_KEY", true));
+                }
+                check_dedupe_deadline(dedupe_deadline)?;
+            }
+            (None, None, None) => {}
+            _ => return Err(failure("INVALID_CONFIG", true)),
+        }
+        let org_id = input.org_id.clone();
+        let output = input.execute(&self.http_client, &*self.blob_store).await?;
+        self.externalize(&org_id, output).await
+    }
+
     #[activity(name = "http.request")]
     pub async fn http_request(
         self: Arc<Self>,
         _ctx: ActivityContext,
         input: HttpInput,
     ) -> Result<Value, ActivityError> {
-        let _permit = self
-            .acquire_connector(&input.org_id, &http_connector_key(&input.url))
-            .await?;
-        let org_id = input.org_id.clone();
-        let output = input.execute(&self.http_client, &*self.blob_store).await?;
-        self.externalize(&org_id, output).await
+        self.run_http_request(input).await
+    }
+
+    #[activity(name = "http.request.v2")]
+    pub async fn http_request_v2(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: HttpInput,
+    ) -> Result<Value, ActivityError> {
+        self.run_http_request(input).await
     }
 
     #[activity(name = "connect.invoke_tool")]
@@ -700,25 +779,35 @@ impl FlowActivities {
         let args = hydrate(&*self.blob_store, &call.org_id, call.args)
             .await
             .map_err(data_error)?;
+        let policy = CallPolicy {
+            require_read_only: call.enforce_classification
+                == Some(flows_kernel::ir::SideEffects::None),
+            require_idempotent: call.enforce_classification
+                == Some(flows_kernel::ir::SideEffects::Idempotent),
+        };
         let prepared = if call.read_only && call.idempotency_key.is_none() {
             self.connect
-                .prepare_read(
+                .prepare_read_with_policy(
                     &call.org_id,
                     &call.connect_profile_slug,
                     &call.tool,
                     &call.schema_hash,
                     args,
+                    policy,
                 )
                 .await
         } else {
             self.connect
-                .prepare(
+                .prepare_classified(
                     &call.org_id,
                     &call.connect_profile_slug,
                     &call.tool,
                     &call.schema_hash,
                     args,
-                    call.idempotency_key.as_deref(),
+                    LiveCallOptions {
+                        idempotency_key: call.idempotency_key.as_deref(),
+                        policy,
+                    },
                 )
                 .await
         };
@@ -933,5 +1022,273 @@ impl FlowActivities {
             .record_step(&step.org_id, &step.run_id, step.body)
             .await
             .map_err(|_| failure("STEP_RECORD_FAILED", false))
+    }
+}
+
+#[cfg(test)]
+mod http_dedupe_tests {
+    use super::*;
+    use axum::{Json, Router, routing::post};
+    use flows_data::{DataError, DedupeDecision, DedupeStore, InMemoryDedupeStore};
+    use flows_http::{DnsResolver, HttpClient, HttpClientConfig, HttpError, SsrfPolicy};
+    use serde_json::json;
+    use std::{
+        collections::BTreeMap,
+        net::SocketAddr,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::net::TcpListener;
+
+    struct FixedDns(SocketAddr);
+    #[async_trait::async_trait]
+    impl DnsResolver for FixedDns {
+        async fn resolve(&self, _host: &str, _port: u16) -> Result<Vec<SocketAddr>, HttpError> {
+            Ok(vec![self.0])
+        }
+    }
+
+    struct FlakyDedupeStore {
+        calls: AtomicUsize,
+        inner: InMemoryDedupeStore,
+    }
+    #[async_trait::async_trait]
+    impl DedupeStore for FlakyDedupeStore {
+        async fn check_and_mark(
+            &self,
+            org_id: &str,
+            scope_key: &str,
+            key_hash: &str,
+            ttl_sec: u64,
+        ) -> Result<DedupeDecision, DataError> {
+            self.inner
+                .check_and_mark(org_id, scope_key, key_hash, ttl_sec)
+                .await
+        }
+
+        async fn check_and_mark_owned(
+            &self,
+            org_id: &str,
+            scope_key: &str,
+            key_hash: &str,
+            ttl_sec: u64,
+            owner_id: &str,
+        ) -> Result<DedupeDecision, DataError> {
+            if self.calls.fetch_add(1, Ordering::AcqRel) < 2 {
+                return Err(DataError::BackendUnavailable);
+            }
+            self.inner
+                .check_and_mark_owned(org_id, scope_key, key_hash, ttl_sec, owner_id)
+                .await
+        }
+    }
+
+    fn make_worker_activities(
+        addr: SocketAddr,
+        dedupe_store: Arc<dyn DedupeStore>,
+    ) -> FlowActivities {
+        let http_client = HttpClient::new(HttpClientConfig {
+            ssrf: SsrfPolicy {
+                allow_insecure_http_for_test: true,
+                allowed_test_addrs: [addr].into(),
+                ..SsrfPolicy::default()
+            },
+            ..HttpClientConfig::default()
+        })
+        .unwrap()
+        .with_dns_resolver(Arc::new(FixedDns(addr)));
+        let services = WorkerServices {
+            http_client,
+            dedupe_store,
+            ..WorkerServices::default()
+        };
+        FlowActivities::new(
+            &services,
+            crate::connect::ConnectClient::new("http://127.0.0.1:1", "tok"),
+            crate::ledger::ActionLedgerClient::new("http://127.0.0.1:1", "tok").unwrap(),
+            crate::control_plane::ControlPlaneClient::new("http://127.0.0.1:1", "tok").unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn http_dedupe_retries_transient_outage_and_enforces_cross_worker_atomicity() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/write",
+            post(move || {
+                let hits_srv = Arc::clone(&hits_srv);
+                async move {
+                    hits_srv.fetch_add(1, Ordering::AcqRel);
+                    Json(json!({"ok": true}))
+                }
+            }),
+        );
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let shared_store = Arc::new(FlakyDedupeStore {
+            calls: AtomicUsize::new(0),
+            inner: InMemoryDedupeStore::new(),
+        });
+        let worker_a =
+            make_worker_activities(addr, Arc::clone(&shared_store) as Arc<dyn DedupeStore>);
+        let worker_b = make_worker_activities(addr, shared_store as Arc<dyn DedupeStore>);
+
+        let make_req = |owner: &str| HttpInput {
+            org_id: "org_multi".into(),
+            connect_profile_slug: Some("primary".into()),
+            method: "POST".into(),
+            url: format!("http://sink.test:{}/write", addr.port()),
+            headers: BTreeMap::new(),
+            body: Some(json!({"x": 1})),
+            side_effects: Some(flows_kernel::ir::SideEffects::NonIdempotent),
+            paginate: None,
+            pagination: None,
+            max_pages: None,
+            idempotency_dedupe_scope: Some("_http_idemp:0123456789abcdef0123456789abcdef".into()),
+            idempotency_dedupe_key: Some("a".repeat(64)),
+            idempotency_dedupe_owner: Some(owner.into()),
+            idempotency_dedupe_deadline_ms: None,
+        };
+
+        // Expired activity-level deadline rejects before claiming or dispatching HTTP
+        let mut expired_req = make_req("owner_expired");
+        expired_req.idempotency_dedupe_deadline_ms = Some(1);
+        let expired_res = worker_a.run_http_request(expired_req).await;
+        let Err(ActivityError::Application(expired_failure)) = expired_res else {
+            panic!("expected IDEMPOTENCY_WINDOW_EXCEEDED failure, got {expired_res:?}");
+        };
+        assert_eq!(
+            expired_failure.type_name(),
+            Some("IDEMPOTENCY_WINDOW_EXCEEDED")
+        );
+        assert!(expired_failure.is_non_retryable());
+        assert_eq!(hits.load(Ordering::Acquire), 0);
+
+        // Worker A retries past 2 transient BackendUnavailable errors and succeeds once
+        let ok = worker_a.run_http_request(make_req("owner_a")).await;
+        assert!(
+            ok.is_ok(),
+            "transient dedupe outage should retry cleanly: {ok:?}"
+        );
+        assert_eq!(hits.load(Ordering::Acquire), 1);
+
+        // Worker B with a different owner hits the same shared DedupeStore and fails closed
+        let dup = worker_b.run_http_request(make_req("owner_b")).await;
+        let Err(ActivityError::Application(failure)) = dup else {
+            panic!("expected DUPLICATE_IDEMPOTENCY_KEY application failure, got {dup:?}");
+        };
+        assert_eq!(failure.type_name(), Some("DUPLICATE_IDEMPOTENCY_KEY"));
+        assert!(failure.is_non_retryable());
+        assert_eq!(hits.load(Ordering::Acquire), 1);
+
+        // Delayed blob hydration and delayed secret resolution must NOT dispatch after deadline_ms
+        struct SlowBlobStore;
+        #[async_trait::async_trait]
+        impl flows_data::BlobStore for SlowBlobStore {
+            async fn put(
+                &self,
+                _org_id: &str,
+                _bytes: bytes::Bytes,
+            ) -> Result<flows_data::BlobRef, flows_data::DataError> {
+                unreachable!()
+            }
+            async fn get(
+                &self,
+                _org_id: &str,
+                _blob_ref: &flows_data::BlobRef,
+            ) -> Result<bytes::Bytes, flows_data::DataError> {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                Ok(bytes::Bytes::from_static(br#"{"hydrated":true}"#))
+            }
+        }
+        struct SlowSecretResolver;
+        #[async_trait::async_trait]
+        impl flows_http::SecretResolver for SlowSecretResolver {
+            async fn resolve_for_host(
+                &self,
+                _org_id: &str,
+                _secret_ref: &str,
+                _target_host: &str,
+            ) -> Result<flows_http::SecretValue, flows_http::HttpError> {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                Ok(flows_http::SecretValue::new("resolved-token"))
+            }
+        }
+
+        let slow_http_client = HttpClient::new(HttpClientConfig {
+            ssrf: SsrfPolicy {
+                allow_insecure_http_for_test: true,
+                allowed_test_addrs: [addr].into(),
+                ..SsrfPolicy::default()
+            },
+            ..HttpClientConfig::default()
+        })
+        .unwrap()
+        .with_dns_resolver(Arc::new(FixedDns(addr)))
+        .with_secret_resolver(Arc::new(SlowSecretResolver));
+        let slow_services = WorkerServices {
+            http_client: slow_http_client,
+            blob_store: Arc::new(SlowBlobStore),
+            dedupe_store: Arc::new(InMemoryDedupeStore::new()),
+            ..WorkerServices::default()
+        };
+        let slow_worker = FlowActivities::new(
+            &slow_services,
+            crate::connect::ConnectClient::new("http://127.0.0.1:1", "tok"),
+            crate::ledger::ActionLedgerClient::new("http://127.0.0.1:1", "tok").unwrap(),
+            crate::control_plane::ControlPlaneClient::new("http://127.0.0.1:1", "tok").unwrap(),
+        );
+        let seed_store = flows_data::InMemoryBlobStore::new();
+        let valid_blob_ref = seed_store
+            .put(
+                "org_multi",
+                bytes::Bytes::from_static(br#"{"hydrated":true}"#),
+            )
+            .await
+            .unwrap();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let mut slow_blob_req = make_req("owner_slow_blob");
+        slow_blob_req.body = Some(json!({ "$blobRef": valid_blob_ref }));
+        slow_blob_req.idempotency_dedupe_deadline_ms = Some(now_ms + 30);
+        let slow_blob_res = slow_worker.run_http_request(slow_blob_req).await;
+        let Err(ActivityError::Application(blob_fail)) = slow_blob_res else {
+            panic!(
+                "expected IDEMPOTENCY_WINDOW_EXCEEDED after slow hydration, got {slow_blob_res:?}"
+            );
+        };
+        assert_eq!(blob_fail.type_name(), Some("IDEMPOTENCY_WINDOW_EXCEEDED"));
+        assert!(blob_fail.is_non_retryable());
+        assert_eq!(hits.load(Ordering::Acquire), 1);
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let mut slow_secret_req = make_req("owner_slow_secret");
+        slow_secret_req.idempotency_dedupe_key = Some("b".repeat(64));
+        slow_secret_req.headers.insert(
+            "authorization".into(),
+            flows_http::HeaderValueSpec::SecretRef {
+                secret_ref: "env:DEMO_KEY".into(),
+                prefix: Some("Bearer ".into()),
+            },
+        );
+        slow_secret_req.idempotency_dedupe_deadline_ms = Some(now_ms + 30);
+        let slow_secret_res = slow_worker.run_http_request(slow_secret_req).await;
+        let Err(ActivityError::Application(secret_fail)) = slow_secret_res else {
+            panic!(
+                "expected IDEMPOTENCY_WINDOW_EXCEEDED after slow secret resolution, got {slow_secret_res:?}"
+            );
+        };
+        assert_eq!(secret_fail.type_name(), Some("IDEMPOTENCY_WINDOW_EXCEEDED"));
+        assert!(secret_fail.is_non_retryable());
+        assert_eq!(hits.load(Ordering::Acquire), 1);
+
+        srv.abort();
     }
 }

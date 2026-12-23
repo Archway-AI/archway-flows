@@ -1,7 +1,13 @@
 'use client';
 
 import { canonicalizeJson, scanRawSecrets, sha256Hex } from '@archwayai/flows-config';
-import { exportTop25ConnectTools, type ExtensionManifest, type ExtensionPicker, type PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
+import {
+  exportTop25ConnectTools,
+  isValidCopilotConnectTool,
+  type ExtensionManifest,
+  type ExtensionPicker,
+  type PinnedConnectToolDescriptor,
+} from '@archwayai/flows-extensions';
 import {
   AlertCircle,
   AlertTriangle,
@@ -42,11 +48,19 @@ import {
   createNodeFromPaletteItem,
   generateUniqueNodeId,
 } from '../lib/palette';
+import {
+  captureNodeObservationIdentity,
+  filterCompatibleRecordedSteps,
+  mergeLocalObservedSchemas,
+  nodeIdentityMatches,
+  pruneSuppressedFlowPins,
+} from '../lib/upstream-schema';
 import type {
   PaletteItem,
   StudioDataSource,
   StudioFlow,
   StudioNode,
+  StudioObservedSchemas,
   StudioRunStep,
   StudioRun,
   StudioStickyNote,
@@ -115,10 +129,35 @@ export function replaceTriggerType(current: StudioNode, item: PaletteItem): Stud
 
 export function resolveWorkspaceConnectTools(
   customTools?: readonly PinnedConnectToolDescriptor[],
+  liveTools?: readonly PinnedConnectToolDescriptor[],
 ): readonly PinnedConnectToolDescriptor[] {
-  if (!customTools || customTools.length === 0) return DEFAULT_TOP25_CONNECT_TOOLS;
-  const seen = new Set(customTools.map(tool => tool.name));
-  return [...customTools, ...DEFAULT_TOP25_CONNECT_TOOLS.filter(tool => !seen.has(tool.name))];
+  const merged: PinnedConnectToolDescriptor[] = [];
+  const seen = new Set<string>();
+  for (const list of [customTools, liveTools, DEFAULT_TOP25_CONNECT_TOOLS]) {
+    if (!list) continue;
+    for (const tool of list) {
+      if (tool?.name && !seen.has(tool.name)) {
+        seen.add(tool.name);
+        merged.push(tool);
+      }
+    }
+  }
+  return merged;
+}
+
+export function selectCopilotConnectTools(
+  tools: readonly PinnedConnectToolDescriptor[],
+  maxTools = 100,
+): readonly PinnedConnectToolDescriptor[] {
+  const selected: PinnedConnectToolDescriptor[] = [];
+  const seen = new Set<string>();
+  for (const tool of tools) {
+    if (selected.length >= maxTools) break;
+    if (!isValidCopilotConnectTool(tool) || seen.has(tool.name)) continue;
+    seen.add(tool.name);
+    selected.push(tool);
+  }
+  return selected;
 }
 
 export function FlowsStudioWorkspace({
@@ -130,9 +169,20 @@ export function FlowsStudioWorkspace({
   connectConsoleUrl,
   connectTools,
 }: FlowsStudioWorkspaceProps) {
+  const [liveConnectTools, setLiveConnectTools] = useState<readonly PinnedConnectToolDescriptor[]>([]);
+  const [liveConnectAvailable, setLiveConnectAvailable] = useState(false);
+  const manualRefreshRequestedRef = useRef(false);
+  const [liveConnectRefreshToken, setLiveConnectRefreshToken] = useState(0);
+  const [observedRefreshToken, setObservedRefreshToken] = useState(0);
+  const observedRequestSeqRef = useRef(0);
+  const [serverObservedSchemas, setServerObservedSchemas] = useState<StudioObservedSchemas | null>(null);
   const effectiveConnectTools = useMemo(
-    () => resolveWorkspaceConnectTools(connectTools),
-    [connectTools],
+    () => resolveWorkspaceConnectTools(connectTools, liveConnectTools),
+    [connectTools, liveConnectTools],
+  );
+  const liveConnectToolNames = useMemo(
+    () => new Set(liveConnectTools.map(tool => tool.name)),
+    [liveConnectTools],
   );
   const rootRef = useRef<HTMLElement>(null);
   const flowRevision = useRef(0);
@@ -145,6 +195,19 @@ export function FlowsStudioWorkspace({
   const [dryRun, setDryRun] = useState<StudioRun | null>(null);
   const [revealCount, setRevealCount] = useState(0);
   const [runSteps, setRunSteps] = useState<StudioRunStep[]>([]);
+  const [runStepsSource, setRunStepsSource] = useState<'recorded' | 'simulated'>('recorded');
+  const [runStepsVersionId, setRunStepsVersionId] = useState<string | undefined>(undefined);
+  const [baselineFlow, setBaselineFlow] = useState<StudioFlow>(initialFlow);
+  const pinnedNodeIdentityRef = useRef<Map<string, ReturnType<typeof captureNodeObservationIdentity>>>(
+    new Map(
+      initialFlow.nodes
+        .filter(n => n.type === 'http_request' && Object.hasOwn(initialFlow.pinData ?? {}, n.id))
+        .map(n => [n.id, captureNodeObservationIdentity(n)]),
+    ),
+  );
+  const [currentFlowVersionId, setCurrentFlowVersionId] = useState<string | undefined>(() =>
+    dataSource.getLoadedVersionId?.(initialFlow.slug),
+  );
   const [runRefreshToken, setRunRefreshToken] = useState(0);
   const [paletteOpen, setPaletteOpen] = useState(true);
   const [copilotOpen, setCopilotOpen] = useState(false);
@@ -160,6 +223,21 @@ export function FlowsStudioWorkspace({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const busyActionRef = useRef<string | null>(null);
   busyActionRef.current = busyAction;
+  const mutationLockTokenRef = useRef<symbol | null>(null);
+  const acquireMutationLock = useCallback((action: string): symbol | null => {
+    if (mutationLockTokenRef.current !== null || busyActionRef.current) return null;
+    const token = Symbol(action);
+    mutationLockTokenRef.current = token;
+    busyActionRef.current = action;
+    setBusyAction(action);
+    return token;
+  }, []);
+  const releaseMutationLock = useCallback((token: symbol) => {
+    if (mutationLockTokenRef.current !== token) return;
+    mutationLockTokenRef.current = null;
+    busyActionRef.current = null;
+    setBusyAction(null);
+  }, []);
   const [statusMessage, setStatusMessage] = useState<string>('');
   const [errorMessage, setErrorMessage] = useState<string>('');
   const [codeDrafts, setCodeDrafts] = useState<Record<string, CodeSourceDraft>>({});
@@ -189,8 +267,18 @@ export function FlowsStudioWorkspace({
   useEffect(() => {
     latestFlowRef.current = initialFlow;
     serverPinsRef.current = structuredClone(initialFlow.pinData ?? {});
+    pinnedNodeIdentityRef.current = new Map(
+      initialFlow.nodes
+        .filter(n => n.type === 'http_request' && Object.hasOwn(initialFlow.pinData ?? {}, n.id))
+        .map(n => [n.id, captureNodeObservationIdentity(n)]),
+    );
     flowRevision.current += 1;
     setDryRun(null);
+    setRunSteps([]);
+    setRunStepsSource('recorded');
+    setRunStepsVersionId(undefined);
+    setBaselineFlow(initialFlow);
+    setCurrentFlowVersionId(dataSource.getLoadedVersionId?.(initialFlow.slug));
     setHistory(createHistory(initialFlow));
     setJsonDraft(JSON.stringify(initialFlow, null, 2));
     setJsonDirty(false);
@@ -217,6 +305,109 @@ export function FlowsStudioWorkspace({
     };
   }, [dataSource]);
 
+  const copilotConnectTools = useMemo(
+    () => selectCopilotConnectTools(liveConnectAvailable ? liveConnectTools : effectiveConnectTools),
+    [liveConnectAvailable, liveConnectTools, effectiveConnectTools],
+  );
+
+  useEffect(() => {
+    let active = true;
+    const rawProfile = flow.tenant?.connectProfileSlug;
+    const profile = typeof rawProfile === 'string' ? rawProfile.trim() : '';
+    const forceRefresh = manualRefreshRequestedRef.current;
+    manualRefreshRequestedRef.current = false;
+    setLiveConnectTools([]);
+    setLiveConnectAvailable(false);
+    if (!dataSource.listConnectTools || !profile) {
+      return;
+    }
+    dataSource
+      .listConnectTools(profile, forceRefresh ? { refresh: true } : undefined)
+      .then(result => {
+        if (active) {
+          setLiveConnectAvailable(result.liveAvailable === true);
+          setLiveConnectTools(result.liveAvailable ? result.tools : []);
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setLiveConnectAvailable(false);
+          setLiveConnectTools([]);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [dataSource, flow.tenant?.connectProfileSlug, liveConnectRefreshToken]);
+
+  useEffect(() => {
+    let active = true;
+    const seq = ++observedRequestSeqRef.current;
+    if (!dataSource.getObservedSchemas) {
+      setServerObservedSchemas(null);
+      return;
+    }
+    dataSource
+      .getObservedSchemas(flow.slug)
+      .then(observed => {
+        if (active && seq === observedRequestSeqRef.current) {
+          setServerObservedSchemas(observed);
+        }
+      })
+      .catch(() => {
+        if (active && seq === observedRequestSeqRef.current) {
+          setServerObservedSchemas(null);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [dataSource, flow.slug, runRefreshToken, observedRefreshToken]);
+
+  useEffect(() => {
+    let active = true;
+    const cached = dataSource.getLoadedVersionId?.(flow.slug);
+    if (cached) {
+      setCurrentFlowVersionId(cached);
+      return;
+    }
+    if (!dataSource.listVersions) return;
+    dataSource
+      .listVersions(flow.slug)
+      .then(versions => {
+        if (!active) return;
+        const activeVer = versions.find(v => v.published) ?? versions[0];
+        if (activeVer?.id) setCurrentFlowVersionId(activeVer.id);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [dataSource, flow.slug, runRefreshToken]);
+
+  const recordedRunSteps = useMemo(
+    () =>
+      runStepsSource === 'recorded'
+        ? filterCompatibleRecordedSteps(flow, runSteps, {
+            baselineFlow,
+            serverObserved: serverObservedSchemas,
+            runFlowVersionId: runStepsVersionId,
+            currentFlowVersionId,
+          })
+        : [],
+    [flow, runSteps, runStepsSource, baselineFlow, serverObservedSchemas, runStepsVersionId, currentFlowVersionId],
+  );
+
+  const observedSchemas = useMemo(
+    () =>
+      mergeLocalObservedSchemas(flow, recordedRunSteps, serverObservedSchemas, {
+        baselineFlow,
+        runFlowVersionId: runStepsVersionId,
+        currentFlowVersionId,
+      }),
+    [flow, recordedRunSteps, serverObservedSchemas, baselineFlow, runStepsVersionId, currentFlowVersionId],
+  );
+
   useEffect(() => {
     if (!jsonDirty) {
       setJsonDraft(JSON.stringify(flow, null, 2));
@@ -234,7 +425,13 @@ export function FlowsStudioWorkspace({
     [manifests],
   );
 
-  const validation = useMemo(() => validateStudioFlow(flow, effectiveConnectTools), [flow, effectiveConnectTools]);
+  const validation = useMemo(
+    () =>
+      liveConnectAvailable
+        ? validateStudioFlow(flow, liveConnectTools, { liveOnly: true })
+        : validateStudioFlow(flow, effectiveConnectTools),
+    [flow, liveConnectAvailable, liveConnectTools, effectiveConnectTools],
+  );
 
   const pendingInspectorErrors = useMemo(
     () => ({
@@ -307,12 +504,56 @@ export function FlowsStudioWorkspace({
     }
   }, []);
 
+  const pruneStaleHttpPins = useCallback(
+    (candidate: StudioFlow): { flow: StudioFlow; prunedIds: string[] } => {
+      if (!candidate.pinData) return { flow: candidate, prunedIds: [] };
+      const prunedIds: string[] = [];
+      for (const node of candidate.nodes) {
+        if (node.type !== 'http_request' || !Object.hasOwn(candidate.pinData, node.id)) continue;
+        const recordedMeta = pinnedNodeIdentityRef.current.get(node.id);
+        const baselineNode = baselineFlow.nodes.find(entry => entry.id === node.id);
+        const refMeta = recordedMeta ?? (baselineNode ? captureNodeObservationIdentity(baselineNode) : undefined);
+        if (refMeta && !nodeIdentityMatches(node, refMeta)) {
+          prunedIds.push(node.id);
+        }
+      }
+      if (prunedIds.length === 0) return { flow: candidate, prunedIds };
+      for (const id of prunedIds) {
+        pinnedNodeIdentityRef.current.delete(id);
+      }
+      return { flow: pruneSuppressedFlowPins(candidate, prunedIds), prunedIds };
+    },
+    [baselineFlow],
+  );
+
+  const sanitizeFlowPinsForPersistence = useCallback(
+    (candidate: StudioFlow): { flow: StudioFlow; suppressedNodeIds: Set<string> } => {
+      const { flow: afterLocalPrune, prunedIds } = pruneStaleHttpPins(candidate);
+      const merged = mergeLocalObservedSchemas(afterLocalPrune, recordedRunSteps, serverObservedSchemas, {
+        baselineFlow,
+        runFlowVersionId: runStepsVersionId,
+        currentFlowVersionId,
+      });
+      const suppressed = [...new Set([...prunedIds, ...(merged.suppressedPinNodeIds ?? [])])];
+      return {
+        flow: pruneSuppressedFlowPins(afterLocalPrune, suppressed),
+        suppressedNodeIds: new Set(suppressed),
+      };
+    },
+    [baselineFlow, currentFlowVersionId, pruneStaleHttpPins, recordedRunSteps, runStepsVersionId, serverObservedSchemas],
+  );
+
   const syncPinsToServer = useCallback(
-    async (targetFlow: StudioFlow): Promise<void> => {
+    async (targetFlow: StudioFlow, suppressedNodeIds?: ReadonlySet<string>): Promise<void> => {
       if (!dataSource.setPinData) return;
       await awaitPendingPinWrites();
       const latest = latestFlowRef.current;
-      const latestPins = latest.slug === targetFlow.slug ? (latest.pinData ?? {}) : (targetFlow.pinData ?? {});
+      const rawLatestPins = latest.slug === targetFlow.slug ? (latest.pinData ?? {}) : (targetFlow.pinData ?? {});
+      const latestPins: Record<string, unknown> = {};
+      for (const [nodeId, value] of Object.entries(rawLatestPins)) {
+        if (suppressedNodeIds?.has(nodeId)) continue;
+        latestPins[nodeId] = value;
+      }
       const savedNodeIds = new Set([targetFlow.trigger.id, ...targetFlow.nodes.map(node => node.id)]);
       const serverPins = serverPinsRef.current;
       const allKeys = new Set([...Object.keys(serverPins), ...Object.keys(latestPins)]);
@@ -338,6 +579,11 @@ export function FlowsStudioWorkspace({
       }
       if (tasks.length > 0) {
         await Promise.all(tasks);
+        observedRequestSeqRef.current += 1;
+        setServerObservedSchemas(null);
+        setDryRun(null);
+        setRunSteps(prev => prev.filter(step => !step.usedPinData && !step.skippedWrite && step.status !== 'skipped'));
+        setObservedRefreshToken(value => value + 1);
       }
     },
     [awaitPendingPinWrites, dataSource, enqueueServerPinWrite],
@@ -498,18 +744,24 @@ export function FlowsStudioWorkspace({
       setErrorMessage('Apply or discard pending raw JSON edits before saving.');
       return;
     }
-    setBusyAction('save');
+    const lockToken = acquireMutationLock('save');
+    if (!lockToken) return;
     setErrorMessage('');
     setStatusMessage('');
     try {
       await awaitPendingPinWrites();
       const revision = flowRevision.current;
-      const flowToSave = latestFlowRef.current;
+      const { flow: flowToSave, suppressedNodeIds } = sanitizeFlowPinsForPersistence(latestFlowRef.current);
       const saved = await dataSource.saveDraft(flowToSave);
-      await syncPinsToServer(flowToSave);
+      await syncPinsToServer(flowToSave, suppressedNodeIds);
+      const cleanSaved = pruneSuppressedFlowPins(saved, [...suppressedNodeIds]);
+      setBaselineFlow(cleanSaved);
+      setCurrentFlowVersionId(dataSource.getLoadedVersionId?.(cleanSaved.slug));
       if (revision === flowRevision.current) {
-        latestFlowRef.current = saved;
-        setHistory(prev => ({ ...prev, present: saved }));
+        latestFlowRef.current = cleanSaved;
+        setHistory(prev => ({ ...prev, present: cleanSaved }));
+        setCodeInputDrafts({});
+        setFilterDrafts({});
         setStatusMessage('Saved draft version.');
       } else {
         setStatusMessage('Saved earlier draft; newer local edits were preserved.');
@@ -518,7 +770,7 @@ export function FlowsStudioWorkspace({
     } catch (reason) {
       setErrorMessage(reason instanceof Error ? reason.message : 'Unable to save draft');
     } finally {
-      setBusyAction(null);
+      releaseMutationLock(lockToken);
     }
   }
 
@@ -531,26 +783,38 @@ export function FlowsStudioWorkspace({
       setErrorMessage('Apply or discard pending raw JSON edits before publishing.');
       return;
     }
-    setBusyAction('publish');
+    const lockToken = acquireMutationLock('publish');
+    if (!lockToken) return;
     setErrorMessage('');
     setStatusMessage('');
     try {
       await awaitPendingPinWrites();
       const revision = flowRevision.current;
-      const flowToPublish = latestFlowRef.current;
-      await dataSource.saveDraft(flowToPublish);
-      await syncPinsToServer(flowToPublish);
-      await dataSource.publishFlow(flowToPublish.slug);
+      const { flow: flowToPublish, suppressedNodeIds } = sanitizeFlowPinsForPersistence(latestFlowRef.current);
+      const savedResult = dataSource.saveDraftWithVersion
+        ? await dataSource.saveDraftWithVersion(flowToPublish)
+        : { flow: await dataSource.saveDraft(flowToPublish), versionId: dataSource.getLoadedVersionId?.(flowToPublish.slug) };
+      await syncPinsToServer(flowToPublish, suppressedNodeIds);
+      await dataSource.publishFlow(flowToPublish.slug, savedResult.versionId);
+      const cleanPublished = pruneSuppressedFlowPins(savedResult.flow, [...suppressedNodeIds]);
+      setBaselineFlow(cleanPublished);
+      setCurrentFlowVersionId(savedResult.versionId ?? dataSource.getLoadedVersionId?.(flowToPublish.slug));
       setRunRefreshToken(value => value + 1);
       setStatusMessage(
         revision === flowRevision.current
           ? 'Published active flow version.'
           : 'Published earlier draft; newer local edits remain unpublished.',
       );
+      if (revision === flowRevision.current) {
+        latestFlowRef.current = cleanPublished;
+        setHistory(prev => ({ ...prev, present: cleanPublished }));
+        setCodeInputDrafts({});
+        setFilterDrafts({});
+      }
     } catch (reason) {
       setErrorMessage(reason instanceof Error ? reason.message : 'Unable to publish flow');
     } finally {
-      setBusyAction(null);
+      releaseMutationLock(lockToken);
     }
   }
 
@@ -571,13 +835,37 @@ export function FlowsStudioWorkspace({
       }
       const saveKey = `${startSlug}:${nodeId}`;
       const snapshotPayload = payload === null ? null : structuredClone(payload);
+      const startNode = latestFlowRef.current.nodes.find(node => node.id === nodeId);
+      const capturedStartIdentity =
+        snapshotPayload !== null && startNode?.type === 'http_request'
+          ? captureNodeObservationIdentity(startNode)
+          : null;
       const previous = pinQueueByNodeRef.current.get(saveKey) ?? Promise.resolve();
       const queued = previous
         .catch(() => {})
         .then(async () => {
           await dataSource.setPinData?.(startSlug, nodeId, snapshotPayload);
+          const currentAfterWrite = latestFlowRef.current;
+          const nodeAfterWrite = currentAfterWrite.nodes.find(node => node.id === nodeId);
+          const identityDriftedDuringWrite =
+            capturedStartIdentity !== null &&
+            (currentAfterWrite.slug !== startSlug ||
+              !nodeAfterWrite ||
+              !nodeIdentityMatches(nodeAfterWrite, capturedStartIdentity));
+          if (identityDriftedDuringWrite) {
+            await dataSource.setPinData?.(startSlug, nodeId, null).catch(() => {});
+            delete serverPinsRef.current[nodeId];
+            pinnedNodeIdentityRef.current.delete(nodeId);
+            setServerObservedSchemas(null);
+            observedRequestSeqRef.current += 1;
+            setObservedRefreshToken(value => value + 1);
+            setStatusMessage(`Discarded stale fixture for ${nodeId} because the HTTP node changed while saving.`);
+            return;
+          }
           if (snapshotPayload === null) {
             delete serverPinsRef.current[nodeId];
+            pinnedNodeIdentityRef.current.delete(nodeId);
+            setServerObservedSchemas(null);
           } else {
             Object.defineProperty(serverPinsRef.current, nodeId, {
               value: structuredClone(snapshotPayload),
@@ -585,7 +873,13 @@ export function FlowsStudioWorkspace({
               writable: true,
               configurable: true,
             });
+            if (capturedStartIdentity !== null) {
+              pinnedNodeIdentityRef.current.set(nodeId, capturedStartIdentity);
+            }
           }
+          observedRequestSeqRef.current += 1;
+          setRunSteps(prev => prev.filter(step => !step.usedPinData && !step.skippedWrite && step.status !== 'skipped'));
+          setObservedRefreshToken(value => value + 1);
           const current = latestFlowRef.current;
           const canApply =
             current.slug === startSlug &&
@@ -669,12 +963,14 @@ export function FlowsStudioWorkspace({
       setErrorMessage('Refused Copilot draft containing raw secrets.');
       return;
     }
-    const checked = validateStudioFlow(nextFlow, effectiveConnectTools);
+    const checked = liveConnectAvailable
+      ? validateStudioFlow(nextFlow, liveConnectTools, { liveOnly: true })
+      : validateStudioFlow(nextFlow, effectiveConnectTools);
     if (!checked.ok) {
       setErrorMessage('Refused Copilot draft that failed Studio validation.');
       return;
     }
-    const laidOut = applyAutoLayoutToFlow(nextFlow);
+    const laidOut = pruneStaleHttpPins(applyAutoLayoutToFlow(nextFlow)).flow;
     commitFlow(laidOut);
     setCopilotOpen(false);
     updateTab('editor');
@@ -691,20 +987,28 @@ export function FlowsStudioWorkspace({
       setErrorMessage('Apply or discard pending raw JSON edits before running a dry run.');
       return;
     }
-    setBusyAction('simulate');
+    const lockToken = acquireMutationLock('simulate');
+    if (!lockToken) return;
     setErrorMessage('');
     setStatusMessage('');
     try {
       await awaitPendingPinWrites();
       const revision = flowRevision.current;
-      const flowForDryRun = latestFlowRef.current;
+      const { flow: flowForDryRun, suppressedNodeIds } = sanitizeFlowPinsForPersistence(latestFlowRef.current);
       if (editable) {
-        await dataSource.saveDraft(flowForDryRun);
-        await syncPinsToServer(flowForDryRun);
+        const savedForDryRun = await dataSource.saveDraft(flowForDryRun);
+        await syncPinsToServer(flowForDryRun, suppressedNodeIds);
+        const cleanSavedForDryRun = pruneSuppressedFlowPins(savedForDryRun, [...suppressedNodeIds]);
+        setBaselineFlow(cleanSavedForDryRun);
+        if (revision === flowRevision.current) {
+          latestFlowRef.current = cleanSavedForDryRun;
+          setHistory(prev => ({ ...prev, present: cleanSavedForDryRun }));
+        }
       }
       const run = await dataSource.simulateFlow(flowForDryRun.slug);
       if (revision !== flowRevision.current) { setStatusMessage('Flow changed during the dry run. Run it again to see the current trace.'); return; }
       setRunSteps(run.steps ?? []);
+      setRunStepsSource('simulated');
       setRunRefreshToken(value => value + 1);
       setSelectedRunId(run.id);
       setDryRun(run);
@@ -714,9 +1018,9 @@ export function FlowsStudioWorkspace({
     } catch (reason) {
       setErrorMessage(reason instanceof Error ? reason.message : 'Unable to run simulation');
     } finally {
-      setBusyAction(null);
+      releaseMutationLock(lockToken);
     }
-  }, [awaitPendingPinWrites, dataSource, editable, hasPendingInspectorErrors, jsonDirty, onQueryChange, syncPinsToServer]);
+  }, [acquireMutationLock, awaitPendingPinWrites, dataSource, editable, hasPendingInspectorErrors, jsonDirty, onQueryChange, releaseMutationLock, sanitizeFlowPinsForPersistence, syncPinsToServer]);
 
   function handleApplyJson() {
     setErrorMessage('');
@@ -750,7 +1054,16 @@ export function FlowsStudioWorkspace({
       if (parsed.slug !== latestFlowRef.current.slug) {
         throw new Error('Flow JSON slug must match the open flow.');
       }
-      const nextFlow = parsed as unknown as StudioFlow;
+      if (parsed.tenant !== undefined) {
+        if (!parsed.tenant || typeof parsed.tenant !== 'object' || Array.isArray(parsed.tenant)) {
+          throw new Error('Flow JSON tenant must be an object.');
+        }
+        const rawSlug = (parsed.tenant as Record<string, unknown>).connectProfileSlug;
+        if (rawSlug !== undefined && typeof rawSlug !== 'string') {
+          throw new Error('Flow JSON tenant.connectProfileSlug must be a string.');
+        }
+      }
+      const nextFlow = pruneStaleHttpPins(parsed as unknown as StudioFlow).flow;
       commitFlow(nextFlow);
       setStatusMessage('Applied JSON changes to canvas.');
     } catch (reason) {
@@ -778,10 +1091,11 @@ export function FlowsStudioWorkspace({
     if (isSelectedTrigger) {
       commitFlow({ ...flow, trigger: updated });
     } else {
-      commitFlow({
+      const candidateFlow: StudioFlow = {
         ...flow,
         nodes: flow.nodes.map(entry => (entry.id === updated.id ? updated : entry)),
-      });
+      };
+      commitFlow(pruneStaleHttpPins(candidateFlow).flow);
     }
   }
 
@@ -910,7 +1224,7 @@ export function FlowsStudioWorkspace({
                   dataSource={dataSource}
                   editable={editable}
                   canAuthor={canEditFlow}
-                  connectTools={effectiveConnectTools}
+                  connectTools={copilotConnectTools}
                   onApply={(nextFlow, summary, expectedFingerprint) =>
                     applyCopilotRef.current(nextFlow, summary, expectedFingerprint)
                   }
@@ -931,7 +1245,7 @@ export function FlowsStudioWorkspace({
     copilotOpen,
     contentSha256,
     jsonDirty,
-    effectiveConnectTools,
+    copilotConnectTools,
   ]);
   useFlowsPageHeader(frameHeaderOverride);
 
@@ -1198,7 +1512,7 @@ export function FlowsStudioWorkspace({
         {showPalette && <NodePalette items={palette} onAdd={addPaletteItem} />}
 
         <div className="studio-stage">
-          {tab === 'gitops' ? <GitOpsPanel flow={flow} editable={editable} canPublish={canPublishFlow} dataSource={dataSource} onChange={commitFlow} onPublished={() => setRunRefreshToken(count => count + 1)} onReplaceFlow={next => { latestFlowRef.current = next; flowRevision.current += 1; setHistory(createHistory(next)); setDryRun(null); setJsonDirty(false); setCodeDrafts({}); setCodeInputDrafts({}); setCodeInputModes({}); setFilterDrafts({}); setErrorMessage(''); }} /> : tab === 'json' ? (
+          {tab === 'gitops' ? <GitOpsPanel flow={flow} editable={editable} canPublish={canPublishFlow} mutationBusy={Boolean(busyAction)} hasUnappliedDrafts={jsonDirty || hasPendingInspectorErrors} acquireMutationLock={() => acquireMutationLock('gitops')} releaseMutationLock={releaseMutationLock} dataSource={dataSource} onChange={commitFlow} getFlowRevision={() => flowRevision.current} onPublished={() => setRunRefreshToken(count => count + 1)} onReplaceFlow={(next, expectedRevision) => { setBaselineFlow(next); setCurrentFlowVersionId(dataSource.getLoadedVersionId?.(next.slug) ?? undefined); setObservedRefreshToken(count => count + 1); const hasLocalDrafts = jsonDirty || hasPendingInspectorErrors; if ((expectedRevision !== undefined && flowRevision.current !== expectedRevision) || hasLocalDrafts) { setStatusMessage('Applied draft; newer local edits were preserved.'); return; } latestFlowRef.current = next; flowRevision.current += 1; setHistory(createHistory(next)); setDryRun(null); setJsonDirty(false); setCodeDrafts({}); setCodeInputDrafts({}); setCodeInputModes({}); setFilterDrafts({}); setErrorMessage(''); }} /> : tab === 'json' ? (
             <div className="studio-json-pane">
               <div className="studio-json-bar">
                 <span className="studio-muted mono">SHA-256 {contentSha256}</span>
@@ -1259,7 +1573,7 @@ export function FlowsStudioWorkspace({
             dataSource={dataSource}
             editable={editable}
             canAuthor={canEditFlow}
-            connectTools={effectiveConnectTools}
+            connectTools={copilotConnectTools}
             onApply={handleApplyCopilotDraft}
             onClose={() => setCopilotOpen(false)}
           />
@@ -1274,8 +1588,13 @@ export function FlowsStudioWorkspace({
             canReplay={canPublishFlow}
             onRunChange={updateSelectedRun}
             onNodeChange={updateSelectedNode}
-            onStepsLoaded={setRunSteps}
+            onStepsLoaded={(steps, source, flowVersionId) => {
+              setRunSteps(steps);
+              setRunStepsSource(source);
+              setRunStepsVersionId(flowVersionId);
+            }}
             onRunDrySimulation={() => void handleDryRun()}
+            simulationDisabled={Boolean(busyAction)}
             onPinOutput={editable ? handlePinStepOutput : undefined}
             actionLedgerUrl={actionLedgerUrl}
           />
@@ -1314,7 +1633,18 @@ export function FlowsStudioWorkspace({
             dataSource={dataSource}
             manifests={manifests ?? []}
             connectTools={effectiveConnectTools}
-            runSteps={runSteps}
+            liveConnectTools={liveConnectTools}
+            liveConnectToolNames={liveConnectToolNames}
+            observedSchemas={observedSchemas}
+            onRefreshConnectTools={
+              dataSource.listConnectTools
+                ? () => {
+                    manualRefreshRequestedRef.current = true;
+                    setLiveConnectRefreshToken(count => count + 1);
+                  }
+                : undefined
+            }
+            runSteps={recordedRunSteps}
             commitFlow={commitFlow}
             node={selectedNode}
             isTrigger={isSelectedTrigger}
@@ -1325,13 +1655,22 @@ export function FlowsStudioWorkspace({
             connectProfileSlug={flow.tenant?.connectProfileSlug}
             connectConsoleUrl={connectConsoleUrl}
             codeDrafts={codeDrafts}
-            onCodeDraftsChange={setCodeDrafts}
+            onCodeDraftsChange={updater => {
+              flowRevision.current += 1;
+              setCodeDrafts(updater);
+            }}
             codeInputDrafts={codeInputDrafts}
-            onCodeInputDraftsChange={setCodeInputDrafts}
+            onCodeInputDraftsChange={updater => {
+              flowRevision.current += 1;
+              setCodeInputDrafts(updater);
+            }}
             codeInputModes={codeInputModes}
             onCodeInputModesChange={setCodeInputModes}
             filterDrafts={filterDrafts}
-            onFilterDraftsChange={setFilterDrafts}
+            onFilterDraftsChange={updater => {
+              flowRevision.current += 1;
+              setFilterDrafts(updater);
+            }}
             onCommitPin={editable ? handleCommitPinData : undefined}
             onChange={handleUpdateNode}
             onDelete={!isSelectedTrigger ? handleDeleteSelectedNode : undefined}

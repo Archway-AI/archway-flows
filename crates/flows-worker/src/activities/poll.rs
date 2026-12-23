@@ -136,7 +136,10 @@ fn map_control_plane_error(
 fn map_http_error(error: HttpError) -> ActivityError {
     let permanent = !matches!(
         error,
-        HttpError::Timeout | HttpError::DnsResolutionFailed | HttpError::RequestFailed
+        HttpError::Timeout
+            | HttpError::DnsResolutionFailed
+            | HttpError::RequestFailed
+            | HttpError::SecretResolutionUnavailable
     );
     failure(error.code(), permanent)
 }
@@ -512,9 +515,10 @@ impl FlowActivities {
                 ) {
                     if qp.is_empty()
                         || qp.len() > 64
-                        || !qp
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+                        || !qp.bytes().all(|b| {
+                            b.is_ascii_alphanumeric()
+                                || matches!(b, b'_' | b'.' | b'-' | b'[' | b']')
+                        })
                     {
                         return Err(failure("POLL_INVALID_CONFIG", true));
                     }
@@ -537,6 +541,20 @@ impl FlowActivities {
                     }
                     secrets::inspect(&json!({"nodes":[{"type":"http_request","headers":headers}]}))
                         .map_err(|_| failure("POLL_INVALID_CONFIG", true))?;
+                    for spec in headers.values() {
+                        if let HeaderValueSpec::SecretRef { secret_ref, .. } = spec
+                            && secret_ref.starts_with("connect:")
+                        {
+                            let Some((profile, _)) =
+                                crate::secrets::parse_connect_secret_ref(secret_ref)
+                            else {
+                                return Err(failure("POLL_INVALID_CONFIG", true));
+                            };
+                            if profile != connect_profile_slug {
+                                return Err(failure("FORBIDDEN_SECRET_PROFILE", true));
+                            }
+                        }
+                    }
                 }
                 let url_string = parsed_url.to_string();
                 let _permit = self
@@ -545,9 +563,9 @@ impl FlowActivities {
                 let mut request = HttpRequest::new(Method::GET, url_string);
                 request.headers = headers;
                 request.side_effects = Some(SideEffects::None);
-                let response = self
+                let (response, scrubber) = self
                     .http_client
-                    .execute(org_id, request)
+                    .execute_with_scrubber(org_id, request)
                     .await
                     .map_err(map_http_error)?;
                 let code = response.status.as_u16();
@@ -555,8 +573,10 @@ impl FlowActivities {
                     let permanent = code < 500 && code != 429;
                     return Err(failure("POLL_SOURCE_HTTP_ERROR", permanent));
                 }
-                serde_json::from_slice::<Value>(&response.body)
-                    .map_err(|_| failure("POLL_INVALID_RESPONSE", true))
+                let mut value = serde_json::from_slice::<Value>(&response.body)
+                    .map_err(|_| failure("POLL_INVALID_RESPONSE", true))?;
+                scrubber.scrub_value(&mut value);
+                Ok(value)
             }
             _ => Err(failure("POLL_INVALID_CONFIG", true)),
         }
@@ -646,5 +666,112 @@ mod tests {
             let bytes = serde_json::to_vec(&full_req).unwrap().len();
             assert!(bytes <= MAX_BATCH_BYTES, "envelope exceeded cap: {bytes}");
         }
+    }
+
+    #[tokio::test]
+    async fn poll_http_source_scrubs_echoed_opaque_resolved_credentials() {
+        use std::{net::SocketAddr, sync::Arc};
+
+        use async_trait::async_trait;
+        use axum::{Json, Router, http::HeaderMap, routing::get};
+        use flows_http::{
+            DnsResolver, HttpClient, HttpClientConfig, SecretResolver, SecretValue, SsrfPolicy,
+        };
+        use tokio::net::TcpListener;
+
+        use crate::{
+            activities::WorkerServices,
+            connect::{ConnectClient, ConnectEndpoint, ConnectEndpointResolver},
+            control_plane::ControlPlaneClient,
+            ledger::ActionLedgerClient,
+        };
+
+        const OPAQUE: &str = "opaque-poll-secret-55443322";
+
+        struct FixedDns(SocketAddr);
+        #[async_trait]
+        impl DnsResolver for FixedDns {
+            async fn resolve(&self, _host: &str, _port: u16) -> Result<Vec<SocketAddr>, HttpError> {
+                Ok(vec![self.0])
+            }
+        }
+
+        struct PollSecret;
+        #[async_trait]
+        impl SecretResolver for PollSecret {
+            async fn resolve_for_host(
+                &self,
+                _org_id: &str,
+                _secret_ref: &str,
+                _target_host: &str,
+            ) -> Result<SecretValue, HttpError> {
+                Ok(SecretValue::new(OPAQUE))
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        let app = Router::new().route(
+            "/items",
+            get(|headers: HeaderMap| async move {
+                let received = headers
+                    .get("x-poll-key")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                Json(json!({
+                    "items": [{ "id": "it_1", "echo": received }],
+                    "nextCursor": "c_2"
+                }))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let cfg = HttpClientConfig {
+            ssrf: SsrfPolicy {
+                allow_insecure_http_for_test: true,
+                allowed_test_addrs: [addr].into(),
+                ..SsrfPolicy::default()
+            },
+            ..HttpClientConfig::default()
+        };
+        let services = WorkerServices {
+            http_client: HttpClient::new(cfg)
+                .unwrap()
+                .with_dns_resolver(Arc::new(FixedDns(addr)))
+                .with_secret_resolver(Arc::new(PollSecret)),
+            ..WorkerServices::default()
+        };
+        let connect = ConnectClient::with_shared_resolver(Arc::new(
+            ConnectEndpointResolver::single_tenant_dev(ConnectEndpoint {
+                url: "http://127.0.0.1:1".into(),
+                bearer: "dev".into(),
+            }),
+        ));
+        let activities = FlowActivities::new(
+            &services,
+            connect,
+            ActionLedgerClient::new("http://127.0.0.1:1", "dev").unwrap(),
+            ControlPlaneClient::new("http://127.0.0.1:1", "dev").unwrap(),
+        );
+        let source_val = json!({
+            "kind": "http_request",
+            "method": "GET",
+            "url": format!("http://source.test:{port}/items"),
+            "headers": {
+                "x-poll-key": { "$secretRef": "connect:primary/poll.key" }
+            }
+        });
+        let value = activities
+            .fetch_poll_source("org_1", "primary", source_val.as_object().unwrap(), None)
+            .await
+            .unwrap();
+        let serialized = serde_json::to_string(&value).unwrap();
+        assert!(!serialized.contains(OPAQUE));
+        assert_eq!(value["items"][0]["id"], "it_1");
+        assert_eq!(value["items"][0]["echo"], Value::Null);
+        assert_eq!(value["nextCursor"], "c_2");
+        server.abort();
     }
 }

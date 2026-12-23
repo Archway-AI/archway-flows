@@ -28,6 +28,37 @@ interface VerifiedDraftState {
   readonly verifiedEngine: PreviewEngine;
 }
 
+export const MAX_COPILOT_REQUEST_BYTES = 240 * 1024;
+const utf8Encoder = new TextEncoder();
+
+export function measureCopilotRequestBytes(payload: unknown): number {
+  return utf8Encoder.encode(JSON.stringify(payload)).length;
+}
+
+export function fitCopilotConnectToolsToByteBudget(
+  basePayload: { readonly prompt: string; readonly slug: string; readonly currentFlow: StudioFlow },
+  connectTools: readonly PinnedConnectToolDescriptor[],
+  maxBytes = MAX_COPILOT_REQUEST_BYTES,
+): { readonly ok: true; readonly connectTools: readonly PinnedConnectToolDescriptor[]; readonly bytes: number } | { readonly ok: false; readonly bytes: number } {
+  const baseBytes = measureCopilotRequestBytes(basePayload);
+  if (baseBytes > maxBytes) {
+    return { ok: false, bytes: baseBytes };
+  }
+  if (!connectTools.length) {
+    return { ok: true, connectTools: [], bytes: baseBytes };
+  }
+  const fitted: PinnedConnectToolDescriptor[] = [];
+  let lastBytes = baseBytes;
+  for (const tool of connectTools) {
+    const candidate = [...fitted, tool];
+    const nextBytes = measureCopilotRequestBytes({ ...basePayload, connectTools: candidate });
+    if (nextBytes > maxBytes) continue;
+    fitted.push(tool);
+    lastBytes = nextBytes;
+  }
+  return { ok: true, connectTools: fitted, bytes: lastBytes };
+}
+
 const STARTER_PROMPTS = [
   'When a high-value order over $500 is created, look up the order, require Action Ledger approval, and hold fulfillment.',
   'When a review is submitted with rating 2 or lower, format the payload in JavaScript and alert helpdesk.',
@@ -72,11 +103,21 @@ export function CopilotPanel({
     setError('');
     setDraftState(null);
     try {
+      const budgeted = fitCopilotConnectToolsToByteBudget(
+        { prompt: text, slug: flow.slug, currentFlow: flow },
+        connectTools,
+      );
+      if (!budgeted.ok) {
+        setError(
+          `Copilot request (${Math.ceil(budgeted.bytes / 1024)} KiB) exceeds the 240 KiB size limit. Reduce the prompt or pinned fixture size before drafting.`,
+        );
+        return;
+      }
       const result = await dataSource.draftWithCopilot({
         prompt: text,
         slug: flow.slug,
         currentFlow: flow,
-        ...(connectTools.length ? { connectTools } : {}),
+        ...(budgeted.connectTools.length ? { connectTools: budgeted.connectTools } : {}),
       });
       if (seq !== requestSeq.current) return;
       if (result.definition.slug !== flow.slug) {

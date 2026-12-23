@@ -42,8 +42,13 @@ impl DnsResolver for Resolver {
 
 #[async_trait]
 impl SecretResolver for Resolver {
-    async fn resolve(&self, org_id: &str, secret_ref: &str) -> Result<SecretValue, HttpError> {
-        if org_id == ORG && secret_ref == "vault:orders/key" {
+    async fn resolve_for_host(
+        &self,
+        org_id: &str,
+        secret_ref: &str,
+        target_host: &str,
+    ) -> Result<SecretValue, HttpError> {
+        if org_id == ORG && secret_ref == "vault:orders/key" && target_host == "orders.test" {
             Ok(SecretValue::new(RESOLVED))
         } else {
             Err(HttpError::SecretResolutionFailed)

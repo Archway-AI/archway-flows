@@ -456,7 +456,10 @@ test("writes require explicit Connect effects and a runtime-dependent key", () =
     const keyed = $expr => ({ ...node, idempotencyKey: { $expr } });
     assert.deepEqual(kernel.validateFlow(flow(keyed("trigger.event_id"))), clean);
     assert.deepEqual(kernel.validateFlow(flow({ id: "a", type: "noop" }, keyed("steps.a.output.id"))), clean);
-    assert.deepEqual(kernel.validateFlow(flow({ id: "items", type: "for_each", body: [keyed("loop.index")] })), clean);
+    if (node.type === "http_request") {
+      rejects({ id: "items", type: "for_each", body: [keyed("loop.index")] }, "INVALID_IDEMPOTENCY_KEY");
+    }
+    assert.deepEqual(kernel.validateFlow(flow({ id: "items", type: "for_each", body: [keyed("concat('key:', loop.index)")] })), clean);
   }
   for (const method of ["get", "HeAd", "OPTIONS"]) {
     assert.deepEqual(kernel.validateFlow(flow({ ...http, method })), clean);
@@ -464,7 +467,11 @@ test("writes require explicit Connect effects and a runtime-dependent key", () =
 });
 
 test("Connect descriptors pin name and digest, including in inline bodies", async () => {
-  const descriptor = { name: "read", inputSchema: { type: "object" } };
+  const descriptor = {
+    name: "read",
+    inputSchema: { type: "object" },
+    annotations: { readOnlyHint: true, destructiveHint: false },
+  };
   const lookup = {
     id: "lookup", type: "connect_tool", sideEffects: "none", tool: "read",
     schemaHash: kernel.toolDigest(descriptor),
@@ -473,6 +480,28 @@ test("Connect descriptors pin name and digest, including in inline bodies", asyn
   const check = entry => validateFlowWithSchemas(definition, { read: entry }, { strictTools: true });
   assert.deepEqual(await check(descriptor), clean);
   assert.deepEqual(await check(descriptor.inputSchema), clean);
+  const unannotated = { name: "read", inputSchema: { type: "object" } };
+  const unannotatedDef = flow({
+    id: "items", type: "for_each",
+    body: [{ ...lookup, schemaHash: kernel.toolDigest(unannotated) }],
+  });
+  assert.equal(
+    (await validateFlowWithSchemas(unannotatedDef, { read: unannotated }, { strictTools: true })).errors[0].code,
+    "INVALID_SIDE_EFFECTS",
+  );
+  const destructive = {
+    name: "read",
+    inputSchema: { type: "object" },
+    annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: true },
+  };
+  const idempDef = flow({
+    id: "items", type: "for_each",
+    body: [{ ...lookup, sideEffects: "idempotent", schemaHash: kernel.toolDigest(destructive) }],
+  });
+  assert.equal(
+    (await validateFlowWithSchemas(idempDef, { read: destructive }, { strictTools: true })).errors[0].code,
+    "INVALID_SIDE_EFFECTS",
+  );
   for (const bad of [{ ...descriptor, description: "edited" }, { ...descriptor, annotations: [1.5] }]) {
     assert.equal((await check(bad)).errors[0].code, "SCHEMA_HASH_MISMATCH");
   }

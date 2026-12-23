@@ -80,7 +80,11 @@ impl Temporal {
 }
 
 fn tool_def(name: &str) -> Value {
-    json!({"name": name, "inputSchema": {"type": "object", "properties": {}}})
+    json!({
+        "name": name,
+        "inputSchema": {"type": "object", "properties": {}},
+        "annotations": {"readOnlyHint": true, "destructiveHint": false}
+    })
 }
 
 async fn mcp_rpc(

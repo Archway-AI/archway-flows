@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
-import { BUILTIN_ESTATE_MANIFESTS, type ExtensionManifest, type PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
+import { BUILTIN_ESTATE_MANIFESTS, computeToolDigest, type ExtensionManifest, type PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
 import { evaluateKernelExpr, evaluateKernelFilter } from '@archwayai/flows-config';
 import { createApiDataSource, FlowsApiClient } from '../api-client';
 import {
@@ -72,7 +72,7 @@ const sampleFlow: StudioFlow = {
       type: 'query',
       title: 'Score CRM',
       tool: 'crm_score_account',
-      schemaHash: `sha256:${'a'.repeat(64)}`,
+      schemaHash: computeToolDigest(customConnectTools[0]!),
       sideEffects: 'none',
       args: { account_id: 'acc_1' },
     },

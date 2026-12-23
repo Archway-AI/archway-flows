@@ -219,7 +219,9 @@ impl Harness {
         let replay = WorkflowReplayer::new(
             WorkflowReplayerOptions::new()
                 .register_workflow::<FlowRun>()?
+                .register_workflow::<flows_worker::workflow::FlowRunV2>()?
                 .register_workflow::<FlowBatchChild>()?
+                .register_workflow::<flows_worker::workflow::FlowBatchChildV2>()?
                 .build(),
         )?;
         Ok(Self {

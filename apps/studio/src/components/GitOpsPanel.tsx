@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { planStudioConfig, exportStudioConfig } from '../lib/gitops';
 import type { StudioDataSource, StudioFlow, StudioFlowVersion } from '../lib/types';
 
-export function GitOpsPanel({ flow, editable, canPublish = editable, dataSource, onChange, onReplaceFlow, onPublished }: { flow: StudioFlow; editable: boolean; canPublish?: boolean; dataSource: StudioDataSource; onChange: (flow: StudioFlow) => void; onReplaceFlow: (flow: StudioFlow) => void; onPublished?: () => void }) {
+export function GitOpsPanel({ flow, editable, canPublish = editable, mutationBusy = false, hasUnappliedDrafts = false, acquireMutationLock, releaseMutationLock, dataSource, onChange, onReplaceFlow, getFlowRevision, onPublished }: { flow: StudioFlow; editable: boolean; canPublish?: boolean; mutationBusy?: boolean; hasUnappliedDrafts?: boolean; acquireMutationLock?: () => symbol | null; releaseMutationLock?: (token: symbol) => void; dataSource: StudioDataSource; onChange: (flow: StudioFlow) => void; onReplaceFlow: (flow: StudioFlow, expectedRevision?: number) => void; getFlowRevision?: () => number; onPublished?: () => void }) {
   const [versions, setVersions] = useState<StudioFlowVersion[]>([]);
   const [versionRefresh, setVersionRefresh] = useState(0);
   const [rollbackId, setRollbackId] = useState<string | null>(null);
@@ -31,23 +31,33 @@ export function GitOpsPanel({ flow, editable, canPublish = editable, dataSource,
     return () => { live = false; };
   }, [dataSource, flow.slug]);
   async function rollback(id: string) {
-    if (!editable || !canPublish) return;
-    try { await dataSource.publishFlow(flow.slug, id); onReplaceFlow(await dataSource.getFlow(flow.slug)); onPublished?.(); setVersionRefresh(value => value + 1); setRollbackId(null); setError(''); setNotice('Version published.'); }
+    if (!editable || !canPublish || mutationBusy) return;
+    if (hasUnappliedDrafts) { setError('Apply or discard pending JSON/inspector edits before rolling back.'); return; }
+    const lockToken = acquireMutationLock ? acquireMutationLock() : Symbol('gitops');
+    if (!lockToken) return;
+    const startRev = getFlowRevision?.();
+    try { await dataSource.publishFlow(flow.slug, id); onReplaceFlow(await dataSource.getFlow(flow.slug), startRev); onPublished?.(); setVersionRefresh(value => value + 1); setRollbackId(null); setError(''); setNotice('Version published.'); }
     catch (reason) { setError(reason instanceof Error ? reason.message : 'Unable to publish version'); }
+    finally { releaseMutationLock?.(lockToken); }
   }
   async function apply() {
-    if (!editable || !plan?.ok || hasDeletes) return;
+    if (!editable || mutationBusy || !plan?.ok || hasDeletes) return;
+    if (hasUnappliedDrafts) { setError('Apply or discard pending JSON/inspector edits before applying a GitOps plan.'); return; }
     if ((plan.effective_resources.schedules?.length ?? 0) > 0) { setError('Schedules cannot be applied from this organization.'); return; }
+    const lockToken = acquireMutationLock ? acquireMutationLock() : Symbol('gitops');
+    if (!lockToken) return;
     const candidates = plan.effective_resources.flows as StudioFlow[];
     const changes = new Set(plan.operations.filter(operation => operation.resource === 'flow' && operation.action !== 'delete').map(operation => operation.slug));
     const completed: string[] = [];
+    const startRev = getFlowRevision?.();
     try {
       for (const candidate of candidates) if (changes.has(candidate.slug)) {
         const saved = await dataSource.saveDraft(candidate); completed.push(saved.slug);
-        if (saved.slug === flow.slug) onChange(saved);
+        if (saved.slug === flow.slug) onReplaceFlow(saved, startRev);
       }
       setWorkspaceFlows(await dataSource.listFlows()); setError(''); setNotice('Plan applied as drafts.'); setVersionRefresh(value => value + 1);
     } catch (reason) { setError(`${reason instanceof Error ? reason.message : 'Unable to apply plan'}${completed.length ? `. Saved before the error: ${completed.join(', ')}` : ''}`); }
+    finally { releaseMutationLock?.(lockToken); }
   }
   async function copy() {
     try { await navigator.clipboard.writeText(text); setError(''); setNotice('JSON copied.'); }
@@ -63,7 +73,7 @@ export function GitOpsPanel({ flow, editable, canPublish = editable, dataSource,
       {plan && !plan.ok && <pre className="studio-pre">{JSON.stringify(plan, null, 2)}</pre>}
       {plan?.ok && <><p>Risk: {plan.risk}</p><p className="mono">Plan {plan.plan_hash}</p><p className="mono">{plan.before_content_sha256} → {plan.after_content_sha256}</p><ul>{plan.operations.map(operation => <li key={`${operation.resource}:${operation.slug}`}>{operation.action} {operation.resource} {operation.slug}</li>)}</ul></>}
       {hasDeletes && <p className="studio-error">Destructive deletes must be reviewed and executed via <code>archway-flows apply --prune</code>.</p>}
-      <button type="button" className="studio-button studio-primary whitespace-nowrap" disabled={!editable || !plan?.ok || hasDeletes} onClick={() => void apply()}>Apply plan</button>
+      <button type="button" className="studio-button studio-primary whitespace-nowrap" disabled={!editable || mutationBusy || !plan?.ok || hasDeletes} onClick={() => void apply()}>Apply plan</button>
     </section>
   </div>;
 }

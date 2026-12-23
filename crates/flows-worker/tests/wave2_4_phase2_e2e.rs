@@ -937,6 +937,9 @@ async fn wave2_4_phase2_e2e() -> Result<()> {
         replay: WorkflowReplayer::new(
             WorkflowReplayerOptions::new()
                 .register_workflow::<FlowRun>()?
+                .register_workflow::<flows_worker::workflow::FlowRunV2>()?
+                .register_workflow::<flows_worker::workflow::FlowBatchChild>()?
+                .register_workflow::<flows_worker::workflow::FlowBatchChildV2>()?
                 .build(),
         )?,
     };

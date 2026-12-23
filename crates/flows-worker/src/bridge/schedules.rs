@@ -39,6 +39,8 @@ struct ScheduleRequest {
     paused: Option<bool>,
     #[serde(default)]
     subflows: BTreeMap<String, Value>,
+    #[serde(default)]
+    action_version: Option<u32>,
 }
 
 fn status(error: ScheduleError) -> StatusCode {
@@ -54,7 +56,26 @@ pub(super) async fn sync(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let req: ScheduleRequest = bridge.decode(uri.path(), &headers, &body)?;
+    sync_impl(bridge, uri.path(), headers, body, false).await
+}
+
+pub(super) async fn sync_v2(
+    State(bridge): State<Bridge>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    sync_impl(bridge, uri.path(), headers, body, true).await
+}
+
+async fn sync_impl(
+    bridge: Bridge,
+    path: &str,
+    headers: HeaderMap,
+    body: Bytes,
+    force_v2: bool,
+) -> Response {
+    let req: ScheduleRequest = bridge.decode(path, &headers, &body)?;
     let org_id = signal_org(&headers, Some(req.org_id))?;
     let cron_valid = req
         .cron
@@ -71,6 +92,32 @@ pub(super) async fn sync(
         });
     let is_poll = req.definition["trigger"]["type"].as_str() == Some("poll");
     let schedule_kind_matches = req.schedule_id.starts_with("poll.") == is_poll;
+    let use_v2_queue = force_v2
+        || (is_poll && req.action_version.unwrap_or(0) >= 2)
+        || (!is_poll && req.action_version.unwrap_or(0) >= 3)
+        || crate::workflow::definition_requires_v2_worker_with_context(
+            &req.definition,
+            &req.subflows,
+            !is_poll,
+        );
+    let validation_opts = flows_kernel::validate::ValidateOptions {
+        allow_legacy_http: !use_v2_queue,
+        ..flows_kernel::validate::ValidateOptions::default()
+    };
+    let validation = if use_v2_queue {
+        flows_kernel::validate::validate_flow_with_schemas_and_subflows_opts(
+            &req.definition,
+            &BTreeMap::new(),
+            &req.subflows,
+            validation_opts,
+        )
+    } else {
+        flows_kernel::validate::validate_flow_with_schemas_opts(
+            &req.definition,
+            &BTreeMap::new(),
+            validation_opts,
+        )
+    };
     if org_id.contains(':')
         || req.schedule_id.contains(':')
         || req.flow_id.contains(':')
@@ -90,7 +137,7 @@ pub(super) async fn sync(
             .subflows
             .values()
             .any(|v| flows_kernel::validate::secrets::inspect(v).is_err())
-        || !flows_kernel::validate_flow_value(&req.definition).valid
+        || !validation.valid
     {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -100,53 +147,100 @@ pub(super) async fn sync(
         Some("cancel" | "cancel_other") => ScheduleOverlapPolicy::CancelOther,
         _ => return Err(StatusCode::BAD_REQUEST),
     };
+    let v2_queue = bridge.v2_task_queue();
     let schedule_id = format!("{org_id}:{}", req.schedule_id);
-    let action = if is_poll {
-        let Some(connect_profile_slug) = req.definition["tenant"]["connectProfileSlug"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned)
-        else {
-            return Err(StatusCode::BAD_REQUEST);
+    let build_action = |for_v2: bool| -> Result<ScheduleAction, StatusCode> {
+        let queue = if for_v2 {
+            v2_queue.clone()
+        } else {
+            bridge.task_queue.clone()
         };
-        let workflow_id = format!("poll:{org_id}:{}:{}", req.flow_id, req.schedule_id);
-        let poll_input = PollTickInput {
-            org_id,
-            flow_id: req.flow_id,
-            flow_slug: req.flow_slug,
-            flow_version_id: req.flow_version_id,
-            connect_profile_slug,
-            trigger: req.definition["trigger"].clone(),
-        };
-        ScheduleAction::start_workflow(
-            FlowPollTick::run,
-            poll_input,
-            &bridge.task_queue,
-            workflow_id,
+        if is_poll {
+            let Some(connect_profile_slug) = req.definition["tenant"]["connectProfileSlug"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+            else {
+                return Err(StatusCode::BAD_REQUEST);
+            };
+            let workflow_id = format!("poll:{org_id}:{}:{}", req.flow_id, req.schedule_id);
+            let poll_input = PollTickInput {
+                org_id: org_id.clone(),
+                flow_id: req.flow_id.clone(),
+                flow_slug: req.flow_slug.clone(),
+                flow_version_id: req.flow_version_id.clone(),
+                connect_profile_slug,
+                trigger: req.definition["trigger"].clone(),
+            };
+            Ok(ScheduleAction::start_workflow(
+                FlowPollTick::run,
+                poll_input,
+                &queue,
+                workflow_id,
+            ))
+        } else {
+            let workflow_id = format!("sched:{org_id}:{}:{}", req.flow_id, req.schedule_id);
+            let input = FlowRunInput {
+                org_runner_queues: bridge.runner_queues(&org_id),
+                org_id: org_id.clone(),
+                flow_slug: req.flow_slug.clone(),
+                flow_version_id: req.flow_version_id.clone(),
+                definition: req.definition.clone(),
+                trigger_event: json!({"type":"schedule","scheduleId":req.schedule_id,"flowId":req.flow_id}),
+                subflows: req.subflows.clone(),
+                poll_interval_sec: bridge.poll_interval_sec,
+                activity_timeout_sec: bridge.activity_timeout_sec,
+                agent_task_queue: bridge.agent_task_queue.clone(),
+                person_key: None,
+                replay: None,
+                run_record_id: workflow_id.clone(),
+                record_steps: Some(true),
+                register_run: Some(true),
+                cancel_on_withdrawal: None,
+                inline_js_code: None,
+                strict_trigger_validation: Some(true),
+                strict_http_v1: for_v2.then_some(true),
+                trigger_identity: None,
+                http_key_scope: None,
+                http_dedupe_run_scope: None,
+                http_dedupe_deadline_ms: None,
+            };
+            if for_v2 {
+                Ok(ScheduleAction::start_workflow(
+                    crate::workflow::FlowRunV2::run,
+                    input,
+                    &queue,
+                    workflow_id,
+                ))
+            } else {
+                Ok(ScheduleAction::start_workflow(
+                    FlowRun::run,
+                    input,
+                    &queue,
+                    workflow_id,
+                ))
+            }
+        }
+    };
+    let action = build_action(use_v2_queue)?;
+    let preserve_v2_action = if !use_v2_queue && !force_v2 && req.action_version.is_none() {
+        let strict_valid = flows_kernel::validate::validate_flow_with_schemas_and_subflows_opts(
+            &req.definition,
+            &BTreeMap::new(),
+            &req.subflows,
+            flows_kernel::validate::ValidateOptions {
+                allow_legacy_http: false,
+                ..flows_kernel::validate::ValidateOptions::default()
+            },
         )
+        .valid;
+        if strict_valid {
+            Some(build_action(true)?)
+        } else {
+            None
+        }
     } else {
-        let workflow_id = format!("sched:{org_id}:{}:{}", req.flow_id, req.schedule_id);
-        let input = FlowRunInput {
-            org_runner_queues: bridge.runner_queues(&org_id),
-            org_id,
-            flow_slug: req.flow_slug,
-            flow_version_id: req.flow_version_id,
-            definition: req.definition,
-            trigger_event: json!({"type":"schedule","scheduleId":req.schedule_id,"flowId":req.flow_id}),
-            subflows: req.subflows,
-            poll_interval_sec: bridge.poll_interval_sec,
-            activity_timeout_sec: bridge.activity_timeout_sec,
-            agent_task_queue: bridge.agent_task_queue.clone(),
-            person_key: None,
-            replay: None,
-            run_record_id: workflow_id.clone(),
-            record_steps: Some(true),
-            register_run: Some(true),
-            cancel_on_withdrawal: None,
-            inline_js_code: None,
-            strict_trigger_validation: Some(true),
-        };
-        ScheduleAction::start_workflow(FlowRun::run, input, &bridge.task_queue, workflow_id)
+        None
     };
     let spec = if let Some(cron) = req.cron {
         ScheduleSpec::builder()
@@ -175,9 +269,23 @@ pub(super) async fn sync(
                 .get_schedule_handle(&schedule_id)
                 .update(
                     move |update| {
+                        let existing_is_v2 = update
+                            .raw()
+                            .action
+                            .as_ref()
+                            .and_then(|a| a.action.as_ref())
+                            .is_some_and(|act| match act {
+                                temporalio_common::protos::temporal::api::schedule::v1::schedule_action::Action::StartWorkflow(info) => {
+                                    info.task_queue.as_ref().is_some_and(|q| q.name == v2_queue)
+                                }
+                            });
+                        let chosen_action = match (existing_is_v2, preserve_v2_action.as_ref()) {
+                            (true, Some(v2_act)) => v2_act.clone(),
+                            _ => action.clone(),
+                        };
                         update
-                            .set_action(action)
-                            .set_spec(spec)
+                            .set_action(chosen_action)
+                            .set_spec(spec.clone())
                             .set_overlap_policy(overlap)
                             .set_paused(paused);
                     },

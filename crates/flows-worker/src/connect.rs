@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     sync::{
         Arc, Mutex,
@@ -13,13 +13,15 @@ use reqwest::header::HeaderValue;
 use rmcp::{
     ClientLifecycleMode, ClientServiceExt, RoleClient, ServiceExt,
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, ProtocolVersion, RequestMetaObject,
+        CallToolRequestParams, CallToolResponse, CallToolResult, PaginatedRequestParams,
+        ProtocolVersion, RequestMetaObject,
     },
     service::{ClientCacheConfig, RunningService, ServiceError},
     transport::{
         StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
     },
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -31,8 +33,35 @@ mod http;
 use http::PooledConnectHttp;
 
 const MAX_SESSIONS: usize = 128;
+const MAX_DISCOVERED_TOOLS: usize = 500;
+const MAX_DISCOVERY_BYTES: usize = 1_500_000;
+const MAX_DISCOVERY_PAGES: usize = 20;
 
 const TIMEOUT: Duration = Duration::from_secs(12);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredConnectTool {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub input_schema: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<Value>,
+    pub schema_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectToolDiscovery {
+    pub tools: Vec<DiscoveredConnectTool>,
+    pub skipped_count: usize,
+    pub truncated: bool,
+}
 
 #[derive(Debug)]
 pub enum ConnectError {
@@ -183,6 +212,7 @@ enum ToolPin {
     Digest {
         digest: String,
         read_only: bool,
+        idempotent: bool,
         input_schema: Option<Value>,
     },
     Invalid,
@@ -193,12 +223,24 @@ struct Schema {
     digests: BTreeMap<String, ToolPin>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CallPolicy {
+    pub require_read_only: bool,
+    pub require_idempotent: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LiveCallOptions<'a> {
+    pub idempotency_key: Option<&'a str>,
+    pub policy: CallPolicy,
+}
+
 impl Schema {
     fn verify(
         &self,
         name: &str,
         pin: &str,
-        require_read_only: bool,
+        policy: CallPolicy,
         static_args: Option<&Value>,
     ) -> Result<(), ConnectError> {
         match self.digests.get(name) {
@@ -206,9 +248,12 @@ impl Schema {
             Some(ToolPin::Digest {
                 digest,
                 read_only,
+                idempotent,
                 input_schema,
             }) if digest == pin => {
-                if require_read_only && !*read_only {
+                if (policy.require_read_only && !*read_only)
+                    || (policy.require_idempotent && !*idempotent)
+                {
                     return Err(ConnectError::MutatingToolForbidden);
                 }
                 if let (Some(args), Some(schema)) = (static_args, input_schema)
@@ -265,6 +310,7 @@ pub struct ConnectClient {
     resolver: Arc<ConnectEndpointResolver>,
     http: Option<reqwest::Client>,
     sessions: Arc<SessionPool>,
+    discovery_sessions: Arc<SessionPool>,
     schema_ttl: Duration,
 }
 
@@ -275,9 +321,14 @@ pub struct PreparedCall {
 }
 
 enum CallMode<'a> {
-    ReadOnly,
+    ReadOnly {
+        policy: CallPolicy,
+    },
     PollRead,
-    Live { key: Option<&'a str> },
+    Live {
+        key: Option<&'a str>,
+        policy: CallPolicy,
+    },
 }
 
 impl ConnectClient {
@@ -291,6 +342,10 @@ impl ConnectClient {
     }
 
     pub fn with_resolver(resolver: ConnectEndpointResolver) -> Self {
+        Self::with_shared_resolver(Arc::new(resolver))
+    }
+
+    pub fn with_shared_resolver(resolver: Arc<ConnectEndpointResolver>) -> Self {
         crate::init_crypto_provider();
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -301,9 +356,10 @@ impl ConnectClient {
             .build()
             .ok();
         Self {
-            resolver: Arc::new(resolver),
+            resolver,
             http,
             sessions: Arc::default(),
+            discovery_sessions: Arc::default(),
             schema_ttl: Duration::ZERO,
         }
     }
@@ -311,6 +367,196 @@ impl ConnectClient {
     pub fn with_schema_cache_ttl(mut self, ttl: Duration) -> Self {
         self.schema_ttl = ttl;
         self
+    }
+
+    pub async fn list_tools(
+        &self,
+        org_id: &str,
+        connect_profile_slug: &str,
+    ) -> Result<ConnectToolDiscovery, ConnectError> {
+        let endpoint = self.resolver.resolve(org_id, connect_profile_slug)?;
+        let http = self.http.as_ref().ok_or(ConnectError::Transport)?;
+        let route = SessionKey {
+            org: org_id.into(),
+            profile: connect_profile_slug.into(),
+            url: endpoint.url.clone(),
+            bearer_sha256: Sha256::digest(endpoint.bearer.as_bytes()).into(),
+        };
+        let deadline = Instant::now() + TIMEOUT;
+        let mut reconnect = true;
+        loop {
+            let session = self.discovery_sessions.get(&route);
+            let cached = session.client.initialized();
+            let client = timeout_at(
+                deadline,
+                session.client.get_or_try_init(|| async {
+                    let transport =
+                        PooledConnectHttp::new(http.clone(), org_id, connect_profile_slug)?;
+                    endpoint.session(transport).await
+                }),
+            )
+            .await
+            .map_err(|_| ConnectError::Timeout)??;
+
+            let mut discovered: Vec<DiscoveredConnectTool> = Vec::new();
+            let mut seen_names: HashSet<String> = HashSet::new();
+            let mut seen_index: HashMap<String, usize> = HashMap::new();
+            let mut duplicate_names: HashSet<String> = HashSet::new();
+            let mut skipped_count = 0usize;
+            let mut truncated = false;
+            let mut total_bytes = 0usize;
+            let mut cursor: Option<String> = None;
+            let mut seen_cursors: HashSet<String> = HashSet::new();
+            let mut transport_retry = false;
+
+            for page_idx in 0..MAX_DISCOVERY_PAGES {
+                let params = cursor.as_ref().map(|c| {
+                    let mut p = PaginatedRequestParams::default();
+                    p.cursor = Some(c.clone());
+                    p
+                });
+                let page = match timeout_at(deadline, client.list_tools(params)).await {
+                    Ok(Ok(page)) => page,
+                    Ok(Err(error)) => {
+                        if matches!(
+                            error,
+                            ServiceError::TransportSend(_) | ServiceError::TransportClosed
+                        ) {
+                            session.invalid.store(true, Ordering::Release);
+                        }
+                        if page_idx == 0
+                            && cached
+                            && reconnect
+                            && session.invalid.load(Ordering::Acquire)
+                        {
+                            reconnect = false;
+                            transport_retry = true;
+                            break;
+                        }
+                        return Err(ConnectError::Transport);
+                    }
+                    Err(_) => {
+                        session.invalid.store(true, Ordering::Release);
+                        return Err(ConnectError::Timeout);
+                    }
+                };
+                for tool in page.tools {
+                    let name = tool.name.as_ref();
+                    if name.is_empty()
+                        || name.len() > 128
+                        || !name.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':')
+                        })
+                    {
+                        skipped_count += 1;
+                        continue;
+                    }
+                    if duplicate_names.contains(name) {
+                        skipped_count += 1;
+                        continue;
+                    }
+                    if !seen_names.insert(name.to_owned()) {
+                        duplicate_names.insert(name.to_owned());
+                        if let Some(prev_idx) = seen_index.remove(name) {
+                            if let Some(removed) = discovered.get(prev_idx) {
+                                let removed_bytes =
+                                    serde_json::to_vec(removed).map(|b| b.len()).unwrap_or(0);
+                                total_bytes = total_bytes.saturating_sub(removed_bytes);
+                            }
+                            discovered.remove(prev_idx);
+                            for idx in seen_index.values_mut() {
+                                if *idx > prev_idx {
+                                    *idx -= 1;
+                                }
+                            }
+                            skipped_count += 2;
+                        } else {
+                            skipped_count += 1;
+                        }
+                        continue;
+                    }
+                    let Ok(tool_json) = serde_json::to_value(&tool) else {
+                        skipped_count += 1;
+                        continue;
+                    };
+                    let Some(input_schema) = tool_json
+                        .get("inputSchema")
+                        .filter(|v| v.is_object() || v.is_boolean())
+                        .cloned()
+                    else {
+                        skipped_count += 1;
+                        continue;
+                    };
+                    let Ok(schema_hash) = tool_digest(&tool_json) else {
+                        skipped_count += 1;
+                        continue;
+                    };
+                    let output_schema = tool_json
+                        .get("outputSchema")
+                        .filter(|v| !v.is_null())
+                        .cloned();
+                    let annotations = tool_json
+                        .get("annotations")
+                        .filter(|v| !v.is_null())
+                        .cloned();
+                    let description = tool_json
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let entry = DiscoveredConnectTool {
+                        name: name.to_owned(),
+                        title: tool
+                            .title
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                        description,
+                        input_schema,
+                        output_schema,
+                        annotations,
+                        schema_hash,
+                    };
+                    let entry_bytes = serde_json::to_vec(&entry)
+                        .map(|b| b.len())
+                        .unwrap_or(usize::MAX);
+                    if discovered.len() >= MAX_DISCOVERED_TOOLS
+                        || total_bytes.saturating_add(entry_bytes) > MAX_DISCOVERY_BYTES
+                    {
+                        truncated = true;
+                        break;
+                    }
+                    total_bytes += entry_bytes;
+                    let idx = discovered.len();
+                    seen_index.insert(entry.name.clone(), idx);
+                    discovered.push(entry);
+                }
+                if truncated {
+                    break;
+                }
+                match page.next_cursor {
+                    Some(next) if !next.is_empty() => {
+                        if !seen_cursors.insert(next.clone()) {
+                            return Err(ConnectError::Transport);
+                        }
+                        if page_idx + 1 == MAX_DISCOVERY_PAGES {
+                            truncated = true;
+                            break;
+                        }
+                        cursor = Some(next);
+                    }
+                    _ => break,
+                }
+            }
+            if transport_retry {
+                continue;
+            }
+            return Ok(ConnectToolDiscovery {
+                tools: discovered,
+                skipped_count,
+                truncated,
+            });
+        }
     }
 
     /// Only explicitly side-effect-free reads may use cached schema pins.
@@ -322,13 +568,37 @@ impl ConnectClient {
         pin: &str,
         args: Value,
     ) -> Result<PreparedCall, ConnectError> {
+        self.prepare_read_with_policy(
+            org_id,
+            connect_profile_slug,
+            tool,
+            pin,
+            args,
+            CallPolicy {
+                require_read_only: true,
+                require_idempotent: false,
+            },
+        )
+        .await
+    }
+
+    /// Cached read preparation using an explicit caller policy (allows unpatched legacy runs to opt out).
+    pub async fn prepare_read_with_policy(
+        &self,
+        org_id: &str,
+        connect_profile_slug: &str,
+        tool: &str,
+        pin: &str,
+        args: Value,
+        policy: CallPolicy,
+    ) -> Result<PreparedCall, ConnectError> {
         self.prepare_call(
             org_id,
             connect_profile_slug,
             tool,
             pin,
             args,
-            CallMode::ReadOnly,
+            CallMode::ReadOnly { policy },
         )
         .await
     }
@@ -369,7 +639,34 @@ impl ConnectClient {
             tool,
             pin,
             args,
-            CallMode::Live { key },
+            CallMode::Live {
+                key,
+                policy: CallPolicy::default(),
+            },
+        )
+        .await
+    }
+
+    /// Always verify the live schema and enforce the caller's semantic side-effect classification.
+    pub async fn prepare_classified(
+        &self,
+        org_id: &str,
+        connect_profile_slug: &str,
+        tool: &str,
+        pin: &str,
+        args: Value,
+        options: LiveCallOptions<'_>,
+    ) -> Result<PreparedCall, ConnectError> {
+        self.prepare_call(
+            org_id,
+            connect_profile_slug,
+            tool,
+            pin,
+            args,
+            CallMode::Live {
+                key: options.idempotency_key,
+                policy: options.policy,
+            },
         )
         .await
     }
@@ -390,10 +687,17 @@ impl ConnectClient {
         let static_args_check =
             matches!(mode, CallMode::PollRead).then(|| Value::Object(args.clone()));
         let mut params = CallToolRequestParams::new(tool.to_owned()).with_arguments(args);
-        let (key, ttl, require_read_only) = match mode {
-            CallMode::ReadOnly => (None, self.schema_ttl, false),
-            CallMode::PollRead => (None, Duration::ZERO, true),
-            CallMode::Live { key } => (key, Duration::ZERO, false),
+        let (key, ttl, policy) = match mode {
+            CallMode::ReadOnly { policy } => (None, self.schema_ttl, policy),
+            CallMode::PollRead => (
+                None,
+                Duration::ZERO,
+                CallPolicy {
+                    require_read_only: true,
+                    require_idempotent: false,
+                },
+            ),
+            CallMode::Live { key, policy } => (key, Duration::ZERO, policy),
         };
         if let Some(key) = key {
             if key.is_empty() || key.trim() != key || HeaderValue::from_str(key).is_err() {
@@ -427,14 +731,7 @@ impl ConnectClient {
             .map_err(|_| ConnectError::Timeout)??;
             let result = timeout_at(
                 deadline,
-                session.verify_pin(
-                    client,
-                    tool,
-                    pin,
-                    ttl,
-                    require_read_only,
-                    static_args_check.as_ref(),
-                ),
+                session.verify_pin(client, tool, pin, ttl, policy, static_args_check.as_ref()),
             )
             .await;
             match result {
@@ -494,7 +791,7 @@ impl Session {
         name: &str,
         pin: &str,
         ttl: Duration,
-        require_read_only: bool,
+        policy: CallPolicy,
         static_args: Option<&Value>,
     ) -> Result<(), ConnectError> {
         let cache = if ttl.is_zero() {
@@ -507,7 +804,7 @@ impl Session {
             if let Some(schema) = cache.as_ref()
                 && schema.listed_at.elapsed() < ttl
             {
-                match schema.verify(name, pin, require_read_only, static_args) {
+                match schema.verify(name, pin, policy, static_args) {
                     Ok(()) => return Ok(()),
                     Err(
                         err @ (ConnectError::MutatingToolForbidden | ConnectError::InvalidArgs),
@@ -537,6 +834,10 @@ impl Session {
             let read_only = tool.annotations.as_ref().is_some_and(|a| {
                 a.read_only_hint == Some(true) && a.destructive_hint != Some(true)
             });
+            let idempotent = tool.annotations.as_ref().is_some_and(|a| {
+                (a.idempotent_hint == Some(true) || a.read_only_hint == Some(true))
+                    && a.destructive_hint != Some(true)
+            });
             let tool_json = serde_json::to_value(&tool).ok();
             let input_schema = tool_json
                 .as_ref()
@@ -549,6 +850,7 @@ impl Session {
                 .map_or(ToolPin::Invalid, |digest| ToolPin::Digest {
                     digest,
                     read_only,
+                    idempotent,
                     input_schema,
                 });
             digests
@@ -560,7 +862,7 @@ impl Session {
             listed_at: Instant::now(),
             digests,
         };
-        let verified = schema.verify(name, pin, require_read_only, static_args);
+        let verified = schema.verify(name, pin, policy, static_args);
         if let Some(mut cache) = cache {
             *cache = Some(schema);
         }

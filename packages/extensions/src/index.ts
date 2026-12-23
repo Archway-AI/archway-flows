@@ -5,4 +5,5 @@ export * from './manifests/index.js';
 export * from './templates.js';
 export * from './copilot.js';
 export * from './connectors/top25.js';
+export * from './observed-schema.js';
 export { validateJsonSchema, matchesJsonSchema, isObject, type JsonSchema } from './json-schema.js';

@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     fmt,
     sync::{Arc, Once},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
@@ -60,9 +60,91 @@ impl fmt::Debug for SecretValue {
     }
 }
 
+pub struct SecretScrubber {
+    needles: Vec<String>,
+}
+
+impl SecretScrubber {
+    fn new() -> Self {
+        Self {
+            needles: Vec::new(),
+        }
+    }
+
+    fn push_needle(&mut self, needle: String) {
+        if !needle.is_empty() && !self.needles.iter().any(|existing| existing == &needle) {
+            self.needles.push(needle);
+        }
+    }
+
+    fn record(&mut self, raw: &str, prefixed: Option<&str>) {
+        self.push_needle(raw.to_owned());
+        if let Some(full) = prefixed {
+            self.push_needle(full.to_owned());
+        }
+        let encoded: String = url::form_urlencoded::byte_serialize(raw.as_bytes()).collect();
+        self.push_needle(encoded);
+        if let Ok(json_encoded) = serde_json::to_string(raw)
+            && let Some(inner) = json_encoded
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+        {
+            self.push_needle(inner.to_owned());
+        }
+    }
+
+    pub fn contains_secret(&self, text: &str) -> bool {
+        self.needles.iter().any(|needle| {
+            if needle.len() < 4 {
+                text == needle
+            } else {
+                text.contains(needle)
+            }
+        })
+    }
+
+    pub fn scrub_value(&self, value: &mut Value) {
+        if self.needles.is_empty() {
+            return;
+        }
+        match value {
+            Value::String(text) if self.contains_secret(text) => *value = Value::Null,
+            Value::Object(map) => {
+                map.retain(|key, _| !self.contains_secret(key));
+                for child in map.values_mut() {
+                    self.scrub_value(child);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    self.scrub_value(item);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl fmt::Debug for SecretScrubber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretScrubber([REDACTED])")
+    }
+}
+
+impl fmt::Display for SecretScrubber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
 #[async_trait]
 pub trait SecretResolver: Send + Sync {
-    async fn resolve(&self, org_id: &str, secret_ref: &str) -> Result<SecretValue, HttpError>;
+    async fn resolve_for_host(
+        &self,
+        org_id: &str,
+        secret_ref: &str,
+        target_host: &str,
+    ) -> Result<SecretValue, HttpError>;
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -94,6 +176,7 @@ pub struct HttpRequest {
     pub headers: BTreeMap<String, HeaderValueSpec>,
     pub body: Option<Bytes>,
     pub side_effects: Option<SideEffects>,
+    pub deadline_ms: Option<i64>,
 }
 
 impl HttpRequest {
@@ -104,6 +187,7 @@ impl HttpRequest {
             headers: BTreeMap::new(),
             body: None,
             side_effects: None,
+            deadline_ms: None,
         }
     }
 
@@ -196,6 +280,23 @@ struct PendingRequest {
     headers: HeaderMap,
     body: Option<Bytes>,
     side_effects: SideEffects,
+    scrubber: SecretScrubber,
+    deadline_ms: Option<i64>,
+}
+
+fn remaining_dedupe_window(deadline_ms: Option<i64>) -> Result<Option<Duration>, HttpError> {
+    let Some(deadline_ms) = deadline_ms else {
+        return Ok(None);
+    };
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .ok_or(HttpError::IdempotencyWindowExceeded)?;
+    if now_ms >= deadline_ms {
+        return Err(HttpError::IdempotencyWindowExceeded);
+    }
+    Ok(Some(Duration::from_millis((deadline_ms - now_ms) as u64)))
 }
 
 enum Follow {
@@ -276,6 +377,10 @@ impl HttpClient {
         self
     }
 
+    pub fn has_secret_resolver(&self) -> bool {
+        self.secrets.is_some()
+    }
+
     fn timeout(&self) -> Duration {
         Duration::from_millis(self.config.timeout_ms)
     }
@@ -289,7 +394,13 @@ impl HttpClient {
         .map_err(|_| HttpError::Timeout)?
     }
 
-    async fn header(&self, org_id: &str, spec: HeaderValueSpec) -> Result<HeaderValue, HttpError> {
+    async fn header(
+        &self,
+        org_id: &str,
+        spec: HeaderValueSpec,
+        target_host: &str,
+        scrubber: &mut SecretScrubber,
+    ) -> Result<HeaderValue, HttpError> {
         match spec {
             HeaderValueSpec::Literal(value) => {
                 HeaderValue::from_str(&value).map_err(|_| HttpError::InvalidConfig)
@@ -302,15 +413,26 @@ impl HttpClient {
                     .secrets
                     .as_ref()
                     .ok_or(HttpError::SecretResolutionFailed)?;
-                let secret = timeout(self.timeout(), resolver.resolve(org_id, &secret_ref))
-                    .await
-                    .map_err(|_| HttpError::Timeout)?
-                    .map_err(|_| HttpError::SecretResolutionFailed)?;
+                let secret = timeout(
+                    self.timeout(),
+                    resolver.resolve_for_host(org_id, &secret_ref, target_host),
+                )
+                .await
+                .map_err(|_| HttpError::Timeout)?
+                .map_err(|err| {
+                    if err == HttpError::SecretResolutionUnavailable {
+                        err
+                    } else {
+                        HttpError::SecretResolutionFailed
+                    }
+                })?;
                 if secret.0.is_empty() {
                     return Err(HttpError::SecretResolutionFailed);
                 }
+                let has_prefix = prefix.as_ref().is_some_and(|p| !p.is_empty());
                 let mut text = prefix.unwrap_or_default();
                 text.push_str(&secret.0);
+                scrubber.record(&secret.0, has_prefix.then_some(text.as_str()));
                 let mut value =
                     HeaderValue::from_str(&text).map_err(|_| HttpError::SecretResolutionFailed)?;
                 value.set_sensitive(true);
@@ -335,9 +457,13 @@ impl HttpClient {
         {
             return Err(HttpError::InvalidConfig);
         }
+        let deadline_ms = request.deadline_ms;
+        remaining_dedupe_window(deadline_ms)?;
         let target = self.target(&request.url).await?;
+        remaining_dedupe_window(deadline_ms)?;
         let side_effects = request.effective_side_effects();
         let mut headers = HeaderMap::new();
+        let mut scrubber = SecretScrubber::new();
         for (key, spec) in request.headers {
             let name =
                 HeaderName::from_bytes(key.as_bytes()).map_err(|_| HttpError::InvalidConfig)?;
@@ -346,7 +472,10 @@ impl HttpClient {
             {
                 return Err(HttpError::InvalidConfig);
             }
-            let value = self.header(org_id, spec).await?;
+            let value = self
+                .header(org_id, spec, &target.host, &mut scrubber)
+                .await?;
+            remaining_dedupe_window(deadline_ms)?;
             headers
                 .try_insert(name, value)
                 .map_err(|_| HttpError::InvalidConfig)?;
@@ -357,6 +486,8 @@ impl HttpClient {
             headers,
             body: request.body,
             side_effects,
+            scrubber,
+            deadline_ms,
         })
     }
 
@@ -365,11 +496,19 @@ impl HttpClient {
         org_id: &str,
         request: HttpRequest,
     ) -> Result<HttpResponse, HttpError> {
-        self.execute_paginated(org_id, request, PaginationMode::None)
-            .await?
-            .pages
-            .pop()
-            .ok_or(HttpError::RequestFailed)
+        Ok(self.execute_with_scrubber(org_id, request).await?.0)
+    }
+
+    pub async fn execute_with_scrubber(
+        &self,
+        org_id: &str,
+        request: HttpRequest,
+    ) -> Result<(HttpResponse, SecretScrubber), HttpError> {
+        let (mut paginated, scrubber) = self
+            .execute_paginated_inner(org_id, request, PaginationMode::None, None, false)
+            .await?;
+        let page = paginated.pages.pop().ok_or(HttpError::RequestFailed)?;
+        Ok((page, scrubber))
     }
 
     pub async fn execute_paginated(
@@ -378,31 +517,134 @@ impl HttpClient {
         request: HttpRequest,
         mode: PaginationMode,
     ) -> Result<PaginatedResponse, HttpError> {
-        let deadline = Instant::now()
-            .checked_add(Duration::from_millis(self.config.max_total_ms))
-            .ok_or(HttpError::InvalidConfig)?;
-        timeout_at(deadline, self.paginate(org_id, request, mode, deadline))
+        self.execute_paginated_with_limit(org_id, request, mode, None)
             .await
-            .map_err(|_| HttpError::Timeout)?
+    }
+
+    pub async fn execute_paginated_with_limit(
+        &self,
+        org_id: &str,
+        request: HttpRequest,
+        mode: PaginationMode,
+        max_pages: Option<usize>,
+    ) -> Result<PaginatedResponse, HttpError> {
+        Ok(self
+            .execute_paginated_inner(org_id, request, mode, max_pages, false)
+            .await?
+            .0)
+    }
+
+    pub async fn execute_paginated_with_scrubber(
+        &self,
+        org_id: &str,
+        request: HttpRequest,
+        mode: PaginationMode,
+        max_pages: Option<usize>,
+    ) -> Result<(PaginatedResponse, SecretScrubber), HttpError> {
+        self.execute_paginated_inner(org_id, request, mode, max_pages, false)
+            .await
+    }
+
+    pub async fn execute_legacy_link_paginated(
+        &self,
+        org_id: &str,
+        request: HttpRequest,
+    ) -> Result<PaginatedResponse, HttpError> {
+        Ok(self
+            .execute_paginated_inner(org_id, request, PaginationMode::LinkHeader, None, true)
+            .await?
+            .0)
+    }
+
+    pub async fn execute_legacy_link_paginated_with_scrubber(
+        &self,
+        org_id: &str,
+        request: HttpRequest,
+    ) -> Result<(PaginatedResponse, SecretScrubber), HttpError> {
+        self.execute_paginated_inner(org_id, request, PaginationMode::LinkHeader, None, true)
+            .await
+    }
+
+    async fn execute_paginated_inner(
+        &self,
+        org_id: &str,
+        request: HttpRequest,
+        mode: PaginationMode,
+        max_pages: Option<usize>,
+        allow_legacy_write_link: bool,
+    ) -> Result<(PaginatedResponse, SecretScrubber), HttpError> {
+        let effective_max_pages = match max_pages {
+            Some(0) => return Err(HttpError::InvalidConfig),
+            Some(limit) if limit > self.config.max_pages => return Err(HttpError::InvalidConfig),
+            Some(limit) => limit,
+            None => self.config.max_pages,
+        };
+        let deadline_ms = request.deadline_ms;
+        let dedupe_remaining = remaining_dedupe_window(deadline_ms)?;
+        let budget = Duration::from_millis(self.config.max_total_ms);
+        let effective_budget = dedupe_remaining.map_or(budget, |rem| budget.min(rem));
+        let deadline = Instant::now()
+            .checked_add(effective_budget)
+            .ok_or(HttpError::InvalidConfig)?;
+        timeout_at(
+            deadline,
+            self.paginate(
+                org_id,
+                request,
+                mode,
+                effective_max_pages,
+                deadline,
+                allow_legacy_write_link,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            if remaining_dedupe_window(deadline_ms).is_err() {
+                HttpError::IdempotencyWindowExceeded
+            } else {
+                HttpError::Timeout
+            }
+        })?
     }
 
     async fn paginate(
         &self,
         org_id: &str,
-        request: HttpRequest,
+        mut request: HttpRequest,
         mode: PaginationMode,
+        max_pages: usize,
         deadline: Instant,
-    ) -> Result<PaginatedResponse, HttpError> {
+        allow_legacy_write_link: bool,
+    ) -> Result<(PaginatedResponse, SecretScrubber), HttpError> {
         mode.validate()?;
+        if !allow_legacy_write_link
+            && !matches!(mode, PaginationMode::None)
+            && (!matches!(request.method, Method::GET | Method::HEAD | Method::OPTIONS)
+                || request.effective_side_effects() != SideEffects::None
+                || (request.method == Method::HEAD
+                    && matches!(
+                        mode,
+                        PaginationMode::JsonCursor { .. } | PaginationMode::Offset { .. }
+                    )))
+        {
+            return Err(HttpError::InvalidConfig);
+        }
+        if let Some(initial) = mode.initial_url(&request.url)? {
+            request.url = initial;
+        }
+        let mut current_offset = match mode {
+            PaginationMode::Offset { start_offset, .. } => start_offset.unwrap_or(0),
+            _ => 0,
+        };
         let mut pending = self.prepare(org_id, request).await?;
         let mut remaining = self.config.max_total_bytes;
         let mut pages = Vec::new();
         let truncated = loop {
             let page = self.page(&mut pending, &mut remaining, deadline).await?;
-            let next = mode.next_url(&pending.target.url, &page)?;
+            let next = mode.next_url(&pending.target.url, &page, &mut current_offset)?;
             pages.push(page);
             let Some(next) = next else { break false };
-            if pages.len() == self.config.max_pages {
+            if pages.len() == max_pages {
                 break true;
             }
             if remaining == 0 {
@@ -410,23 +652,27 @@ impl HttpClient {
             }
             pending.advance(self.target(next.as_str()).await?, Follow::NextPage)?;
         };
-        Ok(PaginatedResponse {
-            pages,
-            truncated,
-            total_bytes: self.config.max_total_bytes - remaining,
-        })
+        Ok((
+            PaginatedResponse {
+                pages,
+                truncated,
+                total_bytes: self.config.max_total_bytes - remaining,
+            },
+            pending.scrubber,
+        ))
     }
 
     fn build_unpooled_hop_client(
         &self,
         target: &ValidatedTarget,
+        hop_timeout: Duration,
     ) -> Result<reqwest::Client, HttpError> {
         Ok(reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .tls_backend_preconfigured((*self.tls).clone())
             .no_proxy()
-            .timeout(self.timeout())
+            .timeout(hop_timeout)
             .resolve_to_addrs(&target.host, &target.pinned_addrs)
             .build()?)
     }
@@ -440,18 +686,32 @@ impl HttpClient {
         let mut redirects = 0;
         let mut retries = 0;
         loop {
+            let dedupe_rem = remaining_dedupe_window(pending.deadline_ms)?;
+            let hop_timeout =
+                dedupe_rem.map_or_else(|| self.timeout(), |rem| self.timeout().min(rem));
             let target = &pending.target;
-            let client = self.build_unpooled_hop_client(target)?;
+            let client = self.build_unpooled_hop_client(target, hop_timeout)?;
             let mut request = client
                 .request(pending.method.clone(), target.url.clone())
                 .headers(pending.headers.clone());
             if let Some(body) = &pending.body {
                 request = request.body(body.clone());
             }
+            remaining_dedupe_window(pending.deadline_ms)?;
             if Instant::now() >= deadline {
-                return Err(HttpError::Timeout);
+                return Err(if remaining_dedupe_window(pending.deadline_ms).is_err() {
+                    HttpError::IdempotencyWindowExceeded
+                } else {
+                    HttpError::Timeout
+                });
             }
-            let mut response = request.send().await?;
+            let mut response = request.send().await.map_err(|err| {
+                if err.is_timeout() && remaining_dedupe_window(pending.deadline_ms).is_err() {
+                    HttpError::IdempotencyWindowExceeded
+                } else {
+                    HttpError::from(err)
+                }
+            })?;
             let status = response.status();
             let limit = self.config.max_response_bytes.min(*remaining);
             let body = read_body(&mut response, limit).await?;
@@ -517,10 +777,204 @@ async fn read_body(response: &mut reqwest::Response, limit: usize) -> Result<Byt
     Ok(body.freeze())
 }
 
+fn parse_digits(slice: &[u8]) -> Option<u32> {
+    if slice.is_empty() || !slice.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(slice).ok()?.parse().ok()
+}
+
+fn parse_month(slice: &[u8]) -> Option<u32> {
+    match slice {
+        b"Jan" => Some(1),
+        b"Feb" => Some(2),
+        b"Mar" => Some(3),
+        b"Apr" => Some(4),
+        b"May" => Some(5),
+        b"Jun" => Some(6),
+        b"Jul" => Some(7),
+        b"Aug" => Some(8),
+        b"Sep" => Some(9),
+        b"Oct" => Some(10),
+        b"Nov" => Some(11),
+        b"Dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn unix_to_civil(unix_secs: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let secs_of_day = (unix_secs % 86_400) as u32;
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+    let z = (unix_secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let year = if month <= 2 { y + 1 } else { y };
+    (year, month, day, hour, minute, second)
+}
+
+fn civil_to_unix(
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+) -> Option<u64> {
+    if !(1..=9999).contains(&year) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day < 1 || day > max_day {
+        return None;
+    }
+    let adj_year = if month <= 2 { year - 1 } else { year };
+    let era = adj_year.div_euclid(400);
+    let yoe = adj_year.rem_euclid(400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    if days < 0 {
+        return Some(0);
+    }
+    (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(u64::from(hour) * 3600 + u64::from(minute) * 60 + u64::from(second))
+}
+
+fn parse_imf_fixdate(value: &str) -> Option<u64> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 29
+        || &bytes[3..5] != b", "
+        || bytes[7] != b' '
+        || bytes[11] != b' '
+        || bytes[16] != b' '
+        || bytes[19] != b':'
+        || bytes[22] != b':'
+        || &bytes[25..29] != b" GMT"
+        || !matches!(
+            &bytes[0..3],
+            b"Mon" | b"Tue" | b"Wed" | b"Thu" | b"Fri" | b"Sat" | b"Sun"
+        )
+    {
+        return None;
+    }
+    civil_to_unix(
+        parse_digits(&bytes[12..16])? as i64,
+        parse_month(&bytes[8..11])?,
+        parse_digits(&bytes[5..7])?,
+        parse_digits(&bytes[17..19])?,
+        parse_digits(&bytes[20..22])?,
+        parse_digits(&bytes[23..25])?,
+    )
+}
+
+fn parse_rfc850_date(value: &str, now_unix: u64) -> Option<u64> {
+    let (weekday, rest) = value.split_once(", ")?;
+    if !matches!(
+        weekday,
+        "Monday" | "Tuesday" | "Wednesday" | "Thursday" | "Friday" | "Saturday" | "Sunday"
+    ) {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    if bytes.len() != 22
+        || bytes[2] != b'-'
+        || bytes[6] != b'-'
+        || bytes[9] != b' '
+        || bytes[12] != b':'
+        || bytes[15] != b':'
+        || &bytes[18..22] != b" GMT"
+    {
+        return None;
+    }
+    let day = parse_digits(&bytes[0..2])?;
+    let month = parse_month(&bytes[3..6])?;
+    let yy = parse_digits(&bytes[7..9])? as i64;
+    let hour = parse_digits(&bytes[10..12])?;
+    let minute = parse_digits(&bytes[13..15])?;
+    let second = parse_digits(&bytes[16..18])?;
+    let (now_y, now_m, now_d, now_h, now_min, now_s) = unix_to_civil(now_unix);
+    let mut year = (now_y / 100) * 100 + yy;
+    let fifty_ahead = (now_y + 50, now_m, now_d, now_h, now_min, now_s);
+    if (year, month, day, hour, minute, second) > fifty_ahead {
+        year -= 100;
+    } else if (year + 100, month, day, hour, minute, second) <= fifty_ahead {
+        year += 100;
+    }
+    civil_to_unix(year, month, day, hour, minute, second)
+}
+
+fn parse_asctime_date(value: &str) -> Option<u64> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 24
+        || bytes[3] != b' '
+        || bytes[7] != b' '
+        || bytes[10] != b' '
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[19] != b' '
+        || !matches!(
+            &bytes[0..3],
+            b"Mon" | b"Tue" | b"Wed" | b"Thu" | b"Fri" | b"Sat" | b"Sun"
+        )
+    {
+        return None;
+    }
+    let day = if bytes[8] == b' ' {
+        parse_digits(&bytes[9..10])?
+    } else {
+        parse_digits(&bytes[8..10])?
+    };
+    civil_to_unix(
+        parse_digits(&bytes[20..24])? as i64,
+        parse_month(&bytes[4..7])?,
+        day,
+        parse_digits(&bytes[11..13])?,
+        parse_digits(&bytes[14..16])?,
+        parse_digits(&bytes[17..19])?,
+    )
+}
+
+fn parse_http_date(value: &str, now_unix: u64) -> Option<u64> {
+    parse_imf_fixdate(value)
+        .or_else(|| parse_rfc850_date(value, now_unix))
+        .or_else(|| parse_asctime_date(value))
+}
+
 fn retry_delay(
     headers: &HeaderMap,
     cap: u64,
     deadline: Instant,
+) -> Result<Option<Duration>, HttpError> {
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    retry_delay_at(headers, cap, deadline, now_unix)
+}
+
+fn retry_delay_at(
+    headers: &HeaderMap,
+    cap: u64,
+    deadline: Instant,
+    now_unix: u64,
 ) -> Result<Option<Duration>, HttpError> {
     let Some(value) = headers
         .get(RETRY_AFTER)
@@ -529,17 +983,55 @@ fn retry_delay(
     else {
         return Ok(None);
     };
-    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+    if value.is_empty() {
         return Ok(None);
     }
-    let delay = Duration::from_secs(value.parse::<u64>().unwrap_or(u64::MAX));
+    let delay = if value.bytes().all(|b| b.is_ascii_digit()) {
+        Duration::from_secs(value.parse::<u64>().unwrap_or(u64::MAX))
+    } else if let Some(target_unix) = parse_http_date(value, now_unix) {
+        Duration::from_secs(target_unix.saturating_sub(now_unix))
+    } else {
+        return Ok(None);
+    };
     if delay >= deadline.saturating_duration_since(Instant::now()) {
         return Err(HttpError::Timeout);
     }
     Ok(Some(delay.min(Duration::from_secs(cap))))
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+fn valid_query_param(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'[' | b']'))
+}
+
+fn valid_dot_path(path: &str, allow_root: bool) -> bool {
+    if allow_root && path == "$" {
+        return true;
+    }
+    let mut segments = 0usize;
+    for key in path.split('.') {
+        segments += 1;
+        if segments > 8
+            || key.is_empty()
+            || key.encode_utf16().count() > 64
+            || matches!(key, "__proto__" | "constructor" | "prototype")
+        {
+            return false;
+        }
+    }
+    segments > 0
+}
+
+fn resolve_dot_path<'a>(body: &'a Value, path: &str) -> Option<&'a Value> {
+    if path == "$" {
+        return Some(body);
+    }
+    path.split('.').try_fold(body, |node, key| node.get(key))
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(
     tag = "mode",
     rename_all = "snake_case",
@@ -554,25 +1046,106 @@ pub enum PaginationMode {
         cursor_path: String,
         query_param: String,
     },
+    Offset {
+        offset_param: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit_param: Option<String>,
+        limit: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_offset: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        items_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        has_more_path: Option<String>,
+    },
 }
 
 impl PaginationMode {
-    fn validate(&self) -> Result<(), HttpError> {
-        if let Self::JsonCursor {
-            cursor_path,
-            query_param,
-        } = self
-            && (query_param.trim().is_empty()
-                || cursor_path
-                    .split('.')
-                    .any(|key| matches!(key, "" | "__proto__" | "constructor" | "prototype")))
-        {
-            return Err(HttpError::InvalidConfig);
+    pub fn validate(&self) -> Result<(), HttpError> {
+        match self {
+            Self::None | Self::LinkHeader => Ok(()),
+            Self::JsonCursor {
+                cursor_path,
+                query_param,
+            } => {
+                if !valid_query_param(query_param) || !valid_dot_path(cursor_path, false) {
+                    return Err(HttpError::InvalidConfig);
+                }
+                Ok(())
+            }
+            Self::Offset {
+                offset_param,
+                limit_param,
+                limit,
+                items_path,
+                has_more_path,
+                ..
+            } => {
+                let Some(items_p) = items_path.as_deref() else {
+                    return Err(HttpError::InvalidConfig);
+                };
+                if !valid_query_param(offset_param)
+                    || !(1..=10_000).contains(limit)
+                    || !valid_dot_path(items_p, true)
+                {
+                    return Err(HttpError::InvalidConfig);
+                }
+                if let Some(lp) = limit_param
+                    && (!valid_query_param(lp) || lp == offset_param)
+                {
+                    return Err(HttpError::InvalidConfig);
+                }
+                if let Some(path) = has_more_path
+                    && !valid_dot_path(path, false)
+                {
+                    return Err(HttpError::InvalidConfig);
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 
-    fn next_url(&self, url: &Url, response: &HttpResponse) -> Result<Option<Url>, HttpError> {
+    fn initial_url(&self, raw_url: &str) -> Result<Option<String>, HttpError> {
+        let Self::Offset {
+            offset_param,
+            limit_param,
+            limit,
+            start_offset,
+            ..
+        } = self
+        else {
+            return Ok(None);
+        };
+        let mut parsed = Url::parse(raw_url).map_err(|_| HttpError::InvalidUrl)?;
+        let existing: Vec<(String, String)> = parsed
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        let initial_offset = start_offset.unwrap_or(0).to_string();
+        let limit_text = limit.to_string();
+        parsed.set_query(None);
+        {
+            let mut pairs = parsed.query_pairs_mut();
+            for (k, v) in existing {
+                if k == *offset_param || limit_param.as_deref() == Some(k.as_str()) {
+                    continue;
+                }
+                pairs.append_pair(&k, &v);
+            }
+            pairs.append_pair(offset_param, &initial_offset);
+            if let Some(lp) = limit_param {
+                pairs.append_pair(lp, &limit_text);
+            }
+        }
+        Ok(Some(parsed.into()))
+    }
+
+    fn next_url(
+        &self,
+        url: &Url,
+        response: &HttpResponse,
+        current_offset: &mut u64,
+    ) -> Result<Option<Url>, HttpError> {
         if !response.status.is_success() || response.status == StatusCode::NO_CONTENT {
             return Ok(None);
         }
@@ -585,9 +1158,7 @@ impl PaginationMode {
             } => {
                 let body: Value = serde_json::from_slice(&response.body)
                     .map_err(|_| HttpError::PaginationError)?;
-                let cursor = cursor_path
-                    .split('.')
-                    .try_fold(&body, |node, key| node.get(key));
+                let cursor = resolve_dot_path(&body, cursor_path);
                 let text = match cursor {
                     None | Some(Value::Null) => return Ok(None),
                     Some(Value::String(s)) if s.is_empty() => return Ok(None),
@@ -600,6 +1171,63 @@ impl PaginationMode {
                 next.query_pairs_mut()
                     .extend_pairs(url.query_pairs().filter(|(key, _)| key != query_param))
                     .append_pair(query_param, &text);
+                Ok(Some(next))
+            }
+            Self::Offset {
+                offset_param,
+                limit_param,
+                limit,
+                items_path,
+                has_more_path,
+                ..
+            } => {
+                let Some(items_p) = items_path.as_deref() else {
+                    return Err(HttpError::InvalidConfig);
+                };
+                let body: Value = serde_json::from_slice(&response.body)
+                    .map_err(|_| HttpError::PaginationError)?;
+                let Some(Value::Array(items)) = resolve_dot_path(&body, items_p) else {
+                    return Err(HttpError::PaginationError);
+                };
+                let step = if let Some(path) = has_more_path {
+                    match resolve_dot_path(&body, path) {
+                        None | Some(Value::Null) | Some(Value::Bool(false)) => return Ok(None),
+                        Some(Value::Bool(true)) => {
+                            if items.is_empty() {
+                                return Err(HttpError::PaginationError);
+                            }
+                            items.len() as u64
+                        }
+                        _ => return Err(HttpError::PaginationError),
+                    }
+                } else {
+                    if items.is_empty() || (items.len() as u64) < u64::from(*limit) {
+                        return Ok(None);
+                    }
+                    items.len() as u64
+                };
+                let advance = current_offset
+                    .checked_add(step)
+                    .ok_or(HttpError::PaginationError)?;
+                *current_offset = advance;
+                let offset_text = advance.to_string();
+                let limit_text = limit.to_string();
+                let mut next = url.clone();
+                next.set_query(None);
+                {
+                    let mut pairs = next.query_pairs_mut();
+                    for (k, v) in url.query_pairs() {
+                        if k == offset_param.as_str() || limit_param.as_deref() == Some(k.as_ref())
+                        {
+                            continue;
+                        }
+                        pairs.append_pair(&k, &v);
+                    }
+                    pairs.append_pair(offset_param, &offset_text);
+                    if let Some(lp) = limit_param {
+                        pairs.append_pair(lp, &limit_text);
+                    }
+                }
                 Ok(Some(next))
             }
         }
@@ -683,6 +1311,108 @@ mod tests {
         assert_eq!(retry_delay(&headers, 2, deadline), Err(HttpError::Timeout));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn retry_after_supports_imf_fixdate_and_past_dates() {
+        assert_eq!(parse_imf_fixdate("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(
+            parse_imf_fixdate("Wed, 21 Oct 2026 07:28:00 GMT"),
+            Some(1_792_567_680)
+        );
+        assert_eq!(
+            parse_imf_fixdate("Thu, 29 Feb 2024 12:00:00 GMT"),
+            Some(1_709_208_000)
+        );
+        assert_eq!(parse_imf_fixdate("Thu, 29 Feb 2026 12:00:00 GMT"), None);
+        assert_eq!(parse_imf_fixdate("not-a-date"), None);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Wed, 21 Oct 2026 07:28:06 GMT"),
+        );
+        assert_eq!(
+            retry_delay_at(&headers, 3, deadline, 1_792_567_680),
+            Ok(Some(Duration::from_secs(3)))
+        );
+        assert_eq!(
+            retry_delay_at(&headers, 3, deadline, 1_792_567_690),
+            Ok(Some(Duration::ZERO))
+        );
+        assert_eq!(
+            retry_delay_at(&headers, 3, deadline, 1_792_567_670),
+            Err(HttpError::Timeout)
+        );
+    }
+
+    #[test]
+    fn offset_pagination_validation_rejects_unsafe_configs() {
+        assert_eq!(
+            PaginationMode::Offset {
+                offset_param: "offset".into(),
+                limit_param: Some("limit".into()),
+                limit: 25,
+                start_offset: Some(0),
+                items_path: Some("items".into()),
+                has_more_path: None,
+            }
+            .validate(),
+            Ok(())
+        );
+        for bad in [
+            PaginationMode::Offset {
+                offset_param: "".into(),
+                limit_param: None,
+                limit: 10,
+                start_offset: None,
+                items_path: Some("items".into()),
+                has_more_path: None,
+            },
+            PaginationMode::Offset {
+                offset_param: "offset".into(),
+                limit_param: Some("offset".into()),
+                limit: 10,
+                start_offset: None,
+                items_path: Some("items".into()),
+                has_more_path: None,
+            },
+            PaginationMode::Offset {
+                offset_param: "offset".into(),
+                limit_param: None,
+                limit: 0,
+                start_offset: None,
+                items_path: Some("items".into()),
+                has_more_path: None,
+            },
+            PaginationMode::Offset {
+                offset_param: "offset".into(),
+                limit_param: None,
+                limit: 10,
+                start_offset: None,
+                items_path: None,
+                has_more_path: None,
+            },
+            PaginationMode::Offset {
+                offset_param: "offset".into(),
+                limit_param: None,
+                limit: 10,
+                start_offset: None,
+                items_path: None,
+                has_more_path: Some("has_more".into()),
+            },
+            PaginationMode::Offset {
+                offset_param: "offset".into(),
+                limit_param: None,
+                limit: 10,
+                start_offset: None,
+                items_path: Some("__proto__.items".into()),
+                has_more_path: None,
+            },
+        ] {
+            assert_eq!(bad.validate(), Err(HttpError::InvalidConfig));
+        }
+    }
+
     fn target(host: &str) -> ValidatedTarget {
         ValidatedTarget {
             url: Url::parse(&format!("https://{host}/")).unwrap(),
@@ -704,7 +1434,93 @@ mod tests {
             headers,
             body: Some(Bytes::from_static(b"private")),
             side_effects,
+            scrubber: SecretScrubber::new(),
+            deadline_ms: None,
         }
+    }
+
+    #[test]
+    fn retry_after_supports_all_three_rfc9110_http_date_grammars() {
+        let now_unix = parse_imf_fixdate("Tue, 22 Dec 2026 12:00:00 GMT").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        for (raw, expected) in [
+            ("Tue, 22 Dec 2026 12:00:05 GMT", Duration::from_secs(5)),
+            ("Tuesday, 22-Dec-26 12:00:07 GMT", Duration::from_secs(7)),
+            ("Tue Dec 22 12:00:09 2026", Duration::from_secs(9)),
+            ("Tue Dec  2 12:00:00 2026", Duration::from_secs(0)),
+            ("Sunday, 06-Nov-94 08:49:37 GMT", Duration::from_secs(0)),
+            ("Thursday, 31-Dec-76 00:00:00 GMT", Duration::from_secs(0)),
+            ("Sun, 01 Jan 1969 00:00:00 GMT", Duration::from_secs(0)),
+            ("Tue, 22 Dec 2026 12:00:60 GMT", Duration::from_secs(60)),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(RETRY_AFTER, HeaderValue::from_str(raw).unwrap());
+            assert_eq!(
+                retry_delay_at(&headers, 60, deadline, now_unix).unwrap(),
+                Some(expected),
+                "date grammar failed: {raw}"
+            );
+        }
+        assert_eq!(
+            parse_rfc850_date("Friday, 31-Dec-76 00:00:00 GMT", now_unix),
+            parse_imf_fixdate("Fri, 31 Dec 1976 00:00:00 GMT")
+        );
+        assert_eq!(
+            parse_rfc850_date("Sunday, 06-Nov-94 08:49:37 GMT", now_unix),
+            parse_imf_fixdate("Sun, 06 Nov 1994 08:49:37 GMT")
+        );
+        let mut capped = HeaderMap::new();
+        capped.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Tuesday, 22-Dec-26 12:00:45 GMT"),
+        );
+        assert_eq!(
+            retry_delay_at(&capped, 10, deadline, now_unix).unwrap(),
+            Some(Duration::from_secs(10))
+        );
+        let mut past_deadline = HeaderMap::new();
+        past_deadline.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Tue Dec 22 12:05:00 2026"),
+        );
+        assert_eq!(
+            retry_delay_at(&past_deadline, 600, deadline, now_unix),
+            Err(HttpError::Timeout)
+        );
+        for bad in [
+            "Funday, 22-Dec-26 12:00:05 GMT",
+            "Tue Dec 32 12:00:05 2026",
+            "not-a-date",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(RETRY_AFTER, HeaderValue::from_str(bad).unwrap());
+            assert_eq!(
+                retry_delay_at(&headers, 30, deadline, now_unix).unwrap(),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn secret_scrubber_removes_resolved_opaque_values_and_keys() {
+        let mut scrubber = SecretScrubber::new();
+        scrubber.record("opaque-cred-9876", Some("Bearer opaque-cred-9876"));
+        let mut value = serde_json::json!({
+            "echo": "opaque-cred-9876",
+            "wrapped": "received opaque-cred-9876 ok",
+            "encoded": "opaque-cred-9876",
+            "opaque-cred-9876": "drop-key",
+            "safe": "untouched",
+            "pages": [{"nested": ["keep", "Bearer opaque-cred-9876"]}]
+        });
+        scrubber.scrub_value(&mut value);
+        assert_eq!(value["echo"], Value::Null);
+        assert_eq!(value["wrapped"], Value::Null);
+        assert_eq!(value["safe"], "untouched");
+        assert!(value.get("opaque-cred-9876").is_none());
+        assert_eq!(value["pages"][0]["nested"][0], "keep");
+        assert_eq!(value["pages"][0]["nested"][1], Value::Null);
+        assert_eq!(format!("{scrubber:?}"), "SecretScrubber([REDACTED])");
     }
 
     #[test]
