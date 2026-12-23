@@ -593,6 +593,9 @@ fn prepare_call<'a>(
             && idempotency_key.is_none(),
         enforce_classification,
         idempotency_key,
+        flow_slug: None,
+        run_id: None,
+        step_id: None,
     };
     Ok((call, warrant_ref))
 }
@@ -635,8 +638,11 @@ pub(super) async fn invoke(
     graph: &Graph<'_>,
 ) -> StepResult<Output> {
     let strict_http = ctx.state(|state| state.flow().strict_http_v1);
-    let (call, warrant_ref) = prepare_call(node, data, &step.run.org_id, graph, strict_http)?;
+    let (mut call, warrant_ref) = prepare_call(node, data, &step.run.org_id, graph, strict_http)?;
     step.input = json!(call);
+    call.flow_slug = Some(step.run.flow_slug.clone());
+    call.run_id = Some(step.run.run_record_id.clone());
+    call.step_id = Some(node.id.clone());
     if ctx.patched(BATCH_V1_REPLAY_PATCH) {
         flows_kernel::validate::secrets::inspect(&step.input).map_err(|_| "INVALID_ARGS")?;
     }
