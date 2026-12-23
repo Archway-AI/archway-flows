@@ -1211,6 +1211,16 @@ function applySyncValidationMask(row: ObjectValue, nowSec: number): ObjectValue 
   return { ...row, status: 'failed', error_summary: 'output_validation_incomplete' };
 }
 
+function markValidationIncomplete(client: PoolClient, orgId: string, runRecordId: string) {
+  return client.query(
+    `INSERT INTO fl_state_kv (org_id,namespace,key,value_json,expires_at)
+     VALUES ($1,$2,$3,'{"incomplete":true,"lease_until":0}'::jsonb,NULL)
+     ON CONFLICT (org_id,namespace,key) DO UPDATE
+       SET value_json='{"incomplete":true,"lease_until":0}'::jsonb,expires_at=NULL,updated_at=now()`,
+    [orgId, SYNC_OUTPUT_VALIDATION_NAMESPACE, runRecordId],
+  );
+}
+
 async function lookupRun(client: PoolClient, id: string, abortSignal?: AbortSignal, deadlineMs?: number) {
   if (abortSignal?.aborted || (deadlineMs !== undefined && Date.now() >= deadlineMs)) return { rows: [] as ObjectValue[] };
   const direct = await client.query('SELECT r.*,f.slug AS flow_slug FROM fl_runs r JOIN fl_flows f ON f.org_id=r.org_id AND f.id=r.flow_id WHERE r.id=$1', [id]);
@@ -3114,24 +3124,48 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                 const bridgeStatus = error instanceof WorkflowBridgeError ? error.status : undefined;
                 const bridgeOutputRejected = error instanceof WorkflowBridgeError && error.outputRejected === true;
                 keepValidationMarker = true;
-                const reconciled = await withOrgTx(deps.pool, identity.orgId, async client => {
+                const reconciledOutcome = await withOrgTx(deps.pool, identity.orgId, async client => {
+                  const locked = await client.query<{ status: string }>(
+                    'SELECT status FROM fl_runs WHERE id=$1 FOR UPDATE',
+                    [runRecordId],
+                  );
+                  const lockedStatus = locked.rows[0]?.status;
+                  let preservedIncompleteMarker = false;
                   if (bridgeStatus === 422) {
                     await client.query(
                       "UPDATE fl_runs SET status='failed',error_summary=$2,finished_at=COALESCE(finished_at,now()),lease_expires_at=NULL WHERE id=$1 AND status NOT IN ('failed','cancelled','waiting_approval')",
                       [runRecordId, bridgeOutputRejected ? 'output_rejected' : 'workflow_execution_failed'],
                     );
+                    await clearBridgeValidationLease(client, runRecordId);
                   } else {
-                    await markRunConfirmedStartedUnrecorded(client, runRecordId, attemptRunId);
-                    await client.query(
-                      "UPDATE fl_runs SET status='failed',error_summary='output_validation_incomplete',finished_at=COALESCE(finished_at,now()),lease_expires_at=NULL WHERE id=$1 AND status='succeeded'",
-                      [runRecordId],
-                    );
+                    if (lockedStatus === 'pending') {
+                      await markRunConfirmedStartedUnrecorded(client, runRecordId, attemptRunId);
+                    }
+                    if (lockedStatus === 'succeeded') {
+                      await client.query(
+                        "UPDATE fl_runs SET status='failed',error_summary='output_validation_incomplete',finished_at=COALESCE(finished_at,now()),lease_expires_at=NULL WHERE id=$1 AND status='succeeded'",
+                        [runRecordId],
+                      );
+                      await clearBridgeValidationLease(client, runRecordId);
+                    } else if (
+                      lockedStatus === 'failed' ||
+                      lockedStatus === 'cancelled' ||
+                      lockedStatus === 'timed_out' ||
+                      lockedStatus === 'start_failed' ||
+                      lockedStatus === 'waiting_approval'
+                    ) {
+                      await clearBridgeValidationLease(client, runRecordId);
+                    } else {
+                      await markValidationIncomplete(client, identity.orgId, runRecordId);
+                      preservedIncompleteMarker = true;
+                    }
                   }
-                  await clearBridgeValidationLease(client, runRecordId);
-                  return (await lookupRun(client, runRecordId)).rows[0] as ObjectValue | undefined;
+                  const row = (await lookupRun(client, runRecordId)).rows[0] as ObjectValue | undefined;
+                  return { row, preservedIncompleteMarker };
                 });
-                leaseCleared = true;
-                keepValidationMarker = false;
+                const reconciled = reconciledOutcome.row;
+                leaseCleared = !reconciledOutcome.preservedIncompleteMarker;
+                keepValidationMarker = reconciledOutcome.preservedIncompleteMarker;
                 notifyRunUpdate(identity.orgId, runRecordId);
                 const persistedRunId =
                   reconciled && typeof reconciled.run_id === 'string' && !reconciled.run_id.startsWith('pending:')
@@ -3979,24 +4013,53 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                 const bridgeStatus = error instanceof WorkflowBridgeError ? error.status : undefined;
                 const bridgeOutputRejected = error instanceof WorkflowBridgeError && error.outputRejected === true;
                 keepValidationMarker = true;
-                const reconciled = await withOrgTx(deps.pool, identity.orgId, async client => {
+                const reconciledOutcome = await withOrgTx(deps.pool, identity.orgId, async client => {
+                  const locked = await client.query<{ status: string }>(
+                    'SELECT status FROM fl_runs WHERE id=$1 FOR UPDATE',
+                    [runRecordId],
+                  );
+                  const lockedStatus = locked.rows[0]?.status;
+                  let preservedIncompleteMarker = false;
                   if (bridgeStatus === 422) {
                     await client.query(
                       "UPDATE fl_runs SET status='failed',error_summary=$2,finished_at=COALESCE(finished_at,now()),lease_expires_at=NULL WHERE id=$1 AND status NOT IN ('failed','cancelled','waiting_approval')",
                       [runRecordId, bridgeOutputRejected ? 'output_rejected' : 'workflow_execution_failed'],
                     );
+                    await clearValidationLease(client, runRecordId);
                   } else {
-                    await markRunConfirmedStartedUnrecorded(client, runRecordId, attemptRunId);
-                    await client.query(
-                      "UPDATE fl_runs SET status='failed',error_summary='output_validation_incomplete',finished_at=COALESCE(finished_at,now()),lease_expires_at=NULL WHERE id=$1 AND status='succeeded'",
-                      [runRecordId],
-                    );
+                    if (lockedStatus === 'pending') {
+                      await markRunConfirmedStartedUnrecorded(client, runRecordId, attemptRunId);
+                    }
+                    if (lockedStatus === 'succeeded') {
+                      await client.query(
+                        "UPDATE fl_runs SET status='failed',error_summary='output_validation_incomplete',finished_at=COALESCE(finished_at,now()),lease_expires_at=NULL WHERE id=$1 AND status='succeeded'",
+                        [runRecordId],
+                      );
+                      await clearValidationLease(client, runRecordId);
+                    } else if (
+                      lockedStatus === 'failed' ||
+                      lockedStatus === 'cancelled' ||
+                      lockedStatus === 'timed_out' ||
+                      lockedStatus === 'start_failed' ||
+                      lockedStatus === 'waiting_approval'
+                    ) {
+                      await clearValidationLease(client, runRecordId);
+                    } else if (
+                      bridgeStatus !== 504 ||
+                      (triggerType === 'mcp_tool' && mcpDescriptor?.outputSchema !== undefined)
+                    ) {
+                      await markValidationIncomplete(client, identity.orgId, runRecordId);
+                      preservedIncompleteMarker = true;
+                    } else {
+                      await clearValidationLease(client, runRecordId);
+                    }
                   }
-                  await clearValidationLease(client, runRecordId);
-                  return (await lookupRun(client, runRecordId)).rows[0] as ObjectValue | undefined;
+                  const row = (await lookupRun(client, runRecordId)).rows[0] as ObjectValue | undefined;
+                  return { row, preservedIncompleteMarker };
                 });
-                leaseCleared = true;
-                keepValidationMarker = false;
+                const reconciled = reconciledOutcome.row;
+                leaseCleared = !reconciledOutcome.preservedIncompleteMarker;
+                keepValidationMarker = reconciledOutcome.preservedIncompleteMarker;
                 notifyRunUpdate(identity.orgId, runRecordId);
                 if (reconciled) {
                   const persistedStatus = typeof reconciled.status === 'string' ? reconciled.status : 'running';

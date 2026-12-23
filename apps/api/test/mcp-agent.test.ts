@@ -701,6 +701,32 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
   assert.equal(agentAsyncCall.body.result.isError, false);
   assert.equal(agentAsyncCall.body.result.structuredContent.asyncAccepted, true);
   assert.equal(startedAsync.length, asyncBefore + 1);
+  const asyncLookupRunId = startedAsync[startedAsync.length - 1]!.runRecordId!;
+  const cancelAsyncPath = `/internal/runs/${asyncLookupRunId}/steps`;
+  const cancelAsyncBody = JSON.stringify({
+    org_id: orgA,
+    run_id: asyncLookupRunId,
+    temporal_run_id: 'trun_async_cancel',
+    node_id: 'done',
+    attempt: 1,
+    status: 'cancelled',
+    run_status: 'cancelled',
+  });
+  await app.request(cancelAsyncPath, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-archway-org-id': orgA,
+      'x-archway-internal-signature': signInternalRequest(
+        'POST',
+        cancelAsyncPath,
+        Buffer.from(cancelAsyncBody),
+        internalSecret,
+        Math.floor(Date.now() / 1000),
+      ),
+    },
+    body: cancelAsyncBody,
+  });
 
   nextSyncStatus = 'succeeded';
   nextSyncOutput = { wrongField: 'bad' };
@@ -722,46 +748,118 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
   const raceWorkerCommitted = new Promise<void>(resolve => {
     markRaceWorkerCommitted = resolve;
   });
+  let markDupObservedPending: () => void = () => {};
+  const dupObservedPending = new Promise<void>(resolve => {
+    markDupObservedPending = resolve;
+  });
+  let markDupEnteredWaitLoop: () => void = () => {};
+  const dupEnteredWaitLoop = new Promise<void>(resolve => {
+    markDupEnteredWaitLoop = resolve;
+  });
   let releaseRaceOut: (() => void) | null = null;
   const raceReleaseBarrier = new Promise<void>(resolve => {
     releaseRaceOut = resolve;
   });
-  nextSyncStatus = 'succeeded';
-  nextSyncOutput = { wrongField: 'race' };
-  nextSyncError = async req => {
-    const p = `/internal/runs/${req.runRecordId}/steps`;
-    const b = JSON.stringify({
-      org_id: orgA,
-      run_id: req.runRecordId,
-      temporal_run_id: 'trun_race_out',
-      node_id: 'done',
-      attempt: 1,
-      status: 'succeeded',
-      run_status: 'succeeded',
-    });
-    const s = signInternalRequest('POST', p, Buffer.from(b), internalSecret, Math.floor(Date.now() / 1000));
-    await app.request(p, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-archway-org-id': orgA, 'x-archway-internal-signature': s },
-      body: b,
-    });
-    markRaceWorkerCommitted();
-    await raceReleaseBarrier;
-  };
-  const raceFirstPromise = rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
-    name: 'archway_flows_trigger_run',
-    arguments: { slug: 'lookup-order', payload: { orderId: 'ord_race' }, mode: 'sync', idempotencyKey: 'idem_race_out_1' },
+  let raceRunRecordId = '';
+  const sameInstRacePool = {
+    async connect() {
+      const client = await pool.connect();
+      const origQuery = client.query.bind(client);
+      return new Proxy(client, {
+        get(target, prop, receiver) {
+          if (prop === 'query') {
+            return async (sql: unknown, params?: unknown[]) => {
+              const res = await origQuery(sql as any, params as any);
+              const sqlText = typeof sql === 'string' ? sql : '';
+              if (sqlText.includes('sync_validation_marker') && sqlText.includes('r.workflow_id=$1')) {
+                const row = (res as any).rows?.[0];
+                if (row?.id === raceRunRecordId && row?.status === 'succeeded' && row?.sync_validation_marker?.pending === true) {
+                  markDupObservedPending();
+                }
+              }
+              if (sqlText.includes('sync_validation_marker') && sqlText.includes('r.id=$1')) {
+                const row = (res as any).rows?.[0];
+                if (row?.id === raceRunRecordId && row?.sync_validation_marker?.pending === true) {
+                  markDupEnteredWaitLoop();
+                }
+              }
+              return res;
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+    },
+  } as unknown as typeof pool;
+  const sameInstRaceApp = createApp({
+    pool: sameInstRacePool,
+    internalAuthSecret: internalSecret,
+    ingressResolver: async () => null,
+    authResolver: createStaticTokenAuthResolver({
+      [tokEditorA]: { orgId: orgA, actorId: 'editor-a', orgRole: 'editor', scopes: ['flows:read', 'flows:write'] },
+    }),
+    workflowStarter: {
+      async startWorkflow(req) {
+        return { workflowId: req.workflowId, runId: `trun_race_a_${randomUUID()}` };
+      },
+      async startSyncWebhook(req) {
+        raceRunRecordId = req.runRecordId!;
+        const p = `/internal/runs/${req.runRecordId}/steps`;
+        const b = JSON.stringify({
+          org_id: orgA,
+          run_id: req.runRecordId,
+          temporal_run_id: 'trun_race_out',
+          node_id: 'done',
+          attempt: 1,
+          status: 'succeeded',
+          run_status: 'succeeded',
+        });
+        const s = signInternalRequest('POST', p, Buffer.from(b), internalSecret, Math.floor(Date.now() / 1000));
+        await sameInstRaceApp.request(p, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-archway-org-id': orgA, 'x-archway-internal-signature': s },
+          body: b,
+        });
+        markRaceWorkerCommitted();
+        await raceReleaseBarrier;
+        return {
+          status: 200,
+          headers: {},
+          body: { wrongField: 'race' },
+          output: { wrongField: 'race' },
+          runId: 'trun_race_out',
+          runStatus: 'succeeded',
+        };
+      },
+    },
   });
+  const callSameInstRace = () =>
+    Promise.resolve(
+      sameInstRaceApp.request('/v1/mcp/agent', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${tokEditorA}`, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 75,
+          method: 'tools/call',
+          params: {
+            name: 'archway_flows_trigger_run',
+            arguments: { slug: 'lookup-order', payload: { orderId: 'ord_race' }, mode: 'sync', idempotencyKey: 'idem_race_out_1' },
+          },
+        }),
+      }),
+    ).then(r => r.json() as Promise<any>);
+  const raceFirstPromise = callSameInstRace();
   await raceWorkerCommitted;
-  const raceDupPromise = rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
-    name: 'archway_flows_trigger_run',
-    arguments: { slug: 'lookup-order', payload: { orderId: 'ord_race' }, mode: 'sync', idempotencyKey: 'idem_race_out_1' },
-  });
+  const raceDupPromise = callSameInstRace();
+  await dupObservedPending;
+  await dupEnteredWaitLoop;
   releaseRaceOut!();
   const [raceFirst, raceDup] = await Promise.all([raceFirstPromise, raceDupPromise]);
-  assert.equal(raceFirst.body.result.isError, true);
-  assert.equal(raceDup.body.result.isError, true);
-  assert.equal(raceDup.body.result.structuredContent.status, 'failed');
+  assert.equal(raceFirst.result.isError, true);
+  assert.equal(raceDup.result.isError, true);
+  assert.equal(raceDup.result.structuredContent.status, 'failed');
 
   nextSyncStatus = 'succeeded';
   nextSyncOutput = { wrongField: 'direct-bad' };
@@ -857,6 +955,22 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
     headers: { authorization: `Bearer ${tokViewerA}` },
   })).json() as { runs: Array<{ id: string }> };
   assert.ok(!restListWhilePending.runs.some(r => r.id === crossRunRecordId));
+  const newerFailedRun = await Promise.resolve(
+    secondInstanceApp.request('/v1/mcp/agent', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${tokEditorA}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 76,
+        method: 'tools/call',
+        params: {
+          name: 'archway_flows_trigger_run',
+          arguments: { slug: 'lookup-order', payload: { orderId: 'ord_fail_filter' }, mode: 'sync', idempotencyKey: 'idem_fail_filter_1' },
+        },
+      }),
+    }),
+  ).then(r => r.json() as Promise<any>);
+  assert.equal(newerFailedRun.result.isError, true);
   const mcpListWhilePending = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
     name: 'archway_flows_list_runs',
     arguments: { flowSlug: 'lookup-order', status: 'running', limit: 1 },
@@ -1327,4 +1441,81 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
   const expiredPending = (await expiredPendingRes.json()) as any;
   assert.equal(expiredPending.result.structuredContent.run.status, 'failed');
   assert.equal(expiredPending.result.structuredContent.run.error_summary, 'output_validation_incomplete');
+
+  const postStep = async (runId: string, runStatus: 'running' | 'succeeded') => {
+    const p = `/internal/runs/${runId}/steps`;
+    const b = JSON.stringify({
+      org_id: orgA,
+      run_id: runId,
+      temporal_run_id: `trun_rec_${runId}`,
+      node_id: 'done',
+      attempt: 1,
+      status: runStatus === 'succeeded' ? 'succeeded' : 'running',
+      run_status: runStatus,
+    });
+    const s = signInternalRequest('POST', p, Buffer.from(b), internalSecret, Math.floor(Date.now() / 1000));
+    await app.request(p, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-archway-org-id': orgA, 'x-archway-internal-signature': s },
+      body: b,
+    });
+  };
+  for (const bridgeStatus of [502, 504] as const) {
+    let trigRunId = '';
+    nextSyncError = async req => {
+      trigRunId = req.runRecordId!;
+      await postStep(trigRunId, 'running');
+      throw new WorkflowBridgeError(`confirmed ${bridgeStatus}`, bridgeStatus, false, true);
+    };
+    const trigRes = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+      name: 'archway_flows_trigger_run',
+      arguments: { slug: 'lookup-order', payload: { orderId: `ord_rec_trig_${bridgeStatus}` }, mode: 'sync' },
+    });
+    assert.notEqual(trigRes.body.result.structuredContent?.status, 'succeeded');
+    await postStep(trigRunId, 'succeeded');
+    const trigAfter = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+      name: 'archway_flows_get_run',
+      arguments: { runId: trigRunId },
+    });
+    assert.equal(trigAfter.body.result.structuredContent.run.status, 'failed');
+    assert.equal(trigAfter.body.result.structuredContent.run.error_summary, 'output_validation_incomplete');
+
+    let directRunId = '';
+    nextSyncError = async req => {
+      directRunId = req.runRecordId!;
+      await postStep(directRunId, 'running');
+      throw new WorkflowBridgeError(`confirmed direct ${bridgeStatus}`, bridgeStatus, false, true);
+    };
+    const directRes = await rpc('/v1/mcp', tokEditorA, 'tools/call', {
+      name: 'lookup_order',
+      arguments: { orderId: `ord_rec_direct_${bridgeStatus}` },
+    });
+    assert.equal(directRes.body.error?.code, -32603);
+    await postStep(directRunId, 'succeeded');
+    const directAfter = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+      name: 'archway_flows_get_run',
+      arguments: { runId: directRunId },
+    });
+    assert.equal(directAfter.body.result.structuredContent.run.status, 'failed');
+    assert.equal(directAfter.body.result.structuredContent.run.error_summary, 'output_validation_incomplete');
+
+    let preSuccTrigId = '';
+    nextSyncError = async req => {
+      preSuccTrigId = req.runRecordId!;
+      await postStep(preSuccTrigId, 'succeeded');
+      throw new WorkflowBridgeError(`confirmed pre-succeeded ${bridgeStatus}`, bridgeStatus, false, true);
+    };
+    const preSuccTrigRes = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+      name: 'archway_flows_trigger_run',
+      arguments: { slug: 'agent-echo', payload: { note: `pre_succ_${bridgeStatus}` }, mode: 'sync' },
+    });
+    assert.equal(preSuccTrigRes.body.result.isError, true);
+    assert.equal(preSuccTrigRes.body.result.structuredContent.status, 'failed');
+    const preSuccAfter = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+      name: 'archway_flows_get_run',
+      arguments: { runId: preSuccTrigId },
+    });
+    assert.equal(preSuccAfter.body.result.structuredContent.run.status, 'failed');
+    assert.equal(preSuccAfter.body.result.structuredContent.run.error_summary, 'output_validation_incomplete');
+  }
 });
