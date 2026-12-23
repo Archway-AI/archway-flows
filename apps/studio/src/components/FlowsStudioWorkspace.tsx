@@ -792,7 +792,9 @@ export function FlowsStudioWorkspace({
       }
       setRunRefreshToken(value => value + 1);
     } catch (reason) {
-      setErrorMessage(reason instanceof Error ? reason.message : 'Unable to save draft');
+      if (latestFlowRef.current.slug === initiatingSlug) {
+        setErrorMessage(reason instanceof Error ? reason.message : 'Unable to save draft');
+      }
     } finally {
       releaseMutationLock(lockToken);
     }
@@ -821,6 +823,7 @@ export function FlowsStudioWorkspace({
         ? await dataSource.saveDraftWithVersion(flowToPublish)
         : { flow: await dataSource.saveDraft(flowToPublish), versionId: dataSource.getLoadedVersionId?.(flowToPublish.slug) };
       await syncPinsToServer(flowToPublish, suppressedNodeIds);
+      if (latestFlowRef.current.slug !== initiatingSlug) return;
       await dataSource.publishFlow(flowToPublish.slug, savedResult.versionId);
       if (latestFlowRef.current.slug !== initiatingSlug) return;
       const cleanPublished = pruneSuppressedFlowPins(savedResult.flow, [...suppressedNodeIds]);
@@ -839,7 +842,9 @@ export function FlowsStudioWorkspace({
         setFilterDrafts({});
       }
     } catch (reason) {
-      setErrorMessage(reason instanceof Error ? reason.message : 'Unable to publish flow');
+      if (latestFlowRef.current.slug === initiatingSlug) {
+        setErrorMessage(reason instanceof Error ? reason.message : 'Unable to publish flow');
+      }
     } finally {
       releaseMutationLock(lockToken);
     }
@@ -1070,6 +1075,7 @@ export function FlowsStudioWorkspace({
       if (editable) {
         const savedForDryRun = await dataSource.saveDraft(flowForDryRun);
         await syncPinsToServer(flowForDryRun, suppressedNodeIds);
+        if (latestFlowRef.current.slug !== initiatingSlug) return;
         const cleanSavedForDryRun = pruneSuppressedFlowPins(savedForDryRun, [...suppressedNodeIds]);
         setBaselineFlow(cleanSavedForDryRun);
         if (revision === flowRevision.current) {
@@ -1077,7 +1083,9 @@ export function FlowsStudioWorkspace({
           setHistory(prev => ({ ...prev, present: cleanSavedForDryRun }));
         }
       }
+      if (latestFlowRef.current.slug !== initiatingSlug) return;
       const run = await dataSource.simulateFlow(flowForDryRun.slug);
+      if (latestFlowRef.current.slug !== initiatingSlug) return;
       if (revision !== flowRevision.current) { setStatusMessage('Flow changed during the dry run. Run it again to see the current trace.'); return; }
       setRunSteps(run.steps ?? []);
       setRunStepsSource('simulated');
@@ -1088,7 +1096,9 @@ export function FlowsStudioWorkspace({
       onQueryChange?.({ tab: 'editor', run: run.id });
       setStatusMessage(`Dry run ${run.id} finished (${run.status}).`);
     } catch (reason) {
-      setErrorMessage(reason instanceof Error ? reason.message : 'Unable to run simulation');
+      if (latestFlowRef.current.slug === initiatingSlug) {
+        setErrorMessage(reason instanceof Error ? reason.message : 'Unable to run simulation');
+      }
     } finally {
       releaseMutationLock(lockToken);
     }

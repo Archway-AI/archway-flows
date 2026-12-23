@@ -49,6 +49,7 @@ export function PinDataPanel({
     if (disabled || saving) return;
     const seqAtSave = editSeqRef.current;
     const currentSaveSeq = ++saveSeqRef.current;
+    const startSlug = latestFlowRef.current.slug;
     setSaving(true);
     try {
       const parsed: unknown = clear ? null : JSON.parse(text);
@@ -57,7 +58,6 @@ export function PinDataPanel({
       if (onCommitPin) {
         await onCommitPin(node.id, parsed);
       } else {
-        const startSlug = latestFlowRef.current.slug;
         await dataSource.setPinData?.(startSlug, node.id, parsed);
         if (saveSeqRef.current !== currentSaveSeq) return;
         const current = latestFlowRef.current;
@@ -67,13 +67,21 @@ export function PinDataPanel({
         else Object.defineProperty(pinData, node.id, { value: structuredClone(parsed), enumerable: true, writable: true, configurable: true });
         onChange({ ...current, pinData });
       }
-      if (saveSeqRef.current === currentSaveSeq && editSeqRef.current === seqAtSave) {
+      if (
+        saveSeqRef.current === currentSaveSeq &&
+        editSeqRef.current === seqAtSave &&
+        latestFlowRef.current.slug === startSlug
+      ) {
         dirtyRef.current = false;
         if (clear) setText('{}');
         setError('');
       }
     } catch (reason) {
-      if (saveSeqRef.current === currentSaveSeq && editSeqRef.current === seqAtSave) {
+      if (
+        saveSeqRef.current === currentSaveSeq &&
+        editSeqRef.current === seqAtSave &&
+        latestFlowRef.current.slug === startSlug
+      ) {
         setError(reason instanceof Error ? reason.message : 'Unable to save fixture');
       }
     } finally {
