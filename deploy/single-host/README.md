@@ -19,7 +19,8 @@ for svc in flows-api flows-worker flows-studio flows-backup; do
   sudo groupadd --system "$svc"
   sudo useradd --system --gid "$svc" --home-dir /var/lib/archway-flows --shell /usr/sbin/nologin "$svc"
 done
-sudo install -d -o flows-worker -g flows-blobs -m 2750 /var/lib/archway-flows /var/lib/archway-flows/blobs
+sudo install -d -o flows-worker -g flows-blobs -m 2750 /var/lib/archway-flows
+sudo install -d -o flows-worker -g flows-blobs -m 2770 /var/lib/archway-flows/blobs
 sudo install -d -o flows-backup -g flows-backup -m 0700 /var/backups/archway-flows
 sudo install -d -o root -g root -m 0755 /etc/archway-flows
 ```
@@ -85,7 +86,7 @@ sudo systemctl enable --now flows-api.service flows-worker@1.service flows-studi
 
 ## Scaling Workers on One Host
 
-Start additional worker instances with `systemctl enable --now flows-worker@{1..4}` (valid range: `1..=64`). Instance `i` binds its internal HTTP bridge to `127.0.0.1:$((7233 + i))` and shares `/var/lib/archway-flows/blobs` (`2750 flows-worker:flows-blobs`). Point `ARCHWAY_FLOWS_BRIDGE_URL` to `http://127.0.0.1:7234` or a local upstream load balancer across active instances.
+Start additional worker instances with `systemctl enable --now flows-worker@{1..4}` (valid range: `1..=64`). Instance `i` binds its internal HTTP bridge to `127.0.0.1:$((7233 + i))` and shares `/var/lib/archway-flows/blobs` (`2770 flows-worker:flows-blobs`, writable by `flows-api` and `flows-worker`, mounted read-only by `flows-backup`). Point `ARCHWAY_FLOWS_BRIDGE_URL` to `http://127.0.0.1:7234` or a local upstream load balancer across active instances.
 
 ## Backups and Restore
 

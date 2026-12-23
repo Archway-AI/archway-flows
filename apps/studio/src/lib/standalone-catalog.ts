@@ -55,6 +55,13 @@ export function createStandaloneDataSource(): StudioDataSource {
       if (!title.trim()) throw new Error('Title is required');
       return save({ ...structuredClone(template.definition) as unknown as StudioFlow, slug: newSlug, title: title.trim() });
     },
+    async createNewFlow(flow) {
+      if (!/^[a-z][a-z0-9-]{1,62}$/.test(flow.slug)) throw new Error('Choose a valid flow slug');
+      if (flows.has(flow.slug)) {
+        throw Object.assign(new Error(`Flow slug "${flow.slug}" already exists.`), { status: 409 });
+      }
+      return save(flow);
+    },
     async saveDraft(flow) { return save(flow); },
     async listVersions(slug) { get(slug); return structuredClone(versions.get(slug) ?? []); },
     async publishFlow(slug, versionId) {

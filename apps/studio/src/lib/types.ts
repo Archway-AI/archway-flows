@@ -166,6 +166,7 @@ export interface StudioDataSource {
   listFlows(): Promise<StudioFlow[]>;
   getFlow(slug: string): Promise<StudioFlow>;
   getLoadedVersionId?(slug: string): string | undefined;
+  createNewFlow?(flow: StudioFlow): Promise<StudioFlow>;
   saveDraft(flow: StudioFlow): Promise<StudioFlow>;
   saveDraftWithVersion?(flow: StudioFlow): Promise<{ flow: StudioFlow; versionId?: string }>;
   publishFlow(slug: string, versionId?: string): Promise<void>;

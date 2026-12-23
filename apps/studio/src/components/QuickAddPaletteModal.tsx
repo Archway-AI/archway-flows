@@ -16,8 +16,10 @@ export function QuickAddPaletteModal({ open, items, onSelect, onClose }: QuickAd
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const optionRefs = useRef<Array<HTMLLIElement | null>>([]);
 
   const matches = useMemo(() => filterNodePalette(items, query, 'All').slice(0, 40), [items, query]);
+  const activeOptionId = matches[activeIndex] ? `studio-quick-add-option-${activeIndex}` : undefined;
 
   useEffect(() => {
     if (!open) return;
@@ -34,6 +36,11 @@ export function QuickAddPaletteModal({ open, items, onSelect, onClose }: QuickAd
       setActiveIndex(matches.length > 0 ? matches.length - 1 : 0);
     }
   }, [activeIndex, matches.length]);
+
+  useEffect(() => {
+    if (!open || matches.length === 0) return;
+    optionRefs.current[activeIndex]?.scrollIntoView?.({ block: 'nearest' });
+  }, [open, activeIndex, matches.length]);
 
   if (!open) return null;
 
@@ -53,6 +60,11 @@ export function QuickAddPaletteModal({ open, items, onSelect, onClose }: QuickAd
           <input
             ref={inputRef}
             className="studio-input"
+            role="combobox"
+            aria-expanded="true"
+            aria-autocomplete="list"
+            aria-controls="studio-quick-add-listbox"
+            aria-activedescendant={activeOptionId}
             aria-label="Search nodes, webhook providers, and Connect tools"
             placeholder="Search nodes, Shopify/Stripe webhooks, or Connect tools..."
             value={query}
@@ -90,9 +102,17 @@ export function QuickAddPaletteModal({ open, items, onSelect, onClose }: QuickAd
           </button>
         </div>
 
-        <ul className="studio-cmd-list" role="listbox" aria-label="Matching nodes">
+        <ul id="studio-quick-add-listbox" className="studio-cmd-list" role="listbox" aria-label="Matching nodes">
           {matches.map((item, idx) => (
-            <li key={item.id} role="option" aria-selected={idx === activeIndex}>
+            <li
+              key={item.id}
+              id={`studio-quick-add-option-${idx}`}
+              ref={el => {
+                optionRefs.current[idx] = el;
+              }}
+              role="option"
+              aria-selected={idx === activeIndex}
+            >
               <button
                 type="button"
                 className={`studio-cmd-item${idx === activeIndex ? ' is-active' : ''}`}

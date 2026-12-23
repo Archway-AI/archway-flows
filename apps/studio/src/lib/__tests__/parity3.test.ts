@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { WEBHOOK_PROVIDERS } from '@archwayai/flows-config';
+import { createApiDataSource, FlowsApiClient } from '../api-client';
+import { flowToReactFlow, validateStudioUiMetadata } from '../graph';
 import { buildNodePalette } from '../palette';
 import { createStandaloneDataSource } from '../standalone-catalog';
 import { diffStudioFlowVersions } from '../version-diff';
@@ -67,6 +69,53 @@ describe('Parity #3 Studio capabilities', () => {
     expect(metaDiff.hasChanges).toBe(true);
     expect(metaDiff.tenantChanged).toBe(true);
     expect(metaDiff.errorFlowChanged).toBe(true);
+
+    const pinOnly = makeFlow({ pinData: { start: { name: 'Ada' } } });
+    const pinDiff = diffStudioFlowVersions(base, pinOnly);
+    expect(pinDiff.hasChanges).toBe(true);
+    expect(pinDiff.pinDataChanged).toBe(true);
+
+    const notesOnly = makeFlow({ ui: { notes: [{ id: 'n1', text: 'Explain branch', x: 10, y: 20 }] } });
+    const notesDiff = diffStudioFlowVersions(base, notesOnly);
+    expect(notesDiff.hasChanges).toBe(true);
+    expect(notesDiff.notesChanged).toBe(true);
+  });
+
+  it('rejects malformed Studio ui metadata and guards flowToReactFlow rendering', () => {
+    expect(validateStudioUiMetadata({ notes: {} })).toContain('array');
+    expect(validateStudioUiMetadata({ positions: { start: { x: 'bad', y: 0 } } })).toContain('finite');
+    expect(validateStudioUiMetadata({ notes: [{ id: 'n1', text: 'ok', x: 10, y: 20 }] })).toBeNull();
+    const malformed = makeFlow({ ui: { notes: {} as unknown as [] } });
+    expect(() => flowToReactFlow(malformed)).not.toThrow();
+  });
+
+  it('pins loadedVersionBySlug on viewer testStep and uses create-only semantics on createNewFlow', async () => {
+    const requests: Array<{ url: string; method: string; body?: unknown }> = [];
+    const flow = makeFlow({ slug: 'viewer-pin-check' });
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? 'GET';
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+      requests.push({ url, method, body });
+      if (method === 'GET' && url.endsWith('/v1/flows/viewer-pin-check')) {
+        return new Response(JSON.stringify({ slug: flow.slug, loaded_version_id: 'ver_loaded_42', definition: flow }), { status: 200 });
+      }
+      if (method === 'POST' && url.endsWith('/v1/flows/viewer-pin-check/test-step')) {
+        return new Response(JSON.stringify({ ok: true, dryRun: true, executedExternalWrites: 0, nodeId: 'shape', status: 'succeeded', durationMs: 1, usedPinData: false, output: { greeting: 'hi Grace' }, inferredFields: [], upstreamStepsExecuted: 0 }), { status: 200 });
+      }
+      if (method === 'POST' && url.endsWith('/v1/flows')) {
+        return new Response(JSON.stringify({ ok: false, error: 'slug_already_exists' }), { status: 409 });
+      }
+      return new Response(JSON.stringify({ ok: false }), { status: 404 });
+    };
+    const ds = createApiDataSource(new FlowsApiClient({ baseUrl: 'http://127.0.0.1:4101', fetch: mockFetch }));
+    await ds.getFlow('viewer-pin-check');
+    await ds.testStep!('viewer-pin-check', 'shape');
+    const stepCall = requests.find(r => r.url.endsWith('/test-step'));
+    expect((stepCall?.body as Record<string, unknown>)?.flow_version_id).toBe('ver_loaded_42');
+
+    await expect(ds.createNewFlow!(makeFlow({ slug: 'existing-slug' }))).rejects.toMatchObject({ status: 409 });
+    expect(requests.some(r => r.url.includes('/versions'))).toBe(false);
   });
 
   it('executes single-step tests via standaloneDataSource without external writes', async () => {

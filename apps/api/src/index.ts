@@ -3224,14 +3224,22 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (!canAuthor(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
     const body = await jsonBody(c.req.raw);
     if (!object(body) || scanRawSecrets(body).length > 0 || typeof body.slug !== 'string' || !slugPattern.test(body.slug) || !nonempty(body.title) || body.title.length > 160 || (body.description !== undefined && (typeof body.description !== 'string' || body.description.length > 1000))) return invalid('Invalid flow');
-    const result = await withOrgTx(deps.pool, identity.orgId, async (client) => {
-      await client.query("SELECT pg_advisory_xact_lock(hashtextextended('flows-config:' || $1, 0))", [identity.orgId]);
-      const created = await client.query<FlowRow>(`INSERT INTO fl_flows (id, org_id, slug, title, description, status) VALUES ($1,$2,$3,$4,$5,'draft') RETURNING id,slug,title,description,status,active_version_id`, [randomUUID(), identity.orgId, body.slug, body.title, body.description ?? null]);
-      if (created.rows[0]) {
-        await recordAuditEvent(client, { orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'editor', action: 'flow.created', resourceType: 'flow', resourceId: created.rows[0].slug, summary: `Created flow ${created.rows[0].slug}`, metadata: { flow_id: created.rows[0].id } });
+    let result;
+    try {
+      result = await withOrgTx(deps.pool, identity.orgId, async (client) => {
+        await client.query("SELECT pg_advisory_xact_lock(hashtextextended('flows-config:' || $1, 0))", [identity.orgId]);
+        const created = await client.query<FlowRow>(`INSERT INTO fl_flows (id, org_id, slug, title, description, status) VALUES ($1,$2,$3,$4,$5,'draft') RETURNING id,slug,title,description,status,active_version_id`, [randomUUID(), identity.orgId, body.slug, body.title, body.description ?? null]);
+        if (created.rows[0]) {
+          await recordAuditEvent(client, { orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'editor', action: 'flow.created', resourceType: 'flow', resourceId: created.rows[0].slug, summary: `Created flow ${created.rows[0].slug}`, metadata: { flow_id: created.rows[0].id } });
+        }
+        return created;
+      });
+    } catch (error) {
+      if (object(error) && error.code === '23505') {
+        return c.json({ ok: false, error: 'slug_already_exists' }, 409);
       }
-      return created;
-    });
+      throw error;
+    }
     return c.json(result.rows[0], 201);
   });
   app.post('/v1/flows/:slug/versions', async (c) => {

@@ -16,6 +16,7 @@ export interface DryRunSimulationOptions {
   readonly maxSteps?: number;
   readonly strictKernelExpr?: boolean;
   readonly stopAfterNodeId?: string;
+  readonly restrictToAncestorsByEntry?: ReadonlyMap<string, ReadonlySet<string>>;
 }
 export interface InferredOutputField {
   readonly path: string;
@@ -1442,6 +1443,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       localNodes: Map<string, Node>,
       localEdges: Edge[],
     ): Promise<{ reached: boolean; value: unknown }> => {
+      const allowedIds = options.restrictToAncestorsByEntry?.get(entryId);
       const ordered = orderNodes(entryId, localNodes, localEdges);
       let last: unknown = null;
       let mergeInput: unknown = null;
@@ -1452,6 +1454,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         if (stop === node.id) {
           return { reached: true, value: mergeInput };
         }
+        if (allowedIds && !allowedIds.has(node.id)) continue;
         if (++count > maxSteps) throw new Error('Simulation step limit exceeded');
 
         let targetNode = node;
@@ -1495,11 +1498,17 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
               if (stoppedAtTarget) {
                 return { reached: true, value: null };
               }
+              if (allowedIds && !allowedIds.has(pair.mergeNode.id)) {
+                return { reached: false, value: null };
+              }
               const hasMergePin = Object.hasOwn(pins, pair.mergeNode.id);
               stepUsedPin = hasMergePin;
               stepOutput = hasMergePin ? pins[pair.mergeNode.id] : computed;
             } catch (err) {
               if (err instanceof UnsafeSimulationData) throw err;
+              if (allowedIds && !allowedIds.has(pair.mergeNode.id)) {
+                return { reached: false, value: null };
+              }
               const rawCode = err instanceof Error ? err.message : String(err);
               stepError = strictKernelExpr ? mapStrictCode(rawCode) : rawCode;
             }
@@ -1608,10 +1617,130 @@ function inferOutputFields(value: unknown, prefix = '', depth = 0, out: Inferred
   return out;
 }
 
+interface InlineLoopFrame {
+  readonly loopId: string;
+  readonly bodyEdges: Edge[];
+}
+
+function extractInlineForEachBody(node: Node): { bodyNodes: Node[]; bodyEdges: Edge[] } | null {
+  if (node.type !== 'for_each') return null;
+  if (Array.isArray(node.body)) {
+    const bodyNodes = (node.body as unknown[]).filter(
+      (entry): entry is Node => isRecord(entry) && typeof entry.id === 'string' && typeof entry.type === 'string',
+    );
+    const bodyEdges = bodyNodes.slice(1).map((child, idx) => ({ from: bodyNodes[idx]!.id, port: 'out', to: child.id }));
+    return { bodyNodes, bodyEdges };
+  }
+  if (isRecord(node.body) && Array.isArray(node.body.nodes)) {
+    const bodyNodes = (node.body.nodes as unknown[]).filter(
+      (entry): entry is Node => isRecord(entry) && typeof entry.id === 'string' && typeof entry.type === 'string',
+    );
+    const bodyEdges = Array.isArray(node.body.edges)
+      ? (node.body.edges as unknown[]).filter(
+          (entry): entry is Edge =>
+            isRecord(entry) &&
+            typeof entry.from === 'string' &&
+            typeof entry.to === 'string' &&
+            typeof entry.port === 'string',
+        )
+      : bodyNodes.slice(1).map((child, idx) => ({ from: bodyNodes[idx]!.id, port: 'out', to: child.id }));
+    return { bodyNodes, bodyEdges };
+  }
+  return null;
+}
+
+function findNodeWithInlineScope(
+  nodes: readonly Node[],
+  targetId: string,
+  depth = 0,
+): { targetNode: Node; scopeChain: InlineLoopFrame[] } | null {
+  if (depth > 16) return null;
+  for (const node of nodes) {
+    if (node.id === targetId) return { targetNode: node, scopeChain: [] };
+  }
+  for (const node of nodes) {
+    const inlineBody = extractInlineForEachBody(node);
+    if (!inlineBody) continue;
+    const nested = findNodeWithInlineScope(inlineBody.bodyNodes, targetId, depth + 1);
+    if (nested) {
+      return {
+        targetNode: nested.targetNode,
+        scopeChain: [{ loopId: node.id, bodyEdges: inlineBody.bodyEdges }, ...nested.scopeChain],
+      };
+    }
+  }
+  return null;
+}
+
+function backwardClosure(edges: readonly Edge[], targetId: string): Set<string> {
+  const rev = new Map<string, string[]>();
+  for (const edge of edges) {
+    const list = rev.get(edge.to) ?? [];
+    list.push(edge.from);
+    rev.set(edge.to, list);
+  }
+  const visited = new Set<string>([targetId]);
+  const queue = [targetId];
+  while (queue.length > 0) {
+    const curr = queue.shift()!;
+    for (const prev of rev.get(curr) ?? []) {
+      if (!visited.has(prev)) {
+        visited.add(prev);
+        queue.push(prev);
+      }
+    }
+  }
+  return visited;
+}
+
+function buildAncestorRestrictionMap(
+  triggerId: string,
+  topNodes: readonly Node[],
+  topEdges: readonly Edge[],
+  targetId: string,
+  scopeChain: readonly InlineLoopFrame[],
+): Map<string, Set<string>> {
+  const map = new Map<string, Set<string>>();
+  if (scopeChain.length === 0) {
+    const topAllowed = backwardClosure(topEdges, targetId);
+    map.set(triggerId, topAllowed);
+    for (const node of topNodes) {
+      if (node.type !== 'for_each' || extractInlineForEachBody(node)) continue;
+      if (!topAllowed.has(node.id)) continue;
+      const bodyStarts = topEdges
+        .filter(e => e.from === node.id && (e.port === 'item' || e.port === 'body'))
+        .map(e => e.to);
+      const reachableBody = new Set<string>(bodyStarts);
+      const q = [...bodyStarts];
+      while (q.length > 0) {
+        const curr = q.shift()!;
+        for (const e of topEdges) {
+          if (e.from === curr && e.to !== node.id && !reachableBody.has(e.to)) {
+            reachableBody.add(e.to);
+            q.push(e.to);
+          }
+        }
+      }
+      if (reachableBody.has(targetId)) {
+        map.set(node.id, topAllowed);
+      }
+    }
+    return map;
+  }
+
+  map.set(triggerId, backwardClosure(topEdges, scopeChain[0]!.loopId));
+  for (let i = 0; i < scopeChain.length; i++) {
+    const frame = scopeChain[i]!;
+    const frameTarget = i + 1 < scopeChain.length ? scopeChain[i + 1]!.loopId : targetId;
+    map.set(frame.loopId, backwardClosure(frame.bodyEdges, frameTarget));
+  }
+  return map;
+}
+
 export async function simulateSingleStep(
   rawDefinition: unknown,
   nodeId: string,
-  options: Omit<DryRunSimulationOptions, 'stopAfterNodeId'> & { readonly ignoreTargetPin?: boolean } = {},
+  options: Omit<DryRunSimulationOptions, 'stopAfterNodeId' | 'restrictToAncestorsByEntry'> & { readonly ignoreTargetPin?: boolean } = {},
 ): Promise<SingleStepSimulationResult> {
   const startedAt = Date.now();
   if (!nodeId || typeof nodeId !== 'string' || forbidden.has(nodeId)) {
@@ -1628,7 +1757,13 @@ export async function simulateSingleStep(
       upstreamStepsExecuted: 0,
     };
   }
-  if (!isRecord(rawDefinition) || !Array.isArray(rawDefinition.nodes)) {
+  if (
+    !isRecord(rawDefinition) ||
+    !isRecord(rawDefinition.trigger) ||
+    typeof rawDefinition.trigger.id !== 'string' ||
+    !Array.isArray(rawDefinition.nodes) ||
+    !Array.isArray(rawDefinition.edges)
+  ) {
     return {
       ok: false,
       dryRun: true,
@@ -1642,8 +1777,15 @@ export async function simulateSingleStep(
       upstreamStepsExecuted: 0,
     };
   }
-  const targetNode = rawDefinition.nodes.find(entry => isRecord(entry) && entry.id === nodeId) as Node | undefined;
-  if (!targetNode) {
+  const topNodes = rawDefinition.nodes.filter(
+    (entry): entry is Node => isRecord(entry) && typeof entry.id === 'string' && typeof entry.type === 'string',
+  );
+  const topEdges = rawDefinition.edges.filter(
+    (entry): entry is Edge =>
+      isRecord(entry) && typeof entry.from === 'string' && typeof entry.to === 'string' && typeof entry.port === 'string',
+  );
+  const located = findNodeWithInlineScope(topNodes, nodeId);
+  if (!located) {
     return {
       ok: false,
       dryRun: true,
@@ -1657,6 +1799,7 @@ export async function simulateSingleStep(
       upstreamStepsExecuted: 0,
     };
   }
+  const { targetNode, scopeChain } = located;
 
   const ignoreTargetPin = options.ignoreTargetPin !== false;
   let effectiveDefinition: unknown = rawDefinition;
@@ -1675,10 +1818,19 @@ export async function simulateSingleStep(
     }
   }
 
+  const restrictToAncestorsByEntry = buildAncestorRestrictionMap(
+    rawDefinition.trigger.id,
+    topNodes,
+    topEdges,
+    nodeId,
+    scopeChain,
+  );
+
   const sim = await simulateFlowDryRun(effectiveDefinition, {
     ...options,
     ...(effectivePinData !== undefined ? { pinData: effectivePinData } : {}),
     stopAfterNodeId: nodeId,
+    restrictToAncestorsByEntry,
   });
   const durationMs = Math.max(0, Date.now() - startedAt);
   const matchedIdx = sim.steps.findIndex(step => step.nodeId === nodeId);

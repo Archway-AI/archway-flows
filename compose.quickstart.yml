@@ -89,6 +89,18 @@ services:
       timeout: 5s
       retries: 20
 
+  blobs-init:
+    image: postgres:18-alpine
+    restart: "no"
+    user: "0:0"
+    volumes:
+      - quickstart-blobs:/blobs
+    entrypoint:
+      - /bin/sh
+      - -eu
+      - -c
+      - "mkdir -p /blobs && chown 1000:1050 /blobs && chmod 2770 /blobs"
+
   flows-api:
     build:
       context: .
@@ -96,6 +108,8 @@ services:
       target: api
     depends_on:
       db-init:
+        condition: service_completed_successfully
+      blobs-init:
         condition: service_completed_successfully
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -143,6 +157,8 @@ services:
       dockerfile: Dockerfile
       target: worker
     depends_on:
+      blobs-init:
+        condition: service_completed_successfully
       flows-api:
         condition: service_healthy
       temporal:

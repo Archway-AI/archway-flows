@@ -392,6 +392,20 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
       if (!flow) throw new Error('Flow has no saved definition');
       return flow;
     },
+    async createNewFlow(flow) {
+      if (scanRawSecrets(flow).length) throw new Error('Raw secrets are forbidden in flow definitions');
+      await client.createFlow({
+        slug: flow.slug,
+        title: flow.title,
+        ...(flow.description ? { description: flow.description } : {}),
+      });
+      const version = await client.createVersion(flow.slug, flow);
+      const cached = structuredClone(flow);
+      sessionDraftVersions.set(flow.slug, version.id);
+      loadedVersionBySlug.set(flow.slug, version.id);
+      sessionDrafts.set(flow.slug, cached);
+      return structuredClone(cached);
+    },
     async saveDraft(flow) {
       return (await saveDraftWithVersionImpl(flow)).flow;
     },
@@ -466,9 +480,9 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
       return client.streamRun(id, handlers);
     },
     async replayRun(id, fromNodeId, overridePolicy) { return client.replayRun(id, fromNodeId, overridePolicy); },
-    async simulateFlow(slug) { const versionId = sessionDraftVersions.get(slug); const result = await client.simulateFlow(slug, versionId ? { flow_version_id: versionId, ...(sessionDrafts.get(slug)?.pinData ? { pinData: sessionDrafts.get(slug)!.pinData } : {}) } : {}); const run: StudioRun = { id: `simulation-${++simulationSequence}`, flowSlug: slug, status: result.finalStatus, dryRun: true, executedExternalWrites: result.executedExternalWrites, webhookResponse: result.webhookResponse, steps: result.steps.map(s => ({ nodeId: s.nodeId, type: s.type, status: s.status, output: s.output, error: s.error, usedPinData: s.usedPinData, skippedWrite: s.skippedWrite })), ...(result.error ? { errorSummary: result.error } : {}) }; simulations.set(run.id, run); return structuredClone(run); },
+    async simulateFlow(slug) { const versionId = sessionDraftVersions.get(slug) ?? loadedVersionBySlug.get(slug); const result = await client.simulateFlow(slug, versionId ? { flow_version_id: versionId, ...(sessionDrafts.get(slug)?.pinData ? { pinData: sessionDrafts.get(slug)!.pinData } : {}) } : {}); const run: StudioRun = { id: `simulation-${++simulationSequence}`, flowSlug: slug, status: result.finalStatus, dryRun: true, executedExternalWrites: result.executedExternalWrites, webhookResponse: result.webhookResponse, steps: result.steps.map(s => ({ nodeId: s.nodeId, type: s.type, status: s.status, output: s.output, error: s.error, usedPinData: s.usedPinData, skippedWrite: s.skippedWrite })), ...(result.error ? { errorSummary: result.error } : {}) }; simulations.set(run.id, run); return structuredClone(run); },
     async testStep(slug, nodeId, options = {}) {
-      const versionId = sessionDraftVersions.get(slug);
+      const versionId = sessionDraftVersions.get(slug) ?? loadedVersionBySlug.get(slug);
       return client.testStep(slug, {
         nodeId,
         ...(options.definition ? { definition: options.definition } : versionId ? { flow_version_id: versionId } : {}),

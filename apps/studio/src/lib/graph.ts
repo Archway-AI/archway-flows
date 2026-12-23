@@ -97,7 +97,7 @@ export function computeAutoLayout(flow: StudioFlow, options: { forceLayout?: boo
   }
   const result: GraphPositions = Object.create(null);
   const occupied: { x: number; y: number; width: number; height: number }[] = [];
-  const saved = options.forceLayout ? {} : flow.ui?.positions ?? {};
+  const saved = options.forceLayout || !isPlainUiRecord(flow.ui?.positions) ? {} : flow.ui.positions;
   for (const node of all) {
     const pos = Object.hasOwn(saved, node.id) ? saved[node.id] : undefined;
     if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) { result[node.id] = { ...pos }; occupied.push({ ...pos, width: 280, height: nodeHeight(node) }); }
@@ -116,6 +116,53 @@ export function computeAutoLayout(flow: StudioFlow, options: { forceLayout?: boo
   }
   return result;
 }
+const FORBIDDEN_UI_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
+const isPlainUiRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+
+export function validateStudioUiMetadata(ui: unknown): string | null {
+  if (ui === undefined) return null;
+  if (!isPlainUiRecord(ui)) return 'Flow ui metadata must be an object.';
+  if (ui.positions !== undefined) {
+    if (!isPlainUiRecord(ui.positions)) return 'Flow ui.positions must be an object.';
+    for (const [key, entry] of Object.entries(ui.positions)) {
+      if (FORBIDDEN_UI_KEYS.has(key)) return 'Flow ui.positions contains a forbidden key.';
+      if (
+        !isPlainUiRecord(entry) ||
+        typeof entry.x !== 'number' ||
+        typeof entry.y !== 'number' ||
+        !Number.isFinite(entry.x) ||
+        !Number.isFinite(entry.y)
+      ) {
+        return `Flow ui.positions["${key}"] must have finite numeric x and y coordinates.`;
+      }
+    }
+  }
+  if (ui.notes !== undefined) {
+    if (!Array.isArray(ui.notes)) return 'Flow ui.notes must be an array.';
+    if (ui.notes.length > 200) return 'Flow ui.notes cannot exceed 200 notes.';
+    for (let i = 0; i < ui.notes.length; i++) {
+      const note = ui.notes[i];
+      if (!isPlainUiRecord(note)) return `Flow ui.notes[${i}] must be an object.`;
+      if (typeof note.id !== 'string' || !note.id.trim() || FORBIDDEN_UI_KEYS.has(note.id)) {
+        return `Flow ui.notes[${i}].id must be a non-empty string.`;
+      }
+      if (note.text !== undefined && typeof note.text !== 'string') {
+        return `Flow ui.notes[${i}].text must be a string.`;
+      }
+      for (const coord of ['x', 'y', 'width', 'height'] as const) {
+        if (note[coord] !== undefined && (typeof note[coord] !== 'number' || !Number.isFinite(note[coord]))) {
+          return `Flow ui.notes[${i}].${coord} must be a finite number.`;
+        }
+      }
+      if (note.color !== undefined && typeof note.color !== 'string') {
+        return `Flow ui.notes[${i}].color must be a string.`;
+      }
+    }
+  }
+  return null;
+}
+
 export function flowToReactFlow(flow: StudioFlow, options: { forceLayout?: boolean } = {}): { nodes: StudioGraphNode[]; edges: StudioGraphEdge[] } {
   const positions = computeAutoLayout(flow, options);
   const usedBySource = new Map<string, string[]>();
@@ -123,9 +170,13 @@ export function flowToReactFlow(flow: StudioFlow, options: { forceLayout?: boole
     usedBySource.set(edge.from, [...(usedBySource.get(edge.from) ?? []), edge.port]);
   }
   const nodes: StudioGraphNode[] = [flow.trigger, ...flow.nodes].map((node, index) => ({ id: node.id, type: 'flow', position: positions[node.id]!, ...(index === 0 ? { deletable: false } : {}), data: { node: structuredClone(node), definition: structuredClone(node), kind: index === 0 ? 'trigger' : 'node', isTrigger: index === 0, ports: getOutputPortsForNode(node, usedBySource.get(node.id) ?? []) } }));
-  for (const note of flow.ui?.notes ?? []) {
+  const safeNotes = Array.isArray(flow.ui?.notes) ? flow.ui.notes : [];
+  for (const note of safeNotes) {
+    if (!isPlainUiRecord(note) || typeof note.id !== 'string' || !note.id.trim()) continue;
     const placeholder: StudioNode = { id: note.id, type: 'note' };
-    nodes.push({ id: `__note__:${note.id}`, type: 'note', position: { x: note.x ?? 0, y: note.y ?? 0 }, data: { node: placeholder, definition: placeholder, kind: 'note', ports: [], note: structuredClone(note) } });
+    const x = typeof note.x === 'number' && Number.isFinite(note.x) ? note.x : 0;
+    const y = typeof note.y === 'number' && Number.isFinite(note.y) ? note.y : 0;
+    nodes.push({ id: `__note__:${note.id}`, type: 'note', position: { x, y }, data: { node: placeholder, definition: placeholder, kind: 'note', ports: [], note: structuredClone(note) } });
   }
   const edges: StudioGraphEdge[] = flow.edges.map((edge, index) => ({ id: `edge:${index}:${edge.from}:${edge.port}:${edge.to}`, source: edge.from, sourceHandle: edge.port, target: edge.to, data: { definition: structuredClone(edge) } }));
   return { nodes, edges };

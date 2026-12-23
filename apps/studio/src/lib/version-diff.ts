@@ -15,6 +15,8 @@ export interface FlowVersionDiffSummary {
   readonly tenantChanged: boolean;
   readonly errorFlowChanged: boolean;
   readonly metadataChanged: boolean;
+  readonly pinDataChanged: boolean;
+  readonly notesChanged: boolean;
   readonly addedNodes: readonly FlowVersionNodeDiffItem[];
   readonly removedNodes: readonly FlowVersionNodeDiffItem[];
   readonly modifiedNodes: readonly FlowVersionNodeDiffItem[];
@@ -57,6 +59,8 @@ export function diffStudioFlowVersions(base: StudioFlow, draft: StudioFlow): Flo
   const errorFlowChanged = (base.errorFlowSlug ?? '') !== (draft.errorFlowSlug ?? '');
   const metadataChanged =
     base.title !== draft.title || (base.description ?? '') !== (draft.description ?? '');
+  const pinDataChanged = safeCanonical(base.pinData ?? {}) !== safeCanonical(draft.pinData ?? {});
+  const notesChanged = safeCanonical(base.ui?.notes ?? []) !== safeCanonical(draft.ui?.notes ?? []);
   const baseNodes = new Map(base.nodes.map(node => [node.id, node]));
   const draftNodes = new Map(draft.nodes.map(node => [node.id, node]));
 
@@ -94,6 +98,8 @@ export function diffStudioFlowVersions(base: StudioFlow, draft: StudioFlow): Flo
     tenantChanged ||
     errorFlowChanged ||
     metadataChanged ||
+    pinDataChanged ||
+    notesChanged ||
     addedNodes.length > 0 ||
     removedNodes.length > 0 ||
     modifiedNodes.length > 0 ||
@@ -108,6 +114,8 @@ export function diffStudioFlowVersions(base: StudioFlow, draft: StudioFlow): Flo
     tenantChanged,
     errorFlowChanged,
     metadataChanged,
+    pinDataChanged,
+    notesChanged,
     addedNodes,
     removedNodes,
     modifiedNodes,

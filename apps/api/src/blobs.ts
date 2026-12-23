@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { lstat, mkdir, open, realpath, rename, unlink } from 'node:fs/promises';
+import { chmod, lstat, mkdir, open, realpath, rename, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 
 export const MAX_BLOB_BYTES = 5 * 1024 * 1024;
@@ -124,7 +124,11 @@ export class LocalDiskBlobStore implements BlobStorePort {
   private async checkedOrgDir(orgId: string, create: boolean): Promise<string | null> {
     const dirName = sha256Bytes(orgId).toString('hex');
     if (create) {
-      await mkdir(join(this.root, dirName), { recursive: true, mode: 0o750 });
+      const targetDir = join(this.root, dirName);
+      const created = await mkdir(targetDir, { recursive: true, mode: 0o2770 });
+      if (created !== undefined) {
+        await chmod(targetDir, 0o2770).catch(() => {});
+      }
     }
     let realRoot: string;
     try {

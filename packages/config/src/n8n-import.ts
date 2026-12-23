@@ -1,5 +1,10 @@
+import { isValidKernelPath } from './kernel-expr.js';
 import { scanRawSecrets } from './secret-scanner.js';
-import { validateFlowDefinition, type FlowValidationResult } from './validator.js';
+import {
+  validateFlowDefinition,
+  type FlowValidationFinding,
+  type FlowValidationResult,
+} from './validator.js';
 import type { WebhookProviderId } from './webhook-providers.js';
 
 type RecordValue = Record<string, unknown>;
@@ -87,6 +92,10 @@ function toSafeNodeId(name: string, used: Set<string>): string {
   const unique = `${base}_${counter}`;
   used.add(unique);
   return unique;
+}
+
+function isN8nExpressionString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().startsWith('=');
 }
 
 function toSafePathSegments(rawPath: string): string | null {
@@ -360,6 +369,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   }
 
   let trigger: RecordValue;
+  const formFieldByRawKey = new Map<string, string>();
   if (!triggerRaw) {
     trigger = { id: triggerId, type: 'manual' };
     warnings.push({
@@ -382,12 +392,16 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       const rawFields = isRecord(triggerRaw.parameters.formFields) && Array.isArray(triggerRaw.parameters.formFields.values)
         ? triggerRaw.parameters.formFields.values
         : [];
+      const usedFormFieldNames = new Set<string>();
       const fields = rawFields
         .filter(isRecord)
         .slice(0, 20)
         .map((field, idx) => {
           const label = typeof field.fieldLabel === 'string' && field.fieldLabel.trim() ? field.fieldLabel.trim().slice(0, 80) : `Field ${idx + 1}`;
-          const safeName = toSafeNodeId(label, new Set());
+          const safeName = toSafeNodeId(label, usedFormFieldNames);
+          formFieldByRawKey.set(label, safeName);
+          formFieldByRawKey.set(label.toLowerCase(), safeName);
+          formFieldByRawKey.set(safeName, safeName);
           const rawType = typeof field.fieldType === 'string' ? field.fieldType.toLowerCase() : 'text';
           const mappedType = rawType === 'number' ? 'number' : rawType === 'email' ? 'email' : rawType === 'checkbox' ? 'boolean' : 'string';
           return { name: safeName, label, type: mappedType, required: field.requiredField === true };
@@ -551,19 +565,126 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     incomingFrom.set(edge.to, list);
   }
 
-  const resolveDataSourceBase = (currentNodeId: string): string => {
-    const seen = new Set<string>([currentNodeId]);
-    let cursor = (incomingFrom.get(currentNodeId) ?? [])[0];
+  const importErrorFindings: FlowValidationFinding[] = [];
+  const pushImportError = (rule: string, path: string, message: string, nodeName?: string, nodeId?: string) => {
+    importErrorFindings.push({ rule, severity: 'error', path, message });
+    warnings.push({
+      ...(nodeName ? { nodeName } : {}),
+      ...(nodeId ? { nodeId } : {}),
+      code: rule,
+      message,
+    });
+  };
+
+  const resolveDataSourceId = (startId: string | undefined): string => {
+    const seen = new Set<string>();
+    let cursor = startId;
     while (cursor && !seen.has(cursor)) {
       seen.add(cursor);
-      if (cursor === triggerId) return 'trigger';
-      const parentType = nodeTypeById.get(cursor);
-      if (!parentType || !PASSTHROUGH_NODE_TYPES.has(parentType)) {
-        return `steps.${cursor}.output`;
+      if (cursor === triggerId) return triggerId;
+      const nodeType = nodeTypeById.get(cursor);
+      if (!nodeType || !PASSTHROUGH_NODE_TYPES.has(nodeType)) {
+        return cursor;
       }
       cursor = (incomingFrom.get(cursor) ?? [])[0];
     }
-    return 'trigger';
+    return triggerId;
+  };
+
+  const resolveTriggerPath = (rawSegments: string, leadingBracketKey?: string): string | null => {
+    const isProviderWebhook =
+      trigger.type === 'webhook' &&
+      typeof trigger.provider === 'string' &&
+      trigger.provider !== 'archway';
+    if (trigger.type === 'form') {
+      if (!rawSegments && !leadingBracketKey) return 'trigger.fields';
+      if (leadingBracketKey) {
+        const mapped =
+          formFieldByRawKey.get(leadingBracketKey) ??
+          formFieldByRawKey.get(leadingBracketKey.toLowerCase());
+        const first = mapped ?? toSafePathSegments(leadingBracketKey);
+        if (!first) return null;
+        const full = rawSegments ? `trigger.fields.${first}.${rawSegments}` : `trigger.fields.${first}`;
+        return isValidKernelPath(full) ? full : null;
+      }
+      if (
+        rawSegments === 'fields' ||
+        rawSegments.startsWith('fields.') ||
+        rawSegments === 'submissionId' ||
+        rawSegments === 'submittedAt' ||
+        rawSegments === 'metadata' ||
+        rawSegments.startsWith('metadata.') ||
+        rawSegments === 'actor' ||
+        rawSegments.startsWith('actor.')
+      ) {
+        const full = `trigger.${rawSegments}`;
+        return isValidKernelPath(full) ? full : null;
+      }
+      const dotIdx = rawSegments.indexOf('.');
+      const firstRaw = dotIdx >= 0 ? rawSegments.slice(0, dotIdx) : rawSegments;
+      const tail = dotIdx >= 0 ? rawSegments.slice(dotIdx + 1) : '';
+      const mapped =
+        formFieldByRawKey.get(firstRaw) ??
+        formFieldByRawKey.get(firstRaw.toLowerCase()) ??
+        firstRaw;
+      const full = tail ? `trigger.fields.${mapped}.${tail}` : `trigger.fields.${mapped}`;
+      return isValidKernelPath(full) ? full : null;
+    }
+    if (isProviderWebhook) {
+      if (!rawSegments && !leadingBracketKey) return 'trigger.payload';
+      const combined = leadingBracketKey
+        ? toSafePathSegments(rawSegments ? `${leadingBracketKey}.${rawSegments}` : leadingBracketKey)
+        : rawSegments;
+      if (combined === null) return null;
+      if (
+        combined === 'payload' ||
+        combined.startsWith('payload.') ||
+        combined === 'provider' ||
+        combined === 'eventType' ||
+        combined === 'deliveryId' ||
+        combined === 'verified' ||
+        combined === 'receivedAt'
+      ) {
+        const full = `trigger.${combined}`;
+        return isValidKernelPath(full) ? full : null;
+      }
+      const full = combined ? `trigger.payload.${combined}` : 'trigger.payload';
+      return isValidKernelPath(full) ? full : null;
+    }
+    if (trigger.type === 'chat') {
+      if (!rawSegments && !leadingBracketKey) return 'trigger';
+      const combined = leadingBracketKey
+        ? toSafePathSegments(rawSegments ? `${leadingBracketKey}.${rawSegments}` : leadingBracketKey)
+        : rawSegments;
+      if (combined === null) return null;
+      if (combined === 'chatInput') return 'trigger.message';
+      const full = combined ? `trigger.${combined}` : 'trigger';
+      return isValidKernelPath(full) ? full : null;
+    }
+    const combined = leadingBracketKey
+      ? toSafePathSegments(rawSegments ? `${leadingBracketKey}.${rawSegments}` : leadingBracketKey)
+      : rawSegments;
+    if (combined === null) return null;
+    const full = combined ? `trigger.${combined}` : 'trigger';
+    return isValidKernelPath(full) ? full : null;
+  };
+
+  const resolveSourceExpr = (sourceId: string, rawSegments: string, leadingBracketKey?: string): string | null => {
+    if (sourceId === triggerId) {
+      return resolveTriggerPath(rawSegments, leadingBracketKey);
+    }
+    const combined = leadingBracketKey
+      ? toSafePathSegments(rawSegments ? `${leadingBracketKey}.${rawSegments}` : leadingBracketKey)
+      : rawSegments;
+    if (combined === null) return null;
+    const full = combined ? `steps.${sourceId}.output.${combined}` : `steps.${sourceId}.output`;
+    return isValidKernelPath(full) ? full : null;
+  };
+
+  const resolveDataSourceBase = (currentNodeId: string): string => {
+    const parent = (incomingFrom.get(currentNodeId) ?? [])[0];
+    const sourceId = resolveDataSourceId(parent);
+    return resolveSourceExpr(sourceId, '') ?? 'trigger';
   };
 
   let translatedExpressions = 0;
@@ -577,27 +698,39 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         : null;
     if (!exprBody) return value;
 
-    const jsonMatch = /^\$json(?:\.([A-Za-z0-9_.\[\]'"]+))?$/.exec(exprBody);
+    const jsonMatch =
+      /^\$json(?:\.([A-Za-z0-9_.\[\]'"]+)|\[['"]([^'"]+)['"]\](?:\.([A-Za-z0-9_.\[\]'"]+))?)?$/.exec(exprBody);
     if (jsonMatch) {
-      const segs = jsonMatch[1] ? toSafePathSegments(jsonMatch[1]) : '';
+      const leadingBracket = jsonMatch[2];
+      const rawTail = leadingBracket ? (jsonMatch[3] ?? '') : (jsonMatch[1] ?? '');
+      const segs = rawTail ? toSafePathSegments(rawTail) : '';
       if (segs !== null) {
-        translatedExpressions += 1;
-        const base = resolveDataSourceBase(currentNodeId);
-        return { $expr: segs ? `${base}.${segs}` : base };
+        const parent = (incomingFrom.get(currentNodeId) ?? [])[0];
+        const sourceId = resolveDataSourceId(parent);
+        const expr = resolveSourceExpr(sourceId, segs, leadingBracket);
+        if (expr) {
+          translatedExpressions += 1;
+          return { $expr: expr };
+        }
       }
     }
 
     const namedNodeMatch =
-      /^\$\(\s*['"]([^'"]+)['"]\s*\)\.(?:item|first\(\))\.json(?:\.([A-Za-z0-9_.\[\]'"]+))?$/.exec(exprBody) ??
-      /^\$node\[['"]([^'"]+)['"]\]\.json(?:\.([A-Za-z0-9_.\[\]'"]+))?$/.exec(exprBody);
+      /^\$\(\s*['"]([^'"]+)['"]\s*\)\.(?:item|first\(\))\.json(?:\.([A-Za-z0-9_.\[\]'"]+)|\[['"]([^'"]+)['"]\](?:\.([A-Za-z0-9_.\[\]'"]+))?)?$/.exec(exprBody) ??
+      /^\$node\[['"]([^'"]+)['"]\]\.json(?:\.([A-Za-z0-9_.\[\]'"]+)|\[['"]([^'"]+)['"]\](?:\.([A-Za-z0-9_.\[\]'"]+))?)?$/.exec(exprBody);
     if (namedNodeMatch) {
       const targetName = namedNodeMatch[1]!;
       const targetId = nameToId.get(targetName);
-      const segs = namedNodeMatch[2] ? toSafePathSegments(namedNodeMatch[2]) : '';
+      const leadingBracket = namedNodeMatch[3];
+      const rawTail = leadingBracket ? (namedNodeMatch[4] ?? '') : (namedNodeMatch[2] ?? '');
+      const segs = rawTail ? toSafePathSegments(rawTail) : '';
       if (targetId && segs !== null) {
-        translatedExpressions += 1;
-        const base = targetId === triggerId ? 'trigger' : `steps.${targetId}.output`;
-        return { $expr: segs ? `${base}.${segs}` : base };
+        const resolvedId = resolveDataSourceId(targetId);
+        const expr = resolveSourceExpr(resolvedId, segs, leadingBracket);
+        if (expr) {
+          translatedExpressions += 1;
+          return { $expr: expr };
+        }
       }
     }
 
@@ -613,54 +746,111 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     const leftExpr = translateExpressionValue(cond.leftValue, nodeId);
     const rightVal = cond.rightValue;
     const leftPath =
-      isRecord(leftExpr) && typeof leftExpr.$expr === 'string' && /^[A-Za-z_][A-Za-z0-9_.-]{0,120}$/.test(leftExpr.$expr)
+      isRecord(leftExpr) && typeof leftExpr.$expr === 'string' && isValidKernelPath(leftExpr.$expr)
         ? leftExpr.$expr
-        : 'trigger';
+        : null;
+    if (!leftPath) {
+      pushImportError(
+        'N8N_BRANCH_CONDITION_UNSUPPORTED',
+        `$.nodes.${nodeId}.condition`,
+        `Branch "${nodeName}" has a left-hand expression that could not be translated into a valid path.`,
+        nodeName,
+        nodeId,
+      );
+      return { op: 'exists', path: 'trigger', value: true };
+    }
     const opSpec = isRecord(cond.operator) ? cond.operator : null;
+    const opType = typeof opSpec?.type === 'string' ? opSpec.type.toLowerCase() : undefined;
     const opName = typeof opSpec?.operation === 'string'
       ? opSpec.operation
       : typeof cond.operation === 'string'
         ? cond.operation
         : 'exists';
-    if (opName === 'equals' && rightVal !== undefined && !isRecord(rightVal)) {
+
+    const dynamicRight = isN8nExpressionString(rightVal);
+    const isStaticPrimitive = (v: unknown): v is string | number | boolean | null =>
+      !dynamicRight &&
+      (typeof v === 'string' ||
+        (typeof v === 'number' && Number.isFinite(v)) ||
+        typeof v === 'boolean' ||
+        v === null);
+
+    if ((opName === 'equals' || opName === 'equal') && isStaticPrimitive(rightVal)) {
       return { op: 'eq', path: leftPath, value: rightVal };
     }
-    if (opName === 'notEquals' && rightVal !== undefined && !isRecord(rightVal)) {
+    if ((opName === 'notEquals' || opName === 'notEqual') && isStaticPrimitive(rightVal)) {
       return { op: 'neq', path: leftPath, value: rightVal };
     }
-    if (opName === 'contains' && typeof rightVal === 'string') {
+    if (opName === 'contains' && !dynamicRight && typeof rightVal === 'string') {
       return { op: 'contains', path: leftPath, value: rightVal };
     }
-    if (opName === 'startsWith' && typeof rightVal === 'string') {
+    if (opName === 'notContains' && !dynamicRight && typeof rightVal === 'string') {
+      return { op: 'not', child: { op: 'contains', path: leftPath, value: rightVal } };
+    }
+    if (opName === 'startsWith' && !dynamicRight && typeof rightVal === 'string') {
       return { op: 'starts_with', path: leftPath, value: rightVal };
     }
-    if (opName === 'endsWith' && typeof rightVal === 'string') {
+    if (opName === 'notStartsWith' && !dynamicRight && typeof rightVal === 'string') {
+      return { op: 'not', child: { op: 'starts_with', path: leftPath, value: rightVal } };
+    }
+    if (opName === 'endsWith' && !dynamicRight && typeof rightVal === 'string') {
       return { op: 'ends_with', path: leftPath, value: rightVal };
     }
-    if (opName === 'gt' && typeof rightVal === 'number') {
+    if (opName === 'notEndsWith' && !dynamicRight && typeof rightVal === 'string') {
+      return { op: 'not', child: { op: 'ends_with', path: leftPath, value: rightVal } };
+    }
+    if ((opName === 'gt' || opName === 'larger') && typeof rightVal === 'number' && Number.isFinite(rightVal)) {
       return { op: 'gt', path: leftPath, value: rightVal };
     }
-    if (opName === 'gte' && typeof rightVal === 'number') {
+    if ((opName === 'gte' || opName === 'largerEqual') && typeof rightVal === 'number' && Number.isFinite(rightVal)) {
       return { op: 'gte', path: leftPath, value: rightVal };
     }
-    if (opName === 'lt' && typeof rightVal === 'number') {
+    if ((opName === 'lt' || opName === 'smaller') && typeof rightVal === 'number' && Number.isFinite(rightVal)) {
       return { op: 'lt', path: leftPath, value: rightVal };
     }
-    if (opName === 'lte' && typeof rightVal === 'number') {
+    if ((opName === 'lte' || opName === 'smallerEqual') && typeof rightVal === 'number' && Number.isFinite(rightVal)) {
       return { op: 'lte', path: leftPath, value: rightVal };
     }
-    if (opName === 'exists' || opName === 'notEmpty') {
+    if (opName === 'true') {
+      return { op: 'eq', path: leftPath, value: true };
+    }
+    if (opName === 'false') {
+      return { op: 'eq', path: leftPath, value: false };
+    }
+    if (opName === 'exists') {
       return { op: 'exists', path: leftPath, value: true };
     }
-    if (opName === 'notExists' || opName === 'empty') {
+    if (opName === 'notExists') {
       return { op: 'exists', path: leftPath, value: false };
     }
-    warnings.push({
+    if (opName === 'empty' && (!opType || opType === 'string')) {
+      return {
+        op: 'or',
+        children: [
+          { op: 'exists', path: leftPath, value: false },
+          { op: 'eq', path: leftPath, value: '' },
+        ],
+      };
+    }
+    if (opName === 'notEmpty' && (!opType || opType === 'string')) {
+      return {
+        op: 'and',
+        children: [
+          { op: 'exists', path: leftPath, value: true },
+          { op: 'neq', path: leftPath, value: '' },
+        ],
+      };
+    }
+
+    pushImportError(
+      'N8N_BRANCH_CONDITION_UNSUPPORTED',
+      `$.nodes.${nodeId}.condition`,
+      dynamicRight
+        ? `Branch "${nodeName}" compares against a dynamic right-hand expression for "${opName}"; compute the boolean in a code node before branching.`
+        : `Branch "${nodeName}" comparison "${opType ? `${opType}.` : ''}${opName}" cannot be represented exactly as a static filter; replace with a code node or edit in Studio.`,
       nodeName,
       nodeId,
-      code: 'N8N_BRANCH_CONDITION_SIMPLIFIED',
-      message: `Branch "${nodeName}" condition "${opName}" simplified to exists(${leftPath}); refine filter in Studio.`,
-    });
+    );
     return { op: 'exists', path: leftPath, value: true };
   };
 
@@ -795,8 +985,9 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       mappedNodes += 1;
       const rawMethod = typeof params.method === 'string' ? params.method.toUpperCase() : 'GET';
       const method = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'].includes(rawMethod) ? rawMethod : 'GET';
+      const isReadOnly = method === 'GET' || method === 'HEAD';
       const rawUrl = typeof params.url === 'string' ? translateExpressionValue(params.url, nodeId) : 'https://api.example.com';
-      const url =
+      let url: string | RecordValue =
         isRecord(rawUrl) && typeof rawUrl.$expr === 'string'
           ? rawUrl
           : typeof rawUrl === 'string' && isSafeHttpUrl(rawUrl) && scanRawSecrets(rawUrl).length === 0
@@ -817,6 +1008,15 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
           if (!isRecord(entry) || typeof entry.name !== 'string') continue;
           const hName = entry.name.trim();
           if (!hName || FORBIDDEN_KEYS.has(hName)) continue;
+          if (!isReadOnly && hName.toLowerCase() === 'idempotency-key') {
+            warnings.push({
+              nodeName: rawNode.name,
+              nodeId,
+              code: 'N8N_HTTP_IDEMPOTENCY_HEADER_NORMALIZED',
+              message: `Removed explicit Idempotency-Key header on "${rawNode.name}" in favor of node.idempotencyKey.`,
+            });
+            continue;
+          }
           const hVal = translateExpressionValue(entry.value, nodeId);
           if (isSensitiveKey(hName) || scanRawSecrets(hVal).length > 0) {
             strippedCredentials += 1;
@@ -834,8 +1034,9 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         }
       }
 
-      const queryOut: RecordValue = {};
       if (params.sendQuery === true && isRecord(params.queryParameters) && Array.isArray(params.queryParameters.parameters)) {
+        const staticQueryEntries: Array<[string, string]> = [];
+        let hasDynamicOrUnsupportedQuery = false;
         for (const entry of params.queryParameters.parameters) {
           if (!isRecord(entry) || typeof entry.name !== 'string') continue;
           const qName = entry.name.trim();
@@ -851,9 +1052,26 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
             });
             continue;
           }
-          if (typeof qVal === 'string' || typeof qVal === 'number' || typeof qVal === 'boolean' || (isRecord(qVal) && typeof qVal.$expr === 'string')) {
-            queryOut[qName] = qVal;
+          if (typeof qVal === 'string' || (typeof qVal === 'number' && Number.isFinite(qVal)) || typeof qVal === 'boolean') {
+            staticQueryEntries.push([qName, String(qVal)]);
+          } else if (qVal !== undefined) {
+            hasDynamicOrUnsupportedQuery = true;
           }
+        }
+        if (hasDynamicOrUnsupportedQuery || (staticQueryEntries.length > 0 && typeof url !== 'string')) {
+          pushImportError(
+            'N8N_HTTP_QUERY_UNSUPPORTED',
+            `$.nodes.${nodeId}.url`,
+            `HTTP request "${rawNode.name}" uses dynamic query parameters or a dynamic URL with query parameters; inline query parameters into the URL expression.`,
+            rawNode.name,
+            nodeId,
+          );
+        } else if (staticQueryEntries.length > 0 && typeof url === 'string') {
+          const parsedUrl = new URL(url);
+          for (const [qName, qVal] of staticQueryEntries) {
+            parsedUrl.searchParams.append(qName, qVal);
+          }
+          url = parsedUrl.toString();
         }
       }
 
@@ -916,7 +1134,6 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         }
       }
 
-      const isReadOnly = method === 'GET' || method === 'HEAD';
       converted = {
         id: nodeId,
         type: 'http_request',
@@ -924,7 +1141,6 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         method,
         url,
         ...(Object.keys(headersOut).length > 0 ? { headers: headersOut } : {}),
-        ...(Object.keys(queryOut).length > 0 ? { query: queryOut } : {}),
         ...(bodyOut !== undefined ? { body: bodyOut } : {}),
         sideEffects: isReadOnly ? 'none' : 'non_idempotent',
         ...(!isReadOnly
@@ -967,14 +1183,116 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         limit: maxItems,
       };
     } else if (lower === 'n8n-nodes-base.aggregate' || lower === 'n8n-nodes-base.summarize') {
-      mappedNodes += 1;
-      converted = {
-        id: nodeId,
-        type: 'aggregate',
-        title: rawNode.name,
-        input: { $expr: resolveDataSourceBase(nodeId) },
-        op: 'count',
-      };
+      const aggregateInput = { $expr: resolveDataSourceBase(nodeId) };
+      let builtAggregate: RecordValue | null = null;
+      let unsupportedReason: string | null = null;
+
+      if (lower === 'n8n-nodes-base.aggregate') {
+        const mode = typeof params.aggregate === 'string' ? params.aggregate : 'aggregateAllItemData';
+        if (mode === 'aggregateAllItemData') {
+          builtAggregate = { id: nodeId, type: 'aggregate', title: rawNode.name, input: aggregateInput, op: 'collect' };
+        } else if (mode === 'aggregateIndividualFields') {
+          const list = isRecord(params.fieldsToAggregate) && Array.isArray(params.fieldsToAggregate.fieldToAggregate)
+            ? params.fieldsToAggregate.fieldToAggregate.filter(isRecord)
+            : [];
+          if (list.length === 1 && typeof list[0]!.fieldToAggregate === 'string') {
+            const safeField = toSafePathSegments(list[0]!.fieldToAggregate);
+            if (safeField) {
+              builtAggregate = { id: nodeId, type: 'aggregate', title: rawNode.name, input: aggregateInput, op: 'collect', field: safeField };
+            } else {
+              unsupportedReason = `field "${list[0]!.fieldToAggregate}" is not a valid dot path`;
+            }
+          } else {
+            unsupportedReason = 'aggregateIndividualFields with multiple or missing fields';
+          }
+        } else {
+          unsupportedReason = `aggregate mode "${mode}"`;
+        }
+      } else {
+        const opMap: Readonly<Record<string, string>> = {
+          count: 'count',
+          sum: 'sum',
+          min: 'min',
+          max: 'max',
+          append: 'collect',
+        };
+        const rawVals = isRecord(params.fieldsToSummarize) && Array.isArray(params.fieldsToSummarize.values)
+          ? params.fieldsToSummarize.values.filter(isRecord)
+          : [];
+        const splitRaw = typeof params.fieldsToSplitBy === 'string' ? params.fieldsToSplitBy.trim() : '';
+        const splitFields = splitRaw ? splitRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
+        if (rawVals.length === 0) {
+          unsupportedReason = 'summarize node has no aggregations configured';
+        } else if (splitFields.length > 1) {
+          unsupportedReason = 'multi-field fieldsToSplitBy grouping';
+        } else {
+          const translatedSpecs: Array<{ key: string; spec: RecordValue }> = [];
+          for (let idx = 0; idx < rawVals.length; idx++) {
+            const item = rawVals[idx]!;
+            const rawOp = typeof item.aggregation === 'string' ? item.aggregation : '';
+            const mappedOp = opMap[rawOp];
+            if (!mappedOp) {
+              unsupportedReason = `summarize aggregation "${rawOp || 'unknown'}"`;
+              break;
+            }
+            const rawField = typeof item.field === 'string' && item.field.trim() ? item.field.trim() : '';
+            const safeField = rawField ? toSafePathSegments(rawField) : '';
+            if (rawField && !safeField) {
+              unsupportedReason = `field "${rawField}" is not a valid dot path`;
+              break;
+            }
+            const aggKey = safeField ? `${mappedOp}_${safeField.replace(/\./g, '_')}` : `${mappedOp}_${idx}`;
+            translatedSpecs.push({
+              key: aggKey,
+              spec: { op: mappedOp, ...(safeField ? { field: safeField } : {}) },
+            });
+          }
+          if (!unsupportedReason) {
+            if (splitFields.length === 1) {
+              const safeSplit = toSafePathSegments(splitFields[0]!);
+              if (!safeSplit) {
+                unsupportedReason = `split field "${splitFields[0]}" is not a valid dot path`;
+              } else {
+                const aggregations: RecordValue = {};
+                for (const entry of translatedSpecs) aggregations[entry.key] = entry.spec;
+                builtAggregate = {
+                  id: nodeId,
+                  type: 'aggregate',
+                  title: rawNode.name,
+                  input: aggregateInput,
+                  op: 'group_by',
+                  field: safeSplit,
+                  aggregations,
+                };
+              }
+            } else if (translatedSpecs.length === 1) {
+              builtAggregate = {
+                id: nodeId,
+                type: 'aggregate',
+                title: rawNode.name,
+                input: aggregateInput,
+                ...translatedSpecs[0]!.spec,
+              };
+            } else {
+              unsupportedReason = 'multiple summarize aggregations without fieldsToSplitBy';
+            }
+          }
+        }
+      }
+
+      if (builtAggregate) {
+        mappedNodes += 1;
+        converted = builtAggregate;
+      } else {
+        fallbackNodes += 1;
+        warnings.push({
+          nodeName: rawNode.name,
+          nodeId,
+          code: 'N8N_AGGREGATE_UNSUPPORTED',
+          message: `Node "${rawNode.name}" (${unsupportedReason ?? 'unsupported aggregate operation'}) converted to noop placeholder; implement with aggregate or code node in Studio.`,
+        });
+        converted = { id: nodeId, type: 'noop', title: rawNode.name };
+      }
     } else if (lower === 'n8n-nodes-base.removeduplicates') {
       mappedNodes += 1;
       converted = {
@@ -987,8 +1305,10 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     } else if (lower === 'n8n-nodes-base.comparedatasets') {
       mappedNodes += 1;
       const parents = incomingFrom.get(nodeId) ?? [];
-      const leftBase = parents[0] && parents[0] !== triggerId ? `steps.${parents[0]}.output` : 'trigger';
-      const rightBase = parents[1] && parents[1] !== triggerId ? `steps.${parents[1]}.output` : leftBase;
+      const leftBase = resolveSourceExpr(resolveDataSourceId(parents[0]), '') ?? 'trigger';
+      const rightBase = parents[1]
+        ? (resolveSourceExpr(resolveDataSourceId(parents[1]), '') ?? leftBase)
+        : leftBase;
       converted = {
         id: nodeId,
         type: 'compare_datasets',
@@ -1087,7 +1407,11 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     ...(Object.keys(ui).length > 0 ? { ui } : {}),
   };
 
-  const validation = validateFlowDefinition(definition, { strict: false });
+  const baseValidation = validateFlowDefinition(definition, { strict: true });
+  const validation: FlowValidationResult = {
+    ok: baseValidation.ok && importErrorFindings.length === 0,
+    findings: [...baseValidation.findings, ...importErrorFindings],
+  };
 
   return {
     ok: validation.ok,

@@ -16,9 +16,14 @@ import { ExtensionRegistry } from '@archwayai/flows-extensions';
 import { useFlowsFrame } from '../../components/FlowsAppFrame';
 import { buildActionLedgerUrl } from '../../lib/api-client';
 import { ensureBrowserBuffer } from '../../lib/browser-shims/ensure-buffer';
+import { validateStudioUiMetadata } from '../../lib/graph';
 import { listAllStudioTemplates } from '../../lib/standalone-catalog';
 import { getStudioDataSource } from '../../lib/studio-data-source';
 import type { ExtensionManifest, StudioFlow, StudioFlowSummary, StudioRun } from '../../lib/types';
+
+function isSlugConflictError(reason: unknown): boolean {
+  return reason instanceof Error && (reason as { status?: number }).status === 409;
+}
 
 ensureBrowserBuffer();
 
@@ -176,9 +181,13 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
         if (scanRawSecrets(parsed).length > 0) {
           return { kind: 'error', message: 'Raw secrets are forbidden in imported flow definitions.' };
         }
+        const uiError = validateStudioUiMetadata(rec.ui);
+        if (uiError) {
+          return { kind: 'error', message: uiError };
+        }
         const def = structuredClone(parsed as StudioFlow);
         if (importSlug.trim()) def.slug = importSlug.trim();
-        const check = validateFlowDefinition(def, { strict: false });
+        const check = validateFlowDefinition(def, { strict: true });
         if (!check.ok) {
           const firstError = check.findings.find(f => f.severity === 'error')?.message ?? 'Invalid flow definition.';
           return { kind: 'error', message: firstError };
@@ -199,8 +208,6 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
     setBlankBusy(true);
     setTemplateError('');
     try {
-      const existing = new Set((await dataSource.listFlowSummaries()).map(f => f.slug));
-      if (existing.has(slug)) throw new Error(`Flow slug "${slug}" already exists.`);
       const trigger: StudioFlow['trigger'] = blankTrigger.startsWith('webhook:')
         ? { id: 'start', type: 'webhook', provider: blankTrigger.slice('webhook:'.length) }
         : blankTrigger === 'schedule'
@@ -219,10 +226,18 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
         nodes: [{ id: 'done', type: 'noop', title: 'Done' }],
         edges: [{ from: 'start', port: 'out', to: 'done' }],
       };
-      const saved = await dataSource.saveDraft(draft);
+      const saved = dataSource.createNewFlow
+        ? await dataSource.createNewFlow(draft)
+        : await dataSource.saveDraft(draft);
       router.push(`/flows/${encodeURIComponent(saved.slug)}?mode=edit`);
     } catch (reason) {
-      setTemplateError(reason instanceof Error ? reason.message : 'Unable to create flow');
+      setTemplateError(
+        isSlugConflictError(reason)
+          ? `Flow slug "${slug}" already exists.`
+          : reason instanceof Error
+            ? reason.message
+            : 'Unable to create flow',
+      );
     } finally {
       setBlankBusy(false);
     }
@@ -239,23 +254,53 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
     }
     setImportBusy(true);
     setTemplateError('');
+    const explicitSlug = importSlug.trim();
     try {
-      const candidate = structuredClone(
+      const baseCandidate = structuredClone(
         importPreview.kind === 'n8n'
           ? (importPreview.result.definition as unknown as StudioFlow)
           : importPreview.definition,
       );
-      const existing = new Set((await dataSource.listFlowSummaries()).map(f => f.slug));
-      let nextSlug = candidate.slug;
-      let suffix = 2;
-      while (existing.has(nextSlug)) {
-        nextSlug = `${candidate.slug.slice(0, 56)}-${suffix++}`;
+      if (!dataSource.createNewFlow) {
+        const saved = await dataSource.saveDraft(baseCandidate);
+        router.push(`/flows/${encodeURIComponent(saved.slug)}?mode=edit`);
+        return;
       }
-      candidate.slug = nextSlug;
-      const saved = await dataSource.saveDraft(candidate);
-      router.push(`/flows/${encodeURIComponent(saved.slug)}?mode=edit`);
+      if (explicitSlug) {
+        baseCandidate.slug = explicitSlug;
+        const saved = await dataSource.createNewFlow(baseCandidate);
+        router.push(`/flows/${encodeURIComponent(saved.slug)}?mode=edit`);
+        return;
+      }
+      const existing = new Set((await dataSource.listFlowSummaries()).map(f => f.slug));
+      let suffix = 1;
+      let nextSlug = baseCandidate.slug;
+      while (existing.has(nextSlug)) {
+        suffix += 1;
+        nextSlug = `${baseCandidate.slug.slice(0, 56)}-${suffix}`;
+      }
+      for (let attempt = 0; attempt < 10; attempt++) {
+        const attemptCandidate = structuredClone(baseCandidate);
+        attemptCandidate.slug = nextSlug;
+        try {
+          const saved = await dataSource.createNewFlow(attemptCandidate);
+          router.push(`/flows/${encodeURIComponent(saved.slug)}?mode=edit`);
+          return;
+        } catch (err) {
+          if (!isSlugConflictError(err)) throw err;
+          suffix += 1;
+          nextSlug = `${baseCandidate.slug.slice(0, 56)}-${suffix}`;
+        }
+      }
+      throw new Error(`Unable to allocate a unique slug for "${baseCandidate.slug}".`);
     } catch (reason) {
-      setTemplateError(reason instanceof Error ? reason.message : 'Unable to import flow');
+      setTemplateError(
+        isSlugConflictError(reason) && explicitSlug
+          ? `Flow slug "${explicitSlug}" already exists.`
+          : reason instanceof Error
+            ? reason.message
+            : 'Unable to import flow',
+      );
     } finally {
       setImportBusy(false);
     }

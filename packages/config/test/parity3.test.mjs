@@ -4,10 +4,11 @@ import {
   importN8nWorkflow,
   isN8nWorkflowDocument,
   scanRawSecrets,
+  simulateFlowDryRun,
   simulateSingleStep,
 } from '../dist/index.js';
 
-test('importN8nWorkflow translates Shopify n8n workflow, expressions, sticky notes, strips credentials, and drops cycles', () => {
+test('importN8nWorkflow translates Shopify n8n workflow, expressions, sticky notes, strips credentials, and drops cycles', async () => {
   const sampleN8n = {
     name: 'Shopify VIP Order Routing',
     nodes: [
@@ -26,7 +27,7 @@ test('importN8nWorkflow translates Shopify n8n workflow, expressions, sticky not
           conditions: {
             conditions: [
               {
-                leftValue: '={{ $json.payload.total_price }}',
+                leftValue: '={{ $json.total_price }}',
                 rightValue: 500,
                 operator: { operation: 'gt' },
               },
@@ -41,7 +42,7 @@ test('importN8nWorkflow translates Shopify n8n workflow, expressions, sticky not
         parameters: {
           assignments: {
             assignments: [
-              { name: 'orderName', value: '={{ $("Shopify Trigger").item.json.payload.name }}' },
+              { name: 'orderName', value: '={{ $("Shopify Trigger").item.json.name }}' },
               { name: 'tier', value: 'vip' },
             ],
           },
@@ -95,6 +96,19 @@ test('importN8nWorkflow translates Shopify n8n workflow, expressions, sticky not
   assert.ok(res.report.warnings.some(w => w.suggestedConnectTool === 'slack_post_message'));
   assert.deepEqual(scanRawSecrets(res.definition), []);
   assert.equal(res.report.validation.ok, true, JSON.stringify(res.report.validation.findings));
+
+  const sim = await simulateFlowDryRun(res.definition, {
+    strictKernelExpr: true,
+    triggerPayload: {
+      provider: 'shopify',
+      eventType: 'orders/paid',
+      deliveryId: 'del_shopify_1',
+      verified: true,
+      payload: { total_price: 600, name: '#1001' },
+    },
+  });
+  const summaryStep = sim.steps.find(s => s.nodeId === 'build_summary');
+  assert.deepEqual(summaryStep?.output, { orderName: '#1001', tier: 'vip' });
 });
 
 test('simulateSingleStep runs a single step against upstream pinData, ignores target pin by default, and reports untaken branches', async () => {
@@ -155,7 +169,7 @@ test('simulateSingleStep runs a single step against upstream pinData, ignores ta
   assert.equal(untaken.status, 'not_reached');
 });
 
-test('importN8nWorkflow preserves multi-condition IF, HTTP bodies/headers, Rust aggregate op, form/chat keys, branch passthrough $json, cycle order independence, and rejects array index paths', () => {
+test('importN8nWorkflow preserves multi-condition IF, HTTP bodies/headers, Rust aggregate op, form/chat keys, branch passthrough $json, cycle order independence, and rejects array index paths', async () => {
   const wf = {
     name: 'Form Order Pipeline',
     nodes: [
@@ -170,10 +184,12 @@ test('importN8nWorkflow preserves multi-condition IF, HTTP bodies/headers, Rust 
             conditions: [
               { leftValue: '={{ $json.amount }}', rightValue: 50, operator: { operation: 'gt' } },
               { leftValue: '={{ $json.status }}', rightValue: 'paid', operator: { operation: 'equals' } },
+              { leftValue: '={{ $json.note }}', operator: { type: 'string', operation: 'notEmpty' } },
             ],
           },
         },
       },
+      { name: 'Cool Down', type: 'n8n-nodes-base.wait', position: [300, 0], parameters: { amount: 5, unit: 'seconds' } },
       {
         name: 'Shape After IF',
         type: 'n8n-nodes-base.set',
@@ -182,6 +198,7 @@ test('importN8nWorkflow preserves multi-condition IF, HTTP bodies/headers, Rust 
           assignments: {
             assignments: [
               { name: 'amountCopy', value: '={{ $json.amount }}' },
+              { name: 'namedFromWait', value: '={{ $("Cool Down").item.json.amount }}' },
               { name: 'indexedVal', value: '={{ $json.items[0].name }}' },
             ],
           },
@@ -198,20 +215,36 @@ test('importN8nWorkflow preserves multi-condition IF, HTTP bodies/headers, Rust 
           headerParameters: {
             parameters: [
               { name: 'X-Tenant-Hint', value: 'vip' },
+              { name: 'Idempotency-Key', value: 'static-key-should-normalize' },
               { name: 'Authorization', value: 'Bearer raw_secret_value_123456' },
+            ],
+          },
+          sendQuery: true,
+          queryParameters: {
+            parameters: [
+              { name: 'source', value: 'n8n' },
+              { name: 'api_key', value: 'sk_live_secret_12345' },
             ],
           },
           sendBody: true,
           jsonBody: '{"kind":"vip"}',
         },
       },
-      { name: 'Count Rows', type: 'n8n-nodes-base.aggregate', position: [800, 0], parameters: {} },
+      {
+        name: 'Count Rows',
+        type: 'n8n-nodes-base.summarize',
+        position: [800, 0],
+        parameters: {
+          fieldsToSummarize: { values: [{ aggregation: 'sum', field: 'amount' }] },
+        },
+      },
       { name: 'Orphan Node', type: 'n8n-nodes-base.noOp', position: [800, 200], parameters: {} },
     ],
     connections: {
       'Count Rows': { main: [[{ node: 'Paid And High', type: 'main', index: 0 }]] },
       'Intake Form': { main: [[{ node: 'Paid And High', type: 'main', index: 0 }]] },
-      'Paid And High': { main: [[{ node: 'Shape After IF', type: 'main', index: 0 }]] },
+      'Paid And High': { main: [[{ node: 'Cool Down', type: 'main', index: 0 }]] },
+      'Cool Down': { main: [[{ node: 'Shape After IF', type: 'main', index: 0 }]] },
       'Shape After IF': { main: [[{ node: 'Send Order', type: 'main', index: 0 }]] },
       'Send Order': { main: [[{ node: 'Count Rows', type: 'main', index: 0 }]] },
     },
@@ -222,25 +255,168 @@ test('importN8nWorkflow preserves multi-condition IF, HTTP bodies/headers, Rust 
   assert.ok(imported.report.warnings.some(w => w.code === 'N8N_ORPHAN_CONNECTED'));
   assert.ok(imported.report.warnings.some(w => w.code === 'N8N_UNTRANSLATED_EXPRESSION'));
   assert.ok(imported.report.warnings.some(w => w.code === 'N8N_HTTP_SENSITIVE_FIELD_STRIPPED'));
+  assert.ok(imported.report.warnings.some(w => w.code === 'N8N_HTTP_IDEMPOTENCY_HEADER_NORMALIZED'));
 
   const nodesById = new Map(imported.definition.nodes.map(n => [n.id, n]));
   const branch = nodesById.get('paid_and_high');
   assert.equal(branch.condition.op, 'and');
-  assert.equal(branch.condition.children.length, 2);
+  assert.equal(branch.condition.children.length, 3);
 
   const shape = nodesById.get('shape_after_if');
-  assert.deepEqual(shape.fields.amountCopy, { $expr: 'trigger.amount' });
+  assert.deepEqual(shape.fields.amountCopy, { $expr: 'trigger.fields.amount' });
+  assert.deepEqual(shape.fields.namedFromWait, { $expr: 'trigger.fields.amount' });
   assert.equal(typeof shape.fields.indexedVal, 'string');
 
   const httpNode = nodesById.get('send_order');
   assert.deepEqual(httpNode.headers, { 'X-Tenant-Hint': 'vip' });
+  assert.equal(httpNode.query, undefined);
+  assert.equal(httpNode.url, 'https://ops.example.com/orders?source=n8n');
   assert.deepEqual(httpNode.body, { kind: 'vip' });
   assert.ok(httpNode.idempotencyKey.$expr.includes('trigger.submissionId'));
   assert.ok(httpNode.idempotencyKey.$expr.includes('trigger.messageId'));
 
   const aggNode = nodesById.get('count_rows');
-  assert.equal(aggNode.op, 'count');
+  assert.equal(aggNode.op, 'sum');
+  assert.equal(aggNode.field, 'amount');
   assert.equal(aggNode.metrics, undefined);
+
+  const simNonEmpty = await simulateFlowDryRun(imported.definition, {
+    strictKernelExpr: true,
+    triggerPayload: {
+      type: 'form',
+      submissionId: 'sub_1',
+      fields: { amount: 120, status: 'paid', note: 'rush' },
+    },
+  });
+  const shapeStep = simNonEmpty.steps.find(s => s.nodeId === 'shape_after_if');
+  assert.equal(shapeStep?.output?.amountCopy, 120);
+  assert.equal(shapeStep?.output?.namedFromWait, 120);
+
+  const simEmptyString = await simulateFlowDryRun(imported.definition, {
+    strictKernelExpr: true,
+    triggerPayload: {
+      type: 'form',
+      submissionId: 'sub_2',
+      fields: { amount: 120, status: 'paid', note: '' },
+    },
+  });
+  assert.equal(simEmptyString.steps.find(s => s.nodeId === 'shape_after_if'), undefined);
+});
+
+test('importN8nWorkflow rejects dynamic IF right-hand expressions, dynamic HTTP queries, and flags unsupported aggregate ops', () => {
+  const badIf = importN8nWorkflow({
+    name: 'Dynamic IF',
+    nodes: [
+      { name: 'Start', type: 'n8n-nodes-base.manualTrigger', parameters: {} },
+      {
+        name: 'Compare Dynamic',
+        type: 'n8n-nodes-base.if',
+        parameters: {
+          conditions: {
+            conditions: [
+              { leftValue: '={{ $json.amount }}', rightValue: '={{ $json.threshold }}', operator: { operation: 'gt' } },
+            ],
+          },
+        },
+      },
+    ],
+    connections: { Start: { main: [[{ node: 'Compare Dynamic', type: 'main', index: 0 }]] } },
+  });
+  assert.equal(badIf.ok, false);
+  assert.ok(badIf.report.validation.findings.some(f => f.rule === 'N8N_BRANCH_CONDITION_UNSUPPORTED'));
+
+  const dynQuery = importN8nWorkflow({
+    name: 'Dynamic Query',
+    nodes: [
+      { name: 'Start', type: 'n8n-nodes-base.manualTrigger', parameters: {} },
+      {
+        name: 'Fetch',
+        type: 'n8n-nodes-base.httpRequest',
+        parameters: {
+          method: 'GET',
+          url: 'https://ops.example.com/search',
+          sendQuery: true,
+          queryParameters: { parameters: [{ name: 'q', value: '={{ $json.query }}' }] },
+        },
+      },
+    ],
+    connections: { Start: { main: [[{ node: 'Fetch', type: 'main', index: 0 }]] } },
+  });
+  assert.equal(dynQuery.ok, false);
+  assert.ok(dynQuery.report.validation.findings.some(f => f.rule === 'N8N_HTTP_QUERY_UNSUPPORTED'));
+
+  const unsupportedAgg = importN8nWorkflow({
+    name: 'Avg Summarize',
+    nodes: [
+      { name: 'Start', type: 'n8n-nodes-base.manualTrigger', parameters: {} },
+      {
+        name: 'Avg Price',
+        type: 'n8n-nodes-base.summarize',
+        parameters: {
+          fieldsToSummarize: { values: [{ aggregation: 'average', field: 'price' }] },
+        },
+      },
+    ],
+    connections: { Start: { main: [[{ node: 'Avg Price', type: 'main', index: 0 }]] } },
+  });
+  assert.equal(unsupportedAgg.ok, true);
+  assert.equal(unsupportedAgg.definition.nodes[0].type, 'noop');
+  assert.ok(unsupportedAgg.report.warnings.some(w => w.code === 'N8N_AGGREGATE_UNSUPPORTED'));
+});
+
+test('simulateSingleStep isolates unrelated sibling branches and supports inline for_each body targets', async () => {
+  const siblingFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'sibling-isolation',
+    title: 'Sibling isolation',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'a_fail', type: 'stop_and_error', message: 'unrelated failure' },
+      { id: 'z_target', type: 'transform', input: {}, fields: { value: { $expr: 'trigger.x' } } },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'a_fail' },
+      { from: 'start', port: 'out', to: 'z_target' },
+    ],
+    pinData: { start: { x: 42 } },
+  };
+  const siblingRes = await simulateSingleStep(siblingFlow, 'z_target', { strictKernelExpr: true });
+  assert.equal(siblingRes.ok, true, siblingRes.error);
+  assert.deepEqual(siblingRes.output, { value: 42 });
+  assert.equal(siblingRes.upstreamStepsExecuted, 0);
+
+  const inlineLoopFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'inline-loop-step',
+    title: 'Inline loop step',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'loop_items',
+        type: 'for_each',
+        items: { $expr: 'trigger.items' },
+        body: {
+          nodes: [
+            { id: 'inner_shape', type: 'transform', input: {}, fields: { item: { $expr: 'loop.item' } } },
+            { id: 'inner_next', type: 'noop' },
+          ],
+          edges: [{ from: 'inner_shape', port: 'out', to: 'inner_next' }],
+        },
+      },
+      { id: 'after', type: 'noop' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'loop_items' },
+      { from: 'loop_items', port: 'after_loop', to: 'after' },
+    ],
+    pinData: { start: { items: ['alpha', 'beta'] } },
+  };
+  const inlineRes = await simulateSingleStep(inlineLoopFlow, 'inner_shape', { strictKernelExpr: true });
+  assert.equal(inlineRes.ok, true, inlineRes.error);
+  assert.deepEqual(inlineRes.output, { item: 'alpha' });
+  assert.equal(inlineRes.upstreamStepsExecuted, 0);
 });
 
 test('simulateSingleStep stops immediately on parallel forks and first for_each iteration', async () => {

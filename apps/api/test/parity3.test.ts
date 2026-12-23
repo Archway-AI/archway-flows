@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { applyControlPlaneSchema, createPool } from '@archwayai/flows-db';
@@ -29,6 +29,10 @@ test('LocalDiskBlobStore matches Rust disk layout, supports long org compact dig
   assert.equal(ref.storageKey, `${ref.sha256}.blob`);
 
   const orgHash = createHash('sha256').update(shortOrg).digest('hex');
+  const dirStat = await stat(join(root, orgHash));
+  assert.equal(dirStat.mode & 0o777, 0o770);
+  const blobStat = await stat(join(root, orgHash, `${ref.sha256}.blob`));
+  assert.equal(blobStat.mode & 0o777, 0o640);
   const onDisk = await readFile(join(root, orgHash, `${ref.sha256}.blob`));
   assert.deepEqual(onDisk, payload);
 
@@ -180,6 +184,9 @@ test('Postgres 18 API: /v1/blobs org isolation + RBAC and /v1/flows/:slug/test-s
     pinData: { start: { count: 21 } },
   };
   assert.equal((await app.request('/v1/flows', { method: 'POST', headers: hAdminA, body: JSON.stringify({ slug, title: 'Step test flow' }) })).status, 201);
+  const dupCreate = await app.request('/v1/flows', { method: 'POST', headers: hAdminA, body: JSON.stringify({ slug, title: 'Duplicate slug' }) });
+  assert.equal(dupCreate.status, 409);
+  assert.equal(((await dupCreate.json()) as { error: string }).error, 'slug_already_exists');
   assert.equal((await app.request(`/v1/flows/${slug}/versions`, { method: 'POST', headers: hAdminA, body: JSON.stringify({ definition: def }) })).status, 201);
 
   const stepRes = await app.request(`/v1/flows/${slug}/test-step`, {
