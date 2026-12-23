@@ -3163,11 +3163,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                   },
                 };
               }
+              const watchIsTerminal = TERMINAL_RUN_STATUSES.has(watchStatus);
               return {
                 workflowId,
                 runId: persistedRunId,
                 status: watchStatus,
-                output: null,
+                output: undefined,
+                ...(!watchIsTerminal ? { asyncAccepted: true, resumedFromApproval: true } : {}),
               };
             }
             if (syncOutcome.kind === 'error') {
@@ -3358,7 +3360,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
               workflowId,
               runId,
               status: responseStatus,
-              output: reconciledTerminalStatus ? null : output,
+              output: reconciledTerminalStatus ? undefined : output,
               ...(responseStatus === 'waiting_approval' && !outputRejected ? { pendingApproval: true } : {}),
             };
           } finally {

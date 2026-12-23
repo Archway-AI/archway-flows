@@ -1799,6 +1799,7 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
   assert.equal(staleDirectRes.body.result.isError, true);
   assert.equal(staleDirectRes.body.result.structuredContent.status, 'failed');
   assert.equal(staleDirectRes.body.result.structuredContent.pendingApproval, undefined);
+  assert.equal('output' in staleDirectRes.body.result.structuredContent, false);
 
   for (const timeoutState of ['queued', 'waiting'] as const) {
     let t504Id = '';
@@ -1822,7 +1823,7 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
     assert.equal(t504After.body.result.structuredContent.run.error_summary, 'output_validation_incomplete');
   }
 
-  for (const terminalAfterWatch of ['failed', 'cancelled'] as const) {
+  for (const postWatchStatus of ['failed', 'cancelled', 'running'] as const) {
     let watchRaceArmed = false;
     let watchRaceRunId = '';
     let releaseWatchRace: () => void = () => {};
@@ -1837,7 +1838,7 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
                 const sqlText = typeof sql === 'string' ? sql : '';
                 if (watchRaceArmed && sqlText === 'SELECT status FROM fl_runs WHERE id=$1 FOR UPDATE') {
                   watchRaceArmed = false;
-                  await postStepOn(secondInstanceApp, watchRaceRunId, terminalAfterWatch);
+                  await postStepOn(secondInstanceApp, watchRaceRunId, postWatchStatus);
                 }
                 return origQuery(sql as any, params as any);
               };
@@ -1870,6 +1871,7 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
         },
       },
     });
+    const isResumed = postWatchStatus === 'running';
     const wrTrigRes = await Promise.resolve(
       watchRaceApp.request('/v1/mcp/agent', {
         method: 'POST',
@@ -1880,31 +1882,42 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
           method: 'tools/call',
           params: {
             name: 'archway_flows_trigger_run',
-            arguments: { slug: 'agent-echo', payload: { note: `wr_trig_${terminalAfterWatch}` }, mode: 'sync' },
+            arguments: { slug: 'agent-echo', payload: { note: `wr_trig_${postWatchStatus}` }, mode: 'sync' },
           },
         }),
       }),
     ).then(r => r.json() as Promise<any>);
     releaseWatchRace();
-    assert.equal(wrTrigRes.result.isError, true);
-    assert.equal(wrTrigRes.result.structuredContent.status, terminalAfterWatch);
+    assert.equal(wrTrigRes.result.isError, !isResumed);
+    assert.equal(wrTrigRes.result.structuredContent.status, postWatchStatus);
     assert.equal(wrTrigRes.result.structuredContent.pendingApproval, undefined);
+    if (isResumed) {
+      assert.equal(wrTrigRes.result.structuredContent.asyncAccepted, true);
+      assert.equal(wrTrigRes.result.structuredContent.pollTool, 'archway_flows_get_run');
+    }
 
-    const wrDirectRes = await Promise.resolve(
-      watchRaceApp.request('/v1/mcp', {
-        method: 'POST',
-        headers: { authorization: `Bearer ${tokEditorA}`, 'content-type': 'application/json' },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: 96,
-          method: 'tools/call',
-          params: { name: 'no_schema_mcp', arguments: {} },
+    for (const mcpEndpoint of ['/v1/mcp', '/v1/mcp/agent'] as const) {
+      const wrPubRes = await Promise.resolve(
+        watchRaceApp.request(mcpEndpoint, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${tokEditorA}`, 'content-type': 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 96,
+            method: 'tools/call',
+            params: { name: 'no_schema_mcp', arguments: {} },
+          }),
         }),
-      }),
-    ).then(r => r.json() as Promise<any>);
-    releaseWatchRace();
-    assert.equal(wrDirectRes.result.isError, true);
-    assert.equal(wrDirectRes.result.structuredContent.status, terminalAfterWatch);
-    assert.equal(wrDirectRes.result.structuredContent.pendingApproval, undefined);
+      ).then(r => r.json() as Promise<any>);
+      releaseWatchRace();
+      assert.equal(wrPubRes.result.isError, !isResumed);
+      assert.equal(wrPubRes.result.structuredContent.status, postWatchStatus);
+      assert.equal(wrPubRes.result.structuredContent.pendingApproval, undefined);
+      assert.equal('output' in wrPubRes.result.structuredContent, false);
+      if (isResumed) {
+        assert.equal(wrPubRes.result.structuredContent.asyncAccepted, true);
+        assert.equal(wrPubRes.result.structuredContent.pollTool, 'archway_flows_get_run');
+      }
+    }
   }
 });

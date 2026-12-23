@@ -86,6 +86,7 @@ export interface FlowInvocation {
   status: string;
   output: unknown;
   asyncAccepted?: boolean;
+  resumedFromApproval?: boolean;
   pendingApproval?: boolean;
   outputRejected?: boolean;
 }
@@ -215,7 +216,10 @@ export async function handleFlowMcpJsonRpc(request: unknown, services: McpBridge
       executionMode ? { executionMode } : undefined,
     );
     const isCompleted = ['succeeded', 'completed'].includes(result.status);
-    const isAsyncAccepted = executionMode === 'async' && result.status === 'running' && result.asyncAccepted === true;
+    const isAsyncAccepted =
+      result.asyncAccepted === true &&
+      ((executionMode === 'async' && result.status === 'running') ||
+        (result.resumedFromApproval === true && ['pending', 'queued', 'running', 'waiting'].includes(result.status)));
     const isPendingApproval = result.status === 'waiting_approval';
     if (result.outputRejected === true || scanRawSecrets(result.output).length || (isCompleted && found.descriptor.outputSchema && !matchesJsonSchema(result.output, found.descriptor.outputSchema))) {
       return respond({ content: [{ type: 'text', text: 'Flow output was rejected.' }], isError: true });
@@ -226,9 +230,10 @@ export async function handleFlowMcpJsonRpc(request: unknown, services: McpBridge
       pollPath: `/v1/runs/${encodeURIComponent(result.runId)}`,
     };
     const includeOutput =
-      isCompleted ||
-      (!found.descriptor.outputSchema) ||
-      matchesJsonSchema(result.output, found.descriptor.outputSchema);
+      result.output !== undefined &&
+      (isCompleted ||
+        (!found.descriptor.outputSchema) ||
+        matchesJsonSchema(result.output, found.descriptor.outputSchema));
     const structuredContent = {
       workflowId: result.workflowId,
       runId: result.runId,
