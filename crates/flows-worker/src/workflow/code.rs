@@ -188,13 +188,13 @@ impl<W: State> Execution<'_, W> {
                 }
             }
         }
+        let res = self
+            .ctx
+            .execute_activity(FlowActivities::sandbox_run, request, options)
+            .await;
         self.ctx
             .state_mut(|s| s.flow_mut().mark_workflow_task_yield());
-        self.ctx
-            .execute_activity(FlowActivities::sandbox_run, request, options)
-            .await
-            .map(Output::out)
-            .map_err(|e| step.activity_error(e))
+        res.map(Output::out).map_err(|e| step.activity_error(e))
     }
 }
 

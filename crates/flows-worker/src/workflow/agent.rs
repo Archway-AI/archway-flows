@@ -188,13 +188,13 @@ impl<W: State> Execution<'_, W> {
                 .get_or_insert_default()
                 .set_maximum_attempts(1);
         }
-        self.ctx
-            .state_mut(|s| s.flow_mut().mark_workflow_task_yield());
-        let mut result = match self
+        let res = self
             .ctx
             .execute_activity(FlowActivities::agent_run, request, opts)
-            .await
-        {
+            .await;
+        self.ctx
+            .state_mut(|s| s.flow_mut().mark_workflow_task_yield());
+        let mut result = match res {
             Ok(result) => result,
             Err(err) => {
                 let code = step.activity_error(err);

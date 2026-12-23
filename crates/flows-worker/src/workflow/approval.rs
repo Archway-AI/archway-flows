@@ -555,11 +555,11 @@ pub(super) async fn decide(
     });
     let mut options = step.run.options(Some(node));
     options.cancellation_token = Some(step.cancel.clone());
-    ctx.state_mut(|s| s.flow_mut().mark_workflow_task_yield());
     let action = ctx
         .execute_activity(FlowActivities::propose_action, proposal, options.clone())
-        .await
-        .map_err(|e| step.activity_error(e))?;
+        .await;
+    ctx.state_mut(|s| s.flow_mut().mark_workflow_task_yield());
+    let action = action.map_err(|e| step.activity_error(e))?;
     if ctx.state(|s| {
         s.flow()
             .inboxes

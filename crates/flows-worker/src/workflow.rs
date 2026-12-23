@@ -1099,7 +1099,12 @@ async fn run_flow<W: State>(ctx: &mut WorkflowContext<W>) -> WorkflowResult<Valu
         return Ok(json!({"status":"succeeded","output":output}));
     }
     let mut result = json!({"status":"succeeded","output":output});
-    if let Some(webhook_response) = ctx.state(|s| s.flow().webhook_response.clone()) {
+    if let Some(webhook_response) = ctx.state(|s| s.flow().webhook_response.clone())
+        && data::json_size(&webhook_response, 256 * 1024)
+            .ok()
+            .flatten()
+            .is_some()
+    {
         result["webhookResponse"] = json!(webhook_response);
     }
     Ok(result)

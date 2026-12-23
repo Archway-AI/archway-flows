@@ -189,15 +189,15 @@ impl<W: State> Execution<'_, W> {
         } else {
             100
         };
-        let response =
-            sanitize_webhook_response(WebhookResponse::evaluate(config, data, min_status)?);
+        let response = WebhookResponse::evaluate(config, data, min_status)?;
         let mut output = json!(response);
+        let sanitized = sanitize_webhook_response(response);
         let first = self.ctx.state_mut(|state| {
             let slot = &mut state.flow_mut().webhook_response;
             if slot.is_some() {
                 return false;
             }
-            *slot = Some(response);
+            *slot = Some(sanitized);
             true
         });
         output["responded"] = Value::Bool(first);

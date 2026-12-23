@@ -367,8 +367,6 @@ impl<W: State> Execution<'_, W> {
                 }
             }
         }
-        self.ctx
-            .state_mut(|s| s.flow_mut().mark_workflow_task_yield());
         let result = if use_v2_http {
             self.ctx
                 .execute_activity(FlowActivities::http_request_v2, request, options)
@@ -378,6 +376,8 @@ impl<W: State> Execution<'_, W> {
                 .execute_activity(FlowActivities::http_request, request, options)
                 .await
         };
+        self.ctx
+            .state_mut(|s| s.flow_mut().mark_workflow_task_yield());
         result.map(Output::out).map_err(|e| step.activity_error(e))
     }
 }

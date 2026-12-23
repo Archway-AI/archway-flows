@@ -640,8 +640,9 @@ pub(super) async fn invoke(
     opts.cancellation_token = Some(step.cancel.clone());
     let value = if let Some(reference) = warrant_ref {
         let warrant = ctx.state_mut(|s| s.flow_mut().consume(reference, data, &call))?;
+        let out = execute_governed(ctx, step, call, warrant, opts).await;
         ctx.state_mut(|s| s.flow_mut().mark_workflow_task_yield());
-        execute_governed(ctx, step, call, warrant, opts).await?
+        out?
     } else if call.read_only && node.retry.is_none() && ctx.patched(BATCH_V1_REPLAY_PATCH) {
         let default_bounded =
             step.run.activity_timeout_sec.is_none() && ctx.patched(DEFAULT_LOCAL_READS_V1_PATCH);
@@ -719,16 +720,18 @@ pub(super) async fn invoke(
             value
         } else {
             debug_assert!(fallback_remote);
+            let res = ctx
+                .execute_activity(FlowActivities::invoke_tool, call, opts)
+                .await;
             ctx.state_mut(|s| s.flow_mut().mark_workflow_task_yield());
-            ctx.execute_activity(FlowActivities::invoke_tool, call, opts)
-                .await
-                .map_err(|e| step.activity_error(e))?
+            res.map_err(|e| step.activity_error(e))?
         }
     } else {
+        let res = ctx
+            .execute_activity(FlowActivities::invoke_tool, call, opts)
+            .await;
         ctx.state_mut(|s| s.flow_mut().mark_workflow_task_yield());
-        ctx.execute_activity(FlowActivities::invoke_tool, call, opts)
-            .await
-            .map_err(|e| step.activity_error(e))?
+        res.map_err(|e| step.activity_error(e))?
     };
     Ok(Output::out(value))
 }

@@ -982,11 +982,11 @@ impl<W: State> Execution<'_, W> {
                         })
                     })
                     .collect::<StepResult<Vec<_>>>()?;
-                if !wave.is_empty() {
+                let outputs = join_all(wave).await;
+                if !outputs.is_empty() {
                     self.ctx
                         .state_mut(|s| s.flow_mut().mark_workflow_task_yield());
                 }
-                let outputs = join_all(wave).await;
                 for code in [
                     "LEDGER_COMPLETION_UNCONFIRMED",
                     "GOVERNED_OUTCOME_UNKNOWN",
@@ -1111,17 +1111,17 @@ impl<W: State> Execution<'_, W> {
             input.record_steps = Some(true);
         }
         let opts = child_options(id.clone(), &self.cancel, wait, detached_consent);
-        self.ctx
-            .state_mut(|s| s.flow_mut().mark_workflow_task_yield());
         let child_uses_v2 = parent_strict_http
             && (track_subflow_http_keys
                 || definition_requires_v2_worker(&input.definition, &input.subflows));
         let value = if child_uses_v2 {
-            let child = match self
+            let started = self
                 .ctx
                 .start_child_workflow(FlowRunV2::run, input.clone(), opts)
-                .await
-            {
+                .await;
+            self.ctx
+                .state_mut(|s| s.flow_mut().mark_workflow_task_yield());
+            let child = match started {
                 Ok(child) => child,
                 Err(_) => {
                     self.record_child_start_failure(needs_pre_registration, &input)
@@ -1137,11 +1137,13 @@ impl<W: State> Execution<'_, W> {
                 json!({"workflowId":id,"started":true,"waitForResult":false})
             }
         } else {
-            let child = match self
+            let started = self
                 .ctx
                 .start_child_workflow(FlowRun::run, input.clone(), opts)
-                .await
-            {
+                .await;
+            self.ctx
+                .state_mut(|s| s.flow_mut().mark_workflow_task_yield());
+            let child = match started {
                 Ok(child) => child,
                 Err(_) => {
                     self.record_child_start_failure(needs_pre_registration, &input)
