@@ -722,6 +722,31 @@ test('importN8nWorkflow blocks disabled triggers, inline URL query templates, in
   assert.equal(passphraseQuery.definition.nodes[0].url, 'https://ops.example.com/items?ok=1');
   assert.equal(passphraseQuery.definition.nodes[0].body, undefined);
 
+  let deepBody = { access_key: 'deep-secret' };
+  for (let i = 0; i < 66; i++) deepBody = { nested: deepBody };
+  const deepSecretRes = importN8nWorkflow({
+    name: 'Deep Body Secret',
+    nodes: [
+      { name: 'Start', type: 'n8n-nodes-base.manualTrigger', parameters: {} },
+      { name: 'Post', type: 'n8n-nodes-base.httpRequest', parameters: { method: 'POST', url: 'https://ops.example.com/deep', sendBody: true, jsonBody: JSON.stringify(deepBody) } },
+    ],
+    connections: { Start: { main: [[{ node: 'Post', type: 'main', index: 0 }]] } },
+  });
+  assert.equal(deepSecretRes.ok, true);
+  assert.equal(deepSecretRes.definition.nodes[0].body, undefined);
+  assert.ok(deepSecretRes.report.warnings.some(w => w.code === 'N8N_HTTP_SENSITIVE_FIELD_STRIPPED'));
+
+  const unsupportedExprUrl = importN8nWorkflow({
+    name: 'Unsupported Expr URL',
+    nodes: [
+      { name: 'Start', type: 'n8n-nodes-base.manualTrigger', parameters: {} },
+      { name: 'Fetch', type: 'n8n-nodes-base.httpRequest', parameters: { method: 'GET', url: '=$unsupported' } },
+    ],
+    connections: { Start: { main: [[{ node: 'Fetch', type: 'main', index: 0 }]] } },
+  });
+  assert.equal(unsupportedExprUrl.ok, false);
+  assert.ok(unsupportedExprUrl.report.validation.findings.some(f => f.rule === 'N8N_HTTP_URL_UNSUPPORTED'));
+
   const badRawCron = importN8nWorkflow({
     name: 'Bad Raw Cron',
     nodes: [

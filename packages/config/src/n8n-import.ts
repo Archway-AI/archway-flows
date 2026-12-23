@@ -443,7 +443,8 @@ function isSensitiveKey(key: string): boolean {
 }
 
 function hasSensitiveKeysDeep(value: unknown, depth = 0): boolean {
-  if (depth > 32 || !value || typeof value !== 'object') return false;
+  if (!value || typeof value !== 'object') return false;
+  if (depth > 64) return true;
   if (Array.isArray(value)) return value.some(item => hasSensitiveKeysDeep(item, depth + 1));
   for (const [k, v] of Object.entries(value as RecordValue)) {
     if (isSensitiveKey(k) || hasSensitiveKeysDeep(v, depth + 1)) return true;
@@ -1234,7 +1235,9 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
             : 'https://api.example.com';
       let url: string | RecordValue = 'https://api.example.com';
       const hasInlineTemplate =
-        rawParamUrl !== undefined && /\{\{[\s\S]*?\}\}/.test(rawParamUrl);
+        staticPrefixedUrl === undefined &&
+        rawParamUrl !== undefined &&
+        (isN8nExpressionString(rawParamUrl) || /\{\{[\s\S]*?\}\}/.test(rawParamUrl));
       if (isRecord(rawUrl) && typeof rawUrl.$expr === 'string') {
         url = rawUrl;
       } else if (hasInlineTemplate) {
