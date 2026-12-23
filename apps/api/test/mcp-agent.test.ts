@@ -1451,7 +1451,7 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
   assert.equal(expiredPending.result.structuredContent.run.status, 'failed');
   assert.equal(expiredPending.result.structuredContent.run.error_summary, 'output_validation_incomplete');
 
-  const postStepOn = async (targetApp: typeof app, runId: string, runStatus: 'running' | 'waiting_approval' | 'succeeded' | 'failed') => {
+  const postStepOn = async (targetApp: typeof app, runId: string, runStatus: 'queued' | 'waiting' | 'running' | 'waiting_approval' | 'succeeded' | 'failed' | 'cancelled') => {
     const p = `/internal/runs/${runId}/steps`;
     const b = JSON.stringify({
       org_id: orgA,
@@ -1459,7 +1459,7 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
       temporal_run_id: `trun_rec_${runId}`,
       node_id: runStatus === 'waiting_approval' ? 'gate' : 'done',
       attempt: 1,
-      status: runStatus === 'succeeded' ? 'succeeded' : runStatus === 'waiting_approval' ? 'waiting_approval' : runStatus === 'failed' ? 'failed' : 'running',
+      status: runStatus,
       run_status: runStatus,
     });
     const s = signInternalRequest('POST', p, Buffer.from(b), internalSecret, Math.floor(Date.now() / 1000));
@@ -1469,7 +1469,7 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
       body: b,
     });
   };
-  const postStep = (runId: string, runStatus: 'running' | 'waiting_approval' | 'succeeded' | 'failed') =>
+  const postStep = (runId: string, runStatus: 'queued' | 'waiting' | 'running' | 'waiting_approval' | 'succeeded' | 'failed' | 'cancelled') =>
     postStepOn(app, runId, runStatus);
   for (const bridgeStatus of [502, 504] as const) {
     let trigRunId = '';
@@ -1799,4 +1799,112 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
   assert.equal(staleDirectRes.body.result.isError, true);
   assert.equal(staleDirectRes.body.result.structuredContent.status, 'failed');
   assert.equal(staleDirectRes.body.result.structuredContent.pendingApproval, undefined);
+
+  for (const timeoutState of ['queued', 'waiting'] as const) {
+    let t504Id = '';
+    nextSyncError = async req => {
+      t504Id = req.runRecordId!;
+      await postStepOn(secondInstanceApp, t504Id, timeoutState);
+      throw new WorkflowBridgeError(`504 ${timeoutState}`, 504, false, true);
+    };
+    const t504Res = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+      name: 'archway_flows_trigger_run',
+      arguments: { slug: 'agent-echo', payload: { note: `t504_${timeoutState}` }, mode: 'sync' },
+    });
+    assert.equal(t504Res.body.result.isError, false);
+    assert.equal(t504Res.body.result.structuredContent.timedOut, true);
+    await postStep(t504Id, 'succeeded');
+    const t504After = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+      name: 'archway_flows_get_run',
+      arguments: { runId: t504Id },
+    });
+    assert.equal(t504After.body.result.structuredContent.run.status, 'failed');
+    assert.equal(t504After.body.result.structuredContent.run.error_summary, 'output_validation_incomplete');
+  }
+
+  for (const terminalAfterWatch of ['failed', 'cancelled'] as const) {
+    let watchRaceArmed = false;
+    let watchRaceRunId = '';
+    let releaseWatchRace: () => void = () => {};
+    const watchRacePool = {
+      async connect() {
+        const client = await pool.connect();
+        const origQuery = client.query.bind(client);
+        return new Proxy(client, {
+          get(target, prop, receiver) {
+            if (prop === 'query') {
+              return async (sql: unknown, params?: unknown[]) => {
+                const sqlText = typeof sql === 'string' ? sql : '';
+                if (watchRaceArmed && sqlText === 'SELECT status FROM fl_runs WHERE id=$1 FOR UPDATE') {
+                  watchRaceArmed = false;
+                  await postStepOn(secondInstanceApp, watchRaceRunId, terminalAfterWatch);
+                }
+                return origQuery(sql as any, params as any);
+              };
+            }
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+        });
+      },
+    } as unknown as typeof pool;
+    const watchRaceApp = createApp({
+      pool: watchRacePool,
+      internalAuthSecret: internalSecret,
+      ingressResolver: async () => null,
+      authResolver: createStaticTokenAuthResolver({
+        [tokEditorA]: { orgId: orgA, actorId: 'editor-a', orgRole: 'editor', scopes: ['flows:read', 'flows:write'] },
+      }),
+      workflowStarter: {
+        async startWorkflow(req) {
+          return { workflowId: req.workflowId, runId: `trun_wr_${randomUUID()}` };
+        },
+        async startSyncWebhook(req) {
+          watchRaceRunId = req.runRecordId!;
+          watchRaceArmed = true;
+          await postStepOn(watchRaceApp, watchRaceRunId, 'waiting_approval');
+          await new Promise<void>(resolve => {
+            releaseWatchRace = resolve;
+          });
+          return { status: 200, headers: {}, body: {}, output: {}, runId: `trun_wr_${randomUUID()}`, runStatus: 'waiting_approval' };
+        },
+      },
+    });
+    const wrTrigRes = await Promise.resolve(
+      watchRaceApp.request('/v1/mcp/agent', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${tokEditorA}`, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 95,
+          method: 'tools/call',
+          params: {
+            name: 'archway_flows_trigger_run',
+            arguments: { slug: 'agent-echo', payload: { note: `wr_trig_${terminalAfterWatch}` }, mode: 'sync' },
+          },
+        }),
+      }),
+    ).then(r => r.json() as Promise<any>);
+    releaseWatchRace();
+    assert.equal(wrTrigRes.result.isError, true);
+    assert.equal(wrTrigRes.result.structuredContent.status, terminalAfterWatch);
+    assert.equal(wrTrigRes.result.structuredContent.pendingApproval, undefined);
+
+    const wrDirectRes = await Promise.resolve(
+      watchRaceApp.request('/v1/mcp', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${tokEditorA}`, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 96,
+          method: 'tools/call',
+          params: { name: 'no_schema_mcp', arguments: {} },
+        }),
+      }),
+    ).then(r => r.json() as Promise<any>);
+    releaseWatchRace();
+    assert.equal(wrDirectRes.result.isError, true);
+    assert.equal(wrDirectRes.result.structuredContent.status, terminalAfterWatch);
+    assert.equal(wrDirectRes.result.structuredContent.pendingApproval, undefined);
+  }
 });
