@@ -115,6 +115,9 @@ importers:
       '@archwayai/flows-config':
         specifier: workspace:*
         version: link:../config
+      '@archwayai/flows-extensions':
+        specifier: workspace:*
+        version: link:../extensions
     devDependencies:
       '@types/node':
         specifier: ^22.15.0

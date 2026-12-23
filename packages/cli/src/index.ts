@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, stat, writeFile } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildFlowsConfigEnvelope, importN8nWorkflow, simulateFlowDryRun, validateFlowDefinition, validateFlowsConfig } from '@archwayai/flows-config';
+import { generateConnectPackFromOpenApi, parseOpenApiDocument, type OpenApiAuthKind } from '@archwayai/flows-extensions';
 
 export interface CliIo {
   stdout: (text: string) => void;
@@ -30,6 +31,9 @@ type Options = {
   waitTimeoutMs?: string;
   kind?: string;
   secretRef?: string;
+  prefix?: string;
+  auth?: string;
+  maxTools?: string;
   stdout: boolean;
   prune: boolean;
   live: boolean;
@@ -38,12 +42,13 @@ type Options = {
   refresh: boolean;
 };
 
-const valueOptions = new Map<string, 'api' | 'token' | 'out' | 'flow' | 'limit' | 'expectedRevision' | 'trigger' | 'from' | 'slug' | 'profile' | 'payload' | 'mode' | 'idempotencyKey' | 'waitTimeoutMs' | 'kind' | 'secretRef'>([
+const valueOptions = new Map<string, 'api' | 'token' | 'out' | 'flow' | 'limit' | 'expectedRevision' | 'trigger' | 'from' | 'slug' | 'profile' | 'payload' | 'mode' | 'idempotencyKey' | 'waitTimeoutMs' | 'kind' | 'secretRef' | 'prefix' | 'auth' | 'maxTools'>([
   ['--api', 'api'], ['--token', 'token'], ['--out', 'out'], ['--flow', 'flow'],
   ['--limit', 'limit'], ['--expected-revision', 'expectedRevision'],
   ['--trigger', 'trigger'], ['--from', 'from'], ['--slug', 'slug'], ['--profile', 'profile'],
   ['--payload', 'payload'], ['--mode', 'mode'], ['--idempotency-key', 'idempotencyKey'],
   ['--wait-timeout-ms', 'waitTimeoutMs'], ['--kind', 'kind'], ['--secret-ref', 'secretRef'],
+  ['--prefix', 'prefix'], ['--auth', 'auth'], ['--max-tools', 'maxTools'],
 ] as const);
 const flagOptions = new Map<string, 'stdout' | 'prune' | 'live' | 'dryRun' | 'overridePolicy' | 'refresh'>([
   ['--stdout', 'stdout'], ['--prune', 'prune'], ['--live', 'live'],
@@ -111,6 +116,44 @@ async function responseBody(response: Response): Promise<unknown> {
     if (response.ok) throw new Error('Invalid JSON response');
     return { ok: false, status: response.status, error: text };
   }
+}
+
+const OPENAPI_MAX_SPEC_BYTES = 2 * 1024 * 1024;
+const OPENAPI_AUTH_KINDS: readonly OpenApiAuthKind[] = ['oauth2', 'api_key', 'connection_string', 'signed_webhook'];
+const OPENAPI_ALLOWED_OPTIONS = new Set<keyof Options>(['path', 'out', 'prefix', 'slug', 'auth', 'maxTools']);
+
+function optionFlag(key: keyof Options): string {
+  for (const [flag, name] of valueOptions) if (name === key) return flag;
+  for (const [flag, name] of flagOptions) if (name === key) return flag;
+  return key;
+}
+
+async function importOpenApi(options: Options, io: CliIo): Promise<number> {
+  for (const [key, value] of Object.entries(options) as [keyof Options, unknown][]) {
+    if (value !== undefined && value !== false && !OPENAPI_ALLOWED_OPTIONS.has(key)) throw new Error(`${optionFlag(key)} is not supported by import-openapi`);
+  }
+  if (!options.path) throw new Error('import-openapi requires an OpenAPI spec file path');
+  if (options.auth !== undefined && !OPENAPI_AUTH_KINDS.includes(options.auth as OpenApiAuthKind)) throw new Error('--auth must be oauth2, api_key, connection_string, or signed_webhook');
+  if (options.prefix !== undefined && !/^[a-z][a-z0-9_]{0,31}$/.test(options.prefix)) throw new Error('--prefix must match ^[a-z][a-z0-9_]{0,31}$');
+  if (options.slug !== undefined && !/^[a-z][a-z0-9-]{1,62}$/.test(options.slug)) throw new Error('--slug must match ^[a-z][a-z0-9-]{1,62}$');
+  if (options.maxTools !== undefined && (!/^[1-9]\d{0,2}$/.test(options.maxTools) || Number(options.maxTools) > 200)) throw new Error('--max-tools must be an integer between 1 and 200');
+  const info = await stat(options.path);
+  if (!info.isFile()) throw new Error('OpenAPI spec path must be a file');
+  if (info.size > OPENAPI_MAX_SPEC_BYTES) throw new Error(`OpenAPI spec exceeds ${OPENAPI_MAX_SPEC_BYTES} bytes`);
+  const document = parseOpenApiDocument(await readFile(options.path, 'utf8'));
+  const { pack, report } = generateConnectPackFromOpenApi(document, {
+    ...(options.prefix ? { prefix: options.prefix } : {}),
+    ...(options.slug ? { slug: options.slug } : {}),
+    ...(options.auth ? { authKind: options.auth as OpenApiAuthKind } : {}),
+    ...(options.maxTools ? { maxTools: Number(options.maxTools) } : {}),
+  });
+  if (options.out) {
+    await writeFile(options.out, json(pack), { flag: 'wx' });
+    io.stdout(json({ ok: true, out: options.out, report }));
+  } else {
+    io.stdout(json({ ok: true, pack, report }));
+  }
+  return 0;
 }
 
 const TERMINAL_RUN_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'timed_out', 'start_failed']);
@@ -284,6 +327,10 @@ export async function runCli(argv: readonly string[], io: CliIo = {
       throw new Error('--idempotency-key is only supported by trigger and replay');
     }
     if (options.dryRun && options.live) throw new Error('--dry-run cannot be combined with --live');
+    if ((options.prefix !== undefined || options.auth !== undefined || options.maxTools !== undefined) && command !== 'import-openapi') {
+      throw new Error('--prefix, --auth and --max-tools are only supported by import-openapi');
+    }
+    if (command === 'import-openapi') return await importOpenApi(options, io);
     if (command === 'init') {
       const content = json(buildFlowsConfigEnvelope({ flows: [starter] }));
       if (options.stdout) io.stdout(content);
@@ -326,7 +373,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {
       return imported.ok ? 0 : 1;
     }
     if (!command || !['plan', 'apply', 'export', 'runs', 'replay', 'discover-tools', 'trigger', 'watch', 'mint-token', 'approvals'].includes(command)) {
-      throw new Error('Usage: archway-flows <init|validate|test|import-n8n|plan|apply|export|runs|replay|discover-tools|trigger|watch|mint-token|approvals>');
+      throw new Error('Usage: archway-flows <init|validate|test|import-n8n|import-openapi|plan|apply|export|runs|replay|discover-tools|trigger|watch|mint-token|approvals>');
     }
     const env = io.env ?? process.env;
     const api = options.api ?? env.ARCHWAY_FLOWS_API_URL;
