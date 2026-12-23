@@ -268,17 +268,51 @@ test('assertNonPrivilegedRuntimeRole rejects unsafe roles and missing tables', a
 });
 
 
-test('bootstrap applies migrations before refreshing app role grants in one transaction', async () => {
+test('bootstrap applies migrations before refreshing app role grants in one transaction and builds concurrent indexes after commit', async () => {
   const statements: string[] = [];
-  const client = { async query(sql: string) { statements.push(sql); return { rows: [] }; }, release() {} };
+  const client = {
+    async query(sql: string) {
+      statements.push(sql);
+      if (sql.includes('i.indisvalid')) return { rows: [{ indisvalid: true }] };
+      return { rows: [] };
+    },
+    release() {},
+  };
   const pool = { async connect() { return client; } } as unknown as Pool;
   await applyControlPlaneSchema(pool, { appPassword: 'test-password' });
   assert.equal(statements[0], 'BEGIN');
   const schemaIndex = statements.findIndex(sql => sql.includes('CREATE TABLE IF NOT EXISTS public.fl_runs'));
   const migrationIndex = statements.findIndex(sql => sql.includes('idx_fl_runs_active_person_withdrawal'));
   const phase4Index = statements.findIndex(sql => sql.includes('CREATE TABLE IF NOT EXISTS public.fl_audit_log'));
-  const quotaRpcIndex = statements.findIndex(sql => sql.includes('CREATE OR REPLACE FUNCTION public.fl_consume_run_quota'));
+  const quotaRpcIndex = statements.findIndex(sql => sql.includes('CREATE OR REPLACE FUNCTION public.fl_record_step_usage'));
+  const quotaReapIndex = statements.findIndex(sql => sql.includes('app.last_reaped_run_ids'));
   const setupIndex = statements.findIndex(sql => sql.includes('flows.app_password') && !sql.startsWith('SELECT set_config'));
-  assert.ok(schemaIndex > 0 && migrationIndex > schemaIndex && phase4Index > migrationIndex && quotaRpcIndex > phase4Index && setupIndex > quotaRpcIndex);
-  assert.equal(statements.at(-1), 'COMMIT');
+  const commitIndex = statements.indexOf('COMMIT');
+  const concurrentIndex = statements.findIndex(sql => sql.includes('CREATE INDEX CONCURRENTLY IF NOT EXISTS fl_state_kv_agent_cb_outbox_due_idx'));
+  const unlockIndex = statements.findIndex(sql => sql.includes("pg_advisory_unlock(hashtextextended('archway-flows:schema-bootstrap-concurrent', 0))"));
+  assert.ok(schemaIndex > 0 && migrationIndex > schemaIndex && phase4Index > migrationIndex && quotaRpcIndex > phase4Index && quotaReapIndex > quotaRpcIndex && setupIndex > quotaReapIndex && commitIndex > setupIndex);
+  assert.ok(concurrentIndex > commitIndex && unlockIndex > concurrentIndex);
+
+  const recoveryStatements: string[] = [];
+  let droppedInvalid = false;
+  const recoveryClient = {
+    async query(sql: string, params?: unknown[]) {
+      recoveryStatements.push(sql);
+      if (sql.includes('DROP INDEX CONCURRENTLY IF EXISTS public."fl_runs_org_terminal_finished_idx"')) {
+        droppedInvalid = true;
+      }
+      if (sql.includes('i.indisvalid')) {
+        if (params?.[0] === 'fl_runs_org_terminal_finished_idx') {
+          return { rows: [{ indisvalid: droppedInvalid }] };
+        }
+        return { rows: [{ indisvalid: true }] };
+      }
+      return { rows: [] };
+    },
+    release() {},
+  };
+  const recoveryPool = { async connect() { return recoveryClient; } } as unknown as Pool;
+  await applyControlPlaneSchema(recoveryPool, { appPassword: 'test-password' });
+  assert.equal(droppedInvalid, true);
+  assert.ok(recoveryStatements.some(sql => sql.includes('DROP INDEX CONCURRENTLY IF EXISTS public."fl_runs_org_terminal_finished_idx"')));
 });

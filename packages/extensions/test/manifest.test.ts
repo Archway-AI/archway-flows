@@ -251,3 +251,56 @@ test('UUID schema accepts versions 1 through 8', () => {
   for (const version of [1, 2, 3, 4, 5, 6, 7, 8]) assert.equal(matchesJsonSchema(`01890abc-1234-${version}abc-8abc-123456789abc`, schema), true);
   for (const version of [0, 9]) assert.equal(matchesJsonSchema(`01890abc-1234-${version}abc-8abc-123456789abc`, schema), false);
 });
+
+test('CRM manifest exposes full agent contact, deal, activity, and association tools', () => {
+  const registry = createEstateExtensionRegistry();
+  const tools = registry.exportConnectToolDescriptors();
+  for (const [id, toolName] of [
+    ['crm.search_contacts', 'crm_search_contacts'],
+    ['crm.list_deals', 'crm_list_deals'],
+    ['crm.list_activities', 'crm_list_activities'],
+  ] as const) {
+    const query = registry.getQuery(id);
+    assert.ok(query, id);
+    assert.equal(query.sideEffects, 'none');
+    assert.equal(tools[toolName]?.kind, 'query');
+  }
+  for (const [id, toolName] of [
+    ['crm.upsert_contact', 'crm_upsert_contact'],
+    ['crm.log_activity', 'crm_log_activity'],
+    ['crm.associate_records', 'crm_associate_records'],
+  ] as const) {
+    const action = registry.getAction(id);
+    assert.ok(action, id);
+    assert.equal(action.sideEffects, 'idempotent');
+    assert.equal(action.defaultRisk, 'low');
+    assert.equal(tools[toolName]?.kind, 'action');
+  }
+  assert.equal(
+    matchesJsonSchema(
+      { object_slug: 'deal', record_id: 'deal_1', activity_type: 'note', limit: 25 },
+      registry.getQuery('crm.list_activities')!.inputSchema,
+    ),
+    true,
+  );
+  assert.equal(
+    matchesJsonSchema(
+      {
+        external_id: 'act_001',
+        object_slug: 'deal',
+        record_id: 'deal_1',
+        activity_type: 'call',
+        body: 'Confirmed Q4 renewal scope.',
+      },
+      registry.getAction('crm.log_activity')!.inputSchema,
+    ),
+    true,
+  );
+  assert.equal(
+    matchesJsonSchema(
+      { from_object: 'contact', from_id: 'ct_1', to_object: 'deal', to_id: 'deal_1', relation_type: 'decision_maker' },
+      registry.getAction('crm.associate_records')!.inputSchema,
+    ),
+    true,
+  );
+});

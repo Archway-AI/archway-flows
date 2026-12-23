@@ -19,6 +19,8 @@ for required_file in \
   CHANGELOG.md \
   sql/0003_phase4_quotas_audit.sql \
   sql/0004_perf_quota_rpcs.sql \
+  sql/0005_agent_ops_quota_reap_ids.sql \
+  sql/0006_agent_callback_indexes.sql \
   sql/setup-backup-role.sql \
   docs/OPERATIONS-AUTOSCALING.md \
   docs/MIGRATING-FROM-SHOPIFY-FLOW.md \

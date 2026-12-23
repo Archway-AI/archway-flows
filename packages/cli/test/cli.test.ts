@@ -211,3 +211,274 @@ test('import-n8n converts an n8n workflow file into a validated Archway Flow JSO
   assert.equal(written.trigger.provider, 'stripe');
   assert.equal(written.tenant.connectProfileSlug, 'billing');
 });
+
+test('agent CLI commands support discover-tools, trigger, watch, mint-token, and approvals', async () => {
+  const payloadPath = join(dir, 'trigger-payload.json');
+  await writeFile(payloadPath, JSON.stringify({ orderId: 'ord_99' }));
+
+  const requests: Array<{ url: string; method?: string; headers?: Record<string, string>; body?: string }> = [];
+  const transport: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    const body = typeof init?.body === 'string' ? init.body : undefined;
+    requests.push({ url, method: init?.method, headers, body });
+
+    if (url.includes('/v1/connect/tools')) {
+      return Response.json({ ok: true, profile: 'store-primary', tools: [{ name: 'shopify.get_order' }] });
+    }
+    if (url.endsWith('/v1/mcp/agent')) {
+      const rpc = JSON.parse(body ?? '{}') as { params?: { arguments?: { mode?: string } } };
+      if (rpc.params?.arguments?.mode === 'async') {
+        return Response.json({
+          jsonrpc: '2.0',
+          id: 1,
+          result: { isError: false, structuredContent: { ok: true, asyncAccepted: true, runRecordId: 'run_42' } },
+        });
+      }
+      return Response.json({
+        jsonrpc: '2.0',
+        id: 1,
+        result: { isError: true, structuredContent: { ok: false, error: 'not_found' } },
+      });
+    }
+    if (url.includes('/v1/runs/run_42/stream')) {
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode('event: snapshot\ndata: {"run":{"id":"run_42","status":"running"},"steps":[]}\n\n'));
+          controller.enqueue(encoder.encode('event: step\ndata: {"node_id":"step_1","status":"succeeded"}\n\n'));
+          controller.enqueue(encoder.encode('event: done\ndata: {"run":{"id":"run_42","status":"succeeded"},"reason":"terminal"}\n\n'));
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }
+    if (url.includes('/v1/flows/crm-intake/form-token')) {
+      return Response.json({ ok: true, token: `flf_${'X'.repeat(32)}`, ingress_path: `/v1/ingress/forms/flf_${'X'.repeat(32)}` }, { status: 201 });
+    }
+    if (url.includes('/v1/runs?status=waiting_approval')) {
+      return Response.json({ ok: true, runs: [{ id: 'run_wait_1', status: 'waiting_approval' }] });
+    }
+    return Response.json({ ok: false, error: 'unexpected' }, { status: 404 });
+  };
+
+  const disc = capture();
+  disc.io.fetch = transport;
+  assert.equal(await runCli(['discover-tools', '--profile', 'store-primary', '--refresh', '--api', 'https://example.test', '--token', 'tok'], disc.io), 0);
+  assert.equal(requests[0]?.url, 'https://example.test/v1/connect/tools?profile=store-primary&refresh=true');
+  assert.equal(JSON.parse(disc.out()).tools[0].name, 'shopify.get_order');
+
+  const trigAsync = capture();
+  trigAsync.io.fetch = transport;
+  assert.equal(
+    await runCli(
+      ['trigger', 'lookup-order', '--payload', payloadPath, '--mode', 'async', '--idempotency-key', 'idem_cli_1', '--wait-timeout-ms', '5000', '--api', 'https://example.test', '--token', 'tok'],
+      trigAsync.io,
+    ),
+    0,
+  );
+  const trigReqBody = JSON.parse(requests[1]?.body ?? '{}');
+  assert.equal(trigReqBody.params.name, 'archway_flows_trigger_run');
+  assert.deepEqual(trigReqBody.params.arguments, {
+    slug: 'lookup-order',
+    payload: { orderId: 'ord_99' },
+    mode: 'async',
+    idempotencyKey: 'idem_cli_1',
+    waitTimeoutMs: 5000,
+  });
+  assert.equal(JSON.parse(trigAsync.out()).runRecordId, 'run_42');
+
+  const trigErr = capture();
+  trigErr.io.fetch = transport;
+  assert.equal(await runCli(['trigger', 'missing-flow', '--mode', 'sync', '--api', 'https://example.test'], trigErr.io), 1);
+  assert.equal(JSON.parse(trigErr.out()).error, 'not_found');
+
+  const trigTextOnlyErr = capture();
+  trigTextOnlyErr.io.fetch = async () =>
+    Response.json({
+      jsonrpc: '2.0',
+      id: 1,
+      result: { isError: true, content: [{ type: 'text', text: 'Tool output was rejected.' }] },
+    });
+  assert.equal(await runCli(['trigger', 'lookup-order', '--mode', 'sync', '--api', 'https://example.test'], trigTextOnlyErr.io), 1);
+  assert.equal(JSON.parse(trigTextOnlyErr.out()).isError, true);
+
+  for (const malformed of [
+    {},
+    null,
+    { jsonrpc: '2.0', id: 1 },
+    { jsonrpc: '2.0', id: 1, result: {} },
+    { jsonrpc: '2.0', id: 1, result: { structuredContent: {} } },
+    { jsonrpc: '2.0', id: 1, result: { isError: false, structuredContent: { ok: true, asyncAccepted: true, status: 'pending', runRecordId: 'run_pending' } } },
+    { jsonrpc: '2.0', id: 1, result: { isError: false, structuredContent: { ok: false, runRecordId: 'run_rejected' } } },
+  ]) {
+    const trigMalformed = capture();
+    trigMalformed.io.fetch = async () => Response.json(malformed, { status: 200 });
+    assert.equal(await runCli(['trigger', 'lookup-order', '--mode', 'sync', '--api', 'https://example.test'], trigMalformed.io), 1);
+  }
+
+  const watched = capture();
+  watched.io.fetch = transport;
+  assert.equal(await runCli(['watch', 'run_42', '--api', 'https://example.test', '--token', 'tok'], watched.io), 0);
+  const watchLines = watched.out().trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(watchLines.map(x => x.event), ['snapshot', 'step', 'done']);
+  assert.equal(watchLines[2].data.run.status, 'succeeded');
+
+  let watchCalls = 0;
+  const watchReconnect = capture();
+  watchReconnect.io.fetch = async () => {
+    watchCalls += 1;
+    const encoder = new TextEncoder();
+    const body = watchCalls === 1
+      ? 'event: snapshot\ndata: {"run":{"id":"run_43","status":"running"},"steps":[]}\n\nevent: done\ndata: {"reason":"timeout"}\n\n'
+      : 'event: done\ndata: {"run":{"id":"run_43","status":"succeeded"},"reason":"terminal"}\n\n';
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(body));
+        controller.close();
+      },
+    });
+    return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  assert.equal(await runCli(['watch', 'run_43', '--api', 'https://example.test'], watchReconnect.io), 0);
+  assert.equal(watchCalls, 2);
+
+  let shutdownWatchCalls = 0;
+  const watchShutdownReconnect = capture();
+  watchShutdownReconnect.io.fetch = async () => {
+    shutdownWatchCalls += 1;
+    const encoder = new TextEncoder();
+    const body = shutdownWatchCalls === 1
+      ? 'event: snapshot\ndata: {"run":{"id":"run_43s","status":"running"},"steps":[]}\n\nevent: done\ndata: {"reason":"server_shutdown"}\n\n'
+      : 'event: done\ndata: {"run":{"id":"run_43s","status":"succeeded"},"reason":"terminal"}\n\n';
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(body));
+        controller.close();
+      },
+    });
+    return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  assert.equal(await runCli(['watch', 'run_43s', '--api', 'https://example.test'], watchShutdownReconnect.io), 0);
+  assert.equal(shutdownWatchCalls, 2);
+
+  const watchTerminalOverflow = capture();
+  watchTerminalOverflow.io.fetch = async () => {
+    const encoder = new TextEncoder();
+    const body =
+      'event: snapshot\ndata: {"run":{"id":"run_43t","status":"succeeded"},"steps":[]}\n\n' +
+      'event: step\ndata: {"node_id":"overflow_1","status":"succeeded"}\n\n' +
+      'event: done\ndata: {"run":{"id":"run_43t","status":"succeeded"},"reason":"terminal"}\n\n';
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(body));
+        controller.close();
+      },
+    });
+    return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  assert.equal(await runCli(['watch', 'run_43t', '--api', 'https://example.test'], watchTerminalOverflow.io), 0);
+  const overflowEvents = watchTerminalOverflow.out().trim().split('\n').map(line => JSON.parse(line).event);
+  assert.deepEqual(overflowEvents, ['snapshot', 'step', 'done']);
+
+  let truncatedWatchCalls = 0;
+  const watchTruncatedAfterTerminalSnapshot = capture();
+  watchTruncatedAfterTerminalSnapshot.io.fetch = async () => {
+    truncatedWatchCalls += 1;
+    const encoder = new TextEncoder();
+    const body = truncatedWatchCalls === 1
+      ? 'event: snapshot\ndata: {"run":{"id":"run_43u","status":"succeeded"},"steps":[]}\n\n'
+      : 'event: snapshot\ndata: {"run":{"id":"run_43u","status":"succeeded"},"steps":[]}\n\n' +
+        'event: step\ndata: {"node_id":"overflow_after_reconnect","status":"succeeded"}\n\n' +
+        'event: done\ndata: {"run":{"id":"run_43u","status":"succeeded"},"reason":"terminal"}\n\n';
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(body));
+        controller.close();
+      },
+    });
+    return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  assert.equal(await runCli(['watch', 'run_43u', '--api', 'https://example.test'], watchTruncatedAfterTerminalSnapshot.io), 0);
+  assert.equal(truncatedWatchCalls, 2);
+
+  let streamErrWatchCalls = 0;
+  const watchStreamErrorReconnect = capture();
+  watchStreamErrorReconnect.io.fetch = async () => {
+    streamErrWatchCalls += 1;
+    const encoder = new TextEncoder();
+    const body = streamErrWatchCalls === 1
+      ? 'event: stream_error\ndata: {"error":"transient_db_glitch"}\n\n'
+      : 'event: done\ndata: {"run":{"id":"run_43e","status":"succeeded"},"reason":"terminal"}\n\n';
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(body));
+        controller.close();
+      },
+    });
+    return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  assert.equal(await runCli(['watch', 'run_43e', '--api', 'https://example.test'], watchStreamErrorReconnect.io), 0);
+  assert.equal(streamErrWatchCalls, 2);
+
+  for (const badSse of [
+    'event: stream_error\ndata: {"error":"db_down"}\n\n',
+    'event: done\ndata: {"reason":"not_found"}\n\n',
+    'event: done\ndata: {"run":{"id":"run_44","status":"failed"},"reason":"terminal"}\n\n',
+    'event: done\ndata: {"run":{"id":"run_44","status":"cancelled"},"reason":"terminal"}\n\n',
+    'event: snapshot\ndata: {"run":{"id":"run_44","status":"running"},"steps":[]}\n\n',
+    'event: snapshot\ndata: {"run":{"id":"run_44","status":"succeeded"},"steps":[]}\n\n',
+  ]) {
+    const watchFail = capture();
+    watchFail.io.fetch = async () => {
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(badSse));
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    };
+    assert.equal(await runCli(['watch', 'run_44', '--api', 'https://example.test'], watchFail.io), 1, badSse);
+  }
+
+  const watchErr = capture();
+  watchErr.io.fetch = async () => { throw new Error('socket hang up'); };
+  assert.equal(await runCli(['watch', 'run_44', '--api', 'https://example.test'], watchErr.io), 1);
+  assert.match(watchErr.err(), /socket hang up/);
+
+  const minted = capture();
+  minted.io.fetch = transport;
+  assert.equal(
+    await runCli(['mint-token', 'crm-intake', '--kind', 'form', '--secret-ref', 'env:FORM_SECRET', '--api', 'https://example.test'], minted.io),
+    0,
+  );
+  assert.deepEqual(JSON.parse(requests[4]?.body ?? '{}'), { webhook_secret_ref: 'env:FORM_SECRET' });
+  assert.match(JSON.parse(minted.out()).token, /^flf_/);
+
+  const approvals = capture();
+  approvals.io.fetch = transport;
+  assert.equal(
+    await runCli(['approvals', '--flow', 'crm-intake', '--limit', '10', '--api', 'https://example.test'], approvals.io),
+    0,
+  );
+  assert.equal(requests[5]?.url, 'https://example.test/v1/runs?status=waiting_approval&flow=crm-intake&limit=10');
+  assert.equal(JSON.parse(approvals.out()).runs[0].id, 'run_wait_1');
+
+  for (const badArgs of [
+    ['discover-tools', '--profile', 'BAD PROFILE'],
+    ['runs', '--refresh'],
+    ['trigger', 'lookup-order', '--mode', 'bogus'],
+    ['trigger', 'lookup-order', '--wait-timeout-ms', '999999'],
+    ['watch', '../etc/passwd'],
+    ['mint-token', 'crm-intake', '--kind', 'ssh'],
+    ['mint-token', 'crm-intake', '--idempotency-key', 'k1'],
+    ['approvals', '--limit', '0'],
+  ]) {
+    const cap = capture();
+    cap.io.fetch = async () => { throw new Error('should not be called'); };
+    assert.equal(await runCli([...badArgs, '--api', 'https://example.test'], cap.io), 1, JSON.stringify(badArgs));
+    assert.notEqual(cap.err(), '');
+  }
+});

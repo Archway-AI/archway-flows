@@ -20,7 +20,8 @@
     "archway_flows_test_step",
     "archway_flows_list_runs",
     "archway_flows_get_run",
-    "archway_flows_wait_run"
+    "archway_flows_wait_run",
+    "archway_flows_ops_status"
   ],
   "approval_gates": {
     "flows_config_apply": {
@@ -44,6 +45,32 @@
     "archway_flows_trigger_run": {
       "require_admin_role_for_mutating_flow": true,
       "require_human_approval_on_high_risk": true
+    },
+    "archway_flows_mint_trigger_token": {
+      "require_confirm": true,
+      "require_admin_role": true
+    },
+    "archway_flows_replay_run": {
+      "require_confirm": true,
+      "require_admin_role": true,
+      "require_override_for_non_idempotent": true
+    },
+    "archway_flows_resume_run": {
+      "require_admin_role": true,
+      "forbid_approval_warrant_decisions": true
+    },
+    "archway_flows_state_kv": {
+      "require_agent_namespace_prefix": true,
+      "require_author_role_for_mutations": true
+    },
+    "archway_flows_emit_event": {
+      "require_confirm": true,
+      "require_admin_role": true
+    },
+    "archway_flows_manage_callbacks": {
+      "require_confirm_for_mutations": true,
+      "require_admin_role_for_mutations": true,
+      "require_https_public_host": true
     }
   },
   "forbidden_patterns": [

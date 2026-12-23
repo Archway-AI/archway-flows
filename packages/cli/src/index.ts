@@ -24,22 +24,34 @@ type Options = {
   from?: string;
   slug?: string;
   profile?: string;
+  payload?: string;
+  mode?: string;
+  idempotencyKey?: string;
+  waitTimeoutMs?: string;
+  kind?: string;
+  secretRef?: string;
   stdout: boolean;
   prune: boolean;
   live: boolean;
   dryRun: boolean;
   overridePolicy: boolean;
+  refresh: boolean;
 };
 
-const valueOptions = new Map<string, 'api' | 'token' | 'out' | 'flow' | 'limit' | 'expectedRevision' | 'trigger' | 'from' | 'slug' | 'profile'>([
+const valueOptions = new Map<string, 'api' | 'token' | 'out' | 'flow' | 'limit' | 'expectedRevision' | 'trigger' | 'from' | 'slug' | 'profile' | 'payload' | 'mode' | 'idempotencyKey' | 'waitTimeoutMs' | 'kind' | 'secretRef'>([
   ['--api', 'api'], ['--token', 'token'], ['--out', 'out'], ['--flow', 'flow'],
   ['--limit', 'limit'], ['--expected-revision', 'expectedRevision'],
   ['--trigger', 'trigger'], ['--from', 'from'], ['--slug', 'slug'], ['--profile', 'profile'],
+  ['--payload', 'payload'], ['--mode', 'mode'], ['--idempotency-key', 'idempotencyKey'],
+  ['--wait-timeout-ms', 'waitTimeoutMs'], ['--kind', 'kind'], ['--secret-ref', 'secretRef'],
 ] as const);
-const flagOptions = new Map<string, 'stdout' | 'prune' | 'live' | 'dryRun' | 'overridePolicy'>([['--stdout', 'stdout'], ['--prune', 'prune'], ['--live', 'live'], ['--dry-run', 'dryRun'], ['--override-policy', 'overridePolicy']] as const);
+const flagOptions = new Map<string, 'stdout' | 'prune' | 'live' | 'dryRun' | 'overridePolicy' | 'refresh'>([
+  ['--stdout', 'stdout'], ['--prune', 'prune'], ['--live', 'live'],
+  ['--dry-run', 'dryRun'], ['--override-policy', 'overridePolicy'], ['--refresh', 'refresh'],
+] as const);
 
 function parseOptions(args: readonly string[]): Options {
-  const options: Options = { stdout: false, prune: false, live: false, dryRun: false, overridePolicy: false };
+  const options: Options = { stdout: false, prune: false, live: false, dryRun: false, overridePolicy: false, refresh: false };
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === undefined) continue;
@@ -101,6 +113,163 @@ async function responseBody(response: Response): Promise<unknown> {
   }
 }
 
+const TERMINAL_RUN_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'timed_out', 'start_failed']);
+
+function extractRunStatus(parsed: unknown): string | undefined {
+  if (!isRecord(parsed)) return undefined;
+  if (isRecord(parsed.run) && typeof parsed.run.status === 'string') return parsed.run.status;
+  if (typeof parsed.status === 'string') return parsed.status;
+  return undefined;
+}
+
+async function watchRunStream(
+  url: URL,
+  headers: Record<string, string>,
+  io: CliIo,
+): Promise<number> {
+  const maxReconnects = 60;
+  const maxTransientDrops = 3;
+  let consecutiveDrops = 0;
+  const sleep = (ms: number) =>
+    io.fetch
+      ? Promise.resolve()
+      : new Promise<void>(resolve => {
+          setTimeout(resolve, ms);
+        });
+  for (let attempt = 0; attempt <= maxReconnects; attempt++) {
+    let streamResponse: Response;
+    try {
+      streamResponse = await (io.fetch ?? fetch)(url, {
+        headers: { ...headers, accept: 'text/event-stream' },
+      });
+    } catch (error) {
+      if (consecutiveDrops < maxTransientDrops && attempt < maxReconnects) {
+        consecutiveDrops += 1;
+        await sleep(Math.min(1_000, 150 * consecutiveDrops));
+        continue;
+      }
+      throw error;
+    }
+    if (!streamResponse.ok) {
+      if ([502, 503, 504].includes(streamResponse.status) && consecutiveDrops < maxTransientDrops && attempt < maxReconnects) {
+        consecutiveDrops += 1;
+        await sleep(Math.min(1_000, 150 * consecutiveDrops));
+        continue;
+      }
+      io.stdout(json(await responseBody(streamResponse)));
+      return 1;
+    }
+    const reader = streamResponse.body?.getReader();
+    let buffer = '';
+    let currentEvent = 'message';
+    let currentData: string[] = [];
+    const watchState: { outcome: 'none' | 'terminal' | 'timeout' | 'shutdown' | 'stream_error' | 'error'; terminalStatus?: string; lastTerminalStatus?: string } = { outcome: 'none' };
+    const flushBlock = () => {
+      if (currentData.length === 0) {
+        currentEvent = 'message';
+        return;
+      }
+      const rawData = currentData.join('\n');
+      let parsed: unknown = rawData;
+      try { parsed = JSON.parse(rawData); } catch {}
+      io.stdout(`${JSON.stringify({ event: currentEvent, data: parsed })}\n`);
+      if (currentEvent === 'done') {
+        const reason = isRecord(parsed) && typeof parsed.reason === 'string' ? parsed.reason : undefined;
+        if (reason === 'terminal') {
+          watchState.outcome = 'terminal';
+          const status = extractRunStatus(parsed) ?? watchState.lastTerminalStatus;
+          if (status !== undefined) watchState.terminalStatus = status;
+        } else if (reason === 'timeout') watchState.outcome = 'timeout';
+        else if (reason === 'server_shutdown') watchState.outcome = 'shutdown';
+        else watchState.outcome = 'error';
+      } else if (currentEvent === 'stream_error') {
+        watchState.outcome = 'stream_error';
+      } else if (currentEvent === 'error') {
+        watchState.outcome = 'error';
+      } else if (currentEvent === 'run' || currentEvent === 'status' || currentEvent === 'snapshot') {
+        const status = extractRunStatus(parsed);
+        if (status !== undefined && TERMINAL_RUN_STATUSES.has(status)) {
+          watchState.lastTerminalStatus = status;
+        }
+      }
+      currentEvent = 'message';
+      currentData = [];
+    };
+    const feedLines = (lines: readonly string[]) => {
+      for (const line of lines) {
+        if (line === '') {
+          flushBlock();
+          if (watchState.outcome !== 'none') return;
+        } else if (line.startsWith('event:')) {
+          currentEvent = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          currentData.push(line.slice(5).trimStart());
+        }
+      }
+    };
+    let readFailed = false;
+    if (!reader) {
+      feedLines((await streamResponse.text()).split(/\r?\n/));
+      if (watchState.outcome === 'none') flushBlock();
+    } else {
+      const decoder = new TextDecoder();
+      const readWithDeadline = async (): Promise<ReadableStreamReadResult<Uint8Array>> => {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        try {
+          return await Promise.race([
+            reader.read(),
+            new Promise<never>((_resolve, reject) => {
+              timer = setTimeout(() => reject(new Error('watch_stream_inactivity_timeout')), 35_000);
+              timer.unref?.();
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      };
+      try {
+        while (watchState.outcome === 'none') {
+          const { done, value } = await readWithDeadline();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split(/\r?\n/);
+          buffer = lines.pop() ?? '';
+          feedLines(lines);
+        }
+        if (watchState.outcome === 'none') {
+          buffer += decoder.decode();
+          feedLines(buffer.split(/\r?\n/));
+          if (watchState.outcome === 'none') flushBlock();
+        }
+      } catch (error) {
+        if (consecutiveDrops < maxTransientDrops && attempt < maxReconnects) {
+          readFailed = true;
+        } else {
+          throw error;
+        }
+      } finally {
+        await reader.cancel().catch(() => {});
+      }
+    }
+    if (watchState.outcome === 'terminal') {
+      return watchState.terminalStatus === 'succeeded' ? 0 : 1;
+    }
+    if ((watchState.outcome === 'timeout' || watchState.outcome === 'shutdown') && attempt < maxReconnects) {
+      consecutiveDrops = 0;
+      if (watchState.outcome === 'shutdown') await sleep(200);
+      continue;
+    }
+    if ((watchState.outcome === 'none' || watchState.outcome === 'stream_error' || readFailed) && consecutiveDrops < maxTransientDrops && attempt < maxReconnects) {
+      consecutiveDrops += 1;
+      await sleep(Math.min(1_000, 150 * consecutiveDrops));
+      continue;
+    }
+    io.stderr(json({ ok: false, error: watchState.outcome === 'timeout' ? 'watch_timeout_limit_exceeded' : 'watch_stream_incomplete' }));
+    return 1;
+  }
+  return 1;
+}
+
 export async function runCli(argv: readonly string[], io: CliIo = {
   stdout: (text) => { process.stdout.write(text); },
   stderr: (text) => { process.stderr.write(text); },
@@ -110,6 +279,10 @@ export async function runCli(argv: readonly string[], io: CliIo = {
     const options = parseOptions(args);
     if (options.dryRun && command !== 'apply' && command !== 'plan' && command !== 'test') throw new Error('--dry-run is only supported by test, plan and apply');
     if (options.overridePolicy && command !== 'replay') throw new Error('--override-policy is only supported by replay');
+    if (options.refresh && command !== 'discover-tools') throw new Error('--refresh is only supported by discover-tools');
+    if (options.idempotencyKey !== undefined && command !== 'trigger' && command !== 'replay') {
+      throw new Error('--idempotency-key is only supported by trigger and replay');
+    }
     if (options.dryRun && options.live) throw new Error('--dry-run cannot be combined with --live');
     if (command === 'init') {
       const content = json(buildFlowsConfigEnvelope({ flows: [starter] }));
@@ -152,7 +325,9 @@ export async function runCli(argv: readonly string[], io: CliIo = {
       }
       return imported.ok ? 0 : 1;
     }
-    if (!command || !['plan', 'apply', 'export', 'runs', 'replay'].includes(command)) throw new Error('Usage: archway-flows <init|validate|test|import-n8n|plan|apply|export|runs|replay>');
+    if (!command || !['plan', 'apply', 'export', 'runs', 'replay', 'discover-tools', 'trigger', 'watch', 'mint-token', 'approvals'].includes(command)) {
+      throw new Error('Usage: archway-flows <init|validate|test|import-n8n|plan|apply|export|runs|replay|discover-tools|trigger|watch|mint-token|approvals>');
+    }
     const env = io.env ?? process.env;
     const api = options.api ?? env.ARCHWAY_FLOWS_API_URL;
     if (!api) throw new Error('API URL required (--api or ARCHWAY_FLOWS_API_URL)');
@@ -163,12 +338,113 @@ export async function runCli(argv: readonly string[], io: CliIo = {
     if (token) headers.authorization = `Bearer ${token}`;
     let url: URL;
     let request: RequestInit = { headers };
-    if (command === 'replay') {
+    if (command === 'watch') {
+      if (!options.path || !/^[A-Za-z0-9_.:-]{1,128}$/.test(options.path) || options.path === '.' || options.path === '..') {
+        throw new Error('Watch requires a valid run ID');
+      }
+      return await watchRunStream(new URL(`v1/runs/${encodeURIComponent(options.path)}/stream`, base), headers, io);
+    }
+    if (command === 'discover-tools') {
+      const profile = options.profile ?? options.path;
+      if (!profile || !/^[a-z][a-z0-9_-]{1,62}$/.test(profile)) throw new Error('discover-tools requires a valid --profile slug');
+      url = new URL('v1/connect/tools', base);
+      url.searchParams.set('profile', profile);
+      if (options.refresh) url.searchParams.set('refresh', 'true');
+    } else if (command === 'trigger') {
+      const slug = options.slug ?? options.path;
+      if (!slug || !/^[a-z][a-z0-9-]{1,62}$/.test(slug)) throw new Error('trigger requires a valid flow slug');
+      if (options.mode && options.mode !== 'sync' && options.mode !== 'async') throw new Error('--mode must be sync or async');
+      let waitTimeoutMs: number | undefined;
+      if (options.waitTimeoutMs !== undefined) {
+        if (!/^[1-9]\d*$/.test(options.waitTimeoutMs)) throw new Error('--wait-timeout-ms must be an integer between 100 and 15000');
+        waitTimeoutMs = Number(options.waitTimeoutMs);
+        if (waitTimeoutMs < 100 || waitTimeoutMs > 15000) throw new Error('--wait-timeout-ms must be an integer between 100 and 15000');
+      }
+      if (options.idempotencyKey !== undefined && !/^[A-Za-z0-9_.:-]{1,128}$/.test(options.idempotencyKey)) {
+        throw new Error('Invalid --idempotency-key');
+      }
+      let payload: unknown;
+      if (options.payload) {
+        payload = await readJson(options.payload);
+        if (!isRecord(payload)) throw new Error('--payload file must contain a JSON object');
+      }
+      url = new URL('v1/mcp/agent', base);
+      headers['content-type'] = 'application/json';
+      request = {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: 'archway_flows_trigger_run',
+            arguments: {
+              slug,
+              ...(payload !== undefined ? { payload } : {}),
+              ...(options.mode ? { mode: options.mode } : {}),
+              ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
+              ...(waitTimeoutMs !== undefined ? { waitTimeoutMs } : {}),
+            },
+          },
+        }),
+      };
+      const triggerResp = await (io.fetch ?? fetch)(url, request);
+      const triggerBody: unknown = await responseBody(triggerResp);
+      if (isRecord(triggerBody) && isRecord(triggerBody.result)) {
+        const structured = isRecord(triggerBody.result.structuredContent)
+          ? triggerBody.result.structuredContent
+          : null;
+        const output = structured ?? triggerBody.result;
+        io.stdout(json(output));
+        const validAccepted =
+          structured !== null &&
+          structured.ok !== false &&
+          structured.status !== 'pending' &&
+          (structured.ok === true ||
+            typeof structured.runRecordId === 'string' ||
+            typeof structured.workflowId === 'string');
+        return triggerResp.ok && triggerBody.result.isError !== true && validAccepted ? 0 : 1;
+      }
+      io.stdout(json(triggerBody));
+      return 1;
+    } else if (command === 'mint-token') {
+      const slug = options.slug ?? options.path;
+      if (!slug || !/^[a-z][a-z0-9-]{1,62}$/.test(slug)) throw new Error('mint-token requires a valid flow slug');
+      const kind = options.kind ?? 'webhook';
+      if (kind !== 'webhook' && kind !== 'form' && kind !== 'chat') throw new Error('--kind must be webhook, form, or chat');
+      url = new URL(`v1/flows/${encodeURIComponent(slug)}/${kind}-token`, base);
+      headers['content-type'] = 'application/json';
+      request = {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(options.secretRef ? { webhook_secret_ref: options.secretRef } : {}),
+      };
+    } else if (command === 'approvals') {
+      url = new URL('v1/runs', base);
+      url.searchParams.set('status', 'waiting_approval');
+      if (options.flow) url.searchParams.set('flow', options.flow);
+      if (options.limit) {
+        if (!/^[1-9]\d*$/.test(options.limit)) throw new Error('--limit must be a positive integer');
+        url.searchParams.set('limit', options.limit);
+      }
+    } else if (command === 'replay') {
       if (!options.path || !options.from) throw new Error('Replay requires a run ID and --from node ID');
       if (!/^[A-Za-z0-9_-]{1,128}$/.test(options.path)) throw new Error('Invalid replay run ID');
+      if (options.idempotencyKey !== undefined && !/^[A-Za-z0-9_.:-]{1,128}$/.test(options.idempotencyKey)) {
+        throw new Error('Invalid --idempotency-key');
+      }
       url = new URL(`v1/runs/${encodeURIComponent(options.path)}/replay`, base);
       headers['content-type'] = 'application/json';
-      request = { method: 'POST', headers, body: JSON.stringify({ fromNodeId: options.from, ...(options.overridePolicy ? { overridePolicy: true } : {}) }) };
+      request = {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          fromNodeId: options.from,
+          ...(options.overridePolicy ? { overridePolicy: true } : {}),
+          ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
+        }),
+      };
     } else if (command === 'plan' || command === 'apply') {
       const config = packFromInput(await readJson(options.path));
       url = new URL(`v1/config/${command}`, base);
@@ -198,7 +474,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {
     if (command === 'replay' && response.status === 409 && isRecord(body) && body.code === 'REPLAY_NON_IDEMPOTENT_REFUSED' && !options.overridePolicy) io.stderr('Replay refused because it can perform a governed or non-idempotent action. Use --override-policy to authorize it.\n');
     if (command === 'export' && options.out && response.ok) await writeFile(options.out, json(body), { flag: 'wx' });
     else io.stdout(json(body));
-    return response.ok ? 0 : 1;
+    return response.ok && !(command === 'replay' && isRecord(body) && body.ok === false) ? 0 : 1;
   } catch (error) {
     io.stderr(json({ ok: false, error: error instanceof Error ? error.message : String(error) }));
     return 1;

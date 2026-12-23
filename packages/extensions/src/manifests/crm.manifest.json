@@ -181,6 +181,145 @@
         "additionalProperties": false
       },
       "sideEffects": "none"
+    },
+    {
+      "id": "crm.search_contacts",
+      "title": "Search Contacts",
+      "description": "Search CRM contacts by query, email, company, or owner with cursor pagination.",
+      "toolOrOperation": "crm_search_contacts",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": { "type": "string", "maxLength": 200 },
+          "email": { "type": "string", "maxLength": 255 },
+          "company_id": { "type": "string", "maxLength": 128 },
+          "owner_id": { "type": "string", "maxLength": 128 },
+          "cursor": { "type": "string", "maxLength": 128 },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": { "type": "string" },
+                "first_name": { "type": "string" },
+                "last_name": { "type": "string" },
+                "email": { "type": "string" },
+                "title": { "type": "string" },
+                "company_id": { "type": "string" },
+                "owner_id": { "type": "string" },
+                "lifecycle_stage": { "type": "string" }
+              },
+              "required": ["id", "email"],
+              "additionalProperties": false
+            }
+          },
+          "next_cursor": { "type": "string" }
+        },
+        "required": ["items"],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "crm.list_deals",
+      "title": "List Deals",
+      "description": "List CRM deals filtered by pipeline, stage, status, company, or owner.",
+      "toolOrOperation": "crm_list_deals",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "pipeline_slug": { "type": "string", "maxLength": 64 },
+          "stage_slug": { "type": "string", "maxLength": 64 },
+          "status": { "type": "string", "enum": ["open", "won", "lost"] },
+          "company_id": { "type": "string", "maxLength": 128 },
+          "owner_id": { "type": "string", "maxLength": 128 },
+          "cursor": { "type": "string", "maxLength": 128 },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": { "type": "string" },
+                "title": { "type": "string" },
+                "pipeline_slug": { "type": "string" },
+                "stage_slug": { "type": "string" },
+                "status": { "type": "string" },
+                "amount_cents": { "type": "integer", "minimum": 0 },
+                "currency": { "type": "string" },
+                "company_id": { "type": "string" },
+                "owner_id": { "type": "string" }
+              },
+              "required": ["id", "title", "pipeline_slug", "stage_slug", "status", "amount_cents", "currency"],
+              "additionalProperties": false
+            }
+          },
+          "next_cursor": { "type": "string" }
+        },
+        "required": ["items"],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "crm.list_activities",
+      "title": "List Activities",
+      "description": "List notes, calls, emails, and meetings logged against a CRM record.",
+      "toolOrOperation": "crm_list_activities",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "object_slug": { "type": "string", "enum": ["contact", "company", "deal"] },
+          "record_id": { "type": "string", "maxLength": 128 },
+          "activity_type": { "type": "string", "enum": ["note", "call", "email", "meeting"] },
+          "cursor": { "type": "string", "maxLength": 128 },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+        },
+        "required": ["object_slug", "record_id"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": { "type": "string" },
+                "object_slug": { "type": "string" },
+                "record_id": { "type": "string" },
+                "activity_type": { "type": "string" },
+                "subject": { "type": "string" },
+                "body": { "type": "string" },
+                "actor_id": { "type": "string" },
+                "occurred_at": { "type": "string", "format": "date-time" }
+              },
+              "required": ["id", "object_slug", "record_id", "activity_type", "occurred_at"],
+              "additionalProperties": false
+            }
+          },
+          "next_cursor": { "type": "string" }
+        },
+        "required": ["items"],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
     }
   ],
   "actions": [
@@ -321,6 +460,101 @@
           "status": { "type": "string" }
         },
         "required": ["id", "status"],
+        "additionalProperties": false
+      },
+      "sideEffects": "idempotent",
+      "defaultRisk": "low"
+    },
+    {
+      "id": "crm.upsert_contact",
+      "title": "Upsert Contact",
+      "description": "Idempotently create or update a CRM contact matched by normalized email address.",
+      "toolOrOperation": "crm_upsert_contact",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "email": { "type": "string", "maxLength": 255 },
+          "first_name": { "type": "string", "maxLength": 128 },
+          "last_name": { "type": "string", "maxLength": 128 },
+          "title": { "type": "string", "maxLength": 160 },
+          "company_id": { "type": "string", "maxLength": 128 },
+          "owner_id": { "type": "string", "maxLength": 128 },
+          "lifecycle_stage": { "type": "string", "maxLength": 64 }
+        },
+        "required": ["email"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "action": { "type": "string" },
+          "company_id": { "type": "string" }
+        },
+        "required": ["id", "action"],
+        "additionalProperties": false
+      },
+      "sideEffects": "idempotent",
+      "defaultRisk": "low"
+    },
+    {
+      "id": "crm.log_activity",
+      "title": "Log Activity",
+      "description": "Idempotently log a note, call, email, or meeting on a CRM record.",
+      "toolOrOperation": "crm_log_activity",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "external_id": { "type": "string", "maxLength": 128 },
+          "object_slug": { "type": "string", "enum": ["contact", "company", "deal"] },
+          "record_id": { "type": "string", "maxLength": 128 },
+          "activity_type": { "type": "string", "enum": ["note", "call", "email", "meeting"] },
+          "subject": { "type": "string", "maxLength": 240 },
+          "body": { "type": "string", "maxLength": 4000 },
+          "occurred_at": { "type": "string", "format": "date-time" }
+        },
+        "required": ["external_id", "object_slug", "record_id", "activity_type", "body"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "activity_type": { "type": "string" },
+          "recorded_at": { "type": "string", "format": "date-time" }
+        },
+        "required": ["id", "activity_type", "recorded_at"],
+        "additionalProperties": false
+      },
+      "sideEffects": "idempotent",
+      "defaultRisk": "low"
+    },
+    {
+      "id": "crm.associate_records",
+      "title": "Associate Records",
+      "description": "Idempotently associate two CRM records such as a contact, company, or deal.",
+      "toolOrOperation": "crm_associate_records",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "from_object": { "type": "string", "enum": ["contact", "company", "deal"] },
+          "from_id": { "type": "string", "maxLength": 128 },
+          "to_object": { "type": "string", "enum": ["contact", "company", "deal"] },
+          "to_id": { "type": "string", "maxLength": 128 },
+          "relation_type": { "type": "string", "maxLength": 64 }
+        },
+        "required": ["from_object", "from_id", "to_object", "to_id", "relation_type"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "associated": { "type": "boolean" },
+          "from_id": { "type": "string" },
+          "to_id": { "type": "string" },
+          "relation_type": { "type": "string" }
+        },
+        "required": ["associated", "from_id", "to_id", "relation_type"],
         "additionalProperties": false
       },
       "sideEffects": "idempotent",

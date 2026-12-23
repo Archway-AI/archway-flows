@@ -455,7 +455,8 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
     name: 'archway_flows_trigger_run',
     arguments: { slug: 'agent-echo', payload: { note: 'conc-1' }, mode: 'sync', idempotencyKey: 'idem_conc_1' },
   });
-  assert.equal(secondConcurrent.body.result.isError, false);
+  assert.equal(secondConcurrent.body.result.isError, true);
+  assert.equal(secondConcurrent.body.result.structuredContent.error, 'workflow_start_uncertain');
   assert.equal(secondConcurrent.body.result.structuredContent.deduplicated, true);
   assert.ok(!String(secondConcurrent.body.result.structuredContent.runId).startsWith('pending:'));
   assert.equal(
@@ -686,7 +687,7 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
 
   const agentList = await rpc('/v1/mcp/agent', tokViewerA, 'tools/list');
   const agentNames = agentList.body.result.tools.map((x: any) => x.name);
-  assert.equal(agentNames.length, 16);
+  assert.equal(agentNames.length, 23);
   assert.ok(agentNames.includes('lookup_order'));
   assert.ok(agentNames.includes('no_schema_mcp'));
   assert.ok(agentNames.includes('archway_flows_publish'));
@@ -1836,7 +1837,7 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
             if (prop === 'query') {
               return async (sql: unknown, params?: unknown[]) => {
                 const sqlText = typeof sql === 'string' ? sql : '';
-                if (watchRaceArmed && sqlText === 'SELECT status FROM fl_runs WHERE id=$1 FOR UPDATE') {
+                if (watchRaceArmed && sqlText.startsWith('SELECT status') && sqlText.includes('FROM fl_runs WHERE id=$1 FOR UPDATE')) {
                   watchRaceArmed = false;
                   await postStepOn(secondInstanceApp, watchRaceRunId, postWatchStatus);
                 }
