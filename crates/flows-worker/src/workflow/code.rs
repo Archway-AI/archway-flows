@@ -1,17 +1,18 @@
 use super::{
     Execution, Output, State, Step, StepResult,
-    step::{local_activity_timeout, within_local_read_limits},
+    step::{local_activity_timeout, record_local_payload, within_local_read_limits},
     template,
 };
 use crate::activities::{FlowActivities, SandboxRunInput};
 use flows_kernel::ir::{Config, NodeKind, NodeSpec};
-use flows_sandbox::{JsLanguage, JsSource, SandboxLimits};
+use flows_sandbox::{DEFAULT_TIMEOUT_MS, JsLanguage, JsSource, SandboxLimits};
 use serde_json::Value;
 use std::time::Duration;
+use temporalio_common::RetryPolicy;
 use temporalio_sdk::{ActivityOptions, LocalActivityOptions};
 
 const LOCAL_CODE_V1_PATCH: &str = "flows-local-code-v1";
-const MAX_LOCAL_CODE_TIMEOUT_MS: u64 = 1_000;
+const MAX_LOCAL_CODE_TIMEOUT_MS: u64 = DEFAULT_TIMEOUT_MS;
 const LOCAL_CODE_ACTIVITY_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn eligible_local_code(
@@ -153,21 +154,37 @@ impl<W: State> Execution<'_, W> {
         options.cancellation_token = Some(step.cancel.clone());
         let local_timeout = local_activity_timeout(self.run, LOCAL_CODE_ACTIVITY_TIMEOUT);
         if eligible_local_code(node, &request, local_timeout, &options)
+            && self.ctx.state(|s| s.flow().can_run_local_activity())
             && self.ctx.patched(LOCAL_CODE_V1_PATCH)
         {
             let local = LocalActivityOptions::builder()
                 .start_to_close_timeout(local_timeout)
-                .retry_policy(options.retry_policy.unwrap_or_default())
+                .retry_policy(RetryPolicy::builder().maximum_attempts(1).build())
                 .include_arguments_in_marker(false)
                 .cancellation_token(step.cancel.clone())
                 .build();
-            return self
+            match self
                 .ctx
-                .execute_local_activity(FlowActivities::sandbox_run, request, local)
+                .execute_local_activity(FlowActivities::sandbox_run, request.clone(), local)
                 .await
-                .map(Output::out)
-                .map_err(|e| step.local_activity_error(self.ctx, e));
+            {
+                Ok(value) => {
+                    record_local_payload(self.ctx, &value)?;
+                    return Ok(Output::out(value));
+                }
+                Err(e) => {
+                    if step.cancel.is_cancelled() {
+                        return Err("CANCELLED");
+                    }
+                    let code = step.local_activity_error(self.ctx, e);
+                    if !matches!(code, "TENANT_CONCURRENCY_LIMITED" | "TIMEOUT") {
+                        return Err(code);
+                    }
+                }
+            }
         }
+        self.ctx
+            .state_mut(|s| s.flow_mut().mark_workflow_task_yield());
         self.ctx
             .execute_activity(FlowActivities::sandbox_run, request, options)
             .await

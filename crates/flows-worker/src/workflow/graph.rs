@@ -213,6 +213,19 @@ impl<'a, W: State> Execution<'a, W> {
                 (node, self.execute(node, data, &mut step).await)
             };
 
+            if matches!(
+                node.kind,
+                NodeKind::Wait { .. }
+                    | NodeKind::HoldUntil { .. }
+                    | NodeKind::Approval { .. }
+                    | NodeKind::Agent { .. }
+                    | NodeKind::Cli { .. }
+                    | NodeKind::ForEach { .. }
+                    | NodeKind::Subflow(_)
+            ) {
+                self.ctx
+                    .state_mut(|s| s.flow_mut().mark_workflow_task_yield());
+            }
             let (output, error) = self.resolve_result(node, &mut step, result).await?;
             let Output { port, value } = output;
             let mut activate = |port: &str| {
@@ -231,11 +244,18 @@ impl<'a, W: State> Execution<'a, W> {
             if matches!(node.kind, NodeKind::RespondToWebhook(_))
                 && error.is_none()
                 && value.get("responded") == Some(&Value::Bool(true))
-                && !self.ctx.is_replaying()
                 && (self.stop.is_some() || !active.is_empty() || self.ctx.info().parent().is_some())
             {
-                let info = self.ctx.info();
-                super::webhook::notify_waiters(&self.run.org_id, info.workflow_id(), info.run_id());
+                self.ctx
+                    .state_mut(|s| s.flow_mut().webhook_response_pending_commit = true);
+                if !self.ctx.is_replaying() {
+                    let info = self.ctx.info();
+                    super::webhook::notify_waiters(
+                        &self.run.org_id,
+                        info.workflow_id(),
+                        info.run_id(),
+                    );
+                }
             }
             let run_status = if active.is_empty() {
                 self.status("succeeded")

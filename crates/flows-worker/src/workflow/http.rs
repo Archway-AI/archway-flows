@@ -1,6 +1,9 @@
 use super::{
     Execution, Output, State, Step, StepResult,
-    step::{LOCAL_READ_TIMEOUT, idempotency_key, local_activity_timeout, within_local_read_limits},
+    step::{
+        LOCAL_READ_TIMEOUT, idempotency_key, local_activity_timeout, record_local_payload,
+        within_local_read_limits,
+    },
     template,
 };
 use crate::{
@@ -15,6 +18,7 @@ use flows_kernel::{
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
+use temporalio_common::RetryPolicy;
 use temporalio_sdk::{ActivityOptions, LocalActivityOptions};
 
 const LOCAL_HTTP_READ_V1_PATCH: &str = "flows-local-http-read-v1";
@@ -316,27 +320,50 @@ impl<W: State> Execution<'_, W> {
                 }));
         let local_timeout = local_activity_timeout(self.run, LOCAL_READ_TIMEOUT);
         if eligible_local_http_read(node, &request, local_timeout, &options)
+            && self.ctx.state(|s| s.flow().can_run_local_activity())
             && self.ctx.patched(LOCAL_HTTP_READ_V1_PATCH)
         {
             let local = LocalActivityOptions::builder()
                 .start_to_close_timeout(local_timeout)
-                .retry_policy(options.retry_policy.unwrap_or_default())
+                .retry_policy(RetryPolicy::builder().maximum_attempts(1).build())
                 .include_arguments_in_marker(false)
                 .cancellation_token(step.cancel.clone())
                 .build();
             let result = if use_v2_http {
                 self.ctx
-                    .execute_local_activity(FlowActivities::http_request_v2, request, local)
+                    .execute_local_activity(FlowActivities::http_request_v2, request.clone(), local)
                     .await
             } else {
                 self.ctx
-                    .execute_local_activity(FlowActivities::http_request, request, local)
+                    .execute_local_activity(FlowActivities::http_request, request.clone(), local)
                     .await
             };
-            return result
-                .map(Output::out)
-                .map_err(|e| step.local_activity_error(self.ctx, e));
+            match result {
+                Ok(value) => {
+                    record_local_payload(self.ctx, &value)?;
+                    return Ok(Output::out(value));
+                }
+                Err(e) => {
+                    if step.cancel.is_cancelled() {
+                        return Err("CANCELLED");
+                    }
+                    let code = step.local_activity_error(self.ctx, e);
+                    if !matches!(
+                        code,
+                        "TIMEOUT"
+                            | "REQUEST_FAILED"
+                            | "DNS_RESOLUTION_FAILED"
+                            | "SECRET_RESOLUTION_UNAVAILABLE"
+                            | "TENANT_CONCURRENCY_LIMITED"
+                            | "CONNECTOR_RATE_LIMITED"
+                    ) {
+                        return Err(code);
+                    }
+                }
+            }
         }
+        self.ctx
+            .state_mut(|s| s.flow_mut().mark_workflow_task_yield());
         let result = if use_v2_http {
             self.ctx
                 .execute_activity(FlowActivities::http_request_v2, request, options)

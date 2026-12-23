@@ -370,3 +370,56 @@ fn default_local_timeout_caps_unset_timeout_while_respecting_explicit_long_timeo
         &explicit_long.options(None)
     ));
 }
+
+#[test]
+fn local_timeout_failure_preserves_timeout_code_and_budget_checkpoints_task() {
+    use crate::workflow::FlowRun;
+    use temporalio_common::{
+        data_converters::{
+            ActivityExecutionDecodeHint, DataConverter, SerializationContextData,
+            WorkflowSerializationContext,
+        },
+        protos::temporal::api::failure::v1::{
+            ActivityFailureInfo, Failure, TimeoutFailureInfo, failure::FailureInfo,
+        },
+    };
+
+    let failure = Failure {
+        message: "activity timed out".into(),
+        failure_info: Some(FailureInfo::ActivityFailureInfo(ActivityFailureInfo {
+            ..Default::default()
+        })),
+        cause: Some(Box::new(Failure {
+            message: "start to close timeout".into(),
+            failure_info: Some(FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo {
+                ..Default::default()
+            })),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let err = DataConverter::default()
+        .to_error(
+            &SerializationContextData::Workflow(WorkflowSerializationContext::new()),
+            failure,
+            ActivityExecutionDecodeHint::new(false),
+        )
+        .unwrap();
+    let input = serde_json::from_value::<FlowRunInput>(json!({
+        "org_id": "org", "flow_slug": "f", "flow_version_id": "v1",
+        "run_record_id": "r1", "definition": {}, "trigger_event": {}
+    }))
+    .unwrap();
+    let mut step = Step::new(&input, "http1", WorkflowCancellationToken::new());
+    assert!(is_timeout_failure(&err));
+    assert_eq!(step.decode_activity_error(&err, true), "TIMEOUT");
+
+    let mut flow = FlowRun::default();
+    assert!(flow.can_run_local_activity());
+    for _ in 0..17 {
+        flow.record_local_activity_bytes(64 * 1024);
+    }
+    assert!(!flow.can_run_local_activity());
+    flow.mark_workflow_task_yield();
+    assert!(flow.can_run_local_activity());
+}

@@ -2,10 +2,10 @@ use super::{FlowActivities, data_error, failure, hydrate};
 use flows_sandbox::{JsSource, SandboxError, SandboxLimits, TransformSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::future::Future;
+use std::{future::Future, time::Duration};
 use temporalio_sdk::activities::ActivityError;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SandboxRunInput {
     pub org_id: String,
     pub wasm_base64: Option<String>,
@@ -26,7 +26,7 @@ impl FlowActivities {
         &self,
         request: SandboxRunInput,
     ) -> Result<Value, ActivityError> {
-        self.run_sandbox_with_cancel(request, std::future::pending())
+        self.run_sandbox_with_cancel(request, std::future::pending(), false)
             .await
     }
 
@@ -34,6 +34,7 @@ impl FlowActivities {
         &self,
         request: SandboxRunInput,
         cancelled: impl Future<Output = ()>,
+        is_local: bool,
     ) -> Result<Value, ActivityError> {
         let SandboxRunInput {
             org_id,
@@ -46,9 +47,14 @@ impl FlowActivities {
         let input = hydrate(&*self.blob_store, &org_id, input)
             .await
             .map_err(data_error)?;
+        let acquire_timeout = if is_local {
+            self.tenant_acquire_timeout.min(Duration::from_millis(250))
+        } else {
+            self.tenant_acquire_timeout
+        };
         let permit = self
             .tenant_limiter
-            .try_acquire_or_wait(&org_id, self.tenant_acquire_timeout)
+            .try_acquire_or_wait(&org_id, acquire_timeout)
             .await
             .map_err(|err| failure(err.code(), false))?;
         let limits = limits.clamped();

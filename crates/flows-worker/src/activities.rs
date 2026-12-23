@@ -598,7 +598,9 @@ impl FlowActivities {
         input: SandboxRunInput,
     ) -> Result<Value, ActivityError> {
         if ctx.info().is_local {
-            return self.run_sandbox_with_cancel(input, ctx.cancelled()).await;
+            return self
+                .run_sandbox_with_cancel(input, ctx.cancelled(), true)
+                .await;
         }
         let heartbeat = async {
             let mut interval = tokio::time::interval_at(
@@ -613,7 +615,7 @@ impl FlowActivities {
         };
         tokio::select! {
             biased;
-            res = self.run_sandbox_with_cancel(input, ctx.cancelled()) => res,
+            res = self.run_sandbox_with_cancel(input, ctx.cancelled(), false) => res,
             _ = heartbeat => Err(ActivityError::cancelled()),
         }
     }

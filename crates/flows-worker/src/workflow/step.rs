@@ -22,6 +22,7 @@ pub(super) const BATCH_V1_REPLAY_PATCH: &str = "flows-runtime-batch-v1";
 const STEP_TIMING_V1_PATCH: &str = "flows-step-timing-v1";
 const LOCAL_ACTIVITY_ERROR_V1_PATCH: &str = "flows-local-activity-error-v1";
 const DEFAULT_LOCAL_READS_V1_PATCH: &str = "flows-default-local-reads-v1";
+const LOCAL_TASK_BUDGET_V1_PATCH: &str = "flows-local-task-budget-v1";
 pub(super) const LOCAL_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
@@ -214,6 +215,8 @@ impl<'a> Step<'a> {
                 self.receipt_id = Some(receipt_id);
             }
             Some(app.r#type.as_str())
+        } else if decode_local_unwrapped && is_timeout_failure(err) {
+            Some("TIMEOUT")
         } else {
             None
         };
@@ -269,11 +272,27 @@ impl<'a> Step<'a> {
     ) -> &'static str {
         // Pre-change histories surfaced unwrapped local activity ApplicationFailureInfo as
         // ACTIVITY_FAILED; gate decoding behind a replay patch only when needed.
-        let decode_local = err.reason().is_none()
-            && extract_local_application_failure(&err).is_some()
+        let decode_local = (is_timeout_failure(&err)
+            || (err.reason().is_none() && extract_local_application_failure(&err).is_some()))
             && ctx.patched(LOCAL_ACTIVITY_ERROR_V1_PATCH);
         self.decode_activity_error(&err, decode_local)
     }
+}
+
+fn is_timeout_failure(err: &ActivityExecutionError) -> bool {
+    if err.as_timeout().is_some() {
+        return true;
+    }
+    let Some(failure) = err.failure() else {
+        return false;
+    };
+    matches!(
+        failure.failure_info,
+        Some(FailureInfo::TimeoutFailureInfo(_))
+    ) || failure
+        .cause
+        .as_deref()
+        .is_some_and(|cause| matches!(cause.failure_info, Some(FailureInfo::TimeoutFailureInfo(_))))
 }
 
 fn extract_local_application_failure(
@@ -591,6 +610,16 @@ pub(super) fn local_activity_timeout(run: &FlowRunInput, default_cap: Duration) 
     }
 }
 
+pub(super) fn record_local_payload(
+    ctx: &WorkflowContext<impl State>,
+    value: &Value,
+) -> StepResult<()> {
+    let limit = flows_data::DEFAULT_EXTERNALIZE_THRESHOLD_BYTES;
+    let bytes = super::data::json_size(value, limit)?.unwrap_or(limit);
+    ctx.state_mut(|s| s.flow_mut().record_local_activity_bytes(bytes));
+    Ok(())
+}
+
 pub(super) async fn invoke(
     ctx: &WorkflowContext<impl State>,
     node: &NodeSpec,
@@ -608,6 +637,7 @@ pub(super) async fn invoke(
     opts.cancellation_token = Some(step.cancel.clone());
     let value = if let Some(reference) = warrant_ref {
         let warrant = ctx.state_mut(|s| s.flow_mut().consume(reference, data, &call))?;
+        ctx.state_mut(|s| s.flow_mut().mark_workflow_task_yield());
         execute_governed(ctx, step, call, warrant, opts).await?
     } else if call.read_only && node.retry.is_none() && ctx.patched(BATCH_V1_REPLAY_PATCH) {
         let default_bounded =
@@ -617,8 +647,11 @@ pub(super) async fn invoke(
         } else {
             step.run.timeout()
         };
-        if within_local_read_limits(local_timeout, &opts)
-            || !ctx.patched("flows-bounded-local-reads-v1")
+        let within_budget = ctx.state(|s| s.flow().can_run_local_activity())
+            || !(default_bounded || ctx.patched(LOCAL_TASK_BUDGET_V1_PATCH));
+        if within_budget
+            && (within_local_read_limits(local_timeout, &opts)
+                || !ctx.patched("flows-bounded-local-reads-v1"))
         {
             let local = LocalActivityOptions::builder()
                 .start_to_close_timeout(local_timeout)
@@ -626,15 +659,20 @@ pub(super) async fn invoke(
                 .include_arguments_in_marker(false)
                 .cancellation_token(step.cancel.clone())
                 .build();
-            ctx.execute_local_activity(FlowActivities::invoke_tool, call, local)
+            let value = ctx
+                .execute_local_activity(FlowActivities::invoke_tool, call, local)
                 .await
-                .map_err(|e| step.local_activity_error(ctx, e))?
+                .map_err(|e| step.local_activity_error(ctx, e))?;
+            record_local_payload(ctx, &value)?;
+            value
         } else {
+            ctx.state_mut(|s| s.flow_mut().mark_workflow_task_yield());
             ctx.execute_activity(FlowActivities::invoke_tool, call, opts)
                 .await
                 .map_err(|e| step.activity_error(e))?
         }
     } else {
+        ctx.state_mut(|s| s.flow_mut().mark_workflow_task_yield());
         ctx.execute_activity(FlowActivities::invoke_tool, call, opts)
             .await
             .map_err(|e| step.activity_error(e))?

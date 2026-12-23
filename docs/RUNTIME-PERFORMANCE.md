@@ -53,23 +53,30 @@ make no production calls.
   at most 30 seconds. When `ARCHWAY_FLOWS_ACTIVITY_TIMEOUT_SEC` is unset,
   read-only local Connect calls cap their local activity timeout at 30 seconds
   (`flows-default-local-reads-v1`), while explicit settings above 30 seconds
-  stay remote. Pure `code` nodes with no retry override and `timeoutMs <= 1000`
-  use a bounded 15-second local activity (`flows-local-code-v1`), keeping
-  longer budgets remote for 250 ms heartbeat cancellation. Unpaginated read-only
-  `http_request` nodes (`GET`/`HEAD`/`OPTIONS`, explicit `sideEffects: "none"`,
-  no retry override, no dedupe scope) use a bounded 30-second local activity
-  (`flows-local-http-read-v1`). Writes always run remotely.
+  stay remote. Pure `code` nodes with no retry override and `timeoutMs <= 250`
+  (matching the default budget and 250 ms remote heartbeat cancellation window)
+  attempt a single 15-second local activity (`flows-local-code-v1`) with a
+  250 ms permit wait and transparent remote fallback on contention. Unpaginated
+  read-only `http_request` nodes (`GET`/`HEAD`/`OPTIONS`, explicit
+  `sideEffects: "none"`, no retry override, no dedupe scope) attempt a single
+  30-second local activity (`flows-local-http-read-v1`) with transparent remote
+  fallback on transient/timeout errors so longer redirect/429 budgets remain
+  intact. Consecutive local activities checkpoint to a remote activity once a
+  workflow task accumulates 1 MiB of marker payloads (`flows-local-task-budget-v1`)
+  or immediately after an early `respond_to_webhook` so queries are never
+  blocked behind open workflow tasks. Writes always run remotely.
 * `flows-http` pools `reqwest::Client` instances per `(org_id, host,
-  sorted_pinned_addrs)` with a 30-second TTL, 32-entry per-org cap, and
-  256-entry global cap while still running fresh DNS + SSRF validation on every
-  hop and keeping TLS session resumption disabled.
+  ordered_pinned_addrs)` with a 30-second TTL, 32-entry per-org cap, and
+  256-entry global cap while preserving DNS resolver preference order, running
+  fresh DNS + SSRF validation on every hop, and keeping TLS session resumption
+  disabled.
 * Keep `flows-runtime-batch-v1`, `flows-bounded-local-reads-v1`,
-  `flows-default-local-reads-v1`, `flows-local-code-v1`, and
-  `flows-local-http-read-v1` until older histories drain. Replay recomputes
-  inline results and checks their size to decide whether to schedule blob
-  storage. Any change to inline `flows_data` behavior or
-  `DEFAULT_EXTERNALIZE_THRESHOLD_BYTES` requires a new Temporal patch ID and
-  must preserve the old behavior during replay.
+  `flows-default-local-reads-v1`, `flows-local-code-v1`,
+  `flows-local-http-read-v1`, and `flows-local-task-budget-v1` until older
+  histories drain. Replay recomputes inline results and checks their size to
+  decide whether to schedule blob storage. Any change to inline `flows_data`
+  behavior or `DEFAULT_EXTERNALIZE_THRESHOLD_BYTES` requires a new Temporal
+  patch ID and must preserve the old behavior during replay.
 * Upgrade bridge and activity workers together. New decisions and Action Ledger
   activity results carry public claims and a digest. Workers fetch the approved
   warrant with `GET /v1/actions/:id` before verification. The Action Ledger

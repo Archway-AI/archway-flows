@@ -345,6 +345,9 @@ impl FlowRunInput {
     }
 }
 
+const MAX_LOCAL_TASK_BYTES: usize = 1024 * 1024;
+const LOCAL_ACTIVITY_MARKER_OVERHEAD_BYTES: usize = 256;
+
 #[workflow]
 #[derive(Default)]
 pub struct FlowRun {
@@ -355,6 +358,8 @@ pub struct FlowRun {
     consent_withdrawn: bool,
     consent_cancel: Option<WorkflowCancellationToken>,
     webhook_response: Option<WebhookResponse>,
+    webhook_response_pending_commit: bool,
+    local_task_bytes: usize,
     events: wait::EventInbox,
     inboxes: BTreeMap<String, approval::Inbox>,
     approvals: BTreeMap<String, approval::ApprovedWarrant>,
@@ -365,6 +370,24 @@ pub struct FlowRun {
     http_key_scope: String,
     http_dedupe_run_scope: String,
     http_dedupe_deadline_ms: Option<i64>,
+}
+
+impl FlowRun {
+    pub(super) fn can_run_local_activity(&self) -> bool {
+        !self.webhook_response_pending_commit && self.local_task_bytes < MAX_LOCAL_TASK_BYTES
+    }
+
+    pub(super) fn record_local_activity_bytes(&mut self, payload_bytes: usize) {
+        self.local_task_bytes = self
+            .local_task_bytes
+            .saturating_add(payload_bytes)
+            .saturating_add(LOCAL_ACTIVITY_MARKER_OVERHEAD_BYTES);
+    }
+
+    pub(super) fn mark_workflow_task_yield(&mut self) {
+        self.local_task_bytes = 0;
+        self.webhook_response_pending_commit = false;
+    }
 }
 
 trait State {
@@ -1055,7 +1078,7 @@ async fn run_flow<W: State>(ctx: &mut WorkflowContext<W>) -> WorkflowResult<Valu
     }
     let mut result = json!({"status":"succeeded","output":output});
     if let Some(webhook_response) = ctx.state(|s| s.flow().webhook_response.clone()) {
-        result["webhookResponse"] = json!(webhook_response);
+        result["webhookResponse"] = json!(webhook::sanitize_webhook_response(webhook_response));
     }
     Ok(result)
 }

@@ -280,9 +280,12 @@ struct HopPoolKey {
 
 impl HopPoolKey {
     fn from_target(org_id: &str, target: &ValidatedTarget) -> Self {
-        let mut pinned_addrs = target.pinned_addrs.clone();
-        pinned_addrs.sort_unstable();
-        pinned_addrs.dedup();
+        let mut pinned_addrs = Vec::with_capacity(target.pinned_addrs.len());
+        for &addr in &target.pinned_addrs {
+            if !pinned_addrs.contains(&addr) {
+                pinned_addrs.push(addr);
+            }
+        }
         Self {
             org_id: org_id.to_owned(),
             host: target.host.clone(),
@@ -1829,6 +1832,27 @@ mod tests {
             .unwrap();
         assert_eq!(resp_rotated.body, Bytes::from_static(b"ok-b"));
         assert_eq!(hits_b.load(Ordering::Relaxed), 1);
+
+        let ordered = HopPoolKey::from_target(
+            "org-a",
+            &ValidatedTarget {
+                url: Url::parse("https://rr.example.test/").unwrap(),
+                host: "rr.example.test".into(),
+                port: 443,
+                pinned_addrs: vec![
+                    "93.184.216.35:443".parse().unwrap(),
+                    "93.184.216.34:443".parse().unwrap(),
+                    "93.184.216.35:443".parse().unwrap(),
+                ],
+            },
+        );
+        assert_eq!(
+            ordered.pinned_addrs,
+            vec![
+                "93.184.216.35:443".parse().unwrap(),
+                "93.184.216.34:443".parse().unwrap(),
+            ]
+        );
 
         server_a.abort();
         server_b.abort();
