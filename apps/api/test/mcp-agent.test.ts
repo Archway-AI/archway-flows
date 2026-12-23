@@ -806,10 +806,19 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
       },
     },
   });
-  let releaseCrossInst: () => void = () => {};
+  let releaseCrossInst: (() => void) | null = null;
+  let markWorkerCommitted: () => void = () => {};
+  const workerCommitted = new Promise<void>(resolve => {
+    markWorkerCommitted = resolve;
+  });
+  let crossRunRecordId = '';
+  const releaseBarrier = new Promise<void>(resolve => {
+    releaseCrossInst = resolve;
+  });
   nextSyncStatus = 'succeeded';
   nextSyncOutput = { wrongField: 'cross-inst-bad' };
   nextSyncError = async req => {
+    crossRunRecordId = req.runRecordId!;
     const p = `/internal/runs/${req.runRecordId}/steps`;
     const b = JSON.stringify({
       org_id: orgA,
@@ -826,15 +835,26 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
       headers: { 'content-type': 'application/json', 'x-archway-org-id': orgA, 'x-archway-internal-signature': s },
       body: b,
     });
-    await new Promise<void>(resolve => {
-      releaseCrossInst = resolve;
-    });
+    markWorkerCommitted();
+    await releaseBarrier;
   };
   const crossFirstPromise = rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
     name: 'archway_flows_trigger_run',
     arguments: { slug: 'lookup-order', payload: { orderId: 'ord_ci' }, mode: 'sync', idempotencyKey: 'idem_cross_inst_1' },
   });
-  await new Promise(resolve => setTimeout(resolve, 40));
+  await workerCommitted;
+  const getWhilePending = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+    name: 'archway_flows_get_run',
+    arguments: { runId: crossRunRecordId },
+  });
+  assert.equal(getWhilePending.body.result.structuredContent.run.status, 'running');
+  const waitWhilePending = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+    name: 'archway_flows_wait_run',
+    arguments: { runId: crossRunRecordId, timeoutMs: 120 },
+  });
+  assert.equal(waitWhilePending.body.result.structuredContent.completed, false);
+  assert.equal(waitWhilePending.body.result.structuredContent.timedOut, true);
+  assert.equal(waitWhilePending.body.result.structuredContent.run.status, 'running');
   const crossSecondPromise = Promise.resolve(
     secondInstanceApp.request('/v1/mcp/agent', {
       method: 'POST',
@@ -850,8 +870,12 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
       }),
     }),
   ).then(r => r.json() as Promise<any>);
-  await new Promise(resolve => setTimeout(resolve, 35));
-  releaseCrossInst();
+  const dupTimeoutCheck = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+    name: 'archway_flows_trigger_run',
+    arguments: { slug: 'lookup-order', payload: { orderId: 'ord_ci' }, mode: 'sync', waitTimeoutMs: 100, idempotencyKey: 'idem_cross_inst_1' },
+  });
+  assert.equal(dupTimeoutCheck.body.result.structuredContent.status, 'running');
+  releaseCrossInst!();
   const [crossFirst, crossSecond] = await Promise.all([crossFirstPromise, crossSecondPromise]);
   assert.equal(crossFirst.body.result.isError, true);
   assert.equal(crossSecond.result.isError, true);
@@ -1099,4 +1123,177 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
   assert.equal(slowStepsBody.result.structuredContent.completed, true);
   assert.ok(stepsElapsedMs < 260, `expected bounded step loading near 100ms, took ${stepsElapsedMs}ms`);
   assert.equal(stepQueryCount, 1);
+
+  let fallbackQueryCalled = false;
+  const expiredDirectMissPool = {
+    async connect() {
+      return {
+        release() {},
+        async query(sql: string) {
+          if (sql.includes('WHERE r.id=$1')) {
+            await new Promise(resolve => setTimeout(resolve, 120));
+            return { rows: [] };
+          }
+          if (sql.includes('WHERE r.run_id=$1')) {
+            fallbackQueryCalled = true;
+            return { rows: [{ id: 'r-temporal', org_id: orgA, flow_id: 'f1', flow_slug: 'agent-echo', flow_version_id: 'v1', workflow_id: 'wf-t', run_id: 'tr-lookup', status: 'running' }] };
+          }
+          return { rows: [] };
+        },
+      };
+    },
+  };
+  const expiredMissApp = createApp({
+    pool: expiredDirectMissPool as any,
+    internalAuthSecret: internalSecret,
+    ingressResolver: async () => null,
+    authResolver: createStaticTokenAuthResolver({
+      [tokViewerA]: { orgId: orgA, actorId: 'viewer-a', orgRole: 'viewer', scopes: ['flows:read'] },
+    }),
+    workflowStarter: {
+      async startWorkflow(req) {
+        return { workflowId: req.workflowId, runId: 'tr-lookup' };
+      },
+    },
+  });
+  const expiredMissRes = await expiredMissApp.request('/v1/mcp/agent', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${tokViewerA}`, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 13,
+      method: 'tools/call',
+      params: { name: 'archway_flows_wait_run', arguments: { runId: 'tr-lookup', timeoutMs: 100 } },
+    }),
+  });
+  const expiredMissBody = (await expiredMissRes.json()) as any;
+  assert.equal(expiredMissRes.status, 200);
+  assert.equal(expiredMissBody.result.isError, false);
+  assert.equal(expiredMissBody.result.structuredContent.timedOut, true);
+  assert.equal(fallbackQueryCalled, false);
+
+  let fakeNowSec = 1_700_000_000;
+  let storedRow: Record<string, unknown> | null = null;
+  let storedMarker: Record<string, unknown> | null = null;
+  let failOutputRejectedUpdate = true;
+  const persistFailPool = {
+    async connect() {
+      return {
+        release() {},
+        async query(sql: string, args: unknown[] = []) {
+          if (sql.includes('AS mcp_trigger_enabled')) {
+            return {
+              rows: [
+                {
+                  id: 'f-pf',
+                  slug: 'lookup-order',
+                  status: 'active',
+                  active_version_id: 'v-pf',
+                  definition_json: mcpToolDef,
+                  mcp_trigger_enabled: true,
+                },
+              ],
+            };
+          }
+          if (sql.startsWith('INSERT INTO fl_runs')) {
+            if (storedRow) return { rows: [] };
+            storedRow = {
+              id: args[0],
+              org_id: args[1],
+              flow_id: args[2],
+              flow_version_id: args[3],
+              workflow_id: args[4],
+              run_id: args[5],
+              status: 'pending',
+              flow_slug: 'lookup-order',
+            };
+            return { rows: [{ id: args[0] }] };
+          }
+          if (sql.includes('fl_consume_run_quota')) {
+            return { rows: [{ exceeded_metric: null }] };
+          }
+          if (sql.includes('INSERT INTO fl_state_kv') && args[1] === '_sync_output_validation') {
+            storedMarker = JSON.parse(String(args[3]));
+            return { rows: [] };
+          }
+          if (sql.includes('UPDATE fl_state_kv') && args[0] === '_sync_output_validation') {
+            storedMarker = { rejected: true };
+            return { rows: [] };
+          }
+          if (sql.includes('DELETE FROM fl_state_kv') && args[0] === '_sync_output_validation') {
+            storedMarker = null;
+            return { rows: [] };
+          }
+          if (sql.includes("error_summary='output_rejected'") && failOutputRejectedUpdate) {
+            throw new Error('simulated db failure persisting output_rejected');
+          }
+          if (sql.includes('FROM fl_runs r')) {
+            if (!storedRow) return { rows: [] };
+            return { rows: [{ ...storedRow, sync_validation_marker: storedMarker }] };
+          }
+          return { rows: [] };
+        },
+      };
+    },
+  };
+  const persistFailApp = createApp({
+    pool: persistFailPool as any,
+    nowSec: () => fakeNowSec,
+    internalAuthSecret: internalSecret,
+    ingressResolver: async () => null,
+    authResolver: createStaticTokenAuthResolver({
+      [tokEditorA]: { orgId: orgA, actorId: 'editor-a', orgRole: 'editor', scopes: ['flows:read', 'flows:write'] },
+    }),
+    workflowStarter: {
+      async startWorkflow(req) {
+        return { workflowId: req.workflowId, runId: 'tr-pf' };
+      },
+      async startSyncWebhook() {
+        if (storedRow) {
+          storedRow.status = 'succeeded';
+          storedRow.run_id = 'tr-pf';
+        }
+        return { status: 200, headers: {}, body: { wrong: true }, output: { wrong: true }, runId: 'tr-pf', runStatus: 'succeeded' };
+      },
+    },
+  });
+  const pfFirstRes = await persistFailApp.request('/v1/mcp/agent', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${tokEditorA}`, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 90,
+      method: 'tools/call',
+      params: { name: 'archway_flows_trigger_run', arguments: { slug: 'lookup-order', payload: { orderId: 'o1' }, mode: 'sync', idempotencyKey: 'pf_1' } },
+    }),
+  });
+  const pfFirst = (await pfFirstRes.json()) as any;
+  assert.equal(pfFirst.result.isError, true);
+  assert.equal(pfFirst.result.structuredContent.error, 'run_persistence_failed');
+  const pfRetryRes = await persistFailApp.request('/v1/mcp/agent', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${tokEditorA}`, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 91,
+      method: 'tools/call',
+      params: { name: 'archway_flows_trigger_run', arguments: { slug: 'lookup-order', payload: { orderId: 'o1' }, mode: 'sync', idempotencyKey: 'pf_1' } },
+    }),
+  });
+  const pfRetry = (await pfRetryRes.json()) as any;
+  assert.equal(pfRetry.result.isError, true);
+  assert.equal(pfRetry.result.structuredContent.status, 'failed');
+  fakeNowSec += 120;
+  const pfAfterExpiryRes = await persistFailApp.request('/v1/mcp/agent', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${tokEditorA}`, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 92,
+      method: 'tools/call',
+      params: { name: 'archway_flows_get_run', arguments: { runId: 'tr-pf' } },
+    }),
+  });
+  const pfAfterExpiry = (await pfAfterExpiryRes.json()) as any;
+  assert.equal(pfAfterExpiry.result.structuredContent.run.status, 'failed');
 });
