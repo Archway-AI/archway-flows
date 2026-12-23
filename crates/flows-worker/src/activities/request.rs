@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use temporalio_sdk::activities::ActivityError;
 
-use super::{data_error, failure, failure_with_message, hydrate};
+use super::{data_error, failure, hydrate};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct HttpInput {
@@ -40,9 +40,6 @@ pub struct HttpInput {
 }
 
 fn http_error(error: HttpError) -> ActivityError {
-    if error == HttpError::ConnectSecretBrokerUnsupported {
-        return failure_with_message(error.code(), error.to_string(), true);
-    }
     let permanent = !matches!(
         error,
         HttpError::Timeout
@@ -213,7 +210,6 @@ mod tests {
             (HttpError::TooManyRedirects, true),
             (HttpError::ResponseTooLarge, true),
             (HttpError::SecretResolutionFailed, true),
-            (HttpError::ConnectSecretBrokerUnsupported, true),
             (HttpError::InvalidConfig, true),
             (HttpError::PaginationError, true),
             (HttpError::IdempotencyWindowExceeded, true),
@@ -227,12 +223,6 @@ mod tests {
             };
             assert_eq!(failure.type_name(), Some(error.code()));
             assert_eq!(failure.is_non_retryable(), permanent);
-            if error == HttpError::ConnectSecretBrokerUnsupported {
-                let message = failure.to_string();
-                assert!(message.contains("/api/credentials/resolve"));
-                assert!(message.contains("env:"));
-                assert!(message.contains("MCP"));
-            }
         }
     }
 

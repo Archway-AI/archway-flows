@@ -77,15 +77,31 @@ function makeHandlers(auth: ConsoleAuthSuccess, overrides: Partial<ControlPlaneM
     async listRuns(_orgId, args) { return { ok: true, limit: args.limit ?? 50, runs: [] }; },
     async getRun(_orgId, args) { return { ok: true, runId: args.runId }; },
     async waitRun(_orgId, args) { return { ok: true, runId: args.runId, completed: true }; },
+    async mintTriggerToken(_orgId, args) {
+      const prefix = args.kind === 'webhook' ? 'flw' : args.kind === 'form' ? 'flf' : 'flc';
+      return { ok: true, kind: args.kind, flowSlug: args.slug, token: `${prefix}_${'A'.repeat(32)}`, ingressPath: `/v1/ingress/${args.kind}/${prefix}_${'A'.repeat(32)}` };
+    },
+    async replayRun(_orgId, args) { return { ok: true, runId: 'run_replayed', workflowId: 'wf_replayed', fromNodeId: args.fromNodeId, overridePolicy: args.overridePolicy === true }; },
+    async resumeRun(_orgId, args) { return { ok: true, runId: args.runId, kind: 'event', eventName: args.eventName }; },
+    async stateKv(_orgId, args) { return { ok: true, op: args.op, namespace: args.namespace, ...(args.key ? { key: args.key } : {}) }; },
+    async emitEvent(_orgId, args) { return { ok: true, status: 'accepted', eventName: args.eventName, eventId: args.eventId }; },
+    async opsStatus(orgId) { return { ok: true, orgId, pendingApprovalCount: 0, recentFailureCount: 0, registeredCallbackCount: 0 }; },
+    async manageCallbacks(_orgId, args) {
+      if (args.op === 'register') {
+        return { ok: true, op: 'register', callback: { id: args.id ?? 'cb_1', url: args.url, events: args.events }, signingSecret: `flcb_${'B'.repeat(32)}` };
+      }
+      if (args.op === 'delete') return { ok: true, op: 'delete', id: args.id, deleted: true };
+      return { ok: true, op: 'list', count: 0, callbacks: [] };
+    },
     ...overrides,
   };
 }
 
-test('CONTROL_PLANE_MCP_TOOLS defines 14 sorted valid tools with pinned digests', () => {
-  assert.equal(CONTROL_PLANE_MCP_TOOLS.length, 14);
+test('CONTROL_PLANE_MCP_TOOLS defines 21 sorted valid tools with pinned digests', () => {
+  assert.equal(CONTROL_PLANE_MCP_TOOLS.length, 21);
   const names = CONTROL_PLANE_MCP_TOOLS.map(t => t.name);
   assert.deepEqual(names, [...names].sort());
-  assert.equal(new Set(names).size, 14);
+  assert.equal(new Set(names).size, 21);
   for (const tool of CONTROL_PLANE_MCP_TOOLS) {
     assert.ok(tool.name.startsWith(CONTROL_PLANE_TOOL_PREFIX));
     assert.equal(validateJsonSchema(tool.inputSchema), true);
@@ -110,14 +126,14 @@ test('handleControlPlaneMcpJsonRpc enforces JSON-RPC, RBAC, confirm gates, and s
   assert.equal((await call('tools/call', { name: 'archway_flows_list', _meta: 'bad' })).error.code, -32602);
 
   const listed = await call('tools/list');
-  assert.equal(listed.result.tools.length, 14);
+  assert.equal(listed.result.tools.length, 21);
   assert.match(listed.result._meta.connectorDigest, /^sha256:[a-f0-9]{64}$/);
 
   const noScopeHandlers = makeHandlers(makeAuth({ orgRole: 'viewer', scopes: [] }));
   assert.equal((await call('tools/list', undefined, noScopeHandlers)).error.code, -32003);
 
   const firstPartyViewer = makeHandlers(makeAuth({ orgRole: 'viewer', scopes: [], firstPartyProfileSession: true }));
-  assert.equal((await call('tools/list', undefined, firstPartyViewer)).result.tools.length, 14);
+  assert.equal((await call('tools/list', undefined, firstPartyViewer)).result.tools.length, 21);
 
   const viewerHandlers = makeHandlers(makeAuth({ orgRole: 'viewer', scopes: ['flows:read'] }));
   assert.equal((await call('tools/call', { name: 'archway_flows_list', arguments: {} }, viewerHandlers)).result.isError, false);
@@ -230,7 +246,7 @@ test('handleAgentMcpJsonRpc blocks archway_flows_ shadowing and supports async a
   assert.equal((await call('initialize')).result.serverInfo.name, 'archway-flows-agent');
   const listed = await call('tools/list');
   const names = listed.result.tools.map((t: any) => t.name);
-  assert.equal(names.length, 15);
+  assert.equal(names.length, 22);
   assert.ok(names.includes('lookup_order'));
   assert.ok(names.includes('archway_flows_publish'));
   assert.ok(!names.includes('archway_flows_shadow'));
@@ -417,4 +433,85 @@ test('handleAgentMcpJsonRpc blocks archway_flows_ shadowing and supports async a
   );
   const deepAgentTool = deepAgentList.result.tools.find((t: any) => t.name === 'deep_flow');
   assert.equal(validateJsonSchema(deepAgentTool.outputSchema), true);
+});
+
+test('operational control-plane MCP tools enforce RBAC, confirm gates, op params, namespaces, and minted secret guards', async () => {
+  const adminHandlers = makeHandlers(makeAuth({ orgRole: 'admin', scopes: ['flows:read', 'flows:write'] }));
+  const editorHandlers = makeHandlers(makeAuth({ orgRole: 'editor', scopes: ['flows:read', 'flows:write'] }));
+  const viewerHandlers = makeHandlers(makeAuth({ orgRole: 'viewer', scopes: ['flows:read'] }));
+  const call = async (name: string, args: Record<string, unknown>, handlers = adminHandlers): Promise<any> =>
+    handleControlPlaneMcpJsonRpc(
+      { jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name, arguments: args } },
+      handlers,
+    );
+
+  assert.equal((await call('archway_flows_ops_status', {}, viewerHandlers)).result.isError, false);
+  assert.equal((await call('archway_flows_manage_callbacks', { op: 'list' }, viewerHandlers)).result.isError, false);
+  assert.equal((await call('archway_flows_manage_callbacks', { op: 'list', url: 'https://hooks.example.com/cb' }, viewerHandlers)).error.code, -32602);
+  assert.equal((await call('archway_flows_manage_callbacks', { op: 'register', url: 'https://hooks.example.com/cb', events: ['run.completed'], confirm: true }, editorHandlers)).error.code, -32003);
+  assert.equal((await call('archway_flows_manage_callbacks', { op: 'register', url: 'https://hooks.example.com/cb', events: ['run.completed'] }, adminHandlers)).error.code, -32602);
+  assert.equal((await call('archway_flows_manage_callbacks', { op: 'delete', id: 'cb_1', url: 'https://hooks.example.com/cb', confirm: true }, adminHandlers)).error.code, -32602);
+  assert.equal((await call('archway_flows_manage_callbacks', { op: 'delete', id: 'cb_1', confirm: false }, adminHandlers)).error.code, -32602);
+  const regOk = await call('archway_flows_manage_callbacks', { op: 'register', url: 'https://hooks.example.com/cb', events: ['run.completed'], confirm: true }, adminHandlers);
+  assert.equal(regOk.result.isError, false);
+  assert.match(regOk.result.structuredContent.signingSecret, /^flcb_[A-Za-z0-9_-]{32}$/);
+  assert.equal((await call('archway_flows_manage_callbacks', { op: 'delete', id: 'cb_1', confirm: true }, adminHandlers)).result.isError, false);
+
+  assert.equal((await call('archway_flows_mint_trigger_token', { slug: 'demo-flow', kind: 'webhook', confirm: true }, editorHandlers)).error.code, -32003);
+  assert.equal((await call('archway_flows_mint_trigger_token', { slug: 'demo-flow', kind: 'webhook', confirm: false }, adminHandlers)).error.code, -32602);
+  for (const kind of ['webhook', 'form', 'chat'] as const) {
+    const minted = await call('archway_flows_mint_trigger_token', { slug: 'demo-flow', kind, confirm: true }, adminHandlers);
+    assert.equal(minted.result.isError, false);
+    assert.match(minted.result.structuredContent.token, /^fl[wfc]_[A-Za-z0-9_-]{32}$/);
+  }
+
+  assert.equal((await call('archway_flows_emit_event', { eventName: 'crm_deal_won', eventId: 'evt_12345678', payload: {}, confirm: true }, editorHandlers)).error.code, -32003);
+  assert.equal((await call('archway_flows_emit_event', { eventName: 'crm_deal_won', eventId: 'evt_12345678', payload: {} }, adminHandlers)).error.code, -32602);
+  assert.equal((await call('archway_flows_emit_event', { eventName: 'crm_deal_won', eventId: 'evt_12345678', payload: {}, confirm: true }, adminHandlers)).result.isError, false);
+  assert.equal((await call('archway_flows_emit_event', { eventName: 'a', eventId: 'evt_12345678', payload: {}, confirm: true }, adminHandlers)).result.isError, false);
+  assert.equal((await call('archway_flows_emit_event', { eventName: `a${'b'.repeat(127)}`, eventId: 'evt_12345678', payload: {}, confirm: true }, adminHandlers)).result.isError, false);
+  assert.equal((await call('archway_flows_emit_event', { eventName: 'crm.deal_won', eventId: 'evt_12345678', payload: {}, confirm: true }, adminHandlers)).error.code, -32602);
+  assert.equal((await call('archway_flows_emit_event', { eventName: 'crm-deal-won', eventId: 'evt_12345678', payload: {}, confirm: true }, adminHandlers)).error.code, -32602);
+
+  assert.equal((await call('archway_flows_replay_run', { runId: 'run_1', fromNodeId: 'step_1', confirm: true }, editorHandlers)).error.code, -32003);
+  assert.equal((await call('archway_flows_replay_run', { runId: 'run_1', fromNodeId: 'step_1', confirm: false }, adminHandlers)).error.code, -32602);
+  assert.equal((await call('archway_flows_replay_run', { runId: 'run_1', fromNodeId: 'step_1', idempotencyKey: 'replay_k1', confirm: true }, adminHandlers)).result.isError, false);
+
+  assert.equal((await call('archway_flows_resume_run', { runId: 'run_1', eventName: 'order_confirmed', payload: { ok: true } }, editorHandlers)).error.code, -32003);
+  assert.equal((await call('archway_flows_resume_run', { runId: 'run_1', eventName: 'order_confirmed', payload: { ok: true } }, adminHandlers)).result.isError, false);
+  assert.equal((await call('archway_flows_resume_run', { runId: 'run_1', eventName: 'WarehouseAck', payload: { ok: true } }, adminHandlers)).result.isError, false);
+  assert.equal((await call('archway_flows_resume_run', { runId: 'run_1', eventName: 'ops:ack:1', payload: { ok: true } }, adminHandlers)).result.isError, false);
+  assert.equal((await call('archway_flows_resume_run', { runId: 'run_1', eventName: 'a', payload: { ok: true } }, adminHandlers)).result.isError, false);
+  assert.equal((await call('archway_flows_resume_run', { runId: 'run_1', eventName: 'a'.repeat(128), payload: { ok: true } }, adminHandlers)).result.isError, false);
+  assert.equal((await call('archway_flows_resume_run', { runId: 'run_1', eventName: 'bad..name', payload: { ok: true } }, adminHandlers)).error.code, -32602);
+
+  assert.equal((await call('archway_flows_state_kv', { op: 'list', namespace: 'poll_cursor' }, viewerHandlers)).error.code, -32602);
+  assert.equal((await call('archway_flows_state_kv', { op: 'list', namespace: '_agent_callbacks' }, adminHandlers)).error.code, -32602);
+  assert.equal((await call('archway_flows_state_kv', { op: 'list', namespace: 'agent:crm', key: 'bad' }, viewerHandlers)).error.code, -32602);
+  assert.equal((await call('archway_flows_state_kv', { op: 'list', namespace: 'agent:crm', cursor: 'k_010', limit: 25 }, viewerHandlers)).result.isError, false);
+  assert.equal((await call('archway_flows_state_kv', { op: 'get', namespace: 'agent:crm', key: 'cursor', ttlSeconds: 60 }, viewerHandlers)).error.code, -32602);
+  assert.equal((await call('archway_flows_state_kv', { op: 'get', namespace: 'agent:crm', key: 'cursor', cursor: 'k_1' }, viewerHandlers)).error.code, -32602);
+  assert.equal((await call('archway_flows_state_kv', { op: 'set', namespace: 'agent:crm', key: 'cursor', value: { n: 1 }, limit: 10 }, editorHandlers)).error.code, -32602);
+  assert.equal((await call('archway_flows_state_kv', { op: 'set', namespace: 'agent:crm', key: 'cursor', value: { n: 1 }, cursor: 'k_1' }, editorHandlers)).error.code, -32602);
+  assert.equal((await call('archway_flows_state_kv', { op: 'get', namespace: 'agent:crm', key: 'cursor' }, viewerHandlers)).result.isError, false);
+  assert.equal((await call('archway_flows_state_kv', { op: 'set', namespace: 'agent:crm', key: 'cursor', value: { n: 1 } }, viewerHandlers)).error.code, -32003);
+  assert.equal((await call('archway_flows_state_kv', { op: 'set', namespace: 'agent:crm', key: 'cursor', value: { n: 1 } }, editorHandlers)).result.isError, false);
+  assert.equal((await call('archway_flows_state_kv', { op: 'delete', namespace: 'agent:crm', key: 'cursor' }, editorHandlers)).result.isError, false);
+
+  const leakyMintHandlers = makeHandlers(makeAuth({ orgRole: 'admin' }), {
+    async mintTriggerToken() { return { ok: true, token: ['sk', 'live', '123456789012345678901234'].join('_') }; },
+    async manageCallbacks(_orgId, args) {
+      if (args.op === 'list') return { ok: true, op: 'list', signingSecret: `flcb_${'C'.repeat(32)}` };
+      return { ok: true, op: 'register', signingSecret: ['ghp', '123456789012345678901234567890123456'].join('_') };
+    },
+  });
+  const badMint = await call('archway_flows_mint_trigger_token', { slug: 'demo-flow', kind: 'webhook', confirm: true }, leakyMintHandlers);
+  assert.equal(badMint.result.isError, true);
+  assert.doesNotMatch(JSON.stringify(badMint), /sk_live_/);
+  const badCbReg = await call('archway_flows_manage_callbacks', { op: 'register', url: 'https://hooks.example.com/cb', events: ['run.completed'], confirm: true }, leakyMintHandlers);
+  assert.equal(badCbReg.result.isError, true);
+  assert.doesNotMatch(JSON.stringify(badCbReg), /ghp_/);
+  const badCbList = await call('archway_flows_manage_callbacks', { op: 'list' }, leakyMintHandlers);
+  assert.equal(badCbList.result.isError, true);
+  assert.doesNotMatch(JSON.stringify(badCbList), /flcb_/);
 });

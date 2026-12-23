@@ -30,15 +30,18 @@ export async function withOrgTx<T>(pool: Pool, orgId: string, fn: (client: OrgSc
 }
 
 export async function applyControlPlaneSchema(adminPool: Pool, options: { appRole?: string; appPassword: string }): Promise<void> {
-  const [schema, runtime, phase4, quotaRpcs, setup] = await Promise.all([
+  const [schema, runtime, phase4, quotaRpcs, quotaReapIds, callbackIndexes, setup] = await Promise.all([
     readFile(new URL('../../../sql/0001_init.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/0002_phase1_runtime.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/0003_phase4_quotas_audit.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/0004_perf_quota_rpcs.sql', import.meta.url), 'utf8'),
+    readFile(new URL('../../../sql/0005_agent_ops_quota_reap_ids.sql', import.meta.url), 'utf8'),
+    readFile(new URL('../../../sql/0006_agent_callback_indexes.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/setup-app-role.sql', import.meta.url), 'utf8'),
   ]);
   const client = await adminPool.connect();
   let rollbackError: Error | undefined;
+  let releaseError: Error | undefined;
   try {
     await client.query('BEGIN');
     await client.query("SELECT pg_advisory_xact_lock(hashtextextended('archway-flows:schema-bootstrap', 0))");
@@ -46,14 +49,63 @@ export async function applyControlPlaneSchema(adminPool: Pool, options: { appRol
     await client.query(runtime);
     await client.query(phase4);
     await client.query(quotaRpcs);
+    await client.query(quotaReapIds);
     await client.query("SELECT set_config('flows.app_role', $1, true), set_config('flows.app_password', $2, true)", [options.appRole ?? 'flows_app', options.appPassword]);
     await client.query(setup);
     await client.query('COMMIT');
   } catch (error) {
     try { await client.query('ROLLBACK'); } catch (failure) { rollbackError = failure instanceof Error ? failure : new Error(String(failure)); }
-    throw error;
-  } finally {
     client.release(rollbackError);
+    throw error;
+  }
+  const indexStatements = callbackIndexes
+    .split(';')
+    .map(stmt => stmt.trim())
+    .filter(stmt => stmt.length > 0);
+  let locked = false;
+  try {
+    await client.query("SELECT pg_advisory_lock(hashtextextended('archway-flows:schema-bootstrap-concurrent', 0))");
+    locked = true;
+    for (const stmt of indexStatements) {
+      const match = /^CREATE\s+INDEX\s+CONCURRENTLY\s+IF\s+NOT\s+EXISTS\s+([a-z_][a-z0-9_]*)\b/i.exec(stmt);
+      const indexName = match?.[1];
+      if (indexName) {
+        const pre = await client.query<{ indisvalid: boolean }>(
+          `SELECT i.indisvalid
+           FROM pg_catalog.pg_class c
+           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+           JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
+           WHERE n.nspname = 'public' AND c.relname = $1`,
+          [indexName],
+        );
+        if (pre.rows.length > 0 && pre.rows.some(r => r.indisvalid === false)) {
+          await client.query(`DROP INDEX CONCURRENTLY IF EXISTS public."${indexName}"`);
+        }
+      }
+      await client.query(stmt);
+      if (indexName) {
+        const post = await client.query<{ indisvalid: boolean }>(
+          `SELECT i.indisvalid
+           FROM pg_catalog.pg_class c
+           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+           JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
+           WHERE n.nspname = 'public' AND c.relname = $1`,
+          [indexName],
+        );
+        if (post.rows.length !== 1 || post.rows[0]?.indisvalid !== true) {
+          throw new Error(`Concurrent index ${indexName} missing or invalid after creation`);
+        }
+      }
+    }
+  } finally {
+    if (locked) {
+      try {
+        await client.query("SELECT pg_advisory_unlock(hashtextextended('archway-flows:schema-bootstrap-concurrent', 0))");
+      } catch (failure) {
+        releaseError = failure instanceof Error ? failure : new Error(String(failure));
+      }
+    }
+    client.release(releaseError);
   }
 }
 

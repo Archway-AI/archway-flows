@@ -512,10 +512,12 @@ impl HttpClient {
                 )
                 .await
                 .map_err(|_| HttpError::Timeout)?
-                .map_err(|err| match err {
-                    HttpError::SecretResolutionUnavailable
-                    | HttpError::ConnectSecretBrokerUnsupported => err,
-                    _ => HttpError::SecretResolutionFailed,
+                .map_err(|err| {
+                    if err == HttpError::SecretResolutionUnavailable {
+                        err
+                    } else {
+                        HttpError::SecretResolutionFailed
+                    }
                 })?;
                 if secret.0.is_empty() {
                     return Err(HttpError::SecretResolutionFailed);

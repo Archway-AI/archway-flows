@@ -255,15 +255,7 @@ pub struct StepBatch {
 }
 
 fn failure(code: &'static str, permanent: bool) -> ActivityError {
-    failure_with_message(code, code, permanent)
-}
-
-fn failure_with_message(
-    code: &'static str,
-    message: impl Into<String>,
-    permanent: bool,
-) -> ActivityError {
-    ApplicationFailure::builder(message.into())
+    ApplicationFailure::builder(code)
         .type_name(code.to_owned())
         .non_retryable(permanent)
         .build()

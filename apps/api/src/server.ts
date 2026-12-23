@@ -1,5 +1,6 @@
 import { serve } from '@hono/node-server';
 import { createPool, assertNonPrivilegedRuntimeRole } from '@archwayai/flows-db';
+import { parseCallbackEncryptionKeyringEnv } from './agent-callbacks.js';
 import {
   createApp,
   createConsoleJwtAuthResolver,
@@ -28,6 +29,14 @@ const consoleFirstPartyClientIds = process.env.ARCHWAY_CONSOLE_FIRST_PARTY_CLIEN
 const ingressSecret = process.env.ARCHWAY_FLOWS_WEBHOOK_SECRET;
 const ledgerSecret = process.env.ARCHWAY_FLOWS_LEDGER_WEBHOOK_SECRET;
 const internalSecret = process.env.ARCHWAY_FLOWS_INTERNAL_SECRET;
+const previousInternalAuthSecrets = process.env.ARCHWAY_FLOWS_INTERNAL_SECRET_PREVIOUS
+  ?.split(',')
+  .map(v => v.trim())
+  .filter(Boolean);
+const callbackEncryptionKeyring = parseCallbackEncryptionKeyringEnv(
+  process.env.ARCHWAY_FLOWS_CALLBACK_ENCRYPTION_KEYS,
+  process.env.ARCHWAY_FLOWS_CALLBACK_ENCRYPTION_KEY_ID,
+);
 const humanInputTokenSecret = process.env.ARCHWAY_FLOWS_HUMAN_INPUT_TOKEN_SECRET?.trim() || undefined;
 
 const hasStatic = Boolean(token && orgId);
@@ -108,6 +117,8 @@ const resolveWebhookSecret = (ref: string): string | null => {
 const publicBaseUrl = process.env.ARCHWAY_FLOWS_PUBLIC_URL?.trim() || consoleResourceUri || undefined;
 const blobDir = process.env.ARCHWAY_FLOWS_BLOB_DIR?.trim();
 const blobStore = blobDir ? new LocalDiskBlobStore(blobDir) : undefined;
+const shutdownController = new AbortController();
+let drainCallbacks: (timeoutMs?: number) => Promise<boolean> = async () => true;
 const app = createApp({
   pool,
   ingressRateLimiter,
@@ -121,11 +132,46 @@ const app = createApp({
     ? { ledgerWebhookResolver: (slug: string) => (slug === ingressSlug ? { orgId, webhookSecret: ledgerSecret } : null) }
     : {}),
   internalAuthSecret: internalSecret,
+  ...(previousInternalAuthSecrets?.length ? { previousInternalAuthSecrets } : {}),
+  ...(callbackEncryptionKeyring ? { callbackEncryptionKeyring } : {}),
   ...(humanInputTokenSecret ? { humanInputTokenSecret } : {}),
+  shutdownSignal: shutdownController.signal,
+  onReady: (controls) => { drainCallbacks = controls.drainCallbacks; },
+  onCallbackError: (error, context) => {
+    const message = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`${JSON.stringify({ level: 'error', component: 'agent_callbacks', context, error: message })}\n`);
+  },
   workflowStarter: bridgeUrl
     ? new HttpWorkflowStarter({ url: bridgeUrl, authSecret: bridgeSecret })
     : { async startWorkflow() { throw new Error('Workflow starter is not configured'); } },
 });
 const port = Number(process.env.PORT ?? 3000);
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid PORT');
-serve({ fetch: app.fetch, port, hostname: process.env.HOST ?? '127.0.0.1' });
+const server = serve({ fetch: app.fetch, port, hostname: process.env.HOST ?? '127.0.0.1' });
+let shuttingDown = false;
+const handleShutdown = () => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  shutdownController.abort();
+  const forceExit = setTimeout(() => { process.exit(1); }, 18_000);
+  forceExit.unref?.();
+  const closeHttp = new Promise<boolean>((resolve) => {
+    server.close((closeErr) => resolve(!closeErr));
+  });
+  void (async () => {
+    const [httpClosed, callbacksDrained] = await Promise.all([
+      closeHttp.catch(() => false),
+      drainCallbacks(13_000).catch(() => false),
+    ]);
+    let exitCode = httpClosed && callbacksDrained ? 0 : 1;
+    try {
+      await pool.end();
+    } catch {
+      exitCode = 1;
+    }
+    process.exit(exitCode);
+  })();
+};
+for (const sig of ['SIGTERM', 'SIGINT'] as const) {
+  process.once(sig, handleShutdown);
+}

@@ -9,8 +9,8 @@ Use this skill to operate Archway Flows either through a direct MCP connection o
 
 ## Endpoints
 
-- `POST /v1/mcp/agent` exposes all 14 `archway_flows_*` control plane tools alongside every published `mcp_tool` flow in the organization.
-- `POST /v1/mcp/control-plane` exposes only the 14 `archway_flows_*` control plane tools.
+- `POST /v1/mcp/agent` exposes all 21 `archway_flows_*` control plane tools alongside every published `mcp_tool` flow in the organization.
+- `POST /v1/mcp/control-plane` exposes only the 21 `archway_flows_*` control plane tools.
 - `POST /v1/mcp` exposes only published `mcp_tool` flows for the organization.
 
 Each endpoint requires an `Authorization: Bearer <token>` header and returns JSON-RPC 2.0 responses with `connect-tool-digest/v1` digests.
@@ -23,6 +23,16 @@ Each endpoint requires an `Authorization: Bearer <token>` header and returns JSO
 4. Call `archway_flows_save_draft` to create a draft or append a validated version, and record the returned `flowVersionId`. Set `createOnly: true` when creating a new slug so existing flows are not overwritten.
 5. Call `archway_flows_test_step` and `archway_flows_simulate` with that exact `flowVersionId` so you test the new draft rather than an earlier active version. Both execute with zero external writes.
 6. Call `archway_flows_publish` with the exact `slug`, that same tested `flowVersionId`, and `confirm: true`. Only `owner` and `admin` principals with `flows:write` can publish.
+
+## Operations, events, state, and wakeup callbacks
+
+- Call `archway_flows_ops_status` to inspect organization quotas, daily and monthly usage meters, active runs, pending `waiting_approval` runs, and recent failures before launching batch operations.
+- Call `archway_flows_mint_trigger_token` with `kind: "webhook" | "form" | "chat"` and `confirm: true` to mint or rotate ingress tokens and obtain the signed ingress path.
+- Call `archway_flows_emit_event` with `confirm: true` to trigger active `connections_event` flows with a deduplicated `eventId`.
+- Call `archway_flows_replay_run` with `fromNodeId` and `confirm: true` to replay a historical run safely. Non-idempotent downstream actions fail closed unless `overridePolicy: true` is passed by an owner or admin.
+- Call `archway_flows_resume_run` to deliver a `hold_until` or human-input event signal to a paused run. This tool never accepts Action Ledger approval warrant decisions.
+- Call `archway_flows_state_kv` to read, write, list, or delete durable secret-free JSON state under `agent:*` namespaces across runs with optional TTL expiration.
+- Call `archway_flows_manage_callbacks` (or `GET/POST/DELETE /v1/agent-callbacks`) to subscribe an HTTPS public endpoint to HMAC-SHA256 signed `run.completed`, `run.failed`, and `run.waiting_approval` wakeups. Verify incoming `X-Archway-Signature: t=<unix>,v1=<hex>` headers against the one-time `signingSecret`.
 
 ## Sync and async execution handoff
 

@@ -331,56 +331,6 @@ fn exhausted_secret_resolution_unavailable_preserves_retryable_code() {
 }
 
 #[test]
-fn connect_secret_broker_unsupported_preserves_non_retryable_code() {
-    use temporalio_common::{
-        data_converters::{
-            ActivityExecutionDecodeHint, DataConverter, SerializationContextData,
-            WorkflowSerializationContext,
-        },
-        protos::temporal::api::failure::v1::{
-            ActivityFailureInfo, ApplicationFailureInfo, Failure, failure::FailureInfo,
-        },
-    };
-
-    let cause = Failure {
-        message: "configured Connect host does not expose /api/credentials/resolve".into(),
-        failure_info: Some(FailureInfo::ApplicationFailureInfo(
-            ApplicationFailureInfo {
-                r#type: "CONNECT_SECRET_BROKER_UNSUPPORTED".into(),
-                non_retryable: true,
-                ..Default::default()
-            },
-        )),
-        ..Default::default()
-    };
-    let failure = Failure {
-        message: "activity failed".into(),
-        failure_info: Some(FailureInfo::ActivityFailureInfo(ActivityFailureInfo {
-            ..Default::default()
-        })),
-        cause: Some(Box::new(cause)),
-        ..Default::default()
-    };
-    let err = DataConverter::default()
-        .to_error(
-            &SerializationContextData::Workflow(WorkflowSerializationContext::new()),
-            failure,
-            ActivityExecutionDecodeHint::new(false),
-        )
-        .unwrap();
-    let input = serde_json::from_value::<FlowRunInput>(json!({
-        "org_id": "org", "flow_slug": "f", "flow_version_id": "v1",
-        "run_record_id": "r1", "definition": {}, "trigger_event": {}
-    }))
-    .unwrap();
-    let mut step = Step::new(&input, "http1", WorkflowCancellationToken::new());
-    assert_eq!(
-        step.activity_error(err),
-        "CONNECT_SECRET_BROKER_UNSUPPORTED"
-    );
-}
-
-#[test]
 fn default_local_timeout_caps_unset_timeout_while_respecting_explicit_long_timeouts() {
     let base = |timeout_sec: Option<u64>| {
         serde_json::from_value::<FlowRunInput>(json!({

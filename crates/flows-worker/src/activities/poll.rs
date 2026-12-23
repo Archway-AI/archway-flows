@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use temporalio_sdk::activities::ActivityError;
 
-use super::{FlowActivities, connect_error, failure, failure_with_message, http_connector_key};
+use super::{FlowActivities, connect_error, failure, http_connector_key};
 use crate::control_plane::{ControlPlaneError, sanitize_output};
 
 const DEFAULT_MAX_ITEMS: usize = 50;
@@ -134,9 +134,6 @@ fn map_control_plane_error(
 }
 
 fn map_http_error(error: HttpError) -> ActivityError {
-    if error == HttpError::ConnectSecretBrokerUnsupported {
-        return failure_with_message(error.code(), error.to_string(), true);
-    }
     let permanent = !matches!(
         error,
         HttpError::Timeout

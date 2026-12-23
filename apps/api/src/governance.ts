@@ -284,6 +284,7 @@ export interface BatchQuotaResult {
   readonly admittedCount: number;
   readonly chargedCount: number;
   readonly exceeded: QuotaExceededError | null;
+  readonly reapedRunIds: string[];
 }
 
 export async function chargeRunMetersLocked(
@@ -305,20 +306,20 @@ export async function chargeRunMetersLocked(
   );
 }
 
-export async function reapStalePendingRuns(
+export async function reapStalePendingRunsReturningIds(
   client: PoolClient,
   orgId: string,
   nowSec: number,
   stalePendingSec = 300,
   excludeIds: readonly string[] = [],
   onlyWorkflowIds?: readonly string[],
-): Promise<number> {
-  if (onlyWorkflowIds !== undefined && onlyWorkflowIds.length === 0) return 0;
+): Promise<string[]> {
+  if (onlyWorkflowIds !== undefined && onlyWorkflowIds.length === 0) return [];
   const scopedFilter = onlyWorkflowIds !== undefined ? '\n           AND workflow_id = ANY($5::text[])' : '';
   const params: unknown[] = onlyWorkflowIds !== undefined
     ? [orgId, nowSec, stalePendingSec, excludeIds, onlyWorkflowIds]
     : [orgId, nowSec, stalePendingSec, excludeIds];
-  const reaped = await client.query(
+  const reaped = await client.query<{ id: string }>(
     `UPDATE fl_runs
      SET status='timed_out', finished_at=now(), lease_expires_at=NULL,
          error_summary=COALESCE(error_summary, 'Reaped stale pending run')
@@ -329,17 +330,34 @@ export async function reapStalePendingRuns(
            AND status='pending'
            AND run_id LIKE 'pending:%'
            AND started_at <= to_timestamp($2::double precision - $3::double precision)
-           AND (
-             error_summary='uncertain_start'
-             OR COALESCE(lease_expires_at, started_at + interval '60 seconds') <= to_timestamp($2::double precision)
-           )
+           AND COALESCE(lease_expires_at, started_at + interval '60 seconds') <= to_timestamp($2::double precision)
            AND NOT (id = ANY($4::text[]))${scopedFilter}
          ORDER BY id ASC
          FOR UPDATE SKIP LOCKED
-       )`,
+       )
+     RETURNING id`,
     params,
   );
-  return reaped.rowCount ?? 0;
+  return reaped.rows.map(r => r.id);
+}
+
+export async function reapStalePendingRuns(
+  client: PoolClient,
+  orgId: string,
+  nowSec: number,
+  stalePendingSec = 300,
+  excludeIds: readonly string[] = [],
+  onlyWorkflowIds?: readonly string[],
+): Promise<number> {
+  const ids = await reapStalePendingRunsReturningIds(
+    client,
+    orgId,
+    nowSec,
+    stalePendingSec,
+    excludeIds,
+    onlyWorkflowIds,
+  );
+  return ids.length;
 }
 
 export async function consumeRunQuotaBatch(
@@ -347,12 +365,17 @@ export async function consumeRunQuotaBatch(
   orgId: string,
   nowSec: number,
   items: readonly BatchQuotaItem[],
-  options?: { stalePendingSec?: number; defaultQuota?: OrgQuota; deferCharge?: boolean },
+  options?: {
+    stalePendingSec?: number;
+    defaultQuota?: OrgQuota;
+    deferCharge?: boolean;
+    onReapedRuns?: (client: PoolClient, orgId: string, reapedIds: readonly string[], nowSec: number) => Promise<void>;
+  },
 ): Promise<BatchQuotaResult> {
-  if (items.length === 0) return { admittedCount: 0, chargedCount: 0, exceeded: null };
+  if (items.length === 0) return { admittedCount: 0, chargedCount: 0, exceeded: null, reapedRunIds: [] };
   const excludeIds = items.filter(i => i.needsConcurrency).map(i => i.id);
   if (excludeIds.length === 0) {
-    return { admittedCount: items.length, chargedCount: 0, exceeded: null };
+    return { admittedCount: items.length, chargedCount: 0, exceeded: null, reapedRunIds: [] };
   }
   const defaults = options?.defaultQuota ?? DEFAULT_ORG_QUOTA;
   const staleSec = options?.stalePendingSec ?? 300;
@@ -404,9 +427,13 @@ export async function consumeRunQuotaBatch(
   let monthRuns = toSafeNumber(snap.month_runs, 0);
   const monthSteps = toSafeNumber(snap.month_steps, 0);
 
+  let reapedRunIds: string[] = [];
   if (active + excludeIds.length > maxConcurrent) {
-    const reapedCount = await reapStalePendingRuns(client, orgId, nowSec, staleSec, excludeIds);
-    if (reapedCount > 0) {
+    reapedRunIds = await reapStalePendingRunsReturningIds(client, orgId, nowSec, staleSec, excludeIds);
+    if (reapedRunIds.length > 0) {
+      if (options?.onReapedRuns) {
+        await options.onReapedRuns(client, orgId, reapedRunIds, nowSec);
+      }
       const recounted = await client.query<{ active_runs: number | string }>(
         `SELECT COUNT(*)::integer AS active_runs FROM fl_runs
          WHERE org_id=$1
@@ -452,14 +479,20 @@ export async function consumeRunQuotaBatch(
   if (options?.deferCharge !== true && chargedCount > 0) {
     await chargeRunMetersLocked(client, orgId, nowSec, chargedCount);
   }
-  return { admittedCount, chargedCount, exceeded };
+  return { admittedCount, chargedCount, exceeded, reapedRunIds };
 }
 
 export async function consumeRunQuota(
   client: PoolClient,
   orgId: string,
   nowSec: number,
-  options?: { excludeRunId?: string; stalePendingSec?: number; defaultQuota?: OrgQuota; chargeRun?: boolean },
+  options?: {
+    excludeRunId?: string;
+    stalePendingSec?: number;
+    defaultQuota?: OrgQuota;
+    chargeRun?: boolean;
+    onReapedRuns?: (client: PoolClient, orgId: string, reapedIds: readonly string[], nowSec: number) => Promise<void>;
+  },
 ): Promise<void> {
   const defaults = options?.defaultQuota ?? DEFAULT_ORG_QUOTA;
   const staleSec = options?.stalePendingSec ?? 300;
@@ -468,8 +501,9 @@ export async function consumeRunQuota(
     exceeded_metric: QuotaMetric | null;
     quota_limit: number | string;
     current_usage: number | string;
+    reaped_ids: string | null;
   }>(
-    'SELECT exceeded_metric, quota_limit, current_usage FROM public.fl_consume_run_quota($1,$2::double precision,$3::double precision,$4,$5,$6,$7,$8,$9)',
+    "SELECT exceeded_metric, quota_limit, current_usage, current_setting('app.last_reaped_run_ids', true) AS reaped_ids FROM public.fl_consume_run_quota($1,$2::double precision,$3::double precision,$4,$5,$6,$7,$8,$9)",
     [
       orgId,
       nowSec,
@@ -485,6 +519,13 @@ export async function consumeRunQuota(
   const row = res.rows[0];
   if (!row) {
     throw new Error('fl_consume_run_quota returned no result row');
+  }
+  const reapedIds =
+    typeof row.reaped_ids === 'string' && row.reaped_ids.length > 0
+      ? row.reaped_ids.split(',').filter(Boolean)
+      : [];
+  if (reapedIds.length > 0 && options?.onReapedRuns) {
+    await options.onReapedRuns(client, orgId, reapedIds, nowSec);
   }
   if (row.exceeded_metric) {
     throw new QuotaExceededError(

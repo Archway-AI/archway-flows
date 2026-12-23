@@ -89,6 +89,38 @@ test('Top-25 lookup and filtering return isolated deep clones', () => {
 
   const searched = listTop25Connectors({ query: 'disputes' });
   assert.ok(searched.some(c => c.slug === 'stripe'));
+
+  const hubspot = getTop25Connector('hubspot');
+  assert.ok(hubspot);
+  assert.equal(hubspot.supportsPolling, true);
+  assert.equal(hubspot.tools.length, 6);
+  assert.deepEqual(
+    hubspot.tools.map(t => t.name).sort(),
+    [
+      'hubspot_associate_records',
+      'hubspot_get_contact',
+      'hubspot_list_deals',
+      'hubspot_log_note',
+      'hubspot_search_contacts',
+      'hubspot_upsert_deal',
+    ],
+  );
+
+  const salesforce = getTop25Connector('salesforce');
+  assert.ok(salesforce);
+  assert.equal(salesforce.supportsPolling, true);
+  assert.equal(salesforce.tools.length, 6);
+  assert.deepEqual(
+    salesforce.tools.map(t => t.name).sort(),
+    [
+      'salesforce_get_account',
+      'salesforce_list_opportunities',
+      'salesforce_log_activity',
+      'salesforce_search_contacts',
+      'salesforce_update_opportunity_stage',
+      'salesforce_upsert_case',
+    ],
+  );
 });
 
 test('all Top-25 starter templates validate strictly, align with flow-definition JSON schema, and dry-run cleanly', async () => {

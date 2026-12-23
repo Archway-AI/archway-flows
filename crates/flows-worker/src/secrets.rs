@@ -116,12 +116,6 @@ impl CompositeSecretResolver {
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
             return Err(HttpError::SecretResolutionUnavailable);
         }
-        if matches!(
-            status,
-            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
-        ) {
-            return Err(HttpError::ConnectSecretBrokerUnsupported);
-        }
         if !status.is_success() {
             return Err(HttpError::SecretResolutionFailed);
         }
@@ -547,64 +541,5 @@ mod tests {
             HttpError::SecretResolutionFailed
         );
         handle.abort();
-    }
-
-    #[tokio::test]
-    async fn connect_secret_broker_returns_actionable_non_retryable_error_on_404_and_405() {
-        use axum::routing::get;
-
-        let missing_app = Router::new().route("/api/mcp", post(|| async { StatusCode::OK }));
-        let missing_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let missing_addr = missing_listener.local_addr().unwrap();
-        let missing_handle = tokio::spawn(async move {
-            let _ = axum::serve(missing_listener, missing_app).await;
-        });
-
-        let method_not_allowed_app =
-            Router::new().route("/api/credentials/resolve", get(|| async { StatusCode::OK }));
-        let method_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let method_addr = method_listener.local_addr().unwrap();
-        let method_handle = tokio::spawn(async move {
-            let _ = axum::serve(method_listener, method_not_allowed_app).await;
-        });
-
-        let mut connect = ConnectEndpointResolver::new();
-        connect.bind(
-            "org_a",
-            "no_broker",
-            ConnectEndpoint {
-                url: format!("http://{missing_addr}/api/mcp"),
-                bearer: "connect-token".into(),
-            },
-        );
-        connect.bind(
-            "org_a",
-            "get_only_broker",
-            ConnectEndpoint {
-                url: format!("http://{method_addr}/api/mcp"),
-                bearer: "connect-token".into(),
-            },
-        );
-        let resolver = CompositeSecretResolver::new(BTreeMap::new(), Some(Arc::new(connect)));
-
-        for profile in ["no_broker", "get_only_broker"] {
-            let err = resolver
-                .resolve_for_host(
-                    "org_a",
-                    &format!("connect:{profile}/stripe_key"),
-                    "api.stripe.com",
-                )
-                .await
-                .unwrap_err();
-            assert_eq!(err, HttpError::ConnectSecretBrokerUnsupported);
-            assert_eq!(err.code(), "CONNECT_SECRET_BROKER_UNSUPPORTED");
-            let diagnostic = err.to_string();
-            assert!(diagnostic.contains("/api/credentials/resolve"));
-            assert!(diagnostic.contains("env:"));
-            assert!(diagnostic.contains("MCP"));
-        }
-
-        missing_handle.abort();
-        method_handle.abort();
     }
 }
