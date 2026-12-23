@@ -46,6 +46,7 @@ type RunMarker = <FlowRun as temporalio_workflow::common::HasWorkflowDefinition>
 struct BridgeErr {
     status: StatusCode,
     started_header: Option<(&'static str, &'static str)>,
+    output_rejected: bool,
 }
 
 impl PartialEq<StatusCode> for BridgeErr {
@@ -59,15 +60,20 @@ impl From<StatusCode> for BridgeErr {
         Self {
             status,
             started_header: None,
+            output_rejected: false,
         }
     }
 }
 
 impl axum::response::IntoResponse for BridgeErr {
     fn into_response(self) -> axum::response::Response {
-        match self.started_header {
-            Some(header) => (self.status, [header]).into_response(),
-            None => self.status.into_response(),
+        match (self.started_header, self.output_rejected) {
+            (Some(header), true) => {
+                (self.status, [header, ("x-archway-output-rejected", "1")]).into_response()
+            }
+            (Some(header), false) => (self.status, [header]).into_response(),
+            (None, true) => (self.status, [("x-archway-output-rejected", "1")]).into_response(),
+            (None, false) => self.status.into_response(),
         }
     }
 }
@@ -87,6 +93,7 @@ fn status_err_with_header(
     BridgeErr {
         status,
         started_header: Some((header_name, header_value)),
+        output_rejected: false,
     }
 }
 
@@ -422,7 +429,14 @@ async fn start_workflow(
                 local_waiter,
             )
             .await
-            .map_err(started_err)?;
+            .map_err(|err| match err {
+                SyncWebhookError::Status(status) => started_err(status),
+                SyncWebhookError::OutputRejected => BridgeErr {
+                    status: StatusCode::UNPROCESSABLE_ENTITY,
+                    started_header: Some(("x-archway-workflow-started", "1")),
+                    output_rejected: true,
+                },
+            })?;
             response["response"] = json!(outcome.response);
             response["runStatus"] = json!(outcome.run_status);
             if let Some(output) = outcome.output {
@@ -582,6 +596,12 @@ struct SyncWebhookOutcome {
     output: Option<Value>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SyncWebhookError {
+    Status(StatusCode),
+    OutputRejected,
+}
+
 async fn await_webhook(
     handle: &WorkflowHandle<Client, RunMarker>,
     expected_run_id: &str,
@@ -589,14 +609,14 @@ async fn await_webhook(
     sync_timeout: Duration,
     may_have_respond_node: bool,
     local_waiter: Option<(WebhookWaiterGuard, oneshot::Receiver<String>)>,
-) -> Result<SyncWebhookOutcome, StatusCode> {
+) -> Result<SyncWebhookOutcome, SyncWebhookError> {
     let query = || handle.query(FlowRun::webhook_response, (), Default::default());
     let mut result = if !may_have_respond_node {
         handle.get_result(Default::default()).await.map_err(|err| {
             if err.is_workflow_outcome() {
-                StatusCode::UNPROCESSABLE_ENTITY
+                SyncWebhookError::Status(StatusCode::UNPROCESSABLE_ENTITY)
             } else {
-                StatusCode::BAD_GATEWAY
+                SyncWebhookError::Status(StatusCode::BAD_GATEWAY)
             }
         })?
     } else {
@@ -660,15 +680,15 @@ async fn await_webhook(
         };
         tokio::select! {
             polled = poll => return Ok(SyncWebhookOutcome {
-                response: polled?,
+                response: polled.map_err(SyncWebhookError::Status)?,
                 run_status: "running",
                 output: None,
             }),
             result = handle.get_result(Default::default()) => result.map_err(|err| {
                 if err.is_workflow_outcome() {
-                    StatusCode::UNPROCESSABLE_ENTITY
+                    SyncWebhookError::Status(StatusCode::UNPROCESSABLE_ENTITY)
                 } else {
-                    StatusCode::BAD_GATEWAY
+                    SyncWebhookError::Status(StatusCode::BAD_GATEWAY)
                 }
             })?,
         }
@@ -681,24 +701,27 @@ async fn await_webhook(
     let output = result.get_mut("output").map(Value::take);
     if let Some(ref value) = output {
         flows_kernel::validate::secrets::inspect(value)
-            .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+            .map_err(|_| SyncWebhookError::OutputRejected)?;
     }
     if may_have_respond_node {
         if let Some(raw_response) = result.get_mut("webhookResponse").map(Value::take) {
-            let response: WebhookResponse =
-                serde_json::from_value(raw_response).map_err(|_| StatusCode::BAD_GATEWAY)?;
+            let response: WebhookResponse = serde_json::from_value(raw_response)
+                .map_err(|_| SyncWebhookError::Status(StatusCode::BAD_GATEWAY))?;
             flows_kernel::validate::secrets::inspect(&json!({
                 "headers": &response.headers,
                 "body": &response.body
             }))
-            .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+            .map_err(|_| SyncWebhookError::OutputRejected)?;
             return Ok(SyncWebhookOutcome {
                 response,
                 run_status,
                 output,
             });
         }
-        if let Some(response) = query().await.map_err(|_| StatusCode::BAD_GATEWAY)? {
+        if let Some(response) = query()
+            .await
+            .map_err(|_| SyncWebhookError::Status(StatusCode::BAD_GATEWAY))?
+        {
             return Ok(SyncWebhookOutcome {
                 response,
                 run_status,
@@ -1602,7 +1625,7 @@ mod tests {
         let err = await_webhook(&handle, "run-2", false, Duration::from_secs(30), true, None)
             .await
             .err();
-        assert_eq!(err, Some(StatusCode::BAD_GATEWAY));
+        assert_eq!(err, Some(SyncWebhookError::Status(StatusCode::BAD_GATEWAY)));
         assert!(query_count.load(Ordering::Relaxed) >= MAX_CONSECUTIVE_QUERY_ERRORS);
         assert!(t_err.elapsed() >= MIN_QUERY_ERROR_WINDOW);
         assert!(t_err.elapsed() < Duration::from_secs(5));

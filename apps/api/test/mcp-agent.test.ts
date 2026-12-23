@@ -765,13 +765,97 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
     arguments: { orderId: 'ord_direct_bad' },
   });
   assert.equal(directBadOut.body.result.isError, true);
-  const recentLookupRuns = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
-    name: 'archway_flows_list_runs',
-    arguments: { flowSlug: 'lookup-order', limit: 10 },
+  const directBadRecordId = startedSync[startedSync.length - 1]!.runRecordId!;
+  const fetchedDirectBad = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+    name: 'archway_flows_get_run',
+    arguments: { runId: directBadRecordId },
   });
-  const latestDirectBad = recentLookupRuns.body.result.structuredContent.runs[0];
-  assert.equal(latestDirectBad.status, 'failed');
-  assert.equal(latestDirectBad.error_summary, 'output_rejected');
+  assert.equal(fetchedDirectBad.body.result.structuredContent.run.status, 'failed');
+  assert.equal(fetchedDirectBad.body.result.structuredContent.run.error_summary, 'output_rejected');
+
+  nextSyncError = () => {
+    throw new WorkflowBridgeError('bridge secret rejected', 422, false, true, true);
+  };
+  const bridgeRejectedDirect = await rpc('/v1/mcp', tokEditorA, 'tools/call', {
+    name: 'lookup_order',
+    arguments: { orderId: 'ord_bridge_422' },
+  });
+  assert.equal(bridgeRejectedDirect.body.result.isError, true);
+  assert.equal(bridgeRejectedDirect.body.result.content[0].text, 'Flow output was rejected.');
+  const bridge422RecordId = startedSync[startedSync.length - 1]!.runRecordId!;
+  const fetchedBridge422 = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+    name: 'archway_flows_get_run',
+    arguments: { runId: bridge422RecordId },
+  });
+  assert.equal(fetchedBridge422.body.result.structuredContent.run.status, 'failed');
+  assert.equal(fetchedBridge422.body.result.structuredContent.run.error_summary, 'output_rejected');
+
+  const secondInstanceApp = createApp({
+    pool,
+    internalAuthSecret: internalSecret,
+    ingressResolver: async () => null,
+    authResolver: createStaticTokenAuthResolver({
+      [tokEditorA]: { orgId: orgA, actorId: 'editor-a', orgRole: 'editor', scopes: ['flows:read', 'flows:write'] },
+    }),
+    workflowStarter: {
+      async startWorkflow(req) {
+        return { workflowId: req.workflowId, runId: `trun_inst2_${randomUUID()}` };
+      },
+      async startSyncWebhook(req) {
+        return { status: 200, headers: {}, body: {}, output: {}, runId: `trun_inst2_${randomUUID()}`, runStatus: 'succeeded' };
+      },
+    },
+  });
+  let releaseCrossInst: () => void = () => {};
+  nextSyncStatus = 'succeeded';
+  nextSyncOutput = { wrongField: 'cross-inst-bad' };
+  nextSyncError = async req => {
+    const p = `/internal/runs/${req.runRecordId}/steps`;
+    const b = JSON.stringify({
+      org_id: orgA,
+      run_id: req.runRecordId,
+      temporal_run_id: 'trun_cross_inst',
+      node_id: 'done',
+      attempt: 1,
+      status: 'succeeded',
+      run_status: 'succeeded',
+    });
+    const s = signInternalRequest('POST', p, Buffer.from(b), internalSecret, Math.floor(Date.now() / 1000));
+    await app.request(p, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-archway-org-id': orgA, 'x-archway-internal-signature': s },
+      body: b,
+    });
+    await new Promise<void>(resolve => {
+      releaseCrossInst = resolve;
+    });
+  };
+  const crossFirstPromise = rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+    name: 'archway_flows_trigger_run',
+    arguments: { slug: 'lookup-order', payload: { orderId: 'ord_ci' }, mode: 'sync', idempotencyKey: 'idem_cross_inst_1' },
+  });
+  await new Promise(resolve => setTimeout(resolve, 40));
+  const crossSecondPromise = Promise.resolve(
+    secondInstanceApp.request('/v1/mcp/agent', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${tokEditorA}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 77,
+        method: 'tools/call',
+        params: {
+          name: 'archway_flows_trigger_run',
+          arguments: { slug: 'lookup-order', payload: { orderId: 'ord_ci' }, mode: 'sync', idempotencyKey: 'idem_cross_inst_1' },
+        },
+      }),
+    }),
+  ).then(r => r.json() as Promise<any>);
+  await new Promise(resolve => setTimeout(resolve, 35));
+  releaseCrossInst();
+  const [crossFirst, crossSecond] = await Promise.all([crossFirstPromise, crossSecondPromise]);
+  assert.equal(crossFirst.body.result.isError, true);
+  assert.equal(crossSecond.result.isError, true);
+  assert.equal(crossSecond.result.structuredContent.status, 'failed');
 
   nextSyncOutput = { totalCents: 2500 };
   const prefixedHttpFlow = {

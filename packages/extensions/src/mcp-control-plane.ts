@@ -918,6 +918,7 @@ export async function handleAgentMcpJsonRpc(
     const isAsyncAccepted = executionMode === 'async' && result.status === 'running' && result.asyncAccepted === true;
     const isPendingApproval = result.status === 'waiting_approval';
     if (
+      result.outputRejected === true ||
       scanRawSecrets(result.output).length > 0 ||
       (isCompleted && found.descriptor.outputSchema && !matchesJsonSchema(result.output, found.descriptor.outputSchema))
     ) {

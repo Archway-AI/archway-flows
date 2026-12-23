@@ -87,6 +87,7 @@ export interface FlowInvocation {
   output: unknown;
   asyncAccepted?: boolean;
   pendingApproval?: boolean;
+  outputRejected?: boolean;
 }
 export interface FlowInvokeOptions {
   executionMode?: 'sync' | 'async';
@@ -216,7 +217,7 @@ export async function handleFlowMcpJsonRpc(request: unknown, services: McpBridge
     const isCompleted = ['succeeded', 'completed'].includes(result.status);
     const isAsyncAccepted = executionMode === 'async' && result.status === 'running' && result.asyncAccepted === true;
     const isPendingApproval = result.status === 'waiting_approval';
-    if (scanRawSecrets(result.output).length || (isCompleted && found.descriptor.outputSchema && !matchesJsonSchema(result.output, found.descriptor.outputSchema))) {
+    if (result.outputRejected === true || scanRawSecrets(result.output).length || (isCompleted && found.descriptor.outputSchema && !matchesJsonSchema(result.output, found.descriptor.outputSchema))) {
       return respond({ content: [{ type: 'text', text: 'Flow output was rejected.' }], isError: true });
     }
     const pollHints = {
