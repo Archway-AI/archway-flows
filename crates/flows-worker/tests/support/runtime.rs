@@ -45,7 +45,7 @@ struct Container(String);
 impl Drop for Container {
     fn drop(&mut self) {
         let result = Command::new("docker")
-            .args(["rm", "--force", &self.0])
+            .args(["rm", "--force", "--volumes", &self.0])
             .stdout(Stdio::null())
             .status();
         if !result.is_ok_and(|s| s.success()) {
