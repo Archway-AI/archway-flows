@@ -5,20 +5,28 @@
   "config_schema": "archway.flows.config.v1",
   "files": {
     "AGENTS.md": {
-      "sha256": "sha256:d2187cfd2304bf3bd086a5f8a4e0f67115a7abee65ed8ed55d84f139791ec473",
-      "bytes": 1116
+      "sha256": "sha256:1da539b978a2430d9bc3c1fc4a7554b789741dbb100eb98b7f82ce8cc8fabb78",
+      "bytes": 1486
     },
     "config.json": {
       "sha256": "sha256:aa18b789c023ba8a9f9f671e783c99fd7bf093445349a05eb04a96580d7b5c39",
       "bytes": 7001
     },
+    "connect-federation.json": {
+      "sha256": "sha256:ff96677a08b8f7abff0151031ab6c9db67f21c442b9d37b077f68e6462adfca1",
+      "bytes": 2108
+    },
     "mcp.json": {
-      "sha256": "sha256:f1a8137e6adf5703b7f983aec0547ae9de6c8fd43cb7d2ff86657c04a8f3de6f",
-      "bytes": 256
+      "sha256": "sha256:0ed9e9aae826fa1d612407f62b7bc02a3f7b2c466ba1372ba7a7f3231ef2cf2a",
+      "bytes": 684
     },
     "permissions.json": {
-      "sha256": "sha256:d4ff3c57f2a4b6c18a5fba776c8dacc1e42728b7d4b8bd379207ac8076c155fc",
-      "bytes": 703
+      "sha256": "sha256:7eb77a457ee929df49268fe32f596d9eadae4c3f55d7c1260fa7b7f1b8012a5a",
+      "bytes": 1473
+    },
+    "skills/archway-flows/SKILL.md": {
+      "sha256": "sha256:edf13e67240f1665ce051f5daee30a1a6e97920320bea357aa6e5923372b647c",
+      "bytes": 3885
     }
   }
 }

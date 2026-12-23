@@ -6,17 +6,22 @@ import { lookupSubscriptionByTokenHash, withOrgTx } from '@archwayai/flows-db';
 import {
   DEFAULT_CHAT_MAX_MESSAGE_BYTES,
   PureTsFlowValidator, canonicalizeJson, sha256Hex, evaluateFilter,
-  exportFlowsConfig, planApply, scanRawSecrets, simulateFlowDryRun, simulateSingleStep, SECRET_REF_RE,
+  exportFlowsConfig, importN8nWorkflow, planApply, scanRawSecrets, simulateFlowDryRun, simulateSingleStep, SECRET_REF_RE,
   WEBHOOK_PROVIDERS, getWebhookProvider,
 } from '@archwayai/flows-config';
 import type { FlowDefinition, FlowValidatorPort, FlowsConfigResources, ToolSchemaPinDescriptor } from '@archwayai/flows-config';
 import {
   COPILOT_PROFILE_RE,
   TOP25_STARTER_TEMPLATES,
+  McpControlPlaneError,
   computeToolDigest,
   createEstateExtensionRegistry,
+  deriveFlowToolAnnotations,
   exportTop25ConnectTools,
+  flowToMcpToolDescriptor,
   generateSchemaLockedFlowDraft,
+  handleAgentMcpJsonRpc,
+  handleControlPlaneMcpJsonRpc,
   handleFlowMcpJsonRpc,
   inferJsonSchemaFromSamples,
   isValidCopilotConnectTool,
@@ -25,8 +30,10 @@ import {
   validateJsonSchema,
   type ConnectorCategory,
   type ConsoleAuthSuccess,
+  type ControlPlaneMcpHandlers,
   type CopilotProvider,
   type ExtensionRegistry,
+  type FlowInvokeOptions,
   type JsonSchema,
   type ObservedSchemaEntry,
   type PinnedConnectToolDescriptor,
@@ -276,6 +283,7 @@ const HUMAN_INPUT_TOKEN_NAMESPACE = '_human_input_token';
 const CHILD_SUBFLOW_RUN_NAMESPACE = '_child_subflow_run';
 const STRICT_HTTP_VERSIONS_NAMESPACE = '_strict_http_v1_versions';
 const ACTIVATED_VERSIONS_NAMESPACE = '_activated_versions';
+const SYNC_OUTPUT_VALIDATION_NAMESPACE = '_sync_output_validation';
 const POLL_SCHEDULE_PREFIX = 'poll.';
 const LEGACY_POLL_ACTION_VERSION = 1;
 const POLL_ACTION_VERSION = 2;
@@ -1187,15 +1195,62 @@ async function syncPollSchedules(
   };
 }
 
-async function lookupRun(client: PoolClient, id: string) {
-  const direct = await client.query('SELECT r.*,f.slug AS flow_slug FROM fl_runs r JOIN fl_flows f ON f.org_id=r.org_id AND f.id=r.flow_id WHERE r.id=$1', [id]);
-  return direct.rows[0] ? direct : client.query('SELECT r.*,f.slug AS flow_slug FROM fl_runs r JOIN fl_flows f ON f.org_id=r.org_id AND f.id=r.flow_id WHERE r.run_id=$1 ORDER BY r.started_at DESC,r.id DESC LIMIT 1', [id]);
+function applySyncValidationMask(row: ObjectValue, nowSec: number): ObjectValue {
+  const marker = row.sync_validation_marker;
+  if (row.status !== 'succeeded' || !object(marker)) return row;
+  if (marker.rejected === true) {
+    return { ...row, status: 'failed', error_summary: 'output_rejected' };
+  }
+  const leaseUntil =
+    typeof marker.lease_until === 'number' && Number.isFinite(marker.lease_until)
+      ? marker.lease_until
+      : 0;
+  if (nowSec < leaseUntil) {
+    return { ...row, status: 'running' };
+  }
+  return { ...row, status: 'failed', error_summary: 'output_validation_incomplete' };
 }
 
-async function lookupRunSummary(client: PoolClient, id: string) {
-  const cols = 'r.id,r.org_id,r.flow_id,f.slug AS flow_slug,r.flow_version_id,r.workflow_id,r.run_id,r.status,r.trigger_event_id,r.started_at,r.finished_at,r.error_summary,r.is_embedded_child';
-  const direct = await client.query(`SELECT ${cols} FROM fl_runs r JOIN fl_flows f ON f.org_id=r.org_id AND f.id=r.flow_id WHERE r.id=$1`, [id]);
-  return direct.rows[0] ? direct : client.query(`SELECT ${cols} FROM fl_runs r JOIN fl_flows f ON f.org_id=r.org_id AND f.id=r.flow_id WHERE r.run_id=$1 ORDER BY r.started_at DESC,r.id DESC LIMIT 1`, [id]);
+function markValidationIncomplete(client: PoolClient, orgId: string, runRecordId: string) {
+  return client.query(
+    `INSERT INTO fl_state_kv (org_id,namespace,key,value_json,expires_at)
+     VALUES ($1,$2,$3,'{"incomplete":true,"lease_until":0}'::jsonb,NULL)
+     ON CONFLICT (org_id,namespace,key) DO UPDATE
+       SET value_json='{"incomplete":true,"lease_until":0}'::jsonb,expires_at=NULL,updated_at=now()`,
+    [orgId, SYNC_OUTPUT_VALIDATION_NAMESPACE, runRecordId],
+  );
+}
+
+async function lookupRun(client: PoolClient, id: string, abortSignal?: AbortSignal, deadlineMs?: number) {
+  if (abortSignal?.aborted || (deadlineMs !== undefined && Date.now() >= deadlineMs)) return { rows: [] as ObjectValue[] };
+  const direct = await client.query('SELECT r.*,f.slug AS flow_slug FROM fl_runs r JOIN fl_flows f ON f.org_id=r.org_id AND f.id=r.flow_id WHERE r.id=$1', [id]);
+  if (direct.rows[0] || abortSignal?.aborted || (deadlineMs !== undefined && Date.now() >= deadlineMs)) return direct;
+  return client.query('SELECT r.*,f.slug AS flow_slug FROM fl_runs r JOIN fl_flows f ON f.org_id=r.org_id AND f.id=r.flow_id WHERE r.run_id=$1 ORDER BY r.started_at DESC,r.id DESC LIMIT 1', [id]);
+}
+
+async function lookupRunWithValidation(
+  client: PoolClient,
+  id: string,
+  abortSignal?: AbortSignal,
+  deadlineMs?: number,
+) {
+  if (abortSignal?.aborted || (deadlineMs !== undefined && Date.now() >= deadlineMs)) return { rows: [] as ObjectValue[] };
+  const selectCols =
+    'SELECT r.*,f.slug AS flow_slug,(SELECT k.value_json FROM fl_state_kv k WHERE k.org_id=r.org_id AND k.namespace=$2 AND k.key=r.id) AS sync_validation_marker FROM fl_runs r JOIN fl_flows f ON f.org_id=r.org_id AND f.id=r.flow_id';
+  const direct = await client.query<ObjectValue>(`${selectCols} WHERE r.id=$1`, [id, SYNC_OUTPUT_VALIDATION_NAMESPACE]);
+  if (direct.rows[0] || abortSignal?.aborted || (deadlineMs !== undefined && Date.now() >= deadlineMs)) return direct;
+  return client.query<ObjectValue>(`${selectCols} WHERE r.run_id=$1 ORDER BY r.started_at DESC,r.id DESC LIMIT 1`, [
+    id,
+    SYNC_OUTPUT_VALIDATION_NAMESPACE,
+  ]);
+}
+
+async function lookupRunSummary(client: PoolClient, id: string, abortSignal?: AbortSignal, deadlineMs?: number) {
+  if (abortSignal?.aborted || (deadlineMs !== undefined && Date.now() >= deadlineMs)) return { rows: [] as ObjectValue[] };
+  const cols = 'r.id,r.org_id,r.flow_id,f.slug AS flow_slug,r.flow_version_id,r.workflow_id,r.run_id,r.status,r.trigger_event_id,r.started_at,r.finished_at,r.error_summary,r.is_embedded_child,(SELECT k.value_json FROM fl_state_kv k WHERE k.org_id=r.org_id AND k.namespace=$2 AND k.key=r.id) AS sync_validation_marker';
+  const direct = await client.query(`SELECT ${cols} FROM fl_runs r JOIN fl_flows f ON f.org_id=r.org_id AND f.id=r.flow_id WHERE r.id=$1`, [id, SYNC_OUTPUT_VALIDATION_NAMESPACE]);
+  if (direct.rows[0] || abortSignal?.aborted || (deadlineMs !== undefined && Date.now() >= deadlineMs)) return direct;
+  return client.query(`SELECT ${cols} FROM fl_runs r JOIN fl_flows f ON f.org_id=r.org_id AND f.id=r.flow_id WHERE r.run_id=$1 ORDER BY r.started_at DESC,r.id DESC LIMIT 1`, [id, SYNC_OUTPUT_VALIDATION_NAMESPACE]);
 }
 
 function sanitizeSseRun(row: ObjectValue): ObjectValue {
@@ -1346,6 +1401,10 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   };
   const activeSseStreams = new Map<string, number>();
   let totalActiveSseStreams = 0;
+  const activeMcpWaitsByOrg = new Map<string, number>();
+  let totalActiveMcpWaits = 0;
+  const MAX_MCP_WAITS_PER_ORG = 16;
+  const MAX_TOTAL_MCP_WAITS = 64;
   let runUpdateSeq = 0;
   const runStreamWaiters = new Map<string, Set<() => void>>();
   const runStreamKey = (orgId: string, runRecordId: string) => `${orgId}\0${runRecordId}`;
@@ -2213,7 +2272,12 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const identity = token ? await deps.authResolver(token) : null;
     if (identity && !('orgId' in identity)) return c.json({ ok: false, error: identity.error }, identity.status);
     if (!identity || !orgPattern.test(identity.orgId)) return unauthorized();
-    if (c.req.path !== '/v1/mcp' && !canRead(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
+    if (
+      c.req.path !== '/v1/mcp' &&
+      c.req.path !== '/v1/mcp/control-plane' &&
+      c.req.path !== '/v1/mcp/agent' &&
+      !canRead(identity)
+    ) return c.json({ ok: false, error: 'forbidden' }, 403);
     c.set('identity', identity);
     return next();
   });
@@ -2550,18 +2614,402 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
 
     return c.json(result, 200);
   });
-  app.post('/v1/mcp', async (c) => {
-    const identity = c.get('identity');
-    const auth = verifiedConsoleAuth(identity);
-    if (!auth) return c.json({ ok: false, error: 'forbidden' }, 403);
-    const limited = rateLimit('mcp', identity.orgId); if (limited) return limited;
-    let rpcRequest: unknown;
-    try { rpcRequest = JSON.parse(await c.req.text()); } catch { return c.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, 400); }
+  const loadBudgetedRunSteps = async (
+    orgId: string,
+    runIdOrRecordId: string,
+    abortSignal?: AbortSignal,
+    deadlineMs?: number,
+  ): Promise<ObjectValue[] | null> => {
+    const expired = () => Boolean(abortSignal?.aborted || (deadlineMs !== undefined && Date.now() >= deadlineMs));
+    if (expired()) return null;
+    const result = await withOrgTx(deps.pool, orgId, async (client) => {
+      if (expired()) return null;
+      const run = await lookupRunSummary(client, runIdOrRecordId, abortSignal, deadlineMs);
+      if (!run.rows[0] || expired()) return null;
+      return client.query<ObjectValue>(
+        `WITH sized AS (
+           SELECT id, org_id, run_record_id, node_id, attempt, status, input_sha256, output_sha256, output_blob_ref,
+                  CASE WHEN output_json IS NULL THEN NULL ELSE octet_length(output_json::text) END AS output_bytes,
+                  CASE WHEN output_json IS NULL OR octet_length(output_json::text) > $2 THEN NULL ELSE output_json END AS raw_output_json,
+                  ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
+           FROM fl_run_steps WHERE run_record_id=$1
+         ),
+         budgeted AS (
+           SELECT *,
+                  SUM(CASE WHEN raw_output_json IS NULL THEN 0 ELSE COALESCE(output_bytes, 0) END)
+                    OVER (ORDER BY started_at, node_id, attempt ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cum_bytes
+           FROM sized
+         )
+         SELECT id, org_id, run_record_id, node_id, attempt, status, input_sha256, output_sha256, output_blob_ref,
+                output_bytes,
+                CASE WHEN output_bytes IS NOT NULL AND (output_bytes > $2 OR cum_bytes > $3) THEN TRUE ELSE FALSE END AS sql_truncated,
+                CASE WHEN raw_output_json IS NOT NULL AND cum_bytes <= $3 THEN raw_output_json ELSE NULL END AS output_json,
+                ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
+         FROM budgeted ORDER BY started_at,node_id,attempt`,
+        [run.rows[0].id, SSE_MAX_STEP_OUTPUT_BYTES, SSE_MAX_SNAPSHOT_OUTPUT_BYTES],
+      );
+    });
+    if (!result || expired()) return null;
+    const stepsEncoder = new TextEncoder();
+    let budget = SSE_MAX_SNAPSHOT_OUTPUT_BYTES;
+    const steps: ObjectValue[] = [];
+    for (const row of result.rows) {
+      const sqlTruncated = row.sql_truncated === true;
+      const clean = normalizeStepRow(row);
+      const rawBytes = typeof clean.output_bytes === 'number'
+        ? clean.output_bytes
+        : typeof clean.output_bytes === 'string' && /^\d+$/.test(clean.output_bytes)
+          ? Number(clean.output_bytes)
+          : clean.output_json !== undefined && clean.output_json !== null
+            ? stepsEncoder.encode(JSON.stringify(clean.output_json)).byteLength
+            : null;
+      const { output_bytes: _ignoredBytes, sql_truncated: _ignoredSql, ...stripped } = clean;
+      if (sqlTruncated || (rawBytes !== null && rawBytes > SSE_MAX_STEP_OUTPUT_BYTES)) {
+        const { output_json: _dropped, ...rest } = stripped;
+        steps.push({ ...rest, output_truncated: true, ...(rawBytes !== null ? { output_bytes: rawBytes } : {}) });
+      } else if (rawBytes !== null && rawBytes > 0 && rawBytes > budget) {
+        const { output_json: _dropped, ...rest } = stripped;
+        steps.push({ ...rest, output_truncated: true, output_bytes: rawBytes });
+      } else {
+        if (rawBytes !== null && rawBytes > 0) budget -= rawBytes;
+        steps.push(stripped);
+      }
+    }
+    return steps;
+  };
+
+  const raceDeadlineOrAbort = async <T>(
+    promise: Promise<T>,
+    deadline: number,
+    abortSignal?: AbortSignal,
+  ): Promise<{ readonly kind: 'value'; readonly value: T } | { readonly kind: 'timeout' } | { readonly kind: 'aborted' }> => {
+    if (abortSignal?.aborted) {
+      void promise.catch(() => {});
+      return { kind: 'aborted' };
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      void promise.catch(() => {});
+      return { kind: 'timeout' };
+    }
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const cleanup = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        abortSignal?.removeEventListener('abort', onAbort);
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        void promise.catch(() => {});
+        resolve({ kind: 'aborted' });
+      };
+      abortSignal?.addEventListener('abort', onAbort, { once: true });
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        void promise.catch(() => {});
+        resolve({ kind: 'timeout' });
+      }, remaining);
+      promise.then(
+        value => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve({ kind: 'value', value });
+        },
+        err => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        },
+      );
+    });
+  };
+
+  const waitForRunCompletion = async (
+    orgId: string,
+    runIdOrRecordId: string,
+    requestedTimeoutMs?: number,
+    abortSignal?: AbortSignal,
+  ): Promise<Record<string, unknown>> => {
+    const timeoutMs = Math.trunc(clampFinite(requestedTimeoutMs, 5_000, 100, 15_000));
+    const deadline = Date.now() + timeoutMs;
+    if (abortSignal?.aborted) {
+      throw new McpControlPlaneError('tool_error', 'request_aborted');
+    }
+    const orgWaits = activeMcpWaitsByOrg.get(orgId) ?? 0;
+    if (orgWaits >= MAX_MCP_WAITS_PER_ORG || totalActiveMcpWaits >= MAX_TOTAL_MCP_WAITS) {
+      throw new McpControlPlaneError('tool_error', 'too_many_concurrent_waits');
+    }
+    activeMcpWaitsByOrg.set(orgId, orgWaits + 1);
+    totalActiveMcpWaits += 1;
+    let released = false;
+    const releaseWaitSlot = () => {
+      if (released) return;
+      released = true;
+      totalActiveMcpWaits = Math.max(0, totalActiveMcpWaits - 1);
+      const current = activeMcpWaitsByOrg.get(orgId) ?? 0;
+      if (current <= 1) activeMcpWaitsByOrg.delete(orgId);
+      else activeMcpWaitsByOrg.set(orgId, current - 1);
+    };
+    let unsubscribe: (() => void) | null = null;
+    let wakeResolve: (() => void) | null = null;
+    let pendingWake = false;
+    const waitCtrl = new AbortController();
+    const triggerWake = () => {
+      pendingWake = true;
+      if (wakeResolve) {
+        const fn = wakeResolve;
+        wakeResolve = null;
+        fn();
+      }
+    };
+    const onAbort = () => {
+      waitCtrl.abort();
+      triggerWake();
+    };
+    abortSignal?.addEventListener('abort', onAbort, { once: true });
+    const deadlineTimer = setTimeout(() => {
+      waitCtrl.abort();
+      triggerWake();
+    }, timeoutMs);
+    try {
+      const initialRace = await raceDeadlineOrAbort(
+        withOrgTx(deps.pool, orgId, client => lookupRunWithValidation(client, runIdOrRecordId, waitCtrl.signal, deadline)),
+        deadline,
+        abortSignal,
+      );
+      if (initialRace.kind === 'aborted') {
+        throw new McpControlPlaneError('tool_error', 'request_aborted');
+      }
+      if (initialRace.kind === 'timeout') {
+        return {
+          ok: true,
+          completed: false,
+          pendingApproval: false,
+          timedOut: true,
+          runId: runIdOrRecordId,
+          steps: [],
+          pollTool: 'archway_flows_get_run',
+        };
+      }
+      const rawInitial = initialRace.value.rows[0] as ObjectValue | undefined;
+      if (!rawInitial) {
+        if (abortSignal?.aborted) throw new McpControlPlaneError('tool_error', 'request_aborted');
+        if (waitCtrl.signal.aborted || Date.now() >= deadline) {
+          return {
+            ok: true,
+            completed: false,
+            pendingApproval: false,
+            timedOut: true,
+            runId: runIdOrRecordId,
+            steps: [],
+            pollTool: 'archway_flows_get_run',
+          };
+        }
+        throw new McpControlPlaneError('tool_error', 'not_found');
+      }
+      let latest = applySyncValidationMask(rawInitial, deps.nowSec?.() ?? Math.floor(Date.now() / 1000));
+      const runRecordId = String(latest.id);
+      const isSettled = (row: ObjectValue): boolean => {
+        const status = typeof row.status === 'string' ? row.status : '';
+        return TERMINAL_RUN_STATUSES.has(status) || status === 'waiting_approval';
+      };
+      if (!isSettled(latest) && Date.now() < deadline && !abortSignal?.aborted) {
+        unsubscribe = subscribeRunUpdate(orgId, runRecordId, triggerWake);
+        while (!abortSignal?.aborted && !waitCtrl.signal.aborted && Date.now() < deadline) {
+          const checkRace = await raceDeadlineOrAbort(
+            withOrgTx(deps.pool, orgId, client => lookupRunWithValidation(client, runRecordId, waitCtrl.signal, deadline)),
+            deadline,
+            abortSignal,
+          );
+          if (checkRace.kind === 'aborted') {
+            throw new McpControlPlaneError('tool_error', 'request_aborted');
+          }
+          if (checkRace.kind === 'timeout') break;
+          if (checkRace.value.rows[0]) {
+            latest = applySyncValidationMask(
+              checkRace.value.rows[0] as ObjectValue,
+              deps.nowSec?.() ?? Math.floor(Date.now() / 1000),
+            );
+          }
+          if (!latest || isSettled(latest)) break;
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) break;
+          if (pendingWake) {
+            pendingWake = false;
+            continue;
+          }
+          await new Promise<void>(resolve => {
+            let timer: ReturnType<typeof setTimeout> | null = null;
+            const done = () => {
+              if (timer !== null) {
+                clearTimeout(timer);
+                timer = null;
+              }
+              if (wakeResolve === done) wakeResolve = null;
+              resolve();
+            };
+            wakeResolve = done;
+            if (abortSignal?.aborted || waitCtrl.signal.aborted) {
+              done();
+              return;
+            }
+            timer = setTimeout(done, Math.min(250, remaining));
+          });
+          pendingWake = false;
+        }
+      }
+      if (abortSignal?.aborted) {
+        throw new McpControlPlaneError('tool_error', 'request_aborted');
+      }
+      const status = typeof latest.status === 'string' ? latest.status : 'running';
+      const completed = TERMINAL_RUN_STATUSES.has(status);
+      const pendingApproval = status === 'waiting_approval';
+      const timedOut = !completed && !pendingApproval;
+      let steps: ObjectValue[] = [];
+      if (!waitCtrl.signal.aborted && Date.now() < deadline) {
+        const stepsRace = await raceDeadlineOrAbort(
+          loadBudgetedRunSteps(orgId, runRecordId, waitCtrl.signal, deadline),
+          deadline,
+          abortSignal,
+        );
+        if (stepsRace.kind === 'aborted' || abortSignal?.aborted) {
+          throw new McpControlPlaneError('tool_error', 'request_aborted');
+        }
+        if (stepsRace.kind === 'value') {
+          steps = stepsRace.value ?? [];
+        }
+      }
+      return {
+        ok: true,
+        completed,
+        pendingApproval,
+        timedOut,
+        run: sanitizeSseRun(latest),
+        steps,
+        ...(timedOut || pendingApproval ? { pollTool: 'archway_flows_get_run' } : {}),
+      };
+    } finally {
+      clearTimeout(deadlineTimer);
+      waitCtrl.abort();
+      abortSignal?.removeEventListener('abort', onAbort);
+      if (unsubscribe) unsubscribe();
+      releaseWaitSlot();
+    }
+  };
+
+  const raceSyncWithApprovalWatch = async (
+    orgId: string,
+    runRecordId: string,
+    startSync: () => Promise<SyncWebhookResult>,
+  ): Promise<
+    | { readonly kind: 'sync'; readonly result: SyncWebhookResult }
+    | { readonly kind: 'waiting_approval'; readonly row: ObjectValue }
+    | { readonly kind: 'error'; readonly error: unknown }
+  > => {
+    let settled = false;
+    let unsubscribe: (() => void) | null = null;
+    let checking = false;
+    let recheck = false;
+    return new Promise(resolve => {
+      const finish = (
+        outcome:
+          | { readonly kind: 'sync'; readonly result: SyncWebhookResult }
+          | { readonly kind: 'waiting_approval'; readonly row: ObjectValue }
+          | { readonly kind: 'error'; readonly error: unknown },
+      ) => {
+        if (settled) return;
+        settled = true;
+        if (unsubscribe) {
+          unsubscribe();
+          unsubscribe = null;
+        }
+        resolve(outcome);
+      };
+      const inspectApproval = () => {
+        if (settled) return;
+        if (checking) {
+          recheck = true;
+          return;
+        }
+        checking = true;
+        void withOrgTx(deps.pool, orgId, client => lookupRun(client, runRecordId))
+          .then(res => {
+            const row = res.rows[0] as ObjectValue | undefined;
+            if (!settled && row && row.status === 'waiting_approval') {
+              finish({ kind: 'waiting_approval', row });
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            checking = false;
+            if (recheck && !settled) {
+              recheck = false;
+              inspectApproval();
+            }
+          });
+      };
+      unsubscribe = subscribeRunUpdate(orgId, runRecordId, inspectApproval);
+      void startSync().then(
+        result => finish({ kind: 'sync', result }),
+        error => finish({ kind: 'error', error }),
+      );
+    });
+  };
+
+  const listRunsWithValidation = async (
+    orgId: string,
+    filter: { flowSlug?: string | null; status?: string | null; limit: number },
+  ): Promise<ObjectValue[]> => {
+    const nowSec = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
+    const result = await withOrgTx(deps.pool, orgId, client =>
+      client.query<ObjectValue>(
+        `WITH masked AS (
+           SELECT r.*, f.slug AS flow_slug, k.value_json AS sync_validation_marker,
+                  CASE
+                    WHEN r.status = 'succeeded' AND k.value_json IS NOT NULL THEN
+                      CASE
+                        WHEN k.value_json->>'rejected' = 'true' THEN 'failed'
+                        WHEN COALESCE((k.value_json->>'lease_until')::double precision, 0) > $4::double precision THEN 'running'
+                        ELSE 'failed'
+                      END
+                    ELSE r.status
+                  END AS effective_status
+           FROM fl_runs r
+           JOIN fl_flows f ON f.org_id = r.org_id AND f.id = r.flow_id
+           LEFT JOIN fl_state_kv k ON k.org_id = r.org_id AND k.namespace = $3 AND k.key = r.id
+           WHERE ($1::text IS NULL OR f.slug = $1)
+         )
+         SELECT * FROM masked
+         WHERE ($2::text IS NULL OR effective_status = $2)
+         ORDER BY started_at DESC, id DESC
+         LIMIT $5`,
+        [filter.flowSlug ?? null, filter.status ?? null, SYNC_OUTPUT_VALIDATION_NAMESPACE, nowSec, filter.limit],
+      ),
+    );
+    return result.rows.map(row => {
+      const masked = applySyncValidationMask(row, nowSec);
+      const { sync_validation_marker: _m, effective_status: _e, ...clean } = masked;
+      return clean;
+    });
+  };
+
+  const createPublishedMcpFlowBridge = (
+    identity: AuthIdentity,
+    quotaRef: { error: QuotaExceededError | null },
+  ) => {
     const flowIndex = new Map<string, { flowId: string; flowSlug: string; versionId: string; definition: ObjectValue; versionCreatedAt?: unknown }>();
-    let mcpQuotaError: QuotaExceededError | null = null;
-    const rpcResponse = await handleFlowMcpJsonRpc(rpcRequest, {
-      auth,
-      async listFlows(orgId) {
+    return {
+      async listFlows(orgId: string): Promise<PublishedFlowRecord[]> {
         if (orgId !== identity.orgId) return [];
         const rows = await withOrgTx(deps.pool, identity.orgId, client => client.query<{ id: string; slug: string; active_version_id: string; definition_json: ObjectValue; trigger_enabled: boolean; version_created_at?: unknown }>(
           `SELECT f.id, f.slug, f.active_version_id, v.definition_json, COALESCE(s.enabled, FALSE) AS trigger_enabled, v.published_at AS version_created_at
@@ -2581,7 +3029,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         }
         return records;
       },
-      async invokeFlow(orgId, toolName, args, callerAuth) {
+      async invokeFlow(
+        orgId: string,
+        toolName: string,
+        args: Record<string, unknown>,
+        callerAuth: ConsoleAuthSuccess,
+        options?: FlowInvokeOptions,
+      ) {
         if (orgId !== identity.orgId || callerAuth.orgId !== identity.orgId) throw new Error('Forbidden');
         const target = flowIndex.get(toolName);
         if (!target) throw new Error('Unknown MCP flow');
@@ -2591,12 +3045,18 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         const workflowId = `${identity.orgId}:${target.flowSlug}:mcp:${randomUUID()}`;
         const eventPayload: ObjectValue = { trigger: 'mcp_tool', toolName, arguments: args, actor: { subject: callerAuth.subject, orgRole: callerAuth.orgRole } };
         const person = object(args) ? personKey(args) : undefined;
+        const needsSyncValidationLease = options?.executionMode !== 'async' && Boolean(deps.workflowStarter.startSyncWebhook);
+        const clearBridgeValidationLease = (client: PoolClient, id: string) =>
+          client.query('DELETE FROM fl_state_kv WHERE namespace=$1 AND key=$2', [
+            SYNC_OUTPUT_VALIDATION_NAMESPACE,
+            id,
+          ]);
         const mcpExec = await withOrgTx(deps.pool, identity.orgId, async client => {
           const now = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
           try {
             await consumeQuota(client, identity.orgId, now);
           } catch (error) {
-            if (error instanceof QuotaExceededError) mcpQuotaError = error;
+            if (error instanceof QuotaExceededError) quotaRef.error = error;
             throw error;
           }
           const resolved = await resolveSubflowSnapshots(client, target.definition);
@@ -2605,34 +3065,314 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             "INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,person_key,cancel_on_withdrawal,started_at,lease_expires_at) VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,to_timestamp($11::double precision),to_timestamp($11::double precision + 60))",
             [runRecordId, identity.orgId, target.flowId, target.versionId, workflowId, attemptRunId, eventId, JSON.stringify(eventPayload), person ?? null, cancelOnWithdrawal(target.definition), now],
           );
+          if (needsSyncValidationLease) {
+            await client.query(
+              `INSERT INTO fl_state_kv (org_id,namespace,key,value_json,expires_at)
+               VALUES ($1,$2,$3,$4,NULL)
+               ON CONFLICT (org_id,namespace,key) DO UPDATE
+                 SET value_json=EXCLUDED.value_json,expires_at=NULL,updated_at=now()`,
+              [
+                identity.orgId,
+                SYNC_OUTPUT_VALIDATION_NAMESPACE,
+                runRecordId,
+                JSON.stringify({ pending: true, lease_until: now + 60 }),
+              ],
+            );
+          }
           return { subflows: resolved, strictMarker };
         });
         const { subflows, strictMarker } = mcpExec;
+        let expectedOutputSchema: JsonSchema | undefined;
+        try {
+          expectedOutputSchema = flowToMcpToolDescriptor({
+            flow: target.definition as FlowDefinition,
+            published: true,
+            enabled: true,
+          }).outputSchema;
+        } catch {
+          expectedOutputSchema = undefined;
+        }
         const request: StartWorkflowRequest = { workflowId, orgId: identity.orgId, flowId: target.flowId, flowSlug: target.flowSlug, flowVersionId: target.versionId, runRecordId, definition: target.definition, ...(Object.keys(subflows).length > 0 ? { subflows } : {}), triggerEventId: eventId, event: eventPayload, ...(person ? { personKey: person } : {}), cancelOnWithdrawal: cancelOnWithdrawal(target.definition), strictHttpV1: resolveStrictHttpV1(target.definition, subflows, target.versionCreatedAt, strictMarker) };
-        if (deps.workflowStarter.startSyncWebhook) {
-          let syncRes: SyncWebhookResult;
+        if (options?.executionMode !== 'async' && deps.workflowStarter.startSyncWebhook) {
+          let keepValidationMarker = false;
+          let leaseCleared = false;
           try {
-            syncRes = await deps.workflowStarter.startSyncWebhook(request);
-          } catch (error) {
-            if (isConfirmedNotStarted(error)) {
-              await withOrgTx(deps.pool, identity.orgId, client => markRunStartFailedAndRefund(client, identity.orgId, runRecordId, attemptRunId, 'MCP flow start failed', deps.nowSec?.() ?? Math.floor(Date.now() / 1000)));
-            } else if (isConfirmedStarted(error)) {
-              await withOrgTx(deps.pool, identity.orgId, client => markRunConfirmedStartedUnrecorded(client, runRecordId, attemptRunId));
-            } else {
-              await withOrgTx(deps.pool, identity.orgId, client => markRunUncertainStart(client, runRecordId, attemptRunId));
+            const startSync = deps.workflowStarter.startSyncWebhook.bind(deps.workflowStarter);
+            const syncOutcome = await raceSyncWithApprovalWatch(identity.orgId, runRecordId, () => startSync(request));
+            if (syncOutcome.kind === 'waiting_approval') {
+              keepValidationMarker = true;
+              const watchOutcome = await withOrgTx(deps.pool, identity.orgId, async client => {
+                const locked = await client.query<{ status: string }>(
+                  'SELECT status FROM fl_runs WHERE id=$1 FOR UPDATE',
+                  [runRecordId],
+                );
+                const lockedStatus = locked.rows[0]?.status;
+                let preservedIncompleteMarker = false;
+                let failedIncomplete = false;
+                if (lockedStatus === 'succeeded') {
+                  await client.query(
+                    "UPDATE fl_runs SET status='failed',error_summary='output_validation_incomplete',finished_at=COALESCE(finished_at,now()),lease_expires_at=NULL WHERE id=$1 AND status='succeeded'",
+                    [runRecordId],
+                  );
+                  await clearBridgeValidationLease(client, runRecordId);
+                  failedIncomplete = true;
+                } else if (lockedStatus === 'failed' || lockedStatus === 'cancelled') {
+                  await clearBridgeValidationLease(client, runRecordId);
+                } else if (
+                  expectedOutputSchema === undefined &&
+                  (lockedStatus === 'waiting_approval' ||
+                    lockedStatus === 'running' ||
+                    lockedStatus === 'waiting' ||
+                    lockedStatus === 'queued')
+                ) {
+                  await clearBridgeValidationLease(client, runRecordId);
+                } else {
+                  await markValidationIncomplete(client, identity.orgId, runRecordId);
+                  preservedIncompleteMarker = true;
+                }
+                const row = (await lookupRun(client, runRecordId)).rows[0] as ObjectValue | undefined;
+                return { row: row ?? syncOutcome.row, preservedIncompleteMarker, failedIncomplete };
+              });
+              leaseCleared = !watchOutcome.preservedIncompleteMarker;
+              keepValidationMarker = watchOutcome.preservedIncompleteMarker;
+              notifyRunUpdate(identity.orgId, runRecordId);
+              const persistedRunId =
+                typeof watchOutcome.row.run_id === 'string' && !watchOutcome.row.run_id.startsWith('pending:')
+                  ? watchOutcome.row.run_id
+                  : runRecordId;
+              const watchStatus =
+                typeof watchOutcome.row.status === 'string' ? watchOutcome.row.status : 'waiting_approval';
+              if (watchOutcome.failedIncomplete) {
+                return {
+                  workflowId,
+                  runId: persistedRunId,
+                  status: 'failed',
+                  output: null,
+                  outputRejected: true,
+                };
+              }
+              if (watchStatus === 'waiting_approval') {
+                return {
+                  workflowId,
+                  runId: persistedRunId,
+                  status: 'waiting_approval',
+                  pendingApproval: true,
+                  output: {
+                    pendingApproval: true,
+                    workflowId,
+                    runId: persistedRunId,
+                    runRecordId,
+                    status: 'waiting_approval',
+                  },
+                };
+              }
+              const watchIsAsyncResumed =
+                watchStatus === 'running' || watchStatus === 'waiting' || watchStatus === 'queued';
+              return {
+                workflowId,
+                runId: persistedRunId,
+                status: watchStatus,
+                output: undefined,
+                ...(watchIsAsyncResumed ? { asyncAccepted: true, resumedFromApproval: true } : {}),
+              };
             }
-            throw error;
+            if (syncOutcome.kind === 'error') {
+              const error = syncOutcome.error;
+              if (isConfirmedNotStarted(error)) {
+                await withOrgTx(deps.pool, identity.orgId, async client => {
+                  await markRunStartFailedAndRefund(client, identity.orgId, runRecordId, attemptRunId, 'MCP flow start failed', deps.nowSec?.() ?? Math.floor(Date.now() / 1000));
+                  await clearBridgeValidationLease(client, runRecordId);
+                });
+                leaseCleared = true;
+                notifyRunUpdate(identity.orgId, runRecordId);
+              } else if (isConfirmedStarted(error)) {
+                const bridgeStatus = error instanceof WorkflowBridgeError ? error.status : undefined;
+                const bridgeOutputRejected = error instanceof WorkflowBridgeError && error.outputRejected === true;
+                keepValidationMarker = true;
+                const reconciledOutcome = await withOrgTx(deps.pool, identity.orgId, async client => {
+                  const locked = await client.query<{ status: string }>(
+                    'SELECT status FROM fl_runs WHERE id=$1 FOR UPDATE',
+                    [runRecordId],
+                  );
+                  const lockedStatus = locked.rows[0]?.status;
+                  let preservedIncompleteMarker = false;
+                  if (bridgeStatus === 422) {
+                    await client.query(
+                      "UPDATE fl_runs SET status='failed',error_summary=$2,finished_at=COALESCE(finished_at,now()),lease_expires_at=NULL WHERE id=$1 AND status NOT IN ('failed','cancelled','waiting_approval')",
+                      [runRecordId, bridgeOutputRejected ? 'output_rejected' : 'workflow_execution_failed'],
+                    );
+                    if (lockedStatus === 'waiting_approval' && expectedOutputSchema !== undefined) {
+                      await markValidationIncomplete(client, identity.orgId, runRecordId);
+                      preservedIncompleteMarker = true;
+                    } else {
+                      await clearBridgeValidationLease(client, runRecordId);
+                    }
+                  } else {
+                    if (lockedStatus === 'pending') {
+                      await markRunConfirmedStartedUnrecorded(client, runRecordId, attemptRunId);
+                    }
+                    if (lockedStatus === 'succeeded') {
+                      await client.query(
+                        "UPDATE fl_runs SET status='failed',error_summary='output_validation_incomplete',finished_at=COALESCE(finished_at,now()),lease_expires_at=NULL WHERE id=$1 AND status='succeeded'",
+                        [runRecordId],
+                      );
+                      await clearBridgeValidationLease(client, runRecordId);
+                    } else if (lockedStatus === 'failed' || lockedStatus === 'cancelled') {
+                      await clearBridgeValidationLease(client, runRecordId);
+                    } else if (lockedStatus === 'waiting_approval' && expectedOutputSchema === undefined) {
+                      await clearBridgeValidationLease(client, runRecordId);
+                    } else {
+                      await markValidationIncomplete(client, identity.orgId, runRecordId);
+                      preservedIncompleteMarker = true;
+                    }
+                  }
+                  const row = (await lookupRun(client, runRecordId)).rows[0] as ObjectValue | undefined;
+                  return { row, preservedIncompleteMarker };
+                });
+                const reconciled = reconciledOutcome.row;
+                leaseCleared = !reconciledOutcome.preservedIncompleteMarker;
+                keepValidationMarker = reconciledOutcome.preservedIncompleteMarker;
+                notifyRunUpdate(identity.orgId, runRecordId);
+                const persistedRunId =
+                  reconciled && typeof reconciled.run_id === 'string' && !reconciled.run_id.startsWith('pending:')
+                    ? reconciled.run_id
+                    : runRecordId;
+                if (reconciled && reconciled.status === 'waiting_approval') {
+                  return {
+                    workflowId,
+                    runId: persistedRunId,
+                    status: 'waiting_approval',
+                    pendingApproval: true,
+                    output: {
+                      pendingApproval: true,
+                      workflowId,
+                      runId: persistedRunId,
+                      runRecordId,
+                      status: 'waiting_approval',
+                    },
+                  };
+                }
+                if (bridgeStatus === 422) {
+                  return {
+                    workflowId,
+                    runId: persistedRunId,
+                    status: 'failed',
+                    output: bridgeOutputRejected ? null : { error: 'workflow_execution_failed' },
+                    ...(bridgeOutputRejected ? { outputRejected: true } : {}),
+                  };
+                }
+              } else {
+                keepValidationMarker = true;
+                await withOrgTx(deps.pool, identity.orgId, client => markRunUncertainStart(client, runRecordId, attemptRunId)).catch(() => {});
+                notifyRunUpdate(identity.orgId, runRecordId);
+              }
+              throw error;
+            }
+            const syncRes = syncOutcome.result;
+            const runId = nonempty(syncRes.runId) ? syncRes.runId : runRecordId;
+            const status = normalizedRunStatus(syncRes.runStatus);
+            const output = syncRes.output !== undefined ? syncRes.output : syncRes.body;
+            const outputRejected =
+              scanRawSecrets(output).length > 0 ||
+              (['succeeded', 'completed'].includes(status) &&
+                expectedOutputSchema !== undefined &&
+                !matchesJsonSchema(output, expectedOutputSchema));
+            const syncOutputValidated = !outputRejected && ['succeeded', 'completed'].includes(status);
+            if (!syncOutputValidated) keepValidationMarker = true;
+            let earlyReturnMarkedIncomplete = false;
+            let earlyReturnFailedIncomplete = false;
+            let reconciledTerminalStatus: 'failed' | 'cancelled' | undefined;
+            try {
+              await withOrgTx(deps.pool, identity.orgId, async client => {
+                if (outputRejected) {
+                  await client.query(
+                    "UPDATE fl_runs SET run_id=COALESCE($2,run_id),status='failed',error_summary='output_rejected',finished_at=COALESCE(finished_at,now()),lease_expires_at=NULL WHERE id=$1",
+                    [runRecordId, runId],
+                  );
+                  await clearBridgeValidationLease(client, runRecordId);
+                } else if (!syncOutputValidated) {
+                  const locked = await client.query<{ status: string }>(
+                    'SELECT status FROM fl_runs WHERE id=$1 FOR UPDATE',
+                    [runRecordId],
+                  );
+                  const lockedStatus = locked.rows[0]?.status;
+                  if (lockedStatus === 'succeeded') {
+                    await client.query(
+                      "UPDATE fl_runs SET run_id=COALESCE($2,run_id),status='failed',error_summary='output_validation_incomplete',finished_at=COALESCE(finished_at,now()),lease_expires_at=NULL WHERE id=$1 AND status='succeeded'",
+                      [runRecordId, runId],
+                    );
+                    await clearBridgeValidationLease(client, runRecordId);
+                    earlyReturnFailedIncomplete = true;
+                  } else {
+                    const updated = await client.query<{ status: string }>(
+                      "UPDATE fl_runs SET run_id=COALESCE($2,run_id),status=CASE WHEN status='pending' OR status='timed_out' THEN $3 ELSE status END,error_summary=CASE WHEN status='pending' OR status='timed_out' THEN NULL ELSE error_summary END,finished_at=CASE WHEN (status='pending' OR status='timed_out') AND $3 IN ('succeeded','failed','cancelled','timed_out') THEN now() WHEN status='timed_out' THEN NULL ELSE finished_at END,lease_expires_at=NULL WHERE id=$1 AND (run_id=$4 OR (run_id LIKE 'pending:%' AND status='timed_out')) RETURNING status",
+                      [runRecordId, runId, status, attemptRunId],
+                    );
+                    const postStatus = updated.rows[0]?.status ?? lockedStatus;
+                    if (postStatus === 'failed' || postStatus === 'cancelled') {
+                      reconciledTerminalStatus = postStatus;
+                      await clearBridgeValidationLease(client, runRecordId);
+                    } else if (
+                      expectedOutputSchema === undefined &&
+                      (status === 'running' || status === 'waiting_approval') &&
+                      (postStatus === 'running' || postStatus === 'waiting_approval')
+                    ) {
+                      await clearBridgeValidationLease(client, runRecordId);
+                    } else {
+                      await markValidationIncomplete(client, identity.orgId, runRecordId);
+                      earlyReturnMarkedIncomplete = true;
+                    }
+                  }
+                } else {
+                  await client.query("UPDATE fl_runs SET run_id=COALESCE($2,run_id),status=CASE WHEN status='pending' OR status='timed_out' THEN $3 ELSE status END,error_summary=CASE WHEN status='pending' OR status='timed_out' THEN NULL ELSE error_summary END,finished_at=CASE WHEN (status='pending' OR status='timed_out') AND $3 IN ('succeeded','failed','cancelled','timed_out') THEN now() WHEN status='timed_out' THEN NULL ELSE finished_at END,lease_expires_at=NULL WHERE id=$1 AND (run_id=$4 OR (run_id LIKE 'pending:%' AND status='timed_out'))", [runRecordId, runId, status, attemptRunId]);
+                  await clearBridgeValidationLease(client, runRecordId);
+                }
+              });
+              leaseCleared = !earlyReturnMarkedIncomplete;
+              keepValidationMarker = earlyReturnMarkedIncomplete;
+              notifyRunUpdate(identity.orgId, runRecordId);
+            } catch (error) {
+              keepValidationMarker = true;
+              if (outputRejected) {
+                await withOrgTx(deps.pool, identity.orgId, client =>
+                  client.query(
+                    `UPDATE fl_state_kv SET value_json='{"rejected":true}'::jsonb,expires_at=NULL,updated_at=now() WHERE namespace=$1 AND key=$2`,
+                    [SYNC_OUTPUT_VALIDATION_NAMESPACE, runRecordId],
+                  ),
+                ).catch(() => {});
+              } else if (!syncOutputValidated) {
+                await withOrgTx(deps.pool, identity.orgId, client =>
+                  markValidationIncomplete(client, identity.orgId, runRecordId),
+                ).catch(() => {});
+              } else {
+                await withOrgTx(deps.pool, identity.orgId, client => markRunConfirmedStartedUnrecorded(client, runRecordId, attemptRunId)).catch(() => {});
+              }
+              notifyRunUpdate(identity.orgId, runRecordId);
+              throw error;
+            }
+            if (earlyReturnFailedIncomplete) {
+              return {
+                workflowId,
+                runId,
+                status: 'failed',
+                output: null,
+                outputRejected: true,
+              };
+            }
+            const responseStatus = reconciledTerminalStatus ?? (outputRejected ? 'failed' : status);
+            return {
+              workflowId,
+              runId,
+              status: responseStatus,
+              output: reconciledTerminalStatus ? undefined : output,
+              ...(responseStatus === 'waiting_approval' && !outputRejected ? { pendingApproval: true } : {}),
+            };
+          } finally {
+            if (!leaseCleared && !keepValidationMarker) {
+              await withOrgTx(deps.pool, identity.orgId, client => clearBridgeValidationLease(client, runRecordId)).catch(() => {});
+              notifyRunUpdate(identity.orgId, runRecordId);
+            }
           }
-          const runId = nonempty(syncRes.runId) ? syncRes.runId : runRecordId;
-          const status = normalizedRunStatus(syncRes.runStatus);
-          const output = syncRes.output !== undefined ? syncRes.output : syncRes.body;
-          try {
-            await withOrgTx(deps.pool, identity.orgId, client => client.query("UPDATE fl_runs SET run_id=COALESCE($2,run_id),status=CASE WHEN status='pending' OR status='timed_out' THEN $3 ELSE status END,error_summary=CASE WHEN status='pending' OR status='timed_out' THEN NULL ELSE error_summary END,finished_at=CASE WHEN (status='pending' OR status='timed_out') AND $3 IN ('succeeded','failed','cancelled','timed_out') THEN now() WHEN status='timed_out' THEN NULL ELSE finished_at END,lease_expires_at=NULL WHERE id=$1 AND (run_id=$4 OR (run_id LIKE 'pending:%' AND status='timed_out'))", [runRecordId, runId, status, attemptRunId]));
-          } catch (error) {
-            await withOrgTx(deps.pool, identity.orgId, client => markRunConfirmedStartedUnrecorded(client, runRecordId, attemptRunId)).catch(() => {});
-            throw error;
-          }
-          return { workflowId, runId, status, output };
         }
         let started: StartWorkflowResult;
         try {
@@ -2654,10 +3394,1162 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           await withOrgTx(deps.pool, identity.orgId, client => markRunConfirmedStartedUnrecorded(client, runRecordId, attemptRunId)).catch(() => {});
           throw error;
         }
+        if (options?.executionMode === 'async') {
+          return {
+            workflowId: started.workflowId,
+            runId: started.runId,
+            status: 'running',
+            asyncAccepted: true,
+            output: {
+              accepted: true,
+              workflowId: started.workflowId,
+              runId: started.runId,
+              runRecordId,
+              status: 'running',
+              pollTool: 'archway_flows_get_run',
+            },
+          };
+        }
         return { workflowId: started.workflowId, runId: started.runId, status: 'running', output: { workflowId: started.workflowId, runId: started.runId, status: 'running' } };
       },
+    };
+  };
+
+  const createControlPlaneMcpHandlers = (
+    identity: AuthIdentity,
+    auth: ConsoleAuthSuccess,
+    rawAuthHeader: string | undefined,
+    quotaRef: { error: QuotaExceededError | null },
+    rateLimitRef: { response: Response | null },
+    abortSignal?: AbortSignal,
+  ): ControlPlaneMcpHandlers => {
+    const callInternalApi = async (
+      method: 'GET' | 'POST',
+      path: string,
+      body?: unknown,
+    ): Promise<Record<string, unknown>> => {
+      const headers = new Headers();
+      if (rawAuthHeader) headers.set('authorization', rawAuthHeader);
+      if (body !== undefined) headers.set('content-type', 'application/json');
+      const res = await app.request(new URL(path, 'http://internal.flows.local').toString(), {
+        method,
+        headers,
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+      const text = await res.text();
+      let parsed: unknown = null;
+      if (text.trim()) {
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          parsed = null;
+        }
+      }
+      if (res.status === 429) {
+        const safeHeaders = new Headers({ 'content-type': res.headers.get('content-type') ?? 'application/json' });
+        const retryAfter = res.headers.get('retry-after');
+        if (retryAfter) safeHeaders.set('retry-after', retryAfter);
+        const refPolicy = res.headers.get('referrer-policy');
+        if (refPolicy) safeHeaders.set('referrer-policy', refPolicy);
+        rateLimitRef.response = new Response(text, { status: 429, headers: safeHeaders });
+        throw new McpControlPlaneError('tool_error', 'rate_limited', object(parsed) ? parsed : undefined);
+      }
+      if (res.status === 403) {
+        throw new McpControlPlaneError('forbidden', 'Forbidden');
+      }
+      if (res.status === 400) {
+        const msg = object(parsed) && typeof parsed.error === 'string' ? parsed.error : 'Invalid params';
+        throw new McpControlPlaneError('invalid_params', msg);
+      }
+      if (!res.ok) {
+        const msg = object(parsed) && typeof parsed.error === 'string' ? parsed.error : `http_${res.status}`;
+        throw new McpControlPlaneError('tool_error', msg, object(parsed) ? parsed : undefined);
+      }
+      return object(parsed) ? parsed : { ok: true, data: parsed };
+    };
+
+    const parseErrorResponse = async (res: Response): Promise<Record<string, unknown>> => {
+      const text = await res.text();
+      if (res.status === 429) {
+        const safeHeaders = new Headers({ 'content-type': res.headers.get('content-type') ?? 'application/json' });
+        const retryAfter = res.headers.get('retry-after');
+        if (retryAfter) safeHeaders.set('retry-after', retryAfter);
+        rateLimitRef.response = new Response(text, { status: 429, headers: safeHeaders });
+      }
+      try {
+        const parsed = JSON.parse(text);
+        return object(parsed) ? parsed : { ok: false, error: `http_${res.status}` };
+      } catch {
+        return { ok: false, error: `http_${res.status}` };
+      }
+    };
+
+    return {
+      auth,
+      async listFlows(orgId, args) {
+        if (orgId !== identity.orgId) throw new McpControlPlaneError('forbidden', 'Forbidden');
+        const rows = await withOrgTx(deps.pool, identity.orgId, client =>
+          client.query<{
+            id: string;
+            slug: string;
+            title: string;
+            description: string | null;
+            status: string;
+            active_version_id: string | null;
+            active_version_num: number | null;
+            latest_version_id: string | null;
+            latest_version_num: number | null;
+            trigger_type: string | null;
+          }>(
+            `SELECT f.id, f.slug, f.title, f.description, f.status, f.active_version_id,
+                    av.version_num AS active_version_num,
+                    lv.id AS latest_version_id,
+                    lv.version_num AS latest_version_num,
+                    COALESCE(av.definition_json->'trigger'->>'type', lv.definition_json->'trigger'->>'type') AS trigger_type
+             FROM fl_flows f
+             LEFT JOIN fl_flow_versions av ON av.org_id = f.org_id AND av.flow_id = f.id AND av.id = f.active_version_id
+             LEFT JOIN LATERAL (
+               SELECT id, version_num, definition_json
+               FROM fl_flow_versions
+               WHERE org_id = f.org_id AND flow_id = f.id
+               ORDER BY version_num DESC
+               LIMIT 1
+             ) lv ON TRUE
+             WHERE ($1::text IS NULL OR f.status = $1)
+             ORDER BY f.slug`,
+            [args.status ?? null],
+          ),
+        );
+        return { ok: true, count: rows.rows.length, flows: rows.rows };
+      },
+      async getFlow(orgId, args) {
+        if (orgId !== identity.orgId) throw new McpControlPlaneError('forbidden', 'Forbidden');
+        const flow = await callInternalApi('GET', `/v1/flows/${encodeURIComponent(args.slug)}`);
+        return { ok: true, flow };
+      },
+      async discoverTools(orgId, args) {
+        if (orgId !== identity.orgId) throw new McpControlPlaneError('forbidden', 'Forbidden');
+        const qs = new URLSearchParams({ profile: args.connectProfileSlug });
+        if (args.refresh === true) qs.set('refresh', '1');
+        const data = await callInternalApi('GET', `/v1/connect/tools?${qs.toString()}`);
+        return {
+          ...data,
+          ...(args.includeWebhookProviders === true ? { webhookProviders: WEBHOOK_PROVIDERS } : {}),
+        };
+      },
+      async getObservedSchemas(orgId, args) {
+        if (orgId !== identity.orgId) throw new McpControlPlaneError('forbidden', 'Forbidden');
+        return callInternalApi('GET', `/v1/flows/${encodeURIComponent(args.slug)}/observed-schemas`);
+      },
+      async validateFlow(orgId, args) {
+        if (orgId !== identity.orgId) throw new McpControlPlaneError('forbidden', 'Forbidden');
+        const secrets = scanRawSecrets(args.definition);
+        if (secrets.length > 0) {
+          return {
+            ok: false,
+            findings: secrets.map(finding => ({ ...finding, severity: 'error', rule: 'R10_NO_RAW_SECRETS' })),
+          };
+        }
+        const subflows = await loadExternalSubflowsForDefinitions(identity.orgId, [args.definition]);
+        const resolved = await resolveValidatorForDefinitions(
+          identity.orgId,
+          [args.definition, ...Object.values(subflows)],
+          subflows,
+        );
+        if (!resolved.ok) {
+          const details = await parseErrorResponse(resolved.errorResponse);
+          throw new McpControlPlaneError(
+            'tool_error',
+            typeof details.error === 'string' ? details.error : 'connect_discovery_unavailable',
+            details,
+          );
+        }
+        const result = resolved.validator.validateFlow(args.definition);
+        const subflowCheck = validateExternalSubflows(resolved.validator, subflows);
+        const findings = [...result.findings, ...(subflowCheck.ok ? [] : subflowCheck.findings)];
+        return { ok: result.ok && subflowCheck.ok, findings };
+      },
+      async importN8n(orgId, args) {
+        if (orgId !== identity.orgId) throw new McpControlPlaneError('forbidden', 'Forbidden');
+        try {
+          const imported = importN8nWorkflow(args.workflow, {
+            ...(args.slug ? { slug: args.slug } : {}),
+            ...(args.title ? { title: args.title } : {}),
+            ...(args.connectProfileSlug ? { connectProfileSlug: args.connectProfileSlug } : {}),
+          });
+          return { ok: true, definition: imported.definition, report: imported.report };
+        } catch (cause) {
+          throw new McpControlPlaneError(
+            'tool_error',
+            cause instanceof Error ? cause.message : 'n8n_import_failed',
+          );
+        }
+      },
+      async saveDraft(orgId, args, callerAuth) {
+        if (orgId !== identity.orgId || callerAuth.orgId !== identity.orgId || !canAuthor(identity)) {
+          throw new McpControlPlaneError('forbidden', 'Forbidden');
+        }
+        const definition = args.definition;
+        const secrets = scanRawSecrets(definition);
+        if (secrets.length > 0) {
+          return {
+            ok: false,
+            findings: secrets.map(finding => ({ ...finding, severity: 'error', rule: 'R10_NO_RAW_SECRETS' })),
+          };
+        }
+        if (
+          typeof definition.slug !== 'string' ||
+          !slugPattern.test(definition.slug) ||
+          !nonempty(definition.title) ||
+          definition.title.length > 160 ||
+          (definition.description !== undefined &&
+            (typeof definition.description !== 'string' || definition.description.length > 1000))
+        ) {
+          throw new McpControlPlaneError('invalid_params', 'Flow definition requires valid slug and title');
+        }
+        const slug = definition.slug;
+        const title = definition.title;
+        const description = typeof definition.description === 'string' ? definition.description : null;
+        const verSubflows = await loadExternalSubflowsForDefinitions(identity.orgId, [definition]);
+        let outcome:
+          | { readonly retryDiscovery: true }
+          | { readonly kind: 'conflict' }
+          | {
+              readonly kind: 'ok';
+              readonly created: boolean;
+              readonly flowId: string;
+              readonly flowVersionId: string;
+              readonly versionNum: number;
+              readonly contentSha256: string;
+            } = { retryDiscovery: true };
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const resolvedVal = await resolveValidatorForDefinitions(
+            identity.orgId,
+            [definition, ...Object.values(verSubflows)],
+            verSubflows,
+          );
+          if (!resolvedVal.ok) {
+            const details = await parseErrorResponse(resolvedVal.errorResponse);
+            throw new McpControlPlaneError(
+              'tool_error',
+              typeof details.error === 'string' ? details.error : 'connect_discovery_unavailable',
+              details,
+            );
+          }
+          const validation = resolvedVal.validator.validateFlow(definition);
+          if (!validation.ok) return { ok: false, findings: validation.findings };
+          const subflowCheck = validateExternalSubflows(resolvedVal.validator, verSubflows);
+          if (!subflowCheck.ok) return { ok: false, findings: subflowCheck.findings };
+          outcome = await withOrgTx(deps.pool, identity.orgId, async (client) => {
+            await client.query("SELECT pg_advisory_xact_lock(hashtextextended('flows-config:' || $1, 0))", [identity.orgId]);
+            assertCapturedGenerationsCurrent(resolvedVal.capturedGenerations);
+            const existing = await client.query<FlowRow>(
+              'SELECT id,slug,title,description,status,active_version_id FROM fl_flows WHERE slug=$1 FOR UPDATE',
+              [slug],
+            );
+            assertCapturedGenerationsCurrent(resolvedVal.capturedGenerations);
+            if (existing.rows[0] && args.createOnly === true) {
+              return { kind: 'conflict' as const };
+            }
+            let flowId = existing.rows[0]?.id;
+            let created = false;
+            if (!flowId) {
+              flowId = randomUUID();
+              created = true;
+              await client.query(
+                `INSERT INTO fl_flows (id, org_id, slug, title, description, status) VALUES ($1,$2,$3,$4,$5,'draft')`,
+                [flowId, identity.orgId, slug, title, description],
+              );
+              await recordAuditEvent(client, {
+                orgId: identity.orgId,
+                actorId: identity.actorId,
+                actorRole: identity.orgRole ?? 'editor',
+                action: 'flow.created',
+                resourceType: 'flow',
+                resourceId: slug,
+                summary: `Created flow ${slug}`,
+                metadata: { flow_id: flowId, via: 'mcp_control_plane' },
+              });
+            }
+            const canonicalDefinition = canonicalizeExternalSubflowPins(definition);
+            const inserted = await client.query<{ id: string; version_num: number; content_sha256: string }>(
+              `INSERT INTO fl_flow_versions (id,org_id,flow_id,version_num,definition_json,content_sha256,schema_pins_json,published_by)
+               VALUES ($1,$2,$3,(SELECT COALESCE(MAX(version_num),0)+1 FROM fl_flow_versions WHERE flow_id=$3),$4,$5,$6,$7)
+               RETURNING id,version_num,content_sha256`,
+              [
+                randomUUID(),
+                identity.orgId,
+                flowId,
+                JSON.stringify(canonicalDefinition),
+                sha256Hex(canonicalizeJson(canonicalDefinition)),
+                '{}',
+                identity.actorId,
+              ],
+            );
+            const ver = inserted.rows[0]!;
+            await recordAuditEvent(client, {
+              orgId: identity.orgId,
+              actorId: identity.actorId,
+              actorRole: identity.orgRole ?? 'editor',
+              action: 'flow.version_created',
+              resourceType: 'flow_version',
+              resourceId: ver.id,
+              summary: `Created version for ${slug}`,
+              metadata: { flow_slug: slug, content_sha256: ver.content_sha256, via: 'mcp_control_plane' },
+            });
+            assertCapturedGenerationsCurrent(resolvedVal.capturedGenerations);
+            return {
+              kind: 'ok' as const,
+              created,
+              flowId,
+              flowVersionId: ver.id,
+              versionNum: Number(ver.version_num),
+              contentSha256: ver.content_sha256,
+            };
+          }).catch((err: unknown) => {
+            if (err instanceof DiscoverySupersededError) return { retryDiscovery: true as const };
+            throw err;
+          });
+          if ('retryDiscovery' in outcome) continue;
+          break;
+        }
+        if ('retryDiscovery' in outcome) {
+          throw new McpControlPlaneError('tool_error', 'connect_discovery_superseded');
+        }
+        if (outcome.kind === 'conflict') {
+          throw new McpControlPlaneError('tool_error', 'slug_already_exists', { slug });
+        }
+        return {
+          ok: true,
+          created: outcome.created,
+          flowId: outcome.flowId,
+          slug,
+          flowVersionId: outcome.flowVersionId,
+          versionNum: outcome.versionNum,
+          contentSha256: outcome.contentSha256,
+        };
+      },
+      async testStep(orgId, args) {
+        if (orgId !== identity.orgId) throw new McpControlPlaneError('forbidden', 'Forbidden');
+        return callInternalApi('POST', `/v1/flows/${encodeURIComponent(args.slug)}/test-step`, {
+          nodeId: args.nodeId,
+          ...(args.flowVersionId ? { flow_version_id: args.flowVersionId } : {}),
+          ...(args.definition ? { definition: args.definition } : {}),
+          ...(args.pinData ? { pinData: args.pinData } : {}),
+          ...(args.triggerPayload !== undefined ? { triggerPayload: args.triggerPayload } : {}),
+          ...(args.ignoreTargetPin !== undefined ? { ignoreTargetPin: args.ignoreTargetPin } : {}),
+        });
+      },
+      async simulateFlow(orgId, args) {
+        if (orgId !== identity.orgId) throw new McpControlPlaneError('forbidden', 'Forbidden');
+        return callInternalApi('POST', `/v1/flows/${encodeURIComponent(args.slug)}/simulate`, {
+          ...(args.flowVersionId ? { flow_version_id: args.flowVersionId } : {}),
+          ...(args.pinData ? { pinData: args.pinData } : {}),
+          ...(args.triggerPayload !== undefined ? { triggerPayload: args.triggerPayload } : {}),
+        });
+      },
+      async publishFlow(orgId, args) {
+        if (orgId !== identity.orgId) throw new McpControlPlaneError('forbidden', 'Forbidden');
+        return callInternalApi('POST', `/v1/flows/${encodeURIComponent(args.slug)}/publish`, {
+          flow_version_id: args.flowVersionId,
+        });
+      },
+      async triggerRun(orgId, args, callerAuth) {
+        if (orgId !== identity.orgId || callerAuth.orgId !== identity.orgId) {
+          throw new McpControlPlaneError('forbidden', 'Forbidden');
+        }
+        const loaded = await withOrgTx(deps.pool, identity.orgId, async client => {
+          const row = await client.query<{
+            id: string;
+            slug: string;
+            status: string;
+            active_version_id: string | null;
+            definition_json: ObjectValue | null;
+            version_created_at?: unknown;
+            mcp_trigger_enabled: boolean;
+          }>(
+            `SELECT f.id, f.slug, f.status, f.active_version_id, v.definition_json, v.published_at AS version_created_at,
+                    COALESCE(s.enabled, FALSE) AS mcp_trigger_enabled
+             FROM fl_flows f
+             LEFT JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=f.active_version_id
+             LEFT JOIN fl_trigger_subscriptions s ON s.org_id=f.org_id AND s.flow_id=f.id AND s.flow_version_id=f.active_version_id AND s.trigger_kind='mcp_tool' AND s.enabled=TRUE
+             WHERE f.slug=$1`,
+            [args.slug],
+          );
+          return row.rows[0] ?? null;
+        });
+        if (!loaded) throw new McpControlPlaneError('tool_error', 'not_found', { slug: args.slug });
+        if (loaded.status !== 'active' || !loaded.active_version_id || !loaded.definition_json) {
+          throw new McpControlPlaneError('tool_error', 'flow_not_active', { slug: args.slug });
+        }
+        const definition = loaded.definition_json;
+        const trigger = object(definition.trigger) ? definition.trigger : null;
+        const triggerType = trigger && typeof trigger.type === 'string' ? trigger.type : 'unknown';
+        if (triggerType !== 'manual' && triggerType !== 'mcp_tool') {
+          throw new McpControlPlaneError('tool_error', 'trigger_not_supported', { triggerType });
+        }
+        const payload = object(args.payload) ? args.payload : {};
+        let mcpDescriptor: ReturnType<typeof flowToMcpToolDescriptor> | null = null;
+        if (triggerType === 'mcp_tool') {
+          if (!loaded.mcp_trigger_enabled) {
+            throw new McpControlPlaneError('tool_error', 'trigger_disabled', { slug: args.slug });
+          }
+          try {
+            mcpDescriptor = flowToMcpToolDescriptor({
+              flow: definition as FlowDefinition,
+              published: true,
+              enabled: true,
+            });
+          } catch {
+            throw new McpControlPlaneError('tool_error', 'invalid_mcp_tool_descriptor', { slug: args.slug });
+          }
+          if (!matchesJsonSchema(payload, mcpDescriptor.inputSchema)) {
+            throw new McpControlPlaneError('invalid_params', 'Payload does not match flow inputSchema');
+          }
+        }
+        const annotations = mcpDescriptor?.annotations ?? deriveFlowToolAnnotations(definition as FlowDefinition);
+        const canTrigger = annotations.readOnlyHint
+          ? ['owner', 'admin', 'editor'].includes(callerAuth.orgRole) &&
+            (callerAuth.scopes.includes('flows:read') || callerAuth.firstPartyProfileSession === true)
+          : ['owner', 'admin'].includes(callerAuth.orgRole) &&
+            (callerAuth.scopes.includes('flows:write') || callerAuth.firstPartyProfileSession === true);
+        if (!canTrigger) {
+          throw new McpControlPlaneError('forbidden', 'Forbidden');
+        }
+        const keySuffix = args.idempotencyKey ?? randomUUID();
+        const workflowId = `${identity.orgId}:${loaded.slug}:agent:${keySuffix}`;
+        const triggerEventId = `agent:${keySuffix}`;
+        const freshRunRecordId = randomUUID();
+        const attemptRunId = `pending:${freshRunRecordId}`;
+        const eventPayload: ObjectValue =
+          triggerType === 'mcp_tool'
+            ? {
+                trigger: 'mcp_tool',
+                toolName: mcpDescriptor?.name ?? mcpToolNameForFlow(definition) ?? loaded.slug,
+                arguments: payload,
+                actor: { subject: callerAuth.subject, orgRole: callerAuth.orgRole },
+              }
+            : {
+                ...payload,
+                trigger: 'manual',
+                actor: { subject: callerAuth.subject, orgRole: callerAuth.orgRole },
+              };
+        const effectiveMode = args.mode ?? 'sync';
+        const needsSyncValidationLease = effectiveMode === 'sync' && Boolean(deps.workflowStarter.startSyncWebhook);
+        const person = personKey(payload);
+        const lookupDuplicateWithValidation = (
+          client: PoolClient,
+          keySql: string,
+          param: string,
+          signal?: AbortSignal,
+          deadlineMs?: number,
+        ) => {
+          if (signal?.aborted || (deadlineMs !== undefined && Date.now() >= deadlineMs)) {
+            return Promise.resolve({ rows: [] as ObjectValue[] });
+          }
+          return client.query<ObjectValue>(
+            `SELECT r.*, f.slug AS flow_slug,
+                    (SELECT k.value_json FROM fl_state_kv k
+                     WHERE k.org_id = r.org_id
+                       AND k.namespace = $2
+                       AND k.key = r.id) AS sync_validation_marker
+             FROM fl_runs r
+             JOIN fl_flows f ON f.org_id = r.org_id AND f.id = r.flow_id
+             WHERE ${keySql}`,
+            [param, SYNC_OUTPUT_VALIDATION_NAMESPACE],
+          );
+        };
+        const clearValidationLease = (client: PoolClient, id: string) =>
+          client.query('DELETE FROM fl_state_kv WHERE namespace=$1 AND key=$2', [
+            SYNC_OUTPUT_VALIDATION_NAMESPACE,
+            id,
+          ]);
+        const isValidationInFlight = (row: ObjectValue, nowSec: number): boolean => {
+          if (row.status !== 'succeeded' || !object(row.sync_validation_marker)) return false;
+          if (row.sync_validation_marker.rejected === true) return false;
+          const leaseUntil =
+            typeof row.sync_validation_marker.lease_until === 'number' &&
+            Number.isFinite(row.sync_validation_marker.lease_until)
+              ? row.sync_validation_marker.lease_until
+              : 0;
+          return nowSec < leaseUntil;
+        };
+        const claim = await withOrgTx(deps.pool, identity.orgId, async client => {
+          const now = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
+          const inserted = await client.query<{ id: string }>(
+            `INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,person_key,cancel_on_withdrawal,started_at,lease_expires_at)
+             VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,to_timestamp($11::double precision),to_timestamp($11::double precision + 60))
+             ON CONFLICT (org_id,workflow_id) DO UPDATE
+               SET flow_id = EXCLUDED.flow_id,
+                   flow_version_id = EXCLUDED.flow_version_id,
+                   run_id = EXCLUDED.run_id,
+                   status = 'pending',
+                   trigger_event_id = EXCLUDED.trigger_event_id,
+                   trigger_payload_json = EXCLUDED.trigger_payload_json,
+                   person_key = EXCLUDED.person_key,
+                   cancel_on_withdrawal = EXCLUDED.cancel_on_withdrawal,
+                   error_summary = NULL,
+                   started_at = EXCLUDED.started_at,
+                   finished_at = NULL,
+                   lease_expires_at = EXCLUDED.lease_expires_at
+               WHERE fl_runs.status = 'start_failed'
+             RETURNING id`,
+            [
+              freshRunRecordId,
+              identity.orgId,
+              loaded.id,
+              loaded.active_version_id,
+              workflowId,
+              attemptRunId,
+              triggerEventId,
+              JSON.stringify(eventPayload),
+              person ?? null,
+              cancelOnWithdrawal(definition),
+              now,
+            ],
+          );
+          if (!inserted.rows[0]) {
+            const existing = await lookupDuplicateWithValidation(client, 'r.workflow_id=$1', workflowId);
+            return { kind: 'duplicate' as const, run: existing.rows[0] ?? null };
+          }
+          const claimedId = inserted.rows[0].id;
+          try {
+            await consumeQuota(client, identity.orgId, now, claimedId);
+          } catch (error) {
+            if (error instanceof QuotaExceededError) quotaRef.error = error;
+            throw error;
+          }
+          if (needsSyncValidationLease) {
+            await client.query(
+              `INSERT INTO fl_state_kv (org_id,namespace,key,value_json,expires_at)
+               VALUES ($1,$2,$3,$4,NULL)
+               ON CONFLICT (org_id,namespace,key) DO UPDATE
+                 SET value_json=EXCLUDED.value_json,expires_at=NULL,updated_at=now()`,
+              [
+                identity.orgId,
+                SYNC_OUTPUT_VALIDATION_NAMESPACE,
+                claimedId,
+                JSON.stringify({ pending: true, lease_until: now + 60 }),
+              ],
+            );
+          }
+          await recordAuditEvent(client, {
+            orgId: identity.orgId,
+            actorId: identity.actorId,
+            actorRole: identity.orgRole ?? 'editor',
+            action: 'run.triggered_by_agent',
+            resourceType: 'run',
+            resourceId: claimedId,
+            summary: `Triggered ${loaded.slug} via MCP control plane`,
+            metadata: {
+              flow_slug: loaded.slug,
+              mode: args.mode ?? 'sync',
+              has_idempotency_key: args.idempotencyKey !== undefined,
+            },
+          });
+          const subflows = await resolveSubflowSnapshots(client, definition);
+          const strictMarker = await hasStrictHttpV1Marker(client, loaded.active_version_id!);
+          return { kind: 'claimed' as const, runRecordId: claimedId, subflows, strictMarker };
+        });
+        if (claim.kind === 'duplicate') {
+          if (!claim.run) throw new McpControlPlaneError('tool_error', 'duplicate_run_unavailable');
+          let dupRun = claim.run;
+          const dupId = String(dupRun.id);
+          const dupWaitMs = Math.trunc(clampFinite(args.waitTimeoutMs, 5_000, 100, 15_000));
+          const dupDeadline = Date.now() + dupWaitMs;
+          if (abortSignal?.aborted) {
+            throw new McpControlPlaneError('tool_error', 'request_aborted');
+          }
+          const nowInit = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
+          if (isValidationInFlight(dupRun, nowInit)) {
+            let valWake: (() => void) | null = null;
+            const onValWake = () => {
+              if (valWake) {
+                const fn = valWake;
+                valWake = null;
+                fn();
+              }
+            };
+            const unsubVal = subscribeRunUpdate(identity.orgId, dupId, onValWake);
+            abortSignal?.addEventListener('abort', onValWake, { once: true });
+            try {
+              while (!abortSignal?.aborted && Date.now() < dupDeadline) {
+                const nowLoop = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
+                if (!isValidationInFlight(dupRun, nowLoop)) break;
+                const remaining = dupDeadline - Date.now();
+                if (remaining <= 0) break;
+                await new Promise<void>(resolve => {
+                  let timer: ReturnType<typeof setTimeout> | null = null;
+                  const done = () => {
+                    if (timer !== null) {
+                      clearTimeout(timer);
+                      timer = null;
+                    }
+                    if (valWake === done) valWake = null;
+                    resolve();
+                  };
+                  valWake = done;
+                  if (abortSignal?.aborted) {
+                    done();
+                    return;
+                  }
+                  timer = setTimeout(done, Math.min(50, remaining));
+                });
+                if (abortSignal?.aborted) {
+                  throw new McpControlPlaneError('tool_error', 'request_aborted');
+                }
+                if (Date.now() >= dupDeadline) break;
+                const refreshedRace = await raceDeadlineOrAbort(
+                  withOrgTx(deps.pool, identity.orgId, client =>
+                    lookupDuplicateWithValidation(client, 'r.id=$1', dupId, abortSignal, dupDeadline),
+                  ),
+                  dupDeadline,
+                  abortSignal,
+                );
+                if (refreshedRace.kind === 'aborted') {
+                  throw new McpControlPlaneError('tool_error', 'request_aborted');
+                }
+                if (refreshedRace.kind === 'timeout') break;
+                if (refreshedRace.value.rows[0]) dupRun = refreshedRace.value.rows[0];
+              }
+            } finally {
+              unsubVal();
+              abortSignal?.removeEventListener('abort', onValWake);
+            }
+          }
+          if (abortSignal?.aborted) {
+            throw new McpControlPlaneError('tool_error', 'request_aborted');
+          }
+          const maskedDup = applySyncValidationMask(dupRun, deps.nowSec?.() ?? Math.floor(Date.now() / 1000));
+          const dupStatus = typeof maskedDup.status === 'string' ? maskedDup.status : 'running';
+          const dupFailed = ['failed', 'cancelled', 'timed_out', 'start_failed'].includes(dupStatus);
+          const rawDupRunId = typeof maskedDup.run_id === 'string' ? maskedDup.run_id : dupId;
+          const stableRunId = rawDupRunId.startsWith('pending:') ? dupId : rawDupRunId;
+          let steps: ObjectValue[] = [];
+          if (Date.now() < dupDeadline) {
+            const stepsRace = await raceDeadlineOrAbort(
+              loadBudgetedRunSteps(identity.orgId, dupId, abortSignal, dupDeadline),
+              dupDeadline,
+              abortSignal,
+            );
+            if (stepsRace.kind === 'aborted' || abortSignal?.aborted) {
+              throw new McpControlPlaneError('tool_error', 'request_aborted');
+            }
+            if (stepsRace.kind === 'value') {
+              steps = stepsRace.value ?? [];
+            }
+          }
+          const sanitizedDup = sanitizeSseRun(maskedDup);
+          if (typeof sanitizedDup.run_id === 'string' && sanitizedDup.run_id.startsWith('pending:')) {
+            sanitizedDup.run_id = dupId;
+          }
+          return {
+            ok: !dupFailed,
+            deduplicated: true,
+            workflowId: String(maskedDup.workflow_id),
+            runId: stableRunId,
+            runRecordId: dupId,
+            status: dupStatus,
+            run: sanitizedDup,
+            steps,
+            ...(dupStatus === 'waiting_approval' ? { pendingApproval: true, pollTool: 'archway_flows_get_run' } : {}),
+            ...(!TERMINAL_RUN_STATUSES.has(dupStatus) && dupStatus !== 'waiting_approval'
+              ? { asyncAccepted: true, pollTool: 'archway_flows_get_run' }
+              : {}),
+          };
+        }
+        const runRecordId = claim.runRecordId;
+        const request: StartWorkflowRequest = {
+          workflowId,
+          orgId: identity.orgId,
+          flowId: loaded.id,
+          flowSlug: loaded.slug,
+          flowVersionId: loaded.active_version_id,
+          runRecordId,
+          definition,
+          ...(Object.keys(claim.subflows).length > 0 ? { subflows: claim.subflows } : {}),
+          triggerEventId,
+          event: eventPayload,
+          ...(person ? { personKey: person } : {}),
+          cancelOnWithdrawal: cancelOnWithdrawal(definition),
+          strictHttpV1: resolveStrictHttpV1(definition, claim.subflows, loaded.version_created_at, claim.strictMarker),
+        };
+        const requiresSyncOutputSchema = triggerType === 'mcp_tool' && mcpDescriptor?.outputSchema !== undefined;
+        if (effectiveMode === 'sync' && deps.workflowStarter.startSyncWebhook) {
+          let keepValidationMarker = false;
+          let leaseCleared = false;
+          try {
+            const startSync = deps.workflowStarter.startSyncWebhook.bind(deps.workflowStarter);
+            const syncRequest = {
+              ...request,
+              ...(args.waitTimeoutMs !== undefined ? { timeoutMs: args.waitTimeoutMs } : {}),
+            };
+            const syncOutcome = await raceSyncWithApprovalWatch(identity.orgId, runRecordId, () => startSync(syncRequest));
+            if (syncOutcome.kind === 'waiting_approval') {
+              keepValidationMarker = true;
+              const watchOutcome = await withOrgTx(deps.pool, identity.orgId, async client => {
+                const locked = await client.query<{ status: string }>(
+                  'SELECT status FROM fl_runs WHERE id=$1 FOR UPDATE',
+                  [runRecordId],
+                );
+                const lockedStatus = locked.rows[0]?.status;
+                let preservedIncompleteMarker = false;
+                let failedIncomplete = false;
+                if (lockedStatus === 'succeeded') {
+                  await client.query(
+                    "UPDATE fl_runs SET status='failed',error_summary='output_validation_incomplete',finished_at=COALESCE(finished_at,now()),lease_expires_at=NULL WHERE id=$1 AND status='succeeded'",
+                    [runRecordId],
+                  );
+                  await clearValidationLease(client, runRecordId);
+                  failedIncomplete = true;
+                } else if (lockedStatus === 'failed' || lockedStatus === 'cancelled') {
+                  await clearValidationLease(client, runRecordId);
+                } else if (
+                  !requiresSyncOutputSchema &&
+                  (lockedStatus === 'waiting_approval' ||
+                    lockedStatus === 'running' ||
+                    lockedStatus === 'waiting' ||
+                    lockedStatus === 'queued')
+                ) {
+                  await clearValidationLease(client, runRecordId);
+                } else {
+                  await markValidationIncomplete(client, identity.orgId, runRecordId);
+                  preservedIncompleteMarker = true;
+                }
+                const row = (await lookupRun(client, runRecordId)).rows[0] as ObjectValue | undefined;
+                return { row: row ?? syncOutcome.row, preservedIncompleteMarker, failedIncomplete };
+              });
+              leaseCleared = !watchOutcome.preservedIncompleteMarker;
+              keepValidationMarker = watchOutcome.preservedIncompleteMarker;
+              notifyRunUpdate(identity.orgId, runRecordId);
+              const persistedRunId =
+                typeof watchOutcome.row.run_id === 'string' && !watchOutcome.row.run_id.startsWith('pending:')
+                  ? watchOutcome.row.run_id
+                  : runRecordId;
+              if (watchOutcome.failedIncomplete) {
+                throw new McpControlPlaneError('tool_error', 'Flow output was rejected.', {
+                  workflowId,
+                  runId: persistedRunId,
+                  runRecordId,
+                  status: 'failed',
+                });
+              }
+              const watchStatus =
+                typeof watchOutcome.row.status === 'string' ? watchOutcome.row.status : 'waiting_approval';
+              const steps = (await loadBudgetedRunSteps(identity.orgId, runRecordId)) ?? [];
+              const watchIsApproval = watchStatus === 'waiting_approval';
+              const watchIsCompleted = TERMINAL_RUN_STATUSES.has(watchStatus);
+              const watchIsAsyncResumed =
+                watchStatus === 'running' || watchStatus === 'waiting' || watchStatus === 'queued';
+              const watchIsFailed = ['failed', 'cancelled', 'timed_out', 'start_failed'].includes(watchStatus);
+              return {
+                ok: !watchIsFailed && (watchIsApproval || watchIsAsyncResumed || watchIsCompleted),
+                mode: 'sync',
+                workflowId,
+                runId: persistedRunId,
+                runRecordId,
+                status: watchStatus,
+                ...(watchIsCompleted ? { completed: true } : {}),
+                ...(watchIsApproval ? { pendingApproval: true, pollTool: 'archway_flows_get_run' } : {}),
+                ...(watchIsAsyncResumed ? { asyncAccepted: true, pollTool: 'archway_flows_get_run' } : {}),
+                run: sanitizeSseRun(watchOutcome.row),
+                steps,
+              };
+            }
+            if (syncOutcome.kind === 'error') {
+              const error = syncOutcome.error;
+              if (isConfirmedNotStarted(error)) {
+                await withOrgTx(deps.pool, identity.orgId, async client => {
+                  await markRunStartFailedAndRefund(client, identity.orgId, runRecordId, attemptRunId, 'Agent flow start failed', deps.nowSec?.() ?? Math.floor(Date.now() / 1000));
+                  await clearValidationLease(client, runRecordId);
+                });
+                leaseCleared = true;
+                notifyRunUpdate(identity.orgId, runRecordId);
+                throw new McpControlPlaneError('tool_error', 'workflow_start_failed');
+              }
+              if (isConfirmedStarted(error)) {
+                const bridgeStatus = error instanceof WorkflowBridgeError ? error.status : undefined;
+                const bridgeOutputRejected = error instanceof WorkflowBridgeError && error.outputRejected === true;
+                keepValidationMarker = true;
+                const reconciledOutcome = await withOrgTx(deps.pool, identity.orgId, async client => {
+                  const locked = await client.query<{ status: string }>(
+                    'SELECT status FROM fl_runs WHERE id=$1 FOR UPDATE',
+                    [runRecordId],
+                  );
+                  const lockedStatus = locked.rows[0]?.status;
+                  let preservedIncompleteMarker = false;
+                  if (bridgeStatus === 422) {
+                    await client.query(
+                      "UPDATE fl_runs SET status='failed',error_summary=$2,finished_at=COALESCE(finished_at,now()),lease_expires_at=NULL WHERE id=$1 AND status NOT IN ('failed','cancelled','waiting_approval')",
+                      [runRecordId, bridgeOutputRejected ? 'output_rejected' : 'workflow_execution_failed'],
+                    );
+                    if (lockedStatus === 'waiting_approval' && requiresSyncOutputSchema) {
+                      await markValidationIncomplete(client, identity.orgId, runRecordId);
+                      preservedIncompleteMarker = true;
+                    } else {
+                      await clearValidationLease(client, runRecordId);
+                    }
+                  } else {
+                    if (lockedStatus === 'pending') {
+                      await markRunConfirmedStartedUnrecorded(client, runRecordId, attemptRunId);
+                    }
+                    if (lockedStatus === 'succeeded') {
+                      await client.query(
+                        "UPDATE fl_runs SET status='failed',error_summary='output_validation_incomplete',finished_at=COALESCE(finished_at,now()),lease_expires_at=NULL WHERE id=$1 AND status='succeeded'",
+                        [runRecordId],
+                      );
+                      await clearValidationLease(client, runRecordId);
+                    } else if (lockedStatus === 'failed' || lockedStatus === 'cancelled') {
+                      await clearValidationLease(client, runRecordId);
+                    } else if (
+                      !requiresSyncOutputSchema &&
+                      (lockedStatus === 'waiting_approval' ||
+                        (bridgeStatus === 504 && (lockedStatus === 'running' || lockedStatus === 'pending')))
+                    ) {
+                      await clearValidationLease(client, runRecordId);
+                    } else {
+                      await markValidationIncomplete(client, identity.orgId, runRecordId);
+                      preservedIncompleteMarker = true;
+                    }
+                  }
+                  const row = (await lookupRun(client, runRecordId)).rows[0] as ObjectValue | undefined;
+                  return { row, preservedIncompleteMarker };
+                });
+                const reconciled = reconciledOutcome.row;
+                leaseCleared = !reconciledOutcome.preservedIncompleteMarker;
+                keepValidationMarker = reconciledOutcome.preservedIncompleteMarker;
+                notifyRunUpdate(identity.orgId, runRecordId);
+                if (reconciled) {
+                  const persistedStatus = typeof reconciled.status === 'string' ? reconciled.status : 'running';
+                  const persistedRunId =
+                    typeof reconciled.run_id === 'string' && !reconciled.run_id.startsWith('pending:')
+                      ? reconciled.run_id
+                      : runRecordId;
+                  const steps = (await loadBudgetedRunSteps(identity.orgId, runRecordId)) ?? [];
+                  const isPendingApproval = persistedStatus === 'waiting_approval';
+                  const isCompleted = TERMINAL_RUN_STATUSES.has(persistedStatus);
+                  const isFailed = ['failed', 'cancelled', 'timed_out', 'start_failed'].includes(persistedStatus);
+                  if (isPendingApproval || isCompleted) {
+                    return {
+                      ok: !isFailed,
+                      mode: 'sync',
+                      workflowId,
+                      runId: persistedRunId,
+                      runRecordId,
+                      status: persistedStatus,
+                      completed: isCompleted,
+                      pendingApproval: isPendingApproval,
+                      timedOut: false,
+                      run: sanitizeSseRun(reconciled),
+                      steps,
+                      ...(isPendingApproval ? { pollTool: 'archway_flows_get_run' } : {}),
+                    };
+                  }
+                  if (bridgeStatus === 504) {
+                    return {
+                      ok: true,
+                      mode: 'sync',
+                      workflowId,
+                      runId: persistedRunId,
+                      runRecordId,
+                      status: persistedStatus,
+                      completed: false,
+                      pendingApproval: false,
+                      timedOut: true,
+                      asyncAccepted: true,
+                      pollTool: 'archway_flows_get_run',
+                      run: sanitizeSseRun(reconciled),
+                      steps,
+                    };
+                  }
+                  throw new McpControlPlaneError('tool_error', 'workflow_sync_failed', {
+                    workflowId,
+                    runId: persistedRunId,
+                    runRecordId,
+                    status: persistedStatus,
+                    ...(bridgeStatus !== undefined ? { bridgeStatus } : {}),
+                  });
+                }
+              } else {
+                keepValidationMarker = true;
+                await withOrgTx(deps.pool, identity.orgId, async client => {
+                  await markRunUncertainStart(client, runRecordId, attemptRunId);
+                }).catch(() => {});
+                notifyRunUpdate(identity.orgId, runRecordId);
+              }
+              throw new McpControlPlaneError('tool_error', 'workflow_start_uncertain');
+            }
+            const syncRes = syncOutcome.result;
+            const runId = nonempty(syncRes.runId) ? syncRes.runId : runRecordId;
+            const status = normalizedRunStatus(syncRes.runStatus);
+            const output = syncRes.output !== undefined ? syncRes.output : syncRes.body;
+            const outputRejected =
+              scanRawSecrets(output).length > 0 ||
+              (requiresSyncOutputSchema &&
+                ['succeeded', 'completed'].includes(status) &&
+                !matchesJsonSchema(output, mcpDescriptor!.outputSchema!));
+            const syncOutputValidated = !outputRejected && ['succeeded', 'completed'].includes(status);
+            if (!syncOutputValidated) keepValidationMarker = true;
+            let earlyReturnMarkedIncomplete = false;
+            let earlyReturnFailedIncomplete = false;
+            let reconciledTerminalStatus: 'failed' | 'cancelled' | undefined;
+            try {
+              await withOrgTx(deps.pool, identity.orgId, async client => {
+                if (outputRejected) {
+                  await client.query(
+                    "UPDATE fl_runs SET run_id=COALESCE($2,run_id),status='failed',error_summary='output_rejected',finished_at=COALESCE(finished_at,now()),lease_expires_at=NULL WHERE id=$1",
+                    [runRecordId, runId],
+                  );
+                  await clearValidationLease(client, runRecordId);
+                } else if (!syncOutputValidated) {
+                  const locked = await client.query<{ status: string }>(
+                    'SELECT status FROM fl_runs WHERE id=$1 FOR UPDATE',
+                    [runRecordId],
+                  );
+                  const lockedStatus = locked.rows[0]?.status;
+                  if (lockedStatus === 'succeeded') {
+                    await client.query(
+                      "UPDATE fl_runs SET run_id=COALESCE($2,run_id),status='failed',error_summary='output_validation_incomplete',finished_at=COALESCE(finished_at,now()),lease_expires_at=NULL WHERE id=$1 AND status='succeeded'",
+                      [runRecordId, runId],
+                    );
+                    await clearValidationLease(client, runRecordId);
+                    earlyReturnFailedIncomplete = true;
+                  } else {
+                    const updated = await client.query<{ status: string }>(
+                      "UPDATE fl_runs SET run_id=COALESCE($2,run_id),status=CASE WHEN status='pending' OR status='timed_out' THEN $3 ELSE status END,error_summary=CASE WHEN status='pending' OR status='timed_out' THEN NULL ELSE error_summary END,finished_at=CASE WHEN (status='pending' OR status='timed_out') AND $3 IN ('succeeded','failed','cancelled','timed_out') THEN now() WHEN status='timed_out' THEN NULL ELSE finished_at END,lease_expires_at=NULL WHERE id=$1 AND (run_id=$4 OR (run_id LIKE 'pending:%' AND status='timed_out')) RETURNING status",
+                      [runRecordId, runId, status, attemptRunId],
+                    );
+                    const postStatus = updated.rows[0]?.status ?? lockedStatus;
+                    if (postStatus === 'failed' || postStatus === 'cancelled') {
+                      reconciledTerminalStatus = postStatus;
+                      await clearValidationLease(client, runRecordId);
+                    } else if (
+                      !requiresSyncOutputSchema &&
+                      (status === 'running' || status === 'waiting_approval') &&
+                      (postStatus === 'running' || postStatus === 'waiting_approval')
+                    ) {
+                      await clearValidationLease(client, runRecordId);
+                    } else {
+                      await markValidationIncomplete(client, identity.orgId, runRecordId);
+                      earlyReturnMarkedIncomplete = true;
+                    }
+                  }
+                } else {
+                  await client.query(
+                    "UPDATE fl_runs SET run_id=COALESCE($2,run_id),status=CASE WHEN status='pending' OR status='timed_out' THEN $3 ELSE status END,error_summary=CASE WHEN status='pending' OR status='timed_out' THEN NULL ELSE error_summary END,finished_at=CASE WHEN (status='pending' OR status='timed_out') AND $3 IN ('succeeded','failed','cancelled','timed_out') THEN now() WHEN status='timed_out' THEN NULL ELSE finished_at END,lease_expires_at=NULL WHERE id=$1 AND (run_id=$4 OR (run_id LIKE 'pending:%' AND status='timed_out'))",
+                    [runRecordId, runId, status, attemptRunId],
+                  );
+                  await clearValidationLease(client, runRecordId);
+                }
+              });
+              leaseCleared = !earlyReturnMarkedIncomplete;
+              keepValidationMarker = earlyReturnMarkedIncomplete;
+              notifyRunUpdate(identity.orgId, runRecordId);
+            } catch {
+              keepValidationMarker = true;
+              if (outputRejected) {
+                await withOrgTx(deps.pool, identity.orgId, client =>
+                  client.query(
+                    `UPDATE fl_state_kv SET value_json='{"rejected":true}'::jsonb,expires_at=NULL,updated_at=now() WHERE namespace=$1 AND key=$2`,
+                    [SYNC_OUTPUT_VALIDATION_NAMESPACE, runRecordId],
+                  ),
+                ).catch(() => {});
+              } else if (!syncOutputValidated) {
+                await withOrgTx(deps.pool, identity.orgId, client =>
+                  markValidationIncomplete(client, identity.orgId, runRecordId),
+                ).catch(() => {});
+              } else {
+                await withOrgTx(deps.pool, identity.orgId, client =>
+                  markRunConfirmedStartedUnrecorded(client, runRecordId, attemptRunId),
+                ).catch(() => {});
+              }
+              notifyRunUpdate(identity.orgId, runRecordId);
+              throw new McpControlPlaneError('tool_error', 'run_persistence_failed');
+            }
+            if (outputRejected || earlyReturnFailedIncomplete) {
+              throw new McpControlPlaneError('tool_error', 'Flow output was rejected.', {
+                workflowId,
+                runId,
+                runRecordId,
+                status: 'failed',
+              });
+            }
+            const responseStatus = reconciledTerminalStatus ?? status;
+            const includeOutput =
+              !reconciledTerminalStatus &&
+              (syncOutputValidated ||
+                !requiresSyncOutputSchema ||
+                matchesJsonSchema(output, mcpDescriptor!.outputSchema!));
+            return {
+              ok: !['failed', 'cancelled', 'timed_out', 'start_failed'].includes(responseStatus),
+              mode: 'sync',
+              workflowId,
+              runId,
+              runRecordId,
+              status: responseStatus,
+              ...(includeOutput ? { output } : {}),
+              ...(responseStatus === 'waiting_approval' ? { pendingApproval: true, pollTool: 'archway_flows_get_run' } : {}),
+              ...(responseStatus === 'running' ? { asyncAccepted: true, pollTool: 'archway_flows_get_run' } : {}),
+            };
+          } finally {
+            if (!leaseCleared && !keepValidationMarker) {
+              await withOrgTx(deps.pool, identity.orgId, client => clearValidationLease(client, runRecordId)).catch(() => {});
+              notifyRunUpdate(identity.orgId, runRecordId);
+            }
+          }
+        }
+        let started: StartWorkflowResult;
+        try {
+          started = await deps.workflowStarter.startWorkflow(request);
+          if (started.workflowId !== workflowId || !nonempty(started.runId)) throw new Error('Invalid workflow starter result');
+        } catch (error) {
+          if (isConfirmedNotStarted(error)) {
+            await withOrgTx(deps.pool, identity.orgId, client => markRunStartFailedAndRefund(client, identity.orgId, runRecordId, attemptRunId, 'Agent flow start failed', deps.nowSec?.() ?? Math.floor(Date.now() / 1000)));
+            throw new McpControlPlaneError('tool_error', 'workflow_start_failed');
+          }
+          if (isConfirmedStarted(error)) {
+            await withOrgTx(deps.pool, identity.orgId, client => markRunConfirmedStartedUnrecorded(client, runRecordId, attemptRunId));
+          } else {
+            await withOrgTx(deps.pool, identity.orgId, client => markRunUncertainStart(client, runRecordId, attemptRunId));
+          }
+          throw new McpControlPlaneError('tool_error', 'workflow_start_uncertain');
+        }
+        try {
+          await withOrgTx(deps.pool, identity.orgId, client => client.query("UPDATE fl_runs SET run_id=$2,status=CASE WHEN status='pending' OR status='timed_out' THEN 'running' ELSE status END,error_summary=CASE WHEN status='pending' OR status='timed_out' THEN NULL ELSE error_summary END,finished_at=CASE WHEN status='timed_out' THEN NULL ELSE finished_at END,lease_expires_at=NULL WHERE id=$1 AND (run_id=$3 OR (run_id LIKE 'pending:%' AND status='timed_out'))", [runRecordId, started.runId, attemptRunId]));
+        } catch {
+          await withOrgTx(deps.pool, identity.orgId, client => markRunConfirmedStartedUnrecorded(client, runRecordId, attemptRunId)).catch(() => {});
+          throw new McpControlPlaneError('tool_error', 'run_persistence_failed');
+        }
+        if (effectiveMode === 'async') {
+          return {
+            ok: true,
+            mode: 'async',
+            asyncAccepted: true,
+            workflowId: started.workflowId,
+            runId: started.runId,
+            runRecordId,
+            status: 'running',
+            pollTool: 'archway_flows_get_run',
+          };
+        }
+        try {
+          const waited = await waitForRunCompletion(identity.orgId, runRecordId, args.waitTimeoutMs ?? 5_000, abortSignal);
+          const runObj = object(waited.run) ? waited.run : null;
+          const runStatus = runObj && typeof runObj.status === 'string' ? runObj.status : 'running';
+          return {
+            ...waited,
+            ok: !['failed', 'cancelled', 'timed_out', 'start_failed'].includes(runStatus),
+            mode: 'sync',
+            workflowId: started.workflowId,
+            runId: started.runId,
+            runRecordId,
+            status: runStatus,
+            ...(waited.timedOut === true ? { asyncAccepted: true, pollTool: 'archway_flows_get_run' } : {}),
+          };
+        } catch (cause) {
+          if (
+            cause instanceof McpControlPlaneError &&
+            (cause.message === 'too_many_concurrent_waits' || cause.message === 'request_aborted')
+          ) {
+            return {
+              ok: true,
+              mode: 'sync',
+              asyncAccepted: true,
+              workflowId: started.workflowId,
+              runId: started.runId,
+              runRecordId,
+              status: 'running',
+              pollTool: 'archway_flows_get_run',
+            };
+          }
+          throw cause;
+        }
+      },
+      async listRuns(orgId, args) {
+        if (orgId !== identity.orgId) throw new McpControlPlaneError('forbidden', 'Forbidden');
+        const rows = await listRunsWithValidation(identity.orgId, {
+          flowSlug: args.flowSlug ?? null,
+          status: args.status ?? null,
+          limit: args.limit ?? 50,
+        });
+        const runs = rows.map(sanitizeSseRun);
+        return { ok: true, count: runs.length, runs };
+      },
+      async getRun(orgId, args) {
+        if (orgId !== identity.orgId) throw new McpControlPlaneError('forbidden', 'Forbidden');
+        const found = await withOrgTx(deps.pool, identity.orgId, client => lookupRunWithValidation(client, args.runId));
+        const rawRow = found.rows[0] as ObjectValue | undefined;
+        if (!rawRow) throw new McpControlPlaneError('tool_error', 'not_found');
+        const row = applySyncValidationMask(rawRow, deps.nowSec?.() ?? Math.floor(Date.now() / 1000));
+        const includeSteps = args.includeSteps !== false;
+        const steps = includeSteps ? ((await loadBudgetedRunSteps(identity.orgId, String(row.id))) ?? []) : undefined;
+        return {
+          ok: true,
+          run: sanitizeSseRun(row),
+          ...(includeSteps ? { steps } : {}),
+        };
+      },
+      async waitRun(orgId, args) {
+        if (orgId !== identity.orgId) throw new McpControlPlaneError('forbidden', 'Forbidden');
+        return waitForRunCompletion(identity.orgId, args.runId, args.timeoutMs ?? 5_000, abortSignal);
+      },
+    };
+  };
+
+  app.post('/v1/mcp', async (c) => {
+    const identity = c.get('identity');
+    const auth = verifiedConsoleAuth(identity);
+    if (!auth) return c.json({ ok: false, error: 'forbidden' }, 403);
+    const limited = rateLimit('mcp', identity.orgId); if (limited) return limited;
+    let rpcRequest: unknown;
+    try { rpcRequest = JSON.parse(await c.req.text()); } catch { return c.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, 400); }
+    const quotaRef: { error: QuotaExceededError | null } = { error: null };
+    const bridge = createPublishedMcpFlowBridge(identity, quotaRef);
+    const rpcResponse = await handleFlowMcpJsonRpc(rpcRequest, {
+      auth,
+      listFlows: bridge.listFlows,
+      invokeFlow: bridge.invokeFlow,
     });
-    if (mcpQuotaError) return quotaExceededResponse(mcpQuotaError);
+    if (quotaRef.error) return quotaExceededResponse(quotaRef.error);
+    if (rpcResponse === null) return new Response(null, { status: 202 });
+    return c.json(rpcResponse, 200);
+  });
+
+  app.post('/v1/mcp/control-plane', async (c) => {
+    const identity = c.get('identity');
+    const auth = verifiedConsoleAuth(identity);
+    if (!auth) return c.json({ ok: false, error: 'forbidden' }, 403);
+    const limited = rateLimit('mcp', identity.orgId); if (limited) return limited;
+    let rpcRequest: unknown;
+    try { rpcRequest = JSON.parse(await c.req.text()); } catch { return c.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, 400); }
+    const quotaRef: { error: QuotaExceededError | null } = { error: null };
+    const rateLimitRef: { response: Response | null } = { response: null };
+    const handlers = createControlPlaneMcpHandlers(identity, auth, c.req.header('authorization'), quotaRef, rateLimitRef, c.req.raw.signal);
+    const rpcResponse = await handleControlPlaneMcpJsonRpc(rpcRequest, handlers);
+    if (quotaRef.error) return quotaExceededResponse(quotaRef.error);
+    if (rateLimitRef.response) return rateLimitRef.response;
+    if (rpcResponse === null) return new Response(null, { status: 202 });
+    return c.json(rpcResponse, 200);
+  });
+
+  app.post('/v1/mcp/agent', async (c) => {
+    const identity = c.get('identity');
+    const auth = verifiedConsoleAuth(identity);
+    if (!auth) return c.json({ ok: false, error: 'forbidden' }, 403);
+    const limited = rateLimit('mcp', identity.orgId); if (limited) return limited;
+    let rpcRequest: unknown;
+    try { rpcRequest = JSON.parse(await c.req.text()); } catch { return c.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, 400); }
+    const quotaRef: { error: QuotaExceededError | null } = { error: null };
+    const rateLimitRef: { response: Response | null } = { response: null };
+    const bridge = createPublishedMcpFlowBridge(identity, quotaRef);
+    const handlers = createControlPlaneMcpHandlers(identity, auth, c.req.header('authorization'), quotaRef, rateLimitRef, c.req.raw.signal);
+    const rpcResponse = await handleAgentMcpJsonRpc(rpcRequest, {
+      ...handlers,
+      listPublishedMcpFlows: bridge.listFlows,
+      invokePublishedMcpFlow: bridge.invokeFlow,
+    });
+    if (quotaRef.error) return quotaExceededResponse(quotaRef.error);
+    if (rateLimitRef.response) return rateLimitRef.response;
     if (rpcResponse === null) return new Response(null, { status: 202 });
     return c.json(rpcResponse, 200);
   });
@@ -3065,7 +4957,18 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (!object(body) || (body.pinData !== undefined && !object(body.pinData)) || (body.flow_version_id !== undefined && !nonempty(body.flow_version_id))) return invalid('Invalid simulation request');
     if (scanRawSecrets(body.pinData).length || scanRawSecrets(body.triggerPayload).length) return c.json({ ok: false, error: 'raw_secrets_forbidden' }, 422);
     const data = await withOrgTx(deps.pool, c.get('identity').orgId, async client => {
-      const flow = await client.query<{ id: string; definition_json: ObjectValue }>(`SELECT f.id,v.definition_json FROM fl_flows f JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=COALESCE($2,f.active_version_id) WHERE f.slug=$1`, [c.req.param('slug'), body.flow_version_id ?? null]);
+      const flow = await client.query<{ id: string; definition_json: ObjectValue }>(
+        `SELECT f.id, v.definition_json
+         FROM fl_flows f
+         JOIN fl_flow_versions v
+           ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=COALESCE(
+             $2,
+             f.active_version_id,
+             (SELECT id FROM fl_flow_versions WHERE org_id=f.org_id AND flow_id=f.id ORDER BY version_num DESC LIMIT 1)
+           )
+         WHERE f.slug=$1`,
+        [c.req.param('slug'), body.flow_version_id ?? null],
+      );
       if (!flow.rows[0]) return null;
       const pins = await client.query<{ node_id: string; payload_json: unknown }>('SELECT node_id,payload_json FROM fl_pinned_data WHERE flow_id=$1', [flow.rows[0].id]);
       const resolved = applyStoredPins(flow.rows[0].definition_json, pins.rows);
@@ -6231,70 +8134,24 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const limitText = c.req.query('limit');
     const limit = limitText === undefined ? 50 : Number(limitText);
     if (!Number.isInteger(limit) || limit < 1 || limit > 500) return invalid('Invalid limit');
-    const result = await withOrgTx(deps.pool, c.get('identity').orgId, (client) => client.query(`SELECT r.*,f.slug AS flow_slug FROM fl_runs r JOIN fl_flows f ON f.org_id=r.org_id AND f.id=r.flow_id WHERE ($1::text IS NULL OR f.slug=$1) AND ($2::text IS NULL OR r.status=$2) ORDER BY r.started_at DESC,r.id DESC LIMIT $3`, [flow ?? null, status ?? null, limit]));
-    return c.json({ runs: result.rows });
+    const runs = await listRunsWithValidation(c.get('identity').orgId, { flowSlug: flow ?? null, status: status ?? null, limit });
+    return c.json({ runs });
   });
   app.get('/v1/runs/:runId', async (c) => {
-    const result = await withOrgTx(deps.pool, c.get('identity').orgId, (client) => lookupRun(client, c.req.param('runId')));
-    return result.rows[0] ? c.json(result.rows[0]) : c.json({ ok: false, error: 'not_found' }, 404);
+    const result = await withOrgTx(deps.pool, c.get('identity').orgId, (client) => lookupRunWithValidation(client, c.req.param('runId')));
+    const raw = result.rows[0];
+    if (!raw) return c.json({ ok: false, error: 'not_found' }, 404);
+    const masked = applySyncValidationMask(raw, deps.nowSec?.() ?? Math.floor(Date.now() / 1000));
+    const { sync_validation_marker: _omitted, ...clean } = masked;
+    return c.json(clean);
   });
   app.get('/v1/runs/:runId/steps', async (c) => {
     const identity = c.get('identity');
     if (!canRead(identity)) {
       return c.json({ ok: false, error: 'forbidden' }, 403);
     }
-    const result = await withOrgTx(deps.pool, identity.orgId, async (client) => {
-      const run = await lookupRunSummary(client, c.req.param('runId'));
-      if (!run.rows[0]) return null;
-      return client.query<ObjectValue>(
-        `WITH sized AS (
-           SELECT id, org_id, run_record_id, node_id, attempt, status, input_sha256, output_sha256, output_blob_ref,
-                  CASE WHEN output_json IS NULL THEN NULL ELSE octet_length(output_json::text) END AS output_bytes,
-                  CASE WHEN output_json IS NULL OR octet_length(output_json::text) > $2 THEN NULL ELSE output_json END AS raw_output_json,
-                  ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
-           FROM fl_run_steps WHERE run_record_id=$1
-         ),
-         budgeted AS (
-           SELECT *,
-                  SUM(CASE WHEN raw_output_json IS NULL THEN 0 ELSE COALESCE(output_bytes, 0) END)
-                    OVER (ORDER BY started_at, node_id, attempt ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cum_bytes
-           FROM sized
-         )
-         SELECT id, org_id, run_record_id, node_id, attempt, status, input_sha256, output_sha256, output_blob_ref,
-                output_bytes,
-                CASE WHEN output_bytes IS NOT NULL AND (output_bytes > $2 OR cum_bytes > $3) THEN TRUE ELSE FALSE END AS sql_truncated,
-                CASE WHEN raw_output_json IS NOT NULL AND cum_bytes <= $3 THEN raw_output_json ELSE NULL END AS output_json,
-                ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
-         FROM budgeted ORDER BY started_at,node_id,attempt`,
-        [run.rows[0].id, SSE_MAX_STEP_OUTPUT_BYTES, SSE_MAX_SNAPSHOT_OUTPUT_BYTES],
-      );
-    });
-    if (!result) return c.json({ ok: false, error: 'not_found' }, 404);
-    const stepsEncoder = new TextEncoder();
-    let budget = SSE_MAX_SNAPSHOT_OUTPUT_BYTES;
-    const steps: ObjectValue[] = [];
-    for (const row of result.rows) {
-      const sqlTruncated = row.sql_truncated === true;
-      const clean = normalizeStepRow(row);
-      const rawBytes = typeof clean.output_bytes === 'number'
-        ? clean.output_bytes
-        : typeof clean.output_bytes === 'string' && /^\d+$/.test(clean.output_bytes)
-          ? Number(clean.output_bytes)
-          : clean.output_json !== undefined && clean.output_json !== null
-            ? stepsEncoder.encode(JSON.stringify(clean.output_json)).byteLength
-            : null;
-      const { output_bytes: _ignoredBytes, sql_truncated: _ignoredSql, ...stripped } = clean;
-      if (sqlTruncated || (rawBytes !== null && rawBytes > SSE_MAX_STEP_OUTPUT_BYTES)) {
-        const { output_json: _dropped, ...rest } = stripped;
-        steps.push({ ...rest, output_truncated: true, ...(rawBytes !== null ? { output_bytes: rawBytes } : {}) });
-      } else if (rawBytes !== null && rawBytes > 0 && rawBytes > budget) {
-        const { output_json: _dropped, ...rest } = stripped;
-        steps.push({ ...rest, output_truncated: true, output_bytes: rawBytes });
-      } else {
-        if (rawBytes !== null && rawBytes > 0) budget -= rawBytes;
-        steps.push(stripped);
-      }
-    }
+    const steps = await loadBudgetedRunSteps(identity.orgId, c.req.param('runId'));
+    if (!steps) return c.json({ ok: false, error: 'not_found' }, 404);
     return c.json({ steps });
   });
   app.get('/v1/runs/:runId/stream', async (c) => {
@@ -6350,8 +8207,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const loadInitialSnapshot = async () =>
       withOrgTx(deps.pool, identity.orgId, async client => {
         const runRes = await lookupRunSummary(client, runIdParam);
-        const run = runRes.rows[0];
-        if (!run) return null;
+        const rawRun = runRes.rows[0];
+        if (!rawRun) return null;
+        const run = applySyncValidationMask(rawRun, deps.nowSec?.() ?? Math.floor(Date.now() / 1000));
         const stepsRes = await client.query<ObjectValue>(
           `WITH sized AS (
              SELECT id, org_id, run_record_id, node_id, attempt, status, input_sha256, output_sha256, output_blob_ref,
@@ -6381,8 +8239,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const loadStepMetadata = async (runRecordId: string) =>
       withOrgTx(deps.pool, identity.orgId, async client => {
         const runRes = await lookupRunSummary(client, runRecordId);
-        const run = runRes.rows[0];
-        if (!run) return null;
+        const rawRun = runRes.rows[0];
+        if (!rawRun) return null;
+        const run = applySyncValidationMask(rawRun, deps.nowSec?.() ?? Math.floor(Date.now() / 1000));
         const metaRes = await client.query<ObjectValue>(
           `SELECT id, node_id, attempt, status, output_sha256, output_blob_ref,
                   (output_json IS NOT NULL) AS has_output,
@@ -7113,7 +8972,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const orgId = c.req.param('orgId'); const orgHeader = c.req.header('x-archway-org-id');
     if (!orgPattern.test(orgId) || (orgHeader !== undefined && orgHeader !== orgId) || !verifyInternalSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'), deps.internalAuthSecret, { nowSec: deps.nowSec?.() })) return unauthorized();
     const namespace = c.req.param('namespace'); const key = c.req.param('key');
-    if (namespace === 'poll_cursor' || namespace === SCHEDULE_OUTBOX_NAMESPACE || namespace === SCHEDULE_OUTBOX_LEASE_NAMESPACE || namespace === HUMAN_INPUT_TOKEN_NAMESPACE || namespace === CHILD_SUBFLOW_RUN_NAMESPACE || namespace === STRICT_HTTP_VERSIONS_NAMESPACE || namespace === ACTIVATED_VERSIONS_NAMESPACE) return c.json({ ok: false, error: 'forbidden' }, 403);
+    if (namespace === 'poll_cursor' || namespace === SCHEDULE_OUTBOX_NAMESPACE || namespace === SCHEDULE_OUTBOX_LEASE_NAMESPACE || namespace === HUMAN_INPUT_TOKEN_NAMESPACE || namespace === CHILD_SUBFLOW_RUN_NAMESPACE || namespace === STRICT_HTTP_VERSIONS_NAMESPACE || namespace === ACTIVATED_VERSIONS_NAMESPACE || namespace === SYNC_OUTPUT_VALIDATION_NAMESPACE) return c.json({ ok: false, error: 'forbidden' }, 403);
     if (!nonempty(namespace) || !nonempty(key) || namespace.length > 128 || key.length > 128) return invalid('Invalid state key');
     const now = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
     if (c.req.method === 'GET') {

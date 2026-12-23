@@ -1,5 +1,6 @@
 export * from './manifest.js';
 export * from './mcp-bridge.js';
+export * from './mcp-control-plane.js';
 export * from './console-auth.js';
 export * from './manifests/index.js';
 export * from './templates.js';

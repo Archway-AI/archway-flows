@@ -14,6 +14,7 @@ export class WorkflowBridgeError extends Error {
     public readonly status: number,
     public readonly confirmedNotStarted: boolean,
     public readonly confirmedStarted = false,
+    public readonly outputRejected = false,
   ) {
     super(message);
     this.name = 'WorkflowBridgeError';
@@ -169,7 +170,8 @@ export class HttpWorkflowStarter implements WorkflowStarter {
           response.status === 413 ||
           (isV2Start && response.status === 404);
       }
-      throw new WorkflowBridgeError(`Workflow bridge returned HTTP ${response.status}`, response.status, confirmedNotStarted, confirmedStarted);
+      const outputRejected = response.headers.get('x-archway-output-rejected') === '1';
+      throw new WorkflowBridgeError(`Workflow bridge returned HTTP ${response.status}`, response.status, confirmedNotStarted, confirmedStarted, outputRejected);
     }
     return response;
   }
