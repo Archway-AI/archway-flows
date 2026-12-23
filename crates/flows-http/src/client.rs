@@ -1,7 +1,8 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fmt,
-    sync::{Arc, Once},
+    net::SocketAddr,
+    sync::{Arc, Mutex, Once},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -266,15 +267,103 @@ pub struct PaginatedResponse {
     pub total_bytes: usize,
 }
 
+const MAX_POOLED_HOP_CLIENTS: usize = 256;
+const MAX_POOLED_HOP_CLIENTS_PER_ORG: usize = 32;
+const POOLED_HOP_CLIENT_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct HopPoolKey {
+    org_id: String,
+    host: String,
+    pinned_addrs: Vec<SocketAddr>,
+}
+
+impl HopPoolKey {
+    fn from_target(org_id: &str, target: &ValidatedTarget) -> Self {
+        let mut pinned_addrs = target.pinned_addrs.clone();
+        pinned_addrs.sort_unstable();
+        pinned_addrs.dedup();
+        Self {
+            org_id: org_id.to_owned(),
+            host: target.host.clone(),
+            pinned_addrs,
+        }
+    }
+}
+
+struct PooledHopClient {
+    client: reqwest::Client,
+    created_at: Instant,
+    last_used: Instant,
+}
+
+#[derive(Default)]
+struct HopClientPool {
+    entries: Mutex<HashMap<HopPoolKey, PooledHopClient>>,
+}
+
+impl HopClientPool {
+    fn lookup(&self, key: &HopPoolKey, now: Instant) -> Option<reqwest::Client> {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let expired = entries.get(key).is_some_and(|entry| {
+            now.saturating_duration_since(entry.created_at) >= POOLED_HOP_CLIENT_TTL
+        });
+        if expired {
+            entries.remove(key);
+            return None;
+        }
+        let entry = entries.get_mut(key)?;
+        entry.last_used = now;
+        Some(entry.client.clone())
+    }
+
+    fn insert(&self, key: HopPoolKey, client: reqwest::Client, now: Instant) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|_, entry| {
+            now.saturating_duration_since(entry.created_at) < POOLED_HOP_CLIENT_TTL
+        });
+        if !entries.contains_key(&key) {
+            let org_count = entries.keys().filter(|k| k.org_id == key.org_id).count();
+            if org_count >= MAX_POOLED_HOP_CLIENTS_PER_ORG
+                && let Some(evict) = entries
+                    .iter()
+                    .filter(|(k, _)| k.org_id == key.org_id)
+                    .min_by_key(|(_, v)| v.last_used)
+                    .map(|(k, _)| k.clone())
+            {
+                entries.remove(&evict);
+            }
+            if entries.len() >= MAX_POOLED_HOP_CLIENTS
+                && let Some(evict) = entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_used)
+                    .map(|(k, _)| k.clone())
+            {
+                entries.remove(&evict);
+            }
+        }
+        entries.insert(
+            key,
+            PooledHopClient {
+                client,
+                created_at: now,
+                last_used: now,
+            },
+        );
+    }
+}
+
 #[derive(Clone)]
 pub struct HttpClient {
     tls: Arc<rustls::ClientConfig>,
     config: HttpClientConfig,
     dns: Arc<dyn DnsResolver>,
     secrets: Option<Arc<dyn SecretResolver>>,
+    hop_pool: Arc<HopClientPool>,
 }
 
 struct PendingRequest {
+    org_id: String,
     target: ValidatedTarget,
     method: Method,
     headers: HeaderMap,
@@ -364,6 +453,7 @@ impl HttpClient {
             config,
             dns: Arc::new(SystemDnsResolver),
             secrets: None,
+            hop_pool: Arc::new(HopClientPool::default()),
         })
     }
 
@@ -481,6 +571,7 @@ impl HttpClient {
                 .map_err(|_| HttpError::InvalidConfig)?;
         }
         Ok(PendingRequest {
+            org_id: org_id.to_owned(),
             target,
             method: request.method,
             headers,
@@ -662,19 +753,29 @@ impl HttpClient {
         ))
     }
 
-    fn build_unpooled_hop_client(
+    fn pooled_hop_client(
         &self,
+        org_id: &str,
         target: &ValidatedTarget,
-        hop_timeout: Duration,
     ) -> Result<reqwest::Client, HttpError> {
-        Ok(reqwest::Client::builder()
+        let key = HopPoolKey::from_target(org_id, target);
+        let now = Instant::now();
+        if let Some(client) = self.hop_pool.lookup(&key, now) {
+            return Ok(client);
+        }
+        let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .tls_backend_preconfigured((*self.tls).clone())
             .no_proxy()
-            .timeout(hop_timeout)
-            .resolve_to_addrs(&target.host, &target.pinned_addrs)
-            .build()?)
+            .connect_timeout(self.timeout())
+            .pool_idle_timeout(POOLED_HOP_CLIENT_TTL)
+            .pool_max_idle_per_host(8)
+            .tcp_nodelay(true)
+            .resolve_to_addrs(&target.host, &key.pinned_addrs)
+            .build()?;
+        self.hop_pool.insert(key, client.clone(), now);
+        Ok(client)
     }
 
     async fn page(
@@ -689,10 +790,14 @@ impl HttpClient {
             let dedupe_rem = remaining_dedupe_window(pending.deadline_ms)?;
             let hop_timeout =
                 dedupe_rem.map_or_else(|| self.timeout(), |rem| self.timeout().min(rem));
+            let hop_deadline = Instant::now()
+                .checked_add(hop_timeout)
+                .map_or(deadline, |d| d.min(deadline));
             let target = &pending.target;
-            let client = self.build_unpooled_hop_client(target, hop_timeout)?;
+            let client = self.pooled_hop_client(&pending.org_id, target)?;
             let mut request = client
                 .request(pending.method.clone(), target.url.clone())
+                .timeout(hop_timeout)
                 .headers(pending.headers.clone());
             if let Some(body) = &pending.body {
                 request = request.body(body.clone());
@@ -714,7 +819,15 @@ impl HttpClient {
             })?;
             let status = response.status();
             let limit = self.config.max_response_bytes.min(*remaining);
-            let body = read_body(&mut response, limit).await?;
+            let body = timeout_at(hop_deadline, read_body(&mut response, limit))
+                .await
+                .map_err(|_| {
+                    if remaining_dedupe_window(pending.deadline_ms).is_err() {
+                        HttpError::IdempotencyWindowExceeded
+                    } else {
+                        HttpError::Timeout
+                    }
+                })??;
             *remaining -= body.len();
             let headers = std::mem::take(response.headers_mut());
             if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
@@ -1429,6 +1542,7 @@ mod tests {
         key.set_sensitive(true);
         headers.insert("x-api-key", key);
         PendingRequest {
+            org_id: "org-test".into(),
             target: target("source.test"),
             method: Method::POST,
             headers,
@@ -1567,5 +1681,156 @@ mod tests {
         assert!(request.body.is_none());
         assert!(!request.headers.contains_key(CONTENT_TYPE));
         assert!(!request.headers.contains_key("x-api-key"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hop_pool_enforces_ttl_and_per_org_and_global_bounds() {
+        init_crypto_provider();
+        let pool = HopClientPool::default();
+        let client = reqwest::Client::new();
+        let key = |org: &str, idx: u16| HopPoolKey {
+            org_id: org.into(),
+            host: format!("h{idx}.example.test"),
+            pinned_addrs: vec![SocketAddr::from(([93, 184, 216, 34], 443 + idx))],
+        };
+        let t0 = Instant::now();
+        for idx in 0..(MAX_POOLED_HOP_CLIENTS_PER_ORG as u16 + 4) {
+            pool.insert(
+                key("org-a", idx),
+                client.clone(),
+                t0 + Duration::from_millis(idx as u64),
+            );
+        }
+        {
+            let entries = pool.entries.lock().unwrap();
+            assert_eq!(
+                entries.keys().filter(|k| k.org_id == "org-a").count(),
+                MAX_POOLED_HOP_CLIENTS_PER_ORG
+            );
+            assert!(!entries.contains_key(&key("org-a", 0)));
+            assert!(entries.contains_key(&key("org-a", MAX_POOLED_HOP_CLIENTS_PER_ORG as u16 + 3)));
+        }
+        assert!(
+            pool.lookup(
+                &key("org-a", MAX_POOLED_HOP_CLIENTS_PER_ORG as u16 + 3),
+                t0 + Duration::from_secs(10)
+            )
+            .is_some()
+        );
+        assert!(
+            pool.lookup(
+                &key("org-a", MAX_POOLED_HOP_CLIENTS_PER_ORG as u16 + 3),
+                t0 + POOLED_HOP_CLIENT_TTL + Duration::from_secs(1)
+            )
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn hop_pool_reuses_keep_alive_per_org_and_isolates_tenants_and_dns_pins() {
+        use axum::{Router, extract::ConnectInfo, routing::get};
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        struct SwitchDns(Arc<Mutex<Vec<SocketAddr>>>);
+        #[async_trait]
+        impl DnsResolver for SwitchDns {
+            async fn resolve(&self, _host: &str, _port: u16) -> Result<Vec<SocketAddr>, HttpError> {
+                Ok(self.0.lock().unwrap().clone())
+            }
+        }
+
+        let peers_a = Arc::new(Mutex::new(HashSet::<SocketAddr>::new()));
+        let peers_a_route = peers_a.clone();
+        let hits_b = Arc::new(AtomicUsize::new(0));
+        let hits_b_route = hits_b.clone();
+        let (listener_a, listener_b) = {
+            let mut pair = None;
+            for _ in 0..16 {
+                let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = a.local_addr().unwrap().port();
+                if let Ok(b) =
+                    TcpListener::bind(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port))).await
+                {
+                    pair = Some((a, b));
+                    break;
+                }
+            }
+            pair.expect("bind matching IPv4 and IPv6 loopback listeners")
+        };
+        let addr_a = listener_a.local_addr().unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let server_a = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/ok",
+                get(move |ConnectInfo(peer): ConnectInfo<SocketAddr>| {
+                    let peers = peers_a_route.clone();
+                    async move {
+                        peers.lock().unwrap().insert(peer);
+                        "ok"
+                    }
+                }),
+            );
+            axum::serve(
+                listener_a,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let server_b = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/ok",
+                get(move || {
+                    let hits = hits_b_route.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        "ok-b"
+                    }
+                }),
+            );
+            axum::serve(listener_b, app).await.unwrap();
+        });
+
+        let dns_addrs = Arc::new(Mutex::new(vec![addr_a]));
+        let cfg = HttpClientConfig {
+            ssrf: SsrfPolicy {
+                allow_insecure_http_for_test: true,
+                allowed_test_addrs: [addr_a, addr_b].into(),
+                ..SsrfPolicy::default()
+            },
+            ..HttpClientConfig::default()
+        };
+        let client = HttpClient::new(cfg)
+            .unwrap()
+            .with_dns_resolver(Arc::new(SwitchDns(dns_addrs.clone())));
+        let url_a = format!("http://pool.example.test:{}/ok", addr_a.port());
+        for _ in 0..8 {
+            let resp = client
+                .execute("org-a", HttpRequest::new(Method::GET, &url_a))
+                .await
+                .unwrap();
+            assert_eq!(resp.status, StatusCode::OK);
+        }
+        assert_eq!(peers_a.lock().unwrap().len(), 1);
+
+        let resp_other = client
+            .execute("org-b", HttpRequest::new(Method::GET, &url_a))
+            .await
+            .unwrap();
+        assert_eq!(resp_other.status, StatusCode::OK);
+        assert_eq!(peers_a.lock().unwrap().len(), 2);
+
+        *dns_addrs.lock().unwrap() = vec![addr_b];
+        let resp_rotated = client
+            .execute("org-a", HttpRequest::new(Method::GET, &url_a))
+            .await
+            .unwrap();
+        assert_eq!(resp_rotated.body, Bytes::from_static(b"ok-b"));
+        assert_eq!(hits_b.load(Ordering::Relaxed), 1);
+
+        server_a.abort();
+        server_b.abort();
     }
 }

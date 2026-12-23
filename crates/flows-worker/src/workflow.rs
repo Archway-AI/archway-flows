@@ -1051,8 +1051,13 @@ async fn run_flow<W: State>(ctx: &mut WorkflowContext<W>) -> WorkflowResult<Valu
     if ctx.info().parent().is_some() {
         // A parent cannot shrink a result already committed to child history.
         output = exec.child_value(output).await.map_err(termination)?;
+        return Ok(json!({"status":"succeeded","output":output}));
     }
-    Ok(json!({"status":"succeeded","output":output}))
+    let mut result = json!({"status":"succeeded","output":output});
+    if let Some(webhook_response) = ctx.state(|s| s.flow().webhook_response.clone()) {
+        result["webhookResponse"] = json!(webhook_response);
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

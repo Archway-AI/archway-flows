@@ -326,3 +326,47 @@ fn exhausted_secret_resolution_unavailable_preserves_retryable_code() {
     let mut step = Step::new(&input, "http1", WorkflowCancellationToken::new());
     assert_eq!(step.activity_error(err), "SECRET_RESOLUTION_UNAVAILABLE");
 }
+
+#[test]
+fn default_local_timeout_caps_unset_timeout_while_respecting_explicit_long_timeouts() {
+    let base = |timeout_sec: Option<u64>| {
+        serde_json::from_value::<FlowRunInput>(json!({
+            "org_id": "org",
+            "flow_slug": "f",
+            "flow_version_id": "v1",
+            "run_record_id": "r1",
+            "definition": {},
+            "trigger_event": {},
+            "activity_timeout_sec": timeout_sec
+        }))
+        .unwrap()
+    };
+    let unset = base(None);
+    assert_eq!(unset.timeout(), Duration::from_secs(90));
+    let default_local = local_activity_timeout(&unset, LOCAL_READ_TIMEOUT);
+    assert_eq!(default_local, Duration::from_secs(30));
+    assert!(within_local_read_limits(
+        default_local,
+        &unset.options(None)
+    ));
+
+    let explicit_short = base(Some(15));
+    assert_eq!(
+        local_activity_timeout(&explicit_short, LOCAL_READ_TIMEOUT),
+        Duration::from_secs(15)
+    );
+    assert!(within_local_read_limits(
+        local_activity_timeout(&explicit_short, LOCAL_READ_TIMEOUT),
+        &explicit_short.options(None)
+    ));
+
+    let explicit_long = base(Some(60));
+    assert_eq!(
+        local_activity_timeout(&explicit_long, LOCAL_READ_TIMEOUT),
+        Duration::from_secs(60)
+    );
+    assert!(!within_local_read_limits(
+        local_activity_timeout(&explicit_long, LOCAL_READ_TIMEOUT),
+        &explicit_long.options(None)
+    ));
+}

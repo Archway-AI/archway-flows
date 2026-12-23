@@ -21,6 +21,8 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 pub(super) const BATCH_V1_REPLAY_PATCH: &str = "flows-runtime-batch-v1";
 const STEP_TIMING_V1_PATCH: &str = "flows-step-timing-v1";
 const LOCAL_ACTIVITY_ERROR_V1_PATCH: &str = "flows-local-activity-error-v1";
+const DEFAULT_LOCAL_READS_V1_PATCH: &str = "flows-default-local-reads-v1";
+pub(super) const LOCAL_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(super) struct StepBuffer {
@@ -573,12 +575,20 @@ fn prepare_call<'a>(
     Ok((call, warrant_ref))
 }
 
-fn within_local_read_limits(timeout: Duration, options: &ActivityOptions) -> bool {
-    timeout <= Duration::from_secs(30)
+pub(super) fn within_local_read_limits(timeout: Duration, options: &ActivityOptions) -> bool {
+    timeout <= LOCAL_READ_TIMEOUT
         && options
             .retry_policy
             .as_ref()
             .is_some_and(|policy| (1..=3).contains(&policy.maximum_attempts()))
+}
+
+pub(super) fn local_activity_timeout(run: &FlowRunInput, default_cap: Duration) -> Duration {
+    if run.activity_timeout_sec.is_none() {
+        default_cap
+    } else {
+        run.timeout()
+    }
 }
 
 pub(super) async fn invoke(
@@ -599,24 +609,31 @@ pub(super) async fn invoke(
     let value = if let Some(reference) = warrant_ref {
         let warrant = ctx.state_mut(|s| s.flow_mut().consume(reference, data, &call))?;
         execute_governed(ctx, step, call, warrant, opts).await?
-    } else if call.read_only
-        && node.retry.is_none()
-        && ctx.patched(BATCH_V1_REPLAY_PATCH)
-        && (within_local_read_limits(step.run.timeout(), &opts)
-            // Older batch-v1 histories recorded long reads as local activities.
-            || !ctx.patched("flows-bounded-local-reads-v1"))
-    {
-        // Local activities may execute again after a workflow-task failure.
-        // Only explicitly side-effect-free reads qualify. Keep the same retry policy.
-        let local = LocalActivityOptions::builder()
-            .start_to_close_timeout(step.run.timeout())
-            .retry_policy(opts.retry_policy.unwrap_or_default())
-            .include_arguments_in_marker(false)
-            .cancellation_token(step.cancel.clone())
-            .build();
-        ctx.execute_local_activity(FlowActivities::invoke_tool, call, local)
-            .await
-            .map_err(|e| step.local_activity_error(ctx, e))?
+    } else if call.read_only && node.retry.is_none() && ctx.patched(BATCH_V1_REPLAY_PATCH) {
+        let default_bounded =
+            step.run.activity_timeout_sec.is_none() && ctx.patched(DEFAULT_LOCAL_READS_V1_PATCH);
+        let local_timeout = if default_bounded {
+            LOCAL_READ_TIMEOUT
+        } else {
+            step.run.timeout()
+        };
+        if within_local_read_limits(local_timeout, &opts)
+            || !ctx.patched("flows-bounded-local-reads-v1")
+        {
+            let local = LocalActivityOptions::builder()
+                .start_to_close_timeout(local_timeout)
+                .retry_policy(opts.retry_policy.unwrap_or_default())
+                .include_arguments_in_marker(false)
+                .cancellation_token(step.cancel.clone())
+                .build();
+            ctx.execute_local_activity(FlowActivities::invoke_tool, call, local)
+                .await
+                .map_err(|e| step.local_activity_error(ctx, e))?
+        } else {
+            ctx.execute_activity(FlowActivities::invoke_tool, call, opts)
+                .await
+                .map_err(|e| step.activity_error(e))?
+        }
     } else {
         ctx.execute_activity(FlowActivities::invoke_tool, call, opts)
             .await

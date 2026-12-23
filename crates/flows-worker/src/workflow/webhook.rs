@@ -179,10 +179,6 @@ impl<W: State> Execution<'_, W> {
             *slot = Some(response);
             true
         });
-        if first && !self.ctx.is_replaying() {
-            let info = self.ctx.info();
-            notify_waiters(&self.run.org_id, info.workflow_id(), info.run_id());
-        }
         output["responded"] = Value::Bool(first);
         Ok(Output::out(output))
     }

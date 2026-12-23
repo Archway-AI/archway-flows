@@ -228,6 +228,15 @@ impl<'a, W: State> Execution<'a, W> {
                 activate("done");
                 activate("out");
             }
+            if matches!(node.kind, NodeKind::RespondToWebhook(_))
+                && error.is_none()
+                && value.get("responded") == Some(&Value::Bool(true))
+                && !self.ctx.is_replaying()
+                && (self.stop.is_some() || !active.is_empty() || self.ctx.info().parent().is_some())
+            {
+                let info = self.ctx.info();
+                super::webhook::notify_waiters(&self.run.org_id, info.workflow_id(), info.run_id());
+            }
             let run_status = if active.is_empty() {
                 self.status("succeeded")
             } else {
