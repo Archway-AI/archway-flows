@@ -1,6 +1,7 @@
 import { isValidKernelPath } from './kernel-expr.js';
 import { scanRawSecrets } from './secret-scanner.js';
 import {
+  isValidFiveFieldCron,
   validateFlowDefinition,
   type FlowValidationFinding,
   type FlowValidationResult,
@@ -216,11 +217,6 @@ function isSafeHttpUrl(url: string): boolean {
   }
 }
 
-function isFiveFieldCron(expr: string): boolean {
-  const parts = expr.trim().split(/\s+/);
-  return parts.length === 5 && parts.every(part => /^[0-9*,/-]+$/.test(part));
-}
-
 function parseOptionalIntInRange(value: unknown, min: number, max: number, fallback: number): number | null {
   if (value === undefined) return fallback;
   if (typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max) return value;
@@ -243,7 +239,7 @@ function deriveCronFromScheduleParams(
   if (first) {
     if (typeof first.expression === 'string' && first.expression.trim().length > 0) {
       const expr = first.expression.trim();
-      if (isFiveFieldCron(expr)) return { cron: expr, supported: true };
+      if (isValidFiveFieldCron(expr)) return { cron: expr, supported: true };
       return {
         cron: '0 * * * *',
         supported: false,
@@ -318,7 +314,7 @@ function deriveCronFromScheduleParams(
   }
   if (typeof params.cronExpression === 'string' && params.cronExpression.trim().length > 0) {
     const expr = params.cronExpression.trim();
-    if (isFiveFieldCron(expr)) return { cron: expr, supported: true };
+    if (isValidFiveFieldCron(expr)) return { cron: expr, supported: true };
     return { cron: '0 * * * *', supported: false, reason: `cronExpression "${expr}" is not a valid 5-field cron expression` };
   }
   return {
@@ -444,6 +440,15 @@ function mapWaitSeconds(params: RecordValue): number {
 
 function isSensitiveKey(key: string): boolean {
   return /(secret|token|password|passwd|passphrase|api[_-]?key|access[_-]?key|authorization|bearer|private[_-]?key|credential|cookie)/i.test(key);
+}
+
+function hasSensitiveKeysDeep(value: unknown, depth = 0): boolean {
+  if (depth > 32 || !value || typeof value !== 'object') return false;
+  if (Array.isArray(value)) return value.some(item => hasSensitiveKeysDeep(item, depth + 1));
+  for (const [k, v] of Object.entries(value as RecordValue)) {
+    if (isSensitiveKey(k) || hasSensitiveKeysDeep(v, depth + 1)) return true;
+  }
+  return false;
 }
 
 export function isN8nWorkflowDocument(value: unknown): boolean {
@@ -1214,11 +1219,22 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       const method = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'].includes(rawMethod) ? rawMethod : 'GET';
       const isReadOnly = method === 'GET' || method === 'HEAD';
       const rawParamUrl = typeof params.url === 'string' ? params.url : undefined;
-      const rawUrl = rawParamUrl !== undefined ? translateExpressionValue(rawParamUrl, nodeId) : 'https://api.example.com';
+      const staticPrefixedUrl =
+        rawParamUrl !== undefined &&
+        isN8nExpressionString(rawParamUrl) &&
+        !/\{\{[\s\S]*?\}\}/.test(rawParamUrl) &&
+        isSafeHttpUrl(rawParamUrl.replace(/^=+/, '').trim())
+          ? rawParamUrl.replace(/^=+/, '').trim()
+          : undefined;
+      const rawUrl =
+        staticPrefixedUrl !== undefined
+          ? staticPrefixedUrl
+          : rawParamUrl !== undefined
+            ? translateExpressionValue(rawParamUrl, nodeId)
+            : 'https://api.example.com';
       let url: string | RecordValue = 'https://api.example.com';
       const hasInlineTemplate =
-        rawParamUrl !== undefined &&
-        (isN8nExpressionString(rawParamUrl) || /\{\{[\s\S]*?\}\}/.test(rawParamUrl));
+        rawParamUrl !== undefined && /\{\{[\s\S]*?\}\}/.test(rawParamUrl);
       if (isRecord(rawUrl) && typeof rawUrl.$expr === 'string') {
         url = rawUrl;
       } else if (hasInlineTemplate) {
@@ -1418,7 +1434,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
           } else if (typeof translatedBody === 'string') {
             try {
               const parsedBody: unknown = JSON.parse(translatedBody);
-              if (scanRawSecrets(parsedBody).length > 0) {
+              if (scanRawSecrets(parsedBody).length > 0 || hasSensitiveKeysDeep(parsedBody)) {
                 strippedCredentials += 1;
                 warnings.push({
                   nodeName: rawNode.name,

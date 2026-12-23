@@ -37,6 +37,25 @@ export function QuickAddPaletteModal({ open, items, onSelect, onClose }: QuickAd
       if (event.key === 'Escape') {
         event.preventDefault();
         onCloseRef.current();
+      } else if (event.key === 'Tab') {
+        const focusables = [inputRef.current, closeButtonRef.current].filter(
+          (el): el is HTMLInputElement | HTMLButtonElement => Boolean(el),
+        );
+        if (focusables.length >= 2) {
+          const first = focusables[0]!;
+          const last = focusables[focusables.length - 1]!;
+          const active = document.activeElement;
+          if (active !== first && active !== last) {
+            event.preventDefault();
+            (event.shiftKey ? last : first).focus();
+          } else if (event.shiftKey && active === first) {
+            event.preventDefault();
+            last.focus();
+          } else if (!event.shiftKey && active === last) {
+            event.preventDefault();
+            first.focus();
+          }
+        }
       }
     };
     window.addEventListener('keydown', onWindowKeyDown);
@@ -72,31 +91,6 @@ export function QuickAddPaletteModal({ open, items, onSelect, onClose }: QuickAd
       aria-label="Quick add node"
       onClick={event => {
         if (event.target === event.currentTarget) onClose();
-      }}
-      onKeyDown={event => {
-        if (event.key === 'Escape') {
-          event.preventDefault();
-          onClose();
-        } else if (event.key === 'Tab') {
-          const focusables = [inputRef.current, closeButtonRef.current].filter(
-            (el): el is HTMLInputElement | HTMLButtonElement => Boolean(el),
-          );
-          if (focusables.length >= 2) {
-            const first = focusables[0]!;
-            const last = focusables[focusables.length - 1]!;
-            const active = document.activeElement;
-            if (active !== first && active !== last) {
-              event.preventDefault();
-              (event.shiftKey ? last : first).focus();
-            } else if (event.shiftKey && active === first) {
-              event.preventDefault();
-              last.focus();
-            } else if (!event.shiftKey && active === last) {
-              event.preventDefault();
-              first.focus();
-            }
-          }
-        }
       }}
     >
       <div className="studio-cmd-modal">

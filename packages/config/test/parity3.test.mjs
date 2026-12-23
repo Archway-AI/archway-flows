@@ -705,12 +705,33 @@ test('importN8nWorkflow blocks disabled triggers, inline URL query templates, in
     name: 'Passphrase Strip',
     nodes: [
       { name: 'Start', type: 'n8n-nodes-base.manualTrigger', parameters: {} },
-      { name: 'Fetch', type: 'n8n-nodes-base.httpRequest', parameters: { method: 'GET', url: 'https://ops.example.com/items?passphrase=topsecret&ok=1' } },
+      {
+        name: 'Fetch',
+        type: 'n8n-nodes-base.httpRequest',
+        parameters: {
+          method: 'POST',
+          url: '=https://ops.example.com/items?passphrase=topsecret&ok=1',
+          sendBody: true,
+          jsonBody: '{"access_key":"dummy","kind":"ok"}',
+        },
+      },
     ],
     connections: { Start: { main: [[{ node: 'Fetch', type: 'main', index: 0 }]] } },
   });
   assert.equal(passphraseQuery.ok, true);
   assert.equal(passphraseQuery.definition.nodes[0].url, 'https://ops.example.com/items?ok=1');
+  assert.equal(passphraseQuery.definition.nodes[0].body, undefined);
+
+  const badRawCron = importN8nWorkflow({
+    name: 'Bad Raw Cron',
+    nodes: [
+      { name: 'Cron', type: 'n8n-nodes-base.scheduleTrigger', parameters: { cronExpression: '0 0 32 * *' } },
+      { name: 'Done', type: 'n8n-nodes-base.noOp', parameters: {} },
+    ],
+    connections: { Cron: { main: [[{ node: 'Done', type: 'main', index: 0 }]] } },
+  });
+  assert.equal(badRawCron.ok, false);
+  assert.ok(badRawCron.report.validation.findings.some(f => f.rule === 'N8N_SCHEDULE_UNSUPPORTED'));
 
   const weeklyDefault = importN8nWorkflow({
     name: 'Weekly Default',
