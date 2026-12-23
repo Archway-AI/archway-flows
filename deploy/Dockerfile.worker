@@ -1,0 +1,32 @@
+FROM rust:1.95-bookworm AS worker-builder
+
+WORKDIR /src
+ENV CARGO_BUILD_JOBS=2
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends protobuf-compiler \
+  && rm -rf /var/lib/apt/lists/*
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates crates
+
+RUN cargo build --release --locked -p flows-worker --bin flows-worker \
+  && cargo build --release --locked -p flows-js-runner --bin flows-js-runner
+
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates \
+  && rm -rf /var/lib/apt/lists/* \
+  && groupadd --system flows \
+  && useradd --system --gid flows --home-dir /var/lib/archway-flows --shell /usr/sbin/nologin flows \
+  && install -d -o flows -g flows -m 0750 /var/lib/archway-flows /var/lib/archway-flows/blobs \
+  && install -d -m 0755 /usr/share/doc/archway-flows
+
+COPY --from=worker-builder /src/target/release/flows-worker /usr/local/bin/flows-worker
+COPY --from=worker-builder /src/target/release/flows-js-runner /usr/local/bin/flows-js-runner
+COPY LICENSE NOTICE THIRD_PARTY_NOTICES.txt /usr/share/doc/archway-flows/
+
+USER flows
+WORKDIR /var/lib/archway-flows
+EXPOSE 7234
+ENTRYPOINT ["/usr/local/bin/flows-worker"]
