@@ -113,7 +113,25 @@ const TRIGGER_SPECIFIC_KEYS = [
   'eventName', 'cron', 'intervalSec', 'timezone', 'source', 'itemsPath', 'cursorPath',
   'dedupeKeyPath', 'maxItemsPerPoll', 'authMode', 'title', 'submitLabel', 'fields', 'inputSchema',
   'sessionKeyPath', 'welcomeMessage', 'maxMessageBytes', 'toolName', 'webhookSecretRef', 'filter',
+  'provider', 'eventTypes',
 ] as const;
+
+export function applyTriggerUpdate(flow: StudioFlow, nextTrigger: StudioNode): StudioFlow {
+  const triggerShapeChanged =
+    flow.trigger.type !== nextTrigger.type ||
+    flow.trigger.provider !== nextTrigger.provider;
+  const nextFlow: StudioFlow = { ...flow, trigger: nextTrigger };
+  if (triggerShapeChanged && flow.pinData && Object.hasOwn(flow.pinData, flow.trigger.id)) {
+    const rest = { ...flow.pinData };
+    delete rest[flow.trigger.id];
+    if (Object.keys(rest).length > 0) {
+      nextFlow.pinData = rest;
+    } else {
+      delete nextFlow.pinData;
+    }
+  }
+  return nextFlow;
+}
 
 export function replaceTriggerType(current: StudioNode, item: PaletteItem): StudioNode {
   const next: StudioNode = { ...current };
@@ -674,7 +692,7 @@ export function FlowsStudioWorkspace({
     if (!editable) return;
     if (item.category === 'Triggers') {
       const nextTrigger = replaceTriggerType(flow.trigger, item);
-      commitFlow({ ...flow, trigger: nextTrigger });
+      commitFlow(applyTriggerUpdate(flow, nextTrigger));
       updateSelectedNode(nextTrigger.id);
       setStatusMessage(`Updated trigger to ${item.title}.`);
       return;
@@ -840,6 +858,13 @@ export function FlowsStudioWorkspace({
         snapshotPayload !== null && startNode?.type === 'http_request'
           ? captureNodeObservationIdentity(startNode)
           : null;
+      const capturedTriggerShape =
+        snapshotPayload !== null && nodeId === startFlow.trigger.id
+          ? {
+              type: startFlow.trigger.type,
+              provider: typeof startFlow.trigger.provider === 'string' ? startFlow.trigger.provider : undefined,
+            }
+          : null;
       const previous = pinQueueByNodeRef.current.get(saveKey) ?? Promise.resolve();
       const queued = previous
         .catch(() => {})
@@ -852,14 +877,26 @@ export function FlowsStudioWorkspace({
             (currentAfterWrite.slug !== startSlug ||
               !nodeAfterWrite ||
               !nodeIdentityMatches(nodeAfterWrite, capturedStartIdentity));
-          if (identityDriftedDuringWrite) {
+          const triggerDriftedDuringWrite =
+            capturedTriggerShape !== null &&
+            (currentAfterWrite.slug !== startSlug ||
+              currentAfterWrite.trigger.id !== nodeId ||
+              currentAfterWrite.trigger.type !== capturedTriggerShape.type ||
+              (typeof currentAfterWrite.trigger.provider === 'string'
+                ? currentAfterWrite.trigger.provider
+                : undefined) !== capturedTriggerShape.provider);
+          if (identityDriftedDuringWrite || triggerDriftedDuringWrite) {
             await dataSource.setPinData?.(startSlug, nodeId, null).catch(() => {});
             delete serverPinsRef.current[nodeId];
             pinnedNodeIdentityRef.current.delete(nodeId);
             setServerObservedSchemas(null);
             observedRequestSeqRef.current += 1;
             setObservedRefreshToken(value => value + 1);
-            setStatusMessage(`Discarded stale fixture for ${nodeId} because the HTTP node changed while saving.`);
+            setStatusMessage(
+              triggerDriftedDuringWrite
+                ? `Discarded stale fixture for ${nodeId} because the trigger changed while saving.`
+                : `Discarded stale fixture for ${nodeId} because the HTTP node changed while saving.`,
+            );
             return;
           }
           if (snapshotPayload === null) {
@@ -900,7 +937,13 @@ export function FlowsStudioWorkspace({
                 configurable: true,
               });
             }
-            return { ...cur, pinData: nextPinData };
+            const nextFlow: StudioFlow = { ...cur };
+            if (Object.keys(nextPinData).length > 0) {
+              nextFlow.pinData = nextPinData;
+            } else {
+              delete nextFlow.pinData;
+            }
+            return nextFlow;
           };
           latestFlowRef.current = applyPinToFlow(current);
           flowRevision.current += 1;
@@ -1089,20 +1132,7 @@ export function FlowsStudioWorkspace({
   function handleUpdateNode(updated: StudioNode) {
     if (!editable) return;
     if (isSelectedTrigger) {
-      const triggerShapeChanged =
-        flow.trigger.type !== updated.type ||
-        flow.trigger.provider !== updated.provider;
-      let nextPinData = flow.pinData;
-      if (triggerShapeChanged && flow.pinData && Object.hasOwn(flow.pinData, flow.trigger.id)) {
-        const rest = { ...flow.pinData };
-        delete rest[flow.trigger.id];
-        nextPinData = Object.keys(rest).length > 0 ? rest : undefined;
-      }
-      commitFlow({
-        ...flow,
-        trigger: updated,
-        ...(nextPinData !== flow.pinData ? { pinData: nextPinData } : {}),
-      });
+      commitFlow(applyTriggerUpdate(flow, updated));
     } else {
       const candidateFlow: StudioFlow = {
         ...flow,

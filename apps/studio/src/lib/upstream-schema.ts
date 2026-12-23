@@ -776,7 +776,7 @@ export function computeUpstreamPaths(
         const envelopeFields: ReadonlyArray<readonly [string, string]> = [
           ['provider', 'string'],
           ['eventType', 'string'],
-          ['deliveryId', 'string'],
+          ...(providerMeta.supportsDeliveryId ? ([['deliveryId', 'string']] as const) : []),
           ['receivedAt', 'string'],
           ['verified', 'boolean'],
           ['payload', 'object'],

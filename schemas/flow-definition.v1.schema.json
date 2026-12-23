@@ -181,6 +181,7 @@
     },
     "embeddedDefinition": {
       "type": "object",
+      "required": ["trigger"],
       "properties": {
         "trigger": { "$ref": "#/$defs/trigger" },
         "nodes": {

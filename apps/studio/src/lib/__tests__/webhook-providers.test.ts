@@ -7,6 +7,7 @@ import {
 import { computeUpstreamPaths } from '../upstream-schema';
 import { validateStudioFlow } from '../validation';
 import { buildPreviewContext } from '../wasm-preview';
+import { applyTriggerUpdate, replaceTriggerType } from '../../components/FlowsStudioWorkspace';
 import type { StudioFlow } from '../types';
 
 function makeWebhookFlow(triggerExtras: Record<string, unknown>, pinData?: Record<string, unknown>): StudioFlow {
@@ -57,9 +58,45 @@ describe('Provider webhook Studio integration', () => {
     const hubspotFlow = makeWebhookFlow({ provider: 'hubspot' });
     const hubspotPaths = computeUpstreamPaths(hubspotFlow, 'step_noop', []);
     expect(hubspotPaths.some(p => p.path === 'trigger.payload.items')).toBe(true);
+    expect(hubspotPaths.some(p => p.path === 'trigger.deliveryId')).toBe(false);
     const hubspotCtx = buildPreviewContext(hubspotFlow, 'step_noop', []);
     const items = ((hubspotCtx.context.trigger as Record<string, unknown>).payload as Record<string, unknown>).items;
     expect(Array.isArray(items)).toBe(true);
+    expect(Object.hasOwn(hubspotCtx.context.trigger as Record<string, unknown>, 'deliveryId')).toBe(false);
+
+    const postmarkFlow = makeWebhookFlow({ provider: 'postmark' });
+    const postmarkPaths = computeUpstreamPaths(postmarkFlow, 'step_noop', []);
+    expect(postmarkPaths.some(p => p.path === 'trigger.deliveryId')).toBe(false);
+    const postmarkCtx = buildPreviewContext(postmarkFlow, 'step_noop', []);
+    expect(Object.hasOwn(postmarkCtx.context.trigger as Record<string, unknown>, 'deliveryId')).toBe(false);
+  });
+
+  it('prunes trigger pinData without leaving undefined keys and clears webhook config on trigger type switch', () => {
+    const shopifyMeta = getWebhookProvider('shopify')!;
+    const pinnedFlow = makeWebhookFlow(
+      { provider: 'shopify', eventTypes: ['orders/paid'] },
+      { trig: buildWebhookProviderSampleEnvelope(shopifyMeta) },
+    );
+
+    const switchedProvider = applyTriggerUpdate(pinnedFlow, {
+      id: 'trig',
+      type: 'webhook',
+      provider: 'hubspot',
+    });
+    expect(Object.hasOwn(switchedProvider, 'pinData')).toBe(false);
+    expect(validateStudioFlow(switchedProvider).ok).toBe(true);
+
+    const manualTrigger = replaceTriggerType(pinnedFlow.trigger, {
+      id: 'trigger-manual',
+      title: 'Manual trigger',
+      category: 'Triggers',
+      type: 'manual',
+    });
+    expect(Object.hasOwn(manualTrigger, 'provider')).toBe(false);
+    expect(Object.hasOwn(manualTrigger, 'eventTypes')).toBe(false);
+    const switchedType = applyTriggerUpdate(pinnedFlow, manualTrigger);
+    expect(Object.hasOwn(switchedType, 'pinData')).toBe(false);
+    expect(validateStudioFlow(switchedType).ok).toBe(true);
   });
 
   it('preserves legacy raw body/headers/query pills and preview context when provider is omitted', () => {
