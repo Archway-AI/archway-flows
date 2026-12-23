@@ -13,8 +13,8 @@
       "bytes": 7001
     },
     "connect-federation.json": {
-      "sha256": "sha256:7506e8d2c3f14f02444590b9e4aca57d1c88d27474d5e61f390a91d8df5b813e",
-      "bytes": 2118
+      "sha256": "sha256:ff96677a08b8f7abff0151031ab6c9db67f21c442b9d37b077f68e6462adfca1",
+      "bytes": 2108
     },
     "mcp.json": {
       "sha256": "sha256:0ed9e9aae826fa1d612407f62b7bc02a3f7b2c466ba1372ba7a7f3231ef2cf2a",
@@ -25,8 +25,8 @@
       "bytes": 1473
     },
     "skills/archway-flows/SKILL.md": {
-      "sha256": "sha256:3c2c361f30580de21bf427ef0275bd373d172121a6894aab23759e8e4fe54670",
-      "bytes": 3379
+      "sha256": "sha256:edf13e67240f1665ce051f5daee30a1a6e97920320bea357aa6e5923372b647c",
+      "bytes": 3885
     }
   }
 }

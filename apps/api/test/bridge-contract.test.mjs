@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { serve } from '@hono/node-server';
+import { canonicalizeJson } from '@archwayai/flows-config';
 import { createApp, createStaticTokenAuthResolver, HttpWorkflowStarter } from '../dist/index.js';
 
 function freePort() {
@@ -98,6 +99,95 @@ test('real TS API HttpWorkflowStarter <-> Rust flows-worker bridge sync webhook 
     edges: [{ from: 'start', port: 'out', to: 'shape' }],
   };
 
+  const approvalFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'approval-contract-flow',
+    title: 'Approval Contract Flow',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'gate',
+        type: 'approval',
+        ledgerAction: 'crm.issue.quote',
+        governedTool: 'crm_issue_quote',
+        governedSchemaHash: 'sha256:4aaab34ecdbfbc0f372d1309b73c82b04a89bf642a0240590c7a0eb1219e50c7',
+        governedArgs: { quote_id: '01944444-5000-7000-8000-000000000001' },
+        risk: 'high',
+        target: 'deal_contract_1',
+        amountCents: 150000,
+        expiresInSec: 3600,
+        input: { deal_id: 'deal_contract_1' },
+      },
+      { id: 'done', type: 'noop' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'gate' },
+      { from: 'gate', port: 'approved', to: 'done' },
+      { from: 'gate', port: 'rejected', to: 'done' },
+      { from: 'gate', port: 'expired', to: 'done' },
+    ],
+  };
+
+  const ledgerServer = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      if (req.method === 'POST' && req.url === '/v1/actions') {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+        const canonicalSpec = canonicalizeJson({
+          action: body.action ?? null,
+          target: body.target ?? null,
+          input: body.input ?? null,
+          amountCents: body.amountCents ?? null,
+          currency: body.currency ?? null,
+        });
+        const payloadDigest = createHash('sha256')
+          .update(Buffer.from('action_ledger.action_payload.v1'))
+          .update(Buffer.from([0]))
+          .update(Buffer.from(canonicalSpec))
+          .digest('hex');
+        const reply = {
+          action: {
+            id: 'act_contract_approval_1',
+            orgId,
+            action: body.action ?? 'crm.issue.quote',
+            payloadSha256: payloadDigest,
+            status: 'pending_approval',
+            approvalUrl: 'https://console.example.com/approvals/act_contract_approval_1',
+          },
+          warrant: null,
+          receipt: {
+            id: 'rcpt_contract_propose_1',
+            orgId,
+            seq: 1,
+            verb: 'propose',
+            actionId: 'act_contract_approval_1',
+            actorType: 'flow',
+            actorId: 'approval-contract-flow',
+            payloadSha256: payloadDigest,
+            subjectRef: null,
+            bodyDigest: 'sha256:0000000000000000000000000000000000000000000000000000000000000000',
+            body: {},
+            createdAt: '2026-01-01T00:00:00Z',
+            prevHash: 'sha256:0000000000000000000000000000000000000000000000000000000000000000',
+            hash: 'sha256:1111111111111111111111111111111111111111111111111111111111111111',
+          },
+          replayed: false,
+        };
+        res.writeHead(202, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(reply));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+  const ledgerPort = await new Promise((resolve, reject) => {
+    ledgerServer.listen(0, '127.0.0.1', () => resolve(ledgerServer.address().port));
+    ledgerServer.on('error', reject);
+  });
+
   const runs = new Map();
   const steps = [];
   const client = {
@@ -107,6 +197,23 @@ test('real TS API HttpWorkflowStarter <-> Rust flows-worker bridge sync webhook 
       }
       if (sql.startsWith('SELECT f.id,f.slug,v.id AS version_id')) {
         return { rows: [{ id: 'flow-hook', slug: syncWebhookFlow.slug, version_id: 'ver-hook', definition_json: syncWebhookFlow, webhook_secret_ref: null }] };
+      }
+      if (sql.includes('AS mcp_trigger_enabled')) {
+        if (args[0] === approvalFlow.slug) {
+          return {
+            rows: [
+              {
+                id: 'flow-approval',
+                slug: approvalFlow.slug,
+                status: 'active',
+                active_version_id: 'ver-approval',
+                definition_json: approvalFlow,
+                mcp_trigger_enabled: false,
+              },
+            ],
+          };
+        }
+        return { rows: [] };
       }
       if (sql.includes("trigger_kind='mcp_tool'")) {
         return { rows: [{ id: 'flow-mcp', slug: mcpFlow.slug, active_version_id: 'ver-mcp', definition_json: mcpFlow, trigger_enabled: true }] };
@@ -136,10 +243,46 @@ test('real TS API HttpWorkflowStarter <-> Rust flows-worker bridge sync webhook 
       if (sql.includes('FROM fl_runs') && (sql.includes('WHERE r.id=') || sql.includes('WHERE r.run_id='))) {
         const key = args[0];
         const found = runs.get(key) ?? [...runs.values()].find(r => r.run_id === key);
-        return found ? { rows: [{ ...found, flow_slug: found.flow_id === 'flow-hook' ? syncWebhookFlow.slug : mcpFlow.slug }] } : { rows: [] };
+        const slugFor = id =>
+          id === 'flow-hook' ? syncWebhookFlow.slug : id === 'flow-approval' ? approvalFlow.slug : mcpFlow.slug;
+        return found ? { rows: [{ ...found, flow_slug: slugFor(found.flow_id) }] } : { rows: [] };
+      }
+      if (sql.includes('FROM fl_run_steps WHERE run_record_id=$1')) {
+        const runRecordId = args[0];
+        return {
+          rows: steps
+            .filter(s => s.run_record_id === runRecordId)
+            .map((s, idx) => ({
+              id: `step_${idx}`,
+              org_id: orgId,
+              run_record_id: runRecordId,
+              node_id: s.node_id,
+              attempt: 1,
+              status: s.status,
+              input_sha256: null,
+              output_sha256: null,
+              output_blob_ref: null,
+              output_bytes: null,
+              sql_truncated: false,
+              output_json: null,
+              ledger_action_id: s.ledger_action_id ?? null,
+              ledger_receipt_id: s.ledger_receipt_id ?? null,
+              duration_ms: s.duration_ms ?? null,
+              error_summary: null,
+              started_at: '2026-01-01T00:00:00Z',
+              finished_at: null,
+            })),
+        };
       }
       if (sql.startsWith('INSERT INTO fl_run_steps')) {
-        steps.push({ run_record_id: args[2], node_id: args[3], status: args[5], duration_ms: args[12] });
+        steps.push({
+          run_record_id: args[2],
+          node_id: args[3],
+          status: args[5],
+          ledger_action_id: args[10],
+          ledger_receipt_id: args[11],
+          duration_ms: args[12],
+        });
         return { rows: [{ id: args[0] }] };
       }
       if (sql.includes('fl_consume_run_quota')) {
@@ -192,8 +335,8 @@ test('real TS API HttpWorkflowStarter <-> Rust flows-worker bridge sync webhook 
       ARCHWAY_FLOWS_SINGLE_TENANT_DEV: '1',
       ARCHWAY_CONNECT_URL: 'http://127.0.0.1:9',
       ARCHWAY_CONNECT_TOKEN: 'unused-token',
-      ACTION_LEDGER_URL: 'http://127.0.0.1:9',
-      ACTION_LEDGER_API_KEY: 'unused-key',
+      ACTION_LEDGER_URL: `http://127.0.0.1:${ledgerPort}`,
+      ACTION_LEDGER_API_KEY: 'contract-ledger-key-1234567890123456',
       ARCHWAY_FLOWS_BLOB_DIR: blobDir,
       RUST_LOG: 'warn',
     },
@@ -261,12 +404,50 @@ test('real TS API HttpWorkflowStarter <-> Rust flows-worker bridge sync webhook 
     assert.ok(!mcpRun.run_id.startsWith('pending:'), `expected real Temporal run_id for MCP, got ${mcpRun.run_id}`);
     assert.equal(mcpRun.status, 'succeeded');
     assert.ok(steps.some(s => s.node_id === 'shape' && s.status === 'succeeded' && (s.duration_ms === null || s.duration_ms >= 0)));
+
+    const approvalRes = await fetch(`http://127.0.0.1:${apiPort}/v1/mcp/agent`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer contract-token', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 8,
+        method: 'tools/call',
+        params: {
+          name: 'archway_flows_trigger_run',
+          arguments: { slug: approvalFlow.slug, mode: 'sync', waitTimeoutMs: 2500 },
+        },
+      }),
+    });
+    assert.equal(approvalRes.status, 200, `Expected 200 from approval handoff, got ${approvalRes.status}: ${await approvalRes.clone().text()}`);
+    const approvalJson = await approvalRes.json();
+    assert.equal(approvalJson.error, undefined, `Unexpected approval JSON-RPC error: ${JSON.stringify(approvalJson)}`);
+    assert.equal(approvalJson.result?.isError, false, `Expected non-error approval handoff: ${JSON.stringify(approvalJson)}`);
+    assert.equal(approvalJson.result?.structuredContent?.pendingApproval, true);
+    assert.equal(approvalJson.result?.structuredContent?.status, 'waiting_approval');
+    assert.equal(approvalJson.result?.structuredContent?.pollTool, 'archway_flows_get_run');
+    const approvalRunRecordId = approvalJson.result?.structuredContent?.runRecordId;
+    assert.ok(approvalRunRecordId, 'approval runRecordId should be returned');
+
+    const getApprovalRes = await fetch(`http://127.0.0.1:${apiPort}/v1/mcp/agent`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer contract-token', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 9,
+        method: 'tools/call',
+        params: { name: 'archway_flows_get_run', arguments: { runId: approvalRunRecordId } },
+      }),
+    });
+    const getApprovalJson = await getApprovalRes.json();
+    assert.equal(getApprovalJson.result?.isError, false);
+    assert.equal(getApprovalJson.result?.structuredContent?.run?.status, 'waiting_approval');
   } finally {
     if (workerProc.exitCode === null && workerProc.signalCode === null) {
       workerProc.kill('SIGTERM');
     }
     await workerExit;
     apiServer.close();
+    ledgerServer.close();
     rmSync(blobDir, { recursive: true, force: true });
   }
 });

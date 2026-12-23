@@ -840,11 +840,14 @@ export async function handleAgentMcpJsonRpc(
     const found = publishedFlows.find(x => x.descriptor.name === callParams.name);
     const args = isObject(callParams.arguments) ? callParams.arguments : {};
     const meta = isObject(callParams._meta) ? callParams._meta : undefined;
-    const executionMode =
-      meta && (meta.executionMode === 'async' || meta.executionMode === 'sync')
-        ? meta.executionMode
-        : undefined;
-    if (meta && Object.hasOwn(meta, 'executionMode') && executionMode === undefined) {
+    const hasNamespacedMode = meta !== undefined && Object.hasOwn(meta, 'archway.flows/executionMode');
+    const hasDirectMode = meta !== undefined && Object.hasOwn(meta, 'executionMode');
+    if (hasNamespacedMode && hasDirectMode && meta['archway.flows/executionMode'] !== meta.executionMode) {
+      return error(-32602, 'Invalid params');
+    }
+    const rawMode = hasNamespacedMode ? meta['archway.flows/executionMode'] : hasDirectMode ? meta.executionMode : undefined;
+    const executionMode = rawMode === 'async' || rawMode === 'sync' ? rawMode : undefined;
+    if ((hasNamespacedMode || hasDirectMode) && executionMode === undefined) {
       return error(-32602, 'Invalid params');
     }
     if (!found || scanRawSecrets(args).length > 0 || (meta && scanRawSecrets(meta).length > 0) || !matchesJsonSchema(args, found.descriptor.inputSchema)) {

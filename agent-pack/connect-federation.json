@@ -50,7 +50,7 @@
       }
     },
     {
-      "id": "archway-flows-published",
+      "id": "archway-flows",
       "description": "Published-only MCP server exposing organization-published mcp_tool flows without control plane tools.",
       "transport": "streamable_http",
       "url": "https://api.flows.example.com/v1/mcp",

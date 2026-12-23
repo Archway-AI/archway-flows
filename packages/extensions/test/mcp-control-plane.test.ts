@@ -244,19 +244,47 @@ test('handleAgentMcpJsonRpc blocks archway_flows_ shadowing and supports async a
   assert.equal((await call('tools/call', { name: 'lookup_order', arguments: {}, _meta: { executionMode: 'bogus' } })).error.code, -32602);
   assert.equal((await call('tools/call', { name: 'lookup_order', arguments: {}, _meta: [] })).error.code, -32602);
 
-  const directAsync: any = await handleFlowMcpJsonRpc(
+  const directLegacyIgnored: any = await handleFlowMcpJsonRpc(
     {
       jsonrpc: '2.0',
       id: 2,
       method: 'tools/call',
-      params: { name: 'lookup_order', arguments: { orderId: 'ord_2' }, _meta: { executionMode: 'async' } },
+      params: { name: 'lookup_order', arguments: { orderId: 'ord_2' }, _meta: { executionMode: 'background' } },
+    },
+    {
+      auth: makeAuth(),
+      listFlows: () => [makePublishedFlow('lookup_order')],
+      invokeFlow: (_o, _n, _a, _auth, opts) => {
+        assert.equal(opts, undefined);
+        return {
+          workflowId: 'wf_2',
+          runId: 'run_2',
+          status: 'succeeded',
+          output: { totalCents: 100 },
+        };
+      },
+    },
+  );
+  assert.equal(directLegacyIgnored.result.isError, false);
+  assert.equal(directLegacyIgnored.result.structuredContent.status, 'succeeded');
+
+  const directAsync: any = await handleFlowMcpJsonRpc(
+    {
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: {
+        name: 'lookup_order',
+        arguments: { orderId: 'ord_3' },
+        _meta: { 'archway.flows/executionMode': 'async' },
+      },
     },
     {
       auth: makeAuth(),
       listFlows: () => [makePublishedFlow('lookup_order')],
       invokeFlow: (_o, _n, _a, _auth, opts) => ({
-        workflowId: 'wf_2',
-        runId: 'run_2',
+        workflowId: 'wf_3',
+        runId: 'run_3',
         status: 'running',
         asyncAccepted: opts?.executionMode === 'async',
         output: { accepted: true },
@@ -265,4 +293,26 @@ test('handleAgentMcpJsonRpc blocks archway_flows_ shadowing and supports async a
   );
   assert.equal(directAsync.result.isError, false);
   assert.equal(directAsync.result.structuredContent.asyncAccepted, true);
+  assert.equal(directAsync.result.structuredContent.controlPlaneEndpoint, '/v1/mcp/control-plane');
+  assert.equal(directAsync.result.structuredContent.pollTool, 'archway_flows_get_run');
+  assert.equal(directAsync.result.structuredContent.pollPath, '/v1/runs/run_3');
+
+  const directBadNamespaced: any = await handleFlowMcpJsonRpc(
+    {
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: {
+        name: 'lookup_order',
+        arguments: { orderId: 'ord_4' },
+        _meta: { 'archway.flows/executionMode': 'invalid' },
+      },
+    },
+    {
+      auth: makeAuth(),
+      listFlows: () => [makePublishedFlow('lookup_order')],
+      invokeFlow: () => ({ workflowId: 'w', runId: 'r', status: 'succeeded', output: { totalCents: 1 } }),
+    },
+  );
+  assert.equal(directBadNamespaced.error.code, -32602);
 });

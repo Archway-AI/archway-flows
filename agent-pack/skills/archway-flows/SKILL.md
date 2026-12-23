@@ -20,15 +20,15 @@ Each endpoint requires an `Authorization: Bearer <token>` header and returns JSO
 1. Call `archway_flows_discover_tools` with the target `connectProfileSlug` to read live tool names, JSON schemas, and pinned `schemaHash` values. Pass `includeWebhookProviders: true` when building webhook triggers.
 2. Call `archway_flows_list` or `archway_flows_get` to inspect existing flows, or call `archway_flows_import_n8n` to convert an n8n export JSON without writing to the database.
 3. Call `archway_flows_validate` on the candidate `archway.flows.definition.v1` JSON. Fix every reported finding before saving.
-4. Call `archway_flows_save_draft` to create a draft or append a validated version. Set `createOnly: true` when creating a new slug so existing flows are not overwritten.
-5. Call `archway_flows_test_step` for individual nodes and `archway_flows_simulate` for full dry runs. Both execute with zero external writes.
-6. Call `archway_flows_publish` with the exact `slug`, `flowVersionId`, and `confirm: true`. Only `owner` and `admin` principals with `flows:write` can publish.
+4. Call `archway_flows_save_draft` to create a draft or append a validated version, and record the returned `flowVersionId`. Set `createOnly: true` when creating a new slug so existing flows are not overwritten.
+5. Call `archway_flows_test_step` and `archway_flows_simulate` with that exact `flowVersionId` so you test the new draft rather than an earlier active version. Both execute with zero external writes.
+6. Call `archway_flows_publish` with the exact `slug`, that same tested `flowVersionId`, and `confirm: true`. Only `owner` and `admin` principals with `flows:write` can publish.
 
 ## Sync and async execution handoff
 
-- Short published `mcp_tool` flows execute inline by default. Pass `_meta.executionMode: "async"` on `tools/call` to start a Temporal run immediately and return `asyncAccepted: true` with `workflowId` and `runId`.
-- Use `archway_flows_trigger_run` for published `manual` or `mcp_tool` flows. Set `mode: "sync"` for fast inline execution, or set `mode: "async"` for immediate handoff. Supply `idempotencyKey` on retries so duplicate calls return the existing run without consuming quota or executing twice.
-- When a run returns `asyncAccepted: true` or `pendingApproval: true`, call `archway_flows_wait_run` to wait up to 15 seconds for completion or call `archway_flows_get_run` to inspect status, step outputs, and Action Ledger `ledger_receipt_id` values.
+- Short published `mcp_tool` flows execute inline by default. On `/v1/mcp/agent`, pass `_meta.executionMode: "async"` (or `_meta["archway.flows/executionMode"]: "async"`) on `tools/call` to start a Temporal run immediately and return `asyncAccepted: true` with `workflowId` and `runId`. On `/v1/mcp`, use the namespaced key `_meta["archway.flows/executionMode"]: "async"` and poll via the returned `pollPath` or a `/v1/mcp/control-plane` connection.
+- Use `archway_flows_trigger_run` for published `manual` or `mcp_tool` flows. Set `mode: "sync"` for fast inline execution with an optional `waitTimeoutMs` (100 to 15000 ms), or set `mode: "async"` for immediate handoff. Supply `idempotencyKey` on retries so duplicate calls return the existing run without consuming quota or executing twice, and confirmed start failures can safely reclaim the key.
+- When a run returns `asyncAccepted: true` or `pendingApproval: true`, call `archway_flows_wait_run` on `/v1/mcp/agent` or `/v1/mcp/control-plane` to wait up to 15 seconds for completion, or call `archway_flows_get_run` to inspect status, step outputs, and Action Ledger `ledger_receipt_id` values.
 
 ## Safety rules
 

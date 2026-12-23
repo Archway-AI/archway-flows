@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { applyControlPlaneSchema, createPool } from '@archwayai/flows-db';
 import {
+  WorkflowBridgeError,
   createApp,
   createStaticTokenAuthResolver,
   signInternalRequest,
@@ -56,9 +57,10 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
   const internalSecret = 'internal_test_secret_agent_mcp_123456';
 
   const startedAsync: StartWorkflowRequest[] = [];
-  const startedSync: StartWorkflowRequest[] = [];
+  const startedSync: Array<StartWorkflowRequest & { readonly timeoutMs?: number }> = [];
   let nextSyncStatus = 'succeeded';
   let nextSyncOutput: unknown = { totalCents: 2500 };
+  let nextSyncError: ((req: StartWorkflowRequest & { readonly timeoutMs?: number }) => Promise<void> | void) | null = null;
 
   const app = createApp({
     pool,
@@ -78,6 +80,11 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
       },
       async startSyncWebhook(req) {
         startedSync.push(req);
+        if (nextSyncError) {
+          const fn = nextSyncError;
+          nextSyncError = null;
+          await fn(req);
+        }
         return {
           status: 200,
           headers: {},
@@ -274,13 +281,50 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
   });
   assert.equal(adminPublish.body.result.isError, false);
 
+  const draftV3Def = {
+    ...manualFlowDef,
+    nodes: [
+      {
+        id: 'shape',
+        type: 'transform',
+        input: {},
+        fields: {
+          echoed: { $expr: 'trigger.note' },
+          tag: 'v3-draft',
+        },
+      },
+    ],
+  };
+  const savedV3 = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+    name: 'archway_flows_save_draft',
+    arguments: { definition: draftV3Def },
+  });
+  const version3Id = savedV3.body.result.structuredContent.flowVersionId;
+  const testActiveDefault = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+    name: 'archway_flows_test_step',
+    arguments: { slug: 'agent-echo', nodeId: 'shape', triggerPayload: { note: 'cmp' } },
+  });
+  assert.equal(testActiveDefault.body.result.structuredContent.output.tag, 'v1');
+  const testDraftV3 = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+    name: 'archway_flows_test_step',
+    arguments: { slug: 'agent-echo', nodeId: 'shape', flowVersionId: version3Id, triggerPayload: { note: 'cmp' } },
+  });
+  assert.equal(testDraftV3.body.result.structuredContent.output.tag, 'v3-draft');
+  const simDraftV3 = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+    name: 'archway_flows_simulate',
+    arguments: { slug: 'agent-echo', flowVersionId: version3Id, triggerPayload: { note: 'cmp' } },
+  });
+  assert.equal(simDraftV3.body.result.isError, false);
+  assert.equal(simDraftV3.body.result.structuredContent.steps[0].output.tag, 'v3-draft');
+
   const syncRun = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
     name: 'archway_flows_trigger_run',
-    arguments: { slug: 'agent-echo', payload: { note: 'sync-1' }, mode: 'sync', idempotencyKey: 'idem_001' },
+    arguments: { slug: 'agent-echo', payload: { note: 'sync-1' }, mode: 'sync', waitTimeoutMs: 120, idempotencyKey: 'idem_001' },
   });
   assert.equal(syncRun.body.result.isError, false);
   assert.equal(syncRun.body.result.structuredContent.mode, 'sync');
   assert.equal(syncRun.body.result.structuredContent.status, 'succeeded');
+  assert.equal(startedSync[startedSync.length - 1]?.timeoutMs, 120);
   const syncCountAfterFirst = startedSync.length;
 
   const dedupedRun = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
@@ -291,6 +335,81 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
   assert.equal(dedupedRun.body.result.structuredContent.deduplicated, true);
   assert.equal(dedupedRun.body.result.structuredContent.runRecordId, syncRun.body.result.structuredContent.runRecordId);
   assert.equal(startedSync.length, syncCountAfterFirst);
+
+  nextSyncStatus = 'failed';
+  const failedRun = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+    name: 'archway_flows_trigger_run',
+    arguments: { slug: 'agent-echo', payload: { note: 'fail-1' }, mode: 'sync', idempotencyKey: 'idem_fail_1' },
+  });
+  assert.equal(failedRun.body.result.isError, true);
+  assert.equal(failedRun.body.result.structuredContent.status, 'failed');
+  const failedRetry = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+    name: 'archway_flows_trigger_run',
+    arguments: { slug: 'agent-echo', payload: { note: 'fail-1' }, mode: 'sync', idempotencyKey: 'idem_fail_1' },
+  });
+  assert.equal(failedRetry.body.result.isError, true);
+  assert.equal(failedRetry.body.result.structuredContent.ok, false);
+  assert.equal(failedRetry.body.result.structuredContent.deduplicated, true);
+  assert.equal(failedRetry.body.result.structuredContent.status, 'failed');
+
+  nextSyncStatus = 'succeeded';
+  nextSyncError = () => {
+    throw new WorkflowBridgeError('confirmed not started', 422, true, false);
+  };
+  const notStartedRun = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+    name: 'archway_flows_trigger_run',
+    arguments: { slug: 'agent-echo', payload: { note: 'recover-1' }, mode: 'sync', idempotencyKey: 'idem_recover_1' },
+  });
+  assert.equal(notStartedRun.body.result.isError, true);
+  assert.equal(notStartedRun.body.result.structuredContent.error, 'workflow_start_failed');
+  const recoveredRun = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+    name: 'archway_flows_trigger_run',
+    arguments: { slug: 'agent-echo', payload: { note: 'recover-1' }, mode: 'sync', idempotencyKey: 'idem_recover_1' },
+  });
+  assert.equal(recoveredRun.body.result.isError, false);
+  assert.equal(recoveredRun.body.result.structuredContent.status, 'succeeded');
+  assert.equal(recoveredRun.body.result.structuredContent.deduplicated, undefined);
+
+  nextSyncError = async req => {
+    const p = `/internal/runs/${req.runRecordId}/steps`;
+    const b = JSON.stringify({
+      org_id: orgA,
+      run_id: req.runRecordId,
+      temporal_run_id: 'trun_approval_504',
+      node_id: 'shape',
+      attempt: 1,
+      status: 'waiting_approval',
+      run_status: 'waiting_approval',
+    });
+    const s = signInternalRequest('POST', p, Buffer.from(b), internalSecret, Math.floor(Date.now() / 1000));
+    await app.request(p, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-archway-org-id': orgA, 'x-archway-internal-signature': s },
+      body: b,
+    });
+    throw new WorkflowBridgeError('timeout waiting for approval', 504, false, true);
+  };
+  const approval504 = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+    name: 'archway_flows_trigger_run',
+    arguments: { slug: 'agent-echo', payload: { note: 'approval-504' }, mode: 'sync', waitTimeoutMs: 150 },
+  });
+  assert.equal(approval504.body.result.isError, false);
+  assert.equal(approval504.body.result.structuredContent.pendingApproval, true);
+  assert.equal(approval504.body.result.structuredContent.status, 'waiting_approval');
+  assert.equal(approval504.body.result.structuredContent.runId, 'trun_approval_504');
+
+  nextSyncError = () => {
+    throw new WorkflowBridgeError('sync deadline reached', 504, false, true);
+  };
+  const timeoutHandoff = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+    name: 'archway_flows_trigger_run',
+    arguments: { slug: 'agent-echo', payload: { note: 'timeout-504' }, mode: 'sync', waitTimeoutMs: 150 },
+  });
+  assert.equal(timeoutHandoff.body.result.isError, false);
+  assert.equal(timeoutHandoff.body.result.structuredContent.asyncAccepted, true);
+  assert.equal(timeoutHandoff.body.result.structuredContent.timedOut, true);
+  assert.equal(timeoutHandoff.body.result.structuredContent.pollTool, 'archway_flows_get_run');
+  assert.ok(timeoutHandoff.body.result.structuredContent.runRecordId);
 
   const asyncRun = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
     name: 'archway_flows_trigger_run',
@@ -356,7 +475,35 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
     name: 'archway_flows_list_runs',
     arguments: { flowSlug: 'agent-echo', status: 'succeeded', limit: 10 },
   });
-  assert.equal(listRunsA.body.result.structuredContent.count, 2);
+  assert.equal(listRunsA.body.result.structuredContent.count, 3);
+
+  const runningForAbort = timeoutHandoff.body.result.structuredContent.runRecordId;
+  const controllers = Array.from({ length: 16 }, () => new AbortController());
+  const waitPromises = controllers.map(ctrl =>
+    Promise.resolve(
+      app.request('/v1/mcp/agent', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${tokViewerA}`, 'content-type': 'application/json' },
+        signal: ctrl.signal,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 50,
+          method: 'tools/call',
+          params: { name: 'archway_flows_wait_run', arguments: { runId: runningForAbort, timeoutMs: 5000 } },
+        }),
+      }),
+    ).catch(() => null),
+  );
+  await new Promise(resolve => setTimeout(resolve, 40));
+  for (const ctrl of controllers) ctrl.abort();
+  await Promise.all(waitPromises);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  const afterAbort = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+    name: 'archway_flows_wait_run',
+    arguments: { runId: runningForAbort, timeoutMs: 100 },
+  });
+  assert.equal(afterAbort.body.result.isError, false);
+  assert.equal(afterAbort.body.result.structuredContent.timedOut, true);
 
   const mutatingDef = {
     schema: 'archway.flows.definition.v1',
@@ -442,7 +589,16 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
     title: 'Shadow Attempt',
     trigger: { ...mcpToolDef.trigger, toolName: 'archway_flows_shadow' },
   };
-  for (const def of [mcpToolDef, shadowDef]) {
+  const noSchemaMcpDef = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'no-schema-mcp',
+    title: 'No Schema MCP',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'mcp_tool', toolName: 'no_schema_mcp' },
+    nodes: [{ id: 'done', type: 'noop' }],
+    edges: [{ from: 'start', port: 'out', to: 'done' }],
+  };
+  for (const def of [mcpToolDef, shadowDef, noSchemaMcpDef]) {
     const d = await rpc('/v1/mcp/agent', tokAdminA, 'tools/call', {
       name: 'archway_flows_save_draft',
       arguments: { definition: def, createOnly: true },
@@ -453,6 +609,17 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
     });
   }
 
+  const noSchemaDirect = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+    name: 'no_schema_mcp',
+    arguments: { unexpected: 1 },
+  });
+  assert.equal(noSchemaDirect.body.error.code, -32602);
+  const noSchemaTrigger = await rpc('/v1/mcp/agent', tokEditorA, 'tools/call', {
+    name: 'archway_flows_trigger_run',
+    arguments: { slug: 'no-schema-mcp', payload: { unexpected: 1 } },
+  });
+  assert.equal(noSchemaTrigger.body.error.code, -32602);
+
   const legacyList = await rpc('/v1/mcp', tokViewerA, 'tools/list');
   const legacyNames = legacyList.body.result.tools.map((x: any) => x.name);
   assert.ok(legacyNames.includes('lookup_order'));
@@ -460,8 +627,9 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
 
   const agentList = await rpc('/v1/mcp/agent', tokViewerA, 'tools/list');
   const agentNames = agentList.body.result.tools.map((x: any) => x.name);
-  assert.equal(agentNames.length, 15);
+  assert.equal(agentNames.length, 16);
   assert.ok(agentNames.includes('lookup_order'));
+  assert.ok(agentNames.includes('no_schema_mcp'));
   assert.ok(agentNames.includes('archway_flows_publish'));
   assert.ok(!agentNames.includes('archway_flows_shadow'));
 
@@ -475,6 +643,24 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
   assert.equal(agentAsyncCall.body.result.structuredContent.asyncAccepted, true);
   assert.equal(startedAsync.length, asyncBefore + 1);
 
+  const legacyIgnoredMeta = await rpc('/v1/mcp', tokEditorA, 'tools/call', {
+    name: 'lookup_order',
+    arguments: { orderId: 'ord_99b' },
+    _meta: { executionMode: 'background' },
+  });
+  assert.equal(legacyIgnoredMeta.body.result.isError, false);
+  assert.equal(legacyIgnoredMeta.body.result.structuredContent.status, 'succeeded');
+
+  const legacyNamespacedAsync = await rpc('/v1/mcp', tokEditorA, 'tools/call', {
+    name: 'lookup_order',
+    arguments: { orderId: 'ord_99c' },
+    _meta: { 'archway.flows/executionMode': 'async' },
+  });
+  assert.equal(legacyNamespacedAsync.body.result.isError, false);
+  assert.equal(legacyNamespacedAsync.body.result.structuredContent.asyncAccepted, true);
+  assert.equal(legacyNamespacedAsync.body.result.structuredContent.controlPlaneEndpoint, '/v1/mcp/control-plane');
+  assert.match(legacyNamespacedAsync.body.result.structuredContent.pollPath, /^\/v1\/runs\//);
+
   nextSyncStatus = 'waiting_approval';
   nextSyncOutput = { warrantId: 'war_42' };
   const legacyApproval = await rpc('/v1/mcp', tokEditorA, 'tools/call', {
@@ -483,6 +669,7 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
   });
   assert.equal(legacyApproval.body.result.isError, false);
   assert.equal(legacyApproval.body.result.structuredContent.pendingApproval, true);
+  assert.equal(legacyApproval.body.result.structuredContent.controlPlaneEndpoint, '/v1/mcp/control-plane');
   assert.equal(legacyApproval.body.result.structuredContent.pollTool, 'archway_flows_get_run');
 
   const fallbackStarted: StartWorkflowRequest[] = [];

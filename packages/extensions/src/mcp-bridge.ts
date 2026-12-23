@@ -132,11 +132,9 @@ export async function handleFlowMcpJsonRpc(request: unknown, services: McpBridge
     const found = available.find(x => x.descriptor.name === (request.params as Record<string, unknown>).name);
     const args = isObject(request.params.arguments) ? request.params.arguments : {};
     const meta = isObject(request.params._meta) ? request.params._meta : undefined;
-    const executionMode =
-      meta && (meta.executionMode === 'async' || meta.executionMode === 'sync')
-        ? meta.executionMode
-        : undefined;
-    if (meta && Object.hasOwn(meta, 'executionMode') && executionMode === undefined) return error(-32602, 'Invalid params');
+    const rawNamespacedMode = meta && Object.hasOwn(meta, 'archway.flows/executionMode') ? meta['archway.flows/executionMode'] : undefined;
+    const executionMode = rawNamespacedMode === 'async' || rawNamespacedMode === 'sync' ? rawNamespacedMode : undefined;
+    if (meta && Object.hasOwn(meta, 'archway.flows/executionMode') && executionMode === undefined) return error(-32602, 'Invalid params');
     if (!found || scanRawSecrets(args).length || (meta && scanRawSecrets(meta).length) || !matchesJsonSchema(args, found.descriptor.inputSchema)) return error(-32602, 'Invalid params');
     if (found.descriptor.annotations.readOnlyHint ? !['owner', 'admin', 'editor'].includes(auth.orgRole) || !auth.scopes.includes('flows:read') : !['owner', 'admin'].includes(auth.orgRole) || !auth.scopes.includes('flows:write')) return error(-32003, 'Forbidden');
     const result = await services.invokeFlow(
@@ -152,13 +150,18 @@ export async function handleFlowMcpJsonRpc(request: unknown, services: McpBridge
     if (scanRawSecrets(result.output).length || (isCompleted && found.descriptor.outputSchema && !matchesJsonSchema(result.output, found.descriptor.outputSchema))) {
       return respond({ content: [{ type: 'text', text: 'Flow output was rejected.' }], isError: true });
     }
+    const pollHints = {
+      controlPlaneEndpoint: '/v1/mcp/control-plane',
+      pollTool: 'archway_flows_get_run',
+      pollPath: `/v1/runs/${encodeURIComponent(result.runId)}`,
+    };
     const structuredContent = {
       workflowId: result.workflowId,
       runId: result.runId,
       status: result.status,
       output: result.output,
-      ...(isAsyncAccepted ? { asyncAccepted: true, pollTool: 'archway_flows_get_run' } : {}),
-      ...(isPendingApproval ? { pendingApproval: true, pollTool: 'archway_flows_get_run' } : {}),
+      ...(isAsyncAccepted ? { asyncAccepted: true, ...pollHints } : {}),
+      ...(isPendingApproval ? { pendingApproval: true, ...pollHints } : {}),
     };
     return respond({
       content: [{ type: 'text', text: JSON.stringify(structuredContent) }],
