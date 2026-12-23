@@ -767,14 +767,17 @@ export function FlowsStudioWorkspace({
     }
     const lockToken = acquireMutationLock('save');
     if (!lockToken) return;
+    const initiatingSlug = latestFlowRef.current.slug;
     setErrorMessage('');
     setStatusMessage('');
     try {
       await awaitPendingPinWrites();
+      if (latestFlowRef.current.slug !== initiatingSlug) return;
       const revision = flowRevision.current;
       const { flow: flowToSave, suppressedNodeIds } = sanitizeFlowPinsForPersistence(latestFlowRef.current);
       const saved = await dataSource.saveDraft(flowToSave);
       await syncPinsToServer(flowToSave, suppressedNodeIds);
+      if (latestFlowRef.current.slug !== initiatingSlug) return;
       const cleanSaved = pruneSuppressedFlowPins(saved, [...suppressedNodeIds]);
       setBaselineFlow(cleanSaved);
       setCurrentFlowVersionId(dataSource.getLoadedVersionId?.(cleanSaved.slug));
@@ -806,10 +809,12 @@ export function FlowsStudioWorkspace({
     }
     const lockToken = acquireMutationLock('publish');
     if (!lockToken) return;
+    const initiatingSlug = latestFlowRef.current.slug;
     setErrorMessage('');
     setStatusMessage('');
     try {
       await awaitPendingPinWrites();
+      if (latestFlowRef.current.slug !== initiatingSlug) return;
       const revision = flowRevision.current;
       const { flow: flowToPublish, suppressedNodeIds } = sanitizeFlowPinsForPersistence(latestFlowRef.current);
       const savedResult = dataSource.saveDraftWithVersion
@@ -817,6 +822,7 @@ export function FlowsStudioWorkspace({
         : { flow: await dataSource.saveDraft(flowToPublish), versionId: dataSource.getLoadedVersionId?.(flowToPublish.slug) };
       await syncPinsToServer(flowToPublish, suppressedNodeIds);
       await dataSource.publishFlow(flowToPublish.slug, savedResult.versionId);
+      if (latestFlowRef.current.slug !== initiatingSlug) return;
       const cleanPublished = pruneSuppressedFlowPins(savedResult.flow, [...suppressedNodeIds]);
       setBaselineFlow(cleanPublished);
       setCurrentFlowVersionId(savedResult.versionId ?? dataSource.getLoadedVersionId?.(flowToPublish.slug));
@@ -877,13 +883,12 @@ export function FlowsStudioWorkspace({
           const nodeAfterWrite = currentAfterWrite.nodes.find(node => node.id === nodeId);
           const identityDriftedDuringWrite =
             capturedStartIdentity !== null &&
-            (currentAfterWrite.slug !== startSlug ||
-              !nodeAfterWrite ||
-              !nodeIdentityMatches(nodeAfterWrite, capturedStartIdentity));
+            currentAfterWrite.slug === startSlug &&
+            (!nodeAfterWrite || !nodeIdentityMatches(nodeAfterWrite, capturedStartIdentity));
           const triggerDriftedDuringWrite =
             capturedTriggerShape !== null &&
-            (currentAfterWrite.slug !== startSlug ||
-              currentAfterWrite.trigger.id !== nodeId ||
+            currentAfterWrite.slug === startSlug &&
+            (currentAfterWrite.trigger.id !== nodeId ||
               currentAfterWrite.trigger.type !== capturedTriggerShape.type ||
               (typeof currentAfterWrite.trigger.provider === 'string'
                 ? currentAfterWrite.trigger.provider
@@ -1054,10 +1059,12 @@ export function FlowsStudioWorkspace({
     }
     const lockToken = acquireMutationLock('simulate');
     if (!lockToken) return;
+    const initiatingSlug = latestFlowRef.current.slug;
     setErrorMessage('');
     setStatusMessage('');
     try {
       await awaitPendingPinWrites();
+      if (latestFlowRef.current.slug !== initiatingSlug) return;
       const revision = flowRevision.current;
       const { flow: flowForDryRun, suppressedNodeIds } = sanitizeFlowPinsForPersistence(latestFlowRef.current);
       if (editable) {
