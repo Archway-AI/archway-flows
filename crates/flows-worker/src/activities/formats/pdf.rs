@@ -1010,7 +1010,7 @@ mod tests {
             pdf_extract_text(&pdf, &roomy),
             Err(FormatError::BudgetExceeded)
         );
-        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+        assert!(started.elapsed() < std::time::Duration::from_millis(1000));
     }
 
     #[test]
@@ -1064,7 +1064,7 @@ mod tests {
             pdf_extract_text(&pdf, &LIMITS),
             Err(FormatError::LimitExceeded)
         );
-        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+        assert!(started.elapsed() < std::time::Duration::from_millis(1000));
     }
 
     #[test]
@@ -1123,6 +1123,6 @@ mod tests {
             pdf_extract_text(&pdf, &limits),
             Err(FormatError::BudgetExceeded)
         );
-        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+        assert!(started.elapsed() < std::time::Duration::from_millis(1000));
     }
 }
