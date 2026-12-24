@@ -9,14 +9,27 @@ export function createPool(connectionString: string, opts: Omit<PoolConfig, 'con
 declare const orgScopedBrand: unique symbol;
 export type OrgScopedClient = PoolClient & { readonly [orgScopedBrand]: true };
 
-export async function withOrgTx<T>(pool: Pool, orgId: string, fn: (client: OrgScopedClient) => Promise<T>): Promise<T> {
+export interface OrgTxOptions {
+  readonly isolationLevel?: 'repeatable_read';
+  readonly readOnly?: boolean;
+}
+
+export async function withOrgTx<T>(
+  pool: Pool,
+  orgId: string,
+  fn: (client: OrgScopedClient) => Promise<T>,
+  options: OrgTxOptions = {},
+): Promise<T> {
   if (typeof orgId !== 'string' || orgId !== orgId.trim() || !/^[A-Za-z0-9_-]{1,128}$/.test(orgId)) {
     throw new Error('invalid orgId');
   }
   const client = await pool.connect();
   let rollbackError: Error | undefined;
   try {
-    await client.query('BEGIN');
+    const modes = [options.isolationLevel === 'repeatable_read' ? 'ISOLATION LEVEL REPEATABLE READ' : '', options.readOnly === true ? 'READ ONLY' : '']
+      .filter(mode => mode.length > 0)
+      .join(' ');
+    await client.query(modes ? `BEGIN ${modes}` : 'BEGIN');
     await client.query("SELECT set_config('app.org_id', $1, true)", [orgId]);
     const result = await fn(client as OrgScopedClient);
     await client.query('COMMIT');
@@ -30,14 +43,15 @@ export async function withOrgTx<T>(pool: Pool, orgId: string, fn: (client: OrgSc
 }
 
 export async function applyControlPlaneSchema(adminPool: Pool, options: { appRole?: string; appPassword: string }): Promise<void> {
-  const [schema, runtime, phase4, quotaRpcs, quotaReapIds, callbackIndexes, runListIndexes, setup] = await Promise.all([
+  const [schema, runtime, phase4, quotaRpcs, quotaReapIds, callbackIndexes, replayAuditIndex, runListIndexes, setup] = await Promise.all([
     readFile(new URL('../../../sql/0001_init.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/0002_phase1_runtime.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/0003_phase4_quotas_audit.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/0004_perf_quota_rpcs.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/0005_agent_ops_quota_reap_ids.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/0006_agent_callback_indexes.sql', import.meta.url), 'utf8'),
-    readFile(new URL('../../../sql/0007_run_list_indexes.sql', import.meta.url), 'utf8'),
+    readFile(new URL('../../../sql/0007_replay_audit_index.sql', import.meta.url), 'utf8'),
+    readFile(new URL('../../../sql/0008_run_list_indexes.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/setup-app-role.sql', import.meta.url), 'utf8'),
   ]);
   const client = await adminPool.connect();
@@ -60,9 +74,8 @@ export async function applyControlPlaneSchema(adminPool: Pool, options: { appRol
     throw error;
   }
   // The name check below reads a statement from its first word, so comment lines go first.
-  const indexStatements = `${callbackIndexes}\n${runListIndexes}`
-    .replace(/^\s*--.*$/gm, '')
-    .split(';')
+  const indexStatements = [callbackIndexes, replayAuditIndex, runListIndexes]
+    .flatMap(sql => sql.replace(/^\s*--.*$/gm, '').split(';'))
     .map(stmt => stmt.trim())
     .filter(stmt => stmt.length > 0);
   let locked = false;

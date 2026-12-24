@@ -11,6 +11,10 @@ export interface ModelToolCall { id: string; name: string; arguments: Record<str
 export interface ModelTurnRequest { model: string; messages: readonly ModelMessage[]; tools: readonly ModelToolDefinition[]; outputSchema?: JsonSchema; maxOutputTokens?: number; temperature?: number }
 export interface ModelTurnResponse { content?: string; toolCalls?: ModelToolCall[]; usage: { inputTokens: number; outputTokens: number }; finishReason: 'stop' | 'tool_calls' | 'length'; model?: string }
 export interface AgentModelProvider { readonly system?: string; readonly defaultModel?: string; complete(request: ModelTurnRequest, signal: AbortSignal): Promise<ModelTurnResponse> }
+export function chatCompletionsPrompt(request: Pick<ModelTurnRequest, 'messages' | 'tools' | 'outputSchema'>): Record<string, unknown> {
+  const messages = request.messages.map(m => m.role === 'assistant' ? { role: m.role, content: m.content ?? null, ...(m.toolCalls ? { tool_calls: m.toolCalls.map(c => ({ id: c.id, type: 'function', function: { name: c.name, arguments: JSON.stringify(c.arguments) } })) } : {}) } : m.role === 'tool' ? { role: m.role, tool_call_id: m.toolCallId, name: m.name, content: m.content } : m);
+  return { messages, ...(request.tools.length > 0 ? { tools: request.tools.map(t => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } })) } : {}), ...(request.outputSchema ? { response_format: { type: 'json_schema', json_schema: { name: 'agent_output', schema: request.outputSchema } } } : {}) };
+}
 export interface OpenAiCompatibleProviderOptions { baseUrl: string; apiKey?: string; defaultModel?: string; system?: string; maxResponseBytes?: number; requestTimeoutMs?: number; allowInsecureLocalhostForTests?: boolean; fetch?: typeof fetch; extraHeaders?: Readonly<Record<string, string>> }
 export class OpenAiCompatibleProvider implements AgentModelProvider {
   readonly system: string; readonly defaultModel?: string; private readonly url: URL;
@@ -25,11 +29,10 @@ export class OpenAiCompatibleProvider implements AgentModelProvider {
     const model = request.model?.trim() || this.options.defaultModel?.trim();
     if (!model) throw new AgentError('AGENT_MODEL_ERROR', 'Model is required', 'invalid_model');
     const combined = this.options.requestTimeoutMs === undefined ? signal : AbortSignal.any([signal, AbortSignal.timeout(this.options.requestTimeoutMs)]);
-    const messages = request.messages.map(m => m.role === 'assistant' ? { role: m.role, content: m.content ?? null, ...(m.toolCalls ? { tool_calls: m.toolCalls.map(c => ({ id: c.id, type: 'function', function: { name: c.name, arguments: JSON.stringify(c.arguments) } })) } : {}) } : m.role === 'tool' ? { role: m.role, tool_call_id: m.toolCallId, name: m.name, content: m.content } : m);
     let response: Response | undefined;
     try {
       const headers = new Headers(this.options.extraHeaders); headers.set('content-type', 'application/json'); if (this.options.apiKey) headers.set('authorization', `Bearer ${this.options.apiKey}`);
-      response = await raceAbort((this.options.fetch ?? fetch)(this.url, { method: 'POST', redirect: 'error', signal: combined, headers, body: JSON.stringify({ model, messages, ...(request.tools.length > 0 ? { tools: request.tools.map(t => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } })) } : {}), ...(request.outputSchema ? { response_format: { type: 'json_schema', json_schema: { name: 'agent_output', schema: request.outputSchema } } } : {}), max_tokens: request.maxOutputTokens, temperature: request.temperature }) }), combined);
+      response = await raceAbort((this.options.fetch ?? fetch)(this.url, { method: 'POST', redirect: 'error', signal: combined, headers, body: JSON.stringify({ model, ...chatCompletionsPrompt(request), max_tokens: request.maxOutputTokens, temperature: request.temperature }) }), combined);
       if (!response.ok) throw new Error('Upstream request failed');
       const data = await readJson(response, this.options.maxResponseBytes ?? 2 * 1024 * 1024, combined);
       if (!isObject(data) || !Array.isArray(data.choices) || !isObject(data.choices[0]) || !isObject(data.choices[0].message) || !isObject(data.usage)) throw new Error('Invalid upstream response');

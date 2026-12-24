@@ -135,6 +135,21 @@ test('Postgres 18 enforces tenant isolation and immutable records', async (t) =>
         admin.query("INSERT INTO fl_flows (id,org_id,slug,title) VALUES ($1,'bad org','bad-org','test')", [`badorg_${suffix}`]),
         /fl_flows_org_id_valid|check constraint/,
       );
+      await withOrgTx(pool, orgA, async (snapshot) => {
+        const mode = await snapshot.query("SELECT current_setting('transaction_isolation') AS iso, current_setting('transaction_read_only') AS ro, current_setting('app.org_id') AS org");
+        assert.deepEqual(mode.rows[0], { iso: 'repeatable read', ro: 'on', org: orgA });
+        const before = await snapshot.query('SELECT count(*)::int AS n FROM fl_flows');
+        const snapFlow = `snap_${orgA}`;
+        await withOrgTx(pool, orgA, c => c.query('INSERT INTO fl_flows (id,org_id,slug,title) VALUES ($1,$2,$3,$4)', [snapFlow, orgA, `snap-${suffix}`, 'snap']));
+        const after = await snapshot.query('SELECT count(*)::int AS n FROM fl_flows');
+        assert.equal(after.rows[0].n, before.rows[0].n);
+        await assert.rejects(snapshot.query('DELETE FROM fl_flows WHERE id=$1', [snapFlow]), /read-only transaction/);
+      }, { isolationLevel: 'repeatable_read', readOnly: true });
+      await withOrgTx(pool, orgA, async (c) => {
+        const mode = await c.query("SELECT current_setting('transaction_isolation') AS iso, current_setting('transaction_read_only') AS ro");
+        assert.deepEqual(mode.rows[0], { iso: 'read committed', ro: 'off' });
+        assert.equal((await c.query('SELECT count(*)::int AS n FROM fl_flows WHERE id=$1', [`snap_${orgA}`])).rows[0].n, 1);
+      });
       await withOrgTx(pool, orgA, async (c) => {
         const visibleRuns = await new RunsRepository(c).list();
         assert.ok(visibleRuns.some(run => run.org_id === orgA && run.person_key === `person_${orgA}`));
@@ -289,24 +304,68 @@ test('bootstrap applies migrations before refreshing app role grants in one tran
   const setupIndex = statements.findIndex(sql => sql.includes('flows.app_password') && !sql.startsWith('SELECT set_config'));
   const commitIndex = statements.indexOf('COMMIT');
   const concurrentIndex = statements.findIndex(sql => sql.includes('CREATE INDEX CONCURRENTLY IF NOT EXISTS fl_state_kv_agent_cb_outbox_due_idx'));
+  const replayConcurrentIndex = statements.findIndex(sql => sql.includes('CREATE INDEX CONCURRENTLY IF NOT EXISTS fl_audit_log_replay_org_resource_idx'));
+  const agentTriggerConcurrentIndex = statements.findIndex(sql => sql.includes('CREATE INDEX CONCURRENTLY IF NOT EXISTS fl_audit_log_agent_trigger_org_resource_idx'));
+  const callbackDeliveredConcurrentIndex = statements.findIndex(sql => sql.includes('CREATE INDEX CONCURRENTLY IF NOT EXISTS fl_audit_log_callback_delivered_idx'));
+  const sentRunConcurrentIndex = statements.findIndex(sql => sql.includes('CREATE INDEX CONCURRENTLY IF NOT EXISTS fl_dedupe_keys_agent_cb_sent_run_idx'));
+  const outboxRunConcurrentIndex = statements.findIndex(sql => sql.includes('CREATE INDEX CONCURRENTLY IF NOT EXISTS fl_state_kv_agent_cb_outbox_run_idx'));
+  const runListConcurrentIndex = statements.findIndex(sql => sql.includes('CREATE INDEX CONCURRENTLY IF NOT EXISTS fl_runs_org_started_idx'));
   const unlockIndex = statements.findIndex(sql => sql.includes("pg_advisory_unlock(hashtextextended('archway-flows:schema-bootstrap-concurrent', 0))"));
   assert.ok(schemaIndex > 0 && migrationIndex > schemaIndex && phase4Index > migrationIndex && quotaRpcIndex > phase4Index && quotaReapIndex > quotaRpcIndex && setupIndex > quotaReapIndex && commitIndex > setupIndex);
-  assert.ok(concurrentIndex > commitIndex && unlockIndex > concurrentIndex);
-  const runListIndex = statements.findIndex(sql => sql.includes('CREATE INDEX CONCURRENTLY IF NOT EXISTS fl_runs_org_started_idx'));
-  assert.ok(runListIndex > commitIndex && unlockIndex > runListIndex);
+  assert.ok(
+    concurrentIndex > commitIndex &&
+    replayConcurrentIndex > commitIndex &&
+    agentTriggerConcurrentIndex > commitIndex &&
+    callbackDeliveredConcurrentIndex > commitIndex &&
+    sentRunConcurrentIndex > commitIndex &&
+    outboxRunConcurrentIndex > commitIndex &&
+    unlockIndex > outboxRunConcurrentIndex,
+  );
 
-  for (const broken of ['fl_runs_org_terminal_finished_idx', 'fl_runs_org_started_idx']) {
-    let droppedInvalid = false;
-    const recoveryClient = {
-      async query(sql: string, params?: unknown[]) {
-        if (sql.includes(`DROP INDEX CONCURRENTLY IF EXISTS public."${broken}"`)) droppedInvalid = true;
-        if (sql.includes('i.indisvalid')) return { rows: [{ indisvalid: params?.[0] !== broken || droppedInvalid }] };
-        return { rows: [] };
-      },
-      release() {},
-    };
-    const recoveryPool = { async connect() { return recoveryClient; } } as unknown as Pool;
-    await applyControlPlaneSchema(recoveryPool, { appPassword: 'test-password' });
-    assert.equal(droppedInvalid, true, `an invalid ${broken} is built again`);
-  }
+  const recoveryStatements: string[] = [];
+  let droppedInvalid = false;
+  let droppedReplayInvalid = false;
+  const recoveryClient = {
+    async query(sql: string, params?: unknown[]) {
+      recoveryStatements.push(sql);
+      if (sql.includes('DROP INDEX CONCURRENTLY IF EXISTS public."fl_runs_org_terminal_finished_idx"')) {
+        droppedInvalid = true;
+      }
+      if (sql.includes('DROP INDEX CONCURRENTLY IF EXISTS public."fl_dedupe_keys_agent_cb_sent_run_idx"')) {
+        droppedReplayInvalid = true;
+      }
+      if (sql.includes('i.indisvalid')) {
+        if (params?.[0] === 'fl_runs_org_terminal_finished_idx') {
+          return { rows: [{ indisvalid: droppedInvalid }] };
+        }
+        if (params?.[0] === 'fl_dedupe_keys_agent_cb_sent_run_idx') {
+          return { rows: [{ indisvalid: droppedReplayInvalid }] };
+        }
+        return { rows: [{ indisvalid: true }] };
+      }
+      return { rows: [] };
+    },
+    release() {},
+  };
+  const recoveryPool = { async connect() { return recoveryClient; } } as unknown as Pool;
+  await applyControlPlaneSchema(recoveryPool, { appPassword: 'test-password' });
+  assert.equal(droppedInvalid, true);
+  assert.equal(droppedReplayInvalid, true);
+  assert.ok(recoveryStatements.some(sql => sql.includes('DROP INDEX CONCURRENTLY IF EXISTS public."fl_runs_org_terminal_finished_idx"')));
+  assert.ok(recoveryStatements.some(sql => sql.includes('DROP INDEX CONCURRENTLY IF EXISTS public."fl_dedupe_keys_agent_cb_sent_run_idx"')));
+
+  // The run list's file starts with a comment, and its index is still found by name and built again.
+  assert.ok(runListConcurrentIndex > commitIndex && unlockIndex > runListConcurrentIndex);
+  let droppedRunList = false;
+  const runListClient = {
+    async query(sql: string, params?: unknown[]) {
+      if (sql.includes('DROP INDEX CONCURRENTLY IF EXISTS public."fl_runs_org_started_idx"')) droppedRunList = true;
+      if (sql.includes('i.indisvalid')) return { rows: [{ indisvalid: params?.[0] !== 'fl_runs_org_started_idx' || droppedRunList }] };
+      return { rows: [] };
+    },
+    release() {},
+  };
+  const runListPool = { async connect() { return runListClient; } } as unknown as Pool;
+  await applyControlPlaneSchema(runListPool, { appPassword: 'test-password' });
+  assert.equal(droppedRunList, true);
 });

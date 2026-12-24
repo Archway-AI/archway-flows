@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { applyControlPlaneSchema, createPool } from '@archwayai/flows-db';
+import { callbackPayloadSha256 } from '../dist/agent-callbacks.js';
 import {
   CallbackDeliveryError,
   WorkflowBridgeError,
@@ -1290,6 +1291,8 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
   assert.equal(exhaustedRemoved, true, 'crashed outbox item at MAX_CALLBACK_ATTEMPTS must be dead-lettered');
   assert.equal(exhaustedDeadLetterMeta?.failed, true);
   assert.equal(exhaustedDeadLetterMeta?.attempts, 5);
+  assert.equal(exhaustedDeadLetterMeta?.delivery_id, `dlv_${exhaustedOutboxKey}`);
+  assert.equal(exhaustedDeadLetterMeta?.payload_sha256, undefined);
   assert.equal(
     restartedDeliveries.some(d => d.payload.run_record_id === exhaustedRunId),
     false,
@@ -1436,6 +1439,46 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
     verifyWebhookSignature(Buffer.from(deliveredRot.body, 'utf8'), deliveredRot.signature, rotSecret, { nowSec: clockSec }),
     true,
   );
+  const deliveredDedupeDeadline = Date.now() + 2500;
+  let deliveredDedupe: Record<string, unknown> | undefined;
+  while (deliveredDedupe === undefined && Date.now() < deliveredDedupeDeadline) {
+    const dedupeClient = await pool.connect();
+    try {
+      await dedupeClient.query('BEGIN');
+      await dedupeClient.query("SELECT set_config('app.org_id', $1, true)", [orgRotate]);
+      const found = await dedupeClient.query<{ metadata_json: Record<string, unknown> }>(
+        "SELECT metadata_json FROM fl_dedupe_keys WHERE scope='_agent_cb_sent' AND dedupe_key LIKE $1",
+        [`cb_rot:%:${rotRunId}:%`],
+      );
+      await dedupeClient.query('COMMIT');
+      deliveredDedupe = found.rows[0]?.metadata_json;
+    } finally {
+      dedupeClient.release();
+    }
+    if (deliveredDedupe === undefined) await new Promise(resolve => setTimeout(resolve, 40));
+  }
+  assert.equal(deliveredDedupe?.delivery_id, deliveredRot.deliveryId);
+  assert.equal(deliveredDedupe?.payload_sha256, callbackPayloadSha256(JSON.parse(deliveredRot.body)));
+  assert.equal(deliveredDedupe?.payload_sha256, callbackPayloadSha256(deliveredRot.payload));
+  const auditClient = await pool.connect();
+  try {
+    await auditClient.query('BEGIN');
+    await auditClient.query("SELECT set_config('app.org_id', $1, true)", [orgRotate]);
+    const audited = await auditClient.query<{ resource_type: string; resource_id: string; metadata_json: Record<string, unknown> }>(
+      "SELECT resource_type,resource_id,metadata_json FROM fl_audit_log WHERE action='agent_callback.delivered' AND resource_id=$1",
+      [rotRunId],
+    );
+    await auditClient.query('COMMIT');
+    assert.equal(audited.rows.length, 1);
+    assert.equal(audited.rows[0]!.resource_type, 'run');
+    assert.equal(audited.rows[0]!.metadata_json.delivery_id, deliveredRot.deliveryId);
+    assert.equal(audited.rows[0]!.metadata_json.callback_id, 'cb_rot');
+    assert.equal(audited.rows[0]!.metadata_json.event, JSON.parse(deliveredRot.body).event);
+    assert.equal(audited.rows[0]!.metadata_json.payload_sha256, callbackPayloadSha256(deliveredRot.payload));
+    assert.equal(typeof audited.rows[0]!.metadata_json.delivered_at, 'string');
+  } finally {
+    auditClient.release();
+  }
 
   const longRunId = randomUUID();
   const longRunClient = await pool.connect();

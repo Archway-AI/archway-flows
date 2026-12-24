@@ -22,7 +22,10 @@ pub(super) const REFUSED: &str = "REPLAY_NON_IDEMPOTENT_REFUSED";
 fn requires_replay_override(node: &NodeSpec) -> bool {
     needs_idempotency_key(node)
         || match &node.kind {
-            NodeKind::Approval { .. } | NodeKind::Agent { .. } | NodeKind::Code(_) => true,
+            NodeKind::Approval { .. }
+            | NodeKind::Agent { .. }
+            | NodeKind::AgentLoop(_)
+            | NodeKind::Code(_) => true,
             NodeKind::HttpRequest { .. } => !is_read_only_http(node),
             NodeKind::ConnectTool {
                 warrant_ref, extra, ..

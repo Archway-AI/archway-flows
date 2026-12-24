@@ -23,6 +23,7 @@ const PURPOSES: Readonly<Record<string, string>> = {
   convert: 'Marketing & tests',
   crm: 'Sales & leads',
   payments: 'Billing & renewals',
+  estate: 'Several apps',
 };
 
 /** What a template is for. The two template sources write their categories differently. */

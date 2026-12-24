@@ -1,6 +1,7 @@
 import { canonicalizeJson, scanRawSecrets } from '@archwayai/flows-config';
 import type { ConsoleAuthSuccess } from './console-auth.js';
 import { isObject, matchesJsonSchema, validateJsonSchema, type JsonSchema } from './json-schema.js';
+import { hasMintedFlowsCredential } from './provenance-bundle.js';
 import {
   CONNECT_TOOL_DIGEST_ALGORITHM,
   buildMcpEnvelopeOutputSchema,
@@ -23,8 +24,10 @@ export type ControlPlaneAccessLevel = 'read' | 'author' | 'admin' | 'dynamic';
 export type ControlPlaneToolName =
   | 'archway_flows_discover_tools'
   | 'archway_flows_emit_event'
+  | 'archway_flows_export_bundle'
   | 'archway_flows_get'
   | 'archway_flows_get_run'
+  | 'archway_flows_handoff'
   | 'archway_flows_import_n8n'
   | 'archway_flows_list'
   | 'archway_flows_list_runs'
@@ -36,6 +39,7 @@ export type ControlPlaneToolName =
   | 'archway_flows_replay_run'
   | 'archway_flows_resume_run'
   | 'archway_flows_save_draft'
+  | 'archway_flows_shadow_replay'
   | 'archway_flows_simulate'
   | 'archway_flows_state_kv'
   | 'archway_flows_test_step'
@@ -61,6 +65,22 @@ export class McpControlPlaneError extends Error {
     super(message);
     this.name = 'McpControlPlaneError';
   }
+}
+
+export type ControlPlaneHandoffReplyChannel =
+  | { readonly kind: 'flow_event'; readonly eventName: string }
+  | { readonly kind: 'signed_webhook'; readonly url: string };
+
+export interface ControlPlaneHandoffArgs {
+  readonly targetFlowSlug: string;
+  readonly senderAgent: string;
+  readonly responderAgent?: string;
+  readonly correlationId: string;
+  readonly input: Record<string, unknown>;
+  readonly expectedOutputSchema?: Record<string, unknown>;
+  readonly replyChannel?: ControlPlaneHandoffReplyChannel;
+  readonly ttlSeconds?: number;
+  readonly idempotencyKey?: string;
 }
 
 export interface ControlPlaneMcpHandlers {
@@ -162,6 +182,20 @@ export interface ControlPlaneMcpHandlers {
     orgId: string,
     args: { flowSlug?: string; limit?: number },
   ): Promise<Record<string, unknown>>;
+  exportBundle?(
+    orgId: string,
+    args: { runId: string },
+  ): Promise<Record<string, unknown>>;
+  shadowReplay?(
+    orgId: string,
+    args: { slug: string; definition?: Record<string, unknown>; versionId?: string; limit?: number; runIds?: string[] },
+    auth: ConsoleAuthSuccess,
+  ): Promise<Record<string, unknown>>;
+  handoff?(
+    orgId: string,
+    args: ControlPlaneHandoffArgs,
+    auth: ConsoleAuthSuccess,
+  ): Promise<Record<string, unknown>>;
   manageCallbacks?(
     orgId: string,
     args: { op: 'list' | 'register' | 'delete'; id?: string; url?: string; events?: ('run.completed' | 'run.failed' | 'run.waiting_approval')[]; flowSlug?: string; confirm?: boolean },
@@ -192,6 +226,7 @@ const AGENT_KV_NAMESPACE_PATTERN = '^agent:[a-z0-9][a-z0-9._-]{0,63}$';
 const AGENT_KV_KEY_PATTERN = '^[A-Za-z0-9._:/-]{1,128}$';
 const CALLBACK_ID_PATTERN = '^[a-z0-9][a-z0-9_-]{0,63}$';
 const SECRET_REF_PATTERN = '^(env|custody|connect|vault|secret):[A-Za-z][A-Za-z0-9._/-]{1,160}$';
+const AGENT_ID_PATTERN = '^[a-z0-9][a-z0-9_.-]{1,62}$';
 const CALLBACK_EVENTS = ['run.completed', 'run.failed', 'run.waiting_approval'];
 const MINTED_TRIGGER_TOKEN_RE = /^fl[wfc]_[A-Za-z0-9_-]{32}$/;
 const MINTED_CALLBACK_SECRET_RE = /^flcb_[A-Za-z0-9_-]{32}$/;
@@ -220,6 +255,13 @@ const AUTHOR_ANNOTATIONS: ToolAnnotations = {
   destructiveHint: false,
   idempotentHint: false,
   openWorldHint: false,
+};
+
+const HANDOFF_ANNOTATIONS: ToolAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false,
+  openWorldHint: true,
 };
 
 const WRITE_ANNOTATIONS: ToolAnnotations = {
@@ -287,6 +329,20 @@ export const CONTROL_PLANE_MCP_TOOLS: readonly ControlPlaneToolDescriptor[] = [
     },
   }),
   makeDescriptor({
+    name: 'archway_flows_export_bundle',
+    description: 'Export a secret-free, hash-chained provenance bundle for a run that auditors can verify offline.',
+    requiredAccess: 'read',
+    annotations: READ_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string', minLength: 1, maxLength: 128, pattern: SAFE_ID_PATTERN },
+      },
+      required: ['runId'],
+      additionalProperties: false,
+    },
+  }),
+  makeDescriptor({
     name: 'archway_flows_get',
     description: 'Fetch a flow definition, version metadata, status, and pinned fixtures by slug.',
     requiredAccess: 'read',
@@ -312,6 +368,37 @@ export const CONTROL_PLANE_MCP_TOOLS: readonly ControlPlaneToolDescriptor[] = [
         includeSteps: { type: 'boolean' },
       },
       required: ['runId'],
+      additionalProperties: false,
+    },
+  }),
+  makeDescriptor({
+    name: 'archway_flows_handoff',
+    description: 'Hand work to a published flow as a signed archway.flows.agent-handoff.v1 envelope and start it durably.',
+    requiredAccess: 'author',
+    annotations: HANDOFF_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        targetFlowSlug: { type: 'string', pattern: SLUG_PATTERN },
+        senderAgent: { type: 'string', pattern: AGENT_ID_PATTERN },
+        responderAgent: { type: 'string', pattern: AGENT_ID_PATTERN },
+        correlationId: { type: 'string', pattern: AGENT_ID_PATTERN },
+        input: { type: 'object' },
+        expectedOutputSchema: { type: 'object' },
+        replyChannel: {
+          type: 'object',
+          properties: {
+            kind: { type: 'string', enum: ['flow_event', 'signed_webhook'] },
+            eventName: { type: 'string', pattern: EVENT_NAME_PATTERN },
+            url: { type: 'string', minLength: 12, maxLength: 512 },
+          },
+          required: ['kind'],
+          additionalProperties: false,
+        },
+        ttlSeconds: { type: 'integer', minimum: 30, maximum: 86400 },
+        idempotencyKey: { type: 'string', minLength: 1, maxLength: 128, pattern: SAFE_ID_PATTERN },
+      },
+      required: ['targetFlowSlug', 'senderAgent', 'correlationId', 'input'],
       additionalProperties: false,
     },
   }),
@@ -488,6 +575,29 @@ export const CONTROL_PLANE_MCP_TOOLS: readonly ControlPlaneToolDescriptor[] = [
         createOnly: { type: 'boolean' },
       },
       required: ['definition'],
+      additionalProperties: false,
+    },
+  }),
+  makeDescriptor({
+    name: 'archway_flows_shadow_replay',
+    description: 'Replay recent historical runs against a candidate definition in zero-write shadow mode and report route, status and blocked side-effect diffs.',
+    requiredAccess: 'author',
+    annotations: READ_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        slug: { type: 'string', pattern: SLUG_PATTERN },
+        definition: { type: 'object' },
+        versionId: { type: 'string', minLength: 1, maxLength: 128, pattern: SAFE_ID_PATTERN },
+        limit: { type: 'integer', minimum: 1, maximum: 20 },
+        runIds: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 20,
+          items: { type: 'string', minLength: 1, maxLength: 128, pattern: SAFE_ID_PATTERN },
+        },
+      },
+      required: ['slug'],
       additionalProperties: false,
     },
   }),
@@ -898,6 +1008,56 @@ async function dispatchControlPlaneTool(
         },
         auth,
       );
+    case 'archway_flows_export_bundle':
+      if (!handlers.exportBundle) throw new McpControlPlaneError('tool_error', 'export_bundle_unavailable');
+      return handlers.exportBundle(auth.orgId, { runId: String(args.runId) });
+    case 'archway_flows_shadow_replay':
+      if (!handlers.shadowReplay) throw new McpControlPlaneError('tool_error', 'shadow_replay_unavailable');
+      if (isObject(args.definition) && args.versionId !== undefined) {
+        throw new McpControlPlaneError('invalid_params', 'Invalid params');
+      }
+      return handlers.shadowReplay(
+        auth.orgId,
+        {
+          slug: String(args.slug),
+          ...(isObject(args.definition) ? { definition: args.definition } : {}),
+          ...(typeof args.versionId === 'string' ? { versionId: args.versionId } : {}),
+          ...(typeof args.limit === 'number' ? { limit: args.limit } : {}),
+          ...(Array.isArray(args.runIds) ? { runIds: args.runIds.map(String) } : {}),
+        },
+        auth,
+      );
+    case 'archway_flows_handoff': {
+      if (!handlers.handoff) throw new McpControlPlaneError('tool_error', 'handoff_unavailable');
+      const channel = isObject(args.replyChannel) ? args.replyChannel : undefined;
+      if (
+        channel &&
+        (channel.kind === 'flow_event'
+          ? typeof channel.eventName !== 'string' || channel.url !== undefined
+          : typeof channel.url !== 'string' || channel.eventName !== undefined)
+      ) {
+        throw new McpControlPlaneError('invalid_params', 'Invalid params');
+      }
+      return handlers.handoff(
+        auth.orgId,
+        {
+          targetFlowSlug: String(args.targetFlowSlug),
+          senderAgent: String(args.senderAgent),
+          ...(typeof args.responderAgent === 'string' ? { responderAgent: args.responderAgent } : {}),
+          correlationId: String(args.correlationId),
+          input: args.input as Record<string, unknown>,
+          ...(isObject(args.expectedOutputSchema) ? { expectedOutputSchema: args.expectedOutputSchema } : {}),
+          ...(channel?.kind === 'flow_event'
+            ? { replyChannel: { kind: 'flow_event' as const, eventName: String(channel.eventName) } }
+            : channel?.kind === 'signed_webhook'
+              ? { replyChannel: { kind: 'signed_webhook' as const, url: String(channel.url) } }
+              : {}),
+          ...(typeof args.ttlSeconds === 'number' ? { ttlSeconds: args.ttlSeconds } : {}),
+          ...(typeof args.idempotencyKey === 'string' ? { idempotencyKey: args.idempotencyKey } : {}),
+        },
+        auth,
+      );
+    }
     case 'archway_flows_resume_run':
       if (!handlers.resumeRun) throw new McpControlPlaneError('tool_error', 'resume_run_unavailable');
       if (String(args.eventName).includes('..')) {
@@ -992,8 +1152,17 @@ function parseRpcEnvelope(request: unknown):
 
 function hasUnsafeControlPlaneArgs(toolName: ControlPlaneToolName, args: Record<string, unknown>): boolean {
   if (
+    (toolName === 'archway_flows_export_bundle' ||
+      toolName === 'archway_flows_shadow_replay' ||
+      toolName === 'archway_flows_handoff') &&
+    hasMintedFlowsCredential(args)
+  ) {
+    return true;
+  }
+  if (
     (toolName === 'archway_flows_validate' ||
       toolName === 'archway_flows_save_draft' ||
+      toolName === 'archway_flows_shadow_replay' ||
       toolName === 'archway_flows_test_step') &&
     isObject(args.definition)
   ) {
@@ -1004,10 +1173,18 @@ function hasUnsafeControlPlaneArgs(toolName: ControlPlaneToolName, args: Record<
   return scanRawSecrets(args).length > 0;
 }
 
-function hasUnsafeControlPlaneOutput(
+export function hasUnsafeControlPlaneOutput(
   toolName: ControlPlaneToolName,
   output: Record<string, unknown>,
 ): boolean {
+  if (
+    (toolName === 'archway_flows_export_bundle' ||
+      toolName === 'archway_flows_shadow_replay' ||
+      toolName === 'archway_flows_handoff') &&
+    hasMintedFlowsCredential(output)
+  ) {
+    return true;
+  }
   if (toolName === 'archway_flows_get' && isObject(output.flow) && isObject(output.flow.definition)) {
     if (scanRawSecrets(output.flow.definition).length > 0) return true;
     const { definition: _omittedDef, ...restFlow } = output.flow;

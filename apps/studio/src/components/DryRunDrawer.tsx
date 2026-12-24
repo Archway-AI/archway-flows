@@ -7,25 +7,25 @@ import type { StudioRun } from '../lib/types';
 export function DryRunDrawer({
   run,
   editable,
+  selectedIndex,
   onSelect,
   onProgress,
   onPinOutput,
 }: {
   run: StudioRun;
   editable?: boolean;
-  onSelect: (id: string) => void;
+  selectedIndex: number | null;
+  onSelect: (id: string, index: number) => void;
   onProgress: (count: number) => void;
   onPinOutput?: (nodeId: string, output: unknown) => Promise<void> | void;
 }) {
   const [count, setCount] = useState(0);
-  const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
   const [pinNotice, setPinNotice] = useState('');
   const [pinning, setPinning] = useState(false);
   const onProgressRef = useRef(onProgress);
   onProgressRef.current = onProgress;
 
   useEffect(() => {
-    setSelectedIndex(null);
     setPinNotice('');
   }, [run.id]);
 
@@ -69,7 +69,7 @@ export function DryRunDrawer({
   }
 
   return (
-    <details open className="studio-inspector-section">
+    <details open className="studio-inspector-section nokey">
       <summary>
         Dry run trace{' '}
         <span
@@ -90,9 +90,8 @@ export function DryRunDrawer({
               className="studio-step-btn"
               aria-pressed={selectedIndex === index}
               onClick={() => {
-                setSelectedIndex(index);
                 setPinNotice('');
-                onSelect(step.nodeId);
+                onSelect(step.nodeId, index);
               }}
             >
               {step.nodeId} {step.status} {step.usedPinData && 'Pinned data'}{' '}

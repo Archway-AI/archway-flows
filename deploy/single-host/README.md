@@ -4,7 +4,7 @@ This directory ships hardened systemd unit files and an atomic nightly backup sc
 
 ## Prerequisites
 
-- Postgres 18 with the control plane migrations applied (`sql/0001_init.sql`, `sql/0002_phase1_runtime.sql`, `sql/0003_phase4_quotas_audit.sql`, `sql/0004_perf_quota_rpcs.sql`, `sql/0005_agent_ops_quota_reap_ids.sql`, `sql/setup-app-role.sql`, `sql/setup-backup-role.sql`, and concurrent `sql/0006_agent_callback_indexes.sql` and `sql/0007_run_list_indexes.sql`).
+- Postgres 18 with the control plane migrations applied (`sql/0001_init.sql`, `sql/0002_phase1_runtime.sql`, `sql/0003_phase4_quotas_audit.sql`, `sql/0004_perf_quota_rpcs.sql`, `sql/0005_agent_ops_quota_reap_ids.sql`, `sql/setup-app-role.sql`, `sql/setup-backup-role.sql`, and concurrent `sql/0006_agent_callback_indexes.sql`, `sql/0007_replay_audit_index.sql` and `sql/0008_run_list_indexes.sql`).
 - A Temporal namespace (Temporal Cloud or a local Temporal server).
 - Node.js 24 LTS (`>=24.0.0`) and the compiled `flows-worker` and `flows-js-runner` release binaries installed in `/usr/local/bin/`.
 - Optional: `age` installed on `PATH` if enabling at-rest backup encryption via `BACKUP_AGE_RECIPIENT`.
@@ -73,7 +73,8 @@ for idx in fl_state_kv_agent_cb_outbox_due_idx fl_state_kv_agent_cb_outbox_lease
   fi
 done
 psql "$ADMIN_DATABASE_URL" -q -v ON_ERROR_STOP=1 -f /opt/archway-flows/sql/0006_agent_callback_indexes.sql
-psql "$ADMIN_DATABASE_URL" -q -v ON_ERROR_STOP=1 -f /opt/archway-flows/sql/0007_run_list_indexes.sql
+psql "$ADMIN_DATABASE_URL" -q -v ON_ERROR_STOP=1 -f /opt/archway-flows/sql/0007_replay_audit_index.sql
+psql "$ADMIN_DATABASE_URL" -q -v ON_ERROR_STOP=1 -f /opt/archway-flows/sql/0008_run_list_indexes.sql
 valid_count=$(psql "$ADMIN_DATABASE_URL" -tAq -v ON_ERROR_STOP=1 -c "SELECT COUNT(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid WHERE n.nspname = 'public' AND c.relname IN ('fl_state_kv_agent_cb_outbox_due_idx','fl_state_kv_agent_cb_outbox_lease_idx','fl_runs_org_terminal_finished_idx','fl_dedupe_keys_agent_cb_expires_idx','fl_state_kv_agent_cb_approval_ts_expires_idx','fl_runs_org_started_idx') AND i.indisvalid;")
 [ "$valid_count" = "6" ]
 ```
