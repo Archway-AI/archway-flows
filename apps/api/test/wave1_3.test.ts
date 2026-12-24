@@ -1,8 +1,9 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomUUID, sign, type JsonWebKey, type KeyObject } from 'node:crypto';
 import { applyControlPlaneSchema, createPool, withOrgTx } from '@archwayai/flows-db';
-import { buildFlowsConfigEnvelope } from '@archwayai/flows-config';
+import { buildFlowsConfigEnvelope, simulateFlowDryRun } from '@archwayai/flows-config';
+import { createEstateExtensionRegistry, getFlowTemplate } from '@archwayai/flows-extensions';
 import {
   createApp,
   createConsoleJwtAuthResolver,
@@ -27,7 +28,7 @@ function makeConsoleJwt(claims: Record<string, unknown>, key: KeyObject = rsa.pr
   return `${encoded}.${sig}`;
 }
 
-test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', async (t) => {
+async function openTestPools(t: TestContext) {
   const url = process.env.FLOWS_TEST_DATABASE_URL ?? process.env.DATABASE_URL ?? 'postgres://flows_admin:flows_dev_password@127.0.0.1:15439/archway_flows_dev';
   const password = process.env.FLOWS_TEST_APP_PASSWORD ?? 'flows_test_app_password_2026';
   const admin = createPool(url, { connectionTimeoutMillis: 1500 });
@@ -35,7 +36,7 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
     await admin.end();
     if (process.env.FLOWS_REQUIRE_PG === '1' || process.env.FLOWS_TEST_DATABASE_URL) throw error;
     t.skip('Postgres unavailable');
-    return;
+    return null;
   }
   try {
     const existingRole = await admin.query("SELECT 1 FROM pg_roles WHERE rolname='flows_app'");
@@ -49,7 +50,13 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
   const appUrl = new URL(url);
   appUrl.username = 'flows_app';
   appUrl.password = password;
-  const pool = createPool(appUrl.toString());
+  return { admin, pool: createPool(appUrl.toString()) };
+}
+
+test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', async (t) => {
+  const pools = await openTestPools(t);
+  if (!pools) return;
+  const { admin, pool } = pools;
 
   try {
     const suffix = randomUUID().replaceAll('-', '').slice(0, 12);
@@ -672,6 +679,146 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
     assert.equal(simBody.steps.find(s => s.nodeId === 'fetch_step')?.usedPinData, true);
     assert.deepEqual(simBody.steps.find(s => s.nodeId === 'fetch_step')?.output, { order_id: 'ord_pinned' });
     assert.equal(simBody.steps.find(s => s.nodeId === 'write_step')?.skippedWrite, true);
+  } finally {
+    await pool.end();
+    await admin.end();
+  }
+});
+
+test('the high-intent handoff waits only for an event whose consent person key is its customer, and withdrawal signals that run', async (t) => {
+  const pools = await openTestPools(t);
+  if (!pools) return;
+  const { admin, pool } = pools;
+  try {
+    const suffix = randomUUID().replaceAll('-', '').slice(0, 12);
+    const orgId = `w13_c_${suffix}`;
+    const orgSlug = `org-c-${suffix}`;
+    const secret = 'connections-secret-c';
+    const starts: StartWorkflowRequest[] = [];
+    const consentSignals: ConsentWithdrawalSignalRequest[] = [];
+    const template = getFlowTemplate('estate-convert-high-intent-crm-handoff');
+    assert.ok(template);
+    const definition = template.definition;
+    assert.equal(definition.tenant.consentPolicy?.cancelOnWithdrawal, true);
+    const sample = definition.pinData?.[definition.trigger.id] as { properties: Record<string, unknown> };
+    const descriptors = createEstateExtensionRegistry().exportConnectToolDescriptors();
+    const app = createApp({
+      pool,
+      authResolver: createConsoleJwtAuthResolver(
+        { issuerUrl: issuer, resourceUri: resource, jwks: { keys: [publicJwk] } },
+        { now: () => now * 1000 },
+      ),
+      ingressResolver: (slug) => (slug === orgSlug ? { orgId, webhookSecret: secret } : null),
+      internalAuthSecret: 'internal-wave13-secret',
+      nowSec: () => now,
+      workflowStarter: {
+        async startWorkflow(req) {
+          starts.push(req);
+          return { workflowId: req.workflowId, runId: `run-${starts.length}` };
+        },
+        async listConnectTools() {
+          return {
+            liveAvailable: true,
+            tools: Object.values(descriptors).map(({ name, schemaHash, inputSchema, annotations }) => ({ name, schemaHash, inputSchema, annotations })),
+            skippedCount: 0,
+            truncated: false,
+          };
+        },
+        async signalConsentWithdrawal(req) {
+          consentSignals.push(req);
+        },
+      },
+    });
+    const adminToken = makeConsoleJwt({ iss: issuer, aud: resource, sub: 'usr_admin', org_id: orgId, org_role: 'admin', actor_kind: 'person', iat: now - 30, exp: now + 600, scope: 'flows:read flows:write' });
+    const headers = { authorization: `Bearer ${adminToken}`, 'content-type': 'application/json' };
+    const config = buildFlowsConfigEnvelope({ flows: [definition] });
+    const plan = await (await app.request('/v1/config/plan', { method: 'POST', headers, body: JSON.stringify({ config }) })).json() as { before_revision: string; plan_hash: string };
+    const applied = await app.request('/v1/config/apply', {
+      method: 'POST', headers, body: JSON.stringify({ config, dry_run: false, expected_revision: plan.before_revision, plan_hash: plan.plan_hash }),
+    });
+    assert.equal(applied.status, 200, await applied.clone().text());
+
+    const send = async (event: Record<string, unknown>) => {
+      const raw = JSON.stringify(event);
+      const res = await app.request(`/v1/ingress/connections/${orgSlug}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-archway-signature': signWebhookBody(raw, secret, now) },
+        body: raw,
+      });
+      return { status: res.status, body: await res.json() as { status?: string; started?: Array<{ flow_slug: string; workflow_id: string }>; signalled?: string[] } };
+    };
+    const runsFor = (eventId: string) => withOrgTx(pool, orgId, c => c.query<{ workflow_id: string; person_key: string | null; cancel_on_withdrawal: boolean }>(
+      'SELECT workflow_id,person_key,cancel_on_withdrawal FROM fl_runs WHERE trigger_event_id=$1', [eventId],
+    ));
+    const abandoned = { event_name: 'high_intent_abandoned', properties: { ...sample.properties, customer_id: 'cust_42' } };
+    const guard = definition.nodes.find(node => node.id === 'validate_identity');
+    assert.ok(guard && typeof guard.code === 'string');
+    const guardCode = guard.code;
+    const pinnedFunnel = definition.pinData?.refresh_funnel as Record<string, unknown>;
+    const pinnedProfile = definition.pinData?.refresh_marketing_profile as Record<string, unknown>;
+    const { validate_identity: _pinnedIdentity, ...basePins } = definition.pinData ?? {};
+    const stepsFor = async (event: Record<string, unknown>) => {
+      const probe = await simulateFlowDryRun({ ...definition, pinData: basePins }, { pinData: { [definition.trigger.id]: event } });
+      assert.ok(probe.ok, probe.error);
+      const stub = probe.steps.find(step => step.nodeId === 'validate_identity')?.output as { args?: unknown } | undefined;
+      assert.ok(stub && stub.args);
+      const output = new Function('input', guardCode)(stub.args) as { valid: boolean; customer_id: string };
+      const run = await simulateFlowDryRun(definition, {
+        pinData: {
+          [definition.trigger.id]: event,
+          validate_identity: output,
+          refresh_funnel: { ...pinnedFunnel, customer_id: output.customer_id },
+          refresh_marketing_profile: { ...pinnedProfile, linked_customer_id: output.customer_id },
+        },
+      });
+      assert.ok(run.ok, run.error);
+      assert.equal(run.executedExternalWrites, 0);
+      return { valid: output.valid, ids: run.steps.map(step => step.nodeId) };
+    };
+
+    const eventId = 'evt_intent_cust_0042';
+    const workflowId = `${orgId}:${definition.slug}:${eventId}`;
+    const identified = await send({ event_id: eventId, ...abandoned, user_id: 'cust_42' });
+    assert.equal(identified.status, 202);
+    assert.equal(identified.body.status, 'accepted');
+    assert.deepEqual(identified.body.started?.map(run => [run.flow_slug, run.workflow_id]), [[definition.slug, workflowId]]);
+    assert.equal(starts.length, 1);
+    assert.equal(starts[0]?.workflowId, workflowId);
+    assert.equal(starts[0]?.personKey, 'cust_42');
+    assert.equal(starts[0]?.cancelOnWithdrawal, true);
+    assert.deepEqual((await runsFor(eventId)).rows, [{ workflow_id: workflowId, person_key: 'cust_42', cancel_on_withdrawal: true }]);
+    const waiting = await stepsFor(starts[0]!.event);
+    assert.equal(waiting.valid, true);
+    assert.deepEqual(waiting.ids.slice(0, 3), ['validate_identity', 'identity_is_valid', 'wait_for_return']);
+    for (const id of ['upsert_deal', 'enroll_followup']) assert.ok(waiting.ids.includes(id), id);
+
+    const unmatched: Array<[string, Record<string, unknown>, string | null]> = [
+      ['evt_intent_shadow_0001', { anonymous_id: 'anon_1', identity: { user_id: 'cust_42' } }, 'anon_1'],
+      ['evt_intent_blank_0001', { user_id: '   ' }, null],
+    ];
+    for (const [event_id, identity, resolved] of unmatched) {
+      const sent = await send({ event_id, ...abandoned, ...identity });
+      assert.equal(sent.status, 202, event_id);
+      const started = starts.at(-1);
+      assert.ok(started, event_id);
+      assert.equal(started.triggerEventId, event_id);
+      assert.equal(started.personKey ?? null, resolved, event_id);
+      assert.deepEqual((await runsFor(event_id)).rows.map(row => row.person_key), [resolved], event_id);
+      const exited = await stepsFor(started.event);
+      assert.equal(exited.valid, false, event_id);
+      assert.deepEqual(exited.ids, ['validate_identity', 'identity_is_valid', 'skipped_invalid_identity'], event_id);
+      for (const id of ['wait_for_return', 'upsert_deal', 'log_intent_signal', 'enroll_followup']) assert.equal(exited.ids.includes(id), false, `${event_id}: ${id}`);
+    }
+    assert.equal(starts.length, 3);
+
+    const withdrawn = await send({ event_id: 'evt_consent_denied_0042', event_name: 'consent_updated', user_id: 'cust_42', consent: { scope: 'denied' } });
+    assert.equal(withdrawn.status, 202);
+    assert.deepEqual(withdrawn.body.signalled, [workflowId]);
+    assert.equal(consentSignals.length, 1);
+    assert.equal(consentSignals[0]?.orgId, orgId);
+    assert.equal(consentSignals[0]?.workflowId, workflowId);
+    assert.equal(consentSignals[0]?.personKey, 'cust_42');
+    assert.equal(starts.length, 3);
   } finally {
     await pool.end();
     await admin.end();
