@@ -475,8 +475,8 @@
       "outputSchema": {
         "type": "object",
         "properties": {
-          "company_id": { "type": "string", "maxLength": 128 },
-          "owner_id": { "type": "string", "maxLength": 128 },
+          "company_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "owner_id": { "type": "string", "minLength": 1, "maxLength": 128 },
           "health_status": { "type": "string", "enum": ["healthy", "watch", "at_risk", "critical"] },
           "health_score": { "type": "integer", "minimum": 0, "maximum": 100 },
           "tier": { "type": "string", "enum": ["standard", "growth", "strategic"] },
@@ -744,8 +744,8 @@
           "stage_slug": { "type": "string", "maxLength": 64 },
           "amount_cents": { "type": "integer", "minimum": 0 },
           "currency": { "type": "string", "maxLength": 3 },
-          "company_id": { "type": "string", "maxLength": 128 },
-          "owner_id": { "type": "string", "maxLength": 128 }
+          "company_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "owner_id": { "type": "string", "minLength": 1, "maxLength": 128 }
         },
         "required": ["external_id", "title", "pipeline_slug", "stage_slug", "amount_cents", "currency"],
         "additionalProperties": false
@@ -753,7 +753,7 @@
       "outputSchema": {
         "type": "object",
         "properties": {
-          "id": { "type": "string", "maxLength": 128 },
+          "id": { "type": "string", "minLength": 1, "maxLength": 128 },
           "action": { "type": "string" }
         },
         "required": ["id", "action"],

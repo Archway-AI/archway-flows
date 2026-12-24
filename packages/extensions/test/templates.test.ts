@@ -77,16 +77,16 @@ const routes: Record<string, string[]> = {
   'crm-renewal-risk-escalation': ['billing_attempt_failed', 'crm_create_task', 'slack_postMessage'],
   'estate-vip-churn-rescue': [
     'cancellation_requested', 'subscriptions_get_contract_health', 'crm_get_account_health', 'compare_datasets', 'compare_datasets', 'code', 'branch',
-    'code', 'dedupe', 'branch', 'helpdesk_create_ticket', 'code', 'branch', 'crm_create_task', 'campaigns_pause_profile_promotions', 'code', 'branch',
-    'approval', 'subscriptions_apply_retention_offer_if_unchanged', 'code', 'switch', 'helpdesk_tag_ticket',
+    'code', 'helpdesk_create_ticket', 'code', 'branch', 'crm_create_task', 'campaigns_pause_profile_promotions', 'code', 'branch',
+    'dedupe', 'branch', 'approval', 'subscriptions_apply_retention_offer_if_unchanged', 'code', 'switch', 'helpdesk_tag_ticket',
   ],
   'estate-negative-review-escalation': [
     'review_published', 'reviews_get_review_state', 'code', 'switch', 'commerce_get_order', 'compare_datasets', 'crm_get_account_health',
-    'branch', 'switch', 'helpdesk_create_ticket_if_no_open', 'code', 'branch', 'crm_log_activity', 'campaigns_add_suppression_tag',
+    'code', 'branch', 'switch', 'helpdesk_create_ticket_if_no_open', 'code', 'branch', 'crm_log_activity', 'campaigns_add_suppression_tag',
   ],
   'estate-convert-high-intent-crm-handoff': [
     'high_intent_abandoned', 'code', 'branch', 'wait', 'convert_get_visitor_funnel', 'convert_get_experiment_state',
-    'compare_datasets', 'crm_get_account_health', 'compare_datasets', 'branch', 'crm_upsert_deal', 'crm_log_activity',
+    'compare_datasets', 'crm_get_account_health', 'compare_datasets', 'code', 'branch', 'crm_upsert_deal', 'code', 'branch', 'crm_log_activity',
     'campaigns_get_profile_state', 'compare_datasets', 'branch', 'campaigns_enroll_journey',
   ],
 };
@@ -1464,7 +1464,8 @@ test('the retention discount is the largest whole percent up to 15 that stays wi
 test('a cancellation request that already received a retention offer or lacks valid CAS fields exits cleanly before opening tickets or proposing approval', async () => {
   const flow = crossEstateFlow('estate-vip-churn-rescue');
   const subscription = flow.pinData?.refresh_subscription;
-  assert.ok(isObject(subscription));
+  const account = flow.pinData?.refresh_account;
+  assert.ok(isObject(subscription) && isObject(account));
   assert.equal(subscription.retention_offer_applied_for_request_id, null);
   assert.deepEqual(flow.nodes.find(n => n.id === 'compare_prior_offer'), {
     id: 'compare_prior_offer', type: 'compare_datasets',
@@ -1478,8 +1479,11 @@ test('a cancellation request that already received a retention offer or lacks va
   assert.equal(validator.sideEffects, 'none');
   assert.ok(typeof validator.code === 'string');
   assert.doesNotMatch(validator.code, /\/\/|\/\*|\*\/|#/);
-  assert.deepEqual(validator.input, { contract: { $expr: 'steps.refresh_subscription.output' } });
-  assert.deepEqual(flow.pinData?.validate_contract_state, runCodeNode(validator, { contract: subscription }));
+  assert.deepEqual(validator.input, {
+    contract: { $expr: 'steps.refresh_subscription.output' },
+    account: { $expr: 'steps.refresh_account.output' },
+  });
+  assert.deepEqual(flow.pinData?.validate_contract_state, runCodeNode(validator, { contract: subscription, account }));
   const gate = flow.nodes.find(n => n.id === 'vip_still_cancelling')!;
   assert.ok(isObject(gate.condition) && Array.isArray(gate.condition.children));
   assert.deepEqual(gate.condition.children[3], {
@@ -1495,7 +1499,7 @@ test('a cancellation request that already received a retention offer or lacks va
   ] as const) {
     const live = { ...subscription, retention_offer_applied_for_request_id: appliedFor };
     assert.ok(matchesJsonSchema(live, health), String(appliedFor));
-    const validated = runCodeNode(validator, { contract: live });
+    const validated = runCodeNode(validator, { contract: live, account });
     assert.deepEqual(validated, { valid: proceeds }, String(appliedFor));
     const run = await simulateFlowDryRun(flow, {
       pinData: { refresh_subscription: live, validate_contract_state: validated },
@@ -1511,17 +1515,17 @@ test('a cancellation request that already received a retention offer or lacks va
   const { contract_revision: _rev, ...missingRevision } = subscription;
   const { currency: _curr, ...missingCurrency } = subscription;
   const { next_billing_at: _next, ...unscheduledSub } = subscription;
-  assert.deepEqual(runCodeNode(validator, { contract: unscheduledSub }), { valid: true });
-  assert.deepEqual(runCodeNode(validator, { contract: { ...subscription, next_billing_at: null } }), { valid: true });
+  assert.deepEqual(runCodeNode(validator, { contract: unscheduledSub, account }), { valid: true });
+  assert.deepEqual(runCodeNode(validator, { contract: { ...subscription, next_billing_at: null }, account }), { valid: true });
   for (const validTs of [
     '2024-02-29T23:59:59.123+05:30',
     '2026-06-15t12:30:00.1234567890z',
     '2026-06-15t12:30:00+02:00',
-    '2026-06-15T23:59:60Z',
   ]) {
-    assert.deepEqual(runCodeNode(validator, { contract: { ...subscription, next_billing_at: validTs } }), { valid: true }, validTs);
+    assert.deepEqual(runCodeNode(validator, { contract: { ...subscription, next_billing_at: validTs }, account }), { valid: true }, validTs);
+    assert.ok(matchesJsonSchema({ ...subscription, next_billing_at: validTs }, health), validTs);
   }
-  assert.ok(matchesJsonSchema({ ...subscription, next_billing_at: '2026-06-15t12:30:00.1234567890z' }, health));
+  assert.equal(matchesJsonSchema({ ...subscription, next_billing_at: '2026-06-15T23:59:60Z' }, health), false);
   for (const malformed of [
     missingPrior,
     { ...subscription, retention_offer_applied_for_request_id: '' },
@@ -1541,13 +1545,14 @@ test('a cancellation request that already received a retention offer or lacks va
     { ...subscription, next_billing_at: '2026-02-31T00:00:00Z' },
     { ...subscription, next_billing_at: '2026-01-15' },
     { ...subscription, next_billing_at: '2026-01-15T24:00:00Z' },
+    { ...subscription, next_billing_at: '2026-06-15T23:59:60Z' },
     { ...subscription, next_billing_at: '2026-01-15T00:00:61Z' },
     { ...subscription, next_billing_at: '2026-01-15T00:00:00+25:00' },
     { ...subscription, next_billing_at: 123 },
     null,
     {},
   ]) {
-    const validated = runCodeNode(validator, { contract: malformed });
+    const validated = runCodeNode(validator, { contract: malformed, account });
     assert.deepEqual(validated, { valid: false }, JSON.stringify(malformed));
     if (isObject(malformed)) {
       const run = await simulateFlowDryRun(flow, {
@@ -1559,6 +1564,23 @@ test('a cancellation request that already received a retention offer or lacks va
       assert.equal(run.steps.some(s => s.nodeId === 'approve_retention'), false, JSON.stringify(malformed));
       assert.equal(run.steps.at(-1)?.nodeId, gate.id, JSON.stringify(malformed));
     }
+  }
+  for (const badAccount of [
+    { ...account, company_id: '' },
+    { ...account, company_id: '   ' },
+    { ...account, owner_id: '' },
+    { ...account, owner_id: '   ' },
+    {},
+  ]) {
+    const validated = runCodeNode(validator, { contract: subscription, account: badAccount });
+    assert.deepEqual(validated, { valid: false }, JSON.stringify(badAccount));
+    const run = await simulateFlowDryRun(flow, {
+      pinData: { refresh_account: badAccount, validate_contract_state: validated },
+      strictKernelExpr: true,
+    });
+    assert.ok(run.ok, run.error);
+    assert.equal(toolWrites(flow, run).length, 0, JSON.stringify(badAccount));
+    assert.equal(run.steps.at(-1)?.nodeId, gate.id, JSON.stringify(badAccount));
   }
 });
 
@@ -1976,7 +1998,7 @@ test('an approval granted for one cancellation request never discounts a later r
   ]);
   const stale = conflict.run.steps.find(s => s.nodeId === 'tag_offer_stale')?.output;
   assert.ok(isObject(stale) && isObject(stale.args));
-  assert.equal(stale.args.tag, 'retention-offer-not-applied-terms-changed');
+  assert.equal(stale.args.tag, 'retention-offer-not-applied');
   const alreadyResult = { ...inactiveResult, conflict_reason: 'offer_already_applied_for_request' };
   const duplicate = await decide({
     apply_retention_offer: alreadyResult,
@@ -2392,7 +2414,7 @@ test('repeated cancellation events for one contract and request reuse the same t
   });
   assert.doesNotMatch(JSON.stringify(derive), /event_id/);
   assert.deepEqual(flow.edges.filter(e => e.to === derive.id).map(e => [e.from, e.port]), [['vip_still_cancelling', 'true']]);
-  assert.deepEqual(flow.edges.filter(e => e.from === derive.id).map(e => [e.port, e.to]), [['out', 'claim_cancellation_request']]);
+  assert.deepEqual(flow.edges.filter(e => e.from === derive.id).map(e => [e.port, e.to]), [['out', 'open_rescue_ticket']]);
   const bound: Record<string, string> = {
     open_rescue_ticket: 'ticket_key', create_owner_task: 'task_key', pause_promotions: 'pause_key',
     tag_offer_applied: 'applied_key', note_offer_declined: 'declined_key', tag_offer_stale: 'stale_key',
@@ -2472,6 +2494,7 @@ test('VIP churn rescue uses a standard approval node wired directly into atomic 
   assert.deepEqual(await validateFlowWithSchemas(flow, schemas), clean);
   assert.deepEqual(flow.trigger.idempotencyKey, { $expr: 'trigger.event_id' });
   const claim = flow.nodes.find(n => n.id === 'claim_cancellation_request')!;
+  const approval = flow.nodes.find(n => n.id === 'approve_retention')!;
   assert.deepEqual(flow.nodes.filter(n => n.type === 'dedupe'), [claim]);
   assert.deepEqual(claim, {
     id: 'claim_cancellation_request',
@@ -2479,22 +2502,29 @@ test('VIP churn rescue uses a standard approval node wired directly into atomic 
     input: [{ request_dedupe_key: { $expr: 'steps.derive_rescue_keys.output.request_dedupe_key' } }],
     keyExpr: 'loop.item.request_dedupe_key',
     scopeKey: 'estate-vip-churn-rescue:request',
-    ttlSec: 86400,
+    ttlSec: 90000,
   });
+  assert.ok(Number(claim.ttlSec) > Number(approval.expiresInSec));
+  assert.deepEqual(flow.edges.filter(e => e.from === 'offer_has_value').map(e => [e.port, e.to]), [
+    ['true', 'claim_cancellation_request'],
+  ]);
   assert.deepEqual(flow.edges.filter(e => e.from === 'claim_cancellation_request').map(e => [e.port, e.to]), [
     ['out', 'is_first_rescue_for_request'],
   ]);
   assert.deepEqual(flow.edges.filter(e => e.from === 'is_first_rescue_for_request').map(e => [e.port, e.to]), [
-    ['true', 'open_rescue_ticket'],
+    ['true', approval.id],
     ['false', 'duplicate_cancellation_request'],
+  ]);
+  assert.deepEqual(flow.edges.filter(e => e.to === approval.id).map(e => [e.from, e.port]), [
+    ['is_first_rescue_for_request', 'true'],
   ]);
   const duplicateRun = await simulateFlowDryRun(flow, {
     strictKernelExpr: true,
     pinData: { claim_cancellation_request: [] },
   });
   assert.ok(duplicateRun.ok, duplicateRun.error);
-  assert.equal(toolWrites(flow, duplicateRun).length, 0);
   assert.equal(duplicateRun.steps.some(s => s.nodeId === 'approve_retention'), false);
+  assert.equal(duplicateRun.steps.some(s => s.nodeId === 'apply_retention_offer'), false);
   assert.equal(duplicateRun.steps.at(-1)?.nodeId, 'duplicate_cancellation_request');
   assert.deepEqual(duplicateRun.steps.at(-1)?.output, { reason: 'duplicate-cancellation-request' });
   const rescueTicketValidator = flow.nodes.find(n => n.id === 'validate_rescue_ticket')!;
@@ -2525,6 +2555,7 @@ test('VIP churn rescue uses a standard approval node wired directly into atomic 
       pinData: { open_rescue_ticket: badTicket, validate_rescue_ticket: validatedTicket },
     });
     assert.ok(missingTicketRun.ok, missingTicketRun.error);
+    assert.equal(missingTicketRun.steps.some(s => s.nodeId === 'claim_cancellation_request'), false, JSON.stringify(badTicket));
     assert.equal(missingTicketRun.steps.some(s => s.nodeId === 'create_owner_task'), false, JSON.stringify(badTicket));
     assert.equal(missingTicketRun.steps.some(s => s.nodeId === 'pause_promotions'), false, JSON.stringify(badTicket));
     assert.equal(missingTicketRun.steps.some(s => s.nodeId === 'approve_retention'), false, JSON.stringify(badTicket));
@@ -2540,15 +2571,12 @@ test('VIP churn rescue uses a standard approval node wired directly into atomic 
     assert.equal(Object.hasOwn(flow.pinData ?? {}, removed), false, removed);
     assert.equal(Object.hasOwn(flow.ui?.positions ?? {}, removed), false, removed);
   }
-  const approval = flow.nodes.find(n => n.id === 'approve_retention')!;
   assert.equal(approval.type, 'approval');
   assert.equal(approval.idempotencyKey, undefined);
   assert.ok(isObject(approval.input));
   assert.deepEqual(approval.input.customer_id, { $expr: 'steps.refresh_subscription.output.customer_id' });
   assert.deepEqual(approval.input.expected_next_billing_at, { $expr: 'coalesce(steps.refresh_subscription.output.next_billing_at, null)' });
   assert.deepEqual(approval.input.next_billing_at, { $expr: "coalesce(steps.refresh_subscription.output.next_billing_at, 'unscheduled')" });
-  assert.deepEqual(flow.edges.filter(e => e.from === 'offer_has_value').map(e => [e.port, e.to]), [['true', approval.id]]);
-  assert.deepEqual(flow.edges.filter(e => e.to === approval.id).map(e => [e.from, e.port]), [['offer_has_value', 'true']]);
   assert.deepEqual(flow.edges.filter(e => e.from === approval.id).map(e => [e.port, e.to]), [
     ['approved', 'apply_retention_offer'],
     ['rejected', 'recheck_before_declined'],
@@ -2636,6 +2664,9 @@ test('VIP churn rescue uses a standard approval node wired directly into atomic 
     const { retention_offer_applied_for_request_id: _omitted, ...omittedPrior } = subscription;
     for (const ambiguous of [
       omittedPrior,
+      { ...subscription, status: 'paused', retention_offer_applied_for_request_id: null },
+      { ...subscription, status: 'cancelled', retention_offer_applied_for_request_id: null },
+      { ...subscription, cancellation_requested: false, retention_offer_applied_for_request_id: null },
       { ...subscription, active_cancellation_request_id: 'cancel_req_457', retention_offer_applied_for_request_id: null },
       { ...subscription, active_cancellation_request_id: null, retention_offer_applied_for_request_id: null },
       { ...subscription, retention_offer_applied_for_request_id: 'cancel_req_100' },
@@ -2667,6 +2698,7 @@ test('VIP churn rescue uses a standard approval node wired directly into atomic 
   const worthless = await simulateFlowDryRun(flow, { pinData: { compute_discount: { discount_percent: 0, discount_cents: 0 } } });
   assert.ok(worthless.ok, worthless.error);
   assert.equal(worthless.steps.at(-1)?.nodeId, 'offer_has_value');
+  assert.equal(worthless.steps.some(s => s.nodeId === 'claim_cancellation_request'), false);
   assert.equal(worthless.steps.some(s => s.nodeId === approval.id), false);
 });
 
@@ -3203,4 +3235,70 @@ test('skip-reason transform nodes emit real skip reasons in strict simulation an
   });
   assert.ok(indeterminateOffer.ok, indeterminateOffer.error);
   assert.deepEqual(indeterminateOffer.steps.at(-1)?.output, { reason: 'retention-offer-outcome-indeterminate' });
+});
+
+test('all three estate templates reject blank or missing CRM company_id, owner_id and deal id before dependent CRM writes', async () => {
+  const reviewFlow = crossEstateFlow('estate-negative-review-escalation');
+  const reviewAccount = reviewFlow.pinData?.refresh_account as Record<string, unknown>;
+  const reviewValidator = reviewFlow.nodes.find(n => n.id === 'validate_account_state')!;
+  assert.deepEqual(reviewFlow.pinData?.validate_account_state, runCodeNode(reviewValidator, { account: reviewAccount }));
+  for (const badAccount of [
+    { ...reviewAccount, company_id: '' },
+    { ...reviewAccount, company_id: '   ' },
+    { ...reviewAccount, owner_id: '' },
+    { ...reviewAccount, owner_id: '   ' },
+    {},
+  ]) {
+    const validated = runCodeNode(reviewValidator, { account: badAccount });
+    assert.deepEqual(validated, { valid: false }, JSON.stringify(badAccount));
+    const run = await simulateFlowDryRun(reviewFlow, {
+      strictKernelExpr: true,
+      pinData: { refresh_account: badAccount, validate_account_state: validated },
+    });
+    assert.ok(run.ok, run.error);
+    assert.equal(toolWrites(reviewFlow, run).length, 0, JSON.stringify(badAccount));
+    assert.equal(run.steps.at(-1)?.nodeId, 'still_needs_recovery', JSON.stringify(badAccount));
+  }
+  const convertFlow = crossEstateFlow('estate-convert-high-intent-crm-handoff');
+  const convertAccount = convertFlow.pinData?.refresh_account as Record<string, unknown>;
+  const convertAcctValidator = convertFlow.nodes.find(n => n.id === 'validate_account_state')!;
+  assert.deepEqual(convertFlow.pinData?.validate_account_state, runCodeNode(convertAcctValidator, { account: convertAccount }));
+  for (const badAccount of [
+    { ...convertAccount, company_id: '' },
+    { ...convertAccount, company_id: '   ' },
+    { ...convertAccount, owner_id: '' },
+    { ...convertAccount, owner_id: '   ' },
+    {},
+  ]) {
+    const validated = runCodeNode(convertAcctValidator, { account: badAccount });
+    assert.deepEqual(validated, { valid: false }, JSON.stringify(badAccount));
+    const run = await simulateFlowDryRun(convertFlow, {
+      strictKernelExpr: true,
+      pinData: { refresh_account: badAccount, validate_account_state: validated },
+    });
+    assert.ok(run.ok, run.error);
+    assert.equal(toolWrites(convertFlow, run).length, 0, JSON.stringify(badAccount));
+    assert.equal(run.steps.at(-1)?.nodeId, 'still_high_intent', JSON.stringify(badAccount));
+  }
+  const dealValidator = convertFlow.nodes.find(n => n.id === 'validate_deal_result')!;
+  assert.deepEqual(convertFlow.pinData?.validate_deal_result, runCodeNode(dealValidator, { result: convertFlow.pinData?.upsert_deal }));
+  for (const badDeal of [
+    {},
+    { id: '', action: 'created' },
+    { id: '   ', action: 'created' },
+    { id: null, action: 'created' },
+    { id: 42, action: 'created' },
+  ]) {
+    const validated = runCodeNode(dealValidator, { result: badDeal });
+    assert.deepEqual(validated, { valid: false, deal_id: '' }, JSON.stringify(badDeal));
+    const run = await simulateFlowDryRun(convertFlow, {
+      strictKernelExpr: true,
+      pinData: { upsert_deal: badDeal, validate_deal_result: validated },
+    });
+    assert.ok(run.ok, run.error);
+    assert.equal(run.steps.some(s => s.nodeId === 'log_intent_signal'), false, JSON.stringify(badDeal));
+    assert.equal(run.steps.some(s => s.nodeId === 'enroll_followup'), false, JSON.stringify(badDeal));
+    assert.equal(run.steps.at(-1)?.nodeId, 'skipped_invalid_deal', JSON.stringify(badDeal));
+    assert.deepEqual(run.steps.at(-1)?.output, { reason: 'skipped-invalid-deal' }, JSON.stringify(badDeal));
+  }
 });

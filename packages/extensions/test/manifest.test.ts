@@ -538,7 +538,7 @@ test('new cross-estate actions carry bounded inputs, explicit side effects and d
   assert.deepEqual([deal.sideEffects, deal.defaultRisk], ['idempotent', 'standard']);
   const dealArgs = { external_id: 'conv:session_1', title: 'Checkout recovery', pipeline_slug: 'wholesale', stage_slug: 'qualified', amount_cents: 480000, currency: 'USD' };
   assert.ok(matchesJsonSchema(dealArgs, deal.inputSchema));
-  for (const invalid of [{ amount_cents: -1 }, { external_id: '' }, { currency: 'USDX' }, { extra: 1 }]) {
+  for (const invalid of [{ amount_cents: -1 }, { external_id: '' }, { currency: 'USDX' }, { company_id: '' }, { owner_id: '' }, { extra: 1 }]) {
     assert.equal(matchesJsonSchema({ ...dealArgs, ...invalid }, deal.inputSchema), false, JSON.stringify(invalid));
   }
   const activity = registry.getAction('crm.log_activity')!;
@@ -548,12 +548,15 @@ test('new cross-estate actions carry bounded inputs, explicit side effects and d
     assert.equal(matchesJsonSchema({ ...activityArgs, [key]: 'x'.repeat(129) }, activity.inputSchema), false, key);
   }
   assert.ok(matchesJsonSchema({ id: 'x'.repeat(128), action: 'created' }, deal.outputSchema));
+  assert.equal(matchesJsonSchema({ id: '', action: 'created' }, deal.outputSchema), false);
   assert.equal(matchesJsonSchema({ id: 'x'.repeat(129), action: 'created' }, deal.outputSchema), false);
   const descriptors = registry.exportConnectToolDescriptors();
   for (const [tool, schemaHash] of [
     ['campaigns_trigger_transactional', 'sha256:7330c78c5fc91223c600ead5a27b1b8b04f5d44fa99e7b2f572be6cf495877cd'],
     ['campaigns_enroll_journey', 'sha256:e10019171eeb45c34ece512085fc362e64e5f19c812f25e1b3f86faee4453ce9'],
     ['crm_log_activity', 'sha256:8b2d58dd55d90d2965a7b7cca570201995b3edb7c00ff16d4a6b4da0cafef307'],
+    ['crm_get_account_health', 'sha256:5c72ef7f1d4730736e4a089d6ee11b2778363fd56da876603b458c401c1b98a2'],
+    ['crm_upsert_deal', 'sha256:2f11b78193a0c4473c48ac30eb8ac24ce4e484b57ef78d5dd6b4c5ac655db088'],
     ['convert_get_visitor_funnel', 'sha256:ae28b9176e69017df08afca0c35db82487fd30a1d6da8fa1d9eb6585a8204afb'],
     ['subscriptions_get_contract_health', 'sha256:260171bf148e5e110a61eed33b2a55d5a0b2faab8310a8d68240500b84ddfaeb'],
     ['subscriptions_apply_retention_offer_if_unchanged', 'sha256:bd3af50284f109cf5810b3d969b73665279d7efb1789b345578d02a5d221edf2'],
@@ -601,7 +604,7 @@ test('new cross-estate actions carry bounded inputs, explicit side effects and d
   const health = registry.getQuery('crm.get_account_health')!;
   const state = { company_id: 'c1', owner_id: 'alice', health_status: 'at_risk', health_score: 41, tier: 'strategic', lifetime_value_cents: 1, open_deal_count: 0, open_task_count: 0, updated_at: '2026-01-01T12:00:00Z' };
   assert.ok(matchesJsonSchema(state, health.outputSchema));
-  for (const invalid of [{ health_score: 101 }, { health_status: 'unknown' }, { tier: 'vip' }, { updated_at: 'yesterday' }, { email: 'x' }]) {
+  for (const invalid of [{ company_id: '' }, { owner_id: '' }, { health_score: 101 }, { health_status: 'unknown' }, { tier: 'vip' }, { updated_at: 'yesterday' }, { email: 'x' }]) {
     assert.equal(matchesJsonSchema({ ...state, ...invalid }, health.outputSchema), false, JSON.stringify(invalid));
   }
   const negative = registry.getTriggerByEventName('negative_review_received')!;

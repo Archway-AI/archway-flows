@@ -2,7 +2,7 @@
   "schema": "archway.flows.definition.v1",
   "slug": "estate-convert-high-intent-crm-handoff",
   "title": "Hand a high-intent abandoned checkout to sales",
-  "description": "When a checkout session worth at least 25,000 cents is abandoned at checkout or payment, confirm the event's person key matches the named customer alongside a session and visitor. Wait one hour and refresh that session, experiment and CRM account. If the refreshed funnel matches the session, visitor and customer, the refreshed experiment matches that funnel, the funnel reports no conversion and a pre-purchase step (browse, cart, checkout or payment), intent is at least 7,500 basis points and the guardrail is healthy or warning, upsert a CRM deal and log the signal. Then refresh the Campaigns profile and enroll the customer in a recovery journey only if the profile matches, is subscribed, is not suppressed, has promotions unpaused and carries no suppression tags. Deal, activity and enrollment keys hash the customer and session so repeats write once without collisions. Blank or mismatched person keys exit before the wait.",
+  "description": "When a checkout session worth at least 25,000 cents is abandoned at checkout or payment, confirm the event's person key matches the named customer alongside a session and visitor. Wait one hour and refresh that session, experiment and CRM account. If the refreshed funnel matches the session, visitor and customer, the experiment matches, the funnel reports no conversion and a pre-purchase step, intent is at least 7,500 basis points, the guardrail is healthy or warning, and CRM company_id and owner_id are non-blank, upsert a CRM deal, verify a non-blank deal id and log the signal. Then refresh the Campaigns profile and enroll the customer only if subscribed, unsuppressed, unpaused and without suppression tags. Deal, activity and enrollment keys hash the customer and session so repeats write once without collisions. Blank or mismatched person keys exit before the wait.",
   "tenant": {
     "connectProfileSlug": "store-primary",
     "consentPolicy": {
@@ -193,7 +193,7 @@
       "id": "refresh_account",
       "type": "refresh_entity",
       "tool": "crm_get_account_health",
-      "schemaHash": "sha256:f8b59d0248e74f6ec780ee330c85051f1f244d7711def9a50a784e870cfa4c2e",
+      "schemaHash": "sha256:5c72ef7f1d4730736e4a089d6ee11b2778363fd56da876603b458c401c1b98a2",
       "sideEffects": "none",
       "args": {
         "account_ref": {
@@ -231,6 +231,18 @@
         }
       ],
       "keyField": "session_id"
+    },
+    {
+      "id": "validate_account_state",
+      "type": "code",
+      "language": "javascript",
+      "sideEffects": "none",
+      "code": "const a = input.account;\nconst ok = a !== null && typeof a === 'object' && !Array.isArray(a);\nconst nonEmpty = (v) => typeof v === 'string' && v.trim().length > 0;\nreturn { valid: ok && nonEmpty(a.company_id) && nonEmpty(a.owner_id) };",
+      "input": {
+        "account": {
+          "$expr": "steps.refresh_account.output"
+        }
+      }
     },
     {
       "id": "still_high_intent",
@@ -287,6 +299,36 @@
             "value": 7500
           },
           {
+            "op": "and",
+            "children": [
+              {
+                "op": "eq",
+                "path": "steps.validate_account_state.output.valid",
+                "value": true
+              },
+              {
+                "op": "starts_with",
+                "path": "steps.refresh_account.output.company_id",
+                "value": ""
+              },
+              {
+                "op": "neq",
+                "path": "steps.refresh_account.output.company_id",
+                "value": ""
+              },
+              {
+                "op": "starts_with",
+                "path": "steps.refresh_account.output.owner_id",
+                "value": ""
+              },
+              {
+                "op": "neq",
+                "path": "steps.refresh_account.output.owner_id",
+                "value": ""
+              }
+            ]
+          },
+          {
             "op": "or",
             "children": [
               {
@@ -308,7 +350,7 @@
       "id": "upsert_deal",
       "type": "connect_tool",
       "tool": "crm_upsert_deal",
-      "schemaHash": "sha256:0bc5a43a348b97a397c80b74cb83a4d17c6ecbe445bd58b8417d1bad5da1ae0a",
+      "schemaHash": "sha256:2f11b78193a0c4473c48ac30eb8ac24ce4e484b57ef78d5dd6b4c5ac655db088",
       "sideEffects": "idempotent",
       "args": {
         "external_id": {
@@ -334,6 +376,54 @@
       },
       "idempotencyKey": {
         "$expr": "steps.validate_identity.output.deal_key"
+      }
+    },
+    {
+      "id": "validate_deal_result",
+      "type": "code",
+      "language": "javascript",
+      "sideEffects": "none",
+      "code": "const res = input.result;\nconst okObj = res !== null && typeof res === 'object' && !Array.isArray(res);\nconst dealId = okObj && typeof res.id === 'string' && res.id.trim().length > 0 ? res.id : '';\nreturn { valid: dealId !== '', deal_id: dealId };",
+      "input": {
+        "result": {
+          "$expr": "steps.upsert_deal.output"
+        }
+      }
+    },
+    {
+      "id": "deal_was_upserted",
+      "type": "branch",
+      "condition": {
+        "op": "and",
+        "children": [
+          {
+            "op": "eq",
+            "path": "steps.validate_deal_result.output.valid",
+            "value": true
+          },
+          {
+            "op": "exists",
+            "path": "steps.upsert_deal.output.id",
+            "value": true
+          },
+          {
+            "op": "starts_with",
+            "path": "steps.upsert_deal.output.id",
+            "value": ""
+          },
+          {
+            "op": "neq",
+            "path": "steps.upsert_deal.output.id",
+            "value": ""
+          }
+        ]
+      }
+    },
+    {
+      "id": "skipped_invalid_deal",
+      "type": "transform",
+      "output": {
+        "reason": "skipped-invalid-deal"
       }
     },
     {
@@ -523,6 +613,11 @@
     {
       "from": "compare_session",
       "port": "out",
+      "to": "validate_account_state"
+    },
+    {
+      "from": "validate_account_state",
+      "port": "out",
       "to": "still_high_intent"
     },
     {
@@ -533,7 +628,22 @@
     {
       "from": "upsert_deal",
       "port": "out",
+      "to": "validate_deal_result"
+    },
+    {
+      "from": "validate_deal_result",
+      "port": "out",
+      "to": "deal_was_upserted"
+    },
+    {
+      "from": "deal_was_upserted",
+      "port": "true",
       "to": "log_intent_signal"
+    },
+    {
+      "from": "deal_was_upserted",
+      "port": "false",
+      "to": "skipped_invalid_deal"
     },
     {
       "from": "log_intent_signal",
@@ -620,9 +730,16 @@
       "open_task_count": 0,
       "updated_at": "2026-01-01T13:00:02Z"
     },
+    "validate_account_state": {
+      "valid": true
+    },
     "upsert_deal": {
       "id": "deal_9203",
       "action": "created"
+    },
+    "validate_deal_result": {
+      "valid": true,
+      "deal_id": "deal_9203"
     },
     "refresh_marketing_profile": {
       "profile_id": "customer:customer_555",
@@ -672,36 +789,52 @@
         "x": 2560,
         "y": 200
       },
-      "still_high_intent": {
+      "validate_account_state": {
         "x": 2880,
         "y": 200
       },
-      "upsert_deal": {
+      "still_high_intent": {
         "x": 3200,
         "y": 200
       },
-      "log_intent_signal": {
+      "upsert_deal": {
         "x": 3520,
         "y": 200
       },
-      "refresh_marketing_profile": {
+      "validate_deal_result": {
         "x": 3840,
         "y": 200
       },
-      "compare_marketing_profile": {
+      "deal_was_upserted": {
         "x": 4160,
         "y": 200
       },
-      "marketing_eligible": {
+      "skipped_invalid_deal": {
+        "x": 4160,
+        "y": 400
+      },
+      "log_intent_signal": {
         "x": 4480,
         "y": 200
       },
-      "enroll_followup": {
+      "refresh_marketing_profile": {
         "x": 4800,
         "y": 200
       },
+      "compare_marketing_profile": {
+        "x": 5120,
+        "y": 200
+      },
+      "marketing_eligible": {
+        "x": 5440,
+        "y": 200
+      },
+      "enroll_followup": {
+        "x": 5760,
+        "y": 200
+      },
       "skipped_marketing_ineligible": {
-        "x": 4800,
+        "x": 5760,
         "y": 400
       },
       "skipped_invalid_identity": {
