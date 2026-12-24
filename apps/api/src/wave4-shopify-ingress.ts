@@ -103,17 +103,27 @@ export function stripRawCredentials(value: unknown, depth = 0): unknown {
   return out;
 }
 
+const TRUNCATED = '[truncated]';
+
 export function scrubEventPayload(value: unknown, depth = 0, insidePii = false): unknown {
   if (depth > 10) return '[truncated]';
   if (typeof value === 'string') {
     if (insidePii || EMAIL_LIKE.test(value) || scanRawSecrets(value).length > 0) return REDACTED;
-    return value.length > 512 ? `${value.slice(0, 512)}…` : value;
+    return value.length > 512 ? `${value.slice(0, 512)}${TRUNCATED}` : value;
   }
-  if (Array.isArray(value)) return value.slice(0, 25).map(item => scrubEventPayload(item, depth + 1, insidePii));
+  if (Array.isArray(value)) {
+    const kept = value.slice(0, 25).map(item => scrubEventPayload(item, depth + 1, insidePii));
+    return value.length > 25 ? [...kept, TRUNCATED] : kept;
+  }
   if (!isObject(value)) return value;
   const out: JsonObject = {};
-  for (const [key, child] of Object.entries(value).slice(0, 100)) {
-    if (key === '__proto__' || key === 'constructor' || key === 'prototype' || isCredentialKey(key)) continue;
+  const entries = Object.entries(value);
+  for (const [key, child] of entries.slice(0, 100)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+    if (isCredentialKey(key)) {
+      out[key] = REDACTED;
+      continue;
+    }
     const norm = normalizeKey(key);
     if (insidePii && SAFE_CONTAINER_LEAVES.has(norm) && !isObject(child) && !Array.isArray(child)) {
       out[key] = typeof child === 'string' && EMAIL_LIKE.test(child) ? REDACTED : child;
@@ -125,6 +135,7 @@ export function scrubEventPayload(value: unknown, depth = 0, insidePii = false):
       out[key] = scrubEventPayload(child, depth + 1, insidePii || PII_CONTAINERS.has(norm));
     }
   }
+  if (entries.length > 100) out.__archwayTruncated = TRUNCATED;
   return out;
 }
 

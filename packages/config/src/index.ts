@@ -3,6 +3,7 @@ export * from './secret-scanner.js';
 export * from './filter.js';
 export * from './kernel-expr.js';
 export * from './webhook-providers.js';
+export * from './account-requirements.js';
 export * from './n8n-import.js';
 export * from './shopify-flow-import.js';
 export * from './validator.js';

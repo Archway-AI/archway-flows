@@ -1282,3 +1282,22 @@ test('scrubEventPayload preserves non-personal order numbers like #1042 while re
   const plainName = scrubEventPayload({ name: 'Ada Lovelace' }) as Record<string, unknown>;
   assert.equal(plainName.name, '[redacted]');
 });
+
+test('scrubEventPayload leaves an explicit marker for every credential key, long text and long list it cuts', () => {
+  const scrubbed = scrubEventPayload({
+    checkout_token: 'tok_live_value',
+    note_attributes: [],
+    long_text: 'x'.repeat(600),
+    items: Array.from({ length: 30 }, (_, index) => ({ sku: `sku_${index}` })),
+    wide: Object.fromEntries(Array.from({ length: 120 }, (_, index) => [`field_${index}`, index])),
+  }) as Record<string, unknown>;
+  assert.equal(scrubbed.checkout_token, '[redacted]');
+  assert.equal(typeof scrubbed.long_text, 'string');
+  assert.ok((scrubbed.long_text as string).endsWith('[truncated]'));
+  const items = scrubbed.items as unknown[];
+  assert.equal(items.length, 26);
+  assert.equal(items[25], '[truncated]');
+  assert.equal((scrubbed.wide as Record<string, unknown>).__archwayTruncated, '[truncated]');
+  const short = scrubEventPayload({ items: [{ sku: 'a' }], text: 'short' }) as Record<string, unknown>;
+  assert.deepEqual(short, { items: [{ sku: 'a' }], text: 'short' });
+});

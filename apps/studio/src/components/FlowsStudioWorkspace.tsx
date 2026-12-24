@@ -30,6 +30,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { getDefaultWave5cClient, type ConnectedAccount } from '../lib/wave5c-api';
 import { ensureBrowserBuffer } from '../lib/browser-shims/ensure-buffer';
 import {
   derivePendingCodeInputErrors,
@@ -543,12 +544,29 @@ export function FlowsStudioWorkspace({
     [manifests],
   );
 
+  const [connectedAccounts, setConnectedAccounts] = useState<readonly ConnectedAccount[] | null>(null);
+  useEffect(() => {
+    if (importModalOpen) return;
+    let active = true;
+    getDefaultWave5cClient()
+      .fetchConnectedAccounts()
+      .then(result => {
+        if (active) setConnectedAccounts(result.status === 'ok' ? result.accounts : null);
+      })
+      .catch(() => {
+        if (active) setConnectedAccounts(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [importModalOpen]);
+
   const validation = useMemo(
     () =>
       liveConnectAvailable
-        ? validateStudioFlow(flow, liveConnectTools, { liveOnly: true })
-        : validateStudioFlow(flow, effectiveConnectTools),
-    [flow, liveConnectAvailable, liveConnectTools, effectiveConnectTools],
+        ? validateStudioFlow(flow, liveConnectTools, { liveOnly: true, connectedAccounts })
+        : validateStudioFlow(flow, effectiveConnectTools, { connectedAccounts }),
+    [flow, liveConnectAvailable, liveConnectTools, effectiveConnectTools, connectedAccounts],
   );
 
   const pendingInspectorErrors = useMemo(

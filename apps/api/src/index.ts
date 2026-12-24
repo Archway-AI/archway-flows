@@ -124,7 +124,7 @@ import {
 import { TenantRateLimiter } from './rate-limit.js';
 import { REPLAY_SEEDS_NAMESPACE, WAVE4_RESERVED_NAMESPACES, replayWorkflowPrefix, type Wave4Context } from './wave4-context.js';
 import { claimReentry, registerWave4AnalyticsRoutes, releaseReentry } from './wave4-analytics.js';
-import { registerWave4ConnectBindingRoutes } from './wave4-connect-bindings.js';
+import { findPublishAccountFindings, registerWave4ConnectBindingRoutes } from './wave4-connect-bindings.js';
 import { GDPR_RUN_REDACTED_OUTPUT, isGdprRedactedRun, registerWave4ShopifyRoutes } from './wave4-shopify-ingress.js';
 import { EMAIL_INGRESS_MAX_BODY_BYTES, WAVE4_BLOB_UPLOAD_MAX_BYTES, registerWave4BlobAndEmailRoutes } from './wave4-blobs-email.js';
 import { registerWave4RunOpsRoutes } from './wave4-run-ops.js';
@@ -7806,6 +7806,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         if (secrets.length) return { findings: { ok: false, findings: secrets.map((finding) => ({ ...finding, severity: 'error', rule: 'R10_NO_RAW_SECRETS' })) } };
         const findings = publishValidator.validateFlow(version.definition_json);
         if (!findings.ok) return { findings };
+        const accountFindings = await findPublishAccountFindings(client, version.definition_json);
+        if (accountFindings.length > 0) return { findings: { ok: false, findings: accountFindings } };
         const pubSubflowCheck = validateExternalSubflows(publishValidator, pubSubflows);
         if (!pubSubflowCheck.ok) return { findings: { ok: false, findings: pubSubflowCheck.findings } };
         const errorFlow = await resolveErrorFlowId(client, flow.rows[0].slug, version.definition_json);

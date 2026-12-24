@@ -1,0 +1,322 @@
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it } from 'vitest';
+import type { N8nCredentialMapping } from '@archwayai/flows-config';
+import { CredentialMappingChecklist, ImportReachList } from '../../components/ImportFlowModal';
+import { runCodePreviewGuarded, tokenizeCode } from '../code-editor-utils';
+import {
+  applyHiddenOverrides,
+  evaluateTestCondition,
+  formatTestValue,
+  isHiddenValue,
+  maskHiddenValues,
+  withHiddenOverride,
+  NO_HIDDEN_OVERRIDES,
+} from '../hidden-test-values';
+import {
+  applyImportAccounts,
+  chooseImportAccount,
+  describeImportIssue,
+  findStepsNeedingAccount,
+  fittingAccounts,
+  groupImportAccountNeeds,
+  plainImportText,
+  resolveImportAccounts,
+  seedImportAccountDrafts,
+  summarizeImportReach,
+} from '../import-flow';
+import type { StudioFlow } from '../types';
+import { validateStudioFlow } from '../validation';
+import type { ConnectedAccount } from '../wave5c-api';
+
+const noop = () => undefined;
+
+const account = (profileSlug: string, displayName: string, extra: Partial<ConnectedAccount> = {}): ConnectedAccount => ({
+  profileSlug,
+  displayName,
+  url: `https://${profileSlug}.example.com/mcp`,
+  authKind: 'header_ref',
+  credentialRef: `connect:${profileSlug}/real_key`,
+  enabled: true,
+  status: 'connected',
+  ...extra,
+});
+
+const mapping = (id: string, credentialType: string, credentialName: string, profile: string, extra: Partial<N8nCredentialMapping> = {}): N8nCredentialMapping => ({
+  id,
+  n8nNodeId: id,
+  n8nNodeName: `Step ${id}`,
+  n8nNodeType: 'n8n-nodes-base.httpRequest',
+  credentialType,
+  credentialName,
+  suggestedConnectProfile: profile,
+  suggestedCredentialRef: `connect:${profile}/file_key_${id}`,
+  targetFlowNodeId: `node_${id}`,
+  required: true,
+  resolved: false,
+  ...extra,
+});
+
+const checklist = (state: ReturnType<typeof resolveImportAccounts>, accounts: readonly ConnectedAccount[]) =>
+  renderToStaticMarkup(
+    <CredentialMappingChecklist
+      rows={state.rows}
+      developerRows={state.developerRows}
+      accountsState={{ phase: 'ok', accounts }}
+      connectionsHref="https://console.example.com/connect"
+      blockingError={state.blockingError}
+      onChooseAccount={noop}
+      onDeveloperChange={noop}
+    />,
+  );
+
+describe('Review 43 imports: accounts', () => {
+  const two = [
+    mapping('a', 'klaviyoApi', 'Shop Klaviyo', 'klaviyo', { resolved: true }),
+    mapping('b', 'zendeskApi', 'Support Zendesk', 'zendesk', { resolved: true }),
+  ];
+
+  it('gives every credential its own row and never joins two services', () => {
+    const needs = groupImportAccountNeeds(two);
+    expect(needs.map(need => need.serviceLabel)).toEqual(['Klaviyo', 'Zendesk']);
+    expect(needs.map(need => need.steps.map(step => step.title))).toEqual([['Step a'], ['Step b']]);
+    const accounts = [account('klaviyo', 'Klaviyo', { status: 'unauthorized' })];
+    const state = resolveImportAccounts(two, accounts, seedImportAccountDrafts(two, accounts));
+    expect(state.rows).toHaveLength(2);
+    expect(state.rows.map(row => row.chosen)).toEqual(['klaviyo', '']);
+    expect(state.rows.every(row => !row.connected)).toBe(true);
+    expect(state.stepsNeedingAccount.map(step => step.title)).toEqual(['Step a', 'Step b']);
+  });
+
+  it('writes Connected only for a connected account and otherwise says Needs a new sign-in with the Connections link', () => {
+    const expired = [account('klaviyo', 'Klaviyo', { status: 'unauthorized' }), account('zendesk', 'Zendesk')];
+    const html = checklist(resolveImportAccounts(two, expired, seedImportAccountDrafts(two, expired)), expired);
+    expect(html).toContain('Needs a new sign-in');
+    expect(html).toContain('href="https://console.example.com/connect"');
+    expect(html).toContain('1 of 2 connected');
+    expect(html.match(/>Connected</g)).toHaveLength(1);
+    const healthy = [account('klaviyo', 'Klaviyo'), account('zendesk', 'Zendesk')];
+    const ok = checklist(resolveImportAccounts(two, healthy, seedImportAccountDrafts(two, healthy)), healthy);
+    expect(ok).toContain('2 of 2 connected');
+    expect(ok).not.toContain('Needs a new sign-in');
+  });
+
+  it('matches an account only on its whole name, never on a part of a name or an address', () => {
+    const generic = [mapping('c', 'httpHeaderAuth', 'com', 'com')];
+    const [need] = groupImportAccountNeeds(generic);
+    const lookalikes = [
+      account('example-site', 'example.com', { url: 'https://example.com/mcp' }),
+      account('comms', 'Comms'),
+      account('klaviyo-eu', 'Klaviyo EU'),
+    ];
+    expect(fittingAccounts(need!, lookalikes)).toEqual([]);
+    const exact = [account('com', 'com')];
+    expect(fittingAccounts(need!, exact).map(item => item.profileSlug)).toEqual(['com']);
+    const klaviyo = groupImportAccountNeeds([two[0]!])[0]!;
+    expect(fittingAccounts(klaviyo, lookalikes)).toEqual([]);
+    expect(fittingAccounts(klaviyo, [account('klaviyo', 'Klaviyo')]).map(item => item.profileSlug)).toEqual(['klaviyo']);
+  });
+
+  it('uses the chosen account\'s own reference and not a key made from the file', () => {
+    const accounts = [account('klaviyo', 'Klaviyo')];
+    const [need] = groupImportAccountNeeds([two[0]!]);
+    const drafts = chooseImportAccount({}, need!, two, accounts[0]!);
+    expect(drafts.a).toEqual({ id: 'a', connectProfile: 'klaviyo', credentialRef: 'connect:klaviyo/real_key' });
+    const state = resolveImportAccounts(two, accounts, { ...seedImportAccountDrafts(two, accounts), ...drafts });
+    expect(state.rows[0]!.connected).toBe(true);
+    const fabricated = { ...drafts, a: { id: 'a', connectProfile: 'klaviyo', credentialRef: 'connect:klaviyo/file_key_a' } };
+    expect(resolveImportAccounts(two, accounts, fabricated).rows[0]!.chosen).toBe('');
+    const withoutRef = [account('klaviyo', 'Klaviyo', { credentialRef: undefined })];
+    expect(fittingAccounts(need!, withoutRef)).toEqual([]);
+  });
+
+  it('keeps the account step list for Check and Publish in step with what the window promises', () => {
+    const definition = {
+      nodes: [
+        { id: 'node_a', title: 'Send to Klaviyo', headers: { Authorization: { $secretRef: 'connect:klaviyo/real_key' } } },
+        { id: 'node_b', title: 'Send to Zendesk', headers: { Authorization: { $secretRef: 'connect:zendesk/real_key' } } },
+        { id: 'node_c', title: 'Plain step' },
+      ],
+    };
+    const accounts = [account('klaviyo', 'Klaviyo'), account('zendesk', 'Zendesk', { status: 'unauthorized' })];
+    expect(findStepsNeedingAccount(definition as unknown as StudioFlow, accounts).map(step => step.title)).toEqual(['Send to Zendesk']);
+    expect(findStepsNeedingAccount(definition as unknown as StudioFlow, [])).toHaveLength(2);
+    const applied = applyImportAccounts(
+      definition as unknown as StudioFlow,
+      [],
+      accounts,
+      {},
+    );
+    expect(applied.ok).toBe(true);
+  });
+});
+
+describe('Review 43 Check: a step without a connected account', () => {
+  const flow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'sync',
+    title: 'Sync',
+    trigger: { id: 'start', type: 'manual', title: 'Start' },
+    nodes: [
+      { id: 'send', type: 'noop', title: 'Send', config: { headers: { Authorization: { $secretRef: 'connect:klaviyo/real_key' } } } },
+    ],
+    edges: [{ from: 'start', to: 'send' }],
+  } as unknown as StudioFlow;
+
+  it('lists the step under Must fix and stops publishing, but only when the accounts are known', () => {
+    const unknown = validateStudioFlow(flow, undefined, { connectedAccounts: null });
+    expect(unknown.findings.some(finding => finding.rule === 'ACCOUNT_REQUIRED')).toBe(false);
+    const missing = validateStudioFlow(flow, undefined, { connectedAccounts: [] });
+    const finding = missing.findings.find(item => item.rule === 'ACCOUNT_REQUIRED');
+    expect(finding).toMatchObject({ severity: 'error', message: 'This step needs a connected account.', path: '$.nodes.0' });
+    expect(missing.ok).toBe(false);
+    expect(missing.findingsByNode.get('send')?.some(item => item.rule === 'ACCOUNT_REQUIRED')).toBe(true);
+    const expired = validateStudioFlow(flow, undefined, { connectedAccounts: [{ profileSlug: 'klaviyo', enabled: true, status: 'unauthorized' }] });
+    expect(expired.findings.some(item => item.rule === 'ACCOUNT_REQUIRED')).toBe(true);
+    const connected = validateStudioFlow(flow, undefined, { connectedAccounts: [{ profileSlug: 'klaviyo', enabled: true, status: 'connected' }] });
+    expect(connected.findings.some(item => item.rule === 'ACCOUNT_REQUIRED')).toBe(false);
+  });
+});
+
+describe('Review 43 imports: where data goes and plain words', () => {
+  const definition = {
+    nodes: [
+      { id: 'post', type: 'http_request', title: 'Tell the CRM', url: 'https://hooks.partner.example/orders?x=1' },
+      { id: 'again', type: 'http_request', title: 'Tell the CRM again', url: 'https://hooks.partner.example/other' },
+      { id: 'inside', type: 'http_request', title: 'Call Archway', url: 'https://api.archwayai.com/v1/x' },
+      { id: 'dynamic', type: 'http_request', title: 'Built address', url: { $expr: 'trigger.url' } },
+      { id: 'js', type: 'code', title: 'Tidy the order', language: 'javascript', code: 'return input;' },
+      { id: 'wasm', type: 'code', title: 'Compiled', wasmBase64: 'AA==' },
+      { id: 'shell', type: 'cli', title: 'Run the exporter' },
+      { id: 'noop', type: 'noop', title: 'Nothing' },
+    ],
+  };
+
+  it('names each outside host once and each step that holds code', () => {
+    const reach = summarizeImportReach(definition);
+    expect(reach.hosts).toEqual(['hooks.partner.example']);
+    expect(reach.openDestinations).toEqual(['Built address']);
+    expect(reach.codeSteps).toEqual(['Tidy the order', 'Run the exporter']);
+    expect(summarizeImportReach(null)).toEqual({ hosts: [], openDestinations: [], codeSteps: [] });
+    const html = renderToStaticMarkup(<ImportReachList reach={reach} />);
+    expect(html).toContain('Sends data to hooks.partner.example');
+    expect(html).toContain('Contains code: Tidy the order');
+    expect(html).toContain('Contains code: Run the exporter');
+    expect(renderToStaticMarkup(<ImportReachList reach={summarizeImportReach({ nodes: [] })} />)).toBe('');
+  });
+
+  it('turns technical messages into plain ones', () => {
+    expect(describeImportIssue({ code: 'INVALID_JSON', message: 'Unexpected token } in JSON at position 4' }, 'error')).toBe('This file could not be read. Check that you copied all of it.');
+    expect(describeImportIssue({ code: 'SOME_NEW_CODE', message: 'Imported as a noop placeholder using $secretRef' }, 'warning')).toBe('Part of this file needs a look before you publish.');
+    expect(describeImportIssue({ code: 'SOME_NEW_CODE', message: 'The Slack step has no channel.' }, 'warning')).toBe('The Slack step has no channel.');
+    expect(plainImportText('2 nodes mapped', 'Fallback')).toBe('Fallback');
+    expect(plainImportText('Left empty on purpose.', 'Fallback')).toBe('Left empty on purpose.');
+  });
+});
+
+describe('Review 43 hidden values', () => {
+  const tags = { op: 'contains', path: 'customer.tags', value: 'vip' };
+
+  it('cannot tell when a hidden mark sits inside a text, an object or a cut list', () => {
+    expect(isHiddenValue('Hello [redacted]')).toBe(true);
+    expect(isHiddenValue('long text…[truncated]')).toBe(true);
+    expect(isHiddenValue({ a: { b: ['x', '[redacted]'] } })).toBe(true);
+    expect(isHiddenValue({ items: [1, 2], __archwayTruncated: '[truncated]' })).toBe(true);
+    expect(isHiddenValue({ id: 5, tags: ['a'] })).toBe(false);
+    expect(evaluateTestCondition({ op: 'eq', path: 'greeting', value: 'Hello Ada' }, { greeting: 'Hello [redacted]' }).status).toBe('cant_tell');
+    expect(evaluateTestCondition({ op: 'exists', path: 'customer', value: true }, { customer: { id: 1, email: '[redacted]' } }).status).toBe('cant_tell');
+    expect(evaluateTestCondition({ op: 'exists', path: 'customer.id', value: true }, { customer: { id: 1, email: '[redacted]' } })).toEqual({ status: 'decided', value: true });
+    expect(evaluateTestCondition({ op: 'any', path: 'items', where: { op: 'eq', path: 'sku', value: 'z' } }, { items: [{ sku: 'a' }, '[truncated]'] }).status).toBe('cant_tell');
+    expect(evaluateTestCondition({ op: 'any', path: 'items', where: { op: 'eq', path: 'sku', value: 'a' } }, { items: [{ sku: 'a' }] })).toEqual({ status: 'decided', value: true });
+    expect(evaluateTestCondition({ op: 'exists', path: 'wide.field_150', value: true }, { wide: { field_1: 1, __archwayTruncated: '[truncated]' } }).status).toBe('cant_tell');
+    expect(evaluateTestCondition({ op: 'exists', path: 'checkout_token', value: true }, { checkout_token: '[redacted]' }).status).toBe('cant_tell');
+  });
+
+  it('checks a formula that reads a whole object holding hidden keys', () => {
+    const trigger = { customer: { id: 1, tags: '[redacted]' }, order_number: 1042 };
+    expect(evaluateTestCondition({ $expr: 'jsonLength(trigger.customer) > 1' }, { trigger }).status).toBe('cant_tell');
+    expect(evaluateTestCondition({ $expr: 'trigger.order_number > 1000' }, { trigger })).toEqual({ status: 'formula' });
+  });
+
+  it('shows Hidden and Cut short in place of the marks, inside texts too', () => {
+    expect(formatTestValue('Hello [redacted]')).toBe('Hello Hidden');
+    expect(formatTestValue('abc[truncated]')).toBe('abcCut short');
+    expect(maskHiddenValues({ list: ['[redacted]', 'x', '[truncated]'] })).toEqual({ list: ['Hidden', 'x', 'Cut short'] });
+  });
+
+  it('lets your own data fill fields inside lists', () => {
+    const data = { lines: [{ sku: 'a', name: '[redacted]' }, { sku: 'b', name: '[redacted]' }] };
+    const condition = { op: 'any', path: 'lines', where: { op: 'eq', path: 'name', value: 'Mug' } };
+    const blocked = evaluateTestCondition(condition, data);
+    if (blocked.status !== 'cant_tell') throw new Error('Expected cant_tell');
+    expect(blocked.hiddenPaths).toEqual(['lines.name']);
+    const overrides = withHiddenOverride(NO_HIDDEN_OVERRIDES, 'lines.name', 'Mug');
+    expect(evaluateTestCondition(condition, data, overrides)).toEqual({ status: 'decided', value: true });
+    expect(evaluateTestCondition({ op: 'all', path: 'lines', where: { op: 'eq', path: 'name', value: 'Cup' } }, data, overrides)).toEqual({ status: 'decided', value: false });
+    const filled = applyHiddenOverrides(data, overrides, condition);
+    expect(filled.lines.map(line => line.name)).toEqual(['Mug', 'Mug']);
+    expect(data.lines[0]!.name).toBe('[redacted]');
+  });
+
+  it('reads your own data in the type the condition compares with', () => {
+    const data = { customer: { orders_count: '[redacted]', tags: '[redacted]', vip: '[redacted]' } };
+    const bigger = { op: 'gt', path: 'customer.orders_count', value: 5 };
+    expect(evaluateTestCondition(bigger, data, withHiddenOverride(NO_HIDDEN_OVERRIDES, 'customer.orders_count', '7'))).toEqual({ status: 'decided', value: true });
+    expect(evaluateTestCondition(bigger, data, withHiddenOverride(NO_HIDDEN_OVERRIDES, 'customer.orders_count', '3'))).toEqual({ status: 'decided', value: false });
+    expect(evaluateTestCondition(bigger, data, withHiddenOverride(NO_HIDDEN_OVERRIDES, 'customer.orders_count', 'many'))).toEqual({ status: 'decided', value: false });
+    expect(evaluateTestCondition({ op: 'eq', path: 'customer.vip', value: true }, data, withHiddenOverride(NO_HIDDEN_OVERRIDES, 'customer.vip', 'true'))).toEqual({ status: 'decided', value: true });
+    expect(evaluateTestCondition({ op: 'in', path: 'customer.orders_count', values: [3, 7] }, data, withHiddenOverride(NO_HIDDEN_OVERRIDES, 'customer.orders_count', '7'))).toEqual({ status: 'decided', value: true });
+    expect(evaluateTestCondition(tags, data, withHiddenOverride(NO_HIDDEN_OVERRIDES, 'customer.tags', 'vip, wholesale'))).toEqual({ status: 'decided', value: true });
+    expect(evaluateTestCondition(tags, data, withHiddenOverride(NO_HIDDEN_OVERRIDES, 'customer.tags', ['wholesale']))).toEqual({ status: 'decided', value: false });
+  });
+
+  it('turns a typed list into a list when the hidden field is a list', () => {
+    const data = { customer: { tags: ['[redacted]'] } };
+    const result = (text: string) => evaluateTestCondition(tags, data, withHiddenOverride(NO_HIDDEN_OVERRIDES, 'customer.tags', text));
+    expect(result('vip, wholesale')).toEqual({ status: 'decided', value: true });
+    expect(result('vipers')).toEqual({ status: 'decided', value: false });
+    expect(applyHiddenOverrides(data, withHiddenOverride(NO_HIDDEN_OVERRIDES, 'customer.tags', '3, 4'), { op: 'contains', path: 'customer.tags', value: 3 }).customer.tags).toEqual([3, 4]);
+  });
+});
+
+describe('Review 43 code editor', () => {
+  it('never throws on deeply nested template text and falls back to plain text', () => {
+    const nested = `${'`${'.repeat(5000)}x${'}`'.repeat(5000)}`;
+    expect(nested.length).toBeGreaterThan(20000);
+    const tokens = tokenizeCode(nested);
+    expect(tokens).toEqual([{ kind: 'whitespace', text: nested, start: 0 }]);
+    expect(tokenizeCode('')).toEqual([]);
+    const shallow = tokenizeCode('const a = `x${1}y`;');
+    expect(shallow.some(token => token.kind === 'keyword')).toBe(true);
+  });
+
+  it('keeps the draft before a run and shows a message when TypeScript does not load', async () => {
+    const flushed: string[] = [];
+    const result = await runCodePreviewGuarded('const a: number = 1; return a;', 'typescript', {}, {
+      flush: source => flushed.push(source),
+      runner: async () => ({ ok: true, logs: [], returned: false, durationMs: 1, truncated: false }),
+      loadTypeScript: async () => {
+        throw new Error('chunk failed');
+      },
+    });
+    expect(flushed).toEqual(['const a: number = 1; return a;']);
+    expect(result).toEqual({
+      stage: 'unavailable',
+      ok: false,
+      error: 'The TypeScript part could not be loaded, so the preview could not run. Try again, or switch to JavaScript.',
+    });
+    const plain = await runCodePreviewGuarded('return 1;', 'javascript', {}, {
+      flush: source => flushed.push(source),
+      runner: async () => {
+        throw new Error('boom');
+      },
+    });
+    expect(plain).toMatchObject({ stage: 'unavailable', ok: false, error: 'This code could not be read, so the preview could not run.' });
+    expect(flushed).toHaveLength(2);
+  });
+
+  it('says the code is nested too deeply instead of showing nothing', async () => {
+    const nested = `export default () => ${'`${'.repeat(200)}1${'}`'.repeat(200)};`;
+    const result = await runCodePreviewGuarded(nested, 'javascript', {}, { flush: noop, runner: async () => ({ ok: true, logs: [], returned: false, durationMs: 1, truncated: false }) });
+    expect(result).toMatchObject({ stage: 'compile', ok: false, error: 'This code is nested too deeply to preview.' });
+  });
+});

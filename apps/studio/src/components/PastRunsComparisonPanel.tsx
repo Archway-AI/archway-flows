@@ -3,7 +3,6 @@
 import { GitFork, RotateCcw } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { formatLocalDateTime, type LocalTimeOptions } from '../lib/local-time';
-import { NO_RUNS_YET, PAST_RUNS_LABEL } from '../lib/test-data-menu';
 import {
   getDefaultWave5cClient,
   SHADOW_REPLAY_RUN_LIMIT,
@@ -22,6 +21,8 @@ export type PastRunsState =
   | { readonly phase: 'done'; readonly report: ShadowReplayReport }
   | { readonly phase: 'failed'; readonly message: string; readonly findings?: readonly Wave5cFinding[] };
 
+export const PAST_RUNS_LABEL = `The last ${SHADOW_REPLAY_RUN_LIMIT} runs`;
+export const NO_RUNS_YET = 'No runs yet';
 export const NOTHING_IS_SENT = 'Nothing is sent. Steps that would send or change something are skipped.';
 
 export interface PastRunsCounts {

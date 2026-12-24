@@ -1,7 +1,7 @@
 import { request as httpsRequest } from 'node:https';
 import type { PoolClient } from 'pg';
 import { withOrgTx } from '@archwayai/flows-db';
-import { isPublicHttpsUrl, isValidConnectSecretKey, scanRawSecrets, type ConnectBindingDescriptor } from '@archwayai/flows-config';
+import { findStepsNeedingConnectedAccount, isPublicHttpsUrl, isValidConnectSecretKey, scanRawSecrets, type ConnectBindingDescriptor } from '@archwayai/flows-config';
 import { parseAndValidateCallbackUrl, resolveAndAssertPublicAddresses, type CallbackDnsLookup } from './agent-callbacks.js';
 import { canAuthor, recordAuditEvent } from './governance.js';
 import { WorkflowBridgeError } from './starter-http.js';
@@ -114,6 +114,20 @@ async function listBindings(client: PoolClient): Promise<ConnectBindingDescripto
     const stored = parseStoredBinding(row.value_json);
     return stored ? [toDescriptor(row.key, stored)] : [];
   });
+}
+
+export async function findPublishAccountFindings(
+  client: PoolClient,
+  definition: { readonly nodes?: unknown; readonly ui?: unknown },
+): Promise<Array<{ rule: string; severity: 'error'; path: string; message: string }>> {
+  const bindings = await listBindings(client);
+  const connected = new Set(bindings.filter(binding => binding.enabled && binding.status === 'connected').map(binding => binding.profileSlug));
+  return findStepsNeedingConnectedAccount(definition, connected).map(step => ({
+    rule: 'ACCOUNT_REQUIRED',
+    severity: 'error' as const,
+    path: `$.nodes.${step.index}`,
+    message: 'This step needs a connected account.',
+  }));
 }
 
 async function writeBinding(client: PoolClient, orgId: string, profileSlug: string, binding: StoredConnectBinding): Promise<void> {

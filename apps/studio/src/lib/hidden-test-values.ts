@@ -3,7 +3,10 @@ import { evaluateFilter } from '@archwayai/flows-config';
 type Row = Record<string, unknown>;
 
 export const REDACTED_VALUE = '[redacted]';
+export const TRUNCATED_VALUE = '[truncated]';
+export const TRUNCATED_KEY = '__archwayTruncated';
 export const HIDDEN_LABEL = 'Hidden';
+export const CUT_SHORT_LABEL = 'Cut short';
 
 export type HiddenValueOverrides = Readonly<Record<string, unknown>>;
 export const NO_HIDDEN_OVERRIDES: HiddenValueOverrides = Object.freeze({});
@@ -46,13 +49,6 @@ export interface TestConditionStep {
   readonly labels?: unknown;
 }
 
-export interface TestResultRow {
-  readonly path: string;
-  readonly name: string;
-  readonly value: string;
-  readonly hidden: boolean;
-}
-
 const MAX_DEPTH = 64;
 const SEGMENT_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
 const FORBIDDEN_SEGMENTS = new Set(['__proto__', 'prototype', 'constructor']);
@@ -61,12 +57,34 @@ const WRAPPER_SEGMENTS = new Set(['trigger', 'properties', 'payload', 'event', '
 
 const isRow = (value: unknown): value is Row => typeof value === 'object' && value !== null && !Array.isArray(value);
 
+const MAX_SCAN_NODES = 20_000;
+
+function hasMarkerText(text: string): boolean {
+  return text.includes(REDACTED_VALUE) || text.includes(TRUNCATED_VALUE);
+}
+
+function scanForMarker(value: unknown, depth: number, budget: { left: number }): boolean {
+  budget.left -= 1;
+  if (budget.left < 0 || depth > MAX_DEPTH) return true;
+  if (typeof value === 'string') return hasMarkerText(value);
+  if (Array.isArray(value)) return value.some(item => scanForMarker(item, depth + 1, budget));
+  if (isRow(value)) {
+    if (Object.hasOwn(value, TRUNCATED_KEY)) return true;
+    return Object.values(value).some(child => scanForMarker(child, depth + 1, budget));
+  }
+  return false;
+}
+
 export function isHiddenValue(value: unknown): boolean {
-  return value === REDACTED_VALUE || (Array.isArray(value) && value.some(item => item === REDACTED_VALUE));
+  return scanForMarker(value, 0, { left: MAX_SCAN_NODES });
+}
+
+function maskText(text: string): string {
+  return text.split(REDACTED_VALUE).join(HIDDEN_LABEL).split(TRUNCATED_VALUE).join(CUT_SHORT_LABEL);
 }
 
 export function maskHiddenValues(value: unknown, depth = 0): unknown {
-  if (value === REDACTED_VALUE) return HIDDEN_LABEL;
+  if (typeof value === 'string') return hasMarkerText(value) ? maskText(value) : value;
   if (depth > MAX_DEPTH) return value;
   if (Array.isArray(value)) return value.map(item => maskHiddenValues(item, depth + 1));
   if (isRow(value)) return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, maskHiddenValues(child, depth + 1)]));
@@ -74,9 +92,8 @@ export function maskHiddenValues(value: unknown, depth = 0): unknown {
 }
 
 export function formatTestValue(value: unknown): string {
-  if (value === REDACTED_VALUE) return HIDDEN_LABEL;
+  if (typeof value === 'string') return maskText(value);
   if (value === null || value === undefined) return 'No value';
-  if (typeof value === 'string') return value;
   if (typeof value === 'number' || typeof value === 'boolean') return String(value);
   try {
     return JSON.stringify(maskHiddenValues(value));
@@ -105,23 +122,13 @@ export function friendlyFieldName(path: string): string {
   return `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
 }
 
-export function toTestResultRows(value: unknown): TestResultRow[] {
-  if (!isRow(value)) return [{ path: '', name: 'Value', value: formatTestValue(value), hidden: isHiddenValue(value) }];
-  return Object.entries(value).map(([key, child]) => ({
-    path: key,
-    name: friendlyFieldName(key),
-    value: Array.isArray(child) && child.every(item => item === REDACTED_VALUE) && child.length > 0 ? HIDDEN_LABEL : formatTestValue(child),
-    hidden: isHiddenValue(child),
-  }));
-}
-
 function lookup(data: unknown, path: string): { readonly hidden: boolean; readonly value: unknown } {
   const parts = splitPath(path);
   if (!parts) return { hidden: false, value: undefined };
   let current = data;
   for (const key of parts) {
-    if (current === REDACTED_VALUE) return { hidden: true, value: undefined };
-    if (!isRow(current) || !Object.hasOwn(current, key)) return { hidden: false, value: undefined };
+    if (!isRow(current)) return { hidden: typeof current === 'string' && hasMarkerText(current), value: undefined };
+    if (!Object.hasOwn(current, key)) return { hidden: Object.hasOwn(current, TRUNCATED_KEY), value: undefined };
     current = current[key];
   }
   return { hidden: isHiddenValue(current), value: current };
@@ -140,13 +147,17 @@ function collectHiddenReads(node: unknown, data: unknown, prefix: string, found:
   }
   if (typeof node.path !== 'string') return;
   const read = lookup(data, node.path);
-  if (read.hidden) {
-    found.add(`${prefix}${node.path}`);
+  if (op === 'any' || op === 'all' || op === 'none') {
+    const list = Array.isArray(read.value) ? read.value : null;
+    const unreadable = list === null ? read.hidden : list.some(item => typeof item === 'string' && hasMarkerText(item));
+    if (unreadable) {
+      found.add(`${prefix}${node.path}`);
+      return;
+    }
+    if (list) for (const item of list) collectHiddenReads(node.where, item, `${prefix}${node.path}.`, found, depth + 1);
     return;
   }
-  if ((op === 'any' || op === 'all' || op === 'none') && Array.isArray(read.value)) {
-    for (const item of read.value) collectHiddenReads(node.where, item, `${prefix}${node.path}.`, found, depth + 1);
-  }
+  if (read.hidden) found.add(`${prefix}${node.path}`);
 }
 
 function collectFormulaHiddenReads(formula: string, data: unknown, found: Set<string>): void {
@@ -172,17 +183,105 @@ export function describeHiddenFields(hiddenPaths: readonly string[]): { readonly
   return { fields, message: `Can't tell. ${joinFields(fields)} ${verbFor(fields)} hidden in test data.` };
 }
 
-function setPath(target: Row, parts: readonly string[], value: unknown): void {
-  let current = target;
-  for (const [index, key] of parts.entries()) {
-    if (index === parts.length - 1) {
-      current[key] = value;
-      return;
-    }
-    const next = current[key];
-    if (!isRow(next)) current[key] = {};
-    current = current[key] as Row;
+type ValueKind = 'number' | 'boolean' | 'string';
+
+function kindOfValue(value: unknown): ValueKind | null {
+  if (typeof value === 'number') return 'number';
+  if (typeof value === 'boolean') return 'boolean';
+  if (typeof value === 'string') return 'string';
+  return null;
+}
+
+function kindOfList(values: unknown): ValueKind | null {
+  if (!Array.isArray(values) || values.length === 0) return null;
+  const kinds = new Set(values.map(kindOfValue));
+  const [only] = kinds;
+  return kinds.size === 1 && only ? only : null;
+}
+
+interface PathExpectation {
+  readonly kind: ValueKind | null;
+  readonly list: boolean;
+}
+
+function collectExpectations(node: unknown, prefix: string, found: Map<string, PathExpectation>, depth: number): void {
+  if (!isRow(node) || depth > MAX_DEPTH) return;
+  const op = node.op;
+  if (op === 'and' || op === 'or') {
+    if (Array.isArray(node.children)) for (const child of node.children) collectExpectations(child, prefix, found, depth + 1);
+    return;
   }
+  if (op === 'not') {
+    collectExpectations(node.child, prefix, found, depth + 1);
+    return;
+  }
+  if (typeof node.path !== 'string') return;
+  if (op === 'any' || op === 'all' || op === 'none') {
+    collectExpectations(node.where, `${prefix}${node.path}.`, found, depth + 1);
+    return;
+  }
+  const full = `${prefix}${node.path}`;
+  if (found.has(full)) return;
+  if (op === 'in' || op === 'not_in') {
+    found.set(full, { kind: kindOfList(Object.hasOwn(node, 'values') ? node.values : node.value), list: false });
+  } else if (op === 'contains') {
+    found.set(full, { kind: kindOfValue(node.value), list: true });
+  } else if (op === 'starts_with' || op === 'ends_with') {
+    found.set(full, { kind: 'string', list: false });
+  } else if (op === 'exists') {
+    found.set(full, { kind: 'string', list: false });
+  } else {
+    found.set(full, { kind: kindOfValue(node.value), list: false });
+  }
+}
+
+function coerceScalar(text: string, kind: ValueKind | null): unknown {
+  const trimmed = text.trim();
+  if (kind === 'number') {
+    const parsed = Number(trimmed);
+    return trimmed !== '' && Number.isFinite(parsed) ? parsed : text;
+  }
+  if (kind === 'boolean') {
+    const lowered = trimmed.toLowerCase();
+    if (lowered === 'true' || lowered === 'yes') return true;
+    if (lowered === 'false' || lowered === 'no') return false;
+  }
+  return text;
+}
+
+function coerceOverride(value: unknown, expectation: PathExpectation | undefined, original: unknown): unknown {
+  if (typeof value !== 'string' || !expectation) return value;
+  if (expectation.list && Array.isArray(original)) {
+    return value
+      .split(/[,\n]/)
+      .map(item => item.trim())
+      .filter(item => item !== '')
+      .map(item => coerceScalar(item, expectation.kind));
+  }
+  return coerceScalar(value, expectation.kind);
+}
+
+function assignHidden(
+  current: unknown,
+  parts: readonly string[],
+  index: number,
+  produce: (original: unknown) => unknown,
+  depth: number,
+): void {
+  if (depth > MAX_DEPTH) return;
+  if (Array.isArray(current)) {
+    for (const item of current) assignHidden(item, parts, index, produce, depth + 1);
+    return;
+  }
+  if (!isRow(current)) return;
+  const key = parts[index]!;
+  if (index === parts.length - 1) {
+    if (Object.hasOwn(current, key) ? isHiddenValue(current[key]) : Object.hasOwn(current, TRUNCATED_KEY)) {
+      current[key] = produce(current[key]);
+    }
+    return;
+  }
+  if (Object.hasOwn(current, key)) assignHidden(current[key], parts, index + 1, produce, depth + 1);
 }
 
 export function withHiddenOverride(overrides: HiddenValueOverrides, path: string, value: unknown): HiddenValueOverrides {
@@ -195,15 +294,29 @@ export function withoutHiddenOverride(overrides: HiddenValueOverrides, path: str
   return Object.freeze(Object.fromEntries(Object.entries(overrides).filter(([key]) => key !== path)));
 }
 
-export function applyHiddenOverrides<T>(data: T, overrides: HiddenValueOverrides = NO_HIDDEN_OVERRIDES): T {
-  const entries = Object.entries(overrides).filter(([path]) => lookup(data, path).hidden);
+export function applyHiddenOverrides<T>(data: T, overrides: HiddenValueOverrides = NO_HIDDEN_OVERRIDES, condition?: unknown): T {
+  const entries = Object.entries(overrides);
   if (entries.length === 0 || !isRow(data)) return data;
+  const expectations = new Map<string, PathExpectation>();
+  if (condition !== undefined && !(isRow(condition) && typeof condition.$expr === 'string')) collectExpectations(condition, '', expectations, 0);
   const copy = structuredClone(data) as Row;
+  let changed = false;
   for (const [path, value] of entries) {
     const parts = splitPath(path);
-    if (parts) setPath(copy, parts, structuredClone(value));
+    if (!parts) continue;
+    const expectation = expectations.get(path);
+    assignHidden(
+      copy,
+      parts,
+      0,
+      original => {
+        changed = true;
+        return coerceOverride(structuredClone(value), expectation, original);
+      },
+      0,
+    );
   }
-  return copy as T;
+  return changed ? (copy as T) : data;
 }
 
 export function evaluateTestCondition(
@@ -211,7 +324,7 @@ export function evaluateTestCondition(
   data: unknown,
   overrides: HiddenValueOverrides = NO_HIDDEN_OVERRIDES,
 ): TestConditionResult {
-  const filled = applyHiddenOverrides(data, overrides);
+  const filled = applyHiddenOverrides(data, overrides, condition);
   const found = new Set<string>();
   const formula = isRow(condition) && typeof condition.$expr === 'string' ? condition.$expr : undefined;
   if (formula !== undefined) collectFormulaHiddenReads(formula, filled, found);

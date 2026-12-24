@@ -1,4 +1,5 @@
 import {
+  findStepsNeedingConnectedAccount,
   parseKernelExpr,
   validateFlowDefinition,
   validateKernelFilter,
@@ -270,10 +271,26 @@ function collectKernelParityFindings(flow: StudioFlow): FlowValidationFinding[] 
   return extra;
 }
 
+export interface StudioAccountStatus {
+  readonly profileSlug: string;
+  readonly enabled: boolean;
+  readonly status: string;
+}
+
+function collectAccountFindings(flow: StudioFlow, accounts: readonly StudioAccountStatus[]): FlowValidationFinding[] {
+  const connected = new Set(accounts.filter(account => account.enabled && account.status === 'connected').map(account => account.profileSlug));
+  return findStepsNeedingConnectedAccount(flow, connected).map(step => ({
+    rule: 'ACCOUNT_REQUIRED',
+    severity: 'error',
+    path: `$.nodes.${step.index}`,
+    message: 'This step needs a connected account.',
+  }));
+}
+
 export function validateStudioFlow(
   flow: StudioFlow,
   connectTools?: readonly PinnedConnectToolDescriptor[],
-  options?: { readonly liveOnly?: boolean },
+  options?: { readonly liveOnly?: boolean; readonly connectedAccounts?: readonly StudioAccountStatus[] | null },
 ): ValidationSummary {
   const result = validateFlowDefinition(flow, {
     strict: true,
@@ -282,6 +299,15 @@ export function validateStudioFlow(
   });
   const seen = new Set(result.findings.map(f => `${f.rule}:${f.path}:${f.message}`));
   const merged: FlowValidationFinding[] = [...result.findings];
+  if (options?.connectedAccounts) {
+    for (const finding of collectAccountFindings(flow, options.connectedAccounts)) {
+      const key = `${finding.rule}:${finding.path}:${finding.message}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        merged.push(finding);
+      }
+    }
+  }
   for (const finding of collectKernelParityFindings(flow)) {
     const key = `${finding.rule}:${finding.path}:${finding.message}`;
     if (!seen.has(key)) {

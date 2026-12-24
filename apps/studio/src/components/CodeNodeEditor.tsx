@@ -8,7 +8,7 @@ import {
   formatReturnJson,
   HIGHLIGHT_MAX_CHARS,
   insertAtSelection,
-  runCodePreview,
+  runCodePreviewGuarded,
   tokenizeCode,
   type CodeLanguage,
   type CodePreviewResult,
@@ -140,7 +140,7 @@ export function CodeNodeEditor({
   const run = async () => {
     setRunning(true);
     try {
-      setResult(await runCodePreview(value, language, previewInput, runner === undefined ? {} : { runner }));
+      setResult(await runCodePreviewGuarded(value, language, previewInput, { flush: onChange, ...(runner === undefined ? {} : { runner }) }));
     } finally {
       setRunning(false);
     }

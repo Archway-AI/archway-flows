@@ -7,13 +7,16 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   applyImportAccounts,
   chooseImportAccount,
+  describeImportIssue,
   commitImportedStudioFlow,
   formatConnectPackJson,
   IMPORT_GRAPH_LIMITS,
   MAX_IMPORT_FILE_BYTES,
+  plainImportText,
   previewStudioImport,
   resolveImportAccounts,
   seedImportAccountDrafts,
+  summarizeImportReach,
   syncCredentialRefProfile,
   type CredentialMappingDraft,
   type CredentialMappingRowState,
@@ -21,6 +24,7 @@ import {
   type ImportAccountStep,
   type ImportGraphPreview,
   type ImportPlaceholderWarning,
+  type ImportReachSummary,
   type LiquidTranslationPreviewRow,
   type StudioImportTab,
 } from '../lib/import-flow';
@@ -83,7 +87,7 @@ function AccountRow({
       <div className="w5c-import-credential-head">
         <span className="w5c-import-status">
           {row.connected ? <CheckCircle2 size={14} aria-hidden="true" /> : <AlertCircle size={14} aria-hidden="true" />}
-          <span>{row.connected ? 'Connected' : 'Needs an account'}</span>
+          <span>{row.connected ? 'Connected' : row.needsSignIn ? 'Needs a new sign-in' : 'Needs an account'}</span>
         </span>
         <strong>{need.serviceLabel}</strong>
         <span className="studio-muted">{`Used by ${stepList(need.steps)}`}</span>
@@ -109,10 +113,10 @@ function AccountRow({
           </select>
         </label>
       )}
-      {accountsState.phase === 'ok' && row.fits.length === 0 && !row.connected && (
+      {accountsState.phase === 'ok' && !row.connected && (row.needsSignIn || row.fits.length === 0) && (
         <a className="studio-button w5c-import-connect" href={connectionsHref} target="_blank" rel="noopener noreferrer">
           <ExternalLink size={13} aria-hidden="true" />
-          <span>{`Connect ${need.serviceLabel}`}</span>
+          <span>{row.needsSignIn ? 'Sign in again in Connections' : `Connect ${need.serviceLabel}`}</span>
         </a>
       )}
     </li>
@@ -282,7 +286,7 @@ export function LiquidTranslationTable({ rows }: { rows: readonly LiquidTranslat
                       {row.warnings.length > 0 && (
                         <ul className="w5c-import-row-warnings">
                           {row.warnings.map((warning, warningIndex) => (
-                            <li key={warningIndex}>{warning}</li>
+                            <li key={warningIndex}>{plainImportText(warning, 'This part could not be translated.')}</li>
                           ))}
                         </ul>
                       )}
@@ -309,18 +313,38 @@ export function PlaceholderStepList({ warnings }: { warnings: readonly ImportPla
     <section className="w5c-import-section w5c-import-placeholders">
       <span className="w5c-import-placeholder-head">
         <TriangleAlert size={14} aria-hidden="true" />
-        <span className="studio-field-label">Placeholder steps</span>
+        <span className="studio-field-label">Steps to replace</span>
       </span>
       <p>
         {count === 1
-          ? '1 step was imported as a noop placeholder and needs a replacement before publishing.'
-          : `${count} steps were imported as noop placeholders and need a replacement before publishing.`}
+          ? '1 step could not be brought over and was left empty. Replace it before publishing.'
+          : `${count} steps could not be brought over and were left empty. Replace them before publishing.`}
       </p>
       <ul className="studio-issue-list">
         {warnings.slice(0, PLACEHOLDERS_SHOWN).map(warning => (
           <li key={warning.nodeId}>
-            <strong>{warning.title}</strong> <code className="mono">{warning.nodeId}</code>: {warning.message}
+            <strong>{warning.title}</strong>: {plainImportText(warning.message, 'This step needs a replacement before publishing.')}
           </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+export function ImportReachList({ reach }: { reach: ImportReachSummary }) {
+  if (reach.hosts.length === 0 && reach.openDestinations.length === 0 && reach.codeSteps.length === 0) return null;
+  return (
+    <section className="w5c-import-section" aria-label="What this brings in">
+      <span className="studio-field-label">What this brings in</span>
+      <ul className="studio-issue-list">
+        {reach.hosts.map(host => (
+          <li key={`host-${host}`}>{`Sends data to ${host}`}</li>
+        ))}
+        {reach.openDestinations.map(title => (
+          <li key={`open-${title}`}>{`Sends data to an address worked out while it runs: ${title}`}</li>
+        ))}
+        {reach.codeSteps.map(title => (
+          <li key={`code-${title}`}>{`Contains code: ${title}`}</li>
         ))}
       </ul>
     </section>
@@ -567,6 +591,11 @@ export function ImportFlowModal({
   const accountState = useMemo(
     () => resolveImportAccounts(credentialMappings, connectedAccounts, credentialDrafts),
     [credentialMappings, connectedAccounts, credentialDrafts],
+  );
+
+  const reach = useMemo(
+    () => summarizeImportReach(preview && preview.kind === 'flow' ? preview.definition : null),
+    [preview],
   );
 
   if (!open) return null;
@@ -882,12 +911,15 @@ export function ImportFlowModal({
 
                 {preview.kind === 'flow' && (
                   <div className="studio-test-meta">
-                    <span className="studio-test-chip mono">{preview.nodeCount} nodes</span>
-                    <span className="studio-test-chip mono">{preview.mappedNodes} mapped</span>
-                    <span className="studio-test-chip mono">{preview.fallbackNodes} placeholder</span>
-                    <span className="studio-test-chip mono">
-                      {preview.strippedCredentials} credentials stripped
-                    </span>
+                    <span className="studio-test-chip">{preview.nodeCount === 1 ? '1 step' : `${preview.nodeCount} steps`}</span>
+                    {preview.fallbackNodes > 0 && (
+                      <span className="studio-test-chip">{preview.fallbackNodes === 1 ? '1 step to replace' : `${preview.fallbackNodes} steps to replace`}</span>
+                    )}
+                    {preview.strippedCredentials > 0 && (
+                      <span className="studio-test-chip">
+                        {preview.strippedCredentials === 1 ? '1 sign-in detail left out' : `${preview.strippedCredentials} sign-in details left out`}
+                      </span>
+                    )}
                   </div>
                 )}
 
@@ -941,7 +973,7 @@ export function ImportFlowModal({
                     <ul className="studio-issue-list">
                       {preview.errors.slice(0, 10).map((issue, idx) => (
                         <li key={`${issue.code}-${idx}`}>
-                          <code className="mono">{issue.code}</code>: {issue.message}
+                          {describeImportIssue(issue, 'error')}
                         </li>
                       ))}
                     </ul>
@@ -962,7 +994,14 @@ export function ImportFlowModal({
                     disabled={busy}
                     onChooseAccount={(row, profileSlug) => {
                       setCommitError('');
-                      setCredentialDrafts(prev => chooseImportAccount(prev, row.need, credentialMappings, profileSlug));
+                      setCredentialDrafts(prev =>
+                        chooseImportAccount(
+                          prev,
+                          row.need,
+                          credentialMappings,
+                          (connectedAccounts ?? []).find(account => account.profileSlug === profileSlug) ?? null,
+                        ),
+                      );
                     }}
                     onDeveloperChange={draft => {
                       setCommitError('');
@@ -971,6 +1010,8 @@ export function ImportFlowModal({
                     onCheckAgain={refreshAccounts}
                   />
                 )}
+
+                {preview.kind === 'flow' && preview.ok && <ImportReachList reach={reach} />}
 
                 {preview.kind === 'flow' && preview.liquidTranslations.length > 0 && (
                   <LiquidTranslationTable rows={preview.liquidTranslations} />
@@ -988,7 +1029,7 @@ export function ImportFlowModal({
                     <ul className="studio-issue-list">
                       {preview.warnings.slice(0, 10).map((warning, idx) => (
                         <li key={`${warning.code}-${idx}`} className="studio-muted">
-                          <code className="mono">{warning.code}</code>: {warning.message}
+                          {describeImportIssue(warning, 'warning')}
                         </li>
                       ))}
                     </ul>

@@ -2,29 +2,8 @@
 
 import { CircleHelp } from 'lucide-react';
 import { useId, useState } from 'react';
-import {
-  friendlyFieldName,
-  HIDDEN_LABEL,
-  toTestResultRows,
-  type TestExitChoice,
-} from '../lib/hidden-test-values';
+import { friendlyFieldName, type TestExitChoice } from '../lib/hidden-test-values';
 import '../wave5c.css';
-
-export function TestResultTable({ value, label = 'Result' }: { value: unknown; label?: string }) {
-  const rows = toTestResultRows(value);
-  return (
-    <table className="w5c-test-table" aria-label={label}>
-      <tbody>
-        {rows.map((row, index) => (
-          <tr key={`${row.path}-${index}`}>
-            <th scope="row">{row.name}</th>
-            <td className={row.value === HIDDEN_LABEL ? 'w5c-hidden-value' : undefined}>{row.value}</td>
-          </tr>
-        ))}
-      </tbody>
-    </table>
-  );
-}
 
 export interface CantTellPromptProps {
   message: string;

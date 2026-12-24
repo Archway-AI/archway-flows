@@ -44,6 +44,9 @@ const SLASH = '/';
 const STAR = '*';
 
 export const HIGHLIGHT_MAX_CHARS = 32 * 1024;
+const HIGHLIGHT_MAX_NESTING = 24;
+
+class NestingLimitError extends Error {}
 
 function scanQuoted(source: string, start: number): { end: number; unterminated: boolean } {
   const quote = source[start]!;
@@ -61,14 +64,14 @@ function scanQuoted(source: string, start: number): { end: number; unterminated:
   return { end: source.length, unterminated: true };
 }
 
-function scanTemplate(source: string, start: number): { end: number; unterminated: boolean } {
+function scanTemplate(source: string, start: number, depth: number): { end: number; unterminated: boolean } {
   let index = start + 1;
   while (index < source.length) {
     const ch = source[index]!;
     if (ch === '\\') index += 2;
     else if (ch === '`') return { end: index + 1, unterminated: false };
     else if (ch === '$' && source[index + 1] === '{') {
-      const inner = lex(source, index + 2, true);
+      const inner = lex(source, index + 2, true, depth + 1);
       if (!inner.closed || inner.tokens.some(token => token.unterminated)) return { end: source.length, unterminated: true };
       index = inner.end;
     } else index += 1;
@@ -107,7 +110,8 @@ function regexAllowedAfter(previous: CodeToken | undefined): boolean {
   return false;
 }
 
-function lex(source: string, start: number, closeTemplate: boolean): { tokens: CodeToken[]; end: number; closed: boolean } {
+function lex(source: string, start: number, closeTemplate: boolean, depth: number): { tokens: CodeToken[]; end: number; closed: boolean } {
+  if (depth > HIGHLIGHT_MAX_NESTING) throw new NestingLimitError();
   const tokens: CodeToken[] = [];
   let index = start;
   let previous: CodeToken | undefined;
@@ -136,7 +140,7 @@ function lex(source: string, start: number, closeTemplate: boolean): { tokens: C
       const scanned = scanQuoted(source, index);
       push('string', scanned.end, scanned.unterminated);
     } else if (ch === '`') {
-      const scanned = scanTemplate(source, index);
+      const scanned = scanTemplate(source, index, depth);
       push('string', scanned.end, scanned.unterminated);
     } else if (ch === SLASH && regexAllowedAfter(previous) && scanRegex(source, index) !== -1) {
       push('regex', scanRegex(source, index));
@@ -160,8 +164,19 @@ function lex(source: string, start: number, closeTemplate: boolean): { tokens: C
   return { tokens, end: source.length, closed: false };
 }
 
+function tokenizeStrict(source: string): CodeToken[] {
+  return lex(source, 0, false, 0).tokens;
+}
+
 export function tokenizeCode(source: string): CodeToken[] {
-  return lex(source, 0, false).tokens;
+  try {
+    return tokenizeStrict(source);
+  } catch (reason) {
+    if (reason instanceof NestingLimitError || reason instanceof RangeError) {
+      return source === '' ? [] : [{ kind: 'whitespace', text: source, start: 0 }];
+    }
+    throw reason;
+  }
 }
 
 export function locate(source: string, offset: number): { line: number; column: number } {
@@ -367,6 +382,7 @@ export const SANDBOX_CSP =
 
 const DEFAULT_ENTRY = '__archway_default__';
 
+const NESTING_ERROR = 'This code is nested too deeply to preview.';
 const NAMED_EXPORT_ERROR = 'Imports and exports other than "export default" are not allowed in Code nodes.';
 
 export type PreparedCode =
@@ -393,7 +409,7 @@ function closingParen(tokens: readonly CodeToken[], open: number): number {
 }
 
 function scanModule(code: string): ModuleScan {
-  const tokens = tokenizeCode(code);
+  const tokens = tokenizeStrict(code);
   for (const token of tokens) {
     if (token.unterminated) {
       return {
@@ -484,7 +500,13 @@ export async function prepareCodeForExecution(
   const maxSourceChars = options.limits?.maxSourceChars ?? DEFAULT_CODE_PREVIEW_LIMITS.maxSourceChars;
   if (source.length > maxSourceChars) return failure(source, `Source is larger than ${maxSourceChars} characters`, 0);
   if (source.trim() === '') return failure(source, 'Code is empty', 0);
-  const sourceScan = scanModule(source);
+  let sourceScan: ModuleScan;
+  try {
+    sourceScan = scanModule(source);
+  } catch (reason) {
+    if (reason instanceof NestingLimitError || reason instanceof RangeError) return failure(source, NESTING_ERROR, 0);
+    throw reason;
+  }
   if (sourceScan.error) return failure(source, sourceScan.error.message, sourceScan.error.offset);
   let code = source;
   if (language === 'typescript') {
@@ -492,7 +514,13 @@ export async function prepareCodeForExecution(
     if (!transpiled.ok) return failure(source, transpiled.error, transpiled.offset);
     code = transpiled.code;
   }
-  const scan = scanModule(code);
+  let scan: ModuleScan;
+  try {
+    scan = scanModule(code);
+  } catch (reason) {
+    if (reason instanceof NestingLimitError || reason instanceof RangeError) return failure(code, NESTING_ERROR, 0);
+    throw reason;
+  }
   if (scan.error) return failure(code, scan.error.message, scan.error.offset);
   const warnings = scan.usesConsole ? ['console is only available in this preview. The production runner does not provide it.'] : [];
   const exported = scan.defaultExport;
@@ -765,6 +793,34 @@ export async function runCodePreview(
   const runner = options.runner === undefined ? createSandboxPreviewRunner() : options.runner;
   if (!runner) return { stage: 'unavailable', ok: false, error: 'Isolated preview is not available in this browser.' };
   return { stage: 'run', warnings: prepared.warnings, ...(await runner({ code: prepared.body, input, limits })) };
+}
+
+export async function runCodePreviewGuarded(
+  source: string,
+  language: CodeLanguage,
+  input: unknown,
+  options: {
+    readonly flush: (source: string) => void;
+    readonly runner?: CodePreviewRunner | null;
+    readonly loadTypeScript?: TypeScriptLoader;
+  },
+): Promise<CodePreviewResult> {
+  options.flush(source);
+  try {
+    return await runCodePreview(source, language, input, {
+      ...(options.runner === undefined ? {} : { runner: options.runner }),
+      ...(options.loadTypeScript ? { loadTypeScript: options.loadTypeScript } : {}),
+    });
+  } catch {
+    return {
+      stage: 'unavailable',
+      ok: false,
+      error:
+        language === 'typescript'
+          ? 'The TypeScript part could not be loaded, so the preview could not run. Try again, or switch to JavaScript.'
+          : 'This code could not be read, so the preview could not run.',
+    };
+  }
 }
 
 export interface InputSuggestion {

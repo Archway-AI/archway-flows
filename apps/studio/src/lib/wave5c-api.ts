@@ -131,16 +131,15 @@ function normalizeShadowRun(raw: Row): ShadowRunResult | null {
   const status = isRow(raw.statusDiff) ? raw.statusDiff : {};
   const candidateErrors = Array.isArray(status.candidateErrors) ? status.candidateErrors : [];
   const inconclusive = raw.inconclusive === true || route.routesMatch === null || route.routesMatch === undefined;
-  const verdict: ShadowRunVerdict =
-    status.newError === true || status.candidateStatus === 'failed'
+  const verdict: ShadowRunVerdict = inconclusive
+    ? 'inconclusive'
+    : status.newError === true
       ? 'error'
       : route.routesMatch === false
         ? 'diverged'
-        : inconclusive
-          ? 'inconclusive'
-          : status.resolvedError === true
-            ? 'diverged'
-            : 'matched';
+        : status.resolvedError === true
+          ? 'diverged'
+          : 'matched';
   const startedAt = str(raw.startedAt);
   const divergedAt = str(route.divergedAtNodeId);
   return {
