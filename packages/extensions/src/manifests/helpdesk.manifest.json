@@ -649,6 +649,92 @@
       },
       "sideEffects": "non_idempotent",
       "defaultRisk": "standard"
+    },
+    {
+      "id": "helpdesk.create_ticket_if_no_open",
+      "title": "Create Ticket If No Open",
+      "description": "Atomically create a support ticket only when no open ticket currently exists for subject_ref. If an open ticket already exists for subject_ref, create nothing and return the existing open ticket ID.",
+      "toolOrOperation": "helpdesk_create_ticket_if_no_open",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "subject_ref": {
+            "type": "string",
+            "description": "Linked external subject reference such as order:<id>, contract:<id> or review:<id>.",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "customer_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "subject": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "priority": {
+            "type": "string",
+            "enum": [
+              "low",
+              "normal",
+              "high",
+              "urgent"
+            ]
+          },
+          "queue_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "sla_tier": {
+            "type": "string",
+            "enum": [
+              "standard",
+              "priority",
+              "vip"
+            ]
+          },
+          "note": {
+            "type": "string",
+            "maxLength": 2000
+          }
+        },
+        "required": [
+          "subject_ref",
+          "subject",
+          "priority",
+          "queue_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ticket_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "created": {
+            "type": "boolean"
+          },
+          "existing_open_ticket_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "ticket_id",
+          "created",
+          "existing_open_ticket_id"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "idempotent",
+      "defaultRisk": "standard"
     }
   ],
   "pickers": []

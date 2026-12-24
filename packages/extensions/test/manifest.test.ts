@@ -71,6 +71,7 @@ test('Campaigns, Convert and Helpdesk register their refresh queries and action 
     ['helpdesk.assign_queue', 'idempotent', 'standard'],
     ['helpdesk.send_reply', 'non_idempotent', 'high'],
     ['helpdesk.create_ticket', 'non_idempotent', 'standard'],
+    ['helpdesk.create_ticket_if_no_open', 'idempotent', 'standard'],
   ]);
   assert.deepEqual(tools.helpdesk_add_internal_note?.inputSchema.required, ['ticket_id', 'note']);
   assert.deepEqual(tools.helpdesk_send_reply?.inputSchema.required, ['ticket_id', 'reply_text']);
@@ -154,6 +155,7 @@ test('estate schemas enforce closed objects, ID limits, nonnegative counts and b
   for (const path of [
     'campaigns.trigger_transactional.input.profile_id', 'campaigns.enroll_journey.input.profile_id',
     'helpdesk.get_ticket_sla.output.ticket_id', 'helpdesk.create_ticket.output.ticket_id',
+    'helpdesk.create_ticket_if_no_open.output.ticket_id', 'helpdesk.create_ticket_if_no_open.output.existing_open_ticket_id',
   ]) {
     assert.ok(checked.has(path), path);
     assert.equal(widenedIds[path], undefined, path);
@@ -474,7 +476,7 @@ test('new lifecycle triggers and refresh queries are registered without disturbi
   }
   assert.deepEqual(BUILTIN_ESTATE_MANIFESTS.map(m => [m.appSlug, m.triggers.length, m.queries.length, m.actions.length]), [
     ['commerce', 7, 6, 2], ['subscriptions', 6, 5, 4], ['reviews', 5, 4, 2], ['campaigns', 5, 4, 5],
-    ['convert', 5, 4, 3], ['helpdesk', 5, 3, 5], ['crm', 7, 8, 9],
+    ['convert', 5, 4, 3], ['helpdesk', 5, 3, 6], ['crm', 7, 8, 9],
   ]);
   for (const id of [
     'commerce_order_created', 'commerce_order_paid', 'commerce_order_fulfilled', 'subscriptions_billing_attempt_failed',
@@ -498,6 +500,28 @@ test('new cross-estate actions carry bounded inputs, explicit side effects and d
   assert.ok(matchesJsonSchema({ ticket_id: 'ticket_1', status: 'open' }, ticket.outputSchema));
   assert.ok(matchesJsonSchema({ ...ticketArgs, external_ref: 'contract:' + 'x'.repeat(128) }, ticket.inputSchema));
   assert.equal(matchesJsonSchema({ ...ticketArgs, external_ref: 'x'.repeat(161) }, ticket.inputSchema), false);
+  const ticketIfNoOpen = registry.getAction('helpdesk.create_ticket_if_no_open')!;
+  assert.deepEqual([ticketIfNoOpen.sideEffects, ticketIfNoOpen.defaultRisk], ['idempotent', 'standard']);
+  const ticketIfNoOpenArgs = { subject_ref: 'review:review_1', subject: 'Negative review', priority: 'high', queue_id: 'review_recovery' };
+  assert.ok(matchesJsonSchema(ticketIfNoOpenArgs, ticketIfNoOpen.inputSchema));
+  assert.ok(matchesJsonSchema({ ...ticketIfNoOpenArgs, customer_id: 'customer_1', sla_tier: 'priority', note: 'x'.repeat(2000) }, ticketIfNoOpen.inputSchema));
+  assert.ok(matchesJsonSchema({ ...ticketIfNoOpenArgs, subject_ref: 'review:' + 'x'.repeat(128) }, ticketIfNoOpen.inputSchema));
+  for (const invalid of [
+    { subject_ref: '' }, { subject_ref: 'x'.repeat(161) }, { priority: 'critical' }, { sla_tier: 'gold' },
+    { subject: '' }, { subject: 'x'.repeat(201) }, { note: 'x'.repeat(2001) }, { extra: 1 },
+  ]) {
+    assert.equal(matchesJsonSchema({ ...ticketIfNoOpenArgs, ...invalid }, ticketIfNoOpen.inputSchema), false, JSON.stringify(invalid));
+  }
+  assert.ok(matchesJsonSchema({ ticket_id: 'ticket_1', created: true, existing_open_ticket_id: null }, ticketIfNoOpen.outputSchema));
+  assert.ok(matchesJsonSchema({ ticket_id: 'ticket_1', created: false, existing_open_ticket_id: 'ticket_1' }, ticketIfNoOpen.outputSchema));
+  for (const invalid of [
+    { ticket_id: '', created: true, existing_open_ticket_id: null },
+    { ticket_id: 'ticket_1', created: 'yes', existing_open_ticket_id: null },
+    { ticket_id: 'ticket_1', created: true },
+    { ticket_id: 'ticket_1', created: true, existing_open_ticket_id: null, extra: 1 },
+  ]) {
+    assert.equal(matchesJsonSchema(invalid, ticketIfNoOpen.outputSchema), false, JSON.stringify(invalid));
+  }
   const pause = registry.getAction('campaigns.pause_profile_promotions')!;
   assert.deepEqual([pause.sideEffects, pause.defaultRisk], ['idempotent', 'standard']);
   for (const pause_days of [1, 90]) assert.ok(matchesJsonSchema({ profile_id: 'customer:c1', reason: 'churn_risk', pause_days }, pause.inputSchema));
@@ -531,8 +555,9 @@ test('new cross-estate actions carry bounded inputs, explicit side effects and d
     ['campaigns_enroll_journey', 'sha256:e10019171eeb45c34ece512085fc362e64e5f19c812f25e1b3f86faee4453ce9'],
     ['crm_log_activity', 'sha256:8b2d58dd55d90d2965a7b7cca570201995b3edb7c00ff16d4a6b4da0cafef307'],
     ['convert_get_visitor_funnel', 'sha256:ae28b9176e69017df08afca0c35db82487fd30a1d6da8fa1d9eb6585a8204afb'],
-    ['subscriptions_get_contract_health', 'sha256:a4b7f3bd07529e0eaa8ee204f31b79da50bd3c36a7f91e3588872c2465fc300a'],
-    ['subscriptions_apply_retention_offer_if_unchanged', 'sha256:afe9af915884659fed6d66c89387c80339a7357ecf5204930aee34b252156ca0'],
+    ['subscriptions_get_contract_health', 'sha256:260171bf148e5e110a61eed33b2a55d5a0b2faab8310a8d68240500b84ddfaeb'],
+    ['subscriptions_apply_retention_offer_if_unchanged', 'sha256:bd3af50284f109cf5810b3d969b73665279d7efb1789b345578d02a5d221edf2'],
+    ['helpdesk_create_ticket_if_no_open', 'sha256:8af54420f55d07479b5a4a991d9db28cd04e17dd6702e1415cce5c760b557ebf'],
     ['reviews_get_review_state', 'sha256:90cada08a762f5804c08711e8cc906b30cee81bb102a4830179b2f982f7f7865'],
   ] as const) {
     assert.equal(descriptors[tool]?.schemaHash, schemaHash, tool);
@@ -561,7 +586,7 @@ test('new cross-estate actions carry bounded inputs, explicit side effects and d
   }
   const nullableId = { type: ['string', 'null'], maxLength: 128 };
   for (const [queryId, fields] of [
-    ['subscriptions.get_contract_health', ['active_cancellation_request_id']],
+    ['subscriptions.get_contract_health', ['active_cancellation_request_id', 'retention_offer_applied_for_request_id']],
     ['reviews.get_review_state', ['alert_id', 'open_ticket_id']],
   ] as const) {
     const output = registry.getQuery(queryId)!.outputSchema;
@@ -639,13 +664,14 @@ test('every tool published on main keeps its schema digest and only new tools ar
   for (const [name, schemaHash] of mainToolDigests) assert.equal(descriptors[name]?.schemaHash, schemaHash, name);
   const published = new Set(mainToolDigests.map(([name]) => name));
   const added = Object.keys(descriptors).filter(name => !published.has(name));
-  assert.equal(added.length, 19);
+  assert.equal(added.length, 20);
   assert.ok(added.includes('subscriptions_apply_retention_offer_if_unchanged'));
   assert.ok(added.includes('subscriptions_get_contract_health'));
+  assert.ok(added.includes('helpdesk_create_ticket_if_no_open'));
   assert.equal(descriptors.subscriptions_apply_retention_offer?.schemaHash, 'sha256:7f7fb3297042d1f6d936541d66a76b04d2e2af10bd57e2b12603f6cd7167b306');
 });
 
-test('the conditional retention offer requires the expected cancellation request and contract revision', () => {
+test('the conditional retention offer requires all six atomic CAS preconditions and strict conflict reasons', () => {
   const registry = createEstateExtensionRegistry();
   const action = registry.getAction('subscriptions.apply_retention_offer_if_unchanged')!;
   assert.deepEqual([action.sideEffects, action.defaultRisk], ['non_idempotent', 'high']);
@@ -663,15 +689,37 @@ test('the conditional retention offer requires the expected cancellation request
       discount_percent: { type: 'integer', minimum: 1, maximum: 50 },
       expected_cancellation_request_id: id,
       expected_contract_revision: id,
+      expected_customer_id: id,
+      expected_amount_cents: { type: 'integer', minimum: 0 },
+      expected_currency: { type: 'string', minLength: 3, maxLength: 3 },
+      expected_next_billing_at: { type: ['string', 'null'], format: 'date-time' },
     },
-    required: ['contract_id', 'offer_code', 'discount_percent', 'expected_cancellation_request_id', 'expected_contract_revision'],
+    required: [
+      'contract_id',
+      'offer_code',
+      'discount_percent',
+      'expected_cancellation_request_id',
+      'expected_contract_revision',
+      'expected_customer_id',
+      'expected_amount_cents',
+      'expected_currency',
+      'expected_next_billing_at',
+    ],
     additionalProperties: false,
   });
   const args = {
-    contract_id: 'contract_1', offer_code: 'save_15_pct', discount_percent: 15,
-    expected_cancellation_request_id: 'cancel_req_1', expected_contract_revision: 'rev_1',
+    contract_id: 'contract_1',
+    offer_code: 'save_15_pct',
+    discount_percent: 15,
+    expected_cancellation_request_id: 'cancel_req_1',
+    expected_contract_revision: 'rev_1',
+    expected_customer_id: 'customer_1',
+    expected_amount_cents: 12000,
+    expected_currency: 'USD',
+    expected_next_billing_at: '2026-01-15T00:00:00Z',
   };
   assert.ok(matchesJsonSchema(args, action.inputSchema));
+  assert.ok(matchesJsonSchema({ ...args, expected_next_billing_at: null }, action.inputSchema));
   for (const discount_percent of [1, 50]) assert.ok(matchesJsonSchema({ ...args, discount_percent }, action.inputSchema));
   for (const key of Object.keys(args)) {
     const missing = Object.fromEntries(Object.entries(args).filter(([name]) => name !== key));
@@ -680,21 +728,35 @@ test('the conditional retention offer requires the expected cancellation request
   for (const invalid of [
     { discount_percent: 0 }, { discount_percent: 51 }, { discount_percent: 1.5 }, { expected_cancellation_request_id: '' },
     { expected_cancellation_request_id: null }, { expected_contract_revision: '' }, { expected_contract_revision: 'x'.repeat(129) },
+    { expected_customer_id: '' }, { expected_customer_id: null }, { expected_amount_cents: -1 }, { expected_amount_cents: 12.5 },
+    { expected_currency: 'US' }, { expected_currency: 'USDT' }, { expected_next_billing_at: 'not-a-date' },
     { offer_code: '' }, { offer_code: 'x'.repeat(65) }, { discount_cents: 1500 },
   ]) {
     assert.equal(matchesJsonSchema({ ...args, ...invalid }, action.inputSchema), false, JSON.stringify(invalid));
   }
+  const conflictEnum = ['offer_already_applied_for_request', 'revision_mismatch', 'terms_changed', 'cancellation_inactive', null];
   assert.deepEqual(action.outputSchema, {
     type: 'object',
-    properties: { applied: { type: 'boolean' }, contract_id: id, contract_revision: id, conflict_reason: { type: ['string', 'null'], maxLength: 128 } },
-    required: ['applied', 'contract_id', 'contract_revision', 'conflict_reason'],
+    properties: {
+      applied: { type: 'boolean' },
+      contract_id: id,
+      cancellation_request_id: id,
+      contract_revision: id,
+      conflict_reason: { type: ['string', 'null'], enum: conflictEnum },
+    },
+    required: ['applied', 'contract_id', 'cancellation_request_id', 'contract_revision', 'conflict_reason'],
     additionalProperties: false,
   });
-  assert.ok(matchesJsonSchema({ applied: true, contract_id: 'contract_1', contract_revision: 'rev_2', conflict_reason: null }, action.outputSchema));
-  assert.ok(matchesJsonSchema({ applied: false, contract_id: 'contract_1', contract_revision: 'rev_3', conflict_reason: 'contract_revision_mismatch' }, action.outputSchema));
-  assert.equal(matchesJsonSchema({ applied: true, contract_id: 'contract_1', contract_revision: 'rev_2' }, action.outputSchema), false);
+  assert.ok(matchesJsonSchema({ applied: true, contract_id: 'contract_1', cancellation_request_id: 'cancel_req_1', contract_revision: 'rev_2', conflict_reason: null }, action.outputSchema));
+  for (const conflict_reason of conflictEnum.filter(v => v !== null)) {
+    assert.ok(matchesJsonSchema({ applied: false, contract_id: 'contract_1', cancellation_request_id: 'cancel_req_1', contract_revision: 'rev_3', conflict_reason }, action.outputSchema), conflict_reason);
+  }
+  assert.equal(matchesJsonSchema({ applied: false, contract_id: 'contract_1', cancellation_request_id: 'cancel_req_1', contract_revision: 'rev_3', conflict_reason: 'other_reason' }, action.outputSchema), false);
+  assert.equal(matchesJsonSchema({ applied: true, contract_id: 'contract_1', contract_revision: 'rev_2', conflict_reason: null }, action.outputSchema), false);
   const health = registry.getQuery('subscriptions.get_contract_health')!.outputSchema;
   assert.ok(isObject(health.properties) && Array.isArray(health.required));
   assert.deepEqual(health.properties.contract_revision, id);
+  assert.deepEqual(health.properties.retention_offer_applied_for_request_id, { type: ['string', 'null'], maxLength: 128 });
   assert.ok(health.required.includes('contract_revision'));
+  assert.ok(health.required.includes('retention_offer_applied_for_request_id'));
 });

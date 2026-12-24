@@ -2,7 +2,7 @@
   "schema": "archway.flows.definition.v1",
   "slug": "estate-negative-review-escalation",
   "title": "Escalate a negative review across support, CRM and marketing",
-  "description": "When a low rating from a verified purchase is published, immediately or after moderation, refresh the review, its order and the CRM account. If the refreshed review is the one the event names, is still published, comes from a verified purchase and still has a pending alert, and the refreshed order is the one that review names and its payment still stands, follow what the review reports about its Helpdesk ticket. When it explicitly reports none open, open a priority ticket, record the risk on the CRM account and tag the profile so promotions skip it. When it names an open ticket, open no second ticket and finish the CRM record and the promotion tag. Every write is keyed to the review and its alert, so a repeat changes nothing. A review whose refreshed state does not say whether a ticket is open, names a different review or returns a different order exits without a write.",
+  "description": "When a low rating from a verified purchase is published, immediately or after moderation, refresh the review, its order and the CRM account. If the refreshed review matches the review, store and product identifiers in the event, is still published, comes from a verified purchase and still has a pending alert, and the refreshed order matches that review and its payment still stands, follow what the review reports about its Helpdesk ticket. When it explicitly reports none open, call helpdesk_create_ticket_if_no_open so Connect atomically opens a priority ticket only if no open ticket exists for that review, then record the risk on the CRM account and tag the profile so promotions skip it. When it already names an open ticket, finish the CRM record and promotion tag without opening a second ticket. Every write is keyed to the review and its alert so repeats change nothing.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },
@@ -47,13 +47,19 @@
       "type": "code",
       "language": "javascript",
       "sideEffects": "none",
-      "code": "const sha256Hex = (text) => {\n  const bytes = [];\n  for (const symbol of text) {\n    const point = symbol.codePointAt(0);\n    if (point < 0x80) bytes.push(point);\n    else if (point < 0x800) bytes.push(0xc0 | (point >> 6), 0x80 | (point & 63));\n    else if (point < 0x10000) bytes.push(0xe0 | (point >> 12), 0x80 | ((point >> 6) & 63), 0x80 | (point & 63));\n    else bytes.push(0xf0 | (point >> 18), 0x80 | ((point >> 12) & 63), 0x80 | ((point >> 6) & 63), 0x80 | (point & 63));\n  }\n  const bitLength = bytes.length * 8;\n  bytes.push(0x80);\n  while (bytes.length % 64 !== 56) bytes.push(0);\n  for (let shift = 56; shift >= 0; shift -= 8) bytes.push(Math.floor(bitLength / 2 ** shift) % 256);\n  const table = '428a2f9871374491b5c0fbcfe9b5dba53956c25b59f111f1923f82a4ab1c5ed5d807aa9812835b01243185be550c7dc372be5d7480deb1fe9bdc06a7c19bf174e49b69c1efbe47860fc19dc6240ca1cc2de92c6f4a7484aa5cb0a9dc76f988da983e5152a831c66db00327c8bf597fc7c6e00bf3d5a7914706ca63511429296727b70a852e1b21384d2c6dfc53380d13650a7354766a0abb81c2c92e92722c85a2bfe8a1a81a664bc24b8b70c76c51a3d192e819d6990624f40e3585106aa07019a4c1161e376c082748774c34b0bcb5391c0cb34ed8aa4a5b9cca4f682e6ff3748f82ee78a5636f84c878148cc7020890befffaa4506cebbef9a3f7c67178f2';\n  const k = Array.from({ length: 64 }, (_, index) => parseInt(table.slice(index * 8, index * 8 + 8), 16));\n  const rotate = (value, bits) => (value >>> bits) | (value << (32 - bits));\n  let state = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];\n  for (let offset = 0; offset < bytes.length; offset += 64) {\n    const w = [];\n    for (let index = 0; index < 64; index += 1) {\n      if (index < 16) {\n        const at = offset + index * 4;\n        w.push((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]);\n      } else {\n        const low = rotate(w[index - 15], 7) ^ rotate(w[index - 15], 18) ^ (w[index - 15] >>> 3);\n        const high = rotate(w[index - 2], 17) ^ rotate(w[index - 2], 19) ^ (w[index - 2] >>> 10);\n        w.push((w[index - 16] + low + w[index - 7] + high) | 0);\n      }\n    }\n    let [a, b, c, d, e, f, g, h] = state;\n    for (let index = 0; index < 64; index += 1) {\n      const first = (h + (rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25)) + ((e & f) ^ (~e & g)) + k[index] + w[index]) | 0;\n      const second = ((rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;\n      h = g;\n      g = f;\n      f = e;\n      e = (d + first) | 0;\n      d = c;\n      c = b;\n      b = a;\n      a = (first + second) | 0;\n    }\n    const mixed = [a, b, c, d, e, f, g, h];\n    state = state.map((word, index) => (word + mixed[index]) | 0);\n  }\n  return state.map((word) => (word >>> 0).toString(16).padStart(8, '0')).join('');\n};\nconst review = input.review;\nconst state = review !== null && typeof review === 'object' ? review : {};\nconst alertId = typeof state.alert_id === 'string' && state.alert_id.trim().length > 0 ? state.alert_id : '';\nconst reviewId = typeof input.review_id === 'string' && input.review_id.trim().length > 0 ? input.review_id : '';\nconst isRequestedReview = typeof state.review_id === 'string' && state.review_id === reviewId;\nconst needsEscalation = alertId !== '' && reviewId !== '' && isRequestedReview && state.status === 'published' && state.verified_purchase === true && typeof state.rating === 'number' && state.rating <= 2;\nconst hasExplicitNullTicket = Object.hasOwn(state, 'open_ticket_id') && state.open_ticket_id === null;\nconst openTicketId = typeof state.open_ticket_id === 'string' && state.open_ticket_id.trim().length > 0 ? state.open_ticket_id : '';\nconst mode = !needsEscalation ? 'skip' : hasExplicitNullTicket ? 'create_ticket' : openTicketId !== '' ? 'recover_downstream' : 'skip';\nconst digest = mode === 'skip' ? '' : sha256Hex(JSON.stringify([reviewId, alertId]));\nconst keyed = (prefix) => (digest === '' ? '' : prefix + digest);\nreturn { mode, existingTicketId: mode === 'recover_downstream' ? openTicketId : '', idempotencyKey: keyed('neg-review:'), activityKey: keyed('neg-review-activity:'), suppressionKey: keyed('neg-review-suppress:') };",
+      "code": "const sha256Hex = (text) => {\n  const bytes = [];\n  for (const symbol of text) {\n    const point = symbol.codePointAt(0);\n    if (point < 0x80) bytes.push(point);\n    else if (point < 0x800) bytes.push(0xc0 | (point >> 6), 0x80 | (point & 63));\n    else if (point < 0x10000) bytes.push(0xe0 | (point >> 12), 0x80 | ((point >> 6) & 63), 0x80 | (point & 63));\n    else bytes.push(0xf0 | (point >> 18), 0x80 | ((point >> 12) & 63), 0x80 | ((point >> 6) & 63), 0x80 | (point & 63));\n  }\n  const bitLength = bytes.length * 8;\n  bytes.push(0x80);\n  while (bytes.length % 64 !== 56) bytes.push(0);\n  for (let shift = 56; shift >= 0; shift -= 8) bytes.push(Math.floor(bitLength / 2 ** shift) % 256);\n  const table = '428a2f9871374491b5c0fbcfe9b5dba53956c25b59f111f1923f82a4ab1c5ed5d807aa9812835b01243185be550c7dc372be5d7480deb1fe9bdc06a7c19bf174e49b69c1efbe47860fc19dc6240ca1cc2de92c6f4a7484aa5cb0a9dc76f988da983e5152a831c66db00327c8bf597fc7c6e00bf3d5a7914706ca63511429296727b70a852e1b21384d2c6dfc53380d13650a7354766a0abb81c2c92e92722c85a2bfe8a1a81a664bc24b8b70c76c51a3d192e819d6990624f40e3585106aa07019a4c1161e376c082748774c34b0bcb5391c0cb34ed8aa4a5b9cca4f682e6ff3748f82ee78a5636f84c878148cc7020890befffaa4506cebbef9a3f7c67178f2';\n  const k = Array.from({ length: 64 }, (_, index) => parseInt(table.slice(index * 8, index * 8 + 8), 16));\n  const rotate = (value, bits) => (value >>> bits) | (value << (32 - bits));\n  let state = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];\n  for (let offset = 0; offset < bytes.length; offset += 64) {\n    const w = [];\n    for (let index = 0; index < 64; index += 1) {\n      if (index < 16) {\n        const at = offset + index * 4;\n        w.push((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]);\n      } else {\n        const low = rotate(w[index - 15], 7) ^ rotate(w[index - 15], 18) ^ (w[index - 15] >>> 3);\n        const high = rotate(w[index - 2], 17) ^ rotate(w[index - 2], 19) ^ (w[index - 2] >>> 10);\n        w.push((w[index - 16] + low + w[index - 7] + high) | 0);\n      }\n    }\n    let [a, b, c, d, e, f, g, h] = state;\n    for (let index = 0; index < 64; index += 1) {\n      const first = (h + (rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25)) + ((e & f) ^ (~e & g)) + k[index] + w[index]) | 0;\n      const second = ((rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;\n      h = g;\n      g = f;\n      f = e;\n      e = (d + first) | 0;\n      d = c;\n      c = b;\n      b = a;\n      a = (first + second) | 0;\n    }\n    const mixed = [a, b, c, d, e, f, g, h];\n    state = state.map((word, index) => (word + mixed[index]) | 0);\n  }\n  return state.map((word) => (word >>> 0).toString(16).padStart(8, '0')).join('');\n};\nconst review = input.review;\nconst state = review !== null && typeof review === 'object' ? review : {};\nconst alertId = typeof state.alert_id === 'string' && state.alert_id.trim().length > 0 ? state.alert_id : '';\nconst reviewId = typeof input.review_id === 'string' && input.review_id.trim().length > 0 ? input.review_id : '';\nconst storeId = typeof input.store_id === 'string' && input.store_id.trim().length > 0 ? input.store_id : '';\nconst productId = typeof input.product_id === 'string' && input.product_id.trim().length > 0 ? input.product_id : '';\nconst isRequestedReview = typeof state.review_id === 'string' && state.review_id === reviewId && typeof state.store_id === 'string' && state.store_id === storeId && typeof state.product_id === 'string' && state.product_id === productId;\nconst needsEscalation = alertId !== '' && reviewId !== '' && storeId !== '' && productId !== '' && isRequestedReview && state.status === 'published' && state.verified_purchase === true && typeof state.rating === 'number' && state.rating <= 2;\nconst hasExplicitNullTicket = Object.hasOwn(state, 'open_ticket_id') && state.open_ticket_id === null;\nconst openTicketId = typeof state.open_ticket_id === 'string' && state.open_ticket_id.trim().length > 0 ? state.open_ticket_id : '';\nconst mode = !needsEscalation ? 'skip' : hasExplicitNullTicket ? 'create_ticket' : openTicketId !== '' ? 'recover_downstream' : 'skip';\nconst digest = mode === 'skip' ? '' : sha256Hex(JSON.stringify([reviewId, alertId]));\nconst keyed = (prefix) => (digest === '' ? '' : prefix + digest);\nreturn { mode, existingTicketId: mode === 'recover_downstream' ? openTicketId : '', idempotencyKey: keyed('neg-review:'), activityKey: keyed('neg-review-activity:'), suppressionKey: keyed('neg-review-suppress:') };",
       "input": {
         "review": {
           "$expr": "steps.refresh_review.output"
         },
         "review_id": {
           "$expr": "trigger.properties.review_id"
+        },
+        "store_id": {
+          "$expr": "trigger.properties.store_id"
+        },
+        "product_id": {
+          "$expr": "trigger.properties.product_id"
         }
       }
     },
@@ -188,11 +194,11 @@
     {
       "id": "open_sla_ticket",
       "type": "connect_tool",
-      "tool": "helpdesk_create_ticket",
-      "schemaHash": "sha256:56c37c0a9ee8ea6c331949a75cff56a5fd2477fe893d6945f1f8a5baaf86660f",
-      "sideEffects": "non_idempotent",
+      "tool": "helpdesk_create_ticket_if_no_open",
+      "schemaHash": "sha256:8af54420f55d07479b5a4a991d9db28cd04e17dd6702e1415cce5c760b557ebf",
+      "sideEffects": "idempotent",
       "args": {
-        "external_ref": {
+        "subject_ref": {
           "$expr": "concat('review:', steps.refresh_review.output.review_id)"
         },
         "customer_id": {
@@ -253,7 +259,7 @@
     },
     {
       "id": "ticket_not_opened",
-      "type": "noop",
+      "type": "transform",
       "output": {
         "reason": "open-ticket-not-ruled-out"
       }
@@ -381,7 +387,8 @@
     },
     "open_sla_ticket": {
       "ticket_id": "ticket_9102",
-      "status": "open"
+      "created": true,
+      "existing_open_ticket_id": null
     }
   },
   "ui": {

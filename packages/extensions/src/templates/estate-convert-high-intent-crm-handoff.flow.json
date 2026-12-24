@@ -401,14 +401,14 @@
     },
     {
       "id": "skipped_marketing_ineligible",
-      "type": "noop",
+      "type": "transform",
       "output": {
         "reason": "skipped-marketing-ineligible"
       }
     },
     {
       "id": "skipped_invalid_identity",
-      "type": "noop",
+      "type": "transform",
       "output": {
         "reason": "skipped-invalid-identity"
       }

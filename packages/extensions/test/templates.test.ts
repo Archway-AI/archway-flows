@@ -76,15 +76,13 @@ const routes: Record<string, string[]> = {
   'crm-b2b-deal-to-quote': ['crm_deal_stage_changed', 'crm_get_deal', 'branch', 'approval', 'crm_issue_quote'],
   'crm-renewal-risk-escalation': ['billing_attempt_failed', 'crm_create_task', 'slack_postMessage'],
   'estate-vip-churn-rescue': [
-    'cancellation_requested', 'subscriptions_get_contract_health', 'crm_get_account_health', 'compare_datasets', 'branch',
+    'cancellation_requested', 'subscriptions_get_contract_health', 'crm_get_account_health', 'compare_datasets', 'compare_datasets', 'branch',
     'code', 'helpdesk_create_ticket', 'crm_create_task', 'campaigns_pause_profile_promotions', 'code', 'branch',
-    'approval',
-    'subscriptions_get_contract_health', 'compare_datasets', 'branch', 'subscriptions_apply_retention_offer_if_unchanged',
-    'compare_datasets', 'branch', 'helpdesk_tag_ticket',
+    'approval', 'subscriptions_apply_retention_offer_if_unchanged', 'compare_datasets', 'branch', 'helpdesk_tag_ticket',
   ],
   'estate-negative-review-escalation': [
     'review_published', 'reviews_get_review_state', 'code', 'commerce_get_order', 'compare_datasets', 'crm_get_account_health',
-    'branch', 'switch', 'helpdesk_create_ticket', 'crm_log_activity', 'campaigns_add_suppression_tag',
+    'branch', 'switch', 'helpdesk_create_ticket_if_no_open', 'crm_log_activity', 'campaigns_add_suppression_tag',
   ],
   'estate-convert-high-intent-crm-handoff': [
     'high_intent_abandoned', 'code', 'branch', 'wait', 'convert_get_visitor_funnel', 'convert_get_experiment_state',
@@ -260,7 +258,10 @@ async function checkApproval(flow: FlowDefinition, approval: FlowDefinition['nod
     assert.ok(isObject(write.args) && isObject(approval.input));
     assert.deepEqual(approval.target, write.args.contract_id);
     assert.deepEqual(approval.amountCents, { $expr: 'steps.compute_discount.output.discount_cents' });
-    for (const key of ['offer_code', 'discount_percent', 'expected_cancellation_request_id', 'expected_contract_revision']) {
+    for (const key of [
+      'offer_code', 'discount_percent', 'expected_cancellation_request_id', 'expected_contract_revision',
+      'expected_customer_id', 'expected_amount_cents', 'expected_currency', 'expected_next_billing_at',
+    ]) {
       assert.deepEqual(approval.input[key], write.args[key], key);
     }
   }
@@ -686,12 +687,19 @@ async function checkCallArguments(flow: FlowDefinition, writeOutputs: Record<str
   return [...calls].map(([nodeId, args]) => ({ nodeId, args }));
 }
 
-const offerApplied = { applied: true, contract_id: 'contract_456', contract_revision: 'rev_0008', conflict_reason: null };
+const offerApplied = {
+  applied: true,
+  contract_id: 'contract_456',
+  cancellation_request_id: 'cancel_req_456',
+  contract_revision: 'rev_0008',
+  conflict_reason: null,
+};
 
 test('every cross-estate read and write receives arguments that satisfy its pinned input schema', async () => {
   for (const slug of crossEstateSlugs) {
     await checkCallArguments(crossEstateFlow(slug), {
       helpdesk_create_ticket: { ticket_id: 'ticket_1', status: 'open' },
+      helpdesk_create_ticket_if_no_open: { ticket_id: 'ticket_1', created: true, existing_open_ticket_id: null },
       crm_upsert_deal: { id: 'deal_1', action: 'created' },
       subscriptions_apply_retention_offer_if_unchanged: offerApplied,
     });
@@ -715,13 +723,18 @@ test('maximum-length inputs satisfy every downstream input schema in all three c
       open_rescue_ticket: { external_ref: 137, customer_id: 128, subject: 167 },
       create_owner_task: { record_id: 128, title: 172, assignee_id: 128 },
       pause_promotions: { profile_id: 137 },
-      apply_retention_offer: { contract_id: 128, expected_cancellation_request_id: 128, expected_contract_revision: 128 },
+      apply_retention_offer: {
+        contract_id: 128,
+        expected_cancellation_request_id: 128,
+        expected_contract_revision: 128,
+        expected_customer_id: 128,
+      },
       tag_offer_applied: { ticket_id: 128 },
       tag_offer_stale: { ticket_id: 128 },
     },
     'estate-negative-review-escalation': {
       refresh_account: { account_ref: 137 },
-      open_sla_ticket: { external_ref: 135, customer_id: 128, subject: 26 },
+      open_sla_ticket: { subject_ref: 135, customer_id: 128, subject: 26 },
       log_account_risk: { external_id: 84, record_id: 128 },
       tag_suppression: { profile_id: 137 },
     },
@@ -761,15 +774,22 @@ test('maximum-length inputs satisfy every downstream input schema in all three c
       flow.pinData[node.id] = current;
     }
     const ticket = stretchToSchema({ ticket_id: 'ticket_1', status: 'open' }, tools.helpdesk_create_ticket!.outputSchema);
+    const ticketIfNoOpen = { ticket_id: String(ticket.ticket_id), created: true, existing_open_ticket_id: null };
+    assert.ok(matchesJsonSchema(ticketIfNoOpen, tools.helpdesk_create_ticket_if_no_open!.outputSchema));
     const deal = stretchToSchema({ id: 'deal_1', action: 'created' }, tools.crm_upsert_deal!.outputSchema);
     assert.equal(String(ticket.ticket_id).length, 128);
     assert.equal(String(deal.id).length, 128);
-    const recheck = flow.pinData.recheck_subscription;
-    const applied = isObject(recheck) ? { ...offerApplied, contract_id: recheck.contract_id } : offerApplied;
+    const subscription = flow.pinData.refresh_subscription;
+    const applied = isObject(subscription)
+      ? { ...offerApplied, contract_id: subscription.contract_id, cancellation_request_id: subscription.active_cancellation_request_id }
+      : offerApplied;
     assert.ok(matchesJsonSchema(applied, tools.subscriptions_apply_retention_offer_if_unchanged!.outputSchema), slug);
-    if (isObject(recheck)) flow.pinData.apply_retention_offer = applied;
+    if (isObject(subscription)) flow.pinData.apply_retention_offer = applied;
     const calls = await checkCallArguments(flow, {
-      helpdesk_create_ticket: ticket, crm_upsert_deal: deal, subscriptions_apply_retention_offer_if_unchanged: applied,
+      helpdesk_create_ticket: ticket,
+      helpdesk_create_ticket_if_no_open: ticketIfNoOpen,
+      crm_upsert_deal: deal,
+      subscriptions_apply_retention_offer_if_unchanged: applied,
     });
     for (const [nodeId, lengths] of Object.entries(expected[slug]!)) {
       const call = calls.find(entry => entry.nodeId === nodeId);
@@ -823,7 +843,9 @@ test('an oversized order number cannot break ticket creation or CRM logging', as
   const oversized = { ...order, order_number, fulfillment_status };
   assert.ok(matchesJsonSchema(oversized, tools.commerce_get_order!.outputSchema));
   flow.pinData.refresh_order = oversized;
-  const calls = await checkCallArguments(flow, { helpdesk_create_ticket: { ticket_id: 'ticket_1', status: 'open' } });
+  const calls = await checkCallArguments(flow, {
+    helpdesk_create_ticket_if_no_open: { ticket_id: 'ticket_1', created: true, existing_open_ticket_id: null },
+  });
   const args = (nodeId: string) => {
     const call = calls.find(entry => entry.nodeId === nodeId);
     assert.ok(call && isObject(call.args), nodeId);
@@ -931,7 +953,7 @@ test('high-intent handoff exits before the wait unless the consent person key is
   assert.deepEqual(guard.input, { event: { $expr: 'trigger' } });
   assert.ok(typeof guard.code === 'string');
   assert.doesNotMatch(guard.code, /\/\/|\/\*|\*\/|#/);
-  assert.deepEqual(exit, { id: 'skipped_invalid_identity', type: 'noop', output: { reason: 'skipped-invalid-identity' } });
+  assert.deepEqual(exit, { id: 'skipped_invalid_identity', type: 'transform', output: { reason: 'skipped-invalid-identity' } });
   assert.deepEqual(flow.edges.filter(e => e.from === flow.trigger.id).map(e => e.to), [guard.id]);
   assert.deepEqual(flow.edges.filter(e => e.from === guard.id).map(e => e.to), ['identity_is_valid']);
   assert.deepEqual(flow.nodes.find(n => n.id === 'identity_is_valid')!.condition, {
@@ -1157,6 +1179,7 @@ test('cross-estate flows stop before any write when refreshed state shows the si
     ['estate-vip-churn-rescue', 'refresh_subscription', { active_cancellation_request_id: null }],
     ['estate-vip-churn-rescue', 'refresh_subscription', { active_cancellation_request_id: 'cancel_req_457' }],
     ['estate-vip-churn-rescue', 'refresh_subscription', { active_cancellation_request_id: '' }],
+    ['estate-vip-churn-rescue', 'refresh_subscription', { retention_offer_applied_for_request_id: 'cancel_req_456' }],
     ['estate-vip-churn-rescue', 'refresh_subscription', { contract_id: 'contract_457' }],
     ['estate-vip-churn-rescue', 'refresh_subscription', { customer_id: 'customer_457' }],
     ['estate-negative-review-escalation', 'refresh_review', { status: 'hidden' }],
@@ -1226,6 +1249,10 @@ test('VIP churn rescue qualifies on tier or lifetime value and gates the offer b
     contract_id: { $expr: 'steps.refresh_subscription.output.contract_id' }, offer_code: 'save_15_pct', discount_percent: percent,
     expected_cancellation_request_id: { $expr: 'steps.refresh_subscription.output.active_cancellation_request_id' },
     expected_contract_revision: { $expr: 'steps.refresh_subscription.output.contract_revision' },
+    expected_customer_id: { $expr: 'steps.refresh_subscription.output.customer_id' },
+    expected_amount_cents: { $expr: 'steps.refresh_subscription.output.amount_cents' },
+    expected_currency: { $expr: 'steps.refresh_subscription.output.currency' },
+    expected_next_billing_at: { $expr: 'coalesce(steps.refresh_subscription.output.next_billing_at, null)' },
   });
   assert.ok(isObject(approval.governedArgs) && isObject(approval.input));
   assert.deepEqual(approval.governedArgs, offer.args);
@@ -1276,7 +1303,7 @@ test('the retention discount is the largest whole percent up to 15 that stays wi
     [20000, 7, 1400], [150000, 1, 1500], [100000, 1, 1000], [6, 15, 0], [150001, 0, 0], [900000, 0, 0], [0, 0, 0],
   ] as const) {
     const subscription = { ...flow.pinData!.refresh_subscription as object, amount_cents };
-    const live = { refresh_subscription: subscription, recheck_subscription: subscription };
+    const live = { refresh_subscription: subscription };
     assert.ok(matchesJsonSchema(subscription, health), String(amount_cents));
     const probe = await simulateFlowDryRun({ ...flow, pinData }, { pinData: live });
     assert.ok(probe.ok, probe.error);
@@ -1308,95 +1335,104 @@ test('the retention discount is the largest whole percent up to 15 that stays wi
     assert.equal(requested[0].discount_cents, discount_cents);
     assert.equal(requested[0].discount_percent, discount_percent);
     assert.equal(requested[0].amount_cents, amount_cents);
+    assert.equal(requested[0].expected_amount_cents, amount_cents);
     const applied = run.steps.find(s => s.nodeId === 'apply_retention_offer')?.output;
     assert.ok(isObject(applied));
     assert.deepEqual(applied.args, {
-      contract_id: 'contract_456', offer_code: 'save_15_pct', discount_percent,
-      expected_cancellation_request_id: 'cancel_req_456', expected_contract_revision: 'rev_0007',
+      contract_id: 'contract_456',
+      offer_code: 'save_15_pct',
+      discount_percent,
+      expected_cancellation_request_id: 'cancel_req_456',
+      expected_contract_revision: 'rev_0007',
+      expected_customer_id: 'customer_456',
+      expected_amount_cents: amount_cents,
+      expected_currency: 'USD',
+      expected_next_billing_at: '2026-01-15T00:00:00Z',
     });
     assert.ok(matchesJsonSchema(applied.args, tools.subscriptions_apply_retention_offer_if_unchanged!.inputSchema));
   }
 });
 
-test('a contract revision that changes during the approval window skips the retention write', async () => {
+test('a cancellation request that already received a retention offer exits cleanly before opening tickets or proposing approval', async () => {
   const flow = crossEstateFlow('estate-vip-churn-rescue');
-  const before = flow.pinData?.refresh_subscription;
-  const after = flow.pinData?.recheck_subscription;
-  assert.ok(isObject(before) && isObject(after));
-  assert.equal(before.contract_revision, 'rev_0007');
-  assert.equal(after.contract_revision, before.contract_revision);
-  const compare = flow.nodes.find(n => n.id === 'compare_terms')!;
-  for (const [side, step] of [['a', 'refresh_subscription'], ['b', 'recheck_subscription']] as const) {
-    const rows = compare[side];
-    assert.ok(Array.isArray(rows) && isObject(rows[0]));
-    assert.deepEqual(rows[0].contract_revision, { $expr: `steps.${step}.output.contract_revision` });
-  }
+  const subscription = flow.pinData?.refresh_subscription;
+  assert.ok(isObject(subscription));
+  assert.equal(subscription.retention_offer_applied_for_request_id, null);
+  assert.deepEqual(flow.nodes.find(n => n.id === 'compare_prior_offer'), {
+    id: 'compare_prior_offer', type: 'compare_datasets',
+    a: [{ cancellation_request_id: { $expr: "coalesce(steps.refresh_subscription.output.active_cancellation_request_id, '')" } }],
+    b: [{ cancellation_request_id: { $expr: "coalesce(steps.refresh_subscription.output.retention_offer_applied_for_request_id, '')" } }],
+    keyField: 'cancellation_request_id',
+  });
+  const gate = flow.nodes.find(n => n.id === 'vip_still_cancelling')!;
+  assert.ok(isObject(gate.condition) && Array.isArray(gate.condition.children));
+  assert.deepEqual(gate.condition.children[3], {
+    op: 'none', path: 'steps.compare_prior_offer.output.same',
+    where: { op: 'exists', path: 'cancellation_request_id', value: true },
+  });
   const health = tools.subscriptions_get_contract_health!.outputSchema;
-  const decide = async (contract_revision: string) => {
-    const live = { ...after, contract_revision };
-    assert.ok(matchesJsonSchema(live, health), contract_revision);
-    const run = await simulateFlowDryRun(flow, {
-      pinData: { recheck_subscription: live },
-      onApprovalDryRun: () => ({ decision: 'approved', actionId: 'action_1', warrant: { actionId: 'action_1', warrantId: 'warrant_1' } }),
-    });
+  for (const [appliedFor, proceeds] of [
+    [null, true], ['cancel_req_100', true], ['cancel_req_456', false],
+  ] as const) {
+    const live = { ...subscription, retention_offer_applied_for_request_id: appliedFor };
+    assert.ok(matchesJsonSchema(live, health), String(appliedFor));
+    const run = await simulateFlowDryRun(flow, { pinData: { refresh_subscription: live }, strictKernelExpr: true });
     assert.ok(run.ok, run.error);
     assert.equal(run.executedExternalWrites, 0);
-    return run.steps.map(s => s.nodeId);
-  };
-  const unchanged = await decide('rev_0007');
-  assert.ok(unchanged.includes('apply_retention_offer'));
-  assert.equal(unchanged.at(-1), 'tag_offer_applied');
-  for (const contract_revision of ['rev_0008', 'rev_0007 ', 'REV_0007', 'r']) {
-    const moved = await decide(contract_revision);
-    assert.equal(moved.includes('apply_retention_offer'), false, contract_revision);
-    assert.equal(moved.includes('tag_offer_applied'), false, contract_revision);
-    assert.deepEqual(moved.slice(moved.indexOf('approve_retention') + 1), [
-      'recheck_subscription', 'compare_terms', 'still_eligible_after_approval', 'tag_offer_stale',
-    ], contract_revision);
+    assert.equal(run.steps.some(s => s.nodeId === 'approve_retention'), proceeds, String(appliedFor));
+    assert.equal(toolWrites(flow, run).length > 0, proceeds, String(appliedFor));
+    if (!proceeds) assert.equal(run.steps.at(-1)?.nodeId, gate.id);
   }
-  const { contract_revision: _revision, ...unversioned } = after;
-  assert.equal(matchesJsonSchema(unversioned, health), false);
-  const missing = await simulateFlowDryRun(flow, { pinData: { recheck_subscription: unversioned } });
-  assert.equal(missing.ok, false);
-  assert.equal(missing.executedExternalWrites, 0);
-  assert.equal(missing.steps.some(s => s.nodeId === 'apply_retention_offer'), false);
-  assert.equal(missing.steps.some(s => s.nodeId === 'tag_offer_applied'), false);
 });
 
-test('the approved retention write carries the expected cancellation request and contract revision for Connect to enforce', async () => {
+test('the approved retention write connects directly to Connect with all six atomic CAS preconditions and enforces conflict_reason null', async () => {
   const flow = crossEstateFlow('estate-vip-churn-rescue');
   const approval = flow.nodes.find(n => n.type === 'approval')!;
   const write = flow.nodes.find(n => n.id === 'apply_retention_offer')!;
   const descriptor = tools.subscriptions_apply_retention_offer_if_unchanged!;
   assert.equal(write.tool, 'subscriptions_apply_retention_offer_if_unchanged');
   assert.equal(write.schemaHash, descriptor.schemaHash);
-  assert.equal(write.schemaHash, 'sha256:afe9af915884659fed6d66c89387c80339a7357ecf5204930aee34b252156ca0');
+  assert.equal(write.schemaHash, 'sha256:bd3af50284f109cf5810b3d969b73665279d7efb1789b345578d02a5d221edf2');
   assert.equal(approval.governedSchemaHash, write.schemaHash);
+  for (const removed of ['recheck_subscription', 'compare_terms', 'still_eligible_after_approval']) {
+    assert.equal(flow.nodes.some(n => n.id === removed), false, removed);
+    assert.equal(Object.hasOwn(flow.pinData ?? {}, removed), false, removed);
+    assert.equal(Object.hasOwn(flow.ui?.positions ?? {}, removed), false, removed);
+  }
+  assert.deepEqual(flow.edges.filter(e => e.from === approval.id && e.port === 'approved').map(e => e.to), [write.id]);
+  assert.deepEqual(flow.edges.filter(e => e.to === write.id).map(e => [e.from, e.port]), [[approval.id, 'approved']]);
   assert.ok(isObject(descriptor.inputSchema) && Array.isArray(descriptor.inputSchema.required));
-  for (const key of ['expected_cancellation_request_id', 'expected_contract_revision']) assert.ok(descriptor.inputSchema.required.includes(key), key);
-  assert.ok(isObject(approval.governedArgs) && isObject(approval.input) && isObject(write.args));
-  const expected = {
+  const expected: Record<string, { $expr: string }> = {
     expected_cancellation_request_id: { $expr: 'steps.refresh_subscription.output.active_cancellation_request_id' },
     expected_contract_revision: { $expr: 'steps.refresh_subscription.output.contract_revision' },
+    expected_customer_id: { $expr: 'steps.refresh_subscription.output.customer_id' },
+    expected_amount_cents: { $expr: 'steps.refresh_subscription.output.amount_cents' },
+    expected_currency: { $expr: 'steps.refresh_subscription.output.currency' },
+    expected_next_billing_at: { $expr: 'coalesce(steps.refresh_subscription.output.next_billing_at, null)' },
   };
+  assert.ok(isObject(approval.governedArgs) && isObject(approval.input) && isObject(write.args));
   for (const [key, source] of Object.entries(expected)) {
+    assert.ok(descriptor.inputSchema.required.includes(key), key);
     assert.deepEqual(write.args[key], source, key);
     assert.deepEqual(approval.governedArgs[key], source, key);
     assert.deepEqual(approval.input[key], source, key);
-    assert.doesNotMatch(source.$expr, /recheck_subscription/);
   }
   const before = flow.pinData?.refresh_subscription;
   assert.ok(isObject(before) && flow.pinData);
   const { apply_retention_offer: pinnedResult, ...pinData } = flow.pinData;
   assert.ok(matchesJsonSchema(pinnedResult, descriptor.outputSchema));
-  const send = async (active_cancellation_request_id: string, contract_revision: string) => {
-    const live = { ...before, active_cancellation_request_id, contract_revision };
+  const send = async (overrides: Record<string, unknown>, triggerOverrides: Record<string, unknown> = {}) => {
+    const live: Record<string, unknown> = { ...before, ...overrides };
+    if (Object.hasOwn(overrides, 'next_billing_at') && overrides.next_billing_at === undefined) {
+      delete live.next_billing_at;
+    }
     const event = flow.pinData![flow.trigger.id];
     assert.ok(isObject(event) && isObject(event.properties));
-    const trigger = { ...event, properties: { ...event.properties, cancellation_request_id: active_cancellation_request_id } };
+    const trigger = { ...event, properties: { ...event.properties, ...triggerOverrides } };
     const requested: unknown[] = [];
     const run = await simulateFlowDryRun({ ...flow, pinData }, {
-      pinData: { [flow.trigger.id]: trigger, refresh_subscription: live, recheck_subscription: live },
+      strictKernelExpr: true,
+      pinData: { [flow.trigger.id]: trigger, refresh_subscription: live },
       onApprovalDryRun: (_node, args) => {
         requested.push(args);
         return { decision: 'approved', actionId: 'action_1', warrant: { actionId: 'action_1', warrantId: 'warrant_1' } };
@@ -1409,17 +1445,29 @@ test('the approved retention write carries the expected cancellation request and
     assert.ok(matchesJsonSchema(sent.args, descriptor.inputSchema));
     assert.equal(requested.length, 1);
     assert.ok(isObject(requested[0]));
-    assert.equal(requested[0].expected_cancellation_request_id, active_cancellation_request_id);
-    assert.equal(requested[0].expected_contract_revision, contract_revision);
+    for (const key of Object.keys(expected)) assert.deepEqual(requested[0][key], sent.args[key], key);
     return sent.args;
   };
-  assert.deepEqual(await send('cancel_req_456', 'rev_0007'), {
-    contract_id: 'contract_456', offer_code: 'save_15_pct', discount_percent: 12,
-    expected_cancellation_request_id: 'cancel_req_456', expected_contract_revision: 'rev_0007',
+  assert.deepEqual(await send({}), {
+    contract_id: 'contract_456',
+    offer_code: 'save_15_pct',
+    discount_percent: 12,
+    expected_cancellation_request_id: 'cancel_req_456',
+    expected_contract_revision: 'rev_0007',
+    expected_customer_id: 'customer_456',
+    expected_amount_cents: 12000,
+    expected_currency: 'USD',
+    expected_next_billing_at: '2026-01-15T00:00:00Z',
   });
-  const later = await send('cancel_req_900', 'rev_0031');
+  const later = await send(
+    { active_cancellation_request_id: 'cancel_req_900', contract_revision: 'rev_0031', customer_id: 'customer_900', currency: 'CAD', next_billing_at: undefined },
+    { cancellation_request_id: 'cancel_req_900', customer_id: 'customer_900' },
+  );
   assert.equal(later.expected_cancellation_request_id, 'cancel_req_900');
   assert.equal(later.expected_contract_revision, 'rev_0031');
+  assert.equal(later.expected_customer_id, 'customer_900');
+  assert.equal(later.expected_currency, 'CAD');
+  assert.equal(later.expected_next_billing_at, null);
   const gate = flow.nodes.find(n => n.id === 'offer_was_applied')!;
   assert.deepEqual(gate, {
     id: 'offer_was_applied', type: 'branch',
@@ -1427,7 +1475,17 @@ test('the approved retention write carries the expected cancellation request and
       op: 'and',
       children: [
         { op: 'eq', path: 'steps.apply_retention_offer.output.applied', value: true },
-        { op: 'any', path: 'steps.verify_applied_contract.output.same', where: { op: 'neq', path: 'contract_id', value: '' } },
+        { op: 'eq', path: 'steps.apply_retention_offer.output.conflict_reason', value: null },
+        {
+          op: 'any', path: 'steps.verify_applied_contract.output.same',
+          where: {
+            op: 'and',
+            children: [
+              { op: 'neq', path: 'contract_id', value: '' },
+              { op: 'neq', path: 'cancellation_request_id', value: '' },
+            ],
+          },
+        },
       ],
     },
   });
@@ -1437,123 +1495,26 @@ test('the approved retention write carries the expected cancellation request and
     ['true', 'tag_offer_applied'], ['false', 'tag_offer_stale'],
   ]);
   assert.deepEqual(flow.edges.filter(e => e.to === 'tag_offer_applied').map(e => [e.from, e.port]), [[gate.id, 'true']]);
-  for (const conflict_reason of ['contract_revision_mismatch', 'cancellation_request_mismatch']) {
-    const refused = { applied: false, contract_id: 'contract_456', contract_revision: 'rev_0009', conflict_reason };
-    assert.ok(matchesJsonSchema(refused, descriptor.outputSchema));
-    const run = await simulateFlowDryRun(flow, { pinData: { apply_retention_offer: refused } });
+  const stale = flow.nodes.find(n => n.id === 'tag_offer_stale')!;
+  assert.equal(stale.sideEffects, 'idempotent');
+  assert.equal(stale.warrantRef, undefined);
+  for (const conflict_reason of ['offer_already_applied_for_request', 'revision_mismatch', 'terms_changed', 'cancellation_inactive']) {
+    const refused = {
+      applied: false, contract_id: 'contract_456', cancellation_request_id: 'cancel_req_456', contract_revision: 'rev_0009', conflict_reason,
+    };
+    assert.ok(matchesJsonSchema(refused, descriptor.outputSchema), conflict_reason);
+    const run = await simulateFlowDryRun(flow, { pinData: { apply_retention_offer: refused }, strictKernelExpr: true });
     assert.ok(run.ok, run.error);
     const ids = run.steps.map(s => s.nodeId);
     assert.equal(ids.includes('tag_offer_applied'), false, conflict_reason);
     assert.deepEqual(ids.slice(-4), ['apply_retention_offer', 'verify_applied_contract', 'offer_was_applied', 'tag_offer_stale'], conflict_reason);
+    const contradictory = { ...refused, applied: true };
+    const blocked = await simulateFlowDryRun(flow, { pinData: { apply_retention_offer: contradictory }, strictKernelExpr: true });
+    assert.ok(blocked.ok, blocked.error);
+    const blockedIds = blocked.steps.map(s => s.nodeId);
+    assert.equal(blockedIds.includes('tag_offer_applied'), false, `contradictory ${conflict_reason}`);
+    assert.deepEqual(blockedIds.slice(-4), ['apply_retention_offer', 'verify_applied_contract', 'offer_was_applied', 'tag_offer_stale'], `contradictory ${conflict_reason}`);
   }
-});
-
-test('an approved retention offer is applied only if the contract is still cancelling on unchanged terms', async () => {
-  const flow = crossEstateFlow('estate-vip-churn-rescue');
-  const approval = flow.nodes.find(n => n.type === 'approval')!;
-  const recheck = flow.nodes.find(n => n.id === 'recheck_subscription')!;
-  const compare = flow.nodes.find(n => n.id === 'compare_terms')!;
-  const gate = flow.nodes.find(n => n.id === 'still_eligible_after_approval')!;
-  const first = flow.nodes.find(n => n.id === 'refresh_subscription')!;
-  assert.deepEqual(flow.edges.filter(e => e.from === approval.id && e.port === 'approved').map(e => e.to), [recheck.id]);
-  assert.deepEqual(flow.edges.filter(e => e.to === 'apply_retention_offer').map(e => [e.from, e.port]), [[gate.id, 'true']]);
-  assert.deepEqual(flow.edges.filter(e => e.from === gate.id).map(e => [e.port, e.to]), [
-    ['true', 'apply_retention_offer'], ['false', 'tag_offer_stale'],
-  ]);
-  assert.equal(recheck.type, 'refresh_entity');
-  assert.equal(recheck.tool, first.tool);
-  assert.equal(recheck.schemaHash, first.schemaHash);
-  const terms = (step: string) => [{
-    contract_id: { $expr: `steps.${step}.output.contract_id` },
-    customer_id: { $expr: `coalesce(steps.${step}.output.customer_id, '')` },
-    active_cancellation_request_id: { $expr: `coalesce(steps.${step}.output.active_cancellation_request_id, '')` },
-    contract_revision: { $expr: `steps.${step}.output.contract_revision` },
-    amount_cents: { $expr: `steps.${step}.output.amount_cents` },
-    currency: { $expr: `steps.${step}.output.currency` },
-    next_billing_at: { $expr: `coalesce(steps.${step}.output.next_billing_at, 'unscheduled')` },
-  }];
-  assert.deepEqual(compare.a, terms(first.id));
-  assert.deepEqual(compare.b, terms(recheck.id));
-  assert.deepEqual(gate.condition, {
-    op: 'and',
-    children: [
-      { op: 'eq', path: 'steps.recheck_subscription.output.status', value: 'active' },
-      { op: 'eq', path: 'steps.recheck_subscription.output.cancellation_requested', value: true },
-      { op: 'any', path: 'steps.compare_terms.output.same', where: { op: 'exists', path: 'contract_id', value: true } },
-    ],
-  });
-  const stale = flow.nodes.find(n => n.id === 'tag_offer_stale')!;
-  assert.equal(stale.sideEffects, 'idempotent');
-  assert.equal(stale.warrantRef, undefined);
-  const current = flow.pinData?.recheck_subscription;
-  assert.ok(isObject(current));
-  const afterApproval = async (changed: Record<string, unknown>) => {
-    const live = { ...current, ...changed };
-    assert.ok(matchesJsonSchema(live, tools.subscriptions_get_contract_health!.outputSchema), JSON.stringify(changed));
-    const run = await simulateFlowDryRun(flow, { pinData: { recheck_subscription: live } });
-    assert.ok(run.ok, run.error);
-    assert.equal(run.executedExternalWrites, 0);
-    const ids = run.steps.map(s => s.nodeId);
-    return ids.slice(ids.indexOf(approval.id) + 1);
-  };
-  assert.deepEqual(await afterApproval({}), [
-    'recheck_subscription', 'compare_terms', 'still_eligible_after_approval', 'apply_retention_offer',
-    'verify_applied_contract', 'offer_was_applied', 'tag_offer_applied',
-  ]);
-  assert.deepEqual(await afterApproval({ lifetime_value_cents: 1, tier: 'standard', renewal_count: 33 }), [
-    'recheck_subscription', 'compare_terms', 'still_eligible_after_approval', 'apply_retention_offer',
-    'verify_applied_contract', 'offer_was_applied', 'tag_offer_applied',
-  ]);
-  for (const changed of [
-    { cancellation_requested: false }, { status: 'paused' }, { status: 'cancelled' }, { amount_cents: 9000 },
-    { amount_cents: 12001 }, { currency: 'CAD' }, { contract_id: 'contract_457' }, { contract_revision: 'rev_0008' },
-    { active_cancellation_request_id: 'cancel_req_457' }, { active_cancellation_request_id: null },
-    { next_billing_at: '2026-01-16T00:00:00Z' }, { next_billing_at: '2026-02-15T00:00:00Z' },
-  ]) {
-    assert.deepEqual(await afterApproval(changed), [
-      'recheck_subscription', 'compare_terms', 'still_eligible_after_approval', 'tag_offer_stale',
-    ], JSON.stringify(changed));
-  }
-  const { next_billing_at: _billing, ...undated } = current;
-  assert.ok(matchesJsonSchema(undated, tools.subscriptions_get_contract_health!.outputSchema));
-  const unscheduled = await simulateFlowDryRun(flow, { pinData: { recheck_subscription: undated } });
-  assert.ok(unscheduled.ok, unscheduled.error);
-  assert.equal(unscheduled.steps.some(s => s.nodeId === 'apply_retention_offer'), false);
-  assert.equal(unscheduled.steps.at(-1)?.nodeId, 'tag_offer_stale');
-  const { next_billing_at: _first, ...undatedFirst } = flow.pinData!.refresh_subscription as Record<string, unknown>;
-  const neverScheduled = await simulateFlowDryRun(flow, { pinData: { refresh_subscription: undatedFirst, recheck_subscription: undated } });
-  assert.ok(neverScheduled.ok, neverScheduled.error);
-  assert.equal(neverScheduled.steps.at(-1)?.nodeId, 'tag_offer_applied');
-});
-
-test('a billing date that moves during the approval window withholds the retention discount', async () => {
-  const flow = crossEstateFlow('estate-vip-churn-rescue');
-  const compare = flow.nodes.find(n => n.id === 'compare_terms')!;
-  for (const [side, step] of [['a', 'refresh_subscription'], ['b', 'recheck_subscription']] as const) {
-    const rows = compare[side];
-    assert.ok(Array.isArray(rows) && isObject(rows[0]));
-    assert.deepEqual(rows[0].next_billing_at, { $expr: `coalesce(steps.${step}.output.next_billing_at, 'unscheduled')` });
-  }
-  const before = flow.pinData?.refresh_subscription;
-  const after = flow.pinData?.recheck_subscription;
-  assert.ok(isObject(before) && isObject(after));
-  assert.equal(before.next_billing_at, after.next_billing_at);
-  const decide = async (next_billing_at: string) => {
-    const run = await simulateFlowDryRun(flow, {
-      pinData: { recheck_subscription: { ...after, next_billing_at } },
-      onApprovalDryRun: () => ({ decision: 'approved', actionId: 'action_1', warrant: { actionId: 'action_1', warrantId: 'warrant_1' } }),
-    });
-    assert.ok(run.ok, run.error);
-    assert.equal(run.executedExternalWrites, 0);
-    return run.steps.map(s => s.nodeId);
-  };
-  const unchanged = await decide(String(before.next_billing_at));
-  assert.ok(unchanged.includes('apply_retention_offer'));
-  assert.equal(unchanged.at(-1), 'tag_offer_applied');
-  const moved = await decide('2026-01-22T00:00:00Z');
-  assert.equal(moved.includes('apply_retention_offer'), false);
-  assert.equal(moved.includes('tag_offer_applied'), false);
-  assert.equal(moved.at(-1), 'tag_offer_stale');
 });
 
 test('the experiment guardrail must report healthy or warning before any handoff write', async () => {
@@ -1660,7 +1621,7 @@ test('negative review escalation carries identifiers only and never forwards rev
     'review_id', 'product_id', 'store_id', 'order_id', 'customer_id', 'rating', 'status', 'alert_status', 'alert_id',
     'open_ticket_id', 'response_status', 'verified_purchase', 'helpful_count', 'updated_at',
   ]);
-  const ticket = flow.nodes.find(n => n.tool === 'helpdesk_create_ticket')!;
+  const ticket = flow.nodes.find(n => n.tool === 'helpdesk_create_ticket_if_no_open')!;
   assert.ok(isObject(ticket.args));
   assert.equal(ticket.args.priority, 'high');
   assert.equal(ticket.args.sla_tier, 'priority');
@@ -1677,7 +1638,7 @@ test('high-intent handoff waits, then acts only on state refreshed after the wai
   const before = ['validate_identity', 'identity_is_valid', 'skipped_invalid_identity'];
   const after = reachableFrom(flow, wait.id);
   for (const node of flow.nodes.filter(n => n.id !== wait.id)) assert.equal(after.has(node.id), !before.includes(node.id), node.id);
-  for (const id of before) assert.ok(['code', 'branch', 'noop'].includes(flow.nodes.find(n => n.id === id)!.type), id);
+  for (const id of before) assert.ok(['code', 'branch', 'transform'].includes(flow.nodes.find(n => n.id === id)!.type), id);
   const deal = flow.nodes.find(n => n.tool === 'crm_upsert_deal')!;
   assert.ok(isObject(deal.args));
   assert.deepEqual(deal.args.amount_cents, { $expr: 'steps.refresh_funnel.output.cart_value_cents' });
@@ -1692,12 +1653,10 @@ test('an approval granted for one cancellation request never discounts a later r
   const trigger = registry.getTriggerByEventName('cancellation_requested')!;
   const event = flow.pinData?.[flow.trigger.id];
   const before = flow.pinData?.refresh_subscription;
-  const after = flow.pinData?.recheck_subscription;
-  assert.ok(isObject(event) && isObject(event.properties) && isObject(before) && isObject(after));
+  assert.ok(isObject(event) && isObject(event.properties) && isObject(before));
   assert.ok(matchesJsonSchema(event.properties, trigger.propertiesSchema));
   assert.equal(event.properties.cancellation_request_id, 'cancel_req_456');
   assert.equal(before.active_cancellation_request_id, 'cancel_req_456');
-  assert.equal(after.active_cancellation_request_id, 'cancel_req_456');
   assert.deepEqual(flow.nodes.find(n => n.id === 'compare_request'), {
     id: 'compare_request', type: 'compare_datasets',
     a: [{
@@ -1724,7 +1683,6 @@ test('an approval granted for one cancellation request never discounts a later r
   const order = flow.nodes.map(n => n.id);
   assert.ok(order.indexOf('compare_request') < order.indexOf(first.id));
   assert.ok(reachableFrom(flow, 'compare_request').has(approval.id));
-  const health = tools.subscriptions_get_contract_health!.outputSchema;
   const decide = async (pinData: Record<string, unknown>) => {
     const requested: unknown[] = [];
     const run = await simulateFlowDryRun(flow, {
@@ -1744,25 +1702,24 @@ test('an approval granted for one cancellation request never discounts a later r
   assert.ok(isObject(unchanged.requested[0]));
   assert.equal(unchanged.requested[0].cancellation_request_id, 'cancel_req_456');
   assert.equal(unchanged.ids.at(-1), 'tag_offer_applied');
-  const reopened: Record<string, unknown> = { ...after, active_cancellation_request_id: 'cancel_req_457' };
-  assert.ok(matchesJsonSchema(reopened, health));
-  for (const key of ['contract_id', 'status', 'cancellation_requested', 'amount_cents', 'currency', 'next_billing_at']) {
-    assert.deepEqual(reopened[key], before[key], key);
-  }
-  const second = await decide({ recheck_subscription: reopened });
-  assert.equal(second.requested.length, 1);
-  assert.equal(second.ids.includes('apply_retention_offer'), false);
-  assert.equal(second.ids.includes('tag_offer_applied'), false);
-  assert.deepEqual(second.ids.slice(second.ids.indexOf(approval.id) + 1), [
-    'recheck_subscription', 'compare_terms', 'still_eligible_after_approval', 'tag_offer_stale',
-  ]);
-  const stale = second.run.steps.find(s => s.nodeId === 'tag_offer_stale')?.output;
-  assert.ok(isObject(stale) && isObject(stale.args));
-  assert.equal(stale.args.tag, 'retention-offer-not-applied-terms-changed');
-  for (const active_cancellation_request_id of [null, '']) {
-    const withdrawn = await decide({ recheck_subscription: { ...after, active_cancellation_request_id } });
-    assert.equal(withdrawn.ids.includes('apply_retention_offer'), false);
-    assert.equal(withdrawn.ids.at(-1), 'tag_offer_stale');
+  for (const conflict_reason of ['cancellation_inactive', 'offer_already_applied_for_request'] as const) {
+    const conflict = await decide({
+      apply_retention_offer: {
+        applied: false,
+        contract_id: 'contract_456',
+        cancellation_request_id: 'cancel_req_456',
+        contract_revision: 'rev_0008',
+        conflict_reason,
+      },
+    });
+    assert.equal(conflict.requested.length, 1);
+    assert.equal(conflict.ids.includes('tag_offer_applied'), false);
+    assert.deepEqual(conflict.ids.slice(conflict.ids.indexOf(approval.id) + 1), [
+      'apply_retention_offer', 'verify_applied_contract', 'offer_was_applied', 'tag_offer_stale',
+    ]);
+    const stale = conflict.run.steps.find(s => s.nodeId === 'tag_offer_stale')?.output;
+    assert.ok(isObject(stale) && isObject(stale.args));
+    assert.equal(stale.args.tag, 'retention-offer-not-applied-terms-changed');
   }
   for (const active_cancellation_request_id of ['cancel_req_457', null, '']) {
     const superseded = await decide({ refresh_subscription: { ...before, active_cancellation_request_id } });
@@ -1798,11 +1755,15 @@ test('the refreshed review decides between opening a ticket, finishing an open e
   assert.doesNotMatch(prepare.code, /\/\/|\/\*|\*\/|#/);
   assert.doesNotMatch(prepare.code, /Date|Math\.random|fetch|crypto/);
   assert.deepEqual(prepare.input, {
-    review: { $expr: 'steps.refresh_review.output' }, review_id: { $expr: 'trigger.properties.review_id' },
+    review: { $expr: 'steps.refresh_review.output' },
+    review_id: { $expr: 'trigger.properties.review_id' },
+    store_id: { $expr: 'trigger.properties.store_id' },
+    product_id: { $expr: 'trigger.properties.product_id' },
   });
   assert.deepEqual(flow.edges.filter(e => e.from === 'refresh_review').map(e => e.to), [prepare.id]);
   assert.deepEqual(flow.edges.filter(e => e.from === prepare.id).map(e => [e.port, e.to]), [['out', 'refresh_order']]);
-  assert.deepEqual(flow.pinData.prepare_escalation, runCodeNode(prepare, { review, review_id: 'review_789' }));
+  const matchArgs = { review_id: 'review_789', store_id: 'store_123', product_id: 'product_321' };
+  assert.deepEqual(flow.pinData.prepare_escalation, runCodeNode(prepare, { review, ...matchArgs }));
   const gate = flow.nodes.find(n => n.id === 'still_needs_recovery')!;
   assert.ok(isObject(gate.condition) && Array.isArray(gate.condition.children));
   assert.deepEqual(gate.condition.children[4], { op: 'exists', path: 'steps.refresh_review.output.alert_id', value: true });
@@ -1812,7 +1773,7 @@ test('the refreshed review decides between opening a ticket, finishing an open e
   });
   assert.doesNotMatch(JSON.stringify(flow.nodes.filter(n => ['branch', 'switch'].includes(n.type))), /open_ticket_id/);
   assert.deepEqual(flow.nodes.find(n => n.id === 'ticket_not_opened'), {
-    id: 'ticket_not_opened', type: 'noop', output: { reason: 'open-ticket-not-ruled-out' },
+    id: 'ticket_not_opened', type: 'transform', output: { reason: 'open-ticket-not-ruled-out' },
   });
   assert.deepEqual(flow.edges.filter(e => e.from === gate.id).map(e => [e.port, e.to]), [['true', 'route_escalation']]);
   assert.deepEqual(flow.edges.filter(e => e.from === 'route_escalation').map(e => [e.port, e.to]), [
@@ -1831,8 +1792,8 @@ test('the refreshed review decides between opening a ticket, finishing an open e
   assert.deepEqual(flow.nodes.find(n => n.id === 'tag_suppression')!.idempotencyKey, { $expr: 'steps.prepare_escalation.output.suppressionKey' });
   const state = tools.reviews_get_review_state!.outputSchema;
   const keys = escalationKeys('review_789', 'alert_789');
-  const decide = async (current: Record<string, unknown>) => {
-    const { output, run } = await runWithComputedCode(flow, prepare.id, { refresh_review: current });
+  const decide = async (current: Record<string, unknown>, extraPin: Record<string, unknown> = {}) => {
+    const { output, run } = await runWithComputedCode(flow, prepare.id, { refresh_review: current, ...extraPin });
     assert.ok(isObject(output) && typeof output.mode === 'string');
     assert.ok(['create_ticket', 'recover_downstream', 'skip'].includes(output.mode), output.mode);
     for (const name of ['idempotencyKey', 'activityKey', 'suppressionKey']) assert.equal(output[name] !== '', output.mode !== 'skip', name);
@@ -1842,13 +1803,22 @@ test('the refreshed review decides between opening a ticket, finishing an open e
   const fresh = await decide(review);
   assert.deepEqual(fresh.output, { mode: 'create_ticket', existingTicketId: '', ...keys });
   assert.deepEqual(fresh.writes.map(s => s.nodeId), ['open_sla_ticket', 'log_account_risk', 'tag_suppression']);
-  assert.deepEqual(fresh.tools.slice(-4), ['route_escalation', 'helpdesk_create_ticket', 'crm_log_activity', 'campaigns_add_suppression_tag']);
+  assert.deepEqual(fresh.tools.slice(-4), ['route_escalation', 'helpdesk_create_ticket_if_no_open', 'crm_log_activity', 'campaigns_add_suppression_tag']);
+  const atomicExisting = await decide(review, {
+    open_sla_ticket: { ticket_id: 'tkt_human_88', created: false, existing_open_ticket_id: 'tkt_human_88' },
+  });
+  const atomicActivity = atomicExisting.writes.find(s => s.nodeId === 'log_account_risk')?.output;
+  assert.ok(isObject(atomicActivity) && isObject(atomicActivity.args));
+  assert.equal(
+    atomicActivity.args.body,
+    'A low rating on order ord_789 opened Helpdesk ticket tkt_human_88. Account health was watch at the time.',
+  );
   for (const open_ticket_id of ['tkt_existing', 'ticket_9102', 'x'.repeat(128)]) {
     const current = { ...review, open_ticket_id };
     assert.ok(matchesJsonSchema(current, state), open_ticket_id);
     const recovered = await decide(current);
     assert.deepEqual(recovered.output, { mode: 'recover_downstream', existingTicketId: open_ticket_id, ...keys }, open_ticket_id);
-    assert.equal(recovered.tools.includes('helpdesk_create_ticket'), false, open_ticket_id);
+    assert.equal(recovered.tools.includes('helpdesk_create_ticket_if_no_open'), false, open_ticket_id);
     assert.equal(recovered.run.steps.some(s => s.nodeId === 'open_sla_ticket'), false, open_ticket_id);
     assert.deepEqual(recovered.tools.slice(-3), ['route_escalation', 'crm_log_activity', 'campaigns_add_suppression_tag'], open_ticket_id);
     assert.deepEqual(recovered.writes.map(s => s.nodeId), ['log_account_risk', 'tag_suppression'], open_ticket_id);
@@ -1877,28 +1847,36 @@ test('the refreshed review decides between opening a ticket, finishing an open e
     assert.equal(unknown.tools.at(-1), 'ticket_not_opened', JSON.stringify(open_ticket_id));
     assert.equal(unknown.writes.length, 0, JSON.stringify(open_ticket_id));
   }
-  assert.deepEqual(runCodeNode(prepare, { review: {}, review_id: 'review_789' }), escalationSkipped);
-  assert.deepEqual(runCodeNode(prepare, { review: { open_ticket_id: null }, review_id: 'review_789' }), escalationSkipped);
-  assert.deepEqual(runCodeNode(prepare, { review: { open_ticket_id: 'tkt_existing' }, review_id: 'review_789' }), escalationSkipped);
+  assert.deepEqual(runCodeNode(prepare, { review: {}, ...matchArgs }), escalationSkipped);
+  assert.deepEqual(runCodeNode(prepare, { review: { open_ticket_id: null }, ...matchArgs }), escalationSkipped);
+  assert.deepEqual(runCodeNode(prepare, { review: { open_ticket_id: 'tkt_existing' }, ...matchArgs }), escalationSkipped);
   for (const invalid of [undefined, null, 'review', 7, []]) {
-    assert.deepEqual(runCodeNode(prepare, { review: invalid, review_id: 'review_789' }), escalationSkipped);
+    assert.deepEqual(runCodeNode(prepare, { review: invalid, ...matchArgs }), escalationSkipped);
   }
   for (const open_ticket_id of [null, 'tkt_existing']) {
     for (const changed of [
       { alert_id: null }, { alert_id: '' }, { alert_id: '   ' }, { status: 'hidden' }, { verified_purchase: false }, { rating: 3 }, { rating: '1' },
     ]) {
-      assert.deepEqual(runCodeNode(prepare, { review: { ...review, open_ticket_id, ...changed }, review_id: 'review_789' }), escalationSkipped, JSON.stringify(changed));
+      assert.deepEqual(runCodeNode(prepare, { review: { ...review, open_ticket_id, ...changed }, ...matchArgs }), escalationSkipped, JSON.stringify(changed));
     }
-    for (const review_id of [undefined, null, '', '   ', 7]) {
-      assert.deepEqual(runCodeNode(prepare, { review: { ...review, open_ticket_id }, review_id }), escalationSkipped, String(review_id));
+    for (const key of ['review_id', 'store_id', 'product_id'] as const) {
+      for (const bad of [undefined, null, '', '   ', 7]) {
+        assert.deepEqual(runCodeNode(prepare, { review: { ...review, open_ticket_id }, ...matchArgs, [key]: bad }), escalationSkipped, `${key}:${String(bad)}`);
+      }
     }
     const { review_id: _review, ...unnamed } = review;
+    const { store_id: _store, ...unlocated } = review;
+    const { product_id: _product, ...unlisted } = review;
     for (const other of [
       { ...review, review_id: 'review_790' }, { ...review, review_id: 'review_789 ' }, { ...review, review_id: 'REVIEW_789' },
       { ...review, review_id: null }, { ...review, review_id: 789 }, unnamed,
+      { ...review, store_id: 'store_999' }, { ...review, store_id: 'store_123 ' }, { ...review, store_id: 'STORE_123' },
+      { ...review, store_id: null }, { ...review, store_id: 123 }, unlocated,
+      { ...review, product_id: 'product_999' }, { ...review, product_id: 'product_321 ' }, { ...review, product_id: 'PRODUCT_321' },
+      { ...review, product_id: null }, { ...review, product_id: 321 }, unlisted,
     ]) {
       const mismatched = await decide({ ...other, open_ticket_id });
-      assert.deepEqual(mismatched.output, escalationSkipped, JSON.stringify(other.review_id));
+      assert.deepEqual(mismatched.output, escalationSkipped, JSON.stringify([other.review_id, other.store_id, other.product_id]));
       assert.equal(mismatched.tools.at(-1), 'ticket_not_opened');
       assert.equal(mismatched.writes.length, 0);
     }
@@ -1910,10 +1888,12 @@ test('the refreshed review decides between opening a ticket, finishing an open e
 
 test('the ticket idempotency key is stable across republished events and cannot collide across review and alert pairs', async () => {
   const flow = crossEstateFlow('estate-negative-review-escalation');
-  const ticket = flow.nodes.find(n => n.tool === 'helpdesk_create_ticket')!;
+  const ticket = flow.nodes.find(n => n.tool === 'helpdesk_create_ticket_if_no_open')!;
   const prepare = flow.nodes.find(n => n.id === 'prepare_escalation')!;
   assert.deepEqual(ticket.idempotencyKey, { $expr: 'steps.prepare_escalation.output.idempotencyKey' });
-  assert.equal(ticket.sideEffects, 'non_idempotent');
+  assert.equal(ticket.sideEffects, 'idempotent');
+  assert.ok(isObject(ticket.args));
+  assert.deepEqual(ticket.args.subject_ref, { $expr: "concat('review:', steps.refresh_review.output.review_id)" });
   assert.doesNotMatch(JSON.stringify(prepare), /event_id/);
   const event = flow.pinData?.[flow.trigger.id];
   const review = flow.pinData?.refresh_review;
@@ -1937,14 +1917,16 @@ test('the ticket idempotency key is stable across republished events and cannot 
   assert.equal(await keyFor('evt_review_published_7721', { rating: 2 }, { updated_at: '2026-01-02T09:30:04Z' }), first);
   assert.notEqual(await keyFor('evt_review_published_7722', {}, { alert_id: 'alert_790' }), first);
   assert.notEqual(await keyFor('evt_review_published_7723', { review_id: 'review_790' }, { review_id: 'review_790' }), first);
-  const renamed = { ...event, event_id: 'evt_review_published_7726', properties: { ...published, review_id: 'review_790' } };
-  const rejected = await runWithComputedCode(flow, prepare.id, { [flow.trigger.id]: renamed });
-  assert.deepEqual(rejected.output, escalationSkipped);
-  const reached = rejected.run.steps.map(s => flow.nodes.find(n => n.id === s.nodeId)!).map(n => n.tool ?? n.id);
-  assert.equal(reached.includes('helpdesk_create_ticket'), false);
-  assert.equal(reached.includes('campaigns_add_suppression_tag'), false);
-  assert.equal(reached.at(-1), 'ticket_not_opened');
-  assert.equal(toolWrites(flow, rejected.run).length, 0);
+  for (const mismatch of [{ review_id: 'review_790' }, { store_id: 'store_999' }, { product_id: 'product_999' }]) {
+    const renamed = { ...event, event_id: 'evt_review_published_7726', properties: { ...published, ...mismatch } };
+    const rejected = await runWithComputedCode(flow, prepare.id, { [flow.trigger.id]: renamed });
+    assert.deepEqual(rejected.output, escalationSkipped, JSON.stringify(mismatch));
+    const reached = rejected.run.steps.map(s => flow.nodes.find(n => n.id === s.nodeId)!).map(n => n.tool ?? n.id);
+    assert.equal(reached.includes('helpdesk_create_ticket_if_no_open'), false);
+    assert.equal(reached.includes('campaigns_add_suppression_tag'), false);
+    assert.equal(reached.at(-1), 'ticket_not_opened');
+    assert.equal(toolWrites(flow, rejected.run).length, 0);
+  }
   const left = await keyFor('evt_review_published_7724', { review_id: 'a:b' }, { review_id: 'a:b', alert_id: 'c' });
   const right = await keyFor('evt_review_published_7725', { review_id: 'a' }, { review_id: 'a', alert_id: 'b:c' });
   assert.equal(left, `neg-review:${pairDigest('a:b', 'c')}`);
@@ -1962,7 +1944,9 @@ test('the ticket idempotency key is stable across republished events and cannot 
     ['x'.repeat(128), 'y'.repeat(128)],
   ];
   const keys = pairs.map(([review_id, alert_id]) => {
-    const output = runCodeNode(prepare, { review: { ...review, review_id, alert_id }, review_id });
+    const output = runCodeNode(prepare, {
+      review: { ...review, review_id, alert_id }, review_id, store_id: 'store_123', product_id: 'product_321',
+    });
     assert.ok(isObject(output) && output.mode === 'create_ticket' && typeof output.idempotencyKey === 'string');
     assert.equal(output.idempotencyKey, `neg-review:${pairDigest(review_id!, alert_id!)}`);
     assert.match(output.idempotencyKey, HEADER_SAFE_KEY);
@@ -2136,7 +2120,7 @@ test('repeated cancellation events for one contract and request reuse the same t
   assert.deepEqual(offer.idempotencyKey, { $expr: 'steps.approve_retention.output.warrant.actionId' });
 });
 
-test('VIP churn rescue uses a standard approval node wired directly into post-approval CAS recheck and clean rejection handling', async () => {
+test('VIP churn rescue uses a standard approval node wired directly into atomic CAS apply and clean rejection handling', async () => {
   const flow = crossEstateFlow('estate-vip-churn-rescue');
   assert.deepEqual(validateFlowDefinition(flow), { ok: true, findings: [] });
   const clean = { valid: true, errors: [], warnings: [] };
@@ -2147,6 +2131,7 @@ test('VIP churn rescue uses a standard approval node wired directly into post-ap
   for (const removed of [
     'derive_approval_key', 'offer_already_executed', 'duplicate_rescue_request',
     'claim_rescue_request', 'rescue_request_is_new', 'claim_approved_offer', 'approved_offer_is_new',
+    'recheck_subscription', 'compare_terms', 'still_eligible_after_approval',
   ]) {
     assert.equal(flow.nodes.some(n => n.id === removed), false, removed);
     assert.equal(Object.hasOwn(flow.pinData ?? {}, removed), false, removed);
@@ -2157,11 +2142,12 @@ test('VIP churn rescue uses a standard approval node wired directly into post-ap
   assert.equal(approval.idempotencyKey, undefined);
   assert.ok(isObject(approval.input));
   assert.deepEqual(approval.input.customer_id, { $expr: 'steps.refresh_subscription.output.customer_id' });
+  assert.deepEqual(approval.input.expected_next_billing_at, { $expr: 'coalesce(steps.refresh_subscription.output.next_billing_at, null)' });
   assert.deepEqual(approval.input.next_billing_at, { $expr: "coalesce(steps.refresh_subscription.output.next_billing_at, 'unscheduled')" });
   assert.deepEqual(flow.edges.filter(e => e.from === 'offer_has_value').map(e => [e.port, e.to]), [['true', approval.id]]);
   assert.deepEqual(flow.edges.filter(e => e.to === approval.id).map(e => [e.from, e.port]), [['offer_has_value', 'true']]);
   assert.deepEqual(flow.edges.filter(e => e.from === approval.id).map(e => [e.port, e.to]), [
-    ['approved', 'recheck_subscription'],
+    ['approved', 'apply_retention_offer'],
     ['rejected', 'note_offer_declined'],
     ['expired', 'note_offer_declined'],
   ]);
@@ -2181,7 +2167,7 @@ test('VIP churn rescue uses a standard approval node wired directly into post-ap
       : event;
     const proposals: unknown[] = [];
     const run = await simulateFlowDryRun(flow, {
-      pinData: { [flow.trigger.id]: nextEvent, refresh_subscription: nextSub, recheck_subscription: nextSub },
+      pinData: { [flow.trigger.id]: nextEvent, refresh_subscription: nextSub },
       onApprovalDryRun: (_node, args) => {
         proposals.push(args);
         return { decision: 'approved', actionId: 'action_1', warrant: { actionId: 'action_1', warrantId: 'warrant_1' } };
@@ -2195,17 +2181,20 @@ test('VIP churn rescue uses a standard approval node wired directly into post-ap
   };
   const baseline = await proposalFor({});
   assert.equal(baseline.proposal.customer_id, 'customer_456');
+  assert.equal(baseline.proposal.expected_customer_id, 'customer_456');
   assert.equal(baseline.proposal.next_billing_at, '2026-01-15T00:00:00Z');
+  assert.equal(baseline.proposal.expected_next_billing_at, '2026-01-15T00:00:00Z');
   assert.equal(baseline.proposal.expected_contract_revision, 'rev_0007');
   assert.equal(baseline.proposal.expected_cancellation_request_id, 'cancel_req_456');
   assert.deepEqual(baseline.ids.slice(baseline.ids.indexOf(approval.id)), [
-    'approve_retention', 'recheck_subscription', 'compare_terms', 'still_eligible_after_approval',
-    'apply_retention_offer', 'verify_applied_contract', 'offer_was_applied', 'tag_offer_applied',
+    'approve_retention', 'apply_retention_offer', 'verify_applied_contract', 'offer_was_applied', 'tag_offer_applied',
   ]);
   const otherCustomer = await proposalFor({ customer_id: 'customer_999' }, 'customer_999');
   assert.equal(otherCustomer.proposal.customer_id, 'customer_999');
+  assert.equal(otherCustomer.proposal.expected_customer_id, 'customer_999');
   const unscheduled = await proposalFor({ next_billing_at: undefined });
   assert.equal(unscheduled.proposal.next_billing_at, 'unscheduled');
+  assert.equal(unscheduled.proposal.expected_next_billing_at, null);
   for (const decision of ['rejected', 'expired']) {
     const declined = await simulateFlowDryRun(flow, { pinData: { [approval.id]: { decision } } });
     assert.ok(declined.ok, declined.error);
@@ -2219,38 +2208,64 @@ test('VIP churn rescue uses a standard approval node wired directly into post-ap
   assert.equal(worthless.steps.some(s => s.nodeId === approval.id), false);
 });
 
-test('an applied offer that names another contract never tags the ticket as discounted', async () => {
+test('an applied offer that names another contract, another request or any conflict never tags the ticket as discounted', async () => {
   const flow = crossEstateFlow('estate-vip-churn-rescue');
   assert.deepEqual(flow.nodes.find(n => n.id === 'verify_applied_contract'), {
     id: 'verify_applied_contract', type: 'compare_datasets',
-    a: [{ contract_id: { $expr: "coalesce(steps.apply_retention_offer.output.contract_id, '')" } }],
-    b: [{ contract_id: { $expr: "coalesce(steps.recheck_subscription.output.contract_id, '')" } }],
+    a: [{
+      contract_id: { $expr: "coalesce(steps.apply_retention_offer.output.contract_id, '')" },
+      cancellation_request_id: { $expr: "coalesce(steps.apply_retention_offer.output.cancellation_request_id, '')" },
+    }],
+    b: [{
+      contract_id: { $expr: "coalesce(steps.refresh_subscription.output.contract_id, '')" },
+      cancellation_request_id: { $expr: "coalesce(steps.refresh_subscription.output.active_cancellation_request_id, '')" },
+    }],
     keyField: 'contract_id',
   });
   const order = flow.nodes.map(n => n.id);
   assert.ok(order.indexOf('apply_retention_offer') < order.indexOf('verify_applied_contract'));
   assert.ok(order.indexOf('verify_applied_contract') < order.indexOf('offer_was_applied'));
-  const recheck = flow.pinData?.recheck_subscription;
+  const subscription = flow.pinData?.refresh_subscription;
   const pinned = flow.pinData?.apply_retention_offer;
-  assert.ok(isObject(recheck) && isObject(pinned));
-  assert.equal(pinned.contract_id, recheck.contract_id);
+  assert.ok(isObject(subscription) && isObject(pinned));
+  assert.equal(pinned.contract_id, subscription.contract_id);
+  assert.equal(pinned.cancellation_request_id, subscription.active_cancellation_request_id);
   const result = tools.subscriptions_apply_retention_offer_if_unchanged!.outputSchema;
   const tail = ['apply_retention_offer', 'verify_applied_contract', 'offer_was_applied'];
   const after = async (applied: unknown) => {
-    const run = await simulateFlowDryRun(flow, { pinData: { apply_retention_offer: applied } });
+    const run = await simulateFlowDryRun(flow, { pinData: { apply_retention_offer: applied }, strictKernelExpr: true });
     assert.ok(run.ok, run.error);
     assert.equal(run.finalStatus, 'succeeded');
     assert.equal(run.executedExternalWrites, 0);
     return run.steps.map(s => s.nodeId);
   };
   assert.deepEqual((await after(offerApplied)).slice(-4), [...tail, 'tag_offer_applied']);
-  const other = { applied: true, contract_id: 'other_contract', contract_revision: 'rev_0008', conflict_reason: null };
+  const other = {
+    applied: true, contract_id: 'other_contract', cancellation_request_id: 'cancel_req_456', contract_revision: 'rev_0008', conflict_reason: null,
+  };
   assert.ok(matchesJsonSchema(other, result));
   const { contract_id: _contract, ...unnamed } = offerApplied;
+  const { cancellation_request_id: _req, ...unrequested } = offerApplied;
   for (const applied of [
-    other, { ...offerApplied, contract_id: 'contract_456 ' }, { ...offerApplied, contract_id: 'CONTRACT_456' },
-    { ...offerApplied, contract_id: '' }, { ...offerApplied, contract_id: null }, unnamed,
-    { ...offerApplied, applied: false }, { ...other, applied: false }, { ...offerApplied, applied: 'true' },
+    other,
+    { ...offerApplied, contract_id: 'contract_456 ' },
+    { ...offerApplied, contract_id: 'CONTRACT_456' },
+    { ...offerApplied, contract_id: '' },
+    { ...offerApplied, contract_id: null },
+    unnamed,
+    { ...offerApplied, cancellation_request_id: 'cancel_req_457' },
+    { ...offerApplied, cancellation_request_id: 'cancel_req_456 ' },
+    { ...offerApplied, cancellation_request_id: '' },
+    { ...offerApplied, cancellation_request_id: null },
+    unrequested,
+    { ...offerApplied, conflict_reason: 'revision_mismatch' },
+    { ...offerApplied, conflict_reason: 'offer_already_applied_for_request' },
+    { ...offerApplied, conflict_reason: 'terms_changed' },
+    { ...offerApplied, conflict_reason: 'cancellation_inactive' },
+    { ...offerApplied, conflict_reason: '' },
+    { ...offerApplied, applied: false },
+    { ...other, applied: false },
+    { ...offerApplied, applied: 'true' },
   ]) {
     const ids = await after(applied);
     assert.equal(ids.includes('tag_offer_applied'), false, JSON.stringify(applied));
@@ -2261,8 +2276,7 @@ test('an applied offer that names another contract never tags the ticket as disc
 test('a refreshed contract or customer other than the one the cancellation event names gets no write and no approval', async () => {
   const flow = crossEstateFlow('estate-vip-churn-rescue');
   const subscription = flow.pinData?.refresh_subscription;
-  const recheck = flow.pinData?.recheck_subscription;
-  assert.ok(isObject(subscription) && isObject(recheck));
+  assert.ok(isObject(subscription));
   const health = tools.subscriptions_get_contract_health!.outputSchema;
   const outcome = async (pinData: Record<string, unknown>) => {
     for (const state of Object.values(pinData)) assert.ok(matchesJsonSchema(state, health), JSON.stringify(state));
@@ -2291,12 +2305,6 @@ test('a refreshed contract or customer other than the one the cancellation event
     assert.equal(other.approvals.length, 0, JSON.stringify(changed));
     assert.equal(toolWrites(flow, other.run).length, 0, JSON.stringify(changed));
     assert.equal(other.ids.includes('approve_retention'), false, JSON.stringify(changed));
-  }
-  for (const changed of [{ contract_id: 'contract_457' }, { customer_id: 'customer_457' }]) {
-    const moved = await outcome({ recheck_subscription: { ...recheck, ...changed } });
-    assert.equal(moved.approvals.length, 1, JSON.stringify(changed));
-    assert.equal(moved.ids.includes('apply_retention_offer'), false, JSON.stringify(changed));
-    assert.equal(moved.ids.at(-1), 'tag_offer_stale', JSON.stringify(changed));
   }
 });
 
@@ -2386,7 +2394,7 @@ test('a refreshed order other than the one the review names opens no ticket and 
     assert.equal(run.executedExternalWrites, 0);
     return { run, tools: toolWrites(flow, run).map(s => flow.nodes.find(n => n.id === s.nodeId)!.tool) };
   };
-  assert.deepEqual((await reached({})).tools, ['helpdesk_create_ticket', 'crm_log_activity', 'campaigns_add_suppression_tag']);
+  assert.deepEqual((await reached({})).tools, ['helpdesk_create_ticket_if_no_open', 'crm_log_activity', 'campaigns_add_suppression_tag']);
   assert.ok(matchesJsonSchema({ ...paid, order_id: 'ord_790' }, tools.commerce_get_order!.outputSchema));
   for (const order_id of ['ord_790', 'ord_789 ', 'ORD_789', '', null]) {
     const other = await reached({ refresh_order: { ...paid, order_id } });
@@ -2573,7 +2581,7 @@ test('high-intent recovery refreshes live marketing consent and skips journey en
       ],
     },
   });
-  assert.deepEqual(skipped, { id: 'skipped_marketing_ineligible', type: 'noop', output: { reason: 'skipped-marketing-ineligible' } });
+  assert.deepEqual(skipped, { id: 'skipped_marketing_ineligible', type: 'transform', output: { reason: 'skipped-marketing-ineligible' } });
   assert.deepEqual(flow.edges.filter(e => e.from === 'log_intent_signal').map(e => [e.port, e.to]), [['out', refresh.id]]);
   assert.deepEqual(flow.edges.filter(e => e.from === refresh.id).map(e => [e.port, e.to]), [['out', compare.id]]);
   assert.deepEqual(flow.edges.filter(e => e.from === compare.id).map(e => [e.port, e.to]), [['out', gate.id]]);
@@ -2629,4 +2637,36 @@ test('high-intent recovery refreshes live marketing consent and skips journey en
     assert.equal(blocked.ids.includes('enroll_followup'), false, JSON.stringify(invalid));
     assert.equal(blocked.ids.at(-1), skipped.id, JSON.stringify(invalid));
   }
+});
+
+test('skip-reason transform nodes emit real skip reasons in strict simulation and no noop nodes remain in estate templates', async () => {
+  for (const slug of crossEstateSlugs) {
+    const flow = crossEstateFlow(slug);
+    assert.deepEqual(flow.nodes.filter(n => n.type === 'noop'), [], slug);
+  }
+  const convertFlow = crossEstateFlow('estate-convert-high-intent-crm-handoff');
+  const invalidIdentity = await simulateFlowDryRun(convertFlow, {
+    strictKernelExpr: true,
+    pinData: {
+      validate_identity: {
+        valid: false, customer_id: '', session_id: '', visitor_id: '', person_key: '', deal_key: '', activity_key: '', enroll_key: '',
+      },
+    },
+  });
+  assert.ok(invalidIdentity.ok, invalidIdentity.error);
+  assert.deepEqual(invalidIdentity.steps.at(-1)?.output, { reason: 'skipped-invalid-identity' });
+  const profile = convertFlow.pinData?.refresh_marketing_profile as Record<string, unknown>;
+  const ineligible = await simulateFlowDryRun(convertFlow, {
+    strictKernelExpr: true,
+    pinData: { refresh_marketing_profile: { ...profile, suppressed: true } },
+  });
+  assert.ok(ineligible.ok, ineligible.error);
+  assert.deepEqual(ineligible.steps.at(-1)?.output, { reason: 'skipped-marketing-ineligible' });
+  const reviewFlow = crossEstateFlow('estate-negative-review-escalation');
+  const skippedReview = await simulateFlowDryRun(reviewFlow, {
+    strictKernelExpr: true,
+    pinData: { prepare_escalation: escalationSkipped },
+  });
+  assert.ok(skippedReview.ok, skippedReview.error);
+  assert.deepEqual(skippedReview.steps.at(-1)?.output, { reason: 'open-ticket-not-ruled-out' });
 });

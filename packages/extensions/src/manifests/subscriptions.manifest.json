@@ -576,6 +576,13 @@
             ],
             "maxLength": 128
           },
+          "retention_offer_applied_for_request_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 128
+          },
           "contract_revision": {
             "type": "string",
             "minLength": 1,
@@ -625,6 +632,7 @@
           "status",
           "cancellation_requested",
           "active_cancellation_request_id",
+          "retention_offer_applied_for_request_id",
           "contract_revision",
           "cancellation_reason_code",
           "tier",
@@ -841,7 +849,7 @@
     {
       "id": "subscriptions.apply_retention_offer_if_unchanged",
       "title": "Apply Retention Offer If Unchanged",
-      "description": "Apply a percentage retention offer only while the contract still has the expected cancellation request and contract revision. A mismatch applies nothing and reports the conflict.",
+      "description": "Apply a percentage retention offer atomically only when no retention offer has already been applied for expected_cancellation_request_id and the contract still matches all expected terms and revision. Connect enforces once-per-cancellation-request application even across newer contract revisions and rejects mismatches with applied false and conflict_reason.",
       "toolOrOperation": "subscriptions_apply_retention_offer_if_unchanged",
       "inputSchema": {
         "type": "object",
@@ -870,6 +878,27 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 128
+          },
+          "expected_customer_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "expected_amount_cents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "expected_currency": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 3
+          },
+          "expected_next_billing_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
           }
         },
         "required": [
@@ -877,7 +906,11 @@
           "offer_code",
           "discount_percent",
           "expected_cancellation_request_id",
-          "expected_contract_revision"
+          "expected_contract_revision",
+          "expected_customer_id",
+          "expected_amount_cents",
+          "expected_currency",
+          "expected_next_billing_at"
         ],
         "additionalProperties": false
       },
@@ -892,6 +925,11 @@
             "minLength": 1,
             "maxLength": 128
           },
+          "cancellation_request_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
           "contract_revision": {
             "type": "string",
             "minLength": 1,
@@ -902,12 +940,19 @@
               "string",
               "null"
             ],
-            "maxLength": 128
+            "enum": [
+              "offer_already_applied_for_request",
+              "revision_mismatch",
+              "terms_changed",
+              "cancellation_inactive",
+              null
+            ]
           }
         },
         "required": [
           "applied",
           "contract_id",
+          "cancellation_request_id",
           "contract_revision",
           "conflict_reason"
         ],
