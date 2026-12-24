@@ -4,6 +4,13 @@ All notable changes to Archway Flows are documented in this file.
 
 ## [Unreleased]
 
+### Public forms and chat
+- Limits per link for open runs (25), runs per UTC day (1,000) and paid chat answers per UTC day (200), set per organization with `PUT /internal/orgs/{orgId}/link-limits`. A link over a limit answers `429` `link_limit_exceeded`.
+- At most 2 synchronous replies wait at once per link and caller address.
+- The caller address comes only from `ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER`, `ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS` or a signed Studio header; IPv6 is counted per `/64` and `::ffff:` addresses as IPv4.
+- A chat message or form submission sent again with the same ID returns the stored reply.
+- A required boolean form field must be `true`.
+
 ### Vendor webhook lifecycle
 - Added `sql/0009_enc_kv_webhook_secret_ref.sql`, which lets `fl_trigger_subscriptions.webhook_secret_ref` hold `enc_kv:` references to sealed signing secrets. Existing installations apply it with the other transactional migrations, between `sql/0005_agent_ops_quota_reap_ids.sql` and `sql/setup-app-role.sql`. The API refuses to start with `ARCHWAY_FLOWS_CALLBACK_ENCRYPTION_KEYS` set until it is applied.
 - A webhook whose vendor-generated signing secret is replaced, rolled back or removed also deletes the sealed secret row, so no `vendor:webhook_secrets` rows are left behind.

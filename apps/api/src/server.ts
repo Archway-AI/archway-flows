@@ -3,6 +3,7 @@ import { createPool, assertEncKvWebhookSecretRefSupported, assertNonPrivilegedRu
 import { parseCallbackEncryptionKeyringEnv } from './agent-callbacks.js';
 import { resolveCopilotProviderFromEnv } from './copilot-wiring.js';
 import { createVendorWebhookRuntime } from './vendor-webhook-runtime.js';
+import { parseTrustedProxyHeader, parseTrustedProxyHops } from './client-address.js';
 import {
   createApp,
   createConsoleJwtAuthResolver,
@@ -137,6 +138,8 @@ const resolveWebhookSecret = (ref: string): string | null => {
   const value = process.env[envName];
   return typeof value === 'string' && value.length > 0 ? value : null;
 };
+const trustedProxyHeader = parseTrustedProxyHeader(process.env.ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER);
+const trustedProxyHops = parseTrustedProxyHops(process.env.ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS);
 const publicBaseUrl = process.env.ARCHWAY_FLOWS_PUBLIC_URL?.trim() || consoleResourceUri || undefined;
 const blobDir = process.env.ARCHWAY_FLOWS_BLOB_DIR?.trim();
 const blobStore = blobDir ? new LocalDiskBlobStore(blobDir) : undefined;
@@ -161,6 +164,8 @@ const app = createApp({
   vendorCredentialResolver: vendorRuntime.credentialResolver,
   ...(vendorRuntime.secretStoreConfigured ? { storeWebhookSecret: vendorRuntime.storeWebhookSecret, deleteWebhookSecret: vendorRuntime.deleteWebhookSecret } : {}),
   ...(publicBaseUrl ? { publicBaseUrl } : {}),
+  ...(trustedProxyHeader ? { trustedProxyHeader } : {}),
+  ...(trustedProxyHops !== undefined ? { trustedProxyHops } : {}),
   ...(copilotProvider ? { copilotProvider } : {}),
   ...(ledgerSecret && orgId
     ? { ledgerWebhookResolver: (slug: string) => (slug === ingressSlug ? { orgId, webhookSecret: ledgerSecret } : null) }
