@@ -40,6 +40,15 @@ const SCOPE_FILLER_WORDS: ReadonlySet<string> = new Set(
   ).split(' '),
 );
 
+const APPROVAL_REASON_RE = /\s(?:because|since|so)\s.*$/;
+const COURTESY_RE = /^(?:(?:please|now|entirely|completely|altogether)\s*)*$/;
+const BLANKET_SCOPE_RE = /^(?:the\s+)?(?:all|every)\b/;
+const BLANKET_REMOVAL_RE = new RegExp(
+  '^(?:the\\s+)?(?:all|every)\\s+(?:(?:the|our|its|existing|current|mandatory|required|manual|human|action)\\s+)*' +
+    '(?:approv(?:e|ed|als?)|reviews?|sign[\\s-]?offs?|ledgers?)' +
+    '(?:\\s+(?:step|node|gate|requirement|check|stage|block)s?)?(?:\\s+(?:entirely|completely|altogether|now|please))*$',
+);
+
 function isFlowNode(value: unknown): value is FlowNode {
   return isObject(value) && typeof value.id === 'string' && typeof value.type === 'string';
 }
@@ -145,8 +154,27 @@ function matchByWords<T extends { readonly names: readonly string[] }>(candidate
   return exact.length > 0 ? exact : covering(false);
 }
 
+export function mentionsBaselineStep(text: string, baseline: readonly BaselineWrite[]): boolean {
+  if (COURTESY_RE.test(text)) return false;
+  const words = scopeWords(text);
+  if (words.size === 0) return true;
+  const names = baseline.flatMap(write => [write, ...write.gates].flatMap(step => step.names));
+  return names.some(
+    name =>
+      [...scopeWords(name)].some(word => words.has(word)) ||
+      [name, name.replace(/[^\p{L}\p{N}_-]+/gu, '_')].some(form => replaceIdentifier(text, form, '') !== text),
+  );
+}
+
+export function approvalScopeOf(subject: string, baseline: readonly BaselineWrite[]): string {
+  const reason = APPROVAL_REASON_RE.exec(subject);
+  if (!reason || BLANKET_SCOPE_RE.test(subject) || mentionsBaselineStep(reason[0], baseline)) return subject;
+  return subject.slice(0, reason.index);
+}
+
 export function resolveReleasedWrites(subject: string, baseline: readonly BaselineWrite[]): BaselineWrite[] {
   const governed = baseline.filter(write => write.governed);
+  if (BLANKET_SCOPE_RE.test(subject)) return BLANKET_REMOVAL_RE.test(subject.trim()) ? governed : [];
   const gates = [...new Set(governed.flatMap(write => write.gates))];
   const mentions = (name: string): boolean => replaceIdentifier(subject, name, '') !== subject;
   const namedGates = gates.filter(gate => mentions(gate.id));
@@ -158,7 +186,7 @@ export function resolveReleasedWrites(subject: string, baseline: readonly Baseli
   const wanted = scopeWords(identifiers.reduce((text, name) => replaceIdentifier(text, name, ' '), subject));
   if (wanted.size === 0) {
     if (namedGates.length > 0 || namedWrites.length > 0) return pool.filter(write => write.governed);
-    return gates.length === 1 || /^(?:the\s+)?(?:all|every)\b/.test(subject) ? governed : [];
+    return gates.length === 1 ? governed : [];
   }
   const matched = matchByWords(pool, wanted);
   if (matched.length > 0 || namedWrites.length > 0) return matched.length === 1 ? matched.filter(write => write.governed) : [];

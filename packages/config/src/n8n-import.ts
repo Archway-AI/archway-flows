@@ -860,8 +860,25 @@ function credentialSlug(raw: string): string {
   return raw.replace(/[^A-Za-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48) || 'http';
 }
 
+const MAX_SECRET_SCAN_LENGTH = 4_096;
+const MAX_SECRET_SCAN_SEGMENTS = 64;
+const SECRET_WINDOW_SIZES = [1, 2, 3, 4];
+
+function textHoldsRawSecret(text: string): boolean {
+  if (text.length > MAX_SECRET_SCAN_LENGTH) return true;
+  const normalized = text.replace(/[^A-Za-z0-9]+/g, '_');
+  const segments = normalized.split('_').filter(segment => segment !== '');
+  if (segments.length > MAX_SECRET_SCAN_SEGMENTS) return true;
+  const suffixes = [text, text.replace(/-/g, '_'), normalized].flatMap(form => [
+    form,
+    ...[...form.matchAll(/[_\-/.:\s]+/g)].map(separator => form.slice(separator.index + separator[0].length)),
+  ]);
+  const windows = segments.flatMap((_, start) => SECRET_WINDOW_SIZES.map(size => segments.slice(start, start + size).join('_')));
+  return scanRawSecrets([...new Set([...suffixes, ...windows])]).length > 0;
+}
+
 function holdsRawSecret(...values: readonly unknown[]): boolean {
-  return values.some(value => scanRawSecrets(value).length > 0 || (typeof value === 'string' && scanRawSecrets(value.replace(/[^A-Za-z0-9]+/g, '_')).length > 0));
+  return values.some(value => (typeof value === 'string' ? textHoldsRawSecret(value) : scanRawSecrets(value).length > 0));
 }
 
 function fnv1a(text: string, seed: number): string {
@@ -4406,7 +4423,6 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   const credentialMappings: N8nCredentialMapping[] = [];
   const finalNodes = new Map<string, RecordValue>([[triggerId, trigger], ...convertedNodes.map((node): [string, RecordValue] => [String(node.id), node])]);
   const mappingIds = new Set<string>();
-  const publicText = (value: string): string => (holdsRawSecret(value) ? '[redacted]' : value.slice(0, 160));
   for (const rawNode of rawNodes) {
     const lineage = new Set<string>();
     let ownerName = rawNode.name;
@@ -4427,27 +4443,29 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     for (const source of sources) {
       const active = source.inline || !isHttp || source.type === activeHttpType;
       const boundRef = !source.inline && source.type === activeHttpType ? connectSecretHeaders(target)[0]?.$secretRef : undefined;
-      const credentialType = publicText(source.type);
-      const suggestion = suggestConnectCredential(credentialType, connectProfileSlug);
+      const declaredCredential = source.inline ? undefined : rawNode.credentials?.[source.type];
+      const credentialId = isRecord(declaredCredential) ? declaredCredential.id : undefined;
+      const typeHoldsSecret = holdsRawSecret(source.type, `${sourceNodeId}:${source.type}`);
+      const holdsSecret = typeHoldsSecret || holdsRawSecret(rawNode.name, rawNode.id, sourceNodeId, source.name, credentialId);
+      const scrub = (value: string): string => (holdsSecret ? '[redacted]' : value.slice(0, 160));
+      const credentialType = scrub(source.type);
+      const suggestion = suggestConnectCredential(typeHoldsSecret ? '' : source.type, connectProfileSlug);
       const baseId = `${sourceNodeId}:${credentialType}`;
       let id = baseId;
       let position = 1;
       for (; mappingIds.has(id); id = `${baseId}:${position}`) position += 1;
       mappingIds.add(id);
       const identity = source.inline ? null : credentialIdentityKey(rawNode, source.type, sourceNodeId, slug, null);
-      const declaredCredential = source.inline ? undefined : rawNode.credentials?.[source.type];
-      const credentialId = isRecord(declaredCredential) ? declaredCredential.id : undefined;
-      const holdsSecret = holdsRawSecret(rawNode.name, rawNode.id, sourceNodeId, source.name, credentialId, source.type);
       const suffix = holdsSecret
         ? `cred_${credentialMappings.length}`
         : (identity ?? `${credentialSlug(sourceNodeId).slice(0, 24)}_${fnv1a(`${slug}\0${sourceNodeId}\0${source.type}\0${source.name}`, 0x811c9dc5)}`);
       credentialMappings.push({
         id,
-        n8nNodeId: publicText(rawNode.id),
-        n8nNodeName: holdsSecret ? '[redacted]' : publicText(rawNode.name),
-        n8nNodeType: publicText(rawNode.type),
+        n8nNodeId: scrub(rawNode.id),
+        n8nNodeName: scrub(rawNode.name),
+        n8nNodeType: holdsRawSecret(rawNode.type) ? '[redacted]' : rawNode.type.slice(0, 160),
         credentialType,
-        credentialName: publicText(source.name) || credentialType,
+        credentialName: scrub(source.name) || credentialType,
         suggestedConnectProfile: boundRef === undefined ? suggestion.profile : connectProfileSlug,
         suggestedCredentialRef: boundRef ?? `connect:${suggestion.profile}/${suggestion.key}_${suffix}`,
         targetFlowNodeId: target === undefined ? '' : targetId,

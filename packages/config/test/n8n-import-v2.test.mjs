@@ -3473,3 +3473,84 @@ test('a secret in a node name, node id or credential type never reaches the cred
   const renamed = JSON.parse(JSON.stringify(owner).replaceAll('"Agent"', JSON.stringify(token)));
   assertClean(importN8nWorkflow(renamed).credentialMappings, 'owner');
 });
+
+test('a prefixed, hyphenated or suffixed token in any credential input leaks into no mapping field', async () => {
+  const tail = ['abcdefghijkl', 'mnop1234'].join('');
+  const underscored = ['shpat', tail].join('_');
+  const dashed = ['shpat', tail].join('-');
+  const live = ['sk', 'live', tail];
+  const secrets = [
+    ['my', underscored].join('_'),
+    ['Post', dashed].join(' '),
+    ['my', dashed].join('-'),
+    [underscored, 'prod'].join('_'),
+    [dashed, 'prod'].join('-'),
+    ['team/eu.west', underscored, 'v2'].join(':'),
+    ['my', ...live].join('_'),
+    ['Post', live.join('-'), 'prod'].join(' '),
+  ];
+  const build = (type, parameters, { name = 'Step', id = 'node-1', credentialType, credentialName = 'Main', credentialId = '7' }) =>
+    importN8nWorkflow({
+      name: 'Named',
+      nodes: [manual, { id, name, type, parameters, credentials: { [credentialType]: { id: credentialId, name: credentialName } } }],
+      connections: { Start: main([name]) },
+    });
+  const slack = overrides => build('n8n-nodes-base.slack', {}, { credentialType: 'slackApi', ...overrides });
+  const http = overrides =>
+    build('n8n-nodes-base.httpRequest', { method: 'GET', url: 'https://api.partner.test/', ...bearer }, { credentialType: 'httpBearerAuth', ...overrides });
+  const oauth = secret => {
+    const credentialType = `${secret}OAuth2Api`;
+    return build(
+      'n8n-nodes-base.httpRequest',
+      { method: 'GET', url: 'https://api.partner.test/', authentication: 'predefinedCredentialType', nodeCredentialType: credentialType },
+      { credentialType },
+    );
+  };
+  for (const secret of secrets) {
+    const results = {
+      oauthType: oauth([secret, ''].join('_')),
+      ...Object.fromEntries(
+        ['name', 'id', 'credentialName', 'credentialId', 'credentialType'].flatMap(field => [
+          [`slack ${field}`, slack({ [field]: secret })],
+          ...(field === 'credentialType' ? [] : [[`http ${field}`, http({ [field]: secret })]]),
+        ]),
+      ),
+    };
+    for (const [label, result] of Object.entries(results)) {
+      assert.equal(result.credentialMappings.length, 1, label);
+      const [mapping] = result.credentialMappings;
+      for (const [field, value] of Object.entries(mapping)) {
+        const text = String(value).toLowerCase();
+        for (let index = 0; index + 4 <= tail.length; index += 1) {
+          assert.equal(text.includes(tail.slice(index, index + 4)), false, `${label}: ${field}`);
+        }
+        assert.doesNotMatch(text, /shpat|sk[_-]live/, `${label}: ${field}`);
+      }
+      for (const field of ['n8nNodeId', 'n8nNodeName', 'credentialType', 'credentialName']) assert.equal(mapping[field], '[redacted]', `${label}: ${field}`);
+      assert.equal(mapping.id, `${mapping.targetFlowNodeId}:[redacted]`, label);
+      assert.equal(isValidSecretRef(mapping.suggestedCredentialRef), true, label);
+      const target = result.definition.nodes.find(node => node.id === mapping.targetFlowNodeId);
+      if (mapping.resolved) assert.equal(mapping.suggestedCredentialRef, target.headers.Authorization.$secretRef, label);
+      else assert.match(mapping.suggestedCredentialRef, /^connect:(?:slack\/bot_token|default\/api_key)_cred_0$/, label);
+      applyN8nCredentialMappings(result.definition, [{ ...mapping, connectProfile: mapping.suggestedConnectProfile }]);
+    }
+    assert.equal(results['http credentialId'].credentialMappings[0].resolved, true);
+    assert.equal(results.oauthType.credentialMappings[0].resolved, true);
+  }
+});
+
+test('ordinary names with separators stay readable and oversized names are redacted', () => {
+  const step = name => ({
+    name: 'Named',
+    nodes: [manual, { id: 'node-1', name, type: 'n8n-nodes-base.slack', parameters: {}, credentials: { slackApi: { id: '7', name: 'my_shop-credentials/eu.west:1' } } }],
+    connections: { Start: main([name]) },
+  });
+  const [plain] = importN8nWorkflow(step('Post to Slack - prod/eu.west: orders_paid')).credentialMappings;
+  assert.deepEqual(
+    [plain.n8nNodeName, plain.n8nNodeId, plain.credentialType, plain.credentialName],
+    ['Post to Slack - prod/eu.west: orders_paid', 'node-1', 'slackApi', 'my_shop-credentials/eu.west:1'],
+  );
+  for (const name of ['a_'.repeat(65), 'a'.repeat(4097)]) {
+    assert.equal(importN8nWorkflow(step(name)).credentialMappings[0].n8nNodeName, '[redacted]');
+  }
+});

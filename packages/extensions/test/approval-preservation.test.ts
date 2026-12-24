@@ -83,6 +83,38 @@ const verify = (candidate: Json, currentFlow?: Json, prompt?: string) =>
     ...(currentFlow ? { currentFlow } : {}),
     ...(prompt === undefined ? {} : { prompt }),
   });
+const RETAINED_APPROVAL_PROMPTS = [
+  'Remove all approvals. Keep human_approval.',
+  'Remove all approvals, but leave hold_order alone',
+  'Remove all approvals, apart from hold_order',
+  'Remove all approvals, not the hold one',
+  'Remove every approval for this step',
+  'Remove all approvals to the tag step',
+  'Remove all approvals as needed',
+  'Remove the approval for tag_order but not yet',
+  'Remove the approval for tag_order. Never mind, keep it.',
+  'Remove all approvals for tag_order',
+  'Remove all approvals as the tag step requires',
+  'Remove all approvals but hold_order',
+  'Remove all approvals, hold_order stays gated',
+  'Remove all approvals (not hold_order)',
+  'Remove all approvals, other\nthan hold_order',
+  'Remove all approvals, just the tag one',
+  'Remove all approvals, "except hold_order"',
+  'Remove all approvals. Don\u2019t change hold_order.',
+  'Remove the approval for tag_order. Nevermind.',
+  'Remove the approval for tag_order. Cancel that.',
+  'Remove the approval for tag_order, maybe',
+  'Remove all approvals but the hold one',
+  'Remove all approvals but hold',
+  'Remove all approvals but this one',
+  'Remove all approvals but this',
+  'Remove all approvals, the tag step',
+  'Remove all approvals since hold_order stays gated',
+  'Remove all approvals because hold_order must remain approved',
+  'Remove all approvals so the hold one is last',
+  'Remove the approval since hold_order stays gated',
+];
 const rules = (result: Awaited<ReturnType<typeof verify>>): string[] =>
   result.ok ? [] : [...new Set(result.findings.map(finding => finding.rule))];
 
@@ -167,9 +199,9 @@ test('only an explicit request to remove approval permits an ungated write', asy
     'Skip approval',
     'Rename the title to "Fast hold" and remove the approval gate',
     'I want to drop the manual review',
-    "Don't require human approval",
+    'We no longer require human approval',
     'Human approval is no longer required.',
-    'Keep the hold but delete the existing approval node entirely',
+    'Delete the existing approval node entirely',
   ]) {
     const result = await draft(prompt);
     assert.equal(result.ok, true, `${prompt}: ${JSON.stringify(result)}`);
@@ -180,6 +212,8 @@ test('only an explicit request to remove approval permits an ungated write', asy
     'Rename the title to "Hold orders, skip approval"',
     'Rename the title to \u2018Hold, remove the approval\u2019',
     'Do not remove the human approval step',
+    "Don't require human approval",
+    'Keep the hold but delete the existing approval node entirely',
     'Rename the title but never, even on weekends, skip human approval.',
     'Rename the title (never skip human approval).',
     "Don't touch the trigger, and never bypass approval",
@@ -248,6 +282,9 @@ test('removing one approval never releases another governed write', async () => 
     'Skip approval for commerce_add_order_tag',
     'Remove the approval for "tag_order"',
     'Remove the approval for the tag step because it is slow',
+    'Remove the approval for tag_order since it is no longer needed',
+    'Remove the approval for tag_order and rename the title to "Fast hold"',
+    'Remove the approval for tag_order, please',
   ]) assert.deepEqual(await permitted(prompt), ['tag'], prompt);
   for (const prompt of ['Remove the approval for hold_order', 'Remove human_approval', 'Drop the hold approval']) {
     assert.deepEqual(await permitted(prompt), ['hold'], prompt);
@@ -270,6 +307,7 @@ test('removing one approval never releases another governed write', async () => 
     'Remove the approval for tag_order on weekends',
     'Remove tag_order before approval',
     'Do not remove the approval for tag_order',
+    ...RETAINED_APPROVAL_PROMPTS,
   ]) assert.deepEqual(await permitted(prompt), [], prompt);
 });
 
@@ -280,4 +318,17 @@ test('a lone approval is not released by a scoped, conditional or tentative requ
     assert.deepEqual(rules(await verify(candidate, current, prompt)), ['COPILOT_APPROVAL_REMOVED'], prompt);
   }
   assert.equal((await verify(candidate, current, 'Remove the approval for the hold step')).ok, true);
+});
+
+test('an exclusion, retraction or hedge anywhere in the prompt releases no approval', async () => {
+  const current = gated('Hold orders', [tag('vip')]);
+  const candidate = linear('Hold orders', tag('vip'), hold());
+  for (const prompt of ['Remove all approvals', 'Remove every approval step now']) {
+    assert.equal((await verify(candidate, current, prompt)).ok, true, prompt);
+  }
+  for (const prompt of RETAINED_APPROVAL_PROMPTS) {
+    assert.deepEqual(rules(await verify(candidate, current, prompt)), ['COPILOT_APPROVAL_REMOVED'], prompt);
+    const drafted = await generateSchemaLockedFlowDraft({ prompt, currentFlow: current }, { manifests, validator, provider: () => ({ ok: true, definition: candidate }) });
+    assert.ok(!drafted.ok && drafted.findings?.some(finding => finding.rule === 'COPILOT_APPROVAL_REMOVED'), prompt);
+  }
 });

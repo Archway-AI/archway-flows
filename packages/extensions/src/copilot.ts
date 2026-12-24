@@ -11,8 +11,10 @@ import {
   type FlowValidatorPort,
 } from '@archwayai/flows-config';
 import {
+  approvalScopeOf,
   baselineWritesOf,
   findUngatedGovernedWrites,
+  mentionsBaselineStep,
   replaceIdentifier,
   resolveReleasedWrites,
   type BaselineWrite,
@@ -416,12 +418,15 @@ const NAMED_APPROVAL_CHANGE_TARGET_RE = new RegExp(
   `^(?:(?!(?:for|from|before|after|on|in|of|to|with|without|that|until|needs?)\\b)[a-z0-9_.:-]+\\s+){1,8}${APPROVAL_TARGET}${APPROVAL_CHANGE_SUFFIX}`,
 );
 const APPROVAL_REMOVAL_VERB_RE = new RegExp(
-  `^${APPROVAL_CHANGE_LEAD}(?:(?:remove|bypass|skip|drop|delete|omit|disable|eliminate|get\\s+rid\\s+of|turn\\s+off)s?|(?:do\\s+not|don't|no\\s+longer)\\s+(?:require|need)s?)\\s+`,
+  `^${APPROVAL_CHANGE_LEAD}(?:(?:remove|bypass|skip|drop|delete|omit|disable|eliminate|get\\s+rid\\s+of|turn\\s+off)s?|no\\s+longer\\s+(?:require|need)s?)\\s+`,
 );
 const APPROVAL_NOT_REQUIRED_RE = new RegExp(
   `^${APPROVAL_CHANGE_LEAD}(?:the\\s+)?${APPROVAL_TARGET}\\s+is\\s+(?:no\\s+longer|not)\\s+(?:required|needed|necessary)\\s*$`,
 );
-const APPROVAL_REASON_RE = /\s(?:because|since|so|as|to)\s.*$/;
+const APPROVAL_RETENTION_RE =
+  /\b(?:keep(?:s|ing)?|leav(?:e|es|ing)|preserv(?:e|es|ing)|retain(?:s|ing)?|except(?:ing)?|(?:apart|aside)\s+from|other\s+than|never\s*mind|not\s+yet|don'?t|do\s+not|not\s+the|as\s+needed)\b/i;
+const APPROVAL_WITHHELD_CLAUSE_RE =
+  /\b(?:not|cannot|never|no|nor|none|still|stays?|remains?|ones?|just|maybe|perhaps|later)\b|n't\b|\b(?:cancel|undo|scratch|ignore|forget)\s+(?:that|this|it)\b/;
 const APPROVAL_QUESTION_RE =
   /(?:^|[.;!:,(]\s*|\b(?:and|then|but|so|also)\s+)(?:please\s+)?(?:should|can|could|would|shall|may)\s+(?:we|i|it)\b/;
 const APPROVAL_CONDITION_RE = new RegExp(
@@ -439,7 +444,7 @@ function approvalRemovalSubject(directive: string, gateIds: readonly string[], b
   if (!verb) return null;
   const subject = directive.slice(verb[0].length);
   const generic = gateIds.reduce((text, id) => replaceIdentifier(text, id, 'approval'), subject);
-  const scope = subject.replace(APPROVAL_REASON_RE, '');
+  const scope = approvalScopeOf(subject, baseline);
   if (APPROVAL_CHANGE_TARGET_RE.test(generic)) return scope;
   return NAMED_APPROVAL_CHANGE_TARGET_RE.test(generic) && resolveReleasedWrites(scope, baseline).length > 0 ? scope : null;
 }
@@ -460,7 +465,13 @@ function extractApprovalRemoval(
       return names.has(inner) ? ` ${inner.replace(/[^\p{L}\p{N}_-]+/gu, '_')} ` : ' quoted ';
     })
     .replace(/\s*\n\s*/g, '; ');
-  if (prompt.includes('?') || /["`]/.test(unquoted) || APPROVAL_QUESTION_RE.test(unquoted) || APPROVAL_CONDITION_RE.test(unquoted)) {
+  if (
+    prompt.includes('?') ||
+    /["`]/.test(unquoted) ||
+    APPROVAL_RETENTION_RE.test(prompt.replace(/[\u2018\u2019]/g, "'")) ||
+    APPROVAL_QUESTION_RE.test(unquoted) ||
+    APPROVAL_CONDITION_RE.test(unquoted)
+  ) {
     return { released, remainder: prompt };
   }
   const gateIds = [...new Set(gates.map(gate => gate.id))];
@@ -469,17 +480,18 @@ function extractApprovalRemoval(
   for (const segment of splitParentheticalSegments(unquoted)) {
     for (const sentence of splitSentences(segment)) {
       for (const clause of splitContrastClauses(sentence)) {
-        let negated = false;
         const parts: string[] = [];
         for (const part of clause.split(/,|\b(?:and|then)\b/)) {
           const directive = part.replace(/\s+/g, ' ').trim();
-          const subject = negated ? null : approvalRemovalSubject(directive, gateIds, baseline);
+          const subject = approvalRemovalSubject(directive, gateIds, baseline);
           if (subject !== null) {
             requested = true;
             for (const write of resolveReleasedWrites(subject, baseline)) released.add(write);
             continue;
           }
-          negated ||= NEGATION_HEAD_RE.test(directive);
+          if (APPROVAL_WITHHELD_CLAUSE_RE.test(directive) || mentionsBaselineStep(directive, baseline)) {
+            return { released: new Set(), remainder: prompt };
+          }
           parts.push(part);
         }
         kept.push(parts.join(','));
