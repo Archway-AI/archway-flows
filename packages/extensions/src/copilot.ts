@@ -74,6 +74,9 @@ export type CopilotProvider = (input: {
   readonly prompt: string;
   readonly currentFlow?: Record<string, unknown>;
   readonly catalog: CopilotCatalog;
+  readonly slug?: string;
+  readonly connectProfileSlug?: string;
+  readonly requireApprovalForWrites?: boolean;
 }) => Promise<CopilotProviderResult> | CopilotProviderResult;
 
 export interface CopilotDraftOptions {
@@ -111,7 +114,7 @@ const TOOL_NAME_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 const SAFE_EXPR_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
-const ALLOWED_PURE_COPILOT_TYPES = new Set([
+export const COPILOT_PURE_NODE_TYPES: readonly string[] = [
   'branch',
   'switch',
   'merge',
@@ -130,9 +133,11 @@ const ALLOWED_PURE_COPILOT_TYPES = new Set([
   'stop_and_error',
   'respond_to_webhook',
   'code',
-]);
+];
+export const COPILOT_CATALOG_NODE_TYPES: readonly string[] = ['connect_tool', 'query', 'refresh_entity'];
 
-const CATALOG_TOOL_TYPES = new Set(['connect_tool', 'query', 'refresh_entity']);
+const ALLOWED_PURE_COPILOT_TYPES = new Set(COPILOT_PURE_NODE_TYPES);
+const CATALOG_TOOL_TYPES = new Set(COPILOT_CATALOG_NODE_TYPES);
 
 function isSafeExprKey(key: string): boolean {
   return SAFE_EXPR_KEY_RE.test(key) && !FORBIDDEN_KEYS.has(key);
@@ -2783,11 +2788,15 @@ export async function generateSchemaLockedFlowDraft(
   let summary: string;
   let mode: 'deterministic' | 'llm' = 'deterministic';
 
+  const requireApprovalForWrites = promptRequiresApproval(prompt);
   if (options.provider) {
     const provided = await options.provider({
       prompt,
       ...(baselineFlow ? { currentFlow: structuredClone(baselineFlow) } : {}),
       catalog,
+      ...(expectedSlug !== undefined ? { slug: expectedSlug } : {}),
+      connectProfileSlug: expectedConnectProfileSlug,
+      requireApprovalForWrites,
     });
     if (!provided.ok) {
       return { ok: false, code: 'copilot_provider_failed', error: provided.error };
@@ -2812,7 +2821,7 @@ export async function generateSchemaLockedFlowDraft(
   const verified = await verifySchemaLockedCandidate(candidate, catalog, validator, {
     ...(expectedSlug !== undefined ? { expectedSlug } : {}),
     expectedConnectProfileSlug,
-    requireApprovalForWrites: promptRequiresApproval(prompt),
+    requireApprovalForWrites,
     ...(expectedConsentPolicy !== undefined ? { expectedConsentPolicy } : {}),
   });
   if (!verified.ok) {

@@ -1,6 +1,6 @@
 import { isValidKernelPath, parseKernelExpr } from './kernel-expr.js';
 import { canonicalizeJson } from './canonical-json.js';
-import { scanRawSecrets } from './secret-scanner.js';
+import { isValidSecretRef, scanRawSecrets } from './secret-scanner.js';
 import {
   isValidFiveFieldCron,
   validateFlowDefinition,
@@ -50,9 +50,30 @@ export interface N8nImportResult {
   readonly ok: boolean;
   readonly definition: RecordValue;
   readonly report: N8nImportReport;
+  readonly credentialMappings: readonly N8nCredentialMapping[];
 }
 
+export interface N8nCredentialMapping {
+  readonly id: string;
+  readonly n8nNodeId: string;
+  readonly n8nNodeName: string;
+  readonly n8nNodeType: string;
+  readonly credentialType: string;
+  readonly credentialName: string;
+  readonly suggestedConnectProfile: string;
+  readonly suggestedCredentialRef: string;
+  readonly targetFlowNodeId: string;
+  readonly required: boolean;
+  readonly resolved: boolean;
+}
+
+export type N8nCredentialOverride = Pick<N8nCredentialMapping, 'id' | 'suggestedCredentialRef' | 'targetFlowNodeId' | 'resolved'> & {
+  readonly connectProfile: string;
+  readonly credentialKey?: string;
+};
+
 interface RawN8nNode {
+  id: string;
   name: string;
   type: string;
   parameters: RecordValue;
@@ -868,6 +889,131 @@ function credentialIdentityKey(
   return `${credentialSlug(nodeId).slice(0, 24)}_${fnv1a(scoped, 0x811c9dc5)}${fnv1a(scoped, 0x9747b28c)}`;
 }
 
+const CONNECT_PROFILE_RE = /^[a-z][a-z0-9_-]{1,62}$/;
+const CREDENTIAL_SERVICES: ReadonlyArray<readonly [typePrefix: string, profile: string, key: string]> = [
+  ['shopify', 'shopify', 'access_token'],
+  ['stripe', 'stripe', 'api_key'],
+  ['slack', 'slack', 'bot_token'],
+  ['github', 'github', 'access_token'],
+  ['linear', 'linear', 'api_key'],
+  ['hubspot', 'hubspot', 'access_token'],
+  ['klaviyo', 'klaviyo', 'api_key'],
+  ['gorgias', 'gorgias', 'api_key'],
+  ['zendesk', 'zendesk', 'api_token'],
+  ['postmark', 'postmark', 'server_token'],
+  ['resend', 'resend', 'api_key'],
+  ['googlesheets', 'google-sheets', 'access_token'],
+  ['google', 'google', 'access_token'],
+  ['postgres', 'postgres', 'connection_url'],
+  ['openai', 'openai', 'api_key'],
+  ['anthropic', 'anthropic', 'api_key'],
+];
+const HTTP_CREDENTIAL_KEYS: Readonly<Record<string, string>> = {
+  httpBearerAuth: 'http_bearer',
+  httpBasicAuth: 'http_basic',
+  httpHeaderAuth: 'http_header',
+  httpQueryAuth: 'http_query',
+  httpDigestAuth: 'http_digest',
+  httpCustomAuth: 'http_custom',
+  oAuth1Api: 'oauth1',
+  oAuth2Api: 'oauth2',
+};
+
+function suggestConnectCredential(credentialType: string, flowProfile: string): { profile: string; key: string } {
+  const httpKey = own(HTTP_CREDENTIAL_KEYS, credentialType);
+  if (httpKey !== undefined) return { profile: flowProfile, key: httpKey };
+  const normalized = credentialType.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const oauth = normalized.includes('oauth');
+  const service = CREDENTIAL_SERVICES.find(([prefix]) => normalized.startsWith(prefix));
+  if (service !== undefined) return { profile: service[1], key: oauth ? 'access_token' : service[2] };
+  const derived = credentialType
+    .replace(/(?:OAuth2)?Api$/i, '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^[^a-z]+|-+$/g, '')
+    .slice(0, 63);
+  return { profile: CONNECT_PROFILE_RE.test(derived) ? derived : flowProfile, key: oauth ? 'access_token' : 'api_key' };
+}
+
+function httpAuthCredentialType(params: RecordValue): string | null {
+  if (params.authentication === 'genericCredentialType') return typeof params.genericAuthType === 'string' ? params.genericAuthType : 'httpHeaderAuth';
+  if (params.authentication === 'predefinedCredentialType') return typeof params.nodeCredentialType === 'string' ? params.nodeCredentialType : 'predefinedCredential';
+  return null;
+}
+
+function inlineHttpCredentials(params: RecordValue): Array<{ type: string; name: string }> {
+  const found: Array<{ type: string; name: string }> = [];
+  const isCredential = (name: string, value: unknown): boolean => isSensitiveKey(name) || scanRawSecrets(value).length > 0;
+  const entriesOf = (list: unknown): Array<[string, unknown]> =>
+    isRecord(list) && Array.isArray(list.parameters)
+      ? list.parameters.flatMap((entry): Array<[string, unknown]> => (isRecord(entry) && typeof entry.name === 'string' ? [[entry.name.trim(), entry.value]] : []))
+      : [];
+  if (params.sendHeaders === true) {
+    for (const [name, value] of [...entriesOf(params.headerParameters), ...Object.entries(parseJsonObject(params.jsonHeaders) ?? {})]) {
+      if (!isCredential(name, value)) continue;
+      const scheme = name.toLowerCase() === 'authorization' && typeof value === 'string' ? /^=?\s*(bearer|basic)\s/i.exec(value)?.[1]?.toLowerCase() : undefined;
+      found.push({ type: scheme === 'bearer' ? 'httpBearerAuth' : scheme === 'basic' ? 'httpBasicAuth' : 'httpHeaderAuth', name });
+    }
+  }
+  if (params.sendQuery === true) {
+    const query = [...entriesOf(params.queryParameters), ...Object.entries(parseJsonObject(params.jsonQuery) ?? {})];
+    for (const [name, value] of query) if (isCredential(name, value)) found.push({ type: 'httpQueryAuth', name });
+  }
+  if (typeof params.url === 'string') {
+    try {
+      const url = new URL(params.url.replace(/^=/, '').trim());
+      if (url.username || url.password) found.push({ type: 'httpBasicAuth', name: 'URL user info' });
+      for (const [name, value] of url.searchParams) if (isCredential(name, value)) found.push({ type: 'httpQueryAuth', name });
+    } catch {
+      return found;
+    }
+  }
+  return found;
+}
+
+function connectSecretHeaders(node: RecordValue | undefined): Array<RecordValue & { $secretRef: string }> {
+  if (node?.type !== 'http_request' || !isRecord(node.headers)) return [];
+  return Object.values(node.headers).filter(
+    (value): value is RecordValue & { $secretRef: string } => isRecord(value) && typeof value.$secretRef === 'string' && value.$secretRef.startsWith('connect:'),
+  );
+}
+
+export function applyN8nCredentialMappings(definition: RecordValue, overrides: readonly N8nCredentialOverride[]): RecordValue {
+  const next = structuredClone(definition);
+  const nodes = (Array.isArray(next.nodes) ? next.nodes : []).filter(isRecord);
+  const ids = new Set([...nodes, next.trigger].flatMap(node => (isRecord(node) ? [String(node.id)] : [])));
+  const choices: RecordValue = {};
+  for (const override of overrides) {
+    if (override.targetFlowNodeId === '') continue;
+    if (!ids.has(override.targetFlowNodeId)) throw new Error(`Credential mapping "${override.id}" targets a step that is not in this flow.`);
+    const key = override.credentialKey ?? override.suggestedCredentialRef.slice(override.suggestedCredentialRef.indexOf('/') + 1);
+    const credentialRef = `connect:${override.connectProfile}/${key}`;
+    if (!CONNECT_PROFILE_RE.test(override.connectProfile) || !/^[A-Za-z][A-Za-z0-9._-]{0,127}$/.test(key) || !isValidSecretRef(credentialRef)) {
+      throw new Error(`Credential mapping "${override.id}" needs a valid Connect profile and credential key.`);
+    }
+    if (!override.resolved) {
+      if (FORBIDDEN_KEYS.has(override.id)) throw new Error('Credential mapping id is not allowed.');
+      choices[override.id] = { nodeId: override.targetFlowNodeId, connectProfile: override.connectProfile, credentialRef };
+      continue;
+    }
+    const headers = connectSecretHeaders(nodes.find(node => node.id === override.targetFlowNodeId));
+    if (headers.length !== 1) throw new Error(`Credential mapping "${override.id}" does not match a secret reference on its step.`);
+    headers[0]!.$secretRef = credentialRef;
+  }
+  const profiles = new Set(nodes.flatMap(connectSecretHeaders).map(header => header.$secretRef.slice('connect:'.length, header.$secretRef.indexOf('/'))));
+  if (profiles.size > 1) {
+    throw new Error(`A flow can use one Connect profile, but its steps reference ${[...profiles].sort().join(', ')}. Choose the same profile for every credential.`);
+  }
+  const [profile] = profiles;
+  if (profile !== undefined) next.tenant = { ...(isRecord(next.tenant) ? next.tenant : {}), connectProfileSlug: profile };
+  if (Object.keys(choices).length > 0) {
+    const ui = isRecord(next.ui) ? next.ui : {};
+    next.ui = { ...ui, credentialMappings: { ...(isRecord(ui.credentialMappings) ? ui.credentialMappings : {}), ...choices } };
+  }
+  return next;
+}
+
 function planHttpAuth(params: RecordValue, connectProfileSlug: string, credKey: string): HttpAuthPlan {
   const mode = params.authentication;
   if (mode !== 'genericCredentialType' && mode !== 'predefinedCredentialType') return { kind: 'none' };
@@ -1470,6 +1616,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     }
 
     rawNodes.push({
+      id: typeof entry.id === 'string' && entry.id.trim() ? entry.id.trim() : entry.name,
       name: entry.name,
       type: entry.type,
       parameters: params,
@@ -1484,6 +1631,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   for (const node of rawNodes) rawByName.set(node.name, node);
   const aiSubNodesByAgent = new Map<string, AiSubNodes>();
   const consumedAiNames = new Set<string>();
+  const aiParentByName = new Map<string, string>();
   const rawConnectionMap = isRecord(rawWorkflow.connections) ? rawWorkflow.connections : {};
   for (const [subName, subSpec] of Object.entries(rawConnectionMap)) {
     const subNode = rawByName.get(subName);
@@ -1497,6 +1645,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
           const agentNode = rawByName.get(target.node);
           if (!agentNode) continue;
           consumedAiNames.add(subName);
+          if (!aiParentByName.has(subName)) aiParentByName.set(subName, target.node);
           const bucket = aiSubNodesByAgent.get(target.node) ?? { tools: [], parsers: [], models: [] };
           if (subNode.disabled === true) {
             warnings.push({
@@ -2790,14 +2939,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
           message: `HTTP request "${rawNode.name}" converted to a noop placeholder because its destination URL could not be preserved.`,
         });
       }
-      const authCredentialType =
-        params.authentication === 'genericCredentialType'
-          ? typeof params.genericAuthType === 'string'
-            ? params.genericAuthType
-            : 'httpHeaderAuth'
-          : typeof params.nodeCredentialType === 'string'
-            ? params.nodeCredentialType
-            : 'predefinedCredential';
+      const authCredentialType = httpAuthCredentialType(params) ?? 'predefinedCredential';
       let authPlan: HttpAuthPlan = { kind: 'none' };
       const attachesSecretHeader = planHttpAuth(params, connectProfileSlug, 'probe').kind === 'header';
       const templateHostDynamic =
@@ -4249,6 +4391,55 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     ...(Object.keys(ui).length > 0 ? { ui } : {}),
   };
 
+  const credentialMappings: N8nCredentialMapping[] = [];
+  const finalNodes = new Map<string, RecordValue>([[triggerId, trigger], ...convertedNodes.map((node): [string, RecordValue] => [String(node.id), node])]);
+  const mappingIds = new Set<string>();
+  const publicText = (value: string): string => (scanRawSecrets(value).length > 0 ? '[redacted]' : value.slice(0, 160));
+  for (const rawNode of rawNodes) {
+    const lineage = new Set<string>();
+    let ownerName = rawNode.name;
+    while (aiParentByName.has(ownerName) && !lineage.has(ownerName)) {
+      lineage.add(ownerName);
+      ownerName = aiParentByName.get(ownerName)!;
+    }
+    const sourceNodeId = nameToId.get(rawNode.name)!;
+    const targetId = nameToId.get(ownerName)!;
+    const target = finalNodes.get(targetId);
+    const isHttp = rawNode.type.toLowerCase() === 'n8n-nodes-base.httprequest';
+    const activeHttpType = isHttp ? httpAuthCredentialType(rawNode.parameters) : null;
+    const declared = Object.entries(rawNode.credentials ?? {}).filter(([type]) => !FORBIDDEN_KEYS.has(type));
+    const nameOf = (value: unknown): string => (typeof value === 'string' ? value : isRecord(value) && typeof value.name === 'string' ? value.name : '').trim();
+    const sources = declared.map(([type, value]) => ({ type, name: nameOf(value), inline: false }));
+    if (activeHttpType !== null && !sources.some(source => source.type === activeHttpType)) sources.push({ type: activeHttpType, name: '', inline: false });
+    if (isHttp) for (const inline of inlineHttpCredentials(rawNode.parameters)) sources.push({ ...inline, inline: true });
+    for (const source of sources) {
+      const active = source.inline || !isHttp || source.type === activeHttpType;
+      const boundRef = !source.inline && source.type === activeHttpType ? connectSecretHeaders(target)[0]?.$secretRef : undefined;
+      const suggestion = suggestConnectCredential(source.type, connectProfileSlug);
+      const safeName = publicText(source.name);
+      const identity = source.inline || safeName !== source.name ? null : credentialIdentityKey(rawNode, source.type, sourceNodeId, slug, null);
+      const suffix = identity ?? `${credentialSlug(sourceNodeId).slice(0, 24)}_${fnv1a(`${slug}\0${sourceNodeId}\0${source.type}\0${source.name}`, 0x811c9dc5)}`;
+      const credentialType = publicText(source.type);
+      const baseId = `${sourceNodeId}:${credentialType}`;
+      let id = baseId;
+      for (let count = 2; mappingIds.has(id); count += 1) id = `${baseId}:${count}`;
+      mappingIds.add(id);
+      credentialMappings.push({
+        id,
+        n8nNodeId: publicText(rawNode.id),
+        n8nNodeName: publicText(rawNode.name),
+        n8nNodeType: publicText(rawNode.type),
+        credentialType,
+        credentialName: safeName || credentialType,
+        suggestedConnectProfile: boundRef === undefined ? suggestion.profile : connectProfileSlug,
+        suggestedCredentialRef: boundRef ?? `connect:${suggestion.profile}/${suggestion.key}_${suffix}`,
+        targetFlowNodeId: target === undefined ? '' : targetId,
+        required: active && target !== undefined && rawNode.disabled !== true,
+        resolved: boundRef !== undefined,
+      });
+    }
+  }
+
   const baseValidation = validateFlowDefinition(definition, { strict: true });
   const validation: FlowValidationResult = {
     ok: baseValidation.ok && importErrorFindings.length === 0,
@@ -4270,5 +4461,6 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       warnings,
       validation,
     },
+    credentialMappings,
   };
 }

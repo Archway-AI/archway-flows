@@ -1,5 +1,6 @@
 import { sha256Hex } from './canonical-json.js';
 import { isValidKernelPath } from './kernel-expr.js';
+import { quoteKernelLiteral as quoteLiteral, translateLiquidTemplate, type LiquidTranslation } from './liquid-translator.js';
 import { isValidIanaTimezone, resolveWaitDatetime } from './n8n-import.js';
 import { scanRawSecrets } from './secret-scanner.js';
 import {
@@ -9,6 +10,18 @@ import {
   type FlowValidationResult,
   type ToolSchemaPinDescriptor,
 } from './validator.js';
+
+export {
+  LIQUID_MAX_FILTERS,
+  LIQUID_MAX_TEMPLATE_CHARS,
+  LIQUID_SUPPORTED_FILTERS,
+  translateLiquidTemplate,
+  type LiquidResolvedPath,
+  type LiquidTranslateOptions,
+  type LiquidTranslateResult,
+  type LiquidTranslation,
+  type LiquidTranslationMode,
+} from './liquid-translator.js';
 
 type RecordValue = Record<string, unknown>;
 
@@ -378,6 +391,7 @@ export interface ShopifyFlowImportResult {
   readonly ok: boolean;
   readonly definition: RecordValue;
   readonly report: ShopifyFlowImportReport;
+  readonly liquidTranslations: readonly LiquidTranslation[];
 }
 
 type StepKind = 'TRIGGER' | 'CONDITION' | 'ACTION' | 'FOR_EACH' | 'WAIT' | 'UNKNOWN';
@@ -446,6 +460,13 @@ interface EmittedStep {
   readonly severed?: boolean;
 }
 
+interface StepLiquid {
+  readonly nodeId: string;
+  readonly title: string;
+  readonly translations: Map<string, LiquidTranslation>;
+  readonly helpers: Map<string, RecordValue>;
+}
+
 interface ActionSpec {
   readonly tool: string;
   readonly sideEffects: SideEffects;
@@ -469,6 +490,10 @@ interface ActionReader {
 
 const HOLD_REASONS = new Set(['AWAITING_PAYMENT', 'AWAITING_RETURN_ITEMS', 'HIGH_RISK_OF_FRAUD', 'INCORRECT_ADDRESS', 'INVENTORY_OUT_OF_STOCK', 'OTHER', 'UNKNOWN_DELIVERY_DATE']);
 const CANCEL_REASONS = new Set(['CUSTOMER', 'DECLINED', 'FRAUD', 'INVENTORY', 'OTHER', 'STAFF']);
+
+function splitTagList(value: string): string[] {
+  return value.match(/(?:\{\{[^{}]*\}\}|[^,])+/g) ?? [];
+}
 
 function isRecord(value: unknown): value is RecordValue {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -594,10 +619,6 @@ function idList(value: unknown): string[] {
   if (isRecord(value) && (typeof value.id === 'string' || typeof value.id === 'number')) return [String(value.id)];
   if (Array.isArray(value)) return value.flatMap(item => idList(item));
   return [];
-}
-
-function quoteLiteral(value: string): string {
-  return `'${value.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\n/g, '\\n').replace(/\r/g, '\\r').replace(/\t/g, '\\t')}'`;
 }
 
 function canonicalTopic(raw: string): string | null {
@@ -1063,6 +1084,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     importErrorFindings.push({ rule, severity: 'error', path, message });
     warnings.push({ ...(stepId ? { stepId } : {}), ...(nodeId ? { nodeId } : {}), code: rule, message });
   };
+  const liquidTranslations: LiquidTranslation[] = [];
   let translatedExpressions = 0;
   let strippedCredentials = 0;
   let droppedCycles = 0;
@@ -1712,6 +1734,85 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     return { $expr: `concat(${parts.join(', ')})` };
   };
 
+  let stepLiquid: StepLiquid | null = null;
+
+  const translateText = (raw: string, scope: string | null): unknown => {
+    const countBefore = translatedExpressions;
+    const direct = translateTemplate(raw, scope);
+    const liquid = stepLiquid;
+    if (liquid === null || !/\{[{%]/.test(raw)) return direct;
+    if (direct !== null) {
+      const { $expr: expression } = direct as { $expr: string };
+      if (scanRawSecrets(raw).length === 0) liquid.translations.set(raw, { source: raw, targetKind: 'expr', expression, warnings: [] });
+      return direct;
+    }
+    const countAfter = translatedExpressions;
+    translatedExpressions = countBefore;
+    const nowPath = trigger.type === 'webhook' ? 'trigger.receivedAt' : trigger.type === 'schedule' ? 'trigger.scheduledAt' : null;
+    const translated = translateLiquidTemplate(raw, {
+      resolvePath: path => {
+        const resolved = translatePath(path, scope);
+        return resolved !== null && /^trigger\.payload\.(?:.*\.)?tags$/.test(resolved) ? { path: resolved, commaSeparatedList: true } : resolved;
+      },
+      nowPath: stalePathProbe === null ? nowPath : null,
+    });
+    const translation = translated.liquidTranslations[0]!;
+    if (translated.mode === 'quickjs' && scope !== null) {
+      translatedExpressions = countAfter;
+      liquid.translations.set(raw, { source: translation.source, targetKind: 'unsupported', warnings: ['Liquid filters inside a for_each step are not translated'] });
+      return null;
+    }
+    liquid.translations.set(raw, translation);
+    if (translated.mode === 'unsupported') {
+      translatedExpressions = countAfter;
+      return null;
+    }
+    if (translated.mode === 'expr') return { $expr: translated.expression };
+    let helper = liquid.helpers.get(raw);
+    if (helper === undefined) {
+      helper = {
+        id: toSafeNodeId(`${liquid.nodeId}_liquid`, usedIds),
+        type: 'code',
+        title: `${liquid.title.slice(0, 140)} Liquid text`,
+        language: 'javascript',
+        code: translated.jsCode,
+        input: translated.input,
+        limits: PARSE_CODE_LIMITS,
+        sideEffects: 'none',
+      };
+      liquid.helpers.set(raw, helper);
+    }
+    return { $expr: `steps.${String(helper.id)}.output.value` };
+  };
+
+  const withLiquidHelpers = (rec: StepRec, step: EmittedStep, liquid: StepLiquid): EmittedStep => {
+    if (liquid.translations.size === 0) return step;
+    const emitted = JSON.stringify(step.nodes);
+    const helpers: RecordValue[] = [];
+    for (const [raw, translation] of liquid.translations) {
+      const helper = liquid.helpers.get(raw);
+      const reference = helper === undefined ? translation.expression : `steps.${String(helper.id)}.output.value`;
+      if (reference !== undefined && !emitted.includes(JSON.stringify(reference).slice(1, -1))) continue;
+      liquidTranslations.push(translation);
+      if (helper === undefined) continue;
+      helpers.push(helper);
+      warnings.push({
+        stepId: rec.sourceId,
+        nodeId: String(helper.id),
+        code: 'SHOPIFY_LIQUID_TRANSLATED',
+        message: [`Translated a Liquid template on "${rec.title}" into the code step "${String(helper.id)}".`, ...translation.warnings].join(' '),
+      });
+    }
+    if (helpers.length === 0) return step;
+    const targets = [...helpers.slice(1).map(helper => String(helper.id)), step.entry];
+    return {
+      ...step,
+      entry: String(helpers[0]!.id),
+      nodes: [...helpers, ...step.nodes],
+      edges: [...helpers.map((helper, index) => ({ from: String(helper.id), port: 'out', to: targets[index]! })), ...step.edges],
+    };
+  };
+
   const hasReservedKey = (value: unknown, depth = 0): boolean => {
     if (value === null || typeof value !== 'object') return false;
     if (depth > MAX_TREE_DEPTH) return true;
@@ -2061,14 +2162,14 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     const list = Array.isArray(value)
       ? value
       : typeof value === 'string'
-        ? value.split(',')
+        ? splitTagList(value)
         : [];
     const out: unknown[] = [];
     for (const entry of list) {
       if (typeof entry !== 'string') return null;
       const trimmed = entry.trim();
       if (!trimmed) continue;
-      const translated = translateTemplate(trimmed, scope);
+      const translated = translateText(trimmed, scope);
       if (translated === null) return null;
       if (!isSafe(translated)) return 'secret';
       out.push(asStringExpr(translated));
@@ -2253,7 +2354,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
           return undefined;
         }
         if (typeof raw !== 'string') return raw;
-        const translated = translateTemplate(raw, scope);
+        const translated = label === 'resource id' ? translateTemplate(raw, scope) : translateText(raw, scope);
         if (translated === null) {
           pushImportError('SHOPIFY_TEMPLATE_UNSUPPORTED', `$.nodes.${nodeId}.args`, `Action "${rec.title}" ${label} uses a Liquid expression that cannot be translated; rewrite it with plain variable paths.`, rec.sourceId, nodeId);
           return undefined;
@@ -2300,7 +2401,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
           if (typeof cell === 'number' || typeof cell === 'boolean') return String(cell);
           if (cell === null) return '';
           if (typeof cell !== 'string') return cell;
-          const translated = translateTemplate(cell, scope);
+          const translated = translateText(cell, scope);
           if (translated === null) {
             pushImportError('SHOPIFY_TEMPLATE_UNSUPPORTED', `$.nodes.${nodeId}.args.values[${index}]`, `Action "${rec.title}" ${label} cell ${index} uses a Liquid expression that cannot be translated; rewrite it with plain variable paths.`, rec.sourceId, nodeId);
             return '';
@@ -2724,7 +2825,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       if (depth > 16) return { ok: false };
       if (typeof value === 'string') {
         if (!value.includes('{{') && !value.includes('{%')) return { ok: true, value };
-        const translated = translateTemplate(value, scope);
+        const translated = translateText(value, scope);
         return translated === null ? { ok: false } : { ok: true, value: translated };
       }
       if (Array.isArray(value)) {
@@ -2816,7 +2917,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
           bodyUnsupported();
         } else {
           const formSecret = hasFormEncodedSecret(bodyRaw);
-          const translated = formSecret ? null : translateTemplate(bodyRaw, scope);
+          const translated = formSecret ? null : translateText(bodyRaw, scope);
           if (formSecret) {
             strippedCredentials += 1;
             bodyHasSecret = true;
@@ -3621,6 +3722,9 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     const aliasProbe = new Set<string>();
     const outer = stalePathProbe;
     const outerAlias = outerLoopAliasProbe;
+    const outerLiquid = stepLiquid;
+    const liquid: StepLiquid = { nodeId: rec.nodeId, title: rec.title, translations: new Map(), helpers: new Map() };
+    stepLiquid = liquid;
     stalePathProbe = postWaitSources.has(rec.sourceId) ? probe : null;
     outerLoopAliasProbe = aliasProbe;
     let result: EmittedStep;
@@ -3629,6 +3733,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     } finally {
       stalePathProbe = outer;
       outerLoopAliasProbe = outerAlias;
+      stepLiquid = outerLiquid;
     }
     const placeholder = (): EmittedStep => ({ entry: rec.nodeId, exit: rec.nodeId, nodes: [{ id: rec.nodeId, type: 'noop', title: rec.title, config: { migrationPlaceholder: true } }], edges: [], exitPort: 'out', placeholder: true, severed: true });
     if (aliasProbe.size > 0) {
@@ -3643,9 +3748,9 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
         mappedNodes -= 1;
         fallbackNodes += 1;
       }
-      return placeholder();
+      return withLiquidHelpers(rec, placeholder(), liquid);
     }
-    const staleHit = probe.size > 0 && !(result.placeholder === true && result.nodes.every(node => node.type === 'noop'));
+    const staleHit = probe.size > 0 && (liquid.helpers.size > 0 || !(result.placeholder === true && result.nodes.every(node => node.type === 'noop')));
     const waitedSeconds = waitBefore.get(rec.sourceId) ?? 0;
     const windowHit = rec.kind === 'ACTION' && result.placeholder !== true && waitedSeconds >= HTTP_IDEMPOTENCY_WINDOW_SECONDS && result.nodes.some(needsHttpIdempotencyKey);
     if (windowHit) {
@@ -3667,10 +3772,10 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
         rec.nodeId,
       );
     }
-    if (!staleHit && !windowHit) return result;
+    if (!staleHit && !windowHit) return withLiquidHelpers(rec, result, liquid);
     mappedNodes -= 1;
     fallbackNodes += 1;
-    return placeholder();
+    return withLiquidHelpers(rec, placeholder(), liquid);
   };
 
   const convertStep = (rec: StepRec): EmittedStep => {
@@ -4240,5 +4345,6 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       warnings,
       validation,
     },
+    liquidTranslations,
   };
 }

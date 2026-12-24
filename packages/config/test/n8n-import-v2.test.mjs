@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluateKernelExpr, importN8nWorkflow, scanRawSecrets, simulateFlowDryRun, validateFlowDefinition } from '../dist/index.js';
+import { applyN8nCredentialMappings, evaluateKernelExpr, importN8nWorkflow, isValidSecretRef, scanRawSecrets, simulateFlowDryRun, validateFlowDefinition } from '../dist/index.js';
 import { validateFlow } from '../../kernel-wasm/dist/index.js';
 
 const main = (...outputs) => ({ main: outputs.map(group => group.map(node => ({ node, type: 'main', index: 0 }))) });
@@ -3196,4 +3196,188 @@ test('the payload digest only gates the branch that reaches an HTTP write', () =
   assert.ok(edges.some(e => e.from === 'start' && e.to === 'idempotency_digest'));
   assert.ok(edges.some(e => e.from === 'idempotency_digest' && e.to === write.id));
   assert.equal(edges.some(e => e.from === 'start' && e.to === write.id), false);
+});
+
+const mappingFor = (result, credentialType) => result.credentialMappings.find(m => m.credentialType === credentialType);
+const bearer = { authentication: 'genericCredentialType', genericAuthType: 'httpBearerAuth' };
+const saasWorkflow = (type, credentials, extra = {}) => ({
+  name: 'Checklist',
+  nodes: [manual, { id: 'node-1', name: 'Step', type, parameters: {}, credentials, ...extra }],
+  connections: { Start: main(['Step']) },
+});
+
+test('credential checklist describes a bound HTTP credential with the reference the flow holds', async () => {
+  const workflow = httpWorkflow(bearer, { httpBearerAuth: { id: '9', name: 'Prod token' } });
+  workflow.nodes[1].id = 'abc-123';
+  const result = importN8nWorkflow(workflow, { connectProfileSlug: 'acme' });
+  const reference = result.definition.nodes.find(n => n.id === 'call').headers.Authorization.$secretRef;
+  assert.deepEqual(result.credentialMappings, [
+    {
+      id: 'call:httpBearerAuth',
+      n8nNodeId: 'abc-123',
+      n8nNodeName: 'Call',
+      n8nNodeType: 'n8n-nodes-base.httpRequest',
+      credentialType: 'httpBearerAuth',
+      credentialName: 'Prod token',
+      suggestedConnectProfile: 'acme',
+      suggestedCredentialRef: reference,
+      targetFlowNodeId: 'call',
+      required: true,
+      resolved: true,
+    },
+  ]);
+  await assertParity(result);
+  assert.deepEqual(importN8nWorkflow(httpWorkflow({})).credentialMappings, []);
+});
+
+test('well-known n8n credential types suggest a Connect profile and key', () => {
+  for (const [type, profile, key] of [
+    ['shopifyAccessTokenApi', 'shopify', 'access_token'],
+    ['stripeApi', 'stripe', 'api_key'],
+    ['slackApi', 'slack', 'bot_token'],
+    ['slackOAuth2Api', 'slack', 'access_token'],
+    ['githubApi', 'github', 'access_token'],
+    ['linearApi', 'linear', 'api_key'],
+    ['hubspotAppToken', 'hubspot', 'access_token'],
+    ['klaviyoApi', 'klaviyo', 'api_key'],
+    ['gorgiasApi', 'gorgias', 'api_key'],
+    ['zendeskApi', 'zendesk', 'api_token'],
+    ['postmarkApi', 'postmark', 'server_token'],
+    ['resendApi', 'resend', 'api_key'],
+    ['googleSheetsOAuth2Api', 'google-sheets', 'access_token'],
+    ['postgres', 'postgres', 'connection_url'],
+    ['openAiApi', 'openai', 'api_key'],
+    ['anthropicApi', 'anthropic', 'api_key'],
+    ['acmeWidgetsOAuth2Api', 'acme-widgets', 'access_token'],
+    ['x', 'default', 'api_key'],
+    ['httpHeaderAuth', 'default', 'http_header'],
+    ['httpBasicAuth', 'default', 'http_basic'],
+  ]) {
+    const result = importN8nWorkflow(saasWorkflow('n8n-nodes-base.slack', { [type]: { id: '7', name: 'Main' } }));
+    const mapping = mappingFor(result, type);
+    assert.equal(mapping.suggestedConnectProfile, profile, type);
+    assert.match(mapping.suggestedCredentialRef, new RegExp(`^connect:${profile}/${key}_7_[0-9a-f]{8}$`), type);
+    assert.equal(isValidSecretRef(mapping.suggestedCredentialRef), true, type);
+    assert.deepEqual([mapping.targetFlowNodeId, mapping.required, mapping.resolved], ['step', true, false], type);
+  }
+});
+
+test('credentials that differ never share a suggested reference and shared ones do', () => {
+  const slack = (name, id) => ({ name, type: 'n8n-nodes-base.slack', parameters: {}, credentials: { slackApi: { id, name: id } } });
+  const result = importN8nWorkflow({ name: 'Two', nodes: [manual, slack('A', '1'), slack('B', '2'), slack('C', '1')], connections: { Start: main(['A']), A: main(['B']), B: main(['C']) } });
+  const [a, b, c] = result.credentialMappings.map(m => m.suggestedCredentialRef);
+  assert.notEqual(a, b);
+  assert.equal(a, c);
+  assert.equal(new Set(result.credentialMappings.map(m => m.id)).size, 3);
+});
+
+test('an unselected credential on an HTTP node is listed but not required', () => {
+  const result = importN8nWorkflow(httpWorkflow(bearer, { httpBasicAuth: { id: '1', name: 'Old' }, httpBearerAuth: { id: '2', name: 'New' } }));
+  assert.deepEqual(result.credentialMappings.map(m => [m.credentialType, m.required, m.resolved]), [['httpBasicAuth', false, false], ['httpBearerAuth', true, true]]);
+});
+
+test('HTTP authentication without a named credential still appears once', () => {
+  const result = importN8nWorkflow(httpWorkflow(bearer));
+  assert.deepEqual(result.credentialMappings.map(m => [m.id, m.credentialName, m.resolved]), [['call:httpBearerAuth', 'httpBearerAuth', true]]);
+  const refused = importN8nWorkflow(httpWorkflow({ authentication: 'predefinedCredentialType', nodeCredentialType: 'stripeApi' }));
+  assert.equal(refused.ok, false);
+  assert.deepEqual(refused.credentialMappings.map(m => [m.suggestedConnectProfile, m.required, m.resolved]), [['stripe', true, false]]);
+});
+
+test('credentials typed into HTTP headers, query and URL are listed by name without their values', () => {
+  const token = ['sk', 'live', 'abcdefghijklmnop1234'].join('_');
+  const result = importN8nWorkflow(
+    httpWorkflow({
+      url: `https://api.example.com/v1?access_token=${token}`,
+      sendHeaders: true,
+      headerParameters: { parameters: [{ name: 'Authorization', value: `Bearer ${token}` }, { name: 'X-API-Key', value: token }, { name: 'Accept', value: 'application/json' }] },
+      sendQuery: true,
+      queryParameters: { parameters: [{ name: 'api_key', value: token }, { name: 'page', value: '1' }] },
+    }),
+  );
+  assert.deepEqual(result.credentialMappings.map(m => [m.id, m.credentialType, m.credentialName, m.resolved]), [
+    ['call:httpBearerAuth', 'httpBearerAuth', 'Authorization', false],
+    ['call:httpHeaderAuth', 'httpHeaderAuth', 'X-API-Key', false],
+    ['call:httpQueryAuth', 'httpQueryAuth', 'api_key', false],
+    ['call:httpQueryAuth:2', 'httpQueryAuth', 'access_token', false],
+  ]);
+  assert.equal(new Set(result.credentialMappings.map(m => m.suggestedCredentialRef)).size, 4);
+  assert.equal(JSON.stringify(result.credentialMappings).includes(token), false);
+});
+
+test('a credential whose name is itself a secret is redacted', () => {
+  const token = ['sk', 'live', 'abcdefghijklmnop1234'].join('_');
+  const [mapping] = importN8nWorkflow(saasWorkflow('n8n-nodes-base.stripe', { stripeApi: { name: token } })).credentialMappings;
+  assert.equal(mapping.credentialName, '[redacted]');
+  assert.doesNotMatch(JSON.stringify(mapping), /abcdefgh/);
+});
+
+test('agent sub-node, trigger, disabled and unreachable credentials point at the right step', () => {
+  const agent = importN8nWorkflow(
+    agentWorkflow({ text: 'Hi' }, [{ name: 'Model', type: '@n8n/n8n-nodes-langchain.lmChatOpenAi', parameters: {}, credentials: { openAiApi: { id: '3', name: 'OpenAI' } } }], { Model: ai('ai_languageModel', 'Agent') }),
+  );
+  const model = mappingFor(agent, 'openAiApi');
+  assert.equal(model.targetFlowNodeId, 'agent');
+  assert.equal(model.n8nNodeName, 'Model');
+
+  const mixed = importN8nWorkflow({
+    name: 'Mixed',
+    nodes: [
+      { name: 'Orders', type: 'n8n-nodes-base.shopifyTrigger', parameters: { topic: 'orders/create' }, credentials: { shopifyApi: { id: '1', name: 'Shop' } } },
+      { name: 'Off', type: 'n8n-nodes-base.slack', parameters: {}, disabled: true, credentials: { slackApi: { id: '2', name: 'Slack' } } },
+      { name: 'Loose', type: 'n8n-nodes-base.stripe', parameters: {}, credentials: { stripeApi: { id: '3', name: 'Stripe' } } },
+    ],
+    connections: { Orders: main(['Off']) },
+  });
+  assert.deepEqual(mixed.credentialMappings.map(m => [m.credentialType, m.targetFlowNodeId, m.required]), [
+    ['shopifyApi', mixed.definition.trigger.id, true],
+    ['slackApi', 'off', false],
+    ['stripeApi', '', false],
+  ]);
+});
+
+test('accepting every suggestion yields a valid flow and leaves the input untouched', async () => {
+  const workflow = httpWorkflow(bearer, { httpBearerAuth: { id: '9', name: 'Prod token' } });
+  workflow.nodes.push(
+    { name: 'Chat', type: 'n8n-nodes-base.slack', parameters: {}, credentials: { slackApi: { id: '2', name: 'Slack' } } },
+    { name: 'Loose', type: 'n8n-nodes-base.stripe', parameters: {}, credentials: { stripeApi: { id: '3', name: 'Stripe' } } },
+  );
+  workflow.connections.Call = main(['Chat']);
+  const result = importN8nWorkflow(workflow);
+  const before = structuredClone(result.definition);
+  const accepted = applyN8nCredentialMappings(result.definition, result.credentialMappings.map(m => ({ ...m, connectProfile: m.suggestedConnectProfile })));
+  assert.deepEqual(result.definition, before);
+  assert.deepEqual(accepted.nodes, before.nodes);
+  assert.deepEqual(accepted.tenant, before.tenant);
+  const slack = mappingFor(result, 'slackApi');
+  assert.deepEqual(accepted.ui.credentialMappings, { [slack.id]: { nodeId: 'chat', connectProfile: 'slack', credentialRef: slack.suggestedCredentialRef } });
+  assert.deepEqual(accepted.ui.positions, before.ui?.positions);
+  await assertParity({ definition: accepted });
+});
+
+test('choosing another Connect profile moves the reference and the flow profile together', async () => {
+  const result = importN8nWorkflow(httpWorkflow(bearer, { httpBearerAuth: { id: '9', name: 'Prod token' } }));
+  const [mapping] = result.credentialMappings;
+  const moved = applyN8nCredentialMappings(result.definition, [{ ...mapping, connectProfile: 'store-primary', credentialKey: 'partner.api_token' }]);
+  assert.deepEqual(moved.nodes.find(n => n.id === 'call').headers.Authorization, { $secretRef: 'connect:store-primary/partner.api_token', prefix: 'Bearer ' });
+  assert.equal(moved.tenant.connectProfileSlug, 'store-primary');
+  await assertParity({ definition: moved });
+});
+
+test('credential overrides that cannot produce a valid flow are refused', () => {
+  const second = { name: 'Call Two', type: 'n8n-nodes-base.httpRequest', parameters: { method: 'GET', url: 'https://api.partner.test/', ...bearer }, credentials: { httpBearerAuth: { id: '8', name: 'Other' } } };
+  const workflow = httpWorkflow(bearer, { httpBearerAuth: { id: '9', name: 'Prod token' } });
+  workflow.nodes.push(second);
+  workflow.connections.Call = main(['Call Two']);
+  const result = importN8nWorkflow(workflow);
+  const [first] = result.credentialMappings;
+  const apply = override => () => applyN8nCredentialMappings(result.definition, [{ ...first, connectProfile: 'acme', ...override }]);
+  assert.throws(apply({}), /one Connect profile.*acme, default/);
+  assert.throws(apply({ connectProfile: 'Not Valid' }), /valid Connect profile/);
+  assert.throws(apply({ credentialKey: '../escape' }), /valid Connect profile and credential key/);
+  assert.throws(apply({ credentialKey: ['sk', 'live', 'abcdefghijklmnop1234'].join('_') }), /valid Connect profile and credential key/);
+  assert.throws(apply({ targetFlowNodeId: 'missing' }), /not in this flow/);
+  assert.throws(apply({ targetFlowNodeId: 'start' }), /does not match a secret reference/);
+  const both = applyN8nCredentialMappings(result.definition, result.credentialMappings.map(m => ({ ...m, connectProfile: 'acme' })));
+  assert.equal(both.tenant.connectProfileSlug, 'acme');
 });
