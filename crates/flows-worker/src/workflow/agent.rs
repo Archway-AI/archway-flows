@@ -161,6 +161,12 @@ impl<W: State> Execution<'_, W> {
         data: &Value,
         step: &mut Step<'_>,
     ) -> StepResult<Output> {
+        if let NodeKind::Agent { extra, .. } = &node.kind
+            && extra.contains_key("llm")
+            && self.ctx.patched(super::WAVE4_RUNTIME_V1_PATCH)
+        {
+            return self.native_llm(node, data, step).await;
+        }
         let AgentDispatch {
             mut request,
             warrant_ref,

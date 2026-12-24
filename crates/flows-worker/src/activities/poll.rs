@@ -129,7 +129,9 @@ fn map_control_plane_error(
             | StatusCode::NOT_FOUND
             | StatusCode::UNPROCESSABLE_ENTITY,
         ) => failure(code_rejected, true),
-        ControlPlaneError::Rejected(_) | ControlPlaneError::Transport => failure(code_retry, false),
+        ControlPlaneError::Rejected(_)
+        | ControlPlaneError::Transport
+        | ControlPlaneError::ReentryBlocked => failure(code_retry, false),
     }
 }
 

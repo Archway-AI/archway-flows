@@ -2,6 +2,12 @@
 mod connect;
 #[path = "wave1_1_control_flow/harness.rs"]
 mod harness;
+#[path = "support/ledger.rs"]
+mod ledger;
+#[path = "support/ledger_policy.rs"]
+mod ledger_policy;
+#[path = "support/ledger_review.rs"]
+mod ledger_review;
 
 use std::time::{Duration, Instant};
 
@@ -953,11 +959,170 @@ async fn negative_control(h: &Harness) -> TestResult<()> {
     Ok(())
 }
 
+async fn draft_run_mode(h: &Harness) -> TestResult<()> {
+    let definition = flow(
+        json!([
+            {"id":"skipme","type":"transform","runMode":"draft","output":{"hit":true}},
+            {"id":"after","type":"transform","output":{"$expr":"steps.skipme.output"}}
+        ]),
+        &[("skipme", "out", "after")],
+    );
+    let run = h.run("draft-run-mode", definition, json!({})).await?;
+    let skipped = json!({"skipped":true, "runMode":"draft", "nodeId":"skipme"});
+    assert_eq!(run.output, skipped);
+    assert_eq!(run.step("skipme")["status"], "skipped");
+    assert_eq!(run.step("after")["status"], "succeeded");
+    Ok(())
+}
+
+async fn nth_pending_action(h: &Harness, id: &str, node: &str, n: usize) -> TestResult<String> {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let mut seen: Vec<String> = Vec::new();
+            for record in h.records.lock().unwrap().iter() {
+                if record["run_id"] == id
+                    && record["node_id"] == node
+                    && record["status"] == "waiting_approval"
+                    && let Some(action) = record["ledger_action_id"].as_str()
+                    && !seen.iter().any(|known| known == action)
+                {
+                    seen.push(action.to_owned());
+                }
+            }
+            if let Some(action) = seen.into_iter().nth(n) {
+                return TestResult::Ok(action);
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await?
+}
+
+async fn pending_action(h: &Harness, id: &str, node: &str) -> TestResult<String> {
+    nth_pending_action(h, id, node, 0).await
+}
+
+async fn decide_manual(h: &Harness, id: &str, decision: &Value) -> TestResult<()> {
+    let path = format!("/workflows/{id}/signal/decision");
+    let response = h
+        .signed(&path, decision.clone())
+        .header("x-archway-org-id", ORG)
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    Ok(())
+}
+
+fn last_record<'a>(run: &'a harness::Run, node: &str) -> &'a Value {
+    run.records
+        .iter()
+        .rev()
+        .find(|r| r["node_id"] == node)
+        .unwrap_or_else(|| panic!("missing step {node}"))
+}
+
+async fn manual_run_mode(h: &Harness) -> TestResult<()> {
+    let definition = flow(
+        json!([
+            {"id":"gated","type":"transform","runMode":"manual","output":{"ran":true}},
+            {"id":"after","type":"transform","output":{"$expr":"steps.gated.output"}}
+        ]),
+        &[("gated", "out", "after")],
+    );
+    h.start("manual-approved", definition.clone(), json!({}), json!({}))
+        .await?;
+    let action = pending_action(h, "manual-approved", "gated").await?;
+    assert_eq!(h.ledger.ttl(&action), Some(86400));
+    assert!(
+        h.records
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| r["run_id"] != "manual-approved" || r["node_id"] != "after")
+    );
+    decide_manual(h, "manual-approved", &h.ledger.approve(&action)).await?;
+    let run = h.finish("manual-approved").await?;
+    assert_eq!(run.output, json!({"ran":true}));
+    let gated = last_record(&run, "gated");
+    assert_eq!(gated["status"], "succeeded");
+    assert_eq!(gated["ledger_action_id"], action);
+    assert_eq!(h.ledger.completion(&action).body["outcome"], "succeeded");
+    assert_eq!(h.ledger.attempts(&action), 1);
+    assert_eq!(h.ledger.verifications(&action), 0);
+    assert_eq!(
+        h.ledger.proposed_action("manual-approved:gated#manual"),
+        Some(action.clone())
+    );
+    assert_eq!(h.ledger.proposed_action("manual-approved:gated"), None);
+
+    h.start("manual-rejected", definition, json!({}), json!({}))
+        .await?;
+    let action = pending_action(h, "manual-rejected", "gated").await?;
+    decide_manual(h, "manual-rejected", &h.ledger.reject(&action)).await?;
+    let failure = timeout(
+        Duration::from_secs(10),
+        h.handle("manual-rejected").get_result(Default::default()),
+    )
+    .await?
+    .unwrap_err();
+    assert!(
+        format!("{failure:?}").contains("MANUAL_STEP_REJECTED"),
+        "{failure:?}"
+    );
+    let records = h.records.lock().unwrap().clone();
+    let gated = records
+        .iter()
+        .rev()
+        .find(|r| r["run_id"] == "manual-rejected" && r["node_id"] == "gated")
+        .unwrap();
+    assert_eq!(gated["status"], "failed");
+    assert_eq!(gated["error_summary"], "MANUAL_STEP_REJECTED");
+    assert!(
+        records
+            .iter()
+            .all(|r| r["run_id"] != "manual-rejected" || r["node_id"] != "after")
+    );
+    Ok(())
+}
+
+async fn manual_approval_node(h: &Harness) -> TestResult<()> {
+    let definition = flow(
+        json!([
+            {"id":"gate","type":"approval","runMode":"manual","ledgerAction":"support.add_note",
+             "target":"ticket-1","input":{"note":"hi"}},
+            {"id":"after","type":"transform","output":{"$expr":"steps.gate.output.decision"}}
+        ]),
+        &[("gate", "approved", "after")],
+    );
+    let id = "manual-approval-node";
+    h.start(id, definition, json!({}), json!({})).await?;
+    let confirmation = nth_pending_action(h, id, "gate", 0).await?;
+    decide_manual(h, id, &h.ledger.approve(&confirmation)).await?;
+    let own = nth_pending_action(h, id, "gate", 1).await?;
+    assert_ne!(confirmation, own);
+    decide_manual(h, id, &h.ledger.approve(&own)).await?;
+    let run = h.finish(id).await?;
+    assert_eq!(run.output, json!("approved"));
+    assert_eq!(
+        h.ledger.proposed_action(&format!("{id}:gate#manual")),
+        Some(confirmation.clone())
+    );
+    assert_eq!(h.ledger.proposed_action(&format!("{id}:gate")), Some(own));
+    assert_eq!(
+        h.ledger.completion(&confirmation).body["outcome"],
+        "succeeded"
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wave1_1_control_flow() -> TestResult<()> {
     let h = Harness::new().await?;
     async_subflows_in_batch(&h).await?;
     switch(&h).await?;
+    draft_run_mode(&h).await?;
+    manual_run_mode(&h).await?;
+    manual_approval_node(&h).await?;
     wait_and_refresh(&h).await?;
     cancellation_is_terminal(&h).await?;
     hold_until(&h).await?;

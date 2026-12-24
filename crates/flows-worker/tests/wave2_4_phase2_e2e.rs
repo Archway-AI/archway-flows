@@ -4,6 +4,8 @@ mod connect;
 #[allow(dead_code)]
 #[path = "support/ledger.rs"]
 mod ledger;
+#[path = "support/ledger_review.rs"]
+mod ledger_review;
 
 use std::{
     process::{Child, Command},

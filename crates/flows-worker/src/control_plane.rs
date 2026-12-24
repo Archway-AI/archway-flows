@@ -187,6 +187,8 @@ pub enum ControlPlaneError {
     Transport,
     #[error("control plane HTTP {0}")]
     Rejected(StatusCode),
+    #[error("run registration blocked by reentry policy")]
+    ReentryBlocked,
 }
 
 const BATCH_UNKNOWN: u8 = 0;
@@ -455,6 +457,11 @@ impl ControlPlaneClient {
             .json()
             .await
             .map_err(|_| ControlPlaneError::Transport)?;
+        if body.get("skipped").and_then(Value::as_bool) == Some(true)
+            && body.get("reason").and_then(Value::as_str) == Some("reentry_blocked")
+        {
+            return Err(ControlPlaneError::ReentryBlocked);
+        }
         body.get("id")
             .and_then(Value::as_str)
             .filter(|id| !id.trim().is_empty())
@@ -627,7 +634,9 @@ fn map_dedupe_error(error: ControlPlaneError) -> DataError {
         {
             DataError::BackendUnavailable
         }
-        ControlPlaneError::InvalidRequest | ControlPlaneError::Rejected(_) => DataError::InvalidKey,
+        ControlPlaneError::InvalidRequest
+        | ControlPlaneError::Rejected(_)
+        | ControlPlaneError::ReentryBlocked => DataError::InvalidKey,
     }
 }
 
@@ -676,7 +685,7 @@ impl DedupeStore for ControlPlaneDedupeStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{Router, routing::post};
+    use axum::{Json, Router, routing::post};
     use serde_json::json;
     use std::sync::{
         Arc,
@@ -798,6 +807,40 @@ mod tests {
                 "items":[{"allowed":true},null,null,null],
             })
         );
+    }
+
+    #[tokio::test]
+    async fn register_run_maps_reentry_blocked_response_without_id() {
+        let router = Router::new().route(
+            "/internal/runs/register",
+            post(async move || {
+                (
+                    StatusCode::OK,
+                    Json(json!({"ok": true, "skipped": true, "reason": "reentry_blocked"})),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = ControlPlaneClient::new(&url, "test").unwrap();
+        let result = client
+            .register_run(
+                "org",
+                "flow",
+                "v1",
+                "wf",
+                "run",
+                "evt",
+                json!({}),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+        server.abort();
+        assert!(matches!(result, Err(ControlPlaneError::ReentryBlocked)));
     }
 
     #[tokio::test]

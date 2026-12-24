@@ -792,3 +792,24 @@ async fn prepare_read_rejects_mutating_destructive_and_partial_annotations() {
             .is_ok()
     );
 }
+
+#[tokio::test]
+async fn dynamic_store_outage_falls_back_only_in_single_tenant_dev() {
+    let endpoint = ConnectEndpoint {
+        url: "http://127.0.0.1:9/mcp".into(),
+        bearer: "dev".into(),
+    };
+    let down = || Arc::new(ConnectBindingStore::new("http://127.0.0.1:1", "secret"));
+    let dev =
+        ConnectEndpointResolver::single_tenant_dev(endpoint.clone()).with_dynamic_bindings(down());
+    let resolved = dev.resolve_endpoint("shop", "primary").await.unwrap();
+    assert_eq!(resolved.bearer, "dev");
+    let prod = ConnectEndpointResolver::multi_tenant(BTreeMap::new()).with_dynamic_bindings(down());
+    assert_eq!(
+        prod.resolve_endpoint("shop", "primary")
+            .await
+            .unwrap_err()
+            .code(),
+        "CONNECT_TRANSPORT"
+    );
+}

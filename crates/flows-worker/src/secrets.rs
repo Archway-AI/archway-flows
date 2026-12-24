@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::time::timeout;
 
-use crate::connect::ConnectEndpointResolver;
+use crate::connect::{ConnectEndpointResolver, ConnectError};
 
 const BROKER_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BROKER_RESPONSE_BYTES: usize = 16 * 1024;
@@ -56,9 +56,10 @@ impl CompositeSecretResolver {
         connect_resolver: Option<Arc<ConnectEndpointResolver>>,
     ) -> Self {
         crate::init_crypto_provider();
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
+        let allow_loopback = connect_resolver
+            .as_ref()
+            .is_some_and(|resolver| resolver.allows_loopback());
+        let http = crate::outbound::guarded_client_builder(allow_loopback)
             .connect_timeout(BROKER_TIMEOUT)
             .timeout(BROKER_TIMEOUT)
             .build()
@@ -81,8 +82,14 @@ impl CompositeSecretResolver {
             return Err(HttpError::SecretResolutionFailed);
         };
         let endpoint = resolver
-            .resolve(org_id, profile_slug)
-            .map_err(|_| HttpError::SecretResolutionFailed)?;
+            .resolve_endpoint(org_id, profile_slug)
+            .await
+            .map_err(|error| match error {
+                ConnectError::Transport | ConnectError::Timeout => {
+                    HttpError::SecretResolutionUnavailable
+                }
+                _ => HttpError::SecretResolutionFailed,
+            })?;
         let broker_url = connect_credential_broker_url(&endpoint.url)?;
         let http = self
             .http

@@ -141,6 +141,8 @@ struct MockCpState {
     batches: Mutex<Vec<Value>>,
     fail_once: AtomicBool,
     register_run_calls: AtomicUsize,
+    reentry_blocked: AtomicBool,
+    step_record_calls: AtomicUsize,
 }
 
 #[tokio::test]
@@ -320,6 +322,12 @@ async fn wave5_3_durable_polling_schedules_and_human_signal_resume() -> TestResu
             "/internal/runs/register",
             post(|State(state): State<Arc<MockCpState>>| async move {
                 state.register_run_calls.fetch_add(1, Ordering::AcqRel);
+                if state.reentry_blocked.load(Ordering::Acquire) {
+                    return (
+                        StatusCode::OK,
+                        Json(json!({"ok": true, "skipped": true, "reason": "reentry_blocked"})),
+                    );
+                }
                 (
                     StatusCode::OK,
                     Json(json!({"ok": true, "id": "registered-legacy-run"})),
@@ -328,11 +336,17 @@ async fn wave5_3_durable_polling_schedules_and_human_signal_resume() -> TestResu
         )
         .route(
             "/internal/runs/{run_id}/steps",
-            post(|| async { (StatusCode::OK, Json(json!({"ok": true}))) }),
+            post(|State(state): State<Arc<MockCpState>>| async move {
+                state.step_record_calls.fetch_add(1, Ordering::AcqRel);
+                (StatusCode::OK, Json(json!({"ok": true})))
+            }),
         )
         .route(
             "/internal/runs/{run_id}/steps/batch",
-            post(|| async { (StatusCode::OK, Json(json!({"ok": true}))) }),
+            post(|State(state): State<Arc<MockCpState>>| async move {
+                state.step_record_calls.fetch_add(1, Ordering::AcqRel);
+                (StatusCode::OK, Json(json!({"ok": true})))
+            }),
         )
         .with_state(cp_state.clone());
     let cp_server = tokio::spawn(async move { axum::serve(cp_listener, cp_router).await.unwrap() });
@@ -858,6 +872,44 @@ async fn wave5_3_durable_polling_schedules_and_human_signal_resume() -> TestResu
             .into(),
         )
         .await?;
+
+    cp_state.reentry_blocked.store(true, Ordering::Release);
+    let register_calls_before = cp_state.register_run_calls.load(Ordering::Acquire);
+    let step_calls_before = cp_state.step_record_calls.load(Ordering::Acquire);
+    let blocked_wf_id = format!("reentry-blocked-sched-{}", Uuid::new_v4());
+    let blocked_input: FlowRunInput = serde_json::from_value(json!({
+        "org_id": ORG,
+        "flow_slug": "legacy-cron-flow",
+        "flow_version_id": "v1",
+        "run_record_id": blocked_wf_id,
+        "register_run": true,
+        "definition": legacy_cron_def,
+        "trigger_event": {"type": "schedule"}
+    }))?;
+    let blocked_handle = worker
+        .client
+        .start_workflow(
+            FlowRun::run,
+            blocked_input,
+            WorkflowStartOptions::new(&task_queue, &blocked_wf_id).build(),
+        )
+        .await?;
+    let blocked_out: Value =
+        timeout(DEADLINE, blocked_handle.get_result(Default::default())).await??;
+    cp_state.reentry_blocked.store(false, Ordering::Release);
+    assert_eq!(blocked_out["status"], "succeeded");
+    assert_eq!(
+        blocked_out["output"],
+        json!({"skipped": true, "reason": "reentry_blocked"})
+    );
+    assert_eq!(
+        cp_state.register_run_calls.load(Ordering::Acquire),
+        register_calls_before + 1
+    );
+    assert_eq!(
+        cp_state.step_record_calls.load(Ordering::Acquire),
+        step_calls_before
+    );
 
     // 5b. Temporal patch-marker replay verification for LEGACY_PAGINATION_REJECT_V1_PATCH:
     //     absent and null pagination on legacy runs never emit the patch marker and succeed;

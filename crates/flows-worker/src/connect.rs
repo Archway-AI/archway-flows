@@ -29,7 +29,10 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 
+mod bindings;
 mod http;
+pub(crate) use bindings::valid_profile;
+pub use bindings::{ConnectBindingStore, DEFAULT_BINDING_TTL, MAX_CACHED_ORGS};
 use http::PooledConnectHttp;
 
 const MAX_SESSIONS: usize = 128;
@@ -125,6 +128,8 @@ impl fmt::Debug for ConnectEndpoint {
 pub struct ConnectEndpointResolver {
     bindings: BTreeMap<(String, String), ConnectEndpoint>,
     default_fallback: Option<ConnectEndpoint>,
+    dynamic: Option<Arc<ConnectBindingStore>>,
+    allow_loopback: bool,
 }
 
 impl ConnectEndpointResolver {
@@ -136,12 +141,40 @@ impl ConnectEndpointResolver {
         Self {
             bindings,
             default_fallback: None,
+            dynamic: None,
+            allow_loopback: false,
         }
+    }
+
+    pub fn with_loopback_endpoints(mut self, allow: bool) -> Self {
+        self.allow_loopback = allow;
+        self
+    }
+
+    pub(crate) fn allows_loopback(&self) -> bool {
+        self.allow_loopback
+    }
+
+    pub fn with_dynamic_bindings(mut self, store: Arc<ConnectBindingStore>) -> Self {
+        self.dynamic = Some(store);
+        self
+    }
+
+    pub fn with_broker_fallback(mut self, endpoint: ConnectEndpoint) -> Self {
+        self.default_fallback = Some(endpoint);
+        self
+    }
+
+    pub fn invalidate_org(&self, org_id: &str) -> bool {
+        self.dynamic
+            .as_ref()
+            .is_some_and(|store| store.invalidate(org_id))
     }
 
     pub fn single_tenant_dev(endpoint: ConnectEndpoint) -> Self {
         Self {
             default_fallback: Some(endpoint),
+            allow_loopback: true,
             ..Self::default()
         }
     }
@@ -166,11 +199,7 @@ impl ConnectEndpointResolver {
             .insert((org_id.into(), profile_slug.into()), endpoint);
     }
 
-    pub fn resolve(
-        &self,
-        org_id: &str,
-        profile_slug: &str,
-    ) -> Result<&ConnectEndpoint, ConnectError> {
+    fn validate_names(org_id: &str, profile_slug: &str) -> Result<(), ConnectError> {
         if !(1..=128).contains(&org_id.len())
             || !org_id
                 .bytes()
@@ -183,10 +212,51 @@ impl ConnectEndpointResolver {
         {
             return Err(ConnectError::InvalidArgs);
         }
+        Ok(())
+    }
+
+    fn usable(endpoint: &ConnectEndpoint) -> bool {
+        !endpoint.url.trim().is_empty() && !endpoint.bearer.trim().is_empty()
+    }
+
+    pub fn resolve(
+        &self,
+        org_id: &str,
+        profile_slug: &str,
+    ) -> Result<&ConnectEndpoint, ConnectError> {
+        Self::validate_names(org_id, profile_slug)?;
         self.bindings
             .get(&(org_id.to_owned(), profile_slug.to_owned()))
             .or(self.default_fallback.as_ref())
-            .filter(|e| !e.url.trim().is_empty() && !e.bearer.trim().is_empty())
+            .filter(|e| Self::usable(e))
+            .ok_or(ConnectError::ProfileUnconfigured)
+    }
+
+    pub async fn resolve_endpoint(
+        &self,
+        org_id: &str,
+        profile_slug: &str,
+    ) -> Result<ConnectEndpoint, ConnectError> {
+        Self::validate_names(org_id, profile_slug)?;
+        if let Some(endpoint) = self
+            .bindings
+            .get(&(org_id.to_owned(), profile_slug.to_owned()))
+            .filter(|e| Self::usable(e))
+        {
+            return Ok(endpoint.clone());
+        }
+        if let Some(store) = &self.dynamic {
+            match store.resolve(org_id, profile_slug).await {
+                Ok(Some(endpoint)) => return Ok(endpoint),
+                Ok(None) => {}
+                Err(error) if self.default_fallback.is_none() => return Err(error),
+                Err(_) => {}
+            }
+        }
+        self.default_fallback
+            .as_ref()
+            .filter(|e| Self::usable(e))
+            .cloned()
             .ok_or(ConnectError::ProfileUnconfigured)
     }
 }
@@ -347,9 +417,7 @@ impl ConnectClient {
 
     pub fn with_shared_resolver(resolver: Arc<ConnectEndpointResolver>) -> Self {
         crate::init_crypto_provider();
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
+        let http = crate::outbound::guarded_client_builder(resolver.allows_loopback())
             .connect_timeout(TIMEOUT)
             .pool_max_idle_per_host(32)
             .tcp_nodelay(true)
@@ -374,7 +442,10 @@ impl ConnectClient {
         org_id: &str,
         connect_profile_slug: &str,
     ) -> Result<ConnectToolDiscovery, ConnectError> {
-        let endpoint = self.resolver.resolve(org_id, connect_profile_slug)?;
+        let endpoint = self
+            .resolver
+            .resolve_endpoint(org_id, connect_profile_slug)
+            .await?;
         let http = self.http.as_ref().ok_or(ConnectError::Transport)?;
         let route = SessionKey {
             org: org_id.into(),
@@ -680,7 +751,10 @@ impl ConnectClient {
         args: Value,
         mode: CallMode<'_>,
     ) -> Result<PreparedCall, ConnectError> {
-        let endpoint = self.resolver.resolve(org_id, connect_profile_slug)?;
+        let endpoint = self
+            .resolver
+            .resolve_endpoint(org_id, connect_profile_slug)
+            .await?;
         let Value::Object(args) = args else {
             return Err(ConnectError::InvalidArgs);
         };

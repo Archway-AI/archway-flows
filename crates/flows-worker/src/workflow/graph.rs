@@ -384,7 +384,7 @@ impl<'a, W: State> Execution<'a, W> {
                     step.buffer.flush(self.ctx, self.run).await?;
                     self.check_cancelled(&mut step).await?;
                 }
-                (node, self.execute(node, data, &mut step).await)
+                (node, self.run_node(node, data, &mut step).await)
             };
 
             let resolved = self.resolve_result(node, &mut step, result).await;
@@ -433,6 +433,8 @@ impl<'a, W: State> Execution<'a, W> {
             };
             let status = if error.is_some() {
                 "failed"
+            } else if step.skipped {
+                "skipped"
             } else {
                 "succeeded"
             };
