@@ -14,8 +14,14 @@ export interface PublicFormField {
   options: FormFieldOption[];
 }
 
+export interface PublicBrand {
+  name?: string;
+  logoUrl?: string;
+}
+
 export interface PublicFormMeta {
   title: string;
+  brand?: PublicBrand;
   description?: string;
   submitLabel: string;
   fields: PublicFormField[];
@@ -23,6 +29,7 @@ export interface PublicFormMeta {
 
 export interface PublicChatMeta {
   title: string;
+  brand?: PublicBrand;
   welcomeMessage: string;
 }
 
@@ -53,6 +60,33 @@ function normalizeOptions(raw: unknown): FormFieldOption[] {
   return out;
 }
 
+export const MAX_LOGO_URL_LENGTH = 2048;
+
+export function safeLogoUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const candidate = raw.trim();
+  if (!candidate || candidate.length > MAX_LOGO_URL_LENGTH) return undefined;
+  try {
+    const url = new URL(candidate);
+    if (url.protocol !== 'https:' || url.username || url.password || !url.hostname) return undefined;
+    return url.href;
+  } catch {
+    return undefined;
+  }
+}
+
+export function normalizeBrand(raw: unknown): PublicBrand | undefined {
+  if (!isRow(raw)) return undefined;
+  const name = text(raw.brandName, 80) ?? text(raw.shopName, 80);
+  const logoUrl = safeLogoUrl(raw.brandLogoUrl);
+  if (!name && !logoUrl) return undefined;
+  return { ...(name ? { name } : {}), ...(logoUrl ? { logoUrl } : {}) };
+}
+
+export function brandInitial(name: string): string {
+  return Array.from(name.trim())[0]?.toUpperCase() ?? '';
+}
+
 export function isFormFieldType(value: unknown): value is FormFieldType {
   return FORM_FIELD_TYPES.some(type => type === value);
 }
@@ -78,19 +112,23 @@ export function normalizeFormMeta(raw: unknown): PublicFormMeta | null {
     });
   }
   const description = text(raw.description, 2000);
+  const brand = normalizeBrand(raw);
   return {
     title: text(raw.title, 200) ?? 'Form',
     submitLabel: text(raw.submitLabel, 60) ?? 'Submit',
     fields,
     ...(description ? { description } : {}),
+    ...(brand ? { brand } : {}),
   };
 }
 
 export function normalizeChatMeta(raw: unknown): PublicChatMeta | null {
   if (!isRow(raw)) return null;
+  const brand = normalizeBrand(raw);
   return {
     title: text(raw.title, 200) ?? 'Chat',
     welcomeMessage: text(raw.welcomeMessage, 1000) ?? 'Hi! How can I help?',
+    ...(brand ? { brand } : {}),
   };
 }
 

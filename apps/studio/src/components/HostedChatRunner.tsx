@@ -15,6 +15,7 @@ import {
   type PublicChatMeta,
 } from '../lib/wave5b-forms';
 import '../wave5b.css';
+import { PublicBrandHeader } from './PublicBrandHeader';
 
 export interface ChatMessage {
   id: number;
@@ -156,6 +157,7 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
   return (
     <main className="w5b-public w5b-chat">
       <section className="w5b-card w5b-chat-shell" aria-label={meta.title}>
+        <PublicBrandHeader brand={meta.brand} />
         <h1 className="w5b-title">{meta.title}</h1>
         <div className="w5b-chat-log" role="log" aria-live="polite">
           <div className="w5b-bubble w5b-bubble-assistant">
@@ -179,7 +181,7 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
           <div ref={endRef} />
         </div>
         <form
-          className="w5b-chat-form"
+          className="w5b-chat-form w5b-composer"
           onSubmit={event => {
             event.preventDefault();
             void send();
@@ -190,15 +192,15 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
           </label>
           <textarea
             id="w5b-chat-input"
-            className="w5b-input"
-            rows={2}
+            className="w5b-composer-input"
+            rows={1}
             maxLength={4000}
             placeholder={CHAT_PLACEHOLDER}
             value={draft}
             onChange={event => setDraft(event.target.value)}
             onKeyDown={onKeyDown}
           />
-          <button type="submit" className="w5b-button w5b-button-primary" disabled={typing || draft.trim() === ''}>
+          <button type="submit" className="w5b-button w5b-button-customer w5b-composer-send" disabled={typing || draft.trim() === ''}>
             Send
           </button>
         </form>

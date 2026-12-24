@@ -5,6 +5,7 @@ import { createWave5bClient, type PublicLoad } from '../lib/wave5b-api';
 import { submitFormFlow } from '../lib/wave5b-controllers';
 import { SUCCESS_MESSAGE, UNAVAILABLE_MESSAGE, buildSubmission, createAttemptTracker, ensureCsrfToken, initialFormValues, type FormValues, type PublicFormField, type PublicFormMeta } from '../lib/wave5b-forms';
 import '../wave5b.css';
+import { PublicBrandHeader } from './PublicBrandHeader';
 
 export interface HostedFormRunnerProps {
   token: string;
@@ -52,7 +53,22 @@ function FieldControl({
       </select>
     );
   } else if (field.type === 'boolean') {
-    control = <input {...common} type="checkbox" className="w5b-checkbox" checked={value === true} onChange={event => onChange(event.target.checked)} />;
+    return (
+      <div className="w5b-field">
+        <label htmlFor={id} className="w5b-check">
+          <input {...common} type="checkbox" className="w5b-checkbox" checked={value === true} onChange={event => onChange(event.target.checked)} />
+          <span className="w5b-check-text">
+            {field.label}
+            {field.required && <span className="w5b-required" aria-hidden="true"> *</span>}
+          </span>
+        </label>
+        {error && (
+          <p id={`${id}-error`} className="w5b-error" role="alert">
+            {error}
+          </p>
+        )}
+      </div>
+    );
   } else {
     control = (
       <input
@@ -67,7 +83,7 @@ function FieldControl({
     );
   }
   return (
-    <div className={field.type === 'boolean' ? 'w5b-field w5b-field-inline' : 'w5b-field'}>
+    <div className="w5b-field">
       <label htmlFor={id}>
         {field.label}
         {field.required && <span className="w5b-required" aria-hidden="true"> *</span>}
@@ -132,6 +148,7 @@ export function HostedFormRunner({ token, initialLoad, initialSubmitted, client 
     return (
       <main className="w5b-public">
         <section className="w5b-card w5b-center" role="status">
+          <PublicBrandHeader brand={meta.brand} />
           <h1 className="w5b-title">Response received</h1>
           <p>{SUCCESS_MESSAGE}</p>
         </section>
@@ -158,6 +175,7 @@ export function HostedFormRunner({ token, initialLoad, initialSubmitted, client 
   return (
     <main className="w5b-public">
       <form className="w5b-card" noValidate onSubmit={event => void onSubmit(event)} aria-busy={submitting}>
+        <PublicBrandHeader brand={meta.brand} />
         <h1 className="w5b-title">{meta.title}</h1>
         {meta.description && <p className="w5b-muted">{meta.description}</p>}
         {meta.fields.map(field => (
@@ -182,7 +200,7 @@ export function HostedFormRunner({ token, initialLoad, initialSubmitted, client 
             {failure}
           </p>
         )}
-        <button type="submit" className="w5b-button w5b-button-primary" disabled={submitting}>
+        <button type="submit" className="w5b-button w5b-button-customer" disabled={submitting}>
           {submitting ? 'Submitting' : meta.submitLabel}
         </button>
       </form>

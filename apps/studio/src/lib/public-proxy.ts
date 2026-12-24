@@ -3,6 +3,7 @@ import {
   FIELD_NAME_PATTERN,
   extractChatReply,
   isFormFieldType,
+  normalizeBrand,
   normalizeFormMeta,
   type FormFieldType,
 } from './wave5b-forms';
@@ -113,20 +114,25 @@ function projectFields(raw: Row): ProjectedField[] | null {
 
 const shortText = (value: unknown, max: number): string | undefined => (typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : undefined);
 
-export type MetadataProjection = { title: string; description?: string; submitLabel?: string; welcomeMessage?: string; fields?: ProjectedField[]; hostable: true };
+export type MetadataProjection = { title: string; brandName?: string; brandLogoUrl?: string; description?: string; submitLabel?: string; welcomeMessage?: string; fields?: ProjectedField[]; hostable: true };
 
 export function projectMetadata(kind: 'form' | 'chat', raw: unknown): MetadataProjection | null {
   if (!isRow(raw) || raw.ok !== true || raw.kind !== kind || raw.authMode !== 'public_signed' || raw.active !== true) return null;
   const description = shortText(raw.description, 2000);
   const title = shortText(raw.title, 200) ?? (kind === 'form' ? 'Form' : 'Chat');
+  const brand = normalizeBrand(raw);
+  const branding = {
+    ...(brand?.name ? { brandName: brand.name } : {}),
+    ...(brand?.logoUrl ? { brandLogoUrl: brand.logoUrl } : {}),
+  };
   if (kind === 'form') {
     const fields = projectFields(raw);
     if (!fields) return null;
     const submitLabel = shortText(raw.submitLabel, 60);
-    return { title, ...(description ? { description } : {}), ...(submitLabel ? { submitLabel } : {}), fields, hostable: true };
+    return { title, ...branding, ...(description ? { description } : {}), ...(submitLabel ? { submitLabel } : {}), fields, hostable: true };
   }
   const welcomeMessage = shortText(raw.welcomeMessage, 1000);
-  return { title, ...(description ? { description } : {}), ...(welcomeMessage ? { welcomeMessage } : {}), hostable: true };
+  return { title, ...branding, ...(description ? { description } : {}), ...(welcomeMessage ? { welcomeMessage } : {}), hostable: true };
 }
 
 export type SubmitRequest = { ok: true; body: string } | { ok: false };

@@ -3716,3 +3716,17 @@ a {
     transform: rotate(360deg);
   }
 }
+
+:root,
+[data-ds-mode='dark'] [data-ds-mode='light'] {
+  --studio-customer-action: #1c1917;
+  --studio-customer-action-hover: #292524;
+  --studio-on-customer-action: #ffffff;
+}
+
+[data-ds-mode='dark'],
+[data-ds-mode='light'] [data-ds-mode='dark'] {
+  --studio-customer-action: #fafaf9;
+  --studio-customer-action-hover: #e7e5e4;
+  --studio-on-customer-action: #09090b;
+}
