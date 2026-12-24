@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluateKernelExpr, importN8nWorkflow, scanRawSecrets, simulateFlowDryRun, validateFlowDefinition } from '../dist/index.js';
+import { applyN8nCredentialMappings, evaluateKernelExpr, importN8nWorkflow, isValidSecretRef, scanRawSecrets, simulateFlowDryRun, validateFlowDefinition } from '../dist/index.js';
 import { validateFlow } from '../../kernel-wasm/dist/index.js';
 
 const main = (...outputs) => ({ main: outputs.map(group => group.map(node => ({ node, type: 'main', index: 0 }))) });
@@ -3196,4 +3196,571 @@ test('the payload digest only gates the branch that reaches an HTTP write', () =
   assert.ok(edges.some(e => e.from === 'start' && e.to === 'idempotency_digest'));
   assert.ok(edges.some(e => e.from === 'idempotency_digest' && e.to === write.id));
   assert.equal(edges.some(e => e.from === 'start' && e.to === write.id), false);
+});
+
+const mappingFor = (result, credentialType) => result.credentialMappings.find(m => m.credentialType === credentialType);
+const bearer = { authentication: 'genericCredentialType', genericAuthType: 'httpBearerAuth' };
+const saasWorkflow = (type, credentials, extra = {}) => ({
+  name: 'Checklist',
+  nodes: [manual, { id: 'node-1', name: 'Step', type, parameters: {}, credentials, ...extra }],
+  connections: { Start: main(['Step']) },
+});
+
+test('credential checklist describes a bound HTTP credential with the reference the flow holds', async () => {
+  const workflow = httpWorkflow(bearer, { httpBearerAuth: { id: '9', name: 'Prod token' } });
+  workflow.nodes[1].id = 'abc-123';
+  const result = importN8nWorkflow(workflow, { connectProfileSlug: 'acme' });
+  const reference = result.definition.nodes.find(n => n.id === 'call').headers.Authorization.$secretRef;
+  assert.deepEqual(result.credentialMappings, [
+    {
+      id: 'call:httpBearerAuth',
+      n8nNodeId: 'abc-123',
+      n8nNodeName: 'Call',
+      n8nNodeType: 'n8n-nodes-base.httpRequest',
+      credentialType: 'httpBearerAuth',
+      credentialName: 'Prod token',
+      suggestedConnectProfile: 'acme',
+      suggestedCredentialRef: reference,
+      targetFlowNodeId: 'call',
+      required: true,
+      resolved: true,
+    },
+  ]);
+  await assertParity(result);
+  assert.deepEqual(importN8nWorkflow(httpWorkflow({})).credentialMappings, []);
+});
+
+test('well-known n8n credential types suggest a Connect profile and key', () => {
+  for (const [type, profile, key] of [
+    ['shopifyAccessTokenApi', 'shopify', 'access_token'],
+    ['stripeApi', 'stripe', 'api_key'],
+    ['slackApi', 'slack', 'bot_token'],
+    ['slackOAuth2Api', 'slack', 'access_token'],
+    ['githubApi', 'github', 'access_token'],
+    ['linearApi', 'linear', 'api_key'],
+    ['hubspotAppToken', 'hubspot', 'access_token'],
+    ['klaviyoApi', 'klaviyo', 'api_key'],
+    ['gorgiasApi', 'gorgias', 'api_key'],
+    ['zendeskApi', 'zendesk', 'api_token'],
+    ['postmarkApi', 'postmark', 'server_token'],
+    ['resendApi', 'resend', 'api_key'],
+    ['googleSheetsOAuth2Api', 'google-sheets', 'access_token'],
+    ['postgres', 'postgres', 'connection_url'],
+    ['openAiApi', 'openai', 'api_key'],
+    ['anthropicApi', 'anthropic', 'api_key'],
+    ['acmeWidgetsOAuth2Api', 'acme-widgets', 'access_token'],
+    ['x', 'default', 'api_key'],
+    ['httpHeaderAuth', 'default', 'http_header'],
+    ['httpBasicAuth', 'default', 'http_basic'],
+  ]) {
+    const result = importN8nWorkflow(saasWorkflow('n8n-nodes-base.slack', { [type]: { id: '7', name: 'Main' } }));
+    const mapping = mappingFor(result, type);
+    assert.equal(mapping.suggestedConnectProfile, profile, type);
+    assert.match(mapping.suggestedCredentialRef, new RegExp(`^connect:${profile}/${key}_7_[0-9a-f]{8}$`), type);
+    assert.equal(isValidSecretRef(mapping.suggestedCredentialRef), true, type);
+    assert.deepEqual([mapping.targetFlowNodeId, mapping.required, mapping.resolved], ['step', true, false], type);
+  }
+});
+
+test('credentials that differ never share a suggested reference and shared ones do', () => {
+  const slack = (name, id) => ({ name, type: 'n8n-nodes-base.slack', parameters: {}, credentials: { slackApi: { id, name: id } } });
+  const result = importN8nWorkflow({ name: 'Two', nodes: [manual, slack('A', '1'), slack('B', '2'), slack('C', '1')], connections: { Start: main(['A']), A: main(['B']), B: main(['C']) } });
+  const [a, b, c] = result.credentialMappings.map(m => m.suggestedCredentialRef);
+  assert.notEqual(a, b);
+  assert.equal(a, c);
+  assert.equal(new Set(result.credentialMappings.map(m => m.id)).size, 3);
+});
+
+test('an unselected credential on an HTTP node is listed but not required', () => {
+  const result = importN8nWorkflow(httpWorkflow(bearer, { httpBasicAuth: { id: '1', name: 'Old' }, httpBearerAuth: { id: '2', name: 'New' } }));
+  assert.deepEqual(result.credentialMappings.map(m => [m.credentialType, m.required, m.resolved]), [['httpBasicAuth', false, false], ['httpBearerAuth', true, true]]);
+});
+
+test('HTTP authentication without a named credential still appears once', () => {
+  const result = importN8nWorkflow(httpWorkflow(bearer));
+  assert.deepEqual(result.credentialMappings.map(m => [m.id, m.credentialName, m.resolved]), [['call:httpBearerAuth', 'httpBearerAuth', true]]);
+  const refused = importN8nWorkflow(httpWorkflow({ authentication: 'predefinedCredentialType', nodeCredentialType: 'stripeApi' }));
+  assert.equal(refused.ok, false);
+  assert.deepEqual(refused.credentialMappings.map(m => [m.suggestedConnectProfile, m.required, m.resolved]), [['stripe', true, false]]);
+});
+
+test('credentials typed into HTTP headers, query and URL are listed by name without their values', () => {
+  const token = ['sk', 'live', 'abcdefghijklmnop1234'].join('_');
+  const result = importN8nWorkflow(
+    httpWorkflow({
+      url: `https://api.example.com/v1?access_token=${token}`,
+      sendHeaders: true,
+      headerParameters: { parameters: [{ name: 'Authorization', value: `Bearer ${token}` }, { name: 'X-API-Key', value: token }, { name: 'Accept', value: 'application/json' }] },
+      sendQuery: true,
+      queryParameters: { parameters: [{ name: 'api_key', value: token }, { name: 'page', value: '1' }] },
+    }),
+  );
+  assert.deepEqual(result.credentialMappings.map(m => [m.id, m.credentialType, m.credentialName, m.resolved]), [
+    ['call:httpBearerAuth', 'httpBearerAuth', 'Authorization', false],
+    ['call:httpHeaderAuth', 'httpHeaderAuth', 'X-API-Key', false],
+    ['call:httpQueryAuth', 'httpQueryAuth', 'api_key', false],
+    ['call:httpQueryAuth:2', 'httpQueryAuth', 'access_token', false],
+  ]);
+  assert.equal(new Set(result.credentialMappings.map(m => m.suggestedCredentialRef)).size, 4);
+  assert.equal(JSON.stringify(result.credentialMappings).includes(token), false);
+});
+
+test('a credential whose name is itself a secret is redacted', () => {
+  const token = ['sk', 'live', 'abcdefghijklmnop1234'].join('_');
+  const [mapping] = importN8nWorkflow(saasWorkflow('n8n-nodes-base.stripe', { stripeApi: { name: token } })).credentialMappings;
+  assert.equal(mapping.credentialName, '[redacted]');
+  assert.doesNotMatch(JSON.stringify(mapping), /abcdefgh/);
+});
+
+test('a raw token in a credential id or name never reaches the suggested reference', async () => {
+  const tokens = ['abcdefghijklmnop1234', 'ZYXWVUTSRQPONMLK9876'].map(tail => ['shpat', tail].join('_'));
+  const shapes = [
+    token => ({ id: token, name: 'Shop' }),
+    token => ({ id: '7', name: token }),
+    token => ({ name: token }),
+    token => ({ id: ` ${token} `, name: token }),
+    token => token,
+  ];
+  const refs = new Set();
+  for (const shape of shapes) {
+    for (const token of tokens) {
+      const result = importN8nWorkflow(saasWorkflow('n8n-nodes-base.shopify', { shopifyApi: shape(token) }));
+      const [mapping] = result.credentialMappings;
+      assert.match(mapping.suggestedCredentialRef, /^connect:shopify\/access_token_cred_0$/);
+      assert.equal(isValidSecretRef(mapping.suggestedCredentialRef), true);
+      const text = JSON.stringify(result).toLowerCase();
+      for (let index = 0; index + 6 <= token.length; index += 1) {
+        assert.equal(text.includes(token.slice(index, index + 6).toLowerCase()), false, token.slice(index, index + 6));
+      }
+      refs.add(mapping.suggestedCredentialRef);
+    }
+  }
+  assert.equal(refs.size, 1);
+
+  const bound = tokens.map(token => importN8nWorkflow(httpWorkflow(bearer, { httpBearerAuth: { id: token, name: 'Prod' } })));
+  for (const [index, result] of bound.entries()) {
+    const reference = result.definition.nodes.find(n => n.id === 'call').headers.Authorization.$secretRef;
+    assert.match(reference, /^connect:default\/http_bearer_node_[0-9a-f]{16}$/);
+    assert.equal(result.credentialMappings[0].suggestedCredentialRef, reference);
+    assert.equal(JSON.stringify(result).includes(tokens[index].slice(6, 14)), false);
+    await assertParity(result);
+  }
+  assert.deepEqual(bound[0].definition, bound[1].definition);
+});
+
+test('secret credentials on different nodes and types get different references', () => {
+  const token = ['shpat', 'abcdefghijklmnop1234'].join('_');
+  const step = name => ({ name, type: 'n8n-nodes-base.slack', parameters: {}, credentials: { slackApi: { id: token }, slackOAuth2Api: { id: token } } });
+  const result = importN8nWorkflow({ name: 'Two', nodes: [manual, step('A'), step('B')], connections: { Start: main(['A']), A: main(['B']) } });
+  assert.deepEqual(result.credentialMappings.map(m => m.suggestedCredentialRef.split('_cred_')[1]), ['0', '1', '2', '3']);
+});
+
+test('agent sub-node, trigger, disabled and unreachable credentials point at the right step', () => {
+  const agent = importN8nWorkflow(
+    agentWorkflow({ text: 'Hi' }, [{ name: 'Model', type: '@n8n/n8n-nodes-langchain.lmChatOpenAi', parameters: {}, credentials: { openAiApi: { id: '3', name: 'OpenAI' } } }], { Model: ai('ai_languageModel', 'Agent') }),
+  );
+  const model = mappingFor(agent, 'openAiApi');
+  assert.equal(model.targetFlowNodeId, 'agent');
+  assert.equal(model.n8nNodeName, 'Model');
+
+  const mixed = importN8nWorkflow({
+    name: 'Mixed',
+    nodes: [
+      { name: 'Orders', type: 'n8n-nodes-base.shopifyTrigger', parameters: { topic: 'orders/create' }, credentials: { shopifyApi: { id: '1', name: 'Shop' } } },
+      { name: 'Off', type: 'n8n-nodes-base.slack', parameters: {}, disabled: true, credentials: { slackApi: { id: '2', name: 'Slack' } } },
+      { name: 'Loose', type: 'n8n-nodes-base.stripe', parameters: {}, credentials: { stripeApi: { id: '3', name: 'Stripe' } } },
+    ],
+    connections: { Orders: main(['Off']) },
+  });
+  assert.deepEqual(mixed.credentialMappings.map(m => [m.credentialType, m.targetFlowNodeId, m.required]), [
+    ['shopifyApi', mixed.definition.trigger.id, true],
+    ['slackApi', 'off', false],
+    ['stripeApi', '', false],
+  ]);
+});
+
+test('accepting every suggestion yields a valid flow and leaves the input untouched', async () => {
+  const workflow = httpWorkflow(bearer, { httpBearerAuth: { id: '9', name: 'Prod token' } });
+  workflow.nodes.push(
+    { name: 'Chat', type: 'n8n-nodes-base.slack', parameters: {}, credentials: { slackApi: { id: '2', name: 'Slack' } } },
+    { name: 'Loose', type: 'n8n-nodes-base.stripe', parameters: {}, credentials: { stripeApi: { id: '3', name: 'Stripe' } } },
+  );
+  workflow.connections.Call = main(['Chat']);
+  const result = importN8nWorkflow(workflow);
+  const before = structuredClone(result.definition);
+  const accepted = applyN8nCredentialMappings(result.definition, result.credentialMappings.map(m => ({ ...m, connectProfile: m.suggestedConnectProfile })));
+  assert.deepEqual(result.definition, before);
+  assert.deepEqual(accepted.nodes, before.nodes);
+  assert.deepEqual(accepted.tenant, before.tenant);
+  const slack = mappingFor(result, 'slackApi');
+  assert.deepEqual(accepted.ui.credentialMappings, { [slack.id]: { nodeId: 'chat', connectProfile: 'slack', credentialRef: slack.suggestedCredentialRef } });
+  assert.deepEqual(accepted.ui.positions, before.ui?.positions);
+  await assertParity({ definition: accepted });
+});
+
+test('choosing another Connect profile moves the reference and the flow profile together', async () => {
+  const result = importN8nWorkflow(httpWorkflow(bearer, { httpBearerAuth: { id: '9', name: 'Prod token' } }));
+  const [mapping] = result.credentialMappings;
+  const moved = applyN8nCredentialMappings(result.definition, [{ ...mapping, connectProfile: 'store-primary', credentialKey: 'partner.api_token' }]);
+  assert.deepEqual(moved.nodes.find(n => n.id === 'call').headers.Authorization, { $secretRef: 'connect:store-primary/partner.api_token', prefix: 'Bearer ' });
+  assert.equal(moved.tenant.connectProfileSlug, 'store-primary');
+  await assertParity({ definition: moved });
+});
+
+test('credential overrides that cannot produce a valid flow are refused', () => {
+  const second = { name: 'Call Two', type: 'n8n-nodes-base.httpRequest', parameters: { method: 'GET', url: 'https://api.partner.test/', ...bearer }, credentials: { httpBearerAuth: { id: '8', name: 'Other' } } };
+  const workflow = httpWorkflow(bearer, { httpBearerAuth: { id: '9', name: 'Prod token' } });
+  workflow.nodes.push(second);
+  workflow.connections.Call = main(['Call Two']);
+  const result = importN8nWorkflow(workflow);
+  const [first] = result.credentialMappings;
+  const apply = override => () => applyN8nCredentialMappings(result.definition, [{ ...first, connectProfile: 'acme', ...override }]);
+  assert.throws(apply({}), /one Connect profile.*acme, default/);
+  assert.throws(apply({ connectProfile: 'Not Valid' }), /valid Connect profile/);
+  assert.throws(apply({ credentialKey: '../escape' }), /valid Connect profile and credential key/);
+  assert.throws(apply({ credentialKey: ['sk', 'live', 'abcdefghijklmnop1234'].join('_') }), /valid Connect profile and credential key/);
+  assert.throws(apply({ targetFlowNodeId: 'missing' }), /not in this flow/);
+  assert.throws(apply({ targetFlowNodeId: 'start' }), /does not match a secret reference/);
+  const both = applyN8nCredentialMappings(result.definition, result.credentialMappings.map(m => ({ ...m, connectProfile: 'acme' })));
+  assert.equal(both.tenant.connectProfileSlug, 'acme');
+});
+
+test('a secret in a node name, node id or credential type never reaches the credential mappings', async () => {
+  const tail = ['abcdefghijkl', 'mnop1234'].join('');
+  const token = ['shpat', tail].join('_');
+  const spaced = ['shpat', tail].join(' ');
+  const dashed = ['shpat', tail].join('-');
+  const assertClean = (value, label) => {
+    const text = JSON.stringify(value).toLowerCase();
+    for (let index = 0; index + 4 <= tail.length; index += 1) assert.equal(text.includes(tail.slice(index, index + 4)), false, label);
+    assert.equal(text.includes('shpat'), false, label);
+  };
+  const credentials = { slackApi: { id: '7', name: 'Main' } };
+  for (const name of [token, spaced, dashed, `Post ${token}`]) {
+    const result = importN8nWorkflow({
+      name: 'Named',
+      nodes: [manual, { name, type: 'n8n-nodes-base.slack', parameters: {}, credentials }],
+      connections: { Start: main([name]) },
+    });
+    const [mapping] = result.credentialMappings;
+    assertClean(result.credentialMappings, name);
+    assert.equal(mapping.n8nNodeName, '[redacted]');
+    assert.equal(mapping.targetFlowNodeId, 'node_1');
+    assert.match(mapping.suggestedCredentialRef, /^connect:slack\/bot_token_cred_0$/);
+    assert.ok(result.definition.nodes.some(node => node.id === mapping.targetFlowNodeId));
+    applyN8nCredentialMappings(result.definition, [{ ...mapping, connectProfile: mapping.suggestedConnectProfile }]);
+
+    const http = httpWorkflow(bearer, { httpBearerAuth: { id: '9', name: 'Prod' } });
+    http.nodes[1].name = name;
+    http.connections = { Start: main([name]) };
+    const bound = importN8nWorkflow(http);
+    assertClean(bound.credentialMappings, name);
+    const headers = bound.definition.nodes.find(node => node.id === 'node_1').headers;
+    assert.equal(bound.credentialMappings[0].suggestedCredentialRef, headers.Authorization.$secretRef);
+  }
+
+  const oauthType = `${token}OAuth2Api`;
+  const byId = importN8nWorkflow(saasWorkflow('n8n-nodes-base.slack', credentials, { id: token }));
+  const byType = importN8nWorkflow(saasWorkflow('n8n-nodes-base.slack', { [token]: { id: '7', name: 'Main' } }));
+  const byOauthType = importN8nWorkflow(httpWorkflow({ authentication: 'predefinedCredentialType', nodeCredentialType: oauthType }));
+  for (const result of [byId, byType, byOauthType]) {
+    assert.equal(result.credentialMappings.length, 1);
+    assert.equal(result.credentialMappings[0].n8nNodeName, '[redacted]');
+    assertClean(result.credentialMappings, 'field');
+  }
+
+  const owner = agentWorkflow({ text: 'Hi' }, [{ name: 'Model', type: '@n8n/n8n-nodes-langchain.lmChatOpenAi', parameters: {}, credentials: { openAiApi: { id: '3', name: 'OpenAI' } } }], { Model: ai('ai_languageModel', 'Agent') });
+  const renamed = JSON.parse(JSON.stringify(owner).replaceAll('"Agent"', JSON.stringify(token)));
+  assertClean(importN8nWorkflow(renamed).credentialMappings, 'owner');
+});
+
+test('a prefixed, hyphenated or suffixed token in any credential input leaks into no mapping field', async () => {
+  const tail = ['abcdefghijkl', 'mnop1234'].join('');
+  const underscored = ['shpat', tail].join('_');
+  const dashed = ['shpat', tail].join('-');
+  const live = ['sk', 'live', tail];
+  const secrets = [
+    ['my', underscored].join('_'),
+    ['Post', dashed].join(' '),
+    ['my', dashed].join('-'),
+    [underscored, 'prod'].join('_'),
+    [dashed, 'prod'].join('-'),
+    ['team/eu.west', underscored, 'v2'].join(':'),
+    ['my', ...live].join('_'),
+    ['Post', live.join('-'), 'prod'].join(' '),
+  ];
+  const build = (type, parameters, { name = 'Step', id = 'node-1', credentialType, credentialName = 'Main', credentialId = '7' }) =>
+    importN8nWorkflow({
+      name: 'Named',
+      nodes: [manual, { id, name, type, parameters, credentials: { [credentialType]: { id: credentialId, name: credentialName } } }],
+      connections: { Start: main([name]) },
+    });
+  const slack = overrides => build('n8n-nodes-base.slack', {}, { credentialType: 'slackApi', ...overrides });
+  const http = overrides =>
+    build('n8n-nodes-base.httpRequest', { method: 'GET', url: 'https://api.partner.test/', ...bearer }, { credentialType: 'httpBearerAuth', ...overrides });
+  const oauth = secret => {
+    const credentialType = `${secret}OAuth2Api`;
+    return build(
+      'n8n-nodes-base.httpRequest',
+      { method: 'GET', url: 'https://api.partner.test/', authentication: 'predefinedCredentialType', nodeCredentialType: credentialType },
+      { credentialType },
+    );
+  };
+  for (const secret of secrets) {
+    const results = {
+      oauthType: oauth([secret, ''].join('_')),
+      ...Object.fromEntries(
+        ['name', 'id', 'credentialName', 'credentialId', 'credentialType'].flatMap(field => [
+          [`slack ${field}`, slack({ [field]: secret })],
+          ...(field === 'credentialType' ? [] : [[`http ${field}`, http({ [field]: secret })]]),
+        ]),
+      ),
+    };
+    for (const [label, result] of Object.entries(results)) {
+      assert.equal(result.credentialMappings.length, 1, label);
+      const [mapping] = result.credentialMappings;
+      for (const [field, value] of Object.entries(mapping)) {
+        const text = String(value).toLowerCase();
+        for (let index = 0; index + 4 <= tail.length; index += 1) {
+          assert.equal(text.includes(tail.slice(index, index + 4)), false, `${label}: ${field}`);
+        }
+        assert.doesNotMatch(text, /shpat|sk[_-]live/, `${label}: ${field}`);
+      }
+      for (const field of ['n8nNodeId', 'n8nNodeName', 'credentialType', 'credentialName']) assert.equal(mapping[field], '[redacted]', `${label}: ${field}`);
+      assert.equal(mapping.id, `${mapping.targetFlowNodeId}:[redacted]`, label);
+      assert.equal(isValidSecretRef(mapping.suggestedCredentialRef), true, label);
+      const target = result.definition.nodes.find(node => node.id === mapping.targetFlowNodeId);
+      if (mapping.resolved) assert.equal(mapping.suggestedCredentialRef, target.headers.Authorization.$secretRef, label);
+      else assert.match(mapping.suggestedCredentialRef, /^connect:(?:slack\/bot_token|default\/api_key)_cred_0$/, label);
+      applyN8nCredentialMappings(result.definition, [{ ...mapping, connectProfile: mapping.suggestedConnectProfile }]);
+    }
+    assert.equal(results['http credentialId'].credentialMappings[0].resolved, true);
+    assert.equal(results.oauthType.credentialMappings[0].resolved, true);
+  }
+});
+
+test('ordinary names with separators stay readable and oversized names are redacted', () => {
+  const step = name => ({
+    name: 'Named',
+    nodes: [manual, { id: 'node-1', name, type: 'n8n-nodes-base.slack', parameters: {}, credentials: { slackApi: { id: '7', name: 'my_shop-credentials/eu.west:1' } } }],
+    connections: { Start: main([name]) },
+  });
+  const [plain] = importN8nWorkflow(step('Post to Slack - prod/eu.west: orders_paid')).credentialMappings;
+  assert.deepEqual(
+    [plain.n8nNodeName, plain.n8nNodeId, plain.credentialType, plain.credentialName],
+    ['Post to Slack - prod/eu.west: orders_paid', 'node-1', 'slackApi', 'my_shop-credentials/eu.west:1'],
+  );
+  for (const name of ['a_'.repeat(65), 'a'.repeat(4097)]) {
+    assert.equal(importN8nWorkflow(step(name)).credentialMappings[0].n8nNodeName, '[redacted]');
+  }
+});
+
+const leakTail = ['qzvxkjwpq', 'hgtyrmnb', '7391'].join('');
+const prefixedToken = ['my', 'shpat', leakTail].join('_');
+const dashedToken = `Post ${['shpat', leakTail].join('-')}`;
+const assertNoLeak = (value, label) => {
+  const text = JSON.stringify(value).toLowerCase();
+  for (let index = 0; index + 6 <= leakTail.length; index += 1) {
+    assert.equal(text.includes(leakTail.slice(index, index + 6)), false, `${label}: ${leakTail.slice(index, index + 6)}`);
+  }
+  assert.doesNotMatch(text, /shpat/, label);
+};
+const redactionErrors = result => result.report.validation.findings.filter(finding => finding.rule === 'N8N_SECRET_REDACTED');
+const connectedStep = ({ workflowName = 'Named', name = 'Post', id = 'n-1', type = 'n8n-nodes-base.slack', credentialType = 'slackApi', credential = { id: '7', name: 'Main' }, parameters = {} } = {}) => ({
+  name: workflowName,
+  nodes: [manual, { id, name, type, parameters, credentials: { [credentialType]: credential } }],
+  connections: { Start: main([name]) },
+});
+
+test('a secret in any workflow, node or credential identity field leaks nowhere in the import result', () => {
+  for (const token of [prefixedToken, dashedToken]) {
+    const cases = {
+      'workflow name': connectedStep({ workflowName: token }),
+      'node name': connectedStep({ name: token }),
+      'node id': connectedStep({ id: token }),
+      'node type': connectedStep({ type: token }),
+      'credential name': connectedStep({ credential: { id: '7', name: token } }),
+      'credential id': connectedStep({ credential: { id: token, name: 'Main' } }),
+      'credential type': connectedStep({ credentialType: token }),
+      everything: connectedStep({ workflowName: token, name: token, id: token, type: token, credentialType: token, credential: { id: token, name: token } }),
+    };
+    for (const [field, workflow] of Object.entries(cases)) {
+      const label = `${field} ${token.slice(0, 4)}`;
+      const source = structuredClone(workflow);
+      const result = importN8nWorkflow({ ...workflow, description: token });
+      assert.deepEqual(workflow, source, label);
+      assertNoLeak(result.definition, `${label} definition`);
+      assertNoLeak(result.report.warnings, `${label} warnings`);
+      assertNoLeak(result.credentialMappings, `${label} mappings`);
+      assertNoLeak(result, label);
+      assert.equal(result.ok, true, label);
+      assert.deepEqual(redactionErrors(result), [], label);
+      assert.equal(result.credentialMappings.length, 1, label);
+      assert.ok(result.report.warnings.some(warning => warning.code === 'N8N_UNSUPPORTED_NODE'), label);
+    }
+  }
+});
+
+test('a secret workflow name falls back to a safe title and slug', () => {
+  for (const token of [prefixedToken, dashedToken, `${'word '.repeat(29)}${prefixedToken}`]) {
+    const { definition, report } = importN8nWorkflow(connectedStep({ workflowName: token }));
+    assert.deepEqual([definition.title, definition.slug, report.sourceName], ['Imported workflow', 'imported-workflow', 'Imported workflow']);
+    assert.ok(report.warnings.some(warning => warning.code === 'N8N_SECRET_REDACTED'));
+    const chosen = importN8nWorkflow(connectedStep(), { title: token, slug: token, connectProfileSlug: prefixedToken });
+    assertNoLeak(chosen, 'options');
+    assert.deepEqual([chosen.definition.title, chosen.definition.slug, chosen.definition.tenant.connectProfileSlug], ['Named', 'named', 'default']);
+  }
+});
+
+test('secret node names become distinct labels while edges and expressions still resolve', () => {
+  const second = `${prefixedToken}2`;
+  const set = (name, value) => ({ name, type: 'n8n-nodes-base.set', parameters: { assignments: { assignments: [{ name: 'total', value }] } } });
+  const result = importN8nWorkflow({
+    name: 'Pair',
+    nodes: [manual, set(prefixedToken, 5), set(second, `={{ $('${prefixedToken}').item.json.total }}`)],
+    connections: { Start: main([prefixedToken]), [prefixedToken]: main([second]) },
+  });
+  assertNoLeak(result, 'pair');
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.definition.nodes.map(node => [node.id, node.title]), [['node_1', '[redacted]'], ['node_2', '[redacted] 2']]);
+  assert.deepEqual(result.definition.edges, [
+    { from: 'start', port: 'out', to: 'node_1' },
+    { from: 'node_1', port: 'out', to: 'node_2' },
+  ]);
+  assert.deepEqual(result.definition.nodes[1].fields, { total: { $expr: 'steps.node_1.output.total' } });
+  assert.ok(result.report.warnings.some(warning => warning.nodeName === '[redacted] 2' && warning.message.includes('"[redacted] 2"')));
+});
+
+test('secret names stay out of trigger, disabled, orphan, agent and auth messages', () => {
+  for (const token of [prefixedToken, dashedToken]) {
+    const step = (name, extra = {}) => ({ name, type: 'n8n-nodes-base.slack', parameters: {}, ...extra });
+    const cases = {
+      trigger: { nodes: [{ name: token, type: `${token}Trigger`, parameters: {} }], connections: {} },
+      disabledTrigger: { nodes: [{ ...manual, name: token, disabled: true }, step('A')], connections: { [token]: main(['A']) } },
+      disabled: { nodes: [manual, step(token, { disabled: true })], connections: { Start: main([token]) } },
+      orphan: { nodes: [manual, step(token)], connections: {} },
+      sticky: { nodes: [manual, { name: token, type: 'n8n-nodes-base.stickyNote', parameters: {} }], connections: {} },
+      agent: JSON.parse(
+        JSON.stringify(
+          agentWorkflow({ text: 'Hi' }, [{ name: 'Helper', type: token, parameters: { resource: token, operation: token } }], { Helper: ai('ai_tool', 'Agent') }),
+        ).replaceAll('"Agent"', JSON.stringify(token)).replaceAll('"Helper"', JSON.stringify(`${token}9`)),
+      ),
+      basicAuth: httpWorkflow({ authentication: 'predefinedCredentialType', nodeCredentialType: token }),
+      oauth: httpWorkflow({ authentication: 'predefinedCredentialType', nodeCredentialType: `${token}_OAuth2Api` }),
+    };
+    for (const [label, workflow] of Object.entries(cases)) {
+      const result = importN8nWorkflow({ name: 'Case', ...workflow });
+      assertNoLeak(result, label);
+      assert.deepEqual(redactionErrors(result), [], label);
+    }
+  }
+});
+
+test('secrets inside node parameters are stripped or rejected without surviving in the result', () => {
+  const step = (type, parameters) => connectedStep({ type: `n8n-nodes-base.${type}`, parameters });
+  const header = (name, value) => step('httpRequest', { method: 'GET', url: 'https://api.partner.test/', sendHeaders: true, headerParameters: { parameters: [{ name, value }] } });
+  const form = {
+    name: 'Form',
+    nodes: [{ name: 'Form', type: 'n8n-nodes-base.formTrigger', parameters: { formTitle: prefixedToken, formFields: { values: [{ fieldLabel: prefixedToken }] } } }],
+    connections: {},
+  };
+  const rule = { outputKey: prefixedToken, renameOutput: true, conditions: { conditions: [{ leftValue: '={{ $json.kind }}', rightValue: 'a', operator: { type: 'string', operation: 'equals' } }] } };
+  const cases = {
+    code: [step('code', { jsCode: `return { key: '${prefixedToken}' };` }), true],
+    longCode: [step('code', { jsCode: `${'const total = input.total;\n'.repeat(400)}return '${prefixedToken}';` }), true],
+    set: [step('set', { assignments: { assignments: [{ name: 'note', value: prefixedToken }, { name: prefixedToken, value: 'x' }] } }), true],
+    headerValue: [header('X-Note', prefixedToken), true],
+    headerName: [header(prefixedToken, 'x'), true],
+    urlPath: [step('httpRequest', { method: 'GET', url: `https://api.partner.test/${prefixedToken}/orders` }), false],
+    urlQuery: [step('httpRequest', { method: 'GET', url: `https://api.partner.test/?note=${prefixedToken}` }), true],
+    sticky: [{ name: 'Sticky', nodes: [manual, { name: 'Note', type: 'n8n-nodes-base.stickyNote', parameters: { content: `${'x '.repeat(990)}${prefixedToken}` } }], connections: {} }, true],
+    form: [form, true],
+    switchPort: [step('switch', { rules: { values: [rule] } }), true],
+    condition: [step('if', { conditions: { conditions: [{ ...rule.conditions.conditions[0], rightValue: prefixedToken }] } }), false],
+  };
+  for (const [label, [workflow, ok]] of Object.entries(cases)) {
+    const result = importN8nWorkflow(workflow);
+    assertNoLeak(result, label);
+    assert.equal(result.ok, ok, `${label}: ${JSON.stringify(result.report.validation.findings)}`);
+  }
+  assert.equal(redactionErrors(importN8nWorkflow(cases.condition[0])).length, 1);
+});
+
+test('every token shape is caught in short and long content', () => {
+  const body = 'Qz7vXk2jWpQ9hGtYrMnB4c';
+  const tokens = [
+    ['sk', 'live', body].join('_'),
+    ['sk', 'proj', body.slice(0, 9), body.slice(9)].join('-'),
+    ['shpat', body].join('_'),
+    ['shpat', body].join('-'),
+    ['ghp', body].join('_'),
+    ['whsec', body].join('_'),
+    ['xoxb', body].join('-'),
+    ['github', 'pat', body.slice(0, 11), body.slice(11)].join('_'),
+    ['eyJ' + body, body, `${body.slice(0, 8)}_${body.slice(8)}`].join('.'),
+  ];
+  const filler = 'const total = input.shipping_total + input.order_total;\n';
+  for (const token of tokens) {
+    for (const prefix of ['', 'my_', 'Post ', 'a-']) {
+      for (const [size, repeat] of [['short', 0], ['long', 60]]) {
+        const jsCode = `${filler.repeat(repeat)}return '${prefix}${token}';\n${filler.repeat(repeat)}`;
+        const result = importN8nWorkflow(connectedStep({ type: 'n8n-nodes-base.code', parameters: { jsCode } }));
+        const label = `${size} ${prefix} ${tokens.indexOf(token)}`;
+        assert.equal(JSON.stringify(result).includes(body.slice(0, 8)), false, label);
+        assert.ok(result.report.warnings.some(warning => warning.code === 'N8N_CODE_SECRET_REDACTED'), label);
+        assert.equal(result.ok, true, label);
+      }
+    }
+  }
+});
+
+test('long ordinary code and notes are preserved', () => {
+  const jsCode = 'const total = input.total + input.shipping_total;\n'.repeat(400);
+  const content = 'Review the order before posting it to the team channel. '.repeat(30).trim();
+  const workflow = connectedStep({ type: 'n8n-nodes-base.code', parameters: { jsCode } });
+  workflow.nodes.push({ name: 'Note', type: 'n8n-nodes-base.stickyNote', parameters: { content } });
+  const { definition, report } = importN8nWorkflow(workflow);
+  assert.ok(definition.nodes[0].code.includes(jsCode.trim()));
+  assert.equal(definition.ui.notes[0].text, content);
+  assert.equal(report.warnings.some(warning => /REDACTED/.test(warning.code)), false);
+});
+
+test('percent-encoded secrets in request URLs never survive the import', () => {
+  const underscored = ['shpat', leakTail].join('_');
+  const dashed = ['shpat', leakTail].join('-');
+  const bearer = [leakTail, leakTail].join('');
+  const suffixes = {
+    space: `Post ${dashed}`,
+    slash: `x%2F${underscored}`,
+    colon: `x%3A${underscored}`,
+    bearer: `Bearer%20${bearer}`,
+    fragment: `x#a%20${underscored}`,
+    doubleEncoded: `x%252F${underscored}`,
+    encodedPrefix: `x/%73${underscored.slice(1)}`,
+    malformed: `x%ZZ%2F${underscored}%`,
+  };
+  for (const [label, suffix] of Object.entries(suffixes)) {
+    const url = `https://a.test/${suffix}`;
+    const result = importN8nWorkflow(connectedStep({ type: 'n8n-nodes-base.httpRequest', parameters: { method: 'GET', url } }));
+    assertNoLeak(result, label);
+    assert.equal(result.ok, false, label);
+    assert.ok(result.report.warnings.some(warning => warning.code === 'N8N_HTTP_SENSITIVE_FIELD_STRIPPED'), label);
+  }
+});
+
+test('percent-encoded secrets are redacted from names, notes and code', () => {
+  const encoded = `x%2F${['shpat', leakTail].join('_')}`;
+  const workflow = connectedStep({ workflowName: encoded, name: encoded, id: encoded, type: 'n8n-nodes-base.code', parameters: { jsCode: `return '${encoded}';` } });
+  workflow.nodes.push({ name: 'Note', type: 'n8n-nodes-base.stickyNote', parameters: { content: encoded } });
+  assertNoLeak(importN8nWorkflow(workflow), 'encoded fields');
+});
+
+test('ordinary percent-encoded URLs and percent signs are preserved', () => {
+  const url = 'https://a.test/orders/New%20York%2FEast?note=100%25%20done';
+  const content = 'Discount is 100% of 50%, or %ZZ';
+  const workflow = connectedStep({ type: 'n8n-nodes-base.httpRequest', parameters: { method: 'GET', url } });
+  workflow.nodes.push({ name: 'Note', type: 'n8n-nodes-base.stickyNote', parameters: { content } });
+  const { definition } = importN8nWorkflow(workflow);
+  assert.equal(definition.nodes[0].url, url);
+  assert.equal(definition.ui.notes[0].text, content);
 });
