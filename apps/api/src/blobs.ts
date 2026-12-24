@@ -59,6 +59,13 @@ export function computeBlobRef(orgId: string, bytes: Uint8Array): BlobRef {
   };
 }
 
+export function blobStorageDigest(orgId: string, digest: string): string | null {
+  if (!ORG_ID_RE.test(orgId) || !isValidBlobDigest(digest)) return null;
+  const hex = HEX_64_RE.test(digest);
+  if (orgId.length <= MAX_ORG_WITH_HEX_FILENAME) return hex ? digest : Buffer.from(digest, 'base64url').toString('hex');
+  return hex ? compactDigest(Buffer.from(digest, 'hex')) : digest;
+}
+
 function matchesDigest(bytes: Uint8Array, expectedDigest: string): boolean {
   const digest = sha256Bytes(bytes);
   if (HEX_64_RE.test(expectedDigest)) {
@@ -116,9 +123,11 @@ export class InMemoryBlobStore implements BlobStorePort {
 
 export class LocalDiskBlobStore implements BlobStorePort {
   private readonly root: string;
+  private readonly maxBytes: number;
 
-  constructor(root: string) {
+  constructor(root: string, maxBytes = MAX_BLOB_BYTES) {
     this.root = root;
+    this.maxBytes = maxBytes;
   }
 
   private async checkedOrgDir(orgId: string, create: boolean): Promise<string | null> {
@@ -154,7 +163,7 @@ export class LocalDiskBlobStore implements BlobStorePort {
 
   async put(orgId: string, bytes: Uint8Array): Promise<BlobRef> {
     if (!ORG_ID_RE.test(orgId)) throw new Error('Invalid orgId');
-    if (bytes.byteLength < 1 || bytes.byteLength > MAX_BLOB_BYTES) {
+    if (bytes.byteLength < 1 || bytes.byteLength > this.maxBytes) {
       throw new Error('Blob size out of bounds');
     }
     const ref = computeBlobRef(orgId, bytes);
@@ -199,12 +208,25 @@ export class LocalDiskBlobStore implements BlobStorePort {
     }
     try {
       const stat = await handle.stat();
-      if (!stat.isFile() || stat.size < 1 || stat.size > MAX_BLOB_BYTES) return null;
+      if (!stat.isFile() || stat.size < 1 || stat.size > this.maxBytes) return null;
       const data = await handle.readFile();
       if (data.byteLength !== stat.size || !matchesDigest(data, digest)) return null;
       return data;
     } finally {
       await handle.close();
+    }
+  }
+
+  async remove(orgId: string, digest: string): Promise<boolean> {
+    if (!ORG_ID_RE.test(orgId) || !isValidBlobDigest(digest)) return false;
+    const orgDir = await this.checkedOrgDir(orgId, false);
+    if (!orgDir) return false;
+    try {
+      await unlink(join(orgDir, `${digest}.blob`));
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw error;
     }
   }
 }

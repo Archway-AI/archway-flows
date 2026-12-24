@@ -143,6 +143,7 @@ const app = createApp({
   pool,
   ingressRateLimiter,
   ...(blobStore ? { blobStore } : {}),
+  ...(blobDir ? { blobDir } : {}),
   quotaCeiling,
   authResolver,
   ingressResolver: (slug) => (orgId && slug === ingressSlug ? { orgId, webhookSecret: ingressSecret } : null),
