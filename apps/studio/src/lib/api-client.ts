@@ -140,7 +140,7 @@ export class FlowsApiClient {
   }
   listFlows() { return this.request<{ flows: ApiRecord[] }>('/v1/flows'); }
   getFlow(slug: string) { return this.request<ApiRecord>(`/v1/flows/${safeSegment(slug, 'slug')}`); }
-  createFlow(flow: Pick<StudioFlow, 'slug' | 'title' | 'description'>) { return this.request<ApiRecord>('/v1/flows', 'POST', flow); }
+  createFlow(flow: Pick<StudioFlow, 'slug' | 'title' | 'description'>, definition?: StudioFlow) { return this.request<ApiRecord>('/v1/flows', 'POST', definition ? { ...flow, definition } : flow); }
   createVersion(slug: string, definition: StudioFlow) { return this.request<{ id: string }>(`/v1/flows/${safeSegment(slug, 'slug')}/versions`, 'POST', { definition }); }
   publishFlow(slug: string, versionId?: string) { return this.request<ApiRecord>(`/v1/flows/${safeSegment(slug, 'slug')}/publish`, 'POST', versionId ? { flow_version_id: versionId } : {}); }
   listVersions(slug: string) { return this.request<{ versions: ApiRecord[] }>(`/v1/flows/${safeSegment(slug, 'slug')}/versions`); }
@@ -298,6 +298,19 @@ function apiVersion(row: ApiRecord): StudioFlowVersion {
     published: Boolean(row.published),
   };
 }
+function unsavedFlowDraft(record: ApiRecord, slug: string): StudioFlow {
+  const description = str(record.description);
+  return {
+    schema: 'archway.flows.definition.v1',
+    slug,
+    title: str(record.title) || slug,
+    ...(description ? { description } : {}),
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [{ id: 'done', type: 'noop', title: 'Done' }],
+    edges: [{ from: 'start', port: 'out', to: 'done' }],
+  };
+}
 export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
   const sessionDrafts = new Map<string, StudioFlow>();
   const sessionDraftVersions = new Map<string, string>();
@@ -308,13 +321,24 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
   let pinEpoch = 0;
   let simulationSequence = 0;
   const simulations = new Map<string, StudioRun>();
+  const createFlowWithFirstVersion = async (flow: StudioFlow): Promise<string> => {
+    const created = await client.createFlow(
+      { slug: flow.slug, title: flow.title, ...(flow.description ? { description: flow.description } : {}) },
+      flow,
+    );
+    const versionId = (object(created.version) ? str(created.version.id) : undefined) ?? (await client.createVersion(flow.slug, flow)).id;
+    sessionDraftVersions.set(flow.slug, versionId);
+    loadedVersionBySlug.set(flow.slug, versionId);
+    loadedVersionPinsBySlug.delete(flow.slug);
+    sessionDrafts.set(flow.slug, structuredClone(flow));
+    return versionId;
+  };
   const saveDraftWithVersionImpl = async (flow: StudioFlow): Promise<{ flow: StudioFlow; versionId: string }> => {
     const startEpoch = pinEpoch;
     const list = await client.listFlows();
-    if (!list.flows.some(item => item.slug === flow.slug)) {
-      await client.createFlow({ slug: flow.slug, title: flow.title, ...(flow.description ? { description: flow.description } : {}) });
-    }
-    const version = await client.createVersion(flow.slug, flow);
+    const versionId = list.flows.some(item => item.slug === flow.slug)
+      ? (await client.createVersion(flow.slug, flow)).id
+      : await createFlowWithFirstVersion(flow);
     const cached = structuredClone(flow);
     const recentPins = latestServerPins.get(flow.slug);
     if (recentPins) {
@@ -336,11 +360,11 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
       }
       if (mutated) cached.pinData = mergedPins;
     }
-    sessionDraftVersions.set(flow.slug, version.id);
-    loadedVersionBySlug.set(flow.slug, version.id);
+    sessionDraftVersions.set(flow.slug, versionId);
+    loadedVersionBySlug.set(flow.slug, versionId);
     loadedVersionPinsBySlug.delete(flow.slug);
     sessionDrafts.set(flow.slug, cached);
-    return { flow: structuredClone(cached), versionId: version.id };
+    return { flow: structuredClone(cached), versionId };
   };
   return {
     async listFlowSummaries() {
@@ -372,6 +396,8 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
             const flow = structuredClone(record.definition as unknown as StudioFlow);
             if (object(record.pin_data)) flow.pinData = { ...(flow.pinData ?? {}), ...structuredClone(record.pin_data) };
             items.set(slug, flow);
+          } else {
+            items.set(slug, unsavedFlowDraft(record, slug));
           }
         } catch {}
       }
@@ -384,12 +410,7 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
       const cloned = structuredClone(template.definition) as StudioFlow;
       cloned.slug = newSlug;
       cloned.title = title;
-      await client.createFlow({ slug: newSlug, title, ...(cloned.description ? { description: cloned.description } : {}) });
-      const version = await client.createVersion(newSlug, cloned);
-      sessionDraftVersions.set(newSlug, version.id);
-      loadedVersionBySlug.set(newSlug, version.id);
-      loadedVersionPinsBySlug.delete(newSlug);
-      sessionDrafts.set(newSlug, structuredClone(cloned));
+      await createFlowWithFirstVersion(cloned);
       return structuredClone(cloned);
     },
     getLoadedVersionId(slug) {
@@ -415,8 +436,7 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
       loadedVersionPinsBySlug.delete(slug);
       const config = await client.exportConfig();
       const flow = config.resources.flows.find(item => item.slug === slug);
-      if (!flow) throw new Error('Flow has no saved definition');
-      return flow;
+      return flow ?? unsavedFlowDraft(record, slug);
     },
     async getServerPinData(slug) {
       const record = await client.getFlow(slug);
@@ -424,18 +444,8 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
     },
     async createNewFlow(flow) {
       if (scanRawSecrets(flow).length) throw new Error('Raw secrets are forbidden in flow definitions');
-      await client.createFlow({
-        slug: flow.slug,
-        title: flow.title,
-        ...(flow.description ? { description: flow.description } : {}),
-      });
-      const version = await client.createVersion(flow.slug, flow);
-      const cached = structuredClone(flow);
-      sessionDraftVersions.set(flow.slug, version.id);
-      loadedVersionBySlug.set(flow.slug, version.id);
-      loadedVersionPinsBySlug.delete(flow.slug);
-      sessionDrafts.set(flow.slug, cached);
-      return structuredClone(cached);
+      await createFlowWithFirstVersion(flow);
+      return structuredClone(flow);
     },
     async saveDraft(flow) {
       return (await saveDraftWithVersionImpl(flow)).flow;

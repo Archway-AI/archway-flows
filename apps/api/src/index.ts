@@ -421,29 +421,31 @@ const CONNECTOR_CATEGORIES = new Set<string>([
   'commerce', 'payments', 'messaging', 'support', 'marketing', 'engineering', 'crm', 'data', 'operations',
 ]);
 const CACHED_TOP25_TOOLS = exportTop25ConnectTools();
-const DEFAULT_KNOWN_TOOL_SCHEMAS = new Map(
-  CACHED_TOP25_TOOLS.map(tool => [
-    tool.name,
-    {
-      name: tool.name,
-      schemaHash: tool.schemaHash,
-      inputSchema: tool.inputSchema,
-      outputSchema: tool.outputSchema,
-      readOnly:
-        tool.annotations.readOnlyHint === true &&
-        tool.annotations.destructiveHint !== true &&
-        tool.sideEffects === 'none',
-      idempotent:
-        (tool.annotations.idempotentHint === true || tool.annotations.readOnlyHint === true) &&
-        tool.annotations.destructiveHint !== true &&
-        tool.sideEffects !== 'non_idempotent',
-      nonIdempotent:
-        tool.annotations.idempotentHint === false ||
-        tool.annotations.destructiveHint === true ||
-        tool.sideEffects === 'non_idempotent',
-    },
-  ]),
-);
+const BUILTIN_ESTATE_TOOLS = Object.values(createEstateExtensionRegistry().exportConnectToolDescriptors());
+const staticToolSchemaEntry = (tool: (typeof CACHED_TOP25_TOOLS)[number] | (typeof BUILTIN_ESTATE_TOOLS)[number]) => [
+  tool.name,
+  {
+    name: tool.name,
+    schemaHash: tool.schemaHash,
+    inputSchema: tool.inputSchema,
+    outputSchema: tool.outputSchema,
+    readOnly:
+      tool.annotations.readOnlyHint === true &&
+      tool.annotations.destructiveHint !== true &&
+      tool.sideEffects === 'none',
+    idempotent:
+      (tool.annotations.idempotentHint === true || tool.annotations.readOnlyHint === true) &&
+      tool.annotations.destructiveHint !== true &&
+      tool.sideEffects !== 'non_idempotent',
+    nonIdempotent:
+      tool.annotations.idempotentHint === false ||
+      tool.annotations.destructiveHint === true ||
+      tool.sideEffects === 'non_idempotent',
+  },
+] as const;
+const DEFAULT_KNOWN_TOOL_SCHEMAS = new Map(CACHED_TOP25_TOOLS.map(staticToolSchemaEntry));
+const estateToolEntries = BUILTIN_ESTATE_TOOLS.map(staticToolSchemaEntry);
+const DRAFT_STATIC_TOOL_SCHEMAS = new Map([...estateToolEntries, ...DEFAULT_KNOWN_TOOL_SCHEMAS]);
 const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,189}\.[^\s@]{2,63}$/;
 const HOLD_EVENT_NAME_RE = /^[A-Za-z][A-Za-z0-9_.:-]{0,127}$/;
 const isValidHoldEventName = (name: unknown): name is string =>
@@ -1156,6 +1158,7 @@ async function resolveErrorFlowId(client: PoolClient, flowSlug: string, definiti
 
 interface FlowRow { id: string; slug: string; title: string; description: string | null; status: string; active_version_id: string | null }
 interface VersionRow { id: string; definition_json: ObjectValue; content_sha256: string }
+interface DraftVersionRow extends VersionRow { version_num: number }
 
 async function currentResources(client: PoolClient): Promise<FlowsConfigResources> {
   const flows = await client.query<{ slug: string; definition_json: ObjectValue }>(`SELECT f.slug,v.definition_json FROM fl_flows f JOIN fl_flow_versions v ON v.org_id = f.org_id AND v.id = f.active_version_id WHERE f.status = 'active'`);
@@ -2553,7 +2556,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     orgId: string,
     definitions: readonly unknown[],
     externalSubflows?: Readonly<Record<string, ObjectValue>>,
-    options?: { readonly forceStrict?: boolean },
+    options?: { readonly forceStrict?: boolean; readonly allowDraftConnectFallback?: boolean },
   ): Promise<ResolvedValidatorResult> => {
     const requiresV2 = definitions.some(
       def => object(def) && definitionRequiresV2Bridge(def, externalSubflows),
@@ -2584,7 +2587,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       }
       return { ok: true, validator, capturedGenerations: new Map() };
     }
-    if (profiles.size > 0 && !deps.workflowStarter.listConnectTools) {
+    if (profiles.size > 0 && !deps.workflowStarter.listConnectTools && !options?.allowDraftConnectFallback) {
       return {
         ok: false,
         errorResponse: new Response(
@@ -2597,6 +2600,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const toolSchemasByProfile = new Map<string, Map<string, ToolSchemaPinDescriptor>>();
     const incompleteDiscoveryProfiles = new Set<string>();
     const capturedGenerations = new Map<string, CapturedDiscoveryGen>();
+    const staticDraftProfiles = new Set<string>();
     for (let i = 0; i < profileList.length; i += MAX_PER_ORG_DISCOVERY_IN_FLIGHT) {
       const batch = profileList.slice(i, i + MAX_PER_ORG_DISCOVERY_IN_FLIGHT);
       const results = await Promise.all(
@@ -2605,6 +2609,11 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       for (const [profile, res] of results) {
         if (!res.ok) return { ok: false, errorResponse: res.errorResponse };
         if (!res.snapshot.liveAvailable) {
+          if (options?.allowDraftConnectFallback) {
+            toolSchemasByProfile.set(profile, DRAFT_STATIC_TOOL_SCHEMAS);
+            staticDraftProfiles.add(profile);
+            continue;
+          }
           return {
             ok: false,
             errorResponse: new Response(
@@ -2620,17 +2629,23 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         }
       }
     }
-    const liveValidator = new PureTsFlowValidator({
+    const profileValidator = (requireLiveReadOnlyVerification: boolean) => new PureTsFlowValidator({
       strict: true,
       toolSchemas: DEFAULT_KNOWN_TOOL_SCHEMAS,
       toolSchemasByProfile,
       incompleteDiscoveryProfiles,
-      requireLiveReadOnlyVerification: true,
+      requireLiveReadOnlyVerification,
       ...(externalSubflows !== undefined ? { externalSubflows } : {}),
     });
+    const liveValidator = profileValidator(true);
+    const staticDraftValidator = staticDraftProfiles.size > 0 ? profileValidator(false) : liveValidator;
+    const routedValidator: FlowValidatorPort = {
+      validateFlow: definition =>
+        (staticDraftProfiles.has(extractConnectProfileSlug(definition) ?? '') ? staticDraftValidator : liveValidator).validateFlow(definition),
+    };
     return {
       ok: true,
-      validator: deps.validator ? composeValidators(deps.validator, liveValidator) : liveValidator,
+      validator: deps.validator ? composeValidators(deps.validator, routedValidator) : routedValidator,
       capturedGenerations,
     };
   };
@@ -7281,62 +7296,112 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   };
   app.post('/v1/flows/:slug/form-token', mintTriggerTokenRoute('form'));
   app.post('/v1/flows/:slug/chat-token', mintTriggerTokenRoute('chat'));
+  const validateDraftDefinition = async (
+    orgId: string,
+    definition: ObjectValue,
+    subflows: Record<string, ObjectValue>,
+  ): Promise<
+    | { readonly errorResponse: Response }
+    | { readonly capturedGenerations: ReadonlyMap<string, CapturedDiscoveryGen> }
+  > => {
+    const resolved = await resolveValidatorForDefinitions(orgId, [definition, ...Object.values(subflows)], subflows, { allowDraftConnectFallback: true });
+    if (!resolved.ok) return { errorResponse: resolved.errorResponse };
+    const result = resolved.validator.validateFlow(definition);
+    if (!result.ok) return { errorResponse: Response.json(result, { status: 422 }) };
+    const subflowCheck = validateExternalSubflows(resolved.validator, subflows);
+    if (!subflowCheck.ok) return { errorResponse: Response.json({ ok: false, findings: subflowCheck.findings }, { status: 422 }) };
+    return { capturedGenerations: resolved.capturedGenerations };
+  };
+  const insertDraftVersion = async (
+    client: PoolClient,
+    identity: AuthIdentity,
+    flow: FlowRow,
+    definition: ObjectValue,
+  ): Promise<DraftVersionRow | undefined> => {
+    const canonicalDefinition = canonicalizeExternalSubflowPins(definition);
+    const inserted = await client.query<DraftVersionRow>(`INSERT INTO fl_flow_versions (id,org_id,flow_id,version_num,definition_json,content_sha256,schema_pins_json,published_by) VALUES ($1,$2,$3,(SELECT COALESCE(MAX(version_num),0)+1 FROM fl_flow_versions WHERE flow_id=$3),$4,$5,$6,$7) RETURNING id,version_num,definition_json,content_sha256`, [randomUUID(), identity.orgId, flow.id, JSON.stringify(canonicalDefinition), sha256Hex(canonicalizeJson(canonicalDefinition)), '{}', identity.actorId]);
+    const row = inserted.rows[0];
+    if (row) {
+      await recordAuditEvent(client, { orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'editor', action: 'flow.version_created', resourceType: 'flow_version', resourceId: row.id, summary: `Created version for ${flow.slug}`, metadata: { flow_slug: flow.slug, content_sha256: row.content_sha256 } });
+    }
+    return row;
+  };
+  const rawSecretFindings = (definition: unknown): Response | null => {
+    const secrets = scanRawSecrets(definition);
+    return secrets.length
+      ? Response.json({ ok: false, findings: secrets.map((finding) => ({ ...finding, severity: 'error', rule: 'R10_NO_RAW_SECRETS' })) }, { status: 422 })
+      : null;
+  };
   app.post('/v1/flows', async (c) => {
     const identity = c.get('identity');
     if (!canAuthor(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
     const body = await jsonBody(c.req.raw);
-    if (!object(body) || scanRawSecrets(body).length > 0 || typeof body.slug !== 'string' || !slugPattern.test(body.slug) || !nonempty(body.title) || body.title.length > 160 || (body.description !== undefined && (typeof body.description !== 'string' || body.description.length > 1000))) return invalid('Invalid flow');
-    let result;
-    try {
-      result = await withOrgTx(deps.pool, identity.orgId, async (client) => {
-        await client.query("SELECT pg_advisory_xact_lock(hashtextextended('flows-config:' || $1, 0))", [identity.orgId]);
-        const created = await client.query<FlowRow>(`INSERT INTO fl_flows (id, org_id, slug, title, description, status) VALUES ($1,$2,$3,$4,$5,'draft') RETURNING id,slug,title,description,status,active_version_id`, [randomUUID(), identity.orgId, body.slug, body.title, body.description ?? null]);
-        if (created.rows[0]) {
-          await recordAuditEvent(client, { orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'editor', action: 'flow.created', resourceType: 'flow', resourceId: created.rows[0].slug, summary: `Created flow ${created.rows[0].slug}`, metadata: { flow_id: created.rows[0].id } });
-        }
-        return created;
-      });
-    } catch (error) {
-      if (object(error) && error.code === '23505') {
-        return c.json({ ok: false, error: 'slug_already_exists' }, 409);
-      }
-      throw error;
+    if (!object(body)) return invalid('Invalid flow');
+    const { definition, ...meta } = body;
+    if (scanRawSecrets(meta).length > 0 || typeof body.slug !== 'string' || !slugPattern.test(body.slug) || !nonempty(body.title) || body.title.length > 160 || (body.description !== undefined && (typeof body.description !== 'string' || body.description.length > 1000))) return invalid('Invalid flow');
+    if (definition !== undefined) {
+      const secretsResponse = rawSecretFindings(definition);
+      if (secretsResponse) return secretsResponse;
+      if (!object(definition) || definition.slug !== body.slug) return invalid('Flow slug mismatch');
     }
-    return c.json(result.rows[0], 201);
+    const subflows = definition === undefined ? {} : await loadExternalSubflowsForDefinitions(identity.orgId, [definition]);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      let capturedGenerations: ReadonlyMap<string, CapturedDiscoveryGen> = new Map();
+      if (definition !== undefined) {
+        const validated = await validateDraftDefinition(identity.orgId, definition, subflows);
+        if ('errorResponse' in validated) return validated.errorResponse;
+        capturedGenerations = validated.capturedGenerations;
+      }
+      try {
+        const created = await withOrgTx(deps.pool, identity.orgId, async (client) => {
+          await client.query("SELECT pg_advisory_xact_lock(hashtextextended('flows-config:' || $1, 0))", [identity.orgId]);
+          assertCapturedGenerationsCurrent(capturedGenerations);
+          const inserted = await client.query<FlowRow>(`INSERT INTO fl_flows (id, org_id, slug, title, description, status) VALUES ($1,$2,$3,$4,$5,'draft') RETURNING id,slug,title,description,status,active_version_id`, [randomUUID(), identity.orgId, body.slug, body.title, body.description ?? null]);
+          const flow = inserted.rows[0];
+          if (!flow) throw new Error('Flow insert returned no row');
+          await recordAuditEvent(client, { orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'editor', action: 'flow.created', resourceType: 'flow', resourceId: flow.slug, summary: `Created flow ${flow.slug}`, metadata: { flow_id: flow.id } });
+          if (definition === undefined) return flow;
+          const version = await insertDraftVersion(client, identity, flow, definition);
+          if (!version) throw new Error('Flow version insert returned no row');
+          assertCapturedGenerationsCurrent(capturedGenerations);
+          return { ...flow, version };
+        });
+        return c.json(created, 201);
+      } catch (error) {
+        if (error instanceof DiscoverySupersededError) continue;
+        if (object(error) && error.code === '23505') {
+          return c.json({ ok: false, error: 'slug_already_exists' }, 409);
+        }
+        throw error;
+      }
+    }
+    return c.json({ ok: false, error: 'connect_discovery_superseded' }, 503);
   });
   app.post('/v1/flows/:slug/versions', async (c) => {
     const identity = c.get('identity');
     if (!canAuthor(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
     const input = await jsonBody(c.req.raw);
     const definition = object(input) && 'definition' in input ? input.definition : input;
-    const secrets = scanRawSecrets(definition);
-    if (secrets.length) return c.json({ ok: false, findings: secrets.map((finding) => ({ ...finding, severity: 'error', rule: 'R10_NO_RAW_SECRETS' })) }, 422);
+    const secretsResponse = rawSecretFindings(definition);
+    if (secretsResponse) return secretsResponse;
     if (!object(definition) || definition.slug !== c.req.param('slug')) return invalid('Flow slug mismatch');
     const verSubflows = await loadExternalSubflowsForDefinitions(identity.orgId, [definition]);
     let versionResult:
       | null
       | { readonly retryDiscovery: true }
-      | { readonly ok: true; readonly row: VersionRow } = null;
+      | { readonly ok: true; readonly row: DraftVersionRow } = null;
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const resolvedVal = await resolveValidatorForDefinitions(identity.orgId, [definition, ...Object.values(verSubflows)], verSubflows);
-      if (!resolvedVal.ok) return resolvedVal.errorResponse;
-      const result = resolvedVal.validator.validateFlow(definition);
-      if (!result.ok) return c.json(result, 422);
-      const subflowCheck = validateExternalSubflows(resolvedVal.validator, verSubflows);
-      if (!subflowCheck.ok) return c.json({ ok: false, findings: subflowCheck.findings }, 422);
+      const validated = await validateDraftDefinition(identity.orgId, definition, verSubflows);
+      if ('errorResponse' in validated) return validated.errorResponse;
       versionResult = await withOrgTx(deps.pool, identity.orgId, async (client) => {
         await client.query("SELECT pg_advisory_xact_lock(hashtextextended('flows-config:' || $1, 0))", [identity.orgId]);
-        assertCapturedGenerationsCurrent(resolvedVal.capturedGenerations);
+        assertCapturedGenerationsCurrent(validated.capturedGenerations);
         const flow = await client.query<FlowRow>('SELECT id,slug,title,description,status,active_version_id FROM fl_flows WHERE slug=$1 FOR UPDATE', [c.req.param('slug')]);
-        assertCapturedGenerationsCurrent(resolvedVal.capturedGenerations);
+        assertCapturedGenerationsCurrent(validated.capturedGenerations);
         if (!flow.rows[0]) return null;
-        const canonicalDefinition = canonicalizeExternalSubflowPins(definition);
-        const inserted = await client.query<VersionRow>(`INSERT INTO fl_flow_versions (id,org_id,flow_id,version_num,definition_json,content_sha256,schema_pins_json,published_by) VALUES ($1,$2,$3,(SELECT COALESCE(MAX(version_num),0)+1 FROM fl_flow_versions WHERE flow_id=$3),$4,$5,$6,$7) RETURNING id,definition_json,content_sha256`, [randomUUID(), identity.orgId, flow.rows[0].id, JSON.stringify(canonicalDefinition), sha256Hex(canonicalizeJson(canonicalDefinition)), '{}', identity.actorId]);
-        if (inserted.rows[0]) {
-          await recordAuditEvent(client, { orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'editor', action: 'flow.version_created', resourceType: 'flow_version', resourceId: inserted.rows[0].id, summary: `Created version for ${flow.rows[0].slug}`, metadata: { flow_slug: flow.rows[0].slug, content_sha256: inserted.rows[0].content_sha256 } });
-        }
-        assertCapturedGenerationsCurrent(resolvedVal.capturedGenerations);
-        return inserted.rows[0] ? { ok: true as const, row: inserted.rows[0] } : null;
+        const row = await insertDraftVersion(client, identity, flow.rows[0], definition);
+        assertCapturedGenerationsCurrent(validated.capturedGenerations);
+        return row ? { ok: true as const, row } : null;
       }).catch((err: unknown) => {
         if (err instanceof DiscoverySupersededError) return { retryDiscovery: true as const };
         throw err;
