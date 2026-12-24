@@ -14,6 +14,7 @@ import {
 } from '@archwayai/flows-config';
 import { ExtensionRegistry } from '@archwayai/flows-extensions';
 import { useFlowsFrame } from '../../components/FlowsAppFrame';
+import { ImportFlowModal } from '../../components/ImportFlowModal';
 import { buildActionLedgerUrl } from '../../lib/api-client';
 import { ensureBrowserBuffer } from '../../lib/browser-shims/ensure-buffer';
 import { validateStudioUiMetadata } from '../../lib/graph';
@@ -162,6 +163,7 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
   const [importText, setImportText] = useState('');
   const [importSlug, setImportSlug] = useState('');
   const [importBusy, setImportBusy] = useState(false);
+  const [importModalOpen, setImportModalOpen] = useState(false);
 
   const importPreview = useMemo<{ kind: 'n8n'; result: N8nImportResult } | { kind: 'native'; definition: StudioFlow } | { kind: 'error'; message: string } | null>(() => {
     if (!importText.trim()) return null;
@@ -384,20 +386,42 @@ export function FlowsDirectory({ apiEnabled = false }: { apiEnabled?: boolean })
       <div className="studio-overview-head">
         <p className="studio-page-lead">Inspect, validate, and edit automations in this organization.</p>
         {canCreateFlow && (
-          <button
-            type="button"
-            className="studio-button studio-primary"
-            aria-expanded={createMode !== null}
-            onClick={() => {
-              setCreateMode(current => (current ? null : 'blank'));
-              setTemplateError('');
-            }}
-          >
-            <Plus size={14} aria-hidden="true" />
-            <span>Create flow</span>
-          </button>
+          <div className="studio-toolbar-group">
+            <button
+              type="button"
+              className="studio-button"
+              onClick={() => {
+                setImportModalOpen(true);
+                setTemplateError('');
+              }}
+            >
+              <FileUp size={14} aria-hidden="true" />
+              <span>Import workflow</span>
+            </button>
+            <button
+              type="button"
+              className="studio-button studio-primary"
+              aria-expanded={createMode !== null}
+              onClick={() => {
+                setCreateMode(current => (current ? null : 'blank'));
+                setTemplateError('');
+              }}
+            >
+              <Plus size={14} aria-hidden="true" />
+              <span>Create flow</span>
+            </button>
+          </div>
         )}
       </div>
+
+      <ImportFlowModal
+        open={importModalOpen}
+        dataSource={dataSource}
+        onClose={() => setImportModalOpen(false)}
+        onImportedFlow={saved => {
+          router.push(`/flows/${encodeURIComponent(saved.slug)}?mode=edit`);
+        }}
+      />
 
       {canCreateFlow && createMode !== null && (
         <section className="studio-create-panel" aria-label="Create flow">

@@ -12,6 +12,7 @@ import {
   AlertCircle,
   AlertTriangle,
   CheckCircle2,
+  FileUp,
   LayoutGrid,
   LoaderCircle,
   Play,
@@ -20,6 +21,7 @@ import {
   Save,
   Search,
   Settings2,
+  SlidersHorizontal,
   StickyNote,
   Trash2,
   Undo2,
@@ -92,6 +94,7 @@ import {
   mergeLocalObservedSchemas,
   pruneSuppressedFlowPins,
 } from '../lib/upstream-schema';
+import { runDiffMapsEqual, type RunStepDiffKind } from '../lib/run-diff';
 import type {
   PaletteItem,
   StudioDataSource,
@@ -112,9 +115,11 @@ import {
 } from './FlowsAppFrame';
 import { GitOpsPanel } from './GitOpsPanel';
 import { FlowCanvas, useHostColorMode } from './FlowCanvas';
+import { ImportFlowModal } from './ImportFlowModal';
 import { NodeInspector } from './NodeInspector';
 import { NodePalette } from './NodePalette';
 import { RunInspector } from './RunInspector';
+import { TriggerTesterModal } from './TriggerTesterModal';
 
 ensureBrowserBuffer();
 
@@ -133,6 +138,7 @@ export interface FlowsStudioWorkspaceProps {
   dataSource: StudioDataSource;
   initialQuery?: StudioQueryState;
   onQueryChange?: (query: Partial<StudioQueryState>) => void;
+  onNavigateToFlow?: (slug: string) => void;
   actionLedgerUrl?: string;
   connectConsoleUrl?: string;
   connectTools?: readonly PinnedConnectToolDescriptor[];
@@ -220,6 +226,7 @@ export function FlowsStudioWorkspace({
   dataSource,
   initialQuery,
   onQueryChange,
+  onNavigateToFlow,
   actionLedgerUrl,
   connectConsoleUrl,
   connectTools,
@@ -265,6 +272,12 @@ export function FlowsStudioWorkspace({
   const [runSteps, setRunSteps] = useState<StudioRunStep[]>([]);
   const [runStepsSource, setRunStepsSource] = useState<'recorded' | 'simulated'>('recorded');
   const [runStepsVersionId, setRunStepsVersionId] = useState<string | undefined>(undefined);
+  const [runDiffByNode, setRunDiffByNode] = useState<ReadonlyMap<string, RunStepDiffKind>>(() => new Map());
+  const handleRunDiffChange = useCallback((next: ReadonlyMap<string, RunStepDiffKind>) => {
+    setRunDiffByNode(prev => (runDiffMapsEqual(prev, next) ? prev : next));
+  }, []);
+  const [triggerTesterOpen, setTriggerTesterOpen] = useState(false);
+  const [importModalOpen, setImportModalOpen] = useState(false);
   const [baselineFlow, setBaselineFlow] = useState<StudioFlow>(initialFlow);
   const pinIdentityLedgerRef = useRef<PinIdentityLedger>(
     derivePersistedPinState(initialFlow, undefined, dataSource.getLoadedVersionPinData?.(initialFlow.slug)).ledger,
@@ -324,6 +337,10 @@ export function FlowsStudioWorkspace({
   const canPublishFlow =
     !frame?.consoleConfigured || frame.orgRole === 'owner' || frame.orgRole === 'admin';
   const flow = history.present;
+  const flowNodeOrder = useMemo(
+    () => [flow.trigger.id, ...flow.nodes.map(node => node.id)],
+    [flow.trigger.id, flow.nodes],
+  );
   const editable = canEditFlow && mode === 'edit';
   const latestFlowRef = useRef(flow);
   latestFlowRef.current = flow;
@@ -376,6 +393,7 @@ export function FlowsStudioWorkspace({
     setRunSteps([]);
     setRunStepsSource('recorded');
     setRunStepsVersionId(undefined);
+    setRunDiffByNode(new Map());
     setBaselineFlow(initialFlow);
     syncCurrentFlowVersionId(dataSource.getLoadedVersionId?.(initialFlow.slug));
     setHistory(createHistory(initialFlow));
@@ -726,6 +744,9 @@ export function FlowsStudioWorkspace({
       setPendingSource(null);
       setSettingsOpen(false);
     }
+    if (nextTab !== 'runs') {
+      setRunDiffByNode(new Map());
+    }
     setTab(nextTab);
     onQueryChange?.({ tab: nextTab });
   }
@@ -1047,17 +1068,28 @@ export function FlowsStudioWorkspace({
     setStatusMessage(`Applied Copilot draft: ${summary}`);
   }
 
-  const handleDryRun = useCallback(async () => {
+  const handleDryRun = useCallback(async (
+    options?: { triggerPayload?: Record<string, unknown> },
+  ): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: string }> => {
     if (hasPendingInspectorErrors) {
-      setErrorMessage('Fix unresolved JSON input errors before running a dry run.');
-      return;
+      const error = 'Fix unresolved JSON input errors before running a dry run.';
+      setErrorMessage(error);
+      return { ok: false, error };
     }
     if (jsonDirty) {
-      setErrorMessage('Apply or discard pending raw JSON edits before running a dry run.');
-      return;
+      const error = 'Apply or discard pending raw JSON edits before running a dry run.';
+      setErrorMessage(error);
+      return { ok: false, error };
+    }
+    if (options?.triggerPayload !== undefined && scanRawSecrets(options.triggerPayload).length > 0) {
+      const error = 'Raw secrets are forbidden in synthetic trigger payloads.';
+      setErrorMessage(error);
+      return { ok: false, error };
     }
     const lockToken = acquireMutationLock('simulate');
-    if (!lockToken) return;
+    if (!lockToken) {
+      return { ok: false, error: 'Another workflow action is currently in progress. Wait for it to finish and try again.' };
+    }
     const initiatingSlug = latestFlowRef.current.slug;
     setErrorMessage('');
     setStatusMessage('');
@@ -1076,15 +1108,20 @@ export function FlowsStudioWorkspace({
         (pinsNeedSync && typeof dataSource.setPinData !== 'function');
       const plan = planDryRun(definitionOutOfSyncWithServer, editable, pinsNeedSync);
       if (plan === 'blocked-unsaved-view') {
-        setErrorMessage('Workflow has unsaved changes. Switch to Edit to save them, or discard them, before testing.');
-        return;
+        const error = 'Workflow has unsaved changes. Switch to Edit to save them, or discard them, before testing.';
+        setErrorMessage(error);
+        return { ok: false, error };
       }
       await ensureServerPinsKnown(initiatingSlug);
-      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
+      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) {
+        return { ok: false, error: 'Workflow changed before simulation started.' };
+      }
       if (plan === 'save-then-simulate') {
         const savedForDryRun = await dataSource.saveDraft(flowForDryRun);
         persistedDefinitionSigRef.current = computeDefinitionSignature(savedForDryRun);
-        if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
+        if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) {
+          return { ok: false, error: 'Workflow changed before simulation started.' };
+        }
         const cleanSavedForDryRun = pruneSuppressedFlowPins(savedForDryRun, [...suppressedNodeIds]);
         adoptSavedPins(cleanSavedForDryRun);
         setBaselineFlow(cleanSavedForDryRun);
@@ -1101,11 +1138,22 @@ export function FlowsStudioWorkspace({
           setHistory(prev => ({ ...prev, present: flowForDryRun }));
         }
       }
-      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
+      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) {
+        return { ok: false, error: 'Workflow changed before simulation started.' };
+      }
       const simulatedDefinitionSignature = computeDefinitionSignature(latestFlowRef.current);
-      const run = await dataSource.simulateFlow(flowForDryRun.slug);
-      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
-      if (revision !== flowRevision.current) { setStatusMessage('Flow changed during the dry run. Run it again to see the current trace.'); return; }
+      const run = await dataSource.simulateFlow(
+        flowForDryRun.slug,
+        options?.triggerPayload !== undefined ? { triggerPayload: options.triggerPayload } : undefined,
+      );
+      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) {
+        return { ok: false, error: 'Workflow changed during simulation.' };
+      }
+      if (revision !== flowRevision.current) {
+        const error = 'Flow changed during the dry run. Run it again to see the current trace.';
+        setStatusMessage(error);
+        return { ok: false, error };
+      }
       setRunSteps(run.steps ?? []);
       setRunStepsSource('simulated');
       setRunRefreshToken(value => value + 1);
@@ -1115,10 +1163,13 @@ export function FlowsStudioWorkspace({
       setTab('editor');
       onQueryChange?.({ tab: 'editor', run: run.id });
       setStatusMessage(`Dry run ${run.id} finished (${run.status}).`);
+      return { ok: true };
     } catch (reason) {
+      const error = reason instanceof Error ? reason.message : 'Unable to run simulation';
       if (mountedRef.current && latestFlowRef.current.slug === initiatingSlug) {
-        setErrorMessage(reason instanceof Error ? reason.message : 'Unable to run simulation');
+        setErrorMessage(error);
       }
+      return { ok: false, error };
     } finally {
       releaseMutationLock(lockToken);
     }
@@ -1565,6 +1616,16 @@ export function FlowsStudioWorkspace({
           </div>
 
           <div className="studio-toolbar-group">
+            {canEditFlow && (
+              <button
+                type="button"
+                className="studio-button"
+                onClick={() => setImportModalOpen(true)}
+              >
+                <FileUp size={14} aria-hidden="true" />
+                <span>Import</span>
+              </button>
+            )}
             {!frame && dataSource.draftWithCopilot && canEditFlow && (
               <button
                 type="button"
@@ -1694,6 +1755,7 @@ export function FlowsStudioWorkspace({
                 currentVersionId: currentFlowVersionId,
                 dryRunMatchesDraft,
               })}
+              diffByNode={tab === 'runs' ? runDiffByNode : undefined}
               focusNodeRequest={focusNodeRequest}
               onFocusNodeHandled={handleFocusNodeHandled}
               colorMode={hostColorMode}
@@ -1714,6 +1776,15 @@ export function FlowsStudioWorkspace({
                         <Play size={15} aria-hidden="true" />
                       )}
                       <span>{busyAction === 'simulate' ? 'Testing workflow…' : 'Test workflow'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="studio-button studio-test-input-cta"
+                      disabled={busyAction !== null}
+                      onClick={() => setTriggerTesterOpen(true)}
+                    >
+                      <SlidersHorizontal size={14} aria-hidden="true" />
+                      <span>Test with custom input</span>
                     </button>
                   </div>
                 ) : undefined
@@ -1821,6 +1892,7 @@ export function FlowsStudioWorkspace({
             flowSlug={flow.slug}
             runId={selectedRunId || undefined}
             selectedNodeId={selectedNodeId || undefined}
+            nodeOrder={flowNodeOrder}
             refreshToken={runRefreshToken}
             editable={editable}
             canReplay={canPublishFlow}
@@ -1830,6 +1902,11 @@ export function FlowsStudioWorkspace({
               setRunSteps(steps);
               setRunStepsSource(source);
               setRunStepsVersionId(flowVersionId);
+            }}
+            onDiffChange={handleRunDiffChange}
+            onRunReplayed={newRunId => {
+              setRunRefreshToken(value => value + 1);
+              if (newRunId) updateSelectedRun(newRunId);
             }}
             onRunDrySimulation={() => void handleDryRun()}
             simulationDisabled={Boolean(busyAction)}
@@ -2067,6 +2144,46 @@ export function FlowsStudioWorkspace({
         )}
         </>)}
       </div>
+
+      <TriggerTesterModal
+        open={triggerTesterOpen}
+        flow={flow}
+        editable={editable}
+        busy={busyAction === 'simulate'}
+        onClose={() => setTriggerTesterOpen(false)}
+        onRunSimulation={payload => handleDryRun({ triggerPayload: payload })}
+        onPinFixture={
+          editable ? payload => handleCommitPinData(flow.trigger.id, payload) : undefined
+        }
+      />
+
+      <ImportFlowModal
+        open={importModalOpen}
+        dataSource={dataSource}
+        onClose={() => setImportModalOpen(false)}
+        onImportedFlow={saved => {
+          const hasUnsaved = draftDirtyRef.current || jsonDirtyRef.current;
+          if (hasUnsaved) {
+            const leave =
+              typeof window !== 'undefined' && typeof window.confirm === 'function'
+                ? window.confirm(
+                    `Imported workflow "${saved.slug}". You have unsaved changes on this workflow. Leave and open "${saved.slug}"?`,
+                  )
+                : false;
+            if (!leave) {
+              setStatusMessage(
+                `Imported workflow "${saved.slug}". Save your current changes before opening it.`,
+              );
+              return;
+            }
+          }
+          if (onNavigateToFlow) {
+            onNavigateToFlow(saved.slug);
+          } else {
+            window.location.assign(`/flows/${encodeURIComponent(saved.slug)}?mode=edit`);
+          }
+        }}
+      />
     </section>
   );
 }

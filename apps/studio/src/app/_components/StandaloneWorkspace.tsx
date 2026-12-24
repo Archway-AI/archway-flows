@@ -95,6 +95,7 @@ export function StandaloneWorkspace({
         node: params.get('node') ?? undefined,
       }}
       onQueryChange={handleQueryChange}
+      onNavigateToFlow={nextSlug => router.push(`/flows/${encodeURIComponent(nextSlug)}?mode=edit`)}
     />
   );
 }

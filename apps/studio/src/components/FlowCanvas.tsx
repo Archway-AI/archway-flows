@@ -19,6 +19,7 @@ import {
   listOpenOutputPorts,
   reactFlowToFlow,
 } from '../lib/graph';
+import type { RunStepDiffKind } from '../lib/run-diff';
 import { buildCanvasPathView } from '../lib/test-path';
 import type {
   PaletteItem,
@@ -45,6 +46,7 @@ interface FlowCanvasProps {
   palette?: readonly PaletteItem[];
   overlay?: ReactNode;
   highlightPath?: boolean;
+  diffByNode?: ReadonlyMap<string, RunStepDiffKind>;
   runStatus?: string | undefined;
   runErrorSummary?: string | undefined;
   focusNodeRequest?: { id: string; seq: number } | null;
@@ -191,6 +193,7 @@ function CanvasInner({
   onAddNext,
   overlay,
   highlightPath = true,
+  diffByNode,
   runStatus,
   runErrorSummary,
   focusNodeRequest = null,
@@ -257,6 +260,7 @@ function CanvasInner({
             pinned: Object.hasOwn(flow.pinData ?? {}, node.id),
             runStatus: step?.status,
             pathState: decoration.pathState,
+            diffKind: node.data.kind === 'note' ? undefined : diffByNode?.get(node.id),
             durationMs: step?.durationMs,
             receiptId: step?.receiptId,
             ...(canAddNext && node.data.kind !== 'note'
@@ -282,7 +286,7 @@ function CanvasInner({
         };
       });
     });
-  }, [converted, flow, validation, pathView, selectedNodeId, canAddNext, handleAddNext, setNodes, setEdges]);
+  }, [converted, flow, validation, pathView, diffByNode, selectedNodeId, canAddNext, handleAddNext, setNodes, setEdges]);
 
   useEffect(() => {
     if (!focusNodeRequest || handledFocusSeqRef.current === focusNodeRequest.seq) return;

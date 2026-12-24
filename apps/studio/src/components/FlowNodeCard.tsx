@@ -22,6 +22,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import { formatDiffKindLabel, type RunStepDiffKind } from '../lib/run-diff';
 import type { NodePathState } from '../lib/test-path';
 
 type FlowNodeViewData = Record<string, unknown> & {
@@ -36,6 +37,7 @@ type FlowNodeViewData = Record<string, unknown> & {
   receiptId?: string;
   pinned?: boolean;
   pathState?: NodePathState;
+  diffKind?: RunStepDiffKind;
   addNextPorts?: string[];
   onAddNext?: (nodeId: string, port: string) => void;
 };
@@ -275,19 +277,24 @@ export function FlowNodeCard({ id, data, selected }: NodeProps<Node<FlowNodeView
           ? ' is-path-cancelled'
           : '';
 
+  const diffKind = data.diffKind && data.diffKind !== 'unchanged' ? data.diffKind : undefined;
+  const diffClass = diffKind ? ` is-diff-diverged is-diff-${diffKind}` : '';
+
   const showBadges =
     Boolean(data.errorCount) ||
     Boolean(data.warningCount) ||
     Boolean(status) ||
     Boolean(data.pinned) ||
+    Boolean(diffKind) ||
     isDisabled;
 
   return (
     <div
-      className={`studio-flow-node is-shape-${visual.shape}${selected ? ' is-selected' : ''}${isDisabled ? ' is-disabled' : ''}${data.kind === 'trigger' ? ' is-trigger' : ''}${pathClass}`}
+      className={`studio-flow-node is-shape-${visual.shape}${selected ? ' is-selected' : ''}${isDisabled ? ' is-disabled' : ''}${data.kind === 'trigger' ? ' is-trigger' : ''}${pathClass}${diffClass}`}
       data-step-shape={visual.shape}
       data-run-status={status ?? undefined}
       data-path-state={data.pathState}
+      data-diff-kind={diffKind}
     >
       {visual.shape === 'check' && (
         <svg
@@ -373,6 +380,11 @@ export function FlowNodeCard({ id, data, selected }: NodeProps<Node<FlowNodeView
               {statusIcon}
               <span>{status.replaceAll('_', ' ')}</span>
               {typeof data.durationMs === 'number' && <span>{data.durationMs} ms</span>}
+            </span>
+          )}
+          {diffKind && (
+            <span className={`studio-node-diff-badge is-${diffKind} mono`}>
+              {formatDiffKindLabel(diffKind)}
             </span>
           )}
           {typeof data.receiptId === 'string' && data.receiptId && (
