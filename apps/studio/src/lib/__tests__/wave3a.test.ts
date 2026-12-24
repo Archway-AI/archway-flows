@@ -638,7 +638,8 @@ describe('Wave 3A Studio: unified import helper (n8n v2, Shopify Flow, OpenAPI C
   it('wires ImportFlowModal and TriggerTesterModal into Overview and Studio Workspace with fail-closed gates', () => {
     const importModalSrc = readFileSync(new URL('../../components/ImportFlowModal.tsx', import.meta.url), 'utf8');
     const triggerModalSrc = readFileSync(new URL('../../components/TriggerTesterModal.tsx', import.meta.url), 'utf8');
-    const directorySrc = readFileSync(new URL('../../app/_components/DirectoryPages.tsx', import.meta.url), 'utf8');
+    const directorySrc = readFileSync(new URL('../../app/_components/AutomationsPage.tsx', import.meta.url), 'utf8');
+    const dialogSrc = readFileSync(new URL('../../app/_components/NewAutomationDialog.tsx', import.meta.url), 'utf8');
     const workspaceSrc = readFileSync(new URL('../../components/FlowsStudioWorkspace.tsx', import.meta.url), 'utf8');
 
     expect(importModalSrc).toContain('disabled={!canCreateWorkflow}');
@@ -646,7 +647,8 @@ describe('Wave 3A Studio: unified import helper (n8n v2, Shopify Flow, OpenAPI C
     expect(importModalSrc).toContain('Blocked');
     expect(importModalSrc).toContain('Copy pack JSON');
     expect(importModalSrc).toContain('Download pack JSON');
-    expect(directorySrc).toContain('Import workflow');
+    expect(dialogSrc).toContain('Import from n8n or a file');
+    expect(dialogSrc).toContain('from an OpenAPI file');
     expect(directorySrc).toContain('<ImportFlowModal');
     expect(workspaceSrc).toContain('<ImportFlowModal');
     expect(workspaceSrc).toContain('Test with custom input');

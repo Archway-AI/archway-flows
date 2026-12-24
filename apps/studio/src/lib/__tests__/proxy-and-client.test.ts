@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
-import { FlowsApiClient } from '../api-client';
+import { createApiDataSource, FlowsApiClient } from '../api-client';
 import { GET, POST } from '../../app/api/flows/[...path]/route';
 
 describe('FlowsApiClient browser fetch receiver safety', () => {
@@ -63,6 +63,50 @@ describe('What a person reads when the API fails', () => {
     expect((await failure(json(400, { error: 'invalid', message: 'Cron needs five fields.' }))).message).toBe(
       'Cron needs five fields.',
     );
+  });
+});
+
+describe('What the lists say about an automation and a run', () => {
+  const source = (body: unknown) =>
+    createApiDataSource(new FlowsApiClient({
+      baseUrl: '/api/flows',
+      fetch: async () => new Response(JSON.stringify(body), { status: 200 }),
+    }));
+  const flow = { slug: 'order-hold', title: 'Hold large orders', status: 'active' };
+
+  it('reads the start and the last run', async () => {
+    const [ran, never] = await source({
+      flows: [
+        {
+          ...flow,
+          trigger: { type: 'connections_event', event_name: 'order_created' },
+          last_run: { id: 'run_1', status: 'failed', started_at: '2026-12-23T10:00:00Z', error_summary: 'timeout' },
+        },
+        { ...flow, last_run: null },
+      ],
+    }).listFlowSummaries();
+    expect(ran).toMatchObject({
+      trigger: { type: 'connections_event', eventName: 'order_created' },
+      lastRun: { id: 'run_1', status: 'failed', startedAt: '2026-12-23T10:00:00Z', errorSummary: 'timeout' },
+    });
+    expect(never?.lastRun).toBeNull();
+  });
+
+  it('claims nothing when an older server says nothing', async () => {
+    const [summary] = await source({ flows: [flow] }).listFlowSummaries();
+    expect(summary).toEqual(flow);
+  });
+
+  it('reads the name and the open approval of a run', async () => {
+    const [run] = await source({
+      runs: [{ id: 'run_1', flow_slug: 'order-hold', flow_title: 'Hold large orders', status: 'waiting_approval', awaiting_approval: true, pending_action_id: 'act_9' }],
+    }).listRuns();
+    expect(run).toMatchObject({ flowTitle: 'Hold large orders', awaitingApproval: true, pendingActionId: 'act_9' });
+  });
+
+  it('reads that the last run waits for a person while its status still says running', async () => {
+    const [summary] = await source({ flows: [{ ...flow, last_run: { id: 'run_1', status: 'running', awaiting_approval: true } }] }).listFlowSummaries();
+    expect(summary?.lastRun).toMatchObject({ status: 'running', awaitingApproval: true });
   });
 });
 

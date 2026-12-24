@@ -1,6 +1,6 @@
 import { Suspense } from 'react';
 import { ConsoleSignInGate } from './_components/ConsoleSignInGate';
-import { FlowsDirectory } from './_components/DirectoryPages';
+import { AutomationsPage } from './_components/AutomationsPage';
 import { readStudioRuntimeConfig } from '../lib/runtime-config';
 import { readServerFrameContext } from '../lib/server-frame';
 
@@ -13,8 +13,8 @@ export default async function Page() {
   }
   const { apiEnabled } = readStudioRuntimeConfig();
   return (
-    <Suspense fallback={<div className="studio-page">Loading flows</div>}>
-      <FlowsDirectory apiEnabled={apiEnabled} />
+    <Suspense fallback={<div className="studio-page">Loading automations</div>}>
+      <AutomationsPage apiEnabled={apiEnabled} />
     </Suspense>
   );
 }
