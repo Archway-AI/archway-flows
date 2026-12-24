@@ -397,10 +397,11 @@ async function drainBlobDeletes(ctx: Wave4Context, orgId: string, actor: { reado
   const queued = await withOrgTx(ctx.pool, orgId, client => client.query<{ key: string }>(
     'SELECT key FROM fl_state_kv WHERE namespace=$1 ORDER BY key', [GDPR_PENDING_BLOB_DELETES_NAMESPACE]), { readOnly: true });
   if (queued.rows.length === 0) return { removed: 0, pending: 0 };
+  if (blobDir === null) return { removed: 0, pending: queued.rows.length };
   const unlinked: string[] = [];
   for (const { key: digest } of queued.rows) {
     try {
-      if (blobDir !== null) await removeOrgBlob(blobDir, orgId, digest);
+      await removeOrgBlob(blobDir, orgId, digest);
       unlinked.push(digest);
     } catch {
       continue;
@@ -703,7 +704,11 @@ export function registerWave4ShopifyRoutes(ctx: Wave4Context): void {
       params: [caller.orgDerivedFromShop, caller.shopId, caller.shopDomain, `shopify:${caller.shopId}:`, JSON.stringify(SHOP_REDACTION)],
     };
     const totals = newErasureTotals();
-    while (await withOrgTx(ctx.pool, orgId, client => eraseRunBatch(client, matcher, SHOP_REDACTION, totals)) > 0);
+    while (await withOrgTx(ctx.pool, orgId, async (client) => {
+      const erasedRuns = await eraseRunBatch(client, matcher, SHOP_REDACTION, totals);
+      if (erasedRuns > 0) await queueBlobDeletes(client, orgId, totals.blobDigests);
+      return erasedRuns;
+    }) > 0);
     await withOrgTx(ctx.pool, orgId, async (client) => {
       await rewriteRecentSamples(client, sample => !caller.orgDerivedFromShop && sample.shopId !== caller.shopId);
       await client.query(

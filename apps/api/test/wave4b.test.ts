@@ -2350,3 +2350,142 @@ test('Postgres 18 API: re-entry holds on form, chat and worker-registered runs, 
   }
   assert.equal((await tight.request('/v1/flows/overlaps', { headers: bearer(tokAdminB) })).status, 200, 'the read budget is per org');
 });
+
+interface BatchFailureGate {
+  armed: boolean;
+  seen: number;
+}
+
+function batchFailingPool(pool: Pool, gate: BatchFailureGate): Pool {
+  const bound = <T extends object>(target: T, prop: string | symbol): unknown => {
+    const value = Reflect.get(target, prop, target);
+    return typeof value === 'function' ? value.bind(target) : value;
+  };
+  return new Proxy(pool, {
+    get(target, prop) {
+      if (prop !== 'connect') return bound(target, prop);
+      return async () => {
+        const client = await target.connect();
+        return new Proxy(client, {
+          get(inner, innerProp) {
+            if (innerProp !== 'query') return bound(inner, innerProp);
+            const query = inner.query as (...args: unknown[]) => unknown;
+            return (text: unknown, ...rest: unknown[]) => {
+              if (gate.armed && typeof text === 'string' && text.startsWith('SELECT r.id FROM fl_runs r WHERE') && ++gate.seen === 2) {
+                return Promise.reject(new Error('injected shop redact batch failure'));
+              }
+              return query.apply(inner, [text, ...rest]);
+            };
+          },
+        });
+      };
+    },
+  });
+}
+
+async function shopRedactFixture(t: TestContext, pool: Pool, options: { appPool: Pool; blobDir?: string; runCount: number }) {
+  const suffix = randomUUID().slice(0, 8);
+  const orgId = `org_w4sr_${suffix}`;
+  const shop = { shopDomain: `shop-redact-${suffix}.myshopify.com`, shopId: randomShopId() };
+  const token = `tok_w4sr_${randomUUID()}`;
+  const clock = { now: Math.floor(Date.now() / 1000) };
+  const app = createApp({
+    pool: options.appPool,
+    internalAuthSecret: internalSecret,
+    ingressResolver: async () => null,
+    ingressRateLimiter: roomyLimiter(),
+    controlPlaneRateLimiter: roomyLimiter(),
+    shopifyBridgeSecret: bridgeSecret,
+    nowSec: () => clock.now,
+    ...(options.blobDir ? { blobDir: options.blobDir } : {}),
+    workflowStarter: recordingStarter().starter as never,
+    shopifyOrgResolver: ({ shopId }: { shopId: string }) => (shopId === shop.shopId ? orgId : null),
+    authResolver: createStaticTokenAuthResolver({
+      [token]: { orgId, actorId: 'editor', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+    }),
+  });
+  const slug = `w4-sr-${suffix}`;
+  await publishFlow(app, token, flowDefinition(slug, { id: 'on_order', type: 'connections_event', eventName: 'order_created' }));
+  const ids = await flowIds(pool, orgId, slug);
+  const prefix = `sr-${suffix}`;
+  const runId = (index: number): string => `${prefix}-${String(index).padStart(4, '0')}`;
+  await withOrgTx(pool, orgId, client => client.query(
+    `INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_payload_json,started_at)
+     SELECT $1 || '-' || lpad(g::text, 4, '0'), $2, $3, $4, $2 || ':sr:' || g, 'temporal-' || $1 || '-' || g, 'succeeded',
+            jsonb_build_object('shopId', $5::text, 'topic', 'orders/create', 'properties', jsonb_build_object('id', g, 'email', 'buyer' || g || '@example.com')),
+            now() - make_interval(secs => g)
+     FROM generate_series(1, $6::int) AS g`,
+    [prefix, orgId, ids.flowId, ids.versionId, shop.shopId, options.runCount],
+  ));
+  const seedBlobStep = (index: number, sha: string) => withOrgTx(pool, orgId, client => client.query(
+    `INSERT INTO fl_run_steps (id,org_id,run_record_id,node_id,attempt,status,output_blob_ref,output_sha256,started_at)
+     VALUES ($1,$2,$3,'export',1,'succeeded',$4,$4,now())`,
+    [randomUUID(), orgId, runId(index), sha],
+  ));
+  const pendingDeletes = async (): Promise<string[]> => (await withOrgTx(pool, orgId, client => client.query<{ key: string }>(
+    "SELECT key FROM fl_state_kv WHERE namespace='gdpr_pending_blob_deletes' ORDER BY key"))).rows.map(row => row.key);
+  const redactShop = async () => {
+    const path = '/v1/ingress/shopify/redact-shop';
+    const raw = JSON.stringify(shop);
+    const res = await app.request(path, { method: 'POST', headers: shopifyHeaders({ path, body: raw, ...shop, timestamp: clock.now }), body: raw });
+    return { status: res.status, body: res.headers.get('content-type')?.includes('json') ? await body(res) : await res.text() };
+  };
+  const redactedRuns = async (): Promise<number> => (await withOrgTx(pool, orgId, client => client.query<{ n: number }>(
+    'SELECT count(*)::int AS n FROM fl_runs WHERE id LIKE $1 AND trigger_payload_json = $2::jsonb',
+    [`${prefix}-%`, JSON.stringify({ redacted: true, reason: 'gdpr_shop_redact' })]))).rows[0]!.n;
+  return { orgId, seedBlobStep, pendingDeletes, redactShop, redactedRuns };
+}
+
+test('Postgres 18 API: a shop redact that fails after batch 1 commits has already queued batch 1 blobs, and the retry drains and unlinks them', async (t) => {
+  const pool = await connectPool(t);
+  if (!pool) return;
+  const blobDir = await mkdtemp(join(tmpdir(), 'flows-w4b-shop-batch-'));
+  t.after(async () => { await rm(blobDir, { recursive: true, force: true }); });
+  const gate: BatchFailureGate = { armed: false, seen: 0 };
+  const fixture = await shopRedactFixture(t, pool, { appPool: batchFailingPool(pool, gate), blobDir, runCount: 501 });
+  const firstBatchSha = (await putOrgBlob(blobDir, fixture.orgId, Buffer.from(`first batch export ${fixture.orgId}`))).sha256;
+  const secondBatchSha = (await putOrgBlob(blobDir, fixture.orgId, Buffer.from(`second batch export ${fixture.orgId}`))).sha256;
+  await fixture.seedBlobStep(1, firstBatchSha);
+  await fixture.seedBlobStep(501, secondBatchSha);
+
+  gate.armed = true;
+  const failed = await fixture.redactShop();
+  gate.armed = false;
+  assert.equal(failed.status, 500, JSON.stringify(failed.body));
+  assert.equal(gate.seen, 2, 'the second batch select was the injected failure');
+  assert.equal(await fixture.redactedRuns(), 500, 'batch 1 committed before batch 2 failed');
+  assert.deepEqual(await fixture.pendingDeletes(), [firstBatchSha], 'batch 1 blob digests were queued inside the batch 1 transaction');
+  assert.ok(await readOrgBlob(blobDir, fixture.orgId, firstBatchSha), 'nothing was unlinked before the drain');
+  assert.ok(await readOrgBlob(blobDir, fixture.orgId, secondBatchSha));
+  assert.equal(await auditCount(pool, fixture.orgId, 'gdpr.blobs_removed'), 0);
+  assert.equal(await auditCount(pool, fixture.orgId, 'gdpr.shop_redacted'), 0);
+
+  const retried = await fixture.redactShop();
+  assert.deepEqual([retried.status, retried.body], [200, { ok: true, redactedRuns: 1 }]);
+  assert.equal(await fixture.redactedRuns(), 501);
+  assert.deepEqual(await fixture.pendingDeletes(), [], 'the retry drained the queue');
+  assert.equal(await readOrgBlob(blobDir, fixture.orgId, firstBatchSha), null, 'the batch 1 blob queued before the failure is unlinked on retry');
+  assert.equal(await readOrgBlob(blobDir, fixture.orgId, secondBatchSha), null);
+  const removal = await withOrgTx(pool, fixture.orgId, client => client.query<{ metadata_json: Json }>(
+    "SELECT metadata_json FROM fl_audit_log WHERE action='gdpr.blobs_removed'"));
+  assert.deepEqual(removal.rows.map(row => [row.metadata_json.removed_blobs, row.metadata_json.pending_blobs]), [[2, 0]]);
+});
+
+test('Postgres 18 API: with no blobDir a shop redact keeps referenced blobs pending and answers 503 instead of claiming deletion', async (t) => {
+  const pool = await connectPool(t);
+  if (!pool) return;
+  const fixture = await shopRedactFixture(t, pool, { appPool: pool, blobDir: undefined, runCount: 2 });
+  const externalSha = createHash('sha256').update(`external blob ${fixture.orgId}`).digest('hex');
+  await fixture.seedBlobStep(1, externalSha);
+
+  const first = await fixture.redactShop();
+  assert.deepEqual([first.status, first.body], [503, { ok: false, error: 'blob_delete_incomplete', pendingBlobs: 1 }]);
+  assert.equal(await fixture.redactedRuns(), 2, 'the database erasure still committed');
+  assert.deepEqual(await fixture.pendingDeletes(), [externalSha], 'the queue row survives');
+  assert.equal(await auditCount(pool, fixture.orgId, 'gdpr.blobs_removed'), 0, 'no removal is audited without a blob store');
+
+  const again = await fixture.redactShop();
+  assert.deepEqual([again.status, again.body], [503, { ok: false, error: 'blob_delete_incomplete', pendingBlobs: 1 }]);
+  assert.deepEqual(await fixture.pendingDeletes(), [externalSha]);
+  assert.equal(await auditCount(pool, fixture.orgId, 'gdpr.blobs_removed'), 0);
+});
