@@ -1258,6 +1258,9 @@ impl FlowActivities {
                     | reqwest::StatusCode::FORBIDDEN
                     | reqwest::StatusCode::NOT_FOUND,
                 ) => failure("RUN_REGISTER_REJECTED", true),
+                crate::control_plane::ControlPlaneError::ReentryBlocked => {
+                    failure("REENTRY_BLOCKED", true)
+                }
                 _ => failure("RUN_REGISTER_FAILED", false),
             })
     }

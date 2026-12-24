@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock, RwLock};
+use temporalio_common::error::IncomingError;
 use temporalio_macros::{workflow, workflow_methods};
 use temporalio_sdk::{
     ApplicationFailure, SyncWorkflowContext, WorkflowCancellationToken, WorkflowContext,
@@ -477,6 +478,13 @@ fn has_non_live_run_mode(raw: &Value) -> bool {
                 .is_some_and(|body| group(body) || group(&body["nodes"]))
     }
     group(&raw["nodes"])
+}
+
+fn is_reentry_blocked(err: &temporalio_sdk::ActivityExecutionError) -> bool {
+    matches!(
+        err.reason(),
+        Some(IncomingError::Application(failure)) if failure.type_name() == Some("REENTRY_BLOCKED")
+    )
 }
 
 fn termination(code: &'static str) -> WorkflowTermination {
@@ -1027,22 +1035,30 @@ async fn run_flow<W: State>(ctx: &mut WorkflowContext<W>) -> WorkflowResult<Valu
         };
         let mut opts = input.options(None);
         opts.cancellation_token = Some(WorkflowCancellationToken::new());
-        let registered_id = ctx
+        let registered = ctx
             .execute_activity(
                 crate::activities::FlowActivities::register_run,
                 register,
                 opts,
             )
-            .await
-            .map_err(|err| {
+            .await;
+        match registered {
+            Ok(registered_id) => input.run_record_id = registered_id,
+            Err(err) => {
                 let msg = err.to_string();
-                if msg.contains("QUOTA_EXCEEDED") {
+                if is_reentry_blocked(&err) && ctx.patched(WAVE4_CONTRACTS_V1_PATCH) {
+                    return Ok(json!({
+                        "status": "succeeded",
+                        "output": {"skipped": true, "reason": "reentry_blocked"}
+                    }));
+                }
+                return Err(if msg.contains("QUOTA_EXCEEDED") {
                     termination("QUOTA_EXCEEDED")
                 } else {
                     termination("RUN_REGISTER_FAILED")
-                }
-            })?;
-        input.run_record_id = registered_id;
+                });
+            }
+        }
     }
     // Root workflows latch the patch decision once; child subflows inherit their
     // parent's mode via `inline_js_code` so an unpatched legacy parent that starts
