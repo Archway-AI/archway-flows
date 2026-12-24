@@ -226,7 +226,7 @@ impl<W: State> Execution<'_, W> {
         self.ctx
             .execute_activity(FlowActivities::externalize_blob, request, options)
             .await
-            .map_err(|e| step.activity_error(e))
+            .map_err(|e| step.activity_error(self.ctx, e))
     }
 
     pub(super) async fn shape(
@@ -278,7 +278,7 @@ impl<W: State> Execution<'_, W> {
             .execute_activity(FlowActivities::shape_data, request, options)
             .await
             .map(Output::out)
-            .map_err(|e| step.activity_error(e))
+            .map_err(|e| step.activity_error(self.ctx, e))
     }
 }
 

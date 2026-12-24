@@ -15,6 +15,7 @@ export function appName(slug: string): string {
 /** A template category as a label. The two template sources write it differently. */
 export function categoryName(category: string): string {
   const slug = category.toLowerCase();
+  if (slug === 'estate') return 'Several apps';
   return slug === 'crm' || slug === 'helpdesk'
     ? appName(slug)
     : category.charAt(0).toUpperCase() + category.slice(1);

@@ -15,6 +15,7 @@ describe('names in the template list', () => {
     expect(categoryName('commerce')).toBe(categoryName('Commerce'));
     expect(categoryName('Helpdesk')).toBe('Help Desk');
     expect(categoryName('crm')).toBe('CRM');
+    expect(categoryName('Estate')).toBe('Several apps');
   });
 
   it('describes amounts as money', () => {

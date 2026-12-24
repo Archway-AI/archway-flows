@@ -2,6 +2,7 @@
 import { scanRawSecrets } from '@archwayai/flows-config';
 import { Download, Paperclip } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { applyLocalPin } from '../lib/pin-sync';
 import type { StudioDataSource, StudioFlow, StudioNode } from '../lib/types';
 
 const MAX_UPLOAD_BLOB_BYTES = 5 * 1024 * 1024;
@@ -104,14 +105,9 @@ export function PinDataPanel({
       if (onCommitPin) {
         await onCommitPin(node.id, parsed);
       } else {
-        await dataSource.setPinData?.(startSlug, node.id, parsed);
-        if (!mountedRef.current || saveSeqRef.current !== currentSaveSeq) return;
         const current = latestFlowRef.current;
         if (current.slug !== startSlug) return;
-        const pinData = { ...current.pinData };
-        if (clear) delete pinData[node.id];
-        else Object.defineProperty(pinData, node.id, { value: structuredClone(parsed), enumerable: true, writable: true, configurable: true });
-        onChange({ ...current, pinData });
+        onChange(applyLocalPin(current, node.id, parsed));
       }
       if (
         mountedRef.current &&
@@ -158,12 +154,7 @@ export function PinDataPanel({
       if (onCommitPin) {
         await onCommitPin(node.id, envelope);
       } else {
-        await dataSource.setPinData?.(startSlug, node.id, envelope);
-        if (!mountedRef.current || saveSeqRef.current !== currentSaveSeq || latestFlowRef.current.slug !== startSlug) return;
-        const current = latestFlowRef.current;
-        const pinData = { ...current.pinData };
-        Object.defineProperty(pinData, node.id, { value: structuredClone(envelope), enumerable: true, writable: true, configurable: true });
-        onChange({ ...current, pinData });
+        onChange(applyLocalPin(latestFlowRef.current, node.id, envelope));
       }
       if (
         mountedRef.current &&

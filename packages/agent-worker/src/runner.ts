@@ -20,13 +20,16 @@ const tokenCount = (n: unknown): n is number => Number.isSafeInteger(n) && Numbe
 const validInt = (n: unknown, min: number, max: number): boolean => Number.isSafeInteger(n) && Number(n) >= min && Number(n) <= max;
 const id = (bytes: number): string => randomBytes(bytes).toString('hex');
 const nowNano = () => (BigInt(Date.now()) * 1_000_000n).toString();
-export async function runBoundedAgent(request: AgentRunRequest, deps: AgentWorkerDeps): Promise<AgentRunResult> {
+export interface AgentRunOptions { signal?: AbortSignal }
+export async function runBoundedAgent(request: AgentRunRequest, deps: AgentWorkerDeps, options: AgentRunOptions = {}): Promise<AgentRunResult> {
   const started = Date.now(), traceId = id(16), rootId = id(8); const usage: AgentUsage = { steps: 0, inputTokens: 0, outputTokens: 0, durationMs: 0 }; const toolAudit: AgentToolAuditEntry[] = []; const spans: OtelSpan[] = [];
   const root: OtelSpan = { traceId, spanId: rootId, name: 'flows.agent.run', startTimeUnixNano: nowNano(), endTimeUnixNano: '', attributes: {} };
   const resolvedModel = typeof request?.model === 'string' && request.model.trim() ? request.model.trim() : (deps.provider.defaultModel?.trim() ?? '');
   const base = (): Record<string, string | number> => ({ 'gen_ai.system': deps.provider.system ?? 'unknown', 'gen_ai.request.model': resolvedModel, 'archway.org_id': typeof request?.orgId === 'string' ? request.orgId : '', 'archway.workflow_id': typeof request?.workflowId === 'string' ? request.workflowId : '', 'archway.node_id': typeof request?.nodeId === 'string' ? request.nodeId : '', 'archway.connect_profile_slug': typeof request?.connectProfileSlug === 'string' ? request.connectProfileSlug : '', 'archway.agent.steps': usage.steps });
   const child = (name: string, attributes: OtelSpan['attributes']): OtelSpan => ({ traceId, spanId: id(8), parentSpanId: rootId, name, startTimeUnixNano: nowNano(), endTimeUnixNano: '', attributes: sanitizeTelemetryAttributes({ ...base(), ...attributes }) });
   let timer: ReturnType<typeof setTimeout> | undefined; const controller = new AbortController();
+  const external = options.signal; const onExternalAbort = (): void => controller.abort();
+  if (external?.aborted) controller.abort(); else external?.addEventListener('abort', onExternalAbort, { once: true });
   try {
     const bad = () => { throw new AgentError('AGENT_MODEL_ERROR', 'Invalid agent request'); };
     if (!isObject(request) || typeof request.orgId !== 'string' || !/^[^\s\x00-\x1f\x7f]{1,128}$/.test(request.orgId) || typeof request.connectProfileSlug !== 'string' || !/^[a-z][a-z0-9_-]{1,62}$/.test(request.connectProfileSlug) || typeof request.instructions !== 'string' || !request.instructions.trim() || !Array.isArray(request.allowedTools) || request.allowedTools.length < 1 || request.allowedTools.length > 64 || request.allowedTools.some(n => typeof n !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(n)) || !validInt(request.maxSteps, 1, 25) || !validInt(request.timeoutMs, 100, 300_000) || !validInt(request.maxTotalTokens ?? 32_000, 1, 250_000) || !validInt(request.maxToolOutputBytes ?? 65_536, 1, 524_288) || (request.maxOutputTokens !== undefined && !validInt(request.maxOutputTokens, 1, 250_000)) || (request.temperature !== undefined && (typeof request.temperature !== 'number' || !Number.isFinite(request.temperature) || request.temperature < 0 || request.temperature > 2)) || (request.allowGovernedWrites !== undefined && typeof request.allowGovernedWrites !== 'boolean') || (request.preloadToolSchemas !== undefined && typeof request.preloadToolSchemas !== 'boolean') || (request.toolResultSecretPolicy !== undefined && !['redact', 'fail_closed'].includes(request.toolResultSecretPolicy)) || (request.model !== undefined && (typeof request.model !== 'string' || !request.model.trim())) || !resolvedModel) bad();
@@ -127,6 +130,7 @@ export async function runBoundedAgent(request: AgentRunRequest, deps: AgentWorke
     root.status = { code: 2, message: error.code }; root.attributes = sanitizeTelemetryAttributes({ 'error.type': error.code }); usage.durationMs = Date.now() - started; return { ok: false, code: error.code, message: sanitizeTelemetryString(error.message), usage, toolAudit, traceId };
   } finally {
     if (timer) clearTimeout(timer);
+    external?.removeEventListener('abort', onExternalAbort);
     root.endTimeUnixNano = nowNano(); root.attributes = sanitizeTelemetryAttributes({ ...root.attributes, ...base(), 'gen_ai.usage.input_tokens': usage.inputTokens, 'gen_ai.usage.output_tokens': usage.outputTokens });
     try {
       if (deps.otelExporter) {

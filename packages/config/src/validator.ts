@@ -1,17 +1,19 @@
 import { z } from 'zod';
 import { ALLOWED_SECRET_PREFIXES, isValidSecretRef, scanRawSecrets } from './secret-scanner.js';
 import { canonicalizeJson } from './canonical-json.js';
+import { matchesStaticType, validFormInputSchema } from './form-schema.js';
 import { validateFilterAst } from './filter.js';
 import { isWebhookProviderId } from './webhook-providers.js';
-import { parseKernelExpr, type KernelExprTerm, type ParsedKernelExpr } from './kernel-expr.js';
+import { isValidConnectSecretKey, validateWave4Contracts } from './wave4-contracts.js';
+import { parseKernelExpr, validateKernelFilter, type KernelExprTerm, type ParsedKernelExpr } from './kernel-expr.js';
 
 export interface FlowValidationFinding { readonly rule: string; readonly severity: 'error' | 'warning'; readonly path: string; readonly message: string }
 export interface FlowValidationResult { readonly ok: boolean; readonly findings: readonly FlowValidationFinding[] }
 export interface FlowValidatorPort { validateFlow(definition: unknown): FlowValidationResult }
 const id = z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/);
 const slug = z.string().regex(/^[a-z][a-z0-9-]{1,62}$/);
-const triggerTypes = ['connections_event', 'webhook', 'schedule', 'manual', 'subflow', 'mcp_tool', 'poll', 'form', 'chat'] as const;
-const nodeTypes = ['branch', 'switch', 'connect_tool', 'query', 'refresh_entity', 'approval', 'wait', 'hold_until', 'transform', 'http_request', 'for_each', 'parallel', 'merge', 'subflow', 'code', 'agent', 'cli', 'respond_to_webhook', 'stop_and_error', 'noop', 'split_out', 'aggregate', 'sort', 'limit', 'dedupe', 'compare_datasets'] as const;
+const triggerTypes = ['connections_event', 'webhook', 'schedule', 'manual', 'subflow', 'mcp_tool', 'poll', 'form', 'chat', 'email'] as const;
+const nodeTypes = ['branch', 'switch', 'connect_tool', 'query', 'refresh_entity', 'approval', 'wait', 'hold_until', 'transform', 'http_request', 'for_each', 'parallel', 'merge', 'subflow', 'code', 'agent', 'agent_loop', 'cli', 'respond_to_webhook', 'stop_and_error', 'noop', 'split_out', 'aggregate', 'sort', 'limit', 'dedupe', 'compare_datasets', 'file_transform'] as const;
 const record = z.record(z.unknown());
 export const flowDefinitionSchema = z.object({
   schema: z.literal('archway.flows.definition.v1'), slug, title: z.string().min(1).max(160),
@@ -128,71 +130,6 @@ function isForbiddenPollHeader(name: string): boolean {
   return FORBIDDEN_POLL_HEADERS.has(lower) || lower.startsWith('x-forwarded-') || lower.startsWith('cf-');
 }
 
-function hasForbiddenKeysRecursive(value: unknown, depth = 0): boolean {
-  if (depth > 64) return true;
-  if (Array.isArray(value)) return value.some(v => hasForbiddenKeysRecursive(v, depth + 1));
-  if (value && typeof value === 'object') {
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (k === '__proto__' || k === 'prototype' || k === 'constructor') return true;
-      if (hasForbiddenKeysRecursive(v, depth + 1)) return true;
-    }
-  }
-  return false;
-}
-
-const ALLOWED_FORM_SCHEMA_KEYS = new Set([
-  'type', 'properties', 'required', 'items', 'additionalProperties', 'description', 'title',
-  'enum', 'const', 'minLength', 'maxLength', 'minimum', 'maximum', 'minItems', 'maxItems',
-  'pattern', 'format', 'default', 'examples', '$schema',
-]);
-const ALLOWED_SCHEMA_TYPES = new Set(['null', 'boolean', 'object', 'array', 'number', 'integer', 'string']);
-const ALLOWED_SCHEMA_FORMATS = new Set(['date-time', 'uuid', 'uri']);
-
-function isBacktrackingSafePattern(pattern: string): boolean {
-  if (!pattern || pattern.length > 256 || /\\[1-9]|\(\?(?:[=!]|<[=!])/.test(pattern)) return false;
-  let inClass = false;
-  let escaped = false;
-  let unbounded = 0;
-  const groups: Array<{ complex: boolean }> = [];
-  let lastGroupComplex = false;
-  for (let i = 0; i < pattern.length; i++) {
-    const c = pattern[i]!;
-    if (escaped) { escaped = false; lastGroupComplex = false; continue; }
-    if (c === '\\') { escaped = true; continue; }
-    if (c === '[') { inClass = true; continue; }
-    if (c === ']' && inClass) { inClass = false; continue; }
-    if (inClass) continue;
-    if (c === '(') { groups.push({ complex: false }); lastGroupComplex = false; if (pattern.slice(i, i + 3) === '(?:') i += 2; continue; }
-    if (c === ')') { const g = groups.pop(); lastGroupComplex = g?.complex ?? true; if (g?.complex && groups.length) groups[groups.length - 1]!.complex = true; continue; }
-    if (c === '|') { if (groups.length) groups[groups.length - 1]!.complex = true; lastGroupComplex = false; continue; }
-    const braceMatch = c === '{' ? /^\{(\d+)(?:,(\d*))?\}/.exec(pattern.slice(i)) : null;
-    if (c === '*' || c === '+' || c === '?' || braceMatch) {
-      if (lastGroupComplex) return false;
-      if (groups.length) groups[groups.length - 1]!.complex = true;
-      if (c === '*' || c === '+' || (braceMatch && braceMatch[0].includes(',') && !braceMatch[2])) {
-        if (++unbounded > 1) return false;
-      }
-      if (braceMatch) i += braceMatch[0].length - 1;
-      lastGroupComplex = false;
-      continue;
-    }
-    lastGroupComplex = false;
-  }
-  return true;
-}
-
-function matchesStaticType(value: unknown, kind: string): boolean {
-  switch (kind) {
-    case 'object': return value !== null && typeof value === 'object' && !Array.isArray(value);
-    case 'array': return Array.isArray(value);
-    case 'string': return typeof value === 'string';
-    case 'boolean': return typeof value === 'boolean';
-    case 'null': return value === null;
-    case 'number': return typeof value === 'number' && Number.isFinite(value);
-    case 'integer': return typeof value === 'number' && Number.isSafeInteger(value) && !Object.is(value, -0);
-    default: return false;
-  }
-}
 
 function isRuntimeTemplateValue(value: unknown): boolean {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -268,85 +205,136 @@ function matchesStaticToolSchema(value: unknown, schema: unknown, depth = 0, all
   return true;
 }
 
-function valueSatisfiesLeafConstraints(value: unknown, rec: Record<string, unknown>, typeList: string[] | null): boolean {
-  if (typeList && !typeList.some(t => matchesStaticType(value, t))) return false;
-  if (typeof value === 'number') {
-    if (typeof rec.minimum === 'number' && value < rec.minimum) return false;
-    if (typeof rec.maximum === 'number' && value > rec.maximum) return false;
-  } else if (typeof value === 'string') {
-    const len = [...value].length;
-    if (typeof rec.minLength === 'number' && len < rec.minLength) return false;
-    if (typeof rec.maxLength === 'number' && len > rec.maxLength) return false;
-  } else if (Array.isArray(value)) {
-    if (typeof rec.minItems === 'number' && value.length < rec.minItems) return false;
-    if (typeof rec.maxItems === 'number' && value.length > rec.maxItems) return false;
-  }
-  return true;
+
+export const AGENT_LOOP_LIMITS = {
+  maxInstructionChars: 16_000,
+  maxTools: 32,
+  maxStopPhraseChars: 256,
+  maxTurns: [1, 25],
+  maxTokens: [512, 200_000],
+  timeoutMs: [1_000, 300_000],
+  maxToolOutputBytes: [1, 524_288],
+  temperature: [0, 2],
+} as const;
+const AGENT_LOOP_TOOL_NAME = /^[A-Za-z0-9_.-]{1,128}$/;
+const AGENT_LOOP_SCHEMA_HASH = /^sha256:[0-9a-f]{64}$/;
+const AGENT_LOOP_WARRANT_REF = /^steps\.([a-z_][a-z0-9_]{0,62})\.output\.warrant$/;
+export interface AgentLoopIssue { readonly field: string; readonly message: string }
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function validFormInputSchema(schema: unknown, depth = 0): boolean {
-  if (depth > 32 || !schema || typeof schema !== 'object' || Array.isArray(schema)) return false;
-  const rec = schema as Record<string, unknown>;
-  for (const key of Object.keys(rec)) {
-    if (key === '__proto__' || key === 'prototype' || key === 'constructor' || !ALLOWED_FORM_SCHEMA_KEYS.has(key)) return false;
+function kernelExprSource(value: unknown): string | null {
+  if (!isPlainRecord(value)) return null;
+  const keys = Object.keys(value);
+  return keys.length === 1 && keys[0] === '$expr' && typeof value.$expr === 'string' ? value.$expr : null;
+}
+
+function agentLoopText(value: unknown, maxChars: number): boolean {
+  if (typeof value === 'string') return value.trim().length > 0 && [...value].length <= maxChars;
+  return kernelExprSource(value) !== null;
+}
+
+function agentLoopExprsParse(value: unknown, depth = 0): boolean {
+  if (depth > 64) return false;
+  if (Array.isArray(value)) return value.every(child => agentLoopExprsParse(child, depth + 1));
+  if (!isPlainRecord(value)) return true;
+  if (Object.hasOwn(value, '$expr')) {
+    const source = kernelExprSource(value);
+    if (source === null) return false;
+    try { parseKernelExpr(source); } catch { return false; }
   }
-  if (depth === 0) {
-    if (rec.type !== 'object') return false;
-    const hasProps = Boolean(rec.properties && typeof rec.properties === 'object' && !Array.isArray(rec.properties) && Object.keys(rec.properties as Record<string, unknown>).length > 0);
-    const closed = rec.additionalProperties === false;
-    if (!hasProps && !closed) return false;
+  return Object.entries(value).every(([key, child]) => key === '$expr' || agentLoopExprsParse(child, depth + 1));
+}
+
+function agentLoopDynamicKey(value: unknown): boolean {
+  const source = kernelExprSource(value);
+  if (source === null) return false;
+  try {
+    return parseKernelExpr(source).paths.some(path => path[0] === 'trigger' || path[0] === 'steps' || path[0] === 'loop');
+  } catch {
+    return false;
   }
-  if (rec.type !== undefined) {
-    const types = Array.isArray(rec.type) ? rec.type : [rec.type];
-    if (!types.length || types.some(t => typeof t !== 'string' || !ALLOWED_SCHEMA_TYPES.has(t)) || new Set(types).size !== types.length) return false;
+}
+
+export type ApprovalNodes = ReadonlyMap<string, Record<string, unknown>>;
+
+function warrantRefApproval(value: unknown, approvals: ApprovalNodes): Record<string, unknown> | undefined {
+  const step = AGENT_LOOP_WARRANT_REF.exec(kernelExprSource(value) ?? '')?.[1];
+  return step === undefined ? undefined : approvals.get(step);
+}
+
+function warrantBindingConflict(tool: string, warrant: Record<string, unknown>, approvals: ApprovalNodes): boolean {
+  const approval = warrantRefApproval(warrant.warrantRef, approvals);
+  if (approval === undefined) return false;
+  const governedTool = approval.governedTool;
+  const governedSchemaHash = approval.governedSchemaHash;
+  return (typeof governedTool === 'string' && governedTool !== tool)
+    || (typeof governedSchemaHash === 'string' && governedSchemaHash !== warrant.schemaHash);
+}
+
+export function agentLoopIssues(node: Record<string, unknown>, approvals: ApprovalNodes = new Map()): AgentLoopIssue[] {
+  const issues: AgentLoopIssue[] = [];
+  const reject = (field: string, message: string): void => { issues.push({ field, message }); };
+  if (!agentLoopText(node.instructions, AGENT_LOOP_LIMITS.maxInstructionChars)) {
+    reject('instructions', 'Expected non-empty instructions of at most 16000 characters or one $expr.');
   }
-  for (const k of ['description', 'title', 'format', '$schema']) {
-    if (rec[k] !== undefined && typeof rec[k] !== 'string') return false;
+  const names = Array.isArray(node.allowedTools) ? node.allowedTools : [];
+  const tools = new Set(names.filter((name): name is string => typeof name === 'string' && AGENT_LOOP_TOOL_NAME.test(name)));
+  const toolsValid = names.length >= 1 && names.length <= AGENT_LOOP_LIMITS.maxTools && tools.size === names.length;
+  if (!toolsValid) reject('allowedTools', 'Expected 1 to 32 unique Connect tool names.');
+  const bounds = [
+    ['maxTurns', AGENT_LOOP_LIMITS.maxTurns, 'Expected an integer turn bound from 1 to 25.'],
+    ['maxTokens', AGENT_LOOP_LIMITS.maxTokens, 'Expected an integer token budget from 512 to 200000.'],
+    ['timeoutMs', AGENT_LOOP_LIMITS.timeoutMs, 'Expected an integer timeout from 1000 to 300000 milliseconds.'],
+  ] as const;
+  for (const [field, [min, max], message] of bounds) {
+    const bound = node[field];
+    if (typeof bound !== 'number' || !Number.isSafeInteger(bound) || bound < min || bound > max) reject(field, message);
   }
-  if (rec.format !== undefined && !ALLOWED_SCHEMA_FORMATS.has(rec.format as string)) return false;
-  if (rec.pattern !== undefined) {
-    if (typeof rec.pattern !== 'string' || !isBacktrackingSafePattern(rec.pattern)) return false;
-    try { new RegExp(rec.pattern, 'u'); } catch { return false; }
+  const [minOutput, maxOutput] = AGENT_LOOP_LIMITS.maxToolOutputBytes;
+  if (node.maxToolOutputBytes !== undefined
+    && (typeof node.maxToolOutputBytes !== 'number' || !Number.isSafeInteger(node.maxToolOutputBytes)
+      || node.maxToolOutputBytes < minOutput || node.maxToolOutputBytes > maxOutput)) {
+    reject('maxToolOutputBytes', 'Expected an integer tool output limit from 1 to 524288 bytes.');
   }
-  for (const k of ['minLength', 'maxLength', 'minItems', 'maxItems']) {
-    if (rec[k] !== undefined && (typeof rec[k] !== 'number' || !Number.isSafeInteger(rec[k]) || (rec[k] as number) < 0)) return false;
+  const [minTemperature, maxTemperature] = AGENT_LOOP_LIMITS.temperature;
+  if (node.temperature !== undefined
+    && (typeof node.temperature !== 'number' || !Number.isFinite(node.temperature)
+      || node.temperature < minTemperature || node.temperature > maxTemperature)) {
+    reject('temperature', 'Expected a finite temperature from 0 to 2.');
   }
-  for (const k of ['minimum', 'maximum']) {
-    if (rec[k] !== undefined && (typeof rec[k] !== 'number' || !Number.isSafeInteger(rec[k]))) return false;
-  }
-  for (const [lo, hi] of [['minimum', 'maximum'], ['minLength', 'maxLength'], ['minItems', 'maxItems']] as const) {
-    if (typeof rec[lo] === 'number' && typeof rec[hi] === 'number' && (rec[lo] as number) > (rec[hi] as number)) return false;
-  }
-  const typeList = rec.type === undefined ? null : (Array.isArray(rec.type) ? rec.type : [rec.type]) as string[];
-  if (rec.enum !== undefined) {
-    if (!Array.isArray(rec.enum) || rec.enum.length === 0 || rec.enum.length > 100) return false;
-    if (rec.enum.some(v => !valueSatisfiesLeafConstraints(v, rec, typeList))) return false;
-  }
-  if (Object.hasOwn(rec, 'const')) {
-    if (!valueSatisfiesLeafConstraints(rec.const, rec, typeList)) return false;
-    if (Array.isArray(rec.enum)) {
-      const same = (a: unknown, b: unknown): boolean => {
-        try { return canonicalizeJson(a) === canonicalizeJson(b); } catch { return Object.is(a, b); }
-      };
-      if (!rec.enum.some(v => same(v, rec.const))) return false;
+  const policy = node.mutationPolicy;
+  if (policy === undefined || policy === 'read_only') {
+    if (node.warrants !== undefined) reject('warrants', 'Warrants are only accepted with mutationPolicy warrant_required.');
+    if (node.sideEffects !== undefined && node.sideEffects !== 'none') reject('sideEffects', 'A read_only agent loop must declare sideEffects none.');
+  } else if (policy === 'warrant_required') {
+    const warrants = isPlainRecord(node.warrants) ? Object.entries(node.warrants) : [];
+    const warrantsValid = warrants.length > 0 && warrants.every(([tool, warrant]) =>
+      toolsValid && tools.has(tool) && isPlainRecord(warrant) && Object.keys(warrant).length === 2 &&
+      warrantRefApproval(warrant.warrantRef, approvals) !== undefined &&
+      typeof warrant.schemaHash === 'string' && AGENT_LOOP_SCHEMA_HASH.test(warrant.schemaHash));
+    if (!warrantsValid) reject('warrants', 'Expected an approval warrantRef such as steps.<approvalId>.output.warrant and a pinned sha256 schemaHash for each warranted allowed tool.');
+    else if (warrants.some(([tool, warrant]) => warrantBindingConflict(tool, warrant as Record<string, unknown>, approvals))) {
+      reject('warrants', 'Warranted tool and schemaHash must match the approval governedTool and governedSchemaHash it references.');
     }
+    if (node.sideEffects !== 'non_idempotent') reject('sideEffects', 'A warrant_required agent loop must declare sideEffects non_idempotent.');
+    if (!agentLoopDynamicKey(node.idempotencyKey)) reject('idempotencyKey', 'A warrant_required agent loop requires a dynamic $expr idempotencyKey.');
+  } else {
+    reject('mutationPolicy', 'Expected read_only or warrant_required.');
   }
-  if (rec.required !== undefined) {
-    if (!Array.isArray(rec.required) || rec.required.some(k => typeof k !== 'string' || k === '__proto__' || k === 'prototype' || k === 'constructor') || new Set(rec.required).size !== rec.required.length) return false;
-    if (rec.additionalProperties === false) {
-      const props = rec.properties && typeof rec.properties === 'object' && !Array.isArray(rec.properties) ? (rec.properties as Record<string, unknown>) : null;
-      if (rec.required.some(k => !props || !Object.hasOwn(props, k as string))) return false;
-    }
+  if (node.outputSchema !== undefined && !validFormInputSchema(node.outputSchema, 0)) {
+    reject('outputSchema', 'Expected an object schema in the safe Connect JSON Schema subset.');
   }
-  if (rec.properties !== undefined) {
-    if (!rec.properties || typeof rec.properties !== 'object' || Array.isArray(rec.properties)) return false;
-    for (const [k, v] of Object.entries(rec.properties as Record<string, unknown>)) {
-      if (k === '__proto__' || k === 'prototype' || k === 'constructor' || !validFormInputSchema(v, depth + 1)) return false;
-    }
+  const stop = node.stopCondition;
+  if (typeof stop === 'string') {
+    if (stop.trim().length === 0 || [...stop].length > AGENT_LOOP_LIMITS.maxStopPhraseChars) reject('stopCondition', 'Expected a stop phrase of 1 to 256 characters or a filter.');
+  } else if (stop !== undefined && !validateKernelFilter(stop).ok) {
+    reject('stopCondition', 'Expected a stop phrase of 1 to 256 characters or a filter.');
   }
-  if (rec.items !== undefined && !validFormInputSchema(rec.items, depth + 1)) return false;
-  if (rec.additionalProperties !== undefined && typeof rec.additionalProperties !== 'boolean' && !validFormInputSchema(rec.additionalProperties, depth + 1)) return false;
-  return depth > 0 || !hasForbiddenKeysRecursive(schema, 0);
+  if (!agentLoopExprsParse(node)) reject('$expr', 'Expected valid expression strings.');
+  return issues;
 }
 
 function validTransformSpec(spec: unknown): boolean {
@@ -879,6 +867,7 @@ export class PureTsFlowValidator implements FlowValidatorPort {
       for (const issue of parsed.error.issues) add('R01_GRAPH_IDS_AND_PORTS', '$.' + issue.path.join('.'), issue.message);
       return { ok: false, findings };
     }
+    for (const f of validateWave4Contracts(definition)) add(f.rule, f.path, f.message);
     const original = parsed.data;
     const expandedNodes = [...original.nodes];
     const expandedEdges = [...original.edges];
@@ -888,7 +877,7 @@ export class PureTsFlowValidator implements FlowValidatorPort {
     let graphSizeExceeded = !legacyCompat && expandedNodes.length > 200;
     const expandBody = (node: typeof original.nodes[number], path: string): void => {
       if (graphSizeExceeded || node.type !== 'for_each' || node.body === undefined) return;
-      let children: unknown[]; let rawEdges: unknown[]; let entry: unknown;
+      let children: unknown[]; let rawEdges: unknown[]; let entry: unknown; let explicitEdges = false;
       if (Array.isArray(node.body)) {
         children = node.body;
         if (!legacyCompat && expandedNodes.length + children.length > 200) {
@@ -923,6 +912,7 @@ export class PureTsFlowValidator implements FlowValidatorPort {
           }
         } else {
           rawEdges = body.edges;
+          explicitEdges = true;
         }
         entry = body.entry === undefined ? (children[0] as { id?: unknown } | undefined)?.id : body.entry;
       } else { add('R01_GRAPH_IDS_AND_PORTS', path, 'Invalid inline loop body'); return; }
@@ -933,6 +923,13 @@ export class PureTsFlowValidator implements FlowValidatorPort {
         childIds.add(parsedChild.data.id);
         return parsedChild.data;
       });
+      if (!explicitEdges && childrenParsed.some(child => child?.type === 'agent_loop')) {
+        for (const [i, child] of childrenParsed.entries()) {
+          if (child?.type === 'approval') {
+            add('INVALID_APPROVAL_SCOPE', Array.isArray(node.body) ? `${path}.${i}` : `${path}.nodes.${i}`, 'An approval inside a for_each body requires an explicit graph-form body whose edges route its approved port to each governed step.');
+          }
+        }
+      }
       if (children.length && (typeof entry !== 'string' || !childIds.has(entry))) add('R01_GRAPH_IDS_AND_PORTS', path, 'Invalid inline entry');
       else if (typeof entry === 'string') expandedEdges.push({ from: node.id, port: 'item', to: entry });
       for (const [i, edge] of rawEdges.entries()) {
@@ -1130,14 +1127,6 @@ export class PureTsFlowValidator implements FlowValidatorPort {
     };
     const isSafeIntInRange = (v: unknown, min: number, max: number): boolean =>
       typeof v === 'number' && Number.isSafeInteger(v) && !Object.is(v, -0) && v >= min && v <= max;
-    const isValidConnectSecretKey = (key: string): boolean =>
-      key.length >= 1 &&
-      key.length <= 128 &&
-      /^[A-Za-z][A-Za-z0-9._/-]{0,127}$/.test(key) &&
-      !key.includes('..') &&
-      !key.startsWith('/') &&
-      !key.endsWith('/') &&
-      !key.includes('//');
     const activeToolSchemas =
       this.options.toolSchemasByProfile !== undefined
         ? (this.options.toolSchemasByProfile.get(flow.tenant.connectProfileSlug) ??
@@ -1806,13 +1795,22 @@ export class PureTsFlowValidator implements FlowValidatorPort {
         }
       }
       const isLiteralReadOnlyHttp = typeof n.method === 'string' && /^(?:GET|HEAD|OPTIONS)$/i.test(n.method);
+      const warrantedAgentLoop = n.type === 'agent_loop' && n.mutationPolicy === 'warrant_required';
+      const loopScopedWriteSubject =
+        n.type === 'http_request' && !legacyHttpCompat
+          ? 'Non-idempotent HTTP write'
+          : warrantedAgentLoop
+            ? 'Warranted agent loop mutation'
+            : null;
+      const isBlobPut = n.type === 'file_transform' && n.operation === 'blob_put';
       const nodeNeedsDynamicKey =
         n.sideEffects === 'non_idempotent' ||
         n.type === 'cli' ||
+        isBlobPut ||
         (n.type === 'http_request' &&
           !isLiteralReadOnlyHttp &&
           !(n.sideEffects === 'idempotent' && typeof n.method === 'string' && /^(?:PUT|DELETE)$/i.test(n.method)));
-      if (this.options.strict && !legacyHttpCompat && nodeNeedsDynamicKey) {
+      if (((this.options.strict && !legacyHttpCompat) || warrantedAgentLoop) && nodeNeedsDynamicKey) {
         const keyObj = n.idempotencyKey;
         if (keyObj === undefined) {
           add(
@@ -1834,7 +1832,7 @@ export class PureTsFlowValidator implements FlowValidatorPort {
           }
           if (!dynamicExpr || !parsedKey) {
             add('INVALID_IDEMPOTENCY_KEY', path, 'Expected an idempotencyKey $expr using trigger, steps, or loop data.');
-          } else if (n.type === 'http_request' && !legacyHttpCompat) {
+          } else if (loopScopedWriteSubject !== null) {
             const nodeLiteralOnly = [...(literalOnlyLoopPathsByNodeId.get(n.id)?.values() ?? [])];
             const nodeOuterIndependent = outerIndependentLoopByNodeId.get(n.id) === true;
             const callerLiteralOnly = callerLoop?.literalOnlyTriggerPaths ?? [];
@@ -1848,7 +1846,7 @@ export class PureTsFlowValidator implements FlowValidatorPort {
               add(
                 'AMBIGUOUS_LOOP_SCOPE',
                 `${path}.idempotencyKey`,
-                'Non-idempotent HTTP write cannot be shared across both loop-item and post-loop/non-loop paths; split into separate nodes.',
+                `${loopScopedWriteSubject} cannot be shared across both loop-item and post-loop/non-loop paths; split into separate nodes.`,
               );
             } else if (callerLoop) {
               const callerPaths =
@@ -1859,8 +1857,8 @@ export class PureTsFlowValidator implements FlowValidatorPort {
                     callerLoop.depth >= 2 ? 'NESTED_LOOP_IDEMPOTENCY_KEY' : 'LOOP_INVARIANT_IDEMPOTENCY_KEY',
                     `${path}.idempotencyKey`,
                     callerLoop.depth >= 2
-                      ? "Non-idempotent HTTP write in a subflow invoked from nested loops must include a per-item trigger input bound by the caller (such as concat(trigger.itemId, ':', 'write'))."
-                      : "Non-idempotent HTTP write in a subflow invoked inside a loop must include a loop-varying trigger input bound by the caller (such as concat(trigger.itemId, ':', 'write')).",
+                      ? `${loopScopedWriteSubject} in a subflow invoked from nested loops must include a per-item trigger input bound by the caller (such as concat(trigger.itemId, ':', 'write')).`
+                      : `${loopScopedWriteSubject} in a subflow invoked inside a loop must include a loop-varying trigger input bound by the caller (such as concat(trigger.itemId, ':', 'write')).`,
                   );
                 }
               } else {
@@ -1874,7 +1872,7 @@ export class PureTsFlowValidator implements FlowValidatorPort {
                   add(
                     'NESTED_LOOP_IDEMPOTENCY_KEY',
                     `${path}.idempotencyKey`,
-                    "Non-idempotent HTTP write inside nested loop/subflow scopes must include a globally unique per-item field (such as concat(trigger.event_id, ':', loop.item.id)) or both a caller loop-varying input and loop.index.",
+                    `${loopScopedWriteSubject} inside nested loop/subflow scopes must include a globally unique per-item field (such as concat(trigger.event_id, ':', loop.item.id)) or both a caller loop-varying input and loop.index.`,
                   );
                 }
               }
@@ -1884,7 +1882,7 @@ export class PureTsFlowValidator implements FlowValidatorPort {
                 add(
                   'LOOP_INVARIANT_IDEMPOTENCY_KEY',
                   `${path}.idempotencyKey`,
-                  "Non-idempotent HTTP write inside a for_each loop must include per-item identity (such as concat(trigger.event_id, ':', loop.item.id) or concat(trigger.event_id, ':', loop.index)) in idempotencyKey.",
+                  `${loopScopedWriteSubject} inside a for_each loop must include per-item identity (such as concat(trigger.event_id, ':', loop.item.id) or concat(trigger.event_id, ':', loop.index)) in idempotencyKey.`,
                 );
               }
             } else if (
@@ -1895,12 +1893,12 @@ export class PureTsFlowValidator implements FlowValidatorPort {
               add(
                 'NESTED_LOOP_IDEMPOTENCY_KEY',
                 `${path}.idempotencyKey`,
-                "Non-idempotent HTTP write inside nested for_each loops must include a globally unique per-item field (such as concat(trigger.event_id, ':', loop.item.id)) because inner loop.index resets per outer iteration.",
+                `${loopScopedWriteSubject} inside nested for_each loops must include a globally unique per-item field (such as concat(trigger.event_id, ':', loop.item.id)) because inner loop.index resets per outer iteration.`,
               );
             }
           }
         }
-      } else if (n.sideEffects === 'non_idempotent' && !(typeof n.idempotencyKey === 'string' && n.idempotencyKey.trim()) && !(suppliedKeyIsExprObj && ((n.idempotencyKey as Record<string, unknown>).$expr as string).trim())) {
+      } else if ((n.sideEffects === 'non_idempotent' || isBlobPut) && !(typeof n.idempotencyKey === 'string' && n.idempotencyKey.trim()) && !(suppliedKeyIsExprObj && ((n.idempotencyKey as Record<string, unknown>).$expr as string).trim())) {
         add('R05_NON_IDEMPOTENT_KEY', path, 'Non-idempotent node requires idempotencyKey');
       }
       if ((n.type === 'query' || n.type === 'refresh_entity') && ((n.sideEffects !== undefined && n.sideEffects !== 'none') || typeof n.tool !== 'string' || !n.tool.trim() || typeof n.schemaHash !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(n.schemaHash) || ['args', 'params', 'query', 'input'].filter(key => n[key] !== undefined).length > 1)) add('R06_CONNECT_TOOL_SCHEMA_PIN', path, 'Read-only tool requires a tool name, schema pin, and at most one argument source');
@@ -2088,6 +2086,13 @@ export class PureTsFlowValidator implements FlowValidatorPort {
         }
       }
       if (n.type === 'agent' && (!Array.isArray(n.allowedTools) || n.allowedTools.length === 0 || n.allowedTools.some(t => typeof t !== 'string' || !t.trim()) || typeof n.maxSteps !== 'number' || !Number.isFinite(n.maxSteps) || n.maxSteps <= 0 || typeof (n.timeoutMs ?? n.timeout) !== 'number' || !Number.isFinite(n.timeoutMs ?? n.timeout) || Number(n.timeoutMs ?? n.timeout) <= 0 || !n.outputSchema || typeof n.outputSchema !== 'object' || Array.isArray(n.outputSchema))) add('R08_AGENT_BOUNDS', path, 'Agent requires tool, step, timeout and output bounds');
+      if (n.type === 'agent_loop') {
+        const loopScope = possibleLoopBindings.get(n.id) ?? new Set<string>();
+        const inScope = flow.nodes.filter(candidate =>
+          candidate.type === 'approval' && setsEqual(possibleLoopBindings.get(candidate.id) ?? new Set<string>(), loopScope));
+        const approvals: ApprovalNodes = new Map(inScope.map(candidate => [candidate.id, candidate as Record<string, unknown>]));
+        for (const issue of agentLoopIssues(n, approvals)) add('R08_AGENT_LOOP_BOUNDS', `${path}.${issue.field}`, issue.message);
+      }
       if (n.type === 'cli' && (typeof n.runnerQueue !== 'string' || !/^flows-runner-[a-z0-9-]+$/.test(n.runnerQueue) || n.risk !== 'high')) add('R09_CLI_ISOLATION', path, 'CLI requires an isolated runner and high risk');
     }
     for (const start of flow.nodes.filter(n => n.type === 'wait' || n.type === 'hold_until')) {

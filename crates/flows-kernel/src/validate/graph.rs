@@ -583,8 +583,7 @@ impl<'a> Checker<'a> {
                 Some(&node.kind),
                 self.report,
             );
-            if !self.options.allow_legacy_http
-                && matches!(node.kind, NodeKind::HttpRequest { .. })
+            if let Some(subject) = loop_scoped_write_subject(node, self.options)
                 && needs_idempotency_key(node)
                 && let Some(ExprOrString::Expr(key)) = &node.idempotency_key
                 && let Ok(parsed) = expr::parse_expr(&key.source)
@@ -608,7 +607,7 @@ impl<'a> Checker<'a> {
                         "AMBIGUOUS_LOOP_SCOPE",
                         &format!("{path}.idempotencyKey"),
                         Some(&node.id),
-                        "Non-idempotent HTTP write cannot be shared across both loop-item and post-loop/non-loop paths; split into separate nodes.",
+                        &format!("{subject} cannot be shared across both loop-item and post-loop/non-loop paths; split into separate nodes."),
                     );
                 } else if let Some(caller) = self.caller_loop {
                     let caller_paths = if caller.depth >= 2 {
@@ -621,19 +620,23 @@ impl<'a> Checker<'a> {
                             let (code, msg) = if caller.depth >= 2 {
                                 (
                                     "NESTED_LOOP_IDEMPOTENCY_KEY",
-                                    "Non-idempotent HTTP write in a subflow invoked from nested loops must include a per-item trigger input bound by the caller (such as concat(trigger.itemId, ':', 'write')).",
+                                    format!(
+                                        "{subject} in a subflow invoked from nested loops must include a per-item trigger input bound by the caller (such as concat(trigger.itemId, ':', 'write'))."
+                                    ),
                                 )
                             } else {
                                 (
                                     "LOOP_INVARIANT_IDEMPOTENCY_KEY",
-                                    "Non-idempotent HTTP write in a subflow invoked inside a loop must include a loop-varying trigger input bound by the caller (such as concat(trigger.itemId, ':', 'write')).",
+                                    format!(
+                                        "{subject} in a subflow invoked inside a loop must include a loop-varying trigger input bound by the caller (such as concat(trigger.itemId, ':', 'write'))."
+                                    ),
                                 )
                             };
                             self.report.error(
                                 code,
                                 &format!("{path}.idempotencyKey"),
                                 Some(&node.id),
-                                msg,
+                                &msg,
                             );
                         }
                     } else {
@@ -647,7 +650,7 @@ impl<'a> Checker<'a> {
                                 "NESTED_LOOP_IDEMPOTENCY_KEY",
                                 &format!("{path}.idempotencyKey"),
                                 Some(&node.id),
-                                "Non-idempotent HTTP write inside nested loop/subflow scopes must include a globally unique per-item field (such as concat(trigger.event_id, ':', loop.item.id)) or both a caller loop-varying input and loop.index.",
+                                &format!("{subject} inside nested loop/subflow scopes must include a globally unique per-item field (such as concat(trigger.event_id, ':', loop.item.id)) or both a caller loop-varying input and loop.index."),
                             );
                         }
                     }
@@ -657,7 +660,7 @@ impl<'a> Checker<'a> {
                             "LOOP_INVARIANT_IDEMPOTENCY_KEY",
                             &format!("{path}.idempotencyKey"),
                             Some(&node.id),
-                            "Non-idempotent HTTP write inside a for_each loop must include per-item identity (such as concat(trigger.event_id, ':', loop.item.id) or concat(trigger.event_id, ':', loop.index)) in idempotencyKey.",
+                            &format!("{subject} inside a for_each loop must include per-item identity (such as concat(trigger.event_id, ':', loop.item.id) or concat(trigger.event_id, ':', loop.index)) in idempotencyKey."),
                         );
                     }
                 } else if local_loop_depth >= 2
@@ -668,7 +671,7 @@ impl<'a> Checker<'a> {
                         "NESTED_LOOP_IDEMPOTENCY_KEY",
                         &format!("{path}.idempotencyKey"),
                         Some(&node.id),
-                        "Non-idempotent HTTP write inside nested for_each loops must include a globally unique per-item field (such as concat(trigger.event_id, ':', loop.item.id)) because inner loop.index resets per outer iteration.",
+                        &format!("{subject} inside nested for_each loops must include a globally unique per-item field (such as concat(trigger.event_id, ':', loop.item.id)) because inner loop.index resets per outer iteration."),
                     );
                 }
             }
