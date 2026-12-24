@@ -212,32 +212,6 @@ pub struct Proposal {
     pub spec: Value,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct ProposalV2 {
-    pub org_id: String,
-    pub flow_slug: String,
-    pub connect_profile_slug: String,
-    pub node_id: String,
-    pub idempotency_key: String,
-    pub spec: Value,
-}
-
-pub const APPROVAL_EXEC_DEDUPE_SCOPE: &str = "approval_exec";
-pub const APPROVAL_EXEC_LEASE_TTL_SEC: u64 = 60;
-const MAX_APPROVAL_EXEC_LEASE_TTL_SEC: u64 = 3600;
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ClaimApprovalExecutionInput {
-    pub org_id: String,
-    pub action_id: String,
-    pub ttl_sec: u64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ClaimApprovalExecutionOutput {
-    pub claimed: bool,
-}
-
 #[derive(Serialize, Deserialize)]
 pub struct ActionState {
     pub status: String,
@@ -625,50 +599,6 @@ fn is_read_only_connect_call(call: &ToolCall) -> bool {
         )
 }
 
-const MAX_APPROVAL_IDEMPOTENCY_KEY_BYTES: usize = 256;
-
-pub(crate) fn approval_idempotency_key_v2(input: &ProposalV2) -> Result<String, ActivityError> {
-    if input.org_id.trim().is_empty()
-        || input.flow_slug.trim().is_empty()
-        || input.connect_profile_slug.trim().is_empty()
-        || input.node_id.trim().is_empty()
-        || input.idempotency_key.trim().is_empty()
-        || input.idempotency_key.len() > MAX_APPROVAL_IDEMPOTENCY_KEY_BYTES
-        || input.idempotency_key.bytes().any(|b| b < 0x20 || b == 0x7f)
-    {
-        return Err(failure("INVALID_IDEMPOTENCY_KEY", true));
-    }
-    let digest = canonical_digest(
-        "archway.approval.idempotency.v1",
-        &json!({
-            "orgId": input.org_id,
-            "flowSlug": input.flow_slug,
-            "connectProfileSlug": input.connect_profile_slug,
-            "nodeId": input.node_id,
-            "key": input.idempotency_key,
-        }),
-    )
-    .map_err(|_| failure("INVALID_IDEMPOTENCY_KEY", true))?;
-    Ok(format!("appr_{digest}"))
-}
-
-pub(crate) fn approval_exec_claim_key_hash(
-    org_id: &str,
-    action_id: &str,
-) -> Result<String, ActivityError> {
-    if org_id.trim().is_empty() || action_id.trim().is_empty() {
-        return Err(failure("INVALID_ARGS", true));
-    }
-    canonical_digest(
-        "archway.approval.exec_claim.v1",
-        &json!({
-            "orgId": org_id,
-            "actionId": action_id,
-        }),
-    )
-    .map_err(|_| failure("INVALID_ARGS", true))
-}
-
 fn http_connector_key(url: &str) -> String {
     let parsed = reqwest::Url::parse(url).ok();
     let host = parsed
@@ -732,89 +662,6 @@ impl FlowActivities {
         )
         .await
         .map_err(data_error)
-    }
-
-    async fn submit_proposal(
-        &self,
-        org_id: &str,
-        key: &str,
-        spec: Value,
-    ) -> Result<ActionState, ActivityError> {
-        let digest = canonical_digest(
-            "action_ledger.action_payload.v1",
-            &json!({
-                "action": spec["action"], "target": spec["target"], "input": spec["input"],
-                "amountCents": spec["amountCents"], "currency": spec["currency"]
-            }),
-        )
-        .map_err(|_| failure("INVALID_ARGS", true))?;
-        let res = self
-            .ledger
-            .propose_action(&spec, key)
-            .await
-            .map_err(ledger_error)?;
-        if res.action.org_id != org_id
-            || res.action.payload_sha256 != digest
-            || res.action.action != spec["action"]
-        {
-            return Err(failure("ACTION_MISMATCH", true));
-        }
-        ActionState::from_snapshot(res.action, res.warrant, Some(res.receipt.id))
-    }
-
-    async fn run_propose_action(
-        &self,
-        workflow_id: &str,
-        input: Proposal,
-    ) -> Result<ActionState, ActivityError> {
-        let key = format!("{workflow_id}:{}", input.node_id);
-        self.submit_proposal(&input.org_id, &key, input.spec).await
-    }
-
-    async fn run_propose_action_v2(&self, input: ProposalV2) -> Result<ActionState, ActivityError> {
-        let key = approval_idempotency_key_v2(&input)?;
-        self.submit_proposal(&input.org_id, &key, input.spec).await
-    }
-
-    async fn run_claim_approval_execution(
-        &self,
-        workflow_id: &str,
-        run_id: &str,
-        activity_id: &str,
-        input: ClaimApprovalExecutionInput,
-    ) -> Result<ClaimApprovalExecutionOutput, ActivityError> {
-        if workflow_id.trim().is_empty()
-            || run_id.trim().is_empty()
-            || activity_id.trim().is_empty()
-            || input.ttl_sec == 0
-            || input.ttl_sec > MAX_APPROVAL_EXEC_LEASE_TTL_SEC
-        {
-            return Err(failure("INVALID_ARGS", true));
-        }
-        let key_hash = approval_exec_claim_key_hash(&input.org_id, &input.action_id)?;
-        let owner_id = canonical_digest(
-            "archway.approval.exec_owner.v1",
-            &json!({
-                "workflowId": workflow_id,
-                "runId": run_id,
-                "activityId": activity_id,
-            }),
-        )
-        .map_err(|_| failure("INVALID_ARGS", true))?;
-        let decision = self
-            .dedupe_store
-            .check_and_mark_owned(
-                &input.org_id,
-                APPROVAL_EXEC_DEDUPE_SCOPE,
-                &key_hash,
-                input.ttl_sec,
-                &owner_id,
-            )
-            .await
-            .map_err(data_error)?;
-        Ok(ClaimApprovalExecutionOutput {
-            claimed: decision == flows_data::DedupeDecision::Unique,
-        })
     }
 }
 
@@ -1172,35 +1019,28 @@ impl FlowActivities {
             .workflow_id
             .as_deref()
             .ok_or_else(|| failure("INVALID_ARGS", true))?;
-        self.run_propose_action(workflow_id, input).await
-    }
-
-    #[activity(name = "ledger.propose_action_v2")]
-    pub async fn propose_action_v2(
-        self: Arc<Self>,
-        _ctx: ActivityContext,
-        input: ProposalV2,
-    ) -> Result<ActionState, ActivityError> {
-        self.run_propose_action_v2(input).await
-    }
-
-    #[activity(name = "approval.claim_execution")]
-    pub async fn claim_approval_execution(
-        self: Arc<Self>,
-        ctx: ActivityContext,
-        input: ClaimApprovalExecutionInput,
-    ) -> Result<ClaimApprovalExecutionOutput, ActivityError> {
-        let info = ctx.info();
-        let workflow_id = info
-            .workflow_id
-            .as_deref()
-            .ok_or_else(|| failure("INVALID_ARGS", true))?;
-        let run_id = info
-            .workflow_run_id
-            .as_deref()
-            .ok_or_else(|| failure("INVALID_ARGS", true))?;
-        self.run_claim_approval_execution(workflow_id, run_id, &info.activity_id, input)
+        let key = format!("{workflow_id}:{}", input.node_id);
+        let spec = input.spec;
+        let digest = canonical_digest(
+            "action_ledger.action_payload.v1",
+            &json!({
+                "action": spec["action"], "target": spec["target"], "input": spec["input"],
+                "amountCents": spec["amountCents"], "currency": spec["currency"]
+            }),
+        )
+        .map_err(|_| failure("INVALID_ARGS", true))?;
+        let res = self
+            .ledger
+            .propose_action(&spec, &key)
             .await
+            .map_err(ledger_error)?;
+        if res.action.org_id != input.org_id
+            || res.action.payload_sha256 != digest
+            || res.action.action != spec["action"]
+        {
+            return Err(failure("ACTION_MISMATCH", true));
+        }
+        ActionState::from_snapshot(res.action, res.warrant, Some(res.receipt.id))
     }
 
     #[activity(name = "ledger.poll_action")]

@@ -748,33 +748,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         skippedWrite = !readOnly;
         if (!hasPin) output = readOnly ? options.onReadOnlyTool ? (executedReadOnlyHooks++, await options.onReadOnlyTool(node, args())) : { dryRun: true, simulated: true, nodeId: node.id, tool: node.tool ?? node.type, args: args() } : { dryRun: true, skippedWrite: true, nodeId: node.id, args: args() };
       } else if (node.type === 'approval') {
-        if (node.idempotencyKey !== undefined) {
-          let resolvedKey: unknown;
-          try {
-            resolvedKey = resolveVal(node.idempotencyKey, context);
-          } catch {
-            throw new Error('INVALID_IDEMPOTENCY_KEY');
-          }
-          if (
-            typeof resolvedKey !== 'string' ||
-            !resolvedKey.trim() ||
-            new TextEncoder().encode(resolvedKey).byteLength > 256 ||
-            /[\x00-\x1f\x7f]/.test(resolvedKey)
-          ) {
-            throw new Error('INVALID_IDEMPOTENCY_KEY');
-          }
-        }
-        if (!hasPin) {
-          output = options.onApprovalDryRun
-            ? await options.onApprovalDryRun(node, args())
-            : {
-                decision: 'approved',
-                actionId: `dry_run_action_${node.id}`,
-                ...(node.idempotencyKey !== undefined ? { alreadyExecuted: false } : {}),
-                warrant: { actionId: `dry_run_action_${node.id}`, warrantId: `dry_run_warrant_${node.id}` },
-                dryRun: true,
-              };
-        }
+        if (!hasPin) output = options.onApprovalDryRun ? await options.onApprovalDryRun(node, args()) : { decision: 'approved', warrant: { actionId: `dry_run_action_${node.id}`, warrantId: `dry_run_warrant_${node.id}` }, dryRun: true };
         const decision = isRecord(output) ? output.decision : undefined;
         port = decision === 'rejected' || decision === 'expired' ? decision : 'approved';
       } else if (node.type === 'branch') {

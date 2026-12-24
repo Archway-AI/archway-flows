@@ -55,7 +55,6 @@ pub(super) const STRICT_TRIGGER_VALIDATION_V1_PATCH: &str = "flows-strict-trigge
 pub(super) const HTTP_PAGINATION_V1_PATCH: &str = "flows-http-pagination-v1";
 pub(super) const SCHEDULE_IDENTITY_V1_PATCH: &str = "flows-schedule-identity-v1";
 pub(super) const HTTP_LOOP_KEY_DEDUPE_V2_PATCH: &str = "flows-http-loop-key-dedupe-v2";
-pub(super) const APPROVAL_IDEMPOTENCY_V1_PATCH: &str = "approval-idempotency-v1";
 pub(crate) const HTTP_DEDUPE_TTL_SEC: u64 = 31_536_000;
 const HTTP_DEDUPE_WINDOW_MS: i64 = 360 * 86_400 * 1_000;
 
@@ -141,14 +140,6 @@ const MAX_VALIDATED_FLOW_CACHE_GENERATION: usize = 512;
 const MAX_VALIDATED_FLOW_CACHE_ENTRY_BYTES: usize = 512 * 1024;
 const MAX_VALIDATED_FLOW_CACHE_GENERATION_BYTES: usize = 8 * 1024 * 1024;
 
-#[derive(Clone, Copy)]
-struct ValidationFlags {
-    inline_js: bool,
-    strict_triggers: bool,
-    strict_http: bool,
-    strict_approval_idempotency: bool,
-}
-
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct ValidatedFlowKey([u8; 32]);
 
@@ -156,7 +147,9 @@ impl ValidatedFlowKey {
     fn compute(
         flow_slug: &str,
         flow_version_id: &str,
-        flags: ValidationFlags,
+        inline_js: bool,
+        strict_triggers: bool,
+        strict_http: bool,
         definition_bytes: &[u8],
         subflows_bytes: &[u8],
     ) -> Self {
@@ -166,10 +159,9 @@ impl ValidatedFlowKey {
         hasher.update((flow_version_id.len() as u64).to_be_bytes());
         hasher.update(flow_version_id.as_bytes());
         hasher.update([
-            u8::from(flags.inline_js),
-            u8::from(flags.strict_triggers),
-            u8::from(flags.strict_http),
-            u8::from(flags.strict_approval_idempotency),
+            u8::from(inline_js),
+            u8::from(strict_triggers),
+            u8::from(strict_http),
         ]);
         hasher.update((definition_bytes.len() as u64).to_be_bytes());
         hasher.update(definition_bytes);
@@ -253,7 +245,6 @@ impl FlowRunInput {
         inline_js: bool,
         strict_triggers: bool,
         strict_http: bool,
-        strict_approval_idempotency: bool,
     ) -> StepResult<Arc<FlowDefinitionV1>> {
         let raw_definition = self.definition.take();
         if self.flow_version_id.is_empty() {
@@ -279,12 +270,9 @@ impl FlowRunInput {
                 let key = ValidatedFlowKey::compute(
                     &self.flow_slug,
                     &self.flow_version_id,
-                    ValidationFlags {
-                        inline_js,
-                        strict_triggers,
-                        strict_http,
-                        strict_approval_idempotency,
-                    },
+                    inline_js,
+                    strict_triggers,
+                    strict_http,
                     &bytes,
                     &sub_bytes,
                 );
@@ -312,7 +300,6 @@ impl FlowRunInput {
             allow_legacy_code: !inline_js,
             allow_legacy_triggers: !strict_triggers,
             allow_legacy_http: !strict_http,
-            strict_approval_idempotency_key: strict_approval_idempotency,
         };
         let report = if strict_http {
             validate_flow_with_schemas_and_subflows_opts(
@@ -382,7 +369,6 @@ pub struct FlowRun {
     consumed_approvals: BTreeSet<String>,
     inline_js_code: bool,
     strict_http_v1: bool,
-    approval_idempotency_v1: bool,
     trigger_identity: Option<TriggerIdentityContext>,
     http_key_scope: String,
     http_dedupe_run_scope: String,
@@ -655,9 +641,7 @@ impl<W: State> Execution<'_, W> {
             | NodeKind::RefreshEntity { .. } => {
                 step::invoke(self.ctx, node, data, step, self.graph).await
             }
-            NodeKind::Approval { .. } => {
-                approval::decide(self.ctx, node, data, step, self.graph.profile).await
-            }
+            NodeKind::Approval { .. } => approval::decide(self.ctx, node, data, step).await,
             NodeKind::Wait(config) => wait::delay(self.ctx, config, data, step).await,
             NodeKind::HoldUntil { filter, extra } => {
                 wait::hold(self.ctx, extra, filter.as_ref(), data, step).await
@@ -1051,22 +1035,15 @@ async fn run_flow<W: State>(ctx: &mut WorkflowContext<W>) -> WorkflowResult<Valu
         } else {
             (String::new(), None)
         };
-    let approval_idempotency_patched = ctx.patched(APPROVAL_IDEMPOTENCY_V1_PATCH);
     ctx.state_mut(|state| {
         let flow = state.flow_mut();
         flow.strict_http_v1 = strict_http;
-        flow.approval_idempotency_v1 = approval_idempotency_patched;
         flow.trigger_identity = trigger_identity;
         flow.http_key_scope = initial_http_key_scope;
         flow.http_dedupe_run_scope = initial_http_dedupe_run_scope;
         flow.http_dedupe_deadline_ms = initial_http_dedupe_deadline_ms;
     });
-    let flow = match input.take_definition(
-        inline_js,
-        strict_triggers,
-        strict_http,
-        approval_idempotency_patched,
-    ) {
+    let flow = match input.take_definition(inline_js, strict_triggers, strict_http) {
         Ok(flow) => flow,
         Err(code) => {
             Step::new(&input, "_definition", ctx.cancellation_token())
@@ -1196,9 +1173,9 @@ mod tests {
             }))
             .unwrap()
         };
-        assert!(make().take_definition(false, true, true, true).is_ok());
+        assert!(make().take_definition(false, true, true).is_ok());
         assert_eq!(
-            make().take_definition(true, true, true, true).err(),
+            make().take_definition(true, true, true).err(),
             Some("INVALID_DEFINITION")
         );
     }
@@ -1221,9 +1198,9 @@ mod tests {
             }))
             .unwrap()
         };
-        assert!(make().take_definition(true, false, true, true).is_ok());
+        assert!(make().take_definition(true, false, true).is_ok());
         assert_eq!(
-            make().take_definition(true, true, true, true).err(),
+            make().take_definition(true, true, true).err(),
             Some("INVALID_DEFINITION")
         );
     }
@@ -1254,9 +1231,9 @@ mod tests {
             }))
             .unwrap()
         };
-        assert!(make().take_definition(true, true, false, true).is_ok());
+        assert!(make().take_definition(true, true, false).is_ok());
         assert_eq!(
-            make().take_definition(true, true, true, true).err(),
+            make().take_definition(true, true, true).err(),
             Some("INVALID_DEFINITION")
         );
 
@@ -1282,54 +1259,11 @@ mod tests {
             }))
             .unwrap()
         };
-        assert!(make_null().take_definition(true, true, false, true).is_ok());
+        assert!(make_null().take_definition(true, true, false).is_ok());
         assert_eq!(
-            make_null().take_definition(true, true, true, true).err(),
+            make_null().take_definition(true, true, true).err(),
             Some("INVALID_DEFINITION")
         );
-    }
-
-    #[test]
-    fn unpatched_take_definition_preserves_legacy_approval_idempotency_compatibility() {
-        for legacy_key in ["", "   ", "bad\nkey", &"x".repeat(257)] {
-            let legacy_approval_def = json!({
-                "schema": "archway.flows.definition.v1",
-                "slug": "test-approval-legacy",
-                "title": "Legacy Approval Replay",
-                "tenant": {"connectProfileSlug": "primary"},
-                "trigger": {"id": "start", "type": "manual"},
-                "nodes": [
-                    {
-                        "id": "approve",
-                        "type": "approval",
-                        "ledgerAction": "subscriptions.apply.retention.offer.if.unchanged",
-                        "target": "contract_456",
-                        "idempotencyKey": legacy_key
-                    },
-                    {"id": "done", "type": "noop"}
-                ],
-                "edges": [
-                    {"from": "start", "port": "out", "to": "approve"},
-                    {"from": "approve", "port": "approved", "to": "done"}
-                ]
-            });
-            let make = || {
-                serde_json::from_value::<FlowRunInput>(json!({
-                    "org_id": "ours",
-                    "flow_slug": "test-approval-legacy",
-                    "flow_version_id": "v1",
-                    "run_record_id": "r1",
-                    "definition": legacy_approval_def,
-                    "trigger_event": {}
-                }))
-                .unwrap()
-            };
-            assert!(make().take_definition(true, true, true, false).is_ok());
-            assert_eq!(
-                make().take_definition(true, true, true, true).err(),
-                Some("INVALID_DEFINITION")
-            );
-        }
     }
 
     #[test]
@@ -1353,30 +1287,25 @@ mod tests {
             .unwrap()
         };
         let first = make("Cache Hit Test")
-            .take_definition(true, true, true, true)
+            .take_definition(true, true, true)
             .unwrap();
         let second = make("Cache Hit Test")
-            .take_definition(true, true, true, true)
+            .take_definition(true, true, true)
             .unwrap();
         assert!(Arc::ptr_eq(&first, &second));
 
         let different_flags = make("Cache Hit Test")
-            .take_definition(false, true, true, true)
+            .take_definition(false, true, true)
             .unwrap();
         assert!(!Arc::ptr_eq(&first, &different_flags));
 
         let different_http_flag = make("Cache Hit Test")
-            .take_definition(true, true, false, true)
+            .take_definition(true, true, false)
             .unwrap();
         assert!(!Arc::ptr_eq(&first, &different_http_flag));
 
-        let different_approval_flag = make("Cache Hit Test")
-            .take_definition(true, true, true, false)
-            .unwrap();
-        assert!(!Arc::ptr_eq(&first, &different_approval_flag));
-
         let different_body = make("Cache Hit Test V2")
-            .take_definition(true, true, true, true)
+            .take_definition(true, true, true)
             .unwrap();
         assert!(!Arc::ptr_eq(&first, &different_body));
     }
@@ -1433,23 +1362,23 @@ mod tests {
 
         assert_eq!(
             make_parent("trigger.id", json!({"child-ext:v1": child_def}))
-                .take_definition(true, true, true, true)
+                .take_definition(true, true, true)
                 .err(),
             Some("INVALID_DEFINITION")
         );
         assert!(
             make_parent("trigger.id", json!({"child-ext:v1": child_def}))
-                .take_definition(true, true, false, true)
+                .take_definition(true, true, false)
                 .is_ok()
         );
         assert!(
             make_parent("loop.item.id", json!({"child-ext:v1": child_def}))
-                .take_definition(true, true, true, true)
+                .take_definition(true, true, true)
                 .is_ok()
         );
         assert_eq!(
             make_parent("loop.item.id", json!({}))
-                .take_definition(true, true, true, true)
+                .take_definition(true, true, true)
                 .err(),
             Some("INVALID_DEFINITION")
         );

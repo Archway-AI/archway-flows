@@ -77,8 +77,8 @@ const routes: Record<string, string[]> = {
   'crm-renewal-risk-escalation': ['billing_attempt_failed', 'crm_create_task', 'slack_postMessage'],
   'estate-vip-churn-rescue': [
     'cancellation_requested', 'subscriptions_get_contract_health', 'crm_get_account_health', 'compare_datasets', 'branch',
-    'code', 'helpdesk_create_ticket', 'crm_create_task', 'campaigns_pause_profile_promotions', 'code', 'branch', 'code',
-    'approval', 'branch',
+    'code', 'helpdesk_create_ticket', 'crm_create_task', 'campaigns_pause_profile_promotions', 'code', 'branch',
+    'approval',
     'subscriptions_get_contract_health', 'compare_datasets', 'branch', 'subscriptions_apply_retention_offer_if_unchanged',
     'compare_datasets', 'branch', 'helpdesk_tag_ticket',
   ],
@@ -209,9 +209,7 @@ async function checkApproval(flow: FlowDefinition, approval: FlowDefinition['nod
   };
   let write = target('approved');
   while (write.type !== 'connect_tool') {
-    const onward = flow.edges.filter(
-      e => e.from === write.id && (write.id === 'offer_already_executed' ? e.port === 'false' : ['out', 'true'].includes(e.port)),
-    );
+    const onward = flow.edges.filter(e => e.from === write.id && ['out', 'true'].includes(e.port));
     assert.equal(onward.length, 1, write.id);
     const next = flow.nodes.find(n => n.id === onward[0]!.to);
     assert.ok(next, write.id);
@@ -1353,7 +1351,7 @@ test('a contract revision that changes during the approval window skips the rete
     assert.equal(moved.includes('apply_retention_offer'), false, contract_revision);
     assert.equal(moved.includes('tag_offer_applied'), false, contract_revision);
     assert.deepEqual(moved.slice(moved.indexOf('approve_retention') + 1), [
-      'offer_already_executed', 'recheck_subscription', 'compare_terms', 'still_eligible_after_approval', 'tag_offer_stale',
+      'recheck_subscription', 'compare_terms', 'still_eligible_after_approval', 'tag_offer_stale',
     ], contract_revision);
   }
   const { contract_revision: _revision, ...unversioned } = after;
@@ -1457,10 +1455,7 @@ test('an approved retention offer is applied only if the contract is still cance
   const compare = flow.nodes.find(n => n.id === 'compare_terms')!;
   const gate = flow.nodes.find(n => n.id === 'still_eligible_after_approval')!;
   const first = flow.nodes.find(n => n.id === 'refresh_subscription')!;
-  assert.deepEqual(flow.edges.filter(e => e.from === approval.id && e.port === 'approved').map(e => e.to), ['offer_already_executed']);
-  assert.deepEqual(flow.edges.filter(e => e.from === 'offer_already_executed').map(e => [e.port, e.to]), [
-    ['true', 'duplicate_rescue_request'], ['false', recheck.id],
-  ]);
+  assert.deepEqual(flow.edges.filter(e => e.from === approval.id && e.port === 'approved').map(e => e.to), [recheck.id]);
   assert.deepEqual(flow.edges.filter(e => e.to === 'apply_retention_offer').map(e => [e.from, e.port]), [[gate.id, 'true']]);
   assert.deepEqual(flow.edges.filter(e => e.from === gate.id).map(e => [e.port, e.to]), [
     ['true', 'apply_retention_offer'], ['false', 'tag_offer_stale'],
@@ -1502,11 +1497,11 @@ test('an approved retention offer is applied only if the contract is still cance
     return ids.slice(ids.indexOf(approval.id) + 1);
   };
   assert.deepEqual(await afterApproval({}), [
-    'offer_already_executed', 'recheck_subscription', 'compare_terms', 'still_eligible_after_approval', 'apply_retention_offer',
+    'recheck_subscription', 'compare_terms', 'still_eligible_after_approval', 'apply_retention_offer',
     'verify_applied_contract', 'offer_was_applied', 'tag_offer_applied',
   ]);
   assert.deepEqual(await afterApproval({ lifetime_value_cents: 1, tier: 'standard', renewal_count: 33 }), [
-    'offer_already_executed', 'recheck_subscription', 'compare_terms', 'still_eligible_after_approval', 'apply_retention_offer',
+    'recheck_subscription', 'compare_terms', 'still_eligible_after_approval', 'apply_retention_offer',
     'verify_applied_contract', 'offer_was_applied', 'tag_offer_applied',
   ]);
   for (const changed of [
@@ -1516,7 +1511,7 @@ test('an approved retention offer is applied only if the contract is still cance
     { next_billing_at: '2026-01-16T00:00:00Z' }, { next_billing_at: '2026-02-15T00:00:00Z' },
   ]) {
     assert.deepEqual(await afterApproval(changed), [
-      'offer_already_executed', 'recheck_subscription', 'compare_terms', 'still_eligible_after_approval', 'tag_offer_stale',
+      'recheck_subscription', 'compare_terms', 'still_eligible_after_approval', 'tag_offer_stale',
     ], JSON.stringify(changed));
   }
   const { next_billing_at: _billing, ...undated } = current;
@@ -1759,7 +1754,7 @@ test('an approval granted for one cancellation request never discounts a later r
   assert.equal(second.ids.includes('apply_retention_offer'), false);
   assert.equal(second.ids.includes('tag_offer_applied'), false);
   assert.deepEqual(second.ids.slice(second.ids.indexOf(approval.id) + 1), [
-    'offer_already_executed', 'recheck_subscription', 'compare_terms', 'still_eligible_after_approval', 'tag_offer_stale',
+    'recheck_subscription', 'compare_terms', 'still_eligible_after_approval', 'tag_offer_stale',
   ]);
   const stale = second.run.steps.find(s => s.nodeId === 'tag_offer_stale')?.output;
   assert.ok(isObject(stale) && isObject(stale.args));
@@ -2137,109 +2132,45 @@ test('repeated cancellation events for one contract and request reuse the same t
   }
   const approval = flow.nodes.find(n => n.type === 'approval')!;
   const offer = flow.nodes.find(n => n.tool === 'subscriptions_apply_retention_offer_if_unchanged')!;
-  assert.deepEqual(approval.idempotencyKey, { $expr: 'steps.derive_approval_key.output.approval_key' });
+  assert.equal(approval.idempotencyKey, undefined);
   assert.deepEqual(offer.idempotencyKey, { $expr: 'steps.approve_retention.output.warrant.actionId' });
 });
 
-test('approval proposal binds customer and billing date and exits duplicates via alreadyExecuted without burning a dedupe key', async () => {
+test('VIP churn rescue uses a standard approval node wired directly into post-approval CAS recheck and clean rejection handling', async () => {
   const flow = crossEstateFlow('estate-vip-churn-rescue');
+  assert.deepEqual(validateFlowDefinition(flow), { ok: true, findings: [] });
+  const clean = { valid: true, errors: [], warnings: [] };
+  assert.deepEqual(await validateFlow(flow), clean);
+  assert.deepEqual(await validateFlowWithSchemas(flow, schemas), clean);
+  assert.deepEqual(flow.trigger.idempotencyKey, { $expr: 'trigger.event_id' });
   assert.deepEqual(flow.nodes.filter(n => n.type === 'dedupe'), []);
-  for (const removed of ['claim_rescue_request', 'rescue_request_is_new', 'claim_approved_offer', 'approved_offer_is_new']) {
+  for (const removed of [
+    'derive_approval_key', 'offer_already_executed', 'duplicate_rescue_request',
+    'claim_rescue_request', 'rescue_request_is_new', 'claim_approved_offer', 'approved_offer_is_new',
+  ]) {
     assert.equal(flow.nodes.some(n => n.id === removed), false, removed);
+    assert.equal(Object.hasOwn(flow.pinData ?? {}, removed), false, removed);
+    assert.equal(Object.hasOwn(flow.ui?.positions ?? {}, removed), false, removed);
   }
-  const deriveApproval = flow.nodes.find(n => n.id === 'derive_approval_key')!;
-  assert.equal(deriveApproval.type, 'code');
-  assert.equal(deriveApproval.language, 'javascript');
-  assert.equal(deriveApproval.sideEffects, 'none');
-  assert.ok(typeof deriveApproval.code === 'string');
-  assert.doesNotMatch(deriveApproval.code, /\/\/|\/\*|\*\/|#/);
-  assert.doesNotMatch(deriveApproval.code, /Date|Math\.random|fetch|crypto|event_id/);
-  assert.deepEqual(deriveApproval.input, {
-    contract_id: { $expr: 'steps.refresh_subscription.output.contract_id' },
-    customer_id: { $expr: 'steps.refresh_subscription.output.customer_id' },
-    active_cancellation_request_id: { $expr: 'steps.refresh_subscription.output.active_cancellation_request_id' },
-    contract_revision: { $expr: 'steps.refresh_subscription.output.contract_revision' },
-    amount_cents: { $expr: 'steps.refresh_subscription.output.amount_cents' },
-    currency: { $expr: 'steps.refresh_subscription.output.currency' },
-    discount_percent: { $expr: 'steps.compute_discount.output.discount_percent' },
-    discount_cents: { $expr: 'steps.compute_discount.output.discount_cents' },
-    tier: { $expr: 'steps.refresh_subscription.output.tier' },
-    lifetime_value_cents: { $expr: 'steps.refresh_subscription.output.lifetime_value_cents' },
-    health_status: { $expr: 'steps.refresh_account.output.health_status' },
-    next_billing_at: { $expr: "coalesce(steps.refresh_subscription.output.next_billing_at, 'unscheduled')" },
-  });
   const approval = flow.nodes.find(n => n.id === 'approve_retention')!;
-  assert.deepEqual(approval.idempotencyKey, { $expr: 'steps.derive_approval_key.output.approval_key' });
+  assert.equal(approval.type, 'approval');
+  assert.equal(approval.idempotencyKey, undefined);
   assert.ok(isObject(approval.input));
   assert.deepEqual(approval.input.customer_id, { $expr: 'steps.refresh_subscription.output.customer_id' });
   assert.deepEqual(approval.input.next_billing_at, { $expr: "coalesce(steps.refresh_subscription.output.next_billing_at, 'unscheduled')" });
-  const gate = flow.nodes.find(n => n.id === 'offer_already_executed')!;
-  assert.deepEqual(gate, {
-    id: 'offer_already_executed', type: 'branch',
-    condition: { op: 'eq', path: 'steps.approve_retention.output.alreadyExecuted', value: true },
-  });
-  assert.deepEqual(flow.nodes.find(n => n.id === 'duplicate_rescue_request'), {
-    id: 'duplicate_rescue_request', type: 'noop', output: { reason: 'duplicate-rescue-request' },
-  });
-  assert.deepEqual(flow.edges.filter(e => e.to === deriveApproval.id).map(e => [e.from, e.port]), [['offer_has_value', 'true']]);
-  assert.deepEqual(flow.edges.filter(e => e.from === deriveApproval.id).map(e => [e.port, e.to]), [['out', approval.id]]);
-  assert.deepEqual(flow.edges.filter(e => e.to === approval.id).map(e => [e.from, e.port]), [[deriveApproval.id, 'out']]);
-  assert.deepEqual(flow.edges.filter(e => e.to === gate.id).map(e => [e.from, e.port]), [[approval.id, 'approved']]);
-  assert.deepEqual(flow.edges.filter(e => e.from === gate.id).map(e => [e.port, e.to]), [
-    ['true', 'duplicate_rescue_request'], ['false', 'recheck_subscription'],
+  assert.deepEqual(flow.edges.filter(e => e.from === 'offer_has_value').map(e => [e.port, e.to]), [['true', approval.id]]);
+  assert.deepEqual(flow.edges.filter(e => e.to === approval.id).map(e => [e.from, e.port]), [['offer_has_value', 'true']]);
+  assert.deepEqual(flow.edges.filter(e => e.from === approval.id).map(e => [e.port, e.to]), [
+    ['approved', 'recheck_subscription'],
+    ['rejected', 'note_offer_declined'],
+    ['expired', 'note_offer_declined'],
   ]);
-  assert.deepEqual(flow.edges.filter(e => e.from === 'duplicate_rescue_request'), []);
-  const order = flow.nodes.map(n => n.id);
-  const guarded = ['recheck_subscription', 'apply_retention_offer', 'tag_offer_applied', 'tag_offer_stale'];
-  const withoutGate = { ...flow, edges: flow.edges.filter(e => !(e.from === gate.id && e.port === 'false')) };
-  for (const id of guarded) {
-    assert.ok(order.indexOf(gate.id) < order.indexOf(id), id);
-    assert.ok(reachableFrom(flow, gate.id).has(id), id);
-    assert.equal(reachableFrom(withoutGate, flow.trigger.id).has(id), false, id);
+  for (const node of flow.nodes.filter(n => n.type === 'code')) {
+    assert.ok(typeof node.code === 'string');
+    assert.doesNotMatch(node.code, /\/\/|\/\*|\*\/|#/, node.id);
   }
   const event = flow.pinData?.[flow.trigger.id] as Record<string, unknown>;
   const subscription = flow.pinData?.refresh_subscription as Record<string, unknown>;
-  const account = flow.pinData?.refresh_account as Record<string, unknown>;
-  const discount = flow.pinData?.compute_discount as Record<string, unknown>;
-  const baseInput = {
-    contract_id: subscription.contract_id,
-    customer_id: subscription.customer_id,
-    active_cancellation_request_id: subscription.active_cancellation_request_id,
-    contract_revision: subscription.contract_revision,
-    amount_cents: subscription.amount_cents,
-    currency: subscription.currency,
-    discount_percent: discount.discount_percent,
-    discount_cents: discount.discount_cents,
-    tier: subscription.tier,
-    lifetime_value_cents: subscription.lifetime_value_cents,
-    health_status: account.health_status,
-    next_billing_at: subscription.next_billing_at,
-  };
-  const computedKey = runCodeNode(deriveApproval, baseInput);
-  assert.deepEqual(flow.pinData?.derive_approval_key, computedKey);
-  const expectedDigest = createHash('sha256').update(JSON.stringify([
-    baseInput.contract_id, baseInput.customer_id, baseInput.active_cancellation_request_id, baseInput.contract_revision,
-    baseInput.amount_cents, baseInput.currency, baseInput.discount_percent, baseInput.discount_cents,
-    baseInput.tier, baseInput.lifetime_value_cents, baseInput.health_status, baseInput.next_billing_at,
-  ]), 'utf8').digest('hex');
-  assert.deepEqual(computedKey, { approval_key: `vip-rescue-approval:${expectedDigest}` });
-  assert.match(String((computedKey as Record<string, unknown>).approval_key), HEADER_SAFE_KEY);
-  for (const [field, changed] of [
-    ['contract_id', 'contract_457'], ['customer_id', 'customer_457'], ['active_cancellation_request_id', 'cancel_req_457'],
-    ['contract_revision', 'rev_0008'], ['amount_cents', 12001], ['currency', 'CAD'], ['discount_percent', 11],
-    ['discount_cents', 1320], ['tier', 'standard'], ['lifetime_value_cents', 384001], ['health_status', 'critical'],
-    ['next_billing_at', '2026-01-22T00:00:00Z'], ['next_billing_at', 'unscheduled'],
-  ] as const) {
-    const mutated = runCodeNode(deriveApproval, { ...baseInput, [field]: changed }) as Record<string, unknown>;
-    assert.notEqual(mutated.approval_key, (computedKey as Record<string, unknown>).approval_key, `${field}:${changed}`);
-  }
-  for (const [field, invalid] of [
-    ['contract_id', ''], ['customer_id', '   '], ['active_cancellation_request_id', '   '], ['contract_revision', null],
-    ['amount_cents', -1], ['currency', ''], ['discount_percent', 1.5], ['discount_cents', '1440'],
-    ['tier', ''], ['lifetime_value_cents', -1], ['health_status', ''], ['next_billing_at', ''],
-  ] as const) {
-    assert.throws(() => runCodeNode(deriveApproval, { ...baseInput, [field]: invalid }), new RegExp(field), field);
-  }
   const proposalFor = async (subOverrides: Record<string, unknown>, triggerCustomer?: string) => {
     const nextSub = { ...subscription, ...subOverrides };
     if (subOverrides.next_billing_at === undefined && Object.hasOwn(subOverrides, 'next_billing_at')) {
@@ -2248,87 +2179,44 @@ test('approval proposal binds customer and billing date and exits duplicates via
     const nextEvent = triggerCustomer
       ? { ...event, properties: { ...(event.properties as Record<string, unknown>), customer_id: triggerCustomer } }
       : event;
-    const { derive_approval_key: _key, ...restPin } = flow.pinData ?? {};
-    const probe = await simulateFlowDryRun({ ...flow, pinData: restPin }, {
-      pinData: { [flow.trigger.id]: nextEvent, refresh_subscription: nextSub, recheck_subscription: nextSub },
-    });
-    assert.equal(probe.ok, false);
-    assert.equal(probe.error, 'INVALID_IDEMPOTENCY_KEY');
-    const stub = probe.steps.find(s => s.nodeId === deriveApproval.id)?.output;
-    assert.ok(isObject(stub));
-    const derived = runCodeNode(deriveApproval, stub.args) as Record<string, unknown>;
     const proposals: unknown[] = [];
     const run = await simulateFlowDryRun(flow, {
-      pinData: {
-        [flow.trigger.id]: nextEvent,
-        refresh_subscription: nextSub,
-        recheck_subscription: nextSub,
-        derive_approval_key: derived,
-      },
+      pinData: { [flow.trigger.id]: nextEvent, refresh_subscription: nextSub, recheck_subscription: nextSub },
       onApprovalDryRun: (_node, args) => {
         proposals.push(args);
-        return { decision: 'approved', actionId: 'action_shared_1', alreadyExecuted: false, warrant: { actionId: 'action_shared_1', warrantId: 'warrant_1' } };
+        return { decision: 'approved', actionId: 'action_1', warrant: { actionId: 'action_1', warrantId: 'warrant_1' } };
       },
     });
     assert.ok(run.ok, run.error);
+    assert.equal(run.executedExternalWrites, 0);
     assert.equal(proposals.length, 1);
     assert.ok(isObject(proposals[0]));
-    return { approvalKey: String(derived.approval_key), proposal: proposals[0] };
+    return { proposal: proposals[0], ids: run.steps.map(s => s.nodeId) };
   };
-  const baselineProposal = await proposalFor({});
-  assert.equal(baselineProposal.proposal.customer_id, 'customer_456');
-  assert.equal(baselineProposal.proposal.next_billing_at, '2026-01-15T00:00:00Z');
-  const otherCustomerProposal = await proposalFor({ customer_id: 'customer_999' }, 'customer_999');
-  assert.equal(otherCustomerProposal.proposal.customer_id, 'customer_999');
-  assert.notEqual(otherCustomerProposal.approvalKey, baselineProposal.approvalKey);
-  const shiftedBillingProposal = await proposalFor({ next_billing_at: '2026-01-22T00:00:00Z' });
-  assert.equal(shiftedBillingProposal.proposal.next_billing_at, '2026-01-22T00:00:00Z');
-  assert.notEqual(shiftedBillingProposal.approvalKey, baselineProposal.approvalKey);
-  const unscheduledProposal = await proposalFor({ next_billing_at: undefined });
-  assert.equal(unscheduledProposal.proposal.next_billing_at, 'unscheduled');
-  assert.notEqual(unscheduledProposal.approvalKey, baselineProposal.approvalKey);
-  const outcome = async (
-    pinData: Record<string, unknown>,
-    approvalResult: Record<string, unknown> = {
-      decision: 'approved', actionId: 'action_shared_1', alreadyExecuted: false, warrant: { actionId: 'action_shared_1', warrantId: 'warrant_1' },
-    },
-  ) => {
-    const approvals: unknown[] = [];
-    const run = await simulateFlowDryRun(flow, {
-      pinData,
-      onApprovalDryRun: (_node, args) => {
-        approvals.push(args);
-        return approvalResult;
-      },
-    });
-    assert.ok(run.ok, run.error);
-    assert.equal(run.finalStatus, 'succeeded');
-    assert.equal(run.executedExternalWrites, 0);
-    return { run, approvals, ids: run.steps.map(s => s.nodeId) };
-  };
-  const first = await outcome({});
-  assert.deepEqual(first.ids.slice(first.ids.indexOf(deriveApproval.id), first.ids.indexOf(deriveApproval.id) + 3), [
-    deriveApproval.id, approval.id, gate.id,
+  const baseline = await proposalFor({});
+  assert.equal(baseline.proposal.customer_id, 'customer_456');
+  assert.equal(baseline.proposal.next_billing_at, '2026-01-15T00:00:00Z');
+  assert.equal(baseline.proposal.expected_contract_revision, 'rev_0007');
+  assert.equal(baseline.proposal.expected_cancellation_request_id, 'cancel_req_456');
+  assert.deepEqual(baseline.ids.slice(baseline.ids.indexOf(approval.id)), [
+    'approve_retention', 'recheck_subscription', 'compare_terms', 'still_eligible_after_approval',
+    'apply_retention_offer', 'verify_applied_contract', 'offer_was_applied', 'tag_offer_applied',
   ]);
-  for (const id of ['recheck_subscription', 'apply_retention_offer', 'tag_offer_applied']) {
-    assert.ok(first.ids.indexOf(gate.id) < first.ids.indexOf(id), id);
+  const otherCustomer = await proposalFor({ customer_id: 'customer_999' }, 'customer_999');
+  assert.equal(otherCustomer.proposal.customer_id, 'customer_999');
+  const unscheduled = await proposalFor({ next_billing_at: undefined });
+  assert.equal(unscheduled.proposal.next_billing_at, 'unscheduled');
+  for (const decision of ['rejected', 'expired']) {
+    const declined = await simulateFlowDryRun(flow, { pinData: { [approval.id]: { decision } } });
+    assert.ok(declined.ok, declined.error);
+    const ids = declined.steps.map(s => s.nodeId);
+    assert.deepEqual(ids.slice(ids.indexOf(approval.id)), ['approve_retention', 'note_offer_declined'], decision);
+    assert.equal(ids.includes('apply_retention_offer'), false, decision);
   }
-  assert.equal(first.approvals.length, 1);
-  assert.equal(first.ids.includes('duplicate_rescue_request'), false);
-  const legacyApproved = await outcome({}, { decision: 'approved', actionId: 'action_legacy_1', warrant: { actionId: 'action_legacy_1', warrantId: 'warrant_1' } });
-  assert.ok(legacyApproved.ids.includes('apply_retention_offer'));
-  assert.equal(legacyApproved.ids.includes('duplicate_rescue_request'), false);
-  const prepared = ['open_rescue_ticket', 'create_owner_task', 'pause_promotions'];
-  const alreadyDone = await outcome({}, { decision: 'approved', actionId: 'action_shared_1', alreadyExecuted: true, receiptId: 'rec_1' });
-  assert.deepEqual(alreadyDone.ids.slice(-3), [approval.id, gate.id, 'duplicate_rescue_request']);
-  assert.deepEqual(toolWrites(flow, alreadyDone.run).map(s => s.nodeId), prepared);
-  for (const id of guarded) assert.equal(alreadyDone.ids.includes(id), false, id);
-  assert.equal(alreadyDone.approvals.length, 1);
-  const worthless = await outcome({ compute_discount: { discount_percent: 0, discount_cents: 0 } });
-  assert.equal(worthless.ids.at(-1), 'offer_has_value');
-  assert.equal(worthless.ids.includes(deriveApproval.id), false);
-  assert.equal(worthless.ids.includes(gate.id), false);
-  assert.equal(worthless.approvals.length, 0);
+  const worthless = await simulateFlowDryRun(flow, { pinData: { compute_discount: { discount_percent: 0, discount_cents: 0 } } });
+  assert.ok(worthless.ok, worthless.error);
+  assert.equal(worthless.steps.at(-1)?.nodeId, 'offer_has_value');
+  assert.equal(worthless.steps.some(s => s.nodeId === approval.id), false);
 });
 
 test('an applied offer that names another contract never tags the ticket as discounted', async () => {
