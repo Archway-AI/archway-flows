@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { canonicalizeJson, simulateFlowDryRun, WEBHOOK_PROVIDERS } from '@archwayai/flows-config';
 import { describe, expect, it } from 'vitest';
 import { computeVisibleCenterX, HOST_THEME_ATTRIBUTES, isCanvasDeleteTarget, measureSidePanelOverlap, NODE_ADD_HANDLE_EXTENT, readAncestorColorMode, resolveCanvasColorMode, resolveDeleteKeyCode, resolveEdgePathClass, resolveSelectionSync } from '../../components/FlowCanvas';
-import { exitHandleTop, isCanvasKey } from '../../components/FlowNodeCard';
+import { isCanvasKey } from '../../components/FlowNodeCard';
 import { resolveWorkspaceConnectTools } from '../../components/FlowsStudioWorkspace';
 import { createApiDataSource, FlowsApiClient } from '../api-client';
 import { rectsOverlap, stepObstacles } from '../edge-layout';
@@ -649,7 +649,7 @@ describe('editor layout and canvas theme CSS', () => {
     expect(css).toMatch(/\.studio-canvas \{[^}]*position: relative;/);
     const canvas = readFileSync(new URL('../../components/FlowCanvas.tsx', import.meta.url), 'utf8');
     expect(canvas).not.toContain('<Background');
-    expect(canvas).toContain('fitViewOptions={FIT_VIEW_OPTIONS}');
+    expect(canvas).toContain('resolveFitViewport(');
     expect(canvas).toMatch(/<\/ReactFlow>\s*\{overlay\}\s*<\/div>/);
   });
 });
@@ -949,9 +949,6 @@ describe('round 3 review regressions', () => {
     expect(height).toBe(STEP_FOOTPRINT_HEIGHT);
     const ports = getOutputPortsForNode(tall);
     expect(ports).toEqual([...switchCases.map(entry => entry.port), 'default']);
-    const tops = ports.map((_, index) => exitHandleTop(index, ports.length));
-    expect(new Set(tops).size).toBe(11);
-    expect(tops.map(top => Number.parseFloat(top))).toEqual([...tops.map(top => Number.parseFloat(top))].sort((a, b) => a - b));
     const routeX = 380 + LAYER_SPACING_X;
     const flow: StudioFlow = {
       schema: 'archway.flows.definition.v1',
@@ -2027,8 +2024,8 @@ describe('Codex round 9 regressions', () => {
     expect(palette).toMatch(/useEffect\(\(\) => \{\s*const active = document\.activeElement;\s*previousFocusRef\.current = resolvePickerOpener\([\s\S]*?searchRef\.current\?\.focus\(\);\s*\}, \[focusToken\]\);/);
     expect(palette).toMatch(/const previous = previousFocusRef\.current;[\s\S]*?if \(previous\?\.isConnected && focusLost\) previous\.focus\(\);/);
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
-    expect(workspace).toMatch(/const openPicker = useCallback\(\s*\(options: \{ source\?: PendingNodeSource \} = \{\}\) => \{\s*setPendingSource\(options\.source \?\? null\);\s*setPickerOpen\(true\);\s*setCopilotOpen\(false\);\s*setPickerFocusToken\(token => token \+ 1\);/);
-    expect(workspace).toContain('onAddNext={tab === \'editor\' ? (nodeId, port, splice) => openPicker({ source: { nodeId, port, ...splice } }) : undefined}');
+    expect(workspace).toMatch(/const openPicker = useCallback\(\s*\(options: \{ source\?: PendingNodeSource; returnFocusKey\?: string \} = \{\}\) => \{\s*pickerReturnKeyRef\.current = options\.returnFocusKey \?\? null;\s*setPendingSource\(options\.source \?\? null\);\s*setPickerOpen\(true\);\s*setCopilotOpen\(false\);\s*setPickerFocusToken\(token => token \+ 1\);/);
+    expect(workspace).toContain('onAddNext={tab === \'editor\' ? (nodeId, port, splice, returnFocusKey) => openPicker({ source: { nodeId, port, ...splice }, ...(returnFocusKey ? { returnFocusKey } : {}) }) : undefined}');
   });
 
   it('gives dimmed edges at least 3:1 contrast against the canvas in light and dark themes', () => {
@@ -3215,7 +3212,8 @@ describe('Codex round 12 regressions', () => {
     expect(isCanvasDeleteTarget(node, canvas)).toBe(true);
     expect(resolveDeleteKeyCode({ editable: true, interactiveDelete: true, canvasFocused: isCanvasDeleteTarget(zoomIn, canvas) })).toBeNull();
     const source = read('../../components/FlowCanvas.tsx');
-    expect(source).toContain('<Controls className="nokey" showInteractive={false} fitViewOptions={FIT_VIEW_OPTIONS}>');
+    expect(source).toContain('<Controls className="nokey" showInteractive={false} showFitView={false}>');
+    expect(source).toContain('className="react-flow__controls-fitview"');
     expect(source).toContain("'.nokey, .react-flow__controls, ");
   });
 

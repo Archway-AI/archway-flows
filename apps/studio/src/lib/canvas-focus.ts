@@ -62,3 +62,27 @@ export interface DirectionToast {
 export function isDirectionToastCurrent(toast: DirectionToast | null, flow: StudioFlow, editable: boolean): toast is DirectionToast {
   return toast !== null && editable && toast.revision === flowRevisionKey(flow);
 }
+
+export function plusFocusKey(lineId: string): string {
+  return `plus:${lineId}`;
+}
+
+export interface FocusKeyRoot {
+  querySelector: (selector: string) => { focus: (options?: FocusOptions) => void } | null;
+}
+
+export function focusKeySelector(key: string): string {
+  return `[data-focus-key="${key.replace(/["\\]/g, '\\$&')}"]`;
+}
+
+export function shouldReturnPickerFocus(input: { returnKey: string | null; added: boolean; activeIsLost: boolean }): boolean {
+  return Boolean(input.returnKey) && !input.added && input.activeIsLost;
+}
+
+export function returnFocusToKey(root: FocusKeyRoot | null, key: string | null): boolean {
+  if (!root || !key) return false;
+  const target = root.querySelector(focusKeySelector(key));
+  if (!target) return false;
+  target.focus({ preventScroll: true });
+  return true;
+}

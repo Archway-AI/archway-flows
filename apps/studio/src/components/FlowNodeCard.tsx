@@ -639,15 +639,6 @@ function StatePillIcon({ state }: { state: StepState }) {
   return null;
 }
 
-export function exitHandleTop(index: number, count: number): string {
-  return `${Number((((index + 1) / (count + 1)) * 100).toFixed(4))}%`;
-}
-
-export function exitHandleStyle(index: number, count: number, down: boolean): { top: string } | { left: string } {
-  const spot = exitHandleTop(index, count);
-  return down ? { left: spot } : { top: spot };
-}
-
 export function isCanvasKey(key: string): boolean {
   return key === 'Enter' || key === ' ' || key.startsWith('Arrow') || key === 'Backspace' || key === 'Delete';
 }
@@ -708,7 +699,7 @@ export function FlowNodeCard({ data, selected }: NodeProps<Node<FlowNodeViewData
       data-diff-kind={diffKind}
     >
       {data.kind !== 'trigger' && (
-        <Handle type="target" position={down ? Position.Top : Position.Left} className="studio-handle" />
+        <Handle type="target" position={down ? Position.Top : Position.Left} className="studio-handle studio-anchor-handle" isConnectable={false} />
       )}
 
       <div className="studio-node-tile">
@@ -732,15 +723,14 @@ export function FlowNodeCard({ data, selected }: NodeProps<Node<FlowNodeViewData
 
       {visual.shape !== 'end' && data.ports.length > 0 && (
         <div className="studio-node-ports">
-          {data.ports.map((port, index) => (
+          {data.ports.map(port => (
             <Handle
               key={port}
               type="source"
               id={port}
               position={down ? Position.Bottom : Position.Right}
-              className={`studio-handle${port === 'error' ? ' is-error-port' : ''}`}
-              style={exitHandleStyle(index, data.ports.length, down)}
-              title={port}
+              className="studio-handle studio-anchor-handle"
+              isConnectable={false}
             />
           ))}
         </div>

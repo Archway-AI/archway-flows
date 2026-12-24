@@ -39,6 +39,7 @@ import {
   type CodeInputModeCache,
   type CodeSourceDraft,
 } from '../lib/code-input-draft';
+import { returnFocusToKey, shouldReturnPickerFocus } from '../lib/canvas-focus';
 import { applyAutoLayoutToFlow, insertNodeIntoFlow, type PendingNodeSource } from '../lib/graph';
 import {
   canRedo,
@@ -773,13 +774,27 @@ export function FlowsStudioWorkspace({
     [onQueryChange],
   );
 
+  const pickerReturnKeyRef = useRef<string | null>(null);
+
   const closePicker = useCallback(() => {
     setPickerOpen(false);
     setPendingSource(null);
   }, []);
 
+  const dismissPicker = useCallback(() => {
+    const returnKey = pickerReturnKeyRef.current;
+    pickerReturnKeyRef.current = null;
+    closePicker();
+    window.requestAnimationFrame(() => {
+      const active = document.activeElement;
+      const activeIsLost = !active || active === document.body || !active.isConnected;
+      if (shouldReturnPickerFocus({ returnKey, added: false, activeIsLost })) returnFocusToKey(document, returnKey);
+    });
+  }, [closePicker]);
+
   const openPicker = useCallback(
-    (options: { source?: PendingNodeSource } = {}) => {
+    (options: { source?: PendingNodeSource; returnFocusKey?: string } = {}) => {
+      pickerReturnKeyRef.current = options.returnFocusKey ?? null;
       setPendingSource(options.source ?? null);
       setPickerOpen(true);
       setCopilotOpen(false);
@@ -800,6 +815,7 @@ export function FlowsStudioWorkspace({
     if (!editable) return;
     const source = pendingSource ?? undefined;
     if (source && isTriggerPaletteItem(item)) return;
+    pickerReturnKeyRef.current = null;
     closePicker();
     setSettingsOpen(false);
     if (isTriggerPaletteItem(item)) {
@@ -1743,7 +1759,7 @@ export function FlowsStudioWorkspace({
               onChange={commitFlow}
               onSelect={handleCanvasSelect}
               onDropItem={addDropItem}
-              onAddNext={tab === 'editor' ? (nodeId, port, splice) => openPicker({ source: { nodeId, port, ...splice } }) : undefined}
+              onAddNext={tab === 'editor' ? (nodeId, port, splice, returnFocusKey) => openPicker({ source: { nodeId, port, ...splice }, ...(returnFocusKey ? { returnFocusKey } : {}) }) : undefined}
               onUndo={handleUndo}
               runStatus={tab === 'runs' ? undefined : dryRun?.status}
               runErrorSummary={tab === 'runs' ? undefined : dryRun?.errorSummary}
@@ -1850,7 +1866,7 @@ export function FlowsStudioWorkspace({
               <NodePalette
                 items={pickerItems}
                 onAdd={item => addPaletteItem(item)}
-                onClose={closePicker}
+                onClose={dismissPicker}
                 focusToken={pickerFocusToken}
                 {...(pendingSourceLabel ? { insertAfterLabel: pendingSourceLabel } : {})}
                 excludeTriggers={pendingSource !== null}

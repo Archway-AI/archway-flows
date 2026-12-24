@@ -12,14 +12,18 @@ import {
   useEdgesState,
   useNodesState,
   useReactFlow,
+  useViewportStore,
   useUpdateNodeInternals,
   ViewportPortal,
+  getViewportForBounds,
   type Connection,
+  type Viewport,
 } from '@xyflow/react';
-import { ArrowDown, ArrowRight } from 'lucide-react';
+import { ArrowDown, ArrowRight, Maximize } from 'lucide-react';
 import {
   buildCanvasFocusOrder,
   flowRevisionKey,
+  plusFocusKey,
   isDirectionToastCurrent,
   resolveCanvasEntry,
   resolveCanvasTab,
@@ -29,6 +33,7 @@ import {
   type TabIntent,
 } from '../lib/canvas-focus';
 import {
+  computeFitBounds,
   computeFlowGeometry,
   resolveFlowDirection,
   SNAP_GRID,
@@ -37,6 +42,7 @@ import {
   type FlowGeometry,
   type FlowLine,
   type FlowPoint,
+  type FlowRect,
   type FocusEntry,
 } from '../lib/edge-layout';
 import {
@@ -44,6 +50,8 @@ import {
   isValidPortConnection,
   reactFlowToFlow,
   switchFlowDirection,
+  type StudioGraphEdge,
+  type StudioGraphNode,
 } from '../lib/graph';
 import type { RunStepDiffKind } from '../lib/run-diff';
 import { buildCanvasPathView } from '../lib/test-path';
@@ -75,7 +83,7 @@ interface FlowCanvasProps {
   onChange: (flow: StudioFlow) => void;
   onSelect: (nodeId: string) => void;
   onDropItem: (itemId: string, position?: { x: number; y: number }) => void;
-  onAddNext?: (nodeId: string, port: string, splice?: SpliceTarget) => void;
+  onAddNext?: (nodeId: string, port: string, splice?: SpliceTarget, returnFocusKey?: string) => void;
   onUndo?: () => void;
   palette?: readonly PaletteItem[];
   overlay?: ReactNode;
@@ -98,7 +106,95 @@ export type CanvasColorMode = 'light' | 'dark';
 export const NODE_ADD_HANDLE_EXTENT = 40;
 
 export const FIT_VIEW_OPTIONS = { maxZoom: 1, padding: '6%' } as const;
+export const FIT_PADDING_RATIO = 0.06;
 export const CANVAS_MIN_ZOOM = 0.1;
+export const TOAST_TOP_OFFSET = 12;
+export const TOAST_HEIGHT = 40;
+export const TOAST_CLEARANCE = TOAST_TOP_OFFSET + TOAST_HEIGHT + 16;
+export const FIT_LABEL = 'Fit';
+
+export interface FitPadding {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
+export function resolveFitPadding(size: { width: number; height: number }, withToast: boolean): FitPadding {
+  const x = Math.floor(size.width * FIT_PADDING_RATIO);
+  const y = Math.floor(size.height * FIT_PADDING_RATIO);
+  return { top: withToast ? Math.max(y, TOAST_CLEARANCE) : y, right: x, bottom: y, left: x };
+}
+
+export function resolveFitViewport(bounds: FlowRect | null, size: { width: number; height: number }, withToast: boolean): Viewport | null {
+  if (!bounds || size.width <= 0 || size.height <= 0) return null;
+  return getViewportForBounds(bounds, size.width, size.height, CANVAS_MIN_ZOOM, FIT_VIEW_OPTIONS.maxZoom, resolveFitPadding(size, withToast));
+}
+
+export function noteRects(nodes: readonly Pick<StudioGraphNode, 'position' | 'measured' | 'data'>[]): FlowRect[] {
+  return nodes
+    .filter(node => node.data.kind === 'note')
+    .map(node => ({ x: node.position.x, y: node.position.y, width: node.measured?.width ?? 0, height: node.measured?.height ?? 0 }));
+}
+
+export function edgesOnSameLine(edgeId: string, edgeIds: readonly string[], lineByEdge: ReadonlyMap<string, { line: Pick<FlowLine, 'id'> }>): Set<string> {
+  const lineId = lineByEdge.get(edgeId)?.line.id;
+  if (!lineId) return new Set([edgeId]);
+  return new Set(edgeIds.filter(id => lineByEdge.get(id)?.line.id === lineId));
+}
+
+export function applyCanvasDelete(input: {
+  nodes: StudioGraphNode[];
+  edges: readonly StudioGraphEdge[];
+  flow: StudioFlow;
+  deletedNodeIds: ReadonlySet<string>;
+  deletedEdgeIds: ReadonlySet<string>;
+}): StudioFlow | null {
+  const deleted = new Set([...input.deletedNodeIds].filter(id => input.nodes.some(node => node.id === id && node.data.isTrigger !== true)));
+  if (!deleted.size && !input.deletedEdgeIds.size) return null;
+  const remainingNodes = input.nodes.filter(node => !deleted.has(node.id));
+  const remainingEdges = input.edges.filter(edge => !input.deletedEdgeIds.has(edge.id) && !deleted.has(edge.source) && !deleted.has(edge.target));
+  return reactFlowToFlow(remainingNodes, remainingEdges, input.flow);
+}
+
+export interface FocusableCanvas {
+  focus: (options?: FocusOptions) => void;
+}
+
+export function createLineActions(input: {
+  edges: () => readonly StudioGraphEdge[];
+  nodes: () => StudioGraphNode[];
+  flow: () => StudioFlow;
+  lineByEdge: () => ReadonlyMap<string, { line: Pick<FlowLine, 'id'> }>;
+  setEdges: (edges: StudioGraphEdge[]) => void;
+  commit: (flow: StudioFlow) => void;
+  canvas: () => FocusableCanvas | null;
+  editable: () => boolean;
+}) {
+  const sameLine = (edgeId: string) => edgesOnSameLine(edgeId, input.edges().map(edge => edge.id), input.lineByEdge());
+  const focusCanvas = () => input.canvas()?.focus({ preventScroll: true });
+  return {
+    select(edgeId: string) {
+      const ids = sameLine(edgeId);
+      input.setEdges(input.edges().map(edge => ({ ...edge, selected: ids.has(edge.id) })));
+      focusCanvas();
+    },
+    expand(edgeIds: Iterable<string>): Set<string> {
+      const result = new Set<string>();
+      for (const id of edgeIds) for (const same of sameLine(id)) result.add(same);
+      return result;
+    },
+    remove(edgeId: string) {
+      if (!input.editable()) return;
+      const ids = sameLine(edgeId);
+      const next = applyCanvasDelete({ nodes: input.nodes(), edges: input.edges(), flow: input.flow(), deletedNodeIds: new Set(), deletedEdgeIds: ids });
+      if (!next) return;
+      input.setEdges(input.edges().filter(edge => !ids.has(edge.id)));
+      input.commit(next);
+      focusCanvas();
+    },
+  };
+}
 
 export const CANVAS_SNAP_GRID = SNAP_GRID;
 
@@ -377,7 +473,9 @@ function CanvasInner({
     },
     [reportSelect],
   );
-  const { screenToFlowPosition, getInternalNode, getZoom, setCenter, fitView } = useReactFlow();
+  const { screenToFlowPosition, getInternalNode, getZoom, setCenter, setViewport } = useReactFlow();
+  const paneWidth = useViewportStore(state => state.width);
+  const paneHeight = useViewportStore(state => state.height);
   const updateNodeInternals = useUpdateNodeInternals();
   const handledFocusSeqRef = useRef<number | null>(null);
   const addNextRef = useRef(onAddNext);
@@ -387,7 +485,8 @@ function CanvasInner({
   const canAddNext = editable && Boolean(onAddNext);
   const direction = resolveFlowDirection(flow);
   const [toast, setToast] = useState<DirectionToast | null>(null);
-  const [refitSeq, setRefitSeq] = useState(0);
+  const pendingRefitRef = useRef(false);
+  const initialFitDoneRef = useRef(false);
   const flowRef = useRef(flow);
   flowRef.current = flow;
   const editableRef = useRef(editable);
@@ -483,12 +582,6 @@ function CanvasInner({
     });
   }, [converted, flow, validation, pathView, diffByNode, selectedNodeId, direction, setNodes, setEdges]);
 
-  useEffect(() => {
-    if (!refitSeq) return;
-    const frame = window.requestAnimationFrame(() => void fitView({ ...FIT_VIEW_OPTIONS, duration: prefersReducedMotion() ? 0 : 220 }));
-    return () => window.cancelAnimationFrame(frame);
-  }, [refitSeq, direction, fitView]);
-
   const renderedDirection = (nodes.find(node => node.data.kind !== 'note')?.data as { direction?: string } | undefined)?.direction;
   const stepIdsKey = nodes.filter(node => node.data.kind !== 'note').map(node => node.id).join('\n');
   useEffect(() => {
@@ -508,6 +601,33 @@ function CanvasInner({
     return computeFlowGeometry(flow, positions, direction);
   }, [flow, direction, positionsKey]);
 
+  const geometryRef = useRef(geometry);
+  geometryRef.current = geometry;
+  const fitFlow = useCallback(
+    (options: { animate: boolean; withToast: boolean }) => {
+      const positions: Record<string, FlowPoint> = Object.create(null);
+      for (const node of nodesRef.current) if (node.data.kind !== 'note') positions[node.id] = node.position;
+      const viewport = resolveFitViewport(computeFitBounds(geometryRef.current, positions, noteRects(nodesRef.current)), { width: paneWidth, height: paneHeight }, options.withToast);
+      if (viewport) void setViewport(viewport, { duration: options.animate && !prefersReducedMotion() ? 220 : 0 });
+    },
+    [paneWidth, paneHeight, setViewport],
+  );
+
+  useEffect(() => {
+    if (initialFitDoneRef.current || paneWidth <= 0 || paneHeight <= 0) return;
+    initialFitDoneRef.current = true;
+    fitFlow({ animate: false, withToast: false });
+  }, [paneWidth, paneHeight, fitFlow]);
+
+  useEffect(() => {
+    if (!pendingRefitRef.current || renderedDirection !== direction) return;
+    const frame = window.requestAnimationFrame(() => {
+      pendingRefitRef.current = false;
+      fitFlow({ animate: true, withToast: true });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [geometry, renderedDirection, direction, fitFlow]);
+
   const titles = useMemo(() => {
     const outgoing = new Set(flow.edges.map(edge => edge.from));
     const map = new Map<string, string>();
@@ -519,12 +639,38 @@ function CanvasInner({
   const insertOnLine = useCallback((line: FlowLine) => {
     const port = line.ports[0];
     if (!port) return;
-    if (line.to) addNextRef.current?.(line.from, port, { ports: line.ports, target: line.to });
-    else addNextRef.current?.(line.from, port);
+    const returnFocusKey = plusFocusKey(line.id);
+    if (line.to) addNextRef.current?.(line.from, port, { ports: line.ports, target: line.to }, returnFocusKey);
+    else addNextRef.current?.(line.from, port, undefined, returnFocusKey);
   }, []);
 
+  const lineByEdge = useMemo(() => mapEdgesToLines(edges, geometry), [edges, geometry]);
+  const edgesRef = useRef(edges);
+  edgesRef.current = edges;
+  const lineByEdgeRef = useRef(lineByEdge);
+  lineByEdgeRef.current = lineByEdge;
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+  const interactiveDeleteRef = useRef(interactiveDelete);
+  interactiveDeleteRef.current = interactiveDelete;
+  const lineActions = useMemo(
+    () =>
+      createLineActions({
+        edges: () => edgesRef.current,
+        nodes: () => nodesRef.current,
+        flow: () => flowRef.current,
+        lineByEdge: () => lineByEdgeRef.current,
+        setEdges,
+        commit: next => onChangeRef.current(next),
+        canvas: () => canvasRef.current,
+        editable: () => editableRef.current && interactiveDeleteRef.current,
+      }),
+    [setEdges],
+  );
+  const removeLine = useCallback((edgeId: string) => lineActions.remove(edgeId), [lineActions]);
+
   const displayEdges = useMemo(() => {
-    const lines = mapEdgesToLines(edges, geometry);
+    const lines = lineByEdge;
     return edges.map(edge => {
       const match = lines.get(edge.id);
       const data: FlowEdgeData = {
@@ -534,10 +680,11 @@ function CanvasInner({
         fromTitle: titles.get(edge.source) ?? edge.source,
         direction,
         ...(canAddNext ? { onInsert: insertOnLine } : {}),
+        ...(deleteEnabled ? { onRemove: removeLine } : {}),
       };
       return { ...edge, type: 'flow' as const, data };
     });
-  }, [edges, geometry, canAddNext, titles, insertOnLine, direction]);
+  }, [edges, lineByEdge, canAddNext, titles, insertOnLine, direction, deleteEnabled, removeLine]);
 
   const switchDirection = useCallback(
     (next: FlowDirection) => {
@@ -546,7 +693,7 @@ function CanvasInner({
       const switched = switchFlowDirection(flow, next);
       onChange(switched);
       setToast({ message: describeDirectionSwitch(next), seq: Date.now(), revision: flowRevisionKey(switched) });
-      setRefitSeq(seq => seq + 1);
+      pendingRefitRef.current = true;
     },
     [editable, direction, flow, onChange],
   );
@@ -688,6 +835,7 @@ function CanvasInner({
   return (
     <div
       ref={canvasRef}
+      tabIndex={-1}
       className="studio-canvas"
       data-direction={direction}
       onKeyDown={handleCanvasKeyDown}
@@ -722,6 +870,7 @@ function CanvasInner({
         isValidConnection={connection => isValidPortConnection(connection as Connection, flow)}
         onSelectionChange={handleSelectionChange}
         onNodeClick={(_, node) => dispatchSelect(node.id)}
+        onEdgeClick={(_, edge) => lineActions.select(edge.id)}
         onPaneClick={() => dispatchSelect('')}
         onNodeDragStop={(_, node) => {
           if (!editable) return;
@@ -736,23 +885,27 @@ function CanvasInner({
         })}
         onDelete={({ nodes: deletedNodes, edges: deletedEdges }) => {
           if (!deleteEnabled) return;
-          const deleted = new Set(deletedNodes.filter(node => node.data.isTrigger !== true).map(node => node.id));
-          const deletedEdgeIds = new Set(deletedEdges.map(edge => edge.id));
-          if (!deleted.size && !deletedEdgeIds.size) return;
-          const remainingNodes = nodes.filter(node => !deleted.has(node.id) || node.data.isTrigger === true);
-          const remainingEdges = edges.filter(edge => !deletedEdgeIds.has(edge.id) && !deleted.has(edge.source) && !deleted.has(edge.target));
-          onChange(reactFlowToFlow(remainingNodes, remainingEdges, flow));
-          if (selectedRef.current && deleted.has(selectedRef.current)) reportSelect('');
+          const deletedNodeIds = new Set(deletedNodes.map(node => node.id));
+          const next = applyCanvasDelete({ nodes, edges, flow, deletedNodeIds, deletedEdgeIds: lineActions.expand(deletedEdges.map(edge => edge.id)) });
+          if (!next) return;
+          onChange(next);
+          if (selectedRef.current && deletedNodeIds.has(selectedRef.current) && selectedRef.current !== flow.trigger.id) reportSelect('');
         }}
         deleteKeyCode={resolveDeleteKeyCode({ editable, interactiveDelete, canvasFocused })}
         snapToGrid
         snapGrid={CANVAS_SNAP_GRID}
         minZoom={CANVAS_MIN_ZOOM}
-        fitView
-        fitViewOptions={FIT_VIEW_OPTIONS}
         forceColorMode={frame?.mode ?? colorMode}
       >
-        <Controls className="nokey" showInteractive={false} fitViewOptions={FIT_VIEW_OPTIONS}>
+        <Controls className="nokey" showInteractive={false} showFitView={false}>
+          <ControlButton
+            className="react-flow__controls-fitview"
+            aria-label={FIT_LABEL}
+            title={FIT_LABEL}
+            onClick={() => fitFlow({ animate: true, withToast: toastCurrent })}
+          >
+            <Maximize size={12} aria-hidden="true" />
+          </ControlButton>
           {editable &&
             DIRECTION_CHOICES.map(choice => (
               <ControlButton
@@ -781,7 +934,7 @@ function CanvasInner({
           />
         </ViewportPortal>
         {toastCurrent && (
-          <Panel position="top-center" className="studio-canvas-toast nokey" role="status" aria-live="polite">
+          <Panel position="top-center" className="studio-canvas-toast nokey" role="status" aria-live="polite" style={{ marginTop: TOAST_TOP_OFFSET }}>
             <span>{toast.message}</span>
             {onUndo && (
               <button

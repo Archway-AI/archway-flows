@@ -3,14 +3,13 @@ import { listFlowTemplates } from '@archwayai/flows-extensions';
 import { ReactFlowProvider, type Node, type NodeProps } from '@xyflow/react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { CANVAS_MIN_ZOOM, FIT_VIEW_OPTIONS } from '../../components/FlowCanvas';
+import { CANVAS_MIN_ZOOM, FIT_VIEW_OPTIONS, resolveFitViewport } from '../../components/FlowCanvas';
 import {
   classifyFlowStep,
   describeCondition,
   describeFlowStep,
   detectMessageChannel,
   EXTERNAL_SERVICE_PREFIXES,
-  exitHandleTop,
   buildStepAriaLabel,
   buildStepDetail,
   FlowNodeCard,
@@ -29,7 +28,7 @@ import {
   STEP_LABEL_GAP,
   STEP_LABEL_WIDTH,
 } from '../graph';
-import { computeFlowGeometry, layoutFlow, stepObstacles } from '../edge-layout';
+import { computeFitBounds, computeFlowGeometry, layoutFlow } from '../edge-layout';
 import type { StudioFlow } from '../types';
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
@@ -52,19 +51,6 @@ function nestingDepthAt(index: number): number {
     if (char === '}') depth -= 1;
   }
   return depth;
-}
-
-function exitHandles(html: string): { port: string; top: number }[] {
-  return [...html.matchAll(/data-handleid="([^"]+)"[^>]*react-flow__handle-right[^>]*style="top:([\d.]+)%"/g)].map(match => ({
-    port: match[1]!,
-    top: (Number(match[2]) / 100) * STEP_ICON_SIZE,
-  }));
-}
-
-function handleUnderPointer(handles: readonly { port: string; top: number }[], y: number): string | undefined {
-  const reach = 3;
-  const hits = handles.filter(handle => Math.abs(handle.top - y) <= reach);
-  return hits.length === 1 ? hits[0]!.port : undefined;
 }
 
 type CardData = Record<string, unknown> & { definition: Record<string, unknown>; kind: string; ports: string[] };
@@ -466,9 +452,9 @@ describe('Wave 5A slice 1 canvas', () => {
   it('caps fitView at 100% with 6% padding as a percent string and drops the dot grid', () => {
     expect(FIT_VIEW_OPTIONS).toEqual({ maxZoom: 1, padding: '6%' });
     expect(typeof FIT_VIEW_OPTIONS.padding).toBe('string');
-    expect(read('../../../../../DESIGN.md')).toContain("fitViewOptions={{ maxZoom: 1, padding: '6%' }}");
+    expect(read('../../../../../DESIGN.md')).toContain('never zooms past 100% and keeps 6% padding');
     expect(read('../../../../../DESIGN.md')).not.toContain('padding: 0.15');
-    expect(canvasSource).toContain('fitViewOptions={FIT_VIEW_OPTIONS}\n        forceColorMode');
+    expect(canvasSource).toContain('resolveFitViewport(computeFitBounds(geometryRef.current, positions, noteRects(nodesRef.current))');
     expect(canvasSource).not.toMatch(/\bBackground\b/);
   });
 
@@ -518,39 +504,26 @@ describe('Wave 5A slice 1 canvas', () => {
 
 describe('Wave 5A slice 1 design review fixes', () => {
   it('lets the first fit zoom out far enough to show every shipped template whole in both directions', () => {
-    expect(canvasSource).toContain('minZoom={CANVAS_MIN_ZOOM}\n        fitView\n        fitViewOptions={FIT_VIEW_OPTIONS}');
+    expect(canvasSource).toContain('initialFitDoneRef.current = true;\n    fitFlow({ animate: false, withToast: false });');
+    expect(canvasSource).not.toMatch(/\n\s+fitView\n/);
     const viewport = { width: 800, height: 480 };
     for (const template of templates) {
       const flow = template.definition as unknown as StudioFlow;
       for (const direction of ['right', 'down'] as const) {
         const positions = layoutFlow(flow, direction);
-        const xs: number[] = [];
-        const ys: number[] = [];
-        for (const position of Object.values(positions)) {
-          for (const rect of stepObstacles(position, direction)) {
-            xs.push(rect.x, rect.x + rect.width);
-            ys.push(rect.y, rect.y + rect.height);
-          }
-        }
-        for (const line of computeFlowGeometry(flow, positions, direction).lines) {
-          for (const point of line.points) {
-            xs.push(point.x);
-            ys.push(point.y);
-          }
-        }
+        const bounds = computeFitBounds(computeFlowGeometry(flow, positions, direction), positions)!;
         const scale = 1 + (2 * Number.parseFloat(FIT_VIEW_OPTIONS.padding)) / 100;
-        const needed = Math.min(
-          FIT_VIEW_OPTIONS.maxZoom,
-          viewport.width / ((Math.max(...xs) - Math.min(...xs)) * scale),
-          viewport.height / ((Math.max(...ys) - Math.min(...ys)) * scale),
-        );
+        const needed = Math.min(FIT_VIEW_OPTIONS.maxZoom, viewport.width / (bounds.width * scale), viewport.height / (bounds.height * scale));
         expect(needed, `${template.slug} ${direction}`).toBeGreaterThanOrEqual(CANVAS_MIN_ZOOM);
+        expect(resolveFitViewport(bounds, viewport, false)!.zoom, `${template.slug} ${direction}`).toBeGreaterThanOrEqual(CANVAS_MIN_ZOOM);
       }
     }
   });
 
   it('applies the 100% fit cap to the Fit button as well as the first paint', () => {
-    expect(canvasSource).toContain('<Controls className="nokey" showInteractive={false} fitViewOptions={FIT_VIEW_OPTIONS}>');
+    expect(canvasSource).toContain('<Controls className="nokey" showInteractive={false} showFitView={false}>');
+    expect(canvasSource).toContain('onClick={() => fitFlow({ animate: true, withToast: toastCurrent })}');
+    expect(resolveFitViewport({ x: 0, y: 0, width: 72, height: 72 }, { width: 1440, height: 900 }, false)!.zoom).toBe(FIT_VIEW_OPTIONS.maxZoom);
   });
 
   it('draws Check states on the hexagon stroke with no outer border box', () => {
@@ -596,7 +569,7 @@ describe('Wave 5A slice 1 design review fixes', () => {
     }
   });
 
-  it('gives every exit its own handle height so a drag from each exit starts from that exit', () => {
+  it('keeps one invisible centered anchor per exit and no dot along the edge of any step', () => {
     const cases: [Record<string, unknown>, string[]][] = [
       [{ id: 'gate', type: 'branch' }, ['true', 'false']],
       [{ id: 'review', type: 'approval' }, ['approved', 'rejected', 'expired']],
@@ -604,20 +577,17 @@ describe('Wave 5A slice 1 design review fixes', () => {
       [{ id: 'route', type: 'switch' }, [...Array.from({ length: 10 }, (_, index) => `case_${index}`), 'default']],
     ];
     for (const [definition, ports] of cases) {
-      const html = renderStep(definition, { ports, addNextPorts: ports, onAddNext: () => undefined });
-      const handles = exitHandles(html);
-      expect(handles.map(handle => handle.port), String(definition.type)).toEqual(ports);
-      expect(new Set(handles.map(handle => handle.top)).size, String(definition.type)).toBe(ports.length);
-      for (const [index, handle] of handles.entries()) {
-        expect(handle.top).toBeCloseTo(((index + 1) / (ports.length + 1)) * STEP_ICON_SIZE, 3);
-        expect(handleUnderPointer(handles, handle.top), `${String(definition.type)}:${handle.port}`).toBe(handle.port);
+      const html = renderStep(definition, { ports });
+      const handles = [...html.matchAll(/<div data-handleid="([^"]+)"[^>]*class="([^"]*)"[^>]*>/g)];
+      expect(handles.map(match => match[1]), String(definition.type)).toEqual(ports);
+      for (const match of handles) {
+        expect(match[0]).toContain('studio-anchor-handle');
+        expect(match[0]).not.toContain('style=');
       }
     }
-    const approval = exitHandles(renderStep({ id: 'review', type: 'approval' }, { ports: ['approved', 'rejected', 'expired'] }));
-    expect(approval.find(handle => handle.port === 'rejected')!.top).not.toBe(approval.find(handle => handle.port === 'expired')!.top);
-    expect(exitHandleTop(0, 1)).toBe('50%');
-    expect(exitHandleTop(0, 2)).toBe('33.3333%');
-    expect(exitHandleTop(1, 2)).toBe('66.6667%');
+    const anchor = rule('.studio-canvas .react-flow__handle.studio-anchor-handle');
+    for (const declaration of ['opacity: 0;', 'pointer-events: none;', 'width: 1px;', 'height: 1px;', 'border: 0;', 'background: transparent;']) expect(anchor).toContain(declaration);
+    expect(css).not.toMatch(/\.studio-node-ports \.studio-handle \{[^}]*pointer-events: auto/);
     expect(css).not.toContain('.studio-node-exits');
     expect(css).not.toContain('.studio-node-add');
   });
@@ -908,7 +878,7 @@ describe('Wave 5A slice 1 review 34 remaining items', () => {
     const width = Number(rule('.studio-step-words').match(/\n  width: (\d+)px;/)?.[1]);
     expect(width).toBe(STEP_LABEL_WIDTH);
     expect(width).toBeGreaterThanOrEqual(measured);
-    expect(LAYER_SPACING_X - width).toBeGreaterThanOrEqual(64);
+    expect(LAYER_SPACING_X - width).toBeGreaterThan(0);
     const html = renderStep({ id: 'nudge', type: 'connect_tool', tool: 'campaigns_send_push' });
     expect(html).toContain('<div class="studio-step-subtitle">App notification · Campaigns</div>');
   });

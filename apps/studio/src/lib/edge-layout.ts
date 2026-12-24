@@ -24,7 +24,7 @@ export const DEFAULT_FLOW_DIRECTION: FlowDirection = 'right';
 export const FLOW_DIRECTION_STORAGE_KEY = 'archway-flows.direction';
 export const DIRECTION_METRICS: Readonly<Record<FlowDirection, DirectionMetrics>> = {
   right: { lane: 184, plainGap: 98, split: 48 },
-  down: { lane: 300, plainGap: 48, split: 24 },
+  down: { lane: 304, plainGap: 48, split: 24 },
 };
 
 export const STEP_SIZE = 72;
@@ -602,17 +602,38 @@ function segmentsTouch(a: FlowPoint, b: FlowPoint, c: FlowPoint, d: FlowPoint): 
   return r.x <= t.x + t.width && t.x <= r.x + r.width && r.y <= t.y + t.height && t.y <= r.y + r.height;
 }
 
-function crossesLines(points: readonly FlowPoint[], endBox: FlowRect, lines: readonly FlowLine[], from: string): boolean {
+function pastTurn(points: readonly FlowPoint[], direction: FlowDirection, turn: number): FlowPoint[] {
+  const out: FlowPoint[] = [];
+  for (let i = 1; i < points.length; i++) {
+    const p = points[i - 1]!;
+    const q = points[i]!;
+    if (along(direction, q) <= turn) continue;
+    const start = along(direction, p) > turn ? p : toPoint(direction, turn + 1, direction === 'right' ? q.y : q.x);
+    if (!out.length) out.push(start);
+    out.push(q);
+  }
+  return out;
+}
+
+function crossesLines(points: readonly FlowPoint[], endBox: FlowRect, lines: readonly FlowLine[], from: string, direction: FlowDirection, turn: number, siblings: boolean): boolean {
+  const ownPart = pastTurn(points, direction, turn);
   return lines.some(line => {
-    if (line.from === from) return false;
+    const sibling = line.from === from;
+    if (sibling !== siblings) return false;
+    const mine = sibling ? ownPart : points;
     for (let j = 1; j < line.points.length; j++) {
       const c = line.points[j - 1]!;
       const d = line.points[j]!;
       if (segmentHitsRect(c, d, endBox)) return true;
-      for (let i = 1; i < points.length; i++) if (segmentsTouch(points[i - 1]!, points[i]!, c, d)) return true;
+      for (let i = 1; i < mine.length; i++) if (segmentsTouch(mine[i - 1]!, mine[i]!, c, d)) return true;
     }
     return false;
   });
+}
+
+export function openExitLane(line: Pick<FlowLine, 'points'>, fromCross: number, direction: FlowDirection): number {
+  const end = line.points[line.points.length - 1]!;
+  return Math.round(((direction === 'right' ? end.y : end.x) - fromCross) / DIRECTION_METRICS[direction].lane);
 }
 
 function routeOpen(
@@ -622,7 +643,8 @@ function routeOpen(
   obstacles: ReadonlyMap<string, readonly FlowRect[]>,
   reserved: FlowRect[],
   lines: readonly FlowLine[],
-): { points: FlowPoint[]; end: FlowPoint } {
+  minLane: number,
+): { points: FlowPoint[]; end: FlowPoint; lane: number; crossing: boolean } {
   const { split, lane } = DIRECTION_METRICS[direction];
   const s0 = from.a + STEP_SIZE;
   const length = openExitLength(direction, group.label);
@@ -635,22 +657,35 @@ function routeOpen(
       countCollisions(points, obstacles) > 0 ||
       [...obstacles.values()].some(rects => rects.some(rect => rectsOverlap(endBox, rect))) ||
       reserved.some(rect => rectsOverlap(endBox, rect, 4)) ||
-      crossesLines(points, endBox, lines, group.from);
-    return { points: simplify(points), end, endBox, blocked };
+      crossesLines(points, endBox, lines, group.from, direction, s0 + split, true);
+    const crossing = crossesLines(points, endBox, lines, group.from, direction, s0 + split, false);
+    return { points: simplify(points), end, endBox, blocked, crossing };
   };
   const lanes = group.first ? [0] : [];
-  for (let k = 1; k <= 40; k++) lanes.push(k, -k);
-  let fallback: ReturnType<typeof attempt> | undefined;
-  for (const k of lanes) {
-    const result = attempt(from.c + k * lane);
-    fallback ??= result;
-    if (!result.blocked) {
-      reserved.push(result.endBox);
-      return { points: result.points, end: result.end };
-    }
+  for (let k = Math.max(1, minLane); k <= minLane + 40; k++) lanes.push(k);
+  const tried = lanes.map(k => ({ ...attempt(from.c + k * lane), lane: k }));
+  const chosen = tried.find(result => !result.blocked && !result.crossing) ?? tried.find(result => !result.blocked) ?? tried[0]!;
+  reserved.push(chosen.endBox);
+  return { points: chosen.points, end: chosen.end, lane: chosen.lane, crossing: chosen.crossing };
+}
+
+function stubRects(points: readonly FlowPoint[], end: FlowPoint, direction: FlowDirection): FlowRect[] {
+  const rects: FlowRect[] = [];
+  const first = points.length > 2 ? 1 : 0;
+  for (let i = first + 1; i < points.length; i++) {
+    const rect = segmentRect(points[i - 1]!, points[i]!);
+    rects.push({ x: rect.x - 2, y: rect.y - 2, width: rect.width + 4, height: rect.height + 4 });
   }
-  reserved.push(fallback!.endBox);
-  return { points: fallback!.points, end: fallback!.end };
+  rects.push(openEndRect(direction, end));
+  return rects;
+}
+
+function lineTouchesRects(points: readonly FlowPoint[], rects: readonly FlowRect[]): boolean {
+  for (let i = 1; i < points.length; i++) {
+    const segment = segmentRect(points[i - 1]!, points[i]!);
+    if (rects.some(rect => segment.x <= rect.x + rect.width && rect.x <= segment.x + segment.width && segment.y <= rect.y + rect.height && rect.y <= segment.y + segment.height)) return true;
+  }
+  return false;
 }
 
 interface Piece {
@@ -697,7 +732,9 @@ export function placeLabelsAndPluses(lines: FlowLine[], obstacles: ReadonlyMap<s
     !rects.some(rect => rectsOverlap(box, rect, 2)) &&
     !taken.some(rect => rectsOverlap(box, rect, 4)) &&
     !pieces.some((own, j) => j !== i && !(allowTwins && twins(i, j)) && own.some(piece => rectsOverlap(box, piece.rect, 3)));
-  lines.forEach((line, i) => {
+  const labelOrder = [...lines.keys()].sort((a, b) => Number(lines[b]!.open) - Number(lines[a]!.open) || a - b);
+  labelOrder.forEach(i => {
+    const line = lines[i]!;
     if (!line.label) return;
     const own = pieces[i]!;
     if (own.length === 1) own[0]!.lead = split + LABEL_TURN_GAP;
@@ -712,7 +749,7 @@ export function placeLabelsAndPluses(lines: FlowLine[], obstacles: ReadonlyMap<s
         }
       }
     }
-    const placedTwin = lines.findIndex((other, j) => j < i && other.labelAt && !tight.has(j) && twins(i, j));
+    const placedTwin = lines.findIndex((other, j) => j !== i && other.labelAt && !tight.has(j) && twins(i, j));
     if (placedTwin < 0) {
       for (const piece of [...own].reverse()) {
         for (const spot of spotsOn(piece, width, LABEL_HEIGHT, 'start')) {
@@ -725,7 +762,7 @@ export function placeLabelsAndPluses(lines: FlowLine[], obstacles: ReadonlyMap<s
         }
       }
     }
-    if (lines.some((other, j) => j < i && other.labelAt && twins(i, j))) {
+    if (lines.some((other, j) => j !== i && other.labelAt && twins(i, j))) {
       line.labelShared = true;
       return;
     }
@@ -807,6 +844,7 @@ export function computeFlowGeometry(flow: StudioFlow, positions: Readonly<Record
   const lines: FlowLine[] = [];
   const reserved: FlowRect[] = [];
   const openGroups: [StepAxes, ExitGroup][] = [];
+  const routes = new Map<FlowLine, { from: StepAxes; to: StepAxes; next: boolean }>();
   for (const node of index.all) {
     const position = positions[node.id];
     if (!position) continue;
@@ -820,7 +858,7 @@ export function computeFlowGeometry(flow: StudioFlow, positions: Readonly<Record
       if (!target) continue;
       const to = stepAxes(target, direction);
       const next = (index.layers.get(group.to) ?? 0) === (index.layers.get(node.id) ?? 0) + 1;
-      lines.push({
+      const line: FlowLine = {
         id: `${node.id}>${group.to}`,
         from: node.id,
         to: group.to,
@@ -830,11 +868,16 @@ export function computeFlowGeometry(flow: StudioFlow, positions: Readonly<Record
         open: false,
         points: routeConnected(from, to, next, direction, obstacles),
         labelWidth: measureLabelWidth(group.label),
-      });
+      };
+      lines.push(line);
+      routes.set(line, { from, to, next });
     }
   }
+  const lastOpenLane = new Map<string, number>();
+  const stubs: { from: string; rects: FlowRect[] }[] = [];
   for (const [from, group] of openGroups) {
-    const route = routeOpen(from, group, direction, obstacles, reserved, lines);
+    const route = routeOpen(from, group, direction, obstacles, reserved, lines, (lastOpenLane.get(group.from) ?? 0) + 1);
+    lastOpenLane.set(group.from, route.lane);
     lines.push({
       id: `${group.from}>open:${group.ports.join('+')}`,
       from: group.from,
@@ -846,11 +889,63 @@ export function computeFlowGeometry(flow: StudioFlow, positions: Readonly<Record
       labelWidth: measureLabelWidth(group.label),
       endAt: route.end,
     });
+    if (route.crossing) stubs.push({ from: group.from, rects: stubRects(route.points, route.end, direction) });
+  }
+  if (stubs.length) {
+    lines.forEach((line, i) => {
+      const route = routes.get(line);
+      if (!route) return;
+      const foreign = stubs.filter(stub => stub.from !== line.from);
+      const blockers = foreign.flatMap(stub => stub.rects);
+      if (!lineTouchesRects(line.points, blockers)) return;
+      const avoid = new Map<string, readonly FlowRect[]>(obstacles);
+      foreign.forEach((stub, k) => avoid.set(`stub:${k}`, stub.rects));
+      const points = routeConnected(route.from, route.to, route.next, direction, avoid);
+      if (countCollisions(points, obstacles) === 0 && !lineTouchesRects(points, blockers)) lines[i] = { ...line, points };
+    });
   }
   const placementObstacles = new Map<string, FlowRect[]>(obstacles);
   reserved.forEach((rect, i) => placementObstacles.set(`open:${i}`, [rect]));
   placeLabelsAndPluses(lines, placementObstacles, direction);
   return { direction, lines, obstacles, focusOrder: buildFocusOrder(index, lines, positions, direction) };
+}
+
+export const END_WORDS_HEIGHT = 16;
+
+export function openEndWordsRect(direction: FlowDirection, end: FlowPoint): FlowRect {
+  if (direction === 'right') return { x: end.x, y: end.y - END_WORDS_HEIGHT / 2, width: END_MARK_REACH, height: END_WORDS_HEIGHT };
+  return { x: end.x - 4, y: end.y + 4, width: END_MARK_REACH, height: END_WORDS_HEIGHT };
+}
+
+export function unionRects(rects: readonly FlowRect[]): FlowRect | null {
+  if (!rects.length) return null;
+  let left = Number.POSITIVE_INFINITY;
+  let top = Number.POSITIVE_INFINITY;
+  let right = Number.NEGATIVE_INFINITY;
+  let bottom = Number.NEGATIVE_INFINITY;
+  for (const rect of rects) {
+    left = Math.min(left, rect.x);
+    top = Math.min(top, rect.y);
+    right = Math.max(right, rect.x + rect.width);
+    bottom = Math.max(bottom, rect.y + rect.height);
+  }
+  return { x: left, y: top, width: right - left, height: bottom - top };
+}
+
+export function flowContentRects(geometry: FlowGeometry, positions: Readonly<Record<string, FlowPoint>>): FlowRect[] {
+  const rects: FlowRect[] = [];
+  for (const position of Object.values(positions)) rects.push(...stepObstacles(position, geometry.direction));
+  for (const line of geometry.lines) {
+    for (const point of line.points) rects.push({ x: point.x, y: point.y, width: 0, height: 0 });
+    if (line.labelAt && line.label) rects.push(boxAt(line.labelAt, line.labelWidth, LABEL_HEIGHT));
+    if (line.plusAt) rects.push(boxAt(line.plusAt, PLUS_HIT_SIZE, PLUS_HIT_SIZE));
+    if (line.open && line.endAt) rects.push(openEndRect(geometry.direction, line.endAt), openEndWordsRect(geometry.direction, line.endAt));
+  }
+  return rects;
+}
+
+export function computeFitBounds(geometry: FlowGeometry, positions: Readonly<Record<string, FlowPoint>>, extra: readonly FlowRect[] = []): FlowRect | null {
+  return unionRects([...flowContentRects(geometry, positions), ...extra]);
 }
 
 export function buildRoundedPath(points: readonly FlowPoint[], radius = CORNER_RADIUS): string {

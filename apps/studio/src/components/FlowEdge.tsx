@@ -1,7 +1,7 @@
 'use client';
 
 import { BaseEdge, EdgeLabelRenderer, useViewportStore, type Edge, type EdgeProps } from '@xyflow/react';
-import { AlertCircle, Plus } from 'lucide-react';
+import { AlertCircle, Plus, Trash2 } from 'lucide-react';
 import { useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
 import {
   AROUND_CLEARANCE,
@@ -29,6 +29,7 @@ export interface FlowEdgeData extends Record<string, unknown> {
   fromTitle?: string;
   direction?: FlowDirection;
   onInsert?: (line: FlowLine) => void;
+  onRemove?: (edgeId: string) => void;
 }
 
 export type FlowEdgeType = Edge<FlowEdgeData, 'flow'>;
@@ -135,6 +136,61 @@ export function EdgePlusButton({
   );
 }
 
+export const REMOVE_LINE_LABEL = 'Remove line';
+
+function pieceAt(points: readonly FlowPoint[], spot: FlowPoint): { horizontal: boolean } {
+  for (let i = 1; i < points.length; i++) {
+    const p = points[i - 1]!;
+    const q = points[i]!;
+    const within = spot.x >= Math.min(p.x, q.x) - 1 && spot.x <= Math.max(p.x, q.x) + 1 && spot.y >= Math.min(p.y, q.y) - 1 && spot.y <= Math.max(p.y, q.y) + 1;
+    if (within && p.x !== q.x) return { horizontal: true };
+    if (within && p.y !== q.y) return { horizontal: false };
+  }
+  return { horizontal: true };
+}
+
+function longestMidpoint(points: readonly FlowPoint[]): FlowPoint {
+  let best = points[0] ?? { x: 0, y: 0 };
+  let bestLength = -1;
+  for (let i = 1; i < points.length; i++) {
+    const p = points[i - 1]!;
+    const q = points[i]!;
+    const length = Math.abs(q.x - p.x) + Math.abs(q.y - p.y);
+    if (length > bestLength) {
+      bestLength = length;
+      best = { x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 };
+    }
+  }
+  return best;
+}
+
+export function removeButtonSpot(points: readonly FlowPoint[], plusAt: FlowPoint | undefined): FlowPoint {
+  if (!plusAt) return longestMidpoint(points);
+  return pieceAt(points, plusAt).horizontal ? { x: plusAt.x, y: plusAt.y - PLUS_HIT_SIZE } : { x: plusAt.x + PLUS_HIT_SIZE, y: plusAt.y };
+}
+
+export function EdgeRemoveButton({ at, onRemove }: { at: FlowPoint; onRemove: () => void }) {
+  return (
+    <button
+      type="button"
+      className="studio-edge-remove nodrag nopan nokey"
+      style={{ ...placeAt(at), width: PLUS_HIT_SIZE, height: PLUS_HIT_SIZE }}
+      aria-label={REMOVE_LINE_LABEL}
+      title={REMOVE_LINE_LABEL}
+      onKeyDown={stopCanvasKeys}
+      onPointerDown={event => event.stopPropagation()}
+      onClick={event => {
+        event.stopPropagation();
+        onRemove();
+      }}
+    >
+      <span className="studio-edge-remove-disc" aria-hidden="true">
+        <Trash2 size={13} />
+      </span>
+    </button>
+  );
+}
+
 export function resolveEdgePoints(input: {
   line: FlowLine | undefined;
   source: string;
@@ -148,7 +204,7 @@ export function resolveEdgePoints(input: {
   return fallbackOrthogonalPoints(input.sourcePoint, input.targetPoint, input.direction);
 }
 
-export function FlowEdge({ id, data, source, target, sourceX, sourceY, targetX, targetY, className }: EdgeProps<FlowEdgeType> & { className?: string }) {
+export function FlowEdge({ id, data, selected, source, target, sourceX, sourceY, targetX, targetY, className }: EdgeProps<FlowEdgeType> & { className?: string }) {
   const zoomVisible = useViewportStore(state => state.transform[2] >= PLUS_MIN_ZOOM);
   const line = data?.line;
   const points = resolveEdgePoints({
@@ -163,13 +219,16 @@ export function FlowEdge({ id, data, source, target, sourceX, sourceY, targetX, 
   const primary = data?.primary !== false;
   const showPlus = Boolean(primary && line?.plusAt && data?.editing && zoomVisible && data?.onInsert);
   const showLabel = Boolean(primary && line?.label && line.labelAt && !line.labelShared);
+  const onRemove = data?.onRemove;
+  const showRemove = Boolean(primary && selected && data?.editing && onRemove);
   return (
     <>
       <BaseEdge id={id} path={path} className={`studio-flow-line${className ? ` ${className}` : ''}`} interactionWidth={16} />
-      {line && (showLabel || showPlus) && (
+      {(showLabel || showPlus || showRemove) && (
         <EdgeLabelRenderer>
-          {showLabel && <EdgeLabelPill line={line} />}
-          {showPlus && <EdgePlusButton line={line} fromTitle={data?.fromTitle ?? ''} onClick={() => data?.onInsert?.(line)} />}
+          {line && showLabel && <EdgeLabelPill line={line} />}
+          {line && showPlus && <EdgePlusButton line={line} fromTitle={data?.fromTitle ?? ''} onClick={() => data?.onInsert?.(line)} />}
+          {showRemove && onRemove && <EdgeRemoveButton at={removeButtonSpot(points, showPlus ? line?.plusAt : undefined)} onRemove={() => onRemove(id)} />}
         </EdgeLabelRenderer>
       )}
     </>

@@ -2356,8 +2356,15 @@ a {
   pointer-events: none;
 }
 
-.studio-node-ports .studio-handle {
-  pointer-events: auto;
+.studio-canvas .react-flow__handle.studio-anchor-handle {
+  width: 1px;
+  min-width: 0;
+  height: 1px;
+  min-height: 0;
+  border: 0;
+  background: transparent;
+  opacity: 0;
+  pointer-events: none;
 }
 
 .studio-port-label {
@@ -3927,6 +3934,54 @@ a {
   outline-offset: 2px;
 }
 
+.studio-edge-remove {
+  position: absolute;
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--ds-danger);
+  cursor: pointer;
+  pointer-events: all;
+}
+
+.studio-edge-remove-disc {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 24px;
+  height: 24px;
+  border: 1px solid var(--ds-danger);
+  border-radius: 50%;
+  background-color: var(--ds-card);
+  transition: background-color var(--dur-micro) ease, color var(--dur-micro) ease;
+}
+
+.studio-edge-remove:hover .studio-edge-remove-disc,
+.studio-edge-remove:focus-visible .studio-edge-remove-disc {
+  background-color: var(--ds-danger);
+  color: var(--ds-card);
+}
+
+.studio-edge-remove:focus-visible {
+  outline: none;
+}
+
+.studio-edge-remove:focus-visible .studio-edge-remove-disc {
+  outline: 2px solid var(--studio-focus);
+  outline-offset: 2px;
+}
+
+.studio-canvas:focus {
+  outline: none;
+}
+
 .studio-open-exits {
   position: absolute;
   top: 0;
@@ -3999,7 +4054,8 @@ a {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .studio-edge-plus-disc {
+  .studio-edge-plus-disc,
+  .studio-edge-remove-disc {
     transition: none;
   }
 }
