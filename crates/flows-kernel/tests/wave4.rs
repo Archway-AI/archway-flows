@@ -425,7 +425,10 @@ fn raw_secrets_in_model_credential_and_url_fields_are_refused() {
         ("m", key),
         (
             "m",
-            concat!("connect:shop_a/sk", "-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789"),
+            concat!(
+                "connect:shop_a/sk",
+                "-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789"
+            ),
         ),
     ] {
         let llm = json!({"provider":"anthropic","model":model,"credentialRef":cred});
@@ -436,7 +439,10 @@ fn raw_secrets_in_model_credential_and_url_fields_are_refused() {
     }
     for url in [
         "https://user:pass@files.example.com/a",
-        concat!("https://files.example.com/a?x=sk", "-proj-abcdefghijklmnopqrstuvwxyz0123456789"),
+        concat!(
+            "https://files.example.com/a?x=sk",
+            "-proj-abcdefghijklmnopqrstuvwxyz0123456789"
+        ),
     ] {
         assert!(
             !validate_flow_value(&fetch(json!({"url":url}))).valid,
