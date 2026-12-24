@@ -6,7 +6,10 @@ use std::{
     time::Duration,
 };
 
-use flows_http::ssrf::{is_blocked_hostname, is_private_ip};
+use flows_http::{
+    SecretResolver,
+    ssrf::{is_blocked_hostname, is_private_ip},
+};
 use reqwest::{StatusCode, Url};
 use serde::Deserialize;
 use tokio::time::Instant;
@@ -36,8 +39,24 @@ struct BindingsResponse {
 struct RemoteBinding {
     profile_slug: String,
     url: String,
-    #[serde(alias = "bearer")]
-    token: String,
+    #[serde(default)]
+    auth_kind: Option<String>,
+    #[serde(default)]
+    credential_ref: Option<String>,
+    #[serde(default, alias = "bearer")]
+    token: Option<String>,
+    #[serde(default = "default_enabled")]
+    enabled: bool,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+fn valid_token(token: &str) -> bool {
+    !token.trim().is_empty()
+        && token.len() <= MAX_TOKEN_BYTES
+        && !token.chars().any(|c| c.is_control())
 }
 
 struct CachedOrg {
@@ -60,6 +79,7 @@ pub struct ConnectBindingStore {
     ttl: Duration,
     negative_ttl: Duration,
     allow_loopback: bool,
+    secret_resolver: Option<Arc<dyn SecretResolver>>,
     state: Mutex<State>,
 }
 
@@ -86,6 +106,7 @@ impl ConnectBindingStore {
             ttl: DEFAULT_BINDING_TTL,
             negative_ttl: DEFAULT_NEGATIVE_TTL,
             allow_loopback: false,
+            secret_resolver: None,
             state: Mutex::default(),
         }
     }
@@ -97,6 +118,11 @@ impl ConnectBindingStore {
 
     pub fn allow_loopback_endpoints(mut self, allow: bool) -> Self {
         self.allow_loopback = allow;
+        self
+    }
+
+    pub fn with_secret_resolver(mut self, resolver: Arc<dyn SecretResolver>) -> Self {
+        self.secret_resolver = Some(resolver);
         self
     }
 
@@ -305,23 +331,51 @@ impl ConnectBindingStore {
         }
         let mut bindings = BTreeMap::new();
         for binding in parsed.bindings {
-            if !valid_profile(&binding.profile_slug)
-                || binding.token.trim().is_empty()
-                || binding.token.len() > MAX_TOKEN_BYTES
-                || binding.token.chars().any(|c| c.is_control())
+            if !binding.enabled
+                || !valid_profile(&binding.profile_slug)
                 || !self.safe_endpoint(&binding.url).await
             {
                 continue;
             }
+            let Some(bearer) = self.bearer_for(org_id, &binding).await else {
+                continue;
+            };
             bindings.insert(
                 binding.profile_slug,
                 ConnectEndpoint {
                     url: binding.url,
-                    bearer: binding.token,
+                    bearer,
                 },
             );
         }
         Ok(bindings)
+    }
+
+    async fn bearer_for(&self, org_id: &str, binding: &RemoteBinding) -> Option<String> {
+        if let Some(token) = binding.token.as_deref() {
+            return valid_token(token).then(|| token.to_owned());
+        }
+        let prefix = format!("connect:{}/", binding.profile_slug);
+        let secret_ref = match binding.credential_ref.as_deref() {
+            Some(reference) if reference.starts_with(&prefix) => reference.to_owned(),
+            Some(_) => return None,
+            None if matches!(
+                binding.auth_kind.as_deref(),
+                Some("console_oauth" | "connect_managed")
+            ) =>
+            {
+                format!("{prefix}access_token")
+            }
+            None => return None,
+        };
+        let host = Url::parse(&binding.url).ok()?.host_str()?.to_owned();
+        let resolver = self.secret_resolver.as_ref()?;
+        let value = resolver
+            .resolve_for_host(org_id, &secret_ref, &host)
+            .await
+            .ok()?;
+        let token = value.expose().to_owned();
+        valid_token(&token).then_some(token)
     }
 
     async fn safe_endpoint(&self, raw: &str) -> bool {
@@ -471,6 +525,128 @@ mod tests {
 
     fn store(api: &Api) -> ConnectBindingStore {
         ConnectBindingStore::new(&api.url, "secret").allow_loopback_endpoints(true)
+    }
+
+    struct StubSecrets {
+        calls: Mutex<Vec<(String, String, String)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SecretResolver for StubSecrets {
+        async fn resolve_for_host(
+            &self,
+            org_id: &str,
+            secret_ref: &str,
+            target_host: &str,
+        ) -> Result<flows_http::SecretValue, flows_http::HttpError> {
+            self.calls.lock().unwrap().push((
+                org_id.to_owned(),
+                secret_ref.to_owned(),
+                target_host.to_owned(),
+            ));
+            match secret_ref {
+                "connect:stripe/api_token" => Ok(flows_http::SecretValue::new("stripe-token")),
+                "connect:shopify/access_token" => Ok(flows_http::SecretValue::new("oauth-token")),
+                "connect:blank/api_token" => Ok(flows_http::SecretValue::new("")),
+                "connect:ctrl/api_token" => Ok(flows_http::SecretValue::new("a\nb")),
+                _ => Err(flows_http::HttpError::SecretResolutionFailed),
+            }
+        }
+    }
+
+    fn wave4b_binding(profile: &str, kind: &str, reference: Option<&str>, enabled: bool) -> Value {
+        let mut value = json!({
+            "profileSlug": profile,
+            "displayName": profile,
+            "url": "http://127.0.0.1:9/mcp",
+            "authKind": kind,
+            "enabled": enabled,
+            "status": "connected",
+        });
+        if let Some(reference) = reference {
+            value["credentialRef"] = json!(reference);
+        }
+        value
+    }
+
+    #[tokio::test]
+    async fn wave4b_contract_resolves_credential_refs_through_the_secret_resolver() {
+        let api = api(json!({
+            "ok": true,
+            "orgId": "org_acme",
+            "bindings": [
+                {
+                    "profileSlug": "stripe",
+                    "displayName": "Stripe",
+                    "url": "http://127.0.0.1:9/mcp",
+                    "authKind": "header_ref",
+                    "credentialRef": "connect:stripe/api_token",
+                    "enabled": true,
+                    "status": "connected"
+                },
+                wave4b_binding("crossed", "header_ref", Some("connect:other/api_token"), true),
+                wave4b_binding("disabled", "header_ref", Some("connect:disabled/api_token"), false),
+                wave4b_binding("shopify", "console_oauth", None, true),
+                wave4b_binding("managed", "connect_managed", None, true),
+                wave4b_binding("manual", "header_ref", None, true),
+                wave4b_binding("blank", "header_ref", Some("connect:blank/api_token"), true),
+                wave4b_binding("ctrl", "header_ref", Some("connect:ctrl/api_token"), true),
+                wave4b_binding("missing", "header_ref", Some("connect:missing/api_token"), true),
+            ]
+        }))
+        .await;
+        let secrets = Arc::new(StubSecrets {
+            calls: Mutex::default(),
+        });
+        let store = store(&api).with_secret_resolver(secrets.clone());
+        let stripe = store.resolve("org_acme", "stripe").await.unwrap().unwrap();
+        assert_eq!(stripe.bearer, "stripe-token");
+        assert_eq!(stripe.url, "http://127.0.0.1:9/mcp");
+        assert!(
+            store
+                .resolve("org_acme", "crossed")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .resolve("org_acme", "disabled")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let oauth = store.resolve("org_acme", "shopify").await.unwrap();
+        assert_eq!(oauth.unwrap().bearer, "oauth-token");
+        for skipped in ["managed", "manual", "blank", "ctrl", "missing"] {
+            assert!(
+                store.resolve("org_acme", skipped).await.unwrap().is_none(),
+                "{skipped}"
+            );
+        }
+        let calls = secrets.calls.lock().unwrap().clone();
+        assert!(
+            calls
+                .iter()
+                .all(|(org, _, host)| org == "org_acme" && host == "127.0.0.1")
+        );
+        let refs: Vec<&str> = calls.iter().map(|(_, r, _)| r.as_str()).collect();
+        assert!(refs.contains(&"connect:stripe/api_token"));
+        assert!(refs.contains(&"connect:shopify/access_token"));
+        assert!(refs.contains(&"connect:managed/access_token"));
+        assert!(!refs.contains(&"connect:other/api_token"));
+        assert!(!refs.contains(&"connect:disabled/api_token"));
+        assert_eq!(api.hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn credential_refs_without_a_secret_resolver_are_skipped() {
+        let api = api(json!({"bindings":[
+            wave4b_binding("stripe", "header_ref", Some("connect:stripe/api_token"), true),
+        ]}))
+        .await;
+        let store = store(&api);
+        assert!(store.resolve("shop", "stripe").await.unwrap().is_none());
     }
 
     #[tokio::test]

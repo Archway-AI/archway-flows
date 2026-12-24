@@ -5,7 +5,7 @@ use flows_worker::{
     bridge::{WorkerConfig, WorkerServices, start_worker_and_bridge},
     connect::{ConnectBindingStore, ConnectEndpoint, ConnectEndpointResolver},
     control_plane::{ControlPlaneClient, ControlPlaneDedupeStore},
-    secrets::{BoundSecret, BoundSecretSource, normalize_allowed_hosts},
+    secrets::{BoundSecret, BoundSecretSource, CompositeSecretResolver, normalize_allowed_hosts},
     shadow::ShadowSink,
 };
 use serde::Deserialize;
@@ -267,12 +267,16 @@ async fn main() -> Result<(), Error> {
         None => None,
     };
     let connect_resolver = connect_resolver.map(|resolver| {
-        resolver
-            .with_loopback_endpoints(single_tenant_dev)
-            .with_dynamic_bindings(Arc::new(
-                ConnectBindingStore::new(&control_plane_url, &internal_secret)
-                    .allow_loopback_endpoints(single_tenant_dev),
-            ))
+        let resolver = resolver.with_loopback_endpoints(single_tenant_dev);
+        let broker_resolver = Arc::new(CompositeSecretResolver::new(
+            BTreeMap::new(),
+            Some(Arc::new(resolver.clone())),
+        ));
+        resolver.with_dynamic_bindings(Arc::new(
+            ConnectBindingStore::new(&control_plane_url, &internal_secret)
+                .allow_loopback_endpoints(single_tenant_dev)
+                .with_secret_resolver(broker_resolver),
+        ))
     });
     let mut services = worker_services(
         env::var("ARCHWAY_FLOWS_WORKER_THREADS").as_deref().ok(),

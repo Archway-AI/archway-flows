@@ -18,8 +18,8 @@ use axum::{
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use temporalio_client::{
-    Client, ClientOptions, Connection, ConnectionOptions, Url, WorkflowHandle,
-    WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowStartOptions,
+    Client, ClientOptions, Connection, ConnectionOptions, Url, WorkflowCancelOptions,
+    WorkflowHandle, WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowStartOptions,
     errors::WorkflowStartError,
 };
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
@@ -852,6 +852,43 @@ async fn decision(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CancelWorkflowRequest {
+    #[serde(default)]
+    org_id: Option<String>,
+    #[serde(default)]
+    workflow_id: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn cancel_workflow(
+    State(bridge): State<Bridge>,
+    Path(workflow_id): Path<String>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let req: CancelWorkflowRequest = bridge.decode(uri.path(), &headers, &body)?;
+    if req
+        .workflow_id
+        .as_deref()
+        .is_some_and(|id| id != workflow_id)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let (handle, _) = owned_workflow(&bridge, workflow_id, &headers, req.org_id).await?;
+    let options = WorkflowCancelOptions::builder()
+        .reason(req.reason.unwrap_or_default())
+        .build();
+    handle
+        .cancel(options)
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    Ok(Json(json!({"ok":true})))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ConnectToolsRequest {
     org_id: String,
     connect_profile_slug: String,
@@ -929,6 +966,7 @@ fn router(bridge: Bridge) -> Router {
         )
         .route("/workflows/{workflow_id}/signal/decision", post(decision))
         .route("/workflows/{workflow_id}/signal/event", post(event))
+        .route("/workflows/{workflow_id}/cancel", post(cancel_workflow))
         .route(
             "/schedules/sync",
             post(schedules::sync).delete(schedules::delete),
@@ -1255,7 +1293,9 @@ mod tests {
                 callback: Arc::new(|request| {
                     Box::pin(async move {
                         let proto = match request.rpc.as_str() {
-                            "GetSystemInfo" | "CreateSchedule" => Vec::new(),
+                            "GetSystemInfo"
+                            | "CreateSchedule"
+                            | "RequestCancelWorkflowExecution" => Vec::new(),
                             "StartWorkflowExecution" => {
                                 return Err(temporalio_client::tonic::Status::already_exists(
                                     "duplicate",
@@ -1274,7 +1314,10 @@ mod tests {
                             .encode_to_vec(),
                             "QueryWorkflow" => {
                                 let query = QueryWorkflowRequest::decode(request.proto).unwrap();
-                                assert_eq!(query.execution.unwrap().run_id, "existing");
+                                assert!(matches!(
+                                    query.execution.unwrap().run_id.as_str(),
+                                    "" | "existing"
+                                ));
                                 assert_eq!(query.query.unwrap().query_type, "org_id");
                                 QueryWorkflowResponse {
                                     query_result: Some("shop".as_json_payload().unwrap().into()),
@@ -1353,6 +1396,69 @@ mod tests {
             .header("x-archway-internal-signature", signature)
             .body(Body::from(bytes))?;
         Ok(router(bridge.clone()).oneshot(request).await?.status())
+    }
+
+    #[tokio::test]
+    async fn cancel_route_is_signed_org_scoped_and_path_bound() -> Result<(), Error> {
+        let bridge = stub_bridge().await?;
+        let path = "/workflows/shared/cancel";
+        let unsigned = Request::post(path).body(Body::from(r#"{"orgId":"shop"}"#))?;
+        assert_eq!(
+            router(bridge.clone()).oneshot(unsigned).await?.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let forged = Request::post(path)
+            .header("x-archway-internal-signature", "v1=0:deadbeef")
+            .body(Body::from(r#"{"orgId":"shop"}"#))?;
+        assert_eq!(
+            router(bridge.clone()).oneshot(forged).await?.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let bytes = serde_json::to_vec(&json!({"orgId":"shop"}))?;
+        let mismatched = Request::post(path)
+            .header(
+                "x-archway-internal-signature",
+                crate::control_plane::sign_internal_request(
+                    &bridge.secret,
+                    "POST",
+                    path,
+                    &bytes,
+                    unix_secs_now(),
+                ),
+            )
+            .header("x-archway-org-id", "other")
+            .body(Body::from(bytes))?;
+        assert_eq!(
+            router(bridge.clone()).oneshot(mismatched).await?.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            signed_post(
+                &bridge,
+                path,
+                json!({"orgId":"shop","workflowId":"elsewhere"})
+            )
+            .await?,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            signed_post(&bridge, path, json!({"orgId":"shop","extra":1})).await?,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            signed_post(&bridge, path, json!({"orgId":"other"})).await?,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            signed_post(
+                &bridge,
+                path,
+                json!({"orgId":"shop","workflowId":"shared","reason":"bulk cancel"})
+            )
+            .await?,
+            StatusCode::OK
+        );
+        Ok(())
     }
 
     #[tokio::test]
