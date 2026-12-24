@@ -382,7 +382,7 @@ test('Postgres 18 API: Shopify recipes list and install idempotently over Bearer
 
   let clockSec = 1_770_000_000;
   const timedApp = createApp({ ...common, nowSec: () => clockSec });
-  const boundaryHeaders = signedHeaders({ shopDomain: 'timed-shop.myshopify.com', shopId: '888111222', timestamp: clockSec + 300, nonce: 'boundary_nonce_0123456789' });
+  const boundaryHeaders = signedHeaders({ shopDomain: 'timed-shop.myshopify.com', shopId: '888111222', timestamp: clockSec + 300, nonce: `boundary_nonce_${suffix}_0123456789` });
   const firstTimed = await signedRequest(timedApp, { shopDomain: 'timed-shop.myshopify.com', shopId: '888111222' }, boundaryHeaders);
   assert.equal(firstTimed.status, 200);
   clockSec = 1_770_000_600;
@@ -404,7 +404,7 @@ test('Postgres 18 API: Shopify recipes list and install idempotently over Bearer
   const concurrentNonceHeaders = signedHeaders({
     shopDomain: 'race-nonce.myshopify.com',
     shopId: '888222333',
-    nonce: 'concurrent_nonce_0123456789',
+    nonce: `concurrent_nonce_${suffix}_0123456789`,
   });
   const concurrentNonceResults = await Promise.all([
     signedRequest(app, { shopDomain: 'race-nonce.myshopify.com', shopId: '888222333' }, concurrentNonceHeaders),
