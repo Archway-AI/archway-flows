@@ -450,6 +450,51 @@ export function buildPollTriggerPayload(input: {
   return validateSyntheticTriggerPayload(payload);
 }
 
+export type TriggerTesterSource = 'manual' | 'recent';
+
+export interface RecentEventDraftPatch {
+  readonly mode: SyntheticTriggerMode;
+  readonly webhook?: WebhookTriggerDraft;
+  readonly form?: FormTriggerDraft;
+  readonly poll?: PollTriggerDraft;
+  readonly manual?: ManualTriggerDraft;
+}
+
+function recentEventAsPin(mode: SyntheticTriggerMode, payload: Record<string, unknown>): Record<string, unknown> {
+  if (mode === 'webhook' && payload.payload === undefined && payload.body === undefined) return { payload };
+  if (mode === 'form' && !isRecord(payload.fields)) return { fields: payload };
+  return payload;
+}
+
+export function applyRecentEventToDrafts(
+  trigger: StudioNode,
+  payload: Record<string, unknown>,
+  currentMode: SyntheticTriggerMode,
+):
+  | { readonly ok: true; readonly patch: RecentEventDraftPatch }
+  | { readonly ok: false; readonly error: string } {
+  const checked = validateSyntheticTriggerPayload(payload);
+  if (!checked.ok) return { ok: false, error: `This event was not loaded. ${checked.error}` };
+  const mode = currentMode === 'manual' ? 'manual' : resolveDefaultTriggerMode(trigger);
+  const pin = recentEventAsPin(mode, payload);
+  if (mode === 'webhook') return { ok: true, patch: { mode, webhook: createInitialWebhookDraft(trigger, pin) } };
+  if (mode === 'form') return { ok: true, patch: { mode, form: createInitialFormDraft(trigger, pin) } };
+  if (mode === 'poll') return { ok: true, patch: { mode, poll: createInitialPollDraft(trigger, pin) } };
+  return { ok: true, patch: { mode, manual: createInitialManualDraft(trigger, pin) } };
+}
+
+export function formatRecentEventTimestamp(iso: string): string {
+  const time = iso ? Date.parse(iso) : Number.NaN;
+  if (Number.isNaN(time)) return 'Unknown time';
+  const text = new Date(time).toISOString();
+  return `${text.slice(0, 10)} ${text.slice(11, 19)} UTC`;
+}
+
+export function describeRecentEvent(event: { readonly eventName?: string; readonly eventId: string }): string {
+  const name = event.eventName?.trim();
+  return name ? name : `Event ${event.eventId}`;
+}
+
 export function buildManualTriggerPayload(input: {
   payloadText: string;
 }): SyntheticPayloadBuildResult {

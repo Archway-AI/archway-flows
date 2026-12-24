@@ -1,0 +1,6 @@
+@import './wave5c.parts/diff-shadow-provenance.css';
+@import './wave5c.parts/code-events-import.css';
+
+.w5c-root {
+  color: var(--ds-foreground);
+}

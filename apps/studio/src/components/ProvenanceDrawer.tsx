@@ -1,0 +1,324 @@
+'use client';
+
+import { Copy, Download, RotateCcw, ShieldAlert, ShieldCheck, X } from 'lucide-react';
+import { useEffect, useRef, useState, type RefObject } from 'react';
+import {
+  buildVerifyBundleCommand,
+  downloadJsonBlob,
+  getDefaultWave5cClient,
+  provenanceBundleFileName,
+  type ProvenanceTimelineEntry,
+  type ProvenanceView,
+} from '../lib/wave5c-api';
+import { useDialogFocusTrap } from './PublishShadowGateModal';
+import '../wave5c.css';
+
+export type ProvenanceDrawerState =
+  | { readonly phase: 'loading' }
+  | { readonly phase: 'ready'; readonly view: ProvenanceView }
+  | { readonly phase: 'failed'; readonly message: string };
+
+const LOADING: ProvenanceDrawerState = { phase: 'loading' };
+const CLIPBOARD_UNAVAILABLE = 'Clipboard access is unavailable in this browser context.';
+
+function signatureExplanation(view: ProvenanceView): string {
+  if (view.verification === 'verified' && view.signature) {
+    return `Signed with ${view.signature.algorithm} using key ${view.signature.keyId}. The Flows API verified this signature and the digest chain when it exported the bundle. Your browser holds no signing key, so use the CLI command below to verify it offline.`;
+  }
+  if (view.signature) {
+    return `Signed with ${view.signature.algorithm} using key ${view.signature.keyId}, but the bundle digest is not a sha256 digest, so Studio cannot vouch for it. Verify it offline with the CLI command below.`;
+  }
+  return 'This bundle is unsigned. Integrity is covered by the digest chain only. The Flows API checked that chain at export; use the CLI command below to recheck it offline.';
+}
+
+function LedgerReceipt({ step }: { step: ProvenanceTimelineEntry }) {
+  if (step.receiptId) {
+    return <code className="mono">{step.receiptId}</code>;
+  }
+  if (step.actionId || step.receiptHash) {
+    return (
+      <span className="w5c-prov-receipt-parts">
+        {step.actionId && <code className="mono">{`action ${step.actionId}`}</code>}
+        {step.receiptHash && <code className="mono">{`hash ${step.receiptHash}`}</code>}
+      </span>
+    );
+  }
+  return <span className="studio-muted">No ledger receipt</span>;
+}
+
+function ProvenanceReady({
+  view,
+  onCopyDigest,
+}: {
+  view: ProvenanceView;
+  onCopyDigest: () => void;
+}) {
+  const verified = view.verification === 'verified';
+  const BadgeIcon = verified ? ShieldCheck : ShieldAlert;
+  const timeline = [...view.timeline].sort((a, b) => a.seq - b.seq);
+  return (
+    <>
+      <section className="w5c-prov-section" aria-labelledby="w5c-prov-signature-title">
+        <div className="w5c-prov-section-head">
+          <h3 id="w5c-prov-signature-title">Signature</h3>
+          <span className={`w5c-prov-badge ${verified ? 'is-verified' : 'is-unverified'}`}>
+            <BadgeIcon size={13} aria-hidden="true" />
+            <span>{verified ? 'Verified' : 'Unverified'}</span>
+          </span>
+        </div>
+        <p className="w5c-prov-explain">{signatureExplanation(view)}</p>
+      </section>
+
+      <section className="w5c-prov-section" aria-labelledby="w5c-prov-digest-title">
+        <div className="w5c-prov-section-head">
+          <h3 id="w5c-prov-digest-title">Bundle digest (SHA-256)</h3>
+          <button type="button" className="studio-button w5c-prov-copy" onClick={onCopyDigest}>
+            <Copy size={13} aria-hidden="true" />
+            <span>Copy digest</span>
+          </button>
+        </div>
+        <code className="w5c-prov-digest mono">{view.bundleDigest}</code>
+      </section>
+
+      <dl className="w5c-prov-meta">
+        <div>
+          <dt>Flow</dt>
+          <dd className="mono">{view.flowSlug || 'Unknown'}</dd>
+        </div>
+        <div>
+          <dt>Flow version</dt>
+          <dd className="mono">{view.flowVersionId || 'Unknown'}</dd>
+        </div>
+        <div>
+          <dt>Definition hash</dt>
+          <dd className="mono w5c-prov-hash">{view.definitionSha256}</dd>
+        </div>
+        <div>
+          <dt>Run status</dt>
+          <dd className="mono">{view.runStatus}</dd>
+        </div>
+      </dl>
+
+      <section className="w5c-prov-section" aria-labelledby="w5c-prov-timeline-title">
+        <h3 id="w5c-prov-timeline-title">Receipt timeline</h3>
+        {timeline.length === 0 ? (
+          <p className="studio-muted">This run recorded no steps.</p>
+        ) : (
+          <ol className="w5c-prov-timeline">
+            {timeline.map(step => (
+              <li key={`${step.seq}-${step.nodeId}-${step.attempt}`} className="w5c-prov-step">
+                <div className="w5c-prov-step-head">
+                  <strong className="mono">{step.nodeId}</strong>
+                  {step.nodeType && <span className="studio-muted mono">{step.nodeType}</span>}
+                  <span className="w5c-prov-step-status">{step.status}</span>
+                  <span className="studio-muted">{`Attempt ${step.attempt}`}</span>
+                </div>
+                <dl className="w5c-prov-step-facts">
+                  <div>
+                    <dt>Action Ledger receipt</dt>
+                    <dd>
+                      <LedgerReceipt step={step} />
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Output hash</dt>
+                    <dd>
+                      {step.outputSha256 ? (
+                        <code className="mono">{step.outputSha256}</code>
+                      ) : (
+                        <span className="studio-muted">No output hash</span>
+                      )}
+                    </dd>
+                  </div>
+                </dl>
+              </li>
+            ))}
+          </ol>
+        )}
+      </section>
+
+      <section className="w5c-prov-section" aria-labelledby="w5c-prov-verify-title">
+        <h3 id="w5c-prov-verify-title">Verify offline</h3>
+        <p className="studio-muted">Download the bundle JSON, then run this command where the bundle is saved.</p>
+        <code className="w5c-prov-command mono">{buildVerifyBundleCommand(view)}</code>
+      </section>
+    </>
+  );
+}
+
+export interface ProvenanceDrawerViewProps {
+  state: ProvenanceDrawerState;
+  runId: string;
+  copyNotice: string;
+  onCopyCommand: () => void;
+  onCopyDigest?: () => void;
+  onDownload: () => void;
+  onRetry: () => void;
+  onClose: () => void;
+  dialogRef?: RefObject<HTMLDivElement | null>;
+  closeButtonRef?: RefObject<HTMLButtonElement | null>;
+}
+
+export function ProvenanceDrawerView({
+  state,
+  runId,
+  copyNotice,
+  onCopyCommand,
+  onCopyDigest,
+  onDownload,
+  onRetry,
+  onClose,
+  dialogRef,
+  closeButtonRef,
+}: ProvenanceDrawerViewProps) {
+  return (
+    <div
+      className="studio-modal-backdrop w5c-prov-backdrop nokey"
+      onMouseDown={event => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="w5c-prov-title"
+        className="w5c-prov-drawer"
+      >
+        <div className="w5c-prov-header">
+          <div>
+            <h2 id="w5c-prov-title">Run provenance</h2>
+            <p className="studio-muted mono w5c-prov-run">{runId}</p>
+          </div>
+          <button
+            ref={closeButtonRef}
+            type="button"
+            className="studio-icon-button"
+            aria-label="Close provenance drawer"
+            onClick={onClose}
+          >
+            <X size={15} aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className="w5c-prov-body">
+          {state.phase === 'loading' && (
+            <div className="w5c-prov-loading" role="status" aria-busy="true">
+              <span className="w5c-prov-skeleton" aria-hidden="true" />
+              <span className="w5c-prov-skeleton" aria-hidden="true" />
+              <span>Loading provenance bundle…</span>
+            </div>
+          )}
+          {state.phase === 'failed' && (
+            <div className="studio-error w5c-prov-error" role="alert">
+              <p>{state.message}</p>
+              <button type="button" className="studio-button" onClick={onRetry}>
+                <RotateCcw size={14} aria-hidden="true" />
+                <span>Retry</span>
+              </button>
+            </div>
+          )}
+          {state.phase === 'ready' && <ProvenanceReady view={state.view} onCopyDigest={() => onCopyDigest?.()} />}
+          {copyNotice && (
+            <p className="w5c-prov-notice" role="status">
+              {copyNotice}
+            </p>
+          )}
+        </div>
+
+        {state.phase === 'ready' && (
+          <div className="w5c-prov-footer">
+            <button type="button" className="studio-button" onClick={onCopyCommand}>
+              <Copy size={14} aria-hidden="true" />
+              <span>Copy CLI verify command</span>
+            </button>
+            <button type="button" className="studio-button studio-primary" onClick={onDownload}>
+              <Download size={14} aria-hidden="true" />
+              <span>Download bundle JSON</span>
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export interface ProvenanceDrawerProps {
+  open: boolean;
+  runId: string;
+  loadProvenance?: (runId: string) => Promise<ProvenanceView>;
+  onClose: () => void;
+  initialState?: ProvenanceDrawerState;
+}
+
+export function ProvenanceDrawer({ open, runId, loadProvenance, onClose, initialState }: ProvenanceDrawerProps) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const loaderRef = useRef(loadProvenance);
+  loaderRef.current = loadProvenance;
+  const [state, setState] = useState<ProvenanceDrawerState>(initialState ?? LOADING);
+  const [copyNotice, setCopyNotice] = useState('');
+  const [attempt, setAttempt] = useState(0);
+  const seqRef = useRef(0);
+
+  useEffect(() => {
+    const seq = ++seqRef.current;
+    if (!open) return;
+    setState(LOADING);
+    setCopyNotice('');
+    const load = loaderRef.current ?? ((id: string) => getDefaultWave5cClient().fetchRunProvenance(id));
+    load(runId).then(
+      view => {
+        if (seq === seqRef.current) setState({ phase: 'ready', view });
+      },
+      (reason: unknown) => {
+        if (seq !== seqRef.current) return;
+        setState({
+          phase: 'failed',
+          message: reason instanceof Error && reason.message ? reason.message : 'The provenance bundle could not be loaded.',
+        });
+      },
+    );
+  }, [open, runId, attempt]);
+
+  useDialogFocusTrap(open, dialogRef, closeButtonRef, () => onCloseRef.current());
+
+  if (!open) return null;
+
+  function copyText(text: string, success: string) {
+    const clipboard = typeof navigator === 'undefined' ? undefined : navigator.clipboard;
+    if (!clipboard) {
+      setCopyNotice(CLIPBOARD_UNAVAILABLE);
+      return;
+    }
+    clipboard.writeText(text).then(
+      () => setCopyNotice(success),
+      () => setCopyNotice(CLIPBOARD_UNAVAILABLE),
+    );
+  }
+
+  return (
+    <ProvenanceDrawerView
+      state={state}
+      runId={runId}
+      copyNotice={copyNotice}
+      onCopyCommand={() => {
+        if (state.phase === 'ready') copyText(buildVerifyBundleCommand(state.view), 'Copied the CLI verify command.');
+      }}
+      onCopyDigest={() => {
+        if (state.phase === 'ready') copyText(state.view.bundleDigest, 'Copied the bundle digest.');
+      }}
+      onDownload={() => {
+        if (state.phase !== 'ready') return;
+        const saved = downloadJsonBlob(provenanceBundleFileName(state.view.runId), state.view.bundle);
+        setCopyNotice(saved ? `Downloaded ${provenanceBundleFileName(state.view.runId)}.` : 'Download is unavailable in this browser context.');
+      }}
+      onRetry={() => setAttempt(value => value + 1)}
+      onClose={onClose}
+      dialogRef={dialogRef}
+      closeButtonRef={closeButtonRef}
+    />
+  );
+}

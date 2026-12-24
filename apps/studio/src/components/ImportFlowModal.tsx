@@ -1,20 +1,276 @@
 'use client';
 
+import type { N8nCredentialMapping } from '@archwayai/flows-config';
 import type { OpenApiAuthKind } from '@archwayai/flows-extensions/openapi-pack';
-import { AlertCircle, CheckCircle2, Copy, Download, FileUp, X } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { AlertCircle, CheckCircle2, Copy, Download, FileUp, TriangleAlert, X } from 'lucide-react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
+  applyCredentialMappingDrafts,
   commitImportedStudioFlow,
+  createCredentialMappingDrafts,
   formatConnectPackJson,
+  IMPORT_GRAPH_LIMITS,
   MAX_IMPORT_FILE_BYTES,
   previewStudioImport,
+  resolveCredentialMappingRows,
+  syncCredentialRefProfile,
+  type CredentialMappingDraft,
+  type CredentialMappingRowState,
+  type ImportGraphPreview,
+  type ImportPlaceholderWarning,
+  type LiquidTranslationPreviewRow,
   type StudioImportTab,
 } from '../lib/import-flow';
 import { isSlugConflictError } from '../lib/overview';
 import { handleTablistKeyDown } from '../lib/tabs';
 import type { StudioDataSource, StudioFlow } from '../lib/types';
+import '../wave5c.css';
 
 const IMPORT_TABS: readonly StudioImportTab[] = ['n8n', 'shopify', 'openapi'];
+const NO_CREDENTIAL_MAPPINGS: readonly N8nCredentialMapping[] = [];
+const LIQUID_ROWS_SHOWN = 24;
+const PLACEHOLDERS_SHOWN = 20;
+const GRAPH_MARGIN = 8;
+
+export function CredentialMappingChecklist({
+  rows,
+  profileConflict,
+  disabled = false,
+  onChange,
+}: {
+  rows: readonly CredentialMappingRowState[];
+  profileConflict: string;
+  disabled?: boolean;
+  onChange: (draft: CredentialMappingDraft) => void;
+}) {
+  const baseId = useId();
+  const mapped = rows.filter(row => row.ready).length;
+  return (
+    <section className="w5c-import-section" aria-labelledby={`${baseId}-title`}>
+      <div className="studio-field-heading">
+        <span id={`${baseId}-title`} className="studio-field-label">
+          Connect credentials
+        </span>
+        <span className="studio-test-chip mono">
+          {mapped} of {rows.length} mapped
+        </span>
+      </div>
+      <p className="studio-muted">
+        Point each n8n credential at a reference stored in Archway Connect. Flows keeps the reference only.
+      </p>
+      <ul className="w5c-import-credentials">
+        {rows.map((row, index) => {
+          const errorId = `${baseId}-error-${index}`;
+          return (
+            <li
+              key={row.mapping.id}
+              className={`w5c-import-credential${row.ready ? ' is-ready' : ' is-attention'}`}
+            >
+              <div className="w5c-import-credential-head">
+                <span className="w5c-import-status">
+                  {row.ready ? (
+                    <CheckCircle2 size={14} aria-hidden="true" />
+                  ) : (
+                    <AlertCircle size={14} aria-hidden="true" />
+                  )}
+                  <span>{row.ready ? 'Ready' : 'Needs attention'}</span>
+                </span>
+                <strong>{row.mapping.n8nNodeName}</strong>
+                <span className="studio-muted mono">{row.mapping.credentialType}</span>
+                <span className="studio-muted">{row.mapping.credentialName}</span>
+                {row.mapping.required && <span className="studio-required">Required</span>}
+                {row.mapping.targetFlowNodeId === '' && (
+                  <span className="studio-muted">Step not imported</span>
+                )}
+              </div>
+              <div className="studio-two-col">
+                <label className="studio-field">
+                  <span className="studio-field-label">Connect profile</span>
+                  <input
+                    className="studio-input mono"
+                    spellCheck={false}
+                    autoComplete="off"
+                    disabled={disabled}
+                    aria-invalid={!row.ready}
+                    aria-describedby={row.error ? errorId : undefined}
+                    value={row.draft.connectProfile}
+                    onChange={event => onChange(syncCredentialRefProfile(row.draft, event.target.value))}
+                  />
+                </label>
+                <label className="studio-field">
+                  <span className="studio-field-label">Credential reference</span>
+                  <input
+                    className="studio-input mono"
+                    spellCheck={false}
+                    autoComplete="off"
+                    disabled={disabled}
+                    aria-invalid={!row.ready}
+                    aria-describedby={row.error ? errorId : undefined}
+                    placeholder={`connect:${row.draft.connectProfile || 'profile'}/key`}
+                    value={row.draft.credentialRef}
+                    onChange={event => onChange({ ...row.draft, credentialRef: event.target.value })}
+                  />
+                </label>
+              </div>
+              {row.error && (
+                <p id={errorId} className="w5c-import-inline-error" role="alert">
+                  {row.error}
+                </p>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+      {profileConflict && (
+        <p className="w5c-import-inline-error" role="alert">
+          {profileConflict}
+        </p>
+      )}
+    </section>
+  );
+}
+
+export function LiquidTranslationTable({ rows }: { rows: readonly LiquidTranslationPreviewRow[] }) {
+  const shown = rows.slice(0, LIQUID_ROWS_SHOWN);
+  return (
+    <section className="w5c-import-section">
+      <span className="studio-field-label">Liquid translations ({rows.length})</span>
+      <div className="w5c-import-table-wrap">
+        <table className="w5c-import-liquid">
+          <thead>
+            <tr>
+              <th scope="col">Original Liquid</th>
+              <th scope="col">Flows $expr</th>
+            </tr>
+          </thead>
+          <tbody>
+            {shown.map((row, index) => (
+              <tr key={index}>
+                {row.withheld ? (
+                  <td colSpan={2} className="studio-muted">
+                    Expression withheld because it looks like it holds a credential.
+                  </td>
+                ) : (
+                  <>
+                    <td>
+                      <code className="mono">{row.source}</code>
+                    </td>
+                    <td>
+                      {row.targetKind === 'quickjs' && <span className="w5c-import-kind">Code</span>}
+                      {row.targetKind === 'unsupported' && (
+                        <span className="w5c-import-kind is-unsupported">Not translated</span>
+                      )}
+                      {row.target && <code className="mono">{row.target}</code>}
+                      {row.warnings.length > 0 && (
+                        <ul className="w5c-import-row-warnings">
+                          {row.warnings.map((warning, warningIndex) => (
+                            <li key={warningIndex}>{warning}</li>
+                          ))}
+                        </ul>
+                      )}
+                    </td>
+                  </>
+                )}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {rows.length > shown.length && (
+        <p className="studio-muted">
+          Showing {shown.length} of {rows.length} Liquid translations.
+        </p>
+      )}
+    </section>
+  );
+}
+
+export function PlaceholderStepList({ warnings }: { warnings: readonly ImportPlaceholderWarning[] }) {
+  const count = warnings.length;
+  return (
+    <section className="w5c-import-section w5c-import-placeholders">
+      <span className="w5c-import-placeholder-head">
+        <TriangleAlert size={14} aria-hidden="true" />
+        <span className="studio-field-label">Placeholder steps</span>
+      </span>
+      <p>
+        {count === 1
+          ? '1 step was imported as a noop placeholder and needs a replacement before publishing.'
+          : `${count} steps were imported as noop placeholders and need a replacement before publishing.`}
+      </p>
+      <ul className="studio-issue-list">
+        {warnings.slice(0, PLACEHOLDERS_SHOWN).map(warning => (
+          <li key={warning.nodeId}>
+            <strong>{warning.title}</strong> <code className="mono">{warning.nodeId}</code>: {warning.message}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+export function ImportGraphPreviewSvg({ graph }: { graph: ImportGraphPreview }) {
+  const markerId = `w5c-import-arrow-${useId().replace(/[^A-Za-z0-9_-]/g, '')}`;
+  const { nodeWidth, nodeHeight, maxNodes } = IMPORT_GRAPH_LIMITS;
+  const label = `Workflow preview: ${graph.stepCount} ${graph.stepCount === 1 ? 'step' : 'steps'}`;
+  const width = graph.width + GRAPH_MARGIN * 2;
+  const height = graph.height + GRAPH_MARGIN * 2;
+  return (
+    <section className="w5c-import-section">
+      <span className="studio-field-label">Graph preview</span>
+      <div className="w5c-import-graph">
+        <svg
+          role="img"
+          aria-label={label}
+          className="w5c-import-graph-svg"
+          width={width}
+          height={height}
+          viewBox={`${-GRAPH_MARGIN} ${-GRAPH_MARGIN} ${width} ${height}`}
+        >
+          <title>{label}</title>
+          <defs>
+            <marker id={markerId} viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+              <path d="M 0 0 L 8 4 L 0 8 z" className="w5c-import-graph-arrow" />
+            </marker>
+          </defs>
+          {graph.edges.map((edge, index) => (
+            <path
+              key={`${edge.from}-${edge.port}-${edge.to}-${index}`}
+              d={edge.path}
+              className="w5c-import-graph-edge"
+              markerEnd={`url(#${markerId})`}
+            />
+          ))}
+          {graph.nodes.map(node => {
+            const badge = node.role === 'trigger' ? 'Trigger' : node.role === 'placeholder' ? 'Placeholder' : '';
+            return (
+              <g
+                key={node.id}
+                className={`w5c-import-graph-node is-${node.role}`}
+                transform={`translate(${node.x} ${node.y})`}
+              >
+                <title>{`${node.label} (${node.type || node.id})`}</title>
+                <rect className="w5c-import-graph-rect" width={nodeWidth} height={nodeHeight} rx={8} />
+                {badge && (
+                  <text className="w5c-import-graph-badge" x={10} y={12}>
+                    {badge}
+                  </text>
+                )}
+                <text className="w5c-import-graph-label" x={10} y={badge ? 27 : nodeHeight / 2 + 4}>
+                  {node.label}
+                </text>
+              </g>
+            );
+          })}
+        </svg>
+      </div>
+      <p className="studio-muted w5c-import-graph-caption">
+        Trigger {graph.triggerLabel} with {graph.stepCount} {graph.stepCount === 1 ? 'step' : 'steps'}.
+        {graph.truncated && ` Showing first ${maxNodes} steps.`}
+      </p>
+    </section>
+  );
+}
 
 const TAB_LABELS: Readonly<Record<StudioImportTab, string>> = {
   n8n: 'n8n (v1/v2)',
@@ -131,6 +387,22 @@ export function ImportFlowModal({
     });
   }, [tab, rawText, rawBytes, slugOverride, prefixOverride, authKindOverride]);
 
+  const credentialMappings =
+    preview?.kind === 'flow' ? preview.credentialMappings : NO_CREDENTIAL_MAPPINGS;
+  const credentialKey = useMemo(() => JSON.stringify(credentialMappings), [credentialMappings]);
+  const [credentialDraftKey, setCredentialDraftKey] = useState(credentialKey);
+  const [credentialDrafts, setCredentialDrafts] = useState<Record<string, CredentialMappingDraft>>(() =>
+    createCredentialMappingDrafts(credentialMappings),
+  );
+  if (credentialDraftKey !== credentialKey) {
+    setCredentialDraftKey(credentialKey);
+    setCredentialDrafts(createCredentialMappingDrafts(credentialMappings));
+  }
+  const credentialState = useMemo(
+    () => resolveCredentialMappingRows(credentialMappings, credentialDrafts),
+    [credentialMappings, credentialDrafts],
+  );
+
   if (!open) return null;
 
   async function loadFile(file: File | undefined) {
@@ -169,13 +441,22 @@ export function ImportFlowModal({
     ) {
       return;
     }
+    let definition = preview.definition;
+    if (preview.credentialMappings.length > 0) {
+      const mapped = applyCredentialMappingDrafts(definition, preview.credentialMappings, credentialDrafts);
+      if (!mapped.ok) {
+        setCommitError(mapped.error);
+        return;
+      }
+      definition = mapped.definition;
+    }
     setBusy(true);
     setCommitError('');
     const explicitSlug = slugOverride.trim();
     try {
       const saved = await commitImportedStudioFlow(
         dataSource,
-        preview.definition,
+        definition,
         explicitSlug || undefined,
       );
       onImportedFlow(saved);
@@ -226,7 +507,8 @@ export function ImportFlowModal({
       preview &&
       preview.kind === 'flow' &&
       preview.ok &&
-      preview.definition,
+      preview.definition &&
+      credentialState.ok,
   );
   const canExportPack = Boolean(
     !fileError && preview && preview.kind === 'openapi' && preview.ok && preview.pack,
@@ -496,6 +778,30 @@ export function ImportFlowModal({
                       ))}
                     </ul>
                   </div>
+                )}
+
+                {preview.kind === 'flow' && preview.definition && preview.graph && (
+                  <ImportGraphPreviewSvg graph={preview.graph} />
+                )}
+
+                {preview.kind === 'flow' && preview.credentialMappings.length > 0 && (
+                  <CredentialMappingChecklist
+                    rows={credentialState.rows}
+                    profileConflict={credentialState.profileConflict}
+                    disabled={busy}
+                    onChange={draft => {
+                      setCommitError('');
+                      setCredentialDrafts(prev => ({ ...prev, [draft.id]: draft }));
+                    }}
+                  />
+                )}
+
+                {preview.kind === 'flow' && preview.liquidTranslations.length > 0 && (
+                  <LiquidTranslationTable rows={preview.liquidTranslations} />
+                )}
+
+                {preview.kind === 'flow' && preview.placeholderWarnings.length > 0 && (
+                  <PlaceholderStepList warnings={preview.placeholderWarnings} />
                 )}
 
                 {preview.warnings.length > 0 && (

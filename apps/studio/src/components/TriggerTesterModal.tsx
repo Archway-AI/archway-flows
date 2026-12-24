@@ -1,9 +1,10 @@
 'use client';
 
-import { AlertCircle, Pin, Play, Plus, Trash2, X } from 'lucide-react';
+import { AlertCircle, Pin, Play, Plus, RefreshCw, Trash2, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { handleTablistKeyDown } from '../lib/tabs';
 import {
+  applyRecentEventToDrafts,
   buildFormTriggerPayload,
   buildManualTriggerPayload,
   buildPollTriggerPayload,
@@ -12,17 +13,132 @@ import {
   createInitialManualDraft,
   createInitialPollDraft,
   createInitialWebhookDraft,
+  describeRecentEvent,
+  formatRecentEventTimestamp,
   resolveDefaultTriggerMode,
   type FormTriggerDraft,
   type ManualTriggerDraft,
   type PollTriggerDraft,
   type SyntheticTriggerMode,
+  type TriggerTesterSource,
   type WebhookHeaderRow,
   type WebhookTriggerDraft,
 } from '../lib/trigger-tester';
 import type { StudioFlow } from '../lib/types';
+import {
+  getDefaultWave5cClient,
+  RECENT_EVENTS_LIMIT,
+  type RecentEventsResult,
+  type RecentTriggerEvent,
+} from '../lib/wave5c-api';
+import '../wave5c.css';
 
 const TRIGGER_MODES: readonly SyntheticTriggerMode[] = ['webhook', 'form', 'poll', 'manual'];
+
+const TESTER_SOURCES: readonly TriggerTesterSource[] = ['manual', 'recent'];
+
+const SOURCE_LABELS: Readonly<Record<TriggerTesterSource, string>> = {
+  manual: 'Manual input',
+  recent: 'Load recent store or estate event',
+};
+
+export type RecentEventsState =
+  | { readonly phase: 'idle' }
+  | { readonly phase: 'loading' }
+  | { readonly phase: 'ok'; readonly events: readonly RecentTriggerEvent[]; readonly eventName?: string }
+  | { readonly phase: 'unavailable'; readonly reason: string };
+
+const IDLE_RECENT_EVENTS: RecentEventsState = { phase: 'idle' };
+
+function toRecentEventsState(result: RecentEventsResult): RecentEventsState {
+  if (result.status === 'unavailable') return { phase: 'unavailable', reason: result.reason };
+  return {
+    phase: 'ok',
+    events: result.events.slice(0, RECENT_EVENTS_LIMIT),
+    ...(result.eventName ? { eventName: result.eventName } : {}),
+  };
+}
+
+function defaultLoadRecentEvents(slug: string): Promise<RecentEventsResult> {
+  return getDefaultWave5cClient().fetchRecentEvents(slug);
+}
+
+export function RecentEventsPanel({
+  state,
+  error = '',
+  onUse,
+  onRefresh,
+}: {
+  state: RecentEventsState;
+  error?: string;
+  onUse: (event: RecentTriggerEvent) => void;
+  onRefresh: () => void;
+}) {
+  const loading = state.phase === 'idle' || state.phase === 'loading';
+  return (
+    <div className="w5c-events" aria-busy={loading}>
+      <div className="studio-field-heading">
+        <span className="studio-field-label">
+          Recent events{state.phase === 'ok' && state.eventName ? ` for ${state.eventName}` : ''}
+        </span>
+        <button type="button" className="studio-button" disabled={loading} onClick={onRefresh}>
+          <RefreshCw size={13} aria-hidden="true" />
+          <span>Refresh</span>
+        </button>
+      </div>
+      {loading && (
+        <p className="studio-muted" role="status">
+          Loading recent events…
+        </p>
+      )}
+      {state.phase === 'unavailable' && (
+        <div className="w5c-events-unavailable" role="status">
+          <p>{state.reason}</p>
+          <p className="studio-muted">Manual JSON and sample payload testing still work.</p>
+        </div>
+      )}
+      {state.phase === 'ok' && state.events.length === 0 && (
+        <p className="studio-muted w5c-events-empty">No recent events recorded yet</p>
+      )}
+      {error && (
+        <p className="w5c-events-error" role="alert">
+          {error}
+        </p>
+      )}
+      {state.phase === 'ok' && state.events.length > 0 && (
+        <ul className="w5c-events-list">
+          {state.events.slice(0, RECENT_EVENTS_LIMIT).map((event, index) => {
+            const title = describeRecentEvent(event);
+            return (
+              <li key={`${event.eventId}-${index}`} className="w5c-events-row">
+                <div className="w5c-events-meta">
+                  <strong>{title}</strong>
+                  <time className="studio-muted" dateTime={event.receivedAt || undefined}>
+                    {formatRecentEventTimestamp(event.receivedAt)}
+                  </time>
+                  <code className="mono w5c-events-id">{event.eventId}</code>
+                  {event.matchedFilter !== undefined && (
+                    <span className={`w5c-events-tag${event.matchedFilter ? ' is-matched' : ' is-filtered'}`}>
+                      {event.matchedFilter ? 'Matched filter' : 'Filtered out'}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="studio-button"
+                  aria-label={`Use this event: ${title}, ${event.eventId}`}
+                  onClick={() => onUse(event)}
+                >
+                  Use this event
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
+}
 
 const MODE_LABELS: Readonly<Record<SyntheticTriggerMode, string>> = {
   webhook: 'Webhook',
@@ -44,6 +160,9 @@ export interface TriggerTesterModalProps {
   onClose: () => void;
   onRunSimulation: (triggerPayload: Record<string, unknown>) => Promise<TriggerSimulationOutcome> | TriggerSimulationOutcome;
   onPinFixture?: (triggerPayload: Record<string, unknown>) => Promise<void> | void;
+  loadRecentEvents?: (slug: string) => Promise<RecentEventsResult>;
+  initialSource?: TriggerTesterSource;
+  initialRecentEvents?: RecentEventsState;
 }
 
 export function TriggerTesterModal({
@@ -54,11 +173,24 @@ export function TriggerTesterModal({
   onClose,
   onRunSimulation,
   onPinFixture,
+  loadRecentEvents = defaultLoadRecentEvents,
+  initialSource = 'manual',
+  initialRecentEvents,
 }: TriggerTesterModalProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const loadRecentEventsRef = useRef(loadRecentEvents);
+  loadRecentEventsRef.current = loadRecentEvents;
+  const recentSeqRef = useRef(0);
+  const [source, setSource] = useState<TriggerTesterSource>(initialSource);
+  const [recent, setRecent] = useState<{ slug: string | null; state: RecentEventsState }>(() => ({
+    slug: initialRecentEvents ? flow.slug : null,
+    state: initialRecentEvents ?? IDLE_RECENT_EVENTS,
+  }));
+  const [recentError, setRecentError] = useState('');
+  const recentState = recent.slug === flow.slug ? recent.state : IDLE_RECENT_EVENTS;
 
   const existingTriggerPin = flow.pinData?.[flow.trigger.id];
   const [mode, setMode] = useState<SyntheticTriggerMode>(() => resolveDefaultTriggerMode(flow.trigger));

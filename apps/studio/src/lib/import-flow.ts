@@ -1,7 +1,12 @@
 import {
+  applyN8nCredentialMappings,
   importN8nWorkflow,
   importShopifyFlow,
+  isValidSecretRef,
   scanRawSecrets,
+  type N8nCredentialMapping,
+  type N8nCredentialOverride,
+  type ShopifyFlowImportResult,
 } from '@archwayai/flows-config';
 import {
   generateConnectPackFromOpenApi,
@@ -48,6 +53,73 @@ export interface StudioFlowImportSuccessOrBlocked {
   readonly strippedCredentials: number;
   readonly errors: readonly StudioImportIssue[];
   readonly warnings: readonly StudioImportIssue[];
+  readonly liquidTranslations: readonly LiquidTranslationPreviewRow[];
+  readonly placeholderWarnings: readonly ImportPlaceholderWarning[];
+  readonly credentialMappings: readonly N8nCredentialMapping[];
+  readonly graph: ImportGraphPreview | null;
+}
+
+export interface LiquidTranslationPreviewRow {
+  readonly source: string;
+  readonly targetKind: string;
+  readonly target: string;
+  readonly warnings: readonly string[];
+  readonly withheld: boolean;
+}
+
+export interface ImportPlaceholderWarning {
+  readonly nodeId: string;
+  readonly title: string;
+  readonly message: string;
+}
+
+export interface ImportGraphNode {
+  readonly id: string;
+  readonly label: string;
+  readonly type: string;
+  readonly role: 'trigger' | 'step' | 'placeholder';
+  readonly column: number;
+  readonly row: number;
+  readonly x: number;
+  readonly y: number;
+}
+
+export interface ImportGraphEdge {
+  readonly from: string;
+  readonly to: string;
+  readonly port: string;
+  readonly path: string;
+}
+
+export interface ImportGraphPreview {
+  readonly nodes: readonly ImportGraphNode[];
+  readonly edges: readonly ImportGraphEdge[];
+  readonly width: number;
+  readonly height: number;
+  readonly stepCount: number;
+  readonly triggerLabel: string;
+  readonly truncated: boolean;
+}
+
+export const IMPORT_GRAPH_LIMITS = {
+  maxNodes: 60,
+  nodeWidth: 132,
+  nodeHeight: 36,
+  columnGap: 48,
+  rowGap: 16,
+} as const;
+
+export interface CredentialMappingDraft {
+  readonly id: string;
+  readonly connectProfile: string;
+  readonly credentialRef: string;
+}
+
+export interface CredentialMappingRowState {
+  readonly mapping: N8nCredentialMapping;
+  readonly draft: CredentialMappingDraft;
+  readonly error: string;
+  readonly ready: boolean;
 }
 
 export interface StudioOpenApiImportPreview {
@@ -108,6 +180,10 @@ function blockedFlowPreview(
     strippedCredentials: 0,
     errors: [{ code, message }],
     warnings: [],
+    liquidTranslations: [],
+    placeholderWarnings: [],
+    credentialMappings: [],
+    graph: null,
   };
 }
 
@@ -141,12 +217,14 @@ function finalizeFlowImport(
       readonly fallbackNodes: number;
       readonly translatedExpressions: number;
       readonly strippedCredentials: number;
-      readonly warnings: readonly { readonly code: string; readonly message: string }[];
+      readonly warnings: readonly { readonly code: string; readonly message: string; readonly nodeId?: string }[];
       readonly validation: {
         readonly ok: boolean;
         readonly findings: readonly { readonly severity: string; readonly rule: string; readonly message: string }[];
       };
     };
+    readonly liquidTranslations?: ShopifyFlowImportResult['liquidTranslations'];
+    readonly credentialMappings?: readonly N8nCredentialMapping[];
   },
 ): StudioFlowImportSuccessOrBlocked {
   const errors: StudioImportIssue[] = [];
@@ -207,7 +285,290 @@ function finalizeFlowImport(
     strippedCredentials: result.report.strippedCredentials,
     errors,
     warnings,
+    liquidTranslations: (result.liquidTranslations ?? []).map(toLiquidPreviewRow),
+    placeholderWarnings: withoutRawSecrets(
+      collectPlaceholderWarnings(result.definition, result.report.warnings),
+      [],
+    ),
+    credentialMappings: withoutRawSecrets(result.credentialMappings ?? [], []),
+    graph: ok ? withoutRawSecrets(buildImportGraphPreview(result.definition), null) : null,
   };
+}
+
+const PLACEHOLDER_DEFAULT_MESSAGE = 'Imported as a noop placeholder. Replace this step before publishing.';
+const GRAPH_LABEL_CHARS = 18;
+const CONNECT_PROFILE_RE = /^[a-z][a-z0-9_-]{1,62}$/;
+const CONNECT_KEY_RE = /^[A-Za-z][A-Za-z0-9._-]{0,127}$/;
+
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function withoutRawSecrets<T>(value: T, fallback: T): T {
+  return scanRawSecrets(value).length === 0 ? value : fallback;
+}
+
+function toLiquidPreviewRow(
+  translation: ShopifyFlowImportResult['liquidTranslations'][number],
+): LiquidTranslationPreviewRow {
+  const row: LiquidTranslationPreviewRow = {
+    source: translation.source,
+    targetKind: translation.targetKind,
+    target: translation.expression ?? translation.jsCode ?? '',
+    warnings: [...translation.warnings],
+    withheld: false,
+  };
+  return withoutRawSecrets(row, {
+    source: '',
+    targetKind: translation.targetKind,
+    target: '',
+    warnings: [],
+    withheld: true,
+  });
+}
+
+function isMigrationPlaceholder(node: Record<string, unknown>): boolean {
+  return node.type === 'noop' && isRecordValue(node.config) && node.config.migrationPlaceholder === true;
+}
+
+function collectPlaceholderWarnings(
+  definition: Record<string, unknown>,
+  warnings: readonly { readonly message: string; readonly nodeId?: string }[],
+): ImportPlaceholderWarning[] {
+  const nodes = Array.isArray(definition.nodes) ? definition.nodes : [];
+  return nodes.flatMap(node => {
+    if (!isRecordValue(node) || typeof node.id !== 'string' || !isMigrationPlaceholder(node)) return [];
+    const title = typeof node.title === 'string' && node.title.trim() ? node.title.trim() : node.id;
+    const reason = warnings.find(warning => warning.nodeId === node.id);
+    return [{ nodeId: node.id, title, message: reason?.message ?? PLACEHOLDER_DEFAULT_MESSAGE }];
+  });
+}
+
+function graphLabel(node: Record<string, unknown>, fallback: string): string {
+  const text =
+    typeof node.title === 'string' && node.title.trim()
+      ? node.title.trim()
+      : typeof node.type === 'string' && node.type
+        ? node.type
+        : fallback;
+  const chars = Array.from(text);
+  return chars.length > GRAPH_LABEL_CHARS ? `${chars.slice(0, GRAPH_LABEL_CHARS - 1).join('')}…` : text;
+}
+
+export function buildImportGraphPreview(
+  definition: StudioFlow | Record<string, unknown> | null,
+): ImportGraphPreview | null {
+  if (!definition || !isRecordValue(definition.trigger) || typeof definition.trigger.id !== 'string') return null;
+  const trigger = definition.trigger;
+  const triggerId = definition.trigger.id;
+  const { maxNodes, nodeWidth, nodeHeight, columnGap, rowGap } = IMPORT_GRAPH_LIMITS;
+
+  const steps = new Map<string, Record<string, unknown>>();
+  for (const node of Array.isArray(definition.nodes) ? definition.nodes : []) {
+    if (isRecordValue(node) && typeof node.id === 'string' && node.id !== triggerId && !steps.has(node.id)) {
+      steps.set(node.id, node);
+    }
+  }
+  const known = (id: unknown): id is string => typeof id === 'string' && (id === triggerId || steps.has(id));
+  const edges = (Array.isArray(definition.edges) ? definition.edges : []).flatMap(edge =>
+    isRecordValue(edge) && known(edge.from) && known(edge.to)
+      ? [{ from: edge.from, to: edge.to, port: typeof edge.port === 'string' ? edge.port : 'out' }]
+      : [],
+  );
+  const outgoing = new Map<string, string[]>();
+  for (const edge of edges) {
+    const targets = outgoing.get(edge.from) ?? [];
+    targets.push(edge.to);
+    outgoing.set(edge.from, targets);
+  }
+
+  const preorder = new Map<string, number>([[triggerId, 0]]);
+  const onStack = new Set<string>([triggerId]);
+  const forward = new Map<string, string[]>();
+  const postorder: string[] = [];
+  const stack: { id: string; next: number }[] = [{ id: triggerId, next: 0 }];
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1]!;
+    const targets = outgoing.get(frame.id) ?? [];
+    if (frame.next >= targets.length) {
+      stack.pop();
+      onStack.delete(frame.id);
+      postorder.push(frame.id);
+      continue;
+    }
+    const to = targets[frame.next]!;
+    frame.next += 1;
+    if (onStack.has(to)) continue;
+    const kept = forward.get(frame.id) ?? [];
+    kept.push(to);
+    forward.set(frame.id, kept);
+    if (!preorder.has(to)) {
+      preorder.set(to, preorder.size);
+      onStack.add(to);
+      stack.push({ id: to, next: 0 });
+    }
+  }
+
+  const layer = new Map<string, number>([[triggerId, 0]]);
+  for (const id of postorder.reverse()) {
+    const base = layer.get(id) ?? 0;
+    for (const to of forward.get(id) ?? []) layer.set(to, Math.max(layer.get(to) ?? 0, base + 1));
+  }
+
+  const reachable = [...steps.keys()]
+    .filter(id => preorder.has(id))
+    .sort((a, b) => layer.get(a)! - layer.get(b)! || preorder.get(a)! - preorder.get(b)!);
+  const trailingColumn = reachable.reduce((max, id) => Math.max(max, layer.get(id)!), 0) + 1;
+  const ordered = [...reachable, ...[...steps.keys()].filter(id => !preorder.has(id))];
+  const placedSteps = ordered.slice(0, maxNodes);
+
+  const rowsByColumn = new Map<number, number>();
+  const nodes: ImportGraphNode[] = [];
+  const place = (id: string, raw: Record<string, unknown>, role: ImportGraphNode['role'], column: number) => {
+    const row = rowsByColumn.get(column) ?? 0;
+    rowsByColumn.set(column, row + 1);
+    nodes.push({
+      id,
+      label: graphLabel(raw, id),
+      type: typeof raw.type === 'string' ? raw.type : '',
+      role,
+      column,
+      row,
+      x: column * (nodeWidth + columnGap),
+      y: row * (nodeHeight + rowGap),
+    });
+  };
+  place(triggerId, trigger, 'trigger', 0);
+  for (const id of placedSteps) {
+    const raw = steps.get(id)!;
+    place(id, raw, isMigrationPlaceholder(raw) ? 'placeholder' : 'step', layer.get(id) ?? trailingColumn);
+  }
+
+  const byId = new Map(nodes.map(node => [node.id, node]));
+  const graphEdges: ImportGraphEdge[] = edges.flatMap(edge => {
+    const from = byId.get(edge.from);
+    const to = byId.get(edge.to);
+    if (!from || !to) return [];
+    const x1 = from.x + nodeWidth;
+    const y1 = from.y + nodeHeight / 2;
+    const x2 = to.x;
+    const y2 = to.y + nodeHeight / 2;
+    const bend = Math.max(24, Math.abs(x2 - x1) / 2);
+    return [{ ...edge, path: `M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}` }];
+  });
+
+  const columns = nodes.reduce((max, node) => Math.max(max, node.column), 0) + 1;
+  const rows = Math.max(...rowsByColumn.values());
+  return {
+    nodes,
+    edges: graphEdges,
+    width: columns * nodeWidth + (columns - 1) * columnGap,
+    height: rows * nodeHeight + (rows - 1) * rowGap,
+    stepCount: steps.size,
+    triggerLabel: graphLabel(trigger, triggerId),
+    truncated: ordered.length > placedSteps.length,
+  };
+}
+
+function seedCredentialDraft(mapping: N8nCredentialMapping): CredentialMappingDraft {
+  return {
+    id: mapping.id,
+    connectProfile: mapping.suggestedConnectProfile,
+    credentialRef: mapping.suggestedCredentialRef,
+  };
+}
+
+export function createCredentialMappingDrafts(
+  mappings: readonly N8nCredentialMapping[],
+): Record<string, CredentialMappingDraft> {
+  return Object.fromEntries(mappings.map(mapping => [mapping.id, seedCredentialDraft(mapping)]));
+}
+
+export function syncCredentialRefProfile(
+  draft: CredentialMappingDraft,
+  nextProfile: string,
+): CredentialMappingDraft {
+  const prefix = `connect:${draft.connectProfile}/`;
+  return {
+    ...draft,
+    connectProfile: nextProfile,
+    credentialRef: draft.credentialRef.startsWith(prefix)
+      ? `connect:${nextProfile}/${draft.credentialRef.slice(prefix.length)}`
+      : draft.credentialRef,
+  };
+}
+
+export function validateCredentialMappingDraft(draft: CredentialMappingDraft): string {
+  if (scanRawSecrets(draft).length > 0) return 'Paste a Connect reference, never a raw credential.';
+  const { connectProfile: profile, credentialRef: ref } = draft;
+  if (!CONNECT_PROFILE_RE.test(profile)) {
+    return 'Connect profile must be 2 to 63 lowercase letters, digits, "-" or "_", starting with a letter.';
+  }
+  if (!ref.startsWith('connect:')) return `Use a Connect reference like connect:${profile}/<key>.`;
+  const prefix = `connect:${profile}/`;
+  if (!ref.startsWith(prefix)) return `The reference must start with ${prefix} to match the Connect profile.`;
+  if (!CONNECT_KEY_RE.test(ref.slice(prefix.length)) || !isValidSecretRef(ref)) {
+    return 'The credential key must start with a letter and use only letters, digits, ".", "_" or "-".';
+  }
+  return '';
+}
+
+export function resolveCredentialMappingRows(
+  mappings: readonly N8nCredentialMapping[],
+  drafts: Readonly<Record<string, CredentialMappingDraft>>,
+): { rows: CredentialMappingRowState[]; ok: boolean; profileConflict: string } {
+  const rows = mappings.map(mapping => {
+    const draft = Object.hasOwn(drafts, mapping.id) ? drafts[mapping.id]! : seedCredentialDraft(mapping);
+    const error = validateCredentialMappingDraft(draft);
+    return { mapping, draft, error, ready: error === '' };
+  });
+  const stepProfiles = new Set(
+    rows
+      .filter(row => row.ready && row.mapping.resolved && row.mapping.targetFlowNodeId !== '')
+      .map(row => row.draft.connectProfile),
+  );
+  const profileConflict =
+    stepProfiles.size > 1
+      ? `A flow uses one Connect profile, but its steps would use ${[...stepProfiles].sort().join(', ')}. Choose the same profile for these credentials.`
+      : '';
+  return { rows, ok: profileConflict === '' && rows.every(row => row.ready), profileConflict };
+}
+
+export function applyCredentialMappingDrafts(
+  definition: StudioFlow,
+  mappings: readonly N8nCredentialMapping[],
+  drafts: Readonly<Record<string, CredentialMappingDraft>>,
+): { ok: true; definition: StudioFlow } | { ok: false; error: string } {
+  const resolved = resolveCredentialMappingRows(mappings, drafts);
+  if (!resolved.ok) {
+    const invalid = resolved.rows.find(row => !row.ready);
+    return {
+      ok: false,
+      error: invalid ? `${invalid.mapping.n8nNodeName}: ${invalid.error}` : resolved.profileConflict,
+    };
+  }
+  const overrides: N8nCredentialOverride[] = resolved.rows.map(({ mapping, draft }) => ({
+    id: mapping.id,
+    suggestedCredentialRef: mapping.suggestedCredentialRef,
+    targetFlowNodeId: mapping.targetFlowNodeId,
+    resolved: mapping.resolved,
+    connectProfile: draft.connectProfile,
+    credentialKey: draft.credentialRef.slice(draft.credentialRef.indexOf('/') + 1),
+  }));
+  let mapped: Record<string, unknown>;
+  try {
+    mapped = applyN8nCredentialMappings(definition, overrides);
+  } catch (reason) {
+    const message = reason instanceof Error ? reason.message : '';
+    return {
+      ok: false,
+      error: message && scanRawSecrets(message).length === 0 ? message : 'Unable to apply the Connect credential mappings.',
+    };
+  }
+  if (scanRawSecrets(mapped).length > 0 || hasForbiddenKeys(mapped)) {
+    return { ok: false, error: 'The mapped workflow would contain a raw credential, so it was not created.' };
+  }
+  return { ok: true, definition: mapped as unknown as StudioFlow };
 }
 
 export function previewStudioImport(input: PreviewStudioImportInput): StudioImportPreview {
