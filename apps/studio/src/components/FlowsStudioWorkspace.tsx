@@ -325,6 +325,7 @@ export function EditorActionButtons({ actions }: { actions: EditorActionList }) 
       type="button"
       className={primary ? 'studio-button studio-primary' : 'studio-button'}
       aria-busy={action.busy}
+      disabled={action.disabled}
       onClick={action.onSelect}
     >
       {action.label}
@@ -1774,12 +1775,13 @@ export function FlowsStudioWorkspace({
         canEdit: canEditFlow,
         canPublish: canPublishFlow,
         busyAction,
+        draftsBlocked: hasPendingInspectorErrors,
         onTest: () => dryRunHandlerRef.current(),
         onSaveDraft: () => saveHandlerRef.current(),
         onPublish: () => publishHandlerRef.current(),
         onEdit: () => modeHandlerRef.current('edit'),
       }),
-    [editable, canEditFlow, canPublishFlow, busyAction],
+    [editable, canEditFlow, canPublishFlow, busyAction, hasPendingInspectorErrors],
   );
 
   const frameHeaderOverride = useMemo<FlowsPageHeaderOverride | null>(() => {

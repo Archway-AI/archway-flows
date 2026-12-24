@@ -6,6 +6,7 @@ export interface EditorAction {
   readonly id: EditorActionId;
   readonly label: string;
   readonly busy: boolean;
+  readonly disabled?: boolean;
   readonly onSelect: () => void;
 }
 
@@ -19,6 +20,7 @@ export interface EditorActionInput {
   readonly canEdit: boolean;
   readonly canPublish: boolean;
   readonly busyAction: string | null;
+  readonly draftsBlocked?: boolean;
   readonly onTest: () => void;
   readonly onSaveDraft: () => void;
   readonly onPublish: () => void;
@@ -31,11 +33,12 @@ export function buildEditorActions(input: EditorActionInput): EditorActionList {
   const publishing = input.busyAction === 'publish';
   const test: EditorAction = { id: 'test', label: testing ? 'Testing…' : 'Test', busy: testing, onSelect: input.onTest };
   if (input.editing && input.canEdit) {
-    const save: EditorAction = { id: 'save', label: saving ? 'Saving…' : 'Save draft', busy: saving, onSelect: input.onSaveDraft };
+    const blocked = input.draftsBlocked === true;
+    const save: EditorAction = { id: 'save', label: saving ? 'Saving…' : 'Save draft', busy: saving, disabled: blocked, onSelect: input.onSaveDraft };
     return {
       secondary: [test, save],
       ...(input.canPublish
-        ? { primary: { id: 'publish', label: publishing ? 'Publishing…' : 'Publish', busy: publishing, onSelect: input.onPublish } }
+        ? { primary: { id: 'publish', label: publishing ? 'Publishing…' : 'Publish', busy: publishing, disabled: blocked, onSelect: input.onPublish } }
         : {}),
     };
   }
