@@ -14,7 +14,9 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 - One action, `New automation`, opens a dialog: start empty, start from a template, or import from n8n or a file. A person who may only look sees no action and a note that says why.
 - Templates have their own page (`/templates`), chosen by app and purpose. An empty start page offers three of them.
 - Apps and purposes are written by name (`apps/studio/src/lib/app-names.ts`), and amounts in template texts are written as money. Developer words (address name, error codes) sit under `For developers`.
+- App steps shows one row per app with what it can start, look up and do. The words come from `apps/studio/src/lib/plain-steps.ts`; a step without them shows its manifest text. IDs and schema hashes appear only under For developers. "Not turned on" shows only to owners and admins, because Console's app list leaves store apps out for others.
 - An error says what happened in one sentence. A page from a gateway is never shown as text (`errorMessage` in `apps/studio/src/lib/api-client.ts`).
+- The Runs page shows the newest 50 runs: what started each one, its result in words and what a person can do next. Error codes and IDs stay behind "For developers". "Run again" is offered to owners and admins, and asks first.
 - The account shows the person's name from Console's token, or "Your account" when the token has none.
 - Attention items (`archway.console-attention.v1`) are not reported by Flows yet.
 
@@ -29,7 +31,8 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 | Root layout | `apps/studio/src/app/layout.tsx` |
 | List pages | `apps/studio/src/app/_components/{AutomationsPage,TemplatesPage,RunsPage,AppStepsPage}.tsx` |
 | New automation dialog (empty, template, import) | `apps/studio/src/app/_components/NewAutomationDialog.tsx`, `apps/studio/src/lib/new-automation.ts` |
-| Words for state, last run and what starts an automation | `apps/studio/src/lib/automations.ts` |
+| Words for state and what starts an automation | `apps/studio/src/lib/automations.ts` |
+| Words for a run: its result, why it stopped, when and how long | `apps/studio/src/lib/run-words.ts` |
 | Search, filters, status and icons of a list | `apps/studio/src/components/list-parts.tsx` |
 | Step shapes | `apps/studio/src/components/FlowNodeCard.tsx` |
 | Node inspector (HTTP auth, pagination, live Connect tools) | `apps/studio/src/components/NodeInspector.tsx` |

@@ -1293,6 +1293,20 @@ function applySyncValidationMask(row: ObjectValue, nowSec: number): ObjectValue 
   return { ...row, status: 'failed', error_summary: 'output_validation_incomplete' };
 }
 
+// A definition also holds filters and secret references, so a list reads only these three.
+function triggerColumns(definition: string): string {
+  return `${definition}->'trigger'->>'type' AS trigger_type, ${definition}->'trigger'->>'eventName' AS trigger_event_name, ${definition}->'trigger'->>'provider' AS trigger_provider`;
+}
+
+function triggerSummary(row: ObjectValue): ObjectValue | null {
+  if (typeof row.trigger_type !== 'string') return null;
+  return {
+    type: row.trigger_type,
+    ...(typeof row.trigger_event_name === 'string' ? { event_name: row.trigger_event_name } : {}),
+    ...(typeof row.trigger_provider === 'string' ? { provider: row.trigger_provider } : {}),
+  };
+}
+
 function markValidationIncomplete(
   client: PoolClient,
   orgId: string,
@@ -3488,6 +3502,34 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     orgId: string,
     filter: { flowSlug?: string | null; status?: string | null; limit: number },
   ): Promise<ObjectValue[]> => (await queryRunsWithValidation(orgId, filter, false)).rows;
+
+  // `runs` are already masked, so a run that reads as finished never offers an approval.
+  const describeRuns = async (orgId: string, runs: ObjectValue[]): Promise<ObjectValue[]> => {
+    if (runs.length === 0) return runs;
+    const found = await withOrgTx(deps.pool, orgId, client =>
+      client.query<ObjectValue>(
+        `SELECT r.id, f.title AS flow_title, ${triggerColumns('v.definition_json')},
+                (SELECT s.ledger_action_id FROM fl_run_steps s
+                 WHERE s.org_id = r.org_id AND s.run_record_id = r.id AND s.status = 'waiting_approval' AND s.ledger_action_id IS NOT NULL
+                 ORDER BY s.started_at DESC NULLS LAST, s.attempt DESC, s.node_id LIMIT 1) AS pending_action_id
+         FROM fl_runs r
+         JOIN fl_flows f ON f.org_id = r.org_id AND f.id = r.flow_id
+         LEFT JOIN fl_flow_versions v ON v.org_id = r.org_id AND v.flow_id = r.flow_id AND v.id = r.flow_version_id
+         WHERE r.id = ANY($1::text[])`,
+        [runs.map(run => run.id)],
+      ),
+    );
+    const facts = new Map(found.rows.map(row => [row.id, row]));
+    return runs.map(run => {
+      const fact = facts.get(run.id) ?? {};
+      return {
+        ...run,
+        flow_title: fact.flow_title ?? null,
+        trigger: triggerSummary(fact),
+        pending_action_id: TERMINAL_RUN_STATUSES.has(String(run.status)) ? null : fact.pending_action_id ?? null,
+      };
+    });
+  };
 
   const isWorkflowAlreadyExistsError = (error: unknown): boolean =>
     error !== null &&
@@ -5731,13 +5773,47 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (rpcResponse === null) return new Response(null, { status: 202 });
     return c.json(rpcResponse, 200);
   });
+  // `last_run` counts embedded child runs, as GET /v1/runs does.
   app.get('/v1/flows', async (c) => {
     const result = await withOrgTx(deps.pool, c.get('identity').orgId, (client) =>
-      client.query<FlowRow & { active_version_num: number | null }>(
-        'SELECT f.id, f.slug, f.title, f.description, f.status, f.active_version_id, v.version_num AS active_version_num FROM fl_flows f LEFT JOIN fl_flow_versions v ON v.org_id = f.org_id AND v.flow_id = f.id AND v.id = f.active_version_id ORDER BY f.slug',
+      client.query<ObjectValue>(
+        `SELECT f.id, f.slug, f.title, f.description, f.status, f.active_version_id, v.version_num AS active_version_num,
+                t.trigger_type, t.trigger_event_name, t.trigger_provider,
+                l.id AS last_run_id, l.status AS last_run_status, l.started_at AS last_run_started_at,
+                l.finished_at AS last_run_finished_at, l.error_summary AS last_run_error_summary, k.value_json AS sync_validation_marker
+         FROM fl_flows f
+         LEFT JOIN fl_flow_versions v ON v.org_id = f.org_id AND v.flow_id = f.id AND v.id = f.active_version_id
+         LEFT JOIN LATERAL (
+           SELECT ${triggerColumns('n.definition_json')} FROM fl_flow_versions n
+           WHERE n.org_id = f.org_id AND n.flow_id = f.id
+           ORDER BY (n.id IS NOT DISTINCT FROM f.active_version_id) DESC, n.version_num DESC LIMIT 1
+         ) t ON TRUE
+         LEFT JOIN LATERAL (
+           SELECT r.id, r.status, r.started_at, r.finished_at, r.error_summary FROM fl_runs r
+           WHERE r.org_id = f.org_id AND r.flow_id = f.id
+           ORDER BY r.started_at DESC, r.id DESC LIMIT 1
+         ) l ON TRUE
+         LEFT JOIN fl_state_kv k ON k.org_id = f.org_id AND k.namespace = $1 AND k.key = l.id
+         ORDER BY f.slug`,
+        [SYNC_OUTPUT_VALIDATION_NAMESPACE],
       ),
     );
-    return c.json({ flows: result.rows });
+    const nowSec = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
+    const flows = result.rows.map(row => {
+      const {
+        trigger_type: _type, trigger_event_name: _event, trigger_provider: _provider,
+        last_run_id: id, last_run_status: status, last_run_started_at: started_at,
+        last_run_finished_at: finished_at, last_run_error_summary: error_summary, sync_validation_marker,
+        ...flow
+      } = row;
+      const masked = id ? applySyncValidationMask({ status, error_summary, sync_validation_marker }, nowSec) : null;
+      return {
+        ...flow,
+        trigger: triggerSummary(row),
+        last_run: masked ? { id, status: masked.status, started_at, finished_at, error_summary: masked.error_summary } : null,
+      };
+    });
+    return c.json({ flows });
   });
   app.get('/v1/flows/:slug', async (c) => {
     const result = await withOrgTx(deps.pool, c.get('identity').orgId, async (client) => {
@@ -9890,8 +9966,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const limitText = c.req.query('limit');
     const limit = limitText === undefined ? 50 : Number(limitText);
     if (!Number.isInteger(limit) || limit < 1 || limit > 500) return invalid('Invalid limit');
-    const runs = await listRunsWithValidation(c.get('identity').orgId, { flowSlug: flow ?? null, status: status ?? null, limit });
-    return c.json({ runs });
+    const orgId = c.get('identity').orgId;
+    const runs = await listRunsWithValidation(orgId, { flowSlug: flow ?? null, status: status ?? null, limit });
+    return c.json({ runs: await describeRuns(orgId, runs) });
   });
   app.get('/v1/runs/:runId', async (c) => {
     const result = await withOrgTx(deps.pool, c.get('identity').orgId, (client) => lookupRunWithValidation(client, c.req.param('runId')));

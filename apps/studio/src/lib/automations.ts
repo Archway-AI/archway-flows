@@ -1,5 +1,4 @@
 import { WEBHOOK_PROVIDERS } from '@archwayai/flows-config';
-import type { StatusTone } from '../components/list-parts';
 import type { StudioDataSource, StudioFlow, StudioFlowSummary, StudioTriggerSummary } from './types';
 
 function triggerOf(flow: StudioFlow): StudioTriggerSummary {
@@ -45,42 +44,6 @@ export const FLOW_STATES: readonly (Word & { value: string })[] = [
 
 export function flowState(status: string): Word {
   return FLOW_STATES.find(state => state.value === status) ?? { label: 'Unknown', tone: 'neutral' };
-}
-
-const RUN_RESULTS: Readonly<Record<string, readonly [string, StatusTone]>> = {
-  pending: ['Starting', 'running'],
-  queued: ['Starting', 'running'],
-  running: ['Running', 'running'],
-  waiting: ['Waiting', 'waiting'],
-  waiting_approval: ['Waiting for approval', 'waiting'],
-  succeeded: ['Succeeded', 'ok'],
-  failed: ['Failed', 'failed'],
-  timed_out: ['Timed out', 'failed'],
-  start_failed: ['Did not start', 'failed'],
-  cancelled: ['Cancelled', 'neutral'],
-  skipped: ['Skipped', 'neutral'],
-};
-
-export function runResult(status: string): { label: string; tone: StatusTone } {
-  const [label, tone] = RUN_RESULTS[status] ?? ['Result not known', 'neutral'];
-  return { label, tone };
-}
-
-export function whenText(iso: string, now: Date = new Date()): string {
-  const then = new Date(iso);
-  if (Number.isNaN(then.getTime())) return '';
-  const minutes = Math.floor((now.getTime() - then.getTime()) / 60_000);
-  if (minutes < 1) return 'Just now';
-  if (minutes < 60) return `${minutes} min ago`;
-  const time = then.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
-  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
-  if (then.toDateString() === now.toDateString()) return `Today, ${time}`;
-  if (then.toDateString() === yesterday.toDateString()) return `Yesterday, ${time}`;
-  return then.toLocaleDateString('en-GB', {
-    day: 'numeric',
-    month: 'short',
-    ...(then.getFullYear() === now.getFullYear() ? {} : { year: 'numeric' }),
-  });
 }
 
 const EVENTS: Readonly<Record<string, readonly [app: string, words: string]>> = {

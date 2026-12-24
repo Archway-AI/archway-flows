@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { BUILTIN_ESTATE_MANIFESTS } from '@archwayai/flows-extensions';
 import { createApiDataSource, FlowsApiClient } from '../api-client';
-import { flowState, loadAutomations, runResult, startsWhen, whenText } from '../automations';
+import { flowState, loadAutomations, startsWhen } from '../automations';
 import { listAllStudioTemplates } from '../standalone-catalog';
 
 const definition = (slug: string, trigger: Record<string, unknown>) => ({
@@ -80,7 +80,6 @@ describe('words on the list', () => {
     expect(startsWhen({ type: 'connections_event', eventName: 'x_y_z' })).toEqual({ words: 'When an app reports something' });
     expect(startsWhen({ type: 'quantum' })).toEqual({ words: 'Starts another way' });
     expect(flowState('mystery').label).toBe('Unknown');
-    expect(runResult('mystery').label).toBe('Result not known');
   });
 
   it('has words for every way a template starts', () => {
@@ -95,20 +94,7 @@ describe('words on the list', () => {
     expect(startsWhen({ type: 'webhook' })).toEqual({ words: 'When another system sends data' });
   });
 
-  it('names the states and results the server writes', () => {
+  it('names the states the server writes', () => {
     expect(['active', 'inactive', 'draft'].map(status => flowState(status).label)).toEqual(['On', 'Paused', 'Draft']);
-    expect(runResult('waiting_approval')).toEqual({ label: 'Waiting for approval', tone: 'waiting' });
-    expect(runResult('start_failed')).toEqual({ label: 'Did not start', tone: 'failed' });
-  });
-
-  it('writes a time the way a person would say it', () => {
-    const now = new Date(2026, 11, 23, 12, 0);
-    const said = (...parts: [number, number, number, number, number]) => whenText(new Date(...parts).toISOString(), now);
-    expect(said(2026, 11, 23, 11, 59)).toBe('1 min ago');
-    expect(said(2026, 11, 23, 12, 5)).toBe('Just now');
-    expect(said(2026, 11, 23, 9, 42)).toBe('Today, 09:42');
-    expect(said(2026, 11, 22, 16, 40)).toBe('Yesterday, 16:40');
-    expect(said(2026, 11, 19, 8, 0)).toBe('19 Dec');
-    expect(said(2025, 11, 19, 8, 0)).toBe('19 Dec 2025');
   });
 });

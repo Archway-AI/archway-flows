@@ -6,7 +6,8 @@ import Link from 'next/link';
 import { useCallback, useMemo, useState } from 'react';
 import { useFlowsPageHeader } from '../../components/FlowsAppFrame';
 import { FilterPills, ListToolbar, SearchField, ServiceIcon, StatusMark } from '../../components/list-parts';
-import { FLOW_STATES, flowState, loadAutomations, runResult, startsWhen, whenText } from '../../lib/automations';
+import { FLOW_STATES, flowState, loadAutomations, startsWhen } from '../../lib/automations';
+import { runState, whenText } from '../../lib/run-words';
 import { listAllStudioTemplates } from '../../lib/standalone-catalog';
 import { getStudioDataSource } from '../../lib/studio-data-source';
 import type { StudioFlowSummary } from '../../lib/types';
@@ -32,7 +33,7 @@ function AutomationRow({ row }: { row: StudioFlowSummary }) {
   const href = `/flows/${encodeURIComponent(row.slug)}`;
   const start = row.trigger && startsWhen(row.trigger);
   const state = flowState(row.status);
-  const result = row.lastRun ? runResult(row.lastRun.status) : null;
+  const result = row.lastRun ? runState(row.lastRun.status) : null;
   const failed = result?.tone === 'failed';
   return (
     <tr data-failed={failed || undefined}>
@@ -73,7 +74,7 @@ function AutomationRow({ row }: { row: StudioFlowSummary }) {
         {row.lastRun && result && (
           <>
             {row.lastRun.startedAt && <span>{whenText(row.lastRun.startedAt)}</span>}
-            <StatusMark tone={result.tone}>{result.label}</StatusMark>
+            <StatusMark tone={result.tone}>{result.word}</StatusMark>
           </>
         )}
       </td>
