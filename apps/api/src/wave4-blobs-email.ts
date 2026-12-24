@@ -287,9 +287,10 @@ export function registerWave4BlobAndEmailRoutes(ctx: Wave4Context): void {
     const tokenHash = sha256Hex(token);
     const lookup = await lookupSubscriptionByTokenHash(ctx.pool, tokenHash);
     if (!lookup) return notFound();
-    const row = await withOrgTx(ctx.pool, lookup.org_id, async client => (await client.query<{ trigger: unknown; active: boolean }>(
+    const row = await withOrgTx(ctx.pool, lookup.org_id, async client => (await client.query<{ trigger: unknown; active: boolean; requires_signature: boolean }>(
       `SELECT v.definition_json->'trigger' AS trigger,
-              (f.status='active' AND f.active_version_id=s.flow_version_id) AS active
+              (f.status='active' AND f.active_version_id=s.flow_version_id) AS active,
+              (s.webhook_secret_ref IS NOT NULL) AS requires_signature
        FROM fl_trigger_subscriptions s
        JOIN fl_flows f ON f.org_id=s.org_id AND f.id=s.flow_id
        JOIN fl_flow_versions v ON v.org_id=s.org_id AND v.flow_id=s.flow_id AND v.id=s.flow_version_id
@@ -336,6 +337,7 @@ export function registerWave4BlobAndEmailRoutes(ctx: Wave4Context): void {
       ...(brandLogoUrl === undefined ? {} : { brandLogoUrl }),
       ...(fields === undefined ? {} : { fields }),
       authMode: trigger.authMode === 'authenticated' ? 'authenticated' : 'public_signed',
+      requiresSignature: row.requires_signature === true,
       active: true,
     }, 200, NO_REFERRER);
   };
