@@ -21,6 +21,7 @@ import {
   formatDiffKindLabel,
   formatDurationDelta,
   formatRunStepDiffOutput,
+  runDiffMapsEqual,
   type RunStepDiffKind,
 } from '../lib/run-diff';
 import {
@@ -189,6 +190,7 @@ export function RunInspector({
   const reconnectAttemptRef = useRef(0);
   const liveStepSeqRef = useRef(0);
   const liveRunSeqRef = useRef(0);
+  const lastEmittedDiffRef = useRef<ReadonlyMap<string, RunStepDiffKind>>(EMPTY_DIFF_MAP);
   onRunChangeRef.current = onRunChange;
   onStepsLoadedRef.current = onStepsLoaded;
   onDiffChangeRef.current = onDiffChange;
@@ -321,19 +323,16 @@ export function RunInspector({
     };
   }, [dataSource, flowSlug, runId, revision, refreshToken]);
 
+  const compareRunValid = Boolean(
+    compareRunId && runs.some(item => item.id === compareRunId && item.flowSlug === flowSlug),
+  );
+
   useEffect(() => {
-    if (!compareRunId) {
+    if (!compareRunId || !compareRunValid) {
       setCompareStepsRunId('');
       setCompareSteps([]);
       setCompareLoading(false);
       setCompareError('');
-      return;
-    }
-    const targetRun = runs.find(item => item.id === compareRunId);
-    if (!targetRun || targetRun.flowSlug !== flowSlug) {
-      setCompareStepsRunId('');
-      setCompareSteps([]);
-      setCompareLoading(false);
       return;
     }
     let live = true;
@@ -358,7 +357,7 @@ export function RunInspector({
     return () => {
       live = false;
     };
-  }, [compareRunId, dataSource, flowSlug, runs]);
+  }, [compareRunId, compareRunValid, dataSource]);
 
   useEffect(() => {
     if (!selectedNodeId) return;
@@ -408,6 +407,11 @@ export function RunInspector({
     () => runs.filter(item => item.id !== runId),
     [runs, runId],
   );
+  const nodeOrderKey = nodeOrder?.join('\u0000') ?? '';
+  const stableNodeOrder = useMemo(
+    () => (nodeOrderKey ? nodeOrderKey.split('\u0000') : undefined),
+    [nodeOrderKey],
+  );
   const runDiff = useMemo(() => {
     if (
       !runVerified ||
@@ -419,16 +423,22 @@ export function RunInspector({
     ) {
       return null;
     }
-    return computeRunDiff(activeRun, steps, compareRun, compareSteps, nodeOrder);
-  }, [runVerified, activeRun, compareRun, compareLoading, compareError, compareStepsRunId, steps, compareSteps, nodeOrder]);
+    return computeRunDiff(activeRun, steps, compareRun, compareSteps, stableNodeOrder);
+  }, [runVerified, activeRun, compareRun, compareLoading, compareError, compareStepsRunId, steps, compareSteps, stableNodeOrder]);
 
   useEffect(() => {
-    onDiffChangeRef.current?.(runDiff?.divergedByNode ?? EMPTY_DIFF_MAP);
+    const nextDiff = runDiff?.divergedByNode ?? EMPTY_DIFF_MAP;
+    if (runDiffMapsEqual(lastEmittedDiffRef.current, nextDiff)) return;
+    lastEmittedDiffRef.current = nextDiff;
+    onDiffChangeRef.current?.(nextDiff);
   }, [runDiff]);
 
   useEffect(() => {
     return () => {
-      onDiffChangeRef.current?.(EMPTY_DIFF_MAP);
+      if (!runDiffMapsEqual(lastEmittedDiffRef.current, EMPTY_DIFF_MAP)) {
+        lastEmittedDiffRef.current = EMPTY_DIFF_MAP;
+        onDiffChangeRef.current?.(EMPTY_DIFF_MAP);
+      }
     };
   }, []);
 

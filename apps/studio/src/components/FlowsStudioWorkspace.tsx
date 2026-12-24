@@ -94,7 +94,7 @@ import {
   mergeLocalObservedSchemas,
   pruneSuppressedFlowPins,
 } from '../lib/upstream-schema';
-import type { RunStepDiffKind } from '../lib/run-diff';
+import { runDiffMapsEqual, type RunStepDiffKind } from '../lib/run-diff';
 import type {
   PaletteItem,
   StudioDataSource,
@@ -273,6 +273,9 @@ export function FlowsStudioWorkspace({
   const [runStepsSource, setRunStepsSource] = useState<'recorded' | 'simulated'>('recorded');
   const [runStepsVersionId, setRunStepsVersionId] = useState<string | undefined>(undefined);
   const [runDiffByNode, setRunDiffByNode] = useState<ReadonlyMap<string, RunStepDiffKind>>(() => new Map());
+  const handleRunDiffChange = useCallback((next: ReadonlyMap<string, RunStepDiffKind>) => {
+    setRunDiffByNode(prev => (runDiffMapsEqual(prev, next) ? prev : next));
+  }, []);
   const [triggerTesterOpen, setTriggerTesterOpen] = useState(false);
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [baselineFlow, setBaselineFlow] = useState<StudioFlow>(initialFlow);
@@ -334,6 +337,10 @@ export function FlowsStudioWorkspace({
   const canPublishFlow =
     !frame?.consoleConfigured || frame.orgRole === 'owner' || frame.orgRole === 'admin';
   const flow = history.present;
+  const flowNodeOrder = useMemo(
+    () => [flow.trigger.id, ...flow.nodes.map(node => node.id)],
+    [flow.trigger.id, flow.nodes],
+  );
   const editable = canEditFlow && mode === 'edit';
   const latestFlowRef = useRef(flow);
   latestFlowRef.current = flow;
@@ -1885,7 +1892,7 @@ export function FlowsStudioWorkspace({
             flowSlug={flow.slug}
             runId={selectedRunId || undefined}
             selectedNodeId={selectedNodeId || undefined}
-            nodeOrder={[flow.trigger.id, ...flow.nodes.map(node => node.id)]}
+            nodeOrder={flowNodeOrder}
             refreshToken={runRefreshToken}
             editable={editable}
             canReplay={canPublishFlow}
@@ -1896,7 +1903,7 @@ export function FlowsStudioWorkspace({
               setRunStepsSource(source);
               setRunStepsVersionId(flowVersionId);
             }}
-            onDiffChange={setRunDiffByNode}
+            onDiffChange={handleRunDiffChange}
             onRunReplayed={newRunId => {
               setRunRefreshToken(value => value + 1);
               if (newRunId) updateSelectedRun(newRunId);

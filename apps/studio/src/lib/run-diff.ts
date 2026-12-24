@@ -212,6 +212,18 @@ export function formatDiffKindLabel(kind: RunStepDiffKind): string {
   }
 }
 
+export function runDiffMapsEqual(
+  a: ReadonlyMap<string, RunStepDiffKind>,
+  b: ReadonlyMap<string, RunStepDiffKind>,
+): boolean {
+  if (a === b) return true;
+  if (a.size !== b.size) return false;
+  for (const [key, value] of a) {
+    if (b.get(key) !== value) return false;
+  }
+  return true;
+}
+
 export function formatRunStepDiffOutput(step: StudioRunStep | undefined): string {
   if (!step) return 'Not executed';
   if (step.outputCleared) return 'Output cleared';

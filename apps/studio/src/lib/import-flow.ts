@@ -12,6 +12,7 @@ import {
 import { ensureBrowserBuffer } from './browser-shims/ensure-buffer';
 import { validateStudioUiMetadata } from './graph';
 import { isSlugConflictError } from './overview';
+import { hasForbiddenKeys } from './trigger-tester';
 import type { StudioDataSource, StudioFlow } from './types';
 
 ensureBrowserBuffer();
@@ -171,6 +172,13 @@ function finalizeFlowImport(
     }
   }
 
+  if (hasForbiddenKeys(result.definition)) {
+    errors.push({
+      code: 'FORBIDDEN_PROPERTY_KEY',
+      message: 'Imported flow definition contains a forbidden property key.',
+    });
+  }
+
   const uiError = validateStudioUiMetadata(result.definition.ui);
   if (uiError) {
     errors.push({ code: 'INVALID_STUDIO_UI', message: uiError });
@@ -236,6 +244,13 @@ export function previewStudioImport(input: PreviewStudioImportInput): StudioImpo
         reason instanceof Error ? reason.message : 'Invalid n8n JSON document.',
       );
     }
+    if (hasForbiddenKeys(parsed)) {
+      return blockedFlowPreview(
+        'n8n',
+        'FORBIDDEN_PROPERTY_KEY',
+        'Import document contains a forbidden property key.',
+      );
+    }
     try {
       const result = importN8nWorkflow(parsed, { ...(slug ? { slug } : {}) });
       return finalizeFlowImport('n8n', result);
@@ -249,8 +264,25 @@ export function previewStudioImport(input: PreviewStudioImportInput): StudioImpo
   }
 
   if (input.tab === 'shopify') {
+    let parsed: unknown;
     try {
-      const result = importShopifyFlow(rawText, { ...(slug ? { slug } : {}) });
+      parsed = JSON.parse(rawText);
+    } catch (reason) {
+      return blockedFlowPreview(
+        'shopify',
+        'INVALID_JSON',
+        reason instanceof Error ? reason.message : 'Invalid Shopify Flow JSON document.',
+      );
+    }
+    if (hasForbiddenKeys(parsed)) {
+      return blockedFlowPreview(
+        'shopify',
+        'FORBIDDEN_PROPERTY_KEY',
+        'Import document contains a forbidden property key.',
+      );
+    }
+    try {
+      const result = importShopifyFlow(parsed, { ...(slug ? { slug } : {}) });
       return finalizeFlowImport('shopify', result);
     } catch (reason) {
       return blockedFlowPreview(
@@ -281,6 +313,12 @@ export function previewStudioImport(input: PreviewStudioImportInput): StudioImpo
         hasEmbeddedServerCredentials
           ? 'OpenAPI server URL must not contain embedded credentials.'
           : `${secretFindings[0]!.message} (${secretFindings[0]!.path})`,
+      );
+    }
+    if (hasForbiddenKeys(generated.pack)) {
+      return blockedOpenApiPreview(
+        'FORBIDDEN_PROPERTY_KEY',
+        'Generated Connect pack contains a forbidden property key.',
       );
     }
     const tools: OpenApiToolPreviewItem[] = generated.pack.tools.map(tool => ({

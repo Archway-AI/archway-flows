@@ -13,6 +13,7 @@ import {
   formatDiffKindLabel,
   formatDurationDelta,
   formatRunStepDiffOutput,
+  runDiffMapsEqual,
 } from '../run-diff';
 import {
   confirmOverrideReplay,
@@ -771,5 +772,25 @@ describe('Wave 3A Studio: unified import helper (n8n v2, Shopify Flow, OpenAPI C
     expect(caught).toBeInstanceOf(ReplayConflictError);
     expect((caught as ReplayConflictError).blockedNodes).toEqual(['charge_card']);
     expect((caught as ReplayConflictError).reason).toBeUndefined();
+  });
+
+  it('compares run diff maps structurally so identical recomputed diffs never churn workspace state', () => {
+    const baseRun: StudioRun = { id: 'run_1', flowSlug: 'demo', status: 'succeeded' };
+    const compareRun: StudioRun = { id: 'run_2', flowSlug: 'demo', status: 'failed' };
+    const baseSteps: StudioRunStep[] = [{ nodeId: 'n1', status: 'succeeded', output: { ok: true } }];
+    const compareSteps: StudioRunStep[] = [{ nodeId: 'n1', status: 'failed', error: 'boom' }];
+    const first = computeRunDiff(baseRun, baseSteps, compareRun, compareSteps, ['trig', 'n1']);
+    const second = computeRunDiff(baseRun, baseSteps, compareRun, compareSteps, ['trig', 'n1']);
+    expect(first.divergedByNode).not.toBe(second.divergedByNode);
+    expect(runDiffMapsEqual(first.divergedByNode, second.divergedByNode)).toBe(true);
+    expect(runDiffMapsEqual(first.divergedByNode, new Map())).toBe(false);
+    expect(runDiffMapsEqual(new Map(), new Map())).toBe(true);
+  });
+
+  it('rejects prototype-polluting keys during flow import preview', () => {
+    const polluted = '{"name":"Polluted","nodes":[{"name":"Trigger","type":"n8n-nodes-base.manualTrigger","parameters":{"__proto__":{"admin":true}}}],"connections":{}}';
+    const preview = previewStudioImport({ tab: 'n8n', rawText: polluted });
+    expect(preview.ok).toBe(false);
+    if (preview.kind === 'flow') expect(preview.definition).toBeNull();
   });
 });
