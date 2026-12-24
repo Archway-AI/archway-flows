@@ -13,7 +13,13 @@ use flows_kernel::{
 use serde_json::{Value, json};
 use temporalio_sdk::WorkflowCancellationToken;
 
-use super::{Execution, Graph, State, StepResult};
+use super::{
+    Execution, Graph, State, Step, StepResult,
+    actions::ActionIds,
+    children::{ChildFailure, after_completed_mutations},
+    graph::{CompletedActions, is_terminal_error_code},
+    step::{FailureEvidence, GOVERNED_TERMINAL_V1_PATCH, PARTIAL_FAILURE},
+};
 use crate::activities::{FlowActivities, ShapeInput, ShapeOperation};
 
 fn branches<'a>(graph: &Graph<'a>, node: &NodeSpec) -> BTreeMap<&'a str, BTreeSet<&'a str>> {
@@ -85,6 +91,38 @@ async fn next_branch(pending: &mut Pending<'_>) -> (String, BranchResult) {
     (name, result)
 }
 
+const BRANCH_SEVERITY: [&str; 3] = [
+    "LEDGER_COMPLETION_UNCONFIRMED",
+    "GOVERNED_OUTCOME_UNKNOWN",
+    PARTIAL_FAILURE,
+];
+
+fn severity(code: &str, governed_terminal: &impl Fn() -> bool) -> Option<usize> {
+    BRANCH_SEVERITY
+        .iter()
+        .position(|known| *known == code)
+        .or_else(|| {
+            (is_terminal_error_code(code) && governed_terminal()).then_some(BRANCH_SEVERITY.len())
+        })
+}
+
+fn supersedes(
+    code: &'static str,
+    independent: bool,
+    outcome: StepResult<()>,
+    governed_terminal: &impl Fn() -> bool,
+) -> bool {
+    let settled = outcome
+        .err()
+        .and_then(|current| severity(current, governed_terminal));
+    match (severity(code, governed_terminal), settled) {
+        (Some(rank), Some(current)) => rank < current,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => code == "CANCELLED" && independent,
+    }
+}
+
 #[derive(Default)]
 struct BranchResults {
     steps: BTreeMap<String, Config>,
@@ -92,15 +130,46 @@ struct BranchResults {
     completed: Vec<String>,
     skipped: BTreeSet<String>,
     errors: BTreeMap<String, &'static str>,
+    trackers: BTreeMap<String, CompletedActions>,
+    completed_action_ids: ActionIds,
+    evidence: Option<FailureEvidence>,
 }
 
 impl BranchResults {
+    fn settle(
+        &mut self,
+        name: &str,
+        result: BranchResult,
+        cancelled: bool,
+        governed_terminal: &impl Fn() -> bool,
+    ) -> BranchResult {
+        let committed = self
+            .trackers
+            .remove(name)
+            .map(|tracker| tracker.snapshot())
+            .unwrap_or_default();
+        self.completed_action_ids.extend(&committed);
+        let discards_commit = cancelled && !committed.is_empty() && governed_terminal();
+        let code = match result {
+            Ok(_) if discards_commit => "CANCELLED",
+            Ok(reached) => return Ok(reached),
+            Err(code) => code,
+        };
+        let failure =
+            after_completed_mutations(ChildFailure::bare(code), &committed, governed_terminal);
+        if let Some(evidence) = failure.evidence {
+            self.evidence.get_or_insert_default().merge(*evidence);
+        }
+        Err(failure.code)
+    }
+
     async fn collect(
         &mut self,
         mode: MergeMode,
         n: Option<u32>,
         mut pending: Pending<'_>,
         mut tokens: BTreeMap<&str, WorkflowCancellationToken>,
+        governed_terminal: impl Fn() -> bool,
     ) -> StepResult<()> {
         let quorum = match mode {
             MergeMode::FirstCompleted => Some(1),
@@ -125,16 +194,20 @@ impl BranchResults {
             }
             let (name, result) = next_branch(&mut pending).await;
             tokens.remove(name.as_str());
-            let (steps, value) = match result {
+            let (steps, value) = match self.settle(&name, result, false, &governed_terminal) {
                 Ok(result) => result,
                 Err(
                     code @ ("LEDGER_COMPLETION_UNCONFIRMED"
                     | "GOVERNED_OUTCOME_UNKNOWN"
+                    | PARTIAL_FAILURE
                     | "CONSENT_WITHDRAWN"
                     | "RAW_SECRET_IN_RESPONSE"
                     | super::replay::REFUSED
                     | "CANCELLED"),
                 ) => break Err(code),
+                Err(code) if is_terminal_error_code(code) && governed_terminal() => {
+                    break Err(code);
+                }
                 Err(code) if quorum.is_some() => {
                     self.errors.insert(name, code);
                     continue;
@@ -155,17 +228,12 @@ impl BranchResults {
         }
         while !pending.is_empty() {
             let (name, result) = next_branch(&mut pending).await;
-            match result {
-                Err("LEDGER_COMPLETION_UNCONFIRMED") => {
-                    outcome = Err("LEDGER_COMPLETION_UNCONFIRMED")
-                }
-                _ if outcome == Err("LEDGER_COMPLETION_UNCONFIRMED") => {}
-                Err("GOVERNED_OUTCOME_UNKNOWN") => outcome = Err("GOVERNED_OUTCOME_UNKNOWN"),
-                _ if outcome == Err("GOVERNED_OUTCOME_UNKNOWN") => {}
-                Err("CANCELLED") if !tokens.contains_key(name.as_str()) => {
-                    outcome = Err("CANCELLED");
-                }
-                _ => {}
+            let independent = !tokens.contains_key(name.as_str());
+            let Err(code) = self.settle(&name, result, !independent, &governed_terminal) else {
+                continue;
+            };
+            if supersedes(code, independent, outcome, &governed_terminal) {
+                outcome = Err(code);
             }
         }
         outcome
@@ -177,11 +245,9 @@ pub(super) async fn run<W: State>(
     node: &NodeSpec,
     merge: &NodeSpec,
     data: &mut Value,
+    step: &mut Step<'_>,
 ) -> StepResult<Value> {
-    let NodeKind::Merge {
-        mode, n, join_key, ..
-    } = &merge.kind
-    else {
+    let NodeKind::Merge { mode, n, .. } = &merge.kind else {
         return Err("INVALID_MERGE");
     };
     let inherited = data
@@ -190,14 +256,21 @@ pub(super) async fn run<W: State>(
         .ok_or("INVALID_DEFINITION")?;
     let mut tokens = BTreeMap::new();
     let mut pending = Pending::new();
+    let mut results = BranchResults::default();
     for (name, active) in branches(exec.graph, node) {
         let branch = Execution {
+            ctx: exec.ctx,
+            run: exec.run,
+            graph: exec.graph,
             cancel: exec.cancel.child_token(),
             scope: exec.scope.branch(&node.id, name),
             stop: Some(merge.id.as_str()),
-            ..*exec
+            completed: CompletedActions::default(),
         };
         tokens.insert(name, branch.cancel.clone());
+        results
+            .trackers
+            .insert(name.to_owned(), branch.completed.clone());
         let mut context = data.clone();
         pending.insert(
             name.to_owned(),
@@ -213,15 +286,21 @@ pub(super) async fn run<W: State>(
         );
     }
 
-    let mut results = BranchResults::default();
-    let outcome = results.collect(*mode, *n, pending, tokens).await;
+    let governed_terminal = || exec.ctx.patched(GOVERNED_TERMINAL_V1_PATCH);
+    let outcome = results
+        .collect(*mode, *n, pending, tokens, governed_terminal)
+        .await;
     let BranchResults {
         steps: updates,
         reached,
         completed,
         skipped,
         errors,
+        completed_action_ids,
+        evidence,
+        ..
     } = results;
+    step.completed_action_ids = completed_action_ids;
     let steps = data
         .get_mut("steps")
         .and_then(Value::as_object_mut)
@@ -229,7 +308,45 @@ pub(super) async fn run<W: State>(
     for changes in updates.into_values() {
         steps.extend(changes);
     }
-    outcome?;
+    if let Err(code) = outcome {
+        return Err(fail_merge(step, code, evidence, governed_terminal));
+    }
+    let reached = Reached {
+        branches: reached,
+        completed,
+        skipped,
+        errors,
+    };
+    merge_output(exec, merge, reached, data)
+        .await
+        .map_err(|code| step.terminal(code))
+}
+
+struct Reached {
+    branches: BTreeMap<String, Value>,
+    completed: Vec<String>,
+    skipped: BTreeSet<String>,
+    errors: BTreeMap<String, &'static str>,
+}
+
+async fn merge_output<W: State>(
+    exec: &Execution<'_, W>,
+    merge: &NodeSpec,
+    reached: Reached,
+    data: &Value,
+) -> StepResult<Value> {
+    let NodeKind::Merge {
+        mode, n, join_key, ..
+    } = &merge.kind
+    else {
+        return Err("INVALID_MERGE");
+    };
+    let Reached {
+        branches: reached,
+        completed,
+        skipped,
+        errors,
+    } = reached;
     let mut output = match mode {
         MergeMode::WaitAllReachable => json!({
             "mode":"wait_all_reachable", "branches":reached, "skipped":skipped
@@ -277,6 +394,20 @@ pub(super) async fn run<W: State>(
         }
     }
     Ok(output)
+}
+
+fn fail_merge(
+    step: &mut Step<'_>,
+    code: &'static str,
+    evidence: Option<FailureEvidence>,
+    governed_terminal: impl Fn() -> bool,
+) -> &'static str {
+    let committed = step.completed_action_ids.clone();
+    step.fail_from_child(after_completed_mutations(
+        ChildFailure::evidenced(code, evidence),
+        &committed,
+        governed_terminal,
+    ))
 }
 
 fn contains_blob_ref(value: &Value) -> bool {

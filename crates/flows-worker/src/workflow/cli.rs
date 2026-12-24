@@ -144,7 +144,7 @@ impl<W: State> Execution<'_, W> {
         {
             Ok(output) => output,
             Err(err) => {
-                let code = step.activity_error(err);
+                let code = step.activity_error(self.ctx, err);
                 if step.receipt_id.is_none() && !PRE_CONSUME.contains(&code) {
                     return step::compensate_unknown(self.ctx, step, ledger_warrant, code).await;
                 }

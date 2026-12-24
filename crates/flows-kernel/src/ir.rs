@@ -404,6 +404,7 @@ pub enum NodeKind {
         #[serde(flatten)]
         extra: Config,
     },
+    AgentLoop(Config),
     Cli {
         runner_queue: String,
         risk: String,
@@ -448,6 +449,8 @@ mod tests {
             json!({"id":"a","type":"code","input":[true,42],"language":"wasm"}),
             json!({"id":"a","type":"merge","mode":"n_of","n":2}),
             json!({"id":"a","type":"for_each","body":[{"id":"b","type":"noop"}]}),
+            json!({"id":"a","type":"agent_loop","instructions":{"$expr":"trigger.goal"},
+                "allowedTools":["orders.lookup"],"maxTurns":4,"maxTokens":4096,"timeoutMs":60000}),
         ] {
             let node: NodeSpec = serde_json::from_value(raw.clone()).unwrap();
             assert_eq!(serde_json::to_value(node).unwrap(), raw);

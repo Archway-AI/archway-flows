@@ -263,9 +263,15 @@ fn preflight(raw: &Value, options: ValidateOptions, report: &mut ValidationRepor
             report,
         );
     }
-    let mut pending = vec![(nodes, String::from("nodes"))];
+    let mut pending = vec![(
+        nodes,
+        String::from("nodes"),
+        raw.get("edges").filter(|edges| !edges.is_null()),
+    )];
     let mut count = 0;
-    while let Some((group, path)) = pending.pop() {
+    while let Some((group, path, edges)) = pending.pop() {
+        let approvals = approval_nodes(group);
+        let scopes = item_loop_scopes(group, edges);
         count += group.len();
         if count > 200 {
             report.error(
@@ -315,6 +321,13 @@ fn preflight(raw: &Value, options: ValidateOptions, report: &mut ValidationRepor
                     check_condition(&node["condition"], &format!("{base}.condition"), id, report)
                 }
                 Some("code") => check_code(node, &base, id, options, report),
+                Some("agent_loop") => check_agent_loop(
+                    node,
+                    &base,
+                    id,
+                    &approvals_in_scope(&approvals, &scopes, id),
+                    report,
+                ),
                 Some("hold_until") => {
                     if let Some(f) = node.get("filter") {
                         check_filter(f, &format!("{base}.filter"), id, report);
@@ -329,12 +342,32 @@ fn preflight(raw: &Value, options: ValidateOptions, report: &mut ValidationRepor
                 }
                 Some("for_each") => {
                     if let Some(body) = node.get("body") {
-                        if body.is_array() {
-                            pending.push((array(body), format!("{base}.body")));
+                        let (children, body_edges, body_path) = if body.is_array() {
+                            (array(body), None, format!("{base}.body"))
                         } else {
                             check_edges(&body["edges"], &format!("{base}.body.edges"), report);
-                            pending.push((array(&body["nodes"]), format!("{base}.body.nodes")));
+                            (
+                                array(&body["nodes"]),
+                                body.get("edges").filter(|edges| !edges.is_null()),
+                                format!("{base}.body.nodes"),
+                            )
+                        };
+                        let governs_agent_loop = children.iter().any(|child| {
+                            child.get("type").and_then(Value::as_str) == Some("agent_loop")
+                        });
+                        if body_edges.is_none() && governs_agent_loop {
+                            for (j, child) in children.iter().enumerate() {
+                                if child.get("type").and_then(Value::as_str) == Some("approval") {
+                                    report.error(
+                                        "INVALID_APPROVAL_SCOPE",
+                                        &format!("{body_path}[{j}]"),
+                                        child.get("id").and_then(Value::as_str),
+                                        "An approval inside a for_each body requires an explicit graph-form body whose edges route its approved port to each governed step.",
+                                    );
+                                }
+                            }
                         }
+                        pending.push((children, body_path, body_edges));
                     }
                 }
                 _ => {}
@@ -485,6 +518,311 @@ fn is_expression(value: &Value) -> bool {
     value
         .as_object()
         .is_some_and(|map| map.len() == 1 && map.get("$expr").is_some_and(Value::is_string))
+}
+
+pub const AGENT_LOOP_MAX_INSTRUCTION_CHARS: usize = 16_000;
+pub const AGENT_LOOP_MAX_TOOLS: usize = 32;
+pub const AGENT_LOOP_MAX_STOP_PHRASE_CHARS: usize = 256;
+pub const AGENT_LOOP_TURNS: std::ops::RangeInclusive<i64> = 1..=25;
+pub const AGENT_LOOP_TOKENS: std::ops::RangeInclusive<i64> = 512..=200_000;
+pub const AGENT_LOOP_TIMEOUT_MS: std::ops::RangeInclusive<i64> = 1_000..=300_000;
+pub const AGENT_LOOP_TOOL_OUTPUT_BYTES: std::ops::RangeInclusive<i64> = 1..=524_288;
+pub const AGENT_LOOP_TEMPERATURE: std::ops::RangeInclusive<f64> = 0.0..=2.0;
+
+fn agent_loop_text(value: &Value, max_chars: usize) -> bool {
+    match value {
+        Value::String(text) => !text.trim().is_empty() && text.chars().count() <= max_chars,
+        other => is_expression(other),
+    }
+}
+
+fn agent_loop_dynamic_key(value: &Value) -> bool {
+    let Some(source) = value
+        .as_object()
+        .filter(|map| map.len() == 1)
+        .and_then(|map| map.get("$expr"))
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    expr::parse_expr(source).is_ok_and(|expr| expr.is_dynamic())
+}
+
+fn agent_loop_tools(value: &Value) -> Option<BTreeSet<&str>> {
+    let names = value.as_array()?;
+    let unique: BTreeSet<&str> = names
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|name| valid_tool_name(name))
+        .collect();
+    ((1..=AGENT_LOOP_MAX_TOOLS).contains(&names.len()) && unique.len() == names.len())
+        .then_some(unique)
+}
+
+type ApprovalNodes<'a> = BTreeMap<&'a str, &'a Value>;
+type LoopScopes<'a> = BTreeMap<&'a str, BTreeSet<&'a str>>;
+
+fn approval_nodes(nodes: &[Value]) -> ApprovalNodes<'_> {
+    nodes
+        .iter()
+        .filter(|node| node.get("type").and_then(Value::as_str) == Some("approval"))
+        .filter_map(|node| node.get("id").and_then(Value::as_str).map(|id| (id, node)))
+        .collect()
+}
+
+fn item_loop_scopes<'a>(nodes: &'a [Value], edges: Option<&'a Value>) -> LoopScopes<'a> {
+    let mut scopes = LoopScopes::new();
+    let Some(edges) = edges else { return scopes };
+    let mut outgoing: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut item_targets: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for edge in array(edges) {
+        let (Some(from), Some(port), Some(to)) = (
+            edge.get("from").and_then(Value::as_str),
+            edge.get("port").and_then(Value::as_str),
+            edge.get("to").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        outgoing.entry(from).or_default().push(to);
+        if port == "item" {
+            item_targets.entry(from).or_default().push(to);
+        }
+    }
+    for node in nodes {
+        if node.get("type").and_then(Value::as_str) != Some("for_each") {
+            continue;
+        }
+        let Some(loop_id) = node.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let mut seen = BTreeSet::new();
+        let mut stack = item_targets.get(loop_id).cloned().unwrap_or_default();
+        while let Some(current) = stack.pop() {
+            if !seen.insert(current) {
+                continue;
+            }
+            scopes.entry(current).or_default().insert(loop_id);
+            if let Some(next) = outgoing.get(current) {
+                stack.extend(next.iter().copied());
+            }
+        }
+    }
+    scopes
+}
+
+fn approvals_in_scope<'a>(
+    approvals: &ApprovalNodes<'a>,
+    scopes: &LoopScopes<'a>,
+    id: Option<&str>,
+) -> ApprovalNodes<'a> {
+    let empty = BTreeSet::new();
+    let scope = id.and_then(|node| scopes.get(node)).unwrap_or(&empty);
+    approvals
+        .iter()
+        .filter(|(approval, _)| scopes.get(*approval).unwrap_or(&empty) == scope)
+        .map(|(approval, node)| (*approval, *node))
+        .collect()
+}
+
+fn warrant_ref_approval<'a>(reference: &Value, approvals: &ApprovalNodes<'a>) -> Option<&'a Value> {
+    if !is_expression(reference) {
+        return None;
+    }
+    reference["$expr"]
+        .as_str()
+        .and_then(|source| source.strip_prefix("steps."))
+        .and_then(|rest| rest.strip_suffix(".output.warrant"))
+        .and_then(|step| approvals.get(step).copied())
+}
+
+fn agent_loop_warrants(value: &Value, tools: &BTreeSet<&str>, approvals: &ApprovalNodes) -> bool {
+    value.as_object().is_some_and(|warrants| {
+        !warrants.is_empty()
+            && warrants.iter().all(|(tool, warrant)| {
+                tools.contains(tool.as_str())
+                    && warrant.as_object().is_some_and(|fields| {
+                        fields.len() == 2
+                            && fields.get("warrantRef").is_some_and(|reference| {
+                                warrant_ref_approval(reference, approvals).is_some()
+                            })
+                            && fields
+                                .get("schemaHash")
+                                .and_then(Value::as_str)
+                                .is_some_and(valid_schema_hash)
+                    })
+            })
+    })
+}
+
+fn warrant_binding_conflict(value: &Value, approvals: &ApprovalNodes) -> bool {
+    value.as_object().is_some_and(|warrants| {
+        warrants.iter().any(|(tool, warrant)| {
+            warrant
+                .get("warrantRef")
+                .and_then(|reference| warrant_ref_approval(reference, approvals))
+                .is_some_and(|approval| {
+                    approval
+                        .get("governedTool")
+                        .and_then(Value::as_str)
+                        .is_some_and(|governed| governed != tool)
+                        || approval
+                            .get("governedSchemaHash")
+                            .and_then(Value::as_str)
+                            .is_some_and(|governed| {
+                                warrant.get("schemaHash").and_then(Value::as_str) != Some(governed)
+                            })
+                })
+        })
+    })
+}
+
+fn check_agent_loop(
+    node: &Value,
+    base: &str,
+    id: Option<&str>,
+    approvals: &ApprovalNodes,
+    report: &mut ValidationReport,
+) {
+    let mut reject = |field: &str, message: &str| {
+        report.error(
+            "INVALID_AGENT_LOOP",
+            &format!("{base}.{field}"),
+            id,
+            message,
+        );
+    };
+    if !node
+        .get("instructions")
+        .is_some_and(|text| agent_loop_text(text, AGENT_LOOP_MAX_INSTRUCTION_CHARS))
+    {
+        reject(
+            "instructions",
+            "Expected non-empty instructions of at most 16000 characters or one $expr.",
+        );
+    }
+    let tools = node.get("allowedTools").and_then(agent_loop_tools);
+    if tools.is_none() {
+        reject(
+            "allowedTools",
+            "Expected 1 to 32 unique Connect tool names.",
+        );
+    }
+    for (field, range, message) in [
+        (
+            "maxTurns",
+            AGENT_LOOP_TURNS,
+            "Expected an integer turn bound from 1 to 25.",
+        ),
+        (
+            "maxTokens",
+            AGENT_LOOP_TOKENS,
+            "Expected an integer token budget from 512 to 200000.",
+        ),
+        (
+            "timeoutMs",
+            AGENT_LOOP_TIMEOUT_MS,
+            "Expected an integer timeout from 1000 to 300000 milliseconds.",
+        ),
+    ] {
+        if !node
+            .get(field)
+            .and_then(safe_integer_value)
+            .is_some_and(|bound| range.contains(&bound))
+        {
+            reject(field, message);
+        }
+    }
+    if node.get("maxToolOutputBytes").is_some_and(|value| {
+        !safe_integer_value(value)
+            .is_some_and(|bytes| AGENT_LOOP_TOOL_OUTPUT_BYTES.contains(&bytes))
+    }) {
+        reject(
+            "maxToolOutputBytes",
+            "Expected an integer tool output limit from 1 to 524288 bytes.",
+        );
+    }
+    if node.get("temperature").is_some_and(|value| {
+        !value
+            .as_f64()
+            .is_some_and(|temperature| AGENT_LOOP_TEMPERATURE.contains(&temperature))
+    }) {
+        reject("temperature", "Expected a finite temperature from 0 to 2.");
+    }
+    let side_effects = node.get("sideEffects").and_then(Value::as_str);
+    match node.get("mutationPolicy").map(Value::as_str) {
+        None | Some(Some("read_only")) => {
+            if node.get("warrants").is_some() {
+                reject(
+                    "warrants",
+                    "Warrants are only accepted with mutationPolicy warrant_required.",
+                );
+            }
+            if node.get("sideEffects").is_some() && side_effects != Some("none") {
+                reject(
+                    "sideEffects",
+                    "A read_only agent loop must declare sideEffects none.",
+                );
+            }
+        }
+        Some(Some("warrant_required")) => {
+            let empty = BTreeSet::new();
+            if !node.get("warrants").is_some_and(|w| {
+                agent_loop_warrants(w, tools.as_ref().unwrap_or(&empty), approvals)
+            }) {
+                reject(
+                    "warrants",
+                    "Expected an approval warrantRef such as steps.<approvalId>.output.warrant and a pinned sha256 schemaHash for each warranted allowed tool.",
+                );
+            } else if node
+                .get("warrants")
+                .is_some_and(|w| warrant_binding_conflict(w, approvals))
+            {
+                reject(
+                    "warrants",
+                    "Warranted tool and schemaHash must match the approval governedTool and governedSchemaHash it references.",
+                );
+            }
+            if side_effects != Some("non_idempotent") {
+                reject(
+                    "sideEffects",
+                    "A warrant_required agent loop must declare sideEffects non_idempotent.",
+                );
+            }
+            if !node
+                .get("idempotencyKey")
+                .is_some_and(agent_loop_dynamic_key)
+            {
+                reject(
+                    "idempotencyKey",
+                    "A warrant_required agent loop requires a dynamic $expr idempotencyKey.",
+                );
+            }
+        }
+        Some(_) => reject("mutationPolicy", "Expected read_only or warrant_required."),
+    }
+    if node
+        .get("outputSchema")
+        .is_some_and(|schema| !valid_form_input_schema(schema, 0))
+    {
+        reject(
+            "outputSchema",
+            "Expected an object schema in the safe Connect JSON Schema subset.",
+        );
+    }
+    match node.get("stopCondition") {
+        None => {}
+        Some(Value::String(phrase))
+            if phrase.trim().is_empty()
+                || phrase.chars().count() > AGENT_LOOP_MAX_STOP_PHRASE_CHARS =>
+        {
+            reject(
+                "stopCondition",
+                "Expected a stop phrase of 1 to 256 characters or a filter.",
+            );
+        }
+        Some(Value::String(_)) => {}
+        Some(filter) => check_filter(filter, &format!("{base}.stopCondition"), id, report),
+    }
 }
 
 fn check_filter(filter: &Value, path: &str, id: Option<&str>, report: &mut ValidationReport) {
@@ -2361,6 +2699,23 @@ pub fn needs_idempotency_key(node: &NodeSpec) -> bool {
                 }))
         }
         _ => false,
+    }
+}
+
+pub(crate) fn loop_scoped_write_subject(
+    node: &NodeSpec,
+    options: ValidateOptions,
+) -> Option<&'static str> {
+    match &node.kind {
+        NodeKind::HttpRequest { .. } if !options.allow_legacy_http => {
+            Some("Non-idempotent HTTP write")
+        }
+        NodeKind::AgentLoop(extra)
+            if extra.get("mutationPolicy").and_then(Value::as_str) == Some("warrant_required") =>
+        {
+            Some("Warranted agent loop mutation")
+        }
+        _ => None,
     }
 }
 

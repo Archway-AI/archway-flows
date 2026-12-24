@@ -664,6 +664,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       code === 'RAW_SECRET_IN_RESPONSE' ||
       code === 'LEDGER_COMPLETION_UNCONFIRMED' ||
       code === 'GOVERNED_OUTCOME_UNKNOWN' ||
+      code === 'GOVERNED_MUTATION_PARTIAL_FAILURE' ||
       code === 'CLI_COMPLETION_FAILED' ||
       code === 'SANDBOX_OUTPUT_SECRET_DETECTED' ||
       code === 'AGENT_SECRET_DETECTED' ||
@@ -1141,7 +1142,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       let skippedWrite = false; let port = 'out';
       const args = (budget?: OutputByteBudget) => resolveVal(node.args ?? node.params ?? node.query ?? node.input ?? {}, context, budget);
       const readOnly = node.type === 'query' || node.type === 'refresh_entity';
-      const external = ['connect_tool', 'query', 'refresh_entity', 'http_request', 'subflow', 'code', 'agent', 'cli'].includes(node.type);
+      const external = ['connect_tool', 'query', 'refresh_entity', 'http_request', 'subflow', 'code', 'agent', 'agent_loop', 'cli'].includes(node.type);
       if (external) {
         skippedWrite = !readOnly;
         validateExternalIdempotency(node);
@@ -1157,7 +1158,9 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
             syntheticDryRunStepIds.add(node.id);
             output = readOnly
               ? { dryRun: true, simulated: true, nodeId: node.id, tool: node.tool ?? node.type, args: resolvedArgs }
-              : { dryRun: true, skippedWrite: true, nodeId: node.id, args: resolvedArgs };
+              : node.type === 'agent_loop'
+                ? { dryRun: true, skippedWrite: true, nodeId: node.id, status: 'completed', output: null, turnsUsed: 0, totalTokens: 0, toolCalls: [], transcriptSha256: null, args: resolvedArgs }
+                : { dryRun: true, skippedWrite: true, nodeId: node.id, args: resolvedArgs };
           }
         } else {
           syntheticDryRunStepIds.delete(node.id);

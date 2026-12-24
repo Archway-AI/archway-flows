@@ -60,7 +60,7 @@ test('universal agent discovery endpoints serve agent card, alias, llms.txt, and
     card.control_plane_tools,
     CONTROL_PLANE_MCP_TOOLS.map(tool => tool.name),
   );
-  assert.equal(card.control_plane_tools.length, 23);
+  assert.equal(card.control_plane_tools.length, 24);
 
   const aliasRes = await app.request('/.well-known/agent.json');
   assert.equal(aliasRes.status, 200);
@@ -82,6 +82,8 @@ test('universal agent discovery endpoints serve agent card, alias, llms.txt, and
     'POST https://api.flows.archwayai.com/v1/flows/:slug/test-step',
     'import-n8n',
     'archway_flows_import_n8n',
+    'POST https://api.flows.archwayai.com/v1/agent-handoffs',
+    'archway_flows_handoff',
     'Authorization: Bearer',
   ]) {
     assert.ok(llmsText.includes(snippet), `llms.txt missing expected content: ${snippet}`);
@@ -112,6 +114,7 @@ test('universal agent discovery endpoints serve agent card, alias, llms.txt, and
     '/v1/mcp',
     '/v1/mcp/control-plane',
     '/v1/mcp/agent',
+    '/v1/agent-handoffs',
     '/.well-known/agent-card.json',
     '/.well-known/agent.json',
     '/llms.txt',

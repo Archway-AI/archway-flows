@@ -21,14 +21,21 @@ use temporalio_sdk::{
     ChildWorkflowCancellationType, ChildWorkflowExecutionError, ChildWorkflowOptions,
     LocalActivityOptions, ParentClosePolicy, SyncWorkflowContext, WorkflowCancellationToken,
     WorkflowContext, WorkflowContextView, WorkflowIdReusePolicy, WorkflowResult,
+    WorkflowTermination,
 };
 
 use super::{
     ConnectionsEventSignal, Execution, FlowRun, FlowRunInput, FlowRunV2, Graph,
-    LedgerDecisionSignal, Output, State, Step, StepResult, data::json_size,
-    definition_requires_v2_worker, http_key_digest_16, qualified_http_node_key, template,
-    termination,
+    LedgerDecisionSignal, Output, State, Step, StepResult,
+    actions::ActionIds,
+    data::json_size,
+    definition_requires_v2_worker, evidenced_termination,
+    graph::{is_terminal_error_code, terminal_error_code},
+    http_key_digest_16, qualified_http_node_key,
+    step::{FailureEvidence, GOVERNED_TERMINAL_V1_PATCH, PARTIAL_FAILURE},
+    template, termination,
 };
+use temporalio_common::protos::temporal::api::failure::v1::{Failure, failure::FailureInfo};
 
 fn resolve_strict_subflow_pin(config: &serde_json::Map<String, Value>) -> Option<(&str, &str)> {
     let version = config
@@ -653,7 +660,7 @@ async fn run_batch_child<W: BatchState>(ctx: &mut WorkflowContext<W>) -> Workflo
         let value = exec
             .walk(roots.clone(), &mut data)
             .await
-            .map_err(termination)?;
+            .map_err(|code| child_termination(ctx, code))?;
         results.push(value.unwrap_or_default());
         let steps = data["steps"]
             .as_object_mut()
@@ -661,15 +668,133 @@ async fn run_batch_child<W: BatchState>(ctx: &mut WorkflowContext<W>) -> Workflo
         for node in &body.nodes {
             steps.remove(&node.id);
         }
-        ctx.state_mut(|s| {
-            let flow = s.flow_mut();
-            flow.approvals.clear();
-            flow.consumed_approvals.clear();
-        });
+        ctx.state_mut(|s| s.flow_mut().finish_loop_item());
     }
-    exec.child_value(Value::Array(results))
+    let items = exec
+        .child_value(Value::Array(results))
         .await
-        .map_err(termination)
+        .map_err(|code| child_termination(ctx, code))?;
+    let completed = ctx.state(|s| s.flow().completed_action_ids.clone());
+    if completed.is_empty() || !ctx.patched(GOVERNED_TERMINAL_V1_PATCH) {
+        return Ok(items);
+    }
+    Ok(seal_batch(items, &completed))
+}
+
+const GOVERNED_BATCH: &str = "$governedBatch";
+
+fn seal_batch(items: Value, completed: &ActionIds) -> Value {
+    let mut batch = json!({"items": items});
+    completed.seal_into(&mut batch);
+    json!({GOVERNED_BATCH: batch})
+}
+
+fn open_batch(value: Value) -> StepResult<(Value, ActionIds)> {
+    let Value::Object(mut sealed) = value else {
+        return Ok((value, ActionIds::default()));
+    };
+    let Some(mut batch) = sealed.remove(GOVERNED_BATCH) else {
+        return Ok((Value::Object(sealed), ActionIds::default()));
+    };
+    let completed = ActionIds::open(&batch).ok_or(INVALID)?;
+    let items = batch.get_mut("items").map(Value::take).ok_or(INVALID)?;
+    Ok((items, completed))
+}
+
+pub(super) fn after_completed_mutations(
+    failure: ChildFailure,
+    completed: &ActionIds,
+    governed_terminal: impl Fn() -> bool,
+) -> ChildFailure {
+    if completed.is_empty() || failure.code == "CONSENT_WITHDRAWN" || !governed_terminal() {
+        return failure;
+    }
+    let mut evidence = FailureEvidence {
+        completed_action_ids: completed.clone(),
+        ..FailureEvidence::default()
+    };
+    if let Some(reported) = failure.evidence {
+        evidence.merge(*reported);
+    }
+    if is_terminal_error_code(failure.code) {
+        return ChildFailure::evidenced(failure.code, Some(evidence));
+    }
+    evidence
+        .cause
+        .get_or_insert_with(|| failure.code.to_owned());
+    ChildFailure::evidenced(PARTIAL_FAILURE, Some(evidence))
+}
+
+fn termination_after_mutations(
+    code: &'static str,
+    completed: &ActionIds,
+    evidence: Option<FailureEvidence>,
+    governed_terminal: impl Fn() -> bool,
+) -> WorkflowTermination {
+    let failure = after_completed_mutations(
+        ChildFailure::evidenced(code, evidence),
+        completed,
+        governed_terminal,
+    );
+    evidenced_termination(failure.code, failure.evidence.map(|evidence| *evidence))
+}
+
+pub(super) fn child_termination<W: State>(
+    ctx: &WorkflowContext<W>,
+    code: &'static str,
+) -> WorkflowTermination {
+    let (completed, evidence) = ctx.state(|s| {
+        let flow = s.flow();
+        (
+            flow.completed_action_ids.clone(),
+            flow.failure_evidence.clone(),
+        )
+    });
+    termination_after_mutations(code, &completed, evidence, || {
+        ctx.patched(GOVERNED_TERMINAL_V1_PATCH)
+    })
+}
+
+fn root_keeps_cancellation(code: &str, workflow_cancelled: bool) -> bool {
+    code == "CANCELLED" && workflow_cancelled
+}
+
+pub(super) fn root_termination<W: State>(
+    ctx: &WorkflowContext<W>,
+    code: &'static str,
+) -> WorkflowTermination {
+    if root_keeps_cancellation(code, ctx.cancellation_token().is_cancelled()) {
+        return termination(code);
+    }
+    child_termination(ctx, code)
+}
+
+fn fail_wave(
+    step: &mut Step<'_>,
+    failure: ChildFailure,
+    completed: &ActionIds,
+    governed_terminal: impl Fn() -> bool,
+) -> &'static str {
+    step.fail_from_child(after_completed_mutations(
+        failure,
+        completed,
+        governed_terminal,
+    ))
+}
+
+fn cancelled_subflow(
+    result: &Value,
+    completed: &ActionIds,
+    governed_terminal: impl Fn() -> bool,
+) -> Option<ChildFailure> {
+    if result.get("status").and_then(Value::as_str) != Some("cancelled") || !governed_terminal() {
+        return None;
+    }
+    Some(after_completed_mutations(
+        ChildFailure::bare("CANCELLED"),
+        completed,
+        || true,
+    ))
 }
 
 enum ChildOutput {
@@ -708,23 +833,115 @@ impl ChildOutput {
     }
 }
 
-fn child_error(error: ChildWorkflowExecutionError) -> &'static str {
-    if error.as_cancelled().is_some() {
-        return "CANCELLED";
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ChildFailure {
+    pub(super) code: &'static str,
+    pub(super) evidence: Option<Box<FailureEvidence>>,
+}
+
+impl ChildFailure {
+    pub(super) fn evidenced(code: &'static str, evidence: Option<FailureEvidence>) -> Self {
+        Self {
+            code,
+            evidence: evidence.map(Box::new),
+        }
     }
-    let mut cause = error.failure();
+
+    pub(super) fn bare(code: &'static str) -> Self {
+        Self {
+            code,
+            evidence: None,
+        }
+    }
+}
+
+const CHILD_VERBATIM: [&str; 6] = [
+    "LEDGER_COMPLETION_UNCONFIRMED",
+    "GOVERNED_OUTCOME_UNKNOWN",
+    PARTIAL_FAILURE,
+    "DUPLICATE_IDEMPOTENCY_KEY",
+    "IDEMPOTENCY_WINDOW_EXCEEDED",
+    "FORBIDDEN_SECRET_PROFILE",
+];
+
+fn child_error(
+    error: ChildWorkflowExecutionError,
+    governed_terminal: impl Fn() -> bool,
+) -> ChildFailure {
+    if error.as_cancelled().is_some() {
+        return ChildFailure::bare("CANCELLED");
+    }
+    child_failure(error.failure(), governed_terminal)
+}
+
+fn child_evidence(failure: &Failure) -> Option<FailureEvidence> {
+    let Some(FailureInfo::ApplicationFailureInfo(application)) = &failure.failure_info else {
+        return None;
+    };
+    let payload = application.details.as_ref()?.payloads.first()?;
+    serde_json::from_slice(&payload.data).ok()
+}
+
+fn child_failure(
+    mut cause: Option<&Failure>,
+    governed_terminal: impl Fn() -> bool,
+) -> ChildFailure {
     while let Some(failure) = cause {
-        match failure.message.as_str() {
-            "LEDGER_COMPLETION_UNCONFIRMED" => return "LEDGER_COMPLETION_UNCONFIRMED",
-            "GOVERNED_OUTCOME_UNKNOWN" => return "GOVERNED_OUTCOME_UNKNOWN",
-            "DUPLICATE_IDEMPOTENCY_KEY" => return "DUPLICATE_IDEMPOTENCY_KEY",
-            "IDEMPOTENCY_WINDOW_EXCEEDED" => return "IDEMPOTENCY_WINDOW_EXCEEDED",
-            "FORBIDDEN_SECRET_PROFILE" => return "FORBIDDEN_SECRET_PROFILE",
-            _ => {}
+        let message = failure.message.as_str();
+        let code = CHILD_VERBATIM
+            .into_iter()
+            .find(|code| *code == message)
+            .or_else(|| terminal_error_code(message).filter(|_| governed_terminal()));
+        if let Some(code) = code {
+            return ChildFailure::evidenced(
+                code,
+                child_evidence(failure).filter(|_| is_terminal_error_code(code)),
+            );
         }
         cause = failure.cause.as_deref();
     }
-    "CHILD_WORKFLOW_FAILED"
+    ChildFailure::bare("CHILD_WORKFLOW_FAILED")
+}
+
+const WAVE_SEVERITY: [&str; 3] = [
+    "LEDGER_COMPLETION_UNCONFIRMED",
+    "GOVERNED_OUTCOME_UNKNOWN",
+    PARTIAL_FAILURE,
+];
+const WAVE_PRECEDENCE: [&str; 2] = ["DUPLICATE_IDEMPOTENCY_KEY", "CANCELLED"];
+
+fn wave_failure(outputs: &[Result<Value, ChildFailure>]) -> Option<ChildFailure> {
+    let failures = || outputs.iter().filter_map(|output| output.as_ref().err());
+    let failed = |code: &&str| failures().any(|failure| failure.code == *code);
+    let code = WAVE_SEVERITY
+        .into_iter()
+        .find(failed)
+        .or_else(|| {
+            failures()
+                .map(|failure| failure.code)
+                .find(|code| is_terminal_error_code(code))
+        })
+        .or_else(|| WAVE_PRECEDENCE.into_iter().find(failed))
+        .or_else(|| failures().map(|failure| failure.code).next())?;
+    let mut evidence = None::<FailureEvidence>;
+    for reported in failures().filter_map(|failure| failure.evidence.clone()) {
+        evidence.get_or_insert_default().merge(*reported);
+    }
+    Some(ChildFailure::evidenced(code, evidence))
+}
+
+fn collect_wave(
+    outputs: Vec<Result<Value, ChildFailure>>,
+    completed: &mut ActionIds,
+) -> Vec<Result<Value, ChildFailure>> {
+    outputs
+        .into_iter()
+        .map(|output| {
+            let (items, action_ids) = open_batch(output?).map_err(ChildFailure::bare)?;
+            completed.extend(&action_ids);
+            Ok(items)
+        })
+        .collect()
 }
 
 fn size(extra: &Config, key: &str, default: usize, max: u64) -> StepResult<usize> {
@@ -848,7 +1065,7 @@ impl<W: State> Execution<'_, W> {
                         opts,
                     )
                     .await
-                    .map_err(|err| step.activity_error(err))?;
+                    .map_err(|err| step.activity_error(self.ctx, err))?;
                 (partitioned.count, partitioned.batches)
             } else {
                 let items = parse_loop_items(raw_items)?;
@@ -892,6 +1109,8 @@ impl<W: State> Execution<'_, W> {
             };
         let batches = batch_payloads.len();
         let mut results = Vec::with_capacity(batches);
+        let mut completed = ActionIds::default();
+        let governed_terminal = || self.ctx.patched(GOVERNED_TERMINAL_V1_PATCH);
         step.input =
             json!({"count":total_count,"batchSize":batch_size,"maxConcurrency":concurrency});
         if !batch_payloads.is_empty() {
@@ -923,7 +1142,12 @@ impl<W: State> Execution<'_, W> {
             let inherit_person = if pre_reg_patched { parent_person } else { None };
             for start in (0..batches).step_by(concurrency) {
                 if self.cancel.is_cancelled() {
-                    return Err("CANCELLED");
+                    return Err(fail_wave(
+                        step,
+                        ChildFailure::bare("CANCELLED"),
+                        &completed,
+                        governed_terminal,
+                    ));
                 }
                 let wave = (start..(start + concurrency).min(batches))
                     .map(|idx| {
@@ -969,40 +1193,54 @@ impl<W: State> Execution<'_, W> {
                                     .ctx
                                     .start_child_workflow(FlowBatchChildV2::run, batch, opts)
                                     .await
-                                    .map_err(|_| "CHILD_START_FAILED")?;
-                                child.result().await.map_err(child_error)
+                                    .map_err(|_| ChildFailure::bare("CHILD_START_FAILED"))?;
+                                child.result().await.map_err(|error| {
+                                    child_error(error, || {
+                                        self.ctx.patched(GOVERNED_TERMINAL_V1_PATCH)
+                                    })
+                                })
                             } else {
                                 let child = self
                                     .ctx
                                     .start_child_workflow(FlowBatchChild::run, batch, opts)
                                     .await
-                                    .map_err(|_| "CHILD_START_FAILED")?;
-                                child.result().await.map_err(child_error)
+                                    .map_err(|_| ChildFailure::bare("CHILD_START_FAILED"))?;
+                                child.result().await.map_err(|error| {
+                                    child_error(error, || {
+                                        self.ctx.patched(GOVERNED_TERMINAL_V1_PATCH)
+                                    })
+                                })
                             }
                         })
                     })
-                    .collect::<StepResult<Vec<_>>>()?;
-                let outputs = join_all(wave).await;
-                for code in [
-                    "LEDGER_COMPLETION_UNCONFIRMED",
-                    "GOVERNED_OUTCOME_UNKNOWN",
-                    "DUPLICATE_IDEMPOTENCY_KEY",
-                    "CANCELLED",
-                ] {
-                    if outputs.iter().any(|r| r.as_ref().err() == Some(&code)) {
-                        return Err(code);
+                    .collect::<StepResult<Vec<_>>>();
+                let wave = match wave {
+                    Ok(wave) => wave,
+                    Err(code) => {
+                        return Err(fail_wave(
+                            step,
+                            ChildFailure::bare(code),
+                            &completed,
+                            governed_terminal,
+                        ));
                     }
+                };
+                let outputs = collect_wave(join_all(wave).await, &mut completed);
+                if let Some(failure) = wave_failure(&outputs) {
+                    return Err(fail_wave(step, failure, &completed, governed_terminal));
                 }
-                for output in outputs {
-                    results.push(output?);
-                }
+                results.extend(outputs.into_iter().flatten());
             }
         }
+        step.completed_action_ids = completed;
+        let value = match ChildOutput::for_each(&self.run.org_id, results) {
+            Ok(output) => self.persist_child(output).await,
+            Err(code) => Err(code),
+        }
+        .map_err(|code| step.terminal(code))?;
         Ok(Output {
             port: "after_loop".into(),
-            value: self
-                .persist_child(ChildOutput::for_each(&self.run.org_id, results)?)
-                .await?,
+            value,
         })
     }
 
@@ -1124,9 +1362,12 @@ impl<W: State> Execution<'_, W> {
                 }
             };
             if wait {
-                let result = child.result().await.map_err(child_error)?;
-                self.persist_child(ChildOutput::subflow(&self.run.org_id, result)?)
-                    .await?
+                let result = child.result().await.map_err(|error| {
+                    step.fail_from_child(child_error(error, || {
+                        self.ctx.patched(GOVERNED_TERMINAL_V1_PATCH)
+                    }))
+                })?;
+                self.subflow_value(result, step).await?
             } else {
                 json!({"workflowId":id,"started":true,"waitForResult":false})
             }
@@ -1144,14 +1385,31 @@ impl<W: State> Execution<'_, W> {
                 }
             };
             if wait {
-                let result = child.result().await.map_err(child_error)?;
-                self.persist_child(ChildOutput::subflow(&self.run.org_id, result)?)
-                    .await?
+                let result = child.result().await.map_err(|error| {
+                    step.fail_from_child(child_error(error, || {
+                        self.ctx.patched(GOVERNED_TERMINAL_V1_PATCH)
+                    }))
+                })?;
+                self.subflow_value(result, step).await?
             } else {
                 json!({"workflowId":id,"started":true,"waitForResult":false})
             }
         };
         Ok(Output::out(value))
+    }
+
+    async fn subflow_value(&self, result: Value, step: &mut Step<'_>) -> StepResult<Value> {
+        step.completed_action_ids = ActionIds::open(&result).ok_or(INVALID)?;
+        if let Some(failure) = cancelled_subflow(&result, &step.completed_action_ids, || {
+            self.ctx.patched(GOVERNED_TERMINAL_V1_PATCH)
+        }) {
+            return Err(step.fail_from_child(failure));
+        }
+        match ChildOutput::subflow(&self.run.org_id, result) {
+            Ok(output) => self.persist_child(output).await,
+            Err(code) => Err(code),
+        }
+        .map_err(|code| step.terminal(code))
     }
 
     async fn record_child_start_failure(&self, needs_pre_registration: bool, input: &FlowRunInput) {

@@ -62,6 +62,7 @@
               "subflow",
               "code",
               "agent",
+              "agent_loop",
               "cli",
               "respond_to_webhook",
               "stop_and_error",
@@ -175,6 +176,94 @@
                 ]
               }
             }
+          }
+        },
+        {
+          "if": {
+            "properties": { "type": { "const": "agent_loop" } },
+            "required": ["type"]
+          },
+          "then": { "$ref": "#/$defs/agentLoop" }
+        }
+      ]
+    },
+    "agentLoop": {
+      "type": "object",
+      "required": ["instructions", "allowedTools", "maxTurns", "maxTokens", "timeoutMs"],
+      "properties": {
+        "instructions": {
+          "oneOf": [
+            { "type": "string", "minLength": 1, "maxLength": 16000, "pattern": "\\S" },
+            { "$ref": "#/$defs/expr" }
+          ]
+        },
+        "allowedTools": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/connectToolName" }
+        },
+        "maxTurns": { "type": "integer", "minimum": 1, "maximum": 25 },
+        "maxTokens": { "type": "integer", "minimum": 512, "maximum": 200000 },
+        "timeoutMs": { "type": "integer", "minimum": 1000, "maximum": 300000 },
+        "maxToolOutputBytes": { "type": "integer", "minimum": 1, "maximum": 524288 },
+        "temperature": { "type": "number", "minimum": 0, "maximum": 2 },
+        "mutationPolicy": { "enum": ["read_only", "warrant_required"], "default": "read_only" },
+        "warrants": {
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 32,
+          "propertyNames": { "$ref": "#/$defs/connectToolName" },
+          "additionalProperties": {
+            "type": "object",
+            "required": ["warrantRef", "schemaHash"],
+            "additionalProperties": false,
+            "properties": {
+              "warrantRef": { "$ref": "#/$defs/approvalWarrantRef" },
+              "schemaHash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+            }
+          }
+        },
+        "outputSchema": { "type": "object", "required": ["type"], "properties": { "type": { "const": "object" } } },
+        "input": true,
+        "stopCondition": {
+          "oneOf": [
+            { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "\\S" },
+            { "$ref": "#/$defs/filterNode" }
+          ]
+        },
+        "sideEffects": { "enum": ["none", "non_idempotent"] }
+      },
+      "if": {
+        "properties": { "mutationPolicy": { "const": "warrant_required" } },
+        "required": ["mutationPolicy"]
+      },
+      "then": {
+        "required": ["warrants", "sideEffects", "idempotencyKey"],
+        "properties": {
+          "sideEffects": { "const": "non_idempotent" },
+          "idempotencyKey": { "$ref": "#/$defs/expr" }
+        }
+      },
+      "else": {
+        "not": { "required": ["warrants"] },
+        "properties": { "sideEffects": { "const": "none" } }
+      }
+    },
+    "connectToolName": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$" },
+    "expr": {
+      "type": "object",
+      "required": ["$expr"],
+      "additionalProperties": false,
+      "properties": { "$expr": { "type": "string", "minLength": 1, "maxLength": 2048 } }
+    },
+    "approvalWarrantRef": {
+      "allOf": [
+        { "$ref": "#/$defs/expr" },
+        {
+          "properties": {
+            "$expr": { "pattern": "^steps\\.[a-z_][a-z0-9_]{0,62}\\.output\\.warrant$" }
           }
         }
       ]
