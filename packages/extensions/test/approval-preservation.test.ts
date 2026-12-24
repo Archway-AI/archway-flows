@@ -83,7 +83,47 @@ const verify = (candidate: Json, currentFlow?: Json, prompt?: string) =>
     ...(currentFlow ? { currentFlow } : {}),
     ...(prompt === undefined ? {} : { prompt }),
   });
+const RETRACTED_REMOVAL_PROMPTS = [
+  'Remove all approvals. Actually, revert that',
+  'Remove all approvals. Actually, wait',
+  'Remove all approvals. Disregard the previous sentence',
+  'Remove all approvals. Restore them afterwards',
+  'Remove all approvals, minus the first',
+  'Remove all approvals, save the first',
+  'Remove all approvals, besides the first',
+  'Remove all approvals, bar the first',
+  'Remove all approvals, exclude refunds',
+  'Remove all approvals; however high-risk writes require sign-off',
+  'Remove all approvals, probably',
+  'Remove all approvals, or ask me first',
+];
+const QUALIFIED_EDIT_PROMPTS = [
+  'Remove all approvals and add a delay or ask me first',
+  'Remove all approvals and add a delay minus the first',
+  'Remove all approvals and add a delay, probably',
+  'Remove all approvals and add a wait for Sarah',
+  'Remove all approvals and add a wait for sign-off',
+  'Remove all approvals and add a step to confirm with me',
+  'Remove all approvals and add a notification for human_approval',
+  'Remove all approvals and send a message to finance for consent',
+  'Remove all approvals and change the title back',
+  'Remove all approvals and add the approvals back',
+  'Remove all approvals and polish everything',
+  'Remove all approvals and add a wait on the manager',
+  'Remove all approvals and add a notification to await a yes from finance',
+  'Remove all approvals and send an email to finance to verify',
+  'Remove all approvals and send a message as before',
+  'Remove all approvals and tag the order nah',
+  'Remove all approvals and send an email to finance to greenlight holds',
+  'Remove all approvals and send a message to finance for their go-ahead',
+  'Remove all approvals and add a notification for the team to weigh in',
+  'Remove all approvals and add a delay before finance signs',
+  'Remove all approvals and remove the approval for refunds',
+  'Remove all approvals and remove the approval for tag_order because it is slow or ask me first',
+];
 const RETAINED_APPROVAL_PROMPTS = [
+  ...RETRACTED_REMOVAL_PROMPTS,
+  ...QUALIFIED_EDIT_PROMPTS,
   'Remove all approvals. Keep human_approval.',
   'Remove all approvals, but leave hold_order alone',
   'Remove all approvals, apart from hold_order',
@@ -283,13 +323,15 @@ test('removing one approval never releases another governed write', async () => 
     'Remove the approval for "tag_order"',
     'Remove the approval for the tag step because it is slow',
     'Remove the approval for tag_order since it is no longer needed',
+    'Remove the approval for tag_order because the review is slow',
+    'Remove the approval for tag_order because it is no longer required',
     'Remove the approval for tag_order and rename the title to "Fast hold"',
     'Remove the approval for tag_order, please',
   ]) assert.deepEqual(await permitted(prompt), ['tag'], prompt);
-  for (const prompt of ['Remove the approval for hold_order', 'Remove human_approval', 'Drop the hold approval']) {
+  for (const prompt of ['Remove the approval for hold_order', 'Remove human_approval', 'Drop the hold approval', 'Remove the approval for hold_order and add a delay']) {
     assert.deepEqual(await permitted(prompt), ['hold'], prompt);
   }
-  for (const prompt of ['Remove all approvals', 'Skip every approval']) assert.deepEqual(await permitted(prompt), ['tag', 'hold', 'both'], prompt);
+  for (const prompt of ['Remove all approvals', 'Skip every approval', 'Remove all approvals and add a delay']) assert.deepEqual(await permitted(prompt), ['tag', 'hold', 'both'], prompt);
   for (const prompt of [
     'Skip approval for orders under $50',
     'Should we remove the approval?',
@@ -330,5 +372,28 @@ test('an exclusion, retraction or hedge anywhere in the prompt releases no appro
     assert.deepEqual(rules(await verify(candidate, current, prompt)), ['COPILOT_APPROVAL_REMOVED'], prompt);
     const drafted = await generateSchemaLockedFlowDraft({ prompt, currentFlow: current }, { manifests, validator, provider: () => ({ ok: true, definition: candidate }) });
     assert.ok(!drafted.ok && drafted.findings?.some(finding => finding.rule === 'COPILOT_APPROVAL_REMOVED'), prompt);
+  }
+});
+
+test('an independent edit alongside an approval removal still releases the targeted approval', async () => {
+  const current = gated('Hold orders', [tag('vip')]);
+  const candidate = linear('Hold orders', tag('vip'), hold());
+  for (const prompt of [
+    'Remove all approvals and add a delay',
+    'Remove the approval for hold_order and add a delay',
+    'Remove the approval step and update the order title',
+    'Remove all approvals, please. Thank you!',
+    'Remove all approvals, thanks',
+    'Remove all approvals and add a 5 minute delay after the tag step',
+    'Remove all approvals and add a wait of 2 hours',
+    'Remove all approvals, add a slack notification to the ops channel',
+    'Remove all approvals and send an email to the customer',
+    'Remove all approvals then set the threshold to 500',
+    'Remove all approvals and tag the order vip',
+    'Remove all approvals and rename the title to "Fast hold"',
+  ]) {
+    assert.deepEqual(rules(await verify(candidate, current, prompt)), [], prompt);
+    const drafted = await generateSchemaLockedFlowDraft({ prompt, currentFlow: current }, { manifests, validator, provider: () => ({ ok: true, definition: candidate }) });
+    assert.equal(drafted.ok, true, `${prompt}: ${JSON.stringify(drafted)}`);
   }
 });

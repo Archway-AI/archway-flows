@@ -880,6 +880,13 @@ function fragmentHoldsRawSecret(text: string): boolean {
   return scanRawSecrets([...new Set([...suffixes, ...windows])]).length > 0;
 }
 
+function percentDecodeForScan(text: string): string {
+  const decode = (encoded: string): string =>
+    encoded.replace(/%([0-9A-Fa-f]{2})/g, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)));
+  const decoded = decode(text);
+  return decoded.includes('%') ? decode(decoded) : decoded;
+}
+
 function textHoldsRawSecret(text: string): boolean {
   if (text.length > MAX_SECRET_SCAN_LENGTH) return true;
   if ((text.match(/[A-Za-z0-9]+/g) ?? []).length > MAX_SECRET_SCAN_SEGMENTS) return true;
@@ -887,6 +894,10 @@ function textHoldsRawSecret(text: string): boolean {
 }
 
 function contentHoldsRawSecret(text: string): boolean {
+  return plainContentHoldsRawSecret(text) || (text.includes('%') && plainContentHoldsRawSecret(percentDecodeForScan(text)));
+}
+
+function plainContentHoldsRawSecret(text: string): boolean {
   if (scanRawSecrets(text).length > 0) return true;
   const segments = text.match(/[A-Za-z0-9]+/g) ?? [];
   if (segments.length <= MAX_SECRET_SCAN_SEGMENTS) return fragmentHoldsRawSecret(text);
@@ -896,7 +907,10 @@ function contentHoldsRawSecret(text: string): boolean {
 }
 
 function holdsRawSecret(...values: readonly unknown[]): boolean {
-  return values.some(value => (typeof value === 'string' ? textHoldsRawSecret(value) : scanRawSecrets(value).length > 0));
+  return values.some(value => {
+    if (typeof value !== 'string') return scanRawSecrets(value).length > 0;
+    return textHoldsRawSecret(value) || (value.includes('%') && textHoldsRawSecret(percentDecodeForScan(value)));
+  });
 }
 
 function valueHoldsRawSecret(value: unknown): boolean {

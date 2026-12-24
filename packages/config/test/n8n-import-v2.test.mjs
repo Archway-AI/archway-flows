@@ -3724,3 +3724,43 @@ test('long ordinary code and notes are preserved', () => {
   assert.equal(definition.ui.notes[0].text, content);
   assert.equal(report.warnings.some(warning => /REDACTED/.test(warning.code)), false);
 });
+
+test('percent-encoded secrets in request URLs never survive the import', () => {
+  const underscored = ['shpat', leakTail].join('_');
+  const dashed = ['shpat', leakTail].join('-');
+  const bearer = [leakTail, leakTail].join('');
+  const suffixes = {
+    space: `Post ${dashed}`,
+    slash: `x%2F${underscored}`,
+    colon: `x%3A${underscored}`,
+    bearer: `Bearer%20${bearer}`,
+    fragment: `x#a%20${underscored}`,
+    doubleEncoded: `x%252F${underscored}`,
+    encodedPrefix: `x/%73${underscored.slice(1)}`,
+    malformed: `x%ZZ%2F${underscored}%`,
+  };
+  for (const [label, suffix] of Object.entries(suffixes)) {
+    const url = `https://a.test/${suffix}`;
+    const result = importN8nWorkflow(connectedStep({ type: 'n8n-nodes-base.httpRequest', parameters: { method: 'GET', url } }));
+    assertNoLeak(result, label);
+    assert.equal(result.ok, false, label);
+    assert.ok(result.report.warnings.some(warning => warning.code === 'N8N_HTTP_SENSITIVE_FIELD_STRIPPED'), label);
+  }
+});
+
+test('percent-encoded secrets are redacted from names, notes and code', () => {
+  const encoded = `x%2F${['shpat', leakTail].join('_')}`;
+  const workflow = connectedStep({ workflowName: encoded, name: encoded, id: encoded, type: 'n8n-nodes-base.code', parameters: { jsCode: `return '${encoded}';` } });
+  workflow.nodes.push({ name: 'Note', type: 'n8n-nodes-base.stickyNote', parameters: { content: encoded } });
+  assertNoLeak(importN8nWorkflow(workflow), 'encoded fields');
+});
+
+test('ordinary percent-encoded URLs and percent signs are preserved', () => {
+  const url = 'https://a.test/orders/New%20York%2FEast?note=100%25%20done';
+  const content = 'Discount is 100% of 50%, or %ZZ';
+  const workflow = connectedStep({ type: 'n8n-nodes-base.httpRequest', parameters: { method: 'GET', url } });
+  workflow.nodes.push({ name: 'Note', type: 'n8n-nodes-base.stickyNote', parameters: { content } });
+  const { definition } = importN8nWorkflow(workflow);
+  assert.equal(definition.nodes[0].url, url);
+  assert.equal(definition.ui.notes[0].text, content);
+});

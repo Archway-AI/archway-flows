@@ -41,7 +41,47 @@ const SCOPE_FILLER_WORDS: ReadonlySet<string> = new Set(
 );
 
 const APPROVAL_REASON_RE = /\s(?:because|since|so)\s.*$/;
-const COURTESY_RE = /^(?:(?:please|now|entirely|completely|altogether)\s*)*$/;
+const COURTESY_RE = /^(?:(?:please|thanks|thank you)\s*)*$/;
+const RETRACTION_RE = new RegExp(
+  [
+    '\\b(?:actually|revert|restor(?:e|es|ing)|reinstate|roll\\s*back|back|undo|disregard|ignore|forget|cancel|scratch|retract|abort|stop)\\b',
+    '\\b(?:minus|save|besides|bar|barring|beyond|exclud\\w*|except\\w*|exempt\\w*|omit\\w*|skip\\w*|without|unless|until)\\b',
+    '\\b(?:however|though|although|otherwise|rather|or|probably|possibly|maybe|perhaps|might|may|could|should|unsure|think|guess)\\b',
+    '\\b(?:nah|nope|jk|kidding|in\\s+case|as\\s+(?:before|usual|is))\\b',
+  ].join('|'),
+  'u',
+);
+const APPROVAL_KEEPING_RE = new RegExp(
+  [
+    '\\b(?:first|last|again|previous|original|earlier|later|still|stays?|remains?|keep\\w*|retain\\w*|preserv\\w*)\\b',
+    '\\b(?:ask\\w*|confirm\\w*|permission|consent|await\\w*|verif\\w*|check\\w*|decid\\w*|decision|agree\\w*|allow\\w*|yes|ok|okay|human|manager|manual\\w*|requir\\w*|must|needs?)\\b',
+    'approv|review|authori[sz]|sign[\\s_-]?offs?|ledger|gated?\\b|sanction',
+  ].join('|'),
+  'u',
+);
+const DEFERRAL_RE = /\b(?:not|cannot|never|no|nor|none|ones?|just|only|it|them|they|those|these|that)\b|n't\b/;
+const EDIT_WORD = "[\\p{L}\\p{N}#@$][\\p{L}\\p{N}#@:._/'-]*";
+const EDIT_PREPOSITION = '(?:to|for|of|as|with|called|named|saying|in|on|after|before|from|about)';
+const EDIT_CONNECTIVE = '(?:so|by|if|when|until|while|where|who|whom|whose|which|because|since|via|at|into|per)';
+const EDIT_VALUE_WORD = `(?!(?:${EDIT_PREPOSITION}|${EDIT_CONNECTIVE})(?:\\s|$))${EDIT_WORD}`;
+const EDIT_VALUE = `${EDIT_VALUE_WORD}(?:\\s+${EDIT_VALUE_WORD}){0,3}`;
+const EDIT_ARTICLE = '(?:(?:an?|the|another|new)\\s+){0,2}';
+const EDIT_DURATION = '\\d+(?:\\.\\d+)?[\\s-]?(?:s|m|h|d|ms|sec|min|hr|second|minute|hour|day|week)s?';
+const EDIT_STEP = `(?:the\\s+)?(?:(?:${EDIT_VALUE_WORD}\\s+){0,3}(?:step|node|branch|trigger|flow|workflow)|[a-z0-9]+(?:[_-][a-z0-9]+)+)`;
+const EDIT_PLACE = `(?:\\s+(?:after|before|to|in)\\s+${EDIT_STEP})?`;
+const EDIT_TARGET = `(?:\\s+quoted)?(?:\\s+${EDIT_PREPOSITION}\\s+${EDIT_VALUE})?`;
+const EDIT_MESSAGE = '(?:slack|email|notification|message|alert)s?(?:\\s+(?:notification|message|alert|step)s?)?';
+const INDEPENDENT_EDIT_RE = new RegExp(
+  `^(?:(?:please|also)\\s+)*(?:${[
+    `add\\s+${EDIT_ARTICLE}(?:(?:short|${EDIT_DURATION})\\s+)?(?:delay|wait)(?:\\s+step)?(?:\\s+(?:of|for)\\s+${EDIT_DURATION})?${EDIT_PLACE}`,
+    `add\\s+${EDIT_ARTICLE}(?:step|branch|log)(?:\\s+step)?${EDIT_PLACE}`,
+    `add\\s+${EDIT_ARTICLE}(?:${EDIT_WORD}\\s+)?tag${EDIT_TARGET}`,
+    `(?:add|send)\\s+${EDIT_ARTICLE}${EDIT_MESSAGE}${EDIT_TARGET}`,
+    `(?:update|change|rename|set)\\s+(?:the\\s+)?(?:(?:order|flow|workflow)\\s+)?(?:title|name|description|threshold|channel|recipient|message|delay|wait)(?:\\s+quoted|\\s+(?:to|as)\\s+${EDIT_VALUE})?`,
+    `tag\\s+(?:the\\s+)?orders?(?:\\s+(?:as|with)\\s+${EDIT_VALUE}|\\s+${EDIT_WORD})?`,
+  ].join('|')})(?:\\s+(?:please|thanks|thank\\s+you))?$`,
+  'u',
+);
 const BLANKET_SCOPE_RE = /^(?:the\s+)?(?:all|every)\b/;
 const BLANKET_REMOVAL_RE = new RegExp(
   '^(?:the\\s+)?(?:all|every)\\s+(?:(?:the|our|its|existing|current|mandatory|required|manual|human|action)\\s+)*' +
@@ -154,8 +194,7 @@ function matchByWords<T extends { readonly names: readonly string[] }>(candidate
   return exact.length > 0 ? exact : covering(false);
 }
 
-export function mentionsBaselineStep(text: string, baseline: readonly BaselineWrite[]): boolean {
-  if (COURTESY_RE.test(text)) return false;
+function mentionsBaselineStep(text: string, baseline: readonly BaselineWrite[]): boolean {
   const words = scopeWords(text);
   if (words.size === 0) return true;
   const names = baseline.flatMap(write => [write, ...write.gates].flatMap(step => step.names));
@@ -166,9 +205,15 @@ export function mentionsBaselineStep(text: string, baseline: readonly BaselineWr
   );
 }
 
+export function isHarmlessLeftover(clause: string, gateIds: readonly string[]): boolean {
+  if (COURTESY_RE.test(clause)) return true;
+  const text = gateIds.reduce((current, id) => replaceIdentifier(current, id, 'approval'), clause);
+  return INDEPENDENT_EDIT_RE.test(text) && !RETRACTION_RE.test(text) && !APPROVAL_KEEPING_RE.test(text) && !DEFERRAL_RE.test(text);
+}
+
 export function approvalScopeOf(subject: string, baseline: readonly BaselineWrite[]): string {
   const reason = APPROVAL_REASON_RE.exec(subject);
-  if (!reason || BLANKET_SCOPE_RE.test(subject) || mentionsBaselineStep(reason[0], baseline)) return subject;
+  if (!reason || BLANKET_SCOPE_RE.test(subject) || RETRACTION_RE.test(reason[0]) || mentionsBaselineStep(reason[0], baseline)) return subject;
   return subject.slice(0, reason.index);
 }
 

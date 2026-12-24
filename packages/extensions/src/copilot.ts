@@ -14,7 +14,7 @@ import {
   approvalScopeOf,
   baselineWritesOf,
   findUngatedGovernedWrites,
-  mentionsBaselineStep,
+  isHarmlessLeftover,
   replaceIdentifier,
   resolveReleasedWrites,
   type BaselineWrite,
@@ -425,8 +425,6 @@ const APPROVAL_NOT_REQUIRED_RE = new RegExp(
 );
 const APPROVAL_RETENTION_RE =
   /\b(?:keep(?:s|ing)?|leav(?:e|es|ing)|preserv(?:e|es|ing)|retain(?:s|ing)?|except(?:ing)?|(?:apart|aside)\s+from|other\s+than|never\s*mind|not\s+yet|don'?t|do\s+not|not\s+the|as\s+needed)\b/i;
-const APPROVAL_WITHHELD_CLAUSE_RE =
-  /\b(?:not|cannot|never|no|nor|none|still|stays?|remains?|ones?|just|maybe|perhaps|later)\b|n't\b|\b(?:cancel|undo|scratch|ignore|forget)\s+(?:that|this|it)\b/;
 const APPROVAL_QUESTION_RE =
   /(?:^|[.;!:,(]\s*|\b(?:and|then|but|so|also)\s+)(?:please\s+)?(?:should|can|could|would|shall|may)\s+(?:we|i|it)\b/;
 const APPROVAL_CONDITION_RE = new RegExp(
@@ -476,6 +474,7 @@ function extractApprovalRemoval(
   }
   const gateIds = [...new Set(gates.map(gate => gate.id))];
   let requested = false;
+  let unresolved = false;
   const kept: string[] = [];
   for (const segment of splitParentheticalSegments(unquoted)) {
     for (const sentence of splitSentences(segment)) {
@@ -486,10 +485,12 @@ function extractApprovalRemoval(
           const subject = approvalRemovalSubject(directive, gateIds, baseline);
           if (subject !== null) {
             requested = true;
-            for (const write of resolveReleasedWrites(subject, baseline)) released.add(write);
+            const writes = resolveReleasedWrites(subject, baseline);
+            if (writes.length === 0) unresolved = true;
+            for (const write of writes) released.add(write);
             continue;
           }
-          if (APPROVAL_WITHHELD_CLAUSE_RE.test(directive) || mentionsBaselineStep(directive, baseline)) {
+          if (!isHarmlessLeftover(directive, gateIds)) {
             return { released: new Set(), remainder: prompt };
           }
           parts.push(part);
@@ -498,7 +499,7 @@ function extractApprovalRemoval(
       }
     }
   }
-  return { released, remainder: requested ? kept.join('; ') : prompt };
+  return { released: unresolved ? new Set() : released, remainder: requested ? kept.join('; ') : prompt };
 }
 
 function tokenize(text: string): Set<string> {
