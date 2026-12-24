@@ -271,6 +271,7 @@ export function buildFlowsLlmsTxt(baseUrl: string): string {
     `- Live Connect Discovery & Webhook Packs: GET ${origin}/v1/connect/tools and GET ${origin}/v1/webhook-providers.`,
     `- Content-Addressed Blobs & Runs: POST ${origin}/v1/blobs, GET ${origin}/v1/blobs/:digest, GET ${origin}/v1/runs.`,
     `- Agent Handoffs: POST ${origin}/v1/agent-handoffs (or MCP tool archway_flows_handoff) starts a published flow with a signed archway.flows.agent-handoff.v1 envelope; reuse idempotencyKey to dedupe retries.`,
+    `- Shopify Recipes: GET ${origin}/v1/recipes/shopify lists curated one-click Shopify recipes with per-org install state, and POST ${origin}/v1/recipes/shopify/{slug}/install installs one as an idempotent draft flow (Bearer auth, or the signed shopify-flows-bridge-v1 x-archway-* headers from the Archway Shopify app).`,
     '',
     '## Safety Invariants',
     '- Store third-party credentials in Archway Connect or env: references; never embed raw secrets in flow definitions, pinData, or tool arguments.',
@@ -311,6 +312,12 @@ export function buildFlowsOpenApiSpec(baseUrl: string): Record<string, unknown> 
           type: 'http',
           scheme: 'bearer',
           bearerFormat: 'Archway Console OIDC JWT or Standalone Bearer Token',
+        },
+        shopifyBridgeSignature: {
+          type: 'apiKey',
+          in: 'header',
+          name: 'x-archway-signature',
+          description: 'shopify-flows-bridge-v1: v2=<hex HMAC-SHA256> over context, method, pathname, x-archway-shop, x-archway-shop-id, x-archway-timestamp, x-archway-nonce and the raw body joined by newlines.',
         },
       },
     },
@@ -546,6 +553,61 @@ export function buildFlowsOpenApiSpec(baseUrl: string): Record<string, unknown> 
             },
             '503': {
               description: 'Handoff signing is not configured',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+          },
+        },
+      },
+      '/v1/recipes/shopify': {
+        get: {
+          tags: ['Recipes'],
+          security: [...bearerSecurity, { shopifyBridgeSignature: [] }],
+          summary: 'List curated one-click Shopify recipes with install state for the caller organization',
+          responses: {
+            ...okJson('Recipe catalog with installed, installedFlowSlug, installedStatus and studioPath per recipe'),
+            '401': {
+              description: 'Missing or invalid Bearer token or bridge signature, or a replayed bridge nonce',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+            '503': {
+              description: 'Signed Shopify bridge requests are not configured',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+          },
+        },
+      },
+      '/v1/recipes/shopify/{slug}/install': {
+        post: {
+          tags: ['Recipes'],
+          security: [...bearerSecurity, { shopifyBridgeSignature: [] }],
+          summary: 'Install a curated Shopify recipe as an idempotent draft flow',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{0,62}$' } }],
+          requestBody: jsonBody('Recipe install request; shopDomain and shopId must match the signed bridge headers', {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              shopDomain: { type: 'string' },
+              shopId: { type: 'string' },
+              enabledModules: { type: 'array', maxItems: 20, items: { type: 'string' } },
+              connectProfileSlug: { type: 'string', pattern: '^[a-z][a-z0-9_-]{1,62}$' },
+              idempotencyKey: { type: 'string', pattern: '^[A-Za-z0-9:._-]{1,256}$' },
+            },
+          }, false),
+          responses: {
+            '200': {
+              description: 'The recipe flow is already installed',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+            '201': {
+              description: 'The recipe flow was installed as a draft',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+            '404': {
+              description: 'Unknown recipe slug',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+            '422': {
+              description: 'The shop has not enabled every module the recipe requires',
               content: { 'application/json': { schema: { type: 'object' } } },
             },
           },
