@@ -51,6 +51,11 @@
       "require_admin_role_for_mutating_flow": true,
       "require_human_approval_on_high_risk": true
     },
+    "archway_flows_handoff": {
+      "require_author_role": true,
+      "require_signed_envelope": true,
+      "require_https_public_host": true
+    },
     "archway_flows_mint_trigger_token": {
       "require_confirm": true,
       "require_admin_role": true

@@ -21,12 +21,12 @@
       "sha256": "sha256:1794f05ff3410ee66844daa81985ea43c4fbcb5801dd7d15565d711c0c5ff460"
     },
     "permissions.json": {
-      "bytes": 2463,
-      "sha256": "sha256:1f27fb140104b9914b85b9cf23feae90c4928f16265a35a37791e2e6a16a16c9"
+      "bytes": 2615,
+      "sha256": "sha256:69ff564970710458beaecf40f9ade98741ffd5eb8d2a2559b38fae8cb62c4f3f"
     },
     "skills/archway-flows/SKILL.md": {
-      "bytes": 6111,
-      "sha256": "sha256:2533fce55ed7e07a20e9014cf65ec0561967f49657660a7eac0d62d565f1b54c"
+      "bytes": 6567,
+      "sha256": "sha256:77696f9e78a4942d12bf50e38ad3399ba96d51cc3bd0e6899b34af471211fb1c"
     }
   }
 }

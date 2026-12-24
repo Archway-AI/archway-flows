@@ -97,11 +97,11 @@ function makeHandlers(auth: ConsoleAuthSuccess, overrides: Partial<ControlPlaneM
   };
 }
 
-test('CONTROL_PLANE_MCP_TOOLS defines 23 sorted valid tools with pinned digests', () => {
-  assert.equal(CONTROL_PLANE_MCP_TOOLS.length, 23);
+test('CONTROL_PLANE_MCP_TOOLS defines 24 sorted valid tools with pinned digests', () => {
+  assert.equal(CONTROL_PLANE_MCP_TOOLS.length, 24);
   const names = CONTROL_PLANE_MCP_TOOLS.map(t => t.name);
   assert.deepEqual(names, [...names].sort());
-  assert.equal(new Set(names).size, 23);
+  assert.equal(new Set(names).size, 24);
   for (const tool of CONTROL_PLANE_MCP_TOOLS) {
     assert.ok(tool.name.startsWith(CONTROL_PLANE_TOOL_PREFIX));
     assert.equal(validateJsonSchema(tool.inputSchema), true);
@@ -126,14 +126,14 @@ test('handleControlPlaneMcpJsonRpc enforces JSON-RPC, RBAC, confirm gates, and s
   assert.equal((await call('tools/call', { name: 'archway_flows_list', _meta: 'bad' })).error.code, -32602);
 
   const listed = await call('tools/list');
-  assert.equal(listed.result.tools.length, 23);
+  assert.equal(listed.result.tools.length, 24);
   assert.match(listed.result._meta.connectorDigest, /^sha256:[a-f0-9]{64}$/);
 
   const noScopeHandlers = makeHandlers(makeAuth({ orgRole: 'viewer', scopes: [] }));
   assert.equal((await call('tools/list', undefined, noScopeHandlers)).error.code, -32003);
 
   const firstPartyViewer = makeHandlers(makeAuth({ orgRole: 'viewer', scopes: [], firstPartyProfileSession: true }));
-  assert.equal((await call('tools/list', undefined, firstPartyViewer)).result.tools.length, 23);
+  assert.equal((await call('tools/list', undefined, firstPartyViewer)).result.tools.length, 24);
 
   const viewerHandlers = makeHandlers(makeAuth({ orgRole: 'viewer', scopes: ['flows:read'] }));
   assert.equal((await call('tools/call', { name: 'archway_flows_list', arguments: {} }, viewerHandlers)).result.isError, false);
@@ -246,7 +246,7 @@ test('handleAgentMcpJsonRpc blocks archway_flows_ shadowing and supports async a
   assert.equal((await call('initialize')).result.serverInfo.name, 'archway-flows-agent');
   const listed = await call('tools/list');
   const names = listed.result.tools.map((t: any) => t.name);
-  assert.equal(names.length, 24);
+  assert.equal(names.length, 25);
   assert.ok(names.includes('lookup_order'));
   assert.ok(names.includes('archway_flows_publish'));
   assert.ok(!names.includes('archway_flows_shadow'));
@@ -606,4 +606,71 @@ test('provenance export and shadow replay MCP tools expose closed schemas, read-
   const rejectedMintedShadow = await call('archway_flows_shadow_replay', { slug: 'demo-flow' }, leakyMinted);
   assert.equal(rejectedMintedShadow.result.isError, true);
   assert.equal(JSON.stringify(rejectedMintedShadow).includes(mintedToken), false);
+});
+
+test('archway_flows_handoff exposes a closed non-idempotent open-world write schema, author RBAC, reply channel pairing and dispatch', async () => {
+  const tool = CONTROL_PLANE_MCP_TOOLS.find(entry => entry.name === 'archway_flows_handoff')!;
+  assert.ok(tool);
+  assert.deepEqual(tool.annotations, { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true });
+  assert.equal(tool.requiredAccess, 'author');
+  assert.equal(tool.inputSchema.additionalProperties, false);
+  assert.deepEqual(tool.inputSchema.required, ['targetFlowSlug', 'senderAgent', 'correlationId', 'input']);
+  assert.ok(validateJsonSchema(tool.inputSchema));
+  const base = { targetFlowSlug: 'order-router', senderAgent: 'planner', correlationId: 'corr-1', input: { orderId: 'o_1' } };
+  assert.ok(matchesJsonSchema(base, tool.inputSchema));
+  assert.ok(matchesJsonSchema({ ...base, replyChannel: { kind: 'flow_event', eventName: 'order_routed' }, ttlSeconds: 30 }, tool.inputSchema));
+  assert.ok(!matchesJsonSchema({ ...base, ttlSeconds: 29 }, tool.inputSchema));
+  assert.ok(!matchesJsonSchema({ ...base, ttlSeconds: 86401 }, tool.inputSchema));
+  assert.ok(!matchesJsonSchema({ ...base, targetFlowSlug: 'Bad Slug' }, tool.inputSchema));
+  assert.ok(!matchesJsonSchema({ ...base, senderAgent: 'Planner' }, tool.inputSchema));
+  assert.ok(!matchesJsonSchema({ ...base, replyChannel: { kind: 'kv_mailbox' } }, tool.inputSchema));
+  assert.ok(!matchesJsonSchema({ ...base, extra: true }, tool.inputSchema));
+
+  const handoffCalls: Array<Record<string, unknown>> = [];
+  const overrides: Partial<ControlPlaneMcpHandlers> = {
+    async handoff(orgId, args) {
+      handoffCalls.push({ orgId, ...args });
+      return { ok: true, handoff: { handoffId: 'ho-1', envelopeDigest: `sha256:${'c'.repeat(64)}`, signature: 'd'.repeat(64) }, runId: 'run_1', workflowId: 'wf_1', status: 'running' };
+    },
+  };
+  const viewer = makeHandlers(makeAuth({ orgRole: 'viewer', scopes: ['flows:read'] }), overrides);
+  const readOnlyEditor = makeHandlers(makeAuth({ orgRole: 'editor', scopes: ['flows:read'] }), overrides);
+  const editor = makeHandlers(makeAuth({ orgRole: 'editor', scopes: ['flows:read', 'flows:write'] }), overrides);
+  const call = async (args: Record<string, unknown>, handlers: ControlPlaneMcpHandlers): Promise<any> =>
+    handleControlPlaneMcpJsonRpc({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'archway_flows_handoff', arguments: args } }, handlers);
+
+  assert.equal((await call(base, viewer)).error.code, -32003);
+  assert.equal((await call(base, readOnlyEditor)).error.code, -32003);
+  assert.equal((await call({ ...base, replyChannel: { kind: 'flow_event' } }, editor)).error.code, -32602);
+  assert.equal((await call({ ...base, replyChannel: { kind: 'signed_webhook', eventName: 'order_routed' } }, editor)).error.code, -32602);
+  assert.equal((await call({ ...base, replyChannel: { kind: 'flow_event', eventName: 'order_routed', url: 'https://hooks.example.com/x' } }, editor)).error.code, -32602);
+  assert.equal((await call({ ...base, input: { token: ['sk', 'live', 'Q'.repeat(24)].join('_') } }, editor)).error.code, -32602);
+  assert.equal((await call({ ...base, idempotencyKey: ['flw', 'm'.repeat(32)].join('_') }, editor)).error.code, -32602);
+  assert.equal(handoffCalls.length, 0);
+
+  const dispatched = await call({
+    ...base,
+    responderAgent: 'router',
+    expectedOutputSchema: { type: 'object' },
+    replyChannel: { kind: 'signed_webhook', url: 'https://hooks.example.com/reply' },
+    ttlSeconds: 600,
+    idempotencyKey: 'key-1',
+  }, editor);
+  assert.equal(dispatched.result.isError, false);
+  assert.equal(dispatched.result.structuredContent.handoff.handoffId, 'ho-1');
+  assert.deepEqual(handoffCalls, [{
+    orgId: 'org-a',
+    targetFlowSlug: 'order-router',
+    senderAgent: 'planner',
+    responderAgent: 'router',
+    correlationId: 'corr-1',
+    input: { orderId: 'o_1' },
+    expectedOutputSchema: { type: 'object' },
+    replyChannel: { kind: 'signed_webhook', url: 'https://hooks.example.com/reply' },
+    ttlSeconds: 600,
+    idempotencyKey: 'key-1',
+  }]);
+
+  const missing = makeHandlers(makeAuth(), {});
+  assert.equal((await call(base, missing)).result.structuredContent.error, 'handoff_unavailable');
 });

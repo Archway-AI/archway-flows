@@ -1,4 +1,6 @@
+mod actions;
 mod agent;
+mod agent_loop;
 mod approval;
 mod children;
 mod cli;
@@ -322,6 +324,9 @@ impl FlowRunInput {
             if issue.code == "INVALID_AGENT" {
                 return Err("INVALID_AGENT");
             }
+            if issue.code == "INVALID_AGENT_LOOP" {
+                return Err("INVALID_AGENT_LOOP");
+            }
             if issue.code == "INVALID_CLI"
                 && let Some(node) = flow
                     .nodes
@@ -373,9 +378,15 @@ pub struct FlowRun {
     http_key_scope: String,
     http_dedupe_run_scope: String,
     http_dedupe_deadline_ms: Option<i64>,
+    failure_evidence: Option<step::FailureEvidence>,
+    completed_action_ids: actions::ActionIds,
 }
 
 impl FlowRun {
+    pub(super) fn complete_actions(&mut self, action_ids: &actions::ActionIds) {
+        self.completed_action_ids.extend(action_ids);
+    }
+
     fn sync_workflow_task(&mut self, history_length: u32) {
         if history_length > self.local_task_history_length {
             self.local_task_history_length = history_length;
@@ -449,6 +460,20 @@ fn termination(code: &'static str) -> WorkflowTermination {
     match code {
         "CANCELLED" => WorkflowTermination::cancelled(),
         _ => ApplicationFailure::non_retryable(code).into(),
+    }
+}
+
+fn evidenced_termination(
+    code: &'static str,
+    evidence: Option<step::FailureEvidence>,
+) -> WorkflowTermination {
+    match evidence.filter(|_| graph::is_terminal_error_code(code)) {
+        Some(evidence) => ApplicationFailure::builder(code)
+            .non_retryable(true)
+            .details(evidence)
+            .build()
+            .into(),
+        None => termination(code),
     }
 }
 
@@ -633,6 +658,7 @@ impl<W: State> Execution<'_, W> {
             | NodeKind::CompareDatasets(_) => self.shape(node, data, step).await,
             NodeKind::Code(_) => self.code(node, data, step).await,
             NodeKind::Agent { .. } => self.agent(node, data, step).await,
+            NodeKind::AgentLoop(config) => self.agent_loop(node, config, data, step).await,
             NodeKind::Cli { .. } => self.cli(node, data, step).await,
             NodeKind::HttpRequest { .. } => self.request(node, data, step).await,
             NodeKind::RespondToWebhook(config) => self.respond(config, data),
@@ -1103,17 +1129,41 @@ async fn run_flow<W: State>(ctx: &mut WorkflowContext<W>) -> WorkflowResult<Valu
     }
     let mut output = match exec.walk(active, &mut data).await {
         Err("CONSENT_WITHDRAWN") => {
-            return Ok(json!({
+            let mut cancelled = json!({
                 "status":"cancelled", "error":{"code":"CONSENT_WITHDRAWN"}, "output":null
-            }));
+            });
+            let completed = ctx.state(|s| s.flow().completed_action_ids.clone());
+            if !completed.is_empty()
+                && ctx.info().parent().is_some()
+                && ctx.patched(step::GOVERNED_TERMINAL_V1_PATCH)
+            {
+                completed.seal_into(&mut cancelled);
+            }
+            return Ok(cancelled);
         }
-        result => result.map_err(termination)?.unwrap_or_default(),
+        result => result
+            .map_err(|code| {
+                if ctx.info().parent().is_some() {
+                    children::child_termination(ctx, code)
+                } else {
+                    children::root_termination(ctx, code)
+                }
+            })?
+            .unwrap_or_default(),
     };
     crate::control_plane::sanitize_output(&mut output);
     if ctx.info().parent().is_some() {
         // A parent cannot shrink a result already committed to child history.
-        output = exec.child_value(output).await.map_err(termination)?;
-        return Ok(json!({"status":"succeeded","output":output}));
+        output = exec
+            .child_value(output)
+            .await
+            .map_err(|code| children::child_termination(ctx, code))?;
+        let mut result = json!({"status":"succeeded","output":output});
+        let completed = ctx.state(|s| s.flow().completed_action_ids.clone());
+        if !completed.is_empty() && ctx.patched(step::GOVERNED_TERMINAL_V1_PATCH) {
+            completed.seal_into(&mut result);
+        }
+        return Ok(result);
     }
     let mut result = json!({"status":"succeeded","output":output});
     if let Some(webhook_response) = ctx.state(|s| s.flow().webhook_response.clone())

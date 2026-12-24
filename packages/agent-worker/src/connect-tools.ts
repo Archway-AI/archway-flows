@@ -9,10 +9,18 @@ export type ProfileTokenResolver = (orgId: string, connectProfileSlug: string, s
 export interface AgentWarrant { warrantToken?: string; actionId: string; orgId?: string; tool?: string; expiresAt?: string | number }
 export type WarrantVerifier = (params: { orgId: string; connectProfileSlug: string; toolName: string; schemaHash: string; arguments: Record<string, unknown>; warrant: AgentWarrant }, signal?: AbortSignal) => Promise<{ ok: true; actionId: string } | { ok: false; reason?: string }>;
 export interface ConnectMcpToolDescriptor extends PinnedConnectToolDescriptor { _meta?: Record<string, unknown> }
-export interface AgentToolContext { orgId: string; connectProfileSlug: string; allowedTools: readonly string[]; schemaHashes?: Readonly<Record<string, string>>; allowGovernedWrites?: boolean; warrant?: AgentWarrant; consumedActionIds?: Set<string>; maxToolOutputBytes?: number; toolResultSecretPolicy?: 'redact' | 'fail_closed' }
+export interface AgentToolContext { orgId: string; connectProfileSlug: string; allowedTools: readonly string[]; schemaHashes?: Readonly<Record<string, string>>; allowGovernedWrites?: boolean; warrant?: AgentWarrant; consumedActionIds?: Set<string>; idempotencyKey?: string; maxToolOutputBytes?: number; toolResultSecretPolicy?: 'redact' | 'fail_closed' }
 export interface AgentToolCall { id?: string; name: string; arguments: Record<string, unknown> }
-export interface AgentToolCallResult { content: string; structuredContent?: unknown; isError?: boolean; redacted?: boolean; truncated?: boolean }
-export interface AgentToolExecutor { listTools(ctx: AgentToolContext, signal: AbortSignal): Promise<readonly ConnectMcpToolDescriptor[]>; callTool(ctx: AgentToolContext, call: AgentToolCall, signal: AbortSignal): Promise<AgentToolCallResult> }
+export interface AgentToolCallResult { content: string; structuredContent?: unknown; isError?: boolean; redacted?: boolean; truncated?: boolean; ledgerSealed?: 'succeeded' | 'failed' }
+export interface AgentToolExecutor { readonly tracksPreDispatch?: boolean; listTools(ctx: AgentToolContext, signal: AbortSignal): Promise<readonly ConnectMcpToolDescriptor[]>; callTool(ctx: AgentToolContext, call: AgentToolCall, signal: AbortSignal, onBeforeDispatch?: () => void, onConfirmedWrite?: (actionId: string) => void): Promise<AgentToolCallResult> }
+export function isMcpCallToolResult(value: Record<string, unknown>): boolean {
+  if (value.isError !== undefined && typeof value.isError !== 'boolean') return false;
+  const hasContent = value.content !== undefined;
+  if (hasContent && (!Array.isArray(value.content) || value.content.some(block => !isObject(block) || typeof block.type !== 'string' || !block.type.trim()))) return false;
+  const hasStructuredContent = value.structuredContent !== undefined;
+  if (hasStructuredContent && !isObject(value.structuredContent)) return false;
+  return hasContent || hasStructuredContent;
+}
 export function validateWarrant(warrant: AgentWarrant | undefined, orgId: string, tool?: string): asserts warrant is AgentWarrant {
   if (!warrant || typeof warrant.actionId !== 'string' || !warrant.actionId.trim() || warrant.actionId !== warrant.actionId.trim() || typeof warrant.warrantToken !== 'string' || !warrant.warrantToken.trim() || warrant.orgId !== orgId || typeof warrant.tool !== 'string' || !warrant.tool.trim() || (tool !== undefined && warrant.tool !== tool) || (typeof warrant.expiresAt !== 'string' && typeof warrant.expiresAt !== 'number') || !Number.isFinite(new Date(warrant.expiresAt).getTime()) || new Date(warrant.expiresAt).getTime() <= Date.now()) throw new AgentError('AGENT_TOOL_NOT_READ_ONLY', 'Invalid warrant');
 }
@@ -55,14 +63,17 @@ export interface ConnectMcpToolExecutorOptions {
   allowInsecureLocalhostForTests?: boolean; maxResponseBytes?: number; requestTimeoutMs?: number; fetch?: typeof fetch; cacheTtlMs?: number;
 }
 export class ConnectMcpToolExecutor implements AgentToolExecutor {
+  readonly tracksPreDispatch = true;
   private readonly url: URL; private readonly cache = new Map<string, { expires: number; tools: ConnectMcpToolDescriptor[] }>();
   constructor(private readonly options: ConnectMcpToolExecutorOptions) { this.url = safeUrl(options.baseUrl, options.allowInsecureLocalhostForTests); this.url.pathname = '/api/mcp'; this.url.search = ''; this.url.hash = ''; }
-  private async rpc(ctx: AgentToolContext, method: string, params: unknown, signal: AbortSignal, idempotencyKey?: string, beforeSend?: () => Promise<void>): Promise<unknown> {
+  private async rpc(ctx: AgentToolContext, method: string, params: unknown, signal: AbortSignal, idempotencyKey?: string, beforeSend?: () => Promise<void>, onBeforeDispatch?: () => void): Promise<unknown> {
     const combined = this.options.requestTimeoutMs === undefined ? signal : AbortSignal.any([signal, AbortSignal.timeout(this.options.requestTimeoutMs)]);
     try {
       const token = await raceAbort(Promise.resolve(this.options.tokenResolver(ctx.orgId, ctx.connectProfileSlug, combined)), combined);
       if (typeof token !== 'string' || !token.trim() || /[\r\n\x00-\x1f\x7f]/.test(token)) throw new AgentError('AGENT_MODEL_ERROR', 'Invalid Connect profile token');
       if (beforeSend) await raceAbort(beforeSend(), combined);
+      combined.throwIfAborted();
+      onBeforeDispatch?.();
       const response = await raceAbort((this.options.fetch ?? fetch)(this.url, { method: 'POST', signal: combined, redirect: 'error', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'x-archway-org-id': ctx.orgId, 'x-archway-connect-profile': ctx.connectProfileSlug, ...(idempotencyKey ? { 'idempotency-key': idempotencyKey } : {}) }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) }), combined);
       if (!response.ok) throw new Error('Connect request failed');
       const data = await readJson(response, this.options.maxResponseBytes ?? 2 * 1024 * 1024, combined);
@@ -82,7 +93,7 @@ export class ConnectMcpToolExecutor implements AgentToolExecutor {
     }
     return structuredClone(entry.tools.filter(t => ctx.allowedTools.includes(t.name)));
   }
-  async callTool(ctx: AgentToolContext, call: AgentToolCall, signal: AbortSignal): Promise<AgentToolCallResult> {
+  async callTool(ctx: AgentToolContext, call: AgentToolCall, signal: AbortSignal, onBeforeDispatch?: () => void, onConfirmedWrite?: (actionId: string) => void): Promise<AgentToolCallResult> {
     if (ctx.allowGovernedWrites) validateWarrant(ctx.warrant, ctx.orgId);
     if (isSelfApprovalForbidden(call.name)) throw new AgentError('AGENT_SELF_APPROVAL_BLOCKED', 'Self-approval is forbidden');
     assertNoSelfApprovalInArgs(call.arguments);
@@ -96,7 +107,7 @@ export class ConnectMcpToolExecutor implements AgentToolExecutor {
       if (a.length !== b.length || !timingSafeEqual(a, b)) throw new AgentError('AGENT_TOOL_NOT_ALLOWED', 'Tool digest mismatch');
     }
     const write = descriptor.annotations?.readOnlyHint !== true || descriptor.annotations?.destructiveHint === true;
-    let actionId: string | undefined; let verified = false; let sealed = false;
+    let actionId: string | undefined; let verified = false; let dispatched = false; let sealed = false; let sealedStatus: 'succeeded' | 'failed' | undefined;
     if (write) {
       if (!ctx.allowGovernedWrites || !ctx.warrant || !this.options.warrantVerifier || !this.options.completeAction) throw new AgentError('AGENT_TOOL_NOT_READ_ONLY', 'Governed write requires ledger verification and completion');
       validateWarrant(ctx.warrant, ctx.orgId, call.name);
@@ -113,20 +124,27 @@ export class ConnectMcpToolExecutor implements AgentToolExecutor {
       if (!result.ok || result.actionId !== actionId) throw new AgentError('AGENT_TOOL_NOT_READ_ONLY', 'Warrant rejected');
       verified = true;
     } : undefined;
+    const idempotencyKey = actionId === undefined ? undefined : ctx.idempotencyKey ?? actionId;
+    if (actionId !== undefined && ctx.idempotencyKey !== undefined && !/^[\x21-\x7e]{1,512}$/.test(ctx.idempotencyKey)) throw new AgentError('AGENT_TOOL_NOT_READ_ONLY', 'Invalid idempotency key');
     let result: unknown;
     try {
-      result = await this.rpc(ctx, 'tools/call', { name: call.name, arguments: call.arguments, ...(actionId ? { _meta: { idempotencyKey: actionId } } : {}) }, signal, actionId, verify);
-      if (!isObject(result) || !assertSafeObject(result)) throw new AgentError('AGENT_MODEL_ERROR', 'Invalid tool result');
-      if (actionId) { await raceAbort(this.options.completeAction!({ orgId: ctx.orgId, actionId, warrant: ctx.warrant!, status: isObject(result) && result.isError === true ? 'failed' : 'succeeded' }, signal), signal); sealed = true; }
-    } catch (error) { if (actionId && verified && !sealed) { try { await raceAbort(this.options.completeAction!({ orgId: ctx.orgId, actionId, warrant: ctx.warrant!, status: 'unknown' }, AbortSignal.timeout(5000)), AbortSignal.timeout(5000)); } catch {} } throw error; }
+      result = await this.rpc(ctx, 'tools/call', { name: call.name, arguments: call.arguments, ...(idempotencyKey ? { _meta: { idempotencyKey } } : {}) }, signal, idempotencyKey, verify, () => { onBeforeDispatch?.(); dispatched = true; });
+      if (!isObject(result) || !assertSafeObject(result) || !isMcpCallToolResult(result)) throw new AgentError('AGENT_MODEL_ERROR', 'Invalid tool result');
+      if (actionId) {
+        const status: 'succeeded' | 'failed' = isObject(result) && result.isError === true ? 'failed' : 'succeeded';
+        await raceAbort(this.options.completeAction!({ orgId: ctx.orgId, actionId, warrant: ctx.warrant!, status }, signal), signal);
+        sealed = true; sealedStatus = status;
+        if (status === 'succeeded') onConfirmedWrite?.(actionId);
+      }
+    } catch (error) { if (actionId && dispatched && verified && !sealed) { try { await raceAbort(this.options.completeAction!({ orgId: ctx.orgId, actionId, warrant: ctx.warrant!, status: 'unknown' }, AbortSignal.timeout(5000)), AbortSignal.timeout(5000)); } catch {} } throw error; }
     if (!isObject(result)) throw new AgentError('AGENT_MODEL_ERROR', 'Invalid tool result');
     const found = scanRawSecrets(result).length > 0;
     if (found && ctx.toolResultSecretPolicy === 'fail_closed') throw new AgentError('AGENT_SECRET_DETECTED', 'Tool result rejected');
     const cleaned = found ? cleanValue(result) : result;
     if (!isObject(cleaned) || scanRawSecrets(cleaned).length) throw new AgentError('AGENT_SECRET_DETECTED', 'Tool result rejected');
-    const text = Array.isArray(cleaned.content) ? cleaned.content.map(x => isObject(x) && typeof x.text === 'string' ? x.text : '').filter(Boolean).join('\n') : typeof cleaned.content === 'string' ? cleaned.content : '';
+    const text = Array.isArray(cleaned.content) ? cleaned.content.map(x => isObject(x) && typeof x.text === 'string' ? x.text : '').filter(Boolean).join('\n') : '';
     const max = ctx.maxToolOutputBytes ?? 65_536; const content = truncateUtf8(text, max); const truncated = Buffer.byteLength(text) > max;
     const structured = cleaned.structuredContent;
-    return { content, structuredContent: structured !== undefined && Buffer.byteLength(content) + Buffer.byteLength(JSON.stringify(structured)) <= max && !truncated ? structured : undefined, isError: cleaned.isError === true, redacted: found || undefined, truncated: truncated || undefined };
+    return { content, structuredContent: structured !== undefined && Buffer.byteLength(content) + Buffer.byteLength(JSON.stringify(structured)) <= max && !truncated ? structured : undefined, isError: cleaned.isError === true, redacted: found || undefined, truncated: truncated || undefined, ...(sealedStatus === undefined ? {} : { ledgerSealed: sealedStatus }) };
   }
 }

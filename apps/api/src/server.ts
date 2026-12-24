@@ -46,6 +46,14 @@ if (provenanceSigningSecret !== undefined && Buffer.byteLength(provenanceSigning
 if (!/^[A-Za-z0-9_.:-]{1,64}$/.test(provenanceSigningKeyId)) {
   throw new Error('ARCHWAY_FLOWS_PROVENANCE_SIGNING_KEY_ID must be a safe identifier');
 }
+const agentHandoffHmacSecret = process.env.ARCHWAY_FLOWS_HANDOFF_HMAC_SECRET || undefined;
+const agentHandoffKeyId = process.env.ARCHWAY_FLOWS_HANDOFF_KEY_ID?.trim() || 'default';
+if (agentHandoffHmacSecret !== undefined && Buffer.byteLength(agentHandoffHmacSecret, 'utf8') < 32) {
+  throw new Error('ARCHWAY_FLOWS_HANDOFF_HMAC_SECRET must be at least 32 bytes');
+}
+if (!/^[A-Za-z0-9_.:-]{1,64}$/.test(agentHandoffKeyId)) {
+  throw new Error('ARCHWAY_FLOWS_HANDOFF_KEY_ID must be a safe identifier');
+}
 
 const hasStatic = Boolean(token && orgId);
 const hasConsoleJwt = Boolean(consoleIssuer && consoleJwksUri && consoleResourceUri);
@@ -144,6 +152,7 @@ const app = createApp({
   ...(callbackEncryptionKeyring ? { callbackEncryptionKeyring } : {}),
   ...(humanInputTokenSecret ? { humanInputTokenSecret } : {}),
   ...(provenanceSigningSecret ? { provenanceSigningKey: { keyId: provenanceSigningKeyId, secret: provenanceSigningSecret } } : {}),
+  ...(agentHandoffHmacSecret ? { agentHandoffHmacSecret, agentHandoffKeyId } : {}),
   shutdownSignal: shutdownController.signal,
   onReady: (controls) => { drainCallbacks = controls.drainCallbacks; },
   onCallbackError: (error, context) => {

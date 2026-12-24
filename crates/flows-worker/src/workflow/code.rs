@@ -197,7 +197,7 @@ impl<W: State> Execution<'_, W> {
             .execute_activity(FlowActivities::sandbox_run, request, options)
             .await
             .map(Output::out)
-            .map_err(|e| step.activity_error(e))
+            .map_err(|e| step.activity_error(self.ctx, e))
     }
 }
 

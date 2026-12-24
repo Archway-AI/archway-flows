@@ -270,6 +270,7 @@ export function buildFlowsLlmsTxt(baseUrl: string): string {
     '- n8n Workflow Import: call MCP tool archway_flows_import_n8n (or CLI `archway-flows import-n8n <workflow.json>`) to convert an n8n export into a strictly validated archway.flows.definition.v1 draft without writing to the database.',
     `- Live Connect Discovery & Webhook Packs: GET ${origin}/v1/connect/tools and GET ${origin}/v1/webhook-providers.`,
     `- Content-Addressed Blobs & Runs: POST ${origin}/v1/blobs, GET ${origin}/v1/blobs/:digest, GET ${origin}/v1/runs.`,
+    `- Agent Handoffs: POST ${origin}/v1/agent-handoffs (or MCP tool archway_flows_handoff) starts a published flow with a signed archway.flows.agent-handoff.v1 envelope; reuse idempotencyKey to dedupe retries.`,
     '',
     '## Safety Invariants',
     '- Store third-party credentials in Archway Connect or env: references; never embed raw secrets in flow definitions, pinData, or tool arguments.',
@@ -499,6 +500,52 @@ export function buildFlowsOpenApiSpec(baseUrl: string): Record<string, unknown> 
             ...okJson('Provenance bundle'),
             '409': {
               description: 'Embedded child runs cannot be exported',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+          },
+        },
+      },
+      '/v1/agent-handoffs': {
+        post: {
+          tags: ['Agents'],
+          security: bearerSecurity,
+          summary: 'Hand work to a published flow as a signed agent handoff envelope and start it durably',
+          requestBody: jsonBody('Agent handoff request', {
+            type: 'object',
+            additionalProperties: false,
+            required: ['targetFlowSlug', 'senderAgent', 'correlationId', 'input'],
+            properties: {
+              targetFlowSlug: { type: 'string', pattern: '^[a-z][a-z0-9-]{1,62}$' },
+              senderAgent: { type: 'string', pattern: '^[a-z0-9][a-z0-9_.-]{1,62}$' },
+              responderAgent: { type: 'string', pattern: '^[a-z0-9][a-z0-9_.-]{1,62}$' },
+              correlationId: { type: 'string', pattern: '^[a-z0-9][a-z0-9_.-]{1,62}$' },
+              input: { type: 'object' },
+              expectedOutputSchema: { type: 'object' },
+              replyChannel: {
+                type: 'object',
+                additionalProperties: false,
+                required: ['kind'],
+                properties: {
+                  kind: { type: 'string', enum: ['flow_event', 'signed_webhook'] },
+                  eventName: { type: 'string' },
+                  url: { type: 'string' },
+                },
+              },
+              ttlSeconds: { type: 'integer', minimum: 30, maximum: 86400 },
+              idempotencyKey: { type: 'string', pattern: '^[A-Za-z0-9_.:-]{1,128}$' },
+            },
+          }),
+          responses: {
+            '200': {
+              description: 'Idempotent replay of an earlier handoff',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+            '201': {
+              description: 'Signed handoff envelope and the started run',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+            '503': {
+              description: 'Handoff signing is not configured',
               content: { 'application/json': { schema: { type: 'object' } } },
             },
           },

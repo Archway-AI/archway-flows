@@ -11,6 +11,7 @@ import {
 } from '@archwayai/flows-config';
 import type { FlowDefinition, FlowValidatorPort, FlowsConfigResources, ToolSchemaPinDescriptor } from '@archwayai/flows-config';
 import {
+  AgentCoordinationError,
   COPILOT_PROFILE_RE,
   TOP25_STARTER_TEMPLATES,
   McpControlPlaneError,
@@ -20,7 +21,10 @@ import {
   collectFlowDefinitionNodes,
   collectScopedFlowNodes,
   computeToolDigest,
+  createAgentHandoffEnvelope,
   createEstateExtensionRegistry,
+  hasUnsafeControlPlaneOutput,
+  verifyAgentHandoffEnvelope,
   deriveFlowToolAnnotations,
   exportTop25ConnectTools,
   flowToMcpToolDescriptor,
@@ -35,8 +39,11 @@ import {
   matchesJsonSchema,
   validateJsonSchema,
   verifyRunProvenanceBundle,
+  type AgentHandoffEnvelope,
   type ConnectorCategory,
   type ConsoleAuthSuccess,
+  type ControlPlaneHandoffArgs,
+  type ControlPlaneHandoffReplyChannel,
   type ControlPlaneMcpHandlers,
   type CopilotProvider,
   type ExtensionRegistry,
@@ -306,10 +313,13 @@ export interface ApiDependencies {
   readonly ingressResolver: (orgSlug: string) => { orgId: string; webhookSecret: string } | null | Promise<{ orgId: string; webhookSecret: string } | null>;
   readonly ledgerWebhookResolver?: (orgSlug: string) => { orgId: string; webhookSecret: string } | null | Promise<{ orgId: string; webhookSecret: string } | null>;
   readonly ingressRateLimiter?: TenantRateLimiter;
+  readonly controlPlaneRateLimiter?: TenantRateLimiter;
   readonly internalAuthSecret: string;
   readonly previousInternalAuthSecrets?: readonly string[];
   readonly callbackEncryptionKeyring?: CallbackKeyring;
   readonly provenanceSigningKey?: ProvenanceSigningKey;
+  readonly agentHandoffHmacSecret?: string;
+  readonly agentHandoffKeyId?: string;
   readonly humanInputTokenSecret?: string;
   readonly workflowStarter: WorkflowStarter;
   readonly validator?: FlowValidatorPort;
@@ -374,6 +384,17 @@ const AGENT_KV_MAX_KEYS_PER_ORG = 500;
 const AGENT_CALLBACK_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const AGENT_EVENT_NAME_RE = /^[a-z][a-z0-9_]{0,127}$/;
 const AGENT_EVENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$/;
+const AGENT_HANDOFF_AGENT_ID_RE = /^[a-z0-9][a-z0-9_.-]{1,62}$/;
+const AGENT_HANDOFF_IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+const AGENT_HANDOFF_MAX_BODY_BYTES = 512 * 1024;
+const AGENT_HANDOFF_DEFAULT_TTL_SEC = 3600;
+const AGENT_HANDOFF_MIN_TTL_SEC = 30;
+const AGENT_HANDOFF_MAX_TTL_SEC = 86_400;
+const AGENT_HANDOFF_MAX_HOPS = 4;
+const AGENT_HANDOFF_REQUEST_KEYS = new Set([
+  'targetFlowSlug', 'senderAgent', 'responderAgent', 'correlationId', 'input',
+  'expectedOutputSchema', 'replyChannel', 'ttlSeconds', 'idempotencyKey',
+]);
 const POLL_SCHEDULE_PREFIX = 'poll.';
 const LEGACY_POLL_ACTION_VERSION = 1;
 const POLL_ACTION_VERSION = 2;
@@ -934,6 +955,84 @@ async function collectOwnedOutboxScheduleIds(
     }
   }
   return owned;
+}
+function parseAgentHandoffRequest(body: unknown): { ok: true; value: ControlPlaneHandoffArgs } | { ok: false; error: string } {
+  if (!object(body) || Object.keys(body).some(key => !AGENT_HANDOFF_REQUEST_KEYS.has(key))) {
+    return { ok: false, error: 'invalid_handoff_request' };
+  }
+  const { targetFlowSlug, senderAgent, responderAgent, correlationId, input, expectedOutputSchema, replyChannel, ttlSeconds, idempotencyKey } = body;
+  if (typeof targetFlowSlug !== 'string') return { ok: false, error: 'invalid_target_flow_slug' };
+  if (typeof senderAgent !== 'string') return { ok: false, error: 'invalid_sender_agent' };
+  if (responderAgent !== undefined && typeof responderAgent !== 'string') return { ok: false, error: 'invalid_responder_agent' };
+  if (typeof correlationId !== 'string') return { ok: false, error: 'invalid_correlation_id' };
+  if (!object(input)) return { ok: false, error: 'invalid_input' };
+  if (expectedOutputSchema !== undefined && !object(expectedOutputSchema)) return { ok: false, error: 'invalid_expected_output_schema' };
+  if (ttlSeconds !== undefined && (typeof ttlSeconds !== 'number' || !Number.isSafeInteger(ttlSeconds))) return { ok: false, error: 'invalid_ttl_seconds' };
+  if (idempotencyKey !== undefined && typeof idempotencyKey !== 'string') return { ok: false, error: 'invalid_idempotency_key' };
+  let channel: ControlPlaneHandoffReplyChannel | undefined;
+  if (replyChannel !== undefined) {
+    if (!object(replyChannel)) return { ok: false, error: 'invalid_reply_channel' };
+    const keys = Object.keys(replyChannel).sort().join(',');
+    if (replyChannel.kind === 'flow_event' && keys === 'eventName,kind' && typeof replyChannel.eventName === 'string') {
+      channel = { kind: 'flow_event', eventName: replyChannel.eventName };
+    } else if (replyChannel.kind === 'signed_webhook' && keys === 'kind,url' && typeof replyChannel.url === 'string') {
+      channel = { kind: 'signed_webhook', url: replyChannel.url };
+    } else {
+      return { ok: false, error: 'invalid_reply_channel' };
+    }
+  }
+  const value: ControlPlaneHandoffArgs = {
+    targetFlowSlug,
+    senderAgent,
+    ...(typeof responderAgent === 'string' ? { responderAgent } : {}),
+    correlationId,
+    input,
+    ...(object(expectedOutputSchema) ? { expectedOutputSchema } : {}),
+    ...(channel ? { replyChannel: channel } : {}),
+    ...(typeof ttlSeconds === 'number' ? { ttlSeconds } : {}),
+    ...(typeof idempotencyKey === 'string' ? { idempotencyKey } : {}),
+  };
+  return { ok: true, value };
+}
+function agentHandoffArgsFormatError(args: ControlPlaneHandoffArgs): string | null {
+  if (typeof args.targetFlowSlug !== 'string' || !slugPattern.test(args.targetFlowSlug)) return 'invalid_target_flow_slug';
+  if (typeof args.senderAgent !== 'string' || !AGENT_HANDOFF_AGENT_ID_RE.test(args.senderAgent)) return 'invalid_sender_agent';
+  if (args.responderAgent !== undefined && (typeof args.responderAgent !== 'string' || !AGENT_HANDOFF_AGENT_ID_RE.test(args.responderAgent))) {
+    return 'invalid_responder_agent';
+  }
+  if (typeof args.correlationId !== 'string' || !AGENT_HANDOFF_AGENT_ID_RE.test(args.correlationId)) return 'invalid_correlation_id';
+  if (!object(args.input)) return 'invalid_input';
+  if (args.expectedOutputSchema !== undefined && !object(args.expectedOutputSchema)) return 'invalid_expected_output_schema';
+  if (args.idempotencyKey !== undefined && (typeof args.idempotencyKey !== 'string' || !AGENT_HANDOFF_IDEMPOTENCY_KEY_RE.test(args.idempotencyKey))) {
+    return 'invalid_idempotency_key';
+  }
+  const channel: unknown = args.replyChannel;
+  if (channel === undefined) return null;
+  if (!object(channel)) return 'invalid_reply_channel';
+  const keys = Object.keys(channel).sort().join(',');
+  if (channel.kind === 'flow_event') {
+    return keys === 'eventName,kind' && typeof channel.eventName === 'string' && AGENT_EVENT_NAME_RE.test(channel.eventName)
+      ? null
+      : 'invalid_reply_channel';
+  }
+  if (channel.kind === 'signed_webhook') {
+    return keys === 'kind,url' && typeof channel.url === 'string' && channel.url.length >= 12 && channel.url.length <= 512
+      ? null
+      : 'invalid_reply_channel';
+  }
+  return 'invalid_reply_channel';
+}
+function agentHandoffErrorStatus(error: McpControlPlaneError): 400 | 403 | 404 | 409 | 413 | 422 | 429 | 500 | 503 {
+  if (error.kind === 'forbidden') return 403;
+  if (error.kind === 'invalid_params') {
+    if (error.message === 'payload_too_large') return 413;
+    return error.message.startsWith('callback_') ? 422 : 400;
+  }
+  if (error.message === 'handoff_signing_unconfigured' || error.message.startsWith('workflow_start_')) return 503;
+  if (error.message === 'not_found') return 404;
+  if (error.message === 'rate_limited') return 429;
+  if (['flow_not_active', 'trigger_not_supported', 'trigger_disabled', 'conflicting_event_identity', 'idempotency_key_reused'].includes(error.message)) return 409;
+  return 500;
 }
 async function jsonBody(request: Request): Promise<unknown> { try { return await request.json(); } catch { return null; } }
 function unauthorized() { return new Response(JSON.stringify({ ok: false, error: 'unauthorized' }), { status: 401, headers: { 'content-type': 'application/json' } }); }
@@ -1545,12 +1644,15 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   const defaultStreamLimiter = new TenantRateLimiter({ capacity: 60, refillPerSec: 1 });
   const defaultPublicIngressLimiter = new TenantRateLimiter({ capacity: 60, refillPerSec: 1 });
   const defaultPreAuthLimiter = new TenantRateLimiter({ capacity: 120, refillPerSec: 2 });
+  const defaultControlPlaneLimiter = new TenantRateLimiter({ capacity: 60, refillPerSec: 1 });
   const activeSyncIngressByOrg = new Map<string, number>();
-  const rateLimit = (routeClass: 'connections' | 'webhook' | 'form' | 'chat' | 'human_input' | 'preauth' | 'ledger' | 'mcp' | 'stream' | 'copilot' | 'connect_discovery_ui' | 'connect_discovery_val' | 'blobs' | 'test_step', key: string): Response | null => {
+  const rateLimit = (routeClass: 'connections' | 'trigger' | 'webhook' | 'form' | 'chat' | 'human_input' | 'preauth' | 'ledger' | 'mcp' | 'stream' | 'copilot' | 'connect_discovery_ui' | 'connect_discovery_val' | 'blobs' | 'test_step', key: string): Response | null => {
     const limiter =
       routeClass === 'preauth'
         ? (deps.ingressRateLimiter ?? defaultPreAuthLimiter)
-        : deps.ingressRateLimiter ??
+        : routeClass === 'trigger'
+          ? (deps.controlPlaneRateLimiter ?? defaultControlPlaneLimiter)
+          : deps.ingressRateLimiter ??
           (routeClass === 'copilot'
             ? defaultCopilotLimiter
             : routeClass === 'connect_discovery_ui'
@@ -2695,6 +2797,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   const copilotLimit = limited(256 * 1024);
   const blobLimit = limited(7 * 1024 * 1024);
   const v1Limit = limited(4 * 1024 * 1024);
+  const agentHandoffBodyLimit = limited(AGENT_HANDOFF_MAX_BODY_BYTES);
   const blobStore: BlobStorePort | null = deps.blobStore ?? null;
   app.use('/v1/ingress/*', ingressLimit);
   app.use('/v1/copilot/*', copilotLimit);
@@ -2705,7 +2808,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     c.req.path.startsWith('/v1/copilot/') ||
     c.req.path === '/v1/blobs'
       ? next()
-      : v1Limit(c, next),
+      : c.req.path === '/v1/agent-handoffs'
+        ? agentHandoffBodyLimit(c, next)
+        : v1Limit(c, next),
   );
   app.get('/healthz', (c) => c.json({ ok: true, status: 'ok' }));
   app.get('/readyz', async (c) => {
@@ -4105,7 +4210,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       }
     };
 
-    return {
+    const handlers: ControlPlaneMcpHandlers = {
       auth,
       async listFlows(orgId, args) {
         if (orgId !== identity.orgId) throw new McpControlPlaneError('forbidden', 'Forbidden');
@@ -5740,7 +5845,183 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         }
         return { ok: true, op: 'delete', id: deleted.id, deleted: true };
       },
+      async handoff(orgId, args, callerAuth) {
+        const actorRole = identity.orgRole;
+        if (orgId !== identity.orgId || callerAuth.orgId !== identity.orgId || !canAuthor(identity) || actorRole === undefined) {
+          throw new McpControlPlaneError('forbidden', 'Forbidden');
+        }
+        const throttled = rateLimit('trigger', identity.orgId);
+        if (throttled) {
+          rateLimitRef.response = throttled;
+          throw new McpControlPlaneError('tool_error', 'rate_limited');
+        }
+        const formatError = agentHandoffArgsFormatError(args);
+        if (formatError !== null) throw new McpControlPlaneError('invalid_params', formatError);
+        const hmacSecret = deps.agentHandoffHmacSecret;
+        if (!hmacSecret) throw new McpControlPlaneError('tool_error', 'handoff_signing_unconfigured');
+        if (Buffer.byteLength(JSON.stringify(args), 'utf8') > AGENT_HANDOFF_MAX_BODY_BYTES) {
+          throw new McpControlPlaneError('invalid_params', 'payload_too_large');
+        }
+        if (scanRawSecrets(args).length > 0 || containsMintedFlowsCredential(args)) {
+          throw new McpControlPlaneError('invalid_params', 'raw_secrets_forbidden');
+        }
+        if (args.responderAgent !== undefined && args.responderAgent === args.senderAgent) {
+          throw new McpControlPlaneError('invalid_params', 'handoff_cycle_detected');
+        }
+        const ttlSeconds = args.ttlSeconds ?? AGENT_HANDOFF_DEFAULT_TTL_SEC;
+        if (!Number.isSafeInteger(ttlSeconds) || ttlSeconds < AGENT_HANDOFF_MIN_TTL_SEC || ttlSeconds > AGENT_HANDOFF_MAX_TTL_SEC) {
+          throw new McpControlPlaneError('invalid_params', 'invalid_ttl_seconds');
+        }
+        let webhookTarget: string | null = null;
+        let replyHost: string | null = null;
+        if (args.replyChannel?.kind === 'signed_webhook') {
+          const validatedUrl = parseAndValidateCallbackUrl(args.replyChannel.url);
+          if (!validatedUrl.ok) throw new McpControlPlaneError('invalid_params', validatedUrl.error);
+          try {
+            await resolveAndAssertPublicAddresses(validatedUrl.hostname, deps.callbackDnsLookup);
+          } catch (error) {
+            const reason = error instanceof Error && error.message.startsWith('callback_') ? error.message : 'callback_host_forbidden';
+            throw new McpControlPlaneError('invalid_params', reason);
+          }
+          webhookTarget = validatedUrl.url.toString();
+          replyHost = validatedUrl.url.host;
+        }
+        const requestFingerprint = sha256Hex(canonicalizeJson({
+          senderAgent: args.senderAgent,
+          responderAgent: args.responderAgent ?? null,
+          targetFlowSlug: args.targetFlowSlug,
+          correlationId: args.correlationId,
+          input: args.input,
+          expectedOutputSchema: args.expectedOutputSchema ?? null,
+          replyChannel: args.replyChannel ?? null,
+          ttlSeconds: args.ttlSeconds ?? null,
+        }));
+        const handoffId = args.idempotencyKey === undefined
+          ? `ho-${randomUUID().replace(/-/g, '')}`
+          : `ho-${sha256Hex(canonicalizeJson(['archway.flows.agent-handoff.id.v1', identity.orgId, args.senderAgent, args.targetFlowSlug, args.idempotencyKey])).slice(0, 40)}`;
+        const nowMs = deps.nowSec ? deps.nowSec() * 1000 : Date.now();
+        const deadlineIso = new Date(nowMs + ttlSeconds * 1000).toISOString();
+        const replyChannel = webhookTarget !== null
+          ? { kind: 'signed_webhook' as const, target: webhookTarget, expiresAt: deadlineIso }
+          : args.replyChannel?.kind === 'flow_event'
+            ? { kind: 'kv_mailbox' as const, target: `flow_event:${args.replyChannel.eventName}`, expiresAt: deadlineIso }
+            : { kind: 'kv_mailbox' as const, target: `handoff:${handoffId}`, expiresAt: deadlineIso };
+        let handoff: AgentHandoffEnvelope;
+        try {
+          handoff = createAgentHandoffEnvelope(
+            {
+              handoffId,
+              correlationId: args.correlationId,
+              orgId: identity.orgId,
+              sourceAgent: { id: args.senderAgent, kind: 'agent' },
+              targetFlowSlug: args.targetFlowSlug,
+              replyChannel,
+              input: args.input,
+              ...(args.expectedOutputSchema === undefined ? {} : { expectedOutputSchema: args.expectedOutputSchema }),
+              deadlineIso,
+              maxHops: AGENT_HANDOFF_MAX_HOPS,
+            },
+            { hmacSecret },
+          );
+        } catch (error) {
+          if (!(error instanceof AgentCoordinationError)) throw error;
+          if (error.code === 'SIGNING_SECRET_INVALID') throw new McpControlPlaneError('tool_error', 'handoff_signing_unconfigured');
+          throw new McpControlPlaneError('invalid_params', error.code === 'RAW_SECRET_FORBIDDEN' ? 'raw_secrets_forbidden' : error.code.toLowerCase());
+        }
+        const started = await handlers.triggerRun(
+          identity.orgId,
+          {
+            slug: args.targetFlowSlug,
+            payload: {
+              handoff,
+              handoffRequestFingerprint: requestFingerprint,
+              ...(args.responderAgent === undefined ? {} : { responderAgent: args.responderAgent }),
+            },
+            mode: 'async',
+            idempotencyKey: `handoff:${handoffId}`,
+          },
+          callerAuth,
+        );
+        const runRecordId = typeof started.runRecordId === 'string' ? started.runRecordId : String(started.runId);
+        if (started.ok === false) {
+          throw new McpControlPlaneError('tool_error', 'workflow_start_failed', {
+            runRecordId,
+            ...(typeof started.status === 'string' ? { status: started.status } : {}),
+          });
+        }
+        const deduplicated = started.deduplicated === true;
+        let effective: Record<string, unknown> = { ...handoff };
+        if (deduplicated) {
+          const stored = await withOrgTx(deps.pool, identity.orgId, client =>
+            client.query<{ trigger_payload_json: unknown }>(
+              'SELECT trigger_payload_json FROM fl_runs WHERE id=$1 AND org_id=$2',
+              [runRecordId, identity.orgId],
+            ),
+          );
+          const payloadJson = stored.rows[0]?.trigger_payload_json;
+          const container = !object(payloadJson)
+            ? null
+            : object(payloadJson.handoff)
+              ? payloadJson
+              : object(payloadJson.arguments) && object(payloadJson.arguments.handoff)
+                ? payloadJson.arguments
+                : null;
+          const storedHandoff = container ? container.handoff : null;
+          const storedFingerprint = container ? container.handoffRequestFingerprint : null;
+          const verified = verifyAgentHandoffEnvelope(storedHandoff, { hmacSecret, now: new Date(nowMs).toISOString() });
+          if (
+            !verified.ok ||
+            verified.envelope.handoffId !== handoffId ||
+            verified.envelope.orgId !== identity.orgId ||
+            verified.envelope.targetFlowSlug !== args.targetFlowSlug ||
+            typeof storedFingerprint !== 'string' ||
+            storedFingerprint !== requestFingerprint
+          ) {
+            throw new McpControlPlaneError('tool_error', 'idempotency_key_reused');
+          }
+          effective = { ...verified.envelope };
+        }
+        const result: Record<string, unknown> = {
+          ok: true,
+          deduplicated,
+          handoff: effective,
+          signingKeyId: deps.agentHandoffKeyId ?? 'default',
+          runId: started.runId,
+          runRecordId,
+          workflowId: started.workflowId,
+          status: started.status,
+        };
+        if (hasUnsafeControlPlaneOutput('archway_flows_handoff', result)) {
+          throw new McpControlPlaneError('tool_error', 'output_rejected');
+        }
+        if (!deduplicated) {
+          await withOrgTx(deps.pool, identity.orgId, client =>
+            recordAuditEvent(client, {
+              orgId: identity.orgId,
+              actorId: identity.actorId,
+              actorRole,
+              action: 'agent_handoff.dispatched',
+              resourceType: 'run',
+              resourceId: runRecordId,
+              summary: `Dispatched agent handoff to ${args.targetFlowSlug}`,
+              metadata: {
+                handoff_id: handoff.handoffId,
+                correlation_id: handoff.correlationId,
+                target_flow_slug: args.targetFlowSlug,
+                envelope_digest: handoff.envelopeDigest,
+                sender_agent: args.senderAgent,
+                reply_channel_kind: handoff.replyChannel.kind,
+                reply_host: replyHost,
+                signing_key_id: deps.agentHandoffKeyId ?? 'default',
+                has_idempotency_key: args.idempotencyKey !== undefined,
+              },
+            }),
+          );
+        }
+        return result;
+      },
     };
+    return handlers;
   };
 
   app.post('/v1/mcp', async (c) => {
@@ -5799,6 +6080,31 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (rateLimitRef.response) return rateLimitRef.response;
     if (rpcResponse === null) return new Response(null, { status: 202 });
     return c.json(rpcResponse, 200);
+  });
+  app.post('/v1/agent-handoffs', async (c) => {
+    const identity = c.get('identity');
+    if (!canAuthor(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
+    const auth = verifiedConsoleAuth(identity);
+    if (!auth) return c.json({ ok: false, error: 'forbidden' }, 403);
+    const text = await c.req.text();
+    let body: unknown;
+    try { body = JSON.parse(text); } catch { return invalid('Invalid JSON'); }
+    const parsed = parseAgentHandoffRequest(body);
+    if (!parsed.ok) return c.json({ ok: false, error: parsed.error }, 400);
+    const quotaRef: { error: QuotaExceededError | null; extra?: Record<string, unknown> } = { error: null };
+    const rateLimitRef: { response: Response | null } = { response: null };
+    const handlers = createControlPlaneMcpHandlers(identity, auth, c.req.header('authorization'), quotaRef, rateLimitRef, c.req.raw.signal);
+    try {
+      const result = await handlers.handoff!(identity.orgId, parsed.value, auth);
+      return c.json(result, result.deduplicated === true ? 200 : 201);
+    } catch (error) {
+      if (rateLimitRef.response) return rateLimitRef.response;
+      if (quotaRef.error) return quotaExceededResponse(quotaRef.error, quotaRef.extra ? { extra: quotaRef.extra } : undefined);
+      if (error instanceof QuotaExceededError) return quotaExceededResponse(error);
+      if (!(error instanceof McpControlPlaneError)) throw error;
+      const details = error.details && scanRawSecrets(error.details).length === 0 ? error.details : {};
+      return c.json({ ...details, ok: false, error: error.message }, agentHandoffErrorStatus(error));
+    }
   });
   app.get('/v1/flows', async (c) => {
     const result = await withOrgTx(deps.pool, c.get('identity').orgId, (client) =>
