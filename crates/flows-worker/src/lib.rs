@@ -19,6 +19,7 @@ pub mod connect;
 pub mod control_plane;
 pub mod ledger;
 pub mod limits;
+pub mod outbound;
 pub mod secrets;
 pub mod shadow;
 pub mod workflow;

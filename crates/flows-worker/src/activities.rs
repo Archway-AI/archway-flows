@@ -30,6 +30,11 @@ use crate::{
 mod agent;
 mod cli;
 mod data;
+mod files;
+mod formats;
+mod llm;
+#[cfg(test)]
+mod outbound_testkit;
 mod poll;
 mod request;
 mod sandbox;
@@ -51,6 +56,8 @@ pub use data::{
 };
 pub(crate) use data::{combine_batches, data_code};
 use data::{data_error, hydrate};
+pub use files::FileTransformInput;
+pub use llm::{LlmCompleteInput, LlmCompleteResult, LlmProvider, LlmSpec, LlmUsage};
 pub use poll::{PollTickInput, PollTickOutput};
 pub use request::HttpInput;
 pub use sandbox::SandboxRunInput;
@@ -67,6 +74,7 @@ pub struct WorkerServices {
     pub http_client: HttpClient,
     pub dev_secret_bindings:
         std::collections::BTreeMap<(String, String), crate::secrets::BoundSecret>,
+    pub outbound: crate::outbound::OutboundHttp,
     pub sandbox: flows_sandbox::WasmSandbox,
     pub agent_executor: Option<Arc<dyn AgentExecutor>>,
     pub tenant_limiter: TenantConcurrencyLimiter,
@@ -93,6 +101,7 @@ impl Default for WorkerServices {
             http_client: HttpClient::new(HttpClientConfig::default())
                 .expect("valid default HttpClientConfig"),
             dev_secret_bindings: Default::default(),
+            outbound: Default::default(),
             shadow_sink: None,
         }
     }
@@ -106,6 +115,7 @@ pub struct FlowActivities {
     pub blob_threshold_bytes: usize,
     pub dedupe_store: Arc<dyn DedupeStore>,
     pub http_client: HttpClient,
+    pub outbound: crate::outbound::OutboundHttp,
     pub sandbox: flows_sandbox::WasmSandbox,
     pub agent_executor: Option<Arc<dyn AgentExecutor>>,
     pub tenant_limiter: TenantConcurrencyLimiter,
@@ -662,6 +672,7 @@ impl FlowActivities {
             blob_threshold_bytes: services.blob_threshold_bytes,
             dedupe_store: services.dedupe_store.clone(),
             http_client: services.http_client.clone(),
+            outbound: services.outbound.clone(),
             sandbox: services.sandbox.clone(),
             agent_executor: services.agent_executor.clone(),
             tenant_limiter: services.tenant_limiter.clone(),
@@ -722,6 +733,32 @@ impl FlowActivities {
         };
         self.run_agent_until_cancelled(req, ctx.cancelled(), heartbeat)
             .await
+    }
+
+    #[activity(name = "llm.complete")]
+    pub async fn llm_complete(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        input: llm::LlmCompleteInput,
+    ) -> Result<llm::LlmCompleteResult, ActivityError> {
+        tokio::select! {
+            biased;
+            _ = ctx.cancelled() => Err(ActivityError::cancelled()),
+            result = self.complete_llm(input) => result,
+        }
+    }
+
+    #[activity(name = "file.transform")]
+    pub async fn file_transform(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        input: files::FileTransformInput,
+    ) -> Result<Value, ActivityError> {
+        tokio::select! {
+            biased;
+            _ = ctx.cancelled() => Err(ActivityError::cancelled()),
+            result = self.transform_file(input) => result,
+        }
     }
 
     #[activity(name = "sandbox.run")]

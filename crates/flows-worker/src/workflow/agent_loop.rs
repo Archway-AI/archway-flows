@@ -321,6 +321,9 @@ impl<W: State> Execution<'_, W> {
         data: &Value,
         step: &mut Step<'_>,
     ) -> StepResult<Output> {
+        if config.contains_key("llm") && self.ctx.patched(super::WAVE4_RUNTIME_V1_PATCH) {
+            return self.native_llm(node, data, step).await;
+        }
         let info = self.ctx.info();
         let invocation = Invocation {
             workflow_id: info.workflow_id(),
@@ -980,7 +983,9 @@ mod tests {
                 "trigger":{"type":"manual","id":"start"},"nodes":[spec],
                 "edges":[{"from":"start","port":"out","to":"triage"}]
             });
-            input.take_definition(true, true, true, false).map(|_| ())
+            input
+                .take_definition(true, true, true, false, false)
+                .map(|_| ())
         };
         assert_eq!(load(json!({})), Ok(()));
         for changes in [

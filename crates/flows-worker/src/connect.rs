@@ -29,7 +29,9 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 
+mod bindings;
 mod http;
+pub use bindings::{ConnectBindingStore, DEFAULT_BINDING_TTL, MAX_CACHED_ORGS};
 use http::PooledConnectHttp;
 
 const MAX_SESSIONS: usize = 128;
@@ -125,6 +127,7 @@ impl fmt::Debug for ConnectEndpoint {
 pub struct ConnectEndpointResolver {
     bindings: BTreeMap<(String, String), ConnectEndpoint>,
     default_fallback: Option<ConnectEndpoint>,
+    dynamic: Option<Arc<ConnectBindingStore>>,
 }
 
 impl ConnectEndpointResolver {
@@ -136,7 +139,19 @@ impl ConnectEndpointResolver {
         Self {
             bindings,
             default_fallback: None,
+            dynamic: None,
         }
+    }
+
+    pub fn with_dynamic_bindings(mut self, store: Arc<ConnectBindingStore>) -> Self {
+        self.dynamic = Some(store);
+        self
+    }
+
+    pub fn invalidate_org(&self, org_id: &str) -> bool {
+        self.dynamic
+            .as_ref()
+            .is_some_and(|store| store.invalidate(org_id))
     }
 
     pub fn single_tenant_dev(endpoint: ConnectEndpoint) -> Self {
@@ -166,11 +181,7 @@ impl ConnectEndpointResolver {
             .insert((org_id.into(), profile_slug.into()), endpoint);
     }
 
-    pub fn resolve(
-        &self,
-        org_id: &str,
-        profile_slug: &str,
-    ) -> Result<&ConnectEndpoint, ConnectError> {
+    fn validate_names(org_id: &str, profile_slug: &str) -> Result<(), ConnectError> {
         if !(1..=128).contains(&org_id.len())
             || !org_id
                 .bytes()
@@ -183,10 +194,48 @@ impl ConnectEndpointResolver {
         {
             return Err(ConnectError::InvalidArgs);
         }
+        Ok(())
+    }
+
+    fn usable(endpoint: &ConnectEndpoint) -> bool {
+        !endpoint.url.trim().is_empty() && !endpoint.bearer.trim().is_empty()
+    }
+
+    pub fn resolve(
+        &self,
+        org_id: &str,
+        profile_slug: &str,
+    ) -> Result<&ConnectEndpoint, ConnectError> {
+        Self::validate_names(org_id, profile_slug)?;
         self.bindings
             .get(&(org_id.to_owned(), profile_slug.to_owned()))
             .or(self.default_fallback.as_ref())
-            .filter(|e| !e.url.trim().is_empty() && !e.bearer.trim().is_empty())
+            .filter(|e| Self::usable(e))
+            .ok_or(ConnectError::ProfileUnconfigured)
+    }
+
+    pub async fn resolve_endpoint(
+        &self,
+        org_id: &str,
+        profile_slug: &str,
+    ) -> Result<ConnectEndpoint, ConnectError> {
+        Self::validate_names(org_id, profile_slug)?;
+        if let Some(endpoint) = self
+            .bindings
+            .get(&(org_id.to_owned(), profile_slug.to_owned()))
+            .filter(|e| Self::usable(e))
+        {
+            return Ok(endpoint.clone());
+        }
+        if let Some(store) = &self.dynamic
+            && let Some(endpoint) = store.resolve(org_id, profile_slug).await?
+        {
+            return Ok(endpoint);
+        }
+        self.default_fallback
+            .as_ref()
+            .filter(|e| Self::usable(e))
+            .cloned()
             .ok_or(ConnectError::ProfileUnconfigured)
     }
 }
@@ -374,7 +423,10 @@ impl ConnectClient {
         org_id: &str,
         connect_profile_slug: &str,
     ) -> Result<ConnectToolDiscovery, ConnectError> {
-        let endpoint = self.resolver.resolve(org_id, connect_profile_slug)?;
+        let endpoint = self
+            .resolver
+            .resolve_endpoint(org_id, connect_profile_slug)
+            .await?;
         let http = self.http.as_ref().ok_or(ConnectError::Transport)?;
         let route = SessionKey {
             org: org_id.into(),
@@ -680,7 +732,10 @@ impl ConnectClient {
         args: Value,
         mode: CallMode<'_>,
     ) -> Result<PreparedCall, ConnectError> {
-        let endpoint = self.resolver.resolve(org_id, connect_profile_slug)?;
+        let endpoint = self
+            .resolver
+            .resolve_endpoint(org_id, connect_profile_slug)
+            .await?;
         let Value::Object(args) = args else {
             return Err(ConnectError::InvalidArgs);
         };

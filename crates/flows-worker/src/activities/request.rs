@@ -45,7 +45,7 @@ pub struct HttpInput {
     pub step_id: Option<String>,
 }
 
-fn http_error(error: HttpError) -> ActivityError {
+pub(super) fn http_error(error: HttpError) -> ActivityError {
     if error == HttpError::ConnectSecretBrokerUnsupported {
         return failure_with_message(error.code(), error.to_string(), true);
     }
