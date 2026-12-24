@@ -62,8 +62,10 @@ import {
   testBindingFlow,
 } from '../wave5b-controllers';
 import {
+  createAttemptTracker,
   ensureCsrfToken,
   extractChatReply,
+  buildSubmission,
   normalizeFormMeta,
   parseInline,
   parseSafeMarkdown,
@@ -142,13 +144,20 @@ describe('Wave 5B cron builder', () => {
     expect(iso(nextRuns('0 9 * * *', 'Asia/Kolkata', 2, FROM))).toEqual(['2026-12-25T03:30:00.000Z', '2026-12-26T03:30:00.000Z']);
   });
 
-  it('uses day-of-month OR day-of-week when both are restricted', () => {
-    expect(iso(nextRuns('0 0 1 * 1', 'UTC', 4, FROM))).toEqual([
-      '2026-12-28T00:00:00.000Z',
-      '2027-01-01T00:00:00.000Z',
-      '2027-01-04T00:00:00.000Z',
-      '2027-01-11T00:00:00.000Z',
+  it('requires both day-of-month and day-of-week when both are restricted', () => {
+    expect(iso(nextRuns('0 0 1,15 * 1', 'UTC', 4, FROM))).toEqual([
+      '2027-02-01T00:00:00.000Z',
+      '2027-02-15T00:00:00.000Z',
+      '2027-03-01T00:00:00.000Z',
+      '2027-03-15T00:00:00.000Z',
     ]);
+  });
+
+  it('emits both instants of a repeated fall-back hour and documents it', () => {
+    const runs = nextRuns('30 1 * * *', 'America/New_York', 3, new Date('2026-10-31T12:00:00Z'));
+    expect(iso(runs)).toEqual(['2026-11-01T05:30:00.000Z', '2026-11-01T06:30:00.000Z', '2026-11-02T06:30:00.000Z']);
+    expect(DST_NOTE).toContain('skipped');
+    expect(DST_NOTE).toContain('twice');
   });
 
   it('skips nonexistent DST wall times and honors offset changes', () => {
@@ -223,7 +232,8 @@ describe('Wave 5B cron builder', () => {
     expect(parseCron('0 0 30 2 *').ok).toBe(false);
     expect(parseCron('0 0 31 4,6,9,11 *').ok).toBe(false);
     expect(parseCron('0 0 29 2 *').ok).toBe(true);
-    expect(parseCron('0 0 31 2 1').ok).toBe(true);
+    expect(parseCron('0 0 31 2 1')).toEqual({ ok: false, error: 'This schedule never runs: no selected month has the requested day' });
+    expect(nextRuns('0 0 31 2 1', 'UTC', 3, FROM)).toEqual([]);
     expect(parseCron('0 0 * * 7/2')).toEqual({ ok: false, error: 'day-of-week field matches no values' });
     expect(nextRuns('0 0 31 2 *', 'UTC', 3, FROM)).toEqual([]);
   });
@@ -321,7 +331,7 @@ describe('Wave 5B hosted form runner', () => {
   it('blocks invalid submissions and posts { fields, submissionId } with typed values and a CSRF header', async () => {
     const api = fakeFetch(() => ({ json: { ok: true, accepted: true } }));
     const client = createWave5bClient({ fetch: api.fetch, csrfToken: () => 'a'.repeat(32) });
-    const invalid = await submitFormFlow(client, 'tok_abcdefgh', meta.fields, { name: '', email: 'x', agree: false });
+    const invalid = await submitFormFlow(client, 'tok_abcdefgh', meta.fields, { name: '', email: 'x', agree: false }, 'sub-1');
     expect(invalid.ok).toBe(false);
     expect(api.calls).toHaveLength(0);
     const valid = await submitFormFlow(client, 'tok_abcdefgh', meta.fields, {
@@ -332,21 +342,40 @@ describe('Wave 5B hosted form runner', () => {
       bio: '',
       plan: 'free',
       agree: false,
-    });
+    }, 'sub-fixed-1');
     expect(valid).toEqual({ ok: true, duplicate: false });
     const call = api.calls[0]!;
     expect(call).toMatchObject({ url: '/api/public/forms/tok_abcdefgh', method: 'POST', headers: { 'X-CSRF-Token': 'a'.repeat(32) } });
     const body = call.body as { fields: Record<string, unknown>; submissionId: string };
     expect(Object.keys(body).sort()).toEqual(['fields', 'submissionId']);
-    expect(body.submissionId).toMatch(UUID);
+    expect(body.submissionId).toBe('sub-fixed-1');
     expect(body.fields).toEqual({ name: 'Ada', email: 'ada@example.com', age: 36, score: 2.5, plan: 'free', agree: false });
     expect(typeof body.fields.age).toBe('number');
     expect(typeof body.fields.agree).toBe('boolean');
   });
 
+  it('reuses one submissionId across transient retries and rotates it on edit or success', async () => {
+    let n = 0;
+    const tracker = createAttemptTracker(() => `sub-${(n += 1)}`);
+    const statuses = [503, 504, 200];
+    const api = fakeFetch(() => ({ status: statuses.shift() ?? 200, json: { ok: true } }));
+    const client = createWave5bClient({ fetch: api.fetch });
+    const values = { name: 'Ada', email: 'ada@example.com', agree: true };
+    const send = (v: typeof values) => submitFormFlow(client, 'tok_abcdefgh', meta.fields, v, tracker.idFor(JSON.stringify(buildSubmission(meta.fields, v))));
+    expect((await send(values)).ok).toBe(false);
+    expect((await send(values)).ok).toBe(false);
+    expect((await send(values)).ok).toBe(true);
+    const ids = api.calls.map(call => (call.body as { submissionId: string }).submissionId);
+    expect(ids).toEqual(['sub-1', 'sub-1', 'sub-1']);
+    tracker.settle();
+    expect(tracker.idFor('next')).toBe('sub-2');
+    expect(tracker.idFor('edited')).toBe('sub-3');
+    expect(tracker.idFor('edited')).toBe('sub-3');
+  });
+
   it('treats a duplicate submission as success', async () => {
     const api = fakeFetch(() => ({ json: { ok: true, duplicate: true } }));
-    const outcome = await submitFormFlow(createWave5bClient({ fetch: api.fetch }), 'tok_abcdefgh', meta.fields, { name: 'Ada', email: 'ada@example.com', agree: true });
+    const outcome = await submitFormFlow(createWave5bClient({ fetch: api.fetch }), 'tok_abcdefgh', meta.fields, { name: 'Ada', email: 'ada@example.com', agree: true }, 'sub-2');
     expect(outcome).toEqual({ ok: true, duplicate: true });
   });
 
@@ -356,7 +385,7 @@ describe('Wave 5B hosted form runner', () => {
       name: 'Ada',
       email: 'ada@example.com',
       agree: true,
-    });
+    }, 'sub-3');
     expect(outcome.ok).toBe(false);
     if (!outcome.ok) {
       expect(outcome.message).toBe('Something went wrong. Please try again.');
@@ -607,6 +636,37 @@ describe('Wave 5B public ingress proxy route', () => {
     expect((await get('forms', 'tok_otherone', noisy)).status).toBe(200);
   });
 
+  it('caps one client address across rotating tokens and forwards the validated address upstream', async () => {
+    process.env.ARCHWAY_FLOWS_API_URL = 'https://flows.example.test';
+    const forwarded: Array<{ xff: string | null; real: string | null }> = [];
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      forwarded.push({ xff: headers.get('x-forwarded-for'), real: headers.get('x-real-ip') });
+      return new Response(JSON.stringify({ ...API_FORM_META }), { status: 200 });
+    }) as typeof fetch;
+    const rotating = '203.0.113.77';
+    const statuses: number[] = [];
+    for (let i = 0; i < 125; i += 1) statuses.push((await get('forms', `tok_rotate${String(i).padStart(4, '0')}`, rotating)).status);
+    expect(statuses.slice(0, 120).every(status => status === 200)).toBe(true);
+    expect(statuses.slice(120).every(status => status === 429)).toBe(true);
+    expect(forwarded).toHaveLength(120);
+    expect(forwarded[0]).toEqual({ xff: rotating, real: rotating });
+    expect((await get('forms', 'tok_rotate9999', nextIp())).status).toBe(200);
+    expect(forwarded.at(-1)).toEqual({ xff: expect.stringMatching(/^198\.51\.100\./), real: expect.stringMatching(/^198\.51\.100\./) });
+  });
+
+  it('does not forward an unparseable client address', async () => {
+    process.env.ARCHWAY_FLOWS_API_URL = 'https://flows.example.test';
+    let seen: Headers | undefined;
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      seen = new Headers(init?.headers);
+      return new Response(JSON.stringify({ ...API_FORM_META }), { status: 200 });
+    }) as typeof fetch;
+    expect((await get('forms', 'tok_badaddr01', 'not-an-ip')).status).toBe(200);
+    expect(seen?.get('x-forwarded-for')).toBeNull();
+    expect(seen?.get('x-real-ip')).toBeNull();
+  });
+
   it('implements a sliding window limiter', () => {
     const limiter = createSlidingWindowLimiter({ limit: 2, windowMs: 1000, maxKeys: 2 });
     expect(limiter.check('a', 0).allowed).toBe(true);
@@ -782,16 +842,32 @@ describe('Wave 5B hosted chat runner', () => {
     const client = createWave5bClient({ fetch: api.fetch, csrfToken: () => 'd'.repeat(32) });
     expect(await client.loadPublicChat('tok_abcdefgh')).toEqual({ status: 'ready', meta: { title: 'Support', welcomeMessage: 'Hi' } });
     expect(api.calls[0]?.url).toBe('/api/public/chats/tok_abcdefgh');
-    expect(await client.sendChatMessage('tok_abcdefgh', 'e'.repeat(32), 'Ping')).toEqual({ reply: 'Pong' });
+    expect(await client.sendChatMessage('tok_abcdefgh', 'e'.repeat(32), 'Ping', 'msg-1')).toEqual({ reply: 'Pong' });
     const call = api.calls[1]!;
     expect(call).toMatchObject({ url: '/api/public/chat/tok_abcdefgh', method: 'POST', headers: { 'X-CSRF-Token': 'd'.repeat(32) } });
     expect(call.body).toMatchObject({ sessionId: 'e'.repeat(32), message: 'Ping' });
-    expect((call.body as { messageId: string }).messageId).toMatch(UUID);
-    expect(await client.sendChatMessage('tok_abcdefgh', 'e'.repeat(32), 'Later')).toEqual({});
+    expect((call.body as { messageId: string }).messageId).toBe('msg-1');
+    expect(await client.sendChatMessage('tok_abcdefgh', 'e'.repeat(32), 'Later', 'msg-2')).toEqual({});
     const missing = fakeFetch(() => ({ status: 404, json: {} }));
     expect(await createWave5bClient({ fetch: missing.fetch }).loadPublicChat('tok_abcdefgh')).toEqual({ status: 'unavailable' });
     const failing = fakeFetch(() => ({ status: 502, json: {} }));
-    await expect(createWave5bClient({ fetch: failing.fetch }).sendChatMessage('tok_abcdefgh', 's', 'x')).rejects.toThrow();
+    await expect(createWave5bClient({ fetch: failing.fetch }).sendChatMessage('tok_abcdefgh', 's', 'x', 'msg-3')).rejects.toThrow();
+  });
+
+  it('reuses one messageId across transient retries and rotates it on edit or success', async () => {
+    let n = 0;
+    const tracker = createAttemptTracker(() => `msg-${(n += 1)}`);
+    const statuses = [503, 504, 200];
+    const api = fakeFetch(() => ({ status: statuses.shift() ?? 200, json: { ok: true, reply: 'Pong' } }));
+    const client = createWave5bClient({ fetch: api.fetch });
+    const send = (text: string) => client.sendChatMessage('tok_abcdefgh', 'e'.repeat(32), text, tracker.idFor(text));
+    await expect(send('Ping')).rejects.toThrow();
+    await expect(send('Ping')).rejects.toThrow();
+    expect(await send('Ping')).toEqual({ reply: 'Pong' });
+    tracker.settle();
+    await send('Ping');
+    await send('Ping again');
+    expect(api.calls.map(call => (call.body as { messageId: string }).messageId)).toEqual(['msg-1', 'msg-1', 'msg-1', 'msg-2', 'msg-3']);
   });
 
   it('extracts replies from several shapes and parses markdown into safe blocks', () => {
@@ -1331,6 +1407,11 @@ describe('Wave 5B bulk runs and backfill', () => {
     const quota = fakeFetch(() => ({ status: 429, json: { ...response(false), started: 1, failed: 2, results: [{ index: 0, status: 'started' }, { index: 1, status: 'quota_exceeded' }] } }));
     const limited = await backfillFlow(createWave5bClient({ fetch: quota.fetch }), { ...draft, dryRun: false });
     expect(limited.ok && limited.result.results[1]).toEqual({ index: 1, status: 'quota_exceeded' });
+    for (const json of [{ ok: false, error: 'rate_limited' }, { ok: false }, { error: 'rate_limited', results: [{ index: 0, status: 'started' }] }]) {
+      const throttled = fakeFetch(() => ({ status: 429, json }));
+      const blocked = await backfillFlow(createWave5bClient({ fetch: throttled.fetch }), { ...draft, dryRun: false });
+      expect(blocked).toEqual({ ok: false, errors: {}, message: 'Too many requests. Try again shortly.' });
+    }
     const failing = fakeFetch(() => ({ status: 500, json: { error: 'internal detail' } }));
     const failed = await backfillFlow(createWave5bClient({ fetch: failing.fetch }), draft);
     expect(failed.ok).toBe(false);

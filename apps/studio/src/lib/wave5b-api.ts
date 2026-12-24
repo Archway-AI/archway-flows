@@ -296,13 +296,13 @@ export function createWave5bClient(options: Wave5bClientOptions = {}) {
   const fetcher: Fetcher = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
   const seg = (value: string): string => encodeURIComponent(value);
 
-  async function call(
+  async function exchange(
     url: string,
     method: string,
     body?: unknown,
     extra?: Record<string, string>,
     tolerate: readonly number[] = [],
-  ): Promise<unknown> {
+  ): Promise<{ status: number; body: unknown }> {
     const headers: Record<string, string> = { Accept: 'application/json', ...(extra ?? {}) };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     let response: Response;
@@ -313,12 +313,22 @@ export function createWave5bClient(options: Wave5bClientOptions = {}) {
     }
     if (!response.ok && !tolerate.includes(response.status)) throw new Wave5bApiError(safeErrorMessage(response.status), response.status);
     const text = await response.text();
-    if (!text) return null;
+    if (!text) return { status: response.status, body: null };
     try {
-      return JSON.parse(text) as unknown;
+      return { status: response.status, body: JSON.parse(text) as unknown };
     } catch {
-      return null;
+      return { status: response.status, body: null };
     }
+  }
+
+  async function call(
+    url: string,
+    method: string,
+    body?: unknown,
+    extra?: Record<string, string>,
+    tolerate: readonly number[] = [],
+  ): Promise<unknown> {
+    return (await exchange(url, method, body, extra, tolerate)).body;
   }
 
   const authed = (path: string, method = 'GET', body?: unknown, tolerate?: readonly number[]): Promise<unknown> =>
@@ -382,8 +392,11 @@ export function createWave5bClient(options: Wave5bClientOptions = {}) {
     bulkRetry: (runIds: readonly string[]): Promise<BulkOutcome> => bulk('retry', runIds),
     bulkCancel: (runIds: readonly string[]): Promise<BulkOutcome> => bulk('cancel', runIds),
     async backfill(flowSlug: string, request: BackfillRequest): Promise<BackfillResult> {
-      const raw = await authed(`/v1/flows/${seg(flowSlug)}/backfill`, 'POST', request, [429]);
-      const parsed = parseBackfillResult(raw);
+      const { status, body } = await exchange(`${basePath}/v1/flows/${seg(flowSlug)}/backfill`, 'POST', request, undefined, [429]);
+      if (status === 429 && (!isRow(body) || body.error === 'rate_limited' || !Array.isArray(body.results))) {
+        throw new Wave5bApiError('Too many requests. Try again shortly.', 429);
+      }
+      const parsed = parseBackfillResult(body);
       if (!parsed) throw new Wave5bApiError(safeErrorMessage(500), 500);
       return parsed;
     },
@@ -395,11 +408,13 @@ export function createWave5bClient(options: Wave5bClientOptions = {}) {
         return { status: 'unavailable' };
       }
     },
-    async submitPublicForm(token: string, fields: FormValues | Record<string, string | number | boolean>): Promise<FormSubmitResult> {
+    async submitPublicForm(token: string, fields: FormValues | Record<string, string | number | boolean>,
+      submissionId: string,
+    ): Promise<FormSubmitResult> {
       const raw = await call(
         `${publicBase}/forms/${seg(token)}`,
         'POST',
-        { fields, submissionId: globalThis.crypto.randomUUID() },
+        { fields, submissionId },
         csrfHeaders(options.csrfToken),
       );
       return { duplicate: isRow(raw) && raw.duplicate === true };
@@ -412,11 +427,11 @@ export function createWave5bClient(options: Wave5bClientOptions = {}) {
         return { status: 'unavailable' };
       }
     },
-    async sendChatMessage(token: string, sessionId: string, message: string): Promise<ChatSendResult> {
+    async sendChatMessage(token: string, sessionId: string, message: string, messageId: string): Promise<ChatSendResult> {
       const raw = await call(
         `${publicBase}/chat/${seg(token)}`,
         'POST',
-        { message, messageId: globalThis.crypto.randomUUID(), sessionId },
+        { message, messageId, sessionId },
         csrfHeaders(options.csrfToken),
       );
       if (!isRow(raw) || raw.ok !== true) throw new Wave5bApiError(safeErrorMessage(500), 500);

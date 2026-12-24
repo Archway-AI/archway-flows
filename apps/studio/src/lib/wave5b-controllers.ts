@@ -16,11 +16,12 @@ export async function submitFormFlow(
   token: string,
   fields: readonly PublicFormField[],
   values: FormValues,
+  submissionId: string,
 ): Promise<FormSubmitOutcome> {
   const fieldErrors = validateFormValues(fields, values);
   if (Object.keys(fieldErrors).length > 0) return { ok: false, fieldErrors };
   try {
-    const result = await client.submitPublicForm(token, buildSubmission(fields, values));
+    const result = await client.submitPublicForm(token, buildSubmission(fields, values), submissionId);
     return { ok: true, duplicate: result.duplicate };
   } catch (error) {
     const message = error instanceof Wave5bApiError ? error.message : 'Something went wrong. Please try again.';

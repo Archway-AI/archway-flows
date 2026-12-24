@@ -101,7 +101,7 @@ function parseField(raw: string, index: number): { values: number[]; restricted:
 const MAX_DAYS_IN_MONTH: readonly number[] = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 
 function hasPossibleDay(cron: ParsedCron): boolean {
-  if (!cron.domRestricted || cron.dowRestricted) return true;
+  if (!cron.domRestricted) return true;
   return cron.months.some(month => cron.daysOfMonth.some(day => day <= MAX_DAYS_IN_MONTH[month - 1]!));
 }
 
@@ -178,24 +178,22 @@ function wallAsUtcMs(wall: WallClock): number {
   return Date.UTC(wall.year, wall.month - 1, wall.day, wall.hour, wall.minute);
 }
 
-function zonedToUtcMs(wall: WallClock, timezone: string): number | null {
+function zonedToUtcInstants(wall: WallClock, timezone: string): number[] {
   const naive = wallAsUtcMs(wall);
-  const firstOffset = wallAsUtcMs(wallClockAt(naive, timezone)) - naive;
-  let candidate = naive - firstOffset;
-  const secondOffset = wallAsUtcMs(wallClockAt(candidate, timezone)) - candidate;
-  if (secondOffset !== firstOffset) candidate = naive - secondOffset;
-  const check = wallClockAt(candidate, timezone);
-  if (wallAsUtcMs(check) !== naive) return null;
-  return candidate;
+  const offsets = new Set<number>();
+  for (const probe of [naive - 86400000, naive, naive + 86400000]) offsets.add(wallAsUtcMs(wallClockAt(probe, timezone)) - probe);
+  const instants = new Set<number>();
+  for (const offset of offsets) {
+    const candidate = naive - offset;
+    if (wallAsUtcMs(wallClockAt(candidate, timezone)) === naive) instants.add(candidate);
+  }
+  return [...instants].sort((a, b) => a - b);
 }
 
 function dayMatches(cron: ParsedCron, year: number, month: number, day: number): boolean {
   if (!cron.months.includes(month)) return false;
   const weekday = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
-  const domOk = cron.daysOfMonth.includes(day);
-  const dowOk = cron.daysOfWeek.includes(weekday);
-  if (cron.domRestricted && cron.dowRestricted) return domOk || dowOk;
-  return domOk && dowOk;
+  return cron.daysOfMonth.includes(day) && cron.daysOfWeek.includes(weekday);
 }
 
 export function nextRuns(expression: string, timezone: string, count: number, from: Date): Date[] {
@@ -215,8 +213,9 @@ export function nextRuns(expression: string, timezone: string, count: number, fr
       const dayResults: number[] = [];
       for (const hour of cron.hours) {
         for (const minute of cron.minutes) {
-          const utc = zonedToUtcMs({ year, month, day, hour, minute }, timezone);
-          if (utc !== null && utc >= startMs) dayResults.push(utc);
+          for (const utc of zonedToUtcInstants({ year, month, day, hour, minute }, timezone)) {
+            if (utc >= startMs) dayResults.push(utc);
+          }
         }
       }
       dayResults.sort((a, b) => a - b);
@@ -258,7 +257,7 @@ export function observesDaylightSaving(timezone: string, at: Date): boolean {
 }
 
 export const DST_NOTE =
-  'This timezone observes daylight saving time. A run scheduled inside the skipped hour is not run on the spring-forward day, and a run in the repeated hour runs once.';
+  'This timezone observes daylight saving time. A run scheduled inside the skipped spring-forward hour is skipped, and a run inside the repeated fall-back hour runs twice.';
 
 const pad = (n: number): string => String(n).padStart(2, '0');
 const clamp = (n: number, min: number, max: number): number => Math.min(max, Math.max(min, Math.trunc(n)));

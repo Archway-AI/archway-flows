@@ -253,3 +253,21 @@ export function parseSafeMarkdown(source: string): MarkdownBlock[] {
   flushList();
   return blocks;
 }
+
+export interface AttemptTracker {
+  idFor(content: string): string;
+  settle(): void;
+}
+
+export function createAttemptTracker(generate: () => string = () => globalThis.crypto.randomUUID()): AttemptTracker {
+  let pending: { content: string; id: string } | null = null;
+  return {
+    idFor(content) {
+      if (pending?.content !== content) pending = { content, id: generate() };
+      return pending.id;
+    },
+    settle() {
+      pending = null;
+    },
+  };
+}

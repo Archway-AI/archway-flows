@@ -6,6 +6,7 @@ import {
   CHAT_ACCEPTED_MESSAGE,
   CHAT_PLACEHOLDER,
   CHAT_UNAVAILABLE_MESSAGE,
+  createAttemptTracker,
   ensureCsrfToken,
   parseSafeMarkdown,
   readOrCreateSessionId,
@@ -79,6 +80,7 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
   const [draft, setDraft] = useState('');
   const [typing, setTyping] = useState(initialTyping === true);
   const sessionRef = useRef<string>('');
+  const attempts = useRef(createAttemptTracker());
   const nextId = useRef(initialMessages?.length ?? 0);
   const endRef = useRef<HTMLDivElement | null>(null);
 
@@ -125,17 +127,20 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
   const send = async (): Promise<void> => {
     const text = draft.trim();
     if (!text || typing) return;
+    const messageId = attempts.current.idFor(text);
     const userId = nextId.current++;
     setMessages(current => [...current, { id: userId, role: 'user', text }]);
     setDraft('');
     setTyping(true);
     try {
-      const result = await api.sendChatMessage(token, sessionRef.current || readOrCreateSessionId(null, token), text);
+      const result = await api.sendChatMessage(token, sessionRef.current || readOrCreateSessionId(null, token), text, messageId);
+      attempts.current.settle();
       const reply = result.reply ?? CHAT_ACCEPTED_MESSAGE;
       setMessages(current => [...current, { id: nextId.current++, role: 'assistant', text: reply }]);
     } catch (error) {
       const message = error instanceof Wave5bApiError ? error.message : 'Something went wrong. Please try again.';
       setMessages(current => [...current, { id: nextId.current++, role: 'assistant', text: message, failed: true }]);
+      setDraft(current => current || text);
     } finally {
       setTyping(false);
     }

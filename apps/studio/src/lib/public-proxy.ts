@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import {
   FIELD_NAME_PATTERN,
   extractChatReply,
@@ -70,6 +71,11 @@ export function createSlidingWindowLimiter(options: { limit: number; windowMs: n
       return { allowed: true, retryAfterSec: 0 };
     },
   };
+}
+
+export function validatedClientIp(headers: Headers): string | null {
+  const address = clientAddress(headers);
+  return isIP(address) === 0 ? null : address;
 }
 
 export function clientAddress(headers: Headers): string {

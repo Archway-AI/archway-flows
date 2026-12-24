@@ -1,9 +1,9 @@
 'use client';
 
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { createWave5bClient, type PublicLoad } from '../lib/wave5b-api';
 import { submitFormFlow } from '../lib/wave5b-controllers';
-import { SUCCESS_MESSAGE, UNAVAILABLE_MESSAGE, ensureCsrfToken, initialFormValues, type FormValues, type PublicFormField, type PublicFormMeta } from '../lib/wave5b-forms';
+import { SUCCESS_MESSAGE, UNAVAILABLE_MESSAGE, buildSubmission, createAttemptTracker, ensureCsrfToken, initialFormValues, type FormValues, type PublicFormField, type PublicFormMeta } from '../lib/wave5b-forms';
 import '../wave5b.css';
 
 export interface HostedFormRunnerProps {
@@ -93,6 +93,7 @@ export function HostedFormRunner({ token, initialLoad, initialSubmitted, client 
   const [submitting, setSubmitting] = useState(false);
   const [submitted, setSubmitted] = useState(initialSubmitted === true);
   const [failure, setFailure] = useState<string | null>(null);
+  const attempts = useRef(createAttemptTracker());
 
   useEffect(() => {
     if (initialLoad) return;
@@ -143,9 +144,10 @@ export function HostedFormRunner({ token, initialLoad, initialSubmitted, client 
     if (submitting) return;
     setSubmitting(true);
     setFailure(null);
-    const outcome = await submitFormFlow(api, token, meta.fields, values);
+    const outcome = await submitFormFlow(api, token, meta.fields, values, attempts.current.idFor(JSON.stringify(buildSubmission(meta.fields, values))));
     setSubmitting(false);
     if (outcome.ok) {
+      attempts.current.settle();
       setSubmitted(true);
       return;
     }

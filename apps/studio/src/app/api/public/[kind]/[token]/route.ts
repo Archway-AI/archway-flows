@@ -11,6 +11,7 @@ import {
   projectSubmitRequest,
   projectSubmitResponse,
   readBoundedBytes,
+  validatedClientIp,
 } from '../../../../../lib/public-proxy';
 import { CSRF_COOKIE, CSRF_TOKEN_PATTERN, TOKEN_PATTERN, readCookie } from '../../../../../lib/wave5b-forms';
 
@@ -25,6 +26,8 @@ const UPSTREAM_SEGMENT: Record<string, { get?: string; post?: string; kind: 'for
 
 const READ_LIMITER = createSlidingWindowLimiter({ limit: 60, windowMs: 60_000 });
 const WRITE_LIMITER = createSlidingWindowLimiter({ limit: 20, windowMs: 60_000 });
+const READ_IP_LIMITER = createSlidingWindowLimiter({ limit: 120, windowMs: 60_000 });
+const WRITE_IP_LIMITER = createSlidingWindowLimiter({ limit: 40, windowMs: 60_000 });
 const UPSTREAM_TIMEOUT_MS = 20_000;
 
 const BASE_HEADERS: Record<string, string> = {
@@ -53,7 +56,11 @@ async function handle(request: NextRequest, context: { params: Promise<{ kind: s
   const upstreamSegment = isPost ? route?.post : route?.get;
   if (!route || !upstreamSegment || !TOKEN_PATTERN.test(token)) return unavailable();
 
-  const limited = (isPost ? WRITE_LIMITER : READ_LIMITER).check(`${clientAddress(request.headers)}:${token}`);
+  const address = clientAddress(request.headers);
+  const limited = [
+    (isPost ? WRITE_IP_LIMITER : READ_IP_LIMITER).check(address),
+    (isPost ? WRITE_LIMITER : READ_LIMITER).check(`${address}:${token}`),
+  ].find(result => !result.allowed) ?? { allowed: true, retryAfterSec: 0 };
   if (!limited.allowed) return json({ ok: false, error: 'rate_limited' }, 429, { 'Retry-After': String(limited.retryAfterSec) });
 
   if (isPost) {
@@ -87,11 +94,16 @@ async function handle(request: NextRequest, context: { params: Promise<{ kind: s
     body = projected.body;
   }
 
+  const forwardedIp = validatedClientIp(request.headers);
   const target = `${base.origin}${base.pathname.replace(/\/+$/, '')}/v1/ingress/${upstreamSegment}/${encodeURIComponent(token)}`;
   try {
     const upstream = await fetch(target, {
       method: request.method,
-      headers: { Accept: 'application/json', ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
+      headers: {
+        Accept: 'application/json',
+        ...(forwardedIp ? { 'X-Forwarded-For': forwardedIp, 'X-Real-IP': forwardedIp } : {}),
+        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      },
       redirect: 'manual',
       signal: AbortSignal.any([request.signal, AbortSignal.timeout(UPSTREAM_TIMEOUT_MS)]),
       ...(body !== undefined ? { body } : {}),
