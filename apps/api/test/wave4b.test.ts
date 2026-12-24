@@ -1628,13 +1628,14 @@ test('Postgres 18 API: blobs stay inside the org directory, public form and chat
       { name: 'details', label: 'Details', type: 'textarea', required: false, placeholder: 'Describe the request' },
     ],
     authMode: 'public_signed',
+    requiresSignature: true,
     active: true,
   });
   assert.deepEqual(await body(await app.request(`/v1/ingress/forms/${formToken}`)), JSON.parse(formText), 'the plural form path serves the same metadata');
   const chatMeta = await app.request(`/v1/ingress/chat/${chatToken}`);
   assert.equal(chatMeta.status, 200);
   const chatText = await chatMeta.text();
-  assert.deepEqual(JSON.parse(chatText), { ok: true, kind: 'chat', title: 'Ops Assistant', welcomeMessage: 'How can we help?', brandName: 'Acme Shop', brandLogoUrl: 'https://cdn.example.test/shop.svg', authMode: 'authenticated', active: true });
+  assert.deepEqual(JSON.parse(chatText), { ok: true, kind: 'chat', title: 'Ops Assistant', welcomeMessage: 'How can we help?', brandName: 'Acme Shop', brandLogoUrl: 'https://cdn.example.test/shop.svg', authMode: 'authenticated', requiresSignature: false, active: true });
   const unsafeLogos: Array<[string, string]> = [
     ['javascript', 'javascript:alert(1)'],
     ['http', 'http://cdn.example.test/logo.png'],
