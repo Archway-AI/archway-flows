@@ -5,7 +5,7 @@ import { computeVisibleCenterX, HOST_THEME_ATTRIBUTES, isCanvasDeleteTarget, mea
 import { isCanvasKey } from '../../components/FlowNodeCard';
 import { resolveWorkspaceConnectTools } from '../../components/FlowsStudioWorkspace';
 import { createApiDataSource, FlowsApiClient } from '../api-client';
-import { computeAutoLayout, estimateNodeHeight, insertNodeIntoFlow, isValidPortConnection, listOpenOutputPorts, reactFlowToFlow, resolveNonOverlappingPosition, roundCoordinate, type StudioGraphNode } from '../graph';
+import { computeAutoLayout, estimateNodeHeight, insertNodeIntoFlow, isValidPortConnection, LAYER_SPACING_X, listOpenOutputPorts, reactFlowToFlow, resolveNonOverlappingPosition, roundCoordinate, STEP_FOOTPRINT_HEIGHT, STEP_FOOTPRINT_WIDTH, type StudioGraphNode } from '../graph';
 import {
   createTemplateCopy,
   nextTemplateCopySlug,
@@ -264,7 +264,7 @@ describe('contextual node insertion', () => {
     expect(result.flow.edges).toContainEqual({ from: 'done', port: 'out', to: 'notify' });
     expect(result.flow.nodes.map(node => node.id)).toEqual(['check', 'done', 'notify']);
     const positions = result.flow.ui?.positions as Record<string, { x: number; y: number }>;
-    expect(positions.notify).toEqual({ x: before.done!.x + 380, y: before.done!.y });
+    expect(positions.notify).toEqual({ x: before.done!.x + LAYER_SPACING_X, y: before.done!.y });
     expect(positions.done).toEqual(before.done);
   });
 
@@ -647,7 +647,8 @@ describe('editor layout and canvas theme CSS', () => {
   it('anchors the Test workflow button inside the canvas so it rides above the dry-run dock', () => {
     expect(css).toMatch(/\.studio-canvas \{[^}]*position: relative;/);
     const canvas = readFileSync(new URL('../../components/FlowCanvas.tsx', import.meta.url), 'utf8');
-    expect(canvas).toContain('color="var(--studio-canvas-dot)"');
+    expect(canvas).not.toContain('<Background');
+    expect(canvas).toContain('fitViewOptions={FIT_VIEW_OPTIONS}');
     expect(canvas).toMatch(/<\/ReactFlow>\s*\{overlay\}\s*<\/div>/);
   });
 });
@@ -944,7 +945,7 @@ describe('round 3 review regressions', () => {
   it('places a contextual insert below a tall 10-case switch without overlap', () => {
     const tall = { id: 'route', type: 'switch', cases: switchCases };
     const height = estimateNodeHeight(tall);
-    expect(height).toBe(391);
+    expect(height).toBe(STEP_FOOTPRINT_HEIGHT);
     const flow: StudioFlow = {
       schema: 'archway.flows.definition.v1',
       slug: 'tall',
@@ -957,8 +958,7 @@ describe('round 3 review regressions', () => {
     const result = insertNodeIntoFlow(flow, { id: 'next', type: 'noop' }, { source: { nodeId: 'prep', port: 'out' } });
     const position = (result.flow.ui?.positions as Record<string, { x: number; y: number }>).next!;
     expect(result.connected).toBe(true);
-    expect(position.x).toBe(760);
-    expect(position.y).toBeGreaterThanOrEqual(391 + 40);
+    expect(position.x).toBe(380 + LAYER_SPACING_X);
     expect(position.y).toBeGreaterThanOrEqual(height + 40);
   });
 
@@ -1165,15 +1165,12 @@ describe('round 4 review regressions', () => {
     expect(workspace).toContain('testRunErrorSummary={dryRun?.errorSummary}');
   });
 
-  it('keeps the selection stroke on executed and failed condition hexagons', () => {
-    const selected = css.indexOf(
-      '.studio-flow-node.is-shape-check.is-selected .studio-check-outline polygon,\n.studio-flow-node.is-shape-check.is-selected.is-on-path',
-    );
-    expect(selected).toBeGreaterThan(css.indexOf('.studio-flow-node.is-shape-check.is-on-path .studio-check-outline polygon {'));
-    expect(selected).toBeGreaterThan(css.indexOf('.studio-flow-node.is-shape-check.is-path-failed .studio-check-outline polygon {'));
+  it('keeps the selection ring on executed and failed condition hexagons', () => {
+    const selected = css.indexOf('.studio-flow-node.is-shape-check.is-selected .studio-check-ring {');
+    expect(selected).toBeGreaterThan(css.indexOf('.studio-flow-node.is-shape-check.is-on-path .studio-check-shape {'));
+    expect(selected).toBeGreaterThan(css.indexOf('.studio-flow-node.is-shape-check.is-state-failed .studio-check-shape {'));
     const rule = css.slice(selected, css.indexOf('}', selected));
-    expect(rule).toContain('.studio-flow-node.is-shape-check.is-selected.is-path-failed .studio-check-outline polygon');
-    expect(rule).toMatch(/stroke: var\(--studio-node-selected\);\s*stroke-width: 3;\s*filter: drop-shadow/);
+    expect(rule).toMatch(/stroke: var\(--studio-node-selected\);\s*stroke-width: 2;/);
   });
 });
 
@@ -1614,7 +1611,7 @@ describe('Codex round 7 regressions', () => {
     const result = resolveNonOverlappingPosition({ x: 0, y: 0 }, taken);
     expect(result.x).toBeGreaterThan(0);
     expect(result.y).toBe(0);
-    const overlaps = taken.some(box => result.x < box.x + 280 && result.x + 280 > box.x && result.y < box.y + 180 && result.y + 180 > box.y);
+    const overlaps = taken.some(box => result.x < box.x + STEP_FOOTPRINT_WIDTH && result.x + STEP_FOOTPRINT_WIDTH > box.x && result.y < box.y + STEP_FOOTPRINT_HEIGHT && result.y + STEP_FOOTPRINT_HEIGHT > box.y);
     expect(overlaps).toBe(false);
   });
 });
@@ -2059,7 +2056,7 @@ describe('Codex round 9 regressions', () => {
     const dimmed = css.match(/\.studio-edge-dimmed:not\(\.selected\):not\(:focus-visible\) \.react-flow__edge-path \{[^}]*\}/)?.[0] ?? '';
     expect(dimmed).toContain('stroke: var(--studio-edge-dimmed);');
     expect(dimmed).toContain('stroke-width: 1;');
-    expect(dimmed).toContain('stroke-dasharray: 4 3;');
+    expect(dimmed).not.toContain('stroke-dasharray');
     expect(dimmed).toContain('opacity: 1;');
     expect(dimmed).not.toContain('opacity: 0.45');
     const dimmedLabel = css.match(/\.studio-edge-dimmed \.react-flow__edge-text \{[^}]*\}/)?.[0] ?? '';
@@ -2442,7 +2439,7 @@ describe('Codex round 10 regressions', () => {
     expect(read('../../components/NodeInspector.tsx')).toContain("{pathState === 'cancelled' && <span className=\"studio-path-badge is-cancelled\">Cancelled</span>}");
     expect(read('../../components/FlowNodeCard.tsx')).toMatch(/data\.pathState === 'cancelled'\s*\?\s*' is-path-cancelled'/);
     const css = read('../../studio.css');
-    expect(css).toMatch(/\.studio-flow-node\.is-path-cancelled \{[^}]*border-style: dashed;/);
+    expect(css).toMatch(/\.studio-flow-node\.is-path-cancelled \{[^}]*border-style: solid;/);
     expect(css).toMatch(/\.studio-path-badge\.is-cancelled \{[^}]*color: var\(--studio-status-warn\);/);
     expect(css).toMatch(/\.studio-node-status\.is-cancelled \{/);
     expect(read('../../../../../DESIGN.md')).toContain('`Cancelled`');

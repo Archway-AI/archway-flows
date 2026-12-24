@@ -5,23 +5,31 @@ import { Handle, Position, type Node, type NodeProps } from '@xyflow/react';
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowDownUp,
+  Bell,
   Bot,
   Check,
-  CheckCircle2,
-  CirclePause,
   Clock3,
   Code2,
+  CopyMinus,
   Filter,
+  Gauge,
   GitBranch,
+  GitCompare,
   Globe,
-  LoaderCircle,
+  Mail,
+  MessageSquareText,
   Play,
   Plus,
+  Reply,
+  Sigma,
+  Split,
   Terminal,
   Wrench,
   X,
   XCircle,
 } from 'lucide-react';
+import { STEP_ICON_SIZE } from '../lib/graph';
 import { formatDiffKindLabel, type RunStepDiffKind } from '../lib/run-diff';
 import type { NodePathState } from '../lib/test-path';
 
@@ -38,11 +46,16 @@ type FlowNodeViewData = Record<string, unknown> & {
   pinned?: boolean;
   pathState?: NodePathState;
   diffKind?: RunStepDiffKind;
+  versionChanged?: boolean;
   addNextPorts?: string[];
   onAddNext?: (nodeId: string, port: string) => void;
 };
 
+export { STEP_ICON_SIZE };
+
 export type StepShape = 'start' | 'check' | 'wait' | 'approval' | 'message' | 'action' | 'end';
+
+export type MessageChannel = 'email' | 'text' | 'push';
 
 const WAIT_OR_RULE_TYPES = new Set([
   'wait',
@@ -68,7 +81,7 @@ function BranchPortLabel({ nodeType, port }: { nodeType: string; port: string })
     );
   }
   if (port === 'out') return null;
-  return <span className="studio-port-label mono">{port}</span>;
+  return <span className="studio-port-label">{humanizeSlug(port)}</span>;
 }
 
 const ARCHWAY_APP_PREFIXES: readonly (readonly [string, AppSlug, string])[] = [
@@ -82,7 +95,7 @@ const ARCHWAY_APP_PREFIXES: readonly (readonly [string, AppSlug, string])[] = [
   ['attribution', 'attribution', 'Analytics'],
 ];
 
-const EXTERNAL_SERVICE_PREFIXES: readonly (readonly [string, string, string])[] = [
+export const EXTERNAL_SERVICE_PREFIXES: readonly (readonly [string, string, string])[] = [
   ['shopify', 'Shopify', 'Sh'],
   ['stripe', 'Stripe', 'St'],
   ['slack', 'Slack', 'Sl'],
@@ -101,12 +114,71 @@ const EXTERNAL_SERVICE_PREFIXES: readonly (readonly [string, string, string])[] 
   ['airtable', 'Airtable', 'At'],
 ];
 
+const LABEL_ONLY_PREFIXES: readonly (readonly [string, string])[] = [['crm', 'CRM']];
+
 interface ResolvedStepVisual {
   readonly shape: StepShape;
   readonly appSlug?: AppSlug;
   readonly serviceMark?: string;
+  readonly channel?: MessageChannel;
   readonly subtitle: string;
   readonly isExitEnd?: boolean;
+}
+
+const CHANNEL_LABELS: Record<MessageChannel, string> = {
+  email: 'Email',
+  text: 'Text message',
+  push: 'App notification',
+};
+
+export function detectMessageChannel(toolName: string): MessageChannel | undefined {
+  const words = toolName.toLowerCase().split(/[^a-z0-9]+/);
+  if (words.some(word => word === 'push' || word === 'notification' || word === 'notifications')) return 'push';
+  if (words.some(word => word === 'sms' || word === 'text' || word === 'mms')) return 'text';
+  if (words.some(word => word === 'email' || word === 'mail' || word === 'transactional')) return 'email';
+  return undefined;
+}
+
+function readToolName(def: Record<string, unknown>): string {
+  if (typeof def.tool === 'string') return def.tool.toLowerCase();
+  if (typeof def.flowSlug === 'string') return def.flowSlug.toLowerCase();
+  return '';
+}
+
+function sentenceCase(text: string): string {
+  const trimmed = text.trim().replace(/\s+/g, ' ');
+  return trimmed ? trimmed.charAt(0).toUpperCase() + trimmed.slice(1) : '';
+}
+
+const ACRONYMS: Record<string, string> = {
+  api: 'API',
+  crm: 'CRM',
+  http: 'HTTP',
+  sku: 'SKU',
+  sla: 'SLA',
+  sms: 'SMS',
+  url: 'URL',
+  vip: 'VIP',
+};
+
+export function humanizeSlug(slug: string): string {
+  const spaced = slug
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/[._-]+/g, ' ')
+    .toLowerCase()
+    .split(' ')
+    .map(word => ACRONYMS[word] ?? word)
+    .join(' ');
+  return sentenceCase(spaced);
+}
+
+function findToolPrefix(toolName: string): string | undefined {
+  const prefixes = [
+    ...ARCHWAY_APP_PREFIXES.map(entry => entry[0]),
+    ...LABEL_ONLY_PREFIXES.map(entry => entry[0]),
+    ...EXTERNAL_SERVICE_PREFIXES.map(entry => entry[0]),
+  ];
+  return prefixes.find(prefix => toolName.startsWith(`${prefix}.`) || toolName.startsWith(`${prefix}_`));
 }
 
 export function classifyFlowStep(
@@ -116,17 +188,16 @@ export function classifyFlowStep(
 ): ResolvedStepVisual {
   const nodeType = String(def.type ?? kind);
   if (kind === 'trigger') {
-    const eventName = typeof def.eventName === 'string' ? def.eventName : '';
-    return { shape: 'start', subtitle: eventName || nodeType.replaceAll('_', ' ') };
+    return { shape: 'start', subtitle: nodeType === 'webhook' ? 'Webhook' : nodeType === 'schedule' ? 'Schedule' : 'Start' };
   }
   if (CHECK_TYPES.has(nodeType)) {
     return { shape: 'check', subtitle: nodeType === 'switch' ? 'Switch' : 'Check' };
   }
   if (WAIT_OR_RULE_TYPES.has(nodeType)) {
-    return { shape: 'wait', subtitle: nodeType.replaceAll('_', ' ') };
+    return { shape: 'wait', subtitle: nodeType === 'wait' ? 'Wait' : nodeType === 'hold_until' ? 'Hold until' : 'Rule' };
   }
   if (nodeType === 'approval') {
-    return { shape: 'approval', appSlug: 'action-ledger', subtitle: 'Approval · Action Ledger' };
+    return { shape: 'approval', appSlug: 'action-ledger', subtitle: 'Action Ledger' };
   }
   if (nodeType === 'stop_and_error') {
     return { shape: 'end', subtitle: 'Exit', isExitEnd: true };
@@ -135,18 +206,13 @@ export function classifyFlowStep(
     return { shape: 'end', subtitle: 'Done', isExitEnd: false };
   }
 
-  const toolName =
-    typeof def.tool === 'string'
-      ? def.tool.toLowerCase()
-      : typeof def.flowSlug === 'string'
-        ? def.flowSlug.toLowerCase()
-        : '';
+  const toolName = readToolName(def);
 
   if (
     nodeType === 'subflow' &&
     /^campaigns[._-](?:send|notify|message|transactional|email|sms|push)(?:[._-]|$)/.test(toolName)
   ) {
-    return { shape: 'message', appSlug: 'campaigns', subtitle: 'Flow in Campaigns' };
+    return { shape: 'message', appSlug: 'campaigns', channel: 'email', subtitle: 'Flow in Campaigns' };
   }
 
   for (const [prefix, slug, label] of ARCHWAY_APP_PREFIXES) {
@@ -158,10 +224,16 @@ export function classifyFlowStep(
           /^campaigns[._](?:trigger_transactional|send|notify|start_flow|trigger_flow)(?:[._]|$)/.test(
             toolName,
           );
+        if (!isCustomerMessage) return { shape: 'action', appSlug: 'campaigns', subtitle: 'Campaigns' };
+        if (/^campaigns[._](?:start_flow|trigger_flow)(?:[._]|$)/.test(toolName)) {
+          return { shape: 'message', appSlug: 'campaigns', channel: 'email', subtitle: 'Flow in Campaigns' };
+        }
+        const channel = detectMessageChannel(toolName);
         return {
-          shape: isCustomerMessage ? 'message' : 'action',
+          shape: 'message',
           appSlug: 'campaigns',
-          subtitle: 'Campaigns',
+          subtitle: channel ? `${CHANNEL_LABELS[channel]} · Campaigns` : 'Campaigns',
+          ...(channel ? { channel } : {}),
         };
       }
       return { shape: 'action', appSlug: slug, subtitle: label };
@@ -176,6 +248,10 @@ export function classifyFlowStep(
         subtitle: label,
       };
     }
+  }
+
+  for (const [prefix, label] of LABEL_ONLY_PREFIXES) {
+    if (toolName.startsWith(`${prefix}.`) || toolName.startsWith(`${prefix}_`)) return { shape: 'action', subtitle: label };
   }
 
   if (nodeType === 'subflow') {
@@ -195,45 +271,314 @@ export function classifyFlowStep(
               ? 'Webhook reply'
               : nodeType === 'noop'
                 ? 'No-op'
-                : nodeType.replaceAll('_', ' ');
+                : toolName
+                  ? 'Connected app'
+                  : humanizeSlug(nodeType);
 
   return { shape: 'action', subtitle: fallbackLabel };
 }
 
-function StepTile({
-  visual,
-  nodeType,
-}: {
-  visual: ResolvedStepVisual;
-  nodeType: string;
-}) {
-  if (visual.appSlug) {
-    return <AppIcon slug={visual.appSlug} size="sm" />;
+const UNIT_SECONDS: readonly (readonly [number, string])[] = [
+  [604800, 'week'],
+  [86400, 'day'],
+  [3600, 'hour'],
+  [60, 'minute'],
+  [1, 'second'],
+];
+
+export function formatWaitDuration(seconds: number): string {
+  for (const [size, unit] of UNIT_SECONDS) {
+    if (seconds >= size && seconds % size === 0) {
+      const count = seconds / size;
+      return `${count} ${unit}${count === 1 ? '' : 's'}`;
+    }
   }
-  if (visual.serviceMark) {
-    return (
-      <span className="studio-step-tile studio-step-service-mark" aria-hidden="true">
-        {visual.serviceMark}
-      </span>
-    );
+  return `${seconds} seconds`;
+}
+
+const OPERATOR_WORDS: Record<string, string> = {
+  eq: 'is',
+  neq: 'is not',
+  gt: 'is over',
+  gte: 'is at least',
+  lt: 'is under',
+  lte: 'is at most',
+  in: 'is one of',
+  contains: 'contains',
+};
+
+function formatConditionValue(value: unknown, cents = false): string | undefined {
+  if (typeof value === 'number') return cents ? (value / 100).toLocaleString('en-US', { maximumFractionDigits: 2 }) : String(value);
+  if (typeof value === 'boolean') return String(value);
+  if (typeof value === 'string' && value.trim()) return /^[a-z0-9_]+$/.test(value) ? value.replaceAll('_', ' ') : value.trim();
+  return undefined;
+}
+
+function lastPathSegment(path: unknown): string | undefined {
+  if (typeof path !== 'string' || !path.trim()) return undefined;
+  const segments = path.split('.').filter(Boolean);
+  return segments.length ? humanizeSlug(segments[segments.length - 1]!) : undefined;
+}
+
+export function describeCondition(condition: unknown): string | undefined {
+  if (!condition || typeof condition !== 'object' || Array.isArray(condition)) return undefined;
+  const rec = condition as Record<string, unknown>;
+  const op = typeof rec.op === 'string' ? rec.op : '';
+  if ((op === 'and' || op === 'or') && Array.isArray(rec.children)) {
+    const count = rec.children.length;
+    return count === 1 ? describeCondition(rec.children[0]) : `${count} conditions match`;
   }
-  const icon =
-    nodeType === 'http_request' ? (
-      <Globe size={14} aria-hidden="true" />
-    ) : nodeType === 'code' ? (
-      <Code2 size={14} aria-hidden="true" />
-    ) : nodeType === 'agent' ? (
-      <Bot size={14} aria-hidden="true" />
-    ) : nodeType === 'cli' ? (
-      <Terminal size={14} aria-hidden="true" />
-    ) : (
-      <Wrench size={14} aria-hidden="true" />
-    );
-  return (
-    <span className="studio-step-tile" aria-hidden="true">
-      {icon}
-    </span>
-  );
+  const rawField = lastPathSegment(rec.path);
+  if (!rawField) return undefined;
+  const cents = / cents$/.test(rawField);
+  const field = cents ? rawField.replace(/ cents$/, '') : rawField;
+  if (op === 'exists') return `${field} is set`;
+  const words = OPERATOR_WORDS[op];
+  if (!words) return undefined;
+  const value =
+    op === 'in' && Array.isArray(rec.values)
+      ? rec.values.map(entry => formatConditionValue(entry, cents)).filter(Boolean).join(', ') || undefined
+      : formatConditionValue(rec.value, cents);
+  if (!value) return undefined;
+  if (op === 'in' && Array.isArray(rec.values) && rec.values.length === 1) return `${field} is ${value}`;
+  return `${field} ${words} ${value}`;
+}
+
+const TRIGGER_TITLES: Record<string, string> = {
+  webhook: 'Webhook received',
+  manual: 'Started by hand',
+  schedule: 'On a schedule',
+  form: 'Form submitted',
+  poll: 'New data found',
+};
+
+const RULE_TITLES: Record<string, string> = {
+  hold_until: 'Wait for a change',
+  dedupe: 'Skip duplicates',
+  limit: 'Limit items',
+  sort: 'Sort items',
+  split_out: 'Split into items',
+  aggregate: 'Combine items',
+  compare_datasets: 'Compare data sets',
+};
+
+const BUILT_IN_TITLES: Record<string, string> = {
+  approval: 'Ask for approval',
+  code: 'Run code',
+  transform: 'Shape data',
+  http_request: 'Call a web address',
+  agent: 'Ask an agent',
+  cli: 'Run a command',
+  respond_to_webhook: 'Reply to webhook',
+  stop_and_error: 'Exit',
+  noop: 'Done',
+  subflow: 'Run another flow',
+  for_each: 'For each item',
+  parallel: 'Run side by side',
+};
+
+function buildFallbackTitle(kind: string, def: Record<string, unknown>, visual: ResolvedStepVisual): string {
+  const nodeType = String(def.type ?? kind);
+  if (kind === 'trigger') {
+    if (typeof def.eventName === 'string' && def.eventName.trim()) return humanizeSlug(def.eventName);
+    return TRIGGER_TITLES[nodeType] ?? humanizeSlug(nodeType);
+  }
+  if (nodeType === 'wait') {
+    return typeof def.durationSec === 'number' && Number.isFinite(def.durationSec) && def.durationSec > 0
+      ? `Wait ${formatWaitDuration(def.durationSec)}`
+      : 'Wait';
+  }
+  if (nodeType === 'branch') return describeCondition(def.condition) ?? 'Check a condition';
+  if (nodeType === 'switch') {
+    const firstCase = Array.isArray(def.cases) ? (def.cases[0] as { condition?: { path?: unknown } } | undefined) : undefined;
+    const field = lastPathSegment(firstCase?.condition?.path);
+    return field ? `Route by ${field.replace(/ cents$/, '').toLowerCase()}` : 'Choose a path';
+  }
+  if (RULE_TITLES[nodeType]) return RULE_TITLES[nodeType]!;
+  if (visual.shape === 'end') return visual.subtitle;
+  const toolName = typeof def.tool === 'string' ? def.tool : typeof def.flowSlug === 'string' ? def.flowSlug : '';
+  if (toolName) {
+    const prefix = findToolPrefix(toolName.toLowerCase());
+    const rest = prefix ? toolName.slice(prefix.length + 1) : toolName;
+    const title = humanizeSlug(rest);
+    if (title) return title;
+  }
+  return BUILT_IN_TITLES[nodeType] ?? humanizeSlug(nodeType);
+}
+
+export interface StepWords {
+  readonly title: string;
+  readonly subtitle: string;
+}
+
+export function describeFlowStep(kind: string, def: Record<string, unknown>, isTerminal = true): StepWords {
+  const visual = classifyFlowStep(kind, def, isTerminal);
+  const explicit = [def.title, def.name].find(value => typeof value === 'string' && value.trim()) as string | undefined;
+  return {
+    title: explicit ? explicit.trim() : buildFallbackTitle(kind, def, visual),
+    subtitle: visual.subtitle,
+  };
+}
+
+export type StepStateKind = 'failed' | 'canceled' | 'waiting' | 'problem' | 'changed' | 'off' | 'diff' | 'done';
+
+export interface StepState {
+  readonly kind: StepStateKind;
+  readonly label: string;
+  readonly tone: 'danger' | 'warning' | 'accent' | 'neutral' | 'brand';
+}
+
+export interface StepStateInput {
+  readonly runStatus?: string | undefined;
+  readonly pathState?: NodePathState | undefined;
+  readonly errorCount?: number | undefined;
+  readonly warningCount?: number | undefined;
+  readonly versionChanged?: boolean | undefined;
+  readonly disabled?: boolean | undefined;
+  readonly diffKind?: RunStepDiffKind | undefined;
+}
+
+const WAITING_STATUSES = new Set(['waiting', 'waiting_approval', 'running']);
+const DONE_STATUSES = new Set(['succeeded', 'skipped']);
+
+export function resolveStepState(input: StepStateInput): StepState | undefined {
+  if (input.runStatus === 'failed' || input.pathState === 'failed') return { kind: 'failed', label: 'Failed', tone: 'danger' };
+  if (input.runStatus === 'cancelled' || input.runStatus === 'canceled' || input.pathState === 'cancelled') {
+    return { kind: 'canceled', label: 'Canceled', tone: 'warning' };
+  }
+  if (input.runStatus && WAITING_STATUSES.has(input.runStatus)) return { kind: 'waiting', label: 'Waiting', tone: 'warning' };
+  const errors = input.errorCount ?? 0;
+  const problems = errors + (input.warningCount ?? 0);
+  if (problems > 0) {
+    return { kind: 'problem', label: `${problems} ${problems === 1 ? 'problem' : 'problems'}`, tone: errors > 0 ? 'danger' : 'warning' };
+  }
+  if (input.versionChanged) return { kind: 'changed', label: 'Changed', tone: 'accent' };
+  if (input.disabled) return { kind: 'off', label: 'Off', tone: 'neutral' };
+  if (input.diffKind && input.diffKind !== 'unchanged') {
+    return { kind: 'diff', label: formatDiffKindLabel(input.diffKind), tone: input.diffKind === 'status_changed' || input.diffKind === 'error_changed' ? 'danger' : 'warning' };
+  }
+  if ((input.runStatus && DONE_STATUSES.has(input.runStatus)) || (!input.runStatus && input.pathState === 'on-path')) {
+    return { kind: 'done', label: 'Done', tone: 'brand' };
+  }
+  return undefined;
+}
+
+export function isStepDisabled(def: Record<string, unknown>): boolean {
+  return def.disabled === true || def.enabled === false;
+}
+
+export function buildStepAriaLabel(words: StepWords, state: StepState | undefined): string {
+  return [words.title, words.subtitle, state?.label].filter(Boolean).join(', ');
+}
+
+const HEXAGON_POINTS = '18,0.75 54,0.75 71.25,36 54,71.25 18,71.25 0.75,36';
+const HEXAGON_RING_POINTS = '16,-3.25 56,-3.25 75.75,36 56,75.25 16,75.25 -3.75,36';
+
+function RuleIcon({ nodeType }: { nodeType: string }) {
+  const props = { size: 30, 'aria-hidden': true } as const;
+  switch (nodeType) {
+    case 'wait':
+    case 'hold_until':
+      return <Clock3 {...props} />;
+    case 'dedupe':
+      return <CopyMinus {...props} />;
+    case 'limit':
+      return <Gauge {...props} />;
+    case 'sort':
+      return <ArrowDownUp {...props} />;
+    case 'split_out':
+      return <Split {...props} />;
+    case 'aggregate':
+      return <Sigma {...props} />;
+    case 'compare_datasets':
+      return <GitCompare {...props} />;
+    default:
+      return <Filter {...props} />;
+  }
+}
+
+function BuiltInIcon({ nodeType }: { nodeType: string }) {
+  const props = { size: 30, 'aria-hidden': true } as const;
+  switch (nodeType) {
+    case 'http_request':
+      return <Globe {...props} />;
+    case 'code':
+    case 'transform':
+      return <Code2 {...props} />;
+    case 'agent':
+      return <Bot {...props} />;
+    case 'cli':
+      return <Terminal {...props} />;
+    case 'respond_to_webhook':
+      return <Reply {...props} />;
+    default:
+      return <Wrench {...props} />;
+  }
+}
+
+function ChannelIcon({ channel }: { channel: MessageChannel }) {
+  const props = { size: 30, 'aria-hidden': true } as const;
+  if (channel === 'push') return <Bell {...props} />;
+  if (channel === 'text') return <MessageSquareText {...props} />;
+  return <Mail {...props} />;
+}
+
+function StepIcon({ visual, nodeType }: { visual: ResolvedStepVisual; nodeType: string }) {
+  switch (visual.shape) {
+    case 'start':
+      return <Play size={30} aria-hidden="true" />;
+    case 'check':
+      return (
+        <>
+          <svg className="studio-check-outline" viewBox="0 0 72 72" aria-hidden="true" focusable="false">
+            <polygon className="studio-check-ring" points={HEXAGON_RING_POINTS} />
+            <polygon className="studio-check-shape" points={HEXAGON_POINTS} />
+          </svg>
+          <GitBranch className="studio-step-glyph" size={28} aria-hidden="true" />
+        </>
+      );
+    case 'wait':
+      return <RuleIcon nodeType={nodeType} />;
+    case 'end':
+      return <span className={`studio-step-end-mark${visual.isExitEnd ? ' is-exit' : ''}`} aria-hidden="true" />;
+    case 'message':
+      if (visual.channel) return <ChannelIcon channel={visual.channel} />;
+      return (
+        <span className="studio-step-app-icon" aria-hidden="true">
+          <AppIcon slug="campaigns" size="lg" />
+        </span>
+      );
+    case 'approval':
+      return (
+        <span className="studio-step-app-icon is-ledger" aria-hidden="true">
+          <AppIcon slug="action-ledger" size="lg" />
+        </span>
+      );
+    default:
+      if (visual.appSlug) {
+        return (
+          <span className="studio-step-app-icon" aria-hidden="true">
+            <AppIcon slug={visual.appSlug} size="lg" />
+          </span>
+        );
+      }
+      if (visual.serviceMark) {
+        return (
+          <span className="studio-step-service-mark" aria-hidden="true">
+            {visual.serviceMark}
+          </span>
+        );
+      }
+      return <BuiltInIcon nodeType={nodeType} />;
+  }
+}
+
+function StatePillIcon({ state }: { state: StepState }) {
+  if (state.kind === 'failed') return <XCircle size={11} aria-hidden="true" />;
+  if (state.kind === 'problem') {
+    return state.tone === 'danger' ? <AlertCircle size={11} aria-hidden="true" /> : <AlertTriangle size={11} aria-hidden="true" />;
+  }
+  return null;
 }
 
 export function isCanvasKey(key: string): boolean {
@@ -243,30 +588,10 @@ export function isCanvasKey(key: string): boolean {
 export function FlowNodeCard({ id, data, selected }: NodeProps<Node<FlowNodeViewData>>) {
   const def = data.definition;
   const status = data.runStatus;
-  const isDisabled = def.disabled === true || def.enabled === false;
+  const isDisabled = isStepDisabled(def);
   const nodeType = String(def.type ?? data.kind);
   const visual = classifyFlowStep(data.kind, def, data.isTerminal ?? true);
-
-  const statusIcon =
-    status === 'succeeded' ? (
-      <CheckCircle2 size={13} aria-hidden="true" />
-    ) : status === 'failed' ? (
-      <XCircle size={13} aria-hidden="true" />
-    ) : status === 'running' ? (
-      <LoaderCircle size={13} aria-hidden="true" />
-    ) : status === 'waiting_approval' ? (
-      <CirclePause size={13} aria-hidden="true" />
-    ) : (
-      <Clock3 size={13} aria-hidden="true" />
-    );
-
-  const displayName = String(def.title ?? def.name ?? def.id);
-  const detailLine =
-    typeof def.tool === 'string'
-      ? def.tool
-      : typeof def.eventName === 'string'
-        ? def.eventName
-        : '';
+  const words = describeFlowStep(data.kind, def, data.isTerminal ?? true);
 
   const pathClass =
     data.pathState === 'on-path'
@@ -280,128 +605,65 @@ export function FlowNodeCard({ id, data, selected }: NodeProps<Node<FlowNodeView
   const diffKind = data.diffKind && data.diffKind !== 'unchanged' ? data.diffKind : undefined;
   const diffClass = diffKind ? ` is-diff-diverged is-diff-${diffKind}` : '';
 
-  const showBadges =
-    Boolean(data.errorCount) ||
-    Boolean(data.warningCount) ||
-    Boolean(status) ||
-    Boolean(data.pinned) ||
-    Boolean(diffKind) ||
-    isDisabled;
+  const state = resolveStepState({
+    runStatus: status,
+    pathState: data.pathState,
+    errorCount: data.errorCount,
+    warningCount: data.warningCount,
+    versionChanged: data.versionChanged,
+    disabled: isDisabled,
+    diffKind,
+  });
+
+  const stateClass = state ? ` is-state-${state.kind}` : '';
+  const channelClass = visual.channel ? ` is-channel-${visual.channel}` : '';
+  const serviceClass = visual.serviceMark ? ' has-service-mark' : '';
+  const appClass = visual.appSlug && !visual.channel ? ' has-app-icon' : '';
+  const detail = [
+    typeof data.durationMs === 'number' ? `${data.durationMs} ms` : '',
+    data.pinned ? 'Pinned test data' : '',
+    typeof data.receiptId === 'string' && data.receiptId ? `Action Ledger receipt ${data.receiptId}` : '',
+  ].filter(Boolean);
 
   return (
     <div
-      className={`studio-flow-node is-shape-${visual.shape}${selected ? ' is-selected' : ''}${isDisabled ? ' is-disabled' : ''}${data.kind === 'trigger' ? ' is-trigger' : ''}${pathClass}${diffClass}`}
+      className={`studio-flow-node is-shape-${visual.shape}${channelClass}${serviceClass}${appClass}${selected ? ' is-selected' : ''}${isDisabled ? ' is-disabled' : ''}${data.kind === 'trigger' ? ' is-trigger' : ''}${data.versionChanged ? ' is-changed' : ''}${pathClass}${diffClass}${stateClass}`}
       data-step-shape={visual.shape}
+      data-step-state={state?.kind}
       data-run-status={status ?? undefined}
       data-path-state={data.pathState}
       data-diff-kind={diffKind}
     >
-      {visual.shape === 'check' && (
-        <svg
-          className="studio-check-outline"
-          viewBox="0 0 248 56"
-          preserveAspectRatio="none"
-          aria-hidden="true"
-          focusable="false"
-        >
-          <polygon
-            points="16,1 232,1 247,28 232,55 16,55 1,28"
-            vectorEffect="non-scaling-stroke"
-          />
-        </svg>
-      )}
-
       {data.kind !== 'trigger' && (
         <Handle type="target" position={Position.Left} className="studio-handle" />
       )}
 
-      {visual.shape === 'start' ? (
-        <div className="studio-step-pill-body">
-          <Play size={13} aria-hidden="true" />
-          <span className="studio-step-pill-label">{displayName}</span>
-        </div>
-      ) : visual.shape === 'check' ? (
-        <div className="studio-step-check-body">
-          <GitBranch size={14} aria-hidden="true" />
-          <span className="studio-step-check-label">{displayName}</span>
-        </div>
-      ) : visual.shape === 'wait' ? (
-        <div className="studio-step-pill-body">
-          {nodeType === 'wait' || nodeType === 'hold_until' ? (
-            <Clock3 size={13} aria-hidden="true" />
-          ) : (
-            <Filter size={13} aria-hidden="true" />
-          )}
-          <span className="studio-step-pill-label">{displayName}</span>
-        </div>
-      ) : visual.shape === 'end' ? (
-        <div className="studio-step-end-body">
-          <span
-            className={`studio-step-end-mark${visual.isExitEnd ? ' is-exit' : ''}`}
-            aria-hidden="true"
-          />
-          <span className="studio-step-end-label">
-            {def.title || def.name ? displayName : visual.subtitle}
-          </span>
-        </div>
-      ) : (
-        <div className="studio-step-card-body">
-          <StepTile visual={visual} nodeType={nodeType} />
-          <div className="studio-step-card-copy">
-            <div className="studio-node-title">{displayName}</div>
-            <div className="studio-step-subtitle">
-              <span>{visual.subtitle}</span>
-              {detailLine && visual.subtitle.toLowerCase() !== detailLine.toLowerCase() && (
-                <span className="studio-step-detail mono">{detailLine}</span>
-              )}
-            </div>
-          </div>
-        </div>
+      <div className="studio-step-icon">
+        <StepIcon visual={visual} nodeType={nodeType} />
+      </div>
+
+      {state && (
+        <span
+          className={`studio-step-state-pill is-${state.kind} is-tone-${state.tone}${state.kind === 'diff' ? ` studio-node-diff-badge is-${diffKind}` : ''}`}
+          title={detail.length ? `${state.label} · ${detail.join(' · ')}` : state.label}
+        >
+          <StatePillIcon state={state} />
+          <span>{state.label}</span>
+        </span>
       )}
 
-      {showBadges && (
-        <div className="studio-node-meta">
-          {isDisabled && <span className="studio-node-disabled-tag">Disabled</span>}
-          {data.pinned && <span className="studio-node-pinned-tag">Pinned</span>}
-          {Boolean(data.errorCount) && (
-            <span className="studio-badge-error mono" title={`${data.errorCount} validation error(s)`}>
-              <AlertCircle size={13} aria-hidden="true" />
-              <span>{data.errorCount}</span>
-            </span>
-          )}
-          {Boolean(data.warningCount) && (
-            <span className="studio-badge-warn mono" title={`${data.warningCount} validation warning(s)`}>
-              <AlertTriangle size={13} aria-hidden="true" />
-              <span>{data.warningCount}</span>
-            </span>
-          )}
-          {status && (
-            <span className={`studio-node-status is-${status} mono`}>
-              {statusIcon}
-              <span>{status.replaceAll('_', ' ')}</span>
-              {typeof data.durationMs === 'number' && <span>{data.durationMs} ms</span>}
-            </span>
-          )}
-          {diffKind && (
-            <span className={`studio-node-diff-badge is-${diffKind} mono`}>
-              {formatDiffKindLabel(diffKind)}
-            </span>
-          )}
-          {typeof data.receiptId === 'string' && data.receiptId && (
-            <span className="studio-node-receipt mono" title={`Action Ledger receipt ${data.receiptId}`}>
-              Receipt {data.receiptId.slice(0, 12)}
-            </span>
-          )}
-        </div>
-      )}
+      <div className="studio-step-words is-ltr" title={words.title}>
+        <div className="studio-step-title">{words.title}</div>
+        <div className="studio-step-subtitle">{words.subtitle}</div>
+      </div>
 
       {data.ports.length > 0 && (
         <div className="studio-node-ports">
           {data.ports.map((port, index) => {
             const top = `${((index + 1) / (data.ports.length + 1)) * 100}%`;
+            const canAdd = Boolean(data.onAddNext && data.addNextPorts?.includes(port));
             return (
               <div className="studio-node-port" key={port}>
-                <BranchPortLabel nodeType={nodeType} port={port} />
                 <Handle
                   type="source"
                   id={port}
@@ -409,7 +671,7 @@ export function FlowNodeCard({ id, data, selected }: NodeProps<Node<FlowNodeView
                   className={`studio-handle${port === 'error' ? ' is-error-port' : ''}`}
                   style={{ top }}
                 />
-                {data.onAddNext && data.addNextPorts?.includes(port) && (
+                {canAdd && (
                   <button
                     type="button"
                     className="studio-node-add nodrag nopan nokey"
@@ -425,6 +687,9 @@ export function FlowNodeCard({ id, data, selected }: NodeProps<Node<FlowNodeView
                     }}
                   >
                     <Plus size={12} aria-hidden="true" />
+                    <span className="studio-node-add-label">
+                      <BranchPortLabel nodeType={nodeType} port={port} />
+                    </span>
                   </button>
                 )}
               </div>

@@ -53,11 +53,19 @@ export function roundCoordinate(value: number): number {
   return Object.is(rounded, -0) ? 0 : rounded;
 }
 
-const NODE_WIDTH = 280;
-const DEFAULT_NODE_HEIGHT = 180;
+export const STEP_ICON_SIZE = 72;
+export const STEP_LABEL_GAP = 10;
+export const STEP_LABEL_WIDTH = 150;
+export const STEP_LABEL_HEIGHT = 54;
+export const STEP_FOOTPRINT_WIDTH = Math.max(STEP_ICON_SIZE, STEP_LABEL_WIDTH);
+export const STEP_FOOTPRINT_HEIGHT = STEP_ICON_SIZE + STEP_LABEL_GAP + STEP_LABEL_HEIGHT;
+export const LAYER_SPACING_X = 240;
+export const ROW_GAP_Y = 40;
+const NODE_WIDTH = STEP_FOOTPRINT_WIDTH;
+const DEFAULT_NODE_HEIGHT = STEP_FOOTPRINT_HEIGHT;
 const HORIZONTAL_GAP = 32;
-const VERTICAL_GAP = 40;
-export const estimateNodeHeight = (node: StudioNode) => Math.max(DEFAULT_NODE_HEIGHT, 105 + getOutputPortsForNode(node).length * 26);
+const VERTICAL_GAP = ROW_GAP_Y;
+export const estimateNodeHeight = (_node: StudioNode) => STEP_FOOTPRINT_HEIGHT;
 const nodeHeight = estimateNodeHeight;
 function assignLayersWithCycleFallback(
   all: readonly StudioNode[],
@@ -110,18 +118,19 @@ export function computeAutoLayout(flow: StudioFlow, options: { forceLayout?: boo
   const saved = options.forceLayout || !isPlainUiRecord(flow.ui?.positions) ? {} : flow.ui.positions;
   for (const node of all) {
     const pos = Object.hasOwn(saved, node.id) ? saved[node.id] : undefined;
-    if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) { result[node.id] = { ...pos }; occupied.push({ ...pos, width: 280, height: nodeHeight(node) }); }
+    if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) { result[node.id] = { ...pos }; occupied.push({ ...pos, width: NODE_WIDTH, height: nodeHeight(node) }); }
   }
   for (const level of levels) {
     let y = 0;
     for (const id of layers.get(level)!) {
       const node = byId.get(id)!;
       if (result[id]) continue;
-      const x = level * 380; const height = nodeHeight(node);
-      while (occupied.some(box => x < box.x + box.width + 32 && x + 280 + 32 > box.x && y < box.y + box.height + 40 && y + height + 40 > box.y)) {
-        y = Math.max(...occupied.filter(box => x < box.x + box.width + 32 && x + 280 + 32 > box.x && y < box.y + box.height + 40 && y + height + 40 > box.y).map(box => box.y + box.height + 40));
+      const x = level * LAYER_SPACING_X; const height = nodeHeight(node);
+      const blocks = (box: { x: number; y: number; width: number; height: number }) => x < box.x + box.width + HORIZONTAL_GAP && x + NODE_WIDTH + HORIZONTAL_GAP > box.x && y < box.y + box.height + VERTICAL_GAP && y + height + VERTICAL_GAP > box.y;
+      while (occupied.some(blocks)) {
+        y = Math.max(...occupied.filter(blocks).map(box => box.y + box.height + VERTICAL_GAP));
       }
-      result[id] = { x, y }; occupied.push({ x, y, width: 280, height }); y += height + 80;
+      result[id] = { x, y }; occupied.push({ x, y, width: NODE_WIDTH, height }); y += height + VERTICAL_GAP;
     }
   }
   return result;
@@ -337,7 +346,7 @@ export function insertNodeIntoFlow(
     const origin = positions[source.nodeId]!;
     const heights = new Map([flow.trigger, ...flow.nodes].map(entry => [entry.id, estimateNodeHeight(entry)]));
     const boxes = Object.entries(positions).map(([id, pos]) => ({ ...pos, width: NODE_WIDTH, height: heights.get(id) ?? DEFAULT_NODE_HEIGHT }));
-    target = resolveNonOverlappingPosition({ x: origin.x + 380, y: origin.y }, boxes, { width: NODE_WIDTH, height: estimateNodeHeight(node) });
+    target = resolveNonOverlappingPosition({ x: origin.x + LAYER_SPACING_X, y: origin.y }, boxes, { width: NODE_WIDTH, height: estimateNodeHeight(node) });
   }
   if (target) positions[node.id] = target;
   return {

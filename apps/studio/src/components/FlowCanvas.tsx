@@ -3,7 +3,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import {
   addEdge,
-  Background,
   Controls,
   MiniMap,
   ReactFlow,
@@ -28,7 +27,7 @@ import type {
   ValidationSummary,
 } from '../lib/types';
 import { useFlowsFrame } from './FlowsAppFrame';
-import { FlowNodeCard } from './FlowNodeCard';
+import { buildStepAriaLabel, describeFlowStep, FlowNodeCard, isStepDisabled, resolveStepState, STEP_ICON_SIZE } from './FlowNodeCard';
 import { StickyNoteNode } from './StickyNoteNode';
 
 const nodeTypes = { flow: FlowNodeCard, note: StickyNoteNode };
@@ -62,6 +61,12 @@ export function resolveEdgePathClass(onPath: boolean): string {
 export type CanvasColorMode = 'light' | 'dark';
 
 export const NODE_ADD_HANDLE_EXTENT = 40;
+
+export const FIT_VIEW_OPTIONS = { maxZoom: 1, padding: 0.15 } as const;
+
+export function prefersReducedMotion(): boolean {
+  return typeof window !== 'undefined' && (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false);
+}
 
 export function resolveSelectionSync(selectedNodeIds: readonly string[], currentSelectedId: string): string | null {
   if (selectedNodeIds.length === 1) return selectedNodeIds[0] === currentSelectedId ? null : selectedNodeIds[0]!;
@@ -249,14 +254,32 @@ function CanvasInner({
         const findings = validation.findingsByNode.get(node.id) ?? [];
         const decoration = node.data.kind === 'note' ? { step: undefined, pathState: undefined } : pathView.nodeDecoration(node.id);
         const step = decoration.step;
+        const isTerminal = !outgoingNodeIds.has(node.id);
+        const errorCount = findings.filter(finding => finding.severity === 'error').length;
+        const warningCount = findings.filter(finding => finding.severity === 'warning').length;
+        const ariaLabel =
+          node.data.kind === 'note'
+            ? undefined
+            : buildStepAriaLabel(
+                describeFlowStep(node.data.kind, node.data.definition, isTerminal),
+                resolveStepState({
+                  runStatus: step?.status,
+                  pathState: decoration.pathState,
+                  errorCount,
+                  warningCount,
+                  disabled: isStepDisabled(node.data.definition),
+                  diffKind: diffByNode?.get(node.id),
+                }),
+              );
         return {
           ...node,
+          ...(ariaLabel ? { ariaLabel } : {}),
           selected: selectedNodeId === node.id,
           data: {
             ...node.data,
-            isTerminal: !outgoingNodeIds.has(node.id),
-            errorCount: findings.filter(finding => finding.severity === 'error').length,
-            warningCount: findings.filter(finding => finding.severity === 'warning').length,
+            isTerminal,
+            errorCount,
+            warningCount,
             pinned: Object.hasOwn(flow.pinData ?? {}, node.id),
             runStatus: step?.status,
             pathState: decoration.pathState,
@@ -294,8 +317,8 @@ function CanvasInner({
     if (!target) return;
     handledFocusSeqRef.current = focusNodeRequest.seq;
     onFocusNodeHandledRef.current?.(focusNodeRequest.seq);
-    const width = target.measured.width ?? 260;
-    const height = target.measured.height ?? 80;
+    const width = target.measured.width ?? STEP_ICON_SIZE;
+    const height = target.measured.height ?? STEP_ICON_SIZE;
     const { x, y } = target.internals.positionAbsolute;
     const zoom = Math.max(getZoom(), 0.85);
     const centerX = computeVisibleCenterX({
@@ -305,7 +328,7 @@ function CanvasInner({
       overlayWidth: measureRightOverlayWidth(canvasRef.current),
       zoom,
     });
-    void setCenter(centerX, y + height / 2, { zoom, duration: 220 });
+    void setCenter(centerX, y + height / 2, { zoom, duration: prefersReducedMotion() ? 0 : 220 });
   }, [focusNodeRequest, nodes, getInternalNode, getZoom, setCenter]);
 
   function handleConnect(connection: Connection) {
@@ -372,9 +395,9 @@ function CanvasInner({
         }}
         deleteKeyCode={resolveDeleteKeyCode({ editable, interactiveDelete, canvasFocused })}
         fitView
+        fitViewOptions={FIT_VIEW_OPTIONS}
         forceColorMode={frame?.mode ?? colorMode}
       >
-        <Background gap={20} size={1} color="var(--studio-canvas-dot)" />
         <Controls className="nokey" />
         <MiniMap
           nodeColor={() => 'var(--studio-node-border)'}

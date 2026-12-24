@@ -7,7 +7,8 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 - Uses `@archwayai/ui` 0.12.0 and wraps every screen in `AppFrame` (`apps/studio/src/components/FlowsAppFrame.tsx`).
 - Signs in through Archway Console's OAuth 2.1 PKCE flow (`/api/auth/sign-in`, `/api/auth/callback`, `/api/auth/sign-out`) when `ARCHWAY_CONSOLE_URL` is configured, keeping the access token sealed in an `HttpOnly` server cookie.
 - Reads Console frame data from `GET /api/apps/v1/frame` on the server and derives the on-screen app name from Console's data (`Automations` when Console says nothing, and when running standalone with `console="none"`).
-- Renders flow steps with distinct shapes by role (dark pill Start, hexagonal Check, neutral pill Wait or rule, Action Ledger Approval, purple Campaigns Message card, neutral Action card with `AppIcon` or service badge, and terminal Done/Exit markers).
+- Renders flow steps with distinct shapes by role (dark Start, hexagonal Check, round Wait or rule, Action Ledger Approval, purple Campaigns Message, neutral Action tile with `AppIcon` or service badge, and terminal Done/Exit markers).
+- Renders Automations steps as 72 × 72 px icon steps with their words outside the icon (see "Icon steps" below).
 - Hydrates live Connect `tools/list` descriptors and observed output schemas into the Studio inspector and data-pill picker, and provides structured HTTP auth (`$secretRef`), pagination, single-step testing, `$blobRef` attachment upload/download, `Cmd+K` quick-add, blank flow creation, side-by-side two-run diff with canvas divergence highlights, 1-click step replay with explicit non-idempotent override confirmation, inline synthetic trigger testing (Webhook, Form, Poll, Manual/Event), unified import (n8n v1/v2, Shopify Flow, OpenAPI 3.x Connect packs), and inline version diffs.
 - The start page (`/`) lists only the organization's own automations: what starts each one in words, its state (`On`, `Paused`, `Draft`) and how the last run ended. A run that failed tints its row and links to that run on the Runs page. The raw error stays on the run. Without a server a last run is a test run, and the row says so.
 - "Never run" means the server said the automation never ran. When the server says nothing about runs, the cell is empty.
@@ -38,7 +39,9 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 | Words for state and what starts an automation | `apps/studio/src/lib/automations.ts` |
 | Words for a run: its result, why it stopped, when and how long | `apps/studio/src/lib/run-words.ts` |
 | Search, filters, status and icons of a list | `apps/studio/src/components/list-parts.tsx` |
-| Step shapes | `apps/studio/src/components/FlowNodeCard.tsx` |
+| Step shapes, icon steps and step words | `apps/studio/src/components/FlowNodeCard.tsx` |
+| Canvas, fit and auto-layout | `apps/studio/src/components/FlowCanvas.tsx`, `apps/studio/src/lib/graph.ts` |
+| Studio tokens | `apps/studio/src/studio.css` |
 | Node inspector (HTTP auth, pagination, live Connect tools) | `apps/studio/src/components/NodeInspector.tsx` |
 | Run trace, side-by-side diff and step replay | `apps/studio/src/components/RunInspector.tsx`, `apps/studio/src/lib/run-diff.ts`, `apps/studio/src/lib/run-replay.ts` |
 | Synthetic trigger tester modal | `apps/studio/src/components/TriggerTesterModal.tsx`, `apps/studio/src/lib/trigger-tester.ts` |
@@ -51,8 +54,54 @@ What the shared design asks of this app and not of every app.
 
 - The app's name on screen comes from Console's data. The repository, the slug, and the packages stay `flows`.
 - A store is optional; organizations without stores run automations at organization scope.
-- Each kind of step has its own shape. Purple marks Archway Campaigns customer-facing message steps; connected third-party services keep a neutral card.
+- Each kind of step has its own shape. Purple marks only what a customer receives; connected outside services keep a neutral white tile.
 - It also runs standalone without Console by passing `console="none"`.
+
+## Icon steps
+
+Automations steps are icons with their words outside. Message flows in Campaigns keep their cards.
+
+- For React Flow every step is an exact 72 × 72 px box. The words sit outside it with `position: absolute`, so a long title never moves the box or a line. In this version the words sit 10 px under the icon, centered and 150 px wide, on the canvas color, so a line that passes there runs behind them.
+- The title is 14/19 semibold, sentence case, at most two lines. The full title is in `title`. It uses the step's `title`, then `name`, then a title built from the step, such as "Wait 2 days", "Total is over 500" or the tool's own name. A step ID is never shown. The second line is 12/16 `--ds-muted` and names the app, never the tool. A message says "Email · Campaigns", "Text message · Campaigns", "App notification · Campaigns" or "Flow in Campaigns".
+- `classifyFlowStep` sorts every step into one of seven shapes:
+
+| Shape | Step types | Look |
+| --- | --- | --- |
+| Start | the trigger | `--studio-start`, round on the side where the flow begins (36 px), other corners 16 px, 30 px icon in `--studio-start-icon` |
+| Check | `branch`, `switch` | Hexagon outline, 1.25 px `--ds-line-strong`, filled with `--ds-card`, 28 px icon |
+| Wait or rule | `wait`, `hold_until`, `dedupe`, `limit`, `sort`, `split_out`, `aggregate`, `compare_datasets` | Circle in `--studio-rule`, 30 px icon. The clock is only for `wait` and `hold_until` |
+| Message | Campaigns steps a customer receives | 16 px radius tile in `--studio-channel-email`, `--studio-channel-text` or `--studio-channel-push`, white 30 px icon, dark icon on push. When the channel is unclear, the Campaigns icon on a white tile |
+| Action | everything else | White `--ds-card` tile, 16 px radius, `--ds-line` border, the app's colored 38 px icon |
+| Approval | `approval` | White tile with the 44 px Action Ledger icon in `--studio-ledger` |
+| End | last `noop`, `stop_and_error` | No tile. An 8 px square and a word: filled for "Done", outlined for "Exit" |
+
+- The 16 outside services in `EXTERNAL_SERVICE_PREFIXES` show their two-letter mark, such as "Sl", at 22 px semibold in the white tile. Flows ships no brand logo files.
+- States: selected is a 2 px `--ds-accent` outline 2 px away, which follows the hexagon on a Check. Ran in the test is a 2 px `--ds-brand` border, Failed a 2 px `--ds-danger` border, Canceled a 2 px solid `--ds-warning` border, Waiting a 2 px `--ds-warning` border, switched off is 55% opacity and changed in this version is a dashed border.
+- A dashed outline means "changed in this version" and nothing else, so lines between steps are solid too.
+- One word shows as an 18 px, 11 px semibold pill in the soft color over the top right corner. Only one shows, in this order: Failed, Canceled, Waiting, problems ("2 problems"), Changed, Off, a run comparison difference, Done.
+- Each step's accessible name is its title, its app and its state word.
+
+### Studio tokens
+
+`studio.css` adds seven tokens on `.studio-canvas`. Components use token names only, never hex values.
+
+| Token | Light | Dark |
+| --- | --- | --- |
+| `--studio-start` | #1c1917 | #09090b, with a `--ds-line-strong` border |
+| `--studio-start-icon` | #ffffff | #fafaf9 |
+| `--studio-rule` | `color-mix(in srgb, var(--ds-line-strong) 16%, var(--ds-card))` | same |
+| `--studio-ledger` | #1c1917 | #52525b |
+| `--studio-channel-email` | `var(--ds-app-campaigns)` | same |
+| `--studio-channel-text` | #b75787 | same |
+| `--studio-channel-push` | #d9ccf2 | same |
+
+The push tile always has a `--ds-line-strong` border. In dark mode all three channel tiles have it.
+
+### Canvas
+
+- The canvas is plain `--ds-subtle`, with no dot grid.
+- Fit view never zooms past 100% and keeps 15% padding (`fitViewOptions={{ maxZoom: 1, padding: 0.15 }}`), so a short flow does not blow up.
+- Saved `ui.positions` are used as they are. Opening a saved flow or template never rewrites them or marks the flow unsaved. Steps without a saved position are laid out left to right, 240 px per column, with room for each step's words.
 
 ## Studio canvas, picker and overview
 
@@ -60,10 +109,10 @@ What the shared design asks of this app and not of every app.
 - Adding a step opens the "What happens next?" slide-over picker from the `+` rail button, a step's `+` handle or `Cmd+K`. It sorts every step into seven categories. They are AI, Action in an app, Data transformation, Flow, Core, Human review and Triggers. A step's `+` handle hides Triggers, because a workflow has one trigger.
 - In the picker, the arrow keys move through rows, `Enter` opens a category or adds a step, and `Escape` steps back a level, then closes the picker and returns focus to whatever opened it. `Tab` keeps its normal focus order. Opening the picker hides the inspector without closing it, so the selected step and any unsaved drafts are still there after `Escape`. At 768px and narrower, the picker docks below the canvas and stays at least 220px tall. The workbench keeps at least 440px of height, and the workspace and stage scroll, so both stay reachable when the keyboard is open.
 - The node inspector opens only when a step is selected. It floats as a bounded card with its own scroll and has two tabs, `Configuration` and `Test results`. Every side panel has a close button. Flow settings stay closed on the JSON and GitOps tabs until opened. At 768px and narrower, panels sit below the stage instead of covering it. From 769px to 1024px, where panels float over the canvas, a newly added step and its `+` button center in the uncovered part of the canvas.
-- During a test run, the trigger, the steps that ran and the edges they took turn teal. A condition lights only the port it took, a switch only its chosen case (neither lights when its output is missing or truncated), and a failed step only its `error` route, or its normal route when it is set to continue on error. A failed `for_each` still lights its `item` edge into any body step that ran. Failed steps get a red ring. A cancelled step gets a dashed amber ring: its incoming edge lights because the run reached it, but its outgoing edges stay dark because it never finished. The inspector shows an `On path`, `Failed`, `Cancelled` or `Not reached` badge.
+- During a test run, the trigger, the steps that ran and the edges they took turn teal. A condition lights only the port it took, a switch only its chosen case (neither lights when its output is missing or truncated), and a failed step only its `error` route, or its normal route when it is set to continue on error. A failed `for_each` still lights its `item` edge into any body step that ran. Failed steps get a red border. A cancelled step gets a solid amber border: its incoming edge lights because the run reached it, but its outgoing edges stay dark because it never finished. The inspector shows an `On path`, `Failed`, `Cancelled` or `Not reached` badge.
 - `Test results` shows the step status, skipped write and pinned badges, the output as JSON, any error and a button to pin the output. A duration badge appears only when the run recorded one; dry-run simulations do not time each step. Before any test run it offers `Test workflow` instead, floating at the bottom of the canvas above the dry-run trace. Testing an unchanged workflow saves no new version. Once the workflow changes after a test, the path highlight goes away, pinning is turned off and `Test results` says `Workflow changed since last test`. Past runs light the canvas only when they ran the version that is open now and that version has no unsaved changes. In view mode with unsaved changes, `Test workflow` asks you to save or discard them first.
 - Workflow cards open in view mode. Without the Flows frame, the whole workspace (canvas, tool rail, picker, inspector and dry-run dock) follows the host page's light or dark theme. Backspace and Delete remove canvas steps only while focus is on the canvas in the Editor tab, never from the toolbar, banners, panels or the Run trace tab. Pressing `Enter` or `Space` on a focused step opens its inspector. Fixture edits stay in the local draft and mark the workflow unsaved. Save, Publish and Test write the definition first, then reconcile fixtures with the server's fixture store, read fresh when its state is unknown. View mode refuses to test while those fixtures differ. A single-step result goes stale once the step or anything upstream changes and can no longer be pinned. A fixture recorded for an HTTP step stays valid until that step's URL, method or pagination changes. On load, an HTTP fixture counts only when it matches the fixture saved in the loaded version; any other server fixture is treated as stale. Single-step tests are refused until Save removes cleared fixtures on the server, and View mode refuses them while the workflow has unsaved changes. Deleting a step drops its fixture, and Undo restores both.
-- Condition steps label their outputs with `True` and `False` pills.
+- Condition steps label their open outputs with `True` and `False` pills beside the `+` button. A connected output shows its port name on the line.
 - `New automation` on the start page reads an n8n export or an Archway file in its own dialog, and leads to the OpenAPI tab of the unified import modal under `For developers`. The editor toolbar's `Import` button opens that modal too.
 - The unified import modal switches between `n8n (v1/v2)`, `Shopify Flow`, and `OpenAPI Connect Pack`, accepts paste or file drop up to 1 MiB, strips raw credentials, and keeps `Create workflow` disabled while any validation error or secret finding remains (`ok === false`). OpenAPI specs preview generated tool counts, read/write classification, and schema hashes with 1-click JSON copy and download.
 - Next to `Test workflow` on the canvas stage, `Test with custom input` opens a synthetic trigger tester modal tailored to `Webhook`, `Form`, `Poll`, and `Manual / Event` triggers. It blocks raw secret literals client-side before sending payloads to dry-run simulation or pinning them on `pinData[flow.trigger.id]`.
