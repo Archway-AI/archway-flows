@@ -16,11 +16,9 @@ import { scopedToolObservationKey } from '../lib/upstream-schema';
 import { buildConnectPollTriggerNode, buildPollArgsSchema, inferPollToolConfig, isPollableConnectTool, sanitizePollArgs } from '../lib/poll-config';
 import {
   applyCodeInputEdit,
-  applyFilterDraftEdit,
   getFilterFieldKey,
   isCodeInputExpr,
   resolveCodeInputView,
-  resolveFilterDraftView,
   switchCodeInputMode,
   type CodeInputDraftEntry,
   type CodeInputModeCache,
@@ -56,14 +54,15 @@ import { computeUpstreamPaths, upstreamIds } from '../lib/upstream-schema';
 import {
   buildHoldUntilPreviewPayload,
   buildPreviewContext,
-  previewFilter,
   useBrowserWasmKernel,
 } from '../lib/wasm-preview';
+import { buildConditionFields, type ConditionPlace } from '../lib/condition-builder';
 import { handleTablistKeyDown } from '../lib/tabs';
 import { computeStepTestSignature, latestStepByNode, resolveStepTestView, resolveTestResultsView, runStepTest, type StepTestPlan } from '../lib/test-path';
 import { reportPinPersistence } from '../lib/pin-sync';
 import { classifyFlowStep } from './FlowNodeCard';
 import { PinDataPanel } from './PinDataPanel';
+import { ConditionBuilder } from './ConditionBuilder';
 import { ExpressionEditor } from './ExpressionEditor';
 import { SchemaForm, type JsonSchema } from './SchemaForm';
 
@@ -119,6 +118,8 @@ interface NodeInspectorProps {
   onOpenFlowSettings?: (() => void) | undefined;
   recentActivity?: { readonly windowDays: number; readonly summary: NodeAnalyticsSummary };
 }
+
+const TRIGGER_FILTER_TYPES: ReadonlySet<string> = new Set(['connections_event', 'webhook', 'poll', 'form', 'chat', 'email', 'mcp_tool']);
 
 export type InspectorTab = 'setup' | 'results';
 
@@ -320,24 +321,38 @@ export function NodeInspector({
     () => buildPreviewContext(flow, node.id, manifests, runSteps, connectTools, observedSchemas),
     [flow, node.id, manifests, runSteps, connectTools, observedSchemas],
   );
-  const filterFieldKey = getFilterFieldKey(node, isTrigger);
-  const activeFilterValue = filterFieldKey ? node[filterFieldKey] : undefined;
-  const isExprCondition = filterFieldKey === 'condition' && isCodeInputExpr(activeFilterValue);
-  const filterView = filterFieldKey && !isExprCondition
-    ? resolveFilterDraftView(activeFilterValue, filterDrafts[node.id], isTrigger)
-    : null;
-  const activeFilterPreview = useMemo(() => {
-    if (!filterFieldKey || activeFilterValue === undefined || isExprCondition || filterView?.error) return null;
-    const targetContext = isTrigger
-      ? previewBundle.triggerPayload
-      : node.type === 'hold_until'
-        ? buildHoldUntilPreviewPayload(node, previewBundle.triggerPayload, {
-            context: previewBundle.context,
-            pinData: flow.pinData,
-          })
-        : previewBundle.context;
-    return previewFilter(activeFilterValue, targetContext, wasmKernel);
-  }, [filterFieldKey, activeFilterValue, isExprCondition, filterView?.error, isTrigger, node, flow.pinData, previewBundle, wasmKernel]);
+  const filterFieldKey = getFilterFieldKey(node, isTrigger)
+    ?? (isTrigger && TRIGGER_FILTER_TYPES.has(node.type) ? 'filter' : null);
+  const conditionPlace: ConditionPlace | null = isTrigger
+    ? 'trigger'
+    : node.type === 'branch' || node.type === 'switch' || node.type === 'hold_until'
+      ? node.type
+      : null;
+  const conditionFields = useMemo(
+    () => (conditionPlace ? buildConditionFields(expressionPaths, conditionPlace) : []),
+    [expressionPaths, conditionPlace],
+  );
+  const conditionPreviewContext = useMemo(() => {
+    const hasTestData = Object.values(previewBundle.sources).some(source => source === 'pinned' || source === 'recorded');
+    if (!hasTestData) return undefined;
+    if (isTrigger) return previewBundle.triggerPayload;
+    if (node.type === 'hold_until') {
+      return buildHoldUntilPreviewPayload(node, previewBundle.triggerPayload, {
+        context: previewBundle.context,
+        pinData: flow.pinData,
+      });
+    }
+    return previewBundle.context;
+  }, [isTrigger, node, flow.pinData, previewBundle]);
+  const commitCondition = (key: string, next: unknown) => {
+    const nextNode: StudioNode = { ...node };
+    if (next === undefined) delete nextNode[key];
+    else nextNode[key] = next;
+    if (node.type === 'hold_until' && Object.hasOwn(nextNode, 'condition')) {
+      delete nextNode.condition;
+    }
+    onChange(nextNode);
+  };
   const schema = match?.inputSchema as JsonSchema | undefined;
   const relevantPickers = useMemo(() => {
     if (match?.pickers && match.pickers.length > 0) return match.pickers;
@@ -2042,50 +2057,56 @@ export function NodeInspector({
         </section>
       )}
 
-      {filterFieldKey && !isExprCondition && filterView && (
+      {filterFieldKey && conditionPlace && (
         <section className="studio-inspector-section" aria-label="Condition filter preview">
-          <div className="studio-field-heading">
-            <h3>{isTrigger ? 'Trigger filter' : node.type === 'hold_until' ? 'Resume event filter' : 'Condition filter'}</h3>
-            {activeFilterPreview && (
-              <span
-                className={`studio-validation-pill${activeFilterPreview.ok ? (activeFilterPreview.matched ? ' is-ok' : ' is-warn') : ' is-error'}`}
-                role="status"
-              >
-                <span className="mono">{activeFilterPreview.engine.toUpperCase()}</span>
-                <span>
-                  {activeFilterPreview.ok
-                    ? activeFilterPreview.matched
-                      ? 'Matches (true)'
-                      : 'No match (false)'
-                    : activeFilterPreview.error}
-                </span>
-              </span>
-            )}
-          </div>
-          <textarea
-            aria-label={isTrigger ? 'Trigger filter JSON' : node.type === 'hold_until' ? 'Resume event filter JSON' : 'Condition filter JSON'}
-            className="studio-textarea mono"
-            rows={5}
-            spellCheck={false}
+          <h3>{isTrigger ? 'Trigger filter' : node.type === 'hold_until' ? 'Resume event filter' : 'Condition'}</h3>
+          <ConditionBuilder
+            key={node.id}
+            place={conditionPlace}
+            label={isTrigger ? 'Trigger filter' : node.type === 'hold_until' ? 'Resume event filter' : 'Condition'}
+            value={node[filterFieldKey]}
             disabled={disabled}
-            value={filterView.raw}
-            onChange={event => {
-              const result = applyFilterDraftEdit(event.target.value, filterView.formatted, isTrigger);
-              setFilterDrafts(current => ({ ...current, [node.id]: result.entry }));
-              if (result.ok) {
-                const nextNode: StudioNode = { ...node, [filterFieldKey]: result.parsed };
-                if (node.type === 'hold_until' && Object.hasOwn(nextNode, 'condition')) {
-                  delete nextNode.condition;
-                }
-                onChange(nextNode);
-              }
-            }}
+            fields={conditionFields}
+            draft={filterDrafts[node.id]}
+            onDraftChange={entry => setFilterDrafts(current => ({ ...current, [node.id]: entry }))}
+            previewContext={conditionPreviewContext}
+            wasmKernel={wasmKernel}
+            expressionPaths={expressionPaths}
+            allowedIds={allowedIds}
+            onChange={next => commitCondition(filterFieldKey, next)}
           />
-          {filterView.error && (
-            <p className="studio-help" role="alert">
-              {filterView.error}
-            </p>
-          )}
+        </section>
+      )}
+
+      {node.type === 'switch' && Array.isArray(node.cases) && (
+        <section className="studio-inspector-section" aria-label="Switch cases">
+          <h3>Paths</h3>
+          {node.cases.map((entry, index) => {
+            if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return null;
+            const record = entry as Record<string, unknown>;
+            const caseKey = record.condition === undefined && record.when !== undefined ? 'when' : 'condition';
+            const caseName = String(record.port ?? record.name ?? `Path ${index + 1}`);
+            return (
+              <div className="studio-condition-case" key={`${node.id}:${index}`}>
+                <h4>{caseName}</h4>
+                <ConditionBuilder
+                  place="switch"
+                  label={`Path ${caseName}`}
+                  value={record[caseKey]}
+                  disabled={disabled}
+                  fields={conditionFields}
+                  previewContext={conditionPreviewContext}
+                  wasmKernel={wasmKernel}
+                  expressionPaths={expressionPaths}
+                  allowedIds={allowedIds}
+                  onChange={next => {
+                    const cases = (node.cases as unknown[]).map((item, at) => (at === index ? { ...record, [caseKey]: next } : item));
+                    onChange({ ...node, cases });
+                  }}
+                />
+              </div>
+            );
+          })}
         </section>
       )}
 
