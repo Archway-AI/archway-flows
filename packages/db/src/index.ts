@@ -30,13 +30,14 @@ export async function withOrgTx<T>(pool: Pool, orgId: string, fn: (client: OrgSc
 }
 
 export async function applyControlPlaneSchema(adminPool: Pool, options: { appRole?: string; appPassword: string }): Promise<void> {
-  const [schema, runtime, phase4, quotaRpcs, quotaReapIds, callbackIndexes, setup] = await Promise.all([
+  const [schema, runtime, phase4, quotaRpcs, quotaReapIds, callbackIndexes, runListIndexes, setup] = await Promise.all([
     readFile(new URL('../../../sql/0001_init.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/0002_phase1_runtime.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/0003_phase4_quotas_audit.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/0004_perf_quota_rpcs.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/0005_agent_ops_quota_reap_ids.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/0006_agent_callback_indexes.sql', import.meta.url), 'utf8'),
+    readFile(new URL('../../../sql/0007_run_list_indexes.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/setup-app-role.sql', import.meta.url), 'utf8'),
   ]);
   const client = await adminPool.connect();
@@ -58,7 +59,7 @@ export async function applyControlPlaneSchema(adminPool: Pool, options: { appRol
     client.release(rollbackError);
     throw error;
   }
-  const indexStatements = callbackIndexes
+  const indexStatements = `${callbackIndexes}\n${runListIndexes}`
     .split(';')
     .map(stmt => stmt.trim())
     .filter(stmt => stmt.length > 0);

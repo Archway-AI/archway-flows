@@ -1293,6 +1293,11 @@ function applySyncValidationMask(row: ObjectValue, nowSec: number): ObjectValue 
   return { ...row, status: 'failed', error_summary: 'output_validation_incomplete' };
 }
 
+// The steps of one run that wait for approval.
+function waitingStepsSql(orgId: string, runRecordId: string): string {
+  return `SELECT 1 AS waits FROM fl_run_steps s WHERE s.org_id = ${orgId} AND s.run_record_id = ${runRecordId} AND s.status = 'waiting_approval'`;
+}
+
 // A definition also holds filters and secret references, so a list reads only these three.
 function triggerColumns(definition: string): string {
   return `${definition}->'trigger'->>'type' AS trigger_type, ${definition}->'trigger'->>'eventName' AS trigger_event_name, ${definition}->'trigger'->>'provider' AS trigger_provider`;
@@ -1888,6 +1893,10 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   const SSE_MAX_SNAPSHOT_OUTPUT_BYTES = 512 * 1024;
   const ALLOWED_RUN_STATUSES = new Set(['pending', 'queued', 'running', 'waiting', 'waiting_approval', 'succeeded', 'failed', 'cancelled', 'timed_out', 'start_failed']);
   const TERMINAL_RUN_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'timed_out', 'start_failed']);
+  // The one rule for "waits for approval": the run is not over, and it or one of its steps waits.
+  // The status filter of the run queries says the same in SQL.
+  const awaitsApproval = (status: unknown, waitingStep: unknown): boolean =>
+    !TERMINAL_RUN_STATUSES.has(String(status)) && (status === 'waiting_approval' || waitingStep === true);
   const validator = deps.validator ?? new PureTsFlowValidator({ strict: true, toolSchemas: DEFAULT_KNOWN_TOOL_SCHEMAS });
   const LIVE_TOOL_SCHEMA_TTL_MS = 30_000;
   const NEGATIVE_LIVE_TOOL_SCHEMA_TTL_MS = 5_000;
@@ -3446,15 +3455,11 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const nowSec = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
     const selectClause = includeCount ? 'SELECT *, COUNT(*) OVER ()::integer AS total_count FROM masked' : 'SELECT * FROM masked';
     const orderClause = filter.orderBy === 'finished_at' ? 'ORDER BY COALESCE(finished_at, started_at) DESC, id DESC' : 'ORDER BY started_at DESC, id DESC';
-    const statusesFilter = filter.statuses && filter.statuses.length > 0 ? [...filter.statuses] : null;
+    const statuses = filter.statuses?.length ? [...filter.statuses] : filter.status ? [filter.status] : null;
     const result = await withOrgTx(deps.pool, orgId, client =>
       client.query<ObjectValue>(
         `WITH masked AS (
            SELECT r.*, f.slug AS flow_slug, k.value_json AS sync_validation_marker,
-                  EXISTS (
-                    SELECT 1 FROM fl_run_steps s
-                    WHERE s.org_id = r.org_id AND s.run_record_id = r.id AND s.status = 'waiting_approval'
-                  ) AS has_waiting_approval_step,
                   CASE
                     WHEN r.status = 'succeeded' AND k.value_json IS NOT NULL THEN
                       CASE
@@ -3471,11 +3476,11 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
              AND ($7::double precision IS NULL OR COALESCE(r.finished_at, r.started_at) >= to_timestamp($7::double precision))
          )
          ${selectClause}
-         WHERE ($2::text IS NULL OR effective_status = $2 OR ($2 = 'waiting_approval' AND effective_status NOT IN ('succeeded','failed','cancelled','timed_out','start_failed') AND has_waiting_approval_step))
-           AND ($6::text[] IS NULL OR effective_status = ANY($6::text[]))
+         WHERE ($2::text[] IS NULL OR effective_status = ANY($2::text[])
+           OR ('waiting_approval' = ANY($2::text[]) AND effective_status <> ALL($6::text[]) AND EXISTS (${waitingStepsSql('masked.org_id', 'masked.id')})))
          ${orderClause}
          LIMIT $5`,
-        [filter.flowSlug ?? null, filter.status ?? null, SYNC_OUTPUT_VALIDATION_NAMESPACE, nowSec, filter.limit, statusesFilter, filter.sinceSec ?? null],
+        [filter.flowSlug ?? null, statuses, SYNC_OUTPUT_VALIDATION_NAMESPACE, nowSec, filter.limit, [...TERMINAL_RUN_STATUSES], filter.sinceSec ?? null],
       ),
     );
     const firstTotal = includeCount ? result.rows[0]?.total_count : undefined;
@@ -3487,7 +3492,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           : result.rows.length;
     const rows = result.rows.map(row => {
       const masked = applySyncValidationMask(row, nowSec);
-      const { sync_validation_marker: _m, effective_status: _e, has_waiting_approval_step: _w, total_count: _t, ...clean } = masked;
+      const { sync_validation_marker: _m, effective_status: _e, total_count: _t, ...clean } = masked;
       return clean;
     });
     return { rows, totalCount };
@@ -3500,7 +3505,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
 
   const listRunsWithValidation = async (
     orgId: string,
-    filter: { flowSlug?: string | null; status?: string | null; limit: number },
+    filter: { flowSlug?: string | null; status?: string | null; statuses?: readonly string[] | null; limit: number },
   ): Promise<ObjectValue[]> => (await queryRunsWithValidation(orgId, filter, false)).rows;
 
   // `runs` are already masked, so a run that reads as finished never offers an approval.
@@ -3508,7 +3513,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (runs.length === 0) return runs;
     const found = await withOrgTx(deps.pool, orgId, client =>
       client.query<ObjectValue>(
-        `SELECT r.id, f.title AS flow_title, ${triggerColumns('v.definition_json')},
+        `SELECT r.id, f.title AS flow_title, ${triggerColumns('v.definition_json')}, EXISTS (${waitingStepsSql('r.org_id', 'r.id')}) AS waiting_step,
                 (SELECT s.ledger_action_id FROM fl_run_steps s
                  WHERE s.org_id = r.org_id AND s.run_record_id = r.id AND s.status = 'waiting_approval' AND s.ledger_action_id IS NOT NULL
                  ORDER BY s.started_at DESC NULLS LAST, s.attempt DESC, s.node_id LIMIT 1) AS pending_action_id
@@ -3522,11 +3527,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const facts = new Map(found.rows.map(row => [row.id, row]));
     return runs.map(run => {
       const fact = facts.get(run.id) ?? {};
+      const waits = awaitsApproval(run.status, fact.waiting_step);
       return {
         ...run,
         flow_title: fact.flow_title ?? null,
         trigger: triggerSummary(fact),
-        pending_action_id: TERMINAL_RUN_STATUSES.has(String(run.status)) ? null : fact.pending_action_id ?? null,
+        awaiting_approval: waits,
+        pending_action_id: waits ? fact.pending_action_id ?? null : null,
       };
     });
   };
@@ -5780,7 +5787,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         `SELECT f.id, f.slug, f.title, f.description, f.status, f.active_version_id, v.version_num AS active_version_num,
                 t.trigger_type, t.trigger_event_name, t.trigger_provider,
                 l.id AS last_run_id, l.status AS last_run_status, l.started_at AS last_run_started_at,
-                l.finished_at AS last_run_finished_at, l.error_summary AS last_run_error_summary, k.value_json AS sync_validation_marker
+                l.finished_at AS last_run_finished_at, l.error_summary AS last_run_error_summary, w.waits IS NOT NULL AS last_run_waiting_step, k.value_json AS sync_validation_marker
          FROM fl_flows f
          LEFT JOIN fl_flow_versions v ON v.org_id = f.org_id AND v.flow_id = f.id AND v.id = f.active_version_id
          LEFT JOIN LATERAL (
@@ -5793,6 +5800,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
            WHERE r.org_id = f.org_id AND r.flow_id = f.id
            ORDER BY r.started_at DESC, r.id DESC LIMIT 1
          ) l ON TRUE
+         LEFT JOIN LATERAL (${waitingStepsSql('f.org_id', 'l.id')} LIMIT 1) w ON TRUE
          LEFT JOIN fl_state_kv k ON k.org_id = f.org_id AND k.namespace = $1 AND k.key = l.id
          ORDER BY f.slug`,
         [SYNC_OUTPUT_VALIDATION_NAMESPACE],
@@ -5803,14 +5811,16 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       const {
         trigger_type: _type, trigger_event_name: _event, trigger_provider: _provider,
         last_run_id: id, last_run_status: status, last_run_started_at: started_at,
-        last_run_finished_at: finished_at, last_run_error_summary: error_summary, sync_validation_marker,
+        last_run_finished_at: finished_at, last_run_error_summary: error_summary, last_run_waiting_step: waitingStep, sync_validation_marker,
         ...flow
       } = row;
       const masked = id ? applySyncValidationMask({ status, error_summary, sync_validation_marker }, nowSec) : null;
       return {
         ...flow,
         trigger: triggerSummary(row),
-        last_run: masked ? { id, status: masked.status, started_at, finished_at, error_summary: masked.error_summary } : null,
+        last_run: masked
+          ? { id, status: masked.status, started_at, finished_at, error_summary: masked.error_summary, awaiting_approval: awaitsApproval(masked.status, waitingStep) }
+          : null,
       };
     });
     return c.json({ flows });
@@ -9961,13 +9971,14 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
 
   app.get('/v1/runs', async (c) => {
     const flow = c.req.query('flow');
-    const status = c.req.query('status');
-    if (status !== undefined && !ALLOWED_RUN_STATUSES.has(status)) return invalid('Invalid status');
+    // One status, or several with commas between them.
+    const statuses = c.req.query('status')?.split(',');
+    if (statuses?.some(status => !ALLOWED_RUN_STATUSES.has(status))) return invalid('Invalid status');
     const limitText = c.req.query('limit');
     const limit = limitText === undefined ? 50 : Number(limitText);
     if (!Number.isInteger(limit) || limit < 1 || limit > 500) return invalid('Invalid limit');
     const orgId = c.get('identity').orgId;
-    const runs = await listRunsWithValidation(orgId, { flowSlug: flow ?? null, status: status ?? null, limit });
+    const runs = await listRunsWithValidation(orgId, { flowSlug: flow ?? null, statuses: statuses ?? null, limit });
     return c.json({ runs: await describeRuns(orgId, runs) });
   });
   app.get('/v1/runs/:runId', async (c) => {
@@ -9976,7 +9987,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (!raw) return c.json({ ok: false, error: 'not_found' }, 404);
     const masked = applySyncValidationMask(raw, deps.nowSec?.() ?? Math.floor(Date.now() / 1000));
     const { sync_validation_marker: _omitted, ...clean } = masked;
-    return c.json(clean);
+    const [run] = await describeRuns(c.get('identity').orgId, [clean]);
+    return c.json(run);
   });
   app.get('/v1/runs/:runId/steps', async (c) => {
     const identity = c.get('identity');

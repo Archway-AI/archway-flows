@@ -292,6 +292,8 @@ test('bootstrap applies migrations before refreshing app role grants in one tran
   const unlockIndex = statements.findIndex(sql => sql.includes("pg_advisory_unlock(hashtextextended('archway-flows:schema-bootstrap-concurrent', 0))"));
   assert.ok(schemaIndex > 0 && migrationIndex > schemaIndex && phase4Index > migrationIndex && quotaRpcIndex > phase4Index && quotaReapIndex > quotaRpcIndex && setupIndex > quotaReapIndex && commitIndex > setupIndex);
   assert.ok(concurrentIndex > commitIndex && unlockIndex > concurrentIndex);
+  const runListIndex = statements.findIndex(sql => sql.includes('CREATE INDEX CONCURRENTLY IF NOT EXISTS fl_runs_org_started_idx'));
+  assert.ok(runListIndex > commitIndex && unlockIndex > runListIndex);
 
   const recoveryStatements: string[] = [];
   let droppedInvalid = false;

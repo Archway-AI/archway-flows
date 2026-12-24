@@ -49,7 +49,7 @@ test('the flow and run lists say what started a run, how the last one ended and 
         if (options.marker) await client.query('INSERT INTO fl_state_kv (org_id,namespace,key,value_json) VALUES ($1,$2,$3,$4)', [org, '_sync_output_validation', id(name, org), JSON.stringify(options.marker)]);
       });
     };
-    const step = async (org: string, runName: string, node: string, status: string, actionId: string, hour: number) => {
+    const step = async (org: string, runName: string, node: string, status: string, actionId: string | null, hour: number) => {
       await withOrgTx(pool!, org, client => client.query(
         'INSERT INTO fl_run_steps (id,org_id,run_record_id,node_id,status,ledger_action_id,started_at) VALUES ($1,$2,$3,$4,$5,$6,$7)',
         [id(`${runName}-${node}`, org), org, id(runName, org), node, status, actionId, at(hour)],
@@ -60,7 +60,7 @@ test('the flow and run lists say what started a run, how the last one ended and 
     await flow(orgA, 'ordered', [order, { id: 'start', type: 'manual' }], 1);
     await flow(orgA, 'drafted', [{ id: 'start', type: 'manual' }, { id: 'start', type: 'webhook', provider: 'stripe', secretRef: 'env:HIDDEN' }]);
     await flow(orgA, 'untouched', []);
-    for (const slug of ['rejected', 'checking', 'unchecked', 'approvals']) await flow(orgA, slug, [order], 1);
+    for (const slug of ['rejected', 'checking', 'unchecked', 'approvals', 'parallel', 'unrecorded', 'stopped']) await flow(orgA, slug, [order], 1);
     await flow(orgB, 'ordered', [order], 1);
     await flow(orgB, 'untouched', [order], 1);
 
@@ -80,6 +80,12 @@ test('the flow and run lists say what started a run, how the last one ended and 
     await step(orgA, 'branch-waits', 'ask', 'waiting_approval', 'action-branch', 10);
     await run(orgA, 'ended', 'approvals', 'cancelled', 9);
     await step(orgA, 'ended', 'ask', 'waiting_approval', 'action-stale', 9);
+    // One branch of a parallel run asks while the run itself still says running.
+    await run(orgA, 'parallel-waits', 'parallel', 'running', 8);
+    await step(orgA, 'parallel-waits', 'ask', 'waiting_approval', null, 8);
+    await run(orgA, 'no-step-yet', 'unrecorded', 'waiting_approval', 7);
+    await run(orgA, 'late', 'stopped', 'timed_out', 1);
+    await run(orgA, 'unstarted', 'stopped', 'start_failed', 0);
 
     const app = createApp({
       pool,
@@ -93,7 +99,7 @@ test('the flow and run lists say what started a run, how the last one ended and 
     const read = async (path: string, token = 'a') => {
       const response = await app.request(path, { headers: { authorization: `Bearer ${token}` } });
       assert.equal(response.status, 200);
-      return await response.json() as { flows: Json[]; runs: Json[] };
+      return await response.json() as Json & { flows: Json[]; runs: Json[] };
     };
     const flows = new Map((await read('/v1/flows')).flows.map(item => [item.slug, item]));
     const runs = new Map((await read('/v1/runs?limit=500')).runs.map(item => [item.id, item]));
@@ -102,7 +108,7 @@ test('the flow and run lists say what started a run, how the last one ended and 
     assert.deepEqual(flows.get('drafted')?.trigger, { type: 'webhook', provider: 'stripe' }, 'with nothing active the newest version counts');
     assert.equal(flows.get('untouched')?.trigger, null);
     assert.equal(flows.get('untouched')?.last_run, null, 'another organization ran a flow with this name');
-    assert.deepEqual(flows.get('ordered')?.last_run, { id: id('newer'), status: 'failed', started_at: at(10), finished_at: at(10), error_summary: 'CONNECT_TRANSPORT' }, 'the newest run wins, embedded children included');
+    assert.deepEqual(flows.get('ordered')?.last_run, { id: id('newer'), status: 'failed', started_at: at(10), finished_at: at(10), error_summary: 'CONNECT_TRANSPORT', awaiting_approval: false }, 'the newest run wins, embedded children included');
 
     for (const [slug, name, status, error] of [
       ['rejected', 'rejected-run', 'failed', 'output_rejected'],
@@ -123,9 +129,30 @@ test('the flow and run lists say what started a run, how the last one ended and 
     assert.equal(runs.get(id('older'))?.pending_action_id, null);
     assert.equal(runs.has(id('theirs', orgB)), false);
 
+    const waiting = ['waits', 'branch-waits', 'parallel-waits', 'no-step-yet'].map(name => id(name));
+    assert.deepEqual([...runs.values()].filter(item => item.awaiting_approval).map(item => item.id).sort(), [...waiting].sort());
+    for (const [slug, name] of [['approvals', 'waits'], ['parallel', 'parallel-waits'], ['unrecorded', 'no-step-yet']] as const) {
+      const last = flows.get(slug)?.last_run as Json;
+      assert.deepEqual([last.id, last.awaiting_approval], [id(name), true], `the automation list agrees on ${name}`);
+    }
+    assert.deepEqual([runs.get(id('parallel-waits'))?.status, runs.get(id('parallel-waits'))?.pending_action_id], ['running', null], 'a step can wait before its approval is filed');
+
+    const ids = async (query: string) => (await read(`/v1/runs?${query}`)).runs.map(item => item.id);
+    assert.deepEqual(await ids('status=waiting_approval'), waiting, 'newest first');
+    assert.deepEqual(await ids('status=failed%2Ctimed_out%2Cstart_failed&flow=stopped'), [id('late'), id('unstarted')]);
+    assert.deepEqual(await ids('status=failed%2Cwaiting_approval&flow=parallel'), [id('parallel-waits')]);
+    assert.deepEqual(await ids('status=failed&limit=1'), [id('newer')], 'a filtered list reaches past the newest runs of any result');
+    for (const bad of ['failed,nonsense', 'failed,', '']) {
+      assert.equal((await app.request(`/v1/runs?status=${encodeURIComponent(bad)}`, { headers: { authorization: 'Bearer a' } })).status, 400, `status=${bad}`);
+    }
+
+    const one = await read(`/v1/runs/${id('parallel-waits')}`);
+    assert.deepEqual([one.flow_title, one.awaiting_approval, one.trigger], ['Title of parallel', true, { type: 'connections_event', event_name: 'order_created' }], 'one run reads like its line in the list');
+
     const theirs = await read('/v1/flows', 'b');
     assert.deepEqual(theirs.flows.map(item => (item.last_run as Json).id), [id('theirs', orgB), id('theirs-only', orgB)]);
     assert.deepEqual((await read('/v1/runs', 'b')).runs.map(item => item.flow_title).sort(), ['Title of ordered', 'Title of untouched']);
+    assert.equal((await app.request(`/v1/runs/${id('parallel-waits')}`, { headers: { authorization: 'Bearer b' } })).status, 404);
   } finally {
     await pool?.end();
     await admin.end();

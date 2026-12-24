@@ -60,15 +60,16 @@ services:
         \i /sql/setup-app-role.sql
         COMMIT;
         SQL
-        for idx in fl_state_kv_agent_cb_outbox_due_idx fl_state_kv_agent_cb_outbox_lease_idx fl_runs_org_terminal_finished_idx fl_dedupe_keys_agent_cb_expires_idx fl_state_kv_agent_cb_approval_ts_expires_idx; do
+        for idx in fl_state_kv_agent_cb_outbox_due_idx fl_state_kv_agent_cb_outbox_lease_idx fl_runs_org_terminal_finished_idx fl_dedupe_keys_agent_cb_expires_idx fl_state_kv_agent_cb_approval_ts_expires_idx fl_runs_org_started_idx; do
           invalid=$$(psql -tAq -v ON_ERROR_STOP=1 -c "SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid WHERE n.nspname = 'public' AND c.relname = '$${idx}' AND NOT i.indisvalid;")
           if [ "$$invalid" = "1" ]; then
             psql -q -v ON_ERROR_STOP=1 -c "DROP INDEX CONCURRENTLY IF EXISTS public.\"$${idx}\";"
           fi
         done
         psql -q -v ON_ERROR_STOP=1 -f /sql/0006_agent_callback_indexes.sql
-        valid_count=$$(psql -tAq -v ON_ERROR_STOP=1 -c "SELECT COUNT(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid WHERE n.nspname = 'public' AND c.relname IN ('fl_state_kv_agent_cb_outbox_due_idx','fl_state_kv_agent_cb_outbox_lease_idx','fl_runs_org_terminal_finished_idx','fl_dedupe_keys_agent_cb_expires_idx','fl_state_kv_agent_cb_approval_ts_expires_idx') AND i.indisvalid;")
-        [ "$$valid_count" = "5" ]
+        psql -q -v ON_ERROR_STOP=1 -f /sql/0007_run_list_indexes.sql
+        valid_count=$$(psql -tAq -v ON_ERROR_STOP=1 -c "SELECT COUNT(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid WHERE n.nspname = 'public' AND c.relname IN ('fl_state_kv_agent_cb_outbox_due_idx','fl_state_kv_agent_cb_outbox_lease_idx','fl_runs_org_terminal_finished_idx','fl_dedupe_keys_agent_cb_expires_idx','fl_state_kv_agent_cb_approval_ts_expires_idx','fl_runs_org_started_idx') AND i.indisvalid;")
+        [ "$$valid_count" = "6" ]
 
   temporal-init:
     image: postgres:18-alpine
