@@ -208,30 +208,54 @@ async function importShopifyFlowFile(options: Options, io: CliIo): Promise<numbe
     ...(options.timezone ? { timezone: options.timezone } : {}),
     toolDescriptors: shopifyToolDescriptors(),
   });
-  const leakedSecrets = scanRawSecrets(imported.definition).length;
+  const leakedSecrets = scanRawSecrets(imported.definition).length + scanRawSecrets(imported.report).length;
   const ok = imported.ok && leakedSecrets === 0;
   const slug = typeof imported.definition.slug === 'string' ? imported.definition.slug : null;
   const { report } = imported;
+  const safeSourceName = sanitizeUntrustedText(report.sourceName) ?? 'Untitled';
   if (ok && options.out) await writeFile(options.out, json(imported.definition), { flag: 'wx' });
   if (options.json) {
+    if (leakedSecrets > 0) {
+      io.stdout(json({
+        ok: false,
+        slug: null,
+        error: 'raw_secrets_forbidden',
+        leakedSecrets,
+        counts: {
+          mappedNodes: report.mappedNodes,
+          fallbackNodes: report.fallbackNodes,
+          totalSourceNodes: report.totalSourceNodes,
+          strippedCredentials: report.strippedCredentials,
+        },
+      }));
+      return 1;
+    }
     io.stdout(json({
       ok,
       slug,
-      ...(leakedSecrets > 0 ? { error: 'raw_secrets_forbidden' } : {}),
       ...(ok && options.out ? { out: options.out } : {}),
       ...(ok && !options.out ? { definition: imported.definition } : {}),
       report,
     }));
     return ok ? 0 : 1;
   }
+  if (leakedSecrets > 0) {
+    io.stderr(
+      [
+        `Failed to import Shopify Flow "${safeSourceName}"`,
+        'Refused: raw secrets were detected in the imported flow or report; output withheld',
+        'Nothing written',
+      ].join('\n') + '\n',
+    );
+    return 1;
+  }
   const errors = report.validation.findings.filter(finding => finding.severity === 'error');
   const lines = [
-    `${ok ? 'Imported' : 'Failed to import'} Shopify Flow "${report.sourceName}"${slug ? ` as ${slug}` : ''}`,
+    `${ok ? 'Imported' : 'Failed to import'} Shopify Flow "${safeSourceName}"${slug ? ` as ${slug}` : ''}`,
     `Nodes: ${report.mappedNodes} mapped, ${report.fallbackNodes} fallback, ${report.totalSourceNodes} source`,
     `Expressions translated: ${report.translatedExpressions}; credentials stripped: ${report.strippedCredentials}; cycles dropped: ${report.droppedCycles}`,
-    ...(leakedSecrets > 0 ? ['Refused: the imported definition still contains raw secrets'] : []),
-    ...(errors.length ? [`Errors (${errors.length}):`, ...errors.map(finding => `  - ${finding.rule} ${finding.path}: ${finding.message}`)] : []),
-    ...(report.warnings.length ? [`Warnings (${report.warnings.length}):`, ...report.warnings.map(warning => `  - ${warning.code}: ${warning.message}`)] : []),
+    ...(errors.length ? [`Errors (${errors.length}):`, ...errors.map(finding => `  - ${finding.rule} ${sanitizeUntrustedText(finding.path) ?? ''}: ${sanitizeUntrustedText(finding.message) ?? ''}`)] : []),
+    ...(report.warnings.length ? [`Warnings (${report.warnings.length}):`, ...report.warnings.map(warning => `  - ${warning.code}: ${sanitizeUntrustedText(warning.message) ?? ''}`)] : []),
     ok ? (options.out ? `Wrote ${options.out}` : 'Pass --out <path> to write the definition or --json to print it') : 'Nothing written',
   ];
   (ok ? io.stdout : io.stderr)(`${lines.join('\n')}\n`);

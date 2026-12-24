@@ -405,7 +405,7 @@ const SHOPIFY_RECIPE_INSTALL_MAX_BODY_BYTES = 64 * 1024;
 const SHOPIFY_RECIPES_PATH = '/v1/recipes/shopify';
 const SHOPIFY_RECIPE_INSTALL_PATH_RE = /^\/v1\/recipes\/shopify\/[^/]+\/install$/;
 const SHOPIFY_BRIDGE_NONCE_SCOPE = 'shopify_bridge_nonce';
-const SHOPIFY_BRIDGE_NONCE_TTL_SEC = 600;
+const SHOPIFY_BRIDGE_NONCE_TTL_SEC = 605;
 const SHOPIFY_RECIPE_INSTALL_KEYS = new Set(['shopDomain', 'shopId', 'enabledModules', 'connectProfileSlug', 'idempotencyKey']);
 const SHOPIFY_MODULE_RE = /^[a-z0-9_-]{1,64}$/;
 const SHOPIFY_IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9:._-]{1,256}$/;
@@ -2859,10 +2859,18 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       },
     }),
   );
+  const preAuthClientKey = (c: import('hono').Context<{ Variables: Variables }>) => {
+    const rawIp = (c.req.header('cf-connecting-ip') ?? c.req.header('x-real-ip') ?? c.req.header('x-forwarded-for')?.split(',')[0])?.trim();
+    return rawIp && rawIp.length <= 64 ? rawIp : 'global';
+  };
   app.get('/v1/openapi.json', (c) => discoveryJson(buildFlowsOpenApiSpec(discoveryOrigin(c))));
   app.use('/v1/*', async (c, next) => {
     if (c.req.path.startsWith('/v1/ingress/')) return next();
-    if (isShopifyRecipePath(c.req.path) && c.req.header('x-archway-signature') !== undefined) return next();
+    if (isShopifyRecipePath(c.req.path) && c.req.header('x-archway-signature') !== undefined) {
+      const preLimited = rateLimit('preauth', `shopify_recipes:${preAuthClientKey(c)}`);
+      if (preLimited) return preLimited;
+      return next();
+    }
     const token = bearer(c.req.header('authorization'));
     const identity = token ? await deps.authResolver(token) : null;
     if (identity && !('orgId' in identity)) return c.json({ ok: false, error: identity.error }, identity.status);
@@ -2894,7 +2902,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       if (method === 'POST' && !canAuthor(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
       const throttled = rateLimit('recipes', identity.orgId);
       if (throttled) return throttled;
-      return { kind: 'bearer', orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'editor' };
+      return { kind: 'bearer', orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'unknown' };
     }
     if (!deps.shopifyBridgeSecret) return c.json({ ok: false, error: 'shopify_bridge_unconfigured' }, 503);
     const nonce = c.req.header('x-archway-nonce') ?? '';
@@ -2924,7 +2932,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
        VALUES ($1,$2,$3,$4,to_timestamp($5::double precision),to_timestamp($5::double precision + $6::double precision))
        ON CONFLICT (org_id,scope,dedupe_key) DO UPDATE
          SET metadata_json=EXCLUDED.metadata_json,created_at=EXCLUDED.created_at,expires_at=EXCLUDED.expires_at
-         WHERE fl_dedupe_keys.expires_at IS NOT NULL AND fl_dedupe_keys.expires_at <= to_timestamp($5::double precision)
+         WHERE fl_dedupe_keys.expires_at IS NOT NULL AND fl_dedupe_keys.expires_at < to_timestamp($5::double precision)
        RETURNING dedupe_key`,
       [orgId, SHOPIFY_BRIDGE_NONCE_SCOPE, `${verified.shopId}:${nonce}`, JSON.stringify({ shop_domain: verified.shopDomain, method, pathname: c.req.path }), nowSec, SHOPIFY_BRIDGE_NONCE_TTL_SEC],
     ));
@@ -2987,6 +2995,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       return c.json({ ok: false, error: 'invalid_idempotency_key' }, 400);
     }
     const enabled = body.enabledModules;
+    if (caller.kind === 'bridge' && enabled === undefined) {
+      return c.json({ ok: false, error: 'invalid_enabled_modules' }, 400);
+    }
     if (enabled !== undefined) {
       if (!Array.isArray(enabled) || enabled.length > 20 || !enabled.every(module => typeof module === 'string' && SHOPIFY_MODULE_RE.test(module))) {
         return c.json({ ok: false, error: 'invalid_enabled_modules' }, 400);
@@ -9194,11 +9205,6 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (result.kind === 'quota_exceeded') return quotaExceededResponse(result.error, { extra: { flow_slug: flowSlug, cursor: result.cursor, revision: result.revision, started: result.started, duplicates: result.duplicates } });
     return c.json({ ok: true, flow_slug: flowSlug, cursor: result.cursor, revision: result.revision, started: result.started, duplicates: result.duplicates }, 202);
   });
-
-  const preAuthClientKey = (c: import('hono').Context<{ Variables: Variables }>) => {
-    const rawIp = (c.req.header('cf-connecting-ip') ?? c.req.header('x-real-ip') ?? c.req.header('x-forwarded-for')?.split(',')[0])?.trim();
-    return rawIp && rawIp.length <= 64 ? rawIp : 'global';
-  };
 
   const handleFormOrChatIngress = (kind: 'form' | 'chat') => async (c: import('hono').Context<{ Variables: Variables }>) => {
     const preLimited = rateLimit('preauth', `${kind}:${preAuthClientKey(c)}`);

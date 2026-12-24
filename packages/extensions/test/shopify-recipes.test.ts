@@ -75,8 +75,25 @@ test('every recipe builds a strictly valid, secret-free definition that dry-runs
       assert.equal(sim.finalStatus, 'succeeded');
     }
   }
-  const checkout = await simulateFlowDryRun(getShopifyRecipe('shopify-abandoned-checkout-recovery')!.buildDefinition(), { strictKernelExpr: true });
-  assert.deepEqual(checkout.steps.map(s => s.nodeId), ['is_recoverable', 'get_profile', 'is_subscribed', 'track_recovery']);
+  const checkoutDefinition = getShopifyRecipe('shopify-abandoned-checkout-recovery')!.buildDefinition();
+  const checkout = await simulateFlowDryRun(checkoutDefinition, { strictKernelExpr: true });
+  assert.deepEqual(checkout.steps.map(s => s.nodeId), ['is_abandoned_candidate', 'wait_abandonment_window', 'get_profile', 'is_subscribed', 'track_recovery']);
+  const completedCheckout = await simulateFlowDryRun(checkoutDefinition, {
+    strictKernelExpr: true,
+    triggerPayload: {
+      deliveryId: 'whd_checkout_completed',
+      payload: {
+        id: 450789470,
+        email: 'shopper@example.com',
+        abandoned_checkout_url: 'https://store.myshopify.com/checkouts/ac_450789470',
+        completed_at: '2026-12-23T12:00:00Z',
+        total_price: '149.00',
+        currency: 'USD',
+      },
+    },
+  });
+  assert.equal(completedCheckout.ok, true);
+  assert.deepEqual(completedCheckout.steps.map(s => s.nodeId), ['is_abandoned_candidate']);
   assert.throws(() => SHOPIFY_RECIPE_CATALOG[0]!.buildDefinition({ connectProfileSlug: 'Bad Profile' }), /connectProfileSlug/);
 });
 

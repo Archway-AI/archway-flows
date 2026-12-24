@@ -300,6 +300,26 @@ test('import-shopify-flow fails closed without writing --out and rejects unsuppo
   await writeFile(notJson, '{not json');
   const empty = join(dir, 'empty.json');
   await writeFile(empty, JSON.stringify({ name: 'Empty' }));
+  const oversized = join(dir, 'oversized.json');
+  await writeFile(oversized, `${' '.repeat(2 * 1024 * 1024 + 16)}{}`);
+  const secretToken = `${'sk_live'}_${'0123456789abcdef0123456789abcdef'}`;
+  const secretFlowPath = join(dir, 'secret-flow.json');
+  await writeFile(secretFlowPath, JSON.stringify({
+    name: `Leaky ${secretToken}`,
+    trigger: { type: 'order_created' },
+    steps: [{ id: 'notify', type: 'ACTION', action: 'send_slack_message', properties: { channel: 'ops', message: `Alert ${secretToken}` } }],
+  }));
+  const secretOut = join(dir, 'secret-out.flow.json');
+  const secretJson = capture();
+  assert.equal(await runCli(['import-shopify-flow', secretFlowPath, '--out', secretOut, '--json'], secretJson.io), 1);
+  assert.equal(secretJson.out().includes(secretToken), false);
+  assert.equal(secretJson.err().includes(secretToken), false);
+  assert.equal(JSON.parse(secretJson.out()).error, 'raw_secrets_forbidden');
+  const secretText = capture();
+  assert.equal(await runCli(['import-shopify-flow', secretFlowPath, '--out', secretOut], secretText.io), 1);
+  assert.equal(secretText.out().includes(secretToken), false);
+  assert.equal(secretText.err().includes(secretToken), false);
+  await assert.rejects(readFile(secretOut, 'utf8'), /ENOENT/);
   const failures: Array<[string[], RegExp]> = [
     [['import-shopify-flow'], /requires a Shopify Flow export file path/],
     [['import-shopify-flow', inputPath, '--slug', 'Bad Slug'], /--slug must match/],
@@ -316,6 +336,7 @@ test('import-shopify-flow fails closed without writing --out and rejects unsuppo
     [['import-shopify-flow', inputPath, '--timezone'], /Missing value for --timezone/],
     [['import-shopify-flow', inputPath, 'extra'], /Unexpected positional argument/],
     [['import-shopify-flow', dir], /Shopify Flow path must be a file/],
+    [['import-shopify-flow', oversized], /exceeds 2097152 bytes/],
     [['import-shopify-flow', notJson], /Shopify Flow file is not valid JSON/],
     [['import-shopify-flow', empty], /contains no trigger or steps/],
     [['import-n8n', inputPath, '--timezone', 'UTC'], /--timezone is only supported by import-shopify-flow/],

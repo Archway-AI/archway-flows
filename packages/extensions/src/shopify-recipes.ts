@@ -38,7 +38,7 @@ function abandonedCheckoutRecovery(): FlowDefinition {
     schema: 'archway.flows.definition.v1',
     slug: 'shopify-abandoned-checkout-recovery',
     title: 'Recover abandoned Shopify checkouts',
-    description: 'When a Shopify checkout is abandoned with a cart worth at least $50, confirm the shopper is subscribed in Klaviyo and track a recovery event that starts the win-back flow.',
+    description: 'Waits 1 hour after an incomplete Shopify checkout update with a shopper email and abandoned checkout URL, confirms the shopper is subscribed in Klaviyo, and tracks a recovery event.',
     tenant: { connectProfileSlug: 'store-primary' },
     trigger: {
       id: 'on_checkout_abandoned',
@@ -51,15 +51,21 @@ function abandonedCheckoutRecovery(): FlowDefinition {
     },
     nodes: [
       {
-        id: 'is_recoverable',
+        id: 'is_abandoned_candidate',
         type: 'branch',
         condition: {
           op: 'and',
           children: [
-            { op: 'exists', path: 'trigger.payload.customer.id', value: true },
-            { op: 'gte', path: 'trigger.payload.total_price_cents', value: 5000 },
+            { op: 'exists', path: 'trigger.payload.email', value: true },
+            { op: 'exists', path: 'trigger.payload.abandoned_checkout_url', value: true },
+            { op: 'eq', path: 'trigger.payload.completed_at', value: null },
           ],
         },
+      },
+      {
+        id: 'wait_abandonment_window',
+        type: 'wait',
+        durationSec: 3600,
       },
       {
         id: 'get_profile',
@@ -67,7 +73,7 @@ function abandonedCheckoutRecovery(): FlowDefinition {
         tool: 'klaviyo_get_profile',
         schemaHash: top25Pin('klaviyo_get_profile'),
         sideEffects: 'none',
-        args: { profile_id: { $expr: 'trigger.payload.customer.id' } },
+        args: { profile_id: { $expr: 'trigger.payload.email' } },
       },
       {
         id: 'is_subscribed',
@@ -89,8 +95,9 @@ function abandonedCheckoutRecovery(): FlowDefinition {
       },
     ],
     edges: [
-      { from: 'on_checkout_abandoned', port: 'out', to: 'is_recoverable' },
-      { from: 'is_recoverable', port: 'true', to: 'get_profile' },
+      { from: 'on_checkout_abandoned', port: 'out', to: 'is_abandoned_candidate' },
+      { from: 'is_abandoned_candidate', port: 'true', to: 'wait_abandonment_window' },
+      { from: 'wait_abandonment_window', port: 'out', to: 'get_profile' },
       { from: 'get_profile', port: 'out', to: 'is_subscribed' },
       { from: 'is_subscribed', port: 'true', to: 'track_recovery' },
     ],
@@ -100,20 +107,22 @@ function abandonedCheckoutRecovery(): FlowDefinition {
         payload: {
           id: 450789469,
           email: 'shopper@example.com',
-          total_price_cents: 14900,
+          abandoned_checkout_url: 'https://store.myshopify.com/checkouts/ac_450789469',
+          completed_at: null,
+          total_price: '149.00',
           currency: 'USD',
-          customer: { id: 'cust_207119551' },
         },
       },
-      get_profile: { profile_id: 'cust_207119551', email: 'shopper@example.com', subscribed: true },
+      get_profile: { profile_id: 'prof_207119551', email: 'shopper@example.com', subscribed: true },
     },
     ui: {
       positions: {
         on_checkout_abandoned: { x: 0, y: 200 },
-        is_recoverable: { x: 320, y: 200 },
-        get_profile: { x: 640, y: 200 },
-        is_subscribed: { x: 960, y: 200 },
-        track_recovery: { x: 1280, y: 200 },
+        is_abandoned_candidate: { x: 320, y: 200 },
+        wait_abandonment_window: { x: 640, y: 200 },
+        get_profile: { x: 960, y: 200 },
+        is_subscribed: { x: 1280, y: 200 },
+        track_recovery: { x: 1600, y: 200 },
       },
     },
   } as FlowDefinition;
@@ -175,7 +184,7 @@ const RECIPE_SOURCES: readonly RecipeSource[] = [
   {
     slug: 'shopify-abandoned-checkout-recovery',
     title: 'Recover abandoned checkouts',
-    summary: 'Tracks a Klaviyo recovery event for subscribed shoppers who abandon a checkout worth $50 or more.',
+    summary: 'Waits 1 hour after an incomplete checkout update with a shopper email, verifies Klaviyo consent, and tracks a recovery event.',
     category: 'marketing',
     triggerLabel: 'Checkout abandoned',
     estimatedMinutesSaved: 15,

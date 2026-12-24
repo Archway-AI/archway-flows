@@ -322,16 +322,23 @@ test('Postgres 18 API: Shopify recipes list and install idempotently over Bearer
   assert.equal(bridgeAudit.audit[0]!.metadata_json.via, 'shopify_bridge');
   assert.equal(bridgeAudit.audit[0]!.metadata_json.shop_domain, 'bridge-shop.myshopify.com');
   assert.equal(bridgeAudit.audit[0]!.metadata_json.idempotency_key, bridgeIdempotencyKey);
-  assert.deepEqual(bridgeAudit.nonces, { n: 3, ttl: 600 });
+  assert.deepEqual(bridgeAudit.nonces, { n: 3, ttl: 605 });
 
   const listedForShop = await signedRequest(app, { shopId, shopDomain: 'bridge-shop.myshopify.com' });
   assert.equal(listedForShop.body.recipes.find((r: any) => r.slug === slug).installed, true);
   assert.ok((await bearerGet(tokEditorA)).body.recipes.find((r: any) => r.slug === slug).installed === false);
 
-  const mismatch = await signedRequest(app, { method: 'POST', path: installPath(slug), shopId, shopDomain: 'bridge-shop.myshopify.com', body: shopBody({}, 'other-shop.myshopify.com', shopId) });
+  const missingEnabledModules = await signedRequest(app, {
+    method: 'POST', path: installPath(slug), shopId, shopDomain: 'bridge-shop.myshopify.com',
+    body: shopBody({}, 'bridge-shop.myshopify.com', shopId),
+  });
+  assert.equal(missingEnabledModules.status, 400);
+  assert.equal(missingEnabledModules.body.error, 'invalid_enabled_modules');
+
+  const mismatch = await signedRequest(app, { method: 'POST', path: installPath(slug), shopId, shopDomain: 'bridge-shop.myshopify.com', body: shopBody({ enabledModules: [] }, 'other-shop.myshopify.com', shopId) });
   assert.equal(mismatch.status, 400);
   assert.equal(mismatch.body.error, 'shop_mismatch');
-  const idMismatch = await signedRequest(app, { method: 'POST', path: installPath(slug), shopId, shopDomain: 'bridge-shop.myshopify.com', body: shopBody({}, 'bridge-shop.myshopify.com', `gid://shopify/Shop/${shopId}`) });
+  const idMismatch = await signedRequest(app, { method: 'POST', path: installPath(slug), shopId, shopDomain: 'bridge-shop.myshopify.com', body: shopBody({ enabledModules: [] }, 'bridge-shop.myshopify.com', `gid://shopify/Shop/${shopId}`) });
   assert.equal(idMismatch.status, 400);
   assert.equal(idMismatch.body.error, 'shop_mismatch');
   const emptyBridgeBody = await signedRequest(app, { method: 'POST', path: installPath(slug), shopId, shopDomain: 'bridge-shop.myshopify.com', body: '' });
@@ -342,7 +349,7 @@ test('Postgres 18 API: Shopify recipes list and install idempotently over Bearer
   });
   assert.equal(bridgeMissing.status, 422);
   assert.deepEqual(bridgeMissing.body.missingModules, ['crm', 'helpdesk', 'campaigns']);
-  const bridgeUnknown = await signedRequest(app, { method: 'POST', path: installPath('unknown-recipe'), shopId, shopDomain: 'bridge-shop.myshopify.com', body: shopBody({}, 'bridge-shop.myshopify.com', shopId) });
+  const bridgeUnknown = await signedRequest(app, { method: 'POST', path: installPath('unknown-recipe'), shopId, shopDomain: 'bridge-shop.myshopify.com', body: shopBody({ enabledModules: [] }, 'bridge-shop.myshopify.com', shopId) });
   assert.equal(bridgeUnknown.status, 404);
 
   const linkedApp = createApp({
@@ -354,11 +361,32 @@ test('Postgres 18 API: Shopify recipes list and install idempotently over Bearer
   assert.equal(linked.body.recipes.find((r: any) => r.slug === 'shopify-vip-churn-rescue').installed, true);
   const linkedInstall = await signedRequest(linkedApp, {
     method: 'POST', path: installPath('shopify-vip-churn-rescue'), shopDomain: 'linked.myshopify.com', shopId: '991',
-    body: shopBody({}, 'linked.myshopify.com', '991'),
+    body: shopBody({ enabledModules: ['subscriptions', 'crm', 'helpdesk', 'campaigns'] }, 'linked.myshopify.com', '991'),
   });
   assert.equal(linkedInstall.status, 200);
   assert.deepEqual(linkedInstall.body, { ...first.body, status: 'already_installed' });
   const unlinked = await signedRequest(linkedApp, { shopDomain: 'stranger.myshopify.com', shopId: '992' });
   assert.equal(unlinked.status, 403);
   assert.equal(unlinked.body.error, 'shop_not_linked');
+
+  let clockSec = 1_770_000_000;
+  const timedApp = createApp({ ...common, nowSec: () => clockSec });
+  const boundaryHeaders = signedHeaders({ shopDomain: 'timed-shop.myshopify.com', shopId: '888111222', timestamp: clockSec + 300, nonce: 'boundary_nonce_0123456789' });
+  const firstTimed = await signedRequest(timedApp, { shopDomain: 'timed-shop.myshopify.com', shopId: '888111222' }, boundaryHeaders);
+  assert.equal(firstTimed.status, 200);
+  clockSec = 1_770_000_600;
+  const boundaryReplay = await signedRequest(timedApp, { shopDomain: 'timed-shop.myshopify.com', shopId: '888111222' }, boundaryHeaders);
+  assert.equal(boundaryReplay.status, 401);
+  assert.equal(boundaryReplay.body.error, 'replayed_nonce');
+
+  await withOrgTx(pool, orgB, async client => {
+    await client.query(
+      `INSERT INTO fl_flows (id, org_id, slug, title, description, status) VALUES ($1,$2,$3,'Empty Flow',NULL,'draft')`,
+      [randomUUID(), orgB, 'shopify-abandoned-checkout-recovery'],
+    );
+  });
+  const noVersionInstall = await bearerInstall(tokAdminB, 'shopify-abandoned-checkout-recovery');
+  assert.equal(noVersionInstall.status, 200);
+  assert.equal(noVersionInstall.body.status, 'already_installed');
+  assert.equal('versionId' in noVersionInstall.body, false);
 });

@@ -569,6 +569,14 @@ export function buildFlowsOpenApiSpec(baseUrl: string): Record<string, unknown> 
               description: 'Missing or invalid Bearer token or bridge signature, or a replayed bridge nonce',
               content: { 'application/json': { schema: { type: 'object' } } },
             },
+            '403': {
+              description: 'Caller lacks read access or the Shopify store is not linked to an organization',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+            '429': {
+              description: 'Rate limit exceeded',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
             '503': {
               description: 'Signed Shopify bridge requests are not configured',
               content: { 'application/json': { schema: { type: 'object' } } },
@@ -582,13 +590,13 @@ export function buildFlowsOpenApiSpec(baseUrl: string): Record<string, unknown> 
           security: [...bearerSecurity, { shopifyBridgeSignature: [] }],
           summary: 'Install a curated Shopify recipe as an idempotent draft flow',
           parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{0,62}$' } }],
-          requestBody: jsonBody('Recipe install request; shopDomain and shopId must match the signed bridge headers', {
+          requestBody: jsonBody('Recipe install request; shopDomain, shopId and enabledModules are required for signed bridge calls', {
             type: 'object',
             additionalProperties: false,
             properties: {
-              shopDomain: { type: 'string' },
-              shopId: { type: 'string' },
-              enabledModules: { type: 'array', maxItems: 20, items: { type: 'string' } },
+              shopDomain: { type: 'string', maxLength: 255 },
+              shopId: { type: 'string', maxLength: 255 },
+              enabledModules: { type: 'array', maxItems: 20, items: { type: 'string', pattern: '^[a-z0-9_-]{1,64}$' } },
               connectProfileSlug: { type: 'string', pattern: '^[a-z][a-z0-9_-]{1,62}$' },
               idempotencyKey: { type: 'string', pattern: '^[A-Za-z0-9:._-]{1,256}$' },
             },
@@ -602,12 +610,36 @@ export function buildFlowsOpenApiSpec(baseUrl: string): Record<string, unknown> 
               description: 'The recipe flow was installed as a draft',
               content: { 'application/json': { schema: { type: 'object' } } },
             },
+            '400': {
+              description: 'Invalid JSON, invalid install fields, or shop header/body mismatch',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+            '401': {
+              description: 'Missing or invalid Bearer token or bridge signature, or a replayed bridge nonce',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+            '403': {
+              description: 'Caller lacks author access or the Shopify store is not linked to an organization',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
             '404': {
               description: 'Unknown recipe slug',
               content: { 'application/json': { schema: { type: 'object' } } },
             },
+            '413': {
+              description: 'Install request body exceeds 64 KiB',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
             '422': {
               description: 'The shop has not enabled every module the recipe requires',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+            '429': {
+              description: 'Rate limit exceeded',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+            '503': {
+              description: 'Signed Shopify bridge requests are not configured',
               content: { 'application/json': { schema: { type: 'object' } } },
             },
           },
