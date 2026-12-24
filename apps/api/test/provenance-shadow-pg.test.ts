@@ -32,6 +32,21 @@ const definition = (slug: string): Row => ({
   ],
 });
 
+// pool.end() resolves before its connections are closed, and DROP DATABASE ... WITH (FORCE) would cut the open ones.
+async function closePool(pool: Pool | null): Promise<void> {
+  if (!pool) return;
+  let open = pool.totalCount;
+  const closed = new Promise<void>(resolve => {
+    if (open === 0) resolve();
+    pool.on('remove', () => {
+      open -= 1;
+      if (open === 0) resolve();
+    });
+  });
+  await pool.end();
+  await closed;
+}
+
 async function openIsolatedPools(t: { skip(reason?: string): void }): Promise<{ admin: Pool; pool: Pool; close(): Promise<void> } | null> {
   const url = process.env.FLOWS_TEST_DATABASE_URL ?? process.env.DATABASE_URL ?? 'postgres://flows_admin:flows_dev_password@127.0.0.1:15439/archway_flows_dev';
   const password = process.env.FLOWS_TEST_APP_PASSWORD ?? 'flows_test_app_password_2026';
@@ -53,8 +68,8 @@ async function openIsolatedPools(t: { skip(reason?: string): void }): Promise<{ 
   let pool: Pool | null = null;
   let createdDb = false;
   const close = async () => {
-    await pool?.end();
-    await admin?.end();
+    await closePool(pool);
+    await closePool(admin);
     if (createdDb) {
       await maintenance.query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`);
       await maintenance.query(`DROP ROLE IF EXISTS "${appRole}"`);
