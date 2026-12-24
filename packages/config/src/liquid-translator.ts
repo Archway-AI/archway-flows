@@ -1,9 +1,22 @@
 import { hasLoneSurrogate } from './canonical-json.js';
 import { isValidKernelPath, KERNEL_MAX_EXPR_LEN } from './kernel-expr.js';
+import {
+  foldConstant,
+  foldFilter,
+  joinRuns,
+  LIQUID_BLANKS,
+  LIQUID_DYNAMIC,
+  LiquidExpansionError,
+  type LiquidFold,
+} from './liquid-fold.js';
 import { scanRawSecrets } from './secret-scanner.js';
 
 export const LIQUID_MAX_TEMPLATE_CHARS = 16_384;
 export const LIQUID_MAX_FILTERS = 16;
+export const LIQUID_MAX_OUTPUTS = 128;
+export const LIQUID_MAX_VARIABLES = 128;
+const MAX_CONSTANT_CHARS = 2 * LIQUID_MAX_TEMPLATE_CHARS;
+const MAX_FOLDED_CHARS = 8 * LIQUID_MAX_TEMPLATE_CHARS;
 
 export type LiquidTranslationMode = 'expr' | 'quickjs' | 'unsupported';
 
@@ -36,6 +49,7 @@ interface CompiledValue {
   readonly js: string;
   readonly kind: ValueKind;
   readonly literal?: string;
+  readonly fold: LiquidFold;
 }
 
 type LiquidToken =
@@ -53,6 +67,7 @@ interface FilterCall {
 type TemplatePart = { readonly text: string } | { readonly value: LiquidToken; readonly filters: readonly FilterCall[] };
 
 class LiquidUnsupportedError extends Error {}
+class LiquidCredentialError extends Error {}
 
 const unsupported = (reason: string): never => {
   throw new LiquidUnsupportedError(reason);
@@ -139,6 +154,20 @@ const PRELUDE: Readonly<Record<string, { readonly code: string; readonly needs: 
   capitalize: {
     needs: ['text'],
     code: "const capitalize = value => { const [first = '', ...rest] = text(value); return first.toUpperCase() + rest.join('').toLowerCase(); };",
+  },
+  trim: {
+    needs: ['text'],
+    code: [
+      'const trim = (value, fromStart, fromEnd) => {',
+      '  const source = text(value);',
+      `  const blanks = ${js(LIQUID_BLANKS)};`,
+      '  let start = 0;',
+      '  let end = source.length;',
+      '  while (fromStart && start < end && blanks.includes(source[start])) start += 1;',
+      '  while (fromEnd && end > start && blanks.includes(source[end - 1])) end -= 1;',
+      '  return source.slice(start, end);',
+      '};',
+    ].join('\n'),
   },
   replace: {
     needs: ['fail', 'text'],
@@ -278,12 +307,12 @@ const EVENT_TIME_WARNING =
   '"now" uses the time the trigger event was received, so retries and replays of the same run produce the same text.';
 
 const KEYWORDS: Readonly<Record<string, CompiledValue>> = {
-  nil: { js: 'null', kind: 'any' },
-  null: { js: 'null', kind: 'any' },
-  true: { js: 'true', kind: 'any' },
-  false: { js: 'false', kind: 'any' },
-  blank: { js: '""', kind: 'text' },
-  empty: { js: '""', kind: 'text' },
+  nil: { js: 'null', kind: 'any', fold: foldConstant(null) },
+  null: { js: 'null', kind: 'any', fold: foldConstant(null) },
+  true: { js: 'true', kind: 'any', fold: foldConstant(true) },
+  false: { js: 'false', kind: 'any', fold: foldConstant(false) },
+  blank: { js: '""', kind: 'text', fold: foldConstant('') },
+  empty: { js: '""', kind: 'text', fold: foldConstant('') },
 };
 const LIST_FILTERS: ReadonlySet<string> = new Set(['join', 'size', 'first', 'last', 'json']);
 const ARITHMETIC: Readonly<Record<string, string>> = { plus: '+', minus: '-', times: '*', divided_by: '/', modulo: '%' };
@@ -377,6 +406,7 @@ function parseOutput(source: string): { value: LiquidToken; filters: FilterCall[
 function parseTemplate(template: string): TemplatePart[] {
   const parts: TemplatePart[] = [];
   let cursor = 0;
+  let outputs = 0;
   let trimNext = false;
   const pushText = (raw: string, trimEnd: boolean): void => {
     if (raw.includes('{{') || raw.includes('{%')) unsupported(raw.includes('{%') ? 'Liquid tags are not supported' : 'an output tag is not closed or contains braces');
@@ -385,6 +415,8 @@ function parseTemplate(template: string): TemplatePart[] {
     if (text !== '') parts.push({ text });
   };
   for (const match of template.matchAll(/\{\{(-?)([^{}]*?)(-?)\}\}/g)) {
+    outputs += 1;
+    if (outputs > LIQUID_MAX_OUTPUTS) return unsupported(`the template has more than ${LIQUID_MAX_OUTPUTS} outputs`);
     pushText(template.slice(cursor, match.index), match[1] === '-');
     parts.push(parseOutput(match[2] ?? ''));
     trimNext = match[3] === '-';
@@ -394,29 +426,51 @@ function parseTemplate(template: string): TemplatePart[] {
   return parts;
 }
 
+interface DateFormat {
+  readonly js: string;
+  readonly runs: readonly string[];
+  readonly sample: string;
+}
+
 class TemplateCompiler {
   readonly input: Record<string, { $expr: string }> = {};
   readonly needs = new Set<string>();
   readonly warnings = new Set<string>();
   readonly literals: string[] = [];
+  private readonly variables = new Map<string, string>();
+  private foldedChars = 0;
 
   constructor(private readonly options: LiquidTranslateOptions) {}
 
   compile(parts: readonly TemplatePart[]): string {
     this.use('render');
+    let output: readonly string[] = [''];
     const pieces = parts.map(part => {
       if ('text' in part) {
         this.literals.push(part.text);
+        output = joinRuns(output, [part.text]);
         return js(part.text);
       }
       const value = part.filters.reduce<CompiledValue>((current, call, index) => this.filter(current, call, index), this.operand(part.value));
       if (value.kind === 'list') return unsupported('a list is inserted into text; add a join filter');
-      return `render(${value.js})`;
+      output = joinRuns(output, value.fold.runs);
+      return value.fold.constant === undefined ? `render(${value.js})` : js(value.fold.runs.join(''));
     });
+    this.inspect(output);
+    this.inspect([this.literals.join('')]);
     const prelude = Object.entries(PRELUDE)
       .filter(([name]) => this.needs.has(name))
       .map(([, helper]) => helper.code.replace(/^/gm, '  '));
     return ['export default function run(input) {', ...prelude, `  return { value: ${pieces.join(' + ')} };`, '}'].join('\n');
+  }
+
+  private inspect(runs: readonly string[]): void {
+    const joined = runs.join('');
+    this.foldedChars += joined.length;
+    if (joined.length > MAX_CONSTANT_CHARS || this.foldedChars > MAX_FOLDED_CHARS) {
+      return unsupported('the filters expand literal text beyond the supported size');
+    }
+    if (scanRawSecrets([...new Set([joined, ...runs])]).length > 0) throw new LiquidCredentialError();
   }
 
   private use(name: string): string {
@@ -429,9 +483,11 @@ class TemplateCompiler {
 
   private bind(path: string): string {
     if (!isValidKernelPath(path)) return unsupported('a variable does not resolve to a workflow path');
-    const existing = Object.keys(this.input).find(key => this.input[key]!.$expr === path);
+    const existing = this.variables.get(path);
     if (existing !== undefined) return `input.${existing}`;
-    const key = `v${Object.keys(this.input).length}`;
+    if (this.variables.size === LIQUID_MAX_VARIABLES) return unsupported(`the template uses more than ${LIQUID_MAX_VARIABLES} different variables`);
+    const key = `v${this.variables.size}`;
+    this.variables.set(path, key);
     this.input[key] = { $expr: path };
     return `input.${key}`;
   }
@@ -439,12 +495,14 @@ class TemplateCompiler {
   private operand(token: LiquidToken): CompiledValue {
     if (token.type === 'string') {
       this.literals.push(token.value);
-      return { js: js(token.value), kind: 'text', literal: token.value };
+      return { js: js(token.value), kind: 'text', literal: token.value, fold: foldConstant(token.value) };
     }
     if (token.type === 'number') {
-      const value = Number(token.value);
-      if (!token.value.includes('.') && Number.isSafeInteger(value)) return { js: String(value === 0 ? 0 : value), kind: 'number' };
-      return { js: js(token.value), kind: 'number' };
+      this.literals.push(token.value);
+      const parsed = Number(token.value);
+      const value = parsed === 0 ? 0 : parsed;
+      if (!token.value.includes('.') && Number.isSafeInteger(value)) return { js: String(value), kind: 'number', fold: foldConstant(value) };
+      return { js: js(token.value), kind: 'number', fold: foldConstant(token.value) };
     }
     if (Object.hasOwn(KEYWORDS, token.value)) return KEYWORDS[token.value]!;
     const segments = token.value.split('.');
@@ -453,8 +511,8 @@ class TemplateCompiler {
     }
     const resolved = this.options.resolvePath(token.value);
     if (resolved === null) return unsupported(`variable "${token.value.slice(0, 120)}" cannot be resolved to a workflow path`);
-    if (typeof resolved === 'string') return { js: this.bind(resolved), kind: 'any' };
-    return { js: `${this.use('csv')}(${this.bind(resolved.path)})`, kind: 'list' };
+    if (typeof resolved === 'string') return { js: this.bind(resolved), kind: 'any', fold: LIQUID_DYNAMIC };
+    return { js: `${this.use('csv')}(${this.bind(resolved.path)})`, kind: 'list', fold: LIQUID_DYNAMIC };
   }
 
   private filter(value: CompiledValue, call: FilterCall, index: number): CompiledValue {
@@ -466,10 +524,17 @@ class TemplateCompiler {
     const args = call.args.map(argument => this.operand(argument));
     if (args.some(argument => argument.kind === 'list')) return unsupported(`filter "${name}" cannot take a list argument`);
     const argument = args[0]?.js ?? '""';
-    const text = (code: string): CompiledValue => ({ js: code, kind: 'text' });
+    const numberText = name === 'json' && value.kind === 'number' && value.fold.constant !== undefined;
+    const fold = name === 'date'
+      ? LIQUID_DYNAMIC
+      : numberText
+        ? foldConstant(value.fold.runs.join(''))
+        : foldFilter(name, value.fold, args.map(item => item.fold), call.allowFalse?.value === 'true');
+    this.inspect(fold.runs);
+    const text = (code: string): CompiledValue => ({ js: code, kind: 'text', fold });
     const asText = (code: string): string => `${this.use('text')}(${code})`;
     if (Object.hasOwn(ARITHMETIC, name)) {
-      return { js: `${this.use('calculate')}(${value.js}, "${ARITHMETIC[name]!}", ${argument})`, kind: 'number' };
+      return { js: `${this.use('calculate')}(${value.js}, "${ARITHMETIC[name]!}", ${argument})`, kind: 'number', fold };
     }
     switch (name) {
       case 'date':
@@ -481,11 +546,11 @@ class TemplateCompiler {
       case 'capitalize':
         return text(`${this.use('capitalize')}(${value.js})`);
       case 'strip':
-        return text(`${asText(value.js)}.replace(/^[\\0\\t\\n\\v\\f\\r ]+|[\\0\\t\\n\\v\\f\\r ]+$/g, "")`);
+        return text(`${this.use('trim')}(${value.js}, true, true)`);
       case 'lstrip':
-        return text(`${asText(value.js)}.replace(/^[\\0\\t\\n\\v\\f\\r ]+/, "")`);
+        return text(`${this.use('trim')}(${value.js}, true, false)`);
       case 'rstrip':
-        return text(`${asText(value.js)}.replace(/[\\0\\t\\n\\v\\f\\r ]+$/, "")`);
+        return text(`${this.use('trim')}(${value.js}, false, true)`);
       case 'replace':
       case 'remove':
         if (args[0]!.literal === '') return unsupported(`filter "${name}" needs non-empty search text`);
@@ -498,18 +563,18 @@ class TemplateCompiler {
       case 'url_encode':
         return text(`${this.use('urlEncode')}(${value.js})`);
       case 'split':
-        return { js: `${this.use('split')}(${value.js}, ${argument})`, kind: 'list' };
+        return { js: `${this.use('split')}(${value.js}, ${argument})`, kind: 'list', fold };
       case 'join':
         return text(`${this.use('join')}(${value.js}, ${args[0]?.js ?? '" "'})`);
       case 'size':
         if (value.kind === 'number' || value.kind === 'mixed') return unsupported('filter "size" needs text or a list');
-        return { js: `${this.use('size')}(${value.js})`, kind: 'number' };
+        return { js: `${this.use('size')}(${value.js})`, kind: 'number', fold };
       case 'first':
       case 'last':
         if (value.kind !== 'any' && value.kind !== 'list') return unsupported(`filter "${name}" needs a list`);
-        return { js: `${this.use('item')}(${value.js}, ${name === 'first' ? 0 : -1})`, kind: 'any' };
+        return { js: `${this.use('item')}(${value.js}, ${name === 'first' ? 0 : -1})`, kind: 'any', fold };
       case 'default':
-        return this.fallback(value, args[0] ?? { js: '""', kind: 'text' }, call.allowFalse);
+        return this.fallback(value, args[0] ?? KEYWORDS.blank!, call.allowFalse, fold);
       case 'json':
         if (value.kind === 'mixed') return unsupported('filter "json" cannot follow a default that mixes text and numbers');
         return text(value.kind === 'number' ? asText(value.js) : `JSON.stringify(${value.js} ?? null)`);
@@ -518,18 +583,19 @@ class TemplateCompiler {
     }
   }
 
-  private fallback(value: CompiledValue, replacement: CompiledValue, allowFalse: LiquidToken | undefined): CompiledValue {
+  private fallback(value: CompiledValue, replacement: CompiledValue, allowFalse: LiquidToken | undefined, fold: LiquidFold): CompiledValue {
     if (allowFalse !== undefined && (allowFalse.type !== 'path' || !['true', 'false'].includes(allowFalse.value))) {
       return unsupported('filter "default" needs allow_false to be true or false');
     }
     const kind = value.kind === replacement.kind ? value.kind : value.kind === 'number' || replacement.kind === 'number' ? 'mixed' : 'any';
-    return { js: `${this.use('fallback')}(${value.js}, ${replacement.js}, ${allowFalse?.value ?? 'false'})`, kind };
+    return { js: `${this.use('fallback')}(${value.js}, ${replacement.js}, ${allowFalse?.value ?? 'false'})`, kind, fold };
   }
 
   private date(value: CompiledValue, format: CompiledValue, index: number): CompiledValue {
     if (format.literal === undefined) return unsupported('filter "date" needs a literal format');
     if (format.literal === '') return value;
     const formatter = this.dateFormat(format.literal);
+    let runs: readonly string[] = formatter.runs;
     this.warnings.add(UTC_WARNING);
     let source = value.js;
     if (value.literal !== undefined) {
@@ -540,18 +606,25 @@ class TemplateCompiler {
         source = `${this.use('clock')}(${this.bind(this.options.nowPath)})`;
       } else if (!/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)?$/.test(value.literal)) {
         return unsupported('filter "date" needs "now", a UTC ISO 8601 date or a variable');
+      } else {
+        runs = [formatter.sample];
       }
     } else if (index > 0 && value.kind === 'text') {
       return unsupported('filter "date" must come before text filters');
     }
-    return { js: `${this.use('formatDate')}(${source}, at => ${formatter})`, kind: 'text' };
+    this.inspect(runs);
+    return { js: `${this.use('formatDate')}(${source}, at => ${formatter.js})`, kind: 'text', fold: { runs } };
   }
 
-  private dateFormat(format: string): string {
+  private dateFormat(format: string): DateFormat {
     const pieces: string[] = [];
+    let runs: readonly string[] = [''];
+    let sample = '';
     let literal = '';
     const flush = (): void => {
       if (literal !== '') pieces.push(js(literal));
+      runs = joinRuns(runs, [literal]);
+      sample += literal;
       literal = '';
     };
     for (const match of format.matchAll(/%(-?)(:z|[A-Za-z%])|%|[^%]+/g)) {
@@ -569,9 +642,14 @@ class TemplateCompiler {
       }
       flush();
       if (Object.hasOwn(DATE_SHORTHANDS, directive)) {
-        pieces.push(this.dateFormat(DATE_SHORTHANDS[directive]!));
+        const shorthand = this.dateFormat(DATE_SHORTHANDS[directive]!);
+        pieces.push(shorthand.js);
+        runs = joinRuns(runs, shorthand.runs);
+        sample += shorthand.sample;
         continue;
       }
+      runs = joinRuns(runs, LIQUID_DYNAMIC.runs);
+      sample += '0'.repeat(number?.[1] ?? 10);
       if (number !== undefined) {
         pieces.push(match[1] === '-' ? `String(${number[0]})` : `${this.use('pad')}(${number[0]}, ${number[1]}, "${number[2]}")`);
         continue;
@@ -582,7 +660,7 @@ class TemplateCompiler {
       pieces.push(text.js);
     }
     flush();
-    return pieces.join(' + ');
+    return { js: pieces.join(' + '), runs, sample };
   }
 }
 
@@ -619,10 +697,11 @@ export function translateLiquidTemplate(template: string, options: LiquidTransla
       }
     }
     const jsCode = compiler.compile(parts);
-    if (scanRawSecrets(compiler.literals.join('')).length > 0) return reject('the template contains a raw credential', '[redacted]');
     return result({ source: template, targetKind: 'quickjs', jsCode, warnings: [...compiler.warnings] }, compiler.input);
   } catch (error) {
+    if (error instanceof LiquidCredentialError) return reject('the template contains a raw credential', '[redacted]');
     if (error instanceof LiquidUnsupportedError) return reject(error.message);
+    if (error instanceof LiquidExpansionError) return reject('the filters expand literal text beyond the supported size');
     throw error;
   }
 }

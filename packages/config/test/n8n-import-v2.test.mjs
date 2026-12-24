@@ -3312,6 +3312,49 @@ test('a credential whose name is itself a secret is redacted', () => {
   assert.doesNotMatch(JSON.stringify(mapping), /abcdefgh/);
 });
 
+test('a raw token in a credential id or name never reaches the suggested reference', async () => {
+  const tokens = ['abcdefghijklmnop1234', 'ZYXWVUTSRQPONMLK9876'].map(tail => ['shpat', tail].join('_'));
+  const shapes = [
+    token => ({ id: token, name: 'Shop' }),
+    token => ({ id: '7', name: token }),
+    token => ({ name: token }),
+    token => ({ id: ` ${token} `, name: token }),
+    token => token,
+  ];
+  const refs = new Set();
+  for (const shape of shapes) {
+    for (const token of tokens) {
+      const result = importN8nWorkflow(saasWorkflow('n8n-nodes-base.shopify', { shopifyApi: shape(token) }));
+      const [mapping] = result.credentialMappings;
+      assert.match(mapping.suggestedCredentialRef, /^connect:shopify\/access_token_node_[0-9a-f]{16}$/);
+      assert.equal(isValidSecretRef(mapping.suggestedCredentialRef), true);
+      const text = JSON.stringify(result).toLowerCase();
+      for (let index = 0; index + 6 <= token.length; index += 1) {
+        assert.equal(text.includes(token.slice(index, index + 6).toLowerCase()), false, token.slice(index, index + 6));
+      }
+      refs.add(mapping.suggestedCredentialRef);
+    }
+  }
+  assert.equal(refs.size, 1);
+
+  const bound = tokens.map(token => importN8nWorkflow(httpWorkflow(bearer, { httpBearerAuth: { id: token, name: 'Prod' } })));
+  for (const [index, result] of bound.entries()) {
+    const reference = result.definition.nodes.find(n => n.id === 'call').headers.Authorization.$secretRef;
+    assert.match(reference, /^connect:default\/http_bearer_node_[0-9a-f]{16}$/);
+    assert.equal(result.credentialMappings[0].suggestedCredentialRef, reference);
+    assert.equal(JSON.stringify(result).includes(tokens[index].slice(6, 14)), false);
+    await assertParity(result);
+  }
+  assert.deepEqual(bound[0].definition, bound[1].definition);
+});
+
+test('secret credentials on different nodes and types get different references', () => {
+  const token = ['shpat', 'abcdefghijklmnop1234'].join('_');
+  const step = name => ({ name, type: 'n8n-nodes-base.slack', parameters: {}, credentials: { slackApi: { id: token }, slackOAuth2Api: { id: token } } });
+  const result = importN8nWorkflow({ name: 'Two', nodes: [manual, step('A'), step('B')], connections: { Start: main(['A']), A: main(['B']) } });
+  assert.equal(new Set(result.credentialMappings.map(m => m.suggestedCredentialRef.split('_node_')[1])).size, 4);
+});
+
 test('agent sub-node, trigger, disabled and unreachable credentials point at the right step', () => {
   const agent = importN8nWorkflow(
     agentWorkflow({ text: 'Hi' }, [{ name: 'Model', type: '@n8n/n8n-nodes-langchain.lmChatOpenAi', parameters: {}, credentials: { openAiApi: { id: '3', name: 'OpenAI' } } }], { Model: ai('ai_languageModel', 'Agent') }),

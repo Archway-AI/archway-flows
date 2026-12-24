@@ -13,7 +13,9 @@ import {
 
 export {
   LIQUID_MAX_FILTERS,
+  LIQUID_MAX_OUTPUTS,
   LIQUID_MAX_TEMPLATE_CHARS,
+  LIQUID_MAX_VARIABLES,
   LIQUID_SUPPORTED_FILTERS,
   translateLiquidTemplate,
   type LiquidResolvedPath,

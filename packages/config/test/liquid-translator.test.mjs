@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluateKernelExpr, LIQUID_MAX_FILTERS, LIQUID_MAX_TEMPLATE_CHARS, LIQUID_SUPPORTED_FILTERS, translateLiquidTemplate } from '../dist/index.js';
+import { evaluateKernelExpr, LIQUID_MAX_FILTERS, LIQUID_MAX_OUTPUTS, LIQUID_MAX_TEMPLATE_CHARS, LIQUID_MAX_VARIABLES, LIQUID_SUPPORTED_FILTERS, translateLiquidTemplate } from '../dist/index.js';
 
 const NOW = '2026-12-24T03:04:05.678Z';
 const options = {
@@ -226,4 +226,124 @@ test('raw credentials are refused and never echoed', () => {
     assert.equal(translated.mode, 'unsupported');
     assert.doesNotMatch(JSON.stringify(translated), /abcdefghijklmnop1234/);
   }
+});
+
+test('secrets split across literal filters are refused like append', () => {
+  const head = 'shpat_';
+  const tail = '0123456789abcdef';
+  const digits = '1234567890123456';
+  for (const template of [
+    `{{ '${head}' | append: '${tail}' }}`,
+    `{{ '${tail}' | prepend: '${head}' }}`,
+    `x{{ '${tail}' | prepend: '${head}' }}`,
+    `{{ a | prepend: '${tail}' | prepend: '${head}' }}`,
+    `{{ a | prepend: 'x' | append: '${head}' | append: '${tail}' }}`,
+    `{{ '${head}Q' | replace: 'Q', '${tail}' }}`,
+    `{{ 'shpQat_${tail}' | replace: 'Q', '' }}`,
+    `{{ 'shpQat_${tail}' | remove: 'Q' }}`,
+    `{{ a | append: 'shpQat_${tail}' | remove: 'Q' }}`,
+    `{{ '${tail},shpat' | split: ',' | last | append: '_' | append: '${tail}' }}`,
+    `{{ 'shpat,${tail}' | split: ',' | join: '_' }}`,
+    `{{ 'SHPAT_${tail.toUpperCase()}' | downcase }}`,
+    `{{ '  ${tail}' | lstrip | prepend: '${head}' }}`,
+    `{{ a | default: '${tail}' | prepend: '${head}' }}`,
+    `{{ a | join: '${tail}' | prepend: '${head}' }}`,
+    `{{ nil | default: '${tail}' | prepend: '${head}' }}`,
+    `{{ ${digits} | prepend: '${head}' }}`,
+    `{{ '${head}' | append: ${digits} }}`,
+    `{{ '${head}' | append: 12345678 | append: 12345678 }}`,
+    `{{ '${head}' }}{{ ${digits} }}`,
+    `${head}{{ 12345678 }}{{ 12345678 }}`,
+    `${head}{{ a }}{{ ${digits} }}`,
+    `${head}{{ 1234567890123455 | plus: 1 }}`,
+    `{{ 2469135780246912 | divided_by: 2 | prepend: '${head}' }}`,
+    `{{ '${tail}' | prepend: '${head}' | money }}`,
+    `{{ '2026-01-01' | date: '${tail}' | prepend: '${head}' }}`,
+    `{{ 'now' | date: '%Y${tail}' | prepend: '${head}' }}`,
+    `{{ '2026-01-01' | date: '${head}%Y%m%d%H%M%S%Y' }}`,
+  ]) {
+    const translated = translate(template);
+    assert.equal(translated.mode, 'unsupported', template);
+    assert.deepEqual(translated.liquidTranslations, [
+      { source: '[redacted]', targetKind: 'unsupported', warnings: ['the template contains a raw credential'] },
+    ], template);
+  }
+});
+
+test('ordinary prefixes and numbers are not mistaken for credentials', async () => {
+  assert.equal(await render("{{ 'shpat_' | append: 12 }}"), 'shpat_12');
+  assert.equal(await render("{{ a | prepend: 'Order #' | append: 1001 }}", { a: 'A' }), 'Order #A1001');
+  assert.equal(await render("Bearer {{ a | append: '!' }}", { a: 'x' }), 'Bearer x!');
+});
+
+test('constant folding produces the same text as evaluating the filter at run time', async () => {
+  for (const [literal, filters] of [
+    ["'aBc dEf'", "downcase"], ["'aBc'", 'upcase'], ["'aBc dEf'", 'capitalize'], ["' \u00a0 a \t'", 'strip'],
+    ["'  a  '", 'lstrip | append: "|"'], ["'  a  '", 'rstrip | append: "|"'], ["'banana'", 'replace: "an", "o"'],
+    ["'banana'", 'replace: "an"'], ["'banana'", 'remove: "a"'], ["'a,b,,'", 'split: "," | join: "-"'],
+    ["' a  b '", 'split: " " | join'], ["'ab'", 'split: "" | last'], ["'a,b'", 'split: "," | first'],
+    ["'a,b'", 'split: "," | size'], ["'a,b'", 'split: "," | json'], ["'h\u00e9'", 'size'], ["'a b&(c)'", 'url_encode'],
+    ["''", 'default: "none"'], ["'x'", 'default: "none"'], ["'say \u0022'", 'json'], ["'b'", 'append: 5'], ["'b'", 'prepend: 1.50'],
+    ['7', 'plus: 3'], ['7', 'minus: 9'], ['7', 'times: 1.5'], ['20', 'divided_by: 7'], ['20', 'divided_by: 7.0'],
+    ['-7', 'modulo: 3'], ['7', 'plus: 3 | json'], ['12abc', 'plus: 1'],
+  ].map(([value, rest]) => [value === '12abc' ? "'12abc'" : value, rest])) {
+    const payload = /^-?\d+$/.test(literal) ? Number(literal) : literal.slice(1, -1);
+    assert.equal(await render(`{{ ${literal} | ${filters} }}`), await render(`{{ a | ${filters} }}`, { a: payload }), `${literal} | ${filters}`);
+  }
+  assert.equal(await render('{{ 1.50 | json }}'), '1.50');
+  await assert.rejects(render('{{ 1 | divided_by: 0 }}'), /divided by 0/);
+});
+
+test('literal expansion is bounded before it is computed', () => {
+  const grow = "| replace: 'a', 'aaaaaaaaaaaaaaaaaaaa' ".repeat(12);
+  const started = performance.now();
+  assert.match(reason(`{{ 'aaaaaaaa' ${grow}}}`), /expand literal text beyond/);
+  assert.match(reason(`{{ a | append: 'aaaaaaaa' ${grow}}}`), /expand literal text beyond/);
+  assert.ok(performance.now() - started < 1000);
+});
+
+test('strip filters trim long whitespace in linear time', async () => {
+  const { default: run } = await import(`data:text/javascript,${encodeURIComponent(translate('{{ a | strip }}[{{ a | lstrip }}][{{ a | rstrip }}]').jsCode)}`);
+  const spaces = ' '.repeat(80_000);
+  for (const [value, expected] of [
+    [`${spaces}x`, `x[x][${spaces}x]`],
+    [`x${spaces}y`, `x${spaces}y[x${spaces}y][x${spaces}y]`],
+    [`x${spaces}`, `x[x${spaces}][x]`],
+    [spaces, '[][]'],
+  ]) {
+    const started = performance.now();
+    const { value: output } = run({ v0: value });
+    const elapsed = performance.now() - started;
+    assert.equal(output === expected, true);
+    assert.ok(elapsed < 50, `${elapsed} ms`);
+  }
+  assert.equal(await render('{{ a | strip }}', { a: '\0\t\n\v\f\r \u00a0x\u00a0 \r\f\v\n\t\0' }), '\u00a0x\u00a0');
+});
+
+test('outputs and unique variables are capped with a clear reason', async () => {
+  const outputs = (count, body) => Array.from({ length: count }, (_, index) => `{{ ${body(index)} }}`).join('');
+  const same = await render(outputs(LIQUID_MAX_OUTPUTS, () => 'a'), { a: 'x' });
+  assert.equal(same, 'x'.repeat(LIQUID_MAX_OUTPUTS));
+  assert.match(reason(outputs(LIQUID_MAX_OUTPUTS + 1, () => 'a')), /more than 128 outputs/);
+
+  const pairs = count => outputs(count, index => `a${index} | append: b${index}`);
+  const full = translate(pairs(LIQUID_MAX_VARIABLES / 2));
+  assert.equal(full.mode, 'quickjs');
+  assert.equal(Object.keys(full.input).length, LIQUID_MAX_VARIABLES);
+  assert.equal(new Set(Object.values(full.input).map(({ $expr }) => $expr)).size, LIQUID_MAX_VARIABLES);
+  assert.match(reason(pairs(LIQUID_MAX_VARIABLES / 2 + 1)), /more than 128 different variables/);
+});
+
+test('variable binding stays fast for the largest accepted templates', () => {
+  const template = Array.from({ length: LIQUID_MAX_OUTPUTS }, (_, output) =>
+    `{{ v${output}${Array.from({ length: 10 }, (_, index) => `|append:v${(output + index) % LIQUID_MAX_VARIABLES}`).join('')} }}`,
+  ).join('');
+  assert.ok(template.length <= LIQUID_MAX_TEMPLATE_CHARS);
+  translate(template);
+  const started = performance.now();
+  const translated = translate(template);
+  const elapsed = performance.now() - started;
+  assert.equal(translated.mode, 'quickjs');
+  assert.equal(Object.keys(translated.input).length, LIQUID_MAX_VARIABLES);
+  assert.ok(elapsed < 250, `${elapsed} ms`);
 });

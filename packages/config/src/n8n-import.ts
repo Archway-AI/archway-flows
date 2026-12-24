@@ -869,6 +869,11 @@ function fnv1a(text: string, seed: number): string {
   return hash.toString(16).padStart(8, '0');
 }
 
+function nodeScopedCredentialKey(nodeId: string, credentialType: string): string {
+  const scoped = `${nodeId}\0${credentialType}`;
+  return `node_${fnv1a(scoped, 0x811c9dc5)}${fnv1a(scoped, 0x9747b28c)}`;
+}
+
 function credentialIdentityKey(
   rawNode: RawN8nNode,
   credentialType: string,
@@ -879,6 +884,7 @@ function credentialIdentityKey(
   const entry = isRecord(rawNode.credentials) ? rawNode.credentials[credentialType] : undefined;
   let identity = '';
   if (isRecord(entry)) {
+    if (scanRawSecrets([entry.id, entry.name]).length > 0) return nodeScopedCredentialKey(nodeId, credentialType);
     if (typeof entry.id === 'string' && entry.id.trim()) identity = entry.id.trim();
     else if (typeof entry.id === 'number') identity = String(entry.id);
     else if (typeof entry.name === 'string' && entry.name.trim()) identity = entry.name.trim();
@@ -4415,22 +4421,25 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     for (const source of sources) {
       const active = source.inline || !isHttp || source.type === activeHttpType;
       const boundRef = !source.inline && source.type === activeHttpType ? connectSecretHeaders(target)[0]?.$secretRef : undefined;
-      const suggestion = suggestConnectCredential(source.type, connectProfileSlug);
-      const safeName = publicText(source.name);
-      const identity = source.inline || safeName !== source.name ? null : credentialIdentityKey(rawNode, source.type, sourceNodeId, slug, null);
-      const suffix = identity ?? `${credentialSlug(sourceNodeId).slice(0, 24)}_${fnv1a(`${slug}\0${sourceNodeId}\0${source.type}\0${source.name}`, 0x811c9dc5)}`;
       const credentialType = publicText(source.type);
+      const suggestion = suggestConnectCredential(credentialType, connectProfileSlug);
       const baseId = `${sourceNodeId}:${credentialType}`;
       let id = baseId;
-      for (let count = 2; mappingIds.has(id); count += 1) id = `${baseId}:${count}`;
+      let position = 1;
+      for (; mappingIds.has(id); id = `${baseId}:${position}`) position += 1;
       mappingIds.add(id);
+      const identity = source.inline ? null : credentialIdentityKey(rawNode, source.type, sourceNodeId, slug, null);
+      const holdsSecret = [source.name, source.type].some(value => scanRawSecrets(value).length > 0);
+      const suffix = holdsSecret
+        ? nodeScopedCredentialKey(sourceNodeId, position === 1 ? credentialType : `${credentialType}:${position}`)
+        : (identity ?? `${credentialSlug(sourceNodeId).slice(0, 24)}_${fnv1a(`${slug}\0${sourceNodeId}\0${source.type}\0${source.name}`, 0x811c9dc5)}`);
       credentialMappings.push({
         id,
         n8nNodeId: publicText(rawNode.id),
         n8nNodeName: publicText(rawNode.name),
         n8nNodeType: publicText(rawNode.type),
         credentialType,
-        credentialName: safeName || credentialType,
+        credentialName: publicText(source.name) || credentialType,
         suggestedConnectProfile: boundRef === undefined ? suggestion.profile : connectProfileSlug,
         suggestedCredentialRef: boundRef ?? `connect:${suggestion.profile}/${suggestion.key}_${suffix}`,
         targetFlowNodeId: target === undefined ? '' : targetId,

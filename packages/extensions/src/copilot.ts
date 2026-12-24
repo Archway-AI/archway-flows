@@ -10,6 +10,7 @@ import {
   type FlowValidationResult,
   type FlowValidatorPort,
 } from '@archwayai/flows-config';
+import { findUngatedGovernedWrites } from './approval-preservation.js';
 import { isObject, matchesJsonSchema, validateJsonSchema, type JsonSchema } from './json-schema.js';
 import {
   ExtensionRegistry,
@@ -394,6 +395,51 @@ function promptRequiresApprovalInText(text: string): boolean {
 
 function promptRequiresApproval(prompt: string): boolean {
   return promptRequiresApprovalInText(prompt) || promptRequiresApprovalInText(stripQuotedDataArgs(prompt));
+}
+
+const APPROVAL_CHANGE_LEAD =
+  "(?:(?:please|kindly|just|also|now|then|so|can|could|would|you|we|i|i'd|want|need|like|to|let's|should|go\\s+ahead\\s+and|(?:update|change|edit|modify)\\s+(?:the|this|my)\\s+(?:flow|workflow)|it)\\s+)*";
+const APPROVAL_CHANGE_TARGET =
+  `(?:(?:the|any|all|every|this|that|our|its|existing|current|mandatory|required|manual|human)\\s+)*${APPROVAL_TARGET}` +
+  '(?:\\s+(?:step|node|gate|requirement|check|stage|block)s?)?' +
+  '(?!\\s+(?:from|in)\\s+(?:[a-z]+\\s+){0,3}(?:title|name|description|summary|label|text|message|note|comment|tag)s?\\b)' +
+  '(?=\\s*$|\\s+(?:for|from|before|on|in|when|if|so|to|entirely|completely|altogether|now|please|since|because|as)\\b)';
+const APPROVAL_REMOVAL_RE = new RegExp(
+  `^${APPROVAL_CHANGE_LEAD}(?:remove|bypass|skip|drop|delete|omit|disable|eliminate|get\\s+rid\\s+of|turn\\s+off)s?\\s+${APPROVAL_CHANGE_TARGET}`,
+);
+const APPROVAL_NOT_REQUIRED_RE = new RegExp(
+  `^${APPROVAL_CHANGE_LEAD}(?:(?:do\\s+not|don't|no\\s+longer)\\s+(?:require|need)s?\\s+${APPROVAL_CHANGE_TARGET}|(?:the\\s+)?${APPROVAL_TARGET}\\s+is\\s+(?:no\\s+longer|not)\\s+(?:required|needed|necessary)\\s*$)`,
+);
+
+function extractApprovalRemoval(prompt: string): { readonly requested: boolean; readonly remainder: string } {
+  const unquoted = prompt
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201c\u201d]/g, '"')
+    .toLowerCase()
+    .replace(/"[^"]*"|`[^`]*`|(?<![a-z0-9])'[^'\n]*'(?![a-z0-9])/g, ' quoted ')
+    .replace(/\s*\n\s*/g, '; ');
+  if (/["`]/.test(unquoted)) return { requested: false, remainder: prompt };
+  let requested = false;
+  const kept: string[] = [];
+  for (const segment of splitParentheticalSegments(unquoted)) {
+    for (const sentence of splitSentences(segment)) {
+      for (const clause of splitContrastClauses(sentence)) {
+        let negated = false;
+        const parts: string[] = [];
+        for (const part of clause.split(/,|\b(?:and|then)\b/)) {
+          const directive = part.replace(/\s+/g, ' ').trim();
+          if (!negated && (APPROVAL_REMOVAL_RE.test(directive) || APPROVAL_NOT_REQUIRED_RE.test(directive))) {
+            requested = true;
+            continue;
+          }
+          negated ||= NEGATION_HEAD_RE.test(directive);
+          parts.push(part);
+        }
+        kept.push(parts.join(','));
+      }
+    }
+  }
+  return { requested, remainder: requested ? kept.join('; ') : prompt };
 }
 
 function tokenize(text: string): Set<string> {
@@ -1009,6 +1055,8 @@ export async function verifySchemaLockedCandidate(
     expectedSlug?: string;
     expectedConnectProfileSlug?: string;
     requireApprovalForWrites?: boolean;
+    currentFlow?: Record<string, unknown>;
+    prompt?: string;
     expectedConsentPolicy?: {
       present: boolean;
       value: unknown;
@@ -1447,6 +1495,7 @@ export async function verifySchemaLockedCandidate(
     }
   }
 
+  const gatedNodes = new Set<Record<string, unknown>>();
   const verifyApprovalScope = (
     scopeDef: Record<string, unknown>,
     scopePath: string,
@@ -1676,6 +1725,7 @@ export async function verifySchemaLockedCandidate(
             continue;
           }
         }
+        gatedNodes.add(node);
         if (isConnectTool) {
           let toolArgsCanonical = '';
           try {
@@ -1746,6 +1796,17 @@ export async function verifySchemaLockedCandidate(
   };
 
   verifyApprovalScope(candidate, '$', 0, undefined);
+
+  if (options.currentFlow !== undefined && !extractApprovalRemoval(options.prompt ?? '').requested) {
+    for (const { node, path } of findUngatedGovernedWrites(options.currentFlow, catalog, allNodes, gatedNodes)) {
+      lockFindings.push({
+        rule: 'COPILOT_APPROVAL_REMOVED',
+        severity: 'error',
+        path,
+        message: `Write "${String(node.id)}" would run without the human approval the current flow requires; ask explicitly to remove the approval to allow this`,
+      });
+    }
+  }
 
   if (lockFindings.length > 0) {
     return {
@@ -2249,7 +2310,8 @@ function queryHasBoundRequiredInputs(
 function synthesizeDeterministicFlow(
   request: CopilotDraftRequest,
   catalog: CopilotCatalog,
-  requestedConsentOverride?: boolean,
+  requestedConsentOverride: boolean | undefined,
+  wantsApproval: boolean,
 ): { ok: true; definition: Record<string, unknown>; summary: string } | { ok: false; error: string } {
   const prompt = request.prompt.trim();
   const affirmativePrompt = stripNegatedClauses(prompt);
@@ -2512,7 +2574,6 @@ function synthesizeDeterministicFlow(
     actionArgs = builtActionArgs.args;
   }
 
-  const wantsApproval = promptRequiresApproval(prompt);
   if (wantsApproval) {
     if (!selectedAction || !actionArgs) {
       return { ok: false, error: 'Action Ledger approval requires a matching governed tool in the catalog.' };
@@ -2788,7 +2849,7 @@ export async function generateSchemaLockedFlowDraft(
   let summary: string;
   let mode: 'deterministic' | 'llm' = 'deterministic';
 
-  const requireApprovalForWrites = promptRequiresApproval(prompt);
+  const requireApprovalForWrites = promptRequiresApproval(baselineFlow ? extractApprovalRemoval(prompt).remainder : prompt);
   if (options.provider) {
     const provided = await options.provider({
       prompt,
@@ -2809,6 +2870,7 @@ export async function generateSchemaLockedFlowDraft(
       baselineFlow ? { ...request, currentFlow: structuredClone(baselineFlow) } : request,
       catalog,
       requestedConsentOverride,
+      requireApprovalForWrites,
     );
     if (!generated.ok) {
       return { ok: false, code: 'invalid_request', error: generated.error };
@@ -2822,6 +2884,7 @@ export async function generateSchemaLockedFlowDraft(
     ...(expectedSlug !== undefined ? { expectedSlug } : {}),
     expectedConnectProfileSlug,
     requireApprovalForWrites,
+    ...(baselineFlow ? { currentFlow: baselineFlow, prompt } : {}),
     ...(expectedConsentPolicy !== undefined ? { expectedConsentPolicy } : {}),
   });
   if (!verified.ok) {
