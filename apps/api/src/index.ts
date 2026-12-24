@@ -4172,7 +4172,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             ...(args.title ? { title: args.title } : {}),
             ...(args.connectProfileSlug ? { connectProfileSlug: args.connectProfileSlug } : {}),
           });
-          return { ok: true, definition: imported.definition, report: imported.report };
+          return { ok: imported.ok, definition: imported.definition, report: imported.report };
         } catch (cause) {
           throw new McpControlPlaneError(
             'tool_error',
