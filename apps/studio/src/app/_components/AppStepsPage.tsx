@@ -143,9 +143,7 @@ function AppRow({
           </span>
           {status && (
             <span className="studio-steps-state">
-              <StatusMark tone={status === 'on' ? 'ok' : 'neutral'}>
-                {status === 'on' ? 'On' : 'Not turned on'}
-              </StatusMark>
+              <StatusMark tone={status.on ? 'ok' : 'neutral'}>{status.words}</StatusMark>
             </span>
           )}
           <ChevronDown className="studio-steps-chevron" size={16} aria-hidden="true" />
@@ -159,7 +157,7 @@ function AppRow({
                 See {plural(templateCount, `${app.name} template`)} →
               </Link>
             )}
-            {status === 'off' && frame?.consoleUrl && (
+            {status?.on === false && frame?.consoleUrl && (
               <a className="studio-steps-link" href={`${frame.consoleUrl}/apps`}>
                 Turn on {app.name} in Console
               </a>

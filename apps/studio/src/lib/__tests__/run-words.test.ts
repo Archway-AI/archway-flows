@@ -1,32 +1,37 @@
 import { describe, expect, it } from 'vitest';
-import { durationText, runAgainProblem, runState, startedBy, stepName, stoppedBecause, whenText } from '../run-words';
+import { durationText, runAgainProblem, runState, statusesFor, stepName, stoppedBecause, whenText } from '../run-words';
 
 describe('the words on the Runs page', () => {
   it('has a word and a filter for every status the server can send', () => {
     const statuses = ['pending', 'queued', 'running', 'waiting', 'waiting_approval', 'succeeded', 'failed', 'cancelled', 'timed_out', 'start_failed'];
     for (const status of statuses) {
-      expect(runState(status).word).toMatch(/^[A-Z][a-z]+( [a-z]+)*$/);
-      expect(runState(status).filter).not.toBe('');
+      expect(runState({ status }).word).toMatch(/^[A-Z][a-z]+( [a-z]+)*$/);
+      expect(runState({ status }).filter).not.toBe('');
+      expect(statusesFor(runState({ status }).filter).split(',')).toContain(status);
     }
-    expect(runState('something_new').word).toBe('Unknown');
+    expect(runState({ status: 'something_new' }).word).toBe('Unknown');
   });
 
-  it('counts a run with an open approval as waiting for a person', () => {
-    expect(runState('running', 'action-1')).toMatchObject({ word: 'Waiting for approval', filter: 'waiting_approval' });
+  it('takes the word of the server on whether a run waits for a person', () => {
+    expect(runState({ status: 'running', awaitingApproval: true })).toMatchObject({ word: 'Waiting for approval', filter: 'waiting_approval' });
+    expect(runState({ status: 'running' }).word).toBe('Running');
   });
 
-  it('says what started a run', () => {
-    expect(startedBy({ type: 'connections_event', eventName: 'order_created' })).toEqual({ words: 'Order created in Commerce', app: 'commerce' });
-    expect(startedBy({ type: 'connections_event', eventName: 'vip_escalation' }).words).toBe('VIP escalation in Help Desk');
-    expect(startedBy({ type: 'webhook', provider: 'stripe' })).toEqual({ words: 'A message from Stripe', app: 'stripe' });
-    expect(startedBy({ type: 'webhook', provider: 'archway' }).words).toBe('A message from another system');
-    expect(startedBy({ type: 'schedule' }).words).toBe('On a schedule');
-    expect(startedBy(undefined)).toEqual({ words: '', app: 'flows' });
+  it('says a run that was given up on before it began did not start', () => {
+    const given = { status: 'timed_out', errorSummary: 'Reaped stale pending run' };
+    expect(runState(given)).toMatchObject({ word: 'Did not start', filter: 'failed' });
+    expect(stoppedBecause(given.errorSummary, given.status)).toBe('The run could not be started.');
   });
 
   it('says why a run stopped without showing a code', () => {
     expect(stoppedBecause('CONNECT_TRANSPORT')).toBe('The connected service could not be reached.');
     expect(stoppedBecause('SOME_NEW_CODE')).toBe('Something went wrong in a step.');
+    expect(stoppedBecause('QUOTA_EXCEEDED')).toBe('Your organization reached its limit for runs.');
+    expect(stoppedBecause('SCHEMA_HASH_MISMATCH')).toContain('publish it again');
+    expect(stoppedBecause('WARRANT_BINDING_MISMATCH')).toBe('The approval could not be used, so the step did not go ahead.');
+    for (const code of ['ACTION_MISMATCH', 'uncertain_start', 'uncertain_in_flight']) {
+      expect(stoppedBecause(code)).toContain('Check before you run it again.');
+    }
     expect(stepName('get_order')).toBe('Get order');
     expect(stoppedBecause(undefined, 'start_failed')).toBe('The run could not be started.');
     expect(stoppedBecause(undefined, 'timed_out')).toBe('The run took too long.');
@@ -41,6 +46,7 @@ describe('the words on the Runs page', () => {
   it('says when and how long in the time of the reader', () => {
     const now = new Date(2026, 11, 23, 12, 0);
     const at = (...parts: [number, number, number, number, number]) => new Date(...parts).toISOString();
+    expect(whenText(at(2026, 11, 23, 12, 5), now)).toBe('Just now');
     expect(whenText(at(2026, 11, 23, 11, 48), now)).toBe('12 min ago');
     expect(whenText(at(2026, 11, 23, 9, 5), now)).toBe('Today, 09:05');
     expect(whenText(at(2026, 11, 22, 16, 40), now)).toBe('Yesterday, 16:40');

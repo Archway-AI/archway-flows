@@ -1,8 +1,8 @@
 {
   "schema": "archway.flows.definition.v1",
   "slug": "ops-webhook-sync-enrichment",
-  "title": "Enrich a signed webhook request",
-  "description": "Normalize the warehouse code and look up its shipping region only if the code is allowed. Configure the warehouse allowlist and signing reference when provisioning the webhook.",
+  "title": "Look up a warehouse from an incoming request",
+  "description": "When another system asks about a warehouse on your list, send back its shipping region, and refuse other codes. Set your warehouse codes and lookup address first.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },

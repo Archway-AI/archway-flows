@@ -506,7 +506,7 @@ export function NodeInspector({
         setLoadedChoices(prev => ({ ...prev, [picker.id]: items }));
       } else {
         setPickerError(
-          `Connect a live Flows API to query ${picker.queryId} (${picker.labelPath} / ${picker.valuePath}).`,
+          `Connect a live Automations API to query ${picker.queryId} (${picker.labelPath} / ${picker.valuePath}).`,
         );
       }
     } catch (reason) {

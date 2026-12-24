@@ -38,7 +38,7 @@ export const readServerFrameContext = cache(async (): Promise<ServerFrameContext
     return {
       consoleConfigured: false,
       consoleState: 'none',
-      appName: 'Flows',
+      appName: 'Automations',
       signedIn: false,
     };
   }

@@ -1,8 +1,8 @@
 {
   "schema": "archway.flows.definition.v1",
   "slug": "convert-guardrail-auto-pause",
-  "title": "Pause a running experiment after a guardrail breach",
-  "description": "Check the experiment status, request approval to pause it and notify the owner of the outcome.",
+  "title": "Pause a test when a safety limit trips",
+  "description": "Ask for approval to pause a running test. If approved, pause it and post in Slack. If not, send the test owner a message.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },

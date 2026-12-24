@@ -1,7 +1,4 @@
-import { BUILTIN_ESTATE_MANIFESTS } from '@archwayai/flows-extensions';
 import type { StatusTone } from '../components/list-parts';
-import { appName } from './app-names';
-import type { StudioTriggerSummary } from './types';
 
 /** The filter values are the ones the address has always carried. */
 export const RUN_FILTERS = [
@@ -31,9 +28,18 @@ const STATES: Record<string, RunState> = {
   start_failed: { word: 'Did not start', tone: 'failed', filter: 'failed' },
 };
 
-export function runState(status: string, pendingActionId?: string): RunState {
-  if (pendingActionId) return STATES.waiting_approval!;
-  return STATES[status] ?? { word: 'Unknown', tone: 'neutral', filter: '' };
+// What the server writes on a run it gave up on before it began.
+const NEVER_STARTED = 'Reaped stale pending run';
+
+export function runState(run: { status: string; awaitingApproval?: boolean; errorSummary?: string }): RunState {
+  if (run.awaitingApproval) return STATES.waiting_approval!;
+  if (run.status === 'timed_out' && run.errorSummary === NEVER_STARTED) return STATES.start_failed!;
+  return STATES[run.status] ?? { word: 'Unknown', tone: 'neutral', filter: '' };
+}
+
+/** The statuses the server is asked for under one filter, with commas between them. */
+export function statusesFor(filter: RunState['filter']): string {
+  return Object.keys(STATES).filter(status => STATES[status]!.filter === filter).join(',');
 }
 
 function sentence(words: string): string {
@@ -42,43 +48,18 @@ function sentence(words: string): string {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
-const EVENTS = new Map(
-  BUILTIN_ESTATE_MANIFESTS.flatMap(manifest =>
-    manifest.triggers.map(trigger => [trigger.eventName, { app: manifest.appSlug, title: trigger.title }] as const),
-  ),
-);
-
-const STARTS: Record<string, string> = {
-  manual: 'Started by a person',
-  schedule: 'On a schedule',
-  poll: 'A regular check for new items',
-  form: 'A form was sent',
-  chat: 'A chat message',
-  email: 'An email',
-  mcp_tool: 'Started by an assistant',
-  subflow: 'Started by another automation',
-};
-
-/** What started a run, and the app whose icon stands beside it. */
-export function startedBy(trigger: StudioTriggerSummary | undefined): { words: string; app: string } {
-  const event = trigger?.eventName ? EVENTS.get(trigger.eventName) : undefined;
-  const provider = trigger?.provider === 'archway' ? undefined : trigger?.provider;
-  const app = event?.app ?? provider ?? 'flows';
-  if (trigger?.type === 'connections_event') {
-    if (event) return { words: `${sentence(event.title)} in ${appName(event.app)}`, app };
-    return { words: trigger.eventName ? sentence(trigger.eventName) : 'Something happened in a connected app', app };
-  }
-  if (trigger?.type === 'webhook') {
-    const name = provider && (appName(provider) === provider ? sentence(provider) : appName(provider));
-    return { words: `A message from ${name ?? 'another system'}`, app };
-  }
-  return { words: STARTS[trigger?.type ?? ''] ?? '', app };
-}
-
 const NOT_SET_UP = 'A step is not set up correctly.';
 const NOT_KNOWN = 'It is not known whether the action happened. Check before you run it again.';
+const START_NOT_KNOWN = 'It is not known whether the run started. Check before you run it again.';
+const BAD_DATA = 'A step got information it could not use.';
+const BAD_ADDRESS = 'A step points to a web address that is not allowed.';
+const UNREACHABLE = 'A web address in a step could not be reached.';
+const SECRET_IN_REPLY = 'A reply held a password or a key, so the run stopped.';
+const AI_LIMIT = 'The AI assistant reached its limit before it finished.';
+const AI_NOT_ALLOWED = 'The AI assistant tried something it is not allowed to do.';
+const NOT_APPROVED = 'The approval could not be used, so the step did not go ahead.';
 
-const REASONS: Record<string, string> = {
+const REASONS: Partial<Record<string, string>> = {
   CONNECT_TRANSPORT: 'The connected service could not be reached.',
   CONNECT_TIMEOUT: 'The connected service did not answer in time.',
   CONNECT_TOOL_ERROR: 'The connected service answered with an error.',
@@ -101,9 +82,54 @@ const REASONS: Record<string, string> = {
   INVALID_ARGS: NOT_SET_UP,
   INVALID_EXPRESSION: NOT_SET_UP,
   UNSUPPORTED_NODE: NOT_SET_UP,
-  DATA_ERROR: 'A step got information it could not use.',
+  DATA_ERROR: BAD_DATA,
+  DUPLICATE_KEY: BAD_DATA,
+  MISSING_PATH: BAD_DATA,
+  ITEM_LIMIT_EXCEEDED: 'A step got more information than it can handle.',
+  BYTE_LIMIT_EXCEEDED: 'A step got more information than it can handle.',
+  RESPONSE_TOO_LARGE: 'A service sent back more than a step can take.',
+  REQUEST_FAILED: UNREACHABLE,
+  DNS_RESOLUTION_FAILED: UNREACHABLE,
+  SSRF_BLOCKED: BAD_ADDRESS,
+  REDIRECT_BLOCKED: BAD_ADDRESS,
+  TOO_MANY_REDIRECTS: BAD_ADDRESS,
+  INVALID_URL: NOT_SET_UP,
+  MISSING_IDEMPOTENCY_KEY: NOT_SET_UP,
+  INVALID_IDEMPOTENCY_KEY: NOT_SET_UP,
+  MUTATING_TOOL_FORBIDDEN: NOT_SET_UP,
+  POLL_MUTATING_TOOL_FORBIDDEN: NOT_SET_UP,
+  CONNECT_SECRET_BROKER_UNSUPPORTED: NOT_SET_UP,
+  FORBIDDEN_SECRET_PROFILE: 'A step asked for a saved key it may not use.',
+  RAW_SECRET_IN_RESPONSE: SECRET_IN_REPLY,
+  SANDBOX_OUTPUT_SECRET_DETECTED: SECRET_IN_REPLY,
+  AGENT_SECRET_DETECTED: SECRET_IN_REPLY,
+  SCHEMA_HASH_MISMATCH: 'A connected app has changed. Open the automation, check its steps and publish it again.',
+  TOOL_NOT_FOUND: 'A connected app no longer offers what a step asks for.',
+  BLOB_NOT_FOUND: 'A file that a step needs is no longer there.',
+  QUOTA_EXCEEDED: 'Your organization reached its limit for runs.',
+  RUN_REGISTER_FAILED: 'The run could not be started.',
+  DUPLICATE_IDEMPOTENCY_KEY: 'This step was already tried for the same event, so it was not run again. Check whether it happened.',
+  IDEMPOTENCY_WINDOW_EXCEEDED: 'It was too late to try this step again safely. Check whether it happened.',
+  ACTION_MISMATCH: NOT_KNOWN,
+  WARRANT_INVALID: NOT_APPROVED,
+  WARRANT_ORG_MISMATCH: NOT_APPROVED,
+  WARRANT_BINDING_MISMATCH: NOT_APPROVED,
+  WARRANT_ALREADY_CONSUMED: 'This approval was already used.',
+  AGENT_MODEL_ERROR: 'The AI assistant did not answer.',
+  AGENT_EXECUTOR_UNCONFIGURED: 'The AI assistant is not set up.',
+  AGENT_OUTPUT_SCHEMA_INVALID: 'The AI assistant gave an answer the step could not use.',
+  AGENT_MAX_STEPS_EXCEEDED: AI_LIMIT,
+  AGENT_TOKEN_BUDGET_EXCEEDED: AI_LIMIT,
+  AGENT_RESPONSE_TOO_LARGE: AI_LIMIT,
+  AGENT_TOOL_NOT_ALLOWED: AI_NOT_ALLOWED,
+  AGENT_TOOL_NOT_READ_ONLY: AI_NOT_ALLOWED,
+  AGENT_SELF_APPROVAL_BLOCKED: AI_NOT_ALLOWED,
   output_rejected: 'The reply did not pass its check.',
   output_validation_incomplete: 'The reply could not be checked in time.',
+  uncertain_start: START_NOT_KNOWN,
+  uncertain_in_flight: START_NOT_KNOWN,
+  uncertain_reclaim: START_NOT_KNOWN,
+  [NEVER_STARTED]: 'The run could not be started.',
 };
 
 export function stoppedBecause(code: string | undefined, runStatus?: string): string {
@@ -139,8 +165,9 @@ export function runAgainProblem(message: string): string {
 
 const dayStart = (date: Date) => new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
 
-export function whenText(iso: string, now: Date): string {
+export function whenText(iso: string, now: Date = new Date()): string {
   const at = new Date(iso);
+  if (Number.isNaN(at.getTime())) return '';
   const minutes = Math.floor((now.getTime() - at.getTime()) / 60_000);
   if (minutes < 1) return 'Just now';
   if (minutes < 60) return `${minutes} min ago`;

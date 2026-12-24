@@ -1,8 +1,8 @@
 {
   "schema": "archway.flows.definition.v1",
   "slug": "crm-b2b-deal-to-quote",
-  "title": "Governed B2B Deal Proposal to Quote Issuance",
-  "description": "When a B2B deal advances to proposal, refreshes live deal state, gates quote issuance through Action Ledger approval, executes governed Lane 2 send with a cryptographic warrant, or alerts RevOps if declined or expired.",
+  "title": "Approve a B2B quote before sending",
+  "description": "When a deal of $1,000 or more moves to proposal, ask for approval before the quote is sent. If not approved, alert the sales team in Slack. Set the quote and recipient first.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },
