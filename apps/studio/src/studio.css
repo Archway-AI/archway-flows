@@ -2013,6 +2013,16 @@ a {
   transform: translateY(-50%);
 }
 
+.studio-flow-node.is-shape-end.is-dir-down .studio-node-tile {
+  align-items: flex-start;
+  justify-content: center;
+}
+
+.studio-flow-node.is-shape-end.is-dir-down .studio-step-words {
+  top: 4px;
+  left: calc(50% + 10px);
+}
+
 .studio-step-app-icon {
   display: inline-flex;
 }

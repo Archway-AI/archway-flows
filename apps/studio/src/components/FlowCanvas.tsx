@@ -122,6 +122,12 @@ export function nextFocusEntry(order: readonly FocusEntry[], current: FocusEntry
   return null;
 }
 
+export function openExitConnection(line: Pick<FlowLine, 'from' | 'ports'>, targetId: string): Connection | null {
+  const port = line.ports[0];
+  if (!port || !targetId || targetId === line.from) return null;
+  return { source: line.from, sourceHandle: port, target: targetId, targetHandle: null };
+}
+
 export function mapEdgesToLines(
   edges: readonly { id: string; source: string; target: string }[],
   geometry: FlowGeometry,
@@ -769,8 +775,8 @@ function CanvasInner({
             titles={titles}
             emptyFlow={flow.nodes.length === 0}
             {...(canAddNext ? { onInsert: insertOnLine, onConnect: (line: FlowLine, targetId: string) => {
-              const port = line.ports[0];
-              if (port) handleConnect({ source: line.from, sourceHandle: port, target: targetId, targetHandle: null });
+              const connection = openExitConnection(line, targetId);
+              if (connection) handleConnect(connection);
             }, toFlowPoint: screenToFlowPosition } : {})}
           />
         </ViewportPortal>

@@ -591,7 +591,7 @@ function openExitLength(direction: FlowDirection, label: string): number {
     : split + LABEL_TURN_GAP + LABEL_HEIGHT + LABEL_TURN_GAP;
 }
 
-function openEndRect(direction: FlowDirection, end: FlowPoint): FlowRect {
+export function openEndRect(direction: FlowDirection, end: FlowPoint): FlowRect {
   if (direction === 'right') return { x: end.x, y: end.y - 13, width: END_MARK_REACH, height: 26 };
   return { x: end.x - END_MARK_REACH / 2, y: end.y, width: END_MARK_REACH, height: PLUS_SIZE + 4 };
 }

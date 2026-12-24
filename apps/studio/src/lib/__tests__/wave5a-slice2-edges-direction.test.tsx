@@ -11,6 +11,7 @@ import {
   DIRECTION_CHOICES,
   mapEdgesToLines,
   nextFocusEntry,
+  openExitConnection,
   shouldCloseFromInspectorField,
 } from '../../components/FlowCanvas';
 import {
@@ -35,7 +36,7 @@ import {
   shouldRedirectCanvasEntry,
   type TabIntent,
 } from '../canvas-focus';
-import { describeFlowStep, FlowNodeCard } from '../../components/FlowNodeCard';
+import { describeFlowStep, exitHandleStyle, FlowNodeCard } from '../../components/FlowNodeCard';
 import {
   buildRoundedPath,
   computeFlowGeometry,
@@ -50,6 +51,7 @@ import {
   listStepExits,
   measureLabelWidth,
   normalizeFlowDirection,
+  openEndRect,
   PLUS_HIT_SIZE,
   PLUS_SIZE,
   readPreferredFlowDirection,
@@ -75,6 +77,7 @@ import {
   computeAutoLayout,
   flowToReactFlow,
   insertNodeIntoFlow,
+  isValidPortConnection,
   reactFlowToFlow,
   stampNewFlowDirection,
   switchFlowDirection,
@@ -97,8 +100,9 @@ const designDoc = read('../../../../../DESIGN.md');
 const DIRECTIONS: readonly FlowDirection[] = ['right', 'down'];
 
 function cssRule(selector: string): string {
-  const start = css.indexOf(`${selector} {`);
-  expect(start, selector).toBeGreaterThanOrEqual(0);
+  const found = css.indexOf(`\n${selector} {`);
+  expect(found, selector).toBeGreaterThanOrEqual(0);
+  const start = found + 1;
   return css.slice(start, css.indexOf('}', start));
 }
 
@@ -792,6 +796,21 @@ describe('Wave 5A slice 2 steps in both directions', () => {
     expect(cssRule('.studio-flow-node')).toContain('width: 72px');
   });
 
+  it('ends the line flush at the End square in both directions, with the word right beside it', () => {
+    const right = renderStep({ id: 'finish', type: 'noop' }, { ports: [], direction: 'right' });
+    expect(right).toContain('react-flow__handle-left');
+    const down = renderStep({ id: 'finish', type: 'noop' }, { ports: [], direction: 'down' });
+    expect(down).toContain('react-flow__handle-top');
+    expect(down).toContain('is-dir-down is-shape-end');
+    expect(cssRule('.studio-flow-node.is-shape-end .studio-node-tile')).toContain('justify-content: flex-start;');
+    const tile = cssRule('.studio-flow-node.is-shape-end.is-dir-down .studio-node-tile');
+    expect(tile).toContain('align-items: flex-start;');
+    expect(tile).toContain('justify-content: center;');
+    const words = cssRule('.studio-flow-node.is-shape-end.is-dir-down .studio-step-words');
+    expect(words).toContain('top: 4px;');
+    expect(words).toContain('left: calc(50% + 10px);');
+  });
+
   it('rounds the side of Start where the flow begins', () => {
     expect(cssRule('.studio-flow-node.is-shape-start')).toContain('border-radius: 36px 16px 16px 36px');
     expect(cssRule('.studio-flow-node.is-shape-start.is-dir-down')).toContain('border-radius: 36px 36px 16px 16px');
@@ -799,12 +818,83 @@ describe('Wave 5A slice 2 steps in both directions', () => {
     expect(start).toContain('is-dir-down is-shape-start');
   });
 
-  it('lets all exits leave from one handle point and drops the floating + beside the step', () => {
-    const html = renderStep({ id: 'ask', type: 'approval' }, { ports: ['approved', 'rejected', 'expired'], direction: 'right' });
-    expect(html.match(/react-flow__handle-right/g)).toHaveLength(3);
-    expect(html).not.toMatch(/style="top:/);
+  it('gives every exit handle its own spot on the far edge in both directions so a drag from the step starts from that exit', () => {
+    const cases: [Record<string, unknown>, string[]][] = [
+      [{ id: 'gate', type: 'branch' }, ['true', 'false']],
+      [{ id: 'ask', type: 'approval' }, ['approved', 'rejected', 'expired']],
+      [{ id: 'call', type: 'http_request', onError: 'route' }, ['out', 'error']],
+      [{ id: 'route', type: 'switch' }, [...Array.from({ length: 10 }, (_, index) => `case_${index}`), 'default']],
+    ];
+    for (const [definition, ports] of cases) {
+      const right = renderStep(definition, { ports, direction: 'right' });
+      const rightSpots = [...right.matchAll(/data-handleid="([^"]+)"[^>]*react-flow__handle-right[^>]*style="top:([\d.]+)%"/g)];
+      expect(rightSpots.map(match => match[1]), String(definition.type)).toEqual(ports);
+      expect(new Set(rightSpots.map(match => match[2])).size, String(definition.type)).toBe(ports.length);
+      expect(right).not.toMatch(/react-flow__handle-right[^>]*style="left:/);
+      const down = renderStep(definition, { ports, direction: 'down' });
+      const downSpots = [...down.matchAll(/data-handleid="([^"]+)"[^>]*react-flow__handle-bottom[^>]*style="left:([\d.]+)%"/g)];
+      expect(downSpots.map(match => match[1]), String(definition.type)).toEqual(ports);
+      expect(new Set(downSpots.map(match => match[2])).size, String(definition.type)).toBe(ports.length);
+      expect(down).not.toMatch(/react-flow__handle-bottom[^>]*style="top:/);
+      const lefts = downSpots.map(match => Number(match[2]));
+      expect(lefts).toEqual([...lefts].sort((a, b) => a - b));
+    }
+    expect(exitHandleStyle(0, 2, false)).toEqual({ top: '33.3333%' });
+    expect(exitHandleStyle(1, 2, true)).toEqual({ left: '66.6667%' });
     expect(cardSource).not.toContain('studio-node-add');
     expect(css).not.toContain('.studio-node-add');
+  });
+
+  it('connects a drag from an open exit + with that exact exit as the source handle', () => {
+    const steps: [StudioNode, string[]][] = [
+      [{ id: 'gate', type: 'branch' }, ['true', 'false']],
+      [{ id: 'ask', type: 'approval' }, ['approved', 'rejected', 'expired']],
+      [{ id: 'call', type: 'http_request', onError: { strategy: 'route' } } as StudioNode, ['out', 'error']],
+      [{ id: 'route', type: 'switch', cases: [{ port: 'case_0' }, { port: 'case_1' }, { port: 'case_2' }] } as StudioNode, ['case_0', 'case_1', 'case_2', 'default']],
+    ];
+    for (const [step, ports] of steps) {
+      const flow = flowOf([step, { id: 'target', type: 'connect_tool', tool: 'slack.post_message' }], [['start', 'out', step.id]]);
+      for (const direction of DIRECTIONS) {
+        const { geometry } = geometryFor(flow, direction);
+        const open = geometry.lines.filter(line => line.open && line.from === step.id);
+        for (const port of ports) {
+          const line = open.find(entry => entry.ports.length === 1 && entry.ports[0] === port);
+          expect(line, `${step.type} ${port} ${direction}`).toBeDefined();
+          const connection = openExitConnection(line!, 'target');
+          expect(connection).toEqual({ source: step.id, sourceHandle: port, target: 'target', targetHandle: null });
+          expect(isValidPortConnection(connection!, flow), `${step.type} ${port}`).toBe(true);
+        }
+      }
+    }
+    expect(openExitConnection({ from: 'gate', ports: ['false'] }, 'gate')).toBeNull();
+    expect(openExitConnection({ from: 'gate', ports: [] }, 'target')).toBeNull();
+    expect(canvasSource).toContain('const connection = openExitConnection(line, targetId);');
+  });
+
+  it('keeps every open exit stub, label, + and "Ends here" clear of every step and its words in all shipped templates in both directions', () => {
+    for (const { slug, flow } of templates) {
+      for (const direction of DIRECTIONS) {
+        const { positions, geometry } = geometryFor(flow, direction);
+        const steps = Object.values(positions).flatMap(position => stepObstacles(position, direction));
+        const open = geometry.lines.filter(line => line.open);
+        for (const line of open) {
+          const boxes: [string, FlowRect][] = [];
+          if (line.label && line.labelAt) boxes.push(['label', labelBox(line)]);
+          if (line.plusAt) boxes.push(['plus', { x: line.plusAt.x - PLUS_HIT_SIZE / 2, y: line.plusAt.y - PLUS_HIT_SIZE / 2, width: PLUS_HIT_SIZE, height: PLUS_HIT_SIZE }]);
+          if (line.endAt) boxes.push(['end', openEndRect(direction, line.endAt)]);
+          for (const [kind, box] of boxes) {
+            for (const rect of steps) expect(rectsOverlap(box, rect), `${slug} ${direction} ${line.id} ${kind}`).toBe(false);
+          }
+          for (let k = 1; k < line.points.length; k++) {
+            for (const rect of steps) expect(segmentHitsRect(line.points[k - 1]!, line.points[k]!, rect), `${slug} ${direction} ${line.id} segment ${k}`).toBe(false);
+          }
+          for (const other of open) {
+            if (other === line || !other.labelAt || !line.labelAt) continue;
+            expect(rectsOverlap(labelBox(line), labelBox(other)), `${slug} ${direction} ${line.id} label over ${other.id}`).toBe(false);
+          }
+        }
+      }
+    }
   });
 
   it('measures the words box from Section 3 for collision checks', () => {

@@ -538,7 +538,7 @@ describe('Wave 5A slice 1 design review fixes', () => {
             ys.push(point.y);
           }
         }
-        const scale = 1 + 2 * FIT_VIEW_OPTIONS.padding;
+        const scale = 1 + (2 * Number.parseFloat(FIT_VIEW_OPTIONS.padding)) / 100;
         const needed = Math.min(
           FIT_VIEW_OPTIONS.maxZoom,
           viewport.width / ((Math.max(...xs) - Math.min(...xs)) * scale),
