@@ -50,6 +50,12 @@ function safeCanonical(value: unknown): string {
 function stepOutputMatches(baseStep: StudioRunStep, compareStep: StudioRunStep): boolean {
   if (Boolean(baseStep.outputTruncated) !== Boolean(compareStep.outputTruncated)) return false;
   if (Boolean(baseStep.outputCleared) !== Boolean(compareStep.outputCleared)) return false;
+  if (
+    (baseStep.outputTruncated && baseStep.output === undefined) ||
+    (compareStep.outputTruncated && compareStep.output === undefined)
+  ) {
+    return false;
+  }
   if ((baseStep.output === undefined) !== (compareStep.output === undefined)) return false;
   if (baseStep.output === undefined && compareStep.output === undefined) return true;
   return safeCanonical(baseStep.output) === safeCanonical(compareStep.output);
@@ -227,7 +233,7 @@ export function runDiffMapsEqual(
 export function formatRunStepDiffOutput(step: StudioRunStep | undefined): string {
   if (!step) return 'Not executed';
   if (step.outputCleared) return 'Output cleared';
-  if (step.outputTruncated && step.output === undefined) return 'Output omitted (size limit)';
+  if (step.outputTruncated && step.output === undefined) return 'Output omitted (size limit, not comparable)';
   if (step.output === undefined) return 'No output';
   try {
     return JSON.stringify(step.output, null, 2) ?? String(step.output);

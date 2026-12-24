@@ -147,7 +147,7 @@ describe('Wave 3A Studio: computeRunDiff and canvas divergence', () => {
     expect(formatDiffKindLabel('output_changed')).toBe('Output changed');
     expect(formatDiffKindLabel('only_in_compare')).toBe('Compare only');
     expect(formatRunStepDiffOutput(undefined)).toBe('Not executed');
-    expect(formatRunStepDiffOutput({ nodeId: 'x', status: 'succeeded', outputTruncated: true })).toBe('Output omitted (size limit)');
+    expect(formatRunStepDiffOutput({ nodeId: 'x', status: 'succeeded', outputTruncated: true })).toBe('Output omitted (size limit, not comparable)');
   });
 
   it('aligns diff entries with topological nodeOrder and falls back to step duration sums when run durationMs is absent', () => {
@@ -752,6 +752,15 @@ describe('Wave 3A Studio: unified import helper (n8n v2, Shopify Flow, OpenAPI C
     expect(diff.entries[0]?.kind).toBe('output_changed');
     expect(formatRunStepDiffOutput(diff.entries[0]?.baseStep)).toBe('No output');
     expect(formatRunStepDiffOutput(diff.entries[0]?.compareStep)).toBe('null');
+
+    const truncatedDiff = computeRunDiff(
+      baseRun,
+      [{ nodeId: 'big_step', status: 'succeeded', outputTruncated: true }],
+      compareRun,
+      [{ nodeId: 'big_step', status: 'succeeded', outputTruncated: true }],
+    );
+    expect(truncatedDiff.entries[0]?.kind).toBe('output_changed');
+    expect(formatRunStepDiffOutput(truncatedDiff.entries[0]?.baseStep)).toContain('not comparable');
   });
 
   it('does not surface the raw REPLAY_NON_IDEMPOTENT_REFUSED code as ReplayConflictError.reason', async () => {

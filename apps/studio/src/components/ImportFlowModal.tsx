@@ -386,6 +386,7 @@ export function ImportFlowModal({
                 placeholder={TAB_PLACEHOLDERS[tab]}
                 value={rawText}
                 onChange={event => {
+                  fileLoadSeqRef.current += 1;
                   setFileError('');
                   setCommitError('');
                   setCopyNotice('');

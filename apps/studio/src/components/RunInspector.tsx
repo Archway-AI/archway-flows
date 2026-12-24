@@ -182,6 +182,8 @@ export function RunInspector({
   replayingRef.current = replayingStepKey !== null;
   const activeRunIdRef = useRef(runId);
   activeRunIdRef.current = runId;
+  const activeFlowSlugRef = useRef(flowSlug);
+  activeFlowSlugRef.current = flowSlug;
   const onRunChangeRef = useRef(onRunChange);
   const onStepsLoadedRef = useRef(onStepsLoaded);
   const onDiffChangeRef = useRef(onDiffChange);
@@ -205,6 +207,7 @@ export function RunInspector({
     setCompareSteps([]);
     setCompareError('');
     setExpandedDiffNodes(new Set());
+    setReplayNotice(null);
   }, [flowSlug]);
 
   useEffect(() => {
@@ -556,61 +559,65 @@ export function RunInspector({
   const replaying = replayingStepKey !== null;
 
   async function initiateReplay(fromNodeId: string, rowKey: string) {
-    if (!canReplay || !isRecordedRun || !runId || !fromNodeId || replaying) return;
+    if (!canReplay || !isRecordedRun || !runId || !fromNodeId || replayingRef.current) return;
     const targetRunId = runId;
+    const targetFlowSlug = flowSlug;
+    replayingRef.current = true;
     setError('');
     setReplayNotice(null);
     setReplayingStepKey(rowKey);
     try {
       const outcome = await requestNodeReplay(dataSource, targetRunId, fromNodeId);
-      if (activeRunIdRef.current !== targetRunId) return;
+      if (activeFlowSlugRef.current !== targetFlowSlug) return;
       if (outcome.kind === 'replayed') {
         setPendingOverride(null);
         setReplayNotice({
           message: outcome.newRunId
-            ? `Replay queued from ${fromNodeId} (${outcome.newRunId}).`
-            : `Replay queued from ${fromNodeId}.`,
+            ? `Replay queued from ${fromNodeId} on ${targetRunId} (${outcome.newRunId}).`
+            : `Replay queued from ${fromNodeId} on ${targetRunId}.`,
           ...(outcome.newRunId ? { newRunId: outcome.newRunId } : {}),
         });
         setRevision(value => value + 1);
         onRunReplayedRef.current?.(outcome.newRunId);
       } else if (outcome.kind === 'override_required') {
-        setPendingOverride(outcome.pending);
+        if (activeRunIdRef.current === targetRunId) {
+          setPendingOverride(outcome.pending);
+        }
       } else {
         setError(outcome.message);
       }
     } finally {
+      replayingRef.current = false;
       setReplayingStepKey(null);
     }
   }
 
   async function handleConfirmOverrideReplay() {
-    if (!pendingOverride || replaying) return;
+    if (!pendingOverride || replayingRef.current) return;
     const override = pendingOverride;
+    const targetFlowSlug = flowSlug;
+    replayingRef.current = true;
     setError('');
     setReplayNotice(null);
     setReplayingStepKey(`override:${override.fromNodeId}`);
     try {
       const outcome = await confirmOverrideReplay(dataSource, override);
-      if (activeRunIdRef.current !== override.runId) {
-        setPendingOverride(null);
-        return;
-      }
+      setPendingOverride(null);
+      if (activeFlowSlugRef.current !== targetFlowSlug) return;
       if (outcome.kind === 'replayed') {
-        setPendingOverride(null);
         setReplayNotice({
           message: outcome.newRunId
-            ? `Override replay queued from ${override.fromNodeId} (${outcome.newRunId}).`
-            : `Override replay queued from ${override.fromNodeId}.`,
+            ? `Override replay queued from ${override.fromNodeId} on ${override.runId} (${outcome.newRunId}).`
+            : `Override replay queued from ${override.fromNodeId} on ${override.runId}.`,
           ...(outcome.newRunId ? { newRunId: outcome.newRunId } : {}),
         });
         setRevision(value => value + 1);
         onRunReplayedRef.current?.(outcome.newRunId);
       } else if (outcome.kind === 'error') {
-        setPendingOverride(null);
         setError(outcome.message);
       }
     } finally {
+      replayingRef.current = false;
       setReplayingStepKey(null);
     }
   }

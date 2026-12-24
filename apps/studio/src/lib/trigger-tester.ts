@@ -69,7 +69,13 @@ export function hasForbiddenKeys(value: unknown, depth = 0): boolean {
   return false;
 }
 
+const MAX_TRIGGER_JSON_BYTES = 1_048_576;
+const TRIGGER_UTF8_ENCODER = new TextEncoder();
+
 function parseJsonValue(raw: string, label: string): { ok: true; value: unknown } | { ok: false; error: string } {
+  if (TRIGGER_UTF8_ENCODER.encode(raw).byteLength > MAX_TRIGGER_JSON_BYTES) {
+    return { ok: false, error: `${label} exceeds the 1 MiB size limit.` };
+  }
   const trimmed = raw.trim();
   if (!trimmed) return { ok: false, error: `${label} cannot be empty.` };
   let parsed: unknown;
