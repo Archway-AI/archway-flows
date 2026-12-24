@@ -56,7 +56,12 @@ export class FlowsApiError extends Error {
 }
 export class ReplayConflictError extends FlowsApiError {
   readonly code = 'REPLAY_NON_IDEMPOTENT_REFUSED';
-  constructor(public readonly blockedNodes: string[], body: unknown) { super('Replay blocked by non-idempotent nodes', 409, body); this.name = 'ReplayConflictError'; }
+  readonly reason?: string;
+  constructor(public readonly blockedNodes: string[], body: unknown, reason?: string) {
+    super(reason || 'Replay blocked by non-idempotent nodes', 409, body);
+    this.name = 'ReplayConflictError';
+    if (reason) this.reason = reason;
+  }
 }
 type ApiRecord = Record<string, unknown>;
 type Fetch = typeof fetch;
@@ -114,7 +119,19 @@ export class FlowsApiClient {
     const text = await response.text(); let result: unknown;
     try { result = text ? JSON.parse(text) : null; } catch { result = { error: text || response.statusText }; }
     if (!response.ok) {
-      if (response.status === 409 && object(result) && result.code === 'REPLAY_NON_IDEMPOTENT_REFUSED') throw new ReplayConflictError(Array.isArray(result.blockedNodes) ? result.blockedNodes.filter((x): x is string => typeof x === 'string') : [], result);
+      if (
+        response.status === 409 &&
+        object(result) &&
+        (result.code === 'REPLAY_NON_IDEMPOTENT_REFUSED' ||
+          result.error === 'REPLAY_NON_IDEMPOTENT_REFUSED' ||
+          Array.isArray(result.blockedNodes))
+      ) {
+        const blockedNodes = Array.isArray(result.blockedNodes)
+          ? result.blockedNodes.filter((x): x is string => typeof x === 'string')
+          : [];
+        const reason = str(result.reason) ?? str(result.message) ?? str(result.error);
+        throw new ReplayConflictError(blockedNodes, result, reason);
+      }
       throw new FlowsApiError(object(result) ? String(result.message ?? result.error ?? result.code ?? response.statusText) : response.statusText, response.status, result);
     }
     return result as T;
@@ -493,7 +510,20 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
       return client.streamRun(id, handlers);
     },
     async replayRun(id, fromNodeId, overridePolicy) { return client.replayRun(id, fromNodeId, overridePolicy); },
-    async simulateFlow(slug) { const versionId = sessionDraftVersions.get(slug) ?? loadedVersionBySlug.get(slug); const result = await client.simulateFlow(slug, versionId ? { flow_version_id: versionId, ...(sessionDrafts.get(slug)?.pinData ? { pinData: sessionDrafts.get(slug)!.pinData } : {}) } : {}); const run: StudioRun = { id: `simulation-${++simulationSequence}`, flowSlug: slug, status: result.finalStatus, dryRun: true, executedExternalWrites: result.executedExternalWrites, webhookResponse: result.webhookResponse, steps: result.steps.map(s => ({ nodeId: s.nodeId, type: s.type, status: s.status, output: s.output, error: s.error, usedPinData: s.usedPinData, skippedWrite: s.skippedWrite })), ...(result.error ? { errorSummary: result.error } : {}) }; simulations.set(run.id, run); return structuredClone(run); },
+    async simulateFlow(slug, options) {
+      if (options?.triggerPayload !== undefined && scanRawSecrets(options.triggerPayload).length) {
+        throw new Error('Raw secrets are forbidden in trigger payloads');
+      }
+      const versionId = sessionDraftVersions.get(slug) ?? loadedVersionBySlug.get(slug);
+      const body: Record<string, unknown> = {
+        ...(versionId ? { flow_version_id: versionId, ...(sessionDrafts.get(slug)?.pinData ? { pinData: sessionDrafts.get(slug)!.pinData } : {}) } : {}),
+        ...(options?.triggerPayload !== undefined ? { triggerPayload: options.triggerPayload } : {}),
+      };
+      const result = await client.simulateFlow(slug, body);
+      const run: StudioRun = { id: `simulation-${++simulationSequence}`, flowSlug: slug, status: result.finalStatus, dryRun: true, executedExternalWrites: result.executedExternalWrites, webhookResponse: result.webhookResponse, steps: result.steps.map(s => ({ nodeId: s.nodeId, type: s.type, status: s.status, output: s.output, error: s.error, usedPinData: s.usedPinData, skippedWrite: s.skippedWrite })), ...(result.error ? { errorSummary: result.error } : {}) };
+      simulations.set(run.id, run);
+      return structuredClone(run);
+    },
     async testStep(slug, nodeId, options = {}) {
       const versionId = sessionDraftVersions.get(slug) ?? loadedVersionBySlug.get(slug);
       return client.testStep(slug, {

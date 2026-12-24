@@ -12,6 +12,7 @@ import {
   AlertCircle,
   AlertTriangle,
   CheckCircle2,
+  FileUp,
   LayoutGrid,
   LoaderCircle,
   Play,
@@ -20,6 +21,7 @@ import {
   Save,
   Search,
   Settings2,
+  SlidersHorizontal,
   StickyNote,
   Trash2,
   Undo2,
@@ -92,6 +94,7 @@ import {
   mergeLocalObservedSchemas,
   pruneSuppressedFlowPins,
 } from '../lib/upstream-schema';
+import type { RunStepDiffKind } from '../lib/run-diff';
 import type {
   PaletteItem,
   StudioDataSource,
@@ -112,9 +115,11 @@ import {
 } from './FlowsAppFrame';
 import { GitOpsPanel } from './GitOpsPanel';
 import { FlowCanvas, useHostColorMode } from './FlowCanvas';
+import { ImportFlowModal } from './ImportFlowModal';
 import { NodeInspector } from './NodeInspector';
 import { NodePalette } from './NodePalette';
 import { RunInspector } from './RunInspector';
+import { TriggerTesterModal } from './TriggerTesterModal';
 
 ensureBrowserBuffer();
 
@@ -133,6 +138,7 @@ export interface FlowsStudioWorkspaceProps {
   dataSource: StudioDataSource;
   initialQuery?: StudioQueryState;
   onQueryChange?: (query: Partial<StudioQueryState>) => void;
+  onNavigateToFlow?: (slug: string) => void;
   actionLedgerUrl?: string;
   connectConsoleUrl?: string;
   connectTools?: readonly PinnedConnectToolDescriptor[];
@@ -220,6 +226,7 @@ export function FlowsStudioWorkspace({
   dataSource,
   initialQuery,
   onQueryChange,
+  onNavigateToFlow,
   actionLedgerUrl,
   connectConsoleUrl,
   connectTools,
@@ -265,6 +272,9 @@ export function FlowsStudioWorkspace({
   const [runSteps, setRunSteps] = useState<StudioRunStep[]>([]);
   const [runStepsSource, setRunStepsSource] = useState<'recorded' | 'simulated'>('recorded');
   const [runStepsVersionId, setRunStepsVersionId] = useState<string | undefined>(undefined);
+  const [runDiffByNode, setRunDiffByNode] = useState<ReadonlyMap<string, RunStepDiffKind>>(() => new Map());
+  const [triggerTesterOpen, setTriggerTesterOpen] = useState(false);
+  const [importModalOpen, setImportModalOpen] = useState(false);
   const [baselineFlow, setBaselineFlow] = useState<StudioFlow>(initialFlow);
   const pinIdentityLedgerRef = useRef<PinIdentityLedger>(
     derivePersistedPinState(initialFlow, undefined, dataSource.getLoadedVersionPinData?.(initialFlow.slug)).ledger,
@@ -376,6 +386,7 @@ export function FlowsStudioWorkspace({
     setRunSteps([]);
     setRunStepsSource('recorded');
     setRunStepsVersionId(undefined);
+    setRunDiffByNode(new Map());
     setBaselineFlow(initialFlow);
     syncCurrentFlowVersionId(dataSource.getLoadedVersionId?.(initialFlow.slug));
     setHistory(createHistory(initialFlow));
@@ -726,6 +737,9 @@ export function FlowsStudioWorkspace({
       setPendingSource(null);
       setSettingsOpen(false);
     }
+    if (nextTab !== 'runs') {
+      setRunDiffByNode(new Map());
+    }
     setTab(nextTab);
     onQueryChange?.({ tab: nextTab });
   }
@@ -1047,13 +1061,17 @@ export function FlowsStudioWorkspace({
     setStatusMessage(`Applied Copilot draft: ${summary}`);
   }
 
-  const handleDryRun = useCallback(async () => {
+  const handleDryRun = useCallback(async (options?: { triggerPayload?: Record<string, unknown> }) => {
     if (hasPendingInspectorErrors) {
       setErrorMessage('Fix unresolved JSON input errors before running a dry run.');
       return;
     }
     if (jsonDirty) {
       setErrorMessage('Apply or discard pending raw JSON edits before running a dry run.');
+      return;
+    }
+    if (options?.triggerPayload !== undefined && scanRawSecrets(options.triggerPayload).length > 0) {
+      setErrorMessage('Raw secrets are forbidden in synthetic trigger payloads.');
       return;
     }
     const lockToken = acquireMutationLock('simulate');
@@ -1103,7 +1121,10 @@ export function FlowsStudioWorkspace({
       }
       if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
       const simulatedDefinitionSignature = computeDefinitionSignature(latestFlowRef.current);
-      const run = await dataSource.simulateFlow(flowForDryRun.slug);
+      const run = await dataSource.simulateFlow(
+        flowForDryRun.slug,
+        options?.triggerPayload !== undefined ? { triggerPayload: options.triggerPayload } : undefined,
+      );
       if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
       if (revision !== flowRevision.current) { setStatusMessage('Flow changed during the dry run. Run it again to see the current trace.'); return; }
       setRunSteps(run.steps ?? []);
@@ -1565,6 +1586,16 @@ export function FlowsStudioWorkspace({
           </div>
 
           <div className="studio-toolbar-group">
+            {canEditFlow && (
+              <button
+                type="button"
+                className="studio-button"
+                onClick={() => setImportModalOpen(true)}
+              >
+                <FileUp size={14} aria-hidden="true" />
+                <span>Import</span>
+              </button>
+            )}
             {!frame && dataSource.draftWithCopilot && canEditFlow && (
               <button
                 type="button"
@@ -1694,6 +1725,7 @@ export function FlowsStudioWorkspace({
                 currentVersionId: currentFlowVersionId,
                 dryRunMatchesDraft,
               })}
+              diffByNode={tab === 'runs' ? runDiffByNode : undefined}
               focusNodeRequest={focusNodeRequest}
               onFocusNodeHandled={handleFocusNodeHandled}
               colorMode={hostColorMode}
@@ -1714,6 +1746,15 @@ export function FlowsStudioWorkspace({
                         <Play size={15} aria-hidden="true" />
                       )}
                       <span>{busyAction === 'simulate' ? 'Testing workflow…' : 'Test workflow'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="studio-button studio-test-input-cta"
+                      disabled={busyAction !== null}
+                      onClick={() => setTriggerTesterOpen(true)}
+                    >
+                      <SlidersHorizontal size={14} aria-hidden="true" />
+                      <span>Test with custom input</span>
                     </button>
                   </div>
                 ) : undefined
@@ -1821,6 +1862,7 @@ export function FlowsStudioWorkspace({
             flowSlug={flow.slug}
             runId={selectedRunId || undefined}
             selectedNodeId={selectedNodeId || undefined}
+            nodeOrder={[flow.trigger.id, ...flow.nodes.map(node => node.id)]}
             refreshToken={runRefreshToken}
             editable={editable}
             canReplay={canPublishFlow}
@@ -1830,6 +1872,11 @@ export function FlowsStudioWorkspace({
               setRunSteps(steps);
               setRunStepsSource(source);
               setRunStepsVersionId(flowVersionId);
+            }}
+            onDiffChange={setRunDiffByNode}
+            onRunReplayed={newRunId => {
+              setRunRefreshToken(value => value + 1);
+              if (newRunId) updateSelectedRun(newRunId);
             }}
             onRunDrySimulation={() => void handleDryRun()}
             simulationDisabled={Boolean(busyAction)}
@@ -2067,6 +2114,31 @@ export function FlowsStudioWorkspace({
         )}
         </>)}
       </div>
+
+      <TriggerTesterModal
+        open={triggerTesterOpen}
+        flow={flow}
+        editable={editable}
+        busy={busyAction === 'simulate'}
+        onClose={() => setTriggerTesterOpen(false)}
+        onRunSimulation={payload => handleDryRun({ triggerPayload: payload })}
+        onPinFixture={
+          editable ? payload => handleCommitPinData(flow.trigger.id, payload) : undefined
+        }
+      />
+
+      <ImportFlowModal
+        open={importModalOpen}
+        dataSource={dataSource}
+        onClose={() => setImportModalOpen(false)}
+        onImportedFlow={saved => {
+          if (onNavigateToFlow) {
+            onNavigateToFlow(saved.slug);
+          } else {
+            window.location.assign(`/flows/${encodeURIComponent(saved.slug)}?mode=edit`);
+          }
+        }}
+      />
     </section>
   );
 }
