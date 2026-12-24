@@ -1,0 +1,96 @@
+import {
+  BUILTIN_ESTATE_MANIFESTS,
+  createEstateExtensionRegistry,
+  type ExtensionManifest,
+} from '@archwayai/flows-extensions';
+import type { FrameConsole } from '@archwayai/ui/frame';
+import { describe, expect, it } from 'vitest';
+import { appStatus, findAppSteps, listAppSteps, stepSummary } from '../app-steps';
+import { PLAIN_STEPS } from '../plain-steps';
+
+const builtIn = BUILTIN_ESTATE_MANIFESTS as unknown as ExtensionManifest[];
+const apps = listAppSteps(builtIn);
+const found = (query: string, kind: Parameters<typeof findAppSteps>[2] = '') =>
+  findAppSteps(apps, query, kind).map(app => [app.name, app.hits.map(step => step.name)]);
+
+const ownPack: ExtensionManifest = {
+  schema: 'archway.flow-extension.v1',
+  appSlug: 'warehouse',
+  version: '1.0.0',
+  title: 'Warehouse',
+  description: 'Imported from OpenAPI.',
+  triggers: [],
+  queries: [],
+  actions: [
+    {
+      id: 'warehouse.print_label',
+      title: 'Print label',
+      toolOrOperation: 'warehouse_print_label',
+      inputSchema: { type: 'object' },
+      outputSchema: { type: 'object' },
+      sideEffects: 'idempotent',
+      defaultRisk: 'low',
+    },
+  ],
+  pickers: [],
+};
+
+const console_ = (role: string, on: string[]) =>
+  ({ org: { id: 'org_1', name: 'Org', role }, apps: on.map(slug => ({ slug })) }) as unknown as FrameConsole;
+
+describe('App steps', () => {
+  it('has a plain name and sentence for every built-in step, and for nothing else', () => {
+    const ids = builtIn.flatMap(manifest =>
+      [...manifest.triggers, ...manifest.queries, ...manifest.actions].map(item => item.id),
+    );
+    expect(Object.keys(PLAIN_STEPS).sort()).toEqual(ids.sort());
+    for (const { name, text } of Object.values(PLAIN_STEPS)) {
+      expect(name).not.toMatch(/[_—]/);
+      expect(text).toMatch(/^[A-Z][^_—]*\.$/);
+    }
+  });
+
+  it('counts events, lookups and actions for each app and leaves pickers out', () => {
+    expect(apps.map(app => `${app.name}: ${stepSummary(app.steps)}`)).toEqual([
+      'Commerce: 4 events, 3 lookups, 2 actions',
+      'Subscriptions: 3 events, 3 lookups, 3 actions',
+      'Reviews: 3 events, 3 lookups, 2 actions',
+      'Campaigns: 3 events, 2 lookups, 3 actions',
+      'Convert: 3 events, 2 lookups, 3 actions',
+      'Help Desk: 3 events, 2 lookups, 4 actions',
+      'CRM: 4 events, 5 lookups, 8 actions',
+    ]);
+  });
+
+  it('shows the hash that automations pin, for lookups and actions only', () => {
+    const tools = createEstateExtensionRegistry().exportConnectToolDescriptors();
+    for (const step of apps.flatMap(app => app.steps)) {
+      if (step.kind === 'event') expect(step.schemaHash).toBeUndefined();
+      else expect(step.schemaHash).toBe(tools[step.operation]!.schemaHash);
+    }
+  });
+
+  it('returns only the steps that match a search or a type', () => {
+    expect(found('hold fulfil')).toEqual([['Commerce', ['Hold fulfillment']]]);
+    expect(found('billing attempt')).toEqual([['Subscriptions', ['Payment failed']]]);
+    expect(found('help desk', 'lookup')).toEqual([['Help Desk', ['Get ticket', 'Get customer history']]]);
+    expect(found('no such thing')).toEqual([]);
+  });
+
+  it('uses the manifest text for a pack of the organization', () => {
+    const [app] = listAppSteps([ownPack]);
+    expect(app!.name).toBe('Warehouse');
+    expect(app!.steps.map(step => [step.name, step.text])).toEqual([['Print label', '']]);
+    expect(app!.steps[0]!.schemaHash).toMatch(/^sha256:[0-9a-f]{64}$/);
+  });
+
+  it('says an app is not turned on only when Console can tell', () => {
+    expect(appStatus('convert', 'none')).toBeUndefined();
+    expect(appStatus('convert', 'unavailable')).toBeUndefined();
+    expect(appStatus('convert', console_('owner', ['convert']))).toBe('on');
+    expect(appStatus('convert', console_('owner', []))).toBe('off');
+    expect(appStatus('convert', console_('admin', []))).toBe('off');
+    expect(appStatus('convert', console_('member', []))).toBeUndefined();
+    expect(appStatus('warehouse', console_('owner', []))).toBeUndefined();
+  });
+});
