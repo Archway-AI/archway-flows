@@ -66,7 +66,7 @@ SELECT set_config('flows.backup_role', 'flows_backup', true) IS NOT NULL AS back
 \i /opt/archway-flows/sql/setup-backup-role.sql
 COMMIT;
 SQL
-for idx in fl_state_kv_agent_cb_outbox_due_idx fl_state_kv_agent_cb_outbox_lease_idx fl_runs_org_terminal_finished_idx fl_dedupe_keys_agent_cb_expires_idx fl_state_kv_agent_cb_approval_ts_expires_idx fl_runs_org_started_idx; do
+for idx in fl_state_kv_agent_cb_outbox_due_idx fl_state_kv_agent_cb_outbox_lease_idx fl_runs_org_terminal_finished_idx fl_dedupe_keys_agent_cb_expires_idx fl_state_kv_agent_cb_approval_ts_expires_idx fl_audit_log_replay_org_resource_idx fl_audit_log_agent_trigger_org_resource_idx fl_audit_log_callback_delivered_idx fl_dedupe_keys_agent_cb_sent_run_idx fl_state_kv_agent_cb_outbox_run_idx fl_runs_org_started_idx; do
   invalid=$(psql "$ADMIN_DATABASE_URL" -tAq -v ON_ERROR_STOP=1 -c "SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid WHERE n.nspname = 'public' AND c.relname = '${idx}' AND NOT i.indisvalid;")
   if [ "$invalid" = "1" ]; then
     psql "$ADMIN_DATABASE_URL" -q -v ON_ERROR_STOP=1 -c "DROP INDEX CONCURRENTLY IF EXISTS public.\"${idx}\";"
@@ -75,8 +75,8 @@ done
 psql "$ADMIN_DATABASE_URL" -q -v ON_ERROR_STOP=1 -f /opt/archway-flows/sql/0006_agent_callback_indexes.sql
 psql "$ADMIN_DATABASE_URL" -q -v ON_ERROR_STOP=1 -f /opt/archway-flows/sql/0007_replay_audit_index.sql
 psql "$ADMIN_DATABASE_URL" -q -v ON_ERROR_STOP=1 -f /opt/archway-flows/sql/0008_run_list_indexes.sql
-valid_count=$(psql "$ADMIN_DATABASE_URL" -tAq -v ON_ERROR_STOP=1 -c "SELECT COUNT(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid WHERE n.nspname = 'public' AND c.relname IN ('fl_state_kv_agent_cb_outbox_due_idx','fl_state_kv_agent_cb_outbox_lease_idx','fl_runs_org_terminal_finished_idx','fl_dedupe_keys_agent_cb_expires_idx','fl_state_kv_agent_cb_approval_ts_expires_idx','fl_runs_org_started_idx') AND i.indisvalid;")
-[ "$valid_count" = "6" ]
+valid_count=$(psql "$ADMIN_DATABASE_URL" -tAq -v ON_ERROR_STOP=1 -c "SELECT COUNT(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid WHERE n.nspname = 'public' AND c.relname IN ('fl_state_kv_agent_cb_outbox_due_idx','fl_state_kv_agent_cb_outbox_lease_idx','fl_runs_org_terminal_finished_idx','fl_dedupe_keys_agent_cb_expires_idx','fl_state_kv_agent_cb_approval_ts_expires_idx','fl_audit_log_replay_org_resource_idx','fl_audit_log_agent_trigger_org_resource_idx','fl_audit_log_callback_delivered_idx','fl_dedupe_keys_agent_cb_sent_run_idx','fl_state_kv_agent_cb_outbox_run_idx','fl_runs_org_started_idx') AND i.indisvalid;")
+[ "$valid_count" = "11" ]
 ```
 
 4. Provision the four least-privilege environment files (see `deploy/single-host/flows.env.example` for every key):
