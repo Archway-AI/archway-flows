@@ -2,7 +2,7 @@
   "schema": "archway.flows.definition.v1",
   "slug": "estate-vip-churn-rescue",
   "title": "Rescue a VIP subscriber who asks to cancel",
-  "description": "When a subscriber asks to cancel, refresh the contract and CRM account. Same-event repeats deduplicate at the trigger via the event id. If the refreshed contract matches the event with valid CAS fields and RFC 3339 next_billing_at when present, no offer already applied for that request, and VIP, strategic or 250,000-cent LTV status, open a Helpdesk ticket, create a CRM owner task and pause promotions with contract and request keys. Compute an offer up to 15% within 1,500 cents and request Action Ledger approval. When approved, call subscriptions_apply_retention_offer_if_unchanged with all six preconditions. Tag discounted only on confirmed success, exit cleanly if already applied, tag not applied only on confirmed conflicts, and leave indeterminate outcomes untagged. On rejection or expiry, recheck the contract first and post a declined note only when confirmed not applied.",
+  "description": "When a subscriber asks to cancel, refresh the contract and CRM account. Same-event repeats deduplicate at the trigger via the event id. If the refreshed contract matches the event with valid CAS fields, no offer applied yet for that request, and VIP, strategic or 250,000-cent LTV status, derive contract and request keys and claim the request once over 24 hours via dedupe so separate events never create competing approvals. Open a Helpdesk ticket, verify a non-blank ticket_id, create a CRM owner task, pause promotions, compute an offer up to 15% within 1,500 cents and request approval. When approved, call subscriptions_apply_retention_offer_if_unchanged with all six preconditions. Tag discounted only on confirmed success, exit cleanly if already applied, tag not applied only on confirmed conflicts and leave indeterminate outcomes untagged. On rejection or expiry, recheck the contract first and post a declined note only when confirmed active and not applied.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },
@@ -94,7 +94,7 @@
       "type": "code",
       "language": "javascript",
       "sideEffects": "none",
-      "code": "const c = input.contract;\nconst ok = c !== null && typeof c === 'object' && !Array.isArray(c);\nconst nonEmpty = (v) => typeof v === 'string' && v.trim().length > 0;\nconst isRfc3339 = (v) => {\n  if (typeof v !== 'string') return false;\n  const m = /^(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):(\\d{2}):(\\d{2})(?:\\.\\d{1,9})?(?:Z|[+-](\\d{2}):(\\d{2}))$/.exec(v);\n  if (!m) return false;\n  const year = Number(m[1]);\n  const month = Number(m[2]);\n  const day = Number(m[3]);\n  const hour = Number(m[4]);\n  const minute = Number(m[5]);\n  const second = Number(m[6]);\n  if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return false;\n  if (m[7] !== undefined && (Number(m[7]) > 23 || Number(m[8]) > 59)) return false;\n  const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;\n  const maxDay = [0, 31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month];\n  return day >= 1 && day <= maxDay;\n};\nconst hasPriorField = ok && Object.prototype.hasOwnProperty.call(c, 'retention_offer_applied_for_request_id');\nconst prior = ok ? c.retention_offer_applied_for_request_id : undefined;\nconst priorValid = hasPriorField && (prior === null || (nonEmpty(prior) && prior !== c.active_cancellation_request_id));\nconst hasNextBilling = ok && Object.prototype.hasOwnProperty.call(c, 'next_billing_at');\nconst nextBillingValid = !hasNextBilling || c.next_billing_at === null || isRfc3339(c.next_billing_at);\nconst casValid = ok && nonEmpty(c.contract_id) && nonEmpty(c.customer_id) && nonEmpty(c.active_cancellation_request_id) && nonEmpty(c.contract_revision) && Number.isSafeInteger(c.amount_cents) && c.amount_cents >= 0 && typeof c.currency === 'string' && c.currency.length === 3 && c.currency.trim().length === 3 && typeof c.cancellation_reason_code === 'string' && nextBillingValid;\nconst valid = ok && c.status === 'active' && c.cancellation_requested === true && priorValid && casValid;\nreturn { valid };",
+      "code": "const c = input.contract;\nconst ok = c !== null && typeof c === 'object' && !Array.isArray(c);\nconst nonEmpty = (v) => typeof v === 'string' && v.trim().length > 0;\nconst isRfc3339 = (v) => {\n  if (typeof v !== 'string') return false;\n  const m = /^(\\d{4})-(\\d{2})-(\\d{2})[Tt](\\d{2}):(\\d{2}):(\\d{2})(?:\\.\\d+)?(?:[Zz]|[+-](\\d{2}):(\\d{2}))$/.exec(v);\n  if (!m) return false;\n  const year = Number(m[1]);\n  const month = Number(m[2]);\n  const day = Number(m[3]);\n  const hour = Number(m[4]);\n  const minute = Number(m[5]);\n  const second = Number(m[6]);\n  if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 60) return false;\n  if (m[7] !== undefined && (Number(m[7]) > 23 || Number(m[8]) > 59)) return false;\n  const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;\n  const maxDay = [0, 31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month];\n  return day >= 1 && day <= maxDay;\n};\nconst hasPriorField = ok && Object.prototype.hasOwnProperty.call(c, 'retention_offer_applied_for_request_id');\nconst prior = ok ? c.retention_offer_applied_for_request_id : undefined;\nconst priorValid = hasPriorField && (prior === null || (nonEmpty(prior) && prior !== c.active_cancellation_request_id));\nconst hasNextBilling = ok && Object.prototype.hasOwnProperty.call(c, 'next_billing_at');\nconst nextBillingValid = !hasNextBilling || c.next_billing_at === null || isRfc3339(c.next_billing_at);\nconst casValid = ok && nonEmpty(c.contract_id) && nonEmpty(c.customer_id) && nonEmpty(c.active_cancellation_request_id) && nonEmpty(c.contract_revision) && Number.isSafeInteger(c.amount_cents) && c.amount_cents >= 0 && typeof c.currency === 'string' && c.currency.length === 3 && c.currency.trim().length === 3 && typeof c.cancellation_reason_code === 'string' && nextBillingValid;\nconst valid = ok && c.status === 'active' && c.cancellation_requested === true && priorValid && casValid;\nreturn { valid };",
       "input": {
         "contract": {
           "$expr": "steps.refresh_subscription.output"
@@ -183,7 +183,7 @@
       "type": "code",
       "language": "javascript",
       "sideEffects": "none",
-      "code": "const sha256Hex = (text) => {\n  const bytes = [];\n  for (const symbol of text) {\n    const point = symbol.codePointAt(0);\n    if (point < 0x80) bytes.push(point);\n    else if (point < 0x800) bytes.push(0xc0 | (point >> 6), 0x80 | (point & 63));\n    else if (point < 0x10000) bytes.push(0xe0 | (point >> 12), 0x80 | ((point >> 6) & 63), 0x80 | (point & 63));\n    else bytes.push(0xf0 | (point >> 18), 0x80 | ((point >> 12) & 63), 0x80 | ((point >> 6) & 63), 0x80 | (point & 63));\n  }\n  const bitLength = bytes.length * 8;\n  bytes.push(0x80);\n  while (bytes.length % 64 !== 56) bytes.push(0);\n  for (let shift = 56; shift >= 0; shift -= 8) bytes.push(Math.floor(bitLength / 2 ** shift) % 256);\n  const table = '428a2f9871374491b5c0fbcfe9b5dba53956c25b59f111f1923f82a4ab1c5ed5d807aa9812835b01243185be550c7dc372be5d7480deb1fe9bdc06a7c19bf174e49b69c1efbe47860fc19dc6240ca1cc2de92c6f4a7484aa5cb0a9dc76f988da983e5152a831c66db00327c8bf597fc7c6e00bf3d5a7914706ca63511429296727b70a852e1b21384d2c6dfc53380d13650a7354766a0abb81c2c92e92722c85a2bfe8a1a81a664bc24b8b70c76c51a3d192e819d6990624f40e3585106aa07019a4c1161e376c082748774c34b0bcb5391c0cb34ed8aa4a5b9cca4f682e6ff3748f82ee78a5636f84c878148cc7020890befffaa4506cebbef9a3f7c67178f2';\n  const k = Array.from({ length: 64 }, (_, index) => parseInt(table.slice(index * 8, index * 8 + 8), 16));\n  const rotate = (value, bits) => (value >>> bits) | (value << (32 - bits));\n  let state = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];\n  for (let offset = 0; offset < bytes.length; offset += 64) {\n    const w = [];\n    for (let index = 0; index < 64; index += 1) {\n      if (index < 16) {\n        const at = offset + index * 4;\n        w.push((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]);\n      } else {\n        const low = rotate(w[index - 15], 7) ^ rotate(w[index - 15], 18) ^ (w[index - 15] >>> 3);\n        const high = rotate(w[index - 2], 17) ^ rotate(w[index - 2], 19) ^ (w[index - 2] >>> 10);\n        w.push((w[index - 16] + low + w[index - 7] + high) | 0);\n      }\n    }\n    let [a, b, c, d, e, f, g, h] = state;\n    for (let index = 0; index < 64; index += 1) {\n      const first = (h + (rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25)) + ((e & f) ^ (~e & g)) + k[index] + w[index]) | 0;\n      const second = ((rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;\n      h = g;\n      g = f;\n      f = e;\n      e = (d + first) | 0;\n      d = c;\n      c = b;\n      b = a;\n      a = (first + second) | 0;\n    }\n    const mixed = [a, b, c, d, e, f, g, h];\n    state = state.map((word, index) => (word + mixed[index]) | 0);\n  }\n  return state.map((word) => (word >>> 0).toString(16).padStart(8, '0')).join('');\n};\nconst contractId = input.contract_id;\nconst requestId = input.cancellation_request_id;\nif (typeof contractId !== 'string' || contractId === '' || typeof requestId !== 'string' || requestId === '') throw new Error('contract_id and cancellation_request_id must be non-empty strings');\nconst digest = sha256Hex(JSON.stringify([contractId, requestId]));\nreturn { ticket_key: 'vip-rescue-ticket:' + digest, task_key: 'vip-rescue-task:' + digest, pause_key: 'vip-rescue-pause:' + digest, applied_key: 'vip-rescue-applied:' + digest, declined_key: 'vip-rescue-declined:' + digest, stale_key: 'vip-rescue-stale:' + digest };",
+      "code": "const sha256Hex = (text) => {\n  const bytes = [];\n  for (const symbol of text) {\n    const point = symbol.codePointAt(0);\n    if (point < 0x80) bytes.push(point);\n    else if (point < 0x800) bytes.push(0xc0 | (point >> 6), 0x80 | (point & 63));\n    else if (point < 0x10000) bytes.push(0xe0 | (point >> 12), 0x80 | ((point >> 6) & 63), 0x80 | (point & 63));\n    else bytes.push(0xf0 | (point >> 18), 0x80 | ((point >> 12) & 63), 0x80 | ((point >> 6) & 63), 0x80 | (point & 63));\n  }\n  const bitLength = bytes.length * 8;\n  bytes.push(0x80);\n  while (bytes.length % 64 !== 56) bytes.push(0);\n  for (let shift = 56; shift >= 0; shift -= 8) bytes.push(Math.floor(bitLength / 2 ** shift) % 256);\n  const table = '428a2f9871374491b5c0fbcfe9b5dba53956c25b59f111f1923f82a4ab1c5ed5d807aa9812835b01243185be550c7dc372be5d7480deb1fe9bdc06a7c19bf174e49b69c1efbe47860fc19dc6240ca1cc2de92c6f4a7484aa5cb0a9dc76f988da983e5152a831c66db00327c8bf597fc7c6e00bf3d5a7914706ca63511429296727b70a852e1b21384d2c6dfc53380d13650a7354766a0abb81c2c92e92722c85a2bfe8a1a81a664bc24b8b70c76c51a3d192e819d6990624f40e3585106aa07019a4c1161e376c082748774c34b0bcb5391c0cb34ed8aa4a5b9cca4f682e6ff3748f82ee78a5636f84c878148cc7020890befffaa4506cebbef9a3f7c67178f2';\n  const k = Array.from({ length: 64 }, (_, index) => parseInt(table.slice(index * 8, index * 8 + 8), 16));\n  const rotate = (value, bits) => (value >>> bits) | (value << (32 - bits));\n  let state = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];\n  for (let offset = 0; offset < bytes.length; offset += 64) {\n    const w = [];\n    for (let index = 0; index < 64; index += 1) {\n      if (index < 16) {\n        const at = offset + index * 4;\n        w.push((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]);\n      } else {\n        const low = rotate(w[index - 15], 7) ^ rotate(w[index - 15], 18) ^ (w[index - 15] >>> 3);\n        const high = rotate(w[index - 2], 17) ^ rotate(w[index - 2], 19) ^ (w[index - 2] >>> 10);\n        w.push((w[index - 16] + low + w[index - 7] + high) | 0);\n      }\n    }\n    let [a, b, c, d, e, f, g, h] = state;\n    for (let index = 0; index < 64; index += 1) {\n      const first = (h + (rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25)) + ((e & f) ^ (~e & g)) + k[index] + w[index]) | 0;\n      const second = ((rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;\n      h = g;\n      g = f;\n      f = e;\n      e = (d + first) | 0;\n      d = c;\n      c = b;\n      b = a;\n      a = (first + second) | 0;\n    }\n    const mixed = [a, b, c, d, e, f, g, h];\n    state = state.map((word, index) => (word + mixed[index]) | 0);\n  }\n  return state.map((word) => (word >>> 0).toString(16).padStart(8, '0')).join('');\n};\nconst contractId = input.contract_id;\nconst requestId = input.cancellation_request_id;\nif (typeof contractId !== 'string' || contractId === '' || typeof requestId !== 'string' || requestId === '') throw new Error('contract_id and cancellation_request_id must be non-empty strings');\nconst digest = sha256Hex(JSON.stringify([contractId, requestId]));\nreturn { request_dedupe_key: 'vip-rescue-request:' + digest, ticket_key: 'vip-rescue-ticket:' + digest, task_key: 'vip-rescue-task:' + digest, pause_key: 'vip-rescue-pause:' + digest, applied_key: 'vip-rescue-applied:' + digest, declined_key: 'vip-rescue-declined:' + digest, stale_key: 'vip-rescue-stale:' + digest };",
       "input": {
         "contract_id": {
           "$expr": "steps.refresh_subscription.output.contract_id"
@@ -191,6 +191,50 @@
         "cancellation_request_id": {
           "$expr": "steps.refresh_subscription.output.active_cancellation_request_id"
         }
+      }
+    },
+    {
+      "id": "claim_cancellation_request",
+      "type": "dedupe",
+      "input": [
+        {
+          "request_dedupe_key": {
+            "$expr": "steps.derive_rescue_keys.output.request_dedupe_key"
+          }
+        }
+      ],
+      "keyExpr": "loop.item.request_dedupe_key",
+      "scopeKey": "estate-vip-churn-rescue:request",
+      "ttlSec": 86400
+    },
+    {
+      "id": "is_first_rescue_for_request",
+      "type": "branch",
+      "condition": {
+        "op": "any",
+        "path": "steps.claim_cancellation_request.output",
+        "where": {
+          "op": "and",
+          "children": [
+            {
+              "op": "exists",
+              "path": "request_dedupe_key",
+              "value": true
+            },
+            {
+              "op": "starts_with",
+              "path": "request_dedupe_key",
+              "value": "vip-rescue-request:"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "duplicate_cancellation_request",
+      "type": "transform",
+      "output": {
+        "reason": "duplicate-cancellation-request"
       }
     },
     {
@@ -218,6 +262,54 @@
       },
       "idempotencyKey": {
         "$expr": "steps.derive_rescue_keys.output.ticket_key"
+      }
+    },
+    {
+      "id": "validate_rescue_ticket",
+      "type": "code",
+      "language": "javascript",
+      "sideEffects": "none",
+      "code": "const res = input.result;\nconst okObj = res !== null && typeof res === 'object' && !Array.isArray(res);\nconst ticketId = okObj && typeof res.ticket_id === 'string' && res.ticket_id.trim().length > 0 ? res.ticket_id : '';\nreturn { valid: ticketId !== '', ticket_id: ticketId };",
+      "input": {
+        "result": {
+          "$expr": "steps.open_rescue_ticket.output"
+        }
+      }
+    },
+    {
+      "id": "rescue_ticket_opened",
+      "type": "branch",
+      "condition": {
+        "op": "and",
+        "children": [
+          {
+            "op": "eq",
+            "path": "steps.validate_rescue_ticket.output.valid",
+            "value": true
+          },
+          {
+            "op": "exists",
+            "path": "steps.open_rescue_ticket.output.ticket_id",
+            "value": true
+          },
+          {
+            "op": "starts_with",
+            "path": "steps.open_rescue_ticket.output.ticket_id",
+            "value": ""
+          },
+          {
+            "op": "neq",
+            "path": "steps.open_rescue_ticket.output.ticket_id",
+            "value": ""
+          }
+        ]
+      }
+    },
+    {
+      "id": "rescue_ticket_missing",
+      "type": "transform",
+      "output": {
+        "reason": "rescue-ticket-missing"
       }
     },
     {
@@ -543,13 +635,16 @@
       "type": "code",
       "language": "javascript",
       "sideEffects": "none",
-      "code": "const c = input.contract;\nconst ok = c !== null && typeof c === 'object' && !Array.isArray(c);\nconst nonEmpty = (v) => typeof v === 'string' && v.trim().length > 0;\nconst expectedContract = nonEmpty(input.expected_contract_id) ? input.expected_contract_id : '';\nconst expectedRequest = nonEmpty(input.expected_cancellation_request_id) ? input.expected_cancellation_request_id : '';\nconst hasPriorField = ok && Object.prototype.hasOwnProperty.call(c, 'retention_offer_applied_for_request_id');\nconst matchesContract = ok && expectedContract !== '' && expectedRequest !== '' && c.contract_id === expectedContract;\nconst prior = hasPriorField ? c.retention_offer_applied_for_request_id : undefined;\nconst already_applied = matchesContract && hasPriorField && prior === expectedRequest;\nconst confirmed_not_applied = matchesContract && hasPriorField && (prior === null || (nonEmpty(prior) && prior !== expectedRequest));\nconst outcome = already_applied ? 'already_applied' : confirmed_not_applied ? 'not_applied' : 'indeterminate';\nreturn { outcome, already_applied, confirmed_not_applied };",
+      "code": "const c = input.contract;\nconst ok = c !== null && typeof c === 'object' && !Array.isArray(c);\nconst nonEmpty = (v) => typeof v === 'string' && v.trim().length > 0;\nconst expectedContract = nonEmpty(input.expected_contract_id) ? input.expected_contract_id : '';\nconst expectedCustomer = nonEmpty(input.expected_customer_id) ? input.expected_customer_id : '';\nconst expectedRequest = nonEmpty(input.expected_cancellation_request_id) ? input.expected_cancellation_request_id : '';\nconst hasPriorField = ok && Object.prototype.hasOwnProperty.call(c, 'retention_offer_applied_for_request_id');\nconst matchesAccount = ok && expectedContract !== '' && expectedCustomer !== '' && expectedRequest !== '' && c.contract_id === expectedContract && c.customer_id === expectedCustomer;\nconst prior = hasPriorField ? c.retention_offer_applied_for_request_id : undefined;\nconst already_applied = matchesAccount && hasPriorField && prior === expectedRequest;\nconst confirmed_not_applied = matchesAccount && c.active_cancellation_request_id === expectedRequest && hasPriorField && prior === null;\nconst outcome = already_applied ? 'already_applied' : confirmed_not_applied ? 'not_applied' : 'indeterminate';\nreturn { outcome, already_applied, confirmed_not_applied };",
       "input": {
         "contract": {
           "$expr": "steps.recheck_before_declined.output"
         },
         "expected_contract_id": {
           "$expr": "steps.refresh_subscription.output.contract_id"
+        },
+        "expected_customer_id": {
+          "$expr": "steps.refresh_subscription.output.customer_id"
         },
         "expected_cancellation_request_id": {
           "$expr": "steps.refresh_subscription.output.active_cancellation_request_id"
@@ -680,12 +775,42 @@
     {
       "from": "derive_rescue_keys",
       "port": "out",
+      "to": "claim_cancellation_request"
+    },
+    {
+      "from": "claim_cancellation_request",
+      "port": "out",
+      "to": "is_first_rescue_for_request"
+    },
+    {
+      "from": "is_first_rescue_for_request",
+      "port": "true",
       "to": "open_rescue_ticket"
+    },
+    {
+      "from": "is_first_rescue_for_request",
+      "port": "false",
+      "to": "duplicate_cancellation_request"
     },
     {
       "from": "open_rescue_ticket",
       "port": "out",
+      "to": "validate_rescue_ticket"
+    },
+    {
+      "from": "validate_rescue_ticket",
+      "port": "out",
+      "to": "rescue_ticket_opened"
+    },
+    {
+      "from": "rescue_ticket_opened",
+      "port": "true",
       "to": "create_owner_task"
+    },
+    {
+      "from": "rescue_ticket_opened",
+      "port": "false",
+      "to": "rescue_ticket_missing"
     },
     {
       "from": "create_owner_task",
@@ -825,6 +950,7 @@
       "valid": true
     },
     "derive_rescue_keys": {
+      "request_dedupe_key": "vip-rescue-request:b3c0118a3390a56e2d243f616d7fa84c3b9725c9657456bb9e7d3f953a377446",
       "ticket_key": "vip-rescue-ticket:b3c0118a3390a56e2d243f616d7fa84c3b9725c9657456bb9e7d3f953a377446",
       "task_key": "vip-rescue-task:b3c0118a3390a56e2d243f616d7fa84c3b9725c9657456bb9e7d3f953a377446",
       "pause_key": "vip-rescue-pause:b3c0118a3390a56e2d243f616d7fa84c3b9725c9657456bb9e7d3f953a377446",
@@ -835,6 +961,10 @@
     "open_rescue_ticket": {
       "ticket_id": "ticket_9001",
       "status": "open"
+    },
+    "validate_rescue_ticket": {
+      "valid": true,
+      "ticket_id": "ticket_9001"
     },
     "create_owner_task": {
       "id": "task_9001",
@@ -914,72 +1044,96 @@
         "x": 2240,
         "y": 200
       },
-      "open_rescue_ticket": {
+      "claim_cancellation_request": {
         "x": 2560,
         "y": 200
       },
-      "create_owner_task": {
+      "is_first_rescue_for_request": {
         "x": 2880,
         "y": 200
       },
-      "pause_promotions": {
+      "duplicate_cancellation_request": {
+        "x": 2880,
+        "y": 400
+      },
+      "open_rescue_ticket": {
         "x": 3200,
         "y": 200
       },
-      "compute_discount": {
+      "validate_rescue_ticket": {
         "x": 3520,
         "y": 200
       },
-      "offer_has_value": {
+      "rescue_ticket_opened": {
         "x": 3840,
         "y": 200
       },
-      "approve_retention": {
+      "rescue_ticket_missing": {
+        "x": 3840,
+        "y": 400
+      },
+      "create_owner_task": {
         "x": 4160,
         "y": 200
       },
-      "apply_retention_offer": {
+      "pause_promotions": {
         "x": 4480,
+        "y": 200
+      },
+      "compute_discount": {
+        "x": 4800,
+        "y": 200
+      },
+      "offer_has_value": {
+        "x": 5120,
+        "y": 200
+      },
+      "approve_retention": {
+        "x": 5440,
+        "y": 200
+      },
+      "apply_retention_offer": {
+        "x": 5760,
         "y": 200
       },
       "verify_applied_outcome": {
-        "x": 4800,
+        "x": 6080,
         "y": 200
       },
       "route_applied_outcome": {
-        "x": 5120,
+        "x": 6400,
         "y": 200
       },
       "tag_offer_applied": {
-        "x": 5440,
+        "x": 6720,
         "y": 120
       },
       "offer_already_applied_for_request": {
-        "x": 5440,
+        "x": 6720,
         "y": 280
       },
       "tag_offer_stale": {
-        "x": 5440,
+        "x": 6720,
         "y": 440
       },
       "offer_outcome_indeterminate": {
-        "x": 5440,
+        "x": 6720,
         "y": 600
       },
       "recheck_before_declined": {
-        "x": 4480,
+        "x": 5760,
         "y": 440
       },
       "offer_already_applied_before_decline": {
-        "x": 4800,
+        "x": 6080,
         "y": 440
       },
       "route_decline_outcome": {
-        "x": 5120,
+        "x": 6400,
         "y": 440
       },
       "note_offer_declined": {
-        "x": 5440,
+        "x": 6720,
         "y": 760
       }
     }

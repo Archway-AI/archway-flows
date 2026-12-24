@@ -244,7 +244,7 @@
       "type": "code",
       "language": "javascript",
       "sideEffects": "none",
-      "code": "const res = input.result;\nconst okObj = res !== null && typeof res === 'object' && !Array.isArray(res);\nconst ticketId = okObj && typeof res.ticket_id === 'string' && res.ticket_id.trim().length > 0 ? res.ticket_id : '';\nconst hasCreated = okObj && typeof res.created === 'boolean';\nconst existingOk = hasCreated && (res.created === true ? (res.existing_open_ticket_id === null || res.existing_open_ticket_id === undefined) : res.existing_open_ticket_id === ticketId);\nconst valid = okObj && ticketId !== '' && hasCreated && existingOk;\nreturn { valid, ticket_id: valid ? ticketId : '' };",
+      "code": "const res = input.result;\nconst okObj = res !== null && typeof res === 'object' && !Array.isArray(res);\nconst ticketId = okObj && typeof res.ticket_id === 'string' && res.ticket_id.trim().length > 0 ? res.ticket_id : '';\nconst hasCreated = okObj && typeof res.created === 'boolean';\nconst hasExistingField = okObj && Object.prototype.hasOwnProperty.call(res, 'existing_open_ticket_id');\nconst existingOk = hasCreated && hasExistingField && (res.created === true ? res.existing_open_ticket_id === null : res.existing_open_ticket_id === ticketId);\nconst valid = okObj && ticketId !== '' && hasCreated && existingOk;\nreturn { valid, ticket_id: valid ? ticketId : '' };",
       "input": {
         "result": {
           "$expr": "steps.open_sla_ticket.output"
