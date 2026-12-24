@@ -3,6 +3,10 @@ import { scanRawSecrets } from './secret-scanner.js';
 import { evaluateFilter } from './filter.js';
 import { evaluateKernelExpr, hasResolvedDynamicIdentity, parseKernelExpr } from './kernel-expr.js';
 import { PureTsFlowValidator, type FlowValidationResult, type FlowValidatorPort } from './validator.js';
+import {
+  defaultFileTransformOutputMode, isFileTransformOption, isFileTransformSource, isPublicHttpsUrl, resolveRunMode,
+  type FileTransformOperation, type NodeRunMode,
+} from './wave4-contracts.js';
 
 type RecordValue = Record<string, unknown>;
 interface Node extends RecordValue { id: string; type: string }
@@ -40,7 +44,7 @@ export interface SingleStepSimulationResult {
   readonly inferredFields: readonly InferredOutputField[];
   readonly upstreamStepsExecuted: number;
 }
-export interface DryRunStepTrace { readonly nodeId: string; readonly type: string; readonly status: 'succeeded' | 'failed'; readonly usedPinData: boolean; readonly output?: unknown; readonly error?: string; readonly skippedWrite?: boolean }
+export interface DryRunStepTrace { readonly nodeId: string; readonly type: string; readonly status: 'succeeded' | 'failed'; readonly usedPinData: boolean; readonly output?: unknown; readonly error?: string; readonly skippedWrite?: boolean; readonly paused?: true }
 export interface DryRunWebhookResponse { readonly status: number; readonly headers: Record<string, string>; readonly body: unknown }
 export interface DryRunSimulationResult { readonly ok: boolean; readonly dryRun: true; readonly executedExternalWrites: 0; readonly executedReadOnlyHooks: number; readonly finalStatus: 'succeeded' | 'failed'; readonly steps: DryRunStepTrace[]; readonly error?: string; readonly validation?: FlowValidationResult; readonly webhookResponse?: DryRunWebhookResponse }
 const isRecord = (value: unknown): value is RecordValue => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -925,9 +929,10 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       const method = typeof node.method === 'string' ? node.method.toUpperCase() : 'GET';
       return method === 'GET' || method === 'HEAD' || method === 'OPTIONS';
     };
+    const isBlobPutSpec = (node: Node): boolean => node.type === 'file_transform' && node.operation === 'blob_put';
     const needsIdempotencyKeySpec = (node: Node): boolean => {
       if (node.sideEffects === 'non_idempotent') return true;
-      if (node.type === 'cli') return true;
+      if (node.type === 'cli' || isBlobPutSpec(node)) return true;
       if (node.type === 'http_request' && !isReadOnlyHttpSpec(node)) {
         const method = typeof node.method === 'string' ? node.method.toUpperCase() : '';
         return !(node.sideEffects === 'idempotent' && (method === 'PUT' || method === 'DELETE'));
@@ -1047,7 +1052,8 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         node.type === 'refresh_entity' ||
         node.type === 'http_request' ||
         node.type === 'cli' ||
-        node.type === 'agent'
+        node.type === 'agent' ||
+        isBlobPutSpec(node)
       ) {
         let resolvedKey: string | null = null;
         const exprKey =
@@ -1075,7 +1081,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           }
           if (needsIdempotencyKeySpec(node)) throw new Error('MISSING_IDEMPOTENCY_KEY');
           if (node.idempotencyKey !== undefined) throw new Error('INVALID_ARGS');
-        } else if (node.type === 'http_request' && needsIdempotencyKeySpec(node) && exprKey !== null) {
+        } else if ((node.type === 'http_request' || isBlobPutSpec(node)) && needsIdempotencyKeySpec(node) && exprKey !== null) {
           if (!hasResolvedDynamicIdentity(exprKey, context, inLocalLoop, syntheticDryRunStepIds)) {
             throw new Error('MISSING_IDEMPOTENCY_KEY');
           }
@@ -1133,17 +1139,71 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         consumeSimulatedWarrant(node.warrantRef, () => {});
       }
     };
+    const simulateFileTransformInputs = (node: Node, operation: FileTransformOperation): void => {
+      const accepts = (value: unknown, valid: (resolved: unknown) => boolean): boolean =>
+        value === null || value === undefined ? !strictKernelExpr : valid(value);
+      if (operation !== 'blob_fetch' && !accepts(resolveVal(node.source, context), isFileTransformSource)) throw new Error('INVALID_ARGS');
+      if (node.url !== undefined && !accepts(resolveVal(node.url, context), isPublicHttpsUrl)) throw new Error('INVALID_ARGS');
+      if (isRecord(node.options)) {
+        for (const [key, value] of Object.entries(node.options)) {
+          if (!accepts(resolveVal(value, context), resolved => isFileTransformOption(key, resolved))) throw new Error('INVALID_ARGS');
+        }
+      }
+    };
+    const syntheticBlobRef = (node: Node): { $blob: Record<string, unknown> } => {
+      const options = isRecord(node.options) ? node.options : {};
+      const contentType = resolveVal(options.contentType, context);
+      const filename = resolveVal(options.filename, context);
+      return {
+        $blob: {
+          sha256: '0'.repeat(64),
+          contentType: typeof contentType === 'string' ? contentType : 'application/octet-stream',
+          bytes: 0,
+          ...(typeof filename === 'string' ? { filename } : {}),
+        },
+      };
+    };
     const executeSingleNode = async (
       node: Node,
       localNodes: Map<string, Node>,
       localEdges: Edge[],
-    ): Promise<{ port: string; output: unknown; usedPin: boolean; skippedWrite: boolean }> => {
+    ): Promise<{ port: string; output: unknown; usedPin: boolean; skippedWrite: boolean; paused?: boolean }> => {
       const hasPin = Object.hasOwn(pins, node.id); let usedPin = hasPin; let output: unknown = hasPin ? pins[node.id] : undefined;
       let skippedWrite = false; let port = 'out';
       const args = (budget?: OutputByteBudget) => resolveVal(node.args ?? node.params ?? node.query ?? node.input ?? {}, context, budget);
       const readOnly = node.type === 'query' || node.type === 'refresh_entity';
       const external = ['connect_tool', 'query', 'refresh_entity', 'http_request', 'subflow', 'code', 'agent', 'agent_loop', 'cli'].includes(node.type);
-      if (external) {
+      const fileTransform = node.type === 'file_transform';
+      const runMode = resolveRunMode(node as { runMode?: NodeRunMode });
+      if (runMode !== 'live') {
+        skippedWrite = fileTransform ? isBlobPutSpec(node) : external && !readOnly;
+        if (external || isBlobPutSpec(node)) validateExternalIdempotency(node);
+        if (!hasPin) {
+          if (external) validateExternalWarrant(node, args(createStepBudget(node.id)), localNodes, localEdges);
+          syntheticDryRunStepIds.add(node.id);
+          output = runMode === 'draft'
+            ? { dryRun: true, runMode, skipped: true, nodeId: node.id }
+            : { dryRun: true, runMode, paused: true, pendingApproval: true, nodeId: node.id };
+        } else {
+          syntheticDryRunStepIds.delete(node.id);
+        }
+        return { port: 'out', output, usedPin: hasPin, skippedWrite, paused: runMode === 'manual' };
+      }
+      if (fileTransform) {
+        const operation = node.operation as FileTransformOperation;
+        skippedWrite = isBlobPutSpec(node);
+        if (skippedWrite) validateExternalIdempotency(node);
+        if (!hasPin) {
+          simulateFileTransformInputs(node, operation);
+          syntheticDryRunStepIds.add(node.id);
+          const outputMode = node.outputMode ?? defaultFileTransformOutputMode(operation);
+          output = outputMode === 'blob'
+            ? syntheticBlobRef(node)
+            : { dryRun: true, simulated: true, nodeId: node.id, operation, outputMode };
+        } else {
+          syntheticDryRunStepIds.delete(node.id);
+        }
+      } else if (external) {
         skippedWrite = !readOnly;
         validateExternalIdempotency(node);
         if (!hasPin) {
@@ -2068,6 +2128,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         let stepOutput: unknown = null;
         let stepUsedPin = false;
         let stepSkippedWrite = false;
+        let stepPaused = false;
         let stepError: string | undefined;
 
         if (node.type === 'parallel') {
@@ -2133,6 +2194,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
             stepOutput = res.output;
             stepUsedPin = res.usedPin;
             stepSkippedWrite = res.skippedWrite;
+            stepPaused = res.paused === true;
           } catch (err) {
             if (err instanceof UnsafeSimulationData || err instanceof OutputBudgetExceededError) throw err;
             const rawCode = err instanceof Error ? err.message : String(err);
@@ -2171,6 +2233,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
             usedPinData: stepUsedPin,
             output: stepOutput,
             ...(stepSkippedWrite ? { skippedWrite: true } : {}),
+            ...(stepPaused ? { paused: true as const } : {}),
           });
         }
 
@@ -2185,10 +2248,12 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
             active.add(edge.to);
           }
         };
-        activatePort(stepPort);
-        if (stepPort === 'after_loop' && targetNode.type === 'for_each') {
-          activatePort('done');
-          activatePort('out');
+        if (!stepPaused) {
+          activatePort(stepPort);
+          if (stepPort === 'after_loop' && targetNode.type === 'for_each') {
+            activatePort('done');
+            activatePort('out');
+          }
         }
         last = stepOutput;
       }

@@ -102,6 +102,7 @@ pub enum TriggerType {
     Poll,
     Form,
     Chat,
+    Email,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -405,6 +406,7 @@ pub enum NodeKind {
         extra: Config,
     },
     AgentLoop(Config),
+    FileTransform(Config),
     Cli {
         runner_queue: String,
         risk: String,
@@ -469,6 +471,7 @@ mod tests {
             "poll",
             "form",
             "chat",
+            "email",
         ] {
             let raw = json!({"id":"start","type":kind,"custom":123});
             let trigger: TriggerSpec = serde_json::from_value(raw.clone()).unwrap();

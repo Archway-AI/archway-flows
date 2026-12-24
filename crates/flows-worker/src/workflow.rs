@@ -57,6 +57,7 @@ pub(super) const STRICT_TRIGGER_VALIDATION_V1_PATCH: &str = "flows-strict-trigge
 pub(super) const HTTP_PAGINATION_V1_PATCH: &str = "flows-http-pagination-v1";
 pub(super) const SCHEDULE_IDENTITY_V1_PATCH: &str = "flows-schedule-identity-v1";
 pub(super) const HTTP_LOOP_KEY_DEDUPE_V2_PATCH: &str = "flows-http-loop-key-dedupe-v2";
+pub(super) const WAVE4_CONTRACTS_V1_PATCH: &str = "wave4-contracts-v1";
 pub(crate) const HTTP_DEDUPE_TTL_SEC: u64 = 31_536_000;
 const HTTP_DEDUPE_WINDOW_MS: i64 = 360 * 86_400 * 1_000;
 
@@ -149,9 +150,7 @@ impl ValidatedFlowKey {
     fn compute(
         flow_slug: &str,
         flow_version_id: &str,
-        inline_js: bool,
-        strict_triggers: bool,
-        strict_http: bool,
+        flags: [bool; 4],
         definition_bytes: &[u8],
         subflows_bytes: &[u8],
     ) -> Self {
@@ -160,11 +159,7 @@ impl ValidatedFlowKey {
         hasher.update(flow_slug.as_bytes());
         hasher.update((flow_version_id.len() as u64).to_be_bytes());
         hasher.update(flow_version_id.as_bytes());
-        hasher.update([
-            u8::from(inline_js),
-            u8::from(strict_triggers),
-            u8::from(strict_http),
-        ]);
+        hasher.update(flags.map(u8::from));
         hasher.update((definition_bytes.len() as u64).to_be_bytes());
         hasher.update(definition_bytes);
         hasher.update((subflows_bytes.len() as u64).to_be_bytes());
@@ -247,6 +242,7 @@ impl FlowRunInput {
         inline_js: bool,
         strict_triggers: bool,
         strict_http: bool,
+        allow_legacy_wave4: bool,
     ) -> StepResult<Arc<FlowDefinitionV1>> {
         let raw_definition = self.definition.take();
         if self.flow_version_id.is_empty() {
@@ -272,9 +268,7 @@ impl FlowRunInput {
                 let key = ValidatedFlowKey::compute(
                     &self.flow_slug,
                     &self.flow_version_id,
-                    inline_js,
-                    strict_triggers,
-                    strict_http,
+                    [inline_js, strict_triggers, strict_http, allow_legacy_wave4],
                     &bytes,
                     &sub_bytes,
                 );
@@ -302,6 +296,7 @@ impl FlowRunInput {
             allow_legacy_code: !inline_js,
             allow_legacy_triggers: !strict_triggers,
             allow_legacy_http: !strict_http,
+            allow_legacy_wave4,
         };
         let report = if strict_http {
             validate_flow_with_schemas_and_subflows_opts(
@@ -314,6 +309,9 @@ impl FlowRunInput {
             validate_flow_with_schemas_opts(validation_target, &BTreeMap::new(), opts)
         };
         if report.valid {
+            if !allow_legacy_wave4 && has_non_live_run_mode(&raw_definition) {
+                return Err("UNSUPPORTED_RUN_MODE");
+            }
             let flow = Arc::new(flow);
             if let Some((key, approx_bytes)) = cache_entry {
                 store_validated_flow(key, Arc::clone(&flow), approx_bytes);
@@ -455,6 +453,20 @@ impl State for FlowRun {
 }
 
 type StepResult<T> = Result<T, &'static str>;
+
+fn has_non_live_run_mode(raw: &Value) -> bool {
+    fn group(nodes: &Value) -> bool {
+        nodes.as_array().is_some_and(|nodes| nodes.iter().any(node))
+    }
+    fn node(node: &Value) -> bool {
+        node.get("runMode")
+            .is_some_and(|mode| mode.as_str() != Some("live"))
+            || node
+                .get("body")
+                .is_some_and(|body| group(body) || group(&body["nodes"]))
+    }
+    group(&raw["nodes"])
+}
 
 fn termination(code: &'static str) -> WorkflowTermination {
     match code {
@@ -1069,16 +1081,18 @@ async fn run_flow<W: State>(ctx: &mut WorkflowContext<W>) -> WorkflowResult<Valu
         flow.http_dedupe_run_scope = initial_http_dedupe_run_scope;
         flow.http_dedupe_deadline_ms = initial_http_dedupe_deadline_ms;
     });
-    let flow = match input.take_definition(inline_js, strict_triggers, strict_http) {
-        Ok(flow) => flow,
-        Err(code) => {
-            Step::new(&input, "_definition", ctx.cancellation_token())
-                .record(ctx, "failed", "failed", &Value::Null, Some(code))
-                .await
-                .map_err(termination)?;
-            return Err(termination(code));
-        }
-    };
+    let allow_legacy_wave4 = !ctx.patched(WAVE4_CONTRACTS_V1_PATCH);
+    let flow =
+        match input.take_definition(inline_js, strict_triggers, strict_http, allow_legacy_wave4) {
+            Ok(flow) => flow,
+            Err(code) => {
+                Step::new(&input, "_definition", ctx.cancellation_token())
+                    .record(ctx, "failed", "failed", &Value::Null, Some(code))
+                    .await
+                    .map_err(termination)?;
+                return Err(termination(code));
+            }
+        };
     let graph = Graph::new(
         &flow.trigger.id,
         &flow.nodes,
@@ -1223,9 +1237,9 @@ mod tests {
             }))
             .unwrap()
         };
-        assert!(make().take_definition(false, true, true).is_ok());
+        assert!(make().take_definition(false, true, true, false).is_ok());
         assert_eq!(
-            make().take_definition(true, true, true).err(),
+            make().take_definition(true, true, true, false).err(),
             Some("INVALID_DEFINITION")
         );
     }
@@ -1248,9 +1262,9 @@ mod tests {
             }))
             .unwrap()
         };
-        assert!(make().take_definition(true, false, true).is_ok());
+        assert!(make().take_definition(true, false, true, false).is_ok());
         assert_eq!(
-            make().take_definition(true, true, true).err(),
+            make().take_definition(true, true, true, false).err(),
             Some("INVALID_DEFINITION")
         );
     }
@@ -1281,9 +1295,9 @@ mod tests {
             }))
             .unwrap()
         };
-        assert!(make().take_definition(true, true, false).is_ok());
+        assert!(make().take_definition(true, true, false, false).is_ok());
         assert_eq!(
-            make().take_definition(true, true, true).err(),
+            make().take_definition(true, true, true, false).err(),
             Some("INVALID_DEFINITION")
         );
 
@@ -1309,9 +1323,13 @@ mod tests {
             }))
             .unwrap()
         };
-        assert!(make_null().take_definition(true, true, false).is_ok());
+        assert!(
+            make_null()
+                .take_definition(true, true, false, false)
+                .is_ok()
+        );
         assert_eq!(
-            make_null().take_definition(true, true, true).err(),
+            make_null().take_definition(true, true, true, false).err(),
             Some("INVALID_DEFINITION")
         );
     }
@@ -1337,27 +1355,109 @@ mod tests {
             .unwrap()
         };
         let first = make("Cache Hit Test")
-            .take_definition(true, true, true)
+            .take_definition(true, true, true, false)
             .unwrap();
         let second = make("Cache Hit Test")
-            .take_definition(true, true, true)
+            .take_definition(true, true, true, false)
             .unwrap();
         assert!(Arc::ptr_eq(&first, &second));
 
         let different_flags = make("Cache Hit Test")
-            .take_definition(false, true, true)
+            .take_definition(false, true, true, false)
             .unwrap();
         assert!(!Arc::ptr_eq(&first, &different_flags));
 
         let different_http_flag = make("Cache Hit Test")
-            .take_definition(true, true, false)
+            .take_definition(true, true, false, false)
             .unwrap();
         assert!(!Arc::ptr_eq(&first, &different_http_flag));
 
         let different_body = make("Cache Hit Test V2")
-            .take_definition(true, true, true)
+            .take_definition(true, true, true, false)
             .unwrap();
         assert!(!Arc::ptr_eq(&first, &different_body));
+    }
+
+    fn wave4_input(nodes: Value) -> FlowRunInput {
+        let first = nodes[0]["id"].clone();
+        serde_json::from_value(json!({
+            "org_id": "ours", "flow_slug": "wave4-gate", "flow_version_id": "v1",
+            "run_record_id": "r1", "trigger_event": {},
+            "definition": {
+                "schema": "archway.flows.definition.v1", "slug": "wave4-gate", "title": "Wave 4 gate",
+                "tenant": {"connectProfileSlug": "primary"},
+                "trigger": {"id": "start", "type": "manual"},
+                "nodes": nodes,
+                "edges": [{"from": "start", "port": "out", "to": first}]
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn wave4_validation_is_skipped_only_for_legacy_replays() {
+        let invalid = || wave4_input(json!([{"id": "a", "type": "noop", "runMode": "paused"}]));
+        assert_eq!(
+            invalid().take_definition(true, true, true, false).err(),
+            Some("INVALID_DEFINITION")
+        );
+        assert!(invalid().take_definition(true, true, true, true).is_ok());
+        let ssrf = || {
+            wave4_input(
+                json!([{"id": "a", "type": "file_transform", "operation": "blob_fetch",
+                "url": "https://127.0.0.1/a"}]),
+            )
+        };
+        assert_eq!(
+            ssrf().take_definition(true, true, true, false).err(),
+            Some("INVALID_DEFINITION")
+        );
+        assert!(ssrf().take_definition(true, true, true, true).is_ok());
+    }
+
+    #[test]
+    fn wave4_validation_mode_is_part_of_the_validated_flow_cache_key() {
+        let make = || wave4_input(json!([{"id": "a", "type": "noop", "runMode": "live"}]));
+        let strict = make().take_definition(true, true, true, false).unwrap();
+        let again = make().take_definition(true, true, true, false).unwrap();
+        let legacy = make().take_definition(true, true, true, true).unwrap();
+        assert!(Arc::ptr_eq(&strict, &again));
+        assert!(!Arc::ptr_eq(&strict, &legacy));
+    }
+
+    #[test]
+    fn non_live_run_modes_fail_closed_until_the_runtime_supports_them() {
+        for mode in ["manual", "draft"] {
+            let mut top = wave4_input(json!([{"id": "a", "type": "noop", "runMode": mode}]));
+            assert_eq!(
+                top.take_definition(true, true, true, false).err(),
+                Some("UNSUPPORTED_RUN_MODE"),
+                "{mode}"
+            );
+            let mut nested = wave4_input(json!([{"id": "a", "type": "for_each",
+                "items": {"$expr": "trigger.items"},
+                "body": [{"id": "b", "type": "noop", "runMode": mode}]}]));
+            assert_eq!(
+                nested.take_definition(true, true, true, false).err(),
+                Some("UNSUPPORTED_RUN_MODE"),
+                "{mode}"
+            );
+            let mut graph_body = wave4_input(json!([{"id": "a", "type": "for_each",
+                "items": {"$expr": "trigger.items"},
+                "body": {"nodes": [{"id": "b", "type": "noop", "runMode": mode}]}}]));
+            assert_eq!(
+                graph_body.take_definition(true, true, true, false).err(),
+                Some("UNSUPPORTED_RUN_MODE"),
+                "{mode}"
+            );
+            let mut legacy = wave4_input(json!([{"id": "a", "type": "noop", "runMode": mode}]));
+            assert!(legacy.take_definition(true, true, true, true).is_ok());
+        }
+        let mut live = wave4_input(json!([{"id": "a", "type": "noop", "runMode": "live"}]));
+        assert!(live.take_definition(true, true, true, false).is_ok());
+        let mut data =
+            wave4_input(json!([{"id": "a", "type": "noop", "output": {"runMode": "manual"}}]));
+        assert!(data.take_definition(true, true, true, false).is_ok());
     }
 
     #[test]
@@ -1412,23 +1512,23 @@ mod tests {
 
         assert_eq!(
             make_parent("trigger.id", json!({"child-ext:v1": child_def}))
-                .take_definition(true, true, true)
+                .take_definition(true, true, true, false)
                 .err(),
             Some("INVALID_DEFINITION")
         );
         assert!(
             make_parent("trigger.id", json!({"child-ext:v1": child_def}))
-                .take_definition(true, true, false)
+                .take_definition(true, true, false, false)
                 .is_ok()
         );
         assert!(
             make_parent("loop.item.id", json!({"child-ext:v1": child_def}))
-                .take_definition(true, true, true)
+                .take_definition(true, true, true, false)
                 .is_ok()
         );
         assert_eq!(
             make_parent("loop.item.id", json!({}))
-                .take_definition(true, true, true)
+                .take_definition(true, true, true, false)
                 .err(),
             Some("INVALID_DEFINITION")
         );

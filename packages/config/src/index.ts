@@ -7,5 +7,6 @@ export * from './n8n-import.js';
 export * from './shopify-flow-import.js';
 export * from './validator.js';
 export * from './config-as-code.js';
+export * from './wave4-contracts.js';
 
 export * from "./simulator.js";
