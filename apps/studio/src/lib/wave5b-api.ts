@@ -52,7 +52,15 @@ export interface Wave5bClientOptions {
 export type FormSubmitResult = { duplicate: boolean };
 export type ChatSendResult = { reply?: string; duplicate?: boolean };
 
-export type PublicLoad<T> = { status: 'ready'; meta: T } | { status: 'unavailable' };
+export type PublicLoad<T> = { status: 'ready'; meta: T } | { status: 'unavailable' } | { status: 'retry' };
+
+export function isRetryableStatus(status: number): boolean {
+  return status === 0 || status === 408 || status === 429 || status >= 500;
+}
+
+function failedLoad(error: unknown): { status: 'unavailable' } | { status: 'retry' } {
+  return error instanceof Wave5bApiError && isRetryableStatus(error.status) ? { status: 'retry' } : { status: 'unavailable' };
+}
 
 const STATUSES: readonly BindingStatus[] = ['connected', 'degraded', 'unreachable', 'unauthorized', 'unknown'];
 
@@ -156,8 +164,8 @@ export function createWave5bClient(options: Wave5bClientOptions = {}) {
       try {
         const meta = normalizeFormMeta(await call(`${publicBase}/forms/${seg(token)}`, 'GET'));
         return meta ? { status: 'ready', meta } : { status: 'unavailable' };
-      } catch {
-        return { status: 'unavailable' };
+      } catch (error) {
+        return failedLoad(error);
       }
     },
     async submitPublicForm(token: string, fields: FormValues | Record<string, string | number | boolean>,
@@ -175,8 +183,8 @@ export function createWave5bClient(options: Wave5bClientOptions = {}) {
       try {
         const meta = normalizeChatMeta(await call(`${publicBase}/chats/${seg(token)}`, 'GET'));
         return meta ? { status: 'ready', meta } : { status: 'unavailable' };
-      } catch {
-        return { status: 'unavailable' };
+      } catch (error) {
+        return failedLoad(error);
       }
     },
     async sendChatMessage(token: string, sessionId: string, message: string, messageId: string): Promise<ChatSendResult> {

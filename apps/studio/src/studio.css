@@ -198,6 +198,15 @@ a {
   font-size: 0.75rem;
 }
 
+.w5b-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 .studio-sr-only {
   position: absolute;
   width: 1px;

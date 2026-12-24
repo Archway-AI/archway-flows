@@ -1,5 +1,5 @@
 import { DUPLICATE_SLUG_MESSAGE, hasDuplicateSlug, validateBindingDraft, type BindingDraft, type BindingTestResult, type ConnectBinding } from './connect-bindings';
-import { buildSubmission, validateFormValues, type FormValues, type PublicFormField } from './wave5b-forms';
+import { FORM_EXPIRED_MESSAGE, buildSubmission, validateFormValues, type FormValues, type PublicFormField } from './wave5b-forms';
 import { Wave5bApiError, type Wave5bClient } from './wave5b-api';
 
 export type FormSubmitOutcome = { ok: true; duplicate: boolean } | { ok: false; fieldErrors: Record<string, string>; message?: string };
@@ -17,6 +17,7 @@ export async function submitFormFlow(
     const result = await client.submitPublicForm(token, buildSubmission(fields, values), submissionId);
     return { ok: true, duplicate: result.duplicate };
   } catch (error) {
+    if (error instanceof Wave5bApiError && error.status === 404) return { ok: false, fieldErrors: {}, message: FORM_EXPIRED_MESSAGE };
     const message = error instanceof Wave5bApiError ? error.message : 'Something went wrong. Please try again.';
     return { ok: false, fieldErrors: {}, message };
   }

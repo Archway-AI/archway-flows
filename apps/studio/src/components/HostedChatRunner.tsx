@@ -4,6 +4,7 @@ import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent, type Re
 import { createWave5bClient, Wave5bApiError, type PublicLoad } from '../lib/wave5b-api';
 import {
   CHAT_ACCEPTED_MESSAGE,
+  CHAT_EXPIRED_MESSAGE,
   CHAT_PLACEHOLDER,
   CHAT_SIGNATURE_REQUIRED_MESSAGE,
   CHAT_UNAVAILABLE_MESSAGE,
@@ -17,6 +18,7 @@ import {
 } from '../lib/wave5b-forms';
 import '../wave5b.css';
 import { PublicBrandHeader } from './PublicBrandHeader';
+import { PublicRetry } from './PublicRetry';
 
 export interface ChatMessage {
   id: number;
@@ -85,13 +87,14 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
   const attempts = useRef(createAttemptTracker());
   const nextId = useRef(initialMessages?.length ?? 0);
   const endRef = useRef<HTMLDivElement | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
 
   useEffect(() => {
     sessionRef.current = readOrCreateSessionId(typeof window === 'undefined' ? null : window.sessionStorage, token);
   }, [token]);
 
   useEffect(() => {
-    if (initialLoad) return;
+    if (initialLoad && loadAttempt === 0) return;
     let active = true;
     void api.loadPublicChat(token).then(result => {
       if (active) setLoad(result);
@@ -99,7 +102,7 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
     return () => {
       active = false;
     };
-  }, [api, token, initialLoad]);
+  }, [api, token, initialLoad, loadAttempt]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView?.({ block: 'end' });
@@ -112,6 +115,16 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
           Loading chat
         </p>
       </main>
+    );
+  }
+  if (load.status === 'retry') {
+    return (
+      <PublicRetry
+        onRetry={() => {
+          setLoad('loading');
+          setLoadAttempt(current => current + 1);
+        }}
+      />
     );
   }
   if (load.status === 'unavailable') {
@@ -152,7 +165,8 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
       const reply = result.reply ?? CHAT_ACCEPTED_MESSAGE;
       setMessages(current => [...current, { id: nextId.current++, role: 'assistant', text: reply }]);
     } catch (error) {
-      const message = error instanceof Wave5bApiError ? error.message : 'Something went wrong. Please try again.';
+      const message =
+        error instanceof Wave5bApiError ? (error.status === 404 ? CHAT_EXPIRED_MESSAGE : error.message) : 'Something went wrong. Please try again.';
       setMessages(current => [...current, { id: nextId.current++, role: 'assistant', text: message, failed: true }]);
       setDraft(current => current || text);
     } finally {
@@ -174,7 +188,7 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
         <h1 className="w5b-title">{meta.title}</h1>
         <div className="w5b-chat-log" role="log" aria-live="polite">
           <div className="w5b-bubble w5b-bubble-assistant">
-            <span className="studio-sr-only">{speakerName}: </span>
+            <span className="w5b-visually-hidden">{speakerName}: </span>
             <PlainText source={meta.welcomeMessage} />
           </div>
           {messages.map(message => (
@@ -182,7 +196,7 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
               key={message.id}
               className={`w5b-bubble ${message.role === 'user' ? 'w5b-bubble-user' : 'w5b-bubble-assistant'}${message.failed ? ' w5b-bubble-error' : ''}`}
             >
-              <span className="studio-sr-only">{message.role === 'user' ? 'You: ' : `${speakerName}: `}</span>
+              <span className="w5b-visually-hidden">{message.role === 'user' ? 'You: ' : `${speakerName}: `}</span>
               {message.role === 'user' ? <PlainText source={message.text} /> : <SafeMarkdown source={message.text} />}
             </div>
           ))}

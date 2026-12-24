@@ -15,7 +15,6 @@ import {
   type BindingDraft,
   type ConnectBinding,
 } from '../connect-bindings';
-import { isPublicHostedPath } from '../public-paths';
 import { createSlidingWindowLimiter, declaredLengthExceeds, readBoundedBytes } from '../public-proxy';
 import { createWave5bClient } from '../wave5b-api';
 import { saveBindingFlow, submitFormFlow, testBindingFlow } from '../wave5b-controllers';
@@ -390,7 +389,7 @@ describe('Wave 5B public ingress proxy route', () => {
     expect(JSON.parse(chat[1].body as string)).toEqual({ message: 'hi', messageId: 'm-1', sessionId: 's-1' });
     expect((await post('tok_abcdefgh', 'forms', { fields: 'nope' }, okHeaders)).status).toBe(422);
     expect((await post('tok_abcdefgh', 'chat', { message: ' ' }, okHeaders)).status).toBe(422);
-    expect((await post('tok_abcdefgh', 'forms', 'not json', okHeaders)).status).toBe(422);
+    expect((await post('tok_abcdefgh', 'forms', 'not json', okHeaders)).status).toBe(400);
     expect(spy).toHaveBeenCalledTimes(2);
   });
 
@@ -464,9 +463,11 @@ describe('Wave 5B public ingress proxy route', () => {
       });
       return { stream, wasCancelled: () => cancelled };
     };
-    expect((await readBoundedBytes(streamOf([32768, 32768]).stream, 65536))?.byteLength).toBe(65536);
-    expect(await readBoundedBytes(streamOf([32768, 32769]).stream, 65536)).toBeNull();
-    expect((await readBoundedBytes(null, 10))?.byteLength).toBe(0);
+    const exact = await readBoundedBytes(streamOf([32768, 32768]).stream, 65536);
+    expect(exact.ok && exact.bytes.byteLength).toBe(65536);
+    expect(await readBoundedBytes(streamOf([32768, 32769]).stream, 65536)).toEqual({ ok: false, reason: 'too_large' });
+    const empty = await readBoundedBytes(null, 10);
+    expect(empty.ok && empty.bytes.byteLength).toBe(0);
   });
 
   it('rate limits per client address and token without affecting other visitors', async () => {
@@ -568,23 +569,30 @@ describe('Wave 5B authenticated proxy allowlist', () => {
   });
 });
 
-describe('Wave 5B public layout bypass', () => {
-  it('skips the Studio frame for hosted form and chat paths only', () => {
-    expect(isPublicHostedPath('/forms/tok_abcdefgh')).toBe(true);
-    expect(isPublicHostedPath('/chat/tok_abcdefgh')).toBe(true);
-    for (const path of ['/', '/forms', '/forms/', '/chat', '/flows/a', '/runs', '/agents', '/settings', '/formsx/a', '/api/public/forms/a']) {
-      expect(isPublicHostedPath(path), path).toBe(false);
+describe('Wave 5B public layout isolation', () => {
+  const app = fileURLToPath(new URL('../../app/', import.meta.url));
+  const read = (path: string): string => readFileSync(`${app}${path}`, 'utf8');
+
+  it('keeps every Studio and public route in its route group', () => {
+    for (const page of ['page.tsx', 'flows/[slug]/page.tsx', 'runs/page.tsx', 'templates/page.tsx', 'app-steps/page.tsx', 'extensions/page.tsx', 'settings/page.tsx', 'sign-in/page.tsx']) {
+      expect(existsSync(`${app}(studio)/${page}`), page).toBe(true);
     }
+    for (const page of ['forms/[token]/page.tsx', 'chat/[token]/page.tsx']) expect(existsSync(`${app}(public)/${page}`), page).toBe(true);
+    for (const legacy of ['page.tsx', 'forms', 'chat', 'runs', '_components/StudioShellSwitch.tsx']) expect(existsSync(`${app}${legacy}`), legacy).toBe(false);
   });
 
-  it('wires the layout through the pathname-aware switch', () => {
-    const root = fileURLToPath(new URL('../../', import.meta.url));
-    const layout = readFileSync(`${root}app/layout.tsx`, 'utf8');
-    expect(layout).toContain('StudioShellSwitch');
-    expect(layout).not.toContain('FlowsAppFrame');
-    const switcher = readFileSync(`${root}app/_components/StudioShellSwitch.tsx`, 'utf8');
-    expect(switcher).toContain('isPublicHostedPath(pathname)');
-    expect(switcher).toContain('usePathname');
+  it('reads the session frame only in the Studio layout', () => {
+    expect(read('layout.tsx')).not.toMatch(/readServerFrameContext|server-frame|FlowsAppFrame|cookies|console/i);
+    const studio = read('(studio)/layout.tsx');
+    expect(studio).toContain('readServerFrameContext()');
+    expect(studio).toContain('<FlowsAppFrame');
+  });
+
+  it('never imports or calls the session frame from public layouts or pages', () => {
+    for (const file of ['(public)/layout.tsx', '(public)/forms/[token]/page.tsx', '(public)/chat/[token]/page.tsx']) {
+      const source = read(file);
+      expect(source, file).not.toMatch(/readServerFrameContext|server-frame|console-session|FlowsAppFrame|next\/headers|cookies\(/);
+    }
   });
 });
 
@@ -906,7 +914,8 @@ describe('Wave 5B source hygiene', () => {
     'lib/wave5b-controllers.ts',
     'lib/connect-bindings.ts',
     'lib/public-proxy.ts',
-    'lib/public-paths.ts',
+    'lib/public-route-handler.ts',
+    'components/PublicRetry.tsx',
     'components/HostedFormRunner.tsx',
     'components/HostedChatRunner.tsx',
     'components/PublicBrandHeader.tsx',
@@ -915,9 +924,10 @@ describe('Wave 5B source hygiene', () => {
     'components/ConnectBindingCards.tsx',
     'components/useDialogFocus.ts',
     'app/layout.tsx',
-    'app/_components/StudioShellSwitch.tsx',
-    'app/forms/[token]/page.tsx',
-    'app/chat/[token]/page.tsx',
+    'app/(studio)/layout.tsx',
+    'app/(public)/layout.tsx',
+    'app/(public)/forms/[token]/page.tsx',
+    'app/(public)/chat/[token]/page.tsx',
     'app/api/public/[kind]/[token]/route.ts',
   ];
 

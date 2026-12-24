@@ -16,20 +16,39 @@ const ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
 type Row = Record<string, unknown>;
 const isRow = (x: unknown): x is Row => typeof x === 'object' && x !== null && !Array.isArray(x);
 
-export async function readBoundedBytes(body: ReadableStream<Uint8Array> | null, maxBytes: number): Promise<Uint8Array | null> {
-  if (!body) return new Uint8Array(0);
+export type BoundedRead = { ok: true; bytes: Uint8Array } | { ok: false; reason: 'too_large' | 'timeout' };
+
+export const BODY_READ_TIMEOUT_MS = 10_000;
+
+export async function readBoundedBytes(body: ReadableStream<Uint8Array> | null, maxBytes: number, timeoutMs?: number): Promise<BoundedRead> {
+  if (!body) return { ok: true, bytes: new Uint8Array(0) };
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel().catch(() => undefined);
-      return null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline =
+    timeoutMs === undefined
+      ? undefined
+      : new Promise<'timeout'>(resolve => {
+          timer = setTimeout(() => resolve('timeout'), timeoutMs);
+        });
+  try {
+    for (;;) {
+      const next = deadline ? await Promise.race([reader.read(), deadline]) : await reader.read();
+      if (next === 'timeout') {
+        await reader.cancel().catch(() => undefined);
+        return { ok: false, reason: 'timeout' };
+      }
+      if (next.done) break;
+      total += next.value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return { ok: false, reason: 'too_large' };
+      }
+      chunks.push(next.value);
     }
-    chunks.push(value);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
   const out = new Uint8Array(total);
   let offset = 0;
@@ -37,7 +56,7 @@ export async function readBoundedBytes(body: ReadableStream<Uint8Array> | null, 
     out.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return out;
+  return { ok: true, bytes: out };
 }
 
 export function declaredLengthExceeds(header: string | null, maxBytes: number): boolean {
@@ -97,21 +116,60 @@ export function createSlidingWindowLimiter(options: { limit: number; windowMs: n
 }
 
 export const TRUSTED_PROXY_HEADERS: readonly string[] = ['cf-connecting-ip', 'do-connecting-ip', 'true-client-ip', 'x-real-ip'];
+export const MAX_TRUSTED_PROXY_HOPS = 16;
 export const DIRECT_CLIENT = 'direct';
 
-export interface TrustedProxyConfig {
-  header?: string;
-  hops: number;
+export type TrustedProxyConfig =
+  | { kind: 'header'; header: string }
+  | { kind: 'hops'; hops: number }
+  | { kind: 'unset' }
+  | { kind: 'invalid' };
+
+type Env = Record<string, string | undefined>;
+
+export function trustedProxyConfig(env: Env = process.env): TrustedProxyConfig {
+  const header = env.ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER?.trim().toLowerCase() ?? '';
+  if (header) return TRUSTED_PROXY_HEADERS.includes(header) ? { kind: 'header', header } : { kind: 'invalid' };
+  const rawHops = env.ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS?.trim() ?? '';
+  if (!rawHops) return { kind: 'unset' };
+  const hops = /^\d{1,2}$/.test(rawHops) ? Number(rawHops) : 0;
+  return hops >= 1 && hops <= MAX_TRUSTED_PROXY_HOPS ? { kind: 'hops', hops } : { kind: 'invalid' };
 }
 
-export function trustedProxyConfig(env: Record<string, string | undefined> = process.env): TrustedProxyConfig {
-  const header = env.ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER?.trim().toLowerCase();
-  const rawHops = env.ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS?.trim() ?? '';
-  const parsedHops = /^\d{1,3}$/.test(rawHops) ? Number(rawHops) : 1;
-  return {
-    ...(header && TRUSTED_PROXY_HEADERS.includes(header) ? { header } : {}),
-    hops: parsedHops >= 1 ? parsedHops : 1,
+export function trustedProxyReady(config: TrustedProxyConfig, env: Env = process.env): boolean {
+  if (config.kind === 'header' || config.kind === 'hops') return true;
+  return config.kind === 'unset' && env.NODE_ENV !== 'production';
+}
+
+function expandIpv6(address: string): number[] | null {
+  const halves = address.split('::');
+  if (halves.length > 2) return null;
+  const parse = (part: string): number[] | null => {
+    if (!part) return [];
+    const groups: number[] = [];
+    for (const piece of part.split(':')) {
+      if (piece.includes('.')) {
+        const octets = piece.split('.').map(Number);
+        if (octets.length !== 4 || octets.some(octet => !Number.isInteger(octet) || octet < 0 || octet > 255)) return null;
+        groups.push((octets[0]! << 8) | octets[1]!, (octets[2]! << 8) | octets[3]!);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(piece)) return null;
+        groups.push(parseInt(piece, 16));
+      }
+    }
+    return groups;
   };
+  const head = parse(halves[0]!);
+  const tail = halves.length === 2 ? parse(halves[1]!) : [];
+  if (!head || !tail) return null;
+  const missing = 8 - head.length - tail.length;
+  if (halves.length === 2 ? missing < 1 : missing !== 0) return null;
+  return [...head, ...Array<number>(halves.length === 2 ? missing : 0).fill(0), ...tail];
+}
+
+function mappedIpv4(groups: readonly number[]): string | null {
+  if (groups.slice(0, 5).some(group => group !== 0) || groups[5] !== 0xffff) return null;
+  return [groups[6]! >> 8, groups[6]! & 0xff, groups[7]! >> 8, groups[7]! & 0xff].join('.');
 }
 
 export function normalizeIp(raw: string | null | undefined): string | null {
@@ -121,19 +179,39 @@ export function normalizeIp(raw: string | null | undefined): string | null {
   if (bracketed) candidate = bracketed[1]!;
   else if (/^\d{1,3}(?:\.\d{1,3}){3}:\d{1,5}$/.test(candidate)) candidate = candidate.slice(0, candidate.lastIndexOf(':'));
   candidate = candidate.toLowerCase();
-  return isIP(candidate) === 0 ? null : candidate;
+  const family = isIP(candidate);
+  if (family === 4) return candidate;
+  if (family !== 6) return null;
+  const unzoned = candidate.split('%')[0]!;
+  const groups = expandIpv6(unzoned);
+  if (!groups) return null;
+  return mappedIpv4(groups) ?? unzoned;
+}
+
+export function addressBucket(address: string): string {
+  if (isIP(address) !== 6) return address;
+  const groups = expandIpv6(address);
+  if (!groups) return address;
+  return `${groups
+    .slice(0, 4)
+    .map(group => group.toString(16).padStart(4, '0'))
+    .join(':')}::/64`;
 }
 
 export function trustedClientIp(headers: Headers, config: TrustedProxyConfig = trustedProxyConfig()): string | null {
-  if (config.header) return normalizeIp(headers.get(config.header));
+  if (config.kind === 'invalid') return null;
+  if (config.kind === 'header') return normalizeIp(headers.get(config.header));
+  const hops = config.kind === 'hops' ? config.hops : 1;
   const forwarded = headers.get('x-forwarded-for');
   if (forwarded === null) return null;
   const entries = forwarded.split(',').map(entry => entry.trim());
-  return normalizeIp(entries[Math.max(0, entries.length - config.hops)]);
+  if (entries.length < hops) return null;
+  return normalizeIp(entries[entries.length - hops]);
 }
 
 export function clientAddress(headers: Headers, config: TrustedProxyConfig = trustedProxyConfig()): string {
-  return trustedClientIp(headers, config) ?? DIRECT_CLIENT;
+  const address = trustedClientIp(headers, config);
+  return address === null ? DIRECT_CLIENT : addressBucket(address);
 }
 
 export interface ProjectedField {
@@ -187,25 +265,21 @@ export function projectMetadata(kind: 'form' | 'chat', raw: unknown): MetadataPr
   return { title, ...branding, ...(description ? { description } : {}), ...(welcomeMessage ? { welcomeMessage } : {}), hostable: true };
 }
 
-export type SubmitRequest = { ok: true; body: string } | { ok: false };
+export type SubmitRequest = { ok: true; body: string } | { ok: false; reason: 'malformed' | 'invalid' };
 
-export function projectSubmitRequest(kind: 'form' | 'chat', bytes: Uint8Array): SubmitRequest {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(new TextDecoder().decode(bytes));
-  } catch {
-    return { ok: false };
-  }
-  if (!isRow(parsed)) return { ok: false };
+const INVALID: SubmitRequest = { ok: false, reason: 'invalid' };
+
+function projectParsedSubmit(kind: 'form' | 'chat', parsed: unknown): SubmitRequest {
+  if (!isRow(parsed)) return INVALID;
   if (kind === 'form') {
-    if (!isRow(parsed.fields)) return { ok: false };
-    for (const key of Object.keys(parsed.fields)) if (!FIELD_NAME_PATTERN.test(key)) return { ok: false };
-    if (parsed.submissionId !== undefined && (typeof parsed.submissionId !== 'string' || !ID_PATTERN.test(parsed.submissionId))) return { ok: false };
+    if (!isRow(parsed.fields)) return INVALID;
+    for (const key of Object.keys(parsed.fields)) if (!FIELD_NAME_PATTERN.test(key)) return INVALID;
+    if (parsed.submissionId !== undefined && (typeof parsed.submissionId !== 'string' || !ID_PATTERN.test(parsed.submissionId))) return INVALID;
     return { ok: true, body: JSON.stringify({ fields: parsed.fields, ...(typeof parsed.submissionId === 'string' ? { submissionId: parsed.submissionId } : {}) }) };
   }
-  if (typeof parsed.message !== 'string' || parsed.message.trim() === '') return { ok: false };
-  if (parsed.messageId !== undefined && (typeof parsed.messageId !== 'string' || !ID_PATTERN.test(parsed.messageId))) return { ok: false };
-  if (parsed.sessionId !== undefined && (typeof parsed.sessionId !== 'string' || parsed.sessionId.trim() === '' || parsed.sessionId.length > 128)) return { ok: false };
+  if (typeof parsed.message !== 'string' || parsed.message.trim() === '') return INVALID;
+  if (parsed.messageId !== undefined && (typeof parsed.messageId !== 'string' || !ID_PATTERN.test(parsed.messageId))) return INVALID;
+  if (parsed.sessionId !== undefined && (typeof parsed.sessionId !== 'string' || parsed.sessionId.trim() === '' || parsed.sessionId.length > 128)) return INVALID;
   return {
     ok: true,
     body: JSON.stringify({
@@ -214,6 +288,29 @@ export function projectSubmitRequest(kind: 'form' | 'chat', bytes: Uint8Array): 
       ...(typeof parsed.sessionId === 'string' ? { sessionId: parsed.sessionId } : {}),
     }),
   };
+}
+
+export const MAX_JSON_DEPTH = 32;
+
+export function exceedsJsonDepth(value: unknown, maxDepth: number): boolean {
+  const stack: Array<{ node: unknown; depth: number }> = [{ node: value, depth: 0 }];
+  while (stack.length > 0) {
+    const { node, depth } = stack.pop()!;
+    if (typeof node !== 'object' || node === null) continue;
+    if (depth >= maxDepth) return true;
+    for (const child of Array.isArray(node) ? node : Object.values(node)) stack.push({ node: child, depth: depth + 1 });
+  }
+  return false;
+}
+
+export function projectSubmitRequest(kind: 'form' | 'chat', bytes: Uint8Array): SubmitRequest {
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    if (exceedsJsonDepth(parsed, MAX_JSON_DEPTH)) return { ok: false, reason: 'malformed' };
+    return projectParsedSubmit(kind, parsed);
+  } catch {
+    return { ok: false, reason: 'malformed' };
+  }
 }
 
 export interface ProjectedResponse {

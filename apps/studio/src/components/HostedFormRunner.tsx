@@ -6,6 +6,7 @@ import { submitFormFlow } from '../lib/wave5b-controllers';
 import { FORM_SIGNATURE_REQUIRED_MESSAGE, SUCCESS_MESSAGE, UNAVAILABLE_MESSAGE, buildSubmission, createAttemptTracker, ensureCsrfToken, initialFormValues, type FormValues, type PublicFormField, type PublicFormMeta } from '../lib/wave5b-forms';
 import '../wave5b.css';
 import { PublicBrandHeader } from './PublicBrandHeader';
+import { PublicRetry } from './PublicRetry';
 
 export interface HostedFormRunnerProps {
   token: string;
@@ -110,15 +111,24 @@ export function HostedFormRunner({ token, initialLoad, initialSubmitted, client 
   const [submitting, setSubmitting] = useState(false);
   const [submitted, setSubmitted] = useState(initialSubmitted === true);
   const [failure, setFailure] = useState<string | null>(null);
+  const [focusTarget, setFocusTarget] = useState<{ seq: number; field?: string } | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const attempts = useRef(createAttemptTracker());
   const confirmationRef = useRef<HTMLHeadingElement | null>(null);
+  const failureRef = useRef<HTMLParagraphElement | null>(null);
 
   useEffect(() => {
     if (submitted) confirmationRef.current?.focus();
   }, [submitted]);
 
   useEffect(() => {
-    if (initialLoad) return;
+    if (!focusTarget) return;
+    if (focusTarget.field) document.getElementById(`w5b-form-${focusTarget.field}`)?.focus();
+    else failureRef.current?.focus();
+  }, [focusTarget]);
+
+  useEffect(() => {
+    if (initialLoad && loadAttempt === 0) return;
     let active = true;
     void api.loadPublicForm(token).then(result => {
       if (!active) return;
@@ -128,7 +138,7 @@ export function HostedFormRunner({ token, initialLoad, initialSubmitted, client 
     return () => {
       active = false;
     };
-  }, [api, token, initialLoad]);
+  }, [api, token, initialLoad, loadAttempt]);
 
   if (load === 'loading') {
     return (
@@ -137,6 +147,16 @@ export function HostedFormRunner({ token, initialLoad, initialSubmitted, client 
           Loading form
         </p>
       </main>
+    );
+  }
+  if (load.status === 'retry') {
+    return (
+      <PublicRetry
+        onRetry={() => {
+          setLoad('loading');
+          setLoadAttempt(current => current + 1);
+        }}
+      />
     );
   }
   if (load.status === 'unavailable') {
@@ -176,6 +196,9 @@ export function HostedFormRunner({ token, initialLoad, initialSubmitted, client 
     }
     setErrors(outcome.fieldErrors);
     if (outcome.message) setFailure(outcome.message);
+    const firstInvalid = meta.fields.find(field => outcome.fieldErrors[field.name]);
+    if (firstInvalid) setFocusTarget(current => ({ seq: (current?.seq ?? 0) + 1, field: firstInvalid.name }));
+    else if (outcome.message) setFocusTarget(current => ({ seq: (current?.seq ?? 0) + 1 }));
   };
 
   return (
@@ -214,7 +237,7 @@ export function HostedFormRunner({ token, initialLoad, initialSubmitted, client 
             />
           ))}
           {failure && (
-            <p className="w5b-error" role="alert">
+            <p className="w5b-error" role="alert" tabIndex={-1} ref={failureRef}>
               {failure}
             </p>
           )}

@@ -33,6 +33,8 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 | Console PKCE sign-in and frame client | `apps/studio/src/lib/console-session.ts` |
 | Auth routes | `apps/studio/src/app/api/auth/{sign-in,callback,sign-out}/route.ts` |
 | Root layout | `apps/studio/src/app/layout.tsx` |
+| Signed-in frame layout (reads the session) | `apps/studio/src/app/(studio)/layout.tsx` |
+| Public form and chat layout (no session, no Console call) | `apps/studio/src/app/(public)/layout.tsx` |
 | List pages | `apps/studio/src/app/_components/{AutomationsPage,TemplatesPage,RunsPage,AppStepsPage}.tsx` |
 | New automation dialog (empty, template, import) | `apps/studio/src/app/_components/NewAutomationDialog.tsx`, `apps/studio/src/lib/new-automation.ts` |
 | Words for state and what starts an automation | `apps/studio/src/lib/automations.ts` |

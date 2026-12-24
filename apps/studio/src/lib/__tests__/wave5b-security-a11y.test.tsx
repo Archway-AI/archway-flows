@@ -9,12 +9,28 @@ import { HostedChatRunner } from '../../components/HostedChatRunner';
 import { HostedFormRunner } from '../../components/HostedFormRunner';
 import { bindDialog } from '../../components/useDialogFocus';
 import { DUPLICATE_SLUG_MESSAGE, hasDuplicateSlug, type BindingDraft, type ConnectBinding } from '../connect-bindings';
-import { clientAddress, createSlidingWindowLimiter, projectMetadata, trustedClientIp, trustedProxyConfig } from '../public-proxy';
-import { createWave5bClient } from '../wave5b-api';
+import {
+  BODY_READ_TIMEOUT_MS,
+  MAX_JSON_DEPTH,
+  addressBucket,
+  exceedsJsonDepth,
+  clientAddress,
+  createSlidingWindowLimiter,
+  normalizeIp,
+  projectMetadata,
+  projectSubmitRequest,
+  trustedClientIp,
+  trustedProxyConfig,
+  trustedProxyReady,
+} from '../public-proxy';
+import { createPublicHandler } from '../public-route-handler';
+import { Wave5bApiError, createWave5bClient } from '../wave5b-api';
 import { saveBindingFlow, submitFormFlow } from '../wave5b-controllers';
 import {
   CHAT_SIGNATURE_REQUIRED_MESSAGE,
+  FORM_EXPIRED_MESSAGE,
   FORM_SIGNATURE_REQUIRED_MESSAGE,
+  RETRY_MESSAGE,
   normalizeChatMeta,
   normalizeFormMeta,
   validateFormValues,
@@ -25,14 +41,22 @@ import {
 const headersOf = (entries: Record<string, string>): Headers => new Headers(entries);
 
 describe('trusted client IP resolution', () => {
-  it('reads X-Forwarded-For from the right and ignores caller X-Real-IP by default', () => {
+  it('reads X-Forwarded-For from the right and ignores caller X-Real-IP by default outside production', () => {
     const config = trustedProxyConfig({});
-    expect(config).toEqual({ hops: 1 });
+    expect(config).toEqual({ kind: 'unset' });
+    expect(trustedProxyReady(config, { NODE_ENV: 'test' })).toBe(true);
     const spoofed = headersOf({ 'x-forwarded-for': '1.2.3.4, 5.6.7.8, 203.0.113.9', 'x-real-ip': '9.9.9.9' });
     expect(trustedClientIp(spoofed, config)).toBe('203.0.113.9');
     expect(clientAddress(spoofed, config)).toBe('203.0.113.9');
     expect(trustedClientIp(spoofed, trustedProxyConfig({ ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS: '2' }))).toBe('5.6.7.8');
-    expect(trustedClientIp(spoofed, trustedProxyConfig({ ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS: '9' }))).toBe('1.2.3.4');
+    expect(trustedClientIp(spoofed, trustedProxyConfig({ ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS: '3' }))).toBe('1.2.3.4');
+  });
+
+  it('yields no client address when X-Forwarded-For has fewer entries than hops', () => {
+    const config = trustedProxyConfig({ ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS: '3' });
+    expect(config).toEqual({ kind: 'hops', hops: 3 });
+    expect(trustedClientIp(headersOf({ 'x-forwarded-for': '5.6.7.8, 203.0.113.9' }), config)).toBeNull();
+    expect(clientAddress(headersOf({ 'x-forwarded-for': '203.0.113.9' }), config)).toBe('direct');
   });
 
   it('falls back to the direct bucket when no trusted address is present', () => {
@@ -44,20 +68,199 @@ describe('trusted client IP resolution', () => {
 
   it('reads only the configured allowlisted header', () => {
     const config = trustedProxyConfig({ ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER: 'CF-Connecting-IP' });
-    expect(config.header).toBe('cf-connecting-ip');
+    expect(config).toEqual({ kind: 'header', header: 'cf-connecting-ip' });
     const headers = headersOf({ 'cf-connecting-ip': '2001:DB8::1', 'x-forwarded-for': '203.0.113.9', 'x-real-ip': '9.9.9.9' });
     expect(trustedClientIp(headers, config)).toBe('2001:db8::1');
     expect(clientAddress(headersOf({ 'x-forwarded-for': '203.0.113.9' }), config)).toBe('direct');
-    expect(trustedProxyConfig({ ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER: 'x-forwarded-host' })).toEqual({ hops: 1 });
   });
 
-  it('ignores invalid hop counts and normalizes ports and brackets', () => {
-    expect(trustedProxyConfig({ ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS: '0' }).hops).toBe(1);
-    expect(trustedProxyConfig({ ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS: '-3' }).hops).toBe(1);
-    expect(trustedProxyConfig({ ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS: 'two' }).hops).toBe(1);
+  it('treats unknown header names and out-of-range hops as invalid instead of ignoring them', () => {
+    for (const env of [
+      { ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER: 'x-forwarded-host' },
+      { ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER: 'cf-conecting-ip' },
+      { ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER: 'cf-conecting-ip', ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS: '1' },
+      { ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS: '0' },
+      { ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS: '-3' },
+      { ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS: 'two' },
+      { ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS: '17' },
+      { ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS: '1.5' },
+    ]) {
+      const config = trustedProxyConfig(env);
+      expect(config, JSON.stringify(env)).toEqual({ kind: 'invalid' });
+      expect(trustedProxyReady(config, { NODE_ENV: 'development' })).toBe(false);
+      expect(clientAddress(headersOf({ 'x-forwarded-for': '203.0.113.9', 'cf-connecting-ip': '203.0.113.9' }), config)).toBe('direct');
+    }
+    expect(trustedProxyConfig({ ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS: '16' })).toEqual({ kind: 'hops', hops: 16 });
+  });
+
+  it('requires a valid setting in production', () => {
+    expect(trustedProxyReady(trustedProxyConfig({}), { NODE_ENV: 'production' })).toBe(false);
+    expect(trustedProxyReady(trustedProxyConfig({ ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS: '1' }), { NODE_ENV: 'production' })).toBe(true);
+    expect(trustedProxyReady(trustedProxyConfig({ ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER: 'x-real-ip' }), { NODE_ENV: 'production' })).toBe(true);
+  });
+
+  it('normalizes ports, brackets, IPv4-mapped IPv6 and IPv6 /64 buckets', () => {
     const config = trustedProxyConfig({});
     expect(trustedClientIp(headersOf({ 'x-forwarded-for': '203.0.113.9:4431' }), config)).toBe('203.0.113.9');
     expect(trustedClientIp(headersOf({ 'x-forwarded-for': '[2001:db8::2]:443' }), config)).toBe('2001:db8::2');
+    expect(normalizeIp('::ffff:203.0.113.5')).toBe('203.0.113.5');
+    expect(normalizeIp('::FFFF:cb00:7105')).toBe('203.0.113.5');
+    expect(normalizeIp('[::ffff:203.0.113.5]:443')).toBe('203.0.113.5');
+    expect(addressBucket('2001:db8:1:2:aaaa:bbbb:cccc:dddd')).toBe('2001:0db8:0001:0002::/64');
+    expect(addressBucket('2001:db8:1:2::9')).toBe('2001:0db8:0001:0002::/64');
+    expect(addressBucket('::1')).toBe('0000:0000:0000:0000::/64');
+    expect(addressBucket('203.0.113.5')).toBe('203.0.113.5');
+    expect(clientAddress(headersOf({ 'x-forwarded-for': '::ffff:203.0.113.5' }), config)).toBe(clientAddress(headersOf({ 'x-forwarded-for': '203.0.113.5' }), config));
+  });
+});
+
+const CSRF = 'c'.repeat(32);
+
+function publicRequest(token: string, init: { headers?: Record<string, string>; body?: BodyInit; method?: string } = {}): NextRequest {
+  const method = init.method ?? 'POST';
+  return new NextRequest(`http://127.0.0.1:4102/api/public/forms/${token}`, {
+    method,
+    headers: {
+      host: '127.0.0.1:4102',
+      origin: 'http://127.0.0.1:4102',
+      'content-type': 'application/json',
+      'x-csrf-token': CSRF,
+      cookie: `archway_public_csrf=${CSRF}`,
+      ...(init.headers ?? {}),
+    },
+    ...(method === 'POST' ? { body: init.body ?? JSON.stringify({ fields: { a: 1 } }), duplex: 'half' } : {}),
+  } as ConstructorParameters<typeof NextRequest>[1]);
+}
+
+const paramsOf = (token: string, kind = 'forms') => ({ params: Promise.resolve({ kind, token }) });
+
+describe('public proxy fail-closed production settings', () => {
+  const originalFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+  const base = { NODE_ENV: 'production', ARCHWAY_FLOWS_API_URL: 'https://flows.example.test' };
+
+  it('answers 503 in production without a valid trusted-proxy setting and never calls the API', async () => {
+    const upstream = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    globalThis.fetch = upstream as unknown as typeof fetch;
+    for (const extra of [
+      {},
+      { ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER: 'cf-conecting-ip' },
+      { ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS: '0' },
+      { ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS: '17' },
+      { ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS: 'abc' },
+    ]) {
+      const handler = createPublicHandler({ env: { ...base, ...extra } });
+      const post = await handler(publicRequest('tok_prod0001', { headers: { 'x-forwarded-for': '203.0.113.9' } }), paramsOf('tok_prod0001'));
+      expect(post.status, JSON.stringify(extra)).toBe(503);
+      expect(post.headers.get('x-frame-options')).toBe('DENY');
+      const get = await handler(publicRequest('tok_prod0001', { method: 'GET' }), paramsOf('tok_prod0001'));
+      expect(get.status, JSON.stringify(extra)).toBe(503);
+    }
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it('serves requests in production once a valid setting is present and drops short X-Forwarded-For lists', async () => {
+    const forwarded: Array<string | null> = [];
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      forwarded.push(new Headers(init?.headers).get('x-forwarded-for'));
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as typeof fetch;
+    const handler = createPublicHandler({ env: { ...base, ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS: '2' } });
+    const full = await handler(publicRequest('tok_prod0002', { headers: { 'x-forwarded-for': '198.51.100.7, 10.0.0.2' } }), paramsOf('tok_prod0002'));
+    expect(full.status).toBe(200);
+    const short = await handler(publicRequest('tok_prod0003', { headers: { 'x-forwarded-for': '10.0.0.2' } }), paramsOf('tok_prod0003'));
+    expect(short.status).toBe(200);
+    expect(forwarded).toEqual(['198.51.100.7', null]);
+  });
+});
+
+describe('public proxy IPv6 and mapped IPv4 buckets', () => {
+  const originalFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  it('counts rotating addresses inside one IPv6 /64 against the 40 per minute write cap', async () => {
+    globalThis.fetch = (async () => new Response(JSON.stringify({ ok: true }), { status: 200 })) as unknown as typeof fetch;
+    const handler = createPublicHandler({ env: { ARCHWAY_FLOWS_API_URL: 'https://flows.example.test', ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER: 'cf-connecting-ip' } });
+    const statuses: number[] = [];
+    for (let i = 0; i < 45; i += 1) {
+      const token = `tok_v6rot${String(i).padStart(4, '0')}`;
+      const host = (i + 1).toString(16);
+      const response = await handler(publicRequest(token, { headers: { 'cf-connecting-ip': `2001:db8:1:2:${host}:${host}:${host}:${host}` } }), paramsOf(token));
+      statuses.push(response.status);
+    }
+    expect(statuses.slice(0, 40).every(status => status === 200)).toBe(true);
+    expect(statuses.slice(40).every(status => status === 429)).toBe(true);
+    const neighbour = await handler(publicRequest('tok_v6other1', { headers: { 'cf-connecting-ip': '2001:db8:1:3::1' } }), paramsOf('tok_v6other1'));
+    expect(neighbour.status).toBe(200);
+  });
+
+  it('shares one bucket between an IPv4 address and its ::ffff: form', async () => {
+    globalThis.fetch = (async () => new Response(JSON.stringify({ ok: true }), { status: 200 })) as unknown as typeof fetch;
+    const handler = createPublicHandler({ env: { ARCHWAY_FLOWS_API_URL: 'https://flows.example.test', ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER: 'cf-connecting-ip' } });
+    const statuses: number[] = [];
+    for (let i = 0; i < 45; i += 1) {
+      const token = `tok_mapped${String(i).padStart(4, '0')}`;
+      const ip = i % 3 === 0 ? '203.0.113.5' : i % 3 === 1 ? '::ffff:203.0.113.5' : '::ffff:cb00:7105';
+      statuses.push((await handler(publicRequest(token, { headers: { 'cf-connecting-ip': ip } }), paramsOf(token))).status);
+    }
+    expect(statuses.filter(status => status === 200)).toHaveLength(40);
+    expect(statuses.slice(40).every(status => status === 429)).toBe(true);
+  });
+});
+
+describe('public proxy body deadline and malformed bodies', () => {
+  const originalFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  it('cancels a stalled body read and answers 408 with hardened headers', async () => {
+    const upstream = vi.fn();
+    globalThis.fetch = upstream as unknown as typeof fetch;
+    let cancelled = false;
+    const stalled = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"fields":'));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const handler = createPublicHandler({ bodyTimeoutMs: 25, env: { ARCHWAY_FLOWS_API_URL: 'https://flows.example.test' } });
+    const started = Date.now();
+    const response = await handler(publicRequest('tok_stall001', { body: stalled }), paramsOf('tok_stall001'));
+    expect(Date.now() - started).toBeLessThan(5000);
+    expect(response.status).toBe(408);
+    expect(await response.json()).toEqual({ ok: false, error: 'request_timeout' });
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    expect(response.headers.get('x-frame-options')).toBe('DENY');
+    expect(response.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
+    expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(response.headers.get('referrer-policy')).toBe('no-referrer');
+    expect(cancelled).toBe(true);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it('uses a 10 second default body deadline', () => {
+    expect(BODY_READ_TIMEOUT_MS).toBe(10_000);
+  });
+
+  it('answers 400 for 20,000-level nested JSON instead of throwing', async () => {
+    const upstream = vi.fn();
+    globalThis.fetch = upstream as unknown as typeof fetch;
+    const nested = `{"fields":{"a":${'['.repeat(20_000)}${']'.repeat(20_000)}}}`;
+    expect(projectSubmitRequest('form', new TextEncoder().encode(nested))).toEqual({ ok: false, reason: 'malformed' });
+    expect(exceedsJsonDepth({ fields: { a: [[1]] } }, MAX_JSON_DEPTH)).toBe(false);
+    expect(projectSubmitRequest('form', new TextEncoder().encode('{"fields":{"a":[[1]]}}')).ok).toBe(true);
+    const handler = createPublicHandler({ env: { ARCHWAY_FLOWS_API_URL: 'https://flows.example.test' } });
+    const response = await handler(publicRequest('tok_nested01', { body: nested }), paramsOf('tok_nested01'));
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ ok: false, error: 'invalid_json' });
+    expect(upstream).not.toHaveBeenCalled();
   });
 });
 
@@ -257,12 +460,12 @@ describe('hosted form and chat announcements', () => {
         ]}
       />,
     );
-    expect(html.match(/<span class="studio-sr-only">You: <\/span>/g)).toHaveLength(1);
-    expect(html.match(/<span class="studio-sr-only">Acme: <\/span>/g)).toHaveLength(2);
+    expect(html.match(/<span class="w5b-visually-hidden">You: <\/span>/g)).toHaveLength(1);
+    expect(html.match(/<span class="w5b-visually-hidden">Acme: <\/span>/g)).toHaveLength(2);
     const unbranded = renderToStaticMarkup(<HostedChatRunner token="tok_abcdefgh" initialLoad={{ status: 'ready', meta: normalizeChatMeta({ title: 'Help' }) as PublicChatMeta }} />);
-    expect(unbranded).toContain('<span class="studio-sr-only">Assistant: </span>');
+    expect(unbranded).toContain('<span class="w5b-visually-hidden">Assistant: </span>');
     const css = readFileSync(fileURLToPath(new URL('../../studio.css', import.meta.url)), 'utf8');
-    expect(css).toMatch(/\.studio-sr-only\s*\{/);
+    expect(css).toMatch(/\.w5b-visually-hidden\s*\{/);
   });
 });
 
@@ -306,5 +509,58 @@ describe('Connect binding dialog focus trap', () => {
     release();
     expect(listeners.has('keydown')).toBe(false);
     expect(trigger.focus).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('customer retry, focus and expiry handling', () => {
+  const meta = normalizeFormMeta({ title: 'Back in stock', fields: [{ name: 'email', label: 'Email', type: 'email', required: true }] }) as PublicFormMeta;
+
+  it('maps 429, 503, 502 and network failures to a retry state and 404 to unavailable', async () => {
+    const respond = (status: number) => createWave5bClient({ fetch: (async () => new Response('{}', { status })) as typeof fetch });
+    for (const status of [429, 503, 502]) {
+      expect(await respond(status).loadPublicForm('tok_abcdefgh'), String(status)).toEqual({ status: 'retry' });
+      expect(await respond(status).loadPublicChat('tok_abcdefgh'), String(status)).toEqual({ status: 'retry' });
+    }
+    const offline = createWave5bClient({ fetch: (async () => Promise.reject(new TypeError('offline'))) as typeof fetch });
+    expect(await offline.loadPublicForm('tok_abcdefgh')).toEqual({ status: 'retry' });
+    expect(await respond(404).loadPublicForm('tok_abcdefgh')).toEqual({ status: 'unavailable' });
+  });
+
+  it('shows Please try again with a Try again button instead of the expired message', () => {
+    for (const html of [
+      renderToStaticMarkup(<HostedFormRunner token="tok_abcdefgh" initialLoad={{ status: 'retry' }} />),
+      renderToStaticMarkup(<HostedChatRunner token="tok_abcdefgh" initialLoad={{ status: 'retry' }} />),
+    ]) {
+      expect(html).toContain(RETRY_MESSAGE);
+      expect(html).toMatch(/<button type="button"[^>]*>Try again<\/button>/);
+      expect(html).not.toContain('unavailable or has expired');
+    }
+  });
+
+  it('says the form is no longer available when the link expires mid-fill', async () => {
+    const api = { submitPublicForm: vi.fn(async () => Promise.reject(new Wave5bApiError('That item could not be found.', 404))) };
+    const outcome = await submitFormFlow(api, 'tok_abcdefgh', meta.fields, { email: 'ada@example.com' }, 'sub-1');
+    expect(outcome).toEqual({ ok: false, fieldErrors: {}, message: FORM_EXPIRED_MESSAGE });
+  });
+
+  it('moves focus to the first invalid field or to the error message', () => {
+    const root = fileURLToPath(new URL('../../', import.meta.url));
+    const source = readFileSync(`${root}components/HostedFormRunner.tsx`, 'utf8');
+    expect(source).toContain('meta.fields.find(field => outcome.fieldErrors[field.name])');
+    expect(source).toContain('document.getElementById(`w5b-form-${focusTarget.field}`)?.focus()');
+    expect(source).toContain('failureRef.current?.focus()');
+    expect(source).toMatch(/className="w5b-error" role="alert" tabIndex=\{-1\} ref=\{failureRef\}/);
+  });
+
+  it('visually hides speaker names with a class defined outside the Studio frame', () => {
+    const chatMeta = normalizeChatMeta({ title: 'Support', welcomeMessage: 'Hi', brandName: 'Acme' }) as PublicChatMeta;
+    const html = renderToStaticMarkup(
+      <HostedChatRunner token="tok_abcdefgh" initialLoad={{ status: 'ready', meta: chatMeta }} initialMessages={[{ id: 1, role: 'user', text: 'Hello' }]} />,
+    );
+    expect(html).not.toContain('studio-sr-only');
+    expect(html).toMatch(/<span class="w5b-visually-hidden">You: <\/span>/);
+    const root = fileURLToPath(new URL('../../', import.meta.url));
+    const studioCss = readFileSync(`${root}studio.css`, 'utf8');
+    expect(studioCss).toMatch(/^\.w5b-visually-hidden \{\n  position: absolute;/m);
   });
 });

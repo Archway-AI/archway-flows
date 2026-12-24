@@ -1,4 +1,4 @@
-import { readServerFrameContext } from '../../lib/server-frame';
+import { readServerFrameContext } from '../../../lib/server-frame';
 
 export const dynamic = 'force-dynamic';
 

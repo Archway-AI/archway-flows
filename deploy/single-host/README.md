@@ -106,14 +106,22 @@ Customers can open hosted forms and chats without signing in. Only these Studio 
 - `/forms/*`
 - `/chat/*`
 - `/api/public/*`
+- `/_next/static/*` (the page scripts and styles; without them a hosted page stays on "Loading")
 
 When you expose them through a reverse proxy:
 
-- Keep reverse-proxy auth or Console sign-in on `/api/flows/*`, `/settings`, and every editor and run route (`/`, `/flows/*`, `/runs/*`, `/templates/*`, `/app-steps/*`, `/extensions/*`). Route only the three public paths around that auth.
-- Tell Studio where the real client IP comes from, so per-visitor rate limits cannot be spoofed. Set one of these in `studio.env`:
-  - `ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER`: a single header your edge always overwrites. Allowed values are `cf-connecting-ip`, `do-connecting-ip`, `true-client-ip`, and `x-real-ip`. Studio reads only that header.
-  - `ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS`: the number of trusted proxies that append to `X-Forwarded-For` (default `1`). Studio counts that many entries from the right and ignores anything the caller put further left. It also ignores `X-Real-IP`.
-- Studio forwards only the resolved client IP to the API. Requests with no trusted IP share one `direct` rate-limit bucket.
+- Use Console sign-in on any public host. Set the `ARCHWAY_CONSOLE_*` keys in `studio.env` and leave `ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY` unset, so Studio never attaches `ARCHWAY_FLOWS_TOKEN` to a visitor's request. Single-tenant proxying is only for hosts reachable on loopback or a private network.
+- Keep Console sign-in or reverse-proxy auth on `/api/flows/*`, `/settings`, and every editor and run route (`/`, `/flows/*`, `/runs/*`, `/templates/*`, `/app-steps/*`, `/extensions/*`). Route only the four public paths above around that auth.
+- Set `ARCHWAY_FLOWS_STUDIO_ALLOWED_HOSTS` in `studio.env` to the exact public `host[:port]` (comma-separated for several). Studio refuses every POST from a host that is not loopback and not listed, so hosted forms and chat answer `403` without it.
+- Tell Studio where the real client IP comes from, so per-visitor rate limits cannot be spoofed. In production `/api/public/*` answers `503` until exactly one of these is set in `studio.env` to a valid value. An unknown header name or an out-of-range hop count also gives `503`.
+  - `ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER`: a single header your edge always overwrites with the connecting address. Allowed values are `cf-connecting-ip`, `do-connecting-ip`, `true-client-ip`, and `x-real-ip`. Studio reads only that header. Common choices:
+    - Cloudflare: `cf-connecting-ip`.
+    - DigitalOcean App Platform: `do-connecting-ip`.
+    - Nginx (`proxy_set_header X-Real-IP $remote_addr;`) or Caddy (`header_up X-Real-IP {remote_host}`): `x-real-ip`.
+    - Any other edge: check its own documentation that it overwrites, not appends to, the header you name.
+  - `ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS`: the number of trusted proxies that append to `X-Forwarded-For`, from `1` to `16`. Studio takes the entry that many places from the right and ignores anything the caller put further left. A list shorter than the hop count gives no client address. It also ignores `X-Real-IP`.
+- Studio counts an IPv6 visitor by its `/64` prefix and reads `::ffff:` addresses as IPv4. It forwards only the resolved client IP to the API. Requests with no trusted IP share one `direct` rate-limit bucket.
+- Studio stops reading a request body after 10 seconds and answers `408`.
 
 ## Scaling Workers on One Host
 
