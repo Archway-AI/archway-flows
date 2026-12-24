@@ -139,6 +139,8 @@ test('the flow and run lists say what started a run, how the last one ended and 
 
     const ids = async (query: string) => (await read(`/v1/runs?${query}`)).runs.map(item => item.id);
     assert.deepEqual(await ids('status=waiting_approval'), waiting, 'newest first');
+    const running = await ids('status=pending%2Cqueued%2Crunning%2Cwaiting');
+    assert.deepEqual(running.filter(item => waiting.some(waits => waits === item)), [], 'a run that waits for approval is not listed as running too');
     assert.deepEqual(await ids('status=failed%2Ctimed_out%2Cstart_failed&flow=stopped'), [id('late'), id('unstarted')]);
     assert.deepEqual(await ids('status=failed%2Cwaiting_approval&flow=parallel'), [id('parallel-waits')]);
     assert.deepEqual(await ids('status=failed&limit=1'), [id('newer')], 'a filtered list reaches past the newest runs of any result');
