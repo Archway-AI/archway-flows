@@ -387,7 +387,9 @@ impl<W: State> Execution<'_, W> {
                 .execute_activity(FlowActivities::http_request, request, options)
                 .await
         };
-        result.map(Output::out).map_err(|e| step.activity_error(e))
+        result
+            .map(Output::out)
+            .map_err(|e| step.activity_error(self.ctx, e))
     }
 }
 

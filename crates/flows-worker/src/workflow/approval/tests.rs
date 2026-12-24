@@ -300,3 +300,543 @@ fn cli_and_agent_consume_only_matching_approvals_and_share_replay_protection() {
         Some("WARRANT_ALREADY_CONSUMED")
     );
 }
+
+fn loop_pin(step: &str, tool: &str, schema_hash: &str) -> PendingWarrant {
+    PendingWarrant {
+        tool: tool.into(),
+        reference: serde_json::from_value(json!({"$expr":format!("steps.{step}.output.warrant")}))
+            .unwrap(),
+        schema_hash: schema_hash.into(),
+    }
+}
+
+fn loop_run(approvals: &[(&str, Value)]) -> (FlowRun, Value) {
+    let valid = &crate::ledger::conformance_vectors()["warrants"]["valid"];
+    let claims = &valid["claims"];
+    let mut run = FlowRun::default();
+    let mut steps = serde_json::Map::new();
+    for (step, input) in approvals {
+        let mut input = input.clone();
+        let binding = Binding::resolve(&mut input, &Config::new(), &Value::Null, "org_01").unwrap();
+        let approved = normalize(
+            valid["expectedToken"].clone(),
+            "org_01",
+            claims["actionId"].as_str().unwrap(),
+            claims["payloadSha256"].as_str().unwrap(),
+            binding,
+            "standard",
+        )
+        .unwrap();
+        run.approvals.insert((*step).into(), approved);
+        steps.insert((*step).into(), json!({"output":{"warrant":claims}}));
+    }
+    (run, json!({"steps":steps}))
+}
+
+#[test]
+fn agent_loop_warrants_bind_tool_schema_hash_and_exact_arguments() {
+    let claims = &crate::ledger::conformance_vectors()["warrants"]["valid"]["claims"];
+    let pin = format!("sha256:{}", "a".repeat(64));
+    let bound = json!({"governedTool":"orders.refund","governedSchemaHash":pin,
+        "governedArgs":{"orderId":"ord_1","amountCents":500}});
+
+    let (mut run, data) = loop_run(&[("review", bound)]);
+    for (tool, hash) in [
+        ("orders.cancel", pin.as_str()),
+        ("orders.refund", "sha256:other"),
+    ] {
+        assert_eq!(
+            run.consume_for_agent_loop(&[loop_pin("review", tool, hash)], &data, "org_01")
+                .err(),
+            Some(MISMATCH)
+        );
+    }
+    let refund = [loop_pin("review", "orders.refund", &pin)];
+    assert_eq!(
+        run.consume_for_agent_loop(&refund, &data, "other").err(),
+        Some("WARRANT_ORG_MISMATCH")
+    );
+    let literal = PendingWarrant {
+        tool: "orders.refund".into(),
+        reference: serde_json::from_value(json!("steps.review.output.warrant")).unwrap(),
+        schema_hash: pin.clone(),
+    };
+    assert_eq!(
+        run.consume_for_agent_loop(&[literal], &data, "org_01")
+            .err(),
+        Some("WARRANT_INVALID")
+    );
+    assert_eq!(
+        run.consume_for_agent_loop(
+            &[loop_pin("missing", "orders.refund", &pin)],
+            &json!({"steps":{"missing":{"output":{"warrant":claims}}}}),
+            "org_01"
+        )
+        .err(),
+        Some("WARRANT_INVALID")
+    );
+    assert!(run.consumed_approvals.is_empty());
+    let mut consumed = run
+        .consume_for_agent_loop(&refund, &data, "org_01")
+        .unwrap();
+    assert_eq!(consumed.len(), 1);
+    let (payload, compensation) = consumed.remove(0);
+    let canonical = canonicalize_json(&json!({"amountCents":500,"orderId":"ord_1"})).unwrap();
+    assert_eq!(
+        payload.args_sha256,
+        format!(
+            "sha256:{}",
+            hex::encode(Sha256::digest(canonical.as_bytes()))
+        )
+    );
+    assert_eq!(payload.tool, "orders.refund");
+    assert_eq!(payload.schema_hash, pin);
+    assert_eq!(payload.action_id, claims["actionId"]);
+    assert_eq!(payload.expires_at, claims["expiresAt"]);
+    assert_eq!(compensation.action_id, claims["actionId"]);
+    assert_eq!(
+        run.consume_for_agent_loop(&refund, &data, "org_01").err(),
+        Some("WARRANT_ALREADY_CONSUMED")
+    );
+
+    let (mut unbound, data) = loop_run(&[(
+        "review",
+        json!({"governedTool":"orders.refund","governedSchemaHash":pin}),
+    )]);
+    assert_eq!(
+        unbound
+            .consume_for_agent_loop(&refund, &data, "org_01")
+            .err(),
+        Some(MISMATCH)
+    );
+}
+
+#[test]
+fn agent_loop_warrants_are_consumed_all_or_nothing() {
+    let pin = format!("sha256:{}", "a".repeat(64));
+    let bound = |tool: &str| json!({"governedTool":tool,"governedSchemaHash":pin,"governedArgs":{"orderId":"ord_1"}});
+    let (mut run, data) = loop_run(&[
+        ("review", bound("orders.refund")),
+        ("audit", bound("orders.cancel")),
+    ]);
+    let refund = || loop_pin("review", "orders.refund", &pin);
+    let cancel = || loop_pin("audit", "orders.cancel", &pin);
+
+    assert_eq!(
+        run.consume_for_agent_loop(
+            &[refund(), loop_pin("audit", "orders.cancel", "sha256:other")],
+            &data,
+            "org_01"
+        )
+        .err(),
+        Some(MISMATCH)
+    );
+    assert!(run.consumed_approvals.is_empty());
+    assert_eq!(
+        run.consume_for_agent_loop(&[refund(), refund()], &data, "org_01")
+            .err(),
+        Some("WARRANT_ALREADY_CONSUMED")
+    );
+    assert!(run.consumed_approvals.is_empty());
+
+    run.consumed_approvals.insert("audit".into());
+    assert_eq!(
+        run.consume_for_agent_loop(&[refund(), cancel()], &data, "org_01")
+            .err(),
+        Some("WARRANT_ALREADY_CONSUMED")
+    );
+    assert!(!run.consumed_approvals.contains("review"));
+    run.consumed_approvals.clear();
+
+    let consumed = run
+        .consume_for_agent_loop(&[refund(), cancel()], &data, "org_01")
+        .unwrap();
+    assert_eq!(
+        consumed
+            .iter()
+            .map(|(payload, _)| payload.tool.as_str())
+            .collect::<Vec<_>>(),
+        ["orders.refund", "orders.cancel"]
+    );
+    assert_eq!(
+        run.consumed_approvals.iter().collect::<Vec<_>>(),
+        ["audit", "review"]
+    );
+}
+
+#[test]
+fn a_validated_warranted_loop_definition_consumes_its_upstream_approval() {
+    let pin = format!("sha256:{}", "a".repeat(64));
+    let definition = json!({
+        "schema":"archway.flows.definition.v1","title":"Triage","slug":"triage",
+        "tenant":{"connectProfileSlug":"shop_a"},"trigger":{"type":"manual","id":"start"},
+        "nodes":[
+            {"id":"triage","type":"agent_loop","instructions":"Triage the ticket.",
+                "allowedTools":["tickets.lookup","orders.refund"],"maxTurns":6,"maxTokens":8000,
+                "timeoutMs":120000,"mutationPolicy":"warrant_required",
+                "sideEffects":"non_idempotent",
+                "idempotencyKey":{"$expr":"steps.review.output.warrant.actionId"},
+                "warrants":{"orders.refund":{
+                    "warrantRef":{"$expr":"steps.review.output.warrant"},"schemaHash":pin}}},
+            {"id":"review","type":"approval","ledgerAction":"commerce.order.refund",
+                "governedTool":"orders.refund","governedSchemaHash":pin,
+                "governedArgs":{"orderId":{"$expr":"trigger.order_id"},"amountCents":500},
+                "risk":"high","target":{"$expr":"concat('order:', trigger.order_id)"},
+                "subject":{"$expr":"trigger.user_id"},"expiresInSec":3600,
+                "input":{"orderId":{"$expr":"trigger.order_id"}}}
+        ],
+        "edges":[{"from":"start","port":"out","to":"review"},
+            {"from":"review","port":"approved","to":"triage"}]
+    });
+    let report = flows_kernel::validate_flow_value(&definition);
+    assert!(report.valid && report.errors.is_empty(), "{report:?}");
+
+    let flow: flows_kernel::ir::FlowDefinitionV1 = serde_json::from_value(definition).unwrap();
+    let NodeKind::Approval { input, extra, .. } = &flow.nodes[1].kind else {
+        panic!("expected the approval node");
+    };
+    let NodeKind::AgentLoop(config) = &flow.nodes[0].kind else {
+        panic!("expected the agent_loop node");
+    };
+    let valid = &crate::ledger::conformance_vectors()["warrants"]["valid"];
+    let claims = &valid["claims"];
+    let trigger = json!({"trigger":{"order_id":"ord_1","user_id":"user_1"}});
+    let mut approval_input = template(input.as_ref().unwrap(), &trigger).unwrap();
+    let binding = Binding::resolve(&mut approval_input, extra, &trigger, "org_01").unwrap();
+    let approved = normalize(
+        valid["expectedToken"].clone(),
+        "org_01",
+        claims["actionId"].as_str().unwrap(),
+        claims["payloadSha256"].as_str().unwrap(),
+        binding,
+        "high",
+    )
+    .unwrap();
+    let mut run = FlowRun::default();
+    run.approvals.insert("review".into(), approved);
+    let data = json!({"trigger":trigger["trigger"],
+        "steps":{"review":{"output":{"decision":"approved","warrant":claims}}}});
+
+    let declared = &config["warrants"]["orders.refund"];
+    let pins = [PendingWarrant {
+        tool: "orders.refund".into(),
+        reference: serde_json::from_value(declared["warrantRef"].clone()).unwrap(),
+        schema_hash: declared["schemaHash"].as_str().unwrap().into(),
+    }];
+    let consumed = run.consume_for_agent_loop(&pins, &data, "org_01").unwrap();
+    let canonical = canonicalize_json(&json!({"orderId":"ord_1","amountCents":500})).unwrap();
+    assert_eq!(
+        consumed[0].0.args_sha256,
+        format!(
+            "sha256:{}",
+            hex::encode(Sha256::digest(canonical.as_bytes()))
+        )
+    );
+    assert!(run.consumed_approvals.contains("review"));
+}
+
+fn governed_loop(strategy: &str) -> NodeSpec {
+    serde_json::from_value(json!({
+        "id":"triage","type":"agent_loop","instructions":"Triage the ticket.",
+        "allowedTools":["tickets.lookup","orders.refund"],"maxTurns":4,"maxTokens":4096,
+        "timeoutMs":60000,"mutationPolicy":"warrant_required","sideEffects":"non_idempotent",
+        "idempotencyKey":{"$expr":"trigger.event_id"},
+        "warrants":{"orders.refund":{"warrantRef":{"$expr":"steps.review.output.warrant"},
+            "schemaHash":format!("sha256:{}", "a".repeat(64))}},
+        "onError":{"strategy":strategy}
+    }))
+    .unwrap()
+}
+
+#[test]
+fn rejected_warrant_resolution_never_recovers_through_on_error() {
+    use super::super::graph::recovery_port;
+    let pin = format!("sha256:{}", "a".repeat(64));
+    let bound = json!({"governedTool":"orders.refund","governedSchemaHash":pin,
+        "governedArgs":{"orderId":"ord_1","amountCents":500}});
+    for (strategy, port) in [("continue", "out"), ("route", "error")] {
+        let node = governed_loop(strategy);
+        assert_eq!(
+            recovery_port(&node, "AGENT_TOOL_ERROR", || true),
+            Some(port),
+            "{strategy}"
+        );
+
+        let (mut run, data) = loop_run(&[("review", bound.clone())]);
+        let mismatched = run
+            .consume_for_agent_loop(
+                &[loop_pin("review", "orders.refund", "sha256:other")],
+                &data,
+                "org_01",
+            )
+            .err()
+            .unwrap();
+        assert_eq!(mismatched, "WARRANT_BINDING_MISMATCH");
+        assert_eq!(
+            recovery_port(&node, mismatched, || true),
+            None,
+            "{strategy}"
+        );
+
+        let refund = [loop_pin("review", "orders.refund", &pin)];
+        run.consume_for_agent_loop(&refund, &data, "org_01")
+            .unwrap();
+        let consumed = run
+            .consume_for_agent_loop(&refund, &data, "org_01")
+            .err()
+            .unwrap();
+        assert_eq!(consumed, "WARRANT_ALREADY_CONSUMED");
+        assert_eq!(recovery_port(&node, consumed, || true), None, "{strategy}");
+
+        let foreign = run
+            .consume_for_agent_loop(&refund, &data, "other")
+            .err()
+            .unwrap();
+        assert_eq!(foreign, "WARRANT_ORG_MISMATCH");
+        assert_eq!(recovery_port(&node, foreign, || true), None, "{strategy}");
+
+        let unknown = run
+            .consume_for_agent_loop(
+                &[loop_pin("missing", "orders.refund", &pin)],
+                &data,
+                "org_01",
+            )
+            .err()
+            .unwrap();
+        assert_eq!(unknown, "WARRANT_INVALID");
+        assert_eq!(recovery_port(&node, unknown, || true), None, "{strategy}");
+
+        for code in [
+            "WARRANT_BINDING_MISMATCH",
+            "WARRANT_INVALID",
+            "WARRANT_ORG_MISMATCH",
+            "WARRANT_ALREADY_CONSUMED",
+            "WARRANT_EXPIRED",
+            "APPROVAL_NOT_FOUND",
+            "ACTION_MISMATCH",
+        ] {
+            assert_eq!(
+                recovery_port(&node, code, || true),
+                None,
+                "{strategy} {code}"
+            );
+        }
+    }
+}
+
+fn loop_item_data(index: Value) -> Value {
+    json!({"trigger":{"order_id":"ord_1"},"loop":{"item":{"id":"x"},"index":index}})
+}
+
+#[test]
+fn loop_item_scope_is_read_only_from_a_non_negative_loop_index() {
+    assert_eq!(loop_item(&loop_item_data(json!(0))), Some(0));
+    assert_eq!(loop_item(&loop_item_data(json!(7))), Some(7));
+    for index in [json!(-1), json!(1.5), json!("1"), json!(null), json!([1])] {
+        assert_eq!(loop_item(&loop_item_data(index.clone())), None, "{index}");
+    }
+    assert_eq!(loop_item(&json!({"trigger":{"loop":{"index":3}}})), None);
+    assert_eq!(loop_item(&json!({"loop":{"item":1}})), None);
+    assert_eq!(APPROVAL_LOOP_ITEM_KEY_V1_PATCH, "approval-loop-item-key-v1");
+}
+
+fn proposal(loop_item: Option<u64>) -> Proposal {
+    Proposal {
+        org_id: "org_01".into(),
+        node_id: "review".into(),
+        spec: json!({}),
+        loop_item,
+    }
+}
+
+#[test]
+fn proposal_keys_stay_legacy_outside_loops_and_separate_loop_items() {
+    assert_eq!(proposal(None).key("wf"), "wf:review");
+    assert_eq!(proposal(Some(0)).key("wf"), "wf:review:item:0");
+    assert_eq!(proposal(Some(1)).key("wf"), "wf:review:item:1");
+    assert_eq!(
+        json!(proposal(None)),
+        json!({"org_id":"org_01","node_id":"review","spec":{}})
+    );
+    assert_eq!(json!(proposal(Some(4)))["loop_item"], 4);
+    let legacy: Proposal =
+        serde_json::from_value(json!({"org_id":"org_01","node_id":"review","spec":{}})).unwrap();
+    assert_eq!(legacy.loop_item, None);
+    assert_eq!(legacy.key("wf"), "wf:review");
+
+    let outer_child = |outer: usize| format!("wf:outer:{outer}:batch:0");
+    let nested: BTreeSet<String> = (0..2)
+        .flat_map(|outer| (0..2).map(move |inner| (outer, inner)))
+        .map(|(outer, inner)| proposal(Some(inner)).key(&outer_child(outer)))
+        .collect();
+    assert_eq!(nested.len(), 4);
+}
+
+struct ItemLedger {
+    proposals: std::collections::BTreeMap<String, String>,
+}
+
+impl ItemLedger {
+    fn propose(&mut self, key: String) -> String {
+        let next = format!("act_{}", self.proposals.len());
+        self.proposals.entry(key).or_insert(next).clone()
+    }
+}
+
+fn run_loop_items(scoped: bool) -> (Vec<StepResult<String>>, ItemLedger) {
+    let valid = &crate::ledger::conformance_vectors()["warrants"]["valid"];
+    let claims = &valid["claims"];
+    let pin = format!("sha256:{}", "a".repeat(64));
+    let node = governed_loop("fail");
+    let NodeKind::AgentLoop(config) = &node.kind else {
+        panic!("expected the agent_loop node");
+    };
+    let declared = &config["warrants"]["orders.refund"];
+    let mut ledger = ItemLedger {
+        proposals: Default::default(),
+    };
+    let mut run = FlowRun::default();
+    let mut outcomes = Vec::new();
+    for index in 0..2u64 {
+        let mut data = loop_item_data(json!(index));
+        let item = loop_item(&data).filter(|_| scoped);
+        let action_id = ledger.propose(proposal(item).key("wf:each:batch:0"));
+        let outcome = (|| {
+            run.inboxes.entry("review".into()).or_default().phase =
+                Phase::Proposing(VecDeque::new());
+            if run.already_decided(&action_id) {
+                return Err("WARRANT_ALREADY_CONSUMED");
+            }
+            let inbox = run.inboxes.entry("review".into()).or_default();
+            inbox.wait_for(&action_id);
+            inbox.receive("org_01", signal(&action_id, "org_01"));
+            assert!(inbox.ready());
+            let decided = inbox.take().ok_or("ACTION_MISMATCH")?;
+            inbox.finish(&decided.action_id);
+            let mut input = json!({"governedTool":"orders.refund","governedSchemaHash":pin,
+                "governedArgs":{"orderId":"ord_1","amountCents":500 + index}});
+            let binding = Binding::resolve(&mut input, &Config::new(), &Value::Null, "org_01")?;
+            let approved = normalize(
+                valid["expectedToken"].clone(),
+                "org_01",
+                claims["actionId"].as_str().unwrap(),
+                claims["payloadSha256"].as_str().unwrap(),
+                binding,
+                "high",
+            )?;
+            run.approvals.insert("review".into(), approved);
+            data["steps"]["review"] = json!({"output":{"decision":"approved","warrant":claims}});
+            let pins = [PendingWarrant {
+                tool: "orders.refund".into(),
+                reference: serde_json::from_value(declared["warrantRef"].clone()).unwrap(),
+                schema_hash: declared["schemaHash"].as_str().unwrap().into(),
+            }];
+            let consumed = run.consume_for_agent_loop(&pins, &data, "org_01")?;
+            assert_eq!(consumed.len(), 1);
+            let expected = canonicalize_json(&json!({"orderId":"ord_1","amountCents":500 + index}))
+                .map_err(|_| MISMATCH)?;
+            assert_eq!(
+                consumed[0].0.args_sha256,
+                format!(
+                    "sha256:{}",
+                    hex::encode(Sha256::digest(expected.as_bytes()))
+                )
+            );
+            Ok(action_id.clone())
+        })();
+        outcomes.push(outcome);
+        run.finish_loop_item();
+    }
+    (outcomes, ledger)
+}
+
+#[test]
+fn a_two_item_loop_gets_a_distinct_proposal_approval_and_warrant_per_item() {
+    let (outcomes, ledger) = run_loop_items(true);
+    assert_eq!(outcomes, [Ok("act_0".to_owned()), Ok("act_1".to_owned())]);
+    assert_eq!(
+        ledger.proposals.keys().collect::<Vec<_>>(),
+        [
+            "wf:each:batch:0:review:item:0",
+            "wf:each:batch:0:review:item:1"
+        ]
+    );
+
+    let (legacy, ledger) = run_loop_items(false);
+    assert_eq!(
+        legacy,
+        [Ok("act_0".to_owned()), Err("WARRANT_ALREADY_CONSUMED")]
+    );
+    assert_eq!(
+        ledger.proposals.keys().collect::<Vec<_>>(),
+        ["wf:each:batch:0:review"]
+    );
+}
+
+#[test]
+fn finishing_a_loop_item_releases_its_approvals_but_keeps_decided_actions() {
+    let pin = format!("sha256:{}", "a".repeat(64));
+    let bound = json!({"governedTool":"orders.refund","governedSchemaHash":pin,
+        "governedArgs":{"orderId":"ord_1","amountCents":500}});
+    let (mut run, data) = loop_run(&[("review", bound)]);
+    let refund = [loop_pin("review", "orders.refund", &pin)];
+    run.consume_for_agent_loop(&refund, &data, "org_01")
+        .unwrap();
+    run.inboxes
+        .entry("review".into())
+        .or_default()
+        .finish("act_0");
+    run.finish_loop_item();
+    assert!(run.approvals.is_empty() && run.consumed_approvals.is_empty());
+    assert!(run.already_decided("act_0"));
+    assert!(!run.already_decided("act_1"));
+    assert_eq!(
+        run.consume_for_agent_loop(&refund, &data, "org_01").err(),
+        Some("WARRANT_INVALID")
+    );
+}
+
+#[test]
+fn an_oversized_resolved_warrant_rejects_without_consuming_the_approval() {
+    use super::super::agent_loop::bind_warrants;
+    let pin = format!("sha256:{}", "a".repeat(64));
+    let huge = "h".repeat(1_100_000);
+    let bound = |schema_hash: &str| {
+        json!({"governedTool":"orders.refund","governedSchemaHash":schema_hash,
+            "governedArgs":{"orderId":"ord_1","amountCents":500}})
+    };
+    let request = || -> crate::activities::AgentRunRequest {
+        serde_json::from_value(json!({
+            "mode":"agent_loop","orgId":"org_01","connectProfileSlug":"primary",
+            "instructions":"triage","allowedTools":["orders.refund"],"maxTurns":4,
+            "maxTokens":4096,"timeoutMs":60000,"mutationPolicy":"warrant_required"
+        }))
+        .unwrap()
+    };
+
+    let (mut run, data) = loop_run(&[("review", bound(&huge))]);
+    let mut oversized = request();
+    assert_eq!(
+        bind_warrants(
+            &mut run,
+            &mut oversized,
+            vec![loop_pin("review", "orders.refund", &huge)],
+            &data
+        )
+        .err(),
+        Some("PAYLOAD_TOO_LARGE")
+    );
+    assert!(run.consumed_approvals.is_empty());
+
+    let (mut run, data) = loop_run(&[("review", bound(&pin))]);
+    let mut fitting = request();
+    let ledger = bind_warrants(
+        &mut run,
+        &mut fitting,
+        vec![loop_pin("review", "orders.refund", &pin)],
+        &data,
+    )
+    .unwrap();
+    assert_eq!(ledger.len(), 1);
+    assert!(run.consumed_approvals.contains("review"));
+}

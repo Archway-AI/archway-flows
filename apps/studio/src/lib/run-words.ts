@@ -54,6 +54,7 @@ const STARTS: Record<string, string> = {
   poll: 'A regular check for new items',
   form: 'A form was sent',
   chat: 'A chat message',
+  email: 'An email',
   mcp_tool: 'Started by an assistant',
   subflow: 'Started by another automation',
 };
