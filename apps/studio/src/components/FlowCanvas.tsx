@@ -54,7 +54,7 @@ import {
   type StudioGraphNode,
 } from '../lib/graph';
 import { computeElapsedLabels } from '../lib/elapsed-time';
-import type { NumbersState } from '../lib/flow-analytics';
+import { NUMBERS_AFTER_PUBLISH_MESSAGE, type NumbersState } from '../lib/flow-analytics';
 import type { RunStepDiffKind } from '../lib/run-diff';
 import { buildCanvasPathView } from '../lib/test-path';
 import type {
@@ -407,7 +407,10 @@ export function resolvePanelReveal(input: {
 
 export const MINIMAP_ZOOM_THRESHOLD = 0.5;
 
-export function needsMinimap(fitZoom: number): boolean {
+export const PHONE_MAX_WIDTH = 767;
+
+export function needsMinimap(fitZoom: number, viewportWidth?: number): boolean {
+  if (viewportWidth !== undefined && viewportWidth <= PHONE_MAX_WIDTH) return false;
   return Number.isFinite(fitZoom) && fitZoom < MINIMAP_ZOOM_THRESHOLD;
 }
 
@@ -422,6 +425,7 @@ function CanvasControls({
   direction,
   onSwitchDirection,
   numbersOn,
+  numbersHint,
   onToggleNumbers,
 }: {
   onFit: () => void;
@@ -429,6 +433,7 @@ function CanvasControls({
   direction: FlowDirection;
   onSwitchDirection?: ((direction: FlowDirection) => void) | undefined;
   numbersOn?: boolean | undefined;
+  numbersHint?: string | undefined;
   onToggleNumbers?: (() => void) | undefined;
 }) {
   const { zoomIn, zoomOut, zoomTo } = useReactFlow();
@@ -477,6 +482,7 @@ function CanvasControls({
             type="button"
             className={`studio-canvas-control studio-numbers-button${numbersOn ? ' is-active' : ''}`}
             aria-pressed={numbersOn}
+            title={numbersHint}
             onClick={onToggleNumbers}
           >
             Numbers
@@ -663,8 +669,9 @@ function CanvasInner({
 
   useEffect(() => {
     const outgoingNodeIds = new Set(converted.edges.map(edge => edge.source));
-    setNodes(
-      converted.nodes.map(node => {
+    setNodes(previous => {
+      const measuredById = new Map(previous.map(entry => [entry.id, entry.measured]));
+      return converted.nodes.map(node => {
         const findings = validation.findingsByNode.get(node.id) ?? [];
         const decoration = node.data.kind === 'note' ? { step: undefined, pathState: undefined } : pathView.nodeDecoration(node.id);
         const step = decoration.step;
@@ -684,6 +691,7 @@ function CanvasInner({
                 diffKind: diffByNode?.get(node.id),
                 pinned: isPinned,
                 runMode: node.data.definition.runMode,
+                nodeType: typeof node.data.definition.type === 'string' ? node.data.definition.type : undefined,
               });
         const ariaLabel =
           node.data.kind === 'note'
@@ -697,8 +705,10 @@ function CanvasInner({
                   receiptId: step?.receiptId,
                 }),
               );
+        const measured = measuredById.get(node.id);
         return {
           ...node,
+          ...(measured ? { measured } : {}),
           ...(ariaLabel ? { ariaLabel } : {}),
           selected: selectedNodeId === node.id,
           data: {
@@ -718,8 +728,8 @@ function CanvasInner({
             onOpenStart: handleOpenStart,
           },
         };
-      }),
-    );
+      });
+    });
     setEdges(previous => {
       const selectedEdgeIds = new Set(previous.filter(edge => edge.selected).map(edge => edge.id));
       return converted.edges.map(edge => {
@@ -1005,7 +1015,10 @@ function CanvasInner({
     if (canvasSize.width <= 0 || canvasSize.height <= 0 || nodes.length === 0) return false;
     const bounds = getNodesBounds(nodes);
     if (bounds.width <= 0 || bounds.height <= 0) return false;
-    return needsMinimap(getViewportForBounds(bounds, canvasSize.width, canvasSize.height, CANVAS_MIN_ZOOM, 1, FIT_PADDING_RATIO).zoom);
+    return needsMinimap(
+      getViewportForBounds(bounds, canvasSize.width, canvasSize.height, CANVAS_MIN_ZOOM, 1, FIT_PADDING_RATIO).zoom,
+      typeof window === 'undefined' ? undefined : window.innerWidth,
+    );
   }, [nodes, canvasSize]);
 
   function handleConnect(connection: Connection) {
@@ -1118,7 +1131,7 @@ function CanvasInner({
           />
         )}
       </ReactFlow>
-      <CanvasControls onFit={() => fitFlow({ animate: true, withToast: toastCurrent })} onAddStep={editable ? onAddStep : undefined} direction={direction} onSwitchDirection={editable ? switchDirection : undefined} numbersOn={numbers ? numbers.status !== 'off' : undefined} onToggleNumbers={numbers ? onToggleNumbers : undefined} />
+      <CanvasControls onFit={() => fitFlow({ animate: true, withToast: toastCurrent })} onAddStep={editable ? onAddStep : undefined} direction={direction} onSwitchDirection={editable ? switchDirection : undefined} numbersOn={numbers ? numbers.status !== 'off' && numbers.status !== 'none' : undefined} numbersHint={numbers?.status === 'none' ? NUMBERS_AFTER_PUBLISH_MESSAGE : undefined} onToggleNumbers={numbers ? onToggleNumbers : undefined} />
       {overlay}
     </div>
   );

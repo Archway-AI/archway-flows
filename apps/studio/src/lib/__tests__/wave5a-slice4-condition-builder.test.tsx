@@ -302,7 +302,7 @@ describe('kernel limits', () => {
   it('allows at most 8 parts in a field path', () => {
     expect(clampPath('a.b.c.d.e.f.g.h').path).toBe('a.b.c.d.e.f.g.h');
     const clamped = clampPath('a.b.c.d.e.f.g.h.i.j');
-    expect(clamped.path).toBe('a.b.c.d.e.f.g.h');
+    expect(clamped.path).toBe('a.b.c.d.e.f.g.h.i.j');
     expect(clamped.notice).toContain('8 parts');
   });
 });
@@ -441,9 +441,11 @@ describe('review fixes: path editing', () => {
   it('reports the path depth notice from the raw input', () => {
     const nine = 'a.b.c.d.e.f.g.h.i';
     const result = clampPath(nine);
-    expect(result.path).toBe('a.b.c.d.e.f.g.h');
+    expect(result.path).toBe(nine);
     expect(result.notice).toBe('A field path has at most 8 parts separated by dots.');
-    expect(clampPath(result.path).notice).toBeNull();
+    expect(clampPath('a.b.c.d.e.f.g.h').notice).toBeNull();
+    expect(clampPath('a.b.c.d.e.f.g.h.').path).toBe('a.b.c.d.e.f.g.h.');
+    expect(clampPath('a.b.c.d.e.f.g.h.i').path).toBe('a.b.c.d.e.f.g.h.i');
   });
 });
 

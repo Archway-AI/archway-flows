@@ -297,7 +297,7 @@ describe('the 44px editor bar', () => {
     expect(canvas).toContain('{Math.round(zoom * 100)}%');
     expect(canvas).toMatch(/>\s*Fit\s*</);
     expect(canvas).toContain('<span>Add step</span>');
-    expect(canvas).toContain('<CanvasControls onFit={() => fitFlow({ animate: true, withToast: toastCurrent })} onAddStep={editable ? onAddStep : undefined} direction={direction} onSwitchDirection={editable ? switchDirection : undefined} numbersOn={numbers ? numbers.status !== \'off\' : undefined} onToggleNumbers={numbers ? onToggleNumbers : undefined} />');
+    expect(canvas).toContain('<CanvasControls onFit={() => fitFlow({ animate: true, withToast: toastCurrent })} onAddStep={editable ? onAddStep : undefined} direction={direction} onSwitchDirection={editable ? switchDirection : undefined} numbersOn={numbers ? numbers.status !== \'off\' && numbers.status !== \'none\' : undefined} numbersHint={numbers?.status === \'none\' ? NUMBERS_AFTER_PUBLISH_MESSAGE : undefined} onToggleNumbers={numbers ? onToggleNumbers : undefined} />');
     const rule = css.slice(css.indexOf('.studio-canvas-controls {'), css.indexOf('}', css.indexOf('.studio-canvas-controls {')));
     expect(rule).toContain('left: 16px;');
     expect(rule).toContain('bottom: 16px;');
@@ -472,7 +472,7 @@ describe('Test results replace the drawer', () => {
     expect(testDataLabel(recent[0]!)).toMatch(/^Test data: your data from /);
     expect(stepStateWord('cancelled')).toBe('Canceled');
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
-    expect(workspace).toContain("void handleDryRun(testData.kind === 'recent' ? { triggerPayload: testData.payload } : undefined);");
+    expect(workspace).toContain("void handleDryRun(testData.kind === 'recent' ? { triggerPayload: testData.payload } : undefined)");
   });
 
   it('has no drawer under the canvas', () => {
@@ -1362,7 +1362,7 @@ describe('review 41 small items', () => {
   it('runs the Test in the run panel with the chosen test data', () => {
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
     expect(workspace).toContain('onRunDrySimulation={() => dryRunHandlerRef.current()}');
-    expect(workspace).toContain("void handleDryRun(testData.kind === 'recent' ? { triggerPayload: testData.payload } : undefined);");
+    expect(workspace).toContain("void handleDryRun(testData.kind === 'recent' ? { triggerPayload: testData.payload } : undefined)");
     const chosen: TestDataChoice = { kind: 'recent', id: '1', label: 'your data', payload: { total: 9 } };
     expect(testDataLabel(chosen)).toBe('Test data: your data');
   });

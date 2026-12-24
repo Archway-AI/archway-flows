@@ -32,8 +32,11 @@ export type OverlapsOutcome =
   | { readonly status: 'ok'; readonly data: OverlapsResult }
   | { readonly status: 'unavailable' };
 
+export const ANALYTICS_TIMEOUT_MS = 10_000;
+
 export interface Wave5aApiOptions {
   readonly client?: FlowsApiClient;
+  readonly timeoutMs?: number;
 }
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
@@ -76,13 +79,28 @@ export async function fetchFlowAnalytics(
   windowDays?: number,
   options?: Wave5aApiOptions,
 ): Promise<AnalyticsResult> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const stalled = new Promise<AnalyticsResult>(resolve => {
+    timer = setTimeout(() => {
+      controller.abort();
+      resolve({ status: 'unavailable' });
+    }, options?.timeoutMs ?? ANALYTICS_TIMEOUT_MS);
+  });
+  const answer = (async (): Promise<AnalyticsResult> => {
+    try {
+      const body = await resolveClient(options).getFlowAnalytics(slug, windowDays, controller.signal);
+      const parsed = parseAnalytics(body);
+      return parsed ? { status: 'ok', data: parsed } : { status: 'unavailable' };
+    } catch (error) {
+      if (error instanceof FlowsApiError && error.status === 404) return { status: 'not_found' };
+      return { status: 'unavailable' };
+    }
+  })();
   try {
-    const body = await resolveClient(options).getFlowAnalytics(slug, windowDays);
-    const parsed = parseAnalytics(body);
-    return parsed ? { status: 'ok', data: parsed } : { status: 'unavailable' };
-  } catch (error) {
-    if (error instanceof FlowsApiError && error.status === 404) return { status: 'not_found' };
-    return { status: 'unavailable' };
+    return await Promise.race([answer, stalled]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 

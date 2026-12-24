@@ -148,12 +148,12 @@ export class FlowsApiClient {
     if (!relative && !base) throw new Error('Invalid API base URL');
     this.baseUrl = relative ? raw.replace(/\/+$/, '') : appendPath(base!, ''); this.token = config.token; this.fetcher = config.fetch ?? ((input, init) => globalThis.fetch(input, init));
   }
-  private async request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+  private async request<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
     const headers = new Headers({ Accept: 'application/json' });
     const token = typeof this.token === 'function' ? await this.token() : this.token;
     if (token) headers.set('Authorization', `Bearer ${token}`);
     if (body !== undefined) headers.set('Content-Type', 'application/json');
-    const response = await this.fetcher(`${this.baseUrl}${path}`, { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) })
+    const response = await this.fetcher(`${this.baseUrl}${path}`, { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}), ...(signal ? { signal } : {}) })
       .catch(() => { throw new FlowsApiError(NO_ANSWER, 0, null); });
     const text = await response.text(); let result: unknown; let readable = true;
     try { result = text ? JSON.parse(text) : null; } catch { result = { error: text || response.statusText }; readable = false; }
@@ -196,9 +196,9 @@ export class FlowsApiClient {
       `/v1/connect/tools?profile=${encodeURIComponent(profile)}${refreshQuery}`,
     );
   }
-  getFlowAnalytics(slug: string, windowDays?: number) {
+  getFlowAnalytics(slug: string, windowDays?: number, signal?: AbortSignal) {
     const query = windowDays === undefined ? '' : `?windowDays=${encodeURIComponent(String(windowDays))}`;
-    return this.request<unknown>(`/v1/flows/${safeSegment(slug, 'slug')}/analytics${query}`);
+    return this.request<unknown>(`/v1/flows/${safeSegment(slug, 'slug')}/analytics${query}`, 'GET', undefined, signal);
   }
   auditFlow(slug: string, definition?: StudioFlow) {
     return this.request<unknown>(`/v1/flows/${safeSegment(slug, 'slug')}/audit`, 'POST', definition ? { definition } : {});

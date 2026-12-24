@@ -213,11 +213,9 @@ export function countNodes(node: unknown): number {
 }
 
 export function clampPath(raw: string): { path: string; notice: string | null } {
-  let path = raw.slice(0, CONDITION_LIMITS.pathLength);
+  const path = raw.slice(0, CONDITION_LIMITS.pathLength);
   let notice: string | null = path.length < raw.length ? `A field path holds at most ${CONDITION_LIMITS.pathLength} characters.` : null;
-  const parts = path.split('.');
-  if (parts.length > CONDITION_LIMITS.pathParts) {
-    path = parts.slice(0, CONDITION_LIMITS.pathParts).join('.');
+  if (path.split('.').length > CONDITION_LIMITS.pathParts) {
     notice = `A field path has at most ${CONDITION_LIMITS.pathParts} parts separated by dots.`;
   }
   return { path, notice };

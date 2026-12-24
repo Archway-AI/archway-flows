@@ -267,3 +267,27 @@ test('dry run rejects invalid wave 4 definitions before executing', async () => 
   assert.equal(result.steps.length, 0);
   assert.ok(result.validation.findings.some(finding => finding.rule === 'INVALID_FILE_TRANSFORM'));
 });
+
+test('dry run ignores draft run mode on checks like the worker does', async () => {
+  const branch = {
+    id: 'a',
+    type: 'branch',
+    runMode: 'draft',
+    condition: { op: 'eq', path: 'trigger.value', value: 1 },
+  };
+  const definition = {
+    ...withNode(branch),
+    nodes: [branch, { id: 'yes', type: 'noop' }, { id: 'no', type: 'noop' }],
+    edges: [
+      { from: 'start', port: 'out', to: 'a' },
+      { from: 'a', port: 'true', to: 'yes' },
+      { from: 'a', port: 'false', to: 'no' },
+    ],
+  };
+  const result = await simulateFlowDryRun(definition, { triggerPayload: { value: 1 } });
+  const first = result.steps.find(step => step.nodeId === 'a');
+  assert.ok(first, 'the check ran');
+  assert.notEqual(first.output?.skipped, true);
+  assert.equal(first.output?.runMode, undefined);
+  assert.ok(result.steps.some(step => step.nodeId === 'yes'), 'the check chose a path');
+});

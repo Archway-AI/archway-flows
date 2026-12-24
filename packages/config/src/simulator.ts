@@ -44,7 +44,7 @@ export interface SingleStepSimulationResult {
   readonly inferredFields: readonly InferredOutputField[];
   readonly upstreamStepsExecuted: number;
 }
-export interface DryRunStepTrace { readonly nodeId: string; readonly type: string; readonly status: 'succeeded' | 'failed'; readonly usedPinData: boolean; readonly output?: unknown; readonly error?: string; readonly skippedWrite?: boolean; readonly paused?: true }
+export interface DryRunStepTrace { readonly nodeId: string; readonly type: string; readonly status: 'succeeded' | 'failed'; readonly usedPinData: boolean; readonly durationMs?: number; readonly output?: unknown; readonly error?: string; readonly skippedWrite?: boolean; readonly paused?: true }
 export interface DryRunWebhookResponse { readonly status: number; readonly headers: Record<string, string>; readonly body: unknown }
 export interface DryRunSimulationResult { readonly ok: boolean; readonly dryRun: true; readonly executedExternalWrites: 0; readonly executedReadOnlyHooks: number; readonly finalStatus: 'succeeded' | 'failed'; readonly steps: DryRunStepTrace[]; readonly error?: string; readonly validation?: FlowValidationResult; readonly webhookResponse?: DryRunWebhookResponse }
 const isRecord = (value: unknown): value is RecordValue => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -710,8 +710,9 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       }
       return ordered;
     };
+    let currentStepStartedAt = Date.now();
     const setStep = (node: Node, trace: DryRunStepTrace) => {
-      steps.push(trace);
+      steps.push(trace.durationMs === undefined ? { ...trace, durationMs: Math.max(0, Date.now() - currentStepStartedAt) } : trace);
       if (trace.status === 'failed') {
         const code = trace.error ?? 'ERROR';
         (context.steps as RecordValue)[node.id] = strictKernelExpr
@@ -1174,7 +1175,8 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       const readOnly = node.type === 'query' || node.type === 'refresh_entity';
       const external = ['connect_tool', 'query', 'refresh_entity', 'http_request', 'subflow', 'code', 'agent', 'agent_loop', 'cli'].includes(node.type);
       const fileTransform = node.type === 'file_transform';
-      const runMode = resolveRunMode(node as { runMode?: NodeRunMode });
+      const declaredRunMode = resolveRunMode(node as { runMode?: NodeRunMode });
+      const runMode: NodeRunMode = declaredRunMode === 'draft' && (node.type === 'branch' || node.type === 'switch') ? 'live' : declaredRunMode;
       if (runMode !== 'live') {
         skippedWrite = fileTransform ? isBlobPutSpec(node) : external && !readOnly;
         if (external || isBlobPutSpec(node)) validateExternalIdempotency(node);
@@ -2123,6 +2125,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         if (allowedIds && !allowedIds.has(node.id)) continue;
         if (++count > maxSteps) throw new Error('Simulation step limit exceeded');
 
+        currentStepStartedAt = Date.now();
         let targetNode = node;
         let stepPort = 'out';
         let stepOutput: unknown = null;

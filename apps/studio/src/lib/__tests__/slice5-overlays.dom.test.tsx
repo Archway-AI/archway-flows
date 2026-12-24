@@ -4,6 +4,7 @@ import type { FlowAnalyticsDailyPoint, TriggerAnomalyReport } from '@archwayai/f
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FlowsStudioWorkspace } from '../../components/FlowsStudioWorkspace';
 import { ReentryPolicyField } from '../../components/ReentryPolicyField';
+import type { ReentryDraftEntry } from '../reentry-policy';
 import { TriggerAnomalyChart } from '../../components/TriggerAnomalyChart';
 import type { StudioDataSource, StudioFlow, StudioNode } from '../types';
 
@@ -157,10 +158,13 @@ describe('ReentryPolicyField', () => {
     const changes: StudioNode[] = [];
     const Harness = () => {
       const [current, setCurrent] = useState<StudioNode>(node);
+      const [draft, setDraft] = useState<ReentryDraftEntry | undefined>(undefined);
       return (
         <ReentryPolicyField
           node={current}
           disabled={false}
+          draft={draft}
+          onDraftChange={setDraft}
           onChange={next => {
             changes.push(next);
             setCurrent(next);

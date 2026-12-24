@@ -120,7 +120,7 @@ export function loopPassLabel(
   ownerOf: StepOwner = selfOwner,
 ): string | null {
   const step = steps[index];
-  if (!step || ownerOf(step.nodeId) === step.nodeId) return null;
+  if (!step) return null;
   let total = 0;
   let pass = 0;
   steps.forEach((entry, position) => {
@@ -128,6 +128,7 @@ export function loopPassLabel(
     total += 1;
     if (position <= index) pass += 1;
   });
+  if (ownerOf(step.nodeId) === step.nodeId && total < 2) return null;
   return `Pass ${pass} of ${total}`;
 }
 

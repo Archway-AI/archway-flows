@@ -7,15 +7,15 @@ import {
 import type { StudioNode } from './types';
 
 export type ReentryChoice = 'always' | 'once' | 'cooldown';
-export type CooldownUnit = 'minutes' | 'hours' | 'days';
+export type CooldownUnit = 'seconds' | 'minutes' | 'hours' | 'days';
 
 export const REENTRY_HEADING = 'How often can the same person or item start this?';
 
-export const COOLDOWN_UNITS: readonly CooldownUnit[] = ['minutes', 'hours', 'days'];
+export const COOLDOWN_UNITS: readonly CooldownUnit[] = ['seconds', 'minutes', 'hours', 'days'];
 
-const UNIT_SECONDS: Readonly<Record<CooldownUnit, number>> = { minutes: 60, hours: 3600, days: 86400 };
+const UNIT_SECONDS: Readonly<Record<CooldownUnit, number>> = { seconds: 1, minutes: 60, hours: 3600, days: 86400 };
 
-export const DEFAULT_COOLDOWN_SECONDS = UNIT_SECONDS.days;
+export const DEFAULT_COOLDOWN_SECONDS = 7 * UNIT_SECONDS.days;
 
 export function readReentryPolicy(trigger: Readonly<Record<string, unknown>>): ReentryPolicy {
   return isReentryPolicy(trigger.reentryPolicy) ? trigger.reentryPolicy : 'always';
@@ -28,7 +28,8 @@ export function reentryChoice(policy: ReentryPolicy): ReentryChoice {
 export function splitCooldown(seconds: number): { amount: number; unit: CooldownUnit } {
   if (seconds % UNIT_SECONDS.days === 0) return { amount: seconds / UNIT_SECONDS.days, unit: 'days' };
   if (seconds % UNIT_SECONDS.hours === 0) return { amount: seconds / UNIT_SECONDS.hours, unit: 'hours' };
-  return { amount: Math.max(1, Math.round(seconds / UNIT_SECONDS.minutes)), unit: 'minutes' };
+  if (seconds % UNIT_SECONDS.minutes === 0) return { amount: seconds / UNIT_SECONDS.minutes, unit: 'minutes' };
+  return { amount: seconds, unit: 'seconds' };
 }
 
 export type CooldownResult =
@@ -48,6 +49,58 @@ export function applyReentryPolicy(trigger: StudioNode, policy: ReentryPolicy): 
   const { reentryPolicy: _previous, ...rest } = trigger;
   return policy === 'always' ? (rest as StudioNode) : { ...rest, reentryPolicy: policy };
 }
+
+const UNIT_SINGULAR: Readonly<Record<CooldownUnit, string>> = { seconds: 'second', minutes: 'minute', hours: 'hour', days: 'day' };
+
+export function cooldownUnitLabel(unit: CooldownUnit, amount: string | number): string {
+  return Number(amount) === 1 ? UNIT_SINGULAR[unit] : unit;
+}
+
+export function describeCooldown(seconds: number): string {
+  const { amount, unit } = splitCooldown(seconds);
+  return `${amount} ${cooldownUnitLabel(unit, amount)}`;
+}
+
+export interface ReentryDraftEntry {
+  readonly amount: string;
+  readonly unit: CooldownUnit;
+  readonly syncedFrom: string;
+  readonly error: string;
+}
+
+export function serializeReentryPolicy(policy: ReentryPolicy): string {
+  return typeof policy === 'string' ? policy : `cooldown:${policy.seconds}`;
+}
+
+export function resolveReentryView(
+  policy: ReentryPolicy,
+  draft: ReentryDraftEntry | undefined,
+): { readonly amount: string; readonly unit: CooldownUnit; readonly error: string } {
+  if (draft && draft.syncedFrom === serializeReentryPolicy(policy)) {
+    return { amount: draft.amount, unit: draft.unit, error: draft.error };
+  }
+  const stored = splitCooldown(typeof policy === 'object' ? policy.seconds : DEFAULT_COOLDOWN_SECONDS);
+  return { amount: String(stored.amount), unit: stored.unit, error: '' };
+}
+
+export function derivePendingReentryErrors(
+  trigger: Readonly<Record<string, unknown>> & { readonly id: string },
+  drafts: Readonly<Record<string, ReentryDraftEntry>>,
+): Record<string, string> {
+  const policy = readReentryPolicy(trigger);
+  if (reentryChoice(policy) !== 'cooldown') return {};
+  const view = resolveReentryView(policy, drafts[trigger.id]);
+  return view.error ? { [trigger.id]: view.error } : {};
+}
+
+const NO_REENTRY_TRIGGERS: ReadonlySet<string> = new Set(['schedule', 'poll']);
+
+export function offersReentryPolicy(triggerType: string): boolean {
+  return !NO_REENTRY_TRIGGERS.has(triggerType);
+}
+
+export const REENTRY_SAME_EXPLANATION =
+  'The same means the same customer, order or ticket, found by its ID or email in the event. Starts without one, and starts from the API or MCP, always run.';
 
 export interface CooldownInput {
   readonly amount: string;

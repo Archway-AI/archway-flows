@@ -63,6 +63,9 @@ import { reportPinPersistence } from '../lib/pin-sync';
 import { isDropAnomaly, type NumbersState } from '../lib/flow-analytics';
 import { applyRunMode, shouldShowRunMode } from '../lib/run-mode';
 import { ReentryPolicyField } from './ReentryPolicyField';
+import { GoesToList } from './GoesToList';
+import { buildGoesToRows, removeLineTo } from '../lib/goes-to';
+import { offersReentryPolicy, type ReentryDraftEntry } from '../lib/reentry-policy';
 import { RunModeField } from './RunModeField';
 import { StepMetricsPanel } from './StepMetricsPanel';
 import { TriggerAnomalyChart } from './TriggerAnomalyChart';
@@ -104,6 +107,8 @@ interface NodeInspectorProps {
   onCodeInputModesChange?: Dispatch<SetStateAction<Record<string, CodeInputModeCache>>>;
   filterDrafts?: Record<string, FilterDraftEntry>;
   onFilterDraftsChange?: Dispatch<SetStateAction<Record<string, FilterDraftEntry>>>;
+  reentryDrafts?: Record<string, ReentryDraftEntry>;
+  onReentryDraftsChange?: Dispatch<SetStateAction<Record<string, ReentryDraftEntry>>>;
   onCommitPin?: (nodeId: string, payload: unknown | null) => Promise<void>;
   prepareStepTest?: () => StepTestPlan;
   onChange: (node: StudioNode) => void;
@@ -150,6 +155,8 @@ export function NodeInspector({
   onCodeInputModesChange,
   filterDrafts: controlledFilterDrafts,
   onFilterDraftsChange,
+  reentryDrafts: controlledReentryDrafts,
+  onReentryDraftsChange,
   onCommitPin,
   prepareStepTest,
   onChange,
@@ -190,11 +197,13 @@ export function NodeInspector({
   );
   const pathState = testResultsView.pathState;
   const offerRunMode = !isTrigger && shouldShowRunMode(node);
+  const goesToRows = useMemo(() => buildGoesToRows(flow, node.id), [flow, node.id]);
   const [loadedChoices, setLoadedChoices] = useState<Record<string, LoadOptionChoice[]>>({});
   const [loadingPickerId, setLoadingPickerId] = useState<string | null>(null);
   const [pickerError, setPickerError] = useState<string>('');
   const [confirmRepinKey, setConfirmRepinKey] = useState<string | null>(null);
   const [localFilterDrafts, setLocalFilterDrafts] = useState<Record<string, FilterDraftEntry>>({});
+  const [localReentryDrafts, setLocalReentryDrafts] = useState<Record<string, ReentryDraftEntry>>({});
   const [localCodeDrafts, setLocalCodeDrafts] = useState<Record<string, CodeSourceDraft>>({});
   const [localCodeInputDrafts, setLocalCodeInputDrafts] = useState<Record<string, CodeInputDraftEntry>>({});
   const [localCodeInputModes, setLocalCodeInputModes] = useState<Record<string, CodeInputModeCache>>({});
@@ -278,6 +287,8 @@ export function NodeInspector({
   const setCodeInputDrafts = onCodeInputDraftsChange ?? setLocalCodeInputDrafts;
   const codeInputModes = controlledCodeInputModes ?? localCodeInputModes;
   const setCodeInputModes = onCodeInputModesChange ?? setLocalCodeInputModes;
+  const reentryDrafts = controlledReentryDrafts ?? localReentryDrafts;
+  const setReentryDrafts = onReentryDraftsChange ?? setLocalReentryDrafts;
   const filterDrafts = controlledFilterDrafts ?? localFilterDrafts;
   const setFilterDrafts = onFilterDraftsChange ?? setLocalFilterDrafts;
 
@@ -405,7 +416,7 @@ export function NodeInspector({
   }
 
   return (
-    <aside className="studio-inspector studio-panel is-floating nokey" aria-label="Node inspector" hidden={hidden} onKeyDown={onClose ? event => handlePanelEscape(event, onClose) : undefined}>
+    <aside className="studio-inspector studio-panel is-floating nokey" aria-label="Node inspector" hidden={hidden} onKeyDown={onClose ? event => handlePanelEscape(event, onClose) : undefined} tabIndex={-1}>
       <div className="studio-inspector-head">
         <div className="studio-panel-header studio-inspector-header">
           <div className="studio-inspector-title">
@@ -570,7 +581,6 @@ export function NodeInspector({
                   <AlertTriangle size={14} aria-hidden="true" />
                 )}
                 <div>
-                  <strong className="mono">{finding.rule}</strong>
                   <p>{finding.message}</p>
                 </div>
               </li>
@@ -1325,7 +1335,23 @@ export function NodeInspector({
           <TriggerAnomalyChart anomaly={numbers.analytics.anomaly} series={numbers.analytics.dailySeries} />
         )}
 
-        {isTrigger && <ReentryPolicyField node={node} disabled={disabled} onChange={onChange} />}
+        {isTrigger && offersReentryPolicy(node.type) && (
+          <ReentryPolicyField
+            node={node}
+            disabled={disabled}
+            draft={reentryDrafts[node.id]}
+            onDraftChange={entry =>
+              setReentryDrafts(current => {
+                if (entry === undefined) {
+                  const { [node.id]: _dropped, ...rest } = current;
+                  return rest;
+                }
+                return { ...current, [node.id]: entry };
+              })
+            }
+            onChange={onChange}
+          />
+        )}
       </section>
 
       {!isTrigger && node.type === 'http_request' && (() => {
@@ -2124,6 +2150,10 @@ export function NodeInspector({
             );
           })}
         </section>
+      )}
+
+      {goesToRows.length > 0 && (
+        <GoesToList rows={goesToRows} editable={!disabled} onRemove={targetId => commitFlow(removeLineTo(flow, node.id, targetId))} />
       )}
 
       {offerRunMode && (

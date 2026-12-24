@@ -10,8 +10,19 @@ export const RUN_MODE_LABELS: Readonly<Record<NodeRunMode, string>> = {
 
 export const RUN_MODE_OPTIONS: readonly NodeRunMode[] = ['live', 'manual', 'draft'];
 
+const CHECK_NODE_TYPES: ReadonlySet<string> = new Set(['branch', 'switch']);
+
+export function isCheckNodeType(type: unknown): boolean {
+  return typeof type === 'string' && CHECK_NODE_TYPES.has(type);
+}
+
 export function readRunMode(node: Readonly<Record<string, unknown>>): NodeRunMode {
-  return isNodeRunMode(node.runMode) ? node.runMode : 'live';
+  if (!isNodeRunMode(node.runMode)) return 'live';
+  return node.runMode === 'draft' && isCheckNodeType(node.type) ? 'live' : node.runMode;
+}
+
+export function runModeOptionsFor(node: Readonly<Record<string, unknown>>): readonly NodeRunMode[] {
+  return isCheckNodeType(node.type) ? RUN_MODE_OPTIONS.filter(mode => mode !== 'draft') : RUN_MODE_OPTIONS;
 }
 
 export function shouldShowRunMode(node: StudioNode): boolean {

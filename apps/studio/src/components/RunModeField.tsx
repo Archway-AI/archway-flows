@@ -1,6 +1,6 @@
 'use client';
 
-import { RUN_MODE_LABELS, RUN_MODE_OPTIONS, readRunMode } from '../lib/run-mode';
+import { RUN_MODE_LABELS, readRunMode, runModeOptionsFor } from '../lib/run-mode';
 import type { StudioNode } from '../lib/types';
 import type { NodeRunMode } from '@archwayai/flows-config';
 
@@ -19,7 +19,7 @@ export function RunModeField({
   return (
     <fieldset className="studio-field studio-run-mode">
       <legend className="studio-field-label">{RUN_MODE_HEADING}</legend>
-      {RUN_MODE_OPTIONS.map(mode => (
+      {runModeOptionsFor(node).map(mode => (
         <label key={mode} className="studio-radio-row">
           <input
             type="radio"

@@ -58,6 +58,23 @@ export function toFrameActions(list: EditorActionList): FrameActions {
   };
 }
 
+export const PUBLISH_AFTER_EDIT_QUIET_MS = 600;
+
+export interface EditPublishGuard {
+  markEdit: () => void;
+  allowsPublish: () => boolean;
+}
+
+export function createEditPublishGuard(now: () => number = () => Date.now()): EditPublishGuard {
+  let editedAt: number | null = null;
+  return {
+    markEdit: () => {
+      editedAt = now();
+    },
+    allowsPublish: () => editedAt === null || now() - editedAt >= PUBLISH_AFTER_EDIT_QUIET_MS,
+  };
+}
+
 export function guardBusy(isBusy: () => boolean, run: () => void): () => void {
   return () => {
     if (isBusy()) return;

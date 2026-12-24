@@ -21,6 +21,7 @@ import {
 } from '../lib/code-input-draft';
 import { returnFocusToKey, shouldReturnPickerFocus } from '../lib/canvas-focus';
 import type { FilterDraftEntry } from '../lib/condition-builder';
+import { derivePendingReentryErrors, offersReentryPolicy, type ReentryDraftEntry } from '../lib/reentry-policy';
 import { applyAutoLayoutToFlow, insertNodeIntoFlow, type PendingNodeSource } from '../lib/graph';
 import {
   canRedo,
@@ -89,6 +90,8 @@ import type {
 } from '../lib/types';
 import { validateStudioFlow } from '../lib/validation';
 import { prepareAuditDraft } from '../lib/audit-draft';
+import { createBackGuard, type BackGuard } from '../lib/back-guard';
+import { friendlyStepText } from '../lib/friendly-text';
 import {
   buildCheckReport,
   collectNodes,
@@ -96,8 +99,10 @@ import {
   selectableStepId,
   sharedStartOverlaps,
   type ServerCheckState,
+  withoutUnfinishedRuleFindings,
 } from '../lib/check-findings';
 import {
+  NUMBERS_AFTER_PUBLISH_MESSAGE,
   NUMBERS_UNAVAILABLE_MESSAGE,
   browserStorage,
   readNumbersPreference,
@@ -120,6 +125,7 @@ import { runState } from '../lib/run-words';
 import { focusFirstMenuItem, handleMenuKeyDown, handlePanelEscape } from '../lib/menu-keys';
 import {
   buildEditorActions,
+  createEditPublishGuard,
   EDITOR_VIEWS,
   editorViewLabel,
   guardBusy,
@@ -142,7 +148,7 @@ import { FlowCanvas, useHostColorMode } from './FlowCanvas';
 import { buildInsertAfterLabel } from './FlowEdge';
 import { ImportFlowModal } from './ImportFlowModal';
 import { LeaveDialog } from './LeaveDialog';
-import { classifyFlowStep } from './FlowNodeCard';
+import { describeFlowStep } from './FlowNodeCard';
 import { NodeInspector, type InspectorTab } from './NodeInspector';
 import { NodePalette } from './NodePalette';
 import { RunInspector } from './RunInspector';
@@ -256,8 +262,7 @@ export function stepDisplayName(flow: StudioFlow, nodeId: string): string {
   if (typeof node.title === 'string' && node.title.trim()) return node.title.trim();
   if (typeof node.name === 'string' && node.name.trim()) return node.name.trim();
   if (isTrigger) return 'Start';
-  const subtitle = classifyFlowStep(node.type, node).subtitle;
-  return subtitle.charAt(0).toUpperCase() + subtitle.slice(1);
+  return describeFlowStep('node', node, !flow.edges.some(edge => edge.from === node.id)).title;
 }
 
 export interface MoreMenuItem {
@@ -407,7 +412,10 @@ export function FlowsStudioWorkspace({
   const [checkOpen, setCheckOpen] = useState(false);
   const [numbersOn, setNumbersOn] = useState(false);
   const [analyticsResult, setAnalyticsResult] = useState<AnalyticsResult | 'loading' | null>(null);
-  const [serverCheck, setServerCheck] = useState<ServerCheckState>({ status: 'idle' });
+  const [serverCheckStamp, setServerCheckStamp] = useState<{ readonly state: ServerCheckState; readonly sha: string }>({
+    state: { status: 'idle' },
+    sha: '',
+  });
   const [overlapsResult, setOverlapsResult] = useState<OverlapsResult | null>(null);
   const [checkFocus, setCheckFocus] = useState<{ token: number; first: boolean }>({ token: 0, first: false });
   const [panelTab, setPanelTab] = useState<InspectorTab>('setup');
@@ -468,6 +476,7 @@ export function FlowsStudioWorkspace({
   const [codeInputDrafts, setCodeInputDrafts] = useState<Record<string, CodeInputDraftEntry>>({});
   const [codeInputModes, setCodeInputModes] = useState<Record<string, CodeInputModeCache>>({});
   const [filterDrafts, setFilterDrafts] = useState<Record<string, FilterDraftEntry>>({});
+  const [reentryDrafts, setReentryDrafts] = useState<Record<string, ReentryDraftEntry>>({});
   const [jsonDraft, setJsonDraft] = useState<string>(() => JSON.stringify(initialFlow, null, 2));
   const [jsonDirty, setJsonDirty] = useState(false);
   const [leaveState, setLeaveState] = useState<LeaveGuardState>({ open: false, saving: false, error: '' });
@@ -557,6 +566,7 @@ export function FlowsStudioWorkspace({
     setCodeInputDrafts({});
     setCodeInputModes({});
     setFilterDrafts({});
+    setReentryDrafts({});
     setStatusMessage('');
     setErrorMessage('');
   }, [initialFlow]);
@@ -745,9 +755,8 @@ export function FlowsStudioWorkspace({
   const numbers = useMemo<NumbersState>(() => {
     if (!numbersOn || !canShowNumbers) return { status: 'off' };
     if (analyticsResult === null || analyticsResult === 'loading') return { status: 'loading' };
-    return analyticsResult.status === 'ok'
-      ? { status: 'ready', analytics: analyticsResult.data }
-      : { status: 'unavailable' };
+    if (analyticsResult.status === 'ok') return { status: 'ready', analytics: analyticsResult.data };
+    return analyticsResult.status === 'not_found' ? { status: 'none' } : { status: 'unavailable' };
   }, [numbersOn, canShowNumbers, analyticsResult]);
 
   function toggleNumbers() {
@@ -760,8 +769,21 @@ export function FlowsStudioWorkspace({
     () => ({
       ...derivePendingCodeInputErrors(flow.nodes, codeInputDrafts),
       ...derivePendingFilterDraftErrors(flow, filterDrafts),
+      ...(offersReentryPolicy(flow.trigger.type) ? derivePendingReentryErrors(flow.trigger, reentryDrafts) : {}),
     }),
-    [flow, codeInputDrafts, filterDrafts],
+    [flow, codeInputDrafts, filterDrafts, reentryDrafts],
+  );
+  const contentSha256 = useMemo(() => {
+    try {
+      return sha256Hex(canonicalizeJson(flow));
+    } catch {
+      return 'invalid-json';
+    }
+  }, [flow]);
+
+  const serverCheck = useMemo<ServerCheckState>(
+    () => (serverCheckStamp.sha === contentSha256 ? serverCheckStamp.state : { status: 'idle' }),
+    [serverCheckStamp, contentSha256],
   );
   const checkReport = useMemo(
     () =>
@@ -780,15 +802,11 @@ export function FlowsStudioWorkspace({
   const [firstBlockedStep] = Object.keys(pendingInspectorErrors);
   const saveBlockedMessage = firstBlockedStep === undefined
     ? ''
-    : `Save is off until this is fixed. ${firstBlockedStep}: ${pendingInspectorErrors[firstBlockedStep]}`;
-
-  const contentSha256 = useMemo(() => {
-    try {
-      return sha256Hex(canonicalizeJson(flow));
-    } catch {
-      return 'invalid-json';
-    }
-  }, [flow]);
+    : `Save is off until this is fixed. ${stepDisplayName(flow, firstBlockedStep)}: ${friendlyStepText(flow, pendingInspectorErrors[firstBlockedStep] ?? '')}`;
+  const stepValidation = useMemo(
+    () => withoutUnfinishedRuleFindings(flow, validation, pendingInspectorErrors),
+    [flow, validation, pendingInspectorErrors],
+  );
 
   const baselineSha256 = useMemo(() => {
     try {
@@ -803,22 +821,27 @@ export function FlowsStudioWorkspace({
     if (!checkOpen || !dataSource.runServerAudit) return;
     const draft = prepareAuditDraft(flow, { canEdit: canEditFlow, editable, hasUnsavedChanges: draftDirty });
     if (draft.kind === 'blocked') {
-      setServerCheck({ status: 'blocked', secretPaths: draft.secretPaths });
+      setServerCheckStamp({ state: { status: 'blocked', secretPaths: draft.secretPaths }, sha: contentSha256 });
       return;
     }
     let cancelled = false;
-    setServerCheck(previous => (previous.status === 'ready' ? previous : { status: 'loading' }));
+    setServerCheckStamp(previous =>
+      previous.sha === contentSha256 && previous.state.status === 'ready' ? previous : { state: { status: 'loading' }, sha: contentSha256 },
+    );
     const timer = window.setTimeout(() => {
       void dataSource.runServerAudit!(flow.slug, draft.kind === 'send' ? draft.definition : undefined).then(result => {
         if (cancelled) return;
-        setServerCheck(result.status === 'ok' ? { status: 'ready', result: result.data } : { status: 'error' });
+        setServerCheckStamp({
+          state: result.status === 'ok' ? { status: 'ready', result: result.data } : { status: 'error' },
+          sha: contentSha256,
+        });
       });
     }, 400);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [checkOpen, dataSource, flow, editable, canEditFlow, draftDirty]);
+  }, [checkOpen, dataSource, flow, editable, canEditFlow, draftDirty, contentSha256]);
 
   useEffect(() => {
     if (!checkOpen || !dataSource.fetchFlowOverlaps) return;
@@ -863,6 +886,7 @@ export function FlowsStudioWorkspace({
     setCodeInputDrafts(prev => pruneRecordByNodeIds(prev, next.nodes));
     setCodeInputModes(prev => pruneRecordByNodeIds(prev, next.nodes));
     setFilterDrafts(prev => pruneRecordByNodeIds(prev, [next.trigger, ...next.nodes]));
+    setReentryDrafts(prev => pruneRecordByNodeIds(prev, [next.trigger, ...next.nodes]));
   }, []);
 
   const pruneStaleHttpPins = useCallback(
@@ -955,6 +979,7 @@ export function FlowsStudioWorkspace({
     setCodeInputDrafts(prev => pruneRecordByNodeIds(prev, next.present.nodes));
     setCodeInputModes(prev => pruneRecordByNodeIds(prev, next.present.nodes));
     setFilterDrafts(prev => pruneRecordByNodeIds(prev, [next.present.trigger, ...next.present.nodes]));
+    setReentryDrafts({});
   }, [history]);
 
   const handleRedo = useCallback(() => {
@@ -972,6 +997,7 @@ export function FlowsStudioWorkspace({
     setCodeInputDrafts(prev => pruneRecordByNodeIds(prev, next.present.nodes));
     setCodeInputModes(prev => pruneRecordByNodeIds(prev, next.present.nodes));
     setFilterDrafts(prev => pruneRecordByNodeIds(prev, [next.present.trigger, ...next.present.nodes]));
+    setReentryDrafts({});
   }, [history]);
 
   useEffect(() => {
@@ -1108,11 +1134,12 @@ export function FlowsStudioWorkspace({
     });
     commitFlow(inserted.flow);
     updateSelectedNode(created.id);
+    requestPanelFocus();
     setFocusNodeRequest(previous => ({ id: created.id, seq: (previous?.seq ?? 0) + 1 }));
     setStatusMessage(
       inserted.connected && source
-        ? `Added ${item.title} (${created.id}) after ${source.nodeId}.`
-        : `Added ${item.title} (${created.id}).`,
+        ? `Added ${item.title} after ${stepDisplayName(flow, source.nodeId)}.`
+        : `Added ${item.title}.`,
     );
   }
 
@@ -1314,6 +1341,7 @@ export function FlowsStudioWorkspace({
         setHistory(prev => ({ ...prev, present: cleanSaved }));
         setCodeInputDrafts({});
         setFilterDrafts({});
+    setReentryDrafts({});
         setStatusMessage('Saved draft version.');
       } else {
         setStatusMessage('Saved earlier draft; newer local edits were preserved.');
@@ -1374,6 +1402,7 @@ export function FlowsStudioWorkspace({
         setHistory(prev => ({ ...prev, present: cleanPublished }));
         setCodeInputDrafts({});
         setFilterDrafts({});
+    setReentryDrafts({});
       }
     } catch (reason) {
       if (mountedRef.current && latestFlowRef.current.slug === initiatingSlug) {
@@ -1665,7 +1694,7 @@ export function FlowsStudioWorkspace({
     : flow.nodes.find(node => node.id === selectedNodeId);
 
   const selectedNodeFindings = selectedNodeId
-    ? (validation.findingsByNode.get(selectedNodeId) ?? [])
+    ? (stepValidation.findingsByNode.get(selectedNodeId) ?? [])
     : [];
 
   function handleUpdateNode(updated: StudioNode) {
@@ -1691,7 +1720,7 @@ export function FlowsStudioWorkspace({
       ),
     });
     updateSelectedNode('');
-    setStatusMessage(`Deleted node ${selectedNode.id}.`);
+    setStatusMessage(`Deleted ${stepDisplayName(flow, selectedNode.id)}.`);
   }
 
   function handleUpdateNote(text: string) {
@@ -1806,13 +1835,26 @@ export function FlowsStudioWorkspace({
       }),
     [],
   );
+  const backGuardRef = useRef<BackGuard | null>(null);
+  const leavingRef = useRef(false);
+  const leavingTimerRef = useRef(0);
+  const markLeaving = useCallback(() => {
+    leavingRef.current = true;
+    window.clearTimeout(leavingTimerRef.current);
+    leavingTimerRef.current = window.setTimeout(() => {
+      leavingRef.current = false;
+    }, 3000);
+  }, []);
   useEffect(() => {
     if (!unsaved) return;
     const handleLink = createLeaveLinkHandler({
       guard: leaveGuard,
       isUnsaved: () => unsavedRef.current,
       location: window.location,
-      navigate: href => window.location.assign(href),
+      navigate: href => {
+        markLeaving();
+        window.location.assign(href);
+      },
     });
     const onClick = (event: MouseEvent) => {
       handleLink({
@@ -1828,16 +1870,31 @@ export function FlowsStudioWorkspace({
       });
     };
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (leavingRef.current) return;
       event.preventDefault();
       event.returnValue = '';
     };
+    const backGuard = backGuardRef.current ?? createBackGuard({
+      history: window.history,
+      href: () => window.location.href,
+      isUnsaved: () => unsavedRef.current,
+      request: proceed => leaveGuard.request(proceed),
+      onLeaving: markLeaving,
+    });
+    backGuardRef.current = backGuard;
+    backGuard.arm();
     document.addEventListener('click', onClick, true);
     window.addEventListener('beforeunload', onBeforeUnload);
+    window.addEventListener('popstate', backGuard.onPopState);
     return () => {
       document.removeEventListener('click', onClick, true);
       window.removeEventListener('beforeunload', onBeforeUnload);
+      window.removeEventListener('popstate', backGuard.onPopState);
+      queueMicrotask(() => {
+        if (mountedRef.current && !leavingRef.current && !unsavedRef.current) backGuard.disarm();
+      });
     };
-  }, [unsaved, leaveGuard]);
+  }, [unsaved, leaveGuard, markLeaving]);
   useEffect(() => {
     if (panelFocusSeq === 0) return;
     let attempts = 0;
@@ -1870,6 +1927,7 @@ export function FlowsStudioWorkspace({
     handleDryRunStepSelect(nodeId, index);
   }
 
+  const editPublishGuard = useMemo(() => createEditPublishGuard(), []);
   const editorActions = useMemo(
     () =>
       buildEditorActions({
@@ -1881,9 +1939,12 @@ export function FlowsStudioWorkspace({
         onTest: () => dryRunHandlerRef.current(),
         onSaveDraft: () => saveHandlerRef.current(),
         onPublish: () => publishHandlerRef.current(),
-        onEdit: () => modeHandlerRef.current('edit'),
+        onEdit: () => {
+          editPublishGuard.markEdit();
+          modeHandlerRef.current('edit');
+        },
       }),
-    [editable, canEditFlow, canPublishFlow, busyAction, hasPendingInspectorErrors],
+    [editable, canEditFlow, canPublishFlow, busyAction, hasPendingInspectorErrors, editPublishGuard],
   );
 
   const frameHeaderOverride = useMemo<FlowsPageHeaderOverride | null>(() => {
@@ -1938,7 +1999,12 @@ export function FlowsStudioWorkspace({
 
   const isBusy = () => busyActionRef.current !== null;
   dryRunHandlerRef.current = guardBusy(isBusy, () => {
-    void handleDryRun(testData.kind === 'recent' ? { triggerPayload: testData.payload } : undefined);
+    void handleDryRun(testData.kind === 'recent' ? { triggerPayload: testData.payload } : undefined).then(result => {
+      if (result.ok) requestPanelFocus();
+      window.requestAnimationFrame(() => {
+        if (focusLost(document.activeElement, document.body)) focusButtonByLabel(document, ['Test', 'Testing…']);
+      });
+    });
   });
   saveHandlerRef.current = guardBusy(isBusy, () => {
     const restore = () =>
@@ -1949,6 +2015,7 @@ export function FlowsStudioWorkspace({
     void handleSaveDraft().finally(restore);
   });
   publishHandlerRef.current = guardBusy(isBusy, () => {
+    if (!editPublishGuard.allowsPublish()) return;
     if (publishBlocked(checkReport)) {
       openCheck({ focusFirst: true });
       return;
@@ -1989,9 +2056,9 @@ export function FlowsStudioWorkspace({
             </span>
           )}
           {flowMeta?.versionLabel && <span className="studio-version-label">{flowMeta.versionLabel}</span>}
-          {numbers.status === 'unavailable' && (
+          {(numbers.status === 'unavailable' || numbers.status === 'none') && (
             <span className="studio-numbers-note" role="status">
-              {NUMBERS_UNAVAILABLE_MESSAGE}
+              {numbers.status === 'none' ? NUMBERS_AFTER_PUBLISH_MESSAGE : NUMBERS_UNAVAILABLE_MESSAGE}
             </span>
           )}
           {unsaved && <span className="studio-unsaved">Unsaved changes</span>}
@@ -2069,7 +2136,16 @@ export function FlowsStudioWorkspace({
           <CheckButton report={checkReport} open={showCheck} onToggle={toggleCheck} />
           <MoreMenu items={moreItems} />
           {editable && (
-            <button type="button" className="studio-button" onClick={() => modeHandlerRef.current('view')}>
+            <button
+              type="button"
+              className="studio-button"
+              onClick={() => {
+                modeHandlerRef.current('view');
+                window.requestAnimationFrame(() => {
+                  if (focusLost(document.activeElement, document.body)) focusButtonByLabel(document, ['Edit']);
+                });
+              }}
+            >
               Done
             </button>
           )}
@@ -2078,6 +2154,7 @@ export function FlowsStudioWorkspace({
             <button
               type="button"
               className="studio-button studio-copilot-button"
+              title="AI Copilot"
               aria-pressed={copilotOpen}
               onClick={() => {
                 if (!copilotOpen) {
@@ -2090,7 +2167,7 @@ export function FlowsStudioWorkspace({
               }}
             >
               <Wand2 size={14} aria-hidden="true" />
-              <span>AI Copilot</span>
+              <span className="studio-copilot-label">AI Copilot</span>
             </button>
           )}
         </div>
@@ -2140,7 +2217,7 @@ export function FlowsStudioWorkspace({
 
       <div className={`studio-workbench${showSidePanel && !showPicker ? ' has-side-panel' : ''}`}>
         <div className={`studio-stage${showPicker ? ' has-drawer' : ''}`}>
-          {tab === 'gitops' ? <GitOpsPanel flow={flow} editable={editable} canPublish={canPublishFlow} mutationBusy={Boolean(busyAction)} hasUnappliedDrafts={jsonDirty || hasPendingInspectorErrors} acquireMutationLock={() => acquireMutationLock('gitops')} releaseMutationLock={releaseMutationLock} dataSource={dataSource} onChange={commitFlow} getFlowRevision={() => flowRevision.current} onPublished={() => setRunRefreshToken(count => count + 1)} onServerMutated={() => invalidatePersistedSync({ definitionSignature: persistedDefinitionSigRef, versionId: persistedVersionIdRef, serverPins: serverPinsRef })} onReplaceFlow={(next, expectedRevision, replaceOptions) => { adoptPersistedFlow(next, replaceOptions); syncCurrentFlowVersionId(dataSource.getLoadedVersionId?.(next.slug) ?? undefined); setObservedRefreshToken(count => count + 1); const hasLocalDrafts = jsonDirty || hasPendingInspectorErrors; if ((expectedRevision !== undefined && flowRevision.current !== expectedRevision) || hasLocalDrafts) { setStatusMessage('Applied draft; newer local edits were preserved.'); return; } latestFlowRef.current = next; flowRevision.current += 1; setHistory(createHistory(next)); setDryRun(null); setJsonDirty(false); setCodeDrafts({}); setCodeInputDrafts({}); setCodeInputModes({}); setFilterDrafts({}); setErrorMessage(''); }} /> : tab === 'json' ? (
+          {tab === 'gitops' ? <GitOpsPanel flow={flow} editable={editable} canPublish={canPublishFlow} mutationBusy={Boolean(busyAction)} hasUnappliedDrafts={jsonDirty || hasPendingInspectorErrors} acquireMutationLock={() => acquireMutationLock('gitops')} releaseMutationLock={releaseMutationLock} dataSource={dataSource} onChange={commitFlow} getFlowRevision={() => flowRevision.current} onPublished={() => setRunRefreshToken(count => count + 1)} onServerMutated={() => invalidatePersistedSync({ definitionSignature: persistedDefinitionSigRef, versionId: persistedVersionIdRef, serverPins: serverPinsRef })} onReplaceFlow={(next, expectedRevision, replaceOptions) => { adoptPersistedFlow(next, replaceOptions); syncCurrentFlowVersionId(dataSource.getLoadedVersionId?.(next.slug) ?? undefined); setObservedRefreshToken(count => count + 1); const hasLocalDrafts = jsonDirty || hasPendingInspectorErrors; if ((expectedRevision !== undefined && flowRevision.current !== expectedRevision) || hasLocalDrafts) { setStatusMessage('Applied draft; newer local edits were preserved.'); return; } latestFlowRef.current = next; flowRevision.current += 1; setHistory(createHistory(next)); setDryRun(null); setJsonDirty(false); setCodeDrafts({}); setCodeInputDrafts({}); setCodeInputModes({}); setFilterDrafts({}); setReentryDrafts({}); setErrorMessage(''); }} /> : tab === 'json' ? (
             <div className="studio-json-pane">
               <div className="studio-json-bar">
                 <span className="studio-muted mono">SHA-256 {contentSha256}</span>
@@ -2178,7 +2255,7 @@ export function FlowsStudioWorkspace({
               flow={flow}
               editable={contentEditable}
               selectedNodeId={selectedNodeId}
-              validation={validation}
+              validation={stepValidation}
               steps={tab === 'runs' ? runSteps : dryRun ? (dryRun.steps ?? []) : []}
               palette={palette}
               onChange={commitFlow}
@@ -2277,6 +2354,7 @@ export function FlowsStudioWorkspace({
             className="studio-inspector studio-panel nokey"
             aria-label="Sticky note settings"
             hidden={showPicker}
+            tabIndex={-1}
             onKeyDown={event => handlePanelEscape(event, closeSelectedPanel)}
           >
             <div className="studio-panel-header">
@@ -2357,6 +2435,11 @@ export function FlowsStudioWorkspace({
               flowRevision.current += 1;
               setFilterDrafts(updater);
             }}
+            reentryDrafts={reentryDrafts}
+            onReentryDraftsChange={updater => {
+              flowRevision.current += 1;
+              setReentryDrafts(updater);
+            }}
             onCommitPin={contentEditable ? handleCommitPinData : undefined}
             onOpenFlowSettings={isSelectedTrigger ? () => openFlowSettings() : undefined}
             prepareStepTest={prepareStepTest}
@@ -2398,6 +2481,7 @@ export function FlowsStudioWorkspace({
             className="studio-inspector studio-panel nokey"
             aria-label="Flow settings"
             hidden={showPicker}
+            tabIndex={-1}
             onKeyDown={event => handlePanelEscape(event, closeFlowSettings)}
           >
             <div className="studio-panel-header">

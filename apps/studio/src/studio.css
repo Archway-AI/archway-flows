@@ -1943,6 +1943,23 @@ a {
   left: calc(50% + 10px);
 }
 
+.studio-flow-node.is-shape-end.is-dir-down .studio-step-words {
+  display: grid;
+  grid-template-columns: auto auto;
+  justify-content: start;
+  align-items: center;
+  column-gap: 6px;
+}
+
+.studio-flow-node.is-shape-end.is-dir-down .studio-step-words > :not(.studio-step-title):not(.studio-step-state-pill) {
+  grid-column: 1 / -1;
+}
+
+.studio-flow-node.is-shape-end.is-dir-down .studio-step-words > .studio-step-state-pill {
+  position: static;
+  flex: none;
+}
+
 .studio-step-app-icon {
   display: inline-flex;
 }
@@ -4322,7 +4339,7 @@ a {
   }
 }
 
-.studio-condition-value {
+.studio-condition-value-row > .studio-condition-value {
   order: 3;
   grid-column: 1 / -1;
   min-width: 12rem;
@@ -4821,7 +4838,7 @@ a {
 
 .studio-edge-label {
   position: absolute;
-  z-index: 4;
+  z-index: 1002;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -4844,7 +4861,7 @@ a {
 
 .studio-edge-plus {
   position: absolute;
-  z-index: 5;
+  z-index: 1002;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -4889,7 +4906,7 @@ a {
 
 .studio-edge-remove {
   position: absolute;
-  z-index: 6;
+  z-index: 1003;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -5010,5 +5027,78 @@ a {
   .studio-edge-plus-disc,
   .studio-edge-remove-disc {
     transition: none;
+  }
+}
+
+.studio-inspector.studio-panel:focus {
+  outline: none;
+}
+
+@media (max-width: 767px) {
+  .studio-canvas .react-flow__minimap,
+  .react-flow__minimap {
+    display: none;
+  }
+}
+
+.studio-goes-to {
+  display: grid;
+  gap: 0.375rem;
+  margin-block: 0.75rem;
+}
+
+.studio-goes-to h3 {
+  margin: 0;
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+
+.studio-goes-to-list {
+  display: grid;
+  gap: 0.25rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.studio-goes-to-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.studio-goes-to-row > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 64rem) {
+  .studio-editor-bar-end {
+    gap: 0.25rem;
+  }
+
+  .studio-editor-bar .studio-editor-actions {
+    gap: 0.25rem;
+  }
+
+  .studio-copilot-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .studio-numbers-note {
+    flex: none;
+    max-width: 6.75rem;
+    font-size: 11px;
+    line-height: 1.1;
+    white-space: normal;
   }
 }

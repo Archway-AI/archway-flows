@@ -1,79 +1,65 @@
 'use client';
 
-import { useState } from 'react';
 import {
   applyReentryPolicy,
   COOLDOWN_UNITS,
   cooldownSeconds,
-  DEFAULT_COOLDOWN_SECONDS,
+  cooldownUnitLabel,
   readReentryPolicy,
-  restoreCooldownInput,
   REENTRY_HEADING,
+  REENTRY_SAME_EXPLANATION,
   reentryChoice,
-  splitCooldown,
+  resolveReentryView,
+  restoreCooldownInput,
+  serializeReentryPolicy,
   type CooldownUnit,
+  type ReentryDraftEntry,
 } from '../lib/reentry-policy';
 import type { StudioNode } from '../lib/types';
 
 export function ReentryPolicyField({
   node,
   disabled,
+  draft,
+  onDraftChange,
   onChange,
 }: {
   readonly node: StudioNode;
   readonly disabled: boolean;
+  readonly draft: ReentryDraftEntry | undefined;
+  readonly onDraftChange: (entry: ReentryDraftEntry | undefined) => void;
   readonly onChange: (node: StudioNode) => void;
 }) {
   const policy = readReentryPolicy(node);
   const choice = reentryChoice(policy);
-  const stored = typeof policy === 'object' ? splitCooldown(policy.seconds) : splitCooldown(DEFAULT_COOLDOWN_SECONDS);
-  const [amount, setAmount] = useState(String(stored.amount));
-  const [unit, setUnit] = useState<CooldownUnit>(stored.unit);
-  const [error, setError] = useState('');
-  const [lastValid, setLastValid] = useState<{ amount: string; unit: CooldownUnit }>({
-    amount: String(stored.amount),
-    unit: stored.unit,
-  });
+  const { amount, unit, error } = resolveReentryView(policy, draft);
   const name = `reentry-${node.id}`;
 
   const commitCooldown = (nextAmount: string, nextUnit: CooldownUnit) => {
     const result = cooldownSeconds(nextAmount, nextUnit);
     if (!result.ok) {
-      setError(result.error);
+      onDraftChange({ amount: nextAmount, unit: nextUnit, syncedFrom: serializeReentryPolicy(policy), error: result.error });
       return;
     }
-    setError('');
-    setLastValid({ amount: nextAmount, unit: nextUnit });
-    onChange(applyReentryPolicy(node, { kind: 'cooldown', seconds: result.seconds }));
+    const nextPolicy = { kind: 'cooldown' as const, seconds: result.seconds };
+    onDraftChange({ amount: nextAmount, unit: nextUnit, syncedFrom: serializeReentryPolicy(nextPolicy), error: '' });
+    onChange(applyReentryPolicy(node, nextPolicy));
+  };
+
+  const choose = (next: 'always' | 'once') => {
+    onDraftChange(undefined);
+    onChange(applyReentryPolicy(node, next));
   };
 
   return (
     <fieldset className="studio-field studio-reentry">
       <legend className="studio-field-label">{REENTRY_HEADING}</legend>
       <label className="studio-radio-row">
-        <input
-          type="radio"
-          name={name}
-          checked={choice === 'always'}
-          disabled={disabled}
-          onChange={() => {
-            setError('');
-            onChange(applyReentryPolicy(node, 'always'));
-          }}
-        />
+        <input type="radio" name={name} checked={choice === 'always'} disabled={disabled} onChange={() => choose('always')} />
         <span>Every time</span>
       </label>
       <label className="studio-radio-row">
-        <input
-          type="radio"
-          name={name}
-          checked={choice === 'once'}
-          disabled={disabled}
-          onChange={() => {
-            setError('');
-            onChange(applyReentryPolicy(node, 'once'));
-          }}
-        />
+        <input type="radio" name={name} checked={choice === 'once'} disabled={disabled} onChange={() => choose('once')} />
         <span>Only once</span>
       </label>
       <div className="studio-radio-row">
@@ -84,9 +70,7 @@ export function ReentryPolicyField({
             checked={choice === 'cooldown'}
             disabled={disabled}
             onChange={() => {
-              const restored = restoreCooldownInput({ amount, unit }, lastValid);
-              setAmount(restored.amount);
-              setUnit(restored.unit);
+              const restored = restoreCooldownInput({ amount, unit }, null);
               commitCooldown(restored.amount, restored.unit);
             }}
           />
@@ -102,25 +86,18 @@ export function ReentryPolicyField({
           aria-invalid={error !== ''}
           disabled={disabled || choice !== 'cooldown'}
           value={amount}
-          onChange={event => {
-            setAmount(event.target.value);
-            commitCooldown(event.target.value, unit);
-          }}
+          onChange={event => commitCooldown(event.target.value, unit)}
         />
         <select
           className="studio-input studio-reentry-unit"
           aria-label="Unit of time"
           disabled={disabled || choice !== 'cooldown'}
           value={unit}
-          onChange={event => {
-            const nextUnit = event.target.value as CooldownUnit;
-            setUnit(nextUnit);
-            commitCooldown(amount, nextUnit);
-          }}
+          onChange={event => commitCooldown(amount, event.target.value as CooldownUnit)}
         >
           {COOLDOWN_UNITS.map(option => (
             <option key={option} value={option}>
-              {option}
+              {cooldownUnitLabel(option, amount)}
             </option>
           ))}
         </select>
@@ -130,6 +107,7 @@ export function ReentryPolicyField({
           {error}
         </p>
       )}
+      <p className="studio-help">{REENTRY_SAME_EXPLANATION}</p>
     </fieldset>
   );
 }

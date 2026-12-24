@@ -471,15 +471,16 @@ export interface StepStateInput {
   readonly diffKind?: RunStepDiffKind | undefined;
   readonly pinned?: boolean | undefined;
   readonly runMode?: unknown;
+  readonly nodeType?: string | undefined;
 }
 
 const WAITING_STATUSES = new Set(['waiting', 'waiting_approval']);
 const CANCELED_STATUSES = new Set(['cancelled', 'canceled']);
 const KNOWN_STATUSES = new Set(['failed', 'running', 'succeeded', 'skipped', ...WAITING_STATUSES, ...CANCELED_STATUSES]);
 
-function resolveRunModeState(runMode: unknown): StepState | undefined {
+function resolveRunModeState(runMode: unknown, nodeType: string | undefined): StepState | undefined {
   if (runMode === 'manual') return { kind: 'run-mode', label: 'Asks first', tone: 'warning' };
-  if (runMode === 'draft') return { kind: 'run-mode', label: 'Skipped', tone: 'subtle' };
+  if (runMode === 'draft' && !(nodeType !== undefined && CHECK_TYPES.has(nodeType))) return { kind: 'run-mode', label: 'Skipped', tone: 'subtle' };
   return undefined;
 }
 
@@ -508,7 +509,7 @@ export function resolveStepState(input: StepStateInput): StepState | undefined {
   if (input.runStatus === 'succeeded' || (!input.runStatus && input.pathState === 'on-path')) {
     return { kind: 'done', label: 'Done', tone: 'brand' };
   }
-  return resolveRunModeState(input.runMode);
+  return resolveRunModeState(input.runMode, input.nodeType);
 }
 
 export function isStepDisabled(def: Record<string, unknown>): boolean {
@@ -670,6 +671,7 @@ export function FlowNodeCard({ id, data, selected }: NodeProps<Node<FlowNodeView
     diffKind,
     pinned: data.pinned,
     runMode: def.runMode,
+    nodeType: typeof def.type === 'string' ? def.type : undefined,
   });
 
   const isUnfinishedStatus = status === 'skipped' || (status !== undefined && !KNOWN_STATUSES.has(status));
@@ -689,6 +691,16 @@ export function FlowNodeCard({ id, data, selected }: NodeProps<Node<FlowNodeView
   const serviceClass = visual.serviceMark ? ' has-service-mark' : '';
   const appClass = visual.appSlug && !visual.channel ? ' has-app-icon' : '';
   const detail = buildStepDetail({ durationMs: data.durationMs, pinned: data.pinned && state?.kind !== 'pinned', receiptId: data.receiptId });
+  const pillAfterWord = down && visual.shape === 'end';
+  const pill = state ? (
+    <span
+      className={`studio-step-state-pill is-${state.kind} is-tone-${state.tone}${state.kind === 'diff' ? ` studio-node-diff-badge is-${diffKind}` : ''}`}
+      title={detail.length ? `${state.label} · ${detail.join(' · ')}` : state.label}
+    >
+      <StatePillIcon state={state} />
+      <span>{state.label}</span>
+    </span>
+  ) : null;
   const nodeTitle = [words.title, words.subtitle, state?.label, ...detail].filter(Boolean).join(' · ');
 
   return (
@@ -711,18 +723,11 @@ export function FlowNodeCard({ id, data, selected }: NodeProps<Node<FlowNodeView
         <StepIcon visual={visual} nodeType={nodeType} />
       </div>
 
-      {state && (
-        <span
-          className={`studio-step-state-pill is-${state.kind} is-tone-${state.tone}${state.kind === 'diff' ? ` studio-node-diff-badge is-${diffKind}` : ''}`}
-          title={detail.length ? `${state.label} · ${detail.join(' · ')}` : state.label}
-        >
-          <StatePillIcon state={state} />
-          <span>{state.label}</span>
-        </span>
-      )}
+      {!pillAfterWord && pill}
 
       <div className={`studio-step-words ${down ? 'is-ttb' : 'is-ltr'}`} title={words.title}>
         <div className="studio-step-title">{words.title}</div>
+        {pillAfterWord && pill}
         {words.subtitle && <div className="studio-step-subtitle">{words.subtitle}</div>}
         <StepWordLines
           shape={visual.shape}

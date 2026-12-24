@@ -2,6 +2,7 @@ import type { FlowAuditFinding, FlowOverlapFinding, FlowValidationFinding } from
 import { findSkippedStepReferences, isDirectMessageTool, readRunMode } from './run-mode';
 import type { StudioFlow, StudioNode, ValidationSummary } from './types';
 import type { OverlapsResult, ServerAuditResult } from './insights-api';
+import { friendlyStepText } from './friendly-text';
 
 export type ServerCheckState =
   | { readonly status: 'idle' }
@@ -123,6 +124,34 @@ export function collectNodes(nodes: readonly StudioNode[], depth = 0): StudioNod
   return all;
 }
 
+export function withoutUnfinishedRuleFindings(
+  flow: StudioFlow,
+  validation: ValidationSummary,
+  pendingErrors: Readonly<Record<string, string>>,
+): ValidationSummary {
+  const unfinished = new Set(Object.keys(pendingErrors).map(nodeId => selectableStepId(flow, nodeId)));
+  if (unfinished.size === 0) return validation;
+  const hidden = new Set<FlowValidationFinding>();
+  const findingsByNode = new Map<string, FlowValidationFinding[]>();
+  for (const [nodeId, list] of validation.findingsByNode) {
+    const kept = list.filter(finding => {
+      const drop = finding.rule.startsWith('R04_') && unfinished.has(nodeId);
+      if (drop) hidden.add(finding);
+      return !drop;
+    });
+    findingsByNode.set(nodeId, kept);
+  }
+  if (hidden.size === 0) return validation;
+  const findings = validation.findings.filter(finding => !hidden.has(finding));
+  return {
+    ...validation,
+    findings,
+    findingsByNode,
+    errorCount: findings.filter(finding => finding.severity === 'error').length,
+    warningCount: findings.filter(finding => finding.severity === 'warning').length,
+  };
+}
+
 export function selectableStepId(flow: StudioFlow, nodeId: string): string {
   if (flow.trigger.id === nodeId) return nodeId;
   for (const top of flow.nodes) {
@@ -179,8 +208,14 @@ function nodeIdForFinding(validation: ValidationSummary, finding: FlowValidation
   return undefined;
 }
 
-function fromValidation(flow: StudioFlow, validation: ValidationSummary): CheckFinding[] {
-  return validation.findings.map((finding, index) => {
+function fromValidation(flow: StudioFlow, validation: ValidationSummary, unfinished: ReadonlySet<string>): CheckFinding[] {
+  const kept = validation.findings.filter(finding => {
+    if (!finding.rule.startsWith('R04_')) return true;
+    const owner = nodeIdForFinding(validation, finding);
+    return owner === undefined || !unfinished.has(owner);
+  });
+  return kept.map(finding => {
+    const index = validation.findings.indexOf(finding);
     const mapped = nodeIdForFinding(validation, finding);
     const nested = resolveFindingNodes(flow, finding.path);
     const nodeId = mapped;
@@ -220,10 +255,15 @@ function localKeys(validation: ValidationSummary | null | undefined): Set<string
   return keys;
 }
 
-function fromAudit(findings: readonly FlowAuditFinding[], skipKeys: ReadonlySet<string>): CheckFinding[] {
+function fromAudit(
+  findings: readonly FlowAuditFinding[],
+  skipKeys: ReadonlySet<string>,
+  unfinished: ReadonlySet<string>,
+): CheckFinding[] {
   const result: CheckFinding[] = [];
   for (const finding of findings) {
-    if (finding.code === 'FLOW_OVERLAP') continue;
+    if (finding.code === 'FLOW_OVERLAP' || finding.code === 'DRAFT_NODE_REFERENCED') continue;
+    if (finding.code.startsWith('R04_') && finding.nodeId !== undefined && unfinished.has(finding.nodeId)) continue;
     if (skipKeys.has(`${finding.code}\u0000${finding.message}`)) continue;
     result.push({
       id: `audit:${finding.id}`,
@@ -258,10 +298,8 @@ function directMessageWarnings(flow: StudioFlow): CheckFinding[] {
   }));
 }
 
-function skippedStepWarnings(flow: StudioFlow, audit: readonly FlowAuditFinding[]): CheckFinding[] {
-  const echoed = new Set(audit.filter(finding => finding.code === 'DRAFT_NODE_REFERENCED').map(finding => finding.nodeId ?? ''));
+function skippedStepWarnings(flow: StudioFlow): CheckFinding[] {
   return findSkippedStepReferences(flow)
-    .filter(reference => !echoed.has(reference.nodeId))
     .map(reference => ({
       id: `skipped:${reference.nodeId}:${reference.skippedId}`,
       section: 'worth-a-look',
@@ -300,19 +338,26 @@ export function buildCheckReport(input: CheckInput): CheckReport {
   const sameStart = fromOverlaps(input.overlaps ?? [], input.flow.slug);
   const suggestionsUnavailable = input.audit === 'unavailable';
   const state: CheckState = input.validationFailed ? 'failed' : input.validation ? 'ready' : 'not-run';
-  const local = state === 'ready' && input.validation ? fromValidation(input.flow, input.validation) : [];
-  const pending = fromPendingInspectorErrors(input.flow, input.pendingInspectorErrors ?? {});
-  const flowWarnings = [...directMessageWarnings(input.flow), ...skippedStepWarnings(input.flow, auditList)];
+  const pendingErrors = input.pendingInspectorErrors ?? {};
+  const unfinished = new Set(Object.keys(pendingErrors).map(nodeId => selectableStepId(input.flow, nodeId)));
+  const local = state === 'ready' && input.validation ? fromValidation(input.flow, input.validation, unfinished) : [];
+  const pending = fromPendingInspectorErrors(input.flow, pendingErrors);
+  const flowWarnings = [...directMessageWarnings(input.flow), ...skippedStepWarnings(input.flow)];
   const all = [
     ...pending,
     ...local,
     ...rawSecretFindings(input.rawSecretPaths ?? []),
     ...flowWarnings,
-    ...fromAudit(auditList, localKeys(input.validation)),
+    ...fromAudit(auditList, localKeys(input.validation), unfinished),
   ];
-  const mustFix = all.filter(finding => finding.section === 'must-fix');
-  const worthALook = all.filter(finding => finding.section === 'worth-a-look');
-  const suggestions = all.filter(finding => finding.section === 'suggestion');
+  const friendly = all.map(finding => ({
+    ...finding,
+    message: friendlyStepText(input.flow, finding.message),
+    suggestion: friendlyStepText(input.flow, finding.suggestion),
+  }));
+  const mustFix = friendly.filter(finding => finding.section === 'must-fix');
+  const worthALook = friendly.filter(finding => finding.section === 'worth-a-look');
+  const suggestions = friendly.filter(finding => finding.section === 'suggestion');
   const firstProblem = mustFix[0] ?? worthALook[0];
   return {
     state,

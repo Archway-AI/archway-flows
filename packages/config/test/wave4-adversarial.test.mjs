@@ -424,6 +424,12 @@ test('simulator applies runMode before dispatch for every executable node type',
       const step = stepsOf(result).n;
       assert.ok(step, label);
       assert.equal(step.status, 'succeeded', label);
+      const ignoredDraft = runMode === 'draft' && (node.type === 'branch' || node.type === 'switch');
+      if (ignoredDraft) {
+        assert.notEqual(step.output?.skipped, true, label);
+        assert.equal(step.output?.runMode, undefined, label);
+        continue;
+      }
       assert.equal(step.output.runMode, runMode, label);
       assert.equal(step.output.skipped === true, runMode === 'draft', label);
       assert.equal(step.paused === true, runMode === 'manual', label);

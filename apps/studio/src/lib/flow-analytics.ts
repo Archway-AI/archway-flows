@@ -7,6 +7,7 @@ import type {
 
 export const NUMBERS_STORAGE_KEY = 'archway-flows.studio.numbers';
 export const NUMBERS_UNAVAILABLE_MESSAGE = 'Numbers are not available right now';
+export const NUMBERS_AFTER_PUBLISH_MESSAGE = 'Numbers start after you publish.';
 export const MIN_FINISHED_FOR_PERCENT = 20;
 export const SPARKLINE_HEIGHT = 56;
 export const SPARKLINE_WIDTH = 300;
@@ -15,6 +16,7 @@ export type NumbersState =
   | { readonly status: 'off' }
   | { readonly status: 'loading' }
   | { readonly status: 'unavailable' }
+  | { readonly status: 'none' }
   | { readonly status: 'ready'; readonly analytics: FlowAnalyticsResponse };
 
 export type MetricTone = 'muted' | 'danger' | 'warning';
@@ -90,6 +92,10 @@ export function findNodeSummary(analytics: FlowAnalyticsResponse, nodeId: string
   return analytics.nodes.find(node => node.nodeId === nodeId) ?? EMPTY_SUMMARY(nodeId);
 }
 
+export function noRunsText(windowDays: number): string {
+  return `No runs in the last ${windowDays === 1 ? 'day' : `${windowDays} days`}`;
+}
+
 export function buildStepMetrics(input: {
   readonly shape: MetricStepShape;
   readonly nodeType: string;
@@ -98,41 +104,37 @@ export function buildStepMetrics(input: {
 }): StepMetrics | null {
   const { shape, nodeType, analytics } = input;
   const summary = findNodeSummary(analytics, input.nodeId);
-  const muted = (text: string): MetricPart => ({ text, tone: 'muted' });
+  const quiet = analytics.totalRuns === 0;
+  const part = (count: number, label: string, tone: MetricTone = 'muted'): MetricPart[] =>
+    quiet && count === 0 ? [] : [{ text: `${formatCount(count)} ${label}`, tone }];
+  const line = (parts: MetricPart[]): StepMetrics | null => (parts.length === 0 ? null : { placement: 'line', parts });
   if (shape === 'start') {
     return {
       placement: 'line',
-      parts: [muted(analytics.totalRuns === 0 ? 'No runs yet' : `${formatCount(analytics.totalRuns)} started`)],
-    };
-  }
-  if (shape === 'check') {
-    return { placement: 'line', parts: [muted(`${formatCount(summary.succeeded + summary.failed)} checked`)] };
-  }
-  if (shape === 'approval') {
-    return {
-      placement: 'line',
       parts: [
-        { text: `${formatCount(summary.waiting)} waiting`, tone: 'warning' },
-        muted(`${formatCount(summary.succeeded)} done`),
+        {
+          text: quiet ? noRunsText(analytics.windowDays) : `${formatCount(analytics.totalRuns)} started`,
+          tone: 'muted',
+        },
       ],
     };
   }
+  if (shape === 'check') return line(part(summary.succeeded + summary.failed, 'checked'));
+  if (shape === 'approval') {
+    return line(
+      summary.waiting > 0
+        ? [...part(summary.waiting, 'waiting', 'warning'), ...part(summary.succeeded, 'done')]
+        : part(summary.succeeded, 'done'),
+    );
+  }
   if (shape === 'end') {
     const exited = nodeType === 'stop_and_error' ? summary.failed : summary.succeeded;
-    return { placement: 'after-word', parts: [muted(formatCount(exited))] };
+    if (quiet && exited === 0) return null;
+    return { placement: 'after-word', parts: [{ text: formatCount(exited), tone: 'muted' }] };
   }
-  if (shape === 'wait' && WAIT_TYPES.has(nodeType)) {
-    return {
-      placement: 'line',
-      parts: [{ text: `${formatCount(summary.waiting)} waiting`, tone: 'muted' }],
-    };
-  }
-  if (shape === 'wait' || RULE_TYPES.has(nodeType)) {
-    return { placement: 'line', parts: [muted(`${formatCount(summary.succeeded)} done`)] };
-  }
-  const parts: MetricPart[] = [muted(`${formatCount(summary.succeeded)} done`)];
-  if (summary.failed > 0) parts.push({ text: `${formatCount(summary.failed)} failed`, tone: 'danger' });
-  return { placement: 'line', parts };
+  if (shape === 'wait' && WAIT_TYPES.has(nodeType)) return line(part(summary.waiting, 'waiting'));
+  if (shape === 'wait' || RULE_TYPES.has(nodeType)) return line(part(summary.succeeded, 'done'));
+  return line([...part(summary.succeeded, 'done'), ...(summary.failed > 0 ? part(summary.failed, 'failed', 'danger') : [])]);
 }
 
 export function metricsText(metrics: StepMetrics): string {
@@ -153,6 +155,15 @@ export function failurePercent(summary: Pick<NodeAnalyticsSummary, 'succeeded' |
   return Number(((summary.failed / finished) * 100).toFixed(1));
 }
 
+export function failurePercentText(summary: Pick<NodeAnalyticsSummary, 'succeeded' | 'failed'>): string | null {
+  const finished = summary.succeeded + summary.failed;
+  if (finished < MIN_FINISHED_FOR_PERCENT) return null;
+  const exact = (summary.failed / finished) * 100;
+  if (exact > 0 && exact < 0.1) return 'under 0.1%';
+  if (exact > 99.9 && exact < 100) return 'over 99.9%';
+  return `${Number(exact.toFixed(1))}%`;
+}
+
 export function formatDuration(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return '0 ms';
   if (ms < 1000) return `${Math.round(ms)} ms`;
@@ -167,18 +178,23 @@ export interface PanelMetricRow {
 }
 
 export function buildPanelMetrics(summary: NodeAnalyticsSummary): readonly PanelMetricRow[] {
-  const percent = failurePercent(summary);
-  return [
-    { label: 'Waiting', value: formatCount(summary.waiting) },
+  const percent = failurePercentText(summary);
+  const rows: PanelMetricRow[] = [
+    { label: 'Waiting now', value: formatCount(summary.waiting) },
     { label: 'Done', value: formatCount(summary.succeeded) },
     {
       label: 'Failed',
-      value: percent === null ? formatCount(summary.failed) : `${formatCount(summary.failed)} (${percent}%)`,
+      value: percent === null ? formatCount(summary.failed) : `${formatCount(summary.failed)} (${percent})`,
     },
     { label: 'Skipped', value: formatCount(summary.skipped) },
-    { label: 'Average time', value: formatDuration(summary.avgDurationMs) },
-    { label: '95 of 100 finish within', value: formatDuration(summary.p95DurationMs) },
   ];
+  if (summary.succeeded + summary.failed >= MIN_FINISHED_FOR_PERCENT) {
+    rows.push(
+      { label: 'Average time', value: formatDuration(summary.avgDurationMs) },
+      { label: '95 of 100 finish within', value: formatDuration(summary.p95DurationMs) },
+    );
+  }
+  return rows;
 }
 
 export function isDropAnomaly(anomaly: TriggerAnomalyReport | undefined): anomaly is TriggerAnomalyReport {

@@ -273,7 +273,8 @@ describe('review 41 item 4: an unfinished condition is a Check problem', () => {
     const after = document.querySelector('[role="alertdialog"]');
     expect(after).not.toBeNull();
     expect(after?.querySelector('[role="alert"]')?.textContent).toContain('Add at least one choice.');
-    expect(after?.querySelector('[role="alert"]')?.textContent).toContain('route');
+    expect(after?.querySelector('[role="alert"]')?.textContent).toContain('Route');
+    expect(after?.querySelector('[role="alert"]')?.textContent).not.toContain('route:');
     expect(saveDraft).not.toHaveBeenCalled();
   });
 });

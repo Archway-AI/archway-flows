@@ -23,6 +23,7 @@ import {
   buildCheckReport,
   checkButtonView,
   findDirectMessageSteps,
+  publishBlocked,
   sameStartText,
   type CheckInput,
   type ServerCheckState,
@@ -261,10 +262,10 @@ describe('Numbers on the steps', () => {
     expect(line('check', 'check', 'branch')!.parts.map(part => part.tone)).toEqual(['muted']);
   });
 
-  it('says No runs yet on the start only', () => {
+  it('names the period on the start when nothing started and shows no zeros on other steps', () => {
     const empty = analyticsOf({ totalRuns: 0, nodes: [] });
-    expect(metricsText(buildStepMetrics({ shape: 'start', nodeType: 'manual', nodeId: 'start', analytics: empty })!)).toBe('No runs yet');
-    expect(metricsText(buildStepMetrics({ shape: 'action', nodeType: 'http_request', nodeId: 'x', analytics: empty })!)).toBe('0 done');
+    expect(metricsText(buildStepMetrics({ shape: 'start', nodeType: 'manual', nodeId: 'start', analytics: empty })!)).toBe('No runs in the last 30 days');
+    expect(buildStepMetrics({ shape: 'action', nodeType: 'http_request', nodeId: 'x', analytics: empty })).toBeNull();
   });
 
   it('draws the lines in the step words with colors by tone', () => {
@@ -338,7 +339,7 @@ describe('Numbers in the step panel', () => {
 
   it('shows waiting, done, failed, skipped, average time and the 95 of 100 line', () => {
     const html = renderToStaticMarkup(<StepMetricsPanel numbers={ready(analytics)} nodeId="send" isTrigger={false} />);
-    for (const label of ['Waiting', 'Done', 'Failed', 'Skipped', 'Average time', '95 of 100 finish within']) {
+    for (const label of ['Waiting now', 'Done', 'Failed', 'Skipped', 'Average time', '95 of 100 finish within']) {
       expect(html).toContain(`>${label}<`);
     }
     expect(html).toContain('1.5 s');
@@ -373,7 +374,7 @@ describe('Numbers in the step panel', () => {
     expect(renderToStaticMarkup(<StepMetricsPanel numbers={{ status: 'loading' }} nodeId="send" isTrigger={false} />)).toContain('aria-busy="true"');
     const workspace = readFileSync(new URL('../../components/FlowsStudioWorkspace.tsx', import.meta.url), 'utf8');
     expect(workspace).toContain("numbers.status === 'unavailable'");
-    expect(workspace).toContain('{NUMBERS_UNAVAILABLE_MESSAGE}');
+    expect(workspace).toContain('NUMBERS_UNAVAILABLE_MESSAGE');
   });
 
   it('puts the start total in the Last days section and its chart with the main fields', () => {
@@ -382,7 +383,8 @@ describe('Numbers in the step panel', () => {
     expect(html).toContain('1,310');
     expect(html).not.toContain('Starts fell');
     const none = renderToStaticMarkup(<StepMetricsPanel numbers={ready(analyticsOf({ totalRuns: 0, anomaly: anomalyOf({ detected: false }) }))} nodeId="start" isTrigger />);
-    expect(none).toContain('No runs yet');
+    expect(none).toContain('No runs in the last 30 days');
+    expect(none).not.toContain('No runs yet');
     const inspector = readFileSync(new URL('../../components/NodeInspector.tsx', import.meta.url), 'utf8');
     const chart = inspector.indexOf('<TriggerAnomalyChart');
     const reentry = inspector.indexOf('<ReentryPolicyField');
@@ -395,7 +397,7 @@ describe('Numbers in the step panel', () => {
   });
 
   it('writes durations a person can read', () => {
-    const rows = buildPanelMetrics(summary('x', { avgDurationMs: 420, p95DurationMs: 125_000 }));
+    const rows = buildPanelMetrics(summary('x', { succeeded: 30, avgDurationMs: 420, p95DurationMs: 125_000 }));
     expect(rows.find(row => row.label === 'Average time')!.value).toBe('420 ms');
     expect(rows.find(row => row.label === '95 of 100 finish within')!.value).toBe('2.1 min');
   });
@@ -554,7 +556,8 @@ describe('When this step runs', () => {
     expect(shouldShowRunMode({ id: 'b', type: 'wait' })).toBe(false);
     expect(shouldShowRunMode({ id: 'b', type: 'wait', runMode: 'live' })).toBe(false);
     expect(shouldShowRunMode({ id: 'b', type: 'wait', runMode: 'manual' })).toBe(true);
-    expect(shouldShowRunMode({ id: 'b', type: 'branch', runMode: 'draft' })).toBe(true);
+    expect(shouldShowRunMode({ id: 'b', type: 'branch', runMode: 'draft' })).toBe(false);
+    expect(shouldShowRunMode({ id: 'b', type: 'branch', runMode: 'manual' })).toBe(true);
   });
 
   it('puts a pill on the canvas step only when it is not live, and after every state word', () => {
@@ -662,7 +665,7 @@ describe('How often can the same person or item start this', () => {
   });
 
   it('draws the heading and the three choices with the saved one chosen', () => {
-    const always = renderToStaticMarkup(<ReentryPolicyField node={trigger} disabled={false} onChange={() => undefined} />);
+    const always = renderToStaticMarkup(<ReentryPolicyField node={trigger} disabled={false} draft={undefined} onDraftChange={() => undefined} onChange={() => undefined} />);
     expect(always).toContain('How often can the same person or item start this?');
     expect(always).toContain('Every time');
     expect(always).toContain('Only once');
@@ -671,10 +674,10 @@ describe('How often can the same person or item start this', () => {
     expect(always).toContain('hours');
     expect(always).toContain('days');
     expect(always).toMatch(/<input type="radio"[^>]*checked=""[^>]*\/><span>Every time/);
-    const once = renderToStaticMarkup(<ReentryPolicyField node={{ ...trigger, reentryPolicy: 'once' }} disabled={false} onChange={() => undefined} />);
+    const once = renderToStaticMarkup(<ReentryPolicyField node={{ ...trigger, reentryPolicy: 'once' }} disabled={false} draft={undefined} onDraftChange={() => undefined} onChange={() => undefined} />);
     expect(once).toMatch(/checked=""[^>]*\/><span>Only once/);
     const cooldown = renderToStaticMarkup(
-      <ReentryPolicyField node={{ ...trigger, reentryPolicy: { kind: 'cooldown', seconds: 604800 } }} disabled={false} onChange={() => undefined} />,
+      <ReentryPolicyField node={{ ...trigger, reentryPolicy: { kind: 'cooldown', seconds: 604800 } }} disabled={false} draft={undefined} onDraftChange={() => undefined} onChange={() => undefined} />,
     );
     expect(cooldown).toMatch(/checked=""[^>]*\/><span>Again after/);
     expect(cooldown).toContain('value="7"');
@@ -866,7 +869,7 @@ describe('Check with the server', () => {
     expect(report.problemCount).toBe(2);
   });
 
-  it('does not list the skipped result twice when the server found it too', () => {
+  it('keeps only the local warning for a skipped result and drops the server error', () => {
     const risky = flowOf(
       [
         { id: 'lookup', type: 'http_request', runMode: 'draft' },
@@ -879,8 +882,9 @@ describe('Check with the server', () => {
       baseValidation(),
       serverReady([finding({ id: 'x', severity: 'error', code: 'DRAFT_NODE_REFERENCED', nodeId: 'notify' })]),
     );
-    expect(report.mustFix).toHaveLength(1);
-    expect(report.worthALook.filter(item => item.code === 'DRAFT_NODE_REFERENCED')).toHaveLength(0);
+    expect(report.mustFix).toHaveLength(0);
+    expect(report.worthALook.filter(item => item.code === 'DRAFT_NODE_REFERENCED')).toHaveLength(1);
+    expect(publishBlocked(report)).toBe(false);
   });
 
   it('gives each entry a Show step button only when it has a step', () => {
@@ -1242,9 +1246,9 @@ describe('the stacked editor', () => {
     }
   });
 
-  it('shows No runs yet on the start only when nothing has run', () => {
+  it('shows the period on the start when nothing has run', () => {
     const empty = ready(analyticsOf({ totalRuns: 0, anomaly: anomalyOf({ detected: false }) }));
-    expect(wordsOf(card({ id: 'start', type: 'manual' }, { numbers: empty }))).toContain('No runs yet');
+    expect(wordsOf(card({ id: 'start', type: 'manual' }, { numbers: empty }))).toContain('No runs in the last 30 days');
     expect(wordsOf(card({ id: 'start', type: 'manual' }, { numbers: empty }))).not.toContain('Fewer starts');
   });
 
