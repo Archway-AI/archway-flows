@@ -212,6 +212,7 @@ export function upstreamIds(flow: StudioFlow, nodeId: string): Set<string> {
 
 export interface ObservedSchemaFilterOptions {
   baselineFlow?: StudioFlow | null;
+  pinnedIdentities?: ReadonlyMap<string, StudioObservedNodeMetadata>;
   runFlowVersionId?: string | null;
   currentFlowVersionId?: string | null;
 }
@@ -430,11 +431,14 @@ export function isNodePinEligible(
     baselineFlow?: StudioFlow | null;
     serverNodeMeta?: Record<string, StudioObservedNodeMetadata>;
     suppressedPinNodeIds?: readonly string[];
+    pinnedIdentities?: ReadonlyMap<string, StudioObservedNodeMetadata>;
   },
 ): boolean {
   if (!Object.hasOwn(flow.pinData ?? {}, node.id)) return false;
   if (options?.suppressedPinNodeIds?.includes(node.id)) return false;
   if (node.type !== 'http_request') return true;
+  const recordedIdentity = options?.pinnedIdentities?.get(node.id);
+  if (recordedIdentity) return nodesMatchObservationIdentity(node, recordedIdentity);
   const curPin = flow.pinData![node.id];
   const baseNode = options?.baselineFlow?.nodes.find(candidate => candidate.id === node.id);
   const basePin =
@@ -578,6 +582,7 @@ export function mergeLocalObservedSchemas(
       const pinEligible = isNodePinEligible(node, flow, {
         baselineFlow: options?.baselineFlow,
         serverNodeMeta: serverMeta,
+        pinnedIdentities: options?.pinnedIdentities,
       });
       if (!pinEligible) {
         suppressedPinNodeIds.push(node.id);

@@ -49,6 +49,14 @@ test('read-only policy, governed ledger lifecycle and digest pins', async () => 
     const completions: string[] = []; const governed = new ConnectMcpToolExecutor({ baseUrl: f.baseUrl, tokenResolver: () => 'token', allowInsecureLocalhostForTests: true, warrantVerifier: async () => ({ ok: true, actionId: 'action1' }), completeAction: async p => { completions.push(p.status); } });
     await governed.callTool({ ...ctx, allowGovernedWrites: true, schemaHashes: { lookup: computeToolDigest(write) }, warrant: { actionId: 'action1', warrantToken: 'test-warrant', orgId: 'org1', tool: 'lookup', expiresAt: Date.now() + 60_000 } }, { name: 'lookup', arguments: {} }, signal);
     assert.deepEqual(completions, ['succeeded']); assert.equal(f.calls.at(-1).params._meta.idempotencyKey, 'action1'); assert.equal(f.calls.at(-1).headers['idempotency-key'], 'action1');
+    const keyed = new ConnectMcpToolExecutor({ baseUrl: f.baseUrl, tokenResolver: () => 'token', allowInsecureLocalhostForTests: true, warrantVerifier: async p => ({ ok: true, actionId: p.warrant.actionId }), completeAction: async () => {} });
+    for (const actionId of ['action2', 'action3']) {
+      await keyed.callTool({ ...ctx, allowGovernedWrites: true, idempotencyKey: 'agent-loop:business', schemaHashes: { lookup: computeToolDigest(write) }, warrant: { actionId, warrantToken: 'test-warrant', orgId: 'org1', tool: 'lookup', expiresAt: Date.now() + 60_000 } }, { name: 'lookup', arguments: {} }, signal);
+      assert.equal(f.calls.at(-1).params._meta.idempotencyKey, 'agent-loop:business'); assert.equal(f.calls.at(-1).headers['idempotency-key'], 'agent-loop:business');
+    }
+    const before = f.calls.length;
+    await assert.rejects(keyed.callTool({ ...ctx, allowGovernedWrites: true, idempotencyKey: 'bad key\r\nx-injected: 1', schemaHashes: { lookup: computeToolDigest(write) }, warrant: { actionId: 'action4', warrantToken: 'test-warrant', orgId: 'org1', tool: 'lookup', expiresAt: Date.now() + 60_000 } }, { name: 'lookup', arguments: {} }, signal), (e: unknown) => e instanceof AgentError && e.code === 'AGENT_TOOL_NOT_READ_ONLY');
+    assert.equal(f.calls.length, before);
     await assert.rejects(f.executor.callTool({ ...ctx, schemaHashes: { lookup: `sha256:${'0'.repeat(64)}` } }, { name: 'lookup', arguments: {} }, signal), (e: unknown) => e instanceof AgentError && e.code === 'AGENT_TOOL_NOT_ALLOWED');
   } finally { await close(f.server); }
   const g = await connectFixture(); try { await g.executor.callTool({ ...ctx, schemaHashes: { lookup: computeToolDigest(descriptor) } }, { name: 'lookup', arguments: {} }, signal); assert.deepEqual(g.methods, ['tools/list', 'tools/call']); } finally { await close(g.server); }
@@ -215,8 +223,156 @@ test('unsafe governed results seal unknown, never succeeded', async () => {
   await assert.rejects(executor.callTool({ ...ctx, allowGovernedWrites: true, schemaHashes: { lookup: computeToolDigest(write) }, warrant: { actionId: 'a', warrantToken: 't', orgId: 'org1', tool: 'lookup', expiresAt: Date.now() + 10_000 } }, { name: 'lookup', arguments: {} }, new AbortController().signal)); assert.deepEqual(statuses, ['unknown']);
 });
 
+test('a governed write stopped after verification but before dispatch is never sealed unknown', async () => {
+  const write = { ...descriptor, annotations: { ...descriptor.annotations!, readOnlyHint: false } };
+  const pin = computeToolDigest(write);
+  const governedCtx = () => ({ ...ctx, allowGovernedWrites: true, schemaHashes: { lookup: pin }, warrant: { actionId: 'a', warrantToken: 't', orgId: 'org1', tool: 'lookup', expiresAt: Date.now() + 10_000 } });
+  const harness = (onVerified?: () => void, failDispatch = false) => {
+    const statuses: string[] = []; const methods: string[] = []; let verifies = 0;
+    const executor = new ConnectMcpToolExecutor({
+      baseUrl: 'https://connect.example', tokenResolver: () => 'token',
+      warrantVerifier: async () => { verifies++; onVerified?.(); return { ok: true, actionId: 'a' }; },
+      completeAction: async p => { statuses.push(p.status); },
+      fetch: async (_url, init) => {
+        const method = JSON.parse(String(init?.body)).method; methods.push(method);
+        if (method === 'tools/list') return Response.json({ jsonrpc: '2.0', id: 1, result: { tools: [write] } });
+        if (failDispatch) throw new Error('connection reset');
+        return Response.json({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: 'written' }] } });
+      },
+    });
+    return { executor, statuses, methods, verifies: () => verifies };
+  };
+
+  const rejected = harness();
+  await assert.rejects(
+    rejected.executor.callTool(governedCtx(), { name: 'lookup', arguments: {} }, new AbortController().signal, () => { throw new AgentError('AGENT_TIMEOUT', 'refused before dispatch'); }),
+    (e: unknown) => e instanceof AgentError && e.code === 'AGENT_TIMEOUT',
+  );
+  assert.equal(rejected.verifies(), 1);
+  assert.deepEqual(rejected.methods, ['tools/list']);
+  assert.deepEqual(rejected.statuses, []);
+
+  const controller = new AbortController(); let announced = 0;
+  const aborted = harness(() => controller.abort());
+  await assert.rejects(
+    aborted.executor.callTool(governedCtx(), { name: 'lookup', arguments: {} }, controller.signal, () => { announced++; }),
+    (e: unknown) => e instanceof AgentError && e.code === 'AGENT_TIMEOUT',
+  );
+  assert.equal(aborted.verifies(), 1);
+  assert.equal(announced, 0);
+  assert.deepEqual(aborted.methods, ['tools/list']);
+  assert.deepEqual(aborted.statuses, []);
+
+  const dropped = harness(undefined, true); let dispatches = 0;
+  await assert.rejects(dropped.executor.callTool(governedCtx(), { name: 'lookup', arguments: {} }, new AbortController().signal, () => { dispatches++; }));
+  assert.equal(dispatches, 1);
+  assert.deepEqual(dropped.methods, ['tools/list', 'tools/call']);
+  assert.deepEqual(dropped.statuses, ['unknown']);
+
+  const delivered = harness();
+  const result = await delivered.executor.callTool(governedCtx(), { name: 'lookup', arguments: {} }, new AbortController().signal);
+  assert.equal(result.ledgerSealed, 'succeeded');
+  assert.deepEqual(delivered.statuses, ['succeeded']);
+});
+
 test('OTLP refuses oversized individual spans and cancels failed responses', async () => {
   let calls = 0; let cancellations = 0; let errors = 0; const exporter = new OtlpHttpJsonExporter({ endpoint: 'https://collector.example', onError: () => { errors++; }, fetch: async () => { calls++; return new Response(new ReadableStream({ cancel() { cancellations++; } }), { status: 500 }); } });
   const span = { traceId: '1'.repeat(32), spanId: '2'.repeat(16), name: 'test', startTimeUnixNano: '1', endTimeUnixNano: '2', attributes: { text: 'a'.repeat(1024 * 1024) } };
   await exporter.export([span]); assert.equal(calls, 0); await exporter.export([{ ...span, attributes: {} }]); assert.equal(calls, 1); assert.equal(cancellations, 1); assert.equal(errors, 1);
+});
+
+test('an aborted signal stops the bounded agent before the next provider turn or tool dispatch', async () => {
+  const invoked: string[] = [];
+  let providerCalls = 0;
+  const pendingTool = new AbortController();
+  let toolStarted = (): void => {};
+  const started = new Promise<void>(resolve => { toolStarted = resolve; });
+  let toolSignal: AbortSignal | undefined;
+  const provider: AgentModelProvider = {
+    async complete() {
+      providerCalls += 1;
+      return { toolCalls: [{ id: 'a', name: 'lookup', arguments: {} }, { id: 'b', name: 'lookup', arguments: { next: true } }], usage: { inputTokens: 2, outputTokens: 1 }, finishReason: 'tool_calls' as const };
+    },
+  };
+  const toolExecutor = {
+    async listTools() { return [descriptor]; },
+    async callTool(_context: unknown, toolCall: { name: string }, signal: AbortSignal) {
+      invoked.push(toolCall.name);
+      toolSignal = signal;
+      toolStarted();
+      return await new Promise<{ content: string }>(() => {});
+    },
+  };
+  const running = runBoundedAgent({ ...request, timeoutMs: 30_000 }, { provider, toolExecutor }, { signal: pendingTool.signal });
+  await started;
+  assert.equal(toolSignal?.aborted, false);
+  pendingTool.abort();
+  const stopped = await running;
+  assert.equal(toolSignal?.aborted, true);
+  assert.equal(stopped.ok, false);
+  if (!stopped.ok) assert.equal(stopped.code, 'AGENT_TIMEOUT');
+  assert.equal(providerCalls, 1);
+  assert.deepEqual(invoked, ['lookup']);
+
+  const alreadyAborted = new AbortController();
+  alreadyAborted.abort();
+  let neverCalled = 0;
+  const neverStarted = await runBoundedAgent(request, { provider: { async complete() { neverCalled += 1; return call(); } }, toolExecutor: noTools }, { signal: alreadyAborted.signal });
+  assert.equal(neverStarted.ok, false);
+  if (!neverStarted.ok) assert.equal(neverStarted.code, 'AGENT_TIMEOUT');
+  assert.equal(neverCalled, 0);
+});
+
+test('closing the HTTP connection stops a legacy bounded agent before it executes a tool', async () => {
+  const secret = 'internal-secret';
+  const nowSec = 1_800_000_000;
+  const path = '/activities/agent.run';
+  const invoked: string[] = [];
+  let providerCalls = 0;
+  let providerSignal: AbortSignal | undefined;
+  let providerStarted = (): void => {};
+  const started = new Promise<void>(resolve => { providerStarted = resolve; });
+  let releaseProvider = (): void => {};
+  const released = new Promise<void>(resolve => { releaseProvider = resolve; });
+  let runFinished = (): void => {};
+  const finished = new Promise<void>(resolve => { runFinished = resolve; });
+  let socketClosed = (): void => {};
+  const disconnected = new Promise<void>(resolve => { socketClosed = resolve; });
+  const provider: AgentModelProvider = {
+    async complete(_turn, signal) {
+      providerCalls += 1;
+      providerSignal = signal;
+      providerStarted();
+      await released;
+      return call();
+    },
+  };
+  const toolExecutor = {
+    async listTools() { return [descriptor]; },
+    async callTool(_context: unknown, toolCall: { name: string }) { invoked.push(toolCall.name); return { content: 'found' }; },
+  };
+  const server = createAgentActivityServer({ internalAuthSecret: secret, nowSec, deps: { provider, toolExecutor, otelExporter: { export: () => runFinished() } } });
+  server.on('connection', socket => socket.on('close', () => socketClosed()));
+  const url = new URL(await listen(server));
+  const body = JSON.stringify({ ...request, timeoutMs: 30_000 });
+  try {
+    const client = http.request({ host: url.hostname, port: url.port, path, method: 'POST', headers: { 'x-archway-internal-signature': signInternalRequest('POST', path, body, secret, nowSec), 'x-archway-org-id': 'org1', 'content-length': Buffer.byteLength(body) } });
+    client.on('error', () => {});
+    client.end(body);
+    await started;
+    assert.equal(providerSignal?.aborted, false);
+    client.destroy();
+    await disconnected;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const abortedOnDisconnect = providerSignal?.aborted;
+    releaseProvider();
+    await finished;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(abortedOnDisconnect, true);
+    assert.equal(providerCalls, 1);
+    assert.deepEqual(invoked, []);
+  } finally {
+    releaseProvider();
+    await close(server);
+  }
 });

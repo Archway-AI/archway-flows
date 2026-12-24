@@ -112,3 +112,125 @@ test("selectors ignore identifiers, labels and element-scoped paths", () => {
     assert.deepEqual(stale(approval, { ...choice, selector: { $expr } }), ["choice"]);
   }
 });
+
+const pin = fill => `sha256:${fill.repeat(64)}`;
+const gate = {
+  id: "gate", type: "approval", ledgerAction: "commerce.order.refund",
+  governedTool: "orders.refund", governedSchemaHash: pin("a"),
+  governedArgs: { orderId: { $expr: "trigger.order_id" }, amountCents: 500 },
+  risk: "high", target: { $expr: "concat('order:', trigger.order_id)" },
+  subject: { $expr: "trigger.user_id" }, expiresInSec: 3600,
+  input: { orderId: { $expr: "trigger.order_id" } },
+};
+const bounded = {
+  id: "triage", type: "agent_loop", instructions: "Refund the order.",
+  allowedTools: ["tickets.lookup", "orders.refund"],
+  maxTurns: 6, maxTokens: 8000, timeoutMs: 120000,
+};
+const warranted = $expr => ({
+  ...bounded, mutationPolicy: "warrant_required", sideEffects: "non_idempotent",
+  idempotencyKey: { $expr },
+  warrants: { "orders.refund": { warrantRef: { $expr: "steps.gate.output.warrant" }, schemaHash: pin("a") } },
+});
+const perItemKey = "concat(steps.gate.output.warrant.actionId, ':', loop.index)";
+
+test("warranted agent loops inside a for_each need a per-item idempotency key", () => {
+  const gated = $expr => ({
+    nodes: [gate, warranted($expr)], edges: [edge("gate", "triage", "approved")], entry: "gate",
+  });
+  const nest = body => ({
+    nodes: [{ id: "lines", type: "for_each", items: { $expr: "loop.item.lines" }, maxItems: 5, body }],
+    entry: "lines",
+  });
+  const host = body => validate(
+    [{ id: "each", type: "for_each", items: { $expr: "trigger.tickets" }, maxItems: 5, body }],
+    [edge("start", "each")],
+  );
+  const keyed = body => host(body).errors
+    .filter(issue => issue.path.endsWith(".idempotencyKey"))
+    .map(issue => [issue.code, issue.message]);
+
+  assert.deepEqual(keyed(gated("trigger.event_id")), [["LOOP_INVARIANT_IDEMPOTENCY_KEY",
+    "Warranted agent loop mutation inside a for_each loop must include per-item identity (such as concat(trigger.event_id, ':', loop.item.id) or concat(trigger.event_id, ':', loop.index)) in idempotencyKey."]]);
+  const nestedMessage = ["NESTED_LOOP_IDEMPOTENCY_KEY",
+    "Warranted agent loop mutation inside nested for_each loops must include a globally unique per-item field (such as concat(trigger.event_id, ':', loop.item.id)) because inner loop.index resets per outer iteration."];
+  assert.deepEqual(keyed(nest(gated("trigger.event_id"))), [nestedMessage]);
+  assert.deepEqual(keyed(nest(gated("concat(trigger.event_id, ':', loop.index)"))), [nestedMessage]);
+  for (const body of [
+    gated("concat(trigger.event_id, ':', loop.index)"),
+    gated("concat(trigger.event_id, ':', loop.item.id)"),
+    nest(gated("concat(trigger.event_id, ':', loop.item.id)")),
+    [{ ...bounded, allowedTools: ["tickets.lookup", "orders.lookup"] }],
+  ]) assert.deepEqual(host(body).errors, []);
+});
+
+const loopNode = { id: "each", type: "for_each", items: { $expr: "trigger.tickets" }, maxItems: 5 };
+
+test("an approval before an edge-defined for_each cannot warrant a loop-body agent loop", () => {
+  const beforeLoop = validate(
+    [gate, loopNode, warranted(perItemKey)],
+    [edge("start", "gate"), edge("gate", "each", "approved"), edge("each", "triage", "item")],
+  );
+  assert.deepEqual(
+    beforeLoop.errors.filter(issue => issue.path.endsWith(".warrants")).map(issue => issue.code),
+    ["INVALID_AGENT_LOOP"],
+  );
+  assert.equal(beforeLoop.valid, false);
+
+  const insideLoop = validate(
+    [loopNode, gate, warranted(perItemKey)],
+    [edge("start", "each"), edge("each", "gate", "item"), edge("gate", "triage", "approved")],
+  );
+  assert.deepEqual(insideLoop.errors, []);
+  assert.equal(insideLoop.valid, true);
+});
+
+test("a warranted tool mapping must match the approval governedTool and governedSchemaHash", () => {
+  const governed = extra => validate(
+    [{ ...gate, ...extra }, warranted("trigger.event_id")],
+    [edge("start", "gate"), edge("gate", "triage", "approved")],
+  );
+  assert.deepEqual(governed({}).errors, []);
+  for (const extra of [{ governedTool: "orders.cancel" }, { governedSchemaHash: pin("b") }]) {
+    const report = governed(extra);
+    assert.equal(report.valid, false, JSON.stringify(extra));
+    assert.deepEqual(
+      report.errors.filter(issue => issue.code === "INVALID_AGENT_LOOP").map(issue => issue.path),
+      ["nodes[1].warrants"],
+      JSON.stringify(extra),
+    );
+  }
+});
+
+const notify = { id: "notify", type: "http_request", method: "GET", url: "https://api.example.com/notify", sideEffects: "none" };
+const loopBody = body => validate(
+  [{ id: "each", type: "for_each", items: { $expr: "trigger.tickets" }, maxItems: 5, body }],
+  [edge("start", "each")],
+);
+const scopeIssues = report => report.errors.filter(issue => issue.code === "INVALID_APPROVAL_SCOPE").map(issue => issue.path);
+
+test("a legacy approval and http_request body stays valid while an approval beside an agent_loop is rejected", () => {
+  assert.deepEqual(scopeIssues(loopBody([gate, notify])), []);
+  assert.deepEqual(scopeIssues(loopBody({ nodes: [gate, notify], entry: "gate" })), []);
+  assert.deepEqual(scopeIssues(loopBody([gate, warranted(perItemKey)])), ["nodes[0].body[0]"]);
+  assert.deepEqual(
+    scopeIssues(loopBody({ nodes: [gate, warranted(perItemKey)], entry: "gate" })),
+    ["nodes[0].body.nodes[0]"],
+  );
+});
+
+test("agent_loop tool output, temperature and unicode whitespace bounds reject in the kernel", () => {
+  const verdict = changes => validate([{ ...bounded, ...changes }], [edge("start", "triage")]);
+  for (const changes of [{ maxToolOutputBytes: 1 }, { maxToolOutputBytes: 524288 }, { temperature: 0 }, { temperature: 2 }]) {
+    assert.equal(verdict(changes).valid, true, JSON.stringify(changes));
+  }
+  for (const changes of [
+    { maxToolOutputBytes: 0 }, { maxToolOutputBytes: 524289 }, { maxToolOutputBytes: 1.5 },
+    { temperature: -0.1 }, { temperature: 2.01 }, { temperature: "1" },
+    { instructions: " " }, { instructions: "   " }, { stopCondition: " " },
+  ]) {
+    const report = verdict(changes);
+    assert.equal(report.valid, false, JSON.stringify(changes));
+    assert.ok(report.errors.some(issue => issue.code === "INVALID_AGENT_LOOP"), JSON.stringify(changes));
+  }
+});

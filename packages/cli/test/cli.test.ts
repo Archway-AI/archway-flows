@@ -212,6 +212,144 @@ test('import-n8n converts an n8n workflow file into a validated Archway Flow JSO
   assert.equal(written.tenant.connectProfileSlug, 'billing');
 });
 
+const shopifyFlowExport = {
+  name: 'Tag high value orders',
+  steps: [
+    { id: 'start', type: 'TRIGGER', trigger: 'shopify/orders/create' },
+    { id: 'tag_order', type: 'ACTION', action: 'add_order_tags', properties: { orderId: '{{order.id}}', tags: 'high-value' } },
+    { id: 'notify', type: 'ACTION', action: 'send_slack_message', properties: { channel: 'ops', message: 'Order {{order.name}} tagged' } },
+  ],
+};
+
+test('import-shopify-flow writes a validated, hash-pinned definition with --out and prints it with --json', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'flows-cli-shopify-'));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const inputPath = join(dir, 'tag.shopify-flow.json');
+  await writeFile(inputPath, JSON.stringify(shopifyFlowExport));
+  const outPath = join(dir, 'tag.flow.json');
+
+  const written = capture();
+  assert.equal(await runCli(['import-shopify-flow', inputPath, '--out', outPath, '--slug', 'tag-high-value', '--profile', 'store-primary', '--timezone', 'America/New_York'], written.io), 0);
+  assert.equal(written.err(), '');
+  assert.match(written.out(), /^Imported Shopify Flow "Tag high value orders" as tag-high-value\n/);
+  assert.match(written.out(), new RegExp(`Wrote ${outPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\n$`));
+  const definition = JSON.parse(await readFile(outPath, 'utf8')) as {
+    slug: string; tenant: { connectProfileSlug: string }; trigger: { type: string; provider: string; topic: string };
+    nodes: Array<{ id: string; type: string; tool?: string; schemaHash?: string }>;
+  };
+  assert.equal(definition.slug, 'tag-high-value');
+  assert.equal(definition.tenant.connectProfileSlug, 'store-primary');
+  assert.deepEqual([definition.trigger.type, definition.trigger.provider, definition.trigger.topic], ['webhook', 'shopify', 'orders/create']);
+  const tagNode = definition.nodes.find(node => node.id === 'tag_order');
+  assert.equal(tagNode?.type, 'connect_tool');
+  assert.equal(tagNode?.tool, 'shopify_add_order_tag');
+  assert.match(tagNode?.schemaHash ?? '', /^sha256:[0-9a-f]{64}$/);
+  const validated = capture();
+  assert.equal(await runCli(['validate', outPath], validated.io), 0);
+
+  const asJson = capture();
+  assert.equal(await runCli(['import-shopify-flow', inputPath, '--json'], asJson.io), 0);
+  const payload = JSON.parse(asJson.out()) as { ok: boolean; slug: string; out?: string; definition: { slug: string }; report: { mappedNodes: number; validation: { ok: boolean } } };
+  assert.equal(payload.ok, true);
+  assert.equal(payload.slug, 'tag-high-value-orders');
+  assert.equal(payload.out, undefined);
+  assert.equal(payload.definition.slug, 'tag-high-value-orders');
+  assert.equal(payload.report.validation.ok, true);
+  assert.ok(payload.report.mappedNodes >= 2);
+
+  const jsonOut = join(dir, 'json-out.flow.json');
+  const both = capture();
+  assert.equal(await runCli(['import-shopify-flow', inputPath, '--json', '--out', jsonOut], both.io), 0);
+  const bothPayload = JSON.parse(both.out()) as { ok: boolean; out: string; definition?: unknown };
+  assert.equal(bothPayload.out, jsonOut);
+  assert.equal(bothPayload.definition, undefined);
+  assert.equal(JSON.parse(await readFile(jsonOut, 'utf8')).slug, 'tag-high-value-orders');
+
+  const noOverwrite = capture();
+  assert.equal(await runCli(['import-shopify-flow', inputPath, '--out', jsonOut], noOverwrite.io), 1);
+  assert.match(JSON.parse(noOverwrite.err()).error, /EEXIST/);
+});
+
+test('import-shopify-flow fails closed without writing --out and rejects unsupported flags', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'flows-cli-shopify-bad-'));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const badPath = join(dir, 'bad-schedule.json');
+  await writeFile(badPath, JSON.stringify({ name: 'Bad schedule', trigger: { type: 'scheduled' }, steps: [{ id: 'n', type: 'ACTION', action: 'send_slack_message', properties: { channel: 'ops', message: 'x' } }] }));
+  const outPath = join(dir, 'never.flow.json');
+
+  const failed = capture();
+  assert.equal(await runCli(['import-shopify-flow', badPath, '--out', outPath], failed.io), 1);
+  assert.equal(failed.out(), '');
+  assert.match(failed.err(), /^Failed to import Shopify Flow "Bad schedule"/);
+  assert.match(failed.err(), /SHOPIFY_SCHEDULE_UNSUPPORTED/);
+  assert.match(failed.err(), /Nothing written\n$/);
+  await assert.rejects(readFile(outPath, 'utf8'), /ENOENT/);
+
+  const failedJson = capture();
+  assert.equal(await runCli(['import-shopify-flow', badPath, '--out', outPath, '--json'], failedJson.io), 1);
+  const payload = JSON.parse(failedJson.out()) as { ok: boolean; out?: string; definition?: unknown; report: { warnings: Array<{ code: string }> } };
+  assert.equal(payload.ok, false);
+  assert.equal(payload.out, undefined);
+  assert.equal(payload.definition, undefined);
+  assert.ok(payload.report.warnings.some(w => w.code === 'SHOPIFY_SCHEDULE_UNSUPPORTED'));
+  await assert.rejects(readFile(outPath, 'utf8'), /ENOENT/);
+
+  const inputPath = join(dir, 'ok.json');
+  await writeFile(inputPath, JSON.stringify(shopifyFlowExport));
+  const notJson = join(dir, 'not.json');
+  await writeFile(notJson, '{not json');
+  const empty = join(dir, 'empty.json');
+  await writeFile(empty, JSON.stringify({ name: 'Empty' }));
+  const oversized = join(dir, 'oversized.json');
+  await writeFile(oversized, `${' '.repeat(2 * 1024 * 1024 + 16)}{}`);
+  const secretToken = `${'sk_live'}_${'0123456789abcdef0123456789abcdef'}`;
+  const secretFlowPath = join(dir, 'secret-flow.json');
+  await writeFile(secretFlowPath, JSON.stringify({
+    name: `Leaky ${secretToken}`,
+    trigger: { type: 'order_created' },
+    steps: [{ id: 'notify', type: 'ACTION', action: 'send_slack_message', properties: { channel: 'ops', message: `Alert ${secretToken}` } }],
+  }));
+  const secretOut = join(dir, 'secret-out.flow.json');
+  const secretJson = capture();
+  assert.equal(await runCli(['import-shopify-flow', secretFlowPath, '--out', secretOut, '--json'], secretJson.io), 1);
+  assert.equal(secretJson.out().includes(secretToken), false);
+  assert.equal(secretJson.err().includes(secretToken), false);
+  assert.equal(JSON.parse(secretJson.out()).error, 'raw_secrets_forbidden');
+  const secretText = capture();
+  assert.equal(await runCli(['import-shopify-flow', secretFlowPath, '--out', secretOut], secretText.io), 1);
+  assert.equal(secretText.out().includes(secretToken), false);
+  assert.equal(secretText.err().includes(secretToken), false);
+  await assert.rejects(readFile(secretOut, 'utf8'), /ENOENT/);
+  const failures: Array<[string[], RegExp]> = [
+    [['import-shopify-flow'], /requires a Shopify Flow export file path/],
+    [['import-shopify-flow', inputPath, '--slug', 'Bad Slug'], /--slug must match/],
+    [['import-shopify-flow', inputPath, '--profile', 'Bad Profile'], /--profile must match/],
+    [['import-shopify-flow', inputPath, '--timezone', 'Mars/Olympus_Mons'], /--timezone must be a valid IANA time zone/],
+    [['import-shopify-flow', inputPath, '--timezone', '../etc'], /--timezone must be a valid IANA time zone/],
+    [['import-shopify-flow', inputPath, '--api', 'https://flows.example'], /--api is not supported by import-shopify-flow/],
+    [['import-shopify-flow', inputPath, '--token', 'tok'], /--token is not supported by import-shopify-flow/],
+    [['import-shopify-flow', inputPath, '--stdout'], /--stdout is not supported by import-shopify-flow/],
+    [['import-shopify-flow', inputPath, '--live'], /--live is not supported by import-shopify-flow/],
+    [['import-shopify-flow', inputPath, '--prefix', 'acme'], /--prefix, --auth and --max-tools are only supported by import-openapi/],
+    [['import-shopify-flow', inputPath, '--allow-unsigned'], /only supported by verify-bundle/],
+    [['import-shopify-flow', inputPath, '--bogus'], /Unknown option: --bogus/],
+    [['import-shopify-flow', inputPath, '--timezone'], /Missing value for --timezone/],
+    [['import-shopify-flow', inputPath, 'extra'], /Unexpected positional argument/],
+    [['import-shopify-flow', dir], /Shopify Flow path must be a file/],
+    [['import-shopify-flow', oversized], /exceeds 2097152 bytes/],
+    [['import-shopify-flow', notJson], /Shopify Flow file is not valid JSON/],
+    [['import-shopify-flow', empty], /contains no trigger or steps/],
+    [['import-n8n', inputPath, '--timezone', 'UTC'], /--timezone is only supported by import-shopify-flow/],
+    [['import-n8n', inputPath, '--json'], /--json is only supported by verify-bundle and import-shopify-flow/],
+  ];
+  for (const [argv, pattern] of failures) {
+    const captured = capture();
+    assert.equal(await runCli(argv, captured.io), 1, argv.join(' '));
+    assert.equal(captured.out(), '', argv.join(' '));
+    assert.match(JSON.parse(captured.err()).error, pattern, argv.join(' '));
+  }
+});
+
 test('agent CLI commands support discover-tools, trigger, watch, mint-token, and approvals', async () => {
   const payloadPath = join(dir, 'trigger-payload.json');
   await writeFile(payloadPath, JSON.stringify({ orderId: 'ord_99' }));
@@ -646,4 +784,294 @@ test('import-openapi rejects invalid flags, incompatible options, secrets and ma
   const usage = capture();
   assert.equal(await runCli(['nope'], usage.io), 1);
   assert.match(JSON.parse(usage.err()).error, /import-openapi/);
+});
+
+test('verify-bundle sanitizes untrusted summary fields of tampered bundles', async () => {
+  const { buildRunProvenanceBundle } = await import('@archwayai/flows-extensions');
+  const bundle = buildRunProvenanceBundle({
+    orgId: 'org_san',
+    flowSlug: 'san-flow',
+    flowId: 'flow_san',
+    flowVersionId: 'ver_san',
+    runId: 'run_san',
+    workflowId: 'wf_san',
+    runStatus: 'succeeded',
+    definition: {
+      schema: 'archway.flows.definition.v1',
+      slug: 'san-flow',
+      title: 'San',
+      tenant: { connectProfileSlug: 'store-primary' },
+      trigger: { id: 'start', type: 'manual' },
+      nodes: [{ id: 'done', type: 'noop' }],
+      edges: [{ from: 'start', port: 'out', to: 'done' }],
+    },
+    triggerPayload: {},
+    steps: [],
+  });
+  const esc = String.fromCharCode(27);
+  const syntheticSecret = `sk_live_${'a1B2c3D4e5F6g7H8i9J0'}`;
+  const hostile = JSON.parse(JSON.stringify(bundle));
+  hostile.flowSlug = `${esc}[31mred${esc}]0;title\u0007\nINJECTED\r\u0000line`;
+  hostile.runId = `run ${syntheticSecret}`;
+  hostile.orgId = 'o'.repeat(500);
+  hostile.bundleDigest = `${esc}[2Jwipe`;
+  const hostilePath = join(dir, 'hostile.provenance.json');
+  await writeFile(hostilePath, JSON.stringify(hostile));
+
+  const text = capture();
+  assert.equal(await runCli(['verify-bundle', hostilePath], text.io), 1);
+  const rendered = `${text.out()}${text.err()}`;
+  assert.equal(/[\u0000-\u0009\u000b-\u001f\u007f]/.test(rendered), false);
+  assert.equal(rendered.includes(syntheticSecret), false);
+  assert.equal(rendered.includes('o'.repeat(200)), false);
+  assert.equal(text.out().split('\n').length, 2);
+  assert.match(text.out(), /^FAIL provenance bundle run=\[redacted\] flow=red INJECTED line org=o+\.\.\. /);
+  assert.equal(text.out().includes('INJECTED\n'), false);
+
+  const asJson = capture();
+  assert.equal(await runCli(['verify-bundle', hostilePath, '--json'], asJson.io), 1);
+  const body = JSON.parse(asJson.out());
+  assert.equal(body.ok, false);
+  assert.equal(body.summary.runId, '[redacted]');
+  assert.equal(/[\u0000-\u001f\u007f]/.test(body.summary.flowSlug), false);
+  assert.equal(body.summary.orgId.length <= 131, true);
+  assert.equal(JSON.stringify(body).includes(syntheticSecret), false);
+
+  const mintedToken = ['flw', 'a'.repeat(32)].join('_');
+  const mintedBundle = JSON.parse(JSON.stringify(bundle));
+  mintedBundle.workflowId = `org_cli:cli-bundle:agent:${mintedToken}`;
+  mintedBundle.runId = mintedToken;
+  const mintedPath = join(dir, 'minted.provenance.json');
+  await writeFile(mintedPath, JSON.stringify(mintedBundle));
+  const mintedRes = capture();
+  assert.equal(await runCli(['verify-bundle', mintedPath, '--json'], mintedRes.io), 1);
+  const mintedBody = JSON.parse(mintedRes.out());
+  assert.equal(mintedBody.ok, false);
+  assert.equal(mintedBody.summary.runId, '[redacted]');
+  assert.equal(mintedBody.summary.workflowId, '[redacted]');
+  assert.equal(JSON.stringify(mintedBody).includes(mintedToken), false);
+  assert.ok(mintedBody.errors.some((e: { code: string }) => e.code === 'raw_secret_detected'));
+});
+
+test('verify-bundle verifies provenance bundles offline, detects tampering and checks HMAC signatures', async () => {
+  const { buildRunProvenanceBundle } = await import('@archwayai/flows-extensions');
+  const signingMaterial = 'cli-provenance-hmac-key-material-01';
+  const definition = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'cli-bundle',
+    title: 'CLI bundle',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [{ id: 'done', type: 'noop' }],
+    edges: [{ from: 'start', port: 'out', to: 'done' }],
+  };
+  const input = {
+    orgId: 'org_cli',
+    flowSlug: 'cli-bundle',
+    flowId: 'flow_cli',
+    flowVersionId: 'ver_cli',
+    runId: 'run_cli',
+    workflowId: 'wf_cli',
+    runStatus: 'succeeded',
+    definition,
+    triggerPayload: { order_id: 'o_1' },
+    steps: [
+      { nodeId: 'done', status: 'succeeded', startedAt: '2026-12-01T00:00:01.000Z', finishedAt: '2026-12-01T00:00:02.000Z', output: { ok: true }, actionId: 'act_1', warrantId: 'war_1', receiptId: 'rcpt_1' },
+    ],
+  };
+  const unsigned = buildRunProvenanceBundle(input);
+  const signed = buildRunProvenanceBundle({ ...input, signingKey: { keyId: 'cli-key', secret: signingMaterial } });
+  const validPath = join(dir, 'valid.provenance.json');
+  await writeFile(validPath, JSON.stringify({ ok: true, bundle: unsigned }));
+  const signedPath = join(dir, 'signed.provenance.json');
+  await writeFile(signedPath, JSON.stringify(signed));
+  const tamperedPath = join(dir, 'tampered.provenance.json');
+  const tampered = JSON.parse(JSON.stringify(unsigned));
+  tampered.steps[0].outputSha256 = `sha256:${'0'.repeat(64)}`;
+  await writeFile(tamperedPath, JSON.stringify(tampered));
+
+  const unsignedDefault = capture();
+  assert.equal(await runCli(['verify-bundle', validPath], unsignedDefault.io), 1);
+  assert.match(unsignedDefault.out(), /^FAIL provenance bundle run=run_cli flow=cli-bundle org=org_cli steps=1 actions=1 warrants=1 receipts=1 callbacks=0 signature=unsigned digest=sha256:[0-9a-f]{64}\n$/);
+  assert.ok(JSON.parse(unsignedDefault.err()).errors.some((e: { code: string }) => e.code === 'signature_unverified'));
+
+  const unsignedDefaultJson = capture();
+  assert.equal(await runCli(['verify-bundle', validPath, '--json'], unsignedDefaultJson.io), 1);
+  const unsignedDefaultBody = JSON.parse(unsignedDefaultJson.out());
+  assert.equal(unsignedDefaultBody.ok, false);
+  assert.ok(unsignedDefaultBody.errors.some((e: { code: string }) => e.code === 'signature_unverified'));
+
+  const ok = capture();
+  assert.equal(await runCli(['verify-bundle', validPath, '--allow-unsigned'], ok.io), 0);
+  assert.match(ok.out(), /^PASS provenance bundle run=run_cli flow=cli-bundle org=org_cli steps=1 actions=1 warrants=1 receipts=1 callbacks=0 signature=unsigned digest=sha256:[0-9a-f]{64}\n$/);
+  assert.equal(ok.err(), '');
+
+  const okJson = capture();
+  assert.equal(await runCli(['verify-bundle', validPath, '--allow-unsigned', '--json'], okJson.io), 0);
+  const okBody = JSON.parse(okJson.out());
+  assert.equal(okBody.ok, true);
+  assert.deepEqual(okBody.errors, []);
+  assert.equal(okBody.summary.bundleDigest, unsigned.bundleDigest);
+
+  const signedNoKey = capture();
+  assert.equal(await runCli(['verify-bundle', signedPath], signedNoKey.io), 1);
+  assert.match(signedNoKey.out(), /signature=unverified/);
+  assert.ok(JSON.parse(signedNoKey.err()).errors.some((e: { code: string }) => e.code === 'signature_unverified'));
+
+  const signedAllowUnsigned = capture();
+  assert.equal(await runCli(['verify-bundle', signedPath, '--allow-unsigned', '--json'], signedAllowUnsigned.io), 1);
+  const signedAllowUnsignedBody = JSON.parse(signedAllowUnsigned.out());
+  assert.equal(signedAllowUnsignedBody.ok, false);
+  assert.ok(signedAllowUnsignedBody.errors.some((e: { code: string }) => e.code === 'signature_unverified'));
+
+  const bad = capture();
+  assert.equal(await runCli(['verify-bundle', tamperedPath, '--allow-unsigned'], bad.io), 1);
+  assert.match(bad.out(), /^FAIL provenance bundle run=run_cli/);
+  assert.ok(JSON.parse(bad.err()).errors.some((e: { code: string }) => e.code === 'chain_hash_mismatch'));
+
+  const badJson = capture();
+  assert.equal(await runCli(['verify-bundle', tamperedPath, '--allow-unsigned', '--json'], badJson.io), 1);
+  assert.equal(JSON.parse(badJson.out()).ok, false);
+
+  const missing = capture();
+  assert.equal(await runCli(['verify-bundle', join(dir, 'missing.provenance.json')], missing.io), 1);
+  assert.match(missing.err(), /ENOENT/);
+
+  const notJson = join(dir, 'not-json.provenance.json');
+  await writeFile(notJson, '{not json');
+  const invalidJson = capture();
+  assert.equal(await runCli(['verify-bundle', notJson], invalidJson.io), 1);
+  assert.match(invalidJson.err(), /not valid JSON/);
+
+  const hmacOk = capture();
+  hmacOk.io.env = { FLOWS_BUNDLE_HMAC: signingMaterial };
+  assert.equal(await runCli(['verify-bundle', signedPath, '--hmac-key-env', 'FLOWS_BUNDLE_HMAC', '--expected-key-id', 'cli-key', '--json'], hmacOk.io), 0);
+  assert.equal(JSON.parse(hmacOk.out()).summary.signatureVerified, true);
+
+  const hmacKeyIdMismatch = capture();
+  hmacKeyIdMismatch.io.env = { FLOWS_BUNDLE_HMAC: signingMaterial };
+  assert.equal(await runCli(['verify-bundle', signedPath, '--hmac-key-env', 'FLOWS_BUNDLE_HMAC', '--expected-key-id', 'other-key', '--json'], hmacKeyIdMismatch.io), 1);
+  assert.ok(JSON.parse(hmacKeyIdMismatch.out()).errors.some((e: { code: string }) => e.code === 'signature_key_mismatch'));
+
+  const hmacText = capture();
+  hmacText.io.env = { FLOWS_BUNDLE_HMAC: signingMaterial };
+  assert.equal(await runCli(['verify-bundle', signedPath, '--hmac-key-env', 'FLOWS_BUNDLE_HMAC'], hmacText.io), 0);
+  assert.match(hmacText.out(), /signature=verified/);
+
+  const hmacWrong = capture();
+  hmacWrong.io.env = { FLOWS_BUNDLE_HMAC: 'cli-provenance-hmac-key-material-02' };
+  assert.equal(await runCli(['verify-bundle', signedPath, '--hmac-key-env', 'FLOWS_BUNDLE_HMAC', '--json'], hmacWrong.io), 1);
+  assert.ok(JSON.parse(hmacWrong.out()).errors.some((e: { code: string }) => e.code === 'signature_mismatch'));
+
+  const hmacUnsigned = capture();
+  hmacUnsigned.io.env = { FLOWS_BUNDLE_HMAC: signingMaterial };
+  assert.equal(await runCli(['verify-bundle', validPath, '--hmac-key-env', 'FLOWS_BUNDLE_HMAC', '--json'], hmacUnsigned.io), 1);
+  assert.ok(JSON.parse(hmacUnsigned.out()).errors.some((e: { code: string }) => e.code === 'signature_missing'));
+
+  const hmacUnset = capture();
+  assert.equal(await runCli(['verify-bundle', signedPath, '--hmac-key-env', 'FLOWS_BUNDLE_HMAC'], hmacUnset.io), 1);
+  assert.match(hmacUnset.err(), /FLOWS_BUNDLE_HMAC is not set/);
+
+  const bidiBundle = buildRunProvenanceBundle({
+    ...input,
+    workflowId: 'org_cli:caf\u00e9:\u202eevil\u2066\u200b',
+    signingKey: { keyId: 'cli-key', secret: signingMaterial },
+  });
+  const bidiPath = join(dir, 'bidi.provenance.json');
+  await writeFile(bidiPath, JSON.stringify(bidiBundle));
+  const bidiJson = capture();
+  bidiJson.io.env = { FLOWS_BUNDLE_HMAC: signingMaterial };
+  assert.equal(await runCli(['verify-bundle', bidiPath, '--hmac-key-env', 'FLOWS_BUNDLE_HMAC', '--json'], bidiJson.io), 0);
+  const bidiOut = bidiJson.out();
+  assert.equal(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/.test(bidiOut), false);
+  const bidiParsed = JSON.parse(bidiOut);
+  assert.equal(bidiParsed.ok, true);
+  assert.equal(bidiParsed.summary.workflowId, 'org_cli:caf\u00e9:evil');
+
+  const bidiText = capture();
+  bidiText.io.env = { FLOWS_BUNDLE_HMAC: signingMaterial };
+  assert.equal(await runCli(['verify-bundle', bidiPath, '--hmac-key-env', 'FLOWS_BUNDLE_HMAC'], bidiText.io), 0);
+  assert.equal(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/.test(bidiText.out()), false);
+
+  const bomHostile = JSON.parse(JSON.stringify(signed));
+  bomHostile.workflowId = 'org_cli:\ufeff\u202e\u001b[31m\u0085wf';
+  const bomPath = join(dir, 'bom-hostile.provenance.json');
+  await writeFile(bomPath, JSON.stringify(bomHostile));
+  const bomJson = capture();
+  bomJson.io.env = { FLOWS_BUNDLE_HMAC: signingMaterial };
+  assert.equal(await runCli(['verify-bundle', bomPath, '--hmac-key-env', 'FLOWS_BUNDLE_HMAC', '--json'], bomJson.io), 1);
+  assert.equal(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/.test(bomJson.out()), false);
+  assert.equal(JSON.parse(bomJson.out()).summary.workflowId, 'org_cli: wf');
+
+  for (const args of [
+    ['verify-bundle'],
+    ['verify-bundle', validPath, '--api', 'https://example.test'],
+    ['verify-bundle', validPath, '--hmac-key-env', 'BAD-NAME'],
+    ['verify-bundle', signedPath, '--expected-key-id', 'cli-key'],
+    ['verify-bundle', signedPath, '--hmac-key-env', 'FLOWS_BUNDLE_HMAC', '--expected-key-id', 'bad key'],
+    ['verify-bundle', signedPath, '--hmac-key-env', 'FLOWS_BUNDLE_HMAC', '--allow-unsigned'],
+    ['runs', '--json', '--api', 'https://example.test'],
+    ['runs', '--allow-unsigned', '--api', 'https://example.test'],
+    ['runs', '--expected-key-id', 'cli-key', '--api', 'https://example.test'],
+    ['validate', validPath, '--hmac-key-env', 'FLOWS_BUNDLE_HMAC'],
+  ]) {
+    const rejected = capture();
+    assert.equal(await runCli(args, rejected.io), 1, args.join(' '));
+    assert.equal(JSON.parse(rejected.err()).ok, false);
+  }
+});
+
+test('watch retries transient event: error stream_error payloads and stays fatal for other error events', async () => {
+  const sseResponse = (body: string) => {
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(body));
+        controller.close();
+      },
+    });
+    return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  let calls = 0;
+  const retried = capture();
+  retried.io.fetch = async () => {
+    calls += 1;
+    return sseResponse(calls === 1
+      ? 'event: snapshot\ndata: {"run":{"id":"run_se","status":"running"},"steps":[]}\n\nevent: error\ndata: {"ok":false,"error":"stream_error"}\n\n'
+      : 'event: done\ndata: {"run":{"id":"run_se","status":"succeeded"},"reason":"terminal"}\n\n');
+  };
+  assert.equal(await runCli(['watch', 'run_se', '--api', 'https://example.test'], retried.io), 0);
+  assert.equal(calls, 2);
+  const events = retried.out().trim().split('\n').map(line => JSON.parse(line).event);
+  assert.deepEqual(events, ['snapshot', 'error', 'done']);
+
+  let bareCalls = 0;
+  const bare = capture();
+  bare.io.fetch = async () => {
+    bareCalls += 1;
+    return sseResponse(bareCalls === 1
+      ? 'event: error\ndata: {"error":"stream_error"}\n\n'
+      : 'event: done\ndata: {"run":{"id":"run_se2","status":"succeeded"},"reason":"terminal"}\n\n');
+  };
+  assert.equal(await runCli(['watch', 'run_se2', '--api', 'https://example.test'], bare.io), 0);
+  assert.equal(bareCalls, 2);
+
+  let exhaustedCalls = 0;
+  const exhausted = capture();
+  exhausted.io.fetch = async () => {
+    exhaustedCalls += 1;
+    return sseResponse('event: error\ndata: {"error":"stream_error"}\n\n');
+  };
+  assert.equal(await runCli(['watch', 'run_se3', '--api', 'https://example.test'], exhausted.io), 1);
+  assert.equal(exhaustedCalls, 4);
+  assert.match(exhausted.err(), /watch_stream_incomplete/);
+
+  let fatalCalls = 0;
+  const fatal = capture();
+  fatal.io.fetch = async () => {
+    fatalCalls += 1;
+    return sseResponse('event: error\ndata: {"ok":false,"error":"forbidden"}\n\n');
+  };
+  assert.equal(await runCli(['watch', 'run_se4', '--api', 'https://example.test'], fatal.io), 1);
+  assert.equal(fatalCalls, 1);
 });

@@ -34,6 +34,12 @@ pub fn dispatch_validate_flow_with_schemas(input: &Value) -> Value {
             let (true, Ok(options)) = (raw.is_object(), ValidateOptions::deserialize(raw)) else {
                 return error("INVALID_INPUT", "Invalid validation options.");
             };
+            if options.allow_legacy_wave4 {
+                return error(
+                    "INVALID_INPUT",
+                    "allowLegacyWave4 is reserved for workflow replay and unavailable here.",
+                );
+            }
             options
         }
     };
@@ -201,6 +207,7 @@ mod tests {
             json!({"flow":null,"schemas":[]}),
             json!({"flow":null,"schemas":{},"options":[]}),
             json!({"flow":null,"schemas":{},"options":{"strictTools":"true"}}),
+            json!({"flow":null,"schemas":{},"options":{"allowLegacyWave4":true}}),
         ] {
             let result = dispatch_validate_flow_with_schemas(&input);
             assert_eq!(result["error"]["code"], "INVALID_INPUT");
