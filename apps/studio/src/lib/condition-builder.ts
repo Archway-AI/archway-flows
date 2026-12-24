@@ -235,7 +235,7 @@ export function newLeaf(): ConditionNode {
 export type TypeHints = Readonly<Record<number, ValueType>>;
 
 function hasChoices(leaf: ConditionNode): boolean {
-  return Array.isArray(leaf.values) && leaf.values.length > 0 && leaf.values.every(item => item !== '');
+  return Array.isArray(leaf.values) && leaf.values.length > 0 && !(leaf.values.length === 1 && leaf.values[0] === '');
 }
 
 export function conditionLocalError(root: unknown, fields: readonly ConditionField[], hints: TypeHints = {}): string {

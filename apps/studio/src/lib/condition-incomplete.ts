@@ -21,7 +21,7 @@ export function isEmptyNumberLeaf(node: unknown): boolean {
 
 export function isEmptyChoiceLeaf(node: unknown): boolean {
   if (!isNode(node) || !CHOICE_COMPARISONS.has(String(node.op))) return false;
-  return !Array.isArray(node.values) || node.values.length === 0 || node.values.some(item => item === '');
+  return !Array.isArray(node.values) || node.values.length === 0 || (node.values.length === 1 && node.values[0] === '');
 }
 
 export function hasIncompleteLeaf(node: unknown): boolean {
