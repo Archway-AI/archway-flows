@@ -659,143 +659,120 @@ async fn propose_action_idempotency_key_scopes_custom_keys_and_preserves_legacy(
         ControlPlaneClient::new("http://127.0.0.1:1", "tok").unwrap(),
     );
 
-    let make_proposal = |org_id: &str,
-                         flow_slug: Option<&str>,
-                         connect_profile_slug: Option<&str>,
-                         node_id: &str,
-                         idempotency_key: Option<&str>| Proposal {
-        org_id: org_id.to_owned(),
-        node_id: node_id.to_owned(),
-        spec: json!({
+    let make_spec = |org_id: &str| {
+        json!({
             "action": "subscriptions.apply.retention.offer.if.unchanged",
             "target": "contract_456",
             "input": {"org_for_test": org_id},
             "amountCents": 1440,
             "currency": "USD"
-        }),
-        idempotency_key: idempotency_key.map(str::to_owned),
-        flow_slug: flow_slug.map(str::to_owned),
-        connect_profile_slug: connect_profile_slug.map(str::to_owned),
+        })
+    };
+    let make_legacy = |org_id: &str, node_id: &str| Proposal {
+        org_id: org_id.to_owned(),
+        node_id: node_id.to_owned(),
+        spec: make_spec(org_id),
+    };
+    let make_v2 = |org_id: &str,
+                   flow_slug: &str,
+                   connect_profile_slug: &str,
+                   node_id: &str,
+                   idempotency_key: &str| ProposalV2 {
+        org_id: org_id.to_owned(),
+        flow_slug: flow_slug.to_owned(),
+        connect_profile_slug: connect_profile_slug.to_owned(),
+        node_id: node_id.to_owned(),
+        idempotency_key: idempotency_key.to_owned(),
+        spec: make_spec(org_id),
     };
 
-    let legacy_json = serde_json::to_value(make_proposal(
-        "org_01",
-        None,
-        None,
-        "approve_retention",
-        None,
-    ))
-    .unwrap();
+    let legacy_json = serde_json::to_value(make_legacy("org_01", "approve_retention")).unwrap();
+    assert_eq!(legacy_json.as_object().unwrap().len(), 3);
     assert!(legacy_json.get("idempotency_key").is_none());
     assert!(legacy_json.get("flow_slug").is_none());
     assert!(legacy_json.get("connect_profile_slug").is_none());
     let roundtrip: Proposal = serde_json::from_value(legacy_json).unwrap();
-    assert_eq!(roundtrip.idempotency_key, None);
-    assert_eq!(roundtrip.flow_slug, None);
-    assert_eq!(roundtrip.connect_profile_slug, None);
+    assert_eq!(roundtrip.org_id, "org_01");
+    assert_eq!(roundtrip.node_id, "approve_retention");
 
     let legacy_res = activities
-        .run_propose_action(
-            "wf_legacy_1",
-            make_proposal("org_01", None, None, "approve_retention", None),
-        )
+        .run_propose_action("wf_legacy_1", make_legacy("org_01", "approve_retention"))
         .await
         .unwrap();
     assert_eq!(legacy_res.action_id, "act_custom_1");
 
     let custom_a = activities
-        .run_propose_action(
-            "wf_run_1",
-            make_proposal(
-                "org_01",
-                Some("estate-vip-churn-rescue"),
-                Some("store-primary"),
-                "approve_retention",
-                Some("vip-rescue-approval:abc"),
-            ),
-        )
+        .run_propose_action_v2(make_v2(
+            "org_01",
+            "estate-vip-churn-rescue",
+            "store-primary",
+            "approve_retention",
+            "vip-rescue-approval:abc",
+        ))
         .await
         .unwrap();
     assert_eq!(custom_a.action_id, "act_custom_1");
 
-    let custom_b_same_key_other_wf = activities
-        .run_propose_action(
-            "wf_run_2",
-            make_proposal(
-                "org_01",
-                Some("estate-vip-churn-rescue"),
-                Some("store-primary"),
-                "approve_retention",
-                Some("vip-rescue-approval:abc"),
-            ),
-        )
+    let custom_b_same_key = activities
+        .run_propose_action_v2(make_v2(
+            "org_01",
+            "estate-vip-churn-rescue",
+            "store-primary",
+            "approve_retention",
+            "vip-rescue-approval:abc",
+        ))
         .await
         .unwrap();
-    assert_eq!(custom_b_same_key_other_wf.action_id, "act_custom_1");
+    assert_eq!(custom_b_same_key.action_id, "act_custom_1");
 
     activities
-        .run_propose_action(
-            "wf_run_1",
-            make_proposal(
-                "org_02",
-                Some("estate-vip-churn-rescue"),
-                Some("store-primary"),
-                "approve_retention",
-                Some("vip-rescue-approval:abc"),
-            ),
-        )
+        .run_propose_action_v2(make_v2(
+            "org_02",
+            "estate-vip-churn-rescue",
+            "store-primary",
+            "approve_retention",
+            "vip-rescue-approval:abc",
+        ))
         .await
         .unwrap();
     activities
-        .run_propose_action(
-            "wf_run_1",
-            make_proposal(
-                "org_01",
-                Some("other-flow"),
-                Some("store-primary"),
-                "approve_retention",
-                Some("vip-rescue-approval:abc"),
-            ),
-        )
+        .run_propose_action_v2(make_v2(
+            "org_01",
+            "other-flow",
+            "store-primary",
+            "approve_retention",
+            "vip-rescue-approval:abc",
+        ))
         .await
         .unwrap();
     activities
-        .run_propose_action(
-            "wf_run_1",
-            make_proposal(
-                "org_01",
-                Some("estate-vip-churn-rescue"),
-                Some("store-secondary"),
-                "approve_retention",
-                Some("vip-rescue-approval:abc"),
-            ),
-        )
+        .run_propose_action_v2(make_v2(
+            "org_01",
+            "estate-vip-churn-rescue",
+            "store-secondary",
+            "approve_retention",
+            "vip-rescue-approval:abc",
+        ))
         .await
         .unwrap();
     activities
-        .run_propose_action(
-            "wf_run_1",
-            make_proposal(
-                "org_01",
-                Some("estate-vip-churn-rescue"),
-                Some("store-primary"),
-                "approve_other",
-                Some("vip-rescue-approval:abc"),
-            ),
-        )
+        .run_propose_action_v2(make_v2(
+            "org_01",
+            "estate-vip-churn-rescue",
+            "store-primary",
+            "approve_other",
+            "vip-rescue-approval:abc",
+        ))
         .await
         .unwrap();
     activities
-        .run_propose_action(
-            "wf_run_1",
-            make_proposal(
-                "org_01",
-                Some("estate-vip-churn-rescue"),
-                Some("store-primary"),
-                "approve_retention",
-                Some("vip-rescue-approval:def"),
-            ),
-        )
+        .run_propose_action_v2(make_v2(
+            "org_01",
+            "estate-vip-churn-rescue",
+            "store-primary",
+            "approve_retention",
+            "vip-rescue-approval:def",
+        ))
         .await
         .unwrap();
 
@@ -833,26 +810,22 @@ async fn propose_action_idempotency_key_scopes_custom_keys_and_preserves_legacy(
         6
     );
 
-    let delim_left = approval_idempotency_key(
-        "wf",
-        &make_proposal("org:a", Some("flow"), Some("prof"), "b", Some("c")),
-    )
-    .unwrap();
-    let delim_right = approval_idempotency_key(
-        "wf",
-        &make_proposal("org", Some("flow"), Some("prof"), "a:b", Some("c")),
-    )
-    .unwrap();
+    let delim_left =
+        approval_idempotency_key_v2(&make_v2("org:a", "flow", "prof", "b", "c")).unwrap();
+    let delim_right =
+        approval_idempotency_key_v2(&make_v2("org", "flow", "prof", "a:b", "c")).unwrap();
     assert_ne!(delim_left, delim_right);
 
     for bad_scope in [
-        make_proposal("org_01", None, Some("store-primary"), "n", Some("k")),
-        make_proposal("org_01", Some("  "), Some("store-primary"), "n", Some("k")),
-        make_proposal("org_01", Some("flow"), None, "n", Some("k")),
-        make_proposal("org_01", Some("flow"), Some("  "), "n", Some("k")),
+        make_v2("  ", "flow", "store-primary", "n", "k"),
+        make_v2("org_01", "", "store-primary", "n", "k"),
+        make_v2("org_01", "  ", "store-primary", "n", "k"),
+        make_v2("org_01", "flow", "", "n", "k"),
+        make_v2("org_01", "flow", "  ", "n", "k"),
+        make_v2("org_01", "flow", "store-primary", " ", "k"),
     ] {
         assert_error(
-            activities.run_propose_action("wf_bad", bad_scope).await,
+            activities.run_propose_action_v2(bad_scope).await,
             "INVALID_IDEMPOTENCY_KEY",
             true,
         );
@@ -869,16 +842,13 @@ async fn propose_action_idempotency_key_scopes_custom_keys_and_preserves_legacy(
     ] {
         assert_error(
             activities
-                .run_propose_action(
-                    "wf_bad",
-                    make_proposal(
-                        "org_01",
-                        Some("estate-vip-churn-rescue"),
-                        Some("store-primary"),
-                        "approve_retention",
-                        Some(bad),
-                    ),
-                )
+                .run_propose_action_v2(make_v2(
+                    "org_01",
+                    "estate-vip-churn-rescue",
+                    "store-primary",
+                    "approve_retention",
+                    bad,
+                ))
                 .await,
             "INVALID_IDEMPOTENCY_KEY",
             true,
@@ -887,19 +857,226 @@ async fn propose_action_idempotency_key_scopes_custom_keys_and_preserves_legacy(
     let oversized = "k".repeat(257);
     assert_error(
         activities
-            .run_propose_action(
-                "wf_bad",
-                make_proposal(
-                    "org_01",
-                    Some("estate-vip-churn-rescue"),
-                    Some("store-primary"),
-                    "approve_retention",
-                    Some(&oversized),
-                ),
-            )
+            .run_propose_action_v2(make_v2(
+                "org_01",
+                "estate-vip-churn-rescue",
+                "store-primary",
+                "approve_retention",
+                &oversized,
+            ))
             .await,
         "INVALID_IDEMPOTENCY_KEY",
         true,
     );
     assert_eq!(captured_keys.lock().unwrap().len(), 8);
+}
+
+#[tokio::test]
+async fn claim_approval_execution_leases_atomically_over_dedupe_store_and_control_plane() {
+    use axum::{
+        extract::Path,
+        http::{HeaderMap, StatusCode},
+    };
+    use flows_data::InMemoryDedupeStore;
+
+    let shared_store = Arc::new(InMemoryDedupeStore::new());
+    let services = WorkerServices {
+        dedupe_store: Arc::clone(&shared_store) as Arc<dyn flows_data::DedupeStore>,
+        ..WorkerServices::default()
+    };
+    let activities = FlowActivities::new(
+        &services,
+        ConnectClient::new("http://127.0.0.1:1", "tok"),
+        ActionLedgerClient::new("http://127.0.0.1:1", "tok").unwrap(),
+        ControlPlaneClient::new("http://127.0.0.1:1", "tok").unwrap(),
+    );
+
+    let claim_req = |org_id: &str, action_id: &str, ttl_sec: u64| ClaimApprovalExecutionInput {
+        org_id: org_id.to_owned(),
+        action_id: action_id.to_owned(),
+        ttl_sec,
+    };
+
+    let winner = activities
+        .run_claim_approval_execution(
+            "wf_1",
+            "run_1",
+            "act_claim_1",
+            claim_req("org_01", "act_shared_1", APPROVAL_EXEC_LEASE_TTL_SEC),
+        )
+        .await
+        .unwrap();
+    assert!(winner.claimed);
+
+    let same_owner_retry = activities
+        .run_claim_approval_execution(
+            "wf_1",
+            "run_1",
+            "act_claim_1",
+            claim_req("org_01", "act_shared_1", APPROVAL_EXEC_LEASE_TTL_SEC),
+        )
+        .await
+        .unwrap();
+    assert!(same_owner_retry.claimed);
+
+    let sibling_contender = activities
+        .run_claim_approval_execution(
+            "wf_2",
+            "run_2",
+            "act_claim_1",
+            claim_req("org_01", "act_shared_1", APPROVAL_EXEC_LEASE_TTL_SEC),
+        )
+        .await
+        .unwrap();
+    assert!(!sibling_contender.claimed);
+
+    let other_org = activities
+        .run_claim_approval_execution(
+            "wf_2",
+            "run_2",
+            "act_claim_1",
+            claim_req("org_02", "act_shared_1", APPROVAL_EXEC_LEASE_TTL_SEC),
+        )
+        .await
+        .unwrap();
+    assert!(other_org.claimed);
+
+    let other_action = activities
+        .run_claim_approval_execution(
+            "wf_2",
+            "run_2",
+            "act_claim_1",
+            claim_req("org_01", "act_shared_2", APPROVAL_EXEC_LEASE_TTL_SEC),
+        )
+        .await
+        .unwrap();
+    assert!(other_action.claimed);
+
+    for (wf, run, act_id, req) in [
+        ("", "run_1", "a1", claim_req("org_01", "act_1", 60)),
+        ("wf_1", " ", "a1", claim_req("org_01", "act_1", 60)),
+        ("wf_1", "run_1", "", claim_req("org_01", "act_1", 60)),
+        ("wf_1", "run_1", "a1", claim_req("", "act_1", 60)),
+        ("wf_1", "run_1", "a1", claim_req("org_01", " ", 60)),
+        ("wf_1", "run_1", "a1", claim_req("org_01", "act_1", 0)),
+        ("wf_1", "run_1", "a1", claim_req("org_01", "act_1", 3601)),
+    ] {
+        assert_error(
+            activities
+                .run_claim_approval_execution(wf, run, act_id, req)
+                .await,
+            "INVALID_ARGS",
+            true,
+        );
+    }
+
+    type DedupeRequestLog = Vec<(String, String, String, Value)>;
+    let seen_requests: Arc<Mutex<DedupeRequestLog>> = Arc::new(Mutex::new(Vec::new()));
+    let owners: Arc<Mutex<std::collections::HashMap<(String, String), String>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let seen_srv = Arc::clone(&seen_requests);
+    let owners_srv = Arc::clone(&owners);
+    let cp_secret = "cp_test_secret".to_owned();
+    let cp_secret_srv = cp_secret.clone();
+    let cp_router = Router::new().route(
+        "/internal/dedupe/{org}/{scope}/{key}",
+        post(
+            move |Path((org, scope, key)): Path<(String, String, String)>,
+                  headers: HeaderMap,
+                  body: axum::body::Bytes| {
+                let seen_srv = Arc::clone(&seen_srv);
+                let owners_srv = Arc::clone(&owners_srv);
+                let secret = cp_secret_srv.clone();
+                async move {
+                    let sig = headers
+                        .get("x-archway-internal-signature")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default();
+                    let path = format!("/internal/dedupe/{org}/{scope}/{key}");
+                    if !crate::control_plane::verify_internal_signature(
+                        &secret,
+                        "POST",
+                        &path,
+                        &body,
+                        sig,
+                        crate::control_plane::unix_secs_now(),
+                    ) {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false})));
+                    }
+                    let parsed: Value = serde_json::from_slice(&body).unwrap();
+                    seen_srv.lock().unwrap().push((
+                        org.clone(),
+                        scope.clone(),
+                        key.clone(),
+                        parsed.clone(),
+                    ));
+                    let owner = parsed["ownerId"].as_str().unwrap_or_default().to_owned();
+                    let mut guard = owners_srv.lock().unwrap();
+                    let map_key = (org, format!("{scope}:{key}"));
+                    let duplicate = match guard.get(&map_key) {
+                        Some(existing) if existing != &owner => true,
+                        _ => {
+                            guard.insert(map_key, owner);
+                            false
+                        }
+                    };
+                    (
+                        StatusCode::OK,
+                        Json(json!({"ok": true, "duplicate": duplicate})),
+                    )
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, cp_router).await.unwrap() });
+
+    let cp_client = ControlPlaneClient::new(&format!("http://{addr}"), &cp_secret).unwrap();
+    let cp_services = WorkerServices {
+        dedupe_store: Arc::new(crate::control_plane::ControlPlaneDedupeStore::new(
+            cp_client.clone(),
+        )),
+        ..WorkerServices::default()
+    };
+    let cp_activities = FlowActivities::new(
+        &cp_services,
+        ConnectClient::new("http://127.0.0.1:1", "tok"),
+        ActionLedgerClient::new("http://127.0.0.1:1", "tok").unwrap(),
+        cp_client,
+    );
+
+    let cp_first = cp_activities
+        .run_claim_approval_execution(
+            "wf_cp_1",
+            "run_cp_1",
+            "act_1",
+            claim_req("org_01", "act_http_1", APPROVAL_EXEC_LEASE_TTL_SEC),
+        )
+        .await
+        .unwrap();
+    assert!(cp_first.claimed);
+
+    let cp_second = cp_activities
+        .run_claim_approval_execution(
+            "wf_cp_2",
+            "run_cp_2",
+            "act_1",
+            claim_req("org_01", "act_http_1", APPROVAL_EXEC_LEASE_TTL_SEC),
+        )
+        .await
+        .unwrap();
+    assert!(!cp_second.claimed);
+
+    let recorded = seen_requests.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2);
+    let expected_hash = approval_exec_claim_key_hash("org_01", "act_http_1").unwrap();
+    assert_eq!(recorded[0].0, "org_01");
+    assert_eq!(recorded[0].1, APPROVAL_EXEC_DEDUPE_SCOPE);
+    assert_eq!(recorded[0].2, expected_hash);
+    assert_eq!(recorded[0].3["ttlSec"], json!(60));
+    assert!(recorded[0].3["ownerId"].is_string());
+    assert_ne!(recorded[0].3["ownerId"], recorded[1].3["ownerId"]);
+
+    srv.abort();
 }

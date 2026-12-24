@@ -602,10 +602,12 @@ async fn run_batch_child<W: BatchState>(ctx: &mut WorkflowContext<W>) -> Workflo
     } else {
         None
     };
+    let approval_idempotency = ctx.patched(super::APPROVAL_IDEMPOTENCY_V1_PATCH);
     ctx.state_mut(|s| {
         let flow = s.flow_mut();
         flow.inline_js_code = inline_js;
         flow.strict_http_v1 = strict_http;
+        flow.approval_idempotency_v1 = approval_idempotency;
         flow.trigger_identity = trigger_identity;
         flow.http_key_scope = initial_scope;
         flow.http_dedupe_run_scope = initial_dedupe_scope;

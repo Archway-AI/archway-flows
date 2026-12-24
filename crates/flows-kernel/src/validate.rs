@@ -6,13 +6,26 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ValidateOptions {
     pub strict_tools: bool,
     pub allow_legacy_code: bool,
     pub allow_legacy_triggers: bool,
     pub allow_legacy_http: bool,
+    pub strict_approval_idempotency_key: bool,
+}
+
+impl Default for ValidateOptions {
+    fn default() -> Self {
+        Self {
+            strict_tools: false,
+            allow_legacy_code: false,
+            allow_legacy_triggers: false,
+            allow_legacy_http: false,
+            strict_approval_idempotency_key: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -2407,7 +2420,8 @@ fn node_config(
     }
     match &node.kind {
         NodeKind::Approval { .. } => {
-            if let Some(ExprOrString::String(key)) = &node.idempotency_key
+            if options.strict_approval_idempotency_key
+                && let Some(ExprOrString::String(key)) = &node.idempotency_key
                 && (key.trim().is_empty()
                     || key.len() > 256
                     || key.bytes().any(|b| b < 0x20 || b == 0x7f))
@@ -4165,6 +4179,14 @@ mod tests {
         assert!(validate_flow_value(&make(Some(json!("static-key-1")))).valid);
         assert!(validate_flow_value(&make(Some(json!("a".repeat(256))))).valid);
 
+        assert!(ValidateOptions::default().strict_approval_idempotency_key);
+        let deserialized_default: ValidateOptions = serde_json::from_value(json!({})).unwrap();
+        assert!(deserialized_default.strict_approval_idempotency_key);
+
+        let legacy_opts = ValidateOptions {
+            strict_approval_idempotency_key: false,
+            ..ValidateOptions::default()
+        };
         for invalid in [
             json!(""),
             json!("   "),
@@ -4173,9 +4195,9 @@ mod tests {
             json!("bad\x00key"),
             json!("bad\x7fkey"),
             json!("a".repeat(257)),
-            json!(null),
         ] {
-            let report = validate_flow_value(&make(Some(invalid.clone())));
+            let flow = make(Some(invalid.clone()));
+            let report = validate_flow_value(&flow);
             assert!(!report.valid, "{invalid}");
             assert!(
                 report
@@ -4185,7 +4207,23 @@ mod tests {
                 "{invalid}: {:?}",
                 report.errors
             );
+            let legacy_report =
+                validate_flow_with_schemas_opts(&flow, &BTreeMap::new(), legacy_opts);
+            assert!(
+                legacy_report.valid,
+                "legacy replay should accept {invalid}: {:?}",
+                legacy_report.errors
+            );
         }
+
+        let null_report = validate_flow_value(&make(Some(json!(null))));
+        assert!(!null_report.valid);
+        assert!(
+            null_report
+                .errors
+                .iter()
+                .any(|e| e.code == "INVALID_IDEMPOTENCY_KEY")
+        );
 
         let downstream =
             validate_flow_value(&make(Some(json!({"$expr": "steps.after.output.key"}))));

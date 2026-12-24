@@ -353,7 +353,9 @@ impl ShapeOperation {
         else {
             return self.compute();
         };
-        if scope.starts_with("_http_idemp:") {
+        if scope.starts_with("_http_idemp:")
+            || scope == crate::activities::APPROVAL_EXEC_DEDUPE_SCOPE
+        {
             return Err(DataError::InvalidKey);
         }
         let rows = items(input)?;
