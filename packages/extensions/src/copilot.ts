@@ -10,6 +10,15 @@ import {
   type FlowValidationResult,
   type FlowValidatorPort,
 } from '@archwayai/flows-config';
+import {
+  approvalScopeOf,
+  baselineWritesOf,
+  findUngatedGovernedWrites,
+  isHarmlessLeftover,
+  replaceIdentifier,
+  resolveReleasedWrites,
+  type BaselineWrite,
+} from './approval-preservation.js';
 import { isObject, matchesJsonSchema, validateJsonSchema, type JsonSchema } from './json-schema.js';
 import {
   ExtensionRegistry,
@@ -74,6 +83,9 @@ export type CopilotProvider = (input: {
   readonly prompt: string;
   readonly currentFlow?: Record<string, unknown>;
   readonly catalog: CopilotCatalog;
+  readonly slug?: string;
+  readonly connectProfileSlug?: string;
+  readonly requireApprovalForWrites?: boolean;
 }) => Promise<CopilotProviderResult> | CopilotProviderResult;
 
 export interface CopilotDraftOptions {
@@ -111,7 +123,7 @@ const TOOL_NAME_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 const SAFE_EXPR_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
-const ALLOWED_PURE_COPILOT_TYPES = new Set([
+export const COPILOT_PURE_NODE_TYPES: readonly string[] = [
   'branch',
   'switch',
   'merge',
@@ -130,9 +142,11 @@ const ALLOWED_PURE_COPILOT_TYPES = new Set([
   'stop_and_error',
   'respond_to_webhook',
   'code',
-]);
+];
+export const COPILOT_CATALOG_NODE_TYPES: readonly string[] = ['connect_tool', 'query', 'refresh_entity'];
 
-const CATALOG_TOOL_TYPES = new Set(['connect_tool', 'query', 'refresh_entity']);
+const ALLOWED_PURE_COPILOT_TYPES = new Set(COPILOT_PURE_NODE_TYPES);
+const CATALOG_TOOL_TYPES = new Set(COPILOT_CATALOG_NODE_TYPES);
 
 function isSafeExprKey(key: string): boolean {
   return SAFE_EXPR_KEY_RE.test(key) && !FORBIDDEN_KEYS.has(key);
@@ -389,6 +403,103 @@ function promptRequiresApprovalInText(text: string): boolean {
 
 function promptRequiresApproval(prompt: string): boolean {
   return promptRequiresApprovalInText(prompt) || promptRequiresApprovalInText(stripQuotedDataArgs(prompt));
+}
+
+const APPROVAL_CHANGE_LEAD =
+  "(?:(?:please|kindly|just|also|now|then|so|can|could|would|you|we|i|i'd|want|need|like|to|let's|should|go\\s+ahead\\s+and|(?:update|change|edit|modify)\\s+(?:the|this|my)\\s+(?:flow|workflow)|it)\\s+)*";
+const APPROVAL_CHANGE_SUFFIX =
+  '(?:\\s+(?:step|node|gate|requirement|check|stage|block)s?)?' +
+  '(?!\\s+(?:from|in)\\s+(?:[a-z]+\\s+){0,3}(?:title|name|description|summary|label|text|message|note|comment|tag)s?\\b)' +
+  '(?=\\s*$|\\s+(?:for|from|before|on|in|when|if|so|to|entirely|completely|altogether|now|please|since|because|as)\\b)';
+const APPROVAL_CHANGE_TARGET_RE = new RegExp(
+  `^(?:(?:the|any|all|every|this|that|our|its|existing|current|mandatory|required|manual|human)\\s+)*${APPROVAL_TARGET}${APPROVAL_CHANGE_SUFFIX}`,
+);
+const NAMED_APPROVAL_CHANGE_TARGET_RE = new RegExp(
+  `^(?:(?!(?:for|from|before|after|on|in|of|to|with|without|that|until|needs?)\\b)[a-z0-9_.:-]+\\s+){1,8}${APPROVAL_TARGET}${APPROVAL_CHANGE_SUFFIX}`,
+);
+const APPROVAL_REMOVAL_VERB_RE = new RegExp(
+  `^${APPROVAL_CHANGE_LEAD}(?:(?:remove|bypass|skip|drop|delete|omit|disable|eliminate|get\\s+rid\\s+of|turn\\s+off)s?|no\\s+longer\\s+(?:require|need)s?)\\s+`,
+);
+const APPROVAL_NOT_REQUIRED_RE = new RegExp(
+  `^${APPROVAL_CHANGE_LEAD}(?:the\\s+)?${APPROVAL_TARGET}\\s+is\\s+(?:no\\s+longer|not)\\s+(?:required|needed|necessary)\\s*$`,
+);
+const APPROVAL_RETENTION_RE =
+  /\b(?:keep(?:s|ing)?|leav(?:e|es|ing)|preserv(?:e|es|ing)|retain(?:s|ing)?|except(?:ing)?|(?:apart|aside)\s+from|other\s+than|never\s*mind|not\s+yet|don'?t|do\s+not|not\s+the|as\s+needed)\b/i;
+const APPROVAL_QUESTION_RE =
+  /(?:^|[.;!:,(]\s*|\b(?:and|then|but|so|also)\s+)(?:please\s+)?(?:should|can|could|would|shall|may)\s+(?:we|i|it)\b/;
+const APPROVAL_CONDITION_RE = new RegExp(
+  [
+    '\\b(?:if|when|whenever|unless|until|except|excluding|only|where|once|while|provided|assuming|in\\s+case|as\\s+long\\s+as)\\b',
+    '\\b(?:under|over|above|below|less\\s+than|fewer\\s+than|more\\s+than|greater\\s+than|at\\s+least|at\\s+most|between|exceeds?|exceeding)\\b',
+    '[$\u20ac\u00a3<>%]',
+    '(?:^|[.;!:,(]\\s*|\\b(?:and|but)\\s+)(?:(?:just|also|mostly|mainly)\\s+)?(?:for|on|in|during|at|with|by|after|before|from)\\b',
+  ].join('|'),
+);
+
+function approvalRemovalSubject(directive: string, gateIds: readonly string[], baseline: readonly BaselineWrite[]): string | null {
+  if (APPROVAL_NOT_REQUIRED_RE.test(directive)) return '';
+  const verb = APPROVAL_REMOVAL_VERB_RE.exec(directive);
+  if (!verb) return null;
+  const subject = directive.slice(verb[0].length);
+  const generic = gateIds.reduce((text, id) => replaceIdentifier(text, id, 'approval'), subject);
+  const scope = approvalScopeOf(subject, baseline);
+  if (APPROVAL_CHANGE_TARGET_RE.test(generic)) return scope;
+  return NAMED_APPROVAL_CHANGE_TARGET_RE.test(generic) && resolveReleasedWrites(scope, baseline).length > 0 ? scope : null;
+}
+
+function extractApprovalRemoval(
+  prompt: string,
+  baseline: readonly BaselineWrite[],
+): { readonly released: ReadonlySet<BaselineWrite>; readonly remainder: string } {
+  const released = new Set<BaselineWrite>();
+  const gates = baseline.flatMap(write => write.gates);
+  const names = new Set([...baseline, ...gates].flatMap(({ names: known }) => known));
+  const unquoted = prompt
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201c\u201d]/g, '"')
+    .toLowerCase()
+    .replace(/"[^"]*"|`[^`]*`|(?<![a-z0-9])'[^'\n]*'(?![a-z0-9])/g, quoted => {
+      const inner = quoted.slice(1, -1).trim();
+      return names.has(inner) ? ` ${inner.replace(/[^\p{L}\p{N}_-]+/gu, '_')} ` : ' quoted ';
+    })
+    .replace(/\s*\n\s*/g, '; ');
+  if (
+    prompt.includes('?') ||
+    /["`]/.test(unquoted) ||
+    APPROVAL_RETENTION_RE.test(prompt.replace(/[\u2018\u2019]/g, "'")) ||
+    APPROVAL_QUESTION_RE.test(unquoted) ||
+    APPROVAL_CONDITION_RE.test(unquoted)
+  ) {
+    return { released, remainder: prompt };
+  }
+  const gateIds = [...new Set(gates.map(gate => gate.id))];
+  let requested = false;
+  let unresolved = false;
+  const kept: string[] = [];
+  for (const segment of splitParentheticalSegments(unquoted)) {
+    for (const sentence of splitSentences(segment)) {
+      for (const clause of splitContrastClauses(sentence)) {
+        const parts: string[] = [];
+        for (const part of clause.split(/,|\b(?:and|then)\b/)) {
+          const directive = part.replace(/\s+/g, ' ').trim();
+          const subject = approvalRemovalSubject(directive, gateIds, baseline);
+          if (subject !== null) {
+            requested = true;
+            const writes = resolveReleasedWrites(subject, baseline);
+            if (writes.length === 0) unresolved = true;
+            for (const write of writes) released.add(write);
+            continue;
+          }
+          if (!isHarmlessLeftover(directive, gateIds)) {
+            return { released: new Set(), remainder: prompt };
+          }
+          parts.push(part);
+        }
+        kept.push(parts.join(','));
+      }
+    }
+  }
+  return { released: unresolved ? new Set() : released, remainder: requested ? kept.join('; ') : prompt };
 }
 
 function tokenize(text: string): Set<string> {
@@ -1004,6 +1115,8 @@ export async function verifySchemaLockedCandidate(
     expectedSlug?: string;
     expectedConnectProfileSlug?: string;
     requireApprovalForWrites?: boolean;
+    currentFlow?: Record<string, unknown>;
+    prompt?: string;
     expectedConsentPolicy?: {
       present: boolean;
       value: unknown;
@@ -1442,6 +1555,7 @@ export async function verifySchemaLockedCandidate(
     }
   }
 
+  const gatedNodes = new Set<Record<string, unknown>>();
   const verifyApprovalScope = (
     scopeDef: Record<string, unknown>,
     scopePath: string,
@@ -1671,6 +1785,7 @@ export async function verifySchemaLockedCandidate(
             continue;
           }
         }
+        gatedNodes.add(node);
         if (isConnectTool) {
           let toolArgsCanonical = '';
           try {
@@ -1741,6 +1856,19 @@ export async function verifySchemaLockedCandidate(
   };
 
   verifyApprovalScope(candidate, '$', 0, undefined);
+
+  if (options.currentFlow !== undefined) {
+    const baseline = baselineWritesOf(options.currentFlow, catalog);
+    const { released } = extractApprovalRemoval(options.prompt ?? '', baseline);
+    for (const { node, path } of findUngatedGovernedWrites(baseline, released, catalog, allNodes, gatedNodes)) {
+      lockFindings.push({
+        rule: 'COPILOT_APPROVAL_REMOVED',
+        severity: 'error',
+        path,
+        message: `Write "${String(node.id)}" would run without the human approval the current flow requires; ask to remove the approval for that step by name, without conditions, to allow this`,
+      });
+    }
+  }
 
   if (lockFindings.length > 0) {
     return {
@@ -2244,7 +2372,8 @@ function queryHasBoundRequiredInputs(
 function synthesizeDeterministicFlow(
   request: CopilotDraftRequest,
   catalog: CopilotCatalog,
-  requestedConsentOverride?: boolean,
+  requestedConsentOverride: boolean | undefined,
+  wantsApproval: boolean,
 ): { ok: true; definition: Record<string, unknown>; summary: string } | { ok: false; error: string } {
   const prompt = request.prompt.trim();
   const affirmativePrompt = stripNegatedClauses(prompt);
@@ -2507,7 +2636,6 @@ function synthesizeDeterministicFlow(
     actionArgs = builtActionArgs.args;
   }
 
-  const wantsApproval = promptRequiresApproval(prompt);
   if (wantsApproval) {
     if (!selectedAction || !actionArgs) {
       return { ok: false, error: 'Action Ledger approval requires a matching governed tool in the catalog.' };
@@ -2783,11 +2911,17 @@ export async function generateSchemaLockedFlowDraft(
   let summary: string;
   let mode: 'deterministic' | 'llm' = 'deterministic';
 
+  const requireApprovalForWrites = promptRequiresApproval(
+    baselineFlow ? extractApprovalRemoval(prompt, baselineWritesOf(baselineFlow, catalog)).remainder : prompt,
+  );
   if (options.provider) {
     const provided = await options.provider({
       prompt,
       ...(baselineFlow ? { currentFlow: structuredClone(baselineFlow) } : {}),
       catalog,
+      ...(expectedSlug !== undefined ? { slug: expectedSlug } : {}),
+      connectProfileSlug: expectedConnectProfileSlug,
+      requireApprovalForWrites,
     });
     if (!provided.ok) {
       return { ok: false, code: 'copilot_provider_failed', error: provided.error };
@@ -2800,6 +2934,7 @@ export async function generateSchemaLockedFlowDraft(
       baselineFlow ? { ...request, currentFlow: structuredClone(baselineFlow) } : request,
       catalog,
       requestedConsentOverride,
+      requireApprovalForWrites,
     );
     if (!generated.ok) {
       return { ok: false, code: 'invalid_request', error: generated.error };
@@ -2812,7 +2947,8 @@ export async function generateSchemaLockedFlowDraft(
   const verified = await verifySchemaLockedCandidate(candidate, catalog, validator, {
     ...(expectedSlug !== undefined ? { expectedSlug } : {}),
     expectedConnectProfileSlug,
-    requireApprovalForWrites: promptRequiresApproval(prompt),
+    requireApprovalForWrites,
+    ...(baselineFlow ? { currentFlow: baselineFlow, prompt } : {}),
     ...(expectedConsentPolicy !== undefined ? { expectedConsentPolicy } : {}),
   });
   if (!verified.ok) {
