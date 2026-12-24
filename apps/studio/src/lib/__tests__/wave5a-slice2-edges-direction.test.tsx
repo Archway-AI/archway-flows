@@ -1019,8 +1019,8 @@ describe('Wave 5A slice 2 direction switch, snap and Tidy up', () => {
     const tidied = applyAutoLayoutToFlow(down);
     expect(tidied.ui?.positions).toEqual(layoutFlow(down, 'down'));
     expect(tidied.ui?.notes).toEqual(arranged.ui?.notes);
-    expect(workspaceSource).toContain("{ label: 'Tidy up', onSelect: handleAutoLayout, disabled: !editable }");
-    expect(workspaceSource).toMatch(/function handleAutoLayout\(\) \{\s*if \(!editable\) return;\s*commitFlow\(applyAutoLayoutToFlow\(flow\)\);/);
+    expect(workspaceSource).toContain("{ label: 'Tidy up', onSelect: handleAutoLayout, disabled: controls.tidyUp.disabled,");
+    expect(workspaceSource).toMatch(/function handleAutoLayout\(\) \{\s*if \(!editable\) return;\s*if \(jsonDirtyRef\.current\) \{\s*setErrorMessage\(JSON_BLOCK_MESSAGE\);\s*return;\s*\}\s*commitFlow\(applyAutoLayoutToFlow\(flow\)\);/);
   });
 });
 
@@ -1673,7 +1673,7 @@ describe('Wave 5A slice 2 Fit counts open ends and "Ends here"', () => {
       }
     }
     expect(canvasSource).not.toMatch(/\n\s+fitView\n/);
-    expect(canvasSource).toContain('<Controls className="nokey" showInteractive={false} showFitView={false}>');
+    expect(canvasSource).toContain('onFit={() => fitFlow({ animate: true, withToast: toastCurrent })}');
   });
 });
 

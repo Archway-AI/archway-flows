@@ -650,7 +650,7 @@ describe('editor layout and canvas theme CSS', () => {
     const canvas = readFileSync(new URL('../../components/FlowCanvas.tsx', import.meta.url), 'utf8');
     expect(canvas).not.toContain('<Background');
     expect(canvas).toContain('resolveFitViewport(');
-    expect(canvas).toMatch(/<\/ReactFlow>\s*<CanvasControls[^>]*\/>\s*\{overlay\}\s*<\/div>/);
+    expect(canvas).toMatch(/<\/ReactFlow>\s*<CanvasControls[\s\S]*?\/>\s*\{overlay\}\s*<\/div>/);
   });
 });
 
@@ -2022,8 +2022,8 @@ describe('Codex round 9 regressions', () => {
     expect(palette).toMatch(/useEffect\(\(\) => \{\s*const active = document\.activeElement;\s*previousFocusRef\.current = resolvePickerOpener\([\s\S]*?searchRef\.current\?\.focus\(\);\s*\}, \[focusToken\]\);/);
     expect(palette).toMatch(/const previous = previousFocusRef\.current;[\s\S]*?if \(previous\?\.isConnected && focusLost\) previous\.focus\(\);/);
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
-    expect(workspace).toMatch(/const openPicker = useCallback\(\s*\(options: \{ source\?: PendingNodeSource; returnFocusKey\?: string \} = \{\}\) => \{\s*pickerReturnKeyRef\.current = options\.returnFocusKey \?\? null;\s*setPendingSource\(options\.source \?\? null\);\s*setPickerOpen\(true\);\s*setCopilotOpen\(false\);\s*setPickerFocusToken\(token => token \+ 1\);/);
-    expect(workspace).toContain('onAddNext={tab === \'editor\' ? (nodeId, port, splice, returnFocusKey) => openPicker({ source: { nodeId, port, ...splice }, ...(returnFocusKey ? { returnFocusKey } : {}) }) : undefined}');
+    expect(workspace).toMatch(/const openPicker = useCallback\(\s*\(options: \{ source\?: PendingNodeSource; returnFocusKey\?: string \} = \{\}\) => \{\s*if \(jsonDirtyRef\.current\) \{\s*setErrorMessage\(JSON_BLOCK_MESSAGE\);\s*return;\s*\}\s*pickerReturnKeyRef\.current = options\.returnFocusKey \?\? null;\s*setPendingSource\(options\.source \?\? null\);\s*setPickerOpen\(true\);\s*setCopilotOpen\(false\);\s*setPickerFocusToken\(token => token \+ 1\);/);
+    expect(workspace).toContain('onAddNext={tab === \'editor\' && !jsonDirty ? (nodeId, port, splice, returnFocusKey) => openPicker({ source: { nodeId, port, ...splice }, ...(returnFocusKey ? { returnFocusKey } : {}) }) : undefined}');
   });
 
   it('gives dimmed edges at least 3:1 contrast against the canvas in light and dark themes', () => {
@@ -2381,7 +2381,7 @@ describe('Codex round 10 regressions', () => {
     expect(isCanvasKey('Backspace')).toBe(true);
     expect(isCanvasKey('Delete')).toBe(true);
     const copilot = read('../../components/CopilotPanel.tsx');
-    expect(copilot).toContain('<aside className="studio-inspector studio-panel nokey" aria-label="Schema-locked flow copilot">');
+    expect(copilot).toContain('<aside className="studio-inspector studio-panel nokey" aria-label="Schema-locked flow copilot" data-in-frame={inFrame ? \'\' : undefined}>');
     for (const file of ['FlowsStudioWorkspace', 'CopilotPanel', 'RunInspector', 'NodeInspector', 'NodePalette']) {
       const source = read(`../../components/${file}.tsx`);
       const asides = [...source.matchAll(/<aside\b[^>]*className="([^"]*)"/g)].map(match => match[1]!);
@@ -2721,7 +2721,7 @@ describe('Codex round 11 regressions', () => {
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
     expect(workspace).toContain('<header className="studio-editor-bar nokey">');
     expect(workspace).toContain("className={errorMessage ? 'studio-banner is-error nokey' : 'studio-banner nokey'}");
-    expect(workspace.match(/<div className="studio-banner nokey" role="status">/g) ?? []).toHaveLength(2);
+    expect(workspace.match(/<div className="studio-banner nokey" role="status">/g) ?? []).toHaveLength(3);
   });
 
   it('centers a new node and its + handle in the canvas area left of a tablet overlay', () => {
@@ -3163,7 +3163,7 @@ describe('Codex round 12 regressions', () => {
     ).toEqual([{ nodeId: 'fetch', payload: null }]);
 
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
-    expect(workspace).toMatch(/const commitFlow = useCallback\(\(candidate: StudioFlow, options\?: \{ preserveJsonDraft\?: boolean \}\) => \{\s*const next = pruneOrphanPins\(candidate\);/);
+    expect(workspace).toMatch(/const commitFlow = useCallback\(\(candidate: StudioFlow, options\?: \{ preserveJsonDraft\?: boolean; applyingJson\?: boolean \}\) => \{[\s\S]*?const next = pruneOrphanPins\(candidate\);/);
     expect(workspace).toContain('...listOrphanPinIds(afterLocalPrune)');
   });
 

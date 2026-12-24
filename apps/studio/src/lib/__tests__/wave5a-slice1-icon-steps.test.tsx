@@ -444,7 +444,7 @@ describe('Wave 5A slice 1 state pill', () => {
     expect(css).toContain('.studio-canvas .react-flow__node-flow:focus-visible .studio-flow-node:not(.is-shape-check) {');
     expect(css).toContain('@media (prefers-reduced-motion: reduce)');
     expect(canvasSource).toContain('buildStepAriaLabel(');
-    expect(canvasSource).toContain('duration: prefersReducedMotion() ? 0 : 220');
+    expect(canvasSource).toContain('options.animate && !prefersReducedMotion() ? 220 : 0');
   });
 });
 

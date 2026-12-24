@@ -104,7 +104,7 @@ export interface StudioRun {
   errorSummary?: string;
   steps?: StudioRunStep[];
   dryRun?: boolean;
-  executedExternalWrites?: 0;
+  executedExternalWrites?: number;
   webhookResponse?: DryRunWebhookResponse;
 }
 export interface StudioFlowSummary {

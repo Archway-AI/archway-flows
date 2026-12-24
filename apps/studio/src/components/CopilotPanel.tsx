@@ -20,6 +20,7 @@ interface CopilotPanelProps {
   connectTools?: readonly PinnedConnectToolDescriptor[];
   onApply: (nextFlow: StudioFlow, summary: string, expectedFingerprint: string) => void;
   onClose: () => void;
+  inFrame?: boolean;
 }
 
 interface VerifiedDraftState {
@@ -75,6 +76,7 @@ export function CopilotPanel({
   connectTools = [],
   onApply,
   onClose,
+  inFrame = false,
 }: CopilotPanelProps) {
   const [prompt, setPrompt] = useState('');
   const [busy, setBusy] = useState(false);
@@ -146,21 +148,23 @@ export function CopilotPanel({
   const isStale = Boolean(draftState && draftState.sourceFingerprint !== flowFingerprint);
 
   return (
-    <aside className="studio-inspector studio-panel nokey" aria-label="Schema-locked flow copilot">
-      <div className="studio-panel-header">
-        <div>
-          <h2>Flow copilot</h2>
-          <p className="studio-muted">Schema-locked synthesis with dry-run proof</p>
+    <aside className="studio-inspector studio-panel nokey" aria-label="Schema-locked flow copilot" data-in-frame={inFrame ? '' : undefined}>
+      {!inFrame && (
+        <div className="studio-panel-header">
+          <div>
+            <h2>Flow copilot</h2>
+            <p className="studio-muted">Schema-locked synthesis with dry-run proof</p>
+          </div>
+          <button
+            type="button"
+            className="studio-icon-button"
+            aria-label="Close copilot"
+            onClick={onClose}
+          >
+            <X size={15} aria-hidden="true" />
+          </button>
         </div>
-        <button
-          type="button"
-          className="studio-icon-button"
-          aria-label="Close copilot"
-          onClick={onClose}
-        >
-          <X size={15} aria-hidden="true" />
-        </button>
-      </div>
+      )}
 
       <section className="studio-inspector-section">
         {!canAuthor && (
@@ -296,7 +300,7 @@ export function CopilotPanel({
           )}
           {hasUnappliedJson && (
             <p className="studio-help" role="status">
-              Apply or discard pending raw JSON edits before applying a Copilot draft.
+              Apply or discard your JSON first.
             </p>
           )}
           {isStale && (

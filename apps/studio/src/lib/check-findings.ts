@@ -3,11 +3,15 @@ import type { StudioFlow, StudioNode, ValidationSummary } from './types';
 
 export type CheckSection = 'must-fix' | 'worth-a-look' | 'suggestion';
 
+export type CheckAction = 'flow-settings';
+
 export interface CheckFinding {
   readonly id: string;
   readonly section: CheckSection;
   readonly code: string;
   readonly nodeId?: string;
+  readonly innerNodeId?: string;
+  readonly action?: CheckAction;
   readonly message: string;
   readonly suggestion: string;
 }
@@ -39,10 +43,10 @@ export interface CheckInput {
   readonly validationFailed?: boolean;
   readonly audit?: { readonly findings: readonly FlowAuditFinding[] } | 'unavailable' | null;
   readonly overlaps?: readonly FlowOverlapFinding[];
+  readonly pendingInspectorErrors?: Readonly<Record<string, string>>;
 }
 
 const RULE_SUGGESTIONS: readonly (readonly [string, string])[] = [
-  ['R01_', 'Open the step and connect each exit to a step that exists.'],
   ['R02_', 'Connect this step to the flow, or remove it.'],
   ['R03_', 'Open the step and pick the value again from the data list.'],
   ['R04_', 'Open the step and choose a field for every condition.'],
@@ -59,6 +63,28 @@ const FALLBACK_SUGGESTION = 'Open the step and change the setting this names.';
 
 export function suggestionForRule(rule: string): string {
   return RULE_SUGGESTIONS.find(([prefix]) => rule.startsWith(prefix))?.[1] ?? FALLBACK_SUGGESTION;
+}
+
+export function adviceForFinding(finding: { readonly rule: string; readonly path: string; readonly message: string }): string {
+  const { rule, path, message } = finding;
+  if (/^\$\.trigger\.cron\b/.test(path)) return 'Fix the schedule expression on the start step. It needs five parts, such as 0 9 * * 1.';
+  if (/^\$\.trigger\.timezone\b/.test(path)) return 'Choose a time zone for the schedule on the start step.';
+  if (/^\$\.tenant\.connectProfileSlug\b/.test(path)) return 'Pick a Connect profile in Flow settings.';
+  if (/^\$\.tenant\b/.test(path)) return 'Open Flow settings and fix the tenant settings.';
+  if (/^\$\.errorFlowSlug\b/.test(path)) return 'Open Flow settings and choose an error flow that exists, or clear it.';
+  if (rule.startsWith('R01_')) {
+    if (/Edge endpoint does not exist/i.test(message)) return 'Connect the line to a step that exists, or remove the line.';
+    if (/Invalid source port/i.test(message)) return 'Reconnect the line to one of the exits this step has.';
+    if (/Duplicate ID|Reserved ID/i.test(message)) return 'Give the step an ID of its own.';
+    if (/switch case|Switch node/i.test(message)) return 'Open the step and give every case a name of its own and a condition.';
+    if (/inline/i.test(message)) return 'Open the loop and fix the steps inside it.';
+    return FALLBACK_SUGGESTION;
+  }
+  if (rule.startsWith('R02_')) {
+    if (/cycle/i.test(message)) return 'Remove a line so the flow never goes back to an earlier step.';
+    return 'Connect this step to the flow, or remove it.';
+  }
+  return suggestionForRule(rule);
 }
 
 const DIRECT_MESSAGE_TOOL = /^(?:resend|postmark|twilio)[._]|(?:^|[._])send_(?:email|sms)(?:[._]|$)/i;
@@ -106,6 +132,38 @@ export function findDirectMessageSteps(flow: StudioFlow): StudioNode[] {
   return collectNodes(flow.nodes).filter(isDirectMessageStep);
 }
 
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function resolveFindingNodes(flow: StudioFlow, path: string): { readonly ownerId?: string; readonly innerId?: string } {
+  const parts = path.split('.');
+  if (parts[0] !== '$' || parts[1] !== 'nodes' || !/^\d+$/.test(parts[2] ?? '')) return {};
+  const owner = flow.nodes[Number(parts[2])];
+  if (!owner) return {};
+  let innerId = owner.id;
+  let container: Record<string, unknown> = owner;
+  let list: unknown[] | undefined;
+  for (const part of parts.slice(3)) {
+    if (/^\d+$/.test(part)) {
+      const entry = list?.[Number(part)];
+      list = undefined;
+      if (isRecordValue(entry) && typeof entry.id === 'string') {
+        container = entry;
+        innerId = entry.id;
+      } else if (Array.isArray(entry)) {
+        list = entry;
+      }
+      continue;
+    }
+    const value = container[part];
+    list = undefined;
+    if (Array.isArray(value)) list = value;
+    else if (isRecordValue(value)) container = value;
+  }
+  return { ownerId: owner.id, innerId };
+}
+
 function nodeIdForFinding(validation: ValidationSummary, finding: FlowValidationFinding): string | undefined {
   for (const [nodeId, list] of validation.findingsByNode) {
     if (list.includes(finding)) return nodeId;
@@ -113,18 +171,36 @@ function nodeIdForFinding(validation: ValidationSummary, finding: FlowValidation
   return undefined;
 }
 
-function fromValidation(validation: ValidationSummary): CheckFinding[] {
+function fromValidation(flow: StudioFlow, validation: ValidationSummary): CheckFinding[] {
   return validation.findings.map((finding, index) => {
-    const nodeId = nodeIdForFinding(validation, finding);
+    const mapped = nodeIdForFinding(validation, finding);
+    const nested = resolveFindingNodes(flow, finding.path);
+    const nodeId = mapped;
+    const innerNodeId = nested.ownerId === nodeId && nested.innerId && nested.innerId !== nodeId ? nested.innerId : undefined;
+    const action: CheckAction | undefined = nodeId ? undefined : 'flow-settings';
     return {
       id: `local:${index}:${finding.rule}`,
       section: finding.severity === 'error' ? 'must-fix' : 'worth-a-look',
       code: finding.rule,
       ...(nodeId ? { nodeId } : {}),
+      ...(innerNodeId ? { innerNodeId } : {}),
+      ...(action ? { action } : {}),
       message: finding.message,
-      suggestion: suggestionForRule(finding.rule),
+      suggestion: adviceForFinding(finding),
     };
   });
+}
+
+function fromPendingInspectorErrors(flow: StudioFlow, errors: Readonly<Record<string, string>>): CheckFinding[] {
+  return Object.entries(errors).map(([nodeId, message]) => ({
+    id: `pending:${nodeId}`,
+    section: 'must-fix' as const,
+    code: 'UNSAVED_INPUT',
+    nodeId: selectableStepId(flow, nodeId),
+    ...(selectableStepId(flow, nodeId) !== nodeId ? { innerNodeId: nodeId } : {}),
+    message,
+    suggestion: 'Open the step and fix this input, or put back the last good value. Until then the flow cannot be saved or published.',
+  }));
 }
 
 function fromAudit(findings: readonly FlowAuditFinding[]): CheckFinding[] {
@@ -164,8 +240,9 @@ export function buildCheckReport(input: CheckInput): CheckReport {
   const sameStart = fromOverlaps(input.overlaps ?? []);
   const suggestionsUnavailable = input.audit === 'unavailable';
   const state: CheckState = input.validationFailed ? 'failed' : input.validation ? 'ready' : 'not-run';
-  const local = state === 'ready' && input.validation ? fromValidation(input.validation) : [];
-  const all = [...local, ...directMessageWarnings(input.flow), ...auditFindings];
+  const local = state === 'ready' && input.validation ? fromValidation(input.flow, input.validation) : [];
+  const pending = fromPendingInspectorErrors(input.flow, input.pendingInspectorErrors ?? {});
+  const all = [...pending, ...local, ...directMessageWarnings(input.flow), ...auditFindings];
   const mustFix = all.filter(finding => finding.section === 'must-fix');
   const worthALook = all.filter(finding => finding.section === 'worth-a-look');
   const suggestions = all.filter(finding => finding.section === 'suggestion');

@@ -16,7 +16,6 @@ import {
   useUpdateNodeInternals,
   useViewport,
   ViewportPortal,
-  getViewportForBounds,
   type Connection,
   type Viewport,
 } from '@xyflow/react';
@@ -290,6 +289,11 @@ export function shouldCloseFromInspectorField(input: {
 }
 
 const OPEN_POPUP_SELECTOR = '[aria-expanded="true"]';
+const ESCAPE_OWNER_SELECTOR = `${FORM_FIELD_SELECTOR}, [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], .studio-picker, ${OPEN_POPUP_SELECTOR}`;
+
+export function isEscapeOwnedByPopup(target: { closest: (selector: string) => unknown }): boolean {
+  return Boolean(target.closest(ESCAPE_OWNER_SELECTOR));
+}
 
 export function createInspectorFieldEscape(input: { selected: () => string | null; close: (id: string) => void }) {
   const popupEscapes = new WeakSet<Event>();
@@ -897,7 +901,7 @@ function CanvasInner({
     function onKeyDown(event: KeyboardEvent) {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
       const target = event.target as HTMLElement | null;
-      if (!target || target.closest(`${FORM_FIELD_SELECTOR}, [role="dialog"], .studio-picker`)) return;
+      if (!target || isEscapeOwnedByPopup(target)) return;
       const inCanvas = canvasRef.current?.contains(target) ?? false;
       const inPanel = Boolean(target.closest('.studio-inspector'));
       if (!inCanvas && !inPanel && target !== document.body) return;

@@ -2,13 +2,16 @@ import { existsSync, readFileSync } from 'node:fs';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { CheckButton, CheckPanel } from '../../components/CheckPanel';
-import { needsMinimap, resolvePanelReveal } from '../../components/FlowCanvas';
+import { LeaveDialog } from '../../components/LeaveDialog';
+import { isEscapeOwnedByPopup, needsMinimap, resolvePanelReveal } from '../../components/FlowCanvas';
 import { FlowsAppFrame } from '../../components/FlowsAppFrame';
 import { EditorActionButtons, FlowsStudioWorkspace, stepDisplayName } from '../../components/FlowsStudioWorkspace';
 import { TestResultsPanel } from '../../components/TestResultsPanel';
 import {
+  adviceForFinding,
   buildCheckReport,
   checkButtonView,
+  resolveFindingNodes,
   selectableStepId,
   findDirectMessageSteps,
   publishBlocked,
@@ -24,10 +27,42 @@ import {
   toFrameActions,
   type EditorActionInput,
 } from '../editor-actions';
-import { handlePanelEscape, nextMenuIndex } from '../menu-keys';
+import { handleMenuKeyDown, handlePanelEscape, nextMenuIndex } from '../menu-keys';
 import { runState } from '../run-words';
 import { createStandaloneDataSource } from '../standalone-catalog';
-import { flattenResult, flattenResultRows, truncationNotice, rememberRecentEvent, resolveSelectedEntryIndex, stepStateWord, testDataLabel } from '../test-results';
+import {
+  externalEffectMessage,
+  externalEffectOf,
+  flattenResult,
+  flattenResultRows,
+  loopPassLabel,
+  rememberRecentEvent,
+  resolveSelectedEntryIndex,
+  selectTestResult,
+  stepDurationLabel,
+  stepsNotReached,
+  stepStateWord,
+  testDataLabel,
+  truncationNotice,
+  type TestDataChoice,
+} from '../test-results';
+import { derivePendingCodeInputErrors, formatCodeInputLiteral } from '../code-input-draft';
+import { createPanelFocus, focusButtonByLabel, focusLost, focusPanelTitle } from '../panel-focus';
+import { resolveRightPanel } from '../right-panel';
+import { resolveSelectedStep } from '../test-path';
+import {
+  applyQueryChange,
+  createCommitGate,
+  createLeaveGuard,
+  createLeaveLinkHandler,
+  editingControls,
+  hasUnsavedWork,
+  JSON_BLOCK_MESSAGE,
+  LEAVE_CHOICES,
+  resolveLeaveHref,
+  type LeaveGuardState,
+  type LinkAnchor,
+} from '../workspace-guards';
 import type { StudioFlow, StudioRun, ValidationSummary } from '../types';
 import { validateStudioFlow } from '../validation';
 
@@ -222,7 +257,7 @@ describe('the 44px editor bar', () => {
     expect(runListHref('demo-orders')).toBe('/runs?flow=demo-orders');
     expect(runListHref('demo-orders', 'failed')).toBe('/runs?flow=demo-orders&status=failed');
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
-    expect(workspace).toContain("? draftDirty && <span className=\"studio-unsaved\">Unsaved changes</span>");
+    expect(workspace).toContain('{unsaved && <span className="studio-unsaved">Unsaved changes</span>}');
     expect(workspace).toContain("<a href={runListHref(flow.slug, 'waiting_approval')}>{flowMeta.heldRuns} held</a>");
     expect(workspace).toContain("<a href={runListHref(flow.slug, 'failed')}>{flowMeta.failedRuns} failed</a>");
   });
@@ -262,7 +297,7 @@ describe('the 44px editor bar', () => {
     expect(canvas).toContain('{Math.round(zoom * 100)}%');
     expect(canvas).toMatch(/>\s*Fit\s*</);
     expect(canvas).toContain('<span>Add step</span>');
-    expect(canvas).toContain('<CanvasControls onAddStep={editable ? onAddStep : undefined} direction={direction} onSwitchDirection={editable ? switchDirection : undefined} />');
+    expect(canvas).toContain('onAddStep={editable ? onAddStep : undefined} direction={direction} onSwitchDirection={editable ? switchDirection : undefined}');
     const rule = css.slice(css.indexOf('.studio-canvas-controls {'), css.indexOf('}', css.indexOf('.studio-canvas-controls {')));
     expect(rule).toContain('left: 16px;');
     expect(rule).toContain('bottom: 16px;');
@@ -319,15 +354,15 @@ describe('the 400px floating panel', () => {
   it('shows one panel at a time: step, start, Check, note or settings', () => {
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
     const chain = workspace.slice(workspace.indexOf('{showInlineCopilot ? ('), workspace.indexOf('</>)}'));
-    const order = ["tab === 'runs' ? (", 'showCheck ? (', 'selectedNote ? (', 'selectedNode ? (', 'aria-label="Flow settings"'].map(token => chain.indexOf(token));
+    const order = ["rightPanel === 'runs' ? (", 'showCheck ? (', "rightPanel === 'note' && selectedNote ? (", "rightPanel === 'step' && selectedNode ? (", 'aria-label="Flow settings"'].map(token => chain.indexOf(token));
     expect(order.every(index => index > 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
     const openCheck = workspace.slice(workspace.indexOf('function openCheck('), workspace.indexOf('function toggleCheck('));
     expect(openCheck).toContain("updateSelectedNode('');");
     expect(openCheck).toContain('setSettingsOpen(false);');
     const select = workspace.slice(workspace.indexOf('function handleCanvasSelect('), workspace.indexOf('function handleDryRunStepSelect('));
-    expect(select).toMatch(/if \(nodeId\) \{\s*setCheckOpen\(false\);/);
-    expect(workspace).toContain('hidden={showPicker}\n          />\n        ) : selectedNote ? (');
+    expect(select).toMatch(/if \(nodeId\) \{\s*panelFocus\.remember\(\);\s*setCheckOpen\(false\);/);
+    expect(workspace).toContain("hidden={showPicker}\n          />\n        ) : rightPanel === 'note' && selectedNote ? (");
     const html = renderWorkspace(demoFlow(), { node: 'big_order' });
     expect(html.match(/<aside class="studio-inspector/g)).toHaveLength(1);
   });
@@ -337,7 +372,7 @@ describe('the 400px floating panel', () => {
     expect(html).toContain('>Setup</button>');
     expect(html).toContain('>Test results</button>');
     expect(html).not.toContain('>Configuration</button>');
-    expect(html).toContain('<h2>Total is over 500</h2>');
+    expect(html).toContain('<h2 tabindex="-1" data-panel-title="true">Total is over 500</h2>');
     const check = renderToStaticMarkup(
       <CheckPanel report={buildCheckReport({ flow: demoFlow(), validation: summary([]) })} stepName={() => undefined} onShowStep={() => {}} onClose={() => {}} />,
     );
@@ -424,7 +459,8 @@ describe('Test results replace the drawer', () => {
     expect(resolveSelectedEntryIndex(run.steps!, 'missing', null)).toBeNull();
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
     expect(workspace).toContain('onSelectStep={handleTestResultSelect}');
-    expect(workspace).toMatch(/function handleTestResultSelect\(nodeId: string, index: number\) \{\s*handleDryRunStepSelect\(nodeId, index\);\s*setPanelTab\('results'\);/);
+    expect(workspace).toMatch(/function handleTestResultSelect\(nodeId: string, index: number\) \{\s*handleDryRunStepSelect\(nodeId, index\);\s*\}/);
+    expect(workspace).toContain('setPanelTab(selection.panelTab);');
     expect(workspace).toContain('selectedNodeId={selectedNodeId}');
   });
 
@@ -565,7 +601,12 @@ describe('hygiene', () => {
     '../editor-actions.ts',
     '../test-results.ts',
     '../menu-keys.ts',
-    '../../components/TestResultsPanel.tsx',
+    '../workspace-guards.ts',
+    '../right-panel.ts',
+    '../panel-focus.ts',
+    '../../components/LeaveDialog.tsx',
+    '../../components/CopilotPanel.tsx',
+    '../../app/_components/StandaloneWorkspace.tsx',
   ];
 
   it('has no comments, suppressions, TODOs or hex colors in the slice files', () => {
@@ -611,7 +652,7 @@ describe('layout audit fixes', () => {
   });
 
   it('keeps every bar control on one line so the 44px bar never wraps or overlaps', () => {
-    expect(css).toMatch(/\.studio-editor-bar \{[^}]*grid-template-columns: minmax\(0, 1fr\) auto max-content;/);
+    expect(css).toMatch(/\.studio-editor-bar \{[^}]*grid-template-columns: minmax\(0, 1fr\) auto minmax\(max-content, 1fr\);/);
     expect(css).toMatch(/\.studio-editor-bar button,\s*\.studio-editor-bar select \{\s*flex-shrink: 0;\s*white-space: nowrap;/);
     expect(css).toMatch(/\.studio-editor-bar-end \{\s*flex-wrap: nowrap;/);
     expect(css).toMatch(/\.studio-editor-bar-start > \.studio-editor-title \{[^}]*text-overflow: ellipsis;/);
@@ -725,8 +766,8 @@ describe('Escape and focus', () => {
     expect(workspace).toContain('handlePanelEscape(event, closeSelectedPanel)');
     expect(workspace).toContain('onClose={closeCheck}');
     expect(workspace).toContain('onClose={closeSelectedPanel}');
-    expect(workspace).toMatch(/function showStepFromCheck[\s\S]*focusLater\(/);
-    expect(workspace).toMatch(/function closeCheck\(\) \{[\s\S]*studio-check-button/);
+    expect(workspace).toMatch(/function showStepFromCheck[\s\S]*requestPanelFocus\(\)/);
+    expect(workspace).toMatch(/function closeCheck\(\) \{[\s\S]*panelFocus\.restore[\s\S]*studio-check-button/);
   });
 });
 
@@ -774,5 +815,576 @@ describe('public naming', () => {
     expect(workspace).toContain("name: 'Copilot',");
     const labels = Array.from(workspace.matchAll(/name: '([A-Za-z ]+)',/g)).map(match => match[1]);
     expect(labels.filter(label => label === 'Copilot').length).toBeGreaterThan(0);
+  });
+});
+
+
+function loopFlow(): StudioFlow {
+  return demoFlow({
+    nodes: [
+      { id: 'each', type: 'for_each', title: 'Each order', body: { nodes: [{ id: 'tag', type: 'noop', title: 'Tag order' }] } },
+      { id: 'done', type: 'noop', title: 'Done' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'each' },
+      { from: 'each', port: 'done', to: 'done' },
+    ],
+  });
+}
+
+function loopRun(passes = 10): StudioRun {
+  return {
+    id: 'run-loop',
+    flowSlug: 'demo-orders',
+    status: 'succeeded',
+    dryRun: true,
+    executedExternalWrites: 0,
+    steps: [
+      { nodeId: 'start', status: 'succeeded', output: { total: 3 } },
+      { nodeId: 'each', status: 'succeeded', output: { count: passes } },
+      ...Array.from({ length: passes }, (_, pass) => ({ nodeId: 'tag', status: 'succeeded' as const, output: { pass: pass + 1 }, durationMs: 12 })),
+      { nodeId: 'done', status: 'succeeded', output: {} },
+    ],
+  };
+}
+
+function fakeElement(connected = true) {
+  return { isConnected: connected, focus: vi.fn() };
+}
+
+function leaveHarness(options: { unsaved: boolean; saveResult?: boolean }) {
+  const states: LeaveGuardState[] = [];
+  const navigate = vi.fn();
+  const save = vi.fn(async () => options.saveResult ?? true);
+  const guard = createLeaveGuard({
+    isUnsaved: () => options.unsaved,
+    save,
+    onChange: state => states.push(state),
+    saveFailedMessage: () => 'Fix unresolved JSON input errors before saving.',
+  });
+  return { guard, navigate, save, states };
+}
+
+function anchorEvent(href: string, overrides: Partial<{ button: number; metaKey: boolean; target: string | null }> = {}) {
+  const anchor: LinkAnchor = {
+    getAttribute: (name: string) => (name === 'href' ? href : name === 'target' ? (overrides.target ?? null) : null),
+    hasAttribute: () => false,
+  };
+  return {
+    target: { closest: (selector: string) => (selector === 'a[href]' ? anchor : null) },
+    button: overrides.button ?? 0,
+    metaKey: overrides.metaKey ?? false,
+    ctrlKey: false,
+    shiftKey: false,
+    altKey: false,
+    defaultPrevented: false,
+    preventDefault: vi.fn(),
+    stopImmediatePropagation: vi.fn(),
+  };
+}
+
+const PAGE = { href: 'https://flows.example.test/flows/demo-orders?mode=view', origin: 'https://flows.example.test' };
+
+describe('review 41 item 1: typed JSON is never thrown away', () => {
+  it('blocks every change from elsewhere while JSON is not applied, and says why', () => {
+    const blocked = vi.fn();
+    const gate = createCommitGate({ isJsonDirty: () => true, onBlocked: blocked });
+    expect(gate()).toBe(false);
+    expect(blocked).toHaveBeenCalledWith('Apply or discard your JSON first');
+    expect(gate({ applyingJson: true })).toBe(true);
+    const clean = createCommitGate({ isJsonDirty: () => false, onBlocked: blocked });
+    expect(clean()).toBe(true);
+    expect(blocked).toHaveBeenCalledTimes(1);
+  });
+
+  it('turns off Tidy up, Add note, Undo, Redo, Add step, the direction switch and the assistant Apply with the reason', () => {
+    const typed = editingControls({ editable: true, jsonDirty: true, canUndo: true, canRedo: true });
+    for (const control of Object.values(typed)) expect(control).toEqual({ disabled: true, reason: JSON_BLOCK_MESSAGE });
+    const free = editingControls({ editable: true, jsonDirty: false, canUndo: true, canRedo: false });
+    expect(free.tidyUp.disabled).toBe(false);
+    expect(free.undo.disabled).toBe(false);
+    expect(free.redo.disabled).toBe(true);
+  });
+
+  it('keeps the typed text when Tidy up and Add note are pressed: nothing reaches the flow', () => {
+    const state = { jsonDraft: '{ "typed": true }', jsonDirty: true, commits: 0, error: '' };
+    const gate = createCommitGate({ isJsonDirty: () => state.jsonDirty, onBlocked: message => (state.error = message) });
+    const commit = (options?: { applyingJson?: boolean }) => {
+      if (!gate(options)) return;
+      state.commits += 1;
+      state.jsonDirty = false;
+      state.jsonDraft = '{}';
+    };
+    commit();
+    commit();
+    expect(state).toMatchObject({ jsonDraft: '{ "typed": true }', jsonDirty: true, commits: 0, error: JSON_BLOCK_MESSAGE });
+    commit({ applyingJson: true });
+    expect(state).toMatchObject({ jsonDirty: false, commits: 1 });
+  });
+
+  it('wires the gate into commit, undo, redo, the picker and the assistant, and offers Discard JSON', () => {
+    const workspace = read('../../components/FlowsStudioWorkspace.tsx');
+    expect(workspace).toContain('if (!commitGate(options)) return;');
+    expect(workspace).toContain('commitFlow(nextFlow, { applyingJson: true });');
+    expect(workspace.match(/if \(jsonDirtyRef\.current\) \{\s*setErrorMessage\(JSON_BLOCK_MESSAGE\);\s*return;\s*\}/g)?.length).toBeGreaterThanOrEqual(5);
+    expect(workspace).toContain('disabled={controls.undo.disabled}');
+    expect(workspace).toContain('editable={contentEditable}');
+    expect(workspace).toContain('Discard JSON');
+    const html = renderWorkspace(demoFlow(), { mode: 'edit', tab: 'json' });
+    expect(html).toContain('Apply JSON');
+    expect(html).toContain('Discard JSON');
+  });
+});
+
+describe('review 41 item 2: results of steps inside a loop open', () => {
+  const flow = loopFlow();
+  const owner = (id: string) => selectableStepId(flow, id);
+
+  it('selects the enclosing loop and keeps the chosen pass', () => {
+    const steps = loopRun().steps!;
+    const third = steps.findIndex(step => step.nodeId === 'tag') + 2;
+    const selection = selectTestResult({ nodeId: 'tag', index: third, owner });
+    expect(selection).toEqual({ selectedNodeId: 'each', index: third, panelTab: 'results', focusNodeId: 'each' });
+    expect(flow.nodes.some(node => node.id === selection.selectedNodeId)).toBe(true);
+    expect(resolveSelectedEntryIndex(steps, selection.selectedNodeId, selection.index, owner)).toBe(third);
+    expect(resolveSelectedStep(steps, selection.selectedNodeId, selection.index, owner)).toBe(steps[third]);
+    expect(resolveRightPanel({ tab: 'editor', assistantInFrameOpen: false, inlineAssistantOpen: false, checkOpen: false, hasNote: false, hasStep: true, settingsOpen: false })).toBe('step');
+  });
+
+  it('says which pass an entry is, and nothing for steps outside a loop', () => {
+    const steps = loopRun().steps!;
+    const first = steps.findIndex(step => step.nodeId === 'tag');
+    expect(loopPassLabel(steps, first + 2, owner)).toBe('Pass 3 of 10');
+    expect(loopPassLabel(steps, first + 9, owner)).toBe('Pass 10 of 10');
+    expect(loopPassLabel(steps, 0, owner)).toBeNull();
+    const html = renderToStaticMarkup(
+      <TestResultsPanel
+        run={loopRun()}
+        stale={false}
+        busy={false}
+        selectedNodeId="each"
+        selectedIndex={first + 2}
+        stepName={id => stepDisplayName(flow, id)}
+        onSelectStep={() => {}}
+        stepOwner={owner}
+        testData={{ kind: 'sample' }}
+        recentEvents={[]}
+        onChooseTestData={() => {}}
+        onOpenCustomData={() => {}}
+        editable
+      />,
+    );
+    expect(html).toContain('Pass 3 of 10');
+    expect(html.match(/class="is-selected"/g)).toHaveLength(1);
+    expect(html).toMatch(/<th scope="row" class="mono">pass<\/th><td>3<\/td>/);
+  });
+
+  it('wires the loop owner through the workspace selection', () => {
+    const workspace = read('../../components/FlowsStudioWorkspace.tsx');
+    expect(workspace).toContain('const selection = selectTestResult({ nodeId, index, owner: stepOwner });');
+    expect(workspace).toContain('resolveSelectedStep(dryRun?.steps ?? [], selectedNodeId, selectedDryRunStepIndex, stepOwner)');
+    expect(workspace).toContain('stepOwner={stepOwner}');
+  });
+});
+
+describe('review 41 item 3: one guard for every way out', () => {
+  it('shows Unsaved changes whenever anything is unsaved, while editing and while viewing', () => {
+    expect(hasUnsavedWork({ dirty: true, jsonDirty: false })).toBe(true);
+    expect(hasUnsavedWork({ dirty: false, jsonDirty: true })).toBe(true);
+    expect(hasUnsavedWork({ dirty: false, jsonDirty: false, pendingInspectorErrors: true })).toBe(true);
+    expect(hasUnsavedWork({ dirty: false, jsonDirty: false })).toBe(false);
+    const workspace = read('../../components/FlowsStudioWorkspace.tsx');
+    expect(workspace).toContain('{unsaved && <span className="studio-unsaved">Unsaved changes</span>}');
+    expect(workspace).toContain('{!editable && flowMeta && (');
+  });
+
+  it('opens the three-choice guard on a run, held or failed link after Done and does not navigate', () => {
+    const { guard, navigate, states } = leaveHarness({ unsaved: true });
+    const onClick = createLeaveLinkHandler({ guard, isUnsaved: () => true, location: PAGE, navigate });
+    for (const href of [runListHref('demo-orders'), runListHref('demo-orders', 'waiting_approval'), runListHref('demo-orders', 'failed')]) {
+      const event = anchorEvent(href);
+      expect(onClick(event)).toBe(true);
+      expect(event.preventDefault).toHaveBeenCalledTimes(1);
+      expect(event.stopImmediatePropagation).toHaveBeenCalledTimes(1);
+      expect(guard.state().open).toBe(true);
+      void guard.choose('stay');
+    }
+    expect(navigate).not.toHaveBeenCalled();
+    expect(states.at(-1)).toEqual({ open: false, saving: false, error: '' });
+    const html = renderToStaticMarkup(<LeaveDialog state={{ open: true, saving: false, error: '' }} onChoose={() => {}} />);
+    const labels = [...html.matchAll(/<button[^>]*>([^<]*)<\/button>/g)].map(match => match[1]);
+    expect(labels).toEqual(['Save draft and leave', 'Leave without saving', 'Stay']);
+    expect(LEAVE_CHOICES.map(choice => choice.label)).toEqual(labels);
+    expect(html).toContain('role="alertdialog"');
+  });
+
+  it('leaves only after a choice: Stay keeps the page, Leave goes, Save goes after a saved draft', async () => {
+    const stay = leaveHarness({ unsaved: true });
+    stay.guard.request(() => stay.navigate('/runs'));
+    await stay.guard.choose('stay');
+    expect(stay.navigate).not.toHaveBeenCalled();
+
+    const leave = leaveHarness({ unsaved: true });
+    leave.guard.request(() => leave.navigate('/runs'));
+    await leave.guard.choose('leave');
+    expect(leave.navigate).toHaveBeenCalledWith('/runs');
+    expect(leave.save).not.toHaveBeenCalled();
+
+    const save = leaveHarness({ unsaved: true, saveResult: true });
+    save.guard.request(() => save.navigate('/runs'));
+    await save.guard.choose('save');
+    expect(save.save).toHaveBeenCalledTimes(1);
+    expect(save.navigate).toHaveBeenCalledWith('/runs');
+  });
+
+  it('stays open with the reason when the draft cannot be saved, for example unapplied JSON', async () => {
+    const failed = leaveHarness({ unsaved: true, saveResult: false });
+    failed.guard.request(() => failed.navigate('/runs'));
+    await failed.guard.choose('save');
+    expect(failed.navigate).not.toHaveBeenCalled();
+    expect(failed.guard.state()).toEqual({ open: true, saving: false, error: 'Fix unresolved JSON input errors before saving.' });
+  });
+
+  it('goes straight through when nothing is unsaved', () => {
+    const clean = leaveHarness({ unsaved: false });
+    expect(clean.guard.request(() => clean.navigate('/runs'))).toBe(true);
+    expect(clean.navigate).toHaveBeenCalledTimes(1);
+    expect(clean.guard.state().open).toBe(false);
+  });
+
+  it('guards the back arrow, other flows and routes, and leaves modified clicks and same-page links alone', () => {
+    const { guard, navigate } = leaveHarness({ unsaved: true });
+    const onClick = createLeaveLinkHandler({ guard, isUnsaved: () => true, location: PAGE, navigate });
+    expect(onClick(anchorEvent('/'))).toBe(true);
+    expect(onClick(anchorEvent('/flows/another-flow'))).toBe(true);
+    expect(onClick(anchorEvent('/flows/demo-orders?mode=view', { metaKey: true }))).toBe(false);
+    expect(onClick(anchorEvent('/flows/demo-orders?mode=view'))).toBe(false);
+    expect(onClick(anchorEvent('#panel'))).toBe(false);
+    expect(onClick(anchorEvent('/runs', { target: '_blank' }))).toBe(false);
+    expect(onClick(anchorEvent('mailto:team@example.test'))).toBe(false);
+    expect(resolveLeaveHref({ href: '/runs?flow=a', origin: PAGE.origin, currentUrl: PAGE.href, button: 0, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, defaultPrevented: false, target: null, download: false })).toBe('https://flows.example.test/runs?flow=a');
+    const clean = createLeaveLinkHandler({ guard, isUnsaved: () => false, location: PAGE, navigate });
+    expect(clean(anchorEvent('/runs'))).toBe(false);
+    const workspace = read('../../components/FlowsStudioWorkspace.tsx');
+    expect(workspace).toContain("window.addEventListener('beforeunload', onBeforeUnload);");
+    expect(workspace).toContain("document.addEventListener('click', onClick, true);");
+    expect(workspace).toContain('leaveGuard.request(open);');
+    expect(workspace).not.toContain('window.confirm');
+  });
+});
+
+describe('review 41 item 4: Check never says No problems while Publish refuses', () => {
+  it('lists unfinished step input under Must fix', () => {
+    const flow = demoFlow({ nodes: [{ id: 'script', type: 'code', title: 'Format order', input: { total: 1 } }, { id: 'done', type: 'noop', title: 'Done' }] });
+    const drafts = { script: { raw: '{', syncedFrom: formatCodeInputLiteral({ total: 1 }), error: 'Input must be valid JSON' } };
+    const pending = derivePendingCodeInputErrors(flow.nodes, drafts);
+    expect(pending).toEqual({ script: 'Input must be valid JSON' });
+    const clean = buildCheckReport({ flow, validation: summary([]) });
+    expect(checkButtonView(clean).label).toBe('No problems');
+    const report = buildCheckReport({ flow, validation: summary([]), pendingInspectorErrors: pending });
+    expect(report.state).toBe('ready');
+    expect(report.mustFix.map(finding => [finding.code, finding.nodeId, finding.message])).toEqual([['UNSAVED_INPUT', 'script', 'Input must be valid JSON']]);
+    expect(checkButtonView(report)).toEqual({ label: '1 problem', tone: 'error' });
+    expect(publishBlocked(report)).toBe(true);
+    expect(report.firstProblem?.id).toBe('pending:script');
+    const html = renderToStaticMarkup(<CheckPanel report={report} stepName={id => stepDisplayName(flow, id)} onShowStep={() => {}} onClose={() => {}} />);
+    expect(html).not.toContain('No problems');
+    expect(html).toContain('Input must be valid JSON');
+    expect(html).toContain('Format order');
+  });
+
+  it('feeds the workspace report from the same pending errors Publish checks', () => {
+    const workspace = read('../../components/FlowsStudioWorkspace.tsx');
+    expect(workspace).toContain('buildCheckReport({ flow, validation: validationResult.summary, validationFailed: validationResult.failed, pendingInspectorErrors })');
+  });
+});
+
+describe('review 41 item 5: the right panel belongs to Canvas', () => {
+  const base = { assistantInFrameOpen: false, inlineAssistantOpen: false, checkOpen: false, hasNote: false, hasStep: true, settingsOpen: false };
+
+  it('hides the step, Check, note and settings panels on JSON and GitOps and brings them back on Canvas', () => {
+    expect(resolveRightPanel({ ...base, tab: 'editor' })).toBe('step');
+    expect(resolveRightPanel({ ...base, tab: 'json' })).toBe('none');
+    expect(resolveRightPanel({ ...base, tab: 'gitops' })).toBe('none');
+    expect(resolveRightPanel({ ...base, tab: 'json', checkOpen: true, settingsOpen: true, hasNote: true })).toBe('none');
+    expect(resolveRightPanel({ ...base, tab: 'gitops', checkOpen: true })).toBe('none');
+    expect(resolveRightPanel({ ...base, tab: 'editor', checkOpen: true })).toBe('check');
+  });
+
+  it('shows only the run inspector of Runs, never the step panel', () => {
+    expect(resolveRightPanel({ ...base, tab: 'runs' })).toBe('runs');
+    expect(resolveRightPanel({ ...base, tab: 'runs', checkOpen: true, hasNote: true })).toBe('runs');
+  });
+
+  it('hides the panel while the assistant drawer is open and returns it after', () => {
+    expect(resolveRightPanel({ ...base, tab: 'editor', assistantInFrameOpen: true })).toBe('none');
+    expect(resolveRightPanel({ ...base, tab: 'editor', assistantInFrameOpen: false })).toBe('step');
+    expect(resolveRightPanel({ ...base, tab: 'editor', inlineAssistantOpen: true })).toBe('assistant');
+  });
+
+  it('renders no panel markup on JSON even with a step in the address', () => {
+    const json = renderWorkspace(demoFlow(), { mode: 'edit', tab: 'json', node: 'big_order' });
+    expect(json).not.toContain('aria-label="Node inspector"');
+    const canvas = renderWorkspace(demoFlow(), { mode: 'edit', node: 'big_order' });
+    expect(canvas).toContain('aria-label="Node inspector"');
+  });
+});
+
+describe('review 41 item 7: Escape in the Test data menu closes only the menu', () => {
+  function target(matches: string[]) {
+    return { closest: (selector: string) => (matches.some(token => selector.includes(token)) ? {} : null) };
+  }
+
+  it('lets menus, lists and open popups own the key, but not a plain panel', () => {
+    expect(isEscapeOwnedByPopup(target(['[role="menu"]']))).toBe(true);
+    expect(isEscapeOwnedByPopup(target(['[role="listbox"]']))).toBe(true);
+    expect(isEscapeOwnedByPopup(target(['[aria-expanded="true"]']))).toBe(true);
+    expect(isEscapeOwnedByPopup(target([]))).toBe(false);
+    const canvas = read('../../components/FlowCanvas.tsx');
+    expect(canvas).toContain('if (!target || isEscapeOwnedByPopup(target)) return;');
+  });
+
+  it('closes the menu and returns focus to the Test data button, and the panel handler ignores that Escape', () => {
+    const close = vi.fn();
+    const restoreFocus = vi.fn();
+    const items = [{ focus: vi.fn() }, { focus: vi.fn() }];
+    const event = { key: 'Escape', stopPropagation: vi.fn(), preventDefault: vi.fn(), defaultPrevented: false } as unknown as Parameters<typeof handleMenuKeyDown>[0];
+    vi.stubGlobal('document', { activeElement: items[1] });
+    try {
+      handleMenuKeyDown(event, { open: true, root: { querySelectorAll: () => items } as unknown as ParentNode, close, restoreFocus });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(restoreFocus).toHaveBeenCalledTimes(1);
+    expect(event.stopPropagation).toHaveBeenCalled();
+    expect(event.preventDefault).toHaveBeenCalled();
+    const onClose = vi.fn();
+    const menuItem = { closest: (selector: string) => (selector.includes('role="menu"') ? {} : null) };
+    const panelEvent = { key: 'Escape', defaultPrevented: false, target: menuItem, currentTarget: { contains: () => true }, stopPropagation: vi.fn() } as unknown as Parameters<typeof handlePanelEscape>[0];
+    handlePanelEscape(panelEvent, onClose);
+    expect(onClose).not.toHaveBeenCalled();
+    const plain = { key: 'Escape', defaultPrevented: false, target: { closest: () => null }, currentTarget: { contains: () => true }, stopPropagation: vi.fn() } as unknown as Parameters<typeof handlePanelEscape>[0];
+    handlePanelEscape(plain, onClose);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('review 41 item 8: focus goes into a panel and back', () => {
+  function fakeRoot(title: ReturnType<typeof fakeElement> | null) {
+    return { querySelector: (selector: string) => (selector === '[data-panel-title]' ? title : null) };
+  }
+
+  it('moves focus to the panel title when a step, Flow settings, Check or a note opens', () => {
+    const title = fakeElement();
+    expect(focusPanelTitle(fakeRoot(title))).toBe(true);
+    expect(title.focus).toHaveBeenCalledWith({ preventScroll: true });
+    expect(focusPanelTitle(fakeRoot(null))).toBe(false);
+    const step = renderWorkspace(demoFlow(), { mode: 'edit', node: 'big_order' });
+    expect(step).toContain('<h2 tabindex="-1" data-panel-title="true">Total is over 500</h2>');
+    const check = renderToStaticMarkup(<CheckPanel report={buildCheckReport({ flow: demoFlow(), validation: summary([]) })} stepName={() => undefined} onShowStep={() => {}} onClose={() => {}} />);
+    expect(check).toContain('<h2 tabindex="-1" data-panel-title="true">Check</h2>');
+    const workspace = read('../../components/FlowsStudioWorkspace.tsx');
+    expect(workspace.match(/data-panel-title/g)).toHaveLength(2);
+    for (const opener of ['function openCheck(', 'function openFlowSettings(', 'function handleAddStickyNote(', 'function handleCanvasSelect(']) {
+      const body = workspace.slice(workspace.indexOf(opener), workspace.indexOf('\n  }\n', workspace.indexOf(opener)));
+      expect(body, opener).toContain('requestPanelFocus()');
+    }
+  });
+
+  it('puts focus back on the step, button or menu the panel came from when it closes', () => {
+    const step = fakeElement();
+    const body = fakeElement();
+    const focus = createPanelFocus({ active: () => step, body: () => body });
+    focus.remember();
+    focus.remember(fakeElement());
+    const fallback = vi.fn(() => fakeElement());
+    expect(focus.restore(fallback)).toBe(true);
+    expect(step.focus).toHaveBeenCalledTimes(1);
+    expect(fallback).not.toHaveBeenCalled();
+  });
+
+  it('falls back when the origin is gone and never lands on the page body', () => {
+    const body = fakeElement();
+    const gone = fakeElement(false);
+    const focus = createPanelFocus({ active: () => body, body: () => body });
+    focus.remember();
+    expect(focus.hasOrigin()).toBe(false);
+    focus.remember(gone);
+    const fallbackTarget = fakeElement();
+    expect(focus.restore(() => fallbackTarget)).toBe(true);
+    expect(fallbackTarget.focus).toHaveBeenCalledTimes(1);
+    expect(focus.restore(() => null)).toBe(false);
+    expect(focusLost(body, body)).toBe(true);
+    expect(focusLost(gone, body)).toBe(true);
+    expect(focusLost(fakeElement(), body)).toBe(false);
+  });
+
+  it('opens Flow settings from the More menu and returns to the More button on Escape', () => {
+    const more = fakeElement();
+    const body = fakeElement();
+    const focus = createPanelFocus({ active: () => body, body: () => body });
+    focus.remember(more);
+    const settingsTitle = fakeElement();
+    expect(focusPanelTitle(fakeRoot(settingsTitle))).toBe(true);
+    const onClose = vi.fn(() => focus.restore(() => null));
+    const escape = { key: 'Escape', defaultPrevented: false, target: { closest: () => null }, currentTarget: { contains: () => true }, stopPropagation: vi.fn() } as unknown as Parameters<typeof handlePanelEscape>[0];
+    handlePanelEscape(escape, onClose);
+    expect(more.focus).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps Save draft focused by keyboard', () => {
+    const save = fakeElement();
+    const other = fakeElement();
+    const buttons = [{ ...other, textContent: 'Test' }, { ...save, textContent: 'Save draft' }];
+    expect(focusButtonByLabel({ querySelectorAll: () => buttons }, ['Saving…', 'Save draft'])).toBe(true);
+    expect(other.focus).not.toHaveBeenCalled();
+    expect(save.focus).toHaveBeenCalledWith({ preventScroll: true });
+    expect(focusButtonByLabel({ querySelectorAll: () => [] }, ['Save draft'])).toBe(false);
+    const workspace = read('../../components/FlowsStudioWorkspace.tsx');
+    expect(workspace).toContain("focusButtonByLabel(document, ['Save draft', 'Saving…'])");
+  });
+});
+
+describe('review 41 should-fix 6: advice that fits the error', () => {
+  const scheduled = demoFlow({ trigger: { id: 'start', type: 'schedule', cron: 'bad' }, tenant: { connectProfileSlug: '' } });
+
+  it('says to fix the schedule on the start step and to pick a Connect profile in Flow settings', () => {
+    const report = buildCheckReport({ flow: scheduled, validation: validateStudioFlow(scheduled) });
+    const cron = report.mustFix.find(finding => finding.message.includes('at least 5'))!;
+    expect(cron.suggestion).toBe('Fix the schedule expression on the start step. It needs five parts, such as 0 9 * * 1.');
+    expect(cron.nodeId).toBe('start');
+    const profile = report.mustFix.find(finding => finding.suggestion.includes('Connect profile'))!;
+    expect(profile.suggestion).toBe('Pick a Connect profile in Flow settings.');
+    expect(profile.action).toBe('flow-settings');
+    expect(report.mustFix.every(finding => !finding.suggestion.includes('connect each exit'))).toBe(true);
+    const html = renderToStaticMarkup(<CheckPanel report={report} stepName={() => 'Start'} onShowStep={() => {}} onOpenSettings={() => {}} onClose={() => {}} />);
+    expect(html).toContain('Open flow settings');
+  });
+
+  it('gives each graph error its own words', () => {
+    const advice = (rule: string, path: string, message: string) => adviceForFinding({ rule, path, message });
+    expect(advice('R01_GRAPH_IDS_AND_PORTS', '$.edges.0', 'Edge endpoint does not exist')).toBe('Connect the line to a step that exists, or remove the line.');
+    expect(advice('R01_GRAPH_IDS_AND_PORTS', '$.edges.0.port', 'Invalid source port')).toBe('Reconnect the line to one of the exits this step has.');
+    expect(advice('R02_ACYCLIC_AND_REACHABLE', '$.nodes', 'Node orphan is unreachable')).toBe('Connect this step to the flow, or remove it.');
+    expect(advice('R02_ACYCLIC_AND_REACHABLE', '$.edges', 'Graph contains a cycle')).toBe('Remove a line so the flow never goes back to an earlier step.');
+  });
+
+  it('names a step inside a loop and keeps a working Show step on its loop', () => {
+    const flow = demoFlow({
+      nodes: [
+        { id: 'each', type: 'for_each', title: 'Each order', body: { nodes: [{ id: 'inner', type: 'branch', title: 'Inner check' }] } },
+        { id: 'done', type: 'noop', title: 'Done' },
+      ],
+      edges: [{ from: 'start', port: 'out', to: 'each' }],
+    });
+    const validation = validateStudioFlow(flow);
+    const report = buildCheckReport({ flow, validation });
+    const nested = report.mustFix.find(finding => finding.innerNodeId === 'inner')!;
+    expect(nested.nodeId).toBe('each');
+    const shown: string[] = [];
+    const html = renderToStaticMarkup(<CheckPanel report={report} stepName={id => stepDisplayName(flow, id)} onShowStep={id => shown.push(id)} onClose={() => {}} />);
+    expect(html).toContain('Inner check in Each order');
+    expect(html).toContain('>Show step</button>');
+    expect(resolveFindingNodes(flow, '$.nodes.0.body.nodes.0.condition')).toEqual({ ownerId: 'each', innerId: 'inner' });
+    expect(resolveFindingNodes(flow, '$.nodes.1')).toEqual({ ownerId: 'done', innerId: 'done' });
+    expect(resolveFindingNodes(flow, '$.trigger.cron')).toEqual({});
+  });
+});
+
+describe('review 41 should-fix 9 and 10: the bar and the outside warning', () => {
+  const css = read('../../studio.css');
+
+  it('gives way to Unsaved changes and the run counts: the title shrinks first, then the version', () => {
+    expect(css).toMatch(/\.studio-editor-bar-start > \* \{\s*flex: none;/);
+    expect(css).toMatch(/\.studio-editor-bar-start > \.studio-editor-title \{\s*flex: 0 100 auto;\s*min-width: 3ch;/);
+    expect(css).toMatch(/\.studio-editor-bar-start > \.studio-version-label \{\s*flex: 0 1 auto;\s*min-width: 0;/);
+  });
+
+  it('centers the views between two equal sides', () => {
+    expect(css).toMatch(/\.studio-editor-bar \{[^}]*grid-template-columns: minmax\(0, 1fr\) auto minmax\(max-content, 1fr\);/);
+  });
+
+  it('lines the panel header up with its content', () => {
+    expect(css).toContain('.studio-workbench > .studio-inspector .studio-inspector-head > .studio-panel-header,');
+  });
+
+  it('warns in red when a test did something outside, or may have', () => {
+    expect(externalEffectOf({ executedExternalWrites: 0 })).toBeNull();
+    expect(externalEffectOf({ executedExternalWrites: 2 })).toBe('performed');
+    expect(externalEffectOf({})).toBe('unknown');
+    expect(externalEffectMessage('performed', 2)).toContain('2 actions ran for real');
+    const render = (run: StudioRun) =>
+      renderToStaticMarkup(
+        <TestResultsPanel run={run} stale={false} busy={false} selectedNodeId="" selectedIndex={null} stepName={id => id} onSelectStep={() => {}} testData={{ kind: 'sample' }} recentEvents={[]} onChooseTestData={() => {}} onOpenCustomData={() => {}} editable />,
+      );
+    const safe = render({ ...loopRun(), executedExternalWrites: 0 });
+    expect(safe).not.toContain('studio-test-warning');
+    const risky = render({ ...loopRun(), executedExternalWrites: 1 });
+    expect(risky).toContain('class="studio-test-warning" role="alert"');
+    expect(risky.indexOf('studio-test-warning')).toBeLessThan(risky.indexOf('studio-test-steps'));
+    const unknown = render({ ...loopRun(), executedExternalWrites: undefined });
+    expect(unknown).toContain('may have done something outside Archway');
+    expect(css).toMatch(/\.studio-test-warning \{[^}]*border: 1px solid var\(--ds-danger\);[^}]*color: var\(--ds-danger\);/);
+  });
+});
+
+describe('review 41 small items', () => {
+  it('replaces the address in one pass so a stale tab never stays', () => {
+    const afterTab = applyQueryChange('tab=json&mode=edit&node=a', { tab: 'editor' });
+    const afterNode = applyQueryChange(afterTab.toString(), { node: undefined });
+    expect(afterNode.toString()).toBe('tab=editor&mode=edit');
+    const stale = applyQueryChange('tab=json&mode=edit&node=a', { node: undefined });
+    expect(stale.get('tab')).toBe('json');
+    const standalone = read('../../app/_components/StandaloneWorkspace.tsx');
+    expect(standalone).toContain('const next = applyQueryChange(searchRef.current, query);');
+    expect(standalone).toContain('searchRef.current = next.toString();');
+  });
+
+  it('brings an off-screen result into view and keeps duration, Pinned data and Not reached', () => {
+    const flow = loopFlow();
+    const steps = [{ nodeId: 'start', status: 'succeeded' as const, usedPinData: true, durationMs: 1500 }, { nodeId: 'each', status: 'succeeded' as const, durationMs: 40 }];
+    expect(stepsNotReached(['each', 'done'], steps.slice(0, 1), id => selectableStepId(flow, id))).toEqual(['each', 'done']);
+    expect(stepsNotReached(['each', 'done'], steps, id => selectableStepId(flow, id))).toEqual(['done']);
+    expect(stepDurationLabel(40)).toBe('40 ms');
+    expect(stepDurationLabel(1500)).toBe('1.5 s');
+    expect(stepDurationLabel(undefined)).toBeNull();
+    const html = renderToStaticMarkup(
+      <TestResultsPanel run={{ ...loopRun(1), steps }} stale={false} busy={false} selectedNodeId="" selectedIndex={null} stepName={id => id} onSelectStep={() => {}} notReached={['done']} testData={{ kind: 'sample' }} recentEvents={[]} onChooseTestData={() => {}} onOpenCustomData={() => {}} editable />,
+    );
+    expect(html).toContain('Pinned data');
+    expect(html).toContain('1.5 s');
+    expect(html).toContain('Not reached');
+    const workspace = read('../../components/FlowsStudioWorkspace.tsx');
+    expect(workspace).toContain('setFocusNodeRequest(previous => ({ id: selection.focusNodeId, seq: (previous?.seq ?? 0) + 1 }));');
+  });
+
+  it('runs the Test in the run panel with the chosen test data', () => {
+    const workspace = read('../../components/FlowsStudioWorkspace.tsx');
+    expect(workspace).toContain('onRunDrySimulation={() => dryRunHandlerRef.current()}');
+    expect(workspace).toContain("void handleDryRun(testData.kind === 'recent' ? { triggerPayload: testData.payload } : undefined);");
+    const chosen: TestDataChoice = { kind: 'recent', id: '1', label: 'your data', payload: { total: 9 } };
+    expect(testDataLabel(chosen)).toBe('Test data: your data');
+  });
+
+  it('marks no view active in GitOps and offers Flow settings from the Start step', () => {
+    const gitops = renderWorkspace(demoFlow(), { tab: 'gitops' });
+    expect(gitops).not.toContain('aria-selected="true"');
+    const start = renderWorkspace(demoFlow(), { mode: 'edit', node: 'start' });
+    expect(start).toContain('Open flow settings');
+    const step = renderWorkspace(demoFlow(), { mode: 'edit', node: 'big_order' });
+    expect(step).not.toContain('Open flow settings');
+  });
+});
+
+describe('review 41 item 0: the assistant drawer', () => {
+  it('wraps the drawer content in studio-frame-body and fills the drawer without its own title or close', () => {
+    const workspace = read('../../components/FlowsStudioWorkspace.tsx');
+    expect(workspace).toContain('<div className="studio-frame-body">');
+    expect(workspace).toMatch(/<CopilotPanel\s+inFrame/);
+    const copilot = read('../../components/CopilotPanel.tsx');
+    expect(copilot).toContain('{!inFrame && (');
+    const css = read('../../studio.css');
+    expect(css).toMatch(/\.studio-inspector\[data-in-frame\] \{[^}]*width: 100%;[^}]*max-width: none;[^}]*border: 0;[^}]*border-radius: 0;[^}]*box-shadow: none;/);
   });
 });

@@ -3630,7 +3630,7 @@ a {
 
 .studio-editor-bar {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto max-content;
+  grid-template-columns: minmax(0, 1fr) auto minmax(max-content, 1fr);
   align-items: center;
   gap: 0.75rem;
   height: 44px;
@@ -3708,7 +3708,7 @@ a {
 }
 
 .studio-editor-bar-start > * {
-  min-width: 0;
+  flex: none;
 }
 
 .studio-editor-bar button,
@@ -3722,9 +3722,16 @@ a {
 }
 
 .studio-editor-bar-start > .studio-editor-title {
+  flex: 0 100 auto;
+  min-width: 3ch;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.studio-editor-bar-start > .studio-version-label {
   flex: 0 1 auto;
   min-width: 0;
-  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -3923,6 +3930,7 @@ a {
 
   .studio-workbench > .studio-inspector > .studio-panel-header,
   .studio-workbench > .studio-inspector .studio-inspector-head,
+  .studio-workbench > .studio-inspector .studio-inspector-head > .studio-panel-header,
   .studio-workbench > .studio-inspector .studio-inspector-section,
   .studio-workbench > .studio-inspector .studio-inspector-tabs {
     padding-left: 0;
@@ -3940,6 +3948,60 @@ a {
 .studio-inspector select.studio-input {
   min-height: 36px;
   height: 36px;
+}
+
+.studio-inspector[data-in-frame] {
+  flex: 1 1 auto;
+  width: 100%;
+  max-width: none;
+  height: auto;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.studio-test-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  margin: 0 0 0.75rem;
+  padding: 0.625rem 0.75rem;
+  border: 1px solid var(--ds-danger);
+  border-radius: var(--ds-radius-sm);
+  background-color: var(--ds-danger-soft);
+  color: var(--ds-danger);
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+
+.studio-test-warning > svg {
+  flex-shrink: 0;
+  margin-top: 0.125rem;
+}
+
+.studio-test-step-pass,
+.studio-test-step-note {
+  color: var(--ds-muted);
+  font-size: 0.75rem;
+}
+
+.studio-test-step-pass {
+  font-weight: 600;
+}
+
+.studio-node-status.is-not-reached {
+  color: var(--ds-muted);
+}
+
+.studio-menu-reason {
+  display: block;
+  color: var(--ds-muted);
+  font-size: 0.75rem;
+}
+
+.studio-leave-actions {
+  justify-content: flex-end;
 }
 
 .studio-check-panel .studio-inspector-body {

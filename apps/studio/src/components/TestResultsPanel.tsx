@@ -3,11 +3,16 @@
 import { AlertCircle, ChevronDown, Pin } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import {
+  externalEffectMessage,
+  externalEffectOf,
   flattenResultRows,
+  loopPassLabel,
   truncationNotice,
   resolveSelectedEntryIndex,
+  stepDurationLabel,
   stepStateWord,
   testDataLabel,
+  type StepOwner,
   type TestDataChoice,
 } from '../lib/test-results';
 import { focusFirstMenuItem, handleMenuKeyDown } from '../lib/menu-keys';
@@ -157,6 +162,8 @@ export function TestResultsPanel({
   selectedIndex,
   stepName,
   onSelectStep,
+  stepOwner,
+  notReached = [],
   testData,
   recentEvents,
   onChooseTestData,
@@ -172,6 +179,8 @@ export function TestResultsPanel({
   selectedIndex: number | null;
   stepName: (nodeId: string) => string;
   onSelectStep: (nodeId: string, index: number) => void;
+  stepOwner?: StepOwner;
+  notReached?: readonly string[];
   testData: TestDataChoice;
   recentEvents: readonly RecentChoice[];
   onChooseTestData: (choice: TestDataChoice) => void;
@@ -182,7 +191,8 @@ export function TestResultsPanel({
 }) {
   const [pinState, setPinState] = useState<{ key: string; status: 'saved' | 'error'; valueKey?: string; message?: string } | null>(null);
   const steps = run && !stale ? run.steps ?? [] : [];
-  const activeIndex = resolveSelectedEntryIndex(steps, selectedNodeId, selectedIndex);
+  const activeIndex = resolveSelectedEntryIndex(steps, selectedNodeId, selectedIndex, stepOwner);
+  const effect = run && !stale ? externalEffectOf(run) : null;
   const pinKey = `${run?.id ?? ''}:${activeIndex ?? ''}`;
 
   const visiblePinState = pinState?.key === pinKey ? pinState : null;
@@ -211,6 +221,12 @@ export function TestResultsPanel({
           onOpenCustomData={onOpenCustomData}
         />
       </div>
+      {run && !stale && effect && (
+        <p className="studio-test-warning" role="alert">
+          <AlertCircle size={14} aria-hidden="true" />
+          <span>{externalEffectMessage(effect, run.executedExternalWrites)}</span>
+        </p>
+      )}
       {busy && <p className="studio-muted" role="status">Testing…</p>}
       {!run && !busy && (
         <div className="studio-test-empty">
@@ -244,6 +260,13 @@ export function TestResultsPanel({
                   onClick={() => onSelectStep(step.nodeId, index)}
                 >
                   <span className="studio-test-step-name">{stepName(step.nodeId)}</span>
+                  {loopPassLabel(steps, index, stepOwner) && (
+                    <span className="studio-test-step-pass">{loopPassLabel(steps, index, stepOwner)}</span>
+                  )}
+                  {step.usedPinData && <span className="studio-test-step-note">Pinned data</span>}
+                  {stepDurationLabel(step.durationMs) && (
+                    <span className="studio-test-step-note mono">{stepDurationLabel(step.durationMs)}</span>
+                  )}
                   <span className={`studio-node-status is-${step.status}`}>{stepStateWord(step.status)}</span>
                 </button>
                 {selected && (
@@ -277,6 +300,18 @@ export function TestResultsPanel({
             );
           })}
         </ol>
+      )}
+      {notReached.length > 0 && (
+        <ul className="studio-test-steps studio-test-not-reached" aria-label="Steps that did not run">
+          {notReached.map(nodeId => (
+            <li key={nodeId}>
+              <button type="button" className="studio-test-step" onClick={() => onSelectStep(nodeId, -1)}>
+                <span className="studio-test-step-name">{stepName(nodeId)}</span>
+                <span className="studio-node-status is-not-reached">Not reached</span>
+              </button>
+            </li>
+          ))}
+        </ul>
       )}
       {run && !stale && run.executedExternalWrites === 0 && (
         <p className="studio-muted">No action outside Archway was carried out.</p>

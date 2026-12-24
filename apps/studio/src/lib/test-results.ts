@@ -76,12 +76,18 @@ export function stepStateWord(status: string): string {
   return STEP_WORDS[status] ?? status.replaceAll('_', ' ');
 }
 
+export type StepOwner = (nodeId: string) => string;
+
+const selfOwner: StepOwner = nodeId => nodeId;
+
 export function resolveSelectedEntryIndex(
   steps: readonly StudioRunStep[],
   selectedNodeId: string,
   chosenIndex: number | null,
+  ownerOf: StepOwner = selfOwner,
 ): number | null {
-  if (chosenIndex !== null && steps[chosenIndex]?.nodeId === selectedNodeId) return chosenIndex;
+  const chosen = chosenIndex === null ? undefined : steps[chosenIndex];
+  if (chosenIndex !== null && chosen && (chosen.nodeId === selectedNodeId || ownerOf(chosen.nodeId) === selectedNodeId)) return chosenIndex;
   for (let index = steps.length - 1; index >= 0; index -= 1) {
     if (steps[index]!.nodeId === selectedNodeId) return index;
   }
@@ -106,4 +112,64 @@ export function rememberRecentEvent(
   const kept = recent.filter(entry => JSON.stringify(entry.payload) !== serialized);
   const time = at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   return [{ kind: 'recent' as const, id: `${at.getTime()}`, label: `your data from ${time}`, payload }, ...kept].slice(0, limit);
+}
+
+export function loopPassLabel(
+  steps: readonly StudioRunStep[],
+  index: number,
+  ownerOf: StepOwner = selfOwner,
+): string | null {
+  const step = steps[index];
+  if (!step || ownerOf(step.nodeId) === step.nodeId) return null;
+  let total = 0;
+  let pass = 0;
+  steps.forEach((entry, position) => {
+    if (entry.nodeId !== step.nodeId) return;
+    total += 1;
+    if (position <= index) pass += 1;
+  });
+  return `Pass ${pass} of ${total}`;
+}
+
+export type ExternalEffect = 'performed' | 'unknown';
+
+export function externalEffectOf(run: { readonly executedExternalWrites?: number | undefined }): ExternalEffect | null {
+  if (run.executedExternalWrites === 0) return null;
+  return run.executedExternalWrites === undefined ? 'unknown' : 'performed';
+}
+
+export function externalEffectMessage(effect: ExternalEffect, count?: number): string {
+  if (effect === 'performed') {
+    return `This test did something outside Archway${count && count > 0 ? ` (${count} ${count === 1 ? 'action' : 'actions'} ran for real)` : ''}. Check the services it touched.`;
+  }
+  return 'This test may have done something outside Archway. It could not be confirmed that nothing was sent or changed.';
+}
+
+export function stepsNotReached(
+  nodeIds: readonly string[],
+  steps: readonly StudioRunStep[],
+  ownerOf: StepOwner = selfOwner,
+): string[] {
+  if (steps.length === 0) return [];
+  const ran = new Set(steps.map(step => ownerOf(step.nodeId)));
+  for (const step of steps) ran.add(step.nodeId);
+  return nodeIds.filter(id => !ran.has(id));
+}
+
+export function stepDurationLabel(durationMs: number | undefined): string | null {
+  if (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs < 0) return null;
+  if (durationMs < 1000) return `${Math.round(durationMs)} ms`;
+  return `${(durationMs / 1000).toFixed(durationMs < 10000 ? 1 : 0)} s`;
+}
+
+export interface TestResultSelection {
+  readonly selectedNodeId: string;
+  readonly index: number;
+  readonly panelTab: 'results';
+  readonly focusNodeId: string;
+}
+
+export function selectTestResult(input: { readonly nodeId: string; readonly index: number; readonly owner?: StepOwner }): TestResultSelection {
+  const owner = (input.owner ?? selfOwner)(input.nodeId);
+  return { selectedNodeId: owner, index: input.index, panelTab: 'results', focusNodeId: owner };
 }

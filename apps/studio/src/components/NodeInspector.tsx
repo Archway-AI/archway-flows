@@ -116,6 +116,7 @@ interface NodeInspectorProps {
   onTabChange?: (tab: InspectorTab) => void;
   testResults?: ReactNode;
   stepTitle?: string;
+  onOpenFlowSettings?: (() => void) | undefined;
   recentActivity?: { readonly windowDays: number; readonly summary: NodeAnalyticsSummary };
 }
 
@@ -160,6 +161,7 @@ export function NodeInspector({
   onTabChange,
   testResults,
   stepTitle,
+  onOpenFlowSettings,
   recentActivity,
 }: NodeInspectorProps) {
   const [localTab, setLocalTab] = useState<InspectorTab>('setup');
@@ -384,7 +386,7 @@ export function NodeInspector({
       <div className="studio-inspector-head">
         <div className="studio-panel-header studio-inspector-header">
           <div className="studio-inspector-title">
-            <h2>{stepTitle || (typeof node.title === 'string' && node.title) || (isTrigger ? 'Start' : node.type.replaceAll('_', ' '))}</h2>
+            <h2 tabIndex={-1} data-panel-title>{stepTitle || (typeof node.title === 'string' && node.title) || (isTrigger ? 'Start' : node.type.replaceAll('_', ' '))}</h2>
             <p className="studio-muted">{isTrigger ? 'What starts this flow' : node.type.replaceAll('_', ' ')}</p>
           </div>
           <div className="studio-panel-header-end studio-inspector-header-end">
@@ -2155,6 +2157,16 @@ export function NodeInspector({
         onChange={commitFlow}
         onCommitPin={onCommitPin}
       />
+
+      {isTrigger && onOpenFlowSettings && (
+        <section className="studio-inspector-section" aria-label="Flow settings">
+          <h3>Flow settings</h3>
+          <p className="studio-muted">Title, description, Connect profile, consent and error flow.</p>
+          <button type="button" className="studio-button" onClick={onOpenFlowSettings}>
+            Open flow settings
+          </button>
+        </section>
+      )}
 
       <details className="studio-inspector-section studio-developer-details">
         <summary>For developers</summary>

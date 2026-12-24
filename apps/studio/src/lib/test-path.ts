@@ -170,9 +170,11 @@ export function resolveSelectedStep(
   steps: readonly StudioRunStep[],
   nodeId: string,
   index: number | null,
+  ownerOf: (nodeId: string) => string = id => id,
 ): StudioRunStep | undefined {
   if (!nodeId) return undefined;
-  if (index !== null && steps[index]?.nodeId === nodeId) return steps[index];
+  const chosen = index === null ? undefined : steps[index];
+  if (chosen && (chosen.nodeId === nodeId || ownerOf(chosen.nodeId) === nodeId)) return chosen;
   return latestStepByNode(steps).get(nodeId);
 }
 

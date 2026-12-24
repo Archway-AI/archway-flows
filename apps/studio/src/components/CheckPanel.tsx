@@ -40,11 +40,13 @@ function FindingItem({
   finding,
   stepName,
   onShowStep,
+  onOpenSettings,
   autoFocus,
 }: {
   finding: CheckFinding;
   stepName?: string;
   onShowStep: (nodeId: string) => void;
+  onOpenSettings?: () => void;
   autoFocus: boolean;
 }) {
   const showRef = useRef<HTMLButtonElement>(null);
@@ -73,9 +75,27 @@ function FindingItem({
             Show step
           </button>
         )}
+        {finding.action === 'flow-settings' && onOpenSettings && (
+          <button
+            ref={showRef}
+            type="button"
+            className="studio-button studio-check-show"
+            onClick={onOpenSettings}
+          >
+            Open flow settings
+          </button>
+        )}
       </div>
     </li>
   );
+}
+
+function findingStepLabel(finding: CheckFinding, stepName: (nodeId: string) => string | undefined): string | undefined {
+  if (!finding.nodeId) return undefined;
+  const owner = stepName(finding.nodeId);
+  if (!finding.innerNodeId) return owner;
+  const inner = stepName(finding.innerNodeId);
+  return inner && owner ? `${inner} in ${owner}` : (inner ?? owner);
 }
 
 function FindingSection({
@@ -84,6 +104,7 @@ function FindingSection({
   findings,
   stepName,
   onShowStep,
+  onOpenSettings,
   focusId,
 }: {
   title: string;
@@ -91,6 +112,7 @@ function FindingSection({
   findings: readonly CheckFinding[];
   stepName: (nodeId: string) => string | undefined;
   onShowStep: (nodeId: string) => void;
+  onOpenSettings?: () => void;
   focusId?: string;
 }) {
   if (findings.length === 0) return null;
@@ -105,8 +127,9 @@ function FindingSection({
           <FindingItem
             key={finding.id}
             finding={finding}
-            stepName={finding.nodeId ? stepName(finding.nodeId) : undefined}
+            stepName={findingStepLabel(finding, stepName)}
             onShowStep={onShowStep}
+            onOpenSettings={onOpenSettings}
             autoFocus={finding.id === focusId}
           />
         ))}
@@ -119,6 +142,7 @@ export function CheckPanel({
   report,
   stepName,
   onShowStep,
+  onOpenSettings,
   onClose,
   focusFirstProblem = false,
   focusToken = 0,
@@ -128,6 +152,7 @@ export function CheckPanel({
   report: CheckReport;
   stepName: (nodeId: string) => string | undefined;
   onShowStep: (nodeId: string) => void;
+  onOpenSettings?: () => void;
   onClose: () => void;
   focusFirstProblem?: boolean;
   focusToken?: number;
@@ -145,7 +170,7 @@ export function CheckPanel({
   return (
     <aside className="studio-inspector studio-panel studio-check-panel is-floating nokey" aria-label="Check" hidden={hidden} onKeyDown={event => handlePanelEscape(event, onClose)}>
       <div className="studio-panel-header">
-        <h2>Check</h2>
+        <h2 tabIndex={-1} data-panel-title>Check</h2>
         <div className="studio-panel-header-end">
           <button type="button" className="studio-icon-button" aria-label="Close check" onClick={onClose}>
             <X size={15} aria-hidden="true" />
@@ -171,6 +196,7 @@ export function CheckPanel({
           findings={report.mustFix}
           stepName={stepName}
           onShowStep={onShowStep}
+          onOpenSettings={onOpenSettings}
           focusId={plainFocus}
         />
         <FindingSection
@@ -179,6 +205,7 @@ export function CheckPanel({
           findings={report.worthALook}
           stepName={stepName}
           onShowStep={onShowStep}
+          onOpenSettings={onOpenSettings}
           focusId={plainFocus}
         />
         <FindingSection
