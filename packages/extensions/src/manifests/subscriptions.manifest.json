@@ -1,7 +1,7 @@
 {
   "schema": "archway.flow-extension.v1",
   "appSlug": "subscriptions",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "title": "Subscriptions",
   "description": "Flows integration for subscriptions.",
   "triggers": [
@@ -196,6 +196,180 @@
         "occurred_at": "2026-01-01T00:00:00Z"
       },
       "refreshQueryId": "subscriptions.get_contract"
+    },
+    {
+      "id": "subscriptions.cancellation_requested",
+      "eventName": "cancellation_requested",
+      "title": "Cancellation Requested",
+      "description": "Emitted once per cancellation_request_id when a subscriber starts cancelling while the contract is still active, using a deterministic event_id derived from cancellation_request_id scoped to the store or profile so redeliveries deduplicate at trigger ingress (org_id:flow_slug:event_id) without opening competing approvals.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "contract_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "customer_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "cancellation_request_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "reason_code": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "amount_cents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "currency": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 3
+          },
+          "effective_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "contract_id",
+          "customer_id",
+          "cancellation_request_id",
+          "reason_code",
+          "amount_cents",
+          "currency",
+          "effective_at",
+          "occurred_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "contract_id": "contract_123",
+        "customer_id": "customer_123",
+        "cancellation_request_id": "cancel_req_123",
+        "reason_code": "too_expensive",
+        "amount_cents": 12000,
+        "currency": "USD",
+        "effective_at": "2026-01-15T00:00:00Z",
+        "occurred_at": "2026-01-01T12:00:00Z"
+      },
+      "refreshQueryId": "subscriptions.get_contract_health"
+    },
+    {
+      "id": "subscriptions.dunning_exhausted",
+      "eventName": "dunning_exhausted",
+      "title": "Dunning Exhausted",
+      "description": "Emitted when every scheduled billing retry for a contract has failed.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "contract_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "failed_attempt_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "last_failure_reason_code": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "amount_due_cents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "currency": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 3
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "contract_id",
+          "failed_attempt_count",
+          "last_failure_reason_code",
+          "amount_due_cents",
+          "currency",
+          "occurred_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "contract_id": "contract_123",
+        "failed_attempt_count": 4,
+        "last_failure_reason_code": "insufficient_funds",
+        "amount_due_cents": 2500,
+        "currency": "USD",
+        "occurred_at": "2026-01-09T12:00:00Z"
+      },
+      "refreshQueryId": "subscriptions.get_dunning_state"
+    },
+    {
+      "id": "subscriptions.billing_recovered",
+      "eventName": "billing_recovered",
+      "title": "Billing Recovered",
+      "description": "Emitted when a previously failed charge is collected and dunning ends.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "contract_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "billing_attempt_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "amount_cents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "currency": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 3
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "contract_id",
+          "billing_attempt_id",
+          "amount_cents",
+          "currency",
+          "occurred_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "contract_id": "contract_123",
+        "billing_attempt_id": "attempt_126",
+        "amount_cents": 2500,
+        "currency": "USD",
+        "occurred_at": "2026-01-05T12:00:00Z"
+      },
+      "refreshQueryId": "subscriptions.get_dunning_state"
     }
   ],
   "queries": [
@@ -349,6 +523,203 @@
         "additionalProperties": false
       },
       "sideEffects": "none"
+    },
+    {
+      "id": "subscriptions.get_contract_health",
+      "title": "Get Contract Health",
+      "description": "Fetch live contract status, cancellation intent, value tier and lifetime value.",
+      "toolOrOperation": "subscriptions_get_contract_health",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "contract_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "contract_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "contract_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "customer_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "active",
+              "paused",
+              "past_due",
+              "cancelled",
+              "expired"
+            ]
+          },
+          "cancellation_requested": {
+            "type": "boolean"
+          },
+          "active_cancellation_request_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 128
+          },
+          "retention_offer_applied_for_request_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 128
+          },
+          "contract_revision": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "cancellation_reason_code": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "standard",
+              "plus",
+              "vip"
+            ]
+          },
+          "lifetime_value_cents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "amount_cents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "currency": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 3
+          },
+          "renewal_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "next_billing_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "contract_id",
+          "customer_id",
+          "status",
+          "cancellation_requested",
+          "active_cancellation_request_id",
+          "retention_offer_applied_for_request_id",
+          "contract_revision",
+          "cancellation_reason_code",
+          "tier",
+          "lifetime_value_cents",
+          "amount_cents",
+          "currency",
+          "renewal_count",
+          "updated_at"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "subscriptions.get_dunning_state",
+      "title": "Get Dunning State",
+      "description": "Fetch live dunning progress, failed attempts and the amount still due for a contract.",
+      "toolOrOperation": "subscriptions_get_dunning_state",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "contract_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "contract_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "contract_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "dunning_status": {
+            "type": "string",
+            "enum": [
+              "none",
+              "retrying",
+              "exhausted",
+              "recovered"
+            ]
+          },
+          "failed_attempt_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "last_failure_reason_code": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "amount_due_cents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "currency": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 3
+          },
+          "next_retry_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "contract_id",
+          "dunning_status",
+          "failed_attempt_count",
+          "last_failure_reason_code",
+          "amount_due_cents",
+          "currency",
+          "updated_at"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
     }
   ],
   "actions": [
@@ -469,6 +840,121 @@
         },
         "required": [
           "status"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "non_idempotent",
+      "defaultRisk": "high"
+    },
+    {
+      "id": "subscriptions.apply_retention_offer_if_unchanged",
+      "title": "Apply Retention Offer If Unchanged",
+      "description": "Apply a percentage retention offer atomically only when no retention offer has already been applied for expected_cancellation_request_id and the contract still matches all expected terms and revision. Connect enforces once-per-cancellation-request application even across newer contract revisions and rejects mismatches with applied false and conflict_reason.",
+      "toolOrOperation": "subscriptions_apply_retention_offer_if_unchanged",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "contract_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "offer_code": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "discount_percent": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50
+          },
+          "expected_cancellation_request_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "expected_contract_revision": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "expected_customer_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "expected_amount_cents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "expected_currency": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 3
+          },
+          "expected_next_billing_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "contract_id",
+          "offer_code",
+          "discount_percent",
+          "expected_cancellation_request_id",
+          "expected_contract_revision",
+          "expected_customer_id",
+          "expected_amount_cents",
+          "expected_currency",
+          "expected_next_billing_at"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "applied": {
+            "type": "boolean"
+          },
+          "contract_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "cancellation_request_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "contract_revision": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "conflict_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "offer_already_applied_for_request",
+              "revision_mismatch",
+              "terms_changed",
+              "cancellation_inactive",
+              null
+            ]
+          }
+        },
+        "required": [
+          "applied",
+          "contract_id",
+          "cancellation_request_id",
+          "contract_revision",
+          "conflict_reason"
         ],
         "additionalProperties": false
       },

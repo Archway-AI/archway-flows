@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { validateFlowDefinition } from '@archwayai/flows-config';
-import { blankAutomation, saveImported } from '../new-automation';
+import { commitImportedStudioFlow } from '../import-flow';
+import { blankAutomation, readImport } from '../new-automation';
 import { createStandaloneDataSource } from '../standalone-catalog';
 
 describe('a new empty automation', () => {
@@ -24,8 +25,34 @@ describe('saving an imported automation', () => {
   it('takes the next free address name, unless one was chosen', async () => {
     const source = createStandaloneDataSource();
     const imported = blankAutomation('Paid orders', '', 'manual');
-    expect((await saveImported(source, imported, '')).slug).toBe('paid-orders');
-    expect((await saveImported(source, imported, '')).slug).toBe('paid-orders-2');
-    await expect(saveImported(source, imported, 'paid-orders')).rejects.toMatchObject({ status: 409 });
+    expect((await commitImportedStudioFlow(source, imported, '')).slug).toBe('paid-orders');
+    expect((await commitImportedStudioFlow(source, imported, '')).slug).toBe('paid-orders-2');
+    await expect(commitImportedStudioFlow(source, imported, 'paid-orders')).rejects.toMatchObject({ status: 409 });
+  });
+});
+
+describe('reading a file', () => {
+  const shopify = {
+    name: 'Tag big orders',
+    steps: [
+      { id: 'start', type: 'TRIGGER', trigger: 'shopify/orders/create', next: 'w1' },
+      { id: 'w1', type: 'WAIT', properties: { duration: 'PT1H' } },
+    ],
+  };
+
+  it('knows an Archway file, an n8n export and a Shopify Flow export apart', () => {
+    const own = readImport(JSON.stringify(blankAutomation('Order check', '', 'manual')), '');
+    expect(own).toMatchObject({ kind: 'native', definition: { slug: 'order-check' } });
+    expect(readImport(JSON.stringify({ name: 'Paid', nodes: [{ id: '1', name: 'Start', type: 'n8n-nodes-base.manualTrigger', typeVersion: 1, position: [0, 0], parameters: {} }], connections: {} }), '')).toMatchObject({ kind: 'flow', source: 'n8n' });
+    expect(readImport(JSON.stringify(shopify), 'mine')).toMatchObject({ kind: 'flow', source: 'shopify', ok: true, definition: { slug: 'mine' } });
+  });
+
+  it('refuses in words what is none of these, is too large, or has an address name that cannot be used', () => {
+    for (const text of ['{"nodes": [', '[]', '7', '{"hello":"world"}']) {
+      expect(readImport(text, ''), text).toMatchObject({ kind: 'error', message: expect.stringMatching(/^This is not an export/) });
+    }
+    expect(readImport(' '.repeat(2_000_000) + '{}', '')).toMatchObject({ kind: 'error', message: 'This file is larger than 1 MB.' });
+    expect(readImport(JSON.stringify(shopify), 'NOT GOOD')).toMatchObject({ kind: 'error', message: 'This address name cannot be used.' });
+    expect(readImport('   ', '')).toBeNull();
   });
 });

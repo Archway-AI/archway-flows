@@ -1,0 +1,894 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "estate-convert-high-intent-crm-handoff",
+  "title": "Follow up when a likely buyer leaves checkout",
+  "description": "When someone leaves a checkout worth $250 or more, wait an hour and check again. If they still have not bought and show strong interest, open a deal with a note in CRM. If they can receive marketing, start a follow-up in Campaigns.",
+  "tenant": {
+    "connectProfileSlug": "store-primary",
+    "consentPolicy": {
+      "cancelOnWithdrawal": true
+    }
+  },
+  "trigger": {
+    "id": "on_event",
+    "type": "connections_event",
+    "eventName": "high_intent_abandoned",
+    "idempotencyKey": {
+      "$expr": "trigger.event_id"
+    },
+    "filter": {
+      "op": "and",
+      "children": [
+        {
+          "op": "gte",
+          "path": "properties.cart_value_cents",
+          "value": 25000
+        },
+        {
+          "op": "or",
+          "children": [
+            {
+              "op": "eq",
+              "path": "properties.funnel_step",
+              "value": "checkout"
+            },
+            {
+              "op": "eq",
+              "path": "properties.funnel_step",
+              "value": "payment"
+            }
+          ]
+        },
+        {
+          "op": "exists",
+          "path": "properties.visitor_id",
+          "value": true
+        },
+        {
+          "op": "exists",
+          "path": "properties.customer_id",
+          "value": true
+        },
+        {
+          "op": "exists",
+          "path": "properties.session_id",
+          "value": true
+        }
+      ]
+    }
+  },
+  "nodes": [
+    {
+      "id": "validate_identity",
+      "type": "code",
+      "language": "javascript",
+      "code": "const sha256Hex = (text) => {\n  const bytes = [];\n  for (const symbol of text) {\n    const point = symbol.codePointAt(0);\n    if (point < 0x80) bytes.push(point);\n    else if (point < 0x800) bytes.push(0xc0 | (point >> 6), 0x80 | (point & 63));\n    else if (point < 0x10000) bytes.push(0xe0 | (point >> 12), 0x80 | ((point >> 6) & 63), 0x80 | (point & 63));\n    else bytes.push(0xf0 | (point >> 18), 0x80 | ((point >> 12) & 63), 0x80 | ((point >> 6) & 63), 0x80 | (point & 63));\n  }\n  const bitLength = bytes.length * 8;\n  bytes.push(0x80);\n  while (bytes.length % 64 !== 56) bytes.push(0);\n  for (let shift = 56; shift >= 0; shift -= 8) bytes.push(Math.floor(bitLength / 2 ** shift) % 256);\n  const table = '428a2f9871374491b5c0fbcfe9b5dba53956c25b59f111f1923f82a4ab1c5ed5d807aa9812835b01243185be550c7dc372be5d7480deb1fe9bdc06a7c19bf174e49b69c1efbe47860fc19dc6240ca1cc2de92c6f4a7484aa5cb0a9dc76f988da983e5152a831c66db00327c8bf597fc7c6e00bf3d5a7914706ca63511429296727b70a852e1b21384d2c6dfc53380d13650a7354766a0abb81c2c92e92722c85a2bfe8a1a81a664bc24b8b70c76c51a3d192e819d6990624f40e3585106aa07019a4c1161e376c082748774c34b0bcb5391c0cb34ed8aa4a5b9cca4f682e6ff3748f82ee78a5636f84c878148cc7020890befffaa4506cebbef9a3f7c67178f2';\n  const k = Array.from({ length: 64 }, (_, index) => parseInt(table.slice(index * 8, index * 8 + 8), 16));\n  const rotate = (value, bits) => (value >>> bits) | (value << (32 - bits));\n  let state = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];\n  for (let offset = 0; offset < bytes.length; offset += 64) {\n    const w = [];\n    for (let index = 0; index < 64; index += 1) {\n      if (index < 16) {\n        const at = offset + index * 4;\n        w.push((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]);\n      } else {\n        const low = rotate(w[index - 15], 7) ^ rotate(w[index - 15], 18) ^ (w[index - 15] >>> 3);\n        const high = rotate(w[index - 2], 17) ^ rotate(w[index - 2], 19) ^ (w[index - 2] >>> 10);\n        w.push((w[index - 16] + low + w[index - 7] + high) | 0);\n      }\n    }\n    let [a, b, c, d, e, f, g, h] = state;\n    for (let index = 0; index < 64; index += 1) {\n      const first = (h + (rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25)) + ((e & f) ^ (~e & g)) + k[index] + w[index]) | 0;\n      const second = ((rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;\n      h = g;\n      g = f;\n      f = e;\n      e = (d + first) | 0;\n      d = c;\n      c = b;\n      b = a;\n      a = (first + second) | 0;\n    }\n    const mixed = [a, b, c, d, e, f, g, h];\n    state = state.map((word, index) => (word + mixed[index]) | 0);\n  }\n  return state.map((word) => (word >>> 0).toString(16).padStart(8, '0')).join('');\n};\nconst trimmed = (value) => (typeof value === 'string' ? value.trim() : '');\nconst src = input !== null && typeof input === 'object' && !Array.isArray(input) ? input : {};\nconst keys = ['person_key', 'personKey', 'userId', 'user_id', 'anonymousId', 'anonymous_id', 'identity_person_key', 'identity_personKey', 'identity_userId', 'identity_user_id', 'identity_anonymousId', 'identity_anonymous_id', 'payload_person_key', 'payload_personKey', 'payload_userId', 'payload_user_id', 'payload_anonymousId', 'payload_anonymous_id'];\nlet resolvedPersonKey = '';\nfor (const key of keys) {\n  if (resolvedPersonKey === '') resolvedPersonKey = trimmed(src[key]);\n}\nconst customerId = trimmed(src.customer_id);\nconst sessionId = trimmed(src.session_id);\nconst visitorId = trimmed(src.visitor_id);\nconst abandonedStep = trimmed(src.funnel_step);\nconst valid = resolvedPersonKey !== '' && customerId !== '' && sessionId !== '' && visitorId !== '' && abandonedStep !== '' && resolvedPersonKey === customerId;\nconst digest = valid ? sha256Hex(JSON.stringify([customerId, sessionId])) : '';\nconst dealKey = digest ? 'conv-deal:' + digest : '';\nconst activityKey = digest ? 'conv-activity:' + digest : '';\nconst enrollKey = digest ? 'conv-enroll:' + digest : '';\nreturn { valid, customer_id: customerId, session_id: sessionId, visitor_id: visitorId, abandoned_funnel_step: abandonedStep, person_key: resolvedPersonKey, deal_key: dealKey, activity_key: activityKey, enroll_key: enrollKey };",
+      "input": {
+        "customer_id": {
+          "$expr": "trigger.properties.customer_id"
+        },
+        "session_id": {
+          "$expr": "trigger.properties.session_id"
+        },
+        "visitor_id": {
+          "$expr": "trigger.properties.visitor_id"
+        },
+        "funnel_step": {
+          "$expr": "trigger.properties.funnel_step"
+        },
+        "person_key": {
+          "$expr": "trigger.person_key"
+        },
+        "personKey": {
+          "$expr": "trigger.personKey"
+        },
+        "userId": {
+          "$expr": "trigger.userId"
+        },
+        "user_id": {
+          "$expr": "trigger.user_id"
+        },
+        "anonymousId": {
+          "$expr": "trigger.anonymousId"
+        },
+        "anonymous_id": {
+          "$expr": "trigger.anonymous_id"
+        },
+        "identity_person_key": {
+          "$expr": "trigger.identity.person_key"
+        },
+        "identity_personKey": {
+          "$expr": "trigger.identity.personKey"
+        },
+        "identity_userId": {
+          "$expr": "trigger.identity.userId"
+        },
+        "identity_user_id": {
+          "$expr": "trigger.identity.user_id"
+        },
+        "identity_anonymousId": {
+          "$expr": "trigger.identity.anonymousId"
+        },
+        "identity_anonymous_id": {
+          "$expr": "trigger.identity.anonymous_id"
+        },
+        "payload_person_key": {
+          "$expr": "trigger.payload.person_key"
+        },
+        "payload_personKey": {
+          "$expr": "trigger.payload.personKey"
+        },
+        "payload_userId": {
+          "$expr": "trigger.payload.userId"
+        },
+        "payload_user_id": {
+          "$expr": "trigger.payload.user_id"
+        },
+        "payload_anonymousId": {
+          "$expr": "trigger.payload.anonymousId"
+        },
+        "payload_anonymous_id": {
+          "$expr": "trigger.payload.anonymous_id"
+        }
+      }
+    },
+    {
+      "id": "identity_is_valid",
+      "type": "branch",
+      "condition": {
+        "op": "eq",
+        "path": "steps.validate_identity.output.valid",
+        "value": true
+      }
+    },
+    {
+      "id": "wait_for_return",
+      "type": "wait",
+      "durationSec": 3600
+    },
+    {
+      "id": "refresh_funnel",
+      "type": "refresh_entity",
+      "tool": "convert_get_visitor_funnel",
+      "schemaHash": "sha256:ae28b9176e69017df08afca0c35db82487fd30a1d6da8fa1d9eb6585a8204afb",
+      "sideEffects": "none",
+      "args": {
+        "visitor_id": {
+          "$expr": "steps.validate_identity.output.visitor_id"
+        },
+        "session_id": {
+          "$expr": "steps.validate_identity.output.session_id"
+        }
+      }
+    },
+    {
+      "id": "refresh_experiment",
+      "type": "refresh_entity",
+      "tool": "convert_get_experiment_state",
+      "schemaHash": "sha256:36931bee7a143fc1d81622e1efff1f877cbe28409cef57074209c021f2b702cd",
+      "sideEffects": "none",
+      "args": {
+        "experiment_id": {
+          "$expr": "steps.refresh_funnel.output.experiment_id"
+        }
+      }
+    },
+    {
+      "id": "compare_experiment",
+      "type": "compare_datasets",
+      "a": [
+        {
+          "experiment_id": {
+            "$expr": "coalesce(steps.refresh_funnel.output.experiment_id, '')"
+          }
+        }
+      ],
+      "b": [
+        {
+          "experiment_id": {
+            "$expr": "coalesce(steps.refresh_experiment.output.experiment_id, '')"
+          }
+        }
+      ],
+      "keyField": "experiment_id"
+    },
+    {
+      "id": "refresh_account",
+      "type": "refresh_entity",
+      "tool": "crm_get_account_health",
+      "schemaHash": "sha256:5c72ef7f1d4730736e4a089d6ee11b2778363fd56da876603b458c401c1b98a2",
+      "sideEffects": "none",
+      "args": {
+        "account_ref": {
+          "$expr": "concat('customer:', steps.validate_identity.output.customer_id)"
+        }
+      }
+    },
+    {
+      "id": "compare_session",
+      "type": "compare_datasets",
+      "a": [
+        {
+          "session_id": {
+            "$expr": "coalesce(steps.validate_identity.output.session_id, '')"
+          },
+          "visitor_id": {
+            "$expr": "coalesce(steps.validate_identity.output.visitor_id, '')"
+          },
+          "customer_id": {
+            "$expr": "steps.validate_identity.output.customer_id"
+          }
+        }
+      ],
+      "b": [
+        {
+          "session_id": {
+            "$expr": "coalesce(steps.refresh_funnel.output.session_id, '')"
+          },
+          "visitor_id": {
+            "$expr": "coalesce(steps.refresh_funnel.output.visitor_id, '')"
+          },
+          "customer_id": {
+            "$expr": "coalesce(steps.refresh_funnel.output.customer_id, '')"
+          }
+        }
+      ],
+      "keyField": "session_id"
+    },
+    {
+      "id": "validate_account_state",
+      "type": "code",
+      "language": "javascript",
+      "sideEffects": "none",
+      "code": "const a = input.account;\nconst ok = a !== null && typeof a === 'object' && !Array.isArray(a);\nconst nonEmpty = (v) => typeof v === 'string' && v.trim().length > 0;\nreturn { valid: ok && nonEmpty(a.company_id) && nonEmpty(a.owner_id) };",
+      "input": {
+        "account": {
+          "$expr": "steps.refresh_account.output"
+        }
+      }
+    },
+    {
+      "id": "still_high_intent",
+      "type": "branch",
+      "condition": {
+        "op": "and",
+        "children": [
+          {
+            "op": "any",
+            "path": "steps.compare_session.output.same",
+            "where": {
+              "op": "and",
+              "children": [
+                {
+                  "op": "neq",
+                  "path": "session_id",
+                  "value": ""
+                },
+                {
+                  "op": "neq",
+                  "path": "customer_id",
+                  "value": ""
+                }
+              ]
+            }
+          },
+          {
+            "op": "any",
+            "path": "steps.compare_experiment.output.same",
+            "where": {
+              "op": "neq",
+              "path": "experiment_id",
+              "value": ""
+            }
+          },
+          {
+            "op": "eq",
+            "path": "steps.refresh_funnel.output.converted",
+            "value": false
+          },
+          {
+            "op": "in",
+            "path": "steps.refresh_funnel.output.funnel_step",
+            "values": [
+              "browse",
+              "cart",
+              "checkout",
+              "payment"
+            ]
+          },
+          {
+            "op": "gte",
+            "path": "steps.refresh_funnel.output.intent_score_bps",
+            "value": 7500
+          },
+          {
+            "op": "and",
+            "children": [
+              {
+                "op": "eq",
+                "path": "steps.validate_account_state.output.valid",
+                "value": true
+              },
+              {
+                "op": "starts_with",
+                "path": "steps.refresh_account.output.company_id",
+                "value": ""
+              },
+              {
+                "op": "neq",
+                "path": "steps.refresh_account.output.company_id",
+                "value": ""
+              },
+              {
+                "op": "starts_with",
+                "path": "steps.refresh_account.output.owner_id",
+                "value": ""
+              },
+              {
+                "op": "neq",
+                "path": "steps.refresh_account.output.owner_id",
+                "value": ""
+              }
+            ]
+          },
+          {
+            "op": "or",
+            "children": [
+              {
+                "op": "eq",
+                "path": "steps.refresh_experiment.output.guardrail_status",
+                "value": "healthy"
+              },
+              {
+                "op": "eq",
+                "path": "steps.refresh_experiment.output.guardrail_status",
+                "value": "warning"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "upsert_deal",
+      "type": "connect_tool",
+      "tool": "crm_upsert_deal",
+      "schemaHash": "sha256:2f11b78193a0c4473c48ac30eb8ac24ce4e484b57ef78d5dd6b4c5ac655db088",
+      "sideEffects": "idempotent",
+      "args": {
+        "external_id": {
+          "$expr": "steps.validate_identity.output.deal_key"
+        },
+        "title": {
+          "$expr": "concat('Checkout recovery for visitor ', steps.refresh_funnel.output.visitor_id)"
+        },
+        "pipeline_slug": "wholesale",
+        "stage_slug": "qualified",
+        "amount_cents": {
+          "$expr": "steps.refresh_funnel.output.cart_value_cents"
+        },
+        "currency": {
+          "$expr": "steps.refresh_funnel.output.currency"
+        },
+        "company_id": {
+          "$expr": "steps.refresh_account.output.company_id"
+        },
+        "owner_id": {
+          "$expr": "steps.refresh_account.output.owner_id"
+        }
+      },
+      "idempotencyKey": {
+        "$expr": "steps.validate_identity.output.deal_key"
+      }
+    },
+    {
+      "id": "validate_deal_result",
+      "type": "code",
+      "language": "javascript",
+      "sideEffects": "none",
+      "code": "const res = input.result;\nconst okObj = res !== null && typeof res === 'object' && !Array.isArray(res);\nconst dealId = okObj && typeof res.id === 'string' && res.id.trim().length > 0 ? res.id : '';\nreturn { valid: dealId !== '', deal_id: dealId };",
+      "input": {
+        "result": {
+          "$expr": "steps.upsert_deal.output"
+        }
+      }
+    },
+    {
+      "id": "deal_was_upserted",
+      "type": "branch",
+      "condition": {
+        "op": "and",
+        "children": [
+          {
+            "op": "eq",
+            "path": "steps.validate_deal_result.output.valid",
+            "value": true
+          },
+          {
+            "op": "exists",
+            "path": "steps.upsert_deal.output.id",
+            "value": true
+          },
+          {
+            "op": "starts_with",
+            "path": "steps.upsert_deal.output.id",
+            "value": ""
+          },
+          {
+            "op": "neq",
+            "path": "steps.upsert_deal.output.id",
+            "value": ""
+          }
+        ]
+      }
+    },
+    {
+      "id": "skipped_invalid_deal",
+      "type": "transform",
+      "output": {
+        "reason": "skipped-invalid-deal"
+      }
+    },
+    {
+      "id": "log_intent_signal",
+      "type": "connect_tool",
+      "tool": "crm_log_activity",
+      "schemaHash": "sha256:8b2d58dd55d90d2965a7b7cca570201995b3edb7c00ff16d4a6b4da0cafef307",
+      "sideEffects": "idempotent",
+      "args": {
+        "external_id": {
+          "$expr": "steps.validate_identity.output.activity_key"
+        },
+        "object_slug": "deal",
+        "record_id": {
+          "$expr": "steps.upsert_deal.output.id"
+        },
+        "activity_type": "note",
+        "subject": "High-intent checkout abandoned",
+        "body": {
+          "$expr": "concat('The visitor abandoned at the ', steps.validate_identity.output.abandoned_funnel_step, ' step. One hour later, the funnel recheck reported the ', steps.refresh_funnel.output.funnel_step, ' step of experiment ', steps.refresh_experiment.output.experiment_id, ' on variant ', steps.refresh_funnel.output.variant_id, ', and the experiment status was ', steps.refresh_experiment.output.status, '.')"
+        }
+      },
+      "idempotencyKey": {
+        "$expr": "steps.validate_identity.output.activity_key"
+      }
+    },
+    {
+      "id": "refresh_marketing_profile",
+      "type": "refresh_entity",
+      "tool": "campaigns_get_profile_state",
+      "schemaHash": "sha256:ef1fa0c9a9eddef7030e3cb00c928c222a0567ac31fc84acd4de54e9021dcbeb",
+      "sideEffects": "none",
+      "args": {
+        "profile_id": {
+          "$expr": "concat('customer:', steps.validate_identity.output.customer_id)"
+        }
+      }
+    },
+    {
+      "id": "compare_marketing_profile",
+      "type": "compare_datasets",
+      "a": [
+        {
+          "linked_customer_id": {
+            "$expr": "steps.validate_identity.output.customer_id"
+          }
+        }
+      ],
+      "b": [
+        {
+          "linked_customer_id": {
+            "$expr": "coalesce(steps.refresh_marketing_profile.output.linked_customer_id, '')"
+          }
+        }
+      ],
+      "keyField": "linked_customer_id"
+    },
+    {
+      "id": "validate_marketing_profile",
+      "type": "code",
+      "language": "javascript",
+      "sideEffects": "none",
+      "code": "const p = input.profile;\nconst ok = p !== null && typeof p === 'object' && !Array.isArray(p);\nconst expected = typeof input.expected_customer_id === 'string' ? input.expected_customer_id.trim() : '';\nconst rawProfileId = ok && typeof p.profile_id === 'string' ? p.profile_id : '';\nconst trimmedProfileId = rawProfileId.trim();\nconst profileIdValid = trimmedProfileId.length > 0 && rawProfileId === trimmedProfileId && rawProfileId.length <= 128;\nconst linkedMatches = ok && expected !== '' && typeof p.linked_customer_id === 'string' && p.linked_customer_id === expected;\nreturn { valid: profileIdValid && linkedMatches, profile_id: profileIdValid && linkedMatches ? rawProfileId : '' };",
+      "input": {
+        "profile": {
+          "$expr": "steps.refresh_marketing_profile.output"
+        },
+        "expected_customer_id": {
+          "$expr": "steps.validate_identity.output.customer_id"
+        }
+      }
+    },
+    {
+      "id": "marketing_eligible",
+      "type": "branch",
+      "condition": {
+        "op": "and",
+        "children": [
+          {
+            "op": "any",
+            "path": "steps.compare_marketing_profile.output.same",
+            "where": {
+              "op": "neq",
+              "path": "linked_customer_id",
+              "value": ""
+            }
+          },
+          {
+            "op": "eq",
+            "path": "steps.validate_marketing_profile.output.valid",
+            "value": true
+          },
+          {
+            "op": "starts_with",
+            "path": "steps.refresh_marketing_profile.output.profile_id",
+            "value": ""
+          },
+          {
+            "op": "neq",
+            "path": "steps.refresh_marketing_profile.output.profile_id",
+            "value": ""
+          },
+          {
+            "op": "eq",
+            "path": "steps.refresh_marketing_profile.output.subscription_status",
+            "value": "subscribed"
+          },
+          {
+            "op": "eq",
+            "path": "steps.refresh_marketing_profile.output.suppressed",
+            "value": false
+          },
+          {
+            "op": "eq",
+            "path": "steps.refresh_marketing_profile.output.promotions_paused",
+            "value": false
+          },
+          {
+            "op": "none",
+            "path": "steps.refresh_marketing_profile.output.suppression_tags",
+            "where": {
+              "op": "or",
+              "children": [
+                {
+                  "op": "exists",
+                  "path": "x",
+                  "value": true
+                },
+                {
+                  "op": "exists",
+                  "path": "x",
+                  "value": false
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "enroll_followup",
+      "type": "connect_tool",
+      "tool": "campaigns_enroll_journey",
+      "schemaHash": "sha256:e10019171eeb45c34ece512085fc362e64e5f19c812f25e1b3f86faee4453ce9",
+      "sideEffects": "non_idempotent",
+      "args": {
+        "journey_id": "journey_high_intent_recovery",
+        "profile_id": {
+          "$expr": "steps.refresh_marketing_profile.output.profile_id"
+        }
+      },
+      "idempotencyKey": {
+        "$expr": "steps.validate_identity.output.enroll_key"
+      }
+    },
+    {
+      "id": "skipped_marketing_ineligible",
+      "type": "transform",
+      "output": {
+        "reason": "skipped-marketing-ineligible"
+      }
+    },
+    {
+      "id": "skipped_invalid_identity",
+      "type": "transform",
+      "output": {
+        "reason": "skipped-invalid-identity"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "on_event",
+      "port": "out",
+      "to": "validate_identity"
+    },
+    {
+      "from": "validate_identity",
+      "port": "out",
+      "to": "identity_is_valid"
+    },
+    {
+      "from": "identity_is_valid",
+      "port": "true",
+      "to": "wait_for_return"
+    },
+    {
+      "from": "identity_is_valid",
+      "port": "false",
+      "to": "skipped_invalid_identity"
+    },
+    {
+      "from": "wait_for_return",
+      "port": "out",
+      "to": "refresh_funnel"
+    },
+    {
+      "from": "refresh_funnel",
+      "port": "out",
+      "to": "refresh_experiment"
+    },
+    {
+      "from": "refresh_experiment",
+      "port": "out",
+      "to": "compare_experiment"
+    },
+    {
+      "from": "compare_experiment",
+      "port": "out",
+      "to": "refresh_account"
+    },
+    {
+      "from": "refresh_account",
+      "port": "out",
+      "to": "compare_session"
+    },
+    {
+      "from": "compare_session",
+      "port": "out",
+      "to": "validate_account_state"
+    },
+    {
+      "from": "validate_account_state",
+      "port": "out",
+      "to": "still_high_intent"
+    },
+    {
+      "from": "still_high_intent",
+      "port": "true",
+      "to": "upsert_deal"
+    },
+    {
+      "from": "upsert_deal",
+      "port": "out",
+      "to": "validate_deal_result"
+    },
+    {
+      "from": "validate_deal_result",
+      "port": "out",
+      "to": "deal_was_upserted"
+    },
+    {
+      "from": "deal_was_upserted",
+      "port": "true",
+      "to": "log_intent_signal"
+    },
+    {
+      "from": "deal_was_upserted",
+      "port": "false",
+      "to": "skipped_invalid_deal"
+    },
+    {
+      "from": "log_intent_signal",
+      "port": "out",
+      "to": "refresh_marketing_profile"
+    },
+    {
+      "from": "refresh_marketing_profile",
+      "port": "out",
+      "to": "compare_marketing_profile"
+    },
+    {
+      "from": "compare_marketing_profile",
+      "port": "out",
+      "to": "validate_marketing_profile"
+    },
+    {
+      "from": "validate_marketing_profile",
+      "port": "out",
+      "to": "marketing_eligible"
+    },
+    {
+      "from": "marketing_eligible",
+      "port": "true",
+      "to": "enroll_followup"
+    },
+    {
+      "from": "marketing_eligible",
+      "port": "false",
+      "to": "skipped_marketing_ineligible"
+    }
+  ],
+  "pinData": {
+    "on_event": {
+      "event_id": "evt_high_intent_abandoned_3306",
+      "user_id": "customer_555",
+      "properties": {
+        "visitor_id": "visitor_555",
+        "customer_id": "customer_555",
+        "session_id": "session_8841",
+        "experiment_id": "experiment_123",
+        "variant_id": "variant_b",
+        "funnel_step": "checkout",
+        "intent_score_bps": 8600,
+        "cart_value_cents": 480000,
+        "currency": "USD",
+        "occurred_at": "2026-01-01T12:00:00Z"
+      }
+    },
+    "validate_identity": {
+      "valid": true,
+      "customer_id": "customer_555",
+      "session_id": "session_8841",
+      "visitor_id": "visitor_555",
+      "abandoned_funnel_step": "checkout",
+      "person_key": "customer_555",
+      "deal_key": "conv-deal:e25dc56a4702c0fb81ae841f627765c441115a6ce7a7200a4f84fea094f8c41e",
+      "activity_key": "conv-activity:e25dc56a4702c0fb81ae841f627765c441115a6ce7a7200a4f84fea094f8c41e",
+      "enroll_key": "conv-enroll:e25dc56a4702c0fb81ae841f627765c441115a6ce7a7200a4f84fea094f8c41e"
+    },
+    "refresh_funnel": {
+      "visitor_id": "visitor_555",
+      "session_id": "session_8841",
+      "customer_id": "customer_555",
+      "experiment_id": "experiment_123",
+      "variant_id": "variant_b",
+      "funnel_step": "checkout",
+      "converted": false,
+      "intent_score_bps": 8600,
+      "cart_value_cents": 480000,
+      "currency": "USD",
+      "updated_at": "2026-01-01T13:00:02Z"
+    },
+    "refresh_experiment": {
+      "experiment_id": "experiment_123",
+      "status": "running",
+      "guardrail_status": "healthy",
+      "rollout_bps": 5000,
+      "sample_count": 14400,
+      "updated_at": "2026-01-01T13:00:02Z"
+    },
+    "refresh_account": {
+      "company_id": "company_555",
+      "owner_id": "alice",
+      "health_status": "healthy",
+      "health_score": 81,
+      "tier": "growth",
+      "lifetime_value_cents": 1250000,
+      "open_deal_count": 0,
+      "open_task_count": 0,
+      "updated_at": "2026-01-01T13:00:02Z"
+    },
+    "validate_account_state": {
+      "valid": true
+    },
+    "upsert_deal": {
+      "id": "deal_9203",
+      "action": "created"
+    },
+    "validate_deal_result": {
+      "valid": true,
+      "deal_id": "deal_9203"
+    },
+    "refresh_marketing_profile": {
+      "profile_id": "prof_9012",
+      "linked_customer_id": "customer_555",
+      "subscription_status": "subscribed",
+      "suppressed": false,
+      "promotions_paused": false,
+      "suppression_tags": [],
+      "active_journey_count": 0,
+      "updated_at": "2026-01-01T13:00:03Z"
+    },
+    "validate_marketing_profile": {
+      "valid": true,
+      "profile_id": "prof_9012"
+    }
+  },
+  "ui": {
+    "positions": {
+      "on_event": {
+        "x": 0,
+        "y": 200
+      },
+      "validate_identity": {
+        "x": 320,
+        "y": 200
+      },
+      "identity_is_valid": {
+        "x": 640,
+        "y": 200
+      },
+      "wait_for_return": {
+        "x": 960,
+        "y": 200
+      },
+      "refresh_funnel": {
+        "x": 1280,
+        "y": 200
+      },
+      "refresh_experiment": {
+        "x": 1600,
+        "y": 200
+      },
+      "compare_experiment": {
+        "x": 1920,
+        "y": 200
+      },
+      "refresh_account": {
+        "x": 2240,
+        "y": 200
+      },
+      "compare_session": {
+        "x": 2560,
+        "y": 200
+      },
+      "validate_account_state": {
+        "x": 2880,
+        "y": 200
+      },
+      "still_high_intent": {
+        "x": 3200,
+        "y": 200
+      },
+      "upsert_deal": {
+        "x": 3520,
+        "y": 200
+      },
+      "validate_deal_result": {
+        "x": 3840,
+        "y": 200
+      },
+      "deal_was_upserted": {
+        "x": 4160,
+        "y": 200
+      },
+      "skipped_invalid_deal": {
+        "x": 4160,
+        "y": 400
+      },
+      "log_intent_signal": {
+        "x": 4480,
+        "y": 200
+      },
+      "refresh_marketing_profile": {
+        "x": 4800,
+        "y": 200
+      },
+      "compare_marketing_profile": {
+        "x": 5120,
+        "y": 200
+      },
+      "validate_marketing_profile": {
+        "x": 5440,
+        "y": 200
+      },
+      "marketing_eligible": {
+        "x": 5760,
+        "y": 200
+      },
+      "enroll_followup": {
+        "x": 6080,
+        "y": 200
+      },
+      "skipped_marketing_ineligible": {
+        "x": 6080,
+        "y": 400
+      },
+      "skipped_invalid_identity": {
+        "x": 960,
+        "y": 400
+      }
+    }
+  }
+}

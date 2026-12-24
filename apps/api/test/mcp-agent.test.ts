@@ -167,6 +167,28 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
   assert.equal(imported.body.result.isError, false);
   assert.equal(imported.body.result.structuredContent.definition.slug, 'imported-agent-flow');
 
+  const rejectedImport = await rpc('/v1/mcp/agent', tokViewerA, 'tools/call', {
+    name: 'archway_flows_import_n8n',
+    arguments: {
+      slug: 'imported-unlooped-batches',
+      workflow: {
+        name: 'Unlooped Batches',
+        nodes: [
+          { id: '1', name: 'Hook', type: 'n8n-nodes-base.webhook', typeVersion: 1, position: [0, 0], parameters: {} },
+          { id: '2', name: 'Loop', type: 'n8n-nodes-base.splitInBatches', typeVersion: 3, position: [240, 0], parameters: { batchSize: 1 } },
+          { id: '3', name: 'Work', type: 'n8n-nodes-base.noOp', typeVersion: 1, position: [480, 0], parameters: {} },
+        ],
+        connections: {
+          Hook: { main: [[{ node: 'Loop', type: 'main', index: 0 }]] },
+          Loop: { main: [[], [{ node: 'Work', type: 'main', index: 0 }]] },
+        },
+      },
+    },
+  });
+  assert.equal(rejectedImport.body.result.isError, true);
+  assert.equal(rejectedImport.body.result.structuredContent.ok, false);
+  assert.equal(rejectedImport.body.result.structuredContent.report.validation.ok, false);
+
   const invalidDraft = {
     schema: 'archway.flows.definition.v1',
     slug: 'never-orphaned',
@@ -687,7 +709,7 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
 
   const agentList = await rpc('/v1/mcp/agent', tokViewerA, 'tools/list');
   const agentNames = agentList.body.result.tools.map((x: any) => x.name);
-  assert.equal(agentNames.length, 23);
+  assert.equal(agentNames.length, 26);
   assert.ok(agentNames.includes('lookup_order'));
   assert.ok(agentNames.includes('no_schema_mcp'));
   assert.ok(agentNames.includes('archway_flows_publish'));

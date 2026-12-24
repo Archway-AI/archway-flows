@@ -3,8 +3,8 @@ import { readFile, stat, writeFile } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildFlowsConfigEnvelope, importN8nWorkflow, simulateFlowDryRun, validateFlowDefinition, validateFlowsConfig } from '@archwayai/flows-config';
-import { generateConnectPackFromOpenApi, parseOpenApiDocument, type OpenApiAuthKind } from '@archwayai/flows-extensions';
+import { buildFlowsConfigEnvelope, importN8nWorkflow, importShopifyFlow, scanRawSecrets, simulateFlowDryRun, validateFlowDefinition, validateFlowsConfig } from '@archwayai/flows-config';
+import { exportTop25ConnectTools, generateConnectPackFromOpenApi, hasMintedFlowsCredential, parseOpenApiDocument, verifyRunProvenanceBundle, type OpenApiAuthKind } from '@archwayai/flows-extensions';
 
 export interface CliIo {
   stdout: (text: string) => void;
@@ -34,29 +34,36 @@ type Options = {
   prefix?: string;
   auth?: string;
   maxTools?: string;
+  hmacKeyEnv?: string;
+  expectedKeyId?: string;
+  timezone?: string;
   stdout: boolean;
   prune: boolean;
   live: boolean;
   dryRun: boolean;
   overridePolicy: boolean;
   refresh: boolean;
+  json: boolean;
+  allowUnsigned: boolean;
 };
 
-const valueOptions = new Map<string, 'api' | 'token' | 'out' | 'flow' | 'limit' | 'expectedRevision' | 'trigger' | 'from' | 'slug' | 'profile' | 'payload' | 'mode' | 'idempotencyKey' | 'waitTimeoutMs' | 'kind' | 'secretRef' | 'prefix' | 'auth' | 'maxTools'>([
+const valueOptions = new Map<string, 'api' | 'token' | 'out' | 'flow' | 'limit' | 'expectedRevision' | 'trigger' | 'from' | 'slug' | 'profile' | 'payload' | 'mode' | 'idempotencyKey' | 'waitTimeoutMs' | 'kind' | 'secretRef' | 'prefix' | 'auth' | 'maxTools' | 'hmacKeyEnv' | 'expectedKeyId' | 'timezone'>([
   ['--api', 'api'], ['--token', 'token'], ['--out', 'out'], ['--flow', 'flow'],
   ['--limit', 'limit'], ['--expected-revision', 'expectedRevision'],
   ['--trigger', 'trigger'], ['--from', 'from'], ['--slug', 'slug'], ['--profile', 'profile'],
   ['--payload', 'payload'], ['--mode', 'mode'], ['--idempotency-key', 'idempotencyKey'],
   ['--wait-timeout-ms', 'waitTimeoutMs'], ['--kind', 'kind'], ['--secret-ref', 'secretRef'],
   ['--prefix', 'prefix'], ['--auth', 'auth'], ['--max-tools', 'maxTools'],
+  ['--hmac-key-env', 'hmacKeyEnv'], ['--expected-key-id', 'expectedKeyId'], ['--timezone', 'timezone'],
 ] as const);
-const flagOptions = new Map<string, 'stdout' | 'prune' | 'live' | 'dryRun' | 'overridePolicy' | 'refresh'>([
+const flagOptions = new Map<string, 'stdout' | 'prune' | 'live' | 'dryRun' | 'overridePolicy' | 'refresh' | 'json' | 'allowUnsigned'>([
   ['--stdout', 'stdout'], ['--prune', 'prune'], ['--live', 'live'],
   ['--dry-run', 'dryRun'], ['--override-policy', 'overridePolicy'], ['--refresh', 'refresh'],
+  ['--json', 'json'], ['--allow-unsigned', 'allowUnsigned'],
 ] as const);
 
 function parseOptions(args: readonly string[]): Options {
-  const options: Options = { stdout: false, prune: false, live: false, dryRun: false, overridePolicy: false, refresh: false };
+  const options: Options = { stdout: false, prune: false, live: false, dryRun: false, overridePolicy: false, refresh: false, json: false, allowUnsigned: false };
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === undefined) continue;
@@ -156,6 +163,199 @@ async function importOpenApi(options: Options, io: CliIo): Promise<number> {
   return 0;
 }
 
+const SHOPIFY_FLOW_MAX_FILE_BYTES = 2 * 1024 * 1024;
+const SHOPIFY_FLOW_ALLOWED_OPTIONS = new Set<keyof Options>(['path', 'slug', 'profile', 'timezone', 'out', 'json']);
+const SHOPIFY_FLOW_USAGE = 'archway-flows import-shopify-flow <file> [--slug <slug>] [--profile <profile>] [--timezone <tz>] [--out <path>] [--json]';
+
+function isIanaTimeZone(value: string): boolean {
+  if (!/^[A-Za-z][A-Za-z0-9_+/-]{0,63}$/.test(value)) return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: value });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function shopifyToolDescriptors() {
+  return exportTop25ConnectTools().map(tool => ({
+    name: tool.name,
+    schemaHash: tool.schemaHash,
+    inputSchema: tool.inputSchema as Record<string, unknown>,
+    readOnly: tool.sideEffects === 'none',
+    idempotent: tool.sideEffects === 'idempotent',
+    nonIdempotent: tool.sideEffects === 'non_idempotent',
+  }));
+}
+
+async function importShopifyFlowFile(options: Options, io: CliIo): Promise<number> {
+  for (const [key, value] of Object.entries(options) as [keyof Options, unknown][]) {
+    if (value !== undefined && value !== false && !SHOPIFY_FLOW_ALLOWED_OPTIONS.has(key)) throw new Error(`${optionFlag(key)} is not supported by import-shopify-flow`);
+  }
+  if (!options.path) throw new Error(`import-shopify-flow requires a Shopify Flow export file path (usage: ${SHOPIFY_FLOW_USAGE})`);
+  if (options.slug !== undefined && !/^[a-z][a-z0-9-]{1,62}$/.test(options.slug)) throw new Error('--slug must match ^[a-z][a-z0-9-]{1,62}$');
+  if (options.profile !== undefined && !/^[a-z][a-z0-9_-]{1,62}$/.test(options.profile)) throw new Error('--profile must match ^[a-z][a-z0-9_-]{1,62}$');
+  if (options.timezone !== undefined && !isIanaTimeZone(options.timezone)) throw new Error('--timezone must be a valid IANA time zone');
+  const info = await stat(options.path);
+  if (!info.isFile()) throw new Error('Shopify Flow path must be a file');
+  if (info.size > SHOPIFY_FLOW_MAX_FILE_BYTES) throw new Error(`Shopify Flow file exceeds ${SHOPIFY_FLOW_MAX_FILE_BYTES} bytes`);
+  let raw: unknown;
+  try { raw = JSON.parse(await readFile(options.path, 'utf8')) as unknown; }
+  catch { throw new Error('Shopify Flow file is not valid JSON'); }
+  const imported = importShopifyFlow(raw, {
+    ...(options.slug ? { slug: options.slug } : {}),
+    ...(options.profile ? { connectProfileSlug: options.profile } : {}),
+    ...(options.timezone ? { timezone: options.timezone } : {}),
+    toolDescriptors: shopifyToolDescriptors(),
+  });
+  const leakedSecrets = scanRawSecrets(imported.definition).length + scanRawSecrets(imported.report).length;
+  const ok = imported.ok && leakedSecrets === 0;
+  const slug = typeof imported.definition.slug === 'string' ? imported.definition.slug : null;
+  const { report } = imported;
+  const safeSourceName = sanitizeUntrustedText(report.sourceName) ?? 'Untitled';
+  if (ok && options.out) await writeFile(options.out, json(imported.definition), { flag: 'wx' });
+  if (options.json) {
+    if (leakedSecrets > 0) {
+      io.stdout(json({
+        ok: false,
+        slug: null,
+        error: 'raw_secrets_forbidden',
+        leakedSecrets,
+        counts: {
+          mappedNodes: report.mappedNodes,
+          fallbackNodes: report.fallbackNodes,
+          totalSourceNodes: report.totalSourceNodes,
+          strippedCredentials: report.strippedCredentials,
+        },
+      }));
+      return 1;
+    }
+    io.stdout(json({
+      ok,
+      slug,
+      ...(ok && options.out ? { out: options.out } : {}),
+      ...(ok && !options.out ? { definition: imported.definition } : {}),
+      report,
+    }));
+    return ok ? 0 : 1;
+  }
+  if (leakedSecrets > 0) {
+    io.stderr(
+      [
+        `Failed to import Shopify Flow "${safeSourceName}"`,
+        'Refused: raw secrets were detected in the imported flow or report; output withheld',
+        'Nothing written',
+      ].join('\n') + '\n',
+    );
+    return 1;
+  }
+  const errors = report.validation.findings.filter(finding => finding.severity === 'error');
+  const lines = [
+    `${ok ? 'Imported' : 'Failed to import'} Shopify Flow "${safeSourceName}"${slug ? ` as ${slug}` : ''}`,
+    `Nodes: ${report.mappedNodes} mapped, ${report.fallbackNodes} fallback, ${report.totalSourceNodes} source`,
+    `Expressions translated: ${report.translatedExpressions}; credentials stripped: ${report.strippedCredentials}; cycles dropped: ${report.droppedCycles}`,
+    ...(errors.length ? [`Errors (${errors.length}):`, ...errors.map(finding => `  - ${finding.rule} ${sanitizeUntrustedText(finding.path) ?? ''}: ${sanitizeUntrustedText(finding.message) ?? ''}`)] : []),
+    ...(report.warnings.length ? [`Warnings (${report.warnings.length}):`, ...report.warnings.map(warning => `  - ${warning.code}: ${sanitizeUntrustedText(warning.message) ?? ''}`)] : []),
+    ok ? (options.out ? `Wrote ${options.out}` : 'Pass --out <path> to write the definition or --json to print it') : 'Nothing written',
+  ];
+  (ok ? io.stdout : io.stderr)(`${lines.join('\n')}\n`);
+  return ok ? 0 : 1;
+}
+
+const BUNDLE_MAX_FILE_BYTES = 10 * 1024 * 1024;
+const VERIFY_BUNDLE_ALLOWED_OPTIONS = new Set<keyof Options>(['path', 'json', 'hmacKeyEnv', 'expectedKeyId', 'allowUnsigned']);
+
+async function verifyBundleFile(options: Options, io: CliIo): Promise<number> {
+  for (const [key, value] of Object.entries(options) as [keyof Options, unknown][]) {
+    if (value !== undefined && value !== false && !VERIFY_BUNDLE_ALLOWED_OPTIONS.has(key)) throw new Error(`${optionFlag(key)} is not supported by verify-bundle`);
+  }
+  if (!options.path) {
+    throw new Error('verify-bundle requires a provenance bundle JSON file path (usage: archway-flows verify-bundle <file> [--hmac-key-env <ENV> [--expected-key-id <ID>]] [--allow-unsigned] [--json])');
+  }
+  if (options.expectedKeyId !== undefined) {
+    if (!/^[A-Za-z0-9_.:-]{1,64}$/.test(options.expectedKeyId)) throw new Error('--expected-key-id must match ^[A-Za-z0-9_.:-]{1,64}$');
+    if (options.hmacKeyEnv === undefined) throw new Error('--expected-key-id requires --hmac-key-env');
+  }
+  if (options.allowUnsigned && options.hmacKeyEnv !== undefined) {
+    throw new Error('--allow-unsigned cannot be combined with --hmac-key-env');
+  }
+  let hmacKey: string | undefined;
+  if (options.hmacKeyEnv !== undefined) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(options.hmacKeyEnv)) throw new Error('--hmac-key-env must name an environment variable');
+    const value = (io.env ?? process.env)[options.hmacKeyEnv];
+    if (!value) throw new Error(`Environment variable ${options.hmacKeyEnv} is not set`);
+    hmacKey = value;
+  }
+  const info = await stat(options.path);
+  if (!info.isFile()) throw new Error('Bundle path must be a file');
+  if (info.size > BUNDLE_MAX_FILE_BYTES) throw new Error(`Bundle exceeds ${BUNDLE_MAX_FILE_BYTES} bytes`);
+  let parsed: unknown;
+  try { parsed = JSON.parse(await readFile(options.path, 'utf8')) as unknown; }
+  catch { throw new Error('Bundle file is not valid JSON'); }
+  const document = isRecord(parsed) && parsed.ok === true && isRecord(parsed.bundle) ? parsed.bundle : parsed;
+  const hasSignature = isRecord(document) && document.signature !== undefined;
+  const verifyOpts =
+    hmacKey !== undefined
+      ? {
+          hmacKey,
+          requireSignature: true,
+          ...(options.expectedKeyId !== undefined ? { expectedKeyId: options.expectedKeyId } : {}),
+        }
+      : options.allowUnsigned && !hasSignature
+        ? {}
+        : { requireSignature: true };
+  const result = verifyRunProvenanceBundle(document, verifyOpts);
+  const safe = sanitizeVerification(result);
+  if (options.json) {
+    io.stdout(json({ ok: safe.ok, summary: safe.summary, errors: safe.errors }));
+    return result.ok ? 0 : 1;
+  }
+  const s = safe.summary;
+  const signature = s.signatureVerified ? 'verified' : hasSignature ? 'unverified' : 'unsigned';
+  io.stdout(`${result.ok ? 'PASS' : 'FAIL'} provenance bundle run=${s.runId ?? '-'} flow=${s.flowSlug ?? '-'} org=${s.orgId ?? '-'} steps=${s.stepCount} actions=${s.actionCount} warrants=${s.warrantCount} receipts=${s.receiptCount} callbacks=${s.callbackCount} signature=${signature} digest=${s.bundleDigest ?? '-'}\n`);
+  if (!result.ok) io.stderr(json({ ok: false, errors: safe.errors }));
+  return result.ok ? 0 : 1;
+}
+
+const SANITIZED_FIELD_MAX_CHARS = 128;
+const ANSI_SEQUENCE_RE = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)?|[@-Z\\-_])/g;
+const BIDI_ZERO_WIDTH_RE = /[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]+/g;
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g;
+
+function sanitizeUntrustedText(value: unknown, maxChars: number | null = SANITIZED_FIELD_MAX_CHARS): string | null {
+  if (typeof value !== 'string') return null;
+  const stripped = value
+    .replace(ANSI_SEQUENCE_RE, ' ')
+    .replace(BIDI_ZERO_WIDTH_RE, '')
+    .replace(CONTROL_CHARS_RE, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (scanRawSecrets(stripped).length > 0 || scanRawSecrets(value).length > 0 || hasMintedFlowsCredential(stripped) || hasMintedFlowsCredential(value)) return '[redacted]';
+  return maxChars !== null && stripped.length > maxChars ? `${stripped.slice(0, maxChars)}...` : stripped;
+}
+
+function sanitizeVerification(result: ReturnType<typeof verifyRunProvenanceBundle>): ReturnType<typeof verifyRunProvenanceBundle> {
+  const summary = result.summary;
+  const maxChars = result.ok ? null : SANITIZED_FIELD_MAX_CHARS;
+  return {
+    ok: result.ok,
+    summary: {
+      ...summary,
+      orgId: sanitizeUntrustedText(summary.orgId, maxChars),
+      flowSlug: sanitizeUntrustedText(summary.flowSlug, maxChars),
+      runId: sanitizeUntrustedText(summary.runId, maxChars),
+      workflowId: sanitizeUntrustedText(summary.workflowId, maxChars),
+      bundleDigest: sanitizeUntrustedText(summary.bundleDigest, maxChars),
+    },
+    errors: result.errors.map(error => ({
+      ...error,
+      code: sanitizeUntrustedText(error.code) ?? '',
+      path: sanitizeUntrustedText(error.path) ?? '',
+      message: sanitizeUntrustedText(error.message) ?? '',
+    })),
+  };
+}
+
 const TERMINAL_RUN_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'timed_out', 'start_failed']);
 
 function extractRunStatus(parsed: unknown): string | undefined {
@@ -228,7 +428,7 @@ async function watchRunStream(
       } else if (currentEvent === 'stream_error') {
         watchState.outcome = 'stream_error';
       } else if (currentEvent === 'error') {
-        watchState.outcome = 'error';
+        watchState.outcome = isRecord(parsed) && parsed.error === 'stream_error' ? 'stream_error' : 'error';
       } else if (currentEvent === 'run' || currentEvent === 'status' || currentEvent === 'snapshot') {
         const status = extractRunStatus(parsed);
         if (status !== undefined && TERMINAL_RUN_STATUSES.has(status)) {
@@ -330,7 +530,16 @@ export async function runCli(argv: readonly string[], io: CliIo = {
     if ((options.prefix !== undefined || options.auth !== undefined || options.maxTools !== undefined) && command !== 'import-openapi') {
       throw new Error('--prefix, --auth and --max-tools are only supported by import-openapi');
     }
+    if (options.json && command !== 'verify-bundle' && command !== 'import-shopify-flow') {
+      throw new Error('--json is only supported by verify-bundle and import-shopify-flow');
+    }
+    if ((options.hmacKeyEnv !== undefined || options.expectedKeyId !== undefined || options.allowUnsigned) && command !== 'verify-bundle') {
+      throw new Error('--hmac-key-env, --expected-key-id and --allow-unsigned are only supported by verify-bundle');
+    }
+    if (options.timezone !== undefined && command !== 'import-shopify-flow') throw new Error('--timezone is only supported by import-shopify-flow');
     if (command === 'import-openapi') return await importOpenApi(options, io);
+    if (command === 'import-shopify-flow') return await importShopifyFlowFile(options, io);
+    if (command === 'verify-bundle') return await verifyBundleFile(options, io);
     if (command === 'init') {
       const content = json(buildFlowsConfigEnvelope({ flows: [starter] }));
       if (options.stdout) io.stdout(content);
@@ -373,7 +582,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {
       return imported.ok ? 0 : 1;
     }
     if (!command || !['plan', 'apply', 'export', 'runs', 'replay', 'discover-tools', 'trigger', 'watch', 'mint-token', 'approvals'].includes(command)) {
-      throw new Error('Usage: archway-flows <init|validate|test|import-n8n|import-openapi|plan|apply|export|runs|replay|discover-tools|trigger|watch|mint-token|approvals>');
+      throw new Error('Usage: archway-flows <init|validate|test|import-n8n|import-shopify-flow|import-openapi|verify-bundle|plan|apply|export|runs|replay|discover-tools|trigger|watch|mint-token|approvals>');
     }
     const env = io.env ?? process.env;
     const api = options.api ?? env.ARCHWAY_FLOWS_API_URL;

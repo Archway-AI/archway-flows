@@ -1,16 +1,24 @@
-use super::{FlowRunInput, Graph, Output, State, StepResult, resolve, template};
+use super::{
+    FlowRunInput, Graph, Output, State, StepResult,
+    actions::{ActionIds, Compensation, Compensations},
+    resolve, template,
+};
 use crate::activities::{
-    CompleteAction, FlowActivities, GovernedCall, StepBatch, StepRecord, ToolCall, Warrant,
+    CommittedWrite, CompleteAction, CompleteActionResult, FlowActivities, GovernedCall,
+    GovernedResult, StepBatch, StepRecord, ToolCall, Warrant,
 };
 use flows_kernel::{
     canonical::canonical_digest,
     ir::{ExprOrString, NodeKind, NodeSpec, SideEffects},
     validate::{needs_idempotency_key, query_args, valid_schema_hash},
 };
+use futures::future::join_all;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::{Duration, SystemTime};
 use temporalio_common::{
-    RetryPolicy, error::IncomingError, protos::temporal::api::failure::v1::failure::FailureInfo,
+    ActivityCloseTimeouts, RetryPolicy, error::IncomingError,
+    protos::temporal::api::failure::v1::failure::FailureInfo,
 };
 use temporalio_sdk::{
     ActivityExecutionError, ActivityOptions, LocalActivityOptions, WorkflowCancellationToken,
@@ -25,6 +33,41 @@ const LOCAL_TIMEOUT_ERROR_V1_PATCH: &str = "flows-local-timeout-error-v1";
 const DEFAULT_LOCAL_READS_V1_PATCH: &str = "flows-default-local-reads-v1";
 const LOCAL_TASK_BUDGET_V1_PATCH: &str = "flows-local-task-budget-v1";
 pub(super) const LOCAL_READ_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const GOVERNED_TERMINAL_V1_PATCH: &str = "flows-governed-terminal-failure-v1";
+pub(super) const PARTIAL_FAILURE: &str = "GOVERNED_MUTATION_PARTIAL_FAILURE";
+pub(super) const GOVERNED_TERMINAL: [&str; 7] = [
+    "WARRANT_BINDING_MISMATCH",
+    "WARRANT_INVALID",
+    "WARRANT_ORG_MISMATCH",
+    "WARRANT_ALREADY_CONSUMED",
+    "WARRANT_EXPIRED",
+    "APPROVAL_NOT_FOUND",
+    "ACTION_MISMATCH",
+];
+
+pub(super) const AGENT_LOOP_ERROR_CODES_V1_PATCH: &str = "flows-agent-loop-error-codes-v1";
+pub(super) const AGENT_LOOP_ERROR_CODES: [&str; 20] = [
+    "AGENT_LOOP_MAX_TURNS_EXCEEDED",
+    "AGENT_LOOP_TOKEN_BUDGET_EXCEEDED",
+    "AGENT_LOOP_TIMEOUT_EXCEEDED",
+    "AGENT_LOOP_CANCELLED",
+    "AGENT_LOOP_INVALID_REQUEST",
+    "AGENT_LOOP_RECEIPT_INVALID",
+    "AGENT_ACTION_MISMATCH",
+    "AGENT_TOOL_LIMIT_EXCEEDED",
+    "AGENT_TOOL_ERROR",
+    "AGENT_OUTPUT_INVALID",
+    "PAYLOAD_TOO_LARGE",
+    "AGENT_MUTATION_FORBIDDEN",
+    "AGENT_WARRANT_REQUIRED",
+    "AGENT_WARRANT_MISMATCH",
+    "AGENT_SECRET_LEAK_BLOCKED",
+    "AGENT_TRANSCRIPT_MISMATCH",
+    "AGENT_TRANSCRIPT_DIGEST_MISMATCH",
+    "WARRANT_EXPIRED",
+    "APPROVAL_NOT_FOUND",
+    PARTIAL_FAILURE,
+];
 
 #[derive(Default)]
 pub(super) struct StepBuffer {
@@ -73,6 +116,28 @@ impl StepBuffer {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FailureEvidence {
+    #[serde(flatten)]
+    pub(super) completed_action_ids: ActionIds,
+    #[serde(flatten)]
+    pub(super) compensations: Compensations,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cause: Option<String>,
+}
+
+impl FailureEvidence {
+    pub(super) fn merge(&mut self, other: Self) {
+        self.completed_action_ids
+            .extend(&other.completed_action_ids);
+        self.compensations.extend(other.compensations);
+        if self.cause.is_none() {
+            self.cause = other.cause;
+        }
+    }
+}
+
 pub(super) struct Step<'a> {
     pub(super) buffer: StepBuffer,
     pub(super) run: &'a FlowRunInput,
@@ -82,6 +147,9 @@ pub(super) struct Step<'a> {
     pub(super) input: Value,
     pub(super) action_id: Option<String>,
     pub(super) receipt_id: Option<String>,
+    pub(super) compensations: Compensations,
+    pub(super) completed_action_ids: ActionIds,
+    pub(super) failure_cause: Option<String>,
 }
 
 impl<'a> Step<'a> {
@@ -108,7 +176,146 @@ impl<'a> Step<'a> {
             input: Value::Null,
             action_id: None,
             receipt_id: None,
+            compensations: Compensations::default(),
+            completed_action_ids: ActionIds::default(),
+            failure_cause: None,
         }
+    }
+
+    pub(super) fn terminal(&mut self, code: &'static str) -> &'static str {
+        if self.completed_action_ids.is_empty()
+            || matches!(
+                code,
+                "LEDGER_COMPLETION_UNCONFIRMED" | "GOVERNED_OUTCOME_UNKNOWN" | PARTIAL_FAILURE
+            )
+        {
+            return code;
+        }
+        self.failure_cause = Some(code.to_owned());
+        PARTIAL_FAILURE
+    }
+
+    fn complete(&mut self, action_id: &str) {
+        self.completed_action_ids.insert(action_id);
+    }
+
+    pub(super) fn confirmed(
+        &mut self,
+        action_id: &str,
+        result: GovernedResult,
+        tracked: bool,
+    ) -> Value {
+        if tracked {
+            self.complete(action_id);
+        }
+        self.receipt_id = Some(result.receipt_id);
+        result.output
+    }
+
+    pub(super) fn committed(
+        &mut self,
+        action_id: &str,
+        write: CommittedWrite,
+        cause: &'static str,
+        tracked: bool,
+    ) -> &'static str {
+        if write.completed_action_id != action_id {
+            return "ACTION_MISMATCH";
+        }
+        self.receipt_id = Some(write.receipt_id);
+        if tracked {
+            self.complete(action_id);
+        }
+        self.terminal(cause)
+    }
+
+    pub(super) fn reconciled(
+        &mut self,
+        sealed: CompleteActionResult,
+        cause: &'static str,
+        terminal: bool,
+    ) -> &'static str {
+        let code = sealed.error_code(cause);
+        if terminal && sealed.mutated() {
+            self.complete(&sealed.action_id);
+        }
+        self.receipt_id = Some(sealed.receipt_id);
+        self.terminal(code)
+    }
+
+    pub(super) fn settle(
+        &mut self,
+        sealed: Vec<(String, Option<CompleteActionResult>)>,
+        cause: &'static str,
+    ) -> &'static str {
+        let mut code = cause;
+        for (action_id, result) in sealed {
+            code = result
+                .as_ref()
+                .map_or("LEDGER_COMPLETION_UNCONFIRMED", |sealed| {
+                    sealed.error_code(code)
+                });
+            if result.as_ref().is_some_and(CompleteActionResult::mutated) {
+                self.complete(&action_id);
+            }
+            let (receipt_id, status) = match result {
+                Some(sealed) => (Some(sealed.receipt_id), sealed.status),
+                None => (None, "unconfirmed".into()),
+            };
+            if self.action_id.as_deref() == Some(action_id.as_str()) {
+                self.receipt_id.clone_from(&receipt_id);
+            }
+            self.compensations.push(Compensation {
+                action_id,
+                receipt_id,
+                status,
+            });
+        }
+        self.terminal(code)
+    }
+
+    pub(super) fn failure_evidence(&self) -> Option<FailureEvidence> {
+        if self.compensations.is_empty() && self.completed_action_ids.is_empty() {
+            return None;
+        }
+        Some(FailureEvidence {
+            completed_action_ids: self.completed_action_ids.clone(),
+            compensations: self.compensations.clone(),
+            cause: self.failure_cause.clone(),
+        })
+    }
+
+    pub(super) fn absorb(&mut self, evidence: FailureEvidence) {
+        let mut merged = self.failure_evidence().unwrap_or_default();
+        merged.merge(evidence);
+        self.completed_action_ids = merged.completed_action_ids;
+        self.compensations = merged.compensations;
+        self.failure_cause = merged.cause;
+    }
+
+    pub(super) fn fail_from_child(
+        &mut self,
+        failure: super::children::ChildFailure,
+    ) -> &'static str {
+        if let Some(evidence) = failure.evidence {
+            self.absorb(*evidence);
+        }
+        failure.code
+    }
+
+    pub(super) fn recorded_output(&self, output: &Value) -> Option<Value> {
+        if self.compensations.is_empty() && self.completed_action_ids.is_empty() {
+            return None;
+        }
+        let mut recorded = json!({"output": output});
+        self.compensations.seal_into(&mut recorded);
+        if !self.completed_action_ids.is_empty() {
+            self.completed_action_ids.seal_into(&mut recorded);
+        }
+        if let Some(cause) = &self.failure_cause {
+            recorded["cause"] = json!(cause);
+        }
+        Some(recorded)
     }
 
     pub(super) async fn record(
@@ -125,6 +332,12 @@ impl<'a> Step<'a> {
         let digest = |domain, value| -> StepResult<String> {
             canonical_digest(domain, value).map_err(|_| "INVALID_STEP_DATA")
         };
+        let compensated = if status == "succeeded" {
+            None
+        } else {
+            self.recorded_output(output)
+        };
+        let output = compensated.as_ref().unwrap_or(output);
         let mut body = json!({
             "node_id": self.id, "status": status, "run_status": run_status,
             "input_sha256": digest("archway.flows.input.v1", &self.input)?,
@@ -199,11 +412,12 @@ impl<'a> Step<'a> {
         Ok(())
     }
 
-    fn decode_activity_error(
+    pub(super) fn decode_activity_error(
         &mut self,
         err: &ActivityExecutionError,
         decode_local_unwrapped: bool,
         decode_local_timeout: bool,
+        agent_loop_codes: impl FnOnce() -> bool,
     ) -> &'static str {
         let code = if let Some(IncomingError::Application(failure)) = err.reason() {
             if let Ok(Some(receipt_id)) = failure.details::<String>() {
@@ -222,6 +436,18 @@ impl<'a> Step<'a> {
         } else {
             None
         };
+        if let Some(code) = code
+            && let Some(known) = AGENT_LOOP_ERROR_CODES
+                .iter()
+                .copied()
+                .find(|known| *known == code)
+        {
+            return if agent_loop_codes() {
+                known
+            } else {
+                "ACTIVITY_FAILED"
+            };
+        }
         if let Some(code) = code
             && let Some(known) = NON_RETRYABLE
                 .iter()
@@ -264,8 +490,14 @@ impl<'a> Step<'a> {
         "ACTIVITY_FAILED"
     }
 
-    pub(super) fn activity_error(&mut self, err: ActivityExecutionError) -> &'static str {
-        self.decode_activity_error(&err, false, false)
+    pub(super) fn activity_error(
+        &mut self,
+        ctx: &WorkflowContext<impl State>,
+        err: ActivityExecutionError,
+    ) -> &'static str {
+        self.decode_activity_error(&err, false, false, || {
+            ctx.patched(AGENT_LOOP_ERROR_CODES_V1_PATCH)
+        })
     }
 
     pub(super) fn local_activity_error(
@@ -278,7 +510,9 @@ impl<'a> Step<'a> {
             && ctx.patched(LOCAL_ACTIVITY_ERROR_V1_PATCH);
         let decode_local_timeout =
             is_timeout_failure(&err) && ctx.patched(LOCAL_TIMEOUT_ERROR_V1_PATCH);
-        self.decode_activity_error(&err, decode_local_unwrapped, decode_local_timeout)
+        self.decode_activity_error(&err, decode_local_unwrapped, decode_local_timeout, || {
+            ctx.patched(AGENT_LOOP_ERROR_CODES_V1_PATCH)
+        })
     }
 }
 
@@ -462,15 +696,53 @@ async fn execute_governed(
         .await;
     let err = match result {
         Ok(result) => {
-            step.receipt_id = Some(result.receipt_id);
-            return Ok(result.output);
+            let tracked = ctx.patched(GOVERNED_TERMINAL_V1_PATCH);
+            return Ok(step.confirmed(&warrant.action_id, result, tracked));
         }
-        Err(error) => step.activity_error(error),
+        Err(error) => {
+            let committed = committed_write(&error);
+            let code = step.activity_error(ctx, error);
+            if let Some(write) = committed {
+                let tracked = ctx.patched(GOVERNED_TERMINAL_V1_PATCH);
+                return Err(step.committed(&warrant.action_id, write, code, tracked));
+            }
+            code
+        }
     };
     if step.receipt_id.is_none() && !NON_RETRYABLE.contains(&err) {
         return compensate_unknown(ctx, step, warrant, err).await;
     }
     Err(err)
+}
+
+pub(super) fn committed_write(err: &ActivityExecutionError) -> Option<CommittedWrite> {
+    let Some(IncomingError::Application(failure)) = err.reason() else {
+        return None;
+    };
+    failure.details().ok().flatten()
+}
+
+pub(super) const COMPENSATION_SCHEDULE_TO_CLOSE: Duration = Duration::from_secs(120);
+const COMPENSATION_ATTEMPTS: u32 = 5;
+
+pub(super) fn compensation_options(run: &FlowRunInput) -> ActivityOptions {
+    let start_to_close = run.timeout().min(COMPENSATION_SCHEDULE_TO_CLOSE);
+    ActivityOptions::with_close_timeouts(ActivityCloseTimeouts::ScheduleAndStartToClose {
+        schedule_to_close: COMPENSATION_SCHEDULE_TO_CLOSE,
+        start_to_close,
+    })
+    .retry_policy(
+        RetryPolicy::builder()
+            .maximum_attempts(COMPENSATION_ATTEMPTS)
+            .build(),
+    )
+    .cancellation_token(WorkflowCancellationToken::new())
+    .build()
+}
+
+pub(super) fn compensation_order(mut warrants: Vec<Warrant>) -> Vec<Warrant> {
+    warrants.sort_by(|left, right| left.action_id.cmp(&right.action_id));
+    warrants
 }
 
 pub(super) async fn compensate_unknown<T>(
@@ -480,17 +752,40 @@ pub(super) async fn compensate_unknown<T>(
     err: &'static str,
 ) -> StepResult<T> {
     let compensation = CompleteAction::new(warrant, "unknown", Some(err));
-    let options = ActivityOptions::with_start_to_close_timeout(step.run.timeout())
-        .retry_policy(RetryPolicy::builder().maximum_attempts(5).build())
-        .cancellation_token(WorkflowCancellationToken::new())
-        .build();
     let sealed = ctx
-        .execute_activity(FlowActivities::complete_action, compensation, options)
+        .execute_activity(
+            FlowActivities::complete_action,
+            compensation,
+            compensation_options(step.run),
+        )
         .await
         .map_err(|_| "LEDGER_COMPLETION_UNCONFIRMED")?;
-    let code = sealed.error_code(err);
-    step.receipt_id = Some(sealed.receipt_id);
-    Err(code)
+    let terminal = sealed.mutated() && ctx.patched(GOVERNED_TERMINAL_V1_PATCH);
+    Err(step.reconciled(sealed, err, terminal))
+}
+
+pub(super) async fn compensate_all(
+    ctx: &WorkflowContext<impl State>,
+    step: &mut Step<'_>,
+    warrants: Vec<Warrant>,
+    cause: &'static str,
+) -> &'static str {
+    let mut action_ids = Vec::with_capacity(warrants.len());
+    let mut scheduled = Vec::with_capacity(warrants.len());
+    for warrant in compensation_order(warrants) {
+        action_ids.push(warrant.action_id.clone());
+        scheduled.push(ctx.execute_activity(
+            FlowActivities::complete_action,
+            CompleteAction::new(warrant, "unknown", Some(cause)),
+            compensation_options(step.run),
+        ));
+    }
+    let results = join_all(scheduled).await;
+    let sealed = action_ids
+        .into_iter()
+        .zip(results.into_iter().map(Result::ok))
+        .collect();
+    step.settle(sealed, cause)
 }
 
 pub(super) fn idempotency_key(node: &NodeSpec, data: &Value) -> StepResult<Option<String>> {
@@ -732,12 +1027,12 @@ pub(super) async fn invoke(
             debug_assert!(fallback_remote);
             ctx.execute_activity(FlowActivities::invoke_tool, call, opts)
                 .await
-                .map_err(|e| step.activity_error(e))?
+                .map_err(|e| step.activity_error(ctx, e))?
         }
     } else {
         ctx.execute_activity(FlowActivities::invoke_tool, call, opts)
             .await
-            .map_err(|e| step.activity_error(e))?
+            .map_err(|e| step.activity_error(ctx, e))?
     };
     Ok(Output::out(value))
 }

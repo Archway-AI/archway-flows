@@ -1,19 +1,11 @@
-import {
-  importN8nWorkflow,
-  isN8nWorkflowDocument,
-  scanRawSecrets,
-  validateFlowDefinition,
-  type N8nImportResult,
-} from '@archwayai/flows-config';
+import { isN8nWorkflowDocument, scanRawSecrets, validateFlowDefinition } from '@archwayai/flows-config';
 import { ensureBrowserBuffer } from './browser-shims/ensure-buffer';
 import { validateStudioUiMetadata } from './graph';
-import type { StudioDataSource, StudioFlow } from './types';
+import { MAX_IMPORT_FILE_BYTES, previewStudioImport, utf8ByteLength, type StudioFlowImportSuccessOrBlocked } from './import-flow';
+import { hasForbiddenKeys } from './trigger-tester';
+import type { StudioFlow } from './types';
 
 ensureBrowserBuffer();
-
-export function isNameTaken(reason: unknown): boolean {
-  return reason instanceof Error && (reason as { status?: number }).status === 409;
-}
 
 /** A new automation with one empty step. The choice is a trigger type, or `webhook:<provider>`. */
 export function blankAutomation(name: string, address: string, choice: string): StudioFlow {
@@ -39,24 +31,39 @@ export function blankAutomation(name: string, address: string, choice: string): 
 }
 
 export type ImportPreview =
-  | { kind: 'n8n'; result: N8nImportResult }
+  | StudioFlowImportSuccessOrBlocked
   | { kind: 'native'; definition: StudioFlow }
   /** `message` is for anyone. `detail` is what a developer needs to fix the file. */
   | { kind: 'error'; message: string; detail?: string };
 
-const NOT_AN_EXPORT = 'This is not an export from n8n or an Archway automation file.';
+export const TOO_LARGE = 'This file is larger than 1 MB.';
+const NOT_AN_EXPORT = 'This is not an export from n8n or Shopify Flow, or an Archway automation file.';
+
+/** An export from another tool, read with the same checks as the import window. */
+function readExport(tab: 'n8n' | 'shopify', rawText: string, slug: string): ImportPreview {
+  const preview = previewStudioImport({ tab, rawText, ...(slug ? { slug } : {}) });
+  if (preview.kind === 'flow') {
+    if (preview.sourceName) return preview;
+    const [first] = preview.errors;
+    if (first?.code === 'INVALID_SLUG') return { kind: 'error', message: 'This address name cannot be used.', detail: first.message };
+    return { kind: 'error', message: NOT_AN_EXPORT, detail: first?.message };
+  }
+  return { kind: 'error', message: NOT_AN_EXPORT };
+}
 
 export function readImport(text: string, address: string): ImportPreview | null {
   if (!text.trim()) return null;
   const slug = address.trim();
+  if (utf8ByteLength(text) > MAX_IMPORT_FILE_BYTES) return { kind: 'error', message: TOO_LARGE };
   try {
     const parsed: unknown = JSON.parse(text);
-    if (isN8nWorkflowDocument(parsed)) {
-      return { kind: 'n8n', result: importN8nWorkflow(parsed, slug ? { slug } : {}) };
-    }
+    if (isN8nWorkflowDocument(parsed)) return readExport('n8n', text, slug);
     const file = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
     if (file?.schema !== 'archway.flows.definition.v1') {
-      return { kind: 'error', message: NOT_AN_EXPORT, detail: 'Expected an n8n workflow export or an archway.flows.definition.v1 document.' };
+      return file ? readExport('shopify', text, slug) : { kind: 'error', message: NOT_AN_EXPORT };
+    }
+    if (hasForbiddenKeys(parsed)) {
+      return { kind: 'error', message: 'This file cannot be used.', detail: 'It contains a forbidden property key.' };
     }
     if (
       typeof file.slug !== 'string' ||
@@ -87,25 +94,4 @@ export function readImport(text: string, address: string): ImportPreview | null 
   } catch (reason) {
     return { kind: 'error', message: NOT_AN_EXPORT, detail: reason instanceof Error ? reason.message : undefined };
   }
-}
-
-/** Saves an imported automation. Without a chosen address name it takes the next free one. */
-export async function saveImported(source: StudioDataSource, imported: StudioFlow, address: string): Promise<StudioFlow> {
-  const candidate = structuredClone(imported);
-  if (!source.createNewFlow) return source.saveDraft(candidate);
-  if (address.trim()) return source.createNewFlow({ ...candidate, slug: address.trim() });
-  const taken = new Set((await source.listFlowSummaries()).map(flow => flow.slug));
-  let suffix = 1;
-  let slug = candidate.slug;
-  const next = () => `${candidate.slug.slice(0, 56)}-${++suffix}`;
-  while (taken.has(slug)) slug = next();
-  for (let attempt = 0; attempt < 10; attempt++) {
-    try {
-      return await source.createNewFlow({ ...structuredClone(candidate), slug });
-    } catch (reason) {
-      if (!isNameTaken(reason)) throw reason;
-      slug = next();
-    }
-  }
-  throw new Error('No free address name was found. Choose one under For developers.');
 }

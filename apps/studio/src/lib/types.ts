@@ -177,11 +177,16 @@ export interface StudioBlobUploadResult {
   readonly bytes: number;
   readonly storageKey: string;
 }
+export interface StudioSimulateOptions {
+  readonly triggerPayload?: Record<string, unknown>;
+}
 export interface StudioDataSource {
   listFlowSummaries(): Promise<StudioFlowSummary[]>;
   listFlows(): Promise<StudioFlow[]>;
   getFlow(slug: string): Promise<StudioFlow>;
+  getServerPinData?(slug: string): Promise<Record<string, unknown>>;
   getLoadedVersionId?(slug: string): string | undefined;
+  getLoadedVersionPinData?(slug: string): Record<string, unknown> | undefined;
   createNewFlow?(flow: StudioFlow): Promise<StudioFlow>;
   saveDraft(flow: StudioFlow): Promise<StudioFlow>;
   saveDraftWithVersion?(flow: StudioFlow): Promise<{ flow: StudioFlow; versionId?: string }>;
@@ -195,7 +200,7 @@ export interface StudioDataSource {
   getRunSteps(id: string): Promise<StudioRunStep[]>;
   subscribeRunStream?(id: string, handlers: StudioRunStreamHandlers): () => void;
   replayRun(id: string, fromNodeId: string, overridePolicy?: boolean): Promise<unknown>;
-  simulateFlow(slug: string): Promise<StudioRun>;
+  simulateFlow(slug: string, options?: StudioSimulateOptions): Promise<StudioRun>;
   testStep?(
     slug: string,
     nodeId: string,

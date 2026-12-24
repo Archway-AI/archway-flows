@@ -4,19 +4,21 @@ import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogT
 import { FileUp, LayoutTemplate, Plus } from 'lucide-react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { useMemo, useState, type ReactNode } from 'react';
+import { useMemo, useRef, useState, type ReactNode } from 'react';
 import { WEBHOOK_PROVIDERS } from '@archwayai/flows-config';
 import { problemText, startsWhen } from '../../lib/automations';
-import { blankAutomation, isNameTaken, readImport, saveImported, type ImportPreview } from '../../lib/new-automation';
+import { commitImportedStudioFlow, MAX_IMPORT_FILE_BYTES } from '../../lib/import-flow';
+import { blankAutomation, readImport, TOO_LARGE, type ImportPreview } from '../../lib/new-automation';
+import { isSlugConflictError } from '../../lib/overview';
 import { listAllStudioTemplates } from '../../lib/standalone-catalog';
-import type { StudioDataSource, StudioFlow } from '../../lib/types';
+import type { StudioDataSource } from '../../lib/types';
 
 export type NewStep = 'choose' | 'empty' | 'import';
 
 const HEADINGS: Record<NewStep, readonly [title: string, line: string]> = {
   choose: ['New automation', 'Choose how to start.'],
   empty: ['Start empty', 'Give it a name and choose what starts it.'],
-  import: ['Import from n8n or a file', 'Paste or upload an n8n export or an Archway file. Saved passwords are left out.'],
+  import: ['Import from n8n or a file', 'Paste or upload an export from n8n or Shopify Flow, or an Archway file. Saved passwords are left out.'],
 };
 
 const TRIGGER_CHOICES = [
@@ -67,7 +69,7 @@ function StartEmpty({ dataSource, onBack }: { dataSource: StudioDataSource; onBa
       router.push(`/flows/${encodeURIComponent(saved.slug)}?mode=edit`);
     } catch (reason) {
       setProblem(
-        !isNameTaken(reason)
+        !isSlugConflictError(reason)
           ? problemText(reason, 'The automation could not be created.')
           : address.trim()
             ? `The address name "${draft.slug}" is already used.`
@@ -116,12 +118,8 @@ const counted = (count: number, one: string, many: string) => `${count} ${count 
 
 /** What the file holds, in words, with what a developer needs under one heading. */
 export function ImportSummary({ preview, children }: { preview: ImportPreview | null; children?: ReactNode }) {
-  const report = preview?.kind === 'n8n' ? preview.result.report : null;
-  const errors = report?.validation.findings.filter(finding => finding.severity === 'error') ?? [];
-  const refused = preview?.kind === 'n8n' && !preview.result.ok;
-  const notes = report
-    ? [...(refused ? errors.map(finding => ({ code: finding.rule, message: finding.message })) : []), ...report.warnings]
-    : [];
+  const report = preview?.kind === 'flow' ? preview : null;
+  const notes = report ? [...report.errors, ...report.warnings] : [];
   const detail = preview?.kind === 'error' ? preview.detail : undefined;
   return (
     <>
@@ -138,7 +136,7 @@ export function ImportSummary({ preview, children }: { preview: ImportPreview | 
       {report && (
         <div className="studio-auto-summary">
           <p>
-            <strong>{report.sourceName}</strong> from n8n
+            <strong>{report.sourceName}</strong> from {report.source === 'n8n' ? 'n8n' : 'Shopify Flow'}
           </p>
           <ul>
             <li>{counted(report.mappedNodes, 'step', 'steps')} brought over</li>
@@ -147,9 +145,9 @@ export function ImportSummary({ preview, children }: { preview: ImportPreview | 
             {report.strippedCredentials > 0 && <li>{counted(report.strippedCredentials, 'saved password', 'saved passwords')} left out</li>}
             {report.warnings.length > 0 && <li>{counted(report.warnings.length, 'thing', 'things')} to check after import</li>}
           </ul>
-          {refused && (
+          {!report.ok && (
             <p className="studio-auto-problem" role="alert">
-              {counted(errors.length, 'problem stops', 'problems stop')} this from being saved.
+              {counted(report.errors.length, 'problem stops', 'problems stop')} this from being saved.
             </p>
           )}
         </div>
@@ -173,30 +171,25 @@ export function ImportSummary({ preview, children }: { preview: ImportPreview | 
   );
 }
 
-function ImportFile({ dataSource, onBack }: { dataSource: StudioDataSource; onBack: () => void }) {
+function ImportFile({ dataSource, onBack, onOpenApi }: { dataSource: StudioDataSource; onBack: () => void; onOpenApi: () => void }) {
   const router = useRouter();
   const [text, setText] = useState('');
   const [address, setAddress] = useState('');
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState('');
   const preview = useMemo(() => readImport(text, address), [text, address]);
-  const definition =
-    preview?.kind === 'native'
-      ? preview.definition
-      : preview?.kind === 'n8n' && preview.result.ok
-        ? (preview.result.definition as unknown as StudioFlow)
-        : null;
+  const definition = preview && preview.kind !== 'error' ? preview.definition : null;
 
   async function save() {
     if (busy || !definition) return;
     setBusy(true);
     setProblem('');
     try {
-      const saved = await saveImported(dataSource, definition, address);
+      const saved = await commitImportedStudioFlow(dataSource, definition, address);
       router.push(`/flows/${encodeURIComponent(saved.slug)}?mode=edit`);
     } catch (reason) {
       setProblem(
-        isNameTaken(reason) && address.trim()
+        isSlugConflictError(reason) && address.trim()
           ? `The address name "${address.trim()}" is already used.`
           : problemText(reason, 'The automation could not be imported.'),
       );
@@ -214,7 +207,10 @@ function ImportFile({ dataSource, onBack }: { dataSource: StudioDataSource; onBa
           onChange={event => {
             const file = event.target.files?.[0];
             event.target.value = '';
-            if (file) void file.text().then(setText, () => setProblem('The file could not be read.'));
+            if (!file) return;
+            setProblem(file.size > MAX_IMPORT_FILE_BYTES ? TOO_LARGE : '');
+            if (file.size > MAX_IMPORT_FILE_BYTES) return;
+            void file.text().then(setText, () => setProblem('The file could not be read.'));
           }}
         />
       </label>
@@ -224,6 +220,7 @@ function ImportFile({ dataSource, onBack }: { dataSource: StudioDataSource; onBa
       </label>
       <ImportSummary preview={preview}>
         <AddressField value={address} onChange={setAddress} />
+        <Button onClick={onOpenApi}>Make app steps from an OpenAPI file</Button>
       </ImportSummary>
       {problem && (
         <p className="studio-auto-problem" role="alert">
@@ -257,22 +254,31 @@ function Choice({ icon, title, line }: { icon: ReactNode; title: string; line: s
 export function NewAutomationDialog({
   step,
   onStep,
+  onOpenApi,
   dataSource,
 }: {
   step: NewStep;
   onStep: (step: NewStep | null) => void;
+  onOpenApi: () => void;
   dataSource: StudioDataSource;
 }) {
   const [title, line] = HEADINGS[step];
+  const openApiNext = useRef(false);
   // The dialog has no trigger of its own, so it remembers where focus was.
   const [opener] = useState(() => document.activeElement as HTMLElement | null);
   const back = () => onStep('choose');
+  // The import window opens after this one has closed, so each puts focus back where it was.
+  const toOpenApi = () => {
+    openApiNext.current = true;
+    onStep(null);
+  };
   return (
     <Dialog open onOpenChange={open => !open && onStep(null)}>
       <DialogContent
         onCloseAutoFocus={event => {
           event.preventDefault();
           opener?.focus();
+          if (openApiNext.current) onOpenApi();
         }}
         className="max-h-[calc(100dvh-1.5rem)] w-[calc(100%-1.5rem)] overflow-y-auto max-sm:p-4 max-sm:[&>button]:top-2 max-sm:[&>button]:right-2 max-sm:[&>button]:flex max-sm:[&>button]:size-11 max-sm:[&>button]:items-center max-sm:[&>button]:justify-center">
         {/* The dialog renders outside the page, so it needs the page's style scope again. */}
@@ -283,7 +289,7 @@ export function NewAutomationDialog({
               <DialogDescription>{line}</DialogDescription>
             </DialogHeader>
             {step === 'empty' && <StartEmpty dataSource={dataSource} onBack={back} />}
-            {step === 'import' && <ImportFile dataSource={dataSource} onBack={back} />}
+            {step === 'import' && <ImportFile dataSource={dataSource} onBack={back} onOpenApi={toOpenApi} />}
             {step === 'choose' && (
               <div className="studio-auto-choices">
                 <button type="button" onClick={() => onStep('empty')}>
@@ -297,7 +303,7 @@ export function NewAutomationDialog({
                   />
                 </Link>
                 <button type="button" onClick={() => onStep('import')}>
-                  <Choice icon={<FileUp size={16} />} title="Import from n8n or a file" line="Paste or upload an n8n export or an Archway file." />
+                  <Choice icon={<FileUp size={16} />} title="Import from n8n or a file" line="Paste or upload an export from n8n or Shopify Flow, or an Archway file." />
                 </button>
               </div>
             )}

@@ -9,6 +9,7 @@ import { useFlowsPageHeader } from '../../components/FlowsAppFrame';
 import { FilterPills, ListToolbar, SearchField, ServiceIcon } from '../../components/list-parts';
 import { appName, purposeName } from '../../lib/app-names';
 import { problemText } from '../../lib/automations';
+import { createTemplateCopy } from '../../lib/overview';
 import { listAllStudioTemplates } from '../../lib/standalone-catalog';
 import { getStudioDataSource } from '../../lib/studio-data-source';
 import { useCanCreate, ViewOnlyNote } from './automation-access';
@@ -41,11 +42,9 @@ export function TemplateRows({
     try {
       const dataSource = getStudioDataSource(apiEnabled);
       if (!dataSource.createFlowFromTemplate) throw new Error('Templates cannot be used here.');
-      const taken = new Set((await dataSource.listFlowSummaries()).map(flow => flow.slug));
-      let suffix = 2;
-      let copySlug = `${slug.slice(0, 55)}-copy`;
-      while (taken.has(copySlug)) copySlug = `${slug.slice(0, 52)}-copy-${suffix++}`;
-      const flow = await dataSource.createFlowFromTemplate(slug, copySlug, `${title} copy`);
+      const createFrom = dataSource.createFlowFromTemplate;
+      const taken = (await dataSource.listFlowSummaries()).map(flow => flow.slug);
+      const flow = await createTemplateCopy(slug, taken, copySlug => createFrom(slug, copySlug, `${title} copy`));
       router.push(`/flows/${encodeURIComponent(flow.slug)}?mode=edit`);
     } catch (reason) {
       setProblem({ slug, message: problemText(reason, 'The automation could not be created.') });

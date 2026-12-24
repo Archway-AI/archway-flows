@@ -541,3 +541,180 @@ export function evaluateKernelFilter(raw: unknown, context: unknown): boolean {
 
   return run(raw as Record<string, unknown>, context);
 }
+
+interface RuntimeIdentityEval {
+  readonly value: unknown;
+  readonly hasDynamic: boolean;
+  readonly allDynamicResolved: boolean;
+  readonly hasLocalLoop: boolean;
+  readonly usedSyntheticStub: boolean;
+}
+
+function valueHasRuntimeIdentity(value: unknown): boolean {
+  if (value === null || value === undefined) return false;
+  if (typeof value === 'string') return value.trim().length > 0;
+  if (typeof value === 'number' || typeof value === 'boolean') return true;
+  if (Array.isArray(value)) return value.length > 0;
+  if (isObjectRecord(value)) return Object.keys(value).length > 0;
+  return false;
+}
+
+function evalTermRuntimeIdentity(
+  term: Term,
+  context: unknown,
+  syntheticStepIds?: ReadonlySet<string>,
+): RuntimeIdentityEval | null {
+  switch (term.kind) {
+    case 'literal':
+      return {
+        value: term.value,
+        hasDynamic: false,
+        allDynamicResolved: true,
+        hasLocalLoop: false,
+        usedSyntheticStub: false,
+      };
+    case 'path': {
+      const value = kernelLookup(context, term.segments);
+      const root = term.segments[0];
+      const stepId = root === 'steps' && typeof term.segments[1] === 'string' ? term.segments[1] : null;
+      const isSyntheticStub =
+        (value === undefined || value === null) &&
+        stepId !== null &&
+        term.segments[2] === 'output' &&
+        Boolean(syntheticStepIds?.has(stepId));
+      const effectiveValue = isSyntheticStub ? `__dry_run_${stepId}__` : value;
+      const valOk = valueHasRuntimeIdentity(effectiveValue);
+      const isDynamic = root === 'trigger' || root === 'loop' || root === 'steps';
+      const isLoop = root === 'loop';
+      return {
+        value: effectiveValue,
+        hasDynamic: isDynamic,
+        allDynamicResolved: !isDynamic || valOk,
+        hasLocalLoop: isLoop && valOk,
+        usedSyntheticStub: isSyntheticStub,
+      };
+    }
+    case 'coalesce': {
+      for (const arg of term.args) {
+        const branch = evalTermRuntimeIdentity(arg, context, syntheticStepIds);
+        if (!branch) return null;
+        if (branch.value !== null && branch.value !== undefined) return branch;
+      }
+      return {
+        value: null,
+        hasDynamic: true,
+        allDynamicResolved: false,
+        hasLocalLoop: false,
+        usedSyntheticStub: false,
+      };
+    }
+    case 'concat': {
+      let out = '';
+      let outBytes = 0;
+      const encoder = new TextEncoder();
+      let hasDynamic = false;
+      let allDynamicResolved = true;
+      let hasLocalLoop = false;
+      let usedSyntheticStub = false;
+      for (const arg of term.args) {
+        const part = evalTermRuntimeIdentity(arg, context, syntheticStepIds);
+        if (!part) return null;
+        let piece: string;
+        try {
+          piece = kernelStringify(part.value);
+        } catch {
+          return null;
+        }
+        const pieceBytes = encoder.encode(piece).byteLength;
+        if (pieceBytes > KERNEL_CANONICAL_MAX_BYTES - outBytes) return null;
+        out += piece;
+        outBytes += pieceBytes;
+        hasDynamic = hasDynamic || part.hasDynamic;
+        allDynamicResolved = allDynamicResolved && part.allDynamicResolved;
+        hasLocalLoop = hasLocalLoop || part.hasLocalLoop;
+        usedSyntheticStub = usedSyntheticStub || part.usedSyntheticStub;
+      }
+      return { value: out, hasDynamic, allDynamicResolved, hasLocalLoop, usedSyntheticStub };
+    }
+    case 'unary': {
+      const child = evalTermRuntimeIdentity(term.arg, context, syntheticStepIds);
+      if (!child) return null;
+      let value: unknown;
+      try {
+        switch (term.fn) {
+          case 'str':
+            value = kernelStringify(child.value);
+            break;
+          case 'lower':
+            if (typeof child.value !== 'string') return null;
+            value = child.value.toLowerCase();
+            break;
+          case 'upper':
+            if (typeof child.value !== 'string') return null;
+            value = child.value.toUpperCase();
+            break;
+          case 'len':
+            if (typeof child.value === 'string') value = [...child.value].length;
+            else if (Array.isArray(child.value)) value = child.value.length;
+            else if (isObjectRecord(child.value)) value = Object.keys(child.value).length;
+            else return null;
+            break;
+          case 'int':
+            if (typeof child.value === 'number' && Number.isInteger(child.value)) {
+              value = child.value;
+            } else if (typeof child.value === 'string' && /^-?\d+$/.test(child.value.trim())) {
+              const parsed = Number(child.value.trim());
+              if (!Number.isSafeInteger(parsed)) return null;
+              value = parsed;
+            } else {
+              return null;
+            }
+            break;
+        }
+      } catch {
+        return null;
+      }
+      if (term.fn === 'len' || term.fn === 'int') {
+        return {
+          value,
+          hasDynamic: false,
+          allDynamicResolved: true,
+          hasLocalLoop: false,
+          usedSyntheticStub: false,
+        };
+      }
+      const keepsIdentity = valueHasRuntimeIdentity(value);
+      return {
+        value,
+        hasDynamic: child.hasDynamic,
+        allDynamicResolved: child.allDynamicResolved && (!child.hasDynamic || keepsIdentity),
+        hasLocalLoop: child.hasLocalLoop && keepsIdentity,
+        usedSyntheticStub: child.usedSyntheticStub,
+      };
+    }
+  }
+}
+
+export function hasResolvedDynamicIdentity(
+  source: string,
+  context: unknown,
+  inLocalLoop = false,
+  syntheticStepIds?: ReadonlySet<string>,
+  requireSyntheticStub = false,
+): boolean {
+  let parsed: ParsedKernelExpr;
+  try {
+    parsed = parseKernelExpr(source);
+  } catch {
+    return false;
+  }
+  const identity = evalTermRuntimeIdentity(parsed.root, context, syntheticStepIds);
+  if (!identity) return false;
+  if (!identity.hasDynamic || !identity.allDynamicResolved) return false;
+  if (inLocalLoop && !identity.hasLocalLoop) return false;
+  if (requireSyntheticStub) {
+    if (!identity.usedSyntheticStub) return false;
+    if (typeof identity.value !== 'string' || identity.value.trim().length === 0) return false;
+  }
+  return true;
+}

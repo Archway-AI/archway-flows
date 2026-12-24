@@ -270,6 +270,8 @@ export function buildFlowsLlmsTxt(baseUrl: string): string {
     '- n8n Workflow Import: call MCP tool archway_flows_import_n8n (or CLI `archway-flows import-n8n <workflow.json>`) to convert an n8n export into a strictly validated archway.flows.definition.v1 draft without writing to the database.',
     `- Live Connect Discovery & Webhook Packs: GET ${origin}/v1/connect/tools and GET ${origin}/v1/webhook-providers.`,
     `- Content-Addressed Blobs & Runs: POST ${origin}/v1/blobs, GET ${origin}/v1/blobs/:digest, GET ${origin}/v1/runs.`,
+    `- Agent Handoffs: POST ${origin}/v1/agent-handoffs (or MCP tool archway_flows_handoff) starts a published flow with a signed archway.flows.agent-handoff.v1 envelope; reuse idempotencyKey to dedupe retries.`,
+    `- Shopify Recipes: GET ${origin}/v1/recipes/shopify lists curated one-click Shopify recipes with per-org install state, and POST ${origin}/v1/recipes/shopify/{slug}/install installs one as an idempotent draft flow (Bearer auth, or the signed shopify-flows-bridge-v1 x-archway-* headers from the Archway Shopify app).`,
     '',
     '## Safety Invariants',
     '- Store third-party credentials in Archway Connect or env: references; never embed raw secrets in flow definitions, pinData, or tool arguments.',
@@ -310,6 +312,12 @@ export function buildFlowsOpenApiSpec(baseUrl: string): Record<string, unknown> 
           type: 'http',
           scheme: 'bearer',
           bearerFormat: 'Archway Console OIDC JWT or Standalone Bearer Token',
+        },
+        shopifyBridgeSignature: {
+          type: 'apiKey',
+          in: 'header',
+          name: 'x-archway-signature',
+          description: 'shopify-flows-bridge-v1: v2=<hex HMAC-SHA256> over context, method, pathname, x-archway-shop, x-archway-shop-id, x-archway-timestamp, x-archway-nonce and the raw body joined by newlines.',
         },
       },
     },
@@ -378,12 +386,13 @@ export function buildFlowsOpenApiSpec(baseUrl: string): Record<string, unknown> 
           tags: ['Flows'],
           security: bearerSecurity,
           summary: 'Create a new flow',
-          requestBody: jsonBody('Flow metadata', {
+          requestBody: jsonBody('Flow metadata and optional initial draft definition', {
             type: 'object',
             properties: {
               slug: { type: 'string' },
               title: { type: 'string' },
               description: { type: 'string' },
+              definition: { type: 'object' },
             },
             required: ['slug', 'title'],
           }),
@@ -435,6 +444,25 @@ export function buildFlowsOpenApiSpec(baseUrl: string): Record<string, unknown> 
           responses: okJson('Dry-run simulation trace'),
         },
       },
+      '/v1/flows/{slug}/shadow-replay': {
+        post: {
+          tags: ['Flows'],
+          security: bearerSecurity,
+          summary: 'Shadow-replay recent runs against a candidate definition with zero external writes and no stale historical read pins',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: jsonBody('Shadow replay request', {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              definition: { type: 'object' },
+              versionId: { type: 'string' },
+              limit: { type: 'integer', minimum: 1, maximum: 20 },
+              runIds: { type: 'array', minItems: 1, maxItems: 20, items: { type: 'string' } },
+            },
+          }, false),
+          responses: okJson('Per-run route, status and predicted side-effect diff with inconclusive run markers'),
+        },
+      },
       '/v1/flows/{slug}/publish': {
         post: {
           tags: ['Flows'],
@@ -468,6 +496,154 @@ export function buildFlowsOpenApiSpec(baseUrl: string): Record<string, unknown> 
           summary: 'Fetch status and metadata for a specific run',
           parameters: [{ name: 'runId', in: 'path', required: true, schema: { type: 'string' } }],
           responses: okJson('Run details'),
+        },
+      },
+      '/v1/runs/{runId}/bundle': {
+        get: {
+          tags: ['Runs'],
+          security: bearerSecurity,
+          summary: 'Export a verifiable provenance bundle for a run',
+          parameters: [{ name: 'runId', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: {
+            ...okJson('Provenance bundle'),
+            '409': {
+              description: 'Embedded child runs cannot be exported',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+          },
+        },
+      },
+      '/v1/agent-handoffs': {
+        post: {
+          tags: ['Agents'],
+          security: bearerSecurity,
+          summary: 'Hand work to a published flow as a signed agent handoff envelope and start it durably',
+          requestBody: jsonBody('Agent handoff request', {
+            type: 'object',
+            additionalProperties: false,
+            required: ['targetFlowSlug', 'senderAgent', 'correlationId', 'input'],
+            properties: {
+              targetFlowSlug: { type: 'string', pattern: '^[a-z][a-z0-9-]{1,62}$' },
+              senderAgent: { type: 'string', pattern: '^[a-z0-9][a-z0-9_.-]{1,62}$' },
+              responderAgent: { type: 'string', pattern: '^[a-z0-9][a-z0-9_.-]{1,62}$' },
+              correlationId: { type: 'string', pattern: '^[a-z0-9][a-z0-9_.-]{1,62}$' },
+              input: { type: 'object' },
+              expectedOutputSchema: { type: 'object' },
+              replyChannel: {
+                type: 'object',
+                additionalProperties: false,
+                required: ['kind'],
+                properties: {
+                  kind: { type: 'string', enum: ['flow_event', 'signed_webhook'] },
+                  eventName: { type: 'string' },
+                  url: { type: 'string' },
+                },
+              },
+              ttlSeconds: { type: 'integer', minimum: 30, maximum: 86400 },
+              idempotencyKey: { type: 'string', pattern: '^[A-Za-z0-9_.:-]{1,128}$' },
+            },
+          }),
+          responses: {
+            '200': {
+              description: 'Idempotent replay of an earlier handoff',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+            '201': {
+              description: 'Signed handoff envelope and the started run',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+            '503': {
+              description: 'Handoff signing is not configured',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+          },
+        },
+      },
+      '/v1/recipes/shopify': {
+        get: {
+          tags: ['Recipes'],
+          security: [...bearerSecurity, { shopifyBridgeSignature: [] }],
+          summary: 'List curated one-click Shopify recipes with install state for the caller organization',
+          responses: {
+            ...okJson('Recipe catalog with installed, installedFlowSlug, installedStatus and studioPath per recipe'),
+            '401': {
+              description: 'Missing or invalid Bearer token or bridge signature, or a replayed bridge nonce',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+            '403': {
+              description: 'Caller lacks read access or the Shopify store is not linked to an organization',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+            '429': {
+              description: 'Rate limit exceeded',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+            '503': {
+              description: 'Signed Shopify bridge requests are not configured',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+          },
+        },
+      },
+      '/v1/recipes/shopify/{slug}/install': {
+        post: {
+          tags: ['Recipes'],
+          security: [...bearerSecurity, { shopifyBridgeSignature: [] }],
+          summary: 'Install a curated Shopify recipe as an idempotent draft flow (idempotent per organization and recipe slug)',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{0,62}$' } }],
+          requestBody: jsonBody('Recipe install request; shopDomain, shopId and enabledModules are required for signed bridge calls. idempotencyKey is validated and recorded in audit metadata; installs deduplicate per organization and recipe slug.', {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              shopDomain: { type: 'string', maxLength: 255 },
+              shopId: { type: 'string', maxLength: 255 },
+              enabledModules: { type: 'array', maxItems: 20, items: { type: 'string', pattern: '^[a-z0-9_-]{1,64}$' } },
+              connectProfileSlug: { type: 'string', pattern: '^[a-z][a-z0-9_-]{1,62}$' },
+              idempotencyKey: { type: 'string', pattern: '^[A-Za-z0-9:._-]{1,256}$' },
+            },
+          }, false),
+          responses: {
+            '200': {
+              description: 'The recipe flow is already installed',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+            '201': {
+              description: 'The recipe flow was installed as a draft',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+            '400': {
+              description: 'Invalid JSON, invalid install fields, or shop header/body mismatch',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+            '401': {
+              description: 'Missing or invalid Bearer token or bridge signature, or a replayed bridge nonce',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+            '403': {
+              description: 'Caller lacks author access or the Shopify store is not linked to an organization',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+            '404': {
+              description: 'Unknown recipe slug',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+            '413': {
+              description: 'Install request body exceeds 64 KiB',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+            '422': {
+              description: 'The shop has not enabled every module the recipe requires',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+            '429': {
+              description: 'Rate limit exceeded',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+            '503': {
+              description: 'Signed Shopify bridge requests are not configured',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+          },
         },
       },
       '/v1/blobs': {

@@ -3,8 +3,10 @@
 import { Badge, Button, EmptyState } from '@archwayai/ui/ui';
 import { Search, TriangleAlert, Workflow, Zap } from 'lucide-react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { useCallback, useMemo, useState } from 'react';
 import { useFlowsPageHeader } from '../../components/FlowsAppFrame';
+import { ImportFlowModal } from '../../components/ImportFlowModal';
 import { FilterPills, ListToolbar, SearchField, ServiceIcon, StatusMark } from '../../components/list-parts';
 import { FLOW_STATES, flowState, loadAutomations, startsWhen } from '../../lib/automations';
 import { runState, whenText } from '../../lib/run-words';
@@ -220,6 +222,8 @@ export function AutomationsPage({ apiEnabled = false }: { apiEnabled?: boolean }
   const dataSource = useMemo(() => getStudioDataSource(apiEnabled), [apiEnabled]);
   const [resource, retry] = useResource(useCallback(() => loadAutomations(dataSource), [dataSource]));
   const [step, setStep] = useState<NewStep | null>(null);
+  const [openApi, setOpenApi] = useState(false);
+  const router = useRouter();
   useFlowsPageHeader(
     useMemo(
       () => (canCreate ? { actions: { primary: { label: 'New automation', onSelect: () => setStep('choose') } } } : null),
@@ -248,7 +252,16 @@ export function AutomationsPage({ apiEnabled = false }: { apiEnabled?: boolean }
         ) : (
           <NoAutomations apiEnabled={apiEnabled} canCreate={canCreate} onStart={setStep} />
         ))}
-      {step && canCreate && <NewAutomationDialog step={step} onStep={setStep} dataSource={dataSource} />}
+      {step && canCreate && (
+        <NewAutomationDialog step={step} onStep={setStep} onOpenApi={() => setOpenApi(true)} dataSource={dataSource} />
+      )}
+      <ImportFlowModal
+        open={openApi}
+        initialTab="openapi"
+        dataSource={dataSource}
+        onClose={() => setOpenApi(false)}
+        onImportedFlow={saved => router.push(`/flows/${encodeURIComponent(saved.slug)}?mode=edit`)}
+      />
     </div>
   );
 }

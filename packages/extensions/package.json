@@ -18,6 +18,10 @@
     "./console-auth": {
       "types": "./dist/console-auth.d.ts",
       "import": "./dist/console-auth.js"
+    },
+    "./agent-coordination": {
+      "types": "./dist/agent-coordination.d.ts",
+      "import": "./dist/agent-coordination.js"
     }
   },
   "scripts": {
