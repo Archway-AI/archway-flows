@@ -25,12 +25,14 @@ export interface PublicFormMeta {
   description?: string;
   submitLabel: string;
   fields: PublicFormField[];
+  requiresSignature?: boolean;
 }
 
 export interface PublicChatMeta {
   title: string;
   brand?: PublicBrand;
   welcomeMessage: string;
+  requiresSignature?: boolean;
 }
 
 export type FormValues = Record<string, string | boolean>;
@@ -39,6 +41,8 @@ export const UNAVAILABLE_MESSAGE = 'This form is unavailable or has expired.';
 export const CHAT_UNAVAILABLE_MESSAGE = 'This chat is unavailable or has expired.';
 export const SUCCESS_MESSAGE = 'Thank you. Your response has been received.';
 export const CHAT_ACCEPTED_MESSAGE = 'Message received.';
+export const FORM_SIGNATURE_REQUIRED_MESSAGE = 'This form requires signed API submission and cannot be submitted from a browser.';
+export const CHAT_SIGNATURE_REQUIRED_MESSAGE = 'This chat requires signed API submission and cannot be used from a browser.';
 export const CHAT_PLACEHOLDER = 'Type your message';
 export const FORM_FIELD_TYPES: readonly FormFieldType[] = ['string', 'number', 'integer', 'boolean', 'email', 'select', 'textarea'];
 export const TOKEN_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
@@ -119,6 +123,7 @@ export function normalizeFormMeta(raw: unknown): PublicFormMeta | null {
     fields,
     ...(description ? { description } : {}),
     ...(brand ? { brand } : {}),
+    ...(raw.requiresSignature === true ? { requiresSignature: true } : {}),
   };
 }
 
@@ -129,6 +134,7 @@ export function normalizeChatMeta(raw: unknown): PublicChatMeta | null {
     title: text(raw.title, 200) ?? 'Chat',
     welcomeMessage: text(raw.welcomeMessage, 1000) ?? 'Hi! How can I help?',
     ...(brand ? { brand } : {}),
+    ...(raw.requiresSignature === true ? { requiresSignature: true } : {}),
   };
 }
 
@@ -141,7 +147,10 @@ export function initialFormValues(fields: readonly PublicFormField[]): FormValue
 export function validateFormValues(fields: readonly PublicFormField[], values: FormValues): Record<string, string> {
   const errors: Record<string, string> = {};
   for (const field of fields) {
-    if (field.type === 'boolean') continue;
+    if (field.type === 'boolean') {
+      if (field.required && values[field.name] !== true) errors[field.name] = `${field.label} is required.`;
+      continue;
+    }
     const raw = values[field.name];
     const value = typeof raw === 'string' ? raw.trim() : '';
     if (value === '') {

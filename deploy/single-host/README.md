@@ -99,6 +99,22 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now flows-api.service flows-worker@1.service flows-studio.service flows-backup.timer
 ```
 
+## Hosting Forms and Chat Publicly
+
+Customers can open hosted forms and chats without signing in. Only these Studio paths are safe to serve without auth:
+
+- `/forms/*`
+- `/chat/*`
+- `/api/public/*`
+
+When you expose them through a reverse proxy:
+
+- Keep reverse-proxy auth or Console sign-in on `/api/flows/*`, `/settings`, and every editor and run route (`/`, `/flows/*`, `/runs/*`, `/templates/*`, `/app-steps/*`, `/extensions/*`). Route only the three public paths around that auth.
+- Tell Studio where the real client IP comes from, so per-visitor rate limits cannot be spoofed. Set one of these in `studio.env`:
+  - `ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER`: a single header your edge always overwrites. Allowed values are `cf-connecting-ip`, `do-connecting-ip`, `true-client-ip`, and `x-real-ip`. Studio reads only that header.
+  - `ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS`: the number of trusted proxies that append to `X-Forwarded-For` (default `1`). Studio counts that many entries from the right and ignores anything the caller put further left. It also ignores `X-Real-IP`.
+- Studio forwards only the resolved client IP to the API. Requests with no trusted IP share one `direct` rate-limit bucket.
+
 ## Scaling Workers on One Host
 
 Start additional worker instances with `systemctl enable --now flows-worker@{1..4}` (valid range: `1..=64`). Instance `i` binds its internal HTTP bridge to `127.0.0.1:$((7233 + i))` and shares `/var/lib/archway-flows/blobs` (`2770 flows-worker:flows-blobs`, writable by `flows-api` and `flows-worker`, mounted read-only by `flows-backup`). Point `ARCHWAY_FLOWS_BRIDGE_URL` to `http://127.0.0.1:7234` or a local upstream load balancer across active instances.

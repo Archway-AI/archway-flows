@@ -67,7 +67,7 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
     if (!editor) return;
     setSaving(true);
     const existing = bindings.find(b => b.profileSlug === editor.draft.profileSlug);
-    const outcome = await saveBindingFlow(api, editor.draft, existing?.enabled ?? true);
+    const outcome = await saveBindingFlow(api, editor.draft, existing?.enabled ?? true, editor.mode === 'add' ? bindings : undefined);
     setSaving(false);
     if (outcome.ok) {
       setBindings(current => upsertBinding(current, outcome.binding));
@@ -211,8 +211,8 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
             <h3 className="w5b-card-title">{editor.mode === 'add' ? 'Add binding' : 'Edit binding'}</h3>
             <div className="w5b-field">
               <label htmlFor="w5b-binding-slug">Profile slug</label>
-              <input id="w5b-binding-slug" className="w5b-input" value={editor.draft.profileSlug} disabled={editor.mode === 'edit'} onChange={event => setDraft({ profileSlug: event.target.value })} aria-invalid={Boolean(editorErrors.profileSlug)} />
-              {editorErrors.profileSlug && <p className="w5b-error" role="alert">{editorErrors.profileSlug}</p>}
+              <input id="w5b-binding-slug" className="w5b-input" value={editor.draft.profileSlug} disabled={editor.mode === 'edit'} onChange={event => setDraft({ profileSlug: event.target.value })} aria-invalid={Boolean(editorErrors.profileSlug)} aria-describedby={editorErrors.profileSlug ? 'w5b-binding-slug-error' : undefined} />
+              {editorErrors.profileSlug && <p id="w5b-binding-slug-error" className="w5b-error" role="alert">{editorErrors.profileSlug}</p>}
             </div>
             <div className="w5b-field">
               <label htmlFor="w5b-binding-name">Display name</label>

@@ -1,4 +1,4 @@
-import { validateBindingDraft, type BindingDraft, type BindingTestResult, type ConnectBinding } from './connect-bindings';
+import { DUPLICATE_SLUG_MESSAGE, hasDuplicateSlug, validateBindingDraft, type BindingDraft, type BindingTestResult, type ConnectBinding } from './connect-bindings';
 import { buildSubmission, validateFormValues, type FormValues, type PublicFormField } from './wave5b-forms';
 import { Wave5bApiError, type Wave5bClient } from './wave5b-api';
 
@@ -28,7 +28,9 @@ export async function saveBindingFlow(
   client: Pick<Wave5bClient, 'putBinding'>,
   draft: BindingDraft,
   enabled: boolean,
+  addingTo?: readonly ConnectBinding[],
 ): Promise<BindingSaveOutcome> {
+  if (addingTo && hasDuplicateSlug(addingTo, draft.profileSlug)) return { ok: false, errors: { profileSlug: DUPLICATE_SLUG_MESSAGE } };
   const errors = validateBindingDraft(draft);
   if (Object.keys(errors).length > 0) return { ok: false, errors };
   try {

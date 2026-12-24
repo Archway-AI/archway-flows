@@ -11,7 +11,8 @@ import {
   projectSubmitRequest,
   projectSubmitResponse,
   readBoundedBytes,
-  validatedClientIp,
+  trustedClientIp,
+  trustedProxyConfig,
 } from '../../../../../lib/public-proxy';
 import { CSRF_COOKIE, CSRF_TOKEN_PATTERN, TOKEN_PATTERN, readCookie } from '../../../../../lib/wave5b-forms';
 
@@ -58,7 +59,8 @@ async function handle(request: NextRequest, context: { params: Promise<{ kind: s
   const upstreamSegment = isPost ? route?.post : route?.get;
   if (!route || !upstreamSegment || !TOKEN_PATTERN.test(token)) return unavailable();
 
-  const address = clientAddress(request.headers);
+  const proxyConfig = trustedProxyConfig();
+  const address = clientAddress(request.headers, proxyConfig);
   const limited = [
     (isPost ? WRITE_IP_LIMITER : READ_IP_LIMITER).check(address),
     (isPost ? WRITE_LIMITER : READ_LIMITER).check(`${address}:${token}`),
@@ -96,7 +98,7 @@ async function handle(request: NextRequest, context: { params: Promise<{ kind: s
     body = projected.body;
   }
 
-  const forwardedIp = validatedClientIp(request.headers);
+  const forwardedIp = trustedClientIp(request.headers, proxyConfig);
   const target = `${base.origin}${base.pathname.replace(/\/+$/, '')}/v1/ingress/${upstreamSegment}/${encodeURIComponent(token)}`;
   try {
     const upstream = await fetch(target, {

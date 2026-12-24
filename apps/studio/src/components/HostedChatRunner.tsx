@@ -5,6 +5,7 @@ import { createWave5bClient, Wave5bApiError, type PublicLoad } from '../lib/wave
 import {
   CHAT_ACCEPTED_MESSAGE,
   CHAT_PLACEHOLDER,
+  CHAT_SIGNATURE_REQUIRED_MESSAGE,
   CHAT_UNAVAILABLE_MESSAGE,
   createAttemptTracker,
   ensureCsrfToken,
@@ -124,6 +125,18 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
   }
 
   const meta = load.meta;
+  if (meta.requiresSignature) {
+    return (
+      <main className="w5b-public">
+        <section className="w5b-card w5b-center">
+          <PublicBrandHeader brand={meta.brand} />
+          <h1 className="w5b-title">{meta.title}</h1>
+          <p role="alert">{CHAT_SIGNATURE_REQUIRED_MESSAGE}</p>
+        </section>
+      </main>
+    );
+  }
+  const speakerName = meta.brand?.name ?? 'Assistant';
 
   const send = async (): Promise<void> => {
     const text = draft.trim();
@@ -161,6 +174,7 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
         <h1 className="w5b-title">{meta.title}</h1>
         <div className="w5b-chat-log" role="log" aria-live="polite">
           <div className="w5b-bubble w5b-bubble-assistant">
+            <span className="studio-sr-only">{speakerName}: </span>
             <PlainText source={meta.welcomeMessage} />
           </div>
           {messages.map(message => (
@@ -168,6 +182,7 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
               key={message.id}
               className={`w5b-bubble ${message.role === 'user' ? 'w5b-bubble-user' : 'w5b-bubble-assistant'}${message.failed ? ' w5b-bubble-error' : ''}`}
             >
+              <span className="studio-sr-only">{message.role === 'user' ? 'You: ' : `${speakerName}: `}</span>
               {message.role === 'user' ? <PlainText source={message.text} /> : <SafeMarkdown source={message.text} />}
             </div>
           ))}

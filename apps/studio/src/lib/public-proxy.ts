@@ -53,14 +53,36 @@ export interface SlidingWindowLimiter {
 export function createSlidingWindowLimiter(options: { limit: number; windowMs: number; maxKeys?: number }): SlidingWindowLimiter {
   const hits = new Map<string, number[]>();
   const maxKeys = options.maxKeys ?? 10_000;
+  const sweepIntervalMs = Math.min(1000, options.windowMs);
+  let lastSweepMs = Number.NEGATIVE_INFINITY;
+  const liveCount = (stamps: readonly number[], cutoff: number): number => {
+    let count = 0;
+    for (let index = stamps.length - 1; index >= 0 && stamps[index]! > cutoff; index -= 1) count += 1;
+    return count;
+  };
+  const sweepExpired = (cutoff: number): void => {
+    for (const [existing, stamps] of hits) if (liveCount(stamps, cutoff) === 0) hits.delete(existing);
+  };
+  const evictOldestUnblocked = (cutoff: number): boolean => {
+    for (const [existing, stamps] of hits) {
+      if (liveCount(stamps, cutoff) < options.limit) {
+        hits.delete(existing);
+        return true;
+      }
+    }
+    return false;
+  };
   return {
     check(key, nowMs = Date.now()) {
       const cutoff = nowMs - options.windowMs;
       if (hits.size >= maxKeys && !hits.has(key)) {
-        for (const [existing, stamps] of hits) {
-          if ((stamps[stamps.length - 1] ?? 0) <= cutoff) hits.delete(existing);
+        if (nowMs - lastSweepMs >= sweepIntervalMs) {
+          lastSweepMs = nowMs;
+          sweepExpired(cutoff);
         }
-        if (hits.size >= maxKeys) hits.delete(hits.keys().next().value as string);
+        if (hits.size >= maxKeys && !evictOldestUnblocked(cutoff)) {
+          return { allowed: false, retryAfterSec: Math.max(1, Math.ceil(options.windowMs / 1000)) };
+        }
       }
       const recent = (hits.get(key) ?? []).filter(stamp => stamp > cutoff);
       if (recent.length >= options.limit) {
@@ -74,15 +96,44 @@ export function createSlidingWindowLimiter(options: { limit: number; windowMs: n
   };
 }
 
-export function validatedClientIp(headers: Headers): string | null {
-  const address = clientAddress(headers);
-  return isIP(address) === 0 ? null : address;
+export const TRUSTED_PROXY_HEADERS: readonly string[] = ['cf-connecting-ip', 'do-connecting-ip', 'true-client-ip', 'x-real-ip'];
+export const DIRECT_CLIENT = 'direct';
+
+export interface TrustedProxyConfig {
+  header?: string;
+  hops: number;
 }
 
-export function clientAddress(headers: Headers): string {
-  const real = headers.get('x-real-ip')?.trim();
-  const forwarded = headers.get('x-forwarded-for')?.split(',')[0]?.trim();
-  return (real || forwarded || 'unknown').slice(0, 64);
+export function trustedProxyConfig(env: Record<string, string | undefined> = process.env): TrustedProxyConfig {
+  const header = env.ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER?.trim().toLowerCase();
+  const rawHops = env.ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS?.trim() ?? '';
+  const parsedHops = /^\d{1,3}$/.test(rawHops) ? Number(rawHops) : 1;
+  return {
+    ...(header && TRUSTED_PROXY_HEADERS.includes(header) ? { header } : {}),
+    hops: parsedHops >= 1 ? parsedHops : 1,
+  };
+}
+
+export function normalizeIp(raw: string | null | undefined): string | null {
+  let candidate = raw?.trim() ?? '';
+  if (!candidate || candidate.length > 64) return null;
+  const bracketed = /^\[([^\]]+)\](?::\d{1,5})?$/.exec(candidate);
+  if (bracketed) candidate = bracketed[1]!;
+  else if (/^\d{1,3}(?:\.\d{1,3}){3}:\d{1,5}$/.test(candidate)) candidate = candidate.slice(0, candidate.lastIndexOf(':'));
+  candidate = candidate.toLowerCase();
+  return isIP(candidate) === 0 ? null : candidate;
+}
+
+export function trustedClientIp(headers: Headers, config: TrustedProxyConfig = trustedProxyConfig()): string | null {
+  if (config.header) return normalizeIp(headers.get(config.header));
+  const forwarded = headers.get('x-forwarded-for');
+  if (forwarded === null) return null;
+  const entries = forwarded.split(',').map(entry => entry.trim());
+  return normalizeIp(entries[Math.max(0, entries.length - config.hops)]);
+}
+
+export function clientAddress(headers: Headers, config: TrustedProxyConfig = trustedProxyConfig()): string {
+  return trustedClientIp(headers, config) ?? DIRECT_CLIENT;
 }
 
 export interface ProjectedField {
@@ -114,7 +165,7 @@ function projectFields(raw: Row): ProjectedField[] | null {
 
 const shortText = (value: unknown, max: number): string | undefined => (typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : undefined);
 
-export type MetadataProjection = { title: string; brandName?: string; brandLogoUrl?: string; description?: string; submitLabel?: string; welcomeMessage?: string; fields?: ProjectedField[]; hostable: true };
+export type MetadataProjection = { title: string; brandName?: string; brandLogoUrl?: string; description?: string; submitLabel?: string; welcomeMessage?: string; fields?: ProjectedField[]; requiresSignature?: true; hostable: true };
 
 export function projectMetadata(kind: 'form' | 'chat', raw: unknown): MetadataProjection | null {
   if (!isRow(raw) || raw.ok !== true || raw.kind !== kind || raw.authMode !== 'public_signed' || raw.active !== true) return null;
@@ -124,6 +175,7 @@ export function projectMetadata(kind: 'form' | 'chat', raw: unknown): MetadataPr
   const branding = {
     ...(brand?.name ? { brandName: brand.name } : {}),
     ...(brand?.logoUrl ? { brandLogoUrl: brand.logoUrl } : {}),
+    ...(raw.requiresSignature === true ? { requiresSignature: true as const } : {}),
   };
   if (kind === 'form') {
     const fields = projectFields(raw);

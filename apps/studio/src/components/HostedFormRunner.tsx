@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { createWave5bClient, type PublicLoad } from '../lib/wave5b-api';
 import { submitFormFlow } from '../lib/wave5b-controllers';
-import { SUCCESS_MESSAGE, UNAVAILABLE_MESSAGE, buildSubmission, createAttemptTracker, ensureCsrfToken, initialFormValues, type FormValues, type PublicFormField, type PublicFormMeta } from '../lib/wave5b-forms';
+import { FORM_SIGNATURE_REQUIRED_MESSAGE, SUCCESS_MESSAGE, UNAVAILABLE_MESSAGE, buildSubmission, createAttemptTracker, ensureCsrfToken, initialFormValues, type FormValues, type PublicFormField, type PublicFormMeta } from '../lib/wave5b-forms';
 import '../wave5b.css';
 import { PublicBrandHeader } from './PublicBrandHeader';
 
@@ -32,7 +32,8 @@ function FieldControl({
     id,
     name: field.name,
     disabled,
-    required: field.required && field.type !== 'boolean',
+    required: field.required,
+    'aria-required': field.required ? 'true' : undefined,
     'aria-invalid': error ? true : undefined,
     'aria-describedby': error ? `${id}-error` : undefined,
   } as const;
@@ -110,6 +111,11 @@ export function HostedFormRunner({ token, initialLoad, initialSubmitted, client 
   const [submitted, setSubmitted] = useState(initialSubmitted === true);
   const [failure, setFailure] = useState<string | null>(null);
   const attempts = useRef(createAttemptTracker());
+  const confirmationRef = useRef<HTMLHeadingElement | null>(null);
+
+  useEffect(() => {
+    if (submitted) confirmationRef.current?.focus();
+  }, [submitted]);
 
   useEffect(() => {
     if (initialLoad) return;
@@ -144,13 +150,13 @@ export function HostedFormRunner({ token, initialLoad, initialSubmitted, client 
   }
 
   const meta = load.meta;
-  if (submitted) {
+  if (meta.requiresSignature) {
     return (
       <main className="w5b-public">
-        <section className="w5b-card w5b-center" role="status">
+        <section className="w5b-card w5b-center">
           <PublicBrandHeader brand={meta.brand} />
-          <h1 className="w5b-title">Response received</h1>
-          <p>{SUCCESS_MESSAGE}</p>
+          <h1 className="w5b-title">{meta.title}</h1>
+          <p role="alert">{FORM_SIGNATURE_REQUIRED_MESSAGE}</p>
         </section>
       </main>
     );
@@ -174,36 +180,49 @@ export function HostedFormRunner({ token, initialLoad, initialSubmitted, client 
 
   return (
     <main className="w5b-public">
-      <form className="w5b-card" noValidate onSubmit={event => void onSubmit(event)} aria-busy={submitting}>
-        <PublicBrandHeader brand={meta.brand} />
-        <h1 className="w5b-title">{meta.title}</h1>
-        {meta.description && <p className="w5b-muted">{meta.description}</p>}
-        {meta.fields.map(field => (
-          <FieldControl
-            key={field.name}
-            field={field}
-            value={values[field.name] ?? (field.type === 'boolean' ? false : '')}
-            error={errors[field.name]}
-            disabled={submitting}
-            onChange={next => {
-              setValues(current => ({ ...current, [field.name]: next }));
-              setErrors(current => {
-                if (!current[field.name]) return current;
-                const { [field.name]: _removed, ...rest } = current;
-                return rest;
-              });
-            }}
-          />
-        ))}
-        {failure && (
-          <p className="w5b-error" role="alert">
-            {failure}
-          </p>
+      <div role="status" aria-live="polite">
+        {submitted && (
+          <section className="w5b-card w5b-center">
+            <PublicBrandHeader brand={meta.brand} />
+            <h1 className="w5b-title" tabIndex={-1} ref={confirmationRef}>
+              Response received
+            </h1>
+            <p>{SUCCESS_MESSAGE}</p>
+          </section>
         )}
-        <button type="submit" className="w5b-button w5b-button-customer" disabled={submitting}>
-          {submitting ? 'Submitting' : meta.submitLabel}
-        </button>
-      </form>
+      </div>
+      {!submitted && (
+        <form className="w5b-card" noValidate onSubmit={event => void onSubmit(event)} aria-busy={submitting}>
+          <PublicBrandHeader brand={meta.brand} />
+          <h1 className="w5b-title">{meta.title}</h1>
+          {meta.description && <p className="w5b-muted">{meta.description}</p>}
+          {meta.fields.map(field => (
+            <FieldControl
+              key={field.name}
+              field={field}
+              value={values[field.name] ?? (field.type === 'boolean' ? false : '')}
+              error={errors[field.name]}
+              disabled={submitting}
+              onChange={next => {
+                setValues(current => ({ ...current, [field.name]: next }));
+                setErrors(current => {
+                  if (!current[field.name]) return current;
+                  const { [field.name]: _removed, ...rest } = current;
+                  return rest;
+                });
+              }}
+            />
+          ))}
+          {failure && (
+            <p className="w5b-error" role="alert">
+              {failure}
+            </p>
+          )}
+          <button type="submit" className="w5b-button w5b-button-customer" disabled={submitting}>
+            {submitting ? 'Submitting' : meta.submitLabel}
+          </button>
+        </form>
+        )}
     </main>
   );
 }

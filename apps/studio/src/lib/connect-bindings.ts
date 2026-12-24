@@ -101,6 +101,13 @@ export function validateBindingDraft(draft: BindingDraft): Record<string, string
   return errors;
 }
 
+export const DUPLICATE_SLUG_MESSAGE = 'A connection with that slug already exists. Edit the existing connection instead.';
+
+export function hasDuplicateSlug(bindings: readonly Pick<ConnectBinding, 'profileSlug'>[], profileSlug: string): boolean {
+  const normalized = profileSlug.trim().toLowerCase();
+  return normalized !== '' && bindings.some(binding => binding.profileSlug.trim().toLowerCase() === normalized);
+}
+
 export function sanitizeBindingMessage(message: string | undefined): string | undefined {
   if (!message) return undefined;
   const cleaned = message

@@ -95,11 +95,12 @@ describe('Wave 5B hosted form runner', () => {
 
   it('validates required and typed values client-side with the API rules', () => {
     const errors = validateFormValues(meta.fields, { name: ' ', email: 'nope', age: '1.5', score: 'abc', bio: '', plan: 'enterprise', agree: false });
-    expect(Object.keys(errors).sort()).toEqual(['age', 'email', 'name', 'plan', 'score']);
+    expect(Object.keys(errors).sort()).toEqual(['age', 'agree', 'email', 'name', 'plan', 'score']);
+    expect(errors.agree).toBe('Agree is required.');
     expect(validateFormValues(meta.fields, { name: 'Ada', email: 'ada@example.com', age: '9007199254740993', agree: true }).age).toBe('Enter a whole number');
     expect(validateFormValues(meta.fields, { name: 'Ada', email: 'a@b', agree: true }).email).toBeDefined();
     expect(validateFormValues(meta.fields, { name: 'x'.repeat(16385), email: 'ada@example.com', agree: true }).name).toContain('16384');
-    const clean = validateFormValues(meta.fields, { name: 'Ada', email: 'ada@example.com', age: '36', score: '-2.5e3', bio: '', plan: 'free', agree: false });
+    const clean = validateFormValues(meta.fields, { name: 'Ada', email: 'ada@example.com', age: '36', score: '-2.5e3', bio: '', plan: 'free', agree: true });
     expect(clean).toEqual({});
   });
 
@@ -150,7 +151,7 @@ describe('Wave 5B hosted form runner', () => {
       score: '2.5',
       bio: '',
       plan: 'free',
-      agree: false,
+      agree: true,
     }, 'sub-fixed-1');
     expect(valid).toEqual({ ok: true, duplicate: false });
     const call = api.calls[0]!;
@@ -158,7 +159,7 @@ describe('Wave 5B hosted form runner', () => {
     const body = call.body as { fields: Record<string, unknown>; submissionId: string };
     expect(Object.keys(body).sort()).toEqual(['fields', 'submissionId']);
     expect(body.submissionId).toBe('sub-fixed-1');
-    expect(body.fields).toEqual({ name: 'Ada', email: 'ada@example.com', age: 36, score: 2.5, plan: 'free', agree: false });
+    expect(body.fields).toEqual({ name: 'Ada', email: 'ada@example.com', age: 36, score: 2.5, plan: 'free', agree: true });
     expect(typeof body.fields.age).toBe('number');
     expect(typeof body.fields.agree).toBe('boolean');
   });
@@ -251,12 +252,12 @@ describe('Wave 5B public ingress proxy route', () => {
   const nextIp = (): string => `198.51.100.${(counter += 1)}`;
   const ctx = (kind: string, token: string) => ({ params: Promise.resolve({ kind, token }) });
   const get = (kind: string, token = 'tok_abcdefgh', ip = nextIp()) =>
-    publicGet(new NextRequest(`http://127.0.0.1:4102/api/public/${kind}/${token}`, { headers: { host: '127.0.0.1:4102', 'x-real-ip': ip } }), ctx(kind, token));
+    publicGet(new NextRequest(`http://127.0.0.1:4102/api/public/${kind}/${token}`, { headers: { host: '127.0.0.1:4102', 'x-forwarded-for': ip } }), ctx(kind, token));
   const post = (token: string, kind: string, payload: unknown = { fields: { a: 1 } }, headers: Record<string, string> = {}) =>
     publicPost(
       new NextRequest(`http://127.0.0.1:4102/api/public/${kind}/${token}`, {
         method: 'POST',
-        headers: { host: '127.0.0.1:4102', 'content-type': 'application/json', 'x-real-ip': nextIp(), ...headers },
+        headers: { host: '127.0.0.1:4102', 'content-type': 'application/json', 'x-forwarded-for': nextIp(), ...headers },
         body: typeof payload === 'string' ? payload : JSON.stringify(payload),
       }),
       ctx(kind, token),
