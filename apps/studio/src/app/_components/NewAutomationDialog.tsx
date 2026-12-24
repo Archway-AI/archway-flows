@@ -18,7 +18,7 @@ export type NewStep = 'choose' | 'empty' | 'import';
 const HEADINGS: Record<NewStep, readonly [title: string, line: string]> = {
   choose: ['New automation', 'Choose how to start.'],
   empty: ['Start empty', 'Give it a name and choose what starts it.'],
-  import: ['Import from n8n or a file', 'Paste or upload an export from n8n or Shopify Flow, or an Archway file. Saved passwords are left out.'],
+  import: ['Import from n8n or a file', 'Paste or upload an n8n export or an Archway file. Saved passwords are left out.'],
 };
 
 const TRIGGER_CHOICES = [
@@ -303,7 +303,7 @@ export function NewAutomationDialog({
                   />
                 </Link>
                 <button type="button" onClick={() => onStep('import')}>
-                  <Choice icon={<FileUp size={16} />} title="Import from n8n or a file" line="Paste or upload an export from n8n or Shopify Flow, or an Archway file." />
+                  <Choice icon={<FileUp size={16} />} title="Import from n8n or a file" line="Paste or upload an n8n export or an Archway file." />
                 </button>
               </div>
             )}

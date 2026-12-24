@@ -37,7 +37,9 @@ export type ImportPreview =
   | { kind: 'error'; message: string; detail?: string };
 
 export const TOO_LARGE = 'This file is larger than 1 MB.';
-const NOT_AN_EXPORT = 'This is not an export from n8n or Shopify Flow, or an Archway automation file.';
+const NOT_AN_EXPORT = 'This is not an export from n8n or an Archway automation file.';
+
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
 /** An export from another tool, read with the same checks as the import window. */
 function readExport(tab: 'n8n' | 'shopify', rawText: string, slug: string): ImportPreview {
@@ -57,8 +59,9 @@ export function readImport(text: string, address: string): ImportPreview | null 
   if (utf8ByteLength(text) > MAX_IMPORT_FILE_BYTES) return { kind: 'error', message: TOO_LARGE };
   try {
     const parsed: unknown = JSON.parse(text);
-    if (isN8nWorkflowDocument(parsed)) return readExport('n8n', text, slug);
-    const file = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+    const file = isObject(parsed) ? parsed : null;
+    // Steps under `nodes` are not enough. Only an n8n export says how they connect in an object.
+    if (isN8nWorkflowDocument(parsed) && isObject(file?.connections)) return readExport('n8n', text, slug);
     if (file?.schema !== 'archway.flows.definition.v1') {
       return file ? readExport('shopify', text, slug) : { kind: 'error', message: NOT_AN_EXPORT };
     }
