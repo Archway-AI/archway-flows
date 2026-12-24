@@ -6,6 +6,7 @@ import {
   buildInputSuggestions,
   filterInputSuggestions,
   formatReturnJson,
+  HIGHLIGHT_MAX_CHARS,
   insertAtSelection,
   runCodePreview,
   tokenizeCode,
@@ -14,7 +15,6 @@ import {
   type CodePreviewRunner,
   type InputSuggestion,
 } from '../lib/code-editor-utils';
-import type { UpstreamPath } from '../lib/upstream-schema';
 import '../wave5c.css';
 
 export interface CodeNodeEditorProps {
@@ -22,11 +22,12 @@ export interface CodeNodeEditorProps {
   language: CodeLanguage;
   onChange: (value: string) => void;
   onLanguageChange: (language: CodeLanguage) => void;
-  upstreamPaths?: readonly UpstreamPath[];
   previewInput?: unknown;
   runner?: CodePreviewRunner | null;
   label?: string;
 }
+
+const PREVIEW_LOG_LABEL = 'Preview log (not available in production runner)';
 
 const LANGUAGES: ReadonlyArray<{ id: CodeLanguage; label: string }> = [
   { id: 'javascript', label: 'JavaScript' },
@@ -52,10 +53,10 @@ export function HighlightedCode({ source }: { source: string }) {
 }
 
 export function CodePreviewOutput({ result }: { result: CodePreviewResult }) {
-  if (result.stage === 'strip') {
+  if (result.stage === 'compile') {
     return (
       <p className="w5c-code-error" role="alert">
-        TypeScript could not be converted at line {result.line}, column {result.column}: {result.error}
+        Code could not be compiled at line {result.line}, column {result.column}: {result.error}
       </p>
     );
   }
@@ -78,8 +79,14 @@ export function CodePreviewOutput({ result }: { result: CodePreviewResult }) {
           {result.error}
         </p>
       )}
+      {result.warnings.map(warning => (
+        <p key={warning} className="w5c-code-warning" role="status">
+          {warning}
+        </p>
+      ))}
       {result.logs.length > 0 && (
-        <ul className="w5c-code-logs" aria-label="Console output">
+        <ul className="w5c-code-logs" aria-label={PREVIEW_LOG_LABEL}>
+          <li className="w5c-code-log-heading">{PREVIEW_LOG_LABEL}</li>
           {result.logs.map((entry, index) => (
             <li key={index} className={`is-${entry.level}`}>
               <span className="w5c-code-log-level">{entry.level}</span>
@@ -103,7 +110,6 @@ export function CodeNodeEditor({
   language,
   onChange,
   onLanguageChange,
-  upstreamPaths = [],
   previewInput = {},
   runner,
   label = 'Code',
@@ -114,7 +120,8 @@ export function CodeNodeEditor({
   const [query, setQuery] = useState('');
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<CodePreviewResult | null>(null);
-  const suggestions = useMemo(() => buildInputSuggestions(upstreamPaths), [upstreamPaths]);
+  const suggestions = useMemo(() => buildInputSuggestions(previewInput), [previewInput]);
+  const highlighted = value.length <= HIGHLIGHT_MAX_CHARS;
   const visible = useMemo<InputSuggestion[]>(() => filterInputSuggestions(suggestions, query).slice(0, 60), [suggestions, query]);
 
   const insertSuggestion = (suggestion: InputSuggestion) => {
@@ -165,12 +172,14 @@ export function CodeNodeEditor({
         </button>
       </div>
       <div className="w5c-code-surface">
-        <pre ref={highlightRef} className="w5c-code-highlight mono" aria-hidden="true">
-          <HighlightedCode source={value} />
-        </pre>
+        {highlighted && (
+          <pre ref={highlightRef} className="w5c-code-highlight mono" aria-hidden="true">
+            <HighlightedCode source={value} />
+          </pre>
+        )}
         <textarea
           ref={textareaRef}
-          className="w5c-code-input mono"
+          className={`w5c-code-input mono${highlighted ? '' : ' is-plain'}`}
           aria-labelledby={`${baseId}-label`}
           spellCheck={false}
           autoCapitalize="off"
@@ -185,15 +194,15 @@ export function CodeNodeEditor({
         />
       </div>
       <details className="w5c-code-picker">
-        <summary>Upstream input fields ({suggestions.length})</summary>
+        <summary>Input fields ({suggestions.length})</summary>
         {suggestions.length === 0 ? (
-          <p className="studio-muted">Pin sample data on upstream nodes to see fields you can insert.</p>
+          <p className="studio-muted">Pin sample data upstream so this node's input has fields you can insert.</p>
         ) : (
           <>
             <input
               type="search"
               className="studio-input"
-              aria-label="Filter upstream fields"
+              aria-label="Filter input fields"
               placeholder="Filter fields"
               value={query}
               onChange={event => setQuery(event.target.value)}
@@ -204,8 +213,7 @@ export function CodeNodeEditor({
                   <button type="button" className="w5c-code-suggestion" onClick={() => insertSuggestion(item)}>
                     <code className="mono">{item.insertText}</code>
                     <span className="studio-muted">
-                      {item.source}
-                      {item.type ? ` · ${item.type}` : ''}
+                      {item.type ?? item.source}
                       {item.sample ? ` · ${item.sample}` : ''}
                     </span>
                   </button>

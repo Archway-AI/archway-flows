@@ -16,9 +16,11 @@ import {
   getDefaultWave5cClient,
   SHADOW_REPLAY_RUN_LIMIT,
   type ShadowReplayReport,
+  Wave5cApiError,
   type ShadowReplayRequest,
   type ShadowReplaySummary,
   type ShadowRunVerdict,
+  type Wave5cFinding,
 } from '../lib/wave5c-api';
 import { JsonTreeDiff } from './JsonTreeDiff';
 import '../wave5c.css';
@@ -27,15 +29,15 @@ export type ShadowGateState =
   | { readonly phase: 'idle' }
   | { readonly phase: 'running' }
   | { readonly phase: 'done'; readonly report: ShadowReplayReport }
-  | { readonly phase: 'failed'; readonly message: string };
+  | { readonly phase: 'failed'; readonly message: string; readonly code?: string; readonly findings?: readonly Wave5cFinding[] };
 
 export type ShadowGateOutcome = 'all_matched' | 'diverged' | 'inconclusive' | 'no_runs';
 
 export function resolveShadowGateOutcome(summary: ShadowReplaySummary): ShadowGateOutcome {
   if (summary.diverged + summary.errors > 0) return 'diverged';
   if (summary.total === 0) return 'no_runs';
-  if (summary.matched === summary.total) return 'all_matched';
-  return 'inconclusive';
+  if (summary.inconclusive > 0 || summary.matched !== summary.total) return 'inconclusive';
+  return 'all_matched';
 }
 
 type GatePhase = ShadowGateOutcome | 'idle' | 'running' | 'failed';
@@ -56,9 +58,10 @@ function describeOutcome(summary: ShadowReplaySummary): GateDescription {
       const counts = [
         summary.diverged > 0 ? `${summary.diverged} diverged` : '',
         summary.errors > 0 ? `${summary.errors} hit new errors` : '',
+        summary.inconclusive > 0 ? `${summary.inconclusive} inconclusive` : '',
       ]
         .filter(Boolean)
-        .join(' and ');
+        .join(', ');
       return {
         phase: outcome,
         tone: 'warning',
@@ -70,9 +73,10 @@ function describeOutcome(summary: ShadowReplaySummary): GateDescription {
     case 'inconclusive':
       return {
         phase: outcome,
-        tone: 'neutral',
-        message: `${summary.total - summary.matched} of ${runs} were inconclusive. Review the reasons before publishing.`,
-        publish: 'publish',
+        tone: 'warning',
+        message: `${summary.inconclusive || summary.total - summary.matched} of ${runs} were inconclusive, so the draft was not fully verified. Review the reasons before publishing.`,
+        publish: 'override',
+        acknowledgement: 'I reviewed the inconclusive runs and want to publish anyway',
       };
     case 'no_runs':
       return { phase: outcome, tone: 'neutral', message: 'No production runs to replay yet', publish: 'publish' };
@@ -106,6 +110,7 @@ const VERDICTS: Readonly<Record<ShadowRunVerdict, { readonly label: string; read
 };
 
 const SUMMARY_STATS: readonly { readonly key: keyof ShadowReplaySummary; readonly label: string }[] = [
+  { key: 'total', label: 'replayed' },
   { key: 'matched', label: 'matched' },
   { key: 'diverged', label: 'diverged' },
   { key: 'skippedWrites', label: 'Skipped writes' },
@@ -239,6 +244,20 @@ function ShadowReportView({
                     ))}
                   </ul>
                 )}
+                {(run.addedNodes.length > 0 || run.removedNodes.length > 0) && (
+                  <ul className="w5c-shadow-route-nodes" aria-label={`Route changes for ${run.runId}`}>
+                    {run.addedNodes.map(node => (
+                      <li key={`added-${node}`} className="w5c-shadow-route-added">
+                        <code className="mono">{`+ added ${node}`}</code>
+                      </li>
+                    ))}
+                    {run.removedNodes.map(node => (
+                      <li key={`removed-${node}`} className="w5c-shadow-route-removed">
+                        <code className="mono">{`- removed ${node}`}</code>
+                      </li>
+                    ))}
+                  </ul>
+                )}
                 {expanded && (
                   <div id={panelId} className="w5c-shadow-run-diff">
                     <JsonTreeDiff
@@ -368,7 +387,23 @@ export function ShadowGateView({
 
           {state.phase === 'failed' && (
             <div className="studio-error" role="alert">
-              {state.message}
+              <p>{state.message}</p>
+              {state.code && (
+                <p className="studio-muted">
+                  Error code: <code className="mono">{state.code}</code>
+                </p>
+              )}
+              {state.findings && state.findings.length > 0 && (
+                <ul className="w5c-shadow-findings" aria-label="Draft findings">
+                  {state.findings.map((finding, index) => (
+                    <li key={`${finding.rule}-${finding.path}-${index}`}>
+                      <strong>{finding.severity}</strong> <code className="mono">{finding.rule}</code>
+                      {finding.path && <span className="w5c-shadow-finding-path mono">{` ${finding.path}`}</span>}
+                      {`: ${finding.message}`}
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
           )}
 
@@ -500,6 +535,8 @@ export function PublishShadowGateModal({
       setState({
         phase: 'failed',
         message: reason instanceof Error && reason.message ? reason.message : 'The shadow test could not run. Try again.',
+        ...(reason instanceof Wave5cApiError && reason.code ? { code: reason.code } : {}),
+        ...(reason instanceof Wave5cApiError && reason.findings.length > 0 ? { findings: reason.findings } : {}),
       });
     }
   }

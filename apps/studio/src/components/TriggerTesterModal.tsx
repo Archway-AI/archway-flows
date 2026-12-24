@@ -38,8 +38,8 @@ const TRIGGER_MODES: readonly SyntheticTriggerMode[] = ['webhook', 'form', 'poll
 const TESTER_SOURCES: readonly TriggerTesterSource[] = ['manual', 'recent'];
 
 const SOURCE_LABELS: Readonly<Record<TriggerTesterSource, string>> = {
-  manual: 'Manual input',
-  recent: 'Load recent store or estate event',
+  manual: 'Sample / Manual',
+  recent: 'Recent events',
 };
 
 export type RecentEventsState =
@@ -215,9 +215,36 @@ export function TriggerTesterModal({
   const lockedRef = useRef(false);
   lockedRef.current = busy || pinning || submitting;
 
+  function loadRecent() {
+    const slug = flow.slug;
+    const seq = ++recentSeqRef.current;
+    setRecent({ slug, state: { phase: 'loading' } });
+    setRecentError('');
+    loadRecentEventsRef.current(slug).then(
+      result => {
+        if (seq === recentSeqRef.current) setRecent({ slug, state: toRecentEventsState(result) });
+      },
+      (reason: unknown) => {
+        if (seq !== recentSeqRef.current) return;
+        setRecent({
+          slug,
+          state: { phase: 'unavailable', reason: reason instanceof Error && reason.message ? reason.message : 'Recent events could not be loaded.' },
+        });
+      },
+    );
+  }
+
+  useEffect(() => {
+    if (!open || source !== 'recent') return;
+    if (recent.slug === flow.slug && recent.state.phase !== 'idle') return;
+    loadRecent();
+  }, [open, source, flow.slug]);
+
   useEffect(() => {
     if (!open) return;
     const pinned = flow.pinData?.[flow.trigger.id];
+    setSource(initialSource);
+    setRecentError('');
     setMode(resolveDefaultTriggerMode(flow.trigger));
     setWebhookDraft(createInitialWebhookDraft(flow.trigger, pinned));
     setFormDraft(createInitialFormDraft(flow.trigger, pinned));
@@ -274,6 +301,7 @@ export function TriggerTesterModal({
         bodyText: webhookDraft.bodyText,
         headers: webhookDraft.headers,
         deliveryId: webhookDraft.deliveryId,
+        eventType: webhookDraft.eventType,
       });
     }
     if (mode === 'form') {
@@ -319,8 +347,26 @@ export function TriggerTesterModal({
     }));
   }
 
+  function handleUseRecent(event: RecentTriggerEvent) {
+    const applied = applyRecentEventToDrafts(flow.trigger, event, mode);
+    if (!applied.ok) {
+      setRecentError(applied.error);
+      return;
+    }
+    const { patch } = applied;
+    setRecentError('');
+    setActionError('');
+    setPinNotice('');
+    setMode(patch.mode);
+    if (patch.webhook) setWebhookDraft(patch.webhook);
+    if (patch.form) setFormDraft(patch.form);
+    if (patch.poll) setPollDraft(patch.poll);
+    if (patch.manual) setManualDraft(patch.manual);
+    setSource('manual');
+  }
+
   async function handleRun() {
-    if (!buildResult.ok || busy || pinning || submittingRef.current) return;
+    if (!buildResult.ok || source !== 'manual' || busy || pinning || submittingRef.current) return;
     submittingRef.current = true;
     setSubmitting(true);
     setActionError('');
@@ -345,7 +391,7 @@ export function TriggerTesterModal({
   }
 
   async function handlePin() {
-    if (!buildResult.ok || !editable || !onPinFixture || pinning || busy || submittingRef.current) return;
+    if (!buildResult.ok || source !== 'manual' || !editable || !onPinFixture || pinning || busy || submittingRef.current) return;
     setActionError('');
     setPinNotice('');
     setPinning(true);
@@ -396,6 +442,36 @@ export function TriggerTesterModal({
           <div
             className="studio-segmented"
             role="tablist"
+            aria-label="Test input source"
+            onKeyDown={event => handleTablistKeyDown(event, TESTER_SOURCES, source, setSource)}
+          >
+            {TESTER_SOURCES.map(entry => (
+              <button
+                key={entry}
+                type="button"
+                role="tab"
+                id={`studio-trigger-source-${entry}`}
+                aria-controls="studio-trigger-source-panel"
+                aria-selected={source === entry}
+                tabIndex={source === entry ? 0 : -1}
+                className="studio-segment-btn"
+                onClick={() => setSource(entry)}
+              >
+                {SOURCE_LABELS[entry]}
+              </button>
+            ))}
+          </div>
+
+          {source === 'recent' && (
+            <div role="tabpanel" id="studio-trigger-source-panel" aria-labelledby="studio-trigger-source-recent">
+              <RecentEventsPanel state={recentState} error={recentError} onUse={handleUseRecent} onRefresh={loadRecent} />
+            </div>
+          )}
+
+          {source === 'manual' && (
+          <div
+            className="studio-segmented"
+            role="tablist"
             aria-label="Synthetic trigger mode"
             onKeyDown={event => handleTablistKeyDown(event, TRIGGER_MODES, mode, setMode)}
           >
@@ -416,6 +492,9 @@ export function TriggerTesterModal({
             ))}
           </div>
 
+          )}
+
+          {source === 'manual' && (
           <div
             role="tabpanel"
             id={`studio-trigger-panel-${mode}`}
@@ -424,6 +503,17 @@ export function TriggerTesterModal({
           >
             {mode === 'webhook' && (
               <>
+                <label className="studio-field">
+                  <span className="studio-field-label">Event type (optional)</span>
+                  <input
+                    className="studio-input mono"
+                    placeholder="orders/create"
+                    value={webhookDraft.eventType}
+                    onChange={event =>
+                      setWebhookDraft(prev => ({ ...prev, eventType: event.target.value }))
+                    }
+                  />
+                </label>
                 <label className="studio-field">
                   <span className="studio-field-label">Delivery ID (optional)</span>
                   <input
@@ -628,8 +718,9 @@ export function TriggerTesterModal({
               </label>
             )}
           </div>
+          )}
 
-          {!buildResult.ok && (
+          {source === 'manual' && !buildResult.ok && (
             <div className="studio-error" role="alert">
               <div className="studio-alert-head">
                 <AlertCircle size={15} aria-hidden="true" />
@@ -661,7 +752,7 @@ export function TriggerTesterModal({
               <button
                 type="button"
                 className="studio-button"
-                disabled={!editable || busy || pinning || submitting || !buildResult.ok}
+                disabled={!editable || busy || pinning || submitting || source !== 'manual' || !buildResult.ok}
                 title={!editable ? 'Switch to Edit mode to pin trigger fixtures' : undefined}
                 onClick={() => void handlePin()}
               >
@@ -672,7 +763,7 @@ export function TriggerTesterModal({
             <button
               type="button"
               className="studio-button studio-primary"
-              disabled={busy || pinning || submitting || !buildResult.ok}
+              disabled={busy || pinning || submitting || source !== 'manual' || !buildResult.ok}
               onClick={() => void handleRun()}
             >
               <Play size={14} aria-hidden="true" />

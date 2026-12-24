@@ -63,6 +63,42 @@
   color: var(--ds-warning);
 }
 
+.w5c-diff-count.is-not_compared,
+.w5c-diff-badge.is-not_compared {
+  border-color: var(--ds-line);
+  background-color: color-mix(in srgb, var(--ds-muted) 10%, transparent);
+  color: var(--ds-muted);
+}
+
+.w5c-shadow-findings {
+  display: grid;
+  gap: 0.25rem;
+  margin: 0.5rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.w5c-shadow-finding-path {
+  color: var(--ds-muted);
+}
+
+.w5c-shadow-route-nodes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.75rem;
+  margin: 0.25rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.w5c-shadow-route-added {
+  color: var(--ds-success);
+}
+
+.w5c-shadow-route-removed {
+  color: var(--ds-danger);
+}
+
 .w5c-diff-filter {
   display: inline-flex;
   align-items: center;

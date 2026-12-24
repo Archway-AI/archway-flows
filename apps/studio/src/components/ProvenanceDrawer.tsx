@@ -31,19 +31,9 @@ function signatureExplanation(view: ProvenanceView): string {
   return 'This bundle is unsigned. Integrity is covered by the digest chain only. The Flows API checked that chain at export; use the CLI command below to recheck it offline.';
 }
 
-function LedgerReceipt({ step }: { step: ProvenanceTimelineEntry }) {
-  if (step.receiptId) {
-    return <code className="mono">{step.receiptId}</code>;
-  }
-  if (step.actionId || step.receiptHash) {
-    return (
-      <span className="w5c-prov-receipt-parts">
-        {step.actionId && <code className="mono">{`action ${step.actionId}`}</code>}
-        {step.receiptHash && <code className="mono">{`hash ${step.receiptHash}`}</code>}
-      </span>
-    );
-  }
-  return <span className="studio-muted">No ledger receipt</span>;
+function ReceiptHash({ step }: { step: ProvenanceTimelineEntry }) {
+  if (step.receiptHash) return <code className="mono">{step.receiptHash}</code>;
+  return <span className="studio-muted">No receipt hash</span>;
 }
 
 function ProvenanceReady({
@@ -115,11 +105,19 @@ function ProvenanceReady({
                 </div>
                 <dl className="w5c-prov-step-facts">
                   <div>
-                    <dt>Action Ledger receipt</dt>
+                    <dt>Receipt hash</dt>
                     <dd>
-                      <LedgerReceipt step={step} />
+                      <ReceiptHash step={step} />
                     </dd>
                   </div>
+                  {step.actionId && (
+                    <div>
+                      <dt>Action ID</dt>
+                      <dd>
+                        <code className="mono">{step.actionId}</code>
+                      </dd>
+                    </div>
+                  )}
                   <div>
                     <dt>Output hash</dt>
                     <dd>

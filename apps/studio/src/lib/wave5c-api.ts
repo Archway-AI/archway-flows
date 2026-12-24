@@ -16,15 +16,57 @@ export const SHADOW_REPLAY_RUN_LIMIT = 20;
 export const RECENT_EVENTS_LIMIT = 20;
 export const PROVENANCE_SIGNING_KEY_ENV = 'ARCHWAY_FLOWS_PROVENANCE_SIGNING_KEY';
 
+export interface Wave5cFinding {
+  readonly rule: string;
+  readonly severity: string;
+  readonly path: string;
+  readonly message: string;
+}
+
 export class Wave5cApiError extends Error {
   constructor(
     message: string,
     public readonly status: number,
     public readonly code?: string,
+    public readonly findings: readonly Wave5cFinding[] = [],
   ) {
     super(message);
     this.name = 'Wave5cApiError';
   }
+}
+
+const ERROR_CODE_MESSAGES: Readonly<Record<string, string>> = {
+  invalid_definition: 'The draft is not a valid flow definition. Fix the findings below and run the shadow test again.',
+  raw_secrets_forbidden: 'The draft contains raw secrets. Move credentials to Archway Connect or Archway Console, then try again.',
+  invalid_version_id: 'The version to compare against is not valid.',
+  definition_and_version_conflict: 'Send either a draft definition or a version, not both.',
+  invalid_limit: 'The replay run limit is not valid.',
+  invalid_shadow_replay_request: 'The shadow replay request was not accepted.',
+  unknown_field: 'The shadow replay request included a field the server does not accept.',
+  shadow_replay_unsafe: 'The shadow replay was stopped because it could not guarantee zero external writes.',
+  forbidden: 'This action is not available for your account or this Studio deployment.',
+};
+
+export function describeWave5cErrorCode(code: string | undefined, status: number): string {
+  return (code && ERROR_CODE_MESSAGES[code]) || describeWave5cError(status);
+}
+
+function normalizeFindings(value: unknown): Wave5cFinding[] {
+  if (!Array.isArray(value)) return [];
+  const findings: Wave5cFinding[] = [];
+  for (const item of value) {
+    if (!isRow(item)) continue;
+    const message = str(item.message);
+    if (!message) continue;
+    findings.push({
+      rule: str(item.rule) ?? str(item.code) ?? 'finding',
+      severity: str(item.severity) ?? 'error',
+      path: str(item.path) ?? '',
+      message: message.slice(0, 300),
+    });
+    if (findings.length >= 20) break;
+  }
+  return findings;
 }
 
 export function describeWave5cError(status: number): string {
@@ -50,6 +92,8 @@ export interface ShadowRunResult {
   readonly startedAt?: string;
   readonly verdict: ShadowRunVerdict;
   readonly reasons: readonly string[];
+  readonly addedNodes: readonly string[];
+  readonly removedNodes: readonly string[];
   readonly skippedWrites: number;
   readonly baseline: Row;
   readonly candidate: Row;
@@ -84,19 +128,24 @@ function normalizeShadowRun(raw: Row): ShadowRunResult | null {
   const status = isRow(raw.statusDiff) ? raw.statusDiff : {};
   const candidateErrors = Array.isArray(status.candidateErrors) ? status.candidateErrors : [];
   const inconclusive = raw.inconclusive === true || route.routesMatch === null || route.routesMatch === undefined;
-  const verdict: ShadowRunVerdict = inconclusive
-    ? 'inconclusive'
-    : status.newError === true
+  const verdict: ShadowRunVerdict =
+    status.newError === true || status.candidateStatus === 'failed'
       ? 'error'
-      : route.routesMatch === false || status.resolvedError === true
+      : route.routesMatch === false
         ? 'diverged'
-        : 'matched';
+        : inconclusive
+          ? 'inconclusive'
+          : status.resolvedError === true
+            ? 'diverged'
+            : 'matched';
   const startedAt = str(raw.startedAt);
   const divergedAt = str(route.divergedAtNodeId);
   return {
     runId,
     ...(startedAt ? { startedAt } : {}),
     verdict,
+    addedNodes: strings(route.addedNodes),
+    removedNodes: strings(route.removedNodes),
     reasons: [
       ...strings(raw.inconclusiveReasons),
       ...(raw.triggerFilteredOut === true ? ['TRIGGER_FILTERED_OUT'] : []),
@@ -106,7 +155,6 @@ function normalizeShadowRun(raw: Row): ShadowRunResult | null {
     baseline: {
       status: str(status.historicalStatus) ?? 'unknown',
       route: strings(route.historicalNodes),
-      ...(str(raw.historicalVersionId) ? { versionId: raw.historicalVersionId } : {}),
       ...(raw.baselineOutput !== undefined ? { output: raw.baselineOutput } : {}),
     },
     candidate: {
@@ -119,15 +167,20 @@ function normalizeShadowRun(raw: Row): ShadowRunResult | null {
   };
 }
 
-export function summarizeShadowRuns(runs: readonly ShadowRunResult[]): ShadowReplaySummary {
+export function summarizeShadowRuns(runs: readonly ShadowRunResult[], server?: unknown): ShadowReplaySummary {
   const tally = (verdict: ShadowRunVerdict) => runs.filter(run => run.verdict === verdict).length;
+  const reported = isRow(server) ? server : {};
+  const pick = (key: string, fallback: number): number => {
+    const value = reported[key];
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
+  };
   return {
-    total: runs.length,
+    total: pick('totalReplayed', runs.length),
     matched: tally('matched'),
-    diverged: tally('diverged'),
-    skippedWrites: runs.reduce((sum, run) => sum + run.skippedWrites, 0),
-    inconclusive: tally('inconclusive'),
-    errors: tally('error'),
+    diverged: pick('divergedRoutes', tally('diverged')),
+    skippedWrites: pick('totalBlockedExternalWrites', runs.reduce((sum, run) => sum + run.skippedWrites, 0)),
+    inconclusive: pick('inconclusiveRuns', tally('inconclusive')),
+    errors: pick('newErrors', tally('error')),
   };
 }
 
@@ -144,7 +197,7 @@ export function normalizeShadowReplayResponse(raw: unknown, fallbackSlug = ''): 
   return {
     flowSlug: str(raw.flowSlug) ?? fallbackSlug,
     ...(candidateSource ? { candidateSource } : {}),
-    summary: summarizeShadowRuns(runs),
+    summary: summarizeShadowRuns(runs, raw.summary),
     runs,
   };
 }
@@ -162,7 +215,6 @@ export interface ProvenanceTimelineEntry {
   readonly status: string;
   readonly attempt: number;
   readonly outputSha256?: string;
-  readonly receiptId?: string;
   readonly receiptHash?: string;
   readonly actionId?: string;
   readonly warrantId?: string;
@@ -196,7 +248,7 @@ function normalizeSignature(raw: unknown): ProvenanceSignature | undefined {
 function normalizeTimelineEntry(raw: Row, index: number): ProvenanceTimelineEntry | null {
   const nodeId = str(raw.nodeId);
   if (!nodeId) return null;
-  const optional = (key: 'nodeType' | 'outputSha256' | 'receiptId' | 'receiptHash' | 'actionId' | 'warrantId' | 'chainHash') => {
+  const optional = (key: 'nodeType' | 'outputSha256' | 'receiptHash' | 'actionId' | 'warrantId' | 'chainHash') => {
     const value = str(raw[key]);
     return value ? { [key]: value } : {};
   };
@@ -207,7 +259,6 @@ function normalizeTimelineEntry(raw: Row, index: number): ProvenanceTimelineEntr
     attempt: count(raw.attempt) || 1,
     ...optional('nodeType'),
     ...optional('outputSha256'),
-    ...optional('receiptId'),
     ...optional('receiptHash'),
     ...optional('actionId'),
     ...optional('warrantId'),
@@ -283,6 +334,7 @@ export interface RecentTriggerEvent {
   readonly eventId: string;
   readonly receivedAt: string;
   readonly eventName?: string;
+  readonly topic?: string;
   readonly payload: Row;
   readonly matchedFilter?: boolean;
   readonly runId?: string;
@@ -313,10 +365,12 @@ export function normalizeRecentEvents(raw: unknown): RecentEventsResult {
     if (!eventId) continue;
     const eventName = str(item.eventName) ?? str(item.topic) ?? flowEventName;
     const runId = str(item.runId);
+    const topic = str(item.topic);
     events.push({
       eventId,
       receivedAt: str(item.receivedAt) ?? '',
       ...(eventName ? { eventName } : {}),
+      ...(topic ? { topic } : {}),
       payload: item.payload,
       ...(typeof item.matchedFilter === 'boolean' ? { matchedFilter: item.matchedFilter } : {}),
       ...(runId ? { runId } : {}),
@@ -366,7 +420,8 @@ export function createWave5cClient(options: Wave5cClientOptions = {}): Wave5cCli
     }
     if (!response.ok) {
       const code = isRow(parsed) ? str(parsed.error) ?? str(parsed.code) : undefined;
-      throw new Wave5cApiError(describeWave5cError(response.status), response.status, code);
+      const findings = isRow(parsed) ? normalizeFindings(parsed.findings) : [];
+      throw new Wave5cApiError(describeWave5cErrorCode(code, response.status), response.status, code, findings);
     }
     return parsed;
   }

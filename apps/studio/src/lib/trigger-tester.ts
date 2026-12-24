@@ -25,6 +25,7 @@ export interface WebhookTriggerDraft {
   readonly bodyText: string;
   readonly headers: readonly WebhookHeaderRow[];
   readonly deliveryId: string;
+  readonly eventType: string;
 }
 
 export interface FormTriggerDraft {
@@ -211,6 +212,7 @@ export function createInitialWebhookDraft(trigger: StudioNode, existingPin?: unk
     bodyText: JSON.stringify(bodyObj, null, 2),
     headers,
     deliveryId,
+    eventType: pinned && typeof pinned.eventType === 'string' ? pinned.eventType : '',
   };
 }
 
@@ -324,6 +326,7 @@ export function buildWebhookTriggerPayload(input: {
   bodyText: string;
   headers: readonly WebhookHeaderRow[];
   deliveryId?: string;
+  eventType?: string;
 }): SyntheticPayloadBuildResult {
   const parsed = parseJsonValue(input.bodyText, 'Webhook body');
   if (!parsed.ok) return parsed;
@@ -347,7 +350,7 @@ export function buildWebhookTriggerPayload(input: {
   const payload: Record<string, unknown> = providerId
     ? {
         provider: providerId,
-        eventType: providerMeta?.sampleEventType ?? 'webhook.event',
+        eventType: (input.eventType ?? '').trim() || providerMeta?.sampleEventType || 'webhook.event',
         ...(deliveryId ? { deliveryId } : {}),
         verified: true,
         receivedAt: new Date().toISOString(),
@@ -460,23 +463,59 @@ export interface RecentEventDraftPatch {
   readonly manual?: ManualTriggerDraft;
 }
 
-function recentEventAsPin(mode: SyntheticTriggerMode, payload: Record<string, unknown>): Record<string, unknown> {
-  if (mode === 'webhook' && payload.payload === undefined && payload.body === undefined) return { payload };
-  if (mode === 'form' && !isRecord(payload.fields)) return { fields: payload };
+export interface RecentEventInput {
+  readonly eventId: string;
+  readonly eventName?: string;
+  readonly topic?: string;
+  readonly receivedAt?: string;
+  readonly payload: Record<string, unknown>;
+}
+
+function recentEventEnvelope(event: RecentEventInput): Record<string, unknown> {
+  const topic = event.topic ?? event.eventName;
+  if (isRecord(event.payload.properties)) {
+    return {
+      ...event.payload,
+      event_id: event.payload.event_id ?? event.eventId,
+      ...(event.payload.eventName === undefined && event.eventName ? { eventName: event.eventName } : {}),
+      ...(event.payload.topic === undefined && topic ? { topic } : {}),
+    };
+  }
+  return {
+    event_id: event.eventId,
+    ...(event.eventName ? { eventName: event.eventName } : {}),
+    ...(topic ? { topic } : {}),
+    properties: event.payload,
+  };
+}
+
+function isWebhookEnvelope(payload: Record<string, unknown>): boolean {
+  return isRecord(payload.headers) && (payload.payload !== undefined || payload.body !== undefined);
+}
+
+function recentEventAsPin(trigger: StudioNode, mode: SyntheticTriggerMode, event: RecentEventInput): Record<string, unknown> {
+  const payload = event.payload;
+  if (mode === 'webhook') {
+    if (isWebhookEnvelope(payload)) return payload;
+    const eventType = event.topic ?? event.eventName;
+    return { payload, ...(eventType ? { eventType } : {}) };
+  }
+  if (mode === 'form') return isRecord(payload.fields) ? payload : { fields: payload };
+  if (mode === 'manual' && trigger.type === 'connections_event') return recentEventEnvelope(event);
   return payload;
 }
 
 export function applyRecentEventToDrafts(
   trigger: StudioNode,
-  payload: Record<string, unknown>,
+  event: RecentEventInput,
   currentMode: SyntheticTriggerMode,
 ):
   | { readonly ok: true; readonly patch: RecentEventDraftPatch }
   | { readonly ok: false; readonly error: string } {
-  const checked = validateSyntheticTriggerPayload(payload);
-  if (!checked.ok) return { ok: false, error: `This event was not loaded. ${checked.error}` };
   const mode = currentMode === 'manual' ? 'manual' : resolveDefaultTriggerMode(trigger);
-  const pin = recentEventAsPin(mode, payload);
+  const pin = recentEventAsPin(trigger, mode, event);
+  const checked = validateSyntheticTriggerPayload(pin);
+  if (!checked.ok) return { ok: false, error: `This event was not loaded. ${checked.error}` };
   if (mode === 'webhook') return { ok: true, patch: { mode, webhook: createInitialWebhookDraft(trigger, pin) } };
   if (mode === 'form') return { ok: true, patch: { mode, form: createInitialFormDraft(trigger, pin) } };
   if (mode === 'poll') return { ok: true, patch: { mode, poll: createInitialPollDraft(trigger, pin) } };

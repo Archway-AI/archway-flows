@@ -1,4 +1,4 @@
-export type JsonDiffKind = 'added' | 'removed' | 'changed' | 'unchanged';
+export type JsonDiffKind = 'added' | 'removed' | 'changed' | 'unchanged' | 'not_compared';
 export type JsonValueType = 'object' | 'array' | 'string' | 'number' | 'boolean' | 'null' | 'undefined';
 
 export interface JsonDiffNode {
@@ -18,6 +18,7 @@ export interface JsonDiffStats {
   removed: number;
   changed: number;
   unchanged: number;
+  not_compared: number;
 }
 
 export interface JsonDiffResult {
@@ -38,6 +39,7 @@ export const JSON_DIFF_LIMITS: JsonDiffLimits = Object.freeze({ maxDepth: 12, ma
 const HARD_LIMITS: JsonDiffLimits = Object.freeze({ maxDepth: 64, maxNodes: 20_000, maxStringChars: 10_000 });
 const EQUALITY_BUDGET = 250_000;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+export const MAX_DIFF_LABEL_CHARS = 120;
 const IDENTIFIER_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 
 type Container = Record<string, unknown> | readonly unknown[];
@@ -96,9 +98,14 @@ export function formatDiffValue(value: unknown, maxChars: number = JSON_DIFF_LIM
   }
 }
 
+export function clipDiffLabel(text: string, maxChars: number = MAX_DIFF_LABEL_CHARS): string {
+  return text.length > maxChars ? `${text.slice(0, maxChars)}…` : text;
+}
+
 function childPath(parent: string, key: string, isIndex: boolean): string {
   if (isIndex) return `${parent}[${key}]`;
-  return IDENTIFIER_RE.test(key) ? `${parent}.${key}` : `${parent}[${JSON.stringify(key)}]`;
+  const label = clipDiffLabel(key);
+  return IDENTIFIER_RE.test(label) ? `${parent}.${label}` : `${parent}[${JSON.stringify(label)}]`;
 }
 
 interface EqualityFrame {
@@ -155,12 +162,17 @@ function runFrames(stack: EqualityFrame[], seen: PairSeen, ctx: BuildContext): b
   return true;
 }
 
-function boundedEqual(before: unknown, after: unknown, ctx: BuildContext, startIndex = 0): boolean {
+function boundedEqual(before: unknown, after: unknown, ctx: BuildContext, startIndex = 0): boolean | null {
   const seen: PairSeen = new Map();
   const frame = openFrame(before, after, seen);
   if (typeof frame === 'boolean') return frame;
   frame.index = startIndex;
-  return runFrames([frame], seen, ctx);
+  const equal = runFrames([frame], seen, ctx);
+  return !equal && ctx.budget <= 0 ? null : equal;
+}
+
+function comparisonKind(equal: boolean | null): JsonDiffKind {
+  return equal === null ? 'not_compared' : equal ? 'unchanged' : 'changed';
 }
 
 interface BuildContext {
@@ -225,7 +237,7 @@ function build(key: string, path: string, before: Side, after: Side, depth: numb
   const presence: JsonDiffKind | null = !before.present ? 'added' : !after.present ? 'removed' : null;
   const containerType = presence === 'added' ? afterType : beforeType;
   const expandable = isContainerType(containerType) && (presence !== null || beforeType === afterType);
-  const base = { key, path, beforeType, afterType };
+  const base = { key: clipDiffLabel(key), path, beforeType, afterType };
   const maxChars = ctx.limits.maxStringChars;
 
   if (!expandable) {
@@ -243,7 +255,7 @@ function build(key: string, path: string, before: Side, after: Side, depth: numb
         ? 'nodes'
         : null;
   if (stop) {
-    const kind = presence ?? (boundedEqual(before.value, after.value, ctx) ? 'unchanged' : 'changed');
+    const kind = presence ?? comparisonKind(boundedEqual(before.value, after.value, ctx));
     ctx.stats[kind] += 1;
     if (stop !== 'forbidden') ctx.truncated = true;
     return {
@@ -268,10 +280,15 @@ function build(key: string, path: string, before: Side, after: Side, depth: numb
   ctx.beforeAncestors.delete(before.value);
   ctx.afterAncestors.delete(after.value);
 
-  const childDiffers = children.some(child => child.kind !== 'unchanged');
   const kind: JsonDiffKind =
     presence ??
-    (childDiffers || (capped && !boundedEqual(before.value, after.value, ctx, children.length)) ? 'changed' : 'unchanged');
+    (children.some(child => child.kind !== 'unchanged' && child.kind !== 'not_compared')
+      ? 'changed'
+      : children.some(child => child.kind === 'not_compared')
+        ? 'not_compared'
+        : capped
+          ? comparisonKind(boundedEqual(before.value, after.value, ctx, children.length))
+          : 'unchanged');
   if (capped) ctx.truncated = true;
   if (children.length === 0) ctx.stats[kind] += 1;
   return {
@@ -296,7 +313,7 @@ function resolveLimits(overrides?: Partial<JsonDiffLimits>): JsonDiffLimits {
 export function diffJsonTree(before: unknown, after: unknown, limits?: Partial<JsonDiffLimits>): JsonDiffResult {
   const ctx: BuildContext = {
     limits: resolveLimits(limits),
-    stats: { added: 0, removed: 0, changed: 0, unchanged: 0 },
+    stats: { added: 0, removed: 0, changed: 0, unchanged: 0, not_compared: 0 },
     beforeAncestors: new Set(),
     afterAncestors: new Set(),
     nodeCount: 0,

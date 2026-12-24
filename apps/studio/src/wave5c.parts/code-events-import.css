@@ -3,7 +3,8 @@
 .w5c-tok-string { color: var(--ds-success); }
 .w5c-tok-number { color: var(--ds-warning); }
 .w5c-tok-comment { color: var(--ds-muted); font-style: italic; }
-.w5c-tok-punctuation { color: var(--ds-subtle); }
+.w5c-tok-punctuation { color: var(--ds-muted); }
+.w5c-tok-regex { color: var(--ds-warning); }
 .w5c-tok-identifier { color: var(--ds-foreground); }
 
 .w5c-code { display: grid; gap: 0.625rem; min-width: 0; }
@@ -47,6 +48,7 @@
   color: transparent;
   caret-color: var(--ds-foreground);
 }
+.w5c-code-input.is-plain { color: var(--ds-foreground); }
 .w5c-code-surface:focus-within { border-color: var(--ds-brand); }
 .w5c-code-picker { border: 1px solid var(--ds-line); border-radius: var(--ds-radius-md); padding: 0.5rem 0.75rem; }
 .w5c-code-picker summary { cursor: pointer; font-weight: 600; }
@@ -70,6 +72,8 @@
 .w5c-code-meta .is-ok { color: var(--ds-success); font-weight: 600; }
 .w5c-code-meta .is-failed { color: var(--ds-danger); font-weight: 600; }
 .w5c-code-error { margin: 0; color: var(--ds-danger); }
+.w5c-code-warning { margin: 0; color: var(--ds-warning); }
+.w5c-code-log-heading { color: var(--ds-muted); font-weight: 600; }
 .w5c-code-logs { display: grid; gap: 0.25rem; margin: 0; padding: 0; list-style: none; }
 .w5c-code-logs li { display: flex; gap: 0.5rem; }
 .w5c-code-logs .is-warn { color: var(--ds-warning); }

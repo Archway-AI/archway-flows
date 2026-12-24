@@ -24,8 +24,15 @@ export interface JsonTreeDiffProps {
   onCopyPath?: (path: string) => void;
 }
 
-const KIND_ORDER: readonly JsonDiffKind[] = ['added', 'removed', 'changed', 'unchanged'];
-const KIND_GLYPH: Readonly<Record<JsonDiffKind, string>> = { added: '+', removed: '-', changed: '~', unchanged: '=' };
+const KIND_ORDER: readonly JsonDiffKind[] = ['added', 'removed', 'changed', 'unchanged', 'not_compared'];
+const KIND_GLYPH: Readonly<Record<JsonDiffKind, string>> = { added: '+', removed: '-', changed: '~', unchanged: '=', not_compared: '?' };
+const KIND_LABEL: Readonly<Record<JsonDiffKind, string>> = {
+  added: 'added',
+  removed: 'removed',
+  changed: 'changed',
+  unchanged: 'unchanged',
+  not_compared: 'not compared',
+};
 const CLIPBOARD_UNAVAILABLE = 'Clipboard access is unavailable in this browser context.';
 
 function displayValue(value: unknown, type: JsonValueType): string {
@@ -71,6 +78,8 @@ function DiffValue({ node, context }: { node: JsonDiffNode; context: TreeContext
       );
     case 'unchanged':
       return <span className="w5c-diff-value mono">{displayValue(node.after, node.afterType)}</span>;
+    case 'not_compared':
+      return <span className="w5c-diff-value mono">{displayValue(node.after, node.afterType)}</span>;
   }
 }
 
@@ -109,7 +118,7 @@ function DiffTreeItem({ node, depth, context }: { node: JsonDiffNode; depth: num
         <span className="w5c-diff-key mono">{node.key}</span>
         {node.kind !== 'unchanged' && (
           <span className={`w5c-diff-badge is-${node.kind}`}>
-            {`${KIND_GLYPH[node.kind]} ${node.kind}`}
+            {`${KIND_GLYPH[node.kind]} ${KIND_LABEL[node.kind]}`}
           </span>
         )}
         {hasChildren ? <span className="w5c-diff-type">{containerType}</span> : <DiffValue node={node} context={context} />}
@@ -126,8 +135,8 @@ function DiffTreeItem({ node, depth, context }: { node: JsonDiffNode; depth: num
       </div>
       {expanded && (
         <ul role="group" className="w5c-diff-group">
-          {children.map(child => (
-            <DiffTreeItem key={child.path} node={child} depth={depth + 1} context={context} />
+          {children.map((child, index) => (
+            <DiffTreeItem key={`${index}:${child.path}`} node={child} depth={depth + 1} context={context} />
           ))}
         </ul>
       )}
@@ -190,7 +199,7 @@ export function JsonTreeDiff({
           {KIND_ORDER.map(kind => (
             <li key={kind} className={`w5c-diff-count is-${kind}`}>
               <span aria-hidden="true">{KIND_GLYPH[kind]}</span>
-              <span>{`${result.stats[kind]} ${kind}`}</span>
+              <span>{`${result.stats[kind]} ${KIND_LABEL[kind]}`}</span>
             </li>
           ))}
         </ul>
