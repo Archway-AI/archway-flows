@@ -56,9 +56,10 @@ impl CompositeSecretResolver {
         connect_resolver: Option<Arc<ConnectEndpointResolver>>,
     ) -> Self {
         crate::init_crypto_provider();
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
+        let allow_loopback = connect_resolver
+            .as_ref()
+            .is_some_and(|resolver| resolver.allows_loopback());
+        let http = crate::outbound::guarded_client_builder(allow_loopback)
             .connect_timeout(BROKER_TIMEOUT)
             .timeout(BROKER_TIMEOUT)
             .build()

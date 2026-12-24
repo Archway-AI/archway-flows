@@ -67,6 +67,7 @@ impl<W: State> Execution<'_, W> {
         step: &mut Step<'_>,
     ) -> StepResult<Output> {
         let mode = run_mode(node);
+        let mut confirmation = None;
         if mode != RunMode::Live && self.ctx.patched(WAVE4_RUNTIME_V1_PATCH) {
             match mode {
                 RunMode::Draft if !is_control_flow(node) => {
@@ -76,11 +77,19 @@ impl<W: State> Execution<'_, W> {
                         json!({"skipped": true, "runMode": "draft", "nodeId": node.id}),
                     ));
                 }
-                RunMode::Manual => approval::confirm_manual(self.ctx, node, data, step).await?,
+                RunMode::Manual => {
+                    confirmation =
+                        Some(approval::confirm_manual(self.ctx, node, data, step).await?);
+                }
                 RunMode::Draft | RunMode::Live => {}
             }
         }
-        self.execute(node, data, step).await
+        let result = self.execute(node, data, step).await;
+        if let Some(confirmation) = confirmation {
+            approval::complete_manual(self.ctx, step, confirmation, result.as_ref().err().copied())
+                .await;
+        }
+        result
     }
 }
 

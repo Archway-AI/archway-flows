@@ -6,7 +6,6 @@ mod connect;
 mod harness;
 #[path = "wave1_3_worker/http_data.rs"]
 mod http_data;
-#[allow(dead_code)]
 #[path = "support/ledger.rs"]
 mod ledger;
 #[path = "wave1_3_worker/schedules.rs"]

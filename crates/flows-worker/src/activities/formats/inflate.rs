@@ -470,7 +470,6 @@ mod tests {
 
     #[test]
     fn distance_beyond_output_is_malformed() {
-        // Fixed block: length symbol 257 (len 3) then distance code 0 (dist 1) with empty output.
         let mut bits: Vec<u8> = vec![1, 1, 0];
         bits.extend([0, 0, 0, 0, 0, 0, 1]);
         bits.extend([0, 0, 0, 0, 0]);

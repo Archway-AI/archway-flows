@@ -16,6 +16,7 @@ pub(crate) enum FormatError {
     Malformed,
     LimitExceeded,
     Forbidden,
+    BudgetExceeded,
 }
 
 impl FormatError {
@@ -24,6 +25,7 @@ impl FormatError {
             Self::Malformed => "FILE_MALFORMED",
             Self::LimitExceeded => "FILE_LIMIT_EXCEEDED",
             Self::Forbidden => "FILE_FORBIDDEN_CONSTRUCT",
+            Self::BudgetExceeded => "FILE_PARSE_BUDGET_EXCEEDED",
         }
     }
 }
@@ -73,5 +75,9 @@ mod tests {
         assert_eq!(FormatError::Malformed.code(), "FILE_MALFORMED");
         assert_eq!(FormatError::LimitExceeded.code(), "FILE_LIMIT_EXCEEDED");
         assert_eq!(FormatError::Forbidden.code(), "FILE_FORBIDDEN_CONSTRUCT");
+        assert_eq!(
+            FormatError::BudgetExceeded.code(),
+            "FILE_PARSE_BUDGET_EXCEEDED"
+        );
     }
 }

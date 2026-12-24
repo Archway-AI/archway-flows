@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use flows_data::BlobRef;
+use flows_data::{BlobRef, MAX_ORG_WITH_HEX_FILENAME};
 use flows_http::{HeaderValueSpec, HttpRequest};
 use http::Method;
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,7 @@ const DEFAULT_MAX_INPUT_BYTES: u64 = 10 * 1024 * 1024;
 const DEFAULT_MAX_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
 const DEFAULT_MAX_ROWS: usize = 100_000;
 const MAX_ROWS: usize = 1_000_000;
+const MAX_CELLS: usize = 500_000;
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(45);
 const PUT_RESPONSE_BYTES: usize = 64 * 1024;
 const BINARY_CONTENT_TYPE: &str = "application/octet-stream";
@@ -295,6 +296,9 @@ impl FlowActivities {
         if bytes.len() as u64 > BLOB_MAX_BYTES {
             return Err(failure("FILE_LIMIT_EXCEEDED", true));
         }
+        if org_id.len() > MAX_ORG_WITH_HEX_FILENAME {
+            return Err(failure("FILE_UNSUPPORTED_BLOB_ORG", true));
+        }
         let stored = self
             .blob_store
             .put(org_id, bytes)
@@ -347,6 +351,9 @@ impl FlowActivities {
             input: cap(input.max_input_bytes, DEFAULT_MAX_INPUT_BYTES)?,
             output: cap(input.max_output_bytes, DEFAULT_MAX_OUTPUT_BYTES)?,
         };
+        let _permit = self
+            .acquire_connector(&input.org_id, "file_transform")
+            .await?;
         match input.operation.as_str() {
             "csv_parse" => self.csv_parse_op(&input, &limits).await,
             "csv_generate" | "json_to_csv" => self.csv_generate_op(&input, &limits).await,
@@ -374,6 +381,8 @@ impl FlowActivities {
             delimiter: delimiter(&input.options)?,
             headers,
             max_rows: row_limit(&input.options)?,
+            max_cells: MAX_CELLS,
+            max_output_bytes: limits.output,
         };
         let payload = self
             .source_bytes(&input.org_id, input.source.as_ref(), false, limits.input)
@@ -447,11 +456,18 @@ impl FlowActivities {
     ) -> Result<Value, ActivityError> {
         let sheet = string_option(&input.options, "sheetName")?.map(str::to_owned);
         let max_rows = row_limit(&input.options)?;
+        let max_output = limits.output;
         let payload = self
             .source_bytes(&input.org_id, input.source.as_ref(), true, limits.input)
             .await?;
         let parsed = parse_blocking(move || {
-            xlsx_parse(&payload.bytes, sheet.as_deref(), &ZIP_LIMITS, max_rows)
+            xlsx_parse(
+                &payload.bytes,
+                sheet.as_deref(),
+                &ZIP_LIMITS,
+                max_rows,
+                max_output,
+            )
         })
         .await?;
         self.finish(input, limits, parsed, "application/json").await
@@ -507,6 +523,7 @@ impl FlowActivities {
                 string_option(&input.options, "contentType")
                     .ok()
                     .flatten()
+                    .filter(|value| safe_mime(value))
                     .map(str::to_owned)
             })
             .unwrap_or_else(|| BINARY_CONTENT_TYPE.to_owned());
@@ -982,6 +999,59 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(parsed["rows"][0], json!({"a": "1", "b": "2"}));
+    }
+
+    struct CountingStore {
+        inner: InMemoryBlobStore,
+        puts: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for CountingStore {
+        async fn put(&self, org_id: &str, bytes: Bytes) -> Result<BlobRef, flows_data::DataError> {
+            self.puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.put(org_id, bytes).await
+        }
+
+        async fn get(
+            &self,
+            org_id: &str,
+            blob_ref: &BlobRef,
+        ) -> Result<Bytes, flows_data::DataError> {
+            self.inner.get(org_id, blob_ref).await
+        }
+    }
+
+    #[tokio::test]
+    async fn blob_fetch_falls_back_to_a_safe_content_type() {
+        let server = mock(bytes_reply("not a mime", b"x".to_vec())).await;
+        let a = flow_activities(&[server.addr], None);
+        let mut fetch = input("blob_fetch", None, json!({"contentType": "bad type"}));
+        fetch.url = Some(server.url("/x"));
+        let reference = run(&a, fetch).await.unwrap();
+        assert_eq!(
+            reference["$blob"]["contentType"],
+            "application/octet-stream"
+        );
+        let mut fetch = input("blob_fetch", None, json!({"contentType": "text/plain"}));
+        fetch.url = Some(server.url("/x"));
+        let reference = run(&a, fetch).await.unwrap();
+        assert_eq!(reference["$blob"]["contentType"], "text/plain");
+    }
+
+    #[tokio::test]
+    async fn unsupported_blob_org_is_rejected_before_any_write() {
+        let store = Arc::new(CountingStore {
+            inner: InMemoryBlobStore::new(),
+            puts: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let server = mock(bytes_reply("text/plain", b"x".to_vec())).await;
+        let a = flow_activities(&[server.addr], Some(store.clone()));
+        let mut fetch = input("blob_fetch", None, json!({}));
+        fetch.org_id = "o".repeat(100);
+        fetch.url = Some(server.url("/x"));
+        expect_code(run(&a, fetch).await, "FILE_UNSUPPORTED_BLOB_ORG", true);
+        assert_eq!(store.puts.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

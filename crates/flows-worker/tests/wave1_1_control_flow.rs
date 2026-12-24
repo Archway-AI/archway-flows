@@ -2,9 +2,12 @@
 mod connect;
 #[path = "wave1_1_control_flow/harness.rs"]
 mod harness;
-#[allow(dead_code)]
 #[path = "support/ledger.rs"]
 mod ledger;
+#[path = "support/ledger_policy.rs"]
+mod ledger_policy;
+#[path = "support/ledger_review.rs"]
+mod ledger_review;
 
 use std::time::{Duration, Instant};
 
@@ -972,21 +975,31 @@ async fn draft_run_mode(h: &Harness) -> TestResult<()> {
     Ok(())
 }
 
-async fn pending_action(h: &Harness, id: &str, node: &str) -> TestResult<String> {
+async fn nth_pending_action(h: &Harness, id: &str, node: &str, n: usize) -> TestResult<String> {
     timeout(Duration::from_secs(10), async {
         loop {
-            let found = h.records.lock().unwrap().iter().find_map(|r| {
-                (r["run_id"] == id && r["node_id"] == node && r["status"] == "waiting_approval")
-                    .then(|| r["ledger_action_id"].as_str().map(String::from))
-                    .flatten()
-            });
-            if let Some(action) = found {
+            let mut seen: Vec<String> = Vec::new();
+            for record in h.records.lock().unwrap().iter() {
+                if record["run_id"] == id
+                    && record["node_id"] == node
+                    && record["status"] == "waiting_approval"
+                    && let Some(action) = record["ledger_action_id"].as_str()
+                    && !seen.iter().any(|known| known == action)
+                {
+                    seen.push(action.to_owned());
+                }
+            }
+            if let Some(action) = seen.into_iter().nth(n) {
                 return TestResult::Ok(action);
             }
             sleep(Duration::from_millis(25)).await;
         }
     })
     .await?
+}
+
+async fn pending_action(h: &Harness, id: &str, node: &str) -> TestResult<String> {
+    nth_pending_action(h, id, node, 0).await
 }
 
 async fn decide_manual(h: &Harness, id: &str, decision: &Value) -> TestResult<()> {
@@ -1033,6 +1046,14 @@ async fn manual_run_mode(h: &Harness) -> TestResult<()> {
     let gated = last_record(&run, "gated");
     assert_eq!(gated["status"], "succeeded");
     assert_eq!(gated["ledger_action_id"], action);
+    assert_eq!(h.ledger.completion(&action).body["outcome"], "succeeded");
+    assert_eq!(h.ledger.attempts(&action), 1);
+    assert_eq!(h.ledger.verifications(&action), 0);
+    assert_eq!(
+        h.ledger.proposed_action("manual-approved:gated#manual"),
+        Some(action.clone())
+    );
+    assert_eq!(h.ledger.proposed_action("manual-approved:gated"), None);
 
     h.start("manual-rejected", definition, json!({}), json!({}))
         .await?;
@@ -1064,6 +1085,36 @@ async fn manual_run_mode(h: &Harness) -> TestResult<()> {
     Ok(())
 }
 
+async fn manual_approval_node(h: &Harness) -> TestResult<()> {
+    let definition = flow(
+        json!([
+            {"id":"gate","type":"approval","runMode":"manual","ledgerAction":"support.add_note",
+             "target":"ticket-1","input":{"note":"hi"}},
+            {"id":"after","type":"transform","output":{"$expr":"steps.gate.output.decision"}}
+        ]),
+        &[("gate", "approved", "after")],
+    );
+    let id = "manual-approval-node";
+    h.start(id, definition, json!({}), json!({})).await?;
+    let confirmation = nth_pending_action(h, id, "gate", 0).await?;
+    decide_manual(h, id, &h.ledger.approve(&confirmation)).await?;
+    let own = nth_pending_action(h, id, "gate", 1).await?;
+    assert_ne!(confirmation, own);
+    decide_manual(h, id, &h.ledger.approve(&own)).await?;
+    let run = h.finish(id).await?;
+    assert_eq!(run.output, json!("approved"));
+    assert_eq!(
+        h.ledger.proposed_action(&format!("{id}:gate#manual")),
+        Some(confirmation.clone())
+    );
+    assert_eq!(h.ledger.proposed_action(&format!("{id}:gate")), Some(own));
+    assert_eq!(
+        h.ledger.completion(&confirmation).body["outcome"],
+        "succeeded"
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wave1_1_control_flow() -> TestResult<()> {
     let h = Harness::new().await?;
@@ -1071,6 +1122,7 @@ async fn wave1_1_control_flow() -> TestResult<()> {
     switch(&h).await?;
     draft_run_mode(&h).await?;
     manual_run_mode(&h).await?;
+    manual_approval_node(&h).await?;
     wait_and_refresh(&h).await?;
     cancellation_is_terminal(&h).await?;
     hold_until(&h).await?;

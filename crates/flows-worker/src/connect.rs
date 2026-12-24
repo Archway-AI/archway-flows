@@ -128,6 +128,7 @@ pub struct ConnectEndpointResolver {
     bindings: BTreeMap<(String, String), ConnectEndpoint>,
     default_fallback: Option<ConnectEndpoint>,
     dynamic: Option<Arc<ConnectBindingStore>>,
+    allow_loopback: bool,
 }
 
 impl ConnectEndpointResolver {
@@ -140,7 +141,17 @@ impl ConnectEndpointResolver {
             bindings,
             default_fallback: None,
             dynamic: None,
+            allow_loopback: false,
         }
+    }
+
+    pub fn with_loopback_endpoints(mut self, allow: bool) -> Self {
+        self.allow_loopback = allow;
+        self
+    }
+
+    pub(crate) fn allows_loopback(&self) -> bool {
+        self.allow_loopback
     }
 
     pub fn with_dynamic_bindings(mut self, store: Arc<ConnectBindingStore>) -> Self {
@@ -157,6 +168,7 @@ impl ConnectEndpointResolver {
     pub fn single_tenant_dev(endpoint: ConnectEndpoint) -> Self {
         Self {
             default_fallback: Some(endpoint),
+            allow_loopback: true,
             ..Self::default()
         }
     }
@@ -396,9 +408,7 @@ impl ConnectClient {
 
     pub fn with_shared_resolver(resolver: Arc<ConnectEndpointResolver>) -> Self {
         crate::init_crypto_provider();
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
+        let http = crate::outbound::guarded_client_builder(resolver.allows_loopback())
             .connect_timeout(TIMEOUT)
             .pool_max_idle_per_host(32)
             .tcp_nodelay(true)

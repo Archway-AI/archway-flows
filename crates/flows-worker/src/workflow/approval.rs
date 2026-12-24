@@ -22,10 +22,11 @@ use temporalio_sdk::{
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::{
-    FlowRun, FlowRunInput, Output, State, Step, StepResult, agent_loop::PendingWarrant, template,
+    FlowRun, FlowRunInput, Output, State, Step, StepResult, agent_loop::PendingWarrant,
+    step::compensation_options, template,
 };
 use crate::{
-    activities::{ActionState, FlowActivities, Proposal, ToolCall, Warrant},
+    activities::{ActionState, CompleteAction, FlowActivities, Proposal, ToolCall, Warrant},
     ledger::{WarrantClaims, WarrantReference, warrant_reference},
 };
 
@@ -55,6 +56,7 @@ pub struct LedgerDecisionSignal {
 const MAX_EARLY_SIGNALS: usize = 64;
 const MANUAL_CONFIRM_ACTION: &str = "flows.manual_step.confirm";
 const MANUAL_CONFIRM_TTL_SEC: u64 = 86_400;
+const MANUAL_PROPOSAL_SUFFIX: &str = "#manual";
 pub(super) const APPROVAL_LOOP_ITEM_KEY_V1_PATCH: &str = "approval-loop-item-key-v1";
 
 fn loop_item(data: &Value) -> Option<u64> {
@@ -602,6 +604,7 @@ struct Decided {
 async fn propose_and_wait(
     ctx: &WorkflowContext<impl State>,
     node: &NodeSpec,
+    proposal_node_id: String,
     data: &Value,
     step: &mut Step<'_>,
     spec: Value,
@@ -611,7 +614,7 @@ async fn propose_and_wait(
     let loop_item = loop_item(data).filter(|_| ctx.patched(APPROVAL_LOOP_ITEM_KEY_V1_PATCH));
     let proposal = Proposal {
         org_id: step.run.org_id.clone(),
-        node_id: node.id.clone(),
+        node_id: proposal_node_id,
         spec,
         loop_item,
     };
@@ -665,12 +668,16 @@ async fn propose_and_wait(
     })
 }
 
+pub(super) struct ManualConfirmation {
+    warrant: Warrant,
+}
+
 pub(super) async fn confirm_manual(
     ctx: &WorkflowContext<impl State>,
     node: &NodeSpec,
     data: &Value,
     step: &mut Step<'_>,
-) -> StepResult<()> {
+) -> StepResult<ManualConfirmation> {
     let spec = json!({
         "action": MANUAL_CONFIRM_ACTION,
         "target": node.id,
@@ -679,14 +686,82 @@ pub(super) async fn confirm_manual(
         "risk": "standard", "runId": step.run.run_record_id,
         "subject": format!("Manual step confirmation required for {}", node.id),
     });
-    let decided = propose_and_wait(ctx, node, data, step, spec, MANUAL_CONFIRM_TTL_SEC).await?;
-    step.receipt_id = decided.signal.receipt_id.or(decided.proposal_receipt);
-    match decided.signal.decision {
-        Decision::Approved => Ok(()),
+    let Decided {
+        mut signal,
+        digest,
+        proposal_receipt,
+        options,
+    } = propose_and_wait(
+        ctx,
+        node,
+        format!("{}{MANUAL_PROPOSAL_SUFFIX}", node.id),
+        data,
+        step,
+        spec,
+        MANUAL_CONFIRM_TTL_SEC,
+    )
+    .await?;
+    if matches!(signal.decision, Decision::Approved) && signal.warrant.is_none() {
+        let refreshed = ctx
+            .execute_activity(
+                FlowActivities::poll_action,
+                signal.action_id.clone(),
+                options,
+            )
+            .await
+            .map_err(|e| step.activity_error(ctx, e))?;
+        if refreshed.payload_sha256 != digest {
+            return Err("ACTION_MISMATCH");
+        }
+        signal = from_state(refreshed)?;
+    }
+    step.receipt_id = signal.receipt_id.or(proposal_receipt);
+    match signal.decision {
+        Decision::Approved => {
+            let raw = signal.warrant.ok_or("WARRANT_INVALID")?;
+            let approved = normalize(
+                raw,
+                &step.run.org_id,
+                &signal.action_id,
+                &digest,
+                Binding::default(),
+                "standard",
+            )?;
+            Ok(ManualConfirmation {
+                warrant: Warrant {
+                    token: approved.token,
+                    org_id: approved.claims.org_id,
+                    action_id: approved.claims.action_id,
+                    warrant_id: approved.claims.warrant_id,
+                    payload_sha256: approved.claims.payload_sha256,
+                },
+            })
+        }
         Decision::Rejected => Err("MANUAL_STEP_REJECTED"),
         Decision::Expired => Err("MANUAL_STEP_EXPIRED"),
         Decision::Cancelled => Err("CANCELLED"),
     }
+}
+
+pub(super) async fn complete_manual(
+    ctx: &WorkflowContext<impl State>,
+    step: &Step<'_>,
+    confirmation: ManualConfirmation,
+    failure: Option<&'static str>,
+) {
+    let outcome = if failure.is_some() {
+        "failed"
+    } else {
+        "succeeded"
+    };
+    let completion = CompleteAction::new(confirmation.warrant, outcome, failure);
+    let _ = ctx
+        .execute_activity(
+            FlowActivities::complete_action,
+            completion,
+            compensation_options(step.run),
+        )
+        .await;
 }
 
 pub(super) async fn decide(
@@ -741,7 +816,7 @@ pub(super) async fn decide(
         digest,
         proposal_receipt,
         options,
-    } = propose_and_wait(ctx, node, data, step, spec, ttl).await?;
+    } = propose_and_wait(ctx, node, node.id.clone(), data, step, spec, ttl).await?;
     if matches!(signal.decision, Decision::Approved) && signal.warrant.is_none() {
         let refreshed = ctx
             .execute_activity(

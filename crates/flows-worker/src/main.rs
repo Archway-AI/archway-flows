@@ -267,10 +267,12 @@ async fn main() -> Result<(), Error> {
         None => None,
     };
     let connect_resolver = connect_resolver.map(|resolver| {
-        resolver.with_dynamic_bindings(Arc::new(
-            ConnectBindingStore::new(&control_plane_url, &internal_secret)
-                .allow_loopback_endpoints(single_tenant_dev),
-        ))
+        resolver
+            .with_loopback_endpoints(single_tenant_dev)
+            .with_dynamic_bindings(Arc::new(
+                ConnectBindingStore::new(&control_plane_url, &internal_secret)
+                    .allow_loopback_endpoints(single_tenant_dev),
+            ))
     });
     let mut services = worker_services(
         env::var("ARCHWAY_FLOWS_WORKER_THREADS").as_deref().ok(),

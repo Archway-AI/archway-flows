@@ -11,8 +11,9 @@ const MAX_CELLS: usize = 2_000_000;
 const PART_LIMITS: XmlLimits = XmlLimits {
     max_depth: 32,
     max_nodes: usize::MAX,
-    max_text_bytes: usize::MAX,
+    max_text_bytes: 16 * 1024 * 1024,
 };
+const CELL_OVERHEAD_BYTES: usize = 8;
 const EXACT_INT_LIMIT: f64 = 9_007_199_254_740_992.0;
 
 fn attr<'a>(attributes: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -210,6 +211,8 @@ struct SheetCollector<'s> {
     cell: Option<Cell>,
     cells: usize,
     max_rows: usize,
+    materialized_bytes: usize,
+    max_bytes: usize,
 }
 
 impl SheetCollector<'_> {
@@ -267,6 +270,16 @@ impl SheetCollector<'_> {
                 let row = self.row.as_mut().ok_or(FormatError::Malformed)?;
                 let column = cell.column;
                 let value = cell.into_value(self.strings)?;
+                let resolved = match &value {
+                    Value::String(text) => text.len(),
+                    _ => 0,
+                };
+                self.materialized_bytes = self
+                    .materialized_bytes
+                    .saturating_add(resolved.saturating_add(CELL_OVERHEAD_BYTES));
+                if self.materialized_bytes > self.max_bytes {
+                    return Err(FormatError::LimitExceeded);
+                }
                 self.cells = self
                     .cells
                     .saturating_add((column + 1).saturating_sub(row.len()));
@@ -307,6 +320,7 @@ fn sheet_rows(
     xml: &[u8],
     strings: &[String],
     max_rows: usize,
+    max_bytes: usize,
 ) -> Result<Vec<Vec<Value>>, FormatError> {
     let mut reader = XmlReader::new(xml, PART_LIMITS)?;
     let mut names: Vec<String> = Vec::new();
@@ -317,6 +331,8 @@ fn sheet_rows(
         cell: None,
         cells: 0,
         max_rows,
+        materialized_bytes: 0,
+        max_bytes,
     };
     while let Some(event) = reader.next_event()? {
         match event {
@@ -354,6 +370,7 @@ pub(crate) fn xlsx_parse(
     sheet_name: Option<&str>,
     limits: &ZipLimits,
     max_rows: usize,
+    max_output_bytes: usize,
 ) -> Result<Value, FormatError> {
     let mut zip = ZipArchive::open(input, *limits)?;
     let workbook = read_part(&mut zip, "xl/workbook.xml")?;
@@ -370,9 +387,13 @@ pub(crate) fn xlsx_parse(
         None => Vec::new(),
     };
     let sheet = read_part(&mut zip, &target)?;
-    let rows = sheet_rows(&sheet, &strings, max_rows)?;
+    let rows = sheet_rows(&sheet, &strings, max_rows, max_output_bytes)?;
     let (columns, rows): (Vec<String>, Vec<Value>) = match header_names(&rows) {
         Some(names) => {
+            let key_bytes: usize = names.iter().map(String::len).sum();
+            if key_bytes.saturating_mul(rows.len()) > max_output_bytes {
+                return Err(FormatError::LimitExceeded);
+            }
             let objects = rows
                 .into_iter()
                 .skip(1)
@@ -413,6 +434,8 @@ mod tests {
         max_total_uncompressed_bytes: 500_000,
         max_ratio: 100,
     };
+
+    const OUT: usize = 1_000_000;
 
     const WORKBOOK: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
@@ -464,7 +487,7 @@ mod tests {
 
     #[test]
     fn parses_named_sheet_with_shared_strings_and_sparse_cells() {
-        let out = xlsx_parse(&workbook(Vec::new()), Some("Data"), &LIMITS, 10).unwrap();
+        let out = xlsx_parse(&workbook(Vec::new()), Some("Data"), &LIMITS, 10, OUT).unwrap();
         assert_eq!(
             out,
             json!({
@@ -481,7 +504,7 @@ mod tests {
 
     #[test]
     fn defaults_to_first_sheet() {
-        let out = xlsx_parse(&workbook(Vec::new()), None, &LIMITS, 10).unwrap();
+        let out = xlsx_parse(&workbook(Vec::new()), None, &LIMITS, 10, OUT).unwrap();
         assert_eq!(out["sheet"], json!("Summary"));
         assert_eq!(out["columns"], json!(["only"]));
         assert_eq!(out["rowCount"], json!(0));
@@ -490,11 +513,11 @@ mod tests {
     #[test]
     fn enforces_max_rows_and_unknown_sheet() {
         assert_eq!(
-            xlsx_parse(&workbook(Vec::new()), Some("Data"), &LIMITS, 1),
+            xlsx_parse(&workbook(Vec::new()), Some("Data"), &LIMITS, 1, OUT),
             Err(FormatError::LimitExceeded)
         );
         assert_eq!(
-            xlsx_parse(&workbook(Vec::new()), Some("Nope"), &LIMITS, 10),
+            xlsx_parse(&workbook(Vec::new()), Some("Nope"), &LIMITS, 10, OUT),
             Err(FormatError::Malformed)
         );
     }
@@ -510,7 +533,7 @@ mod tests {
             flags: 0,
         };
         assert_eq!(
-            xlsx_parse(&workbook(vec![bomb(200_000)]), None, &LIMITS, 10),
+            xlsx_parse(&workbook(vec![bomb(200_000)]), None, &LIMITS, 10, OUT),
             Err(FormatError::LimitExceeded)
         );
         let mut lying = bomb(2_000);
@@ -522,9 +545,37 @@ mod tests {
             TestEntry::stored("xl/worksheets/sheet1.xml", SHEET1.as_bytes()),
         ];
         assert_eq!(
-            xlsx_parse(&build_zip(&entries), None, &LIMITS, 10),
+            xlsx_parse(&build_zip(&entries), None, &LIMITS, 10, OUT),
             Err(FormatError::LimitExceeded)
         );
+    }
+
+    #[test]
+    fn shared_string_amplification_fails_fast() {
+        let big = format!("<sst><si><t>{}</t></si></sst>", "A".repeat(1_000_000));
+        let mut sheet = String::from("<worksheet><sheetData><row>");
+        for _ in 0..5_000 {
+            sheet.push_str("<c t=\"s\"><v>0</v></c>");
+        }
+        sheet.push_str("</row></sheetData></worksheet>");
+        let entries = vec![
+            TestEntry::stored("xl/workbook.xml", WORKBOOK.as_bytes()),
+            TestEntry::stored("xl/_rels/workbook.xml.rels", RELS.as_bytes()),
+            TestEntry::stored("xl/sharedStrings.xml", big.as_bytes()),
+            TestEntry::stored("xl/worksheets/sheet1.xml", sheet.as_bytes()),
+        ];
+        let limits = ZipLimits {
+            max_entries: 20,
+            max_entry_uncompressed_bytes: 2_000_000,
+            max_total_uncompressed_bytes: 4_000_000,
+            max_ratio: 100,
+        };
+        let started = std::time::Instant::now();
+        assert_eq!(
+            xlsx_parse(&build_zip(&entries), None, &limits, 10, 8 * 1024 * 1024),
+            Err(FormatError::LimitExceeded)
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]
@@ -537,22 +588,22 @@ mod tests {
             TestEntry::stored("xl/_rels/workbook.xml.rels", RELS.as_bytes()),
         ];
         assert_eq!(
-            xlsx_parse(&build_zip(&entries), None, &LIMITS, 10),
+            xlsx_parse(&build_zip(&entries), None, &LIMITS, 10, OUT),
             Err(FormatError::Forbidden)
         );
         let traversal = workbook(vec![TestEntry::stored("../../evil.xml", b"x")]);
         assert_eq!(
-            xlsx_parse(&traversal, None, &LIMITS, 10),
+            xlsx_parse(&traversal, None, &LIMITS, 10, OUT),
             Err(FormatError::Forbidden)
         );
         let mut bad_crc = TestEntry::stored("xl/workbook.xml", WORKBOOK.as_bytes());
         bad_crc.crc ^= 0xFFFF;
         assert_eq!(
-            xlsx_parse(&build_zip(&[bad_crc]), None, &LIMITS, 10),
+            xlsx_parse(&build_zip(&[bad_crc]), None, &LIMITS, 10, OUT),
             Err(FormatError::Malformed)
         );
         assert_eq!(
-            xlsx_parse(b"PK\x03\x04 not a zip", None, &LIMITS, 10),
+            xlsx_parse(b"PK\x03\x04 not a zip", None, &LIMITS, 10, OUT),
             Err(FormatError::Malformed)
         );
     }
@@ -581,7 +632,7 @@ mod tests {
             TestEntry::stored("xl/_rels/workbook.xml.rels", RELS.as_bytes()),
             TestEntry::stored("xl/worksheets/sheet1.xml", sheet.as_bytes()),
         ];
-        let out = xlsx_parse(&build_zip(&entries), None, &LIMITS, 10).unwrap();
+        let out = xlsx_parse(&build_zip(&entries), None, &LIMITS, 10, OUT).unwrap();
         assert_eq!(out["columns"], json!([]));
         assert_eq!(out["rows"], json!([["a", "a"], [1]]));
     }

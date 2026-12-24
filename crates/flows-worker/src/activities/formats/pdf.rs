@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{cell::Cell, collections::HashMap};
 
 use serde_json::{Value, json};
 
@@ -32,11 +32,61 @@ fn is_regular(b: u8) -> bool {
     !is_ws(b) && !is_delim(b)
 }
 
-fn find(data: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
-    data.get(from..)?
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|p| p + from)
+const MIN_SCAN_BUDGET: usize = 65_536;
+const SCAN_BUDGET_FACTOR: usize = 4;
+
+struct Budget {
+    remaining: Cell<usize>,
+    exceeded: Cell<bool>,
+}
+
+impl Budget {
+    fn for_len(len: usize) -> Self {
+        Self {
+            remaining: Cell::new(len.saturating_mul(SCAN_BUDGET_FACTOR).max(MIN_SCAN_BUDGET)),
+            exceeded: Cell::new(false),
+        }
+    }
+
+    fn charge(&self, bytes: usize) -> Result<(), FormatError> {
+        if self.exceeded.get() {
+            return Err(FormatError::BudgetExceeded);
+        }
+        match self.remaining.get().checked_sub(bytes) {
+            Some(left) => {
+                self.remaining.set(left);
+                Ok(())
+            }
+            None => {
+                self.remaining.set(0);
+                self.exceeded.set(true);
+                Err(FormatError::BudgetExceeded)
+            }
+        }
+    }
+}
+
+fn lenient<T>(result: Result<Option<T>, FormatError>) -> Result<Option<T>, FormatError> {
+    match result {
+        Err(FormatError::BudgetExceeded) => Err(FormatError::BudgetExceeded),
+        Err(_) => Ok(None),
+        ok => ok,
+    }
+}
+
+fn find(
+    data: &[u8],
+    from: usize,
+    needle: &[u8],
+    budget: &Budget,
+) -> Result<Option<usize>, FormatError> {
+    let Some(tail) = data.get(from..) else {
+        return Ok(None);
+    };
+    let found = tail.windows(needle.len()).position(|w| w == needle);
+    let scanned = found.map_or(tail.len(), |p| p + needle.len());
+    budget.charge(scanned)?;
+    Ok(found.map(|p| p + from))
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -60,6 +110,7 @@ enum Tok<'a> {
 struct Lexer<'a> {
     data: &'a [u8],
     pos: usize,
+    budget: &'a Budget,
 }
 
 impl<'a> Lexer<'a> {
@@ -69,11 +120,13 @@ impl<'a> Lexer<'a> {
 
     fn bump(&mut self) -> Result<u8, FormatError> {
         let b = self.peek_byte().ok_or(FormatError::Malformed)?;
+        self.budget.charge(1)?;
         self.pos += 1;
         Ok(b)
     }
 
-    fn skip_ws(&mut self) {
+    fn skip_ws(&mut self) -> Result<(), FormatError> {
+        let start = self.pos;
         while let Some(b) = self.peek_byte() {
             if is_ws(b) {
                 self.pos += 1;
@@ -85,14 +138,16 @@ impl<'a> Lexer<'a> {
                 break;
             }
         }
+        self.budget.charge(self.pos - start)
     }
 
-    fn run(&mut self) -> &'a [u8] {
+    fn run(&mut self) -> Result<&'a [u8], FormatError> {
         let start = self.pos;
         while self.peek_byte().is_some_and(is_regular) {
             self.pos += 1;
         }
-        self.data.get(start..self.pos).unwrap_or_default()
+        self.budget.charge(self.pos - start)?;
+        Ok(self.data.get(start..self.pos).unwrap_or_default())
     }
 
     fn literal(&mut self) -> Result<Vec<u8>, FormatError> {
@@ -172,10 +227,11 @@ impl<'a> Lexer<'a> {
     }
 
     fn next(&mut self) -> Result<Option<Tok<'a>>, FormatError> {
-        self.skip_ws();
+        self.skip_ws()?;
         let Some(b) = self.peek_byte() else {
             return Ok(None);
         };
+        self.budget.charge(1)?;
         self.pos += 1;
         Ok(Some(match b {
             b'(' => Tok::Str(self.literal()?),
@@ -191,11 +247,11 @@ impl<'a> Lexer<'a> {
             b'[' => Tok::ArrOpen,
             b']' => Tok::ArrClose,
             b'{' | b'}' => Tok::Kw(self.data.get(self.pos - 1..self.pos).unwrap_or_default()),
-            b'/' => Tok::Name(self.run()),
+            b'/' => Tok::Name(self.run()?),
             b')' | b'>' => return Err(FormatError::Malformed),
             _ => {
                 self.pos -= 1;
-                let run = self.run();
+                let run = self.run()?;
                 if b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.') {
                     Tok::Num(run)
                 } else {
@@ -286,7 +342,7 @@ fn byte_before(data: &[u8], i: usize) -> Option<u8> {
     i.checked_sub(1).and_then(|j| data.get(j)).copied()
 }
 
-fn object_number(data: &[u8], at: usize) -> Option<u64> {
+fn object_number(data: &[u8], at: usize, budget: &Budget) -> Result<Option<u64>, FormatError> {
     let mut i = at;
     let walk = |pred: fn(u8) -> bool, i: &mut usize| {
         let start = *i;
@@ -297,22 +353,22 @@ fn object_number(data: &[u8], at: usize) -> Option<u64> {
     };
     let shape = walk(is_ws, &mut i) && walk(|b| b.is_ascii_digit(), &mut i) && walk(is_ws, &mut i);
     let num_end = i;
-    if !shape || !walk(|b| b.is_ascii_digit(), &mut i) {
-        return None;
+    let shape = shape && walk(|b| b.is_ascii_digit(), &mut i);
+    budget.charge(at - i)?;
+    if !shape || byte_before(data, i).is_some_and(is_regular) {
+        return Ok(None);
     }
-    if byte_before(data, i).is_some_and(is_regular) {
-        return None;
-    }
-    std::str::from_utf8(data.get(i..num_end)?)
-        .ok()?
-        .parse()
-        .ok()
+    Ok(data
+        .get(i..num_end)
+        .and_then(|digits| std::str::from_utf8(digits).ok())
+        .and_then(|text| text.parse().ok()))
 }
 
 fn stream_body<'a>(
     data: &'a [u8],
     after_keyword: usize,
     dict: &Dict<'_>,
+    budget: &'a Budget,
 ) -> Result<(&'a [u8], usize), FormatError> {
     let mut start = after_keyword;
     if data.get(start) == Some(&b'\r') {
@@ -325,8 +381,12 @@ fn stream_body<'a>(
         && let Ok(len) = usize::try_from(*len)
         && let Some(end) = start.checked_add(len).filter(|&e| e <= data.len())
     {
-        let mut probe = Lexer { data, pos: end };
-        probe.skip_ws();
+        let mut probe = Lexer {
+            data,
+            pos: end,
+            budget,
+        };
+        probe.skip_ws()?;
         if data
             .get(probe.pos..)
             .is_some_and(|rest| rest.starts_with(b"endstream"))
@@ -335,7 +395,7 @@ fn stream_body<'a>(
             return Ok((body, probe.pos + 9));
         }
     }
-    let at = find(data, start, b"endstream").ok_or(FormatError::Malformed)?;
+    let at = find(data, start, b"endstream", budget)?.ok_or(FormatError::Malformed)?;
     let mut body = data.get(start..at).ok_or(FormatError::Malformed)?;
     body = body
         .strip_suffix(b"\r\n")
@@ -345,37 +405,43 @@ fn stream_body<'a>(
     Ok((body, at + 9))
 }
 
-fn scan_objects<'a>(data: &'a [u8], limits: &PdfLimits) -> Result<Vec<PdfObject<'a>>, FormatError> {
+fn scan_objects<'a>(
+    data: &'a [u8],
+    limits: &PdfLimits,
+    budget: &'a Budget,
+) -> Result<Vec<PdfObject<'a>>, FormatError> {
     let mut objects = Vec::new();
     let mut detected = 0usize;
     let mut pos = 0;
-    while let Some(at) = find(data, pos, b"obj") {
+    while let Some(at) = find(data, pos, b"obj", budget)? {
         pos = at + 3;
         if data.get(pos).is_some_and(|&b| is_regular(b)) {
             continue;
         }
-        let Some(num) = object_number(data, at) else {
+        let Some(num) = object_number(data, at, budget)? else {
             continue;
         };
         detected += 1;
         if detected > limits.max_objects {
             return Err(FormatError::LimitExceeded);
         }
-        let mut lx = Lexer { data, pos };
-        let Ok(obj) = parse_obj(&mut lx, 0) else {
-            continue;
+        let mut lx = Lexer { data, pos, budget };
+        let obj = match parse_obj(&mut lx, 0) {
+            Ok(obj) => obj,
+            Err(FormatError::BudgetExceeded) => return Err(FormatError::BudgetExceeded),
+            Err(_) => continue,
         };
         pos = lx.pos;
         let Obj::Dict(dict) = obj else {
             continue;
         };
         let mut probe = lx;
-        probe.skip_ws();
+        probe.skip_ws()?;
         let stream = if data
             .get(probe.pos..)
             .is_some_and(|rest| rest.starts_with(b"stream"))
         {
-            let (body, end) = stream_body(data, probe.pos + 6, &dict)?;
+            let (body, end) = stream_body(data, probe.pos + 6, &dict, budget)?;
             pos = end;
             Some(body)
         } else {
@@ -390,20 +456,23 @@ fn reject_encryption(
     data: &[u8],
     objects: &[PdfObject<'_>],
     limits: &PdfLimits,
+    budget: &Budget,
 ) -> Result<(), FormatError> {
     let mut pos = 0;
     let mut trailers = 0usize;
-    while let Some(at) = find(data, pos, b"trailer") {
+    while let Some(at) = find(data, pos, b"trailer", budget)? {
         pos = at + 7;
         trailers += 1;
         if trailers > limits.max_objects {
             return Err(FormatError::LimitExceeded);
         }
-        let mut lx = Lexer { data, pos };
-        if let Ok(Obj::Dict(dict)) = parse_obj(&mut lx, 0)
-            && get(&dict, b"Encrypt").is_some()
-        {
-            return Err(FormatError::Forbidden);
+        let mut lx = Lexer { data, pos, budget };
+        match parse_obj(&mut lx, 0) {
+            Ok(Obj::Dict(dict)) if get(&dict, b"Encrypt").is_some() => {
+                return Err(FormatError::Forbidden);
+            }
+            Err(FormatError::BudgetExceeded) => return Err(FormatError::BudgetExceeded),
+            _ => {}
         }
     }
     let encrypted_xref = objects
@@ -515,10 +584,10 @@ fn num(raw: &[u8]) -> f64 {
         .unwrap_or(0.0)
 }
 
-fn read_text_array(lx: &mut Lexer<'_>) -> Vec<Operand> {
+fn read_text_array(lx: &mut Lexer<'_>) -> Result<Vec<Operand>, FormatError> {
     let mut items = Vec::new();
     let mut depth = 0usize;
-    while let Ok(Some(tok)) = lx.next() {
+    while let Some(tok) = lenient(lx.next())? {
         match tok {
             Tok::ArrClose if depth == 0 => break,
             Tok::ArrClose => depth -= 1,
@@ -528,48 +597,52 @@ fn read_text_array(lx: &mut Lexer<'_>) -> Vec<Operand> {
             _ => {}
         }
     }
-    items
+    Ok(items)
 }
 
-fn skip_dict(lx: &mut Lexer<'_>) {
+fn skip_dict(lx: &mut Lexer<'_>) -> Result<(), FormatError> {
     let mut depth = 1usize;
-    while let Ok(Some(tok)) = lx.next() {
+    while let Some(tok) = lenient(lx.next())? {
         match tok {
             Tok::DictOpen => depth += 1,
             Tok::DictClose => {
                 depth -= 1;
                 if depth == 0 {
-                    return;
+                    return Ok(());
                 }
             }
             _ => {}
         }
     }
+    Ok(())
 }
 
-fn skip_inline_image(lx: &mut Lexer<'_>) {
+fn skip_inline_image(lx: &mut Lexer<'_>) -> Result<(), FormatError> {
     let data = lx.data;
     let mut from = lx.pos;
-    while let Some(at) = find(data, from, b"EI") {
+    while let Some(at) = find(data, from, b"EI", lx.budget)? {
         let before_ok = byte_before(data, at).is_some_and(is_ws);
         let after_ok = data.get(at + 2).is_none_or(|&b| !is_regular(b));
         if before_ok && after_ok {
             lx.pos = at + 2;
-            return;
+            return Ok(());
         }
         from = at + 2;
     }
     lx.pos = data.len();
+    Ok(())
 }
 
 fn extract_content(content: &[u8], sink: &mut TextSink) -> Result<(), FormatError> {
+    let budget = Budget::for_len(content.len());
     let mut lx = Lexer {
         data: content,
         pos: 0,
+        budget: &budget,
     };
     let mut operands: Vec<Operand> = Vec::new();
     let mut last_tm_y: Option<f64> = None;
-    while let Ok(Some(tok)) = lx.next() {
+    while let Some(tok) = lenient(lx.next())? {
         let op = match tok {
             Tok::Num(raw) => {
                 operands.push(Operand::Num(num(raw)));
@@ -580,11 +653,11 @@ fn extract_content(content: &[u8], sink: &mut TextSink) -> Result<(), FormatErro
                 continue;
             }
             Tok::ArrOpen => {
-                operands.push(Operand::Arr(read_text_array(&mut lx)));
+                operands.push(Operand::Arr(read_text_array(&mut lx)?));
                 continue;
             }
             Tok::DictOpen => {
-                skip_dict(&mut lx);
+                skip_dict(&mut lx)?;
                 operands.push(Operand::Other);
                 continue;
             }
@@ -638,7 +711,7 @@ fn extract_content(content: &[u8], sink: &mut TextSink) -> Result<(), FormatErro
                 }
                 last_tm_y = y;
             }
-            b"ID" => skip_inline_image(&mut lx),
+            b"ID" => skip_inline_image(&mut lx)?,
             _ => {}
         }
         operands.clear();
@@ -680,11 +753,12 @@ pub(crate) fn pdf_extract_text(input: &[u8], limits: &PdfLimits) -> Result<Value
     if !input.starts_with(b"%PDF-") {
         return Err(FormatError::Malformed);
     }
-    let objects = scan_objects(input, limits)?;
+    let budget = Budget::for_len(input.len());
+    let objects = scan_objects(input, limits, &budget)?;
     if objects.is_empty() {
         return Err(FormatError::Malformed);
     }
-    reject_encryption(input, &objects, limits)?;
+    reject_encryption(input, &objects, limits, &budget)?;
     let by_num: HashMap<u64, &PdfObject<'_>> = objects.iter().map(|o| (o.num, o)).collect();
     let mut content_nums = Vec::new();
     for page in objects
@@ -897,6 +971,22 @@ mod tests {
             pdf_extract_text(&two_page_pdf(), &few),
             Err(FormatError::LimitExceeded)
         );
+    }
+
+    #[test]
+    fn repeated_unterminated_literals_fail_in_linear_time() {
+        let roomy = PdfLimits {
+            max_objects: 10_000_000,
+            ..LIMITS
+        };
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        pdf.extend_from_slice(&b"1 0 obj(".repeat(50_000));
+        let started = std::time::Instant::now();
+        assert_eq!(
+            pdf_extract_text(&pdf, &roomy),
+            Err(FormatError::BudgetExceeded)
+        );
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
     }
 
     #[test]

@@ -84,24 +84,58 @@ struct Pricing {
     output_per_million: f64,
 }
 
-fn pricing(provider: LlmProvider, model: &str) -> Pricing {
-    let model = model.to_ascii_lowercase();
-    let model = model.rsplit('/').next().unwrap_or(&model);
-    let (input_per_million, output_per_million) = match provider {
-        LlmProvider::Anthropic => match () {
-            () if model.contains("haiku") => (1.0, 5.0),
-            () if model.contains("sonnet") => (3.0, 15.0),
-            () => (15.0, 75.0),
-        },
-        LlmProvider::Openai if model.contains("mini") => (0.4, 1.6),
-        LlmProvider::Openai if model.starts_with("gpt-4o") => (2.5, 10.0),
-        LlmProvider::Gemini if model.contains("flash") => (0.3, 2.5),
-        LlmProvider::Gemini if model.contains("pro") => (1.25, 10.0),
-        _ => (15.0, 75.0),
+const FALLBACK_PRICING: Pricing = Pricing {
+    input_per_million: 15.0,
+    output_per_million: 75.0,
+};
+
+fn anthropic_pricing(model: &str) -> Option<Pricing> {
+    let (input_per_million, output_per_million) = match () {
+        () if model.contains("haiku") => (1.0, 5.0),
+        () if model.contains("sonnet") => (3.0, 15.0),
+        () if model.contains("opus") => (15.0, 75.0),
+        () => return None,
     };
-    Pricing {
+    Some(Pricing {
         input_per_million,
         output_per_million,
+    })
+}
+
+fn openai_pricing(model: &str) -> Option<Pricing> {
+    let (input_per_million, output_per_million) = match () {
+        () if model.contains("mini") => (0.4, 1.6),
+        () if model.starts_with("gpt-4o") => (2.5, 10.0),
+        () => return None,
+    };
+    Some(Pricing {
+        input_per_million,
+        output_per_million,
+    })
+}
+
+fn gemini_pricing(model: &str) -> Option<Pricing> {
+    let (input_per_million, output_per_million) = match () {
+        () if model.contains("flash") => (0.3, 2.5),
+        () if model.contains("pro") => (1.25, 10.0),
+        () => return None,
+    };
+    Some(Pricing {
+        input_per_million,
+        output_per_million,
+    })
+}
+
+fn known_pricing(provider: LlmProvider, model: &str) -> Option<Pricing> {
+    let model = model.to_ascii_lowercase();
+    let model = model.rsplit('/').next().unwrap_or(&model);
+    match provider {
+        LlmProvider::Anthropic => anthropic_pricing(model),
+        LlmProvider::Openai => openai_pricing(model),
+        LlmProvider::Gemini => gemini_pricing(model),
+        LlmProvider::Openrouter | LlmProvider::Gateway => anthropic_pricing(model)
+            .or_else(|| openai_pricing(model))
+            .or_else(|| gemini_pricing(model)),
     }
 }
 
@@ -111,14 +145,10 @@ pub fn estimate_cost_usd(
     input_tokens: u64,
     output_tokens: u64,
 ) -> f64 {
-    let price = pricing(provider, model);
+    let price = known_pricing(provider, model).unwrap_or(FALLBACK_PRICING);
     (input_tokens as f64 * price.input_per_million
         + output_tokens as f64 * price.output_per_million)
         / 1_000_000.0
-}
-
-fn prompt_tokens_upper_bound(bytes: usize) -> u64 {
-    (bytes as u64).div_ceil(3)
 }
 
 struct Encoded {
@@ -252,11 +282,26 @@ fn encode(prompt: &Prompt<'_>) -> Result<Encoded, ActivityError> {
 struct Decoded {
     text: String,
     usage: LlmUsage,
+    usage_reported: bool,
     stop_reason: Option<String>,
 }
 
 fn count(value: Option<&Value>) -> u64 {
     value.and_then(Value::as_u64).unwrap_or(0)
+}
+
+fn usage_at(body: &Value, input: &str, output: &str) -> (LlmUsage, bool) {
+    let input_tokens = body.pointer(input);
+    let output_tokens = body.pointer(output);
+    let reported =
+        input_tokens.is_some_and(Value::is_u64) && output_tokens.is_some_and(Value::is_u64);
+    (
+        LlmUsage {
+            input_tokens: count(input_tokens),
+            output_tokens: count(output_tokens),
+        },
+        reported,
+    )
 }
 
 fn decode(provider: LlmProvider, body: &Value) -> Option<Decoded> {
@@ -269,12 +314,12 @@ fn decode(provider: LlmProvider, body: &Value) -> Option<Decoded> {
                 .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
                 .filter_map(|part| part.get("text").and_then(Value::as_str))
                 .collect::<String>();
+            let (usage, usage_reported) =
+                usage_at(body, "/usage/input_tokens", "/usage/output_tokens");
             Some(Decoded {
                 text,
-                usage: LlmUsage {
-                    input_tokens: count(body.pointer("/usage/input_tokens")),
-                    output_tokens: count(body.pointer("/usage/output_tokens")),
-                },
+                usage,
+                usage_reported,
                 stop_reason: body
                     .get("stop_reason")
                     .and_then(Value::as_str)
@@ -289,12 +334,15 @@ fn decode(provider: LlmProvider, body: &Value) -> Option<Decoded> {
                 .iter()
                 .filter_map(|part| part.get("text").and_then(Value::as_str))
                 .collect::<String>();
+            let (usage, usage_reported) = usage_at(
+                body,
+                "/usageMetadata/promptTokenCount",
+                "/usageMetadata/candidatesTokenCount",
+            );
             Some(Decoded {
                 text,
-                usage: LlmUsage {
-                    input_tokens: count(body.pointer("/usageMetadata/promptTokenCount")),
-                    output_tokens: count(body.pointer("/usageMetadata/candidatesTokenCount")),
-                },
+                usage,
+                usage_reported,
                 stop_reason: candidate
                     .get("finishReason")
                     .and_then(Value::as_str)
@@ -304,12 +352,12 @@ fn decode(provider: LlmProvider, body: &Value) -> Option<Decoded> {
         LlmProvider::Openai | LlmProvider::Openrouter | LlmProvider::Gateway => {
             let choice = body.get("choices")?.as_array()?.first()?;
             let text = choice.pointer("/message/content")?.as_str()?.to_owned();
+            let (usage, usage_reported) =
+                usage_at(body, "/usage/prompt_tokens", "/usage/completion_tokens");
             Some(Decoded {
                 text,
-                usage: LlmUsage {
-                    input_tokens: count(body.pointer("/usage/prompt_tokens")),
-                    output_tokens: count(body.pointer("/usage/completion_tokens")),
-                },
+                usage,
+                usage_reported,
                 stop_reason: choice
                     .get("finish_reason")
                     .and_then(Value::as_str)
@@ -417,13 +465,20 @@ impl FlowActivities {
             max_tokens,
             structured: !schemas.is_empty(),
         };
+        let prompt_bytes = prompt.user.len() + prompt.system.as_ref().map_or(0, String::len);
+        let worst_case_usage = LlmUsage {
+            input_tokens: prompt_bytes as u64,
+            output_tokens: u64::from(max_tokens),
+        };
         if let Some(budget) = spec.max_cost_usd {
-            let prompt_bytes = prompt.user.len() + prompt.system.as_ref().map_or(0, String::len);
+            if known_pricing(spec.provider, &spec.model).is_none() {
+                return Err(failure("LLM_PRICING_UNKNOWN", true));
+            }
             let worst_case = estimate_cost_usd(
                 spec.provider,
                 &spec.model,
-                prompt_tokens_upper_bound(prompt_bytes),
-                u64::from(max_tokens),
+                worst_case_usage.input_tokens,
+                worst_case_usage.output_tokens,
             );
             if worst_case > budget {
                 return Err(failure("LLM_BUDGET_EXCEEDED", true));
@@ -463,14 +518,19 @@ impl FlowActivities {
             .map_err(|_| failure("LLM_PROVIDER_REJECTED", true))?;
         let decoded =
             decode(spec.provider, &body).ok_or_else(|| failure("LLM_PROVIDER_REJECTED", true))?;
-        if decoded.usage.output_tokens > u64::from(max_tokens) {
+        let usage = if decoded.usage_reported || spec.max_cost_usd.is_none() {
+            decoded.usage
+        } else {
+            worst_case_usage
+        };
+        if usage.output_tokens > u64::from(max_tokens) {
             return Err(failure("LLM_TOKEN_LIMIT_EXCEEDED", true));
         }
         let cost_usd = estimate_cost_usd(
             spec.provider,
             &spec.model,
-            decoded.usage.input_tokens,
-            decoded.usage.output_tokens,
+            usage.input_tokens,
+            usage.output_tokens,
         );
         if spec.max_cost_usd.is_some_and(|budget| cost_usd > budget) {
             return Err(failure("LLM_BUDGET_EXCEEDED", true));
@@ -494,7 +554,7 @@ impl FlowActivities {
         let output = self.externalize(&org_id, output).await?;
         Ok(LlmCompleteResult {
             output,
-            usage: decoded.usage,
+            usage,
             cost_usd,
             provider: spec.provider,
             model: spec.model,
@@ -776,7 +836,7 @@ mod tests {
         let server = mock(json_reply(200, chat("ok", 2_000_000, 1_000))).await;
         let activities = flow_activities(&[server.addr], None);
         let worst_case = spec(
-            "gpt-test",
+            "gpt-4o",
             &server,
             json!({"maxCostUsd": 0.0001, "maxTokens": 4096}),
         );
@@ -787,7 +847,7 @@ mod tests {
         );
         assert!(server.requests().is_empty());
         let actual = spec(
-            "gpt-test",
+            "gpt-4o",
             &server,
             json!({"maxCostUsd": 50.0, "maxTokens": 1000}),
         );
@@ -797,7 +857,7 @@ mod tests {
             .unwrap();
         assert!(ok.cost_usd < 50.0);
         let overrun = spec(
-            "gpt-test",
+            "gpt-4o",
             &server,
             json!({"maxCostUsd": 1.0, "maxTokens": 1000}),
         );
@@ -806,6 +866,72 @@ mod tests {
             "LLM_BUDGET_EXCEEDED",
             true,
         );
+    }
+
+    #[tokio::test]
+    async fn unknown_models_fail_closed_when_a_cost_budget_is_set() {
+        let server = mock(json_reply(200, chat("ok", 1, 1))).await;
+        let activities = flow_activities(&[server.addr], None);
+        let budgeted = spec("frontier-x", &server, json!({"maxCostUsd": 1000.0}));
+        expect_code(
+            activities.complete_llm(request(budgeted, None)).await,
+            "LLM_PRICING_UNKNOWN",
+            true,
+        );
+        assert!(server.requests().is_empty());
+        let unbudgeted = spec("frontier-x", &server, json!({}));
+        assert!(
+            activities
+                .complete_llm(request(unbudgeted, None))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn preflight_bounds_prompt_tokens_by_bytes() {
+        let server = mock(json_reply(200, chat("ok", 1, 1))).await;
+        let activities = flow_activities(&[server.addr], None);
+        let tight = spec(
+            "gpt-4o",
+            &server,
+            json!({"maxCostUsd": 0.005, "maxTokens": 1}),
+        );
+        let mut large = request(tight, None);
+        large.input = Some(json!("x".repeat(3_000)));
+        expect_code(
+            activities.complete_llm(large).await,
+            "LLM_BUDGET_EXCEEDED",
+            true,
+        );
+        assert!(server.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn omitted_usage_is_priced_at_the_worst_case_under_a_budget() {
+        let body = json!({
+            "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        });
+        let server = mock(json_reply(200, body)).await;
+        let activities = flow_activities(&[server.addr], None);
+        let budgeted = spec(
+            "gpt-4o",
+            &server,
+            json!({"maxCostUsd": 5.0, "maxTokens": 1000}),
+        );
+        let result = activities
+            .complete_llm(request(budgeted, None))
+            .await
+            .unwrap();
+        assert_eq!(result.usage.output_tokens, 1000);
+        assert!(result.usage.input_tokens > 0);
+        assert!(result.cost_usd >= 1000.0 * 10.0 / 1_000_000.0);
+        let unbudgeted = spec("gpt-4o", &server, json!({"maxTokens": 1000}));
+        let result = activities
+            .complete_llm(request(unbudgeted, None))
+            .await
+            .unwrap();
+        assert_eq!(result.usage.output_tokens, 0);
     }
 
     #[tokio::test]

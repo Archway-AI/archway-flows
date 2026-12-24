@@ -16,6 +16,8 @@ pub(crate) struct CsvParseOptions {
     pub(crate) delimiter: u8,
     pub(crate) headers: CsvHeaders,
     pub(crate) max_rows: usize,
+    pub(crate) max_cells: usize,
+    pub(crate) max_output_bytes: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -28,6 +30,7 @@ pub(crate) struct CsvGenerateOptions {
 }
 
 const BOM: &[u8] = b"\xEF\xBB\xBF";
+const CELL_OVERHEAD_BYTES: usize = 32;
 
 fn check_delimiter(delimiter: u8) -> Result<(), FormatError> {
     if delimiter.is_ascii() && !matches!(delimiter, b'"' | b'\r' | b'\n') {
@@ -49,9 +52,27 @@ struct RecordReader<'a> {
     bytes: &'a [u8],
     pos: usize,
     delimiter: u8,
+    cells: usize,
+    materialized_bytes: usize,
+    max_cells: usize,
+    max_output_bytes: usize,
 }
 
 impl RecordReader<'_> {
+    fn charge(&mut self, cells: usize, bytes: usize) -> Result<(), FormatError> {
+        self.cells = self.cells.saturating_add(cells);
+        self.materialized_bytes = self.materialized_bytes.saturating_add(bytes);
+        if self.cells > self.max_cells || self.materialized_bytes > self.max_output_bytes {
+            return Err(FormatError::LimitExceeded);
+        }
+        Ok(())
+    }
+
+    fn finish_field(&mut self, field: &mut Vec<u8>) -> Result<String, FormatError> {
+        self.charge(1, field.len().saturating_add(CELL_OVERHEAD_BYTES))?;
+        take_field(field)
+    }
+
     fn line_end(&mut self, byte: u8) -> Result<bool, FormatError> {
         match byte {
             b'\n' => Ok(true),
@@ -80,13 +101,13 @@ impl RecordReader<'_> {
                 State::FieldStart | State::Unquoted | State::QuoteInQuoted
                     if byte == self.delimiter =>
                 {
-                    record.push(take_field(&mut field)?);
+                    record.push(self.finish_field(&mut field)?);
                     state = State::FieldStart;
                 }
                 State::FieldStart | State::Unquoted | State::QuoteInQuoted
                     if self.line_end(byte)? =>
                 {
-                    record.push(take_field(&mut field)?);
+                    record.push(self.finish_field(&mut field)?);
                     return Ok(Some(record));
                 }
                 State::FieldStart if byte == b'"' => state = State::Quoted,
@@ -109,7 +130,7 @@ impl RecordReader<'_> {
         if matches!(state, State::Quoted) {
             return Err(FormatError::Malformed);
         }
-        record.push(take_field(&mut field)?);
+        record.push(self.finish_field(&mut field)?);
         Ok(Some(record))
     }
 }
@@ -136,6 +157,10 @@ pub(crate) fn csv_parse(input: &[u8], opts: &CsvParseOptions) -> Result<Value, F
         bytes,
         pos: 0,
         delimiter: opts.delimiter,
+        cells: 0,
+        materialized_bytes: 0,
+        max_cells: opts.max_cells,
+        max_output_bytes: opts.max_output_bytes,
     };
     let columns: Option<Vec<String>> = match &opts.headers {
         CsvHeaders::None => None,
@@ -150,11 +175,15 @@ pub(crate) fn csv_parse(input: &[u8], opts: &CsvParseOptions) -> Result<Value, F
     if let Some(names) = &columns {
         validate_headers(names)?;
     }
+    let key_bytes = columns
+        .as_ref()
+        .map_or(0, |names| names.iter().map(String::len).sum());
     let mut rows = Vec::new();
     while let Some(record) = reader.next_record()? {
         if rows.len() >= opts.max_rows {
             return Err(FormatError::LimitExceeded);
         }
+        reader.charge(0, key_bytes)?;
         let row = match &columns {
             None => Value::Array(record.into_iter().map(Value::String).collect()),
             Some(names) => {
@@ -305,6 +334,8 @@ mod tests {
                 delimiter: b',',
                 headers,
                 max_rows: 100,
+                max_cells: 1_000,
+                max_output_bytes: 100_000,
             },
         )
     }
@@ -395,10 +426,46 @@ mod tests {
             delimiter: b',',
             headers: CsvHeaders::FirstRow,
             max_rows: 2,
+            max_cells: 1_000,
+            max_output_bytes: 100_000,
         };
         assert!(csv_parse(b"h\n1\n2\n", &opts).is_ok());
         assert_eq!(
             csv_parse(b"h\n1\n2\n3\n", &opts),
+            Err(FormatError::LimitExceeded)
+        );
+    }
+
+    #[test]
+    fn wide_single_row_fails_fast_before_materializing() {
+        let opts = CsvParseOptions {
+            delimiter: b',',
+            headers: CsvHeaders::None,
+            max_rows: 100,
+            max_cells: 500_000,
+            max_output_bytes: 8 * 1024 * 1024,
+        };
+        let started = std::time::Instant::now();
+        assert_eq!(
+            csv_parse(&b",".repeat(600_000), &opts),
+            Err(FormatError::LimitExceeded)
+        );
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+    }
+
+    #[test]
+    fn materialized_bytes_are_bounded_by_the_output_cap() {
+        let opts = CsvParseOptions {
+            delimiter: b',',
+            headers: CsvHeaders::FirstRow,
+            max_rows: 100,
+            max_cells: 1_000,
+            max_output_bytes: 200,
+        };
+        assert!(csv_parse(b"a,b\n1,2\n", &opts).is_ok());
+        let big = format!("a,b\n{},2\n", "x".repeat(300));
+        assert_eq!(
+            csv_parse(big.as_bytes(), &opts),
             Err(FormatError::LimitExceeded)
         );
     }
@@ -409,6 +476,8 @@ mod tests {
             delimiter: b'\t',
             headers: CsvHeaders::None,
             max_rows: 10,
+            max_cells: 1_000,
+            max_output_bytes: 100_000,
         };
         let out = csv_parse(b"a\tb,c\n", &opts).unwrap();
         assert_eq!(out["rows"], json!([["a", "b,c"]]));

@@ -2,6 +2,12 @@
 mod connect;
 #[path = "support/ledger.rs"]
 mod ledger;
+#[path = "support/ledger_faults.rs"]
+mod ledger_faults;
+#[path = "support/ledger_policy.rs"]
+mod ledger_policy;
+#[path = "support/ledger_review.rs"]
+mod ledger_review;
 #[path = "support/runtime.rs"]
 mod runtime;
 

@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fmt,
     net::IpAddr,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -20,6 +20,8 @@ const MAX_BINDINGS_PER_ORG: usize = 64;
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_TOKEN_BYTES: usize = 4096;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_FETCH_ATTEMPTS: usize = 3;
+pub const DEFAULT_NEGATIVE_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,13 +45,22 @@ struct CachedOrg {
     bindings: BTreeMap<String, ConnectEndpoint>,
 }
 
+#[derive(Default)]
+struct State {
+    cache: HashMap<String, CachedOrg>,
+    failures: HashMap<String, Instant>,
+    generations: HashMap<String, u64>,
+    flights: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
+}
+
 pub struct ConnectBindingStore {
     http: Option<reqwest::Client>,
     api_url: String,
     secret: String,
     ttl: Duration,
+    negative_ttl: Duration,
     allow_loopback: bool,
-    cache: Mutex<HashMap<String, CachedOrg>>,
+    state: Mutex<State>,
 }
 
 impl fmt::Debug for ConnectBindingStore {
@@ -73,8 +84,9 @@ impl ConnectBindingStore {
             api_url: api_url.trim_end_matches('/').to_owned(),
             secret: internal_secret.to_owned(),
             ttl: DEFAULT_BINDING_TTL,
+            negative_ttl: DEFAULT_NEGATIVE_TTL,
             allow_loopback: false,
-            cache: Mutex::default(),
+            state: Mutex::default(),
         }
     }
 
@@ -88,8 +100,18 @@ impl ConnectBindingStore {
         self
     }
 
+    pub fn with_negative_ttl(mut self, ttl: Duration) -> Self {
+        self.negative_ttl = ttl;
+        self
+    }
+
     pub fn invalidate(&self, org_id: &str) -> bool {
-        self.cache.lock().unwrap().remove(org_id).is_some()
+        let mut state = self.state.lock().unwrap();
+        state.failures.remove(org_id);
+        if state.flights.contains_key(org_id) {
+            *state.generations.entry(org_id.to_owned()).or_default() += 1;
+        }
+        state.cache.remove(org_id).is_some()
     }
 
     pub async fn resolve(
@@ -97,29 +119,136 @@ impl ConnectBindingStore {
         org_id: &str,
         profile_slug: &str,
     ) -> Result<Option<ConnectEndpoint>, ConnectError> {
-        if let Some(bindings) = self.fresh(org_id) {
-            return Ok(bindings.get(profile_slug).cloned());
+        if let Some(settled) = self.settled(org_id) {
+            return settled.map(|bindings| bindings.get(profile_slug).cloned());
         }
-        let bindings = self.fetch(org_id).await?;
-        let found = bindings.get(profile_slug).cloned();
-        self.store(org_id, bindings);
-        Ok(found)
+        let gate = self.enter_flight(org_id);
+        let result = self.resolve_in_flight(org_id, &gate).await;
+        self.leave_flight(org_id, gate);
+        result.map(|bindings| bindings.get(profile_slug).cloned())
     }
 
-    fn fresh(&self, org_id: &str) -> Option<BTreeMap<String, ConnectEndpoint>> {
-        let mut cache = self.cache.lock().unwrap();
-        match cache.get(org_id) {
-            Some(entry) if entry.fetched.elapsed() < self.ttl => Some(entry.bindings.clone()),
+    async fn resolve_in_flight(
+        &self,
+        org_id: &str,
+        gate: &Arc<tokio::sync::Mutex<()>>,
+    ) -> Result<BTreeMap<String, ConnectEndpoint>, ConnectError> {
+        let _turn = gate.lock().await;
+        for _ in 0..MAX_FETCH_ATTEMPTS {
+            if let Some(settled) = self.settled(org_id) {
+                return settled;
+            }
+            let generation = self.generation(org_id);
+            match self.fetch(org_id).await {
+                Ok(bindings) => {
+                    if self.store_if_current(org_id, generation, &bindings) {
+                        return Ok(bindings);
+                    }
+                }
+                Err(error) => {
+                    self.record_failure(org_id);
+                    return Err(error);
+                }
+            }
+        }
+        Err(ConnectError::Transport)
+    }
+
+    fn settled(
+        &self,
+        org_id: &str,
+    ) -> Option<Result<BTreeMap<String, ConnectEndpoint>, ConnectError>> {
+        let mut state = self.state.lock().unwrap();
+        match state.cache.get(org_id) {
+            Some(entry) if entry.fetched.elapsed() < self.ttl => {
+                return Some(Ok(entry.bindings.clone()));
+            }
             Some(_) => {
-                cache.remove(org_id);
+                state.cache.remove(org_id);
+            }
+            None => {}
+        }
+        match state.failures.get(org_id) {
+            Some(failed) if failed.elapsed() < self.negative_ttl => {
+                Some(Err(ConnectError::Transport))
+            }
+            Some(_) => {
+                state.failures.remove(org_id);
                 None
             }
             None => None,
         }
     }
 
+    fn enter_flight(&self, org_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut state = self.state.lock().unwrap();
+        state.flights.entry(org_id.to_owned()).or_default().clone()
+    }
+
+    fn leave_flight(&self, org_id: &str, gate: Arc<tokio::sync::Mutex<()>>) {
+        let mut state = self.state.lock().unwrap();
+        if Arc::strong_count(&gate) <= 2 {
+            state.flights.remove(org_id);
+            state.generations.remove(org_id);
+        }
+    }
+
+    fn generation(&self, org_id: &str) -> u64 {
+        self.state
+            .lock()
+            .unwrap()
+            .generations
+            .get(org_id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn store_if_current(
+        &self,
+        org_id: &str,
+        generation: u64,
+        bindings: &BTreeMap<String, ConnectEndpoint>,
+    ) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let current = state.generations.get(org_id).copied().unwrap_or_default();
+        if current != generation {
+            return false;
+        }
+        state.failures.remove(org_id);
+        Self::insert(&mut state.cache, org_id, bindings.clone());
+        true
+    }
+
+    fn record_failure(&self, org_id: &str) {
+        let mut state = self.state.lock().unwrap();
+        let negative_ttl = self.negative_ttl;
+        state
+            .failures
+            .retain(|_, failed| failed.elapsed() < negative_ttl);
+        if state.failures.len() >= MAX_CACHED_ORGS
+            && !state.failures.contains_key(org_id)
+            && let Some(oldest) = state
+                .failures
+                .iter()
+                .min_by_key(|(_, failed)| **failed)
+                .map(|(org, _)| org.clone())
+        {
+            state.failures.remove(&oldest);
+        }
+        state.failures.insert(org_id.to_owned(), Instant::now());
+    }
+
+    #[cfg(test)]
     pub(crate) fn store(&self, org_id: &str, bindings: BTreeMap<String, ConnectEndpoint>) {
-        let mut cache = self.cache.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        Self::insert(&mut state.cache, org_id, bindings);
+    }
+
+    fn insert(
+        cache: &mut HashMap<String, CachedOrg>,
+        org_id: &str,
+        bindings: BTreeMap<String, ConnectEndpoint>,
+    ) {
         if cache.len() >= MAX_CACHED_ORGS
             && !cache.contains_key(org_id)
             && let Some(oldest) = cache
@@ -154,7 +283,6 @@ impl ConnectBindingStore {
             .map_err(|_| ConnectError::Transport)?;
         match response.status() {
             StatusCode::OK => {}
-            StatusCode::NOT_FOUND => return Ok(BTreeMap::new()),
             _ => return Err(ConnectError::Transport),
         }
         let mut body = Vec::new();
@@ -255,15 +383,15 @@ mod tests {
     };
     use axum::{Json, Router, extract::State, http::HeaderMap, routing::get};
     use serde_json::{Value, json};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 
     struct Api {
         url: String,
         hits: Arc<AtomicUsize>,
         body: Arc<Mutex<Value>>,
+        status: Arc<AtomicU16>,
+        hold_first: Arc<AtomicBool>,
+        release: Arc<tokio::sync::Notify>,
     }
 
     async fn api(initial: Value) -> Api {
@@ -271,10 +399,16 @@ mod tests {
         struct Shared {
             hits: Arc<AtomicUsize>,
             body: Arc<Mutex<Value>>,
+            status: Arc<AtomicU16>,
+            hold_first: Arc<AtomicBool>,
+            release: Arc<tokio::sync::Notify>,
         }
         let shared = Shared {
             hits: Arc::default(),
             body: Arc::new(Mutex::new(initial)),
+            status: Arc::new(AtomicU16::new(200)),
+            hold_first: Arc::default(),
+            release: Arc::default(),
         };
         let app = Router::new()
             .route(
@@ -307,7 +441,13 @@ mod tests {
                         if body.get(&org).is_some() {
                             body = body[&org].clone();
                         }
-                        (axum::http::StatusCode::OK, Json(body))
+                        if state.hold_first.swap(false, Ordering::SeqCst) {
+                            state.release.notified().await;
+                        }
+                        let status =
+                            axum::http::StatusCode::from_u16(state.status.load(Ordering::SeqCst))
+                                .unwrap();
+                        (status, Json(body))
                     },
                 ),
             )
@@ -319,6 +459,9 @@ mod tests {
             url,
             hits: shared.hits,
             body: shared.body,
+            status: shared.status,
+            hold_first: shared.hold_first,
+            release: shared.release,
         }
     }
 
@@ -466,7 +609,110 @@ mod tests {
         for n in 0..MAX_CACHED_ORGS + 5 {
             store.resolve(&format!("org-{n}"), "primary").await.unwrap();
         }
-        assert_eq!(store.cache.lock().unwrap().len(), MAX_CACHED_ORGS);
+        assert_eq!(store.state.lock().unwrap().cache.len(), MAX_CACHED_ORGS);
+    }
+
+    #[tokio::test]
+    async fn not_found_is_a_transport_error_and_never_cached_as_empty() {
+        let api = api(json!({"bindings":[binding("primary","http://127.0.0.1:9/a","one")]})).await;
+        api.status.store(404, Ordering::SeqCst);
+        let store = store(&api).with_negative_ttl(Duration::from_millis(40));
+        let error = store.resolve("shop", "primary").await.unwrap_err();
+        assert_eq!(error.code(), "CONNECT_TRANSPORT");
+        api.status.store(200, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            store
+                .resolve("shop", "primary")
+                .await
+                .unwrap()
+                .unwrap()
+                .bearer,
+            "one"
+        );
+    }
+
+    #[tokio::test]
+    async fn failures_are_negatively_cached_briefly() {
+        let api = api(json!({"bindings":[binding("primary","http://127.0.0.1:9/a","one")]})).await;
+        api.status.store(500, Ordering::SeqCst);
+        let store = store(&api).with_negative_ttl(Duration::from_millis(60));
+        for _ in 0..4 {
+            assert!(store.resolve("shop", "primary").await.is_err());
+        }
+        assert_eq!(api.hits.load(Ordering::SeqCst), 1);
+        assert!(store.resolve("other", "primary").await.is_err());
+        assert_eq!(api.hits.load(Ordering::SeqCst), 2);
+        api.status.store(200, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(store.resolve("shop", "primary").await.unwrap().is_some());
+        assert_eq!(api.hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn invalidation_resets_the_negative_cache() {
+        let api = api(json!({"bindings":[binding("primary","http://127.0.0.1:9/a","one")]})).await;
+        api.status.store(500, Ordering::SeqCst);
+        let store = store(&api);
+        assert!(store.resolve("shop", "primary").await.is_err());
+        api.status.store(200, Ordering::SeqCst);
+        store.invalidate("shop");
+        assert!(store.resolve("shop", "primary").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn concurrent_resolves_share_one_fetch() {
+        let api = api(json!({"bindings":[binding("primary","http://127.0.0.1:9/a","one")]})).await;
+        api.hold_first.store(true, Ordering::SeqCst);
+        let store = Arc::new(store(&api));
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let store = store.clone();
+                tokio::spawn(async move { store.resolve("shop", "primary").await })
+            })
+            .collect();
+        while api.hits.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        api.release.notify_one();
+        for task in tasks {
+            assert_eq!(task.await.unwrap().unwrap().unwrap().bearer, "one");
+        }
+        assert_eq!(api.hits.load(Ordering::SeqCst), 1);
+        assert!(store.state.lock().unwrap().flights.is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalidation_during_an_inflight_fetch_discards_the_stale_result() {
+        let api =
+            api(json!({"bindings":[binding("primary","http://127.0.0.1:9/a","revoked")]})).await;
+        api.hold_first.store(true, Ordering::SeqCst);
+        let store = Arc::new(store(&api));
+        let pending = {
+            let store = store.clone();
+            tokio::spawn(async move { store.resolve("shop", "primary").await })
+        };
+        while api.hits.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        *api.body.lock().unwrap() =
+            json!({"bindings":[binding("primary","http://127.0.0.1:9/a","rotated")]});
+        store.invalidate("shop");
+        api.release.notify_one();
+        assert_eq!(pending.await.unwrap().unwrap().unwrap().bearer, "rotated");
+        assert_eq!(api.hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            store
+                .resolve("shop", "primary")
+                .await
+                .unwrap()
+                .unwrap()
+                .bearer,
+            "rotated"
+        );
+        assert_eq!(api.hits.load(Ordering::SeqCst), 2);
+        assert!(store.state.lock().unwrap().generations.is_empty());
     }
 
     #[tokio::test]
