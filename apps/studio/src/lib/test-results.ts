@@ -20,29 +20,45 @@ function formatLeaf(value: unknown): string {
   }
 }
 
-export function flattenResult(value: unknown): ResultRow[] {
+export interface FlattenedResult {
+  readonly rows: ResultRow[];
+  readonly truncated: boolean;
+  readonly totalCount: number;
+}
+
+export function flattenResultRows(value: unknown): FlattenedResult {
   const rows: ResultRow[] = [];
+  let totalCount = 0;
+  const add = (name: string, text: string) => {
+    totalCount += 1;
+    if (rows.length < MAX_ROWS) rows.push({ name, value: text });
+  };
   const visit = (current: unknown, path: string, depth: number) => {
-    if (rows.length >= MAX_ROWS) return;
     const isContainer = current !== null && typeof current === 'object';
     if (!isContainer || depth >= MAX_DEPTH) {
-      rows.push({ name: path || 'Result', value: formatLeaf(current) });
+      add(path || 'Result', formatLeaf(current));
       return;
     }
     const entries = Array.isArray(current)
       ? current.map((item, index) => [String(index), item] as const)
       : Object.entries(current as Record<string, unknown>);
     if (entries.length === 0) {
-      rows.push({ name: path || 'Result', value: Array.isArray(current) ? 'No items' : 'Empty' });
+      add(path || 'Result', Array.isArray(current) ? 'No items' : 'Empty');
       return;
     }
-    for (const [key, item] of entries) {
-      visit(item, path ? `${path}.${key}` : key, depth + 1);
-      if (rows.length >= MAX_ROWS) return;
-    }
+    for (const [key, item] of entries) visit(item, path ? `${path}.${key}` : key, depth + 1);
   };
   visit(value, '', 0);
-  return rows;
+  return { rows, truncated: totalCount > rows.length, totalCount };
+}
+
+export function flattenResult(value: unknown): ResultRow[] {
+  return flattenResultRows(value).rows;
+}
+
+export function truncationNotice(result: FlattenedResult): string | null {
+  if (!result.truncated) return null;
+  return `Showing first ${result.rows.length} of ${result.totalCount} fields. Switch to JSON to see everything.`;
 }
 
 const STEP_WORDS: Record<string, string> = {

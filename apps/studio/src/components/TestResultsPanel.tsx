@@ -3,12 +3,14 @@
 import { AlertCircle, ChevronDown, Pin } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import {
-  flattenResult,
+  flattenResultRows,
+  truncationNotice,
   resolveSelectedEntryIndex,
   stepStateWord,
   testDataLabel,
   type TestDataChoice,
 } from '../lib/test-results';
+import { focusFirstMenuItem, handleMenuKeyDown } from '../lib/menu-keys';
 import { pinConfirmationVisible, pinValueKey } from '../lib/test-path';
 import type { StudioRun } from '../lib/types';
 
@@ -29,8 +31,10 @@ export function TestDataMenu({
 }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
+  const buttonRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (!open) return;
+    focusFirstMenuItem(rootRef.current);
     const onPointer = (event: PointerEvent) => {
       if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
     };
@@ -45,14 +49,17 @@ export function TestDataMenu({
     <div
       ref={rootRef}
       className="studio-menu-anchor studio-test-data"
-      onKeyDown={event => {
-        if (event.key === 'Escape' && open) {
-          event.stopPropagation();
-          setOpen(false);
-        }
-      }}
+      onKeyDown={event =>
+        handleMenuKeyDown(event, {
+          open,
+          root: rootRef.current,
+          close: () => setOpen(false),
+          restoreFocus: () => buttonRef.current?.focus(),
+        })
+      }
     >
       <button
+        ref={buttonRef}
         type="button"
         className="studio-button"
         aria-haspopup="menu"
@@ -102,7 +109,9 @@ export function TestDataMenu({
 
 function ResultView({ value }: { value: unknown }) {
   const [view, setView] = useState<'table' | 'json'>('table');
-  const rows = flattenResult(value);
+  const flattened = flattenResultRows(value);
+  const rows = flattened.rows;
+  const notice = truncationNotice(flattened);
   return (
     <div className="studio-test-result">
       <div className="studio-segmented" role="group" aria-label="Result view">
@@ -114,6 +123,7 @@ function ResultView({ value }: { value: unknown }) {
         </button>
       </div>
       {view === 'table' ? (
+        <>
         <table className="studio-result-table">
           <thead>
             <tr>
@@ -130,6 +140,8 @@ function ResultView({ value }: { value: unknown }) {
             ))}
           </tbody>
         </table>
+        {notice && <p className="studio-muted" role="status">{notice}</p>}
+        </>
       ) : (
         <pre className="studio-test-output mono">{JSON.stringify(value ?? null, null, 2)}</pre>
       )}

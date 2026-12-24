@@ -972,7 +972,7 @@ describe('Wave 5A slice 2 direction switch, snap and Tidy up', () => {
     expect(DIRECTION_CHOICES.map(choice => choice.label)).toEqual(['Left to right', 'Top to bottom']);
     expect(describeDirectionSwitch('down')).toBe('Steps arranged top to bottom');
     expect(describeDirectionSwitch('right')).toBe('Steps arranged left to right');
-    expect(canvasSource).toMatch(/\{editable &&\s*DIRECTION_CHOICES\.map/);
+    expect(canvasSource).toMatch(/onSwitchDirection &&\s*DIRECTION_CHOICES\.map/);
     expect(canvasSource).toContain('aria-label={choice.label}');
     expect(canvasSource).toContain('className="studio-canvas-toast-action"');
     expect(canvasSource).toMatch(/onUndoRef\.current\?\.\(\);/);
@@ -1019,7 +1019,7 @@ describe('Wave 5A slice 2 direction switch, snap and Tidy up', () => {
     const tidied = applyAutoLayoutToFlow(down);
     expect(tidied.ui?.positions).toEqual(layoutFlow(down, 'down'));
     expect(tidied.ui?.notes).toEqual(arranged.ui?.notes);
-    expect(workspaceSource).toContain('aria-label="Tidy up"');
+    expect(workspaceSource).toContain("{ label: 'Tidy up', onSelect: handleAutoLayout, disabled: !editable }");
     expect(workspaceSource).toMatch(/function handleAutoLayout\(\) \{\s*if \(!editable\) return;\s*commitFlow\(applyAutoLayoutToFlow\(flow\)\);/);
   });
 });

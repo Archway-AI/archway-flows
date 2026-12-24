@@ -756,7 +756,7 @@ describe('round 2 review regressions', () => {
 
   it('keeps the shared mobile action bar clearance under the editor', () => {
     const css = readFileSync(new URL('../../studio.css', import.meta.url), 'utf8');
-    const desktop = css.slice(css.indexOf('@media (min-width: 48.0625rem) {'));
+    const desktop = css.slice(css.indexOf('@media (min-width: 48.0625rem) {\n  .aui-frame:has'));
     expect(desktop).toMatch(/^@media \(min-width: 48\.0625rem\) \{\s*\.aui-frame:has\(\.studio-frame-body > \.studio-workspace\) \.aui-frame__main \{\s*padding: 0;/);
     const mobile = css.slice(css.indexOf('@media (max-width: 48rem) {'));
     expect(mobile).toMatch(/\.aui-frame__main \{\s*padding-top: 0;\s*padding-right: 0;\s*padding-left: 0;\s*\}/);
@@ -1445,7 +1445,7 @@ describe('Codex round 6 regressions', () => {
 
   it('keeps Flow settings mounted but hidden while the picker is open so Escape can restore focus', () => {
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
-    expect(workspace).toContain('<aside className="studio-inspector studio-panel nokey" aria-label="Flow settings" hidden={showPicker}>');
+    expect(workspace).toMatch(/<aside\s+className="studio-inspector studio-panel nokey"\s+aria-label="Flow settings"\s+hidden=\{showPicker\}/);
     const openPicker = workspace.slice(workspace.indexOf('const openPicker = useCallback('), workspace.indexOf('const tabRef = useRef(tab);'));
     expect(openPicker).not.toContain('setSettingsOpen(false)');
   });
@@ -1552,8 +1552,8 @@ describe('Codex round 7 regressions', () => {
 
   it('keeps Backspace and Delete inside the sticky note and Flow settings panels', () => {
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
-    expect(workspace).toContain('<aside className="studio-inspector studio-panel nokey" aria-label="Sticky note settings" hidden={showPicker}>');
-    expect(workspace).toContain('<aside className="studio-inspector studio-panel nokey" aria-label="Flow settings" hidden={showPicker}>');
+    expect(workspace).toMatch(/<aside\s+className="studio-inspector studio-panel nokey"\s+aria-label="Sticky note settings"\s+hidden=\{showPicker\}/);
+    expect(workspace).toMatch(/<aside\s+className="studio-inspector studio-panel nokey"\s+aria-label="Flow settings"\s+hidden=\{showPicker\}/);
     expect(workspace).not.toMatch(/className="studio-inspector studio-panel" aria-label=/);
   });
 

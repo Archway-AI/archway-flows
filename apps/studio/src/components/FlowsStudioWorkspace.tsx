@@ -87,7 +87,9 @@ import type {
   StudioStickyNote,
 } from '../lib/types';
 import { validateStudioFlow } from '../lib/validation';
-import { buildCheckReport, publishBlocked } from '../lib/check-findings';
+import { buildCheckReport, collectNodes, publishBlocked, selectableStepId } from '../lib/check-findings';
+import { runState } from '../lib/run-words';
+import { focusFirstMenuItem, handleMenuKeyDown, handlePanelEscape } from '../lib/menu-keys';
 import {
   buildEditorActions,
   EDITOR_VIEWS,
@@ -220,7 +222,7 @@ export function selectCopilotConnectTools(
 
 export function stepDisplayName(flow: StudioFlow, nodeId: string): string {
   const isTrigger = flow.trigger.id === nodeId;
-  const node = isTrigger ? flow.trigger : flow.nodes.find(entry => entry.id === nodeId);
+  const node = isTrigger ? flow.trigger : collectNodes(flow.nodes).find(entry => entry.id === nodeId);
   if (!node) return 'Removed step';
   if (typeof node.title === 'string' && node.title.trim()) return node.title.trim();
   if (typeof node.name === 'string' && node.name.trim()) return node.name.trim();
@@ -241,6 +243,7 @@ function MoreMenu({ items }: { items: readonly MoreMenuItem[] }) {
   const buttonRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (!open) return;
+    focusFirstMenuItem(rootRef.current);
     const onPointer = (event: PointerEvent) => {
       if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
     };
@@ -251,13 +254,14 @@ function MoreMenu({ items }: { items: readonly MoreMenuItem[] }) {
     <div
       ref={rootRef}
       className="studio-menu-anchor"
-      onKeyDown={event => {
-        if (event.key === 'Escape' && open) {
-          event.stopPropagation();
-          setOpen(false);
-          buttonRef.current?.focus();
-        }
-      }}
+      onKeyDown={event =>
+        handleMenuKeyDown(event, {
+          open,
+          root: rootRef.current,
+          close: () => setOpen(false),
+          restoreFocus: () => buttonRef.current?.focus(),
+        })
+      }
     >
       <button
         ref={buttonRef}
@@ -968,10 +972,52 @@ export function FlowsStudioWorkspace({
     if (item) addPaletteItem(item, position);
   }
 
+  function focusLater(find: () => HTMLElement | null | undefined) {
+    window.requestAnimationFrame(() => {
+      const target = find();
+      if (!target) return;
+      if (!target.hasAttribute('tabindex') && !/^(BUTTON|INPUT|SELECT|TEXTAREA|A)$/.test(target.tagName)) {
+        target.setAttribute('tabindex', '-1');
+      }
+      target.focus();
+    });
+  }
+
+  function canvasFocusTarget(nodeId?: string): HTMLElement | null {
+    const root = rootRef.current;
+    if (!root) return null;
+    if (nodeId) {
+      const node = Array.from(root.querySelectorAll<HTMLElement>('.react-flow__node')).find(
+        entry => entry.getAttribute('data-id') === nodeId,
+      );
+      if (node) return node;
+    }
+    return root.querySelector<HTMLElement>('.react-flow') ?? root.querySelector<HTMLElement>('.studio-canvas');
+  }
+
+  function closeCheck() {
+    setCheckOpen(false);
+    focusLater(() => rootRef.current?.querySelector<HTMLElement>('.studio-check-button'));
+  }
+
+  function closeSelectedPanel() {
+    const closing = selectedNodeIdRef.current;
+    updateSelectedNode('');
+    focusLater(() => canvasFocusTarget(closing));
+  }
+
+  function closeFlowSettings() {
+    setSettingsOpen(false);
+    focusLater(() => rootRef.current?.querySelector<HTMLElement>('.studio-more-button'));
+  }
+
   function handleCanvasSelect(nodeId: string) {
     closePicker();
     setSettingsOpen(false);
-    if (nodeId) setCheckOpen(false);
+    if (nodeId) {
+      setCheckOpen(false);
+      setCopilotOpen(false);
+    }
     setDryRunStepSelection(null);
     updateSelectedNode(nodeId);
   }
@@ -980,6 +1026,7 @@ export function FlowsStudioWorkspace({
     closePicker();
     setSettingsOpen(false);
     setCheckOpen(false);
+    setCopilotOpen(false);
     setDryRunStepSelection(dryRun ? { run: dryRun, index } : null);
     updateSelectedNode(nodeId);
   }
@@ -1003,18 +1050,22 @@ export function FlowsStudioWorkspace({
   }
 
   function showStepFromCheck(nodeId: string) {
+    const targetId = selectableStepId(flow, nodeId);
     setCheckOpen(false);
+    setCopilotOpen(false);
     closePicker();
     setSettingsOpen(false);
     setPanelTab('setup');
-    updateSelectedNode(nodeId);
-    setFocusNodeRequest(previous => ({ id: nodeId, seq: (previous?.seq ?? 0) + 1 }));
+    updateSelectedNode(targetId);
+    setFocusNodeRequest(previous => ({ id: targetId, seq: (previous?.seq ?? 0) + 1 }));
+    focusLater(() => canvasFocusTarget(targetId));
   }
 
   function openFlowSettings() {
     updateTab('editor');
     closePicker();
     setCheckOpen(false);
+    setCopilotOpen(false);
     updateSelectedNode('');
     setSettingsOpen(true);
   }
@@ -1027,6 +1078,10 @@ export function FlowsStudioWorkspace({
 
   function handleAddStickyNote() {
     if (!editable) return;
+    setCheckOpen(false);
+    setSettingsOpen(false);
+    setCopilotOpen(false);
+    closePicker();
     const existingNotes = flow.ui?.notes ?? [];
     const nextNote: StudioStickyNote = {
       id: `note_${existingNotes.length + 1}`,
@@ -1322,6 +1377,7 @@ export function FlowsStudioWorkspace({
       onQueryChange?.({ tab: 'editor', run: run.id });
       setPanelTab('results');
       setCheckOpen(false);
+      setCopilotOpen(false);
       setSettingsOpen(false);
       setPickerOpen(false);
       setPendingSource(null);
@@ -1507,8 +1563,8 @@ export function FlowsStudioWorkspace({
         ...(versionLabel ? { versionLabel } : {}),
         totalRuns: serverRuns.length,
         runsCapped: serverRuns.length >= 50,
-        heldRuns: serverRuns.filter(r => r.status === 'waiting_approval' || r.status === 'waiting').length,
-        failedRuns: serverRuns.filter(r => r.status === 'failed' || r.status === 'start_failed').length,
+        heldRuns: serverRuns.filter(r => runState(r).filter === 'waiting_approval').length,
+        failedRuns: serverRuns.filter(r => runState(r).filter === 'failed').length,
       });
     });
     return () => {
@@ -1747,6 +1803,8 @@ export function FlowsStudioWorkspace({
                 if (!copilotOpen) {
                   closePicker();
                   setCheckOpen(false);
+                  setSettingsOpen(false);
+                  updateSelectedNode('');
                 }
                 setCopilotOpen(open => !open);
               }}
@@ -1905,18 +1963,23 @@ export function FlowsStudioWorkspace({
             report={checkReport}
             stepName={stepName}
             onShowStep={showStepFromCheck}
-            onClose={() => setCheckOpen(false)}
+            onClose={closeCheck}
             focusFirstProblem={checkFocus.first}
             focusToken={checkFocus.token}
             hidden={showPicker}
           />
         ) : selectedNote ? (
-          <aside className="studio-inspector studio-panel nokey" aria-label="Sticky note settings" hidden={showPicker}>
+          <aside
+            className="studio-inspector studio-panel nokey"
+            aria-label="Sticky note settings"
+            hidden={showPicker}
+            onKeyDown={event => handlePanelEscape(event, closeSelectedPanel)}
+          >
             <div className="studio-panel-header">
               <h2>Sticky note</h2>
               <div className="studio-panel-header-end">
                 <span className="studio-code-tag mono">{selectedNote.id}</span>
-                <button type="button" className="studio-icon-button" aria-label="Close inspector" onClick={() => updateSelectedNode('')}>
+                <button type="button" className="studio-icon-button" aria-label="Close inspector" onClick={closeSelectedPanel}>
                   <X size={15} aria-hidden="true" />
                 </button>
               </div>
@@ -1993,7 +2056,7 @@ export function FlowsStudioWorkspace({
             prepareStepTest={prepareStepTest}
             onChange={handleUpdateNode}
             onDelete={!isSelectedTrigger ? handleDeleteSelectedNode : undefined}
-            onClose={() => updateSelectedNode('')}
+            onClose={closeSelectedPanel}
             testSteps={dryRunMatchesDraft ? (dryRun?.steps ?? []) : []}
             testStep={dryRunMatchesDraft ? selectedDryRunStep : undefined}
             testRunActive={dryRunMatchesDraft}
@@ -2023,11 +2086,16 @@ export function FlowsStudioWorkspace({
             }
           />
         ) : (
-          <aside className="studio-inspector studio-panel nokey" aria-label="Flow settings" hidden={showPicker}>
+          <aside
+            className="studio-inspector studio-panel nokey"
+            aria-label="Flow settings"
+            hidden={showPicker}
+            onKeyDown={event => handlePanelEscape(event, closeFlowSettings)}
+          >
             <div className="studio-panel-header">
               <h2>Flow settings</h2>
               <div className="studio-panel-header-end">
-                                <button type="button" className="studio-icon-button" aria-label="Close flow settings" onClick={() => setSettingsOpen(false)}>
+                                <button type="button" className="studio-icon-button" aria-label="Close flow settings" onClick={closeFlowSettings}>
                   <X size={15} aria-hidden="true" />
                 </button>
               </div>

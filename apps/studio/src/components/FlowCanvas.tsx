@@ -3,7 +3,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FocusEvent as ReactFocusEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from 'react';
 import {
   addEdge,
-  Background,
   getNodesBounds,
   getViewportForBounds,
   MiniMap,

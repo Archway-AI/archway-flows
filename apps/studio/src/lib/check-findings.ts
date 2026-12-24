@@ -63,18 +63,39 @@ export function suggestionForRule(rule: string): string {
 
 const DIRECT_MESSAGE_TOOL = /^(?:resend|postmark|twilio)[._]|(?:^|[._])send_(?:email|sms)(?:[._]|$)/i;
 
-function collectNodes(nodes: readonly StudioNode[], depth = 0): StudioNode[] {
+function asNodeList(value: unknown): StudioNode[] {
+  if (Array.isArray(value)) return value.filter((entry): entry is StudioNode => Boolean(entry) && typeof entry === 'object');
+  if (value && typeof value === 'object' && Array.isArray((value as { nodes?: unknown }).nodes)) {
+    return asNodeList((value as { nodes: unknown }).nodes);
+  }
+  return [];
+}
+
+function childNodeLists(node: StudioNode): StudioNode[][] {
+  const lists: StudioNode[][] = [asNodeList(node.body), asNodeList(node.definition), asNodeList(node.nodes)];
+  if (Array.isArray(node.branches)) {
+    for (const branch of node.branches) lists.push(asNodeList(branch));
+  }
+  return lists;
+}
+
+export function collectNodes(nodes: readonly StudioNode[], depth = 0): StudioNode[] {
   if (depth > 8) return [];
   const all: StudioNode[] = [];
   for (const node of nodes) {
     all.push(node);
-    const definition = node.definition;
-    if (definition && typeof definition === 'object' && !Array.isArray(definition)) {
-      const inner = (definition as { nodes?: unknown }).nodes;
-      if (Array.isArray(inner)) all.push(...collectNodes(inner as StudioNode[], depth + 1));
-    }
+    for (const list of childNodeLists(node)) all.push(...collectNodes(list, depth + 1));
   }
   return all;
+}
+
+export function selectableStepId(flow: StudioFlow, nodeId: string): string {
+  if (flow.trigger.id === nodeId) return nodeId;
+  for (const top of flow.nodes) {
+    if (top.id === nodeId) return nodeId;
+    if (collectNodes([top]).some(entry => entry.id === nodeId)) return top.id;
+  }
+  return nodeId;
 }
 
 export function isDirectMessageStep(node: StudioNode): boolean {

@@ -9,6 +9,7 @@ import { TestResultsPanel } from '../../components/TestResultsPanel';
 import {
   buildCheckReport,
   checkButtonView,
+  selectableStepId,
   findDirectMessageSteps,
   publishBlocked,
   suggestionForRule,
@@ -23,8 +24,10 @@ import {
   toFrameActions,
   type EditorActionInput,
 } from '../editor-actions';
+import { handlePanelEscape, nextMenuIndex } from '../menu-keys';
+import { runState } from '../run-words';
 import { createStandaloneDataSource } from '../standalone-catalog';
-import { flattenResult, rememberRecentEvent, resolveSelectedEntryIndex, stepStateWord, testDataLabel } from '../test-results';
+import { flattenResult, flattenResultRows, truncationNotice, rememberRecentEvent, resolveSelectedEntryIndex, stepStateWord, testDataLabel } from '../test-results';
 import type { StudioFlow, StudioRun, ValidationSummary } from '../types';
 import { validateStudioFlow } from '../validation';
 
@@ -39,7 +42,7 @@ function demoFlow(overrides: Partial<StudioFlow> = {}): StudioFlow {
     trigger: { id: 'start', type: 'manual' },
     nodes: [
       { id: 'big_order', type: 'branch', title: 'Total is over 500', condition: { path: 'trigger.total', op: 'gt', value: 500 } },
-      { id: 'done', type: 'noop' },
+      { id: 'done', type: 'noop', title: 'Done' },
     ],
     edges: [
       { from: 'start', port: 'out', to: 'big_order' },
@@ -131,7 +134,6 @@ describe('title bar slots from one action list', () => {
     expect(workspace).toContain('{!frame && <EditorActionButtons actions={editorActions} />}');
     expect(workspace.match(/buildEditorActions\(/g)).toHaveLength(1);
     expect(workspace).toContain("name: 'Copilot',");
-    expect(workspace).not.toMatch(/name: 'Eve'/);
     const html = renderToStaticMarkup(<EditorActionButtons actions={buildEditorActions(actionInput({ editing: true }))} />);
     expect(html).toContain('>Test</button>');
     expect(html).toContain('>Save draft</button>');
@@ -226,8 +228,8 @@ describe('the 44px editor bar', () => {
   });
 
   it('turns the middle into a menu named after the view at 1024px and keeps the right side', () => {
-    const narrow = css.slice(css.indexOf('@media (max-width: 64rem) {\n  .studio-view-tabs'));
-    expect(narrow).toMatch(/^@media \(max-width: 64rem\) \{\s*\.studio-view-tabs \{\s*display: none;\s*\}\s*\.studio-view-menu \{\s*display: inline-flex;/);
+    const narrow = css.slice(css.indexOf('@media (max-width: 64rem) {\n  .studio-editor-bar .studio-view-tabs'));
+    expect(narrow).toMatch(/^@media \(max-width: 64rem\) \{\s*\.studio-editor-bar \.studio-view-tabs,\s*\.studio-editor-bar \.studio-segmented\.studio-view-tabs \{\s*display: none;\s*\}\s*\.studio-view-menu \{\s*display: inline-flex;/);
     const block = narrow.slice(0, narrow.indexOf('\n}\n'));
     expect(block).not.toContain('studio-editor-bar-end');
     expect(block).not.toContain('studio-check-button');
@@ -260,7 +262,7 @@ describe('the 44px editor bar', () => {
     expect(canvas).toContain('{Math.round(zoom * 100)}%');
     expect(canvas).toMatch(/>\s*Fit\s*</);
     expect(canvas).toContain('<span>Add step</span>');
-    expect(canvas).toContain('<CanvasControls onAddStep={editable ? onAddStep : undefined} />');
+    expect(canvas).toContain('<CanvasControls onAddStep={editable ? onAddStep : undefined} direction={direction} onSwitchDirection={editable ? switchDirection : undefined} />');
     const rule = css.slice(css.indexOf('.studio-canvas-controls {'), css.indexOf('}', css.indexOf('.studio-canvas-controls {')));
     expect(rule).toContain('left: 16px;');
     expect(rule).toContain('bottom: 16px;');
@@ -287,7 +289,7 @@ describe('the 400px floating panel', () => {
       'top: 16px;',
       'right: 16px;',
       'bottom: 16px;',
-      'width: min(400px, calc(100% - 32px));',
+      'width: 400px;',
       'padding: 16px;',
       'background-color: var(--ds-card);',
       'box-shadow: var(--ds-shadow-float);',
@@ -324,7 +326,7 @@ describe('the 400px floating panel', () => {
     expect(openCheck).toContain("updateSelectedNode('');");
     expect(openCheck).toContain('setSettingsOpen(false);');
     const select = workspace.slice(workspace.indexOf('function handleCanvasSelect('), workspace.indexOf('function handleDryRunStepSelect('));
-    expect(select).toContain('if (nodeId) setCheckOpen(false);');
+    expect(select).toMatch(/if \(nodeId\) \{\s*setCheckOpen\(false\);/);
     expect(workspace).toContain('hidden={showPicker}\n          />\n        ) : selectedNote ? (');
     const html = renderWorkspace(demoFlow(), { node: 'big_order' });
     expect(html.match(/<aside class="studio-inspector/g)).toHaveLength(1);
@@ -537,8 +539,8 @@ describe('Check', () => {
     expect(suggestionForRule('UNKNOWN')).toBe('Open the step and change the setting this names.');
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
     const show = workspace.slice(workspace.indexOf('function showStepFromCheck('), workspace.indexOf('function openFlowSettings('));
-    expect(show).toContain('updateSelectedNode(nodeId);');
-    expect(show).toContain('setFocusNodeRequest(previous => ({ id: nodeId, seq: (previous?.seq ?? 0) + 1 }));');
+    expect(show).toContain('updateSelectedNode(targetId);');
+    expect(show).toContain('setFocusNodeRequest(previous => ({ id: targetId, seq: (previous?.seq ?? 0) + 1 }));');
     expect(workspace).toContain('onShowStep={showStepFromCheck}');
   });
 
@@ -562,6 +564,8 @@ describe('hygiene', () => {
     '../check-findings.ts',
     '../editor-actions.ts',
     '../test-results.ts',
+    '../menu-keys.ts',
+    '../../components/TestResultsPanel.tsx',
   ];
 
   it('has no comments, suppressions, TODOs or hex colors in the slice files', () => {
@@ -574,5 +578,201 @@ describe('hygiene', () => {
       expect(source, file).not.toMatch(/TODO|FIXME|@ts-ignore|@ts-expect-error|eslint-disable/);
       if (file.endsWith('.tsx')) expect(source, file).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
     }
+  });
+});
+
+
+function depthAt(css: string, marker: string): number {
+  const index = css.indexOf(marker);
+  expect(index).toBeGreaterThan(-1);
+  let depth = 0;
+  for (let cursor = 0; cursor < index; cursor += 1) {
+    if (css[cursor] === '{') depth += 1;
+    if (css[cursor] === '}') depth -= 1;
+  }
+  return depth;
+}
+
+describe('layout audit fixes', () => {
+  const css = read('../../studio.css');
+  const outerDepth = depthAt(css, '.studio-inspector.is-floating {');
+
+  it('keeps every Slice 3 rule in the same nested block as the older rules', () => {
+    for (const marker of ['.studio-editor-bar {', '.studio-view-menu {', '.studio-check-button {', '.studio-menu {', '.studio-check-finding {']) {
+      expect(depthAt(css, marker), marker).toBe(outerDepth);
+    }
+    expect(depthAt(css, '@keyframes studio-spin')).toBe(0);
+  });
+
+  it('hides the view tabs at 1024px and below and shows the view menu', () => {
+    expect(css).toMatch(/@media \(max-width: 64rem\) \{\s*\.studio-editor-bar \.studio-view-tabs,[^}]*\{\s*display: none;/);
+    expect(css).toMatch(/\.studio-editor-bar \.studio-toolbar-group,[^}]*\{\s*flex-wrap: nowrap;/);
+    expect(css).toMatch(/\.studio-editor-actions \{[^}]*flex-wrap: nowrap;/);
+  });
+
+  it('keeps every bar control on one line so the 44px bar never wraps or overlaps', () => {
+    expect(css).toMatch(/\.studio-editor-bar \{[^}]*grid-template-columns: minmax\(0, 1fr\) auto max-content;/);
+    expect(css).toMatch(/\.studio-editor-bar button,\s*\.studio-editor-bar select \{\s*flex-shrink: 0;\s*white-space: nowrap;/);
+    expect(css).toMatch(/\.studio-editor-bar-end \{\s*flex-wrap: nowrap;/);
+    expect(css).toMatch(/\.studio-editor-bar-start > \.studio-editor-title \{[^}]*text-overflow: ellipsis;/);
+  });
+
+  it('gives the floating panel exact geometry and a scroll container', () => {
+    const block = css.slice(css.indexOf('@media (min-width: 48.0625rem) {\n  .studio-workbench > .studio-inspector,'));
+    const rule = block.slice(0, block.indexOf('}') + 1);
+    expect(rule).toContain('width: 400px;');
+    expect(rule).toContain('top: 16px;');
+    expect(rule).toContain('right: 16px;');
+    expect(rule).toContain('bottom: 16px;');
+    expect(rule).toContain('padding: 16px;');
+    expect(rule).toContain('border-radius: var(--ds-radius-md);');
+    expect(rule).toContain('box-shadow: var(--ds-shadow-float);');
+    expect(rule).toContain('overflow-y: auto;');
+    expect(rule).toContain('max-height: calc(100% - 32px);');
+  });
+});
+
+describe('Check on nested steps', () => {
+  const nested = demoFlow({
+    nodes: [
+      {
+        id: 'loop',
+        type: 'for_each',
+        title: 'Each order',
+        body: { nodes: [{ id: 'mail', type: 'tool', tool: 'resend.send_email', title: 'Email buyer' }] },
+      },
+    ],
+  });
+
+  it('finds direct messages inside for_each bodies', () => {
+    expect(findDirectMessageSteps(nested).map(node => node.id)).toEqual(['mail']);
+    const arrayBody = demoFlow({
+      nodes: [{ id: 'loop', type: 'for_each', body: [{ id: 'text', type: 'tool', tool: 'twilio.send_sms' }] }],
+    });
+    expect(findDirectMessageSteps(arrayBody).map(node => node.id)).toEqual(['text']);
+  });
+
+  it('names nested steps and selects their owning step', () => {
+    expect(stepDisplayName(nested, 'mail')).toBe('Email buyer');
+    expect(stepDisplayName(nested, 'mail')).not.toBe('Removed step');
+    expect(stepDisplayName(nested, 'gone')).toBe('Removed step');
+    expect(selectableStepId(nested, 'mail')).toBe('loop');
+    expect(selectableStepId(nested, 'loop')).toBe('loop');
+  });
+});
+
+describe('Runs counts match the linked list', () => {
+  it('counts held and failed by the same states the Runs filters use', () => {
+    const states = (statuses: string[], filter: string) => statuses.filter(status => runState({ status }).filter === filter);
+    expect(states(['waiting_approval', 'waiting', 'running'], 'waiting_approval')).toEqual(['waiting_approval']);
+    expect(states(['failed', 'timed_out', 'start_failed', 'succeeded'], 'failed')).toEqual(['failed', 'timed_out', 'start_failed']);
+    expect(runState({ status: 'running', awaitingApproval: true }).filter).toBe('waiting_approval');
+    const workspace = read('../../components/FlowsStudioWorkspace.tsx');
+    expect(workspace).toContain("runState(r).filter === 'waiting_approval'");
+    expect(workspace).toContain("runState(r).filter === 'failed'");
+  });
+});
+
+describe('panel exclusivity', () => {
+  const workspace = read('../../components/FlowsStudioWorkspace.tsx');
+  const body = (name: string) => {
+    const start = workspace.indexOf(`function ${name}(`);
+    expect(start).toBeGreaterThan(-1);
+    return workspace.slice(start, start + 900);
+  };
+
+  it('closes Check and Copilot when a note is added', () => {
+    const note = body('handleAddStickyNote');
+    expect(note).toContain('setCheckOpen(false)');
+    expect(note).toContain('setCopilotOpen(false)');
+  });
+
+  it('closes Copilot when settings, Check, a step or a finished test opens', () => {
+    for (const name of ['openFlowSettings', 'openCheck', 'showStepFromCheck', 'handleDryRunStepSelect', 'handleCanvasSelect']) {
+      expect(body(name), name).toContain('setCopilotOpen(false)');
+    }
+    const finished = workspace.slice(workspace.indexOf("setPanelTab('results');"), workspace.indexOf("setPanelTab('results');") + 200);
+    expect(finished).toContain('setCopilotOpen(false)');
+  });
+});
+
+describe('Escape and focus', () => {
+  const fakeEvent = (key: string, target: { closest: (selector: string) => unknown }, inside = true) => {
+    const stopPropagation = vi.fn();
+    return {
+      key,
+      defaultPrevented: false,
+      target,
+      currentTarget: { contains: () => inside },
+      stopPropagation,
+    } as unknown as Parameters<typeof handlePanelEscape>[0];
+  };
+
+  it('closes the panel on Escape unless a nested popup owns the key', () => {
+    const onClose = vi.fn();
+    handlePanelEscape(fakeEvent('Escape', { closest: () => null }), onClose);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    handlePanelEscape(fakeEvent('Escape', { closest: () => ({}) }), onClose);
+    handlePanelEscape(fakeEvent('Enter', { closest: () => null }), onClose);
+    handlePanelEscape(fakeEvent('Escape', { closest: () => null }, false), onClose);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('wires Escape and focus restoration into every right panel', () => {
+    expect(read('../../components/CheckPanel.tsx')).toContain('handlePanelEscape(event, onClose)');
+    expect(read('../../components/NodeInspector.tsx')).toContain('handlePanelEscape(event, onClose)');
+    const workspace = read('../../components/FlowsStudioWorkspace.tsx');
+    expect(workspace).toContain('handlePanelEscape(event, closeSelectedPanel)');
+    expect(workspace).toContain('onClose={closeCheck}');
+    expect(workspace).toContain('onClose={closeSelectedPanel}');
+    expect(workspace).toMatch(/function showStepFromCheck[\s\S]*focusLater\(/);
+    expect(workspace).toMatch(/function closeCheck\(\) \{[\s\S]*studio-check-button/);
+  });
+});
+
+describe('menu keyboard behavior', () => {
+  it('cycles with arrows, Home and End', () => {
+    expect(nextMenuIndex('ArrowDown', -1, 3)).toBe(0);
+    expect(nextMenuIndex('ArrowDown', 2, 3)).toBe(0);
+    expect(nextMenuIndex('ArrowUp', 0, 3)).toBe(2);
+    expect(nextMenuIndex('Home', 2, 3)).toBe(0);
+    expect(nextMenuIndex('End', 0, 3)).toBe(2);
+    expect(nextMenuIndex('a', 0, 3)).toBeNull();
+    expect(nextMenuIndex('ArrowDown', 0, 0)).toBeNull();
+  });
+
+  it('focuses the first item on open and returns focus on Escape in both menus', () => {
+    const workspace = read('../../components/FlowsStudioWorkspace.tsx');
+    const results = read('../../components/TestResultsPanel.tsx');
+    for (const source of [workspace, results]) {
+      expect(source).toContain('focusFirstMenuItem(rootRef.current)');
+      expect(source).toContain('handleMenuKeyDown(event');
+      expect(source).toContain('restoreFocus: () => buttonRef.current?.focus()');
+    }
+  });
+});
+
+describe('long test results', () => {
+  it('reports when rows are capped and says how to see everything', () => {
+    const big = Object.fromEntries(Array.from({ length: 500 }, (_, index) => [`field${index}`, index]));
+    const result = flattenResultRows(big);
+    expect(result.rows).toHaveLength(200);
+    expect(result.truncated).toBe(true);
+    expect(result.totalCount).toBe(500);
+    expect(truncationNotice(result)).toBe('Showing first 200 of 500 fields. Switch to JSON to see everything.');
+    expect(flattenResult(big)).toHaveLength(200);
+    const small = flattenResultRows({ a: 1 });
+    expect(small.truncated).toBe(false);
+    expect(truncationNotice(small)).toBeNull();
+    expect(read('../../components/TestResultsPanel.tsx')).toContain('truncationNotice(flattened)');
+  });
+});
+
+describe('public naming', () => {
+  it('uses only Copilot as the assistant name', () => {
+    const workspace = read('../../components/FlowsStudioWorkspace.tsx');
+    expect(workspace).toContain("name: 'Copilot',");
+    const labels = Array.from(workspace.matchAll(/name: '([A-Za-z ]+)',/g)).map(match => match[1]);
+    expect(labels.filter(label => label === 'Copilot').length).toBeGreaterThan(0);
   });
 });

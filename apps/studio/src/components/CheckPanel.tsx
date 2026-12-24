@@ -2,6 +2,7 @@
 
 import { AlertCircle, AlertTriangle, CheckCircle2, CircleHelp, Lightbulb, X } from 'lucide-react';
 import { useEffect, useRef } from 'react';
+import { handlePanelEscape } from '../lib/menu-keys';
 import {
   checkButtonView,
   sameStartText,
@@ -142,7 +143,7 @@ export function CheckPanel({
     report.suggestions.length === 0 &&
     report.sameStart.length === 0;
   return (
-    <aside className="studio-inspector studio-panel studio-check-panel is-floating nokey" aria-label="Check" hidden={hidden}>
+    <aside className="studio-inspector studio-panel studio-check-panel is-floating nokey" aria-label="Check" hidden={hidden} onKeyDown={event => handlePanelEscape(event, onClose)}>
       <div className="studio-panel-header">
         <h2>Check</h2>
         <div className="studio-panel-header-end">

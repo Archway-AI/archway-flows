@@ -521,8 +521,7 @@ describe('Wave 5A slice 1 design review fixes', () => {
   });
 
   it('applies the 100% fit cap to the Fit button as well as the first paint', () => {
-    expect(canvasSource).toContain('<Controls className="nokey" showInteractive={false} showFitView={false}>');
-    expect(canvasSource).toContain('onClick={() => fitFlow({ animate: true, withToast: toastCurrent })}');
+    expect(canvasSource).toContain('onFit={() => fitFlow({ animate: true, withToast: toastCurrent })}');
     expect(resolveFitViewport({ x: 0, y: 0, width: 72, height: 72 }, { width: 1440, height: 900 }, false)!.zoom).toBe(FIT_VIEW_OPTIONS.maxZoom);
   });
 

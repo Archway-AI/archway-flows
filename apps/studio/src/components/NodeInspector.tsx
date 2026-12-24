@@ -1,5 +1,6 @@
 'use client';
 
+import { handlePanelEscape } from '../lib/menu-keys';
 import { AlertCircle, AlertTriangle, ExternalLink, Pin, Play, RefreshCw, Trash2, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react';
 import {
@@ -379,7 +380,7 @@ export function NodeInspector({
   }
 
   return (
-    <aside className="studio-inspector studio-panel is-floating nokey" aria-label="Node inspector" hidden={hidden}>
+    <aside className="studio-inspector studio-panel is-floating nokey" aria-label="Node inspector" hidden={hidden} onKeyDown={onClose ? event => handlePanelEscape(event, onClose) : undefined}>
       <div className="studio-inspector-head">
         <div className="studio-panel-header studio-inspector-header">
           <div className="studio-inspector-title">
