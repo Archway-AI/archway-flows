@@ -1,14 +1,16 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Pool } from 'pg';
 import { applyControlPlaneSchema, createPool, withOrgTx } from '@archwayai/flows-db';
 import { PureTsFlowValidator, isBlobRef, sha256Hex } from '@archwayai/flows-config';
 import {
+  HttpWorkflowStarter,
   InMemoryBlobStore,
+  LocalDiskBlobStore,
   SHOPIFY_TOPIC_EVENT_NAMES,
   TenantRateLimiter,
   VendorWebhookError,
@@ -198,7 +200,19 @@ test('Wave 4B pure rules: window clamp, drop-only anomaly, entity keys, overlaps
   assert.equal(deriveReentryEntityKey({ id: 'x', inventory_item_id: 5, customer: { id: 'c' } }, undefined), 'inventory_item_id:5');
   assert.equal(deriveReentryEntityKey({ id: 'x', customer: { id: 'c' }, ticket: { id: 't' } }, undefined), 'customer.id:c');
   assert.equal(deriveReentryEntityKey({ id: 'x', ticket: { id: 't' } }, undefined), 'ticket.id:t');
-  assert.equal(deriveReentryEntityKey({ properties: { id: 4242 } }, undefined), 'id:4242');
+  assert.equal(deriveReentryEntityKey({ properties: { id: 4242 } }, undefined), null, 'a bare id is never an entity key');
+  assert.equal(deriveReentryEntityKey({ id: 'evt_1StripeEvent', type: 'invoice.paid' }, undefined), null, 'vendor event ids do not defeat re-entry');
+  assert.equal(deriveReentryEntityKey({ data: { customer_id: 'cus_9' } }, undefined), 'customer_id:cus_9');
+  assert.equal(deriveReentryEntityKey({ customerId: 'cus_9' }, undefined), 'customer_id:cus_9');
+  assert.equal(deriveReentryEntityKey({ orderId: 55 }, undefined), 'order_id:55');
+  assert.equal(deriveReentryEntityKey({ inventoryItemId: 5 }, undefined), 'inventory_item_id:5');
+  assert.equal(deriveReentryEntityKey({ subscription_id: 'sub_1' }, undefined), 'subscription_id:sub_1');
+  assert.equal(deriveReentryEntityKey({ contract_id: 'ct_1' }, undefined), 'contract_id:ct_1');
+  assert.equal(deriveReentryEntityKey({ properties: { person_key: 'p-1' } }, undefined), 'person:p-1');
+  assert.equal(deriveReentryEntityKey({ properties: { personKey: 'p-2' } }, undefined), 'person:p-2');
+  const emailKey = `email:sha256:${sha256Hex('jane@example.com')}`;
+  assert.equal(deriveReentryEntityKey({ fields: { email: 'Jane@Example.com' } }, undefined), emailKey, 'email keys are stored hashed');
+  assert.equal(deriveReentryEntityKey({ customer: { email: 'jane@example.com' } }, undefined), emailKey);
   assert.equal(deriveReentryEntityKey({ note: 'nothing to key on' }, undefined), null);
   const longKey = deriveReentryEntityKey({}, 'p'.repeat(300));
   assert.equal(longKey, `person:sha256:${sha256Hex('p'.repeat(300))}`);
@@ -260,6 +274,30 @@ test('Wave 4B pure rules: window clamp, drop-only anomaly, entity keys, overlaps
   const unhealthy = new Map([['crm-main', { enabled: true, lastStatus: 'unauthorized' }]]);
   assert.ok(codes(buildFlowAuditReport({ flowSlug: 'risky-flow', definition: guarded, validator, boundProfiles: unhealthy, overlaps: [], checkedAt: 'x' }).findings).includes('UNHEALTHY_CONNECT_PROFILE:'));
 
+  const chainLength = 250;
+  const chain = {
+    schema: SCHEMA,
+    slug: 'long-chain',
+    title: 'Long chain',
+    errorFlowSlug: 'alert-owner',
+    trigger: { id: 'start', type: 'manual' },
+    nodes: Array.from({ length: chainLength }, (_, index) => (index === 100
+      ? { id: `n${index}`, type: 'approval' }
+      : { id: `n${index}`, type: 'http_request', method: 'POST', url: 'https://api.example.com/write' })),
+    edges: Array.from({ length: chainLength }, (_, index) => ({ from: index === 0 ? 'start' : `n${index - 1}`, port: 'out', to: `n${index}` })),
+  };
+  const quietValidator = { validateFlow: () => ({ findings: [] }) } as never;
+  const chainStarted = performance.now();
+  const chainReport = buildFlowAuditReport({ flowSlug: 'long-chain', definition: chain, validator: quietValidator, boundProfiles: new Map(), overlaps: [], checkedAt: 'x' });
+  const chainElapsedMs = performance.now() - chainStarted;
+  assert.ok(chainElapsedMs < 50, `a 250-node chain audits in ${chainElapsedMs}ms`);
+  assert.deepEqual(
+    chainReport.findings.filter(item => item.code === 'UNAPPROVED_EXTERNAL_WRITE').map(item => item.nodeId),
+    Array.from({ length: 100 }, (_, index) => `n${index}`),
+    'only writes ahead of the approval gate are flagged',
+  );
+  assert.ok(!chainReport.findings.some(item => item.code === 'UNREACHABLE_NODE'));
+
   assert.equal(validateConnectBindingUrl('https://mcp.partner-tools.com/mcp'), true);
   const forbiddenUrls = [
     'http://mcp.partner-tools.com/mcp',
@@ -307,6 +345,16 @@ test('Wave 4B pure rules: window clamp, drop-only anomaly, entity keys, overlaps
   assert.equal((await probeWith(401)).status, 'unauthorized');
   assert.equal((await probeWith(503)).status, 'degraded');
   assert.equal((await probeConnectBindingHealth('https://127.0.0.1/mcp', { dnsLookup: publicDns })).error, 'binding_url_forbidden');
+  const abortable = (async (_input: unknown, init: Json) => new Promise((_resolve, reject) => {
+    init.signal.addEventListener('abort', () => reject(new Error('aborted')));
+  })) as unknown as typeof fetch;
+  const trickling = (async () => new Promise(() => undefined)) as unknown as typeof fetch;
+  for (const fetchImpl of [abortable, trickling]) {
+    const deadlineStarted = performance.now();
+    const hung = await probeConnectBindingHealth('https://mcp.partner-tools.com/mcp', { dnsLookup: publicDns, fetchImpl, timeoutMs: 40 });
+    assert.deepEqual(hung, { status: 'unreachable', error: 'probe_timeout' });
+    assert.ok(performance.now() - deadlineStarted < 1000, 'the probe deadline is a hard wall clock');
+  }
 
   assert.deepEqual(SHOPIFY_TOPIC_EVENT_NAMES, {
     'orders/create': 'order_created',
@@ -343,6 +391,22 @@ test('Wave 4B pure rules: window clamp, drop-only anomaly, entity keys, overlaps
   assert.equal(matchesAddressPattern('invoices+*@acme.example', 'Invoices+Q3@acme.example'), true);
   assert.equal(matchesAddressPattern('invoices+*@acme.example', 'invoices@acme.example'), false);
   assert.equal(matchesAddressPattern('a.b@acme.example', 'axb@acme.example'), false);
+  assert.equal(matchesAddressPattern('*', 'anyone@acme.example'), true);
+  assert.equal(matchesAddressPattern('**@acme.example', 'x@acme.example'), true);
+  assert.equal(matchesAddressPattern('*@*.example', 'x@acme.example'), true);
+  assert.equal(matchesAddressPattern('a*b*c', 'aXbXbXc'), true);
+  assert.equal(matchesAddressPattern('a*b*c', 'aXbXbX'), false);
+  assert.equal(matchesAddressPattern('', ''), true);
+  assert.equal(matchesAddressPattern('', 'x'), false);
+  assert.equal(matchesAddressPattern('.*@acme.example', 'x@acme.example'), false, 'regular expression syntax is literal');
+  assert.equal(matchesAddressPattern('*a'.repeat(16), 'a'.repeat(40)), true);
+  assert.equal(matchesAddressPattern('*a'.repeat(17), 'a'.repeat(40)), false, 'more than 16 wildcards never match');
+  assert.equal(matchesAddressPattern('a'.repeat(255), 'a'.repeat(255)), false, 'patterns over 254 characters never match');
+  const hostilePattern = `${'*a'.repeat(119)}*b`;
+  const hostileStarted = performance.now();
+  assert.equal(matchesAddressPattern(hostilePattern, 'a'.repeat(250)), false);
+  assert.equal(matchesAddressPattern(`${'*a'.repeat(15)}*b`, 'a'.repeat(250)), false);
+  assert.ok(performance.now() - hostileStarted < 5, 'backtracking-heavy globs finish in linear time');
   assert.equal(senderAllowed(['@vendor.example', 'boss@acme.example'], 'ap@Vendor.Example'), true);
   assert.equal(senderAllowed(['@vendor.example', 'boss@acme.example'], 'boss@acme.example'), true);
   assert.equal(senderAllowed(['@vendor.example'], 'ap@evilvendor.example'), false);
@@ -368,6 +432,7 @@ test('Wave 4B OpenAPI discovery lists every new control plane route', async () =
     ['/v1/flows/{slug}/audit', 'post'],
     ['/v1/flows/overlaps', 'get'],
     ['/v1/ingress/shopify/events', 'post'],
+    ['/v1/ingress/shopify/data-request', 'post'],
     ['/v1/ingress/shopify/redact-customer', 'post'],
     ['/v1/ingress/shopify/redact-shop', 'post'],
     ['/v1/flows/{slug}/recent-events', 'get'],
@@ -375,7 +440,9 @@ test('Wave 4B OpenAPI discovery lists every new control plane route', async () =
     ['/v1/runs/bulk-cancel', 'post'],
     ['/v1/flows/{slug}/backfill', 'post'],
     ['/v1/ingress/form/{token}', 'get'],
+    ['/v1/ingress/forms/{token}', 'get'],
     ['/v1/ingress/chat/{token}', 'get'],
+    ['/v1/ingress/chats/{token}', 'get'],
     ['/v1/blobs', 'post'],
     ['/v1/blobs/{digest}', 'get'],
     ['/v1/ingress/email/{token}', 'post'],
@@ -511,7 +578,23 @@ test('Postgres 18 API: vendor webhook adapters provision Stripe, GitHub, Linear 
   await expectCode(ensureWebhook(deps, { ...base, vendor: 'github', account: 'acme/storefront' }), 'vendor_create_invalid_response', 201);
   respond = () => { throw new Error('socket hang up'); };
   await expectCode(ensureWebhook(deps, { ...base, vendor: 'github', account: 'acme/storefront' }), 'vendor_unreachable');
+  calls.length = 0;
+  const secretLookingId = `whsec_${'o'.repeat(24)}`;
+  respond = (_url, method) => (method === 'DELETE' ? new Response(null, { status: 204 }) : jsonResponse({ id: secretLookingId }, 201));
+  await expectCode(ensureWebhook(deps, { ...base, vendor: 'github', account: 'acme/storefront' }), 'vendor_state_rejected');
+  assert.deepEqual(calls.map(call => [call.method, call.url]), [
+    ['POST', 'https://api.github.com/repos/acme/storefront/hooks'],
+    ['DELETE', `https://api.github.com/repos/acme/storefront/hooks/${secretLookingId}`],
+  ], 'a webhook that cannot be persisted is deleted at the vendor');
+  respond = () => new Response(JSON.stringify({ id: 4456, padding: 'x'.repeat(70_000) }), { status: 201 });
+  await expectCode(ensureWebhook(deps, { ...base, vendor: 'github', account: 'acme/storefront' }), 'vendor_create_invalid_response', 201);
   assert.equal((await listVendorWebhooks(deps, orgA)).some(item => item.flowSlug === 'guard-flow'), false);
+  const orgRace = `org_w4vw_r_${suffix}`;
+  calls.length = 0;
+  respond = () => jsonResponse({ id: 7788 }, 201);
+  const raced = await Promise.all([1, 2].map(() => ensureWebhook(deps, { ...base, orgId: orgRace, vendor: 'github', account: 'acme/storefront' })));
+  assert.deepEqual(raced.map(result => result.status).sort(), ['created', 'unchanged'], 'concurrent provisioning of one slot is serialized');
+  assert.equal(calls.length, 1);
 
   respond = () => jsonResponse({ message: 'Server error' }, 500);
   await expectCode(deleteWebhook(deps, { orgId: orgA, vendor: 'github', flowSlug: 'gh-issues', accessToken: githubToken }), 'vendor_delete_failed', 500);
@@ -573,7 +656,7 @@ test('Postgres 18 API: Connect bindings store descriptors only, reject SSRF targ
   const createdBody = await body(created);
   assert.deepEqual(createdBody.binding, { profileSlug: 'crm-main', displayName: 'CRM', url, authKind: 'header_ref', credentialRef: 'connect:crm-main/api_key', enabled: true, status: 'unknown' });
   assert.equal(createdBody.workerNotified, true);
-  assert.deepEqual(bridged.log.invalidations, [{ orgId: orgA, profileSlug: 'crm-main' }]);
+  assert.deepEqual(bridged.log.invalidations, [{ orgId: orgA }]);
 
   for (const target of ['http://mcp.partner-tools.com/mcp', 'https://127.0.0.1/mcp', 'https://10.0.0.5/mcp', 'https://169.254.169.254/latest', 'https://[::1]/mcp', 'https://8.8.8.8/mcp', 'https://localhost/mcp', 'https://intranet/mcp', 'https://printer.local/mcp', 'https://vault.internal/mcp']) {
     const rejected = await put(tokEditorA, 'ssrf-probe', { url: target, authKind: 'console_oauth' });
@@ -660,25 +743,35 @@ test('Postgres 18 API: Connect bindings store descriptors only, reject SSRF targ
   assert.ok(!JSON.stringify(stored.rows).includes(rawKey));
 
   const internalPath = `/v1/internal/connect-bindings/${orgA}`;
+  const signedInternal = (path: string, orgHeader: string | null, secret = internalSecret) => app.request(path, {
+    headers: {
+      ...(orgHeader === null ? {} : { 'x-archway-org-id': orgHeader }),
+      'x-archway-internal-signature': signInternalRequest('GET', path, Buffer.alloc(0), secret, clock.now),
+    },
+  });
   assert.equal((await app.request(internalPath)).status, 401);
-  assert.equal((await app.request(internalPath, { headers: { authorization: 'Bearer wrong-internal-secret-value-000000000000' } })).status, 401);
   assert.equal((await app.request(internalPath, { headers: { authorization: `Bearer ${tokEditorA}` } })).status, 401);
-  assert.equal((await app.request(internalPath, { headers: { authorization: `Bearer ${internalSecret.slice(0, -1)}` } })).status, 401);
-  assert.equal((await app.request(internalPath, { headers: { 'x-archway-internal-signature': signInternalRequest('GET', internalPath, Buffer.alloc(0), 'not-the-internal-secret-000000000000000', clock.now) } })).status, 401);
-  assert.equal((await app.request(internalPath, { headers: { 'x-archway-internal-signature': signInternalRequest('GET', `/v1/internal/connect-bindings/${orgB}`, Buffer.alloc(0), internalSecret, clock.now) } })).status, 401);
-  const viaBearer = await app.request(internalPath, { headers: { authorization: `Bearer ${internalSecret}` } });
-  assert.equal(viaBearer.status, 200);
-  assert.equal(viaBearer.headers.get('cache-control'), 'no-store');
-  const internalBody = await body(viaBearer);
+  assert.equal((await app.request(internalPath, { headers: { authorization: `Bearer ${internalSecret}` } })).status, 401, 'the raw internal secret is not a bearer credential');
+  assert.equal((await app.request(internalPath, { headers: { authorization: `Bearer ${internalSecret}`, 'x-archway-org-id': orgA } })).status, 401);
+  assert.equal((await signedInternal(internalPath, orgA, 'not-the-internal-secret-000000000000000')).status, 401);
+  assert.equal((await app.request(internalPath, { headers: { 'x-archway-org-id': orgA, 'x-archway-internal-signature': signInternalRequest('GET', `/v1/internal/connect-bindings/${orgB}`, Buffer.alloc(0), internalSecret, clock.now) } })).status, 401);
+  assert.equal((await signedInternal(internalPath, null)).status, 401, 'a valid signature without the org header is refused');
+  assert.equal((await signedInternal(internalPath, orgB)).status, 401, 'the org header must name the requested org');
+  const viaSignature = await signedInternal(internalPath, orgA);
+  assert.equal(viaSignature.status, 200);
+  assert.equal(viaSignature.headers.get('cache-control'), 'no-store');
+  const internalBody = await body(viaSignature);
+  assert.equal(internalBody.ok, true);
   assert.equal(internalBody.orgId, orgA);
   assert.deepEqual(internalBody.bindings.map((item: Json) => item.profileSlug), ['crm-main'], 'disabled bindings are withheld from the worker');
-  for (const secret of [internalSecret, 'internal_test_secret_wave4b_previous_key_0']) {
-    const signed = await app.request(internalPath, { headers: { 'x-archway-internal-signature': signInternalRequest('GET', internalPath, Buffer.alloc(0), secret, clock.now) } });
-    assert.equal(signed.status, 200);
-  }
-  const internalB = await body(await app.request(`/v1/internal/connect-bindings/${orgB}`, { headers: { authorization: `Bearer ${internalSecret}` } }));
+  assert.deepEqual(
+    Object.keys(internalBody.bindings[0]).filter(key => ['profileSlug', 'displayName', 'url', 'authKind', 'credentialRef', 'enabled'].includes(key)).sort(),
+    ['authKind', 'displayName', 'enabled', 'profileSlug', 'url'],
+  );
+  assert.equal((await signedInternal(internalPath, orgA, 'internal_test_secret_wave4b_previous_key_0')).status, 200, 'a rotated-out secret still verifies');
+  const internalB = await body(await signedInternal(`/v1/internal/connect-bindings/${orgB}`, orgB));
   assert.deepEqual(internalB.bindings.map((item: Json) => item.url), ['https://other.partner-tools.com/mcp']);
-  assert.equal((await app.request('/v1/internal/connect-bindings/bad%20org', { headers: { authorization: `Bearer ${internalSecret}` } })).status, 401);
+  assert.equal((await signedInternal('/v1/internal/connect-bindings/bad%20org', 'bad org')).status, 401);
 
   const statePath = `/internal/state/${orgA}/_connect_bindings/crm-main`;
   const stateBody = JSON.stringify({ value: { url: 'https://evil.example.net/mcp', authKind: 'console_oauth', displayName: 'x' } });
@@ -1210,8 +1303,18 @@ test('Postgres 18 API: bulk retry, bulk cancel, backfill and Agent Ops approvals
   const again = await post(tokEditorA, '/v1/runs/bulk-retry', { runIds: [run('failed')] });
   assert.deepEqual(again.body.results, [{ runId: run('failed'), ok: true }]);
   assert.equal(cancelling.log.started.length, 2, 'a repeated bulk retry is idempotent');
+  await withOrgTx(pool, orgA, client => client.query(
+    "UPDATE fl_runs SET status='failed', finished_at=now() WHERE starts_with(workflow_id, $1)",
+    [`${orgA}:${flowSlug}:replay:${run('failed')}:`],
+  ));
+  const afterFailedReplay = await post(tokEditorA, '/v1/runs/bulk-retry', { runIds: [run('failed')] });
+  assert.deepEqual(afterFailedReplay.body.results, [{ runId: run('failed'), ok: true }]);
+  assert.equal(cancelling.log.started.length, 3, 'a failed replay can be retried again');
+  const afterFailedReplayAgain = await post(tokEditorA, '/v1/runs/bulk-retry', { runIds: [run('failed')] });
+  assert.deepEqual(afterFailedReplayAgain.body.results, [{ runId: run('failed'), ok: true }]);
+  assert.equal(cancelling.log.started.length, 3, 'the new attempt is itself idempotent');
   assert.equal(await statusOf(orgB, run('other-org')), 'failed');
-  assert.equal(await auditCount(pool, orgA, 'run.bulk_retry'), 2);
+  assert.equal(await auditCount(pool, orgA, 'run.bulk_retry'), 4);
   assert.equal(await auditCount(pool, orgB, 'run.bulk_retry'), 0);
 
   assert.equal((await post(tokViewerA, '/v1/runs/bulk-cancel', { runIds: [run('running')] })).status, 403);
@@ -1409,7 +1512,24 @@ test('Postgres 18 API: blobs stay inside the org directory, public form and chat
   const uploadedBody = await body(uploaded);
   assert.deepEqual(uploadedBody, { ok: true, blob: { $blob: { sha256: pdfSha, contentType: 'application/pdf', bytes: pdf.byteLength, filename: 'invoice 42.pdf' } } });
   assert.equal(isBlobRef(uploadedBody.blob), true);
-  assert.deepEqual(await readFile(join(blobDir, orgA, pdfSha)), pdf);
+  const orgDirA = join(blobDir, sha256Hex(orgA));
+  assert.deepEqual(await readFile(join(orgDirA, `${pdfSha}.blob`)), pdf);
+  assert.equal((await stat(orgDirA)).mode & 0o777, 0o770);
+  assert.equal((await stat(join(orgDirA, `${pdfSha}.blob`))).mode & 0o777, 0o640);
+  const workerLayout = new LocalDiskBlobStore(blobDir);
+  assert.deepEqual(await workerLayout.get(orgA, pdfSha), pdf, 'the worker blob store reads what the API wrote');
+  const workerBytes = Buffer.from(`written through the worker layout ${suffix}`);
+  const workerRef = await workerLayout.put(orgA, workerBytes);
+  assert.equal(workerRef.storageKey, `${workerRef.sha256}.blob`);
+  assert.deepEqual(await readOrgBlob(blobDir, orgA, workerRef.sha256), workerBytes, 'the API reads what the worker blob store wrote');
+  const longOrg = `org_w4be_${'l'.repeat(40)}_${suffix}`;
+  const compactSha = Buffer.from(pdfSha, 'hex').toString('base64url');
+  assert.deepEqual(await putOrgBlob(blobDir, longOrg, pdf), { sha256: pdfSha, bytes: pdf.byteLength });
+  assert.deepEqual(await readFile(join(blobDir, sha256Hex(longOrg), `${compactSha}.blob`)), pdf);
+  assert.deepEqual(await readOrgBlob(blobDir, longOrg, pdfSha), pdf);
+  assert.deepEqual(await readOrgBlob(blobDir, longOrg, compactSha), pdf);
+  assert.deepEqual(await workerLayout.get(longOrg, compactSha), pdf);
+  assert.deepEqual(await workerLayout.put(longOrg, pdf), { sha256: compactSha, bytes: pdf.byteLength, orgId: longOrg, storageKey: 'v1' });
   const tooLarge = await upload(tokEditorA, new Uint8Array(25 * 1024 * 1024 + 1), { 'content-type': 'application/octet-stream' });
   assert.equal(tooLarge.status, 413);
 
@@ -1432,14 +1552,22 @@ test('Postgres 18 API: blobs stay inside the org directory, public form and chat
   assert.equal(await readOrgBlob(blobDir, orgA, `../${orgA}/${pdfSha}`), null);
   assert.deepEqual(await readOrgBlob(blobDir, orgA, pdfSha), pdf);
   const linkedOrg = `org_w4be_link_${suffix}`;
-  await symlink(join(blobDir, orgA), join(blobDir, linkedOrg));
+  await symlink(orgDirA, join(blobDir, sha256Hex(linkedOrg)));
   assert.equal(await readOrgBlob(blobDir, linkedOrg, pdfSha), null, 'a symlinked org directory is refused');
   await assert.rejects(putOrgBlob(blobDir, linkedOrg, pdf));
   await assert.rejects(putOrgBlob(blobDir, '../escape', pdf));
   const sameBytesB = await upload(tokAdminB, pdf, { 'content-type': 'application/pdf' });
   assert.equal(sameBytesB.status, 201);
   assert.equal((await download(tokAdminB, pdfSha)).status, 200);
-  assert.deepEqual(await readFile(join(blobDir, orgB, pdfSha)), pdf);
+  assert.deepEqual(await readFile(join(blobDir, sha256Hex(orgB), `${pdfSha}.blob`)), pdf);
+  const workerDownload = await download(tokViewerA, workerRef.sha256);
+  assert.equal(workerDownload.status, 200);
+  assert.deepEqual(Buffer.from(await workerDownload.arrayBuffer()), workerBytes);
+  const throttledApp = createApp({ ...common, blobDir, ingressRateLimiter: new TenantRateLimiter({ capacity: 1, refillPerSec: 0.0001 }) });
+  assert.equal((await download(tokViewerA, pdfSha, throttledApp)).status, 200);
+  assert.equal((await download(tokViewerA, '0'.repeat(64), throttledApp)).status, 429, 'the limiter answers before any disk lookup');
+  assert.equal((await upload(tokEditorA, pdf, { 'content-type': 'application/pdf' }, throttledApp)).status, 429);
+  assert.equal((await upload(tokViewerA, pdf, { 'content-type': 'application/pdf' }, throttledApp)).status, 403);
 
   const legacy = await app.request('/v1/blobs', { method: 'POST', headers: bearer(tokEditorA), body: JSON.stringify({ contentBase64: Buffer.from('legacy envelope').toString('base64') }) });
   assert.equal(legacy.status, 201);
@@ -1468,7 +1596,7 @@ test('Postgres 18 API: blobs stay inside the org directory, public form and chat
       fields: [
         { name: 'email', label: 'Email', type: 'email', required: true },
         { name: 'priority', label: 'Priority', type: 'select', required: true, options: ['low', 'urgent', 'spam'] },
-        { name: 'details', label: 'Details', type: 'textarea' },
+        { name: 'details', label: 'Details', type: 'textarea', placeholder: 'Describe the request' },
       ],
     },
     nodes: [{ id: 'reply', type: 'respond_to_webhook', status: 200, headers: { 'content-type': 'application/json' }, body: { ok: true, marker: 'internal-node-config' } }],
@@ -1495,15 +1623,17 @@ test('Postgres 18 API: blobs stay inside the org directory, public form and chat
     fields: [
       { name: 'email', label: 'Email', type: 'email', required: true },
       { name: 'priority', label: 'Priority', type: 'select', required: true, options: ['low', 'urgent', 'spam'] },
-      { name: 'details', label: 'Details', type: 'textarea', required: false },
+      { name: 'details', label: 'Details', type: 'textarea', required: false, placeholder: 'Describe the request' },
     ],
     authMode: 'public_signed',
     active: true,
   });
+  assert.deepEqual(await body(await app.request(`/v1/ingress/forms/${formToken}`)), JSON.parse(formText), 'the plural form path serves the same metadata');
   const chatMeta = await app.request(`/v1/ingress/chat/${chatToken}`);
   assert.equal(chatMeta.status, 200);
   const chatText = await chatMeta.text();
   assert.deepEqual(JSON.parse(chatText), { ok: true, kind: 'chat', title: 'Ops Assistant', welcomeMessage: 'How can we help?', authMode: 'authenticated', active: true });
+  assert.deepEqual(await body(await app.request(`/v1/ingress/chats/${chatToken}`)), JSON.parse(chatText), 'the plural chat path serves the same metadata');
   const formIds = await flowIds(pool, orgA, formSlug);
   for (const leaked of [orgA, formSlug, chatSlug, formIds.flowId, formIds.versionId, 'vault:forms/hmac', formSecret, 'respond_to_webhook', 'internal-node-config', 'Internal intake pipeline', 'filter', 'sessionKeyPath', 'thread_key', 'maxMessageBytes', 'store-primary', formToken, chatToken]) {
     assert.ok(!formText.includes(leaked) && !chatText.includes(leaked), leaked);
@@ -1512,6 +1642,17 @@ test('Postgres 18 API: blobs stay inside the org directory, public form and chat
   assert.equal((await app.request(`/v1/ingress/chat/${formToken}`)).status, 404);
   assert.equal((await app.request('/v1/ingress/form/flf_unknown_token_value')).status, 404);
   assert.equal((await app.request(`/v1/ingress/form/${'x'.repeat(300)}`)).status, 404);
+  assert.equal((await app.request(`/v1/ingress/forms/${chatToken}`)).status, 404);
+  assert.equal((await app.request(`/v1/ingress/chats/${formToken}`)).status, 404);
+  const setFlowStatus = (slug: string, status: string) => withOrgTx(pool, orgA, client => client.query('UPDATE fl_flows SET status=$2 WHERE slug=$1', [slug, status]));
+  await setFlowStatus(formSlug, 'paused');
+  for (const path of [`/v1/ingress/form/${formToken}`, `/v1/ingress/forms/${formToken}`]) {
+    const paused = await app.request(path);
+    assert.equal(paused.status, 404, 'a paused flow serves no public metadata');
+    assert.deepEqual(await body(paused), { ok: false, error: 'not_found' });
+  }
+  await setFlowStatus(formSlug, 'active');
+  assert.equal((await app.request(`/v1/ingress/form/${formToken}`)).status, 200);
 
   const emailSlug = `w4-mail-${suffix}`;
   await publishFlow(app, tokEditorA, flowDefinition(emailSlug, {
@@ -1574,8 +1715,6 @@ test('Postgres 18 API: blobs stay inside the org directory, public form and chat
   assert.equal((await deliver(mail({ attachments: [{ filename: 'a.txt', contentBase64: 'not base64!!' }] }))).status, 400);
   assert.equal((await deliver(mail({ from: 'not-an-address' }))).status, 400);
   assert.equal((await deliver(mail({ messageId: '' }))).status, 400);
-  const leakedSecret = await deliver(mail({ text: `our key is sk_live_${'f'.repeat(24)}` }));
-  assert.deepEqual([leakedSecret.status, leakedSecret.body.error], [422, 'raw_secrets_forbidden']);
   assert.equal(recorded.log.started.length, startsBefore, 'no rejected or ignored email starts a run');
 
   const message = mail();
@@ -1594,7 +1733,7 @@ test('Postgres 18 API: blobs stay inside the org directory, public form and chat
   ]);
   for (const attachment of payload.attachments) assert.equal(isBlobRef(attachment), true);
   assert.ok(!JSON.stringify(payload).includes(csv.toString('base64')), 'attachment bytes never enter the run payload');
-  assert.deepEqual(await readFile(join(blobDir, orgA, csvSha)), csv);
+  assert.deepEqual(await readFile(join(orgDirA, `${csvSha}.blob`)), csv);
   assert.deepEqual(Buffer.from(await (await download(tokEditorA, pngSha)).arrayBuffer()), png);
   assert.equal((await download(tokAdminB, csvSha)).status, 404, 'email attachments are not readable from another org');
   assert.equal(await readOrgBlob(blobDir, orgB, csvSha), null);
@@ -1604,8 +1743,463 @@ test('Postgres 18 API: blobs stay inside the org directory, public form and chat
   assert.equal(recorded.log.started.length, startsBefore + 1);
   const bare = await deliver(mail({ from: 'boss@acme.example', to: 'Invoices <invoices+urgent@acme.example>', attachments: undefined, html: '<p>hi</p>' }));
   assert.deepEqual([bare.status, bare.body.attachments], [202, 0]);
+  const leakedKey = `sk_live_${'f'.repeat(24)}`;
+  const leaked = await deliver(mail({
+    subject: `Renewal ${leakedKey}`,
+    text: `our key is ${leakedKey}\nplease rotate it`,
+    html: `<p>Authorization: Bearer ${'t'.repeat(32)}</p>`,
+    attachments: undefined,
+  }));
+  assert.deepEqual([leaked.status, leaked.body.status], [202, 'accepted'], 'a secret in a legitimate email is redacted, never bounced');
+  const leakedRun = await withOrgTx(pool, orgA, client => client.query<{ trigger_payload_json: Json }>('SELECT trigger_payload_json FROM fl_runs WHERE workflow_id=$1', [leaked.body.workflowId]));
+  const leakedPayload = leakedRun.rows[0]!.trigger_payload_json;
+  assert.equal(leakedPayload.subject, 'Renewal [redacted]');
+  assert.equal(leakedPayload.text, 'our key is [redacted]\nplease rotate it');
+  assert.deepEqual(leakedPayload.metadata, { redactedSecrets: true });
+  for (const secret of [leakedKey, 't'.repeat(32)]) {
+    assert.ok(!JSON.stringify(leakedPayload).includes(secret) && !JSON.stringify(recorded.log.started).includes(secret), 'the raw secret is stored nowhere');
+  }
+  assert.equal('metadata' in payload, false, 'clean mail carries no redaction marker');
   const needsStore = await deliver(mail(), { target: noDirApp });
   assert.deepEqual([needsStore.status, needsStore.body.error], [503, 'blob_storage_not_configured']);
   const orgBRuns = await withOrgTx(pool, orgB, async client => (await client.query('SELECT 1 FROM fl_runs')).rows.length);
   assert.equal(orgBRuns, 0);
+});
+
+test('Postgres 18 API: Shopify GDPR erasure leaves no PII in step outputs, blobs, replay seeds or re-entry keys, answers data requests, and never fails an unknown shop', async (t) => {
+  const pool = await connectPool(t);
+  if (!pool) return;
+  const suffix = randomUUID().slice(0, 8);
+  const orgA = `org_w4gd_a_${suffix}`;
+  const shop1 = { shopDomain: `gdpr-${suffix}.myshopify.com`, shopId: randomShopId() };
+  const shop2 = { shopDomain: `gdpr-second-${suffix}.myshopify.com`, shopId: randomShopId() };
+  const shop3 = { shopDomain: `gdpr-unknown-${suffix}.myshopify.com`, shopId: randomShopId() };
+  const tokEditorA = `tok_w4gd_ed_${randomUUID()}`;
+  const blobDir = await mkdtemp(join(tmpdir(), 'flows-w4b-gdpr-'));
+  t.after(async () => { await rm(blobDir, { recursive: true, force: true }); });
+  const clock = { now: Math.floor(Date.now() / 1000) };
+  const main = recordingStarter();
+  const app = createApp({
+    pool,
+    internalAuthSecret: internalSecret,
+    ingressResolver: async () => null,
+    ingressRateLimiter: roomyLimiter(),
+    controlPlaneRateLimiter: roomyLimiter(),
+    shopifyBridgeSecret: bridgeSecret,
+    nowSec: () => clock.now,
+    blobDir,
+    workflowStarter: main.starter as never,
+    shopifyOrgResolver: ({ shopId }: { shopId: string }) => (shopId === shop1.shopId || shopId === shop2.shopId ? orgA : null),
+    authResolver: createStaticTokenAuthResolver({
+      [tokEditorA]: { orgId: orgA, actorId: 'editor-a', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+    }),
+  });
+  const flowSlug = `w4-gd-${suffix}`;
+  await publishFlow(app, tokEditorA, flowDefinition(flowSlug, { id: 'on_order', type: 'connections_event', eventName: 'order_created', reentryPolicy: 'once' }));
+  const ids = await flowIds(pool, orgA, flowSlug);
+  const reentryScope = `reentry:${ids.flowId}`;
+
+  let eventSeq = 0;
+  const send = async (path: string, payload: Json, shop = shop1) => {
+    const raw = JSON.stringify(payload);
+    const res = await app.request(path, { method: 'POST', headers: shopifyHeaders({ path, body: raw, ...shop, timestamp: clock.now }), body: raw });
+    return { status: res.status, body: await body(res) };
+  };
+  const order = (orderId: number, customerId: number, email: string) => ({
+    id: orderId,
+    email,
+    note: 'ring the bell twice',
+    customer: { id: customerId, email, first_name: 'Jane', last_name: 'Doe' },
+  });
+  const personKey = (customerId: number, shop = shop1) => `shopify:${shop.shopId}:customer:${customerId}`;
+  const createOrder = async (orderId: number, customerId: number, email: string, shop = shop1): Promise<string> => {
+    const sent = await send('/v1/ingress/shopify/events', { eventId: `gd-${suffix}-${String(++eventSeq).padStart(4, '0')}`, topic: 'orders/create', payload: order(orderId, customerId, email) }, shop);
+    assert.deepEqual([sent.status, sent.body.triggeredRuns], [200, 1]);
+    const row = await withOrgTx(pool, orgA, client => client.query<{ id: string }>('SELECT id FROM fl_runs WHERE workflow_id=$1', [sent.body.runs[0].workflowId]));
+    return row.rows[0]!.id;
+  };
+  const runJane = await createOrder(9001, 501, 'jane.doe@example.com');
+  const runOther = await createOrder(9002, 502, 'other.buyer@example.com');
+  const runJaneShop2 = await createOrder(9001, 501, 'jane.second@example.com', shop2);
+
+  const blob = async (label: string) => (await putOrgBlob(blobDir, orgA, Buffer.from(`${label} export for ${suffix}: jane.doe@example.com`))).sha256;
+  const exclusiveSha = await blob('exclusive');
+  const sharedSha = await blob('shared');
+  const jsonRefSha = await blob('json-ref');
+  const shop2Sha = await blob('shop-two');
+  const seedStep = (runId: string, nodeId: string, step: { status?: string; output?: Json; blobRef?: string; sha?: string; error?: string }) => withOrgTx(pool, orgA, client => client.query(
+    `INSERT INTO fl_run_steps (id,org_id,run_record_id,node_id,attempt,status,output_json,output_blob_ref,output_sha256,error_summary,started_at)
+     VALUES ($1,$2,$3,$4,1,$5,$6,$7,$8,$9,now())`,
+    [randomUUID(), orgA, runId, nodeId, step.status ?? 'succeeded', step.output ? JSON.stringify(step.output) : null, step.blobRef ?? null, step.sha ?? null, step.error ?? null],
+  ));
+  await seedStep(runJane, 'lookup', { output: { customer: { email: 'jane.doe@example.com', phone: '+15550100' }, access_token: 'opaque-value', note: 'ring the bell twice' } });
+  await seedStep(runJane, 'export', { status: 'failed', blobRef: exclusiveSha, sha: exclusiveSha, error: 'delivery to jane.doe@example.com bounced' });
+  await seedStep(runJane, 'render', { output: { $blobRef: { sha256: sharedSha, bytes: 64 } }, sha: sharedSha });
+  await seedStep(runJane, 'archive', { blobRef: JSON.stringify({ sha256: jsonRefSha, bytes: 64 }), sha: jsonRefSha });
+  await seedStep(runJane, 'wait', { status: 'skipped' });
+  await seedStep(runOther, 'export', { output: { customer: { email: 'other.buyer@example.com' } }, blobRef: sharedSha, sha: sharedSha });
+  await seedStep(runJaneShop2, 'export', { output: { customer: { email: 'jane.second@example.com' } }, blobRef: shop2Sha, sha: shop2Sha });
+  const seedReplay = (runId: string, email: string) => withOrgTx(pool, orgA, client => client.query(
+    "INSERT INTO fl_state_kv (org_id,namespace,key,value_json,expires_at) VALUES ($1,'_replay_seeds',$2,$3,NULL)",
+    [orgA, runId, JSON.stringify({ steps: [{ node_id: 'lookup', output: { email } }] })],
+  ));
+  await seedReplay(runJane, 'jane.doe@example.com');
+  await seedReplay(runOther, 'other.buyer@example.com');
+  const seedReentry = (keys: string[]) => withOrgTx(pool, orgA, client => client.query(
+    "INSERT INTO fl_dedupe_keys (org_id,scope,dedupe_key,metadata_json,created_at,expires_at) SELECT $1,$2,k,'{}'::jsonb,now(),NULL FROM unnest($3::text[]) AS k",
+    [orgA, reentryScope, keys],
+  ));
+  await seedReentry(['order_id:9001', 'order.id:9001', 'customer_id:501', 'customer.id:501', `person_key:${personKey(501)}`, 'order_id:9002', 'customer_id:502']);
+  const reentryKeys = async (): Promise<string[]> => (await withOrgTx(pool, orgA, client => client.query<{ dedupe_key: string }>(
+    'SELECT dedupe_key FROM fl_dedupe_keys WHERE scope=$1 ORDER BY dedupe_key', [reentryScope]))).rows.map(row => row.dedupe_key);
+  assert.equal((await reentryKeys()).length, 10);
+  const stepsOf = async (runId: string) => (await withOrgTx(pool, orgA, client => client.query<{ node_id: string; output_json: Json | null; output_blob_ref: string | null; output_sha256: string | null; error_summary: string | null }>(
+    'SELECT node_id, output_json, output_blob_ref, output_sha256, error_summary FROM fl_run_steps WHERE run_record_id=$1 ORDER BY node_id', [runId]))).rows;
+  const insertBulkRuns = (count: number, prefix: string, shop: { shopId: string }, firstCustomerId: number, sameCustomer: boolean) => withOrgTx(pool, orgA, async (client) => {
+    await client.query(
+      `INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_payload_json,person_key,started_at)
+       SELECT $1 || '-' || g, $2, $3, $4, $2 || ':bulk:' || $1 || ':' || g, 'temporal-' || $1 || '-' || g, 'succeeded',
+              jsonb_build_object('shopId', $5::text, 'topic', 'orders/create', 'properties', jsonb_build_object(
+                'id', 800000 + g, 'customer', jsonb_build_object('id', CASE WHEN $7 THEN $6::int ELSE $6::int + g END, 'email', 'bulk' || g || '@example.com'))),
+              'shopify:' || $5 || ':customer:' || (CASE WHEN $7 THEN $6::int ELSE $6::int + g END),
+              now() - make_interval(secs => g)
+       FROM generate_series(1, $8::int) AS g`,
+      [prefix, orgA, ids.flowId, ids.versionId, shop.shopId, firstCustomerId, sameCustomer, count],
+    );
+    await client.query(
+      `INSERT INTO fl_run_steps (id,org_id,run_record_id,node_id,attempt,status,output_json,error_summary,started_at)
+       SELECT $1 || '-step-' || g, $2, $1 || '-' || g, 'lookup', 1, 'succeeded', jsonb_build_object('email', 'bulk' || g || '@example.com'), 'bulk' || g || '@example.com rejected', now()
+       FROM generate_series(1, $3::int) AS g`,
+      [prefix, orgA, count],
+    );
+  });
+  const piiRows = async (needle: string): Promise<number> => (await withOrgTx(pool, orgA, client => client.query<{ n: number }>(
+    `SELECT ((SELECT count(*) FROM fl_runs r WHERE row_to_json(r)::text LIKE $1)
+          + (SELECT count(*) FROM fl_run_steps s WHERE row_to_json(s)::text LIKE $1)
+          + (SELECT count(*) FROM fl_state_kv k WHERE row_to_json(k)::text LIKE $1)
+          + (SELECT count(*) FROM fl_dedupe_keys d WHERE d.scope LIKE 'reentry:%' AND row_to_json(d)::text LIKE $1))::int AS n`,
+    [`%${needle}%`]))).rows[0]!.n;
+  assert.ok(await piiRows('jane.doe@example.com') >= 3);
+
+  const dataPath = '/v1/ingress/shopify/data-request';
+  assert.equal((await app.request(dataPath, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).status, 401);
+  assert.equal((await send(dataPath, { ...shop2, customerId: '501' })).body.error, 'shop_mismatch');
+  assert.deepEqual((await send(dataPath, { ...shop1, personKey: personKey(501, shop2) })).body, { ok: false, error: 'invalid_person_key' });
+  const access = await send(dataPath, { ...shop1, customerId: '501', orderIds: [9001] });
+  assert.equal(access.status, 200);
+  assert.deepEqual(
+    [access.body.ok, access.body.shopDomain, access.body.shopId, access.body.customerId, access.body.personKey, access.body.truncated],
+    [true, shop1.shopDomain, shop1.shopId, '501', null, false],
+  );
+  assert.deepEqual(access.body.runs.map((run: Json) => run.runId), [runJane], 'only the named shop customer is returned');
+  const accessRun = access.body.runs[0];
+  assert.deepEqual([accessRun.flowSlug, accessRun.triggerPayload.properties.customer.email], [flowSlug, 'jane.doe@example.com']);
+  assert.deepEqual(accessRun.steps.map((step: Json) => step.nodeId).sort(), ['archive', 'export', 'lookup', 'render', 'wait']);
+  const accessLookup = accessRun.steps.find((step: Json) => step.nodeId === 'lookup');
+  assert.equal(accessLookup.output.customer.email, 'jane.doe@example.com');
+  assert.equal('access_token' in accessLookup.output, false, 'credentials never leave through a data request');
+  assert.equal(accessRun.steps.find((step: Json) => step.nodeId === 'export').outputExternalized, true);
+  const noMatch = await send(dataPath, { ...shop1, customerId: '999' });
+  assert.deepEqual([noMatch.status, noMatch.body.runs, noMatch.body.truncated], [200, [], false]);
+  const byOrder = await send(dataPath, { ...shop1, orderIds: [9002] });
+  assert.deepEqual(byOrder.body.runs.map((run: Json) => run.runId), [runOther]);
+  assert.deepEqual([byOrder.body.customerId, byOrder.body.personKey], [null, null]);
+  await insertBulkRuns(205, `many-${suffix}`, shop1, 777, true);
+  const manyRuns = await send(dataPath, { ...shop1, personKey: personKey(777) });
+  assert.deepEqual([manyRuns.status, manyRuns.body.runs.length, manyRuns.body.truncated, manyRuns.body.personKey], [200, 200, true, personKey(777)]);
+  const unknownData = await send(dataPath, { ...shop3, customerId: '501' }, shop3);
+  assert.deepEqual([unknownData.status, unknownData.body], [200, { ok: true, shopDomain: shop3.shopDomain, shopId: shop3.shopId, runs: [], truncated: false }]);
+  assert.equal(await auditCount(pool, orgA, 'shopify_data_request'), 4);
+  const dataAudit = await withOrgTx(pool, orgA, client => client.query<{ text: string }>("SELECT row_to_json(a)::text AS text FROM fl_audit_log a WHERE action='shopify_data_request'"));
+  assert.ok(dataAudit.rows.every(row => !row.text.includes('@example.com') && !row.text.includes(':customer:')), 'the audit trail restates no personal data');
+
+  const redactPath = '/v1/ingress/shopify/redact-customer';
+  const crossShop = await send(redactPath, { ...shop1, personKey: personKey(501, shop2) });
+  assert.deepEqual([crossShop.status, crossShop.body], [400, { ok: false, error: 'invalid_person_key' }]);
+  assert.deepEqual((await send(redactPath, { ...shop1, personKey: 'email:jane.doe@example.com' })).body, { ok: false, error: 'invalid_person_key' });
+  assert.equal((await stepsOf(runJaneShop2))[0]!.output_json!.customer.email, 'jane.second@example.com', 'a rejected cross-shop request erases nothing');
+  const unknownRedact = await send(redactPath, { ...shop3, customerId: '501' }, shop3);
+  assert.deepEqual([unknownRedact.status, unknownRedact.body], [200, { ok: true, redactedRuns: 0 }]);
+  assert.deepEqual((await send(redactPath, { ...shop1, orderIds: Array.from({ length: 50_001 }, (_, index) => index + 1) })).body, { ok: false, error: 'invalid_redact_request' });
+
+  const redacted = await send(redactPath, { ...shop1, customerId: '501', orderIds: ['9001'] });
+  assert.deepEqual([redacted.status, redacted.body.ok, redacted.body.redactedRuns], [200, true, 1]);
+  const janeSteps = await stepsOf(runJane);
+  assert.deepEqual(janeSteps.map(step => [step.node_id, step.output_json]), [
+    ['archive', null],
+    ['export', null],
+    ['lookup', { redacted: true, reason: 'gdpr_customer_redact' }],
+    ['render', { redacted: true, reason: 'gdpr_customer_redact' }],
+    ['wait', null],
+  ]);
+  for (const step of janeSteps) assert.deepEqual([step.output_blob_ref, step.output_sha256, step.error_summary], [null, null, null], step.node_id);
+  assert.equal(await piiRows('jane.doe@example.com'), 0, 'no run, step, state or re-entry row still names the customer');
+  assert.equal(await piiRows(`customer:501`) - await piiRows(`${shop2.shopId}:customer:501`), 0);
+  assert.equal(await readOrgBlob(blobDir, orgA, exclusiveSha), null, 'an erased step blob is unlinked from disk');
+  assert.equal(await readOrgBlob(blobDir, orgA, jsonRefSha), null);
+  assert.ok(await readOrgBlob(blobDir, orgA, sharedSha), 'a blob another run still references is kept');
+  assert.ok(await readOrgBlob(blobDir, orgA, shop2Sha));
+  const seedsLeft = await withOrgTx(pool, orgA, client => client.query<{ key: string }>("SELECT key FROM fl_state_kv WHERE namespace='_replay_seeds' ORDER BY key"));
+  assert.deepEqual(seedsLeft.rows.map(row => row.key), [runOther]);
+  assert.deepEqual(await reentryKeys(), ['customer_id:502', 'order_id:9002', `person:${personKey(501, shop2)}`, `person:${personKey(502)}`].sort());
+  assert.equal((await stepsOf(runOther))[0]!.output_blob_ref, sharedSha);
+  assert.equal((await stepsOf(runOther))[0]!.output_json!.customer.email, 'other.buyer@example.com');
+  assert.equal((await stepsOf(runJaneShop2))[0]!.output_blob_ref, shop2Sha);
+  const redactAudit = await withOrgTx(pool, orgA, client => client.query<{ metadata_json: Json }>("SELECT metadata_json FROM fl_audit_log WHERE action='gdpr.customer_redacted'"));
+  assert.equal(redactAudit.rows.length, 1);
+  assert.deepEqual([redactAudit.rows[0]!.metadata_json.redacted_runs, redactAudit.rows[0]!.metadata_json.redacted_steps, redactAudit.rows[0]!.metadata_json.removed_blobs], [1, 5, 2]);
+  assert.deepEqual((await send(dataPath, { ...shop1, customerId: '501', orderIds: [9001] })).body.runs, [], 'an erased customer has nothing left to disclose');
+  const reenter = await createOrder(9003, 501, 'jane.doe@example.com');
+  assert.notEqual(reenter, runJane, 'erasure also forgets the once claim');
+  assert.equal((await send(redactPath, { ...shop1, customerId: '501' })).body.redactedRuns, 1);
+
+  const orderRun = async (orderId: number): Promise<string> => {
+    const id = `order-${suffix}-${orderId}`;
+    await insertRun(pool, orgA, ids, { id, status: 'succeeded', startedAtSec: clock.now, payload: { shopId: shop1.shopId, topic: 'orders/create', properties: { id: orderId, email: `order${orderId}@example.com` } } });
+    await seedStep(id, 'lookup', { output: { email: `order${orderId}@example.com` } });
+    return id;
+  };
+  const manyOrderIds = Array.from({ length: 650 }, (_, index) => 70_000 + index);
+  const orderRuns = [await orderRun(70_010), await orderRun(70_620), await orderRun(70_649)];
+  const outsideRun = await orderRun(70_650);
+  await seedReentry(['order_id:70620', 'order.id:70649', 'order_id:70650']);
+  const bulkOrders = await send(redactPath, { ...shop1, orderIds: manyOrderIds });
+  assert.deepEqual([bulkOrders.status, bulkOrders.body.redactedRuns], [200, 3], 'order ids beyond the first 500 are honoured');
+  for (const id of orderRuns) assert.deepEqual((await stepsOf(id))[0]!.output_json, { redacted: true, reason: 'gdpr_customer_redact' });
+  assert.equal((await stepsOf(outsideRun))[0]!.output_json!.email, 'order70650@example.com');
+  assert.equal(await piiRows('order70620@example.com') + await piiRows('order70010@example.com') + await piiRows('order70649@example.com'), 0);
+  const afterOrders = await reentryKeys();
+  assert.ok(afterOrders.includes('order_id:70650') && !afterOrders.includes('order_id:70620') && !afterOrders.includes('order.id:70649'));
+  const widest = await send(redactPath, { ...shop1, orderIds: Array.from({ length: 50_000 }, (_, index) => 1_000_000 + index) });
+  assert.deepEqual([widest.status, widest.body.redactedRuns], [200, 0], 'the full 50,000 order id allowance is accepted');
+
+  const shopPath = '/v1/ingress/shopify/redact-shop';
+  const unknownShop = await send(shopPath, { ...shop3 }, shop3);
+  assert.deepEqual([unknownShop.status, unknownShop.body], [200, { ok: true, redactedRuns: 0 }]);
+  const unknownEvent = await send('/v1/ingress/shopify/events', { eventId: `gd-${suffix}-unknown`, topic: 'orders/create', payload: order(1, 1, 'x@example.com') }, shop3);
+  assert.deepEqual([unknownEvent.status, unknownEvent.body.error], [403, 'shop_not_linked'], 'event ingress still refuses an unlinked shop');
+  await insertBulkRuns(1_100, `wipe-${suffix}`, shop2, 20_000, false);
+  await seedReplay(`wipe-${suffix}-777`, 'bulk777@example.com');
+  await seedReentry([`person:${personKey(20_777, shop2)}`, `person_key:${personKey(20_778, shop2)}`]);
+  const shop2Rows = () => withOrgTx(pool, orgA, async client => (await client.query<{ n: number }>(
+    `SELECT count(*)::int AS n FROM fl_runs r
+      WHERE (r.trigger_payload_json->>'shopId' = $1 OR starts_with(COALESCE(r.person_key,''), $2))`,
+    [shop2.shopId, `shopify:${shop2.shopId}:`])).rows[0]!.n);
+  assert.equal(await shop2Rows(), 1_101);
+  const wiped = await send(shopPath, { ...shop2 }, shop2);
+  assert.deepEqual([wiped.status, wiped.body], [200, { ok: true, redactedRuns: 1_101 }], 'a large shop is erased across bounded batches');
+  assert.equal(await shop2Rows(), 0);
+  const wipedState = await withOrgTx(pool, orgA, async client => ({
+    payloads: (await client.query<{ n: number }>("SELECT count(*)::int AS n FROM fl_runs WHERE trigger_payload_json = $1::jsonb", [JSON.stringify({ redacted: true, reason: 'gdpr_shop_redact' })])).rows[0]!.n,
+    steps: (await client.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM fl_run_steps WHERE run_record_id LIKE $1 AND (output_json IS DISTINCT FROM $2::jsonb OR error_summary IS NOT NULL OR output_blob_ref IS NOT NULL OR output_sha256 IS NOT NULL)",
+      [`wipe-${suffix}-%`, JSON.stringify({ redacted: true, reason: 'gdpr_shop_redact' })])).rows[0]!.n,
+    seeds: (await client.query<{ key: string }>("SELECT key FROM fl_state_kv WHERE namespace='_replay_seeds' ORDER BY key")).rows.map(row => row.key),
+  }));
+  assert.deepEqual(wipedState, { payloads: 1_101, steps: 0, seeds: [runOther] });
+  assert.equal(await piiRows('jane.second@example.com') + await piiRows('bulk777@example.com rejected'), 0);
+  assert.equal(await piiRows(`shopify:${shop2.shopId}:`), 0, 'no shop-scoped person or re-entry key survives');
+  assert.equal(await readOrgBlob(blobDir, orgA, shop2Sha), null);
+  assert.ok(await readOrgBlob(blobDir, orgA, sharedSha));
+  assert.equal((await stepsOf(runOther))[0]!.output_json!.customer.email, 'other.buyer@example.com', 'the other shop in the same org is untouched');
+  assert.equal((await send(dataPath, { ...shop1, personKey: personKey(777) })).body.runs.length, 200);
+  const shopAudit = await withOrgTx(pool, orgA, client => client.query<{ metadata_json: Json }>("SELECT metadata_json FROM fl_audit_log WHERE action='gdpr.shop_redacted'"));
+  assert.deepEqual([shopAudit.rows.length, shopAudit.rows[0]!.metadata_json.redacted_runs, shopAudit.rows[0]!.metadata_json.redacted_steps, shopAudit.rows[0]!.metadata_json.removed_blobs], [1, 1_101, 1_101, 1]);
+  assert.deepEqual((await send(shopPath, { ...shop2 }, shop2)).body, { ok: true, redactedRuns: 0 }, 'a repeated shop redact is a no-op');
+});
+
+test('Postgres 18 API: re-entry holds on form, chat and worker-registered runs, releases on a failed start, skipped steps record, and read routes are limited and bounded', async (t) => {
+  const pool = await connectPool(t);
+  if (!pool) return;
+  const suffix = randomUUID().slice(0, 8);
+  const orgA = `org_w4re_a_${suffix}`;
+  const orgB = `org_w4re_b_${suffix}`;
+  const tokEditorA = `tok_w4re_ed_${randomUUID()}`;
+  const tokViewerA = `tok_w4re_vw_${randomUUID()}`;
+  const tokAdminB = `tok_w4re_b_${randomUUID()}`;
+  const formSecret = `form-hmac-${randomUUID()}`;
+  const clock = { now: Math.floor(Date.now() / 1000) };
+  const outage = { active: false };
+  const started: Json[] = [];
+  const starter = {
+    async startWorkflow(req: Json) {
+      if (outage.active) throw Object.assign(new Error('temporal unavailable'), { confirmedNotStarted: true });
+      started.push(req);
+      return { workflowId: req.workflowId as string, runId: `run_${randomUUID()}`, alreadyExists: false };
+    },
+    async signalDecision() { return undefined; },
+    async signalConsentWithdrawal() { return undefined; },
+  };
+  const common = {
+    pool,
+    internalAuthSecret: internalSecret,
+    ingressResolver: async () => null,
+    ingressRateLimiter: roomyLimiter(),
+    workflowStarter: starter as never,
+    nowSec: () => clock.now,
+    webhookSecretResolver: (ref: string, orgId: string) => (orgId === orgA && ref === 'vault:forms/hmac' ? formSecret : null),
+    authResolver: createStaticTokenAuthResolver({
+      [tokEditorA]: { orgId: orgA, actorId: 'editor-a', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+      [tokViewerA]: { orgId: orgA, actorId: 'viewer-a', orgRole: 'viewer', scopes: ['flows:read'] },
+      [tokAdminB]: { orgId: orgB, actorId: 'admin-b', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+    }),
+  };
+  const app = createApp({ ...common, controlPlaneRateLimiter: roomyLimiter() });
+
+  const formSlug = `w4-reform-${suffix}`;
+  const chatSlug = `w4-rechat-${suffix}`;
+  const hookSlug = `w4-rehook-${suffix}`;
+  const workerSlug = `w4-reworker-${suffix}`;
+  await publishFlow(app, tokEditorA, flowDefinition(formSlug, {
+    id: 'form_start', type: 'form', authMode: 'public_signed', title: 'Join', reentryPolicy: 'once',
+    fields: [{ name: 'email', label: 'Email', type: 'email', required: true }],
+  }));
+  await publishFlow(app, tokEditorA, flowDefinition(chatSlug, { id: 'chat_start', type: 'chat', authMode: 'authenticated', title: 'Helper', reentryPolicy: { kind: 'cooldown', seconds: 600 } }));
+  await publishFlow(app, tokEditorA, flowDefinition(hookSlug, { id: 'hook', type: 'webhook', reentryPolicy: 'once' }));
+  await publishFlow(app, tokEditorA, flowDefinition(workerSlug, { id: 'on_order', type: 'connections_event', eventName: 'order_created', reentryPolicy: 'once' }));
+  const mint = async (slug: string, kind: string, input: Json = {}) =>
+    (await body(await app.request(`/v1/flows/${slug}/${kind}-token`, { method: 'POST', headers: bearer(tokEditorA), body: JSON.stringify(input) }))).token as string;
+  const formToken = await mint(formSlug, 'form', { webhook_secret_ref: 'vault:forms/hmac' });
+  const chatToken = await mint(chatSlug, 'chat');
+  const hookToken = await mint(hookSlug, 'webhook');
+  const runCount = async (slug: string, status?: string): Promise<number> => (await withOrgTx(pool, orgA, client => client.query<{ n: number }>(
+    'SELECT count(*)::int AS n FROM fl_runs r JOIN fl_flows f ON f.org_id=r.org_id AND f.id=r.flow_id WHERE f.slug=$1 AND ($2::text IS NULL OR r.status=$2)', [slug, status ?? null]))).rows[0]!.n;
+  const reentryCount = async (slug: string): Promise<number> => {
+    const ids = await flowIds(pool, orgA, slug);
+    return (await withOrgTx(pool, orgA, client => client.query<{ n: number }>('SELECT count(*)::int AS n FROM fl_dedupe_keys WHERE scope=$1', [`reentry:${ids.flowId}`]))).rows[0]!.n;
+  };
+
+  const submit = async (email: string, submissionId: string) => {
+    const raw = JSON.stringify({ fields: { email }, submissionId });
+    const res = await app.request(`/v1/ingress/forms/${formToken}`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-archway-signature': signWebhookBody(raw, formSecret, clock.now) }, body: raw });
+    return { status: res.status, body: await body(res) };
+  };
+  const firstForm = await submit('jane@example.com', 'sub-1');
+  assert.equal(firstForm.status, 202, JSON.stringify(firstForm.body));
+  assert.notEqual(firstForm.body.ignored, true);
+  const secondForm = await submit('Jane@Example.com', 'sub-2');
+  assert.deepEqual([secondForm.status, secondForm.body], [202, { ok: true, ignored: true, reason: 'reentry_blocked', submission_id: 'sub-2' }]);
+  assert.notEqual((await submit('someone.else@example.com', 'sub-3')).body.ignored, true);
+  assert.deepEqual([await runCount(formSlug), started.length], [2, 2], 'a blocked submission creates no run');
+  const formIds = await flowIds(pool, orgA, formSlug);
+  const formKeys = await withOrgTx(pool, orgA, client => client.query<{ dedupe_key: string }>('SELECT dedupe_key FROM fl_dedupe_keys WHERE scope=$1 ORDER BY dedupe_key', [`reentry:${formIds.flowId}`]));
+  assert.deepEqual(formKeys.rows.map(row => row.dedupe_key), [`email:sha256:${sha256Hex('jane@example.com')}`, `email:sha256:${sha256Hex('someone.else@example.com')}`].sort(), 'the claim never stores the address itself');
+  outage.active = true;
+  const failedForm = await submit('retry@example.com', 'sub-4');
+  assert.ok(failedForm.status >= 500, `a failed start reports an error, got ${failedForm.status}`);
+  outage.active = false;
+  assert.equal(await reentryCount(formSlug), 2, 'a confirmed non-start gives the entity its claim back');
+  const retriedForm = await submit('retry@example.com', 'sub-5');
+  assert.equal(retriedForm.status, 202);
+  assert.notEqual(retriedForm.body.ignored, true);
+  assert.equal((await submit('retry@example.com', 'sub-6')).body.reason, 'reentry_blocked');
+
+  const chat = async (message: string, messageId: string) => {
+    const res = await app.request(`/v1/ingress/chat/${chatToken}`, { method: 'POST', headers: bearer(tokEditorA), body: JSON.stringify({ message, messageId, sessionId: 'session-1' }) });
+    return { status: res.status, body: await body(res) };
+  };
+  const firstChat = await chat('hello', 'msg-1');
+  assert.equal(firstChat.status, 202, JSON.stringify(firstChat.body));
+  assert.notEqual(firstChat.body.ignored, true);
+  const secondChat = await chat('hello again', 'msg-2');
+  assert.deepEqual([secondChat.status, secondChat.body], [202, { ok: true, ignored: true, reason: 'reentry_blocked', message_id: 'msg-2', session_id: 'session-1' }]);
+  assert.equal(await runCount(chatSlug), 1);
+  clock.now += 601;
+  assert.notEqual((await chat('later', 'msg-3')).body.ignored, true, 'the cooldown lapses for chat as well');
+  assert.equal(await runCount(chatSlug), 2);
+
+  const hook = async (payload: Json) => {
+    const res = await app.request(`/v1/ingress/webhooks/${hookToken}`, { method: 'POST', body: JSON.stringify(payload) });
+    return { status: res.status, body: await body(res) };
+  };
+  outage.active = true;
+  const failedHook = await hook({ order_id: 'W-1', attempt: 1 });
+  assert.ok(failedHook.status >= 500, `a failed webhook start reports an error, got ${failedHook.status}`);
+  outage.active = false;
+  assert.equal(await reentryCount(hookSlug), 0, 'a webhook start that never happened holds no once claim');
+  const retriedHook = await hook({ order_id: 'W-1', attempt: 2 });
+  assert.equal(retriedHook.status, 202);
+  assert.notEqual(retriedHook.body.ignored, true);
+  assert.deepEqual((await hook({ order_id: 'W-1', attempt: 3 })).body, { ok: true, ignored: true, reason: 'reentry_blocked' });
+  assert.notEqual((await hook({ id: 'W-1', attempt: 4 })).body.ignored, true, 'a bare id is not an entity and never blocks');
+  assert.notEqual((await hook({ id: 'W-1', attempt: 5 })).body.ignored, true);
+
+  const internal = async (path: string, payload: Json) => {
+    const raw = Buffer.from(JSON.stringify(payload));
+    const res = await app.request(path, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-archway-org-id': orgA, 'x-archway-internal-signature': signInternalRequest('POST', path, raw, internalSecret, clock.now) },
+      body: raw,
+    });
+    return { status: res.status, body: await body(res) };
+  };
+  const workerIds = await flowIds(pool, orgA, workerSlug);
+  const register = (workflow: string, extra: Json = {}) => internal('/internal/runs/register', {
+    org_id: orgA, flow_slug: workerSlug, flow_version_id: workerIds.versionId, workflow_id: `${orgA}:${workerSlug}:${workflow}`, run_id: `temporal-${workflow}`, ...extra,
+  });
+  const firstRegister = await register('poll-1', { trigger_payload_json: { order_id: 'R-1' } });
+  assert.deepEqual([firstRegister.status, firstRegister.body.ok, typeof firstRegister.body.id], [200, true, 'string']);
+  const blockedRegister = await register('poll-2', { trigger_payload_json: { order_id: 'R-1' } });
+  assert.deepEqual([blockedRegister.status, blockedRegister.body], [200, { ok: true, skipped: true, reason: 'reentry_blocked' }]);
+  const retriedRegister = await register('poll-1', { trigger_payload_json: { order_id: 'R-1' } });
+  assert.deepEqual(retriedRegister.body, { ok: true, id: firstRegister.body.id }, 'a retried registration of the same workflow is not a re-entry');
+  assert.equal((await register('poll-3', { trigger_payload_json: { order_id: 'R-2' } })).body.skipped, undefined);
+  assert.equal((await register('tick-1')).body.skipped, undefined, 'a schedule tick carries no entity');
+  assert.equal((await register('tick-2')).body.skipped, undefined);
+  assert.equal(await runCount(workerSlug), 4, 'the blocked registration stored no run');
+
+  const runRecordId = firstRegister.body.id as string;
+  const stepsPath = `/internal/runs/${runRecordId}/steps`;
+  const skippedStep = await internal(stepsPath, { org_id: orgA, run_id: runRecordId, node_id: 'branch_b', attempt: 1, status: 'skipped' });
+  assert.equal(skippedStep.status, 200, JSON.stringify(skippedStep.body));
+  const skippedRunStatus = await internal(stepsPath, { org_id: orgA, run_id: runRecordId, node_id: 'branch_c', attempt: 1, status: 'skipped', run_status: 'skipped' });
+  assert.equal(skippedRunStatus.status, 400, 'skipped is a step status, never a run status');
+  assert.equal((await internal(stepsPath, { org_id: orgA, run_id: runRecordId, node_id: 'branch_c', attempt: 1, status: 'bogus' })).status, 400);
+  const stored = await withOrgTx(pool, orgA, async client => ({
+    steps: (await client.query<{ node_id: string; status: string }>('SELECT node_id, status FROM fl_run_steps WHERE run_record_id=$1 ORDER BY node_id', [runRecordId])).rows,
+    run: (await client.query<{ status: string }>('SELECT status FROM fl_runs WHERE id=$1', [runRecordId])).rows[0]!.status,
+  }));
+  assert.deepEqual(stored, { steps: [{ node_id: 'branch_b', status: 'skipped' }], run: 'running' });
+
+  const audit = (target: App, token: string, slug: string, input: Json = {}) => target.request(`/v1/flows/${slug}/audit`, { method: 'POST', headers: bearer(token), body: JSON.stringify(input) });
+  const oversized = {
+    schema: SCHEMA,
+    slug: `w4-big-${suffix}`,
+    title: 'Oversized',
+    trigger: { id: 'start', type: 'manual' },
+    nodes: Array.from({ length: 501 }, (_, index) => ({ id: `n${index}`, type: 'noop' })),
+    edges: Array.from({ length: 501 }, (_, index) => ({ from: index === 0 ? 'start' : `n${index - 1}`, port: 'out', to: `n${index}` })),
+  };
+  const tooLarge = await audit(app, tokEditorA, oversized.slug, { definition: oversized });
+  assert.deepEqual([tooLarge.status, (await body(tooLarge)).error], [400, 'flow_too_large']);
+  const atLimit = { ...oversized, nodes: oversized.nodes.slice(0, 500), edges: oversized.edges.slice(0, 500) };
+  assert.equal((await audit(app, tokEditorA, oversized.slug, { definition: atLimit })).status, 200);
+
+  const overlapsBefore = await body(await app.request('/v1/flows/overlaps', { headers: bearer(tokViewerA) }));
+  assert.deepEqual([overlapsBefore.ok, overlapsBefore.truncated], [true, false]);
+  await withOrgTx(pool, orgA, client => client.query(
+    `INSERT INTO fl_trigger_subscriptions (id,org_id,flow_id,flow_version_id,trigger_kind,event_name,enabled)
+     SELECT $1 || '-' || g, $2, $3, $4, 'connections_event', 'bulk_event_' || g, TRUE FROM generate_series(1, 2001) AS g`,
+    [`sub-${suffix}`, orgA, workerIds.flowId, workerIds.versionId],
+  ));
+  const overlapsAfter = await body(await app.request('/v1/flows/overlaps', { headers: bearer(tokViewerA) }));
+  assert.deepEqual([overlapsAfter.ok, overlapsAfter.truncated], [true, true], 'a capped subscription scan says so');
+  assert.equal((await body(await audit(app, tokViewerA, workerSlug))).truncated, true);
+  assert.equal((await body(await app.request('/v1/flows/overlaps', { headers: bearer(tokAdminB) }))).truncated, false);
+
+  const tight = createApp({ ...common, controlPlaneRateLimiter: new TenantRateLimiter({ capacity: 4, refillPerSec: 0.0001 }) });
+  const reads: Array<[string, () => Response | Promise<Response>]> = [
+    ['overlaps', () => tight.request('/v1/flows/overlaps', { headers: bearer(tokViewerA) })],
+    ['analytics', () => tight.request(`/v1/flows/${workerSlug}/analytics`, { headers: bearer(tokViewerA) })],
+    ['audit', () => audit(tight, tokViewerA, workerSlug)],
+    ['agent-ops summary', () => tight.request('/v1/agent-ops/summary', { headers: bearer(tokViewerA) })],
+  ];
+  for (const [name, read] of reads) assert.equal((await read()).status, 200, `${name} within budget`);
+  for (const [name, read] of reads) {
+    const limited = await read();
+    assert.equal(limited.status, 429, `${name} is rate limited`);
+    assert.ok(Number(limited.headers.get('retry-after')) >= 1);
+    assert.equal((await body(limited)).error, 'rate_limited');
+  }
+  assert.equal((await tight.request('/v1/flows/overlaps', { headers: bearer(tokAdminB) })).status, 200, 'the read budget is per org');
 });

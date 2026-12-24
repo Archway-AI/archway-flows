@@ -2,7 +2,6 @@ import { request as httpsRequest } from 'node:https';
 import type { PoolClient } from 'pg';
 import { withOrgTx } from '@archwayai/flows-db';
 import { isPublicHttpsUrl, isValidConnectSecretKey, scanRawSecrets, type ConnectBindingDescriptor } from '@archwayai/flows-config';
-import { bearer, constantTimeEqual } from './auth.js';
 import { parseAndValidateCallbackUrl, resolveAndAssertPublicAddresses, type CallbackDnsLookup } from './agent-callbacks.js';
 import { canAuthor, recordAuditEvent } from './governance.js';
 import { WorkflowBridgeError } from './starter-http.js';
@@ -137,7 +136,7 @@ function statusForHttp(status: number): ConnectProbeResult {
   return { status: 'connected' };
 }
 
-function pinnedHttpsStatus(url: URL, hostname: string, address: { address: string; family: 4 | 6 }): Promise<number> {
+function pinnedHttpsStatus(url: URL, hostname: string, address: { address: string; family: 4 | 6 }, signal: AbortSignal): Promise<number> {
   return new Promise((resolve, reject) => {
     const req = httpsRequest(
       {
@@ -148,7 +147,7 @@ function pinnedHttpsStatus(url: URL, hostname: string, address: { address: strin
         path: `${url.pathname}${url.search}`,
         method: 'GET',
         headers: { accept: 'application/json', 'user-agent': 'archway-flows-connect-probe' },
-        timeout: PROBE_TIMEOUT_MS,
+        signal,
         lookup: (_host, options, callback) => {
           if (typeof options === 'object' && options !== null && options.all === true) callback(null, [address]);
           else callback(null, address.address, address.family);
@@ -159,7 +158,6 @@ function pinnedHttpsStatus(url: URL, hostname: string, address: { address: strin
         resolve(res.statusCode ?? 0);
       },
     );
-    req.on('timeout', () => req.destroy(new Error('probe_timeout')));
     req.on('error', reject);
     req.end();
   });
@@ -167,44 +165,39 @@ function pinnedHttpsStatus(url: URL, hostname: string, address: { address: strin
 
 export async function probeConnectBindingHealth(
   rawUrl: string,
-  options: { readonly dnsLookup?: CallbackDnsLookup; readonly fetchImpl?: typeof fetch } = {},
+  options: { readonly dnsLookup?: CallbackDnsLookup; readonly fetchImpl?: typeof fetch; readonly timeoutMs?: number } = {},
 ): Promise<ConnectProbeResult> {
   const parsed = validateConnectBindingUrl(rawUrl) ? parseAndValidateCallbackUrl(rawUrl) : null;
   if (!parsed || !parsed.ok) return { status: 'unreachable', error: 'binding_url_forbidden' };
-  let addresses: Array<{ address: string; family: 4 | 6 }>;
+  const timeoutMs = options.timeoutMs ?? PROBE_TIMEOUT_MS;
+  const deadline = new AbortController();
+  const expired = new Promise<never>((_resolve, reject) => {
+    deadline.signal.addEventListener('abort', () => reject(new Error('probe_timeout')), { once: true });
+  });
+  expired.catch(() => undefined);
+  const timer = setTimeout(() => deadline.abort(), timeoutMs);
   try {
-    addresses = await resolveAndAssertPublicAddresses(parsed.hostname, options.dnsLookup, PROBE_TIMEOUT_MS);
-  } catch {
-    return { status: 'unreachable', error: 'binding_host_forbidden_or_unresolved' };
-  }
-  try {
-    if (options.fetchImpl) {
-      const response = await options.fetchImpl(parsed.url, {
-        method: 'GET',
-        redirect: 'error',
-        headers: { accept: 'application/json' },
-        signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
-      });
-      return statusForHttp(response.status);
+    let addresses: Array<{ address: string; family: 4 | 6 }>;
+    try {
+      addresses = await Promise.race([resolveAndAssertPublicAddresses(parsed.hostname, options.dnsLookup, timeoutMs), expired]);
+    } catch {
+      return { status: 'unreachable', error: deadline.signal.aborted ? 'probe_timeout' : 'binding_host_forbidden_or_unresolved' };
     }
-    return statusForHttp(await pinnedHttpsStatus(parsed.url, parsed.hostname, addresses[0]!));
+    const status = options.fetchImpl
+      ? options.fetchImpl(parsed.url, { method: 'GET', redirect: 'error', headers: { accept: 'application/json' }, signal: deadline.signal }).then(response => response.status)
+      : pinnedHttpsStatus(parsed.url, parsed.hostname, addresses[0]!, deadline.signal);
+    return statusForHttp(await Promise.race([status, expired]));
   } catch {
-    return { status: 'unreachable', error: 'probe_failed' };
+    return { status: 'unreachable', error: deadline.signal.aborted ? 'probe_timeout' : 'probe_failed' };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
-function internalCallerAuthorized(ctx: Wave4Context, method: string, path: string, headers: Headers): boolean {
+function internalCallerAuthorized(ctx: Wave4Context, method: string, path: string, headers: Headers, orgId: string): boolean {
   const signature = headers.get('x-archway-internal-signature');
-  if (signature !== null) {
-    return ctx.internalAuthSecrets.some(secret => verifyInternalSignature(method, path, Buffer.alloc(0), signature, secret, { nowSec: ctx.nowSec() }));
-  }
-  const token = bearer(headers.get('authorization') ?? undefined);
-  if (token === null) return false;
-  let matched = false;
-  for (const secret of ctx.internalAuthSecrets) {
-    if (constantTimeEqual(token, secret)) matched = true;
-  }
-  return matched;
+  if (signature === null || headers.get('x-archway-org-id') !== orgId) return false;
+  return ctx.internalAuthSecrets.some(secret => verifyInternalSignature(method, path, Buffer.alloc(0), signature, secret, { nowSec: ctx.nowSec() }));
 }
 
 export function registerWave4ConnectBindingRoutes(ctx: Wave4Context): void {
@@ -214,7 +207,7 @@ export function registerWave4ConnectBindingRoutes(ctx: Wave4Context): void {
     ctx.invalidateLiveTools(orgId, profileSlug);
     if (!ctx.workflowStarter.invalidateConnectBindings) return false;
     try {
-      await ctx.workflowStarter.invalidateConnectBindings({ orgId, profileSlug });
+      await ctx.workflowStarter.invalidateConnectBindings({ orgId });
       return true;
     } catch {
       return false;
@@ -223,7 +216,7 @@ export function registerWave4ConnectBindingRoutes(ctx: Wave4Context): void {
 
   app.get('/v1/internal/connect-bindings/:orgId', async (c) => {
     const orgId = c.req.param('orgId');
-    if (!internalCallerAuthorized(ctx, c.req.method, c.req.path, c.req.raw.headers) || !ORG_ID_RE.test(orgId)) {
+    if (!ORG_ID_RE.test(orgId) || !internalCallerAuthorized(ctx, c.req.method, c.req.path, c.req.raw.headers, orgId)) {
       return c.json({ ok: false, error: 'unauthorized' }, 401);
     }
     const bindings = await withOrgTx(ctx.pool, orgId, listBindings, { readOnly: true });

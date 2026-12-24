@@ -7,6 +7,7 @@ export const VENDOR_WEBHOOK_VENDORS = ['stripe', 'github', 'linear', 'zendesk'] 
 export type VendorWebhookVendor = (typeof VENDOR_WEBHOOK_VENDORS)[number];
 
 const REQUEST_TIMEOUT_MS = 10_000;
+const MAX_VENDOR_RESPONSE_BYTES = 64 * 1024;
 const MAX_EVENTS = 50;
 const EVENT_RE = /^[A-Za-z*][A-Za-z0-9_.:*-]{0,127}$/;
 const WEBHOOK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
@@ -247,10 +248,32 @@ async function sendVendorRequest(adapter: VendorWebhookAdapter, account: string 
   } catch {
     throw new VendorWebhookError('vendor_unreachable');
   }
-  const text = await response.text().catch(() => '');
+  const text = await readCappedText(response).catch(() => null);
   let body: unknown = null;
-  try { body = text.trim() ? JSON.parse(text) : null; } catch { body = null; }
+  try { body = text !== null && text.trim() ? JSON.parse(text) : null; } catch { body = null; }
   return { status: response.status, body };
+}
+
+async function readCappedText(response: Response): Promise<string | null> {
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_VENDOR_RESPONSE_BYTES) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+async function lockWebhookSlot(client: PoolClient, orgId: string, vendor: VendorWebhookVendor, flowSlug: string): Promise<void> {
+  await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`vendor-webhook:${orgId}:${stateKey(vendor, flowSlug)}`]);
 }
 
 function parseState(value: unknown): VendorWebhookState | null {
@@ -303,38 +326,48 @@ export async function ensureWebhook(deps: VendorWebhookDeps, input: EnsureVendor
   if (events.length < 1 || events.length > MAX_EVENTS || !events.every(event => typeof event === 'string' && EVENT_RE.test(event))) {
     throw new VendorWebhookError('invalid_events');
   }
-  const existing = await withOrgTx(deps.pool, input.orgId, client => readState(client, input.vendor, input.flowSlug), { readOnly: true });
-  const sameTarget = existing !== null
-    && existing.targetUrl === input.targetUrl
-    && existing.account === input.account
-    && canonicalizeJson(existing.events) === canonicalizeJson(events);
-  if (existing && sameTarget) return { status: 'unchanged', webhook: existing };
-  if (existing) await removeVendorSide(adapter, existing, input.accessToken, fetchImpl);
-  const created = await sendVendorRequest(adapter, input.account, adapter.create({ ...input, events }), fetchImpl);
-  if (created.status < 200 || created.status >= 300) throw new VendorWebhookError('vendor_create_failed', created.status);
-  const parsed = adapter.parseCreated(created.body);
-  if (!parsed) throw new VendorWebhookError('vendor_create_invalid_response', created.status);
-  const state: VendorWebhookState = {
-    vendor: input.vendor,
-    flowSlug: input.flowSlug,
-    webhookId: parsed.webhookId,
-    targetUrl: input.targetUrl,
-    events,
-    ...(input.account === undefined ? {} : { account: input.account }),
-    createdAt: new Date((deps.nowSec?.() ?? Math.floor(Date.now() / 1000)) * 1000).toISOString(),
-  };
-  const stored: JsonObject = { ...state };
-  if (scanRawSecrets(stored).length > 0) throw new VendorWebhookError('vendor_state_rejected');
-  await withOrgTx(deps.pool, input.orgId, client => client.query(
-    `INSERT INTO fl_state_kv (org_id,namespace,key,value_json,expires_at) VALUES ($1,$2,$3,$4,NULL)
-     ON CONFLICT (org_id,namespace,key) DO UPDATE SET value_json=EXCLUDED.value_json,expires_at=NULL,updated_at=now()`,
-    [input.orgId, VENDOR_WEBHOOKS_NAMESPACE, stateKey(input.vendor, input.flowSlug), JSON.stringify(stored)],
-  ));
-  return {
-    status: existing ? 'replaced' : 'created',
-    webhook: state,
-    ...(parsed.signingSecret === undefined ? {} : { signingSecret: parsed.signingSecret }),
-  };
+  let orphan: VendorWebhookState | null = null;
+  try {
+    return await withOrgTx(deps.pool, input.orgId, async (client) => {
+      await lockWebhookSlot(client, input.orgId, input.vendor, input.flowSlug);
+      const existing = await readState(client, input.vendor, input.flowSlug);
+      const sameTarget = existing !== null
+        && existing.targetUrl === input.targetUrl
+        && existing.account === input.account
+        && canonicalizeJson(existing.events) === canonicalizeJson(events);
+      if (existing && sameTarget) return { status: 'unchanged' as const, webhook: existing };
+      if (existing) await removeVendorSide(adapter, existing, input.accessToken, fetchImpl);
+      const created = await sendVendorRequest(adapter, input.account, adapter.create({ ...input, events }), fetchImpl);
+      if (created.status < 200 || created.status >= 300) throw new VendorWebhookError('vendor_create_failed', created.status);
+      const parsed = adapter.parseCreated(created.body);
+      if (!parsed) throw new VendorWebhookError('vendor_create_invalid_response', created.status);
+      const state: VendorWebhookState = {
+        vendor: input.vendor,
+        flowSlug: input.flowSlug,
+        webhookId: parsed.webhookId,
+        targetUrl: input.targetUrl,
+        events,
+        ...(input.account === undefined ? {} : { account: input.account }),
+        createdAt: new Date((deps.nowSec?.() ?? Math.floor(Date.now() / 1000)) * 1000).toISOString(),
+      };
+      orphan = state;
+      const stored: JsonObject = { ...state };
+      if (scanRawSecrets(stored).length > 0) throw new VendorWebhookError('vendor_state_rejected');
+      await client.query(
+        `INSERT INTO fl_state_kv (org_id,namespace,key,value_json,expires_at) VALUES ($1,$2,$3,$4,NULL)
+         ON CONFLICT (org_id,namespace,key) DO UPDATE SET value_json=EXCLUDED.value_json,expires_at=NULL,updated_at=now()`,
+        [input.orgId, VENDOR_WEBHOOKS_NAMESPACE, stateKey(input.vendor, input.flowSlug), JSON.stringify(stored)],
+      );
+      return {
+        status: existing ? 'replaced' as const : 'created' as const,
+        webhook: state,
+        ...(parsed.signingSecret === undefined ? {} : { signingSecret: parsed.signingSecret }),
+      };
+    });
+  } catch (error) {
+    if (orphan !== null) await removeVendorSide(adapter, orphan, input.accessToken, fetchImpl).catch(() => undefined);
+    throw error;
+  }
 }
 
 export async function deleteWebhook(
@@ -344,12 +377,15 @@ export async function deleteWebhook(
   const adapter = adapterFor(input.vendor);
   if (!SLUG_RE.test(input.flowSlug)) throw new VendorWebhookError('invalid_flow_slug');
   assertToken(input.accessToken);
-  const existing = await withOrgTx(deps.pool, input.orgId, client => readState(client, input.vendor, input.flowSlug), { readOnly: true });
-  if (!existing) return { deleted: false };
-  await removeVendorSide(adapter, existing, input.accessToken, deps.fetchImpl ?? globalThis.fetch);
-  await withOrgTx(deps.pool, input.orgId, client => client.query(
-    "DELETE FROM fl_state_kv WHERE namespace=$1 AND key=$2 AND value_json->>'webhookId'=$3",
-    [VENDOR_WEBHOOKS_NAMESPACE, stateKey(input.vendor, input.flowSlug), existing.webhookId],
-  ));
-  return { deleted: true };
+  return withOrgTx(deps.pool, input.orgId, async (client) => {
+    await lockWebhookSlot(client, input.orgId, input.vendor, input.flowSlug);
+    const existing = await readState(client, input.vendor, input.flowSlug);
+    if (!existing) return { deleted: false };
+    await removeVendorSide(adapter, existing, input.accessToken, deps.fetchImpl ?? globalThis.fetch);
+    await client.query(
+      "DELETE FROM fl_state_kv WHERE namespace=$1 AND key=$2 AND value_json->>'webhookId'=$3",
+      [VENDOR_WEBHOOKS_NAMESPACE, stateKey(input.vendor, input.flowSlug), existing.webhookId],
+    );
+    return { deleted: true };
+  });
 }

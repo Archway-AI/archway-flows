@@ -30,6 +30,8 @@ export function registerWave4AgentOpsRoutes(ctx: Wave4Context): void {
     const identity = c.get('identity');
     const windowDays = parseWindow(c.req.query('windowDays'));
     if (windowDays === null) return c.json({ ok: false, error: 'invalid_window' }, 400);
+    const limited = ctx.rateLimit('read', identity.orgId);
+    if (limited) return limited;
     const nowSec = ctx.nowSec();
     const sinceSec = nowSec - windowDays * 86_400;
     const data = await withOrgTx(ctx.pool, identity.orgId, async (client) => {

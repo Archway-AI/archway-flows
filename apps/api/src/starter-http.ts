@@ -220,8 +220,8 @@ export class HttpWorkflowStarter implements WorkflowStarter {
     await this.send('POST', `/workflows/${encodeURIComponent(request.workflowId)}/cancel`, request.orgId, request);
   }
 
-  async invalidateConnectBindings(request: { readonly orgId: string; readonly profileSlug: string }): Promise<void> {
-    await this.send('POST', '/internal/connect-bindings/invalidate', request.orgId, request, 5_000);
+  async invalidateConnectBindings(request: { readonly orgId: string }): Promise<void> {
+    await this.send('POST', '/internal/connect-bindings/invalidate', request.orgId, { orgId: request.orgId }, 5_000);
   }
 
   async signalEvent(request: EventSignalRequest): Promise<void> {

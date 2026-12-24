@@ -31,15 +31,39 @@ const ANOMALY_MIN_DROP_PERCENT = 50;
 const ANOMALY_CRITICAL_DROP_PERCENT = 90;
 const REENTRY_SCOPE_PREFIX = 'reentry:';
 const MAX_ENTITY_KEY_CHARS = 200;
-const ENTITY_ID_PATHS: ReadonlyArray<readonly string[]> = [
-  ['order_id'],
-  ['order', 'id'],
-  ['inventory_item_id'],
-  ['customer', 'id'],
-  ['ticket', 'id'],
-  ['id'],
+const MAX_ACTIVE_SUBSCRIPTIONS = 2000;
+export const MAX_AUDIT_NODES = 500;
+const MAX_SCOPE_DEPTH = 8;
+
+interface EntityKeyField {
+  readonly kind: string;
+  readonly path: readonly string[];
+  readonly hashed?: true;
+}
+
+const ENTITY_KEY_FIELDS: readonly EntityKeyField[] = [
+  { kind: 'person', path: ['person_key'] },
+  { kind: 'person', path: ['personKey'] },
+  { kind: 'order_id', path: ['order_id'] },
+  { kind: 'order.id', path: ['order', 'id'] },
+  { kind: 'order_id', path: ['orderId'] },
+  { kind: 'inventory_item_id', path: ['inventory_item_id'] },
+  { kind: 'inventory_item_id', path: ['inventoryItemId'] },
+  { kind: 'customer.id', path: ['customer', 'id'] },
+  { kind: 'customer_id', path: ['customer_id'] },
+  { kind: 'customer_id', path: ['customerId'] },
+  { kind: 'subscription_id', path: ['subscription_id'] },
+  { kind: 'contract_id', path: ['contract_id'] },
+  { kind: 'ticket.id', path: ['ticket', 'id'] },
+  { kind: 'email', path: ['email'], hashed: true },
+  { kind: 'email', path: ['customer', 'email'], hashed: true },
 ];
-const ENTITY_CONTAINERS = ['properties', 'payload', 'data'] as const;
+const ENTITY_CONTAINERS = ['properties', 'payload', 'data', 'fields'] as const;
+const REENTRY_KEY_KINDS = {
+  person: ['person', 'person_key'],
+  customer: ['customer.id', 'customer_id'],
+  order: ['order_id', 'order.id'],
+} as const;
 const READ_ONLY_HTTP_METHOD = /^(?:GET|HEAD|OPTIONS)$/i;
 
 export interface TriggerAnomaly extends TriggerAnomalyReport {
@@ -96,18 +120,23 @@ function scalarId(value: unknown): string | null {
   return null;
 }
 
+const reentryKey = (kind: string, value: string, hashed = false): string =>
+  `${kind}:${hashed ? `sha256:${sha256Hex(value.toLowerCase())}` : value.length > MAX_ENTITY_KEY_CHARS ? `sha256:${sha256Hex(value)}` : value}`;
+
 export function deriveReentryEntityKey(event: JsonObject, personKey: string | undefined): string | null {
-  const bounded = (kind: string, value: string) =>
-    `${kind}:${value.length > MAX_ENTITY_KEY_CHARS ? `sha256:${sha256Hex(value)}` : value}`;
-  if (personKey !== undefined && personKey.trim().length > 0) return bounded('person', personKey.trim());
+  if (personKey !== undefined && personKey.trim().length > 0) return reentryKey('person', personKey.trim());
   const sources = [event, ...ENTITY_CONTAINERS.map(key => event[key]).filter(isObject)];
-  for (const path of ENTITY_ID_PATHS) {
+  for (const field of ENTITY_KEY_FIELDS) {
     for (const source of sources) {
-      const found = scalarId(readPath(source, path));
-      if (found !== null) return bounded(path.join('.'), found);
+      const found = scalarId(readPath(source, field.path));
+      if (found !== null) return reentryKey(field.kind, found, field.hashed === true);
     }
   }
   return null;
+}
+
+export function reentryKeysForEntity(entity: keyof typeof REENTRY_KEY_KINDS, value: string): string[] {
+  return REENTRY_KEY_KINDS[entity].map(kind => reentryKey(kind, value));
 }
 
 export type ReentryDecision =
@@ -237,23 +266,32 @@ export function findFlowOverlaps(subscriptions: readonly OverlapSubscription[]):
     .sort((a, b) => `${a.triggerKind}:${a.eventName}`.localeCompare(`${b.triggerKind}:${b.eventName}`));
 }
 
-export async function loadActiveSubscriptions(client: PoolClient): Promise<OverlapSubscription[]> {
+export interface ActiveSubscriptions {
+  readonly subscriptions: OverlapSubscription[];
+  readonly truncated: boolean;
+}
+
+export async function loadActiveSubscriptions(client: PoolClient): Promise<ActiveSubscriptions> {
   const rows = await client.query<{ slug: string; trigger_kind: string; event_name: string | null; filter_ast: unknown; definition_json: JsonObject }>(
     `SELECT f.slug, s.trigger_kind, s.event_name, s.filter_ast, v.definition_json
      FROM fl_trigger_subscriptions s
      JOIN fl_flows f ON f.org_id=s.org_id AND f.id=s.flow_id AND f.active_version_id=s.flow_version_id
      JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=f.active_version_id
      WHERE s.enabled=TRUE AND f.status='active'
-     ORDER BY f.slug
-     LIMIT 2000`,
+     ORDER BY f.slug, s.id
+     LIMIT $1`,
+    [MAX_ACTIVE_SUBSCRIPTIONS + 1],
   );
-  return rows.rows.map(row => ({
-    flowSlug: row.slug,
-    triggerKind: row.trigger_kind,
-    eventName: row.event_name,
-    hasFilter: row.filter_ast !== null,
-    definition: row.definition_json,
-  }));
+  return {
+    subscriptions: rows.rows.slice(0, MAX_ACTIVE_SUBSCRIPTIONS).map(row => ({
+      flowSlug: row.slug,
+      triggerKind: row.trigger_kind,
+      eventName: row.event_name,
+      hasFilter: row.filter_ast !== null,
+      definition: row.definition_json,
+    })),
+    truncated: rows.rows.length > MAX_ACTIVE_SUBSCRIPTIONS,
+  };
 }
 
 interface ScopeGraph {
@@ -270,19 +308,57 @@ function scopeOf(container: unknown): ScopeGraph {
   };
 }
 
-function reach(startIds: readonly string[], edges: readonly JsonObject[], reverse: boolean): Set<string> {
+function successors(edges: readonly JsonObject[]): Map<string, string[]> {
+  const next = new Map<string, string[]>();
+  for (const edge of edges) {
+    if (typeof edge.from !== 'string' || typeof edge.to !== 'string') continue;
+    const targets = next.get(edge.from);
+    if (targets) targets.push(edge.to);
+    else next.set(edge.from, [edge.to]);
+  }
+  return next;
+}
+
+function reach(startIds: readonly string[], next: ReadonlyMap<string, readonly string[]>): Set<string> {
   const seen = new Set<string>();
   const pending = [...startIds];
   for (let id = pending.pop(); id !== undefined; id = pending.pop()) {
     if (seen.has(id)) continue;
     seen.add(id);
-    for (const edge of edges) {
-      const from = reverse ? edge.to : edge.from;
-      const to = reverse ? edge.from : edge.to;
-      if (from === id && typeof to === 'string') pending.push(to);
+    for (const target of next.get(id) ?? []) {
+      if (!seen.has(target)) pending.push(target);
     }
   }
   return seen;
+}
+
+function approvedNodeIds(scope: ScopeGraph): Set<string> {
+  if (scope.edges.length > 0) {
+    const next = successors(scope.edges);
+    const gated = scope.nodes.flatMap(node => (node.type === 'approval' && typeof node.id === 'string' ? next.get(node.id) ?? [] : []));
+    return reach(gated, next);
+  }
+  const approved = new Set<string>();
+  let gateSeen = false;
+  for (const node of scope.nodes) {
+    if (gateSeen && typeof node.id === 'string') approved.add(node.id);
+    if (node.type === 'approval') gateSeen = true;
+  }
+  return approved;
+}
+
+export function countFlowNodes(definition: JsonObject, limit: number): number {
+  let total = 0;
+  const pending: Array<{ scope: ScopeGraph; depth: number }> = [{ scope: scopeOf(definition), depth: 0 }];
+  for (let entry = pending.pop(); entry !== undefined && total <= limit; entry = pending.pop()) {
+    total += entry.scope.nodes.length;
+    if (entry.depth >= MAX_SCOPE_DEPTH) continue;
+    for (const node of entry.scope.nodes) {
+      const nested = nestedScope(node);
+      if (nested) pending.push({ scope: nested, depth: entry.depth + 1 });
+    }
+  }
+  return total;
 }
 
 function referencedStepIds(value: unknown, into: Set<string>, depth = 0): void {
@@ -330,8 +406,12 @@ export interface FlowAuditReportWithOverlaps extends FlowAuditReport {
 export function buildFlowAuditReport(input: FlowAuditInput): FlowAuditReportWithOverlaps {
   const { definition } = input;
   const findings: FlowAuditFinding[] = [];
+  const findingCounts = new Map<string, number>();
   const add = (severity: FlowAuditFinding['severity'], code: string, message: string, suggestion: string, nodeId?: string) => {
-    const id = `${code}:${nodeId ?? '_flow'}:${findings.filter(item => item.code === code && item.nodeId === nodeId).length}`;
+    const prefix = `${code}:${nodeId ?? '_flow'}`;
+    const seen = findingCounts.get(prefix) ?? 0;
+    findingCounts.set(prefix, seen + 1);
+    const id = `${prefix}:${seen}`;
     findings.push({ id, severity, code, ...(nodeId === undefined ? {} : { nodeId }), message, suggestion });
   };
 
@@ -342,7 +422,7 @@ export function buildFlowAuditReport(input: FlowAuditInput): FlowAuditReportWith
   const root = scopeOf(definition);
   const trigger = isObject(definition.trigger) ? definition.trigger : {};
   const triggerId = typeof trigger.id === 'string' ? trigger.id : 'trigger';
-  const reachable = reach([triggerId], root.edges, false);
+  const reachable = reach([triggerId], successors(root.edges));
   for (const node of root.nodes) {
     if (typeof node.id === 'string' && !reachable.has(node.id)) {
       add('warning', 'UNREACHABLE_NODE', `Node ${node.id} can never run because no path leads to it from the trigger.`, 'Connect the node to the graph or delete it.', node.id);
@@ -352,7 +432,7 @@ export function buildFlowAuditReport(input: FlowAuditInput): FlowAuditReportWith
   const draftIds = new Set<string>();
   const allNodes: JsonObject[] = [];
   const collect = (scope: ScopeGraph, depth: number) => {
-    if (depth > 8) return;
+    if (depth > MAX_SCOPE_DEPTH) return;
     for (const node of scope.nodes) {
       allNodes.push(node);
       if (node.runMode === 'draft' && typeof node.id === 'string') draftIds.add(node.id);
@@ -377,13 +457,11 @@ export function buildFlowAuditReport(input: FlowAuditInput): FlowAuditReportWith
   }
 
   const auditWrites = (scope: ScopeGraph, inheritedApproval: boolean, depth: number) => {
-    if (depth > 8) return;
-    scope.nodes.forEach((node, index) => {
+    if (depth > MAX_SCOPE_DEPTH) return;
+    const gated = inheritedApproval ? null : approvedNodeIds(scope);
+    scope.nodes.forEach((node) => {
       if (typeof node.id !== 'string') return;
-      const upstream = scope.edges.length > 0
-        ? scope.nodes.filter(candidate => typeof candidate.id === 'string' && candidate.id !== node.id && reach([node.id as string], scope.edges, true).has(candidate.id))
-        : scope.nodes.slice(0, index);
-      const approved = inheritedApproval || upstream.some(candidate => candidate.type === 'approval');
+      const approved = gated === null || gated.has(node.id);
       if (node.runMode !== 'draft' && isHighRiskWrite(node) && !approved) {
         add('warning', 'UNAPPROVED_EXTERNAL_WRITE', `Node ${node.id} performs a non-idempotent external write with no approval step before it.`, 'Add an approval node upstream, or mark the write idempotent if it is safe to repeat.', node.id);
       }
@@ -434,8 +512,10 @@ export function registerWave4AnalyticsRoutes(ctx: Wave4Context): void {
 
   app.get('/v1/flows/overlaps', async (c) => {
     const identity = c.get('identity');
-    const overlaps = findFlowOverlaps(await withOrgTx(ctx.pool, identity.orgId, loadActiveSubscriptions, { readOnly: true }));
-    return c.json({ ok: true, overlaps, checkedAt: new Date(ctx.nowSec() * 1000).toISOString() });
+    const limited = ctx.rateLimit('read', identity.orgId);
+    if (limited) return limited;
+    const active = await withOrgTx(ctx.pool, identity.orgId, loadActiveSubscriptions, { readOnly: true });
+    return c.json({ ok: true, overlaps: findFlowOverlaps(active.subscriptions), truncated: active.truncated, checkedAt: new Date(ctx.nowSec() * 1000).toISOString() });
   });
 
   app.get('/v1/flows/:slug/analytics', async (c) => {
@@ -443,6 +523,8 @@ export function registerWave4AnalyticsRoutes(ctx: Wave4Context): void {
     const slug = c.req.param('slug');
     const windowDays = parseWindowDays(c.req.query('windowDays'));
     if (!SLUG_RE.test(slug) || windowDays === null) return c.json({ ok: false, error: 'invalid_analytics_request' }, 400);
+    const limited = ctx.rateLimit('read', identity.orgId);
+    if (limited) return limited;
     const nowSec = ctx.nowSec();
     const recentWindowDays = Math.min(7, Math.floor(windowDays / 3));
     const result = await withOrgTx(ctx.pool, identity.orgId, async (client) => {
@@ -543,7 +625,10 @@ export function registerWave4AnalyticsRoutes(ctx: Wave4Context): void {
     const body = await readJsonObject(c.req.raw);
     if (!body || (body.definition !== undefined && !isObject(body.definition))) return c.json({ ok: false, error: 'invalid_audit_request' }, 400);
     if (body.definition !== undefined && !canAuthor(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
+    const limited = ctx.rateLimit('read', identity.orgId);
+    if (limited) return limited;
     const draft = isObject(body.definition) ? body.definition : null;
+    if (draft && countFlowNodes(draft, MAX_AUDIT_NODES) > MAX_AUDIT_NODES) return c.json({ ok: false, error: 'flow_too_large', limit: MAX_AUDIT_NODES }, 400);
     const loaded = await withOrgTx(ctx.pool, identity.orgId, async (client) => {
       const stored = await client.query<{ definition_json: JsonObject }>(
         `SELECT v.definition_json FROM fl_flows f
@@ -561,6 +646,7 @@ export function registerWave4AnalyticsRoutes(ctx: Wave4Context): void {
       return { definition, active, bindings: bindings.rows };
     }, { readOnly: true });
     if (!loaded) return c.json({ ok: false, error: 'not_found' }, 404);
+    if (countFlowNodes(loaded.definition, MAX_AUDIT_NODES) > MAX_AUDIT_NODES) return c.json({ ok: false, error: 'flow_too_large', limit: MAX_AUDIT_NODES }, 400);
     const report = buildFlowAuditReport({
       flowSlug: slug,
       definition: loaded.definition,
@@ -569,9 +655,9 @@ export function registerWave4AnalyticsRoutes(ctx: Wave4Context): void {
         enabled: row.value_json.enabled !== false,
         lastStatus: typeof row.value_json.lastStatus === 'string' ? row.value_json.lastStatus : 'unknown',
       }])),
-      overlaps: overlapsForDefinition(slug, loaded.active, loaded.definition),
+      overlaps: overlapsForDefinition(slug, loaded.active.subscriptions, loaded.definition),
       checkedAt: new Date(ctx.nowSec() * 1000).toISOString(),
     });
-    return c.json({ ok: true, ...report });
+    return c.json({ ok: true, ...report, truncated: loaded.active.truncated });
   });
 }

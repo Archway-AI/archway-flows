@@ -10,11 +10,12 @@ export type JsonObject = Record<string, unknown>;
 export type Wave4Env = { Variables: { identity: AuthIdentity } };
 export type Wave4App = Hono<Wave4Env>;
 export type Wave4RouteContext = Context<Wave4Env>;
-export type Wave4RateClass = 'connections' | 'trigger' | 'webhook' | 'form' | 'chat' | 'preauth' | 'blobs';
+export type Wave4RateClass = 'connections' | 'trigger' | 'webhook' | 'form' | 'chat' | 'preauth' | 'blobs' | 'read';
 
 export const CONNECT_BINDINGS_NAMESPACE = '_connect_bindings';
 export const RECENT_EVENTS_NAMESPACE = '_recent_events';
 export const VENDOR_WEBHOOKS_NAMESPACE = '_vendor_webhooks';
+export const REPLAY_SEEDS_NAMESPACE = '_replay_seeds';
 export const WAVE4_RESERVED_NAMESPACES: ReadonlySet<string> = new Set([
   CONNECT_BINDINGS_NAMESPACE,
   RECENT_EVENTS_NAMESPACE,
@@ -24,6 +25,8 @@ export const WAVE4_RESERVED_NAMESPACES: ReadonlySet<string> = new Set([
 export const ACTIVE_RUN_STATUSES = ['pending', 'queued', 'running', 'waiting', 'waiting_approval'] as const;
 export const SLUG_RE = /^[a-z][a-z0-9-]{1,62}$/;
 export const RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+
+export const replayWorkflowPrefix = (orgId: string, flowSlug: string, runRecordId: string): string => `${orgId}:${flowSlug}:replay:${runRecordId}:`;
 
 export function isObject(value: unknown): value is JsonObject {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -44,6 +47,12 @@ export interface ShopifyBridgeCaller {
   readonly shopDomain: string;
   readonly shopId: string;
   readonly orgDerivedFromShop: boolean;
+}
+
+export interface UnlinkedShopifyShop {
+  readonly orgId: null;
+  readonly shopDomain: string;
+  readonly shopId: string;
 }
 
 export interface ConnectionsDispatchResult {
@@ -117,6 +126,7 @@ export interface Wave4Context {
   readonly rateLimit: (routeClass: Wave4RateClass, key: string) => Response | null;
   readonly preAuthClientKey: (c: Wave4RouteContext) => string;
   readonly authenticateShopifyBridge: (c: Wave4RouteContext, rawBody: Uint8Array) => Promise<ShopifyBridgeCaller | Response>;
+  readonly authenticateShopifyCompliance: (c: Wave4RouteContext, rawBody: Uint8Array) => Promise<ShopifyBridgeCaller | UnlinkedShopifyShop | Response>;
   readonly dispatchConnectionsEvent: (orgId: string, event: JsonObject) => Promise<ConnectionsDispatchResult>;
   readonly signalWithdrawal: (orgId: string, personKey: string, eventId: string, reason?: string) => Promise<string[]>;
   readonly replayRun: (identity: AuthIdentity, runId: string, fromNodeId: string, idempotencyKey: string) => Promise<ReplayRunResult>;

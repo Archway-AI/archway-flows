@@ -122,7 +122,7 @@ import {
   upsertOrgInCallbackRegistryInTx,
 } from './agent-callback-dispatcher.js';
 import { TenantRateLimiter } from './rate-limit.js';
-import { WAVE4_RESERVED_NAMESPACES, type Wave4Context } from './wave4-context.js';
+import { REPLAY_SEEDS_NAMESPACE, WAVE4_RESERVED_NAMESPACES, replayWorkflowPrefix, type Wave4Context } from './wave4-context.js';
 import { claimReentry, registerWave4AnalyticsRoutes, releaseReentry } from './wave4-analytics.js';
 import { registerWave4ConnectBindingRoutes } from './wave4-connect-bindings.js';
 import { registerWave4ShopifyRoutes } from './wave4-shopify-ingress.js';
@@ -350,7 +350,7 @@ export interface WorkflowStarter {
   startSyncWebhook?(req: StartWorkflowRequest & { readonly timeoutMs?: number }): Promise<SyncWebhookResult>;
   listConnectTools?(req: { readonly orgId: string; readonly connectProfileSlug: string }): Promise<ConnectToolsDiscoveryResult>;
   cancelWorkflow?(req: { readonly orgId: string; readonly workflowId: string; readonly reason?: string }): Promise<void>;
-  invalidateConnectBindings?(req: { readonly orgId: string; readonly profileSlug: string }): Promise<void>;
+  invalidateConnectBindings?(req: { readonly orgId: string }): Promise<void>;
 }
 export interface ApiDependencies {
   readonly pool: Pool;
@@ -423,7 +423,6 @@ const SCHEDULE_OUTBOX_NAMESPACE = '_schedule_outbox';
 const SCHEDULE_OUTBOX_LEASE_NAMESPACE = '_schedule_outbox_lease';
 const HUMAN_INPUT_TOKEN_NAMESPACE = '_human_input_token';
 const CHILD_SUBFLOW_RUN_NAMESPACE = '_child_subflow_run';
-const REPLAY_SEEDS_NAMESPACE = '_replay_seeds';
 const STRICT_HTTP_VERSIONS_NAMESPACE = '_strict_http_v1_versions';
 const ACTIVATED_VERSIONS_NAMESPACE = '_activated_versions';
 const SYNC_OUTPUT_VALIDATION_NAMESPACE = '_sync_output_validation';
@@ -1730,11 +1729,11 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   const defaultPreAuthLimiter = new TenantRateLimiter({ capacity: 120, refillPerSec: 2 });
   const defaultControlPlaneLimiter = new TenantRateLimiter({ capacity: 60, refillPerSec: 1 });
   const activeSyncIngressByOrg = new Map<string, number>();
-  const rateLimit = (routeClass: 'connections' | 'trigger' | 'webhook' | 'form' | 'chat' | 'human_input' | 'preauth' | 'ledger' | 'mcp' | 'stream' | 'copilot' | 'connect_discovery_ui' | 'connect_discovery_val' | 'blobs' | 'test_step' | 'recipes', key: string): Response | null => {
+  const rateLimit = (routeClass: 'connections' | 'trigger' | 'webhook' | 'form' | 'chat' | 'human_input' | 'preauth' | 'ledger' | 'mcp' | 'stream' | 'copilot' | 'connect_discovery_ui' | 'connect_discovery_val' | 'blobs' | 'test_step' | 'recipes' | 'read', key: string): Response | null => {
     const limiter =
       routeClass === 'preauth'
         ? (deps.ingressRateLimiter ?? defaultPreAuthLimiter)
-        : routeClass === 'trigger' || routeClass === 'recipes'
+        : routeClass === 'trigger' || routeClass === 'recipes' || routeClass === 'read'
           ? (deps.controlPlaneRateLimiter ?? defaultControlPlaneLimiter)
           : deps.ingressRateLimiter ??
           (routeClass === 'copilot'
@@ -2972,12 +2971,15 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     | { readonly kind: 'bridge'; readonly orgId: string; readonly actorId: string; readonly actorRole: string; readonly shopDomain: string; readonly rawShopId: string };
   type RecipeInstallOutcome = { readonly status: 'installed' | 'already_installed'; readonly versionId: string | null };
   const recipeNowSec = () => (deps.nowSec ? deps.nowSec() : Math.floor(Date.now() / 1000));
-  const authenticateShopifyBridge = async (
+  type BridgeShop = { readonly shopDomain: string; readonly shopId: string; readonly rawShopId: string };
+  type LinkedBridgeShop = BridgeShop & { readonly orgId: string };
+  type UnlinkedBridgeShop = BridgeShop & { readonly orgId: null };
+  const authenticateShopifyBridgeShop = async (
     c: import('hono').Context<{ Variables: Variables }>,
     method: 'GET' | 'POST',
     rawBody: Uint8Array,
     routeClass: 'recipes' | 'connections',
-  ): Promise<{ readonly orgId: string; readonly shopDomain: string; readonly shopId: string; readonly rawShopId: string } | Response> => {
+  ): Promise<LinkedBridgeShop | UnlinkedBridgeShop | Response> => {
     const signature = c.req.header('x-archway-signature') ?? '';
     if (!deps.shopifyBridgeSecret) return c.json({ ok: false, error: 'shopify_bridge_unconfigured' }, 503);
     const nonce = c.req.header('x-archway-nonce') ?? '';
@@ -3002,7 +3004,11 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const orgId = deps.shopifyOrgResolver
       ? await deps.shopifyOrgResolver({ shopDomain: verified.shopDomain, shopId: verified.shopId })
       : `org_shopify_${sha256Hex(verified.shopId).slice(0, 16)}`;
-    if (typeof orgId !== 'string' || !isTenantOrgId(orgId)) return c.json({ ok: false, error: 'shop_not_linked' }, 403);
+    if (typeof orgId !== 'string' || !isTenantOrgId(orgId)) {
+      const unlinkedThrottled = rateLimit('preauth', `shopify_unlinked:${verified.shopId}`);
+      if (unlinkedThrottled) return unlinkedThrottled;
+      return { orgId: null, shopDomain: verified.shopDomain, shopId: verified.shopId, rawShopId };
+    }
     const throttled = rateLimit(routeClass, orgId);
     if (throttled) return throttled;
     const nowSec = recipeNowSec();
@@ -3017,6 +3023,16 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     ));
     if (fresh.rows.length === 0) return c.json({ ok: false, error: 'replayed_nonce' }, 401);
     return { orgId, shopDomain: verified.shopDomain, shopId: verified.shopId, rawShopId };
+  };
+  const authenticateShopifyBridge = async (
+    c: import('hono').Context<{ Variables: Variables }>,
+    method: 'GET' | 'POST',
+    rawBody: Uint8Array,
+    routeClass: 'recipes' | 'connections',
+  ): Promise<LinkedBridgeShop | Response> => {
+    const bridge = await authenticateShopifyBridgeShop(c, method, rawBody, routeClass);
+    if (bridge instanceof Response || bridge.orgId !== null) return bridge;
+    return c.json({ ok: false, error: 'shop_not_linked' }, 403);
   };
   const authenticateRecipeCaller = async (
     c: import('hono').Context<{ Variables: Variables }>,
@@ -3050,6 +3066,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       const bridge = await authenticateShopifyBridge(c, 'POST', rawBody, 'connections');
       return bridge instanceof Response
         ? bridge
+        : { orgId: bridge.orgId, shopDomain: bridge.shopDomain, shopId: bridge.shopId, orgDerivedFromShop: !deps.shopifyOrgResolver };
+    },
+    authenticateShopifyCompliance: async (c, rawBody) => {
+      const bridge = await authenticateShopifyBridgeShop(c, 'POST', rawBody, 'connections');
+      if (bridge instanceof Response) return bridge;
+      return bridge.orgId === null
+        ? { orgId: null, shopDomain: bridge.shopDomain, shopId: bridge.shopId }
         : { orgId: bridge.orgId, shopDomain: bridge.shopDomain, shopId: bridge.shopId, orgDerivedFromShop: !deps.shopifyOrgResolver };
     },
     dispatchConnectionsEvent: (orgId, event) => dispatchConnectionsEventForOrg(orgId, event),
@@ -3215,8 +3238,6 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const identity = c.get('identity');
     if (!canAuthor(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
     if (!blobStore) return c.json({ ok: false, error: 'blob_storage_not_configured' }, 503);
-    const throttled = rateLimit('blobs', identity.orgId);
-    if (throttled) return throttled;
     const text = await c.req.text();
     let body: unknown;
     try {
@@ -3242,8 +3263,6 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   app.get('/v1/blobs/:digest', async (c) => {
     const identity = c.get('identity');
     if (!blobStore) return c.json({ ok: false, error: 'blob_storage_not_configured' }, 503);
-    const throttled = rateLimit('blobs', identity.orgId);
-    if (throttled) return throttled;
     const digest = c.req.param('digest');
     if (!isValidBlobDigest(digest)) return invalid('Invalid blob digest');
     const bytes = await blobStore.get(identity.orgId, digest);
@@ -9652,6 +9671,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       let claimed:
         | { kind: 'duplicate' }
         | { kind: 'in_progress' }
+        | { kind: 'reentry_blocked' }
         | { kind: 'claimed'; id: string; attemptRunId: string; workflowId: string; eventId: string; versionId: string; definition: ObjectValue; subflows: Record<string, ObjectValue>; versionCreatedAt?: unknown; strictMarker: boolean; event: ObjectValue; personKey: string | undefined; cancel: boolean };
       try {
         claimed = await withCallbackCommitTx(lookup.org_id, async client => {
@@ -9703,6 +9723,23 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                 [sigDigest],
               );
               return existingGuard.rows[0]?.metadata_json?.state === 'pending' ? { kind: 'in_progress' as const } : { kind: 'duplicate' as const };
+            }
+          }
+          const priorRun = await client.query('SELECT 1 FROM fl_runs WHERE workflow_id=$1', [resolvedWorkflowId]);
+          if (priorRun.rows.length === 0) {
+            const reentry = await claimReentry(client, {
+              orgId: lookup.org_id, flowId: flow.id, definition: flow.definition_json, event: eventPayload,
+              personKey: derivedPersonKey, workflowId: resolvedWorkflowId, nowSec: now,
+            });
+            if (!reentry.allowed) {
+              if (replayGuardSpec && sigDigest && replayNonce) {
+                await client.query(
+                  `UPDATE fl_dedupe_keys SET metadata_json=metadata_json || '{"state":"accepted"}'::jsonb,expires_at=to_timestamp($3::double precision)
+                   WHERE scope='webhook_signature' AND dedupe_key=$1 AND metadata_json->>'nonce'=$2`,
+                  [sigDigest, replayNonce, now + replayGuardSpec.ttlSec],
+                );
+              }
+              return { kind: 'reentry_blocked' as const };
             }
           }
           const inserted = await client.query<{ id: string }>(
@@ -9808,6 +9845,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         throw error;
       }
       if (claimed.kind === 'in_progress') return noReferrerJson({ ok: false, error: 'delivery_in_progress' }, 503, { 'Retry-After': '1' });
+      if (claimed.kind === 'reentry_blocked') return noReferrerJson({ ok: true, ignored: true, reason: 'reentry_blocked', ...extraMeta }, 202);
       if (claimed.kind === 'duplicate') {
         return noReferrerJson({ ok: false, error: replayGuardSpec?.isSignature ? 'duplicate_webhook_signature' : 'duplicate_submission' }, 409);
       }
@@ -9832,9 +9870,12 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       };
       const markStartFailed = async () => withCallbackCommitTx(lookup.org_id, async client => {
         const transitioned = await markRunStartFailedAndRefund(client, lookup.org_id, claimedId, claimedAttempt, 'Workflow start failed', now);
-        if (transitioned && sigDigest && replayNonce) {
-          await client.query("DELETE FROM fl_dedupe_keys WHERE scope='webhook_signature' AND dedupe_key=$1 AND metadata_json->>'nonce'=$2", [sigDigest, replayNonce]);
-        } else if (!transitioned) {
+        if (transitioned) {
+          await releaseReentry(client, flow.id, workflowId);
+          if (sigDigest && replayNonce) {
+            await client.query("DELETE FROM fl_dedupe_keys WHERE scope='webhook_signature' AND dedupe_key=$1 AND metadata_json->>'nonce'=$2", [sigDigest, replayNonce]);
+          }
+        } else {
           await markRunUncertainStart(client, claimedId, claimedAttempt);
           await sealGuard(client, 'uncertain');
         }
@@ -10318,6 +10359,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const markStartFailed = async () => withCallbackCommitTx(lookup.org_id, async client => {
       const transitioned = await markRunStartFailedAndRefund(client, lookup.org_id, id, claimedAttempt, 'Workflow start failed', deps.nowSec?.() ?? Math.floor(Date.now() / 1000));
       if (transitioned) {
+        await releaseReentry(client, flow.id, workflowId);
         if (sigDigest && replayNonce) {
           await client.query("DELETE FROM fl_dedupe_keys WHERE scope='webhook_signature' AND dedupe_key=$1 AND metadata_json->>'nonce'=$2", [sigDigest, replayNonce]);
         }
@@ -11838,8 +11880,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       };
       let seededSteps: Record<string, unknown> = {};
       const workflowId = idempotencyKey
-        ? `${identity.orgId}:${source.slug}:replay:${run.id}:${fromNodeId}:${sha256Hex(idempotencyKey).slice(0, 24)}`
-        : `${identity.orgId}:${source.slug}:replay:${run.id}:${fromNodeId}:${randomUUID()}`;
+        ? `${replayWorkflowPrefix(identity.orgId, source.slug, run.id)}${fromNodeId}:${sha256Hex(idempotencyKey).slice(0, 24)}`
+        : `${replayWorkflowPrefix(identity.orgId, source.slug, run.id)}${fromNodeId}:${randomUUID()}`;
       const basePayload: ObjectValue = object(run.trigger_payload_json) ? { ...run.trigger_payload_json } : {};
       delete basePayload._replayAudit;
       const auditPayload = {
@@ -14805,6 +14847,16 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         }
       }
       if (!resolvedFlowId) return { kind: 'missing' as const };
+      if (target.rows[0] && !parentRunRecordId && !explicitEmbedded && object(body.trigger_payload_json)) {
+        const priorRun = await client.query('SELECT 1 FROM fl_runs WHERE workflow_id=$1', [workflowId]);
+        if (priorRun.rows.length === 0) {
+          const reentry = await claimReentry(client, {
+            orgId, flowId: resolvedFlowId, definition: target.rows[0].definition_json, event: body.trigger_payload_json,
+            personKey: resolvedPerson ?? undefined, workflowId, nowSec: deps.nowSec?.() ?? Math.floor(Date.now() / 1000),
+          });
+          if (!reentry.allowed) return { kind: 'reentry_blocked' as const };
+        }
+      }
       const newId = randomUUID();
       const inserted = await client.query<{ id: string; is_new?: boolean }>(
         `INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,person_key,cancel_on_withdrawal,is_embedded_child)
@@ -14844,6 +14896,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       throw error;
     });
     if (registered.kind === 'quota_exceeded') return quotaExceededResponse(registered.error);
+    if (registered.kind === 'reentry_blocked') return c.json({ ok: true, skipped: true, reason: 'reentry_blocked' });
     return registered.kind === 'ok' ? c.json({ ok: true, id: registered.id }) : c.json({ ok: false, error: 'not_found' }, 404);
   });
   app.on('POST', ['/internal/runs/:runId/steps', '/internal/runs/:runId/steps/batch'], async (c) => {
@@ -14859,12 +14912,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const orgId = body.org_id;
     const steps = batch ? body.steps : [body];
     if (!Array.isArray(steps) || steps.length === 0 || steps.length > 64 || !steps.every(object)) return invalid('Invalid steps');
-    const allowedStatuses = new Set(['pending', 'queued', 'running', 'waiting', 'waiting_approval', 'succeeded', 'failed', 'cancelled']);
+    const allowedRunStatuses = new Set(['pending', 'queued', 'running', 'waiting', 'waiting_approval', 'succeeded', 'failed', 'cancelled']);
+    const allowedStepStatuses = new Set([...allowedRunStatuses, 'skipped']);
     const records: { body: ObjectValue; nodeId: string; attempt: number }[] = [];
     for (const step of steps) {
       if ((step.org_id !== undefined && step.org_id !== orgId) || (step.run_id !== undefined && step.run_id !== body.run_id)) return unauthorized();
-      if (!nonempty(step.node_id) || step.node_id.length > 128 || typeof step.status !== 'string' || !allowedStatuses.has(step.status)) return invalid('Invalid step');
-      if (step.run_status !== undefined && (typeof step.run_status !== 'string' || !allowedStatuses.has(step.run_status))) return invalid('Invalid run_status');
+      if (!nonempty(step.node_id) || step.node_id.length > 128 || typeof step.status !== 'string' || !allowedStepStatuses.has(step.status)) return invalid('Invalid step');
+      if (step.run_status !== undefined && (typeof step.run_status !== 'string' || !allowedRunStatuses.has(step.run_status))) return invalid('Invalid run_status');
       const attempt = step.attempt ?? 1;
       if (!Number.isSafeInteger(attempt) || typeof attempt !== 'number' || attempt < 1) return invalid('Invalid attempt');
       records.push({ body: step, nodeId: step.node_id, attempt });

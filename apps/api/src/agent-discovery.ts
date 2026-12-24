@@ -827,18 +827,25 @@ const WAVE4_OPERATIONS: readonly Wave4Operation[] = [
     properties: { eventId: { type: 'string' }, topic: { type: 'string' }, shopDomain: { type: 'string' }, shopId: { type: 'string' }, payload: { type: 'object' } },
     required: ['eventId', 'topic', 'payload'],
   }],
-  ['/v1/ingress/shopify/redact-customer', 'post', 'Shopify', 'shopifyBridge', 'GDPR customer erasure across run trigger payloads, person keys and recent event samples', {
+  ['/v1/ingress/shopify/data-request', 'post', 'Shopify', 'shopifyBridge', 'GDPR customer data request returning up to 200 matching runs with credentials stripped; always 200, with an empty list for no match or an unlinked shop', {
     type: 'object',
-    properties: { shopDomain: { type: 'string' }, shopId: { type: 'string' }, customerId: { type: 'string' }, personKey: { type: 'string' }, orderIds: { type: 'array', items: { type: 'string' } } },
+    properties: { shopDomain: { type: 'string' }, shopId: { type: 'string' }, customerId: { type: 'string' }, personKey: { type: 'string' }, orderIds: { type: 'array', maxItems: 50000, items: { type: 'string' } } },
     required: ['shopDomain', 'shopId'],
   }],
-  ['/v1/ingress/shopify/redact-shop', 'post', 'Shopify', 'shopifyBridge', 'GDPR shop erasure across run trigger payloads, person keys and recent event samples', {
+  ['/v1/ingress/shopify/redact-customer', 'post', 'Shopify', 'shopifyBridge', 'GDPR customer erasure across run trigger payloads, step outputs and their blobs, replay seeds, re-entry keys, person keys and recent event samples', {
+    type: 'object',
+    properties: { shopDomain: { type: 'string' }, shopId: { type: 'string' }, customerId: { type: 'string' }, personKey: { type: 'string' }, orderIds: { type: 'array', maxItems: 50000, items: { type: 'string' } } },
+    required: ['shopDomain', 'shopId'],
+  }],
+  ['/v1/ingress/shopify/redact-shop', 'post', 'Shopify', 'shopifyBridge', 'GDPR shop erasure across run trigger payloads, step outputs and their blobs, replay seeds, re-entry keys, person keys and recent event samples', {
     type: 'object',
     properties: { shopDomain: { type: 'string' }, shopId: { type: 'string' } },
     required: ['shopDomain', 'shopId'],
   }],
   ['/v1/ingress/form/{token}', 'get', 'Public Ingress', 'publicToken', 'Public-safe form metadata for rendering a hosted form'],
+  ['/v1/ingress/forms/{token}', 'get', 'Public Ingress', 'publicToken', 'Public-safe form metadata for rendering a hosted form'],
   ['/v1/ingress/chat/{token}', 'get', 'Public Ingress', 'publicToken', 'Public-safe chat metadata for rendering a hosted chat'],
+  ['/v1/ingress/chats/{token}', 'get', 'Public Ingress', 'publicToken', 'Public-safe chat metadata for rendering a hosted chat'],
   ['/v1/ingress/email/{token}', 'post', 'Public Ingress', 'publicToken', 'HMAC-signed inbound email with attachments stored as organization-scoped blob references', {
     type: 'object',
     properties: {

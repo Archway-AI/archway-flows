@@ -4,13 +4,18 @@ import { withOrgTx } from '@archwayai/flows-db';
 import { scanRawSecrets, sha256Hex, type RecentTriggerEventSample } from '@archwayai/flows-config';
 import { canonicalShopifyShopId } from '@archwayai/flows-extensions';
 import { recordAuditEvent } from './governance.js';
+import { isValidBlobDigest } from './blobs.js';
 import { resolveTriggerWebhookProvider } from './webhook-providers.js';
+import { reentryKeysForEntity } from './wave4-analytics.js';
+import { removeOrgBlob } from './wave4-blobs-email.js';
 import {
   RECENT_EVENTS_NAMESPACE,
+  REPLAY_SEEDS_NAMESPACE,
   SLUG_RE,
   isObject,
   type JsonObject,
   type ShopifyBridgeCaller,
+  type UnlinkedShopifyShop,
   type Wave4Context,
   type Wave4RouteContext,
 } from './wave4-context.js';
@@ -33,7 +38,12 @@ const EVENT_CLAIM_PENDING_TTL_SEC = 120;
 const EVENT_CLAIM_DONE_TTL_SEC = 7 * 86_400;
 const EVENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{7,95}$/;
 const ENTITY_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$/;
-const MAX_REDACT_ORDER_IDS = 500;
+const MAX_COMPLIANCE_ORDER_IDS = 50_000;
+const COMPLIANCE_BATCH = 500;
+const DATA_REQUEST_MAX_RUNS = 200;
+const DATA_REQUEST_MAX_STEPS_PER_RUN = 50;
+const DATA_REQUEST_MAX_BYTES = 2 * 1024 * 1024;
+const HEX_DIGEST_IN_REF = /(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])/;
 const EMAIL_LIKE = /[^\s@]{1,64}@[^\s@]{1,189}\.[^\s@]{2,63}/;
 const CUSTOMER_REDACTION = { redacted: true, reason: 'gdpr_customer_redact' } as const;
 const SHOP_REDACTION = { redacted: true, reason: 'gdpr_shop_redact' } as const;
@@ -189,12 +199,159 @@ function shopMatches(body: JsonObject, caller: ShopifyBridgeCaller, required: bo
   return body.shopDomain === caller.shopDomain && typeof body.shopId === 'string' && canonicalShopifyShopId(body.shopId) === caller.shopId;
 }
 
+interface ComplianceSubject {
+  readonly customerId: string | null;
+  readonly personKey: string | null;
+  readonly personKeys: readonly string[];
+  readonly orderIds: readonly string[];
+}
+
+type SubjectError = 'invalid_subject' | 'invalid_person_key';
+
+function parseComplianceSubject(body: JsonObject, shopId: string): ComplianceSubject | SubjectError {
+  const customerId = body.customerId === undefined ? null : scalarId(body.customerId);
+  if (body.customerId !== undefined && customerId === null) return 'invalid_subject';
+  let personKey: string | null = null;
+  if (body.personKey !== undefined) {
+    if (typeof body.personKey !== 'string' || body.personKey.trim().length < 1 || body.personKey.length > 512) return 'invalid_subject';
+    personKey = body.personKey.trim();
+    if (!personKey.startsWith(`shopify:${shopId}:`)) return 'invalid_person_key';
+  }
+  const rawOrderIds = body.orderIds === undefined ? [] : body.orderIds;
+  if (!Array.isArray(rawOrderIds) || rawOrderIds.length > MAX_COMPLIANCE_ORDER_IDS) return 'invalid_subject';
+  const orderIds = new Set<string>();
+  for (const raw of rawOrderIds) {
+    const orderId = scalarId(raw);
+    if (orderId === null) return 'invalid_subject';
+    orderIds.add(orderId);
+  }
+  const personKeys = new Set<string>();
+  if (personKey !== null) personKeys.add(personKey);
+  if (customerId !== null) personKeys.add(shopifyPersonKey(shopId, customerId));
+  return { customerId, personKey, personKeys: [...personKeys], orderIds: [...orderIds] };
+}
+
+function chunked<T>(items: readonly T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let start = 0; start < items.length; start += size) chunks.push(items.slice(start, start + size));
+  return chunks;
+}
+
+interface RunMatcher {
+  readonly where: string;
+  readonly params: readonly unknown[];
+}
+
+const CUSTOMER_RUN_MATCH = `(r.person_key = ANY($1::text[])
+  OR (r.trigger_payload_json->>'shopId' = $2 AND $3::text IS NOT NULL AND (
+       r.trigger_payload_json->'properties'->'customer'->>'id' = $3
+       OR r.trigger_payload_json->'properties'->>'customer_id' = $3
+       OR (r.trigger_payload_json->>'topic' LIKE 'customers/%' AND r.trigger_payload_json->'properties'->>'id' = $3))))`;
+const ORDER_RUN_MATCH = `(r.trigger_payload_json->>'shopId' = $1 AND (
+  r.trigger_payload_json->'properties'->>'order_id' = ANY($2::text[])
+  OR (r.trigger_payload_json->>'topic' LIKE 'orders/%' AND r.trigger_payload_json->'properties'->>'id' = ANY($2::text[]))
+  OR r.trigger_payload_json->>'order_id' = ANY($2::text[])
+  OR r.trigger_payload_json->'order'->>'id' = ANY($2::text[])))`;
+const SHOP_RUN_MATCH = `(($1::boolean OR r.trigger_payload_json->>'shopId' = $2 OR r.trigger_payload_json->>'shopDomain' = $3 OR starts_with(COALESCE(r.person_key,''), $4))
+  AND (r.trigger_payload_json IS DISTINCT FROM $5::jsonb OR r.person_key IS NOT NULL))`;
+
+function subjectMatchers(shopId: string, subject: ComplianceSubject): RunMatcher[] {
+  return [
+    ...(subject.personKeys.length > 0 ? [{ where: CUSTOMER_RUN_MATCH, params: [subject.personKeys, shopId, subject.customerId] }] : []),
+    ...chunked(subject.orderIds, COMPLIANCE_BATCH).map(orderIds => ({ where: ORDER_RUN_MATCH, params: [shopId, orderIds] })),
+  ];
+}
+
+function blobDigestOf(ref: string | null): string | null {
+  if (ref === null || ref.length === 0) return null;
+  if (isValidBlobDigest(ref)) return ref;
+  try {
+    const parsed: unknown = JSON.parse(ref);
+    const inner = isObject(parsed) && isObject(parsed.$blobRef) ? parsed.$blobRef : parsed;
+    if (isObject(inner) && typeof inner.sha256 === 'string' && isValidBlobDigest(inner.sha256)) return inner.sha256;
+  } catch {
+    return HEX_DIGEST_IN_REF.exec(ref)?.[0] ?? null;
+  }
+  return HEX_DIGEST_IN_REF.exec(ref)?.[0] ?? null;
+}
+
+interface ErasureTotals {
+  runs: number;
+  steps: number;
+  readonly blobDigests: Set<string>;
+}
+
+const newErasureTotals = (): ErasureTotals => ({ runs: 0, steps: 0, blobDigests: new Set() });
+
+async function eraseRunBatch(client: PoolClient, matcher: RunMatcher, redaction: JsonObject, totals: ErasureTotals): Promise<number> {
+  const matched = await client.query<{ id: string }>(
+    `SELECT r.id FROM fl_runs r WHERE ${matcher.where} ORDER BY r.id LIMIT ${COMPLIANCE_BATCH} FOR UPDATE`,
+    [...matcher.params],
+  );
+  const runIds = matched.rows.map(row => row.id);
+  if (runIds.length === 0) return 0;
+  const redactionJson = JSON.stringify(redaction);
+  const runs = await client.query<{ workflow_id: string }>(
+    'UPDATE fl_runs SET trigger_payload_json=$1::jsonb, person_key=NULL WHERE id = ANY($2::text[]) RETURNING workflow_id',
+    [redactionJson, runIds],
+  );
+  const steps = await client.query<{ blob_ref: string | null; inline_digest: string | null }>(
+    `UPDATE fl_run_steps
+        SET output_json = CASE WHEN output_json IS NULL THEN NULL ELSE $1::jsonb END,
+            output_blob_ref = NULL, output_sha256 = NULL, error_summary = NULL
+      WHERE run_record_id = ANY($2::text[])
+      RETURNING OLD.output_blob_ref AS blob_ref, OLD.output_json->'$blobRef'->>'sha256' AS inline_digest`,
+    [redactionJson, runIds],
+  );
+  await client.query('DELETE FROM fl_state_kv WHERE namespace=$1 AND key = ANY($2::text[])', [REPLAY_SEEDS_NAMESPACE, runIds]);
+  await client.query(
+    "DELETE FROM fl_dedupe_keys WHERE scope LIKE 'reentry:%' AND metadata_json->>'workflow_id' = ANY($1::text[])",
+    [runs.rows.map(row => row.workflow_id)],
+  );
+  for (const step of steps.rows) {
+    for (const digest of [blobDigestOf(step.blob_ref), blobDigestOf(step.inline_digest)]) {
+      if (digest !== null) totals.blobDigests.add(digest);
+    }
+  }
+  totals.runs += runIds.length;
+  totals.steps += steps.rows.length;
+  return runIds.length;
+}
+
+async function unreferencedBlobDigests(client: PoolClient, erased: ReadonlySet<string>): Promise<string[]> {
+  const orphaned: string[] = [];
+  for (const digests of chunked([...erased], COMPLIANCE_BATCH)) {
+    const live = await client.query<{ digest: string }>(
+      `SELECT d.digest FROM unnest($1::text[]) AS d(digest)
+        WHERE EXISTS (
+          SELECT 1 FROM fl_run_steps s
+           WHERE (s.output_blob_ref IS NOT NULL AND strpos(s.output_blob_ref, d.digest) > 0)
+              OR s.output_json->'$blobRef'->>'sha256' = d.digest)`,
+      [digests],
+    );
+    const kept = new Set(live.rows.map(row => row.digest));
+    orphaned.push(...digests.filter(digest => !kept.has(digest)));
+  }
+  return orphaned;
+}
+
+async function unlinkErasedBlobs(blobDir: string | null, orgId: string, digests: readonly string[]): Promise<void> {
+  if (blobDir === null) return;
+  for (const digest of digests) await removeOrgBlob(blobDir, orgId, digest).catch(() => false);
+}
+
 export function registerWave4ShopifyRoutes(ctx: Wave4Context): void {
   const { app } = ctx;
 
   const authenticated = async (c: Wave4RouteContext): Promise<{ caller: ShopifyBridgeCaller; rawBody: Uint8Array } | Response> => {
     const rawBody = new Uint8Array(await c.req.arrayBuffer());
     const caller = await ctx.authenticateShopifyBridge(c, rawBody);
+    return caller instanceof Response ? caller : { caller, rawBody };
+  };
+
+  const complianceCaller = async (c: Wave4RouteContext): Promise<{ caller: ShopifyBridgeCaller | UnlinkedShopifyShop; rawBody: Uint8Array } | Response> => {
+    const rawBody = new Uint8Array(await c.req.arrayBuffer());
+    const caller = await ctx.authenticateShopifyCompliance(c, rawBody);
     return caller instanceof Response ? caller : { caller, rawBody };
   };
 
@@ -301,111 +458,182 @@ export function registerWave4ShopifyRoutes(ctx: Wave4Context): void {
     });
   });
 
-  app.post('/v1/ingress/shopify/redact-customer', async (c) => {
-    const auth = await authenticated(c);
+  app.post('/v1/ingress/shopify/data-request', async (c) => {
+    const auth = await complianceCaller(c);
     if (auth instanceof Response) return auth;
     const { caller } = auth;
+    if (caller.orgId === null) return c.json({ ok: true, shopDomain: caller.shopDomain, shopId: caller.shopId, runs: [], truncated: false });
     const body = parseBody(auth.rawBody);
     if (!body) return c.json({ ok: false, error: 'invalid_json' }, 400);
     if (!shopMatches(body, caller, true)) return c.json({ ok: false, error: 'shop_mismatch' }, 400);
-    const customerId = body.customerId === undefined ? null : scalarId(body.customerId);
-    const personKeyInput = body.personKey === undefined ? null : typeof body.personKey === 'string' && body.personKey.trim().length > 0 && body.personKey.length <= 512 ? body.personKey.trim() : undefined;
-    const orderIdsRaw = body.orderIds === undefined ? [] : body.orderIds;
-    if ((body.customerId !== undefined && customerId === null) || personKeyInput === undefined
-      || !Array.isArray(orderIdsRaw) || orderIdsRaw.length > MAX_REDACT_ORDER_IDS || orderIdsRaw.some(id => scalarId(id) === null)) {
-      return c.json({ ok: false, error: 'invalid_redact_request' }, 400);
+    const subject = parseComplianceSubject(body, caller.shopId);
+    if (typeof subject === 'string') return c.json({ ok: false, error: subject === 'invalid_subject' ? 'invalid_data_request' : subject }, 400);
+    const orgId = caller.orgId;
+    const found = await withOrgTx(ctx.pool, orgId, async (client) => {
+      const runIds = new Set<string>();
+      for (const matcher of subjectMatchers(caller.shopId, subject)) {
+        if (runIds.size > DATA_REQUEST_MAX_RUNS) break;
+        const matched = await client.query<{ id: string }>(
+          `SELECT r.id FROM fl_runs r WHERE ${matcher.where} ORDER BY r.started_at DESC, r.id LIMIT ${DATA_REQUEST_MAX_RUNS + 1}`,
+          [...matcher.params],
+        );
+        for (const row of matched.rows) runIds.add(row.id);
+      }
+      const selected = [...runIds].slice(0, DATA_REQUEST_MAX_RUNS);
+      const runs = await client.query<{ id: string; workflow_id: string; flow_slug: string; status: string; trigger_event_id: string | null; trigger_payload_json: unknown; started_at: Date; finished_at: Date | null }>(
+        `SELECT r.id, r.workflow_id, f.slug AS flow_slug, r.status, r.trigger_event_id, r.trigger_payload_json, r.started_at, r.finished_at
+           FROM fl_runs r JOIN fl_flows f ON f.org_id=r.org_id AND f.id=r.flow_id
+          WHERE r.id = ANY($1::text[]) ORDER BY r.started_at DESC, r.id`,
+        [selected],
+      );
+      const steps = await client.query<{ run_record_id: string; node_id: string; attempt: number; status: string; output_json: unknown; externalized: boolean; position: number }>(
+        `SELECT run_record_id, node_id, attempt, status, output_json, externalized, position
+           FROM (SELECT s.run_record_id, s.node_id, s.attempt, s.status, s.output_json, (s.output_blob_ref IS NOT NULL) AS externalized,
+                        row_number() OVER (PARTITION BY s.run_record_id ORDER BY s.started_at NULLS LAST, s.id)::int AS position
+                   FROM fl_run_steps s WHERE s.run_record_id = ANY($1::text[])) ranked
+          WHERE position <= $2 ORDER BY run_record_id, position`,
+        [selected, DATA_REQUEST_MAX_STEPS_PER_RUN + 1],
+      );
+      return { runs: runs.rows, steps: steps.rows, overflow: runIds.size > DATA_REQUEST_MAX_RUNS };
+    }, { readOnly: true });
+    let truncated = found.overflow;
+    let bytes = 0;
+    const runs: JsonObject[] = [];
+    for (const run of found.runs) {
+      const runSteps = found.steps.filter(step => step.run_record_id === run.id);
+      if (runSteps.length > DATA_REQUEST_MAX_STEPS_PER_RUN) truncated = true;
+      const entry: JsonObject = {
+        runId: run.id,
+        workflowId: run.workflow_id,
+        flowSlug: run.flow_slug,
+        status: run.status,
+        triggerEventId: run.trigger_event_id,
+        startedAt: new Date(run.started_at).toISOString(),
+        finishedAt: run.finished_at === null ? null : new Date(run.finished_at).toISOString(),
+        triggerPayload: stripRawCredentials(run.trigger_payload_json),
+        steps: runSteps.slice(0, DATA_REQUEST_MAX_STEPS_PER_RUN).map(step => ({
+          nodeId: step.node_id,
+          attempt: step.attempt,
+          status: step.status,
+          output: stripRawCredentials(step.output_json),
+          outputExternalized: step.externalized,
+        })),
+      };
+      bytes += Buffer.byteLength(JSON.stringify(entry), 'utf8');
+      if (bytes > DATA_REQUEST_MAX_BYTES) {
+        truncated = true;
+        break;
+      }
+      runs.push(entry);
     }
-    const orderIds = orderIdsRaw.flatMap(id => scalarId(id) ?? []);
-    const personKeys = [
-      ...(personKeyInput === null ? [] : [personKeyInput]),
-      ...(customerId === null ? [] : [shopifyPersonKey(caller.shopId, customerId)]),
-    ];
-    if (personKeys.length === 0 && orderIds.length === 0) return c.json({ ok: false, error: 'invalid_redact_request' }, 400);
+    await withOrgTx(ctx.pool, orgId, client => recordAuditEvent(client, {
+      orgId,
+      actorId: `shopify:${caller.shopDomain}`,
+      actorRole: 'shopify_bridge',
+      action: 'shopify_data_request',
+      resourceType: 'shop',
+      resourceId: caller.shopDomain,
+      summary: `Returned customer data from ${runs.length} run(s)`,
+      metadata: { shop_id: caller.shopId, returned_runs: runs.length, truncated, order_count: subject.orderIds.length, has_customer_id: subject.customerId !== null, has_person_key: subject.personKey !== null },
+    }));
+    return c.json({ ok: true, shopDomain: caller.shopDomain, shopId: caller.shopId, customerId: subject.customerId, personKey: subject.personKey, runs, truncated });
+  });
+
+  app.post('/v1/ingress/shopify/redact-customer', async (c) => {
+    const auth = await complianceCaller(c);
+    if (auth instanceof Response) return auth;
+    const { caller } = auth;
+    if (caller.orgId === null) return c.json({ ok: true, redactedRuns: 0 });
+    const body = parseBody(auth.rawBody);
+    if (!body) return c.json({ ok: false, error: 'invalid_json' }, 400);
+    if (!shopMatches(body, caller, true)) return c.json({ ok: false, error: 'shop_mismatch' }, 400);
+    const subject = parseComplianceSubject(body, caller.shopId);
+    if (typeof subject === 'string') return c.json({ ok: false, error: subject === 'invalid_subject' ? 'invalid_redact_request' : subject }, 400);
+    if (subject.personKeys.length === 0 && subject.orderIds.length === 0) return c.json({ ok: false, error: 'invalid_redact_request' }, 400);
+    const orgId = caller.orgId;
     const signalled: string[] = [];
     try {
-      for (const key of personKeys) {
-        signalled.push(...await ctx.signalWithdrawal(caller.orgId, key, `gdpr-redact:${sha256Hex(key).slice(0, 32)}`, 'gdpr_customer_redact'));
+      for (const key of subject.personKeys) {
+        signalled.push(...await ctx.signalWithdrawal(orgId, key, `gdpr-redact:${sha256Hex(key).slice(0, 32)}`, 'gdpr_customer_redact'));
       }
     } catch {
       return c.json({ ok: false, error: 'consent_signal_failed' }, 503, { 'Retry-After': '5' });
     }
     const refs = new Set([
-      ...personKeys.map(key => refHash('person', caller.shopId, key)),
-      ...(customerId === null ? [] : [refHash('customer', caller.shopId, customerId)]),
-      ...orderIds.map(orderId => refHash('order', caller.shopId, orderId)),
+      ...subject.personKeys.map(key => refHash('person', caller.shopId, key)),
+      ...(subject.customerId === null ? [] : [refHash('customer', caller.shopId, subject.customerId)]),
+      ...subject.orderIds.map(orderId => refHash('order', caller.shopId, orderId)),
     ]);
-    const redactedRuns = await withOrgTx(ctx.pool, caller.orgId, async (client) => {
-      const updated = await client.query(
-        `UPDATE fl_runs SET trigger_payload_json=$1::jsonb, person_key=NULL
-         WHERE trigger_payload_json IS DISTINCT FROM $1::jsonb
-           AND (
-             person_key = ANY($2::text[])
-             OR (trigger_payload_json->>'shopId' = $3 AND (
-                  ($4::text IS NOT NULL AND (
-                    trigger_payload_json->'properties'->'customer'->>'id' = $4
-                    OR trigger_payload_json->'properties'->>'customer_id' = $4
-                    OR (trigger_payload_json->>'topic' LIKE 'customers/%' AND trigger_payload_json->'properties'->>'id' = $4)))
-                  OR trigger_payload_json->'properties'->>'order_id' = ANY($5::text[])
-                  OR (trigger_payload_json->>'topic' LIKE 'orders/%' AND trigger_payload_json->'properties'->>'id' = ANY($5::text[]))
-                  OR trigger_payload_json->>'order_id' = ANY($5::text[])
-                  OR trigger_payload_json->'order'->>'id' = ANY($5::text[])))
-           )
-         RETURNING id`,
-        [JSON.stringify(CUSTOMER_REDACTION), personKeys, caller.shopId, customerId, orderIds],
-      );
+    const reentryKeys = [
+      ...subject.personKeys.flatMap(key => reentryKeysForEntity('person', key)),
+      ...(subject.customerId === null ? [] : reentryKeysForEntity('customer', subject.customerId)),
+      ...subject.orderIds.flatMap(orderId => reentryKeysForEntity('order', orderId)),
+    ];
+    const erased = await withOrgTx(ctx.pool, orgId, async (client) => {
+      const totals = newErasureTotals();
+      for (const matcher of subjectMatchers(caller.shopId, subject)) {
+        while (await eraseRunBatch(client, matcher, CUSTOMER_REDACTION, totals) > 0);
+      }
       await rewriteRecentSamples(client, sample => sample.shopId !== caller.shopId || !sample.refs.some(ref => refs.has(ref)));
-      await client.query(
-        "DELETE FROM fl_dedupe_keys WHERE scope LIKE 'reentry:%' AND dedupe_key = ANY($1::text[])",
-        [personKeys.flatMap(key => [`person:${key}`, `person:sha256:${sha256Hex(key)}`])],
-      );
+      for (const keys of chunked(reentryKeys, COMPLIANCE_BATCH)) {
+        await client.query("DELETE FROM fl_dedupe_keys WHERE scope LIKE 'reentry:%' AND dedupe_key = ANY($1::text[])", [keys]);
+      }
+      const orphanedBlobs = await unreferencedBlobDigests(client, totals.blobDigests);
       await recordAuditEvent(client, {
-        orgId: caller.orgId,
+        orgId,
         actorId: `shopify:${caller.shopDomain}`,
         actorRole: 'shopify_bridge',
         action: 'gdpr.customer_redacted',
         resourceType: 'shop',
         resourceId: caller.shopDomain,
-        summary: `Redacted customer data from ${updated.rows.length} run(s)`,
-        metadata: { shop_id: caller.shopId, redacted_runs: updated.rows.length, order_count: orderIds.length, has_customer_id: customerId !== null, has_person_key: personKeyInput !== null, signalled_runs: signalled.length },
+        summary: `Redacted customer data from ${totals.runs} run(s)`,
+        metadata: {
+          shop_id: caller.shopId, redacted_runs: totals.runs, redacted_steps: totals.steps, removed_blobs: orphanedBlobs.length,
+          order_count: subject.orderIds.length, has_customer_id: subject.customerId !== null, has_person_key: subject.personKey !== null, signalled_runs: signalled.length,
+        },
       });
-      return updated.rows.length;
+      return { redactedRuns: totals.runs, orphanedBlobs };
     });
-    return c.json({ ok: true, redactedRuns, signalledRuns: signalled.length });
+    await unlinkErasedBlobs(ctx.blobDir, orgId, erased.orphanedBlobs);
+    return c.json({ ok: true, redactedRuns: erased.redactedRuns, signalledRuns: signalled.length });
   });
 
   app.post('/v1/ingress/shopify/redact-shop', async (c) => {
-    const auth = await authenticated(c);
+    const auth = await complianceCaller(c);
     if (auth instanceof Response) return auth;
     const { caller } = auth;
+    if (caller.orgId === null) return c.json({ ok: true, redactedRuns: 0 });
     const body = parseBody(auth.rawBody);
     if (!body) return c.json({ ok: false, error: 'invalid_json' }, 400);
     if (!shopMatches(body, caller, true)) return c.json({ ok: false, error: 'shop_mismatch' }, 400);
-    const redactedRuns = await withOrgTx(ctx.pool, caller.orgId, async (client) => {
-      const updated = await client.query(
-        `UPDATE fl_runs SET trigger_payload_json=$1::jsonb, person_key=NULL
-         WHERE (trigger_payload_json IS DISTINCT FROM $1::jsonb OR person_key IS NOT NULL)
-           AND ($2::boolean OR trigger_payload_json->>'shopId' = $3 OR trigger_payload_json->>'shopDomain' = $4 OR starts_with(COALESCE(person_key,''), $5))
-         RETURNING id`,
-        [JSON.stringify(SHOP_REDACTION), caller.orgDerivedFromShop, caller.shopId, caller.shopDomain, `shopify:${caller.shopId}:`],
-      );
+    const orgId = caller.orgId;
+    const matcher: RunMatcher = {
+      where: SHOP_RUN_MATCH,
+      params: [caller.orgDerivedFromShop, caller.shopId, caller.shopDomain, `shopify:${caller.shopId}:`, JSON.stringify(SHOP_REDACTION)],
+    };
+    const totals = newErasureTotals();
+    while (await withOrgTx(ctx.pool, orgId, client => eraseRunBatch(client, matcher, SHOP_REDACTION, totals)) > 0);
+    const orphanedBlobs = await withOrgTx(ctx.pool, orgId, async (client) => {
       await rewriteRecentSamples(client, sample => !caller.orgDerivedFromShop && sample.shopId !== caller.shopId);
       await client.query(
-        "DELETE FROM fl_dedupe_keys WHERE scope LIKE 'reentry:%' AND ($1::boolean OR starts_with(dedupe_key, $2))",
-        [caller.orgDerivedFromShop, `person:shopify:${caller.shopId}:`],
+        "DELETE FROM fl_dedupe_keys WHERE scope LIKE 'reentry:%' AND ($1::boolean OR starts_with(dedupe_key, $2) OR starts_with(dedupe_key, $3))",
+        [caller.orgDerivedFromShop, `person:shopify:${caller.shopId}:`, `person_key:shopify:${caller.shopId}:`],
       );
+      const orphaned = await unreferencedBlobDigests(client, totals.blobDigests);
       await recordAuditEvent(client, {
-        orgId: caller.orgId,
+        orgId,
         actorId: `shopify:${caller.shopDomain}`,
         actorRole: 'shopify_bridge',
         action: 'gdpr.shop_redacted',
         resourceType: 'shop',
         resourceId: caller.shopDomain,
-        summary: `Redacted shop data from ${updated.rows.length} run(s)`,
-        metadata: { shop_id: caller.shopId, redacted_runs: updated.rows.length, whole_org: caller.orgDerivedFromShop },
+        summary: `Redacted shop data from ${totals.runs} run(s)`,
+        metadata: { shop_id: caller.shopId, redacted_runs: totals.runs, redacted_steps: totals.steps, removed_blobs: orphaned.length, whole_org: caller.orgDerivedFromShop },
       });
-      return updated.rows.length;
+      return orphaned;
     });
-    return c.json({ ok: true, redactedRuns });
+    await unlinkErasedBlobs(ctx.blobDir, orgId, orphanedBlobs);
+    return c.json({ ok: true, redactedRuns: totals.runs });
   });
 
   app.get('/v1/flows/:slug/recent-events', async (c) => {

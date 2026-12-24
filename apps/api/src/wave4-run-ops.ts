@@ -8,6 +8,7 @@ import {
   SLUG_RE,
   isObject,
   readJsonObject,
+  replayWorkflowPrefix,
   type JsonObject,
   type Wave4Context,
   type Wave4RouteContext,
@@ -16,6 +17,7 @@ import {
 export const BULK_RUN_LIMIT = 100;
 export const BACKFILL_ITEM_LIMIT = 100;
 const RETRYABLE_STATUSES = new Set(['failed', 'cancelled', 'timed_out']);
+const FAILED_REPLAY_STATUSES = ['failed', 'cancelled', 'timed_out', 'start_failed'];
 const IDEMPOTENCY_PREFIX_RE = /^[A-Za-z0-9_.-]{1,64}$/;
 const REPLAY_NODE_ID_RE = /^[a-z_][a-z0-9_]{0,62}$/;
 
@@ -61,31 +63,36 @@ export function registerWave4RunOpsRoutes(ctx: Wave4Context): void {
 
   const retryRun = async (identity: AuthIdentity, runId: string): Promise<RunOutcome> => {
     const target = await withOrgTx(ctx.pool, identity.orgId, async (client) => {
-      const run = (await client.query<{ id: string; status: string; flow_version_id: string }>(
-        'SELECT id, status, flow_version_id FROM fl_runs WHERE id=$1',
+      const run = (await client.query<{ id: string; status: string; flow_version_id: string; flow_slug: string }>(
+        'SELECT r.id, r.status, r.flow_version_id, f.slug AS flow_slug FROM fl_runs r JOIN fl_flows f ON f.org_id=r.org_id AND f.id=r.flow_id WHERE r.id=$1',
         [runId],
       )).rows[0];
       if (!run) return { error: 'not_found' as const };
       if (!RETRYABLE_STATUSES.has(run.status)) return { error: 'run_not_retryable' as const };
+      const failedReplays = await client.query<{ attempt: number }>(
+        'SELECT count(*)::int AS attempt FROM fl_runs WHERE starts_with(workflow_id, $1) AND status = ANY($2::text[])',
+        [replayWorkflowPrefix(identity.orgId, run.flow_slug, run.id), FAILED_REPLAY_STATUSES],
+      );
+      const attempt = failedReplays.rows[0]?.attempt ?? 0;
       const failedStep = await client.query<{ node_id: string }>(
         "SELECT node_id FROM fl_run_steps WHERE run_record_id=$1 AND status='failed' ORDER BY started_at NULLS LAST, id LIMIT 1",
         [run.id],
       );
-      if (failedStep.rows[0]) return { nodeId: failedStep.rows[0].node_id };
+      if (failedStep.rows[0]) return { nodeId: failedStep.rows[0].node_id, attempt };
       const version = await client.query<{ definition_json: JsonObject }>('SELECT definition_json FROM fl_flow_versions WHERE id=$1', [run.flow_version_id]);
       const definition = version.rows[0]?.definition_json;
       const triggerId = definition && isObject(definition.trigger) && typeof definition.trigger.id === 'string' ? definition.trigger.id : null;
       const entryEdge = definition && Array.isArray(definition.edges)
         ? definition.edges.filter(isObject).find(edge => edge.from === triggerId && typeof edge.to === 'string')
         : undefined;
-      return typeof entryEdge?.to === 'string' ? { nodeId: entryEdge.to } : { error: 'no_replay_entry_node' as const };
+      return typeof entryEdge?.to === 'string' ? { nodeId: entryEdge.to, attempt } : { error: 'no_replay_entry_node' as const };
     }, { readOnly: true });
     if ('error' in target) return { runId, ok: false, error: target.error };
     if (!REPLAY_NODE_ID_RE.test(target.nodeId)) return { runId, ok: false, error: 'invalid_replay_node' };
     try {
-      const replayed = await ctx.replayRun(identity, runId, target.nodeId, `bulk-retry:${runId}:${target.nodeId}`);
+      const replayed = await ctx.replayRun(identity, runId, target.nodeId, `bulk-retry:${runId}:${target.nodeId}:${target.attempt}`);
       if (replayed.kind === 'ok' || replayed.kind === 'deduplicated') {
-        const failed = ['failed', 'cancelled', 'timed_out', 'start_failed'].includes(replayed.status ?? '');
+        const failed = FAILED_REPLAY_STATUSES.includes(replayed.status ?? '');
         return failed ? { runId, ok: false, error: `replay_${replayed.status}` } : { runId, ok: true };
       }
       return { runId, ok: false, error: replayed.kind };
