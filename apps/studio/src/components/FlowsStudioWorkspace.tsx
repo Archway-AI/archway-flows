@@ -1405,19 +1405,22 @@ export function FlowsStudioWorkspace({
               open: copilotOpen,
               onOpenChange: setCopilotOpen,
               content: (
-                <CopilotPanel
-                  flow={flow}
-                  flowFingerprint={contentSha256}
-                  hasUnappliedJson={jsonDirty}
-                  dataSource={dataSource}
-                  editable={editable}
-                  canAuthor={canEditFlow}
-                  connectTools={copilotConnectTools}
-                  onApply={(nextFlow, summary, expectedFingerprint) =>
-                    applyCopilotRef.current(nextFlow, summary, expectedFingerprint)
-                  }
-                  onClose={() => setCopilotOpen(false)}
-                />
+                <div className="studio-frame-body">
+                  <CopilotPanel
+                    flow={flow}
+                    flowFingerprint={contentSha256}
+                    hasUnappliedJson={jsonDirty}
+                    dataSource={dataSource}
+                    editable={editable}
+                    canAuthor={canEditFlow}
+                    connectTools={copilotConnectTools}
+                    onApply={(nextFlow, summary, expectedFingerprint) =>
+                      applyCopilotRef.current(nextFlow, summary, expectedFingerprint)
+                    }
+                    onClose={() => setCopilotOpen(false)}
+                    inFrame
+                  />
+                </div>
               ),
             },
           }

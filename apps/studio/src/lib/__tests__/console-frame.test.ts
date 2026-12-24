@@ -543,4 +543,14 @@ describe('checkSameOriginRequest', () => {
       ),
     ).toBeNull();
   });
+
+  it('wraps the frame assistant drawer content in studio-frame-body without duplicate header', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const wsSource = fs.readFileSync(path.resolve(process.cwd(), 'src/components/FlowsStudioWorkspace.tsx'), 'utf8');
+    const cpSource = fs.readFileSync(path.resolve(process.cwd(), 'src/components/CopilotPanel.tsx'), 'utf8');
+    expect(wsSource).toContain('<div className="studio-frame-body">');
+    expect(wsSource).toMatch(/<CopilotPanel[\s\S]*?inFrame/);
+    expect(cpSource).toContain('{!inFrame && (');
+  });
 });
