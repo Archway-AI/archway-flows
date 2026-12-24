@@ -2,7 +2,7 @@
 
 This app follows the [Archway app design guide](https://github.com/Archway-AI/archway-ui/blob/main/DESIGN.md). Read that first. This file holds only what is true for Flows.
 
-## Today, 22 December 2026
+## Today, 23 December 2026
 
 - Uses `@archwayai/ui` 0.12.0 and wraps every screen in `AppFrame` (`apps/studio/src/components/FlowsAppFrame.tsx`).
 - Signs in through Archway Console's OAuth 2.1 PKCE flow (`/api/auth/sign-in`, `/api/auth/callback`, `/api/auth/sign-out`) when `ARCHWAY_CONSOLE_URL` is configured, keeping the access token sealed in an `HttpOnly` server cookie.

@@ -2155,3 +2155,10 @@ a {
   }
 }
 }
+
+/* A list of choices opens outside the page, so the page's own rules cannot reach it. */
+@media (max-width: 47.99rem) {
+  body:has(.studio-auto) [data-slot="select-item"] {
+    min-height: 2.75rem;
+  }
+}
