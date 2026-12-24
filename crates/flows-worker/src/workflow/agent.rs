@@ -13,7 +13,7 @@ use crate::activities::{AgentRunRequest, FlowActivities};
 const INVALID: &str = "INVALID_AGENT";
 const AGENT_COMPENSATE_V1_PATCH: &str = "flows-agent-compensate-v1";
 
-fn self_approval(tool: &str) -> bool {
+pub(super) fn self_approval(tool: &str) -> bool {
     let normalized = tool
         .replace(
             |c: char| c.is_whitespace() || matches!(c, '_' | '-' | '.' | ':' | '/'),
@@ -117,6 +117,14 @@ fn prepare_agent(
     };
     idempotency_key(node, data)?;
     let request = AgentRunRequest {
+        mode: None,
+        max_turns: None,
+        max_tokens: None,
+        mutation_policy: None,
+        resolved_warrants: None,
+        stop_condition: None,
+        invocation_id: None,
+        idempotency_key: None,
         org_id: run.org_id.clone(),
         connect_profile_slug: profile.into(),
         instructions: instructions.into(),
@@ -195,7 +203,7 @@ impl<W: State> Execution<'_, W> {
         {
             Ok(result) => result,
             Err(err) => {
-                let code = step.activity_error(err);
+                let code = step.activity_error(self.ctx, err);
                 if let Some(warrant) = ledger_warrant
                     && self.ctx.patched(AGENT_COMPENSATE_V1_PATCH)
                 {

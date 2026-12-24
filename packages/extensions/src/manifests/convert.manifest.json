@@ -1,7 +1,7 @@
 {
   "schema": "archway.flow-extension.v1",
   "appSlug": "convert",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "title": "Convert",
   "description": "Monitor experiment results, review guardrail breaches and govern rollouts.",
   "triggers": [
@@ -148,6 +148,130 @@
         "occurred_at": "2026-01-01T12:00:00Z"
       },
       "refreshQueryId": "convert.get_experiment"
+    },
+    {
+      "id": "convert.high_intent_abandoned",
+      "eventName": "high_intent_abandoned",
+      "title": "High-Intent Visitor Abandoned",
+      "description": "Emitted once per checkout session when an identified customer with a high intent score leaves the funnel without purchasing.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "visitor_id": {
+            "type": "string",
+            "maxLength": 112
+          },
+          "customer_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 112
+          },
+          "session_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 112
+          },
+          "experiment_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "variant_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "funnel_step": {
+            "type": "string",
+            "enum": [
+              "cart",
+              "checkout",
+              "payment"
+            ]
+          },
+          "intent_score_bps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "cart_value_cents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "currency": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 3
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "visitor_id",
+          "customer_id",
+          "session_id",
+          "experiment_id",
+          "variant_id",
+          "funnel_step",
+          "intent_score_bps",
+          "cart_value_cents",
+          "currency",
+          "occurred_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "visitor_id": "visitor_123",
+        "customer_id": "customer_123",
+        "session_id": "session_123",
+        "experiment_id": "experiment_123",
+        "variant_id": "variant_b",
+        "funnel_step": "checkout",
+        "intent_score_bps": 8600,
+        "cart_value_cents": 480000,
+        "currency": "USD",
+        "occurred_at": "2026-01-01T12:00:00Z"
+      },
+      "refreshQueryId": "convert.get_visitor_funnel"
+    },
+    {
+      "id": "convert.experiment_paused",
+      "eventName": "experiment_paused",
+      "title": "Experiment Paused",
+      "description": "Emitted when an experiment stops serving variants after a pause.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "experiment_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "deliverability_alert",
+              "guardrail_breached",
+              "manual"
+            ]
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "experiment_id",
+          "reason",
+          "occurred_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "experiment_id": "experiment_123",
+        "reason": "guardrail_breached",
+        "occurred_at": "2026-01-01T12:05:00Z"
+      },
+      "refreshQueryId": "convert.get_experiment_state"
     }
   ],
   "queries": [
@@ -244,6 +368,179 @@
         "required": [
           "experiment_id",
           "variants"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "convert.get_experiment_state",
+      "title": "Get Experiment State",
+      "description": "Fetch live experiment status, guardrail health, rollout share and sample size.",
+      "toolOrOperation": "convert_get_experiment_state",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "experiment_id": {
+            "type": "string",
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "experiment_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "experiment_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "draft",
+              "running",
+              "paused",
+              "completed",
+              "archived"
+            ]
+          },
+          "guardrail_status": {
+            "type": "string",
+            "enum": [
+              "healthy",
+              "warning",
+              "breached"
+            ]
+          },
+          "rollout_bps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "sample_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "winning_variant_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "experiment_id",
+          "status",
+          "guardrail_status",
+          "rollout_bps",
+          "sample_count",
+          "updated_at"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "convert.get_visitor_funnel",
+      "title": "Get Visitor Funnel State",
+      "description": "Fetch the live funnel step, conversion outcome and intent score for one checkout session of a visitor.",
+      "toolOrOperation": "convert_get_visitor_funnel",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "visitor_id": {
+            "type": "string",
+            "maxLength": 112
+          },
+          "session_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 112
+          }
+        },
+        "required": [
+          "visitor_id",
+          "session_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "visitor_id": {
+            "type": "string",
+            "maxLength": 112
+          },
+          "session_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 112
+          },
+          "customer_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 112
+          },
+          "experiment_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "variant_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "funnel_step": {
+            "type": "string",
+            "enum": [
+              "browse",
+              "cart",
+              "checkout",
+              "payment",
+              "purchased"
+            ]
+          },
+          "converted": {
+            "type": "boolean"
+          },
+          "intent_score_bps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "cart_value_cents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "currency": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 3
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "visitor_id",
+          "session_id",
+          "customer_id",
+          "experiment_id",
+          "variant_id",
+          "funnel_step",
+          "converted",
+          "intent_score_bps",
+          "cart_value_cents",
+          "currency",
+          "updated_at"
         ],
         "additionalProperties": false
       },

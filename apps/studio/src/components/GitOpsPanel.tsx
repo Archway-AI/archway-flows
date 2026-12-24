@@ -2,9 +2,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import { planStudioConfig, exportStudioConfig } from '../lib/gitops';
 import { diffStudioFlowVersions } from '../lib/version-diff';
+import { mutateServerThenReload } from '../lib/test-path';
 import type { StudioDataSource, StudioFlow, StudioFlowVersion } from '../lib/types';
 
-export function GitOpsPanel({ flow, editable, canPublish = editable, mutationBusy = false, hasUnappliedDrafts = false, acquireMutationLock, releaseMutationLock, dataSource, onChange, onReplaceFlow, getFlowRevision, onPublished }: { flow: StudioFlow; editable: boolean; canPublish?: boolean; mutationBusy?: boolean; hasUnappliedDrafts?: boolean; acquireMutationLock?: () => symbol | null; releaseMutationLock?: (token: symbol) => void; dataSource: StudioDataSource; onChange: (flow: StudioFlow) => void; onReplaceFlow: (flow: StudioFlow, expectedRevision?: number) => void; getFlowRevision?: () => number; onPublished?: () => void }) {
+export function GitOpsPanel({ flow, editable, canPublish = editable, mutationBusy = false, hasUnappliedDrafts = false, acquireMutationLock, releaseMutationLock, dataSource, onChange, onReplaceFlow, onServerMutated, getFlowRevision, onPublished }: { flow: StudioFlow; editable: boolean; canPublish?: boolean; mutationBusy?: boolean; hasUnappliedDrafts?: boolean; acquireMutationLock?: () => symbol | null; releaseMutationLock?: (token: symbol) => void; dataSource: StudioDataSource; onChange: (flow: StudioFlow) => void; onReplaceFlow: (flow: StudioFlow, expectedRevision: number | undefined, options: { pinsAuthoritative: boolean }) => void; onServerMutated?: () => void; getFlowRevision?: () => number; onPublished?: () => void }) {
   const [versions, setVersions] = useState<StudioFlowVersion[]>([]);
   const [versionRefresh, setVersionRefresh] = useState(0);
   const [rollbackId, setRollbackId] = useState<string | null>(null);
@@ -38,7 +39,7 @@ export function GitOpsPanel({ flow, editable, canPublish = editable, mutationBus
     const lockToken = acquireMutationLock ? acquireMutationLock() : Symbol('gitops');
     if (!lockToken) return;
     const startRev = getFlowRevision?.();
-    try { await dataSource.publishFlow(flow.slug, id); onReplaceFlow(await dataSource.getFlow(flow.slug), startRev); onPublished?.(); setVersionRefresh(value => value + 1); setRollbackId(null); setError(''); setNotice('Version published.'); }
+    try { const reloaded = await mutateServerThenReload({ mutate: () => dataSource.publishFlow(flow.slug, id), invalidate: () => onServerMutated?.(), reload: () => dataSource.getFlow(flow.slug) }); onReplaceFlow(reloaded, startRev, { pinsAuthoritative: true }); onPublished?.(); setVersionRefresh(value => value + 1); setRollbackId(null); setError(''); setNotice('Version published.'); }
     catch (reason) { setError(reason instanceof Error ? reason.message : 'Unable to publish version'); }
     finally { releaseMutationLock?.(lockToken); }
   }
@@ -55,7 +56,7 @@ export function GitOpsPanel({ flow, editable, canPublish = editable, mutationBus
     try {
       for (const candidate of candidates) if (changes.has(candidate.slug)) {
         const saved = await dataSource.saveDraft(candidate); completed.push(saved.slug);
-        if (saved.slug === flow.slug) onReplaceFlow(saved, startRev);
+        if (saved.slug === flow.slug) onReplaceFlow(saved, startRev, { pinsAuthoritative: false });
       }
       setWorkspaceFlows(await dataSource.listFlows()); setError(''); setNotice('Plan applied as drafts.'); setVersionRefresh(value => value + 1);
     } catch (reason) { setError(`${reason instanceof Error ? reason.message : 'Unable to apply plan'}${completed.length ? `. Saved before the error: ${completed.join(', ')}` : ''}`); }

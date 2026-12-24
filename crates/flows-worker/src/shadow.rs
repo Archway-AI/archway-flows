@@ -201,6 +201,31 @@ impl ShadowSink {
         Ok(output)
     }
 
+    pub async fn sink_ledger_compensation(
+        &self,
+        context: &ShadowContext,
+        org_id: &str,
+        action_id: &str,
+        outcome: &str,
+        error_code: Option<&str>,
+    ) -> Result<String, String> {
+        let step_id = context.step_id.as_deref().unwrap_or(action_id);
+        let mut payload = json!({
+            "flow_slug": context.flow_slug.as_deref().unwrap_or("unknown"),
+            "run_id": context.run_id.as_deref().unwrap_or("unknown"),
+            "step_id": step_id,
+            "org_id": org_id,
+            "kind": "ledger_compensation",
+            "method": "LEDGER_COMPLETE_ACTION",
+            "action_id": action_id,
+            "outcome": outcome,
+            "error_code": error_code,
+            "receiptId": format!("shdw_{}", Uuid::new_v4()),
+        });
+        crate::control_plane::sanitize_output(&mut payload);
+        self.dispatch(step_id, &payload).await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn sink_connect_mutation(
         &self,

@@ -208,3 +208,236 @@ export function createNodeFromPaletteItem(item: PaletteItem, id: string): Studio
     ...(typeof item.sideEffects === 'string' ? { sideEffects: item.sideEffects } : {}),
   };
 }
+
+export type PaletteTaxonomyId = 'ai' | 'apps' | 'data' | 'flow' | 'core' | 'human' | 'triggers';
+
+export interface PaletteGroup {
+  id: string;
+  title: string;
+  description: string;
+  appSlug?: string;
+  items: PaletteItem[];
+}
+
+export interface PaletteTaxonomyCategory {
+  id: PaletteTaxonomyId;
+  title: string;
+  description: string;
+  count: number;
+  items: PaletteItem[];
+  groups: PaletteGroup[];
+}
+
+const TAXONOMY_ORDER: readonly (readonly [PaletteTaxonomyId, string, string])[] = [
+  ['ai', 'AI', 'Build autonomous agents, summarize or classify data'],
+  ['apps', 'Action in an app', 'Run tools in Archway apps, Shopify, Stripe, Slack, CRM, and more'],
+  ['data', 'Data transformation', 'Transform, split out, aggregate, sort, limit, dedupe, compare'],
+  ['flow', 'Flow', 'Branch, switch, merge, wait, hold until, loop, parallel, subflow'],
+  ['core', 'Core', 'Run JavaScript/WASM code, HTTP requests, webhook reply, CLI, no-op'],
+  ['human', 'Human review', 'Require Action Ledger approval before governed mutations'],
+  ['triggers', 'Triggers', 'Manual, webhooks, schedules, polling, forms, chat, events, MCP'],
+];
+
+const ARCHWAY_APP_LABELS: readonly (readonly [string, string])[] = [
+  ['commerce', 'Archway Commerce'],
+  ['subscriptions', 'Archway Subscriptions'],
+  ['reviews', 'Archway Reviews'],
+  ['campaigns', 'Archway Campaigns'],
+  ['convert', 'Archway Convert'],
+  ['helpdesk', 'Archway Help Desk'],
+  ['crm', 'Archway CRM'],
+  ['connections', 'Archway Connections'],
+];
+
+const EXTERNAL_APP_LABELS: readonly (readonly [string, string])[] = [
+  ['shopify', 'Shopify'],
+  ['stripe', 'Stripe'],
+  ['slack', 'Slack'],
+  ['gorgias', 'Gorgias'],
+  ['zendesk', 'Zendesk'],
+  ['klaviyo', 'Klaviyo'],
+  ['resend', 'Resend'],
+  ['postmark', 'Postmark'],
+  ['twilio', 'Twilio'],
+  ['intercom', 'Intercom'],
+  ['linear', 'Linear'],
+  ['github', 'GitHub'],
+  ['hubspot', 'HubSpot'],
+  ['google_sheets', 'Google Sheets'],
+  ['postgres', 'Postgres'],
+  ['airtable', 'Airtable'],
+  ['salesforce', 'Salesforce'],
+  ['notion', 'Notion'],
+  ['jira', 'Jira'],
+  ['shipstation', 'ShipStation'],
+  ['recharge', 'Recharge'],
+  ['loop_returns', 'Loop Returns'],
+  ['attentive', 'Attentive'],
+  ['segment', 'Segment'],
+  ['http_webhook', 'HTTP webhooks'],
+];
+
+const APP_LABELS = new Map<string, string>([...ARCHWAY_APP_LABELS, ...EXTERNAL_APP_LABELS]);
+const APP_RANK = new Map<string, number>([...ARCHWAY_APP_LABELS, ...EXTERNAL_APP_LABELS].map(([slug], index) => [slug, index]));
+const FLOW_TYPES = new Set(['branch', 'switch', 'wait', 'hold_until', 'for_each', 'parallel', 'merge', 'subflow', 'stop_and_error']);
+const DATA_TYPES = new Set(['transform', 'split_out', 'aggregate', 'sort', 'limit', 'dedupe', 'compare_datasets']);
+const CORE_TYPES = new Set(['code', 'http_request', 'respond_to_webhook', 'cli', 'noop']);
+const AI_TYPES = new Set(['agent', 'agent_loop']);
+
+function humanizeSlug(slug: string): string {
+  return slug.split(/[_.-]+/).filter(Boolean).map(part => part.charAt(0).toUpperCase() + part.slice(1)).join(' ');
+}
+
+export function resolvePaletteAppSlug(item: PaletteItem): string | undefined {
+  if (item.appSlug) return item.appSlug;
+  const name = item.toolName ?? '';
+  if (!name) return undefined;
+  const lower = name.toLowerCase();
+  for (const slug of APP_LABELS.keys()) {
+    if (lower.startsWith(`${slug}.`) || lower.startsWith(`${slug}_`)) return slug;
+  }
+  const prefix = lower.split(/[._]/)[0];
+  return prefix || undefined;
+}
+
+export function paletteAppLabel(slug: string): string {
+  return APP_LABELS.get(slug) ?? humanizeSlug(slug);
+}
+
+export function classifyPaletteItem(item: PaletteItem): PaletteTaxonomyId {
+  if (item.category === 'Triggers') return 'triggers';
+  if (item.type === 'connect_tool' || item.category === 'Extensions' || item.category === 'Connect tools') {
+    return AI_TYPES.has(item.type) ? 'ai' : 'apps';
+  }
+  if (AI_TYPES.has(item.type)) return 'ai';
+  if (item.type === 'approval' || item.category === 'Governance') return 'human';
+  if (DATA_TYPES.has(item.type)) return 'data';
+  if (FLOW_TYPES.has(item.type)) return 'flow';
+  if (CORE_TYPES.has(item.type)) return 'core';
+  if (item.category === 'Data shaping') return 'data';
+  if (item.category === 'Control flow') return 'flow';
+  if (item.category === 'AI & compute') return 'ai';
+  return 'core';
+}
+
+export function describePaletteItemSource(item: PaletteItem): string {
+  const slug = resolvePaletteAppSlug(item);
+  if (slug && (item.type === 'connect_tool' || item.type === 'connections_event')) return paletteAppLabel(slug);
+  if (item.id.startsWith('webhook-provider:')) return 'Webhook';
+  const id = classifyPaletteItem(item);
+  return TAXONOMY_ORDER.find(([key]) => key === id)?.[1] ?? item.category;
+}
+
+function sortGroups(groups: PaletteGroup[]): PaletteGroup[] {
+  return groups.sort((a, b) => {
+    const rankA = a.appSlug !== undefined ? (APP_RANK.get(a.appSlug) ?? Number.MAX_SAFE_INTEGER) : -1;
+    const rankB = b.appSlug !== undefined ? (APP_RANK.get(b.appSlug) ?? Number.MAX_SAFE_INTEGER) : -1;
+    return rankA - rankB || a.title.localeCompare(b.title);
+  });
+}
+
+function groupAppItems(items: readonly PaletteItem[]): PaletteGroup[] {
+  const bySlug = new Map<string, PaletteItem[]>();
+  for (const item of items) {
+    const slug = resolvePaletteAppSlug(item) ?? 'other';
+    bySlug.set(slug, [...(bySlug.get(slug) ?? []), item]);
+  }
+  return sortGroups(
+    [...bySlug.entries()].map(([slug, entries]) => {
+      const queries = entries.filter(entry => entry.kind === 'query').length;
+      const actions = entries.length - queries;
+      return {
+        id: `app:${slug}`,
+        title: paletteAppLabel(slug),
+        description: `${actions} action${actions === 1 ? '' : 's'}${queries ? ` · ${queries} quer${queries === 1 ? 'y' : 'ies'}` : ''}`,
+        appSlug: slug,
+        items: entries,
+      };
+    }),
+  );
+}
+
+function groupTriggerItems(items: readonly PaletteItem[]): PaletteGroup[] {
+  const coreTriggers = items.filter(item => item.id.startsWith('core:'));
+  const providers = items.filter(item => item.id.startsWith('webhook-provider:'));
+  const appEvents = items.filter(item => !item.id.startsWith('core:') && !item.id.startsWith('webhook-provider:'));
+  const groups: PaletteGroup[] = [];
+  if (coreTriggers.length) {
+    groups.push({ id: 'triggers:core', title: 'Core triggers', description: 'Manual, webhook, schedule, polling, form, chat, subflow, MCP', items: coreTriggers });
+  }
+  if (providers.length) {
+    groups.push({ id: 'triggers:webhook-providers', title: 'Webhook providers', description: `${providers.length} verified provider webhooks`, items: providers });
+  }
+  const eventGroups = groupAppItems(appEvents).map(group => ({
+    ...group,
+    id: `triggers:${group.id}`,
+    title: `${group.title} events`,
+    description: `${group.items.length} event trigger${group.items.length === 1 ? '' : 's'}`,
+  }));
+  return [...groups, ...eventGroups];
+}
+
+export function buildPaletteTaxonomy(
+  items: readonly PaletteItem[],
+  options: { excludeTriggers?: boolean } = {},
+): PaletteTaxonomyCategory[] {
+  const buckets = new Map<PaletteTaxonomyId, PaletteItem[]>(TAXONOMY_ORDER.map(([id]) => [id, []]));
+  for (const item of items) {
+    if (options.excludeTriggers && isTriggerPaletteItem(item)) continue;
+    buckets.get(classifyPaletteItem(item))!.push(item);
+  }
+  const categories = TAXONOMY_ORDER.map(([id, title, description]) => {
+    const entries = buckets.get(id)!;
+    const groups = id === 'apps' ? groupAppItems(entries) : id === 'triggers' ? groupTriggerItems(entries) : [];
+    return { id, title, description, count: entries.length, items: entries, groups };
+  });
+  return options.excludeTriggers ? categories.filter(category => category.count > 0) : categories;
+}
+
+export interface PaletteSearchResult {
+  item: PaletteItem;
+  badge: string;
+}
+
+export function searchPaletteItems(items: readonly PaletteItem[], query: string): PaletteSearchResult[] {
+  const search = query.trim().toLocaleLowerCase();
+  if (!search) return [];
+  return items.flatMap(item => {
+    const badge = describePaletteItemSource(item);
+    return filterNodePalette([item], search).length || badge.toLocaleLowerCase().includes(search) ? [{ item, badge }] : [];
+  });
+}
+
+export function isTriggerPaletteItem(item: PaletteItem): boolean {
+  return item.category === 'Triggers';
+}
+
+export function resolvePickerItems(items: readonly PaletteItem[], contextual: boolean): readonly PaletteItem[] {
+  return contextual ? items.filter(item => !isTriggerPaletteItem(item)) : items;
+}
+
+export function isImeComposingKeyEvent(event: { nativeEvent?: { isComposing?: boolean }; keyCode?: number }): boolean {
+  return event.nativeEvent?.isComposing === true || event.keyCode === 229;
+}
+
+export function nextPickerIndex(current: number, delta: 1 | -1, count: number): number {
+  if (count <= 0) return -1;
+  if (delta === 1) return current < 0 || current >= count - 1 ? 0 : current + 1;
+  if (current < 0) return count - 1;
+  return current - 1;
+}
+
+export type PickerEscapeAction = 'clear-search' | 'back' | 'close';
+
+export function resolvePickerOpener<T>(
+  previous: T | null,
+  candidate: T | null,
+  context: { isBody: boolean; insidePicker: boolean },
+): T | null {
+  return candidate !== null && !context.isBody && !context.insidePicker ? candidate : previous;
+}
+
+export function resolvePickerEscape(state: { searching: boolean; depth: number }): PickerEscapeAction {
+  if (state.searching) return 'clear-search';
+  return state.depth > 0 ? 'back' : 'close';
+}

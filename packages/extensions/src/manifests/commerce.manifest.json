@@ -1,7 +1,7 @@
 {
   "schema": "archway.flow-extension.v1",
   "appSlug": "commerce",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "title": "Commerce",
   "description": "Flows integration for commerce.",
   "triggers": [
@@ -266,7 +266,184 @@
         "available_quantity": 6,
         "reorder_threshold": 15
       },
-      "refreshQueryId": "commerce.get_locations"
+      "refreshQueryId": "commerce.get_inventory_level"
+    },
+    {
+      "id": "commerce.order_cancelled",
+      "eventName": "order_cancelled",
+      "title": "Order Cancelled",
+      "description": "Emitted when an order is cancelled before or after payment.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "order_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "order_number": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "total_cents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "currency": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 3
+          },
+          "cancel_reason_code": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "order_id",
+          "order_number",
+          "total_cents",
+          "currency",
+          "cancel_reason_code",
+          "occurred_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "order_id": "ord_123",
+        "order_number": "1001",
+        "total_cents": 12500,
+        "currency": "USD",
+        "cancel_reason_code": "customer_request",
+        "occurred_at": "2026-01-02T09:30:00Z"
+      },
+      "refreshQueryId": "commerce.get_order"
+    },
+    {
+      "id": "commerce.fulfillment_delayed",
+      "eventName": "fulfillment_delayed",
+      "title": "Fulfillment Delayed",
+      "description": "Emitted when an order passes its promised ship window without being fulfilled.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "order_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "order_number": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "fulfillment_status": {
+            "type": "string",
+            "enum": [
+              "unfulfilled",
+              "partially_fulfilled",
+              "on_hold"
+            ]
+          },
+          "delay_hours": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "location_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "order_id",
+          "order_number",
+          "fulfillment_status",
+          "delay_hours",
+          "location_id",
+          "occurred_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "order_id": "ord_123",
+        "order_number": "1001",
+        "fulfillment_status": "unfulfilled",
+        "delay_hours": 52,
+        "location_id": "loc_west",
+        "occurred_at": "2026-01-03T04:00:00Z"
+      },
+      "refreshQueryId": "commerce.get_fulfillment"
+    },
+    {
+      "id": "commerce.customer_tier_changed",
+      "eventName": "customer_tier_changed",
+      "title": "Customer Tier Changed",
+      "description": "Emitted when lifetime value moves a customer into a different value tier.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "customer_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "previous_tier": {
+            "type": "string",
+            "enum": [
+              "standard",
+              "gold",
+              "platinum"
+            ]
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "standard",
+              "gold",
+              "platinum"
+            ]
+          },
+          "lifetime_value_cents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "currency": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 3
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "customer_id",
+          "previous_tier",
+          "tier",
+          "lifetime_value_cents",
+          "currency",
+          "occurred_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "customer_id": "customer_123",
+        "previous_tier": "gold",
+        "tier": "platinum",
+        "lifetime_value_cents": 512000,
+        "currency": "USD",
+        "occurred_at": "2026-01-02T09:30:00Z"
+      },
+      "refreshQueryId": "commerce.get_customer"
     }
   ],
   "queries": [
@@ -462,6 +639,237 @@
         },
         "required": [
           "items"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "commerce.get_customer",
+      "title": "Get Customer Standing",
+      "description": "Fetch live customer tier, lifetime value and order standing by customer ID.",
+      "toolOrOperation": "commerce_get_customer",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "customer_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "customer_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "customer_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "standard",
+              "gold",
+              "platinum"
+            ]
+          },
+          "order_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "open_order_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "lifetime_value_cents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "currency": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 3
+          },
+          "last_order_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "customer_id",
+          "tier",
+          "order_count",
+          "open_order_count",
+          "lifetime_value_cents",
+          "currency",
+          "updated_at"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "commerce.get_fulfillment",
+      "title": "Get Fulfillment State",
+      "description": "Fetch live fulfillment, shipment and hold state for an order.",
+      "toolOrOperation": "commerce_get_fulfillment",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "order_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "order_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "order_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "fulfillment_status": {
+            "type": "string",
+            "enum": [
+              "unfulfilled",
+              "partially_fulfilled",
+              "fulfilled",
+              "on_hold",
+              "cancelled"
+            ]
+          },
+          "shipment_status": {
+            "type": "string",
+            "enum": [
+              "not_shipped",
+              "label_created",
+              "in_transit",
+              "out_for_delivery",
+              "delivered",
+              "exception"
+            ]
+          },
+          "hold_active": {
+            "type": "boolean"
+          },
+          "fulfilled_item_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "pending_item_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "location_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "order_id",
+          "fulfillment_status",
+          "shipment_status",
+          "hold_active",
+          "fulfilled_item_count",
+          "pending_item_count",
+          "location_id",
+          "updated_at"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "commerce.get_inventory_level",
+      "title": "Get Inventory Level",
+      "description": "Fetch the live available quantity and reorder threshold for a variant at a location.",
+      "toolOrOperation": "commerce_get_inventory_level",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "variant_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "location_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "variant_id",
+          "location_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "sku": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "variant_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "location_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "available_quantity": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "incoming_quantity": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "reorder_threshold": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "sku",
+          "variant_id",
+          "location_id",
+          "available_quantity",
+          "incoming_quantity",
+          "reorder_threshold",
+          "updated_at"
         ],
         "additionalProperties": false
       },

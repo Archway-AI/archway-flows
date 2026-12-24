@@ -60,16 +60,52 @@ services:
         \i /sql/setup-app-role.sql
         COMMIT;
         SQL
-        for idx in fl_state_kv_agent_cb_outbox_due_idx fl_state_kv_agent_cb_outbox_lease_idx fl_runs_org_terminal_finished_idx fl_dedupe_keys_agent_cb_expires_idx fl_state_kv_agent_cb_approval_ts_expires_idx fl_runs_org_started_idx; do
-          invalid=$$(psql -tAq -v ON_ERROR_STOP=1 -c "SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid WHERE n.nspname = 'public' AND c.relname = '$${idx}' AND NOT i.indisvalid;")
-          if [ "$$invalid" = "1" ]; then
-            psql -q -v ON_ERROR_STOP=1 -c "DROP INDEX CONCURRENTLY IF EXISTS public.\"$${idx}\";"
-          fi
-        done
-        psql -q -v ON_ERROR_STOP=1 -f /sql/0006_agent_callback_indexes.sql
-        psql -q -v ON_ERROR_STOP=1 -f /sql/0007_run_list_indexes.sql
-        valid_count=$$(psql -tAq -v ON_ERROR_STOP=1 -c "SELECT COUNT(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid WHERE n.nspname = 'public' AND c.relname IN ('fl_state_kv_agent_cb_outbox_due_idx','fl_state_kv_agent_cb_outbox_lease_idx','fl_runs_org_terminal_finished_idx','fl_dedupe_keys_agent_cb_expires_idx','fl_state_kv_agent_cb_approval_ts_expires_idx','fl_runs_org_started_idx') AND i.indisvalid;")
-        [ "$$valid_count" = "6" ]
+        psql -q -v ON_ERROR_STOP=1 <<'SQL'
+        SELECT pg_advisory_lock(hashtextextended('archway-flows:schema-bootstrap-concurrent', 0));
+        SELECT format('DROP INDEX CONCURRENTLY IF EXISTS public.%I;', c.relname)
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
+        WHERE n.nspname = 'public'
+          AND c.relname IN (
+            'fl_state_kv_agent_cb_outbox_due_idx',
+            'fl_state_kv_agent_cb_outbox_lease_idx',
+            'fl_runs_org_terminal_finished_idx',
+            'fl_dedupe_keys_agent_cb_expires_idx',
+            'fl_state_kv_agent_cb_approval_ts_expires_idx',
+            'fl_audit_log_replay_org_resource_idx',
+            'fl_audit_log_agent_trigger_org_resource_idx',
+            'fl_audit_log_callback_delivered_idx',
+            'fl_dedupe_keys_agent_cb_sent_run_idx',
+            'fl_state_kv_agent_cb_outbox_run_idx',
+            'fl_runs_org_started_idx'
+          )
+          AND NOT i.indisvalid
+        \gexec
+        \i /sql/0006_agent_callback_indexes.sql
+        \i /sql/0007_replay_audit_index.sql
+        \i /sql/0008_run_list_indexes.sql
+        SELECT 1 / CASE WHEN COUNT(*) = 11 THEN 1 ELSE 0 END AS all_concurrent_indexes_valid
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
+        WHERE n.nspname = 'public'
+          AND c.relname IN (
+            'fl_state_kv_agent_cb_outbox_due_idx',
+            'fl_state_kv_agent_cb_outbox_lease_idx',
+            'fl_runs_org_terminal_finished_idx',
+            'fl_dedupe_keys_agent_cb_expires_idx',
+            'fl_state_kv_agent_cb_approval_ts_expires_idx',
+            'fl_audit_log_replay_org_resource_idx',
+            'fl_audit_log_agent_trigger_org_resource_idx',
+            'fl_audit_log_callback_delivered_idx',
+            'fl_dedupe_keys_agent_cb_sent_run_idx',
+            'fl_state_kv_agent_cb_outbox_run_idx',
+            'fl_runs_org_started_idx'
+          )
+          AND i.indisvalid;
+        SELECT pg_advisory_unlock(hashtextextended('archway-flows:schema-bootstrap-concurrent', 0));
+        SQL
 
   temporal-init:
     image: postgres:18-alpine
@@ -140,6 +176,8 @@ services:
       ARCHWAY_FLOWS_LEDGER_WEBHOOK_SECRET: "${ARCHWAY_FLOWS_LEDGER_WEBHOOK_SECRET:-}"
       ARCHWAY_FLOWS_INTERNAL_SECRET: "${ARCHWAY_FLOWS_INTERNAL_SECRET:?Set ARCHWAY_FLOWS_INTERNAL_SECRET in .env}"
       ARCHWAY_FLOWS_HUMAN_INPUT_TOKEN_SECRET: "${ARCHWAY_FLOWS_HUMAN_INPUT_TOKEN_SECRET:-}"
+      ARCHWAY_FLOWS_PROVENANCE_SIGNING_KEY: "${ARCHWAY_FLOWS_PROVENANCE_SIGNING_KEY:-}"
+      ARCHWAY_FLOWS_PROVENANCE_SIGNING_KEY_ID: "${ARCHWAY_FLOWS_PROVENANCE_SIGNING_KEY_ID:-}"
       ARCHWAY_FLOWS_BRIDGE_URL: "http://flows-worker:7234"
       ARCHWAY_FLOWS_BRIDGE_SECRET: "${ARCHWAY_FLOWS_BRIDGE_SECRET:?Set ARCHWAY_FLOWS_BRIDGE_SECRET in .env}"
       ARCHWAY_FLOWS_RATE_LIMIT_CAPACITY: "${ARCHWAY_FLOWS_RATE_LIMIT_CAPACITY:-120}"

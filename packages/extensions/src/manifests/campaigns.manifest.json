@@ -1,7 +1,7 @@
 {
   "schema": "archway.flow-extension.v1",
   "appSlug": "campaigns",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "title": "Campaigns",
   "description": "Flows orchestrates operational workflows and campaign governance. JourneyEngine in archway-campaigns owns person-scoped lifecycle marketing journeys.",
   "triggers": [
@@ -130,6 +130,87 @@
         "occurred_at": "2026-01-01T12:00:00Z"
       },
       "refreshQueryId": "campaigns.get_segment_stats"
+    },
+    {
+      "id": "campaigns.campaign_paused",
+      "eventName": "campaign_paused",
+      "title": "Campaign Paused",
+      "description": "Emitted when a campaign send is paused by a person or a governed flow.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "campaign_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "deliverability_alert",
+              "guardrail_breached",
+              "manual"
+            ]
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "campaign_id",
+          "reason",
+          "occurred_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "campaign_id": "campaign_123",
+        "reason": "deliverability_alert",
+        "occurred_at": "2026-01-01T12:05:00Z"
+      },
+      "refreshQueryId": "campaigns.get_campaign_health"
+    },
+    {
+      "id": "campaigns.profile_suppressed",
+      "eventName": "profile_suppressed",
+      "title": "Profile Suppressed",
+      "description": "Emitted when a marketing profile is suppressed from promotional sends.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "profile_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "negative_review",
+              "churn_risk",
+              "open_escalation",
+              "complaint",
+              "manual"
+            ]
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "profile_id",
+          "reason",
+          "occurred_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "profile_id": "profile_123",
+        "reason": "complaint",
+        "occurred_at": "2026-01-01T12:05:00Z"
+      },
+      "refreshQueryId": "campaigns.get_profile_state"
     }
   ],
   "queries": [
@@ -203,6 +284,166 @@
         "required": [
           "segment_id",
           "member_count"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "campaigns.get_campaign_health",
+      "title": "Get Campaign Health",
+      "description": "Fetch live send status and deliverability rates for a campaign.",
+      "toolOrOperation": "campaigns_get_campaign_health",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "campaign_id": {
+            "type": "string",
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "campaign_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "campaign_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "draft",
+              "scheduled",
+              "sending",
+              "paused",
+              "sent",
+              "cancelled"
+            ]
+          },
+          "sent_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "delivered_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "bounce_rate_bps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "complaint_rate_bps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "unsubscribe_rate_bps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "campaign_id",
+          "status",
+          "sent_count",
+          "delivered_count",
+          "bounce_rate_bps",
+          "complaint_rate_bps",
+          "unsubscribe_rate_bps",
+          "updated_at"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "campaigns.get_profile_state",
+      "title": "Get Profile State",
+      "description": "Fetch live consent, suppression and journey enrollment state for a marketing profile.",
+      "toolOrOperation": "campaigns_get_profile_state",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "profile_id": {
+            "type": "string",
+            "description": "Campaigns profile ID or linked external reference such as customer:<id> or visitor:<id>.",
+            "minLength": 1,
+            "maxLength": 160
+          }
+        },
+        "required": [
+          "profile_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "profile_id": {
+            "type": "string",
+            "description": "Canonical Campaigns profile ID.",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "linked_customer_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Canonical customer ID linked to this marketing profile, or null when no customer is linked.",
+            "maxLength": 128
+          },
+          "subscription_status": {
+            "type": "string",
+            "enum": [
+              "subscribed",
+              "unsubscribed",
+              "never_subscribed"
+            ]
+          },
+          "suppressed": {
+            "type": "boolean"
+          },
+          "promotions_paused": {
+            "type": "boolean"
+          },
+          "suppression_tags": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 64
+            },
+            "maxItems": 50
+          },
+          "active_journey_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "profile_id",
+          "linked_customer_id",
+          "subscription_status",
+          "suppressed",
+          "promotions_paused",
+          "suppression_tags",
+          "active_journey_count",
+          "updated_at"
         ],
         "additionalProperties": false
       },
@@ -326,6 +567,107 @@
         "additionalProperties": false
       },
       "sideEffects": "non_idempotent",
+      "defaultRisk": "standard"
+    },
+    {
+      "id": "campaigns.add_suppression_tag",
+      "title": "Add Suppression Tag",
+      "description": "Tag a marketing profile so promotional sends skip it until the tag is removed.",
+      "toolOrOperation": "campaigns_add_suppression_tag",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "profile_id": {
+            "type": "string",
+            "description": "Campaigns profile ID or linked external reference such as customer:<id> or visitor:<id>.",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "tag": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "negative_review",
+              "churn_risk",
+              "open_escalation",
+              "manual"
+            ]
+          }
+        },
+        "required": [
+          "profile_id",
+          "tag",
+          "reason"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "idempotent",
+      "defaultRisk": "standard"
+    },
+    {
+      "id": "campaigns.pause_profile_promotions",
+      "title": "Pause Profile Promotions",
+      "description": "Hold promotional sends to one marketing profile for a bounded number of days.",
+      "toolOrOperation": "campaigns_pause_profile_promotions",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "profile_id": {
+            "type": "string",
+            "description": "Campaigns profile ID or linked external reference such as customer:<id> or visitor:<id>.",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "churn_risk",
+              "open_escalation",
+              "manual"
+            ]
+          },
+          "pause_days": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 90
+          }
+        },
+        "required": [
+          "profile_id",
+          "reason",
+          "pause_days"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "idempotent",
       "defaultRisk": "standard"
     }
   ],

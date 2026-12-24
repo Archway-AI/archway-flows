@@ -1,8 +1,12 @@
 import { canonicalizeJson } from './canonical-json.js';
 import { scanRawSecrets } from './secret-scanner.js';
 import { evaluateFilter } from './filter.js';
-import { evaluateKernelExpr, parseKernelExpr } from './kernel-expr.js';
+import { evaluateKernelExpr, hasResolvedDynamicIdentity, parseKernelExpr } from './kernel-expr.js';
 import { PureTsFlowValidator, type FlowValidationResult, type FlowValidatorPort } from './validator.js';
+import {
+  defaultFileTransformOutputMode, isFileTransformOption, isFileTransformSource, isPublicHttpsUrl, resolveRunMode,
+  type FileTransformOperation, type NodeRunMode,
+} from './wave4-contracts.js';
 
 type RecordValue = Record<string, unknown>;
 interface Node extends RecordValue { id: string; type: string }
@@ -14,6 +18,8 @@ export interface DryRunSimulationOptions {
   readonly onReadOnlyTool?: (node: Node, args: unknown) => unknown | Promise<unknown>;
   readonly onApprovalDryRun?: (node: Node, args: unknown) => unknown | Promise<unknown>;
   readonly maxSteps?: number;
+  readonly maxStepOutputBytes?: number;
+  readonly maxTotalOutputBytes?: number;
   readonly strictKernelExpr?: boolean;
   readonly stopAfterNodeId?: string;
   readonly restrictToAncestorsByEntry?: ReadonlyMap<string, ReadonlySet<string>>;
@@ -38,12 +44,22 @@ export interface SingleStepSimulationResult {
   readonly inferredFields: readonly InferredOutputField[];
   readonly upstreamStepsExecuted: number;
 }
-export interface DryRunStepTrace { readonly nodeId: string; readonly type: string; readonly status: 'succeeded' | 'failed'; readonly usedPinData: boolean; readonly output?: unknown; readonly error?: string; readonly skippedWrite?: boolean }
+export interface DryRunStepTrace { readonly nodeId: string; readonly type: string; readonly status: 'succeeded' | 'failed'; readonly usedPinData: boolean; readonly output?: unknown; readonly error?: string; readonly skippedWrite?: boolean; readonly paused?: true }
 export interface DryRunWebhookResponse { readonly status: number; readonly headers: Record<string, string>; readonly body: unknown }
 export interface DryRunSimulationResult { readonly ok: boolean; readonly dryRun: true; readonly executedExternalWrites: 0; readonly executedReadOnlyHooks: number; readonly finalStatus: 'succeeded' | 'failed'; readonly steps: DryRunStepTrace[]; readonly error?: string; readonly validation?: FlowValidationResult; readonly webhookResponse?: DryRunWebhookResponse }
 const isRecord = (value: unknown): value is RecordValue => value !== null && typeof value === 'object' && !Array.isArray(value);
 const forbidden = new Set(['__proto__', 'prototype', 'constructor']);
 class UnsafeSimulationData extends Error {}
+class OutputBudgetExceededError extends Error {
+  constructor(
+    readonly code: 'SIMULATION_STEP_OUTPUT_TOO_LARGE' | 'SIMULATION_TOTAL_OUTPUT_TOO_LARGE',
+    readonly nodeId: string,
+  ) {
+    super(`${code}:${nodeId}`);
+  }
+}
+const UTF8_ENCODER = new TextEncoder();
+const utf8ByteLength = (text: string): number => UTF8_ENCODER.encode(text).byteLength;
 function jsonRank(value: unknown): number {
   if (typeof value === 'boolean') return 0;
   if (typeof value === 'number') return 1;
@@ -398,29 +414,143 @@ function assertSafeCanonicalNumberTree(value: unknown, depth = 0): void {
   }
 }
 
-function resolve(value: unknown, context: RecordValue, strictKernelExpr = false): unknown {
-  if (Array.isArray(value)) return value.map(item => resolve(item, context, strictKernelExpr));
-  if (!isRecord(value)) return value;
+interface OutputByteBudget {
+  readonly nodeId: string;
+  readonly maxStepBytes: number | undefined;
+  readonly maxTotalRemaining: number | undefined;
+  used: number;
+}
+
+function remainingBudgetBytes(budget: OutputByteBudget): number | undefined {
+  let limit: number | undefined;
+  if (budget.maxStepBytes !== undefined) limit = budget.maxStepBytes - budget.used;
+  if (budget.maxTotalRemaining !== undefined) {
+    const totalRem = budget.maxTotalRemaining - budget.used;
+    limit = limit === undefined ? totalRem : Math.min(limit, totalRem);
+  }
+  return limit;
+}
+
+function consumeBudgetBytes(budget: OutputByteBudget | undefined, delta: number): void {
+  if (!budget || delta <= 0) return;
+  budget.used += delta;
+  if (budget.maxStepBytes !== undefined && budget.used > budget.maxStepBytes) {
+    throw new OutputBudgetExceededError('SIMULATION_STEP_OUTPUT_TOO_LARGE', budget.nodeId);
+  }
+  if (budget.maxTotalRemaining !== undefined && budget.used > budget.maxTotalRemaining) {
+    throw new OutputBudgetExceededError('SIMULATION_TOTAL_OUTPUT_TOO_LARGE', budget.nodeId);
+  }
+}
+
+function measureValueIntoBudget(value: unknown, budget: OutputByteBudget, depth = 0): void {
+  if (depth > 64) throw new Error('DepthLimitExceeded');
+  if (value === null || value === undefined) {
+    consumeBudgetBytes(budget, 4);
+    return;
+  }
+  if (typeof value === 'boolean') {
+    consumeBudgetBytes(budget, value ? 4 : 5);
+    return;
+  }
+  if (typeof value === 'number') {
+    consumeBudgetBytes(budget, Number.isFinite(value) ? String(value).length : 4);
+    return;
+  }
+  if (typeof value === 'string') {
+    const rem = remainingBudgetBytes(budget);
+    const minBytes = value.length + 2;
+    if (rem !== undefined && minBytes > rem) {
+      consumeBudgetBytes(budget, minBytes);
+      return;
+    }
+    consumeBudgetBytes(budget, utf8ByteLength(JSON.stringify(value)));
+    return;
+  }
+  if (Array.isArray(value)) {
+    consumeBudgetBytes(budget, 2);
+    for (let i = 0; i < value.length; i++) {
+      if (i > 0) consumeBudgetBytes(budget, 1);
+      measureValueIntoBudget(value[i], budget, depth + 1);
+    }
+    return;
+  }
+  if (isRecord(value)) {
+    consumeBudgetBytes(budget, 2);
+    let first = true;
+    for (const [k, v] of Object.entries(value)) {
+      if (v === undefined) continue;
+      if (!first) consumeBudgetBytes(budget, 1);
+      first = false;
+      const rem = remainingBudgetBytes(budget);
+      const minKeyBytes = k.length + 3;
+      if (rem !== undefined && minKeyBytes > rem) {
+        consumeBudgetBytes(budget, minKeyBytes);
+        return;
+      }
+      consumeBudgetBytes(budget, utf8ByteLength(JSON.stringify(k)) + 1);
+      measureValueIntoBudget(v, budget, depth + 1);
+    }
+    return;
+  }
+  consumeBudgetBytes(budget, 4);
+}
+
+function measureStandaloneBytes(value: unknown, budget: OutputByteBudget): number {
+  const start = budget.used;
+  measureValueIntoBudget(value, budget, 0);
+  return budget.used - start;
+}
+
+function resolve(value: unknown, context: RecordValue, strictKernelExpr = false, budget?: OutputByteBudget): unknown {
+  if (Array.isArray(value)) {
+    if (budget) consumeBudgetBytes(budget, 2);
+    const out: unknown[] = [];
+    for (let i = 0; i < value.length; i++) {
+      if (budget && i > 0) consumeBudgetBytes(budget, 1);
+      out.push(resolve(value[i], context, strictKernelExpr, budget));
+    }
+    return out;
+  }
+  if (!isRecord(value)) {
+    if (budget) measureValueIntoBudget(value, budget, 0);
+    return value;
+  }
   if (Object.hasOwn(value, '$expr')) {
     if (Object.keys(value).length !== 1 || typeof value.$expr !== 'string') {
       throw new Error(strictKernelExpr ? 'INVALID_EXPRESSION' : 'Invalid expression');
     }
+    let evaluated: unknown;
     if (strictKernelExpr) {
       try {
-        const evaluated = evaluateKernelExpr(value.$expr, context);
+        evaluated = evaluateKernelExpr(value.$expr, context);
         assertSafeCanonicalNumberTree(evaluated);
-        return evaluated;
       } catch {
         throw new Error('INVALID_EXPRESSION');
       }
+    } else {
+      evaluated = expression(value.$expr, context);
     }
-    return expression(value.$expr, context);
+    if (budget) measureValueIntoBudget(evaluated, budget, 0);
+    return evaluated;
   }
+  if (budget) consumeBudgetBytes(budget, 2);
   const output: RecordValue = {};
+  let first = true;
   for (const [key, item] of Object.entries(value)) {
     if (forbidden.has(key)) throw new Error(strictKernelExpr ? 'InvalidPath' : 'Forbidden key');
+    if (budget) {
+      if (!first) consumeBudgetBytes(budget, 1);
+      first = false;
+      const rem = remainingBudgetBytes(budget);
+      const minKeyBytes = key.length + 3;
+      if (rem !== undefined && minKeyBytes > rem) {
+        consumeBudgetBytes(budget, minKeyBytes);
+      } else {
+        consumeBudgetBytes(budget, utf8ByteLength(JSON.stringify(key)) + 1);
+      }
+    }
     Object.defineProperty(output, key, {
-      value: resolve(item, context, strictKernelExpr),
+      value: resolve(item, context, strictKernelExpr, budget),
       enumerable: true,
       writable: true,
       configurable: true,
@@ -431,7 +561,7 @@ function resolve(value: unknown, context: RecordValue, strictKernelExpr = false)
 
 export async function simulateFlowDryRun(definition: unknown, options: DryRunSimulationOptions = {}): Promise<DryRunSimulationResult> {
   const strictKernelExpr = options.strictKernelExpr === true;
-  const resolveVal = (value: unknown, ctx: RecordValue): unknown => resolve(value, ctx, strictKernelExpr);
+  const resolveVal = (value: unknown, ctx: RecordValue, budget?: OutputByteBudget): unknown => resolve(value, ctx, strictKernelExpr, budget);
   const validation = (options.validator ?? new PureTsFlowValidator({ strict: strictKernelExpr })).validateFlow(definition);
   if (!validation.ok) return { ok: false, dryRun: true, executedExternalWrites: 0, executedReadOnlyHooks: 0, finalStatus: 'failed', steps: [], error: 'Invalid flow definition', validation };
   const steps: DryRunStepTrace[] = []; let executedReadOnlyHooks = 0; let webhookResponse: DryRunWebhookResponse | undefined;
@@ -444,6 +574,58 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
     if (scanRawSecrets(pins).length) throw new Error('Raw secrets forbidden in pin data');
     const context: RecordValue = { trigger: options.triggerPayload ?? pins[definition.trigger.id] ?? {}, steps: Object.create(null) as RecordValue, vars: {}, loop: {} };
     const maxSteps = Math.max(1, Math.min(options.maxSteps ?? 10_000, 100_000));
+    const maxStepOutputBytes =
+      typeof options.maxStepOutputBytes === 'number' && Number.isFinite(options.maxStepOutputBytes) && options.maxStepOutputBytes > 0
+        ? Math.trunc(options.maxStepOutputBytes)
+        : undefined;
+    const maxTotalOutputBytes =
+      typeof options.maxTotalOutputBytes === 'number' && Number.isFinite(options.maxTotalOutputBytes) && options.maxTotalOutputBytes > 0
+        ? Math.trunc(options.maxTotalOutputBytes)
+        : undefined;
+    const hasOutputBudget = maxStepOutputBytes !== undefined || maxTotalOutputBytes !== undefined;
+    let totalOutputBytes = 0;
+    const createStepBudget = (nodeId: string): OutputByteBudget | undefined =>
+      hasOutputBudget
+        ? {
+            nodeId,
+            maxStepBytes: maxStepOutputBytes,
+            maxTotalRemaining: maxTotalOutputBytes !== undefined ? Math.max(0, maxTotalOutputBytes - totalOutputBytes) : undefined,
+            used: 0,
+          }
+        : undefined;
+    const createIntermediateBudget = (nodeId: string): OutputByteBudget | undefined => {
+      if (!hasOutputBudget) return undefined;
+      const baseLimit = maxStepOutputBytes ?? maxTotalOutputBytes ?? 65_536;
+      return {
+        nodeId,
+        maxStepBytes: Math.max(baseLimit * 4, 262_144),
+        maxTotalRemaining: undefined,
+        used: 0,
+      };
+    };
+    const checkOutputBudget = (nodeId: string, value: unknown, addToTotal: boolean): number => {
+      const budget = createStepBudget(nodeId);
+      if (!budget) return 0;
+      if (value === undefined) return 0;
+      measureValueIntoBudget(value, budget, 0);
+      if (addToTotal) {
+        totalOutputBytes += budget.used;
+        if (maxTotalOutputBytes !== undefined && totalOutputBytes > maxTotalOutputBytes) {
+          throw new OutputBudgetExceededError('SIMULATION_TOTAL_OUTPUT_TOO_LARGE', nodeId);
+        }
+      }
+      return budget.used;
+    };
+    interface SimulatedApprovalBinding {
+      readonly nodeId: string;
+      readonly warrant: unknown;
+      readonly tool: string | null;
+      readonly schemaHash: string | null;
+      readonly governedArgsCanonical: string | null;
+    }
+    const issuedApprovals = new Map<string, SimulatedApprovalBinding>();
+    const consumedApprovals = new Set<string>();
+    const syntheticDryRunStepIds = new Set<string>();
     let count = 0;
     const outgoing = (id: string, port?: string) => edges.filter(edge => edge.from === id && (port === undefined || edge.port === port));
     const choose = (value: unknown): boolean => {
@@ -486,12 +668,15 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       code === 'RAW_SECRET_IN_RESPONSE' ||
       code === 'LEDGER_COMPLETION_UNCONFIRMED' ||
       code === 'GOVERNED_OUTCOME_UNKNOWN' ||
+      code === 'GOVERNED_MUTATION_PARTIAL_FAILURE' ||
       code === 'CLI_COMPLETION_FAILED' ||
       code === 'SANDBOX_OUTPUT_SECRET_DETECTED' ||
       code === 'AGENT_SECRET_DETECTED' ||
       code === 'AGENT_SELF_APPROVAL_BLOCKED' ||
       code === 'CANCELLED' ||
-      code === 'CONSENT_WITHDRAWN';
+      code === 'CONSENT_WITHDRAWN' ||
+      code.startsWith('SIMULATION_STEP_OUTPUT_TOO_LARGE:') ||
+      code.startsWith('SIMULATION_TOTAL_OUTPUT_TOO_LARGE:');
     const orderNodes = (entryId: string, localNodes: Map<string, Node>, localEdges: Edge[]): Node[] => {
       const incoming = new Map<string, number>();
       const successors = new Map<string, string[]>();
@@ -625,23 +810,31 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         for (const child of Object.values(val)) validateSpecExprSyntax(child, depth + 1);
       }
     };
-    const resolveTransformValue = (val: unknown): unknown => {
-      if (!strictKernelExpr) return resolveVal(val, context);
+    const resolveTransformValue = (val: unknown, budget?: OutputByteBudget): unknown => {
+      if (!strictKernelExpr) return resolveVal(val, context, budget);
       try {
-        return resolveVal(val, context);
-      } catch {
+        return resolveVal(val, context, budget);
+      } catch (err) {
+        if (err instanceof OutputBudgetExceededError) throw err;
         throw new Error('DATA_ERROR');
       }
     };
     const runTransformNode = (node: Node): unknown => {
+      const isDefaultSpec =
+        (node.pick === undefined || node.pick === null) &&
+        (node.omit === undefined || (Array.isArray(node.omit) && node.omit.length === 0)) &&
+        (node.merge === undefined || (Array.isArray(node.merge) && node.merge.length === 0)) &&
+        (node.fields === undefined || (isRecord(node.fields) && Object.keys(node.fields).length === 0)) &&
+        (node.rename === undefined || (isRecord(node.rename) && Object.keys(node.rename).length === 0));
+      const inputBudget = isDefaultSpec ? createStepBudget(node.id) : createIntermediateBudget(node.id);
       const rawInput =
         node.output !== undefined
-          ? resolveVal(node.output, context)
+          ? resolveVal(node.output, context, inputBudget)
           : node.input !== undefined
-            ? resolveVal(node.input, context)
+            ? resolveVal(node.input, context, inputBudget)
             : strictKernelExpr
               ? {}
-              : resolveVal(node.mapping ?? node.template ?? {}, context);
+              : resolveVal(node.mapping ?? node.template ?? {}, context, inputBudget);
       if (node.pick !== undefined && node.pick !== null && (!Array.isArray(node.pick) || node.pick.some(k => typeof k !== 'string'))) {
         throw new Error('InvalidConfig');
       }
@@ -659,38 +852,34 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       }
       if (node.merge !== undefined) validateSpecExprSyntax(node.merge, 0);
       if (node.fields !== undefined) validateSpecExprSyntax(node.fields, 0);
-      const isDefaultSpec =
-        (node.pick === undefined || node.pick === null) &&
-        (node.omit === undefined || node.omit.length === 0) &&
-        (node.merge === undefined || node.merge.length === 0) &&
-        (node.fields === undefined || Object.keys(node.fields).length === 0) &&
-        (node.rename === undefined || Object.keys(node.rename).length === 0);
       if (isDefaultSpec) {
         return rawInput;
       }
       if (!isRecord(rawInput)) throw new Error('NotAnObject');
       assertValidDataKeys(rawInput, 0);
       const out: RecordValue = Object.create(null) as RecordValue;
+      const workingBudget = createIntermediateBudget(node.id);
+      const omitSet = new Set<string>();
+      if (node.omit !== undefined) {
+        for (const k of node.omit as string[]) {
+          assertValidDataKey(k);
+          omitSet.add(k);
+        }
+      }
       if (node.pick !== undefined && node.pick !== null) {
         for (const k of node.pick as string[]) {
           assertValidDataKey(k);
-          if (Object.hasOwn(rawInput, k)) out[k] = rawInput[k];
+          if (!omitSet.has(k) && Object.hasOwn(rawInput, k)) out[k] = rawInput[k];
         }
       } else {
         for (const [k, v] of Object.entries(rawInput)) {
           assertValidDataKey(k);
-          out[k] = v;
-        }
-      }
-      if (node.omit !== undefined) {
-        for (const k of node.omit as string[]) {
-          assertValidDataKey(k);
-          delete out[k];
+          if (!omitSet.has(k)) out[k] = v;
         }
       }
       if (node.merge !== undefined) {
         for (const source of node.merge as unknown[]) {
-          const resolvedSource = resolveTransformValue(source);
+          const resolvedSource = resolveTransformValue(source, workingBudget);
           if (!isRecord(resolvedSource)) throw new Error('NotAnObject');
           assertValidDataKeys(resolvedSource, 0);
           for (const [k, v] of Object.entries(resolvedSource)) {
@@ -702,7 +891,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       if (node.fields !== undefined) {
         for (const [k, v] of Object.entries(node.fields as RecordValue)) {
           assertValidDataKey(k);
-          const resolvedField = resolveTransformValue(v);
+          const resolvedField = resolveTransformValue(v, workingBudget);
           assertValidDataKeys(resolvedField, 1);
           out[k] = resolvedField;
         }
@@ -728,29 +917,329 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       for (const [k, v] of Object.entries(out)) {
         Object.defineProperty(plain, k, { value: v, enumerable: true, writable: true, configurable: true });
       }
+      checkOutputBudget(node.id, plain, false);
       if (strictKernelExpr) {
         assertSafeCanonicalNumberTree(plain);
         canonicalizeJson(plain);
       }
       return plain;
     };
+    const isReadOnlyHttpSpec = (node: Node): boolean => {
+      if (node.type !== 'http_request') return false;
+      const method = typeof node.method === 'string' ? node.method.toUpperCase() : 'GET';
+      return method === 'GET' || method === 'HEAD' || method === 'OPTIONS';
+    };
+    const isBlobPutSpec = (node: Node): boolean => node.type === 'file_transform' && node.operation === 'blob_put';
+    const needsIdempotencyKeySpec = (node: Node): boolean => {
+      if (node.sideEffects === 'non_idempotent') return true;
+      if (node.type === 'cli' || isBlobPutSpec(node)) return true;
+      if (node.type === 'http_request' && !isReadOnlyHttpSpec(node)) {
+        const method = typeof node.method === 'string' ? node.method.toUpperCase() : '';
+        return !(node.sideEffects === 'idempotent' && (method === 'PUT' || method === 'DELETE'));
+      }
+      return false;
+    };
+    const followsApprovedNode = (targetId: string, localNodes: Map<string, Node>, localEdges: Edge[]): boolean => {
+      const stepsMap = context.steps as RecordValue;
+      const approvedReachable = new Set<string>();
+      const queue: string[] = [];
+      for (const candidate of localNodes.values()) {
+        if (candidate.type !== 'approval') continue;
+        const stepRec = stepsMap[candidate.id];
+        if (!isRecord(stepRec) || !isRecord(stepRec.output) || stepRec.output.decision !== 'approved') continue;
+        for (const edge of localEdges) {
+          if (edge.from === candidate.id && edge.port === 'approved' && !approvedReachable.has(edge.to)) {
+            approvedReachable.add(edge.to);
+            queue.push(edge.to);
+          }
+        }
+      }
+      while (queue.length > 0) {
+        const current = queue.shift()!;
+        if (current === targetId) return true;
+        if (!Object.hasOwn(stepsMap, current)) continue;
+        for (const edge of localEdges) {
+          if (edge.from === current && !approvedReachable.has(edge.to)) {
+            approvedReachable.add(edge.to);
+            queue.push(edge.to);
+          }
+        }
+      }
+      return approvedReachable.has(targetId);
+    };
+    const resolveApprovalBinding = (node: Node, resolvedInput: unknown): { tool: string | null; schemaHash: string | null; governedArgsCanonical: string | null } => {
+      const inputObj = isRecord(resolvedInput) ? resolvedInput : {};
+      const resolveBoundField = (name: string, aliases: readonly string[], isJsonArgs: boolean): string | null => {
+        const values: unknown[] = [];
+        for (const alias of aliases) {
+          if (Object.hasOwn(inputObj, alias) && inputObj[alias] !== undefined) values.push(inputObj[alias]);
+        }
+        if (Object.hasOwn(inputObj, name) && inputObj[name] !== undefined) values.push(inputObj[name]);
+        if (node[name] !== undefined) {
+          try {
+            values.push(resolveVal(node[name], context));
+          } catch {
+            throw new Error('WARRANT_BINDING_MISMATCH');
+          }
+        }
+        let expected: string | null = null;
+        for (const val of values) {
+          let actual: string;
+          if (isJsonArgs) {
+            try {
+              actual = canonicalizeJson(val);
+            } catch {
+              throw new Error('WARRANT_BINDING_MISMATCH');
+            }
+          } else {
+            if (typeof val !== 'string') throw new Error('WARRANT_BINDING_MISMATCH');
+            actual = val;
+          }
+          if (expected !== null && expected !== actual) throw new Error('WARRANT_BINDING_MISMATCH');
+          expected = actual;
+        }
+        return expected;
+      };
+      return {
+        tool: resolveBoundField('governedTool', ['tool', '_governed_tool'], false),
+        schemaHash: resolveBoundField('governedSchemaHash', ['schemaHash', '_governed_schema_hash'], false),
+        governedArgsCanonical: resolveBoundField('governedArgs', ['_governed_args'], true),
+      };
+    };
+    const consumeSimulatedWarrant = (
+      reference: unknown,
+      checkBinding: (approved: SimulatedApprovalBinding) => void,
+    ): void => {
+      if (!isRecord(reference) || !Object.hasOwn(reference, '$expr') || typeof reference.$expr !== 'string') {
+        throw new Error('WARRANT_INVALID');
+      }
+      let parsed: ReturnType<typeof parseKernelExpr>;
+      try {
+        parsed = parseKernelExpr(reference.$expr);
+      } catch {
+        throw new Error('INVALID_EXPRESSION');
+      }
+      const evaluated = resolveVal(reference, context);
+      let evaluatedCanonical: string;
+      try {
+        evaluatedCanonical = canonicalizeJson(evaluated);
+      } catch {
+        throw new Error('WARRANT_INVALID');
+      }
+      let matched: SimulatedApprovalBinding | undefined;
+      for (const ref of parsed.stepRefs) {
+        const approved = issuedApprovals.get(ref.stepId);
+        if (!approved || approved.warrant === undefined) continue;
+        try {
+          if (canonicalizeJson(approved.warrant) === evaluatedCanonical) {
+            matched = approved;
+            break;
+          }
+        } catch {
+          continue;
+        }
+      }
+      if (!matched) throw new Error('WARRANT_INVALID');
+      if (consumedApprovals.has(matched.nodeId)) throw new Error('WARRANT_ALREADY_CONSUMED');
+      checkBinding(matched);
+      consumedApprovals.add(matched.nodeId);
+    };
+    const validateExternalIdempotency = (node: Node): void => {
+      if (!strictKernelExpr) return;
+      if (
+        node.type === 'connect_tool' ||
+        node.type === 'query' ||
+        node.type === 'refresh_entity' ||
+        node.type === 'http_request' ||
+        node.type === 'cli' ||
+        node.type === 'agent' ||
+        isBlobPutSpec(node)
+      ) {
+        let resolvedKey: string | null = null;
+        const exprKey =
+          isRecord(node.idempotencyKey) &&
+          Object.hasOwn(node.idempotencyKey, '$expr') &&
+          typeof node.idempotencyKey.$expr === 'string'
+            ? node.idempotencyKey.$expr
+            : null;
+        if (node.idempotencyKey !== undefined) {
+          if (typeof node.idempotencyKey === 'string') {
+            if (node.idempotencyKey.trim().length > 0) resolvedKey = node.idempotencyKey;
+          } else if (exprKey !== null) {
+            const evaluated = resolveVal(node.idempotencyKey, context);
+            if (typeof evaluated === 'string' && evaluated.trim().length > 0) resolvedKey = evaluated;
+          }
+        }
+        const inLocalLoop = isRecord(context.loop) && Object.keys(context.loop).length > 0;
+        if (resolvedKey === null) {
+          if (
+            exprKey !== null &&
+            syntheticDryRunStepIds.size > 0 &&
+            hasResolvedDynamicIdentity(exprKey, context, inLocalLoop, syntheticDryRunStepIds, true)
+          ) {
+            return;
+          }
+          if (needsIdempotencyKeySpec(node)) throw new Error('MISSING_IDEMPOTENCY_KEY');
+          if (node.idempotencyKey !== undefined) throw new Error('INVALID_ARGS');
+        } else if ((node.type === 'http_request' || isBlobPutSpec(node)) && needsIdempotencyKeySpec(node) && exprKey !== null) {
+          if (!hasResolvedDynamicIdentity(exprKey, context, inLocalLoop, syntheticDryRunStepIds)) {
+            throw new Error('MISSING_IDEMPOTENCY_KEY');
+          }
+        }
+      }
+    };
+    const validateExternalWarrant = (
+      node: Node,
+      resolvedArgs: unknown,
+      localNodes: Map<string, Node>,
+      localEdges: Edge[],
+    ): void => {
+      if (!strictKernelExpr) return;
+      if (node.type === 'connect_tool') {
+        const isWrite = node.sideEffects === 'non_idempotent';
+        if (node.warrantRef === undefined) {
+          if (
+            node.governance !== undefined ||
+            node.requireApproval === true ||
+            (isWrite && followsApprovedNode(node.id, localNodes, localEdges))
+          ) {
+            throw new Error('WARRANT_INVALID');
+          }
+          return;
+        }
+        consumeSimulatedWarrant(node.warrantRef, approved => {
+          let callArgsCanonical: string;
+          try {
+            callArgsCanonical = canonicalizeJson(resolvedArgs);
+          } catch {
+            throw new Error('WARRANT_BINDING_MISMATCH');
+          }
+          if (
+            approved.tool !== node.tool ||
+            approved.schemaHash !== node.schemaHash ||
+            approved.governedArgsCanonical !== callArgsCanonical
+          ) {
+            throw new Error('WARRANT_BINDING_MISMATCH');
+          }
+        });
+      } else if (node.type === 'agent') {
+        if (node.warrant !== undefined) throw new Error('WARRANT_INVALID');
+        if (node.allowGovernedWrites === true) {
+          if (node.warrantRef === undefined) throw new Error('WARRANT_INVALID');
+          const allowedTools = Array.isArray(node.allowedTools)
+            ? node.allowedTools.filter((item): item is string => typeof item === 'string')
+            : [];
+          consumeSimulatedWarrant(node.warrantRef, approved => {
+            if (approved.tool === null || !allowedTools.includes(approved.tool)) {
+              throw new Error('WARRANT_BINDING_MISMATCH');
+            }
+          });
+        }
+      } else if (node.type === 'cli' && node.warrantRef !== undefined) {
+        consumeSimulatedWarrant(node.warrantRef, () => {});
+      }
+    };
+    const simulateFileTransformInputs = (node: Node, operation: FileTransformOperation): void => {
+      const accepts = (value: unknown, valid: (resolved: unknown) => boolean): boolean =>
+        value === null || value === undefined ? !strictKernelExpr : valid(value);
+      if (operation !== 'blob_fetch' && !accepts(resolveVal(node.source, context), isFileTransformSource)) throw new Error('INVALID_ARGS');
+      if (node.url !== undefined && !accepts(resolveVal(node.url, context), isPublicHttpsUrl)) throw new Error('INVALID_ARGS');
+      if (isRecord(node.options)) {
+        for (const [key, value] of Object.entries(node.options)) {
+          if (!accepts(resolveVal(value, context), resolved => isFileTransformOption(key, resolved))) throw new Error('INVALID_ARGS');
+        }
+      }
+    };
+    const syntheticBlobRef = (node: Node): { $blob: Record<string, unknown> } => {
+      const options = isRecord(node.options) ? node.options : {};
+      const contentType = resolveVal(options.contentType, context);
+      const filename = resolveVal(options.filename, context);
+      return {
+        $blob: {
+          sha256: '0'.repeat(64),
+          contentType: typeof contentType === 'string' ? contentType : 'application/octet-stream',
+          bytes: 0,
+          ...(typeof filename === 'string' ? { filename } : {}),
+        },
+      };
+    };
     const executeSingleNode = async (
       node: Node,
       localNodes: Map<string, Node>,
       localEdges: Edge[],
-    ): Promise<{ port: string; output: unknown; usedPin: boolean; skippedWrite: boolean }> => {
+    ): Promise<{ port: string; output: unknown; usedPin: boolean; skippedWrite: boolean; paused?: boolean }> => {
       const hasPin = Object.hasOwn(pins, node.id); let usedPin = hasPin; let output: unknown = hasPin ? pins[node.id] : undefined;
       let skippedWrite = false; let port = 'out';
-      const args = () => resolveVal(node.args ?? node.params ?? node.query ?? node.input ?? {}, context);
+      const args = (budget?: OutputByteBudget) => resolveVal(node.args ?? node.params ?? node.query ?? node.input ?? {}, context, budget);
       const readOnly = node.type === 'query' || node.type === 'refresh_entity';
-      const external = ['connect_tool', 'query', 'refresh_entity', 'http_request', 'subflow', 'code', 'agent', 'cli'].includes(node.type);
-      if (external) {
+      const external = ['connect_tool', 'query', 'refresh_entity', 'http_request', 'subflow', 'code', 'agent', 'agent_loop', 'cli'].includes(node.type);
+      const fileTransform = node.type === 'file_transform';
+      const runMode = resolveRunMode(node as { runMode?: NodeRunMode });
+      if (runMode !== 'live') {
+        skippedWrite = fileTransform ? isBlobPutSpec(node) : external && !readOnly;
+        if (external || isBlobPutSpec(node)) validateExternalIdempotency(node);
+        if (!hasPin) {
+          if (external) validateExternalWarrant(node, args(createStepBudget(node.id)), localNodes, localEdges);
+          syntheticDryRunStepIds.add(node.id);
+          output = runMode === 'draft'
+            ? { dryRun: true, runMode, skipped: true, nodeId: node.id }
+            : { dryRun: true, runMode, paused: true, pendingApproval: true, nodeId: node.id };
+        } else {
+          syntheticDryRunStepIds.delete(node.id);
+        }
+        return { port: 'out', output, usedPin: hasPin, skippedWrite, paused: runMode === 'manual' };
+      }
+      if (fileTransform) {
+        const operation = node.operation as FileTransformOperation;
+        skippedWrite = isBlobPutSpec(node);
+        if (skippedWrite) validateExternalIdempotency(node);
+        if (!hasPin) {
+          simulateFileTransformInputs(node, operation);
+          syntheticDryRunStepIds.add(node.id);
+          const outputMode = node.outputMode ?? defaultFileTransformOutputMode(operation);
+          output = outputMode === 'blob'
+            ? syntheticBlobRef(node)
+            : { dryRun: true, simulated: true, nodeId: node.id, operation, outputMode };
+        } else {
+          syntheticDryRunStepIds.delete(node.id);
+        }
+      } else if (external) {
         skippedWrite = !readOnly;
-        if (!hasPin) output = readOnly ? options.onReadOnlyTool ? (executedReadOnlyHooks++, await options.onReadOnlyTool(node, args())) : { dryRun: true, simulated: true, nodeId: node.id, tool: node.tool ?? node.type, args: args() } : { dryRun: true, skippedWrite: true, nodeId: node.id, args: args() };
+        validateExternalIdempotency(node);
+        if (!hasPin) {
+          const externalBudget = readOnly && options.onReadOnlyTool ? undefined : createStepBudget(node.id);
+          const resolvedArgs = args(externalBudget);
+          validateExternalWarrant(node, resolvedArgs, localNodes, localEdges);
+          if (readOnly && options.onReadOnlyTool) {
+            syntheticDryRunStepIds.delete(node.id);
+            executedReadOnlyHooks++;
+            output = await options.onReadOnlyTool(node, resolvedArgs);
+          } else {
+            syntheticDryRunStepIds.add(node.id);
+            output = readOnly
+              ? { dryRun: true, simulated: true, nodeId: node.id, tool: node.tool ?? node.type, args: resolvedArgs }
+              : node.type === 'agent_loop'
+                ? { dryRun: true, skippedWrite: true, nodeId: node.id, status: 'completed', output: null, turnsUsed: 0, totalTokens: 0, toolCalls: [], transcriptSha256: null, args: resolvedArgs }
+                : { dryRun: true, skippedWrite: true, nodeId: node.id, args: resolvedArgs };
+          }
+        } else {
+          syntheticDryRunStepIds.delete(node.id);
+        }
       } else if (node.type === 'approval') {
-        if (!hasPin) output = options.onApprovalDryRun ? await options.onApprovalDryRun(node, args()) : { decision: 'approved', warrant: { actionId: `dry_run_action_${node.id}`, warrantId: `dry_run_warrant_${node.id}` }, dryRun: true };
+        const resolvedApprovalInput = resolveVal(node.input ?? node.args ?? {}, context);
+        const binding = strictKernelExpr ? resolveApprovalBinding(node, resolvedApprovalInput) : { tool: null, schemaHash: null, governedArgsCanonical: null };
+        if (!hasPin) output = options.onApprovalDryRun ? await options.onApprovalDryRun(node, resolvedApprovalInput) : { decision: 'approved', warrant: { actionId: `dry_run_action_${node.id}`, warrantId: `dry_run_warrant_${node.id}` }, dryRun: true };
         const decision = isRecord(output) ? output.decision : undefined;
         port = decision === 'rejected' || decision === 'expired' ? decision : 'approved';
+        if (port === 'approved') {
+          issuedApprovals.set(node.id, {
+            nodeId: node.id,
+            warrant: isRecord(output) ? output.warrant : undefined,
+            tool: binding.tool,
+            schemaHash: binding.schemaHash,
+            governedArgsCanonical: binding.governedArgsCanonical,
+          });
+        }
       } else if (node.type === 'branch') {
         const matched = choose(node.condition);
         output = { result: matched };
@@ -897,6 +1386,12 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           }
           totalBytes += rowBytes + (i > 0 ? 1 : 0);
           if (totalBytes > MAX_SPLIT_OUT_BYTES) throw new Error('ByteLimitExceeded');
+          if (maxStepOutputBytes !== undefined && totalBytes > maxStepOutputBytes) {
+            throw new OutputBudgetExceededError('SIMULATION_STEP_OUTPUT_TOO_LARGE', node.id);
+          }
+          if (maxTotalOutputBytes !== undefined && totalOutputBytes + totalBytes > maxTotalOutputBytes) {
+            throw new OutputBudgetExceededError('SIMULATION_TOTAL_OUTPUT_TOO_LARGE', node.id);
+          }
           rows.push(row);
         }
         output = rows;
@@ -907,6 +1402,14 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
             strictKernelExpr ? (node.input !== undefined ? node.input : node.items) : (node.items ?? node.input ?? node.path),
             'DATA_ERROR',
           );
+          const sortBudget = createStepBudget(node.id);
+          if (sortBudget) {
+            consumeBudgetBytes(sortBudget, 2);
+            for (let i = 0; i < list.length; i++) {
+              if (i > 0) consumeBudgetBytes(sortBudget, 1);
+              measureValueIntoBudget(list[i], sortBudget, 0);
+            }
+          }
           const keys = Array.isArray(node.keys) && node.keys.length > 0
             ? node.keys.filter(isRecord).map(entry => ({ by: entry.field ?? entry.by ?? entry.key, direction: entry.direction === 'desc' || entry.order === 'desc' ? -1 : 1 }))
             : [{ by: node.by ?? node.field ?? node.key, direction: node.order === 'desc' || node.direction === 'desc' ? -1 : 1 }];
@@ -950,7 +1453,19 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
               limit = Number.isFinite(parsedLimit) ? Math.max(0, Math.trunc(parsedLimit)) : list.length;
             }
           }
-          output = limit === undefined ? list.slice(offset) : list.slice(offset, offset + limit);
+          const end = limit === undefined ? list.length : Math.min(list.length, offset + limit);
+          const limitBudget = createStepBudget(node.id);
+          if (limitBudget) consumeBudgetBytes(limitBudget, 2);
+          const sliced: unknown[] = [];
+          for (let i = offset; i < end; i++) {
+            const item = list[i];
+            if (limitBudget) {
+              if (sliced.length > 0) consumeBudgetBytes(limitBudget, 1);
+              measureValueIntoBudget(item, limitBudget, 0);
+            }
+            sliced.push(item);
+          }
+          output = sliced;
         }
       } else if (node.type === 'dedupe') {
         if (!hasPin) {
@@ -1005,8 +1520,12 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
             'DATA_ERROR',
           );
           const priorLoop = context.loop;
+          const dedupeBudget = createStepBudget(node.id);
+          if (dedupeBudget) consumeBudgetBytes(dedupeBudget, 2);
+          const kept: unknown[] = [];
           try {
-            output = list.filter((item, index) => {
+            for (let index = 0; index < list.length; index++) {
+              const item = list[index];
               context.loop = { item, index };
               let raw: unknown;
               if (keyExprSource !== null) {
@@ -1028,10 +1547,15 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
               } catch {
                 throw new Error(strictKernelExpr ? 'DATA_ERROR' : 'Invalid canonical key');
               }
-              if (seen.has(k)) return false;
+              if (seen.has(k)) continue;
               seen.add(k);
-              return true;
-            });
+              if (dedupeBudget) {
+                if (kept.length > 0) consumeBudgetBytes(dedupeBudget, 1);
+                measureValueIntoBudget(item, dedupeBudget, 0);
+              }
+              kept.push(item);
+            }
+            output = kept;
           } finally {
             context.loop = priorLoop;
           }
@@ -1043,6 +1567,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
             'DATA_ERROR',
           );
           const spec = isRecord(node.spec) ? node.spec : node;
+          const aggBudget = createStepBudget(node.id);
           const computeAgg = (rows: unknown[], aggSpec: RecordValue, depth = 0): unknown => {
             const op = String(aggSpec.op ?? aggSpec.operation ?? 'count');
             const targetField = aggSpec.valueField ?? aggSpec.field;
@@ -1064,18 +1589,33 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
               }
               const subAggs = isRecord(aggSpec.aggregations) ? aggSpec.aggregations : null;
               const grouped: RecordValue = Object.create(null) as RecordValue;
+              if (aggBudget) consumeBudgetBytes(aggBudget, 2);
+              let firstBucket = true;
               for (const [bucketKey, bucketRows] of buckets) {
                 if (forbidden.has(bucketKey)) throw new Error('InvalidPath');
+                if (aggBudget) {
+                  if (!firstBucket) consumeBudgetBytes(aggBudget, 1);
+                  firstBucket = false;
+                  consumeBudgetBytes(aggBudget, utf8ByteLength(JSON.stringify(bucketKey)) + 1);
+                }
                 if (subAggs && Object.keys(subAggs).length > 0) {
                   const rowObj: RecordValue = Object.create(null) as RecordValue;
+                  if (aggBudget) consumeBudgetBytes(aggBudget, 2);
+                  let firstSub = true;
                   for (const [name, childSpec] of Object.entries(subAggs)) {
                     if (forbidden.has(name) || !isRecord(childSpec)) throw new Error('InvalidConfig');
+                    if (aggBudget) {
+                      if (!firstSub) consumeBudgetBytes(aggBudget, 1);
+                      firstSub = false;
+                      consumeBudgetBytes(aggBudget, utf8ByteLength(JSON.stringify(name)) + 1);
+                    }
                     rowObj[name] = computeAgg(bucketRows, childSpec, depth + 1);
                   }
                   grouped[bucketKey] = rowObj;
                 } else if (aggSpec.groupBy !== undefined && op !== 'group_by') {
                   grouped[bucketKey] = computeAgg(bucketRows, { ...aggSpec, groupBy: undefined }, depth + 1);
                 } else {
+                  if (aggBudget) measureValueIntoBudget(bucketRows, aggBudget, 0);
                   grouped[bucketKey] = bucketRows;
                 }
               }
@@ -1083,10 +1623,26 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
             }
             const rawValues = rows.map(item => targetField === undefined ? item : field(targetField, item));
             const nonNull = rawValues.filter(v => v !== null && v !== undefined);
-            if (op === 'count') return targetField === undefined ? rows.length : nonNull.length;
-            if (op === 'collect') return aggSpec.skipNulls === true ? nonNull : rawValues;
-            if (op === 'min') return nonNull.length ? nonNull.reduce((a, b) => compareJsonValues(a, b) <= 0 ? a : b) : null;
-            if (op === 'max') return nonNull.length ? nonNull.reduce((a, b) => compareJsonValues(a, b) >= 0 ? a : b) : null;
+            if (op === 'count') {
+              const res = targetField === undefined ? rows.length : nonNull.length;
+              if (aggBudget) measureValueIntoBudget(res, aggBudget, 0);
+              return res;
+            }
+            if (op === 'collect') {
+              const collected = aggSpec.skipNulls === true ? nonNull : rawValues;
+              if (aggBudget) measureValueIntoBudget(collected, aggBudget, 0);
+              return collected;
+            }
+            if (op === 'min') {
+              const res = nonNull.length ? nonNull.reduce((a, b) => compareJsonValues(a, b) <= 0 ? a : b) : null;
+              if (aggBudget) measureValueIntoBudget(res, aggBudget, 0);
+              return res;
+            }
+            if (op === 'max') {
+              const res = nonNull.length ? nonNull.reduce((a, b) => compareJsonValues(a, b) >= 0 ? a : b) : null;
+              if (aggBudget) measureValueIntoBudget(res, aggBudget, 0);
+              return res;
+            }
             if (op === 'sum' || (!strictKernelExpr && op === 'avg')) {
               let intSum = 0n;
               const floats: number[] = [];
@@ -1122,10 +1678,12 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
                 if (!Number.isFinite(total)) throw new Error('NonFiniteNumber');
                 if (Math.abs(total) > Number.MAX_SAFE_INTEGER) throw new Error('NumericOverflow');
               }
-              if (op === 'sum') return total;
-              return numCount > 0 ? total / numCount : null;
+              const res = op === 'sum' ? total : numCount > 0 ? total / numCount : null;
+              if (aggBudget) measureValueIntoBudget(res, aggBudget, 0);
+              return res;
             }
             if (strictKernelExpr) throw new Error('DATA_ERROR');
+            if (aggBudget) measureValueIntoBudget(null, aggBudget, 0);
             return null;
           };
           output = computeAgg(list, spec);
@@ -1148,25 +1706,86 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           };
           const leftMap = indexDataset(left);
           const rightMap = indexDataset(right);
+          const cmpBudget = createStepBudget(node.id);
+          if (cmpBudget) consumeBudgetBytes(cmpBudget, 54);
           const only_in_a: unknown[] = [];
           const same: unknown[] = [];
           const changed: Array<{ key: unknown; before: unknown; after: unknown }> = [];
           for (const [canonicalKey, leftEntry] of [...leftMap.entries()].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
             const rightEntry = rightMap.get(canonicalKey);
-            if (!rightEntry) { only_in_a.push(leftEntry.item); continue; }
+            if (!rightEntry) {
+              if (cmpBudget) {
+                if (only_in_a.length > 0) consumeBudgetBytes(cmpBudget, 1);
+                measureValueIntoBudget(leftEntry.item, cmpBudget, 0);
+              }
+              only_in_a.push(leftEntry.item);
+              continue;
+            }
             rightMap.delete(canonicalKey);
-            if (key(leftEntry.item) === key(rightEntry.item)) same.push(leftEntry.item);
-            else changed.push({ key: leftEntry.rawKey, before: leftEntry.item, after: rightEntry.item });
+            if (key(leftEntry.item) === key(rightEntry.item)) {
+              if (cmpBudget) {
+                if (same.length > 0) consumeBudgetBytes(cmpBudget, 1);
+                measureValueIntoBudget(leftEntry.item, cmpBudget, 0);
+              }
+              same.push(leftEntry.item);
+            } else {
+              const changeEntry = { key: leftEntry.rawKey, before: leftEntry.item, after: rightEntry.item };
+              if (cmpBudget) {
+                if (changed.length > 0) consumeBudgetBytes(cmpBudget, 1);
+                measureValueIntoBudget(changeEntry, cmpBudget, 0);
+              }
+              changed.push(changeEntry);
+            }
           }
-          const only_in_b = [...rightMap.entries()].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([, entry]) => entry.item);
+          const only_in_b: unknown[] = [];
+          for (const [, entry] of [...rightMap.entries()].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
+            if (cmpBudget) {
+              if (only_in_b.length > 0) consumeBudgetBytes(cmpBudget, 1);
+              measureValueIntoBudget(entry.item, cmpBudget, 0);
+            }
+            only_in_b.push(entry.item);
+          }
           output = { only_in_a, only_in_b, same, changed };
         }
       } else if (node.type === 'respond_to_webhook') {
-        if (!hasPin) output = resolveVal({ status: node.status ?? 200, headers: node.headers ?? {}, body: node.body ?? null }, context);
-        if (!isRecord(output) || typeof output.status !== 'number' || !Number.isInteger(output.status) || output.status < 200 || output.status > 599 || !isRecord(output.headers) || Object.values(output.headers).some(v => typeof v !== 'string')) throw new Error('Invalid webhook response');
+        if (!hasPin) {
+          output = resolveVal({ status: node.status ?? 200, headers: node.headers ?? {}, body: node.body ?? null }, context, createStepBudget(node.id));
+        }
+        if (!isRecord(output) || typeof output.status !== 'number' || !Number.isInteger(output.status) || output.status < 200 || output.status > 599 || !isRecord(output.headers) || Object.values(output.headers).some(v => typeof v !== 'string')) {
+          throw new Error(strictKernelExpr ? 'INVALID_WEBHOOK_RESPONSE' : 'Invalid webhook response');
+        }
+        const forbiddenWebhookHeaders = new Set([
+          'content-length', 'transfer-encoding', 'cookie', 'set-cookie', 'connection',
+          'keep-alive', 'upgrade', 'te', 'trailer', 'location', 'refresh',
+        ]);
+        const invalidWebhookHeader = Object.entries(output.headers).some(([name, value]) => {
+          if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name)) return true;
+          const lower = name.toLowerCase();
+          if (
+            forbiddenWebhookHeaders.has(lower) ||
+            lower.startsWith('proxy-') ||
+            lower.startsWith('access-control-') ||
+            lower.startsWith('x-forwarded-')
+          ) {
+            return true;
+          }
+          return /[^\x20-\x7e]/.test(String(value));
+        });
+        if (invalidWebhookHeader) {
+          throw new Error(strictKernelExpr ? 'INVALID_WEBHOOK_RESPONSE' : 'Invalid webhook response headers');
+        }
         if (scanRawSecrets({ headers: output.headers, body: output.body }).length) throw new UnsafeSimulationData('Raw secrets forbidden in webhook response');
-        if (Object.entries(output.headers).some(([name, value]) => !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name) || /[\x00-\x1f\x7f]/.test(String(value)))) throw new Error('Invalid webhook response headers');
-        webhookResponse = { status: output.status, headers: output.headers as Record<string, string>, body: output.body };
+        const firstResponse = webhookResponse === undefined;
+        const candidateOutput = !hasPin
+          ? { status: output.status, headers: output.headers, body: output.body, responded: firstResponse }
+          : typeof output.responded !== 'boolean'
+            ? { ...output, responded: firstResponse }
+            : output;
+        checkOutputBudget(node.id, candidateOutput, false);
+        if (firstResponse) {
+          webhookResponse = { status: output.status, headers: output.headers as Record<string, string>, body: output.body };
+        }
+        output = candidateOutput;
       } else if (node.type === 'for_each') {
         const validateLoopSize = (raw: unknown, def: number, max: number): number => {
           if (raw === undefined) return def;
@@ -1232,15 +1851,21 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           throw new Error('INVALID_FOREACH');
         }
         const priorLoop = context.loop;
+        const priorWebhookResponse = webhookResponse;
         const iterationResults: unknown[] = [];
+        const loopBudget = createStepBudget(node.id);
+        if (loopBudget) consumeBudgetBytes(loopBudget, 36);
         const singleStepInsideLoop = Boolean(
           options.stopAfterNodeId && options.restrictToAncestorsByEntry?.has(node.id),
         );
         try {
           for (const [index, item] of items.entries()) {
             context.loop = { item, index };
+            if (index % batchSize === 0) webhookResponse = undefined;
             for (const bodyId of bodyNodesMap.keys()) {
               delete (context.steps as RecordValue)[bodyId];
+              issuedApprovals.delete(bodyId);
+              consumedApprovals.delete(bodyId);
             }
             const iterOutcome = await walk(bodyEntryId, new Set(bodyRoots), undefined, bodyNodesMap, bodyEdgesList);
             if (stoppedAtTarget) {
@@ -1249,10 +1874,25 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
             if (singleStepInsideLoop) {
               break;
             }
-            iterationResults.push(iterOutcome.value ?? null);
+            const iterVal = iterOutcome.value ?? null;
+            if (loopBudget) {
+              const remainingTotal =
+                maxTotalOutputBytes !== undefined ? Math.max(0, maxTotalOutputBytes - totalOutputBytes) : undefined;
+              const iterBudget: OutputByteBudget = {
+                nodeId: node.id,
+                maxStepBytes: loopBudget.maxStepBytes,
+                maxTotalRemaining: remainingTotal,
+                used: loopBudget.used,
+              };
+              if (iterationResults.length > 0) consumeBudgetBytes(iterBudget, 1);
+              measureStandaloneBytes(iterVal, iterBudget);
+              loopBudget.used = iterBudget.used;
+            }
+            iterationResults.push(iterVal);
           }
         } finally {
           context.loop = priorLoop;
+          webhookResponse = priorWebhookResponse;
         }
         const batchCount = items.length === 0 ? 0 : Math.ceil(items.length / batchSize);
         output = hasPin
@@ -1324,16 +1964,24 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         }
         const priorStepsRef = context.steps;
         const beforeTraceCount = steps.length;
+        const beforeTotalOutputBytes = totalOutputBytes;
+        const beforeIssuedApprovals = new Map(issuedApprovals);
+        const beforeConsumedApprovals = new Set(consumedApprovals);
         context.steps = branchSteps;
         let branchOutcome: { reached: boolean; value: unknown };
         try {
           branchOutcome = await walk(entryId, new Set(targets), mergeNode.id, localNodes, localEdges);
         } catch (err) {
           context.steps = priorStepsRef;
-          if (err instanceof UnsafeSimulationData) throw err;
+          if (err instanceof UnsafeSimulationData || err instanceof OutputBudgetExceededError) throw err;
           const rawCode = err instanceof Error ? err.message : String(err);
           const code = strictKernelExpr ? mapStrictCode(rawCode) : rawCode;
           steps.length = beforeTraceCount;
+          totalOutputBytes = beforeTotalOutputBytes;
+          issuedApprovals.clear();
+          for (const [k, v] of beforeIssuedApprovals) issuedApprovals.set(k, v);
+          consumedApprovals.clear();
+          for (const k of beforeConsumedApprovals) consumedApprovals.add(k);
           if (isNonRecoverable(code)) {
             branchAbortError = code;
             break;
@@ -1480,6 +2128,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         let stepOutput: unknown = null;
         let stepUsedPin = false;
         let stepSkippedWrite = false;
+        let stepPaused = false;
         let stepError: string | undefined;
 
         if (node.type === 'parallel') {
@@ -1487,12 +2136,13 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           try {
             pair = findMergeForParallel(ordered, localEdges, node);
           } catch (err) {
-            if (err instanceof UnsafeSimulationData) throw err;
+            if (err instanceof UnsafeSimulationData || err instanceof OutputBudgetExceededError) throw err;
             stepError = err instanceof Error ? err.message : String(err);
           }
           if (pair) {
             const hasForkPin = Object.hasOwn(pins, node.id);
             const forkOutput = hasForkPin ? pins[node.id] : {};
+            checkOutputBudget(node.id, forkOutput, true);
             setStep(node, {
               nodeId: node.id,
               type: 'parallel',
@@ -1526,7 +2176,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
               stepUsedPin = hasMergePin;
               stepOutput = hasMergePin ? pins[pair.mergeNode.id] : computed;
             } catch (err) {
-              if (err instanceof UnsafeSimulationData) throw err;
+              if (err instanceof UnsafeSimulationData || err instanceof OutputBudgetExceededError) throw err;
               if (allowedIds && !allowedIds.has(pair.mergeNode.id)) {
                 return { reached: false, value: null };
               }
@@ -1544,8 +2194,9 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
             stepOutput = res.output;
             stepUsedPin = res.usedPin;
             stepSkippedWrite = res.skippedWrite;
+            stepPaused = res.paused === true;
           } catch (err) {
-            if (err instanceof UnsafeSimulationData) throw err;
+            if (err instanceof UnsafeSimulationData || err instanceof OutputBudgetExceededError) throw err;
             const rawCode = err instanceof Error ? err.message : String(err);
             stepError = strictKernelExpr ? mapStrictCode(rawCode) : rawCode;
           }
@@ -1574,6 +2225,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
             throw new Error(stepError);
           }
         } else {
+          checkOutputBudget(targetNode.id, stepOutput, true);
           setStep(targetNode, {
             nodeId: targetNode.id,
             type: targetNode.type,
@@ -1581,6 +2233,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
             usedPinData: stepUsedPin,
             output: stepOutput,
             ...(stepSkippedWrite ? { skippedWrite: true } : {}),
+            ...(stepPaused ? { paused: true as const } : {}),
           });
         }
 
@@ -1595,10 +2248,12 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
             active.add(edge.to);
           }
         };
-        activatePort(stepPort);
-        if (stepPort === 'after_loop' && targetNode.type === 'for_each') {
-          activatePort('done');
-          activatePort('out');
+        if (!stepPaused) {
+          activatePort(stepPort);
+          if (stepPort === 'after_loop' && targetNode.type === 'for_each') {
+            activatePort('done');
+            activatePort('out');
+          }
         }
         last = stepOutput;
       }

@@ -49,17 +49,21 @@ describe('App steps', () => {
       expect(name).not.toMatch(/[_—]/);
       expect(text).toMatch(/^[A-Z][^_—]*\.$/);
     }
+    for (const app of apps) {
+      const names = app.steps.map(step => step.name);
+      expect(new Set(names).size, app.name).toBe(names.length);
+    }
   });
 
   it('counts events, lookups and actions for each app and leaves pickers out', () => {
     expect(apps.map(app => `${app.name}: ${stepSummary(app.steps)}`)).toEqual([
-      'Commerce: 4 events, 3 lookups, 2 actions',
-      'Subscriptions: 3 events, 3 lookups, 3 actions',
-      'Reviews: 3 events, 3 lookups, 2 actions',
-      'Campaigns: 3 events, 2 lookups, 3 actions',
-      'Convert: 3 events, 2 lookups, 3 actions',
-      'Help Desk: 3 events, 2 lookups, 4 actions',
-      'CRM: 4 events, 5 lookups, 8 actions',
+      'Commerce: 7 events, 6 lookups, 2 actions',
+      'Subscriptions: 6 events, 5 lookups, 4 actions',
+      'Reviews: 5 events, 4 lookups, 2 actions',
+      'Campaigns: 5 events, 4 lookups, 5 actions',
+      'Convert: 5 events, 4 lookups, 3 actions',
+      'Help Desk: 5 events, 3 lookups, 6 actions',
+      'CRM: 7 events, 8 lookups, 9 actions',
     ]);
   });
 
@@ -74,7 +78,7 @@ describe('App steps', () => {
   it('returns only the steps that match a search or a type', () => {
     expect(found('hold fulfil')).toEqual([['Commerce', ['Hold fulfillment']]]);
     expect(found('billing attempt')).toEqual([['Subscriptions', ['Payment failed']]]);
-    expect(found('help desk', 'lookup')).toEqual([['Help Desk', ['Get ticket', 'Get customer history']]]);
+    expect(found('help desk', 'lookup')).toEqual([['Help Desk', ['Get ticket', 'Get customer history', 'Get ticket deadline']]]);
     expect(found('no such thing')).toEqual([]);
   });
 
