@@ -104,7 +104,12 @@ fn anthropic_pricing(model: &str) -> Option<Pricing> {
 
 fn openai_pricing(model: &str) -> Option<Pricing> {
     let (input_per_million, output_per_million) = match () {
-        () if model.contains("mini") => (0.4, 1.6),
+        () if model
+            .split(['-', '.', ':', '_'])
+            .any(|segment| segment == "mini") =>
+        {
+            (0.4, 1.6)
+        }
         () if model.starts_with("gpt-4o") => (2.5, 10.0),
         () => return None,
     };
@@ -134,8 +139,8 @@ fn known_pricing(provider: LlmProvider, model: &str) -> Option<Pricing> {
         LlmProvider::Openai => openai_pricing(model),
         LlmProvider::Gemini => gemini_pricing(model),
         LlmProvider::Openrouter | LlmProvider::Gateway => anthropic_pricing(model)
-            .or_else(|| openai_pricing(model))
-            .or_else(|| gemini_pricing(model)),
+            .or_else(|| gemini_pricing(model))
+            .or_else(|| openai_pricing(model)),
     }
 }
 
@@ -1070,5 +1075,35 @@ mod tests {
             estimate_cost_usd(LlmProvider::Openai, "gpt-4o-mini", 0, 0),
             0.0
         );
+    }
+
+    #[test]
+    fn gemini_models_are_never_priced_as_openai_mini() {
+        for provider in [
+            LlmProvider::Gateway,
+            LlmProvider::Openrouter,
+            LlmProvider::Gemini,
+        ] {
+            let cost = estimate_cost_usd(provider, "google/gemini-2.5-pro", 1_000_000, 1_000_000);
+            assert!((cost - 11.25).abs() < 1e-9, "{provider:?}");
+        }
+        let input = estimate_cost_usd(LlmProvider::Gateway, "google/gemini-2.5-pro", 1_000_000, 0);
+        let output = estimate_cost_usd(LlmProvider::Gateway, "google/gemini-2.5-pro", 0, 1_000_000);
+        assert!((input - 1.25).abs() < 1e-9);
+        assert!((output - 10.0).abs() < 1e-9);
+        let budget = 0.05;
+        assert!(
+            estimate_cost_usd(LlmProvider::Gateway, "google/gemini-2.5-pro", 0, 10_000) > budget
+        );
+        assert!(estimate_cost_usd(LlmProvider::Gateway, "gpt-4o-mini", 0, 10_000) < budget);
+        for mini in [
+            "gpt-4o-mini",
+            "gpt-5-mini",
+            "o4-mini",
+            "openai/gpt-4.1-mini",
+        ] {
+            let cost = estimate_cost_usd(LlmProvider::Gateway, mini, 1_000_000, 1_000_000);
+            assert!((cost - 2.0).abs() < 1e-9, "{mini}");
+        }
     }
 }

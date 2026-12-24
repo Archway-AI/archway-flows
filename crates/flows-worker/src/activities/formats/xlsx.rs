@@ -14,6 +14,7 @@ const PART_LIMITS: XmlLimits = XmlLimits {
     max_text_bytes: 16 * 1024 * 1024,
 };
 const CELL_OVERHEAD_BYTES: usize = 8;
+const KEY_ENTRY_OVERHEAD_BYTES: usize = 64;
 const EXACT_INT_LIMIT: f64 = 9_007_199_254_740_992.0;
 
 fn attr<'a>(attributes: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -390,8 +391,14 @@ pub(crate) fn xlsx_parse(
     let rows = sheet_rows(&sheet, &strings, max_rows, max_output_bytes)?;
     let (columns, rows): (Vec<String>, Vec<Value>) = match header_names(&rows) {
         Some(names) => {
-            let key_bytes: usize = names.iter().map(String::len).sum();
-            if key_bytes.saturating_mul(rows.len()) > max_output_bytes {
+            let padded_rows = rows.len().saturating_sub(1);
+            let padded_entries = padded_rows.saturating_mul(names.len());
+            let entry_bytes = names.iter().fold(0usize, |sum, key| {
+                sum.saturating_add(key.len() + KEY_ENTRY_OVERHEAD_BYTES)
+            });
+            if padded_entries > MAX_CELLS
+                || entry_bytes.saturating_mul(padded_rows) > max_output_bytes
+            {
                 return Err(FormatError::LimitExceeded);
             }
             let objects = rows
@@ -576,6 +583,38 @@ mod tests {
             Err(FormatError::LimitExceeded)
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn header_padding_amplification_fails_fast() {
+        let mut sheet = String::from("<worksheet><sheetData><row>");
+        for index in 0..8_000 {
+            sheet.push_str(&format!(
+                "<c t=\"inlineStr\"><is><t>h{index:04}</t></is></c>"
+            ));
+        }
+        sheet.push_str("</row>");
+        for _ in 0..200 {
+            sheet.push_str("<row><c t=\"inlineStr\"><is><t>x</t></is></c></row>");
+        }
+        sheet.push_str("</sheetData></worksheet>");
+        let entries = vec![
+            TestEntry::stored("xl/workbook.xml", WORKBOOK.as_bytes()),
+            TestEntry::stored("xl/_rels/workbook.xml.rels", RELS.as_bytes()),
+            TestEntry::stored("xl/worksheets/sheet1.xml", sheet.as_bytes()),
+        ];
+        let limits = ZipLimits {
+            max_entries: 20,
+            max_entry_uncompressed_bytes: 4_000_000,
+            max_total_uncompressed_bytes: 8_000_000,
+            max_ratio: 100,
+        };
+        let started = std::time::Instant::now();
+        assert_eq!(
+            xlsx_parse(&build_zip(&entries), None, &limits, 1_000, 52_428_800),
+            Err(FormatError::LimitExceeded)
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]

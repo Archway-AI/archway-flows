@@ -7,7 +7,7 @@ use std::{
 };
 
 use flows_http::{
-    SecretResolver,
+    HttpError, SecretResolver,
     ssrf::{is_blocked_hostname, is_private_ip},
 };
 use reqwest::{StatusCode, Url};
@@ -331,13 +331,13 @@ impl ConnectBindingStore {
         }
         let mut bindings = BTreeMap::new();
         for binding in parsed.bindings {
-            if !binding.enabled
-                || !valid_profile(&binding.profile_slug)
-                || !self.safe_endpoint(&binding.url).await
-            {
+            if !binding.enabled || !valid_profile(&binding.profile_slug) {
                 continue;
             }
-            let Some(bearer) = self.bearer_for(org_id, &binding).await else {
+            if !self.safe_endpoint(&binding.url).await? {
+                continue;
+            }
+            let Some(bearer) = self.bearer_for(org_id, &binding).await? else {
                 continue;
             };
             bindings.insert(
@@ -351,14 +351,18 @@ impl ConnectBindingStore {
         Ok(bindings)
     }
 
-    async fn bearer_for(&self, org_id: &str, binding: &RemoteBinding) -> Option<String> {
+    async fn bearer_for(
+        &self,
+        org_id: &str,
+        binding: &RemoteBinding,
+    ) -> Result<Option<String>, ConnectError> {
         if let Some(token) = binding.token.as_deref() {
-            return valid_token(token).then(|| token.to_owned());
+            return Ok(valid_token(token).then(|| token.to_owned()));
         }
         let prefix = format!("connect:{}/", binding.profile_slug);
         let secret_ref = match binding.credential_ref.as_deref() {
             Some(reference) if reference.starts_with(&prefix) => reference.to_owned(),
-            Some(_) => return None,
+            Some(_) => return Ok(None),
             None if matches!(
                 binding.auth_kind.as_deref(),
                 Some("console_oauth" | "connect_managed")
@@ -366,56 +370,63 @@ impl ConnectBindingStore {
             {
                 format!("{prefix}access_token")
             }
-            None => return None,
+            None => return Ok(None),
         };
-        let host = Url::parse(&binding.url).ok()?.host_str()?.to_owned();
-        let resolver = self.secret_resolver.as_ref()?;
-        let value = resolver
-            .resolve_for_host(org_id, &secret_ref, &host)
-            .await
-            .ok()?;
-        let token = value.expose().to_owned();
-        valid_token(&token).then_some(token)
+        let Some(host) = Url::parse(&binding.url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+        else {
+            return Ok(None);
+        };
+        let Some(resolver) = self.secret_resolver.as_ref() else {
+            return Ok(None);
+        };
+        match resolver.resolve_for_host(org_id, &secret_ref, &host).await {
+            Ok(value) => {
+                let token = value.expose().to_owned();
+                Ok(valid_token(&token).then_some(token))
+            }
+            Err(HttpError::SecretResolutionUnavailable) => Err(ConnectError::Transport),
+            Err(_) => Ok(None),
+        }
     }
 
-    async fn safe_endpoint(&self, raw: &str) -> bool {
+    async fn safe_endpoint(&self, raw: &str) -> Result<bool, ConnectError> {
         let Ok(url) = Url::parse(raw) else {
-            return false;
+            return Ok(false);
         };
         if !url.username().is_empty()
             || url.password().is_some()
             || url.query().is_some()
             || url.fragment().is_some()
         {
-            return false;
+            return Ok(false);
         }
         let Some(host) = url.host_str() else {
-            return false;
+            return Ok(false);
         };
         let loopback = is_loopback_host(host);
         if self.allow_loopback && loopback {
-            return matches!(url.scheme(), "http" | "https");
+            return Ok(matches!(url.scheme(), "http" | "https"));
         }
         if url.scheme() != "https" || is_blocked_hostname(host) {
-            return false;
+            return Ok(false);
         }
         let Some(port) = url.port_or_known_default() else {
-            return false;
+            return Ok(false);
         };
         if host.parse::<IpAddr>().is_ok() || host.starts_with('[') {
-            return true;
+            return Ok(true);
         }
-        match tokio::net::lookup_host((host, port)).await {
-            Ok(addrs) => {
-                let addrs: Vec<_> = addrs.collect();
-                !addrs.is_empty() && addrs.iter().all(|addr| !is_private_ip(addr.ip()))
-            }
-            Err(_) => false,
-        }
+        let addrs: Vec<_> = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|_| ConnectError::Transport)?
+            .collect();
+        Ok(!addrs.is_empty() && addrs.iter().all(|addr| !is_private_ip(addr.ip())))
     }
 }
 
-fn valid_profile(slug: &str) -> bool {
+pub(crate) fn valid_profile(slug: &str) -> bool {
     (2..=63).contains(&slug.len())
         && slug.starts_with(|c: char| c.is_ascii_lowercase())
         && slug
@@ -637,6 +648,48 @@ mod tests {
         assert!(!refs.contains(&"connect:other/api_token"));
         assert!(!refs.contains(&"connect:disabled/api_token"));
         assert_eq!(api.hits.load(Ordering::SeqCst), 1);
+    }
+
+    struct FlakySecrets {
+        unavailable: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl SecretResolver for FlakySecrets {
+        async fn resolve_for_host(
+            &self,
+            _org_id: &str,
+            _secret_ref: &str,
+            _target_host: &str,
+        ) -> Result<flows_http::SecretValue, flows_http::HttpError> {
+            if self.unavailable.load(Ordering::SeqCst) {
+                Err(flows_http::HttpError::SecretResolutionUnavailable)
+            } else {
+                Ok(flows_http::SecretValue::new("stripe-token"))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_secret_broker_failure_is_a_short_lived_transport_error() {
+        let api = api(json!({"bindings":[
+            wave4b_binding("stripe", "header_ref", Some("connect:stripe/api_token"), true),
+        ]}))
+        .await;
+        let secrets = Arc::new(FlakySecrets {
+            unavailable: AtomicBool::new(true),
+        });
+        let store = store(&api)
+            .with_secret_resolver(secrets.clone())
+            .with_negative_ttl(Duration::from_millis(60));
+        let error = store.resolve("org_acme", "stripe").await.unwrap_err();
+        assert_eq!(error.code(), ConnectError::Transport.code());
+        assert!(store.state.lock().unwrap().cache.is_empty());
+        secrets.unavailable.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let endpoint = store.resolve("org_acme", "stripe").await.unwrap().unwrap();
+        assert_eq!(endpoint.bearer, "stripe-token");
+        assert_eq!(api.hits.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

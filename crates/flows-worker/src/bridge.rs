@@ -934,6 +934,8 @@ async fn connect_tools(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct InvalidateBindingsRequest {
     org_id: String,
+    #[serde(default)]
+    profile_slug: Option<String>,
 }
 
 async fn invalidate_connect_bindings(
@@ -943,6 +945,13 @@ async fn invalidate_connect_bindings(
     body: Bytes,
 ) -> Response {
     let req: InvalidateBindingsRequest = bridge.decode(uri.path(), &headers, &body)?;
+    if req
+        .profile_slug
+        .as_deref()
+        .is_some_and(|slug| !crate::connect::valid_profile(slug))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let org_id = signal_org(&headers, Some(req.org_id))?;
     let evicted = bridge.connect_resolver.invalidate_org(&org_id);
     Ok(Json(json!({"ok": true, "evicted": evicted})))
@@ -1507,6 +1516,17 @@ mod tests {
         );
         assert!(!store.invalidate("shop"));
         assert!(store.invalidate("other"));
+        store.store("shop", BTreeMap::new());
+        assert_eq!(
+            signed_post(
+                &bridge,
+                path,
+                json!({"orgId":"shop","profileSlug":"stripe"})
+            )
+            .await?,
+            StatusCode::OK
+        );
+        assert!(!store.invalidate("shop"));
         Ok(())
     }
 

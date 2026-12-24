@@ -1,11 +1,16 @@
-use std::{cell::Cell, collections::HashMap};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+};
 
 use serde_json::{Value, json};
 
 use super::FormatError;
-use super::inflate::zlib_inflate;
+use super::inflate::zlib_inflate_charged;
 
 const MAX_NESTING: usize = 32;
+const MAX_CONTENT_REFS: usize = 4096;
+const MAX_INFLATED_BYTES: usize = 64 * 1024 * 1024;
 const TJ_SPACE_THRESHOLD: f64 = -200.0;
 
 #[derive(Debug, Clone, Copy)]
@@ -498,6 +503,7 @@ fn decode_stream(
     object: &PdfObject<'_>,
     limits: &PdfLimits,
     total: &mut usize,
+    inflated_budget: &mut usize,
 ) -> Result<Option<Vec<u8>>, FormatError> {
     let (Some(raw), Some(passes)) = (object.stream, flate_passes(&object.dict)) else {
         return Ok(None);
@@ -508,7 +514,7 @@ fn decode_stream(
             .max_stream_decoded_bytes
             .min(data.len().saturating_mul(limits.max_ratio))
             .min(limits.max_total_decoded_bytes.saturating_sub(*total));
-        data = match zlib_inflate(&data, cap) {
+        data = match zlib_inflate_charged(&data, cap, inflated_budget) {
             Ok(decoded) => decoded,
             Err(FormatError::Malformed) => return Ok(None),
             Err(other) => return Err(other),
@@ -760,18 +766,32 @@ pub(crate) fn pdf_extract_text(input: &[u8], limits: &PdfLimits) -> Result<Value
     }
     reject_encryption(input, &objects, limits, &budget)?;
     let by_num: HashMap<u64, &PdfObject<'_>> = objects.iter().map(|o| (o.num, o)).collect();
-    let mut content_nums = Vec::new();
+    let mut content_nums: Vec<u64> = Vec::new();
+    let mut seen_contents: HashSet<u64> = HashSet::new();
+    let mut content_refs = 0usize;
     for page in objects
         .iter()
         .filter(|o| name_is(&o.dict, b"Type", b"Page"))
     {
-        match get(&page.dict, b"Contents") {
-            Some(Obj::Ref(n)) => content_nums.push(*n),
-            Some(Obj::Array(items)) => content_nums.extend(items.iter().filter_map(|i| match i {
-                Obj::Ref(n) => Some(*n),
-                _ => None,
-            })),
-            _ => {}
+        let refs: Vec<u64> = match get(&page.dict, b"Contents") {
+            Some(Obj::Ref(n)) => vec![*n],
+            Some(Obj::Array(items)) => items
+                .iter()
+                .filter_map(|i| match i {
+                    Obj::Ref(n) => Some(*n),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        content_refs = content_refs.saturating_add(refs.len());
+        if content_refs > MAX_CONTENT_REFS {
+            return Err(FormatError::LimitExceeded);
+        }
+        for n in refs {
+            if seen_contents.insert(n) {
+                content_nums.push(n);
+            }
         }
     }
     let streams: Vec<&PdfObject<'_>> = if content_nums.is_empty() {
@@ -790,8 +810,12 @@ pub(crate) fn pdf_extract_text(input: &[u8], limits: &PdfLimits) -> Result<Value
         max_bytes: limits.max_text_bytes,
     };
     let mut total = 0usize;
+    let mut inflated_budget = limits
+        .max_text_bytes
+        .saturating_mul(4)
+        .min(MAX_INFLATED_BYTES);
     for object in streams {
-        if let Some(content) = decode_stream(object, limits, &mut total)? {
+        if let Some(content) = decode_stream(object, limits, &mut total, &mut inflated_budget)? {
             extract_content(&content, &mut sink)?;
             sink.newline()?;
         }
@@ -810,7 +834,7 @@ mod tests {
         max_stream_decoded_bytes: 100_000,
         max_total_decoded_bytes: 150_000,
         max_ratio: 100,
-        max_text_bytes: 1_000,
+        max_text_bytes: 100_000,
     };
 
     const PAGE_ONE_ZLIB: &str = "789c730a51d07733543034520849533037523007b15214343c527372f27514025cdc341542b2140c14740d4d4012d11ae1f9459a0abaa6060a1a3929408689019095989e9899a719ab10e2a5e01a020037341435";
@@ -961,7 +985,7 @@ mod tests {
         };
         assert_eq!(
             pdf_extract_text(&two_page_pdf(), &tight),
-            Err(FormatError::LimitExceeded)
+            Err(FormatError::BudgetExceeded)
         );
         let few = PdfLimits {
             max_objects: 3,
@@ -1009,5 +1033,97 @@ mod tests {
             pdf_extract_text(nested.as_bytes(), &LIMITS),
             Err(FormatError::Malformed)
         );
+    }
+
+    fn corrupt_after_output(bytes: usize) -> Vec<u8> {
+        let mut stream = vec![0x78, 0x01, 0x00];
+        stream.extend_from_slice(&(bytes as u16).to_le_bytes());
+        stream.extend_from_slice(&(!(bytes as u16)).to_le_bytes());
+        stream.extend(std::iter::repeat_n(b'A', bytes));
+        stream.push(0b0000_0111);
+        stream
+    }
+
+    #[test]
+    fn repeated_contents_references_fail_fast() {
+        let refs = "4 0 R ".repeat(10_000);
+        let page = format!("<< /Type /Page /Contents [{refs}] >>");
+        let pdf = build_pdf(
+            &[
+                (3, page.as_str(), None),
+                (
+                    4,
+                    "<< /Filter /FlateDecode >>",
+                    Some(corrupt_after_output(4_000)),
+                ),
+            ],
+            "<< >>",
+        );
+        let started = std::time::Instant::now();
+        assert_eq!(
+            pdf_extract_text(&pdf, &LIMITS),
+            Err(FormatError::LimitExceeded)
+        );
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+    }
+
+    #[test]
+    fn duplicate_contents_references_decode_once() {
+        let refs = "4 0 R ".repeat(100);
+        let page = format!("<< /Type /Page /Contents [{refs}] >>");
+        let pdf = build_pdf(
+            &[
+                (3, page.as_str(), None),
+                (
+                    4,
+                    "<< /Filter /FlateDecode >>",
+                    Some(stored_zlib(b"(Hi) Tj")),
+                ),
+            ],
+            "<< >>",
+        );
+        let tight = PdfLimits {
+            max_text_bytes: 4,
+            ..LIMITS
+        };
+        assert_eq!(pdf_extract_text(&pdf, &tight).unwrap()["text"], json!("Hi"));
+    }
+
+    #[test]
+    fn failed_inflation_is_charged_against_the_total_budget() {
+        let mut objects: Vec<(u32, String, Option<Vec<u8>>)> = vec![(
+            1,
+            format!(
+                "<< /Type /Page /Contents [{}] >>",
+                (10..200)
+                    .map(|n| format!("{n} 0 R"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+            None,
+        )];
+        for n in 10..200 {
+            objects.push((
+                n,
+                "<< /Filter /FlateDecode >>".to_owned(),
+                Some(corrupt_after_output(4_000)),
+            ));
+        }
+        let borrowed: Vec<(u32, &str, Option<Vec<u8>>)> = objects
+            .iter()
+            .map(|(n, dict, stream)| (*n, dict.as_str(), stream.clone()))
+            .collect();
+        let pdf = build_pdf(&borrowed, "<< >>");
+        let limits = PdfLimits {
+            max_objects: 1_000,
+            max_text_bytes: 1_000,
+            ..LIMITS
+        };
+        let started = std::time::Instant::now();
+        assert_eq!(
+            pdf_extract_text(&pdf, &limits),
+            Err(FormatError::BudgetExceeded)
+        );
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
     }
 }

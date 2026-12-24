@@ -31,6 +31,7 @@ use tokio::{
 
 mod bindings;
 mod http;
+pub(crate) use bindings::valid_profile;
 pub use bindings::{ConnectBindingStore, DEFAULT_BINDING_TTL, MAX_CACHED_ORGS};
 use http::PooledConnectHttp;
 
@@ -156,6 +157,11 @@ impl ConnectEndpointResolver {
 
     pub fn with_dynamic_bindings(mut self, store: Arc<ConnectBindingStore>) -> Self {
         self.dynamic = Some(store);
+        self
+    }
+
+    pub fn with_broker_fallback(mut self, endpoint: ConnectEndpoint) -> Self {
+        self.default_fallback = Some(endpoint);
         self
     }
 

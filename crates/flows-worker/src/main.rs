@@ -94,6 +94,44 @@ fn connect_bindings(
     Ok(Some(ConnectEndpointResolver::multi_tenant(bindings)))
 }
 
+fn broker_bootstrap_endpoint(
+    broker_url: &str,
+    broker_token: &str,
+    connect_url: &str,
+    connect_token: &str,
+) -> Option<ConnectEndpoint> {
+    [(broker_url, broker_token), (connect_url, connect_token)]
+        .into_iter()
+        .find(|(url, token)| !url.trim().is_empty() && !token.trim().is_empty())
+        .map(|(url, token)| ConnectEndpoint {
+            url: url.trim().to_owned(),
+            bearer: token.trim().to_owned(),
+        })
+}
+
+fn wire_dynamic_bindings(
+    resolver: ConnectEndpointResolver,
+    control_plane_url: &str,
+    internal_secret: &str,
+    single_tenant_dev: bool,
+    broker_endpoint: Option<ConnectEndpoint>,
+) -> ConnectEndpointResolver {
+    let resolver = resolver.with_loopback_endpoints(single_tenant_dev);
+    let broker_base = match broker_endpoint {
+        Some(endpoint) => resolver.clone().with_broker_fallback(endpoint),
+        None => resolver.clone(),
+    };
+    let broker_resolver = Arc::new(CompositeSecretResolver::new(
+        BTreeMap::new(),
+        Some(Arc::new(broker_base)),
+    ));
+    resolver.with_dynamic_bindings(Arc::new(
+        ConnectBindingStore::new(control_plane_url, internal_secret)
+            .allow_loopback_endpoints(single_tenant_dev)
+            .with_secret_resolver(broker_resolver),
+    ))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SecretBinding {
@@ -256,27 +294,35 @@ async fn main() -> Result<(), Error> {
         .transpose()?;
     let connect_url = setting("ARCHWAY_CONNECT_URL", "");
     let connect_token = setting("ARCHWAY_CONNECT_TOKEN", "");
+    let broker_endpoint = broker_bootstrap_endpoint(
+        &setting("ARCHWAY_FLOWS_CREDENTIAL_BROKER_URL", ""),
+        &setting("ARCHWAY_FLOWS_CREDENTIAL_BROKER_TOKEN", ""),
+        &connect_url,
+        &connect_token,
+    );
     let connect_resolver = match connect_bindings(bindings.as_deref(), single_tenant_dev, required)?
     {
         Some(resolver) => Some(resolver),
-        None if single_tenant_dev
-            && (connect_url.trim().is_empty() || connect_token.trim().is_empty()) =>
-        {
-            Some(ConnectEndpointResolver::multi_tenant(BTreeMap::new()))
-        }
+        None if single_tenant_dev => Some(
+            if connect_url.trim().is_empty() || connect_token.trim().is_empty() {
+                ConnectEndpointResolver::multi_tenant(BTreeMap::new())
+            } else {
+                ConnectEndpointResolver::single_tenant_dev(ConnectEndpoint {
+                    url: connect_url.clone(),
+                    bearer: connect_token.clone(),
+                })
+            },
+        ),
         None => None,
     };
     let connect_resolver = connect_resolver.map(|resolver| {
-        let resolver = resolver.with_loopback_endpoints(single_tenant_dev);
-        let broker_resolver = Arc::new(CompositeSecretResolver::new(
-            BTreeMap::new(),
-            Some(Arc::new(resolver.clone())),
-        ));
-        resolver.with_dynamic_bindings(Arc::new(
-            ConnectBindingStore::new(&control_plane_url, &internal_secret)
-                .allow_loopback_endpoints(single_tenant_dev)
-                .with_secret_resolver(broker_resolver),
-        ))
+        wire_dynamic_bindings(
+            resolver,
+            &control_plane_url,
+            &internal_secret,
+            single_tenant_dev,
+            broker_endpoint.clone(),
+        )
     });
     let mut services = worker_services(
         env::var("ARCHWAY_FLOWS_WORKER_THREADS").as_deref().ok(),
@@ -497,5 +543,90 @@ mod tests {
 
         let mut bad = WorkerServices::default();
         assert!(configure_shadow_sink(&mut bad, Some("1"), Some("ftp://bad.test")).is_err());
+    }
+
+    #[tokio::test]
+    async fn dynamic_profile_resolves_credential_ref_through_bootstrap_broker() {
+        use axum::{
+            Json, Router,
+            http::{HeaderMap, StatusCode},
+            routing::{get, post},
+        };
+        use serde_json::{Value, json};
+        use std::sync::Mutex;
+
+        flows_worker::init_crypto_provider();
+        let seen: Arc<Mutex<Vec<(String, String, Value)>>> = Arc::default();
+        let recorded = seen.clone();
+        let app = Router::new()
+            .route(
+                "/v1/internal/connect-bindings/{org}",
+                get(|| async {
+                    Json(json!({"bindings": [{
+                        "profileSlug": "stripe",
+                        "url": "http://localhost:9/mcp",
+                        "authKind": "api_key",
+                        "credentialRef": "connect:stripe/api_token"
+                    }]}))
+                }),
+            )
+            .route(
+                "/api/credentials/resolve",
+                post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                    let recorded = recorded.clone();
+                    async move {
+                        let header = |name: &str| {
+                            headers
+                                .get(name)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or_default()
+                                .to_owned()
+                        };
+                        recorded.lock().unwrap().push((
+                            header("authorization"),
+                            header("x-archway-connect-profile"),
+                            body,
+                        ));
+                        (
+                            StatusCode::OK,
+                            Json(json!({"value": "stripe-secret", "allowedHosts": ["localhost"]})),
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let broker = broker_bootstrap_endpoint("", "", &base, "bootstrap-token").unwrap();
+        let resolver = wire_dynamic_bindings(
+            ConnectEndpointResolver::multi_tenant(BTreeMap::new()),
+            &base,
+            "secret",
+            true,
+            Some(broker),
+        );
+        let endpoint = resolver
+            .resolve_endpoint("org_acme", "stripe")
+            .await
+            .unwrap();
+        assert_eq!(endpoint.bearer, "stripe-secret");
+        assert_eq!(endpoint.url, "http://localhost:9/mcp");
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "Bearer bootstrap-token");
+        assert_eq!(calls[0].1, "stripe");
+        assert_eq!(calls[0].2["credentialKey"], "api_token");
+        assert!(resolver.resolve("org_acme", "stripe").is_err());
+    }
+
+    #[test]
+    fn broker_bootstrap_prefers_dedicated_pair_and_falls_back_to_connect() {
+        assert!(broker_bootstrap_endpoint("", "", "", "").is_none());
+        assert!(broker_bootstrap_endpoint("http://b", "", "", "").is_none());
+        let dedicated = broker_bootstrap_endpoint("http://b", "bt", "http://c", "ct").unwrap();
+        assert_eq!(dedicated.bearer, "bt");
+        let fallback = broker_bootstrap_endpoint("", "", "http://c", "ct").unwrap();
+        assert_eq!(fallback.url, "http://c");
     }
 }

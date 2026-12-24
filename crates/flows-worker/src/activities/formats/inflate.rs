@@ -267,9 +267,8 @@ fn dynamic_tables(reader: &mut BitReader<'_>) -> Result<(Huffman, Huffman), Form
     Ok((lit, dist))
 }
 
-fn inflate_with_consumed(input: &[u8], max_out: usize) -> Result<(Vec<u8>, usize), FormatError> {
+fn inflate_into(input: &[u8], max_out: usize, out: &mut Vec<u8>) -> Result<usize, FormatError> {
     let mut reader = BitReader::new(input);
-    let mut out = Vec::with_capacity(max_out.min(input.len().saturating_mul(4)).min(1 << 20));
     loop {
         let last = reader.bits(1)? == 1;
         match reader.bits(2)? {
@@ -289,26 +288,32 @@ fn inflate_with_consumed(input: &[u8], max_out: usize) -> Result<(Vec<u8>, usize
             }
             1 => {
                 let (lit, dist) = fixed_tables()?;
-                inflate_codes(&mut reader, &mut out, max_out, &lit, &dist)?;
+                inflate_codes(&mut reader, out, max_out, &lit, &dist)?;
             }
             2 => {
                 let (lit, dist) = dynamic_tables(&mut reader)?;
-                inflate_codes(&mut reader, &mut out, max_out, &lit, &dist)?;
+                inflate_codes(&mut reader, out, max_out, &lit, &dist)?;
             }
             _ => return Err(FormatError::Malformed),
         }
         if last {
             reader.align_to_byte();
-            return Ok((out, reader.pos));
+            return Ok(reader.pos);
         }
     }
+}
+
+fn inflate_with_consumed(input: &[u8], max_out: usize) -> Result<(Vec<u8>, usize), FormatError> {
+    let mut out = Vec::with_capacity(max_out.min(input.len().saturating_mul(4)).min(1 << 20));
+    let consumed = inflate_into(input, max_out, &mut out)?;
+    Ok((out, consumed))
 }
 
 pub(crate) fn inflate(input: &[u8], max_out: usize) -> Result<Vec<u8>, FormatError> {
     inflate_with_consumed(input, max_out).map(|(out, _)| out)
 }
 
-pub(crate) fn zlib_inflate(input: &[u8], max_out: usize) -> Result<Vec<u8>, FormatError> {
+fn zlib_body(input: &[u8]) -> Result<&[u8], FormatError> {
     let (&cmf, rest) = input.split_first().ok_or(FormatError::Malformed)?;
     let (&flg, body) = rest.split_first().ok_or(FormatError::Malformed)?;
     if cmf & 0x0F != 8 || cmf >> 4 > 7 || (u16::from(cmf) * 256 + u16::from(flg)) % 31 != 0 {
@@ -317,14 +322,38 @@ pub(crate) fn zlib_inflate(input: &[u8], max_out: usize) -> Result<Vec<u8>, Form
     if flg & 0x20 != 0 {
         return Err(FormatError::Malformed);
     }
-    let (out, consumed) = inflate_with_consumed(body, max_out)?;
+    Ok(body)
+}
+
+fn verify_adler(body: &[u8], consumed: usize, out: &[u8]) -> Result<(), FormatError> {
     if let Some(trailer) = body.get(consumed..consumed + 4) {
         let expected = u32::from_be_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
-        if expected != adler32(&out) {
+        if expected != adler32(out) {
             return Err(FormatError::Malformed);
         }
     }
-    Ok(out)
+    Ok(())
+}
+
+pub(crate) fn zlib_inflate_charged(
+    input: &[u8],
+    max_out: usize,
+    budget: &mut usize,
+) -> Result<Vec<u8>, FormatError> {
+    let body = zlib_body(input)?;
+    let available = *budget;
+    let allowed = max_out.min(available);
+    let mut out = Vec::with_capacity(allowed.min(body.len().saturating_mul(4)).min(1 << 20));
+    let result = inflate_into(body, allowed, &mut out);
+    *budget = available.saturating_sub(out.len());
+    match result {
+        Ok(consumed) => {
+            verify_adler(body, consumed, &out)?;
+            Ok(out)
+        }
+        Err(FormatError::LimitExceeded) if available < max_out => Err(FormatError::BudgetExceeded),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(test)]
@@ -382,6 +411,11 @@ pub(super) mod test_support {
 mod tests {
     use super::test_support::{hex, raw_zero_bomb, stored_deflate, stored_zlib, zlib_zero_bomb};
     use super::*;
+
+    fn zlib_inflate(input: &[u8], max_out: usize) -> Result<Vec<u8>, FormatError> {
+        let mut budget = usize::MAX;
+        zlib_inflate_charged(input, max_out, &mut budget)
+    }
 
     const FIXED_HELLO: &str = "cb48cdc9c957c8402701";
     const DYNAMIC_FOX: &str = "95d4c90dc2501004d1542602c474b3e6e104586c763e18cce2e821008454f7ba3d7557db3aaedd6e7588655b9ee768ca2b86b1ef4e975b9447ddc6fd1b1c17fd3bd6653388ea479e2c17cbcdf211cbc72c9fb07ccaf219cbe79089b242d784b0096513d226b44d889b5037216f425f415fd1dd425f415f415f415f415f415f415f415f435f435fd36386be86be86be86be86be86befee3fb01";
