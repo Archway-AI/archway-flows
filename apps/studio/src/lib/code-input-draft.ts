@@ -1,4 +1,5 @@
 import { validateKernelFilter } from '@archwayai/flows-config';
+import { storedConditionError } from './condition-incomplete';
 
 export interface CodeSourceDraft {
   code?: string;
@@ -132,9 +133,9 @@ export function derivePendingFilterDraftErrors(
     const key = getFilterFieldKey(node, isTrigger) ?? (isTrigger ? 'filter' : null);
     if (!key) return;
     const rawVal = key === 'filter' ? node.filter : node.condition;
-    if (key === 'condition' && isCodeInputExpr(rawVal)) return;
     const view = resolveFilterDraftView(rawVal, drafts[node.id], isTrigger);
-    if (view.error) errors[node.id] = view.error;
+    const message = view.error || storedConditionError(rawVal);
+    if (message) errors[node.id] = message;
   };
   check(flow.trigger, true);
   for (const node of flow.nodes) {
@@ -146,7 +147,8 @@ export function derivePendingFilterDraftErrors(
       const caseKey = record.condition !== undefined ? 'condition' : record.when !== undefined ? 'when' : null;
       if (!caseKey) return;
       const view = resolveFilterDraftView(record[caseKey], drafts[switchCaseDraftKey(node.id, index)], false);
-      if (view.error && errors[node.id] === undefined) errors[node.id] = view.error;
+      const message = view.error || storedConditionError(record[caseKey]);
+      if (message && errors[node.id] === undefined) errors[node.id] = message;
     });
   }
   return errors;

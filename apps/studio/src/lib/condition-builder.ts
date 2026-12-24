@@ -1,5 +1,14 @@
 import { validateKernelFilter } from '@archwayai/flows-config';
 import { formatFilterLiteral, type CodeInputDraftEntry } from './code-input-draft';
+import {
+  CHOICES_MESSAGE,
+  INCOMPLETE_FIELD_MESSAGE,
+  NUMBER_MESSAGE,
+  hasIncompleteLeaf,
+  isEmptyChoiceLeaf,
+  isEmptyNumberLeaf,
+  isIncompleteLeaf,
+} from './condition-incomplete';
 import type { ExtensionManifest, StudioFlow, StudioNode, StudioRunStep, StudioObservedSchemas } from './types';
 import { computeUpstreamPaths, type UpstreamPath } from './upstream-schema';
 
@@ -79,7 +88,7 @@ const TEXT_MATCH_OPS = new Set(['contains', 'starts_with', 'ends_with']);
 const NUMERIC_OPS = new Set(['gt', 'gte', 'lt', 'lte']);
 const SCALAR_OPS = new Set(['eq', 'neq']);
 const CHOICE_OPS = new Set(['in', 'not_in']);
-export const INCOMPLETE_FIELD_MESSAGE = 'Choose a field';
+export { CHOICES_MESSAGE, INCOMPLETE_FIELD_MESSAGE, NUMBER_MESSAGE, hasIncompleteLeaf, isEmptyChoiceLeaf, isEmptyNumberLeaf, isIncompleteLeaf };
 
 function isRecord(value: unknown): value is ConditionNode {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -121,6 +130,7 @@ export function isBuilderLeaf(node: unknown): boolean {
   }
   if (op === 'in' || op === 'not_in') {
     if (!onlyKeys(node, ['op', 'path', 'values']) || !Array.isArray(node.values) || node.values.length === 0) return false;
+    if (node.values.length === 1 && node.values[0] === '') return true;
     const allText = node.values.every(item => typeof item === 'string' && isChoiceText(item));
     const allNumbers = node.values.every(item => typeof item === 'number' && Number.isFinite(item));
     return allText || allNumbers;
@@ -222,32 +232,50 @@ export function newLeaf(): ConditionNode {
   return { op: 'eq', path: '', value: '' };
 }
 
-export function isIncompleteLeaf(node: unknown): boolean {
-  return isRecord(node) && typeof node.path === 'string' && node.path.length === 0 && typeof node.op === 'string' && !('children' in node);
+export type TypeHints = Readonly<Record<number, ValueType>>;
+
+function hasChoices(leaf: ConditionNode): boolean {
+  return Array.isArray(leaf.values) && leaf.values.length > 0 && leaf.values.every(item => item !== '');
 }
 
-export function isEmptyNumberLeaf(node: unknown): boolean {
-  return isRecord(node) && NUMERIC_OPS.has(String(node.op)) && node.value === '';
-}
-
-export function hasIncompleteLeaf(node: unknown): boolean {
-  if (!isRecord(node)) return false;
-  if (Array.isArray(node.children)) return node.children.some(hasIncompleteLeaf);
-  return isIncompleteLeaf(node) || isEmptyNumberLeaf(node);
-}
-
-export const NUMBER_MESSAGE = 'Enter a number.';
-
-export function conditionLocalError(root: unknown, fields: readonly ConditionField[]): string {
-  for (const item of conditionLeaves(root)) {
+export function conditionLocalError(root: unknown, fields: readonly ConditionField[], hints: TypeHints = {}): string {
+  const leaves = conditionLeaves(root);
+  for (let index = 0; index < leaves.length; index += 1) {
+    const item = leaves[index];
     if (isIncompleteLeaf(item)) return INCOMPLETE_FIELD_MESSAGE;
-    if (item.op === 'exists' || CHOICE_OPS.has(String(item.op))) continue;
+    if (item.op === 'exists') continue;
+    if (CHOICE_OPS.has(String(item.op))) {
+      if (!hasChoices(item)) return CHOICES_MESSAGE;
+      continue;
+    }
     const kind = fields.find(field => field.path === item.path)?.kind ?? 'unknown';
-    if (valueWidgetFor(item, kind) === 'number' && !(typeof item.value === 'number' && Number.isFinite(item.value))) {
+    const nothing = SCALAR_OPS.has(String(item.op)) && item.value === null;
+    if (valueWidgetFor(item, kind, hints[index]) === 'number' && !nothing && !(typeof item.value === 'number' && Number.isFinite(item.value))) {
       return NUMBER_MESSAGE;
     }
   }
   return '';
+}
+
+export function remapTypeHints(
+  previous: unknown,
+  next: unknown,
+  hints: TypeHints,
+  set?: { index: number; type: ValueType },
+): TypeHints {
+  const before = conditionLeaves(previous);
+  const after = conditionLeaves(next);
+  const out: Record<number, ValueType> = {};
+  if (before.length === after.length) {
+    Object.assign(out, hints);
+  } else {
+    after.forEach((leaf, index) => {
+      const from = before.indexOf(leaf);
+      if (from >= 0 && hints[from] !== undefined) out[index] = hints[from];
+    });
+  }
+  if (set) out[set.index] = set.type;
+  return out;
 }
 
 export function countNodes(node: unknown): number {
@@ -342,16 +370,14 @@ function isFreshLeaf(leaf: ConditionNode): boolean {
   return leaf.op === 'eq' && leaf.value === '' && onlyKeys(leaf, ['op', 'path', 'value']);
 }
 
-function defaultForType(type: ValueType): string | number | boolean {
-  if (type === 'number') return 0;
-  if (type === 'boolean') return true;
-  return '';
+function defaultForType(type: ValueType): string | boolean {
+  return type === 'boolean' ? true : '';
 }
 
 function coerceScalar(value: unknown, type: ValueType): string | number | boolean {
   if (type === 'number') {
-    if (typeof value === 'number') return Number.isFinite(value) ? (value === 0 ? 0 : value) : 0;
-    return typeof value === 'string' ? parseNumberText(value) ?? 0 : 0;
+    if (typeof value === 'number') return Number.isFinite(value) ? (value === 0 ? 0 : value) : '';
+    return typeof value === 'string' ? parseNumberText(value) ?? '' : '';
   }
   if (type === 'boolean') return typeof value === 'boolean' ? value : value === 'false' ? false : true;
   return typeof value === 'string' ? value : typeof value === 'boolean' || value === undefined || value === null ? '' : String(value);
@@ -400,25 +426,29 @@ export function withOperator(leaf: ConditionNode, choice: OperatorKey, kind: Fie
 
 export type ValueWidget = 'none' | 'choices' | 'number' | 'boolean' | 'text';
 
-export function valueTypeForKind(leaf: ConditionNode, kind: FieldKind): ValueType {
+function isEmptySample(leaf: ConditionNode): boolean {
+  return (Array.isArray(leaf.values) ? leaf.values[0] : leaf.value) === '';
+}
+
+export function valueTypeForKind(leaf: ConditionNode, kind: FieldKind, hint?: ValueType): ValueType {
   if (kind === 'number') return 'number';
   if (kind === 'boolean') return 'boolean';
   if (kind === 'text' || kind === 'list') return 'text';
-  return valueTypeOf(leaf);
+  return hint !== undefined && isEmptySample(leaf) ? hint : valueTypeOf(leaf);
 }
 
-export function choiceTypeFor(leaf: ConditionNode, kind: FieldKind): ValueType {
-  const type = valueTypeForKind(leaf, kind);
+export function choiceTypeFor(leaf: ConditionNode, kind: FieldKind, hint?: ValueType): ValueType {
+  const type = valueTypeForKind(leaf, kind, hint);
   return type === 'boolean' ? 'text' : type;
 }
 
-export function valueWidgetFor(leaf: ConditionNode, kind: FieldKind): ValueWidget {
+export function valueWidgetFor(leaf: ConditionNode, kind: FieldKind, hint?: ValueType): ValueWidget {
   const op = String(leaf.op);
   if (op === 'exists') return 'none';
   if (CHOICE_OPS.has(op)) return 'choices';
   if (NUMERIC_OPS.has(op)) return 'number';
   if (TEXT_MATCH_OPS.has(op)) return 'text';
-  return valueTypeForKind(leaf, kind);
+  return valueTypeForKind(leaf, kind, hint);
 }
 
 function coerceToType(value: unknown, type: ValueType): unknown {
@@ -441,7 +471,8 @@ export function withPath(leaf: ConditionNode, path: string, kind: FieldKind): Co
   }
   if (CHOICE_OPS.has(String(adjusted.op)) && Array.isArray(adjusted.values)) {
     const choiceType: ValueType = type === 'boolean' ? 'text' : type;
-    return { ...adjusted, values: adjusted.values.map(item => coerceScalar(item, choiceType)) };
+    const coerced = adjusted.values.map(item => coerceScalar(item, choiceType));
+    return { ...adjusted, values: coerced.some(item => item === '') ? [''] : coerced };
   }
   return adjusted;
 }
@@ -653,6 +684,7 @@ export interface BuilderState {
   synced: string;
   mode: ConditionMode;
   memory: ModeMemory;
+  hints: TypeHints;
 }
 
 export function valueKey(value: unknown): string {
@@ -660,7 +692,7 @@ export function valueKey(value: unknown): string {
 }
 
 export function initialBuilderState(place: ConditionPlace, value: unknown, initialMode?: ConditionMode): BuilderState {
-  return { synced: valueKey(value), mode: initialMode ?? initialModeFor(place, value), memory: {} };
+  return { synced: valueKey(value), mode: initialMode ?? initialModeFor(place, value), memory: {}, hints: {} };
 }
 
 export function currentBuilderState(
@@ -671,8 +703,8 @@ export function currentBuilderState(
   return stored.synced === valueKey(value) ? stored : initialBuilderState(place, value);
 }
 
-export function afterCommit(state: BuilderState, next: unknown, entry: CodeInputDraftEntry): BuilderState {
-  return { ...state, synced: valueKey(next), memory: { ...state.memory, json: entry } };
+export function afterCommit(state: BuilderState, next: unknown, entry: CodeInputDraftEntry, hints: TypeHints = state.hints): BuilderState {
+  return { ...state, synced: valueKey(next), hints, memory: { ...state.memory, json: entry } };
 }
 
 export function afterModeSwitch(state: BuilderState, next: ConditionMode, value: unknown): BuilderState {

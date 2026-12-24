@@ -25,6 +25,8 @@ import {
   classifyCondition,
   clampChoicesText,
   clampPath,
+  remapTypeHints,
+  valueTypeForKind,
   conditionJsonView,
   conditionLeaves,
   conditionLimitNotices,
@@ -55,7 +57,6 @@ import {
   updateNodeAt,
   valueLimitFor,
   valueLimitNotice,
-  valueTypeOf,
   valueWidgetFor,
   withChoices,
   withIgnoreCapitals,
@@ -72,6 +73,7 @@ import {
   type FieldKind,
   type NodePath,
   type OperatorKey,
+  type TypeHints,
   type ValueType,
 } from '../lib/condition-builder';
 import type { UpstreamPath } from '../lib/upstream-schema';
@@ -105,11 +107,13 @@ function NumberInput({
   label,
   value,
   disabled,
+  nothing,
   onCommit,
 }: {
   label: string;
   value: number | '';
   disabled?: boolean;
+  nothing?: boolean;
   onCommit: (next: number | '') => void;
 }) {
   const canonical = value === '' ? '' : String(value);
@@ -122,6 +126,7 @@ function NumberInput({
         className="studio-input"
         disabled={disabled}
         inputMode="decimal"
+        placeholder={nothing ? 'Nothing (null)' : undefined}
         value={text}
         onChange={event => {
           const typed = event.target.value;
@@ -135,7 +140,7 @@ function NumberInput({
           onCommit(next);
         }}
       />
-      {parsed === null && <span className="studio-help" role="alert">{NUMBER_MESSAGE}</span>}
+      {parsed === null && !(nothing && text === '') && <span className="studio-help" role="alert">{NUMBER_MESSAGE}</span>}
     </span>
   );
 }
@@ -167,18 +172,15 @@ function ChoicesInput({
         onChange={event => {
           const typed = clampChoicesText(event.target.value);
           const result = parseChoices(typed, type);
-          if (result.values.length === 0) {
-            update(typed, choicesToText(leaf.values));
-            return;
-          }
-          update(typed, choicesToText(result.values));
-          onCommit(result.values);
+          const next: Array<string | number> = result.invalid || result.values.length === 0 ? [''] : result.values;
+          update(typed, choicesToText(next));
+          onCommit(next);
         }}
       />
       <span className="studio-help">One choice per line, up to {CONDITION_LIMITS.choices}.</span>
       {parsed.notice && <span className="studio-help" role="status">{parsed.notice}</span>}
       {parsed.invalid && <span className="studio-help" role="alert">Every choice must be a number.</span>}
-      {parsed.values.length === 0 && <span className="studio-help" role="alert">Add at least one choice.</span>}
+      {!parsed.invalid && parsed.values.length === 0 && <span className="studio-help" role="alert">Add at least one choice.</span>}
     </span>
   );
 }
@@ -187,23 +189,25 @@ function ValueEditor({
   label,
   leaf,
   kind,
+  hint,
   disabled,
   onLeaf,
 }: {
   label: string;
   leaf: ConditionNode;
   kind: FieldKind;
+  hint?: ValueType;
   disabled?: boolean;
-  onLeaf: (next: ConditionNode) => void;
+  onLeaf: (next: ConditionNode, hint?: ValueType) => void;
 }) {
-  const widget = valueWidgetFor(leaf, kind);
+  const widget = valueWidgetFor(leaf, kind, hint);
   if (widget === 'none') return <span className="studio-condition-value" />;
   if (widget === 'choices') {
     return (
       <ChoicesInput
         label={`${label} choices`}
         leaf={leaf}
-        type={choiceTypeFor(leaf, kind)}
+        type={choiceTypeFor(leaf, kind, hint)}
         disabled={disabled}
         onCommit={values => onLeaf(withChoices(leaf, values))}
       />
@@ -215,7 +219,8 @@ function ValueEditor({
         label={`${label} value`}
         value={typeof leaf.value === 'number' ? leaf.value : ''}
         disabled={disabled}
-        onCommit={next => onLeaf({ ...leaf, value: next })}
+        nothing={leaf.value === null}
+        onCommit={next => onLeaf({ ...leaf, value: next }, 'number')}
       />
     );
   }
@@ -226,9 +231,10 @@ function ValueEditor({
           aria-label={`${label} value`}
           className="studio-input"
           disabled={disabled}
-          value={leaf.value === false ? 'false' : 'true'}
+          value={leaf.value === null ? 'null' : leaf.value === false ? 'false' : 'true'}
           onChange={event => onLeaf(withScalarValue(leaf, event.target.value === 'true'))}
         >
+          {leaf.value === null && <option value="null">Nothing (null)</option>}
           <option value="true">Yes</option>
           <option value="false">No</option>
         </select>
@@ -317,6 +323,7 @@ function ConditionRow({
   label,
   leaf,
   fields,
+  hint,
   disabled,
   onLeaf,
   onRemove,
@@ -324,8 +331,9 @@ function ConditionRow({
   label: string;
   leaf: ConditionNode;
   fields: readonly ConditionField[];
+  hint?: ValueType;
   disabled?: boolean;
-  onLeaf: (next: ConditionNode) => void;
+  onLeaf: (next: ConditionNode, hint?: ValueType) => void;
   onRemove: () => void;
 }) {
   const path = String(leaf.path ?? '');
@@ -357,14 +365,14 @@ function ConditionRow({
             <option key={key} value={key}>{OPERATOR_LABELS[key]}</option>
           ))}
         </select>
-        <ValueEditor label={label} leaf={leaf} kind={kind} disabled={disabled} onLeaf={onLeaf} />
+        <ValueEditor label={label} leaf={leaf} kind={kind} hint={hint} disabled={disabled} onLeaf={onLeaf} />
         {showsTypeMenu && (
           <select
             aria-label={`${label} value type`}
             className="studio-input"
             disabled={disabled}
-            value={valueTypeOf(leaf)}
-            onChange={event => onLeaf(withValueType(leaf, event.target.value as ValueType))}
+            value={valueTypeForKind(leaf, kind, hint)}
+            onChange={event => onLeaf(withValueType(leaf, event.target.value as ValueType), event.target.value as ValueType)}
           >
             {typeOptions.map(type => (
               <option key={type} value={type}>{VALUE_TYPE_LABELS[type]}</option>
@@ -478,7 +486,9 @@ export function ConditionBuilder({
 
   const selectMode = (next: ConditionMode) => setStored(afterModeSwitch(state, next, value));
 
+  const jsonError = conditionJsonView(value, activeDraft, place).error;
   const previewable = mode !== 'formula'
+    && jsonError === ''
     && previewContext !== undefined
     && value !== undefined
     && !isFormulaCondition(value)
@@ -488,11 +498,12 @@ export function ConditionBuilder({
     [previewable, value, previewContext, wasmKernel],
   );
 
-  const commit = (next: unknown, entry?: CodeInputDraftEntry) => {
+  const commit = (next: unknown, entry?: CodeInputDraftEntry, set?: { index: number; type: ValueType }) => {
     const formatted = formatFilterLiteral(next, place === 'trigger');
-    const error = classifyCondition(next).kind === 'builder' ? conditionLocalError(next, fields) : '';
+    const hints: TypeHints = entry ? {} : remapTypeHints(value, next, state.hints, set);
+    const error = classifyCondition(next).kind === 'builder' ? conditionLocalError(next, fields, hints) : '';
     const settled = entry ?? { raw: formatted, syncedFrom: formatted, error };
-    setStored(afterCommit(state, next, settled));
+    setStored(afterCommit(state, next, settled, hints));
     onDraftChange?.(settled);
     onChange(next);
   };
@@ -503,17 +514,21 @@ export function ConditionBuilder({
     commit(next);
   };
 
-  const renderLeaf = (leaf: ConditionNode, path: NodePath, root: ConditionNode, rowLabel: string) => (
+  const renderLeaf = (leaf: ConditionNode, path: NodePath, root: ConditionNode, rowLabel: string) => {
+    const index = leafIndexBefore(root, path);
+    return (
     <ConditionRow
       key={path.join('.')}
       label={rowLabel}
       leaf={leaf}
       fields={fields}
+      hint={state.hints[index]}
       disabled={disabled}
-      onLeaf={next => commit(isBuilderLeaf(root) ? next : updateNodeAt(root, path, next))}
+      onLeaf={(next, type) => commit(isBuilderLeaf(root) ? next : updateNodeAt(root, path, next), undefined, type ? { index, type } : undefined)}
       onRemove={() => removeFrom(root, path)}
     />
-  );
+    );
+  };
 
   const renderBody = (): ReactNode => {
     if (kindOfValue.kind === 'empty') {
@@ -609,14 +624,16 @@ export function ConditionBuilder({
               </div>
               {(child.children as ConditionNode[]).map((leaf, leafIndex) => {
                 const leafPath: NodePath = [index, leafIndex];
+                const flatIndex = leafIndexBefore(root, leafPath);
                 return (
                   <ConditionRow
                     key={leafPath.join('.')}
                     label={conditionRowLabel(label, index + 1, leafIndex + 1)}
                     leaf={leaf}
                     fields={fields}
+                    hint={state.hints[flatIndex]}
                     disabled={disabled}
-                    onLeaf={next => commit(updateNodeAt(root, leafPath, next))}
+                    onLeaf={(next, type) => commit(updateNodeAt(root, leafPath, next), undefined, type ? { index: flatIndex, type } : undefined)}
                     onRemove={() => removeFrom(root, leafPath)}
                   />
                 );

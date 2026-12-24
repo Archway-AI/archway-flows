@@ -32,6 +32,7 @@ import {
   hasIncompleteLeaf,
   initialBuilderState,
   isEmptyNumberLeaf,
+  remapTypeHints,
   isFieldPick,
   leafIndexBefore,
   pathEditResult,
@@ -240,7 +241,7 @@ describe('operators', () => {
 
   it('keeps values typed when the operator changes between numeric and text families', () => {
     expect(withOperator(leaf('a', 5), 'gte', 'unknown')).toEqual({ op: 'gte', path: 'a', value: 5 });
-    expect(withOperator(leaf('a', 'x'), 'gt', 'unknown')).toEqual({ op: 'gt', path: 'a', value: 0 });
+    expect(withOperator(leaf('a', 'x'), 'gt', 'unknown')).toEqual({ op: 'gt', path: 'a', value: '' });
     expect(withOperator(leaf('a', 'x'), 'in', 'text')).toEqual({ op: 'in', path: 'a', values: ['x'] });
     expect(withPath(leaf('a', true), 'b', 'list')).toEqual({ op: 'contains', path: 'b', value: '' });
   });
@@ -999,6 +1000,112 @@ describe('review fixes: layout', () => {
     const body = rule.slice(0, rule.indexOf('}'));
     expect(body).toContain('width: auto');
     expect(body).not.toContain('100%');
+  });
+});
+
+describe('review fixes: choice, null, undo and formula-draft edge cases', () => {
+  const numberField = [{ path: 'n', label: 'N', kind: 'number' as const }];
+  const flowOf = (trigger: Record<string, unknown>, nodes: Array<Record<string, unknown>>) => ({
+    trigger: { id: 'start', type: 'webhook', ...trigger },
+    nodes: nodes.map(node => ({ id: String(node.id), type: String(node.type), ...node })),
+  });
+  const lonely = { op: 'in', path: 'a', values: [''] };
+
+  it('P1-1 keeps a lone empty choice row in the builder, incomplete and blocking Save', () => {
+    const switched = withOperator({ op: 'eq', path: 'a', value: '' }, 'in', 'unknown');
+    expect(switched).toEqual(lonely);
+    expect(classifyCondition(switched)).toEqual({ kind: 'builder', shape: 'leaf' });
+    expect(classifyCondition({ op: 'not_in', path: 'a', values: [''] }).kind).toBe('builder');
+    expect(conditionLocalError(switched, [])).toBe('Add at least one choice.');
+    expect(hasIncompleteLeaf(switched)).toBe(true);
+    expect(classifyCondition({ op: 'in', path: 'a', values: ['a', ''] }).kind).toBe('fallback');
+    expect(classifyCondition({ op: 'in', path: 'a', values: ['a\nb'] }).kind).toBe('fallback');
+    expect(classifyCondition({ op: 'in', path: 'a', values: [] }).kind).toBe('fallback');
+    const html = markup({ place: 'branch', value: switched });
+    expect(html).toContain('Add at least one choice.');
+    expect(html).not.toContain('more detail than this view can show');
+  });
+
+  it('P1-2 keeps an explicitly chosen Number type on an unknown field when the box is cleared', () => {
+    const cleared = { op: 'eq', path: 'u', value: '' };
+    expect(valueWidgetFor(cleared, 'unknown')).toBe('text');
+    expect(valueWidgetFor(cleared, 'unknown', 'number')).toBe('number');
+    expect(conditionLocalError(cleared, [], { 0: 'number' })).toBe('Enter a number.');
+    expect(conditionLocalError(cleared, [])).toBe('');
+    expect(choiceTypeFor({ op: 'in', path: 'u', values: [''] }, 'unknown', 'number')).toBe('number');
+    expect(valueWidgetFor({ op: 'eq', path: 'u', value: 'abc' }, 'unknown', 'number')).toBe('text');
+    const row = { op: 'and', children: [leaf('a'), cleared] };
+    expect(conditionLocalError(row, [], { 1: 'number' })).toBe('Enter a number.');
+    const remapped = remapTypeHints(row, { op: 'and', children: [row.children[1]] }, { 1: 'number' });
+    expect(remapped).toEqual({ 0: 'number' });
+    const edited = { op: 'and', children: [row.children[0], { ...cleared }] };
+    expect(remapTypeHints(row, edited, { 1: 'number' })).toEqual({ 1: 'number' });
+    expect(remapTypeHints(row, edited, {}, { index: 1, type: 'number' })).toEqual({ 1: 'number' });
+  });
+
+  it('P1-3 blocks Save from the stored incomplete rows even when local drafts are cleared', () => {
+    const blocked = (flow: ReturnType<typeof flowOf>) => Object.values(derivePendingFilterDraftErrors(flow, {}));
+    expect(blocked(flowOf({ filter: leaf('') }, []))).toEqual(['Choose a field']);
+    expect(blocked(flowOf({}, [{ id: 'b', type: 'branch', condition: { op: 'and', children: [leaf('a'), { op: 'gt', path: 'n', value: '' }] } }]))).toEqual(['Enter a number.']);
+    expect(blocked(flowOf({}, [{ id: 'h', type: 'hold_until', eventName: 'x', filter: lonely }]))).toEqual(['Add at least one choice.']);
+    expect(blocked(flowOf({}, [{ id: 's', type: 'switch', cases: [{ port: 'a', condition: leaf('x') }, { port: 'b', condition: lonely }] }]))).toEqual(['Add at least one choice.']);
+    expect(blocked(flowOf({ filter: leaf('a') }, [{ id: 'b', type: 'branch', condition: leaf('a') }]))).toEqual([]);
+    expect(blocked(flowOf({}, [{ id: 'b', type: 'branch', condition: { $expr: 'true' } }]))).toEqual([]);
+  });
+
+  it('P1-4 still blocks Save for invalid JSON typed over a stored formula', () => {
+    const formula = { $expr: 'trigger.a == 1' };
+    const formatted = JSON.stringify(formula, null, 2);
+    const entry = applyConditionJsonEdit('{bad', formatted, 'branch').entry;
+    const flow = flowOf({}, [{ id: 'b', type: 'branch', condition: formula }]);
+    expect(derivePendingFilterDraftErrors(flow, {})).toEqual({});
+    expect(derivePendingFilterDraftErrors(flow, { b: entry }).b).toBeTruthy();
+  });
+
+  it('P2-5 treats null as valid on a Number field and shows Nothing (null) on a Yes or no field', () => {
+    expect(conditionLocalError({ op: 'eq', path: 'n', value: null }, numberField)).toBe('');
+    expect(conditionLocalError({ op: 'neq', path: 'n', value: null }, numberField)).toBe('');
+    expect(conditionLocalError({ op: 'gt', path: 'n', value: null }, numberField)).toBe('Enter a number.');
+    const numberHtml = markup({ place: 'branch', value: { op: 'eq', path: 'n', value: null }, fields: numberField });
+    expect(numberHtml).not.toContain('Enter a number.');
+    expect(numberHtml).toContain('Nothing (null)');
+    const flag = [{ path: 'f', label: 'F', kind: 'boolean' as const }];
+    const flagHtml = markup({ place: 'branch', value: { op: 'eq', path: 'f', value: null }, fields: flag });
+    expect(flagHtml).toContain('Nothing (null)');
+    expect(flagHtml).not.toContain('<option value="true" selected');
+    expect(markup({ place: 'branch', value: { op: 'eq', path: 'f', value: true }, fields: flag })).not.toContain('Nothing (null)');
+  });
+
+  it('P2-6 never fabricates zero when moving between operators or fields', () => {
+    expect(withOperator({ op: 'eq', path: 'n', value: '' }, 'gt', 'number')).toEqual({ op: 'gt', path: 'n', value: '' });
+    expect(withOperator({ op: 'exists', path: 'n', value: true }, 'gt', 'number')).toEqual({ op: 'gt', path: 'n', value: '' });
+    expect(withOperator({ op: 'eq', path: 'n', value: '' }, 'in', 'number')).toEqual({ op: 'in', path: 'n', values: [''] });
+    expect(withPath({ op: 'in', path: 'a', values: ['abc'] }, 'n', 'number')).toEqual({ op: 'in', path: 'n', values: [''] });
+    expect(withPath({ op: 'in', path: 'a', values: ['abc', '2'] }, 'n', 'number')).toEqual({ op: 'in', path: 'n', values: [''] });
+    expect(withPath({ op: 'in', path: 'a', values: ['1', '2'] }, 'n', 'number')).toEqual({ op: 'in', path: 'n', values: [1, 2] });
+    expect(conditionLocalError(withPath({ op: 'in', path: 'a', values: ['abc'] }, 'n', 'number'), numberField)).toBe('Add at least one choice.');
+  });
+
+  it('P2-7 reports non-numeric or emptied choice lists instead of dropping lines', () => {
+    expect(parseChoices('abc\n2', 'number')).toMatchObject({ values: [2], invalid: true });
+    expect(parseChoices('', 'text').values).toEqual([]);
+    const html = markup({ place: 'branch', value: { op: 'in', path: 'n', values: [''] }, fields: numberField });
+    expect(html).toContain('Add at least one choice.');
+    const source = readFileSync(fileURLToPath(new URL('../../components/ConditionBuilder.tsx', import.meta.url)), 'utf8');
+    expect(source).toContain("result.invalid || result.values.length === 0 ? [''] : result.values");
+    expect(conditionLocalError({ op: 'in', path: 'n', values: [''] }, numberField)).toBe('Add at least one choice.');
+  });
+
+  it('P2-8 hides the live test preview while the JSON draft is broken', () => {
+    const value = leaf('a', 'x');
+    const context = { a: 'x' };
+    expect(markup({ place: 'branch', value, previewContext: context })).toContain('True for the test data');
+    const formatted = JSON.stringify(value, null, 2);
+    const entry = applyConditionJsonEdit('{bad', formatted, 'branch').entry;
+    const broken = markup({ place: 'branch', value, previewContext: context, draft: entry, initialMode: 'json' });
+    expect(broken).not.toContain('True for the test data');
+    expect(broken).not.toContain('False for the test data');
+    expect(markup({ place: 'branch', value: lonely, previewContext: context })).not.toContain('for the test data');
   });
 });
 
