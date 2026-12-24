@@ -967,7 +967,7 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
     slug: 'ops-assistant-chat-triage',
     title: 'Look up an order from a chat message',
     category: 'commerce',
-    description: 'When someone asks about an order in the chat, look it up in Shopify and answer there.',
+    description: 'When a chat message comes with an order ID from your site, look up that order in Shopify and reply with its shipping status. It does not read an ID typed into the message.',
     connectors: ['shopify'],
     definition: {
       schema: 'archway.flows.definition.v1',
@@ -978,7 +978,7 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
         id: 'ops_chat',
         type: 'chat',
         authMode: 'public_signed',
-        welcomeMessage: 'Share an order ID to inspect fulfillment status.',
+        welcomeMessage: 'I can tell you the shipping status of the order this chat was opened for.',
         maxMessageBytes: 4096,
       },
       nodes: [

@@ -2,7 +2,7 @@
   "schema": "archway.flows.definition.v1",
   "slug": "helpdesk-vip-ai-triage",
   "title": "Sort new VIP support tickets",
-  "description": "When a VIP customer opens a ticket, an AI assistant reads their ticket history and judges how urgent it is. The ticket gets a note and a tag, and moves to the VIP queue.",
+  "description": "When a VIP customer opens a ticket, an AI assistant judges how urgent it is from its priority and how many tickets the customer has open. The ticket gets a note and a tag, and moves to the VIP queue.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },

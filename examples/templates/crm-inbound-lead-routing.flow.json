@@ -2,7 +2,7 @@
   "schema": "archway.flows.definition.v1",
   "slug": "crm-inbound-lead-routing",
   "title": "Route new sales inquiries to a rep",
-  "description": "Match an incoming sales inquiry to an existing account or territory, assign an owner in CRM, and notify the sales channel in Slack.",
+  "description": "Match an incoming sales inquiry to an existing account or territory, assign an owner in CRM, and notify the sales channel in Slack. Set your form's signing secret first.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },

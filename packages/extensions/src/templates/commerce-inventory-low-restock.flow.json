@@ -2,7 +2,7 @@
   "schema": "archway.flows.definition.v1",
   "slug": "commerce-inventory-low-restock",
   "title": "Send a low-stock restock alert",
-  "description": "When stock falls below your reorder point, check active locations and send the item, count, and location to your restock tool.",
+  "description": "When stock falls below your reorder point, check that at least one location is active, then send the item, count, and location to your restock tool. Set your restock tool's address and key first.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },

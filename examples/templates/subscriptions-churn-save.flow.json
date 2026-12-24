@@ -2,7 +2,7 @@
   "schema": "archway.flows.definition.v1",
   "slug": "subscriptions-churn-save",
   "title": "Review a retention offer after cancellation",
-  "description": "For cancelled subscriptions worth $100 or more, ask for approval of a 15% discount, capped at $15. Apply the approved offer and tag the Help Desk ticket.",
+  "description": "For cancelled subscriptions worth $100 or more, ask for approval of a $15 discount. Apply the approved offer and tag the Help Desk ticket.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },
