@@ -756,8 +756,13 @@ test('the high-intent handoff waits only for an event whose consent person key i
     const guardCode = guard.code;
     const pinnedFunnel = definition.pinData?.refresh_funnel as Record<string, unknown>;
     const pinnedProfile = definition.pinData?.refresh_marketing_profile as Record<string, unknown>;
+    const { validate_identity: _pinnedIdentity, ...basePins } = definition.pinData ?? {};
     const stepsFor = async (event: Record<string, unknown>) => {
-      const output = new Function('input', guardCode)({ event }) as { valid: boolean; customer_id: string };
+      const probe = await simulateFlowDryRun({ ...definition, pinData: basePins }, { pinData: { [definition.trigger.id]: event } });
+      assert.ok(probe.ok, probe.error);
+      const stub = probe.steps.find(step => step.nodeId === 'validate_identity')?.output as { args?: unknown } | undefined;
+      assert.ok(stub && stub.args);
+      const output = new Function('input', guardCode)(stub.args) as { valid: boolean; customer_id: string };
       const run = await simulateFlowDryRun(definition, {
         pinData: {
           [definition.trigger.id]: event,

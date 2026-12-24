@@ -2,7 +2,7 @@
   "schema": "archway.flows.definition.v1",
   "slug": "estate-vip-churn-rescue",
   "title": "Rescue a VIP subscriber who asks to cancel",
-  "description": "When a subscriber asks to cancel, refresh the contract and CRM account. Same-event repeats deduplicate at the trigger via the event id. If the refreshed contract matches the event with valid required fields, no offer already applied for that request, and the subscriber is VIP, strategic or worth at least 250,000 cents, open an urgent Helpdesk ticket, create a CRM owner task and pause promotions with contract and request keys. Compute an offer up to 15% at the largest whole percent within 1,500 cents and route it through a standard Action Ledger approval. When approved, call subscriptions_apply_retention_offer_if_unchanged with all six contract preconditions so Connect enforces once-per-request execution and seals every approved action. Tag the ticket discounted only on confirmed success with null conflict_reason and a valid contract_revision, exit cleanly if already applied for that request, and otherwise tag it not applied.",
+  "description": "When a subscriber asks to cancel, refresh the contract and CRM account. Same-event repeats deduplicate at the trigger via the event id. If the refreshed contract matches the event with valid CAS fields and RFC 3339 next_billing_at when present, no offer already applied for that request, and VIP, strategic or 250,000-cent LTV status, open a Helpdesk ticket, create a CRM owner task and pause promotions with contract and request keys. Compute an offer up to 15% within 1,500 cents and request Action Ledger approval. When approved, call subscriptions_apply_retention_offer_if_unchanged with all six preconditions. Tag discounted only on confirmed success, exit cleanly if already applied, tag not applied only on confirmed conflicts, and leave indeterminate outcomes untagged. On rejection or expiry, recheck the contract first and post a declined note only when confirmed not applied.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },
@@ -94,7 +94,7 @@
       "type": "code",
       "language": "javascript",
       "sideEffects": "none",
-      "code": "const c = input.contract;\nconst ok = c !== null && typeof c === 'object' && !Array.isArray(c);\nconst nonEmpty = (v) => typeof v === 'string' && v.trim().length > 0;\nconst hasPriorField = ok && Object.prototype.hasOwnProperty.call(c, 'retention_offer_applied_for_request_id');\nconst prior = ok ? c.retention_offer_applied_for_request_id : undefined;\nconst priorValid = hasPriorField && (prior === null || (nonEmpty(prior) && prior !== c.active_cancellation_request_id));\nconst hasNextBilling = ok && Object.prototype.hasOwnProperty.call(c, 'next_billing_at');\nconst nextBillingValid = !hasNextBilling || c.next_billing_at === null || nonEmpty(c.next_billing_at);\nconst casValid = ok && nonEmpty(c.contract_id) && nonEmpty(c.customer_id) && nonEmpty(c.active_cancellation_request_id) && nonEmpty(c.contract_revision) && Number.isSafeInteger(c.amount_cents) && c.amount_cents >= 0 && typeof c.currency === 'string' && c.currency.length === 3 && c.currency.trim().length === 3 && typeof c.cancellation_reason_code === 'string' && nextBillingValid;\nconst valid = ok && c.status === 'active' && c.cancellation_requested === true && priorValid && casValid;\nreturn { valid };",
+      "code": "const c = input.contract;\nconst ok = c !== null && typeof c === 'object' && !Array.isArray(c);\nconst nonEmpty = (v) => typeof v === 'string' && v.trim().length > 0;\nconst isRfc3339 = (v) => {\n  if (typeof v !== 'string') return false;\n  const m = /^(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):(\\d{2}):(\\d{2})(?:\\.\\d{1,9})?(?:Z|[+-](\\d{2}):(\\d{2}))$/.exec(v);\n  if (!m) return false;\n  const year = Number(m[1]);\n  const month = Number(m[2]);\n  const day = Number(m[3]);\n  const hour = Number(m[4]);\n  const minute = Number(m[5]);\n  const second = Number(m[6]);\n  if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return false;\n  if (m[7] !== undefined && (Number(m[7]) > 23 || Number(m[8]) > 59)) return false;\n  const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;\n  const maxDay = [0, 31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month];\n  return day >= 1 && day <= maxDay;\n};\nconst hasPriorField = ok && Object.prototype.hasOwnProperty.call(c, 'retention_offer_applied_for_request_id');\nconst prior = ok ? c.retention_offer_applied_for_request_id : undefined;\nconst priorValid = hasPriorField && (prior === null || (nonEmpty(prior) && prior !== c.active_cancellation_request_id));\nconst hasNextBilling = ok && Object.prototype.hasOwnProperty.call(c, 'next_billing_at');\nconst nextBillingValid = !hasNextBilling || c.next_billing_at === null || isRfc3339(c.next_billing_at);\nconst casValid = ok && nonEmpty(c.contract_id) && nonEmpty(c.customer_id) && nonEmpty(c.active_cancellation_request_id) && nonEmpty(c.contract_revision) && Number.isSafeInteger(c.amount_cents) && c.amount_cents >= 0 && typeof c.currency === 'string' && c.currency.length === 3 && c.currency.trim().length === 3 && typeof c.cancellation_reason_code === 'string' && nextBillingValid;\nconst valid = ok && c.status === 'active' && c.cancellation_requested === true && priorValid && casValid;\nreturn { valid };",
       "input": {
         "contract": {
           "$expr": "steps.refresh_subscription.output"
@@ -434,7 +434,7 @@
       "type": "code",
       "language": "javascript",
       "sideEffects": "none",
-      "code": "const res = input.result;\nconst okObj = res !== null && typeof res === 'object' && !Array.isArray(res);\nconst expectedContract = typeof input.expected_contract_id === 'string' && input.expected_contract_id.trim().length > 0 ? input.expected_contract_id : '';\nconst expectedRequest = typeof input.expected_cancellation_request_id === 'string' && input.expected_cancellation_request_id.trim().length > 0 ? input.expected_cancellation_request_id : '';\nconst hasConflictField = okObj && Object.prototype.hasOwnProperty.call(res, 'conflict_reason');\nconst hasValidRevision = okObj && typeof res.contract_revision === 'string' && res.contract_revision.trim().length > 0;\nconst matchesTarget = okObj && expectedContract !== '' && expectedRequest !== '' && res.contract_id === expectedContract && res.cancellation_request_id === expectedRequest;\nconst applied = matchesTarget && hasConflictField && res.conflict_reason === null && res.applied === true && hasValidRevision;\nconst already_applied = matchesTarget && hasConflictField && res.applied === false && res.conflict_reason === 'offer_already_applied_for_request' && hasValidRevision;\nconst outcome = applied ? 'applied' : already_applied ? 'already_applied' : 'stale';\nreturn { outcome, applied, already_applied };",
+      "code": "const res = input.result;\nconst okObj = res !== null && typeof res === 'object' && !Array.isArray(res);\nconst nonEmpty = (v) => typeof v === 'string' && v.trim().length > 0;\nconst expectedContract = nonEmpty(input.expected_contract_id) ? input.expected_contract_id : '';\nconst expectedRequest = nonEmpty(input.expected_cancellation_request_id) ? input.expected_cancellation_request_id : '';\nconst hasConflictField = okObj && Object.prototype.hasOwnProperty.call(res, 'conflict_reason');\nconst hasValidRevision = okObj && nonEmpty(res.contract_revision);\nconst matchesTarget = okObj && expectedContract !== '' && expectedRequest !== '' && res.contract_id === expectedContract && res.cancellation_request_id === expectedRequest;\nconst confirmedConflictReasons = ['revision_mismatch', 'terms_changed', 'cancellation_inactive'];\nconst applied = matchesTarget && hasConflictField && res.conflict_reason === null && res.applied === true && hasValidRevision;\nconst already_applied = matchesTarget && hasConflictField && res.applied === false && res.conflict_reason === 'offer_already_applied_for_request' && hasValidRevision;\nconst confirmed_conflict = matchesTarget && hasConflictField && res.applied === false && confirmedConflictReasons.includes(res.conflict_reason) && hasValidRevision;\nconst outcome = applied ? 'applied' : already_applied ? 'already_applied' : confirmed_conflict ? 'confirmed_conflict' : 'indeterminate';\nreturn { outcome, applied, already_applied, confirmed_conflict };",
       "input": {
         "result": {
           "$expr": "steps.apply_retention_offer.output"
@@ -448,58 +448,148 @@
       }
     },
     {
-      "id": "offer_was_applied",
-      "type": "branch",
-      "condition": {
-        "op": "and",
-        "children": [
-          {
-            "op": "eq",
-            "path": "steps.verify_applied_outcome.output.applied",
-            "value": true
-          },
-          {
-            "op": "eq",
-            "path": "steps.apply_retention_offer.output.applied",
-            "value": true
-          },
-          {
-            "op": "eq",
-            "path": "steps.apply_retention_offer.output.conflict_reason",
-            "value": null
+      "id": "route_applied_outcome",
+      "type": "switch",
+      "cases": [
+        {
+          "port": "applied",
+          "condition": {
+            "op": "and",
+            "children": [
+              {
+                "op": "eq",
+                "path": "steps.verify_applied_outcome.output.outcome",
+                "value": "applied"
+              },
+              {
+                "op": "eq",
+                "path": "steps.apply_retention_offer.output.applied",
+                "value": true
+              },
+              {
+                "op": "eq",
+                "path": "steps.apply_retention_offer.output.conflict_reason",
+                "value": null
+              }
+            ]
           }
-        ]
+        },
+        {
+          "port": "already_applied",
+          "condition": {
+            "op": "and",
+            "children": [
+              {
+                "op": "eq",
+                "path": "steps.verify_applied_outcome.output.outcome",
+                "value": "already_applied"
+              },
+              {
+                "op": "eq",
+                "path": "steps.apply_retention_offer.output.applied",
+                "value": false
+              },
+              {
+                "op": "eq",
+                "path": "steps.apply_retention_offer.output.conflict_reason",
+                "value": "offer_already_applied_for_request"
+              }
+            ]
+          }
+        },
+        {
+          "port": "confirmed_conflict",
+          "condition": {
+            "op": "and",
+            "children": [
+              {
+                "op": "eq",
+                "path": "steps.verify_applied_outcome.output.outcome",
+                "value": "confirmed_conflict"
+              },
+              {
+                "op": "eq",
+                "path": "steps.apply_retention_offer.output.applied",
+                "value": false
+              },
+              {
+                "op": "in",
+                "path": "steps.apply_retention_offer.output.conflict_reason",
+                "values": [
+                  "revision_mismatch",
+                  "terms_changed",
+                  "cancellation_inactive"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "recheck_before_declined",
+      "type": "refresh_entity",
+      "tool": "subscriptions_get_contract_health",
+      "schemaHash": "sha256:260171bf148e5e110a61eed33b2a55d5a0b2faab8310a8d68240500b84ddfaeb",
+      "sideEffects": "none",
+      "args": {
+        "contract_id": {
+          "$expr": "steps.refresh_subscription.output.contract_id"
+        }
       }
     },
     {
-      "id": "offer_already_applied_elsewhere",
-      "type": "branch",
-      "condition": {
-        "op": "and",
-        "children": [
-          {
-            "op": "eq",
-            "path": "steps.verify_applied_outcome.output.already_applied",
-            "value": true
-          },
-          {
-            "op": "eq",
-            "path": "steps.apply_retention_offer.output.applied",
-            "value": false
-          },
-          {
-            "op": "eq",
-            "path": "steps.apply_retention_offer.output.conflict_reason",
-            "value": "offer_already_applied_for_request"
-          }
-        ]
+      "id": "offer_already_applied_before_decline",
+      "type": "code",
+      "language": "javascript",
+      "sideEffects": "none",
+      "code": "const c = input.contract;\nconst ok = c !== null && typeof c === 'object' && !Array.isArray(c);\nconst nonEmpty = (v) => typeof v === 'string' && v.trim().length > 0;\nconst expectedContract = nonEmpty(input.expected_contract_id) ? input.expected_contract_id : '';\nconst expectedRequest = nonEmpty(input.expected_cancellation_request_id) ? input.expected_cancellation_request_id : '';\nconst hasPriorField = ok && Object.prototype.hasOwnProperty.call(c, 'retention_offer_applied_for_request_id');\nconst matchesContract = ok && expectedContract !== '' && expectedRequest !== '' && c.contract_id === expectedContract;\nconst prior = hasPriorField ? c.retention_offer_applied_for_request_id : undefined;\nconst already_applied = matchesContract && hasPriorField && prior === expectedRequest;\nconst confirmed_not_applied = matchesContract && hasPriorField && (prior === null || (nonEmpty(prior) && prior !== expectedRequest));\nconst outcome = already_applied ? 'already_applied' : confirmed_not_applied ? 'not_applied' : 'indeterminate';\nreturn { outcome, already_applied, confirmed_not_applied };",
+      "input": {
+        "contract": {
+          "$expr": "steps.recheck_before_declined.output"
+        },
+        "expected_contract_id": {
+          "$expr": "steps.refresh_subscription.output.contract_id"
+        },
+        "expected_cancellation_request_id": {
+          "$expr": "steps.refresh_subscription.output.active_cancellation_request_id"
+        }
       }
+    },
+    {
+      "id": "route_decline_outcome",
+      "type": "switch",
+      "cases": [
+        {
+          "port": "not_applied",
+          "condition": {
+            "op": "eq",
+            "path": "steps.offer_already_applied_before_decline.output.outcome",
+            "value": "not_applied"
+          }
+        },
+        {
+          "port": "already_applied",
+          "condition": {
+            "op": "eq",
+            "path": "steps.offer_already_applied_before_decline.output.outcome",
+            "value": "already_applied"
+          }
+        }
+      ]
     },
     {
       "id": "offer_already_applied_for_request",
       "type": "transform",
       "output": {
         "reason": "offer-already-applied-for-request"
+      }
+    },
+    {
+      "id": "offer_outcome_indeterminate",
+      "type": "transform",
+      "output": {
+        "reason": "retention-offer-outcome-indeterminate"
       }
     },
     {
@@ -625,12 +715,37 @@
     {
       "from": "approve_retention",
       "port": "rejected",
-      "to": "note_offer_declined"
+      "to": "recheck_before_declined"
     },
     {
       "from": "approve_retention",
       "port": "expired",
+      "to": "recheck_before_declined"
+    },
+    {
+      "from": "recheck_before_declined",
+      "port": "out",
+      "to": "offer_already_applied_before_decline"
+    },
+    {
+      "from": "offer_already_applied_before_decline",
+      "port": "out",
+      "to": "route_decline_outcome"
+    },
+    {
+      "from": "route_decline_outcome",
+      "port": "not_applied",
       "to": "note_offer_declined"
+    },
+    {
+      "from": "route_decline_outcome",
+      "port": "already_applied",
+      "to": "offer_already_applied_for_request"
+    },
+    {
+      "from": "route_decline_outcome",
+      "port": "default",
+      "to": "offer_outcome_indeterminate"
     },
     {
       "from": "apply_retention_offer",
@@ -640,27 +755,27 @@
     {
       "from": "verify_applied_outcome",
       "port": "out",
-      "to": "offer_was_applied"
+      "to": "route_applied_outcome"
     },
     {
-      "from": "offer_was_applied",
-      "port": "true",
+      "from": "route_applied_outcome",
+      "port": "applied",
       "to": "tag_offer_applied"
     },
     {
-      "from": "offer_was_applied",
-      "port": "false",
-      "to": "offer_already_applied_elsewhere"
-    },
-    {
-      "from": "offer_already_applied_elsewhere",
-      "port": "true",
+      "from": "route_applied_outcome",
+      "port": "already_applied",
       "to": "offer_already_applied_for_request"
     },
     {
-      "from": "offer_already_applied_elsewhere",
-      "port": "false",
+      "from": "route_applied_outcome",
+      "port": "confirmed_conflict",
       "to": "tag_offer_stale"
+    },
+    {
+      "from": "route_applied_outcome",
+      "port": "default",
+      "to": "offer_outcome_indeterminate"
     }
   ],
   "pinData": {
@@ -739,7 +854,30 @@
     "verify_applied_outcome": {
       "outcome": "applied",
       "applied": true,
-      "already_applied": false
+      "already_applied": false,
+      "confirmed_conflict": false
+    },
+    "recheck_before_declined": {
+      "contract_id": "contract_456",
+      "customer_id": "customer_456",
+      "status": "active",
+      "cancellation_requested": true,
+      "active_cancellation_request_id": "cancel_req_456",
+      "retention_offer_applied_for_request_id": null,
+      "contract_revision": "rev_0007",
+      "cancellation_reason_code": "too_expensive",
+      "tier": "vip",
+      "lifetime_value_cents": 384000,
+      "amount_cents": 12000,
+      "currency": "USD",
+      "renewal_count": 32,
+      "next_billing_at": "2026-01-15T00:00:00Z",
+      "updated_at": "2026-01-01T12:05:00Z"
+    },
+    "offer_already_applied_before_decline": {
+      "outcome": "not_applied",
+      "already_applied": false,
+      "confirmed_not_applied": true
     }
   },
   "ui": {
@@ -808,29 +946,41 @@
         "x": 4800,
         "y": 200
       },
-      "offer_was_applied": {
+      "route_applied_outcome": {
         "x": 5120,
         "y": 200
       },
       "tag_offer_applied": {
         "x": 5440,
-        "y": 200
-      },
-      "offer_already_applied_elsewhere": {
-        "x": 5440,
-        "y": 400
+        "y": 120
       },
       "offer_already_applied_for_request": {
-        "x": 5760,
-        "y": 320
-      },
-      "note_offer_declined": {
-        "x": 4480,
-        "y": 400
+        "x": 5440,
+        "y": 280
       },
       "tag_offer_stale": {
-        "x": 5760,
-        "y": 480
+        "x": 5440,
+        "y": 440
+      },
+      "offer_outcome_indeterminate": {
+        "x": 5440,
+        "y": 600
+      },
+      "recheck_before_declined": {
+        "x": 4480,
+        "y": 440
+      },
+      "offer_already_applied_before_decline": {
+        "x": 4800,
+        "y": 440
+      },
+      "route_decline_outcome": {
+        "x": 5120,
+        "y": 440
+      },
+      "note_offer_declined": {
+        "x": 5440,
+        "y": 760
       }
     }
   }
