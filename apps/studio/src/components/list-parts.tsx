@@ -116,7 +116,9 @@ export function CopyButton({ label, value }: { label: string; value: string }) {
       className="studio-button"
       aria-label={label}
       onClick={() => {
-        navigator.clipboard.writeText(value).then(() => setState('copied'), () => setState('failed'));
+        // Over plain HTTP, except on localhost, the browser has no clipboard.
+        const copied = navigator.clipboard?.writeText(value) ?? Promise.reject(new Error('No clipboard'));
+        copied.then(() => setState('copied'), () => setState('failed'));
       }}
       onBlur={() => setState('idle')}
     >
