@@ -19,6 +19,7 @@ import {
   getFilterFieldKey,
   isCodeInputExpr,
   resolveCodeInputView,
+  switchCaseDraftKey,
   switchCodeInputMode,
   type CodeInputDraftEntry,
   type CodeInputModeCache,
@@ -56,7 +57,7 @@ import {
   buildPreviewContext,
   useBrowserWasmKernel,
 } from '../lib/wasm-preview';
-import { buildConditionFields, type ConditionPlace } from '../lib/condition-builder';
+import { buildConditionFields, buildHoldUntilFields, buildTriggerFilterFields, type ConditionPlace } from '../lib/condition-builder';
 import { handleTablistKeyDown } from '../lib/tabs';
 import { computeStepTestSignature, latestStepByNode, resolveStepTestView, resolveTestResultsView, runStepTest, type StepTestPlan } from '../lib/test-path';
 import { reportPinPersistence } from '../lib/pin-sync';
@@ -119,7 +120,7 @@ interface NodeInspectorProps {
   recentActivity?: { readonly windowDays: number; readonly summary: NodeAnalyticsSummary };
 }
 
-const TRIGGER_FILTER_TYPES: ReadonlySet<string> = new Set(['connections_event', 'webhook', 'poll', 'form', 'chat', 'email', 'mcp_tool']);
+const TRIGGER_FILTER_TYPES: ReadonlySet<string> = new Set(['connections_event', 'webhook', 'form', 'chat', 'poll']);
 
 export type InspectorTab = 'setup' | 'results';
 
@@ -328,12 +329,18 @@ export function NodeInspector({
     : node.type === 'branch' || node.type === 'switch' || node.type === 'hold_until'
       ? node.type
       : null;
-  const conditionFields = useMemo(
-    () => (conditionPlace ? buildConditionFields(expressionPaths, conditionPlace) : []),
-    [expressionPaths, conditionPlace],
-  );
+  const pinnedHoldEvent = node.type === 'hold_until' ? flow.pinData?.[node.id] : undefined;
+  const conditionFields = useMemo(() => {
+    if (conditionPlace === 'trigger') {
+      return buildTriggerFilterFields(flow, manifests, runSteps, connectTools, observedSchemas);
+    }
+    if (conditionPlace === 'hold_until') return buildHoldUntilFields(node, manifests, pinnedHoldEvent);
+    return conditionPlace ? buildConditionFields(expressionPaths, conditionPlace) : [];
+  }, [flow, node, manifests, runSteps, connectTools, observedSchemas, expressionPaths, conditionPlace, pinnedHoldEvent]);
   const conditionPreviewContext = useMemo(() => {
-    const hasTestData = Object.values(previewBundle.sources).some(source => source === 'pinned' || source === 'recorded');
+    const holdEventPinned = node.type === 'hold_until' && Object.hasOwn(flow.pinData ?? {}, node.id);
+    const hasTestData = holdEventPinned
+      || Object.values(previewBundle.sources).some(source => source === 'pinned' || source === 'recorded');
     if (!hasTestData) return undefined;
     if (isTrigger) return previewBundle.triggerPayload;
     if (node.type === 'hold_until') {
@@ -2095,6 +2102,8 @@ export function NodeInspector({
                   value={record[caseKey]}
                   disabled={disabled}
                   fields={conditionFields}
+                  draft={filterDrafts[switchCaseDraftKey(node.id, index)]}
+                  onDraftChange={entry => setFilterDrafts(current => ({ ...current, [switchCaseDraftKey(node.id, index)]: entry }))}
                   previewContext={conditionPreviewContext}
                   wasmKernel={wasmKernel}
                   expressionPaths={expressionPaths}

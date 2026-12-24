@@ -1,8 +1,8 @@
 'use client';
 
 import { Plus, X } from 'lucide-react';
-import { useId, useMemo, useState, type ReactNode } from 'react';
-import { resolveFilterDraftView, type CodeInputDraftEntry } from '../lib/code-input-draft';
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import { formatFilterLiteral, type CodeInputDraftEntry } from '../lib/code-input-draft';
 import {
   ADD_REFUSAL_NOTES,
   CONDITION_LEAD_INS,
@@ -11,30 +11,44 @@ import {
   EMPTY_FIELD_NOTE,
   INCOMPLETE_FIELD_MESSAGE,
   MODE_LABELS,
+  NUMBER_MESSAGE,
   OPERATOR_LABELS,
   VALUE_TYPE_LABELS,
   addCondition,
   addGroup,
   addRefusal,
+  afterCommit,
+  afterModeSwitch,
   applyConditionJsonEdit,
+  choiceTypeFor,
   choicesToText,
   classifyCondition,
+  clampChoicesText,
   clampPath,
+  conditionJsonView,
+  conditionLeaves,
   conditionLimitNotices,
-  conditionsToShow,
+  conditionLocalError,
+  conditionRowLabel,
+  currentBuilderState,
   describeCondition,
+  focusTargetAfterRemove,
   formulaToShow,
   hasIncompleteLeaf,
-  initialModeFor,
+  initialBuilderState,
   isBuilderLeaf,
+  isFieldPick,
+  isFormulaCondition,
   isIncompleteLeaf,
+  leafIndexBefore,
   modesFor,
   operatorChoicesFor,
   operatorKeyOf,
   parseChoices,
   parseNumberText,
-  rememberLeavingMode,
+  pathEditResult,
   removeAt,
+  replacementConditions,
   setCombinatorAt,
   showsEmptyFieldNote,
   showsIgnoreCapitals,
@@ -42,19 +56,20 @@ import {
   valueLimitFor,
   valueLimitNotice,
   valueTypeOf,
+  valueWidgetFor,
   withChoices,
   withIgnoreCapitals,
   withOperator,
   withPath,
   withScalarValue,
   withValueType,
+  type BuilderState,
   type Combinator,
   type ConditionField,
   type ConditionMode,
   type ConditionNode,
   type ConditionPlace,
   type FieldKind,
-  type ModeMemory,
   type NodePath,
   type OperatorKey,
   type ValueType,
@@ -93,11 +108,12 @@ function NumberInput({
   onCommit,
 }: {
   label: string;
-  value: number;
+  value: number | '';
   disabled?: boolean;
-  onCommit: (next: number) => void;
+  onCommit: (next: number | '') => void;
 }) {
-  const [text, update] = useDraftText(String(value));
+  const canonical = value === '' ? '' : String(value);
+  const [text, update] = useDraftText(canonical);
   const parsed = parseNumberText(text);
   return (
     <span className="studio-condition-value">
@@ -111,14 +127,15 @@ function NumberInput({
           const typed = event.target.value;
           const next = parseNumberText(typed);
           if (next === null) {
-            update(typed, String(value));
+            update(typed, '');
+            onCommit('');
             return;
           }
           update(typed, String(next));
           onCommit(next);
         }}
       />
-      {parsed === null && <span className="studio-help" role="alert">Enter a number.</span>}
+      {parsed === null && <span className="studio-help" role="alert">{NUMBER_MESSAGE}</span>}
     </span>
   );
 }
@@ -126,15 +143,16 @@ function NumberInput({
 function ChoicesInput({
   label,
   leaf,
+  type,
   disabled,
   onCommit,
 }: {
   label: string;
   leaf: ConditionNode;
+  type: ValueType;
   disabled?: boolean;
   onCommit: (values: Array<string | number>) => void;
 }) {
-  const type = valueTypeOf(leaf);
   const [text, update] = useDraftText(choicesToText(leaf.values));
   const parsed = parseChoices(text, type);
   return (
@@ -147,7 +165,7 @@ function ChoicesInput({
         spellCheck={false}
         value={text}
         onChange={event => {
-          const typed = event.target.value;
+          const typed = clampChoicesText(event.target.value);
           const result = parseChoices(typed, type);
           if (result.values.length === 0) {
             update(typed, choicesToText(leaf.values));
@@ -178,23 +196,30 @@ function ValueEditor({
   disabled?: boolean;
   onLeaf: (next: ConditionNode) => void;
 }) {
-  const op = String(leaf.op);
-  if (op === 'exists') return <span className="studio-condition-value" />;
-  if (op === 'in' || op === 'not_in') {
-    return <ChoicesInput label={`${label} choices`} leaf={leaf} disabled={disabled} onCommit={values => onLeaf(withChoices(leaf, values))} />;
-  }
-  const type = valueTypeOf(leaf);
-  if (op === 'gt' || op === 'gte' || op === 'lt' || op === 'lte' || type === 'number') {
+  const widget = valueWidgetFor(leaf, kind);
+  if (widget === 'none') return <span className="studio-condition-value" />;
+  if (widget === 'choices') {
     return (
-      <NumberInput
-        label={`${label} value`}
-        value={typeof leaf.value === 'number' ? leaf.value : 0}
+      <ChoicesInput
+        label={`${label} choices`}
+        leaf={leaf}
+        type={choiceTypeFor(leaf, kind)}
         disabled={disabled}
-        onCommit={next => onLeaf(withScalarValue(leaf, next))}
+        onCommit={values => onLeaf(withChoices(leaf, values))}
       />
     );
   }
-  if (type === 'boolean') {
+  if (widget === 'number') {
+    return (
+      <NumberInput
+        label={`${label} value`}
+        value={typeof leaf.value === 'number' ? leaf.value : ''}
+        disabled={disabled}
+        onCommit={next => onLeaf({ ...leaf, value: next })}
+      />
+    );
+  }
+  if (widget === 'boolean') {
     return (
       <span className="studio-condition-value">
         <select
@@ -210,7 +235,7 @@ function ValueEditor({
       </span>
     );
   }
-  const text = typeof leaf.value === 'string' ? leaf.value : '';
+  const text = typeof leaf.value === 'string' ? leaf.value : leaf.value === null || leaf.value === undefined ? '' : String(leaf.value);
   const notice = valueLimitNotice(leaf, text);
   return (
     <span className="studio-condition-value">
@@ -230,6 +255,64 @@ function ValueEditor({
   );
 }
 
+function PathInput({
+  label,
+  leaf,
+  fields,
+  disabled,
+  onLeaf,
+}: {
+  label: string;
+  leaf: ConditionNode;
+  fields: readonly ConditionField[];
+  disabled?: boolean;
+  onLeaf: (next: ConditionNode) => void;
+}) {
+  const listId = useId();
+  const edited = useRef(false);
+  const path = String(leaf.path ?? '');
+  const [notice, setNotice] = useState<{ text: string | null; synced: string }>({ text: null, synced: path });
+  const shown = notice.synced === path ? notice.text : null;
+  const kindOf = (candidate: string): FieldKind => fields.find(field => field.path === candidate)?.kind ?? 'unknown';
+  return (
+    <span className="studio-condition-value">
+      <input
+        aria-label={`${label} field`}
+        className="studio-input mono"
+        data-condition-field
+        disabled={disabled}
+        list={fields.length > 0 ? listId : undefined}
+        maxLength={CONDITION_LIMITS.pathLength}
+        placeholder="Choose a field"
+        spellCheck={false}
+        value={path}
+        onChange={event => {
+          const clamped = clampPath(event.target.value);
+          const inputType = (event.nativeEvent as { inputType?: string }).inputType;
+          const picked = isFieldPick(inputType);
+          edited.current = !picked;
+          setNotice({ text: clamped.notice, synced: clamped.path });
+          onLeaf(pathEditResult(leaf, clamped.path, kindOf(clamped.path), picked));
+        }}
+        onBlur={() => {
+          if (!edited.current) return;
+          edited.current = false;
+          const next = withPath(leaf, path, kindOf(path));
+          if (JSON.stringify(next) !== JSON.stringify(leaf)) onLeaf(next);
+        }}
+      />
+      {fields.length > 0 && (
+        <datalist id={listId}>
+          {fields.map(field => (
+            <option key={field.path} value={field.path}>{field.label}</option>
+          ))}
+        </datalist>
+      )}
+      {shown && <span className="studio-help" role="status">{shown}</span>}
+    </span>
+  );
+}
+
 function ConditionRow({
   label,
   leaf,
@@ -245,7 +328,6 @@ function ConditionRow({
   onLeaf: (next: ConditionNode) => void;
   onRemove: () => void;
 }) {
-  const listId = useId();
   const path = String(leaf.path ?? '');
   const known = fields.find(field => field.path === path);
   const kind: FieldKind = known?.kind ?? 'unknown';
@@ -254,38 +336,15 @@ function ConditionRow({
   const op = String(leaf.op);
   const showsTypeMenu = kind === 'unknown' && (op === 'eq' || op === 'neq' || op === 'in' || op === 'not_in');
   const typeOptions: readonly ValueType[] = op === 'in' || op === 'not_in' ? ['text', 'number'] : ['text', 'number', 'boolean'];
-  const pathNotice = clampPath(path).notice;
   return (
     <div className="studio-condition-box" data-condition-leaf>
       <div className="studio-condition-field-row">
-        <input
-          aria-label={`${label} field`}
-          className="studio-input mono"
-          disabled={disabled}
-          list={fields.length > 0 ? listId : undefined}
-          maxLength={CONDITION_LIMITS.pathLength}
-          placeholder="Choose a field"
-          spellCheck={false}
-          value={path}
-          onChange={event => {
-            const { path: nextPath } = clampPath(event.target.value);
-            const nextKind = fields.find(field => field.path === nextPath)?.kind ?? 'unknown';
-            onLeaf(withPath(leaf, nextPath, nextKind));
-          }}
-        />
-        {fields.length > 0 && (
-          <datalist id={listId}>
-            {fields.map(field => (
-              <option key={field.path} value={field.path}>{field.label}</option>
-            ))}
-          </datalist>
-        )}
+        <PathInput label={label} leaf={leaf} fields={fields} disabled={disabled} onLeaf={onLeaf} />
         <button type="button" className="studio-icon-button" aria-label={`Remove ${label}`} disabled={disabled} onClick={onRemove}>
           <X size={14} aria-hidden="true" />
         </button>
       </div>
       {isIncompleteLeaf(leaf) && <p className="studio-help" role="alert">{INCOMPLETE_FIELD_MESSAGE}</p>}
-      {!isIncompleteLeaf(leaf) && pathNotice && <p className="studio-help" role="status">{pathNotice}</p>}
       <div className={`studio-condition-value-row${showsTypeMenu ? ' has-type' : ''}`}>
         <select
           aria-label={`${label} operator`}
@@ -313,7 +372,7 @@ function ConditionRow({
           </select>
         )}
       </div>
-      {showsIgnoreCapitals(leaf, kind) && (
+      {showsIgnoreCapitals(leaf) && (
         <label className="studio-checkbox-row">
           <input
             type="checkbox"
@@ -398,36 +457,61 @@ export function ConditionBuilder({
   allowedIds = [],
   initialMode,
 }: ConditionBuilderProps) {
-  const [mode, setMode] = useState<ConditionMode>(initialMode ?? initialModeFor(place, value));
-  const [memory, setMemory] = useState<ModeMemory>({});
-  const [localDraft, setLocalDraft] = useState<CodeInputDraftEntry | undefined>(undefined);
-  const activeDraft = draft ?? localDraft;
+  const [stored, setStored] = useState<BuilderState>(() => initialBuilderState(place, value, initialMode));
+  const state = currentBuilderState(stored, place, value);
+  const { mode, memory } = state;
+  const rootRef = useRef<HTMLDivElement>(null);
+  const pendingFocus = useRef<number | 'add' | null>(null);
+  const activeDraft = memory.json ?? draft;
   const leadIn = CONDITION_LEAD_INS[place];
-  const shown = mode === 'conditions' ? conditionsToShow(value, memory) : value;
-  const kindOfValue = classifyCondition(shown);
+  const kindOfValue = classifyCondition(value);
 
-  const selectMode = (next: ConditionMode) => {
-    if (next === mode) return;
-    setMemory(rememberLeavingMode(memory, mode, value));
-    setMode(next);
+  useEffect(() => {
+    const target = pendingFocus.current;
+    if (target === null) return;
+    pendingFocus.current = null;
+    const container = rootRef.current;
+    if (!container) return;
+    if (target === 'add') container.querySelector<HTMLElement>('[data-condition-add]')?.focus();
+    else container.querySelectorAll<HTMLElement>('[data-condition-field]')[target]?.focus();
+  });
+
+  const selectMode = (next: ConditionMode) => setStored(afterModeSwitch(state, next, value));
+
+  const previewable = mode !== 'formula'
+    && previewContext !== undefined
+    && value !== undefined
+    && !isFormulaCondition(value)
+    && !hasIncompleteLeaf(value);
+  const preview = useMemo(
+    () => (previewable ? previewFilter(value, previewContext, wasmKernel) : null),
+    [previewable, value, previewContext, wasmKernel],
+  );
+
+  const commit = (next: unknown, entry?: CodeInputDraftEntry) => {
+    const formatted = formatFilterLiteral(next, place === 'trigger');
+    const error = classifyCondition(next).kind === 'builder' ? conditionLocalError(next, fields) : '';
+    const settled = entry ?? { raw: formatted, syncedFrom: formatted, error };
+    setStored(afterCommit(state, next, settled));
+    onDraftChange?.(settled);
+    onChange(next);
   };
 
-  const preview = useMemo(() => {
-    if (mode !== 'conditions' || previewContext === undefined || kindOfValue.kind !== 'builder' || hasIncompleteLeaf(shown)) return null;
-    return previewFilter(shown, previewContext, wasmKernel);
-  }, [mode, previewContext, kindOfValue.kind, shown, wasmKernel]);
+  const removeFrom = (root: ConditionNode, path: NodePath) => {
+    const next = removeAt(root, path, place);
+    pendingFocus.current = focusTargetAfterRemove(leafIndexBefore(root, path), conditionLeaves(next).length);
+    commit(next);
+  };
 
-  const commit = (next: ConditionNode | undefined) => onChange(next);
-
-  const renderLeaf = (leaf: ConditionNode, path: NodePath, root: ConditionNode) => (
+  const renderLeaf = (leaf: ConditionNode, path: NodePath, root: ConditionNode, rowLabel: string) => (
     <ConditionRow
       key={path.join('.')}
-      label={`${label} condition ${path.map(step => step + 1).join('.')}`}
+      label={rowLabel}
       leaf={leaf}
       fields={fields}
       disabled={disabled}
       onLeaf={next => commit(isBuilderLeaf(root) ? next : updateNodeAt(root, path, next))}
-      onRemove={() => commit(removeAt(root, path, place))}
+      onRemove={() => removeFrom(root, path)}
     />
   );
 
@@ -436,7 +520,13 @@ export function ConditionBuilder({
       return (
         <div className="studio-condition-empty">
           <p className="studio-help">{place === 'trigger' ? 'Start on every event.' : 'No condition yet.'}</p>
-          <button type="button" className="studio-button" disabled={disabled} onClick={() => commit(addCondition(undefined, []))}>
+          <button
+            type="button"
+            className="studio-button"
+            data-condition-add
+            disabled={disabled}
+            onClick={() => commit(addCondition(undefined, []))}
+          >
             <Plus size={14} aria-hidden="true" /> Add condition
           </button>
         </div>
@@ -445,10 +535,21 @@ export function ConditionBuilder({
     if (kindOfValue.kind === 'formula') {
       return (
         <div className="studio-condition-fallback" role="note">
-          <p>This condition is a formula.</p>
-          {modesFor(place).includes('formula') && (
-            <button type="button" className="studio-button" onClick={() => selectMode('formula')}>Edit formula</button>
-          )}
+          <p>This condition is currently a formula</p>
+          <p className="studio-help">The conditions you build here are not in use until you replace the formula.</p>
+          <div className="studio-condition-actions">
+            <button
+              type="button"
+              className="studio-button"
+              disabled={disabled}
+              onClick={() => commit(replacementConditions(memory))}
+            >
+              Replace with conditions
+            </button>
+            {modesFor(place).includes('formula') && (
+              <button type="button" className="studio-button" onClick={() => selectMode('formula')}>Edit formula</button>
+            )}
+          </div>
         </div>
       );
     }
@@ -456,12 +557,12 @@ export function ConditionBuilder({
       return (
         <div className="studio-condition-fallback" role="note">
           <p>This condition has more detail than this view can show</p>
-          <p className="studio-help">{describeCondition(shown)}</p>
+          <p className="studio-help">{describeCondition(value)}</p>
           <button type="button" className="studio-button" onClick={() => selectMode('json')}>Edit as JSON</button>
         </div>
       );
     }
-    const root = shown as ConditionNode;
+    const root = value as ConditionNode;
     const isGroup = kindOfValue.shape === 'group';
     const children = isGroup ? (root.children as ConditionNode[]) : [];
     const refuseCondition = addRefusal(root, isGroup ? [] : null, 'condition');
@@ -481,9 +582,9 @@ export function ConditionBuilder({
             <span>of these are true</span>
           </div>
         )}
-        {!isGroup && renderLeaf(root, [], root)}
+        {!isGroup && renderLeaf(root, [], root, conditionRowLabel(label, null, 1))}
         {children.map((child, index) => {
-          if (isBuilderLeaf(child)) return renderLeaf(child, [index], root);
+          if (isBuilderLeaf(child)) return renderLeaf(child, [index], root, conditionRowLabel(label, null, index + 1));
           const groupPath: NodePath = [index];
           const groupRefusal = addRefusal(root, groupPath, 'condition');
           return (
@@ -501,7 +602,7 @@ export function ConditionBuilder({
                   className="studio-icon-button"
                   aria-label={`Remove ${label} group ${index + 1}`}
                   disabled={disabled}
-                  onClick={() => commit(removeAt(root, groupPath, place))}
+                  onClick={() => removeFrom(root, groupPath)}
                 >
                   <X size={14} aria-hidden="true" />
                 </button>
@@ -511,12 +612,12 @@ export function ConditionBuilder({
                 return (
                   <ConditionRow
                     key={leafPath.join('.')}
-                    label={`${label} group ${index + 1} condition ${leafIndex + 1}`}
+                    label={conditionRowLabel(label, index + 1, leafIndex + 1)}
                     leaf={leaf}
                     fields={fields}
                     disabled={disabled}
                     onLeaf={next => commit(updateNodeAt(root, leafPath, next))}
-                    onRemove={() => commit(removeAt(root, leafPath, place))}
+                    onRemove={() => removeFrom(root, leafPath)}
                   />
                 );
               })}
@@ -536,6 +637,7 @@ export function ConditionBuilder({
           <button
             type="button"
             className="studio-button"
+            data-condition-add
             disabled={disabled || refuseCondition !== null}
             onClick={() => commit(addCondition(root, []))}
           >
@@ -558,7 +660,7 @@ export function ConditionBuilder({
   };
 
   const renderJson = (): ReactNode => {
-    const view = resolveFilterDraftView(value, activeDraft, place === 'trigger');
+    const view = conditionJsonView(value, activeDraft, place);
     return (
       <>
         <textarea
@@ -567,12 +669,16 @@ export function ConditionBuilder({
           rows={6}
           spellCheck={false}
           disabled={disabled}
+          placeholder="{}"
           value={view.raw}
           onChange={event => {
             const result = applyConditionJsonEdit(event.target.value, view.formatted, place);
-            setLocalDraft(result.entry);
+            if (result.ok) {
+              commit(result.parsed, result.entry);
+              return;
+            }
+            setStored({ ...state, memory: { ...memory, json: result.entry } });
             onDraftChange?.(result.entry);
-            if (result.ok) onChange(result.parsed);
           }}
         />
         {view.error && <p className="studio-help" role="alert">{view.error}</p>}
@@ -589,14 +695,14 @@ export function ConditionBuilder({
       allowedIds={allowedIds}
       previewContext={previewContext !== null && typeof previewContext === 'object' ? (previewContext as Record<string, unknown>) : undefined}
       wasmKernel={wasmKernel}
-      onChange={next => onChange({ $expr: next })}
+      onChange={next => commit({ $expr: next })}
     />
   );
 
   const showLeadIn = mode === 'conditions' && kindOfValue.kind === 'builder' && kindOfValue.shape === 'leaf';
 
   return (
-    <div className="studio-condition-builder" data-place={place} data-mode={mode}>
+    <div className="studio-condition-builder" data-place={place} data-mode={mode} ref={rootRef}>
       <ModeMenu place={place} mode={mode} label={label} onSelect={selectMode} />
       {showLeadIn && <p className="studio-condition-leadin">{leadIn}</p>}
       {mode === 'conditions' && renderBody()}

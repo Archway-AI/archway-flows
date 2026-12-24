@@ -4268,8 +4268,11 @@ a {
   font-weight: 500;
 }
 
-.studio-condition-combinator {
+.studio-condition-lead select.studio-condition-combinator {
+  box-sizing: border-box;
   width: auto;
+  min-width: 4.5rem;
+  flex: 0 0 auto;
 }
 
 .studio-condition-box,
@@ -4305,7 +4308,21 @@ a {
 }
 
 .studio-condition-value-row.has-type {
-  grid-template-columns: minmax(0, 8rem) minmax(0, 1fr) minmax(0, 7rem);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.studio-condition-value-row.has-type > select:first-child {
+  order: 1;
+}
+
+.studio-condition-value-row.has-type > select:last-child {
+  order: 2;
+}
+
+.studio-condition-value-row.has-type > .studio-condition-value {
+  order: 3;
+  grid-column: 1 / -1;
+  min-width: 12rem;
 }
 
 .studio-condition-value {

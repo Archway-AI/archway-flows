@@ -1,6 +1,7 @@
 import { validateKernelFilter } from '@archwayai/flows-config';
 import { formatFilterLiteral, type CodeInputDraftEntry } from './code-input-draft';
-import type { UpstreamPath } from './upstream-schema';
+import type { ExtensionManifest, StudioFlow, StudioNode, StudioRunStep, StudioObservedSchemas } from './types';
+import { computeUpstreamPaths, type UpstreamPath } from './upstream-schema';
 
 export type ConditionPlace = 'branch' | 'switch' | 'trigger' | 'hold_until';
 export type ConditionMode = 'conditions' | 'formula' | 'json';
@@ -120,12 +121,13 @@ export function isBuilderLeaf(node: unknown): boolean {
   }
   if (op === 'in' || op === 'not_in') {
     if (!onlyKeys(node, ['op', 'path', 'values']) || !Array.isArray(node.values) || node.values.length === 0) return false;
-    const allText = node.values.every(item => typeof item === 'string');
+    const allText = node.values.every(item => typeof item === 'string' && isChoiceText(item));
     const allNumbers = node.values.every(item => typeof item === 'number' && Number.isFinite(item));
     return allText || allNumbers;
   }
   if (NUMERIC_OPS.has(op)) {
-    return onlyKeys(node, ['op', 'path', 'value']) && typeof node.value === 'number' && Number.isFinite(node.value);
+    return onlyKeys(node, ['op', 'path', 'value'])
+      && (node.value === '' || (typeof node.value === 'number' && Number.isFinite(node.value)));
   }
   if (TEXT_MATCH_OPS.has(op)) {
     return onlyKeys(node, ['op', 'path', 'value', 'caseInsensitive'])
@@ -134,6 +136,10 @@ export function isBuilderLeaf(node: unknown): boolean {
   }
   if (op === 'exists') return onlyKeys(node, ['op', 'path', 'value']) && typeof node.value === 'boolean';
   return false;
+}
+
+function isChoiceText(text: string): boolean {
+  return text.length > 0 && !text.includes('\n');
 }
 
 function isBuilderGroup(node: unknown, allowGroups: boolean): node is ConditionNode & { children: unknown[] } {
@@ -188,7 +194,9 @@ export function describeCondition(node: unknown): string {
     }
     default: {
       const label = OPERATOR_LABELS[node.op as OperatorKey];
-      return label ? `${path} ${label} ${formatScalar(node.value)}` : 'Unknown condition';
+      if (!label) return 'Unknown condition';
+      const capitals = TEXT_MATCH_OPS.has(node.op) && node.caseInsensitive === true ? ' (ignore capitals)' : '';
+      return `${path} ${label} ${formatScalar(node.value)}${capitals}`;
     }
   }
 }
@@ -200,12 +208,12 @@ export function valueTypeOf(leaf: ConditionNode): ValueType {
   return 'text';
 }
 
-export function showsIgnoreCapitals(leaf: ConditionNode, kind: FieldKind): boolean {
-  return TEXT_MATCH_OPS.has(String(leaf.op)) && kind !== 'list';
+export function showsIgnoreCapitals(leaf: ConditionNode): boolean {
+  return TEXT_MATCH_OPS.has(String(leaf.op));
 }
 
 export function showsEmptyFieldNote(leaf: ConditionNode): boolean {
-  return leaf.op === 'neq' || leaf.op === 'not_in';
+  return (leaf.op === 'neq' && leaf.value !== null) || leaf.op === 'not_in';
 }
 
 export const EMPTY_FIELD_NOTE = 'This is also true when the field is empty.';
@@ -218,10 +226,28 @@ export function isIncompleteLeaf(node: unknown): boolean {
   return isRecord(node) && typeof node.path === 'string' && node.path.length === 0 && typeof node.op === 'string' && !('children' in node);
 }
 
+export function isEmptyNumberLeaf(node: unknown): boolean {
+  return isRecord(node) && NUMERIC_OPS.has(String(node.op)) && node.value === '';
+}
+
 export function hasIncompleteLeaf(node: unknown): boolean {
   if (!isRecord(node)) return false;
   if (Array.isArray(node.children)) return node.children.some(hasIncompleteLeaf);
-  return isIncompleteLeaf(node);
+  return isIncompleteLeaf(node) || isEmptyNumberLeaf(node);
+}
+
+export const NUMBER_MESSAGE = 'Enter a number.';
+
+export function conditionLocalError(root: unknown, fields: readonly ConditionField[]): string {
+  for (const item of conditionLeaves(root)) {
+    if (isIncompleteLeaf(item)) return INCOMPLETE_FIELD_MESSAGE;
+    if (item.op === 'exists' || CHOICE_OPS.has(String(item.op))) continue;
+    const kind = fields.find(field => field.path === item.path)?.kind ?? 'unknown';
+    if (valueWidgetFor(item, kind) === 'number' && !(typeof item.value === 'number' && Number.isFinite(item.value))) {
+      return NUMBER_MESSAGE;
+    }
+  }
+  return '';
 }
 
 export function countNodes(node: unknown): number {
@@ -253,23 +279,33 @@ export function valueLimitNotice(leaf: ConditionNode, text: string): string | nu
     : `A value holds at most ${limit} characters.`;
 }
 
+export const CHOICES_LIMIT_NOTICE = `A list of choices holds at most ${CONDITION_LIMITS.choices} entries.`;
+
+export function clampChoicesText(text: string): string {
+  const lines = text.split('\n');
+  let kept = 0;
+  for (let index = 0; index < lines.length; index += 1) {
+    if (lines[index].length === 0) continue;
+    kept += 1;
+    if (kept === CONDITION_LIMITS.choices) return lines.slice(0, index + 1).join('\n');
+  }
+  return text;
+}
+
 export function parseChoices(
   text: string,
   type: ValueType,
 ): { values: Array<string | number>; notice: string | null; invalid: boolean } {
   const lines = text.split('\n').filter(line => line.length > 0);
-  let notice: string | null = null;
+  let notice: string | null = lines.length >= CONDITION_LIMITS.choices ? CHOICES_LIMIT_NOTICE : null;
   let invalid = false;
   let selected = lines;
-  if (selected.length > CONDITION_LIMITS.choices) {
-    selected = selected.slice(0, CONDITION_LIMITS.choices);
-    notice = `A list of choices holds at most ${CONDITION_LIMITS.choices} entries.`;
-  }
+  if (selected.length > CONDITION_LIMITS.choices) selected = selected.slice(0, CONDITION_LIMITS.choices);
   const values: Array<string | number> = [];
   for (const line of selected) {
     if (type === 'number') {
-      const parsed = Number(line);
-      if (line.trim() === '' || !Number.isFinite(parsed)) {
+      const parsed = parseNumberText(line);
+      if (parsed === null) {
         invalid = true;
         continue;
       }
@@ -287,14 +323,23 @@ export function choicesToText(values: unknown): string {
   return Array.isArray(values) ? values.map(String).join('\n') : '';
 }
 
+const DECIMAL_NUMBER = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+
 export function parseNumberText(text: string): number | null {
-  if (text.trim() === '') return null;
-  const parsed = Number(text);
-  return Number.isFinite(parsed) ? parsed : null;
+  const trimmed = text.trim();
+  if (!DECIMAL_NUMBER.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) return null;
+  return parsed === 0 ? 0 : parsed;
 }
 
 function scalarOf(leaf: ConditionNode): unknown {
+  if (leaf.op === 'exists') return undefined;
   return Array.isArray(leaf.values) ? leaf.values[0] : leaf.value;
+}
+
+function isFreshLeaf(leaf: ConditionNode): boolean {
+  return leaf.op === 'eq' && leaf.value === '' && onlyKeys(leaf, ['op', 'path', 'value']);
 }
 
 function defaultForType(type: ValueType): string | number | boolean {
@@ -305,8 +350,8 @@ function defaultForType(type: ValueType): string | number | boolean {
 
 function coerceScalar(value: unknown, type: ValueType): string | number | boolean {
   if (type === 'number') {
-    const parsed = typeof value === 'number' ? value : Number(value);
-    return typeof value === 'boolean' || !Number.isFinite(parsed) || value === '' ? 0 : parsed;
+    if (typeof value === 'number') return Number.isFinite(value) ? (value === 0 ? 0 : value) : 0;
+    return typeof value === 'string' ? parseNumberText(value) ?? 0 : 0;
   }
   if (type === 'boolean') return typeof value === 'boolean' ? value : value === 'false' ? false : true;
   return typeof value === 'string' ? value : typeof value === 'boolean' || value === undefined || value === null ? '' : String(value);
@@ -318,7 +363,7 @@ function typeForOperator(choice: OperatorKey, kind: FieldKind, previous: Conditi
   if (kind === 'number') return 'number';
   if (kind === 'boolean') return 'boolean';
   if (kind === 'text') return 'text';
-  const previousType = valueTypeOf(previous);
+  const previousType = previous.op === 'exists' ? 'text' : valueTypeOf(previous);
   if (CHOICE_OPS.has(choice) && previousType === 'boolean') return 'text';
   return previousType;
 }
@@ -329,6 +374,7 @@ export function withOperator(leaf: ConditionNode, choice: OperatorKey, kind: Fie
   if (choice === 'has_value' || choice === 'no_value') {
     return { op: 'exists', path, value: choice === 'has_value' };
   }
+  if (SCALAR_OPS.has(choice) && SCALAR_OPS.has(String(leaf.op))) return { ...leaf, op: choice };
   const type = typeForOperator(choice, kind, leaf);
   const scalar = scalarOf(leaf);
   if (CHOICE_OPS.has(choice)) {
@@ -341,22 +387,71 @@ export function withOperator(leaf: ConditionNode, choice: OperatorKey, kind: Fie
   if (TEXT_MATCH_OPS.has(choice)) {
     const value = coerceScalar(scalar, 'text') as string;
     const next: ConditionNode = { op: choice, path, value: value.slice(0, CONDITION_LIMITS.textMatch) };
-    if (kind === 'list') return next;
-    if (TEXT_MATCH_OPS.has(String(leaf.op)) && leaf.caseInsensitive !== undefined) {
-      next.caseInsensitive = leaf.caseInsensitive;
-    } else {
+    if (TEXT_MATCH_OPS.has(String(leaf.op))) {
+      if (leaf.caseInsensitive !== undefined) next.caseInsensitive = leaf.caseInsensitive;
+    } else if (kind !== 'list' && isFreshLeaf(leaf)) {
       next.caseInsensitive = true;
     }
     return next;
   }
-  const value = scalar === undefined || leaf.op === 'exists' ? defaultForType(type) : coerceScalar(scalar, type);
+  const value = scalar === undefined ? defaultForType(type) : coerceScalar(scalar, type);
   return { op: choice, path, value };
 }
 
+export type ValueWidget = 'none' | 'choices' | 'number' | 'boolean' | 'text';
+
+export function valueTypeForKind(leaf: ConditionNode, kind: FieldKind): ValueType {
+  if (kind === 'number') return 'number';
+  if (kind === 'boolean') return 'boolean';
+  if (kind === 'text' || kind === 'list') return 'text';
+  return valueTypeOf(leaf);
+}
+
+export function choiceTypeFor(leaf: ConditionNode, kind: FieldKind): ValueType {
+  const type = valueTypeForKind(leaf, kind);
+  return type === 'boolean' ? 'text' : type;
+}
+
+export function valueWidgetFor(leaf: ConditionNode, kind: FieldKind): ValueWidget {
+  const op = String(leaf.op);
+  if (op === 'exists') return 'none';
+  if (CHOICE_OPS.has(op)) return 'choices';
+  if (NUMERIC_OPS.has(op)) return 'number';
+  if (TEXT_MATCH_OPS.has(op)) return 'text';
+  return valueTypeForKind(leaf, kind);
+}
+
+function coerceToType(value: unknown, type: ValueType): unknown {
+  if (value === null) return null;
+  if (type === 'number') {
+    if (typeof value === 'number') return value;
+    return typeof value === 'string' ? parseNumberText(value) ?? '' : '';
+  }
+  return coerceScalar(value, type);
+}
+
 export function withPath(leaf: ConditionNode, path: string, kind: FieldKind): ConditionNode {
-  const current = operatorKeyOf(leaf);
-  if (kind === 'unknown' || operatorChoicesFor(kind).includes(current)) return { ...leaf, path };
-  return withOperator({ ...leaf, path }, operatorChoicesFor(kind)[0] ?? 'eq', kind);
+  const moved: ConditionNode = { ...leaf, path };
+  if (kind === 'unknown') return moved;
+  const choices = operatorChoicesFor(kind);
+  const adjusted = choices.includes(operatorKeyOf(leaf)) ? moved : withOperator(moved, choices[0] ?? 'eq', kind);
+  const type: ValueType = kind === 'number' ? 'number' : kind === 'boolean' ? 'boolean' : 'text';
+  if (adjusted.op === 'eq' || adjusted.op === 'neq') {
+    return { ...adjusted, value: coerceToType(adjusted.value, type) };
+  }
+  if (CHOICE_OPS.has(String(adjusted.op)) && Array.isArray(adjusted.values)) {
+    const choiceType: ValueType = type === 'boolean' ? 'text' : type;
+    return { ...adjusted, values: adjusted.values.map(item => coerceScalar(item, choiceType)) };
+  }
+  return adjusted;
+}
+
+export function pathEditResult(leaf: ConditionNode, path: string, kind: FieldKind, committed: boolean): ConditionNode {
+  return committed ? withPath(leaf, path, kind) : { ...leaf, path };
+}
+
+export function isFieldPick(inputType: string | undefined): boolean {
+  return inputType === undefined || inputType === 'insertReplacementText';
 }
 
 export function withValueType(leaf: ConditionNode, type: ValueType): ConditionNode {
@@ -380,10 +475,7 @@ export function withChoices(leaf: ConditionNode, values: Array<string | number>)
 }
 
 export function withIgnoreCapitals(leaf: ConditionNode, on: boolean): ConditionNode {
-  const next: ConditionNode = { ...leaf };
-  if (on) next.caseInsensitive = true;
-  else delete next.caseInsensitive;
-  return next;
+  return { ...leaf, caseInsensitive: on };
 }
 
 function childrenOf(node: ConditionNode): ConditionNode[] {
@@ -554,6 +646,38 @@ export const MODE_LABELS: Record<ConditionMode, string> = {
 export interface ModeMemory {
   conditions?: ConditionNode;
   formula?: string;
+  json?: CodeInputDraftEntry;
+}
+
+export interface BuilderState {
+  synced: string;
+  mode: ConditionMode;
+  memory: ModeMemory;
+}
+
+export function valueKey(value: unknown): string {
+  return value === undefined ? 'undefined' : JSON.stringify(value);
+}
+
+export function initialBuilderState(place: ConditionPlace, value: unknown, initialMode?: ConditionMode): BuilderState {
+  return { synced: valueKey(value), mode: initialMode ?? initialModeFor(place, value), memory: {} };
+}
+
+export function currentBuilderState(
+  stored: BuilderState,
+  place: ConditionPlace,
+  value: unknown,
+): BuilderState {
+  return stored.synced === valueKey(value) ? stored : initialBuilderState(place, value);
+}
+
+export function afterCommit(state: BuilderState, next: unknown, entry: CodeInputDraftEntry): BuilderState {
+  return { ...state, synced: valueKey(next), memory: { ...state.memory, json: entry } };
+}
+
+export function afterModeSwitch(state: BuilderState, next: ConditionMode, value: unknown): BuilderState {
+  if (next === state.mode) return state;
+  return { ...state, mode: next, memory: rememberLeavingMode(state.memory, state.mode, value) };
 }
 
 export function initialModeFor(place: ConditionPlace, value: unknown): ConditionMode {
@@ -566,13 +690,23 @@ export function rememberLeavingMode(memory: ModeMemory, leaving: ConditionMode, 
   return memory;
 }
 
-export function conditionsToShow(value: unknown, memory: ModeMemory): unknown {
-  return isFormulaCondition(value) ? memory.conditions : value;
+export function replacementConditions(memory: ModeMemory): ConditionNode {
+  return memory.conditions ?? newLeaf();
 }
 
 export function formulaToShow(value: unknown, memory: ModeMemory): string {
   if (isFormulaCondition(value)) return value.$expr;
   return memory.formula ?? '';
+}
+
+export function conditionJsonView(
+  value: unknown,
+  draft: CodeInputDraftEntry | undefined,
+  place: ConditionPlace,
+): { raw: string; error: string; formatted: string } {
+  const formatted = formatFilterLiteral(value, place === 'trigger');
+  if (draft && draft.syncedFrom === formatted) return { raw: draft.raw, error: draft.error, formatted };
+  return { raw: value === undefined ? '' : formatted, error: '', formatted };
 }
 
 export function applyConditionJsonEdit(
@@ -601,4 +735,92 @@ export function applyConditionJsonEdit(
   const check = validateKernelFilter(parsed);
   if (!check.ok) return fail(check.error);
   return { ok: true, parsed, entry: { raw, syncedFrom: formatFilterLiteral(parsed, isTrigger), error: '' } };
+}
+
+export function conditionRowLabel(label: string, groupNumber: number | null, number: number): string {
+  const base = label.replace(/\s*condition$/i, '').trim();
+  const parts = [base, groupNumber === null ? '' : `group ${groupNumber}`, 'condition', String(number)].filter(part => part.length > 0);
+  const joined = parts.join(' ');
+  return joined.charAt(0).toUpperCase() + joined.slice(1);
+}
+
+export function leafIndexBefore(root: unknown, path: NodePath): number {
+  let index = 0;
+  let current: unknown = root;
+  for (const step of path) {
+    if (!isRecord(current)) return index;
+    const children = childrenOf(current);
+    for (let at = 0; at < step; at += 1) index += conditionLeaves(children[at]).length;
+    current = children[step];
+  }
+  return index;
+}
+
+export function focusTargetAfterRemove(removedIndex: number, remaining: number): number | 'add' {
+  return remaining === 0 ? 'add' : Math.min(removedIndex, remaining - 1);
+}
+
+function leafKindOf(type: string | undefined): FieldKind {
+  return fieldKindFromSchemaType(type);
+}
+
+function flattenEventSample(value: unknown, prefix: string, out: ConditionField[], depth: number): void {
+  if (!isRecord(value) || depth > 4) return;
+  for (const [key, child] of Object.entries(value)) {
+    if (!/^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(key) || key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+    const path = prefix ? `${prefix}.${key}` : key;
+    const type = typeof child === 'string' ? 'string' : typeof child === 'number' ? 'number' : typeof child === 'boolean' ? 'boolean' : Array.isArray(child) ? 'array' : undefined;
+    if (!out.some(field => field.path === path)) out.push({ path, label: path, kind: leafKindOf(type) });
+    flattenEventSample(child, path, out, depth + 1);
+  }
+}
+
+function flattenEventSchema(schema: unknown, prefix: string, out: ConditionField[], depth: number): void {
+  if (!isRecord(schema) || depth > 8 || !isRecord(schema.properties)) return;
+  for (const [key, child] of Object.entries(schema.properties)) {
+    if (!/^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(key) || key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+    const path = `${prefix}.${key}`;
+    const type = isRecord(child) && typeof child.type === 'string' ? child.type : undefined;
+    if (!out.some(field => field.path === path)) out.push({ path, label: path, kind: leafKindOf(type) });
+    flattenEventSchema(child, path, out, depth + 1);
+  }
+}
+
+export function buildHoldUntilFields(
+  node: Record<string, unknown>,
+  manifests: readonly ExtensionManifest[],
+  pinnedEvent?: unknown,
+): ConditionField[] {
+  const fields: ConditionField[] = [];
+  const eventName = typeof node.eventName === 'string' ? node.eventName.trim() : '';
+  for (const manifest of manifests) {
+    for (const trigger of manifest.triggers ?? []) {
+      if (eventName.length === 0 || trigger.eventName !== eventName) continue;
+      for (const key of ['event_id', 'occurred_at', 'person_id']) {
+        if (!fields.some(field => field.path === key)) fields.push({ path: key, label: key, kind: 'text' });
+      }
+      flattenEventSchema(trigger.propertiesSchema, 'properties', fields, 0);
+    }
+  }
+  const sample = isRecord(pinnedEvent) && typeof pinnedEvent.matched === 'boolean' && Object.hasOwn(pinnedEvent, 'payload')
+    ? pinnedEvent.payload
+    : pinnedEvent;
+  flattenEventSample(sample, '', fields, 0);
+  return fields;
+}
+
+export function buildTriggerFilterFields(
+  flow: StudioFlow,
+  manifests: readonly ExtensionManifest[],
+  runSteps: readonly StudioRunStep[],
+  connectTools: Parameters<typeof computeUpstreamPaths>[4],
+  observedSchemas: StudioObservedSchemas | null | undefined,
+): ConditionField[] {
+  const probe: StudioNode = { id: '__trigger_filter_probe__', type: 'noop' };
+  const probed: StudioFlow = {
+    ...flow,
+    nodes: [...flow.nodes, probe],
+    edges: [...flow.edges, { from: flow.trigger.id, port: 'out', to: probe.id }],
+  };
+  return buildConditionFields(computeUpstreamPaths(probed, probe.id, manifests, runSteps, connectTools, observedSchemas), 'trigger');
 }
