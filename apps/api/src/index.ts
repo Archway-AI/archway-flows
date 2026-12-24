@@ -3476,8 +3476,10 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
              AND ($7::double precision IS NULL OR COALESCE(r.finished_at, r.started_at) >= to_timestamp($7::double precision))
          )
          ${selectClause}
-         WHERE ($2::text[] IS NULL OR effective_status = ANY($2::text[])
-           OR ('waiting_approval' = ANY($2::text[]) AND effective_status <> ALL($6::text[]) AND EXISTS (${waitingStepsSql('masked.org_id', 'masked.id')})))
+         WHERE ($2::text[] IS NULL OR CASE
+             WHEN effective_status <> ALL($6::text[]) AND EXISTS (${waitingStepsSql('masked.org_id', 'masked.id')}) THEN 'waiting_approval'
+             ELSE effective_status
+           END = ANY($2::text[]))
          ${orderClause}
          LIMIT $5`,
         [filter.flowSlug ?? null, statuses, SYNC_OUTPUT_VALIDATION_NAMESPACE, nowSec, filter.limit, [...TERMINAL_RUN_STATUSES], filter.sinceSec ?? null],

@@ -6,7 +6,7 @@ All notable changes to Archway Flows are documented in this file.
 
 ### Run lists
 - Added `sql/0007_run_list_indexes.sql`, a concurrent index for the newest runs of an organization. Existing installations apply it outside a transaction, as with `sql/0006_agent_callback_indexes.sql`.
-- `GET /v1/runs` accepts several statuses with commas between them. Runs from both lists and from `GET /v1/runs/:runId` carry `awaiting_approval`, and one run now carries the same `flow_title`, `trigger` and `pending_action_id` as in the list.
+- `GET /v1/runs` accepts several statuses with commas between them. A run that waits for approval in one branch is found with `waiting_approval`, no longer with `running`. Runs from both lists and from `GET /v1/runs/:runId` carry `awaiting_approval`, and one run now carries the same `flow_title`, `trigger` and `pending_action_id` as in the list.
 - The Runs page asks the server for its filters and opens one run from a link (`/runs?run=<id>`). Without Console the app is called Automations.
 - A smaller answer from `GET /v1/runs`: a line no longer carries `trigger_payload_json` or `person_key`. A client that reads them asks for one run with `GET /v1/runs/:runId`.
 

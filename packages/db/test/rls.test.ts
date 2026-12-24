@@ -295,26 +295,18 @@ test('bootstrap applies migrations before refreshing app role grants in one tran
   const runListIndex = statements.findIndex(sql => sql.includes('CREATE INDEX CONCURRENTLY IF NOT EXISTS fl_runs_org_started_idx'));
   assert.ok(runListIndex > commitIndex && unlockIndex > runListIndex);
 
-  const recoveryStatements: string[] = [];
-  let droppedInvalid = false;
-  const recoveryClient = {
-    async query(sql: string, params?: unknown[]) {
-      recoveryStatements.push(sql);
-      if (sql.includes('DROP INDEX CONCURRENTLY IF EXISTS public."fl_runs_org_terminal_finished_idx"')) {
-        droppedInvalid = true;
-      }
-      if (sql.includes('i.indisvalid')) {
-        if (params?.[0] === 'fl_runs_org_terminal_finished_idx') {
-          return { rows: [{ indisvalid: droppedInvalid }] };
-        }
-        return { rows: [{ indisvalid: true }] };
-      }
-      return { rows: [] };
-    },
-    release() {},
-  };
-  const recoveryPool = { async connect() { return recoveryClient; } } as unknown as Pool;
-  await applyControlPlaneSchema(recoveryPool, { appPassword: 'test-password' });
-  assert.equal(droppedInvalid, true);
-  assert.ok(recoveryStatements.some(sql => sql.includes('DROP INDEX CONCURRENTLY IF EXISTS public."fl_runs_org_terminal_finished_idx"')));
+  for (const broken of ['fl_runs_org_terminal_finished_idx', 'fl_runs_org_started_idx']) {
+    let droppedInvalid = false;
+    const recoveryClient = {
+      async query(sql: string, params?: unknown[]) {
+        if (sql.includes(`DROP INDEX CONCURRENTLY IF EXISTS public."${broken}"`)) droppedInvalid = true;
+        if (sql.includes('i.indisvalid')) return { rows: [{ indisvalid: params?.[0] !== broken || droppedInvalid }] };
+        return { rows: [] };
+      },
+      release() {},
+    };
+    const recoveryPool = { async connect() { return recoveryClient; } } as unknown as Pool;
+    await applyControlPlaneSchema(recoveryPool, { appPassword: 'test-password' });
+    assert.equal(droppedInvalid, true, `an invalid ${broken} is built again`);
+  }
 });

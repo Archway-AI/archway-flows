@@ -59,7 +59,9 @@ export async function applyControlPlaneSchema(adminPool: Pool, options: { appRol
     client.release(rollbackError);
     throw error;
   }
+  // The name check below reads a statement from its first word, so comment lines go first.
   const indexStatements = `${callbackIndexes}\n${runListIndexes}`
+    .replace(/^\s*--.*$/gm, '')
     .split(';')
     .map(stmt => stmt.trim())
     .filter(stmt => stmt.length > 0);

@@ -48,6 +48,12 @@ export function RunsPage({
   const [last, setLast] = useState<RunList>();
   if (resource.state === 'ready' && resource.data !== last) setLast(resource.data);
   const [chosen, setChosen] = useState<string>();
+  // Another link opens its own run, whatever was opened or hidden before.
+  const [followed, setFollowed] = useState(wanted);
+  if (followed !== wanted) {
+    setFollowed(wanted);
+    setChosen(undefined);
+  }
   const [again, setAgain] = useState<Again>();
   const [busy, setBusy] = useState(false);
   const [armed, setArmed] = useState(false);
@@ -116,7 +122,7 @@ export function RunsPage({
         See what your automations did, what is waiting for a person, and where a run stopped. The list shows up to {RUN_PAGE} runs, newest first.
       </p>
       <p className="runs-notice" role="status" tabIndex={-1} ref={noticeRef}>
-        {notice || (linked.state === 'error' ? 'The run in the link could not be opened.' : '')}
+        {notice || (linked.state === 'error' && shown && !shown.some(run => run.id === wanted) ? 'The run in the link could not be opened.' : '')}
       </p>
 
       {!list ? (
@@ -127,7 +133,7 @@ export function RunsPage({
         </EmptyState>
       ) : (
         <>
-          <ListToolbar count={said}>
+          <ListToolbar count={!shown && resource.state === 'error' ? '' : said}>
             <FilterPills
               label="Result"
               value={filter}
