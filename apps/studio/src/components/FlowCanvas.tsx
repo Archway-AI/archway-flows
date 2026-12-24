@@ -903,8 +903,7 @@ function CanvasInner({
       const target = event.target as HTMLElement | null;
       if (!target || isEscapeOwnedByPopup(target)) return;
       const inCanvas = canvasRef.current?.contains(target) ?? false;
-      const inPanel = Boolean(target.closest('.studio-inspector'));
-      if (!inCanvas && !inPanel && target !== document.body) return;
+      if (!inCanvas && target !== document.body) return;
       const id = selectedRef.current;
       if (!id) return;
       if (inCanvas && target.classList.contains('react-flow__node')) {

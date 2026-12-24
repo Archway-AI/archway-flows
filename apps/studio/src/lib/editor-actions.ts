@@ -33,12 +33,11 @@ export function buildEditorActions(input: EditorActionInput): EditorActionList {
   const publishing = input.busyAction === 'publish';
   const test: EditorAction = { id: 'test', label: testing ? 'Testing…' : 'Test', busy: testing, onSelect: input.onTest };
   if (input.editing && input.canEdit) {
-    const blocked = input.draftsBlocked === true;
-    const save: EditorAction = { id: 'save', label: saving ? 'Saving…' : 'Save draft', busy: saving, disabled: blocked, onSelect: input.onSaveDraft };
+    const save: EditorAction = { id: 'save', label: saving ? 'Saving…' : 'Save draft', busy: saving, disabled: input.draftsBlocked === true, onSelect: input.onSaveDraft };
     return {
       secondary: [test, save],
       ...(input.canPublish
-        ? { primary: { id: 'publish', label: publishing ? 'Publishing…' : 'Publish', busy: publishing, disabled: blocked, onSelect: input.onPublish } }
+        ? { primary: { id: 'publish', label: publishing ? 'Publishing…' : 'Publish', busy: publishing, onSelect: input.onPublish } }
         : {}),
     };
   }

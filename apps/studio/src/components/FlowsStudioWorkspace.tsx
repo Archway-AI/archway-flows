@@ -1181,7 +1181,7 @@ export function FlowsStudioWorkspace({
 
   async function handleSaveDraft(): Promise<boolean> {
     if (hasPendingInspectorErrors) {
-      setErrorMessage('Fix unresolved JSON input errors before saving.');
+      setErrorMessage(saveBlockedMessage);
       return false;
     }
     if (jsonDirty) {
@@ -1692,6 +1692,8 @@ export function FlowsStudioWorkspace({
   unsavedRef.current = unsaved;
   const errorMessageRef = useRef(errorMessage);
   errorMessageRef.current = errorMessage;
+  const saveBlockedRef = useRef(saveBlockedMessage);
+  saveBlockedRef.current = saveBlockedMessage;
   const saveForLeaveRef = useRef<() => Promise<boolean>>(async () => false);
   saveForLeaveRef.current = () => handleSaveDraft();
   const leaveGuard = useMemo(
@@ -1700,7 +1702,7 @@ export function FlowsStudioWorkspace({
         isUnsaved: () => unsavedRef.current,
         save: () => saveForLeaveRef.current(),
         onChange: setLeaveState,
-        saveFailedMessage: () => errorMessageRef.current,
+        saveFailedMessage: () => saveBlockedRef.current || errorMessageRef.current,
       }),
     [],
   );
