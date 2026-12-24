@@ -736,7 +736,7 @@ export function FlowNodeCard({ id, data, selected }: NodeProps<Node<FlowNodeView
         {words.subtitle && <div className="studio-step-subtitle">{words.subtitle}</div>}
       </div>
 
-      {data.ports.length > 0 && (
+      {visual.shape !== 'end' && data.ports.length > 0 && (
         <div className="studio-node-ports">
           {data.ports.map((port, index) => (
             <Handle

@@ -813,3 +813,58 @@ describe('Wave 5A slice 1 design review fixes', () => {
     expect(positions.fresh_b!.y).toBe(300);
   });
 });
+
+describe('Wave 5A slice 1 review 34 remaining items', () => {
+  it('gives an End step no source handle and no way to drag a new line out of it', () => {
+    for (const definition of [{ id: 'finish', type: 'noop' }, { id: 'bail', type: 'stop_and_error' }]) {
+      for (const ports of [[], ['out'], ['out', 'error']]) {
+        const html = renderStep(definition, { ports, addNextPorts: ports, onAddNext: () => undefined });
+        expect(html, `${definition.type} ${ports.join(',')}`).toContain('react-flow__handle-left');
+        expect(html).not.toContain('react-flow__handle-right');
+        expect(html).not.toContain('source');
+        expect(html).not.toContain('studio-node-ports');
+        expect(html).not.toContain('studio-node-add');
+      }
+    }
+    const action = renderStep({ id: 'lookup', type: 'http_request' }, { ports: ['out'] });
+    expect(action).toContain('react-flow__handle-right');
+  });
+
+  it('backs the Output changed and error pills with the card color under the soft tint', () => {
+    const changed = renderStep({ id: 'lookup', type: 'http_request' }, { diffKind: 'output_changed' });
+    expect(changed).toContain('<span>Output changed</span>');
+    expect(changed).toContain('studio-node-diff-badge is-output_changed');
+    const failed = renderStep({ id: 'lookup', type: 'http_request' }, { diffKind: 'status_changed' });
+    expect(failed).toContain('studio-node-diff-badge is-status_changed');
+    for (const selector of [
+      '.studio-node-diff-badge.is-output_changed',
+      '.studio-node-diff-badge.is-status_changed',
+      '.studio-node-diff-badge.is-only_in_compare',
+      '.studio-path-badge.is-failed',
+      '.studio-path-badge.is-cancelled',
+      '.studio-path-badge.is-on-path',
+      '.studio-live-pill.is-on',
+      '.studio-step-state-pill.is-tone-danger',
+      '.studio-step-state-pill.is-tone-warning',
+    ]) {
+      const block = css.slice(css.indexOf(`${selector}`), css.indexOf('}', css.indexOf(`${selector}`)));
+      expect(block, selector).toMatch(/background: linear-gradient\([^;]*\), var\(--ds-card\);/);
+      expect(block, selector).not.toContain('background-color');
+    }
+    expect(css).not.toMatch(/background-color: color-mix\([^;]*transparent\);/);
+    for (const selector of ['.studio-node-receipt', '.studio-preview-engine', '.studio-live-badge']) {
+      expect(rule(selector), selector).toContain('background-color: var(--ds-card);');
+    }
+  });
+
+  it('fits App notification · Campaigns in the words box inside the horizontal step pitch', () => {
+    const measured = 157;
+    expect(STEP_LABEL_WIDTH).toBeGreaterThanOrEqual(measured);
+    const width = Number(rule('.studio-step-words').match(/\n  width: (\d+)px;/)?.[1]);
+    expect(width).toBe(STEP_LABEL_WIDTH);
+    expect(width).toBeGreaterThanOrEqual(measured);
+    expect(LAYER_SPACING_X - width).toBeGreaterThanOrEqual(64);
+    const html = renderStep({ id: 'nudge', type: 'connect_tool', tool: 'campaigns_send_push' });
+    expect(html).toContain('<div class="studio-step-subtitle">App notification · Campaigns</div>');
+  });
+});

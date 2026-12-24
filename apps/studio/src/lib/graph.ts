@@ -55,7 +55,7 @@ export function roundCoordinate(value: number): number {
 
 export const STEP_ICON_SIZE = 72;
 export const STEP_LABEL_GAP = 10;
-export const STEP_LABEL_WIDTH = 150;
+export const STEP_LABEL_WIDTH = 164;
 export const STEP_LABEL_HEIGHT = 54;
 export const STEP_FOOTPRINT_WIDTH = Math.max(STEP_ICON_SIZE, STEP_LABEL_WIDTH);
 export const STEP_FOOTPRINT_HEIGHT = STEP_ICON_SIZE + STEP_LABEL_GAP + STEP_LABEL_HEIGHT;
