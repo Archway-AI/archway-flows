@@ -129,7 +129,9 @@ export class FlowsApiClient {
         const blockedNodes = Array.isArray(result.blockedNodes)
           ? result.blockedNodes.filter((x): x is string => typeof x === 'string')
           : [];
-        const reason = str(result.reason) ?? str(result.message) ?? str(result.error);
+        const rawReason = str(result.reason) ?? str(result.message) ?? str(result.error);
+        const reason =
+          rawReason && rawReason !== 'REPLAY_NON_IDEMPOTENT_REFUSED' ? rawReason : undefined;
         throw new ReplayConflictError(blockedNodes, result, reason);
       }
       throw new FlowsApiError(object(result) ? String(result.message ?? result.error ?? result.code ?? response.statusText) : response.statusText, response.status, result);

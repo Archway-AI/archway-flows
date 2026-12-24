@@ -31,13 +31,18 @@ const MODE_LABELS: Readonly<Record<SyntheticTriggerMode, string>> = {
   manual: 'Manual / Event',
 };
 
+export type TriggerSimulationOutcome =
+  | boolean
+  | { readonly ok: boolean; readonly error?: string }
+  | void;
+
 export interface TriggerTesterModalProps {
   open: boolean;
   flow: StudioFlow;
   editable: boolean;
   busy?: boolean;
   onClose: () => void;
-  onRunSimulation: (triggerPayload: Record<string, unknown>) => Promise<void> | void;
+  onRunSimulation: (triggerPayload: Record<string, unknown>) => Promise<TriggerSimulationOutcome> | TriggerSimulationOutcome;
   onPinFixture?: (triggerPayload: Record<string, unknown>) => Promise<void> | void;
 }
 
@@ -73,6 +78,8 @@ export function TriggerTesterModal({
   const [pinNotice, setPinNotice] = useState('');
   const [actionError, setActionError] = useState('');
   const [pinning, setPinning] = useState(false);
+  const lockedRef = useRef(false);
+  lockedRef.current = busy || pinning;
 
   useEffect(() => {
     if (!open) return;
@@ -94,7 +101,7 @@ export function TriggerTesterModal({
     function onKeyDown(event: KeyboardEvent) {
       if (event.key === 'Escape') {
         event.preventDefault();
-        onCloseRef.current();
+        if (!lockedRef.current) onCloseRef.current();
         return;
       }
       if (event.key === 'Tab') {
@@ -179,11 +186,19 @@ export function TriggerTesterModal({
   }
 
   async function handleRun() {
-    if (!buildResult.ok || busy) return;
+    if (!buildResult.ok || busy || pinning) return;
     setActionError('');
     setPinNotice('');
     try {
-      await onRunSimulation(buildResult.payload);
+      const outcome = await onRunSimulation(buildResult.payload);
+      if (outcome === false) {
+        setActionError('Unable to run simulation. Resolve pending editor issues and try again.');
+        return;
+      }
+      if (outcome && typeof outcome === 'object' && 'ok' in outcome && !outcome.ok) {
+        setActionError(outcome.error || 'Unable to run simulation.');
+        return;
+      }
       onClose();
     } catch (reason) {
       setActionError(reason instanceof Error ? reason.message : 'Unable to run simulation');
@@ -209,7 +224,7 @@ export function TriggerTesterModal({
     <div
       className="studio-modal-backdrop nokey"
       onMouseDown={event => {
-        if (event.target === event.currentTarget) onClose();
+        if (event.target === event.currentTarget && !busy && !pinning) onClose();
       }}
     >
       <div
@@ -231,6 +246,7 @@ export function TriggerTesterModal({
             type="button"
             className="studio-icon-button"
             aria-label="Close trigger tester"
+            disabled={busy || pinning}
             onClick={onClose}
           >
             <X size={15} aria-hidden="true" />
@@ -498,7 +514,7 @@ export function TriggerTesterModal({
         </div>
 
         <div className="studio-modal-footer">
-          <button type="button" className="studio-button" onClick={onClose}>
+          <button type="button" className="studio-button" disabled={busy || pinning} onClick={onClose}>
             Cancel
           </button>
           <div className="studio-toolbar-group">

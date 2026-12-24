@@ -60,6 +60,8 @@ export function ImportFlowModal({
   const [busy, setBusy] = useState(false);
   const [commitError, setCommitError] = useState('');
   const [copyNotice, setCopyNotice] = useState('');
+  const busyRef = useRef(false);
+  busyRef.current = busy;
 
   useEffect(() => {
     if (!open) return;
@@ -82,7 +84,7 @@ export function ImportFlowModal({
     function onKeyDown(event: KeyboardEvent) {
       if (event.key === 'Escape') {
         event.preventDefault();
-        onCloseRef.current();
+        if (!busyRef.current) onCloseRef.current();
         return;
       }
       if (event.key === 'Tab') {
@@ -185,10 +187,12 @@ export function ImportFlowModal({
   async function handleCopyPack() {
     if (!preview || preview.kind !== 'openapi' || !preview.ok || !preview.pack) return;
     setCopyNotice('');
+    setCommitError('');
     try {
       await navigator.clipboard.writeText(formatConnectPackJson(preview.pack));
       setCopyNotice('Copied Connect pack JSON to clipboard.');
     } catch {
+      setCopyNotice('');
       setCommitError('Clipboard access is unavailable in this browser context.');
     }
   }
@@ -204,7 +208,7 @@ export function ImportFlowModal({
     document.body.appendChild(link);
     link.click();
     link.remove();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   const canCreateWorkflow = Boolean(
@@ -223,7 +227,7 @@ export function ImportFlowModal({
     <div
       className="studio-modal-backdrop nokey"
       onMouseDown={event => {
-        if (event.target === event.currentTarget) onClose();
+        if (event.target === event.currentTarget && !busy) onClose();
       }}
     >
       <div
@@ -245,6 +249,7 @@ export function ImportFlowModal({
             type="button"
             className="studio-icon-button"
             aria-label="Close import modal"
+            disabled={busy}
             onClick={onClose}
           >
             <X size={15} aria-hidden="true" />
@@ -514,7 +519,7 @@ export function ImportFlowModal({
         </div>
 
         <div className="studio-modal-footer">
-          <button type="button" className="studio-button" onClick={onClose}>
+          <button type="button" className="studio-button" disabled={busy} onClick={onClose}>
             Cancel
           </button>
           <div className="studio-toolbar-group">

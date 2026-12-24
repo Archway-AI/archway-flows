@@ -1061,21 +1061,28 @@ export function FlowsStudioWorkspace({
     setStatusMessage(`Applied Copilot draft: ${summary}`);
   }
 
-  const handleDryRun = useCallback(async (options?: { triggerPayload?: Record<string, unknown> }) => {
+  const handleDryRun = useCallback(async (
+    options?: { triggerPayload?: Record<string, unknown> },
+  ): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: string }> => {
     if (hasPendingInspectorErrors) {
-      setErrorMessage('Fix unresolved JSON input errors before running a dry run.');
-      return;
+      const error = 'Fix unresolved JSON input errors before running a dry run.';
+      setErrorMessage(error);
+      return { ok: false, error };
     }
     if (jsonDirty) {
-      setErrorMessage('Apply or discard pending raw JSON edits before running a dry run.');
-      return;
+      const error = 'Apply or discard pending raw JSON edits before running a dry run.';
+      setErrorMessage(error);
+      return { ok: false, error };
     }
     if (options?.triggerPayload !== undefined && scanRawSecrets(options.triggerPayload).length > 0) {
-      setErrorMessage('Raw secrets are forbidden in synthetic trigger payloads.');
-      return;
+      const error = 'Raw secrets are forbidden in synthetic trigger payloads.';
+      setErrorMessage(error);
+      return { ok: false, error };
     }
     const lockToken = acquireMutationLock('simulate');
-    if (!lockToken) return;
+    if (!lockToken) {
+      return { ok: false, error: 'Another workflow action is currently in progress. Wait for it to finish and try again.' };
+    }
     const initiatingSlug = latestFlowRef.current.slug;
     setErrorMessage('');
     setStatusMessage('');
@@ -1094,15 +1101,20 @@ export function FlowsStudioWorkspace({
         (pinsNeedSync && typeof dataSource.setPinData !== 'function');
       const plan = planDryRun(definitionOutOfSyncWithServer, editable, pinsNeedSync);
       if (plan === 'blocked-unsaved-view') {
-        setErrorMessage('Workflow has unsaved changes. Switch to Edit to save them, or discard them, before testing.');
-        return;
+        const error = 'Workflow has unsaved changes. Switch to Edit to save them, or discard them, before testing.';
+        setErrorMessage(error);
+        return { ok: false, error };
       }
       await ensureServerPinsKnown(initiatingSlug);
-      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
+      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) {
+        return { ok: false, error: 'Workflow changed before simulation started.' };
+      }
       if (plan === 'save-then-simulate') {
         const savedForDryRun = await dataSource.saveDraft(flowForDryRun);
         persistedDefinitionSigRef.current = computeDefinitionSignature(savedForDryRun);
-        if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
+        if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) {
+          return { ok: false, error: 'Workflow changed before simulation started.' };
+        }
         const cleanSavedForDryRun = pruneSuppressedFlowPins(savedForDryRun, [...suppressedNodeIds]);
         adoptSavedPins(cleanSavedForDryRun);
         setBaselineFlow(cleanSavedForDryRun);
@@ -1119,14 +1131,22 @@ export function FlowsStudioWorkspace({
           setHistory(prev => ({ ...prev, present: flowForDryRun }));
         }
       }
-      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
+      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) {
+        return { ok: false, error: 'Workflow changed before simulation started.' };
+      }
       const simulatedDefinitionSignature = computeDefinitionSignature(latestFlowRef.current);
       const run = await dataSource.simulateFlow(
         flowForDryRun.slug,
         options?.triggerPayload !== undefined ? { triggerPayload: options.triggerPayload } : undefined,
       );
-      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
-      if (revision !== flowRevision.current) { setStatusMessage('Flow changed during the dry run. Run it again to see the current trace.'); return; }
+      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) {
+        return { ok: false, error: 'Workflow changed during simulation.' };
+      }
+      if (revision !== flowRevision.current) {
+        const error = 'Flow changed during the dry run. Run it again to see the current trace.';
+        setStatusMessage(error);
+        return { ok: false, error };
+      }
       setRunSteps(run.steps ?? []);
       setRunStepsSource('simulated');
       setRunRefreshToken(value => value + 1);
@@ -1136,10 +1156,13 @@ export function FlowsStudioWorkspace({
       setTab('editor');
       onQueryChange?.({ tab: 'editor', run: run.id });
       setStatusMessage(`Dry run ${run.id} finished (${run.status}).`);
+      return { ok: true };
     } catch (reason) {
+      const error = reason instanceof Error ? reason.message : 'Unable to run simulation';
       if (mountedRef.current && latestFlowRef.current.slug === initiatingSlug) {
-        setErrorMessage(reason instanceof Error ? reason.message : 'Unable to run simulation');
+        setErrorMessage(error);
       }
+      return { ok: false, error };
     } finally {
       releaseMutationLock(lockToken);
     }
@@ -2132,6 +2155,21 @@ export function FlowsStudioWorkspace({
         dataSource={dataSource}
         onClose={() => setImportModalOpen(false)}
         onImportedFlow={saved => {
+          const hasUnsaved = draftDirtyRef.current || jsonDirtyRef.current;
+          if (hasUnsaved) {
+            const leave =
+              typeof window !== 'undefined' && typeof window.confirm === 'function'
+                ? window.confirm(
+                    `Imported workflow "${saved.slug}". You have unsaved changes on this workflow. Leave and open "${saved.slug}"?`,
+                  )
+                : false;
+            if (!leave) {
+              setStatusMessage(
+                `Imported workflow "${saved.slug}". Save your current changes before opening it.`,
+              );
+              return;
+            }
+          }
           if (onNavigateToFlow) {
             onNavigateToFlow(saved.slug);
           } else {

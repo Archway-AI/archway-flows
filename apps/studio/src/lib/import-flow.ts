@@ -268,6 +268,21 @@ export function previewStudioImport(input: PreviewStudioImportInput): StudioImpo
       ...(prefix ? { prefix } : {}),
       ...(input.authKind ? { authKind: input.authKind } : {}),
     });
+    const secretFindings = [
+      ...scanRawSecrets(generated.pack),
+      ...scanRawSecrets(generated.report),
+    ];
+    const hasEmbeddedServerCredentials =
+      typeof generated.report.baseUrl === 'string' &&
+      /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(generated.report.baseUrl);
+    if (secretFindings.length > 0 || hasEmbeddedServerCredentials) {
+      return blockedOpenApiPreview(
+        'RAW_SECRET_FORBIDDEN',
+        hasEmbeddedServerCredentials
+          ? 'OpenAPI server URL must not contain embedded credentials.'
+          : `${secretFindings[0]!.message} (${secretFindings[0]!.path})`,
+      );
+    }
     const tools: OpenApiToolPreviewItem[] = generated.pack.tools.map(tool => ({
       name: tool.name,
       title: tool.title,
@@ -306,10 +321,15 @@ export function previewStudioImport(input: PreviewStudioImportInput): StudioImpo
       warnings,
     };
   } catch (reason) {
-    return blockedOpenApiPreview(
-      'OPENAPI_IMPORT_FAILED',
-      reason instanceof Error ? reason.message : 'Unable to generate Connect pack from OpenAPI document.',
-    );
+    const rawMessage =
+      reason instanceof Error ? reason.message : 'Unable to generate Connect pack from OpenAPI document.';
+    if (scanRawSecrets(rawMessage).length > 0) {
+      return blockedOpenApiPreview(
+        'RAW_SECRET_FORBIDDEN',
+        'OpenAPI document contains raw credentials or secrets.',
+      );
+    }
+    return blockedOpenApiPreview('OPENAPI_IMPORT_FAILED', rawMessage);
   }
 }
 
@@ -347,7 +367,15 @@ export async function commitImportedStudioFlow(
   const trimmedSlug = explicitSlug?.trim();
 
   if (!dataSource.createNewFlow) {
-    if (trimmedSlug) baseCandidate.slug = trimmedSlug;
+    const existing = new Set((await dataSource.listFlowSummaries()).map(summary => summary.slug));
+    if (trimmedSlug) {
+      if (existing.has(trimmedSlug)) {
+        throw new Error(`Flow slug "${trimmedSlug}" already exists.`);
+      }
+      baseCandidate.slug = trimmedSlug;
+    } else {
+      baseCandidate.slug = allocateUniqueSlug(baseCandidate.slug, existing);
+    }
     return dataSource.saveDraft(baseCandidate);
   }
 

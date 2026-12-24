@@ -216,7 +216,7 @@ export function formatRunStepDiffOutput(step: StudioRunStep | undefined): string
   if (!step) return 'Not executed';
   if (step.outputCleared) return 'Output cleared';
   if (step.outputTruncated && step.output === undefined) return 'Output omitted (size limit)';
-  if (step.output === undefined) return 'null';
+  if (step.output === undefined) return 'No output';
   try {
     return JSON.stringify(step.output, null, 2) ?? String(step.output);
   } catch {

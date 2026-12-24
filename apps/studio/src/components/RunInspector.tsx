@@ -158,6 +158,7 @@ export function RunInspector({
   const [steps, setSteps] = useState<StudioRunStep[]>([]);
   const [verifiedRunId, setVerifiedRunId] = useState('');
   const [compareRunId, setCompareRunId] = useState('');
+  const [compareStepsRunId, setCompareStepsRunId] = useState('');
   const [compareSteps, setCompareSteps] = useState<StudioRunStep[]>([]);
   const [compareLoading, setCompareLoading] = useState(false);
   const [compareError, setCompareError] = useState('');
@@ -169,13 +170,15 @@ export function RunInspector({
   const [streamEpoch, setStreamEpoch] = useState(0);
   const [pinning, setPinning] = useState(false);
   const [pinNotice, setPinNotice] = useState('');
-  const [replayingNodeId, setReplayingNodeId] = useState<string | null>(null);
+  const [replayingStepKey, setReplayingStepKey] = useState<string | null>(null);
   const [replayNotice, setReplayNotice] = useState<{ message: string; newRunId?: string } | null>(null);
   const [error, setError] = useState('');
   const [pendingOverride, setPendingOverride] = useState<PendingReplayOverride | null>(null);
   const [revision, setRevision] = useState(0);
   const cancelButtonRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
+  const replayingRef = useRef(false);
+  replayingRef.current = replayingStepKey !== null;
   const onRunChangeRef = useRef(onRunChange);
   const onStepsLoadedRef = useRef(onStepsLoaded);
   const onDiffChangeRef = useRef(onDiffChange);
@@ -194,6 +197,7 @@ export function RunInspector({
 
   useEffect(() => {
     setCompareRunId('');
+    setCompareStepsRunId('');
     setCompareSteps([]);
     setCompareError('');
     setExpandedDiffNodes(new Set());
@@ -202,6 +206,7 @@ export function RunInspector({
   useEffect(() => {
     if (compareRunId && compareRunId === runId) {
       setCompareRunId('');
+      setCompareStepsRunId('');
       setCompareSteps([]);
       setCompareError('');
       setExpandedDiffNodes(new Set());
@@ -318,6 +323,7 @@ export function RunInspector({
 
   useEffect(() => {
     if (!compareRunId) {
+      setCompareStepsRunId('');
       setCompareSteps([]);
       setCompareLoading(false);
       setCompareError('');
@@ -325,6 +331,7 @@ export function RunInspector({
     }
     const targetRun = runs.find(item => item.id === compareRunId);
     if (!targetRun || targetRun.flowSlug !== flowSlug) {
+      setCompareStepsRunId('');
       setCompareSteps([]);
       setCompareLoading(false);
       return;
@@ -336,10 +343,12 @@ export function RunInspector({
       .getRunSteps(compareRunId)
       .then(detail => {
         if (!live) return;
+        setCompareStepsRunId(compareRunId);
         setCompareSteps(detail);
       })
       .catch((reason: unknown) => {
         if (!live) return;
+        setCompareStepsRunId('');
         setCompareSteps([]);
         setCompareError(reason instanceof Error ? reason.message : 'Unable to load comparison run steps');
       })
@@ -379,7 +388,7 @@ export function RunInspector({
       }
       if (event.key === 'Escape') {
         event.preventDefault();
-        setPendingOverride(null);
+        if (!replayingRef.current) setPendingOverride(null);
       }
     }
     document.addEventListener('keydown', onKeyDown);
@@ -400,9 +409,18 @@ export function RunInspector({
     [runs, runId],
   );
   const runDiff = useMemo(() => {
-    if (!runVerified || !activeRun || !compareRun || compareLoading || compareError) return null;
+    if (
+      !runVerified ||
+      !activeRun ||
+      !compareRun ||
+      compareLoading ||
+      compareError ||
+      compareStepsRunId !== compareRun.id
+    ) {
+      return null;
+    }
     return computeRunDiff(activeRun, steps, compareRun, compareSteps, nodeOrder);
-  }, [runVerified, activeRun, compareRun, compareLoading, compareError, steps, compareSteps, nodeOrder]);
+  }, [runVerified, activeRun, compareRun, compareLoading, compareError, compareStepsRunId, steps, compareSteps, nodeOrder]);
 
   useEffect(() => {
     onDiffChangeRef.current?.(runDiff?.divergedByNode ?? EMPTY_DIFF_MAP);
@@ -523,13 +541,13 @@ export function RunInspector({
       ? buildActionLedgerUrl(actionLedgerUrl, step.actionId)
       : null;
 
-  const replaying = replayingNodeId !== null;
+  const replaying = replayingStepKey !== null;
 
-  async function initiateReplay(fromNodeId: string) {
+  async function initiateReplay(fromNodeId: string, rowKey: string) {
     if (!canReplay || !isRecordedRun || !runId || !fromNodeId || replaying) return;
     setError('');
     setReplayNotice(null);
-    setReplayingNodeId(fromNodeId);
+    setReplayingStepKey(rowKey);
     try {
       const outcome = await requestNodeReplay(dataSource, runId, fromNodeId);
       if (outcome.kind === 'replayed') {
@@ -548,7 +566,7 @@ export function RunInspector({
         setError(outcome.message);
       }
     } finally {
-      setReplayingNodeId(null);
+      setReplayingStepKey(null);
     }
   }
 
@@ -556,7 +574,7 @@ export function RunInspector({
     if (!pendingOverride || replaying) return;
     setError('');
     setReplayNotice(null);
-    setReplayingNodeId(pendingOverride.fromNodeId);
+    setReplayingStepKey(`override:${pendingOverride.fromNodeId}`);
     try {
       const outcome = await confirmOverrideReplay(dataSource, pendingOverride);
       if (outcome.kind === 'replayed') {
@@ -575,7 +593,7 @@ export function RunInspector({
         setError(outcome.message);
       }
     } finally {
-      setReplayingNodeId(null);
+      setReplayingStepKey(null);
     }
   }
 
@@ -968,7 +986,7 @@ export function RunInspector({
                     <Clock3 size={14} aria-hidden="true" />
                   );
                 const key = stepSelectionKey(entry, index);
-                const rowReplaying = replayingNodeId === entry.nodeId;
+                const rowReplaying = replayingStepKey === key;
                 return (
                   <li key={key} className="studio-step-row">
                     <button
@@ -999,7 +1017,7 @@ export function RunInspector({
                         aria-label={`Replay from ${entry.nodeId}`}
                         title={`Replay from ${entry.nodeId}`}
                         disabled={replaying}
-                        onClick={() => void initiateReplay(entry.nodeId)}
+                        onClick={() => void initiateReplay(entry.nodeId, key)}
                       >
                         <RotateCcw size={13} aria-hidden="true" />
                         <span>{rowReplaying ? 'Replaying…' : 'Replay from here'}</span>
@@ -1158,10 +1176,10 @@ export function RunInspector({
                 type="button"
                 className="studio-button"
                 disabled={replaying}
-                onClick={() => void initiateReplay(step.nodeId)}
+                onClick={() => void initiateReplay(step.nodeId, `detail:${selectedStepKey}`)}
               >
                 <RotateCcw size={14} aria-hidden="true" />
-                <span>{replaying ? 'Replaying…' : 'Replay from here'}</span>
+                <span>{replayingStepKey === `detail:${selectedStepKey}` ? 'Replaying…' : 'Replay from here'}</span>
               </button>
             )}
           </div>
@@ -1172,7 +1190,7 @@ export function RunInspector({
         <div
           className="studio-modal-backdrop nokey"
           onMouseDown={event => {
-            if (event.target === event.currentTarget) setPendingOverride(null);
+            if (event.target === event.currentTarget && !replaying) setPendingOverride(null);
           }}
         >
           <div
@@ -1191,6 +1209,7 @@ export function RunInspector({
                 type="button"
                 className="studio-icon-button"
                 aria-label="Cancel replay override"
+                disabled={replaying}
                 onClick={() => setPendingOverride(null)}
               >
                 <X size={15} aria-hidden="true" />
@@ -1224,6 +1243,7 @@ export function RunInspector({
                 type="button"
                 className="studio-button studio-primary"
                 ref={cancelButtonRef}
+                disabled={replaying}
                 onClick={() => setPendingOverride(null)}
               >
                 Cancel

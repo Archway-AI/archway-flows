@@ -676,4 +676,100 @@ describe('Wave 3A Studio: unified import helper (n8n v2, Shopify Flow, OpenAPI C
     expect(attempted).toEqual(['imported-flow-2', 'imported-flow-3']);
     expect(saved.slug).toBe('imported-flow-3');
   });
+
+  it('allocates a unique slug instead of silently overwriting when createNewFlow is unavailable', async () => {
+    const flow = makeTestFlow({ slug: 'imported-flow' });
+    const savedSlugs: string[] = [];
+    const fallbackDs: Pick<StudioDataSource, 'createNewFlow' | 'saveDraft' | 'listFlowSummaries'> = {
+      async listFlowSummaries() {
+        return [{ slug: 'imported-flow', title: 'Existing', status: 'draft' }];
+      },
+      async saveDraft(candidate) {
+        savedSlugs.push(candidate.slug);
+        return candidate;
+      },
+    };
+    const saved = await commitImportedStudioFlow(fallbackDs, flow);
+    expect(saved.slug).toBe('imported-flow-2');
+    expect(savedSlugs).toEqual(['imported-flow-2']);
+    await expect(commitImportedStudioFlow(fallbackDs, flow, 'imported-flow')).rejects.toThrow(/already exists/i);
+  });
+
+  it('blocks OpenAPI Connect packs containing embedded server credentials or raw secrets', () => {
+    const credentialedSpec = [
+      'openapi: 3.1.0',
+      'info:',
+      '  title: Leaky API',
+      '  version: 1.0.0',
+      'servers:',
+      '  - url: https://user:pass@api.leaky.example/v1',
+      'paths:',
+      '  /ping:',
+      '    get:',
+      '      operationId: ping',
+      '      responses:',
+      '        "200":',
+      '          description: OK',
+    ].join('\n');
+    const credPreview = previewStudioImport({ tab: 'openapi', rawText: credentialedSpec });
+    expect(credPreview.ok).toBe(false);
+    if (credPreview.kind === 'openapi') expect(credPreview.pack).toBeNull();
+    expect(credPreview.errors.length).toBeGreaterThan(0);
+
+    const secretToken = `${'sk_live'}_${'0123456789abcdef0123456789abcdef'}`;
+    const secretExampleSpec = [
+      'openapi: 3.1.0',
+      'info:',
+      `  title: Secret ${secretToken}`,
+      '  version: 1.0.0',
+      'servers:',
+      '  - url: https://api.acme.example/v1',
+      'paths:',
+      '  /ping:',
+      '    get:',
+      '      operationId: ping',
+      '      responses:',
+      '        "200":',
+      '          description: OK',
+    ].join('\n');
+    const secretPreview = previewStudioImport({ tab: 'openapi', rawText: secretExampleSpec });
+    expect(secretPreview.ok).toBe(false);
+    if (secretPreview.kind === 'openapi') expect(secretPreview.pack).toBeNull();
+    expect(secretPreview.errors.length).toBeGreaterThan(0);
+    expect(secretPreview.errors[0]?.message.includes(secretToken)).toBe(false);
+  });
+
+  it('renders absent output distinctly from null output in run diff output formatting', () => {
+    const baseRun: StudioRun = { id: 'run_a', flowSlug: 'demo', status: 'succeeded' };
+    const compareRun: StudioRun = { id: 'run_b', flowSlug: 'demo', status: 'succeeded' };
+    const diff = computeRunDiff(
+      baseRun,
+      [{ nodeId: 'step_1', status: 'succeeded' }],
+      compareRun,
+      [{ nodeId: 'step_1', status: 'succeeded', output: null }],
+    );
+    expect(diff.entries[0]?.kind).toBe('output_changed');
+    expect(formatRunStepDiffOutput(diff.entries[0]?.baseStep)).toBe('No output');
+    expect(formatRunStepDiffOutput(diff.entries[0]?.compareStep)).toBe('null');
+  });
+
+  it('does not surface the raw REPLAY_NON_IDEMPOTENT_REFUSED code as ReplayConflictError.reason', async () => {
+    const client = new FlowsApiClient({
+      baseUrl: '/api/flows',
+      fetch: async () =>
+        new Response(
+          JSON.stringify({ error: 'REPLAY_NON_IDEMPOTENT_REFUSED', blockedNodes: ['charge_card'] }),
+          { status: 409, headers: { 'content-type': 'application/json' } },
+        ),
+    });
+    let caught: unknown;
+    try {
+      await client.replayRun('run_1', 'charge_card', false);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(ReplayConflictError);
+    expect((caught as ReplayConflictError).blockedNodes).toEqual(['charge_card']);
+    expect((caught as ReplayConflictError).reason).toBeUndefined();
+  });
 });
