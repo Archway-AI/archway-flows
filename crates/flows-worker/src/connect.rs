@@ -245,10 +245,13 @@ impl ConnectEndpointResolver {
         {
             return Ok(endpoint.clone());
         }
-        if let Some(store) = &self.dynamic
-            && let Some(endpoint) = store.resolve(org_id, profile_slug).await?
-        {
-            return Ok(endpoint);
+        if let Some(store) = &self.dynamic {
+            match store.resolve(org_id, profile_slug).await {
+                Ok(Some(endpoint)) => return Ok(endpoint),
+                Ok(None) => {}
+                Err(error) if self.default_fallback.is_none() => return Err(error),
+                Err(_) => {}
+            }
         }
         self.default_fallback
             .as_ref()

@@ -59,9 +59,17 @@ fn valid_token(token: &str) -> bool {
         && !token.chars().any(|c| c.is_control())
 }
 
+#[derive(Clone)]
+enum ResolvedBinding {
+    Ready(ConnectEndpoint),
+    TransientError { at: Instant },
+}
+
+type OrgBindings = BTreeMap<String, ResolvedBinding>;
+
 struct CachedOrg {
     fetched: Instant,
-    bindings: BTreeMap<String, ConnectEndpoint>,
+    bindings: OrgBindings,
 }
 
 #[derive(Default)]
@@ -145,23 +153,35 @@ impl ConnectBindingStore {
         org_id: &str,
         profile_slug: &str,
     ) -> Result<Option<ConnectEndpoint>, ConnectError> {
-        if let Some(settled) = self.settled(org_id) {
-            return settled.map(|bindings| bindings.get(profile_slug).cloned());
+        if let Some(settled) = self.settled(org_id, profile_slug) {
+            return Self::endpoint_for(settled, profile_slug);
         }
         let gate = self.enter_flight(org_id);
-        let result = self.resolve_in_flight(org_id, &gate).await;
+        let result = self.resolve_in_flight(org_id, profile_slug, &gate).await;
         self.leave_flight(org_id, gate);
-        result.map(|bindings| bindings.get(profile_slug).cloned())
+        Self::endpoint_for(result, profile_slug)
+    }
+
+    fn endpoint_for(
+        settled: Result<OrgBindings, ConnectError>,
+        profile_slug: &str,
+    ) -> Result<Option<ConnectEndpoint>, ConnectError> {
+        match settled?.get(profile_slug) {
+            Some(ResolvedBinding::Ready(endpoint)) => Ok(Some(endpoint.clone())),
+            Some(ResolvedBinding::TransientError { .. }) => Err(ConnectError::Transport),
+            None => Ok(None),
+        }
     }
 
     async fn resolve_in_flight(
         &self,
         org_id: &str,
+        profile_slug: &str,
         gate: &Arc<tokio::sync::Mutex<()>>,
-    ) -> Result<BTreeMap<String, ConnectEndpoint>, ConnectError> {
+    ) -> Result<OrgBindings, ConnectError> {
         let _turn = gate.lock().await;
         for _ in 0..MAX_FETCH_ATTEMPTS {
-            if let Some(settled) = self.settled(org_id) {
+            if let Some(settled) = self.settled(org_id, profile_slug) {
                 return settled;
             }
             let generation = self.generation(org_id);
@@ -183,10 +203,18 @@ impl ConnectBindingStore {
     fn settled(
         &self,
         org_id: &str,
-    ) -> Option<Result<BTreeMap<String, ConnectEndpoint>, ConnectError>> {
+        profile_slug: &str,
+    ) -> Option<Result<OrgBindings, ConnectError>> {
         let mut state = self.state.lock().unwrap();
         match state.cache.get(org_id) {
-            Some(entry) if entry.fetched.elapsed() < self.ttl => {
+            Some(entry)
+                if entry.fetched.elapsed() < self.ttl
+                    && !matches!(
+                        entry.bindings.get(profile_slug),
+                        Some(ResolvedBinding::TransientError { at })
+                            if at.elapsed() >= self.negative_ttl
+                    ) =>
+            {
                 return Some(Ok(entry.bindings.clone()));
             }
             Some(_) => {
@@ -229,12 +257,7 @@ impl ConnectBindingStore {
             .unwrap_or_default()
     }
 
-    fn store_if_current(
-        &self,
-        org_id: &str,
-        generation: u64,
-        bindings: &BTreeMap<String, ConnectEndpoint>,
-    ) -> bool {
+    fn store_if_current(&self, org_id: &str, generation: u64, bindings: &OrgBindings) -> bool {
         let mut state = self.state.lock().unwrap();
         let current = state.generations.get(org_id).copied().unwrap_or_default();
         if current != generation {
@@ -267,14 +290,14 @@ impl ConnectBindingStore {
     #[cfg(test)]
     pub(crate) fn store(&self, org_id: &str, bindings: BTreeMap<String, ConnectEndpoint>) {
         let mut state = self.state.lock().unwrap();
-        Self::insert(&mut state.cache, org_id, bindings);
+        let ready = bindings
+            .into_iter()
+            .map(|(profile, endpoint)| (profile, ResolvedBinding::Ready(endpoint)))
+            .collect();
+        Self::insert(&mut state.cache, org_id, ready);
     }
 
-    fn insert(
-        cache: &mut HashMap<String, CachedOrg>,
-        org_id: &str,
-        bindings: BTreeMap<String, ConnectEndpoint>,
-    ) {
+    fn insert(cache: &mut HashMap<String, CachedOrg>, org_id: &str, bindings: OrgBindings) {
         if cache.len() >= MAX_CACHED_ORGS
             && !cache.contains_key(org_id)
             && let Some(oldest) = cache
@@ -293,7 +316,7 @@ impl ConnectBindingStore {
         );
     }
 
-    async fn fetch(&self, org_id: &str) -> Result<BTreeMap<String, ConnectEndpoint>, ConnectError> {
+    async fn fetch(&self, org_id: &str) -> Result<OrgBindings, ConnectError> {
         let http = self.http.as_ref().ok_or(ConnectError::Transport)?;
         let path = format!("/v1/internal/connect-bindings/{org_id}");
         let signature = sign_internal_request(&self.secret, "GET", &path, &[], unix_secs_now());
@@ -334,19 +357,30 @@ impl ConnectBindingStore {
             if !binding.enabled || !valid_profile(&binding.profile_slug) {
                 continue;
             }
-            if !self.safe_endpoint(&binding.url).await? {
-                continue;
+            let transient = || ResolvedBinding::TransientError { at: Instant::now() };
+            match self.safe_endpoint(&binding.url).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => {
+                    bindings.insert(binding.profile_slug, transient());
+                    continue;
+                }
             }
-            let Some(bearer) = self.bearer_for(org_id, &binding).await? else {
-                continue;
-            };
-            bindings.insert(
-                binding.profile_slug,
-                ConnectEndpoint {
-                    url: binding.url,
-                    bearer,
-                },
-            );
+            match self.bearer_for(org_id, &binding).await {
+                Ok(Some(bearer)) => {
+                    bindings.insert(
+                        binding.profile_slug,
+                        ResolvedBinding::Ready(ConnectEndpoint {
+                            url: binding.url,
+                            bearer,
+                        }),
+                    );
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    bindings.insert(binding.profile_slug, transient());
+                }
+            }
         }
         Ok(bindings)
     }
@@ -684,11 +718,130 @@ mod tests {
             .with_negative_ttl(Duration::from_millis(60));
         let error = store.resolve("org_acme", "stripe").await.unwrap_err();
         assert_eq!(error.code(), ConnectError::Transport.code());
-        assert!(store.state.lock().unwrap().cache.is_empty());
+        assert!(matches!(
+            store.state.lock().unwrap().cache["org_acme"].bindings["stripe"],
+            ResolvedBinding::TransientError { .. }
+        ));
         secrets.unavailable.store(false, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(100)).await;
         let endpoint = store.resolve("org_acme", "stripe").await.unwrap().unwrap();
         assert_eq!(endpoint.bearer, "stripe-token");
+        assert_eq!(api.hits.load(Ordering::SeqCst), 2);
+    }
+
+    struct SelectiveSecrets {
+        failing: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SecretResolver for SelectiveSecrets {
+        async fn resolve_for_host(
+            &self,
+            _org_id: &str,
+            secret_ref: &str,
+            _target_host: &str,
+        ) -> Result<flows_http::SecretValue, flows_http::HttpError> {
+            if self.failing.lock().unwrap().iter().any(|r| r == secret_ref) {
+                Err(flows_http::HttpError::SecretResolutionUnavailable)
+            } else {
+                Ok(flows_http::SecretValue::new("tok"))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_broker_failure_for_one_profile_does_not_break_healthy_profiles() {
+        let api = api(json!({"bindings":[
+            wave4b_binding("stripe", "header_ref", Some("connect:stripe/api_token"), true),
+            wave4b_binding("hubspot", "header_ref", Some("connect:hubspot/api_token"), true),
+        ]}))
+        .await;
+        let secrets = Arc::new(SelectiveSecrets {
+            failing: Mutex::new(vec!["connect:hubspot/api_token".to_owned()]),
+        });
+        let store = store(&api)
+            .with_secret_resolver(secrets.clone())
+            .with_negative_ttl(Duration::from_millis(60));
+        assert_eq!(
+            store
+                .resolve("org", "stripe")
+                .await
+                .unwrap()
+                .unwrap()
+                .bearer,
+            "tok"
+        );
+        assert_eq!(
+            store.resolve("org", "hubspot").await.unwrap_err().code(),
+            ConnectError::Transport.code()
+        );
+        assert_eq!(
+            store.resolve("org", "hubspot").await.unwrap_err().code(),
+            ConnectError::Transport.code()
+        );
+        assert_eq!(api.hits.load(Ordering::SeqCst), 1);
+        secrets.failing.lock().unwrap().clear();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            store
+                .resolve("org", "hubspot")
+                .await
+                .unwrap()
+                .unwrap()
+                .bearer,
+            "tok"
+        );
+        assert_eq!(api.hits.load(Ordering::SeqCst), 2);
+        assert!(store.resolve("org", "stripe").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_dead_host_for_one_profile_does_not_break_healthy_profiles() {
+        let api = api(json!({"bindings":[
+            binding("stripe", "https://93.184.216.34/mcp", "good"),
+            binding("hubspot", "https://dead-host.invalid/mcp", "bad"),
+        ]}))
+        .await;
+        let store = ConnectBindingStore::new(&api.url, "secret")
+            .with_negative_ttl(Duration::from_millis(60));
+        assert_eq!(
+            store
+                .resolve("org", "stripe")
+                .await
+                .unwrap()
+                .unwrap()
+                .bearer,
+            "good"
+        );
+        assert_eq!(
+            store.resolve("org", "hubspot").await.unwrap_err().code(),
+            ConnectError::Transport.code()
+        );
+        assert_eq!(api.hits.load(Ordering::SeqCst), 1);
+        *api.body.lock().unwrap() = json!({"bindings":[
+            binding("stripe", "https://93.184.216.34/mcp", "good"),
+            binding("hubspot", "https://93.184.216.35/mcp", "fixed"),
+        ]});
+        assert!(store.resolve("org", "hubspot").await.is_err());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            store
+                .resolve("org", "hubspot")
+                .await
+                .unwrap()
+                .unwrap()
+                .bearer,
+            "fixed"
+        );
+        assert_eq!(
+            store
+                .resolve("org", "stripe")
+                .await
+                .unwrap()
+                .unwrap()
+                .bearer,
+            "good"
+        );
         assert_eq!(api.hits.load(Ordering::SeqCst), 2);
     }
 

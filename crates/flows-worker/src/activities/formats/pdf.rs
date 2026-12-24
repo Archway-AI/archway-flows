@@ -811,7 +811,7 @@ pub(crate) fn pdf_extract_text(input: &[u8], limits: &PdfLimits) -> Result<Value
     };
     let mut total = 0usize;
     let mut inflated_budget = limits
-        .max_text_bytes
+        .max_total_decoded_bytes
         .saturating_mul(4)
         .min(MAX_INFLATED_BYTES);
     for object in streams {
@@ -985,7 +985,7 @@ mod tests {
         };
         assert_eq!(
             pdf_extract_text(&two_page_pdf(), &tight),
-            Err(FormatError::BudgetExceeded)
+            Err(FormatError::LimitExceeded)
         );
         let few = PdfLimits {
             max_objects: 3,
@@ -1116,7 +1116,6 @@ mod tests {
         let pdf = build_pdf(&borrowed, "<< >>");
         let limits = PdfLimits {
             max_objects: 1_000,
-            max_text_bytes: 1_000,
             ..LIMITS
         };
         let started = std::time::Instant::now();

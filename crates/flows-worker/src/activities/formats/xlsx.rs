@@ -7,7 +7,8 @@ use super::xml::{XmlEvent, XmlLimits, XmlReader, local_name};
 use super::zip::{ZipArchive, ZipLimits};
 
 const MAX_COLUMNS: usize = 16_384;
-const MAX_CELLS: usize = 2_000_000;
+const MAX_CELLS: usize = 500_000;
+const MAX_IN_MEMORY_BYTES: usize = 128 * 1024 * 1024;
 const PART_LIMITS: XmlLimits = XmlLimits {
     max_depth: 32,
     max_nodes: usize::MAX,
@@ -15,6 +16,7 @@ const PART_LIMITS: XmlLimits = XmlLimits {
 };
 const CELL_OVERHEAD_BYTES: usize = 8;
 const KEY_ENTRY_OVERHEAD_BYTES: usize = 64;
+const SERIALIZED_ENTRY_OVERHEAD_BYTES: usize = 6;
 const EXACT_INT_LIMIT: f64 = 9_007_199_254_740_992.0;
 
 fn attr<'a>(attributes: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -366,6 +368,45 @@ fn header_names(rows: &[Vec<Value>]) -> Option<Vec<String>> {
     fits.then_some(names)
 }
 
+fn serialized_value_bytes(value: &Value) -> usize {
+    match value {
+        Value::String(text) => text.len() + 2,
+        Value::Null => 4,
+        _ => 8,
+    }
+}
+
+fn check_object_costs(
+    rows: &[Vec<Value>],
+    names: &[String],
+    max_output_bytes: usize,
+) -> Result<(), FormatError> {
+    let padded_rows = rows.len().saturating_sub(1);
+    if padded_rows.saturating_mul(names.len()) > MAX_CELLS {
+        return Err(FormatError::LimitExceeded);
+    }
+    let key_bytes: usize = names.iter().map(String::len).sum();
+    let in_memory = padded_rows.saturating_mul(
+        key_bytes.saturating_add(names.len().saturating_mul(KEY_ENTRY_OVERHEAD_BYTES)),
+    );
+    if in_memory > MAX_IN_MEMORY_BYTES {
+        return Err(FormatError::LimitExceeded);
+    }
+    let per_row_keys =
+        key_bytes.saturating_add(names.len().saturating_mul(SERIALIZED_ENTRY_OVERHEAD_BYTES));
+    let mut serialized = 0usize;
+    for row in rows.iter().skip(1) {
+        let cells: usize = row.iter().map(serialized_value_bytes).sum();
+        serialized = serialized
+            .saturating_add(per_row_keys)
+            .saturating_add(cells);
+        if serialized > max_output_bytes {
+            return Err(FormatError::LimitExceeded);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn xlsx_parse(
     input: &[u8],
     sheet_name: Option<&str>,
@@ -391,16 +432,7 @@ pub(crate) fn xlsx_parse(
     let rows = sheet_rows(&sheet, &strings, max_rows, max_output_bytes)?;
     let (columns, rows): (Vec<String>, Vec<Value>) = match header_names(&rows) {
         Some(names) => {
-            let padded_rows = rows.len().saturating_sub(1);
-            let padded_entries = padded_rows.saturating_mul(names.len());
-            let entry_bytes = names.iter().fold(0usize, |sum, key| {
-                sum.saturating_add(key.len() + KEY_ENTRY_OVERHEAD_BYTES)
-            });
-            if padded_entries > MAX_CELLS
-                || entry_bytes.saturating_mul(padded_rows) > max_output_bytes
-            {
-                return Err(FormatError::LimitExceeded);
-            }
+            check_object_costs(&rows, &names, max_output_bytes)?;
             let objects = rows
                 .into_iter()
                 .skip(1)
@@ -615,6 +647,40 @@ mod tests {
             Err(FormatError::LimitExceeded)
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn ordinary_wide_sheets_fit_the_default_output_budget() {
+        let mut sheet = String::from("<worksheet><sheetData><row>");
+        for column in 0..12 {
+            sheet.push_str(&format!(
+                "<c t=\"inlineStr\"><is><t>header{column:04}</t></is></c>"
+            ));
+        }
+        sheet.push_str("</row>");
+        for _ in 0..10_000 {
+            sheet.push_str("<row>");
+            for _ in 0..12 {
+                sheet.push_str("<c t=\"inlineStr\"><is><t>v</t></is></c>");
+            }
+            sheet.push_str("</row>");
+        }
+        sheet.push_str("</sheetData></worksheet>");
+        let entries = vec![
+            TestEntry::stored("xl/workbook.xml", WORKBOOK.as_bytes()),
+            TestEntry::stored("xl/_rels/workbook.xml.rels", RELS.as_bytes()),
+            TestEntry::stored("xl/worksheets/sheet1.xml", sheet.as_bytes()),
+        ];
+        let limits = ZipLimits {
+            max_entries: 20,
+            max_entry_uncompressed_bytes: 8_000_000,
+            max_total_uncompressed_bytes: 16_000_000,
+            max_ratio: 1_000,
+        };
+        let parsed =
+            xlsx_parse(&build_zip(&entries), None, &limits, 20_000, 8 * 1024 * 1024).unwrap();
+        assert_eq!(parsed["rowCount"], json!(10_000));
+        assert_eq!(parsed["columns"].as_array().unwrap().len(), 12);
     }
 
     #[test]
