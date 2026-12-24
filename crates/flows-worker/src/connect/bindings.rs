@@ -25,6 +25,7 @@ const MAX_TOKEN_BYTES: usize = 4096;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_FETCH_ATTEMPTS: usize = 3;
 pub const DEFAULT_NEGATIVE_TTL: Duration = Duration::from_secs(5);
+pub const BINDING_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -86,6 +87,7 @@ pub struct ConnectBindingStore {
     secret: String,
     ttl: Duration,
     negative_ttl: Duration,
+    resolve_timeout: Duration,
     allow_loopback: bool,
     secret_resolver: Option<Arc<dyn SecretResolver>>,
     state: Mutex<State>,
@@ -113,6 +115,7 @@ impl ConnectBindingStore {
             secret: internal_secret.to_owned(),
             ttl: DEFAULT_BINDING_TTL,
             negative_ttl: DEFAULT_NEGATIVE_TTL,
+            resolve_timeout: BINDING_RESOLVE_TIMEOUT,
             allow_loopback: false,
             secret_resolver: None,
             state: Mutex::default(),
@@ -136,6 +139,11 @@ impl ConnectBindingStore {
 
     pub fn with_negative_ttl(mut self, ttl: Duration) -> Self {
         self.negative_ttl = ttl;
+        self
+    }
+
+    pub fn with_resolve_timeout(mut self, timeout: Duration) -> Self {
+        self.resolve_timeout = timeout;
         self
     }
 
@@ -192,6 +200,9 @@ impl ConnectBindingStore {
                     }
                 }
                 Err(error) => {
+                    if let Some(cached) = self.refresh_transient(org_id, profile_slug) {
+                        return Ok(cached);
+                    }
                     self.record_failure(org_id);
                     return Err(error);
                 }
@@ -207,15 +218,12 @@ impl ConnectBindingStore {
     ) -> Option<Result<OrgBindings, ConnectError>> {
         let mut state = self.state.lock().unwrap();
         match state.cache.get(org_id) {
-            Some(entry)
-                if entry.fetched.elapsed() < self.ttl
-                    && !matches!(
-                        entry.bindings.get(profile_slug),
-                        Some(ResolvedBinding::TransientError { at })
-                            if at.elapsed() >= self.negative_ttl
-                    ) =>
-            {
-                return Some(Ok(entry.bindings.clone()));
+            Some(entry) if entry.fetched.elapsed() < self.ttl => {
+                let stale = matches!(
+                    entry.bindings.get(profile_slug),
+                    Some(ResolvedBinding::TransientError { at }) if at.elapsed() >= self.negative_ttl
+                );
+                return (!stale).then(|| Ok(entry.bindings.clone()));
             }
             Some(_) => {
                 state.cache.remove(org_id);
@@ -266,6 +274,18 @@ impl ConnectBindingStore {
         state.failures.remove(org_id);
         Self::insert(&mut state.cache, org_id, bindings.clone());
         true
+    }
+
+    fn refresh_transient(&self, org_id: &str, profile_slug: &str) -> Option<OrgBindings> {
+        let mut state = self.state.lock().unwrap();
+        let entry = state
+            .cache
+            .get_mut(org_id)
+            .filter(|entry| entry.fetched.elapsed() < self.ttl)?;
+        if let Some(ResolvedBinding::TransientError { at }) = entry.bindings.get_mut(profile_slug) {
+            *at = Instant::now();
+        }
+        Some(entry.bindings.clone())
     }
 
     fn record_failure(&self, org_id: &str) {
@@ -352,37 +372,61 @@ impl ConnectBindingStore {
         {
             return Err(ConnectError::Transport);
         }
-        let mut bindings = BTreeMap::new();
-        for binding in parsed.bindings {
-            if !binding.enabled || !valid_profile(&binding.profile_slug) {
-                continue;
-            }
-            let transient = || ResolvedBinding::TransientError { at: Instant::now() };
-            match self.safe_endpoint(&binding.url).await {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(_) => {
-                    bindings.insert(binding.profile_slug, transient());
-                    continue;
-                }
-            }
-            match self.bearer_for(org_id, &binding).await {
-                Ok(Some(bearer)) => {
-                    bindings.insert(
-                        binding.profile_slug,
-                        ResolvedBinding::Ready(ConnectEndpoint {
-                            url: binding.url,
-                            bearer,
-                        }),
-                    );
-                }
-                Ok(None) => {}
-                Err(_) => {
-                    bindings.insert(binding.profile_slug, transient());
-                }
-            }
+        let resolved = futures::future::join_all(
+            parsed
+                .bindings
+                .into_iter()
+                .filter(|binding| binding.enabled && valid_profile(&binding.profile_slug))
+                .map(|binding| self.resolve_binding(org_id, binding)),
+        )
+        .await;
+        let stored_at = Instant::now();
+        Ok(resolved
+            .into_iter()
+            .flatten()
+            .map(|(profile, outcome)| {
+                let resolved = match outcome {
+                    Ok(endpoint) => ResolvedBinding::Ready(endpoint),
+                    Err(_) => ResolvedBinding::TransientError { at: stored_at },
+                };
+                (profile, resolved)
+            })
+            .collect())
+    }
+
+    async fn resolve_binding(
+        &self,
+        org_id: &str,
+        binding: RemoteBinding,
+    ) -> Option<(String, Result<ConnectEndpoint, ConnectError>)> {
+        let outcome = tokio::time::timeout(
+            self.resolve_timeout,
+            self.binding_endpoint(org_id, &binding),
+        )
+        .await
+        .unwrap_or(Some(Err(ConnectError::Transport)))?;
+        Some((binding.profile_slug, outcome))
+    }
+
+    async fn binding_endpoint(
+        &self,
+        org_id: &str,
+        binding: &RemoteBinding,
+    ) -> Option<Result<ConnectEndpoint, ConnectError>> {
+        match self.safe_endpoint(&binding.url).await {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(error) => return Some(Err(error)),
         }
-        Ok(bindings)
+        self.bearer_for(org_id, binding)
+            .await
+            .transpose()
+            .map(|bearer| {
+                bearer.map(|bearer| ConnectEndpoint {
+                    url: binding.url.clone(),
+                    bearer,
+                })
+            })
     }
 
     async fn bearer_for(
@@ -843,6 +887,106 @@ mod tests {
             "good"
         );
         assert_eq!(api.hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_profile_refetch_keeps_healthy_bindings_cached() {
+        let api = api(json!({"bindings":[
+            wave4b_binding("stripe", "header_ref", Some("connect:stripe/api_token"), true),
+            wave4b_binding("hubspot", "header_ref", Some("connect:hubspot/api_token"), true),
+        ]}))
+        .await;
+        let secrets = Arc::new(SelectiveSecrets {
+            failing: Mutex::new(vec!["connect:hubspot/api_token".to_owned()]),
+        });
+        let store = Arc::new(
+            store(&api)
+                .with_secret_resolver(secrets)
+                .with_negative_ttl(Duration::from_millis(60)),
+        );
+        assert!(store.resolve("org", "stripe").await.unwrap().is_some());
+        assert!(store.resolve("org", "hubspot").await.is_err());
+        assert_eq!(api.hits.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        api.status.store(500, Ordering::SeqCst);
+        api.hold_first.store(true, Ordering::SeqCst);
+        let refetch = {
+            let store = store.clone();
+            tokio::spawn(async move { store.resolve("org", "hubspot").await })
+        };
+        while api.hits.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            store
+                .resolve("org", "stripe")
+                .await
+                .unwrap()
+                .unwrap()
+                .bearer,
+            "tok"
+        );
+        api.release.notify_one();
+        assert_eq!(
+            refetch.await.unwrap().unwrap_err().code(),
+            ConnectError::Transport.code()
+        );
+        assert_eq!(
+            store
+                .resolve("org", "stripe")
+                .await
+                .unwrap()
+                .unwrap()
+                .bearer,
+            "tok"
+        );
+        assert!(store.resolve("org", "hubspot").await.is_err());
+        assert_eq!(api.hits.load(Ordering::SeqCst), 2);
+        assert!(store.state.lock().unwrap().failures.is_empty());
+    }
+
+    struct HangingSecrets;
+
+    #[async_trait::async_trait]
+    impl SecretResolver for HangingSecrets {
+        async fn resolve_for_host(
+            &self,
+            _org_id: &str,
+            _secret_ref: &str,
+            _target_host: &str,
+        ) -> Result<flows_http::SecretValue, flows_http::HttpError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn hung_bindings_resolve_concurrently_and_share_one_negative_window() {
+        let api = api(json!({"bindings":[
+            wave4b_binding("stripe", "header_ref", Some("connect:stripe/api_token"), true),
+            wave4b_binding("hubspot", "header_ref", Some("connect:hubspot/api_token"), true),
+        ]}))
+        .await;
+        let timeout = Duration::from_millis(300);
+        let store = store(&api)
+            .with_secret_resolver(Arc::new(HangingSecrets))
+            .with_resolve_timeout(timeout)
+            .with_negative_ttl(Duration::from_millis(250));
+        let started = Instant::now();
+        assert!(store.resolve("org", "stripe").await.is_err());
+        assert!(started.elapsed() < timeout * 2);
+        let stamps: Vec<Instant> = store.state.lock().unwrap().cache["org"]
+            .bindings
+            .values()
+            .map(|binding| match binding {
+                ResolvedBinding::TransientError { at } => *at,
+                ResolvedBinding::Ready(_) => panic!("expected a transient error"),
+            })
+            .collect();
+        assert_eq!(stamps.len(), 2);
+        assert_eq!(stamps[0], stamps[1]);
+        assert!(stamps[0] >= started + timeout);
+        assert!(store.resolve("org", "hubspot").await.is_err());
+        assert_eq!(api.hits.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
