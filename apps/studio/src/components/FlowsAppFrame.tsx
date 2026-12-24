@@ -80,7 +80,8 @@ function safeDecodeSegment(raw: string): string {
 
 function defaultPageMeta(pathname: string, appName: string): { title: string; currentId?: string } {
   if (pathname.startsWith('/runs')) return { title: 'Runs', currentId: 'runs' };
-  if (pathname.startsWith('/extensions')) return { title: 'Extensions', currentId: 'extensions' };
+  if (pathname.startsWith('/app-steps')) return { title: 'App steps', currentId: 'app-steps' };
+  if (pathname.startsWith('/templates')) return { title: 'Templates', currentId: 'flows' };
   if (pathname.startsWith('/settings')) return { title: `${appName} settings`, currentId: 'settings' };
   if (pathname.startsWith('/sign-in')) return { title: 'Sign in', currentId: undefined };
   if (pathname.startsWith('/flows/')) return { title: safeDecodeSegment(pathname.slice('/flows/'.length)), currentId: 'flows' };
@@ -132,7 +133,7 @@ export function FlowsAppFrame({
           items: [
             { id: 'flows', label: appName, href: '/', icon: 'flow' },
             { id: 'runs', label: 'Runs', href: '/runs', icon: 'clock' },
-            { id: 'extensions', label: 'Extensions', href: '/extensions', icon: 'grid' },
+            { id: 'app-steps', label: 'App steps', href: '/app-steps', icon: 'grid' },
           ],
         },
       ],

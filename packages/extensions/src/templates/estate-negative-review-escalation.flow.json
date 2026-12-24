@@ -2,7 +2,7 @@
   "schema": "archway.flows.definition.v1",
   "slug": "estate-negative-review-escalation",
   "title": "Escalate a negative review across support, CRM and marketing",
-  "description": "When a low rating from a verified purchase is published, immediately or after moderation, refresh the review and verify its review, store, product, customer and order identifiers plus pending alert status before looking up the order and CRM account. If the review is still published from a verified purchase with a pending alert, the CRM account has non-blank company_id and owner_id, and the refreshed order matches with standing payment, follow what the review reports about its Helpdesk ticket. When none is open, call helpdesk_create_ticket_if_no_open so Connect atomically opens a priority ticket only if none exists for that review, validate non-blank ticket_id, boolean created and matching existing_open_ticket_id before continuing, then link the ticket on the CRM account and tag the profile to skip promotions. When an open ticket is already named, finish the CRM record and promotion tag without opening a second ticket. Every write is keyed to the review and alert.",
+  "description": "When a one- or two-star review from a verified purchase is published, check the review, the order and the customer. Open a priority ticket in Help Desk if none is open, add a note in CRM and pause promotions for that customer.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },

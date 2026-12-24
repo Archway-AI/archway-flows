@@ -74,9 +74,27 @@ export interface StudioRunStep {
   receiptId?: string;
   error?: string;
 }
+/** What starts an automation, without the rest of its definition. */
+export interface StudioTriggerSummary { type: string; eventName?: string; provider?: string }
+export interface StudioLastRun {
+  id: string;
+  status: StudioRunStatus;
+  startedAt?: string;
+  finishedAt?: string;
+  errorSummary?: string;
+  /** The server's answer to whether a person has to approve something. */
+  awaitingApproval?: boolean;
+  dryRun?: boolean;
+}
 export interface StudioRun {
   id: string;
   flowSlug: string;
+  flowTitle?: string;
+  trigger?: StudioTriggerSummary;
+  /** The server's answer to whether a person has to approve something. */
+  awaitingApproval?: boolean;
+  /** The open approval in Action Ledger this run waits for. */
+  pendingActionId?: string;
   flowVersionId?: string;
   isEmbeddedChild?: boolean;
   status: StudioRunStatus;
@@ -89,7 +107,16 @@ export interface StudioRun {
   executedExternalWrites?: 0;
   webhookResponse?: DryRunWebhookResponse;
 }
-export interface StudioFlowSummary { slug: string; title: string; description?: string; status: string; activeVersionNum?: number }
+export interface StudioFlowSummary {
+  slug: string;
+  title: string;
+  description?: string;
+  status: string;
+  activeVersionNum?: number;
+  trigger?: StudioTriggerSummary;
+  /** Null when it never ran. Missing when the server does not say. */
+  lastRun?: StudioLastRun | null;
+}
 export interface StudioFlowVersion {
   id: string;
   version: number;

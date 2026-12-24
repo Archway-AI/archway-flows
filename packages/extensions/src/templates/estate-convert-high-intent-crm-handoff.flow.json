@@ -1,8 +1,8 @@
 {
   "schema": "archway.flows.definition.v1",
   "slug": "estate-convert-high-intent-crm-handoff",
-  "title": "Hand a high-intent abandoned checkout to sales",
-  "description": "When a checkout session worth at least 25,000 cents is abandoned at checkout or payment, confirm the event's person key matches the named customer alongside a session, visitor and abandonment step. Wait one hour and refresh that session, experiment and CRM account. If the refreshed funnel matches the session, visitor and customer, the experiment matches, the funnel reports no conversion and a pre-purchase step, intent is at least 7,500 basis points, the guardrail is healthy or warning, and CRM company_id and owner_id are non-blank, upsert a CRM deal, verify a non-blank deal id and log a note distinguishing the original abandonment step from the one-hour recheck state. Then refresh the Campaigns profile, confirm linked_customer_id matches and profile_id is non-blank, and enroll that canonical profile_id only if subscribed, unsuppressed, unpaused and without suppression tags. Deal, activity and enrollment keys hash customer and session.",
+  "title": "Follow up when a likely buyer leaves checkout",
+  "description": "When someone leaves a checkout worth $250 or more, wait an hour and check again. If they still have not bought and show strong interest, open a deal with a note in CRM. If they can receive marketing, start a follow-up in Campaigns.",
   "tenant": {
     "connectProfileSlug": "store-primary",
     "consentPolicy": {

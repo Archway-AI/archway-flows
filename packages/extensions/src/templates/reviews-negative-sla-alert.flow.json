@@ -1,8 +1,8 @@
 {
   "schema": "archway.flows.definition.v1",
   "slug": "reviews-negative-sla-alert",
-  "title": "Flag low ratings for support follow-up",
-  "description": "Route published one- and two-star ratings to Helpdesk and Slack for follow-up under 16 CFR 465.7. Leave the review published and share only identifiers and counts.",
+  "title": "Flag low review ratings for support",
+  "description": "When a 1- or 2-star review is published, alert Help Desk and Slack so support can follow up while keeping the review live.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },

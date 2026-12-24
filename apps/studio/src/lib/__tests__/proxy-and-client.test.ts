@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
-import { FlowsApiClient } from '../api-client';
+import { createApiDataSource, FlowsApiClient } from '../api-client';
 import { GET, POST } from '../../app/api/flows/[...path]/route';
 
 describe('FlowsApiClient browser fetch receiver safety', () => {
@@ -22,6 +22,91 @@ describe('FlowsApiClient browser fetch receiver safety', () => {
     const client = new FlowsApiClient({ baseUrl: '/api/flows' });
     const result = await client.listFlows();
     expect(result).toEqual({ flows: [] });
+  });
+});
+
+describe('What a person reads when the API fails', () => {
+  const failure = async (answer: () => Promise<Response>): Promise<{ message: string; status: number }> => {
+    const client = new FlowsApiClient({ baseUrl: '/api/flows', fetch: answer });
+    return client.listFlows().then(
+      () => { throw new Error('expected a failure'); },
+      (reason: { message: string; status: number }) => ({ message: reason.message, status: reason.status }),
+    );
+  };
+  const json = (status: number, body: unknown) => async () => new Response(JSON.stringify(body), { status });
+
+  it('never shows the page of a gateway', async () => {
+    const page = '<!DOCTYPE html><html><body>upstream connect error</body></html>';
+    expect(await failure(async () => new Response(page, { status: 503 }))).toEqual({
+      message: 'The server is not answering. Try again in a moment.',
+      status: 503,
+    });
+    expect((await failure(async () => new Response(page, { status: 404 }))).message).toBe(
+      'The server refused this request (404).',
+    );
+  });
+
+  it('says it when there is no answer at all', async () => {
+    expect(await failure(() => Promise.reject(new TypeError('Failed to fetch')))).toEqual({
+      message: 'The server is not answering. Try again in a moment.',
+      status: 0,
+    });
+  });
+
+  it('puts the codes a person meets into words and keeps every other message', async () => {
+    expect((await failure(json(502, { ok: false, error: 'upstream_unavailable' }))).message).toBe(
+      'The server is not answering. Try again in a moment.',
+    );
+    expect((await failure(json(401, { ok: false, error: 'unauthorized' }))).message).toBe(
+      'You are not signed in, or your sign-in has ended. Sign in again.',
+    );
+    expect((await failure(json(400, { error: 'invalid', message: 'Cron needs five fields.' }))).message).toBe(
+      'Cron needs five fields.',
+    );
+  });
+});
+
+describe('What the lists say about an automation and a run', () => {
+  const source = (body: unknown) =>
+    createApiDataSource(new FlowsApiClient({
+      baseUrl: '/api/flows',
+      fetch: async () => new Response(JSON.stringify(body), { status: 200 }),
+    }));
+  const flow = { slug: 'order-hold', title: 'Hold large orders', status: 'active' };
+
+  it('reads the start and the last run', async () => {
+    const [ran, never] = await source({
+      flows: [
+        {
+          ...flow,
+          trigger: { type: 'connections_event', event_name: 'order_created' },
+          last_run: { id: 'run_1', status: 'failed', started_at: '2026-12-23T10:00:00Z', error_summary: 'timeout' },
+        },
+        { ...flow, last_run: null },
+      ],
+    }).listFlowSummaries();
+    expect(ran).toMatchObject({
+      trigger: { type: 'connections_event', eventName: 'order_created' },
+      lastRun: { id: 'run_1', status: 'failed', startedAt: '2026-12-23T10:00:00Z', errorSummary: 'timeout' },
+    });
+    expect(never?.lastRun).toBeNull();
+  });
+
+  it('claims nothing when an older server says nothing', async () => {
+    const [summary] = await source({ flows: [flow] }).listFlowSummaries();
+    expect(summary).toEqual(flow);
+  });
+
+  it('reads the name and the open approval of a run', async () => {
+    const [run] = await source({
+      runs: [{ id: 'run_1', flow_slug: 'order-hold', flow_title: 'Hold large orders', status: 'waiting_approval', awaiting_approval: true, pending_action_id: 'act_9' }],
+    }).listRuns();
+    expect(run).toMatchObject({ flowTitle: 'Hold large orders', awaitingApproval: true, pendingActionId: 'act_9' });
+  });
+
+  it('reads that the last run waits for a person while its status still says running', async () => {
+    const [summary] = await source({ flows: [{ ...flow, last_run: { id: 'run_1', status: 'running', awaiting_approval: true } }] }).listFlowSummaries();
+    expect(summary?.lastRun).toMatchObject({ status: 'running', awaitingApproval: true });
   });
 });
 

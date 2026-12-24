@@ -798,14 +798,14 @@ function pinFor(name: string): string {
 const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
   {
     slug: 'stripe-dispute-poll-triage',
-    title: 'Stripe Dispute Poll & Governed Triage',
+    title: 'Review large Stripe disputes',
     category: 'payments',
-    description: 'Durably poll Stripe disputes on a Temporal Schedule and require Action Ledger approval before escalating high-value disputes to Slack.',
+    description: 'When Stripe reports a dispute of $100 or more, ask for approval and then post it in Slack.',
     connectors: ['stripe', 'slack'],
     definition: {
       schema: 'archway.flows.definition.v1',
       slug: 'stripe-dispute-poll-triage',
-      title: 'Stripe Dispute Poll & Governed Triage',
+      title: 'Review large Stripe disputes',
       tenant: { connectProfileSlug: 'store-primary', consentPolicy: { cancelOnWithdrawal: true } },
       trigger: {
         id: 'poll_stripe_disputes',
@@ -896,14 +896,14 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
   },
   {
     slug: 'support-intake-form-routing',
-    title: 'Support Intake Form to Linear & Instant Receipt',
+    title: 'Send urgent requests from a form to Linear',
     category: 'support',
-    description: 'Accept signed form submissions, route urgent requests to Linear, and respond synchronously to the form caller.',
+    description: 'When someone marks a request in the form as urgent, open an issue in Linear. Every sender gets a reply right away.',
     connectors: ['linear'],
     definition: {
       schema: 'archway.flows.definition.v1',
       slug: 'support-intake-form-routing',
-      title: 'Support Intake Form to Linear & Instant Receipt',
+      title: 'Send urgent requests from a form to Linear',
       tenant: { connectProfileSlug: 'store-primary', consentPolicy: { cancelOnWithdrawal: true } },
       trigger: {
         id: 'intake_form',
@@ -965,20 +965,20 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
   },
   {
     slug: 'ops-assistant-chat-triage',
-    title: 'Ops Chat Order Lookup Assistant',
+    title: 'Look up an order from a chat message',
     category: 'commerce',
-    description: 'Handle inbound chat messages, look up the referenced Shopify order, and return a synchronous chat response.',
+    description: 'When a chat message comes with an order ID from your site, look up that order in Shopify and reply with its shipping status. It does not read an ID typed into the message.',
     connectors: ['shopify'],
     definition: {
       schema: 'archway.flows.definition.v1',
       slug: 'ops-assistant-chat-triage',
-      title: 'Ops Chat Order Lookup Assistant',
+      title: 'Look up an order from a chat message',
       tenant: { connectProfileSlug: 'store-primary', consentPolicy: { cancelOnWithdrawal: true } },
       trigger: {
         id: 'ops_chat',
         type: 'chat',
         authMode: 'public_signed',
-        welcomeMessage: 'Share an order ID to inspect fulfillment status.',
+        welcomeMessage: 'I can tell you the shipping status of the order this chat was opened for.',
         maxMessageBytes: 4096,
       },
       nodes: [
@@ -1026,14 +1026,14 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
   },
   {
     slug: 'shipstation-delay-human-resume',
-    title: 'ShipStation Delay Poll & Human Resume Escalation',
+    title: 'Follow up on shipments nobody has confirmed',
     category: 'operations',
-    description: 'Poll awaiting ShipStation shipments, pause on human resolution input via hold_until, and notify Slack if unaddressed.',
+    description: 'Check ShipStation every 15 minutes for waiting shipments. If nobody confirms one within four hours, post it in Slack.',
     connectors: ['shipstation', 'slack'],
     definition: {
       schema: 'archway.flows.definition.v1',
       slug: 'shipstation-delay-human-resume',
-      title: 'ShipStation Delay Poll & Human Resume Escalation',
+      title: 'Follow up on shipments nobody has confirmed',
       tenant: { connectProfileSlug: 'store-primary', consentPolicy: { cancelOnWithdrawal: true } },
       trigger: {
         id: 'poll_shipments',

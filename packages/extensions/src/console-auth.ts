@@ -4,7 +4,7 @@ import { isObject } from './json-schema.js';
 
 export interface ConsoleJwks { keys: JsonWebKey[] }
 export interface ConsoleAuthConfig { issuerUrl: string; resourceUri: string; jwks?: ConsoleJwks; jwksUri?: string; clockSkewSeconds?: number; requiredScopes?: readonly string[]; acceptProfileScope?: boolean; firstPartyClientIds?: readonly string[]; allowLoopbackHttp?: boolean; jwksCacheTtlSeconds?: number; jwksCooldownSeconds?: number; jwksRefreshCooldownMs?: number; allowedJwksOrigins?: readonly string[]; allowedClientIds?: readonly string[]; maxTokenLifetimeSeconds?: number; now?: () => number }
-export type ConsoleAuthSuccess = { ok: true; actorKind: 'person'; expiresAtMs: number; subject: string; orgId: string; orgRole: string; storeId?: string; storeRole?: string; scopes: string[]; clientId?: string; firstPartyProfileSession?: boolean };
+export type ConsoleAuthSuccess = { ok: true; actorKind: 'person'; expiresAtMs: number; subject: string; orgId: string; orgRole: string; storeId?: string; storeRole?: string; scopes: string[]; clientId?: string; firstPartyProfileSession?: boolean; name?: string };
 /** Failure reason is internal audit data. HTTP callers must expose only error, never reason, in response bodies or WWW-Authenticate. */
 export type ConsoleAuthResult = ConsoleAuthSuccess | { ok: false; status: 401 | 403 | 503; error: string; reason: string };
 const unauthorized = (reason: string): ConsoleAuthResult => ({ ok: false, status: 401, error: 'invalid_token', reason });
@@ -136,10 +136,11 @@ export async function verifyConsoleToken(token: string, config: ConsoleAuthConfi
     if (payload.scope !== undefined && typeof payload.scope !== 'string') return unauthorized('invalid_scope');
     const scopes = typeof payload.scope === 'string' ? payload.scope.split(/\s+/).filter(Boolean) : [];
     const clientIdClaim = typeof (payload.client_id ?? payload.azp) === 'string' ? ((payload.client_id ?? payload.azp) as string) : undefined;
+    const name = scopes.includes('profile') && typeof payload.name === 'string' ? payload.name.replace(/[\p{Cc}\p{Cf}]/gu, '').trim() : '';
     const isFirstPartyProfile = config.acceptProfileScope === true && Boolean(clientIdClaim && config.firstPartyClientIds?.includes(clientIdClaim)) && scopes.includes('profile') && !scopes.some(s => s.startsWith('flows:'));
     const required = config.requiredScopes?.length ? config.requiredScopes : (isFirstPartyProfile ? [] : ['flows:read']);
     if (required.some(scope => !scopes.includes(scope))) return { ok: false, status: 403, error: 'insufficient_scope', reason: 'insufficient_scope' };
-    return { ok: true, actorKind: 'person', expiresAtMs: payload.exp * 1000, subject: payload.sub, orgId: payload.org_id, orgRole: payload.org_role, storeId: hasStoreId ? payload.store_id as string : undefined, storeRole: hasStoreRole ? payload.store_role as string : undefined, scopes, ...(clientIdClaim ? { clientId: clientIdClaim } : {}), ...(isFirstPartyProfile ? { firstPartyProfileSession: true } : {}) };
+    return { ok: true, actorKind: 'person', expiresAtMs: payload.exp * 1000, subject: payload.sub, orgId: payload.org_id, orgRole: payload.org_role, storeId: hasStoreId ? payload.store_id as string : undefined, storeRole: hasStoreRole ? payload.store_role as string : undefined, scopes, ...(clientIdClaim ? { clientId: clientIdClaim } : {}), ...(isFirstPartyProfile ? { firstPartyProfileSession: true } : {}), ...(name && name.length <= 200 ? { name } : {}) };
   } catch (error) { return error instanceof JwksUnavailable ? { ok: false, status: 503, error: 'temporarily_unavailable', reason: 'jwks_unavailable' } : unauthorized('invalid_token'); }
 }
 export const FLOWS_CONSOLE_APP_MANIFEST = {

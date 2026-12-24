@@ -8,12 +8,7 @@ import { createApiDataSource, FlowsApiClient } from '../api-client';
 import { computeAutoLayout, estimateNodeHeight, insertNodeIntoFlow, isValidPortConnection, listOpenOutputPorts, reactFlowToFlow, resolveNonOverlappingPosition, roundCoordinate, type StudioGraphNode } from '../graph';
 import {
   createTemplateCopy,
-  describeFlowTrigger,
-  filterDirectoryEntries,
-  filterTemplates,
   nextTemplateCopySlug,
-  normalizeDirectoryTab,
-  summarizeDirectory,
 } from '../overview';
 import {
   buildNodePalette,
@@ -297,45 +292,7 @@ describe('contextual node insertion', () => {
   });
 });
 
-describe('overview helpers', () => {
-  const entries = [
-    { flow: { ...sampleFlow(), slug: 'paid-orders', title: 'Paid orders' }, status: 'active' },
-    { flow: { ...sampleFlow(), slug: 'refunds', title: 'Refund triage', description: 'Stripe disputes' }, status: 'draft' },
-    { flow: { ...sampleFlow(), slug: 'old', title: 'Old flow' }, status: 'inactive' },
-  ];
-
-  it('normalizes the URL tab parameter', () => {
-    expect(normalizeDirectoryTab('templates')).toBe('templates');
-    expect(normalizeDirectoryTab(null)).toBe('workflows');
-    expect(normalizeDirectoryTab('bogus')).toBe('workflows');
-  });
-
-  it('summarizes KPI counts from flow summaries and templates', () => {
-    expect(summarizeDirectory(entries, 19)).toEqual({ total: 3, active: 1, drafts: 1, templates: 19 });
-    expect(summarizeDirectory([], 0)).toEqual({ total: 0, active: 0, drafts: 0, templates: 0 });
-  });
-
-  it('filters flows by text and status', () => {
-    expect(filterDirectoryEntries(entries, 'stripe', '').map(entry => entry.flow.slug)).toEqual(['refunds']);
-    expect(filterDirectoryEntries(entries, '', 'active').map(entry => entry.flow.slug)).toEqual(['paid-orders']);
-    expect(filterDirectoryEntries(entries, '  ', '')).toHaveLength(3);
-  });
-
-  it('filters templates by category and app', () => {
-    const templates = listAllStudioTemplates();
-    expect(filterTemplates(templates, '', '')).toHaveLength(templates.length);
-    const first = templates[0]!;
-    expect(filterTemplates(templates, first.category, '').every(template => template.category === first.category)).toBe(true);
-    const app = first.apps[0]!;
-    expect(filterTemplates(templates, '', app).every(template => template.apps.includes(app))).toBe(true);
-  });
-
-  it('describes triggers for flow cards', () => {
-    expect(describeFlowTrigger(sampleFlow())).toBe('manual');
-    expect(describeFlowTrigger({ ...sampleFlow(), trigger: { id: 'start', type: 'webhook', provider: 'stripe' } })).toBe('stripe webhook');
-    expect(describeFlowTrigger({ ...sampleFlow(), trigger: { id: 'start', type: 'connections_event', eventName: 'order_paid' } })).toBe('order_paid');
-  });
-
+describe('copies of a template', () => {
   it('allocates unique template copy slugs', () => {
     expect(nextTemplateCopySlug('welcome', new Set())).toBe('welcome-copy');
     expect(nextTemplateCopySlug('welcome', new Set(['welcome-copy', 'welcome-copy-2']))).toBe('welcome-copy-3');
@@ -830,7 +787,7 @@ describe('round 2 review regressions', () => {
     expect(nextTabIndex(0, 'End', 2)).toBe(1);
     expect(nextTabIndex(0, 'Enter', 2)).toBeNull();
     expect(nextTabIndex(0, 'ArrowRight', 0)).toBeNull();
-    for (const file of ['../../components/NodeInspector.tsx', '../../app/_components/DirectoryPages.tsx']) {
+    for (const file of ['../../components/NodeInspector.tsx', '../../components/ImportFlowModal.tsx']) {
       const source = readFileSync(new URL(file, import.meta.url), 'utf8');
       expect(source).toContain('handleTablistKeyDown(');
       expect(source).toMatch(/tabIndex=\{[^}]*\? 0 : -1\}/);
@@ -902,8 +859,8 @@ describe('round 3 review regressions', () => {
     const workspace = readFileSync(new URL('../../components/FlowsStudioWorkspace.tsx', import.meta.url), 'utf8');
     expect(workspace).toMatch(/if \(plan === 'save-then-simulate'\) \{\s*const savedForDryRun = await dataSource\.saveDraft/);
     expect(workspace.match(/dataSource\.saveDraft\(flowForDryRun\)/g)).toHaveLength(1);
-    const directory = readFileSync(new URL('../../app/_components/DirectoryPages.tsx', import.meta.url), 'utf8');
-    expect(directory).toContain('className="studio-flow-card" href={`/flows/${encodeURIComponent(flow.slug)}`}');
+    const directory = readFileSync(new URL('../../app/_components/AutomationsPage.tsx', import.meta.url), 'utf8');
+    expect(directory).toContain('const href = `/flows/${encodeURIComponent(row.slug)}`;');
   });
 
   it('keeps the selected node and inspector drafts mounted while the picker is open', () => {
@@ -1217,17 +1174,6 @@ describe('round 4 review regressions', () => {
     const rule = css.slice(selected, css.indexOf('}', selected));
     expect(rule).toContain('.studio-flow-node.is-shape-check.is-selected.is-path-failed .studio-check-outline polygon');
     expect(rule).toMatch(/stroke: var\(--studio-node-selected\);\s*stroke-width: 3;\s*filter: drop-shadow/);
-  });
-
-  it('keeps both overview tab panels in the DOM so aria-controls always resolves', () => {
-    const directory = readFileSync(new URL('../../app/_components/DirectoryPages.tsx', import.meta.url), 'utf8');
-    for (const panel of ['workflows', 'templates']) {
-      expect(directory).toContain(`aria-controls="studio-overview-panel-${panel}"`);
-      expect(directory).toMatch(
-        new RegExp(`id="studio-overview-panel-${panel}"\\s+aria-labelledby="studio-overview-tab-${panel}"\\s+hidden=\\{tab !== '${panel}'\\}`),
-      );
-    }
-    expect(directory).not.toContain("tab === 'templates' ? (");
   });
 });
 
@@ -3281,13 +3227,10 @@ describe('Codex round 12 regressions', () => {
     expect(inspector).toContain('pinnedValueKey={flow.pinData && Object.hasOwn(flow.pinData, node.id) ? pinValueKey(flow.pinData[node.id]) : null}');
   });
 
-  it('wraps 63-character slugs inside mobile workflow cards', () => {
+  it('wraps a long name inside its row in the list of automations', () => {
     const css = read('../../studio.css');
-    expect(css).toMatch(/\.studio-flow-card-meta \{[^}]*min-width: 0;[^}]*\}/);
-    expect(css).toMatch(/\.studio-flow-card-meta > \* \{\s*min-width: 0;\s*overflow-wrap: anywhere;\s*word-break: break-word;\s*\}/);
-    expect(css).toMatch(/\.studio-flow-card > \.studio-live-pill \{\s*flex-shrink: 0;\s*\}/);
-    expect(css).toMatch(/\.studio-flow-card-copy \{[^}]*min-width: 0;[^}]*\}/);
-    expect(read('../../app/_components/DirectoryPages.tsx')).toContain('<span className="studio-flow-card-meta">\n                          <span className="mono">{flow.slug}</span>');
+    expect(css).toMatch(/\.studio-auto-table td \{\s*min-width: 0;\s*overflow-wrap: anywhere;/);
+    expect(read('../../app/_components/AutomationsPage.tsx')).toContain('className="studio-auto-table"');
   });
 
   it('keeps step-test signatures order-independent and clears handled canvas focus requests', () => {

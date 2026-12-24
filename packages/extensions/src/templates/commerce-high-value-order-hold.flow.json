@@ -2,7 +2,7 @@
   "schema": "archway.flows.definition.v1",
   "slug": "commerce-high-value-order-hold",
   "title": "Review high-value orders before fulfillment",
-  "description": "Ask for approval to hold orders worth at least 50,000 cents. Notify fulfillment when a hold succeeds and tag orders that did not receive approval.",
+  "description": "Ask for approval to hold orders worth $500 or more. Notify fulfillment when a hold succeeds and tag orders that did not receive approval.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },

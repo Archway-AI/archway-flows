@@ -1,8 +1,8 @@
 {
   "schema": "archway.flows.definition.v1",
   "slug": "reviews-moderation-approval",
-  "title": "Review a day-three moderation flag",
-  "description": "Ask a moderator to confirm evidence of a fake or incentivized review under 16 CFR 465.7 before hiding it. If approval is rejected or expires, alert the moderation team.",
+  "title": "Review a flagged review on day 3",
+  "description": "Ask a moderator to confirm that a flagged review is fake or was rewarded before it is hidden. If they do not approve, alert the team in Slack.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },

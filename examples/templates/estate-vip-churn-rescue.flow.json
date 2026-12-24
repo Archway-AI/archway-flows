@@ -2,7 +2,7 @@
   "schema": "archway.flows.definition.v1",
   "slug": "estate-vip-churn-rescue",
   "title": "Rescue a VIP subscriber who asks to cancel",
-  "description": "When a subscriber asks to cancel, refresh the contract and CRM account. Deterministic per-request event IDs deduplicate redeliveries at trigger ingress so competing approvals are not opened, and downstream writes reuse hashed keys derived from the contract and cancellation request. If the refreshed contract matches the event with valid CAS fields and CRM IDs, no offer applied yet for that request, and VIP, strategic or 250,000-cent LTV status, open a Helpdesk ticket, verify a non-blank ticket_id, create a CRM owner task, pause promotions, compute an offer up to 15% within 1,500 cents and request approval. When approved, call subscriptions_apply_retention_offer_if_unchanged with all six preconditions so each cancellation request applies once. Tag discounted on confirmed success, exit cleanly if already applied, tag not applied on confirmed conflicts and leave indeterminate outcomes untagged. On rejection or expiry, recheck the contract before noting no discount.",
+  "description": "When a VIP subscriber asks to cancel, open a Help Desk ticket, give the account owner a task and pause promotions. Ask for approval of a discount of up to 15%, at most $15, and apply it once.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },
