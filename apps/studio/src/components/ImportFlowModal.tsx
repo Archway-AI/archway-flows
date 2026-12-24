@@ -62,6 +62,7 @@ export function ImportFlowModal({
   const [copyNotice, setCopyNotice] = useState('');
   const busyRef = useRef(false);
   busyRef.current = busy;
+  const fileLoadSeqRef = useRef(0);
 
   useEffect(() => {
     if (!open) return;
@@ -131,6 +132,7 @@ export function ImportFlowModal({
 
   async function loadFile(file: File | undefined) {
     if (!file) return;
+    const seq = ++fileLoadSeqRef.current;
     setFileError('');
     setCommitError('');
     setCopyNotice('');
@@ -142,9 +144,11 @@ export function ImportFlowModal({
     }
     try {
       const content = await file.text();
+      if (fileLoadSeqRef.current !== seq) return;
       setFileName(file.name);
       setRawText(content);
     } catch {
+      if (fileLoadSeqRef.current !== seq) return;
       setFileError(`Unable to read "${file.name}".`);
     }
   }

@@ -180,6 +180,8 @@ export function RunInspector({
   const dialogRef = useRef<HTMLDivElement>(null);
   const replayingRef = useRef(false);
   replayingRef.current = replayingStepKey !== null;
+  const activeRunIdRef = useRef(runId);
+  activeRunIdRef.current = runId;
   const onRunChangeRef = useRef(onRunChange);
   const onStepsLoadedRef = useRef(onStepsLoaded);
   const onDiffChangeRef = useRef(onDiffChange);
@@ -555,11 +557,13 @@ export function RunInspector({
 
   async function initiateReplay(fromNodeId: string, rowKey: string) {
     if (!canReplay || !isRecordedRun || !runId || !fromNodeId || replaying) return;
+    const targetRunId = runId;
     setError('');
     setReplayNotice(null);
     setReplayingStepKey(rowKey);
     try {
-      const outcome = await requestNodeReplay(dataSource, runId, fromNodeId);
+      const outcome = await requestNodeReplay(dataSource, targetRunId, fromNodeId);
+      if (activeRunIdRef.current !== targetRunId) return;
       if (outcome.kind === 'replayed') {
         setPendingOverride(null);
         setReplayNotice({
@@ -582,18 +586,22 @@ export function RunInspector({
 
   async function handleConfirmOverrideReplay() {
     if (!pendingOverride || replaying) return;
+    const override = pendingOverride;
     setError('');
     setReplayNotice(null);
-    setReplayingStepKey(`override:${pendingOverride.fromNodeId}`);
+    setReplayingStepKey(`override:${override.fromNodeId}`);
     try {
-      const outcome = await confirmOverrideReplay(dataSource, pendingOverride);
+      const outcome = await confirmOverrideReplay(dataSource, override);
+      if (activeRunIdRef.current !== override.runId) {
+        setPendingOverride(null);
+        return;
+      }
       if (outcome.kind === 'replayed') {
-        const nodeId = pendingOverride.fromNodeId;
         setPendingOverride(null);
         setReplayNotice({
           message: outcome.newRunId
-            ? `Override replay queued from ${nodeId} (${outcome.newRunId}).`
-            : `Override replay queued from ${nodeId}.`,
+            ? `Override replay queued from ${override.fromNodeId} (${outcome.newRunId}).`
+            : `Override replay queued from ${override.fromNodeId}.`,
           ...(outcome.newRunId ? { newRunId: outcome.newRunId } : {}),
         });
         setRevision(value => value + 1);
@@ -1024,7 +1032,7 @@ export function RunInspector({
                       <button
                         type="button"
                         className="studio-button studio-step-replay-btn"
-                        aria-label={`Replay from ${entry.nodeId}`}
+                        aria-label={`Replay from here, ${entry.nodeId}`}
                         title={`Replay from ${entry.nodeId}`}
                         disabled={replaying}
                         onClick={() => void initiateReplay(entry.nodeId, key)}

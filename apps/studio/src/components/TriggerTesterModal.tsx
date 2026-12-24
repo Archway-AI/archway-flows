@@ -78,8 +78,10 @@ export function TriggerTesterModal({
   const [pinNotice, setPinNotice] = useState('');
   const [actionError, setActionError] = useState('');
   const [pinning, setPinning] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
   const lockedRef = useRef(false);
-  lockedRef.current = busy || pinning;
+  lockedRef.current = busy || pinning || submitting;
 
   useEffect(() => {
     if (!open) return;
@@ -186,7 +188,9 @@ export function TriggerTesterModal({
   }
 
   async function handleRun() {
-    if (!buildResult.ok || busy || pinning) return;
+    if (!buildResult.ok || busy || pinning || submittingRef.current) return;
+    submittingRef.current = true;
+    setSubmitting(true);
     setActionError('');
     setPinNotice('');
     try {
@@ -202,11 +206,14 @@ export function TriggerTesterModal({
       onClose();
     } catch (reason) {
       setActionError(reason instanceof Error ? reason.message : 'Unable to run simulation');
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
     }
   }
 
   async function handlePin() {
-    if (!buildResult.ok || !editable || !onPinFixture || pinning) return;
+    if (!buildResult.ok || !editable || !onPinFixture || pinning || busy || submittingRef.current) return;
     setActionError('');
     setPinNotice('');
     setPinning(true);
@@ -522,7 +529,7 @@ export function TriggerTesterModal({
               <button
                 type="button"
                 className="studio-button"
-                disabled={!editable || pinning || !buildResult.ok}
+                disabled={!editable || busy || pinning || submitting || !buildResult.ok}
                 title={!editable ? 'Switch to Edit mode to pin trigger fixtures' : undefined}
                 onClick={() => void handlePin()}
               >
@@ -533,11 +540,11 @@ export function TriggerTesterModal({
             <button
               type="button"
               className="studio-button studio-primary"
-              disabled={busy || !buildResult.ok}
+              disabled={busy || pinning || submitting || !buildResult.ok}
               onClick={() => void handleRun()}
             >
               <Play size={14} aria-hidden="true" />
-              <span>{busy ? 'Running…' : 'Run dry-run with payload'}</span>
+              <span>{busy || submitting ? 'Running…' : 'Run dry-run with payload'}</span>
             </button>
           </div>
         </div>

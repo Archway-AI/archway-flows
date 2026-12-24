@@ -59,7 +59,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 export function hasForbiddenKeys(value: unknown, depth = 0): boolean {
-  if (depth > 64 || !value || typeof value !== 'object') return false;
+  if (!value || typeof value !== 'object') return false;
+  if (depth > 64) return true;
   if (Array.isArray(value)) return value.some(entry => hasForbiddenKeys(entry, depth + 1));
   for (const key of Object.getOwnPropertyNames(value)) {
     if (FORBIDDEN_KEYS.has(key)) return true;

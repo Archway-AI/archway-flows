@@ -787,10 +787,16 @@ describe('Wave 3A Studio: unified import helper (n8n v2, Shopify Flow, OpenAPI C
     expect(runDiffMapsEqual(new Map(), new Map())).toBe(true);
   });
 
-  it('rejects prototype-polluting keys during flow import preview', () => {
+  it('rejects prototype-polluting keys and over-deep nested payloads fail-closed', () => {
     const polluted = '{"name":"Polluted","nodes":[{"name":"Trigger","type":"n8n-nodes-base.manualTrigger","parameters":{"__proto__":{"admin":true}}}],"connections":{}}';
     const preview = previewStudioImport({ tab: 'n8n', rawText: polluted });
     expect(preview.ok).toBe(false);
     if (preview.kind === 'flow') expect(preview.definition).toBeNull();
+
+    const deepJson = `${'{"a":'.repeat(70)}{"__proto__":{"admin":true}}${'}'.repeat(70)}`;
+    const deepTrigger = buildManualTriggerPayload({ payloadText: deepJson });
+    expect(deepTrigger.ok).toBe(false);
+    const deepImport = previewStudioImport({ tab: 'n8n', rawText: deepJson });
+    expect(deepImport.ok).toBe(false);
   });
 });
