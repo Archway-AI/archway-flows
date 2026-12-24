@@ -594,7 +594,7 @@ a {
   min-height: calc(100dvh - 3.5rem);
 }
 
-.studio-toolbar {
+.studio-toolbar:where(header) {
   display: flex;
   flex-wrap: wrap;
   align-items: center;

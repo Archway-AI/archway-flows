@@ -1,6 +1,6 @@
 'use client';
 
-import { usePathname, useRouter, useSearchParams } from 'next/navigation';
+import { usePathname, useSearchParams } from 'next/navigation';
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
 
 export type Resource<T> =
@@ -69,7 +69,6 @@ export function ResourceView<T>({
 
 export function useUrlFilters() {
   const search = useSearchParams();
-  const router = useRouter();
   const pathname = usePathname();
 
   function setParam(updates: Record<string, string>) {
@@ -78,7 +77,8 @@ export function useUrlFilters() {
       if (value) params.set(key, value);
       else params.delete(key);
     }
-    router.replace(`${pathname}${params.size ? `?${params}` : ''}`, { scroll: false });
+    // Not router.replace: that reads the page from the server again on every change.
+    window.history.replaceState(null, '', `${pathname}${params.size ? `?${params}` : ''}`);
   }
 
   return { search, setParam };

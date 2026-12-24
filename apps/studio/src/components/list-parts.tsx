@@ -25,6 +25,8 @@ export function SearchField({
   value: string;
   onChange: (value: string) => void;
 }) {
+  // The value comes back from the address after the key press. A field bound to it loses keys.
+  const [typed, setTyped] = useState<string>();
   return (
     <label className="studio-search">
       <Search size={15} aria-hidden="true" />
@@ -32,8 +34,12 @@ export function SearchField({
         type="search"
         aria-label={label}
         placeholder={label}
-        value={value}
-        onChange={event => onChange(event.target.value)}
+        value={typed ?? value}
+        onChange={event => {
+          setTyped(event.target.value);
+          onChange(event.target.value);
+        }}
+        onBlur={() => setTyped(undefined)}
       />
     </label>
   );
