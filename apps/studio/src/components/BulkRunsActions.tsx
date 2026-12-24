@@ -1,7 +1,7 @@
 'use client';
 
 import { useMemo, useState } from 'react';
-import { CANCELABLE_STATUSES, RETRYABLE_STATUSES, runsToCsv, selectByStatus, type BulkRunRow } from '../lib/bulk-runs';
+import { CANCELABLE_STATUSES, RETRYABLE_STATUSES, describeBulkOutcome, runsToCsv, selectByStatus, type BulkRunResult, type BulkRunRow } from '../lib/bulk-runs';
 import { createWave5bClient, Wave5bApiError } from '../lib/wave5b-api';
 import '../wave5b.css';
 
@@ -28,6 +28,7 @@ export function BulkRunsActions({ rows, selectedIds, onClearSelection, onComplet
   const [busy, setBusy] = useState<'retry' | 'cancel' | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [failures, setFailures] = useState<BulkRunResult[]>([]);
   const retryIds = selectByStatus(rows, selectedIds, RETRYABLE_STATUSES);
   const cancelIds = selectByStatus(rows, selectedIds, CANCELABLE_STATUSES);
   const selectedRows = rows.filter(row => selectedIds.has(row.id));
@@ -37,12 +38,14 @@ export function BulkRunsActions({ rows, selectedIds, onClearSelection, onComplet
     if (ids.length === 0) return;
     setBusy(kind);
     setError(null);
+    setFailures([]);
     try {
       const result = kind === 'retry' ? await api.bulkRetry(ids) : await api.bulkCancel(ids);
-      const summary = `${kind === 'retry' ? 'Retried' : 'Canceled'} ${result.accepted} run${result.accepted === 1 ? '' : 's'}${result.skipped ? `, skipped ${result.skipped}` : ''}.`;
+      const summary = describeBulkOutcome(result);
       setMessage(summary);
+      setFailures(result.results.filter(entry => !entry.ok));
       onCompleted?.(summary);
-      onClearSelection?.();
+      if (result.failed === 0) onClearSelection?.();
     } catch (caught) {
       setError(caught instanceof Wave5bApiError ? caught.message : 'Bulk action failed.');
     } finally {
@@ -78,6 +81,15 @@ export function BulkRunsActions({ rows, selectedIds, onClearSelection, onComplet
         <span className="w5b-error" role="alert">
           {error}
         </span>
+      )}
+      {failures.length > 0 && (
+        <ul className="w5b-error" aria-label="Failed runs">
+          {failures.map(entry => (
+            <li key={entry.runId}>
+              <span className="w5b-mono">{entry.runId}</span>: {entry.error ?? 'failed'}
+            </li>
+          ))}
+        </ul>
       )}
     </div>
   );

@@ -7,11 +7,19 @@ import {
   type BindingTestResult,
   type ConnectBinding,
 } from './connect-bindings';
-import type { BackfillDraft, BackfillResult } from './bulk-runs';
 import {
-  extractChatReply,
+  chunkRunIds,
+  mergeBulkOutcomes,
+  type BackfillItemResult,
+  type BackfillRequest,
+  type BackfillResult,
+  type BulkOutcome,
+  type BulkRunResult,
+} from './bulk-runs';
+import {
   normalizeChatMeta,
   normalizeFormMeta,
+  type FormValues,
   type PublicChatMeta,
   type PublicFormMeta,
 } from './wave5b-forms';
@@ -22,10 +30,6 @@ type Fetcher = typeof fetch;
 const isRow = (x: unknown): x is Row => typeof x === 'object' && x !== null && !Array.isArray(x);
 const str = (x: unknown): string | undefined => (typeof x === 'string' && x !== '' ? x : undefined);
 const num = (x: unknown): number | undefined => (typeof x === 'number' && Number.isFinite(x) ? x : undefined);
-const pick = (row: Row, ...keys: string[]): unknown => {
-  for (const key of keys) if (row[key] !== undefined) return row[key];
-  return undefined;
-};
 
 export class Wave5bApiError extends Error {
   constructor(
@@ -54,152 +58,237 @@ export interface Wave5bClientOptions {
   csrfToken?: () => string;
 }
 
-export interface AgentRunRow {
-  id: string;
-  flowSlug: string;
-  status: string;
-  startedAt?: string;
-  toolCalls?: number;
-  handoffFrom?: string;
-}
-
-export interface AgentOpsSummary {
-  activeRuns: number;
-  pendingApprovals: number;
-  toolCallTotal: number;
-  estimatedCostUsd: number;
-  topFlows: Array<{ slug: string; runs: number }>;
-  recentRuns: AgentRunRow[];
-}
-
 export type ApprovalStatus = 'pending' | 'approving' | 'rejecting' | 'approved' | 'rejected';
+export type ApprovalDecision = 'approved' | 'rejected';
+export type OutboxHealth = 'idle' | 'healthy' | 'degraded';
 
 export interface AgentApproval {
-  id: string;
+  runId: string;
   flowSlug: string;
-  action: string;
-  requestedBy?: string;
-  requestedAt?: string;
-  riskLevel?: string;
+  nodeId: string | null;
+  decidable: boolean;
+  startedAt: string;
   status: ApprovalStatus;
 }
 
-export type ApprovalDecision = 'approve' | 'reject';
-
-export interface BulkResult {
-  accepted: number;
-  skipped: number;
+export interface AgentHandoff {
+  runId: string;
+  handoffId?: string;
+  senderAgent?: string;
+  targetFlowSlug?: string;
+  replyChannelKind?: string;
+  createdAt: string;
 }
+
+export interface ActiveAgent {
+  agentId: string;
+  handoffs: number;
+  lastSeenAt: string;
+}
+
+export interface CallbackOutbox {
+  registeredCallbacks: number;
+  pending: number;
+  retrying: number;
+  maxAttempts: number;
+  oldestAgeSec: number;
+  health: OutboxHealth;
+}
+
+export interface AgentOpsSummary {
+  windowDays: number;
+  runs: number;
+  succeeded: number;
+  failed: number;
+  pendingApprovals: number;
+  totalTokens: number;
+  totalCostUsd: number;
+  avgTurns: number;
+  handoffs: { total: number; recent: AgentHandoff[] };
+  activeAgents: ActiveAgent[];
+  callbackOutbox: CallbackOutbox;
+  waitingApprovals: AgentApproval[];
+}
+
+export type FormSubmitResult = { duplicate: boolean };
+export type ChatSendResult = { reply?: string; duplicate?: boolean };
 
 export type PublicLoad<T> = { status: 'ready'; meta: T } | { status: 'unavailable' };
 
-const STATUSES: readonly BindingStatus[] = ['connected', 'degraded', 'unreachable', 'unauthorized'];
+const STATUSES: readonly BindingStatus[] = ['connected', 'degraded', 'unreachable', 'unauthorized', 'unknown'];
+const OUTBOX_HEALTH: readonly OutboxHealth[] = ['idle', 'healthy', 'degraded'];
 
 export function parseTestResult(raw: unknown): BindingTestResult | undefined {
   if (!isRow(raw)) return undefined;
-  const source = isRow(raw.result) ? raw.result : raw;
-  const status = STATUSES.find(s => s === source.status);
+  const status = STATUSES.find(s => s === raw.status);
   if (!status) return undefined;
-  const toolCount = num(pick(source, 'toolCount', 'tool_count'));
-  const latencyMs = num(pick(source, 'latencyMs', 'latency_ms'));
-  const testedAt = str(pick(source, 'testedAt', 'tested_at'));
-  const message = sanitizeBindingMessage(str(pick(source, 'message', 'error')));
+  const toolCount = num(raw.toolCount);
+  const latencyMs = num(raw.latencyMs);
+  const message = sanitizeBindingMessage(str(raw.error));
   return {
     status,
     ...(toolCount !== undefined ? { toolCount } : {}),
     ...(latencyMs !== undefined ? { latencyMs } : {}),
-    ...(testedAt ? { testedAt } : {}),
     ...(message ? { message } : {}),
   };
 }
 
 export function parseBinding(raw: unknown): ConnectBinding | null {
   if (!isRow(raw)) return null;
-  const profileSlug = str(pick(raw, 'profileSlug', 'profile_slug'));
+  const profileSlug = str(raw.profileSlug);
   const url = str(raw.url);
-  if (!profileSlug || !url) return null;
-  const authRaw = pick(raw, 'authKind', 'auth_kind');
-  const authKind: BindingAuthKind = BINDING_AUTH_KINDS.find(k => k.id === authRaw)?.id ?? 'console_oauth';
-  const credentialRef = str(pick(raw, 'credentialRef', 'credential_ref'));
-  const lastTest = parseTestResult(pick(raw, 'lastTest', 'last_test'));
+  const authKind: BindingAuthKind | undefined = BINDING_AUTH_KINDS.find(k => k.id === raw.authKind)?.id;
+  if (!profileSlug || !url || !authKind) return null;
+  const credentialRef = str(raw.credentialRef);
+  const lastTestedAt = str(raw.lastTestedAt);
+  const lastError = sanitizeBindingMessage(str(raw.lastError));
+  const toolCount = num(raw.toolCount);
   return {
     profileSlug,
-    displayName: str(pick(raw, 'displayName', 'display_name')) ?? profileSlug,
+    displayName: str(raw.displayName) ?? profileSlug,
     url,
     authKind,
     enabled: raw.enabled !== false,
+    status: STATUSES.find(s => s === raw.status) ?? 'unknown',
     ...(credentialRef ? { credentialRef } : {}),
-    ...(lastTest ? { lastTest } : {}),
+    ...(lastTestedAt ? { lastTestedAt } : {}),
+    ...(lastError ? { lastError } : {}),
+    ...(toolCount !== undefined ? { toolCount } : {}),
   };
 }
 
-export function parseSummary(raw: unknown): AgentOpsSummary {
-  const row = isRow(raw) ? (isRow(raw.summary) ? raw.summary : raw) : {};
-  const topRaw = pick(row, 'topFlows', 'top_flows');
-  const recentRaw = pick(row, 'recentRuns', 'recent_runs', 'handoffs');
-  const topFlows = Array.isArray(topRaw)
-    ? topRaw.flatMap(entry => {
-        if (!isRow(entry)) return [];
-        const slug = str(pick(entry, 'slug', 'flowSlug', 'flow_slug'));
-        return slug ? [{ slug, runs: num(pick(entry, 'runs', 'count')) ?? 0 }] : [];
-      })
-    : [];
-  const recentRuns = Array.isArray(recentRaw)
-    ? recentRaw.flatMap(entry => {
-        if (!isRow(entry)) return [];
-        const id = str(pick(entry, 'id', 'runId', 'run_id'));
-        if (!id) return [];
-        const startedAt = str(pick(entry, 'startedAt', 'started_at'));
-        const toolCalls = num(pick(entry, 'toolCalls', 'tool_calls'));
-        const handoffFrom = str(pick(entry, 'handoffFrom', 'handoff_from'));
-        return [
-          {
-            id,
-            flowSlug: str(pick(entry, 'flowSlug', 'flow_slug', 'flow')) ?? '',
-            status: str(entry.status) ?? 'unknown',
-            ...(startedAt ? { startedAt } : {}),
-            ...(toolCalls !== undefined ? { toolCalls } : {}),
-            ...(handoffFrom ? { handoffFrom } : {}),
-          },
-        ];
-      })
-    : [];
-  return {
-    activeRuns: num(pick(row, 'activeRuns', 'active_runs')) ?? 0,
-    pendingApprovals: num(pick(row, 'pendingApprovals', 'pending_approvals')) ?? 0,
-    toolCallTotal: num(pick(row, 'toolCallTotal', 'tool_call_total', 'toolCalls', 'tool_calls')) ?? 0,
-    estimatedCostUsd: num(pick(row, 'estimatedCostUsd', 'estimated_cost_usd')) ?? 0,
-    topFlows,
-    recentRuns,
-  };
-}
-
-export function parseApprovals(raw: unknown): AgentApproval[] {
-  const list = Array.isArray(raw) ? raw : isRow(raw) && Array.isArray(raw.approvals) ? raw.approvals : [];
-  return list.flatMap(entry => {
+function parseWaitingApprovals(raw: unknown): AgentApproval[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap(entry => {
     if (!isRow(entry)) return [];
-    const id = str(entry.id);
-    if (!id) return [];
-    const requestedBy = str(pick(entry, 'requestedBy', 'requested_by'));
-    const requestedAt = str(pick(entry, 'requestedAt', 'requested_at'));
-    const riskLevel = str(pick(entry, 'riskLevel', 'risk_level'));
+    const runId = str(entry.runId);
+    if (!runId) return [];
     return [
       {
-        id,
-        flowSlug: str(pick(entry, 'flowSlug', 'flow_slug')) ?? '',
-        action: str(pick(entry, 'action', 'summary')) ?? 'Action',
+        runId,
+        flowSlug: str(entry.flowSlug) ?? '',
+        nodeId: str(entry.nodeId) ?? null,
+        decidable: entry.decidable === true,
+        startedAt: str(entry.startedAt) ?? '',
         status: 'pending' as const,
-        ...(requestedBy ? { requestedBy } : {}),
-        ...(requestedAt ? { requestedAt } : {}),
-        ...(riskLevel ? { riskLevel } : {}),
       },
     ];
   });
 }
 
-export function markApproval(approvals: readonly AgentApproval[], id: string, status: ApprovalStatus): AgentApproval[] {
-  return approvals.map(a => (a.id === id ? { ...a, status } : a));
+function parseHandoffs(raw: unknown): { total: number; recent: AgentHandoff[] } {
+  const row = isRow(raw) ? raw : {};
+  const recent = Array.isArray(row.recent)
+    ? row.recent.flatMap(entry => {
+        if (!isRow(entry)) return [];
+        const runId = str(entry.runId);
+        if (!runId) return [];
+        const handoffId = str(entry.handoffId);
+        const senderAgent = str(entry.senderAgent);
+        const targetFlowSlug = str(entry.targetFlowSlug);
+        const replyChannelKind = str(entry.replyChannelKind);
+        return [
+          {
+            runId,
+            createdAt: str(entry.createdAt) ?? '',
+            ...(handoffId ? { handoffId } : {}),
+            ...(senderAgent ? { senderAgent } : {}),
+            ...(targetFlowSlug ? { targetFlowSlug } : {}),
+            ...(replyChannelKind ? { replyChannelKind } : {}),
+          },
+        ];
+      })
+    : [];
+  return { total: num(row.total) ?? recent.length, recent };
 }
+
+function parseActiveAgents(raw: unknown): ActiveAgent[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap(entry => {
+    if (!isRow(entry)) return [];
+    const agentId = str(entry.agentId);
+    return agentId ? [{ agentId, handoffs: num(entry.handoffs) ?? 0, lastSeenAt: str(entry.lastSeenAt) ?? '' }] : [];
+  });
+}
+
+function parseOutbox(raw: unknown): CallbackOutbox {
+  const row = isRow(raw) ? raw : {};
+  return {
+    registeredCallbacks: num(row.registeredCallbacks) ?? 0,
+    pending: num(row.pending) ?? 0,
+    retrying: num(row.retrying) ?? 0,
+    maxAttempts: num(row.maxAttempts) ?? 0,
+    oldestAgeSec: num(row.oldestAgeSec) ?? 0,
+    health: OUTBOX_HEALTH.find(h => h === row.health) ?? 'idle',
+  };
+}
+
+export function parseSummary(raw: unknown): AgentOpsSummary {
+  const row = isRow(raw) ? raw : {};
+  return {
+    windowDays: num(row.windowDays) ?? 7,
+    runs: num(row.runs) ?? 0,
+    succeeded: num(row.succeeded) ?? 0,
+    failed: num(row.failed) ?? 0,
+    pendingApprovals: num(row.pendingApprovals) ?? 0,
+    totalTokens: num(row.totalTokens) ?? 0,
+    totalCostUsd: num(row.totalCostUsd) ?? 0,
+    avgTurns: num(row.avgTurns) ?? 0,
+    handoffs: parseHandoffs(row.handoffs),
+    activeAgents: parseActiveAgents(row.activeAgents),
+    callbackOutbox: parseOutbox(row.callbackOutbox),
+    waitingApprovals: parseWaitingApprovals(row.waitingApprovals),
+  };
+}
+
+export function markApproval(approvals: readonly AgentApproval[], runId: string, status: ApprovalStatus): AgentApproval[] {
+  return approvals.map(a => (a.runId === runId ? { ...a, status } : a));
+}
+
+export function parseBulkOutcome(raw: unknown, operation: BulkOutcome['operation']): BulkOutcome | null {
+  if (!isRow(raw) || raw.operation !== operation) return null;
+  const requested = num(raw.requested);
+  const succeeded = num(raw.succeeded);
+  const failed = num(raw.failed);
+  if (requested === undefined || succeeded === undefined || failed === undefined || !Array.isArray(raw.results)) return null;
+  const results: BulkRunResult[] = raw.results.flatMap(entry => {
+    if (!isRow(entry)) return [];
+    const runId = str(entry.runId);
+    if (!runId || typeof entry.ok !== 'boolean') return [];
+    const error = str(entry.error);
+    return [{ runId, ok: entry.ok, ...(error ? { error } : {}) }];
+  });
+  return { operation, requested, succeeded, failed, results };
+}
+
+export function parseBackfillResult(raw: unknown): BackfillResult | null {
+  if (!isRow(raw) || typeof raw.dryRun !== 'boolean') return null;
+  const requested = num(raw.requested);
+  if (requested === undefined || !Array.isArray(raw.results)) return null;
+  const results: BackfillItemResult[] = raw.results.flatMap(entry => {
+    if (!isRow(entry)) return [];
+    const index = num(entry.index);
+    const status = str(entry.status);
+    if (index === undefined || !status) return [];
+    const workflowId = str(entry.workflowId);
+    const runId = str(entry.runId);
+    const error = str(entry.error);
+    return [{ index, status, ...(workflowId ? { workflowId } : {}), ...(runId ? { runId } : {}), ...(error ? { error } : {}) }];
+  });
+  return {
+    dryRun: raw.dryRun,
+    requested,
+    wouldStart: num(raw.wouldStart) ?? 0,
+    started: num(raw.started) ?? 0,
+    skipped: num(raw.skipped) ?? 0,
+    duplicates: num(raw.duplicates) ?? 0,
+    failed: num(raw.failed) ?? 0,
+    results,
+  };
+}
+
+const NODE_ID_PATTERN = /^[a-z_][a-z0-9_]{0,62}$/;
+const MAX_REASON_CHARS = 1000;
 
 export function createWave5bClient(options: Wave5bClientOptions = {}) {
   const basePath = (options.basePath ?? '/api/flows').replace(/\/+$/, '');
@@ -207,7 +296,13 @@ export function createWave5bClient(options: Wave5bClientOptions = {}) {
   const fetcher: Fetcher = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
   const seg = (value: string): string => encodeURIComponent(value);
 
-  async function call(url: string, method: string, body?: unknown, extra?: Record<string, string>): Promise<unknown> {
+  async function call(
+    url: string,
+    method: string,
+    body?: unknown,
+    extra?: Record<string, string>,
+    tolerate: readonly number[] = [],
+  ): Promise<unknown> {
     const headers: Record<string, string> = { Accept: 'application/json', ...(extra ?? {}) };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     let response: Response;
@@ -216,7 +311,7 @@ export function createWave5bClient(options: Wave5bClientOptions = {}) {
     } catch {
       throw new Wave5bApiError(safeErrorMessage(0), 0);
     }
-    if (!response.ok) throw new Wave5bApiError(safeErrorMessage(response.status), response.status);
+    if (!response.ok && !tolerate.includes(response.status)) throw new Wave5bApiError(safeErrorMessage(response.status), response.status);
     const text = await response.text();
     if (!text) return null;
     try {
@@ -226,29 +321,45 @@ export function createWave5bClient(options: Wave5bClientOptions = {}) {
     }
   }
 
-  const authed = (path: string, method = 'GET', body?: unknown): Promise<unknown> => call(`${basePath}${path}`, method, body);
+  const authed = (path: string, method = 'GET', body?: unknown, tolerate?: readonly number[]): Promise<unknown> =>
+    call(`${basePath}${path}`, method, body, undefined, tolerate);
+
+  async function bulk(operation: BulkOutcome['operation'], runIds: readonly string[]): Promise<BulkOutcome> {
+    const path = operation === 'retry' ? '/v1/runs/bulk-retry' : '/v1/runs/bulk-cancel';
+    const outcomes: BulkOutcome[] = [];
+    for (const chunk of chunkRunIds(runIds)) {
+      try {
+        const parsed = parseBulkOutcome(await authed(path, 'POST', { runIds: chunk }), operation);
+        outcomes.push(parsed ?? failedChunk(operation, chunk, 'invalid_response'));
+      } catch (caught) {
+        outcomes.push(failedChunk(operation, chunk, caught instanceof Wave5bApiError && caught.status > 0 ? `http_${caught.status}` : 'request_failed'));
+      }
+    }
+    return mergeBulkOutcomes(operation, outcomes);
+  }
 
   return {
     async listBindings(): Promise<ConnectBinding[]> {
       const raw = await authed('/v1/connect/bindings');
-      const list = Array.isArray(raw) ? raw : isRow(raw) && Array.isArray(raw.bindings) ? raw.bindings : [];
+      const list = isRow(raw) && Array.isArray(raw.bindings) ? raw.bindings : [];
       return list.flatMap(entry => {
         const binding = parseBinding(entry);
         return binding ? [binding] : [];
       });
     },
     async putBinding(draft: BindingDraft, enabled = true): Promise<ConnectBinding> {
+      const credentialRef = draft.credentialRef.trim();
       const body = {
-        profileSlug: draft.profileSlug,
-        displayName: draft.displayName.trim(),
         url: draft.url.trim(),
         authKind: draft.authKind,
+        ...(credentialRef ? { credentialRef } : {}),
+        displayName: draft.displayName.trim(),
         enabled,
-        ...(draft.credentialRef.trim() ? { credentialRef: draft.credentialRef.trim() } : {}),
       };
       const raw = await authed(`/v1/connect/bindings/${seg(draft.profileSlug)}`, 'PUT', body);
-      const source = isRow(raw) && isRow(raw.binding) ? raw.binding : raw;
-      return parseBinding(source) ?? body;
+      const parsed = isRow(raw) ? parseBinding(raw.binding) : null;
+      if (!parsed) throw new Wave5bApiError(safeErrorMessage(500), 500);
+      return parsed;
     },
     async deleteBinding(profileSlug: string): Promise<void> {
       await authed(`/v1/connect/bindings/${seg(profileSlug)}`, 'DELETE');
@@ -260,37 +371,21 @@ export function createWave5bClient(options: Wave5bClientOptions = {}) {
     async agentSummary(): Promise<AgentOpsSummary> {
       return parseSummary(await authed('/v1/agent-ops/summary'));
     },
-    async listApprovals(): Promise<AgentApproval[]> {
-      return parseApprovals(await authed('/v1/agent-ops/approvals'));
-    },
-    async decideApproval(id: string, decision: ApprovalDecision, reason?: string): Promise<void> {
+    async decideApproval(runId: string, decision: ApprovalDecision, nodeId: string | null, reason?: string): Promise<void> {
       const trimmed = reason?.trim();
-      await authed(`/v1/agent-ops/approvals/${seg(id)}/decide`, 'POST', {
+      await authed(`/v1/agent-ops/approvals/${seg(runId)}/decide`, 'POST', {
         decision,
-        confirmed: true,
-        ...(trimmed ? { reason: trimmed.slice(0, 500) } : {}),
+        ...(nodeId && NODE_ID_PATTERN.test(nodeId) ? { nodeId } : {}),
+        ...(trimmed ? { reason: trimmed.slice(0, MAX_REASON_CHARS) } : {}),
       });
     },
-    async bulkRetry(runIds: readonly string[]): Promise<BulkResult> {
-      return parseBulk(await authed('/v1/runs/bulk-retry', 'POST', { runIds }), runIds.length);
-    },
-    async bulkCancel(runIds: readonly string[]): Promise<BulkResult> {
-      return parseBulk(await authed('/v1/runs/bulk-cancel', 'POST', { runIds }), runIds.length);
-    },
-    async backfill(draft: BackfillDraft): Promise<BackfillResult> {
-      const raw = await authed(`/v1/flows/${seg(draft.flowSlug)}/backfill`, 'POST', {
-        fromIso: draft.fromIso,
-        toIso: draft.toIso,
-        dryRun: draft.dryRun,
-        maxRuns: draft.maxRuns,
-      });
-      const row = isRow(raw) ? raw : {};
-      return {
-        started: num(row.started) ?? 0,
-        skipped: num(row.skipped) ?? 0,
-        filtered: num(row.filtered) ?? 0,
-        dryRun: typeof row.dryRun === 'boolean' ? row.dryRun : typeof row.dry_run === 'boolean' ? row.dry_run : draft.dryRun,
-      };
+    bulkRetry: (runIds: readonly string[]): Promise<BulkOutcome> => bulk('retry', runIds),
+    bulkCancel: (runIds: readonly string[]): Promise<BulkOutcome> => bulk('cancel', runIds),
+    async backfill(flowSlug: string, request: BackfillRequest): Promise<BackfillResult> {
+      const raw = await authed(`/v1/flows/${seg(flowSlug)}/backfill`, 'POST', request, [429]);
+      const parsed = parseBackfillResult(raw);
+      if (!parsed) throw new Wave5bApiError(safeErrorMessage(500), 500);
+      return parsed;
     },
     async loadPublicForm(token: string): Promise<PublicLoad<PublicFormMeta>> {
       try {
@@ -300,8 +395,14 @@ export function createWave5bClient(options: Wave5bClientOptions = {}) {
         return { status: 'unavailable' };
       }
     },
-    async submitPublicForm(token: string, values: Record<string, string | number | boolean>): Promise<void> {
-      await call(`${publicBase}/forms/${seg(token)}`, 'POST', { values }, csrfHeaders(options.csrfToken));
+    async submitPublicForm(token: string, fields: FormValues | Record<string, string | number | boolean>): Promise<FormSubmitResult> {
+      const raw = await call(
+        `${publicBase}/forms/${seg(token)}`,
+        'POST',
+        { fields, submissionId: globalThis.crypto.randomUUID() },
+        csrfHeaders(options.csrfToken),
+      );
+      return { duplicate: isRow(raw) && raw.duplicate === true };
     },
     async loadPublicChat(token: string): Promise<PublicLoad<PublicChatMeta>> {
       try {
@@ -311,11 +412,16 @@ export function createWave5bClient(options: Wave5bClientOptions = {}) {
         return { status: 'unavailable' };
       }
     },
-    async sendChatMessage(token: string, sessionId: string, message: string): Promise<string> {
-      const raw = await call(`${publicBase}/chat/${seg(token)}`, 'POST', { sessionId, message }, csrfHeaders(options.csrfToken));
-      const reply = extractChatReply(raw);
-      if (!reply) throw new Wave5bApiError(safeErrorMessage(500), 500);
-      return reply;
+    async sendChatMessage(token: string, sessionId: string, message: string): Promise<ChatSendResult> {
+      const raw = await call(
+        `${publicBase}/chat/${seg(token)}`,
+        'POST',
+        { message, messageId: globalThis.crypto.randomUUID(), sessionId },
+        csrfHeaders(options.csrfToken),
+      );
+      if (!isRow(raw) || raw.ok !== true) throw new Wave5bApiError(safeErrorMessage(500), 500);
+      const reply = typeof raw.reply === 'string' && raw.reply.trim() ? raw.reply : undefined;
+      return { ...(reply ? { reply } : {}), ...(raw.duplicate === true ? { duplicate: true } : {}) };
     },
   };
 }
@@ -324,10 +430,14 @@ function csrfHeaders(csrfToken: (() => string) | undefined): Record<string, stri
   return csrfToken ? { 'X-CSRF-Token': csrfToken() } : {};
 }
 
-function parseBulk(raw: unknown, requested: number): BulkResult {
-  const row = isRow(raw) ? raw : {};
-  const accepted = num(pick(row, 'accepted', 'retried', 'canceled', 'cancelled', 'count')) ?? requested;
-  return { accepted, skipped: num(row.skipped) ?? Math.max(0, requested - accepted) };
+function failedChunk(operation: BulkOutcome['operation'], runIds: readonly string[], error: string): BulkOutcome {
+  return {
+    operation,
+    requested: runIds.length,
+    succeeded: 0,
+    failed: runIds.length,
+    results: runIds.map(runId => ({ runId, ok: false, error })),
+  };
 }
 
 export type Wave5bClient = ReturnType<typeof createWave5bClient>;

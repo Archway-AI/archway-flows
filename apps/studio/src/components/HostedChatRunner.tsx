@@ -1,8 +1,10 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { createWave5bClient, Wave5bApiError, type PublicLoad } from '../lib/wave5b-api';
 import {
+  CHAT_ACCEPTED_MESSAGE,
+  CHAT_PLACEHOLDER,
   CHAT_UNAVAILABLE_MESSAGE,
   ensureCsrfToken,
   parseSafeMarkdown,
@@ -47,8 +49,8 @@ function renderInline(parts: MarkdownInline[]): ReactNode[] {
   });
 }
 
-export function SafeMarkdown({ source }: { source: string }) {
-  const blocks = parseSafeMarkdown(source);
+export const SafeMarkdown = memo(function SafeMarkdown({ source }: { source: string }) {
+  const blocks = useMemo(() => parseSafeMarkdown(source), [source]);
   return (
     <div className="w5b-markdown">
       {blocks.map((block, index) =>
@@ -64,7 +66,7 @@ export function SafeMarkdown({ source }: { source: string }) {
       )}
     </div>
   );
-}
+});
 
 export function PlainText({ source }: { source: string }) {
   return <p className="w5b-plain">{source}</p>;
@@ -128,7 +130,8 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
     setDraft('');
     setTyping(true);
     try {
-      const reply = await api.sendChatMessage(token, sessionRef.current || readOrCreateSessionId(null, token), text);
+      const result = await api.sendChatMessage(token, sessionRef.current || readOrCreateSessionId(null, token), text);
+      const reply = result.reply ?? CHAT_ACCEPTED_MESSAGE;
       setMessages(current => [...current, { id: nextId.current++, role: 'assistant', text: reply }]);
     } catch (error) {
       const message = error instanceof Wave5bApiError ? error.message : 'Something went wrong. Please try again.';
@@ -185,7 +188,7 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
             className="w5b-input"
             rows={2}
             maxLength={4000}
-            placeholder={meta.placeholder}
+            placeholder={CHAT_PLACEHOLDER}
             value={draft}
             onChange={event => setDraft(event.target.value)}
             onKeyDown={onKeyDown}

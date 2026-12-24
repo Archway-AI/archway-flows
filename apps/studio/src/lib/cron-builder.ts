@@ -64,7 +64,7 @@ const INTEGER = /^\d{1,2}$/;
 function parseField(raw: string, index: number): { values: number[]; restricted: boolean } | string {
   const range = FIELD_RANGES[index]!;
   const values = new Set<number>();
-  const restricted = raw !== '*';
+  const restricted = !raw.startsWith('*');
   for (const part of raw.split(',')) {
     if (part === '') return `Empty list entry in ${range.name} field`;
     const [base, stepRaw, extra] = part.split('/');
@@ -94,7 +94,15 @@ function parseField(raw: string, index: number): { values: number[]; restricted:
     if (start < range.min || end > range.max) return `${range.name} must be between ${range.min} and ${range.max}`;
     for (let v = start; v <= end; v += step) values.add(range.max === 7 && v === 7 ? 0 : v);
   }
+  if (values.size === 0) return `${range.name} field matches no values`;
   return { values: [...values].sort((x, y) => x - y), restricted };
+}
+
+const MAX_DAYS_IN_MONTH: readonly number[] = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+function hasPossibleDay(cron: ParsedCron): boolean {
+  if (!cron.domRestricted || cron.dowRestricted) return true;
+  return cron.months.some(month => cron.daysOfMonth.some(day => day <= MAX_DAYS_IN_MONTH[month - 1]!));
 }
 
 export function parseCron(expression: string): CronParseResult {
@@ -108,18 +116,17 @@ export function parseCron(expression: string): CronParseResult {
     if (typeof result === 'string') return { ok: false, error: result };
     parsed.push(result);
   }
-  return {
-    ok: true,
-    cron: {
-      minutes: parsed[0]!.values,
-      hours: parsed[1]!.values,
-      daysOfMonth: parsed[2]!.values,
-      months: parsed[3]!.values,
-      daysOfWeek: parsed[4]!.values,
-      domRestricted: parsed[2]!.restricted,
-      dowRestricted: parsed[4]!.restricted,
-    },
+  const cron: ParsedCron = {
+    minutes: parsed[0]!.values,
+    hours: parsed[1]!.values,
+    daysOfMonth: parsed[2]!.values,
+    months: parsed[3]!.values,
+    daysOfWeek: parsed[4]!.values,
+    domRestricted: parsed[2]!.restricted,
+    dowRestricted: parsed[4]!.restricted,
   };
+  if (!hasPossibleDay(cron)) return { ok: false, error: 'This schedule never runs: no selected month has the requested day' };
+  return { ok: true, cron };
 }
 
 export function isValidTimezone(timezone: string): boolean {
@@ -188,9 +195,7 @@ function dayMatches(cron: ParsedCron, year: number, month: number, day: number):
   const domOk = cron.daysOfMonth.includes(day);
   const dowOk = cron.daysOfWeek.includes(weekday);
   if (cron.domRestricted && cron.dowRestricted) return domOk || dowOk;
-  if (cron.domRestricted) return domOk;
-  if (cron.dowRestricted) return dowOk;
-  return true;
+  return domOk && dowOk;
 }
 
 export function nextRuns(expression: string, timezone: string, count: number, from: Date): Date[] {
@@ -242,6 +247,19 @@ export function formatRunTimestamp(date: Date, timezone: string): string {
   return text;
 }
 
+export function observesDaylightSaving(timezone: string, at: Date): boolean {
+  if (!isValidTimezone(timezone)) return false;
+  const year = at.getUTCFullYear();
+  const offsetAt = (month: number): number => {
+    const instant = Date.UTC(year, month, 1);
+    return wallAsUtcMs(wallClockAt(instant, timezone)) - instant;
+  };
+  return offsetAt(0) !== offsetAt(6);
+}
+
+export const DST_NOTE =
+  'This timezone observes daylight saving time. A run scheduled inside the skipped hour is not run on the spring-forward day, and a run in the repeated hour runs once.';
+
 const pad = (n: number): string => String(n).padStart(2, '0');
 const clamp = (n: number, min: number, max: number): number => Math.min(max, Math.max(min, Math.trunc(n)));
 
@@ -262,6 +280,11 @@ export function buildCron(state: CronState): string {
     default:
       return state.custom.trim();
   }
+}
+
+export function applyCronPatch(state: CronState, patch: Partial<CronState>): { state: CronState; value: string } {
+  const next: CronState = { ...state, ...patch };
+  return { state: next, value: buildCron(next) };
 }
 
 export function stateFromCron(expression: string): CronState {

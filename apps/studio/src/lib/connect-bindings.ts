@@ -1,7 +1,7 @@
 import { scanRawSecrets } from '@archwayai/flows-config';
 
 export type BindingAuthKind = 'console_oauth' | 'connect_managed' | 'header_ref';
-export type BindingStatus = 'connected' | 'degraded' | 'unreachable' | 'unauthorized';
+export type BindingStatus = 'connected' | 'degraded' | 'unreachable' | 'unauthorized' | 'unknown';
 
 export const BINDING_AUTH_KINDS: ReadonlyArray<{ id: BindingAuthKind; label: string }> = [
   { id: 'console_oauth', label: 'Console OAuth' },
@@ -14,6 +14,7 @@ export const BINDING_STATUS_LABELS: Record<BindingStatus, string> = {
   degraded: 'Degraded',
   unreachable: 'Unreachable',
   unauthorized: 'Unauthorized',
+  unknown: 'Not tested',
 };
 
 export interface BindingDraft {
@@ -39,7 +40,23 @@ export interface ConnectBinding {
   authKind: BindingAuthKind;
   credentialRef?: string;
   enabled: boolean;
-  lastTest?: BindingTestResult;
+  status: BindingStatus;
+  lastTestedAt?: string;
+  lastError?: string;
+  toolCount?: number;
+  latencyMs?: number;
+}
+
+export function applyTestResult(binding: ConnectBinding, result: BindingTestResult, testedAt: string): ConnectBinding {
+  const { lastError: _lastError, toolCount: _toolCount, latencyMs: _latencyMs, ...rest } = binding;
+  return {
+    ...rest,
+    status: result.status,
+    lastTestedAt: result.testedAt ?? testedAt,
+    ...(result.message ? { lastError: result.message } : {}),
+    ...(result.toolCount !== undefined ? { toolCount: result.toolCount } : {}),
+    ...(result.latencyMs !== undefined ? { latencyMs: result.latencyMs } : {}),
+  };
 }
 
 export const emptyBindingDraft = (): BindingDraft => ({ profileSlug: '', displayName: '', url: '', authKind: 'console_oauth', credentialRef: '' });
@@ -52,15 +69,16 @@ export const draftFromBinding = (binding: ConnectBinding): BindingDraft => ({
   credentialRef: binding.credentialRef ?? '',
 });
 
-const PROFILE_SLUG = /^[a-z0-9][a-z0-9_-]{0,63}$/;
-const CREDENTIAL_REF = /^connect:([a-z0-9][a-z0-9_-]{0,63})\/([A-Za-z0-9][A-Za-z0-9_.-]{0,127})$/;
+export const PROFILE_SLUG_PATTERN = /^[a-z][a-z0-9_-]{1,62}$/;
+export const CREDENTIAL_KEY_PATTERN = /^[A-Za-z][A-Za-z0-9._/-]{0,127}$/;
+const DISPLAY_NAME_CONTROL = /[\u0000-\u001f\u007f]/;
 
 export function validateBindingDraft(draft: BindingDraft): Record<string, string> {
   const errors: Record<string, string> = {};
-  if (!PROFILE_SLUG.test(draft.profileSlug)) errors.profileSlug = 'Use lowercase letters, numbers, dashes or underscores';
+  if (!PROFILE_SLUG_PATTERN.test(draft.profileSlug)) errors.profileSlug = 'Start with a lowercase letter, then use 1 to 62 lowercase letters, numbers, dashes or underscores';
   const name = draft.displayName.trim();
   if (!name) errors.displayName = 'Display name is required';
-  else if (name.length > 120) errors.displayName = 'Display name is too long';
+  else if (name.length > 120 || DISPLAY_NAME_CONTROL.test(draft.displayName)) errors.displayName = 'Display name must be 120 characters or fewer with no control characters';
   try {
     const url = new URL(draft.url.trim());
     if (url.protocol !== 'https:') errors.url = 'URL must use HTTPS';
@@ -72,9 +90,10 @@ export function validateBindingDraft(draft: BindingDraft): Record<string, string
   const ref = draft.credentialRef.trim();
   if (draft.authKind === 'header_ref' && !ref) errors.credentialRef = 'Credential reference is required for header references';
   if (ref) {
-    const match = CREDENTIAL_REF.exec(ref);
-    if (!match) errors.credentialRef = 'Use the form connect:<profile>/<key>; raw secrets are not allowed';
-    else if (match[1] !== draft.profileSlug) errors.credentialRef = 'Credential reference profile must match the profile slug';
+    const prefix = `connect:${draft.profileSlug}/`;
+    if (!ref.startsWith('connect:')) errors.credentialRef = 'Use the form connect:<profile>/<key>; raw secrets are not allowed';
+    else if (!ref.startsWith(prefix)) errors.credentialRef = 'Credential reference profile must match the profile slug';
+    else if (!CREDENTIAL_KEY_PATTERN.test(ref.slice(prefix.length))) errors.credentialRef = 'Credential key must start with a letter and use letters, numbers, dots, dashes, underscores or slashes';
   }
   if (!errors.credentialRef && scanRawSecrets({ displayName: draft.displayName, url: draft.url, credentialRef: ref }).length > 0) {
     errors.credentialRef = 'Raw secrets are not allowed; reference a Connect credential instead';

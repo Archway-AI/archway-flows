@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   BINDING_AUTH_KINDS,
   BINDING_STATUS_LABELS,
+  applyTestResult,
   draftFromBinding,
   emptyBindingDraft,
   removeBinding,
@@ -15,6 +16,7 @@ import {
 import { createWave5bClient, Wave5bApiError } from '../lib/wave5b-api';
 import { saveBindingFlow, testBindingFlow } from '../lib/wave5b-controllers';
 import '../wave5b.css';
+import { useDialogFocus } from './useDialogFocus';
 
 export interface ConnectBindingCardsProps {
   client?: ReturnType<typeof createWave5bClient>;
@@ -23,9 +25,8 @@ export interface ConnectBindingCardsProps {
 }
 
 function StatusPill({ binding }: { binding: ConnectBinding }) {
-  const test = binding.lastTest;
-  if (!test) return <span className="w5b-pill w5b-pill-neutral">Not tested</span>;
-  return <span className={`w5b-pill w5b-pill-${test.status}`}>{BINDING_STATUS_LABELS[test.status]}</span>;
+  const tone = binding.status === 'unknown' ? 'neutral' : binding.status;
+  return <span className={`w5b-pill w5b-pill-${tone}`}>{BINDING_STATUS_LABELS[binding.status]}</span>;
 }
 
 function formatTested(iso: string | undefined): string | null {
@@ -44,6 +45,7 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const editorRef = useDialogFocus<HTMLFormElement>(editor !== null, () => setEditor(null));
 
   const refresh = useCallback(async (): Promise<void> => {
     setLoading(true);
@@ -68,7 +70,7 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
     const outcome = await saveBindingFlow(api, editor.draft, existing?.enabled ?? true);
     setSaving(false);
     if (outcome.ok) {
-      setBindings(current => upsertBinding(current, { ...existing, ...outcome.binding }));
+      setBindings(current => upsertBinding(current, outcome.binding));
       setEditor(null);
       setEditorErrors({});
       return;
@@ -80,7 +82,9 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
     const next = !binding.enabled;
     setBindings(current => setBindingEnabled(current, binding.profileSlug, next));
     const outcome = await saveBindingFlow(api, draftFromBinding(binding), next);
-    if (!outcome.ok) {
+    if (outcome.ok) {
+      setBindings(current => upsertBinding(current, outcome.binding));
+    } else {
       setBindings(current => setBindingEnabled(current, binding.profileSlug, binding.enabled));
       setError(outcome.message ?? 'Could not update the binding.');
     }
@@ -89,7 +93,7 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
   const runTest = async (binding: ConnectBinding): Promise<void> => {
     setTesting(binding.profileSlug);
     const result = await testBindingFlow(api, binding.profileSlug);
-    setBindings(current => current.map(b => (b.profileSlug === binding.profileSlug ? { ...b, lastTest: result } : b)));
+    setBindings(current => current.map(b => (b.profileSlug === binding.profileSlug ? applyTestResult(b, result, new Date().toISOString()) : b)));
     setTesting(null);
   };
 
@@ -133,8 +137,7 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
 
       <ul className="w5b-binding-list">
         {bindings.map(binding => {
-          const test = binding.lastTest;
-          const tested = formatTested(test?.testedAt);
+          const tested = formatTested(binding.lastTestedAt);
           return (
             <li key={binding.profileSlug} className="w5b-binding" data-enabled={binding.enabled}>
               <div className="w5b-row-between">
@@ -149,16 +152,16 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
                 {BINDING_AUTH_KINDS.find(kind => kind.id === binding.authKind)?.label}
                 {binding.credentialRef ? ` · ${binding.credentialRef}` : ''}
               </p>
-              {test && (
+              {binding.status !== 'unknown' && (
                 <p className="w5b-muted">
-                  {test.toolCount !== undefined ? `${test.toolCount} tools` : 'Tools unknown'}
-                  {test.latencyMs !== undefined ? ` · ${test.latencyMs} ms` : ''}
+                  {binding.toolCount !== undefined ? `${binding.toolCount} tools` : 'Tools unknown'}
+                  {binding.latencyMs !== undefined ? ` · ${binding.latencyMs} ms` : ''}
                   {tested ? ` · tested ${tested}` : ''}
                 </p>
               )}
-              {test?.message && (
+              {binding.lastError && (
                 <p className="w5b-error" role="status">
-                  {test.message}
+                  {binding.lastError}
                 </p>
               )}
               <div className="w5b-actions">
@@ -194,6 +197,7 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
       {editor && (
         <div className="w5b-modal-backdrop">
           <form
+            ref={editorRef}
             className="w5b-modal"
             role="dialog"
             aria-modal="true"

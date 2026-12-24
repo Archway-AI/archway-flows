@@ -47,7 +47,7 @@ function isAllowedUpstreamRoute(method: string, segments: readonly string[]): bo
     return false;
   }
   if (resource === 'agent-ops') {
-    if (segments.length === 3 && (id === 'summary' || id === 'approvals')) return method === 'GET';
+    if (segments.length === 3 && id === 'summary') return method === 'GET';
     if (segments.length === 5 && id === 'approvals' && tail === 'decide') return method === 'POST';
     return false;
   }

@@ -1,7 +1,7 @@
 import type { Metadata } from 'next';
 import { Geist_Mono, Instrument_Sans } from 'next/font/google';
 import type { ReactNode } from 'react';
-import { FlowsAppFrame } from '../components/FlowsAppFrame';
+import { StudioShellSwitch } from './_components/StudioShellSwitch';
 import { readServerFrameContext } from '../lib/server-frame';
 import './globals.css';
 
@@ -35,7 +35,7 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
       className={`${sans.variable} ${mono.variable}`}
     >
       <body>
-        <FlowsAppFrame initialContext={frameContext}>{children}</FlowsAppFrame>
+        <StudioShellSwitch initialContext={frameContext}>{children}</StudioShellSwitch>
       </body>
     </html>
   );

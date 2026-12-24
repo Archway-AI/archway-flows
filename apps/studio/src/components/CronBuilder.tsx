@@ -1,15 +1,17 @@
 'use client';
 
-import { useMemo } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   COMMON_TIMEZONES,
   CRON_PRESETS,
+  DST_NOTE,
   WEEKDAY_NAMES,
-  buildCron,
+  applyCronPatch,
   describeCron,
   formatRunTimestamp,
   isValidTimezone,
   nextRuns,
+  observesDaylightSaving,
   parseCron,
   stateFromCron,
   type CronPreset,
@@ -32,7 +34,15 @@ export interface CronBuilderProps {
 const pad = (n: number): string => String(n).padStart(2, '0');
 
 export function CronBuilder({ value, timezone, onChange, now }: CronBuilderProps) {
-  const state = useMemo(() => stateFromCron(value), [value]);
+  const [state, setState] = useState<CronState>(() => stateFromCron(value));
+  const emitted = useRef(value);
+
+  useEffect(() => {
+    if (value === emitted.current) return;
+    emitted.current = value;
+    setState(stateFromCron(value));
+  }, [value]);
+
   const parsed = useMemo(() => parseCron(value), [value]);
   const timezoneValid = isValidTimezone(timezone);
   const zones = COMMON_TIMEZONES.includes(timezone) || !timezoneValid ? COMMON_TIMEZONES : [timezone, ...COMMON_TIMEZONES];
@@ -42,8 +52,10 @@ export function CronBuilder({ value, timezone, onChange, now }: CronBuilderProps
   );
 
   const update = (patch: Partial<CronState>): void => {
-    const next: CronState = { ...state, ...patch };
-    onChange({ value: buildCron(next), timezone });
+    const next = applyCronPatch(state, patch);
+    emitted.current = next.value;
+    setState(next.state);
+    onChange({ value: next.value, timezone });
   };
 
   const choosePreset = (preset: CronPreset): void => {
@@ -51,6 +63,7 @@ export function CronBuilder({ value, timezone, onChange, now }: CronBuilderProps
     else update({ preset });
   };
 
+  const observesDst = useMemo(() => timezoneValid && observesDaylightSaving(timezone, now ?? new Date()), [timezoneValid, timezone, now]);
   const showTime = state.preset === 'daily' || state.preset === 'weekly' || state.preset === 'monthly';
   const timeValue = `${pad(state.hour)}:${pad(state.minute)}`;
 
@@ -133,11 +146,11 @@ export function CronBuilder({ value, timezone, onChange, now }: CronBuilderProps
             id="w5b-cron-custom"
             className="w5b-input w5b-mono"
             type="text"
-            value={value}
+            value={state.custom}
             spellCheck={false}
             aria-invalid={!parsed.ok}
             aria-describedby={parsed.ok ? undefined : 'w5b-cron-error'}
-            onChange={event => onChange({ value: event.target.value, timezone })}
+            onChange={event => update({ preset: 'custom', custom: event.target.value })}
           />
         </div>
       )}
@@ -170,6 +183,11 @@ export function CronBuilder({ value, timezone, onChange, now }: CronBuilderProps
           <p className="w5b-summary" data-testid="cron-summary">
             {describeCron(value, timezone)}
           </p>
+          {observesDst && (
+            <p className="w5b-muted" data-testid="cron-dst-note">
+              {DST_NOTE}
+            </p>
+          )}
           <div className="w5b-card">
             <h3 className="w5b-card-title">Next 5 runs</h3>
             {runs.length === 0 ? (

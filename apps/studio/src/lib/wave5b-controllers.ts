@@ -1,4 +1,4 @@
-import { validateBackfillDraft, type BackfillDraft, type BackfillResult } from './bulk-runs';
+import { buildBackfillRequest, validateBackfillDraft, type BackfillDraft, type BackfillResult } from './bulk-runs';
 import { validateBindingDraft, type BindingDraft, type BindingTestResult, type ConnectBinding } from './connect-bindings';
 import { buildSubmission, validateFormValues, type FormValues, type PublicFormField } from './wave5b-forms';
 import {
@@ -9,7 +9,7 @@ import {
   type Wave5bClient,
 } from './wave5b-api';
 
-export type FormSubmitOutcome = { ok: true } | { ok: false; fieldErrors: Record<string, string>; message?: string };
+export type FormSubmitOutcome = { ok: true; duplicate: boolean } | { ok: false; fieldErrors: Record<string, string>; message?: string };
 
 export async function submitFormFlow(
   client: Pick<Wave5bClient, 'submitPublicForm'>,
@@ -20,8 +20,8 @@ export async function submitFormFlow(
   const fieldErrors = validateFormValues(fields, values);
   if (Object.keys(fieldErrors).length > 0) return { ok: false, fieldErrors };
   try {
-    await client.submitPublicForm(token, buildSubmission(fields, values));
-    return { ok: true };
+    const result = await client.submitPublicForm(token, buildSubmission(fields, values));
+    return { ok: true, duplicate: result.duplicate };
   } catch (error) {
     const message = error instanceof Wave5bApiError ? error.message : 'Something went wrong. Please try again.';
     return { ok: false, fieldErrors: {}, message };
@@ -52,23 +52,29 @@ export async function testBindingFlow(client: Pick<Wave5bClient, 'testBinding'>,
   }
 }
 
-export type DecisionOutcome = { ok: true; approvals: AgentApproval[] } | { ok: false; approvals: AgentApproval[]; message: string };
+export type DecisionOutcome =
+  | { ok: true; apply: (approvals: readonly AgentApproval[]) => AgentApproval[] }
+  | { ok: false; apply: (approvals: readonly AgentApproval[]) => AgentApproval[]; message: string };
 
 export async function decideApprovalFlow(
   client: Pick<Wave5bClient, 'decideApproval'>,
-  approvals: readonly AgentApproval[],
-  id: string,
+  approval: Pick<AgentApproval, 'runId' | 'nodeId' | 'decidable'>,
   decision: ApprovalDecision,
   reason: string | undefined,
-  onOptimistic?: (next: AgentApproval[]) => void,
+  update: (apply: (approvals: readonly AgentApproval[]) => AgentApproval[]) => void,
 ): Promise<DecisionOutcome> {
-  const pending = markApproval(approvals, id, decision === 'approve' ? 'approving' : 'rejecting');
-  onOptimistic?.(pending);
+  const { runId } = approval;
+  if (!approval.decidable) return { ok: false, apply: approvals => [...approvals], message: 'This approval cannot be decided from here.' };
+  update(approvals => markApproval(approvals, runId, decision === 'approved' ? 'approving' : 'rejecting'));
   try {
-    await client.decideApproval(id, decision, reason);
-    return { ok: true, approvals: markApproval(approvals, id, decision === 'approve' ? 'approved' : 'rejected') };
+    await client.decideApproval(runId, decision, approval.nodeId, reason);
+    const apply = (approvals: readonly AgentApproval[]): AgentApproval[] => markApproval(approvals, runId, decision === 'approved' ? 'approved' : 'rejected');
+    update(apply);
+    return { ok: true, apply };
   } catch (error) {
-    return { ok: false, approvals: markApproval(approvals, id, 'pending'), message: error instanceof Wave5bApiError ? error.message : 'Could not record the decision.' };
+    const apply = (approvals: readonly AgentApproval[]): AgentApproval[] => markApproval(approvals, runId, 'pending');
+    update(apply);
+    return { ok: false, apply, message: error instanceof Wave5bApiError ? error.message : 'Could not record the decision.' };
   }
 }
 
@@ -76,9 +82,10 @@ export type BackfillOutcome = { ok: true; result: BackfillResult } | { ok: false
 
 export async function backfillFlow(client: Pick<Wave5bClient, 'backfill'>, draft: BackfillDraft): Promise<BackfillOutcome> {
   const errors = validateBackfillDraft(draft);
-  if (Object.keys(errors).length > 0) return { ok: false, errors };
+  const request = buildBackfillRequest(draft);
+  if (Object.keys(errors).length > 0 || !request) return { ok: false, errors };
   try {
-    return { ok: true, result: await client.backfill(draft) };
+    return { ok: true, result: await client.backfill(draft.flowSlug, request) };
   } catch (error) {
     return { ok: false, errors: {}, message: error instanceof Wave5bApiError ? error.message : 'Backfill failed.' };
   }
