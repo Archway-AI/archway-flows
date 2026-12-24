@@ -1,6 +1,8 @@
 import { serve } from '@hono/node-server';
-import { createPool, assertNonPrivilegedRuntimeRole } from '@archwayai/flows-db';
+import { createPool, assertEncKvWebhookSecretRefSupported, assertNonPrivilegedRuntimeRole } from '@archwayai/flows-db';
 import { parseCallbackEncryptionKeyringEnv } from './agent-callbacks.js';
+import { resolveCopilotProviderFromEnv } from './copilot-wiring.js';
+import { createVendorWebhookRuntime } from './vendor-webhook-runtime.js';
 import {
   createApp,
   createConsoleJwtAuthResolver,
@@ -124,6 +126,7 @@ const ingressRateLimiter = new TenantRateLimiter({
 });
 const pool = createPool(databaseUrl);
 await assertNonPrivilegedRuntimeRole(pool);
+if (callbackEncryptionKeyring) await assertEncKvWebhookSecretRefSupported(pool);
 const bridgeUrl = process.env.ARCHWAY_FLOWS_BRIDGE_URL;
 const ingressSlug = process.env.ARCHWAY_FLOWS_INGRESS_ORG_SLUG ?? orgId ?? '';
 const bridgeSecret = process.env.ARCHWAY_FLOWS_BRIDGE_SECRET || internalSecret;
@@ -137,6 +140,13 @@ const resolveWebhookSecret = (ref: string): string | null => {
 const publicBaseUrl = process.env.ARCHWAY_FLOWS_PUBLIC_URL?.trim() || consoleResourceUri || undefined;
 const blobDir = process.env.ARCHWAY_FLOWS_BLOB_DIR?.trim();
 const blobStore = blobDir ? new LocalDiskBlobStore(blobDir) : undefined;
+const copilotProvider = resolveCopilotProviderFromEnv(process.env);
+const vendorRuntime = createVendorWebhookRuntime({
+  pool,
+  env: process.env,
+  ...(callbackEncryptionKeyring ? { callbackEncryptionKeyring } : {}),
+  fallbackWebhookSecretResolver: ref => resolveWebhookSecret(ref),
+});
 const shutdownController = new AbortController();
 let drainCallbacks: (timeoutMs?: number) => Promise<boolean> = async () => true;
 const app = createApp({
@@ -147,8 +157,11 @@ const app = createApp({
   quotaCeiling,
   authResolver,
   ingressResolver: (slug) => (orgId && slug === ingressSlug ? { orgId, webhookSecret: ingressSecret } : null),
-  webhookSecretResolver: (ref) => resolveWebhookSecret(ref),
+  webhookSecretResolver: vendorRuntime.webhookSecretResolver,
+  vendorCredentialResolver: vendorRuntime.credentialResolver,
+  ...(vendorRuntime.secretStoreConfigured ? { storeWebhookSecret: vendorRuntime.storeWebhookSecret, deleteWebhookSecret: vendorRuntime.deleteWebhookSecret } : {}),
   ...(publicBaseUrl ? { publicBaseUrl } : {}),
+  ...(copilotProvider ? { copilotProvider } : {}),
   ...(ledgerSecret && orgId
     ? { ledgerWebhookResolver: (slug: string) => (slug === ingressSlug ? { orgId, webhookSecret: ledgerSecret } : null) }
     : {}),

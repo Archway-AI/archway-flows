@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS public.fl_flow_versions (
 CREATE TABLE IF NOT EXISTS public.fl_trigger_subscriptions (
   id text PRIMARY KEY, org_id text NOT NULL CONSTRAINT fl_trigger_subscriptions_org_id_valid CHECK (org_id ~ '^[A-Za-z0-9_-]{1,128}$'), flow_id text NOT NULL, flow_version_id text NOT NULL,
   trigger_kind text NOT NULL, event_name text, filter_ast jsonb,
-  webhook_secret_ref text CONSTRAINT fl_trigger_subscriptions_webhook_secret_ref_check CHECK (webhook_secret_ref IS NULL OR webhook_secret_ref ~ '^(env|custody|connect|vault|secret):[A-Za-z][A-Za-z0-9._/-]{1,160}$'),
+  webhook_secret_ref text CONSTRAINT fl_trigger_subscriptions_webhook_secret_ref_check CHECK (webhook_secret_ref IS NULL OR webhook_secret_ref ~ '^((env|custody|connect|vault|secret):[A-Za-z][A-Za-z0-9._/-]{1,160}|enc_kv:whs_[A-Za-z0-9_-]{16,64})$'),
   subscription_token_hash text UNIQUE, schedule_id text, enabled boolean NOT NULL DEFAULT true,
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   FOREIGN KEY (org_id, flow_id) REFERENCES public.fl_flows (org_id, id),
@@ -97,10 +97,10 @@ BEGIN
     SELECT 1 FROM pg_constraint
     WHERE conrelid = 'public.fl_trigger_subscriptions'::regclass
       AND conname = 'fl_trigger_subscriptions_webhook_secret_ref_check'
-      AND pg_get_constraintdef(oid) LIKE '%(env|custody|connect|vault|secret):%'
+      AND pg_get_constraintdef(oid) LIKE '%enc_kv:whs_%'
   ) THEN
     ALTER TABLE public.fl_trigger_subscriptions DROP CONSTRAINT IF EXISTS fl_trigger_subscriptions_webhook_secret_ref_check;
-    ALTER TABLE public.fl_trigger_subscriptions ADD CONSTRAINT fl_trigger_subscriptions_webhook_secret_ref_check CHECK (webhook_secret_ref IS NULL OR webhook_secret_ref ~ '^(env|custody|connect|vault|secret):[A-Za-z][A-Za-z0-9._/-]{1,160}$');
+    ALTER TABLE public.fl_trigger_subscriptions ADD CONSTRAINT fl_trigger_subscriptions_webhook_secret_ref_check CHECK (webhook_secret_ref IS NULL OR webhook_secret_ref ~ '^((env|custody|connect|vault|secret):[A-Za-z][A-Za-z0-9._/-]{1,160}|enc_kv:whs_[A-Za-z0-9_-]{16,64})$');
   END IF;
 END $$;
 

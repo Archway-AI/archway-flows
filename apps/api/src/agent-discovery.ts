@@ -801,6 +801,12 @@ const WAVE4_OPERATIONS: readonly Wave4Operation[] = [
     properties: { items: { type: 'array', maxItems: 100, items: { type: 'object' } }, idempotencyPrefix: { type: 'string' }, dryRun: { type: 'boolean' } },
     required: ['items'],
   }],
+  ['/v1/flows/{slug}/vendor-webhooks', 'get', 'Triggers', 'bearer', 'Current vendor webhook provisioning status for the flow: provider, external id, redacted target URL, events, status, last reconcile time and last error code (never a token or signing secret)'],
+  ['/v1/flows/{slug}/vendor-webhooks/reconcile', 'post', 'Triggers', 'bearer', 'Idempotently provision or repair the Stripe, GitHub, Linear or Zendesk webhook of an active auto-provisioned flow, or clean up stale ones; force re-creates it with a fresh ingress token', {
+    type: 'object',
+    properties: { force: { type: 'boolean' } },
+    additionalProperties: false,
+  }],
   ['/v1/flows/{slug}/email-token', 'post', 'Triggers', 'bearer', 'Mint the inbound email ingress token for an active email-trigger flow', {
     type: 'object',
     properties: { webhook_secret_ref: { type: 'string' } },
@@ -816,12 +822,7 @@ const WAVE4_OPERATIONS: readonly Wave4Operation[] = [
     properties: { runIds: { type: 'array', maxItems: 100, items: { type: 'string' } }, reason: { type: 'string' } },
     required: ['runIds'],
   }],
-  ['/v1/agent-ops/summary', 'get', 'Agent Ops', 'bearer', 'Agent-triggered run totals, recent handoffs, active agents, callback outbox health and runs waiting for approval'],
-  ['/v1/agent-ops/approvals/{runId}/decide', 'post', 'Agent Ops', 'bearer', 'Approve or reject the pending approval of a run', {
-    type: 'object',
-    properties: { decision: { type: 'string', enum: ['approved', 'rejected'] }, reason: { type: 'string' }, nodeId: { type: 'string' } },
-    required: ['decision'],
-  }],
+  ['/v1/agent-ops/summary', 'get', 'Agent Ops', 'bearer', 'Agent-triggered run totals, recent handoffs, active agents, callback outbox health and runs waiting for approval, each with its Action Ledger actionId and approvalUrl'],
   ['/v1/ingress/shopify/events', 'post', 'Shopify', 'shopifyBridge', 'Ingest a Shopify bridge event, deduplicate it on eventId and dispatch matching flows', {
     type: 'object',
     properties: { eventId: { type: 'string' }, topic: { type: 'string' }, shopDomain: { type: 'string' }, shopId: { type: 'string' }, payload: { type: 'object' } },

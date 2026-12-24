@@ -4,7 +4,7 @@ This directory ships hardened systemd unit files and an atomic nightly backup sc
 
 ## Prerequisites
 
-- Postgres 18 with the control plane migrations applied (`sql/0001_init.sql`, `sql/0002_phase1_runtime.sql`, `sql/0003_phase4_quotas_audit.sql`, `sql/0004_perf_quota_rpcs.sql`, `sql/0005_agent_ops_quota_reap_ids.sql`, `sql/setup-app-role.sql`, `sql/setup-backup-role.sql`, and concurrent `sql/0006_agent_callback_indexes.sql`, `sql/0007_replay_audit_index.sql` and `sql/0008_run_list_indexes.sql`).
+- Postgres 18 with the control plane migrations applied (`sql/0001_init.sql`, `sql/0002_phase1_runtime.sql`, `sql/0003_phase4_quotas_audit.sql`, `sql/0004_perf_quota_rpcs.sql`, `sql/0005_agent_ops_quota_reap_ids.sql`, `sql/0009_enc_kv_webhook_secret_ref.sql`, `sql/setup-app-role.sql`, `sql/setup-backup-role.sql`, and concurrent `sql/0006_agent_callback_indexes.sql`, `sql/0007_replay_audit_index.sql` and `sql/0008_run_list_indexes.sql`).
 - A Temporal namespace (Temporal Cloud or a local Temporal server).
 - Node.js 24 LTS (`>=24.0.0`) and the compiled `flows-worker` and `flows-js-runner` release binaries installed in `/usr/local/bin/`.
 - Optional: `age` installed on `PATH` if enabling at-rest backup encryption via `BACKUP_AGE_RECIPIENT`.
@@ -56,6 +56,7 @@ SELECT pg_advisory_xact_lock(hashtextextended('archway-flows:schema-bootstrap', 
 \i /opt/archway-flows/sql/0003_phase4_quotas_audit.sql
 \i /opt/archway-flows/sql/0004_perf_quota_rpcs.sql
 \i /opt/archway-flows/sql/0005_agent_ops_quota_reap_ids.sql
+\i /opt/archway-flows/sql/0009_enc_kv_webhook_secret_ref.sql
 \getenv app_password FLOWS_APP_PASSWORD
 SELECT set_config('flows.app_role', 'flows_app', true) IS NOT NULL AS role_set,
        set_config('flows.app_password', :'app_password', true) IS NOT NULL AS password_set;

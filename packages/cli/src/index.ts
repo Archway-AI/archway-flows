@@ -199,9 +199,7 @@ async function importShopifyFlowFile(options: Options, io: CliIo): Promise<numbe
   const info = await stat(options.path);
   if (!info.isFile()) throw new Error('Shopify Flow path must be a file');
   if (info.size > SHOPIFY_FLOW_MAX_FILE_BYTES) throw new Error(`Shopify Flow file exceeds ${SHOPIFY_FLOW_MAX_FILE_BYTES} bytes`);
-  let raw: unknown;
-  try { raw = JSON.parse(await readFile(options.path, 'utf8')) as unknown; }
-  catch { throw new Error('Shopify Flow file is not valid JSON'); }
+  const raw = new Uint8Array(await readFile(options.path));
   const imported = importShopifyFlow(raw, {
     ...(options.slug ? { slug: options.slug } : {}),
     ...(options.profile ? { connectProfileSlug: options.profile } : {}),

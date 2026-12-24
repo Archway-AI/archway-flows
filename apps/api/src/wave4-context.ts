@@ -15,12 +15,16 @@ export type Wave4RateClass = 'connections' | 'trigger' | 'webhook' | 'form' | 'c
 export const CONNECT_BINDINGS_NAMESPACE = '_connect_bindings';
 export const RECENT_EVENTS_NAMESPACE = '_recent_events';
 export const VENDOR_WEBHOOKS_NAMESPACE = '_vendor_webhooks';
+export const VENDOR_WEBHOOK_SECRETS_NAMESPACE = 'vendor:webhook_secrets';
+export const VENDOR_WEBHOOK_LEASES_NAMESPACE = 'vendor:webhook_leases';
 export const REPLAY_SEEDS_NAMESPACE = '_replay_seeds';
 export const GDPR_PENDING_BLOB_DELETES_NAMESPACE = 'gdpr_pending_blob_deletes';
 export const WAVE4_RESERVED_NAMESPACES: ReadonlySet<string> = new Set([
   CONNECT_BINDINGS_NAMESPACE,
   RECENT_EVENTS_NAMESPACE,
   VENDOR_WEBHOOKS_NAMESPACE,
+  VENDOR_WEBHOOK_SECRETS_NAMESPACE,
+  VENDOR_WEBHOOK_LEASES_NAMESPACE,
   GDPR_PENDING_BLOB_DELETES_NAMESPACE,
 ]);
 

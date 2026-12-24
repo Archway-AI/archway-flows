@@ -54,6 +54,7 @@ services:
         \i /sql/0003_phase4_quotas_audit.sql
         \i /sql/0004_perf_quota_rpcs.sql
         \i /sql/0005_agent_ops_quota_reap_ids.sql
+        \i /sql/0009_enc_kv_webhook_secret_ref.sql
         \getenv app_password FLOWS_APP_PASSWORD
         SELECT set_config('flows.app_role', 'flows_app', true) IS NOT NULL AS role_set,
                set_config('flows.app_password', :'app_password', true) IS NOT NULL AS password_set;
