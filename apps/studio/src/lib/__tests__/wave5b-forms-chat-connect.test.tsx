@@ -484,10 +484,11 @@ describe('Wave 5B public ingress proxy route', () => {
 
   it('caps one client address across rotating tokens and forwards the validated address upstream', async () => {
     process.env.ARCHWAY_FLOWS_API_URL = 'https://flows.example.test';
-    const forwarded: Array<{ xff: string | null; real: string | null }> = [];
+    process.env.ARCHWAY_FLOWS_FORWARDED_IP_SECRET = 'a'.repeat(32);
+    const forwarded: Array<{ client: string | null; signature: string | null; xff: string | null; real: string | null }> = [];
     globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
       const headers = new Headers(init?.headers);
-      forwarded.push({ xff: headers.get('x-forwarded-for'), real: headers.get('x-real-ip') });
+      forwarded.push({ client: headers.get('x-archway-forwarded-for'), signature: headers.get('x-archway-forwarded-signature'), xff: headers.get('x-forwarded-for'), real: headers.get('x-real-ip') });
       return new Response(JSON.stringify({ ...API_FORM_META }), { status: 200 });
     }) as typeof fetch;
     const rotating = '203.0.113.77';
@@ -496,19 +497,28 @@ describe('Wave 5B public ingress proxy route', () => {
     expect(statuses.slice(0, 120).every(status => status === 200)).toBe(true);
     expect(statuses.slice(120).every(status => status === 429)).toBe(true);
     expect(forwarded).toHaveLength(120);
-    expect(forwarded[0]).toEqual({ xff: rotating, real: rotating });
+    expect(forwarded[0]?.client).toBe(rotating);
+    expect(forwarded[0]?.signature).toMatch(/^t=\d+,v1=[0-9a-f]{64}$/);
+    expect(forwarded[0]?.xff).toBeNull();
+    expect(forwarded[0]?.real).toBeNull();
     expect((await get('forms', 'tok_rotate9999', nextIp())).status).toBe(200);
-    expect(forwarded.at(-1)).toEqual({ xff: expect.stringMatching(/^198\.51\.100\./), real: expect.stringMatching(/^198\.51\.100\./) });
+    expect(forwarded.at(-1)?.client).toMatch(/^198\.51\.100\./);
+    expect(forwarded.at(-1)?.signature).toMatch(/^t=\d+,v1=[0-9a-f]{64}$/);
+    expect(forwarded.at(-1)?.xff).toBeNull();
+    expect(forwarded.at(-1)?.real).toBeNull();
   });
 
   it('does not forward an unparseable client address', async () => {
     process.env.ARCHWAY_FLOWS_API_URL = 'https://flows.example.test';
+    process.env.ARCHWAY_FLOWS_FORWARDED_IP_SECRET = 'a'.repeat(32);
     let seen: Headers | undefined;
     globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
       seen = new Headers(init?.headers);
       return new Response(JSON.stringify({ ...API_FORM_META }), { status: 200 });
     }) as typeof fetch;
     expect((await get('forms', 'tok_badaddr01', 'not-an-ip')).status).toBe(200);
+    expect(seen?.get('x-archway-forwarded-for')).toBeNull();
+    expect(seen?.get('x-archway-forwarded-signature')).toBeNull();
     expect(seen?.get('x-forwarded-for')).toBeNull();
     expect(seen?.get('x-real-ip')).toBeNull();
   });

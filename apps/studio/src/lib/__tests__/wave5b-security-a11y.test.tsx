@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -19,6 +20,7 @@ import {
   normalizeIp,
   projectMetadata,
   projectSubmitRequest,
+  signForwardedClient,
   trustedClientIp,
   trustedProxyConfig,
   trustedProxyReady,
@@ -45,11 +47,11 @@ describe('trusted client IP resolution', () => {
     const config = trustedProxyConfig({});
     expect(config).toEqual({ kind: 'unset' });
     expect(trustedProxyReady(config, { NODE_ENV: 'test' })).toBe(true);
-    const spoofed = headersOf({ 'x-forwarded-for': '1.2.3.4, 5.6.7.8, 203.0.113.9', 'x-real-ip': '9.9.9.9' });
-    expect(trustedClientIp(spoofed, config)).toBe('203.0.113.9');
-    expect(clientAddress(spoofed, config)).toBe('203.0.113.9');
-    expect(trustedClientIp(spoofed, trustedProxyConfig({ ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS: '2' }))).toBe('5.6.7.8');
-    expect(trustedClientIp(spoofed, trustedProxyConfig({ ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS: '3' }))).toBe('1.2.3.4');
+    const unverified = headersOf({ 'x-forwarded-for': '1.2.3.4, 5.6.7.8, 203.0.113.9', 'x-real-ip': '9.9.9.9' });
+    expect(trustedClientIp(unverified, config)).toBe('203.0.113.9');
+    expect(clientAddress(unverified, config)).toBe('203.0.113.9');
+    expect(trustedClientIp(unverified, trustedProxyConfig({ ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS: '2' }))).toBe('5.6.7.8');
+    expect(trustedClientIp(unverified, trustedProxyConfig({ ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS: '3' }))).toBe('1.2.3.4');
   });
 
   it('yields no client address when X-Forwarded-For has fewer entries than hops', () => {
@@ -162,17 +164,21 @@ describe('public proxy fail-closed production settings', () => {
   });
 
   it('serves requests in production once a valid setting is present and drops short X-Forwarded-For lists', async () => {
-    const forwarded: Array<string | null> = [];
+    const secret = 'a'.repeat(32);
+    const fixedTs = 1700000000;
+    const forwarded: Array<{ client: string | null; signature: string | null; xff: string | null; real: string | null }> = [];
     globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
-      forwarded.push(new Headers(init?.headers).get('x-forwarded-for'));
+      const h = new Headers(init?.headers);
+      forwarded.push({ client: h.get('x-archway-forwarded-for'), signature: h.get('x-archway-forwarded-signature'), xff: h.get('x-forwarded-for'), real: h.get('x-real-ip') });
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     }) as typeof fetch;
-    const handler = createPublicHandler({ env: { ...base, ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS: '2' } });
+    const handler = createPublicHandler({ nowSec: () => fixedTs, env: { ...base, ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS: '2', ARCHWAY_FLOWS_FORWARDED_IP_SECRET: secret } });
     const full = await handler(publicRequest('tok_prod0002', { headers: { 'x-forwarded-for': '198.51.100.7, 10.0.0.2' } }), paramsOf('tok_prod0002'));
     expect(full.status).toBe(200);
     const short = await handler(publicRequest('tok_prod0003', { headers: { 'x-forwarded-for': '10.0.0.2' } }), paramsOf('tok_prod0003'));
     expect(short.status).toBe(200);
-    expect(forwarded).toEqual(['198.51.100.7', null]);
+    expect(forwarded[0]).toEqual({ client: '198.51.100.7', signature: signForwardedClient('198.51.100.7', secret, fixedTs), xff: null, real: null });
+    expect(forwarded[1]).toEqual({ client: null, signature: null, xff: null, real: null });
   });
 });
 
@@ -264,7 +270,7 @@ describe('public proxy body deadline and malformed bodies', () => {
   });
 });
 
-describe('public proxy rate limits under spoofing', () => {
+describe('public proxy rate limits with unverified caller addresses', () => {
   const originalEnv = { ...process.env };
   const originalFetch = globalThis.fetch;
   afterEach(() => {
@@ -275,18 +281,19 @@ describe('public proxy rate limits under spoofing', () => {
 
   it('keeps the 40 per minute write cap when callers rotate X-Real-IP and prepend X-Forwarded-For entries', async () => {
     process.env.ARCHWAY_FLOWS_API_URL = 'https://flows.example.test';
+    process.env.ARCHWAY_FLOWS_FORWARDED_IP_SECRET = 'a'.repeat(32);
     delete process.env.ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER;
     delete process.env.ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS;
-    const forwarded: Array<{ xff: string | null; real: string | null }> = [];
+    const forwarded: Array<{ client: string | null; signature: string | null; xff: string | null; real: string | null }> = [];
     globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
       const headers = new Headers(init?.headers);
-      forwarded.push({ xff: headers.get('x-forwarded-for'), real: headers.get('x-real-ip') });
+      forwarded.push({ client: headers.get('x-archway-forwarded-for'), signature: headers.get('x-archway-forwarded-signature'), xff: headers.get('x-forwarded-for'), real: headers.get('x-real-ip') });
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     }) as typeof fetch;
     const edgeIp = '203.0.113.9';
     const statuses: number[] = [];
     for (let i = 0; i < 45; i += 1) {
-      const token = `tok_spoof${String(i).padStart(4, '0')}`;
+      const token = `tok_unver${String(i).padStart(4, '0')}`;
       const response = await publicPost(
         new NextRequest(`http://127.0.0.1:4102/api/public/forms/${token}`, {
           method: 'POST',
@@ -308,7 +315,7 @@ describe('public proxy rate limits under spoofing', () => {
     expect(statuses.slice(0, 40).every(status => status === 200)).toBe(true);
     expect(statuses.slice(40).every(status => status === 429)).toBe(true);
     expect(forwarded).toHaveLength(40);
-    expect(forwarded.every(entry => entry.xff === edgeIp && entry.real === edgeIp)).toBe(true);
+    expect(forwarded.every(entry => entry.client === edgeIp && /^t=\d+,v1=[0-9a-f]{64}$/.test(entry.signature ?? '') && entry.xff === null && entry.real === null)).toBe(true);
   });
 });
 
@@ -338,6 +345,80 @@ describe('sliding window limiter eviction', () => {
     expect(full.check('d', 10)).toEqual({ allowed: false, retryAfterSec: 1 });
     expect(full.check('a', 20).allowed).toBe(false);
     expect(full.check('d', 1001).allowed).toBe(true);
+  });
+});
+
+describe('signed visitor address forwarding', () => {
+  const originalFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  it('signForwardedClient matches an independently computed HMAC-SHA256 reference vector', () => {
+    const secret = 'test-secret-must-be-at-least-32-bytes';
+    const timestampSec = 1700000000;
+    const ip = '203.0.113.9';
+    const subkey = createHmac('sha256', secret).update('archway.flows.forwarded_client.v1').digest('hex');
+    const digest = createHmac('sha256', subkey).update(`${timestampSec}.forwarded-client:${ip}`).digest('hex');
+    expect(signForwardedClient(ip, secret, timestampSec)).toBe(`t=${timestampSec},v1=${digest}`);
+  });
+
+  it('answers 503 in production when ARCHWAY_FLOWS_FORWARDED_IP_SECRET is missing or shorter than 32 bytes', async () => {
+    const upstream = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    globalThis.fetch = upstream as unknown as typeof fetch;
+    const prodBase = { NODE_ENV: 'production', ARCHWAY_FLOWS_API_URL: 'https://flows.example.test', ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS: '1' };
+    for (const extra of [{}, { ARCHWAY_FLOWS_FORWARDED_IP_SECRET: '' }, { ARCHWAY_FLOWS_FORWARDED_IP_SECRET: 'short' }, { ARCHWAY_FLOWS_FORWARDED_IP_SECRET: 'a'.repeat(31) }]) {
+      const handler = createPublicHandler({ env: { ...prodBase, ...extra } });
+      const post = await handler(publicRequest('tok_fwdsec01', { headers: { 'x-forwarded-for': '203.0.113.9' } }), paramsOf('tok_fwdsec01'));
+      expect(post.status, JSON.stringify(extra)).toBe(503);
+      const get = await handler(publicRequest('tok_fwdsec01', { method: 'GET' }), paramsOf('tok_fwdsec01'));
+      expect(get.status, JSON.stringify(extra)).toBe(503);
+    }
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it('answers 503 outside production when ARCHWAY_FLOWS_FORWARDED_IP_SECRET is shorter than 32 bytes', async () => {
+    const upstream = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    globalThis.fetch = upstream as unknown as typeof fetch;
+    const handler = createPublicHandler({ env: { ARCHWAY_FLOWS_API_URL: 'https://flows.example.test', ARCHWAY_FLOWS_FORWARDED_IP_SECRET: 'short' } });
+    const post = await handler(publicRequest('tok_fwdsec02', { headers: { 'x-forwarded-for': '203.0.113.9' } }), paramsOf('tok_fwdsec02'));
+    expect(post.status).toBe(503);
+    const get = await handler(publicRequest('tok_fwdsec02', { method: 'GET' }), paramsOf('tok_fwdsec02'));
+    expect(get.status).toBe(503);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it('sends signed headers on GET and POST with valid config and omits unsigned ones', async () => {
+    const secret = 'a'.repeat(32);
+    const fixedTs = 1700000000;
+    const forwarded: Array<{ client: string | null; signature: string | null; xff: string | null; real: string | null }> = [];
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const h = new Headers(init?.headers);
+      forwarded.push({ client: h.get('x-archway-forwarded-for'), signature: h.get('x-archway-forwarded-signature'), xff: h.get('x-forwarded-for'), real: h.get('x-real-ip') });
+      return new Response(JSON.stringify({ ok: true, kind: 'form', authMode: 'public_signed', active: true, title: 'T', fields: [{ name: 'a', label: 'A', type: 'string', required: true }] }), { status: 200 });
+    }) as typeof fetch;
+    const handler = createPublicHandler({ nowSec: () => fixedTs, env: { ARCHWAY_FLOWS_API_URL: 'https://flows.example.test', ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS: '2', ARCHWAY_FLOWS_FORWARDED_IP_SECRET: secret } });
+    const postRes = await handler(publicRequest('tok_fwdsig01', { headers: { 'x-forwarded-for': '198.51.100.7, 10.0.0.2' } }), paramsOf('tok_fwdsig01'));
+    expect(postRes.status).toBe(200);
+    expect(forwarded[0]).toEqual({ client: '198.51.100.7', signature: signForwardedClient('198.51.100.7', secret, fixedTs), xff: null, real: null });
+    const getRes = await handler(publicRequest('tok_fwdsig02', { method: 'GET', headers: { 'x-forwarded-for': '198.51.100.8, 10.0.0.3' } }), paramsOf('tok_fwdsig02'));
+    expect(getRes.status).toBe(200);
+    expect(forwarded[1]).toEqual({ client: '198.51.100.8', signature: signForwardedClient('198.51.100.8', secret, fixedTs), xff: null, real: null });
+  });
+
+  it('omits both signed headers when X-Forwarded-For has fewer entries than hops or address is unparseable', async () => {
+    const secret = 'a'.repeat(32);
+    const forwarded: Array<{ client: string | null; signature: string | null }> = [];
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const h = new Headers(init?.headers);
+      forwarded.push({ client: h.get('x-archway-forwarded-for'), signature: h.get('x-archway-forwarded-signature') });
+      return new Response(JSON.stringify({ ok: true, kind: 'form', authMode: 'public_signed', active: true, title: 'T', fields: [{ name: 'a', label: 'A', type: 'string', required: true }] }), { status: 200 });
+    }) as typeof fetch;
+    const handler = createPublicHandler({ env: { ARCHWAY_FLOWS_API_URL: 'https://flows.example.test', ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS: '3', ARCHWAY_FLOWS_FORWARDED_IP_SECRET: secret } });
+    await handler(publicRequest('tok_fwdshort1', { method: 'GET', headers: { 'x-forwarded-for': '198.51.100.7, 10.0.0.2' } }), paramsOf('tok_fwdshort1'));
+    expect(forwarded[0]).toEqual({ client: null, signature: null });
+    await handler(publicRequest('tok_fwdparse1', { method: 'GET', headers: { 'x-forwarded-for': 'not-an-ip, 10.0.0.1, 10.0.0.2' } }), paramsOf('tok_fwdparse1'));
+    expect(forwarded[1]).toEqual({ client: null, signature: null });
   });
 });
 

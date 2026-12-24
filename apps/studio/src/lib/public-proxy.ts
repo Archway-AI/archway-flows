@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { isIP } from 'node:net';
 import {
   FIELD_NAME_PATTERN,
@@ -139,6 +140,32 @@ export function trustedProxyConfig(env: Env = process.env): TrustedProxyConfig {
 export function trustedProxyReady(config: TrustedProxyConfig, env: Env = process.env): boolean {
   if (config.kind === 'header' || config.kind === 'hops') return true;
   return config.kind === 'unset' && env.NODE_ENV !== 'production';
+}
+
+export const FORWARDED_CLIENT_HEADER = 'x-archway-forwarded-for';
+export const FORWARDED_CLIENT_SIGNATURE_HEADER = 'x-archway-forwarded-signature';
+export const MIN_FORWARDED_IP_SECRET_BYTES = 32;
+
+export function signForwardedClient(address: string, secret: string, timestampSec: number): string {
+  if (!Number.isSafeInteger(timestampSec) || timestampSec < 0 || !secret) throw new Error('Invalid forwarded client signature parameters');
+  const subkey = createHmac('sha256', secret).update('archway.flows.forwarded_client.v1').digest('hex');
+  const digest = createHmac('sha256', subkey).update(`${timestampSec}.forwarded-client:${address}`).digest('hex');
+  return `t=${timestampSec},v1=${digest}`;
+}
+
+export type ForwardedIpSecretConfig = { kind: 'set'; secret: string } | { kind: 'unset' } | { kind: 'invalid' };
+
+export function forwardedIpSecretConfig(env: Env = process.env): ForwardedIpSecretConfig {
+  const secret = env.ARCHWAY_FLOWS_FORWARDED_IP_SECRET?.trim() ?? '';
+  if (!secret) return { kind: 'unset' };
+  if (Buffer.byteLength(secret, 'utf8') < MIN_FORWARDED_IP_SECRET_BYTES) return { kind: 'invalid' };
+  return { kind: 'set', secret };
+}
+
+export function forwardedIpSecretReady(config: ForwardedIpSecretConfig, env: Env = process.env): boolean {
+  if (config.kind === 'set') return true;
+  if (config.kind === 'invalid') return false;
+  return env.NODE_ENV !== 'production';
 }
 
 function expandIpv6(address: string): number[] | null {

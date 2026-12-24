@@ -3,15 +3,20 @@ import type { NextRequest } from 'next/server';
 import { checkSameOriginRequest } from './request-guard';
 import {
   BODY_READ_TIMEOUT_MS,
+  FORWARDED_CLIENT_HEADER,
+  FORWARDED_CLIENT_SIGNATURE_HEADER,
   MAX_REQUEST_BYTES,
   MAX_UPSTREAM_BYTES,
   clientAddress,
   createSlidingWindowLimiter,
   declaredLengthExceeds,
+  forwardedIpSecretConfig,
+  forwardedIpSecretReady,
   projectMetadata,
   projectSubmitRequest,
   projectSubmitResponse,
   readBoundedBytes,
+  signForwardedClient,
   trustedClientIp,
   trustedProxyConfig,
   trustedProxyReady,
@@ -50,6 +55,7 @@ function csrfMatches(headerToken: string, cookieToken: string): boolean {
 export interface PublicHandlerOptions {
   bodyTimeoutMs?: number;
   env?: Record<string, string | undefined>;
+  nowSec?: () => number;
 }
 
 export type PublicRouteContext = { params: Promise<{ kind: string; token: string }> };
@@ -70,7 +76,8 @@ export function createPublicHandler(options: PublicHandlerOptions = {}): (reques
     if (!route || !upstreamSegment || !TOKEN_PATTERN.test(token)) return unavailable();
 
     const proxyConfig = trustedProxyConfig(env);
-    if (!trustedProxyReady(proxyConfig, env)) return unavailable(503);
+    const secretConfig = forwardedIpSecretConfig(env);
+    if (!trustedProxyReady(proxyConfig, env) || !forwardedIpSecretReady(secretConfig, env)) return unavailable(503);
     const address = clientAddress(request.headers, proxyConfig);
     const limited = [
       (isPost ? writeIpLimiter : readIpLimiter).check(address),
@@ -118,13 +125,24 @@ export function createPublicHandler(options: PublicHandlerOptions = {}): (reques
     }
 
     const forwardedIp = trustedClientIp(request.headers, proxyConfig);
+    const forwardedHeaders: Record<string, string> =
+      forwardedIp && secretConfig.kind === 'set'
+        ? {
+            [FORWARDED_CLIENT_HEADER]: forwardedIp,
+            [FORWARDED_CLIENT_SIGNATURE_HEADER]: signForwardedClient(
+              forwardedIp,
+              secretConfig.secret,
+              Math.floor(options.nowSec ? options.nowSec() : Date.now() / 1000),
+            ),
+          }
+        : {};
     const target = `${base.origin}${base.pathname.replace(/\/+$/, '')}/v1/ingress/${upstreamSegment}/${encodeURIComponent(token)}`;
     try {
       const upstream = await fetch(target, {
         method: request.method,
         headers: {
           Accept: 'application/json',
-          ...(forwardedIp ? { 'X-Forwarded-For': forwardedIp, 'X-Real-IP': forwardedIp } : {}),
+          ...forwardedHeaders,
           ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
         },
         redirect: 'manual',
