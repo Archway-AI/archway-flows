@@ -37,8 +37,9 @@ mod sandbox;
 mod tests;
 
 pub use agent::{
-    AgentExecError, AgentExecutor, AgentRunRequest, AgentRunResult, AgentWarrantPayload,
-    HttpAgentExecutor,
+    AGENT_HEARTBEAT_TIMEOUT, AGENT_LOOP_MODE, AGENT_LOOP_TRANSCRIPT_DOMAIN, AgentExecError,
+    AgentExecutor, AgentLoopFailureEvidence, AgentLoopToolCall, AgentLoopWarrantPayload,
+    AgentRunRequest, AgentRunResult, AgentWarrantPayload, HttpAgentExecutor, MutationPolicy,
 };
 pub use cli::{
     CliRunInput, CliRunLimits, CliRunOutput, CliRunWarrant, CliRunnerActivities,
@@ -157,6 +158,27 @@ pub struct GovernedResult {
     pub receipt_id: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CommittedWrite {
+    pub completed_action_id: String,
+    pub receipt_id: String,
+}
+
+impl GovernedResult {
+    pub(crate) fn committed_failure(&self, code: &'static str) -> ActivityError {
+        ApplicationFailure::builder(code)
+            .type_name(code.to_owned())
+            .non_retryable(true)
+            .details(CommittedWrite {
+                completed_action_id: self.action_id.clone(),
+                receipt_id: self.receipt_id.clone(),
+            })
+            .build()
+            .into()
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct RegisterRunInput {
     pub org_id: String,
@@ -188,6 +210,8 @@ pub struct CompleteAction {
     pub error_code: Option<String>,
 }
 
+pub(crate) const SHADOW_COMPENSATION_STATUS: &str = "shadow_released";
+
 #[derive(Serialize, Deserialize)]
 pub struct CompleteActionResult {
     pub action_id: String,
@@ -196,6 +220,10 @@ pub struct CompleteActionResult {
 }
 
 impl CompleteActionResult {
+    pub(crate) fn mutated(&self) -> bool {
+        matches!(self.status.as_str(), "succeeded" | "completed" | "executed")
+    }
+
     pub(crate) fn error_code(&self, cause: &'static str) -> &'static str {
         if self.status == "outcome_unknown" && cause != "LEDGER_COMPLETION_UNCONFIRMED" {
             "GOVERNED_OUTCOME_UNKNOWN"
@@ -210,6 +238,17 @@ pub struct Proposal {
     pub org_id: String,
     pub node_id: String,
     pub spec: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_item: Option<u64>,
+}
+
+impl Proposal {
+    pub(crate) fn key(&self, workflow_id: &str) -> String {
+        match self.loop_item {
+            Some(index) => format!("{workflow_id}:{}:item:{index}", self.node_id),
+            None => format!("{workflow_id}:{}", self.node_id),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -670,10 +709,19 @@ impl FlowActivities {
     #[activity(name = "agent.run")]
     pub async fn agent_run(
         self: Arc<Self>,
-        _ctx: ActivityContext,
+        ctx: ActivityContext,
         req: AgentRunRequest,
     ) -> Result<AgentRunResult, ActivityError> {
-        self.run_agent(req).await
+        let heartbeat = async {
+            let mut interval = tokio::time::interval(agent::AGENT_HEARTBEAT_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let _ = ctx.record_heartbeat(()).await;
+            }
+        };
+        self.run_agent_until_cancelled(req, ctx.cancelled(), heartbeat)
+            .await
     }
 
     #[activity(name = "sandbox.run")]
@@ -911,6 +959,31 @@ impl FlowActivities {
             .await
     }
 
+    async fn run_complete_action(
+        &self,
+        input: CompleteAction,
+        shadow_ctx: ShadowContext,
+    ) -> Result<CompleteActionResult, ActivityError> {
+        let Some(sink) = &self.shadow_sink else {
+            return input.compensate(&self.ledger).await;
+        };
+        let receipt_id = sink
+            .sink_ledger_compensation(
+                &shadow_ctx,
+                &input.org_id,
+                &input.action_id,
+                &input.outcome,
+                input.error_code.as_deref(),
+            )
+            .await
+            .map_err(|_| failure("SHADOW_SINK_ERROR", false))?;
+        Ok(CompleteActionResult {
+            action_id: input.action_id,
+            status: SHADOW_COMPENSATION_STATUS.into(),
+            receipt_id,
+        })
+    }
+
     async fn run_invoke_tool_with_context(
         &self,
         call: ToolCall,
@@ -1019,7 +1092,7 @@ impl FlowActivities {
             .workflow_id
             .as_deref()
             .ok_or_else(|| failure("INVALID_ARGS", true))?;
-        let key = format!("{workflow_id}:{}", input.node_id);
+        let key = input.key(workflow_id);
         let spec = input.spec;
         let digest = canonical_digest(
             "action_ledger.action_payload.v1",
@@ -1077,32 +1150,24 @@ impl FlowActivities {
             input,
         )
         .await?;
-        result.output = externalize_if_large(
-            &*self.blob_store,
-            &org_id,
-            result.output,
-            self.blob_threshold_bytes
-                .min(DEFAULT_EXTERNALIZE_THRESHOLD_BYTES),
-        )
-        .await
-        .map_err(|error| {
-            let code = data::data_code(&error);
-            ApplicationFailure::builder(code)
-                .type_name(code.to_owned())
-                .non_retryable(true)
-                .details(result.receipt_id.clone())
-                .build()
-        })?;
+        let output = std::mem::take(&mut result.output);
+        let threshold = self
+            .blob_threshold_bytes
+            .min(DEFAULT_EXTERNALIZE_THRESHOLD_BYTES);
+        result.output = externalize_if_large(&*self.blob_store, &org_id, output, threshold)
+            .await
+            .map_err(|error| result.committed_failure(data::data_code(&error)))?;
         Ok(result)
     }
 
     #[activity(name = "ledger.complete_action")]
     pub async fn complete_action(
         self: Arc<Self>,
-        _ctx: ActivityContext,
+        ctx: ActivityContext,
         input: CompleteAction,
     ) -> Result<CompleteActionResult, ActivityError> {
-        input.compensate(&self.ledger).await
+        self.run_complete_action(input, ShadowContext::from_activity(&ctx))
+            .await
     }
 
     #[activity(name = "control_plane.register_run")]
@@ -1888,6 +1953,115 @@ mod shadow_sink_tests {
         assert_eq!(captured.lock().unwrap().len(), 2);
         assert_eq!(captured.lock().unwrap()[1].0, "gov_refund");
 
+        sink_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn compensation_after_a_shadow_timeout_records_to_the_sink_and_never_calls_the_ledger() {
+        let ledger_hits = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&ledger_hits);
+        let ledger_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ledger_url = format!("http://{}", ledger_listener.local_addr().unwrap());
+        let ledger_app = Router::new().fallback(any(move || {
+            let hits = Arc::clone(&hits);
+            async move {
+                hits.fetch_add(1, Ordering::AcqRel);
+                Json(json!({}))
+            }
+        }));
+        let ledger_srv =
+            tokio::spawn(async move { axum::serve(ledger_listener, ledger_app).await.unwrap() });
+
+        let captured: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_srv = Arc::clone(&captured);
+        let sink_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = sink_listener.local_addr().unwrap();
+        let sink_app = Router::new().route(
+            "/webhook/flows/{step_id}",
+            post(
+                move |Path(step_id): Path<String>, Json(body): Json<Value>| {
+                    let cap_srv = Arc::clone(&cap_srv);
+                    async move {
+                        cap_srv.lock().unwrap().push((step_id, body));
+                        Json(json!({"ok": true}))
+                    }
+                },
+            ),
+        );
+        let sink_srv =
+            tokio::spawn(async move { axum::serve(sink_listener, sink_app).await.unwrap() });
+
+        let activities = |shadow_sink: Option<ShadowSink>| {
+            FlowActivities::new(
+                &WorkerServices {
+                    shadow_sink,
+                    ..WorkerServices::default()
+                },
+                crate::connect::ConnectClient::new("http://127.0.0.1:1", "tok"),
+                crate::ledger::ActionLedgerClient::new(&ledger_url, "tok").unwrap(),
+                crate::control_plane::ControlPlaneClient::new("http://127.0.0.1:1", "tok").unwrap(),
+            )
+        };
+        let timed_out = || CompleteAction {
+            action_id: "act_refund".into(),
+            org_id: "org_01".into(),
+            payload_sha256: format!("sha256:{}", "c".repeat(64)),
+            warrant_token: "war_v1.never-sent-to-the-sink".into(),
+            outcome: "unknown".into(),
+            error_code: Some("ACTIVITY_FAILED".into()),
+        };
+        let context = ShadowContext {
+            flow_slug: Some("refund-flow".into()),
+            run_id: Some("run_77".into()),
+            step_id: Some("triage".into()),
+        };
+
+        let shadow = activities(Some(
+            ShadowSink::new(Some(format!("http://{sink_addr}"))).unwrap(),
+        ));
+        let released = shadow
+            .run_complete_action(timed_out(), context.clone())
+            .await
+            .unwrap();
+        assert_eq!(ledger_hits.load(Ordering::Acquire), 0);
+        assert_eq!(released.action_id, "act_refund");
+        assert_eq!(released.status, SHADOW_COMPENSATION_STATUS);
+        assert!(!released.mutated());
+        assert_eq!(released.error_code("ACTIVITY_FAILED"), "ACTIVITY_FAILED");
+        assert!(released.receipt_id.starts_with("shdw_"));
+        {
+            let recorded = captured.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            let (step_id, entry) = &recorded[0];
+            assert_eq!(step_id, "triage");
+            assert_eq!(entry["kind"], "ledger_compensation");
+            assert_eq!(entry["action_id"], "act_refund");
+            assert_eq!(entry["org_id"], "org_01");
+            assert_eq!(entry["outcome"], "unknown");
+            assert_eq!(entry["error_code"], "ACTIVITY_FAILED");
+            assert_eq!(entry["run_id"], "run_77");
+            assert!(!entry.to_string().contains("war_v1"));
+        }
+
+        let local = activities(Some(ShadowSink::new(None).unwrap()));
+        let locally_released = local
+            .run_complete_action(timed_out(), ShadowContext::default())
+            .await
+            .unwrap();
+        assert_eq!(locally_released.status, SHADOW_COMPENSATION_STATUS);
+        assert_eq!(ledger_hits.load(Ordering::Acquire), 0);
+        assert_eq!(captured.lock().unwrap().len(), 1);
+
+        let live = activities(None);
+        assert!(
+            live.run_complete_action(timed_out(), context)
+                .await
+                .is_err()
+        );
+        assert!(ledger_hits.load(Ordering::Acquire) >= 1);
+        assert_eq!(captured.lock().unwrap().len(), 1);
+
+        ledger_srv.abort();
         sink_srv.abort();
     }
 }

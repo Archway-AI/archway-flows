@@ -146,7 +146,7 @@ export function CopilotPanel({
   const isStale = Boolean(draftState && draftState.sourceFingerprint !== flowFingerprint);
 
   return (
-    <aside className="studio-inspector studio-panel" aria-label="Schema-locked flow copilot">
+    <aside className="studio-inspector studio-panel nokey" aria-label="Schema-locked flow copilot">
       <div className="studio-panel-header">
         <div>
           <h2>Flow copilot</h2>

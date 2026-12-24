@@ -1,7 +1,7 @@
 {
   "schema": "archway.flow-extension.v1",
   "appSlug": "reviews",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "title": "Reviews",
   "description": "Flows integration for reviews.",
   "triggers": [
@@ -85,7 +85,9 @@
             "type": "string"
           },
           "review_id": {
-            "type": "string"
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
           },
           "product_id": {
             "type": "string"
@@ -140,7 +142,9 @@
         "type": "object",
         "properties": {
           "review_id": {
-            "type": "string"
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
           },
           "product_id": {
             "type": "string"
@@ -178,7 +182,143 @@
         "verified_purchase": true,
         "published_at": "2026-01-01T00:00:00Z"
       },
-      "refreshQueryId": "reviews.get_product_summary"
+      "refreshQueryId": "reviews.get_review"
+    },
+    {
+      "id": "reviews.negative_review_received",
+      "eventName": "negative_review_received",
+      "title": "Negative Review Received",
+      "description": "Emitted when a review with a rating of two stars or lower is submitted for a verified order.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "review_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "product_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "store_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "order_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "customer_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "rating": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2
+          },
+          "verified_purchase": {
+            "type": "boolean"
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "review_id",
+          "product_id",
+          "store_id",
+          "order_id",
+          "customer_id",
+          "rating",
+          "verified_purchase",
+          "occurred_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "review_id": "review_123",
+        "product_id": "product_123",
+        "store_id": "store_123",
+        "order_id": "ord_123",
+        "customer_id": "customer_123",
+        "rating": 1,
+        "verified_purchase": true,
+        "occurred_at": "2026-01-01T12:00:00Z"
+      },
+      "refreshQueryId": "reviews.get_review_state"
+    },
+    {
+      "id": "reviews.review_moderated",
+      "eventName": "review_moderated",
+      "title": "Review Moderated",
+      "description": "Emitted when a moderator publishes or hides a review.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "review_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "product_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "store_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "published",
+              "hidden"
+            ]
+          },
+          "moderation_reason_code": {
+            "type": "string",
+            "enum": [
+              "confidential_info",
+              "defamatory_or_harassing",
+              "obscene_or_discriminatory",
+              "unrelated_to_product",
+              "fake_or_incentivized",
+              "legal_compliance"
+            ]
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "review_id",
+          "product_id",
+          "store_id",
+          "status",
+          "moderation_reason_code",
+          "occurred_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "review_id": "review_123",
+        "product_id": "product_123",
+        "store_id": "store_123",
+        "status": "hidden",
+        "moderation_reason_code": "unrelated_to_product",
+        "occurred_at": "2026-01-02T12:00:00Z"
+      },
+      "refreshQueryId": "reviews.get_review_state"
     }
   ],
   "queries": [
@@ -377,6 +517,128 @@
           "status",
           "alert_status",
           "created_at"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "reviews.get_review_state",
+      "title": "Get Review State",
+      "description": "Fetch live rating, moderation, alert and response state for a review with its linked order and customer references.",
+      "toolOrOperation": "reviews_get_review_state",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "review_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "review_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "review_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "product_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "store_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "order_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "customer_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "rating": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 5
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "published",
+              "hidden"
+            ]
+          },
+          "alert_status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "resolved",
+              "dismissed"
+            ]
+          },
+          "alert_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 128
+          },
+          "open_ticket_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 128
+          },
+          "response_status": {
+            "type": "string",
+            "enum": [
+              "none",
+              "drafted",
+              "published"
+            ]
+          },
+          "verified_purchase": {
+            "type": "boolean"
+          },
+          "helpful_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "review_id",
+          "product_id",
+          "store_id",
+          "order_id",
+          "customer_id",
+          "rating",
+          "status",
+          "alert_status",
+          "alert_id",
+          "open_ticket_id",
+          "response_status",
+          "verified_purchase",
+          "helpful_count",
+          "updated_at"
         ],
         "additionalProperties": false
       },

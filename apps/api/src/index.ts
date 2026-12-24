@@ -5,31 +5,49 @@ import type { Pool, PoolClient } from 'pg';
 import { lookupSubscriptionByTokenHash, withOrgTx } from '@archwayai/flows-db';
 import {
   DEFAULT_CHAT_MAX_MESSAGE_BYTES,
-  PureTsFlowValidator, canonicalizeJson, sha256Hex, evaluateFilter,
-  exportFlowsConfig, importN8nWorkflow, planApply, scanRawSecrets, simulateFlowDryRun, simulateSingleStep, SECRET_REF_RE,
+  PureTsFlowValidator, canonicalDigest, canonicalizeJson, sha256Hex, evaluateFilter,
+  exportFlowsConfig, importN8nWorkflow, planApply, scanRawSecrets, simulateFlowDryRun, simulateSingleStep, SECRET_REF_RE, validateFlowDefinition,
   WEBHOOK_PROVIDERS, getWebhookProvider,
 } from '@archwayai/flows-config';
 import type { FlowDefinition, FlowValidatorPort, FlowsConfigResources, ToolSchemaPinDescriptor } from '@archwayai/flows-config';
 import {
+  AgentCoordinationError,
   COPILOT_PROFILE_RE,
   TOP25_STARTER_TEMPLATES,
   McpControlPlaneError,
+  PROVENANCE_MAX_CALLBACKS,
+  PROVENANCE_MAX_STEPS,
+  buildRunProvenanceBundle,
+  collectFlowDefinitionNodes,
+  collectScopedFlowNodes,
   computeToolDigest,
+  createAgentHandoffEnvelope,
   createEstateExtensionRegistry,
+  hasUnsafeControlPlaneOutput,
+  verifyAgentHandoffEnvelope,
   deriveFlowToolAnnotations,
   exportTop25ConnectTools,
   flowToMcpToolDescriptor,
+  getShopifyRecipe,
+  SHOPIFY_RECIPE_CATALOG,
+  SHOPIFY_RECIPE_SLUG_RE,
+  verifyShopifyFlowsBridgeSignature,
   generateSchemaLockedFlowDraft,
   handleAgentMcpJsonRpc,
   handleControlPlaneMcpJsonRpc,
   handleFlowMcpJsonRpc,
+  hasMintedFlowsCredential,
   inferJsonSchemaFromSamples,
   isValidCopilotConnectTool,
   listTop25Connectors,
   matchesJsonSchema,
   validateJsonSchema,
+  verifyRunProvenanceBundle,
+  type AgentHandoffEnvelope,
   type ConnectorCategory,
   type ConsoleAuthSuccess,
+  type ControlPlaneHandoffArgs,
+  type ControlPlaneHandoffReplyChannel,
   type ControlPlaneMcpHandlers,
   type CopilotProvider,
   type ExtensionRegistry,
@@ -37,7 +55,11 @@ import {
   type JsonSchema,
   type ObservedSchemaEntry,
   type PinnedConnectToolDescriptor,
+  type ProvenanceCallbackInput,
+  type ProvenanceReplayAuditInput,
+  type ProvenanceSigningKey,
   type PublishedFlowRecord,
+  type RunProvenanceBundle,
 } from '@archwayai/flows-extensions';
 import { bearer } from './auth.js';
 import type { AuthIdentity, AuthResolver } from './auth.js';
@@ -295,9 +317,15 @@ export interface ApiDependencies {
   readonly ingressResolver: (orgSlug: string) => { orgId: string; webhookSecret: string } | null | Promise<{ orgId: string; webhookSecret: string } | null>;
   readonly ledgerWebhookResolver?: (orgSlug: string) => { orgId: string; webhookSecret: string } | null | Promise<{ orgId: string; webhookSecret: string } | null>;
   readonly ingressRateLimiter?: TenantRateLimiter;
+  readonly controlPlaneRateLimiter?: TenantRateLimiter;
   readonly internalAuthSecret: string;
   readonly previousInternalAuthSecrets?: readonly string[];
   readonly callbackEncryptionKeyring?: CallbackKeyring;
+  readonly provenanceSigningKey?: ProvenanceSigningKey;
+  readonly agentHandoffHmacSecret?: string;
+  readonly agentHandoffKeyId?: string;
+  readonly shopifyBridgeSecret?: string;
+  readonly shopifyOrgResolver?: (shop: { shopDomain: string; shopId: string }) => string | null | Promise<string | null>;
   readonly humanInputTokenSecret?: string;
   readonly workflowStarter: WorkflowStarter;
   readonly validator?: FlowValidatorPort;
@@ -362,6 +390,29 @@ const AGENT_KV_MAX_KEYS_PER_ORG = 500;
 const AGENT_CALLBACK_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const AGENT_EVENT_NAME_RE = /^[a-z][a-z0-9_]{0,127}$/;
 const AGENT_EVENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$/;
+const AGENT_HANDOFF_AGENT_ID_RE = /^[a-z0-9][a-z0-9_.-]{1,62}$/;
+const AGENT_HANDOFF_IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+const AGENT_HANDOFF_MAX_BODY_BYTES = 512 * 1024;
+const AGENT_HANDOFF_DEFAULT_TTL_SEC = 3600;
+const AGENT_HANDOFF_MIN_TTL_SEC = 30;
+const AGENT_HANDOFF_MAX_TTL_SEC = 86_400;
+const AGENT_HANDOFF_MAX_HOPS = 4;
+const AGENT_HANDOFF_REQUEST_KEYS = new Set([
+  'targetFlowSlug', 'senderAgent', 'responderAgent', 'correlationId', 'input',
+  'expectedOutputSchema', 'replyChannel', 'ttlSeconds', 'idempotencyKey',
+]);
+const SHOPIFY_RECIPE_INSTALL_MAX_BODY_BYTES = 64 * 1024;
+const SHOPIFY_RECIPES_PATH = '/v1/recipes/shopify';
+const SHOPIFY_RECIPE_INSTALL_PATH_RE = /^\/v1\/recipes\/shopify\/[^/]+\/install$/;
+const SHOPIFY_BRIDGE_NONCE_SCOPE = 'shopify_bridge_nonce';
+const SHOPIFY_BRIDGE_NONCE_TTL_SEC = 605;
+const SHOPIFY_RECIPE_INSTALL_KEYS = new Set(['shopDomain', 'shopId', 'enabledModules', 'connectProfileSlug', 'idempotencyKey']);
+const SHOPIFY_MODULE_RE = /^[a-z0-9_-]{1,64}$/;
+const SHOPIFY_IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9:._-]{1,256}$/;
+const SHOPIFY_CONNECT_PROFILE_RE = /^[a-z][a-z0-9_-]{1,62}$/;
+const isShopifyRecipeRequest = (method: string, path: string): boolean =>
+  (method === 'GET' && path === SHOPIFY_RECIPES_PATH) ||
+  (method === 'POST' && SHOPIFY_RECIPE_INSTALL_PATH_RE.test(path));
 const POLL_SCHEDULE_PREFIX = 'poll.';
 const LEGACY_POLL_ACTION_VERSION = 1;
 const POLL_ACTION_VERSION = 2;
@@ -370,29 +421,31 @@ const CONNECTOR_CATEGORIES = new Set<string>([
   'commerce', 'payments', 'messaging', 'support', 'marketing', 'engineering', 'crm', 'data', 'operations',
 ]);
 const CACHED_TOP25_TOOLS = exportTop25ConnectTools();
-const DEFAULT_KNOWN_TOOL_SCHEMAS = new Map(
-  CACHED_TOP25_TOOLS.map(tool => [
-    tool.name,
-    {
-      name: tool.name,
-      schemaHash: tool.schemaHash,
-      inputSchema: tool.inputSchema,
-      outputSchema: tool.outputSchema,
-      readOnly:
-        tool.annotations.readOnlyHint === true &&
-        tool.annotations.destructiveHint !== true &&
-        tool.sideEffects === 'none',
-      idempotent:
-        (tool.annotations.idempotentHint === true || tool.annotations.readOnlyHint === true) &&
-        tool.annotations.destructiveHint !== true &&
-        tool.sideEffects !== 'non_idempotent',
-      nonIdempotent:
-        tool.annotations.idempotentHint === false ||
-        tool.annotations.destructiveHint === true ||
-        tool.sideEffects === 'non_idempotent',
-    },
-  ]),
-);
+const BUILTIN_ESTATE_TOOLS = Object.values(createEstateExtensionRegistry().exportConnectToolDescriptors());
+const staticToolSchemaEntry = (tool: (typeof CACHED_TOP25_TOOLS)[number] | (typeof BUILTIN_ESTATE_TOOLS)[number]) => [
+  tool.name,
+  {
+    name: tool.name,
+    schemaHash: tool.schemaHash,
+    inputSchema: tool.inputSchema,
+    outputSchema: tool.outputSchema,
+    readOnly:
+      tool.annotations.readOnlyHint === true &&
+      tool.annotations.destructiveHint !== true &&
+      tool.sideEffects === 'none',
+    idempotent:
+      (tool.annotations.idempotentHint === true || tool.annotations.readOnlyHint === true) &&
+      tool.annotations.destructiveHint !== true &&
+      tool.sideEffects !== 'non_idempotent',
+    nonIdempotent:
+      tool.annotations.idempotentHint === false ||
+      tool.annotations.destructiveHint === true ||
+      tool.sideEffects === 'non_idempotent',
+  },
+] as const;
+const DEFAULT_KNOWN_TOOL_SCHEMAS = new Map(CACHED_TOP25_TOOLS.map(staticToolSchemaEntry));
+const estateToolEntries = BUILTIN_ESTATE_TOOLS.map(staticToolSchemaEntry);
+const DRAFT_STATIC_TOOL_SCHEMAS = new Map([...estateToolEntries, ...DEFAULT_KNOWN_TOOL_SCHEMAS]);
 const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,189}\.[^\s@]{2,63}$/;
 const HOLD_EVENT_NAME_RE = /^[A-Za-z][A-Za-z0-9_.:-]{0,127}$/;
 const isValidHoldEventName = (name: unknown): name is string =>
@@ -923,6 +976,84 @@ async function collectOwnedOutboxScheduleIds(
   }
   return owned;
 }
+function parseAgentHandoffRequest(body: unknown): { ok: true; value: ControlPlaneHandoffArgs } | { ok: false; error: string } {
+  if (!object(body) || Object.keys(body).some(key => !AGENT_HANDOFF_REQUEST_KEYS.has(key))) {
+    return { ok: false, error: 'invalid_handoff_request' };
+  }
+  const { targetFlowSlug, senderAgent, responderAgent, correlationId, input, expectedOutputSchema, replyChannel, ttlSeconds, idempotencyKey } = body;
+  if (typeof targetFlowSlug !== 'string') return { ok: false, error: 'invalid_target_flow_slug' };
+  if (typeof senderAgent !== 'string') return { ok: false, error: 'invalid_sender_agent' };
+  if (responderAgent !== undefined && typeof responderAgent !== 'string') return { ok: false, error: 'invalid_responder_agent' };
+  if (typeof correlationId !== 'string') return { ok: false, error: 'invalid_correlation_id' };
+  if (!object(input)) return { ok: false, error: 'invalid_input' };
+  if (expectedOutputSchema !== undefined && !object(expectedOutputSchema)) return { ok: false, error: 'invalid_expected_output_schema' };
+  if (ttlSeconds !== undefined && (typeof ttlSeconds !== 'number' || !Number.isSafeInteger(ttlSeconds))) return { ok: false, error: 'invalid_ttl_seconds' };
+  if (idempotencyKey !== undefined && typeof idempotencyKey !== 'string') return { ok: false, error: 'invalid_idempotency_key' };
+  let channel: ControlPlaneHandoffReplyChannel | undefined;
+  if (replyChannel !== undefined) {
+    if (!object(replyChannel)) return { ok: false, error: 'invalid_reply_channel' };
+    const keys = Object.keys(replyChannel).sort().join(',');
+    if (replyChannel.kind === 'flow_event' && keys === 'eventName,kind' && typeof replyChannel.eventName === 'string') {
+      channel = { kind: 'flow_event', eventName: replyChannel.eventName };
+    } else if (replyChannel.kind === 'signed_webhook' && keys === 'kind,url' && typeof replyChannel.url === 'string') {
+      channel = { kind: 'signed_webhook', url: replyChannel.url };
+    } else {
+      return { ok: false, error: 'invalid_reply_channel' };
+    }
+  }
+  const value: ControlPlaneHandoffArgs = {
+    targetFlowSlug,
+    senderAgent,
+    ...(typeof responderAgent === 'string' ? { responderAgent } : {}),
+    correlationId,
+    input,
+    ...(object(expectedOutputSchema) ? { expectedOutputSchema } : {}),
+    ...(channel ? { replyChannel: channel } : {}),
+    ...(typeof ttlSeconds === 'number' ? { ttlSeconds } : {}),
+    ...(typeof idempotencyKey === 'string' ? { idempotencyKey } : {}),
+  };
+  return { ok: true, value };
+}
+function agentHandoffArgsFormatError(args: ControlPlaneHandoffArgs): string | null {
+  if (typeof args.targetFlowSlug !== 'string' || !slugPattern.test(args.targetFlowSlug)) return 'invalid_target_flow_slug';
+  if (typeof args.senderAgent !== 'string' || !AGENT_HANDOFF_AGENT_ID_RE.test(args.senderAgent)) return 'invalid_sender_agent';
+  if (args.responderAgent !== undefined && (typeof args.responderAgent !== 'string' || !AGENT_HANDOFF_AGENT_ID_RE.test(args.responderAgent))) {
+    return 'invalid_responder_agent';
+  }
+  if (typeof args.correlationId !== 'string' || !AGENT_HANDOFF_AGENT_ID_RE.test(args.correlationId)) return 'invalid_correlation_id';
+  if (!object(args.input)) return 'invalid_input';
+  if (args.expectedOutputSchema !== undefined && !object(args.expectedOutputSchema)) return 'invalid_expected_output_schema';
+  if (args.idempotencyKey !== undefined && (typeof args.idempotencyKey !== 'string' || !AGENT_HANDOFF_IDEMPOTENCY_KEY_RE.test(args.idempotencyKey))) {
+    return 'invalid_idempotency_key';
+  }
+  const channel: unknown = args.replyChannel;
+  if (channel === undefined) return null;
+  if (!object(channel)) return 'invalid_reply_channel';
+  const keys = Object.keys(channel).sort().join(',');
+  if (channel.kind === 'flow_event') {
+    return keys === 'eventName,kind' && typeof channel.eventName === 'string' && AGENT_EVENT_NAME_RE.test(channel.eventName)
+      ? null
+      : 'invalid_reply_channel';
+  }
+  if (channel.kind === 'signed_webhook') {
+    return keys === 'kind,url' && typeof channel.url === 'string' && channel.url.length >= 12 && channel.url.length <= 512
+      ? null
+      : 'invalid_reply_channel';
+  }
+  return 'invalid_reply_channel';
+}
+function agentHandoffErrorStatus(error: McpControlPlaneError): 400 | 403 | 404 | 409 | 413 | 422 | 429 | 500 | 503 {
+  if (error.kind === 'forbidden') return 403;
+  if (error.kind === 'invalid_params') {
+    if (error.message === 'payload_too_large') return 413;
+    return error.message.startsWith('callback_') ? 422 : 400;
+  }
+  if (error.message === 'handoff_signing_unconfigured' || error.message.startsWith('workflow_start_')) return 503;
+  if (error.message === 'not_found') return 404;
+  if (error.message === 'rate_limited') return 429;
+  if (['flow_not_active', 'trigger_not_supported', 'trigger_disabled', 'conflicting_event_identity', 'idempotency_key_reused'].includes(error.message)) return 409;
+  return 500;
+}
 async function jsonBody(request: Request): Promise<unknown> { try { return await request.json(); } catch { return null; } }
 function unauthorized() { return new Response(JSON.stringify({ ok: false, error: 'unauthorized' }), { status: 401, headers: { 'content-type': 'application/json' } }); }
 function invalid(message: string) { return new Response(JSON.stringify({ ok: false, error: message }), { status: 400, headers: { 'content-type': 'application/json' } }); }
@@ -1027,6 +1158,7 @@ async function resolveErrorFlowId(client: PoolClient, flowSlug: string, definiti
 
 interface FlowRow { id: string; slug: string; title: string; description: string | null; status: string; active_version_id: string | null }
 interface VersionRow { id: string; definition_json: ObjectValue; content_sha256: string }
+interface DraftVersionRow extends VersionRow { version_num: number }
 
 async function currentResources(client: PoolClient): Promise<FlowsConfigResources> {
   const flows = await client.query<{ slug: string; definition_json: ObjectValue }>(`SELECT f.slug,v.definition_json FROM fl_flows f JOIN fl_flow_versions v ON v.org_id = f.org_id AND v.id = f.active_version_id WHERE f.status = 'active'`);
@@ -1533,12 +1665,15 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   const defaultStreamLimiter = new TenantRateLimiter({ capacity: 60, refillPerSec: 1 });
   const defaultPublicIngressLimiter = new TenantRateLimiter({ capacity: 60, refillPerSec: 1 });
   const defaultPreAuthLimiter = new TenantRateLimiter({ capacity: 120, refillPerSec: 2 });
+  const defaultControlPlaneLimiter = new TenantRateLimiter({ capacity: 60, refillPerSec: 1 });
   const activeSyncIngressByOrg = new Map<string, number>();
-  const rateLimit = (routeClass: 'connections' | 'webhook' | 'form' | 'chat' | 'human_input' | 'preauth' | 'ledger' | 'mcp' | 'stream' | 'copilot' | 'connect_discovery_ui' | 'connect_discovery_val' | 'blobs' | 'test_step', key: string): Response | null => {
+  const rateLimit = (routeClass: 'connections' | 'trigger' | 'webhook' | 'form' | 'chat' | 'human_input' | 'preauth' | 'ledger' | 'mcp' | 'stream' | 'copilot' | 'connect_discovery_ui' | 'connect_discovery_val' | 'blobs' | 'test_step' | 'recipes', key: string): Response | null => {
     const limiter =
       routeClass === 'preauth'
         ? (deps.ingressRateLimiter ?? defaultPreAuthLimiter)
-        : deps.ingressRateLimiter ??
+        : routeClass === 'trigger' || routeClass === 'recipes'
+          ? (deps.controlPlaneRateLimiter ?? defaultControlPlaneLimiter)
+          : deps.ingressRateLimiter ??
           (routeClass === 'copilot'
             ? defaultCopilotLimiter
             : routeClass === 'connect_discovery_ui'
@@ -2421,7 +2556,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     orgId: string,
     definitions: readonly unknown[],
     externalSubflows?: Readonly<Record<string, ObjectValue>>,
-    options?: { readonly forceStrict?: boolean },
+    options?: { readonly forceStrict?: boolean; readonly allowDraftConnectFallback?: boolean },
   ): Promise<ResolvedValidatorResult> => {
     const requiresV2 = definitions.some(
       def => object(def) && definitionRequiresV2Bridge(def, externalSubflows),
@@ -2452,7 +2587,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       }
       return { ok: true, validator, capturedGenerations: new Map() };
     }
-    if (profiles.size > 0 && !deps.workflowStarter.listConnectTools) {
+    if (profiles.size > 0 && !deps.workflowStarter.listConnectTools && !options?.allowDraftConnectFallback) {
       return {
         ok: false,
         errorResponse: new Response(
@@ -2465,6 +2600,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const toolSchemasByProfile = new Map<string, Map<string, ToolSchemaPinDescriptor>>();
     const incompleteDiscoveryProfiles = new Set<string>();
     const capturedGenerations = new Map<string, CapturedDiscoveryGen>();
+    const staticDraftProfiles = new Set<string>();
     for (let i = 0; i < profileList.length; i += MAX_PER_ORG_DISCOVERY_IN_FLIGHT) {
       const batch = profileList.slice(i, i + MAX_PER_ORG_DISCOVERY_IN_FLIGHT);
       const results = await Promise.all(
@@ -2473,6 +2609,11 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       for (const [profile, res] of results) {
         if (!res.ok) return { ok: false, errorResponse: res.errorResponse };
         if (!res.snapshot.liveAvailable) {
+          if (options?.allowDraftConnectFallback) {
+            toolSchemasByProfile.set(profile, DRAFT_STATIC_TOOL_SCHEMAS);
+            staticDraftProfiles.add(profile);
+            continue;
+          }
           return {
             ok: false,
             errorResponse: new Response(
@@ -2488,17 +2629,23 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         }
       }
     }
-    const liveValidator = new PureTsFlowValidator({
+    const profileValidator = (requireLiveReadOnlyVerification: boolean) => new PureTsFlowValidator({
       strict: true,
       toolSchemas: DEFAULT_KNOWN_TOOL_SCHEMAS,
       toolSchemasByProfile,
       incompleteDiscoveryProfiles,
-      requireLiveReadOnlyVerification: true,
+      requireLiveReadOnlyVerification,
       ...(externalSubflows !== undefined ? { externalSubflows } : {}),
     });
+    const liveValidator = profileValidator(true);
+    const staticDraftValidator = staticDraftProfiles.size > 0 ? profileValidator(false) : liveValidator;
+    const routedValidator: FlowValidatorPort = {
+      validateFlow: definition =>
+        (staticDraftProfiles.has(extractConnectProfileSlug(definition) ?? '') ? staticDraftValidator : liveValidator).validateFlow(definition),
+    };
     return {
       ok: true,
-      validator: deps.validator ? composeValidators(deps.validator, liveValidator) : liveValidator,
+      validator: deps.validator ? composeValidators(deps.validator, routedValidator) : routedValidator,
       capturedGenerations,
     };
   };
@@ -2683,6 +2830,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   const copilotLimit = limited(256 * 1024);
   const blobLimit = limited(7 * 1024 * 1024);
   const v1Limit = limited(4 * 1024 * 1024);
+  const agentHandoffBodyLimit = limited(AGENT_HANDOFF_MAX_BODY_BYTES);
+  const recipeInstallBodyLimit = limited(SHOPIFY_RECIPE_INSTALL_MAX_BODY_BYTES);
   const blobStore: BlobStorePort | null = deps.blobStore ?? null;
   app.use('/v1/ingress/*', ingressLimit);
   app.use('/v1/copilot/*', copilotLimit);
@@ -2693,7 +2842,11 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     c.req.path.startsWith('/v1/copilot/') ||
     c.req.path === '/v1/blobs'
       ? next()
-      : v1Limit(c, next),
+      : c.req.path === '/v1/agent-handoffs'
+        ? agentHandoffBodyLimit(c, next)
+        : SHOPIFY_RECIPE_INSTALL_PATH_RE.test(c.req.path)
+          ? recipeInstallBodyLimit(c, next)
+          : v1Limit(c, next),
   );
   app.get('/healthz', (c) => c.json({ ok: true, status: 'ok' }));
   app.get('/readyz', async (c) => {
@@ -2723,9 +2876,14 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       },
     }),
   );
+  const preAuthClientKey = (c: import('hono').Context<{ Variables: Variables }>) => {
+    const rawIp = (c.req.header('cf-connecting-ip') ?? c.req.header('x-real-ip') ?? c.req.header('x-forwarded-for')?.split(',')[0])?.trim();
+    return rawIp && rawIp.length <= 64 ? rawIp : 'global';
+  };
   app.get('/v1/openapi.json', (c) => discoveryJson(buildFlowsOpenApiSpec(discoveryOrigin(c))));
   app.use('/v1/*', async (c, next) => {
     if (c.req.path.startsWith('/v1/ingress/')) return next();
+    if (isShopifyRecipeRequest(c.req.method, c.req.path) && c.req.header('x-archway-signature') !== undefined) return next();
     const token = bearer(c.req.header('authorization'));
     const identity = token ? await deps.authResolver(token) : null;
     if (identity && !('orgId' in identity)) return c.json({ ok: false, error: identity.error }, identity.status);
@@ -2741,6 +2899,190 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   });
   app.get('/v1/extensions', c => c.json({ ok: true, extensions: extensionRegistry.listManifests(), palette: extensionRegistry.exportPaletteMetadata() }));
   app.get('/v1/webhook-providers', c => c.json({ ok: true, providers: WEBHOOK_PROVIDERS }));
+  type RecipeCaller =
+    | { readonly kind: 'bearer'; readonly orgId: string; readonly actorId: string; readonly actorRole: string }
+    | { readonly kind: 'bridge'; readonly orgId: string; readonly actorId: string; readonly actorRole: string; readonly shopDomain: string; readonly rawShopId: string };
+  type RecipeInstallOutcome = { readonly status: 'installed' | 'already_installed'; readonly versionId: string | null };
+  const recipeNowSec = () => (deps.nowSec ? deps.nowSec() : Math.floor(Date.now() / 1000));
+  const authenticateRecipeCaller = async (
+    c: import('hono').Context<{ Variables: Variables }>,
+    method: 'GET' | 'POST',
+    rawBody: Uint8Array,
+  ): Promise<RecipeCaller | Response> => {
+    const signature = c.req.header('x-archway-signature');
+    if (signature === undefined) {
+      const identity = c.get('identity');
+      if (method === 'POST' && !canAuthor(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
+      const throttled = rateLimit('recipes', identity.orgId);
+      if (throttled) return throttled;
+      return { kind: 'bearer', orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'unknown' };
+    }
+    if (!deps.shopifyBridgeSecret) return c.json({ ok: false, error: 'shopify_bridge_unconfigured' }, 503);
+    const nonce = c.req.header('x-archway-nonce') ?? '';
+    const rawShopId = c.req.header('x-archway-shop-id') ?? '';
+    const verified = verifyShopifyFlowsBridgeSignature({
+      secret: deps.shopifyBridgeSecret,
+      method,
+      pathname: c.req.path,
+      shopDomain: c.req.header('x-archway-shop') ?? '',
+      shopId: rawShopId,
+      timestamp: c.req.header('x-archway-timestamp') ?? '',
+      nonce,
+      rawBody,
+      signature,
+      nowSec: recipeNowSec(),
+    });
+    if (!verified.ok) {
+      const invalidThrottled = rateLimit('preauth', `shopify_recipes_invalid:${preAuthClientKey(c)}`);
+      if (invalidThrottled) return invalidThrottled;
+      return unauthorized();
+    }
+    const orgId = deps.shopifyOrgResolver
+      ? await deps.shopifyOrgResolver({ shopDomain: verified.shopDomain, shopId: verified.shopId })
+      : `org_shopify_${sha256Hex(verified.shopId).slice(0, 16)}`;
+    if (typeof orgId !== 'string' || !isTenantOrgId(orgId)) return c.json({ ok: false, error: 'shop_not_linked' }, 403);
+    const throttled = rateLimit('recipes', orgId);
+    if (throttled) return throttled;
+    const nowSec = recipeNowSec();
+    const fresh = await withOrgTx(deps.pool, orgId, client => client.query(
+      `INSERT INTO fl_dedupe_keys (org_id,scope,dedupe_key,metadata_json,created_at,expires_at)
+       VALUES ($1,$2,$3,$4,to_timestamp($5::double precision),to_timestamp($5::double precision + $6::double precision))
+       ON CONFLICT (org_id,scope,dedupe_key) DO UPDATE
+         SET metadata_json=EXCLUDED.metadata_json,created_at=EXCLUDED.created_at,expires_at=EXCLUDED.expires_at
+         WHERE fl_dedupe_keys.expires_at IS NOT NULL AND fl_dedupe_keys.expires_at < to_timestamp($5::double precision)
+       RETURNING dedupe_key`,
+      [orgId, SHOPIFY_BRIDGE_NONCE_SCOPE, `${verified.shopId}:${nonce}`, JSON.stringify({ shop_domain: verified.shopDomain, method, pathname: c.req.path }), nowSec, SHOPIFY_BRIDGE_NONCE_TTL_SEC],
+    ));
+    if (fresh.rows.length === 0) return c.json({ ok: false, error: 'replayed_nonce' }, 401);
+    return { kind: 'bridge', orgId, actorId: `shopify:${verified.shopDomain}`, actorRole: 'shopify_bridge', shopDomain: verified.shopDomain, rawShopId };
+  };
+  app.get(SHOPIFY_RECIPES_PATH, async (c) => {
+    const caller = await authenticateRecipeCaller(c, 'GET', new Uint8Array());
+    if (caller instanceof Response) return caller;
+    const installed = await withOrgTx(deps.pool, caller.orgId, client => client.query<{ slug: string; status: string }>(
+      'SELECT slug, status FROM fl_flows WHERE org_id = $1 AND slug = ANY($2::text[])',
+      [caller.orgId, SHOPIFY_RECIPE_CATALOG.map(recipe => recipe.slug)],
+    ), { readOnly: true });
+    const bySlug = new Map(installed.rows.map(row => [row.slug, row]));
+    const recipes = SHOPIFY_RECIPE_CATALOG.map(recipe => {
+      const existing = bySlug.get(recipe.slug);
+      return {
+        slug: recipe.slug,
+        title: recipe.title,
+        summary: recipe.summary,
+        category: recipe.category,
+        triggerLabel: recipe.triggerLabel,
+        estimatedMinutesSaved: recipe.estimatedMinutesSaved,
+        requiredModules: [...recipe.requiredModules],
+        installed: existing !== undefined,
+        ...(existing ? { installedFlowSlug: existing.slug, installedStatus: existing.status, studioPath: `/flows/${existing.slug}` } : {}),
+      };
+    });
+    return c.json({ ok: true, recipes }, 200, { 'Cache-Control': 'private, no-store' });
+  });
+  app.post(`${SHOPIFY_RECIPES_PATH}/:slug/install`, async (c) => {
+    const rawBody = new Uint8Array(await c.req.arrayBuffer());
+    const caller = await authenticateRecipeCaller(c, 'POST', rawBody);
+    if (caller instanceof Response) return caller;
+    const slug = c.req.param('slug');
+    const recipe = SHOPIFY_RECIPE_SLUG_RE.test(slug) ? getShopifyRecipe(slug) : undefined;
+    if (!recipe) return c.json({ ok: false, error: 'recipe_not_found' }, 404);
+    let body: unknown;
+    try {
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(rawBody);
+      body = text.trim() ? JSON.parse(text) : {};
+    } catch {
+      return c.json({ ok: false, error: 'invalid_json' }, 400);
+    }
+    if (!object(body) || Object.keys(body).some(key => !SHOPIFY_RECIPE_INSTALL_KEYS.has(key))) {
+      return c.json({ ok: false, error: 'invalid_install_request' }, 400);
+    }
+    if (caller.kind === 'bridge' && (body.shopDomain !== caller.shopDomain || body.shopId !== caller.rawShopId)) {
+      return c.json({ ok: false, error: 'shop_mismatch' }, 400);
+    }
+    for (const key of ['shopDomain', 'shopId'] as const) {
+      if (body[key] !== undefined && (typeof body[key] !== 'string' || body[key].length > 255)) return c.json({ ok: false, error: 'invalid_install_request' }, 400);
+    }
+    const profile = body.connectProfileSlug;
+    if (profile !== undefined && (typeof profile !== 'string' || !SHOPIFY_CONNECT_PROFILE_RE.test(profile))) {
+      return c.json({ ok: false, error: 'invalid_connect_profile' }, 400);
+    }
+    const idempotencyKey = body.idempotencyKey;
+    if (idempotencyKey !== undefined && (typeof idempotencyKey !== 'string' || !SHOPIFY_IDEMPOTENCY_KEY_RE.test(idempotencyKey))) {
+      return c.json({ ok: false, error: 'invalid_idempotency_key' }, 400);
+    }
+    const enabled = body.enabledModules;
+    if (caller.kind === 'bridge' && enabled === undefined) {
+      return c.json({ ok: false, error: 'invalid_enabled_modules' }, 400);
+    }
+    if (enabled !== undefined) {
+      if (!Array.isArray(enabled) || enabled.length > 20 || !enabled.every(module => typeof module === 'string' && SHOPIFY_MODULE_RE.test(module))) {
+        return c.json({ ok: false, error: 'invalid_enabled_modules' }, 400);
+      }
+      const missingModules = recipe.requiredModules.filter(module => !enabled.includes(module));
+      if (missingModules.length > 0) return c.json({ ok: false, error: 'missing_required_modules', missingModules }, 422);
+    }
+    const definition = recipe.buildDefinition(typeof profile === 'string' ? { connectProfileSlug: profile } : undefined);
+    const validation = validateFlowDefinition(definition, { strict: true });
+    if (!validation.ok) return c.json({ ok: false, error: 'recipe_invalid', findings: validation.findings }, 422);
+    const readInstalled = async (client: PoolClient) => (await client.query<{ version_id: string | null }>(
+      `SELECT (SELECT v.id FROM fl_flow_versions v WHERE v.org_id = f.org_id AND v.flow_id = f.id ORDER BY v.version_num DESC LIMIT 1) AS version_id
+       FROM fl_flows f WHERE f.org_id = $1 AND f.slug = $2`,
+      [caller.orgId, slug],
+    )).rows[0];
+    const outcome: RecipeInstallOutcome = await withOrgTx(deps.pool, caller.orgId, async (client): Promise<RecipeInstallOutcome> => {
+      const existing = await readInstalled(client);
+      if (existing) return { status: 'already_installed', versionId: existing.version_id };
+      const flowId = randomUUID();
+      const created = await client.query(
+        `INSERT INTO fl_flows (id, org_id, slug, title, description, status) VALUES ($1,$2,$3,$4,$5,'draft') ON CONFLICT (org_id, slug) DO NOTHING RETURNING id`,
+        [flowId, caller.orgId, slug, definition.title, definition.description ?? null],
+      );
+      if (created.rows.length === 0) return { status: 'already_installed', versionId: (await readInstalled(client))?.version_id ?? null };
+      const versionId = randomUUID();
+      const contentSha256 = sha256Hex(canonicalizeJson(definition));
+      await client.query(
+        `INSERT INTO fl_flow_versions (id,org_id,flow_id,version_num,definition_json,content_sha256,schema_pins_json,published_by) VALUES ($1,$2,$3,1,$4,$5,'{}',$6)`,
+        [versionId, caller.orgId, flowId, JSON.stringify(definition), contentSha256, caller.actorId],
+      );
+      await recordAuditEvent(client, {
+        orgId: caller.orgId,
+        actorId: caller.actorId,
+        actorRole: caller.actorRole,
+        action: 'flow.recipe_installed',
+        resourceType: 'flow',
+        resourceId: slug,
+        summary: `Installed Shopify recipe ${slug}`,
+        metadata: {
+          flow_id: flowId,
+          flow_version_id: versionId,
+          recipe_slug: slug,
+          content_sha256: contentSha256,
+          via: caller.kind === 'bridge' ? 'shopify_bridge' : 'bearer',
+          ...(caller.kind === 'bridge' ? { shop_domain: caller.shopDomain } : {}),
+          ...(typeof idempotencyKey === 'string' ? { idempotency_key: idempotencyKey } : {}),
+        },
+      });
+      return { status: 'installed', versionId };
+    }).catch(async (error: unknown): Promise<RecipeInstallOutcome> => {
+      if (!object(error) || error.code !== '23505') throw error;
+      const raced = await withOrgTx(deps.pool, caller.orgId, readInstalled, { readOnly: true });
+      if (!raced) throw error;
+      return { status: 'already_installed', versionId: raced.version_id };
+    });
+    return c.json(
+      {
+        ok: true,
+        status: outcome.status,
+        recipeSlug: slug,
+        flowSlug: slug,
+        ...(outcome.versionId !== null ? { versionId: outcome.versionId } : {}),
+        studioPath: `/flows/${slug}`,
+      },
+      outcome.status === 'installed' ? 201 : 200,
+      { 'Cache-Control': 'private, no-store' },
+    );
+  });
   app.post('/v1/blobs', async (c) => {
     const identity = c.get('identity');
     if (!canAuthor(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
@@ -3651,6 +3993,20 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
               ],
             );
           }
+          await recordAuditEvent(client, {
+            orgId: identity.orgId,
+            actorId: callerAuth.subject,
+            actorRole: callerAuth.orgRole,
+            action: 'run.triggered_by_agent',
+            resourceType: 'run',
+            resourceId: runRecordId,
+            summary: `Invoked published MCP flow ${target.flowSlug}`,
+            metadata: {
+              flow_slug: target.flowSlug,
+              mode: needsSyncValidationLease ? 'sync' : 'async',
+              tool_name: toolName,
+            },
+          });
           return { subflows: resolved, strictMarker };
         });
         const { subflows, strictMarker } = mcpExec;
@@ -4079,7 +4435,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       }
     };
 
-    return {
+    const handlers: ControlPlaneMcpHandlers = {
       auth,
       async listFlows(orgId, args) {
         if (orgId !== identity.orgId) throw new McpControlPlaneError('forbidden', 'Forbidden');
@@ -4172,7 +4528,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             ...(args.title ? { title: args.title } : {}),
             ...(args.connectProfileSlug ? { connectProfileSlug: args.connectProfileSlug } : {}),
           });
-          return { ok: true, definition: imported.definition, report: imported.report };
+          return { ok: imported.ok, definition: imported.definition, report: imported.report };
         } catch (cause) {
           throw new McpControlPlaneError(
             'tool_error',
@@ -5399,6 +5755,49 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           ...(includeSteps ? { steps } : {}),
         };
       },
+      async exportBundle(orgId, args) {
+        if (orgId !== identity.orgId || !canRead(identity)) throw new McpControlPlaneError('forbidden', 'Forbidden');
+        const exported = await exportRunProvenanceBundleForOrg(identity, args.runId);
+        if (exported.kind === 'forbidden') throw new McpControlPlaneError('forbidden', 'Forbidden');
+        if (exported.kind === 'missing') throw new McpControlPlaneError('tool_error', 'not_found');
+        if (exported.kind === 'embedded_child') throw new McpControlPlaneError('tool_error', 'embedded_child_run_unsupported');
+        if (exported.kind === 'too_large') throw new McpControlPlaneError('tool_error', 'bundle_too_large');
+        if (exported.kind === 'audit_too_large') throw new McpControlPlaneError('tool_error', 'bundle_audit_metadata_too_large');
+        if (exported.kind === 'failed') throw new McpControlPlaneError('tool_error', 'bundle_verification_failed');
+        return { ok: true, bundle: exported.bundle, verification: exported.verification.summary };
+      },
+      async shadowReplay(orgId, args) {
+        if (orgId !== identity.orgId || !canAuthor(identity)) throw new McpControlPlaneError('forbidden', 'Forbidden');
+        const throttled = rateLimit('test_step', identity.orgId);
+        if (throttled) {
+          const text = await throttled.text();
+          let parsedBody: unknown = null;
+          if (text.trim()) {
+            try {
+              parsedBody = JSON.parse(text);
+            } catch {
+              parsedBody = null;
+            }
+          }
+          const safeHeaders = new Headers({ 'content-type': throttled.headers.get('content-type') ?? 'application/json' });
+          const retryAfter = throttled.headers.get('retry-after');
+          if (retryAfter) safeHeaders.set('retry-after', retryAfter);
+          const refPolicy = throttled.headers.get('referrer-policy');
+          if (refPolicy) safeHeaders.set('referrer-policy', refPolicy);
+          rateLimitRef.response = new Response(text, { status: 429, headers: safeHeaders });
+          throw new McpControlPlaneError('tool_error', 'rate_limited', object(parsedBody) ? parsedBody : undefined);
+        }
+        const { slug, ...rest } = args;
+        const parsed = parseShadowReplayRequest(rest);
+        if (!parsed.ok) {
+          throw new McpControlPlaneError('tool_error', parsed.error, parsed.findings ? { findings: parsed.findings } : undefined);
+        }
+        const replayed = await runShadowReplayForOrg(identity, slug, parsed.value);
+        if (replayed.kind === 'forbidden') throw new McpControlPlaneError('forbidden', 'Forbidden');
+        if (replayed.kind === 'invalid' || replayed.kind === 'missing') throw new McpControlPlaneError('tool_error', replayed.error);
+        if (replayed.kind === 'unsafe') throw new McpControlPlaneError('tool_error', 'shadow_replay_unsafe');
+        return replayed.response;
+      },
       async waitRun(orgId, args) {
         if (orgId !== identity.orgId) throw new McpControlPlaneError('forbidden', 'Forbidden');
         return waitForRunCompletion(identity.orgId, args.runId, args.timeoutMs ?? 5_000, abortSignal);
@@ -5671,7 +6070,183 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         }
         return { ok: true, op: 'delete', id: deleted.id, deleted: true };
       },
+      async handoff(orgId, args, callerAuth) {
+        const actorRole = identity.orgRole;
+        if (orgId !== identity.orgId || callerAuth.orgId !== identity.orgId || !canAuthor(identity) || actorRole === undefined) {
+          throw new McpControlPlaneError('forbidden', 'Forbidden');
+        }
+        const throttled = rateLimit('trigger', identity.orgId);
+        if (throttled) {
+          rateLimitRef.response = throttled;
+          throw new McpControlPlaneError('tool_error', 'rate_limited');
+        }
+        const formatError = agentHandoffArgsFormatError(args);
+        if (formatError !== null) throw new McpControlPlaneError('invalid_params', formatError);
+        const hmacSecret = deps.agentHandoffHmacSecret;
+        if (!hmacSecret) throw new McpControlPlaneError('tool_error', 'handoff_signing_unconfigured');
+        if (Buffer.byteLength(JSON.stringify(args), 'utf8') > AGENT_HANDOFF_MAX_BODY_BYTES) {
+          throw new McpControlPlaneError('invalid_params', 'payload_too_large');
+        }
+        if (scanRawSecrets(args).length > 0 || containsMintedFlowsCredential(args)) {
+          throw new McpControlPlaneError('invalid_params', 'raw_secrets_forbidden');
+        }
+        if (args.responderAgent !== undefined && args.responderAgent === args.senderAgent) {
+          throw new McpControlPlaneError('invalid_params', 'handoff_cycle_detected');
+        }
+        const ttlSeconds = args.ttlSeconds ?? AGENT_HANDOFF_DEFAULT_TTL_SEC;
+        if (!Number.isSafeInteger(ttlSeconds) || ttlSeconds < AGENT_HANDOFF_MIN_TTL_SEC || ttlSeconds > AGENT_HANDOFF_MAX_TTL_SEC) {
+          throw new McpControlPlaneError('invalid_params', 'invalid_ttl_seconds');
+        }
+        let webhookTarget: string | null = null;
+        let replyHost: string | null = null;
+        if (args.replyChannel?.kind === 'signed_webhook') {
+          const validatedUrl = parseAndValidateCallbackUrl(args.replyChannel.url);
+          if (!validatedUrl.ok) throw new McpControlPlaneError('invalid_params', validatedUrl.error);
+          try {
+            await resolveAndAssertPublicAddresses(validatedUrl.hostname, deps.callbackDnsLookup);
+          } catch (error) {
+            const reason = error instanceof Error && error.message.startsWith('callback_') ? error.message : 'callback_host_forbidden';
+            throw new McpControlPlaneError('invalid_params', reason);
+          }
+          webhookTarget = validatedUrl.url.toString();
+          replyHost = validatedUrl.url.host;
+        }
+        const requestFingerprint = sha256Hex(canonicalizeJson({
+          senderAgent: args.senderAgent,
+          responderAgent: args.responderAgent ?? null,
+          targetFlowSlug: args.targetFlowSlug,
+          correlationId: args.correlationId,
+          input: args.input,
+          expectedOutputSchema: args.expectedOutputSchema ?? null,
+          replyChannel: args.replyChannel ?? null,
+          ttlSeconds: args.ttlSeconds ?? null,
+        }));
+        const handoffId = args.idempotencyKey === undefined
+          ? `ho-${randomUUID().replace(/-/g, '')}`
+          : `ho-${sha256Hex(canonicalizeJson(['archway.flows.agent-handoff.id.v1', identity.orgId, args.senderAgent, args.targetFlowSlug, args.idempotencyKey])).slice(0, 40)}`;
+        const nowMs = deps.nowSec ? deps.nowSec() * 1000 : Date.now();
+        const deadlineIso = new Date(nowMs + ttlSeconds * 1000).toISOString();
+        const replyChannel = webhookTarget !== null
+          ? { kind: 'signed_webhook' as const, target: webhookTarget, expiresAt: deadlineIso }
+          : args.replyChannel?.kind === 'flow_event'
+            ? { kind: 'kv_mailbox' as const, target: `flow_event:${args.replyChannel.eventName}`, expiresAt: deadlineIso }
+            : { kind: 'kv_mailbox' as const, target: `handoff:${handoffId}`, expiresAt: deadlineIso };
+        let handoff: AgentHandoffEnvelope;
+        try {
+          handoff = createAgentHandoffEnvelope(
+            {
+              handoffId,
+              correlationId: args.correlationId,
+              orgId: identity.orgId,
+              sourceAgent: { id: args.senderAgent, kind: 'agent' },
+              targetFlowSlug: args.targetFlowSlug,
+              replyChannel,
+              input: args.input,
+              ...(args.expectedOutputSchema === undefined ? {} : { expectedOutputSchema: args.expectedOutputSchema }),
+              deadlineIso,
+              maxHops: AGENT_HANDOFF_MAX_HOPS,
+            },
+            { hmacSecret },
+          );
+        } catch (error) {
+          if (!(error instanceof AgentCoordinationError)) throw error;
+          if (error.code === 'SIGNING_SECRET_INVALID') throw new McpControlPlaneError('tool_error', 'handoff_signing_unconfigured');
+          throw new McpControlPlaneError('invalid_params', error.code === 'RAW_SECRET_FORBIDDEN' ? 'raw_secrets_forbidden' : error.code.toLowerCase());
+        }
+        const started = await handlers.triggerRun(
+          identity.orgId,
+          {
+            slug: args.targetFlowSlug,
+            payload: {
+              handoff,
+              handoffRequestFingerprint: requestFingerprint,
+              ...(args.responderAgent === undefined ? {} : { responderAgent: args.responderAgent }),
+            },
+            mode: 'async',
+            idempotencyKey: `handoff:${handoffId}`,
+          },
+          callerAuth,
+        );
+        const runRecordId = typeof started.runRecordId === 'string' ? started.runRecordId : String(started.runId);
+        if (started.ok === false) {
+          throw new McpControlPlaneError('tool_error', 'workflow_start_failed', {
+            runRecordId,
+            ...(typeof started.status === 'string' ? { status: started.status } : {}),
+          });
+        }
+        const deduplicated = started.deduplicated === true;
+        let effective: Record<string, unknown> = { ...handoff };
+        if (deduplicated) {
+          const stored = await withOrgTx(deps.pool, identity.orgId, client =>
+            client.query<{ trigger_payload_json: unknown }>(
+              'SELECT trigger_payload_json FROM fl_runs WHERE id=$1 AND org_id=$2',
+              [runRecordId, identity.orgId],
+            ),
+          );
+          const payloadJson = stored.rows[0]?.trigger_payload_json;
+          const container = !object(payloadJson)
+            ? null
+            : object(payloadJson.handoff)
+              ? payloadJson
+              : object(payloadJson.arguments) && object(payloadJson.arguments.handoff)
+                ? payloadJson.arguments
+                : null;
+          const storedHandoff = container ? container.handoff : null;
+          const storedFingerprint = container ? container.handoffRequestFingerprint : null;
+          const verified = verifyAgentHandoffEnvelope(storedHandoff, { hmacSecret, now: new Date(nowMs).toISOString() });
+          if (
+            !verified.ok ||
+            verified.envelope.handoffId !== handoffId ||
+            verified.envelope.orgId !== identity.orgId ||
+            verified.envelope.targetFlowSlug !== args.targetFlowSlug ||
+            typeof storedFingerprint !== 'string' ||
+            storedFingerprint !== requestFingerprint
+          ) {
+            throw new McpControlPlaneError('tool_error', 'idempotency_key_reused');
+          }
+          effective = { ...verified.envelope };
+        }
+        const result: Record<string, unknown> = {
+          ok: true,
+          deduplicated,
+          handoff: effective,
+          signingKeyId: deps.agentHandoffKeyId ?? 'default',
+          runId: started.runId,
+          runRecordId,
+          workflowId: started.workflowId,
+          status: started.status,
+        };
+        if (hasUnsafeControlPlaneOutput('archway_flows_handoff', result)) {
+          throw new McpControlPlaneError('tool_error', 'output_rejected');
+        }
+        if (!deduplicated) {
+          await withOrgTx(deps.pool, identity.orgId, client =>
+            recordAuditEvent(client, {
+              orgId: identity.orgId,
+              actorId: identity.actorId,
+              actorRole,
+              action: 'agent_handoff.dispatched',
+              resourceType: 'run',
+              resourceId: runRecordId,
+              summary: `Dispatched agent handoff to ${args.targetFlowSlug}`,
+              metadata: {
+                handoff_id: handoff.handoffId,
+                correlation_id: handoff.correlationId,
+                target_flow_slug: args.targetFlowSlug,
+                envelope_digest: handoff.envelopeDigest,
+                sender_agent: args.senderAgent,
+                reply_channel_kind: handoff.replyChannel.kind,
+                reply_host: replyHost,
+                signing_key_id: deps.agentHandoffKeyId ?? 'default',
+                has_idempotency_key: args.idempotencyKey !== undefined,
+              },
+            }),
+          );
+        }
+        return result;
+      },
     };
+    return handlers;
   };
 
   app.post('/v1/mcp', async (c) => {
@@ -5730,6 +6305,31 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (rateLimitRef.response) return rateLimitRef.response;
     if (rpcResponse === null) return new Response(null, { status: 202 });
     return c.json(rpcResponse, 200);
+  });
+  app.post('/v1/agent-handoffs', async (c) => {
+    const identity = c.get('identity');
+    if (!canAuthor(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
+    const auth = verifiedConsoleAuth(identity);
+    if (!auth) return c.json({ ok: false, error: 'forbidden' }, 403);
+    const text = await c.req.text();
+    let body: unknown;
+    try { body = JSON.parse(text); } catch { return invalid('Invalid JSON'); }
+    const parsed = parseAgentHandoffRequest(body);
+    if (!parsed.ok) return c.json({ ok: false, error: parsed.error }, 400);
+    const quotaRef: { error: QuotaExceededError | null; extra?: Record<string, unknown> } = { error: null };
+    const rateLimitRef: { response: Response | null } = { response: null };
+    const handlers = createControlPlaneMcpHandlers(identity, auth, c.req.header('authorization'), quotaRef, rateLimitRef, c.req.raw.signal);
+    try {
+      const result = await handlers.handoff!(identity.orgId, parsed.value, auth);
+      return c.json(result, result.deduplicated === true ? 200 : 201);
+    } catch (error) {
+      if (rateLimitRef.response) return rateLimitRef.response;
+      if (quotaRef.error) return quotaExceededResponse(quotaRef.error, quotaRef.extra ? { extra: quotaRef.extra } : undefined);
+      if (error instanceof QuotaExceededError) return quotaExceededResponse(error);
+      if (!(error instanceof McpControlPlaneError)) throw error;
+      const details = error.details && scanRawSecrets(error.details).length === 0 ? error.details : {};
+      return c.json({ ...details, ok: false, error: error.message }, agentHandoffErrorStatus(error));
+    }
   });
   app.get('/v1/flows', async (c) => {
     const result = await withOrgTx(deps.pool, c.get('identity').orgId, (client) =>
@@ -6696,62 +7296,112 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   };
   app.post('/v1/flows/:slug/form-token', mintTriggerTokenRoute('form'));
   app.post('/v1/flows/:slug/chat-token', mintTriggerTokenRoute('chat'));
+  const validateDraftDefinition = async (
+    orgId: string,
+    definition: ObjectValue,
+    subflows: Record<string, ObjectValue>,
+  ): Promise<
+    | { readonly errorResponse: Response }
+    | { readonly capturedGenerations: ReadonlyMap<string, CapturedDiscoveryGen> }
+  > => {
+    const resolved = await resolveValidatorForDefinitions(orgId, [definition, ...Object.values(subflows)], subflows, { allowDraftConnectFallback: true });
+    if (!resolved.ok) return { errorResponse: resolved.errorResponse };
+    const result = resolved.validator.validateFlow(definition);
+    if (!result.ok) return { errorResponse: Response.json(result, { status: 422 }) };
+    const subflowCheck = validateExternalSubflows(resolved.validator, subflows);
+    if (!subflowCheck.ok) return { errorResponse: Response.json({ ok: false, findings: subflowCheck.findings }, { status: 422 }) };
+    return { capturedGenerations: resolved.capturedGenerations };
+  };
+  const insertDraftVersion = async (
+    client: PoolClient,
+    identity: AuthIdentity,
+    flow: FlowRow,
+    definition: ObjectValue,
+  ): Promise<DraftVersionRow | undefined> => {
+    const canonicalDefinition = canonicalizeExternalSubflowPins(definition);
+    const inserted = await client.query<DraftVersionRow>(`INSERT INTO fl_flow_versions (id,org_id,flow_id,version_num,definition_json,content_sha256,schema_pins_json,published_by) VALUES ($1,$2,$3,(SELECT COALESCE(MAX(version_num),0)+1 FROM fl_flow_versions WHERE flow_id=$3),$4,$5,$6,$7) RETURNING id,version_num,definition_json,content_sha256`, [randomUUID(), identity.orgId, flow.id, JSON.stringify(canonicalDefinition), sha256Hex(canonicalizeJson(canonicalDefinition)), '{}', identity.actorId]);
+    const row = inserted.rows[0];
+    if (row) {
+      await recordAuditEvent(client, { orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'editor', action: 'flow.version_created', resourceType: 'flow_version', resourceId: row.id, summary: `Created version for ${flow.slug}`, metadata: { flow_slug: flow.slug, content_sha256: row.content_sha256 } });
+    }
+    return row;
+  };
+  const rawSecretFindings = (definition: unknown): Response | null => {
+    const secrets = scanRawSecrets(definition);
+    return secrets.length
+      ? Response.json({ ok: false, findings: secrets.map((finding) => ({ ...finding, severity: 'error', rule: 'R10_NO_RAW_SECRETS' })) }, { status: 422 })
+      : null;
+  };
   app.post('/v1/flows', async (c) => {
     const identity = c.get('identity');
     if (!canAuthor(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
     const body = await jsonBody(c.req.raw);
-    if (!object(body) || scanRawSecrets(body).length > 0 || typeof body.slug !== 'string' || !slugPattern.test(body.slug) || !nonempty(body.title) || body.title.length > 160 || (body.description !== undefined && (typeof body.description !== 'string' || body.description.length > 1000))) return invalid('Invalid flow');
-    let result;
-    try {
-      result = await withOrgTx(deps.pool, identity.orgId, async (client) => {
-        await client.query("SELECT pg_advisory_xact_lock(hashtextextended('flows-config:' || $1, 0))", [identity.orgId]);
-        const created = await client.query<FlowRow>(`INSERT INTO fl_flows (id, org_id, slug, title, description, status) VALUES ($1,$2,$3,$4,$5,'draft') RETURNING id,slug,title,description,status,active_version_id`, [randomUUID(), identity.orgId, body.slug, body.title, body.description ?? null]);
-        if (created.rows[0]) {
-          await recordAuditEvent(client, { orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'editor', action: 'flow.created', resourceType: 'flow', resourceId: created.rows[0].slug, summary: `Created flow ${created.rows[0].slug}`, metadata: { flow_id: created.rows[0].id } });
-        }
-        return created;
-      });
-    } catch (error) {
-      if (object(error) && error.code === '23505') {
-        return c.json({ ok: false, error: 'slug_already_exists' }, 409);
-      }
-      throw error;
+    if (!object(body)) return invalid('Invalid flow');
+    const { definition, ...meta } = body;
+    if (scanRawSecrets(meta).length > 0 || typeof body.slug !== 'string' || !slugPattern.test(body.slug) || !nonempty(body.title) || body.title.length > 160 || (body.description !== undefined && (typeof body.description !== 'string' || body.description.length > 1000))) return invalid('Invalid flow');
+    if (definition !== undefined) {
+      const secretsResponse = rawSecretFindings(definition);
+      if (secretsResponse) return secretsResponse;
+      if (!object(definition) || definition.slug !== body.slug) return invalid('Flow slug mismatch');
     }
-    return c.json(result.rows[0], 201);
+    const subflows = definition === undefined ? {} : await loadExternalSubflowsForDefinitions(identity.orgId, [definition]);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      let capturedGenerations: ReadonlyMap<string, CapturedDiscoveryGen> = new Map();
+      if (definition !== undefined) {
+        const validated = await validateDraftDefinition(identity.orgId, definition, subflows);
+        if ('errorResponse' in validated) return validated.errorResponse;
+        capturedGenerations = validated.capturedGenerations;
+      }
+      try {
+        const created = await withOrgTx(deps.pool, identity.orgId, async (client) => {
+          await client.query("SELECT pg_advisory_xact_lock(hashtextextended('flows-config:' || $1, 0))", [identity.orgId]);
+          assertCapturedGenerationsCurrent(capturedGenerations);
+          const inserted = await client.query<FlowRow>(`INSERT INTO fl_flows (id, org_id, slug, title, description, status) VALUES ($1,$2,$3,$4,$5,'draft') RETURNING id,slug,title,description,status,active_version_id`, [randomUUID(), identity.orgId, body.slug, body.title, body.description ?? null]);
+          const flow = inserted.rows[0];
+          if (!flow) throw new Error('Flow insert returned no row');
+          await recordAuditEvent(client, { orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'editor', action: 'flow.created', resourceType: 'flow', resourceId: flow.slug, summary: `Created flow ${flow.slug}`, metadata: { flow_id: flow.id } });
+          if (definition === undefined) return flow;
+          const version = await insertDraftVersion(client, identity, flow, definition);
+          if (!version) throw new Error('Flow version insert returned no row');
+          assertCapturedGenerationsCurrent(capturedGenerations);
+          return { ...flow, version };
+        });
+        return c.json(created, 201);
+      } catch (error) {
+        if (error instanceof DiscoverySupersededError) continue;
+        if (object(error) && error.code === '23505') {
+          return c.json({ ok: false, error: 'slug_already_exists' }, 409);
+        }
+        throw error;
+      }
+    }
+    return c.json({ ok: false, error: 'connect_discovery_superseded' }, 503);
   });
   app.post('/v1/flows/:slug/versions', async (c) => {
     const identity = c.get('identity');
     if (!canAuthor(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
     const input = await jsonBody(c.req.raw);
     const definition = object(input) && 'definition' in input ? input.definition : input;
-    const secrets = scanRawSecrets(definition);
-    if (secrets.length) return c.json({ ok: false, findings: secrets.map((finding) => ({ ...finding, severity: 'error', rule: 'R10_NO_RAW_SECRETS' })) }, 422);
+    const secretsResponse = rawSecretFindings(definition);
+    if (secretsResponse) return secretsResponse;
     if (!object(definition) || definition.slug !== c.req.param('slug')) return invalid('Flow slug mismatch');
     const verSubflows = await loadExternalSubflowsForDefinitions(identity.orgId, [definition]);
     let versionResult:
       | null
       | { readonly retryDiscovery: true }
-      | { readonly ok: true; readonly row: VersionRow } = null;
+      | { readonly ok: true; readonly row: DraftVersionRow } = null;
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const resolvedVal = await resolveValidatorForDefinitions(identity.orgId, [definition, ...Object.values(verSubflows)], verSubflows);
-      if (!resolvedVal.ok) return resolvedVal.errorResponse;
-      const result = resolvedVal.validator.validateFlow(definition);
-      if (!result.ok) return c.json(result, 422);
-      const subflowCheck = validateExternalSubflows(resolvedVal.validator, verSubflows);
-      if (!subflowCheck.ok) return c.json({ ok: false, findings: subflowCheck.findings }, 422);
+      const validated = await validateDraftDefinition(identity.orgId, definition, verSubflows);
+      if ('errorResponse' in validated) return validated.errorResponse;
       versionResult = await withOrgTx(deps.pool, identity.orgId, async (client) => {
         await client.query("SELECT pg_advisory_xact_lock(hashtextextended('flows-config:' || $1, 0))", [identity.orgId]);
-        assertCapturedGenerationsCurrent(resolvedVal.capturedGenerations);
+        assertCapturedGenerationsCurrent(validated.capturedGenerations);
         const flow = await client.query<FlowRow>('SELECT id,slug,title,description,status,active_version_id FROM fl_flows WHERE slug=$1 FOR UPDATE', [c.req.param('slug')]);
-        assertCapturedGenerationsCurrent(resolvedVal.capturedGenerations);
+        assertCapturedGenerationsCurrent(validated.capturedGenerations);
         if (!flow.rows[0]) return null;
-        const canonicalDefinition = canonicalizeExternalSubflowPins(definition);
-        const inserted = await client.query<VersionRow>(`INSERT INTO fl_flow_versions (id,org_id,flow_id,version_num,definition_json,content_sha256,schema_pins_json,published_by) VALUES ($1,$2,$3,(SELECT COALESCE(MAX(version_num),0)+1 FROM fl_flow_versions WHERE flow_id=$3),$4,$5,$6,$7) RETURNING id,definition_json,content_sha256`, [randomUUID(), identity.orgId, flow.rows[0].id, JSON.stringify(canonicalDefinition), sha256Hex(canonicalizeJson(canonicalDefinition)), '{}', identity.actorId]);
-        if (inserted.rows[0]) {
-          await recordAuditEvent(client, { orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'editor', action: 'flow.version_created', resourceType: 'flow_version', resourceId: inserted.rows[0].id, summary: `Created version for ${flow.rows[0].slug}`, metadata: { flow_slug: flow.rows[0].slug, content_sha256: inserted.rows[0].content_sha256 } });
-        }
-        assertCapturedGenerationsCurrent(resolvedVal.capturedGenerations);
-        return inserted.rows[0] ? { ok: true as const, row: inserted.rows[0] } : null;
+        const row = await insertDraftVersion(client, identity, flow.rows[0], definition);
+        assertCapturedGenerationsCurrent(validated.capturedGenerations);
+        return row ? { ok: true as const, row } : null;
       }).catch((err: unknown) => {
         if (err instanceof DiscoverySupersededError) return { retryDiscovery: true as const };
         throw err;
@@ -8622,11 +9272,6 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (result.kind === 'quota_exceeded') return quotaExceededResponse(result.error, { extra: { flow_slug: flowSlug, cursor: result.cursor, revision: result.revision, started: result.started, duplicates: result.duplicates } });
     return c.json({ ok: true, flow_slug: flowSlug, cursor: result.cursor, revision: result.revision, started: result.started, duplicates: result.duplicates }, 202);
   });
-
-  const preAuthClientKey = (c: import('hono').Context<{ Variables: Variables }>) => {
-    const rawIp = (c.req.header('cf-connecting-ip') ?? c.req.header('x-real-ip') ?? c.req.header('x-forwarded-for')?.split(',')[0])?.trim();
-    return rawIp && rawIp.length <= 64 ? rawIp : 'global';
-  };
 
   const handleFormOrChatIngress = (kind: 'form' | 'chat') => async (c: import('hono').Context<{ Variables: Variables }>) => {
     const preLimited = rateLimit('preauth', `${kind}:${preAuthClientKey(c)}`);
@@ -11156,8 +11801,31 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           [identity.orgId, REPLAY_SEEDS_NAMESPACE, claimedId, JSON.stringify(seededSteps)],
         );
       }
-      await recordAuditEvent(client, { orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'admin', action: 'run.replayed', resourceType: 'run', resourceId: claimedId, summary: `Replayed run ${run.id} from ${fromNodeId}`, metadata: { source_run_id: run.id, from_node_id: fromNodeId, override_policy: overridePolicy, blocked_nodes: blockedNodes, ...(effectiveSnapshotCutoffIso ? { snapshot_cutoff_iso: effectiveSnapshotCutoffIso } : {}), ...(effectiveCapturedSteps ? { captured_steps: effectiveCapturedSteps } : {}), ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}) } });
+      const computeSeededStepsDigest = (stepsMap: Record<string, unknown>): { sha256: string; encoding: 'per_step_canonical_sha256' } => {
+        const sortedIds = Object.keys(stepsMap).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+        const pairs: Array<[string, string]> = sortedIds.map(nodeId => {
+          const entry = stepsMap[nodeId];
+          let stepHex: string;
+          try {
+            stepHex = canonicalDigest('archway.flows.output.v1', entry);
+          } catch {
+            stepHex = sha256Hex(JSON.stringify(entry) ?? 'null');
+          }
+          return [nodeId, `sha256:${stepHex}`];
+        });
+        return {
+          sha256: `sha256:${canonicalDigest('archway.flows.replay-seeds.v2', pairs)}`,
+          encoding: 'per_step_canonical_sha256',
+        };
+      };
+      const seededDigest = computeSeededStepsDigest(seededSteps);
+      await recordAuditEvent(client, { orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'admin', action: 'run.replayed', resourceType: 'run', resourceId: claimedId, summary: `Replayed run ${run.id} from ${fromNodeId}`, metadata: { source_run_id: run.id, from_node_id: fromNodeId, override_policy: overridePolicy, blocked_nodes: blockedNodes, seeded_steps_sha256: seededDigest.sha256, seeded_steps_digest_encoding: seededDigest.encoding, ...(effectiveSnapshotCutoffIso ? { snapshot_cutoff_iso: effectiveSnapshotCutoffIso } : {}), ...(effectiveCapturedSteps ? { captured_steps: effectiveCapturedSteps } : {}), ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}) } });
       const strictMarker = await hasStrictHttpV1Marker(client, run.flow_version_id as string);
+      const leaseNow = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
+      await client.query(
+        "UPDATE fl_runs SET lease_expires_at = to_timestamp($2::double precision + 60) WHERE id=$1 AND status='pending' AND run_id=$3",
+        [claimedId, Math.max(leaseNow, now), attemptRunId],
+      );
       return { kind: 'claimed' as const, id: claimedId, attemptRunId, workflowId, slug: source.slug, definition: source.definition_json, subflows, versionCreatedAt: source.version_created_at, strictMarker, flowId: run.flow_id as string, versionId: run.flow_version_id as string, event: effectiveEvent, eventId: typeof run.trigger_event_id === 'string' ? run.trigger_event_id : claimedId, seededSteps, personKey: effectivePersonKey, cancelOnWithdrawal: effectiveCancel };
     }).catch((error: unknown) => {
       if (error instanceof QuotaExceededError) return { kind: 'quota_exceeded' as const, error };
@@ -11222,6 +11890,2575 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     }
     return { kind: 'ok' as const, workflowId: claim.workflowId, runId: run.runId, runRecordId: claim.id, status: persistedStatus };
   };
+  const BUNDLE_OUTPUT_JSON_MAX_BYTES = 65_536;
+  const BUNDLE_AGGREGATE_MAX_BYTES = 4_194_304;
+  const BUNDLE_APPROVAL_FIELD_MAX_BYTES = 256;
+  const BUNDLE_REPLAY_AUDIT_MAX_BYTES = 8_192;
+  const BUNDLE_CAPTURED_STEPS_MAX_BYTES = 4_096;
+  const SHADOW_REPLAY_MAX_RUNS = 20;
+  const SHADOW_REPLAY_MAX_STEPS_PER_RUN = 200;
+  const SHADOW_REPLAY_OUTPUT_MAX_BYTES = 65_536;
+  const SHADOW_REPLAY_RUN_OUTPUT_BUDGET_BYTES = 196_608;
+  const SHADOW_REPLAY_AGGREGATE_OUTPUT_BUDGET_BYTES = SHADOW_REPLAY_RUN_OUTPUT_BUDGET_BYTES * SHADOW_REPLAY_MAX_RUNS;
+  const SHADOW_REPLAY_TRIGGER_MAX_BYTES = 262_144;
+  const SHADOW_REPLAY_AGGREGATE_TRIGGER_BUDGET_BYTES = 4_194_304;
+  const SHADOW_SUBFLOW_MAX_DEPTH = 8;
+  const SIMULATION_STEP_LIMIT_MESSAGE = 'Simulation step limit exceeded';
+  const SHADOW_REPLAY_FAILED_STATUSES = new Set(['failed', 'timed_out', 'start_failed']);
+  const SAFE_RESOURCE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+  const toIsoTimestamp = (value: unknown): string | null => {
+    if (value === null || value === undefined) return null;
+    const date = value instanceof Date ? value : typeof value === 'string' || typeof value === 'number' ? new Date(value) : null;
+    return date && !Number.isNaN(date.getTime()) ? date.toISOString() : null;
+  };
+  const MICROSECOND_ISO_RE = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?Z$/;
+  const toPreciseIsoTimestamp = (value: unknown): string | null => {
+    if (value === null || value === undefined) return null;
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      const match = MICROSECOND_ISO_RE.exec(trimmed);
+      if (match) {
+        const prefix = match[1]!;
+        const frac = match[2];
+        const probe = new Date(`${prefix}Z`);
+        if (!Number.isNaN(probe.getTime()) && probe.toISOString().slice(0, 19) === prefix) {
+          return frac !== undefined ? `${prefix}.${frac}Z` : `${prefix}Z`;
+        }
+        return null;
+      }
+    }
+    return toIsoTimestamp(value);
+  };
+  const computePerStepSeedDigest = (stepsMap: Record<string, unknown>): { sha256: string; encoding: 'per_step_canonical_sha256' } => {
+    const sortedIds = Object.keys(stepsMap).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const pairs: Array<[string, string]> = sortedIds.map(nodeId => {
+      const entry = stepsMap[nodeId];
+      let stepHex: string;
+      try {
+        stepHex = canonicalDigest('archway.flows.output.v1', entry);
+      } catch {
+        stepHex = sha256Hex(JSON.stringify(entry) ?? 'null');
+      }
+      return [nodeId, `sha256:${stepHex}`];
+    });
+    return {
+      sha256: `sha256:${canonicalDigest('archway.flows.replay-seeds.v2', pairs)}`,
+      encoding: 'per_step_canonical_sha256',
+    };
+  };
+  const compareTimestamps = (a: string | null, b: string | null): number => (a === b ? 0 : a === null ? 1 : b === null ? -1 : a < b ? -1 : 1);
+  const exportRunProvenanceBundleForOrg = async (identity: AuthIdentity, runIdParam: string) => {
+    if (!canRead(identity)) return { kind: 'forbidden' as const };
+    if (!SAFE_RESOURCE_ID_RE.test(runIdParam)) return { kind: 'missing' as const };
+    const loaded = await withOrgTx(deps.pool, identity.orgId, async client => {
+      const found = await lookupRunSummary(client, runIdParam);
+      const raw = found.rows[0] as ObjectValue | undefined;
+      if (!raw || raw.org_id !== identity.orgId) return null;
+      if (raw.is_embedded_child === true) return { embedded: true as const };
+      const run = applySyncValidationMask(raw, deps.nowSec?.() ?? Math.floor(Date.now() / 1000));
+      const version = await client.query<{ id: string; definition_json: unknown; content_sha256: string }>(
+        'SELECT id,definition_json,content_sha256 FROM fl_flow_versions WHERE org_id=$1 AND flow_id=$2 AND id=$3',
+        [identity.orgId, run.flow_id, run.flow_version_id],
+      );
+      const topLevelNodes = collectFlowDefinitionNodes(version.rows[0]?.definition_json);
+      const approvalNodeIds = [...topLevelNodes.entries()]
+        .filter(([, node]) => node.type === 'approval')
+        .map(([nodeId]) => nodeId);
+      const trigger = await client.query<{
+        trigger_bytes: number | string;
+        trigger_payload_json: unknown;
+        trigger_text_sha256: string | null;
+        replay_audit_json: unknown;
+        replay_audit_oversized: boolean | null;
+        is_replay_run: boolean | null;
+        is_child_subflow: boolean | null;
+        replay_actor_id: string | null;
+        replay_actor_role: string | null;
+        replay_audit_meta: unknown;
+        captured_steps_small: unknown;
+        replay_seeds_json: unknown;
+        replay_seeds_text_sha256: string | null;
+      }>(
+        `WITH src AS (
+           SELECT
+             (ra.id IS NOT NULL) AS is_replay_run,
+             (
+               EXISTS (
+                 SELECT 1 FROM fl_state_kv ck
+                 WHERE ck.org_id = r.org_id
+                   AND ck.namespace = $7
+                   AND ck.key = r.id
+               )
+               OR (
+                 right(r.workflow_id, 8) = ':subflow'
+                 AND r.trigger_event_id IS NOT NULL
+                 AND EXISTS (
+                   SELECT 1 FROM fl_runs p
+                   WHERE p.org_id = r.org_id
+                     AND p.id = r.trigger_event_id
+                     AND starts_with(r.workflow_id, p.workflow_id || ':')
+                 )
+               )
+             ) AS is_child_subflow,
+             ra.actor_id AS replay_actor_id,
+             ra.actor_role AS replay_actor_role,
+             ra.metadata_json AS replay_audit_meta,
+             ra.captured_steps_small,
+             CASE
+               WHEN ra.id IS NOT NULL AND rs.value_json IS NOT NULL AND octet_length(rs.value_json::text) <= $3
+               THEN rs.value_json
+               ELSE NULL
+             END AS replay_seeds_json,
+             CASE
+               WHEN ra.id IS NOT NULL AND rs.value_json IS NOT NULL AND octet_length(rs.value_json::text) > $3
+               THEN encode(sha256(convert_to(rs.value_json::text, 'UTF8')), 'hex')
+               ELSE NULL
+             END AS replay_seeds_text_sha256,
+             r.trigger_payload_json
+           FROM fl_runs r
+           LEFT JOIN LATERAL (
+             SELECT a.id, a.actor_id, a.actor_role,
+                    CASE
+                      WHEN jsonb_typeof(a.metadata_json) = 'object' THEN
+                        jsonb_strip_nulls(jsonb_build_object(
+                          'source_run_id', a.metadata_json->'source_run_id',
+                          'sourceRunId', a.metadata_json->'sourceRunId',
+                          'from_node_id', a.metadata_json->'from_node_id',
+                          'fromNodeId', a.metadata_json->'fromNodeId',
+                          'override_policy', a.metadata_json->'override_policy',
+                          'overridePolicy', a.metadata_json->'overridePolicy',
+                          'blocked_nodes', a.metadata_json->'blocked_nodes',
+                          'blockedNodes', a.metadata_json->'blockedNodes',
+                          'snapshot_cutoff_iso', a.metadata_json->'snapshot_cutoff_iso',
+                          'snapshotCutoffIso', a.metadata_json->'snapshotCutoffIso',
+                          'seeded_steps_sha256', a.metadata_json->'seeded_steps_sha256',
+                          'seededStepsSha256', a.metadata_json->'seededStepsSha256',
+                          'seeded_steps_digest_encoding', a.metadata_json->'seeded_steps_digest_encoding',
+                          'seededStepsDigestEncoding', a.metadata_json->'seededStepsDigestEncoding'
+                        ))
+                      ELSE NULL
+                    END AS metadata_json,
+                    CASE
+                      WHEN jsonb_typeof(a.metadata_json) = 'object'
+                        AND jsonb_typeof(a.metadata_json->'captured_steps') = 'object'
+                        AND octet_length((a.metadata_json->'captured_steps')::text) <= $6
+                      THEN a.metadata_json->'captured_steps'
+                      ELSE NULL
+                    END AS captured_steps_small
+             FROM fl_audit_log a
+             WHERE a.org_id = r.org_id
+               AND a.action = 'run.replayed'
+               AND a.resource_type = 'run'
+               AND a.resource_id = r.id
+             ORDER BY a.created_at DESC, a.id DESC
+             LIMIT 1
+           ) ra ON TRUE
+           LEFT JOIN fl_state_kv rs
+             ON rs.org_id = r.org_id
+            AND rs.namespace = $5
+            AND rs.key = r.id
+           WHERE r.org_id=$1 AND r.id=$2
+         ), parted AS (
+           SELECT
+             src.is_replay_run,
+             src.is_child_subflow,
+             src.replay_actor_id,
+             src.replay_actor_role,
+             src.captured_steps_small,
+             src.replay_seeds_json,
+             src.replay_seeds_text_sha256,
+             CASE
+               WHEN src.is_replay_run
+                 AND src.replay_audit_meta IS NOT NULL
+                 AND octet_length(src.replay_audit_meta::text) <= $4
+               THEN src.replay_audit_meta
+               ELSE NULL
+             END AS replay_audit_meta,
+             CASE
+               WHEN src.is_replay_run
+                 AND jsonb_typeof(src.trigger_payload_json) = 'object'
+                 AND jsonb_typeof(src.trigger_payload_json->'_replayAudit') = 'object'
+                 AND jsonb_typeof(src.trigger_payload_json->'_replayAudit'->'sourceRunId') = 'string'
+                 AND jsonb_typeof(src.trigger_payload_json->'_replayAudit'->'fromNodeId') = 'string'
+               THEN src.trigger_payload_json - '_replayAudit'
+               ELSE src.trigger_payload_json
+             END AS effective_trigger,
+             CASE
+               WHEN src.is_replay_run
+                 AND jsonb_typeof(src.trigger_payload_json) = 'object'
+                 AND jsonb_typeof(src.trigger_payload_json->'_replayAudit') = 'object'
+                 AND jsonb_typeof(src.trigger_payload_json->'_replayAudit'->'sourceRunId') = 'string'
+                 AND jsonb_typeof(src.trigger_payload_json->'_replayAudit'->'fromNodeId') = 'string'
+                 AND octet_length((src.trigger_payload_json->'_replayAudit')::text) <= $4
+               THEN src.trigger_payload_json->'_replayAudit'
+               ELSE NULL
+             END AS replay_audit_json,
+             (
+               (
+                 src.is_replay_run
+                 AND jsonb_typeof(src.trigger_payload_json) = 'object'
+                 AND jsonb_typeof(src.trigger_payload_json->'_replayAudit') = 'object'
+                 AND jsonb_typeof(src.trigger_payload_json->'_replayAudit'->'sourceRunId') = 'string'
+                 AND jsonb_typeof(src.trigger_payload_json->'_replayAudit'->'fromNodeId') = 'string'
+                 AND octet_length((src.trigger_payload_json->'_replayAudit')::text) > $4
+               )
+               OR (
+                 src.is_replay_run
+                 AND src.replay_audit_meta IS NOT NULL
+                 AND octet_length(src.replay_audit_meta::text) > $4
+               )
+             ) AS replay_audit_oversized
+           FROM src
+         )
+         SELECT t.n AS trigger_bytes,
+                CASE WHEN t.n <= $3 THEN parted.effective_trigger END AS trigger_payload_json,
+                CASE WHEN t.n > $3 THEN encode(sha256(convert_to(parted.effective_trigger::text,'UTF8')),'hex') END AS trigger_text_sha256,
+                parted.replay_audit_json,
+                parted.replay_audit_oversized,
+                parted.is_replay_run,
+                parted.is_child_subflow,
+                parted.replay_actor_id,
+                parted.replay_actor_role,
+                parted.replay_audit_meta,
+                parted.captured_steps_small,
+                parted.replay_seeds_json,
+                parted.replay_seeds_text_sha256
+         FROM parted CROSS JOIN LATERAL (SELECT COALESCE(octet_length(parted.effective_trigger::text),0) AS n) t`,
+        [
+          identity.orgId,
+          run.id,
+          BUNDLE_OUTPUT_JSON_MAX_BYTES,
+          BUNDLE_REPLAY_AUDIT_MAX_BYTES,
+          REPLAY_SEEDS_NAMESPACE,
+          BUNDLE_CAPTURED_STEPS_MAX_BYTES,
+          CHILD_SUBFLOW_RUN_NAMESPACE,
+        ],
+      );
+      const triggerRow = trigger.rows[0];
+      const triggerInlineBytes = triggerRow && triggerRow.trigger_text_sha256 === null ? Number(triggerRow.trigger_bytes) : 0;
+      const steps = await client.query<{
+        node_id: string;
+        attempt: number | null;
+        status: string;
+        input_sha256: string | null;
+        output_sha256: string | null;
+        output_json: unknown;
+        output_text_sha256: string | null;
+        ledger_action_id: string | null;
+        warrant_id: string | null;
+        output_action_id: string | null;
+        warrant_action_id: string | null;
+        warrant_action_id_invalid: boolean | null;
+        ledger_receipt_id: string | null;
+        error_summary: string | null;
+        started_at: unknown;
+        finished_at: unknown;
+      }>(
+        `WITH base AS (
+           SELECT node_id,attempt,status,input_sha256,output_sha256,output_json,
+                  CASE
+                    WHEN node_id = ANY($6::text[]) AND status = 'succeeded' AND jsonb_typeof(output_json) = 'object' AND jsonb_typeof(output_json->'warrant') = 'object' THEN
+                      CASE
+                        WHEN jsonb_typeof(output_json->'decision') = 'string' AND jsonb_typeof(output_json#>'{warrant,warrantId}') = 'string' THEN
+                          CASE
+                            WHEN octet_length(output_json->>'decision') <= $7
+                              AND output_json->>'decision' = 'approved'
+                              AND octet_length(output_json#>>'{warrant,warrantId}') <= $7
+                            THEN output_json#>>'{warrant,warrantId}'
+                            ELSE NULL
+                          END
+                        ELSE NULL
+                      END
+                    ELSE NULL
+                  END AS warrant_id,
+                  CASE
+                    WHEN node_id = ANY($6::text[]) AND status = 'succeeded' AND jsonb_typeof(output_json) = 'object' THEN
+                      CASE
+                        WHEN jsonb_typeof(output_json->'actionId') = 'string' AND octet_length(output_json->>'actionId') <= $7
+                        THEN output_json->>'actionId'
+                        ELSE NULL
+                      END
+                    ELSE NULL
+                  END AS output_action_id,
+                  CASE
+                    WHEN node_id = ANY($6::text[]) AND status = 'succeeded' AND jsonb_typeof(output_json) = 'object' AND jsonb_typeof(output_json->'warrant') = 'object' THEN
+                      CASE
+                        WHEN jsonb_typeof(output_json#>'{warrant,actionId}') = 'string' AND octet_length(output_json#>>'{warrant,actionId}') <= $7
+                        THEN output_json#>>'{warrant,actionId}'
+                        ELSE NULL
+                      END
+                    ELSE NULL
+                  END AS warrant_action_id,
+                  CASE
+                    WHEN node_id = ANY($6::text[]) AND status = 'succeeded' AND jsonb_typeof(output_json) = 'object' AND jsonb_typeof(output_json->'warrant') = 'object' AND output_json#>'{warrant,actionId}' IS NOT NULL THEN
+                      CASE
+                        WHEN jsonb_typeof(output_json#>'{warrant,actionId}') <> 'string' THEN TRUE
+                        WHEN octet_length(output_json#>>'{warrant,actionId}') > $7 THEN TRUE
+                        ELSE FALSE
+                      END
+                    ELSE FALSE
+                  END AS warrant_action_id_invalid,
+                  ledger_action_id,ledger_receipt_id,error_summary,started_at,finished_at,
+                  CASE WHEN output_sha256 IS NULL AND output_json IS NOT NULL THEN octet_length(output_json::text) END AS out_bytes
+           FROM fl_run_steps WHERE org_id=$1 AND run_record_id=$2
+           ORDER BY started_at ASC NULLS LAST, finished_at ASC NULLS LAST, attempt ASC, node_id ASC LIMIT $4
+         ), sized AS (
+           SELECT base.*,
+                  SUM(CASE WHEN out_bytes <= $3 THEN out_bytes ELSE 0 END)
+                    OVER (ORDER BY started_at ASC NULLS LAST, finished_at ASC NULLS LAST, attempt ASC, node_id ASC) AS cum_bytes
+           FROM base
+         )
+         SELECT node_id,attempt,status,input_sha256,output_sha256,
+                CASE WHEN out_bytes IS NOT NULL AND out_bytes <= $3 AND cum_bytes <= $5 THEN output_json END AS output_json,
+                CASE WHEN out_bytes IS NOT NULL AND NOT (out_bytes <= $3 AND cum_bytes <= $5) THEN encode(sha256(convert_to(output_json::text,'UTF8')),'hex') END AS output_text_sha256,
+                ledger_action_id,warrant_id,output_action_id,warrant_action_id,warrant_action_id_invalid,ledger_receipt_id,error_summary,started_at,finished_at
+         FROM sized
+         ORDER BY started_at ASC NULLS LAST, finished_at ASC NULLS LAST, attempt ASC, node_id ASC`,
+        [
+          identity.orgId,
+          run.id,
+          BUNDLE_OUTPUT_JSON_MAX_BYTES,
+          PROVENANCE_MAX_STEPS + 1,
+          Math.max(0, BUNDLE_AGGREGATE_MAX_BYTES - triggerInlineBytes),
+          approvalNodeIds,
+          BUNDLE_APPROVAL_FIELD_MAX_BYTES,
+        ],
+      );
+      const callbackRows = await client.query<{ source: string; ref: string; data: unknown; at: unknown }>(
+        `SELECT source,ref,data,at FROM (
+           SELECT 'audit' AS source, 0 AS rank, id AS ref, metadata_json AS data, created_at AS at
+           FROM fl_audit_log WHERE org_id=$1 AND action='agent_callback.delivered' AND resource_type='run' AND resource_id=$3
+           UNION ALL
+           SELECT 'sent' AS source, 1 AS rank, dedupe_key AS ref, metadata_json AS data, created_at AS at
+           FROM fl_dedupe_keys WHERE org_id=$1 AND scope='_agent_cb_sent' AND COALESCE(metadata_json->>'run_record_id', split_part(dedupe_key, ':', 3))=$3
+           UNION ALL
+           SELECT 'pending' AS source, 2 AS rank, key AS ref, value_json AS data, NULL::timestamptz AS at
+           FROM fl_state_kv WHERE org_id=$1 AND namespace='_agent_cb_outbox' AND value_json->>'run_record_id'=$3
+         ) callbacks
+         ORDER BY rank ASC, ref ASC LIMIT $2`,
+        [identity.orgId, PROVENANCE_MAX_CALLBACKS * 2 + 1, run.id],
+      );
+      return { run, version: version.rows[0] ?? null, trigger: triggerRow ?? null, steps: steps.rows, callbackRows: callbackRows.rows };
+    }, { isolationLevel: 'repeatable_read', readOnly: true });
+    if (!loaded) return { kind: 'missing' as const };
+    if ('embedded' in loaded) return { kind: 'embedded_child' as const };
+    if (!loaded.version || !loaded.trigger) return { kind: 'failed' as const };
+    if (loaded.steps.length > PROVENANCE_MAX_STEPS) return { kind: 'too_large' as const };
+    if (loaded.callbackRows.length >= PROVENANCE_MAX_CALLBACKS * 2 + 1) return { kind: 'too_large' as const };
+    const callbackByDelivery = new Map<string, ProvenanceCallbackInput>();
+    for (const row of loaded.callbackRows) {
+      const data = object(row.data) ? row.data : {};
+      const nativeDeliveryId = typeof data.delivery_id === 'string' && data.delivery_id.trim().length > 0 ? data.delivery_id.trim() : null;
+      const deliveryId =
+        nativeDeliveryId ??
+        (row.source === 'audit'
+          ? SAFE_RESOURCE_ID_RE.test(`audit:${row.ref}`)
+            ? `audit:${row.ref}`
+            : `audit:${sha256Hex(row.ref).slice(0, 32)}`
+          : `legacy:${sha256Hex(`${row.source}:${row.ref}`).slice(0, 32)}`);
+      if (callbackByDelivery.has(deliveryId)) continue;
+      if (row.source === 'audit') {
+        const rawPayloadSha = data.payload_sha256;
+        const payloadMissing = rawPayloadSha === undefined || rawPayloadSha === null;
+        callbackByDelivery.set(deliveryId, {
+          deliveryId,
+          eventType: typeof data.event === 'string' ? data.event : 'unknown',
+          status: 'delivered',
+          ...(payloadMissing
+            ? { payloadSha256: null, payloadHashUnavailable: true }
+            : { payloadSha256: typeof rawPayloadSha === 'string' ? rawPayloadSha : 'invalid' }),
+          deliveredAt: toIsoTimestamp(data.delivered_at) ?? toIsoTimestamp(row.at),
+        });
+      } else if (row.source === 'sent') {
+        const sentStatus = data.failed === true ? 'failed' : data.dropped === true ? 'dropped' : 'delivered';
+        const rawPayloadSha = data.payload_sha256;
+        const payloadMissing = rawPayloadSha === undefined || rawPayloadSha === null;
+        callbackByDelivery.set(deliveryId, {
+          deliveryId,
+          eventType: typeof data.event === 'string' ? data.event : 'unknown',
+          status: sentStatus,
+          ...(payloadMissing
+            ? sentStatus === 'delivered'
+              ? { payloadSha256: null, payloadHashUnavailable: true }
+              : { payloadSha256: null }
+            : { payloadSha256: typeof rawPayloadSha === 'string' ? rawPayloadSha : 'invalid' }),
+          deliveredAt: sentStatus === 'delivered' ? toIsoTimestamp(row.at) : null,
+        });
+      } else {
+        callbackByDelivery.set(deliveryId, {
+          deliveryId,
+          eventType: typeof data.event === 'string' ? data.event : 'unknown',
+          status: 'pending',
+          payloadSha256: null,
+          deliveredAt: null,
+        });
+      }
+    }
+    if (callbackByDelivery.size > PROVENANCE_MAX_CALLBACKS) return { kind: 'too_large' as const };
+    const callbacks = [...callbackByDelivery.values()];
+    const run = loaded.run;
+    const topLevelNodes = collectFlowDefinitionNodes(loaded.version.definition_json);
+    const warrantIdOf = (step: (typeof loaded.steps)[number]): string | null => {
+      if (topLevelNodes.get(step.node_id)?.type !== 'approval') return null;
+      if (step.status !== 'succeeded') return null;
+      if (typeof step.ledger_action_id !== 'string' || step.ledger_action_id.length === 0) return null;
+      if (step.output_action_id !== step.ledger_action_id) return null;
+      if (step.warrant_action_id_invalid === true) return null;
+      if (step.warrant_action_id !== null && step.warrant_action_id !== step.ledger_action_id) return null;
+      return typeof step.warrant_id === 'string' && SAFE_RESOURCE_ID_RE.test(step.warrant_id) ? step.warrant_id : null;
+    };
+    if (loaded.trigger.replay_audit_oversized === true) return { kind: 'audit_too_large' as const };
+    let replayAudit: ProvenanceReplayAuditInput | undefined;
+    if (
+      loaded.trigger.is_replay_run === true ||
+      (loaded.trigger.replay_audit_json !== null && loaded.trigger.replay_audit_json !== undefined)
+    ) {
+      const rawReplayAudit = loaded.trigger.replay_audit_json;
+      const rawAuditMeta = loaded.trigger.replay_audit_meta;
+      if (rawReplayAudit !== null && rawReplayAudit !== undefined) {
+        if (!object(rawReplayAudit) || scanRawSecrets(rawReplayAudit).length > 0 || hasMintedFlowsCredential(rawReplayAudit)) {
+          return { kind: 'failed' as const };
+        }
+      }
+      if (rawAuditMeta !== null && rawAuditMeta !== undefined) {
+        if (!object(rawAuditMeta) || scanRawSecrets(rawAuditMeta).length > 0 || hasMintedFlowsCredential(rawAuditMeta)) {
+          return { kind: 'failed' as const };
+        }
+      }
+      const fallbackObj = object(rawReplayAudit) ? rawReplayAudit : null;
+      const metaObj = object(rawAuditMeta) ? rawAuditMeta : null;
+      const pickStr = (...candidates: unknown[]): string | undefined => {
+        for (const candidate of candidates) {
+          if (typeof candidate === 'string' && candidate.length > 0) return candidate;
+        }
+        return undefined;
+      };
+      const sourceRunId = pickStr(metaObj?.source_run_id, metaObj?.sourceRunId, fallbackObj?.sourceRunId);
+      const fromNodeId = pickStr(metaObj?.from_node_id, metaObj?.fromNodeId, fallbackObj?.fromNodeId);
+      if (sourceRunId !== undefined && fromNodeId !== undefined) {
+        const actorId = pickStr(loaded.trigger.replay_actor_id, fallbackObj?.actorId);
+        const orgRole = pickStr(loaded.trigger.replay_actor_role, fallbackObj?.orgRole);
+        const rawOverride =
+          metaObj && Object.hasOwn(metaObj, 'override_policy')
+            ? metaObj.override_policy
+            : metaObj && Object.hasOwn(metaObj, 'overridePolicy')
+              ? metaObj.overridePolicy
+              : fallbackObj?.overridePolicy;
+        if (rawOverride !== undefined && rawOverride !== null && typeof rawOverride !== 'boolean') {
+          return { kind: 'failed' as const };
+        }
+        const rawBlocked =
+          metaObj && Object.hasOwn(metaObj, 'blocked_nodes')
+            ? metaObj.blocked_nodes
+            : metaObj && Object.hasOwn(metaObj, 'blockedNodes')
+              ? metaObj.blockedNodes
+              : fallbackObj?.blockedNodes;
+        if (
+          rawBlocked !== undefined &&
+          rawBlocked !== null &&
+          (!Array.isArray(rawBlocked) || !rawBlocked.every((item): item is string => typeof item === 'string'))
+        ) {
+          return { kind: 'failed' as const };
+        }
+        if (actorId !== undefined && (scanRawSecrets(actorId).length > 0 || hasMintedFlowsCredential(actorId))) {
+          return { kind: 'failed' as const };
+        }
+        if (orgRole !== undefined && (scanRawSecrets(orgRole).length > 0 || hasMintedFlowsCredential(orgRole))) {
+          return { kind: 'failed' as const };
+        }
+        const rawSnapshotCutoff = pickStr(metaObj?.snapshot_cutoff_iso, metaObj?.snapshotCutoffIso);
+        const snapshotCutoffIso = rawSnapshotCutoff !== undefined ? (toPreciseIsoTimestamp(rawSnapshotCutoff) ?? undefined) : undefined;
+        let seededStepsSha256 = pickStr(metaObj?.seeded_steps_sha256, metaObj?.seededStepsSha256);
+        const rawSeedEncoding = pickStr(metaObj?.seeded_steps_digest_encoding, metaObj?.seededStepsDigestEncoding);
+        let seededStepsDigestEncoding: 'canonical_json' | 'postgres_jsonb_text' | 'per_step_canonical_sha256' | undefined =
+          seededStepsSha256 !== undefined
+            ? rawSeedEncoding === 'per_step_canonical_sha256' || rawSeedEncoding === 'postgres_jsonb_text' || rawSeedEncoding === 'canonical_json'
+              ? rawSeedEncoding
+              : 'canonical_json'
+            : undefined;
+        if (seededStepsSha256 === undefined) {
+          if (object(loaded.trigger.replay_seeds_json)) {
+            const seedDigest = computePerStepSeedDigest(loaded.trigger.replay_seeds_json);
+            seededStepsSha256 = seedDigest.sha256;
+            seededStepsDigestEncoding = seedDigest.encoding;
+          } else if (typeof loaded.trigger.replay_seeds_text_sha256 === 'string' && loaded.trigger.replay_seeds_text_sha256.length > 0) {
+            seededStepsSha256 = `sha256:${loaded.trigger.replay_seeds_text_sha256}`;
+            seededStepsDigestEncoding = 'postgres_jsonb_text';
+          }
+        }
+        let capturedStepAttempts: Record<string, number> | undefined;
+        if (object(loaded.trigger.captured_steps_small)) {
+          const parsedAttempts: Record<string, number> = {};
+          let validAttempts = true;
+          const entries = Object.entries(loaded.trigger.captured_steps_small);
+          if (entries.length <= 500) {
+            for (const [nodeId, attempt] of entries) {
+              if (!SAFE_RESOURCE_ID_RE.test(nodeId) || typeof attempt !== 'number' || !Number.isSafeInteger(attempt) || attempt < 1) {
+                validAttempts = false;
+                break;
+              }
+              parsedAttempts[nodeId] = attempt;
+            }
+            if (validAttempts) capturedStepAttempts = parsedAttempts;
+          }
+        }
+        replayAudit = {
+          sourceRunId,
+          fromNodeId,
+          ...(actorId !== undefined ? { actorId } : {}),
+          ...(orgRole !== undefined ? { orgRole } : {}),
+          ...(typeof rawOverride === 'boolean' ? { overridePolicy: rawOverride } : {}),
+          ...(Array.isArray(rawBlocked) ? { blockedNodes: rawBlocked } : {}),
+          ...(snapshotCutoffIso !== undefined ? { snapshotCutoffIso } : {}),
+          ...(seededStepsSha256 !== undefined ? { seededStepsSha256 } : {}),
+          ...(seededStepsDigestEncoding !== undefined ? { seededStepsDigestEncoding } : {}),
+          ...(capturedStepAttempts !== undefined ? { capturedStepAttempts } : {}),
+        };
+      } else if (fallbackObj !== null) {
+        return { kind: 'failed' as const };
+      }
+    }
+    const versionTrigger =
+      object(loaded.version.definition_json) && object(loaded.version.definition_json.trigger)
+        ? loaded.version.definition_json.trigger
+        : null;
+    const triggerPayloadSanitized = loaded.trigger.is_child_subflow === true || versionTrigger?.type === 'subflow';
+    const signingKey = deps.provenanceSigningKey;
+    let bundle: RunProvenanceBundle;
+    try {
+      bundle = buildRunProvenanceBundle({
+        orgId: identity.orgId,
+        flowSlug: String(run.flow_slug),
+        flowId: String(run.flow_id),
+        flowVersionId: String(run.flow_version_id),
+        runId: String(run.id),
+        workflowId: String(run.workflow_id),
+        runStatus: typeof run.status === 'string' ? run.status : 'unknown',
+        startedAt: toIsoTimestamp(run.started_at),
+        finishedAt: toIsoTimestamp(run.finished_at),
+        definition: loaded.version.definition_json,
+        storedContentSha256: loaded.version.content_sha256,
+        ...(loaded.trigger.trigger_text_sha256 !== null
+          ? { triggerPayloadSha256: loaded.trigger.trigger_text_sha256, triggerPayloadDigestEncoding: 'postgres_jsonb_text' as const }
+          : { triggerPayload: loaded.trigger.trigger_payload_json ?? null }),
+        ...(triggerPayloadSanitized ? { triggerPayloadSanitized: true, triggerHashUnavailable: true } : {}),
+        ...(replayAudit ? { replayAudit } : {}),
+        steps: loaded.steps.map(step => ({
+          nodeId: step.node_id,
+          attempt: typeof step.attempt === 'number' ? step.attempt : Number(step.attempt ?? 1),
+          status: step.status,
+          startedAt: toIsoTimestamp(step.started_at),
+          finishedAt: toIsoTimestamp(step.finished_at),
+          inputSha256: step.input_sha256,
+          outputSha256: step.output_sha256 ?? step.output_text_sha256,
+          ...(step.output_sha256 === null && step.output_text_sha256 !== null ? { outputDigestEncoding: 'postgres_jsonb_text' as const } : {}),
+          ...(step.output_sha256 === null && step.output_text_sha256 === null && step.output_json !== null && step.output_json !== undefined ? { output: step.output_json } : {}),
+          ...(step.ledger_action_id ? { actionId: step.ledger_action_id } : {}),
+          ...(warrantIdOf(step) !== null ? { warrantId: warrantIdOf(step) as string } : {}),
+          receiptId: step.ledger_receipt_id,
+          errorCode: step.error_summary,
+        })),
+        callbacks,
+        ...(signingKey ? { signingKey } : {}),
+      });
+    } catch {
+      return { kind: 'failed' as const };
+    }
+    const verification = verifyRunProvenanceBundle(
+      bundle,
+      signingKey ? { hmacKey: signingKey.secret, expectedKeyId: signingKey.keyId, requireSignature: true } : {},
+    );
+    if (!verification.ok) return { kind: 'failed' as const };
+    return { kind: 'ok' as const, bundle, verification };
+  };
+  type ShadowReplayRequest = { definition?: ObjectValue; versionId?: string; limit?: number; runIds?: string[] };
+  const SHADOW_REPLAY_KEYS = new Set(['definition', 'versionId', 'limit', 'runIds']);
+  const parseShadowReplayRequest = (
+    body: unknown,
+  ): { ok: true; value: ShadowReplayRequest } | { ok: false; error: string; findings?: unknown } => {
+    if (!object(body)) return { ok: false, error: 'invalid_shadow_replay_request' };
+    const unknownKey = Object.keys(body).find(key => !SHADOW_REPLAY_KEYS.has(key));
+    if (unknownKey !== undefined) return { ok: false, error: 'unknown_field' };
+    const { definition: bodyDefinition, ...bodyRest } = body;
+    if (scanRawSecrets(bodyRest).length > 0 || hasMintedFlowsCredential(bodyRest)) return { ok: false, error: 'raw_secrets_forbidden' };
+    if (bodyDefinition !== undefined && (scanRawSecrets(bodyDefinition).length > 0 || hasMintedFlowsCredential(bodyDefinition))) return { ok: false, error: 'raw_secrets_forbidden' };
+    if (body.definition !== undefined && !object(body.definition)) return { ok: false, error: 'invalid_definition' };
+    if (body.versionId !== undefined && (typeof body.versionId !== 'string' || !SAFE_RESOURCE_ID_RE.test(body.versionId))) return { ok: false, error: 'invalid_version_id' };
+    if (body.definition !== undefined && body.versionId !== undefined) return { ok: false, error: 'definition_and_version_conflict' };
+    if (body.limit !== undefined && (typeof body.limit !== 'number' || !Number.isInteger(body.limit) || body.limit < 1 || body.limit > SHADOW_REPLAY_MAX_RUNS)) {
+      return { ok: false, error: 'invalid_limit' };
+    }
+    let runIds: string[] | undefined;
+    if (body.runIds !== undefined) {
+      if (
+        !Array.isArray(body.runIds) ||
+        body.runIds.length < 1 ||
+        body.runIds.length > SHADOW_REPLAY_MAX_RUNS ||
+        body.runIds.some(id => typeof id !== 'string' || !SAFE_RESOURCE_ID_RE.test(id))
+      ) {
+        return { ok: false, error: 'invalid_run_ids' };
+      }
+      runIds = [...new Set(body.runIds as string[])];
+    }
+    if (object(body.definition)) {
+      const inlineLegacyHttpCompat = !strictHttpActivation && !definitionRequiresV2Bridge(body.definition);
+      const validation = validateFlowDefinition(body.definition, { strict: true, legacyHttpCompat: inlineLegacyHttpCompat });
+      if (!validation.ok) return { ok: false, error: 'invalid_definition', findings: validation.findings };
+    }
+    return {
+      ok: true,
+      value: {
+        ...(object(body.definition) ? { definition: body.definition } : {}),
+        ...(typeof body.versionId === 'string' ? { versionId: body.versionId } : {}),
+        ...(typeof body.limit === 'number' ? { limit: body.limit } : {}),
+        ...(runIds ? { runIds } : {}),
+      },
+    };
+  };
+  const isReadOnlyShadowNode = (node: ObjectValue): boolean =>
+    node.type === 'query' ||
+    node.type === 'refresh_entity' ||
+    (node.type === 'connect_tool' && node.sideEffects === 'none') ||
+    (node.type === 'http_request' &&
+      typeof node.method === 'string' &&
+      /^(?:GET|HEAD|OPTIONS)$/i.test(node.method) &&
+      (node.sideEffects === undefined || node.sideEffects === 'none'));
+  const shadowSideEffectOf = (node: ObjectValue): string | null => {
+    const declared = node.sideEffects === 'idempotent' || node.sideEffects === 'non_idempotent' ? node.sideEffects : null;
+    if (node.type === 'query' || node.type === 'refresh_entity') return null;
+    if (node.type === 'connect_tool') return node.sideEffects === 'none' ? null : declared ?? 'non_idempotent';
+    if (node.type === 'http_request') return isReadOnlyShadowNode(node) ? null : declared ?? 'non_idempotent';
+    if (node.type === 'approval') return 'governed';
+    if (node.type === 'cli') return declared ?? 'non_idempotent';
+    if (node.type === 'agent') return node.sideEffects === 'none' ? null : declared ?? 'non_idempotent';
+    return declared;
+  };
+  const isScopedDedupeNode = (node: ObjectValue): boolean =>
+    node.type === 'dedupe' && ((node.scopeKey !== undefined && node.scopeKey !== null) || (node.scope !== undefined && node.scope !== null));
+  const isPinnableShadowNode = (node: ObjectValue): boolean => isReadOnlyShadowNode(node) || isScopedDedupeNode(node);
+  const SHADOW_CONNECT_READ_TYPES = new Set(['connect_tool', 'query', 'refresh_entity']);
+  const SHADOW_CONNECT_BOUND_TYPES = new Set(['connect_tool', 'query', 'refresh_entity', 'approval', 'agent', 'agent_loop']);
+  const SHADOW_COSMETIC_NODE_KEYS = new Set(['title', 'description', 'notes', 'ui']);
+  const SHADOW_COSMETIC_FLOW_KEYS = new Set(['pinData', 'ui', 'title', 'description', 'notes']);
+  const SHADOW_FILTERED_TRIGGER_TYPES = new Set(['connections_event', 'webhook', 'form', 'chat', 'poll']);
+  const WORKER_OUTPUT_EXTERNALIZE_MAX_BYTES = 65_536;
+  const SHADOW_SIM_TOTAL_OUTPUT_MAX_BYTES = 1_048_576;
+  const SHADOW_MAX_SUBFLOW_DEFINITIONS = 16;
+  const SHADOW_MAX_SUBFLOW_QUERIES = 16;
+  const SHADOW_MAX_SUBFLOW_BYTES = 512 * 1024;
+  const loadBoundedShadowSubflows = async (
+    orgId: string,
+    rootDefinition: ObjectValue,
+  ): Promise<{ subflows: Record<string, ObjectValue>; budgetExceeded: boolean }> => {
+    if (!hasExternalSubflowRef(rootDefinition)) return { subflows: {}, budgetExceeded: false };
+    const resolved: Record<string, ObjectValue> = {};
+    const state = { definitions: 0, queries: 0, bytes: 0, budgetExceeded: false };
+    await withOrgTx(deps.pool, orgId, async client => {
+      const visit = async (definition: ObjectValue, depth: number): Promise<void> => {
+        if (depth >= SHADOW_SUBFLOW_MAX_DEPTH || state.budgetExceeded) return;
+        const pending: ObjectValue[] = [];
+        const collect = (nodes: unknown) => {
+          if (!Array.isArray(nodes)) return;
+          for (const raw of nodes) {
+            if (!object(raw)) continue;
+            pending.push(raw);
+            if (raw.type === 'for_each') {
+              if (Array.isArray(raw.body)) collect(raw.body);
+              else if (object(raw.body) && Array.isArray(raw.body.nodes)) collect(raw.body.nodes);
+            } else if (raw.type === 'subflow' && object(raw.definition)) {
+              collect(raw.definition.nodes);
+            }
+          }
+        };
+        collect(definition.nodes);
+        for (const node of pending) {
+          if (state.budgetExceeded) break;
+          if (node.type !== 'subflow' || object(node.definition)) continue;
+          const ref = resolveExternalSubflowPin(node);
+          if (!ref || Object.hasOwn(resolved, ref.pin)) continue;
+          if (state.queries >= SHADOW_MAX_SUBFLOW_QUERIES || state.definitions >= SHADOW_MAX_SUBFLOW_DEFINITIONS) {
+            state.budgetExceeded = true;
+            break;
+          }
+          state.queries += 1;
+          const row = await client.query<{ definition_json: ObjectValue }>(
+            'SELECT v.definition_json FROM fl_flow_versions v JOIN fl_flows f ON f.org_id=v.org_id AND f.id=v.flow_id WHERE f.slug=$1 AND v.id=$2 AND v.org_id=$3 AND f.org_id=$3',
+            [ref.slug, ref.versionId, orgId],
+          );
+          const snapshot = row.rows[0]?.definition_json;
+          if (!snapshot || !object(snapshot)) continue;
+          let snapshotBytes = SHADOW_MAX_SUBFLOW_BYTES + 1;
+          try {
+            snapshotBytes = Buffer.byteLength(JSON.stringify(snapshot), 'utf8');
+          } catch {
+            snapshotBytes = SHADOW_MAX_SUBFLOW_BYTES + 1;
+          }
+          if (state.bytes + snapshotBytes > SHADOW_MAX_SUBFLOW_BYTES) {
+            state.budgetExceeded = true;
+            break;
+          }
+          state.definitions += 1;
+          state.bytes += snapshotBytes;
+          resolved[ref.pin] = snapshot;
+          await visit(snapshot, depth + 1);
+        }
+      };
+      await visit(rootDefinition, 0);
+    });
+    return { subflows: resolved, budgetExceeded: state.budgetExceeded };
+  };
+  const WORKER_SANITIZED_KEY_SUFFIXES = [
+    'authorization',
+    'cookie',
+    'passwd',
+    'password',
+    'passphrase',
+    'secret',
+    'token',
+    'apikey',
+    'privatekey',
+  ];
+  const isWorkerSanitizedKey = (key: string): boolean => {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype' || key === '$expr' || key === '$secretRef') {
+      return true;
+    }
+    const normalized = key.replace(/[-_]/g, '').toLowerCase();
+    return WORKER_SANITIZED_KEY_SUFFIXES.some(suffix => normalized.endsWith(suffix)) || scanRawSecrets(key).length > 0;
+  };
+  const sanitizeWorkerOutput = (value: unknown, depth = 0): unknown => {
+    if (depth > 64 || value === null || value === undefined) return value;
+    if (typeof value === 'string') {
+      return scanRawSecrets(value).length > 0 ||
+        hasMintedFlowsCredential(value) ||
+        /\b(?:Bearer|Basic)\s+\S+/i.test(value) ||
+        /war_v1\./.test(value)
+        ? null
+        : value;
+    }
+    if (Array.isArray(value)) {
+      return value.map(item => sanitizeWorkerOutput(item, depth + 1));
+    }
+    if (object(value)) {
+      const out: ObjectValue = {};
+      for (const [k, v] of Object.entries(value)) {
+        if (isWorkerSanitizedKey(k)) continue;
+        out[k] = sanitizeWorkerOutput(v, depth + 1);
+      }
+      return out;
+    }
+    return value;
+  };
+  const pollFilterMayBeSanitized = (filter: unknown, payload: unknown): boolean => {
+    const checkPath = (value: unknown, segments: readonly string[]): boolean => {
+      let current: unknown = value;
+      for (const seg of segments) {
+        if (isWorkerSanitizedKey(seg)) return true;
+        if (!object(current) || !Object.hasOwn(current, seg)) return true;
+        current = current[seg];
+      }
+      return current === null || current === undefined;
+    };
+    const visit = (node: unknown, value: unknown, depth: number): boolean => {
+      if (depth > 12 || !object(node) || typeof node.op !== 'string') return false;
+      if (node.op === 'and' || node.op === 'or') {
+        return Array.isArray(node.children) && node.children.some(child => visit(child, value, depth + 1));
+      }
+      if (node.op === 'not') {
+        return visit(node.child, value, depth + 1);
+      }
+      if (typeof node.path !== 'string' || node.path.length === 0) return false;
+      const segments = node.path.split('.');
+      if (node.op === 'any' || node.op === 'all' || node.op === 'none') {
+        if (checkPath(value, segments)) return true;
+        let arr: unknown = value;
+        for (const seg of segments) {
+          arr = object(arr) ? arr[seg] : undefined;
+        }
+        if (!Array.isArray(arr)) return true;
+        return arr.some(item => visit(node.where, item, depth + 1));
+      }
+      return checkPath(value, segments);
+    };
+    return visit(filter, payload, 0);
+  };
+  const pollSourceSignature = (trigger: ObjectValue, definition: unknown): string | null => {
+    const src = object(trigger.source) ? trigger.source : null;
+    const usesConnect = src !== null && src.kind === 'connect_tool';
+    try {
+      return canonicalizeJson({
+        source: trigger.source ?? null,
+        url: trigger.url ?? null,
+        tool: trigger.tool ?? null,
+        itemsPath: trigger.itemsPath ?? null,
+        cursorPath: trigger.cursorPath ?? null,
+        dedupeKeyPath: trigger.dedupeKeyPath ?? null,
+        ...(usesConnect ? { connectProfileSlug: connectProfileSlugOf(definition) } : {}),
+      });
+    } catch {
+      return null;
+    }
+  };
+  const collectOutgoingEdgeNodeIds = (definition: unknown): Set<string> => {
+    const out = new Set<string>();
+    const visit = (rawNodes: unknown, rawEdges: unknown, depth: number): void => {
+      if (depth > 16) return;
+      const nodes = Array.isArray(rawNodes) ? rawNodes.filter(object) : [];
+      const edges = Array.isArray(rawEdges) ? rawEdges.filter(object) : [];
+      for (const edge of edges) {
+        if (typeof edge.from === 'string') out.add(edge.from);
+      }
+      for (const node of nodes) {
+        if (node.type !== 'for_each') continue;
+        if (Array.isArray(node.body)) {
+          const bodyNodes = node.body.filter(object);
+          for (let i = 0; i + 1 < bodyNodes.length; i++) {
+            if (typeof bodyNodes[i]!.id === 'string') out.add(bodyNodes[i]!.id as string);
+          }
+          visit(bodyNodes, [], depth + 1);
+        } else if (object(node.body) && Array.isArray(node.body.nodes)) {
+          const bodyNodes = node.body.nodes.filter(object);
+          const bodyEdges = Array.isArray(node.body.edges) ? node.body.edges : [];
+          if (bodyEdges.length === 0) {
+            for (let i = 0; i + 1 < bodyNodes.length; i++) {
+              if (typeof bodyNodes[i]!.id === 'string') out.add(bodyNodes[i]!.id as string);
+            }
+          }
+          visit(bodyNodes, bodyEdges, depth + 1);
+        }
+      }
+    };
+    if (object(definition)) visit(definition.nodes, definition.edges, 0);
+    return out;
+  };
+  const readTargetSignature = (node: ObjectValue): string | null => {
+    const type = typeof node.type === 'string' ? node.type : '';
+    if (!SHADOW_CONNECT_READ_TYPES.has(type) && type !== 'http_request' && !isScopedDedupeNode(node)) return null;
+    const picked: ObjectValue = {};
+    for (const [key, value] of Object.entries(node)) {
+      if (SHADOW_COSMETIC_NODE_KEYS.has(key) || value === undefined) continue;
+      picked[key] = key === 'method' && typeof value === 'string' ? value.toUpperCase() : value;
+    }
+    try {
+      return canonicalizeJson(picked);
+    } catch {
+      return null;
+    }
+  };
+  const readTargetsEquivalent = (historical: ObjectValue, candidate: ObjectValue): boolean => {
+    if (historical.type !== candidate.type) return false;
+    const a = readTargetSignature(historical);
+    const b = readTargetSignature(candidate);
+    return a !== null && b !== null && a === b;
+  };
+  const collectLoopBodyNodeIds = (definition: unknown): Set<string> => {
+    const out = new Set<string>();
+    if (!object(definition)) return out;
+    const nodes = Array.isArray(definition.nodes) ? definition.nodes.filter(object) : [];
+    const edges = Array.isArray(definition.edges) ? definition.edges.filter(object) : [];
+    for (const node of nodes) {
+      if (node.type !== 'for_each' || typeof node.id !== 'string') continue;
+      const inlineBody = Array.isArray(node.body) ? node.body : object(node.body) && Array.isArray(node.body.nodes) ? node.body.nodes : null;
+      if (inlineBody) {
+        for (const scoped of collectScopedFlowNodes({ nodes: inlineBody })) out.add(String(scoped.node.id));
+        continue;
+      }
+      const queue = edges
+        .filter(edge => edge.from === node.id && (edge.port === 'item' || edge.port === 'body') && typeof edge.to === 'string')
+        .map(edge => edge.to as string);
+      const seen = new Set<string>(queue);
+      while (queue.length > 0) {
+        const current = queue.pop()!;
+        for (const edge of edges) {
+          if (edge.from === current && typeof edge.to === 'string' && edge.to !== node.id && !seen.has(edge.to)) {
+            seen.add(edge.to);
+            queue.push(edge.to);
+          }
+        }
+      }
+      for (const id of seen) out.add(id);
+    }
+    return out;
+  };
+  type ShadowRewrite = { flow: (definition: ObjectValue) => ObjectValue; node: (node: ObjectValue) => ObjectValue };
+  const omitKeys = (value: ObjectValue, keys: ReadonlySet<string>): ObjectValue => {
+    const out: ObjectValue = {};
+    for (const [key, inner] of Object.entries(value)) if (!keys.has(key)) out[key] = inner;
+    return out;
+  };
+  const rewriteShadowNode = (value: unknown, rewrite: ShadowRewrite): unknown => {
+    if (!object(value)) return value;
+    const next = rewrite.node(value);
+    if (next.type === 'subflow' && object(next.definition)) next.definition = rewriteShadowFlow(next.definition, rewrite);
+    if (next.type === 'for_each') {
+      if (Array.isArray(next.body)) next.body = next.body.map(inner => rewriteShadowNode(inner, rewrite));
+      else if (object(next.body) && Array.isArray(next.body.nodes)) next.body = { ...next.body, nodes: next.body.nodes.map(inner => rewriteShadowNode(inner, rewrite)) };
+    }
+    return next;
+  };
+  const rewriteShadowFlow = (value: unknown, rewrite: ShadowRewrite): unknown => {
+    if (!object(value)) return value;
+    const next = rewrite.flow(value);
+    if (Array.isArray(next.nodes)) next.nodes = next.nodes.map(inner => rewriteShadowNode(inner, rewrite));
+    return next;
+  };
+  const SHADOW_COSMETIC_REWRITE: ShadowRewrite = {
+    flow: definition => omitKeys(definition, SHADOW_COSMETIC_FLOW_KEYS),
+    node: node => omitKeys(node, SHADOW_COSMETIC_NODE_KEYS),
+  };
+  const SHADOW_PIN_REWRITE: ShadowRewrite = {
+    flow: definition => omitKeys(definition, new Set(['pinData'])),
+    node: node => ({ ...node }),
+  };
+  const stripShadowCosmetic = (value: unknown): unknown => rewriteShadowNode(value, SHADOW_COSMETIC_REWRITE);
+  const stripPinData = (value: unknown): unknown => rewriteShadowFlow(value, SHADOW_PIN_REWRITE);
+  const containsBlobRef = (value: unknown, depth = 0): boolean => {
+    if (depth > 64) return true;
+    if (Array.isArray(value)) return value.some(inner => containsBlobRef(inner, depth + 1));
+    if (!object(value)) return false;
+    if (Object.hasOwn(value, '$blobRef')) return true;
+    return Object.values(value).some(inner => containsBlobRef(inner, depth + 1));
+  };
+  const connectProfileSlugOf = (definition: unknown): string | null =>
+    object(definition) && object(definition.tenant) && typeof definition.tenant.connectProfileSlug === 'string' ? definition.tenant.connectProfileSlug : null;
+  const shadowEdgesOf = (definition: unknown): ObjectValue[] =>
+    object(definition) && Array.isArray(definition.edges) ? definition.edges.filter(object) : [];
+  const shadowTriggerIdOf = (definition: unknown): string | null =>
+    object(definition) && object(definition.trigger) && typeof definition.trigger.id === 'string' ? definition.trigger.id : null;
+  const staticDedupeScopeOf = (node: ObjectValue): string | null => {
+    const raw = node.scopeKey !== undefined && node.scopeKey !== null ? node.scopeKey : node.scope;
+    return typeof raw === 'string' ? raw : null;
+  };
+  type ScopedDedupeEntry = {
+    readonly scopedId: string;
+    readonly topLevelOwnerId: string;
+    readonly staticScope: string | null;
+    readonly strippedCanonical: string;
+  };
+  type ShadowDefinitionIndex = {
+    readonly definition: ObjectValue;
+    readonly nodes: Map<string, ObjectValue>;
+    readonly triggerId: string | null;
+    readonly incoming: Map<string, ObjectValue[]>;
+    readonly outgoing: Map<string, ObjectValue[]>;
+    readonly edgeCanonical: Map<ObjectValue, string>;
+    readonly strippedCanonicalById: Map<string, string>;
+    readonly referencedStepIdsById: Map<string, readonly string[]>;
+    readonly connectBoundIds: Set<string>;
+    readonly scopedDedupes: readonly ScopedDedupeEntry[];
+    readonly baseSignatureCache: Map<string, string | null>;
+    readonly fullSignatureCache: Map<string, string | null>;
+  };
+  const STEP_REF_DOT_RE = /\bsteps\.([A-Za-z0-9_-]+)/g;
+  const STEP_REF_BRACKET_RE = /\bsteps\[['"]([A-Za-z0-9_-]+)['"]\]/g;
+  const STEP_REF_EXPR_KEYS = new Set([
+    '$expr',
+    'path',
+    'items',
+    'field',
+    'key',
+    'keyExpr',
+    'source',
+    'input',
+    'left',
+    'right',
+    'valuePath',
+    'expression',
+    'idempotencyKey',
+  ]);
+  const collectReferencedStepIds = (
+    value: unknown,
+    knownNodeIds: ReadonlySet<string>,
+    out: Set<string>,
+    inExprContext = false,
+    depth = 0,
+  ): void => {
+    if (depth > 32 || value === null || value === undefined) return;
+    if (typeof value === 'string') {
+      if (!value.includes('steps')) return;
+      for (const re of [STEP_REF_DOT_RE, STEP_REF_BRACKET_RE]) {
+        re.lastIndex = 0;
+        let match: RegExpExecArray | null;
+        while ((match = re.exec(value)) !== null) {
+          const id = match[1];
+          if (id && (inExprContext || knownNodeIds.has(id))) out.add(id);
+        }
+      }
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) collectReferencedStepIds(item, knownNodeIds, out, inExprContext, depth + 1);
+      return;
+    }
+    if (object(value)) {
+      for (const [k, v] of Object.entries(value)) {
+        if (depth === 0 && (k === 'id' || k === 'type')) continue;
+        collectReferencedStepIds(v, knownNodeIds, out, inExprContext || STEP_REF_EXPR_KEYS.has(k), depth + 1);
+      }
+    }
+  };
+  const shadowDefIndexCache = new WeakMap<ObjectValue, ShadowDefinitionIndex>();
+  const getShadowDefinitionIndex = (definition: unknown): ShadowDefinitionIndex | null => {
+    if (!object(definition)) return null;
+    const cached = shadowDefIndexCache.get(definition);
+    if (cached) return cached;
+    const nodes = collectFlowDefinitionNodes(definition);
+    const scopedEntries = collectScopedFlowNodes(definition);
+    const knownNodeIds = new Set<string>(nodes.keys());
+    for (const entry of scopedEntries) {
+      if (entry.ancestors.length > 0 && entry.ancestors.every(a => a.type === 'for_each') && typeof entry.node.id === 'string') {
+        knownNodeIds.add(entry.node.id);
+      }
+    }
+    const triggerId = shadowTriggerIdOf(definition);
+    const incoming = new Map<string, ObjectValue[]>();
+    const outgoing = new Map<string, ObjectValue[]>();
+    const edgeCanonical = new Map<ObjectValue, string>();
+    for (const edge of shadowEdgesOf(definition)) {
+      if (typeof edge.to === 'string') {
+        const list = incoming.get(edge.to) ?? [];
+        list.push(edge);
+        incoming.set(edge.to, list);
+      }
+      if (typeof edge.from === 'string') {
+        const list = outgoing.get(edge.from) ?? [];
+        list.push(edge);
+        outgoing.set(edge.from, list);
+      }
+      try {
+        edgeCanonical.set(edge, canonicalizeJson(edge));
+      } catch {
+        return null;
+      }
+    }
+    const strippedCanonicalById = new Map<string, string>();
+    const referencedStepIdsById = new Map<string, readonly string[]>();
+    const connectBoundIds = new Set<string>();
+    const isConnectBoundNode = (node: ObjectValue | undefined): boolean => {
+      if (!node) return false;
+      if (typeof node.type === 'string' && SHADOW_CONNECT_BOUND_TYPES.has(node.type)) return true;
+      if (node.type === 'for_each') {
+        const inlineBody = Array.isArray(node.body)
+          ? node.body
+          : object(node.body) && Array.isArray(node.body.nodes)
+            ? node.body.nodes
+            : null;
+        if (
+          inlineBody &&
+          collectScopedFlowNodes({ nodes: inlineBody }).some(
+            entry => typeof entry.node.type === 'string' && SHADOW_CONNECT_BOUND_TYPES.has(entry.node.type),
+          )
+        ) {
+          return true;
+        }
+      }
+      if (node.type === 'subflow' && object(node.definition)) {
+        if (
+          collectScopedFlowNodes(node.definition).some(
+            entry => typeof entry.node.type === 'string' && SHADOW_CONNECT_BOUND_TYPES.has(entry.node.type),
+          )
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+    try {
+      if (triggerId !== null) {
+        const strippedTrigger = stripShadowCosmetic({ ...(object(definition.trigger) ? definition.trigger : {}), id: triggerId });
+        strippedCanonicalById.set(triggerId, canonicalizeJson(strippedTrigger));
+      }
+      for (const [id, node] of nodes.entries()) {
+        const strippedNode = stripShadowCosmetic(node);
+        strippedCanonicalById.set(id, canonicalizeJson(strippedNode));
+        const refs = new Set<string>();
+        collectReferencedStepIds(strippedNode, knownNodeIds, refs);
+        refs.delete(id);
+        if (refs.size > 0) referencedStepIdsById.set(id, [...refs].sort());
+        if (isConnectBoundNode(node)) connectBoundIds.add(id);
+      }
+      for (const entry of scopedEntries) {
+        if (entry.ancestors.length === 0 || !entry.ancestors.every(a => a.type === 'for_each')) continue;
+        if (typeof entry.node.id !== 'string' || strippedCanonicalById.has(entry.node.id)) continue;
+        const id = entry.node.id;
+        const strippedNode = stripShadowCosmetic(entry.node);
+        strippedCanonicalById.set(id, canonicalizeJson(strippedNode));
+        const refs = new Set<string>();
+        collectReferencedStepIds(strippedNode, knownNodeIds, refs);
+        const parentLoop = entry.ancestors[entry.ancestors.length - 1];
+        if (parentLoop && typeof parentLoop.id === 'string') refs.add(parentLoop.id);
+        refs.delete(id);
+        if (refs.size > 0) referencedStepIdsById.set(id, [...refs].sort());
+        if (isConnectBoundNode(entry.node)) connectBoundIds.add(id);
+      }
+    } catch {
+      return null;
+    }
+    const scopedDedupes: ScopedDedupeEntry[] = [];
+    for (const entry of scopedEntries) {
+      if (!isScopedDedupeNode(entry.node)) continue;
+      const topOwner = entry.ancestors.length > 0 && typeof entry.ancestors[0]?.id === 'string'
+        ? (entry.ancestors[0].id as string)
+        : String(entry.node.id);
+      try {
+        scopedDedupes.push({
+          scopedId: entry.scopedId,
+          topLevelOwnerId: topOwner,
+          staticScope: staticDedupeScopeOf(entry.node),
+          strippedCanonical: canonicalizeJson(stripShadowCosmetic(entry.node)),
+        });
+      } catch {
+        return null;
+      }
+    }
+    scopedDedupes.sort((a, b) => (a.scopedId < b.scopedId ? -1 : a.scopedId > b.scopedId ? 1 : 0));
+    const built: ShadowDefinitionIndex = {
+      definition,
+      nodes,
+      triggerId,
+      incoming,
+      outgoing,
+      edgeCanonical,
+      strippedCanonicalById,
+      referencedStepIdsById,
+      connectBoundIds,
+      scopedDedupes,
+      baseSignatureCache: new Map(),
+      fullSignatureCache: new Map(),
+    };
+    shadowDefIndexCache.set(definition, built);
+    return built;
+  };
+  const baseUpstreamSignature = (index: ShadowDefinitionIndex, nodeId: string): string | null => {
+    if (index.baseSignatureCache.has(nodeId)) return index.baseSignatureCache.get(nodeId) ?? null;
+    const seen = new Set<string>();
+    const expanded = new Set<string>();
+    const usedEdges = new Set<string>();
+    const recordEdge = (edge: ObjectValue): void => {
+      const encoded = index.edgeCanonical.get(edge);
+      if (encoded !== undefined) usedEdges.add(encoded);
+    };
+    const queue = [nodeId];
+    try {
+      while (queue.length > 0) {
+        const current = queue.pop()!;
+        if (expanded.has(current)) continue;
+        expanded.add(current);
+        for (const edge of index.incoming.get(current) ?? []) {
+          recordEdge(edge);
+          if (typeof edge.from === 'string' && !seen.has(edge.from)) {
+            seen.add(edge.from);
+            queue.push(edge.from);
+          }
+        }
+        for (const refId of index.referencedStepIdsById.get(current) ?? []) {
+          if (refId !== current && !seen.has(refId)) {
+            seen.add(refId);
+            queue.push(refId);
+          }
+        }
+        if (index.nodes.get(current)?.type === 'for_each') {
+          const loopQueue: string[] = [];
+          for (const outEdge of index.outgoing.get(current) ?? []) {
+            if (outEdge.port !== 'item' && outEdge.port !== 'body') continue;
+            recordEdge(outEdge);
+            if (typeof outEdge.to === 'string' && !seen.has(outEdge.to)) {
+              seen.add(outEdge.to);
+              loopQueue.push(outEdge.to);
+            }
+          }
+          while (loopQueue.length > 0) {
+            const bodyId = loopQueue.pop()!;
+            queue.push(bodyId);
+            for (const bodyEdge of index.outgoing.get(bodyId) ?? []) {
+              recordEdge(bodyEdge);
+              if (typeof bodyEdge.to === 'string' && bodyEdge.to !== current && !seen.has(bodyEdge.to)) {
+                seen.add(bodyEdge.to);
+                loopQueue.push(bodyEdge.to);
+              }
+            }
+          }
+        }
+      }
+      if (index.triggerId !== null) seen.add(index.triggerId);
+      const usesConnectProfile =
+        index.connectBoundIds.has(nodeId) || [...seen].some(id => index.connectBoundIds.has(id));
+      const ancestors = [...seen].sort().map(id => index.strippedCanonicalById.get(id) ?? canonicalizeJson({ id, missing: true }));
+      const sig = canonicalizeJson({
+        ancestors,
+        edges: [...usedEdges].sort(),
+        vars: index.definition.vars ?? null,
+        ...(usesConnectProfile ? { connectProfileSlug: connectProfileSlugOf(index.definition) } : {}),
+      });
+      index.baseSignatureCache.set(nodeId, sig);
+      return sig;
+    } catch {
+      index.baseSignatureCache.set(nodeId, null);
+      return null;
+    }
+  };
+  const upstreamSignature = (definition: unknown, nodeId: string): string | null => {
+    const index = getShadowDefinitionIndex(definition);
+    if (!index) return null;
+    if (index.fullSignatureCache.has(nodeId)) return index.fullSignatureCache.get(nodeId) ?? null;
+    const base = baseUpstreamSignature(index, nodeId);
+    if (base === null) {
+      index.fullSignatureCache.set(nodeId, null);
+      return null;
+    }
+    const targetNode = index.nodes.get(nodeId);
+    if (!targetNode || !isScopedDedupeNode(targetNode)) {
+      index.fullSignatureCache.set(nodeId, base);
+      return base;
+    }
+    const targetScope = staticDedupeScopeOf(targetNode);
+    const interacting = index.scopedDedupes
+      .filter(entry => targetScope === null || entry.staticScope === null || entry.staticScope === targetScope)
+      .map(entry => ({
+        scopedId: entry.scopedId,
+        node: entry.strippedCanonical,
+        upstream: baseUpstreamSignature(index, entry.topLevelOwnerId),
+      }));
+    try {
+      const full = canonicalizeJson({ base, interactingDedupes: interacting });
+      index.fullSignatureCache.set(nodeId, full);
+      return full;
+    } catch {
+      index.fullSignatureCache.set(nodeId, null);
+      return null;
+    }
+  };
+  const shadowReadInputsUnchanged = (historical: ObjectValue, candidate: ObjectValue, historicalDefinition: unknown, candidateDefinition: unknown): boolean => {
+    if (typeof candidate.id !== 'string') return false;
+    if (typeof candidate.type === 'string' && SHADOW_CONNECT_READ_TYPES.has(candidate.type) && connectProfileSlugOf(historicalDefinition) !== connectProfileSlugOf(candidateDefinition)) return false;
+    const a = upstreamSignature(historicalDefinition, candidate.id);
+    const b = upstreamSignature(candidateDefinition, candidate.id);
+    return a !== null && b !== null && a === b && historical.id === candidate.id;
+  };
+  const topologicalRanks = (definition: unknown): Map<string, number> => {
+    const ranks = new Map<string, number>();
+    const triggerId = shadowTriggerIdOf(definition);
+    if (triggerId === null) return ranks;
+    const edges = shadowEdgesOf(definition).filter(edge => typeof edge.from === 'string' && typeof edge.to === 'string') as Array<{ from: string; to: string }>;
+    const reachable = new Set<string>([triggerId]);
+    const frontier = [triggerId];
+    while (frontier.length > 0) {
+      const current = frontier.pop()!;
+      for (const edge of edges) {
+        if (edge.from === current && !reachable.has(edge.to)) {
+          reachable.add(edge.to);
+          frontier.push(edge.to);
+        }
+      }
+    }
+    const indegree = new Map<string, number>([...reachable].map(id => [id, 0]));
+    const scoped = edges.filter(edge => reachable.has(edge.from) && reachable.has(edge.to));
+    for (const edge of scoped) indegree.set(edge.to, (indegree.get(edge.to) ?? 0) + 1);
+    const ready = [...reachable].filter(id => (indegree.get(id) ?? 0) === 0).sort();
+    while (ready.length > 0) {
+      const current = ready.shift()!;
+      ranks.set(current, ranks.size);
+      for (const edge of scoped) {
+        if (edge.from !== current) continue;
+        const remaining = (indegree.get(edge.to) ?? 0) - 1;
+        indegree.set(edge.to, remaining);
+        if (remaining === 0) {
+          ready.push(edge.to);
+          ready.sort();
+        }
+      }
+    }
+    return ranks;
+  };
+  type ShadowSubflowWrite = { node: ObjectValue; scopedId: string };
+  type ShadowSubflowInspection = { writes: ShadowSubflowWrite[]; unknown: boolean };
+  type ShadowSubflowBudget = { visitedNodes: number; maxNodes: number; emittedWrites: number; maxWrites: number; exceeded: boolean };
+  const newShadowSubflowBudget = (): ShadowSubflowBudget => ({ visitedNodes: 0, maxNodes: 500, emittedWrites: 0, maxWrites: 100, exceeded: false });
+  const inspectShadowSubflow = (
+    node: ObjectValue,
+    resolved: Record<string, ObjectValue>,
+    depth: number,
+    trail: readonly string[],
+    budget: ShadowSubflowBudget,
+  ): ShadowSubflowInspection => {
+    if (budget.exceeded) return { writes: [], unknown: true };
+    if (depth > SHADOW_SUBFLOW_MAX_DEPTH) return { writes: [], unknown: true };
+    let definition: unknown = object(node.definition) ? node.definition : null;
+    let nextTrail = trail;
+    if (!definition) {
+      const ref = resolveExternalSubflowPin(node);
+      if (!ref || trail.includes(ref.pin)) return { writes: [], unknown: true };
+      definition = Object.hasOwn(resolved, ref.pin) ? resolved[ref.pin] : null;
+      nextTrail = [...trail, ref.pin];
+    }
+    if (!object(definition)) return { writes: [], unknown: true };
+    const writes: ShadowSubflowWrite[] = [];
+    let unknown = false;
+    for (const { scopedId, node: inner } of collectScopedFlowNodes(definition)) {
+      if (++budget.visitedNodes > budget.maxNodes) {
+        budget.exceeded = true;
+        return { writes, unknown: true };
+      }
+      if (inner.type === 'subflow' && !object(inner.definition)) {
+        const nested = inspectShadowSubflow(inner, resolved, depth + 1, nextTrail, budget);
+        writes.push(...nested.writes.map(write => ({ node: write.node, scopedId: `${scopedId}/${write.scopedId}` })));
+        unknown = unknown || nested.unknown;
+        if (budget.exceeded) return { writes, unknown: true };
+        continue;
+      }
+      if (shadowSideEffectOf(inner) !== null) {
+        if (++budget.emittedWrites > budget.maxWrites) {
+          budget.exceeded = true;
+          return { writes, unknown: true };
+        }
+        writes.push({ node: inner, scopedId });
+      }
+    }
+    return { writes, unknown };
+  };
+  const workerOutputDigestMatches = (output: unknown, recorded: string): boolean => {
+    try {
+      return canonicalDigest('archway.flows.output.v1', output) === recorded.trim().toLowerCase().replace(/^sha256:/, '');
+    } catch {
+      return false;
+    }
+  };
+  const parallelBranchEdgesOf = (node: ObjectValue, edges: readonly ObjectValue[]): ObjectValue[] => {
+    const routesErrors = object(node.onError) && node.onError.strategy === 'route';
+    const outgoing = edges.filter(edge => edge.from === node.id && typeof edge.to === 'string' && !(routesErrors && edge.port === 'error'));
+    if (Array.isArray(node.branches)) {
+      const names = new Set(
+        node.branches
+          .map(entry =>
+            typeof entry === 'string'
+              ? entry
+              : object(entry) && typeof entry.name === 'string'
+                ? entry.name
+                : object(entry) && typeof entry.port === 'string'
+                  ? entry.port
+                  : null,
+          )
+          .filter((name): name is string => name !== null),
+      );
+      return outgoing.filter(edge => typeof edge.port === 'string' && names.has(edge.port));
+    }
+    const branchPrefixed = outgoing.filter(edge => typeof edge.port === 'string' && edge.port.startsWith('branch_') && edge.port.length > 'branch_'.length);
+    return branchPrefixed.length > 0 ? branchPrefixed : outgoing.filter(edge => edge.port === 'out');
+  };
+  const findParallelMergeId = (parallelNode: ObjectValue, nodes: ReadonlyMap<string, ObjectValue>, edges: readonly ObjectValue[]): string | null => {
+    const branchEdges = parallelBranchEdgesOf(parallelNode, edges);
+    const targets = [...new Set(branchEdges.map(edge => edge.to as string))];
+    if (targets.length < 2) return null;
+    const outgoing = new Map<string, string[]>();
+    for (const edge of edges) {
+      if (typeof edge.from !== 'string' || typeof edge.to !== 'string') continue;
+      const src = nodes.get(edge.from);
+      if (src?.type === 'for_each' && (edge.port === 'item' || edge.port === 'body')) continue;
+      const list = outgoing.get(edge.from) ?? [];
+      list.push(edge.to);
+      outgoing.set(edge.from, list);
+    }
+    const subNodes = new Set<string>(targets);
+    const queue = [...targets];
+    while (queue.length > 0) {
+      const current = queue.pop()!;
+      for (const next of outgoing.get(current) ?? []) {
+        if (!subNodes.has(next)) {
+          subNodes.add(next);
+          queue.push(next);
+        }
+      }
+    }
+    const indegree = new Map<string, number>([...subNodes].map(id => [id, 0]));
+    for (const from of subNodes) {
+      for (const to of outgoing.get(from) ?? []) {
+        if (subNodes.has(to)) indegree.set(to, (indegree.get(to) ?? 0) + 1);
+      }
+    }
+    const ready = [...subNodes].filter(id => (indegree.get(id) ?? 0) === 0).sort();
+    const ordered: string[] = [];
+    while (ready.length > 0) {
+      const current = ready.shift()!;
+      ordered.push(current);
+      for (const to of outgoing.get(current) ?? []) {
+        if (!subNodes.has(to)) continue;
+        const remaining = (indegree.get(to) ?? 0) - 1;
+        indegree.set(to, remaining);
+        if (remaining === 0) {
+          ready.push(to);
+          ready.sort();
+        }
+      }
+    }
+    const reachableFrom = new Map<string, Set<string>>();
+    for (const target of targets) reachableFrom.set(target, new Set([target]));
+    for (const candidateId of ordered) {
+      const sources = reachableFrom.get(candidateId);
+      if (!sources) continue;
+      reachableFrom.delete(candidateId);
+      if (sources.size === targets.length && nodes.get(candidateId)?.type === 'merge') return candidateId;
+      for (const next of outgoing.get(candidateId) ?? []) {
+        const nextSources = reachableFrom.get(next) ?? new Set<string>();
+        for (const source of sources) nextSources.add(source);
+        reachableFrom.set(next, nextSources);
+      }
+    }
+    return null;
+  };
+  type ShadowScopeGraph = { nodes: Map<string, ObjectValue>; edges: ObjectValue[] };
+  const collectShadowScopeGraphs = (definition: unknown): Map<string, ShadowScopeGraph> => {
+    const byParallelId = new Map<string, ShadowScopeGraph>();
+    const visitScope = (rawNodes: unknown, rawEdges: unknown, depth: number): void => {
+      if (depth > 16 || !Array.isArray(rawNodes)) return;
+      const nodes = new Map<string, ObjectValue>();
+      for (const item of rawNodes) {
+        if (object(item) && typeof item.id === 'string' && !nodes.has(item.id)) nodes.set(item.id, item);
+      }
+      const edges = Array.isArray(rawEdges) ? rawEdges.filter(object) : [];
+      const scope: ShadowScopeGraph = { nodes, edges };
+      for (const node of nodes.values()) {
+        if (node.type === 'parallel' && typeof node.id === 'string' && !byParallelId.has(node.id)) {
+          byParallelId.set(node.id, scope);
+        }
+        if (node.type === 'for_each' && object(node.body) && Array.isArray(node.body.nodes)) {
+          visitScope(node.body.nodes, node.body.edges, depth + 1);
+        }
+      }
+    };
+    if (object(definition)) visitScope(definition.nodes, definition.edges, 0);
+    return byParallelId;
+  };
+  const safeShadowCode = (value: unknown): string =>
+    typeof value === 'string' && /^[A-Za-z0-9_.: -]{1,120}$/.test(value) && scanRawSecrets(value).length === 0 && !hasMintedFlowsCredential(value) ? value : 'SIMULATION_ERROR';
+  const firstOccurrenceOrder = (ids: readonly string[]): string[] => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const id of ids) if (!seen.has(id)) { seen.add(id); out.push(id); }
+    return out;
+  };
+  const runShadowReplayForOrg = async (identity: AuthIdentity, slug: string, request: ShadowReplayRequest) => {
+    if (!canAuthor(identity)) return { kind: 'forbidden' as const };
+    if (!slugPattern.test(slug)) return { kind: 'missing' as const, error: 'not_found' };
+    if (request.definition && request.definition.slug !== slug) return { kind: 'invalid' as const, error: 'definition_slug_mismatch' };
+    type ShadowRunRow = {
+      id: string;
+      workflow_id: string;
+      run_id: string | null;
+      flow_version_id: string;
+      status: string;
+      output_validation_failed: boolean | null;
+      is_replay_run: boolean | null;
+      is_error_handler: boolean | null;
+      is_child_subflow: boolean | null;
+      mcp_execution_mode: string | null;
+      trigger_payload_json: unknown;
+      trigger_payload_oversized: boolean | null;
+      started_at: unknown;
+      finished_at: unknown;
+    };
+    type ShadowStepRow = {
+      run_record_id: string;
+      node_id: string;
+      attempt: number | null;
+      status: string;
+      output_sha256: string | null;
+      output_json: unknown;
+      output_truncated: boolean | null;
+      budget_exhausted: boolean | null;
+      output_externalized: boolean | null;
+      rn: number | string;
+      started_at: unknown;
+      finished_at: unknown;
+    };
+    const loaded = await withOrgTx(deps.pool, identity.orgId, async client => {
+      const flow = await client.query<{ id: string; slug: string }>('SELECT id,slug FROM fl_flows WHERE org_id=$1 AND slug=$2', [identity.orgId, slug]);
+      const flowRow = flow.rows[0];
+      if (!flowRow) return { kind: 'missing' as const, error: 'not_found' };
+      let candidate: unknown = request.definition;
+      let candidateVersionId: string | null = null;
+      let candidatePublishedAt: unknown = null;
+      let candidateStrictMarker = false;
+      if (candidate === undefined) {
+        const version = request.versionId
+          ? await client.query<{ id: string; definition_json: unknown; published_at: unknown }>(
+              'SELECT id,definition_json,published_at FROM fl_flow_versions WHERE org_id=$1 AND flow_id=$2 AND id=$3',
+              [identity.orgId, flowRow.id, request.versionId],
+            )
+          : await client.query<{ id: string; definition_json: unknown; published_at: unknown }>(
+              'SELECT id,definition_json,published_at FROM fl_flow_versions WHERE org_id=$1 AND flow_id=$2 ORDER BY version_num DESC LIMIT 1',
+              [identity.orgId, flowRow.id],
+            );
+        const versionRow = version.rows[0];
+        if (!versionRow) return { kind: 'missing' as const, error: request.versionId ? 'version_not_found' : 'no_version' };
+        candidate = versionRow.definition_json;
+        candidateVersionId = versionRow.id;
+        candidatePublishedAt = versionRow.published_at ?? null;
+        candidateStrictMarker = await hasStrictHttpV1Marker(client, versionRow.id);
+      }
+      const runLimit = request.limit ?? (request.runIds ? SHADOW_REPLAY_MAX_RUNS : 5);
+      const nowSec = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
+      const runParams: unknown[] = request.runIds
+        ? [identity.orgId, flowRow.id, request.runIds, runLimit, SYNC_OUTPUT_VALIDATION_NAMESPACE, nowSec, CHILD_SUBFLOW_RUN_NAMESPACE]
+        : [identity.orgId, flowRow.id, runLimit, SYNC_OUTPUT_VALIDATION_NAMESPACE, nowSec, CHILD_SUBFLOW_RUN_NAMESPACE];
+      const runIdFilter = request.runIds
+        ? 'AND r.id = ANY($3::text[])'
+        : '';
+      const terminalFilter = request.runIds ? '' : "WHERE status IN ('succeeded','failed','cancelled','timed_out','start_failed')";
+      const runLimitParam = request.runIds ? '$4' : '$3';
+      const namespaceParam = request.runIds ? '$5' : '$4';
+      const nowParam = request.runIds ? '$6' : '$5';
+      const childNsParam = request.runIds ? '$7' : '$6';
+      const triggerWithinBudget = `(trigger_bytes <= ${SHADOW_REPLAY_TRIGGER_MAX_BYTES} AND SUM(CASE WHEN trigger_bytes <= ${SHADOW_REPLAY_TRIGGER_MAX_BYTES} THEN trigger_bytes ELSE 0 END) OVER (ORDER BY started_at DESC, id DESC) <= ${SHADOW_REPLAY_AGGREGATE_TRIGGER_BUDGET_BYTES})`;
+      const runs = await client.query<ShadowRunRow>(
+        `WITH masked AS (
+           SELECT r.id,r.workflow_id,r.run_id,r.flow_version_id,r.started_at,r.finished_at,r.trigger_payload_json,
+                  CASE
+                    WHEN r.status = 'succeeded' AND k.value_json IS NOT NULL THEN
+                      CASE
+                        WHEN k.value_json->>'rejected' = 'true' THEN 'failed'
+                        WHEN COALESCE((k.value_json->>'lease_until')::double precision, 0) > ${nowParam}::double precision THEN 'running'
+                        ELSE 'failed'
+                      END
+                    ELSE r.status
+                  END AS status,
+                  CASE
+                    WHEN r.status = 'failed' AND r.error_summary IN ('output_rejected', 'output_validation_incomplete') THEN TRUE
+                    WHEN r.status = 'succeeded' AND k.value_json IS NOT NULL THEN
+                      CASE
+                        WHEN k.value_json->>'rejected' = 'true' THEN TRUE
+                        WHEN COALESCE((k.value_json->>'lease_until')::double precision, 0) > ${nowParam}::double precision THEN FALSE
+                        ELSE TRUE
+                      END
+                    ELSE FALSE
+                  END AS output_validation_failed,
+                  EXISTS (
+                    SELECT 1 FROM fl_audit_log a
+                    WHERE a.org_id = r.org_id
+                      AND a.action = 'run.replayed'
+                      AND a.resource_type = 'run'
+                      AND a.resource_id = r.id
+                  ) AS is_replay_run,
+                  COALESCE(r.is_error_handler, FALSE) AS is_error_handler,
+                  (
+                    EXISTS (
+                      SELECT 1 FROM fl_state_kv ck
+                      WHERE ck.org_id = r.org_id
+                        AND ck.namespace = ${childNsParam}
+                        AND ck.key = r.id
+                    )
+                    OR (
+                      right(r.workflow_id, 8) = ':subflow'
+                      AND r.trigger_event_id IS NOT NULL
+                      AND EXISTS (
+                        SELECT 1 FROM fl_runs p
+                        WHERE p.org_id = r.org_id
+                          AND p.id = r.trigger_event_id
+                          AND starts_with(r.workflow_id, p.workflow_id || ':')
+                      )
+                    )
+                  ) AS is_child_subflow
+           FROM fl_runs r
+           LEFT JOIN fl_state_kv k ON k.org_id = r.org_id AND k.namespace = ${namespaceParam} AND k.key = r.id
+           WHERE r.org_id=$1 AND r.flow_id=$2 AND NOT COALESCE(r.is_embedded_child, FALSE) ${runIdFilter}
+         ), picked AS (
+           SELECT id,workflow_id,run_id,flow_version_id,status,output_validation_failed,is_replay_run,is_error_handler,is_child_subflow,started_at,finished_at,trigger_payload_json,
+                  COALESCE(octet_length(trigger_payload_json::text),0) AS trigger_bytes
+           FROM masked
+           ${terminalFilter}
+           ORDER BY started_at DESC, id DESC LIMIT ${runLimitParam}
+         )
+         SELECT id,workflow_id,run_id,flow_version_id,status,output_validation_failed,is_replay_run,is_error_handler,is_child_subflow,started_at,finished_at,
+                (
+                  SELECT a.metadata_json->>'mode'
+                  FROM fl_audit_log a
+                  WHERE a.org_id = $1
+                    AND a.action = 'run.triggered_by_agent'
+                    AND a.resource_type = 'run'
+                    AND a.resource_id = picked.id
+                  ORDER BY a.created_at DESC, a.id DESC
+                  LIMIT 1
+                ) AS mcp_execution_mode,
+                CASE WHEN ${triggerWithinBudget} THEN trigger_payload_json END AS trigger_payload_json,
+                NOT ${triggerWithinBudget} AS trigger_payload_oversized
+         FROM picked ORDER BY started_at DESC, id DESC`,
+        runParams,
+      );
+      const runRows = runs.rows.slice(0, SHADOW_REPLAY_MAX_RUNS);
+      const runIdsLoaded = runRows.map(row => row.id);
+      const versionIds = [...new Set(runRows.map(row => row.flow_version_id))];
+      const versions = versionIds.length === 0
+        ? { rows: [] as Array<{ id: string; definition_json: unknown }> }
+        : await client.query<{ id: string; definition_json: unknown }>(
+            'SELECT id,definition_json FROM fl_flow_versions WHERE org_id=$1 AND flow_id=$2 AND id = ANY($3::text[])',
+            [identity.orgId, flowRow.id, versionIds],
+          );
+      const steps = runRows.length === 0
+        ? { rows: [] as ShadowStepRow[] }
+        : await client.query<ShadowStepRow>(
+            `WITH windowed AS (
+               SELECT id,run_record_id,
+                      ROW_NUMBER() OVER (PARTITION BY run_record_id ORDER BY started_at ASC NULLS LAST, id ASC) AS rn
+               FROM fl_run_steps WHERE org_id=$1 AND run_record_id = ANY($2::text[])
+             ), bounded AS (
+               SELECT s.id,s.run_record_id,s.node_id,s.attempt,s.status,s.output_sha256,s.started_at,s.finished_at,s.output_json,
+                      (s.output_blob_ref IS NOT NULL) AS output_externalized,w.rn,
+                      CASE WHEN s.output_json IS NULL THEN 0 ELSE octet_length(s.output_json::text) END AS out_bytes
+               FROM windowed w JOIN fl_run_steps s ON s.id = w.id
+               WHERE w.rn <= $3
+             ), per_run AS (
+               SELECT bounded.*,
+                      (out_bytes <= $4 AND SUM(CASE WHEN out_bytes <= $4 THEN out_bytes ELSE 0 END) OVER (PARTITION BY run_record_id ORDER BY rn) <= $5) AS run_admitted
+               FROM bounded
+             ), sized AS (
+               SELECT per_run.*,
+                      SUM(CASE WHEN run_admitted THEN out_bytes ELSE 0 END) OVER (ORDER BY run_record_id, rn) AS all_cum
+               FROM per_run
+             )
+             SELECT run_record_id,node_id,attempt,status,output_sha256,started_at,finished_at,rn,output_externalized,
+                    CASE WHEN run_admitted AND all_cum <= $6 THEN output_json END AS output_json,
+                    (output_json IS NOT NULL AND out_bytes > $4) AS output_truncated,
+                    (output_json IS NOT NULL AND out_bytes <= $4 AND NOT (run_admitted AND all_cum <= $6)) AS budget_exhausted
+             FROM sized ORDER BY run_record_id, rn`,
+            [
+              identity.orgId,
+              runIdsLoaded,
+              SHADOW_REPLAY_MAX_STEPS_PER_RUN + 1,
+              SHADOW_REPLAY_OUTPUT_MAX_BYTES,
+              SHADOW_REPLAY_RUN_OUTPUT_BUDGET_BYTES,
+              SHADOW_REPLAY_AGGREGATE_OUTPUT_BUDGET_BYTES,
+            ],
+          );
+      const historicalDefinitions = new Map<string, unknown>(versions.rows.map(row => [row.id, row.definition_json]));
+      return {
+        kind: 'ok' as const,
+        flowSlug: flowRow.slug,
+        candidate,
+        candidateVersionId,
+        candidatePublishedAt,
+        candidateStrictMarker,
+        runs: runRows,
+        steps: steps.rows,
+        historicalDefinitions,
+      };
+    });
+    if (loaded.kind !== 'ok') return loaded;
+    const candidate = loaded.candidate;
+    let candidateDefinitionSha256: string;
+    try {
+      candidateDefinitionSha256 = `sha256:${sha256Hex(canonicalizeJson(candidate))}`;
+    } catch {
+      return { kind: 'invalid' as const, error: 'invalid_definition' };
+    }
+    const candidateNodes = collectFlowDefinitionNodes(candidate);
+    const candidateLoopBodyIds = collectLoopBodyNodeIds(candidate);
+    const candidateOutgoingEdgeNodeIds = collectOutgoingEdgeNodeIds(candidate);
+    const executableNodeLookup = (definition: unknown): Map<string, ObjectValue> => {
+      const lookup = collectFlowDefinitionNodes(definition);
+      for (const { node, ancestors } of collectScopedFlowNodes(definition)) {
+        if (ancestors.length > 0 && ancestors.every(ancestor => ancestor.type === 'for_each') && typeof node.id === 'string' && !lookup.has(node.id)) lookup.set(node.id, node);
+      }
+      return lookup;
+    };
+    const candidateExecutableNodes = executableNodeLookup(candidate);
+    const candidateParallelScopes = collectShadowScopeGraphs(candidate);
+    const simulationCandidate = stripPinData(candidate);
+    let resolvedSubflows: Record<string, ObjectValue> = {};
+    let subflowLoadBudgetExceeded = false;
+    if (loaded.runs.length > 0 && object(candidate)) {
+      try {
+        const subflowLoaded = await loadBoundedShadowSubflows(identity.orgId, candidate);
+        resolvedSubflows = subflowLoaded.subflows;
+        subflowLoadBudgetExceeded = subflowLoaded.budgetExceeded;
+      } catch {
+        resolvedSubflows = {};
+      }
+    }
+    const candidateStrictHttpV1 = !object(candidate)
+      ? true
+      : loaded.candidateVersionId !== null
+        ? resolveStrictHttpV1(candidate, resolvedSubflows, loaded.candidatePublishedAt, loaded.candidateStrictMarker)
+        : strictHttpActivation || definitionRequiresV2Bridge(candidate, resolvedSubflows);
+    const simulationValidator = !candidateStrictHttpV1
+      ? new PureTsFlowValidator({ strict: true, legacyHttpCompat: true })
+      : undefined;
+    const stepsByRun = new Map<string, ShadowStepRow[]>();
+    for (const step of loaded.steps) {
+      const list = stepsByRun.get(step.run_record_id) ?? [];
+      list.push(step);
+      stepsByRun.set(step.run_record_id, list);
+    }
+    let zeroExternalWritesVerified = true;
+    const results: Record<string, unknown>[] = [];
+    for (const run of loaded.runs) {
+      const runSteps = stepsByRun.get(run.id) ?? [];
+      const overflowed = runSteps.some(step => Number(step.rn) > SHADOW_REPLAY_MAX_STEPS_PER_RUN);
+      const budgetExhausted = runSteps.some(step => step.budget_exhausted === true);
+      const incompleteHistory = overflowed || budgetExhausted;
+      const inconclusiveReasons: string[] = [];
+      if (overflowed) {
+        inconclusiveReasons.push('HISTORY_STEP_LIMIT_EXCEEDED');
+        inconclusiveReasons.push('HISTORY_TRUNCATED');
+      }
+      if (budgetExhausted) inconclusiveReasons.push('HISTORY_BYTE_BUDGET_EXCEEDED');
+      const historicalDefinition = loaded.historicalDefinitions.get(run.flow_version_id);
+      if (historicalDefinition === undefined) inconclusiveReasons.push('HISTORICAL_DEFINITION_UNAVAILABLE');
+      const historicalDefinitionNodes = collectFlowDefinitionNodes(historicalDefinition);
+      const historicalLoopBodyIds = collectLoopBodyNodeIds(historicalDefinition);
+      const historicalRanks = topologicalRanks(historicalDefinition);
+      const rankOf = (nodeId: string): number => historicalRanks.get(nodeId) ?? Number.MAX_SAFE_INTEGER;
+      const replayedHistorical = run.is_replay_run === true;
+      if (replayedHistorical) inconclusiveReasons.push('HISTORICAL_REPLAY_RUN');
+      const historicalSteps = runSteps
+        .filter(step => Number(step.rn) <= SHADOW_REPLAY_MAX_STEPS_PER_RUN)
+        .map(step => ({ ...step, startedIso: toIsoTimestamp(step.started_at), finishedIso: toIsoTimestamp(step.finished_at), attemptNum: Number(step.attempt ?? 1) }))
+        .sort((a, b) =>
+          compareTimestamps(a.startedIso, b.startedIso) ||
+          rankOf(a.node_id) - rankOf(b.node_id) ||
+          compareTimestamps(a.finishedIso, b.finishedIso) ||
+          a.attemptNum - b.attemptNum ||
+          (a.node_id < b.node_id ? -1 : a.node_id > b.node_id ? 1 : 0),
+        );
+      const pinData: ObjectValue = {};
+      const seededReadOnlyNodes: string[] = [];
+      const externalizedReadNodes = new Set<string>();
+      const sanitizedReadNodes = new Set<string>();
+      const latestStepByNode = new Map<string, (typeof historicalSteps)[number]>();
+      for (const step of historicalSteps) {
+        const prev = latestStepByNode.get(step.node_id);
+        if (
+          !prev ||
+          step.attemptNum > prev.attemptNum ||
+          (step.attemptNum === prev.attemptNum && compareTimestamps(prev.startedIso, step.startedIso) <= 0)
+        ) {
+          latestStepByNode.set(step.node_id, step);
+        }
+      }
+      const evaluatedPinNodes = new Set<string>();
+      if (!overflowed) {
+        for (const step of historicalSteps) {
+          if (evaluatedPinNodes.has(step.node_id)) continue;
+          evaluatedPinNodes.add(step.node_id);
+          const authoritative = latestStepByNode.get(step.node_id);
+          if (!authoritative) continue;
+          const node = candidateNodes.get(authoritative.node_id);
+          const historicalNode = historicalDefinitionNodes.get(authoritative.node_id);
+          if (!node || !historicalNode || !isPinnableShadowNode(node) || !isPinnableShadowNode(historicalNode)) continue;
+          if (candidateLoopBodyIds.has(authoritative.node_id) || historicalLoopBodyIds.has(authoritative.node_id)) continue;
+          if (authoritative.output_externalized === true || containsBlobRef(authoritative.output_json)) {
+            externalizedReadNodes.add(authoritative.node_id);
+            continue;
+          }
+          if (authoritative.status !== 'succeeded' || authoritative.output_truncated === true || authoritative.output_json === null || authoritative.output_json === undefined) continue;
+          if (!readTargetsEquivalent(historicalNode, node)) continue;
+          if (!shadowReadInputsUnchanged(historicalNode, node, historicalDefinition, candidate)) continue;
+          if (typeof authoritative.output_sha256 !== 'string' || authoritative.output_sha256.trim().length === 0) continue;
+          if (!workerOutputDigestMatches(authoritative.output_json, authoritative.output_sha256)) {
+            sanitizedReadNodes.add(authoritative.node_id);
+            continue;
+          }
+          if (scanRawSecrets(authoritative.output_json).length > 0 || hasMintedFlowsCredential(authoritative.output_json)) continue;
+          pinData[authoritative.node_id] = authoritative.output_json;
+          if (isReadOnlyShadowNode(node) && !seededReadOnlyNodes.includes(authoritative.node_id)) seededReadOnlyNodes.push(authoritative.node_id);
+        }
+      }
+      const triggerOversized = run.trigger_payload_oversized === true;
+      const nonObjectTrigger = !triggerOversized && run.trigger_payload_json !== undefined && !object(run.trigger_payload_json);
+      const rawTrigger = object(run.trigger_payload_json) ? { ...run.trigger_payload_json } : {};
+      if (replayedHistorical) delete rawTrigger._replayAudit;
+      const triggerHasBlobRef = !triggerOversized && !nonObjectTrigger && containsBlobRef(rawTrigger);
+      let simTrigger: ObjectValue = rawTrigger;
+      const historicalNodes = firstOccurrenceOrder(historicalSteps.filter(step => !historicalLoopBodyIds.has(step.node_id)).map(step => step.node_id));
+      let simulated: Awaited<ReturnType<typeof simulateFlowDryRun>>;
+      const nonTerminalHistorical = !TERMINAL_RUN_STATUSES.has(run.status);
+      const historicalTrigger = object(historicalDefinition) && object(historicalDefinition.trigger) ? historicalDefinition.trigger : null;
+      const scheduledInvocationHistorical =
+        typeof run.workflow_id === 'string' && run.workflow_id.startsWith('sched:');
+      const historicalTriggerType = ((): string | null => {
+        if (scheduledInvocationHistorical) return 'schedule';
+        if (historicalTrigger && typeof historicalTrigger.type === 'string') {
+          return historicalTrigger.type;
+        }
+        if (typeof rawTrigger.trigger === 'string') return rawTrigger.trigger;
+        if (typeof rawTrigger.event_name === 'string') return 'connections_event';
+        if (typeof rawTrigger.provider === 'string' && typeof rawTrigger.eventType === 'string') return 'webhook';
+        if (rawTrigger.type === 'schedule') return 'schedule';
+        return null;
+      })();
+      const childTriggerSanitized =
+        run.is_child_subflow === true ||
+        (historicalTrigger !== null && historicalTrigger.type === 'subflow');
+      const candidateTrigger = object(candidate) && object(candidate.trigger) ? candidate.trigger : null;
+      const candidateTriggerType = candidateTrigger && typeof candidateTrigger.type === 'string' ? candidateTrigger.type : null;
+      let candidateMcpOutputSchema: JsonSchema | undefined;
+      let triggerFilteredOut = false;
+      let webhookEventTypeUnavailable = false;
+      let webhookBatchItemsUnavailable = false;
+      let hubspotBatchIncomplete = false;
+      let webhookEnvelopeChanged = false;
+      let pollSourceChangedOrUnavailable = false;
+      let pollFilterInputUnavailable = false;
+      let authModeChangedUnverifiable = false;
+      const hubspotEntryEventType = (entry: unknown): string | null => {
+        if (!object(entry)) return null;
+        if (typeof entry.subscriptionType === 'string' && entry.subscriptionType.trim().length > 0) return entry.subscriptionType.trim();
+        if (typeof entry.eventType === 'string' && entry.eventType.trim().length > 0) return entry.eventType.trim();
+        return null;
+      };
+      const errorHandlerHistorical = run.is_error_handler === true;
+      if (
+        scheduledInvocationHistorical &&
+        !errorHandlerHistorical &&
+        !replayedHistorical &&
+        !nonTerminalHistorical &&
+        !triggerOversized &&
+        !nonObjectTrigger &&
+        !childTriggerSanitized &&
+        !triggerHasBlobRef &&
+        candidateTriggerType === 'poll'
+      ) {
+        triggerFilteredOut = true;
+      } else if (
+        triggerHasBlobRef &&
+        !errorHandlerHistorical &&
+        !replayedHistorical &&
+        !nonTerminalHistorical &&
+        !childTriggerSanitized &&
+        candidateTrigger &&
+        candidateTriggerType !== null
+      ) {
+        if (candidateTriggerType === 'webhook' && candidateTrigger.provider === 'hubspot') {
+          webhookBatchItemsUnavailable = true;
+        } else if (candidateTriggerType === 'poll') {
+          pollSourceChangedOrUnavailable = true;
+        }
+      } else if (
+        !scheduledInvocationHistorical &&
+        !errorHandlerHistorical &&
+        !replayedHistorical &&
+        !nonTerminalHistorical &&
+        !triggerOversized &&
+        !nonObjectTrigger &&
+        !childTriggerSanitized &&
+        !triggerHasBlobRef &&
+        candidateTrigger &&
+        candidateTriggerType !== null
+      ) {
+        if (historicalTriggerType !== null && candidateTriggerType !== historicalTriggerType) {
+          triggerFilteredOut = true;
+        } else if (
+          candidateTriggerType === 'connections_event' &&
+          typeof candidateTrigger.eventName === 'string' &&
+          rawTrigger.event_name !== candidateTrigger.eventName
+        ) {
+          triggerFilteredOut = true;
+        } else if (candidateTriggerType === 'form') {
+          const histAuthMode =
+            historicalTrigger && typeof historicalTrigger.authMode === 'string'
+              ? historicalTrigger.authMode
+              : 'public_signed';
+          const candAuthMode =
+            typeof candidateTrigger.authMode === 'string' ? candidateTrigger.authMode : 'public_signed';
+          if (histAuthMode !== 'authenticated' && candAuthMode === 'authenticated') {
+            authModeChangedUnverifiable = true;
+          } else {
+            if (histAuthMode === 'authenticated' && candAuthMode !== 'authenticated') {
+              const { actor: _removedActor, ...withoutActor } = simTrigger;
+              simTrigger = withoutActor;
+            }
+            if (!object(rawTrigger.fields)) {
+              triggerFilteredOut = true;
+            } else {
+              const checked = validateFormSubmission(candidateTrigger, rawTrigger.fields);
+              if (!checked.ok) triggerFilteredOut = true;
+            }
+          }
+        } else if (candidateTriggerType === 'chat') {
+          const histAuthMode =
+            historicalTrigger && typeof historicalTrigger.authMode === 'string'
+              ? historicalTrigger.authMode
+              : 'public_signed';
+          const candAuthMode =
+            typeof candidateTrigger.authMode === 'string' ? candidateTrigger.authMode : 'public_signed';
+          if (histAuthMode !== 'authenticated' && candAuthMode === 'authenticated') {
+            authModeChangedUnverifiable = true;
+          } else {
+            if (histAuthMode === 'authenticated' && candAuthMode !== 'authenticated') {
+              const { actor: _removedActor, ...withoutActor } = simTrigger;
+              simTrigger = withoutActor;
+            }
+            const maxBytes =
+              typeof candidateTrigger.maxMessageBytes === 'number' && Number.isSafeInteger(candidateTrigger.maxMessageBytes)
+                ? candidateTrigger.maxMessageBytes
+                : DEFAULT_CHAT_MAX_MESSAGE_BYTES;
+            if (
+              typeof rawTrigger.message !== 'string' ||
+              !rawTrigger.message.trim() ||
+              Buffer.byteLength(rawTrigger.message, 'utf8') > maxBytes
+            ) {
+              triggerFilteredOut = true;
+            }
+          }
+        } else if (candidateTriggerType === 'mcp_tool') {
+          try {
+            const mcpDescriptor = flowToMcpToolDescriptor({
+              flow: candidate as FlowDefinition,
+              published: true,
+              enabled: true,
+            });
+            candidateMcpOutputSchema = mcpDescriptor.outputSchema;
+            const mcpArgs = object(rawTrigger.arguments) ? rawTrigger.arguments : {};
+            if (
+              (typeof rawTrigger.toolName === 'string' && rawTrigger.toolName !== mcpDescriptor.name) ||
+              !matchesJsonSchema(mcpArgs, mcpDescriptor.inputSchema)
+            ) {
+              triggerFilteredOut = true;
+            }
+          } catch {
+            triggerFilteredOut = true;
+          }
+        } else if (candidateTriggerType === 'poll') {
+          const histSig = historicalTrigger !== null ? pollSourceSignature(historicalTrigger, historicalDefinition) : null;
+          const candSig = pollSourceSignature(candidateTrigger, candidate);
+          if (
+            Object.keys(rawTrigger).length === 0 ||
+            containsBlobRef(rawTrigger) ||
+            histSig === null ||
+            candSig === null ||
+            histSig !== candSig
+          ) {
+            pollSourceChangedOrUnavailable = true;
+          }
+        } else if (candidateTriggerType === 'webhook') {
+          const historicalExplicitProvider =
+            historicalTrigger !== null
+              ? historicalTrigger.provider !== undefined
+              : typeof rawTrigger.provider === 'string' && typeof rawTrigger.eventType === 'string' && object(rawTrigger.payload);
+          const candidateExplicitProvider = candidateTrigger.provider !== undefined;
+          if (historicalExplicitProvider !== candidateExplicitProvider) {
+            webhookEnvelopeChanged = true;
+          } else if (
+            typeof candidateTrigger.provider === 'string' &&
+            typeof rawTrigger.provider === 'string' &&
+            rawTrigger.provider !== candidateTrigger.provider
+          ) {
+            triggerFilteredOut = true;
+          } else {
+            const candidateEventTypes = Array.isArray(candidateTrigger.eventTypes)
+              ? candidateTrigger.eventTypes.filter((item): item is string => typeof item === 'string')
+              : [];
+            const historicalEventTypes =
+              historicalTrigger && Array.isArray(historicalTrigger.eventTypes)
+                ? historicalTrigger.eventTypes.filter((item): item is string => typeof item === 'string')
+                : [];
+            const isHubspotWebhook = candidateTrigger.provider === 'hubspot';
+            if (isHubspotWebhook) {
+              const historicalFilterNarrower =
+                historicalEventTypes.length > 0 &&
+                (candidateEventTypes.length === 0 || candidateEventTypes.some(eventType => !historicalEventTypes.includes(eventType)));
+              if (historicalFilterNarrower) hubspotBatchIncomplete = true;
+              const envelopePayload = object(rawTrigger.payload) ? rawTrigger.payload : null;
+              const envelopeItems = envelopePayload ? envelopePayload.items : undefined;
+              const directItems = !envelopePayload ? rawTrigger.items : undefined;
+              const batchItems = Array.isArray(envelopeItems) ? envelopeItems : Array.isArray(directItems) ? directItems : null;
+              const payloadBlobRef =
+                (envelopePayload !== null && containsBlobRef(envelopePayload)) ||
+                (envelopePayload === null && directItems !== undefined && containsBlobRef(directItems));
+              if (candidateEventTypes.length > 0) {
+                if (payloadBlobRef) {
+                  webhookBatchItemsUnavailable = true;
+                } else if (batchItems !== null) {
+                  const matchedItems = batchItems.filter(entry => {
+                    const entryType = hubspotEntryEventType(entry);
+                    return entryType !== null && candidateEventTypes.includes(entryType);
+                  });
+                  if (matchedItems.length > 0) {
+                    const firstMatchedType = hubspotEntryEventType(matchedItems[0]);
+                    simTrigger = envelopePayload
+                      ? {
+                          ...rawTrigger,
+                          ...(firstMatchedType ? { eventType: firstMatchedType } : {}),
+                          payload: { ...envelopePayload, items: matchedItems },
+                        }
+                      : {
+                          ...rawTrigger,
+                          ...(firstMatchedType ? { eventType: firstMatchedType } : {}),
+                          items: matchedItems,
+                        };
+                  } else if (historicalFilterNarrower) {
+                    webhookBatchItemsUnavailable = true;
+                  } else {
+                    triggerFilteredOut = true;
+                  }
+                } else {
+                  const singleEventType = envelopePayload
+                    ? hubspotEntryEventType(envelopePayload)
+                    : hubspotEntryEventType(rawTrigger);
+                  if (singleEventType === null) {
+                    webhookBatchItemsUnavailable = true;
+                  } else if (!candidateEventTypes.includes(singleEventType)) {
+                    if (historicalFilterNarrower) webhookBatchItemsUnavailable = true;
+                    else triggerFilteredOut = true;
+                  }
+                }
+              } else if (payloadBlobRef) {
+                webhookBatchItemsUnavailable = true;
+              }
+            } else if (candidateEventTypes.length > 0) {
+              let webhookEventType: string | null;
+              if (candidateTrigger.provider === undefined) {
+                const rawImplicitEvent = rawTrigger.type ?? rawTrigger.event_name;
+                const cleanedImplicit =
+                  typeof rawImplicitEvent === 'string' &&
+                  rawImplicitEvent.trim().length > 0 &&
+                  rawImplicitEvent.trim().length <= 128
+                    ? rawImplicitEvent.trim()
+                    : null;
+                webhookEventType = cleanedImplicit ?? 'webhook';
+              } else {
+                webhookEventType =
+                  typeof rawTrigger.eventType === 'string' && rawTrigger.eventType.trim().length > 0
+                    ? rawTrigger.eventType.trim()
+                    : null;
+              }
+              if (webhookEventType === null) {
+                webhookEventTypeUnavailable = true;
+              } else if (!candidateEventTypes.includes(webhookEventType)) {
+                triggerFilteredOut = true;
+              }
+            }
+          }
+        }
+        if (
+          !triggerFilteredOut &&
+          !authModeChangedUnverifiable &&
+          !webhookEventTypeUnavailable &&
+          !webhookBatchItemsUnavailable &&
+          !webhookEnvelopeChanged &&
+          !pollSourceChangedOrUnavailable &&
+          SHADOW_FILTERED_TRIGGER_TYPES.has(candidateTriggerType) &&
+          candidateTrigger.filter !== undefined
+        ) {
+          if (candidateTriggerType === 'poll' && pollFilterMayBeSanitized(candidateTrigger.filter, simTrigger)) {
+            pollFilterInputUnavailable = true;
+          } else {
+            try {
+              triggerFilteredOut = !evaluateFilter(candidateTrigger.filter, simTrigger);
+            } catch {
+              triggerFilteredOut = true;
+            }
+          }
+        }
+      }
+      const simulationSkipped =
+        replayedHistorical ||
+        nonTerminalHistorical ||
+        triggerOversized ||
+        nonObjectTrigger ||
+        triggerHasBlobRef ||
+        childTriggerSanitized ||
+        authModeChangedUnverifiable ||
+        webhookEventTypeUnavailable ||
+        webhookBatchItemsUnavailable ||
+        webhookEnvelopeChanged ||
+        pollFilterInputUnavailable;
+      if (nonTerminalHistorical) inconclusiveReasons.push('NON_TERMINAL_HISTORICAL_RUN');
+      if (triggerOversized) inconclusiveReasons.push('TRIGGER_PAYLOAD_TOO_LARGE');
+      if (nonObjectTrigger) inconclusiveReasons.push('NON_OBJECT_TRIGGER_NOT_SIMULATED');
+      if (triggerHasBlobRef) inconclusiveReasons.push('BLOB_REF_NOT_HYDRATED');
+      if (childTriggerSanitized) inconclusiveReasons.push('CHILD_TRIGGER_INPUT_SANITIZED');
+      if (authModeChangedUnverifiable) inconclusiveReasons.push('AUTH_MODE_CHANGED_UNVERIFIABLE');
+      if (webhookEventTypeUnavailable) inconclusiveReasons.push('WEBHOOK_EVENT_TYPE_UNAVAILABLE');
+      if (webhookBatchItemsUnavailable || hubspotBatchIncomplete) inconclusiveReasons.push('WEBHOOK_BATCH_ITEMS_UNAVAILABLE');
+      if (webhookEnvelopeChanged) inconclusiveReasons.push('WEBHOOK_ENVELOPE_CHANGED');
+      if (pollSourceChangedOrUnavailable) inconclusiveReasons.push('POLL_SOURCE_CHANGED_OR_UNAVAILABLE');
+      if (pollFilterInputUnavailable) inconclusiveReasons.push('POLL_FILTER_INPUT_UNAVAILABLE');
+      if (run.output_validation_failed === true) inconclusiveReasons.push('SYNC_OUTPUT_VALIDATION_NOT_SIMULATED');
+      if (simulationSkipped || triggerFilteredOut) {
+        simulated = { ok: true, dryRun: true, executedExternalWrites: 0, executedReadOnlyHooks: 0, finalStatus: 'succeeded', steps: [] };
+      } else {
+        try {
+          simulated = await simulateFlowDryRun(simulationCandidate, {
+            triggerPayload: simTrigger,
+            pinData,
+            strictKernelExpr: true,
+            maxSteps: 2_000,
+            maxStepOutputBytes: WORKER_OUTPUT_EXTERNALIZE_MAX_BYTES,
+            maxTotalOutputBytes: SHADOW_SIM_TOTAL_OUTPUT_MAX_BYTES,
+            ...(simulationValidator ? { validator: simulationValidator } : {}),
+          });
+        } catch {
+          simulated = { ok: false, dryRun: true, executedExternalWrites: 0, executedReadOnlyHooks: 0, finalStatus: 'failed', steps: [], error: 'SIMULATION_ERROR' };
+        }
+      }
+      let outputBudgetExceeded = false;
+      if (!simulationSkipped && !triggerFilteredOut) {
+        const externalizedSimNodes = new Set<string>();
+        if (
+          typeof simulated.error === 'string' &&
+          (simulated.error.startsWith('SIMULATION_STEP_OUTPUT_TOO_LARGE:') ||
+            simulated.error.startsWith('SIMULATION_TOTAL_OUTPUT_TOO_LARGE:'))
+        ) {
+          outputBudgetExceeded = true;
+          const offendingNode = simulated.error.slice(simulated.error.indexOf(':') + 1);
+          if (offendingNode.length > 0) {
+            externalizedSimNodes.add(offendingNode);
+            inconclusiveReasons.push(`OUTPUT_EXTERNALIZATION_NOT_SIMULATED:${offendingNode}`);
+          }
+        }
+        for (const step of simulated.steps) {
+          if (step.output === undefined || step.output === null || externalizedSimNodes.has(step.nodeId)) continue;
+          let serialized: string | undefined;
+          try {
+            serialized = JSON.stringify(step.output);
+          } catch {
+            serialized = undefined;
+          }
+          if (typeof serialized === 'string' && Buffer.byteLength(serialized, 'utf8') > WORKER_OUTPUT_EXTERNALIZE_MAX_BYTES) {
+            externalizedSimNodes.add(step.nodeId);
+            inconclusiveReasons.push(`OUTPUT_EXTERNALIZATION_NOT_SIMULATED:${step.nodeId}`);
+          }
+        }
+      }
+      if (simulated.executedExternalWrites !== 0 || simulated.executedReadOnlyHooks !== 0) zeroExternalWritesVerified = false;
+      const unverifiedReads = firstOccurrenceOrder(
+        simulated.steps
+          .filter(step => {
+            const node = candidateExecutableNodes.get(step.nodeId);
+            return node !== undefined && isReadOnlyShadowNode(node) && !step.usedPinData;
+          })
+          .map(step => step.nodeId),
+      );
+      for (const nodeId of unverifiedReads) {
+        inconclusiveReasons.push(`UNVERIFIED_READ:${nodeId}`);
+        if (externalizedReadNodes.has(nodeId)) inconclusiveReasons.push(`EXTERNALIZED_READ_OUTPUT:${nodeId}`);
+        if (sanitizedReadNodes.has(nodeId)) inconclusiveReasons.push(`SANITIZED_READ_OUTPUT:${nodeId}`);
+      }
+      const unverifiedScopedDedupes = firstOccurrenceOrder(
+        simulated.steps
+          .filter(step => {
+            const node = candidateExecutableNodes.get(step.nodeId);
+            return node !== undefined && isScopedDedupeNode(node) && !step.usedPinData;
+          })
+          .map(step => step.nodeId),
+      );
+      for (const nodeId of unverifiedScopedDedupes) {
+        inconclusiveReasons.push(`PERSISTENT_DEDUPE_NOT_SIMULATED:${nodeId}`);
+        if (externalizedReadNodes.has(nodeId)) inconclusiveReasons.push(`EXTERNALIZED_READ_OUTPUT:${nodeId}`);
+        if (sanitizedReadNodes.has(nodeId)) inconclusiveReasons.push(`SANITIZED_READ_OUTPUT:${nodeId}`);
+      }
+      const candidateRoute = firstOccurrenceOrder(simulated.steps.filter(step => !candidateLoopBodyIds.has(step.nodeId)).map(step => step.nodeId));
+      const historicalSet = new Set(historicalNodes);
+      const candidateSet = new Set(candidateRoute);
+      let divergedAtNodeId: string | null = null;
+      for (let i = 0; i < Math.max(historicalNodes.length, candidateRoute.length); i++) {
+        if (historicalNodes[i] !== candidateRoute[i]) {
+          divergedAtNodeId = candidateRoute[i] ?? historicalNodes[i] ?? null;
+          break;
+        }
+      }
+      type PredictedSideEffect = {
+        nodeId: string;
+        nodeType: string;
+        tool?: string;
+        subflowNodeId?: string;
+        sideEffects: string;
+        wouldExecuteWrite: true;
+        executed: false;
+        count: number;
+        staticEstimate?: true;
+        potential?: true;
+      };
+      const predictedByKey = new Map<string, PredictedSideEffect>();
+      const addPredicted = (key: string, entry: Omit<PredictedSideEffect, 'count' | 'wouldExecuteWrite' | 'executed'>): void => {
+        const existing = predictedByKey.get(key);
+        if (existing) existing.count += 1;
+        else predictedByKey.set(key, { ...entry, wouldExecuteWrite: true, executed: false, count: 1 });
+      };
+      const describeWrite = (node: ObjectValue, subflowNodeId?: string, scopedId?: string): Omit<PredictedSideEffect, 'count' | 'wouldExecuteWrite' | 'executed'> => {
+        const tool =
+          typeof node.tool === 'string'
+            ? node.tool
+            : typeof node.governedTool === 'string'
+              ? node.governedTool
+              : node.type === 'approval'
+                ? 'ledger.propose_action'
+                : undefined;
+        return {
+          nodeId: scopedId ?? String(node.id),
+          nodeType: String(node.type),
+          ...(tool ? { tool } : {}),
+          ...(subflowNodeId ? { subflowNodeId } : {}),
+          sideEffects: shadowSideEffectOf(node) ?? 'non_idempotent',
+        };
+      };
+      const subflowReasons = new Set<string>();
+      const parallelReasons = new Set<string>();
+      const subflowBudget = newShadowSubflowBudget();
+      const visitedParallelIds: string[] = [];
+      const simulatedSubflowIds = new Set<string>();
+      for (const step of simulated.steps) {
+        const node = candidateExecutableNodes.get(step.nodeId);
+        if (!node) continue;
+        if (node.type === 'parallel') {
+          if (!visitedParallelIds.includes(step.nodeId)) visitedParallelIds.push(step.nodeId);
+          continue;
+        }
+        if (node.type === 'subflow') {
+          if (step.status === 'failed' && step.skippedWrite !== true) continue;
+          simulatedSubflowIds.add(step.nodeId);
+          subflowReasons.add(`SUBFLOW_NOT_SIMULATED:${step.nodeId}`);
+          const inspected = inspectShadowSubflow(node, resolvedSubflows, 0, [], subflowBudget);
+          for (const inner of inspected.writes) addPredicted(`${step.nodeId}\0${inner.scopedId}`, { ...describeWrite(inner.node, step.nodeId, inner.scopedId), staticEstimate: true, potential: true });
+          if (inspected.unknown) {
+            addPredicted(`${step.nodeId}\0unknown`, { nodeId: step.nodeId, nodeType: 'subflow', sideEffects: 'unknown', staticEstimate: true, potential: true });
+            subflowReasons.add(`UNRESOLVED_SUBFLOW:${step.nodeId}`);
+          }
+          if (subflowBudget.exceeded || subflowLoadBudgetExceeded) subflowReasons.add(`SUBFLOW_EXPANSION_BUDGET_EXCEEDED:${step.nodeId}`);
+          if (inspected.writes.length > 0) subflowReasons.add(`SUBFLOW_SIDE_EFFECTS_ESTIMATED:${step.nodeId}`);
+          continue;
+        }
+        if (shadowSideEffectOf(node) !== null && (step.skippedWrite === true || step.status !== 'failed')) {
+          addPredicted(step.nodeId, describeWrite(node));
+        }
+      }
+      for (const parallelId of visitedParallelIds) {
+        parallelReasons.add(`PARALLEL_BRANCHES_NOT_CONCURRENTLY_SIMULATED:${parallelId}`);
+        const scope = candidateParallelScopes.get(parallelId);
+        const parallelNode = scope?.nodes.get(parallelId) ?? candidateExecutableNodes.get(parallelId);
+        if (!scope || !parallelNode) continue;
+        const mergeId = findParallelMergeId(parallelNode, scope.nodes, scope.edges);
+        const outgoingByNode = new Map<string, string[]>();
+        for (const edge of scope.edges) {
+          if (typeof edge.from !== 'string' || typeof edge.to !== 'string') continue;
+          const list = outgoingByNode.get(edge.from) ?? [];
+          list.push(edge.to);
+          outgoingByNode.set(edge.from, list);
+        }
+        const inspectBranchNode = (branchNode: ObjectValue): void => {
+          if (branchNode.type === 'subflow') {
+            const subId = String(branchNode.id);
+            if (simulatedSubflowIds.has(subId)) return;
+            subflowReasons.add(`SUBFLOW_NOT_SIMULATED:${subId}`);
+            const inspected = inspectShadowSubflow(branchNode, resolvedSubflows, 0, [], subflowBudget);
+            for (const inner of inspected.writes) {
+              const key = `${subId}\0${inner.scopedId}`;
+              if (!predictedByKey.has(key)) addPredicted(key, { ...describeWrite(inner.node, subId, inner.scopedId), staticEstimate: true, potential: true });
+            }
+            if (inspected.unknown) {
+              const key = `${subId}\0unknown`;
+              if (!predictedByKey.has(key)) addPredicted(key, { nodeId: subId, nodeType: 'subflow', sideEffects: 'unknown', staticEstimate: true, potential: true });
+              subflowReasons.add(`UNRESOLVED_SUBFLOW:${subId}`);
+            }
+            if (subflowBudget.exceeded || subflowLoadBudgetExceeded) subflowReasons.add(`SUBFLOW_EXPANSION_BUDGET_EXCEEDED:${subId}`);
+            if (inspected.writes.length > 0) subflowReasons.add(`SUBFLOW_SIDE_EFFECTS_ESTIMATED:${subId}`);
+            return;
+          }
+          if (shadowSideEffectOf(branchNode) !== null) {
+            const key = String(branchNode.id);
+            if (!predictedByKey.has(key)) {
+              if (++subflowBudget.emittedWrites > subflowBudget.maxWrites) {
+                subflowBudget.exceeded = true;
+                return;
+              }
+              addPredicted(key, { ...describeWrite(branchNode), staticEstimate: true, potential: true });
+            }
+          }
+        };
+        const branchStarts = parallelBranchEdgesOf(parallelNode, scope.edges).map(edge => edge.to as string);
+        const seenBranchNodes = new Set<string>([parallelId]);
+        const queue = [...branchStarts];
+        while (queue.length > 0 && !subflowBudget.exceeded) {
+          const currentId = queue.shift()!;
+          if (currentId === mergeId || seenBranchNodes.has(currentId)) continue;
+          seenBranchNodes.add(currentId);
+          const currentNode = scope.nodes.get(currentId);
+          if (!currentNode) continue;
+          if (++subflowBudget.visitedNodes > subflowBudget.maxNodes) {
+            subflowBudget.exceeded = true;
+            break;
+          }
+          inspectBranchNode(currentNode);
+          if (subflowBudget.exceeded) break;
+          if (currentNode.type === 'for_each') {
+            const inlineBody = Array.isArray(currentNode.body)
+              ? currentNode.body
+              : object(currentNode.body) && Array.isArray(currentNode.body.nodes)
+                ? currentNode.body.nodes
+                : null;
+            if (inlineBody) {
+              for (const { node: innerNode } of collectScopedFlowNodes({ nodes: inlineBody })) {
+                if (++subflowBudget.visitedNodes > subflowBudget.maxNodes) {
+                  subflowBudget.exceeded = true;
+                  break;
+                }
+                inspectBranchNode(innerNode);
+                if (subflowBudget.exceeded) break;
+              }
+            }
+          }
+          for (const nextId of outgoingByNode.get(currentId) ?? []) {
+            if (nextId !== mergeId && !seenBranchNodes.has(nextId)) queue.push(nextId);
+          }
+        }
+        if (subflowBudget.exceeded) {
+          parallelReasons.add(`PARALLEL_EXPANSION_BUDGET_EXCEEDED:${parallelId}`);
+          const unknownKey = `${parallelId}\0unknown`;
+          if (!predictedByKey.has(unknownKey)) {
+            addPredicted(unknownKey, { nodeId: parallelId, nodeType: 'parallel', sideEffects: 'unknown', staticEstimate: true, potential: true });
+          }
+        }
+      }
+      for (const reason of subflowReasons) inconclusiveReasons.push(reason);
+      for (const reason of parallelReasons) inconclusiveReasons.push(reason);
+      const predictedSideEffects = [...predictedByKey.values()];
+      const historicalFailedNodeIds = new Set(
+        historicalSteps.filter(step => step.status === 'failed' || step.status === 'timed_out' || step.status === 'error').map(step => step.node_id),
+      );
+      const predictedNodeIds = new Set(predictedSideEffects.flatMap(entry => [entry.nodeId, ...(entry.subflowNodeId ? [entry.subflowNodeId] : [])]));
+      const failedAtSkippedSideEffect = simulated.steps.some(step => {
+        if (!historicalFailedNodeIds.has(step.nodeId)) return false;
+        const node = candidateExecutableNodes.get(step.nodeId);
+        return step.skippedWrite === true || predictedNodeIds.has(step.nodeId) || node?.type === 'approval' || node?.type === 'subflow';
+      });
+      if (failedAtSkippedSideEffect) inconclusiveReasons.push('HISTORICAL_FAILURE_AT_SKIPPED_SIDE_EFFECT');
+      const historicalFailed = SHADOW_REPLAY_FAILED_STATUSES.has(run.status);
+      const SYNTHETIC_RESULT_NODE_TYPES = new Set(['approval', 'agent', 'agent_loop', 'cli', 'code', 'hold_until', 'wait']);
+      simulated.steps.forEach((step, index) => {
+        if (step.usedPinData) return;
+        const node = candidateExecutableNodes.get(step.nodeId);
+        if (!node || node.type === 'subflow' || isReadOnlyShadowNode(node)) return;
+        const synthetic = step.skippedWrite === true || SYNTHETIC_RESULT_NODE_TYPES.has(String(node.type));
+        if (!synthetic) return;
+        const hasDownstream = index < simulated.steps.length - 1;
+        const hasConfiguredOutgoing = candidateOutgoingEdgeNodeIds.has(step.nodeId);
+        const historicalIdx = historicalNodes.indexOf(step.nodeId);
+        const hasHistoricalDownstream = historicalIdx >= 0 && historicalIdx < historicalNodes.length - 1;
+        if (hasDownstream || historicalFailed || hasConfiguredOutgoing || hasHistoricalDownstream) {
+          inconclusiveReasons.push(`SIMULATED_EXTERNAL_RESULT:${step.nodeId}`);
+        }
+      });
+      const stepLimitExceeded =
+        !simulationSkipped &&
+        !triggerFilteredOut &&
+        (simulated.error === SIMULATION_STEP_LIMIT_MESSAGE || simulated.steps.some(step => step.status === 'failed' && step.error === SIMULATION_STEP_LIMIT_MESSAGE));
+      if (stepLimitExceeded) inconclusiveReasons.push('SIMULATION_STEP_LIMIT_EXCEEDED');
+      const preExecutionFailure = run.status === 'start_failed' || (run.status === 'timed_out' && (String(run.run_id ?? '').startsWith('pending:') || historicalSteps.length === 0));
+      if (preExecutionFailure) inconclusiveReasons.push('PRE_EXECUTION_FAILURE');
+      if (run.status === 'timed_out') inconclusiveReasons.push('EXECUTION_TIMEOUT_NOT_SIMULATED');
+      if (run.status === 'cancelled') inconclusiveReasons.push('CANCELLATION_NOT_SIMULATED');
+      if (historicalFailed && historicalSteps.length === 0) inconclusiveReasons.push('MISSING_HISTORICAL_STEPS');
+      const hasLatestFailedStep = [...latestStepByNode.values()].some(
+        step => step.status === 'failed' || step.status === 'timed_out' || step.status === 'error',
+      );
+      if (
+        run.status === 'failed' &&
+        historicalSteps.length > 0 &&
+        !hasLatestFailedStep &&
+        run.output_validation_failed !== true
+      ) {
+        inconclusiveReasons.push('UNATTRIBUTED_HISTORICAL_FAILURE');
+      }
+      const blockedExternalWrites = predictedSideEffects.reduce((sum, entry) => sum + entry.count, 0);
+      const failedSteps = simulated.steps.filter(step => step.status === 'failed');
+      const candidateErrors = failedSteps.length > 0
+        ? failedSteps.map(step => ({ nodeId: step.nodeId, code: safeShadowCode(step.error) }))
+        : simulated.error ? [{ nodeId: null, code: safeShadowCode(simulated.error) }] : [];
+      let candidateFailed = !simulationSkipped && !triggerFilteredOut && !stepLimitExceeded && !outputBudgetExceeded && simulated.finalStatus === 'failed';
+      const routeSkipped = simulationSkipped || triggerFilteredOut;
+      let inconclusive = inconclusiveReasons.length > 0;
+      let mcpOutputRejected = false;
+      if (!routeSkipped && !candidateFailed && !inconclusive && candidateMcpOutputSchema !== undefined) {
+        const mcpMode = run.mcp_execution_mode === 'sync' || run.mcp_execution_mode === 'async' ? run.mcp_execution_mode : null;
+        if (mcpMode === 'sync') {
+          const lastStep = simulated.steps.length > 0 ? simulated.steps[simulated.steps.length - 1] : undefined;
+          const lastNode = lastStep ? candidateExecutableNodes.get(lastStep.nodeId) : undefined;
+          const lastStepSynthetic =
+            lastStep !== undefined &&
+            !lastStep.usedPinData &&
+            (lastStep.skippedWrite === true ||
+              (lastNode !== undefined &&
+                (lastNode.type === 'subflow' ||
+                  SYNTHETIC_RESULT_NODE_TYPES.has(String(lastNode.type)) ||
+                  shadowSideEffectOf(lastNode) !== null)));
+          if (lastStepSynthetic) {
+            inconclusiveReasons.push('SYNTHETIC_OUTPUT_NOT_VALIDATED');
+            inconclusive = true;
+          } else {
+            const rawFinalOutput = lastStep ? (lastStep.output ?? null) : null;
+            const sanitizedFinalOutput = sanitizeWorkerOutput(rawFinalOutput);
+            if (
+              scanRawSecrets(sanitizedFinalOutput).length > 0 ||
+              hasMintedFlowsCredential(sanitizedFinalOutput) ||
+              !matchesJsonSchema(sanitizedFinalOutput, candidateMcpOutputSchema)
+            ) {
+              mcpOutputRejected = true;
+              candidateFailed = true;
+            }
+          }
+        } else if (mcpMode === null) {
+          inconclusiveReasons.push('MCP_EXECUTION_MODE_UNKNOWN');
+          inconclusive = true;
+        }
+      }
+      if (!routeSkipped) {
+        const skippedHttpWriteNodes = firstOccurrenceOrder(
+          simulated.steps
+            .filter(step => {
+              const node = candidateExecutableNodes.get(step.nodeId);
+              return step.skippedWrite === true && !step.usedPinData && node?.type === 'http_request' && !isReadOnlyShadowNode(node);
+            })
+            .map(step => step.nodeId),
+        );
+        for (const nodeId of skippedHttpWriteNodes) {
+          inconclusiveReasons.push(`HTTP_REQUEST_PREFLIGHT_NOT_SIMULATED:${nodeId}`);
+        }
+        const skippedConnectWriteNodes = firstOccurrenceOrder(
+          simulated.steps
+            .filter(step => {
+              const node = candidateExecutableNodes.get(step.nodeId);
+              return (
+                step.skippedWrite === true &&
+                !step.usedPinData &&
+                node !== undefined &&
+                (node.type === 'connect_tool' || node.type === 'cli' || node.type === 'agent') &&
+                !isReadOnlyShadowNode(node)
+              );
+            })
+            .map(step => step.nodeId),
+        );
+        for (const nodeId of skippedConnectWriteNodes) {
+          inconclusiveReasons.push(`CONNECT_WRITE_PREFLIGHT_NOT_SIMULATED:${nodeId}`);
+        }
+        if (skippedHttpWriteNodes.length > 0 || skippedConnectWriteNodes.length > 0) inconclusive = true;
+      }
+      const effectiveCandidateErrors = mcpOutputRejected
+        ? [{ nodeId: null, code: 'output_rejected' }]
+        : candidateErrors;
+      const effectiveCandidateStatus = triggerFilteredOut
+        ? 'filtered_out'
+        : simulationSkipped
+          ? 'skipped'
+          : mcpOutputRejected
+            ? 'failed'
+            : simulated.finalStatus;
+      results.push({
+        runId: run.id,
+        workflowId: run.workflow_id,
+        historicalVersionId: run.flow_version_id,
+        startedAt: toIsoTimestamp(run.started_at),
+        seededReadOnlyNodes,
+        incompleteHistory,
+        inconclusive,
+        inconclusiveReasons,
+        triggerFilteredOut,
+        branchRouteDiff: triggerFilteredOut
+          ? {
+              historicalNodes,
+              candidateNodes: [],
+              addedNodes: [],
+              removedNodes: historicalNodes,
+              divergedAtNodeId: historicalNodes[0] ?? null,
+              routesMatch: historicalNodes.length === 0,
+            }
+          : {
+              historicalNodes,
+              candidateNodes: simulationSkipped ? [] : candidateRoute,
+              addedNodes: simulationSkipped ? [] : candidateRoute.filter(id => !historicalSet.has(id)),
+              removedNodes: simulationSkipped ? [] : historicalNodes.filter(id => !candidateSet.has(id)),
+              divergedAtNodeId: simulationSkipped ? null : divergedAtNodeId,
+              routesMatch: simulationSkipped ? null : divergedAtNodeId === null,
+            },
+        statusDiff: {
+          historicalStatus: run.status,
+          candidateStatus: effectiveCandidateStatus,
+          newError: !routeSkipped && candidateFailed && !historicalFailed && !inconclusive,
+          resolvedError: !routeSkipped && historicalFailed && !candidateFailed && !inconclusive,
+          candidateErrors: routeSkipped ? [] : effectiveCandidateErrors,
+        },
+        predictedSideEffects,
+        blockedExternalWrites,
+        executedExternalWrites: 0,
+      });
+    }
+    if (!zeroExternalWritesVerified) return { kind: 'unsafe' as const };
+    const summary = {
+      totalReplayed: results.length,
+      matchingRoutes: results.filter(r => (r.branchRouteDiff as { routesMatch: boolean | null }).routesMatch === true).length,
+      divergedRoutes: results.filter(r => (r.branchRouteDiff as { routesMatch: boolean | null }).routesMatch === false).length,
+      newErrors: results.filter(r => (r.statusDiff as { newError: boolean }).newError).length,
+      resolvedErrors: results.filter(r => (r.statusDiff as { resolvedError: boolean }).resolvedError).length,
+      inconclusiveRuns: results.filter(r => r.inconclusive === true).length,
+      totalBlockedExternalWrites: results.reduce((sum, r) => sum + Number(r.blockedExternalWrites), 0),
+    };
+    const response = {
+      ok: true,
+      flowSlug: loaded.flowSlug,
+      candidateDefinitionSha256,
+      candidateSource: request.definition ? 'draft' : request.versionId ? 'version' : 'latest',
+      ...(loaded.candidateVersionId ? { candidateVersionId: loaded.candidateVersionId } : {}),
+      zeroExternalWritesVerified: true as const,
+      summary,
+      results,
+    };
+    if (scanRawSecrets(response).length > 0 || hasMintedFlowsCredential(response)) return { kind: 'unsafe' as const };
+    await withOrgTx(deps.pool, identity.orgId, client =>
+      recordAuditEvent(client, {
+        orgId: identity.orgId,
+        actorId: identity.actorId,
+        actorRole: identity.orgRole ?? 'editor',
+        action: 'flow.shadow_replayed',
+        resourceType: 'flow',
+        resourceId: loaded.flowSlug,
+        summary: `Shadow replayed ${summary.totalReplayed} runs of ${loaded.flowSlug}`,
+        metadata: {
+          candidate_definition_sha256: candidateDefinitionSha256,
+          candidate_source: response.candidateSource,
+          ...(loaded.candidateVersionId ? { candidate_version_id: loaded.candidateVersionId } : {}),
+          run_ids: results.map(r => r.runId),
+          total_replayed: summary.totalReplayed,
+          diverged_routes: summary.divergedRoutes,
+          new_errors: summary.newErrors,
+          resolved_errors: summary.resolvedErrors,
+          inconclusive_runs: summary.inconclusiveRuns,
+          blocked_external_writes: summary.totalBlockedExternalWrites,
+          zero_external_writes_verified: true,
+        },
+      }),
+    );
+    return { kind: 'ok' as const, response };
+  };
+  app.get('/v1/runs/:runId/bundle', async (c) => {
+    const identity = c.get('identity');
+    const runId = c.req.param('runId');
+    const exported = await exportRunProvenanceBundleForOrg(identity, runId);
+    if (exported.kind === 'forbidden') return c.json({ ok: false, error: 'forbidden' }, 403);
+    if (exported.kind === 'missing') return c.json({ ok: false, error: 'not_found' }, 404);
+    if (exported.kind === 'embedded_child') return c.json({ ok: false, error: 'embedded_child_run_unsupported' }, 409);
+    if (exported.kind === 'too_large') return c.json({ ok: false, error: 'bundle_too_large' }, 422);
+    if (exported.kind === 'audit_too_large') return c.json({ ok: false, error: 'bundle_audit_metadata_too_large' }, 422);
+    if (exported.kind === 'failed') return c.json({ ok: false, error: 'bundle_verification_failed' }, 500);
+    const safeRunId = exported.bundle.runId.replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 128);
+    return c.json({ ok: true, bundle: exported.bundle }, 200, {
+      'content-disposition': `attachment; filename="run-${safeRunId}.provenance.json"`,
+      'cache-control': 'no-store',
+    });
+  });
+  app.post('/v1/flows/:slug/shadow-replay', async (c) => {
+    const identity = c.get('identity');
+    if (!canAuthor(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
+    const throttled = rateLimit('test_step', identity.orgId);
+    if (throttled) return throttled;
+    const text = await c.req.text();
+    let body: unknown;
+    try { body = text.trim() ? JSON.parse(text) : {}; } catch { return invalid('Invalid JSON'); }
+    const parsed = parseShadowReplayRequest(body);
+    if (!parsed.ok) return c.json({ ok: false, error: parsed.error, ...(parsed.findings ? { findings: parsed.findings } : {}) }, 400);
+    const result = await runShadowReplayForOrg(identity, c.req.param('slug'), parsed.value);
+    if (result.kind === 'forbidden') return c.json({ ok: false, error: 'forbidden' }, 403);
+    if (result.kind === 'invalid') return c.json({ ok: false, error: result.error }, 400);
+    if (result.kind === 'missing') return c.json({ ok: false, error: result.error }, 404);
+    if (result.kind === 'unsafe') return c.json({ ok: false, error: 'shadow_replay_unsafe' }, 500);
+    return c.json(result.response, 200);
+  });
   app.post('/v1/runs/:runId/replay', async (c) => {
     const identity = c.get('identity');
     if (!canWrite(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);

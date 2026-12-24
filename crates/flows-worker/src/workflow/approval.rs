@@ -3,7 +3,9 @@ use std::{
     time::Duration,
 };
 
-use crate::activities::{AgentWarrantPayload, CliRunWarrant as CliApprovedWarrant};
+use crate::activities::{
+    AgentLoopWarrantPayload, AgentWarrantPayload, CliRunWarrant as CliApprovedWarrant,
+};
 use flows_kernel::{
     canonical::canonicalize_json,
     expr::{eval_expr, extract_step_refs, parse_expr},
@@ -11,6 +13,7 @@ use flows_kernel::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use temporalio_sdk::{
     CancellableFuture, TimerOptions, TimerResult, WaitConditionOptions, WorkflowCancellationToken,
@@ -18,7 +21,9 @@ use temporalio_sdk::{
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use super::{FlowRun, FlowRunInput, Output, State, Step, StepResult, template};
+use super::{
+    FlowRun, FlowRunInput, Output, State, Step, StepResult, agent_loop::PendingWarrant, template,
+};
 use crate::{
     activities::{ActionState, FlowActivities, Proposal, ToolCall, Warrant},
     ledger::{WarrantClaims, WarrantReference, warrant_reference},
@@ -48,6 +53,11 @@ pub struct LedgerDecisionSignal {
 }
 
 const MAX_EARLY_SIGNALS: usize = 64;
+pub(super) const APPROVAL_LOOP_ITEM_KEY_V1_PATCH: &str = "approval-loop-item-key-v1";
+
+fn loop_item(data: &Value) -> Option<u64> {
+    data.pointer("/loop/index").and_then(Value::as_u64)
+}
 
 #[derive(Default)]
 pub(super) struct Inbox {
@@ -293,14 +303,16 @@ fn normalize(
     })
 }
 
+type LoopWarrants = Vec<(AgentLoopWarrantPayload, Warrant)>;
+
 impl FlowRun {
-    fn consume_approval<T>(
-        &mut self,
+    fn resolve_approval<T>(
+        &self,
         reference: &ExprOrString,
         data: &Value,
         org_id: &str,
         bind: impl FnOnce(&ApprovedWarrant) -> StepResult<T>,
-    ) -> StepResult<T> {
+    ) -> StepResult<(String, T)> {
         let ExprOrString::Expr(source) = reference else {
             return Err("WARRANT_INVALID");
         };
@@ -317,7 +329,28 @@ impl FlowRun {
         if self.consumed_approvals.contains(&id) {
             return Err("WARRANT_ALREADY_CONSUMED");
         }
-        let warrant = bind(approved)?;
+        Ok((id, bind(approved)?))
+    }
+
+    pub(super) fn finish_loop_item(&mut self) {
+        self.approvals.clear();
+        self.consumed_approvals.clear();
+    }
+
+    fn already_decided(&self, action_id: &str) -> bool {
+        self.inboxes
+            .values()
+            .any(|inbox| inbox.decided.contains(action_id))
+    }
+
+    fn consume_approval<T>(
+        &mut self,
+        reference: &ExprOrString,
+        data: &Value,
+        org_id: &str,
+        bind: impl FnOnce(&ApprovedWarrant) -> StepResult<T>,
+    ) -> StepResult<T> {
+        let (id, warrant) = self.resolve_approval(reference, data, org_id, bind)?;
         self.consumed_approvals.insert(id);
         Ok(warrant)
     }
@@ -353,6 +386,70 @@ impl FlowRun {
             };
             Ok((payload, warrant))
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn consume_for_agent_loop(
+        &mut self,
+        pins: &[PendingWarrant],
+        data: &Value,
+        org_id: &str,
+    ) -> StepResult<LoopWarrants> {
+        let (resolved, approvals) = self.resolve_for_agent_loop(pins, data, org_id)?;
+        self.consume_approvals(approvals);
+        Ok(resolved)
+    }
+
+    pub(super) fn consume_approvals(&mut self, approvals: BTreeSet<String>) {
+        self.consumed_approvals.extend(approvals);
+    }
+
+    pub(super) fn resolve_for_agent_loop(
+        &self,
+        pins: &[PendingWarrant],
+        data: &Value,
+        org_id: &str,
+    ) -> StepResult<(LoopWarrants, BTreeSet<String>)> {
+        let mut approvals = BTreeSet::new();
+        let mut resolved = Vec::with_capacity(pins.len());
+        for pin in pins {
+            let (id, warrant) =
+                self.resolve_approval(&pin.reference, data, org_id, |approved| {
+                    let binding = &approved.binding;
+                    let args = binding.args.as_deref().ok_or(MISMATCH)?;
+                    if binding.tool.as_deref() != Some(pin.tool.as_str())
+                        || binding.schema_hash.as_deref() != Some(pin.schema_hash.as_str())
+                    {
+                        return Err(MISMATCH);
+                    }
+                    let claims = &approved.claims;
+                    let payload = AgentLoopWarrantPayload {
+                        action_id: claims.action_id.clone(),
+                        warrant_token: approved.token.clone(),
+                        org_id: org_id.into(),
+                        tool: pin.tool.clone(),
+                        expires_at: claims.expires_at.clone(),
+                        schema_hash: pin.schema_hash.clone(),
+                        args_sha256: format!(
+                            "sha256:{}",
+                            hex::encode(Sha256::digest(args.as_bytes()))
+                        ),
+                    };
+                    let warrant = Warrant {
+                        token: approved.token.clone(),
+                        action_id: claims.action_id.clone(),
+                        warrant_id: claims.warrant_id.clone(),
+                        org_id: claims.org_id.clone(),
+                        payload_sha256: claims.payload_sha256.clone(),
+                    };
+                    Ok((payload, warrant))
+                })?;
+            if !approvals.insert(id) {
+                return Err("WARRANT_ALREADY_CONSUMED");
+            }
+            resolved.push(warrant);
+        }
+        Ok((resolved, approvals))
     }
 
     pub(super) fn consume_for_cli(
@@ -541,10 +638,12 @@ pub(super) async fn decide(
         }
     }
     step.input = spec.clone();
+    let loop_item = loop_item(data).filter(|_| ctx.patched(APPROVAL_LOOP_ITEM_KEY_V1_PATCH));
     let proposal = Proposal {
         org_id: step.run.org_id.clone(),
         node_id: node.id.clone(),
         spec,
+        loop_item,
     };
     ctx.state_mut(|s| {
         s.flow_mut()
@@ -558,13 +657,8 @@ pub(super) async fn decide(
     let action = ctx
         .execute_activity(FlowActivities::propose_action, proposal, options.clone())
         .await
-        .map_err(|e| step.activity_error(e))?;
-    if ctx.state(|s| {
-        s.flow()
-            .inboxes
-            .values()
-            .any(|inbox| inbox.decided.contains(&action.action_id))
-    }) {
+        .map_err(|e| step.activity_error(ctx, e))?;
+    if ctx.state(|s| s.flow().already_decided(&action.action_id)) {
         return Err("WARRANT_ALREADY_CONSUMED");
     }
     step.action_id = Some(action.action_id.clone());
@@ -601,7 +695,7 @@ pub(super) async fn decide(
                 options,
             )
             .await
-            .map_err(|e| step.activity_error(e))?;
+            .map_err(|e| step.activity_error(ctx, e))?;
         if refreshed.payload_sha256 != digest {
             return Err("ACTION_MISMATCH");
         }

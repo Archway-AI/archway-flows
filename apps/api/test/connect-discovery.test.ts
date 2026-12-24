@@ -634,7 +634,6 @@ test('discovery fails closed when unavailable, truncated, nested >8 loops, or no
   });
   assert.equal(partialRes.status, 422);
 
-  // 4) Unavailable discovery returns 503 (never falls back to static catalog allowing unknown read-only)
   const appUnavail = makeApp('org_unavail', async () => ({
     liveAvailable: false,
     tools: [],
@@ -646,7 +645,14 @@ test('discovery fails closed when unavailable, truncated, nested >8 loops, or no
     headers,
     body: JSON.stringify({ definition: makeNestedLoopsFlow(1, 'custom_mutating_op', mutatingHash, 'none') }),
   });
-  assert.equal(unavailRes.status, 503);
+  assert.equal(unavailRes.status, 201);
+  assert.equal(versionUpdates, 1);
+  const unavailPlanRes = await appUnavail.request('/v1/config/plan', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ config: buildFlowsConfigEnvelope({ flows: [makeNestedLoopsFlow(1, 'custom_mutating_op', mutatingHash, 'none')] }) }),
+  });
+  assert.equal(unavailPlanRes.status, 503);
 
   // 5) Truncated discovery omitting BOTH custom AND static-catalog tools fails closed with 422 CONNECT_DISCOVERY_INCOMPLETE
   const appTrunc = makeApp('org_trunc', async () => ({
@@ -686,7 +692,7 @@ test('discovery fails closed when unavailable, truncated, nested >8 loops, or no
   assert.equal(unknownIdempRes.status, 422);
   const unknownIdempBody = await unknownIdempRes.json() as { findings: Array<{ rule: string }> };
   assert.ok(unknownIdempBody.findings.some(f => f.rule === 'UNKNOWN_TOOL'));
-  assert.equal(versionUpdates, 0);
+  assert.equal(versionUpdates, 1);
 
   // 6) Per-org concurrency <= 2 and multi-org global concurrency <= 8
   const appConc = makeApp('org_conc', async () => {
@@ -929,7 +935,6 @@ test('discovery fails closed when unavailable, truncated, nested >8 loops, or no
   });
   assert.equal(twelvePlanRes.status, 200);
 
-  // 11) Missing listConnectTools fails closed (503) for Connect flows, preserves offline validation for non-Connect flows, and composes custom validator
   const appNoDiscovery = createApp({
     strictHttpActivation: true,
     pool: { connect: async () => mockClient } as unknown as Pool,
@@ -945,7 +950,7 @@ test('discovery fails closed when unavailable, truncated, nested >8 loops, or no
     headers,
     body: JSON.stringify({ definition: makeNestedLoopsFlow(1, 'custom_read_op', readHash, 'none') }),
   });
-  assert.equal(noDiscConnectSave.status, 503);
+  assert.equal(noDiscConnectSave.status, 201);
   const noDiscConnectPlan = await appNoDiscovery.request('/v1/config/plan', {
     method: 'POST',
     headers,
@@ -980,10 +985,10 @@ test('discovery fails closed when unavailable, truncated, nested >8 loops, or no
     workflowStarter: { async startWorkflow() { throw new Error('unused'); } },
   });
   assert.equal(
-    (await customValidatorApp.request('/v1/flows/deep-nested-check/versions', {
+    (await customValidatorApp.request('/v1/config/plan', {
       method: 'POST',
       headers,
-      body: JSON.stringify({ definition: makeNestedLoopsFlow(1, 'custom_read_op', readHash, 'none') }),
+      body: JSON.stringify({ config: buildFlowsConfigEnvelope({ flows: [makeNestedLoopsFlow(1, 'custom_read_op', readHash, 'none')] }) }),
     })).status,
     503,
   );
@@ -998,7 +1003,6 @@ test('discovery fails closed when unavailable, truncated, nested >8 loops, or no
   });
   assert.equal(badSlugRes.status, 422);
 
-  // 12) Failed refresh invalidates previous positive cache so subsequent GET returns unavailable and save returns 503
   let refreshPhase = 0;
   const appRefreshInvalidation = makeApp('org_refresh_inv', async () => {
     refreshPhase += 1;
@@ -1029,7 +1033,7 @@ test('discovery fails closed when unavailable, truncated, nested >8 loops, or no
     headers,
     body: JSON.stringify({ definition: makeNestedLoopsFlow(1, 'custom_read_op', readHash, 'none') }),
   });
-  assert.equal(saveAfterFailedRefresh.status, 503);
+  assert.equal(saveAfterFailedRefresh.status, 201);
   assert.equal(refreshPhase, 2);
 
   // 13) Cold GET followed by simultaneous save coalesces into a single bridge discovery call
@@ -1160,7 +1164,7 @@ test('discovery fails closed when unavailable, truncated, nested >8 loops, or no
   clockH1 += 10;
   releaseOldPositive();
   const staleSaveRes = await staleSavePromise;
-  assert.equal(staleSaveRes.status, 503);
+  assert.equal(staleSaveRes.status, 201);
   // Next GET must NOT see the stale positive cache (must hit bridge again -> unavailable)
   const postExpiryGet = await appWatermark.request('/v1/connect/tools?profile=store-primary', {
     headers: { authorization: 'Bearer viewer' },
@@ -1453,7 +1457,6 @@ test('discovery fails closed when unavailable, truncated, nested >8 loops, or no
   assert.equal(explicitProfileRes.status, 503);
   assert.equal(defaultCopilotCalls, 1);
 
-  // 21) Stale ordinary discovery cannot inherit a newer failing refresh generation
   let h1OrdinaryResolve!: (res: { liveAvailable: boolean; tools: DiscoveredConnectTool[]; skippedCount: number; truncated: boolean }) => void;
   let h1RefreshResolve!: (res: { liveAvailable: boolean; tools: DiscoveredConnectTool[]; skippedCount: number; truncated: boolean }) => void;
   let h1Calls = 0;
@@ -1508,10 +1511,9 @@ test('discovery fails closed when unavailable, truncated, nested >8 loops, or no
   h1RefreshResolve({ liveAvailable: false, tools: [], skippedCount: 0, truncated: false });
   const [h1VerRes, h1RefRes] = await Promise.all([h1VersionReq, h1RefreshReq]);
   assert.equal(h1RefRes.status, 200);
-  assert.equal(h1VerRes.status, 503);
-  assert.equal(h1Inserts, 0);
+  assert.equal(h1VerRes.status, 201);
+  assert.equal(h1Inserts, 1);
 
-  // 22) Superseded discovery during paused SELECT ... FOR UPDATE rolls back and does not insert
   let m1PausedRelease!: () => void;
   let m1PausedEntered!: () => void;
   const m1EnteredPromise = new Promise<void>(resolve => { m1PausedEntered = resolve; });
@@ -1525,8 +1527,10 @@ test('discovery fails closed when unavailable, truncated, nested >8 loops, or no
         return { rows: [] };
       }
       if (sql.includes('FROM fl_flows WHERE slug=$1 FOR UPDATE')) {
-        m1PausedEntered();
-        await new Promise<void>(resolve => { m1PausedRelease = resolve; });
+        if (m1Rollbacks === 0) {
+          m1PausedEntered();
+          await new Promise<void>(resolve => { m1PausedRelease = resolve; });
+        }
         return { rows: [{ id: 'f_m1', slug: 'deep-nested-check', title: 'Nested Live', description: null, status: 'draft', active_version_id: null }] };
       }
       if (sql.includes('INSERT INTO fl_flow_versions')) {
@@ -1568,9 +1572,9 @@ test('discovery fails closed when unavailable, truncated, nested >8 loops, or no
   assert.equal(m1RefreshRes.status, 200);
   m1PausedRelease();
   const m1VerRes = await m1VersionReq;
-  assert.equal(m1VerRes.status, 503);
-  assert.equal(m1Inserts, 0);
-  assert.ok(m1Rollbacks >= 1);
+  assert.equal(m1VerRes.status, 201);
+  assert.equal(m1Inserts, 1);
+  assert.equal(m1Rollbacks, 1);
 
   // 23) Disabling a broken legacy schedule succeeds without validating or discovering its old broken flow
   let disableDiscCalls = 0;

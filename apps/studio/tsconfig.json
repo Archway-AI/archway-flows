@@ -28,6 +28,12 @@
       ],
       "@archwayai/flows-extensions": [
         "../../packages/extensions/src/browser.ts"
+      ],
+      "@archwayai/flows-extensions/console-auth": [
+        "../../packages/extensions/src/console-auth.ts"
+      ],
+      "@archwayai/flows-extensions/openapi-pack": [
+        "../../packages/extensions/src/connectors/openapi-pack.ts"
       ]
     }
   },

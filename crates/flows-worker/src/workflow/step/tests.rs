@@ -270,13 +270,13 @@ fn local_activity_error_decoder_requires_patch_for_unwrapped_failures() {
     let mut step = Step::new(&input, "n1", WorkflowCancellationToken::new());
     // Unpatched replay preserves pre-change ACTIVITY_FAILED classification.
     assert_eq!(
-        step.decode_activity_error(&err, false, false),
+        step.decode_activity_error(&err, false, false, || true),
         "ACTIVITY_FAILED"
     );
     assert_eq!(step.receipt_id, None);
     // Patched local activity decoding extracts exact error code and receipt id.
     assert_eq!(
-        step.decode_activity_error(&err, true, false),
+        step.decode_activity_error(&err, true, false, || true),
         "SANDBOX_OUT_OF_FUEL"
     );
     assert_eq!(step.receipt_id.as_deref(), Some("rcpt_local_1"));
@@ -327,7 +327,114 @@ fn exhausted_secret_resolution_unavailable_preserves_retryable_code() {
     }))
     .unwrap();
     let mut step = Step::new(&input, "http1", WorkflowCancellationToken::new());
-    assert_eq!(step.activity_error(err), "SECRET_RESOLUTION_UNAVAILABLE");
+    assert_eq!(
+        step.decode_activity_error(&err, false, false, || true),
+        "SECRET_RESOLUTION_UNAVAILABLE"
+    );
+}
+
+#[test]
+fn agent_loop_error_codes_replay_as_activity_failed_until_the_patch_is_taken() {
+    use std::cell::Cell;
+    use temporalio_common::{
+        data_converters::{
+            ActivityExecutionDecodeHint, DataConverter, SerializationContextData,
+            WorkflowSerializationContext,
+        },
+        protos::temporal::api::failure::v1::{
+            ActivityFailureInfo, ApplicationFailureInfo, Failure, failure::FailureInfo,
+        },
+    };
+
+    let surfaced = |code: &str| {
+        let cause = Failure {
+            message: code.into(),
+            failure_info: Some(FailureInfo::ApplicationFailureInfo(
+                ApplicationFailureInfo {
+                    r#type: code.into(),
+                    non_retryable: true,
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        let failure = Failure {
+            message: "activity failed".into(),
+            failure_info: Some(FailureInfo::ActivityFailureInfo(
+                ActivityFailureInfo::default(),
+            )),
+            cause: Some(Box::new(cause)),
+            ..Default::default()
+        };
+        DataConverter::default()
+            .to_error(
+                &SerializationContextData::Workflow(WorkflowSerializationContext::new()),
+                failure,
+                ActivityExecutionDecodeHint::new(false),
+            )
+            .unwrap()
+    };
+    let input = serde_json::from_value::<FlowRunInput>(json!({
+        "org_id": "org", "flow_slug": "f", "flow_version_id": "v1",
+        "run_record_id": "r1", "definition": {}, "trigger_event": {}
+    }))
+    .unwrap();
+    let mut step = Step::new(&input, "n1", WorkflowCancellationToken::new());
+
+    assert_eq!(
+        AGENT_LOOP_ERROR_CODES_V1_PATCH,
+        "flows-agent-loop-error-codes-v1"
+    );
+    assert_eq!(AGENT_LOOP_ERROR_CODES.len(), 20);
+    for expected in [
+        "PAYLOAD_TOO_LARGE",
+        "AGENT_TOOL_ERROR",
+        "WARRANT_EXPIRED",
+        "APPROVAL_NOT_FOUND",
+        "AGENT_LOOP_TOKEN_BUDGET_EXCEEDED",
+        "GOVERNED_MUTATION_PARTIAL_FAILURE",
+    ] {
+        assert!(AGENT_LOOP_ERROR_CODES.contains(&expected), "{expected}");
+    }
+    for code in AGENT_LOOP_ERROR_CODES {
+        assert!(!NON_RETRYABLE.contains(&code), "{code}");
+        let err = surfaced(code);
+        for (unwrapped, timeout) in [(false, false), (true, true)] {
+            assert_eq!(
+                step.decode_activity_error(&err, unwrapped, timeout, || false),
+                "ACTIVITY_FAILED",
+                "{code}"
+            );
+            assert_eq!(
+                step.decode_activity_error(&err, unwrapped, timeout, || true),
+                code,
+                "{code}"
+            );
+        }
+    }
+
+    let consulted = Cell::new(0);
+    let patch = |taken: bool| {
+        consulted.set(consulted.get() + 1);
+        taken
+    };
+    for (code, expected) in [
+        ("CONNECT_TOOL_ERROR", "CONNECT_TOOL_ERROR"),
+        ("AGENT_TIMEOUT", "AGENT_TIMEOUT"),
+        ("SANDBOX_OUT_OF_FUEL", "SANDBOX_OUT_OF_FUEL"),
+        ("ACTION_MISMATCH", "ACTION_MISMATCH"),
+        ("SOMETHING_UNRECOGNIZED", "ACTIVITY_FAILED"),
+    ] {
+        let err = surfaced(code);
+        for taken in [false, true] {
+            assert_eq!(
+                step.decode_activity_error(&err, false, false, || patch(taken)),
+                expected,
+                "{code}"
+            );
+        }
+    }
+    assert_eq!(consulted.get(), 0);
 }
 
 #[test]
@@ -375,7 +482,7 @@ fn connect_secret_broker_unsupported_preserves_non_retryable_code() {
     .unwrap();
     let mut step = Step::new(&input, "http1", WorkflowCancellationToken::new());
     assert_eq!(
-        step.activity_error(err),
+        step.decode_activity_error(&err, false, false, || true),
         "CONNECT_SECRET_BROKER_UNSUPPORTED"
     );
 }
@@ -466,10 +573,13 @@ fn local_timeout_failure_preserves_timeout_code_and_budget_checkpoints_task() {
     let mut step = Step::new(&input, "http1", WorkflowCancellationToken::new());
     assert!(is_timeout_failure(&err));
     assert_eq!(
-        step.decode_activity_error(&err, true, false),
+        step.decode_activity_error(&err, true, false, || true),
         "ACTIVITY_FAILED"
     );
-    assert_eq!(step.decode_activity_error(&err, false, true), "TIMEOUT");
+    assert_eq!(
+        step.decode_activity_error(&err, false, true, || true),
+        "TIMEOUT"
+    );
 
     let mut flow = FlowRun::default();
     let mut reserved = 0usize;
@@ -489,4 +599,424 @@ fn local_timeout_failure_preserves_timeout_code_and_budget_checkpoints_task() {
     // Stale reconciliation from task 10 cannot alter task 24's budget.
     flow.reconcile_local_activity_bytes(10, 0);
     assert!(flow.can_reserve_local_activity(24));
+}
+
+#[test]
+fn a_dropped_response_reconciled_to_a_successful_write_cannot_continue_or_route() {
+    use super::super::graph::{recovery_port, step_recovery_port};
+    use temporalio_common::{
+        data_converters::{
+            ActivityExecutionDecodeHint, DataConverter, SerializationContextData,
+            WorkflowSerializationContext,
+        },
+        protos::temporal::api::failure::v1::{
+            ActivityFailureInfo, ApplicationFailureInfo, Failure, failure::FailureInfo,
+        },
+    };
+    let dropped = || {
+        let cause = Failure {
+            message: "CONNECT_TRANSPORT".into(),
+            failure_info: Some(FailureInfo::ApplicationFailureInfo(
+                ApplicationFailureInfo {
+                    r#type: "CONNECT_TRANSPORT".into(),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        let failure = Failure {
+            message: "activity failed".into(),
+            failure_info: Some(FailureInfo::ActivityFailureInfo(
+                ActivityFailureInfo::default(),
+            )),
+            cause: Some(Box::new(cause)),
+            ..Default::default()
+        };
+        DataConverter::default()
+            .to_error(
+                &SerializationContextData::Workflow(WorkflowSerializationContext::new()),
+                failure,
+                ActivityExecutionDecodeHint::new(false),
+            )
+            .unwrap()
+    };
+    let sealed = |status: &str| CompleteActionResult {
+        action_id: "act_1".into(),
+        status: status.into(),
+        receipt_id: "rcpt_1".into(),
+    };
+    let input = serde_json::from_value::<FlowRunInput>(json!({
+        "org_id": "org", "flow_slug": "f", "flow_version_id": "v1",
+        "run_record_id": "r1", "definition": {}, "trigger_event": {}
+    }))
+    .unwrap();
+    for (strategy, port) in [("continue", "out"), ("route", "error")] {
+        let mut spec = write();
+        spec["onError"] = json!({"strategy":strategy});
+        let node: NodeSpec = serde_json::from_value(spec).unwrap();
+        for status in ["succeeded", "completed", "executed"] {
+            let mut step = Step::new(&input, "write", WorkflowCancellationToken::new());
+            step.action_id = Some("act_1".into());
+            let err = step.decode_activity_error(&dropped(), false, false, || true);
+            assert_eq!(err, "CONNECT_TRANSPORT");
+            assert!(step.receipt_id.is_none() && !NON_RETRYABLE.contains(&err));
+            assert_eq!(step_recovery_port(&node, &step, err, || true), Some(port));
+
+            let code = step.reconciled(sealed(status), err, true);
+            assert_eq!(code, "GOVERNED_MUTATION_PARTIAL_FAILURE", "{status}");
+            assert_eq!(step.completed_action_ids, ["act_1"]);
+            assert_eq!(step.receipt_id.as_deref(), Some("rcpt_1"));
+            assert_eq!(
+                step_recovery_port(&node, &step, code, || true),
+                None,
+                "{strategy}"
+            );
+            assert_eq!(recovery_port(&node, code, || true), None, "{strategy}");
+            assert_eq!(
+                step.recorded_output(&Value::Null),
+                Some(json!({"output":null,"compensations":[],
+                    "completedActionIds":["act_1"],"cause":"CONNECT_TRANSPORT"}))
+            );
+        }
+
+        let mut step = Step::new(&input, "write", WorkflowCancellationToken::new());
+        let code = step.reconciled(sealed("failed"), "CONNECT_TRANSPORT", true);
+        assert_eq!(code, "CONNECT_TRANSPORT");
+        assert_eq!(step_recovery_port(&node, &step, code, || true), Some(port));
+
+        let mut step = Step::new(&input, "write", WorkflowCancellationToken::new());
+        let code = step.reconciled(sealed("outcome_unknown"), "CONNECT_TRANSPORT", true);
+        assert_eq!(code, "GOVERNED_OUTCOME_UNKNOWN");
+        assert_eq!(step_recovery_port(&node, &step, code, || true), None);
+
+        let mut step = Step::new(&input, "write", WorkflowCancellationToken::new());
+        let code = step.reconciled(sealed("succeeded"), "CONNECT_TRANSPORT", false);
+        assert_eq!(code, "CONNECT_TRANSPORT");
+        assert_eq!(step_recovery_port(&node, &step, code, || true), Some(port));
+    }
+}
+
+#[test]
+fn multi_action_compensation_is_bounded_and_collects_receipts_in_sorted_action_order() {
+    use futures::{FutureExt, future::join_all};
+    let mut run = serde_json::from_value::<FlowRunInput>(json!({
+        "org_id": "org", "flow_slug": "f", "flow_version_id": "v1",
+        "run_record_id": "r1", "definition": {}, "trigger_event": {}
+    }))
+    .unwrap();
+    for (activity_timeout_sec, start_to_close) in [(None, 90), (Some(5), 5), (Some(3_600), 120)] {
+        run.activity_timeout_sec = activity_timeout_sec;
+        let options = compensation_options(&run);
+        assert_eq!(
+            options.close_timeouts,
+            ActivityCloseTimeouts::ScheduleAndStartToClose {
+                schedule_to_close: Duration::from_secs(120),
+                start_to_close: Duration::from_secs(start_to_close),
+            }
+        );
+        assert_eq!(
+            options.close_timeouts.schedule_to_close(),
+            Some(COMPENSATION_SCHEDULE_TO_CLOSE)
+        );
+        assert_eq!(options.retry_policy.unwrap().maximum_attempts(), 5);
+        assert!(!options.cancellation_token.unwrap().is_cancelled());
+    }
+
+    let unsorted = (0..32)
+        .rev()
+        .map(|index| Warrant {
+            token: "war_v1.legacy".into(),
+            org_id: "org".into(),
+            action_id: format!("act_{index:02}"),
+            warrant_id: format!("war_{index:02}"),
+            payload_sha256: format!("sha256:{}", "c".repeat(64)),
+        })
+        .collect::<Vec<_>>();
+    let expected = (0..32)
+        .map(|index| format!("act_{index:02}"))
+        .collect::<Vec<_>>();
+    let ordered = compensation_order(unsorted);
+    let action_ids = ordered
+        .iter()
+        .map(|warrant| warrant.action_id.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(action_ids, expected);
+
+    let scheduled = ordered.into_iter().map(|warrant| async move {
+        (warrant.action_id != "act_07").then(|| CompleteActionResult {
+            receipt_id: format!("rcpt_{}", warrant.action_id),
+            action_id: warrant.action_id,
+            status: "outcome_unknown".into(),
+        })
+    });
+    let results = join_all(scheduled).now_or_never().unwrap();
+    let mut step = Step::new(&run, "triage", WorkflowCancellationToken::new());
+    step.action_id = Some("act_03".into());
+    let code = step.settle(
+        action_ids.into_iter().zip(results).collect(),
+        "AGENT_TOOL_ERROR",
+    );
+    assert_eq!(code, "LEDGER_COMPLETION_UNCONFIRMED");
+    assert_eq!(step.receipt_id.as_deref(), Some("rcpt_act_03"));
+    assert_eq!(
+        step.compensations
+            .records()
+            .iter()
+            .map(|compensation| compensation.action_id.clone())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(
+        step.compensations.records()[7],
+        Compensation {
+            action_id: "act_07".into(),
+            receipt_id: None,
+            status: "unconfirmed".into(),
+        }
+    );
+    assert_eq!(
+        step.compensations.records()[31].receipt_id.as_deref(),
+        Some("rcpt_act_31")
+    );
+}
+
+fn surfaced(
+    error: temporalio_sdk::activities::ActivityError,
+) -> temporalio_sdk::ActivityExecutionError {
+    use temporalio_common::{
+        data_converters::{ActivityExecutionDecodeHint, DataConverter, SerializationContextData},
+        error::{OutgoingActivityError, OutgoingError},
+        protos::temporal::api::failure::v1::{ActivityFailureInfo, Failure, failure::FailureInfo},
+    };
+    use temporalio_sdk::activities::ActivityError;
+    let ActivityError::Application(failure) = error else {
+        panic!("expected an application failure");
+    };
+    let converter = DataConverter::default();
+    let cause = converter.to_failure(
+        &SerializationContextData::None,
+        OutgoingError::Activity(OutgoingActivityError::Application(failure)),
+    );
+    let activity = Failure {
+        message: "activity failed".into(),
+        cause: Some(Box::new(cause)),
+        failure_info: Some(FailureInfo::ActivityFailureInfo(ActivityFailureInfo {
+            started_event_id: 7,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    converter
+        .to_error(
+            &SerializationContextData::None,
+            activity,
+            ActivityExecutionDecodeHint::new(false),
+        )
+        .unwrap()
+}
+
+#[test]
+fn a_governed_write_that_commits_then_fails_externalization_keeps_its_completed_action() {
+    use super::super::graph::{recovery_port, step_recovery_port};
+    use temporalio_common::error::ApplicationFailure;
+    let input = serde_json::from_value::<FlowRunInput>(json!({
+        "org_id": "org", "flow_slug": "f", "flow_version_id": "v1",
+        "run_record_id": "r1", "definition": {}, "trigger_event": {}
+    }))
+    .unwrap();
+    let committed = GovernedResult {
+        output: Value::Null,
+        action_id: "act_1".into(),
+        receipt_id: "rcpt_1".into(),
+    };
+    let externalization_failed = || surfaced(committed.committed_failure("BYTE_LIMIT_EXCEEDED"));
+    for strategy in ["continue", "route"] {
+        let mut spec = write();
+        spec["onError"] = json!({"strategy":strategy});
+        let node: NodeSpec = serde_json::from_value(spec).unwrap();
+        let enclosing: NodeSpec = serde_json::from_value(json!({
+            "id":"each", "type":"for_each", "items":{"$expr":"trigger.items"},
+            "onError":{"strategy":strategy}
+        }))
+        .unwrap();
+
+        let mut step = Step::new(&input, "write", WorkflowCancellationToken::new());
+        step.action_id = Some("act_1".into());
+        let error = externalization_failed();
+        let evidence = committed_write(&error).unwrap();
+        assert_eq!(
+            evidence,
+            CommittedWrite {
+                completed_action_id: "act_1".into(),
+                receipt_id: "rcpt_1".into(),
+            }
+        );
+        let cause = step.decode_activity_error(&error, false, false, || true);
+        assert_eq!(cause, "BYTE_LIMIT_EXCEEDED");
+        assert!(NON_RETRYABLE.contains(&cause));
+        assert!(
+            step_recovery_port(&node, &step, cause, || true).is_some(),
+            "the bare externalization error alone would be swallowed"
+        );
+
+        let code = step.committed("act_1", evidence, cause, true);
+        assert_eq!(code, "GOVERNED_MUTATION_PARTIAL_FAILURE");
+        assert_eq!(step.completed_action_ids, ["act_1"]);
+        assert_eq!(step.receipt_id.as_deref(), Some("rcpt_1"));
+        assert_eq!(step_recovery_port(&node, &step, code, || true), None);
+        assert_eq!(recovery_port(&node, code, || true), None);
+        assert_eq!(recovery_port(&enclosing, code, || true), None);
+        assert_eq!(recovery_port(&enclosing, code, || false), None);
+        let surfaced_evidence = step.failure_evidence().unwrap();
+        assert_eq!(surfaced_evidence.completed_action_ids, ["act_1"]);
+        assert_eq!(
+            surfaced_evidence.cause.as_deref(),
+            Some("BYTE_LIMIT_EXCEEDED")
+        );
+        assert_eq!(
+            step.recorded_output(&Value::Null),
+            Some(json!({"output":null,"compensations":[],
+                "completedActionIds":["act_1"],"cause":"BYTE_LIMIT_EXCEEDED"}))
+        );
+    }
+
+    let mut replayed = Step::new(&input, "write", WorkflowCancellationToken::new());
+    let error = externalization_failed();
+    let evidence = committed_write(&error).unwrap();
+    let cause = replayed.decode_activity_error(&error, false, false, || true);
+    assert_eq!(
+        replayed.committed("act_1", evidence, cause, false),
+        "BYTE_LIMIT_EXCEEDED"
+    );
+    assert!(replayed.completed_action_ids.is_empty());
+    assert_eq!(replayed.receipt_id.as_deref(), Some("rcpt_1"));
+
+    let mut foreign = Step::new(&input, "write", WorkflowCancellationToken::new());
+    let error = externalization_failed();
+    let evidence = committed_write(&error).unwrap();
+    let cause = foreign.decode_activity_error(&error, false, false, || true);
+    assert_eq!(
+        foreign.committed("act_other", evidence, cause, true),
+        "ACTION_MISMATCH"
+    );
+    assert!(foreign.completed_action_ids.is_empty());
+
+    let sealed_failure = surfaced(
+        ApplicationFailure::builder("CONNECT_TOOL_ERROR")
+            .type_name("CONNECT_TOOL_ERROR".to_owned())
+            .non_retryable(true)
+            .details("rcpt_9".to_owned())
+            .build()
+            .into(),
+    );
+    assert_eq!(committed_write(&sealed_failure), None);
+    let mut failed = Step::new(&input, "write", WorkflowCancellationToken::new());
+    assert_eq!(
+        failed.decode_activity_error(&sealed_failure, false, false, || true),
+        "CONNECT_TOOL_ERROR"
+    );
+    assert_eq!(failed.receipt_id.as_deref(), Some("rcpt_9"));
+    assert!(failed.completed_action_ids.is_empty());
+}
+
+#[test]
+fn merging_thousands_of_compensation_records_seals_into_bounded_evidence_with_an_exact_count_and_digest()
+ {
+    use super::super::actions::{COMPENSATIONS_DOMAIN, MAX_INLINE_COMPENSATION_BYTES};
+    const TEMPORAL_PAYLOAD_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+    const SEALED_LIMIT_BYTES: usize = 40 * 1024;
+    let record = |wave: usize, index: usize| Compensation {
+        action_id: format!("act_{wave}_{index}_{}", "p".repeat(200)),
+        receipt_id: Some(format!("rcpt_{wave}_{index}")),
+        status: "outcome_unknown".into(),
+    };
+    let mut all = Vec::new();
+    let mut merged = FailureEvidence::default();
+    for wave in 0..9 {
+        let records = (0..1_000)
+            .map(|index| record(wave, index))
+            .collect::<Vec<_>>();
+        all.extend(records.clone());
+        for _ in 0..2 {
+            merged.merge(FailureEvidence {
+                compensations: records.clone().into(),
+                ..FailureEvidence::default()
+            });
+        }
+    }
+    assert!(serde_json::to_vec(&all).unwrap().len() > TEMPORAL_PAYLOAD_LIMIT_BYTES);
+    assert_eq!(merged.compensations.count(), 9_000);
+
+    let sealed = serde_json::to_vec(&merged).unwrap();
+    assert!(sealed.len() <= SEALED_LIMIT_BYTES, "{}", sealed.len());
+    let envelope: Value = serde_json::from_slice(&sealed).unwrap();
+    let listed = envelope["compensations"].as_array().unwrap();
+    assert!(!listed.is_empty() && listed.len() < 9_000);
+    assert!(serde_json::to_vec(listed).unwrap().len() <= MAX_INLINE_COMPENSATION_BYTES);
+    assert_eq!(json!(listed), json!(all[..listed.len()]));
+    assert_eq!(envelope["compensationCount"], json!(9_000));
+    let expected = canonical_digest(
+        COMPENSATIONS_DOMAIN,
+        &json!({"records": all, "omitted": []}),
+    )
+    .unwrap();
+    assert_eq!(envelope["compensationRecordsSha256"], json!(expected));
+    assert_eq!(
+        serde_json::to_vec(&merged).unwrap(),
+        sealed,
+        "sealing is deterministic"
+    );
+
+    let received: FailureEvidence = serde_json::from_slice(&sealed).unwrap();
+    assert_eq!(received.compensations.count(), 9_000);
+    let mut parent = FailureEvidence {
+        compensations: vec![record(99, 0)].into(),
+        ..FailureEvidence::default()
+    };
+    parent.merge(received.clone());
+    parent.merge(received);
+    assert_eq!(parent.compensations.count(), 9_001);
+    let resealed = serde_json::to_value(&parent).unwrap();
+    assert!(serde_json::to_vec(&resealed).unwrap().len() <= SEALED_LIMIT_BYTES);
+    assert_eq!(resealed["compensationCount"], json!(9_001));
+    assert_eq!(resealed["compensations"][0], json!(record(99, 0)));
+    assert_eq!(
+        resealed["compensationRecordsSha256"],
+        json!(parent.compensations.digest())
+    );
+    assert_ne!(resealed["compensationRecordsSha256"], json!(expected));
+
+    let run = serde_json::from_value::<FlowRunInput>(json!({
+        "org_id": "org", "flow_slug": "f", "flow_version_id": "v1",
+        "run_record_id": "r1", "definition": {}, "trigger_event": {}
+    }))
+    .unwrap();
+    let mut step = Step::new(&run, "each", WorkflowCancellationToken::new());
+    step.absorb(parent);
+    let recorded = step.recorded_output(&Value::Null).unwrap();
+    assert!(serde_json::to_vec(&recorded).unwrap().len() <= SEALED_LIMIT_BYTES);
+    assert_eq!(recorded["compensationCount"], json!(9_001));
+
+    let small = FailureEvidence {
+        compensations: vec![record(0, 0)].into(),
+        ..FailureEvidence::default()
+    };
+    assert_eq!(
+        serde_json::to_value(&small).unwrap(),
+        json!({"completedActionIds":[],"compensations":[record(0, 0)]})
+    );
+    let digest = "a".repeat(64);
+    for malformed in [
+        json!({"compensations":[record(0, 0)],"compensationCount":2}),
+        json!({"compensations":[record(0, 0)],"compensationRecordsSha256":digest}),
+        json!({"compensations":[record(0, 0)],"compensationCount":1,
+            "compensationRecordsSha256":digest}),
+        json!({"compensations":[record(0, 0)],"compensationCount":2,
+            "compensationRecordsSha256":"abc"}),
+    ] {
+        assert!(
+            serde_json::from_value::<FailureEvidence>(malformed.clone()).is_err(),
+            "{malformed}"
+        );
+    }
 }

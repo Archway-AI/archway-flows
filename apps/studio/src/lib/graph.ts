@@ -48,7 +48,17 @@ export function getOutputPortsForNode(node: StudioNode, usedPorts: readonly stri
 }
 
 export type GraphPositions = Record<string, { x: number; y: number }>;
-const nodeHeight = (node: StudioNode) => Math.max(180, 105 + getOutputPortsForNode(node).length * 26);
+export function roundCoordinate(value: number): number {
+  const rounded = Math.round(value);
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+const NODE_WIDTH = 280;
+const DEFAULT_NODE_HEIGHT = 180;
+const HORIZONTAL_GAP = 32;
+const VERTICAL_GAP = 40;
+export const estimateNodeHeight = (node: StudioNode) => Math.max(DEFAULT_NODE_HEIGHT, 105 + getOutputPortsForNode(node).length * 26);
+const nodeHeight = estimateNodeHeight;
 function assignLayersWithCycleFallback(
   all: readonly StudioNode[],
   incoming: Map<string, string[]>,
@@ -202,13 +212,13 @@ export function reactFlowToFlow(nodes: StudioGraphNode[], edges: StudioGraphEdge
     return true;
   });
   const flow: StudioFlow = { ...structuredClone(baseFlow), trigger: structuredClone(trigger?.data.node ?? baseFlow.trigger), nodes: nodes.filter(node => node.data.kind === 'node').map(node => structuredClone(node.data.node)), edges: uniqueEdges.map(edge => ({ ...(edge.data?.definition ?? {}), from: edge.source, port: edge.sourceHandle ?? 'out', to: edge.target })) };
-  const notes = nodes.filter(node => node.data.kind === 'note').flatMap(node => node.data.note ? [{ ...structuredClone(node.data.note), ...(options.persistPositions ? { x: Math.round(node.position.x), y: Math.round(node.position.y) } : {}) }] : []);
+  const notes = nodes.filter(node => node.data.kind === 'note').flatMap(node => node.data.note ? [{ ...structuredClone(node.data.note), ...(options.persistPositions ? { x: roundCoordinate(node.position.x), y: roundCoordinate(node.position.y) } : {}) }] : []);
   if (baseFlow.ui?.notes !== undefined || notes.length) flow.ui = { ...flow.ui, notes };
   if (options.persistPositions) {
     const positions: GraphPositions = Object.assign(Object.create(null), flow.ui?.positions);
     const valid = new Set(nodes.filter(node => node.data.kind !== 'note').map(node => node.id));
     for (const id of Object.keys(positions)) if (!valid.has(id)) delete positions[id];
-    for (const node of nodes) if (node.data.kind !== 'note') positions[node.id] = { x: Math.round(node.position.x), y: Math.round(node.position.y) };
+    for (const node of nodes) if (node.data.kind !== 'note') positions[node.id] = { x: roundCoordinate(node.position.x), y: roundCoordinate(node.position.y) };
     flow.ui = { ...flow.ui, positions };
   }
   return flow;
@@ -222,7 +232,120 @@ export function isValidPortConnection(connection: Connection, flow: StudioFlow):
     .filter(edge => edge.from === connection.source && typeof edge.port === 'string')
     .map(edge => edge.port);
   const allowed = source.type === 'for_each'
-    ? [...new Set([...getOutputPortsForNode(source, usedPorts), 'done', 'out'])]
+    ? [...new Set([...getOutputPortsForNode(source, usedPorts), 'done', 'out'])].filter(entry => entry !== 'item' || !hasInlineLoopBody(source))
     : getOutputPortsForNode(source, usedPorts);
   return allowed.includes(port) && !flow.edges.some(edge => edge.from === connection.source && edge.port === port && edge.to === connection.target);
+}
+
+export interface PendingNodeSource {
+  nodeId: string;
+  port: string;
+}
+
+function readErrorStrategy(node: StudioNode): unknown {
+  return node.onError && typeof node.onError === 'object' ? (node.onError as { strategy?: unknown }).strategy : undefined;
+}
+
+export function hasInlineLoopBody(node: StudioNode): boolean {
+  return node.type === 'for_each' && node.body !== undefined && node.body !== null;
+}
+
+export function listContextualNextPorts(node: StudioNode, ports: readonly string[]): string[] {
+  if (hasInlineLoopBody(node)) return ports.filter(port => port !== 'error' && port !== 'item');
+  if (node.type !== 'stop_and_error') return ports.filter(port => port !== 'error');
+  const strategy = readErrorStrategy(node);
+  if (strategy === 'continue') return ['out'];
+  if (strategy === 'route') return ports.includes('error') ? ['error'] : [];
+  return [];
+}
+
+export function listOpenOutputPorts(flow: StudioFlow, nodeId: string, ports: readonly string[]): string[] {
+  const used = new Set(flow.edges.filter(edge => edge.from === nodeId).map(edge => edge.port));
+  const node = [flow.trigger, ...flow.nodes].find(entry => entry.id === nodeId);
+  const candidates = node ? listContextualNextPorts(node, ports) : ports.filter(port => port !== 'error');
+  return candidates.filter(port => !used.has(port));
+}
+
+const MAX_LAYOUT_COORDINATE = 1_000_000;
+const MAX_COLLISION_STEPS = 64;
+const MAX_COLLISION_COLUMNS = 16;
+
+function clampLayoutCoordinate(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return roundCoordinate(Math.min(MAX_LAYOUT_COORDINATE, Math.max(-MAX_LAYOUT_COORDINATE, value)));
+}
+
+export interface LayoutBox {
+  x: number;
+  y: number;
+  width?: number;
+  height?: number;
+}
+
+function boxesCollide(x: number, y: number, size: { width: number; height: number }, box: LayoutBox): boolean {
+  const width = box.width ?? NODE_WIDTH;
+  const height = box.height ?? DEFAULT_NODE_HEIGHT;
+  return (
+    x < box.x + width + HORIZONTAL_GAP &&
+    x + size.width + HORIZONTAL_GAP > box.x &&
+    y < box.y + height + VERTICAL_GAP &&
+    y + size.height + VERTICAL_GAP > box.y
+  );
+}
+
+export function resolveNonOverlappingPosition(
+  start: { x: number; y: number },
+  taken: readonly LayoutBox[],
+  size: { width: number; height: number } = { width: NODE_WIDTH, height: DEFAULT_NODE_HEIGHT },
+): { x: number; y: number } {
+  const initialX = clampLayoutCoordinate(start.x);
+  const initialY = clampLayoutCoordinate(start.y);
+  const horizontalStep = size.width + HORIZONTAL_GAP;
+  let fallback = { x: initialX, y: initialY };
+  for (let column = 0; column < MAX_COLLISION_COLUMNS; column++) {
+    const x = clampLayoutCoordinate(initialX + column * horizontalStep);
+    let y = initialY;
+    for (let step = 0; step <= MAX_COLLISION_STEPS; step++) {
+      const colliding = taken.filter(box => boxesCollide(x, y, size, box));
+      if (!colliding.length) return { x, y };
+      if (step === MAX_COLLISION_STEPS) break;
+      const nextY = clampLayoutCoordinate(
+        Math.max(...colliding.map(box => box.y + (box.height ?? DEFAULT_NODE_HEIGHT) + VERTICAL_GAP)),
+      );
+      if (nextY <= y) break;
+      y = nextY;
+    }
+    if (column === 0) fallback = { x, y };
+  }
+  return fallback;
+}
+
+export function insertNodeIntoFlow(
+  flow: StudioFlow,
+  node: StudioNode,
+  options: { source?: PendingNodeSource; position?: { x: number; y: number } } = {},
+): { flow: StudioFlow; connected: boolean } {
+  const withNode: StudioFlow = { ...flow, nodes: [...flow.nodes, node] };
+  const source = options.source;
+  const connected =
+    source !== undefined &&
+    isValidPortConnection({ source: source.nodeId, sourceHandle: source.port, target: node.id, targetHandle: null }, withNode);
+  if (!connected && !options.position) return { flow: withNode, connected: false };
+  const positions: GraphPositions = Object.assign(Object.create(null), computeAutoLayout(flow));
+  let target = options.position ? { x: roundCoordinate(options.position.x), y: roundCoordinate(options.position.y) } : undefined;
+  if (!target && source && positions[source.nodeId]) {
+    const origin = positions[source.nodeId]!;
+    const heights = new Map([flow.trigger, ...flow.nodes].map(entry => [entry.id, estimateNodeHeight(entry)]));
+    const boxes = Object.entries(positions).map(([id, pos]) => ({ ...pos, width: NODE_WIDTH, height: heights.get(id) ?? DEFAULT_NODE_HEIGHT }));
+    target = resolveNonOverlappingPosition({ x: origin.x + 380, y: origin.y }, boxes, { width: NODE_WIDTH, height: estimateNodeHeight(node) });
+  }
+  if (target) positions[node.id] = target;
+  return {
+    flow: {
+      ...withNode,
+      ...(connected && source ? { edges: [...flow.edges, { from: source.nodeId, port: source.port, to: node.id }] } : {}),
+      ui: { ...(flow.ui ?? {}), positions },
+    },
+    connected,
+  };
 }
