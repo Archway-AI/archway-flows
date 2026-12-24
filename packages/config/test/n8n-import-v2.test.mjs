@@ -3326,7 +3326,7 @@ test('a raw token in a credential id or name never reaches the suggested referen
     for (const token of tokens) {
       const result = importN8nWorkflow(saasWorkflow('n8n-nodes-base.shopify', { shopifyApi: shape(token) }));
       const [mapping] = result.credentialMappings;
-      assert.match(mapping.suggestedCredentialRef, /^connect:shopify\/access_token_node_[0-9a-f]{16}$/);
+      assert.match(mapping.suggestedCredentialRef, /^connect:shopify\/access_token_cred_0$/);
       assert.equal(isValidSecretRef(mapping.suggestedCredentialRef), true);
       const text = JSON.stringify(result).toLowerCase();
       for (let index = 0; index + 6 <= token.length; index += 1) {
@@ -3352,7 +3352,7 @@ test('secret credentials on different nodes and types get different references',
   const token = ['shpat', 'abcdefghijklmnop1234'].join('_');
   const step = name => ({ name, type: 'n8n-nodes-base.slack', parameters: {}, credentials: { slackApi: { id: token }, slackOAuth2Api: { id: token } } });
   const result = importN8nWorkflow({ name: 'Two', nodes: [manual, step('A'), step('B')], connections: { Start: main(['A']), A: main(['B']) } });
-  assert.equal(new Set(result.credentialMappings.map(m => m.suggestedCredentialRef.split('_node_')[1])).size, 4);
+  assert.deepEqual(result.credentialMappings.map(m => m.suggestedCredentialRef.split('_cred_')[1]), ['0', '1', '2', '3']);
 });
 
 test('agent sub-node, trigger, disabled and unreachable credentials point at the right step', () => {
@@ -3423,4 +3423,53 @@ test('credential overrides that cannot produce a valid flow are refused', () => 
   assert.throws(apply({ targetFlowNodeId: 'start' }), /does not match a secret reference/);
   const both = applyN8nCredentialMappings(result.definition, result.credentialMappings.map(m => ({ ...m, connectProfile: 'acme' })));
   assert.equal(both.tenant.connectProfileSlug, 'acme');
+});
+
+test('a secret in a node name, node id or credential type never reaches the credential mappings', async () => {
+  const tail = ['abcdefghijkl', 'mnop1234'].join('');
+  const token = ['shpat', tail].join('_');
+  const spaced = ['shpat', tail].join(' ');
+  const dashed = ['shpat', tail].join('-');
+  const assertClean = (value, label) => {
+    const text = JSON.stringify(value).toLowerCase();
+    for (let index = 0; index + 4 <= tail.length; index += 1) assert.equal(text.includes(tail.slice(index, index + 4)), false, label);
+    assert.equal(text.includes('shpat'), false, label);
+  };
+  const credentials = { slackApi: { id: '7', name: 'Main' } };
+  for (const name of [token, spaced, dashed, `Post ${token}`]) {
+    const result = importN8nWorkflow({
+      name: 'Named',
+      nodes: [manual, { name, type: 'n8n-nodes-base.slack', parameters: {}, credentials }],
+      connections: { Start: main([name]) },
+    });
+    const [mapping] = result.credentialMappings;
+    assertClean(result.credentialMappings, name);
+    assert.equal(mapping.n8nNodeName, '[redacted]');
+    assert.equal(mapping.targetFlowNodeId, 'node_1');
+    assert.match(mapping.suggestedCredentialRef, /^connect:slack\/bot_token_cred_0$/);
+    assert.ok(result.definition.nodes.some(node => node.id === mapping.targetFlowNodeId));
+    applyN8nCredentialMappings(result.definition, [{ ...mapping, connectProfile: mapping.suggestedConnectProfile }]);
+
+    const http = httpWorkflow(bearer, { httpBearerAuth: { id: '9', name: 'Prod' } });
+    http.nodes[1].name = name;
+    http.connections = { Start: main([name]) };
+    const bound = importN8nWorkflow(http);
+    assertClean(bound.credentialMappings, name);
+    const headers = bound.definition.nodes.find(node => node.id === 'node_1').headers;
+    assert.equal(bound.credentialMappings[0].suggestedCredentialRef, headers.Authorization.$secretRef);
+  }
+
+  const oauthType = `${token}OAuth2Api`;
+  const byId = importN8nWorkflow(saasWorkflow('n8n-nodes-base.slack', credentials, { id: token }));
+  const byType = importN8nWorkflow(saasWorkflow('n8n-nodes-base.slack', { [token]: { id: '7', name: 'Main' } }));
+  const byOauthType = importN8nWorkflow(httpWorkflow({ authentication: 'predefinedCredentialType', nodeCredentialType: oauthType }));
+  for (const result of [byId, byType, byOauthType]) {
+    assert.equal(result.credentialMappings.length, 1);
+    assert.equal(result.credentialMappings[0].n8nNodeName, '[redacted]');
+    assertClean(result.credentialMappings, 'field');
+  }
+
+  const owner = agentWorkflow({ text: 'Hi' }, [{ name: 'Model', type: '@n8n/n8n-nodes-langchain.lmChatOpenAi', parameters: {}, credentials: { openAiApi: { id: '3', name: 'OpenAI' } } }], { Model: ai('ai_languageModel', 'Agent') });
+  const renamed = JSON.parse(JSON.stringify(owner).replaceAll('"Agent"', JSON.stringify(token)));
+  assertClean(importN8nWorkflow(renamed).credentialMappings, 'owner');
 });

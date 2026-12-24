@@ -3,9 +3,11 @@ export type LiquidConstant = null | boolean | number | string | readonly LiquidC
 export interface LiquidFold {
   readonly runs: readonly string[];
   readonly constant?: LiquidConstant;
+  readonly probes: readonly LiquidConstant[];
 }
 
-export const LIQUID_DYNAMIC: LiquidFold = { runs: ['', ''] };
+export const LIQUID_DYNAMIC: LiquidFold = { runs: ['', ''], probes: ['', 0] };
+export const LIQUID_DYNAMIC_LIST: LiquidFold = { runs: ['', ''], probes: [[], ['0']] };
 export const LIQUID_BLANKS = '\0\t\n\v\f\r ';
 
 const MAX_EXPANSION_CHARS = 65_536;
@@ -36,12 +38,16 @@ function textOf(value: LiquidConstant): string {
   return String(value);
 }
 
-function renderConstant(value: LiquidConstant): string {
+export function renderConstant(value: LiquidConstant): string {
   return typeof value === 'object' && value !== null ? value.map(renderConstant).join('') : textOf(value);
 }
 
 export function foldConstant(constant: LiquidConstant): LiquidFold {
-  return { constant, runs: [renderConstant(constant)] };
+  return { constant, runs: [renderConstant(constant)], probes: LIQUID_DYNAMIC.probes.map(() => constant) };
+}
+
+export function probeTexts(probe: LiquidConstant): readonly string[] {
+  return typeof probe === 'object' && probe !== null ? probe.map(renderConstant) : [renderConstant(probe)];
 }
 
 export function joinRuns(left: readonly string[], right: readonly string[]): string[] {
@@ -238,13 +244,23 @@ function foldDynamicFilter(name: string, value: LiquidFold, args: readonly Liqui
   }
 }
 
-export function foldFilter(name: string, value: LiquidFold, args: readonly LiquidFold[], allowFalse: boolean): LiquidFold {
-  const constants = args.flatMap(argument => (argument.constant === undefined ? [] : [argument.constant]));
-  if (value.constant === undefined || constants.length !== args.length) return { runs: foldDynamicFilter(name, value, args) };
+function attemptFilter(name: string, value: LiquidConstant, args: readonly LiquidConstant[], allowFalse: boolean): LiquidConstant | undefined {
   try {
-    return foldConstant(applyFilter(name, value.constant, constants, allowFalse));
+    return applyFilter(name, value, args, allowFalse);
   } catch (error) {
-    if (error instanceof LiquidRuntimeFailure) return LIQUID_DYNAMIC;
+    if (error instanceof LiquidRuntimeFailure) return undefined;
     throw error;
   }
+}
+
+export function foldFilter(name: string, value: LiquidFold, args: readonly LiquidFold[], allowFalse: boolean): LiquidFold {
+  const constants = args.flatMap(argument => (argument.constant === undefined ? [] : [argument.constant]));
+  if (value.constant === undefined || constants.length !== args.length) {
+    const probes = LIQUID_DYNAMIC.probes.map(
+      (seed, index) => attemptFilter(name, value.probes[index] ?? null, args.map(argument => argument.probes[index] ?? null), allowFalse) ?? seed,
+    );
+    return { runs: foldDynamicFilter(name, value, args), probes };
+  }
+  const folded = attemptFilter(name, value.constant, constants, allowFalse);
+  return folded === undefined ? LIQUID_DYNAMIC : foldConstant(folded);
 }

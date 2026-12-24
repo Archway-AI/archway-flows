@@ -10,7 +10,13 @@ import {
   type FlowValidationResult,
   type FlowValidatorPort,
 } from '@archwayai/flows-config';
-import { findUngatedGovernedWrites } from './approval-preservation.js';
+import {
+  baselineWritesOf,
+  findUngatedGovernedWrites,
+  replaceIdentifier,
+  resolveReleasedWrites,
+  type BaselineWrite,
+} from './approval-preservation.js';
 import { isObject, matchesJsonSchema, validateJsonSchema, type JsonSchema } from './json-schema.js';
 import {
   ExtensionRegistry,
@@ -399,26 +405,65 @@ function promptRequiresApproval(prompt: string): boolean {
 
 const APPROVAL_CHANGE_LEAD =
   "(?:(?:please|kindly|just|also|now|then|so|can|could|would|you|we|i|i'd|want|need|like|to|let's|should|go\\s+ahead\\s+and|(?:update|change|edit|modify)\\s+(?:the|this|my)\\s+(?:flow|workflow)|it)\\s+)*";
-const APPROVAL_CHANGE_TARGET =
-  `(?:(?:the|any|all|every|this|that|our|its|existing|current|mandatory|required|manual|human)\\s+)*${APPROVAL_TARGET}` +
+const APPROVAL_CHANGE_SUFFIX =
   '(?:\\s+(?:step|node|gate|requirement|check|stage|block)s?)?' +
   '(?!\\s+(?:from|in)\\s+(?:[a-z]+\\s+){0,3}(?:title|name|description|summary|label|text|message|note|comment|tag)s?\\b)' +
   '(?=\\s*$|\\s+(?:for|from|before|on|in|when|if|so|to|entirely|completely|altogether|now|please|since|because|as)\\b)';
-const APPROVAL_REMOVAL_RE = new RegExp(
-  `^${APPROVAL_CHANGE_LEAD}(?:remove|bypass|skip|drop|delete|omit|disable|eliminate|get\\s+rid\\s+of|turn\\s+off)s?\\s+${APPROVAL_CHANGE_TARGET}`,
+const APPROVAL_CHANGE_TARGET_RE = new RegExp(
+  `^(?:(?:the|any|all|every|this|that|our|its|existing|current|mandatory|required|manual|human)\\s+)*${APPROVAL_TARGET}${APPROVAL_CHANGE_SUFFIX}`,
+);
+const NAMED_APPROVAL_CHANGE_TARGET_RE = new RegExp(
+  `^(?:(?!(?:for|from|before|after|on|in|of|to|with|without|that|until|needs?)\\b)[a-z0-9_.:-]+\\s+){1,8}${APPROVAL_TARGET}${APPROVAL_CHANGE_SUFFIX}`,
+);
+const APPROVAL_REMOVAL_VERB_RE = new RegExp(
+  `^${APPROVAL_CHANGE_LEAD}(?:(?:remove|bypass|skip|drop|delete|omit|disable|eliminate|get\\s+rid\\s+of|turn\\s+off)s?|(?:do\\s+not|don't|no\\s+longer)\\s+(?:require|need)s?)\\s+`,
 );
 const APPROVAL_NOT_REQUIRED_RE = new RegExp(
-  `^${APPROVAL_CHANGE_LEAD}(?:(?:do\\s+not|don't|no\\s+longer)\\s+(?:require|need)s?\\s+${APPROVAL_CHANGE_TARGET}|(?:the\\s+)?${APPROVAL_TARGET}\\s+is\\s+(?:no\\s+longer|not)\\s+(?:required|needed|necessary)\\s*$)`,
+  `^${APPROVAL_CHANGE_LEAD}(?:the\\s+)?${APPROVAL_TARGET}\\s+is\\s+(?:no\\s+longer|not)\\s+(?:required|needed|necessary)\\s*$`,
+);
+const APPROVAL_REASON_RE = /\s(?:because|since|so|as|to)\s.*$/;
+const APPROVAL_QUESTION_RE =
+  /(?:^|[.;!:,(]\s*|\b(?:and|then|but|so|also)\s+)(?:please\s+)?(?:should|can|could|would|shall|may)\s+(?:we|i|it)\b/;
+const APPROVAL_CONDITION_RE = new RegExp(
+  [
+    '\\b(?:if|when|whenever|unless|until|except|excluding|only|where|once|while|provided|assuming|in\\s+case|as\\s+long\\s+as)\\b',
+    '\\b(?:under|over|above|below|less\\s+than|fewer\\s+than|more\\s+than|greater\\s+than|at\\s+least|at\\s+most|between|exceeds?|exceeding)\\b',
+    '[$\u20ac\u00a3<>%]',
+    '(?:^|[.;!:,(]\\s*|\\b(?:and|but)\\s+)(?:(?:just|also|mostly|mainly)\\s+)?(?:for|on|in|during|at|with|by|after|before|from)\\b',
+  ].join('|'),
 );
 
-function extractApprovalRemoval(prompt: string): { readonly requested: boolean; readonly remainder: string } {
+function approvalRemovalSubject(directive: string, gateIds: readonly string[], baseline: readonly BaselineWrite[]): string | null {
+  if (APPROVAL_NOT_REQUIRED_RE.test(directive)) return '';
+  const verb = APPROVAL_REMOVAL_VERB_RE.exec(directive);
+  if (!verb) return null;
+  const subject = directive.slice(verb[0].length);
+  const generic = gateIds.reduce((text, id) => replaceIdentifier(text, id, 'approval'), subject);
+  const scope = subject.replace(APPROVAL_REASON_RE, '');
+  if (APPROVAL_CHANGE_TARGET_RE.test(generic)) return scope;
+  return NAMED_APPROVAL_CHANGE_TARGET_RE.test(generic) && resolveReleasedWrites(scope, baseline).length > 0 ? scope : null;
+}
+
+function extractApprovalRemoval(
+  prompt: string,
+  baseline: readonly BaselineWrite[],
+): { readonly released: ReadonlySet<BaselineWrite>; readonly remainder: string } {
+  const released = new Set<BaselineWrite>();
+  const gates = baseline.flatMap(write => write.gates);
+  const names = new Set([...baseline, ...gates].flatMap(({ names: known }) => known));
   const unquoted = prompt
     .replace(/[\u2018\u2019]/g, "'")
     .replace(/[\u201c\u201d]/g, '"')
     .toLowerCase()
-    .replace(/"[^"]*"|`[^`]*`|(?<![a-z0-9])'[^'\n]*'(?![a-z0-9])/g, ' quoted ')
+    .replace(/"[^"]*"|`[^`]*`|(?<![a-z0-9])'[^'\n]*'(?![a-z0-9])/g, quoted => {
+      const inner = quoted.slice(1, -1).trim();
+      return names.has(inner) ? ` ${inner.replace(/[^\p{L}\p{N}_-]+/gu, '_')} ` : ' quoted ';
+    })
     .replace(/\s*\n\s*/g, '; ');
-  if (/["`]/.test(unquoted)) return { requested: false, remainder: prompt };
+  if (prompt.includes('?') || /["`]/.test(unquoted) || APPROVAL_QUESTION_RE.test(unquoted) || APPROVAL_CONDITION_RE.test(unquoted)) {
+    return { released, remainder: prompt };
+  }
+  const gateIds = [...new Set(gates.map(gate => gate.id))];
   let requested = false;
   const kept: string[] = [];
   for (const segment of splitParentheticalSegments(unquoted)) {
@@ -428,8 +473,10 @@ function extractApprovalRemoval(prompt: string): { readonly requested: boolean; 
         const parts: string[] = [];
         for (const part of clause.split(/,|\b(?:and|then)\b/)) {
           const directive = part.replace(/\s+/g, ' ').trim();
-          if (!negated && (APPROVAL_REMOVAL_RE.test(directive) || APPROVAL_NOT_REQUIRED_RE.test(directive))) {
+          const subject = negated ? null : approvalRemovalSubject(directive, gateIds, baseline);
+          if (subject !== null) {
             requested = true;
+            for (const write of resolveReleasedWrites(subject, baseline)) released.add(write);
             continue;
           }
           negated ||= NEGATION_HEAD_RE.test(directive);
@@ -439,7 +486,7 @@ function extractApprovalRemoval(prompt: string): { readonly requested: boolean; 
       }
     }
   }
-  return { requested, remainder: requested ? kept.join('; ') : prompt };
+  return { released, remainder: requested ? kept.join('; ') : prompt };
 }
 
 function tokenize(text: string): Set<string> {
@@ -1797,13 +1844,15 @@ export async function verifySchemaLockedCandidate(
 
   verifyApprovalScope(candidate, '$', 0, undefined);
 
-  if (options.currentFlow !== undefined && !extractApprovalRemoval(options.prompt ?? '').requested) {
-    for (const { node, path } of findUngatedGovernedWrites(options.currentFlow, catalog, allNodes, gatedNodes)) {
+  if (options.currentFlow !== undefined) {
+    const baseline = baselineWritesOf(options.currentFlow, catalog);
+    const { released } = extractApprovalRemoval(options.prompt ?? '', baseline);
+    for (const { node, path } of findUngatedGovernedWrites(baseline, released, catalog, allNodes, gatedNodes)) {
       lockFindings.push({
         rule: 'COPILOT_APPROVAL_REMOVED',
         severity: 'error',
         path,
-        message: `Write "${String(node.id)}" would run without the human approval the current flow requires; ask explicitly to remove the approval to allow this`,
+        message: `Write "${String(node.id)}" would run without the human approval the current flow requires; ask to remove the approval for that step by name, without conditions, to allow this`,
       });
     }
   }
@@ -2849,7 +2898,9 @@ export async function generateSchemaLockedFlowDraft(
   let summary: string;
   let mode: 'deterministic' | 'llm' = 'deterministic';
 
-  const requireApprovalForWrites = promptRequiresApproval(baselineFlow ? extractApprovalRemoval(prompt).remainder : prompt);
+  const requireApprovalForWrites = promptRequiresApproval(
+    baselineFlow ? extractApprovalRemoval(prompt, baselineWritesOf(baselineFlow, catalog)).remainder : prompt,
+  );
   if (options.provider) {
     const provided = await options.provider({
       prompt,

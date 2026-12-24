@@ -9,11 +9,18 @@ export interface CandidateNode {
   readonly path: string;
 }
 
-interface BaselineWrite {
+interface ApprovalGate {
   readonly id: string;
+  readonly names: readonly string[];
+}
+
+export interface BaselineWrite {
+  readonly id: string;
+  readonly names: readonly string[];
   readonly action: string;
   readonly args: string;
   readonly governed: boolean;
+  readonly gates: readonly ApprovalGate[];
 }
 
 interface NodeScope {
@@ -23,6 +30,15 @@ interface NodeScope {
 
 const DECLINED_PORTS: ReadonlySet<unknown> = new Set(['rejected', 'expired']);
 const READ_ONLY_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS']);
+const WARRANT_SOURCE_RE = /^steps\.([A-Za-z0-9_-]+)\.output\.warrant$/;
+const SCOPE_FILLER_WORDS: ReadonlySet<string> = new Set(
+  (
+    'a an the this that these those our my its any all every each existing current mandatory required manual human ' +
+    'approval approvals approve approved review reviews sign off signoff signoffs ledger ledgers ' +
+    'step steps node nodes gate gates requirement requirements check checks stage stages block blocks action actions tool tools write writes call calls ' +
+    'for from before on in of to flow workflow entirely completely altogether now please'
+  ).split(' '),
+);
 
 function isFlowNode(value: unknown): value is FlowNode {
   return isObject(value) && typeof value.id === 'string' && typeof value.type === 'string';
@@ -42,15 +58,14 @@ function childScopes(value: unknown): NodeScope[] {
   return Array.isArray(value.nodes) ? [scopeOf(value.nodes, value.edges)] : Object.values(value).flatMap(childScopes);
 }
 
-function approvedNodeIds(scope: NodeScope): Set<string> {
+function approvedNodeIds(scope: NodeScope, approvalId: string): Set<string> {
   const targets = new Map<string, string[]>();
   for (const edge of scope.edges) {
     const known = targets.get(edge.from);
     if (known) known.push(edge.to);
     else targets.set(edge.from, [edge.to]);
   }
-  const approvals = new Set(scope.nodes.filter(node => node.type === 'approval').map(node => node.id));
-  const pending = scope.edges.filter(edge => approvals.has(edge.from) && !DECLINED_PORTS.has(edge.port)).map(edge => edge.to);
+  const pending = scope.edges.filter(edge => edge.from === approvalId && !DECLINED_PORTS.has(edge.port)).map(edge => edge.to);
   const reached = new Set<string>();
   while (pending.length > 0) {
     const id = pending.pop()!;
@@ -73,23 +88,92 @@ function actionOf(node: Record<string, unknown>): string {
   return typeof node.tool === 'string' ? `tool:${node.tool}` : `type:${String(node.type)}`;
 }
 
-function collectBaselineWrites(scope: NodeScope, catalog: CopilotCatalog, inherited: boolean): BaselineWrite[] {
-  const approved = approvedNodeIds(scope);
+function namesOf(...values: readonly unknown[]): string[] {
+  return values.filter((value): value is string => typeof value === 'string' && value !== '').map(value => value.toLowerCase());
+}
+
+function collectBaselineWrites(scope: NodeScope, catalog: CopilotCatalog, inherited: readonly ApprovalGate[]): BaselineWrite[] {
+  const approvals = scope.nodes
+    .filter(node => node.type === 'approval')
+    .map(node => ({ gate: { id: node.id.toLowerCase(), names: namesOf(node.id, node.title) }, nodeId: node.id, reached: approvedNodeIds(scope, node.id) }));
+  const gatesOf = (node: FlowNode): readonly ApprovalGate[] => {
+    if (node.warrantRef === undefined) return [...inherited, ...approvals.filter(({ reached }) => reached.has(node.id)).map(({ gate }) => gate)];
+    const source = isObject(node.warrantRef) ? WARRANT_SOURCE_RE.exec(String(node.warrantRef.$expr))?.[1] : undefined;
+    const own = approvals.find(({ nodeId }) => nodeId === source)?.gate;
+    return [...inherited, own ?? { id: source?.toLowerCase() ?? '', names: namesOf(source) }];
+  };
   return scope.nodes.flatMap(node => {
-    const governed = inherited || approved.has(node.id) || node.warrantRef !== undefined;
-    const nested = Object.values(node).flatMap(childScopes).flatMap(child => collectBaselineWrites(child, catalog, governed));
+    const gates = gatesOf(node);
+    const nested = Object.values(node).flatMap(childScopes).flatMap(child => collectBaselineWrites(child, catalog, gates));
     if (!isBaselineWrite(node, catalog)) return nested;
-    return [{ id: node.id, action: actionOf(node), args: canonicalizeJson(node.args ?? {}), governed }, ...nested];
+    const write = {
+      id: node.id,
+      names: namesOf(node.id, node.title, node.tool),
+      action: actionOf(node),
+      args: canonicalizeJson(node.args ?? {}),
+      governed: gates.length > 0,
+      gates,
+    };
+    return [write, ...nested];
   });
 }
 
+export function baselineWritesOf(currentFlow: Record<string, unknown>, catalog: CopilotCatalog): BaselineWrite[] {
+  return childScopes(currentFlow).flatMap(scope => collectBaselineWrites(scope, catalog, []));
+}
+
+export function replaceIdentifier(text: string, identifier: string, replacement: string): string {
+  if (/^[a-z]*$/.test(identifier)) return text;
+  const escaped = identifier.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return text.replace(new RegExp(`(?<![a-z0-9_-])${escaped}(?![a-z0-9_-])`, 'g'), replacement);
+}
+
+function scopeWords(text: string): Set<string> {
+  const words = text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(word => word !== '' && !SCOPE_FILLER_WORDS.has(word));
+  return new Set(words.map(word => (word.length > 3 ? word.replace(/s$/, '') : word)));
+}
+
+function matchByWords<T extends { readonly names: readonly string[] }>(candidates: readonly T[], wanted: ReadonlySet<string>): T[] {
+  const covering = (exact: boolean): T[] =>
+    candidates.filter(({ names }) =>
+      names.some(name => {
+        const words = scopeWords(name);
+        return (!exact || words.size === wanted.size) && [...wanted].every(word => words.has(word));
+      }),
+    );
+  const exact = covering(true);
+  return exact.length > 0 ? exact : covering(false);
+}
+
+export function resolveReleasedWrites(subject: string, baseline: readonly BaselineWrite[]): BaselineWrite[] {
+  const governed = baseline.filter(write => write.governed);
+  const gates = [...new Set(governed.flatMap(write => write.gates))];
+  const mentions = (name: string): boolean => replaceIdentifier(subject, name, '') !== subject;
+  const namedGates = gates.filter(gate => mentions(gate.id));
+  const namedWrites = baseline.filter(write => write.names.some(mentions));
+  if (namedGates.length > 1 || namedWrites.length > 1) return [];
+  const behindOnly = (gate: ApprovalGate): BaselineWrite[] => governed.filter(write => write.gates.every(candidate => candidate === gate));
+  const pool = (namedGates[0] ? behindOnly(namedGates[0]) : baseline).filter(write => namedWrites.length === 0 || namedWrites.includes(write));
+  const identifiers = [...namedGates.map(gate => gate.id), ...namedWrites.flatMap(write => write.names)];
+  const wanted = scopeWords(identifiers.reduce((text, name) => replaceIdentifier(text, name, ' '), subject));
+  if (wanted.size === 0) {
+    if (namedGates.length > 0 || namedWrites.length > 0) return pool.filter(write => write.governed);
+    return gates.length === 1 || /^(?:the\s+)?(?:all|every)\b/.test(subject) ? governed : [];
+  }
+  const matched = matchByWords(pool, wanted);
+  if (matched.length > 0 || namedWrites.length > 0) return matched.length === 1 ? matched.filter(write => write.governed) : [];
+  const matchedGates = matchByWords(namedGates.length > 0 ? namedGates : gates, wanted);
+  return matchedGates.length === 1 ? behindOnly(matchedGates[0]!) : [];
+}
+
 export function findUngatedGovernedWrites(
-  currentFlow: Record<string, unknown>,
+  baselineWrites: readonly BaselineWrite[],
+  released: ReadonlySet<BaselineWrite>,
   catalog: CopilotCatalog,
   candidateNodes: readonly CandidateNode[],
   gatedNodes: ReadonlySet<Record<string, unknown>>,
 ): CandidateNode[] {
-  const baseline = childScopes(currentFlow).flatMap(scope => collectBaselineWrites(scope, catalog, false));
+  const baseline = baselineWrites.map(write => (released.has(write) ? { ...write, governed: false } : write));
   const governed = baseline.filter(write => write.governed);
   if (governed.length === 0) return [];
   const governedIds = new Set(governed.map(write => write.id));

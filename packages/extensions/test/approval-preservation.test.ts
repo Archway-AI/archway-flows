@@ -193,3 +193,91 @@ test('only an explicit request to remove approval permits an ungated write', asy
     assert.ok(!result.ok && result.findings?.some(finding => /^COPILOT_APPROVAL_RE/.test(finding.rule)), prompt);
   }
 });
+
+test('removing one approval never releases another governed write', async () => {
+  const tagArgs = { order_id: orderId, tag: 'vip' };
+  const tagApproval: Json = {
+    ...humanApproval,
+    id: 'tag_approval',
+    title: 'Approve tag',
+    ledgerAction: 'commerce.add.order.tag',
+    governedTool: 'commerce_add_order_tag',
+    governedSchemaHash: catalog.tools.get('commerce_add_order_tag')!.schemaHash,
+    governedArgs: tagArgs,
+  };
+  const gatedTag = write('tag_order', 'commerce_add_order_tag', tagArgs, 'tag_approval');
+  const declined: Json = { id: 'declined', type: 'noop', title: 'Declined' };
+  const gate = (approval: string, target: string): [string, string, string][] => [
+    [approval, 'approved', target],
+    [approval, 'rejected', 'declined'],
+    [approval, 'expired', 'declined'],
+  ];
+  const current = flow('Hold orders', [tagApproval, gatedTag, humanApproval, hold('human_approval'), declined], [
+    ['on_paid', 'out', 'tag_approval'],
+    ...gate('tag_approval', 'tag_order'),
+    ['on_paid', 'out', 'human_approval'],
+    ...gate('human_approval', 'hold_order'),
+  ]);
+  const withoutTagApproval = gated('Hold orders', [tag('vip')]);
+  const withoutHoldApproval = flow('Hold orders', [tagApproval, gatedTag, hold(), declined], [
+    ['on_paid', 'out', 'tag_approval'],
+    ...gate('tag_approval', 'tag_order'),
+    ['on_paid', 'out', 'hold_order'],
+  ]);
+  const withoutEither = linear('Hold orders', tag('vip'), hold());
+  const candidates = { tag: withoutTagApproval, hold: withoutHoldApproval, both: withoutEither };
+  for (const [name, candidate] of Object.entries({ current, ...candidates })) {
+    const alone = await verify(candidate);
+    assert.equal(alone.ok, true, `${name}: ${JSON.stringify(alone)}`);
+  }
+  const permitted = async (prompt: string): Promise<string[]> => {
+    const allowed: string[] = [];
+    for (const [name, candidate] of Object.entries(candidates)) {
+      const found = rules(await verify(candidate, current, prompt));
+      if (found.length === 0) allowed.push(name);
+      else assert.deepEqual(found, ['COPILOT_APPROVAL_REMOVED'], `${name}: ${prompt}`);
+      const drafted = await generateSchemaLockedFlowDraft({ prompt, currentFlow: current }, { manifests, validator, provider: () => ({ ok: true, definition: candidate }) });
+      assert.equal(drafted.ok, found.length === 0, `${name}: ${prompt}: ${JSON.stringify(drafted)}`);
+    }
+    return allowed;
+  };
+  for (const prompt of [
+    'Remove the approval for the order tag step',
+    'Remove the tag_order approval',
+    'Delete tag_approval',
+    'Skip approval for commerce_add_order_tag',
+    'Remove the approval for "tag_order"',
+    'Remove the approval for the tag step because it is slow',
+  ]) assert.deepEqual(await permitted(prompt), ['tag'], prompt);
+  for (const prompt of ['Remove the approval for hold_order', 'Remove human_approval', 'Drop the hold approval']) {
+    assert.deepEqual(await permitted(prompt), ['hold'], prompt);
+  }
+  for (const prompt of ['Remove all approvals', 'Skip every approval']) assert.deepEqual(await permitted(prompt), ['tag', 'hold', 'both'], prompt);
+  for (const prompt of [
+    'Skip approval for orders under $50',
+    'Should we remove the approval?',
+    'Should we remove the approval for tag_order',
+    'Can we skip all approvals?',
+    'Remove the approval',
+    'Remove the approval for the order step',
+    'Remove the approval for the refund step',
+    'Remove the approval for tag_order when the total is low',
+    'If the order is small, remove the approval for tag_order',
+    'For small orders, remove all approvals',
+    'Remove all approvals unless the order is large',
+    'Remove all approvals (only for small orders)',
+    'Remove all approvals. For small orders.',
+    'Remove the approval for tag_order on weekends',
+    'Remove tag_order before approval',
+    'Do not remove the approval for tag_order',
+  ]) assert.deepEqual(await permitted(prompt), [], prompt);
+});
+
+test('a lone approval is not released by a scoped, conditional or tentative request', async () => {
+  const current = gated('Hold orders', [tag('vip')]);
+  const candidate = linear('Hold orders', tag('vip'), hold());
+  for (const prompt of ['Remove the approval for the order tag step', 'Skip approval for orders under $50', 'Should we remove the approval?', 'For orders under $50, skip approval']) {
+    assert.deepEqual(rules(await verify(candidate, current, prompt)), ['COPILOT_APPROVAL_REMOVED'], prompt);
+  }
+  assert.equal((await verify(candidate, current, 'Remove the approval for the hold step')).ok, true);
+});

@@ -229,7 +229,7 @@ test('raw credentials are refused and never echoed', () => {
 });
 
 test('secrets split across literal filters are refused like append', () => {
-  const head = 'shpat_';
+  const head = ['shpat', ''].join('_');
   const tail = '0123456789abcdef';
   const digits = '1234567890123456';
   for (const template of [
@@ -271,7 +271,7 @@ test('secrets split across literal filters are refused like append', () => {
 });
 
 test('ordinary prefixes and numbers are not mistaken for credentials', async () => {
-  assert.equal(await render("{{ 'shpat_' | append: 12 }}"), 'shpat_12');
+  assert.equal(await render(`{{ '${['shpat', ''].join('_')}' | append: 12 }}`), ['shpat', '12'].join('_'));
   assert.equal(await render("{{ a | prepend: 'Order #' | append: 1001 }}", { a: 'A' }), 'Order #A1001');
   assert.equal(await render("Bearer {{ a | append: '!' }}", { a: 'x' }), 'Bearer x!');
 });
@@ -346,4 +346,31 @@ test('variable binding stays fast for the largest accepted templates', () => {
   assert.equal(translated.mode, 'quickjs');
   assert.equal(Object.keys(translated.input).length, LIQUID_MAX_VARIABLES);
   assert.ok(elapsed < 250, `${elapsed} ms`);
+});
+
+test('credentials that only appear once a variable is blank or zero are refused', () => {
+  const head = ['shpat', ''].join('_');
+  const tail = ['a1b2c3d4e5', 'f6a7b8c9d0'].join('');
+  for (const template of [
+    `{{ x | times: 0 | plus: 1234567890 | append: "abcdefgh" | prepend: "${head}" }}`,
+    `{{ x | append: "${head},!" | split: "," | first }}${tail}`,
+    `{{ x | append: "!,${head}" | split: "," | last }}${tail}`,
+    `{{ x | append: "${head}QQ${tail}" | split: "QQ" | join: "" }}`,
+    `{{ x | plus: 1234567890123456 | prepend: "${head}" }}`,
+    `{{ x | divided_by: y | times: 0 | plus: 1234567890123456 | prepend: "${head}" }}`,
+    `{{ x | size | plus: 1234567890123456 | prepend: "${head}" }}`,
+    `{{ customer.tags | size | times: 0 | plus: 1234567890123456 | prepend: "${head}" }}`,
+  ]) {
+    const translated = translate(template);
+    assert.equal(translated.mode, 'unsupported', template);
+    assert.deepEqual(translated.liquidTranslations, [
+      { source: '[redacted]', targetKind: 'unsupported', warnings: ['the template contains a raw credential'] },
+    ], template);
+  }
+});
+
+test('probing variables leaves ordinary split and arithmetic templates translatable', async () => {
+  assert.equal(await render('{{ a | append: ",z" | split: "," | first }}-{{ b | times: 0 | plus: 1234567890 }}', { a: 'x', b: 4 }), 'x-1234567890');
+  assert.equal(await render('{{ a | divided_by: b }}', { a: 8, b: 2 }), '4');
+  assert.equal(await render('{{ a | first }}', { a: ['x'] }), 'x');
 });

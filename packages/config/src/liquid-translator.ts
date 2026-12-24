@@ -6,7 +6,10 @@ import {
   joinRuns,
   LIQUID_BLANKS,
   LIQUID_DYNAMIC,
+  LIQUID_DYNAMIC_LIST,
   LiquidExpansionError,
+  probeTexts,
+  renderConstant,
   type LiquidFold,
 } from './liquid-fold.js';
 import { scanRawSecrets } from './secret-scanner.js';
@@ -438,25 +441,28 @@ class TemplateCompiler {
   readonly warnings = new Set<string>();
   readonly literals: string[] = [];
   private readonly variables = new Map<string, string>();
-  private foldedChars = 0;
+  private readonly scannedChars = [0, ...LIQUID_DYNAMIC.probes.map(() => 0)];
 
   constructor(private readonly options: LiquidTranslateOptions) {}
 
   compile(parts: readonly TemplatePart[]): string {
     this.use('render');
     let output: readonly string[] = [''];
+    let probed = LIQUID_DYNAMIC.probes.map(() => '');
     const pieces = parts.map(part => {
       if ('text' in part) {
         this.literals.push(part.text);
         output = joinRuns(output, [part.text]);
+        probed = probed.map(text => text + part.text);
         return js(part.text);
       }
       const value = part.filters.reduce<CompiledValue>((current, call, index) => this.filter(current, call, index), this.operand(part.value));
       if (value.kind === 'list') return unsupported('a list is inserted into text; add a join filter');
       output = joinRuns(output, value.fold.runs);
+      probed = probed.map((text, index) => text + renderConstant(value.fold.probes[index] ?? null));
       return value.fold.constant === undefined ? `render(${value.js})` : js(value.fold.runs.join(''));
     });
-    this.inspect(output);
+    this.inspectFold({ runs: output, probes: probed });
     this.inspect([this.literals.join('')]);
     const prelude = Object.entries(PRELUDE)
       .filter(([name]) => this.needs.has(name))
@@ -464,10 +470,16 @@ class TemplateCompiler {
     return ['export default function run(input) {', ...prelude, `  return { value: ${pieces.join(' + ')} };`, '}'].join('\n');
   }
 
-  private inspect(runs: readonly string[]): void {
+  private inspectFold(fold: LiquidFold): void {
+    this.inspect(fold.runs);
+    fold.probes.forEach((probe, index) => this.inspect(probeTexts(probe), index + 1));
+  }
+
+  private inspect(runs: readonly string[], channel = 0): void {
     const joined = runs.join('');
-    this.foldedChars += joined.length;
-    if (joined.length > MAX_CONSTANT_CHARS || this.foldedChars > MAX_FOLDED_CHARS) {
+    const scanned = (this.scannedChars[channel] ?? 0) + joined.length;
+    this.scannedChars[channel] = scanned;
+    if (joined.length > MAX_CONSTANT_CHARS || scanned > MAX_FOLDED_CHARS) {
       return unsupported('the filters expand literal text beyond the supported size');
     }
     if (scanRawSecrets([...new Set([joined, ...runs])]).length > 0) throw new LiquidCredentialError();
@@ -512,7 +524,7 @@ class TemplateCompiler {
     const resolved = this.options.resolvePath(token.value);
     if (resolved === null) return unsupported(`variable "${token.value.slice(0, 120)}" cannot be resolved to a workflow path`);
     if (typeof resolved === 'string') return { js: this.bind(resolved), kind: 'any', fold: LIQUID_DYNAMIC };
-    return { js: `${this.use('csv')}(${this.bind(resolved.path)})`, kind: 'list', fold: LIQUID_DYNAMIC };
+    return { js: `${this.use('csv')}(${this.bind(resolved.path)})`, kind: 'list', fold: LIQUID_DYNAMIC_LIST };
   }
 
   private filter(value: CompiledValue, call: FilterCall, index: number): CompiledValue {
@@ -530,7 +542,7 @@ class TemplateCompiler {
       : numberText
         ? foldConstant(value.fold.runs.join(''))
         : foldFilter(name, value.fold, args.map(item => item.fold), call.allowFalse?.value === 'true');
-    this.inspect(fold.runs);
+    this.inspectFold(fold);
     const text = (code: string): CompiledValue => ({ js: code, kind: 'text', fold });
     const asText = (code: string): string => `${this.use('text')}(${code})`;
     if (Object.hasOwn(ARITHMETIC, name)) {
@@ -612,8 +624,10 @@ class TemplateCompiler {
     } else if (index > 0 && value.kind === 'text') {
       return unsupported('filter "date" must come before text filters');
     }
-    this.inspect(runs);
-    return { js: `${this.use('formatDate')}(${source}, at => ${formatter.js})`, kind: 'text', fold: { runs } };
+    const isLiteral = value.literal !== undefined;
+    const fold = { runs, probes: value.fold.probes.map(probe => (!isLiteral && (probe === '' || probe === null) ? probe : formatter.sample)) };
+    this.inspectFold(fold);
+    return { js: `${this.use('formatDate')}(${source}, at => ${formatter.js})`, kind: 'text', fold };
   }
 
   private dateFormat(format: string): DateFormat {

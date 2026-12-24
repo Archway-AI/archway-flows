@@ -860,6 +860,10 @@ function credentialSlug(raw: string): string {
   return raw.replace(/[^A-Za-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48) || 'http';
 }
 
+function holdsRawSecret(...values: readonly unknown[]): boolean {
+  return values.some(value => scanRawSecrets(value).length > 0 || (typeof value === 'string' && scanRawSecrets(value.replace(/[^A-Za-z0-9]+/g, '_')).length > 0));
+}
+
 function fnv1a(text: string, seed: number): string {
   let hash = seed >>> 0;
   for (let i = 0; i < text.length; i += 1) {
@@ -884,7 +888,7 @@ function credentialIdentityKey(
   const entry = isRecord(rawNode.credentials) ? rawNode.credentials[credentialType] : undefined;
   let identity = '';
   if (isRecord(entry)) {
-    if (scanRawSecrets([entry.id, entry.name]).length > 0) return nodeScopedCredentialKey(nodeId, credentialType);
+    if (holdsRawSecret(entry.id, entry.name)) return nodeScopedCredentialKey(nodeId, credentialType);
     if (typeof entry.id === 'string' && entry.id.trim()) identity = entry.id.trim();
     else if (typeof entry.id === 'number') identity = String(entry.id);
     else if (typeof entry.name === 'string' && entry.name.trim()) identity = entry.name.trim();
@@ -1065,7 +1069,7 @@ function planHttpAuth(params: RecordValue, connectProfileSlug: string, credKey: 
           guidance: `n8n credential type "${credentialType}" has no secret-free header equivalent; no secret reference was invented. Replace this node with an Archway Connect tool or configure supported header authentication in Studio.`,
         };
       }
-      const key = `oauth2_${credentialSlug(credentialType).slice(0, 24)}_${credKey}.access_token`;
+      const key = `oauth2_${holdsRawSecret(credentialType) ? 'custom' : credentialSlug(credentialType).slice(0, 24)}_${credKey}.access_token`;
       return {
         kind: 'header',
         header: 'Authorization',
@@ -1673,7 +1677,9 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   const disabledTriggerNode =
     triggerIndex < 0 ? rawNodes.find(node => isTriggerNodeType(node.type) && node.disabled === true) : undefined;
   const triggerRaw = triggerIndex >= 0 ? rawNodes[triggerIndex]! : null;
-  const triggerId = triggerRaw ? toSafeNodeId(triggerRaw.name, usedIds) : toSafeNodeId('trigger', usedIds);
+  const flowIdFor = (node: RawN8nNode): string =>
+    toSafeNodeId(holdsRawSecret(node.name, toSafeNodeId(node.name, new Set())) ? `node_${rawNodes.indexOf(node)}` : node.name, usedIds);
+  const triggerId = triggerRaw ? flowIdFor(triggerRaw) : toSafeNodeId('trigger', usedIds);
 
   const nameToId = new Map<string, string>();
   if (triggerRaw) nameToId.set(triggerRaw.name, triggerId);
@@ -1687,7 +1693,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   const structuredAgentIds = new Set<string>();
 
   for (const node of actionRawNodes) {
-    const id = toSafeNodeId(node.name, usedIds);
+    const id = flowIdFor(node);
     nameToId.set(node.name, id);
     if (node.disabled === true) {
       nodeTypeById.set(id, 'noop');
@@ -4400,7 +4406,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   const credentialMappings: N8nCredentialMapping[] = [];
   const finalNodes = new Map<string, RecordValue>([[triggerId, trigger], ...convertedNodes.map((node): [string, RecordValue] => [String(node.id), node])]);
   const mappingIds = new Set<string>();
-  const publicText = (value: string): string => (scanRawSecrets(value).length > 0 ? '[redacted]' : value.slice(0, 160));
+  const publicText = (value: string): string => (holdsRawSecret(value) ? '[redacted]' : value.slice(0, 160));
   for (const rawNode of rawNodes) {
     const lineage = new Set<string>();
     let ownerName = rawNode.name;
@@ -4429,14 +4435,16 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       for (; mappingIds.has(id); id = `${baseId}:${position}`) position += 1;
       mappingIds.add(id);
       const identity = source.inline ? null : credentialIdentityKey(rawNode, source.type, sourceNodeId, slug, null);
-      const holdsSecret = [source.name, source.type].some(value => scanRawSecrets(value).length > 0);
+      const declaredCredential = source.inline ? undefined : rawNode.credentials?.[source.type];
+      const credentialId = isRecord(declaredCredential) ? declaredCredential.id : undefined;
+      const holdsSecret = holdsRawSecret(rawNode.name, rawNode.id, sourceNodeId, source.name, credentialId, source.type);
       const suffix = holdsSecret
-        ? nodeScopedCredentialKey(sourceNodeId, position === 1 ? credentialType : `${credentialType}:${position}`)
+        ? `cred_${credentialMappings.length}`
         : (identity ?? `${credentialSlug(sourceNodeId).slice(0, 24)}_${fnv1a(`${slug}\0${sourceNodeId}\0${source.type}\0${source.name}`, 0x811c9dc5)}`);
       credentialMappings.push({
         id,
         n8nNodeId: publicText(rawNode.id),
-        n8nNodeName: publicText(rawNode.name),
+        n8nNodeName: holdsSecret ? '[redacted]' : publicText(rawNode.name),
         n8nNodeType: publicText(rawNode.type),
         credentialType,
         credentialName: publicText(source.name) || credentialType,
