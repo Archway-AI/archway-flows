@@ -18,13 +18,13 @@ import { TemplateRows } from './TemplatesPage';
 
 const FIRST_TEMPLATES = ['commerce-high-value-order-hold', 'helpdesk-vip-ai-triage', 'reviews-negative-sla-alert'];
 
+// The roles are written out because a table laid out as blocks loses them in Safari.
 const COLUMNS = (
-  <thead>
-    <tr>
-      <th scope="col">Automation</th>
-      <th scope="col">Starts when</th>
-      <th scope="col">State</th>
-      <th scope="col">Last run</th>
+  <thead role="rowgroup">
+    <tr role="row">
+      {['Automation', 'Starts when', 'State', 'Last run'].map(column => (
+        <th key={column} role="columnheader" scope="col">{column}</th>
+      ))}
     </tr>
   </thead>
 );
@@ -33,23 +33,23 @@ function AutomationRow({ row }: { row: StudioFlowSummary }) {
   const href = `/flows/${encodeURIComponent(row.slug)}`;
   const start = row.trigger && startsWhen(row.trigger);
   const state = flowState(row.status);
-  const result = row.lastRun ? runState(row.lastRun.status) : null;
+  const result = row.lastRun ? runState(row.lastRun) : null;
   const failed = result?.tone === 'failed';
   return (
-    <tr data-failed={failed || undefined}>
-      <td className="studio-auto-name">
+    <tr role="row" data-failed={failed || undefined}>
+      <td role="cell" className="studio-auto-name">
         <Link href={href}>{row.title}</Link>
         {row.lastRun && failed ? (
           <p>
-            <Link className="studio-auto-failed" href={`${href}?tab=runs&run=${encodeURIComponent(row.lastRun.id)}`}>
-              See what failed on the last run
+            <Link className="studio-auto-failed" href={`/runs?run=${encodeURIComponent(row.lastRun.id)}`}>
+              See what failed on the last run<span className="studio-sr-only"> of {row.title}</span>
             </Link>
           </p>
         ) : (
           row.description && <p>{row.description}</p>
         )}
       </td>
-      <td className="studio-auto-start">
+      <td role="cell" className="studio-auto-start">
         {start && (
           <span>
             {start.app ? (
@@ -63,17 +63,21 @@ function AutomationRow({ row }: { row: StudioFlowSummary }) {
           </span>
         )}
       </td>
-      <td>
+      <td role="cell">
         <Badge tone={state.tone}>
           <span className="studio-auto-dot" aria-hidden="true" />
           {state.label}
         </Badge>
       </td>
-      <td className="studio-auto-last">
+      <td role="cell" className="studio-auto-last">
         {row.lastRun === null && <span className="studio-muted">Never run</span>}
         {row.lastRun && result && (
           <>
-            {row.lastRun.startedAt && <span>{whenText(row.lastRun.startedAt)}</span>}
+            {(row.lastRun.dryRun || row.lastRun.startedAt) && (
+              <span>
+                {[row.lastRun.dryRun && 'Test run', row.lastRun.startedAt && whenText(row.lastRun.startedAt)].filter(Boolean).join(' · ')}
+              </span>
+            )}
             <StatusMark tone={result.tone}>{result.word}</StatusMark>
           </>
         )}
@@ -84,9 +88,9 @@ function AutomationRow({ row }: { row: StudioFlowSummary }) {
 
 export function AutomationTable({ rows }: { rows: readonly StudioFlowSummary[] }) {
   return (
-    <table className="studio-auto-table">
+    <table role="table" className="studio-auto-table">
       {COLUMNS}
-      <tbody>
+      <tbody role="rowgroup">
         {rows.map(row => (
           <AutomationRow key={row.slug} row={row} />
         ))}
@@ -197,13 +201,13 @@ function Loading() {
       <ListToolbar count="Loading…">
         <SearchField label="Search automations" value={search.get('q') ?? ''} onChange={q => setParam({ q })} />
       </ListToolbar>
-      <table className="studio-auto-table" aria-busy="true" aria-label="Loading automations">
+      <table role="table" className="studio-auto-table" aria-busy="true" aria-label="Loading automations">
         {COLUMNS}
-        <tbody aria-hidden="true">
+        <tbody role="rowgroup" aria-hidden="true">
           {[0, 1, 2, 3, 4].map(index => (
-            <tr key={index}>
+            <tr role="row" key={index}>
               {[0, 1, 2, 3].map(cell => (
-                <td key={cell}>
+                <td role="cell" key={cell}>
                   <div className="studio-skeleton" />
                 </td>
               ))}

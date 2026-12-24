@@ -28,4 +28,15 @@ describe('saving an imported automation', () => {
     expect((await saveImported(source, imported, '')).slug).toBe('paid-orders-2');
     await expect(saveImported(source, imported, 'paid-orders')).rejects.toMatchObject({ status: 409 });
   });
+
+  it('says without a server what starts an automation and how its last test run ended', async () => {
+    const source = createStandaloneDataSource();
+    const { slug } = await saveImported(source, blankAutomation('Paid orders', '', 'manual'), '');
+    const summary = async () => (await source.listFlowSummaries()).find(item => item.slug === slug);
+    expect(await summary()).toMatchObject({ trigger: { type: 'manual' }, lastRun: null });
+    const run = await source.simulateFlow(slug);
+    expect((await summary())?.lastRun).toMatchObject({ id: run.id, status: run.status, dryRun: true });
+    expect((await source.listRuns({ status: `failed,${run.status}` })).map(item => item.id)).toEqual([run.id]);
+    expect(await source.listRuns({ status: 'cancelled' })).toEqual([]);
+  });
 });

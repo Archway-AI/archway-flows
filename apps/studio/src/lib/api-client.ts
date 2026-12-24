@@ -94,6 +94,7 @@ function apiLastRun(value: unknown): StudioLastRun | null | undefined {
     ...(str(value.started_at) ? { startedAt: String(value.started_at) } : {}),
     ...(str(value.finished_at) ? { finishedAt: String(value.finished_at) } : {}),
     ...(str(value.error_summary) ? { errorSummary: String(value.error_summary) } : {}),
+    ...(value.awaiting_approval === true ? { awaitingApproval: true } : {}),
   };
 }
 function apiRun(row: ApiRecord): StudioRun {
@@ -102,7 +103,7 @@ function apiRun(row: ApiRecord): StudioRun {
   const elapsed = startedAt && finishedAt ? Date.parse(finishedAt) - Date.parse(startedAt) : NaN;
   const flowVersionId = str(row.flow_version_id);
   const isEmbeddedChild = row.is_embedded_child === true;
-  return { id: String(row.id ?? row.run_record_id ?? row.run_id ?? ''), flowSlug: String(row.flow_slug ?? ''), ...(flowVersionId ? { flowVersionId } : {}), ...(isEmbeddedChild ? { isEmbeddedChild: true } : {}), status: String(row.status ?? 'pending'), ...(startedAt ? { startedAt } : {}), ...(finishedAt ? { finishedAt } : {}), ...(Number.isFinite(elapsed) && elapsed >= 0 ? { durationMs: elapsed } : {}), ...(str(row.error_summary) ? { errorSummary: String(row.error_summary) } : {}), ...(str(row.flow_title) ? { flowTitle: String(row.flow_title) } : {}), ...(trigger ? { trigger } : {}), ...(str(row.pending_action_id) ? { pendingActionId: String(row.pending_action_id) } : {}) };
+  return { id: String(row.id ?? row.run_record_id ?? row.run_id ?? ''), flowSlug: String(row.flow_slug ?? ''), ...(flowVersionId ? { flowVersionId } : {}), ...(isEmbeddedChild ? { isEmbeddedChild: true } : {}), status: String(row.status ?? 'pending'), ...(startedAt ? { startedAt } : {}), ...(finishedAt ? { finishedAt } : {}), ...(Number.isFinite(elapsed) && elapsed >= 0 ? { durationMs: elapsed } : {}), ...(str(row.error_summary) ? { errorSummary: String(row.error_summary) } : {}), ...(str(row.flow_title) ? { flowTitle: String(row.flow_title) } : {}), ...(trigger ? { trigger } : {}), ...(row.awaiting_approval === true ? { awaitingApproval: true } : {}), ...(str(row.pending_action_id) ? { pendingActionId: String(row.pending_action_id) } : {}) };
 }
 function apiStep(row: ApiRecord): StudioRunStep {
   const started = str(row.started_at); const finished = str(row.finished_at);
@@ -505,7 +506,7 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
         if (pinWriteChains.get(key) === next) pinWriteChains.delete(key);
       }
     },
-    async listRuns(filters = {}) { const live = (await client.listRuns(filters)).runs.map(apiRun); const local = [...simulations.values()].filter(item => (!filters.flow || item.flowSlug === filters.flow) && (!filters.status || item.status === filters.status)); return [...local.reverse(), ...live]; },
+    async listRuns(filters = {}) { const live = (await client.listRuns(filters)).runs.map(apiRun); const statuses = filters.status?.split(','); const local = [...simulations.values()].filter(item => (!filters.flow || item.flowSlug === filters.flow) && (!statuses || statuses.includes(item.status))); return [...local.reverse(), ...live]; },
     async getRun(id) { const local = simulations.get(id); if (local) return structuredClone(local); const run = apiRun(await client.getRun(id)); if (!run.flowSlug) run.flowSlug = (await client.listRuns()).runs.map(apiRun).find(item => item.id === run.id)?.flowSlug ?? ''; return run; },
     async getRunSteps(id) { const local = simulations.get(id); return local ? structuredClone(local.steps ?? []) : (await client.getRunSteps(id)).steps.map(apiStep); },
     subscribeRunStream(id, handlers) {
