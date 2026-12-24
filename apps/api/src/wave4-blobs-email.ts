@@ -37,6 +37,24 @@ export async function removeOrgBlob(root: string, orgId: string, digest: string)
   return stored === null ? false : orgBlobStore(root).remove(orgId, stored);
 }
 
+export async function readStreamBounded(req: Request, maxBytes: number): Promise<Buffer | null> {
+  if (req.body === null) return Buffer.alloc(0);
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks, total);
+}
+
 function buildBlobRef(stored: { sha256: string; bytes: number }, contentType: string, filename: string | undefined): BlobRef | null {
   const ref = { $blob: { sha256: stored.sha256, contentType, bytes: stored.bytes, ...(filename === undefined ? {} : { filename }) } };
   return isBlobRef(ref) ? ref : null;
@@ -190,16 +208,18 @@ export function registerWave4BlobAndEmailRoutes(ctx: Wave4Context): void {
   app.use('/v1/blobs/:sha256', throttleBlobs);
 
   app.post('/v1/blobs', async (c, next) => {
-    const bytes = new Uint8Array(await c.req.arrayBuffer());
+    const original = c.req.raw;
+    const bytes = await readStreamBounded(original, WAVE4_BLOB_UPLOAD_MAX_BYTES);
+    if (bytes === null) return c.json({ ok: false, error: 'payload_too_large' }, 413);
     const contentType = mediaType(c.req.header('content-type'));
     if (isLegacyBase64Envelope(contentType, bytes)) {
+      c.req.raw = new Request(original.url, { method: original.method, headers: original.headers, body: bytes as BodyInit });
       await next();
       return;
     }
     const identity = c.get('identity');
     if (!ctx.blobDir) return c.json({ ok: false, error: 'blob_storage_not_configured' }, 503);
     if (bytes.byteLength < 1) return c.json({ ok: false, error: 'empty_blob' }, 400);
-    if (bytes.byteLength > WAVE4_BLOB_UPLOAD_MAX_BYTES) return c.json({ ok: false, error: 'payload_too_large' }, 413);
     const filename = decodeFilenameHeader(c.req.header('x-filename'));
     const preview = filename === null ? null : buildBlobRef({ sha256: '0'.repeat(64), bytes: bytes.byteLength }, contentType, filename);
     if (!preview) return c.json({ ok: false, error: contentType === '' ? 'content_type_required' : 'invalid_blob_metadata' }, 400);
@@ -314,7 +334,8 @@ export function registerWave4BlobAndEmailRoutes(ctx: Wave4Context): void {
     let secret: string | null;
     try { secret = await ctx.resolveWebhookSecret(flow.webhook_secret_ref, lookup.org_id); } catch { return unauthorized(); }
     if (!secret) return unauthorized();
-    const raw = Buffer.from(await c.req.arrayBuffer());
+    const raw = await readStreamBounded(c.req.raw, EMAIL_INGRESS_MAX_BODY_BYTES);
+    if (raw === null) return c.json({ ok: false, error: 'payload_too_large' }, 413, NO_REFERRER);
     if (!verifyWebhookSignatureDetailed(raw, c.req.header('x-archway-signature'), secret, { nowSec: ctx.nowSec() }).ok) return unauthorized();
     const limited = ctx.rateLimit('webhook', lookup.org_id);
     if (limited) return limited;

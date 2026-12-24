@@ -221,14 +221,12 @@ export class LocalDiskBlobStore implements BlobStorePort {
     if (!ORG_ID_RE.test(orgId) || !isValidBlobDigest(digest)) return false;
     const orgDir = await this.checkedOrgDir(orgId, false);
     if (!orgDir) return false;
-    const filePath = join(orgDir, `${digest}.blob`);
     try {
-      const stat = await lstat(filePath);
-      if (!stat.isFile()) return false;
-      await unlink(filePath);
+      await unlink(join(orgDir, `${digest}.blob`));
       return true;
-    } catch {
-      return false;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw error;
     }
   }
 }

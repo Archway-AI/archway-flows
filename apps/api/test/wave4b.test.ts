@@ -1,7 +1,7 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm, stat, symlink } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, stat, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Pool } from 'pg';
@@ -1532,6 +1532,37 @@ test('Postgres 18 API: blobs stay inside the org directory, public form and chat
   assert.deepEqual(await workerLayout.put(longOrg, pdf), { sha256: compactSha, bytes: pdf.byteLength, orgId: longOrg, storageKey: 'v1' });
   const tooLarge = await upload(tokEditorA, new Uint8Array(25 * 1024 * 1024 + 1), { 'content-type': 'application/octet-stream' });
   assert.equal(tooLarge.status, 413);
+  const streamChunk = 64 * 1024;
+  const trickle = (totalBytes: number) => {
+    const pulled = { bytes: 0 };
+    const chunk = new Uint8Array(streamChunk);
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (pulled.bytes >= totalBytes) {
+          controller.close();
+          return;
+        }
+        pulled.bytes += chunk.byteLength;
+        controller.enqueue(chunk);
+      },
+    }, { highWaterMark: 0 });
+    return { pulled, stream };
+  };
+  const streamed = (path: string, stream: ReadableStream<Uint8Array>, headers: Record<string, string>) =>
+    app.request(path, { method: 'POST', headers, body: stream, duplex: 'half' } as RequestInit);
+  const anonymousStream = trickle(8 * 1024 * 1024);
+  assert.equal((await streamed('/v1/blobs', anonymousStream.stream, { 'content-type': 'application/octet-stream' })).status, 401);
+  assert.ok(anonymousStream.pulled.bytes <= 2 * streamChunk, `an unauthenticated upload is refused before its body is buffered, read ${anonymousStream.pulled.bytes}`);
+  const viewerStream = trickle(8 * 1024 * 1024);
+  assert.equal((await streamed('/v1/blobs', viewerStream.stream, { authorization: `Bearer ${tokViewerA}`, 'content-type': 'application/octet-stream' })).status, 403);
+  assert.ok(viewerStream.pulled.bytes <= 2 * streamChunk, `a forbidden upload is refused before its body is buffered, read ${viewerStream.pulled.bytes}`);
+  const declaredStream = trickle(8 * 1024 * 1024);
+  const declaredOversize = await streamed('/v1/blobs', declaredStream.stream, { authorization: `Bearer ${tokEditorA}`, 'content-type': 'application/octet-stream', 'content-length': String(25 * 1024 * 1024 + 1) });
+  assert.equal(declaredOversize.status, 413);
+  assert.equal(declaredStream.pulled.bytes, 0, 'an oversized declared length is refused without reading the body');
+  const undeclaredStream = trickle(25 * 1024 * 1024 + 4 * streamChunk);
+  assert.equal((await streamed('/v1/blobs', undeclaredStream.stream, { authorization: `Bearer ${tokEditorA}`, 'content-type': 'application/octet-stream' })).status, 413);
+  assert.ok(undeclaredStream.pulled.bytes <= 25 * 1024 * 1024 + 2 * streamChunk, `the streaming reader stops at the cap, read ${undeclaredStream.pulled.bytes}`);
 
   const download = (token: string, sha: string, target: App = app) => target.request(`/v1/blobs/${sha}`, { headers: { authorization: `Bearer ${token}` } });
   const fetched = await download(tokViewerA, pdfSha);
@@ -1702,6 +1733,16 @@ test('Postgres 18 API: blobs stay inside the org directory, public form and chat
   assert.equal((await deliver(mail(), { signature: signWebhookBody(JSON.stringify(mail()), emailSecret, clock.now - 3600) })).status, 401);
   assert.equal((await deliver(mail(), { token: 'fle_unknown_token_value' })).status, 401);
   assert.equal((await deliver(mail(), { token: formToken, secret: formSecret })).status, 401, 'a form token cannot post email');
+  const badTokenStream = trickle(8 * 1024 * 1024);
+  assert.equal((await streamed('/v1/ingress/email/invalid', badTokenStream.stream, { 'content-type': 'application/json', 'x-archway-signature': 'v1=0' })).status, 401);
+  assert.ok(badTokenStream.pulled.bytes <= 2 * streamChunk, `a bad email token is refused before its body is buffered, read ${badTokenStream.pulled.bytes}`);
+  const declaredMail = trickle(8 * 1024 * 1024);
+  const declaredMailResponse = await streamed(`/v1/ingress/email/${emailToken}`, declaredMail.stream, { 'content-type': 'application/json', 'content-length': String(36 * 1024 * 1024 + 1) });
+  assert.equal(declaredMailResponse.status, 413);
+  assert.equal(declaredMail.pulled.bytes, 0);
+  const undeclaredMail = trickle(36 * 1024 * 1024 + 4 * streamChunk);
+  assert.equal((await streamed(`/v1/ingress/email/${emailToken}`, undeclaredMail.stream, { 'content-type': 'application/json' })).status, 413);
+  assert.ok(undeclaredMail.pulled.bytes <= 36 * 1024 * 1024 + 2 * streamChunk, `the email reader stops at the cap, read ${undeclaredMail.pulled.bytes}`);
   assert.equal(recorded.log.started.length, startsBefore);
 
   const blockedSender = await deliver(mail({ from: 'mallory@evilvendor.example' }));
@@ -1839,7 +1880,18 @@ test('Postgres 18 API: Shopify GDPR erasure leaves no PII in step outputs, blobs
   await seedStep(runJane, 'wait', { status: 'skipped' });
   await seedStep(runOther, 'export', { output: { customer: { email: 'other.buyer@example.com' } }, blobRef: sharedSha, sha: sharedSha });
   await seedStep(runJaneShop2, 'export', { output: { customer: { email: 'jane.second@example.com' } }, blobRef: shop2Sha, sha: shop2Sha });
-  const seedReplay = (runId: string, email: string) => withOrgTx(pool, orgA, client => client.query(
+  const attachmentSha = await blob('attachment');
+  const attachedOutputSha = await blob('attached-output');
+  const keptAttachmentSha = await blob('kept-attachment');
+  const blobEnvelope = (sha256: string, filename: string) => ({ $blob: { sha256, contentType: 'application/pdf', bytes: 64, filename } });
+  const mergeRun = (runId: string, extra: Json, errorSummary: string | null) => withOrgTx(pool, orgA, client => client.query(
+    'UPDATE fl_runs SET trigger_payload_json = trigger_payload_json || $2::jsonb, error_summary = $3 WHERE id=$1',
+    [runId, JSON.stringify(extra), errorSummary],
+  ));
+  await mergeRun(runJane, { attachments: [blobEnvelope(attachmentSha, 'jane.pdf')] }, 'delivery to jane.doe@example.com failed');
+  await mergeRun(runOther, { attachments: [blobEnvelope(keptAttachmentSha, 'shared.pdf')] }, null);
+  await seedStep(runJane, 'attach', { output: { files: [{ nested: blobEnvelope(attachedOutputSha, 'invoice.pdf') }, blobEnvelope(keptAttachmentSha, 'shared.pdf')] } });
+  const seedReplay =(runId: string, email: string) => withOrgTx(pool, orgA, client => client.query(
     "INSERT INTO fl_state_kv (org_id,namespace,key,value_json,expires_at) VALUES ($1,'_replay_seeds',$2,$3,NULL)",
     [orgA, runId, JSON.stringify({ steps: [{ node_id: 'lookup', output: { email } }] })],
   ));
@@ -1880,6 +1932,9 @@ test('Postgres 18 API: Shopify GDPR erasure leaves no PII in step outputs, blobs
           + (SELECT count(*) FROM fl_dedupe_keys d WHERE d.scope LIKE 'reentry:%' AND row_to_json(d)::text LIKE $1))::int AS n`,
     [`%${needle}%`]))).rows[0]!.n;
   assert.ok(await piiRows('jane.doe@example.com') >= 3);
+  const blobRemovalAudit = async (): Promise<Json[]> => (await withOrgTx(pool, orgA, client => client.query<{ metadata_json: Json }>(
+    "SELECT metadata_json FROM fl_audit_log WHERE action='gdpr.blobs_removed' ORDER BY created_at, id"))).rows
+    .map(row => ({ removed_blobs: row.metadata_json.removed_blobs, pending_blobs: row.metadata_json.pending_blobs }));
 
   const dataPath = '/v1/ingress/shopify/data-request';
   assert.equal((await app.request(dataPath, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).status, 401);
@@ -1894,7 +1949,7 @@ test('Postgres 18 API: Shopify GDPR erasure leaves no PII in step outputs, blobs
   assert.deepEqual(access.body.runs.map((run: Json) => run.runId), [runJane], 'only the named shop customer is returned');
   const accessRun = access.body.runs[0];
   assert.deepEqual([accessRun.flowSlug, accessRun.triggerPayload.properties.customer.email], [flowSlug, 'jane.doe@example.com']);
-  assert.deepEqual(accessRun.steps.map((step: Json) => step.nodeId).sort(), ['archive', 'export', 'lookup', 'render', 'wait']);
+  assert.deepEqual(accessRun.steps.map((step: Json) => step.nodeId).sort(), ['archive', 'attach', 'export', 'lookup', 'render', 'wait']);
   const accessLookup = accessRun.steps.find((step: Json) => step.nodeId === 'lookup');
   assert.equal(accessLookup.output.customer.email, 'jane.doe@example.com');
   assert.equal('access_token' in accessLookup.output, false, 'credentials never leave through a data request');
@@ -1927,6 +1982,7 @@ test('Postgres 18 API: Shopify GDPR erasure leaves no PII in step outputs, blobs
   const janeSteps = await stepsOf(runJane);
   assert.deepEqual(janeSteps.map(step => [step.node_id, step.output_json]), [
     ['archive', null],
+    ['attach', { redacted: true, reason: 'gdpr_customer_redact' }],
     ['export', null],
     ['lookup', { redacted: true, reason: 'gdpr_customer_redact' }],
     ['render', { redacted: true, reason: 'gdpr_customer_redact' }],
@@ -1939,6 +1995,11 @@ test('Postgres 18 API: Shopify GDPR erasure leaves no PII in step outputs, blobs
   assert.equal(await readOrgBlob(blobDir, orgA, jsonRefSha), null);
   assert.ok(await readOrgBlob(blobDir, orgA, sharedSha), 'a blob another run still references is kept');
   assert.ok(await readOrgBlob(blobDir, orgA, shop2Sha));
+  assert.equal(await readOrgBlob(blobDir, orgA, attachmentSha), null, 'a $blob attachment in the erased trigger payload is unlinked');
+  assert.equal(await readOrgBlob(blobDir, orgA, attachedOutputSha), null, 'a nested $blob in an erased step output is unlinked');
+  assert.ok(await readOrgBlob(blobDir, orgA, keptAttachmentSha), 'a $blob another run trigger payload still references is kept');
+  const janeRun = await withOrgTx(pool, orgA, client => client.query<{ error_summary: string | null; trigger_payload_json: Json }>('SELECT error_summary, trigger_payload_json FROM fl_runs WHERE id=$1', [runJane]));
+  assert.deepEqual([janeRun.rows[0]!.error_summary, janeRun.rows[0]!.trigger_payload_json], [null, { redacted: true, reason: 'gdpr_customer_redact' }]);
   const seedsLeft = await withOrgTx(pool, orgA, client => client.query<{ key: string }>("SELECT key FROM fl_state_kv WHERE namespace='_replay_seeds' ORDER BY key"));
   assert.deepEqual(seedsLeft.rows.map(row => row.key), [runOther]);
   assert.deepEqual(await reentryKeys(), ['customer_id:502', 'order_id:9002', `person:${personKey(501, shop2)}`, `person:${personKey(502)}`].sort());
@@ -1947,7 +2008,37 @@ test('Postgres 18 API: Shopify GDPR erasure leaves no PII in step outputs, blobs
   assert.equal((await stepsOf(runJaneShop2))[0]!.output_blob_ref, shop2Sha);
   const redactAudit = await withOrgTx(pool, orgA, client => client.query<{ metadata_json: Json }>("SELECT metadata_json FROM fl_audit_log WHERE action='gdpr.customer_redacted'"));
   assert.equal(redactAudit.rows.length, 1);
-  assert.deepEqual([redactAudit.rows[0]!.metadata_json.redacted_runs, redactAudit.rows[0]!.metadata_json.redacted_steps, redactAudit.rows[0]!.metadata_json.removed_blobs], [1, 5, 2]);
+  assert.deepEqual([redactAudit.rows[0]!.metadata_json.redacted_runs, redactAudit.rows[0]!.metadata_json.redacted_steps, redactAudit.rows[0]!.metadata_json.queued_blobs], [1, 6, 4]);
+  assert.equal('removed_blobs' in redactAudit.rows[0]!.metadata_json, false, 'the redaction row never claims an unlink that has not happened yet');
+  assert.deepEqual(await blobRemovalAudit(), [{ removed_blobs: 4, pending_blobs: 0 }]);
+  const internal = async (path: string, payload: Json, method = 'POST') => {
+    const raw = Buffer.from(JSON.stringify(payload));
+    const res = await app.request(path, {
+      method,
+      headers: { 'content-type': 'application/json', 'x-archway-org-id': orgA, 'x-archway-internal-signature': signInternalRequest(method, path, raw, internalSecret, clock.now) },
+      body: raw,
+    });
+    return { status: res.status, body: await body(res) };
+  };
+  const lateSha = createHash('sha256').update(`late output ${suffix}`).digest('hex');
+  const lateBatch = await internal(`/internal/runs/${runJane}/steps/batch`, {
+    org_id: orgA, run_id: runJane,
+    steps: [{ node_id: 'late_batch', attempt: 1, status: 'succeeded', output_json: { customer: { email: 'jane.doe@example.com', phone: '+15550100' } }, output_blob_ref: lateSha, output_sha256: lateSha }],
+  });
+  assert.equal(lateBatch.status, 200, JSON.stringify(lateBatch.body));
+  const lateStep = await internal(`/internal/runs/${runJane}/steps`, {
+    org_id: orgA, run_id: runJane, node_id: 'late_lookup', attempt: 1, status: 'failed',
+    output_json: { email: 'jane.doe@example.com' }, output_blob_ref: lateSha, output_sha256: lateSha,
+    error_summary: 'jane.doe@example.com bounced', run_status: 'failed', run_error_summary: 'jane.doe@example.com bounced',
+  });
+  assert.equal(lateStep.status, 200, JSON.stringify(lateStep.body));
+  const lateSteps = (await stepsOf(runJane)).filter(step => step.node_id.startsWith('late_'));
+  assert.deepEqual(lateSteps.map(step => [step.node_id, step.output_json, step.output_blob_ref, step.output_sha256, step.error_summary]), [
+    ['late_batch', { redacted: true, reason: 'gdpr_run_redacted' }, null, null, null],
+    ['late_lookup', { redacted: true, reason: 'gdpr_run_redacted' }, null, null, null],
+  ]);
+  assert.equal(await piiRows('jane.doe@example.com'), 0, 'a step recorded after erasure stores no personal data');
+  assert.equal(await piiRows('+15550100'), 0);
   assert.deepEqual((await send(dataPath, { ...shop1, customerId: '501', orderIds: [9001] })).body.runs, [], 'an erased customer has nothing left to disclose');
   const reenter = await createOrder(9003, 501, 'jane.doe@example.com');
   assert.notEqual(reenter, runJane, 'erasure also forgets the once claim');
@@ -1973,6 +2064,28 @@ test('Postgres 18 API: Shopify GDPR erasure leaves no PII in step outputs, blobs
   const widest = await send(redactPath, { ...shop1, orderIds: Array.from({ length: 50_000 }, (_, index) => 1_000_000 + index) });
   assert.deepEqual([widest.status, widest.body.redactedRuns], [200, 0], 'the full 50,000 order id allowance is accepted');
 
+  const orgDirA = join(blobDir, sha256Hex(orgA));
+  const pendingDeletes = async (): Promise<string[]> => (await withOrgTx(pool, orgA, client => client.query<{ key: string }>(
+    "SELECT key FROM fl_state_kv WHERE namespace='gdpr_pending_blob_deletes' ORDER BY key"))).rows.map(row => row.key);
+  const stuckRun = await createOrder(9101, 601, 'stuck.buyer@example.com');
+  const stuckSha = await blob('stuck');
+  await seedStep(stuckRun, 'export', { blobRef: stuckSha, sha: stuckSha });
+  const orgDirMode = (await stat(orgDirA)).mode & 0o7777;
+  await chmod(orgDirA, 0o550);
+  const stuck = await send(redactPath, { ...shop1, customerId: '601' }).finally(() => chmod(orgDirA, orgDirMode));
+  assert.deepEqual([stuck.status, stuck.body], [503, { ok: false, error: 'blob_delete_incomplete', pendingBlobs: 1 }], 'a failed unlink is never reported as success');
+  assert.ok(await readOrgBlob(blobDir, orgA, stuckSha), 'the blob survived the failed unlink');
+  assert.deepEqual(await pendingDeletes(), [stuckSha], 'the pending delete was recorded inside the redaction transaction');
+  assert.equal(await piiRows('stuck.buyer@example.com'), 0, 'the database erasure committed before the unlink was attempted');
+  assert.deepEqual((await blobRemovalAudit()).at(-1), { removed_blobs: 4, pending_blobs: 0 }, 'no removal is audited for a failed unlink');
+  const queueWrite = await internal(`/internal/state/${orgA}/gdpr_pending_blob_deletes/${stuckSha}`, { value: {} }, 'PUT');
+  assert.equal(queueWrite.status, 403, 'flow state cannot write the pending delete queue');
+  const retriedStuck = await send(redactPath, { ...shop1, customerId: '601' });
+  assert.deepEqual([retriedStuck.status, retriedStuck.body], [200, { ok: true, redactedRuns: 0, signalledRuns: 0 }]);
+  assert.equal(await readOrgBlob(blobDir, orgA, stuckSha), null, 'the retry drains the pending delete');
+  assert.deepEqual(await pendingDeletes(), []);
+  assert.deepEqual((await blobRemovalAudit()).at(-1), { removed_blobs: 1, pending_blobs: 0 });
+
   const shopPath = '/v1/ingress/shopify/redact-shop';
   const unknownShop = await send(shopPath, { ...shop3 }, shop3);
   assert.deepEqual([unknownShop.status, unknownShop.body], [200, { ok: true, redactedRuns: 0 }]);
@@ -1986,6 +2099,7 @@ test('Postgres 18 API: Shopify GDPR erasure leaves no PII in step outputs, blobs
       WHERE (r.trigger_payload_json->>'shopId' = $1 OR starts_with(COALESCE(r.person_key,''), $2))`,
     [shop2.shopId, `shopify:${shop2.shopId}:`])).rows[0]!.n);
   assert.equal(await shop2Rows(), 1_101);
+  await mergeRun(`wipe-${suffix}-7`, {}, 'bulk7@example.com could not be reached');
   const wiped = await send(shopPath, { ...shop2 }, shop2);
   assert.deepEqual([wiped.status, wiped.body], [200, { ok: true, redactedRuns: 1_101 }], 'a large shop is erased across bounded batches');
   assert.equal(await shop2Rows(), 0);
@@ -1997,6 +2111,9 @@ test('Postgres 18 API: Shopify GDPR erasure leaves no PII in step outputs, blobs
     seeds: (await client.query<{ key: string }>("SELECT key FROM fl_state_kv WHERE namespace='_replay_seeds' ORDER BY key")).rows.map(row => row.key),
   }));
   assert.deepEqual(wipedState, { payloads: 1_101, steps: 0, seeds: [runOther] });
+  const wipedSummaries = await withOrgTx(pool, orgA, async client => (await client.query<{ n: number }>(
+    'SELECT count(*)::int AS n FROM fl_runs WHERE trigger_payload_json = $1::jsonb AND error_summary IS NOT NULL', [JSON.stringify({ redacted: true, reason: 'gdpr_shop_redact' })])).rows[0]!.n);
+  assert.equal(wipedSummaries, 0, 'shop redaction clears every run error summary');
   assert.equal(await piiRows('jane.second@example.com') + await piiRows('bulk777@example.com rejected'), 0);
   assert.equal(await piiRows(`shopify:${shop2.shopId}:`), 0, 'no shop-scoped person or re-entry key survives');
   assert.equal(await readOrgBlob(blobDir, orgA, shop2Sha), null);
@@ -2004,7 +2121,8 @@ test('Postgres 18 API: Shopify GDPR erasure leaves no PII in step outputs, blobs
   assert.equal((await stepsOf(runOther))[0]!.output_json!.customer.email, 'other.buyer@example.com', 'the other shop in the same org is untouched');
   assert.equal((await send(dataPath, { ...shop1, personKey: personKey(777) })).body.runs.length, 200);
   const shopAudit = await withOrgTx(pool, orgA, client => client.query<{ metadata_json: Json }>("SELECT metadata_json FROM fl_audit_log WHERE action='gdpr.shop_redacted'"));
-  assert.deepEqual([shopAudit.rows.length, shopAudit.rows[0]!.metadata_json.redacted_runs, shopAudit.rows[0]!.metadata_json.redacted_steps, shopAudit.rows[0]!.metadata_json.removed_blobs], [1, 1_101, 1_101, 1]);
+  assert.deepEqual([shopAudit.rows.length, shopAudit.rows[0]!.metadata_json.redacted_runs, shopAudit.rows[0]!.metadata_json.redacted_steps, shopAudit.rows[0]!.metadata_json.queued_blobs], [1, 1_101, 1_101, 1]);
+  assert.deepEqual((await blobRemovalAudit()).at(-1), { removed_blobs: 1, pending_blobs: 0 });
   assert.deepEqual((await send(shopPath, { ...shop2 }, shop2)).body, { ok: true, redactedRuns: 0 }, 'a repeated shop redact is a no-op');
 });
 
@@ -2093,6 +2211,17 @@ test('Postgres 18 API: re-entry holds on form, chat and worker-registered runs, 
   assert.equal(retriedForm.status, 202);
   assert.notEqual(retriedForm.body.ignored, true);
   assert.equal((await submit('retry@example.com', 'sub-6')).body.reason, 'reentry_blocked');
+  const resubmittedFailure = await submit('retry@example.com', 'sub-4');
+  assert.deepEqual([resubmittedFailure.status, resubmittedFailure.body.reason], [202, 'reentry_blocked'], 'retrying a failed start claims re-entry again instead of bypassing once');
+  assert.equal(await runCount(formSlug, 'start_failed'), 1, 'the blocked retry leaves the failed run unstarted');
+  outage.active = true;
+  assert.ok((await submit('again@example.com', 'sub-7')).status >= 500);
+  outage.active = false;
+  const recoveredForm = await submit('again@example.com', 'sub-7');
+  assert.equal(recoveredForm.status, 202, JSON.stringify(recoveredForm.body));
+  assert.notEqual(recoveredForm.body.ignored, true);
+  assert.equal((await submit('again@example.com', 'sub-8')).body.reason, 'reentry_blocked', 'a recovered start holds the once claim against the next event');
+  assert.equal(await runCount(formSlug, 'start_failed'), 1);
 
   const chat = async (message: string, messageId: string) => {
     const res = await app.request(`/v1/ingress/chat/${chatToken}`, { method: 'POST', headers: bearer(tokEditorA), body: JSON.stringify({ message, messageId, sessionId: 'session-1' }) });
@@ -2124,6 +2253,24 @@ test('Postgres 18 API: re-entry holds on form, chat and worker-registered runs, 
   assert.notEqual((await hook({ id: 'W-1', attempt: 4 })).body.ignored, true, 'a bare id is not an entity and never blocks');
   assert.notEqual((await hook({ id: 'W-1', attempt: 5 })).body.ignored, true);
 
+  const shop = { shopDomain: `reentry-${suffix}.myshopify.com`, shopId: randomShopId() };
+  const shopApp = createApp({ ...common, controlPlaneRateLimiter: roomyLimiter(), shopifyBridgeSecret: bridgeSecret, shopifyOrgResolver: ({ shopId }: { shopId: string }) => (shopId === shop.shopId ? orgA : null) });
+  const shopEvent = async (eventId: string, orderId: number) => {
+    const path = '/v1/ingress/shopify/events';
+    const raw = JSON.stringify({ eventId, topic: 'orders/create', payload: { id: orderId, customer: { id: 81 } } });
+    const res = await shopApp.request(path, { method: 'POST', headers: shopifyHeaders({ path, body: raw, ...shop, timestamp: clock.now }), body: raw });
+    return { status: res.status, body: await body(res) };
+  };
+  outage.active = true;
+  const failedShopEvent = await shopEvent(`re-${suffix}-first`, 7001);
+  outage.active = false;
+  assert.equal(await runCount(workerSlug, 'start_failed'), 1, JSON.stringify(failedShopEvent));
+  const otherShopEvent = await shopEvent(`re-${suffix}-second`, 7002);
+  assert.deepEqual([otherShopEvent.status, otherShopEvent.body.triggeredRuns], [200, 1], JSON.stringify(otherShopEvent.body));
+  const retriedShopEvent = await shopEvent(`re-${suffix}-first`, 7001);
+  assert.deepEqual(retriedShopEvent.body.skipped, [{ flowSlug: workerSlug, reason: 'reentry_blocked' }], `a retried failed connections start re-claims once: ${JSON.stringify(retriedShopEvent.body)}`);
+  assert.equal(await runCount(workerSlug, 'start_failed'), 1);
+
   const internal = async (path: string, payload: Json) => {
     const raw = Buffer.from(JSON.stringify(payload));
     const res = await app.request(path, {
@@ -2146,7 +2293,7 @@ test('Postgres 18 API: re-entry holds on form, chat and worker-registered runs, 
   assert.equal((await register('poll-3', { trigger_payload_json: { order_id: 'R-2' } })).body.skipped, undefined);
   assert.equal((await register('tick-1')).body.skipped, undefined, 'a schedule tick carries no entity');
   assert.equal((await register('tick-2')).body.skipped, undefined);
-  assert.equal(await runCount(workerSlug), 4, 'the blocked registration stored no run');
+  assert.equal(await runCount(workerSlug), 6, 'the blocked registration stored no run beside the two Shopify runs');
 
   const runRecordId = firstRegister.body.id as string;
   const stepsPath = `/internal/runs/${runRecordId}/steps`;

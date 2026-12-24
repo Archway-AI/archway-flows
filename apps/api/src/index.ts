@@ -125,7 +125,7 @@ import { TenantRateLimiter } from './rate-limit.js';
 import { REPLAY_SEEDS_NAMESPACE, WAVE4_RESERVED_NAMESPACES, replayWorkflowPrefix, type Wave4Context } from './wave4-context.js';
 import { claimReentry, registerWave4AnalyticsRoutes, releaseReentry } from './wave4-analytics.js';
 import { registerWave4ConnectBindingRoutes } from './wave4-connect-bindings.js';
-import { registerWave4ShopifyRoutes } from './wave4-shopify-ingress.js';
+import { GDPR_RUN_REDACTED_OUTPUT, isGdprRedactedRun, registerWave4ShopifyRoutes } from './wave4-shopify-ingress.js';
 import { EMAIL_INGRESS_MAX_BODY_BYTES, WAVE4_BLOB_UPLOAD_MAX_BYTES, registerWave4BlobAndEmailRoutes } from './wave4-blobs-email.js';
 import { registerWave4RunOpsRoutes } from './wave4-run-ops.js';
 import { registerWave4AgentOpsRoutes } from './wave4-agent-ops.js';
@@ -2880,11 +2880,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       if (outboxDrainQueues.get(orgId) === current) outboxDrainQueues.delete(orgId);
     }
   };
+  const declaredOverLimit = (length: string | undefined, maxSize: number): boolean =>
+    length !== undefined && (!/^\d+$/.test(length) || !Number.isSafeInteger(Number(length)) || Number(length) > maxSize);
   const limited = (maxSize: number) => {
     const middleware = bodyLimit({ maxSize, onError: c => c.json({ ok: false, error: 'payload_too_large' }, 413) });
     return async (c: import('hono').Context<{ Variables: Variables }>, next: import('hono').Next) => {
       const length = c.req.header('content-length');
-      if (length !== undefined && (!/^\d+$/.test(length) || !Number.isSafeInteger(Number(length)) || Number(length) > maxSize)) return c.json({ ok: false, error: 'payload_too_large' }, 413);
+      if (declaredOverLimit(length, maxSize)) return c.json({ ok: false, error: 'payload_too_large' }, 413);
       if (c.req.raw.body && length !== undefined) {
         const headers = new Headers(c.req.raw.headers); headers.delete('content-length');
         c.req.raw = new Request(c.req.raw, { headers });
@@ -2894,8 +2896,10 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   };
   const ingressLimit = limited(1024 * 1024);
   const copilotLimit = limited(256 * 1024);
-  const blobLimit = limited(WAVE4_BLOB_UPLOAD_MAX_BYTES);
-  const emailIngressLimit = limited(EMAIL_INGRESS_MAX_BODY_BYTES);
+  const declaredLimit = (maxSize: number) => async (c: import('hono').Context<{ Variables: Variables }>, next: import('hono').Next) =>
+    declaredOverLimit(c.req.header('content-length'), maxSize) ? c.json({ ok: false, error: 'payload_too_large' }, 413) : next();
+  const blobLimit = declaredLimit(WAVE4_BLOB_UPLOAD_MAX_BYTES);
+  const emailIngressLimit = declaredLimit(EMAIL_INGRESS_MAX_BODY_BYTES);
   const v1Limit = limited(4 * 1024 * 1024);
   const agentHandoffBodyLimit = limited(AGENT_HANDOFF_MAX_BODY_BYTES);
   const recipeInstallBodyLimit = limited(SHOPIFY_RECIPE_INSTALL_MAX_BODY_BYTES);
@@ -9725,8 +9729,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
               return existingGuard.rows[0]?.metadata_json?.state === 'pending' ? { kind: 'in_progress' as const } : { kind: 'duplicate' as const };
             }
           }
-          const priorRun = await client.query('SELECT 1 FROM fl_runs WHERE workflow_id=$1', [resolvedWorkflowId]);
-          if (priorRun.rows.length === 0) {
+          const priorRun = await client.query<{ status: string }>('SELECT status FROM fl_runs WHERE workflow_id=$1', [resolvedWorkflowId]);
+          if (!priorRun.rows[0] || priorRun.rows[0].status === 'start_failed') {
             const reentry = await claimReentry(client, {
               orgId: lookup.org_id, flowId: flow.id, definition: flow.definition_json, event: eventPayload,
               personKey: derivedPersonKey, workflowId: resolvedWorkflowId, nowSec: now,
@@ -10233,8 +10237,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     try {
       claimed = await withCallbackCommitTx(lookup.org_id, async client => {
         const now = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
-        const priorRun = await client.query('SELECT 1 FROM fl_runs WHERE workflow_id=$1', [workflowId]);
-        if (priorRun.rows.length === 0) {
+        const priorRun = await client.query<{ status: string }>('SELECT status FROM fl_runs WHERE workflow_id=$1', [workflowId]);
+        if (!priorRun.rows[0] || priorRun.rows[0].status === 'start_failed') {
           const reentry = await claimReentry(client, {
             orgId: lookup.org_id, flowId: flow.id, definition: flow.definition_json, event: event as ObjectValue,
             personKey: personKey(event), workflowId, nowSec: now,
@@ -10583,11 +10587,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             stored_event_name: string | null;
             stored_trigger_event_id: string | null;
             stored_trigger_type: string | null;
+            stored_definition: ObjectValue | null;
           }>(
             `SELECT r.id, r.flow_version_id, r.status,
                     r.trigger_payload_json->>'event_name' AS stored_event_name,
                     r.trigger_event_id AS stored_trigger_event_id,
-                    v.definition_json->'trigger'->>'type' AS stored_trigger_type
+                    v.definition_json->'trigger'->>'type' AS stored_trigger_type,
+                    v.definition_json AS stored_definition
              FROM fl_runs r
              LEFT JOIN fl_flow_versions v ON v.org_id=r.org_id AND v.id=r.flow_version_id
              WHERE r.workflow_id=$1`,
@@ -10600,6 +10606,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
               existingRun.rows[0].stored_trigger_event_id !== eventId
             ) {
               return { kind: 'conflict' as const, slug: flow.slug, workflowId };
+            }
+            if (existingRun.rows[0].status === 'start_failed' && existingRun.rows[0].stored_definition) {
+              const reentry = await claimReentry(client, {
+                orgId, flowId: flow.id, definition: existingRun.rows[0].stored_definition, event, personKey: personKey(event), workflowId,
+                nowSec: deps.nowSec?.() ?? Math.floor(Date.now() / 1000),
+              });
+              if (!reentry.allowed) return { kind: 'reentry_blocked' as const, slug: flow.slug, entityKey: reentry.entityKey };
             }
           } else {
             if (!flow.active_version_id || !flow.definition_json) return { kind: 'skipped' as const };
@@ -14927,7 +14940,16 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       const run = await lookupRun(client, c.req.param('runId'));
       if (!run.rows[0]) return null;
       const runRow = run.rows[0];
-      await client.query('SELECT id FROM fl_runs WHERE id=$1 FOR UPDATE', [runRow.id]);
+      const locked = await client.query<{ trigger_payload_json: unknown }>('SELECT trigger_payload_json FROM fl_runs WHERE id=$1 FOR UPDATE', [runRow.id]);
+      if (isGdprRedactedRun(locked.rows[0]?.trigger_payload_json)) {
+        for (const { body: record } of records) {
+          if (record.output_json !== undefined && record.output_json !== null) record.output_json = { ...GDPR_RUN_REDACTED_OUTPUT };
+          record.output_blob_ref = null;
+          record.output_sha256 = null;
+          record.error_summary = null;
+          record.run_error_summary = null;
+        }
+      }
       const temporalRunId = records.map(r => nonempty(r.body.temporal_run_id) ? r.body.temporal_run_id : null).find((id): id is string => id !== null) ?? null;
       if (temporalRunId && typeof runRow.run_id === 'string' && runRow.run_id.startsWith('pending:')) {
         const backfilled = await client.query<{ run_id: string }>("UPDATE fl_runs SET run_id=$2,lease_expires_at=NULL WHERE id=$1 AND run_id LIKE 'pending:%' RETURNING run_id", [runRow.id, temporalRunId]);

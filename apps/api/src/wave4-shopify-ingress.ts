@@ -9,6 +9,7 @@ import { resolveTriggerWebhookProvider } from './webhook-providers.js';
 import { reentryKeysForEntity } from './wave4-analytics.js';
 import { removeOrgBlob } from './wave4-blobs-email.js';
 import {
+  GDPR_PENDING_BLOB_DELETES_NAMESPACE,
   RECENT_EVENTS_NAMESPACE,
   REPLAY_SEEDS_NAMESPACE,
   SLUG_RE,
@@ -47,6 +48,29 @@ const HEX_DIGEST_IN_REF = /(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])/;
 const EMAIL_LIKE = /[^\s@]{1,64}@[^\s@]{1,189}\.[^\s@]{2,63}/;
 const CUSTOMER_REDACTION = { redacted: true, reason: 'gdpr_customer_redact' } as const;
 const SHOP_REDACTION = { redacted: true, reason: 'gdpr_shop_redact' } as const;
+export const GDPR_RUN_REDACTED_OUTPUT = { redacted: true, reason: 'gdpr_run_redacted' } as const;
+const START_STATE_SUMMARIES = ['uncertain_start', 'uncertain_in_flight', 'confirmed_started_unrecorded'];
+const BLOB_COLLECT_MAX_DEPTH = 64;
+const BLOB_REFERENCE_PATH = '$.** ? (@."$blob".sha256 == $digest || @."$blobRef".sha256 == $digest)';
+
+export function isGdprRedactedRun(triggerPayload: unknown): boolean {
+  return isObject(triggerPayload) && triggerPayload.redacted === true
+    && (triggerPayload.reason === CUSTOMER_REDACTION.reason || triggerPayload.reason === SHOP_REDACTION.reason);
+}
+
+export function collectBlobDigests(value: unknown, found: Set<string> = new Set(), depth = 0): Set<string> {
+  if (depth > BLOB_COLLECT_MAX_DEPTH) return found;
+  if (Array.isArray(value)) {
+    for (const item of value) collectBlobDigests(item, found, depth + 1);
+    return found;
+  }
+  if (!isObject(value)) return found;
+  for (const envelope of [value.$blob, value.$blobRef]) {
+    if (isObject(envelope) && typeof envelope.sha256 === 'string' && isValidBlobDigest(envelope.sha256)) found.add(envelope.sha256);
+  }
+  for (const child of Object.values(value)) collectBlobDigests(child, found, depth + 1);
+  return found;
+}
 const CREDENTIAL_KEY_SUFFIXES = ['authorization', 'cookie', 'passwd', 'password', 'passphrase', 'secret', 'token', 'apikey', 'privatekey', 'signature'];
 const PII_KEYS = new Set([
   'email', 'contactemail', 'customeremail', 'phone', 'firstname', 'lastname', 'fullname', 'name', 'company',
@@ -267,8 +291,9 @@ function blobDigestOf(ref: string | null): string | null {
   if (isValidBlobDigest(ref)) return ref;
   try {
     const parsed: unknown = JSON.parse(ref);
-    const inner = isObject(parsed) && isObject(parsed.$blobRef) ? parsed.$blobRef : parsed;
-    if (isObject(inner) && typeof inner.sha256 === 'string' && isValidBlobDigest(inner.sha256)) return inner.sha256;
+    const [enveloped] = collectBlobDigests(parsed);
+    if (enveloped !== undefined) return enveloped;
+    if (isObject(parsed) && typeof parsed.sha256 === 'string' && isValidBlobDigest(parsed.sha256)) return parsed.sha256;
   } catch {
     return HEX_DIGEST_IN_REF.exec(ref)?.[0] ?? null;
   }
@@ -291,16 +316,20 @@ async function eraseRunBatch(client: PoolClient, matcher: RunMatcher, redaction:
   const runIds = matched.rows.map(row => row.id);
   if (runIds.length === 0) return 0;
   const redactionJson = JSON.stringify(redaction);
-  const runs = await client.query<{ workflow_id: string }>(
-    'UPDATE fl_runs SET trigger_payload_json=$1::jsonb, person_key=NULL WHERE id = ANY($2::text[]) RETURNING workflow_id',
-    [redactionJson, runIds],
+  const runs = await client.query<{ workflow_id: string; erased_payload: unknown }>(
+    `UPDATE fl_runs
+        SET trigger_payload_json=$1::jsonb, person_key=NULL,
+            error_summary = CASE WHEN status='pending' AND error_summary = ANY($3::text[]) THEN error_summary ELSE NULL END
+      WHERE id = ANY($2::text[])
+      RETURNING workflow_id, OLD.trigger_payload_json AS erased_payload`,
+    [redactionJson, runIds, START_STATE_SUMMARIES],
   );
-  const steps = await client.query<{ blob_ref: string | null; inline_digest: string | null }>(
+  const steps = await client.query<{ blob_ref: string | null; erased_output: unknown }>(
     `UPDATE fl_run_steps
         SET output_json = CASE WHEN output_json IS NULL THEN NULL ELSE $1::jsonb END,
             output_blob_ref = NULL, output_sha256 = NULL, error_summary = NULL
       WHERE run_record_id = ANY($2::text[])
-      RETURNING OLD.output_blob_ref AS blob_ref, OLD.output_json->'$blobRef'->>'sha256' AS inline_digest`,
+      RETURNING OLD.output_blob_ref AS blob_ref, OLD.output_json AS erased_output`,
     [redactionJson, runIds],
   );
   await client.query('DELETE FROM fl_state_kv WHERE namespace=$1 AND key = ANY($2::text[])', [REPLAY_SEEDS_NAMESPACE, runIds]);
@@ -308,10 +337,11 @@ async function eraseRunBatch(client: PoolClient, matcher: RunMatcher, redaction:
     "DELETE FROM fl_dedupe_keys WHERE scope LIKE 'reentry:%' AND metadata_json->>'workflow_id' = ANY($1::text[])",
     [runs.rows.map(row => row.workflow_id)],
   );
+  for (const run of runs.rows) collectBlobDigests(run.erased_payload, totals.blobDigests);
   for (const step of steps.rows) {
-    for (const digest of [blobDigestOf(step.blob_ref), blobDigestOf(step.inline_digest)]) {
-      if (digest !== null) totals.blobDigests.add(digest);
-    }
+    collectBlobDigests(step.erased_output, totals.blobDigests);
+    const referenced = blobDigestOf(step.blob_ref);
+    if (referenced !== null) totals.blobDigests.add(referenced);
   }
   totals.runs += runIds.length;
   totals.steps += steps.rows.length;
@@ -326,8 +356,11 @@ async function unreferencedBlobDigests(client: PoolClient, erased: ReadonlySet<s
         WHERE EXISTS (
           SELECT 1 FROM fl_run_steps s
            WHERE (s.output_blob_ref IS NOT NULL AND strpos(s.output_blob_ref, d.digest) > 0)
-              OR s.output_json->'$blobRef'->>'sha256' = d.digest)`,
-      [digests],
+              OR jsonb_path_exists(s.output_json, $2::jsonpath, jsonb_build_object('digest', d.digest)))
+           OR EXISTS (
+          SELECT 1 FROM fl_runs r
+           WHERE jsonb_path_exists(r.trigger_payload_json, $2::jsonpath, jsonb_build_object('digest', d.digest)))`,
+      [digests, BLOB_REFERENCE_PATH],
     );
     const kept = new Set(live.rows.map(row => row.digest));
     orphaned.push(...digests.filter(digest => !kept.has(digest)));
@@ -335,10 +368,67 @@ async function unreferencedBlobDigests(client: PoolClient, erased: ReadonlySet<s
   return orphaned;
 }
 
-async function unlinkErasedBlobs(blobDir: string | null, orgId: string, digests: readonly string[]): Promise<void> {
-  if (blobDir === null) return;
-  for (const digest of digests) await removeOrgBlob(blobDir, orgId, digest).catch(() => false);
+async function queueBlobDeletes(client: PoolClient, orgId: string, erased: ReadonlySet<string>): Promise<number> {
+  const queued = await client.query<{ key: string }>('SELECT key FROM fl_state_kv WHERE namespace=$1 FOR UPDATE', [GDPR_PENDING_BLOB_DELETES_NAMESPACE]);
+  const previouslyQueued = queued.rows.map(row => row.key);
+  const orphaned = new Set(await unreferencedBlobDigests(client, new Set([...erased, ...previouslyQueued])));
+  const revived = previouslyQueued.filter(digest => !orphaned.has(digest));
+  if (revived.length > 0) {
+    await client.query('DELETE FROM fl_state_kv WHERE namespace=$1 AND key = ANY($2::text[])', [GDPR_PENDING_BLOB_DELETES_NAMESPACE, revived]);
+  }
+  for (const digests of chunked([...orphaned], COMPLIANCE_BATCH)) {
+    await client.query(
+      `INSERT INTO fl_state_kv (org_id,namespace,key,value_json,expires_at)
+       SELECT $1,$2,d.digest,jsonb_build_object('queued_at', now()),NULL FROM unnest($3::text[]) AS d(digest)
+       ON CONFLICT (org_id,namespace,key) DO NOTHING`,
+      [orgId, GDPR_PENDING_BLOB_DELETES_NAMESPACE, digests],
+    );
+  }
+  return orphaned.size;
 }
+
+interface BlobDrainResult {
+  readonly removed: number;
+  readonly pending: number;
+}
+
+async function drainBlobDeletes(ctx: Wave4Context, orgId: string, actor: { readonly shopDomain: string; readonly shopId: string }): Promise<BlobDrainResult> {
+  const blobDir = ctx.blobDir;
+  const queued = await withOrgTx(ctx.pool, orgId, client => client.query<{ key: string }>(
+    'SELECT key FROM fl_state_kv WHERE namespace=$1 ORDER BY key', [GDPR_PENDING_BLOB_DELETES_NAMESPACE]), { readOnly: true });
+  if (queued.rows.length === 0) return { removed: 0, pending: 0 };
+  const unlinked: string[] = [];
+  for (const { key: digest } of queued.rows) {
+    try {
+      if (blobDir !== null) await removeOrgBlob(blobDir, orgId, digest);
+      unlinked.push(digest);
+    } catch {
+      continue;
+    }
+  }
+  const pending = queued.rows.length - unlinked.length;
+  if (unlinked.length > 0) {
+    await withOrgTx(ctx.pool, orgId, async (client) => {
+      for (const digests of chunked(unlinked, COMPLIANCE_BATCH)) {
+        await client.query('DELETE FROM fl_state_kv WHERE namespace=$1 AND key = ANY($2::text[])', [GDPR_PENDING_BLOB_DELETES_NAMESPACE, digests]);
+      }
+      await recordAuditEvent(client, {
+        orgId,
+        actorId: `shopify:${actor.shopDomain}`,
+        actorRole: 'shopify_bridge',
+        action: 'gdpr.blobs_removed',
+        resourceType: 'shop',
+        resourceId: actor.shopDomain,
+        summary: `Removed ${unlinked.length} erased blob(s)`,
+        metadata: { shop_id: actor.shopId, removed_blobs: unlinked.length, pending_blobs: pending },
+      });
+    });
+  }
+  return { removed: unlinked.length, pending };
+}
+
+const blobDeleteIncomplete = (c: Wave4RouteContext, pending: number): Response =>
+  c.json({ ok: false, error: 'blob_delete_incomplete', pendingBlobs: pending }, 503, { 'Retry-After': '30' });
 
 export function registerWave4ShopifyRoutes(ctx: Wave4Context): void {
   const { app } = ctx;
@@ -578,7 +668,7 @@ export function registerWave4ShopifyRoutes(ctx: Wave4Context): void {
       for (const keys of chunked(reentryKeys, COMPLIANCE_BATCH)) {
         await client.query("DELETE FROM fl_dedupe_keys WHERE scope LIKE 'reentry:%' AND dedupe_key = ANY($1::text[])", [keys]);
       }
-      const orphanedBlobs = await unreferencedBlobDigests(client, totals.blobDigests);
+      const queuedBlobs = await queueBlobDeletes(client, orgId, totals.blobDigests);
       await recordAuditEvent(client, {
         orgId,
         actorId: `shopify:${caller.shopDomain}`,
@@ -588,13 +678,14 @@ export function registerWave4ShopifyRoutes(ctx: Wave4Context): void {
         resourceId: caller.shopDomain,
         summary: `Redacted customer data from ${totals.runs} run(s)`,
         metadata: {
-          shop_id: caller.shopId, redacted_runs: totals.runs, redacted_steps: totals.steps, removed_blobs: orphanedBlobs.length,
+          shop_id: caller.shopId, redacted_runs: totals.runs, redacted_steps: totals.steps, queued_blobs: queuedBlobs,
           order_count: subject.orderIds.length, has_customer_id: subject.customerId !== null, has_person_key: subject.personKey !== null, signalled_runs: signalled.length,
         },
       });
-      return { redactedRuns: totals.runs, orphanedBlobs };
+      return { redactedRuns: totals.runs };
     });
-    await unlinkErasedBlobs(ctx.blobDir, orgId, erased.orphanedBlobs);
+    const drained = await drainBlobDeletes(ctx, orgId, caller);
+    if (drained.pending > 0) return blobDeleteIncomplete(c, drained.pending);
     return c.json({ ok: true, redactedRuns: erased.redactedRuns, signalledRuns: signalled.length });
   });
 
@@ -613,13 +704,13 @@ export function registerWave4ShopifyRoutes(ctx: Wave4Context): void {
     };
     const totals = newErasureTotals();
     while (await withOrgTx(ctx.pool, orgId, client => eraseRunBatch(client, matcher, SHOP_REDACTION, totals)) > 0);
-    const orphanedBlobs = await withOrgTx(ctx.pool, orgId, async (client) => {
+    await withOrgTx(ctx.pool, orgId, async (client) => {
       await rewriteRecentSamples(client, sample => !caller.orgDerivedFromShop && sample.shopId !== caller.shopId);
       await client.query(
         "DELETE FROM fl_dedupe_keys WHERE scope LIKE 'reentry:%' AND ($1::boolean OR starts_with(dedupe_key, $2) OR starts_with(dedupe_key, $3))",
         [caller.orgDerivedFromShop, `person:shopify:${caller.shopId}:`, `person_key:shopify:${caller.shopId}:`],
       );
-      const orphaned = await unreferencedBlobDigests(client, totals.blobDigests);
+      const queuedBlobs = await queueBlobDeletes(client, orgId, totals.blobDigests);
       await recordAuditEvent(client, {
         orgId,
         actorId: `shopify:${caller.shopDomain}`,
@@ -628,11 +719,11 @@ export function registerWave4ShopifyRoutes(ctx: Wave4Context): void {
         resourceType: 'shop',
         resourceId: caller.shopDomain,
         summary: `Redacted shop data from ${totals.runs} run(s)`,
-        metadata: { shop_id: caller.shopId, redacted_runs: totals.runs, redacted_steps: totals.steps, removed_blobs: orphaned.length, whole_org: caller.orgDerivedFromShop },
+        metadata: { shop_id: caller.shopId, redacted_runs: totals.runs, redacted_steps: totals.steps, queued_blobs: queuedBlobs, whole_org: caller.orgDerivedFromShop },
       });
-      return orphaned;
     });
-    await unlinkErasedBlobs(ctx.blobDir, orgId, orphanedBlobs);
+    const drained = await drainBlobDeletes(ctx, orgId, caller);
+    if (drained.pending > 0) return blobDeleteIncomplete(c, drained.pending);
     return c.json({ ok: true, redactedRuns: totals.runs });
   });
 

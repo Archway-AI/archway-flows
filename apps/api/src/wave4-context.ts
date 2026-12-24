@@ -16,10 +16,12 @@ export const CONNECT_BINDINGS_NAMESPACE = '_connect_bindings';
 export const RECENT_EVENTS_NAMESPACE = '_recent_events';
 export const VENDOR_WEBHOOKS_NAMESPACE = '_vendor_webhooks';
 export const REPLAY_SEEDS_NAMESPACE = '_replay_seeds';
+export const GDPR_PENDING_BLOB_DELETES_NAMESPACE = 'gdpr_pending_blob_deletes';
 export const WAVE4_RESERVED_NAMESPACES: ReadonlySet<string> = new Set([
   CONNECT_BINDINGS_NAMESPACE,
   RECENT_EVENTS_NAMESPACE,
   VENDOR_WEBHOOKS_NAMESPACE,
+  GDPR_PENDING_BLOB_DELETES_NAMESPACE,
 ]);
 
 export const ACTIVE_RUN_STATUSES = ['pending', 'queued', 'running', 'waiting', 'waiting_approval'] as const;
