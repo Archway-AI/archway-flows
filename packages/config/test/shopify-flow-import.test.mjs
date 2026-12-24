@@ -4354,3 +4354,125 @@ test('a name-derived id never collides with a later explicit id of the same valu
   assert.ok(ids.includes('x'));
   assert.ok(ids.includes('x_2'));
 });
+
+const MONTHLY_TAG = 'tp-invited-{{ "now" | date: "%Y-%m" }}';
+const EVENT = { deliveryId: 'd1', receivedAt: '2026-12-31T23:59:59.000Z' };
+
+async function runLiquid(result, trigger) {
+  const pinData = {};
+  for (const helper of result.definition.nodes.filter(n => n.type === 'code')) {
+    const { default: run } = await import(`data:text/javascript,${encodeURIComponent(helper.code)}`);
+    const input = Object.fromEntries(Object.entries(helper.input).map(([key, { $expr }]) => [key, evaluateKernelExpr($expr, { trigger })]));
+    pinData[helper.id] = run(input);
+  }
+  const sim = await simulateFlowDryRun(result.definition, { strictKernelExpr: true, triggerPayload: trigger, pinData });
+  assert.equal(sim.ok, true, sim.error);
+  const context = { trigger, steps: Object.fromEntries(Object.entries(pinData).map(([id, output]) => [id, { output }])) };
+  return expression => evaluateKernelExpr(expression, context);
+}
+
+test('a monthly invite tag imports as a code step that feeds the customer tag tool', async () => {
+  const result = importShopifyFlow(chain(trigger('orders/paid'), action('invite', 'add_customer_tags', { tags: ['vip', MONTHLY_TAG] }), action('note', 'update_order_note', { note: 'done' })));
+  await assertSuccessParity(result);
+  assert.deepEqual(result.definition.nodes.map(n => `${n.id}:${n.type}`), ['invite_liquid:code', 'invite:connect_tool', 'note:connect_tool']);
+  assert.deepEqual(edgeList(result.definition.edges), ['invite:out>note', 'invite_liquid:out>invite', 'start:out>invite_liquid']);
+  assert.deepEqual(node(result, 'invite').args.tags, ['vip', { $expr: 'str(steps.invite_liquid.output.value)' }]);
+  assert.deepEqual(node(result, 'invite_liquid').input, { v0: { $expr: 'trigger.receivedAt' } });
+  const evaluate = await runLiquid(result, { ...EVENT, payload: { id: 1, customer: { id: 9 } } });
+  assert.equal(evaluate(node(result, 'invite').args.tags[1].$expr), 'tp-invited-2026-12');
+  assert.equal(codes(result).includes('SHOPIFY_TEMPLATE_UNSUPPORTED'), false);
+  const info = result.report.warnings.filter(w => w.code === 'SHOPIFY_LIQUID_TRANSLATED');
+  assert.deepEqual(info.map(w => [w.stepId, w.nodeId]), [['invite', 'invite_liquid']]);
+  assert.deepEqual(result.report.validation.findings.filter(f => f.severity === 'error'), []);
+  assert.deepEqual(result.liquidTranslations.map(t => [t.source, t.targetKind, t.jsCode === node(result, 'invite_liquid').code]), [[MONTHLY_TAG, 'quickjs', true]]);
+});
+
+test('comma-separated tags split outside Liquid only and repeated templates share one code step', async () => {
+  const tags = `vip, {{ customer.email | replace: ",", "_" }},${MONTHLY_TAG},{{ customer.email | replace: ",", "_" }}`;
+  const result = importShopifyFlow(chain(trigger(), action('tag', 'add_order_tags', { tags })));
+  await assertSuccessParity(result);
+  assert.deepEqual(result.definition.nodes.filter(n => n.type === 'code').map(n => n.id), ['tag_liquid', 'tag_liquid_2']);
+  const evaluate = await runLiquid(result, { ...EVENT, payload: { id: 1, customer: { email: 'a,b@example.com' } } });
+  assert.deepEqual(
+    result.definition.nodes.filter(n => n.type === 'connect_tool').map(n => (typeof n.args.tag === 'string' ? n.args.tag : evaluate(n.args.tag.$expr))),
+    ['vip', 'a_b@example.com', 'tp-invited-2026-12', 'a_b@example.com'],
+  );
+});
+
+test('text fields, spreadsheet cells and HTTP bodies accept Liquid filters', async () => {
+  const slack = importShopifyFlow(chain(trigger(), action('ping', 'send_slack_message', { channel: 'ops', message: 'Order {{ order.name }} for {{ customer.tags | join: "/" | upcase }}' })));
+  await assertSuccessParity(slack);
+  const payload = { id: 1, name: '#1001', customer: { tags: 'vip, b2b' }, email: 'A@B.CO' };
+  assert.equal((await runLiquid(slack, { ...EVENT, payload }))(node(slack, 'ping').args.text.$expr), 'Order #1001 for VIP/B2B');
+
+  const sheet = importShopifyFlow(chain(trigger(), action('row', 'add_row_to_spreadsheet', { spreadsheetId: 's1', range: 'A1', values: ['{{ order.email | downcase }}', '{{ order.name }}'] })));
+  await assertSuccessParity(sheet);
+  assert.equal((await runLiquid(sheet, { ...EVENT, payload }))(node(sheet, 'row').args.values[0].$expr), 'a@b.co');
+  assert.deepEqual(sheet.liquidTranslations.map(t => t.targetKind), ['quickjs', 'expr']);
+
+  const http = importShopifyFlow(chain(trigger(), action('call', 'send_http_request', { method: 'POST', url: 'https://api.example.com/x', body: '{"month":"{{ "now" | date: "%Y-%m" }}","id":"{{ order.id }}"}' })));
+  await assertSuccessParity(http);
+  assert.equal((await runLiquid(http, { ...EVENT, payload }))(node(http, 'call').body.month.$expr), '2026-12');
+});
+
+test('plain templates keep their kernel expressions and are listed without a code step', () => {
+  const result = importShopifyFlow(chain(trigger(), action('ping', 'send_slack_message', { channel: 'ops', message: 'Order {{ order.name }}' })));
+  assert.deepEqual(node(result, 'ping').args.text, { $expr: "concat('Order ', trigger.payload.name)" });
+  assert.deepEqual(result.liquidTranslations, [{ source: 'Order {{ order.name }}', targetKind: 'expr', expression: "concat('Order ', trigger.payload.name)", warnings: [] }]);
+  assert.equal(codes(result).includes('SHOPIFY_LIQUID_TRANSLATED'), false);
+  assert.deepEqual(importShopifyFlow(chain(trigger(), action('ping', 'send_slack_message', { channel: 'ops', message: 'hi' }))).liquidTranslations, []);
+});
+
+test('a missing tool descriptor still keeps the translated tag for the placeholder', async () => {
+  const result = importWithoutDescriptors(chain(trigger(), action('tag', 'add_customer_tags', { tags: [MONTHLY_TAG] })));
+  await assertSuccessParity(result);
+  assert.deepEqual(result.definition.nodes.map(n => n.type), ['code', 'noop']);
+  assert.deepEqual(node(result, 'tag').config.suggestedArgs.tags, [{ $expr: 'str(steps.tag_liquid.output.value)' }]);
+});
+
+test('"now" follows the trigger kind and is refused where no event time applies', async () => {
+  const scheduled = importShopifyFlow({ name: 'S', trigger: { type: 'scheduled', cron: '0 3 * * *', timezone: 'UTC' }, steps: [action('ping', 'send_slack_message', { channel: 'ops', message: MONTHLY_TAG })] });
+  await assertSuccessParity(scheduled);
+  assert.deepEqual(node(scheduled, 'ping_liquid').input, { v0: { $expr: 'trigger.scheduledAt' } });
+
+  const waited = importShopifyFlow(chain(trigger(), { id: 'pause', type: 'WAIT', duration: 40, unit: 'days' }, action('tag', 'add_order_tags', { tags: [MONTHLY_TAG] })));
+  await assertErrorParity(waited);
+  assert.ok(codes(waited).includes('SHOPIFY_TEMPLATE_UNSUPPORTED'));
+  assert.match(waited.liquidTranslations[0].warnings[0], /no fixed event time/);
+  assert.equal(waited.definition.nodes.some(n => n.type === 'code'), false);
+});
+
+test('Liquid that reads mutable payload fields after a wait stays disconnected', async () => {
+  const result = importShopifyFlow(chain(trigger(), { id: 'pause', type: 'WAIT', duration: 5, unit: 'minutes' }, action('ping', 'send_slack_message', { channel: 'ops', message: '{{ order.note | upcase }}' })));
+  await assertErrorParity(result);
+  assert.ok(codes(result).includes('SHOPIFY_POST_WAIT_STALE_SNAPSHOT'));
+  assert.equal(node(result, 'ping').type, 'noop');
+  assert.equal(result.definition.nodes.some(n => n.type === 'code'), false);
+  assert.deepEqual(result.liquidTranslations, []);
+});
+
+test('Liquid filters stay fail-closed in loops, conditions, resource ids, HTTP URLs and headers', () => {
+  const refused = [
+    [action('call', 'send_http_request', { method: 'POST', url: 'https://api.example.com/{{ order.name | url_encode }}' }), 'SHOPIFY_HTTP_URL_UNSUPPORTED'],
+    [action('call', 'send_http_request', { method: 'POST', url: 'https://api.example.com/x', headers: { 'X-Order': '{{ order.name | upcase }}' } }), 'SHOPIFY_TEMPLATE_UNSUPPORTED'],
+    [action('tag', 'add_order_tags', { orderId: '{{ order.id | strip }}', tags: 'x' }), 'SHOPIFY_RESOURCE_ID_UNPRESERVED'],
+    [{ id: 'check', type: 'CONDITION', conditions: cond('order.email | downcase') }, 'SHOPIFY_CONDITION_UNSUPPORTED'],
+    [{ id: 'each', type: 'FOR_EACH', list: 'order.lineItems', variable: 'lineItem', steps: [action('tag', 'add_order_tags', { tags: ['{{ lineItem.sku | upcase }}'] })] }, 'SHOPIFY_TEMPLATE_UNSUPPORTED'],
+  ];
+  for (const [step, code] of refused) {
+    const result = importShopifyFlow(chain(trigger(), step));
+    assert.equal(result.ok, false, code);
+    assert.ok(codes(result).includes(code), code);
+    assert.equal(JSON.stringify(result.definition).includes('_liquid'), false, code);
+  }
+});
+
+test('unsupported Liquid is listed with its reason and credentials are not echoed', () => {
+  const unsupported = importShopifyFlow(chain(trigger(), action('ping', 'send_slack_message', { channel: 'ops', message: '{{ order.name | money }}' })));
+  assert.equal(unsupported.ok, false);
+  assert.deepEqual(unsupported.liquidTranslations, [{ source: '{{ order.name | money }}', targetKind: 'unsupported', warnings: ['filter "money" is not supported'] }]);
+  const secret = ['sk', 'live', 'abcdefghijklmnop1234'].join('_');
+  const leaked = importShopifyFlow(chain(trigger(), action('ping', 'send_slack_message', { channel: 'ops', message: `${secret} {{ order.name | upcase }}` })));
+  assert.equal(leaked.ok, false);
+  assert.equal(JSON.stringify(leaked).includes(secret), false);
+});
