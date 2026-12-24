@@ -51,6 +51,7 @@ export function ImportFlowModal({
 
   const [tab, setTab] = useState<StudioImportTab>(initialTab);
   const [rawText, setRawText] = useState('');
+  const [rawBytes, setRawBytes] = useState<Uint8Array | undefined>(undefined);
   const [fileName, setFileName] = useState('');
   const [fileError, setFileError] = useState('');
   const [slugOverride, setSlugOverride] = useState('');
@@ -68,6 +69,7 @@ export function ImportFlowModal({
     if (!open) return;
     setTab(initialTab);
     setRawText('');
+    setRawBytes(undefined);
     setFileName('');
     setFileError('');
     setSlugOverride('');
@@ -122,11 +124,12 @@ export function ImportFlowModal({
     return previewStudioImport({
       tab,
       rawText,
+      ...(rawBytes ? { rawBytes } : {}),
       ...(slugOverride.trim() ? { slug: slugOverride.trim() } : {}),
       ...(prefixOverride.trim() ? { prefix: prefixOverride.trim() } : {}),
       ...(authKindOverride ? { authKind: authKindOverride } : {}),
     });
-  }, [tab, rawText, slugOverride, prefixOverride, authKindOverride]);
+  }, [tab, rawText, rawBytes, slugOverride, prefixOverride, authKindOverride]);
 
   if (!open) return null;
 
@@ -139,14 +142,16 @@ export function ImportFlowModal({
     if (file.size > MAX_IMPORT_FILE_BYTES) {
       setFileName(file.name);
       setRawText('');
+      setRawBytes(undefined);
       setFileError(`File "${file.name}" exceeds the 1 MiB import limit.`);
       return;
     }
     try {
-      const content = await file.text();
+      const bytes = new Uint8Array(await file.arrayBuffer());
       if (fileLoadSeqRef.current !== seq) return;
       setFileName(file.name);
-      setRawText(content);
+      setRawBytes(bytes);
+      setRawText(new TextDecoder().decode(bytes));
     } catch {
       if (fileLoadSeqRef.current !== seq) return;
       setFileError(`Unable to read "${file.name}".`);
@@ -390,6 +395,7 @@ export function ImportFlowModal({
                   setFileError('');
                   setCommitError('');
                   setCopyNotice('');
+                  setRawBytes(undefined);
                   setRawText(event.target.value);
                 }}
               />

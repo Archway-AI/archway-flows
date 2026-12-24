@@ -129,7 +129,7 @@ import { GDPR_RUN_REDACTED_OUTPUT, isGdprRedactedRun, registerWave4ShopifyRoutes
 import { EMAIL_INGRESS_MAX_BODY_BYTES, WAVE4_BLOB_UPLOAD_MAX_BYTES, registerWave4BlobAndEmailRoutes } from './wave4-blobs-email.js';
 import { registerWave4RunOpsRoutes } from './wave4-run-ops.js';
 import { registerWave4AgentOpsRoutes } from './wave4-agent-ops.js';
-import { createVendorWebhookLifecycle, registerWave4VendorWebhookRoutes, type VendorCredentialResolver, type VendorWebhookStatusView, type WebhookSecretStore } from './wave4-vendor-webhooks.js';
+import { createVendorWebhookLifecycle, registerWave4VendorWebhookRoutes, type VendorCredentialResolver, type VendorWebhookLifecycleOutcome, type VendorWebhookStatusView, type WebhookSecretDeleter, type WebhookSecretStore } from './wave4-vendor-webhooks.js';
 import { createFlowRunStarter } from './wave4-run-start.js';
 import {
   DEFAULT_ORG_QUOTA,
@@ -222,6 +222,7 @@ export {
   type VendorWebhookState,
   type VendorWebhookStatusView,
   type VendorWebhookVendor,
+  type WebhookSecretDeleter,
   type WebhookSecretStore,
   type WebhookSecretStoreRequest,
 } from './wave4-vendor-webhooks.js';
@@ -407,6 +408,7 @@ export interface ApiDependencies {
   readonly publicBaseUrl?: string;
   readonly vendorCredentialResolver?: VendorCredentialResolver;
   readonly storeWebhookSecret?: WebhookSecretStore;
+  readonly deleteWebhookSecret?: WebhookSecretDeleter;
   readonly vendorWebhookFetch?: typeof fetch;
   readonly blobStore?: BlobStorePort;
   readonly blobDir?: string;
@@ -1729,6 +1731,20 @@ class ReplaySeedExpiredError extends Error {
   constructor() {
     super('replay_seed_expired');
   }
+}
+
+interface VendorWebhookApplyResult {
+  readonly flow_slug: string;
+  readonly webhooks: readonly VendorWebhookStatusView[];
+  readonly reconcile?: 'in_progress' | 'failed';
+  readonly in_progress?: true;
+  readonly pruned?: true;
+}
+
+function vendorWebhookReport(outcome: VendorWebhookLifecycleOutcome): { readonly webhooks: readonly VendorWebhookStatusView[]; readonly reconcile?: 'in_progress' | 'failed' } {
+  if (outcome.kind === 'in_progress') return { webhooks: [], reconcile: 'in_progress' };
+  if (outcome.kind === 'ok' || outcome.kind === 'inactive') return { webhooks: outcome.webhooks };
+  return { webhooks: [] };
 }
 
 export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }> {
@@ -3141,6 +3157,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     ...(deps.publicBaseUrl ? { publicBaseUrl: deps.publicBaseUrl } : {}),
     ...(deps.vendorCredentialResolver ? { credentialResolver: deps.vendorCredentialResolver } : {}),
     ...(deps.storeWebhookSecret ? { storeWebhookSecret: deps.storeWebhookSecret } : {}),
+    ...(deps.deleteWebhookSecret ? { deleteWebhookSecret: deps.deleteWebhookSecret } : {}),
     ...(deps.webhookSecretResolver ? { webhookSecretResolver: deps.webhookSecretResolver } : {}),
     ...(deps.vendorWebhookFetch ? { fetchImpl: deps.vendorWebhookFetch } : {}),
   });
@@ -7872,13 +7889,14 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if ('retryCandidate' in result) return c.json({ ok: false, error: 'publish_version_changed' }, 409);
     if ('findings' in result) return c.json(result.findings, 422);
     await drainScheduleOutbox(identity.orgId, new Set(result.targetScheduleIds));
-    const vendorOutcome = await vendorWebhooks
+    const vendorReport = await vendorWebhooks
       .reconcile(identity.orgId, c.req.param('slug'), { actorId: identity.actorId, actorRole: identity.orgRole ?? 'admin' })
-      .catch(() => null);
+      .then(outcome => vendorWebhookReport(outcome), () => ({ webhooks: [] as readonly VendorWebhookStatusView[], reconcile: 'failed' as const }));
     return c.json({
       ok: true,
       flow_version_id: result.flow_version_id,
-      ...(vendorOutcome?.kind === 'ok' && vendorOutcome.webhooks.length > 0 ? { vendor_webhooks: vendorOutcome.webhooks } : {}),
+      ...(vendorReport.webhooks.length > 0 ? { vendor_webhooks: vendorReport.webhooks } : {}),
+      ...(vendorReport.reconcile === undefined ? {} : { vendor_webhook_reconcile: vendorReport.reconcile }),
     });
   });
   app.get('/v1/config/export', async (c) => {
@@ -8521,13 +8539,29 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (!dryRun) {
       await drainScheduleOutbox(identity.orgId, ownedConfigScheduleIds);
       const actor = { actorId: identity.actorId, actorRole: identity.orgRole ?? 'admin' };
-      for (const prunedSlug of prunedFlowSlugs) await vendorWebhooks.cleanup(identity.orgId, prunedSlug, actor).catch(() => undefined);
-      const vendorWebhookResults: Array<{ flow_slug: string; webhooks: readonly VendorWebhookStatusView[]; in_progress?: true }> = [];
+      const vendorWebhookResults: VendorWebhookApplyResult[] = [];
+      for (const prunedSlug of prunedFlowSlugs) {
+        const cleanup = await vendorWebhooks.cleanup(identity.orgId, prunedSlug, actor).then(
+          outcome => (outcome.kind === 'in_progress'
+            ? { flow_slug: prunedSlug, webhooks: [], reconcile: 'in_progress' as const, in_progress: true as const }
+            : { flow_slug: prunedSlug, webhooks: outcome.webhooks, pruned: true as const }),
+          () => ({ flow_slug: prunedSlug, webhooks: [], reconcile: 'failed' as const, pruned: true as const }),
+        );
+        if (cleanup.webhooks.length > 0 || 'reconcile' in cleanup) vendorWebhookResults.push(cleanup);
+      }
       for (const flowSlug of reconcileFlowSlugs) {
-        const outcome = await vendorWebhooks.reconcile(identity.orgId, flowSlug, actor).catch(() => null);
-        if (outcome === null) continue;
-        if (outcome.kind === 'in_progress') vendorWebhookResults.push({ flow_slug: flowSlug, webhooks: [], in_progress: true });
-        else if ((outcome.kind === 'ok' || outcome.kind === 'inactive') && outcome.webhooks.length > 0) vendorWebhookResults.push({ flow_slug: flowSlug, webhooks: outcome.webhooks });
+        const report = await vendorWebhooks.reconcile(identity.orgId, flowSlug, actor).then(
+          outcome => vendorWebhookReport(outcome),
+          () => ({ webhooks: [] as readonly VendorWebhookStatusView[], reconcile: 'failed' as const }),
+        );
+        if (report.webhooks.length > 0 || report.reconcile !== undefined) {
+          vendorWebhookResults.push({
+            flow_slug: flowSlug,
+            webhooks: report.webhooks,
+            ...(report.reconcile === undefined ? {} : { reconcile: report.reconcile }),
+            ...(report.reconcile === 'in_progress' ? { in_progress: true as const } : {}),
+          });
+        }
       }
       if (vendorWebhookResults.length > 0) return c.json({ ...result, vendor_webhooks: vendorWebhookResults });
     }

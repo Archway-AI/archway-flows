@@ -3,7 +3,7 @@ import type { Pool } from 'pg';
 import { withOrgTx } from '@archwayai/flows-db';
 import { decryptCallbackSecret, encryptCallbackSecret, type CallbackKeyring } from './agent-callbacks.js';
 import { CONNECT_BINDINGS_NAMESPACE, VENDOR_WEBHOOK_SECRETS_NAMESPACE, isObject } from './wave4-context.js';
-import { VendorWebhookError, type VendorCredentialResolver, type VendorWebhookSecretResolver, type WebhookSecretStore } from './wave4-vendor-webhooks.js';
+import { VendorWebhookError, type VendorCredentialResolver, type VendorWebhookSecretResolver, type WebhookSecretDeleter, type WebhookSecretStore } from './wave4-vendor-webhooks.js';
 
 export const VENDOR_CREDENTIAL_ENV_RE = /^ARCHWAY_FLOWS_VENDOR_[A-Z0-9_]{1,64}$/;
 export const VENDOR_WEBHOOK_SECRET_REF_PREFIX = 'enc_kv:';
@@ -23,6 +23,7 @@ export interface VendorWebhookRuntimeOptions {
 export interface VendorWebhookRuntime {
   readonly credentialResolver: VendorCredentialResolver;
   readonly storeWebhookSecret: WebhookSecretStore;
+  readonly deleteWebhookSecret: WebhookSecretDeleter;
   readonly webhookSecretResolver: VendorWebhookSecretResolver;
   readonly secretStoreConfigured: boolean;
 }
@@ -66,14 +67,14 @@ export function createVendorWebhookRuntime(options: VendorWebhookRuntimeOptions)
     if (ref === undefined) return null;
     if (ref.startsWith('env:')) {
       const name = ref.slice(4);
-      if (ref !== bindingRef || !VENDOR_CREDENTIAL_ENV_RE.test(name)) return null;
+      if (!VENDOR_CREDENTIAL_ENV_RE.test(name) || (ref !== bindingRef && request.fromState !== true)) return null;
       const value = env[name];
-      return typeof value === 'string' && value.length > 0 ? { accessToken: value } : null;
+      return typeof value === 'string' && value.length > 0 ? { accessToken: value, credentialRef: ref } : null;
     }
     const connect = CONNECT_REF_RE.exec(ref);
     if (connect === null || connect[1] !== request.profileSlug) return null;
     const secret = connectSecrets.get(request.orgId)?.get(ref);
-    return secret === undefined ? null : { accessToken: secret };
+    return secret === undefined ? null : { accessToken: secret, credentialRef: ref };
   };
 
   const storeWebhookSecret: WebhookSecretStore = async (request) => {
@@ -85,6 +86,16 @@ export function createVendorWebhookRuntime(options: VendorWebhookRuntimeOptions)
       [request.orgId, VENDOR_WEBHOOK_SECRETS_NAMESPACE, key, JSON.stringify({ v: 1, vendor: request.vendor, flowSlug: request.flowSlug, ...sealed })],
     ));
     return `${VENDOR_WEBHOOK_SECRET_REF_PREFIX}${key}`;
+  };
+
+  const deleteWebhookSecret: WebhookSecretDeleter = async (orgId, secretRef) => {
+    if (!secretRef.startsWith(VENDOR_WEBHOOK_SECRET_REF_PREFIX)) return;
+    const key = secretRef.slice(VENDOR_WEBHOOK_SECRET_REF_PREFIX.length);
+    if (!SECRET_KEY_RE.test(key)) return;
+    await withOrgTx(pool, orgId, client => client.query(
+      'DELETE FROM fl_state_kv WHERE namespace=$1 AND key=$2',
+      [VENDOR_WEBHOOK_SECRETS_NAMESPACE, key],
+    ));
   };
 
   const webhookSecretResolver: VendorWebhookSecretResolver = async (ref, orgId) => {
@@ -107,5 +118,5 @@ export function createVendorWebhookRuntime(options: VendorWebhookRuntimeOptions)
     );
   };
 
-  return { credentialResolver, storeWebhookSecret, webhookSecretResolver, secretStoreConfigured: keyring !== undefined };
+  return { credentialResolver, storeWebhookSecret, deleteWebhookSecret, webhookSecretResolver, secretStoreConfigured: keyring !== undefined };
 }

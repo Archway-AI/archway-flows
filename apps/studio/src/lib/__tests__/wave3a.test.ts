@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { createApiDataSource, FlowsApiClient, ReplayConflictError } from '../api-client';
@@ -519,6 +520,47 @@ describe('Wave 3A Studio: unified import helper (n8n v2, Shopify Flow, OpenAPI C
     expect(preview.nodeCount).toBeGreaterThan(0);
     expect(preview.strippedCredentials).toBeGreaterThanOrEqual(1);
     expect(preview.definition?.slug).toBe('sync-order-webhook');
+  });
+
+  it('imports Shopify .flow exports with a hex checksum prefix and a 32-byte binary digest prefix', () => {
+    const body = JSON.stringify({
+      __metadata: { source: 'export' },
+      name: 'Prefixed Export',
+      steps: [
+        { id: 'start', type: 'TRIGGER', trigger: 'shopify/orders/create', next: 'tag' },
+        { id: 'tag', type: 'ACTION', action: 'add_order_tags', properties: { tags: 'vip' } },
+      ],
+    });
+    const baseline = previewStudioImport({ tab: 'shopify', rawText: body, slug: 'prefixed-export' });
+    expect(baseline.ok).toBe(true);
+    if (baseline.kind !== 'flow') throw new Error('Expected flow preview');
+    const hex = createHash('sha256').update(body).digest('hex');
+    const textPrefixed = previewStudioImport({ tab: 'shopify', rawText: `${hex}:${body}`, slug: 'prefixed-export' });
+    expect(textPrefixed.ok).toBe(true);
+    if (textPrefixed.kind !== 'flow') throw new Error('Expected flow preview');
+    expect(textPrefixed.definition).toEqual(baseline.definition);
+
+    const digest = new Uint8Array(32);
+    for (let i = 0; i < 32; i += 1) digest[i] = i % 2 === 0 ? 0x41 + (i % 20) : 0x80 + i * 3;
+    const bytes = new Uint8Array(digest.length + body.length);
+    bytes.set(digest, 0);
+    bytes.set(new TextEncoder().encode(body), digest.length);
+    const byteImport = previewStudioImport({
+      tab: 'shopify',
+      rawText: new TextDecoder().decode(bytes),
+      rawBytes: bytes,
+      slug: 'prefixed-export',
+    });
+    expect(byteImport.ok).toBe(true);
+    if (byteImport.kind !== 'flow') throw new Error('Expected flow preview');
+    expect(byteImport.definition).toEqual(baseline.definition);
+
+    const fromBuffer = previewStudioImport({ tab: 'shopify', rawText: ' ', rawBytes: bytes.buffer.slice(0), slug: 'prefixed-export' });
+    expect(fromBuffer.ok).toBe(true);
+
+    const garbage = previewStudioImport({ tab: 'shopify', rawText: `please import this flow:\n${body}` });
+    expect(garbage.ok).toBe(false);
+    expect(garbage.errors[0]?.code).toBe('INVALID_JSON');
   });
 
   it('blocks invalid n8n/Shopify imports, oversize payloads, and raw secrets with ok === false', () => {

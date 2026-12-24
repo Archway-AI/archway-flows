@@ -18,6 +18,8 @@ const REDACTED_SECRET = '[redacted]';
 const MAX_PUBLIC_FIELDS = 100;
 const MAX_PUBLIC_FIELD_OPTIONS = 100;
 const MAX_PUBLIC_TEXT_CHARS = 200;
+const MAX_BRAND_NAME_CHARS = 120;
+const MAX_BRAND_LOGO_URL_CHARS = 512;
 const NO_REFERRER = { 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store' } as const;
 
 const orgBlobStore = (root: string): LocalDiskBlobStore => new LocalDiskBlobStore(root, WAVE4_BLOB_UPLOAD_MAX_BYTES);
@@ -53,6 +55,32 @@ export async function readStreamBounded(req: Request, maxBytes: number): Promise
     chunks.push(value);
   }
   return Buffer.concat(chunks, total);
+}
+
+function hasControlChars(value: string, allowSpace: boolean): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 0x20 ? true : code === 0x20 ? !allowSpace : code >= 0x7f && code <= 0x9f) return true;
+  }
+  return false;
+}
+
+function publicBrandName(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const name = value.trim();
+  return name.length > 0 && name.length <= MAX_BRAND_NAME_CHARS && !hasControlChars(name, true) ? name : undefined;
+}
+
+function publicBrandLogoUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length === 0 || value.length > MAX_BRAND_LOGO_URL_CHARS || hasControlChars(value, false)) return undefined;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return undefined;
+  }
+  if (url.protocol !== 'https:' || url.username !== '' || url.password !== '' || url.hostname === '') return undefined;
+  return url.href.length <= MAX_BRAND_LOGO_URL_CHARS ? url.href : undefined;
 }
 
 function buildBlobRef(stored: { sha256: string; bytes: number }, contentType: string, filename: string | undefined): BlobRef | null {
@@ -295,6 +323,8 @@ export function registerWave4BlobAndEmailRoutes(ctx: Wave4Context): void {
     const description = text(trigger.description);
     const submitLabel = kind === 'form' ? text(trigger.submitLabel) : undefined;
     const welcomeMessage = kind === 'chat' ? text(trigger.welcomeMessage) : undefined;
+    const brandName = publicBrandName(trigger.brandName ?? trigger.shopName);
+    const brandLogoUrl = publicBrandLogoUrl(trigger.brandLogoUrl ?? trigger.shopLogoUrl);
     return c.json({
       ok: true,
       kind,
@@ -302,6 +332,8 @@ export function registerWave4BlobAndEmailRoutes(ctx: Wave4Context): void {
       ...(description === undefined ? {} : { description }),
       ...(submitLabel === undefined ? {} : { submitLabel }),
       ...(welcomeMessage === undefined ? {} : { welcomeMessage }),
+      ...(brandName === undefined ? {} : { brandName }),
+      ...(brandLogoUrl === undefined ? {} : { brandLogoUrl }),
       ...(fields === undefined ? {} : { fields }),
       authMode: trigger.authMode === 'authenticated' ? 'authenticated' : 'public_signed',
       active: true,

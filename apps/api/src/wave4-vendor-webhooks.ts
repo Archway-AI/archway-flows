@@ -13,6 +13,8 @@ const MAX_VENDOR_RESPONSE_BYTES = 64 * 1024;
 const MAX_EVENTS = 50;
 const LEASE_TTL_SECONDS = 60;
 const SLOT_LEASE_WAIT_MS = 30_000;
+const MAX_RECONCILE_PASSES = 2;
+const MAX_RECONCILE_ATTEMPTS = 2;
 const EVENT_RE = /^[A-Za-z*][A-Za-z0-9_.:*-]{0,127}$/;
 const WEBHOOK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const TOKEN_RE = /^[\x21-\x7e]{8,4096}$/;
@@ -266,6 +268,7 @@ export interface EnsureVendorWebhookInput extends VendorWebhookTarget {
   readonly trackLifecycle?: boolean;
   readonly storeSecret?: (created: VendorWebhookCreatedContext) => Promise<string | undefined>;
   readonly commitInTx?: (client: PoolClient, context: { readonly secretRef?: string }) => Promise<void>;
+  readonly discardSecret?: (secretRef: string) => Promise<void>;
   readonly supersededAccessToken?: (previous: VendorWebhookState) => Promise<string | null> | string | null;
 }
 
@@ -547,8 +550,10 @@ export async function ensureWebhook(deps: VendorWebhookDeps, input: EnsureVendor
       ...(input.webhookSecretRef === undefined ? {} : { webhookSecretRef: input.webhookSecretRef }),
       ...(carried.length > 0 ? { staleWebhooks: carried } : {}),
     };
+    let storedSecretRef: string | undefined;
     try {
       const secretRef = input.storeSecret ? await input.storeSecret(created) : undefined;
+      storedSecretRef = secretRef;
       if (secretRef !== undefined) committed = { ...committed, secretRef };
       const finalized = committed;
       await withOrgTx(deps.pool, input.orgId, async (client) => {
@@ -556,6 +561,7 @@ export async function ensureWebhook(deps: VendorWebhookDeps, input: EnsureVendor
         await upsertState(client, input.orgId, finalized);
       });
     } catch (error) {
+      if (storedSecretRef !== undefined) await input.discardSecret?.(storedSecretRef).catch(() => undefined);
       const removed = await removeVendorSide(adapter, { webhookId: created.webhookId, ...(input.account === undefined ? {} : { account: input.account }) }, input.accessToken, fetchImpl).then(() => true, () => false);
       if (!removed) {
         await withOrgTx(deps.pool, input.orgId, async (client) => {
@@ -580,6 +586,9 @@ export async function ensureWebhook(deps: VendorWebhookDeps, input: EnsureVendor
         }).catch(() => undefined);
       }
       throw error;
+    }
+    if (existing?.secretRef !== undefined && existing.secretRef !== committed.secretRef) {
+      await input.discardSecret?.(existing.secretRef).catch(() => undefined);
     }
     if (existing !== null && existing.webhookId !== null && existing.webhookId !== created.webhookId) {
       let removedPrevious = false;
@@ -610,7 +619,7 @@ export async function ensureWebhook(deps: VendorWebhookDeps, input: EnsureVendor
 
 export async function deleteWebhook(
   deps: VendorWebhookDeps,
-  input: { readonly orgId: string; readonly vendor: VendorWebhookVendor; readonly flowSlug: string; readonly accessToken: string },
+  input: { readonly orgId: string; readonly vendor: VendorWebhookVendor; readonly flowSlug: string; readonly accessToken: string; readonly discardSecret?: (secretRef: string) => Promise<void> },
 ): Promise<{ readonly deleted: boolean }> {
   const adapter = adapterFor(input.vendor);
   if (!SLUG_RE.test(input.flowSlug)) throw new VendorWebhookError('invalid_flow_slug');
@@ -627,6 +636,7 @@ export async function deleteWebhook(
       'DELETE FROM fl_state_kv WHERE namespace=$1 AND key=$2',
       [VENDOR_WEBHOOKS_NAMESPACE, stateKey(input.vendor, input.flowSlug)],
     ));
+    if (existing.secretRef !== undefined) await input.discardSecret?.(existing.secretRef).catch(() => undefined);
     return { deleted: true };
   } finally {
     await releaseLease(deps.pool, input.orgId, lease).catch(() => undefined);
@@ -635,6 +645,7 @@ export async function deleteWebhook(
 
 export interface VendorCredential {
   readonly accessToken: string;
+  readonly credentialRef?: string;
 }
 
 export interface VendorCredentialRequest {
@@ -644,6 +655,7 @@ export interface VendorCredentialRequest {
   readonly flowSlug: string;
   readonly account?: string;
   readonly credentialRef?: string;
+  readonly fromState?: boolean;
 }
 
 export type VendorCredentialResolver = (request: VendorCredentialRequest) => Promise<VendorCredential | null> | VendorCredential | null;
@@ -660,11 +672,14 @@ export type WebhookSecretStore = (request: WebhookSecretStoreRequest) => Promise
 
 export type VendorWebhookSecretResolver = (ref: string, orgId: string) => string | null | Promise<string | null>;
 
+export type WebhookSecretDeleter = (orgId: string, secretRef: string) => Promise<void> | void;
+
 export interface VendorWebhookLifecycleDeps extends VendorWebhookDeps {
   readonly publicBaseUrl?: string;
   readonly credentialResolver?: VendorCredentialResolver;
   readonly storeWebhookSecret?: WebhookSecretStore;
   readonly webhookSecretResolver?: VendorWebhookSecretResolver;
+  readonly deleteWebhookSecret?: WebhookSecretDeleter;
 }
 
 export interface VendorWebhookActor {
@@ -714,6 +729,7 @@ type ProvisionDecision =
 
 interface FlowSnapshot {
   readonly status: string;
+  readonly versionId: string | null;
   readonly definition: JsonObject | null;
   readonly subscriptionId: string | null;
   readonly tokenHash: string | null;
@@ -785,12 +801,13 @@ function failureOf(error: unknown): { readonly status: VendorWebhookLifecycleSta
 async function loadFlowSnapshot(client: PoolClient, flowSlug: string): Promise<FlowSnapshot | null> {
   const row = await client.query<{
     status: string;
+    active_version_id: string | null;
     definition_json: JsonObject | null;
     subscription_id: string | null;
     subscription_token_hash: string | null;
     webhook_secret_ref: string | null;
   }>(
-    `SELECT f.status, v.definition_json, s.id AS subscription_id, s.subscription_token_hash, s.webhook_secret_ref
+    `SELECT f.status, f.active_version_id, v.definition_json, s.id AS subscription_id, s.subscription_token_hash, s.webhook_secret_ref
      FROM fl_flows f
      LEFT JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=f.active_version_id
      LEFT JOIN fl_trigger_subscriptions s ON s.org_id=f.org_id AND s.flow_id=f.id AND s.flow_version_id=f.active_version_id AND s.trigger_kind='webhook' AND s.schedule_id IS NULL AND s.enabled=TRUE
@@ -803,6 +820,7 @@ async function loadFlowSnapshot(client: PoolClient, flowSlug: string): Promise<F
   return found
     ? {
         status: found.status,
+        versionId: found.active_version_id,
         definition: found.definition_json,
         subscriptionId: found.subscription_id,
         tokenHash: found.subscription_token_hash,
@@ -890,6 +908,15 @@ export function createVendorWebhookLifecycle(deps: VendorWebhookLifecycleDeps): 
     }
   };
 
+  const discardSecret = async (orgId: string, secretRef: string | undefined): Promise<void> => {
+    if (secretRef === undefined || !deps.deleteWebhookSecret) return;
+    try {
+      await deps.deleteWebhookSecret(orgId, secretRef);
+    } catch {
+      return;
+    }
+  };
+
   const removeEndpoint = async (orgId: string, vendor: VendorWebhookVendor, flowSlug: string, endpoint: VendorWebhookTrackedEndpoint): Promise<EndpointRemoval> => {
     const credential = await resolveCredential({
       orgId,
@@ -897,7 +924,7 @@ export function createVendorWebhookLifecycle(deps: VendorWebhookLifecycleDeps): 
       vendor,
       flowSlug,
       ...(endpoint.account === undefined ? {} : { account: endpoint.account }),
-      ...(endpoint.credentialRef === undefined ? {} : { credentialRef: endpoint.credentialRef }),
+      ...(endpoint.credentialRef === undefined ? {} : { credentialRef: endpoint.credentialRef, fromState: true }),
     });
     if (credential === 'unconfigured') return { ok: false, code: 'credential_resolver_unconfigured' };
     if (credential === null) return { ok: false, code: 'credential_unavailable' };
@@ -918,6 +945,7 @@ export function createVendorWebhookLifecycle(deps: VendorWebhookLifecycleDeps): 
     const entries: VendorWebhookTrackedEndpoint[] = [...(state.staleWebhooks ?? []), ...(state.webhookId === null ? [] : [trackedOf(state)])];
     if (entries.length === 0) {
       await deleteStateRow(orgId, state);
+      await discardSecret(orgId, state.secretRef);
       return null;
     }
     const remaining: VendorWebhookTrackedEndpoint[] = [];
@@ -930,17 +958,21 @@ export function createVendorWebhookLifecycle(deps: VendorWebhookLifecycleDeps): 
         lastError = removal.code;
       }
     }
-    if (state.webhookId !== null && !remaining.some(entry => entry.webhookId === state.webhookId)) {
+    const mainRemoved = state.webhookId !== null && !remaining.some(entry => entry.webhookId === state.webhookId);
+    if (mainRemoved) {
       await audit(orgId, actor, 'vendor_webhook.removed', state.flowSlug, state.vendor, { external_id: state.webhookId });
     }
     if (remaining.length === 0) {
       await deleteStateRow(orgId, state);
+      await discardSecret(orgId, state.secretRef);
       return null;
     }
-    const mainRemains = state.webhookId !== null && remaining.some(entry => entry.webhookId === state.webhookId);
+    const mainRemains = state.webhookId !== null && !mainRemoved;
     const staleRemaining = remaining.filter(entry => entry.webhookId !== state.webhookId);
-    const next = withStale({ ...state, webhookId: mainRemains ? state.webhookId : null, status: 'cleanup_pending', lastError, lastReconciledAt: nowIso() }, staleRemaining);
+    const { secretRef: sealedRef, ...stateWithoutSecret } = state;
+    const next = withStale({ ...(mainRemoved ? stateWithoutSecret : state), webhookId: mainRemains ? state.webhookId : null, status: 'cleanup_pending', lastError, lastReconciledAt: nowIso() }, staleRemaining);
     await withOrgTx(deps.pool, orgId, client => upsertState(client, orgId, next));
+    if (mainRemoved) await discardSecret(orgId, sealedRef);
     return next;
   };
 
@@ -1010,7 +1042,17 @@ export function createVendorWebhookLifecycle(deps: VendorWebhookLifecycleDeps): 
     }
     existing = await drainStale(orgId, flowSlug, existing, guard);
     const events = normalizeEvents(config.events);
-    const inSync = !force
+    const credential = await resolveCredential({
+      orgId,
+      profileSlug: config.profileSlug,
+      vendor,
+      flowSlug,
+      ...(config.account === undefined ? {} : { account: config.account }),
+      ...(config.credentialRef === undefined ? {} : { credentialRef: config.credentialRef }),
+    });
+    const resolved = credential === 'unconfigured' || credential === null ? null : credential;
+    const effectiveCredentialRef = resolved?.credentialRef ?? config.credentialRef;
+    const sameExceptCredential = !force
       && existing !== null
       && existing.status === 'active'
       && existing.webhookId !== null
@@ -1020,18 +1062,19 @@ export function createVendorWebhookLifecycle(deps: VendorWebhookLifecycleDeps): 
       && existing.targetUrl === redactedTargetUrl(base, flow.tokenHash)
       && existing.account === config.account
       && existing.profileSlug === config.profileSlug
-      && existing.credentialRef === config.credentialRef
       && canonicalizeJson(existing.events) === canonicalizeJson(events);
-    if (inSync && existing !== null) return patchState(orgId, existing, { lastReconciledAt: nowIso(), ...(existing.staleWebhooks === undefined ? { lastError: null } : {}) });
-    const credential = await resolveCredential({
-      orgId,
-      profileSlug: config.profileSlug,
-      vendor,
-      flowSlug,
-      ...(config.account === undefined ? {} : { account: config.account }),
-      ...(config.credentialRef === undefined ? {} : { credentialRef: config.credentialRef }),
-    });
-    if (credential === 'unconfigured' || credential === null) return pending('credential_unavailable', 'credential_unavailable');
+    const credentialInSync = existing !== null
+      && (resolved === null
+        ? existing.credentialRef === config.credentialRef
+        : existing.credentialRef === effectiveCredentialRef || (existing.credentialRef === undefined && effectiveCredentialRef !== undefined));
+    if (sameExceptCredential && credentialInSync && existing !== null) {
+      return patchState(orgId, existing, {
+        lastReconciledAt: nowIso(),
+        ...(existing.credentialRef === undefined && effectiveCredentialRef !== undefined ? { credentialRef: effectiveCredentialRef } : {}),
+        ...(existing.staleWebhooks === undefined ? { lastError: null } : {}),
+      });
+    }
+    if (resolved === null) return pending('credential_unavailable', 'credential_unavailable');
     const token = `flw_${randomBytes(24).toString('base64url')}`;
     const tokenHash = sha256Hex(token);
     const subscriptionId = flow.subscriptionId;
@@ -1045,12 +1088,13 @@ export function createVendorWebhookLifecycle(deps: VendorWebhookLifecycleDeps): 
         targetUrl: `${base}${INGRESS_PATH}${token}`,
         persistedTargetUrl: redactedTargetUrl(base, tokenHash),
         events,
-        accessToken: credential.accessToken,
+        accessToken: resolved.accessToken,
         profileSlug: config.profileSlug,
         webhookSecretRef,
         trackLifecycle: true,
+        discardSecret: async (secretRef: string): Promise<void> => discardSecret(orgId, secretRef),
         ...(config.account === undefined ? {} : { account: config.account }),
-        ...(config.credentialRef === undefined ? {} : { credentialRef: config.credentialRef }),
+        ...(effectiveCredentialRef === undefined ? {} : { credentialRef: effectiveCredentialRef }),
         ...(signingSecret === undefined ? {} : { signingSecret }),
         ...(vendorGenerated
           ? {
@@ -1092,7 +1136,7 @@ export function createVendorWebhookLifecycle(deps: VendorWebhookLifecycleDeps): 
             vendor,
             flowSlug,
             ...(previous.account === undefined ? {} : { account: previous.account }),
-            ...(previous.credentialRef === undefined ? {} : { credentialRef: previous.credentialRef }),
+            ...(previous.credentialRef === undefined ? {} : { credentialRef: previous.credentialRef, fromState: true }),
           });
           return previousCredential === 'unconfigured' || previousCredential === null ? null : previousCredential.accessToken;
         },
@@ -1136,6 +1180,26 @@ export function createVendorWebhookLifecycle(deps: VendorWebhookLifecycleDeps): 
     return { kind: 'ok', configured: readProvisionConfig(loaded.flow.definition).kind !== 'none', webhooks: loaded.states.map(toView) };
   };
 
+  const reconcilePass = async (
+    orgId: string,
+    flowSlug: string,
+    flow: FlowSnapshot,
+    actor: VendorWebhookActor,
+    force: boolean,
+    guard: () => Promise<void>,
+  ): Promise<VendorWebhookLifecycleOutcome> => {
+    const decision = flow.status === 'active' ? readProvisionConfig(flow.definition) : ({ kind: 'none' } as const);
+    const keep = decision.kind === 'none' ? null : decision.kind === 'ok' ? decision.config.vendor : decision.vendor;
+    const remaining = await cleanupAll(orgId, flowSlug, actor, keep, guard);
+    if (flow.status !== 'active') return { kind: 'inactive', webhooks: remaining.map(toView) };
+    if (decision.kind === 'none') return { kind: 'ok', configured: false, webhooks: remaining.map(toView) };
+    const existing = remaining.find(state => state.vendor === keep) ?? null;
+    const state = decision.kind === 'invalid'
+      ? await recordPending(orgId, decision.vendor, flowSlug, existing, 'invalid_configuration', decision.reason)
+      : await provision(orgId, flowSlug, flow, decision.config, existing, actor, force, guard);
+    return { kind: 'ok', configured: true, webhooks: [...remaining.filter(other => other.vendor !== state.vendor), state].map(toView) };
+  };
+
   const reconcile: VendorWebhookLifecycle['reconcile'] = async (orgId, flowSlug, actor, options = {}) => {
     if (!SLUG_RE.test(flowSlug)) return { kind: 'not_found' };
     const quick = await peek(orgId, flowSlug);
@@ -1144,20 +1208,25 @@ export function createVendorWebhookLifecycle(deps: VendorWebhookLifecycleDeps): 
       if (quick.flow.status !== 'active') return { kind: 'inactive', webhooks: [] };
       if (readProvisionConfig(quick.flow.definition).kind === 'none') return { kind: 'ok', configured: false, webhooks: [] };
     }
-    return withFlowLease<VendorWebhookLifecycleOutcome>(orgId, flowSlug, { kind: 'in_progress' }, async (guard) => {
-      const flow = await withOrgTx(deps.pool, orgId, client => loadFlowSnapshot(client, flowSlug), { readOnly: true });
-      if (flow === null) return { kind: 'not_found' };
-      const decision = flow.status === 'active' ? readProvisionConfig(flow.definition) : ({ kind: 'none' } as const);
-      const keep = decision.kind === 'none' ? null : decision.kind === 'ok' ? decision.config.vendor : decision.vendor;
-      const remaining = await cleanupAll(orgId, flowSlug, actor, keep, guard);
-      if (flow.status !== 'active') return { kind: 'inactive', webhooks: remaining.map(toView) };
-      if (decision.kind === 'none') return { kind: 'ok', configured: false, webhooks: remaining.map(toView) };
-      const existing = remaining.find(state => state.vendor === keep) ?? null;
-      const state = decision.kind === 'invalid'
-        ? await recordPending(orgId, decision.vendor, flowSlug, existing, 'invalid_configuration', decision.reason)
-        : await provision(orgId, flowSlug, flow, decision.config, existing, actor, options.force === true, guard);
-      return { kind: 'ok', configured: true, webhooks: [...remaining.filter(other => other.vendor !== state.vendor), state].map(toView) };
-    });
+    let latest: VendorWebhookLifecycleOutcome = { kind: 'in_progress' };
+    for (let attempt = 0; attempt < MAX_RECONCILE_ATTEMPTS; attempt += 1) {
+      const run = await withFlowLease<{ readonly outcome: VendorWebhookLifecycleOutcome; readonly versionId: string | null; readonly status: string } | null>(orgId, flowSlug, null, async (guard) => {
+        let last: { readonly outcome: VendorWebhookLifecycleOutcome; readonly versionId: string | null; readonly status: string } | null = null;
+        for (let pass = 0; pass < MAX_RECONCILE_PASSES; pass += 1) {
+          const flow = await withOrgTx(deps.pool, orgId, client => loadFlowSnapshot(client, flowSlug), { readOnly: true });
+          if (flow === null) return { outcome: { kind: 'not_found' }, versionId: null, status: '' };
+          last = { outcome: await reconcilePass(orgId, flowSlug, flow, actor, options.force === true && pass === 0, guard), versionId: flow.versionId, status: flow.status };
+          const after = await withOrgTx(deps.pool, orgId, client => loadFlowSnapshot(client, flowSlug), { readOnly: true });
+          if (after === null || (after.versionId === flow.versionId && after.status === flow.status)) break;
+        }
+        return last;
+      });
+      if (run === null) return latest;
+      latest = run.outcome;
+      const after = await peek(orgId, flowSlug);
+      if (after === null || (after.flow.versionId === run.versionId && after.flow.status === run.status)) return latest;
+    }
+    return latest;
   };
 
   const cleanup: VendorWebhookLifecycle['cleanup'] = async (orgId, flowSlug, actor) => {

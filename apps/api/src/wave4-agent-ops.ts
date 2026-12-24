@@ -1,21 +1,12 @@
 import { withOrgTx } from '@archwayai/flows-db';
-import { scanRawSecrets, type AgentOpsSummary } from '@archwayai/flows-config';
-import type { AuthIdentity } from './auth.js';
+import type { AgentOpsSummary } from '@archwayai/flows-config';
 import { AGENT_CALLBACK_OUTBOX_NAMESPACE, AGENT_CALLBACKS_NAMESPACE } from './agent-callbacks.js';
-import { canAuthor, recordAuditEvent } from './governance.js';
-import { RUN_ID_RE, readJsonObject, type Wave4Context } from './wave4-context.js';
+import type { Wave4Context } from './wave4-context.js';
 
 const DEFAULT_WINDOW_DAYS = 7;
 const MAX_WINDOW_DAYS = 30;
 const LIST_LIMIT = 50;
-const DECISION_SCOPE = 'agent_ops_decision';
-const DECISION_TTL_SEC = 86_400;
 const OUTBOX_STALE_SEC = 300;
-const NODE_ID_RE = /^[a-z_][a-z0-9_]{0,62}$/;
-
-export function canDecideApprovals(identity: AuthIdentity): boolean {
-  return canAuthor(identity) || (identity.orgRole === 'approver' && identity.scopes?.includes('flows:write') === true);
-}
 
 function parseWindow(raw: string | undefined): number | null {
   if (raw === undefined) return DEFAULT_WINDOW_DAYS;
@@ -78,13 +69,15 @@ export function registerWave4AgentOpsRoutes(ctx: Wave4Context): void {
         'SELECT count(*)::int AS registered FROM fl_state_kv WHERE namespace=$1',
         [AGENT_CALLBACKS_NAMESPACE],
       );
-      const approvals = await client.query<{ id: string; flow_slug: string; workflow_id: string; started_at: Date; node_id: string | null; has_action: boolean; total: number }>(
-        `SELECT r.id, f.slug AS flow_slug, r.workflow_id, r.started_at, step.node_id, (step.ledger_action_id IS NOT NULL) AS has_action,
+      const approvals = await client.query<{ id: string; flow_slug: string; workflow_id: string; started_at: Date; node_id: string | null; ledger_action_id: string | null; approval_url: string | null; total: number }>(
+        `SELECT r.id, f.slug AS flow_slug, r.workflow_id, r.started_at, step.node_id, step.ledger_action_id, step.approval_url,
                 count(*) OVER ()::int AS total
          FROM fl_runs r
          JOIN fl_flows f ON f.org_id=r.org_id AND f.id=r.flow_id
          LEFT JOIN LATERAL (
-           SELECT s.node_id, s.ledger_action_id FROM fl_run_steps s
+           SELECT s.node_id, s.ledger_action_id,
+                  CASE WHEN jsonb_typeof(s.output_json->'approvalUrl')='string' THEN s.output_json->>'approvalUrl' END AS approval_url
+           FROM fl_run_steps s
            WHERE s.org_id=r.org_id AND s.run_record_id=r.id AND s.status='waiting_approval'
            ORDER BY s.started_at DESC NULLS LAST, s.id DESC LIMIT 1
          ) step ON TRUE
@@ -135,83 +128,10 @@ export function registerWave4AgentOpsRoutes(ctx: Wave4Context): void {
         flowSlug: row.flow_slug,
         workflowId: row.workflow_id,
         nodeId: row.node_id,
-        decidable: row.has_action === true,
+        actionId: row.ledger_action_id,
+        approvalUrl: row.approval_url,
         startedAt: new Date(row.started_at).toISOString(),
       })),
     });
-  });
-
-  app.post('/v1/agent-ops/approvals/:runId/decide', async (c) => {
-    const identity = c.get('identity');
-    if (!canDecideApprovals(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
-    const limited = ctx.rateLimit('trigger', identity.orgId);
-    if (limited) return limited;
-    const runId = c.req.param('runId');
-    const body = await readJsonObject(c.req.raw);
-    const reason = body?.reason;
-    if (!RUN_ID_RE.test(runId) || !body || (body.decision !== 'approved' && body.decision !== 'rejected')
-      || (reason !== undefined && (typeof reason !== 'string' || reason.length > 1000 || scanRawSecrets(reason).length > 0))
-      || (body.nodeId !== undefined && (typeof body.nodeId !== 'string' || !NODE_ID_RE.test(body.nodeId)))) {
-      return c.json({ ok: false, error: 'invalid_decision' }, 400);
-    }
-    const decision = body.decision;
-    const nodeId = typeof body.nodeId === 'string' ? body.nodeId : null;
-    const signalDecision = ctx.workflowStarter.signalDecision?.bind(ctx.workflowStarter);
-    if (!signalDecision) return c.json({ ok: false, error: 'decision_signal_unavailable' }, 503);
-    const nowSec = ctx.nowSec();
-    const claim = await withOrgTx(ctx.pool, identity.orgId, async (client) => {
-      const run = (await client.query<{ id: string; status: string; workflow_id: string }>('SELECT id, status, workflow_id FROM fl_runs WHERE id=$1', [runId])).rows[0];
-      if (!run) return { kind: 'not_found' as const };
-      if (run.status !== 'waiting_approval') return { kind: 'not_waiting_approval' as const };
-      const step = (await client.query<{ node_id: string; ledger_action_id: string | null }>(
-        `SELECT node_id, ledger_action_id FROM fl_run_steps
-         WHERE run_record_id=$1 AND status='waiting_approval' AND ($2::text IS NULL OR node_id=$2)
-         ORDER BY started_at DESC NULLS LAST, id DESC LIMIT 1`,
-        [run.id, nodeId],
-      )).rows[0];
-      if (!step) return { kind: 'not_waiting_approval' as const };
-      if (!step.ledger_action_id) return { kind: 'approval_action_unavailable' as const };
-      const reserved = await client.query(
-        `INSERT INTO fl_dedupe_keys (org_id,scope,dedupe_key,metadata_json,created_at,expires_at)
-         VALUES ($1,$2,$3,$4,to_timestamp($5::double precision),to_timestamp($5::double precision + $6::double precision))
-         ON CONFLICT (org_id,scope,dedupe_key) DO UPDATE
-           SET metadata_json=EXCLUDED.metadata_json,created_at=EXCLUDED.created_at,expires_at=EXCLUDED.expires_at
-           WHERE fl_dedupe_keys.expires_at IS NOT NULL AND fl_dedupe_keys.expires_at <= to_timestamp($5::double precision)
-         RETURNING dedupe_key`,
-        [identity.orgId, DECISION_SCOPE, `${run.id}:${step.ledger_action_id}`, JSON.stringify({ decision, actor_id: identity.actorId }), nowSec, DECISION_TTL_SEC],
-      );
-      if (reserved.rows.length === 0) return { kind: 'already_decided' as const };
-      return { kind: 'claimed' as const, runRecordId: run.id, workflowId: run.workflow_id, nodeId: step.node_id, actionId: step.ledger_action_id };
-    });
-    if (claim.kind === 'not_found') return c.json({ ok: false, error: 'not_found' }, 404);
-    if (claim.kind !== 'claimed') return c.json({ ok: false, error: claim.kind }, 409);
-    try {
-      await signalDecision({
-        workflowId: claim.workflowId,
-        orgId: identity.orgId,
-        actionId: claim.actionId,
-        decision: decision === 'approved' ? 'approved' : 'declined',
-        decidedAt: new Date(nowSec * 1000).toISOString(),
-        ...(typeof reason === 'string' && reason.length > 0 ? { reason } : {}),
-      });
-    } catch {
-      await withOrgTx(ctx.pool, identity.orgId, client => client.query(
-        'DELETE FROM fl_dedupe_keys WHERE scope=$1 AND dedupe_key=$2',
-        [DECISION_SCOPE, `${claim.runRecordId}:${claim.actionId}`],
-      )).catch(() => undefined);
-      return c.json({ ok: false, error: 'decision_signal_failed' }, 503);
-    }
-    await withOrgTx(ctx.pool, identity.orgId, client => recordAuditEvent(client, {
-      orgId: identity.orgId,
-      actorId: identity.actorId,
-      actorRole: identity.orgRole ?? 'unknown',
-      action: 'approval.decided',
-      resourceType: 'run',
-      resourceId: claim.runRecordId,
-      summary: `${decision === 'approved' ? 'Approved' : 'Rejected'} approval at ${claim.nodeId}`,
-      metadata: { decision, node_id: claim.nodeId, action_id: claim.actionId, has_reason: typeof reason === 'string' && reason.length > 0, via: 'agent_ops' },
-    }));
-    ctx.notifyRunUpdate(identity.orgId, claim.runRecordId);
-    return c.json({ ok: true, runId: claim.runRecordId, nodeId: claim.nodeId, actionId: claim.actionId, decision, signalled: true });
   });
 }

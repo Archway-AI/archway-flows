@@ -77,6 +77,7 @@ export type StudioImportPreview =
 export interface PreviewStudioImportInput {
   readonly tab: StudioImportTab;
   readonly rawText: string;
+  readonly rawBytes?: Uint8Array | ArrayBuffer;
   readonly slug?: string;
   readonly prefix?: string;
   readonly authKind?: OpenApiAuthKind;
@@ -211,14 +212,20 @@ function finalizeFlowImport(
 
 export function previewStudioImport(input: PreviewStudioImportInput): StudioImportPreview {
   const rawText = input.rawText;
-  if (utf8ByteLength(rawText) > MAX_IMPORT_FILE_BYTES) {
+  const rawBytes = input.rawBytes === undefined
+    ? undefined
+    : input.rawBytes instanceof Uint8Array
+      ? input.rawBytes
+      : new Uint8Array(input.rawBytes);
+  const sourceByteLength = rawBytes !== undefined && input.tab === 'shopify' ? rawBytes.byteLength : utf8ByteLength(rawText);
+  if (sourceByteLength > MAX_IMPORT_FILE_BYTES) {
     const message = 'Import input exceeds the 1 MiB size limit.';
     return input.tab === 'openapi'
       ? blockedOpenApiPreview('IMPORT_FILE_TOO_LARGE', message)
       : blockedFlowPreview(input.tab, 'IMPORT_FILE_TOO_LARGE', message);
   }
 
-  if (!rawText.trim()) {
+  if (!rawText.trim() && !(rawBytes !== undefined && rawBytes.byteLength > 0 && input.tab === 'shopify')) {
     const message = 'Paste or choose a file to preview the import.';
     return input.tab === 'openapi'
       ? blockedOpenApiPreview('EMPTY_INPUT', message)
@@ -264,32 +271,15 @@ export function previewStudioImport(input: PreviewStudioImportInput): StudioImpo
   }
 
   if (input.tab === 'shopify') {
-    let parsed: unknown;
     try {
-      parsed = JSON.parse(rawText);
-    } catch (reason) {
-      return blockedFlowPreview(
-        'shopify',
-        'INVALID_JSON',
-        reason instanceof Error ? reason.message : 'Invalid Shopify Flow JSON document.',
-      );
-    }
-    if (hasForbiddenKeys(parsed)) {
-      return blockedFlowPreview(
-        'shopify',
-        'FORBIDDEN_PROPERTY_KEY',
-        'Import document contains a forbidden property key.',
-      );
-    }
-    try {
-      const result = importShopifyFlow(parsed, { ...(slug ? { slug } : {}) });
+      const result = importShopifyFlow(rawBytes ?? rawText, { ...(slug ? { slug } : {}) });
       return finalizeFlowImport('shopify', result);
     } catch (reason) {
-      return blockedFlowPreview(
-        'shopify',
-        'SHOPIFY_IMPORT_FAILED',
-        reason instanceof Error ? reason.message : 'Unable to parse Shopify Flow export.',
-      );
+      const message = reason instanceof Error ? reason.message : 'Unable to parse Shopify Flow export.';
+      if (/forbidden key/i.test(message)) {
+        return blockedFlowPreview('shopify', 'FORBIDDEN_PROPERTY_KEY', 'Import document contains a forbidden property key.');
+      }
+      return blockedFlowPreview('shopify', /not valid JSON/i.test(message) ? 'INVALID_JSON' : 'SHOPIFY_IMPORT_FAILED', message);
     }
   }
 

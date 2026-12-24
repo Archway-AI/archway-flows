@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
 import { runCli, type CliIo } from '../dist/index.js';
@@ -270,6 +271,38 @@ test('import-shopify-flow writes a validated, hash-pinned definition with --out 
   assert.match(JSON.parse(noOverwrite.err()).error, /EEXIST/);
 });
 
+test('import-shopify-flow accepts exported .flow files with a checksum prefix or a binary digest prefix', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'flows-cli-shopify-prefix-'));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const body = JSON.stringify({ __metadata: { source: 'export' }, ...shopifyFlowExport });
+  const hex = createHash('sha256').update(body).digest('hex');
+  const binary = Buffer.alloc(32, 0x41);
+  for (let i = 1; i < 32; i += 2) binary[i] = 0x80 + ((i * 7) % 100);
+  const plainPath = join(dir, 'plain.flow');
+  await writeFile(plainPath, body);
+  const baseline = capture();
+  assert.equal(await runCli(['import-shopify-flow', plainPath, '--json'], baseline.io), 0);
+  const expected = (JSON.parse(baseline.out()) as { definition: unknown }).definition;
+  const variants: Array<[string, Buffer]> = [
+    ['hex-colon.flow', Buffer.from(`${hex}:${body}`)],
+    ['binary.flow', Buffer.concat([binary, Buffer.from(body)])],
+  ];
+  for (const [name, bytes] of variants) {
+    const path = join(dir, name);
+    await writeFile(path, bytes);
+    const result = capture();
+    assert.equal(await runCli(['import-shopify-flow', path, '--json'], result.io), 0, name);
+    assert.equal(result.err(), '', name);
+    const payload = JSON.parse(result.out()) as { ok: boolean; definition: unknown };
+    assert.equal(payload.ok, true, name);
+    assert.deepEqual(payload.definition, expected, name);
+  }
+  const garbagePath = join(dir, 'garbage.flow');
+  await writeFile(garbagePath, `please import this flow:\n${body}`);
+  const rejected = capture();
+  assert.notEqual(await runCli(['import-shopify-flow', garbagePath, '--json'], rejected.io), 0);
+});
+
 test('import-shopify-flow fails closed without writing --out and rejects unsupported flags', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'flows-cli-shopify-bad-'));
   t.after(async () => { await rm(dir, { recursive: true, force: true }); });
@@ -337,7 +370,7 @@ test('import-shopify-flow fails closed without writing --out and rejects unsuppo
     [['import-shopify-flow', inputPath, 'extra'], /Unexpected positional argument/],
     [['import-shopify-flow', dir], /Shopify Flow path must be a file/],
     [['import-shopify-flow', oversized], /exceeds 2097152 bytes/],
-    [['import-shopify-flow', notJson], /Shopify Flow file is not valid JSON/],
+    [['import-shopify-flow', notJson], /Shopify Flow document is not valid JSON/],
     [['import-shopify-flow', empty], /contains no trigger or steps/],
     [['import-n8n', inputPath, '--timezone', 'UTC'], /--timezone is only supported by import-shopify-flow/],
     [['import-n8n', inputPath, '--json'], /--json is only supported by verify-bundle and import-shopify-flow/],

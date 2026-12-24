@@ -1,3 +1,4 @@
+import { scrubEventPayload } from '../dist/wave4-shopify-ingress.js';
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -932,11 +933,13 @@ test('Postgres 18 API: the vendor webhook runtime resolves only allow-listed Con
   const resolve = (orgId: string, profileSlug: string, credentialRef?: string, rt = runtime) =>
     rt.credentialResolver({ orgId, profileSlug, vendor: 'stripe', flowSlug: 'any-flow', ...(credentialRef === undefined ? {} : { credentialRef }) });
 
-  assert.deepEqual(await resolve(orgA, 'stripe-env'), { accessToken: stripeAccessToken });
-  assert.deepEqual(await resolve(orgA, 'profile-a'), { accessToken: connectToken });
-  assert.deepEqual(await resolve(orgA, 'profile-a', 'connect:profile-a/api_key'), { accessToken: connectToken });
+  assert.deepEqual(await resolve(orgA, 'stripe-env'), { accessToken: stripeAccessToken, credentialRef: 'env:ARCHWAY_FLOWS_VENDOR_STRIPE_MAIN' });
+  assert.deepEqual(await resolve(orgA, 'profile-a'), { accessToken: connectToken, credentialRef: 'connect:profile-a/api_key' });
+  assert.deepEqual(await resolve(orgA, 'profile-a', 'connect:profile-a/api_key'), { accessToken: connectToken, credentialRef: 'connect:profile-a/api_key' });
   assert.equal(await resolve(orgA, 'profile-a', 'connect:other-profile/api_key'), null, 'a ref cannot borrow another profile');
   assert.equal(await resolve(orgA, 'stripe-env', 'env:ARCHWAY_FLOWS_VENDOR_OTHER'), null, 'a flow cannot pick an env credential its binding does not own');
+  assert.equal(await resolve(orgA, 'stripe-env', 'env:ARCHWAY_FLOWS_VENDOR_OTHER', undefined), null);
+  assert.equal(await runtime.credentialResolver({ orgId: orgA, profileSlug: 'stripe-env', vendor: 'stripe', flowSlug: 'any-flow', credentialRef: 'env:PATH', fromState: true }), null, 'a stored reference is still limited to vendor credential variables');
   assert.equal(await resolve(orgA, 'bad-path'), null, 'arbitrary environment variables are never readable');
   assert.equal(await resolve(orgA, 'bad-wh'), null, 'webhook secret variables are not vendor credentials');
   assert.equal(await resolve(orgA, 'disabled'), null);
@@ -944,7 +947,7 @@ test('Postgres 18 API: the vendor webhook runtime resolves only allow-listed Con
   assert.equal(await resolve(orgA, 'missing-profile'), null);
   assert.equal(await resolve(orgB, 'stripe-env'), null, 'another org has no such binding');
   assert.equal(await resolve(orgB, 'profile-a'), null, 'the Connect secrets map is org scoped');
-  assert.deepEqual(await resolve(orgA, 'stripe-env', undefined, bad), { accessToken: stripeAccessToken }, 'a malformed secrets map never breaks env credentials');
+  assert.deepEqual(await resolve(orgA, 'stripe-env', undefined, bad), { accessToken: stripeAccessToken, credentialRef: 'env:ARCHWAY_FLOWS_VENDOR_STRIPE_MAIN' }, 'a malformed secrets map never breaks env credentials');
   assert.equal(await resolve(orgA, 'profile-a', undefined, bad), null);
 });
 
@@ -1038,4 +1041,244 @@ test('Postgres 18 API: lifecycle provisioning with the production runtime keeps 
     body: forgedBody,
   });
   assert.equal(forged.status, 403, 'flow state writes cannot reach the sealed secret namespace');
+});
+
+test('Postgres 18 API: a publish that lands while an earlier version is reconciling still ends with an active webhook for the new version and reports the busy reconcile', async (t) => {
+  const pool = await connectPool(t);
+  if (!pool) return;
+  const org = `org_w4rc_${randomUUID().slice(0, 8)}`;
+  const vendor = vendorHarness();
+  const { app, token, view } = lifecycleApp(pool, org, vendor, stripeCreds());
+  await createFlow(app, token, 'race-flow');
+  const first = await app.request('/v1/flows/race-flow/versions', { method: 'POST', headers: bearer(token), body: JSON.stringify(webhookFlow('race-flow', stripeTrigger(['invoice.paid']))) });
+  assert.equal(first.status, 201);
+  const release = vendor.hold();
+  const publishV1 = app.request('/v1/flows/race-flow/publish', { method: 'POST', headers: bearer(token), body: '{}' });
+  await vendor.waitForCalls(1);
+  assert.equal(vendor.calls[0]?.method, 'POST', 'the first reconcile is creating its vendor webhook');
+
+  const publishV2 = await publishVersion(app, token, webhookFlow('race-flow', stripeTrigger(['charge.failed', 'invoice.paid'])));
+  assert.equal(publishV2.status, 200);
+  const v2Body = await body(publishV2);
+  assert.equal(v2Body.vendor_webhook_reconcile, 'in_progress', 'a publish that meets a busy reconcile says so');
+  assert.equal(v2Body.vendor_webhooks, undefined);
+
+  release();
+  const v1Response = await withDeadline(Promise.resolve(publishV1), 20_000);
+  assert.equal(v1Response.status, 200);
+  const v1Body = await body(v1Response);
+  assert.equal(v1Body.vendor_webhook_reconcile, undefined);
+
+  const state = await stateOf(pool, org, 'stripe:race-flow');
+  assert.equal(state?.status, 'active');
+  assert.ok(state?.webhookId, 'the new version has a live vendor webhook');
+  assert.deepEqual(state?.events, ['charge.failed', 'invoice.paid'], 'the webhook follows the active version');
+  const subscription = await subscriptionOf(pool, org, 'race-flow');
+  assert.equal(subscription.hash, sha256Hex(tokenOf(vendor.lastCreateUrl('api.stripe.com'))), 'ingress resolves the token registered for the active version');
+  assert.equal(state?.targetUrl, `${publicBaseUrl}/v1/ingress/webhooks/sha256-${String(subscription.hash).slice(0, 12)}`);
+  assert.equal(vendor.count('POST'), 2);
+  assert.equal(vendor.count('DELETE'), 1, 'the endpoint created for the superseded version was removed');
+  assert.equal((await view('race-flow')).externalId, state?.webhookId);
+});
+
+test('Postgres 18 API: config apply reports busy and failing reconciles instead of dropping them', async (t) => {
+  const pool = await connectPool(t);
+  if (!pool) return;
+  const org = `org_w4ca_${randomUUID().slice(0, 8)}`;
+  const vendor = vendorHarness();
+  const { app, token } = lifecycleApp(pool, org, vendor, stripeCreds());
+  const flow = webhookFlow('apply-flow', stripeTrigger(['invoice.paid']));
+  const envelope = buildFlowsConfigEnvelope({ flows: [flow] });
+  const apply = async (config: unknown, prune = false): Promise<Json> => {
+    const plan = await body(await app.request('/v1/config/plan', { method: 'POST', headers: bearer(token), body: JSON.stringify({ config, prune }) }));
+    const applied = await app.request('/v1/config/apply', {
+      method: 'POST',
+      headers: bearer(token),
+      body: JSON.stringify({ config, dry_run: false, prune, expected_revision: plan.before_revision, plan_hash: plan.plan_hash }),
+    });
+    assert.equal(applied.status, 200, await applied.clone().text());
+    return body(applied);
+  };
+  await withOrgTx(pool, org, client => client.query(
+    "INSERT INTO fl_state_kv (org_id,namespace,key,value_json,expires_at) VALUES ($1,'vendor:webhook_leases','flow:apply-flow','{\"ownerId\":\"someone-else\"}'::jsonb, now() + interval '30 seconds')",
+    [org],
+  ));
+  const busy = await apply(envelope);
+  assert.deepEqual(busy.vendor_webhooks, [{ flow_slug: 'apply-flow', webhooks: [], reconcile: 'in_progress', in_progress: true }]);
+  assert.equal(vendor.calls.length, 0);
+  await withOrgTx(pool, org, client => client.query("DELETE FROM fl_state_kv WHERE namespace='vendor:webhook_leases'"));
+
+  const failing = createApp({
+    pool,
+    publicBaseUrl,
+    internalAuthSecret: internalSecret,
+    ingressResolver: async () => null,
+    ingressRateLimiter: roomyLimiter(),
+    controlPlaneRateLimiter: roomyLimiter(),
+    workflowStarter: { async startWorkflow() { throw new Error('unused'); } } as never,
+    vendorWebhookFetch: vendor.fetchImpl,
+    vendorCredentialResolver: async () => { throw new Error(`resolver exploded ${stripeAccessToken}`); },
+    storeWebhookSecret: async () => undefined,
+    authResolver: createStaticTokenAuthResolver({ [token]: { orgId: org, actorId: 'admin-x', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] } }),
+  });
+  const changed = buildFlowsConfigEnvelope({ flows: [webhookFlow('apply-flow', stripeTrigger(['invoice.paid', 'charge.failed']))] });
+  const plan = await body(await failing.request('/v1/config/plan', { method: 'POST', headers: bearer(token), body: JSON.stringify({ config: changed, prune: false }) }));
+  const degraded = await failing.request('/v1/config/apply', {
+    method: 'POST',
+    headers: bearer(token),
+    body: JSON.stringify({ config: changed, dry_run: false, prune: false, expected_revision: plan.before_revision, plan_hash: plan.plan_hash }),
+  });
+  assert.equal(degraded.status, 200);
+  const degradedBody = await body(degraded);
+  assert.equal(degradedBody.vendor_webhooks[0].flow_slug, 'apply-flow');
+  assert.equal(degradedBody.vendor_webhooks[0].webhooks[0].status, 'credential_unavailable');
+  assert.equal(JSON.stringify(degradedBody).includes(stripeAccessToken), false);
+
+  const settled = await apply(envelope);
+  assert.equal(settled.vendor_webhooks[0].webhooks[0].status, 'active');
+
+  vendor.setFailDelete(true);
+  const prunedBody = await apply(buildFlowsConfigEnvelope({ flows: [] }), true);
+  const pruneEntry = (prunedBody.vendor_webhooks as Json[]).find(entry => entry.flow_slug === 'apply-flow');
+  assert.ok(pruneEntry, 'a prune whose vendor delete failed is reported');
+  assert.equal(pruneEntry.pruned, true);
+  assert.equal(pruneEntry.webhooks[0].status, 'cleanup_pending');
+  assert.equal(pruneEntry.webhooks[0].lastError, 'vendor_delete_failed_500');
+  assert.equal(JSON.stringify(prunedBody).includes(stripeAccessToken), false);
+});
+
+test('Postgres 18 API: re-pointing a Connect binding credential is drift, the old webhook is deleted with the old credential and the new one is created with the new credential', async (t) => {
+  const pool = await connectPool(t);
+  if (!pool) return;
+  const org = `org_w4cr_${randomUUID().slice(0, 8)}`;
+  const vendor = vendorHarness();
+  const tokenA = ['sk', 'live', 'p'.repeat(24)].join('_');
+  const tokenB = ['sk', 'live', 'q'.repeat(24)].join('_');
+  const keyring = { primaryKeyId: 'kid-rp', keys: { 'kid-rp': ['keyring', randomUUID(), randomUUID()].join('-') } };
+  const runtime = createVendorWebhookRuntime({ pool, env: { ARCHWAY_FLOWS_VENDOR_ACCT_A: tokenA, ARCHWAY_FLOWS_VENDOR_ACCT_B: tokenB }, callbackEncryptionKeyring: keyring });
+  await putBinding(pool, org, 'billing-primary', bindingRow('env:ARCHWAY_FLOWS_VENDOR_ACCT_A'));
+  const { app, token, view, reconcile } = lifecycleApp(pool, org, vendor, {
+    vendorCredentialResolver: runtime.credentialResolver,
+    storeWebhookSecret: runtime.storeWebhookSecret,
+    deleteWebhookSecret: runtime.deleteWebhookSecret,
+    webhookSecretResolver: runtime.webhookSecretResolver,
+  });
+  await createFlow(app, token, 'repoint-flow');
+  assert.equal((await publishVersion(app, token, webhookFlow('repoint-flow', stripeTrigger(['invoice.paid'])))).status, 200);
+  assert.equal(vendor.calls.at(-1)?.authorization, `Bearer ${tokenA}`);
+  const first = await stateOf(pool, org, 'stripe:repoint-flow');
+  assert.equal(first?.credentialRef, 'env:ARCHWAY_FLOWS_VENDOR_ACCT_A', 'the credential reference behind the binding is recorded');
+  assert.equal(first?.profileSlug, 'billing-primary');
+
+  const callsBefore = vendor.calls.length;
+  assert.equal((await body(await reconcile('repoint-flow'))).webhooks[0].status, 'active');
+  assert.equal(vendor.calls.length, callsBefore, 'an unchanged binding is in sync');
+
+  await putBinding(pool, org, 'billing-primary', bindingRow('env:ARCHWAY_FLOWS_VENDOR_ACCT_B'));
+  const repointed = await body(await reconcile('repoint-flow'));
+  assert.equal(repointed.webhooks[0].status, 'active');
+  const changes = vendor.calls.slice(callsBefore);
+  const createIndex = changes.findIndex(call => call.method === 'POST');
+  const deleteIndex = changes.findIndex(call => call.method === 'DELETE');
+  assert.ok(createIndex >= 0 && deleteIndex > createIndex, 'the new endpoint is created before the old one is removed');
+  assert.equal(changes[createIndex]?.authorization, `Bearer ${tokenB}`, 'the new webhook uses the new credential');
+  assert.equal(changes[deleteIndex]?.authorization, `Bearer ${tokenA}`, 'the old webhook is deleted with the old credential');
+  assert.ok(changes[deleteIndex]?.url.endsWith(`/webhook_endpoints/${String(first?.webhookId)}`));
+  const second = await stateOf(pool, org, 'stripe:repoint-flow');
+  assert.equal(second?.credentialRef, 'env:ARCHWAY_FLOWS_VENDOR_ACCT_B');
+  assert.equal(second?.staleWebhooks, undefined);
+  assert.equal((await view('repoint-flow')).externalId, second?.webhookId);
+
+  const callsAfter = vendor.calls.length;
+  assert.equal((await body(await reconcile('repoint-flow'))).webhooks[0].status, 'active');
+  assert.equal(vendor.calls.length, callsAfter, 'the new credential is in sync');
+
+  await withOrgTx(pool, org, client => client.query(
+    "UPDATE fl_state_kv SET value_json = value_json - 'credentialRef' WHERE namespace='_vendor_webhooks' AND key='stripe:repoint-flow'",
+  ));
+  assert.equal((await body(await reconcile('repoint-flow'))).webhooks[0].status, 'active');
+  assert.equal(vendor.calls.length, callsAfter, 'a state row from before credential tracking is backfilled without touching the vendor');
+  assert.equal((await stateOf(pool, org, 'stripe:repoint-flow'))?.credentialRef, 'env:ARCHWAY_FLOWS_VENDOR_ACCT_B');
+  const persisted = await persistedText(pool, org);
+  for (const secret of [tokenA, tokenB, stripeSigningSecret]) assert.equal(persisted.includes(secret), false);
+});
+
+test('Postgres 18 API: five provisions and a cleanup leave no orphaned sealed signing secrets', async (t) => {
+  const pool = await connectPool(t);
+  if (!pool) return;
+  const org = `org_w4gc_${randomUUID().slice(0, 8)}`;
+  const vendor = vendorHarness();
+  const keyring = { primaryKeyId: 'kid-gc', keys: { 'kid-gc': ['keyring', randomUUID(), randomUUID()].join('-') } };
+  const runtime = createVendorWebhookRuntime({ pool, env: { ARCHWAY_FLOWS_VENDOR_STRIPE_MAIN: stripeAccessToken }, callbackEncryptionKeyring: keyring });
+  await putBinding(pool, org, 'billing-primary', bindingRow('env:ARCHWAY_FLOWS_VENDOR_STRIPE_MAIN'));
+  const { app, token, reconcile } = lifecycleApp(pool, org, vendor, {
+    vendorCredentialResolver: runtime.credentialResolver,
+    storeWebhookSecret: runtime.storeWebhookSecret,
+    deleteWebhookSecret: runtime.deleteWebhookSecret,
+    webhookSecretResolver: runtime.webhookSecretResolver,
+  });
+  const sealedRows = async (): Promise<string[]> => (await withOrgTx(pool, org, client => client.query<{ key: string }>("SELECT key FROM fl_state_kv WHERE namespace='vendor:webhook_secrets' ORDER BY key"))).rows.map(row => row.key);
+  await createFlow(app, token, 'gc-flow');
+  assert.equal((await publishVersion(app, token, webhookFlow('gc-flow', stripeTrigger(['invoice.paid'])))).status, 200);
+  for (let provision = 2; provision <= 5; provision += 1) {
+    assert.equal((await body(await reconcile('gc-flow', { force: true }))).webhooks[0].status, 'active');
+    assert.equal((await sealedRows()).length, 1, `only the live secret remains after provision ${provision}`);
+  }
+  assert.equal(vendor.count('POST'), 5);
+  const live = await stateOf(pool, org, 'stripe:gc-flow');
+  assert.equal(`enc_kv:${(await sealedRows())[0]}`, live?.secretRef);
+  assert.equal((await subscriptionOf(pool, org, 'gc-flow')).ref, live?.secretRef);
+
+  await withOrgTx(pool, org, client => client.query("UPDATE fl_flows SET status='inactive' WHERE slug='gc-flow'"));
+  assert.equal((await reconcile('gc-flow')).status, 409);
+  assert.deepEqual(await sealedRows(), [], 'cleanup removes the last sealed secret');
+  assert.equal(await stateOf(pool, org, 'stripe:gc-flow'), undefined);
+});
+
+test('Postgres 18 API: a signing secret stored for a webhook whose commit fails is discarded with the rolled back endpoint', async (t) => {
+  const pool = await connectPool(t);
+  if (!pool) return;
+  const org = `org_w4gr_${randomUUID().slice(0, 8)}`;
+  const vendor = vendorHarness();
+  const keyring = { primaryKeyId: 'kid-gr', keys: { 'kid-gr': ['keyring', randomUUID(), randomUUID()].join('-') } };
+  const runtime = createVendorWebhookRuntime({ pool, env: { ARCHWAY_FLOWS_VENDOR_STRIPE_MAIN: stripeAccessToken }, callbackEncryptionKeyring: keyring });
+  await putBinding(pool, org, 'billing-primary', bindingRow('env:ARCHWAY_FLOWS_VENDOR_STRIPE_MAIN'));
+  const { app, token } = lifecycleApp(pool, org, vendor, {
+    vendorCredentialResolver: runtime.credentialResolver,
+    storeWebhookSecret: runtime.storeWebhookSecret,
+    deleteWebhookSecret: runtime.deleteWebhookSecret,
+    webhookSecretResolver: runtime.webhookSecretResolver,
+  });
+  await createFlow(app, token, 'rollback-flow');
+  const version = await app.request('/v1/flows/rollback-flow/versions', { method: 'POST', headers: bearer(token), body: JSON.stringify(webhookFlow('rollback-flow', stripeTrigger(['invoice.paid']))) });
+  assert.equal(version.status, 201);
+  const release = vendor.hold();
+  const publishing = app.request('/v1/flows/rollback-flow/publish', { method: 'POST', headers: bearer(token), body: '{}' });
+  await vendor.waitForCalls(1);
+  await withOrgTx(pool, org, client => client.query("UPDATE fl_flows SET status='inactive' WHERE slug='rollback-flow'"));
+  release();
+  await withDeadline(Promise.resolve(publishing), 20_000);
+  const rows = await withOrgTx(pool, org, client => client.query("SELECT key FROM fl_state_kv WHERE namespace='vendor:webhook_secrets'"));
+  assert.deepEqual(rows.rows, [], 'no sealed secret survives a failed commit');
+  assert.equal(vendor.count('DELETE'), 1, 'the endpoint was rolled back');
+  assert.equal(await stateOf(pool, org, 'stripe:rollback-flow'), undefined);
+});
+
+test('scrubEventPayload preserves non-personal order numbers like #1042 while redacting person names', () => {
+  const scrubbed = scrubEventPayload({
+    name: '#1042',
+    order_number: 1042,
+    customer: { id: 'cust_1', name: '#9999', first_name: 'Ada', email: 'ada@example.com' },
+    shipping_address: { name: 'Ada Lovelace' },
+    note: 'leave at gate',
+  }) as Record<string, unknown>;
+  assert.equal(scrubbed.name, '#1042');
+  assert.equal(scrubbed.order_number, 1042);
+  assert.equal((scrubbed.customer as Record<string, unknown>).name, '[redacted]');
+  assert.equal((scrubbed.customer as Record<string, unknown>).first_name, '[redacted]');
+  assert.equal((scrubbed.shipping_address as Record<string, unknown>).name, '[redacted]');
+  assert.equal(scrubbed.note, '[redacted]');
+
+  const plainName = scrubEventPayload({ name: 'Ada Lovelace' }) as Record<string, unknown>;
+  assert.equal(plainName.name, '[redacted]');
 });
