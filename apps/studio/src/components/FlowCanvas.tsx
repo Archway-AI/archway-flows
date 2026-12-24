@@ -185,6 +185,34 @@ export function shouldCloseFromInspectorField(input: {
   return input.inInspector && input.isFormField && !input.defaultPrevented && !input.isComposing && !input.popupOpen;
 }
 
+const OPEN_POPUP_SELECTOR = '[aria-expanded="true"]';
+
+export function createInspectorFieldEscape(input: { selected: () => string | null; close: (id: string) => void }) {
+  const popupEscapes = new WeakSet<Event>();
+  function onFieldKeyDownCapture(event: KeyboardEvent) {
+    if (event.key !== 'Escape') return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest(OPEN_POPUP_SELECTOR)) popupEscapes.add(event);
+  }
+  function onFieldKeyDown(event: KeyboardEvent) {
+    if (event.key !== 'Escape') return;
+    const target = event.target as HTMLElement | null;
+    if (!target || target.closest('[role="dialog"], .studio-picker')) return;
+    const close = shouldCloseFromInspectorField({
+      defaultPrevented: event.defaultPrevented,
+      isComposing: event.isComposing,
+      inInspector: Boolean(target.closest('.studio-inspector')),
+      isFormField: Boolean(target.closest(FORM_FIELD_SELECTOR)),
+      popupOpen: popupEscapes.has(event) || Boolean(target.closest(OPEN_POPUP_SELECTOR)),
+    });
+    const id = input.selected();
+    if (!close || !id) return;
+    event.preventDefault();
+    input.close(id);
+  }
+  return { onFieldKeyDownCapture, onFieldKeyDown };
+}
+
 const NON_CANVAS_KEY_TARGET = '.nokey, .react-flow__controls, input, textarea, select, [contenteditable="true"], [contenteditable=""]';
 
 export function isCanvasDeleteTarget(
@@ -610,26 +638,16 @@ function CanvasInner({
       }
       closeAndReturnFocus(id);
     }
-    function onFieldKeyDown(event: KeyboardEvent) {
-      if (event.key !== 'Escape') return;
-      const target = event.target as HTMLElement | null;
-      if (!target || target.closest('[role="dialog"], .studio-picker')) return;
-      const close = shouldCloseFromInspectorField({
-        defaultPrevented: event.defaultPrevented,
-        isComposing: event.isComposing,
-        inInspector: Boolean(target.closest('.studio-inspector')),
-        isFormField: Boolean(target.closest(FORM_FIELD_SELECTOR)),
-        popupOpen: Boolean(target.closest('[aria-expanded="true"]')),
-      });
-      const id = selectedRef.current;
-      if (!close || !id) return;
-      event.preventDefault();
-      closeAndReturnFocus(id);
-    }
+    const { onFieldKeyDownCapture, onFieldKeyDown } = createInspectorFieldEscape({
+      selected: () => selectedRef.current,
+      close: closeAndReturnFocus,
+    });
     document.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('keydown', onFieldKeyDownCapture, true);
     document.addEventListener('keydown', onFieldKeyDown);
     return () => {
       document.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('keydown', onFieldKeyDownCapture, true);
       document.removeEventListener('keydown', onFieldKeyDown);
     };
   }, [selectedNodeId, dispatchSelect]);

@@ -6,6 +6,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CANVAS_SNAP_GRID,
+  createInspectorFieldEscape,
   describeDirectionSwitch,
   DIRECTION_CHOICES,
   mapEdgesToLines,
@@ -1098,7 +1099,6 @@ describe('Wave 5A slice 2 direction toast revision', () => {
   it('stays only while the flow is the one it announced and the canvas is editable', () => {
     expect(isDirectionToastCurrent(toast, switched, true)).toBe(true);
     expect(isDirectionToastCurrent(toast, structuredClone(switched), true)).toBe(true);
-    expect(isDirectionToastCurrent(toast, { ...switched, pinData: { check_total: { ok: true } } }, true)).toBe(true);
     expect(isDirectionToastCurrent(null, switched, true)).toBe(false);
     expect(isDirectionToastCurrent(toast, switched, false)).toBe(false);
     const moved = { ...switched, ui: { ...switched.ui, positions: { ...switched.ui!.positions, notify_team: { x: 999, y: 999 } } } };
@@ -1107,6 +1107,14 @@ describe('Wave 5A slice 2 direction toast revision', () => {
     expect(isDirectionToastCurrent(toast, edited, true)).toBe(false);
     const undone = undoHistory(pushHistory(createHistory(approvalFlow), switched)).present;
     expect(isDirectionToastCurrent(toast, undone, true)).toBe(false);
+  });
+
+  it('clears on title, description, tenant, error flow and pin data edits so Undo never reverts them', () => {
+    expect(isDirectionToastCurrent(toast, { ...switched, title: 'Renamed flow' }, true)).toBe(false);
+    expect(isDirectionToastCurrent(toast, { ...switched, description: 'New description' }, true)).toBe(false);
+    expect(isDirectionToastCurrent(toast, { ...switched, tenant: { connectProfileSlug: 'other-profile' } }, true)).toBe(false);
+    expect(isDirectionToastCurrent(toast, { ...switched, errorFlowSlug: 'on-error' }, true)).toBe(false);
+    expect(isDirectionToastCurrent(toast, { ...switched, pinData: { check_total: { ok: true } } }, true)).toBe(false);
   });
 
   it('clears the toast when the flow or edit mode changes and guards Undo by revision and edit mode', () => {
@@ -1131,10 +1139,55 @@ describe('Wave 5A slice 2 Escape from the step panel', () => {
     expect(shouldCloseFromInspectorField({ ...base, isFormField: false })).toBe(false);
   });
 
-  it('listens after the field handlers run and returns focus to the selected step', () => {
+  it('records open popups in the capture phase and closes after the field handlers run', () => {
+    expect(canvasSource).toContain("document.addEventListener('keydown', onFieldKeyDownCapture, true);");
     expect(canvasSource).toContain("document.addEventListener('keydown', onFieldKeyDown);");
-    expect(canvasSource).toContain('popupOpen: Boolean(target.closest(\'[aria-expanded="true"]\')),');
-    expect(canvasSource).toMatch(/if \(!close \|\| !id\) return;\s*event\.preventDefault\(\);\s*closeAndReturnFocus\(id\);/);
+    expect(canvasSource).toMatch(/if \(!close \|\| !id\) return;\s*event\.preventDefault\(\);\s*input\.close\(id\);/);
+  });
+
+  class EscapeEvent extends Event {
+    readonly key = 'Escape';
+    readonly isComposing = false;
+    constructor() {
+      super('keydown', { cancelable: true });
+    }
+  }
+
+  class SuggestionField extends EventTarget {
+    expanded = true;
+    closest(selector: string): SuggestionField | null {
+      if (selector === '[aria-expanded="true"]') return this.expanded ? this : null;
+      if (selector === '[role="dialog"], .studio-picker') return null;
+      return this;
+    }
+  }
+
+  function dispatchEscape(field: SuggestionField, withCapture: boolean) {
+    const close = vi.fn();
+    const { onFieldKeyDownCapture, onFieldKeyDown } = createInspectorFieldEscape({ selected: () => 'notify_team', close });
+    if (withCapture) field.addEventListener('keydown', event => onFieldKeyDownCapture(event as KeyboardEvent));
+    field.addEventListener('keydown', () => {
+      field.expanded = false;
+    });
+    field.addEventListener('keydown', event => onFieldKeyDown(event as KeyboardEvent));
+    const event = new EscapeEvent();
+    field.dispatchEvent(event);
+    return { close, event };
+  }
+
+  it('keeps the panel open when Escape dismisses an open suggestion list that the field collapses first', () => {
+    const { close, event } = dispatchEscape(new SuggestionField(), true);
+    expect(close).not.toHaveBeenCalled();
+    expect(event.defaultPrevented).toBe(false);
+    expect(dispatchEscape(new SuggestionField(), false).close).toHaveBeenCalledWith('notify_team');
+  });
+
+  it('closes the panel on Escape when no suggestion list was open', () => {
+    const field = new SuggestionField();
+    field.expanded = false;
+    const { close, event } = dispatchEscape(field, true);
+    expect(close).toHaveBeenCalledWith('notify_team');
+    expect(event.defaultPrevented).toBe(true);
   });
 });
 

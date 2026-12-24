@@ -50,7 +50,7 @@ export function resolveLeaveTarget<T>(backwards: boolean, stops: { readonly befo
 }
 
 export function flowRevisionKey(flow: StudioFlow): string {
-  return JSON.stringify([flow.trigger, flow.nodes, flow.edges, flow.ui ?? null]);
+  return JSON.stringify(flow);
 }
 
 export interface DirectionToast {
