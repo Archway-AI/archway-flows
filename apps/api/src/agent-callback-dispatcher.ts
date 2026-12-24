@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
+import { sha256Hex } from '@archwayai/flows-config';
 import { withOrgTx } from '@archwayai/flows-db';
+import { recordAuditEvent } from './governance.js';
 import {
   AGENT_CALLBACK_APPROVAL_TS_NAMESPACE,
   AGENT_CALLBACK_CURSOR_NAMESPACE,
@@ -15,6 +17,7 @@ import {
   SYSTEM_CALLBACK_REGISTRY_NAMESPACE,
   SYSTEM_CALLBACK_REGISTRY_ORG_ID,
   buildSignedCallbackDeliveryFromSnapshot,
+  callbackPayloadSha256,
   callbackEventForStatus,
   computeCallbackRetryDelayMs,
   extractCallbackRunSnapshot,
@@ -377,7 +380,7 @@ export function createAgentCallbackDispatcher(opts: AgentCallbackDispatcherOptio
           orgId,
           AGENT_CALLBACK_DEDUPE_SCOPE,
           parsed.dedupe_key,
-          JSON.stringify({ callback_id: parsed.callback_id, event: parsed.event, failed: true, expired: true, attempts: parsed.attempts }),
+          JSON.stringify({ callback_id: parsed.callback_id, run_record_id: parsed.run_record_id, event: parsed.event, failed: true, expired: true, attempts: parsed.attempts, delivery_id: parsed.delivery_id }),
           atSec,
           dedupeTtlInterval(parsed.event),
         ],
@@ -488,12 +491,30 @@ export function createAgentCallbackDispatcher(opts: AgentCallbackDispatcherOptio
           [AGENT_CALLBACK_OUTBOX_NAMESPACE, key],
         );
     if (!removed.rows[0]) return false;
-    await client.query(
+    const insertedDedupe = await client.query(
       `INSERT INTO fl_dedupe_keys (org_id,scope,dedupe_key,metadata_json,created_at,expires_at)
        VALUES ($1,$2,$3,$4,to_timestamp($5::double precision),clock_timestamp() + $6::interval)
        ON CONFLICT (org_id,scope,dedupe_key) DO NOTHING`,
-      [orgId, AGENT_CALLBACK_DEDUPE_SCOPE, item.dedupe_key, JSON.stringify(dedupeMeta), atSec, dedupeTtlInterval(item.event)],
+      [orgId, AGENT_CALLBACK_DEDUPE_SCOPE, item.dedupe_key, JSON.stringify({ ...dedupeMeta, run_record_id: item.run_record_id, delivery_id: item.delivery_id }), atSec, dedupeTtlInterval(item.event)],
     );
+    if (insertedDedupe.rowCount === 1 && typeof dedupeMeta.payload_sha256 === 'string') {
+      await recordAuditEvent(client, {
+        orgId,
+        actorId: 'agent-callback-dispatcher',
+        actorRole: 'system',
+        action: 'agent_callback.delivered',
+        resourceType: 'run',
+        resourceId: item.run_record_id,
+        summary: 'Agent callback delivered',
+        metadata: {
+          delivery_id: item.delivery_id,
+          callback_id: item.callback_id,
+          event: item.event,
+          payload_sha256: dedupeMeta.payload_sha256,
+          delivered_at: new Date(atSec * 1000).toISOString(),
+        },
+      });
+    }
     return true;
   };
 
@@ -626,6 +647,7 @@ export function createAgentCallbackDispatcher(opts: AgentCallbackDispatcherOptio
       dedupeKey: string;
       event: AgentCallbackEvent;
       cbId: string;
+      runRecordId: string;
       item: AgentCallbackOutboxItem | null;
     }> = [];
     const seenKeys = new Set<string>();
@@ -683,7 +705,7 @@ export function createAgentCallbackDispatcher(opts: AgentCallbackDispatcherOptio
           if (seenKeys.has(dedupeKey)) continue;
           seenKeys.add(dedupeKey);
           if (!snapshot) {
-            pendingCandidates.push({ dedupeKey, event, cbId: cb.id, item: null });
+            pendingCandidates.push({ dedupeKey, event, cbId: cb.id, runRecordId, item: null });
             continue;
           }
           const transitionSnapshot: CallbackRunSnapshot =
@@ -698,6 +720,7 @@ export function createAgentCallbackDispatcher(opts: AgentCallbackDispatcherOptio
             dedupeKey,
             event,
             cbId: cb.id,
+            runRecordId,
             item: {
               callback_id: cb.id,
               callback_version: cb.version,
@@ -734,13 +757,22 @@ export function createAgentCallbackDispatcher(opts: AgentCallbackDispatcherOptio
           AGENT_CALLBACK_DEDUPE_SCOPE,
           atSec,
           blockedCandidates.map(c => c.dedupeKey),
-          blockedCandidates.map(c => JSON.stringify({ callback_id: c.cbId, event: c.event, dropped: true, reason: 'snapshot_blocked' })),
+          blockedCandidates.map(c =>
+            JSON.stringify({
+              callback_id: c.cbId,
+              run_record_id: c.runRecordId,
+              delivery_id: `cbdel_${sha256Hex(c.dedupeKey).slice(0, 32)}`,
+              event: c.event,
+              dropped: true,
+              reason: 'snapshot_blocked',
+            }),
+          ),
           blockedCandidates.map(c => dedupeTtlInterval(c.event)),
         ],
       );
     }
     const outboxCandidates = pendingCandidates.filter(
-      (c): c is { dedupeKey: string; event: AgentCallbackEvent; cbId: string; item: AgentCallbackOutboxItem } =>
+      (c): c is { dedupeKey: string; event: AgentCallbackEvent; cbId: string; runRecordId: string; item: AgentCallbackOutboxItem } =>
         c.item !== null && !alreadySentSet.has(c.dedupeKey),
     );
     if (outboxCandidates.length > 0) {
@@ -1016,6 +1048,7 @@ export function createAgentCallbackDispatcher(opts: AgentCallbackDispatcherOptio
           dedupeKey: string;
           event: AgentCallbackEvent;
           cbId: string;
+          runRecordId: string;
           item: AgentCallbackOutboxItem | null;
         }> = [];
         const seenFallbackKeys = new Set<string>();
@@ -1054,7 +1087,7 @@ export function createAgentCallbackDispatcher(opts: AgentCallbackDispatcherOptio
             if (seenFallbackKeys.has(dedupeKey)) continue;
             seenFallbackKeys.add(dedupeKey);
             if (!snapshot) {
-              fallbackCandidates.push({ dedupeKey, event, cbId: cb.id, item: null });
+              fallbackCandidates.push({ dedupeKey, event, cbId: cb.id, runRecordId, item: null });
               continue;
             }
             const transitionSnapshot: CallbackRunSnapshot =
@@ -1069,6 +1102,7 @@ export function createAgentCallbackDispatcher(opts: AgentCallbackDispatcherOptio
               dedupeKey,
               event,
               cbId: cb.id,
+              runRecordId,
               item: {
                 callback_id: cb.id,
                 callback_version: cb.version,
@@ -1104,13 +1138,22 @@ export function createAgentCallbackDispatcher(opts: AgentCallbackDispatcherOptio
                 AGENT_CALLBACK_DEDUPE_SCOPE,
                 atSec,
                 blocked.map(c => c.dedupeKey),
-                blocked.map(c => JSON.stringify({ callback_id: c.cbId, event: c.event, dropped: true, reason: 'snapshot_blocked' })),
+                blocked.map(c =>
+                  JSON.stringify({
+                    callback_id: c.cbId,
+                    run_record_id: c.runRecordId,
+                    delivery_id: `cbdel_${sha256Hex(c.dedupeKey).slice(0, 32)}`,
+                    event: c.event,
+                    dropped: true,
+                    reason: 'snapshot_blocked',
+                  }),
+                ),
                 blocked.map(c => dedupeTtlInterval(c.event)),
               ],
             );
           }
           const outboxReady = fallbackCandidates.filter(
-            (c): c is { dedupeKey: string; event: AgentCallbackEvent; cbId: string; item: AgentCallbackOutboxItem } =>
+            (c): c is { dedupeKey: string; event: AgentCallbackEvent; cbId: string; runRecordId: string; item: AgentCallbackOutboxItem } =>
               c.item !== null && !alreadySentSet.has(c.dedupeKey),
           );
           if (outboxReady.length > 0) {
@@ -1720,7 +1763,12 @@ export function createAgentCallbackDispatcher(opts: AgentCallbackDispatcherOptio
               orgId,
               claimed.key,
               claimed.item,
-              { callback_id: claimed.item.callback_id, event: claimed.item.event, attempts: claimed.item.attempts },
+              {
+                callback_id: claimed.item.callback_id,
+                event: claimed.item.event,
+                attempts: claimed.item.attempts,
+                payload_sha256: callbackPayloadSha256(claimed.delivery.payload),
+              },
               doneNowSec,
               claimed.leaseOwner,
             ),

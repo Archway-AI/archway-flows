@@ -60,7 +60,7 @@ test('universal agent discovery endpoints serve agent card, alias, llms.txt, and
     card.control_plane_tools,
     CONTROL_PLANE_MCP_TOOLS.map(tool => tool.name),
   );
-  assert.equal(card.control_plane_tools.length, 21);
+  assert.equal(card.control_plane_tools.length, 23);
 
   const aliasRes = await app.request('/.well-known/agent.json');
   assert.equal(aliasRes.status, 200);

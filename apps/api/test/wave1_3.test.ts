@@ -220,8 +220,8 @@ test('Wave 1.3 full control plane integration on Postgres 18 with FORCE RLS', as
       nodes: [
         { id: 'fetch_step', type: 'query', tool: 'commerce_get_order', schemaHash: `sha256:${'a'.repeat(64)}`, args: {} },
         { id: 'pure_step', type: 'transform', output: { ok: true } },
-        { id: 'approve_step', type: 'approval' },
-        { id: 'write_step', type: 'connect_tool', tool: 'commerce_hold_fulfillment', schemaHash: `sha256:${'b'.repeat(64)}`, sideEffects: 'non_idempotent', idempotencyKey: { $expr: 'trigger.event_id' }, args: {} },
+        { id: 'approve_step', type: 'approval', governedTool: 'commerce_hold_fulfillment', governedSchemaHash: `sha256:${'b'.repeat(64)}`, governedArgs: {} },
+        { id: 'write_step', type: 'connect_tool', tool: 'commerce_hold_fulfillment', schemaHash: `sha256:${'b'.repeat(64)}`, sideEffects: 'non_idempotent', idempotencyKey: { $expr: 'trigger.event_id' }, warrantRef: { $expr: 'steps.approve_step.output.warrant' }, args: {} },
       ],
       edges: [
         { from: 'on_order', port: 'out', to: 'fetch_step' },

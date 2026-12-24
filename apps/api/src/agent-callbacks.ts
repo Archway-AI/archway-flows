@@ -3,7 +3,7 @@ import { lookup as dnsLookup } from 'node:dns';
 import { lookup as dnsLookupPromise } from 'node:dns/promises';
 import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
-import { scanRawSecrets } from '@archwayai/flows-config';
+import { canonicalizeJson, scanRawSecrets, sha256Hex } from '@archwayai/flows-config';
 
 export const AGENT_CALLBACKS_NAMESPACE = '_agent_callbacks';
 export const AGENT_CALLBACK_OUTBOX_NAMESPACE = '_agent_cb_outbox';
@@ -542,6 +542,10 @@ export function toPublicAgentCallback(stored: StoredAgentCallback): PublicAgentC
 export function signCallbackPayload(rawBody: string, signingSecret: string, timestampSec: number): string {
   const sig = createHmac('sha256', signingSecret).update(`${timestampSec}.${rawBody}`).digest('hex');
   return `t=${timestampSec},v1=${sig}`;
+}
+
+export function callbackPayloadSha256(payload: unknown): string {
+  return `sha256:${sha256Hex(canonicalizeJson(payload))}`;
 }
 
 export function buildSignedCallbackDeliveryFromSnapshot(
