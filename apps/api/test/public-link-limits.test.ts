@@ -4,16 +4,19 @@ import { test } from 'node:test';
 import type { Pool } from 'pg';
 import { applyControlPlaneSchema, createPool } from '@archwayai/flows-db';
 import {
+  DEFAULT_LINK_LIMITS,
   DIRECT_CLIENT_KEY,
   TenantRateLimiter,
   WorkflowBridgeError,
   createApp,
   createStaticTokenAuthResolver,
+  effectiveLinkLimits,
   normalizeClientAddress,
   resolveClientKey,
   signForwardedClient,
   signInternalRequest,
   type ApiDependencies,
+  type OrgQuota,
   type StartWorkflowRequest,
 } from '../dist/index.js';
 
@@ -336,7 +339,7 @@ test('at most two concurrent sync replies per link and caller address, other cal
   }
 });
 
-test('caller address ignores spoofable forwarding headers unless a trusted source is configured', async t => {
+test('caller address ignores unverified forwarding headers unless a trusted source is configured', async t => {
   const h = await openHarness(t);
   if (!h) return;
   try {
@@ -369,13 +372,19 @@ test('caller address ignores spoofable forwarding headers unless a trusted sourc
     const hops = { trustedProxyHeader: undefined as never, trustedProxyHops: 1 };
     assert.deepEqual(await statuses(limited(hops), i => ({ 'x-forwarded-for': `203.0.113.${i + 1}, 198.51.100.4` })), blockedAfterThree);
     assert.deepEqual(await statuses(limited(hops), i => ({ 'x-forwarded-for': `198.51.100.4, 203.0.113.${i + 1}` })), open);
-    const forwarded = limited(untrusted);
-    const signed = (address: string, secret = internalSecret) => ({
+    const forwardedSecret = 'dedicated-forwarded-secret-0123456789ab';
+    const previousForwardedSecret = 'previous-forwarded-secret-0123456789ab';
+    const forwarded = limited({ ...untrusted, forwardedClientSecrets: [forwardedSecret, previousForwardedSecret] });
+    const signed = (address: string, secret = forwardedSecret) => ({
       'x-archway-forwarded-for': address,
       'x-archway-forwarded-signature': signForwardedClient(address, secret, NOW),
     });
     assert.deepEqual(await statuses(forwarded, i => signed(`203.0.113.${i + 1}`)), open);
-    assert.deepEqual(await statuses(limited(untrusted), i => signed(`203.0.113.${i + 1}`, 'wrong-secret-wrong-secret-wrong')), blockedAfterThree);
+    const withPrevious = limited({ ...untrusted, forwardedClientSecrets: [forwardedSecret, previousForwardedSecret] });
+    assert.deepEqual(await statuses(withPrevious, i => signed(`203.0.113.${i + 1}`, previousForwardedSecret)), open);
+    assert.deepEqual(await statuses(limited({ ...untrusted, forwardedClientSecrets: [forwardedSecret] }), i => signed(`203.0.113.${i + 1}`, 'wrong-secret-wrong-secret-wrong')), blockedAfterThree);
+    const internalOnly = limited({ ...untrusted, forwardedClientSecrets: [forwardedSecret] });
+    assert.deepEqual(await statuses(internalOnly, i => signed(`203.0.113.${i + 1}`, internalSecret)), blockedAfterThree);
   } finally {
     await h.close();
   }
@@ -394,25 +403,26 @@ test('client address normalisation folds IPv4-mapped IPv6 and groups IPv6 by /64
 
 test('client key resolution only reads configured trusted sources', () => {
   const headers = (values: Record<string, string>) => (name: string) => values[name];
-  const spoofed = headers({ 'cf-connecting-ip': '1.1.1.1', 'x-real-ip': '2.2.2.2', 'x-forwarded-for': '3.3.3.3' });
-  assert.equal(resolveClientKey({ header: spoofed }), DIRECT_CLIENT_KEY);
-  assert.equal(resolveClientKey({ header: spoofed, peer: '::ffff:9.9.9.9' }), '9.9.9.9');
-  assert.equal(resolveClientKey({ header: spoofed, trustedHeader: 'x-real-ip' }), '2.2.2.2');
+  const unverified = headers({ 'cf-connecting-ip': '1.1.1.1', 'x-real-ip': '2.2.2.2', 'x-forwarded-for': '3.3.3.3' });
+  assert.equal(resolveClientKey({ header: unverified }), DIRECT_CLIENT_KEY);
+  assert.equal(resolveClientKey({ header: unverified, peer: '::ffff:9.9.9.9' }), '9.9.9.9');
+  assert.equal(resolveClientKey({ header: unverified, trustedHeader: 'x-real-ip' }), '2.2.2.2');
   assert.equal(resolveClientKey({ header: headers({ 'do-connecting-ip': '4.4.4.4' }), trustedHeader: 'do-connecting-ip' }), '4.4.4.4');
-  assert.equal(resolveClientKey({ header: headers({ 'x-forwarded-for': 'spoof, 1.1.1.1, 2.2.2.2' }), trustedHops: 1 }), '2.2.2.2');
-  assert.equal(resolveClientKey({ header: headers({ 'x-forwarded-for': 'spoof, 1.1.1.1, 2.2.2.2' }), trustedHops: 2 }), '1.1.1.1');
+  assert.equal(resolveClientKey({ header: headers({ 'x-forwarded-for': 'unverified, 1.1.1.1, 2.2.2.2' }), trustedHops: 1 }), '2.2.2.2');
+  assert.equal(resolveClientKey({ header: headers({ 'x-forwarded-for': 'unverified, 1.1.1.1, 2.2.2.2' }), trustedHops: 2 }), '1.1.1.1');
   assert.equal(resolveClientKey({ header: headers({ 'x-forwarded-for': '1.1.1.1' }), trustedHops: 3 }), DIRECT_CLIENT_KEY);
-  const secrets = ['current-forwarded-secret-0123456789', 'previous-forwarded-secret-0123456789'];
+  const dedicatedSecrets = ['current-forwarded-secret-0123456789', 'previous-forwarded-secret-0123456789'];
   const signedFor = (address: string, secret: string) =>
     headers({ 'x-archway-forwarded-for': address, 'x-archway-forwarded-signature': signForwardedClient(address, secret, NOW) });
-  assert.equal(resolveClientKey({ header: signedFor('5.5.5.5', secrets[1]!), forwardedSecrets: secrets, nowSec: NOW }), '5.5.5.5');
-  assert.equal(resolveClientKey({ header: signedFor('5.5.5.5', 'unknown-secret-unknown-secret-00'), forwardedSecrets: secrets, nowSec: NOW }), DIRECT_CLIENT_KEY);
-  assert.equal(resolveClientKey({ header: signedFor('5.5.5.5', secrets[0]!), forwardedSecrets: secrets, nowSec: NOW + 3600 }), DIRECT_CLIENT_KEY);
+  assert.equal(resolveClientKey({ header: signedFor('5.5.5.5', dedicatedSecrets[1]!), forwardedSecrets: dedicatedSecrets, nowSec: NOW }), '5.5.5.5');
+  assert.equal(resolveClientKey({ header: signedFor('5.5.5.5', 'unknown-secret-unknown-secret-00'), forwardedSecrets: dedicatedSecrets, nowSec: NOW }), DIRECT_CLIENT_KEY);
+  assert.equal(resolveClientKey({ header: signedFor('5.5.5.5', dedicatedSecrets[0]!), forwardedSecrets: dedicatedSecrets, nowSec: NOW + 3600 }), DIRECT_CLIENT_KEY);
+  assert.equal(resolveClientKey({ header: signedFor('5.5.5.5', internalSecret), forwardedSecrets: dedicatedSecrets, nowSec: NOW }), DIRECT_CLIENT_KEY);
   const tampered = headers({
     'x-archway-forwarded-for': '6.6.6.6',
-    'x-archway-forwarded-signature': signForwardedClient('5.5.5.5', secrets[0]!, NOW),
+    'x-archway-forwarded-signature': signForwardedClient('5.5.5.5', dedicatedSecrets[0]!, NOW),
   });
-  assert.equal(resolveClientKey({ header: tampered, forwardedSecrets: secrets, nowSec: NOW }), DIRECT_CLIENT_KEY);
+  assert.equal(resolveClientKey({ header: tampered, forwardedSecrets: dedicatedSecrets, nowSec: NOW }), DIRECT_CLIENT_KEY);
 });
 
 test('a resent chat message returns the stored answer of the run that timed out', async t => {
@@ -778,20 +788,20 @@ test('link limits stay below a small organization quota and null resets succeed'
       max_open_runs_per_link: 25,
       max_runs_per_day_per_link: 1000,
       max_paid_chat_answers_per_day_per_link: 200,
-      effective: { max_open_runs_per_link: 9, max_runs_per_day_per_link: 49, max_paid_chat_answers_per_day_per_link: 49 },
+      effective: { max_open_runs_per_link: 1, max_runs_per_day_per_link: 5, max_paid_chat_answers_per_day_per_link: 5 },
     });
     const tokenA = await publish(h, formDefinition('small-a'));
     const tokenB = await publish(h, formDefinition('small-b'));
-    for (let i = 0; i < 9; i++) assert.equal((await postForm(h.app, tokenA, `open_${i}`)).status, 202);
+    assert.equal((await postForm(h.app, tokenA, 'open_0')).status, 202);
     const openBlocked = await postForm(h.app, tokenA, 'open_over');
     assert.equal(openBlocked.status, 429);
     assert.deepEqual(await openBlocked.json(), { ok: false, error: 'link_limit_exceeded' });
+    assert.equal((await postForm(h.app, tokenB, 'b_open')).status, 202);
     await completeRuns(h);
-    for (let i = 9; i < 49; i++) {
+    for (let i = 1; i < 5; i++) {
       assert.equal((await postForm(h.app, tokenA, `day_${i}`)).status, 202, `day_${i}`);
-      if (i % 8 === 0) await completeRuns(h);
+      await completeRuns(h);
     }
-    await completeRuns(h);
     const dayBlocked = await postForm(h.app, tokenA, 'day_over');
     assert.equal(dayBlocked.status, 429);
     assert.deepEqual(await dayBlocked.json(), { ok: false, error: 'link_limit_exceeded' });
@@ -799,4 +809,75 @@ test('link limits stay below a small organization quota and null resets succeed'
   } finally {
     await h.close();
   }
+});
+
+test('per-link rate limiting lets link B through while link A is rate-limited (form and chat)', async t => {
+  const h = await openHarness(t);
+  if (!h) return;
+  try {
+    const tightLimiter = new TenantRateLimiter({ capacity: 3, refillPerSec: 0.0001 });
+    const app = h.makeApp({ ingressRateLimiter: tightLimiter });
+    const harness = { ...h, app };
+    const formA = await publish(harness, formDefinition('rl-form-a'));
+    const formB = await publish(harness, formDefinition('rl-form-b'));
+    const chatA = await publish(harness, chatDefinition('rl-chat-a', noopNode));
+    const chatB = await publish(harness, chatDefinition('rl-chat-b', noopNode));
+    let formHit429 = false;
+    for (let i = 0; i < 20; i++) {
+      const res = await postForm(app, formA, `spam_${i}`, {}, { 'cf-connecting-ip': `198.51.100.${i + 1}` });
+      if (res.status === 429) {
+        assert.equal(((await res.json()) as Row).error, 'rate_limited');
+        const bRes = await postForm(app, formB, 'b_ok', {}, { 'cf-connecting-ip': '198.51.100.200' });
+        assert.equal(bRes.status, 202, await bRes.clone().text());
+        formHit429 = true;
+        break;
+      }
+      await completeRuns(h);
+    }
+    assert.ok(formHit429);
+    let chatHit429 = false;
+    for (let i = 0; i < 20; i++) {
+      const res = await postChat(app, chatA, `spam_${i}`, { 'cf-connecting-ip': `198.51.100.${i + 1}` });
+      if (res.status === 429) {
+        assert.equal(((await res.json()) as Row).error, 'rate_limited');
+        const bRes = await postChat(app, chatB, 'b_ok', { 'cf-connecting-ip': '198.51.100.200' });
+        assert.equal(bRes.status, 202, await bRes.clone().text());
+        chatHit429 = true;
+        break;
+      }
+      await completeRuns(h);
+    }
+    assert.ok(chatHit429);
+  } finally {
+    await h.close();
+  }
+});
+
+test('effectiveLinkLimits computes a tenth of the organization quota', () => {
+  const q = (concurrent: number, daily: number): OrgQuota => ({
+    max_concurrent_runs: concurrent,
+    max_runs_per_day: daily,
+    max_runs_per_month: 999_999,
+    max_steps_per_month: 999_999,
+  });
+  assert.deepEqual(effectiveLinkLimits(DEFAULT_LINK_LIMITS, q(250, 10_000)), {
+    max_open_runs_per_link: 25,
+    max_runs_per_day_per_link: 1_000,
+    max_paid_chat_answers_per_day_per_link: 200,
+  });
+  assert.deepEqual(effectiveLinkLimits(DEFAULT_LINK_LIMITS, q(25, 250)), {
+    max_open_runs_per_link: 2,
+    max_runs_per_day_per_link: 25,
+    max_paid_chat_answers_per_day_per_link: 25,
+  });
+  assert.deepEqual(effectiveLinkLimits(DEFAULT_LINK_LIMITS, q(10, 50)), {
+    max_open_runs_per_link: 1,
+    max_runs_per_day_per_link: 5,
+    max_paid_chat_answers_per_day_per_link: 5,
+  });
+  assert.deepEqual(effectiveLinkLimits(DEFAULT_LINK_LIMITS, q(1, 1)), {
+    max_open_runs_per_link: 1,
+    max_runs_per_day_per_link: 1,
+    max_paid_chat_answers_per_day_per_link: 1,
+  });
 });

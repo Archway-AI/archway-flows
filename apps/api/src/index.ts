@@ -171,7 +171,7 @@ export {
   signForwardedClient,
   type TrustedProxyHeader,
 } from './client-address.js';
-export { DEFAULT_LINK_LIMITS, type LinkLimits } from './link-limits.js';
+export { DEFAULT_LINK_LIMITS, effectiveLinkLimits, type LinkLimits } from './link-limits.js';
 export { DEFAULT_ORG_QUOTA, HARD_MAX_QUOTA, QuotaExceededError, type OrgQuota, type QuotaMetric } from './governance.js';
 
 import {
@@ -421,6 +421,7 @@ export interface ApiDependencies {
   readonly strictHttpActivation?: boolean;
   readonly strictHttpCutoverIso?: string;
   readonly publicBaseUrl?: string;
+  readonly forwardedClientSecrets?: readonly string[];
   readonly trustedProxyHeader?: TrustedProxyHeader;
   readonly trustedProxyHops?: number;
   readonly syncReplyWaitMs?: number;
@@ -3091,7 +3092,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       },
     }),
   );
-  const forwardedClientSecrets = [deps.internalAuthSecret, ...(deps.previousInternalAuthSecrets ?? [])];
+  const forwardedClientSecrets = (deps.forwardedClientSecrets ?? []).filter(secret => secret.length > 0);
   const preAuthClientKey = (c: import('hono').Context<{ Variables: Variables }>) => {
     const peer = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming?.socket?.remoteAddress;
     return resolveClientKey({
@@ -9758,7 +9759,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       if (!checked.ok) return noReferrerJson({ ok: false, error: 'unauthorized' }, 401);
       verifiedSignature = { timestamp: checked.timestamp, matchedSignatureHex: checked.matchedSignatureHex };
     }
-    const limited = rateLimit(kind, lookup.org_id);
+    const limited = rateLimit(kind, lookup.subscription_id);
     if (limited) return limited;
     let body: unknown;
     try { body = raw.length ? JSON.parse(raw.toString('utf8')) : {}; } catch { return noReferrerJson({ ok: false, error: 'Invalid JSON' }, 400); }

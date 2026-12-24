@@ -73,10 +73,10 @@ export async function readLinkLimits(client: PoolClient, orgId: string): Promise
 }
 
 export function effectiveLinkLimits(limits: LinkLimits, quota: OrgQuota): LinkLimits {
-  const below = (ceiling: number) => (ceiling > 1 ? ceiling - 1 : 1);
-  const dailyRuns = Math.min(limits.max_runs_per_day_per_link, below(quota.max_runs_per_day));
+  const tenth = (ceiling: number) => Math.max(1, Math.floor(ceiling / 10));
+  const dailyRuns = Math.min(limits.max_runs_per_day_per_link, tenth(quota.max_runs_per_day));
   return {
-    max_open_runs_per_link: Math.min(limits.max_open_runs_per_link, below(quota.max_concurrent_runs)),
+    max_open_runs_per_link: Math.min(limits.max_open_runs_per_link, tenth(quota.max_concurrent_runs)),
     max_runs_per_day_per_link: dailyRuns,
     max_paid_chat_answers_per_day_per_link: Math.min(limits.max_paid_chat_answers_per_day_per_link, dailyRuns),
   };

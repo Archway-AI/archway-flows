@@ -112,6 +112,8 @@ Set the source of the caller address in `/etc/archway-flows/api.env` so that per
 
 Without either setting the API ignores `cf-connecting-ip`, `x-real-ip` and `x-forwarded-for`, and counts callers by the peer address of the connection.
 
+To forward a verified caller address from a trusted upstream service, set `ARCHWAY_FLOWS_FORWARDED_IP_SECRET` (minimum 32 bytes) in `api.env`. The upstream signs the address into the `x-archway-forwarded-for` and `x-archway-forwarded-signature` headers. During key rotation, add the previous secret to `ARCHWAY_FLOWS_FORWARDED_IP_SECRET_PREVIOUS` (comma-separated).
+
 ## Scaling Workers on One Host
 
 Start additional worker instances with `systemctl enable --now flows-worker@{1..4}` (valid range: `1..=64`). Instance `i` binds its internal HTTP bridge to `127.0.0.1:$((7233 + i))` and shares `/var/lib/archway-flows/blobs` (`2770 flows-worker:flows-blobs`, writable by `flows-api` and `flows-worker`, mounted read-only by `flows-backup`). Point `ARCHWAY_FLOWS_BRIDGE_URL` to `http://127.0.0.1:7234` or a local upstream load balancer across active instances.
