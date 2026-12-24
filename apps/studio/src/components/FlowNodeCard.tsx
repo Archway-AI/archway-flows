@@ -641,7 +641,9 @@ export function FlowNodeCard({ id, data, selected }: NodeProps<Node<FlowNodeView
 
   const pathClass =
     data.pathState === 'on-path'
-      ? ' is-on-path'
+      ? status === 'skipped'
+        ? ''
+        : ' is-on-path'
       : data.pathState === 'failed'
         ? ' is-path-failed'
         : data.pathState === 'cancelled'
@@ -669,9 +671,11 @@ export function FlowNodeCard({ id, data, selected }: NodeProps<Node<FlowNodeView
   const nodeTitle = [words.title, words.subtitle, state?.label, ...detail].filter(Boolean).join(' · ');
   const openPorts = data.ports.filter(port => Boolean(data.onAddNext && data.addNextPorts?.includes(port)));
 
+  const connectedClass = openPorts.length > 0 && openPorts.length < data.ports.length ? ' has-connected-exit' : '';
+
   return (
     <div
-      className={`studio-flow-node is-shape-${visual.shape}${channelClass}${serviceClass}${appClass}${selected ? ' is-selected' : ''}${isDisabled ? ' is-disabled' : ''}${data.kind === 'trigger' ? ' is-trigger' : ''}${data.versionChanged ? ' is-version-changed' : ''}${pathClass}${diffClass}${stateClass}`}
+      className={`studio-flow-node is-shape-${visual.shape}${channelClass}${serviceClass}${appClass}${selected ? ' is-selected' : ''}${isDisabled ? ' is-disabled' : ''}${data.kind === 'trigger' ? ' is-trigger' : ''}${data.versionChanged ? ' is-version-changed' : ''}${pathClass}${diffClass}${stateClass}${connectedClass}`}
       title={nodeTitle}
       data-step-shape={visual.shape}
       data-step-state={state?.kind}

@@ -480,6 +480,47 @@ describe('Wave 5A slice 1 design review fixes', () => {
     expect(rule('.studio-step-state-pill.is-tone-subtle')).toContain('background-color: var(--ds-subtle);');
   });
 
+  it('does not mark a Skipped step on-path even when the path says on-path', () => {
+    for (const definition of [{ id: 'maybe', type: 'http_request' }, { id: 'gate', type: 'branch' }]) {
+      const html = renderStep(definition, { runStatus: 'skipped', pathState: 'on-path' });
+      expect(html).toContain('<span>Skipped</span>');
+      expect(html).not.toContain('is-on-path');
+      expect(html).not.toContain('is-state-done');
+    }
+    expect(renderStep({ id: 'ok', type: 'http_request' }, { pathState: 'on-path' })).toContain('is-on-path');
+  });
+
+  it('offsets open exits below the connected line on a partly connected branch', () => {
+    const partly = renderStep({ id: 'gate', type: 'branch' }, { ports: ['true', 'false'], addNextPorts: ['false'], onAddNext: () => undefined });
+    expect(partly).toContain('has-connected-exit');
+    expect(partly.match(/class="studio-node-add /g)).toHaveLength(1);
+    const open = renderStep({ id: 'gate', type: 'branch' }, { ports: ['true', 'false'], addNextPorts: ['true', 'false'], onAddNext: () => undefined });
+    expect(open).not.toContain('has-connected-exit');
+    const connected = renderStep({ id: 'gate', type: 'branch' }, { ports: ['true', 'false'], addNextPorts: [], onAddNext: () => undefined });
+    expect(connected).not.toContain('has-connected-exit');
+    const shifted = rule('.studio-flow-node.has-connected-exit .studio-node-exits');
+    expect(shifted).toContain('top: calc(50% + 18px);');
+    expect(shifted).toContain('transform: none;');
+    expect(css.indexOf('.studio-flow-node.has-connected-exit .studio-node-exits {')).toBeGreaterThan(css.indexOf('.studio-node-exits {'));
+  });
+
+  it('orders channel Message diff rules before state rules so canceled and failed win', () => {
+    const channels = '.studio-flow-node.is-shape-message:is(.is-channel-email, .is-channel-text, .is-channel-push)';
+    const at = (suffix: string) => {
+      const index = css.indexOf(`${channels}${suffix} .studio-node-tile`);
+      expect(index, suffix).toBeGreaterThanOrEqual(0);
+      return index;
+    };
+    const diffs = ['.is-diff-diverged', '.is-diff-status_changed', '.is-diff-error_changed', '.is-diff-only_in_compare'].map(at);
+    const states = ['.is-state-done', '.is-state-changed', '.is-state-running', '.is-state-waiting', '.is-state-canceled', '.is-state-failed'].map(at);
+    expect(Math.max(...diffs)).toBeLessThan(at('.is-state-changed'));
+    expect(Math.max(...diffs)).toBeLessThan(at('.is-state-running'));
+    expect(Math.max(...diffs)).toBeLessThan(at('.is-state-waiting'));
+    expect(Math.max(...diffs)).toBeLessThan(at('.is-state-canceled'));
+    expect(Math.max(...diffs)).toBeLessThan(at('.is-state-failed'));
+    expect(states).toHaveLength(6);
+  });
+
   it('keeps the dashed Changed outline independent of the higher-priority pill', () => {
     const html = renderStep({ id: 'edited', type: 'http_request' }, { errorCount: 1, versionChanged: true });
     expect(html).toContain('is-state-problem');
