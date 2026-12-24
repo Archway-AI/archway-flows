@@ -15,14 +15,14 @@ export function appName(slug: string): string {
 const PURPOSES: Readonly<Record<string, string>> = {
   commerce: 'Orders & shipping',
   operations: 'Orders & shipping',
-  subscriptions: 'Subscriptions & renewals',
+  subscriptions: 'Billing & renewals',
   reviews: 'Support & reviews',
   helpdesk: 'Support & reviews',
   support: 'Support & reviews',
   campaigns: 'Marketing & tests',
   convert: 'Marketing & tests',
   crm: 'Sales & leads',
-  payments: 'Payments',
+  payments: 'Billing & renewals',
 };
 
 /** What a template is for. The two template sources write their categories differently. */
