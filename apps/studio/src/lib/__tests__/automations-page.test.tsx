@@ -21,11 +21,23 @@ describe('one automation in the list', () => {
     expect(cells({})[3]).toBe('');
   });
 
+  it('keeps the meaning of a table for a screen reader', () => {
+    const html = renderToStaticMarkup(<AutomationTable rows={[{ slug: 'held', title: 'Hold', status: 'active' }]} />);
+    for (const [role, count] of [['table', 1], ['rowgroup', 2], ['row', 2], ['columnheader', 4], ['cell', 4]] as const) {
+      expect(html.split(`role="${role}"`).length - 1, role).toBe(count);
+    }
+  });
+
+  it('says that a last run was only a test', () => {
+    const text = cells({ lastRun: { id: 'dry-run-1', status: 'succeeded', startedAt: '2020-03-02T10:00:00.000Z', dryRun: true } })[3];
+    expect(text).toMatch(/^Test run · 2 Mar 2020.* (Succeeded|Done)$/);
+  });
+
   it('shows what starts it, its state and how the last run ended', () => {
     const [, starts, state, last] = cells({
       status: 'inactive',
       trigger: { type: 'connections_event', eventName: 'order_created' },
-      lastRun: { id: 'r1', status: 'waiting_approval' },
+      lastRun: { id: 'r1', status: 'running', awaitingApproval: true },
     });
     expect([starts, state, last]).toEqual(['When an order is placed', 'Paused', 'Waiting for approval']);
   });
@@ -36,7 +48,8 @@ describe('one automation in the list', () => {
         rows={[{ slug: 'held', title: 'Hold', status: 'active', description: 'Holds orders', lastRun: { id: 'run 7', status: 'failed', errorSummary: 'ECONNREFUSED 10.0.0.1' } }]}
       />,
     );
-    expect(html).toContain('href="/flows/held?tab=runs&amp;run=run%207"');
+    expect(html).toContain('href="/runs?run=run%207"');
+    expect(html).toContain('See what failed on the last run<span class="studio-sr-only"> of Hold</span>');
     expect(html).toContain('Failed');
     expect(html).not.toMatch(/ECONNREFUSED|Holds orders/);
   });

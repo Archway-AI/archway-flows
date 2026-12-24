@@ -35,8 +35,9 @@ const ownPack: ExtensionManifest = {
   pickers: [],
 };
 
-const console_ = (role: string, on: string[]) =>
-  ({ org: { id: 'org_1', name: 'Org', role }, apps: on.map(slug => ({ slug })) }) as unknown as FrameConsole;
+const STORES = ['Fieldwork Goods', 'Harbor Supply', 'North Shop'].map((name, index) => ({ id: `s${index + 1}`, name }));
+const console_ = (role: string, on: string[], storeIds: string[] = []) =>
+  ({ org: { id: 'org_1', name: 'Org', role }, stores: STORES, apps: on.map(slug => ({ slug, storeIds })) }) as unknown as FrameConsole;
 
 describe('App steps', () => {
   it('has a plain name and sentence for every built-in step, and for nothing else', () => {
@@ -91,10 +92,18 @@ describe('App steps', () => {
   it('says an app is not turned on only when Console can tell', () => {
     expect(appStatus('convert', 'none')).toBeUndefined();
     expect(appStatus('convert', 'unavailable')).toBeUndefined();
-    expect(appStatus('convert', console_('owner', ['convert']))).toBe('on');
-    expect(appStatus('convert', console_('owner', []))).toBe('off');
-    expect(appStatus('convert', console_('admin', []))).toBe('off');
+    expect(appStatus('convert', console_('owner', ['convert']))).toEqual({ on: true, words: 'On' });
+    expect(appStatus('convert', console_('owner', []))).toEqual({ on: false, words: 'Not turned on' });
+    expect(appStatus('convert', console_('admin', []))).toEqual({ on: false, words: 'Not turned on' });
     expect(appStatus('convert', console_('member', []))).toBeUndefined();
     expect(appStatus('warehouse', console_('owner', []))).toBeUndefined();
+  });
+
+  it('says which stores an app is on in when those are not all of them', () => {
+    const words = (storeIds: string[]) => appStatus('convert', console_('member', ['convert'], storeIds))?.words;
+    expect(words([])).toBe('On');
+    expect(words(['s1'])).toBe('On in Fieldwork Goods');
+    expect(words(['s1', 's3'])).toBe('On in 2 stores');
+    expect(words(['s1', 's2', 's3'])).toBe('On');
   });
 });

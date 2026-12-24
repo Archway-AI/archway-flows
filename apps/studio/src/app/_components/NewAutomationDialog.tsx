@@ -202,6 +202,7 @@ function ImportFile({ dataSource, onBack, onOpenApi }: { dataSource: StudioDataS
       <label className="studio-auto-field">
         <span>Upload a file</span>
         <input
+          autoFocus
           type="file"
           accept="application/json,.json"
           onChange={event => {
@@ -266,7 +267,12 @@ export function NewAutomationDialog({
   const openApiNext = useRef(false);
   // The dialog has no trigger of its own, so it remembers where focus was.
   const [opener] = useState(() => document.activeElement as HTMLElement | null);
-  const back = () => onStep('choose');
+  // "Back" puts focus on the choice that was left.
+  const [left, setLeft] = useState<NewStep>();
+  const back = () => {
+    setLeft(step);
+    onStep('choose');
+  };
   // The import window opens after this one has closed, so each puts focus back where it was.
   const toOpenApi = () => {
     openApiNext.current = true;
@@ -292,7 +298,7 @@ export function NewAutomationDialog({
             {step === 'import' && <ImportFile dataSource={dataSource} onBack={back} onOpenApi={toOpenApi} />}
             {step === 'choose' && (
               <div className="studio-auto-choices">
-                <button type="button" onClick={() => onStep('empty')}>
+                <button type="button" autoFocus={left === 'empty'} onClick={() => onStep('empty')}>
                   <Choice icon={<Plus size={16} />} title="Start empty" line="Open a blank automation and add your own steps." />
                 </button>
                 <Link href="/templates">
@@ -302,7 +308,7 @@ export function NewAutomationDialog({
                     line={`Copy one of ${listAllStudioTemplates().length} ready-made automations.`}
                   />
                 </Link>
-                <button type="button" onClick={() => onStep('import')}>
+                <button type="button" autoFocus={left === 'import'} onClick={() => onStep('import')}>
                   <Choice icon={<FileUp size={16} />} title="Import from n8n or a file" line="Paste or upload an n8n export or an Archway file." />
                 </button>
               </div>
