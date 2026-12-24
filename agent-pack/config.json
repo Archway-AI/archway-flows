@@ -1,14 +1,14 @@
 {
   "schema": "archway.flows.config.v1",
   "schema_version": "1",
-  "content_sha256": "8b79d672938c4cd5d6fa0bc93661686d25100b11b7cff9202aeb131c5b34cc5c",
+  "content_sha256": "634bf18736def3efc66ce9b6f1696afaed304c9228a314098d57402dfac160d2",
   "resources": {
     "flows": [
       {
         "schema": "archway.flows.definition.v1",
         "slug": "commerce-high-value-order-hold",
-        "title": "Review large orders before shipping",
-        "description": "Ask for approval to hold orders of $500 or more. If approved, hold the order and tell the team in Slack. If not, tag the order.",
+        "title": "Review high-value orders before fulfillment",
+        "description": "Ask for approval to hold orders worth $500 or more. Notify fulfillment when a hold succeeds and tag orders that did not receive approval.",
         "tenant": {
           "connectProfileSlug": "store-primary"
         },

@@ -2,7 +2,7 @@
   "schema": "archway.flows.definition.v1",
   "slug": "campaigns-deliverability-circuit-breaker",
   "title": "Pause a campaign after a delivery alert",
-  "description": "When bounces reach 5% or complaints reach 0.1% on a campaign that is still sending, ask for approval to pause it. The decision is posted in Slack.",
+  "description": "When bounces reach 5% or complaints reach 0.1%, ask for approval to pause sending and post the decision in Slack.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },

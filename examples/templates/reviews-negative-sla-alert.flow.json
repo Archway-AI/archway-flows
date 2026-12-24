@@ -2,7 +2,7 @@
   "schema": "archway.flows.definition.v1",
   "slug": "reviews-negative-sla-alert",
   "title": "Flag low review ratings for support",
-  "description": "When a one-star or two-star review is published, add a note in Help Desk and ask the team in Slack to follow up within one business day. The review stays published.",
+  "description": "When a 1- or 2-star review is published, alert Help Desk and Slack so support can follow up while keeping the review live.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },

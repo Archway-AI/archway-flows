@@ -2,7 +2,7 @@
   "schema": "archway.flows.definition.v1",
   "slug": "commerce-unfulfilled-sla-escalation",
   "title": "Escalate orders still unshipped after 48 hours",
-  "description": "Check a paid order again after two days. If it has not shipped, add an internal note to its Help Desk ticket.",
+  "description": "Check a paid order again after two days. If it still has not shipped, add an internal note to the linked Help Desk ticket.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },

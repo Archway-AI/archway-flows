@@ -2,7 +2,7 @@
   "schema": "archway.flows.definition.v1",
   "slug": "crm-inbound-lead-routing",
   "title": "Route new sales inquiries to a rep",
-  "description": "When another system sends in a sales inquiry, pick a rep in CRM, tell the sales channel in Slack and send back who got it.",
+  "description": "Match an incoming sales inquiry to an existing account or territory, assign an owner in CRM, and notify the sales channel in Slack.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },

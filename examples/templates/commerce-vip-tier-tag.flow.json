@@ -2,7 +2,7 @@
   "schema": "archway.flows.definition.v1",
   "slug": "commerce-vip-tier-tag",
   "title": "Tag paid orders by spend tier",
-  "description": "Tag a paid order platinum at $500 or more, gold at $200 or more, and standard below $200.",
+  "description": "Tag orders as platinum from $500, gold from $200 and standard below that.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },
