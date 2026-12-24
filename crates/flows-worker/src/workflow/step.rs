@@ -150,6 +150,7 @@ pub(super) struct Step<'a> {
     pub(super) compensations: Compensations,
     pub(super) completed_action_ids: ActionIds,
     pub(super) failure_cause: Option<String>,
+    pub(super) skipped: bool,
 }
 
 impl<'a> Step<'a> {
@@ -179,6 +180,7 @@ impl<'a> Step<'a> {
             compensations: Compensations::default(),
             completed_action_ids: ActionIds::default(),
             failure_cause: None,
+            skipped: false,
         }
     }
 
@@ -360,7 +362,7 @@ impl<'a> Step<'a> {
             {
                 fields.insert("started_at".into(), Value::String(ts));
             }
-            if (matches!(status, "succeeded" | "failed" | "cancelled") || run_terminal)
+            if (matches!(status, "succeeded" | "failed" | "cancelled" | "skipped") || run_terminal)
                 && let Some(finished) = ctx.workflow_time()
             {
                 if let Ok(ts) = OffsetDateTime::from(finished).format(&Rfc3339) {
@@ -482,6 +484,8 @@ impl<'a> Step<'a> {
                     "LEDGER_COMPLETION_UNCONFIRMED",
                     "GOVERNED_OUTCOME_UNKNOWN",
                     "DEDUPE_BACKEND_UNAVAILABLE",
+                    "LLM_PROVIDER_UNAVAILABLE",
+                    "FILE_REMOTE_UNAVAILABLE",
                 ])
                 .find(|known| *known == code)
         {
@@ -617,6 +621,21 @@ const NON_RETRYABLE: &[&str] = &[
     "WARRANT_ORG_MISMATCH",
     "WARRANT_ALREADY_CONSUMED",
     "WARRANT_BINDING_MISMATCH",
+    "LLM_INVALID_REQUEST",
+    "LLM_BUDGET_EXCEEDED",
+    "LLM_PRICING_UNKNOWN",
+    "LLM_TOKEN_LIMIT_EXCEEDED",
+    "LLM_OUTPUT_INVALID",
+    "LLM_PROVIDER_REJECTED",
+    "LLM_SECRET_DETECTED",
+    "FILE_INVALID_REQUEST",
+    "FILE_MALFORMED",
+    "FILE_LIMIT_EXCEEDED",
+    "FILE_FORBIDDEN_CONSTRUCT",
+    "FILE_UNSUPPORTED_BLOB_ORG",
+    "FILE_REMOTE_REJECTED",
+    "FILE_PARSE_ABORTED",
+    "FILE_PARSE_BUDGET_EXCEEDED",
 ];
 
 impl FlowRunInput {

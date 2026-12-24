@@ -18,8 +18,8 @@ use axum::{
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use temporalio_client::{
-    Client, ClientOptions, Connection, ConnectionOptions, Url, WorkflowHandle,
-    WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowStartOptions,
+    Client, ClientOptions, Connection, ConnectionOptions, Url, WorkflowCancelOptions,
+    WorkflowHandle, WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowStartOptions,
     errors::WorkflowStartError,
 };
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
@@ -118,6 +118,7 @@ pub struct WorkerConfig {
 
 #[derive(Clone)]
 struct Bridge {
+    connect_resolver: Arc<ConnectEndpointResolver>,
     agent_task_queue: Option<String>,
     org_runner_queues: BTreeMap<String, String>,
     client: Client,
@@ -851,6 +852,43 @@ async fn decision(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CancelWorkflowRequest {
+    #[serde(default)]
+    org_id: Option<String>,
+    #[serde(default)]
+    workflow_id: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn cancel_workflow(
+    State(bridge): State<Bridge>,
+    Path(workflow_id): Path<String>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let req: CancelWorkflowRequest = bridge.decode(uri.path(), &headers, &body)?;
+    if req
+        .workflow_id
+        .as_deref()
+        .is_some_and(|id| id != workflow_id)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let (handle, _) = owned_workflow(&bridge, workflow_id, &headers, req.org_id).await?;
+    let options = WorkflowCancelOptions::builder()
+        .reason(req.reason.unwrap_or_default())
+        .build();
+    handle
+        .cancel(options)
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    Ok(Json(json!({"ok":true})))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ConnectToolsRequest {
     org_id: String,
     connect_profile_slug: String,
@@ -892,10 +930,41 @@ async fn connect_tools(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct InvalidateBindingsRequest {
+    org_id: String,
+    #[serde(default)]
+    profile_slug: Option<String>,
+}
+
+async fn invalidate_connect_bindings(
+    State(bridge): State<Bridge>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let req: InvalidateBindingsRequest = bridge.decode(uri.path(), &headers, &body)?;
+    if req
+        .profile_slug
+        .as_deref()
+        .is_some_and(|slug| !crate::connect::valid_profile(slug))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let org_id = signal_org(&headers, Some(req.org_id))?;
+    let evicted = bridge.connect_resolver.invalidate_org(&org_id);
+    Ok(Json(json!({"ok": true, "evicted": evicted})))
+}
+
 fn router(bridge: Bridge) -> Router {
     Router::new()
         .route("/healthz", get(async || Json(json!({"ok":true}))))
         .route("/connect/tools", post(connect_tools))
+        .route(
+            "/internal/connect-bindings/invalidate",
+            post(invalidate_connect_bindings),
+        )
         .route("/workflows/start", post(start))
         .route("/workflows/start-v2", post(start_v2))
         .route("/workflows/start-sync", post(start_sync))
@@ -906,6 +975,7 @@ fn router(bridge: Bridge) -> Router {
         )
         .route("/workflows/{workflow_id}/signal/decision", post(decision))
         .route("/workflows/{workflow_id}/signal/event", post(event))
+        .route("/workflows/{workflow_id}/cancel", post(cancel_workflow))
         .route(
             "/schedules/sync",
             post(schedules::sync).delete(schedules::delete),
@@ -1005,12 +1075,17 @@ async fn run(
     let connect = ConnectClient::with_shared_resolver(connect_resolver.clone())
         .with_schema_cache_ttl(config.services.connect_schema_cache_ttl.unwrap_or_default());
     let mut services = config.services;
+    let secret_resolver = Arc::new(CompositeSecretResolver::new(
+        services.dev_secret_bindings.clone(),
+        Some(connect_resolver.clone()),
+    ));
     if !services.http_client.has_secret_resolver() {
-        let resolver = Arc::new(CompositeSecretResolver::new(
-            services.dev_secret_bindings.clone(),
-            Some(connect_resolver),
-        ));
-        services.http_client = services.http_client.with_secret_resolver(resolver);
+        services.http_client = services
+            .http_client
+            .with_secret_resolver(secret_resolver.clone());
+    }
+    if !services.outbound.has_secret_resolver() {
+        services.outbound = services.outbound.with_secret_resolver(secret_resolver);
     }
     let address = if config.temporal_address.contains("://") {
         config.temporal_address
@@ -1060,6 +1135,7 @@ async fn run(
     let mut worker = Worker::new(&runtime, client.clone(), options)?;
     let mut worker_v2 = Worker::new(&runtime, client.clone(), options_v2)?;
     let bridge = Bridge {
+        connect_resolver: connect_resolver.clone(),
         agent_task_queue: services.agent_task_queue,
         org_runner_queues: services.org_runner_queues,
         client: client.clone(),
@@ -1226,7 +1302,9 @@ mod tests {
                 callback: Arc::new(|request| {
                     Box::pin(async move {
                         let proto = match request.rpc.as_str() {
-                            "GetSystemInfo" | "CreateSchedule" => Vec::new(),
+                            "GetSystemInfo"
+                            | "CreateSchedule"
+                            | "RequestCancelWorkflowExecution" => Vec::new(),
                             "StartWorkflowExecution" => {
                                 return Err(temporalio_client::tonic::Status::already_exists(
                                     "duplicate",
@@ -1245,7 +1323,10 @@ mod tests {
                             .encode_to_vec(),
                             "QueryWorkflow" => {
                                 let query = QueryWorkflowRequest::decode(request.proto).unwrap();
-                                assert_eq!(query.execution.unwrap().run_id, "existing");
+                                assert!(matches!(
+                                    query.execution.unwrap().run_id.as_str(),
+                                    "" | "existing"
+                                ));
                                 assert_eq!(query.query.unwrap().query_type, "org_id");
                                 QueryWorkflowResponse {
                                     query_result: Some("shop".as_json_payload().unwrap().into()),
@@ -1264,6 +1345,7 @@ mod tests {
             })
             .build();
         Ok(Bridge {
+            connect_resolver: Arc::default(),
             agent_task_queue: None,
             org_runner_queues: BTreeMap::new(),
             client: Client::connect(options, ClientOptions::new("default").build()).await?,
@@ -1323,6 +1405,129 @@ mod tests {
             .header("x-archway-internal-signature", signature)
             .body(Body::from(bytes))?;
         Ok(router(bridge.clone()).oneshot(request).await?.status())
+    }
+
+    #[tokio::test]
+    async fn cancel_route_is_signed_org_scoped_and_path_bound() -> Result<(), Error> {
+        let bridge = stub_bridge().await?;
+        let path = "/workflows/shared/cancel";
+        let unsigned = Request::post(path).body(Body::from(r#"{"orgId":"shop"}"#))?;
+        assert_eq!(
+            router(bridge.clone()).oneshot(unsigned).await?.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let forged = Request::post(path)
+            .header("x-archway-internal-signature", "v1=0:deadbeef")
+            .body(Body::from(r#"{"orgId":"shop"}"#))?;
+        assert_eq!(
+            router(bridge.clone()).oneshot(forged).await?.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let bytes = serde_json::to_vec(&json!({"orgId":"shop"}))?;
+        let mismatched = Request::post(path)
+            .header(
+                "x-archway-internal-signature",
+                crate::control_plane::sign_internal_request(
+                    &bridge.secret,
+                    "POST",
+                    path,
+                    &bytes,
+                    unix_secs_now(),
+                ),
+            )
+            .header("x-archway-org-id", "other")
+            .body(Body::from(bytes))?;
+        assert_eq!(
+            router(bridge.clone()).oneshot(mismatched).await?.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            signed_post(
+                &bridge,
+                path,
+                json!({"orgId":"shop","workflowId":"elsewhere"})
+            )
+            .await?,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            signed_post(&bridge, path, json!({"orgId":"shop","extra":1})).await?,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            signed_post(&bridge, path, json!({"orgId":"other"})).await?,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            signed_post(
+                &bridge,
+                path,
+                json!({"orgId":"shop","workflowId":"shared","reason":"bulk cancel"})
+            )
+            .await?,
+            StatusCode::OK
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalidation_route_is_signed_org_scoped_and_evicts_the_cache() -> Result<(), Error> {
+        let mut bridge = stub_bridge().await?;
+        let store = Arc::new(crate::connect::ConnectBindingStore::new(
+            "http://127.0.0.1:1",
+            "secret",
+        ));
+        for org in ["shop", "other"] {
+            store.store(org, BTreeMap::new());
+        }
+        bridge.connect_resolver =
+            Arc::new(ConnectEndpointResolver::new().with_dynamic_bindings(store.clone()));
+        let path = "/internal/connect-bindings/invalidate";
+        let unsigned = Request::post(path).body(Body::from(r#"{"orgId":"shop"}"#))?;
+        assert_eq!(
+            router(bridge.clone()).oneshot(unsigned).await?.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let bytes = serde_json::to_vec(&json!({"orgId":"shop"}))?;
+        let mismatched = Request::post(path)
+            .header(
+                "x-archway-internal-signature",
+                crate::control_plane::sign_internal_request(
+                    &bridge.secret,
+                    "POST",
+                    path,
+                    &bytes,
+                    unix_secs_now(),
+                ),
+            )
+            .header("x-archway-org-id", "other")
+            .body(Body::from(bytes))?;
+        assert_eq!(
+            router(bridge.clone()).oneshot(mismatched).await?.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            signed_post(&bridge, path, json!({"orgId":"shop","extra":1})).await?,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            signed_post(&bridge, path, json!({"orgId":"shop"})).await?,
+            StatusCode::OK
+        );
+        assert!(!store.invalidate("shop"));
+        assert!(store.invalidate("other"));
+        store.store("shop", BTreeMap::new());
+        assert_eq!(
+            signed_post(
+                &bridge,
+                path,
+                json!({"orgId":"shop","profileSlug":"stripe"})
+            )
+            .await?,
+            StatusCode::OK
+        );
+        assert!(!store.invalidate("shop"));
+        Ok(())
     }
 
     #[tokio::test]
@@ -1408,6 +1613,7 @@ mod tests {
             })
             .build();
         let bridge = Bridge {
+            connect_resolver: Arc::default(),
             agent_task_queue: None,
             org_runner_queues: BTreeMap::new(),
             client: Client::connect(options, ClientOptions::new("default").build()).await?,

@@ -14,38 +14,37 @@ use axum::{
 use flows_kernel::canonical::canonical_digest;
 use flows_worker::ledger::{
     ActionDetailResponse, ActionSnapshot, CompleteResponse, ProposeActionResponse, ReceiptRecord,
-    VerifiedWarrant, WarrantClaims, compute_receipt_body_digest, compute_receipt_hash,
-    sign_warrant, subject_ref, verify_receipt_chain, verify_warrant_token,
+    VerifiedWarrant, WarrantClaims, compute_receipt_body_digest, compute_receipt_hash, subject_ref,
+    verify_receipt_chain, verify_warrant_token,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
-const AGENT: &str = "flows-worker";
+pub(crate) const AGENT: &str = "flows-worker";
 
-struct Action {
-    snapshot: ActionSnapshot,
-    subject_ref: Option<String>,
-    warrant: Option<String>,
-    verifications: usize,
-    expires_in_seconds: Option<u64>,
-    reject_recheck: bool,
-    refuse_completion: bool,
-    transient_failures: usize,
-    completion_attempts: usize,
+pub(crate) struct Action {
+    pub(crate) snapshot: ActionSnapshot,
+    pub(crate) subject_ref: Option<String>,
+    pub(crate) warrant: Option<String>,
+    pub(crate) verifications: usize,
+    pub(crate) reject_recheck: bool,
+    pub(crate) refuse_completion: bool,
+    pub(crate) transient_failures: usize,
+    pub(crate) completion_attempts: usize,
 }
 
 #[derive(Default)]
-struct Store {
-    actions: BTreeMap<String, Action>,
-    proposals: BTreeMap<String, (String, String)>,
-    al_receipts: Vec<ReceiptRecord>,
-    killed: bool,
+pub(crate) struct Store {
+    pub(crate) actions: BTreeMap<String, Action>,
+    pub(crate) proposals: BTreeMap<String, (String, String)>,
+    pub(crate) al_receipts: Vec<ReceiptRecord>,
+    pub(crate) killed: bool,
 }
 
 impl Store {
-    fn append(&mut self, id: &str, verb: &str, body: Value) -> ReceiptRecord {
+    pub(crate) fn append(&mut self, id: &str, verb: &str, body: Value) -> ReceiptRecord {
         let action = &self.actions[id];
         let (actor_type, actor_id) = match verb {
             "action.approved" | "action.declined" => ("human", "reviewer"),
@@ -77,16 +76,16 @@ impl Store {
     }
 }
 
-fn now() -> String {
+pub(crate) fn now() -> String {
     OffsetDateTime::now_utc().format(&Rfc3339).unwrap()
 }
 
 #[derive(Clone)]
 pub struct Ledger {
-    org_id: String,
+    pub(crate) org_id: String,
     authorization: String,
-    signing_key: String,
-    store: Arc<Mutex<Store>>,
+    pub(crate) signing_key: String,
+    pub(crate) store: Arc<Mutex<Store>>,
 }
 
 impl Ledger {
@@ -108,100 +107,6 @@ impl Ledger {
             .route("/v1/receipts", get(receipts))
             .route_layer(middleware::from_fn_with_state(self.clone(), authenticate))
             .with_state(self.clone())
-    }
-
-    pub fn approve(&self, id: &str) -> Value {
-        self.approve_for_org(id, &self.org_id)
-    }
-
-    pub fn approve_for_org(&self, id: &str, org: &str) -> Value {
-        let mut store = self.store.lock().unwrap();
-        assert!(!store.killed);
-        let action = store.actions.get_mut(id).unwrap();
-        assert_eq!(action.snapshot.status, "pending_approval");
-        let claims = WarrantClaims {
-            warrant_id: format!("war_{}", Uuid::new_v4()),
-            action_id: id.into(),
-            org_id: org.into(),
-            agent_id: AGENT.into(),
-            action: action.snapshot.action.clone(),
-            payload_sha256: action.snapshot.payload_sha256.clone(),
-            issued_at: now(),
-            expires_at: (OffsetDateTime::now_utc() + Duration::minutes(15))
-                .format(&Rfc3339)
-                .unwrap(),
-        };
-        let token = sign_warrant(&claims, &self.signing_key).unwrap();
-        action.snapshot.status = "approved".into();
-        action.warrant = Some(token.clone());
-        store.append(id, "action.approved", json!({"verdict":"approve"}));
-        let receipt = store.append(id, "action.warrant_issued", json!({
-            "warrantId": claims.warrant_id, "expiresAt": claims.expires_at, "mode":"human_approved"
-        }));
-        json!({"actionId":id, "decision":"approved", "warrant":token, "receiptId":receipt.id})
-    }
-
-    pub fn reject(&self, id: &str) -> Value {
-        let mut store = self.store.lock().unwrap();
-        let action = store.actions.get_mut(id).unwrap();
-        assert_eq!(action.snapshot.status, "pending_approval");
-        action.snapshot.status = "denied".into();
-        let receipt = store.append(id, "action.declined", json!({"verdict":"decline"}));
-        json!({"actionId":id, "decision":"rejected", "receiptId":receipt.id})
-    }
-
-    pub fn set_kill_switch(&self, enabled: bool) {
-        self.store.lock().unwrap().killed = enabled;
-    }
-
-    pub fn proposed_action(&self, key: &str) -> Option<String> {
-        self.store
-            .lock()
-            .unwrap()
-            .proposals
-            .get(key)
-            .map(|(id, _)| id.clone())
-    }
-
-    pub fn reject_recheck(&self, id: &str, refuse_completion: bool) {
-        let mut store = self.store.lock().unwrap();
-        let action = store.actions.get_mut(id).unwrap();
-        action.reject_recheck = true;
-        action.refuse_completion = refuse_completion;
-    }
-
-    pub fn completion(&self, id: &str) -> ReceiptRecord {
-        self.store
-            .lock()
-            .unwrap()
-            .al_receipts
-            .iter()
-            .rev()
-            .find(|r| r.action_id.as_deref() == Some(id) && r.body.get("outcome").is_some())
-            .unwrap()
-            .clone()
-    }
-
-    pub fn fail_completions(&self, id: &str, count: usize) {
-        self.store
-            .lock()
-            .unwrap()
-            .actions
-            .get_mut(id)
-            .unwrap()
-            .transient_failures = count;
-    }
-
-    pub fn attempts(&self, id: &str) -> usize {
-        self.store.lock().unwrap().actions[id].completion_attempts
-    }
-
-    pub fn ttl(&self, id: &str) -> Option<u64> {
-        self.store.lock().unwrap().actions[id].expires_in_seconds
-    }
-
-    pub fn verifications(&self, id: &str) -> usize {
-        self.store.lock().unwrap().actions[id].verifications
     }
 
     fn claims(&self, token: &str) -> Result<WarrantClaims, StatusCode> {
@@ -296,7 +201,6 @@ async fn propose(
                 subject_ref,
                 warrant: None,
                 verifications: 0,
-                expires_in_seconds: spec["expiresInSeconds"].as_u64(),
                 reject_recheck: false,
                 refuse_completion: false,
                 transient_failures: 0,
@@ -304,7 +208,11 @@ async fn propose(
             },
         );
         store.proposals.insert(key.to_owned(), (id.clone(), digest));
-        store.append(&id, "action.proposed", json!({"action":action}));
+        store.append(
+            &id,
+            "action.proposed",
+            json!({"action":action, "expiresInSeconds": spec["expiresInSeconds"]}),
+        );
         if store.killed {
             store.append(&id, "action.denied", json!({"reason":"kill_switch_active"}));
         }

@@ -28,11 +28,15 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use crate::connect::{self, Connect};
+use crate::{
+    connect::{self, Connect},
+    ledger::Ledger,
+};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub const ORG: &str = "wave-test";
 pub const BRIDGE: &str = "loopback-bridge";
+const LEDGER_TOKEN: &str = "loopback-ledger";
 const INTERNAL: &str = "loopback-control-plane";
 const DEADLINE: Duration = Duration::from_secs(20);
 type Records = Arc<Mutex<Vec<Value>>>;
@@ -119,6 +123,7 @@ async fn record_step(
                         | "succeeded"
                         | "failed"
                         | "cancelled"
+                        | "skipped"
                 )
             ),
             "{record}"
@@ -176,6 +181,7 @@ pub struct Harness {
     pub replay: WorkflowReplayer,
     http: reqwest::Client,
     pub records: Records,
+    pub ledger: Ledger,
     control_plane: JoinHandle<()>,
     _temporal: Temporal,
 }
@@ -193,9 +199,11 @@ impl Harness {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}", listener.local_addr()?);
         let records = Records::default();
+        let ledger = Ledger::new(ORG, LEDGER_TOKEN);
         let router = Router::new()
             .route("/internal/runs/{run}/steps", post(record_step))
-            .with_state(records.clone());
+            .with_state(records.clone())
+            .merge(ledger.router());
         let control_plane =
             tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let worker = start_worker_and_bridge(WorkerConfig {
@@ -211,7 +219,7 @@ impl Harness {
             connect_token: connect::BEARER.into(),
             connect_resolver: None,
             ledger_url: url,
-            ledger_token: "loopback-ledger".into(),
+            ledger_token: LEDGER_TOKEN.into(),
             poll_interval_sec: None,
             activity_timeout_sec: Some(2),
         })
@@ -231,6 +239,7 @@ impl Harness {
             replay,
             http: reqwest::Client::builder().timeout(DEADLINE).build()?,
             records,
+            ledger,
             control_plane,
             _temporal: temporal,
         })
@@ -303,7 +312,14 @@ impl Harness {
         if !id.contains(':') {
             assert_eq!(records.last().unwrap()["run_status"], "succeeded", "{id}");
             for record in &records[..records.len() - 1] {
-                assert_eq!(record["run_status"], "running", "{id}: {record}");
+                assert!(
+                    matches!(
+                        record["run_status"].as_str(),
+                        Some("running" | "waiting_approval")
+                    ) && (record["run_status"] == "running"
+                        || record["status"] == "waiting_approval"),
+                    "{id}: {record}"
+                );
             }
         }
         Ok(Run {
