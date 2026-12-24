@@ -78,7 +78,7 @@ const routes: Record<string, string[]> = {
   'estate-vip-churn-rescue': [
     'cancellation_requested', 'subscriptions_get_contract_health', 'crm_get_account_health', 'compare_datasets', 'compare_datasets', 'code', 'branch',
     'code', 'helpdesk_create_ticket', 'code', 'branch', 'crm_create_task', 'campaigns_pause_profile_promotions', 'code', 'branch',
-    'dedupe', 'branch', 'approval', 'subscriptions_apply_retention_offer_if_unchanged', 'code', 'switch', 'helpdesk_tag_ticket',
+    'approval', 'subscriptions_apply_retention_offer_if_unchanged', 'code', 'switch', 'helpdesk_tag_ticket',
   ],
   'estate-negative-review-escalation': [
     'review_published', 'reviews_get_review_state', 'code', 'switch', 'commerce_get_order', 'compare_datasets', 'crm_get_account_health',
@@ -87,7 +87,7 @@ const routes: Record<string, string[]> = {
   'estate-convert-high-intent-crm-handoff': [
     'high_intent_abandoned', 'code', 'branch', 'wait', 'convert_get_visitor_funnel', 'convert_get_experiment_state',
     'compare_datasets', 'crm_get_account_health', 'compare_datasets', 'code', 'branch', 'crm_upsert_deal', 'code', 'branch', 'crm_log_activity',
-    'campaigns_get_profile_state', 'compare_datasets', 'branch', 'campaigns_enroll_journey',
+    'campaigns_get_profile_state', 'compare_datasets', 'code', 'branch', 'campaigns_enroll_journey',
   ],
 };
 const crossEstateSlugs = [
@@ -645,6 +645,7 @@ function identityInput(event: unknown): Record<string, unknown> {
     customer_id: properties.customer_id ?? null,
     session_id: properties.session_id ?? null,
     visitor_id: properties.visitor_id ?? null,
+    funnel_step: properties.funnel_step ?? null,
     person_key: src.person_key ?? null,
     personKey: src.personKey ?? null,
     userId: src.userId ?? null,
@@ -779,7 +780,7 @@ test('maximum-length inputs satisfy every downstream input schema in all three c
       upsert_deal: { external_id: 74, title: 142, company_id: 128, owner_id: 128 },
       log_intent_signal: { external_id: 78, record_id: 128 },
       refresh_marketing_profile: { profile_id: 121 },
-      enroll_followup: { profile_id: 121 },
+      enroll_followup: { profile_id: 128 },
     },
   };
   for (const slug of crossEstateSlugs) {
@@ -803,7 +804,7 @@ test('maximum-length inputs satisfy every downstream input schema in all three c
       const review = flow.pinData.refresh_review;
       if (node.id === 'refresh_order' && isObject(review)) current.order_id = review.order_id;
       if (node.id === 'refresh_marketing_profile' && typeof properties.customer_id === 'string') {
-        current.profile_id = `customer:${properties.customer_id}`;
+        current.linked_customer_id = properties.customer_id;
       }
       assert.ok(matchesJsonSchema(current, outputSchema), node.id);
       flow.pinData[node.id] = current;
@@ -980,7 +981,7 @@ test('high-intent handoff starts only for a checkout worth at least 25,000 cents
   };
   assert.deepEqual(args('refresh_account').account_ref, customer);
   assert.deepEqual(args('refresh_marketing_profile').profile_id, customer);
-  assert.deepEqual(args('enroll_followup').profile_id, customer);
+  assert.deepEqual(args('enroll_followup').profile_id, { $expr: 'steps.refresh_marketing_profile.output.profile_id' });
 });
 
 async function runWithComputedCode(flow: FlowDefinition, nodeId: string, pinData: Record<string, unknown> = {}) {
@@ -1019,6 +1020,7 @@ test('high-intent handoff exits before the wait unless the consent person key is
     customer_id: { $expr: 'trigger.properties.customer_id' },
     session_id: { $expr: 'trigger.properties.session_id' },
     visitor_id: { $expr: 'trigger.properties.visitor_id' },
+    funnel_step: { $expr: 'trigger.properties.funnel_step' },
     person_key: { $expr: 'trigger.person_key' },
     personKey: { $expr: 'trigger.personKey' },
     userId: { $expr: 'trigger.userId' },
@@ -1088,7 +1090,7 @@ test('high-intent handoff exits before the wait unless the consent person key is
     if (named) {
       next.pinData!.refresh_marketing_profile = {
         ...(next.pinData!.refresh_marketing_profile as Record<string, unknown>),
-        profile_id: `customer:${named}`,
+        linked_customer_id: named,
       };
     }
     const { output, run } = await runWithComputedCode(next, guard.id);
@@ -1097,7 +1099,7 @@ test('high-intent handoff exits before the wait unless the consent person key is
     const properties = isObject(trigger.properties) ? trigger.properties : {};
     const filled = (key: string) => typeof properties[key] === 'string' && properties[key].trim().length > 0;
     const customer = typeof properties.customer_id === 'string' ? properties.customer_id.trim() : '';
-    const expected = consentPersonKey(trigger) !== '' && consentPersonKey(trigger) === customer && filled('session_id') && filled('visitor_id');
+    const expected = consentPersonKey(trigger) !== '' && consentPersonKey(trigger) === customer && filled('session_id') && filled('visitor_id') && filled('funnel_step');
     assert.equal(output.valid, expected, JSON.stringify(trigger));
     if (output.valid) {
       assert.ok(ids.includes('wait_for_return'));
@@ -1144,8 +1146,8 @@ test('high-intent handoff exits before the wait unless the consent person key is
   assert.equal(await decide({ ...anonymous, email: 'customer_555' }), false);
   assert.equal(await decide({ ...event, properties: { ...abandoned, customer_id: ' customer_555 ' } }), true);
   assert.equal(await decide({ ...event, properties: { ...abandoned, customer_id: 'customer_556' } }), false);
-  for (const key of ['customer_id', 'session_id', 'visitor_id']) {
-    for (const value of ['', '   ', '  \t', null, 7]) {
+  for (const key of ['customer_id', 'session_id', 'visitor_id', 'funnel_step']) {
+    for (const value of ['', '   ', ' \u00a0\t', null, 7]) {
       assert.equal(await decide({ ...event, properties: { ...abandoned, [key]: value } }), false, `${key}: ${JSON.stringify(value)}`);
     }
     const missing = Object.fromEntries(Object.entries(abandoned).filter(([name]) => name !== key));
@@ -1153,7 +1155,7 @@ test('high-intent handoff exits before the wait unless the consent person key is
   }
   for (const invalid of [undefined, null, 'event', []]) {
     assert.deepEqual(runCodeNode(guard, invalid), {
-      valid: false, customer_id: '', session_id: '', visitor_id: '', person_key: '', deal_key: '', activity_key: '', enroll_key: '',
+      valid: false, customer_id: '', session_id: '', visitor_id: '', abandoned_funnel_step: '', person_key: '', deal_key: '', activity_key: '', enroll_key: '',
     });
   }
   const unpinned = await simulateFlowDryRun({ ...flow, pinData: { [flow.trigger.id]: event } });
@@ -1250,7 +1252,7 @@ test('each abandoned checkout session gets its own deal, so a repeat abandonment
     next.pinData![next.trigger.id] = trigger;
     next.pinData!.validate_identity = identity;
     next.pinData!.refresh_funnel = { ...next.pinData!.refresh_funnel as object, customer_id, session_id };
-    next.pinData!.refresh_marketing_profile = { ...next.pinData!.refresh_marketing_profile as object, profile_id: `customer:${customer_id}` };
+    next.pinData!.refresh_marketing_profile = { ...next.pinData!.refresh_marketing_profile as object, linked_customer_id: customer_id };
     const calls = await checkCallArguments(next, { crm_upsert_deal: { id: 'deal_1', action: 'created' } });
     const ids = ['upsert_deal', 'log_intent_signal'].map(nodeId => {
       const call = calls.find(entry => entry.nodeId === nodeId);
@@ -2209,7 +2211,8 @@ test('the refreshed review decides between opening a ticket, finishing an open e
   }
   for (const open_ticket_id of [null, 'tkt_existing']) {
     for (const changed of [
-      { alert_id: null }, { alert_id: '' }, { alert_id: '   ' }, { status: 'hidden' }, { verified_purchase: false }, { rating: 3 }, { rating: '1' },
+      { alert_id: null }, { alert_id: '' }, { alert_id: '   ' }, { alert_status: 'resolved' }, { alert_status: 'dismissed' },
+      { alert_status: '' }, { alert_status: null }, { status: 'hidden' }, { verified_purchase: false }, { rating: 3 }, { rating: '1' },
     ]) {
       assert.deepEqual(runCodeNode(prepare, { review: { ...review, open_ticket_id, ...changed }, ...matchArgs }), escalationSkipped, JSON.stringify(changed));
     }
@@ -2247,6 +2250,14 @@ test('the refreshed review decides between opening a ticket, finishing an open e
   assert.equal(unalerted.tools.includes('commerce_get_order'), false);
   assert.equal(unalerted.tools.at(-1), 'ticket_not_opened');
   assert.equal(unalerted.writes.length, 0);
+  for (const alert_status of ['resolved', 'dismissed']) {
+    const resolvedAlert = await decide({ ...review, alert_status, alert_id: 'alert_789' });
+    assert.deepEqual(resolvedAlert.output, escalationSkipped, alert_status);
+    assert.equal(resolvedAlert.tools.includes('commerce_get_order'), false, alert_status);
+    assert.equal(resolvedAlert.tools.includes('crm_get_account_health'), false, alert_status);
+    assert.equal(resolvedAlert.tools.at(-1), 'ticket_not_opened', alert_status);
+    assert.equal(resolvedAlert.writes.length, 0, alert_status);
+  }
 });
 
 test('the ticket idempotency key is stable across republished events and cannot collide across review and alert pairs', async () => {
@@ -2340,7 +2351,7 @@ test('high-intent handoff sends the trimmed customer, session and visitor to eve
   const identity = resolvedIdentity(flow, padded);
   const trimmedDigest = pairDigest('cust_42', 'sess_1');
   assert.deepEqual(identity, {
-    valid: true, customer_id: 'cust_42', session_id: 'sess_1', visitor_id: 'vis_1', person_key: 'cust_42',
+    valid: true, customer_id: 'cust_42', session_id: 'sess_1', visitor_id: 'vis_1', abandoned_funnel_step: 'checkout', person_key: 'cust_42',
     deal_key: `conv-deal:${trimmedDigest}`,
     activity_key: `conv-activity:${trimmedDigest}`,
     enroll_key: `conv-enroll:${trimmedDigest}`,
@@ -2350,7 +2361,8 @@ test('high-intent handoff sends the trimmed customer, session and visitor to eve
   flow.pinData.refresh_funnel = { ...funnel, session_id: 'sess_1', visitor_id: 'vis_1', customer_id: 'cust_42' };
   flow.pinData.refresh_marketing_profile = {
     ...(flow.pinData.refresh_marketing_profile as Record<string, unknown>),
-    profile_id: 'customer:cust_42',
+    profile_id: 'prof_9012',
+    linked_customer_id: 'cust_42',
   };
   const calls = await checkCallArguments(flow, { crm_upsert_deal: { id: 'deal_1', action: 'created' } });
   const sent = (nodeId: string) => {
@@ -2363,7 +2375,7 @@ test('high-intent handoff sends the trimmed customer, session and visitor to eve
   assert.equal(sent('upsert_deal').external_id, `conv-deal:${trimmedDigest}`);
   assert.equal(sent('log_intent_signal').external_id, `conv-activity:${trimmedDigest}`);
   assert.equal(sent('refresh_marketing_profile').profile_id, 'customer:cust_42');
-  assert.equal(sent('enroll_followup').profile_id, 'customer:cust_42');
+  assert.equal(sent('enroll_followup').profile_id, 'prof_9012');
   const tool = (nodeId: string) => flow.nodes.find(n => n.id === nodeId)!.tool;
   assert.deepEqual(['refresh_account', 'upsert_deal', 'log_intent_signal', 'refresh_marketing_profile', 'enroll_followup'].map(tool), [
     'crm_get_account_health', 'crm_upsert_deal', 'crm_log_activity', 'campaigns_get_profile_state', 'campaigns_enroll_journey',
@@ -2444,20 +2456,19 @@ test('repeated cancellation events for one contract and request reuse the same t
     });
     assert.ok(isObject(output));
     assert.deepEqual(Object.keys(output), [
-      'request_dedupe_key', 'ticket_key', 'task_key', 'pause_key', 'applied_key', 'declined_key', 'stale_key',
+      'ticket_key', 'task_key', 'pause_key', 'applied_key', 'declined_key', 'stale_key',
     ]);
     for (const id of ['open_rescue_ticket', 'create_owner_task', 'pause_promotions']) assert.ok(run.steps.some(s => s.nodeId === id), id);
     const digest = pairDigest(contract_id, cancellation_request_id);
     assert.deepEqual(output, {
-      request_dedupe_key: `vip-rescue-request:${digest}`,
       ticket_key: `vip-rescue-ticket:${digest}`, task_key: `vip-rescue-task:${digest}`, pause_key: `vip-rescue-pause:${digest}`,
       applied_key: `vip-rescue-applied:${digest}`, declined_key: `vip-rescue-declined:${digest}`, stale_key: `vip-rescue-stale:${digest}`,
     });
     for (const value of Object.values(output)) assert.match(String(value), HEADER_SAFE_KEY);
-    assert.equal(new Set(Object.values(output)).size, 7);
+    assert.equal(new Set(Object.values(output)).size, 6);
     return output as Record<string, unknown>;
   };
-  const first = await keysFor('evt_cancellation_requested_5127');
+  const first = await keysFor('cancellation_requested:contract_456:cancel_req_456');
   assert.deepEqual(flow.pinData.derive_rescue_keys, first);
   const repeat = await keysFor('evt_cancellation_requested_5128');
   assert.deepEqual(repeat, first);
@@ -2493,40 +2504,24 @@ test('VIP churn rescue uses a standard approval node wired directly into atomic 
   assert.deepEqual(await validateFlow(flow), clean);
   assert.deepEqual(await validateFlowWithSchemas(flow, schemas), clean);
   assert.deepEqual(flow.trigger.idempotencyKey, { $expr: 'trigger.event_id' });
-  const claim = flow.nodes.find(n => n.id === 'claim_cancellation_request')!;
+  const pinnedEvent = flow.pinData?.[flow.trigger.id];
+  assert.ok(isObject(pinnedEvent) && isObject(pinnedEvent.properties));
+  assert.equal(
+    pinnedEvent.event_id,
+    `cancellation_requested:${String(pinnedEvent.properties.contract_id)}:${String(pinnedEvent.properties.cancellation_request_id)}`,
+  );
   const approval = flow.nodes.find(n => n.id === 'approve_retention')!;
-  assert.deepEqual(flow.nodes.filter(n => n.type === 'dedupe'), [claim]);
-  assert.deepEqual(claim, {
-    id: 'claim_cancellation_request',
-    type: 'dedupe',
-    input: [{ request_dedupe_key: { $expr: 'steps.derive_rescue_keys.output.request_dedupe_key' } }],
-    keyExpr: 'loop.item.request_dedupe_key',
-    scopeKey: 'estate-vip-churn-rescue:request',
-    ttlSec: 90000,
-  });
-  assert.ok(Number(claim.ttlSec) > Number(approval.expiresInSec));
+  assert.deepEqual(flow.nodes.filter(n => n.type === 'dedupe'), []);
   assert.deepEqual(flow.edges.filter(e => e.from === 'offer_has_value').map(e => [e.port, e.to]), [
-    ['true', 'claim_cancellation_request'],
-  ]);
-  assert.deepEqual(flow.edges.filter(e => e.from === 'claim_cancellation_request').map(e => [e.port, e.to]), [
-    ['out', 'is_first_rescue_for_request'],
-  ]);
-  assert.deepEqual(flow.edges.filter(e => e.from === 'is_first_rescue_for_request').map(e => [e.port, e.to]), [
     ['true', approval.id],
-    ['false', 'duplicate_cancellation_request'],
   ]);
   assert.deepEqual(flow.edges.filter(e => e.to === approval.id).map(e => [e.from, e.port]), [
-    ['is_first_rescue_for_request', 'true'],
+    ['offer_has_value', 'true'],
   ]);
-  const duplicateRun = await simulateFlowDryRun(flow, {
-    strictKernelExpr: true,
-    pinData: { claim_cancellation_request: [] },
-  });
-  assert.ok(duplicateRun.ok, duplicateRun.error);
-  assert.equal(duplicateRun.steps.some(s => s.nodeId === 'approve_retention'), false);
-  assert.equal(duplicateRun.steps.some(s => s.nodeId === 'apply_retention_offer'), false);
-  assert.equal(duplicateRun.steps.at(-1)?.nodeId, 'duplicate_cancellation_request');
-  assert.deepEqual(duplicateRun.steps.at(-1)?.output, { reason: 'duplicate-cancellation-request' });
+  const declinedNoteNode = flow.nodes.find(n => n.id === 'note_offer_declined')!;
+  assert.ok(isObject(declinedNoteNode.args) && typeof declinedNoteNode.args.note === 'string');
+  assert.match(declinedNoteNode.args.note, /approval did not pass/i);
+  assert.match(declinedNoteNode.args.note, /recheck confirmed no retention offer was applied for this cancellation request/i);
   const rescueTicketValidator = flow.nodes.find(n => n.id === 'validate_rescue_ticket')!;
   assert.equal(rescueTicketValidator.type, 'code');
   assert.equal(rescueTicketValidator.sideEffects, 'none');
@@ -2555,7 +2550,6 @@ test('VIP churn rescue uses a standard approval node wired directly into atomic 
       pinData: { open_rescue_ticket: badTicket, validate_rescue_ticket: validatedTicket },
     });
     assert.ok(missingTicketRun.ok, missingTicketRun.error);
-    assert.equal(missingTicketRun.steps.some(s => s.nodeId === 'claim_cancellation_request'), false, JSON.stringify(badTicket));
     assert.equal(missingTicketRun.steps.some(s => s.nodeId === 'create_owner_task'), false, JSON.stringify(badTicket));
     assert.equal(missingTicketRun.steps.some(s => s.nodeId === 'pause_promotions'), false, JSON.stringify(badTicket));
     assert.equal(missingTicketRun.steps.some(s => s.nodeId === 'approve_retention'), false, JSON.stringify(badTicket));
@@ -2565,6 +2559,7 @@ test('VIP churn rescue uses a standard approval node wired directly into atomic 
   for (const removed of [
     'derive_approval_key', 'offer_already_executed', 'duplicate_rescue_request',
     'claim_rescue_request', 'rescue_request_is_new', 'claim_approved_offer', 'approved_offer_is_new',
+    'claim_cancellation_request', 'is_first_rescue_for_request', 'duplicate_cancellation_request',
     'recheck_subscription', 'compare_terms', 'still_eligible_after_approval',
   ]) {
     assert.equal(flow.nodes.some(n => n.id === removed), false, removed);
@@ -2698,7 +2693,6 @@ test('VIP churn rescue uses a standard approval node wired directly into atomic 
   const worthless = await simulateFlowDryRun(flow, { pinData: { compute_discount: { discount_percent: 0, discount_cents: 0 } } });
   assert.ok(worthless.ok, worthless.error);
   assert.equal(worthless.steps.at(-1)?.nodeId, 'offer_has_value');
-  assert.equal(worthless.steps.some(s => s.nodeId === 'claim_cancellation_request'), false);
   assert.equal(worthless.steps.some(s => s.nodeId === approval.id), false);
 });
 
@@ -2864,7 +2858,7 @@ test('two abandonment events for one customer and session share one deal, activi
     const identity = resolvedIdentity(flow, trigger);
     assert.ok(isObject(identity) && identity.valid === true);
     const funnel = { ...(flow.pinData!.refresh_funnel as Record<string, unknown>), session_id, customer_id };
-    const profile = { ...(flow.pinData!.refresh_marketing_profile as Record<string, unknown>), profile_id: `customer:${customer_id}` };
+    const profile = { ...(flow.pinData!.refresh_marketing_profile as Record<string, unknown>), linked_customer_id: customer_id };
     const run = await simulateFlowDryRun(flow, {
       pinData: { [flow.trigger.id]: trigger, validate_identity: identity, refresh_funnel: funnel, refresh_marketing_profile: profile },
     });
@@ -3087,7 +3081,9 @@ test('high-intent recovery refreshes live marketing consent and skips journey en
   const flow = crossEstateFlow('estate-convert-high-intent-crm-handoff');
   const refresh = flow.nodes.find(n => n.id === 'refresh_marketing_profile')!;
   const compare = flow.nodes.find(n => n.id === 'compare_marketing_profile')!;
+  const validator = flow.nodes.find(n => n.id === 'validate_marketing_profile')!;
   const gate = flow.nodes.find(n => n.id === 'marketing_eligible')!;
+  const enroll = flow.nodes.find(n => n.id === 'enroll_followup')!;
   const skipped = flow.nodes.find(n => n.id === 'skipped_marketing_ineligible')!;
   assert.deepEqual(refresh, {
     id: 'refresh_marketing_profile', type: 'refresh_entity', tool: 'campaigns_get_profile_state',
@@ -3096,16 +3092,23 @@ test('high-intent recovery refreshes live marketing consent and skips journey en
   });
   assert.deepEqual(compare, {
     id: 'compare_marketing_profile', type: 'compare_datasets',
-    a: [{ profile_id: { $expr: "concat('customer:', steps.validate_identity.output.customer_id)" } }],
-    b: [{ profile_id: { $expr: "coalesce(steps.refresh_marketing_profile.output.profile_id, '')" } }],
-    keyField: 'profile_id',
+    a: [{ linked_customer_id: { $expr: 'steps.validate_identity.output.customer_id' } }],
+    b: [{ linked_customer_id: { $expr: "coalesce(steps.refresh_marketing_profile.output.linked_customer_id, '')" } }],
+    keyField: 'linked_customer_id',
   });
+  assert.equal(validator.type, 'code');
+  assert.equal(validator.sideEffects, 'none');
+  assert.ok(typeof validator.code === 'string');
+  assert.doesNotMatch(validator.code, /\/\/|\/\*|\*\/|#/);
   assert.deepEqual(gate, {
     id: 'marketing_eligible', type: 'branch',
     condition: {
       op: 'and',
       children: [
-        { op: 'any', path: 'steps.compare_marketing_profile.output.same', where: { op: 'neq', path: 'profile_id', value: '' } },
+        { op: 'any', path: 'steps.compare_marketing_profile.output.same', where: { op: 'neq', path: 'linked_customer_id', value: '' } },
+        { op: 'eq', path: 'steps.validate_marketing_profile.output.valid', value: true },
+        { op: 'starts_with', path: 'steps.refresh_marketing_profile.output.profile_id', value: '' },
+        { op: 'neq', path: 'steps.refresh_marketing_profile.output.profile_id', value: '' },
         { op: 'eq', path: 'steps.refresh_marketing_profile.output.subscription_status', value: 'subscribed' },
         { op: 'eq', path: 'steps.refresh_marketing_profile.output.suppressed', value: false },
         { op: 'eq', path: 'steps.refresh_marketing_profile.output.promotions_paused', value: false },
@@ -3116,10 +3119,13 @@ test('high-intent recovery refreshes live marketing consent and skips journey en
       ],
     },
   });
+  assert.ok(isObject(enroll.args));
+  assert.deepEqual(enroll.args.profile_id, { $expr: 'steps.refresh_marketing_profile.output.profile_id' });
   assert.deepEqual(skipped, { id: 'skipped_marketing_ineligible', type: 'transform', output: { reason: 'skipped-marketing-ineligible' } });
   assert.deepEqual(flow.edges.filter(e => e.from === 'log_intent_signal').map(e => [e.port, e.to]), [['out', refresh.id]]);
   assert.deepEqual(flow.edges.filter(e => e.from === refresh.id).map(e => [e.port, e.to]), [['out', compare.id]]);
-  assert.deepEqual(flow.edges.filter(e => e.from === compare.id).map(e => [e.port, e.to]), [['out', gate.id]]);
+  assert.deepEqual(flow.edges.filter(e => e.from === compare.id).map(e => [e.port, e.to]), [['out', validator.id]]);
+  assert.deepEqual(flow.edges.filter(e => e.from === validator.id).map(e => [e.port, e.to]), [['out', gate.id]]);
   assert.deepEqual(flow.edges.filter(e => e.from === gate.id).map(e => [e.port, e.to]), [
     ['true', 'enroll_followup'], ['false', skipped.id],
   ]);
@@ -3127,25 +3133,44 @@ test('high-intent recovery refreshes live marketing consent and skips journey en
   assert.deepEqual(flow.edges.filter(e => e.from === skipped.id), []);
   const profile = flow.pinData?.refresh_marketing_profile;
   assert.ok(isObject(profile));
+  assert.equal(profile.profile_id, 'prof_9012');
+  assert.equal(profile.linked_customer_id, 'customer_555');
+  assert.deepEqual(
+    flow.pinData?.validate_marketing_profile,
+    runCodeNode(validator, { profile, expected_customer_id: 'customer_555' }),
+  );
   const schema = tools.campaigns_get_profile_state!.outputSchema;
   assert.ok(matchesJsonSchema(profile, schema));
   const runProfile = async (current: Record<string, unknown>) => {
-    const run = await simulateFlowDryRun(flow, { pinData: { refresh_marketing_profile: current } });
+    const validated = runCodeNode(validator, { profile: current, expected_customer_id: 'customer_555' });
+    const run = await simulateFlowDryRun(flow, {
+      strictKernelExpr: true,
+      pinData: { refresh_marketing_profile: current, validate_marketing_profile: validated },
+    });
     assert.ok(run.ok, run.error);
     assert.equal(run.finalStatus, 'succeeded');
     assert.equal(run.executedExternalWrites, 0);
-    return { ids: run.steps.map(s => s.nodeId), writes: toolWrites(flow, run).map(s => s.nodeId) };
+    return { run, validated, ids: run.steps.map(s => s.nodeId), writes: toolWrites(flow, run).map(s => s.nodeId) };
   };
   const eligible = await runProfile(profile);
   assert.deepEqual(eligible.writes, ['upsert_deal', 'log_intent_signal', 'enroll_followup']);
   assert.equal(eligible.ids.at(-1), 'enroll_followup');
+  const enrolledOut = eligible.run.steps.find(s => s.nodeId === 'enroll_followup')?.output;
+  assert.ok(isObject(enrolledOut) && isObject(enrolledOut.args));
+  assert.equal(enrolledOut.args.profile_id, 'prof_9012');
+  const canonicalAlias = await runProfile({ ...profile, profile_id: 'prof_canonical_77' });
+  assert.deepEqual(canonicalAlias.writes, ['upsert_deal', 'log_intent_signal', 'enroll_followup']);
+  const aliasOut = canonicalAlias.run.steps.find(s => s.nodeId === 'enroll_followup')?.output;
+  assert.ok(isObject(aliasOut) && isObject(aliasOut.args));
+  assert.equal(aliasOut.args.profile_id, 'prof_canonical_77');
   for (const changed of [
     { subscription_status: 'unsubscribed' },
     { subscription_status: 'never_subscribed' },
     { suppressed: true },
     { promotions_paused: true },
     { suppression_tags: ['open-review-escalation'] },
-    { profile_id: 'customer:customer_556' },
+    { linked_customer_id: 'customer_556' },
+    { linked_customer_id: null },
   ]) {
     const current = { ...profile, ...changed };
     assert.ok(matchesJsonSchema(current, schema), JSON.stringify(changed));
@@ -3158,20 +3183,52 @@ test('high-intent recovery refreshes live marketing consent and skips journey en
   const { suppressed: _sup, ...noSuppressed } = profile;
   const { promotions_paused: _paused, ...noPaused } = profile;
   const { suppression_tags: _tags, ...noTags } = profile;
+  const { linked_customer_id: _linked, ...noLinked } = profile;
   for (const invalid of [
     { ...profile, suppression_tags: [''] },
     { ...profile, suppression_tags: null },
     { ...profile, suppression_tags: 'none' },
-    { ...profile, profile_id: 'customer:customer_555 ' },
+    { ...profile, profile_id: 'prof_9012 ' },
+    { ...profile, profile_id: ' prof_9012' },
+    { ...profile, profile_id: '   ' },
     { ...profile, profile_id: '' },
+    { ...profile, profile_id: 'p'.repeat(129) },
     { ...profile, profile_id: null },
-    noStatus, noSuppressed, noPaused, noTags, {},
+    { ...profile, linked_customer_id: 'customer_555 ' },
+    noStatus, noSuppressed, noPaused, noTags, noLinked, {},
   ]) {
     const blocked = await runProfile(invalid);
     assert.deepEqual(blocked.writes, ['upsert_deal', 'log_intent_signal'], JSON.stringify(invalid));
     assert.equal(blocked.ids.includes('enroll_followup'), false, JSON.stringify(invalid));
     assert.equal(blocked.ids.at(-1), skipped.id, JSON.stringify(invalid));
   }
+});
+
+test('high-intent CRM activity note distinguishes the original abandonment step from the one-hour funnel recheck state', async () => {
+  const flow = crossEstateFlow('estate-convert-high-intent-crm-handoff');
+  const event = flow.pinData?.[flow.trigger.id] as Record<string, unknown>;
+  const funnel = flow.pinData?.refresh_funnel as Record<string, unknown>;
+  const trigger = {
+    ...event,
+    properties: { ...(event.properties as Record<string, unknown>), funnel_step: 'checkout' },
+  };
+  const identity = resolvedIdentity(flow, trigger);
+  assert.ok(isObject(identity) && identity.abandoned_funnel_step === 'checkout');
+  const run = await simulateFlowDryRun(flow, {
+    strictKernelExpr: true,
+    pinData: {
+      [flow.trigger.id]: trigger,
+      validate_identity: identity,
+      refresh_funnel: { ...funnel, funnel_step: 'browse' },
+    },
+  });
+  assert.ok(run.ok, run.error);
+  const activity = run.steps.find(s => s.nodeId === 'log_intent_signal')?.output;
+  assert.ok(isObject(activity) && isObject(activity.args));
+  assert.equal(
+    activity.args.body,
+    'The visitor abandoned at the checkout step. One hour later, the funnel recheck reported the browse step of experiment experiment_123 on variant variant_b, and the experiment status was running.',
+  );
 });
 
 test('skip-reason transform nodes emit real skip reasons in strict simulation and no noop nodes remain in estate templates', async () => {
@@ -3184,7 +3241,7 @@ test('skip-reason transform nodes emit real skip reasons in strict simulation an
     strictKernelExpr: true,
     pinData: {
       validate_identity: {
-        valid: false, customer_id: '', session_id: '', visitor_id: '', person_key: '', deal_key: '', activity_key: '', enroll_key: '',
+        valid: false, customer_id: '', session_id: '', visitor_id: '', abandoned_funnel_step: '', person_key: '', deal_key: '', activity_key: '', enroll_key: '',
       },
     },
   });

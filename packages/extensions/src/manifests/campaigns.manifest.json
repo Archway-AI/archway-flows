@@ -392,7 +392,17 @@
         "properties": {
           "profile_id": {
             "type": "string",
-            "maxLength": 160
+            "description": "Canonical Campaigns profile ID.",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "linked_customer_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Canonical customer ID linked to this marketing profile, or null when no customer is linked.",
+            "maxLength": 128
           },
           "subscription_status": {
             "type": "string",
@@ -427,6 +437,7 @@
         },
         "required": [
           "profile_id",
+          "linked_customer_id",
           "subscription_status",
           "suppressed",
           "promotions_paused",

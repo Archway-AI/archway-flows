@@ -105,7 +105,6 @@ test('estate schemas enforce closed objects, ID limits, nonnegative counts and b
   const widenedIds: Record<string, number> = {
     'campaigns.profile_suppressed.profile_id': 160,
     'campaigns.get_profile_state.input.profile_id': 160,
-    'campaigns.get_profile_state.output.profile_id': 160,
     'campaigns.add_suppression_tag.input.profile_id': 160,
     'campaigns.pause_profile_promotions.input.profile_id': 160,
     'convert.high_intent_abandoned.visitor_id': 112,
@@ -154,6 +153,7 @@ test('estate schemas enforce closed objects, ID limits, nonnegative counts and b
   for (const path of Object.keys(widenedIds)) assert.ok(checked.has(path), path);
   for (const path of [
     'campaigns.trigger_transactional.input.profile_id', 'campaigns.enroll_journey.input.profile_id',
+    'campaigns.get_profile_state.output.profile_id', 'campaigns.get_profile_state.output.linked_customer_id',
     'helpdesk.get_ticket_sla.output.ticket_id', 'helpdesk.create_ticket.output.ticket_id',
     'helpdesk.create_ticket_if_no_open.output.ticket_id', 'helpdesk.create_ticket_if_no_open.output.existing_open_ticket_id',
   ]) {
@@ -554,6 +554,7 @@ test('new cross-estate actions carry bounded inputs, explicit side effects and d
   for (const [tool, schemaHash] of [
     ['campaigns_trigger_transactional', 'sha256:7330c78c5fc91223c600ead5a27b1b8b04f5d44fa99e7b2f572be6cf495877cd'],
     ['campaigns_enroll_journey', 'sha256:e10019171eeb45c34ece512085fc362e64e5f19c812f25e1b3f86faee4453ce9'],
+    ['campaigns_get_profile_state', 'sha256:ef1fa0c9a9eddef7030e3cb00c928c222a0567ac31fc84acd4de54e9021dcbeb'],
     ['crm_log_activity', 'sha256:8b2d58dd55d90d2965a7b7cca570201995b3edb7c00ff16d4a6b4da0cafef307'],
     ['crm_get_account_health', 'sha256:5c72ef7f1d4730736e4a089d6ee11b2778363fd56da876603b458c401c1b98a2'],
     ['crm_upsert_deal', 'sha256:2f11b78193a0c4473c48ac30eb8ac24ce4e484b57ef78d5dd6b4c5ac655db088'],
@@ -582,10 +583,45 @@ test('new cross-estate actions carry bounded inputs, explicit side effects and d
   assert.ok(funnel.outputSchema.required.includes('customer_id'));
   const cancellation = registry.getTriggerByEventName('cancellation_requested')!;
   assert.ok(isObject(cancellation.propertiesSchema.properties) && Array.isArray(cancellation.propertiesSchema.required) && isObject(cancellation.samplePayload));
+  assert.match(cancellation.description, /deterministic event_id/i);
+  assert.match(cancellation.description, /cancellation_request_id/);
+  assert.match(cancellation.description, /org_id:flow_slug:event_id/);
   assert.deepEqual(cancellation.propertiesSchema.properties.cancellation_request_id, { type: 'string', minLength: 1, maxLength: 128 });
   assert.ok(cancellation.propertiesSchema.required.includes('cancellation_request_id'));
   for (const invalid of ['', 'x'.repeat(129), null]) {
     assert.equal(matchesJsonSchema({ ...cancellation.samplePayload, cancellation_request_id: invalid }, cancellation.propertiesSchema), false, String(invalid));
+  }
+  const profileState = registry.getQuery('campaigns.get_profile_state')!;
+  assert.ok(isObject(profileState.outputSchema.properties) && Array.isArray(profileState.outputSchema.required));
+  assert.deepEqual(profileState.outputSchema.properties.profile_id, {
+    type: 'string', description: 'Canonical Campaigns profile ID.', minLength: 1, maxLength: 128,
+  });
+  assert.deepEqual(profileState.outputSchema.properties.linked_customer_id, {
+    type: ['string', 'null'],
+    description: 'Canonical customer ID linked to this marketing profile, or null when no customer is linked.',
+    maxLength: 128,
+  });
+  assert.ok(profileState.outputSchema.required.includes('linked_customer_id'));
+  const validProfile = {
+    profile_id: 'prof_9012',
+    linked_customer_id: 'customer_555',
+    subscription_status: 'subscribed',
+    suppressed: false,
+    promotions_paused: false,
+    suppression_tags: [],
+    active_journey_count: 0,
+    updated_at: '2026-01-01T13:00:03Z',
+  };
+  assert.ok(matchesJsonSchema(validProfile, profileState.outputSchema));
+  assert.ok(matchesJsonSchema({ ...validProfile, linked_customer_id: null }, profileState.outputSchema));
+  const { linked_customer_id: _missingLinked, ...withoutLinked } = validProfile;
+  for (const invalid of [
+    { ...validProfile, profile_id: '' },
+    { ...validProfile, profile_id: 'x'.repeat(129) },
+    { ...validProfile, linked_customer_id: 'x'.repeat(129) },
+    withoutLinked,
+  ]) {
+    assert.equal(matchesJsonSchema(invalid, profileState.outputSchema), false, JSON.stringify(invalid));
   }
   const nullableId = { type: ['string', 'null'], maxLength: 128 };
   for (const [queryId, fields] of [

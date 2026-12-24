@@ -768,7 +768,7 @@ test('the high-intent handoff waits only for an event whose consent person key i
           [definition.trigger.id]: event,
           validate_identity: output,
           refresh_funnel: { ...pinnedFunnel, customer_id: output.customer_id },
-          refresh_marketing_profile: { ...pinnedProfile, profile_id: `customer:${output.customer_id}` },
+          refresh_marketing_profile: { ...pinnedProfile, linked_customer_id: output.customer_id },
         },
       });
       assert.ok(run.ok, run.error);

@@ -201,7 +201,7 @@
       "id": "subscriptions.cancellation_requested",
       "eventName": "cancellation_requested",
       "title": "Cancellation Requested",
-      "description": "Emitted when a subscriber starts cancelling and the contract is still active until the effective date.",
+      "description": "Emitted once per cancellation_request_id when a subscriber starts cancelling while the contract is still active, using a deterministic event_id derived from cancellation_request_id scoped to the store or profile so redeliveries deduplicate at trigger ingress (org_id:flow_slug:event_id) without opening competing approvals.",
       "propertiesSchema": {
         "type": "object",
         "properties": {
