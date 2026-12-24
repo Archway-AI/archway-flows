@@ -13,17 +13,19 @@ import {
   AlertTriangle,
   CheckCircle2,
   LayoutGrid,
-  PanelLeftClose,
-  PanelLeftOpen,
+  LoaderCircle,
   Play,
   Plus,
   Redo2,
   Save,
+  Search,
+  Settings2,
   StickyNote,
   Trash2,
   Undo2,
   Upload,
   Wand2,
+  X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ensureBrowserBuffer } from '../lib/browser-shims/ensure-buffer';
@@ -35,7 +37,7 @@ import {
   type CodeInputModeCache,
   type CodeSourceDraft,
 } from '../lib/code-input-draft';
-import { applyAutoLayoutToFlow } from '../lib/graph';
+import { applyAutoLayoutToFlow, insertNodeIntoFlow, type PendingNodeSource } from '../lib/graph';
 import {
   canRedo,
   canUndo,
@@ -48,12 +50,46 @@ import {
   buildNodePalette,
   createNodeFromPaletteItem,
   generateUniqueNodeId,
+  isTriggerPaletteItem,
+  resolvePickerItems,
 } from '../lib/palette';
 import {
-  captureNodeObservationIdentity,
+  canPinFromSource,
+  computeDefinitionSignature,
+  derivePersistedPinState,
+  dryRunMatchesDraft as matchesDryRunDraft,
+  historicalRunMatchesDraft as matchesHistoricalRun,
+  isDryRunStale,
+  needsSaveBeforeDryRun,
+  invalidatePersistedSync,
+  pinRefusalMessage,
+  planDryRun,
+  planStepTest,
+  resolvePinnedIdentities,
+  resolveSelectedStep,
+  resolveWorkspaceShortcut,
+  shouldHandleWorkspaceShortcut,
+  shouldHighlightRunPath,
+  shouldSyncPinsBeforeDryRun,
+  withPersistedPins,
+  type PinIdentityLedger,
+  type PinSource,
+  type StepTestPlan,
+} from '../lib/test-path';
+import {
+  adoptPersistedPinState,
+  adoptSavedPinState,
+  applyPinSyncWrites,
+  commitLocalPin,
+  findStaleHttpPinIds,
+  listOrphanPinIds,
+  pruneOrphanPins,
+  readServerPinStore,
+  reconcileServerPins,
+} from '../lib/pin-sync';
+import {
   filterCompatibleRecordedSteps,
   mergeLocalObservedSchemas,
-  nodeIdentityMatches,
   pruneSuppressedFlowPins,
 } from '../lib/upstream-schema';
 import type {
@@ -75,10 +111,9 @@ import {
   type FlowsPageHeaderOverride,
 } from './FlowsAppFrame';
 import { GitOpsPanel } from './GitOpsPanel';
-import { FlowCanvas } from './FlowCanvas';
+import { FlowCanvas, useHostColorMode } from './FlowCanvas';
 import { NodeInspector } from './NodeInspector';
 import { NodePalette } from './NodePalette';
-import { QuickAddPaletteModal } from './QuickAddPaletteModal';
 import { RunInspector } from './RunInspector';
 
 ensureBrowserBuffer();
@@ -220,24 +255,28 @@ export function FlowsStudioWorkspace({
   const [selectedNodeId, setSelectedNodeId] = useState<string>(initialQuery?.node ?? '');
   const [selectedRunId, setSelectedRunId] = useState<string>(initialQuery?.run ?? '');
   const [dryRun, setDryRun] = useState<StudioRun | null>(null);
+  const [dryRunDefinitionSig, setDryRunDefinitionSig] = useState<string | undefined>(undefined);
+  const [dryRunStepSelection, setDryRunStepSelection] = useState<{ run: StudioRun; index: number } | null>(null);
+  const [focusNodeRequest, setFocusNodeRequest] = useState<{ id: string; seq: number } | null>(null);
+  const handleFocusNodeHandled = useCallback((seq: number) => {
+    setFocusNodeRequest(prev => (prev && prev.seq === seq ? null : prev));
+  }, []);
   const [revealCount, setRevealCount] = useState(0);
   const [runSteps, setRunSteps] = useState<StudioRunStep[]>([]);
   const [runStepsSource, setRunStepsSource] = useState<'recorded' | 'simulated'>('recorded');
   const [runStepsVersionId, setRunStepsVersionId] = useState<string | undefined>(undefined);
   const [baselineFlow, setBaselineFlow] = useState<StudioFlow>(initialFlow);
-  const pinnedNodeIdentityRef = useRef<Map<string, ReturnType<typeof captureNodeObservationIdentity>>>(
-    new Map(
-      initialFlow.nodes
-        .filter(n => n.type === 'http_request' && Object.hasOwn(initialFlow.pinData ?? {}, n.id))
-        .map(n => [n.id, captureNodeObservationIdentity(n)]),
-    ),
+  const pinIdentityLedgerRef = useRef<PinIdentityLedger>(
+    derivePersistedPinState(initialFlow, undefined, dataSource.getLoadedVersionPinData?.(initialFlow.slug)).ledger,
   );
   const [currentFlowVersionId, setCurrentFlowVersionId] = useState<string | undefined>(() =>
     dataSource.getLoadedVersionId?.(initialFlow.slug),
   );
   const [runRefreshToken, setRunRefreshToken] = useState(0);
-  const [paletteOpen, setPaletteOpen] = useState(true);
-  const [quickAddOpen, setQuickAddOpen] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerFocusToken, setPickerFocusToken] = useState(0);
+  const [pendingSource, setPendingSource] = useState<PendingNodeSource | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [copilotOpen, setCopilotOpen] = useState(false);
   const [manifests, setManifests] = useState<ExtensionManifest[] | undefined>(undefined);
   const [flowMeta, setFlowMeta] = useState<{
@@ -276,6 +315,7 @@ export function FlowsStudioWorkspace({
   const [jsonDirty, setJsonDirty] = useState(false);
 
   const frame = useFlowsFrame();
+  const hostColorMode = useHostColorMode(!frame, rootRef);
   const canEditFlow =
     !frame?.consoleConfigured ||
     frame.orgRole === 'owner' ||
@@ -289,24 +329,55 @@ export function FlowsStudioWorkspace({
   latestFlowRef.current = flow;
   const jsonDirtyRef = useRef(jsonDirty);
   jsonDirtyRef.current = jsonDirty;
-  const pinQueueByNodeRef = useRef(new Map<string, Promise<void>>());
-  const serverPinsRef = useRef<Record<string, unknown>>(structuredClone(initialFlow.pinData ?? {}));
+  const serverPinsRef = useRef<Record<string, unknown> | null>(structuredClone(initialFlow.pinData ?? {}));
+  const persistedDefinitionSigRef = useRef<string | null>(computeDefinitionSignature(initialFlow));
+  const persistedVersionIdRef = useRef<string | null | undefined>(dataSource.getLoadedVersionId?.(initialFlow.slug));
+  const currentFlowVersionIdRef = useRef(currentFlowVersionId);
+  currentFlowVersionIdRef.current = currentFlowVersionId;
+  const syncCurrentFlowVersionId = useCallback((versionId: string | undefined) => {
+    persistedVersionIdRef.current = versionId;
+    setCurrentFlowVersionId(versionId);
+  }, []);
+  const adoptPersistedFlow = useCallback((next: StudioFlow, options: { pinsAuthoritative: boolean }) => {
+    persistedDefinitionSigRef.current = computeDefinitionSignature(next);
+    const adopted = adoptPersistedPinState(
+      next,
+      serverPinsRef.current,
+      { ...options, embeddedPins: dataSource.getLoadedVersionPinData?.(next.slug) },
+      pinIdentityLedgerRef.current,
+    );
+    serverPinsRef.current = adopted.serverPins;
+    pinIdentityLedgerRef.current = adopted.ledger;
+    setBaselineFlow(adopted.baselineFlow);
+  }, [dataSource]);
+  const adoptSavedPins = useCallback((saved: StudioFlow) => {
+    const adopted = adoptSavedPinState(
+      saved,
+      { serverPins: serverPinsRef.current, ledger: pinIdentityLedgerRef.current },
+      typeof dataSource.setPinData === 'function',
+    );
+    serverPinsRef.current = adopted.serverPins;
+    pinIdentityLedgerRef.current = adopted.ledger;
+  }, [dataSource]);
+  const syncBaselinePinsToServer = useCallback(() => {
+    if (serverPinsRef.current === null) return;
+    const persisted = structuredClone(serverPinsRef.current);
+    setBaselineFlow(prev => withPersistedPins(prev, persisted));
+  }, []);
 
   useEffect(() => {
     latestFlowRef.current = initialFlow;
-    serverPinsRef.current = structuredClone(initialFlow.pinData ?? {});
-    pinnedNodeIdentityRef.current = new Map(
-      initialFlow.nodes
-        .filter(n => n.type === 'http_request' && Object.hasOwn(initialFlow.pinData ?? {}, n.id))
-        .map(n => [n.id, captureNodeObservationIdentity(n)]),
-    );
+    persistedDefinitionSigRef.current = computeDefinitionSignature(initialFlow);
+    const persistedPins = derivePersistedPinState(initialFlow, undefined, dataSource.getLoadedVersionPinData?.(initialFlow.slug));
+    serverPinsRef.current = persistedPins.serverPins;
+    pinIdentityLedgerRef.current = persistedPins.ledger;
     flowRevision.current += 1;
     setDryRun(null);
     setRunSteps([]);
     setRunStepsSource('recorded');
     setRunStepsVersionId(undefined);
     setBaselineFlow(initialFlow);
-    setCurrentFlowVersionId(dataSource.getLoadedVersionId?.(initialFlow.slug));
+    syncCurrentFlowVersionId(dataSource.getLoadedVersionId?.(initialFlow.slug));
     setHistory(createHistory(initialFlow));
     setJsonDraft(JSON.stringify(initialFlow, null, 2));
     setJsonDirty(false);
@@ -396,7 +467,7 @@ export function FlowsStudioWorkspace({
     let active = true;
     const cached = dataSource.getLoadedVersionId?.(flow.slug);
     if (cached) {
-      setCurrentFlowVersionId(cached);
+      syncCurrentFlowVersionId(cached);
       return;
     }
     if (!dataSource.listVersions) return;
@@ -405,13 +476,13 @@ export function FlowsStudioWorkspace({
       .then(versions => {
         if (!active) return;
         const activeVer = versions.find(v => v.published) ?? versions[0];
-        if (activeVer?.id) setCurrentFlowVersionId(activeVer.id);
+        if (activeVer?.id) syncCurrentFlowVersionId(activeVer.id);
       })
       .catch(() => {});
     return () => {
       active = false;
     };
-  }, [dataSource, flow.slug, runRefreshToken]);
+  }, [dataSource, flow.slug, runRefreshToken, syncCurrentFlowVersionId]);
 
   const recordedRunSteps = useMemo(
     () =>
@@ -430,6 +501,7 @@ export function FlowsStudioWorkspace({
     () =>
       mergeLocalObservedSchemas(flow, recordedRunSteps, serverObservedSchemas, {
         baselineFlow,
+        pinnedIdentities: resolvePinnedIdentities(pinIdentityLedgerRef.current, flow),
         runFlowVersionId: runStepsVersionId,
         currentFlowVersionId,
       }),
@@ -478,11 +550,33 @@ export function FlowsStudioWorkspace({
     }
   }, [flow]);
 
-  const commitFlow = useCallback((next: StudioFlow, options?: { preserveJsonDraft?: boolean }) => {
+  const baselineSha256 = useMemo(() => {
+    try {
+      return sha256Hex(canonicalizeJson(baselineFlow));
+    } catch {
+      return 'invalid-json';
+    }
+  }, [baselineFlow]);
+  const draftDirty = jsonDirty || contentSha256 !== baselineSha256;
+  const definitionSignature = useMemo(() => computeDefinitionSignature(flow), [flow]);
+  const dryRunMatchesDraft = Boolean(dryRun) && matchesDryRunDraft(dryRunDefinitionSig, definitionSignature);
+  const baselineDefinitionSignature = useMemo(() => computeDefinitionSignature(baselineFlow), [baselineFlow]);
+  const historicalRunMatchesDraft = matchesHistoricalRun({
+    dirty: jsonDirty || definitionSignature !== baselineDefinitionSignature,
+    runStepsSource,
+    runVersionId: runStepsVersionId,
+    currentVersionId: currentFlowVersionId,
+  });
+  const pinCompatibilityRef = useRef({ dryRunMatchesDraft, historicalRunMatchesDraft });
+  pinCompatibilityRef.current = { dryRunMatchesDraft, historicalRunMatchesDraft };
+  const draftDirtyRef = useRef(draftDirty);
+  draftDirtyRef.current = draftDirty;
+
+  const commitFlow = useCallback((candidate: StudioFlow, options?: { preserveJsonDraft?: boolean }) => {
+    const next = pruneOrphanPins(candidate);
     latestFlowRef.current = next;
     flowRevision.current += 1;
     setHistory(prev => pushHistory(prev, next));
-    setDryRun(null);
     if (!(options?.preserveJsonDraft && jsonDirtyRef.current)) {
       setJsonDirty(false);
     }
@@ -493,64 +587,10 @@ export function FlowsStudioWorkspace({
     setFilterDrafts(prev => pruneRecordByNodeIds(prev, [next.trigger, ...next.nodes]));
   }, []);
 
-  const enqueueServerPinWrite = useCallback(
-    (slug: string, nodeId: string, payload: unknown | null): Promise<void> => {
-      if (!dataSource.setPinData) return Promise.resolve();
-      if (['__proto__', 'constructor', 'prototype'].includes(nodeId)) return Promise.resolve();
-      const saveKey = `${slug}:${nodeId}`;
-      const snapshot = payload === null ? null : structuredClone(payload);
-      const previous = pinQueueByNodeRef.current.get(saveKey) ?? Promise.resolve();
-      const queued = previous
-        .catch(() => {})
-        .then(async () => {
-          if (!mountedRef.current || latestFlowRef.current.slug !== slug) return;
-          await dataSource.setPinData?.(slug, nodeId, snapshot);
-          if (!mountedRef.current || latestFlowRef.current.slug !== slug) return;
-          if (snapshot === null) {
-            delete serverPinsRef.current[nodeId];
-          } else {
-            Object.defineProperty(serverPinsRef.current, nodeId, {
-              value: structuredClone(snapshot),
-              enumerable: true,
-              writable: true,
-              configurable: true,
-            });
-          }
-        });
-      pinQueueByNodeRef.current.set(saveKey, queued);
-      return queued.finally(() => {
-        if (pinQueueByNodeRef.current.get(saveKey) === queued) {
-          pinQueueByNodeRef.current.delete(saveKey);
-        }
-      });
-    },
-    [dataSource],
-  );
-
-  const awaitPendingPinWrites = useCallback(async (): Promise<void> => {
-    while (pinQueueByNodeRef.current.size > 0) {
-      const pending = [...pinQueueByNodeRef.current.values()];
-      await Promise.allSettled(pending);
-    }
-  }, []);
-
   const pruneStaleHttpPins = useCallback(
     (candidate: StudioFlow): { flow: StudioFlow; prunedIds: string[] } => {
-      if (!candidate.pinData) return { flow: candidate, prunedIds: [] };
-      const prunedIds: string[] = [];
-      for (const node of candidate.nodes) {
-        if (node.type !== 'http_request' || !Object.hasOwn(candidate.pinData, node.id)) continue;
-        const recordedMeta = pinnedNodeIdentityRef.current.get(node.id);
-        const baselineNode = baselineFlow.nodes.find(entry => entry.id === node.id);
-        const refMeta = recordedMeta ?? (baselineNode ? captureNodeObservationIdentity(baselineNode) : undefined);
-        if (refMeta && !nodeIdentityMatches(node, refMeta)) {
-          prunedIds.push(node.id);
-        }
-      }
+      const prunedIds = findStaleHttpPinIds(candidate, resolvePinnedIdentities(pinIdentityLedgerRef.current, candidate), baselineFlow);
       if (prunedIds.length === 0) return { flow: candidate, prunedIds };
-      for (const id of prunedIds) {
-        pinnedNodeIdentityRef.current.delete(id);
-      }
       return { flow: pruneSuppressedFlowPins(candidate, prunedIds), prunedIds };
     },
     [baselineFlow],
@@ -561,10 +601,11 @@ export function FlowsStudioWorkspace({
       const { flow: afterLocalPrune, prunedIds } = pruneStaleHttpPins(candidate);
       const merged = mergeLocalObservedSchemas(afterLocalPrune, recordedRunSteps, serverObservedSchemas, {
         baselineFlow,
+        pinnedIdentities: resolvePinnedIdentities(pinIdentityLedgerRef.current, afterLocalPrune),
         runFlowVersionId: runStepsVersionId,
         currentFlowVersionId,
       });
-      const suppressed = [...new Set([...prunedIds, ...(merged.suppressedPinNodeIds ?? [])])];
+      const suppressed = [...new Set([...prunedIds, ...(merged.suppressedPinNodeIds ?? []), ...listOrphanPinIds(afterLocalPrune)])];
       return {
         flow: pruneSuppressedFlowPins(afterLocalPrune, suppressed),
         suppressedNodeIds: new Set(suppressed),
@@ -573,52 +614,52 @@ export function FlowsStudioWorkspace({
     [baselineFlow, currentFlowVersionId, pruneStaleHttpPins, recordedRunSteps, runStepsVersionId, serverObservedSchemas],
   );
 
+  const ensureServerPinsKnown = useCallback(
+    async (slug: string): Promise<void> => {
+      if (typeof dataSource.setPinData !== 'function' || serverPinsRef.current !== null) return;
+      const refreshed = await readServerPinStore(dataSource, slug);
+      if (mountedRef.current && latestFlowRef.current.slug === slug && serverPinsRef.current === null) {
+        serverPinsRef.current = refreshed;
+      }
+    },
+    [dataSource],
+  );
+
   const syncPinsToServer = useCallback(
     async (targetFlow: StudioFlow, suppressedNodeIds?: ReadonlySet<string>): Promise<void> => {
-      if (!dataSource.setPinData) return;
-      await awaitPendingPinWrites();
-      const latest = latestFlowRef.current;
-      if (!mountedRef.current || latest.slug !== targetFlow.slug) return;
-      const rawLatestPins = latest.pinData ?? {};
-      const latestPins: Record<string, unknown> = {};
-      for (const [nodeId, value] of Object.entries(rawLatestPins)) {
-        if (suppressedNodeIds?.has(nodeId)) continue;
-        latestPins[nodeId] = value;
-      }
-      const savedNodeIds = new Set([targetFlow.trigger.id, ...targetFlow.nodes.map(node => node.id)]);
-      const serverPins = serverPinsRef.current;
-      const allKeys = new Set([...Object.keys(serverPins), ...Object.keys(latestPins)]);
-      const tasks: Promise<void>[] = [];
-      for (const nodeId of allKeys) {
-        const hasLatest = Object.hasOwn(latestPins, nodeId);
-        const hasServer = Object.hasOwn(serverPins, nodeId);
-        if (!hasLatest && hasServer) {
-          tasks.push(enqueueServerPinWrite(targetFlow.slug, nodeId, null));
-        } else if (hasLatest && savedNodeIds.has(nodeId)) {
-          let changed = !hasServer;
-          if (!changed) {
-            try {
-              changed = canonicalizeJson(latestPins[nodeId]) !== canonicalizeJson(serverPins[nodeId]);
-            } catch {
-              changed = true;
-            }
-          }
-          if (changed && scanRawSecrets(latestPins[nodeId]).length === 0) {
-            tasks.push(enqueueServerPinWrite(targetFlow.slug, nodeId, latestPins[nodeId]));
-          }
-        }
-      }
-      if (tasks.length > 0) {
-        await Promise.all(tasks);
-        if (!mountedRef.current || latestFlowRef.current.slug !== targetFlow.slug) return;
+      const setPinData = dataSource.setPinData;
+      if (typeof setPinData !== 'function') return;
+      const isActive = () => mountedRef.current && latestFlowRef.current.slug === targetFlow.slug;
+      if (!isActive()) return;
+      const reconciled = await reconcileServerPins({
+        serverPins: serverPinsRef.current,
+        refreshServerPins: () => readServerPinStore(dataSource, targetFlow.slug),
+        readLatestPins: () => targetFlow.pinData,
+        savedNodeIds: new Set([targetFlow.trigger.id, ...targetFlow.nodes.map(node => node.id)]),
+        suppressedNodeIds,
+      });
+      if (!isActive()) return;
+      if (reconciled.refreshed) serverPinsRef.current = reconciled.serverPins;
+      const serverPins = serverPinsRef.current ?? reconciled.serverPins;
+      const applied = await applyPinSyncWrites({
+        slug: targetFlow.slug,
+        writes: reconciled.writes,
+        setPinData,
+        serverPins,
+        isActive,
+        markServerPinsUnknown: () => {
+          serverPinsRef.current = null;
+        },
+      });
+      if (applied > 0 && isActive()) {
+        syncBaselinePinsToServer();
         observedRequestSeqRef.current += 1;
         setServerObservedSchemas(null);
-        setDryRun(null);
         setRunSteps(prev => prev.filter(step => !step.usedPinData && !step.skippedWrite && step.status !== 'skipped'));
         setObservedRefreshToken(value => value + 1);
       }
     },
-    [awaitPendingPinWrites, dataSource, enqueueServerPinWrite],
+    [dataSource, syncBaselinePinsToServer],
   );
 
   const handleUndo = useCallback(() => {
@@ -627,7 +668,6 @@ export function FlowsStudioWorkspace({
     latestFlowRef.current = next.present;
     flowRevision.current += 1;
     setHistory(next);
-    setDryRun(null);
     setJsonDirty(false);
     setCodeDrafts(prev => pruneRecordByNodeIds(prev, next.present.nodes));
     setCodeInputDrafts(prev => pruneRecordByNodeIds(prev, next.present.nodes));
@@ -641,7 +681,6 @@ export function FlowsStudioWorkspace({
     latestFlowRef.current = next.present;
     flowRevision.current += 1;
     setHistory(next);
-    setDryRun(null);
     setJsonDirty(false);
     setCodeDrafts(prev => pruneRecordByNodeIds(prev, next.present.nodes));
     setCodeInputDrafts(prev => pruneRecordByNodeIds(prev, next.present.nodes));
@@ -652,36 +691,41 @@ export function FlowsStudioWorkspace({
   useEffect(() => {
     if (!editable) return;
     function onKeyDown(event: KeyboardEvent) {
-      if (!rootRef.current?.contains(event.target as Node)) return;
+      const shortcut = resolveWorkspaceShortcut(event);
+      if (!shortcut) return;
       const target = event.target as HTMLElement | null;
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+      const allowed = shouldHandleWorkspaceShortcut(shortcut, {
+        isBody: target === document.body,
+        insideWorkspace: Boolean(target && rootRef.current?.contains(target)),
+        editable: Boolean(
+          target &&
+            (target.tagName === 'INPUT' ||
+              target.tagName === 'TEXTAREA' ||
+              target.tagName === 'SELECT' ||
+              target.isContentEditable),
+        ),
+      });
+      if (!allowed) return;
+      if (shortcut === 'picker') {
+        if (tabRef.current !== 'editor') return;
         event.preventDefault();
-        setQuickAddOpen(open => !open);
+        togglePickerRef.current();
         return;
       }
-      if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'z') {
-        event.preventDefault();
-        if (event.shiftKey) handleRedo();
-        else handleUndo();
-      } else if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'y') {
-        event.preventDefault();
-        handleRedo();
-      }
+      event.preventDefault();
+      if (shortcut === 'redo') handleRedo();
+      else handleUndo();
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [editable, handleUndo, handleRedo]);
 
   function updateTab(nextTab: StudioTab) {
+    if (nextTab !== 'editor') {
+      setPickerOpen(false);
+      setPendingSource(null);
+      setSettingsOpen(false);
+    }
     setTab(nextTab);
     onQueryChange?.({ tab: nextTab });
   }
@@ -707,9 +751,36 @@ export function FlowsStudioWorkspace({
     [onQueryChange],
   );
 
-  function addPaletteItem(item: PaletteItem) {
+  const closePicker = useCallback(() => {
+    setPickerOpen(false);
+    setPendingSource(null);
+  }, []);
+
+  const openPicker = useCallback(
+    (options: { source?: PendingNodeSource } = {}) => {
+      setPendingSource(options.source ?? null);
+      setPickerOpen(true);
+      setCopilotOpen(false);
+      setPickerFocusToken(token => token + 1);
+    },
+    [],
+  );
+
+  const tabRef = useRef(tab);
+  tabRef.current = tab;
+  const togglePickerRef = useRef<() => void>(() => {});
+  togglePickerRef.current = () => {
+    if (pickerOpen) closePicker();
+    else openPicker();
+  };
+
+  function addPaletteItem(item: PaletteItem, position?: { x: number; y: number }) {
     if (!editable) return;
-    if (item.category === 'Triggers') {
+    const source = pendingSource ?? undefined;
+    if (source && isTriggerPaletteItem(item)) return;
+    closePicker();
+    setSettingsOpen(false);
+    if (isTriggerPaletteItem(item)) {
       const nextTrigger = replaceTriggerType(flow.trigger, item);
       commitFlow(applyTriggerUpdate(flow, nextTrigger));
       updateSelectedNode(nextTrigger.id);
@@ -721,18 +792,37 @@ export function FlowsStudioWorkspace({
     const baseName = item.toolName ?? item.type;
     const nextId = generateUniqueNodeId(baseName, existingIds);
     const created = createNodeFromPaletteItem(item, nextId);
-    const nextFlow: StudioFlow = {
-      ...flow,
-      nodes: [...flow.nodes, created],
-    };
-    commitFlow(nextFlow);
+    const inserted = insertNodeIntoFlow(flow, created, {
+      ...(source ? { source } : {}),
+      ...(position ? { position } : {}),
+    });
+    commitFlow(inserted.flow);
     updateSelectedNode(created.id);
-    setStatusMessage(`Added ${item.title} (${created.id}).`);
+    setFocusNodeRequest(previous => ({ id: created.id, seq: (previous?.seq ?? 0) + 1 }));
+    setStatusMessage(
+      inserted.connected && source
+        ? `Added ${item.title} (${created.id}) after ${source.nodeId}.`
+        : `Added ${item.title} (${created.id}).`,
+    );
   }
 
-  function addDropItem(itemId: string) {
+  function addDropItem(itemId: string, position?: { x: number; y: number }) {
     const item = palette.find(entry => entry.id === itemId);
-    if (item) addPaletteItem(item);
+    if (item) addPaletteItem(item, position);
+  }
+
+  function handleCanvasSelect(nodeId: string) {
+    closePicker();
+    setSettingsOpen(false);
+    setDryRunStepSelection(null);
+    updateSelectedNode(nodeId);
+  }
+
+  function handleDryRunStepSelect(nodeId: string, index: number) {
+    closePicker();
+    setSettingsOpen(false);
+    setDryRunStepSelection(dryRun ? { run: dryRun, index } : null);
+    updateSelectedNode(nodeId);
   }
 
   function handleAutoLayout() {
@@ -765,10 +855,14 @@ export function FlowsStudioWorkspace({
     const firstNodeId = [...validation.findingsByNode.keys()][0];
     if (firstNodeId) {
       updateTab('editor');
+      closePicker();
+      setSettingsOpen(false);
       updateSelectedNode(firstNodeId);
     } else if (validation.globalFindings.length > 0) {
       updateTab('editor');
       updateSelectedNode('');
+      closePicker();
+      setSettingsOpen(true);
     }
   }
 
@@ -787,17 +881,19 @@ export function FlowsStudioWorkspace({
     setErrorMessage('');
     setStatusMessage('');
     try {
-      await awaitPendingPinWrites();
+      await ensureServerPinsKnown(initiatingSlug);
       if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
       const revision = flowRevision.current;
       const { flow: flowToSave, suppressedNodeIds } = sanitizeFlowPinsForPersistence(latestFlowRef.current);
       const saved = await dataSource.saveDraft(flowToSave);
-      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
-      await syncPinsToServer(flowToSave, suppressedNodeIds);
+      persistedDefinitionSigRef.current = computeDefinitionSignature(saved);
       if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
       const cleanSaved = pruneSuppressedFlowPins(saved, [...suppressedNodeIds]);
+      adoptSavedPins(cleanSaved);
       setBaselineFlow(cleanSaved);
-      setCurrentFlowVersionId(dataSource.getLoadedVersionId?.(cleanSaved.slug));
+      syncCurrentFlowVersionId(dataSource.getLoadedVersionId?.(cleanSaved.slug));
+      await syncPinsToServer(flowToSave, suppressedNodeIds);
+      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
       if (revision === flowRevision.current) {
         latestFlowRef.current = cleanSaved;
         setHistory(prev => ({ ...prev, present: cleanSaved }));
@@ -832,21 +928,24 @@ export function FlowsStudioWorkspace({
     setErrorMessage('');
     setStatusMessage('');
     try {
-      await awaitPendingPinWrites();
+      await ensureServerPinsKnown(initiatingSlug);
       if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
       const revision = flowRevision.current;
       const { flow: flowToPublish, suppressedNodeIds } = sanitizeFlowPinsForPersistence(latestFlowRef.current);
       const savedResult = dataSource.saveDraftWithVersion
         ? await dataSource.saveDraftWithVersion(flowToPublish)
         : { flow: await dataSource.saveDraft(flowToPublish), versionId: dataSource.getLoadedVersionId?.(flowToPublish.slug) };
+      persistedDefinitionSigRef.current = computeDefinitionSignature(savedResult.flow);
       if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
+      const cleanPublished = pruneSuppressedFlowPins(savedResult.flow, [...suppressedNodeIds]);
+      adoptSavedPins(cleanPublished);
+      setBaselineFlow(cleanPublished);
+      syncCurrentFlowVersionId(savedResult.versionId ?? dataSource.getLoadedVersionId?.(flowToPublish.slug));
       await syncPinsToServer(flowToPublish, suppressedNodeIds);
       if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
       await dataSource.publishFlow(flowToPublish.slug, savedResult.versionId);
       if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
-      const cleanPublished = pruneSuppressedFlowPins(savedResult.flow, [...suppressedNodeIds]);
-      setBaselineFlow(cleanPublished);
-      setCurrentFlowVersionId(savedResult.versionId ?? dataSource.getLoadedVersionId?.(flowToPublish.slug));
+      syncCurrentFlowVersionId(savedResult.versionId ?? dataSource.getLoadedVersionId?.(flowToPublish.slug));
       setRunRefreshToken(value => value + 1);
       setStatusMessage(
         revision === flowRevision.current
@@ -871,174 +970,48 @@ export function FlowsStudioWorkspace({
   const handleCommitPinData = useCallback(
     async (nodeId: string, payload: unknown | null) => {
       if (!editable) return;
-      if (['__proto__', 'constructor', 'prototype'].includes(nodeId)) {
-        throw new Error('Reserved node ID');
-      }
-      const startFlow = latestFlowRef.current;
-      const startSlug = startFlow.slug;
-      if (nodeId !== startFlow.trigger.id && !startFlow.nodes.some(node => node.id === nodeId)) {
-        throw new Error(`Node ${nodeId} is not part of this flow.`);
-      }
-      if (payload !== null && scanRawSecrets(payload).length > 0) {
-        setErrorMessage('Raw secrets are forbidden in fixture data.');
-        throw new Error('Raw secrets are forbidden in fixture data.');
-      }
-      const saveKey = `${startSlug}:${nodeId}`;
-      const snapshotPayload = payload === null ? null : structuredClone(payload);
-      const startNode = latestFlowRef.current.nodes.find(node => node.id === nodeId);
-      const capturedStartIdentity =
-        snapshotPayload !== null && startNode?.type === 'http_request'
-          ? captureNodeObservationIdentity(startNode)
-          : null;
-      const capturedTriggerShape =
-        snapshotPayload !== null && nodeId === startFlow.trigger.id
-          ? {
-              type: startFlow.trigger.type,
-              provider: typeof startFlow.trigger.provider === 'string' ? startFlow.trigger.provider : undefined,
-            }
-          : null;
-      const previous = pinQueueByNodeRef.current.get(saveKey) ?? Promise.resolve();
-      const queued = previous
-        .catch(() => {})
-        .then(async () => {
-          if (!mountedRef.current || latestFlowRef.current.slug !== startSlug) return;
-          await dataSource.setPinData?.(startSlug, nodeId, snapshotPayload);
-          const currentAfterWrite = latestFlowRef.current;
-          const nodeAfterWrite = currentAfterWrite.nodes.find(node => node.id === nodeId);
-          const identityDriftedDuringWrite =
-            mountedRef.current &&
-            capturedStartIdentity !== null &&
-            currentAfterWrite.slug === startSlug &&
-            (!nodeAfterWrite || !nodeIdentityMatches(nodeAfterWrite, capturedStartIdentity));
-          const triggerDriftedDuringWrite =
-            mountedRef.current &&
-            capturedTriggerShape !== null &&
-            currentAfterWrite.slug === startSlug &&
-            (currentAfterWrite.trigger.id !== nodeId ||
-              currentAfterWrite.trigger.type !== capturedTriggerShape.type ||
-              (typeof currentAfterWrite.trigger.provider === 'string'
-                ? currentAfterWrite.trigger.provider
-                : undefined) !== capturedTriggerShape.provider);
-          if (identityDriftedDuringWrite || triggerDriftedDuringWrite) {
-            let cleanedUp = true;
-            try {
-              await dataSource.setPinData?.(startSlug, nodeId, null);
-            } catch {
-              cleanedUp = false;
-            }
-            if (mountedRef.current && latestFlowRef.current.slug === startSlug) {
-              if (cleanedUp) {
-                delete serverPinsRef.current[nodeId];
-              } else {
-                Object.defineProperty(serverPinsRef.current, nodeId, {
-                  value: structuredClone(snapshotPayload),
-                  enumerable: true,
-                  writable: true,
-                  configurable: true,
-                });
-              }
-              pinnedNodeIdentityRef.current.delete(nodeId);
-              setServerObservedSchemas(null);
-              observedRequestSeqRef.current += 1;
-              setObservedRefreshToken(value => value + 1);
-              setStatusMessage(
-                triggerDriftedDuringWrite
-                  ? `Discarded stale fixture for ${nodeId} because the trigger changed while saving.`
-                  : `Discarded stale fixture for ${nodeId} because the HTTP node changed while saving.`,
-              );
-            }
-            return;
-          }
-          if (!mountedRef.current || latestFlowRef.current.slug !== startSlug) {
-            return;
-          }
-          if (snapshotPayload === null) {
-            delete serverPinsRef.current[nodeId];
-            pinnedNodeIdentityRef.current.delete(nodeId);
-            setServerObservedSchemas(null);
-          } else {
-            Object.defineProperty(serverPinsRef.current, nodeId, {
-              value: structuredClone(snapshotPayload),
-              enumerable: true,
-              writable: true,
-              configurable: true,
-            });
-            if (capturedStartIdentity !== null) {
-              pinnedNodeIdentityRef.current.set(nodeId, capturedStartIdentity);
-            }
-          }
-          observedRequestSeqRef.current += 1;
-          setRunSteps(prev => prev.filter(step => !step.usedPinData && !step.skippedWrite && step.status !== 'skipped'));
-          setObservedRefreshToken(value => value + 1);
-          const current = latestFlowRef.current;
-          const canApply =
-            current.slug === startSlug &&
-            (nodeId === current.trigger.id || current.nodes.some(node => node.id === nodeId));
-          if (!canApply) {
-            setStatusMessage(`Updated fixture for ${nodeId} on server, but local canvas changed before applying.`);
-            return;
-          }
-          const applyPinToFlow = (cur: StudioFlow): StudioFlow => {
-            const nextPinData: Record<string, unknown> = { ...(cur.pinData ?? {}) };
-            if (snapshotPayload === null) {
-              delete nextPinData[nodeId];
-            } else {
-              Object.defineProperty(nextPinData, nodeId, {
-                value: structuredClone(snapshotPayload),
-                enumerable: true,
-                writable: true,
-                configurable: true,
-              });
-            }
-            const nextFlow: StudioFlow = { ...cur };
-            if (Object.keys(nextPinData).length > 0) {
-              nextFlow.pinData = nextPinData;
-            } else {
-              delete nextFlow.pinData;
-            }
-            return nextFlow;
-          };
-          latestFlowRef.current = applyPinToFlow(current);
-          flowRevision.current += 1;
-          setHistory(prev => {
-            const cur = prev.present;
-            if (
-              cur.slug !== startSlug ||
-              (nodeId !== cur.trigger.id && !cur.nodes.some(node => node.id === nodeId))
-            ) {
-              return prev;
-            }
-            return pushHistory(prev, applyPinToFlow(cur));
-          });
-          setDryRun(null);
-          if (!jsonDirtyRef.current) setJsonDirty(false);
-          setErrorMessage('');
-          setStatusMessage(
-            snapshotPayload === null
-              ? `Cleared fixture for ${nodeId}.`
-              : `Pinned output for ${nodeId}.`,
-          );
-        });
-      pinQueueByNodeRef.current.set(saveKey, queued);
+      let nextFlow: StudioFlow;
       try {
-        await queued;
-      } finally {
-        if (pinQueueByNodeRef.current.get(saveKey) === queued) {
-          pinQueueByNodeRef.current.delete(saveKey);
-        }
+        nextFlow = commitLocalPin({ flow: latestFlowRef.current, nodeId, payload, ledger: pinIdentityLedgerRef.current });
+      } catch (reason) {
+        const message = reason instanceof Error ? reason.message : 'Unable to pin output';
+        setErrorMessage(message);
+        throw reason;
       }
+      latestFlowRef.current = nextFlow;
+      flowRevision.current += 1;
+      setHistory(prev => pushHistory(prev, nextFlow));
+      setErrorMessage('');
+      setStatusMessage(
+        payload === null
+          ? `Cleared fixture for ${nodeId}. Save the workflow to keep this change.`
+          : `Pinned output for ${nodeId}. Save the workflow to keep this fixture.`,
+      );
     },
-    [commitFlow, dataSource, editable],
+    [editable],
   );
 
   const handlePinStepOutput = useCallback(
-    async (nodeId: string, output: unknown) => {
+    async (nodeId: string, output: unknown, source: PinSource) => {
+      if (!canPinFromSource(source, pinCompatibilityRef.current)) {
+        const message = pinRefusalMessage(source);
+        setStatusMessage(message);
+        throw new Error(message);
+      }
       if (output === undefined || output === null) {
         throw new Error('Null or absent step outputs cannot be pinned as fixtures.');
       }
       await handleCommitPinData(nodeId, output);
     },
     [handleCommitPinData],
+  );
+  const pinDryRunStepOutput = useCallback(
+    (nodeId: string, output: unknown) => handlePinStepOutput(nodeId, output, 'dryRun'),
+    [handlePinStepOutput],
+  );
+  const pinHistoricalStepOutput = useCallback(
+    (nodeId: string, output: unknown) => handlePinStepOutput(nodeId, output, 'historicalRun'),
+    [handlePinStepOutput],
   );
 
   function handleApplyCopilotDraft(nextFlow: StudioFlow, summary: string, expectedFingerprint: string) {
@@ -1089,23 +1062,47 @@ export function FlowsStudioWorkspace({
     setErrorMessage('');
     setStatusMessage('');
     try {
-      await awaitPendingPinWrites();
-      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
       const revision = flowRevision.current;
       const { flow: flowForDryRun, suppressedNodeIds } = sanitizeFlowPinsForPersistence(latestFlowRef.current);
-      if (editable) {
+      const pinsNeedSync = shouldSyncPinsBeforeDryRun(flowForDryRun.pinData, serverPinsRef.current);
+      const definitionOutOfSyncWithServer =
+        needsSaveBeforeDryRun({
+          dirty: draftDirtyRef.current,
+          definitionSignature: computeDefinitionSignature(latestFlowRef.current),
+          persistedDefinitionSignature: persistedDefinitionSigRef.current,
+          versionId: currentFlowVersionIdRef.current,
+          persistedVersionId: persistedVersionIdRef.current,
+        }) ||
+        (pinsNeedSync && typeof dataSource.setPinData !== 'function');
+      const plan = planDryRun(definitionOutOfSyncWithServer, editable, pinsNeedSync);
+      if (plan === 'blocked-unsaved-view') {
+        setErrorMessage('Workflow has unsaved changes. Switch to Edit to save them, or discard them, before testing.');
+        return;
+      }
+      await ensureServerPinsKnown(initiatingSlug);
+      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
+      if (plan === 'save-then-simulate') {
         const savedForDryRun = await dataSource.saveDraft(flowForDryRun);
-        if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
-        await syncPinsToServer(flowForDryRun, suppressedNodeIds);
+        persistedDefinitionSigRef.current = computeDefinitionSignature(savedForDryRun);
         if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
         const cleanSavedForDryRun = pruneSuppressedFlowPins(savedForDryRun, [...suppressedNodeIds]);
+        adoptSavedPins(cleanSavedForDryRun);
         setBaselineFlow(cleanSavedForDryRun);
+        syncCurrentFlowVersionId(dataSource.getLoadedVersionId?.(cleanSavedForDryRun.slug));
         if (revision === flowRevision.current) {
           latestFlowRef.current = cleanSavedForDryRun;
           setHistory(prev => ({ ...prev, present: cleanSavedForDryRun }));
         }
+        await syncPinsToServer(flowForDryRun, suppressedNodeIds);
+      } else if (pinsNeedSync) {
+        await syncPinsToServer(flowForDryRun, suppressedNodeIds);
+        if (mountedRef.current && revision === flowRevision.current && suppressedNodeIds.size > 0) {
+          latestFlowRef.current = flowForDryRun;
+          setHistory(prev => ({ ...prev, present: flowForDryRun }));
+        }
       }
       if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
+      const simulatedDefinitionSignature = computeDefinitionSignature(latestFlowRef.current);
       const run = await dataSource.simulateFlow(flowForDryRun.slug);
       if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
       if (revision !== flowRevision.current) { setStatusMessage('Flow changed during the dry run. Run it again to see the current trace.'); return; }
@@ -1114,6 +1111,7 @@ export function FlowsStudioWorkspace({
       setRunRefreshToken(value => value + 1);
       setSelectedRunId(run.id);
       setDryRun(run);
+      setDryRunDefinitionSig(simulatedDefinitionSignature);
       setTab('editor');
       onQueryChange?.({ tab: 'editor', run: run.id });
       setStatusMessage(`Dry run ${run.id} finished (${run.status}).`);
@@ -1124,7 +1122,24 @@ export function FlowsStudioWorkspace({
     } finally {
       releaseMutationLock(lockToken);
     }
-  }, [acquireMutationLock, awaitPendingPinWrites, dataSource, editable, hasPendingInspectorErrors, jsonDirty, onQueryChange, releaseMutationLock, sanitizeFlowPinsForPersistence, syncPinsToServer]);
+  }, [acquireMutationLock, adoptSavedPins, dataSource, ensureServerPinsKnown, editable, hasPendingInspectorErrors, jsonDirty, onQueryChange, releaseMutationLock, sanitizeFlowPinsForPersistence, syncPinsToServer]);
+
+  const prepareStepTest = useCallback((): StepTestPlan => {
+    const current = latestFlowRef.current;
+    const { flow: sanitized } = sanitizeFlowPinsForPersistence(current);
+    return planStepTest({
+      editMode: editable,
+      dirty: needsSaveBeforeDryRun({
+        dirty: draftDirtyRef.current,
+        definitionSignature: computeDefinitionSignature(current),
+        persistedDefinitionSignature: persistedDefinitionSigRef.current,
+        versionId: currentFlowVersionIdRef.current,
+        persistedVersionId: persistedVersionIdRef.current,
+      }),
+      localPins: sanitized.pinData,
+      serverPins: serverPinsRef.current,
+    });
+  }, [editable, sanitizeFlowPinsForPersistence]);
 
   function handleApplyJson() {
     setErrorMessage('');
@@ -1290,7 +1305,25 @@ export function FlowsStudioWorkspace({
     (nextFlow: StudioFlow, summary: string, expectedFingerprint: string) => void
   >(() => {});
 
-  const showPalette = editable && tab !== 'json' && tab !== 'gitops' && paletteOpen;
+  const showPicker = editable && tab === 'editor' && pickerOpen;
+  const copilotAvailable = Boolean(dataSource.draftWithCopilot) && canEditFlow;
+  const showInlineCopilot = !frame && copilotOpen && canEditFlow;
+  const showSidePanel =
+    showInlineCopilot ||
+    Boolean(selectedNote) ||
+    Boolean(selectedNode) ||
+    tab === 'runs' ||
+    settingsOpen;
+  const pickerItems = useMemo(() => resolvePickerItems(palette, pendingSource !== null), [palette, pendingSource]);
+  const selectedDryRunStepIndex =
+    dryRun && dryRunStepSelection?.run === dryRun ? dryRunStepSelection.index : null;
+  const selectedDryRunStep = useMemo(
+    () => resolveSelectedStep(dryRun?.steps ?? [], selectedNodeId, selectedDryRunStepIndex),
+    [dryRun, selectedNodeId, selectedDryRunStepIndex],
+  );
+  const pendingSourceLabel = pendingSource
+    ? `After ${pendingSource.nodeId}${pendingSource.port === 'out' ? '' : ` · ${pendingSource.port}`}`
+    : undefined;
 
   const frameHeaderOverride = useMemo<FlowsPageHeaderOverride | null>(() => {
     if (!frame) return null;
@@ -1366,8 +1399,13 @@ export function FlowsStudioWorkspace({
   };
 
   return (
-    <section ref={rootRef} className="studio-workspace" aria-label={`Automation editor for ${flow.title}`}>
-      <header className="studio-toolbar">
+    <section
+      ref={rootRef}
+      className="studio-workspace"
+      data-ds-theme={frame ? undefined : 'archway'}
+      data-ds-mode={frame ? undefined : hostColorMode}
+      aria-label={`Automation editor for ${flow.title}`}>
+      <header className="studio-toolbar nokey">
         {frame ? (
           <div className="studio-status-strip" aria-label="Automation status">
             {flowMeta ? (
@@ -1436,18 +1474,6 @@ export function FlowsStudioWorkspace({
               <button
                 type="button"
                 className="studio-icon-button"
-                aria-label={paletteOpen ? 'Collapse node palette' : 'Expand node palette'}
-                onClick={() => setPaletteOpen(open => !open)}
-              >
-                {paletteOpen ? (
-                  <PanelLeftClose size={15} aria-hidden="true" />
-                ) : (
-                  <PanelLeftOpen size={15} aria-hidden="true" />
-                )}
-              </button>
-              <button
-                type="button"
-                className="studio-icon-button"
                 aria-label="Undo"
                 disabled={!canUndo(history)}
                 onClick={handleUndo}
@@ -1463,31 +1489,27 @@ export function FlowsStudioWorkspace({
               >
                 <Redo2 size={15} aria-hidden="true" />
               </button>
-              <button
-                type="button"
-                className="studio-button"
-                onClick={() => setQuickAddOpen(true)}
-              >
-                <Plus size={14} aria-hidden="true" />
-                <span>Quick add</span>
-              </button>
-              <button
-                type="button"
-                className="studio-button"
-                onClick={handleAutoLayout}
-              >
-                <LayoutGrid size={14} aria-hidden="true" />
-                <span>Auto-layout</span>
-              </button>
-              <button
-                type="button"
-                className="studio-button"
-                onClick={handleAddStickyNote}
-              >
-                <StickyNote size={14} aria-hidden="true" />
-                <span>Add note</span>
-              </button>
             </div>
+          )}
+
+          {tab === 'editor' && (
+            <button
+              type="button"
+              className="studio-button"
+              aria-pressed={settingsOpen && !selectedNode && !selectedNote}
+              onClick={() => {
+                if (settingsOpen && !selectedNode && !selectedNote) {
+                  setSettingsOpen(false);
+                  return;
+                }
+                closePicker();
+                updateSelectedNode('');
+                setSettingsOpen(true);
+              }}
+            >
+              <Settings2 size={14} aria-hidden="true" />
+              <span>Flow settings</span>
+            </button>
           )}
 
           <button
@@ -1594,16 +1616,16 @@ export function FlowsStudioWorkspace({
       </header>
 
       {extensionsUnavailable && (
-        <div className="studio-banner" role="status">
+        <div className="studio-banner nokey" role="status">
           Extensions are unavailable. Showing built-in extensions.
         </div>
       )}
 
-      {paletteWarnings.length > 0 && <div className="studio-banner" role="status">{paletteWarnings.join(' ')}</div>}
+      {paletteWarnings.length > 0 && <div className="studio-banner nokey" role="status">{paletteWarnings.join(' ')}</div>}
 
       {(statusMessage || errorMessage) && (
         <div
-          className={errorMessage ? 'studio-banner is-error' : 'studio-banner'}
+          className={errorMessage ? 'studio-banner is-error nokey' : 'studio-banner nokey'}
           role={errorMessage ? 'alert' : 'status'}
         >
           <span>{errorMessage || statusMessage}</span>
@@ -1620,11 +1642,9 @@ export function FlowsStudioWorkspace({
         </div>
       )}
 
-      <div className={`studio-workbench${showPalette ? ' has-palette' : ''}`}>
-        {showPalette && <NodePalette items={palette} onAdd={addPaletteItem} />}
-
-        <div className="studio-stage">
-          {tab === 'gitops' ? <GitOpsPanel flow={flow} editable={editable} canPublish={canPublishFlow} mutationBusy={Boolean(busyAction)} hasUnappliedDrafts={jsonDirty || hasPendingInspectorErrors} acquireMutationLock={() => acquireMutationLock('gitops')} releaseMutationLock={releaseMutationLock} dataSource={dataSource} onChange={commitFlow} getFlowRevision={() => flowRevision.current} onPublished={() => setRunRefreshToken(count => count + 1)} onReplaceFlow={(next, expectedRevision) => { setBaselineFlow(next); setCurrentFlowVersionId(dataSource.getLoadedVersionId?.(next.slug) ?? undefined); setObservedRefreshToken(count => count + 1); const hasLocalDrafts = jsonDirty || hasPendingInspectorErrors; if ((expectedRevision !== undefined && flowRevision.current !== expectedRevision) || hasLocalDrafts) { setStatusMessage('Applied draft; newer local edits were preserved.'); return; } latestFlowRef.current = next; flowRevision.current += 1; setHistory(createHistory(next)); setDryRun(null); setJsonDirty(false); setCodeDrafts({}); setCodeInputDrafts({}); setCodeInputModes({}); setFilterDrafts({}); setErrorMessage(''); }} /> : tab === 'json' ? (
+      <div className={`studio-workbench${showSidePanel && !showPicker ? ' has-side-panel' : ''}`}>
+        <div className={`studio-stage${showPicker ? ' has-drawer' : ''}`}>
+          {tab === 'gitops' ? <GitOpsPanel flow={flow} editable={editable} canPublish={canPublishFlow} mutationBusy={Boolean(busyAction)} hasUnappliedDrafts={jsonDirty || hasPendingInspectorErrors} acquireMutationLock={() => acquireMutationLock('gitops')} releaseMutationLock={releaseMutationLock} dataSource={dataSource} onChange={commitFlow} getFlowRevision={() => flowRevision.current} onPublished={() => setRunRefreshToken(count => count + 1)} onServerMutated={() => invalidatePersistedSync({ definitionSignature: persistedDefinitionSigRef, versionId: persistedVersionIdRef, serverPins: serverPinsRef })} onReplaceFlow={(next, expectedRevision, replaceOptions) => { adoptPersistedFlow(next, replaceOptions); syncCurrentFlowVersionId(dataSource.getLoadedVersionId?.(next.slug) ?? undefined); setObservedRefreshToken(count => count + 1); const hasLocalDrafts = jsonDirty || hasPendingInspectorErrors; if ((expectedRevision !== undefined && flowRevision.current !== expectedRevision) || hasLocalDrafts) { setStatusMessage('Applied draft; newer local edits were preserved.'); return; } latestFlowRef.current = next; flowRevision.current += 1; setHistory(createHistory(next)); setDryRun(null); setJsonDirty(false); setCodeDrafts({}); setCodeInputDrafts({}); setCodeInputModes({}); setFilterDrafts({}); setErrorMessage(''); }} /> : tab === 'json' ? (
             <div className="studio-json-pane">
               <div className="studio-json-bar">
                 <span className="studio-muted mono">SHA-256 {contentSha256}</span>
@@ -1661,23 +1681,129 @@ export function FlowsStudioWorkspace({
               steps={tab === 'runs' ? runSteps : dryRun ? (dryRun.steps ?? []).slice(0, revealCount) : []}
               palette={palette}
               onChange={commitFlow}
-              onSelect={updateSelectedNode}
+              onSelect={handleCanvasSelect}
               onDropItem={addDropItem}
+              onAddNext={tab === 'editor' ? (nodeId, port) => openPicker({ source: { nodeId, port } }) : undefined}
+              runStatus={tab === 'runs' ? undefined : dryRun?.status}
+              runErrorSummary={tab === 'runs' ? undefined : dryRun?.errorSummary}
+              highlightPath={shouldHighlightRunPath({
+                historical: tab === 'runs',
+                dirty: draftDirty,
+                runStepsSource,
+                runVersionId: runStepsVersionId,
+                currentVersionId: currentFlowVersionId,
+                dryRunMatchesDraft,
+              })}
+              focusNodeRequest={focusNodeRequest}
+              onFocusNodeHandled={handleFocusNodeHandled}
+              colorMode={hostColorMode}
+              interactiveDelete={tab === 'editor'}
+              overlay={
+                tab === 'editor' ? (
+                  <div className="studio-stage-cta nokey">
+                    <button
+                      type="button"
+                      className="studio-button studio-primary studio-test-cta"
+                      disabled={busyAction !== null}
+                      aria-busy={busyAction === 'simulate'}
+                      onClick={() => void handleDryRun()}
+                    >
+                      {busyAction === 'simulate' ? (
+                        <LoaderCircle size={15} className="studio-spin" aria-hidden="true" />
+                      ) : (
+                        <Play size={15} aria-hidden="true" />
+                      )}
+                      <span>{busyAction === 'simulate' ? 'Testing workflow…' : 'Test workflow'}</span>
+                    </button>
+                  </div>
+                ) : undefined
+              }
             />
-            {dryRun && tab === 'editor' && (
-              <DryRunDrawer
-                run={dryRun}
-                editable={editable}
-                onSelect={updateSelectedNode}
-                onProgress={setRevealCount}
-                onPinOutput={editable ? handlePinStepOutput : undefined}
+            {tab === 'editor' && editable && (
+              <div className="studio-tool-rail nokey" role="toolbar" aria-label="Canvas tools" aria-orientation="vertical">
+                <button
+                  type="button"
+                  className="studio-rail-button"
+                  aria-label="Add node"
+                  title="Add node (Cmd+K)"
+                  aria-pressed={pickerOpen && !pendingSource}
+                  onClick={() => (pickerOpen ? closePicker() : openPicker())}
+                >
+                  <Plus size={16} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="studio-rail-button"
+                  aria-label="Search nodes"
+                  title="Search nodes"
+                  onClick={() => openPicker()}
+                >
+                  <Search size={16} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="studio-rail-button"
+                  aria-label="Add note"
+                  title="Add note"
+                  onClick={handleAddStickyNote}
+                >
+                  <StickyNote size={16} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="studio-rail-button"
+                  aria-label="Auto-layout"
+                  title="Auto-layout"
+                  onClick={handleAutoLayout}
+                >
+                  <LayoutGrid size={16} aria-hidden="true" />
+                </button>
+                {copilotAvailable && (
+                  <button
+                    type="button"
+                    className="studio-rail-button"
+                    aria-label="AI Copilot"
+                    title="AI Copilot"
+                    aria-pressed={copilotOpen}
+                    onClick={() => {
+                      if (!copilotOpen) closePicker();
+                      setCopilotOpen(open => !open);
+                    }}
+                  >
+                    <Wand2 size={16} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            )}
+            {showPicker && (
+              <NodePalette
+                items={pickerItems}
+                onAdd={item => addPaletteItem(item)}
+                onClose={closePicker}
+                focusToken={pickerFocusToken}
+                contextLabel={pendingSourceLabel}
+                excludeTriggers={pendingSource !== null}
               />
+            )}
+            {dryRun && tab === 'editor' && (
+              <div className="studio-dryrun-dock">
+                <DryRunDrawer
+                  run={dryRun}
+                  editable={editable}
+                  selectedIndex={selectedDryRunStepIndex}
+                  onSelect={handleDryRunStepSelect}
+                  onProgress={setRevealCount}
+                  onPinOutput={editable && dryRunMatchesDraft ? pinDryRunStepOutput : undefined}
+                />
+              </div>
             )}
             </>
           )}
         </div>
 
-        {!frame && copilotOpen && canEditFlow ? (
+        {showSidePanel && (<>
+
+        {showInlineCopilot ? (
           <CopilotPanel
             flow={flow}
             flowFingerprint={contentSha256}
@@ -1707,14 +1833,19 @@ export function FlowsStudioWorkspace({
             }}
             onRunDrySimulation={() => void handleDryRun()}
             simulationDisabled={Boolean(busyAction)}
-            onPinOutput={editable ? handlePinStepOutput : undefined}
+            onPinOutput={editable && historicalRunMatchesDraft ? pinHistoricalStepOutput : undefined}
             actionLedgerUrl={actionLedgerUrl}
           />
         ) : selectedNote ? (
-          <aside className="studio-inspector studio-panel" aria-label="Sticky note settings">
+          <aside className="studio-inspector studio-panel nokey" aria-label="Sticky note settings" hidden={showPicker}>
             <div className="studio-panel-header">
               <h2>Sticky note</h2>
-              <span className="studio-code-tag mono">{selectedNote.id}</span>
+              <div className="studio-panel-header-end">
+                <span className="studio-code-tag mono">{selectedNote.id}</span>
+                <button type="button" className="studio-icon-button" aria-label="Close inspector" onClick={() => updateSelectedNode('')}>
+                  <X size={15} aria-hidden="true" />
+                </button>
+              </div>
             </div>
             <div className="studio-inspector-section">
               <label className="studio-field">
@@ -1741,6 +1872,7 @@ export function FlowsStudioWorkspace({
           </aside>
         ) : selectedNode ? (
           <NodeInspector
+            hidden={showPicker}
             flow={flow}
             dataSource={dataSource}
             manifests={manifests ?? []}
@@ -1784,14 +1916,31 @@ export function FlowsStudioWorkspace({
               setFilterDrafts(updater);
             }}
             onCommitPin={editable ? handleCommitPinData : undefined}
+            prepareStepTest={prepareStepTest}
             onChange={handleUpdateNode}
             onDelete={!isSelectedTrigger ? handleDeleteSelectedNode : undefined}
+            onClose={() => updateSelectedNode('')}
+            testSteps={dryRunMatchesDraft ? (dryRun?.steps ?? []) : []}
+            testStep={dryRunMatchesDraft ? selectedDryRunStep : undefined}
+            testRunActive={dryRunMatchesDraft}
+            testRunStale={isDryRunStale(Boolean(dryRun), dryRunMatchesDraft)}
+            testRunStatus={dryRun?.status}
+            testRunId={dryRun?.id}
+            testRunErrorSummary={dryRun?.errorSummary}
+            testBusy={busyAction === 'simulate'}
+            onTestWorkflow={() => void handleDryRun()}
+            onPinOutput={editable && dryRunMatchesDraft ? pinDryRunStepOutput : undefined}
           />
         ) : (
-          <aside className="studio-inspector studio-panel" aria-label="Flow settings">
+          <aside className="studio-inspector studio-panel nokey" aria-label="Flow settings" hidden={showPicker}>
             <div className="studio-panel-header">
               <h2>Flow settings</h2>
-              <span className="studio-count mono">{flow.nodes.length} nodes</span>
+              <div className="studio-panel-header-end">
+                <span className="studio-count mono">{flow.nodes.length} nodes</span>
+                <button type="button" className="studio-icon-button" aria-label="Close flow settings" onClick={() => setSettingsOpen(false)}>
+                  <X size={15} aria-hidden="true" />
+                </button>
+              </div>
             </div>
 
             <section className="studio-inspector-section">
@@ -1916,13 +2065,8 @@ export function FlowsStudioWorkspace({
             </section>
           </aside>
         )}
+        </>)}
       </div>
-      <QuickAddPaletteModal
-        open={editable && quickAddOpen}
-        items={palette}
-        onSelect={addPaletteItem}
-        onClose={() => setQuickAddOpen(false)}
-      />
     </section>
   );
 }

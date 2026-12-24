@@ -459,7 +459,7 @@ export function RunInspector({
 
   if (loading) {
     return (
-      <aside className="studio-inspector studio-panel" aria-busy="true" aria-label="Loading run trace">
+      <aside className="studio-inspector studio-panel nokey" aria-busy="true" aria-label="Loading run trace">
         <div className="studio-panel-header">
           <h2>Run trace</h2>
         </div>
@@ -474,7 +474,7 @@ export function RunInspector({
 
   if (error && !runs.length) {
     return (
-      <aside className="studio-inspector studio-panel" aria-label="Run trace error">
+      <aside className="studio-inspector studio-panel nokey" aria-label="Run trace error">
         <div className="studio-panel-header">
           <h2>Run trace</h2>
         </div>
@@ -496,7 +496,7 @@ export function RunInspector({
 
   if (!runs.length) {
     return (
-      <aside className="studio-inspector studio-panel" aria-label="Run trace empty">
+      <aside className="studio-inspector studio-panel nokey" aria-label="Run trace empty">
         <div className="studio-panel-header">
           <h2>Run trace</h2>
         </div>
@@ -523,7 +523,7 @@ export function RunInspector({
   }
 
   return (
-    <aside className="studio-inspector studio-panel" aria-label="Run trace inspector">
+    <aside className="studio-inspector studio-panel nokey" aria-label="Run trace inspector">
       <div className="studio-panel-header">
         <h2>Run trace</h2>
         <div className="studio-toolbar-group">

@@ -165,7 +165,9 @@ export interface StudioDataSource {
   listFlowSummaries(): Promise<StudioFlowSummary[]>;
   listFlows(): Promise<StudioFlow[]>;
   getFlow(slug: string): Promise<StudioFlow>;
+  getServerPinData?(slug: string): Promise<Record<string, unknown>>;
   getLoadedVersionId?(slug: string): string | undefined;
+  getLoadedVersionPinData?(slug: string): Record<string, unknown> | undefined;
   createNewFlow?(flow: StudioFlow): Promise<StudioFlow>;
   saveDraft(flow: StudioFlow): Promise<StudioFlow>;
   saveDraftWithVersion?(flow: StudioFlow): Promise<{ flow: StudioFlow; versionId?: string }>;
