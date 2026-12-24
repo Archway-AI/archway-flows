@@ -99,9 +99,14 @@ describe('What the lists say about an automation and a run', () => {
 
   it('reads the name and the open approval of a run', async () => {
     const [run] = await source({
-      runs: [{ id: 'run_1', flow_slug: 'order-hold', flow_title: 'Hold large orders', status: 'waiting_approval', pending_action_id: 'act_9' }],
+      runs: [{ id: 'run_1', flow_slug: 'order-hold', flow_title: 'Hold large orders', status: 'waiting_approval', awaiting_approval: true, pending_action_id: 'act_9' }],
     }).listRuns();
-    expect(run).toMatchObject({ flowTitle: 'Hold large orders', pendingActionId: 'act_9' });
+    expect(run).toMatchObject({ flowTitle: 'Hold large orders', awaitingApproval: true, pendingActionId: 'act_9' });
+  });
+
+  it('reads that the last run waits for a person while its status still says running', async () => {
+    const [summary] = await source({ flows: [{ ...flow, last_run: { id: 'run_1', status: 'running', awaiting_approval: true } }] }).listFlowSummaries();
+    expect(summary?.lastRun).toMatchObject({ status: 'running', awaitingApproval: true });
   });
 });
 

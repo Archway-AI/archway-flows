@@ -1,7 +1,7 @@
 'use client';
 
-import { usePathname, useRouter, useSearchParams } from 'next/navigation';
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { usePathname, useSearchParams } from 'next/navigation';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 
 export type Resource<T> =
   | { state: 'loading' }
@@ -11,10 +11,14 @@ export type Resource<T> =
 export function useResource<T>(load: () => Promise<T>) {
   const [value, setValue] = useState<Resource<T>>({ state: 'loading' });
   const [attempt, setAttempt] = useState(0);
+  const asked = useRef<() => Promise<T>>(undefined);
 
   useEffect(() => {
     let live = true;
-    setValue({ state: 'loading' });
+    // Asking the same thing again keeps the answer on screen until the new one is here.
+    const again = asked.current === load;
+    asked.current = load;
+    setValue(current => (again && current.state === 'ready' ? current : { state: 'loading' }));
     load().then(
       data => {
         if (live) setValue({ state: 'ready', data });
@@ -69,7 +73,6 @@ export function ResourceView<T>({
 
 export function useUrlFilters() {
   const search = useSearchParams();
-  const router = useRouter();
   const pathname = usePathname();
 
   function setParam(updates: Record<string, string>) {
@@ -78,7 +81,8 @@ export function useUrlFilters() {
       if (value) params.set(key, value);
       else params.delete(key);
     }
-    router.replace(`${pathname}${params.size ? `?${params}` : ''}`, { scroll: false });
+    // Not router.replace: that reads the page from the server again on every change.
+    window.history.replaceState(null, '', `${pathname}${params.size ? `?${params}` : ''}`);
   }
 
   return { search, setParam };

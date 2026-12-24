@@ -11,7 +11,7 @@ export function ListToolbar({ children, count }: { children: ReactNode; count?: 
   return (
     <div className="studio-toolbar">
       <div className="studio-toolbar-controls">{children}</div>
-      {count && <span className="studio-toolbar-count">{count}</span>}
+      {count && <span className="studio-toolbar-count" role="status">{count}</span>}
     </div>
   );
 }
@@ -25,6 +25,8 @@ export function SearchField({
   value: string;
   onChange: (value: string) => void;
 }) {
+  // The value comes back from the address after the key press. A field bound to it loses keys.
+  const [typed, setTyped] = useState<string>();
   return (
     <label className="studio-search">
       <Search size={15} aria-hidden="true" />
@@ -32,8 +34,12 @@ export function SearchField({
         type="search"
         aria-label={label}
         placeholder={label}
-        value={value}
-        onChange={event => onChange(event.target.value)}
+        value={typed ?? value}
+        onChange={event => {
+          setTyped(event.target.value);
+          onChange(event.target.value);
+        }}
+        onBlur={() => setTyped(undefined)}
       />
     </label>
   );
@@ -42,7 +48,8 @@ export function SearchField({
 export interface FilterOption {
   readonly value: string;
   readonly label: string;
-  readonly count: number;
+  /** Left out when the number on screen would not be true. */
+  readonly count?: number;
   readonly icon?: ReactNode;
 }
 
@@ -70,7 +77,7 @@ export function FilterPills({
         >
           {option.icon}
           <span>{option.label}</span>
-          <span className="studio-pill-count">{option.count}</span>
+          {option.count !== undefined && <span className="studio-pill-count">{option.count}</span>}
         </button>
       ))}
     </div>
@@ -110,7 +117,9 @@ export function CopyButton({ label, value }: { label: string; value: string }) {
       className="studio-button"
       aria-label={label}
       onClick={() => {
-        navigator.clipboard.writeText(value).then(() => setState('copied'), () => setState('failed'));
+        // Over plain HTTP, except on localhost, the browser has no clipboard.
+        const copied = navigator.clipboard?.writeText(value) ?? Promise.reject(new Error('No clipboard'));
+        copied.then(() => setState('copied'), () => setState('failed'));
       }}
       onBlur={() => setState('idle')}
     >

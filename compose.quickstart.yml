@@ -77,13 +77,15 @@ services:
             'fl_audit_log_agent_trigger_org_resource_idx',
             'fl_audit_log_callback_delivered_idx',
             'fl_dedupe_keys_agent_cb_sent_run_idx',
-            'fl_state_kv_agent_cb_outbox_run_idx'
+            'fl_state_kv_agent_cb_outbox_run_idx',
+            'fl_runs_org_started_idx'
           )
           AND NOT i.indisvalid
         \gexec
         \i /sql/0006_agent_callback_indexes.sql
         \i /sql/0007_replay_audit_index.sql
-        SELECT 1 / CASE WHEN COUNT(*) = 10 THEN 1 ELSE 0 END AS all_concurrent_indexes_valid
+        \i /sql/0008_run_list_indexes.sql
+        SELECT 1 / CASE WHEN COUNT(*) = 11 THEN 1 ELSE 0 END AS all_concurrent_indexes_valid
         FROM pg_catalog.pg_class c
         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
         JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
@@ -98,7 +100,8 @@ services:
             'fl_audit_log_agent_trigger_org_resource_idx',
             'fl_audit_log_callback_delivered_idx',
             'fl_dedupe_keys_agent_cb_sent_run_idx',
-            'fl_state_kv_agent_cb_outbox_run_idx'
+            'fl_state_kv_agent_cb_outbox_run_idx',
+            'fl_runs_org_started_idx'
           )
           AND i.indisvalid;
         SELECT pg_advisory_unlock(hashtextextended('archway-flows:schema-bootstrap-concurrent', 0));

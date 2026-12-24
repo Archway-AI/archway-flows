@@ -44,7 +44,22 @@ export function createStandaloneDataSource(): StudioDataSource {
     return structuredClone(snapshot);
   };
   return {
-    async listFlowSummaries() { return [...flows.values()].map(flow => ({ slug: flow.slug, title: flow.title, ...(flow.description ? { description: flow.description } : {}), status: versions.get(flow.slug)?.some(v => v.published) ? 'active' : 'draft' })); },
+    async listFlowSummaries() {
+      // The only runs without a server are test runs, newest last.
+      const newest = new Map([...runs.values()].map(item => [item.flowSlug, item]));
+      return [...flows.values()].map(flow => {
+        const last = newest.get(flow.slug);
+        const { type, eventName, provider } = flow.trigger;
+        return {
+          slug: flow.slug,
+          title: flow.title,
+          ...(flow.description ? { description: flow.description } : {}),
+          status: versions.get(flow.slug)?.some(v => v.published) ? 'active' : 'draft',
+          trigger: { type, ...(typeof eventName === 'string' ? { eventName } : {}), ...(typeof provider === 'string' ? { provider } : {}) },
+          lastRun: last ? { id: last.id, status: last.status, ...(last.startedAt ? { startedAt: last.startedAt } : {}), ...(last.errorSummary ? { errorSummary: last.errorSummary } : {}), dryRun: true } : null,
+        };
+      });
+    },
     async listFlows() { return structuredClone([...flows.values()]); },
     async getFlow(slug) { return structuredClone(get(slug)); },
     async getServerPinData(slug) { return structuredClone(get(slug).pinData ?? {}); },
@@ -93,10 +108,10 @@ export function createStandaloneDataSource(): StudioDataSource {
       Object.defineProperty(pinData, nodeId, { value: structuredClone(payload), writable: true, enumerable: true, configurable: true });
       flows.set(slug, { ...flow, pinData });
     },
-    async listRuns(filters = {}) { return structuredClone([...runs.values()].filter(item => (!filters.flow || item.flowSlug === filters.flow) && (!filters.status || item.status === filters.status)).reverse()); },
+    async listRuns(filters = {}) { const statuses = filters.status?.split(','); return structuredClone([...runs.values()].filter(item => (!filters.flow || item.flowSlug === filters.flow) && (!statuses || statuses.includes(item.status))).reverse()); },
     async getRun(id) { return structuredClone(run(id)); },
     async getRunSteps(id) { return structuredClone(run(id).steps ?? []); },
-    async replayRun() { throw new Error('Step replay requires a connected Flows API'); },
+    async replayRun() { throw new Error('Running a step again needs a connected server.'); },
     async simulateFlow(slug, options) {
       if (options?.triggerPayload !== undefined && scanRawSecrets(options.triggerPayload).length) {
         throw new Error('Raw secrets are forbidden in trigger payloads');
