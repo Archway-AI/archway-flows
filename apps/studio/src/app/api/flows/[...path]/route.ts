@@ -19,7 +19,7 @@ function isAllowedUpstreamRoute(method: string, segments: readonly string[]): bo
     if (segments.length === 3 && id) return method === 'GET';
     if (segments.length === 4 && id && sub === 'versions') return method === 'GET' || method === 'POST';
     if (segments.length === 4 && id && sub === 'observed-schemas') return method === 'GET';
-    if (segments.length === 4 && id && (sub === 'publish' || sub === 'simulate' || sub === 'test-step')) return method === 'POST';
+    if (segments.length === 4 && id && (sub === 'publish' || sub === 'simulate' || sub === 'test-step' || sub === 'backfill')) return method === 'POST';
     if (segments.length === 5 && id && sub === 'pin-data' && tail) return method === 'PUT' || method === 'DELETE';
     return false;
   }
@@ -31,6 +31,7 @@ function isAllowedUpstreamRoute(method: string, segments: readonly string[]): bo
   }
   if (resource === 'runs') {
     if (segments.length === 2) return method === 'GET';
+    if (segments.length === 3 && (id === 'bulk-retry' || id === 'bulk-cancel')) return method === 'POST';
     if (segments.length === 3 && id) return method === 'GET';
     if (segments.length === 4 && id && (sub === 'steps' || sub === 'stream')) return method === 'GET';
     if (segments.length === 4 && id && sub === 'replay') return method === 'POST';
@@ -39,6 +40,17 @@ function isAllowedUpstreamRoute(method: string, segments: readonly string[]): bo
   if (resource === 'copilot' && segments.length === 3 && id === 'draft') return method === 'POST';
   if (resource === 'extensions' && segments.length === 2) return method === 'GET';
   if (resource === 'connect' && segments.length === 3 && id === 'tools') return method === 'GET';
+  if (resource === 'connect' && id === 'bindings') {
+    if (segments.length === 3) return method === 'GET';
+    if (segments.length === 4) return method === 'PUT' || method === 'DELETE';
+    if (segments.length === 5 && tail === 'test') return method === 'POST';
+    return false;
+  }
+  if (resource === 'agent-ops') {
+    if (segments.length === 3 && (id === 'summary' || id === 'approvals')) return method === 'GET';
+    if (segments.length === 5 && id === 'approvals' && tail === 'decide') return method === 'POST';
+    return false;
+  }
   if (resource === 'config' && segments.length === 3) {
     if (id === 'export') return method === 'GET';
     if (id === 'plan' || id === 'apply') return method === 'POST';

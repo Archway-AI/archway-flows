@@ -1,0 +1,194 @@
+'use client';
+
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { createWave5bClient, type PublicLoad } from '../lib/wave5b-api';
+import { submitFormFlow } from '../lib/wave5b-controllers';
+import { UNAVAILABLE_MESSAGE, ensureCsrfToken, initialFormValues, type FormValues, type PublicFormField, type PublicFormMeta } from '../lib/wave5b-forms';
+import '../wave5b.css';
+
+export interface HostedFormRunnerProps {
+  token: string;
+  initialLoad?: PublicLoad<PublicFormMeta>;
+  initialSubmitted?: boolean;
+  client?: ReturnType<typeof createWave5bClient>;
+}
+
+function FieldControl({
+  field,
+  value,
+  error,
+  disabled,
+  onChange,
+}: {
+  field: PublicFormField;
+  value: string | boolean;
+  error?: string;
+  disabled: boolean;
+  onChange: (next: string | boolean) => void;
+}) {
+  const id = `w5b-form-${field.name}`;
+  const common = {
+    id,
+    name: field.name,
+    disabled,
+    required: field.required,
+    'aria-invalid': error ? true : undefined,
+    'aria-describedby': error ? `${id}-error` : field.helpText ? `${id}-help` : undefined,
+  } as const;
+  let control;
+  if (field.type === 'textarea') {
+    control = (
+      <textarea {...common} className="w5b-input" rows={4} placeholder={field.placeholder} value={String(value)} onChange={event => onChange(event.target.value)} />
+    );
+  } else if (field.type === 'select') {
+    control = (
+      <select {...common} className="w5b-input" value={String(value)} onChange={event => onChange(event.target.value)}>
+        <option value="">Select an option</option>
+        {field.options.map(option => (
+          <option key={option.value} value={option.value}>
+            {option.label}
+          </option>
+        ))}
+      </select>
+    );
+  } else if (field.type === 'checkbox') {
+    control = <input {...common} type="checkbox" className="w5b-checkbox" checked={value === true} onChange={event => onChange(event.target.checked)} />;
+  } else {
+    control = (
+      <input
+        {...common}
+        className="w5b-input"
+        type={field.type}
+        placeholder={field.placeholder}
+        value={String(value)}
+        step={field.type === 'number' ? 'any' : undefined}
+        onChange={event => onChange(event.target.value)}
+      />
+    );
+  }
+  return (
+    <div className={field.type === 'checkbox' ? 'w5b-field w5b-field-inline' : 'w5b-field'}>
+      <label htmlFor={id}>
+        {field.label}
+        {field.required && <span className="w5b-required" aria-hidden="true"> *</span>}
+      </label>
+      {control}
+      {field.helpText && !error && (
+        <p id={`${id}-help`} className="w5b-muted">
+          {field.helpText}
+        </p>
+      )}
+      {error && (
+        <p id={`${id}-error`} className="w5b-error" role="alert">
+          {error}
+        </p>
+      )}
+    </div>
+  );
+}
+
+export function HostedFormRunner({ token, initialLoad, initialSubmitted, client }: HostedFormRunnerProps) {
+  const api = useMemo(
+    () => client ?? createWave5bClient({ csrfToken: () => ensureCsrfToken(document) }),
+    [client],
+  );
+  const [load, setLoad] = useState<PublicLoad<PublicFormMeta> | 'loading'>(initialLoad ?? 'loading');
+  const [values, setValues] = useState<FormValues>(initialLoad?.status === 'ready' ? initialFormValues(initialLoad.meta.fields) : {});
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [submitting, setSubmitting] = useState(false);
+  const [submitted, setSubmitted] = useState(initialSubmitted === true);
+  const [failure, setFailure] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialLoad) return;
+    let active = true;
+    void api.loadPublicForm(token).then(result => {
+      if (!active) return;
+      if (result.status === 'ready') setValues(initialFormValues(result.meta.fields));
+      setLoad(result);
+    });
+    return () => {
+      active = false;
+    };
+  }, [api, token, initialLoad]);
+
+  if (load === 'loading') {
+    return (
+      <main className="w5b-public" aria-busy="true">
+        <p className="w5b-muted" role="status">
+          Loading form
+        </p>
+      </main>
+    );
+  }
+  if (load.status === 'unavailable') {
+    return (
+      <main className="w5b-public">
+        <section className="w5b-card w5b-center" role="alert">
+          <h1 className="w5b-title">{UNAVAILABLE_MESSAGE}</h1>
+        </section>
+      </main>
+    );
+  }
+
+  const meta = load.meta;
+  if (submitted) {
+    return (
+      <main className="w5b-public">
+        <section className="w5b-card w5b-center" role="status">
+          <h1 className="w5b-title">Response received</h1>
+          <p>{meta.successMessage}</p>
+        </section>
+      </main>
+    );
+  }
+
+  const onSubmit = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
+    event.preventDefault();
+    if (submitting) return;
+    setSubmitting(true);
+    setFailure(null);
+    const outcome = await submitFormFlow(api, token, meta.fields, values);
+    setSubmitting(false);
+    if (outcome.ok) {
+      setSubmitted(true);
+      return;
+    }
+    setErrors(outcome.fieldErrors);
+    if (outcome.message) setFailure(outcome.message);
+  };
+
+  return (
+    <main className="w5b-public">
+      <form className="w5b-card" noValidate onSubmit={event => void onSubmit(event)} aria-busy={submitting}>
+        <h1 className="w5b-title">{meta.title}</h1>
+        {meta.description && <p className="w5b-muted">{meta.description}</p>}
+        {meta.fields.map(field => (
+          <FieldControl
+            key={field.name}
+            field={field}
+            value={values[field.name] ?? (field.type === 'checkbox' ? false : '')}
+            error={errors[field.name]}
+            disabled={submitting}
+            onChange={next => {
+              setValues(current => ({ ...current, [field.name]: next }));
+              setErrors(current => {
+                if (!current[field.name]) return current;
+                const { [field.name]: _removed, ...rest } = current;
+                return rest;
+              });
+            }}
+          />
+        ))}
+        {failure && (
+          <p className="w5b-error" role="alert">
+            {failure}
+          </p>
+        )}
+        <button type="submit" className="w5b-button w5b-button-primary" disabled={submitting}>
+          {submitting ? 'Submitting' : meta.submitLabel}
+        </button>
+      </form>
+    </main>
+  );
+}

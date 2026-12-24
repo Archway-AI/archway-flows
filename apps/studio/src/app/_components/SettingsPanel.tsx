@@ -1,5 +1,6 @@
 'use client';
 
+import { ConnectBindingCards } from '../../components/ConnectBindingCards';
 import { useFlowsFrame } from '../../components/FlowsAppFrame';
 
 export function SettingsPanel({
@@ -75,6 +76,8 @@ export function SettingsPanel({
             )}
           </div>
         </section>
+
+        {apiEnabled && <ConnectBindingCards />}
 
         {frame?.consoleConfigured && frame.signedIn && (
           <section className="studio-settings-card" aria-label="Session">
