@@ -61,42 +61,17 @@ function scanQuoted(source: string, start: number): { end: number; unterminated:
   return { end: source.length, unterminated: true };
 }
 
-function skipTemplateExpression(source: string, start: number): number {
-  let depth = 1;
-  let index = start;
-  while (index < source.length) {
-    const ch = source[index]!;
-    const next = source[index + 1];
-    if (ch === '"' || ch === "'") {
-      index = scanQuoted(source, index).end;
-    } else if (ch === '`') {
-      index = scanTemplate(source, index).end;
-    } else if (ch === SLASH && next === SLASH) {
-      const newline = source.indexOf('\n', index);
-      index = newline === -1 ? source.length : newline;
-    } else if (ch === SLASH && next === STAR) {
-      const close = source.indexOf(STAR + SLASH, index + 2);
-      index = close === -1 ? source.length : close + 2;
-    } else {
-      if (ch === '{') depth += 1;
-      else if (ch === '}') {
-        depth -= 1;
-        if (depth === 0) return index + 1;
-      }
-      index += 1;
-    }
-  }
-  return source.length;
-}
-
 function scanTemplate(source: string, start: number): { end: number; unterminated: boolean } {
   let index = start + 1;
   while (index < source.length) {
     const ch = source[index]!;
     if (ch === '\\') index += 2;
     else if (ch === '`') return { end: index + 1, unterminated: false };
-    else if (ch === '$' && source[index + 1] === '{') index = skipTemplateExpression(source, index + 2);
-    else index += 1;
+    else if (ch === '$' && source[index + 1] === '{') {
+      const inner = lex(source, index + 2, true);
+      if (!inner.closed || inner.tokens.some(token => token.unterminated)) return { end: source.length, unterminated: true };
+      index = inner.end;
+    } else index += 1;
   }
   return { end: source.length, unterminated: true };
 }
@@ -132,10 +107,11 @@ function regexAllowedAfter(previous: CodeToken | undefined): boolean {
   return false;
 }
 
-export function tokenizeCode(source: string): CodeToken[] {
+function lex(source: string, start: number, closeTemplate: boolean): { tokens: CodeToken[]; end: number; closed: boolean } {
   const tokens: CodeToken[] = [];
-  let index = 0;
+  let index = start;
   let previous: CodeToken | undefined;
+  let braces = 0;
   const push = (kind: CodeTokenKind, end: number, unterminated?: boolean) => {
     const token: CodeToken = { kind, text: source.slice(index, end), start: index, ...(unterminated ? { unterminated } : {}) };
     tokens.push(token);
@@ -174,11 +150,18 @@ export function tokenizeCode(source: string): CodeToken[] {
       const word = source.slice(index, end);
       push(KEYWORDS.has(word) ? 'keyword' : BUILTINS.has(word) ? 'builtin' : 'identifier', end);
     } else {
+      if (closeTemplate && ch === '}' && braces === 0) return { tokens, end: index + 1, closed: true };
+      if (closeTemplate && ch === '{') braces += 1;
+      else if (closeTemplate && ch === '}') braces -= 1;
       const operator = OPERATORS.find(candidate => source.startsWith(candidate, index));
       push('punctuation', index + (operator ? operator.length : 1));
     }
   }
-  return tokens;
+  return { tokens, end: source.length, closed: false };
+}
+
+export function tokenizeCode(source: string): CodeToken[] {
+  return lex(source, 0, false).tokens;
 }
 
 export function locate(source: string, offset: number): { line: number; column: number } {
@@ -260,11 +243,6 @@ export function executeCodePreview(request: CodePreviewRequest): CodePreviewExec
     logs.push({ level, text });
   };
   const consoleShim = { log: record('log'), info: record('info'), warn: record('warn'), error: record('error'), debug: record('debug') };
-  const shadowed = [
-    'window', 'document', 'globalThis', 'self', 'parent', 'top', 'frames', 'opener', 'frameElement', 'fetch', 'XMLHttpRequest',
-    'WebSocket', 'EventSource', 'importScripts', 'postMessage', 'Worker', 'SharedWorker', 'process', 'require', 'localStorage',
-    'sessionStorage', 'indexedDB', 'navigator', 'location',
-  ];
   const started = now();
   const finish = (partial: { ok: boolean; returnJson?: string; returned: boolean; error?: string }): CodePreviewExecution => ({
     ...partial,
@@ -272,24 +250,81 @@ export function executeCodePreview(request: CodePreviewRequest): CodePreviewExec
     durationMs: Math.max(0, Math.round((now() - started) * 100) / 100),
     truncated,
   });
+  const objectPrototype = Object.prototype;
+  const arrayPrototype = Array.prototype;
+  const unsafeKeys = ['__proto__', 'constructor', 'prototype'];
+  const identifier = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+  let visited = 0;
+  const invalid = (path: string, reason: string): string => `Return value is not valid JSON output at ${path}: ${reason}`;
+  const validate = (value: unknown, path: string, depth: number, ancestors: object[]): string | null => {
+    visited += 1;
+    if (visited > 100000) return invalid(path, 'more than 100000 values');
+    if (depth > 64) return invalid(path, 'nested deeper than 64 levels');
+    if (value === null || typeof value === 'boolean' || typeof value === 'string') return null;
+    if (typeof value === 'number') {
+      if (!Number.isFinite(value)) return invalid(path, `${String(value)} is not a JSON number`);
+      if (value === 0 && 1 / value < 0) return invalid(path, '-0 is not a JSON number');
+      return null;
+    }
+    if (value === undefined) return invalid(path, 'undefined is not allowed');
+    if (typeof value === 'bigint') return invalid(path, 'BigInt is not allowed');
+    if (typeof value === 'function') return invalid(path, 'functions are not allowed');
+    if (typeof value === 'symbol') return invalid(path, 'symbols are not allowed');
+    const target = value as object;
+    if (ancestors.indexOf(target) !== -1) return invalid(path, 'circular reference');
+    if (Object.getOwnPropertySymbols(target).length > 0) return invalid(path, 'symbol keys are not allowed');
+    const prototype = Object.getPrototypeOf(target);
+    if (Array.isArray(target)) {
+      if (prototype !== arrayPrototype) return invalid(path, 'arrays must be plain arrays');
+      if (Object.getOwnPropertyNames(target).length !== target.length + 1) return invalid(path, 'sparse arrays and extra array properties are not allowed');
+      ancestors.push(target);
+      for (let index = 0; index < target.length; index += 1) {
+        const itemPath = `${path}[${index}]`;
+        const descriptor = Object.getOwnPropertyDescriptor(target, String(index));
+        const problem =
+          !descriptor || !descriptor.enumerable || !('value' in descriptor)
+            ? invalid(itemPath, 'array items must be plain values')
+            : validate(descriptor.value, itemPath, depth + 1, ancestors);
+        if (problem) return problem;
+      }
+      ancestors.pop();
+      return null;
+    }
+    if (prototype !== objectPrototype && prototype !== null) {
+      const tag = Object.prototype.toString.call(target).slice(8, -1);
+      return invalid(path, `${tag === 'Object' ? 'class instances' : tag} values are not allowed`);
+    }
+    ancestors.push(target);
+    for (const key of Object.getOwnPropertyNames(target)) {
+      const keyPath = identifier.test(key) ? `${path}.${key}` : `${path}[${JSON.stringify(key)}]`;
+      if (unsafeKeys.indexOf(key) !== -1) return invalid(keyPath, `the key "${key}" is not allowed`);
+      const descriptor = Object.getOwnPropertyDescriptor(target, key);
+      const problem =
+        !descriptor || !descriptor.enumerable || !('value' in descriptor)
+          ? invalid(keyPath, 'getters, setters, and hidden properties are not allowed')
+          : validate(descriptor.value, keyPath, depth + 1, ancestors);
+      if (problem) return problem;
+    }
+    ancestors.pop();
+    return null;
+  };
   if (request.code.length > limits.maxSourceChars) {
     return finish({ ok: false, returned: false, error: `Source is larger than ${limits.maxSourceChars} characters` });
   }
   try {
-    const compiled = new Function('input', 'console', ...shadowed, `"use strict";\n${request.code}`);
+    const compiled = new Function('input', 'console', `"use strict";\n${request.code}`);
     const input = JSON.parse(JSON.stringify(request.input === undefined ? null : request.input));
-    const value: unknown = compiled(input, consoleShim, ...shadowed.map(() => undefined));
+    const value: unknown = compiled(input, consoleShim);
     if (value !== null && typeof value === 'object' && typeof (value as { then?: unknown }).then === 'function') {
       return finish({ ok: false, returned: false, error: 'Async results are not supported in preview. Return a plain value.' });
     }
-    if (value === undefined) return finish({ ok: true, returned: false });
-    let encoded: string | undefined;
-    try {
-      encoded = JSON.stringify(value);
-    } catch {
-      return finish({ ok: false, returned: false, error: 'Return value is not JSON serializable' });
+    if (value === undefined) {
+      return finish({ ok: false, returned: false, error: 'The code returned undefined. Return a JSON value: null, a boolean, a number, a string, an array, or a plain object.' });
     }
-    if (encoded === undefined) return finish({ ok: false, returned: false, error: 'Return value is not JSON serializable' });
+    const problem = validate(value, 'return', 0, []);
+    if (problem) return finish({ ok: false, returned: false, error: problem.slice(0, limits.maxLogChars) });
+    const encoded = JSON.stringify(value);
+    if (typeof encoded !== 'string') return finish({ ok: false, returned: false, error: 'Return value is not JSON serializable' });
     if (encoded.length > limits.maxOutputChars) {
       truncated = true;
       return finish({ ok: true, returned: true, returnJson: encoded.slice(0, limits.maxOutputChars) });
@@ -301,7 +336,34 @@ export function executeCodePreview(request: CodePreviewRequest): CodePreviewExec
   }
 }
 
-export const SANDBOX_CSP = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; connect-src 'none'; img-src 'none'; form-action 'none';";
+export function lockDownWorkerScope(scope: object): (message: string) => void {
+  const host = scope as { postMessage: (message: unknown) => void };
+  const send = host.postMessage.bind(host);
+  const blocked = [
+    'fetch', 'XMLHttpRequest', 'WebSocket', 'WebSocketStream', 'EventSource', 'WebTransport', 'importScripts', 'navigator', 'Worker',
+    'SharedWorker', 'BroadcastChannel', 'indexedDB', 'caches', 'cookieStore', 'RTCPeerConnection', 'RTCDataChannel', 'postMessage', 'close',
+  ];
+  const chain: object[] = [];
+  for (let current: object | null = scope; current !== null && current !== Object.prototype; current = Object.getPrototypeOf(current)) chain.push(current);
+  for (const name of blocked) {
+    for (const holder of chain) {
+      if (holder !== scope && !Object.prototype.hasOwnProperty.call(holder, name)) continue;
+      try {
+        Object.defineProperty(holder, name, { value: undefined, writable: false, enumerable: false, configurable: false });
+      } catch {
+        try {
+          delete (holder as Record<string, unknown>)[name];
+        } catch {
+          continue;
+        }
+      }
+    }
+  }
+  return send;
+}
+
+export const SANDBOX_CSP =
+  "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; worker-src blob:; connect-src 'none'; img-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'";
 
 const DEFAULT_ENTRY = '__archway_default__';
 
@@ -315,6 +377,19 @@ interface ModuleScan {
   readonly error?: { readonly message: string; readonly offset: number };
   readonly defaultExport?: { readonly start: number; readonly end: number; readonly name?: string; readonly nextKind: 'function' | 'class' | 'expression' };
   readonly usesConsole: boolean;
+}
+
+function closingParen(tokens: readonly CodeToken[], open: number): number {
+  let depth = 0;
+  for (let index = open; index < tokens.length; index += 1) {
+    const text = tokens[index]!.text;
+    if (text === '(') depth += 1;
+    else if (text === ')') {
+      depth -= 1;
+      if (depth === 0) return index;
+    }
+  }
+  return tokens.length;
 }
 
 function scanModule(code: string): ModuleScan {
@@ -342,10 +417,18 @@ function scanModule(code: string): ModuleScan {
     }
     if (previous?.text === '.' || previous?.text === '?.') continue;
     if (token.text === 'console' && after?.text === '.') usesConsole = true;
-    if (token.kind === 'keyword' && token.text === 'import') return { error: { message: NAMED_EXPORT_ERROR, offset: token.start }, usesConsole };
+    if (token.kind === 'keyword' && token.text === 'import') {
+      if (after?.text === '(') {
+        if (significant[closingParen(significant, index + 1) + 1]?.text === '{') continue;
+        return { error: { message: NAMED_EXPORT_ERROR, offset: token.start }, usesConsole };
+      }
+      if (depth === 0 && after?.text !== '.') return { error: { message: NAMED_EXPORT_ERROR, offset: token.start }, usesConsole };
+      continue;
+    }
     if (token.kind === 'keyword' && token.text === 'export') {
+      if (depth !== 0) continue;
       const keyword = after;
-      if (depth !== 0 || !keyword || keyword.text !== 'default') return { error: { message: NAMED_EXPORT_ERROR, offset: token.start }, usesConsole };
+      if (!keyword || keyword.text !== 'default') return { error: { message: NAMED_EXPORT_ERROR, offset: token.start }, usesConsole };
       if (defaultExport) return { error: { message: 'Only one "export default" is allowed.', offset: token.start }, usesConsole };
       const target = significant[index + 2];
       const isFunction = target?.text === 'function' || (target?.text === 'async' && significant[index + 3]?.text === 'function');
@@ -401,6 +484,8 @@ export async function prepareCodeForExecution(
   const maxSourceChars = options.limits?.maxSourceChars ?? DEFAULT_CODE_PREVIEW_LIMITS.maxSourceChars;
   if (source.length > maxSourceChars) return failure(source, `Source is larger than ${maxSourceChars} characters`, 0);
   if (source.trim() === '') return failure(source, 'Code is empty', 0);
+  const sourceScan = scanModule(source);
+  if (sourceScan.error) return failure(source, sourceScan.error.message, sourceScan.error.offset);
   let code = source;
   if (language === 'typescript') {
     const transpiled = await transpileTypeScript(source, options.loadTypeScript ?? loadBundledTypeScript);
@@ -428,47 +513,110 @@ export async function prepareCodeForExecution(
 
 export type CodePreviewRunner = (request: CodePreviewRequest) => Promise<CodePreviewExecution>;
 
+export interface SandboxPort {
+  onmessage: ((event: { readonly data: unknown }) => void) | null;
+  postMessage(message: unknown): void;
+  close(): void;
+}
+
+export interface SandboxChannel {
+  readonly port1: SandboxPort;
+  readonly port2: unknown;
+}
+
+export interface SandboxTarget {
+  postMessage(message: unknown, targetOrigin: string, transfer: unknown[]): void;
+}
+
 export interface SandboxFrame {
   setAttribute(name: string, value: string): void;
   srcdoc: string;
   remove(): void;
-  readonly contentWindow: unknown;
-}
-
-export interface SandboxMessage {
-  readonly source: unknown;
-  readonly origin: string;
-  readonly data: unknown;
+  readonly contentWindow: SandboxTarget | null;
+  addEventListener(type: 'load', listener: () => void, options: { readonly once: boolean }): void;
 }
 
 export interface SandboxEnvironment {
   createFrame(): SandboxFrame;
   attach(frame: SandboxFrame): void;
-  listen(handler: (message: SandboxMessage) => void): () => void;
-  nonce(): string | null;
+  createChannel(): SandboxChannel | null;
 }
+
+export const SANDBOX_HANDSHAKE = 'archway-code-preview';
 
 const escapeForScript = (value: unknown): string =>
   JSON.stringify(value).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
 
-export function buildSandboxSrcdoc(request: CodePreviewRequest, nonce: string): string {
-  const runtime = [
+export function buildPreviewWorkerSource(): string {
+  return [
     '(function () {',
-    `var nonce = ${escapeForScript(nonce)};`,
-    `var request = ${escapeForScript(request)};`,
-    'var host = window.parent;',
-    'var post = host.postMessage.bind(host);',
+    "'use strict';",
+    `var lockDown = (${lockDownWorkerScope.toString()});`,
+    `var core = (${executeCodePreview.toString()});`,
     'var stringify = JSON.stringify;',
-    'var current = document.currentScript;',
-    'if (current && current.parentNode) { current.parentNode.removeChild(current); }',
-    "['parent', 'top', 'opener'].forEach(function (name) { try { Object.defineProperty(window, name, { value: undefined, configurable: true }); } catch (blocked) { } });",
-    `var core = ${executeCodePreview.toString()};`,
+    'var scope = self;',
+    'var send = lockDown(scope);',
+    'scope.onmessage = function (event) {',
+    'scope.onmessage = null;',
     'var execution;',
-    "try { execution = core(request); } catch (failure) { execution = { ok: false, logs: [], returned: false, error: 'Preview failed', durationMs: 0, truncated: false }; }",
-    "post({ nonce: nonce, execution: stringify(execution) }, '*');",
+    "try { execution = core(event.data); } catch (failure) { execution = { ok: false, logs: [], returned: false, error: 'Preview failed', durationMs: 0, truncated: false }; }",
+    'var encoded;',
+    "try { encoded = stringify(execution); } catch (failure) { encoded = stringify({ ok: false, logs: [], returned: false, error: 'Preview failed', durationMs: 0, truncated: false }); }",
+    'send(encoded);',
+    '};',
     '})();',
   ].join('\n');
-  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${SANDBOX_CSP}"></head><body><script>${runtime}</script></body></html>`;
+}
+
+export function buildSandboxBootstrap(workerSource: string = buildPreviewWorkerSource()): string {
+  return [
+    '(function () {',
+    "'use strict';",
+    `var workerSource = ${escapeForScript(workerSource)};`,
+    `var handshake = ${escapeForScript(SANDBOX_HANDSHAKE)};`,
+    'var host = window.parent;',
+    'var started = false;',
+    'function onHandshake(event) {',
+    'if (started || event.source !== host || !event.ports || event.ports.length !== 1) { return; }',
+    'var data = event.data;',
+    "if (!data || typeof data !== 'object' || data.type !== handshake) { return; }",
+    'started = true;',
+    "window.removeEventListener('message', onHandshake);",
+    'var port = event.ports[0];',
+    'var request = data.request;',
+    "var timeoutMs = request && request.limits && typeof request.limits.timeoutMs === 'number' ? request.limits.timeoutMs : 1500;",
+    'var url = null;',
+    'var worker = null;',
+    'var finished = false;',
+    'var timer = 0;',
+    'function finish(reply) {',
+    'if (finished) { return; }',
+    'finished = true;',
+    'clearTimeout(timer);',
+    'if (worker) { worker.onmessage = null; worker.onerror = null; worker.terminate(); }',
+    'if (url) { URL.revokeObjectURL(url); }',
+    'port.postMessage(reply);',
+    'port.close();',
+    '}',
+    'try {',
+    "url = URL.createObjectURL(new Blob([workerSource], { type: 'text/javascript' }));",
+    'worker = new Worker(url);',
+    '} catch (failure) {',
+    "finish({ kind: 'failure', error: 'Preview worker could not start' });",
+    'return;',
+    '}',
+    "worker.onmessage = function (message) { finish({ kind: 'execution', execution: message.data }); };",
+    "worker.onerror = function (failure) { if (failure && failure.preventDefault) { failure.preventDefault(); } finish({ kind: 'failure', error: 'Preview worker failed' }); };",
+    "timer = setTimeout(function () { finish({ kind: 'timeout' }); }, timeoutMs);",
+    'worker.postMessage(request);',
+    '}',
+    "window.addEventListener('message', onHandshake);",
+    '})();',
+  ].join('\n');
+}
+
+export function buildSandboxSrcdoc(workerSource?: string): string {
+  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${SANDBOX_CSP}"></head><body><script>${buildSandboxBootstrap(workerSource)}</script></body></html>`;
 }
 
 const LOG_LEVELS: ReadonlySet<string> = new Set(['log', 'info', 'warn', 'error', 'debug']);
@@ -503,37 +651,42 @@ function normalizeExecution(raw: unknown, limits: CodePreviewLimits): CodePrevie
   };
 }
 
-function createNonce(): string | null {
-  const cryptoApi = typeof globalThis.crypto === 'undefined' ? undefined : globalThis.crypto;
-  if (!cryptoApi) return null;
-  if (typeof cryptoApi.randomUUID === 'function') return cryptoApi.randomUUID();
-  const bytes = cryptoApi.getRandomValues(new Uint8Array(16));
-  return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
-}
-
 function browserSandboxEnvironment(): SandboxEnvironment | null {
-  if (typeof document === 'undefined' || typeof window === 'undefined') return null;
+  if (typeof document === 'undefined' || typeof window === 'undefined' || typeof MessageChannel === 'undefined') return null;
   return {
-    createFrame: () => document.createElement('iframe'),
+    createFrame: () => document.createElement('iframe') as unknown as SandboxFrame,
     attach: frame => {
       document.body.appendChild(frame as unknown as HTMLIFrameElement);
     },
-    listen: handler => {
-      const listener = (event: MessageEvent) => handler({ source: event.source, origin: event.origin, data: event.data });
-      window.addEventListener('message', listener);
-      return () => window.removeEventListener('message', listener);
-    },
-    nonce: createNonce,
+    createChannel: () => new MessageChannel() as unknown as SandboxChannel,
   };
+}
+
+export const SANDBOX_GRACE_MS = 500;
+
+function previewFailure(error: string, durationMs = 0): CodePreviewExecution {
+  return { ok: false, logs: [], returned: false, error, durationMs, truncated: false };
 }
 
 export function createSandboxPreviewRunner(environment: SandboxEnvironment | null = browserSandboxEnvironment()): CodePreviewRunner | null {
   if (!environment) return null;
+  const workerSource = buildPreviewWorkerSource();
   return request =>
     new Promise<CodePreviewExecution>(resolve => {
-      const nonce = environment.nonce();
-      if (!nonce) {
-        resolve({ ok: false, logs: [], returned: false, error: 'Isolated preview needs a secure browser context', durationMs: 0, truncated: false });
+      let payload: CodePreviewRequest;
+      try {
+        payload = {
+          code: request.code,
+          input: JSON.parse(JSON.stringify(request.input === undefined ? null : request.input)) as unknown,
+          limits: { ...request.limits },
+        };
+      } catch {
+        resolve(previewFailure('Preview input is not JSON serializable'));
+        return;
+      }
+      const channel = environment.createChannel();
+      if (!channel) {
+        resolve(previewFailure('Isolated preview is not available in this browser'));
         return;
       }
       const startedAt = Date.now();
@@ -543,36 +696,47 @@ export function createSandboxPreviewRunner(environment: SandboxEnvironment | nul
       frame.setAttribute('tabindex', '-1');
       frame.setAttribute('title', 'Code preview sandbox');
       frame.setAttribute('style', 'display:none');
-      frame.srcdoc = buildSandboxSrcdoc(request, nonce);
+      frame.srcdoc = buildSandboxSrcdoc(workerSource);
+      const port = channel.port1;
       let settled = false;
-      let stopListening: () => void = () => undefined;
+      const stopped = () => previewFailure(`Preview stopped after ${request.limits.timeoutMs} ms`, Date.now() - startedAt);
       const settle = (result: CodePreviewExecution) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        stopListening();
+        port.onmessage = null;
+        port.close();
         frame.remove();
         resolve(result);
       };
-      const timer = setTimeout(() => {
-        settle({
-          ok: false,
-          logs: [],
-          returned: false,
-          error: `Preview stopped after ${request.limits.timeoutMs} ms`,
-          durationMs: Date.now() - startedAt,
-          truncated: false,
-        });
-      }, request.limits.timeoutMs);
-      stopListening = environment.listen(message => {
-        if (settled || message.source === null || message.source !== frame.contentWindow || message.origin !== 'null') return;
-        const data = message.data;
-        if (data === null || typeof data !== 'object' || (data as Record<string, unknown>).nonce !== nonce) return;
-        const execution = normalizeExecution((data as Record<string, unknown>).execution, request.limits);
-        settle(
-          execution ?? { ok: false, logs: [], returned: false, error: 'Preview returned an invalid result', durationMs: Date.now() - startedAt, truncated: false },
-        );
-      });
+      const timer = setTimeout(() => settle(stopped()), request.limits.timeoutMs + SANDBOX_GRACE_MS);
+      port.onmessage = event => {
+        const reply = event.data;
+        const row = reply !== null && typeof reply === 'object' ? (reply as Record<string, unknown>) : {};
+        if (row.kind === 'timeout') {
+          settle(stopped());
+          return;
+        }
+        if (row.kind === 'failure') {
+          settle(previewFailure(typeof row.error === 'string' ? row.error.slice(0, request.limits.maxLogChars) : 'Preview failed', Date.now() - startedAt));
+          return;
+        }
+        const execution = row.kind === 'execution' ? normalizeExecution(row.execution, request.limits) : null;
+        settle(execution ?? previewFailure('Preview returned an invalid result', Date.now() - startedAt));
+      };
+      frame.addEventListener(
+        'load',
+        () => {
+          if (settled) return;
+          const target = frame.contentWindow;
+          if (!target) {
+            settle(previewFailure('Isolated preview could not start'));
+            return;
+          }
+          target.postMessage({ type: SANDBOX_HANDSHAKE, request: payload }, '*', [channel.port2]);
+        },
+        { once: true },
+      );
       environment.attach(frame);
     });
 }

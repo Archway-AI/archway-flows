@@ -9,6 +9,7 @@ import {
   type JsonDiffKind,
   type JsonDiffLimits,
   type JsonDiffNode,
+  type JsonDiffResult,
   type JsonValueType,
 } from '../lib/json-tree-diff';
 import '../wave5c.css';
@@ -81,6 +82,11 @@ function DiffValue({ node, context }: { node: JsonDiffNode; context: TreeContext
     case 'not_compared':
       return <span className="w5c-diff-value mono">{displayValue(node.after, node.afterType)}</span>;
   }
+}
+
+function notFullyComparedLabel(result: JsonDiffResult): string {
+  const count = result.notCompared;
+  return `Not fully compared (${count} ${count === 1 ? 'item' : 'items'} skipped)`;
 }
 
 function truncationLabel(node: JsonDiffNode, hasChildren: boolean): string {
@@ -159,6 +165,7 @@ export function JsonTreeDiff({
   const [expansion, setExpansion] = useState<ReadonlyMap<string, boolean>>(() => new Map());
   const [copyNotice, setCopyNotice] = useState('');
   const visible = useMemo(() => filterDiffTree(result.root, onlyDifferences), [result, onlyDifferences]);
+  const summaryKinds = result.truncated ? KIND_ORDER.filter(kind => kind !== 'not_compared' && result.stats[kind] > 0) : KIND_ORDER;
 
   function copyPath(path: string) {
     if (onCopyPath) {
@@ -196,12 +203,18 @@ export function JsonTreeDiff({
           <ins className="w5c-diff-after">{afterLabel}</ins>
         </p>
         <ul className="w5c-diff-summary" aria-label="Difference summary">
-          {KIND_ORDER.map(kind => (
+          {summaryKinds.map(kind => (
             <li key={kind} className={`w5c-diff-count is-${kind}`}>
               <span aria-hidden="true">{KIND_GLYPH[kind]}</span>
               <span>{`${result.stats[kind]} ${KIND_LABEL[kind]}`}</span>
             </li>
           ))}
+          {result.truncated && (
+            <li className="w5c-diff-count is-not_compared">
+              <span aria-hidden="true">{KIND_GLYPH.not_compared}</span>
+              <span>{notFullyComparedLabel(result)}</span>
+            </li>
+          )}
         </ul>
         <label className="w5c-diff-filter">
           <input
@@ -214,7 +227,11 @@ export function JsonTreeDiff({
       </div>
       {result.truncated && (
         <p className="w5c-diff-notice">
-          {`Showing first ${result.nodeCount} nodes. Larger or deeper values are summarized.`}
+          {`${notFullyComparedLabel(result)}. Showing first ${result.nodeCount} nodes. Larger or deeper values are summarized.${
+            result.root.kind === 'changed' && result.stats.added + result.stats.removed + result.stats.changed === 0
+              ? ' The values differ in items that were not shown.'
+              : ''
+          }`}
         </p>
       )}
       {visible ? (

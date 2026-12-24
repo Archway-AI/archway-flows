@@ -26,6 +26,8 @@ export interface JsonDiffResult {
   readonly stats: JsonDiffStats;
   readonly nodeCount: number;
   readonly truncated: boolean;
+  readonly skipped: number;
+  readonly notCompared: number;
 }
 
 export interface JsonDiffLimits {
@@ -182,6 +184,7 @@ interface BuildContext {
   readonly afterAncestors: Set<unknown>;
   nodeCount: number;
   truncated: boolean;
+  skipped: number;
   budget: number;
 }
 
@@ -215,6 +218,19 @@ function* childEntries(before: Side, after: Side, type: ContainerType): Generato
   for (const key of Object.keys(b)) {
     if (!hasOwn(a, key)) yield { key, isIndex: false, before: ABSENT, after: present(b[key]) };
   }
+}
+
+function countEntries(before: Side, after: Side, type: ContainerType): number {
+  if (type === 'array') {
+    const a = before.present ? (before.value as readonly unknown[]).length : 0;
+    const b = after.present ? (after.value as readonly unknown[]).length : 0;
+    return Math.max(a, b);
+  }
+  const a = before.present ? (before.value as Record<string, unknown>) : {};
+  const b = after.present ? (after.value as Record<string, unknown>) : {};
+  let total = Object.keys(a).length;
+  for (const key of Object.keys(b)) if (!hasOwn(a, key)) total += 1;
+  return total;
 }
 
 function preview(side: Side, type: JsonValueType, maxChars: number): { readonly value?: unknown } {
@@ -289,7 +305,12 @@ function build(key: string, path: string, before: Side, after: Side, depth: numb
         : capped
           ? comparisonKind(boundedEqual(before.value, after.value, ctx, children.length))
           : 'unchanged');
-  if (capped) ctx.truncated = true;
+  if (capped) {
+    ctx.truncated = true;
+    const remaining = Math.max(0, countEntries(before, after, containerType) - children.length);
+    ctx.skipped += remaining;
+    ctx.stats.not_compared += remaining;
+  }
   if (children.length === 0) ctx.stats[kind] += 1;
   return {
     ...base,
@@ -318,10 +339,18 @@ export function diffJsonTree(before: unknown, after: unknown, limits?: Partial<J
     afterAncestors: new Set(),
     nodeCount: 0,
     truncated: false,
+    skipped: 0,
     budget: EQUALITY_BUDGET,
   };
   const root = build('$', '$', present(before), present(after), 0, ctx);
-  return { root, stats: ctx.stats, nodeCount: ctx.nodeCount, truncated: ctx.truncated };
+  return {
+    root,
+    stats: ctx.stats,
+    nodeCount: ctx.nodeCount,
+    truncated: ctx.truncated,
+    skipped: ctx.skipped,
+    notCompared: ctx.stats.not_compared,
+  };
 }
 
 export function filterDiffTree(node: JsonDiffNode, onlyDifferences: boolean): JsonDiffNode | null {

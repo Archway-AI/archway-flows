@@ -57,7 +57,7 @@ function describeOutcome(summary: ShadowReplaySummary): GateDescription {
     case 'diverged': {
       const counts = [
         summary.diverged > 0 ? `${summary.diverged} diverged` : '',
-        summary.errors > 0 ? `${summary.errors} hit new errors` : '',
+        summary.errors > 0 ? `${summary.errors} failed in the draft` : '',
         summary.inconclusive > 0 ? `${summary.inconclusive} inconclusive` : '',
       ]
         .filter(Boolean)

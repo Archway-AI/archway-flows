@@ -174,13 +174,14 @@ export function summarizeShadowRuns(runs: readonly ShadowRunResult[], server?: u
     const value = reported[key];
     return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
   };
+  const total = Math.max(runs.length, pick('totalReplayed', runs.length));
   return {
-    total: pick('totalReplayed', runs.length),
+    total,
     matched: tally('matched'),
-    diverged: pick('divergedRoutes', tally('diverged')),
+    diverged: tally('diverged'),
     skippedWrites: pick('totalBlockedExternalWrites', runs.reduce((sum, run) => sum + run.skippedWrites, 0)),
-    inconclusive: pick('inconclusiveRuns', tally('inconclusive')),
-    errors: pick('newErrors', tally('error')),
+    inconclusive: tally('inconclusive') + (total - runs.length),
+    errors: tally('error'),
   };
 }
 
@@ -335,6 +336,9 @@ export interface RecentTriggerEvent {
   readonly receivedAt: string;
   readonly eventName?: string;
   readonly topic?: string;
+  readonly shopDomain?: string;
+  readonly shopId?: string;
+  readonly personKey?: string;
   readonly payload: Row;
   readonly matchedFilter?: boolean;
   readonly runId?: string;
@@ -366,11 +370,17 @@ export function normalizeRecentEvents(raw: unknown): RecentEventsResult {
     const eventName = str(item.eventName) ?? str(item.topic) ?? flowEventName;
     const runId = str(item.runId);
     const topic = str(item.topic);
+    const shopDomain = str(item.shopDomain);
+    const shopId = str(item.shopId) ?? (typeof item.shopId === 'number' && Number.isFinite(item.shopId) ? String(item.shopId) : undefined);
+    const personKey = str(item.personKey);
     events.push({
       eventId,
       receivedAt: str(item.receivedAt) ?? '',
       ...(eventName ? { eventName } : {}),
       ...(topic ? { topic } : {}),
+      ...(shopDomain ? { shopDomain } : {}),
+      ...(shopId ? { shopId } : {}),
+      ...(personKey ? { personKey } : {}),
       payload: item.payload,
       ...(typeof item.matchedFilter === 'boolean' ? { matchedFilter: item.matchedFilter } : {}),
       ...(runId ? { runId } : {}),

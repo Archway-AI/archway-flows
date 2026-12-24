@@ -467,29 +467,44 @@ export interface RecentEventInput {
   readonly eventId: string;
   readonly eventName?: string;
   readonly topic?: string;
+  readonly shopDomain?: string;
+  readonly shopId?: string;
+  readonly personKey?: string;
   readonly receivedAt?: string;
   readonly payload: Record<string, unknown>;
 }
 
+const CONNECTIONS_CONTEXT_KEYS = ['topic', 'shopDomain', 'shopId', 'personKey'] as const;
+
+function connectionsContext(event: RecentEventInput, payload: Record<string, unknown>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const key of CONNECTIONS_CONTEXT_KEYS) {
+    if (payload[key] !== undefined) continue;
+    const value = event[key];
+    if (typeof value === 'string' && value.trim() !== '') out[key] = value;
+  }
+  return out;
+}
+
 function recentEventEnvelope(event: RecentEventInput): Record<string, unknown> {
-  const topic = event.topic ?? event.eventName;
   if (isRecord(event.payload.properties)) {
     return {
       ...event.payload,
       event_id: event.payload.event_id ?? event.eventId,
       ...(event.payload.eventName === undefined && event.eventName ? { eventName: event.eventName } : {}),
-      ...(event.payload.topic === undefined && topic ? { topic } : {}),
+      ...connectionsContext(event, event.payload),
     };
   }
   return {
     event_id: event.eventId,
     ...(event.eventName ? { eventName: event.eventName } : {}),
-    ...(topic ? { topic } : {}),
+    ...connectionsContext(event, {}),
     properties: event.payload,
   };
 }
 
 function isWebhookEnvelope(payload: Record<string, unknown>): boolean {
+  if (typeof payload.provider === 'string' && typeof payload.eventType === 'string' && payload.payload !== undefined) return true;
   return isRecord(payload.headers) && (payload.payload !== undefined || payload.body !== undefined);
 }
 

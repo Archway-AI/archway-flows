@@ -13,24 +13,29 @@ import { RecentEventsPanel, TriggerTesterModal } from '../../components/TriggerT
 import {
   buildInputSuggestions,
   buildPreviewInput,
+  buildPreviewWorkerSource,
+  buildSandboxBootstrap,
   buildSandboxSrcdoc,
   createSandboxPreviewRunner,
   executeCodePreview,
   filterInputSuggestions,
   HIGHLIGHT_MAX_CHARS,
   insertAtSelection,
+  lockDownWorkerScope,
   prepareCodeForExecution,
   runCodePreview,
   tokenizeCode,
   DEFAULT_CODE_PREVIEW_LIMITS,
   SANDBOX_CSP,
+  SANDBOX_GRACE_MS,
+  SANDBOX_HANDSHAKE,
   type CodePreviewExecution,
   type CodePreviewRequest,
   type CodePreviewResult,
   type CodePreviewRunner,
   type SandboxEnvironment,
   type SandboxFrame,
-  type SandboxMessage,
+  type SandboxPort,
 } from '../code-editor-utils';
 import {
   applyCredentialMappingDrafts,
@@ -71,43 +76,63 @@ const okExecution: CodePreviewExecution = { ok: true, logs: [], returned: true, 
 interface FakeFrame extends SandboxFrame {
   attributes: Record<string, string>;
   removed: boolean;
+  handshakes: Array<{ message: unknown; targetOrigin: string; transfer: unknown[] }>;
+  load(): void;
 }
 
-function createFakeSandbox(nonces: string[] = ['nonce-1']) {
+interface FakePort extends SandboxPort {
+  closed: boolean;
+}
+
+function createFakeSandbox(options: { channel?: boolean } = {}) {
   const frames: FakeFrame[] = [];
-  let listener: ((message: SandboxMessage) => void) | undefined;
-  let issued = 0;
+  const ports: FakePort[] = [];
   const environment: SandboxEnvironment = {
     createFrame: () => {
+      const listeners: Array<() => void> = [];
+      const handshakes: FakeFrame['handshakes'] = [];
       const frame: FakeFrame = {
         attributes: {},
         srcdoc: '',
         removed: false,
-        contentWindow: { frame: frames.length },
+        handshakes,
+        contentWindow: { postMessage: (message, targetOrigin, transfer) => handshakes.push({ message, targetOrigin, transfer }) },
         setAttribute(name, value) {
           frame.attributes[name] = value;
         },
         remove() {
           frame.removed = true;
         },
+        addEventListener(_type, listener) {
+          listeners.push(listener);
+        },
+        load() {
+          listeners.splice(0).forEach(listener => listener());
+        },
       };
       frames.push(frame);
       return frame;
     },
     attach: noop,
-    listen: handler => {
-      listener = handler;
-      return () => {
-        listener = undefined;
+    createChannel: () => {
+      if (options.channel === false) return null;
+      const port: FakePort = {
+        onmessage: null,
+        closed: false,
+        postMessage: noop,
+        close() {
+          port.closed = true;
+        },
       };
+      ports.push(port);
+      return { port1: port, port2: { transferable: ports.length } };
     },
-    nonce: () => nonces[Math.min(issued++, nonces.length - 1)] ?? null,
   };
   return {
     environment,
     frames,
-    deliver: (message: SandboxMessage) => listener?.(message),
-    listening: () => listener !== undefined,
+    ports,
+    reply: (index: number, data: unknown) => ports[index]!.onmessage?.({ data }),
   };
 }
 
@@ -177,6 +202,35 @@ describe('Wave 5C code preview compile parity with flows-js-runner', () => {
     expect((await run('export default function run() {}\nexport default function other() {}')).stage).toBe('compile');
   });
 
+  it('rejects TypeScript-only imports and exports before type stripping like compiler.rs', async () => {
+    for (const source of [
+      'export interface Foo { a: number }\nexport default (input: Foo) => input.a;',
+      "import type { X } from 'y';\nexport default (input: X) => 1;",
+      'export type Row = { id: string };\nexport default () => 1;',
+      "import x = require('y');\nexport default () => 1;",
+    ]) {
+      const result = await run(source, {}, 'typescript');
+      expect(result.stage, source).toBe('compile');
+      expect(result.stage === 'compile' && result.error, source).toMatch(/not allowed/);
+    }
+  });
+
+  it('accepts names, keys, and template literals that production accepts', async () => {
+    expect(returnedValue(await run('export default () => { const parent = 1; const location = "US"; return { parent, location }; }'))).toEqual({
+      parent: 1,
+      location: 'US',
+    });
+    expect(returnedValue(await run('const parent = 2;\nconst location = "CA";\nexport default () => [parent, location];'))).toEqual([2, 'CA']);
+    expect(returnedValue(await run('export default () => ({ import: 1, export: 2 })'))).toEqual({ import: 1, export: 2 });
+    expect(returnedValue(await run('const keys = { import: 1 };\nexport default () => keys.import + ({ export: 2 }).export;'))).toBe(3);
+    expect(returnedValue(await run('const api = { import() { return 5; } };\nexport default () => api.import();'))).toBe(5);
+    expect(returnedValue(await run("export default (input) => `${input.s.replace(/'/g, \"\")}`;", { s: "it's" }))).toBe('its');
+    expect(returnedValue(await run('export default (input) => `a${input.s.replace(/"/g, "")}b${`c${/}/.test("}") ? 1 : 0}`}`;', { s: '"x"' }))).toBe('axbc1');
+    expect(tokenizeCode("`${s.replace(/'/g, \"\")}`").map(token => token.kind)).toEqual(['string']);
+    expect(tokenizeCode("`${s.replace(/'/g, \"\")}`")[0]!.unterminated).toBeUndefined();
+    expect(returnedValue(await run('export default () => ({ import: 1, export: 2 })', {}, 'typescript'))).toEqual({ import: 1, export: 2 });
+  });
+
   it('reports async results and warns when console is used', async () => {
     const asyncRun = await run('export default async function run(input) { return 1; }');
     expect(asyncRun.stage === 'run' && asyncRun.error).toMatch(/Async/);
@@ -204,7 +258,7 @@ describe('Wave 5C code preview compile parity with flows-js-runner', () => {
     expect(html).toContain('Preview log (not available in production runner)');
   });
 
-  it('caps logs and output, serializes returns, and shadows DOM and network globals', async () => {
+  it('caps logs and output, serializes returns, and keeps the caller input untouched', async () => {
     const capped = await runCodePreview('for (let i = 0; i < 500; i += 1) console.log(i);\nreturn "x".repeat(100);', 'javascript', {}, {
       runner: inlineRunner,
       limits: { maxLogEntries: 5, maxOutputChars: 20 },
@@ -212,12 +266,6 @@ describe('Wave 5C code preview compile parity with flows-js-runner', () => {
     expect(capped.stage === 'run' && capped.logs.length).toBe(5);
     expect(capped.stage === 'run' && capped.truncated).toBe(true);
     expect(capped.stage === 'run' && capped.returnJson?.length).toBe(20);
-    const probe = await run(
-      'return [typeof window, typeof document, typeof globalThis, typeof fetch, typeof XMLHttpRequest, typeof parent, typeof top, typeof process, typeof require];',
-    );
-    expect(returnedValue(probe)).toEqual(Array(9).fill('undefined'));
-    const circular = executeCodePreview(request('const a = {}; a.a = a; return a;'));
-    expect(circular.error).toMatch(/serializable/);
     const input = { a: 1 };
     executeCodePreview(request('input.a = 99; return 1;', input));
     expect(input.a).toBe(1);
@@ -225,6 +273,55 @@ describe('Wave 5C code preview compile parity with flows-js-runner', () => {
     expect((await run('throw new Error("boom");')).stage === 'run').toBe(true);
     expect((await runCodePreview('return 1;', 'javascript', {}, { runner: null })).stage).toBe('unavailable');
     expect((await run('   ')).stage).toBe('compile');
+  });
+});
+
+describe('Wave 5C preview output matches the production runner', () => {
+  const run = (source: string, input: unknown = {}) => runCodePreview(source, 'javascript', input, { runner: inlineRunner });
+  const rejected = async (source: string, pattern: RegExp) => {
+    const result = await run(source);
+    expect(result.stage, source).toBe('run');
+    expect(result.ok, source).toBe(false);
+    expect(result.stage === 'run' && result.error, source).toMatch(pattern);
+  };
+
+  it('rejects an undefined return and undefined property values', async () => {
+    await rejected('export default () => undefined', /returned undefined/);
+    await rejected('export default () => {}', /returned undefined/);
+    await rejected('export default () => ({ a: 1, b: undefined })', /return\.b: undefined is not allowed/);
+    await rejected('export default () => [1, undefined]', /return\[1\]: undefined is not allowed/);
+  });
+
+  it('rejects non-finite numbers and negative zero', async () => {
+    await rejected('export default () => NaN', /NaN is not a JSON number/);
+    await rejected('export default () => ({ n: Infinity })', /return\.n: Infinity is not a JSON number/);
+    await rejected('export default () => [-Infinity]', /-Infinity is not a JSON number/);
+    await rejected('export default () => -0', /-0 is not a JSON number/);
+  });
+
+  it('rejects Date, Map, Set, RegExp, class instances, BigInt, functions, and symbols', async () => {
+    await rejected('export default () => ({ when: new Date(0) })', /return\.when: Date values are not allowed/);
+    await rejected('export default () => new Map()', /Map values are not allowed/);
+    await rejected('export default () => new Set([1])', /Set values are not allowed/);
+    await rejected('export default () => ({ re: /x/ })', /RegExp values are not allowed/);
+    await rejected('class A { constructor() { this.a = 1; } }\nexport default () => new A()', /class instances values are not allowed/);
+    await rejected('export default () => ({ big: BigInt(1) })', /BigInt is not allowed/);
+    await rejected('export default () => ({ fn() {} })', /functions are not allowed/);
+    await rejected('export default () => ({ s: Symbol("x") })', /symbols are not allowed/);
+    await rejected('export default () => ({ [Symbol("k")]: 1 })', /symbol keys are not allowed/);
+  });
+
+  it('rejects circular references, sparse arrays, accessors, and unsafe keys', async () => {
+    await rejected('const a = {}; a.self = a;\nexport default () => a', /return\.self: circular reference/);
+    await rejected('const list = []; list.push(list);\nexport default () => list', /circular reference/);
+    await rejected('export default () => [1, , 3]', /sparse arrays/);
+    await rejected('export default () => ({ get x() { return 1; } })', /getters, setters/);
+    await rejected('export default () => JSON.parse(\'{"__proto__": 1}\')', /"__proto__" is not allowed/);
+  });
+
+  it('accepts shared non-circular references, null prototypes, and nested plain JSON', async () => {
+    const shared = await run('const leaf = { v: 1 };\nexport default () => ({ a: leaf, b: leaf, c: Object.assign(Object.create(null), { d: [true, null, "s", 1.5] }) })');
+    expect(returnedValue(shared)).toEqual({ a: { v: 1 }, b: { v: 1 }, c: { d: [true, null, 's', 1.5] } });
   });
 });
 
@@ -311,101 +408,178 @@ describe('Wave 5C isolated null-origin sandbox', () => {
     vi.useRealTimers();
   });
 
-  it('builds a srcdoc with the strict CSP and no network or same-origin surface', () => {
-    const srcdoc = buildSandboxSrcdoc(request('return input.a;', { a: 1 }), 'nonce-1');
-    expect(SANDBOX_CSP).toBe("default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; connect-src 'none'; img-src 'none'; form-action 'none';");
+  it('builds a static srcdoc with the strict CSP, a strict bootstrap, and no nonce or same-origin surface', () => {
+    expect(SANDBOX_CSP).toBe(
+      "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; worker-src blob:; connect-src 'none'; img-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'",
+    );
+    const srcdoc = buildSandboxSrcdoc();
     expect(srcdoc).toContain(`<meta http-equiv="Content-Security-Policy" content="${SANDBOX_CSP}">`);
-    expect(srcdoc).toContain("connect-src 'none'");
     expect(srcdoc).not.toContain('allow-same-origin');
-    const hostile = buildSandboxSrcdoc(request('return "</script><script>alert(1)</script>";', { html: '</script>' }), 'nonce-1');
+    expect(srcdoc).not.toMatch(/nonce/i);
+    expect(srcdoc.split('</script>').length - 1).toBe(1);
+    expect(buildSandboxBootstrap()).toMatch(/^\(function \(\) \{\n'use strict';/);
+    expect(buildPreviewWorkerSource()).toMatch(/^\(function \(\) \{\n'use strict';/);
+    const hostile = buildSandboxSrcdoc('</script><script>alert(1)</script>');
     expect(hostile.split('</script>').length - 1).toBe(1);
   });
 
-  it('runs the embedded script, removes itself, and replies with the nonce captured in its closure', () => {
-    const srcdoc = buildSandboxSrcdoc(request('return input.a + 4;', { a: 1 }), 'nonce-1');
-    const script = srcdoc.slice(srcdoc.indexOf('<script>') + 8, srcdoc.lastIndexOf('</script>'));
-    const posted: Array<[unknown, string]> = [];
-    const removed: unknown[] = [];
+  it('runs user code in a Blob Worker created by the bootstrap and replies only on the transferred port', () => {
+    const blobs = new Map<string, string>();
+    const replies: unknown[] = [];
+    const events = { terminated: 0, revoked: [] as string[], closed: 0 };
+    const listeners: Array<(event: unknown) => void> = [];
+    const parent = {};
+    class FakeBlob {
+      constructor(readonly parts: string[]) {}
+    }
+    class FakeWorker {
+      onmessage: ((event: { data: unknown }) => void) | null = null;
+      onerror: unknown = null;
+      private readonly scope: Record<string, unknown>;
+      constructor(url: string) {
+        const prototype = { fetch: () => 'network', importScripts: noop, navigator: {}, postMessage: noop };
+        const scope = Object.create(prototype) as Record<string, unknown>;
+        scope.postMessage = (data: unknown) => this.onmessage?.({ data });
+        this.scope = scope;
+        new Function('self', blobs.get(url)!)(scope);
+        expect(scope.fetch).toBeUndefined();
+        expect(Object.getPrototypeOf(scope).fetch).toBeUndefined();
+      }
+      postMessage(data: unknown) {
+        (this.scope.onmessage as (event: { data: unknown }) => void)({ data });
+      }
+      terminate() {
+        events.terminated += 1;
+      }
+    }
     const fakeWindow = {
-      parent: { postMessage: (message: unknown, target: string) => posted.push([message, target]) },
+      parent,
+      addEventListener: (_type: string, listener: (event: unknown) => void) => listeners.push(listener),
+      removeEventListener: (_type: string, listener: (event: unknown) => void) => listeners.splice(listeners.indexOf(listener), 1),
     };
-    const fakeDocument = { currentScript: { parentNode: { removeChild: (node: unknown) => removed.push(node) } } };
-    new Function('window', 'document', script)(fakeWindow, fakeDocument);
-    expect(removed).toHaveLength(1);
-    expect(posted).toHaveLength(1);
-    const [message, target] = posted[0]!;
-    expect(target).toBe('*');
-    expect((message as { nonce: string }).nonce).toBe('nonce-1');
-    expect(JSON.parse((message as { execution: string }).execution)).toMatchObject({ ok: true, returnJson: '5' });
-    expect(Object.keys(fakeWindow)).not.toContain('nonce');
+    const fakeUrl = {
+      createObjectURL: (blob: FakeBlob) => {
+        const url = `blob:null/${blobs.size}`;
+        blobs.set(url, blob.parts.join(''));
+        return url;
+      },
+      revokeObjectURL: (url: string) => events.revoked.push(url),
+    };
+    const port = { postMessage: (message: unknown) => replies.push(message), close: () => (events.closed += 1) };
+    new Function('window', 'Blob', 'URL', 'Worker', 'setTimeout', 'clearTimeout', buildSandboxBootstrap())(
+      fakeWindow,
+      FakeBlob,
+      fakeUrl,
+      FakeWorker,
+      () => 1,
+      noop,
+    );
+    expect(listeners).toHaveLength(1);
+    const payload = { type: SANDBOX_HANDSHAKE, request: request('return input.a + 4;', { a: 1 }) };
+    listeners[0]!({ source: {}, ports: [port], data: payload });
+    listeners[0]!({ source: parent, ports: [], data: payload });
+    listeners[0]!({ source: parent, ports: [port], data: { type: 'other' } });
+    expect(replies).toHaveLength(0);
+    listeners[0]!({ source: parent, ports: [port], data: payload });
+    expect(listeners).toHaveLength(0);
+    expect(replies).toHaveLength(1);
+    const reply = replies[0] as { kind: string; execution: string };
+    expect(reply.kind).toBe('execution');
+    expect(JSON.parse(reply.execution)).toMatchObject({ ok: true, returnJson: '5' });
+    expect(events).toEqual({ terminated: 1, revoked: ['blob:null/0'], closed: 1 });
   });
 
-  it('creates a sandbox="allow-scripts" iframe and settles on the first nonce-bound reply from its own window', async () => {
+  it('locks down network, navigation, messaging, and nested-worker globals on the worker scope and its prototypes', () => {
+    const sent: unknown[] = [];
+    const base = { fetch: noop, XMLHttpRequest: noop, WebSocket: noop, EventSource: noop, importScripts: noop, navigator: {}, Worker: noop };
+    const middle = Object.create(base) as Record<string, unknown>;
+    middle.postMessage = function (this: unknown, message: unknown) {
+      sent.push([this === scope, message]);
+    };
+    middle.close = noop;
+    const scope = Object.create(middle) as Record<string, unknown>;
+    const send = lockDownWorkerScope(scope);
+    for (const name of ['fetch', 'XMLHttpRequest', 'WebSocket', 'EventSource', 'importScripts', 'navigator', 'Worker', 'postMessage', 'close']) {
+      expect(scope[name], name).toBeUndefined();
+      expect(Object.getOwnPropertyDescriptor(scope, name)?.configurable, name).toBe(false);
+      expect(() => {
+        delete scope[name];
+      }, name).toThrow(TypeError);
+    }
+    expect((base as Record<string, unknown>).fetch).toBeUndefined();
+    expect(middle.postMessage).toBeUndefined();
+    send('done');
+    expect(sent).toEqual([[true, 'done']]);
+  });
+
+  it('creates a sandbox="allow-scripts" iframe, transfers port2 on load, and settles from port1 replies only', async () => {
     const sandbox = createFakeSandbox();
     const runner = createSandboxPreviewRunner(sandbox.environment)!;
-    const pending = runner(request('return 5;'));
+    const pending = runner(request('return 5;', { a: 1 }));
     const frame = sandbox.frames[0]!;
     expect(frame.attributes.sandbox).toBe('allow-scripts');
     expect(Object.values(frame.attributes).join(' ')).not.toContain('allow-same-origin');
     expect(frame.srcdoc).toContain(SANDBOX_CSP);
-    expect(frame.srcdoc).toContain('nonce-1');
-    let settled = false;
-    void pending.then(() => {
-      settled = true;
-    });
-    const forged = { nonce: 'nonce-1', execution: JSON.stringify(okExecution) };
-    sandbox.deliver({ source: { other: true }, origin: 'null', data: forged });
-    sandbox.deliver({ source: frame.contentWindow, origin: 'https://studio.example', data: forged });
-    sandbox.deliver({ source: frame.contentWindow, origin: 'null', data: { nonce: 'guess', execution: JSON.stringify(okExecution) } });
-    sandbox.deliver({ source: null, origin: 'null', data: forged });
-    await Promise.resolve();
-    expect(settled).toBe(false);
-    expect(frame.removed).toBe(false);
-    sandbox.deliver({ source: frame.contentWindow, origin: 'null', data: forged });
-    const result = await pending;
-    expect(result).toMatchObject({ ok: true, returnJson: '5' });
+    expect(frame.handshakes).toHaveLength(0);
+    frame.load();
+    expect(frame.handshakes).toHaveLength(1);
+    const handshake = frame.handshakes[0]!;
+    expect(handshake.targetOrigin).toBe('*');
+    expect(handshake.transfer).toEqual([{ transferable: 1 }]);
+    expect(handshake.message).toEqual({ type: SANDBOX_HANDSHAKE, request: { code: 'return 5;', input: { a: 1 }, limits: DEFAULT_CODE_PREVIEW_LIMITS } });
+    expect(JSON.stringify(handshake.message)).not.toMatch(/nonce/i);
+    sandbox.reply(0, { kind: 'execution', execution: JSON.stringify(okExecution) });
+    expect(await pending).toMatchObject({ ok: true, returnJson: '5' });
     expect(frame.removed).toBe(true);
-    expect(sandbox.listening()).toBe(false);
+    expect(sandbox.ports[0]!.closed).toBe(true);
+    expect(sandbox.ports[0]!.onmessage).toBeNull();
   });
 
-  it('terminates and removes the iframe after the timeout', async () => {
+  it('maps worker failures, iframe timeouts, and malformed replies to errors', async () => {
+    const sandbox = createFakeSandbox();
+    const runner = createSandboxPreviewRunner(sandbox.environment)!;
+    const malformed = runner(request('return 1;'));
+    sandbox.reply(0, { kind: 'execution', execution: '{"ok":"yes"}' });
+    expect((await malformed).error).toBe('Preview returned an invalid result');
+    const unknown = runner(request('return 1;'));
+    sandbox.reply(1, 'hello');
+    expect((await unknown).error).toBe('Preview returned an invalid result');
+    const failed = runner(request('return 1;'));
+    sandbox.reply(2, { kind: 'failure', error: 'Preview worker could not start' });
+    expect((await failed).error).toBe('Preview worker could not start');
+    const stopped = runner(request('while (true) {}'));
+    sandbox.reply(3, { kind: 'timeout' });
+    expect((await stopped).error).toBe('Preview stopped after 1500 ms');
+    expect(sandbox.frames.every(frame => frame.removed)).toBe(true);
+    expect(sandbox.ports.every(port => port.closed)).toBe(true);
+  });
+
+  it('removes the iframe and closes the port when the iframe never answers', async () => {
     vi.useFakeTimers();
     const sandbox = createFakeSandbox();
     const runner = createSandboxPreviewRunner(sandbox.environment)!;
     const pending = runner({ ...request('while (true) {}'), limits: { ...DEFAULT_CODE_PREVIEW_LIMITS, timeoutMs: 1500 } });
-    vi.advanceTimersByTime(1499);
+    sandbox.frames[0]!.load();
+    vi.advanceTimersByTime(1500 + SANDBOX_GRACE_MS - 1);
     expect(sandbox.frames[0]!.removed).toBe(false);
     vi.advanceTimersByTime(1);
     const result = await pending;
     expect(result.ok).toBe(false);
     expect(result.error).toBe('Preview stopped after 1500 ms');
     expect(sandbox.frames[0]!.removed).toBe(true);
-    expect(sandbox.listening()).toBe(false);
+    expect(sandbox.ports[0]!.closed).toBe(true);
+    sandbox.frames[0]!.load();
+    expect(sandbox.frames[0]!.handshakes).toHaveLength(1);
   });
 
-  it('uses a fresh nonce per run and rejects malformed replies that carry it', async () => {
-    const sandbox = createFakeSandbox(['nonce-a', 'nonce-b']);
-    const runner = createSandboxPreviewRunner(sandbox.environment)!;
-    const first = runner(request('return 1;'));
-    sandbox.deliver({ source: sandbox.frames[0]!.contentWindow, origin: 'null', data: { nonce: 'nonce-a', execution: '{"ok":"yes"}' } });
-    expect((await first).error).toBe('Preview returned an invalid result');
-    const second = runner(request('return 2;'));
-    expect(sandbox.frames[1]!.srcdoc).toContain('nonce-b');
-    expect(sandbox.frames[1]!.srcdoc).not.toContain('nonce-a');
-    sandbox.deliver({ source: sandbox.frames[1]!.contentWindow, origin: 'null', data: { nonce: 'nonce-a', execution: JSON.stringify(okExecution) } });
-    sandbox.deliver({ source: sandbox.frames[1]!.contentWindow, origin: 'null', data: { nonce: 'nonce-b', execution: JSON.stringify(okExecution) } });
-    expect((await second).ok).toBe(true);
-  });
-
-  it('is unavailable without a DOM or a nonce source and no longer ships a Blob Worker', async () => {
+  it('is unavailable without a DOM or MessageChannel and rejects input it cannot clone', async () => {
     expect(createSandboxPreviewRunner(null)).toBeNull();
-    const sandbox = createFakeSandbox([]);
+    const noChannel = createSandboxPreviewRunner(createFakeSandbox({ channel: false }).environment)!;
+    expect((await noChannel(request('return 1;'))).error).toMatch(/not available/);
+    const sandbox = createFakeSandbox();
     const runner = createSandboxPreviewRunner(sandbox.environment)!;
-    expect((await runner(request('return 1;'))).error).toMatch(/secure browser context/);
-    const source = readFileSync(join(__dirname, '..', 'code-editor-utils.ts'), 'utf8');
-    for (const forbidden of ['new Blob', 'createObjectURL', 'new Worker', 'createWorkerPreviewRunner', 'allow-same-origin']) {
-      expect(source, forbidden).not.toContain(forbidden);
-    }
+    expect((await runner(request('return 1;', { big: BigInt(1) }))).error).toMatch(/not JSON serializable/);
+    expect(sandbox.frames).toHaveLength(0);
   });
 });
 
@@ -538,6 +712,32 @@ describe('Wave 5C JsonTreeDiff', () => {
     expect(html).toContain('not compared');
   });
 
+  it('never reports 0 changed when the node budget skips a change at index 2,900 of 3,000', () => {
+    const before = Array.from({ length: 3000 }, (_, index) => index);
+    const after = [...before];
+    after[2900] = -1;
+    const result = diffJsonTree(before, after);
+    expect(result.truncated).toBe(true);
+    expect(result.root.kind).toBe('changed');
+    expect(result.root.truncated).toBe('nodes');
+    const inspected = result.root.children!.length;
+    expect(inspected).toBeLessThan(2900);
+    expect(result.skipped).toBe(3000 - inspected);
+    expect(result.notCompared).toBe(result.stats.not_compared);
+    expect(result.notCompared).toBeGreaterThanOrEqual(result.skipped);
+    const html = renderToStaticMarkup(<JsonTreeDiff before={before} after={after} />);
+    expect(html).toContain(`Not fully compared (${result.notCompared} items skipped)`);
+    expect(html).toContain('The values differ in items that were not shown.');
+    expect(html).not.toMatch(/(^|[^0-9])0 changed/);
+    const equal = diffJsonTree(before, [...before]);
+    expect(equal.root.kind).toBe('unchanged');
+    expect(equal.skipped).toBe(3000 - equal.root.children!.length);
+    const full = diffJsonTree([1, 2], [1, 3]);
+    expect(full).toMatchObject({ truncated: false, skipped: 0, notCompared: 0 });
+    const fullHtml = renderToStaticMarkup(<JsonTreeDiff before={[1, 2]} after={[1, 3]} />);
+    expect(fullHtml).not.toContain('Not fully compared');
+  });
+
   it('truncates very long keys and paths so large keys cannot explode the markup', () => {
     const longKey = 'k'.repeat(200_000);
     const result = diffJsonTree({ [longKey]: { [longKey]: 1 } }, { [longKey]: { [longKey]: 2 } });
@@ -630,6 +830,49 @@ describe('Wave 5C shadow replay gate', () => {
     expect(html).not.toMatch(/(^|[^0-9])0 diverged/);
     expect(html).toContain('+ added notify');
     expect(html).toContain('I reviewed the differences');
+  });
+
+  it('counts a run that fails in production and in the draft as an error in both the row and the summary', () => {
+    const report = normalizeShadowReplayResponse({
+      ok: true,
+      results: [
+        { runId: 'run_both', branchRouteDiff: { routesMatch: true, historicalNodes: ['a'], candidateNodes: ['a'] }, statusDiff: { historicalStatus: 'failed', candidateStatus: 'failed', newError: false } },
+        rawResponse.results[0],
+      ],
+      summary: { totalReplayed: 2, matchingRoutes: 2, divergedRoutes: 0, newErrors: 0, resolvedErrors: 0, inconclusiveRuns: 0, totalBlockedExternalWrites: 2 },
+    });
+    expect(report.runs.map(run => run.verdict)).toEqual(['error', 'matched']);
+    expect(report.summary).toMatchObject({ total: 2, matched: 1, diverged: 0, errors: 1, inconclusive: 0 });
+    expect(resolveShadowGateOutcome(report.summary)).toBe('diverged');
+    const html = gate(report);
+    expect(html).toContain('<dt>errors</dt><dd class="mono">1</dd>');
+    expect(html).toContain('1 failed in the draft');
+  });
+
+  it('counts a resolved production error as diverged in both the row and the summary', () => {
+    const report = normalizeShadowReplayResponse({
+      ok: true,
+      results: [
+        { runId: 'run_fixed', branchRouteDiff: { routesMatch: true, historicalNodes: ['a'], candidateNodes: ['a'] }, statusDiff: { historicalStatus: 'failed', candidateStatus: 'succeeded', resolvedError: true } },
+      ],
+      summary: { totalReplayed: 1, matchingRoutes: 1, divergedRoutes: 0, newErrors: 0, resolvedErrors: 1, inconclusiveRuns: 0, totalBlockedExternalWrites: 0 },
+    });
+    expect(report.runs[0]!.verdict).toBe('diverged');
+    expect(report.summary).toMatchObject({ total: 1, matched: 0, diverged: 1, errors: 0 });
+    const html = gate(report);
+    expect(html).toContain('<dt>diverged</dt><dd class="mono">1</dd>');
+    expect(html).toContain('1 diverged');
+    expect(html).not.toMatch(/(^|[^0-9])0 diverged/);
+  });
+
+  it('keeps every summary count equal to the per-row verdicts and treats unseen server runs as inconclusive', () => {
+    const report = normalizeShadowReplayResponse({ ...rawResponse, summary: { totalReplayed: 6, divergedRoutes: 0, newErrors: 0, inconclusiveRuns: 0 } });
+    const count = (verdict: string) => report.runs.filter(run => run.verdict === verdict).length;
+    expect(report.summary.matched).toBe(count('matched'));
+    expect(report.summary.diverged).toBe(count('diverged'));
+    expect(report.summary.errors).toBe(count('error'));
+    expect(report.summary.total).toBe(6);
+    expect(report.summary.inconclusive).toBe(count('inconclusive') + 2);
   });
 
   it('requires an explicit acknowledgement for inconclusive runs', () => {
@@ -967,6 +1210,64 @@ describe('Wave 5C trigger tester recent events', () => {
     });
     const blocked = applyRecentEventToDrafts(connections, { eventId: 'evt_5', payload: { constructor: 1 } }, 'manual');
     expect(blocked.ok).toBe(false);
+  });
+
+  it('treats a stored provider envelope without headers as an envelope instead of wrapping it again', () => {
+    const stored = { provider: 'shopify', eventType: 'orders/create', payload: { id: 11, total: '5.00' } };
+    const applied = applyRecentEventToDrafts(trigger, { eventId: 'evt_6', topic: 'orders/create', payload: stored }, 'webhook');
+    if (!applied.ok) throw new Error(applied.error);
+    const draft = applied.patch.webhook!;
+    expect(JSON.parse(draft.bodyText)).toEqual({ id: 11, total: '5.00' });
+    expect(draft.eventType).toBe('orders/create');
+    const built = buildWebhookTriggerPayload({ trigger, bodyText: draft.bodyText, headers: draft.headers, deliveryId: draft.deliveryId, eventType: draft.eventType });
+    expect(built.ok && built.payload.payload).toEqual({ id: 11, total: '5.00' });
+    expect(built.ok && JSON.stringify(built.payload.payload)).not.toContain('provider');
+    const plain = applyRecentEventToDrafts(trigger, { eventId: 'evt_7', payload: { provider: 'acme', payload: 'x' } }, 'webhook');
+    if (!plain.ok) throw new Error(plain.error);
+    expect(JSON.parse(plain.patch.webhook!.bodyText)).toEqual({ provider: 'acme', payload: 'x' });
+  });
+
+  it('never invents a connections topic from eventName and keeps real topic, shop, and person context', () => {
+    const named = applyRecentEventToDrafts(connections, { eventId: 'evt_8', eventName: 'shopify_orders_create', payload: { id: 1 } }, 'manual');
+    if (!named.ok) throw new Error(named.error);
+    const namedPin = JSON.parse(named.patch.manual!.payloadText) as Record<string, unknown>;
+    expect(namedPin).toEqual({ event_id: 'evt_8', eventName: 'shopify_orders_create', properties: { id: 1 } });
+    expect('topic' in namedPin).toBe(false);
+    const wrapped = applyRecentEventToDrafts(
+      connections,
+      { eventId: 'evt_9', eventName: 'shopify_orders_create', payload: { event_id: 'evt_real', properties: { id: 2 } } },
+      'manual',
+    );
+    if (!wrapped.ok) throw new Error(wrapped.error);
+    expect('topic' in (JSON.parse(wrapped.patch.manual!.payloadText) as Record<string, unknown>)).toBe(false);
+    const normalized = normalizeRecentEvents({
+      ok: true,
+      eventName: 'shopify_orders_create',
+      events: [
+        { eventId: 'evt_10', eventName: 'shopify_orders_create', topic: 'orders/create', shopDomain: 'a.myshopify.com', shopId: 42, personKey: 'per_1', payload: { id: 3 } },
+      ],
+    });
+    if (normalized.status !== 'ok') throw new Error('Expected ok');
+    const event = normalized.events[0]!;
+    expect(event).toMatchObject({ topic: 'orders/create', shopDomain: 'a.myshopify.com', shopId: '42', personKey: 'per_1' });
+    const rich = applyRecentEventToDrafts(connections, event, 'manual');
+    if (!rich.ok) throw new Error(rich.error);
+    expect(JSON.parse(rich.patch.manual!.payloadText)).toEqual({
+      event_id: 'evt_10',
+      eventName: 'shopify_orders_create',
+      topic: 'orders/create',
+      shopDomain: 'a.myshopify.com',
+      shopId: '42',
+      personKey: 'per_1',
+      properties: { id: 3 },
+    });
+    const kept = applyRecentEventToDrafts(
+      connections,
+      { ...event, payload: { event_id: 'evt_real', topic: 'orders/paid', shopDomain: 'b.myshopify.com', properties: {} } },
+      'manual',
+    );
+    if (!kept.ok) throw new Error(kept.error);
+    expect(JSON.parse(kept.patch.manual!.payloadText)).toMatchObject({ topic: 'orders/paid', shopDomain: 'b.myshopify.com', shopId: '42', personKey: 'per_1' });
   });
 
   it('renders the source switcher and the recent events picker inside TriggerTesterModal', () => {
