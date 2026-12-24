@@ -140,6 +140,9 @@ const resolveWebhookSecret = (ref: string): string | null => {
 };
 const trustedProxyHeader = parseTrustedProxyHeader(process.env.ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER);
 const trustedProxyHops = parseTrustedProxyHops(process.env.ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS);
+if (!trustedProxyHeader && trustedProxyHops === undefined) {
+  process.stderr.write(`${JSON.stringify({ level: 'warn', component: 'client_address', message: 'Caller addresses come from the connection peer address. Behind a proxy, set ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER to the edge header (cf-connecting-ip, do-connecting-ip or x-real-ip) or ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS.' })}\n`);
+}
 const publicBaseUrl = process.env.ARCHWAY_FLOWS_PUBLIC_URL?.trim() || consoleResourceUri || undefined;
 const blobDir = process.env.ARCHWAY_FLOWS_BLOB_DIR?.trim();
 const blobStore = blobDir ? new LocalDiskBlobStore(blobDir) : undefined;

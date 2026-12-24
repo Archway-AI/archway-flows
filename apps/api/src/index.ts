@@ -132,7 +132,7 @@ import { registerWave4AgentOpsRoutes } from './wave4-agent-ops.js';
 import { createVendorWebhookLifecycle, registerWave4VendorWebhookRoutes, type VendorCredentialResolver, type VendorWebhookLifecycleOutcome, type VendorWebhookStatusView, type WebhookSecretDeleter, type WebhookSecretStore } from './wave4-vendor-webhooks.js';
 import { createFlowRunStarter } from './wave4-run-start.js';
 import { resolveClientKey, type TrustedProxyHeader } from './client-address.js';
-import { LinkLimitExceededError, enforceLinkLimits, readLinkLimits, releaseLinkUsage, validateLinkLimitsUpdate, writeLinkLimits, type LinkUsageTarget } from './link-limits.js';
+import { LinkLimitExceededError, acquireLinkLock, effectiveLinkLimits, enforceLinkLimits, readLinkLimits, releaseLinkUsage, validateLinkLimitsUpdate, writeLinkLimits, type LinkUsageTarget } from './link-limits.js';
 import {
   DEFAULT_ORG_QUOTA,
   QuotaExceededError,
@@ -544,6 +544,7 @@ const MAX_SYNC_INGRESS_IN_FLIGHT_PER_LINK = 32;
 const MAX_SYNC_INGRESS_IN_FLIGHT_PER_CALLER = 2;
 const DEFAULT_SYNC_REPLY_WAIT_MS = 3_000;
 const SYNC_REPLY_POLL_MS = 200;
+const INGRESS_FINGERPRINT_SCOPE = 'ingress_request_fingerprint';
 
 function mergeSchedulePlans(a: ScheduleSyncPlan, b: ScheduleSyncPlan): ScheduleSyncPlan {
   const syncById = new Map<string, SyncScheduleRequest>();
@@ -590,20 +591,38 @@ function collectRespondNodeIds(definition: ObjectValue): string[] {
   return ids;
 }
 
-function hasPaidAnswerNode(definition: ObjectValue): boolean {
-  const scan = (nodes: unknown): boolean => {
-    if (!Array.isArray(nodes)) return false;
+const MAX_PAID_SCAN_DEPTH = 8;
+
+function hasPaidAnswerNode(definition: ObjectValue, subflows: Readonly<Record<string, ObjectValue>> = {}): boolean {
+  const visitedPins = new Set<string>();
+  const scan = (nodes: unknown, depth: number): boolean => {
+    if (!Array.isArray(nodes) || depth > MAX_PAID_SCAN_DEPTH) return false;
     for (const raw of nodes) {
       if (!object(raw)) continue;
       if (raw.type === 'agent' || raw.type === 'agent_loop') return true;
       if (raw.type === 'for_each') {
-        if (Array.isArray(raw.body) && scan(raw.body)) return true;
-        if (object(raw.body) && scan(raw.body.nodes)) return true;
+        if (Array.isArray(raw.body) && scan(raw.body, depth)) return true;
+        if (object(raw.body) && scan(raw.body.nodes, depth)) return true;
+      } else if (raw.type === 'subflow') {
+        if (object(raw.definition)) {
+          if (scan(raw.definition.nodes, depth + 1)) return true;
+          continue;
+        }
+        const ref = resolveExternalSubflowPin(raw);
+        if (!ref || visitedPins.has(ref.pin)) continue;
+        visitedPins.add(ref.pin);
+        const snapshot = Object.hasOwn(subflows, ref.pin) ? subflows[ref.pin] : undefined;
+        if (snapshot && object(snapshot) && scan(snapshot.nodes, depth + 1)) return true;
       }
     }
     return false;
   };
-  return scan(definition.nodes);
+  return scan(definition.nodes, 0);
+}
+
+function requestFingerprintsMatch(stored: unknown, incoming: string): boolean {
+  if (typeof stored !== 'string' || stored.length !== incoming.length) return false;
+  return timingSafeEqual(Buffer.from(stored, 'utf8'), Buffer.from(incoming, 'utf8'));
 }
 
 function storedSyncReply(outputJson: unknown): SyncWebhookResult | null {
@@ -1235,6 +1254,26 @@ async function markRunConfirmedStartedUnrecorded(client: PoolClient, runRecordId
     [runRecordId, attemptRunId],
   );
 }
+async function markRunStartFailedRow(
+  client: PoolClient,
+  runRecordId: string,
+  attemptRunId: string,
+  summary: string,
+  fallbackNowSec: number,
+): Promise<number | null> {
+  const updated = await client.query<{ started_sec?: number | string | null }>(
+    "UPDATE fl_runs SET status='start_failed',finished_at=now(),lease_expires_at=NULL,error_summary=$3 WHERE id=$1 AND status='pending' AND run_id=$2 AND error_summary IS DISTINCT FROM 'uncertain_in_flight' RETURNING FLOOR(EXTRACT(EPOCH FROM started_at))::bigint AS started_sec",
+    [runRecordId, attemptRunId, summary],
+  );
+  const row = updated.rows[0];
+  if (!row) return null;
+  const raw = row.started_sec;
+  return typeof raw === 'number' && Number.isFinite(raw)
+    ? raw
+    : typeof raw === 'string' && /^-?\d+$/.test(raw)
+      ? Number(raw)
+      : fallbackNowSec;
+}
 async function markRunStartFailedAndRefundRow(
   client: PoolClient,
   orgId: string,
@@ -1243,19 +1282,8 @@ async function markRunStartFailedAndRefundRow(
   summary: string,
   fallbackNowSec: number,
 ): Promise<boolean> {
-  const updated = await client.query<{ started_sec?: number | string | null }>(
-    "UPDATE fl_runs SET status='start_failed',finished_at=now(),lease_expires_at=NULL,error_summary=$3 WHERE id=$1 AND status='pending' AND run_id=$2 AND error_summary IS DISTINCT FROM 'uncertain_in_flight' RETURNING FLOOR(EXTRACT(EPOCH FROM started_at))::bigint AS started_sec",
-    [runRecordId, attemptRunId, summary],
-  );
-  const row = updated.rows[0];
-  if (!row) return false;
-  const raw = row.started_sec;
-  const startedSec =
-    typeof raw === 'number' && Number.isFinite(raw)
-      ? raw
-      : typeof raw === 'string' && /^-?\d+$/.test(raw)
-        ? Number(raw)
-        : fallbackNowSec;
+  const startedSec = await markRunStartFailedRow(client, runRecordId, attemptRunId, summary, fallbackNowSec);
+  if (startedSec === null) return false;
   await refundRunQuota(client, orgId, startedSec);
   return true;
 }
@@ -2059,15 +2087,16 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     }
     set.add(orgId);
   };
+  const enqueueRunCallbacks = async (txClient: PoolClient, txOrgId: string, reapedIds: readonly string[], atSec: number): Promise<void> => {
+    const enq = await safeEnqueueAgentCallbacksInTx(txClient, txOrgId, [...reapedIds], atSec);
+    if (enq > 0) queueDrainOnCommit(txClient, txOrgId);
+  };
   const consumeQuota = (client: PoolClient, orgId: string, nowSec: number, excludeRunId?: string, chargeRun = true) =>
     consumeRunQuota(client, orgId, nowSec, {
       ...(excludeRunId ? { excludeRunId } : {}),
       defaultQuota: defaultFreshQuota,
       chargeRun,
-      onReapedRuns: async (txClient, txOrgId, reapedIds, atSec) => {
-        const enq = await safeEnqueueAgentCallbacksInTx(txClient, txOrgId, reapedIds, atSec);
-        if (enq > 0) queueDrainOnCommit(txClient, txOrgId);
-      },
+      onReapedRuns: enqueueRunCallbacks,
     });
   const withCallbackCommitTx = async <T>(orgId: string, fn: (client: PoolClient) => Promise<T>): Promise<T> => {
     let txClient: PoolClient | null = null;
@@ -8736,10 +8765,10 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       if (!checked.ok) return checked;
       await writeLinkLimits(client, orgId, checked.stored);
       await recordAuditEvent(client, { orgId, actorId: 'platform-operator', actorRole: 'operator', action: 'link_limits.operator_updated', resourceType: 'org_link_limits', resourceId: orgId, summary: 'Operator updated public link limits', metadata: { ...checked.limits } });
-      return checked;
+      return { ...checked, effective: effectiveLinkLimits(checked.limits, quota) };
     });
     if (!updated.ok) return c.json({ ok: false, error: updated.error }, 400);
-    return c.json({ ok: true, org_id: orgId, ...updated.limits });
+    return c.json({ ok: true, org_id: orgId, ...updated.limits, effective: updated.effective });
   });
   app.get('/v1/usage', async (c) => {
     const identity = c.get('identity');
@@ -9746,6 +9775,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     let extraMeta: ObjectValue;
     let derivedPersonKey: string | undefined;
     let explicitIdempKey: string | undefined = idempHeader;
+    let fingerprintSource: ObjectValue;
+    const fingerprintActor = authMode === 'authenticated' ? actorMeta?.actorId ?? null : null;
 
     if (kind === 'form') {
       const allowedTopKeys = new Set(['fields', 'submissionId', 'metadata']);
@@ -9773,6 +9804,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       };
       derivedPersonKey = actorMeta?.actorId;
       extraMeta = { submission_id: submissionId };
+      fingerprintSource = { kind, fields: rawFields, actorId: fingerprintActor };
     } else {
       const allowedTopKeys = new Set(['message', 'messageId', 'sessionId', 'metadata']);
       for (const k of Object.keys(body)) {
@@ -9808,6 +9840,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         derivedPersonKey = actorMeta.actorId;
       }
       extraMeta = { message_id: messageId, session_id: sessionId };
+      fingerprintSource = {
+        kind,
+        message: body.message,
+        sessionId: typeof body.sessionId === 'string' ? body.sessionId.trim() : null,
+        metadata: metadata ?? null,
+        actorId: fingerprintActor,
+      };
     }
 
     if (object(trigger.filter)) {
@@ -9842,6 +9881,22 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           : null;
 
     const sigDigest = replayGuardSpec?.digest ?? null;
+    let requestFingerprint: string | null = null;
+    if (replayGuardSpec && !replayGuardSpec.isSignature && !replayGuardSpec.isTemporaryContentDedupe) {
+      try {
+        requestFingerprint = sha256Hex(canonicalizeJson(fingerprintSource));
+      } catch {
+        return noReferrerJson({ ok: false, error: `Invalid ${kind} payload` }, 400);
+      }
+    }
+    const fingerprintMatches = async (client: PoolClient, workflowId: string): Promise<boolean> => {
+      if (requestFingerprint === null) return true;
+      const storedFingerprint = await client.query<{ fingerprint: string | null }>(
+        "SELECT metadata_json->>'fingerprint' AS fingerprint FROM fl_dedupe_keys WHERE scope=$1 AND dedupe_key=$2",
+        [INGRESS_FINGERPRINT_SCOPE, workflowId],
+      );
+      return requestFingerprintsMatch(storedFingerprint.rows[0]?.fingerprint, requestFingerprint);
+    };
     const replayNonce = sigDigest ? randomUUID() : null;
     const initialId = randomUUID();
     const attemptRunId = `pending:${initialId}`;
@@ -9873,9 +9928,12 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       flowId: flow.id,
       kind,
       nowSec: now,
-      paidAnswer: kind === 'chat' && hasPaidAnswerNode(flow.definition_json),
+      paidAnswer: kind === 'chat' && hasPaidAnswerNode(flow.definition_json, flow.subflows),
+      defaultQuota: defaultFreshQuota,
     };
+    const linkLimitOptions = { onReapedRuns: enqueueRunCallbacks };
 
+    class IdempotencyConflict extends Error {}
     class FormDeliveryInProgress extends Error {}
     class FormDuplicateClaim extends Error {}
     class FormUnauthorizedClaim extends Error {}
@@ -9892,6 +9950,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
               [lookup.org_id, defaultWorkflowId],
             );
             const found = runRow.rows[0];
+            if (found && !(await fingerprintMatches(client, defaultWorkflowId))) return { kind: 'conflict' as const };
             if (!found || found.status === 'start_failed') return { kind: 'none' as const };
             const respondIds = collectRespondNodeIds(found.definition_json);
             if (respondIds.length > 0) {
@@ -9906,6 +9965,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             }
             return { kind: ['pending', 'queued', 'running', 'waiting', 'waiting_approval'].includes(found.status) ? 'open' as const : 'none' as const };
           });
+          if (stored.kind === 'conflict') return noReferrerJson({ ok: false, error: 'idempotency_conflict' }, 409);
           if (stored.kind === 'reply') return buildSyncHttpResponse(stored.reply);
           if (stored.kind === 'none' || Date.now() >= deadline) break;
           await new Promise(resolve => setTimeout(resolve, SYNC_REPLY_POLL_MS));
@@ -9918,6 +9978,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         | { kind: 'claimed'; id: string; paidAnswer: boolean; attemptRunId: string; workflowId: string; eventId: string; versionId: string; definition: ObjectValue; subflows: Record<string, ObjectValue>; versionCreatedAt?: unknown; strictMarker: boolean; event: ObjectValue; personKey: string | undefined; cancel: boolean };
       try {
         claimed = await withCallbackCommitTx(lookup.org_id, async client => {
+          await acquireLinkLock(client, linkUsage);
           let resolvedEventId = defaultEventId;
           let resolvedWorkflowId = defaultWorkflowId;
           if (sigDigest && replayNonce) {
@@ -9961,6 +10022,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
               [lookup.org_id, sigDigest, JSON.stringify(guardMeta), now],
             );
             if (replayGuard.rowCount === 0) {
+              if (!(await fingerprintMatches(client, resolvedWorkflowId))) throw new IdempotencyConflict();
               const existingGuard = await client.query<{ metadata_json: { state?: string } | null }>(
                 "SELECT metadata_json FROM fl_dedupe_keys WHERE scope='webhook_signature' AND dedupe_key=$1",
                 [sigDigest],
@@ -9969,6 +10031,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             }
           }
           const priorRun = await client.query<{ status: string }>('SELECT status FROM fl_runs WHERE workflow_id=$1', [resolvedWorkflowId]);
+          if (priorRun.rows[0] && !(await fingerprintMatches(client, resolvedWorkflowId))) throw new IdempotencyConflict();
           if (!priorRun.rows[0] || priorRun.rows[0].status === 'start_failed') {
             const reentry = await claimReentry(client, {
               orgId: lookup.org_id, flowId: flow.id, definition: flow.definition_json, event: eventPayload,
@@ -9994,8 +10057,15 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             [initialId, lookup.org_id, resolvedWorkflowId, attemptRunId, resolvedEventId, JSON.stringify(eventPayload), flow.id, lookup.subscription_id, tokenHash, flow.version_id, derivedPersonKey ?? null, cancelOnWithdrawal(flow.definition_json), now],
           );
           if (inserted.rows[0]) {
-            await enforceLinkLimits(client, { ...linkUsage, excludeRunId: inserted.rows[0].id });
+            await enforceLinkLimits(client, { ...linkUsage, excludeRunId: inserted.rows[0].id }, linkLimitOptions);
             await consumeQuota(client, lookup.org_id, now, inserted.rows[0].id, true);
+            if (requestFingerprint !== null) {
+              await client.query(
+                `INSERT INTO fl_dedupe_keys (org_id,scope,dedupe_key,metadata_json) VALUES ($1,$2,$3,$4::jsonb)
+                 ON CONFLICT (org_id,scope,dedupe_key) DO UPDATE SET metadata_json=EXCLUDED.metadata_json,created_at=now(),expires_at=NULL`,
+                [lookup.org_id, INGRESS_FINGERPRINT_SCOPE, resolvedWorkflowId, JSON.stringify({ fingerprint: requestFingerprint })],
+              );
+            }
             return {
               kind: 'claimed' as const,
               id: inserted.rows[0].id,
@@ -10042,11 +10112,12 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                   strictMarker = await hasStrictHttpV1Marker(client, row.flow_version_id);
                 }
               }
-              const reclaimPaid = kind === 'chat' && hasPaidAnswerNode(definition);
+              const reclaimPaid = kind === 'chat' && hasPaidAnswerNode(definition, subflows);
               if (row.prev_status === 'timed_out') {
+                await enforceLinkLimits(client, { ...linkUsage, paidAnswer: reclaimPaid, excludeRunId: row.id, chargeUsage: false }, linkLimitOptions);
                 await consumeQuota(client, lookup.org_id, now, row.id, false);
               } else if (row.prev_status !== 'pending') {
-                await enforceLinkLimits(client, { ...linkUsage, paidAnswer: reclaimPaid, excludeRunId: row.id });
+                await enforceLinkLimits(client, { ...linkUsage, paidAnswer: reclaimPaid, excludeRunId: row.id }, linkLimitOptions);
                 await consumeQuota(client, lookup.org_id, now, row.id, true);
               }
               return {
@@ -10084,6 +10155,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           throw new FormUnauthorizedClaim();
         });
       } catch (error) {
+        if (error instanceof IdempotencyConflict) return noReferrerJson({ ok: false, error: 'idempotency_conflict' }, 409);
         if (error instanceof FormDeliveryInProgress) return noReferrerJson({ ok: false, error: 'delivery_in_progress' }, 503, { 'Retry-After': '1' });
         if (error instanceof FormDuplicateClaim) {
           return noReferrerJson({ ok: false, error: replayGuardSpec?.isSignature ? 'duplicate_webhook_signature' : 'duplicate_submission' }, 409);
@@ -10118,10 +10190,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         );
       };
       const markStartFailed = async () => withCallbackCommitTx(lookup.org_id, async client => {
-        const transitioned = await markRunStartFailedAndRefund(client, lookup.org_id, claimedId, claimedAttempt, 'Workflow start failed', now);
-        if (transitioned) {
+        await acquireLinkLock(client, linkUsage);
+        const startedSec = await markRunStartFailedRow(client, claimedId, claimedAttempt, 'Workflow start failed', now);
+        if (startedSec !== null) {
+          await releaseLinkUsage(client, { ...linkUsage, paidAnswer: claimed.paidAnswer }, startedSec);
+          await refundRunQuota(client, lookup.org_id, startedSec);
+          await enqueueRunCallbacks(client, lookup.org_id, [claimedId], now);
           await releaseReentry(client, flow.id, workflowId);
-          await releaseLinkUsage(client, { ...linkUsage, paidAnswer: claimed.paidAnswer });
           if (sigDigest && replayNonce) {
             await client.query("DELETE FROM fl_dedupe_keys WHERE scope='webhook_signature' AND dedupe_key=$1 AND metadata_json->>'nonce'=$2", [sigDigest, replayNonce]);
           }

@@ -6,9 +6,13 @@ All notable changes to Archway Flows are documented in this file.
 
 ### Public forms and chat
 - Limits per link for open runs (25), runs per UTC day (1,000) and paid chat answers per UTC day (200), set per organization with `PUT /internal/orgs/{orgId}/link-limits`. A link over a limit answers `429` `link_limit_exceeded`.
+- Link limits in force are the lower of the configured value and one less than the matching organization quota. `null` resets the default without checking untouched values, and the response lists the values in force under `effective`.
+- Stale pending runs of a link are marked `timed_out` before its open-run limit is checked. A run counts against the UTC day it started, a run that fails to start is taken off that day, and a retried timed-out run must fit within the open-run limit.
+- `agent` and `agent_loop` steps inside embedded or pinned subflows count toward the paid chat answer limit.
 - At most 2 synchronous replies wait at once per link and caller address.
-- The caller address comes only from `ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER`, `ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS` or a signed Studio header; IPv6 is counted per `/64` and `::ffff:` addresses as IPv4.
-- A chat message or form submission sent again with the same ID returns the stored reply.
+- The caller address comes only from `ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER`, `ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS` or the optional `x-archway-forwarded-for` header signed with the internal secret; IPv6 is counted per `/64` and `::ffff:` addresses as IPv4.
+- Upgrade note: with neither `ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER` nor `ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS` set, callers are counted by the connection peer address and the API logs a warning at startup. Deployments behind a proxy set `ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER` to their edge header: `cf-connecting-ip`, `do-connecting-ip` or `x-real-ip`.
+- A chat message or form submission sent again with the same ID returns the stored reply only when its content and signed-in user match the first request; otherwise it answers `409` `idempotency_conflict`.
 - A required boolean form field must be `true`.
 
 ### Vendor webhook lifecycle

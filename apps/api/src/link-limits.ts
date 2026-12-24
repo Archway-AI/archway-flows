@@ -1,5 +1,5 @@
 import type { PoolClient } from 'pg';
-import { utcPeriodKeys, type OrgQuota } from './governance.js';
+import { DEFAULT_ORG_QUOTA, readOrgQuota, utcPeriodKeys, type OrgQuota } from './governance.js';
 
 export interface LinkLimits {
   readonly max_open_runs_per_link: number;
@@ -32,6 +32,13 @@ export interface LinkUsageTarget {
   readonly nowSec: number;
   readonly paidAnswer: boolean;
   readonly excludeRunId?: string;
+  readonly chargeUsage?: boolean;
+  readonly defaultQuota?: OrgQuota;
+}
+
+export interface LinkLimitOptions {
+  readonly stalePendingSec?: number;
+  readonly onReapedRuns?: (client: PoolClient, orgId: string, reapedIds: readonly string[], nowSec: number) => Promise<void>;
 }
 
 const LIMITS_NAMESPACE = 'public_link_limits';
@@ -41,6 +48,7 @@ const LIMIT_KEYS = Object.keys(DEFAULT_LINK_LIMITS) as Array<keyof LinkLimits>;
 const MAX_LINK_LIMIT = 10_000_000;
 const OPEN_STATUSES = ['pending', 'queued', 'running', 'waiting', 'waiting_approval'];
 const OPEN_RUN_RETRY_AFTER_SEC = 30;
+const DEFAULT_STALE_PENDING_SEC = 300;
 
 function validLimit(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= MAX_LINK_LIMIT;
@@ -64,6 +72,16 @@ export async function readLinkLimits(client: PoolClient, orgId: string): Promise
   return mergeLimits(res.rows[0]?.value_json);
 }
 
+export function effectiveLinkLimits(limits: LinkLimits, quota: OrgQuota): LinkLimits {
+  const below = (ceiling: number) => (ceiling > 1 ? ceiling - 1 : 1);
+  const dailyRuns = Math.min(limits.max_runs_per_day_per_link, below(quota.max_runs_per_day));
+  return {
+    max_open_runs_per_link: Math.min(limits.max_open_runs_per_link, below(quota.max_concurrent_runs)),
+    max_runs_per_day_per_link: dailyRuns,
+    max_paid_chat_answers_per_day_per_link: Math.min(limits.max_paid_chat_answers_per_day_per_link, dailyRuns),
+  };
+}
+
 export function validateLinkLimitsUpdate(
   input: unknown,
   current: LinkLimits,
@@ -72,6 +90,7 @@ export function validateLinkLimitsUpdate(
   if (input === null || typeof input !== 'object' || Array.isArray(input)) return { ok: false, error: 'Invalid link limits payload' };
   const body = input as Record<string, unknown>;
   const next: Record<string, number> = { ...current };
+  const provided = new Set<keyof LinkLimits>();
   const stored: Record<string, number> = {};
   for (const key of Object.keys(body)) {
     if (!(LIMIT_KEYS as string[]).includes(key)) return { ok: false, error: `Unexpected link limit: ${key}` };
@@ -85,15 +104,19 @@ export function validateLinkLimitsUpdate(
     }
     if (!validLimit(raw)) return { ok: false, error: `Invalid ${key}` };
     next[key] = raw;
+    provided.add(key);
   }
   const strictlyBelow = (value: number, ceiling: number) => ceiling <= 1 || value < ceiling;
-  if (!strictlyBelow(next.max_open_runs_per_link!, quota.max_concurrent_runs)) {
+  if (provided.has('max_open_runs_per_link') && !strictlyBelow(next.max_open_runs_per_link!, quota.max_concurrent_runs)) {
     return { ok: false, error: 'max_open_runs_per_link must be below the organization concurrent run quota' };
   }
-  if (!strictlyBelow(next.max_runs_per_day_per_link!, quota.max_runs_per_day)) {
+  if (provided.has('max_runs_per_day_per_link') && !strictlyBelow(next.max_runs_per_day_per_link!, quota.max_runs_per_day)) {
     return { ok: false, error: 'max_runs_per_day_per_link must be below the organization daily run quota' };
   }
-  if (next.max_paid_chat_answers_per_day_per_link! > next.max_runs_per_day_per_link!) {
+  if (
+    (provided.has('max_paid_chat_answers_per_day_per_link') || provided.has('max_runs_per_day_per_link')) &&
+    next.max_paid_chat_answers_per_day_per_link! > next.max_runs_per_day_per_link!
+  ) {
     return { ok: false, error: 'max_paid_chat_answers_per_day_per_link must not exceed max_runs_per_day_per_link' };
   }
   for (const key of LIMIT_KEYS) {
@@ -132,21 +155,65 @@ function secondsUntilNextUtcDay(nowSec: number): number {
   return Math.max(1, (Math.floor(nowSec / 86_400) + 1) * 86_400 - Math.floor(nowSec));
 }
 
-export async function enforceLinkLimits(client: PoolClient, target: LinkUsageTarget): Promise<void> {
+export async function acquireLinkLock(client: PoolClient, target: Pick<LinkUsageTarget, 'orgId' | 'flowId' | 'kind'>): Promise<void> {
   await client.query("SELECT pg_advisory_xact_lock(hashtextextended('link-limit:' || $1 || ':' || $2 || ':' || $3, 0))", [
     target.orgId,
     target.flowId,
     target.kind,
   ]);
-  const limits = await readLinkLimits(client, target.orgId);
+}
+
+async function countOpenLinkRuns(client: PoolClient, target: LinkUsageTarget): Promise<number> {
   const open = await client.query<{ open: number }>(
     `SELECT COUNT(*)::integer AS open FROM fl_runs
      WHERE org_id=$1 AND flow_id=$2 AND status = ANY($3::text[]) AND trigger_payload_json->>'type'=$4 AND id <> $5`,
     [target.orgId, target.flowId, OPEN_STATUSES, target.kind, target.excludeRunId ?? ''],
   );
-  if ((open.rows[0]?.open ?? 0) >= limits.max_open_runs_per_link) {
+  return open.rows[0]?.open ?? 0;
+}
+
+async function reapStaleLinkRuns(client: PoolClient, target: LinkUsageTarget, stalePendingSec: number): Promise<string[]> {
+  const reaped = await client.query<{ id: string }>(
+    `UPDATE fl_runs
+     SET status='timed_out', finished_at=now(), lease_expires_at=NULL,
+         error_summary=COALESCE(error_summary, 'Reaped stale pending run')
+     WHERE org_id=$1
+       AND id IN (
+         SELECT id FROM fl_runs
+         WHERE org_id=$1
+           AND flow_id=$2
+           AND status='pending'
+           AND run_id LIKE 'pending:%'
+           AND trigger_payload_json->>'type'=$3
+           AND started_at <= to_timestamp($4::double precision - $5::double precision)
+           AND COALESCE(lease_expires_at, started_at + interval '60 seconds') <= to_timestamp($4::double precision)
+           AND id <> $6
+         ORDER BY id ASC
+         FOR UPDATE SKIP LOCKED
+       )
+     RETURNING id`,
+    [target.orgId, target.flowId, target.kind, target.nowSec, stalePendingSec, target.excludeRunId ?? ''],
+  );
+  return reaped.rows.map(row => row.id);
+}
+
+export async function enforceLinkLimits(client: PoolClient, target: LinkUsageTarget, options: LinkLimitOptions = {}): Promise<void> {
+  await acquireLinkLock(client, target);
+  const configured = await readLinkLimits(client, target.orgId);
+  const { quota } = await readOrgQuota(client, target.defaultQuota ?? DEFAULT_ORG_QUOTA);
+  const limits = effectiveLinkLimits(configured, quota);
+  let open = await countOpenLinkRuns(client, target);
+  if (open >= limits.max_open_runs_per_link) {
+    const reapedIds = await reapStaleLinkRuns(client, target, options.stalePendingSec ?? DEFAULT_STALE_PENDING_SEC);
+    if (reapedIds.length > 0) {
+      await options.onReapedRuns?.(client, target.orgId, reapedIds, target.nowSec);
+      open = await countOpenLinkRuns(client, target);
+    }
+  }
+  if (open >= limits.max_open_runs_per_link) {
     throw new LinkLimitExceededError('open_runs', OPEN_RUN_RETRY_AFTER_SEC);
   }
+  if (target.chargeUsage === false) return;
   const { day } = utcPeriodKeys(target.nowSec);
   const retryAfter = secondsUntilNextUtcDay(target.nowSec);
   if (!(await incrementUsage(client, target, 'runs', day, limits.max_runs_per_day_per_link))) {
@@ -157,8 +224,8 @@ export async function enforceLinkLimits(client: PoolClient, target: LinkUsageTar
   }
 }
 
-export async function releaseLinkUsage(client: PoolClient, target: LinkUsageTarget): Promise<void> {
-  const { day } = utcPeriodKeys(target.nowSec);
+export async function releaseLinkUsage(client: PoolClient, target: LinkUsageTarget, startedAtSec: number): Promise<void> {
+  const { day } = utcPeriodKeys(startedAtSec);
   const metrics: Array<'runs' | 'paid'> = target.paidAnswer ? ['runs', 'paid'] : ['runs'];
   for (const metric of metrics) {
     await client.query(
