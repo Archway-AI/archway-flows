@@ -47,11 +47,13 @@ export function createStandaloneDataSource(): StudioDataSource {
     async listFlowSummaries() { return [...flows.values()].map(flow => ({ slug: flow.slug, title: flow.title, ...(flow.description ? { description: flow.description } : {}), status: versions.get(flow.slug)?.some(v => v.published) ? 'active' : 'draft' })); },
     async listFlows() { return structuredClone([...flows.values()]); },
     async getFlow(slug) { return structuredClone(get(slug)); },
+    async getServerPinData(slug) { return structuredClone(get(slug).pinData ?? {}); },
     async listTemplates() { return structuredClone([...templates]); },
     async createFlowFromTemplate(templateSlug, newSlug, title) {
       const template = templates.find(entry => entry.slug === templateSlug);
       if (!template) throw new Error('Template not found');
-      if (!/^[a-z][a-z0-9-]{1,62}$/.test(newSlug) || flows.has(newSlug)) throw new Error('Choose a unique valid flow slug');
+      if (!/^[a-z][a-z0-9-]{1,62}$/.test(newSlug)) throw new Error('Choose a valid flow slug');
+      if (flows.has(newSlug)) throw Object.assign(new Error(`Flow slug "${newSlug}" already exists.`), { status: 409 });
       if (!title.trim()) throw new Error('Title is required');
       return save({ ...structuredClone(template.definition) as unknown as StudioFlow, slug: newSlug, title: title.trim() });
     },

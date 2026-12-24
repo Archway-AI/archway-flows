@@ -283,6 +283,7 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
   const sessionDrafts = new Map<string, StudioFlow>();
   const sessionDraftVersions = new Map<string, string>();
   const loadedVersionBySlug = new Map<string, string>();
+  const loadedVersionPinsBySlug = new Map<string, Record<string, unknown>>();
   const pinWriteChains = new Map<string, Promise<void>>();
   const latestServerPins = new Map<string, Map<string, { epoch: number; value: unknown | null }>>();
   let pinEpoch = 0;
@@ -318,6 +319,7 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
     }
     sessionDraftVersions.set(flow.slug, version.id);
     loadedVersionBySlug.set(flow.slug, version.id);
+    loadedVersionPinsBySlug.delete(flow.slug);
     sessionDrafts.set(flow.slug, cached);
     return { flow: structuredClone(cached), versionId: version.id };
   };
@@ -363,18 +365,21 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
       const cloned = structuredClone(template.definition) as StudioFlow;
       cloned.slug = newSlug;
       cloned.title = title;
-      const list = await client.listFlows();
-      if (!list.flows.some(item => item.slug === newSlug)) {
-        await client.createFlow({ slug: newSlug, title, ...(cloned.description ? { description: cloned.description } : {}) });
-      }
+      await client.createFlow({ slug: newSlug, title, ...(cloned.description ? { description: cloned.description } : {}) });
       const version = await client.createVersion(newSlug, cloned);
       sessionDraftVersions.set(newSlug, version.id);
       loadedVersionBySlug.set(newSlug, version.id);
+      loadedVersionPinsBySlug.delete(newSlug);
       sessionDrafts.set(newSlug, structuredClone(cloned));
       return structuredClone(cloned);
     },
     getLoadedVersionId(slug) {
       return sessionDraftVersions.get(slug) ?? loadedVersionBySlug.get(slug);
+    },
+    getLoadedVersionPinData(slug) {
+      if (sessionDrafts.has(slug)) return undefined;
+      const pins = loadedVersionPinsBySlug.get(slug);
+      return pins ? structuredClone(pins) : undefined;
     },
     async getFlow(slug) {
       const draft = sessionDrafts.get(slug);
@@ -384,13 +389,19 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
       if (verId) loadedVersionBySlug.set(slug, verId);
       if (object(record.definition)) {
         const flow = structuredClone(record.definition as unknown as StudioFlow);
+        loadedVersionPinsBySlug.set(slug, object(flow.pinData) ? structuredClone(flow.pinData) : {});
         if (object(record.pin_data)) flow.pinData = { ...(flow.pinData ?? {}), ...structuredClone(record.pin_data) };
         return flow;
       }
+      loadedVersionPinsBySlug.delete(slug);
       const config = await client.exportConfig();
       const flow = config.resources.flows.find(item => item.slug === slug);
       if (!flow) throw new Error('Flow has no saved definition');
       return flow;
+    },
+    async getServerPinData(slug) {
+      const record = await client.getFlow(slug);
+      return object(record.pin_data) ? structuredClone(record.pin_data) : {};
     },
     async createNewFlow(flow) {
       if (scanRawSecrets(flow).length) throw new Error('Raw secrets are forbidden in flow definitions');
@@ -403,6 +414,7 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
       const cached = structuredClone(flow);
       sessionDraftVersions.set(flow.slug, version.id);
       loadedVersionBySlug.set(flow.slug, version.id);
+      loadedVersionPinsBySlug.delete(flow.slug);
       sessionDrafts.set(flow.slug, cached);
       return structuredClone(cached);
     },
@@ -414,6 +426,7 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
       const priorDraftVersion = sessionDraftVersions.get(slug);
       const targetVersionId = versionId ?? priorDraftVersion;
       const published = await client.publishFlow(slug, targetVersionId);
+      loadedVersionPinsBySlug.delete(slug);
       if (targetVersionId && typeof published.flow_version_id === 'string' && published.flow_version_id !== targetVersionId) {
         throw new Error('Published flow version mismatch');
       }

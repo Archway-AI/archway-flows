@@ -50,6 +50,7 @@ interface FlowsFrameContextValue {
   readonly signedIn: boolean;
   readonly orgRole?: string;
   readonly consoleUrl?: string;
+  readonly mode: 'light' | 'dark';
   readonly setPageHeader: (override: FlowsPageHeaderOverride | null) => void;
 }
 
@@ -191,6 +192,7 @@ export function FlowsAppFrame({
       signedIn,
       orgRole: initialContext.orgRole,
       consoleUrl: initialContext.consoleUrl,
+      mode,
       setPageHeader,
     }),
     [
@@ -199,6 +201,7 @@ export function FlowsAppFrame({
       consoleState,
       initialContext.consoleUrl,
       initialContext.orgRole,
+      mode,
       setPageHeader,
       signedIn,
     ],

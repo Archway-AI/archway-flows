@@ -6,6 +6,7 @@ import {
   AlertCircle,
   AlertTriangle,
   Bot,
+  Check,
   CheckCircle2,
   CirclePause,
   Clock3,
@@ -15,10 +16,13 @@ import {
   Globe,
   LoaderCircle,
   Play,
+  Plus,
   Terminal,
   Wrench,
+  X,
   XCircle,
 } from 'lucide-react';
+import type { NodePathState } from '../lib/test-path';
 
 type FlowNodeViewData = Record<string, unknown> & {
   definition: Record<string, unknown>;
@@ -31,6 +35,9 @@ type FlowNodeViewData = Record<string, unknown> & {
   durationMs?: number;
   receiptId?: string;
   pinned?: boolean;
+  pathState?: NodePathState;
+  addNextPorts?: string[];
+  onAddNext?: (nodeId: string, port: string) => void;
 };
 
 export type StepShape = 'start' | 'check' | 'wait' | 'approval' | 'message' | 'action' | 'end';
@@ -47,6 +54,20 @@ const WAIT_OR_RULE_TYPES = new Set([
 ]);
 
 const CHECK_TYPES = new Set(['branch', 'switch']);
+
+function BranchPortLabel({ nodeType, port }: { nodeType: string; port: string }) {
+  if (nodeType === 'branch' && (port === 'true' || port === 'false')) {
+    const isTrue = port === 'true';
+    return (
+      <span className={`studio-branch-pill ${isTrue ? 'is-true' : 'is-false'}`}>
+        {isTrue ? <Check size={11} aria-hidden="true" /> : <X size={11} aria-hidden="true" />}
+        <span>{isTrue ? 'True' : 'False'}</span>
+      </span>
+    );
+  }
+  if (port === 'out') return null;
+  return <span className="studio-port-label mono">{port}</span>;
+}
 
 const ARCHWAY_APP_PREFIXES: readonly (readonly [string, AppSlug, string])[] = [
   ['commerce', 'commerce', 'Commerce'],
@@ -213,7 +234,11 @@ function StepTile({
   );
 }
 
-export function FlowNodeCard({ data, selected }: NodeProps<Node<FlowNodeViewData>>) {
+export function isCanvasKey(key: string): boolean {
+  return key === 'Enter' || key === ' ' || key.startsWith('Arrow') || key === 'Backspace' || key === 'Delete';
+}
+
+export function FlowNodeCard({ id, data, selected }: NodeProps<Node<FlowNodeViewData>>) {
   const def = data.definition;
   const status = data.runStatus;
   const isDisabled = def.disabled === true || def.enabled === false;
@@ -241,6 +266,15 @@ export function FlowNodeCard({ data, selected }: NodeProps<Node<FlowNodeViewData
         ? def.eventName
         : '';
 
+  const pathClass =
+    data.pathState === 'on-path'
+      ? ' is-on-path'
+      : data.pathState === 'failed'
+        ? ' is-path-failed'
+        : data.pathState === 'cancelled'
+          ? ' is-path-cancelled'
+          : '';
+
   const showBadges =
     Boolean(data.errorCount) ||
     Boolean(data.warningCount) ||
@@ -250,9 +284,10 @@ export function FlowNodeCard({ data, selected }: NodeProps<Node<FlowNodeViewData
 
   return (
     <div
-      className={`studio-flow-node is-shape-${visual.shape}${selected ? ' is-selected' : ''}${isDisabled ? ' is-disabled' : ''}${data.kind === 'trigger' ? ' is-trigger' : ''}`}
+      className={`studio-flow-node is-shape-${visual.shape}${selected ? ' is-selected' : ''}${isDisabled ? ' is-disabled' : ''}${data.kind === 'trigger' ? ' is-trigger' : ''}${pathClass}`}
       data-step-shape={visual.shape}
       data-run-status={status ?? undefined}
+      data-path-state={data.pathState}
     >
       {visual.shape === 'check' && (
         <svg
@@ -350,18 +385,39 @@ export function FlowNodeCard({ data, selected }: NodeProps<Node<FlowNodeViewData
 
       {data.ports.length > 0 && (
         <div className="studio-node-ports">
-          {data.ports.map((port, index) => (
-            <div className="studio-node-port" key={port}>
-              {port !== 'out' && <span className="studio-port-label mono">{port}</span>}
-              <Handle
-                type="source"
-                id={port}
-                position={Position.Right}
-                className={`studio-handle${port === 'error' ? ' is-error-port' : ''}`}
-                style={{ top: `${((index + 1) / (data.ports.length + 1)) * 100}%` }}
-              />
-            </div>
-          ))}
+          {data.ports.map((port, index) => {
+            const top = `${((index + 1) / (data.ports.length + 1)) * 100}%`;
+            return (
+              <div className="studio-node-port" key={port}>
+                <BranchPortLabel nodeType={nodeType} port={port} />
+                <Handle
+                  type="source"
+                  id={port}
+                  position={Position.Right}
+                  className={`studio-handle${port === 'error' ? ' is-error-port' : ''}`}
+                  style={{ top }}
+                />
+                {data.onAddNext && data.addNextPorts?.includes(port) && (
+                  <button
+                    type="button"
+                    className="studio-node-add nodrag nopan nokey"
+                    aria-label={port === 'out' ? 'Add next step' : `Add next step from ${port}`}
+                    title={port === 'out' ? 'Add next step' : `Add next step from ${port}`}
+                    style={{ top }}
+                    onKeyDown={event => {
+                      if (isCanvasKey(event.key)) event.stopPropagation();
+                    }}
+                    onClick={event => {
+                      event.stopPropagation();
+                      data.onAddNext?.(id, port);
+                    }}
+                  >
+                    <Plus size={12} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
     </div>
