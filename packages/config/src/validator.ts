@@ -1,8 +1,10 @@
 import { z } from 'zod';
 import { ALLOWED_SECRET_PREFIXES, isValidSecretRef, scanRawSecrets } from './secret-scanner.js';
 import { canonicalizeJson } from './canonical-json.js';
+import { matchesStaticType, validFormInputSchema } from './form-schema.js';
 import { validateFilterAst } from './filter.js';
 import { isWebhookProviderId } from './webhook-providers.js';
+import { isValidConnectSecretKey, validateWave4Contracts } from './wave4-contracts.js';
 import { parseKernelExpr, validateKernelFilter, type KernelExprTerm, type ParsedKernelExpr } from './kernel-expr.js';
 
 export interface FlowValidationFinding { readonly rule: string; readonly severity: 'error' | 'warning'; readonly path: string; readonly message: string }
@@ -10,8 +12,8 @@ export interface FlowValidationResult { readonly ok: boolean; readonly findings:
 export interface FlowValidatorPort { validateFlow(definition: unknown): FlowValidationResult }
 const id = z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/);
 const slug = z.string().regex(/^[a-z][a-z0-9-]{1,62}$/);
-const triggerTypes = ['connections_event', 'webhook', 'schedule', 'manual', 'subflow', 'mcp_tool', 'poll', 'form', 'chat'] as const;
-const nodeTypes = ['branch', 'switch', 'connect_tool', 'query', 'refresh_entity', 'approval', 'wait', 'hold_until', 'transform', 'http_request', 'for_each', 'parallel', 'merge', 'subflow', 'code', 'agent', 'agent_loop', 'cli', 'respond_to_webhook', 'stop_and_error', 'noop', 'split_out', 'aggregate', 'sort', 'limit', 'dedupe', 'compare_datasets'] as const;
+const triggerTypes = ['connections_event', 'webhook', 'schedule', 'manual', 'subflow', 'mcp_tool', 'poll', 'form', 'chat', 'email'] as const;
+const nodeTypes = ['branch', 'switch', 'connect_tool', 'query', 'refresh_entity', 'approval', 'wait', 'hold_until', 'transform', 'http_request', 'for_each', 'parallel', 'merge', 'subflow', 'code', 'agent', 'agent_loop', 'cli', 'respond_to_webhook', 'stop_and_error', 'noop', 'split_out', 'aggregate', 'sort', 'limit', 'dedupe', 'compare_datasets', 'file_transform'] as const;
 const record = z.record(z.unknown());
 export const flowDefinitionSchema = z.object({
   schema: z.literal('archway.flows.definition.v1'), slug, title: z.string().min(1).max(160),
@@ -128,75 +130,6 @@ function isForbiddenPollHeader(name: string): boolean {
   return FORBIDDEN_POLL_HEADERS.has(lower) || lower.startsWith('x-forwarded-') || lower.startsWith('cf-');
 }
 
-function hasForbiddenKeysRecursive(value: unknown, depth = 0): boolean {
-  if (depth > 64) return true;
-  if (Array.isArray(value)) return value.some(v => hasForbiddenKeysRecursive(v, depth + 1));
-  if (value && typeof value === 'object') {
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (k === '__proto__' || k === 'prototype' || k === 'constructor') return true;
-      if (hasForbiddenKeysRecursive(v, depth + 1)) return true;
-    }
-  }
-  return false;
-}
-
-const ALLOWED_FORM_SCHEMA_KEYS = new Set([
-  'type', 'properties', 'required', 'items', 'additionalProperties', 'description', 'title',
-  'enum', 'const', 'minLength', 'maxLength', 'minimum', 'maximum', 'minItems', 'maxItems',
-  'pattern', 'format', 'default', 'examples', '$schema',
-]);
-const ALLOWED_SCHEMA_TYPES = new Set(['null', 'boolean', 'object', 'array', 'number', 'integer', 'string']);
-const ALLOWED_SCHEMA_FORMATS = new Set(['date-time', 'uuid', 'uri']);
-
-const SCHEMA_PATTERN_MAX_BYTES = 256;
-const utf8 = new TextEncoder();
-
-function isBacktrackingSafePattern(pattern: string): boolean {
-  if (!pattern || utf8.encode(pattern).byteLength > SCHEMA_PATTERN_MAX_BYTES) return false;
-  if (/\\[1-9]|\(\?(?:[=!]|<[=!])/.test(pattern)) return false;
-  let inClass = false;
-  let escaped = false;
-  let unbounded = 0;
-  const groups: Array<{ complex: boolean }> = [];
-  let lastGroupComplex = false;
-  for (let i = 0; i < pattern.length; i++) {
-    const c = pattern[i]!;
-    if (escaped) { escaped = false; lastGroupComplex = false; continue; }
-    if (c === '\\') { escaped = true; continue; }
-    if (c === '[') { inClass = true; continue; }
-    if (c === ']' && inClass) { inClass = false; continue; }
-    if (inClass) continue;
-    if (c === '(') { groups.push({ complex: false }); lastGroupComplex = false; if (pattern.slice(i, i + 3) === '(?:') i += 2; continue; }
-    if (c === ')') { const g = groups.pop(); lastGroupComplex = g?.complex ?? true; if (g?.complex && groups.length) groups[groups.length - 1]!.complex = true; continue; }
-    if (c === '|') { if (groups.length) groups[groups.length - 1]!.complex = true; lastGroupComplex = false; continue; }
-    const braceMatch = c === '{' ? /^\{(\d+)(?:,(\d*))?\}/.exec(pattern.slice(i)) : null;
-    if (c === '*' || c === '+' || c === '?' || braceMatch) {
-      if (lastGroupComplex) return false;
-      if (groups.length) groups[groups.length - 1]!.complex = true;
-      if (c === '*' || c === '+' || (braceMatch && braceMatch[0].includes(',') && !braceMatch[2])) {
-        if (++unbounded > 1) return false;
-      }
-      if (braceMatch) i += braceMatch[0].length - 1;
-      lastGroupComplex = false;
-      continue;
-    }
-    lastGroupComplex = false;
-  }
-  return true;
-}
-
-function matchesStaticType(value: unknown, kind: string): boolean {
-  switch (kind) {
-    case 'object': return value !== null && typeof value === 'object' && !Array.isArray(value);
-    case 'array': return Array.isArray(value);
-    case 'string': return typeof value === 'string';
-    case 'boolean': return typeof value === 'boolean';
-    case 'null': return value === null;
-    case 'number': return typeof value === 'number' && Number.isFinite(value);
-    case 'integer': return typeof value === 'number' && Number.isSafeInteger(value) && !Object.is(value, -0);
-    default: return false;
-  }
-}
 
 function isRuntimeTemplateValue(value: unknown): boolean {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -272,86 +205,6 @@ function matchesStaticToolSchema(value: unknown, schema: unknown, depth = 0, all
   return true;
 }
 
-function valueSatisfiesLeafConstraints(value: unknown, rec: Record<string, unknown>, typeList: string[] | null): boolean {
-  if (typeList && !typeList.some(t => matchesStaticType(value, t))) return false;
-  if (typeof value === 'number') {
-    if (typeof rec.minimum === 'number' && value < rec.minimum) return false;
-    if (typeof rec.maximum === 'number' && value > rec.maximum) return false;
-  } else if (typeof value === 'string') {
-    const len = [...value].length;
-    if (typeof rec.minLength === 'number' && len < rec.minLength) return false;
-    if (typeof rec.maxLength === 'number' && len > rec.maxLength) return false;
-  } else if (Array.isArray(value)) {
-    if (typeof rec.minItems === 'number' && value.length < rec.minItems) return false;
-    if (typeof rec.maxItems === 'number' && value.length > rec.maxItems) return false;
-  }
-  return true;
-}
-
-function validFormInputSchema(schema: unknown, depth = 0): boolean {
-  if (depth > 32 || !schema || typeof schema !== 'object' || Array.isArray(schema)) return false;
-  const rec = schema as Record<string, unknown>;
-  for (const key of Object.keys(rec)) {
-    if (key === '__proto__' || key === 'prototype' || key === 'constructor' || !ALLOWED_FORM_SCHEMA_KEYS.has(key)) return false;
-  }
-  if (depth === 0) {
-    if (rec.type !== 'object') return false;
-    const hasProps = Boolean(rec.properties && typeof rec.properties === 'object' && !Array.isArray(rec.properties) && Object.keys(rec.properties as Record<string, unknown>).length > 0);
-    const closed = rec.additionalProperties === false;
-    if (!hasProps && !closed) return false;
-  }
-  if (rec.type !== undefined) {
-    const types = Array.isArray(rec.type) ? rec.type : [rec.type];
-    if (!types.length || types.some(t => typeof t !== 'string' || !ALLOWED_SCHEMA_TYPES.has(t)) || new Set(types).size !== types.length) return false;
-  }
-  for (const k of ['description', 'title', 'format', '$schema']) {
-    if (rec[k] !== undefined && typeof rec[k] !== 'string') return false;
-  }
-  if (rec.format !== undefined && !ALLOWED_SCHEMA_FORMATS.has(rec.format as string)) return false;
-  if (rec.pattern !== undefined) {
-    if (typeof rec.pattern !== 'string' || !isBacktrackingSafePattern(rec.pattern)) return false;
-    try { new RegExp(rec.pattern, 'u'); } catch { return false; }
-  }
-  for (const k of ['minLength', 'maxLength', 'minItems', 'maxItems']) {
-    if (rec[k] !== undefined && (typeof rec[k] !== 'number' || !Number.isSafeInteger(rec[k]) || (rec[k] as number) < 0)) return false;
-  }
-  for (const k of ['minimum', 'maximum']) {
-    if (rec[k] !== undefined && (typeof rec[k] !== 'number' || !Number.isSafeInteger(rec[k]))) return false;
-  }
-  for (const [lo, hi] of [['minimum', 'maximum'], ['minLength', 'maxLength'], ['minItems', 'maxItems']] as const) {
-    if (typeof rec[lo] === 'number' && typeof rec[hi] === 'number' && (rec[lo] as number) > (rec[hi] as number)) return false;
-  }
-  const typeList = rec.type === undefined ? null : (Array.isArray(rec.type) ? rec.type : [rec.type]) as string[];
-  if (rec.enum !== undefined) {
-    if (!Array.isArray(rec.enum) || rec.enum.length === 0 || rec.enum.length > 100) return false;
-    if (rec.enum.some(v => !valueSatisfiesLeafConstraints(v, rec, typeList))) return false;
-  }
-  if (Object.hasOwn(rec, 'const')) {
-    if (!valueSatisfiesLeafConstraints(rec.const, rec, typeList)) return false;
-    if (Array.isArray(rec.enum)) {
-      const same = (a: unknown, b: unknown): boolean => {
-        try { return canonicalizeJson(a) === canonicalizeJson(b); } catch { return Object.is(a, b); }
-      };
-      if (!rec.enum.some(v => same(v, rec.const))) return false;
-    }
-  }
-  if (rec.required !== undefined) {
-    if (!Array.isArray(rec.required) || rec.required.some(k => typeof k !== 'string' || k === '__proto__' || k === 'prototype' || k === 'constructor') || new Set(rec.required).size !== rec.required.length) return false;
-    if (rec.additionalProperties === false) {
-      const props = rec.properties && typeof rec.properties === 'object' && !Array.isArray(rec.properties) ? (rec.properties as Record<string, unknown>) : null;
-      if (rec.required.some(k => !props || !Object.hasOwn(props, k as string))) return false;
-    }
-  }
-  if (rec.properties !== undefined) {
-    if (!rec.properties || typeof rec.properties !== 'object' || Array.isArray(rec.properties)) return false;
-    for (const [k, v] of Object.entries(rec.properties as Record<string, unknown>)) {
-      if (k === '__proto__' || k === 'prototype' || k === 'constructor' || !validFormInputSchema(v, depth + 1)) return false;
-    }
-  }
-  if (rec.items !== undefined && !validFormInputSchema(rec.items, depth + 1)) return false;
-  if (rec.additionalProperties !== undefined && typeof rec.additionalProperties !== 'boolean' && !validFormInputSchema(rec.additionalProperties, depth + 1)) return false;
-  return depth > 0 || !hasForbiddenKeysRecursive(schema, 0);
-}
 
 export const AGENT_LOOP_LIMITS = {
   maxInstructionChars: 16_000,
@@ -1014,6 +867,7 @@ export class PureTsFlowValidator implements FlowValidatorPort {
       for (const issue of parsed.error.issues) add('R01_GRAPH_IDS_AND_PORTS', '$.' + issue.path.join('.'), issue.message);
       return { ok: false, findings };
     }
+    for (const f of validateWave4Contracts(definition)) add(f.rule, f.path, f.message);
     const original = parsed.data;
     const expandedNodes = [...original.nodes];
     const expandedEdges = [...original.edges];
@@ -1273,14 +1127,6 @@ export class PureTsFlowValidator implements FlowValidatorPort {
     };
     const isSafeIntInRange = (v: unknown, min: number, max: number): boolean =>
       typeof v === 'number' && Number.isSafeInteger(v) && !Object.is(v, -0) && v >= min && v <= max;
-    const isValidConnectSecretKey = (key: string): boolean =>
-      key.length >= 1 &&
-      key.length <= 128 &&
-      /^[A-Za-z][A-Za-z0-9._/-]{0,127}$/.test(key) &&
-      !key.includes('..') &&
-      !key.startsWith('/') &&
-      !key.endsWith('/') &&
-      !key.includes('//');
     const activeToolSchemas =
       this.options.toolSchemasByProfile !== undefined
         ? (this.options.toolSchemasByProfile.get(flow.tenant.connectProfileSlug) ??
@@ -1956,9 +1802,11 @@ export class PureTsFlowValidator implements FlowValidatorPort {
           : warrantedAgentLoop
             ? 'Warranted agent loop mutation'
             : null;
+      const isBlobPut = n.type === 'file_transform' && n.operation === 'blob_put';
       const nodeNeedsDynamicKey =
         n.sideEffects === 'non_idempotent' ||
         n.type === 'cli' ||
+        isBlobPut ||
         (n.type === 'http_request' &&
           !isLiteralReadOnlyHttp &&
           !(n.sideEffects === 'idempotent' && typeof n.method === 'string' && /^(?:PUT|DELETE)$/i.test(n.method)));
@@ -2050,7 +1898,7 @@ export class PureTsFlowValidator implements FlowValidatorPort {
             }
           }
         }
-      } else if (n.sideEffects === 'non_idempotent' && !(typeof n.idempotencyKey === 'string' && n.idempotencyKey.trim()) && !(suppliedKeyIsExprObj && ((n.idempotencyKey as Record<string, unknown>).$expr as string).trim())) {
+      } else if ((n.sideEffects === 'non_idempotent' || isBlobPut) && !(typeof n.idempotencyKey === 'string' && n.idempotencyKey.trim()) && !(suppliedKeyIsExprObj && ((n.idempotencyKey as Record<string, unknown>).$expr as string).trim())) {
         add('R05_NON_IDEMPOTENT_KEY', path, 'Non-idempotent node requires idempotencyKey');
       }
       if ((n.type === 'query' || n.type === 'refresh_entity') && ((n.sideEffects !== undefined && n.sideEffects !== 'none') || typeof n.tool !== 'string' || !n.tool.trim() || typeof n.schemaHash !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(n.schemaHash) || ['args', 'params', 'query', 'input'].filter(key => n[key] !== undefined).length > 1)) add('R06_CONNECT_TOOL_SCHEMA_PIN', path, 'Read-only tool requires a tool name, schema pin, and at most one argument source');

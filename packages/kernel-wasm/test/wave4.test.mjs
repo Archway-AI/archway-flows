@@ -1,0 +1,88 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { initKernel } from "../src/index.ts";
+
+const kernel = await initKernel();
+
+function flow(trigger, node) {
+  return {
+    schema: "archway.flows.definition.v1",
+    slug: "wave-four",
+    title: "Wave four",
+    tenant: { connectProfileSlug: "shop" },
+    trigger,
+    nodes: [node],
+    edges: [{ from: "start", to: node.id, port: "out" }],
+  };
+}
+
+const manual = { type: "manual", id: "start" };
+const noop = { id: "a", type: "noop" };
+const blob = { $blob: { sha256: "a".repeat(64), contentType: "text/csv", bytes: 10, filename: "a.csv" } };
+const llm = { provider: "openai", model: "gpt-5", credentialRef: "connect:shop/openai_key" };
+
+function codes(definition) {
+  return kernel.validateFlow(definition).errors.map(error => error.code);
+}
+
+test("reentry policy, run mode and email trigger cross the wasm boundary", () => {
+  assert.equal(kernel.validateFlow(flow({ ...manual, reentryPolicy: { kind: "cooldown", seconds: 3600 } }, noop)).valid, true);
+  assert.deepEqual(codes(flow({ ...manual, reentryPolicy: { kind: "cooldown", seconds: 30 } }, noop)), ["INVALID_REENTRY_POLICY"]);
+  assert.equal(kernel.validateFlow(flow(manual, { ...noop, runMode: "draft" })).valid, true);
+  assert.deepEqual(codes(flow(manual, { ...noop, runMode: "sleep" })), ["INVALID_RUN_MODE"]);
+  assert.equal(kernel.validateFlow(flow({ type: "email", id: "start", fromAllowlist: ["@vendor.example"], maxAttachmentBytes: 1024 }, noop)).valid, true);
+  assert.deepEqual(codes(flow({ type: "email", id: "start", maxAttachmentBytes: 0 }, noop)), ["INVALID_EMAIL_TRIGGER"]);
+});
+
+test("file_transform validates blob references and operation inputs", () => {
+  const node = { id: "a", type: "file_transform", operation: "csv_parse", source: blob };
+  assert.equal(kernel.validateFlow(flow(manual, node)).valid, true);
+  assert.deepEqual(codes(flow(manual, { ...node, source: { $blob: { ...blob.$blob, bytes: 52_428_801 } } })), ["INVALID_FILE_TRANSFORM"]);
+  const { source: _source, ...fetch } = node;
+  assert.deepEqual(codes(flow(manual, { ...fetch, operation: "blob_fetch", url: "http://files.example.com/a" })), ["INVALID_FILE_TRANSFORM"]);
+});
+
+test("llm configuration is optional, bounded and credential-free", () => {
+  const agent = { id: "a", type: "agent", allowedTools: ["t"], maxSteps: 2, timeoutMs: 1000, outputSchema: { type: "object" } };
+  assert.equal(kernel.validateFlow(flow(manual, agent)).valid, true);
+  assert.equal(kernel.validateFlow(flow(manual, { ...agent, llm })).valid, true);
+  assert.deepEqual(codes(flow(manual, { ...agent, llm: { ...llm, maxCostUsd: 51 } })), ["INVALID_LLM_CONFIG"]);
+  assert.deepEqual(codes(flow(manual, { ...agent, llm: { ...llm, credentialRef: ["sk", "proj-abcdefghijklmnopqrstuvwxyz0123456789"].join("-") } })), ["RAW_SECRET"]);
+});
+
+test("credential refs, urls and nested blobs follow the hardened wave 4 rules", () => {
+  const agent = { id: "a", type: "agent", allowedTools: ["t"], maxSteps: 2, timeoutMs: 1000, outputSchema: { type: "object" } };
+  for (const credentialRef of ["connect:other/openai_key", "connect:shop/a..b", "connect:shop/a b", "connect:shop/", "openai"]) {
+    assert.deepEqual(codes(flow(manual, { ...agent, llm: { ...llm, credentialRef } })), ["INVALID_LLM_CONFIG"], credentialRef);
+  }
+  const fetch = url => flow(manual, { id: "a", type: "file_transform", operation: "blob_fetch", url });
+  for (const url of ["https://127.0.0.1/a", "https://localhost/a", "https://svc.internal/a", "https://[::1]/a", "https://2130706433/a", "https://files.example.com/a?api_key=x", "https://files.example.com/a#x"]) {
+    assert.deepEqual(codes(fetch(url)), ["INVALID_FILE_TRANSFORM"], url);
+  }
+  assert.equal(kernel.validateFlow(fetch("https://files.example.com/a?page=2")).valid, true);
+  const node = { id: "a", type: "file_transform", operation: "csv_parse" };
+  const bad = { $blob: { ...blob.$blob, sha256: "zz" } };
+  assert.deepEqual(codes(flow(manual, { ...node, source: { files: [bad] } })), ["INVALID_FILE_TRANSFORM"]);
+  assert.deepEqual(codes(flow(manual, { ...node, source: blob, options: { filename: "CON.txt" } })), ["INVALID_FILE_TRANSFORM"]);
+  assert.deepEqual(codes(flow(manual, { ...node, source: { $blob: { ...blob.$blob, filename: "a\u202eb.csv" } } })), ["INVALID_FILE_TRANSFORM"]);
+});
+
+test("blob_put needs an idempotency key, response schemas are hardened and llm stays on agents", () => {
+  const put = { id: "a", type: "file_transform", operation: "blob_put", source: blob, url: "https://files.example.com/a" };
+  assert.deepEqual(codes(flow(manual, put)), ["MISSING_IDEMPOTENCY_KEY"]);
+  assert.equal(kernel.validateFlow(flow(manual, { ...put, idempotencyKey: { $expr: "concat('put:', trigger.event_id)" } })).valid, true);
+  const agent = { id: "a", type: "agent", allowedTools: ["t"], maxSteps: 2, timeoutMs: 1000, outputSchema: { type: "object" } };
+  const withSchema = responseSchema => flow(manual, { ...agent, llm: { ...llm, responseSchema } });
+  assert.deepEqual(codes(withSchema({ type: "object", properties: { a: { type: "string", pattern: "(a+)+$" } } })), ["INVALID_LLM_CONFIG"]);
+  assert.deepEqual(codes(withSchema({ type: "object", properties: { a: { $ref: "#/x" } } })), ["INVALID_LLM_CONFIG"]);
+  assert.deepEqual(codes(withSchema(JSON.parse('{"type":"object","properties":{"__proto__":{"type":"string"}}}'))), ["INVALID_LLM_CONFIG"]);
+  assert.equal(kernel.validateFlow(withSchema({ type: "object", properties: { $ref: { type: "string" } } })).valid, true);
+  assert.deepEqual(codes(flow(manual, { ...noop, llm })), ["INVALID_LLM_CONFIG"]);
+  assert.deepEqual(codes(flow({ ...manual, includeAttachments: true }, noop)), ["INVALID_EMAIL_TRIGGER"]);
+});
+
+test("the legacy replay option is refused at the wasm boundary", () => {
+  const invalid = flow(manual, { ...noop, runMode: "sleep" });
+  assert.throws(() => kernel.validateFlowWithSchemas(invalid, {}, { allowLegacyWave4: true }), /allowLegacyWave4|INVALID_INPUT/);
+  assert.equal(kernel.validateFlowWithSchemas(invalid, {}, {}).valid, false);
+});

@@ -980,7 +980,7 @@ mod tests {
                 "trigger":{"type":"manual","id":"start"},"nodes":[spec],
                 "edges":[{"from":"start","port":"out","to":"triage"}]
             });
-            input.take_definition(true, true, true).map(|_| ())
+            input.take_definition(true, true, true, false).map(|_| ())
         };
         assert_eq!(load(json!({})), Ok(()));
         for changes in [

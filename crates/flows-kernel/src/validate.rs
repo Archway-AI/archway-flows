@@ -1,5 +1,6 @@
 mod graph;
 pub mod secrets;
+mod wave4;
 
 use crate::{canonical, expr, filter, ir::*};
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,7 @@ pub struct ValidateOptions {
     pub allow_legacy_code: bool,
     pub allow_legacy_triggers: bool,
     pub allow_legacy_http: bool,
+    pub allow_legacy_wave4: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -263,6 +265,10 @@ fn preflight(raw: &Value, options: ValidateOptions, report: &mut ValidationRepor
             report,
         );
     }
+    let profile = raw
+        .pointer("/tenant/connectProfileSlug")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let mut pending = vec![(
         nodes,
         String::from("nodes"),
@@ -305,6 +311,9 @@ fn preflight(raw: &Value, options: ValidateOptions, report: &mut ValidationRepor
                     id,
                     "idempotencyKey cannot be null.",
                 );
+            }
+            if !options.allow_legacy_wave4 {
+                wave4::check_node(node, &base, id, profile, report);
             }
             match node["type"].as_str() {
                 Some("query" | "refresh_entity")
@@ -394,7 +403,7 @@ fn trim_ascii_ws(s: &str) -> &str {
     s.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r'))
 }
 
-fn safe_integer_value(value: &Value) -> Option<i64> {
+pub(crate) fn safe_integer_value(value: &Value) -> Option<i64> {
     if let Some(n) = value.as_i64() {
         return (n.unsigned_abs() <= canonical::MAX_SAFE_INTEGER as u64).then_some(n);
     }
@@ -1615,6 +1624,16 @@ fn check_trigger_config(
     report: &mut ValidationReport,
 ) {
     let id = Some(trigger.id.as_str());
+    if !options.allow_legacy_wave4 {
+        let raw_trigger = Value::Object(trigger.extra.clone());
+        wave4::check_reentry_policy(&raw_trigger, id, report);
+        wave4::check_email_trigger(
+            &raw_trigger,
+            matches!(trigger.kind, TriggerType::Email),
+            id,
+            report,
+        );
+    }
     match trigger.kind {
         TriggerType::Poll => {
             let has_cron = trigger.cron.is_some();
@@ -2690,8 +2709,11 @@ pub fn needs_idempotency_key(node: &NodeSpec) -> bool {
     if node.side_effects == Some(SideEffects::NonIdempotent) {
         return true;
     }
-    match node.kind {
+    match &node.kind {
         NodeKind::Cli { .. } => true,
+        NodeKind::FileTransform(config) => {
+            config.get("operation").and_then(Value::as_str) == Some("blob_put")
+        }
         NodeKind::HttpRequest { .. } if !is_read_only_http(node) => {
             !(node.side_effects == Some(SideEffects::Idempotent)
                 && http_method(node).is_some_and(|method| {
