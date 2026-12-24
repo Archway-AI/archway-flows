@@ -386,12 +386,13 @@ export function buildFlowsOpenApiSpec(baseUrl: string): Record<string, unknown> 
           tags: ['Flows'],
           security: bearerSecurity,
           summary: 'Create a new flow',
-          requestBody: jsonBody('Flow metadata', {
+          requestBody: jsonBody('Flow metadata and optional initial draft definition', {
             type: 'object',
             properties: {
               slug: { type: 'string' },
               title: { type: 'string' },
               description: { type: 'string' },
+              definition: { type: 'object' },
             },
             required: ['slug', 'title'],
           }),
