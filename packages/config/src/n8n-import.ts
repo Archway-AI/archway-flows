@@ -81,6 +81,8 @@ interface RawN8nNode {
   credentials?: RecordValue;
   disabled?: boolean;
   typeVersion: number;
+  nameRedacted: boolean;
+  idRedacted: boolean;
 }
 
 interface AiSubNodes {
@@ -773,7 +775,7 @@ function isFullResponseHttp(params: RecordValue): boolean {
 }
 
 function sanitizePort(raw: unknown, used: Set<string>): string | null {
-  if (typeof raw !== 'string') return null;
+  if (typeof raw !== 'string' || contentHoldsRawSecret(raw)) return null;
   const cleaned = raw.trim().replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48);
   if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(cleaned) || cleaned === 'default' || used.has(cleaned)) return null;
   used.add(cleaned);
@@ -864,11 +866,12 @@ const MAX_SECRET_SCAN_LENGTH = 4_096;
 const MAX_SECRET_SCAN_SEGMENTS = 64;
 const SECRET_WINDOW_SIZES = [1, 2, 3, 4];
 
-function textHoldsRawSecret(text: string): boolean {
-  if (text.length > MAX_SECRET_SCAN_LENGTH) return true;
+const SECRET_FRAGMENT_SEPARATOR = ';\n';
+const REDACTED = '[redacted]';
+
+function fragmentHoldsRawSecret(text: string): boolean {
   const normalized = text.replace(/[^A-Za-z0-9]+/g, '_');
   const segments = normalized.split('_').filter(segment => segment !== '');
-  if (segments.length > MAX_SECRET_SCAN_SEGMENTS) return true;
   const suffixes = [text, text.replace(/-/g, '_'), normalized].flatMap(form => [
     form,
     ...[...form.matchAll(/[_\-/.:\s]+/g)].map(separator => form.slice(separator.index + separator[0].length)),
@@ -877,8 +880,58 @@ function textHoldsRawSecret(text: string): boolean {
   return scanRawSecrets([...new Set([...suffixes, ...windows])]).length > 0;
 }
 
+function textHoldsRawSecret(text: string): boolean {
+  if (text.length > MAX_SECRET_SCAN_LENGTH) return true;
+  if ((text.match(/[A-Za-z0-9]+/g) ?? []).length > MAX_SECRET_SCAN_SEGMENTS) return true;
+  return fragmentHoldsRawSecret(text);
+}
+
+function contentHoldsRawSecret(text: string): boolean {
+  if (scanRawSecrets(text).length > 0) return true;
+  const segments = text.match(/[A-Za-z0-9]+/g) ?? [];
+  if (segments.length <= MAX_SECRET_SCAN_SEGMENTS) return fragmentHoldsRawSecret(text);
+  const runs = [...text.matchAll(/(?<=_)(?=([^\s"'`;,(){}<>]{1,1024}))/g)].map(run => run[1] ?? '');
+  const windows = segments.flatMap((_, start) => SECRET_WINDOW_SIZES.map(size => segments.slice(start, start + size).join('_')));
+  return [runs, windows].some(fragments => scanRawSecrets([...new Set(fragments)].join(SECRET_FRAGMENT_SEPARATOR)).length > 0);
+}
+
 function holdsRawSecret(...values: readonly unknown[]): boolean {
   return values.some(value => (typeof value === 'string' ? textHoldsRawSecret(value) : scanRawSecrets(value).length > 0));
+}
+
+function valueHoldsRawSecret(value: unknown): boolean {
+  if (typeof value === 'string') return contentHoldsRawSecret(value);
+  return scanRawSecrets(value).length > 0 || sweepRawSecrets(value).redactions > 0;
+}
+
+function isSecretField(name: string, value: unknown): boolean {
+  return isSensitiveKey(name) || contentHoldsRawSecret(name) || valueHoldsRawSecret(value);
+}
+
+function safeLabel(text: string): string {
+  return holdsRawSecret(text) ? REDACTED : text;
+}
+
+function sweepRawSecrets<T>(root: T): { readonly value: T; readonly redactions: number } {
+  let redactions = 0;
+  const redact = (replacement: string): string => {
+    redactions += 1;
+    return replacement;
+  };
+  const visit = (value: unknown, depth: number): unknown => {
+    if (typeof value === 'string') return contentHoldsRawSecret(value) ? redact(REDACTED) : value;
+    if (value === null || typeof value !== 'object') return value;
+    if (depth > 64) return redact(REDACTED);
+    if (Array.isArray(value)) return value.map(item => visit(item, depth + 1));
+    return Object.fromEntries(
+      Object.entries(value).map(([key, inner]): [string, unknown] => {
+        const safeKey = contentHoldsRawSecret(key) ? redact(`redacted_${redactions + 1}`) : key;
+        const foldedSecret = key === '$expr' && scanRawSecrets({ $expr: inner }).length > 0;
+        return [safeKey, foldedSecret ? redact(REDACTED) : visit(inner, depth + 1)];
+      }),
+    );
+  };
+  return { value: visit(root, 0) as T, redactions };
 }
 
 function fnv1a(text: string, seed: number): string {
@@ -971,7 +1024,7 @@ function httpAuthCredentialType(params: RecordValue): string | null {
 
 function inlineHttpCredentials(params: RecordValue): Array<{ type: string; name: string }> {
   const found: Array<{ type: string; name: string }> = [];
-  const isCredential = (name: string, value: unknown): boolean => isSensitiveKey(name) || scanRawSecrets(value).length > 0;
+  const isCredential = (name: string, value: unknown): boolean => isSecretField(name, value);
   const entriesOf = (list: unknown): Array<[string, unknown]> =>
     isRecord(list) && Array.isArray(list.parameters)
       ? list.parameters.flatMap((entry): Array<[string, unknown]> => (isRecord(entry) && typeof entry.name === 'string' ? [[entry.name.trim(), entry.value]] : []))
@@ -1083,7 +1136,7 @@ function planHttpAuth(params: RecordValue, connectProfileSlug: string, credKey: 
       if (!/oauth2/i.test(credentialType)) {
         return {
           kind: 'unsupported',
-          guidance: `n8n credential type "${credentialType}" has no secret-free header equivalent; no secret reference was invented. Replace this node with an Archway Connect tool or configure supported header authentication in Studio.`,
+          guidance: `n8n credential type "${safeLabel(credentialType)}" has no secret-free header equivalent; no secret reference was invented. Replace this node with an Archway Connect tool or configure supported header authentication in Studio.`,
         };
       }
       const key = `oauth2_${holdsRawSecret(credentialType) ? 'custom' : credentialSlug(credentialType).slice(0, 24)}_${credKey}.access_token`;
@@ -1091,7 +1144,7 @@ function planHttpAuth(params: RecordValue, connectProfileSlug: string, credKey: 
         kind: 'header',
         header: 'Authorization',
         value: { $secretRef: `connect:${connectProfileSlug}/${key}`, prefix: 'Bearer ' },
-        guidance: `Connect credential "${credentialType}" to Archway Connect profile "${connectProfileSlug}" as ${key}, or replace this node with a Connect tool.`,
+        guidance: `Connect credential "${safeLabel(credentialType)}" to Archway Connect profile "${connectProfileSlug}" as ${key}, or replace this node with a Connect tool.`,
       };
     }
   }
@@ -1420,14 +1473,14 @@ function planAgentOutputSchema(parsers: readonly RawN8nNode[]): AgentOutputSchem
       if (hasUnsafeSchemaPattern(manual)) return { schema: null, unsupported: false, patternUnsafe: true };
       if (hasUnsafeSchemaNumber(manual)) return { schema: null, unsupported: false, invalid: true };
       if (hasSensitivePropertyDefaults(manual)) return { schema: null, unsupported: true };
-      if (manual.type === 'object' && scanRawSecrets(manual).length === 0 && isSupportedAgentSchema(manual)) return { schema: manual, unsupported: false };
-      return { schema: null, unsupported: scanRawSecrets(manual).length === 0 };
+      if (manual.type === 'object' && !valueHoldsRawSecret(manual) && isSupportedAgentSchema(manual)) return { schema: manual, unsupported: false };
+      return { schema: null, unsupported: !valueHoldsRawSecret(manual) };
     }
     const example = parseJsonObject(params.jsonSchemaExample);
     if (example && scanRawSecrets(example).some(finding => finding.message === 'Forbidden property name')) {
       return { schema: null, unsupported: false, keyUnsupported: true };
     }
-    if (example && scanRawSecrets(example).length === 0) {
+    if (example && !valueHoldsRawSecret(example)) {
       const inferred = inferSchemaFromExample(example);
       if (inferred === SCHEMA_KEY_UNSUPPORTED) return { schema: null, unsupported: false, keyUnsupported: true };
       return inferred === null ? { schema: null, unsupported: false, tooLarge: true } : { schema: inferred, unsupported: false };
@@ -1579,14 +1632,17 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     throw new Error(`n8n workflow exceeds maximum supported node count (${MAX_N8N_NODES}).`);
   }
 
-  const sourceName =
-    typeof rawWorkflow.name === 'string' && rawWorkflow.name.trim()
-      ? rawWorkflow.name.trim().slice(0, 160)
-      : 'Imported n8n workflow';
-  const title = options.title?.trim() ? options.title.trim().slice(0, 160) : sourceName;
-  const slug = options.slug?.trim() ? toSafeSlug(options.slug.trim()) : toSafeSlug(sourceName);
+  const rawSourceName = typeof rawWorkflow.name === 'string' ? rawWorkflow.name.trim() : '';
+  const sourceNameRedacted = holdsRawSecret(rawSourceName);
+  const sourceName = sourceNameRedacted ? 'Imported workflow' : rawSourceName.slice(0, 160) || 'Imported n8n workflow';
+  const requestedTitle = options.title?.trim() ?? '';
+  const titleRedacted = holdsRawSecret(requestedTitle);
+  const title = (titleRedacted ? '' : requestedTitle.slice(0, 160)) || sourceName;
+  const requestedSlug = options.slug?.trim() ?? '';
+  const slugRedacted = holdsRawSecret(requestedSlug);
+  const slug = toSafeSlug((slugRedacted ? '' : requestedSlug) || sourceName);
   const connectProfileSlug =
-    options.connectProfileSlug && /^[a-z][a-z0-9_-]{1,62}$/.test(options.connectProfileSlug)
+    options.connectProfileSlug && /^[a-z][a-z0-9_-]{1,62}$/.test(options.connectProfileSlug) && !holdsRawSecret(options.connectProfileSlug)
       ? options.connectProfileSlug
       : 'default';
 
@@ -1605,6 +1661,23 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     });
   };
   let strippedCredentials = 0;
+  if (sourceNameRedacted || titleRedacted || slugRedacted) {
+    warnings.push({
+      code: 'N8N_SECRET_REDACTED',
+      message: 'The workflow name, title or slug looked like a raw credential or was too long to check, so a safe name was used instead.',
+    });
+  }
+
+  const reservedNames = new Set(rawWorkflow.nodes.flatMap((entry): string[] => (isRecord(entry) && typeof entry.name === 'string' ? [entry.name] : [])));
+  const redactedNames = new Map<string, string>();
+  for (const name of [...reservedNames]) {
+    if (!holdsRawSecret(name, toSafeNodeId(name, new Set()))) continue;
+    let alias = REDACTED;
+    for (let position = 2; reservedNames.has(alias); position += 1) alias = `${REDACTED} ${position}`;
+    reservedNames.add(alias);
+    redactedNames.set(name, alias);
+  }
+  const nodeNameFor = (rawName: string): string => redactedNames.get(rawName) ?? rawName;
 
   for (let i = 0; i < rawWorkflow.nodes.length; i++) {
     const entry = rawWorkflow.nodes[i];
@@ -1621,9 +1694,20 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         ? ([Math.round(entry.position[0]), Math.round(entry.position[1])] as [number, number])
         : undefined;
     const params = isRecord(entry.parameters) ? entry.parameters : {};
+    const nodeName = nodeNameFor(entry.name);
+    const nameRedacted = redactedNames.has(entry.name);
 
     if (entry.type.toLowerCase() === 'n8n-nodes-base.stickynote') {
-      const text = typeof params.content === 'string' ? params.content.slice(0, 2000) : entry.name;
+      const contentRedacted = typeof params.content === 'string' && contentHoldsRawSecret(params.content);
+      const text = contentRedacted ? REDACTED : typeof params.content === 'string' ? params.content.slice(0, 2000) : nodeName;
+      if (contentRedacted) {
+        strippedCredentials += 1;
+        warnings.push({
+          nodeName,
+          code: 'N8N_SECRET_REDACTED',
+          message: `Sticky note "${nodeName}" contained a raw credential and its text was redacted.`,
+        });
+      }
       stickyNotes.push({
         id: `note_${stickyNotes.length + 1}`,
         text,
@@ -1636,16 +1720,29 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     if (isRecord(entry.credentials) && Object.keys(entry.credentials).length > 0) {
       strippedCredentials += Object.keys(entry.credentials).length;
       warnings.push({
-        nodeName: entry.name,
+        nodeName,
         code: 'N8N_CREDENTIALS_STRIPPED',
-        message: `Stripped n8n credential bindings on "${entry.name}". Configure Archway Connect or $secretRef before publishing.`,
+        message: `Stripped n8n credential bindings on "${nodeName}". Configure Archway Connect or $secretRef before publishing.`,
+      });
+    }
+
+    const rawId = typeof entry.id === 'string' ? entry.id.trim() : '';
+    const idRedacted = holdsRawSecret(rawId);
+    const type = safeLabel(entry.type);
+    if (nameRedacted || idRedacted || type !== entry.type) {
+      warnings.push({
+        nodeName,
+        code: 'N8N_SECRET_REDACTED',
+        message: `The name, id or type of node "${nodeName}" looked like a raw credential or was too long to check, so it was redacted.`,
       });
     }
 
     rawNodes.push({
-      id: typeof entry.id === 'string' && entry.id.trim() ? entry.id.trim() : entry.name,
-      name: entry.name,
-      type: entry.type,
+      id: idRedacted ? REDACTED : rawId || nodeName,
+      name: nodeName,
+      type,
+      nameRedacted,
+      idRedacted,
       parameters: params,
       position: pos,
       credentials: isRecord(entry.credentials) ? entry.credentials : undefined,
@@ -1660,7 +1757,8 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   const consumedAiNames = new Set<string>();
   const aiParentByName = new Map<string, string>();
   const rawConnectionMap = isRecord(rawWorkflow.connections) ? rawWorkflow.connections : {};
-  for (const [subName, subSpec] of Object.entries(rawConnectionMap)) {
+  for (const [rawSubName, subSpec] of Object.entries(rawConnectionMap)) {
+    const subName = nodeNameFor(rawSubName);
     const subNode = rawByName.get(subName);
     if (!subNode || !isRecord(subSpec)) continue;
     for (const [channel, groups] of Object.entries(subSpec)) {
@@ -1669,11 +1767,12 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         if (!Array.isArray(group)) continue;
         for (const target of group) {
           if (!isRecord(target) || typeof target.node !== 'string') continue;
-          const agentNode = rawByName.get(target.node);
+          const agentName = nodeNameFor(target.node);
+          const agentNode = rawByName.get(agentName);
           if (!agentNode) continue;
           consumedAiNames.add(subName);
-          if (!aiParentByName.has(subName)) aiParentByName.set(subName, target.node);
-          const bucket = aiSubNodesByAgent.get(target.node) ?? { tools: [], parsers: [], models: [] };
+          if (!aiParentByName.has(subName)) aiParentByName.set(subName, agentName);
+          const bucket = aiSubNodesByAgent.get(agentName) ?? { tools: [], parsers: [], models: [] };
           if (subNode.disabled === true) {
             warnings.push({
               nodeName: subNode.name,
@@ -1683,7 +1782,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
           } else if (channel === 'ai_tool') bucket.tools.push(subNode);
           else if (channel === 'ai_outputParser') bucket.parsers.push(subNode);
           else if (channel === 'ai_languageModel') bucket.models.push(subNode);
-          aiSubNodesByAgent.set(target.node, bucket);
+          aiSubNodesByAgent.set(agentName, bucket);
         }
       }
     }
@@ -1695,7 +1794,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     triggerIndex < 0 ? rawNodes.find(node => isTriggerNodeType(node.type) && node.disabled === true) : undefined;
   const triggerRaw = triggerIndex >= 0 ? rawNodes[triggerIndex]! : null;
   const flowIdFor = (node: RawN8nNode): string =>
-    toSafeNodeId(holdsRawSecret(node.name, toSafeNodeId(node.name, new Set())) ? `node_${rawNodes.indexOf(node)}` : node.name, usedIds);
+    toSafeNodeId(node.nameRedacted ? `node_${rawNodes.indexOf(node)}` : node.name, usedIds);
   const triggerId = triggerRaw ? flowIdFor(triggerRaw) : toSafeNodeId('trigger', usedIds);
 
   const nameToId = new Map<string, string>();
@@ -1796,8 +1895,10 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         .filter(isRecord)
         .slice(0, 20)
         .map((field, idx) => {
-          const label = typeof field.fieldLabel === 'string' && field.fieldLabel.trim() ? field.fieldLabel.trim().slice(0, 80) : `Field ${idx + 1}`;
+          const rawLabel = typeof field.fieldLabel === 'string' ? field.fieldLabel.trim() : '';
+          const label = (contentHoldsRawSecret(rawLabel) ? '' : rawLabel.slice(0, 80)) || `Field ${idx + 1}`;
           const safeName = toSafeNodeId(label, usedFormFieldNames);
+          if (rawLabel) formFieldByRawKey.set(rawLabel, safeName);
           formFieldByRawKey.set(label, safeName);
           formFieldByRawKey.set(label.toLowerCase(), safeName);
           formFieldByRawKey.set(safeName, safeName);
@@ -1809,7 +1910,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         id: triggerId,
         type: 'form',
         authMode: 'public_signed',
-        title: typeof triggerRaw.parameters.formTitle === 'string' && triggerRaw.parameters.formTitle.trim()
+        title: typeof triggerRaw.parameters.formTitle === 'string' && triggerRaw.parameters.formTitle.trim() && !contentHoldsRawSecret(triggerRaw.parameters.formTitle)
           ? triggerRaw.parameters.formTitle.trim().slice(0, 120)
           : title,
         submitLabel: 'Submit',
@@ -1841,7 +1942,8 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   const rawOutgoing = new Map<string, Array<{ port: string; to: string }>>();
   const rawEdgeKeys = new Set<string>();
   const rawConnections = isRecord(rawWorkflow.connections) ? rawWorkflow.connections : {};
-  for (const [fromName, connSpec] of Object.entries(rawConnections)) {
+  for (const [rawFromName, connSpec] of Object.entries(rawConnections)) {
+    const fromName = nodeNameFor(rawFromName);
     const fromId = nameToId.get(fromName);
     if (!fromId || !isRecord(connSpec) || !Array.isArray(connSpec.main)) continue;
     const fromType = nodeTypeById.get(fromId);
@@ -1873,7 +1975,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       }
       for (const target of branchOutputs) {
         if (!isRecord(target) || typeof target.node !== 'string') continue;
-        const toId = nameToId.get(target.node);
+        const toId = nameToId.get(nodeNameFor(target.node));
         if (!toId || toId === triggerId || toId === fromId) continue;
         const holdLimited = fromType === 'hold_until' && limitedWaitSource(rawByName.get(fromName)?.parameters ?? {}).limited;
         const explicitTimeout = connSpec.main.slice(1).some(branch => Array.isArray(branch) && branch.length > 0);
@@ -2294,7 +2396,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       pushImportError(
         'N8N_AGENT_OUTPUT_FIELD_UNKNOWN',
         `$.nodes.${consumer}`,
-        `Node "${consumer}" reads "$json.${combined}" from agent "${sourceId}", which has no structured output parser; its output is only { summary: string }, so use $json.output or add a structured output parser that declares the field.`,
+        `Node "${consumer}" reads "$json.${safeLabel(combined)}" from agent "${sourceId}", which has no structured output parser; its output is only { summary: string }, so use $json.output or add a structured output parser that declares the field.`,
       );
       return null;
     }
@@ -2361,7 +2463,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       /^\$node\[['"]([^'"]+)['"]\]\.json(?:\.([A-Za-z0-9_.\[\]'"]+)|\[['"]([^'"]+)['"]\](?:\.([A-Za-z0-9_.\[\]'"]+))?)?$/.exec(exprBody);
     if (namedNodeMatch) {
       const accessorOffset = namedNodeMatch[0].startsWith('$(') ? 1 : 0;
-      const targetName = namedNodeMatch[1]!;
+      const targetName = nodeNameFor(namedNodeMatch[1]!);
       const targetId = nameToId.get(targetName);
       const leadingBracket = namedNodeMatch[3 + accessorOffset];
       const rawTail = leadingBracket ? (namedNodeMatch[4 + accessorOffset] ?? '') : (namedNodeMatch[2 + accessorOffset] ?? '');
@@ -2549,8 +2651,8 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       'N8N_BRANCH_CONDITION_UNSUPPORTED',
       `$.nodes.${nodeId}.condition`,
       dynamicRight
-        ? `Branch "${nodeName}" compares against a dynamic right-hand expression for "${opName}"; compute the boolean in a code node before branching.`
-        : `Branch "${nodeName}" comparison "${opType ? `${opType}.` : ''}${opName}" cannot be represented exactly as a static filter; replace with a code node or edit in Studio.`,
+        ? `Branch "${nodeName}" compares against a dynamic right-hand expression for "${safeLabel(opName)}"; compute the boolean in a code node before branching.`
+        : `Branch "${nodeName}" comparison "${safeLabel(`${opType ? `${opType}.` : ''}${opName}`)}" cannot be represented exactly as a static filter; replace with a code node or edit in Studio.`,
       nodeName,
       nodeId,
     );
@@ -2592,7 +2694,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
           pushImportError(
             'N8N_BRANCH_CONDITION_UNSUPPORTED',
             `$.nodes.${nodeId}.condition`,
-            `Branch "${nodeName}" uses unsupported legacy condition type "${bucket}"; replace with a code node or edit in Studio.`,
+            `Branch "${nodeName}" uses unsupported legacy condition type "${safeLabel(bucket)}"; replace with a code node or edit in Studio.`,
             nodeName,
             nodeId,
           );
@@ -2817,7 +2919,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
           continue;
         }
         const translated = translateExpressionValue(item.value, nodeId);
-        if (scanRawSecrets(translated).length === 0) {
+        if (!isSecretField(item.name, translated)) {
           setMap[safeKey] = translated;
         } else {
           strippedCredentials += 1;
@@ -2843,11 +2945,12 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
             ? params.functionCode
             : 'return input;';
       const hasN8nHelpers = /\$input|\$items|\$node|\$json/.test(rawJs);
+      const codeHoldsSecret = contentHoldsRawSecret(rawJs);
       const safeCode =
-        scanRawSecrets(rawJs).length > 0
+        codeHoldsSecret
           ? 'export default function run(input) {\n  return input;\n}'
           : `export default function run(input) {\n  const $json = input;\n  ${rawJs.trim()}\n}`;
-      if (scanRawSecrets(rawJs).length > 0) {
+      if (codeHoldsSecret) {
         strippedCredentials += 1;
         warnings.push({
           nodeName: rawNode.name,
@@ -2923,7 +3026,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         }
         const sensitiveQueryKeys: string[] = [];
         for (const [k, v] of parsedUrl.searchParams.entries()) {
-          if (isSensitiveKey(k) || scanRawSecrets(v).length > 0) {
+          if (isSecretField(k, v)) {
             sensitiveQueryKeys.push(k);
           }
         }
@@ -2934,11 +3037,11 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
             nodeName: rawNode.name,
             nodeId,
             code: 'N8N_HTTP_SENSITIVE_FIELD_STRIPPED',
-            message: `Stripped sensitive URL query param "${k}" on "${rawNode.name}". Configure $secretRef in Studio.`,
+            message: `Stripped sensitive URL query param "${safeLabel(k)}" on "${rawNode.name}". Configure $secretRef in Studio.`,
           });
         }
         const cleanedUrl = parsedUrl.toString();
-        if (scanRawSecrets(cleanedUrl).length === 0) {
+        if (!contentHoldsRawSecret(cleanedUrl)) {
           url = cleanedUrl;
         } else {
           strippedCredentials += 1;
@@ -3026,7 +3129,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
           if (!hName || FORBIDDEN_KEYS.has(hName)) continue;
           if (!isReadOnly && hName.toLowerCase() === 'idempotency-key') {
             const candidateKey = translateExpressionValue(entry.value, nodeId);
-            if (isRecord(candidateKey) && typeof candidateKey.$expr === 'string' && scanRawSecrets(candidateKey).length === 0) {
+            if (isRecord(candidateKey) && typeof candidateKey.$expr === 'string' && !valueHoldsRawSecret(candidateKey)) {
               promotedIdempotencyKey = candidateKey;
             }
             warnings.push({
@@ -3040,13 +3143,13 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
             continue;
           }
           const hVal = translateExpressionValue(entry.value, nodeId);
-          if (isSensitiveKey(hName) || scanRawSecrets(hVal).length > 0) {
+          if (isSecretField(hName, hVal)) {
             strippedCredentials += 1;
             warnings.push({
               nodeName: rawNode.name,
               nodeId,
               code: 'N8N_HTTP_SENSITIVE_FIELD_STRIPPED',
-              message: `Stripped sensitive HTTP header "${hName}" on "${rawNode.name}". Configure $secretRef in Studio.`,
+              message: `Stripped sensitive HTTP header "${safeLabel(hName)}" on "${rawNode.name}". Configure $secretRef in Studio.`,
             });
             continue;
           }
@@ -3094,13 +3197,13 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
                     hasDynamicOrUnsupportedQuery = true;
                     continue;
                   }
-                  if (isSensitiveKey(qName) || scanRawSecrets(rawQVal).length > 0) {
+                  if (isSecretField(qName, rawQVal)) {
                     strippedCredentials += 1;
                     warnings.push({
                       nodeName: rawNode.name,
                       nodeId,
                       code: 'N8N_HTTP_SENSITIVE_FIELD_STRIPPED',
-                      message: `Stripped sensitive HTTP query param "${qName}" on "${rawNode.name}".`,
+                      message: `Stripped sensitive HTTP query param "${safeLabel(qName)}" on "${rawNode.name}".`,
                     });
                     continue;
                   }
@@ -3128,13 +3231,13 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
               continue;
             }
             const qVal = entry.value;
-            if (isSensitiveKey(qName) || scanRawSecrets(qVal).length > 0) {
+            if (isSecretField(qName, qVal)) {
               strippedCredentials += 1;
               warnings.push({
                 nodeName: rawNode.name,
                 nodeId,
                 code: 'N8N_HTTP_SENSITIVE_FIELD_STRIPPED',
-                message: `Stripped sensitive HTTP query param "${qName}" on "${rawNode.name}".`,
+                message: `Stripped sensitive HTTP query param "${safeLabel(qName)}" on "${rawNode.name}".`,
               });
               continue;
             }
@@ -3180,7 +3283,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
           } else if (typeof translatedBody === 'string') {
             try {
               const parsedBody: unknown = JSON.parse(translatedBody);
-              if (scanRawSecrets(parsedBody).length > 0 || hasSensitiveKeysDeep(parsedBody)) {
+              if (valueHoldsRawSecret(parsedBody) || hasSensitiveKeysDeep(parsedBody)) {
                 strippedCredentials += 1;
                 warnings.push({
                   nodeName: rawNode.name,
@@ -3207,13 +3310,13 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
             const bName = entry.name.trim();
             if (!bName || FORBIDDEN_KEYS.has(bName)) continue;
             const bVal = translateExpressionValue(entry.value, nodeId);
-            if (isSensitiveKey(bName) || scanRawSecrets(bVal).length > 0) {
+            if (isSecretField(bName, bVal)) {
               strippedCredentials += 1;
               warnings.push({
                 nodeName: rawNode.name,
                 nodeId,
                 code: 'N8N_HTTP_SENSITIVE_FIELD_STRIPPED',
-                message: `Stripped sensitive HTTP body field "${bName}" on "${rawNode.name}".`,
+                message: `Stripped sensitive HTTP body field "${safeLabel(bName)}" on "${rawNode.name}".`,
               });
               continue;
             }
@@ -3729,7 +3832,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         convertedNodes.push({ id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } });
         continue;
       }
-      if (scanRawSecrets(joined).length > 0) {
+      if (contentHoldsRawSecret(joined)) {
         strippedCredentials += 1;
         pushImportError(
           'N8N_AGENT_SECRET_IN_INSTRUCTIONS',
@@ -3748,7 +3851,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       if (dynamicSystem) {
         const translatedSystem = translateExpressionValue(rawSystem, nodeId);
         const systemExpr = isRecord(translatedSystem) && typeof translatedSystem.$expr === 'string' ? translatedSystem.$expr : null;
-        if (systemExpr === null || scanRawSecrets(translatedSystem).length > 0 || (promptText && scanRawSecrets(promptText).length > 0)) {
+        if (systemExpr === null || valueHoldsRawSecret(translatedSystem) || (promptText && contentHoldsRawSecret(promptText))) {
           pushImportError(
             'N8N_AGENT_INSTRUCTIONS_UNSUPPORTED',
             `$.nodes.${nodeId}.instructions`,
@@ -3774,7 +3877,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
             nodeName: rawNode.name,
             nodeId,
             code: 'N8N_AGENT_TOOL_SCOPE_RESTRICTIONS_UNSUPPORTED',
-            message: `AI tool "${tool.name}" pins ${restrictions.map(key => `"${key}"`).join(', ')} on "${mappedTool}", and allowedTools cannot enforce fixed resource restrictions; it was not added. Use a dedicated wrapped tool or a Connect profile scope that pins the resource.`,
+            message: `AI tool "${tool.name}" pins ${restrictions.map(key => `"${safeLabel(key)}"`).join(', ')} on "${mappedTool}", and allowedTools cannot enforce fixed resource restrictions; it was not added. Use a dedicated wrapped tool or a Connect profile scope that pins the resource.`,
           });
         } else if (mappedTool && AGENT_READ_ONLY_TOOLS.has(mappedTool)) {
           if (!mappedTools.includes(mappedTool)) mappedTools.push(mappedTool);
@@ -3790,7 +3893,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
             nodeName: rawNode.name,
             nodeId,
             code: 'N8N_AGENT_TOOL_UNMAPPED',
-            message: `AI tool "${tool.name}" (${tool.type}, resource "${String(tool.parameters.resource ?? '')}", operation "${String(tool.parameters.operation ?? '')}") has no exact Archway Connect equivalent and was not added to allowedTools.`,
+            message: `AI tool "${tool.name}" (${tool.type}, resource "${safeLabel(String(tool.parameters.resource ?? ''))}", operation "${safeLabel(String(tool.parameters.operation ?? ''))}") has no exact Archway Connect equivalent and was not added to allowedTools.`,
           });
         }
       }
@@ -4409,7 +4512,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   if (Object.keys(positions).length > 0) ui.positions = positions;
   if (stickyNotes.length > 0) ui.notes = stickyNotes;
 
-  const definition: RecordValue = {
+  const sweptDefinition = sweepRawSecrets<RecordValue>({
     schema: 'archway.flows.definition.v1',
     slug,
     title,
@@ -4418,7 +4521,16 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     nodes: convertedNodes,
     edges,
     ...(Object.keys(ui).length > 0 ? { ui } : {}),
-  };
+  });
+  const definition = sweptDefinition.value;
+  if (sweptDefinition.redactions > 0) {
+    strippedCredentials += sweptDefinition.redactions;
+    pushImportError(
+      'N8N_SECRET_REDACTED',
+      '$',
+      `Redacted ${sweptDefinition.redactions} imported value(s) that contained a raw credential. Remove the credential from the n8n workflow and store it in Archway Connect.`,
+    );
+  }
 
   const credentialMappings: N8nCredentialMapping[] = [];
   const finalNodes = new Map<string, RecordValue>([[triggerId, trigger], ...convertedNodes.map((node): [string, RecordValue] => [String(node.id), node])]);
@@ -4446,8 +4558,8 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       const declaredCredential = source.inline ? undefined : rawNode.credentials?.[source.type];
       const credentialId = isRecord(declaredCredential) ? declaredCredential.id : undefined;
       const typeHoldsSecret = holdsRawSecret(source.type, `${sourceNodeId}:${source.type}`);
-      const holdsSecret = typeHoldsSecret || holdsRawSecret(rawNode.name, rawNode.id, sourceNodeId, source.name, credentialId);
-      const scrub = (value: string): string => (holdsSecret ? '[redacted]' : value.slice(0, 160));
+      const holdsSecret = typeHoldsSecret || rawNode.nameRedacted || rawNode.idRedacted || holdsRawSecret(sourceNodeId, source.name, credentialId);
+      const scrub = (value: string): string => (holdsSecret ? REDACTED : value.slice(0, 160));
       const credentialType = scrub(source.type);
       const suggestion = suggestConnectCredential(typeHoldsSecret ? '' : source.type, connectProfileSlug);
       const baseId = `${sourceNodeId}:${credentialType}`;
@@ -4463,7 +4575,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         id,
         n8nNodeId: scrub(rawNode.id),
         n8nNodeName: scrub(rawNode.name),
-        n8nNodeType: holdsRawSecret(rawNode.type) ? '[redacted]' : rawNode.type.slice(0, 160),
+        n8nNodeType: rawNode.type.slice(0, 160),
         credentialType,
         credentialName: scrub(source.name) || credentialType,
         suggestedConnectProfile: boundRef === undefined ? suggestion.profile : connectProfileSlug,
@@ -4481,9 +4593,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     findings: [...baseValidation.findings, ...importErrorFindings],
   };
 
-  return {
-    ok: validation.ok,
-    definition,
+  const outcome = sweepRawSecrets({
     report: {
       sourceName,
       totalSourceNodes: rawWorkflow.nodes.length,
@@ -4497,5 +4607,6 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       validation,
     },
     credentialMappings,
-  };
+  }).value;
+  return { ok: validation.ok, definition, ...outcome };
 }

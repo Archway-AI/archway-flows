@@ -3554,3 +3554,173 @@ test('ordinary names with separators stay readable and oversized names are redac
     assert.equal(importN8nWorkflow(step(name)).credentialMappings[0].n8nNodeName, '[redacted]');
   }
 });
+
+const leakTail = ['qzvxkjwpq', 'hgtyrmnb', '7391'].join('');
+const prefixedToken = ['my', 'shpat', leakTail].join('_');
+const dashedToken = `Post ${['shpat', leakTail].join('-')}`;
+const assertNoLeak = (value, label) => {
+  const text = JSON.stringify(value).toLowerCase();
+  for (let index = 0; index + 6 <= leakTail.length; index += 1) {
+    assert.equal(text.includes(leakTail.slice(index, index + 6)), false, `${label}: ${leakTail.slice(index, index + 6)}`);
+  }
+  assert.doesNotMatch(text, /shpat/, label);
+};
+const redactionErrors = result => result.report.validation.findings.filter(finding => finding.rule === 'N8N_SECRET_REDACTED');
+const connectedStep = ({ workflowName = 'Named', name = 'Post', id = 'n-1', type = 'n8n-nodes-base.slack', credentialType = 'slackApi', credential = { id: '7', name: 'Main' }, parameters = {} } = {}) => ({
+  name: workflowName,
+  nodes: [manual, { id, name, type, parameters, credentials: { [credentialType]: credential } }],
+  connections: { Start: main([name]) },
+});
+
+test('a secret in any workflow, node or credential identity field leaks nowhere in the import result', () => {
+  for (const token of [prefixedToken, dashedToken]) {
+    const cases = {
+      'workflow name': connectedStep({ workflowName: token }),
+      'node name': connectedStep({ name: token }),
+      'node id': connectedStep({ id: token }),
+      'node type': connectedStep({ type: token }),
+      'credential name': connectedStep({ credential: { id: '7', name: token } }),
+      'credential id': connectedStep({ credential: { id: token, name: 'Main' } }),
+      'credential type': connectedStep({ credentialType: token }),
+      everything: connectedStep({ workflowName: token, name: token, id: token, type: token, credentialType: token, credential: { id: token, name: token } }),
+    };
+    for (const [field, workflow] of Object.entries(cases)) {
+      const label = `${field} ${token.slice(0, 4)}`;
+      const source = structuredClone(workflow);
+      const result = importN8nWorkflow({ ...workflow, description: token });
+      assert.deepEqual(workflow, source, label);
+      assertNoLeak(result.definition, `${label} definition`);
+      assertNoLeak(result.report.warnings, `${label} warnings`);
+      assertNoLeak(result.credentialMappings, `${label} mappings`);
+      assertNoLeak(result, label);
+      assert.equal(result.ok, true, label);
+      assert.deepEqual(redactionErrors(result), [], label);
+      assert.equal(result.credentialMappings.length, 1, label);
+      assert.ok(result.report.warnings.some(warning => warning.code === 'N8N_UNSUPPORTED_NODE'), label);
+    }
+  }
+});
+
+test('a secret workflow name falls back to a safe title and slug', () => {
+  for (const token of [prefixedToken, dashedToken, `${'word '.repeat(29)}${prefixedToken}`]) {
+    const { definition, report } = importN8nWorkflow(connectedStep({ workflowName: token }));
+    assert.deepEqual([definition.title, definition.slug, report.sourceName], ['Imported workflow', 'imported-workflow', 'Imported workflow']);
+    assert.ok(report.warnings.some(warning => warning.code === 'N8N_SECRET_REDACTED'));
+    const chosen = importN8nWorkflow(connectedStep(), { title: token, slug: token, connectProfileSlug: prefixedToken });
+    assertNoLeak(chosen, 'options');
+    assert.deepEqual([chosen.definition.title, chosen.definition.slug, chosen.definition.tenant.connectProfileSlug], ['Named', 'named', 'default']);
+  }
+});
+
+test('secret node names become distinct labels while edges and expressions still resolve', () => {
+  const second = `${prefixedToken}2`;
+  const set = (name, value) => ({ name, type: 'n8n-nodes-base.set', parameters: { assignments: { assignments: [{ name: 'total', value }] } } });
+  const result = importN8nWorkflow({
+    name: 'Pair',
+    nodes: [manual, set(prefixedToken, 5), set(second, `={{ $('${prefixedToken}').item.json.total }}`)],
+    connections: { Start: main([prefixedToken]), [prefixedToken]: main([second]) },
+  });
+  assertNoLeak(result, 'pair');
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.definition.nodes.map(node => [node.id, node.title]), [['node_1', '[redacted]'], ['node_2', '[redacted] 2']]);
+  assert.deepEqual(result.definition.edges, [
+    { from: 'start', port: 'out', to: 'node_1' },
+    { from: 'node_1', port: 'out', to: 'node_2' },
+  ]);
+  assert.deepEqual(result.definition.nodes[1].fields, { total: { $expr: 'steps.node_1.output.total' } });
+  assert.ok(result.report.warnings.some(warning => warning.nodeName === '[redacted] 2' && warning.message.includes('"[redacted] 2"')));
+});
+
+test('secret names stay out of trigger, disabled, orphan, agent and auth messages', () => {
+  for (const token of [prefixedToken, dashedToken]) {
+    const step = (name, extra = {}) => ({ name, type: 'n8n-nodes-base.slack', parameters: {}, ...extra });
+    const cases = {
+      trigger: { nodes: [{ name: token, type: `${token}Trigger`, parameters: {} }], connections: {} },
+      disabledTrigger: { nodes: [{ ...manual, name: token, disabled: true }, step('A')], connections: { [token]: main(['A']) } },
+      disabled: { nodes: [manual, step(token, { disabled: true })], connections: { Start: main([token]) } },
+      orphan: { nodes: [manual, step(token)], connections: {} },
+      sticky: { nodes: [manual, { name: token, type: 'n8n-nodes-base.stickyNote', parameters: {} }], connections: {} },
+      agent: JSON.parse(
+        JSON.stringify(
+          agentWorkflow({ text: 'Hi' }, [{ name: 'Helper', type: token, parameters: { resource: token, operation: token } }], { Helper: ai('ai_tool', 'Agent') }),
+        ).replaceAll('"Agent"', JSON.stringify(token)).replaceAll('"Helper"', JSON.stringify(`${token}9`)),
+      ),
+      basicAuth: httpWorkflow({ authentication: 'predefinedCredentialType', nodeCredentialType: token }),
+      oauth: httpWorkflow({ authentication: 'predefinedCredentialType', nodeCredentialType: `${token}_OAuth2Api` }),
+    };
+    for (const [label, workflow] of Object.entries(cases)) {
+      const result = importN8nWorkflow({ name: 'Case', ...workflow });
+      assertNoLeak(result, label);
+      assert.deepEqual(redactionErrors(result), [], label);
+    }
+  }
+});
+
+test('secrets inside node parameters are stripped or rejected without surviving in the result', () => {
+  const step = (type, parameters) => connectedStep({ type: `n8n-nodes-base.${type}`, parameters });
+  const header = (name, value) => step('httpRequest', { method: 'GET', url: 'https://api.partner.test/', sendHeaders: true, headerParameters: { parameters: [{ name, value }] } });
+  const form = {
+    name: 'Form',
+    nodes: [{ name: 'Form', type: 'n8n-nodes-base.formTrigger', parameters: { formTitle: prefixedToken, formFields: { values: [{ fieldLabel: prefixedToken }] } } }],
+    connections: {},
+  };
+  const rule = { outputKey: prefixedToken, renameOutput: true, conditions: { conditions: [{ leftValue: '={{ $json.kind }}', rightValue: 'a', operator: { type: 'string', operation: 'equals' } }] } };
+  const cases = {
+    code: [step('code', { jsCode: `return { key: '${prefixedToken}' };` }), true],
+    longCode: [step('code', { jsCode: `${'const total = input.total;\n'.repeat(400)}return '${prefixedToken}';` }), true],
+    set: [step('set', { assignments: { assignments: [{ name: 'note', value: prefixedToken }, { name: prefixedToken, value: 'x' }] } }), true],
+    headerValue: [header('X-Note', prefixedToken), true],
+    headerName: [header(prefixedToken, 'x'), true],
+    urlPath: [step('httpRequest', { method: 'GET', url: `https://api.partner.test/${prefixedToken}/orders` }), false],
+    urlQuery: [step('httpRequest', { method: 'GET', url: `https://api.partner.test/?note=${prefixedToken}` }), true],
+    sticky: [{ name: 'Sticky', nodes: [manual, { name: 'Note', type: 'n8n-nodes-base.stickyNote', parameters: { content: `${'x '.repeat(990)}${prefixedToken}` } }], connections: {} }, true],
+    form: [form, true],
+    switchPort: [step('switch', { rules: { values: [rule] } }), true],
+    condition: [step('if', { conditions: { conditions: [{ ...rule.conditions.conditions[0], rightValue: prefixedToken }] } }), false],
+  };
+  for (const [label, [workflow, ok]] of Object.entries(cases)) {
+    const result = importN8nWorkflow(workflow);
+    assertNoLeak(result, label);
+    assert.equal(result.ok, ok, `${label}: ${JSON.stringify(result.report.validation.findings)}`);
+  }
+  assert.equal(redactionErrors(importN8nWorkflow(cases.condition[0])).length, 1);
+});
+
+test('every token shape is caught in short and long content', () => {
+  const body = 'Qz7vXk2jWpQ9hGtYrMnB4c';
+  const tokens = [
+    ['sk', 'live', body].join('_'),
+    ['sk', 'proj', body.slice(0, 9), body.slice(9)].join('-'),
+    ['shpat', body].join('_'),
+    ['shpat', body].join('-'),
+    ['ghp', body].join('_'),
+    ['whsec', body].join('_'),
+    ['xoxb', body].join('-'),
+    ['github', 'pat', body.slice(0, 11), body.slice(11)].join('_'),
+    ['eyJ' + body, body, `${body.slice(0, 8)}_${body.slice(8)}`].join('.'),
+  ];
+  const filler = 'const total = input.shipping_total + input.order_total;\n';
+  for (const token of tokens) {
+    for (const prefix of ['', 'my_', 'Post ', 'a-']) {
+      for (const [size, repeat] of [['short', 0], ['long', 60]]) {
+        const jsCode = `${filler.repeat(repeat)}return '${prefix}${token}';\n${filler.repeat(repeat)}`;
+        const result = importN8nWorkflow(connectedStep({ type: 'n8n-nodes-base.code', parameters: { jsCode } }));
+        const label = `${size} ${prefix} ${tokens.indexOf(token)}`;
+        assert.equal(JSON.stringify(result).includes(body.slice(0, 8)), false, label);
+        assert.ok(result.report.warnings.some(warning => warning.code === 'N8N_CODE_SECRET_REDACTED'), label);
+        assert.equal(result.ok, true, label);
+      }
+    }
+  }
+});
+
+test('long ordinary code and notes are preserved', () => {
+  const jsCode = 'const total = input.total + input.shipping_total;\n'.repeat(400);
+  const content = 'Review the order before posting it to the team channel. '.repeat(30).trim();
+  const workflow = connectedStep({ type: 'n8n-nodes-base.code', parameters: { jsCode } });
+  workflow.nodes.push({ name: 'Note', type: 'n8n-nodes-base.stickyNote', parameters: { content } });
+  const { definition, report } = importN8nWorkflow(workflow);
+  assert.ok(definition.nodes[0].code.includes(jsCode.trim()));
+  assert.equal(definition.ui.notes[0].text, content);
+  assert.equal(report.warnings.some(warning => /REDACTED/.test(warning.code)), false);
+});
