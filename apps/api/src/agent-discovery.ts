@@ -801,6 +801,12 @@ const WAVE4_OPERATIONS: readonly Wave4Operation[] = [
     properties: { items: { type: 'array', maxItems: 100, items: { type: 'object' } }, idempotencyPrefix: { type: 'string' }, dryRun: { type: 'boolean' } },
     required: ['items'],
   }],
+  ['/v1/flows/{slug}/vendor-webhooks', 'get', 'Triggers', 'bearer', 'Current vendor webhook provisioning status for the flow: provider, external id, redacted target URL, events, status, last reconcile time and last error code (never a token or signing secret)'],
+  ['/v1/flows/{slug}/vendor-webhooks/reconcile', 'post', 'Triggers', 'bearer', 'Idempotently provision or repair the Stripe, GitHub, Linear or Zendesk webhook of an active auto-provisioned flow, or clean up stale ones; force re-creates it with a fresh ingress token', {
+    type: 'object',
+    properties: { force: { type: 'boolean' } },
+    additionalProperties: false,
+  }],
   ['/v1/flows/{slug}/email-token', 'post', 'Triggers', 'bearer', 'Mint the inbound email ingress token for an active email-trigger flow', {
     type: 'object',
     properties: { webhook_secret_ref: { type: 'string' } },

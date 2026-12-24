@@ -546,6 +546,103 @@ function assertSafeTree(value: unknown, depth: number): void {
   }
 }
 
+const MAX_CHECKSUM_PREFIX_BYTES = 1024;
+const BINARY_DIGEST_LENGTHS: readonly number[] = [16, 20, 32, 48, 64];
+const HEX_DIGEST_LENGTHS: readonly number[] = [32, 40, 64, 96, 128];
+const BASE64_DIGEST_LENGTHS: readonly number[] = [22, 24, 27, 28, 43, 44, 64, 86, 88];
+const CHECKSUM_LABEL_RE = /^(?:[A-Za-z][A-Za-z0-9_-]{0,15}\s?[:=]\s?)?/;
+const HEX_BODY_RE = /^[0-9A-Fa-f]+$/;
+const BASE64_BODY_RE = /^[A-Za-z0-9+/_-]+={0,2}$/;
+const METADATA_MARKER_RE = /^\{\s*"__metadata"/;
+
+function isChecksumToken(token: string): boolean {
+  const body = token.replace(CHECKSUM_LABEL_RE, '').replace(/\s*:$/, '');
+  if (HEX_BODY_RE.test(body)) return HEX_DIGEST_LENGTHS.includes(body.length);
+  return BASE64_BODY_RE.test(body) && BASE64_DIGEST_LENGTHS.includes(body.length);
+}
+
+function isBinaryDigestPrefix(prefix: string, rest: string): boolean {
+  if (!BINARY_DIGEST_LENGTHS.includes(prefix.length)) return false;
+  if (!METADATA_MARKER_RE.test(rest)) return false;
+  let unusual = false;
+  for (let i = 0; i < prefix.length; i += 1) {
+    const code = prefix.charCodeAt(i);
+    if (code > 0xff) return false;
+    if (code < 0x20 || code > 0x7e) unusual = true;
+  }
+  return unusual;
+}
+
+function leadingChecksumPrefix(text: string): string | null {
+  const brace = text.indexOf('{');
+  if (brace <= 0) return null;
+  const prefix = text.slice(0, brace);
+  if (new TextEncoder().encode(prefix).length > MAX_CHECKSUM_PREFIX_BYTES) return null;
+  const tokens = prefix.replace(/^\ufeff/, '').split(/[\r\n]+/).map((line) => line.trim()).filter((line) => line.length > 0);
+  if (tokens.length > 4) return null;
+  return tokens.length > 0 && tokens.every(isChecksumToken) ? prefix : null;
+}
+
+function rejectSecretPrefix(prefix: string): void {
+  if (scanRawSecrets(prefix).length > 0) {
+    throw new Error('Shopify Flow document is not valid JSON: the leading prefix contains a raw secret.');
+  }
+}
+
+function parseAfterPrefix(rest: string): unknown {
+  try {
+    return JSON.parse(rest);
+  } catch {
+    throw new Error('Shopify Flow document is not valid JSON.');
+  }
+}
+
+function parseTextBody(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    let brace = text.indexOf('{');
+    while (brace > 0) {
+      const prefix = text.slice(0, brace);
+      if (prefix.length > MAX_CHECKSUM_PREFIX_BYTES) break;
+      if (isBinaryDigestPrefix(prefix, text.slice(brace, brace + 64))) {
+        rejectSecretPrefix(prefix);
+        return parseAfterPrefix(text.slice(brace));
+      }
+      brace = text.indexOf('{', brace + 1);
+    }
+    const lead = text.indexOf('{');
+    if (lead > 0 && lead <= MAX_CHECKSUM_PREFIX_BYTES) rejectSecretPrefix(text.slice(0, lead));
+    const prefix = leadingChecksumPrefix(text);
+    if (prefix === null) throw new Error('Shopify Flow document is not valid JSON.');
+    return parseAfterPrefix(text.slice(prefix.length));
+  }
+}
+
+function latin1(bytes: Uint8Array): string {
+  let out = '';
+  for (const byte of bytes) out += String.fromCharCode(byte);
+  return out;
+}
+
+function parseBytesBody(bytes: Uint8Array): unknown {
+  for (const length of BINARY_DIGEST_LENGTHS) {
+    if (bytes.length <= length || bytes[length] !== 0x7b) continue;
+    const prefix = latin1(bytes.subarray(0, length));
+    const rest = latin1(bytes.subarray(length, length + 64));
+    if (!isBinaryDigestPrefix(prefix, rest)) continue;
+    rejectSecretPrefix(prefix);
+    return parseAfterPrefix(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(length)));
+  }
+  let text: string;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    throw new Error('Shopify Flow document is not valid JSON.');
+  }
+  return parseTextBody(text);
+}
+
 function parseInput(input: unknown): unknown {
   const encoder = new TextEncoder();
   let parsed: unknown = input;
@@ -553,11 +650,12 @@ function parseInput(input: unknown): unknown {
     if (encoder.encode(input).length > MAX_INPUT_BYTES) {
       throw new Error('Shopify Flow document exceeds the 2 MiB size limit.');
     }
-    try {
-      parsed = JSON.parse(input);
-    } catch {
-      throw new Error('Shopify Flow document is not valid JSON.');
+    parsed = parseTextBody(input);
+  } else if (input instanceof Uint8Array) {
+    if (input.length > MAX_INPUT_BYTES) {
+      throw new Error('Shopify Flow document exceeds the 2 MiB size limit.');
     }
+    parsed = parseBytesBody(input);
   } else {
     let serialized: string | undefined;
     try {

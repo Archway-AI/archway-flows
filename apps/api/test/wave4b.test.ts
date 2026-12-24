@@ -500,9 +500,9 @@ test('Postgres 18 API: vendor webhook adapters provision Stripe, GitHub, Linear 
   assert.equal(replaced.status, 'replaced');
   assert.equal(replaced.webhook.webhookId, 'we_2Stripe');
   assert.deepEqual(calls.map(call => [call.method, call.url]), [
-    ['DELETE', 'https://api.stripe.com/v1/webhook_endpoints/we_1Stripe'],
     ['POST', 'https://api.stripe.com/v1/webhook_endpoints'],
-  ]);
+    ['DELETE', 'https://api.stripe.com/v1/webhook_endpoints/we_1Stripe'],
+  ], 'the replacement is registered before the superseded endpoint is removed');
 
   calls.length = 0;
   const githubToken = `ghp_${'g'.repeat(30)}`;

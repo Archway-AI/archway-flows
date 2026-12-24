@@ -1,0 +1,111 @@
+import { randomBytes } from 'node:crypto';
+import type { Pool } from 'pg';
+import { withOrgTx } from '@archwayai/flows-db';
+import { decryptCallbackSecret, encryptCallbackSecret, type CallbackKeyring } from './agent-callbacks.js';
+import { CONNECT_BINDINGS_NAMESPACE, VENDOR_WEBHOOK_SECRETS_NAMESPACE, isObject } from './wave4-context.js';
+import { VendorWebhookError, type VendorCredentialResolver, type VendorWebhookSecretResolver, type WebhookSecretStore } from './wave4-vendor-webhooks.js';
+
+export const VENDOR_CREDENTIAL_ENV_RE = /^ARCHWAY_FLOWS_VENDOR_[A-Z0-9_]{1,64}$/;
+export const VENDOR_WEBHOOK_SECRET_REF_PREFIX = 'enc_kv:';
+
+const SECRET_KEY_RE = /^whs_[A-Za-z0-9_-]{16,64}$/;
+const CONNECT_REF_RE = /^connect:([a-z][a-z0-9_-]{1,62})\/(.{1,160})$/;
+const CONNECT_SECRETS_ENV = 'ARCHWAY_FLOWS_CONNECT_SECRETS_JSON';
+const sealAad = (key: string): string => `vendor-webhook:${key}`;
+
+export interface VendorWebhookRuntimeOptions {
+  readonly pool: Pool;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly callbackEncryptionKeyring?: CallbackKeyring;
+  readonly fallbackWebhookSecretResolver?: VendorWebhookSecretResolver;
+}
+
+export interface VendorWebhookRuntime {
+  readonly credentialResolver: VendorCredentialResolver;
+  readonly storeWebhookSecret: WebhookSecretStore;
+  readonly webhookSecretResolver: VendorWebhookSecretResolver;
+  readonly secretStoreConfigured: boolean;
+}
+
+function parseConnectSecrets(raw: string | undefined): ReadonlyMap<string, ReadonlyMap<string, string>> {
+  const parsed = new Map<string, ReadonlyMap<string, string>>();
+  if (raw === undefined || raw.trim() === '') return parsed;
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return parsed;
+  }
+  if (!isObject(value)) return parsed;
+  for (const [orgId, refs] of Object.entries(value)) {
+    if (!isObject(refs)) continue;
+    const entries = new Map<string, string>();
+    for (const [ref, secret] of Object.entries(refs)) {
+      if (typeof secret === 'string' && secret.length > 0 && CONNECT_REF_RE.test(ref)) entries.set(ref, secret);
+    }
+    parsed.set(orgId, entries);
+  }
+  return parsed;
+}
+
+export function createVendorWebhookRuntime(options: VendorWebhookRuntimeOptions): VendorWebhookRuntime {
+  const { pool, env, callbackEncryptionKeyring: keyring } = options;
+  const connectSecrets = parseConnectSecrets(env[CONNECT_SECRETS_ENV]);
+
+  const credentialResolver: VendorCredentialResolver = async (request) => {
+    const row = await withOrgTx(
+      pool,
+      request.orgId,
+      client => client.query<{ value_json: unknown }>('SELECT value_json FROM fl_state_kv WHERE namespace=$1 AND key=$2', [CONNECT_BINDINGS_NAMESPACE, request.profileSlug]),
+      { readOnly: true },
+    );
+    const binding = row.rows[0]?.value_json;
+    if (!isObject(binding) || binding.enabled === false) return null;
+    const bindingRef = typeof binding.credentialRef === 'string' ? binding.credentialRef : undefined;
+    const ref = request.credentialRef ?? bindingRef;
+    if (ref === undefined) return null;
+    if (ref.startsWith('env:')) {
+      const name = ref.slice(4);
+      if (ref !== bindingRef || !VENDOR_CREDENTIAL_ENV_RE.test(name)) return null;
+      const value = env[name];
+      return typeof value === 'string' && value.length > 0 ? { accessToken: value } : null;
+    }
+    const connect = CONNECT_REF_RE.exec(ref);
+    if (connect === null || connect[1] !== request.profileSlug) return null;
+    const secret = connectSecrets.get(request.orgId)?.get(ref);
+    return secret === undefined ? null : { accessToken: secret };
+  };
+
+  const storeWebhookSecret: WebhookSecretStore = async (request) => {
+    if (keyring === undefined) throw new VendorWebhookError('secret_store_unconfigured');
+    const key = `whs_${randomBytes(18).toString('base64url')}`;
+    const sealed = encryptCallbackSecret(request.secret, keyring, request.orgId, sealAad(key));
+    await withOrgTx(pool, request.orgId, client => client.query(
+      `INSERT INTO fl_state_kv (org_id,namespace,key,value_json,expires_at) VALUES ($1,$2,$3,$4,NULL)`,
+      [request.orgId, VENDOR_WEBHOOK_SECRETS_NAMESPACE, key, JSON.stringify({ v: 1, vendor: request.vendor, flowSlug: request.flowSlug, ...sealed })],
+    ));
+    return `${VENDOR_WEBHOOK_SECRET_REF_PREFIX}${key}`;
+  };
+
+  const webhookSecretResolver: VendorWebhookSecretResolver = async (ref, orgId) => {
+    if (!ref.startsWith(VENDOR_WEBHOOK_SECRET_REF_PREFIX)) return (await options.fallbackWebhookSecretResolver?.(ref, orgId)) ?? null;
+    if (keyring === undefined) return null;
+    const key = ref.slice(VENDOR_WEBHOOK_SECRET_REF_PREFIX.length);
+    if (!SECRET_KEY_RE.test(key)) return null;
+    const row = await withOrgTx(
+      pool,
+      orgId,
+      client => client.query<{ value_json: unknown }>('SELECT value_json FROM fl_state_kv WHERE namespace=$1 AND key=$2', [VENDOR_WEBHOOK_SECRETS_NAMESPACE, key]),
+      { readOnly: true },
+    );
+    const sealed = row.rows[0]?.value_json;
+    if (!isObject(sealed) || typeof sealed.secret_iv !== 'string' || typeof sealed.secret_tag !== 'string' || typeof sealed.secret_ct !== 'string') return null;
+    return decryptCallbackSecret(
+      { id: sealAad(key), secret_kid: typeof sealed.secret_kid === 'string' ? sealed.secret_kid : '', secret_iv: sealed.secret_iv, secret_tag: sealed.secret_tag, secret_ct: sealed.secret_ct },
+      keyring,
+      orgId,
+    );
+  };
+
+  return { credentialResolver, storeWebhookSecret, webhookSecretResolver, secretStoreConfigured: keyring !== undefined };
+}

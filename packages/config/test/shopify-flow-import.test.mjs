@@ -540,6 +540,92 @@ test('cyclic edges are dropped and unreachable steps skipped', async () => {
   await assertSuccessParity(result);
 });
 
+test('leading checksum prefixes on exported .flow text are stripped before parsing', () => {
+  const body = JSON.stringify(chain(trigger(), action('a', 'add_order_tags', { tags: 'x' })));
+  const digest = createHash('sha256').update(body).digest('hex');
+  const baseline = importShopifyFlow(body);
+  const prefixes = [
+    `${digest}\n`,
+    `${digest}\r\n`,
+    `sha256:${digest}\n`,
+    `checksum=${digest}\n`,
+    `${createHash('sha256').update(body).digest('base64')}\n`,
+    createHash('sha256').update(body).digest('base64url'),
+    `﻿${digest}\n\n`,
+    digest.slice(0, 40),
+  ];
+  for (const prefix of prefixes) {
+    const result = importShopifyFlow(`${prefix}${body}`);
+    assert.equal(result.ok, baseline.ok, JSON.stringify(prefix));
+    assert.deepEqual(result.definition, baseline.definition, JSON.stringify(prefix));
+  }
+});
+
+test('corrupt, oversized and secret-bearing leading prefixes are rejected', () => {
+  const body = JSON.stringify(chain(trigger(), action('a', 'add_order_tags', { tags: 'x' })));
+  assert.throws(() => importShopifyFlow(`garbage with spaces here\n${body}`), /not valid JSON/);
+  assert.throws(() => importShopifyFlow(`<html>${body}`), /not valid JSON/);
+  assert.throws(() => importShopifyFlow(`${'a'.repeat(1025)}\n${body}`), /not valid JSON/);
+  assert.throws(() => importShopifyFlow(`${'ab12'.repeat(300)}\n${body}`), /not valid JSON/);
+  assert.throws(() => importShopifyFlow(`${['a1b2c3d4', 'e5f6a7b8', 'c9d0e1f2', 'a3b4c5d6', 'e7f8a9b0'].join('\n')}\n${body}`), /not valid JSON/);
+  assert.throws(() => importShopifyFlow(`deadbeefcafe\n${body.slice(0, -5)}`), /not valid JSON/);
+  assert.throws(() => importShopifyFlow('deadbeefcafe\n{not json'), /not valid JSON/);
+  assert.throws(() => importShopifyFlow('deadbeefcafe\n'), /not valid JSON/);
+  const secretPrefixes = [
+    `${['sk', 'live', 'Zx9Qw3Er7Ty1Ui5Op2As4Df6Gh8Jk0Lm'].join('_')}\n`,
+    `${['gh', 'p'].join('')}_${'Qw3Er7Ty1Ui5Op2As4Df6Gh8Jk0Lm9Nb7Vc5'}\n`,
+    `${['shp', 'at'].join('')}_${'0123456789abcdef0123456789abcdef'}\n`,
+    `${['AK', 'IA'].join('')}${'Q7W3E9R2T5Y8U1I4'}\n`,
+  ];
+  for (const prefix of secretPrefixes) {
+    assert.ok(scanRawSecrets(prefix).length > 0, `scanner flags ${prefix.slice(0, 4)}`);
+    assert.throws(() => importShopifyFlow(`${prefix}${body}`), /not valid JSON/, prefix.slice(0, 4));
+  }
+});
+
+test('real export checksum format, raw binary digests and strict prefix grammar', () => {
+  const body = JSON.stringify({ __metadata: { source: 'export' }, ...chain(trigger(), action('a', 'add_order_tags', { tags: 'x' })) });
+  const baseline = importShopifyFlow(body);
+  assert.equal(baseline.ok, true);
+  const hex = createHash('sha256').update(body).digest('hex');
+  const b64 = createHash('sha256').update(body).digest('base64');
+  for (const prefix of [`${hex}:`, `${hex}:\n`, `sha256:${hex}:`, `checksum=${hex} :`, `${b64}:`]) {
+    const result = importShopifyFlow(`${prefix}${body}`);
+    assert.equal(result.ok, true, JSON.stringify(prefix));
+    assert.deepEqual(result.definition, baseline.definition, JSON.stringify(prefix));
+  }
+  const digest32 = Buffer.from(Array.from({ length: 32 }, (_, i) => (i % 2 === 0 ? 0x41 + (i % 20) : 0x80 + i * 3)));
+  assert.throws(() => new TextDecoder('utf-8', { fatal: true }).decode(digest32));
+  assert.ok(digest32.some((byte) => byte >= 0x20 && byte <= 0x7e));
+  for (const length of [16, 20, 32, 48, 64]) {
+    const digest = Buffer.alloc(length, 0x41);
+    for (let i = 1; i < length; i += 2) digest[i] = 0x80 + ((i * 7) % 100);
+    const result = importShopifyFlow(Buffer.concat([digest, Buffer.from(body)]));
+    assert.equal(result.ok, true, `binary ${length}`);
+    assert.deepEqual(result.definition, baseline.definition, `binary ${length}`);
+  }
+  const fromBytes = importShopifyFlow(Buffer.concat([digest32, Buffer.from(body)]));
+  assert.deepEqual(fromBytes.definition, baseline.definition);
+  const asLatin1 = importShopifyFlow(Buffer.concat([digest32, Buffer.from(body)]).toString('latin1'));
+  assert.deepEqual(asLatin1.definition, baseline.definition);
+  assert.deepEqual(importShopifyFlow(Buffer.from(body)).definition, baseline.definition);
+  const wrongLength = Buffer.concat([digest32.subarray(0, 31), Buffer.from(body)]);
+  assert.throws(() => importShopifyFlow(wrongLength), /not valid JSON/);
+  assert.throws(() => importShopifyFlow(wrongLength.toString('latin1')), /not valid JSON/);
+  assert.throws(() => importShopifyFlow(Buffer.concat([Buffer.alloc(33, 0x90), Buffer.from(body)])), /not valid JSON/);
+  for (const garbage of ['hello world ', 'hello world:', 'please import this flow:\n', 'sha256:not-a-digest ', 'abcdefghij']) {
+    assert.throws(() => importShopifyFlow(`${garbage}${body}`), /not valid JSON/, garbage);
+  }
+  assert.throws(() => importShopifyFlow(`${'a'.repeat(2000)}:${body}`), /not valid JSON/);
+  assert.throws(() => importShopifyFlow(Buffer.concat([Buffer.alloc(1100, 0x90), Buffer.from(body)])), /not valid JSON/);
+  const secret = `${['sk', 'live', 'Zx9Qw3Er7Ty1Ui5Op2As4Df6Gh8Jk0Lm'].join('_')}`;
+  assert.ok(scanRawSecrets(secret).length > 0);
+  assert.throws(() => importShopifyFlow(`${secret}:${body}`), /raw secret/);
+  const secretBytes = Buffer.concat([Buffer.from(`${secret}\u0001`, 'latin1').subarray(0, 32), Buffer.from(body)]);
+  assert.ok(scanRawSecrets(secretBytes.subarray(0, 32).toString('latin1')).length > 0);
+  assert.throws(() => importShopifyFlow(secretBytes), /not valid JSON/);
+});
+
 test('inputs are parsed safely: JSON strings, size cap, node cap, and prototype pollution guards', () => {
   const good = JSON.stringify(chain(trigger(), action('a', 'add_order_tags', { tags: 'x' })));
   assert.equal(importShopifyFlow(good).ok, true);
