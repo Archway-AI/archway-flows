@@ -4474,6 +4474,223 @@ a {
   margin: 0;
   font-size: 0.875rem;
 }
+
+.studio-step-line {
+  overflow: hidden;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--ds-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.studio-step-anomaly {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.studio-step-words.is-ltr .studio-step-anomaly {
+  margin: 0 auto;
+}
+
+.studio-step-anomaly:focus-visible {
+  outline: 2px solid var(--studio-focus);
+  outline-offset: 2px;
+}
+
+.studio-step-metric {
+  color: var(--ds-muted);
+}
+
+.studio-step-metric.is-danger {
+  color: var(--ds-danger);
+  font-weight: 600;
+}
+
+.studio-step-metric.is-warning {
+  color: var(--ds-warning);
+  font-weight: 600;
+}
+
+.studio-step-metric-sep {
+  color: var(--ds-muted);
+  font-weight: 400;
+}
+
+.studio-step-end-count {
+  position: absolute;
+  top: 0;
+  left: 100%;
+  margin-left: 6px;
+  font-size: 14px;
+  line-height: 19px;
+  white-space: nowrap;
+  color: var(--ds-muted);
+}
+
+.studio-step-metrics-skeleton {
+  width: 80px;
+  height: 16px;
+  border-radius: var(--ds-radius-xs);
+  background-color: var(--ds-line);
+}
+
+.studio-step-words.is-ltr .studio-step-metrics-skeleton {
+  margin: 0 auto;
+}
+
+.studio-canvas-control.studio-numbers-button.is-active {
+  background-color: var(--ds-accent-soft);
+  color: var(--ds-accent);
+}
+
+.studio-numbers-note {
+  flex: 0 1 auto;
+  overflow: hidden;
+  font-size: 12px;
+  color: var(--ds-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.studio-metrics-list {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+}
+
+.studio-metrics-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+}
+
+.studio-metrics-row dt {
+  color: var(--ds-muted);
+}
+
+.studio-metrics-row dd {
+  margin: 0;
+  font-weight: 600;
+}
+
+.studio-anomaly {
+  display: grid;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.studio-anomaly-message {
+  margin: 0;
+  font-size: 13px;
+}
+
+.studio-anomaly-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ds-muted);
+}
+
+.studio-anomaly-scrub {
+  width: 100%;
+  height: 56px;
+  border-radius: var(--ds-radius-xs);
+}
+
+.studio-anomaly-scrub:focus-visible {
+  outline: 2px solid var(--studio-focus);
+  outline-offset: 2px;
+}
+
+.studio-anomaly-svg {
+  display: block;
+  width: 100%;
+  height: 56px;
+}
+
+.studio-anomaly-line {
+  stroke: var(--ds-muted);
+  stroke-width: 1.5;
+}
+
+.studio-anomaly-baseline {
+  stroke: var(--ds-line-strong);
+  stroke-width: 1;
+}
+
+.studio-anomaly-cursor {
+  stroke: var(--ds-foreground);
+  stroke-width: 1;
+}
+
+.studio-anomaly-readout {
+  min-height: 16px;
+  margin: 0;
+  font-size: 12px;
+  color: var(--ds-muted);
+}
+
+.studio-anomaly-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.studio-anomaly-table caption {
+  text-align: left;
+  color: var(--ds-muted);
+}
+
+.studio-anomaly-table th,
+.studio-anomaly-table td {
+  padding: 2px 4px;
+  text-align: left;
+  font-weight: 400;
+}
+
+.studio-radio-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.studio-reentry,
+.studio-run-mode {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+}
+
+.studio-reentry-amount {
+  width: 72px;
+}
+
+.studio-reentry-unit {
+  width: auto;
+}
+
+.studio-field-error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--ds-danger);
+}
 }
 
 /* A list of choices opens outside the page, so the page's own rules cannot reach it. */

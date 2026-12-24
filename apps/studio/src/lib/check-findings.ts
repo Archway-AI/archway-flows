@@ -1,5 +1,14 @@
 import type { FlowAuditFinding, FlowOverlapFinding, FlowValidationFinding } from '@archwayai/flows-config';
+import { findSkippedStepReferences, isDirectMessageTool, readRunMode } from './run-mode';
 import type { StudioFlow, StudioNode, ValidationSummary } from './types';
+import type { OverlapsResult, ServerAuditResult } from './insights-api';
+
+export type ServerCheckState =
+  | { readonly status: 'idle' }
+  | { readonly status: 'loading' }
+  | { readonly status: 'error' }
+  | { readonly status: 'blocked'; readonly secretPaths: readonly string[] }
+  | { readonly status: 'ready'; readonly result: ServerAuditResult };
 
 export type CheckSection = 'must-fix' | 'worth-a-look' | 'suggestion';
 
@@ -44,6 +53,7 @@ export interface CheckInput {
   readonly audit?: { readonly findings: readonly FlowAuditFinding[] } | 'unavailable' | null;
   readonly overlaps?: readonly FlowOverlapFinding[];
   readonly pendingInspectorErrors?: Readonly<Record<string, string>>;
+  readonly rawSecretPaths?: readonly string[];
 }
 
 const RULE_SUGGESTIONS: readonly (readonly [string, string])[] = [
@@ -87,8 +97,6 @@ export function adviceForFinding(finding: { readonly rule: string; readonly path
   return suggestionForRule(rule);
 }
 
-const DIRECT_MESSAGE_TOOL = /^(?:resend|postmark|twilio)[._]|(?:^|[._])send_(?:email|sms)(?:[._]|$)/i;
-
 function asNodeList(value: unknown): StudioNode[] {
   if (Array.isArray(value)) return value.filter((entry): entry is StudioNode => Boolean(entry) && typeof entry === 'object');
   if (value && typeof value === 'object' && Array.isArray((value as { nodes?: unknown }).nodes)) {
@@ -125,7 +133,7 @@ export function selectableStepId(flow: StudioFlow, nodeId: string): string {
 }
 
 export function isDirectMessageStep(node: StudioNode): boolean {
-  return typeof node.tool === 'string' && DIRECT_MESSAGE_TOOL.test(node.tool);
+  return typeof node.tool === 'string' && readRunMode(node) !== 'draft' && isDirectMessageTool(node.tool);
 }
 
 export function findDirectMessageSteps(flow: StudioFlow): StudioNode[] {
@@ -203,14 +211,39 @@ function fromPendingInspectorErrors(flow: StudioFlow, errors: Readonly<Record<st
   }));
 }
 
-function fromAudit(findings: readonly FlowAuditFinding[]): CheckFinding[] {
-  return findings.map(finding => ({
-    id: `audit:${finding.id}`,
-    section: finding.severity === 'error' ? 'must-fix' : finding.severity === 'warning' ? 'worth-a-look' : 'suggestion',
-    code: finding.code,
-    ...(finding.nodeId ? { nodeId: finding.nodeId } : {}),
-    message: finding.message,
-    suggestion: finding.suggestion,
+function localKeys(validation: ValidationSummary | null | undefined): Set<string> {
+  const keys = new Set<string>();
+  for (const finding of validation?.findings ?? []) {
+    keys.add(`${finding.rule}\u0000${finding.message}`);
+    keys.add(`${finding.rule}\u0000${finding.message} (${finding.path})`);
+  }
+  return keys;
+}
+
+function fromAudit(findings: readonly FlowAuditFinding[], skipKeys: ReadonlySet<string>): CheckFinding[] {
+  const result: CheckFinding[] = [];
+  for (const finding of findings) {
+    if (finding.code === 'FLOW_OVERLAP') continue;
+    if (skipKeys.has(`${finding.code}\u0000${finding.message}`)) continue;
+    result.push({
+      id: `audit:${finding.id}`,
+      section: finding.severity === 'error' ? 'must-fix' : finding.severity === 'warning' ? 'worth-a-look' : 'suggestion',
+      code: finding.code,
+      ...(finding.nodeId ? { nodeId: finding.nodeId } : {}),
+      message: finding.message,
+      suggestion: finding.suggestion,
+    });
+  }
+  return result;
+}
+
+function rawSecretFindings(paths: readonly string[]): CheckFinding[] {
+  return paths.map(path => ({
+    id: `local:RAW_SECRET:${path}`,
+    section: 'must-fix',
+    code: 'RAW_SECRET',
+    message: `A raw secret is typed into this automation at ${path}, so the check was not sent to the server.`,
+    suggestion: 'Move it into a saved connection or secret in Archway Connect, then check again.',
   }));
 }
 
@@ -225,24 +258,58 @@ function directMessageWarnings(flow: StudioFlow): CheckFinding[] {
   }));
 }
 
-function fromOverlaps(overlaps: readonly FlowOverlapFinding[]): SameStartFinding[] {
-  return overlaps.map((overlap, index) => ({
-    id: `overlap:${index}:${overlap.eventName}`,
-    eventName: overlap.eventName,
-    triggerKind: overlap.triggerKind,
-    flows: overlap.flows,
-    reason: overlap.reason,
-  }));
+function skippedStepWarnings(flow: StudioFlow, audit: readonly FlowAuditFinding[]): CheckFinding[] {
+  const echoed = new Set(audit.filter(finding => finding.code === 'DRAFT_NODE_REFERENCED').map(finding => finding.nodeId ?? ''));
+  return findSkippedStepReferences(flow)
+    .filter(reference => !echoed.has(reference.nodeId))
+    .map(reference => ({
+      id: `skipped:${reference.nodeId}:${reference.skippedId}`,
+      section: 'worth-a-look',
+      code: 'DRAFT_NODE_REFERENCED',
+      nodeId: reference.nodeId,
+      message: `"${reference.nodeName}" uses the result of "${reference.skippedName}", which is set to Skipped and never runs.`,
+      suggestion: `Set "${reference.skippedName}" to Runs by itself, or stop using its result.`,
+    }));
+}
+
+function fromOverlaps(overlaps: readonly FlowOverlapFinding[], flowSlug: string): SameStartFinding[] {
+  const seen = new Set<string>();
+  const result: SameStartFinding[] = [];
+  for (const overlap of overlaps) {
+    const key = `${overlap.triggerKind}\u0000${overlap.eventName}`;
+    const others = overlap.flows.filter(slug => slug !== flowSlug);
+    if (seen.has(key) || others.length === 0) continue;
+    seen.add(key);
+    result.push({
+      id: `overlap:${result.length}:${overlap.eventName}`,
+      eventName: overlap.eventName,
+      triggerKind: overlap.triggerKind,
+      flows: others,
+      reason: overlap.reason,
+    });
+  }
+  return result;
+}
+
+export function sharedStartOverlaps(result: OverlapsResult | null, flowSlug: string): readonly FlowOverlapFinding[] {
+  return result ? result.overlaps.filter(overlap => overlap.flows.includes(flowSlug)) : [];
 }
 
 export function buildCheckReport(input: CheckInput): CheckReport {
-  const auditFindings = input.audit && input.audit !== 'unavailable' ? fromAudit(input.audit.findings) : [];
-  const sameStart = fromOverlaps(input.overlaps ?? []);
+  const auditList = input.audit && input.audit !== 'unavailable' ? input.audit.findings : [];
+  const sameStart = fromOverlaps(input.overlaps ?? [], input.flow.slug);
   const suggestionsUnavailable = input.audit === 'unavailable';
   const state: CheckState = input.validationFailed ? 'failed' : input.validation ? 'ready' : 'not-run';
   const local = state === 'ready' && input.validation ? fromValidation(input.flow, input.validation) : [];
   const pending = fromPendingInspectorErrors(input.flow, input.pendingInspectorErrors ?? {});
-  const all = [...pending, ...local, ...directMessageWarnings(input.flow), ...auditFindings];
+  const flowWarnings = [...directMessageWarnings(input.flow), ...skippedStepWarnings(input.flow, auditList)];
+  const all = [
+    ...pending,
+    ...local,
+    ...rawSecretFindings(input.rawSecretPaths ?? []),
+    ...flowWarnings,
+    ...fromAudit(auditList, localKeys(input.validation)),
+  ];
   const mustFix = all.filter(finding => finding.section === 'must-fix');
   const worthALook = all.filter(finding => finding.section === 'worth-a-look');
   const suggestions = all.filter(finding => finding.section === 'suggestion');

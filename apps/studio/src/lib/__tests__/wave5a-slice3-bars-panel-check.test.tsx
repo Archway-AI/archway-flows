@@ -297,7 +297,7 @@ describe('the 44px editor bar', () => {
     expect(canvas).toContain('{Math.round(zoom * 100)}%');
     expect(canvas).toMatch(/>\s*Fit\s*</);
     expect(canvas).toContain('<span>Add step</span>');
-    expect(canvas).toContain('onAddStep={editable ? onAddStep : undefined} direction={direction} onSwitchDirection={editable ? switchDirection : undefined}');
+    expect(canvas).toContain('<CanvasControls onFit={() => fitFlow({ animate: true, withToast: toastCurrent })} onAddStep={editable ? onAddStep : undefined} direction={direction} onSwitchDirection={editable ? switchDirection : undefined} numbersOn={numbers ? numbers.status !== \'off\' : undefined} onToggleNumbers={numbers ? onToggleNumbers : undefined} />');
     const rule = css.slice(css.indexOf('.studio-canvas-controls {'), css.indexOf('}', css.indexOf('.studio-canvas-controls {')));
     expect(rule).toContain('left: 16px;');
     expect(rule).toContain('bottom: 16px;');
@@ -389,9 +389,9 @@ describe('the 400px floating panel', () => {
       '<span className="studio-field-label">Title</span>',
       '<h3>Parameters</h3>',
       'aria-label="Condition filter preview"',
-      '<h3>When this step runs</h3>',
+      'aria-label="When this step runs"',
       '<h3>If it fails</h3>',
-      '<h3>Last {recentActivity.windowDays} days</h3>',
+      '<StepMetricsPanel numbers={numbers}',
       '<summary>For developers</summary>',
     ].map(marker => setup.indexOf(marker));
     expect(markers.every(index => index >= 0)).toBe(true);
@@ -1095,7 +1095,7 @@ describe('review 41 item 4: Check never says No problems while Publish refuses',
 
   it('feeds the workspace report from the same pending errors Publish checks', () => {
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
-    expect(workspace).toContain('buildCheckReport({ flow, validation: validationResult.summary, validationFailed: validationResult.failed, pendingInspectorErrors })');
+    expect(workspace).toMatch(/buildCheckReport\(\{\s*flow,\s*validation: validationResult\.summary,\s*validationFailed: validationResult\.failed,\s*pendingInspectorErrors,/);
   });
 });
 

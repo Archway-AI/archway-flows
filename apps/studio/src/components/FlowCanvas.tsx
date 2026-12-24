@@ -53,6 +53,8 @@ import {
   type StudioGraphEdge,
   type StudioGraphNode,
 } from '../lib/graph';
+import { computeElapsedLabels } from '../lib/elapsed-time';
+import type { NumbersState } from '../lib/flow-analytics';
 import type { RunStepDiffKind } from '../lib/run-diff';
 import { buildCanvasPathView } from '../lib/test-path';
 import type {
@@ -96,6 +98,9 @@ interface FlowCanvasProps {
   colorMode?: CanvasColorMode | undefined;
   interactiveDelete?: boolean;
   onAddStep?: () => void;
+  numbers?: NumbersState | undefined;
+  onToggleNumbers?: (() => void) | undefined;
+  onOpenStart?: (() => void) | undefined;
 }
 
 export function resolveEdgePathClass(onPath: boolean): string {
@@ -416,11 +421,15 @@ function CanvasControls({
   onFit,
   direction,
   onSwitchDirection,
+  numbersOn,
+  onToggleNumbers,
 }: {
   onFit: () => void;
   onAddStep?: (() => void) | undefined;
   direction: FlowDirection;
   onSwitchDirection?: ((direction: FlowDirection) => void) | undefined;
+  numbersOn?: boolean | undefined;
+  onToggleNumbers?: (() => void) | undefined;
 }) {
   const { zoomIn, zoomOut, zoomTo } = useReactFlow();
   const { zoom } = useViewport();
@@ -463,6 +472,16 @@ function CanvasControls({
               {choice.direction === 'right' ? <ArrowRight size={14} aria-hidden="true" /> : <ArrowDown size={14} aria-hidden="true" />}
             </button>
           ))}
+        {onToggleNumbers && (
+          <button
+            type="button"
+            className={`studio-canvas-control studio-numbers-button${numbersOn ? ' is-active' : ''}`}
+            aria-pressed={numbersOn}
+            onClick={onToggleNumbers}
+          >
+            Numbers
+          </button>
+        )}
       </div>
       {onAddStep && (
         <button type="button" className="studio-canvas-control studio-canvas-add" onClick={onAddStep}>
@@ -560,6 +579,9 @@ function CanvasInner({
   colorMode,
   interactiveDelete = true,
   onAddStep,
+  numbers,
+  onToggleNumbers,
+  onOpenStart,
 }: FlowCanvasProps) {
   const frame = useFlowsFrame();
   const deleteEnabled = editable && interactiveDelete;
@@ -629,6 +651,11 @@ function CanvasInner({
   const [nodes, setNodes, onNodesChange] = useNodesState(initialNodes);
   const [edges, setEdges, onEdgesChange] = useEdgesState(converted.edges);
 
+  const elapsedLabels = useMemo(() => computeElapsedLabels(flow), [flow]);
+  const onOpenStartRef = useRef(onOpenStart);
+  onOpenStartRef.current = onOpenStart;
+  const handleOpenStart = useCallback(() => onOpenStartRef.current?.(), []);
+
   const pathView = useMemo(
     () => buildCanvasPathView({ steps, flow, highlightPath, runStatus, errorSummary: runErrorSummary }),
     [steps, flow, highlightPath, runStatus, runErrorSummary],
@@ -686,6 +713,9 @@ function CanvasInner({
             diffKind: node.data.kind === 'note' ? undefined : diffByNode?.get(node.id),
             durationMs: step?.durationMs,
             receiptId: step?.receiptId,
+            numbers,
+            elapsedLabel: elapsedLabels.get(node.id),
+            onOpenStart: handleOpenStart,
           },
         };
       }),
@@ -704,7 +734,7 @@ function CanvasInner({
         };
       });
     });
-  }, [converted, flow, validation, pathView, diffByNode, selectedNodeId, direction, setNodes, setEdges]);
+  }, [converted, flow, validation, pathView, diffByNode, selectedNodeId, direction, numbers, elapsedLabels, handleOpenStart, setNodes, setEdges]);
 
   const renderedDirection = (nodes.find(node => node.data.kind !== 'note')?.data as { direction?: string } | undefined)?.direction;
   const stepIdsKey = nodes.filter(node => node.data.kind !== 'note').map(node => node.id).join('\n');
@@ -1088,7 +1118,7 @@ function CanvasInner({
           />
         )}
       </ReactFlow>
-      <CanvasControls onFit={() => fitFlow({ animate: true, withToast: toastCurrent })} onAddStep={editable ? onAddStep : undefined} direction={direction} onSwitchDirection={editable ? switchDirection : undefined} />
+      <CanvasControls onFit={() => fitFlow({ animate: true, withToast: toastCurrent })} onAddStep={editable ? onAddStep : undefined} direction={direction} onSwitchDirection={editable ? switchDirection : undefined} numbersOn={numbers ? numbers.status !== 'off' : undefined} onToggleNumbers={numbers ? onToggleNumbers : undefined} />
       {overlay}
     </div>
   );

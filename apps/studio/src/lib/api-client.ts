@@ -1,6 +1,7 @@
 import { scanRawSecrets } from '@archwayai/flows-config';
 import { stampNewFlowDirection } from './graph';
 import { getStudioTemplate } from './standalone-catalog';
+import { fetchFlowAnalytics, fetchFlowOverlaps, runFlowServerAudit } from './insights-api';
 import type {
   DryRunSimulationResult,
   ExtensionManifest,
@@ -195,6 +196,14 @@ export class FlowsApiClient {
       `/v1/connect/tools?profile=${encodeURIComponent(profile)}${refreshQuery}`,
     );
   }
+  getFlowAnalytics(slug: string, windowDays?: number) {
+    const query = windowDays === undefined ? '' : `?windowDays=${encodeURIComponent(String(windowDays))}`;
+    return this.request<unknown>(`/v1/flows/${safeSegment(slug, 'slug')}/analytics${query}`);
+  }
+  auditFlow(slug: string, definition?: StudioFlow) {
+    return this.request<unknown>(`/v1/flows/${safeSegment(slug, 'slug')}/audit`, 'POST', definition ? { definition } : {});
+  }
+  getFlowOverlaps() { return this.request<unknown>('/v1/flows/overlaps'); }
   getObservedSchemas(slug: string) {
     return this.request<StudioObservedSchemas & { ok: true; flowSlug: string }>(
       `/v1/flows/${safeSegment(slug, 'slug')}/observed-schemas`,
@@ -624,5 +633,8 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
         ...(res.byScopedTool && typeof res.byScopedTool === 'object' ? { byScopedTool: res.byScopedTool } : {}),
       };
     },
+    fetchFlowAnalytics: (slug, windowDays) => fetchFlowAnalytics(slug, windowDays, { client }),
+    runServerAudit: (slug, definition) => runFlowServerAudit(slug, definition, { client }),
+    fetchFlowOverlaps: () => fetchFlowOverlaps({ client }),
   };
 }

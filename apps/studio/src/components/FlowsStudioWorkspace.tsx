@@ -88,7 +88,23 @@ import type {
   StudioStickyNote,
 } from '../lib/types';
 import { validateStudioFlow } from '../lib/validation';
-import { buildCheckReport, collectNodes, publishBlocked, selectableStepId } from '../lib/check-findings';
+import { prepareAuditDraft } from '../lib/audit-draft';
+import {
+  buildCheckReport,
+  collectNodes,
+  publishBlocked,
+  selectableStepId,
+  sharedStartOverlaps,
+  type ServerCheckState,
+} from '../lib/check-findings';
+import {
+  NUMBERS_UNAVAILABLE_MESSAGE,
+  browserStorage,
+  readNumbersPreference,
+  writeNumbersPreference,
+  type NumbersState,
+} from '../lib/flow-analytics';
+import type { AnalyticsResult, OverlapsResult } from '../lib/insights-api';
 import { createPanelFocus, focusButtonByLabel, focusLost, focusPanelTitle } from '../lib/panel-focus';
 import { resolveRightPanel } from '../lib/right-panel';
 import {
@@ -389,6 +405,10 @@ export function FlowsStudioWorkspace({
     setFocusNodeRequest(prev => (prev && prev.seq === seq ? null : prev));
   }, []);
   const [checkOpen, setCheckOpen] = useState(false);
+  const [numbersOn, setNumbersOn] = useState(false);
+  const [analyticsResult, setAnalyticsResult] = useState<AnalyticsResult | 'loading' | null>(null);
+  const [serverCheck, setServerCheck] = useState<ServerCheckState>({ status: 'idle' });
+  const [overlapsResult, setOverlapsResult] = useState<OverlapsResult | null>(null);
   const [checkFocus, setCheckFocus] = useState<{ token: number; first: boolean }>({ token: 0, first: false });
   const [panelTab, setPanelTab] = useState<InspectorTab>('setup');
   const [testData, setTestData] = useState<TestDataChoice>({ kind: 'sample' });
@@ -701,6 +721,41 @@ export function FlowsStudioWorkspace({
       },
     [validationResult],
   );
+  const canShowNumbers = Boolean(dataSource.fetchFlowAnalytics);
+
+  useEffect(() => {
+    setNumbersOn(readNumbersPreference(browserStorage));
+  }, []);
+
+  useEffect(() => {
+    if (!numbersOn || !dataSource.fetchFlowAnalytics) {
+      setAnalyticsResult(null);
+      return;
+    }
+    let cancelled = false;
+    setAnalyticsResult('loading');
+    void dataSource.fetchFlowAnalytics(flow.slug).then(result => {
+      if (!cancelled) setAnalyticsResult(result);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [numbersOn, dataSource, flow.slug, runRefreshToken]);
+
+  const numbers = useMemo<NumbersState>(() => {
+    if (!numbersOn || !canShowNumbers) return { status: 'off' };
+    if (analyticsResult === null || analyticsResult === 'loading') return { status: 'loading' };
+    return analyticsResult.status === 'ok'
+      ? { status: 'ready', analytics: analyticsResult.data }
+      : { status: 'unavailable' };
+  }, [numbersOn, canShowNumbers, analyticsResult]);
+
+  function toggleNumbers() {
+    const next = !numbersOn;
+    setNumbersOn(next);
+    writeNumbersPreference(browserStorage, next);
+  }
+
   const pendingInspectorErrors = useMemo(
     () => ({
       ...derivePendingCodeInputErrors(flow.nodes, codeInputDrafts),
@@ -709,8 +764,17 @@ export function FlowsStudioWorkspace({
     [flow, codeInputDrafts, filterDrafts],
   );
   const checkReport = useMemo(
-    () => buildCheckReport({ flow, validation: validationResult.summary, validationFailed: validationResult.failed, pendingInspectorErrors }),
-    [flow, validationResult, pendingInspectorErrors],
+    () =>
+      buildCheckReport({
+        flow,
+        validation: validationResult.summary,
+        validationFailed: validationResult.failed,
+        pendingInspectorErrors,
+        audit: serverCheck.status === 'ready' ? serverCheck.result : serverCheck.status === 'error' ? 'unavailable' : null,
+        overlaps: [...(serverCheck.status === 'ready' ? serverCheck.result.overlaps : []), ...sharedStartOverlaps(overlapsResult, flow.slug)],
+        rawSecretPaths: serverCheck.status === 'blocked' ? serverCheck.secretPaths : [],
+      }),
+    [flow, validationResult, pendingInspectorErrors, serverCheck, overlapsResult],
   );
   const hasPendingInspectorErrors = Object.keys(pendingInspectorErrors).length > 0;
   const [firstBlockedStep] = Object.keys(pendingInspectorErrors);
@@ -734,6 +798,38 @@ export function FlowsStudioWorkspace({
     }
   }, [baselineFlow]);
   const draftDirty = jsonDirty || contentSha256 !== baselineSha256;
+
+  useEffect(() => {
+    if (!checkOpen || !dataSource.runServerAudit) return;
+    const draft = prepareAuditDraft(flow, { canEdit: canEditFlow, editable, hasUnsavedChanges: draftDirty });
+    if (draft.kind === 'blocked') {
+      setServerCheck({ status: 'blocked', secretPaths: draft.secretPaths });
+      return;
+    }
+    let cancelled = false;
+    setServerCheck(previous => (previous.status === 'ready' ? previous : { status: 'loading' }));
+    const timer = window.setTimeout(() => {
+      void dataSource.runServerAudit!(flow.slug, draft.kind === 'send' ? draft.definition : undefined).then(result => {
+        if (cancelled) return;
+        setServerCheck(result.status === 'ok' ? { status: 'ready', result: result.data } : { status: 'error' });
+      });
+    }, 400);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [checkOpen, dataSource, flow, editable, canEditFlow, draftDirty]);
+
+  useEffect(() => {
+    if (!checkOpen || !dataSource.fetchFlowOverlaps) return;
+    let cancelled = false;
+    void dataSource.fetchFlowOverlaps().then(result => {
+      if (!cancelled) setOverlapsResult(result.status === 'ok' ? result.data : null);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [checkOpen, dataSource, flow.slug, runRefreshToken]);
   const definitionSignature = useMemo(() => computeDefinitionSignature(flow), [flow]);
   const dryRunMatchesDraft = Boolean(dryRun) && matchesDryRunDraft(dryRunDefinitionSig, definitionSignature);
   const baselineDefinitionSignature = useMemo(() => computeDefinitionSignature(baselineFlow), [baselineFlow]);
@@ -1083,6 +1179,10 @@ export function FlowsStudioWorkspace({
   }
 
   const stepOwner = useCallback((nodeId: string) => selectableStepId(flow, nodeId), [flow]);
+  function openStartPanel() {
+    setPanelTab('setup');
+    handleCanvasSelect(flow.trigger.id);
+  }
 
   function handleDryRunStepSelect(nodeId: string, index: number) {
     const selection = selectTestResult({ nodeId, index, owner: stepOwner });
@@ -1889,6 +1989,11 @@ export function FlowsStudioWorkspace({
             </span>
           )}
           {flowMeta?.versionLabel && <span className="studio-version-label">{flowMeta.versionLabel}</span>}
+          {numbers.status === 'unavailable' && (
+            <span className="studio-numbers-note" role="status">
+              {NUMBERS_UNAVAILABLE_MESSAGE}
+            </span>
+          )}
           {unsaved && <span className="studio-unsaved">Unsaved changes</span>}
           {!editable && flowMeta && (
             <span className="studio-run-counts">
@@ -2097,6 +2202,9 @@ export function FlowsStudioWorkspace({
               onFocusNodeHandled={handleFocusNodeHandled}
               colorMode={hostColorMode}
               interactiveDelete={tab === 'editor'}
+              numbers={canShowNumbers ? numbers : undefined}
+              onToggleNumbers={canShowNumbers ? toggleNumbers : undefined}
+              onOpenStart={openStartPanel}
             />
             {showPicker && (
               <NodePalette
@@ -2206,6 +2314,7 @@ export function FlowsStudioWorkspace({
         ) : rightPanel === 'step' && selectedNode ? (
           <NodeInspector
             hidden={showPicker}
+            numbers={canShowNumbers ? numbers : undefined}
             flow={flow}
             dataSource={dataSource}
             manifests={manifests ?? []}

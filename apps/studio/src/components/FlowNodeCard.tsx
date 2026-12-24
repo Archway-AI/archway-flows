@@ -3,6 +3,7 @@
 import { AppIcon, type AppSlug } from '@archwayai/ui/frame';
 import { Handle, Position, type Node, type NodeProps } from '@xyflow/react';
 import type { FlowDirection } from '../lib/edge-layout';
+import type { NumbersState } from '../lib/flow-analytics';
 import {
   AlertCircle,
   AlertTriangle,
@@ -33,6 +34,7 @@ import { startsWhen } from '../lib/automations';
 import { STEP_ICON_SIZE } from '../lib/graph';
 import { formatDiffKindLabel, type RunStepDiffKind } from '../lib/run-diff';
 import type { NodePathState } from '../lib/test-path';
+import { StepWordLines } from './StepWords';
 
 type FlowNodeViewData = Record<string, unknown> & {
   definition: Record<string, unknown>;
@@ -49,6 +51,9 @@ type FlowNodeViewData = Record<string, unknown> & {
   diffKind?: RunStepDiffKind;
   versionChanged?: boolean;
   direction?: FlowDirection;
+  numbers?: NumbersState;
+  elapsedLabel?: string;
+  onOpenStart?: () => void;
 };
 
 export { STEP_ICON_SIZE };
@@ -643,7 +648,7 @@ export function isCanvasKey(key: string): boolean {
   return key === 'Enter' || key === ' ' || key.startsWith('Arrow') || key === 'Backspace' || key === 'Delete';
 }
 
-export function FlowNodeCard({ data, selected }: NodeProps<Node<FlowNodeViewData>>) {
+export function FlowNodeCard({ id, data, selected }: NodeProps<Node<FlowNodeViewData>>) {
   const def = data.definition;
   const down = data.direction === 'down';
   const status = data.runStatus;
@@ -719,6 +724,14 @@ export function FlowNodeCard({ data, selected }: NodeProps<Node<FlowNodeViewData
       <div className={`studio-step-words ${down ? 'is-ttb' : 'is-ltr'}`} title={words.title}>
         <div className="studio-step-title">{words.title}</div>
         {words.subtitle && <div className="studio-step-subtitle">{words.subtitle}</div>}
+        <StepWordLines
+          shape={visual.shape}
+          nodeType={nodeType}
+          nodeId={id}
+          numbers={data.numbers}
+          elapsedLabel={data.elapsedLabel}
+          onOpenStart={data.onOpenStart}
+        />
       </div>
 
       {visual.shape !== 'end' && data.ports.length > 0 && (

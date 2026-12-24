@@ -8,7 +8,6 @@ import {
   WEBHOOK_PROVIDERS,
   buildWebhookProviderSampleEnvelope,
   getWebhookProvider,
-  type NodeAnalyticsSummary,
 } from '@archwayai/flows-config';
 import { type ExtensionPicker, type PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
 import { buildConnectKeysUrl } from '../lib/api-client';
@@ -61,7 +60,12 @@ import { buildConditionFields, buildHoldUntilFields, buildTriggerFilterFields, t
 import { handleTablistKeyDown } from '../lib/tabs';
 import { computeStepTestSignature, latestStepByNode, resolveStepTestView, resolveTestResultsView, runStepTest, type StepTestPlan } from '../lib/test-path';
 import { reportPinPersistence } from '../lib/pin-sync';
-import { classifyFlowStep } from './FlowNodeCard';
+import { isDropAnomaly, type NumbersState } from '../lib/flow-analytics';
+import { applyRunMode, shouldShowRunMode } from '../lib/run-mode';
+import { ReentryPolicyField } from './ReentryPolicyField';
+import { RunModeField } from './RunModeField';
+import { StepMetricsPanel } from './StepMetricsPanel';
+import { TriggerAnomalyChart } from './TriggerAnomalyChart';
 import { PinDataPanel } from './PinDataPanel';
 import { ConditionBuilder } from './ConditionBuilder';
 import { ExpressionEditor } from './ExpressionEditor';
@@ -117,7 +121,7 @@ interface NodeInspectorProps {
   testResults?: ReactNode;
   stepTitle?: string;
   onOpenFlowSettings?: (() => void) | undefined;
-  recentActivity?: { readonly windowDays: number; readonly summary: NodeAnalyticsSummary };
+  numbers?: NumbersState;
 }
 
 const TRIGGER_FILTER_TYPES: ReadonlySet<string> = new Set(['connections_event', 'webhook', 'form', 'chat', 'poll', 'email']);
@@ -125,8 +129,6 @@ const TRIGGER_FILTER_TYPES: ReadonlySet<string> = new Set(['connections_event', 
 export type InspectorTab = 'setup' | 'results';
 
 const INSPECTOR_TABS: readonly InspectorTab[] = ['setup', 'results'];
-
-const RUN_MODE_SHAPES = new Set(['action', 'message']);
 
 export function NodeInspector({
   hidden = false,
@@ -164,7 +166,7 @@ export function NodeInspector({
   testResults,
   stepTitle,
   onOpenFlowSettings,
-  recentActivity,
+  numbers,
 }: NodeInspectorProps) {
   const [localTab, setLocalTab] = useState<InspectorTab>('setup');
   const inspectorTab = tab ?? localTab;
@@ -187,8 +189,7 @@ export function NodeInspector({
     [testRunActive, testRunStale, testStep, isTrigger, testSteps, testRunStatus, testRunErrorSummary],
   );
   const pathState = testResultsView.pathState;
-  const stepShape = isTrigger ? 'start' : classifyFlowStep(node.type, node).shape;
-  const offerRunMode = !isTrigger && (RUN_MODE_SHAPES.has(stepShape) || Object.hasOwn(node, 'runMode'));
+  const offerRunMode = !isTrigger && shouldShowRunMode(node);
   const [loadedChoices, setLoadedChoices] = useState<Record<string, LoadOptionChoice[]>>({});
   const [loadingPickerId, setLoadingPickerId] = useState<string | null>(null);
   const [pickerError, setPickerError] = useState<string>('');
@@ -1319,6 +1320,12 @@ export function NodeInspector({
             </div>
           );
         })()}
+
+        {isTrigger && numbers?.status === 'ready' && isDropAnomaly(numbers.analytics.anomaly) && (
+          <TriggerAnomalyChart anomaly={numbers.analytics.anomaly} series={numbers.analytics.dailySeries} />
+        )}
+
+        {isTrigger && <ReentryPolicyField node={node} disabled={disabled} onChange={onChange} />}
       </section>
 
       {!isTrigger && node.type === 'http_request' && (() => {
@@ -2121,20 +2128,7 @@ export function NodeInspector({
 
       {offerRunMode && (
         <section className="studio-inspector-section" aria-label="When this step runs">
-          <h3>When this step runs</h3>
-          <label className="studio-field">
-            <span className="studio-field-label">Run mode</span>
-            <select
-              className="studio-input"
-              value={node.runMode === 'manual' || node.runMode === 'draft' ? node.runMode : 'live'}
-              disabled={disabled}
-              onChange={event => updateField('runMode', event.target.value === 'live' ? undefined : event.target.value)}
-            >
-              <option value="live">Runs by itself</option>
-              <option value="manual">Asks first</option>
-              <option value="draft">Skipped</option>
-            </select>
-          </label>
+          <RunModeField node={node} disabled={disabled} onChange={mode => onChange(applyRunMode(node, mode))} />
         </section>
       )}
 
@@ -2162,21 +2156,7 @@ export function NodeInspector({
         </section>
       )}
 
-      {recentActivity && (
-        <section className="studio-inspector-section" aria-label={`Last ${recentActivity.windowDays} days`}>
-          <h3>Last {recentActivity.windowDays} days</h3>
-          <dl className="studio-activity">
-            <dt>Waiting</dt>
-            <dd>{recentActivity.summary.waiting}</dd>
-            <dt>Done</dt>
-            <dd>{recentActivity.summary.succeeded}</dd>
-            <dt>Failed</dt>
-            <dd>{recentActivity.summary.failed}</dd>
-            <dt>Skipped</dt>
-            <dd>{recentActivity.summary.skipped}</dd>
-          </dl>
-        </section>
-      )}
+      <StepMetricsPanel numbers={numbers} nodeId={node.id} isTrigger={isTrigger} />
 
       <PinDataPanel
         key={node.id}
