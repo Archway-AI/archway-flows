@@ -20,6 +20,7 @@ import {
   type CodeSourceDraft,
 } from '../lib/code-input-draft';
 import { returnFocusToKey, shouldReturnPickerFocus } from '../lib/canvas-focus';
+import type { FilterDraftEntry } from '../lib/condition-builder';
 import { applyAutoLayoutToFlow, insertNodeIntoFlow, type PendingNodeSource } from '../lib/graph';
 import {
   canRedo,
@@ -445,7 +446,7 @@ export function FlowsStudioWorkspace({
   const [codeDrafts, setCodeDrafts] = useState<Record<string, CodeSourceDraft>>({});
   const [codeInputDrafts, setCodeInputDrafts] = useState<Record<string, CodeInputDraftEntry>>({});
   const [codeInputModes, setCodeInputModes] = useState<Record<string, CodeInputModeCache>>({});
-  const [filterDrafts, setFilterDrafts] = useState<Record<string, CodeInputDraftEntry>>({});
+  const [filterDrafts, setFilterDrafts] = useState<Record<string, FilterDraftEntry>>({});
   const [jsonDraft, setJsonDraft] = useState<string>(() => JSON.stringify(initialFlow, null, 2));
   const [jsonDirty, setJsonDirty] = useState(false);
   const [leaveState, setLeaveState] = useState<LeaveGuardState>({ open: false, saving: false, error: '' });
@@ -711,6 +712,10 @@ export function FlowsStudioWorkspace({
     [flow, validationResult, pendingInspectorErrors],
   );
   const hasPendingInspectorErrors = Object.keys(pendingInspectorErrors).length > 0;
+  const [firstBlockedStep] = Object.keys(pendingInspectorErrors);
+  const saveBlockedMessage = firstBlockedStep === undefined
+    ? ''
+    : `Save is off until this is fixed. ${firstBlockedStep}: ${pendingInspectorErrors[firstBlockedStep]}`;
 
   const contentSha256 = useMemo(() => {
     try {
@@ -852,7 +857,7 @@ export function FlowsStudioWorkspace({
     setCodeDrafts(prev => pruneRecordByNodeIds(prev, next.present.nodes));
     setCodeInputDrafts(prev => pruneRecordByNodeIds(prev, next.present.nodes));
     setCodeInputModes(prev => pruneRecordByNodeIds(prev, next.present.nodes));
-    setFilterDrafts({});
+    setFilterDrafts(prev => pruneRecordByNodeIds(prev, [next.present.trigger, ...next.present.nodes]));
   }, [history]);
 
   const handleRedo = useCallback(() => {
@@ -869,7 +874,7 @@ export function FlowsStudioWorkspace({
     setCodeDrafts(prev => pruneRecordByNodeIds(prev, next.present.nodes));
     setCodeInputDrafts(prev => pruneRecordByNodeIds(prev, next.present.nodes));
     setCodeInputModes(prev => pruneRecordByNodeIds(prev, next.present.nodes));
-    setFilterDrafts({});
+    setFilterDrafts(prev => pruneRecordByNodeIds(prev, [next.present.trigger, ...next.present.nodes]));
   }, [history]);
 
   useEffect(() => {
@@ -1996,6 +2001,12 @@ export function FlowsStudioWorkspace({
           <button type="button" className="studio-button" onClick={() => updateTab('json')}>
             Open JSON
           </button>
+        </div>
+      )}
+
+      {saveBlockedMessage && !errorMessage && (
+        <div className="studio-banner is-error nokey" role="alert" data-save-blocked>
+          <span>{saveBlockedMessage}</span>
         </div>
       )}
 

@@ -85,6 +85,14 @@ export function resolveFilterDraftView(
   return { raw: formatted, error: '', formatted };
 }
 
+export function filterBlockerMessage(
+  value: unknown,
+  draft: CodeInputDraftEntry | undefined,
+  isTrigger: boolean,
+): string {
+  return resolveFilterDraftView(value, draft, isTrigger).error || storedConditionError(value);
+}
+
 export function applyFilterDraftEdit(
   raw: string,
   previousFormatted: string,
@@ -133,8 +141,7 @@ export function derivePendingFilterDraftErrors(
     const key = getFilterFieldKey(node, isTrigger) ?? (isTrigger ? 'filter' : null);
     if (!key) return;
     const rawVal = key === 'filter' ? node.filter : node.condition;
-    const view = resolveFilterDraftView(rawVal, drafts[node.id], isTrigger);
-    const message = view.error || storedConditionError(rawVal);
+    const message = filterBlockerMessage(rawVal, drafts[node.id], isTrigger);
     if (message) errors[node.id] = message;
   };
   check(flow.trigger, true);
@@ -146,8 +153,7 @@ export function derivePendingFilterDraftErrors(
       const record = entry as Record<string, unknown>;
       const caseKey = record.condition !== undefined ? 'condition' : record.when !== undefined ? 'when' : null;
       if (!caseKey) return;
-      const view = resolveFilterDraftView(record[caseKey], drafts[switchCaseDraftKey(node.id, index)], false);
-      const message = view.error || storedConditionError(record[caseKey]);
+      const message = filterBlockerMessage(record[caseKey], drafts[switchCaseDraftKey(node.id, index)], false);
       if (message && errors[node.id] === undefined) errors[node.id] = message;
     });
   }

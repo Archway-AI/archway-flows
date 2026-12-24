@@ -2,13 +2,31 @@ import { validateKernelFilter } from '@archwayai/flows-config';
 import { formatFilterLiteral, type CodeInputDraftEntry } from './code-input-draft';
 import {
   CHOICES_MESSAGE,
+  EMPTY_MATCH_NOTE,
+  EMPTY_TEXT_NOTE,
   INCOMPLETE_FIELD_MESSAGE,
   NUMBER_MESSAGE,
+  TEXT_MATCH_MESSAGE,
   hasIncompleteLeaf,
   isEmptyChoiceLeaf,
   isEmptyNumberLeaf,
   isIncompleteLeaf,
+  pathProblem,
+  storedConditionError,
 } from './condition-incomplete';
+import {
+  CHOICE_OPS,
+  NUMERIC_OPS,
+  SCALAR_OPS,
+  TEXT_MATCH_OPS,
+  classifyCondition,
+  isBuilderLeaf,
+  isFormulaCondition,
+  isRecord,
+  onlyKeys,
+  type ConditionClass,
+  type ConditionNode,
+} from './condition-shape';
 import type { ExtensionManifest, StudioFlow, StudioNode, StudioRunStep, StudioObservedSchemas } from './types';
 import { computeUpstreamPaths, type UpstreamPath } from './upstream-schema';
 
@@ -32,7 +50,6 @@ export type OperatorKey =
   | 'has_value'
   | 'no_value';
 
-export type ConditionNode = Record<string, unknown>;
 export type NodePath = readonly number[];
 
 export const CONDITION_LIMITS = {
@@ -84,23 +101,30 @@ const OPERATORS_BY_KIND: Record<FieldKind, readonly OperatorKey[]> = {
   unknown: ['eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'in', 'not_in', 'contains', 'starts_with', 'ends_with', 'has_value', 'no_value'],
 };
 
-const TEXT_MATCH_OPS = new Set(['contains', 'starts_with', 'ends_with']);
-const NUMERIC_OPS = new Set(['gt', 'gte', 'lt', 'lte']);
-const SCALAR_OPS = new Set(['eq', 'neq']);
-const CHOICE_OPS = new Set(['in', 'not_in']);
-export { CHOICES_MESSAGE, INCOMPLETE_FIELD_MESSAGE, NUMBER_MESSAGE, hasIncompleteLeaf, isEmptyChoiceLeaf, isEmptyNumberLeaf, isIncompleteLeaf };
-
-function isRecord(value: unknown): value is ConditionNode {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function onlyKeys(node: ConditionNode, allowed: readonly string[]): boolean {
-  return Object.keys(node).every(key => allowed.includes(key));
-}
-
-export function isFormulaCondition(value: unknown): value is { $expr: string } {
-  return isRecord(value) && Object.keys(value).length === 1 && typeof value.$expr === 'string';
-}
+export {
+  CHOICE_OPS,
+  NUMERIC_OPS,
+  SCALAR_OPS,
+  TEXT_MATCH_OPS,
+  classifyCondition,
+  isBuilderLeaf,
+  isFormulaCondition,
+  isRecord,
+  onlyKeys,
+  CHOICES_MESSAGE,
+  EMPTY_MATCH_NOTE,
+  EMPTY_TEXT_NOTE,
+  INCOMPLETE_FIELD_MESSAGE,
+  NUMBER_MESSAGE,
+  TEXT_MATCH_MESSAGE,
+  hasIncompleteLeaf,
+  isEmptyChoiceLeaf,
+  isEmptyNumberLeaf,
+  isIncompleteLeaf,
+  pathProblem,
+  storedConditionError,
+};
+export type { ConditionClass, ConditionNode };
 
 export function operatorChoicesFor(kind: FieldKind, current?: OperatorKey): readonly OperatorKey[] {
   const base = OPERATORS_BY_KIND[kind];
@@ -119,57 +143,6 @@ export function operatorKeyOf(leaf: ConditionNode): OperatorKey {
   const op = String(leaf.op);
   if (op === 'exists') return leaf.value === false ? 'no_value' : 'has_value';
   return op as OperatorKey;
-}
-
-export function isBuilderLeaf(node: unknown): boolean {
-  if (!isRecord(node) || typeof node.op !== 'string' || typeof node.path !== 'string') return false;
-  const { op } = node;
-  if (op === 'eq' || op === 'neq') {
-    return onlyKeys(node, ['op', 'path', 'value'])
-      && (node.value === null || typeof node.value === 'string' || typeof node.value === 'boolean' || (typeof node.value === 'number' && Number.isFinite(node.value)));
-  }
-  if (op === 'in' || op === 'not_in') {
-    if (!onlyKeys(node, ['op', 'path', 'values']) || !Array.isArray(node.values) || node.values.length === 0) return false;
-    if (node.values.length === 1 && node.values[0] === '') return true;
-    const allText = node.values.every(item => typeof item === 'string' && isChoiceText(item));
-    const allNumbers = node.values.every(item => typeof item === 'number' && Number.isFinite(item));
-    return allText || allNumbers;
-  }
-  if (NUMERIC_OPS.has(op)) {
-    return onlyKeys(node, ['op', 'path', 'value'])
-      && (node.value === '' || (typeof node.value === 'number' && Number.isFinite(node.value)));
-  }
-  if (TEXT_MATCH_OPS.has(op)) {
-    return onlyKeys(node, ['op', 'path', 'value', 'caseInsensitive'])
-      && typeof node.value === 'string'
-      && (node.caseInsensitive === undefined || typeof node.caseInsensitive === 'boolean');
-  }
-  if (op === 'exists') return onlyKeys(node, ['op', 'path', 'value']) && typeof node.value === 'boolean';
-  return false;
-}
-
-function isChoiceText(text: string): boolean {
-  return text.length > 0 && !text.includes('\n');
-}
-
-function isBuilderGroup(node: unknown, allowGroups: boolean): node is ConditionNode & { children: unknown[] } {
-  if (!isRecord(node) || (node.op !== 'and' && node.op !== 'or')) return false;
-  if (!onlyKeys(node, ['op', 'children']) || !Array.isArray(node.children) || node.children.length === 0) return false;
-  return node.children.every(child => isBuilderLeaf(child) || (allowGroups && isBuilderGroup(child, false)));
-}
-
-export type ConditionClass =
-  | { kind: 'empty' }
-  | { kind: 'formula'; expr: string }
-  | { kind: 'builder'; shape: 'leaf' | 'group' }
-  | { kind: 'fallback' };
-
-export function classifyCondition(value: unknown): ConditionClass {
-  if (value === undefined) return { kind: 'empty' };
-  if (isFormulaCondition(value)) return { kind: 'formula', expr: value.$expr };
-  if (isBuilderLeaf(value)) return { kind: 'builder', shape: 'leaf' };
-  if (isBuilderGroup(value, true)) return { kind: 'builder', shape: 'group' };
-  return { kind: 'fallback' };
 }
 
 function formatScalar(value: unknown): string {
@@ -232,51 +205,6 @@ export function newLeaf(): ConditionNode {
   return { op: 'eq', path: '', value: '' };
 }
 
-export type TypeHints = Readonly<Record<number, ValueType>>;
-
-function hasChoices(leaf: ConditionNode): boolean {
-  return Array.isArray(leaf.values) && leaf.values.length > 0 && !(leaf.values.length === 1 && leaf.values[0] === '');
-}
-
-export function conditionLocalError(root: unknown, fields: readonly ConditionField[], hints: TypeHints = {}): string {
-  const leaves = conditionLeaves(root);
-  for (let index = 0; index < leaves.length; index += 1) {
-    const item = leaves[index];
-    if (isIncompleteLeaf(item)) return INCOMPLETE_FIELD_MESSAGE;
-    if (item.op === 'exists') continue;
-    if (CHOICE_OPS.has(String(item.op))) {
-      if (!hasChoices(item)) return CHOICES_MESSAGE;
-      continue;
-    }
-    const kind = fields.find(field => field.path === item.path)?.kind ?? 'unknown';
-    const nothing = SCALAR_OPS.has(String(item.op)) && item.value === null;
-    if (valueWidgetFor(item, kind, hints[index]) === 'number' && !nothing && !(typeof item.value === 'number' && Number.isFinite(item.value))) {
-      return NUMBER_MESSAGE;
-    }
-  }
-  return '';
-}
-
-export function remapTypeHints(
-  previous: unknown,
-  next: unknown,
-  hints: TypeHints,
-  set?: { index: number; type: ValueType },
-): TypeHints {
-  const before = conditionLeaves(previous);
-  const after = conditionLeaves(next);
-  const out: Record<number, ValueType> = {};
-  if (before.length === after.length) {
-    Object.assign(out, hints);
-  } else {
-    after.forEach((leaf, index) => {
-      const from = before.indexOf(leaf);
-      if (from >= 0 && hints[from] !== undefined) out[index] = hints[from];
-    });
-  }
-  if (set) out[set.index] = set.type;
-  return out;
-}
 
 export function countNodes(node: unknown): number {
   if (!isRecord(node)) return 0;
@@ -361,153 +289,7 @@ export function parseNumberText(text: string): number | null {
   return parsed === 0 ? 0 : parsed;
 }
 
-function scalarOf(leaf: ConditionNode): unknown {
-  if (leaf.op === 'exists') return undefined;
-  return Array.isArray(leaf.values) ? leaf.values[0] : leaf.value;
-}
 
-function isFreshLeaf(leaf: ConditionNode): boolean {
-  return leaf.op === 'eq' && leaf.value === '' && onlyKeys(leaf, ['op', 'path', 'value']);
-}
-
-function defaultForType(type: ValueType): string | boolean {
-  return type === 'boolean' ? true : '';
-}
-
-function coerceScalar(value: unknown, type: ValueType): string | number | boolean {
-  if (type === 'number') {
-    if (typeof value === 'number') return Number.isFinite(value) ? (value === 0 ? 0 : value) : '';
-    return typeof value === 'string' ? parseNumberText(value) ?? '' : '';
-  }
-  if (type === 'boolean') return typeof value === 'boolean' ? value : value === 'false' ? false : true;
-  return typeof value === 'string' ? value : typeof value === 'boolean' || value === undefined || value === null ? '' : String(value);
-}
-
-function typeForOperator(choice: OperatorKey, kind: FieldKind, previous: ConditionNode): ValueType {
-  if (NUMERIC_OPS.has(choice)) return 'number';
-  if (TEXT_MATCH_OPS.has(choice)) return 'text';
-  if (kind === 'number') return 'number';
-  if (kind === 'boolean') return 'boolean';
-  if (kind === 'text') return 'text';
-  const previousType = previous.op === 'exists' ? 'text' : valueTypeOf(previous);
-  if (CHOICE_OPS.has(choice) && previousType === 'boolean') return 'text';
-  return previousType;
-}
-
-export function withOperator(leaf: ConditionNode, choice: OperatorKey, kind: FieldKind): ConditionNode {
-  if (choice === operatorKeyOf(leaf)) return leaf;
-  const path = String(leaf.path ?? '');
-  if (choice === 'has_value' || choice === 'no_value') {
-    return { op: 'exists', path, value: choice === 'has_value' };
-  }
-  if (SCALAR_OPS.has(choice) && SCALAR_OPS.has(String(leaf.op))) return { ...leaf, op: choice };
-  const type = typeForOperator(choice, kind, leaf);
-  const scalar = scalarOf(leaf);
-  if (CHOICE_OPS.has(choice)) {
-    const existing = Array.isArray(leaf.values) ? leaf.values : [];
-    const values = existing.length > 0 && valueTypeOf(leaf) === type
-      ? existing
-      : [coerceScalar(scalar, type)];
-    return { op: choice, path, values };
-  }
-  if (TEXT_MATCH_OPS.has(choice)) {
-    const value = coerceScalar(scalar, 'text') as string;
-    const next: ConditionNode = { op: choice, path, value: value.slice(0, CONDITION_LIMITS.textMatch) };
-    if (TEXT_MATCH_OPS.has(String(leaf.op))) {
-      if (leaf.caseInsensitive !== undefined) next.caseInsensitive = leaf.caseInsensitive;
-    } else if (kind !== 'list' && isFreshLeaf(leaf)) {
-      next.caseInsensitive = true;
-    }
-    return next;
-  }
-  const value = scalar === undefined ? defaultForType(type) : coerceScalar(scalar, type);
-  return { op: choice, path, value };
-}
-
-export type ValueWidget = 'none' | 'choices' | 'number' | 'boolean' | 'text';
-
-function isEmptySample(leaf: ConditionNode): boolean {
-  return (Array.isArray(leaf.values) ? leaf.values[0] : leaf.value) === '';
-}
-
-export function valueTypeForKind(leaf: ConditionNode, kind: FieldKind, hint?: ValueType): ValueType {
-  if (kind === 'number') return 'number';
-  if (kind === 'boolean') return 'boolean';
-  if (kind === 'text' || kind === 'list') return 'text';
-  return hint !== undefined && isEmptySample(leaf) ? hint : valueTypeOf(leaf);
-}
-
-export function choiceTypeFor(leaf: ConditionNode, kind: FieldKind, hint?: ValueType): ValueType {
-  const type = valueTypeForKind(leaf, kind, hint);
-  return type === 'boolean' ? 'text' : type;
-}
-
-export function valueWidgetFor(leaf: ConditionNode, kind: FieldKind, hint?: ValueType): ValueWidget {
-  const op = String(leaf.op);
-  if (op === 'exists') return 'none';
-  if (CHOICE_OPS.has(op)) return 'choices';
-  if (NUMERIC_OPS.has(op)) return 'number';
-  if (TEXT_MATCH_OPS.has(op)) return 'text';
-  return valueTypeForKind(leaf, kind, hint);
-}
-
-function coerceToType(value: unknown, type: ValueType): unknown {
-  if (value === null) return null;
-  if (type === 'number') {
-    if (typeof value === 'number') return value;
-    return typeof value === 'string' ? parseNumberText(value) ?? '' : '';
-  }
-  return coerceScalar(value, type);
-}
-
-export function withPath(leaf: ConditionNode, path: string, kind: FieldKind): ConditionNode {
-  const moved: ConditionNode = { ...leaf, path };
-  if (kind === 'unknown') return moved;
-  const choices = operatorChoicesFor(kind);
-  const adjusted = choices.includes(operatorKeyOf(leaf)) ? moved : withOperator(moved, choices[0] ?? 'eq', kind);
-  const type: ValueType = kind === 'number' ? 'number' : kind === 'boolean' ? 'boolean' : 'text';
-  if (adjusted.op === 'eq' || adjusted.op === 'neq') {
-    return { ...adjusted, value: coerceToType(adjusted.value, type) };
-  }
-  if (CHOICE_OPS.has(String(adjusted.op)) && Array.isArray(adjusted.values)) {
-    const choiceType: ValueType = type === 'boolean' ? 'text' : type;
-    const coerced = adjusted.values.map(item => coerceScalar(item, choiceType));
-    return { ...adjusted, values: coerced.some(item => item === '') ? [''] : coerced };
-  }
-  return adjusted;
-}
-
-export function pathEditResult(leaf: ConditionNode, path: string, kind: FieldKind, committed: boolean): ConditionNode {
-  return committed ? withPath(leaf, path, kind) : { ...leaf, path };
-}
-
-export function isFieldPick(inputType: string | undefined): boolean {
-  return inputType === undefined || inputType === 'insertReplacementText';
-}
-
-export function withValueType(leaf: ConditionNode, type: ValueType): ConditionNode {
-  if (leaf.op === 'eq' || leaf.op === 'neq') {
-    return { ...leaf, value: coerceScalar(leaf.value, type) };
-  }
-  if (CHOICE_OPS.has(String(leaf.op))) {
-    const values = Array.isArray(leaf.values) ? leaf.values : [];
-    const next = values.map(item => coerceScalar(item, type));
-    return { ...leaf, values: next.length > 0 ? next : [defaultForType(type)] };
-  }
-  return leaf;
-}
-
-export function withScalarValue(leaf: ConditionNode, value: string | number | boolean): ConditionNode {
-  return { ...leaf, value };
-}
-
-export function withChoices(leaf: ConditionNode, values: Array<string | number>): ConditionNode {
-  return { ...leaf, values };
-}
-
-export function withIgnoreCapitals(leaf: ConditionNode, on: boolean): ConditionNode {
-  return { ...leaf, caseInsensitive: on };
-}
 
 function childrenOf(node: ConditionNode): ConditionNode[] {
   return Array.isArray(node.children) ? (node.children as ConditionNode[]) : [];
@@ -581,7 +363,7 @@ export function removeAt(
   path: NodePath,
   place: ConditionPlace,
 ): ConditionNode | undefined {
-  const empty = place === 'trigger' ? undefined : newLeaf();
+  const empty = place === 'trigger' || place === 'hold_until' ? undefined : newLeaf();
   if (path.length === 0) return empty;
   let next = replaceAt(root, path, null);
   if (!next) return empty;
@@ -677,40 +459,27 @@ export const MODE_LABELS: Record<ConditionMode, string> = {
 export interface ModeMemory {
   conditions?: ConditionNode;
   formula?: string;
-  json?: CodeInputDraftEntry;
 }
 
-export interface BuilderState {
-  synced: string;
-  mode: ConditionMode;
-  memory: ModeMemory;
-  hints: TypeHints;
+export interface RowDraft {
+  leaf: ConditionNode;
+  type?: ValueType;
+  raw?: string;
 }
+
+export interface FilterDraftEntry extends CodeInputDraftEntry {
+  viewKey?: string;
+  mode?: ConditionMode;
+  memory?: ModeMemory;
+  rows?: Record<number, RowDraft>;
+  jsonDraft?: boolean;
+}
+
 
 export function valueKey(value: unknown): string {
   return value === undefined ? 'undefined' : JSON.stringify(value);
 }
 
-export function initialBuilderState(place: ConditionPlace, value: unknown, initialMode?: ConditionMode): BuilderState {
-  return { synced: valueKey(value), mode: initialMode ?? initialModeFor(place, value), memory: {}, hints: {} };
-}
-
-export function currentBuilderState(
-  stored: BuilderState,
-  place: ConditionPlace,
-  value: unknown,
-): BuilderState {
-  return stored.synced === valueKey(value) ? stored : initialBuilderState(place, value);
-}
-
-export function afterCommit(state: BuilderState, next: unknown, entry: CodeInputDraftEntry, hints: TypeHints = state.hints): BuilderState {
-  return { ...state, synced: valueKey(next), hints, memory: { ...state.memory, json: entry } };
-}
-
-export function afterModeSwitch(state: BuilderState, next: ConditionMode, value: unknown): BuilderState {
-  if (next === state.mode) return state;
-  return { ...state, mode: next, memory: rememberLeavingMode(state.memory, state.mode, value) };
-}
 
 export function initialModeFor(place: ConditionPlace, value: unknown): ConditionMode {
   return isFormulaCondition(value) && modesFor(place).includes('formula') ? 'formula' : 'conditions';
@@ -749,10 +518,11 @@ export function applyConditionJsonEdit(
   | { ok: true; parsed: unknown; entry: CodeInputDraftEntry }
   | { ok: false; entry: CodeInputDraftEntry } {
   const isTrigger = place === 'trigger';
+  const optional = isTrigger || place === 'hold_until';
   const fail = (error: string) => ({ ok: false as const, entry: { raw, syncedFrom: previousFormatted, error } });
   if (raw.trim() === '') {
-    return isTrigger
-      ? { ok: true, parsed: undefined, entry: { raw, syncedFrom: formatFilterLiteral(undefined, true), error: '' } }
+    return optional
+      ? { ok: true, parsed: undefined, entry: { raw, syncedFrom: formatFilterLiteral(undefined, isTrigger), error: '' } }
       : fail('Enter a condition.');
   }
   let parsed: unknown;

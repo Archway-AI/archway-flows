@@ -57,7 +57,7 @@ import {
   buildPreviewContext,
   useBrowserWasmKernel,
 } from '../lib/wasm-preview';
-import { buildConditionFields, buildHoldUntilFields, buildTriggerFilterFields, type ConditionPlace } from '../lib/condition-builder';
+import { buildConditionFields, buildHoldUntilFields, buildTriggerFilterFields, type ConditionPlace, type FilterDraftEntry } from '../lib/condition-builder';
 import { handleTablistKeyDown } from '../lib/tabs';
 import { computeStepTestSignature, latestStepByNode, resolveStepTestView, resolveTestResultsView, runStepTest, type StepTestPlan } from '../lib/test-path';
 import { reportPinPersistence } from '../lib/pin-sync';
@@ -98,8 +98,8 @@ interface NodeInspectorProps {
   onCodeInputDraftsChange?: Dispatch<SetStateAction<Record<string, CodeInputDraftEntry>>>;
   codeInputModes?: Record<string, CodeInputModeCache>;
   onCodeInputModesChange?: Dispatch<SetStateAction<Record<string, CodeInputModeCache>>>;
-  filterDrafts?: Record<string, CodeInputDraftEntry>;
-  onFilterDraftsChange?: Dispatch<SetStateAction<Record<string, CodeInputDraftEntry>>>;
+  filterDrafts?: Record<string, FilterDraftEntry>;
+  onFilterDraftsChange?: Dispatch<SetStateAction<Record<string, FilterDraftEntry>>>;
   onCommitPin?: (nodeId: string, payload: unknown | null) => Promise<void>;
   prepareStepTest?: () => StepTestPlan;
   onChange: (node: StudioNode) => void;
@@ -120,7 +120,7 @@ interface NodeInspectorProps {
   recentActivity?: { readonly windowDays: number; readonly summary: NodeAnalyticsSummary };
 }
 
-const TRIGGER_FILTER_TYPES: ReadonlySet<string> = new Set(['connections_event', 'webhook', 'form', 'chat', 'poll']);
+const TRIGGER_FILTER_TYPES: ReadonlySet<string> = new Set(['connections_event', 'webhook', 'form', 'chat', 'poll', 'email']);
 
 export type InspectorTab = 'setup' | 'results';
 
@@ -193,7 +193,7 @@ export function NodeInspector({
   const [loadingPickerId, setLoadingPickerId] = useState<string | null>(null);
   const [pickerError, setPickerError] = useState<string>('');
   const [confirmRepinKey, setConfirmRepinKey] = useState<string | null>(null);
-  const [localFilterDrafts, setLocalFilterDrafts] = useState<Record<string, CodeInputDraftEntry>>({});
+  const [localFilterDrafts, setLocalFilterDrafts] = useState<Record<string, FilterDraftEntry>>({});
   const [localCodeDrafts, setLocalCodeDrafts] = useState<Record<string, CodeSourceDraft>>({});
   const [localCodeInputDrafts, setLocalCodeInputDrafts] = useState<Record<string, CodeInputDraftEntry>>({});
   const [localCodeInputModes, setLocalCodeInputModes] = useState<Record<string, CodeInputModeCache>>({});
