@@ -1741,12 +1741,6 @@ a {
   }
 }
 
-/* The editor's toolbar rule comes later in this file and reaches the list toolbar too. */
-.studio-auto .studio-toolbar {
-  padding: 0 0 0.875rem;
-  background-color: transparent;
-}
-
 .studio-auto .studio-service-icon [data-slot="connect-connector-icon"],
 .studio-auto-start .studio-auto-choice-icon {
   width: 1.25rem;
