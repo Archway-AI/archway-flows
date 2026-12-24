@@ -3,8 +3,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FocusEvent as ReactFocusEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from 'react';
 import {
   addEdge,
-  ControlButton,
-  Controls,
+  Background,
+  getNodesBounds,
+  getViewportForBounds,
   MiniMap,
   Panel,
   ReactFlow,
@@ -14,12 +15,13 @@ import {
   useReactFlow,
   useViewportStore,
   useUpdateNodeInternals,
+  useViewport,
   ViewportPortal,
   getViewportForBounds,
   type Connection,
   type Viewport,
 } from '@xyflow/react';
-import { ArrowDown, ArrowRight, Maximize } from 'lucide-react';
+import { ArrowDown, ArrowRight, Minus, Plus } from 'lucide-react';
 import {
   buildCanvasFocusOrder,
   flowRevisionKey,
@@ -95,6 +97,7 @@ interface FlowCanvasProps {
   onFocusNodeHandled?: (seq: number) => void;
   colorMode?: CanvasColorMode | undefined;
   interactiveDelete?: boolean;
+  onAddStep?: () => void;
 }
 
 export function resolveEdgePathClass(onPath: boolean): string {
@@ -362,6 +365,112 @@ function measureRightOverlayWidth(canvas: HTMLElement | null): number {
   return measureSidePanelOverlap(canvas.getBoundingClientRect(), overlays);
 }
 
+export interface CanvasViewport {
+  x: number;
+  y: number;
+  zoom: number;
+}
+
+export interface CanvasNodeBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export function resolvePanelReveal(input: {
+  node: CanvasNodeBox;
+  viewport: CanvasViewport;
+  canvasWidth: number;
+  panelInset: number;
+}): { x: number; y: number; zoom: number } | null {
+  const { node, viewport, canvasWidth, panelInset } = input;
+  if (panelInset <= 0 || viewport.zoom <= 0) return null;
+  const screenLeft = node.x * viewport.zoom + viewport.x;
+  const screenRight = (node.x + node.width) * viewport.zoom + viewport.x;
+  const visibleRight = canvasWidth - panelInset;
+  if (screenRight <= visibleRight || screenLeft >= canvasWidth) return null;
+  return {
+    x: node.x + node.width / 2 + panelInset / (2 * viewport.zoom),
+    y: node.y + node.height / 2,
+    zoom: viewport.zoom,
+  };
+}
+
+export const MINIMAP_ZOOM_THRESHOLD = 0.5;
+
+export function needsMinimap(fitZoom: number): boolean {
+  return Number.isFinite(fitZoom) && fitZoom < MINIMAP_ZOOM_THRESHOLD;
+}
+
+function motionDuration(ms: number): number {
+  if (typeof window === 'undefined') return ms;
+  return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 0 : ms;
+}
+
+function CanvasControls({
+  onAddStep,
+  onFit,
+  direction,
+  onSwitchDirection,
+}: {
+  onFit: () => void;
+  onAddStep?: (() => void) | undefined;
+  direction: FlowDirection;
+  onSwitchDirection?: ((direction: FlowDirection) => void) | undefined;
+}) {
+  const { zoomIn, zoomOut, zoomTo } = useReactFlow();
+  const { zoom } = useViewport();
+  return (
+    <div className="studio-canvas-controls nokey" role="toolbar" aria-label="Canvas controls">
+      <div className="studio-canvas-controls-group">
+        <button type="button" className="studio-canvas-control" aria-label="Zoom out" onClick={() => void zoomOut({ duration: motionDuration(150) })}>
+          <Minus size={14} aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          className="studio-canvas-control studio-canvas-zoom"
+          aria-label={`Zoom ${Math.round(zoom * 100)}%, show at 100%`}
+          onClick={() => void zoomTo(1, { duration: motionDuration(150) })}
+        >
+          {Math.round(zoom * 100)}%
+        </button>
+        <button type="button" className="studio-canvas-control" aria-label="Zoom in" onClick={() => void zoomIn({ duration: motionDuration(150) })}>
+          <Plus size={14} aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          className="studio-canvas-control"
+          aria-label={FIT_LABEL}
+          onClick={onFit}
+        >
+          Fit
+        </button>
+        {onSwitchDirection &&
+          DIRECTION_CHOICES.map(choice => (
+            <button
+              key={choice.direction}
+              type="button"
+              className={`studio-canvas-control studio-direction-button${choice.direction === direction ? ' is-active' : ''}`}
+              aria-label={choice.label}
+              title={choice.label}
+              aria-pressed={choice.direction === direction}
+              onClick={() => onSwitchDirection(choice.direction)}
+            >
+              {choice.direction === 'right' ? <ArrowRight size={14} aria-hidden="true" /> : <ArrowDown size={14} aria-hidden="true" />}
+            </button>
+          ))}
+      </div>
+      {onAddStep && (
+        <button type="button" className="studio-canvas-control studio-canvas-add" onClick={onAddStep}>
+          <Plus size={14} aria-hidden="true" />
+          <span>Add step</span>
+        </button>
+      )}
+    </div>
+  );
+}
+
 export function resolveCanvasColorMode(input: {
   frameMode: CanvasColorMode | undefined;
   hostDsMode?: string | null | undefined;
@@ -447,6 +556,7 @@ function CanvasInner({
   onFocusNodeHandled,
   colorMode,
   interactiveDelete = true,
+  onAddStep,
 }: FlowCanvasProps) {
   const frame = useFlowsFrame();
   const deleteEnabled = editable && interactiveDelete;
@@ -473,10 +583,21 @@ function CanvasInner({
     },
     [reportSelect],
   );
-  const { screenToFlowPosition, getInternalNode, getZoom, setCenter, setViewport } = useReactFlow();
+  const { screenToFlowPosition, getInternalNode, getViewport, setCenter, setViewport } = useReactFlow();
   const paneWidth = useViewportStore(state => state.width);
   const paneHeight = useViewportStore(state => state.height);
   const updateNodeInternals = useUpdateNodeInternals();
+  const [canvasSize, setCanvasSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
+  useEffect(() => {
+    const element = canvasRef.current;
+    if (!element || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(entries => {
+      const box = entries[0]?.contentRect;
+      if (box) setCanvasSize({ width: box.width, height: box.height });
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
   const handledFocusSeqRef = useRef<number | null>(null);
   const addNextRef = useRef(onAddNext);
   addNextRef.current = onAddNext;
@@ -814,7 +935,7 @@ function CanvasInner({
     const width = target.measured.width ?? STEP_ICON_SIZE;
     const height = target.measured.height ?? STEP_ICON_SIZE;
     const { x, y } = target.internals.positionAbsolute;
-    const zoom = Math.max(getZoom(), 0.85);
+    const zoom = getViewport().zoom;
     const centerX = computeVisibleCenterX({
       nodeX: x,
       nodeWidth: width,
@@ -822,8 +943,38 @@ function CanvasInner({
       overlayWidth: measureRightOverlayWidth(canvasRef.current),
       zoom,
     });
-    void setCenter(centerX, y + height / 2, { zoom, duration: prefersReducedMotion() ? 0 : 220 });
-  }, [focusNodeRequest, nodes, getInternalNode, getZoom, setCenter]);
+    void setCenter(centerX, y + height / 2, { zoom, duration: motionDuration(220) });
+  }, [focusNodeRequest, nodes, getInternalNode, getViewport, setCenter]);
+
+  const revealedSelectionRef = useRef('');
+  useEffect(() => {
+    const id = selectedNodeId ?? '';
+    if (revealedSelectionRef.current === id) return;
+    revealedSelectionRef.current = id;
+    if (!id || focusNodeRequest?.id === id) return;
+    const target = getInternalNode(id);
+    const canvas = canvasRef.current;
+    if (!target || !canvas) return;
+    const reveal = resolvePanelReveal({
+      node: {
+        x: target.internals.positionAbsolute.x,
+        y: target.internals.positionAbsolute.y,
+        width: target.measured.width ?? STEP_ICON_SIZE,
+        height: target.measured.height ?? STEP_ICON_SIZE,
+      },
+      viewport: getViewport(),
+      canvasWidth: canvas.getBoundingClientRect().width,
+      panelInset: measureRightOverlayWidth(canvas),
+    });
+    if (reveal) void setCenter(reveal.x, reveal.y, { zoom: reveal.zoom, duration: motionDuration(220) });
+  }, [selectedNodeId, focusNodeRequest, getInternalNode, getViewport, setCenter]);
+
+  const showMinimap = useMemo(() => {
+    if (canvasSize.width <= 0 || canvasSize.height <= 0 || nodes.length === 0) return false;
+    const bounds = getNodesBounds(nodes);
+    if (bounds.width <= 0 || bounds.height <= 0) return false;
+    return needsMinimap(getViewportForBounds(bounds, canvasSize.width, canvasSize.height, CANVAS_MIN_ZOOM, 1, FIT_PADDING_RATIO).zoom);
+  }, [nodes, canvasSize]);
 
   function handleConnect(connection: Connection) {
     if (!editable || !isValidPortConnection(connection, flow)) return;
@@ -897,29 +1048,6 @@ function CanvasInner({
         minZoom={CANVAS_MIN_ZOOM}
         forceColorMode={frame?.mode ?? colorMode}
       >
-        <Controls className="nokey" showInteractive={false} showFitView={false}>
-          <ControlButton
-            className="react-flow__controls-fitview"
-            aria-label={FIT_LABEL}
-            title={FIT_LABEL}
-            onClick={() => fitFlow({ animate: true, withToast: toastCurrent })}
-          >
-            <Maximize size={12} aria-hidden="true" />
-          </ControlButton>
-          {editable &&
-            DIRECTION_CHOICES.map(choice => (
-              <ControlButton
-                key={choice.direction}
-                className={`studio-direction-button${choice.direction === direction ? ' is-active' : ''}`}
-                aria-label={choice.label}
-                title={choice.label}
-                aria-pressed={choice.direction === direction}
-                onClick={() => switchDirection(choice.direction)}
-              >
-                {choice.direction === 'right' ? <ArrowRight size={14} aria-hidden="true" /> : <ArrowDown size={14} aria-hidden="true" />}
-              </ControlButton>
-            ))}
-        </Controls>
         <ViewportPortal>
           <OpenExits
             lines={geometry.lines.filter(line => line.open)}
@@ -951,11 +1079,14 @@ function CanvasInner({
             )}
           </Panel>
         )}
-        <MiniMap
-          nodeColor={() => 'var(--studio-node-border)'}
-          maskColor="var(--studio-canvas-bg)"
-        />
+        {showMinimap && (
+          <MiniMap
+            nodeColor={() => 'var(--studio-node-border)'}
+            maskColor="var(--studio-canvas-bg)"
+          />
+        )}
       </ReactFlow>
+      <CanvasControls onFit={() => fitFlow({ animate: true, withToast: toastCurrent })} onAddStep={editable ? onAddStep : undefined} direction={direction} onSwitchDirection={editable ? switchDirection : undefined} />
       {overlay}
     </div>
   );

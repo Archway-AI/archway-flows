@@ -8,27 +8,7 @@ import {
   type ExtensionPicker,
   type PinnedConnectToolDescriptor,
 } from '@archwayai/flows-extensions';
-import {
-  AlertCircle,
-  AlertTriangle,
-  CheckCircle2,
-  FileUp,
-  LayoutGrid,
-  LoaderCircle,
-  Play,
-  Plus,
-  Redo2,
-  Save,
-  Search,
-  Settings2,
-  SlidersHorizontal,
-  StickyNote,
-  Trash2,
-  Undo2,
-  Upload,
-  Wand2,
-  X,
-} from 'lucide-react';
+import { ChevronDown, MoreHorizontal, Redo2, Trash2, Undo2, Wand2, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ensureBrowserBuffer } from '../lib/browser-shims/ensure-buffer';
 import {
@@ -107,8 +87,21 @@ import type {
   StudioStickyNote,
 } from '../lib/types';
 import { validateStudioFlow } from '../lib/validation';
+import { buildCheckReport, publishBlocked } from '../lib/check-findings';
+import {
+  buildEditorActions,
+  EDITOR_VIEWS,
+  editorViewLabel,
+  guardBusy,
+  runListHref,
+  statusWord,
+  toFrameActions,
+  type EditorAction,
+  type EditorActionList,
+} from '../lib/editor-actions';
+import { rememberRecentEvent, type TestDataChoice } from '../lib/test-results';
+import { CheckButton, CheckPanel } from './CheckPanel';
 import { CopilotPanel } from './CopilotPanel';
-import { DryRunDrawer } from './DryRunDrawer';
 import {
   useFlowsFrame,
   useFlowsPageHeader,
@@ -118,9 +111,11 @@ import { GitOpsPanel } from './GitOpsPanel';
 import { FlowCanvas, useHostColorMode } from './FlowCanvas';
 import { buildInsertAfterLabel } from './FlowEdge';
 import { ImportFlowModal } from './ImportFlowModal';
-import { NodeInspector } from './NodeInspector';
+import { classifyFlowStep } from './FlowNodeCard';
+import { NodeInspector, type InspectorTab } from './NodeInspector';
 import { NodePalette } from './NodePalette';
 import { RunInspector } from './RunInspector';
+import { TestResultsPanel } from './TestResultsPanel';
 import { TriggerTesterModal } from './TriggerTesterModal';
 
 ensureBrowserBuffer();
@@ -223,6 +218,101 @@ export function selectCopilotConnectTools(
   return selected;
 }
 
+export function stepDisplayName(flow: StudioFlow, nodeId: string): string {
+  const isTrigger = flow.trigger.id === nodeId;
+  const node = isTrigger ? flow.trigger : flow.nodes.find(entry => entry.id === nodeId);
+  if (!node) return 'Removed step';
+  if (typeof node.title === 'string' && node.title.trim()) return node.title.trim();
+  if (typeof node.name === 'string' && node.name.trim()) return node.name.trim();
+  if (isTrigger) return 'Start';
+  const subtitle = classifyFlowStep(node.type, node).subtitle;
+  return subtitle.charAt(0).toUpperCase() + subtitle.slice(1);
+}
+
+export interface MoreMenuItem {
+  readonly label: string;
+  readonly onSelect: () => void;
+  readonly disabled?: boolean;
+}
+
+function MoreMenu({ items }: { items: readonly MoreMenuItem[] }) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onPointer = (event: PointerEvent) => {
+      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointer);
+    return () => document.removeEventListener('pointerdown', onPointer);
+  }, [open]);
+  return (
+    <div
+      ref={rootRef}
+      className="studio-menu-anchor"
+      onKeyDown={event => {
+        if (event.key === 'Escape' && open) {
+          event.stopPropagation();
+          setOpen(false);
+          buttonRef.current?.focus();
+        }
+      }}
+    >
+      <button
+        ref={buttonRef}
+        type="button"
+        className="studio-icon-button studio-more-button"
+        aria-label="More"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen(value => !value)}
+      >
+        <MoreHorizontal size={16} aria-hidden="true" />
+      </button>
+      {open && (
+        <ul className="studio-menu is-end" role="menu" aria-label="More">
+          {items.map(item => (
+            <li role="none" key={item.label}>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={item.disabled}
+                onClick={() => {
+                  setOpen(false);
+                  item.onSelect();
+                }}
+              >
+                {item.label}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+export function EditorActionButtons({ actions }: { actions: EditorActionList }) {
+  const render = (action: EditorAction, primary: boolean) => (
+    <button
+      key={action.id}
+      type="button"
+      className={primary ? 'studio-button studio-primary' : 'studio-button'}
+      aria-busy={action.busy}
+      onClick={action.onSelect}
+    >
+      {action.label}
+    </button>
+  );
+  return (
+    <div className="studio-editor-actions" role="group" aria-label="Flow actions">
+      {actions.secondary.map(action => render(action, false))}
+      {actions.primary && render(actions.primary, true)}
+    </div>
+  );
+}
+
 export function FlowsStudioWorkspace({
   initialFlow,
   dataSource,
@@ -263,6 +353,8 @@ export function FlowsStudioWorkspace({
   const [tab, setTab] = useState<StudioTab>(() => normalizeTab(initialQuery?.tab));
   const [selectedNodeId, setSelectedNodeId] = useState<string>(initialQuery?.node ?? '');
   const [selectedRunId, setSelectedRunId] = useState<string>(initialQuery?.run ?? '');
+  const selectedNodeIdRef = useRef(selectedNodeId);
+  selectedNodeIdRef.current = selectedNodeId;
   const [dryRun, setDryRun] = useState<StudioRun | null>(null);
   const [dryRunDefinitionSig, setDryRunDefinitionSig] = useState<string | undefined>(undefined);
   const [dryRunStepSelection, setDryRunStepSelection] = useState<{ run: StudioRun; index: number } | null>(null);
@@ -270,7 +362,11 @@ export function FlowsStudioWorkspace({
   const handleFocusNodeHandled = useCallback((seq: number) => {
     setFocusNodeRequest(prev => (prev && prev.seq === seq ? null : prev));
   }, []);
-  const [revealCount, setRevealCount] = useState(0);
+  const [checkOpen, setCheckOpen] = useState(false);
+  const [checkFocus, setCheckFocus] = useState<{ token: number; first: boolean }>({ token: 0, first: false });
+  const [panelTab, setPanelTab] = useState<InspectorTab>('setup');
+  const [testData, setTestData] = useState<TestDataChoice>({ kind: 'sample' });
+  const [recentEvents, setRecentEvents] = useState<Extract<TestDataChoice, { kind: 'recent' }>[]>([]);
   const [runSteps, setRunSteps] = useState<StudioRunStep[]>([]);
   const [runStepsSource, setRunStepsSource] = useState<'recorded' | 'simulated'>('recorded');
   const [runStepsVersionId, setRunStepsVersionId] = useState<string | undefined>(undefined);
@@ -545,12 +641,33 @@ export function FlowsStudioWorkspace({
     [manifests],
   );
 
+  const validationResult = useMemo(() => {
+    try {
+      return {
+        summary: liveConnectAvailable
+          ? validateStudioFlow(flow, liveConnectTools, { liveOnly: true })
+          : validateStudioFlow(flow, effectiveConnectTools),
+        failed: false,
+      };
+    } catch {
+      return { summary: null, failed: true };
+    }
+  }, [flow, liveConnectAvailable, liveConnectTools, effectiveConnectTools]);
   const validation = useMemo(
     () =>
-      liveConnectAvailable
-        ? validateStudioFlow(flow, liveConnectTools, { liveOnly: true })
-        : validateStudioFlow(flow, effectiveConnectTools),
-    [flow, liveConnectAvailable, liveConnectTools, effectiveConnectTools],
+      validationResult.summary ?? {
+        ok: false,
+        errorCount: 0,
+        warningCount: 0,
+        findings: [],
+        findingsByNode: new Map(),
+        globalFindings: [],
+      },
+    [validationResult],
+  );
+  const checkReport = useMemo(
+    () => buildCheckReport({ flow, validation: validationResult.summary, validationFailed: validationResult.failed }),
+    [flow, validationResult],
   );
 
   const pendingInspectorErrors = useMemo(
@@ -745,6 +862,7 @@ export function FlowsStudioWorkspace({
       setPickerOpen(false);
       setPendingSource(null);
       setSettingsOpen(false);
+      setCheckOpen(false);
     }
     if (nextTab !== 'runs') {
       setRunDiffByNode(new Map());
@@ -818,6 +936,7 @@ export function FlowsStudioWorkspace({
     pickerReturnKeyRef.current = null;
     closePicker();
     setSettingsOpen(false);
+    setCheckOpen(false);
     if (isTriggerPaletteItem(item)) {
       const nextTrigger = replaceTriggerType(flow.trigger, item);
       commitFlow(applyTriggerUpdate(flow, nextTrigger));
@@ -852,6 +971,7 @@ export function FlowsStudioWorkspace({
   function handleCanvasSelect(nodeId: string) {
     closePicker();
     setSettingsOpen(false);
+    if (nodeId) setCheckOpen(false);
     setDryRunStepSelection(null);
     updateSelectedNode(nodeId);
   }
@@ -859,8 +979,44 @@ export function FlowsStudioWorkspace({
   function handleDryRunStepSelect(nodeId: string, index: number) {
     closePicker();
     setSettingsOpen(false);
+    setCheckOpen(false);
     setDryRunStepSelection(dryRun ? { run: dryRun, index } : null);
     updateSelectedNode(nodeId);
+  }
+
+  function openCheck(options: { focusFirst: boolean }) {
+    updateTab('editor');
+    closePicker();
+    setSettingsOpen(false);
+    setCopilotOpen(false);
+    updateSelectedNode('');
+    setCheckFocus(previous => ({ token: previous.token + 1, first: options.focusFirst }));
+    setCheckOpen(true);
+  }
+
+  function toggleCheck() {
+    if (checkOpen && tab === 'editor') {
+      setCheckOpen(false);
+      return;
+    }
+    openCheck({ focusFirst: false });
+  }
+
+  function showStepFromCheck(nodeId: string) {
+    setCheckOpen(false);
+    closePicker();
+    setSettingsOpen(false);
+    setPanelTab('setup');
+    updateSelectedNode(nodeId);
+    setFocusNodeRequest(previous => ({ id: nodeId, seq: (previous?.seq ?? 0) + 1 }));
+  }
+
+  function openFlowSettings() {
+    updateTab('editor');
+    closePicker();
+    setCheckOpen(false);
+    updateSelectedNode('');
+    setSettingsOpen(true);
   }
 
   function handleAutoLayout() {
@@ -887,21 +1043,6 @@ export function FlowsStudioWorkspace({
     });
     updateSelectedNode(`__note__:${nextNote.id}`);
     setStatusMessage('Added sticky note.');
-  }
-
-  function jumpToFirstFinding() {
-    const firstNodeId = [...validation.findingsByNode.keys()][0];
-    if (firstNodeId) {
-      updateTab('editor');
-      closePicker();
-      setSettingsOpen(false);
-      updateSelectedNode(firstNodeId);
-    } else if (validation.globalFindings.length > 0) {
-      updateTab('editor');
-      updateSelectedNode('');
-      closePicker();
-      setSettingsOpen(true);
-    }
   }
 
   async function handleSaveDraft() {
@@ -1179,7 +1320,15 @@ export function FlowsStudioWorkspace({
       setDryRunDefinitionSig(simulatedDefinitionSignature);
       setTab('editor');
       onQueryChange?.({ tab: 'editor', run: run.id });
-      setStatusMessage(`Dry run ${run.id} finished (${run.status}).`);
+      setPanelTab('results');
+      setCheckOpen(false);
+      setSettingsOpen(false);
+      setPickerOpen(false);
+      setPendingSource(null);
+      if (!selectedNodeIdRef.current || selectedNodeIdRef.current.startsWith('__note__:')) {
+        updateSelectedNode(latestFlowRef.current.trigger.id);
+      }
+      setStatusMessage(`Test finished: ${run.status.replaceAll('_', ' ')}.`);
       return { ok: true };
     } catch (reason) {
       const error = reason instanceof Error ? reason.message : 'Unable to run simulation';
@@ -1190,7 +1339,7 @@ export function FlowsStudioWorkspace({
     } finally {
       releaseMutationLock(lockToken);
     }
-  }, [acquireMutationLock, adoptSavedPins, dataSource, ensureServerPinsKnown, editable, hasPendingInspectorErrors, jsonDirty, onQueryChange, releaseMutationLock, sanitizeFlowPinsForPersistence, syncPinsToServer]);
+  }, [acquireMutationLock, adoptSavedPins, dataSource, ensureServerPinsKnown, editable, hasPendingInspectorErrors, jsonDirty, onQueryChange, releaseMutationLock, sanitizeFlowPinsForPersistence, syncPinsToServer, updateSelectedNode]);
 
   const prepareStepTest = useCallback((): StepTestPlan => {
     const current = latestFlowRef.current;
@@ -1368,16 +1517,21 @@ export function FlowsStudioWorkspace({
   }, [dataSource, flow.slug, runRefreshToken]);
 
   const dryRunHandlerRef = useRef<() => void>(() => {});
+  const publishHandlerRef = useRef<() => void>(() => {});
+  const saveHandlerRef = useRef<() => void>(() => {});
   const modeHandlerRef = useRef<(next: StudioMode) => void>(() => {});
   const applyCopilotRef = useRef<
     (nextFlow: StudioFlow, summary: string, expectedFingerprint: string) => void
   >(() => {});
 
+  const stepName = useCallback((nodeId: string) => stepDisplayName(flow, nodeId), [flow]);
   const showPicker = editable && tab === 'editor' && pickerOpen;
   const copilotAvailable = Boolean(dataSource.draftWithCopilot) && canEditFlow;
   const showInlineCopilot = !frame && copilotOpen && canEditFlow;
+  const showCheck = checkOpen && tab === 'editor';
   const showSidePanel =
     showInlineCopilot ||
+    showCheck ||
     Boolean(selectedNote) ||
     Boolean(selectedNode) ||
     tab === 'runs' ||
@@ -1391,31 +1545,36 @@ export function FlowsStudioWorkspace({
   );
   const pendingSourceLabel = pendingSource ? buildInsertAfterLabel(flow, pendingSource) : undefined;
 
+  function handleTestResultSelect(nodeId: string, index: number) {
+    handleDryRunStepSelect(nodeId, index);
+    setPanelTab('results');
+  }
+
+  const editorActions = useMemo(
+    () =>
+      buildEditorActions({
+        editing: editable,
+        canEdit: canEditFlow,
+        canPublish: canPublishFlow,
+        busyAction,
+        onTest: () => dryRunHandlerRef.current(),
+        onSaveDraft: () => saveHandlerRef.current(),
+        onPublish: () => publishHandlerRef.current(),
+        onEdit: () => modeHandlerRef.current('edit'),
+      }),
+    [editable, canEditFlow, canPublishFlow, busyAction],
+  );
+
   const frameHeaderOverride = useMemo<FlowsPageHeaderOverride | null>(() => {
     if (!frame) return null;
     return {
       title: flow.title,
       back: { label: frame.appName, href: '/' },
-      actions: {
-        secondary: [
-          {
-            label: busyAction === 'simulate' ? 'Testing' : 'Test',
-            onSelect: () => dryRunHandlerRef.current(),
-          },
-        ],
-        ...(canEditFlow
-          ? {
-              primary: {
-                label: editable ? 'Done' : 'Edit',
-                onSelect: () => modeHandlerRef.current(editable ? 'view' : 'edit'),
-              },
-            }
-          : {}),
-      },
-      ...(dataSource.draftWithCopilot && canEditFlow
+      actions: toFrameActions(editorActions),
+      ...(copilotAvailable
         ? {
             assistant: {
-              name: 'Eve',
+              name: 'Copilot',
               context: flow.title,
               open: copilotOpen,
               onOpenChange: setCopilotOpen,
@@ -1441,7 +1600,8 @@ export function FlowsStudioWorkspace({
   }, [
     frame,
     flow,
-    busyAction,
+    editorActions,
+    copilotAvailable,
     canEditFlow,
     editable,
     dataSource,
@@ -1452,10 +1612,20 @@ export function FlowsStudioWorkspace({
   ]);
   useFlowsPageHeader(frameHeaderOverride);
 
-  dryRunHandlerRef.current = () => {
-    if (busyActionRef.current !== null) return;
-    void handleDryRun();
-  };
+  const isBusy = () => busyActionRef.current !== null;
+  dryRunHandlerRef.current = guardBusy(isBusy, () => {
+    void handleDryRun(testData.kind === 'recent' ? { triggerPayload: testData.payload } : undefined);
+  });
+  saveHandlerRef.current = guardBusy(isBusy, () => {
+    void handleSaveDraft();
+  });
+  publishHandlerRef.current = guardBusy(isBusy, () => {
+    if (publishBlocked(checkReport)) {
+      openCheck({ focusFirst: true });
+      return;
+    }
+    void handlePublish();
+  });
   modeHandlerRef.current = next => {
     if (!canEditFlow && next === 'edit') return;
     updateMode(next);
@@ -1464,6 +1634,14 @@ export function FlowsStudioWorkspace({
     handleApplyCopilotDraft(nextFlow, summary, expectedFingerprint);
   };
 
+  const moreItems: MoreMenuItem[] = [
+    { label: 'Flow settings', onSelect: openFlowSettings },
+    { label: 'Tidy up', onSelect: handleAutoLayout, disabled: !editable },
+    { label: 'Add note', onSelect: handleAddStickyNote, disabled: !editable },
+    ...(canEditFlow ? [{ label: 'Import', onSelect: () => setImportModalOpen(true) }] : []),
+    { label: 'GitOps', onSelect: () => updateTab('gitops') },
+  ];
+
   return (
     <section
       ref={rootRef}
@@ -1471,72 +1649,67 @@ export function FlowsStudioWorkspace({
       data-ds-theme={frame ? undefined : 'archway'}
       data-ds-mode={frame ? undefined : hostColorMode}
       aria-label={`Automation editor for ${flow.title}`}>
-      <header className="studio-toolbar nokey">
-        {frame ? (
-          <div className="studio-status-strip" aria-label="Automation status">
-            {flowMeta ? (
-              <>
-                <span
-                  className={`studio-live-pill${flowMeta.status === 'active' ? ' is-on' : ''}`}
-                >
-                  <span className="studio-live-dot" aria-hidden="true" />
-                  <span>{flowMeta.status === 'active' ? 'On' : flowMeta.status === 'draft' ? 'Draft' : 'Off'}</span>
-                </span>
-                {flowMeta.versionLabel && (
-                  <strong className="studio-version-label">{flowMeta.versionLabel}</strong>
-                )}
-                <span className="studio-muted">Recent runs</span>
+      <header className="studio-editor-bar nokey">
+        <div className="studio-editor-bar-start" aria-label="Automation status">
+          {!frame && <h1 className="studio-editor-title">{flow.title}</h1>}
+          {flowMeta && (
+            <span className={`studio-live-pill${flowMeta.status === 'active' ? ' is-on' : ''}`}>
+              <span className="studio-live-dot" aria-hidden="true" />
+              <span>{statusWord(flowMeta.status)}</span>
+            </span>
+          )}
+          {flowMeta?.versionLabel && <span className="studio-version-label">{flowMeta.versionLabel}</span>}
+          {editable
+            ? draftDirty && <span className="studio-unsaved">Unsaved changes</span>
+            : flowMeta && (
                 <span className="studio-run-counts">
-                  <span>
+                  <a href={runListHref(flow.slug)}>
                     {flowMeta.totalRuns}
                     {flowMeta.runsCapped ? '+' : ''} run{flowMeta.totalRuns === 1 && !flowMeta.runsCapped ? '' : 's'}
-                  </span>
-                  <span>{flowMeta.heldRuns} held</span>
-                  <span>{flowMeta.failedRuns} failed</span>
+                  </a>
+                  <a href={runListHref(flow.slug, 'waiting_approval')}>{flowMeta.heldRuns} held</a>
+                  <a href={runListHref(flow.slug, 'failed')}>{flowMeta.failedRuns} failed</a>
                 </span>
-              </>
-            ) : (
-              <span className="studio-code-tag mono">{flow.slug}</span>
-            )}
-            <button
-              type="button"
-              className="studio-button"
-              onClick={() => updateTab(tab === 'runs' ? 'editor' : 'runs')}
+              )}
+        </div>
+
+        <div className="studio-editor-bar-middle">
+          <div className="studio-segmented studio-view-tabs" role="tablist" aria-label="Workspace view">
+            {EDITOR_VIEWS.map(view => (
+              <button
+                key={view.id}
+                type="button"
+                role="tab"
+                className="studio-segment-btn"
+                aria-selected={tab === view.id}
+                onClick={() => updateTab(view.id)}
+              >
+                {view.label}
+              </button>
+            ))}
+          </div>
+          <label className="studio-view-menu">
+            <span className="studio-sr-only">View</span>
+            <select
+              className="studio-input"
+              aria-label="View"
+              value={tab}
+              onChange={event => updateTab(normalizeTab(event.target.value))}
             >
-              {tab === 'runs' ? 'Back to flow' : 'See runs'}
-            </button>
-          </div>
-        ) : (
-          <div className="studio-toolbar-title">
-            <h1>{flow.title}</h1>
-            <span className="studio-code-tag mono">{flow.slug}</span>
-          </div>
-        )}
+              {EDITOR_VIEWS.map(view => (
+                <option key={view.id} value={view.id}>
+                  {view.label}
+                </option>
+              ))}
+              {tab === 'gitops' && <option value="gitops">{editorViewLabel('gitops')}</option>}
+            </select>
+            <ChevronDown size={14} aria-hidden="true" />
+          </label>
+        </div>
 
-        <div className="studio-toolbar-controls">
-          {!frame && (
-            <div className="studio-segmented" role="group" aria-label="Workspace mode">
-              <button
-                type="button"
-                className="studio-segment-btn"
-                aria-pressed={mode === 'view'}
-                onClick={() => updateMode('view')}
-              >
-                View
-              </button>
-              <button
-                type="button"
-                className="studio-segment-btn"
-                aria-pressed={mode === 'edit'}
-                onClick={() => updateMode('edit')}
-              >
-                Edit
-              </button>
-            </div>
-          )}
-
+        <div className="studio-editor-bar-end">
           {editable && (
-            <div className="studio-toolbar-group" role="group" aria-label="Canvas tools">
+            <div className="studio-toolbar-group" role="group" aria-label="History">
               <button
                 type="button"
                 className="studio-icon-button"
@@ -1557,137 +1730,31 @@ export function FlowsStudioWorkspace({
               </button>
             </div>
           )}
-
-          {tab === 'editor' && (
-            <button
-              type="button"
-              className="studio-button"
-              aria-pressed={settingsOpen && !selectedNode && !selectedNote}
-              onClick={() => {
-                if (settingsOpen && !selectedNode && !selectedNote) {
-                  setSettingsOpen(false);
-                  return;
-                }
-                closePicker();
-                updateSelectedNode('');
-                setSettingsOpen(true);
-              }}
-            >
-              <Settings2 size={14} aria-hidden="true" />
-              <span>Flow settings</span>
+          <CheckButton report={checkReport} open={showCheck} onToggle={toggleCheck} />
+          <MoreMenu items={moreItems} />
+          {editable && (
+            <button type="button" className="studio-button" onClick={() => modeHandlerRef.current('view')}>
+              Done
             </button>
           )}
-
-          <button
-            type="button"
-            className={`studio-validation-pill${validation.errorCount > 0 ? ' is-error' : validation.warningCount > 0 ? ' is-warn' : ' is-ok'}`}
-            onClick={jumpToFirstFinding}
-          >
-            {validation.errorCount > 0 ? (
-              <AlertCircle size={14} aria-hidden="true" />
-            ) : validation.warningCount > 0 ? (
-              <AlertTriangle size={14} aria-hidden="true" />
-            ) : (
-              <CheckCircle2 size={14} aria-hidden="true" />
-            )}
-            <span className="mono">
-              {validation.errorCount > 0
-                ? `${validation.errorCount} error${validation.errorCount === 1 ? '' : 's'}`
-                : validation.warningCount > 0
-                  ? `${validation.warningCount} warning${validation.warningCount === 1 ? '' : 's'}`
-                  : 'Valid'}
-            </span>
-          </button>
-
-          <div className="studio-segmented" role="tablist" aria-label="Workspace view">
+          {!frame && <EditorActionButtons actions={editorActions} />}
+          {!frame && copilotAvailable && (
             <button
               type="button"
-              role="tab"
-              className="studio-segment-btn"
-              aria-selected={tab === 'editor'}
-              onClick={() => updateTab('editor')}
+              className="studio-button studio-copilot-button"
+              aria-pressed={copilotOpen}
+              onClick={() => {
+                if (!copilotOpen) {
+                  closePicker();
+                  setCheckOpen(false);
+                }
+                setCopilotOpen(open => !open);
+              }}
             >
-              Canvas
+              <Wand2 size={14} aria-hidden="true" />
+              <span>AI Copilot</span>
             </button>
-            <button
-              type="button"
-              role="tab"
-              className="studio-segment-btn"
-              aria-selected={tab === 'runs'}
-              onClick={() => updateTab('runs')}
-            >
-              Run trace
-            </button>
-            <button type="button" role="tab" className="studio-segment-btn" aria-selected={tab === 'gitops'} onClick={() => updateTab('gitops')}>GitOps</button>
-            <button
-              type="button"
-              role="tab"
-              className="studio-segment-btn"
-              aria-selected={tab === 'json'}
-              onClick={() => updateTab('json')}
-            >
-              JSON
-            </button>
-          </div>
-
-          <div className="studio-toolbar-group">
-            {canEditFlow && (
-              <button
-                type="button"
-                className="studio-button"
-                onClick={() => setImportModalOpen(true)}
-              >
-                <FileUp size={14} aria-hidden="true" />
-                <span>Import</span>
-              </button>
-            )}
-            {!frame && dataSource.draftWithCopilot && canEditFlow && (
-              <button
-                type="button"
-                className="studio-button"
-                aria-pressed={copilotOpen}
-                onClick={() => setCopilotOpen(open => !open)}
-              >
-                <Wand2 size={14} aria-hidden="true" />
-                <span>Copilot</span>
-              </button>
-            )}
-            {!frame && (
-              <button
-                type="button"
-                className="studio-button"
-                disabled={busyAction !== null}
-                onClick={() => void handleDryRun()}
-              >
-                <Play size={14} aria-hidden="true" />
-                <span>{busyAction === 'simulate' ? 'Running' : 'Dry run'}</span>
-              </button>
-            )}
-            {editable && (
-              <>
-                <button
-                  type="button"
-                  className="studio-button"
-                  disabled={busyAction !== null || hasPendingInspectorErrors}
-                  onClick={() => void handleSaveDraft()}
-                >
-                  <Save size={14} aria-hidden="true" />
-                  <span>{busyAction === 'save' ? 'Saving' : 'Save draft'}</span>
-                </button>
-                {canPublishFlow && (
-                  <button
-                    type="button"
-                    className="studio-button studio-primary"
-                    disabled={busyAction !== null || !validation.ok || hasPendingInspectorErrors}
-                    onClick={() => void handlePublish()}
-                  >
-                    <Upload size={14} aria-hidden="true" />
-                    <span>{busyAction === 'publish' ? 'Publishing' : 'Publish'}</span>
-                  </button>
-                )}
-              </>
-            )}
-          </div>
+          )}
         </div>
       </header>
 
@@ -1754,12 +1821,13 @@ export function FlowsStudioWorkspace({
               editable={editable}
               selectedNodeId={selectedNodeId}
               validation={validation}
-              steps={tab === 'runs' ? runSteps : dryRun ? (dryRun.steps ?? []).slice(0, revealCount) : []}
+              steps={tab === 'runs' ? runSteps : dryRun ? (dryRun.steps ?? []) : []}
               palette={palette}
               onChange={commitFlow}
               onSelect={handleCanvasSelect}
               onDropItem={addDropItem}
               onAddNext={tab === 'editor' ? (nodeId, port, splice, returnFocusKey) => openPicker({ source: { nodeId, port, ...splice }, ...(returnFocusKey ? { returnFocusKey } : {}) }) : undefined}
+              onAddStep={tab === 'editor' ? () => (pickerOpen && !pendingSource ? closePicker() : openPicker()) : undefined}
               onUndo={handleUndo}
               runStatus={tab === 'runs' ? undefined : dryRun?.status}
               runErrorSummary={tab === 'runs' ? undefined : dryRun?.errorSummary}
@@ -1776,92 +1844,7 @@ export function FlowsStudioWorkspace({
               onFocusNodeHandled={handleFocusNodeHandled}
               colorMode={hostColorMode}
               interactiveDelete={tab === 'editor'}
-              overlay={
-                tab === 'editor' ? (
-                  <div className="studio-stage-cta nokey">
-                    <button
-                      type="button"
-                      className="studio-button studio-primary studio-test-cta"
-                      disabled={busyAction !== null}
-                      aria-busy={busyAction === 'simulate'}
-                      onClick={() => void handleDryRun()}
-                    >
-                      {busyAction === 'simulate' ? (
-                        <LoaderCircle size={15} className="studio-spin" aria-hidden="true" />
-                      ) : (
-                        <Play size={15} aria-hidden="true" />
-                      )}
-                      <span>{busyAction === 'simulate' ? 'Testing workflow…' : 'Test workflow'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="studio-button studio-test-input-cta"
-                      disabled={busyAction !== null}
-                      onClick={() => setTriggerTesterOpen(true)}
-                    >
-                      <SlidersHorizontal size={14} aria-hidden="true" />
-                      <span>Test with custom input</span>
-                    </button>
-                  </div>
-                ) : undefined
-              }
             />
-            {tab === 'editor' && editable && (
-              <div className="studio-tool-rail nokey" role="toolbar" aria-label="Canvas tools" aria-orientation="vertical">
-                <button
-                  type="button"
-                  className="studio-rail-button"
-                  aria-label="Add node"
-                  title="Add node (Cmd+K)"
-                  aria-pressed={pickerOpen && !pendingSource}
-                  onClick={() => (pickerOpen ? closePicker() : openPicker())}
-                >
-                  <Plus size={16} aria-hidden="true" />
-                </button>
-                <button
-                  type="button"
-                  className="studio-rail-button"
-                  aria-label="Search nodes"
-                  title="Search nodes"
-                  onClick={() => openPicker()}
-                >
-                  <Search size={16} aria-hidden="true" />
-                </button>
-                <button
-                  type="button"
-                  className="studio-rail-button"
-                  aria-label="Add note"
-                  title="Add note"
-                  onClick={handleAddStickyNote}
-                >
-                  <StickyNote size={16} aria-hidden="true" />
-                </button>
-                <button
-                  type="button"
-                  className="studio-rail-button"
-                  aria-label="Tidy up"
-                  title="Tidy up"
-                  onClick={handleAutoLayout}
-                >
-                  <LayoutGrid size={16} aria-hidden="true" />
-                </button>
-                {copilotAvailable && (
-                  <button
-                    type="button"
-                    className="studio-rail-button"
-                    aria-label="AI Copilot"
-                    title="AI Copilot"
-                    aria-pressed={copilotOpen}
-                    onClick={() => {
-                      if (!copilotOpen) closePicker();
-                      setCopilotOpen(open => !open);
-                    }}
-                  >
-                    <Wand2 size={16} aria-hidden="true" />
-                  </button>
-                )}
-              </div>
-            )}
             {showPicker && (
               <NodePalette
                 items={pickerItems}
@@ -1871,18 +1854,6 @@ export function FlowsStudioWorkspace({
                 {...(pendingSourceLabel ? { insertAfterLabel: pendingSourceLabel } : {})}
                 excludeTriggers={pendingSource !== null}
               />
-            )}
-            {dryRun && tab === 'editor' && (
-              <div className="studio-dryrun-dock">
-                <DryRunDrawer
-                  run={dryRun}
-                  editable={editable}
-                  selectedIndex={selectedDryRunStepIndex}
-                  onSelect={handleDryRunStepSelect}
-                  onProgress={setRevealCount}
-                  onPinOutput={editable && dryRunMatchesDraft ? pinDryRunStepOutput : undefined}
-                />
-              </div>
             )}
             </>
           )}
@@ -1928,6 +1899,16 @@ export function FlowsStudioWorkspace({
             simulationDisabled={Boolean(busyAction)}
             onPinOutput={editable && historicalRunMatchesDraft ? pinHistoricalStepOutput : undefined}
             actionLedgerUrl={actionLedgerUrl}
+          />
+        ) : showCheck ? (
+          <CheckPanel
+            report={checkReport}
+            stepName={stepName}
+            onShowStep={showStepFromCheck}
+            onClose={() => setCheckOpen(false)}
+            focusFirstProblem={checkFocus.first}
+            focusToken={checkFocus.token}
+            hidden={showPicker}
           />
         ) : selectedNote ? (
           <aside className="studio-inspector studio-panel nokey" aria-label="Sticky note settings" hidden={showPicker}>
@@ -2018,19 +1999,35 @@ export function FlowsStudioWorkspace({
             testRunActive={dryRunMatchesDraft}
             testRunStale={isDryRunStale(Boolean(dryRun), dryRunMatchesDraft)}
             testRunStatus={dryRun?.status}
-            testRunId={dryRun?.id}
             testRunErrorSummary={dryRun?.errorSummary}
-            testBusy={busyAction === 'simulate'}
-            onTestWorkflow={() => void handleDryRun()}
-            onPinOutput={editable && dryRunMatchesDraft ? pinDryRunStepOutput : undefined}
+            tab={panelTab}
+            onTabChange={setPanelTab}
+            stepTitle={stepName(selectedNode.id)}
+            testResults={
+              <TestResultsPanel
+                run={dryRun}
+                stale={!dryRunMatchesDraft}
+                busy={busyAction === 'simulate'}
+                selectedNodeId={selectedNodeId}
+                selectedIndex={selectedDryRunStepIndex}
+                stepName={stepName}
+                onSelectStep={handleTestResultSelect}
+                testData={testData}
+                recentEvents={recentEvents}
+                onChooseTestData={setTestData}
+                onOpenCustomData={() => setTriggerTesterOpen(true)}
+                editable={editable}
+                pinnedData={flow.pinData}
+                onPinOutput={editable && dryRunMatchesDraft ? pinDryRunStepOutput : undefined}
+              />
+            }
           />
         ) : (
           <aside className="studio-inspector studio-panel nokey" aria-label="Flow settings" hidden={showPicker}>
             <div className="studio-panel-header">
               <h2>Flow settings</h2>
               <div className="studio-panel-header-end">
-                <span className="studio-count mono">{flow.nodes.length} nodes</span>
-                <button type="button" className="studio-icon-button" aria-label="Close flow settings" onClick={() => setSettingsOpen(false)}>
+                                <button type="button" className="studio-icon-button" aria-label="Close flow settings" onClick={() => setSettingsOpen(false)}>
                   <X size={15} aria-hidden="true" />
                 </button>
               </div>
@@ -2115,47 +2112,6 @@ export function FlowsStudioWorkspace({
               </label>
             </section>
 
-            <section className="studio-inspector-section">
-              <h3>Validation findings</h3>
-              {validation.findings.length === 0 ? (
-                <p className="studio-muted">All schema, graph, expression, and governance checks passed.</p>
-              ) : (
-                <ul className="studio-findings-list">
-                  {validation.findings.map((finding, index) => {
-                    const targetNodeId = [...validation.findingsByNode.entries()].find(([, list]) =>
-                      list.includes(finding),
-                    )?.[0];
-                    return (
-                      <li
-                        key={`${finding.rule}-${index}`}
-                        className={
-                          finding.severity === 'error' ? 'studio-finding-error' : 'studio-finding-warn'
-                        }
-                      >
-                        {finding.severity === 'error' ? (
-                          <AlertCircle size={14} aria-hidden="true" />
-                        ) : (
-                          <AlertTriangle size={14} aria-hidden="true" />
-                        )}
-                        <div>
-                          <strong className="mono">{finding.rule}</strong>
-                          <p>{finding.message}</p>
-                          {targetNodeId && (
-                            <button
-                              type="button"
-                              className="studio-link-btn"
-                              onClick={() => updateSelectedNode(targetNodeId)}
-                            >
-                              Inspect {targetNodeId}
-                            </button>
-                          )}
-                        </div>
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
-            </section>
           </aside>
         )}
         </>)}
@@ -2167,7 +2123,15 @@ export function FlowsStudioWorkspace({
         editable={editable}
         busy={busyAction === 'simulate'}
         onClose={() => setTriggerTesterOpen(false)}
-        onRunSimulation={payload => handleDryRun({ triggerPayload: payload })}
+        onRunSimulation={async payload => {
+          const outcome = await handleDryRun({ triggerPayload: payload });
+          if (outcome.ok) {
+            const next = rememberRecentEvent(recentEvents, payload, new Date());
+            setRecentEvents(next);
+            if (next[0]) setTestData(next[0]);
+          }
+          return outcome;
+        }}
         onPinFixture={
           editable ? payload => handleCommitPinData(flow.trigger.id, payload) : undefined
         }

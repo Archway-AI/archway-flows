@@ -645,12 +645,12 @@ describe('editor layout and canvas theme CSS', () => {
     expect(narrow).toMatch(/\.studio-workbench > \.studio-inspector\.is-floating \{[^}]*position: static;[^}]*max-height: 55%;/);
   });
 
-  it('anchors the Test workflow button inside the canvas so it rides above the dry-run dock', () => {
+  it('anchors the canvas controls inside the positioned canvas', () => {
     expect(css).toMatch(/\.studio-canvas \{[^}]*position: relative;/);
     const canvas = readFileSync(new URL('../../components/FlowCanvas.tsx', import.meta.url), 'utf8');
     expect(canvas).not.toContain('<Background');
     expect(canvas).toContain('resolveFitViewport(');
-    expect(canvas).toMatch(/<\/ReactFlow>\s*\{overlay\}\s*<\/div>/);
+    expect(canvas).toMatch(/<\/ReactFlow>\s*<CanvasControls[^>]*\/>\s*\{overlay\}\s*<\/div>/);
   });
 });
 
@@ -845,8 +845,9 @@ describe('round 3 review regressions', () => {
     expect(workspace).toContain('testRunActive={dryRunMatchesDraft}');
     expect(workspace).toContain('testRunStale={isDryRunStale(Boolean(dryRun), dryRunMatchesDraft)}');
     expect(workspace).toContain('onPinOutput={editable && dryRunMatchesDraft ? pinDryRunStepOutput : undefined}');
-    const inspector = readFileSync(new URL('../../components/NodeInspector.tsx', import.meta.url), 'utf8');
-    expect(inspector).toContain('Workflow changed since last test');
+    const results = readFileSync(new URL('../../components/TestResultsPanel.tsx', import.meta.url), 'utf8');
+    expect(results).toContain('Workflow changed since last test');
+    expect(workspace).toContain('stale={!dryRunMatchesDraft}');
   });
 
   it('never saves a new draft version when testing an unchanged workflow', () => {
@@ -970,12 +971,12 @@ describe('round 3 review regressions', () => {
     expect(placed.some(rect => switchRects.some(other => rectsOverlap(rect, other)))).toBe(false);
   });
 
-  it('docks the picker on narrow screens and resets the rail and Test CTA offsets', () => {
+  it('docks the picker on narrow screens and keeps no rail or bottom test buttons', () => {
     const css = readFileSync(new URL('../../studio.css', import.meta.url), 'utf8');
     const narrow = css.slice(css.indexOf('@media (max-width: 48rem)'));
     expect(narrow).toMatch(/\.studio-stage\.has-drawer > \.studio-picker \{[^}]*position: static;[^}]*width: 100%;[^}]*max-height: 60dvh;[^}]*box-shadow: none;/);
-    expect(narrow).toMatch(/\.studio-stage\.has-drawer \.studio-tool-rail \{\s*right: 1rem;/);
-    expect(narrow).toMatch(/\.studio-stage\.has-drawer \.studio-stage-cta \{\s*left: 50%;\s*transform: translateX\(-50%\);/);
+    expect(css).not.toContain('studio-tool-rail');
+    expect(css).not.toContain('studio-stage-cta');
   });
 
   it('follows the host color scheme when no Flows frame provides one', () => {
@@ -1142,10 +1143,9 @@ describe('round 4 review regressions', () => {
     expect(view.edgeOnPath({ source: 'prep', target: 'pause', port: 'out' })).toBe(true);
   });
 
-  it('offsets the tool rail past the overlaid inspector at tablet widths', () => {
-    const tablet = sliceBetween(css, '@media (min-width: 48.0625rem) and (max-width: 64rem) {', '@media (max-width: 48rem)');
-    expect(tablet).toMatch(/\.studio-workbench\.has-side-panel \{\s*--panel-width: [^;]+;/);
-    expect(tablet).toMatch(/\.studio-workbench\.has-side-panel \.studio-tool-rail \{\s*right: calc\(var\(--panel-width\) \+ 16px\);/);
+  it('floats one panel over the canvas instead of offsetting a tool rail at tablet widths', () => {
+    expect(css).not.toContain('--panel-width');
+    expect(css).toMatch(/@media \(min-width: 48\.0625rem\) \{\s*\.studio-workbench > \.studio-inspector,/);
     expect(workspace).toContain("studio-workbench${showSidePanel && !showPicker ? ' has-side-panel' : ''}");
   });
 
@@ -1166,9 +1166,8 @@ describe('round 4 review regressions', () => {
     const unsummarized = resolveTestResultsView({ steps: [], runStatus: 'failed', active: true, stale: false, step: undefined, isTrigger: true });
     expect(unsummarized.kind === 'failed-before-execution' && unsummarized.errorSummary).toBe('The test run failed before any step ran.');
     expect(resolveTestResultsView({ steps: [], runStatus: 'succeeded', active: true, stale: false, step: undefined, isTrigger: true }).kind).toBe('trigger-start');
-    const inspector = readFileSync(new URL('../../components/NodeInspector.tsx', import.meta.url), 'utf8');
-    expect(inspector).toContain("view.kind === 'failed-before-execution'");
-    expect(inspector).toContain('<span>{view.errorSummary}</span>');
+    const results = readFileSync(new URL('../../components/TestResultsPanel.tsx', import.meta.url), 'utf8');
+    expect(results).toContain('Test run failed before any step ran. {run.errorSummary}');
     expect(workspace).toContain('testRunStatus={dryRun?.status}');
     expect(workspace).toContain('testRunErrorSummary={dryRun?.errorSummary}');
   });
@@ -1185,10 +1184,11 @@ describe('round 4 review regressions', () => {
 describe('round 5 review regressions', () => {
   const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 
-  it('marks the picker, inspector and dry-run drawer as nokey so canvas Backspace and Delete stay out', () => {
+  it('marks the picker, inspector, Check panel and canvas controls as nokey so canvas Backspace and Delete stay out', () => {
     expect(read('../../components/NodePalette.tsx')).toContain('className="studio-picker nokey"');
     expect(read('../../components/NodeInspector.tsx')).toContain('className="studio-inspector studio-panel is-floating nokey"');
-    expect(read('../../components/DryRunDrawer.tsx')).toContain('className="studio-inspector-section nokey"');
+    expect(read('../../components/CheckPanel.tsx')).toContain('className="studio-inspector studio-panel studio-check-panel is-floating nokey"');
+    expect(read('../../components/FlowCanvas.tsx')).toContain('className="studio-canvas-controls nokey"');
   });
 
   it('refuses historical highlighting and pinning for runs whose steps were not recorded for this flow', () => {
@@ -1275,10 +1275,9 @@ describe('round 5 review regressions', () => {
     expect(pinFeedbackKey({ runKey: 'run-2', stepIndex: 2, nodeId: 'each_body' })).not.toBe(first);
     expect(pinFeedbackKey({ runKey: 'run-1', stepIndex: 2, nodeId: 'other' })).not.toBe(first);
     expect(pinFeedbackKey({ runKey: 'run-1', stepIndex: null, nodeId: 'each_body' })).toBe('run-1:latest:each_body');
-    const inspector = read('../../components/NodeInspector.tsx');
-    expect(inspector).toContain('const visiblePinState = pinState?.key === feedbackKey ? pinState : null;');
-    expect(inspector).toContain('feedbackKey={testFeedbackKey}');
-    expect(read('../../components/FlowsStudioWorkspace.tsx')).toContain('testRunId={dryRun?.id}');
+    const results = read('../../components/TestResultsPanel.tsx');
+    expect(results).toContain("const pinKey = `${run?.id ?? ''}:${activeIndex ?? ''}`;");
+    expect(results).toContain('const visiblePinState = pinState?.key === pinKey ? pinState : null;');
   });
 
   it('puts the trigger on path after a successful trigger-only test run', () => {
@@ -1365,8 +1364,8 @@ describe('Codex round 6 regressions', () => {
     for (const key of ['Enter', ' ', 'ArrowLeft', 'ArrowDown', 'Backspace', 'Delete']) expect(isCanvasKey(key)).toBe(true);
     for (const key of ['Tab', 'Escape', 'a']) expect(isCanvasKey(key)).toBe(false);
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
-    expect(workspace).toContain('<div className="studio-tool-rail nokey" role="toolbar"');
-    expect(workspace).toContain('<div className="studio-stage-cta nokey">');
+    expect(workspace).toContain('<header className="studio-editor-bar nokey">');
+    expect(read('../../components/FlowCanvas.tsx')).toContain('<div className="studio-canvas-controls nokey" role="toolbar"');
   });
 
   it('offers no contextual next step from a stop_and_error node unless its error strategy continues or routes', () => {
@@ -1422,11 +1421,11 @@ describe('Codex round 6 regressions', () => {
     expect(isEdgeOnPath(hold, { source: 'hold', target: 'end', port: 'timeout' })).toBe(false);
   });
 
-  it('keeps at least 240px of canvas on narrow screens and hides the dry-run dock while the picker is open', () => {
+  it('keeps at least 240px of canvas on narrow screens and has no dry-run dock under it', () => {
     const css = read('../../studio.css');
     const narrow = css.slice(css.indexOf('@media (max-width: 48rem)'));
     expect(narrow).toMatch(/\.studio-stage > \.studio-canvas \{\s*flex: 1 0 240px;\s*min-height: 240px;/);
-    expect(narrow).toMatch(/\.studio-stage\.has-drawer > \.studio-dryrun-dock \{\s*display: none;/);
+    expect(css).not.toContain('studio-dryrun-dock');
   });
 
   it('lets the nearest explicit ancestor theme win on a frameless canvas', () => {
@@ -1986,8 +1985,7 @@ describe('Codex round 9 regressions', () => {
     };
     expect(await notice(async () => { commitLocalPin({ flow, nodeId: '__proto__', payload: {}, ledger }); })).toBe('Reserved node ID');
 
-    expect(read('../../components/DryRunDrawer.tsx')).toMatch(/try \{\s*await onPinOutput\(detail\.nodeId, detail\.output\);\s*setPinNotice\(`Pinned output for \$\{detail\.nodeId\}\.`\);\s*\} catch \(reason\) \{\s*setPinNotice\(reason instanceof Error \? reason\.message/);
-    expect(read('../../components/NodeInspector.tsx')).toMatch(/try \{\s*await onPinOutput\(node\.id, step\.output\);\s*setPinState\(\{ key, status: 'saved', valueKey: pinValueKey\(step\.output\) \}\);\s*\} catch \(reason\) \{\s*setPinState\(\{\s*key,\s*status: 'error',/);
+    expect(read('../../components/TestResultsPanel.tsx')).toMatch(/try \{\s*await onPinOutput\(nodeId, output\);\s*setPinState\(\{ key: pinKey, status: 'saved', valueKey: pinValueKey\(output\) \}\);\s*\} catch \(reason\) \{\s*setPinState\(\{ key: pinKey, status: 'error', message: reason instanceof Error \? reason\.message/);
     expect(read('../../components/RunInspector.tsx')).toMatch(/try \{\s*await onPinOutput\(step\.nodeId, step\.output\);\s*setPinNotice\(`Pinned output for \$\{step\.nodeId\}\.`\);\s*\} catch \(reason\) \{\s*setError\(/);
     expect(read('../../components/PinDataPanel.tsx')).toMatch(/if \(onCommitPin\) \{\s*await onCommitPin\(node\.id, parsed\);/);
     expect(read('../../components/NodeInspector.tsx')).not.toMatch(/onCommitPin\([^)]*\)\.catch\(/);
@@ -2721,7 +2719,7 @@ describe('Codex round 11 regressions', () => {
     expect(source).toContain('onBlur={event => setCanvasFocused(isCanvasDeleteTarget(event.relatedTarget as Element | null, event.currentTarget))}');
     expect(source).toContain(`const NON_CANVAS_KEY_TARGET = '.nokey, .react-flow__controls, input, textarea, select, [contenteditable="true"], [contenteditable=""]';`);
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
-    expect(workspace).toContain('<header className="studio-toolbar nokey">');
+    expect(workspace).toContain('<header className="studio-editor-bar nokey">');
     expect(workspace).toContain("className={errorMessage ? 'studio-banner is-error nokey' : 'studio-banner nokey'}");
     expect(workspace.match(/<div className="studio-banner nokey" role="status">/g) ?? []).toHaveLength(2);
   });
@@ -3212,8 +3210,7 @@ describe('Codex round 12 regressions', () => {
     expect(isCanvasDeleteTarget(node, canvas)).toBe(true);
     expect(resolveDeleteKeyCode({ editable: true, interactiveDelete: true, canvasFocused: isCanvasDeleteTarget(zoomIn, canvas) })).toBeNull();
     const source = read('../../components/FlowCanvas.tsx');
-    expect(source).toContain('<Controls className="nokey" showInteractive={false} showFitView={false}>');
-    expect(source).toContain('className="react-flow__controls-fitview"');
+    expect(source).toContain('<div className="studio-canvas-controls nokey" role="toolbar" aria-label="Canvas controls">');
     expect(source).toContain("'.nokey, .react-flow__controls, ");
   });
 
@@ -3230,9 +3227,10 @@ describe('Codex round 12 regressions', () => {
     history = pushHistory(history, applyLocalPin(history.present, 'fetch', { status: 500 }));
     expect(pinConfirmationVisible(confirmation, currentKey(history.present))).toBe(false);
     expect(pinConfirmationVisible({ status: 'saving' }, currentKey(history.present))).toBe(false);
-    const inspector = read('../../components/NodeInspector.tsx');
-    expect(inspector).toContain('{pinConfirmationVisible(visiblePinState, pinnedValueKey) && <span className="studio-muted">Pinned as test data.</span>}');
-    expect(inspector).toContain('pinnedValueKey={flow.pinData && Object.hasOwn(flow.pinData, node.id) ? pinValueKey(flow.pinData[node.id]) : null}');
+    const results = read('../../components/TestResultsPanel.tsx');
+    expect(results).toContain('{pinConfirmationVisible(visiblePinState, pinnedValueKey(step.nodeId)) && (');
+    expect(results).toContain('pinnedData && Object.hasOwn(pinnedData, nodeId) ? pinValueKey(pinnedData[nodeId]) : null');
+    expect(read('../../components/FlowsStudioWorkspace.tsx')).toContain('pinnedData={flow.pinData}');
   });
 
   it('wraps a long name inside its row in the list of automations', () => {
@@ -3273,7 +3271,7 @@ describe('Codex round 12 regressions', () => {
     expect(updateTabBody).toContain('setSettingsOpen(false);');
     const addBody = workspace.slice(workspace.indexOf('function addPaletteItem('), workspace.indexOf('function addDropItem('));
     expect(addBody).toContain('setSettingsOpen(false);');
-    const jumpBody = workspace.slice(workspace.indexOf('function jumpToFirstFinding('), workspace.indexOf('async function handleSaveDraft('));
-    expect(jumpBody.indexOf('setSettingsOpen(false);')).toBeGreaterThan(-1);
+    const checkBody = workspace.slice(workspace.indexOf('function openCheck('), workspace.indexOf('function toggleCheck('));
+    expect(checkBody.indexOf('setSettingsOpen(false);')).toBeGreaterThan(-1);
   });
 });
