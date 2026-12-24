@@ -48,6 +48,10 @@ if (!/^[A-Za-z0-9_.:-]{1,64}$/.test(provenanceSigningKeyId)) {
 }
 const agentHandoffHmacSecret = process.env.ARCHWAY_FLOWS_HANDOFF_HMAC_SECRET || undefined;
 const agentHandoffKeyId = process.env.ARCHWAY_FLOWS_HANDOFF_KEY_ID?.trim() || 'default';
+const shopifyBridgeSecret = process.env.ARCHWAY_FLOWS_SHOPIFY_BRIDGE_SECRET || undefined;
+if (shopifyBridgeSecret !== undefined && Buffer.byteLength(shopifyBridgeSecret, 'utf8') < 32) {
+  throw new Error('ARCHWAY_FLOWS_SHOPIFY_BRIDGE_SECRET must be at least 32 bytes');
+}
 if (agentHandoffHmacSecret !== undefined && Buffer.byteLength(agentHandoffHmacSecret, 'utf8') < 32) {
   throw new Error('ARCHWAY_FLOWS_HANDOFF_HMAC_SECRET must be at least 32 bytes');
 }
@@ -153,6 +157,7 @@ const app = createApp({
   ...(humanInputTokenSecret ? { humanInputTokenSecret } : {}),
   ...(provenanceSigningSecret ? { provenanceSigningKey: { keyId: provenanceSigningKeyId, secret: provenanceSigningSecret } } : {}),
   ...(agentHandoffHmacSecret ? { agentHandoffHmacSecret, agentHandoffKeyId } : {}),
+  ...(shopifyBridgeSecret ? { shopifyBridgeSecret } : {}),
   shutdownSignal: shutdownController.signal,
   onReady: (controls) => { drainCallbacks = controls.drainCallbacks; },
   onCallbackError: (error, context) => {

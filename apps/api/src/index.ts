@@ -28,6 +28,10 @@ import {
   deriveFlowToolAnnotations,
   exportTop25ConnectTools,
   flowToMcpToolDescriptor,
+  getShopifyRecipe,
+  SHOPIFY_RECIPE_CATALOG,
+  SHOPIFY_RECIPE_SLUG_RE,
+  verifyShopifyFlowsBridgeSignature,
   generateSchemaLockedFlowDraft,
   handleAgentMcpJsonRpc,
   handleControlPlaneMcpJsonRpc,
@@ -320,6 +324,8 @@ export interface ApiDependencies {
   readonly provenanceSigningKey?: ProvenanceSigningKey;
   readonly agentHandoffHmacSecret?: string;
   readonly agentHandoffKeyId?: string;
+  readonly shopifyBridgeSecret?: string;
+  readonly shopifyOrgResolver?: (shop: { shopDomain: string; shopId: string }) => string | null | Promise<string | null>;
   readonly humanInputTokenSecret?: string;
   readonly workflowStarter: WorkflowStarter;
   readonly validator?: FlowValidatorPort;
@@ -395,6 +401,18 @@ const AGENT_HANDOFF_REQUEST_KEYS = new Set([
   'targetFlowSlug', 'senderAgent', 'responderAgent', 'correlationId', 'input',
   'expectedOutputSchema', 'replyChannel', 'ttlSeconds', 'idempotencyKey',
 ]);
+const SHOPIFY_RECIPE_INSTALL_MAX_BODY_BYTES = 64 * 1024;
+const SHOPIFY_RECIPES_PATH = '/v1/recipes/shopify';
+const SHOPIFY_RECIPE_INSTALL_PATH_RE = /^\/v1\/recipes\/shopify\/[^/]+\/install$/;
+const SHOPIFY_BRIDGE_NONCE_SCOPE = 'shopify_bridge_nonce';
+const SHOPIFY_BRIDGE_NONCE_TTL_SEC = 605;
+const SHOPIFY_RECIPE_INSTALL_KEYS = new Set(['shopDomain', 'shopId', 'enabledModules', 'connectProfileSlug', 'idempotencyKey']);
+const SHOPIFY_MODULE_RE = /^[a-z0-9_-]{1,64}$/;
+const SHOPIFY_IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9:._-]{1,256}$/;
+const SHOPIFY_CONNECT_PROFILE_RE = /^[a-z][a-z0-9_-]{1,62}$/;
+const isShopifyRecipeRequest = (method: string, path: string): boolean =>
+  (method === 'GET' && path === SHOPIFY_RECIPES_PATH) ||
+  (method === 'POST' && SHOPIFY_RECIPE_INSTALL_PATH_RE.test(path));
 const POLL_SCHEDULE_PREFIX = 'poll.';
 const LEGACY_POLL_ACTION_VERSION = 1;
 const POLL_ACTION_VERSION = 2;
@@ -1646,11 +1664,11 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   const defaultPreAuthLimiter = new TenantRateLimiter({ capacity: 120, refillPerSec: 2 });
   const defaultControlPlaneLimiter = new TenantRateLimiter({ capacity: 60, refillPerSec: 1 });
   const activeSyncIngressByOrg = new Map<string, number>();
-  const rateLimit = (routeClass: 'connections' | 'trigger' | 'webhook' | 'form' | 'chat' | 'human_input' | 'preauth' | 'ledger' | 'mcp' | 'stream' | 'copilot' | 'connect_discovery_ui' | 'connect_discovery_val' | 'blobs' | 'test_step', key: string): Response | null => {
+  const rateLimit = (routeClass: 'connections' | 'trigger' | 'webhook' | 'form' | 'chat' | 'human_input' | 'preauth' | 'ledger' | 'mcp' | 'stream' | 'copilot' | 'connect_discovery_ui' | 'connect_discovery_val' | 'blobs' | 'test_step' | 'recipes', key: string): Response | null => {
     const limiter =
       routeClass === 'preauth'
         ? (deps.ingressRateLimiter ?? defaultPreAuthLimiter)
-        : routeClass === 'trigger'
+        : routeClass === 'trigger' || routeClass === 'recipes'
           ? (deps.controlPlaneRateLimiter ?? defaultControlPlaneLimiter)
           : deps.ingressRateLimiter ??
           (routeClass === 'copilot'
@@ -2798,6 +2816,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   const blobLimit = limited(7 * 1024 * 1024);
   const v1Limit = limited(4 * 1024 * 1024);
   const agentHandoffBodyLimit = limited(AGENT_HANDOFF_MAX_BODY_BYTES);
+  const recipeInstallBodyLimit = limited(SHOPIFY_RECIPE_INSTALL_MAX_BODY_BYTES);
   const blobStore: BlobStorePort | null = deps.blobStore ?? null;
   app.use('/v1/ingress/*', ingressLimit);
   app.use('/v1/copilot/*', copilotLimit);
@@ -2810,7 +2829,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       ? next()
       : c.req.path === '/v1/agent-handoffs'
         ? agentHandoffBodyLimit(c, next)
-        : v1Limit(c, next),
+        : SHOPIFY_RECIPE_INSTALL_PATH_RE.test(c.req.path)
+          ? recipeInstallBodyLimit(c, next)
+          : v1Limit(c, next),
   );
   app.get('/healthz', (c) => c.json({ ok: true, status: 'ok' }));
   app.get('/readyz', async (c) => {
@@ -2840,9 +2861,14 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       },
     }),
   );
+  const preAuthClientKey = (c: import('hono').Context<{ Variables: Variables }>) => {
+    const rawIp = (c.req.header('cf-connecting-ip') ?? c.req.header('x-real-ip') ?? c.req.header('x-forwarded-for')?.split(',')[0])?.trim();
+    return rawIp && rawIp.length <= 64 ? rawIp : 'global';
+  };
   app.get('/v1/openapi.json', (c) => discoveryJson(buildFlowsOpenApiSpec(discoveryOrigin(c))));
   app.use('/v1/*', async (c, next) => {
     if (c.req.path.startsWith('/v1/ingress/')) return next();
+    if (isShopifyRecipeRequest(c.req.method, c.req.path) && c.req.header('x-archway-signature') !== undefined) return next();
     const token = bearer(c.req.header('authorization'));
     const identity = token ? await deps.authResolver(token) : null;
     if (identity && !('orgId' in identity)) return c.json({ ok: false, error: identity.error }, identity.status);
@@ -2858,6 +2884,190 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   });
   app.get('/v1/extensions', c => c.json({ ok: true, extensions: extensionRegistry.listManifests(), palette: extensionRegistry.exportPaletteMetadata() }));
   app.get('/v1/webhook-providers', c => c.json({ ok: true, providers: WEBHOOK_PROVIDERS }));
+  type RecipeCaller =
+    | { readonly kind: 'bearer'; readonly orgId: string; readonly actorId: string; readonly actorRole: string }
+    | { readonly kind: 'bridge'; readonly orgId: string; readonly actorId: string; readonly actorRole: string; readonly shopDomain: string; readonly rawShopId: string };
+  type RecipeInstallOutcome = { readonly status: 'installed' | 'already_installed'; readonly versionId: string | null };
+  const recipeNowSec = () => (deps.nowSec ? deps.nowSec() : Math.floor(Date.now() / 1000));
+  const authenticateRecipeCaller = async (
+    c: import('hono').Context<{ Variables: Variables }>,
+    method: 'GET' | 'POST',
+    rawBody: Uint8Array,
+  ): Promise<RecipeCaller | Response> => {
+    const signature = c.req.header('x-archway-signature');
+    if (signature === undefined) {
+      const identity = c.get('identity');
+      if (method === 'POST' && !canAuthor(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
+      const throttled = rateLimit('recipes', identity.orgId);
+      if (throttled) return throttled;
+      return { kind: 'bearer', orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'unknown' };
+    }
+    if (!deps.shopifyBridgeSecret) return c.json({ ok: false, error: 'shopify_bridge_unconfigured' }, 503);
+    const nonce = c.req.header('x-archway-nonce') ?? '';
+    const rawShopId = c.req.header('x-archway-shop-id') ?? '';
+    const verified = verifyShopifyFlowsBridgeSignature({
+      secret: deps.shopifyBridgeSecret,
+      method,
+      pathname: c.req.path,
+      shopDomain: c.req.header('x-archway-shop') ?? '',
+      shopId: rawShopId,
+      timestamp: c.req.header('x-archway-timestamp') ?? '',
+      nonce,
+      rawBody,
+      signature,
+      nowSec: recipeNowSec(),
+    });
+    if (!verified.ok) {
+      const invalidThrottled = rateLimit('preauth', `shopify_recipes_invalid:${preAuthClientKey(c)}`);
+      if (invalidThrottled) return invalidThrottled;
+      return unauthorized();
+    }
+    const orgId = deps.shopifyOrgResolver
+      ? await deps.shopifyOrgResolver({ shopDomain: verified.shopDomain, shopId: verified.shopId })
+      : `org_shopify_${sha256Hex(verified.shopId).slice(0, 16)}`;
+    if (typeof orgId !== 'string' || !isTenantOrgId(orgId)) return c.json({ ok: false, error: 'shop_not_linked' }, 403);
+    const throttled = rateLimit('recipes', orgId);
+    if (throttled) return throttled;
+    const nowSec = recipeNowSec();
+    const fresh = await withOrgTx(deps.pool, orgId, client => client.query(
+      `INSERT INTO fl_dedupe_keys (org_id,scope,dedupe_key,metadata_json,created_at,expires_at)
+       VALUES ($1,$2,$3,$4,to_timestamp($5::double precision),to_timestamp($5::double precision + $6::double precision))
+       ON CONFLICT (org_id,scope,dedupe_key) DO UPDATE
+         SET metadata_json=EXCLUDED.metadata_json,created_at=EXCLUDED.created_at,expires_at=EXCLUDED.expires_at
+         WHERE fl_dedupe_keys.expires_at IS NOT NULL AND fl_dedupe_keys.expires_at < to_timestamp($5::double precision)
+       RETURNING dedupe_key`,
+      [orgId, SHOPIFY_BRIDGE_NONCE_SCOPE, `${verified.shopId}:${nonce}`, JSON.stringify({ shop_domain: verified.shopDomain, method, pathname: c.req.path }), nowSec, SHOPIFY_BRIDGE_NONCE_TTL_SEC],
+    ));
+    if (fresh.rows.length === 0) return c.json({ ok: false, error: 'replayed_nonce' }, 401);
+    return { kind: 'bridge', orgId, actorId: `shopify:${verified.shopDomain}`, actorRole: 'shopify_bridge', shopDomain: verified.shopDomain, rawShopId };
+  };
+  app.get(SHOPIFY_RECIPES_PATH, async (c) => {
+    const caller = await authenticateRecipeCaller(c, 'GET', new Uint8Array());
+    if (caller instanceof Response) return caller;
+    const installed = await withOrgTx(deps.pool, caller.orgId, client => client.query<{ slug: string; status: string }>(
+      'SELECT slug, status FROM fl_flows WHERE org_id = $1 AND slug = ANY($2::text[])',
+      [caller.orgId, SHOPIFY_RECIPE_CATALOG.map(recipe => recipe.slug)],
+    ), { readOnly: true });
+    const bySlug = new Map(installed.rows.map(row => [row.slug, row]));
+    const recipes = SHOPIFY_RECIPE_CATALOG.map(recipe => {
+      const existing = bySlug.get(recipe.slug);
+      return {
+        slug: recipe.slug,
+        title: recipe.title,
+        summary: recipe.summary,
+        category: recipe.category,
+        triggerLabel: recipe.triggerLabel,
+        estimatedMinutesSaved: recipe.estimatedMinutesSaved,
+        requiredModules: [...recipe.requiredModules],
+        installed: existing !== undefined,
+        ...(existing ? { installedFlowSlug: existing.slug, installedStatus: existing.status, studioPath: `/flows/${existing.slug}` } : {}),
+      };
+    });
+    return c.json({ ok: true, recipes }, 200, { 'Cache-Control': 'private, no-store' });
+  });
+  app.post(`${SHOPIFY_RECIPES_PATH}/:slug/install`, async (c) => {
+    const rawBody = new Uint8Array(await c.req.arrayBuffer());
+    const caller = await authenticateRecipeCaller(c, 'POST', rawBody);
+    if (caller instanceof Response) return caller;
+    const slug = c.req.param('slug');
+    const recipe = SHOPIFY_RECIPE_SLUG_RE.test(slug) ? getShopifyRecipe(slug) : undefined;
+    if (!recipe) return c.json({ ok: false, error: 'recipe_not_found' }, 404);
+    let body: unknown;
+    try {
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(rawBody);
+      body = text.trim() ? JSON.parse(text) : {};
+    } catch {
+      return c.json({ ok: false, error: 'invalid_json' }, 400);
+    }
+    if (!object(body) || Object.keys(body).some(key => !SHOPIFY_RECIPE_INSTALL_KEYS.has(key))) {
+      return c.json({ ok: false, error: 'invalid_install_request' }, 400);
+    }
+    if (caller.kind === 'bridge' && (body.shopDomain !== caller.shopDomain || body.shopId !== caller.rawShopId)) {
+      return c.json({ ok: false, error: 'shop_mismatch' }, 400);
+    }
+    for (const key of ['shopDomain', 'shopId'] as const) {
+      if (body[key] !== undefined && (typeof body[key] !== 'string' || body[key].length > 255)) return c.json({ ok: false, error: 'invalid_install_request' }, 400);
+    }
+    const profile = body.connectProfileSlug;
+    if (profile !== undefined && (typeof profile !== 'string' || !SHOPIFY_CONNECT_PROFILE_RE.test(profile))) {
+      return c.json({ ok: false, error: 'invalid_connect_profile' }, 400);
+    }
+    const idempotencyKey = body.idempotencyKey;
+    if (idempotencyKey !== undefined && (typeof idempotencyKey !== 'string' || !SHOPIFY_IDEMPOTENCY_KEY_RE.test(idempotencyKey))) {
+      return c.json({ ok: false, error: 'invalid_idempotency_key' }, 400);
+    }
+    const enabled = body.enabledModules;
+    if (caller.kind === 'bridge' && enabled === undefined) {
+      return c.json({ ok: false, error: 'invalid_enabled_modules' }, 400);
+    }
+    if (enabled !== undefined) {
+      if (!Array.isArray(enabled) || enabled.length > 20 || !enabled.every(module => typeof module === 'string' && SHOPIFY_MODULE_RE.test(module))) {
+        return c.json({ ok: false, error: 'invalid_enabled_modules' }, 400);
+      }
+      const missingModules = recipe.requiredModules.filter(module => !enabled.includes(module));
+      if (missingModules.length > 0) return c.json({ ok: false, error: 'missing_required_modules', missingModules }, 422);
+    }
+    const definition = recipe.buildDefinition(typeof profile === 'string' ? { connectProfileSlug: profile } : undefined);
+    const validation = validateFlowDefinition(definition, { strict: true });
+    if (!validation.ok) return c.json({ ok: false, error: 'recipe_invalid', findings: validation.findings }, 422);
+    const readInstalled = async (client: PoolClient) => (await client.query<{ version_id: string | null }>(
+      `SELECT (SELECT v.id FROM fl_flow_versions v WHERE v.org_id = f.org_id AND v.flow_id = f.id ORDER BY v.version_num DESC LIMIT 1) AS version_id
+       FROM fl_flows f WHERE f.org_id = $1 AND f.slug = $2`,
+      [caller.orgId, slug],
+    )).rows[0];
+    const outcome: RecipeInstallOutcome = await withOrgTx(deps.pool, caller.orgId, async (client): Promise<RecipeInstallOutcome> => {
+      const existing = await readInstalled(client);
+      if (existing) return { status: 'already_installed', versionId: existing.version_id };
+      const flowId = randomUUID();
+      const created = await client.query(
+        `INSERT INTO fl_flows (id, org_id, slug, title, description, status) VALUES ($1,$2,$3,$4,$5,'draft') ON CONFLICT (org_id, slug) DO NOTHING RETURNING id`,
+        [flowId, caller.orgId, slug, definition.title, definition.description ?? null],
+      );
+      if (created.rows.length === 0) return { status: 'already_installed', versionId: (await readInstalled(client))?.version_id ?? null };
+      const versionId = randomUUID();
+      const contentSha256 = sha256Hex(canonicalizeJson(definition));
+      await client.query(
+        `INSERT INTO fl_flow_versions (id,org_id,flow_id,version_num,definition_json,content_sha256,schema_pins_json,published_by) VALUES ($1,$2,$3,1,$4,$5,'{}',$6)`,
+        [versionId, caller.orgId, flowId, JSON.stringify(definition), contentSha256, caller.actorId],
+      );
+      await recordAuditEvent(client, {
+        orgId: caller.orgId,
+        actorId: caller.actorId,
+        actorRole: caller.actorRole,
+        action: 'flow.recipe_installed',
+        resourceType: 'flow',
+        resourceId: slug,
+        summary: `Installed Shopify recipe ${slug}`,
+        metadata: {
+          flow_id: flowId,
+          flow_version_id: versionId,
+          recipe_slug: slug,
+          content_sha256: contentSha256,
+          via: caller.kind === 'bridge' ? 'shopify_bridge' : 'bearer',
+          ...(caller.kind === 'bridge' ? { shop_domain: caller.shopDomain } : {}),
+          ...(typeof idempotencyKey === 'string' ? { idempotency_key: idempotencyKey } : {}),
+        },
+      });
+      return { status: 'installed', versionId };
+    }).catch(async (error: unknown): Promise<RecipeInstallOutcome> => {
+      if (!object(error) || error.code !== '23505') throw error;
+      const raced = await withOrgTx(deps.pool, caller.orgId, readInstalled, { readOnly: true });
+      if (!raced) throw error;
+      return { status: 'already_installed', versionId: raced.version_id };
+    });
+    return c.json(
+      {
+        ok: true,
+        status: outcome.status,
+        recipeSlug: slug,
+        flowSlug: slug,
+        ...(outcome.versionId !== null ? { versionId: outcome.versionId } : {}),
+        studioPath: `/flows/${slug}`,
+      },
+      outcome.status === 'installed' ? 201 : 200,
+      { 'Cache-Control': 'private, no-store' },
+    );
+  });
   app.post('/v1/blobs', async (c) => {
     const identity = c.get('identity');
     if (!canAuthor(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
@@ -8997,11 +9207,6 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (result.kind === 'quota_exceeded') return quotaExceededResponse(result.error, { extra: { flow_slug: flowSlug, cursor: result.cursor, revision: result.revision, started: result.started, duplicates: result.duplicates } });
     return c.json({ ok: true, flow_slug: flowSlug, cursor: result.cursor, revision: result.revision, started: result.started, duplicates: result.duplicates }, 202);
   });
-
-  const preAuthClientKey = (c: import('hono').Context<{ Variables: Variables }>) => {
-    const rawIp = (c.req.header('cf-connecting-ip') ?? c.req.header('x-real-ip') ?? c.req.header('x-forwarded-for')?.split(',')[0])?.trim();
-    return rawIp && rawIp.length <= 64 ? rawIp : 'global';
-  };
 
   const handleFormOrChatIngress = (kind: 'form' | 'chat') => async (c: import('hono').Context<{ Variables: Variables }>) => {
     const preLimited = rateLimit('preauth', `${kind}:${preAuthClientKey(c)}`);

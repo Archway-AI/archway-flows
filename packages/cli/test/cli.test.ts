@@ -212,6 +212,144 @@ test('import-n8n converts an n8n workflow file into a validated Archway Flow JSO
   assert.equal(written.tenant.connectProfileSlug, 'billing');
 });
 
+const shopifyFlowExport = {
+  name: 'Tag high value orders',
+  steps: [
+    { id: 'start', type: 'TRIGGER', trigger: 'shopify/orders/create' },
+    { id: 'tag_order', type: 'ACTION', action: 'add_order_tags', properties: { orderId: '{{order.id}}', tags: 'high-value' } },
+    { id: 'notify', type: 'ACTION', action: 'send_slack_message', properties: { channel: 'ops', message: 'Order {{order.name}} tagged' } },
+  ],
+};
+
+test('import-shopify-flow writes a validated, hash-pinned definition with --out and prints it with --json', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'flows-cli-shopify-'));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const inputPath = join(dir, 'tag.shopify-flow.json');
+  await writeFile(inputPath, JSON.stringify(shopifyFlowExport));
+  const outPath = join(dir, 'tag.flow.json');
+
+  const written = capture();
+  assert.equal(await runCli(['import-shopify-flow', inputPath, '--out', outPath, '--slug', 'tag-high-value', '--profile', 'store-primary', '--timezone', 'America/New_York'], written.io), 0);
+  assert.equal(written.err(), '');
+  assert.match(written.out(), /^Imported Shopify Flow "Tag high value orders" as tag-high-value\n/);
+  assert.match(written.out(), new RegExp(`Wrote ${outPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\n$`));
+  const definition = JSON.parse(await readFile(outPath, 'utf8')) as {
+    slug: string; tenant: { connectProfileSlug: string }; trigger: { type: string; provider: string; topic: string };
+    nodes: Array<{ id: string; type: string; tool?: string; schemaHash?: string }>;
+  };
+  assert.equal(definition.slug, 'tag-high-value');
+  assert.equal(definition.tenant.connectProfileSlug, 'store-primary');
+  assert.deepEqual([definition.trigger.type, definition.trigger.provider, definition.trigger.topic], ['webhook', 'shopify', 'orders/create']);
+  const tagNode = definition.nodes.find(node => node.id === 'tag_order');
+  assert.equal(tagNode?.type, 'connect_tool');
+  assert.equal(tagNode?.tool, 'shopify_add_order_tag');
+  assert.match(tagNode?.schemaHash ?? '', /^sha256:[0-9a-f]{64}$/);
+  const validated = capture();
+  assert.equal(await runCli(['validate', outPath], validated.io), 0);
+
+  const asJson = capture();
+  assert.equal(await runCli(['import-shopify-flow', inputPath, '--json'], asJson.io), 0);
+  const payload = JSON.parse(asJson.out()) as { ok: boolean; slug: string; out?: string; definition: { slug: string }; report: { mappedNodes: number; validation: { ok: boolean } } };
+  assert.equal(payload.ok, true);
+  assert.equal(payload.slug, 'tag-high-value-orders');
+  assert.equal(payload.out, undefined);
+  assert.equal(payload.definition.slug, 'tag-high-value-orders');
+  assert.equal(payload.report.validation.ok, true);
+  assert.ok(payload.report.mappedNodes >= 2);
+
+  const jsonOut = join(dir, 'json-out.flow.json');
+  const both = capture();
+  assert.equal(await runCli(['import-shopify-flow', inputPath, '--json', '--out', jsonOut], both.io), 0);
+  const bothPayload = JSON.parse(both.out()) as { ok: boolean; out: string; definition?: unknown };
+  assert.equal(bothPayload.out, jsonOut);
+  assert.equal(bothPayload.definition, undefined);
+  assert.equal(JSON.parse(await readFile(jsonOut, 'utf8')).slug, 'tag-high-value-orders');
+
+  const noOverwrite = capture();
+  assert.equal(await runCli(['import-shopify-flow', inputPath, '--out', jsonOut], noOverwrite.io), 1);
+  assert.match(JSON.parse(noOverwrite.err()).error, /EEXIST/);
+});
+
+test('import-shopify-flow fails closed without writing --out and rejects unsupported flags', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'flows-cli-shopify-bad-'));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const badPath = join(dir, 'bad-schedule.json');
+  await writeFile(badPath, JSON.stringify({ name: 'Bad schedule', trigger: { type: 'scheduled' }, steps: [{ id: 'n', type: 'ACTION', action: 'send_slack_message', properties: { channel: 'ops', message: 'x' } }] }));
+  const outPath = join(dir, 'never.flow.json');
+
+  const failed = capture();
+  assert.equal(await runCli(['import-shopify-flow', badPath, '--out', outPath], failed.io), 1);
+  assert.equal(failed.out(), '');
+  assert.match(failed.err(), /^Failed to import Shopify Flow "Bad schedule"/);
+  assert.match(failed.err(), /SHOPIFY_SCHEDULE_UNSUPPORTED/);
+  assert.match(failed.err(), /Nothing written\n$/);
+  await assert.rejects(readFile(outPath, 'utf8'), /ENOENT/);
+
+  const failedJson = capture();
+  assert.equal(await runCli(['import-shopify-flow', badPath, '--out', outPath, '--json'], failedJson.io), 1);
+  const payload = JSON.parse(failedJson.out()) as { ok: boolean; out?: string; definition?: unknown; report: { warnings: Array<{ code: string }> } };
+  assert.equal(payload.ok, false);
+  assert.equal(payload.out, undefined);
+  assert.equal(payload.definition, undefined);
+  assert.ok(payload.report.warnings.some(w => w.code === 'SHOPIFY_SCHEDULE_UNSUPPORTED'));
+  await assert.rejects(readFile(outPath, 'utf8'), /ENOENT/);
+
+  const inputPath = join(dir, 'ok.json');
+  await writeFile(inputPath, JSON.stringify(shopifyFlowExport));
+  const notJson = join(dir, 'not.json');
+  await writeFile(notJson, '{not json');
+  const empty = join(dir, 'empty.json');
+  await writeFile(empty, JSON.stringify({ name: 'Empty' }));
+  const oversized = join(dir, 'oversized.json');
+  await writeFile(oversized, `${' '.repeat(2 * 1024 * 1024 + 16)}{}`);
+  const secretToken = `${'sk_live'}_${'0123456789abcdef0123456789abcdef'}`;
+  const secretFlowPath = join(dir, 'secret-flow.json');
+  await writeFile(secretFlowPath, JSON.stringify({
+    name: `Leaky ${secretToken}`,
+    trigger: { type: 'order_created' },
+    steps: [{ id: 'notify', type: 'ACTION', action: 'send_slack_message', properties: { channel: 'ops', message: `Alert ${secretToken}` } }],
+  }));
+  const secretOut = join(dir, 'secret-out.flow.json');
+  const secretJson = capture();
+  assert.equal(await runCli(['import-shopify-flow', secretFlowPath, '--out', secretOut, '--json'], secretJson.io), 1);
+  assert.equal(secretJson.out().includes(secretToken), false);
+  assert.equal(secretJson.err().includes(secretToken), false);
+  assert.equal(JSON.parse(secretJson.out()).error, 'raw_secrets_forbidden');
+  const secretText = capture();
+  assert.equal(await runCli(['import-shopify-flow', secretFlowPath, '--out', secretOut], secretText.io), 1);
+  assert.equal(secretText.out().includes(secretToken), false);
+  assert.equal(secretText.err().includes(secretToken), false);
+  await assert.rejects(readFile(secretOut, 'utf8'), /ENOENT/);
+  const failures: Array<[string[], RegExp]> = [
+    [['import-shopify-flow'], /requires a Shopify Flow export file path/],
+    [['import-shopify-flow', inputPath, '--slug', 'Bad Slug'], /--slug must match/],
+    [['import-shopify-flow', inputPath, '--profile', 'Bad Profile'], /--profile must match/],
+    [['import-shopify-flow', inputPath, '--timezone', 'Mars/Olympus_Mons'], /--timezone must be a valid IANA time zone/],
+    [['import-shopify-flow', inputPath, '--timezone', '../etc'], /--timezone must be a valid IANA time zone/],
+    [['import-shopify-flow', inputPath, '--api', 'https://flows.example'], /--api is not supported by import-shopify-flow/],
+    [['import-shopify-flow', inputPath, '--token', 'tok'], /--token is not supported by import-shopify-flow/],
+    [['import-shopify-flow', inputPath, '--stdout'], /--stdout is not supported by import-shopify-flow/],
+    [['import-shopify-flow', inputPath, '--live'], /--live is not supported by import-shopify-flow/],
+    [['import-shopify-flow', inputPath, '--prefix', 'acme'], /--prefix, --auth and --max-tools are only supported by import-openapi/],
+    [['import-shopify-flow', inputPath, '--allow-unsigned'], /only supported by verify-bundle/],
+    [['import-shopify-flow', inputPath, '--bogus'], /Unknown option: --bogus/],
+    [['import-shopify-flow', inputPath, '--timezone'], /Missing value for --timezone/],
+    [['import-shopify-flow', inputPath, 'extra'], /Unexpected positional argument/],
+    [['import-shopify-flow', dir], /Shopify Flow path must be a file/],
+    [['import-shopify-flow', oversized], /exceeds 2097152 bytes/],
+    [['import-shopify-flow', notJson], /Shopify Flow file is not valid JSON/],
+    [['import-shopify-flow', empty], /contains no trigger or steps/],
+    [['import-n8n', inputPath, '--timezone', 'UTC'], /--timezone is only supported by import-shopify-flow/],
+    [['import-n8n', inputPath, '--json'], /--json is only supported by verify-bundle and import-shopify-flow/],
+  ];
+  for (const [argv, pattern] of failures) {
+    const captured = capture();
+    assert.equal(await runCli(argv, captured.io), 1, argv.join(' '));
+    assert.equal(captured.out(), '', argv.join(' '));
+    assert.match(JSON.parse(captured.err()).error, pattern, argv.join(' '));
+  }
+});
+
 test('agent CLI commands support discover-tools, trigger, watch, mint-token, and approvals', async () => {
   const payloadPath = join(dir, 'trigger-payload.json');
   await writeFile(payloadPath, JSON.stringify({ orderId: 'ord_99' }));
