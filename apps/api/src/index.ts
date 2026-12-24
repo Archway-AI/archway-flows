@@ -9979,7 +9979,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (!Number.isInteger(limit) || limit < 1 || limit > 500) return invalid('Invalid limit');
     const orgId = c.get('identity').orgId;
     const runs = await listRunsWithValidation(orgId, { flowSlug: flow ?? null, statuses: statuses ?? null, limit });
-    return c.json({ runs: await describeRuns(orgId, runs) });
+    // A line holds what a list shows. Reading one run gives the event and the person too.
+    const lines = (await describeRuns(orgId, runs)).map(({ trigger_payload_json: _event, person_key: _person, ...line }) => line);
+    return c.json({ runs: lines });
   });
   app.get('/v1/runs/:runId', async (c) => {
     const result = await withOrgTx(deps.pool, c.get('identity').orgId, (client) => lookupRunWithValidation(client, c.req.param('runId')));

@@ -40,11 +40,11 @@ test('the flow and run lists say what started a run, how the last one ended and 
         if (activeVersion) await client.query('UPDATE fl_flows SET active_version_id=$2 WHERE id=$1', [id(slug, org), id(`${slug}-v${activeVersion}`, org)]);
       });
     };
-    const run = async (org: string, name: string, slug: string, status: string, hour: number, options: { version?: number; error?: string; embedded?: boolean; marker?: Json } = {}) => {
+    const run = async (org: string, name: string, slug: string, status: string, hour: number, options: { version?: number; error?: string; embedded?: boolean; marker?: Json; event?: Json; person?: string } = {}) => {
       await withOrgTx(pool!, org, async client => {
         await client.query(
-          'INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,started_at,finished_at,error_summary,is_embedded_child) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)',
-          [id(name, org), org, id(slug, org), id(`${slug}-v${options.version ?? 1}`, org), id(`workflow-${name}`, org), id(`temporal-${name}`, org), status, at(hour), at(hour), options.error ?? null, options.embedded ?? false],
+          'INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,started_at,finished_at,error_summary,is_embedded_child,trigger_payload_json,person_key) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)',
+          [id(name, org), org, id(slug, org), id(`${slug}-v${options.version ?? 1}`, org), id(`workflow-${name}`, org), id(`temporal-${name}`, org), status, at(hour), at(hour), options.error ?? null, options.embedded ?? false, options.event ? JSON.stringify(options.event) : null, options.person ?? null],
         );
         if (options.marker) await client.query('INSERT INTO fl_state_kv (org_id,namespace,key,value_json) VALUES ($1,$2,$3,$4)', [org, '_sync_output_validation', id(name, org), JSON.stringify(options.marker)]);
       });
@@ -64,7 +64,8 @@ test('the flow and run lists say what started a run, how the last one ended and 
     await flow(orgB, 'ordered', [order], 1);
     await flow(orgB, 'untouched', [order], 1);
 
-    await run(orgA, 'older', 'ordered', 'succeeded', 9);
+    const event = { total_cents: 90000 };
+    await run(orgA, 'older', 'ordered', 'succeeded', 9, { event, person: 'person-1' });
     await run(orgA, 'newer', 'ordered', 'failed', 10, { version: 2, error: 'CONNECT_TRANSPORT', embedded: true });
     await run(orgB, 'theirs', 'ordered', 'succeeded', 23);
     await run(orgB, 'theirs-only', 'untouched', 'succeeded', 23);
@@ -89,7 +90,7 @@ test('the flow and run lists say what started a run, how the last one ended and 
 
     const app = createApp({
       pool,
-      authResolver: createStaticTokenAuthResolver({ a: { orgId: orgA, actorId: 'a' }, b: { orgId: orgB, actorId: 'b' } }),
+      authResolver: createStaticTokenAuthResolver({ a: { orgId: orgA, actorId: 'a' }, b: { orgId: orgB, actorId: 'b' }, viewer: { orgId: orgA, actorId: 'v', orgRole: 'viewer', scopes: ['flows:read'] } }),
       ingressResolver: () => null,
       ledgerWebhookResolver: () => null,
       internalAuthSecret: 'internal',
@@ -148,6 +149,13 @@ test('the flow and run lists say what started a run, how the last one ended and 
 
     const one = await read(`/v1/runs/${id('parallel-waits')}`);
     assert.deepEqual([one.flow_title, one.awaiting_approval, one.trigger], ['Title of parallel', true, { type: 'connections_event', event_name: 'order_created' }], 'one run reads like its line in the list');
+
+    for (const token of ['a', 'viewer']) {
+      const lines = (await read('/v1/runs?limit=500', token)).runs;
+      assert.ok(lines.length && lines.every(line => !('trigger_payload_json' in line) && !('person_key' in line)), `the list for ${token} is what a list shows`);
+      const whole = await read(`/v1/runs/${id('older')}`, token);
+      assert.deepEqual([whole.trigger_payload_json, whole.person_key], [event, 'person-1'], `one run is whole for ${token}`);
+    }
 
     const theirs = await read('/v1/flows', 'b');
     assert.deepEqual(theirs.flows.map(item => (item.last_run as Json).id), [id('theirs', orgB), id('theirs-only', orgB)]);
