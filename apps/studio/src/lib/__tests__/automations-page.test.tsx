@@ -78,7 +78,7 @@ describe('an imported file', () => {
   };
 
   it('says in words why it cannot be read', () => {
-    expect(said('{"nodes": [')).toBe('This is not an export from n8n or Shopify Flow, or an Archway automation file.');
+    expect(said('{"nodes": [')).toBe('This is not an export from n8n or an Archway automation file.');
     expect(said('{"schema":"archway.flows.definition.v1","slug":"a"}')).toBe('Parts of this file are missing.');
   });
 

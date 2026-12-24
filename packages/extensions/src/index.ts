@@ -5,6 +5,7 @@ export * from './console-auth.js';
 export * from './manifests/index.js';
 export * from './templates.js';
 export * from './copilot.js';
+export * from './llm-gateway.js';
 export * from './connectors/top25.js';
 export * from './connectors/openapi-pack.js';
 export * from './observed-schema.js';
