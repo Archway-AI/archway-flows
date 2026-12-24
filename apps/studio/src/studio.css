@@ -1741,4 +1741,417 @@ a {
   }
 }
 
+/* The editor's toolbar rule comes later in this file and reaches the list toolbar too. */
+.studio-auto .studio-toolbar {
+  padding: 0 0 0.875rem;
+  background-color: transparent;
+}
+
+.studio-auto .studio-service-icon [data-slot="connect-connector-icon"],
+.studio-auto-start .studio-auto-choice-icon {
+  width: 1.25rem;
+  height: 1.25rem;
+}
+
+.studio-auto .studio-service-icon [data-slot="connect-connector-icon"] svg {
+  width: 0.75rem;
+  height: 0.75rem;
+}
+
+.studio-auto-dot {
+  width: 0.375rem;
+  height: 0.375rem;
+  border-radius: 999px;
+  background-color: currentColor;
+}
+
+.studio-auto-note {
+  display: flex;
+  gap: 0.625rem;
+  margin: 0 0 1rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--ds-line);
+  border-radius: var(--ds-radius-md);
+  background-color: var(--ds-subtle);
+  font-size: 0.875rem;
+}
+
+.studio-auto-note svg {
+  flex: none;
+  margin-top: 0.125rem;
+}
+
+.studio-auto-table,
+.studio-auto-templates {
+  display: block;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--ds-line);
+  border-radius: var(--ds-radius-md);
+  background-color: var(--studio-panel);
+  box-shadow: var(--ds-shadow-card);
+  list-style: none;
+}
+
+.studio-auto-table :is(thead, tbody) {
+  display: block;
+}
+
+.studio-auto-table tr {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 2.4fr) minmax(0, 1.7fr) minmax(0, 0.8fr) minmax(0, 1.2fr);
+  align-items: center;
+  gap: 1rem;
+  padding: 0.875rem 1.25rem;
+  border-bottom: 1px solid var(--ds-line);
+}
+
+.studio-auto-table tbody tr:last-child,
+.studio-auto-templates > li:last-child {
+  border-bottom: 0;
+}
+
+.studio-auto-table thead tr {
+  padding-block: 0.625rem;
+}
+
+.studio-auto-table th {
+  color: var(--ds-muted);
+  font-size: 0.75rem;
+  font-weight: 500;
+  text-align: left;
+}
+
+.studio-auto-table td {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 0.875rem;
+}
+
+.studio-auto-table tbody tr:hover {
+  background-color: var(--ds-hover);
+}
+
+.studio-auto-table tbody tr[data-failed] {
+  background-color: var(--ds-danger-soft);
+}
+
+.studio-auto-table th:last-child,
+.studio-auto-last {
+  text-align: right;
+}
+
+.studio-auto-name > a {
+  font-weight: 600;
+  text-decoration: none;
+}
+
+/* The name's link covers its row, so the whole row opens the automation. */
+.studio-auto-name > a::after {
+  position: absolute;
+  inset: 0;
+  content: "";
+}
+
+.studio-auto-name p {
+  margin: 0.125rem 0 0;
+  color: var(--ds-muted);
+  font-size: 0.8125rem;
+}
+
+.studio-auto-failed {
+  position: relative;
+  z-index: 1;
+  display: inline-block;
+  color: var(--studio-status-error);
+}
+
+.studio-auto-start > span,
+.studio-auto-choice-icon {
+  display: inline-flex;
+  align-items: center;
+}
+
+.studio-auto-start > span {
+  gap: 0.625rem;
+}
+
+.studio-auto-choice-icon {
+  flex: none;
+  justify-content: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: var(--ds-radius-sm);
+  background-color: var(--ds-subtle);
+  color: var(--ds-muted);
+}
+
+.studio-auto-last > span {
+  display: block;
+}
+
+.studio-auto-last > .studio-status {
+  display: inline-flex;
+}
+
+.studio-auto-filters .studio-toolbar-controls {
+  flex: 1 1 100%;
+}
+
+.studio-auto-filters .studio-pills {
+  flex-basis: 100%;
+}
+
+.studio-auto-purpose {
+  width: 16rem;
+}
+
+.studio-auto-count {
+  margin-left: auto;
+}
+
+.studio-auto-templates > li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1.5rem;
+  padding: 1rem 1.25rem;
+  border-bottom: 1px solid var(--ds-line);
+}
+
+.studio-auto-templates > li > button {
+  flex: none;
+}
+
+.studio-auto-template-text {
+  display: grid;
+  gap: 0.375rem;
+  min-width: 0;
+  max-width: 44rem;
+}
+
+.studio-auto-template-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.studio-auto-template-head :is(h2, h3) {
+  margin: 0;
+  font-size: 0.9375rem;
+  font-weight: 600;
+}
+
+.studio-auto-template-text > p {
+  margin: 0;
+  color: var(--ds-muted);
+  font-size: 0.875rem;
+}
+
+.studio-auto-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.studio-auto-chips li {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  padding: 0.125rem 0.625rem 0.125rem 0.25rem;
+  border: 1px solid var(--ds-line);
+  border-radius: 999px;
+  font-size: 0.75rem;
+}
+
+.studio-auto-empty-actions,
+.studio-auto-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.625rem;
+}
+
+.studio-auto-form-actions {
+  justify-content: flex-end;
+}
+
+.studio-auto-empty-actions .studio-button {
+  display: inline-flex;
+  align-items: center;
+  height: 2.25rem;
+}
+
+.studio-auto-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.75rem;
+}
+
+.studio-auto-section-head h2 {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.studio-auto-section-head a {
+  display: inline-flex;
+  align-items: center;
+  color: var(--studio-accent);
+  font-size: 0.875rem;
+}
+
+.studio-auto-dialog,
+.studio-auto-form,
+.studio-auto-choices {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.875rem;
+}
+
+.studio-auto-choices > :is(button, a) {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.75rem;
+  border: 1px solid var(--ds-line);
+  border-radius: var(--ds-radius-md);
+  background-color: var(--studio-panel);
+  color: var(--ds-foreground);
+  text-align: left;
+  text-decoration: none;
+}
+
+.studio-auto-choices > :is(button, a):hover {
+  background-color: var(--ds-hover);
+}
+
+.studio-auto-choices strong,
+.studio-auto-choices small {
+  display: block;
+}
+
+.studio-auto-choices small,
+.studio-auto-field small {
+  color: var(--ds-muted);
+  font-size: 0.8125rem;
+}
+
+.studio-auto-field {
+  display: grid;
+  gap: 0.375rem;
+  min-width: 0;
+  font-size: 0.875rem;
+}
+
+.studio-auto-field > span:first-child {
+  font-weight: 500;
+}
+
+.studio-auto-field input[type="file"] {
+  max-width: 100%;
+}
+
+.studio-auto-developers summary {
+  cursor: pointer;
+  color: var(--ds-muted);
+  font-size: 0.8125rem;
+}
+
+.studio-auto-developers > :not(summary) {
+  margin: 0.5rem 0 0;
+  overflow-wrap: anywhere;
+  font-size: 0.8125rem;
+}
+
+.studio-auto-problem {
+  margin: 0;
+  color: var(--studio-status-error);
+  font-size: 0.875rem;
+}
+
+.studio-auto-problem p,
+.studio-auto-summary p,
+.studio-auto-summary ul {
+  margin: 0;
+}
+
+.studio-auto-summary {
+  display: grid;
+  gap: 0.375rem;
+  font-size: 0.875rem;
+}
+
+@media (max-width: 47.99rem) {
+  .studio-auto-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .studio-auto-table tr {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.5rem;
+    justify-items: start;
+    padding-inline: 1rem;
+  }
+
+  .studio-auto-last {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.625rem;
+    text-align: left;
+  }
+
+  .studio-auto-last:empty,
+  .studio-auto-start:empty {
+    display: none;
+  }
+
+  .studio-auto-templates > li {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.75rem;
+    padding-inline: 1rem;
+  }
+
+  .studio-auto-purpose {
+    width: 100%;
+  }
+
+  .studio-auto [data-slot="button"],
+  .studio-auto-dialog [data-slot="button"],
+  .studio-auto-dialog [data-slot="input"],
+  .studio-auto [data-slot="select-trigger"],
+  .studio-auto-dialog [data-slot="select-trigger"],
+  .studio-auto-empty-actions .studio-button,
+  .studio-auto-section-head a,
+  .studio-auto-failed,
+  .studio-auto-developers summary,
+  .studio-auto-field input[type="file"] {
+    min-height: 2.75rem;
+  }
+
+  .studio-auto-failed {
+    display: flex;
+    align-items: center;
+  }
+
+  /* Padding, not flex, so the summary keeps its open and close marker. */
+  .studio-auto-developers summary {
+    padding-block: 0.75rem;
+  }
+}
 }

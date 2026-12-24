@@ -9,7 +9,11 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 - Reads Console frame data from `GET /api/apps/v1/frame` on the server and derives the on-screen app name from Console's data (`Automations` fallback when Console is configured; `Flows` when running standalone with `console="none"`).
 - Renders flow steps with distinct shapes by role (dark pill Start, hexagonal Check, neutral pill Wait or rule, Action Ledger Approval, purple Campaigns Message card, neutral Action card with `AppIcon` or service badge, and terminal Done/Exit markers).
 - Hydrates live Connect `tools/list` descriptors and observed output schemas into the Studio inspector and data-pill picker, and provides structured HTTP auth (`$secretRef`), pagination, single-step testing, `$blobRef` attachment upload/download, `Cmd+K` quick-add, blank flow creation, n8n workflow import, and inline version diffs.
-- The start page lists the organization's own automations first and the starter templates below them. Apps and categories are written by name (`apps/studio/src/lib/app-names.ts`), and amounts in template texts are written as money.
+- The start page (`/`) lists only the organization's own automations: what starts each one in words, its state (`On`, `Paused`, `Draft`) and how the last run ended. A run that failed tints its row and links to the run. The raw error stays on the run.
+- "Never run" means the server said the automation never ran. When the server says nothing about runs, the cell is empty.
+- One action, `New automation`, opens a dialog: start empty, start from a template, or import from n8n or a file. A person who may only look sees no action and a note that says why.
+- Templates have their own page (`/templates`), chosen by app and purpose. An empty start page offers three of them.
+- Apps and purposes are written by name (`apps/studio/src/lib/app-names.ts`), and amounts in template texts are written as money. Developer words (address name, error codes) sit under `For developers`.
 - An error says what happened in one sentence. A page from a gateway is never shown as text (`errorMessage` in `apps/studio/src/lib/api-client.ts`).
 - The account shows the person's name from Console's token, or "Your account" when the token has none.
 - Attention items (`archway.console-attention.v1`) are not reported by Flows yet.
@@ -23,7 +27,9 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 | Console PKCE sign-in and frame client | `apps/studio/src/lib/console-session.ts` |
 | Auth routes | `apps/studio/src/app/api/auth/{sign-in,callback,sign-out}/route.ts` |
 | Root layout | `apps/studio/src/app/layout.tsx` |
-| List pages | `apps/studio/src/app/_components/{AutomationsPage,RunsPage,AppStepsPage}.tsx` |
+| List pages | `apps/studio/src/app/_components/{AutomationsPage,TemplatesPage,RunsPage,AppStepsPage}.tsx` |
+| New automation dialog (empty, template, import) | `apps/studio/src/app/_components/NewAutomationDialog.tsx`, `apps/studio/src/lib/new-automation.ts` |
+| Words for state, last run and what starts an automation | `apps/studio/src/lib/automations.ts` |
 | Search, filters, status and icons of a list | `apps/studio/src/components/list-parts.tsx` |
 | Step shapes | `apps/studio/src/components/FlowNodeCard.tsx` |
 | Node inspector (HTTP auth, pagination, live Connect tools) | `apps/studio/src/components/NodeInspector.tsx` |

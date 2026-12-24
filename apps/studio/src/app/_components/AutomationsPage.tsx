@@ -1,598 +1,253 @@
 'use client';
 
+import { Badge, Button, EmptyState } from '@archwayai/ui/ui';
+import { Search, TriangleAlert, Workflow, Zap } from 'lucide-react';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
-import { FileUp, Plus } from 'lucide-react';
 import { useCallback, useMemo, useState } from 'react';
-import {
-  WEBHOOK_PROVIDERS,
-  importN8nWorkflow,
-  isN8nWorkflowDocument,
-  scanRawSecrets,
-  validateFlowDefinition,
-  type N8nImportResult,
-} from '@archwayai/flows-config';
-import { useFlowsFrame } from '../../components/FlowsAppFrame';
-import { appName, categoryName } from '../../lib/app-names';
-import { ensureBrowserBuffer } from '../../lib/browser-shims/ensure-buffer';
-import { validateStudioUiMetadata } from '../../lib/graph';
+import { useFlowsPageHeader } from '../../components/FlowsAppFrame';
+import { FilterPills, ListToolbar, SearchField, ServiceIcon, StatusMark } from '../../components/list-parts';
+import { FLOW_STATES, flowState, loadAutomations, runResult, startsWhen, whenText } from '../../lib/automations';
 import { listAllStudioTemplates } from '../../lib/standalone-catalog';
 import { getStudioDataSource } from '../../lib/studio-data-source';
-import type { StudioFlow, StudioFlowSummary } from '../../lib/types';
-import { ResourceView, useResource, useUrlFilters } from './resource';
+import type { StudioFlowSummary } from '../../lib/types';
+import { useCanCreate, ViewOnlyNote } from './automation-access';
+import { NewAutomationDialog, type NewStep } from './NewAutomationDialog';
+import { useResource, useUrlFilters } from './resource';
+import { TemplateRows } from './TemplatesPage';
 
-ensureBrowserBuffer();
+const FIRST_TEMPLATES = ['commerce-high-value-order-hold', 'helpdesk-vip-ai-triage', 'reviews-negative-sla-alert'];
 
-function isSlugConflictError(reason: unknown): boolean {
-  return reason instanceof Error && (reason as { status?: number }).status === 409;
+const COLUMNS = (
+  <thead>
+    <tr>
+      <th scope="col">Automation</th>
+      <th scope="col">Starts when</th>
+      <th scope="col">State</th>
+      <th scope="col">Last run</th>
+    </tr>
+  </thead>
+);
+
+function AutomationRow({ row }: { row: StudioFlowSummary }) {
+  const href = `/flows/${encodeURIComponent(row.slug)}`;
+  const start = row.trigger && startsWhen(row.trigger);
+  const state = flowState(row.status);
+  const result = row.lastRun ? runResult(row.lastRun.status) : null;
+  const failed = result?.tone === 'failed';
+  return (
+    <tr data-failed={failed || undefined}>
+      <td className="studio-auto-name">
+        <Link href={href}>{row.title}</Link>
+        {row.lastRun && failed ? (
+          <p>
+            <Link className="studio-auto-failed" href={`${href}?tab=runs&run=${encodeURIComponent(row.lastRun.id)}`}>
+              See what failed on the last run
+            </Link>
+          </p>
+        ) : (
+          row.description && <p>{row.description}</p>
+        )}
+      </td>
+      <td className="studio-auto-start">
+        {start && (
+          <span>
+            {start.app ? (
+              <ServiceIcon slug={start.app} />
+            ) : (
+              <span className="studio-auto-choice-icon" aria-hidden="true">
+                <Zap size={14} />
+              </span>
+            )}
+            <span>{start.words}</span>
+          </span>
+        )}
+      </td>
+      <td>
+        <Badge tone={state.tone}>
+          <span className="studio-auto-dot" aria-hidden="true" />
+          {state.label}
+        </Badge>
+      </td>
+      <td className="studio-auto-last">
+        {row.lastRun === null && <span className="studio-muted">Never run</span>}
+        {row.lastRun && result && (
+          <>
+            {row.lastRun.startedAt && <span>{whenText(row.lastRun.startedAt)}</span>}
+            <StatusMark tone={result.tone}>{result.label}</StatusMark>
+          </>
+        )}
+      </td>
+    </tr>
+  );
 }
 
-interface FlowDirectoryEntry {
-  flow: StudioFlow;
-  status: string;
+export function AutomationTable({ rows }: { rows: readonly StudioFlowSummary[] }) {
+  return (
+    <table className="studio-auto-table">
+      {COLUMNS}
+      <tbody>
+        {rows.map(row => (
+          <AutomationRow key={row.slug} row={row} />
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+function AutomationList({ rows }: { rows: readonly StudioFlowSummary[] }) {
+  const { search, setParam } = useUrlFilters();
+  const query = search.get('q') ?? '';
+  const status = search.get('status') ?? '';
+  const term = query.trim().toLowerCase();
+  const shown = rows.filter(
+    row =>
+      (!status || row.status === status) &&
+      `${row.title} ${row.slug} ${row.description ?? ''}`.toLowerCase().includes(term),
+  );
+  const state = FLOW_STATES.find(entry => entry.value === status);
+
+  return (
+    <>
+      <ListToolbar count={`${shown.length} of ${rows.length}`}>
+        <SearchField label="Search automations" value={query} onChange={q => setParam({ q })} />
+        <FilterPills
+          label="State"
+          value={status}
+          onChange={value => setParam({ status: value })}
+          options={[
+            { value: '', label: 'All', count: rows.length },
+            ...FLOW_STATES.map(({ value, label }) => ({ value, label, count: rows.filter(row => row.status === value).length })),
+          ]}
+        />
+      </ListToolbar>
+      {shown.length ? (
+        <AutomationTable rows={shown} />
+      ) : (
+        <EmptyState
+          icon={<Search size={16} />}
+          title="No automations match these filters"
+          description={
+            term
+              ? `Nothing${state ? ` in ${state.label}` : ''} matched "${query.trim()}".`
+              : state && `Nothing is in ${state.label}.`
+          }
+          primaryLabel="Clear filters"
+          onPrimary={() => setParam({ q: '', status: '' })}
+        />
+      )}
+    </>
+  );
+}
+
+function NoAutomations({
+  apiEnabled,
+  canCreate,
+  onStart,
+}: {
+  apiEnabled: boolean;
+  canCreate: boolean;
+  onStart: (step: NewStep) => void;
+}) {
+  const templates = useMemo(() => listAllStudioTemplates(), []);
+  if (!canCreate) {
+    return (
+      <EmptyState icon={<Workflow size={16} />} title="No automations yet" description="Nobody in this organization has made one yet.">
+        <Link className="studio-button" href="/templates">
+          See templates
+        </Link>
+      </EmptyState>
+    );
+  }
+  return (
+    <>
+      <EmptyState
+        icon={<Workflow size={16} />}
+        title="No automations yet"
+        description="Start from a ready-made template, build one yourself, or import one from n8n."
+      >
+        <div className="studio-auto-empty-actions">
+          <Link className="studio-button studio-primary" href="/templates">
+            Browse templates
+          </Link>
+          <Button onClick={() => onStart('empty')}>Start empty</Button>
+          <Button onClick={() => onStart('import')}>Import from n8n or a file</Button>
+        </div>
+      </EmptyState>
+      <section className="studio-section" aria-label="Start with a template">
+        <div className="studio-auto-section-head">
+          <h2>Start with a template</h2>
+          <Link href="/templates">Browse all {templates.length} templates</Link>
+        </div>
+        <TemplateRows
+          templates={templates.filter(template => FIRST_TEMPLATES.includes(template.slug))}
+          apiEnabled={apiEnabled}
+          canCreate
+          heading="h3"
+        />
+      </section>
+    </>
+  );
+}
+
+function Loading() {
+  const { search, setParam } = useUrlFilters();
+  return (
+    <>
+      <ListToolbar count="Loading…">
+        <SearchField label="Search automations" value={search.get('q') ?? ''} onChange={q => setParam({ q })} />
+      </ListToolbar>
+      <table className="studio-auto-table" aria-busy="true" aria-label="Loading automations">
+        {COLUMNS}
+        <tbody aria-hidden="true">
+          {[0, 1, 2, 3, 4].map(index => (
+            <tr key={index}>
+              {[0, 1, 2, 3].map(cell => (
+                <td key={cell}>
+                  <div className="studio-skeleton" />
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </>
+  );
 }
 
 export function AutomationsPage({ apiEnabled = false }: { apiEnabled?: boolean }) {
-  const frame = useFlowsFrame();
-  const canCreateFlow =
-    !frame?.consoleConfigured ||
-    frame.orgRole === 'owner' ||
-    frame.orgRole === 'admin' ||
-    frame.orgRole === 'editor';
+  const canCreate = useCanCreate();
   const dataSource = useMemo(() => getStudioDataSource(apiEnabled), [apiEnabled]);
-  const loadFlows = useCallback(async (): Promise<FlowDirectoryEntry[]> => {
-    const [flows, summaries] = await Promise.all([
-      dataSource.listFlows(),
-      dataSource.listFlowSummaries(),
-    ]);
-    const statusBySlug = new Map<string, StudioFlowSummary>(
-      summaries.map(summary => [summary.slug, summary]),
-    );
-    return flows.map(flow => ({
-      flow,
-      status: statusBySlug.get(flow.slug)?.status ?? 'draft',
-    }));
-  }, [dataSource]);
-
-  const [resource, retry] = useResource(loadFlows);
-  const { search, setParam } = useUrlFilters();
-  const query = search.get('q') ?? '';
-  const statusFilter = search.get('status') ?? '';
-  const category = search.get('category') ?? '';
-  const app = search.get('app') ?? '';
-  const router = useRouter();
-  const templates = listAllStudioTemplates();
-  const categories = [...new Set(templates.map(template => categoryName(template.category)))]
-    .sort((a, b) => a.localeCompare(b));
-  const templateApps = [...new Set(templates.flatMap(template => [...template.apps]))]
-    .sort((a, b) => appName(a).localeCompare(appName(b)));
-  const [newError, setNewError] = useState('');
-  const [templateError, setTemplateError] = useState<{ slug: string; message: string } | null>(null);
-  const [cloningSlug, setCloningSlug] = useState<string | null>(null);
-  const [showNewBlank, setShowNewBlank] = useState(false);
-  const [blankTitle, setBlankTitle] = useState('');
-  const [blankSlug, setBlankSlug] = useState('');
-  const [blankTrigger, setBlankTrigger] = useState('manual');
-  const [blankBusy, setBlankBusy] = useState(false);
-  const [showImport, setShowImport] = useState(false);
-  const [importText, setImportText] = useState('');
-  const [importSlug, setImportSlug] = useState('');
-  const [importBusy, setImportBusy] = useState(false);
-
-  const importPreview = useMemo<{ kind: 'n8n'; result: N8nImportResult } | { kind: 'native'; definition: StudioFlow } | { kind: 'error'; message: string } | null>(() => {
-    if (!importText.trim()) return null;
-    try {
-      const parsed: unknown = JSON.parse(importText);
-      if (isN8nWorkflowDocument(parsed)) {
-        const result = importN8nWorkflow(parsed, {
-          ...(importSlug.trim() ? { slug: importSlug.trim() } : {}),
-        });
-        return { kind: 'n8n', result };
-      }
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (parsed as Record<string, unknown>).schema === 'archway.flows.definition.v1') {
-        const rec = parsed as Record<string, unknown>;
-        if (
-          typeof rec.slug !== 'string' ||
-          typeof rec.title !== 'string' ||
-          !rec.trigger ||
-          typeof rec.trigger !== 'object' ||
-          Array.isArray(rec.trigger) ||
-          !Array.isArray(rec.nodes) ||
-          !Array.isArray(rec.edges)
-        ) {
-          return { kind: 'error', message: 'Flow JSON must include slug, title, trigger, nodes, and edges.' };
-        }
-        if (scanRawSecrets(parsed).length > 0) {
-          return { kind: 'error', message: 'Raw secrets are forbidden in imported flow definitions.' };
-        }
-        const uiError = validateStudioUiMetadata(rec.ui);
-        if (uiError) {
-          return { kind: 'error', message: uiError };
-        }
-        const def = structuredClone(parsed as StudioFlow);
-        if (importSlug.trim()) def.slug = importSlug.trim();
-        const check = validateFlowDefinition(def, { strict: true });
-        if (!check.ok) {
-          const firstError = check.findings.find(f => f.severity === 'error')?.message ?? 'Invalid flow definition.';
-          return { kind: 'error', message: firstError };
-        }
-        return { kind: 'native', definition: def };
-      }
-      return { kind: 'error', message: 'Paste an n8n workflow export JSON or an archway.flows.definition.v1 JSON.' };
-    } catch (reason) {
-      return { kind: 'error', message: reason instanceof Error ? reason.message : 'Invalid JSON' };
-    }
-  }, [importText, importSlug]);
-
-  async function createBlankFlow() {
-    if (blankBusy) return;
-    const title = blankTitle.trim() || 'Untitled automation';
-    const rawSlug = blankSlug.trim() || title.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
-    const slug = /^[a-z][a-z0-9-]{1,62}$/.test(rawSlug) ? rawSlug : `flow-${Date.now().toString(36)}`;
-    setBlankBusy(true);
-    setNewError('');
-    try {
-      const trigger: StudioFlow['trigger'] = blankTrigger.startsWith('webhook:')
-        ? { id: 'start', type: 'webhook', provider: blankTrigger.slice('webhook:'.length) }
-        : blankTrigger === 'schedule'
-          ? { id: 'start', type: 'schedule', cron: '0 9 * * *', timezone: 'UTC' }
-          : blankTrigger === 'form'
-            ? { id: 'start', type: 'form', authMode: 'public_signed', title, submitLabel: 'Submit', fields: [{ name: 'summary', label: 'Summary', type: 'string', required: true }] }
-            : blankTrigger === 'chat'
-              ? { id: 'start', type: 'chat', authMode: 'public_signed', welcomeMessage: 'How can I help?', maxMessageBytes: 4096 }
-              : { id: 'start', type: blankTrigger };
-      const draft: StudioFlow = {
-        schema: 'archway.flows.definition.v1',
-        slug,
-        title,
-        tenant: { connectProfileSlug: 'default' },
-        trigger,
-        nodes: [{ id: 'done', type: 'noop', title: 'Done' }],
-        edges: [{ from: 'start', port: 'out', to: 'done' }],
-      };
-      const saved = dataSource.createNewFlow
-        ? await dataSource.createNewFlow(draft)
-        : await dataSource.saveDraft(draft);
-      router.push(`/flows/${encodeURIComponent(saved.slug)}?mode=edit`);
-    } catch (reason) {
-      setNewError(
-        isSlugConflictError(reason)
-          ? `Flow slug "${slug}" already exists.`
-          : reason instanceof Error
-            ? reason.message
-            : 'Unable to create flow',
-      );
-    } finally {
-      setBlankBusy(false);
-    }
-  }
-
-  async function commitImportedFlow() {
-    if (
-      importBusy ||
-      !importPreview ||
-      importPreview.kind === 'error' ||
-      (importPreview.kind === 'n8n' && !importPreview.result.ok)
-    ) {
-      return;
-    }
-    setImportBusy(true);
-    setNewError('');
-    const explicitSlug = importSlug.trim();
-    try {
-      const baseCandidate = structuredClone(
-        importPreview.kind === 'n8n'
-          ? (importPreview.result.definition as unknown as StudioFlow)
-          : importPreview.definition,
-      );
-      if (!dataSource.createNewFlow) {
-        const saved = await dataSource.saveDraft(baseCandidate);
-        router.push(`/flows/${encodeURIComponent(saved.slug)}?mode=edit`);
-        return;
-      }
-      if (explicitSlug) {
-        baseCandidate.slug = explicitSlug;
-        const saved = await dataSource.createNewFlow(baseCandidate);
-        router.push(`/flows/${encodeURIComponent(saved.slug)}?mode=edit`);
-        return;
-      }
-      const existing = new Set((await dataSource.listFlowSummaries()).map(f => f.slug));
-      let suffix = 1;
-      let nextSlug = baseCandidate.slug;
-      while (existing.has(nextSlug)) {
-        suffix += 1;
-        nextSlug = `${baseCandidate.slug.slice(0, 56)}-${suffix}`;
-      }
-      for (let attempt = 0; attempt < 10; attempt++) {
-        const attemptCandidate = structuredClone(baseCandidate);
-        attemptCandidate.slug = nextSlug;
-        try {
-          const saved = await dataSource.createNewFlow(attemptCandidate);
-          router.push(`/flows/${encodeURIComponent(saved.slug)}?mode=edit`);
-          return;
-        } catch (err) {
-          if (!isSlugConflictError(err)) throw err;
-          suffix += 1;
-          nextSlug = `${baseCandidate.slug.slice(0, 56)}-${suffix}`;
-        }
-      }
-      throw new Error(`Unable to allocate a unique slug for "${baseCandidate.slug}".`);
-    } catch (reason) {
-      setNewError(
-        isSlugConflictError(reason) && explicitSlug
-          ? `Flow slug "${explicitSlug}" already exists.`
-          : reason instanceof Error
-            ? reason.message
-            : 'Unable to import flow',
-      );
-    } finally {
-      setImportBusy(false);
-    }
-  }
-
-  async function cloneTemplate(slug: string, title: string) {
-    if (cloningSlug) return;
-    setCloningSlug(slug); setTemplateError(null);
-    try {
-      if (!dataSource.createFlowFromTemplate) throw new Error('Template cloning is unavailable');
-      const existing = new Set((await dataSource.listFlowSummaries()).map(flow => flow.slug));
-      let suffix = 2; let newSlug = `${slug.slice(0, 55)}-copy`;
-      while (existing.has(newSlug)) newSlug = `${slug.slice(0, 52)}-copy-${suffix++}`;
-      const flow = await dataSource.createFlowFromTemplate(slug, newSlug, `${title} copy`);
-      router.push(`/flows/${encodeURIComponent(flow.slug)}?mode=edit`);
-    } catch (reason) { setTemplateError({ slug, message: reason instanceof Error ? reason.message : 'Unable to create the automation' }); } finally { setCloningSlug(null); }
-  }
+  const [resource, retry] = useResource(useCallback(() => loadAutomations(dataSource), [dataSource]));
+  const [step, setStep] = useState<NewStep | null>(null);
+  useFlowsPageHeader(
+    useMemo(
+      () => (canCreate ? { actions: { primary: { label: 'New automation', onSelect: () => setStep('choose') } } } : null),
+      [canCreate],
+    ),
+  );
 
   return (
-    <div className="studio-page">
-      <p className="studio-page-lead">
-        Inspect, validate, and edit automations in this organization.
-      </p>
-
-      {canCreateFlow && (
-        <div className="studio-dir-actions">
-          <button
-            type="button"
-            className="studio-button studio-primary"
-            onClick={() => {
-              setShowNewBlank(open => !open);
-              setShowImport(false);
-              setNewError('');
-            }}
-          >
-            <Plus size={14} aria-hidden="true" />
-            <span>New automation</span>
-          </button>
-          <button
-            type="button"
-            className="studio-button"
-            onClick={() => {
-              setShowImport(open => !open);
-              setShowNewBlank(false);
-              setNewError('');
-            }}
-          >
-            <FileUp size={14} aria-hidden="true" />
-            <span>Import n8n / JSON</span>
-          </button>
-        </div>
+    <div className="studio-page studio-auto">
+      <p className="studio-page-lead">Automate routine checks, alerts and approvals.</p>
+      {!canCreate && <ViewOnlyNote />}
+      {resource.state === 'loading' && <Loading />}
+      {resource.state === 'error' && (
+        <EmptyState
+          role="alert"
+          icon={<TriangleAlert size={16} />}
+          title="Automations could not load"
+          description={resource.message}
+          primaryLabel="Try again"
+          onPrimary={retry}
+        />
       )}
-
-      {newError && <p className="studio-error" role="alert">{newError}</p>}
-
-      {canCreateFlow && showNewBlank && (
-        <section className="studio-card-panel" aria-label="Create an automation">
-          <h2>New automation</h2>
-          <div className="studio-filters">
-            <input
-              className="studio-input"
-              aria-label="New flow title"
-              placeholder="Order escalation flow"
-              value={blankTitle}
-              onChange={event => setBlankTitle(event.target.value)}
-            />
-            <input
-              className="studio-input mono"
-              aria-label="New flow slug"
-              placeholder="order-escalation (auto if empty)"
-              value={blankSlug}
-              onChange={event => setBlankSlug(event.target.value)}
-            />
-            <select
-              className="studio-input"
-              aria-label="Initial trigger"
-              value={blankTrigger}
-              onChange={event => setBlankTrigger(event.target.value)}
-            >
-              <option value="manual">Manual trigger</option>
-              <option value="webhook">Webhook trigger (Archway)</option>
-              {WEBHOOK_PROVIDERS.filter(p => p.id !== 'archway').map(provider => (
-                <option key={provider.id} value={`webhook:${provider.id}`}>
-                  {provider.name} webhook ({provider.category})
-                </option>
-              ))}
-              <option value="schedule">Schedule trigger (cron)</option>
-              <option value="form">Form trigger</option>
-              <option value="chat">Chat trigger</option>
-            </select>
-            <button
-              type="button"
-              className="studio-button studio-primary"
-              disabled={blankBusy}
-              onClick={() => void createBlankFlow()}
-            >
-              {blankBusy ? 'Creating…' : 'Create & open'}
-            </button>
-          </div>
-        </section>
-      )}
-
-      {canCreateFlow && showImport && (
-        <section className="studio-card-panel" aria-label="Import n8n or Flow JSON">
-          <h2>Import n8n workflow or Flow JSON</h2>
-          <p className="studio-muted">
-            Paste an n8n export JSON (nodes + connections) or native archway.flows.definition.v1 JSON. Raw n8n credentials are stripped automatically.
-          </p>
-          <div className="studio-filters">
-            <input
-              type="file"
-              accept="application/json,.json"
-              aria-label="Upload n8n or Flow JSON file"
-              onChange={event => {
-                const file = event.target.files?.[0];
-                event.target.value = '';
-                if (file) {
-                  void file.text().then(text => setImportText(text)).catch(() => setNewError('Unable to read file'));
-                }
-              }}
-            />
-            <input
-              className="studio-input mono"
-              aria-label="Override imported flow slug"
-              placeholder="Optional custom slug"
-              value={importSlug}
-              onChange={event => setImportSlug(event.target.value)}
-            />
-          </div>
-          <textarea
-            className="studio-input mono"
-            rows={7}
-            aria-label="Workflow JSON to import"
-            placeholder='{"name": "Shopify Paid Orders", "nodes": [...], "connections": {...}}'
-            value={importText}
-            onChange={event => setImportText(event.target.value)}
-          />
-          {importPreview?.kind === 'error' && (
-            <p className="studio-error" role="alert">{importPreview.message}</p>
-          )}
-          {importPreview?.kind === 'n8n' && (
-            <div className="studio-diff-box">
-              <p>
-                <strong>{importPreview.result.report.sourceName}</strong> (n8n workflow)
-              </p>
-              <div className="studio-chip-row">
-                <span className="studio-badge">{importPreview.result.report.mappedNodes} mapped</span>
-                <span className="studio-badge">{importPreview.result.report.fallbackNodes} placeholder</span>
-                <span className="studio-badge">{importPreview.result.report.translatedExpressions} expressions</span>
-                <span className="studio-badge">{importPreview.result.report.strippedCredentials} credentials stripped</span>
-              </div>
-              {!importPreview.result.ok && (
-                <div className="studio-error" role="alert">
-                  <p>Imported draft has validation errors that must be resolved before saving:</p>
-                  <ul>
-                    {importPreview.result.report.validation.findings
-                      .filter(finding => finding.severity === 'error')
-                      .slice(0, 8)
-                      .map((finding, idx) => (
-                        <li key={`${finding.rule}-${idx}`}>
-                          <code className="mono">{finding.rule}</code>: {finding.message}
-                        </li>
-                      ))}
-                  </ul>
-                </div>
-              )}
-              {importPreview.result.report.warnings.length > 0 && (
-                <ul>
-                  {importPreview.result.report.warnings.slice(0, 8).map((warning, idx) => (
-                    <li key={`${warning.code}-${idx}`} className="studio-muted">
-                      <code className="mono">{warning.code}</code>: {warning.message}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          )}
-          {importPreview?.kind === 'native' && (
-            <p className="studio-muted">
-              Native Archway Flow detected: <code className="mono">{importPreview.definition.slug}</code> ({importPreview.definition.nodes.length} nodes).
-            </p>
-          )}
-          <div className="studio-toolbar-group">
-            <button
-              type="button"
-              className="studio-button studio-primary"
-              disabled={
-                importBusy ||
-                !importPreview ||
-                importPreview.kind === 'error' ||
-                (importPreview.kind === 'n8n' && !importPreview.result.ok)
-              }
-              onClick={() => void commitImportedFlow()}
-            >
-              {importBusy ? 'Importing…' : 'Import & open in Studio'}
-            </button>
-          </div>
-        </section>
-      )}
-
-      {!(resource.state === 'ready' && resource.data.length === 0) && (
-        <div className="studio-filters">
-          <input
-            className="studio-input"
-            aria-label="Search automations"
-            placeholder="Search automations"
-            value={query}
-            onChange={event => setParam({ q: event.target.value })}
-          />
-          <select
-            className="studio-input"
-            aria-label="Automation status"
-            value={statusFilter}
-            onChange={event => setParam({ status: event.target.value })}
-          >
-            <option value="">All statuses</option>
-            <option value="active">Active</option>
-            <option value="draft">Draft</option>
-            <option value="inactive">Inactive</option>
-          </select>
-        </div>
-      )}
-
-      <ResourceView value={resource} retry={retry}>
-        {entries => {
-          const filtered = entries.filter(({ flow, status }) => {
-            const matchesQuery = `${flow.title} ${flow.slug} ${flow.description ?? ''}`
-              .toLowerCase()
-              .includes(query.toLowerCase());
-            const matchesStatus = !statusFilter || status === statusFilter;
-            return matchesQuery && matchesStatus;
-          });
-
-          if (!entries.length) {
-            return (
-              <div className="studio-empty">
-                <p>
-                  {canCreateFlow
-                    ? 'No automations yet. Start from a template below, or make a new one.'
-                    : 'No automations in this organization yet.'}
-                </p>
-              </div>
-            );
-          }
-
-          if (!filtered.length) {
-            return (
-              <div className="studio-empty">
-                <p>No automations match the active filters.</p>
-                <button
-                  type="button"
-                  className="studio-button"
-                  onClick={() => setParam({ q: '', status: '' })}
-                >
-                  Clear filters
-                </button>
-              </div>
-            );
-          }
-
-          return (
-            <div className="studio-table-wrap">
-              <table className="studio-table">
-                <thead>
-                  <tr>
-                    <th>Automation</th>
-                    <th>Slug</th>
-                    <th>Trigger</th>
-                    <th>Steps</th>
-                    <th>Status</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filtered.map(({ flow, status }) => (
-                    <tr key={flow.slug}>
-                      <td>
-                        <Link href={`/flows/${encodeURIComponent(flow.slug)}`}>
-                          {flow.title}
-                        </Link>
-                        {flow.description && (
-                          <p className="studio-muted">{flow.description}</p>
-                        )}
-                      </td>
-                      <td className="mono">{flow.slug}</td>
-                      <td className="mono">
-                        {typeof flow.trigger.eventName === 'string'
-                          ? flow.trigger.eventName
-                          : flow.trigger.type}
-                      </td>
-                      <td className="mono">{flow.nodes.length}</td>
-                      <td>{status}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          );
-        }}
-      </ResourceView>
-
-      <section className="studio-section" aria-label="Starter templates">
-        <h2>Start from a template</h2>
-        <div className="studio-filters">
-          <select
-            className="studio-input"
-            aria-label="Template category"
-            value={category}
-            onChange={event => setParam({ category: event.target.value })}
-          >
-            <option value="">All categories</option>
-            {categories.map(value => <option key={value}>{value}</option>)}
-          </select>
-          <select
-            className="studio-input"
-            aria-label="Template app"
-            value={app}
-            onChange={event => setParam({ app: event.target.value })}
-          >
-            <option value="">All apps</option>
-            {templateApps.map(slug => <option key={slug} value={slug}>{appName(slug)}</option>)}
-          </select>
-        </div>
-        <div className="studio-table-wrap">
-          <table className="studio-table">
-            <thead>
-              <tr>
-                <th>Template</th>
-                <th>Category</th>
-                <th>Apps</th>
-                <th>Action</th>
-              </tr>
-            </thead>
-            <tbody>
-              {templates
-                .filter(template =>
-                  (!category || categoryName(template.category) === category) &&
-                  (!app || template.apps.includes(app)))
-                .map(template => (
-                  <tr key={template.slug}>
-                    <td>
-                      <strong>{template.title}</strong>
-                      <p className="studio-muted">{template.description}</p>
-                      {templateError?.slug === template.slug && (
-                        <p className="studio-error" role="alert">{templateError.message}</p>
-                      )}
-                    </td>
-                    <td>{categoryName(template.category)}</td>
-                    <td>{template.apps.map(appName).join(', ')}</td>
-                    <td>
-                      {canCreateFlow ? (
-                        <button
-                          type="button"
-                          className="studio-button"
-                          disabled={cloningSlug !== null}
-                          onClick={() => void cloneTemplate(template.slug, template.title)}
-                        >
-                          Use template
-                        </button>
-                      ) : (
-                        <span className="studio-muted">Read-only</span>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-            </tbody>
-          </table>
-        </div>
-      </section>
+      {resource.state === 'ready' &&
+        (resource.data.length ? (
+          <AutomationList rows={resource.data} />
+        ) : (
+          <NoAutomations apiEnabled={apiEnabled} canCreate={canCreate} onStart={setStep} />
+        ))}
+      {step && canCreate && <NewAutomationDialog step={step} onStep={setStep} dataSource={dataSource} />}
     </div>
   );
 }

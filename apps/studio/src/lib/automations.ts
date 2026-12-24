@@ -25,6 +25,12 @@ export async function loadAutomations(source: StudioDataSource): Promise<StudioF
   });
 }
 
+/** What went wrong, as a sentence. A bare code from the server is not one. */
+export function problemText(reason: unknown, fallback: string): string {
+  const message = reason instanceof Error ? reason.message : '';
+  return /\s/.test(message) ? message : fallback;
+}
+
 export interface Word {
   readonly label: string;
   readonly tone: 'ok' | 'warn' | 'neutral';

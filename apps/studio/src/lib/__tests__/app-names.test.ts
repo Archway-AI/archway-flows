@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { appName, categoryName } from '../app-names';
+import { appName, purposeName } from '../app-names';
 import { listAllStudioTemplates } from '../standalone-catalog';
 
 describe('names in the template list', () => {
@@ -11,13 +11,14 @@ describe('names in the template list', () => {
     expect(appName('helpdesk')).toBe('Help Desk');
   });
 
-  it('lists each category once, whichever way its source writes it', () => {
-    expect(categoryName('commerce')).toBe(categoryName('Commerce'));
-    expect(categoryName('Helpdesk')).toBe('Help Desk');
-    expect(categoryName('crm')).toBe('CRM');
+  it('has a purpose for every template', () => {
+    expect(templates.filter(template => purposeName(template.category) === 'Other').map(template => template.slug)).toEqual([]);
+    expect(purposeName('Helpdesk')).toBe(purposeName('support'));
   });
 
-  it('describes amounts as money', () => {
-    expect(templates.filter(template => /\bcents\b/i.test(template.description ?? ''))).toEqual([]);
+  it('describes every template without technical words or long dashes', () => {
+    const technical = /\b(cents|basis points|bps|webhooks?|sku|cfr|lane|cryptographic|warrant|deterministic|idempotent|provision\w*|schema|payload|action ledger|flow)\b|\u2014/i;
+    const said = templates.filter(template => technical.test(`${template.title} ${template.description}`));
+    expect(said.map(template => template.slug)).toEqual([]);
   });
 });

@@ -12,10 +12,20 @@ export function appName(slug: string): string {
   return NAMES.get(slug) ?? slug;
 }
 
-/** A template category as a label. The two template sources write it differently. */
-export function categoryName(category: string): string {
-  const slug = category.toLowerCase();
-  return slug === 'crm' || slug === 'helpdesk'
-    ? appName(slug)
-    : category.charAt(0).toUpperCase() + category.slice(1);
+const PURPOSES: Readonly<Record<string, string>> = {
+  commerce: 'Orders & shipping',
+  operations: 'Orders & shipping',
+  subscriptions: 'Subscriptions & renewals',
+  reviews: 'Support & reviews',
+  helpdesk: 'Support & reviews',
+  support: 'Support & reviews',
+  campaigns: 'Marketing & tests',
+  convert: 'Marketing & tests',
+  crm: 'Sales & leads',
+  payments: 'Payments',
+};
+
+/** What a template is for. The two template sources write their categories differently. */
+export function purposeName(category: string): string {
+  return PURPOSES[category.toLowerCase()] ?? 'Other';
 }
