@@ -1837,6 +1837,7 @@ export function FlowsStudioWorkspace({
   );
   const backGuardRef = useRef<BackGuard | null>(null);
   const leavingRef = useRef(false);
+  const keyHeldRef = useRef(false);
   const leavingTimerRef = useRef(0);
   const markLeaving = useCallback(() => {
     leavingRef.current = true;
@@ -1885,16 +1886,37 @@ export function FlowsStudioWorkspace({
     backGuard.arm();
     document.addEventListener('click', onClick, true);
     window.addEventListener('beforeunload', onBeforeUnload);
-    window.addEventListener('popstate', backGuard.onPopState);
     return () => {
       document.removeEventListener('click', onClick, true);
       window.removeEventListener('beforeunload', onBeforeUnload);
-      window.removeEventListener('popstate', backGuard.onPopState);
       queueMicrotask(() => {
         if (mountedRef.current && !leavingRef.current && !unsavedRef.current) backGuard.disarm();
       });
     };
   }, [unsaved, leaveGuard, markLeaving]);
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      keyHeldRef.current = event.repeat;
+    };
+    const onRelease = () => {
+      keyHeldRef.current = false;
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('keyup', onRelease, true);
+    window.addEventListener('pointerdown', onRelease, true);
+    window.addEventListener('blur', onRelease);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('keyup', onRelease, true);
+      window.removeEventListener('pointerdown', onRelease, true);
+      window.removeEventListener('blur', onRelease);
+    };
+  }, []);
+  useEffect(() => {
+    const onPop = () => backGuardRef.current?.onPopState();
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
   useEffect(() => {
     if (panelFocusSeq === 0) return;
     let attempts = 0;
@@ -2015,6 +2037,10 @@ export function FlowsStudioWorkspace({
     void handleSaveDraft().finally(restore);
   });
   publishHandlerRef.current = guardBusy(isBusy, () => {
+    if (keyHeldRef.current) {
+      editPublishGuard.markEdit();
+      return;
+    }
     if (!editPublishGuard.allowsPublish()) return;
     if (publishBlocked(checkReport)) {
       openCheck({ focusFirst: true });

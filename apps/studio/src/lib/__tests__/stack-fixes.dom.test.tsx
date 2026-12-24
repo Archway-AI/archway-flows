@@ -26,6 +26,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   if (active) {
     const current = active;
     active = null;
@@ -211,20 +212,152 @@ function lineOf(host: ParentNode) {
 }
 
 describe('stack item 1: Publish is ignored right after Edit', () => {
-  it('does not publish within 250 ms of Edit and publishes after 650 ms', async () => {
+  it('does not publish within 250 ms of Edit and publishes 650 ms after the blocked try', async () => {
     const { host, publishFlow } = await mount(publishableFlow(), { mode: 'view' });
     await click(button(host, 'Edit'));
     await settle(250);
     await click(button(host, 'Publish'));
     await settle(40);
     expect(publishFlow).not.toHaveBeenCalled();
-    await settle(400);
+    await settle(650);
     await click(button(host, 'Publish'));
     await settle(80);
     const confirm = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(item => /^Publish$/.test((item.textContent ?? '').trim()) && item.closest('[role="dialog"], [role="alertdialog"]'));
     if (confirm) await click(confirm);
     await settle(80);
     expect(publishFlow).toHaveBeenCalledTimes(1);
+  });
+});
+
+async function hold(repeat: boolean) {
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', repeat, bubbles: true, cancelable: true }));
+  });
+}
+
+async function release() {
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true, cancelable: true }));
+  });
+}
+
+async function confirmPublish() {
+  await settle(80);
+  const confirm = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(item => /^Publish$/.test((item.textContent ?? '').trim()) && item.closest('[role="dialog"], [role="alertdialog"]'));
+  if (confirm) await click(confirm);
+  await settle(80);
+}
+
+describe('review round 3: a held Enter key never publishes', () => {
+  it.each(['Edit', 'Publish'])('ignores repeated Enter at 450 ms and 1,900 ms after %s and publishes on a fresh press', async origin => {
+    const { host, publishFlow } = await mount(publishableFlow(), { mode: origin === 'Edit' ? 'view' : 'edit' });
+    if (origin === 'Edit') await click(button(host, 'Edit'));
+    await hold(false);
+    for (const wait of [450, 1450]) {
+      await settle(wait);
+      await hold(true);
+      await click(button(host, 'Publish'));
+      await confirmPublish();
+      expect(publishFlow).not.toHaveBeenCalled();
+    }
+    await release();
+    await settle(100);
+    await hold(false);
+    await click(button(host, 'Publish'));
+    await confirmPublish();
+    expect(publishFlow).not.toHaveBeenCalled();
+    await release();
+    await settle(700);
+    await hold(false);
+    await click(button(host, 'Publish'));
+    await confirmPublish();
+    expect(publishFlow).toHaveBeenCalledTimes(1);
+  });
+});
+
+function stubHistoryGo() {
+  return vi.spyOn(window.history, 'go').mockImplementation(() => {
+    setTimeout(() => window.dispatchEvent(new PopStateEvent('popstate')), 0);
+  });
+}
+
+describe('review round 3: Back keeps guarding unsaved work', () => {
+  async function pressBack() {
+    await act(async () => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await settle(20);
+  }
+
+  async function removeLine(host: ParentNode) {
+    await click(lineOf(host)?.querySelector('button'));
+  }
+
+  const leaveTitle = () => document.body.textContent?.includes('You have unsaved changes') ?? false;
+
+  async function stay() {
+    await click(button(document.body, 'Stay'));
+    await settle(20);
+  }
+
+  it('opens the leave guard after type, save, type, back', async () => {
+    stubHistoryGo();
+    const { host, saveDraft } = await mount(goesToFlow(), { mode: 'edit', node: 'route' });
+    await removeLine(host);
+    await click(button(host, 'Save draft'));
+    await settle(50);
+    expect(saveDraft).toHaveBeenCalled();
+    await removeLine(host);
+    await pressBack();
+    expect(leaveTitle()).toBe(true);
+    await stay();
+    expect(leaveTitle()).toBe(false);
+    await pressBack();
+    expect(leaveTitle()).toBe(true);
+  });
+
+  it('opens the leave guard after type, undo, redo, back', async () => {
+    stubHistoryGo();
+    const { host } = await mount(goesToFlow(), { mode: 'edit', node: 'route' });
+    await removeLine(host);
+    await click(host.querySelector('[aria-label="Undo"]'));
+    await click(host.querySelector('[aria-label="Redo"]'));
+    await pressBack();
+    expect(leaveTitle()).toBe(true);
+    await stay();
+    await pressBack();
+    expect(leaveTitle()).toBe(true);
+  });
+
+  it('steps one page back on Save draft and leave', async () => {
+    const go = stubHistoryGo();
+    const { host } = await mount(goesToFlow(), { mode: 'edit', node: 'route' });
+    await removeLine(host);
+    await pressBack();
+    expect(leaveTitle()).toBe(true);
+    await click(button(document.body, 'Save draft and leave'));
+    await settle(80);
+    expect(go.mock.calls.map(call => call[0])).toEqual([-1, -1]);
+  });
+
+  it('does not ask when only the hash changes, by popstate or by anchor click', async () => {
+    const go = stubHistoryGo();
+    const { host } = await mount(goesToFlow(), { mode: 'edit', node: 'route' });
+    await removeLine(host);
+    const skip = document.createElement('a');
+    skip.href = '#main-content';
+    skip.textContent = 'Skip to main content';
+    host.appendChild(skip);
+    await click(skip);
+    expect(leaveTitle()).toBe(false);
+    window.history.replaceState(window.history.state, '', '#main-content');
+    await pressBack();
+    expect(leaveTitle()).toBe(false);
+    expect(go).not.toHaveBeenCalled();
+    window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search);
+    await pressBack();
+    expect(leaveTitle()).toBe(false);
+    window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search);
   });
 });
 

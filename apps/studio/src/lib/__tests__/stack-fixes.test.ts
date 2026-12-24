@@ -10,6 +10,7 @@ import {
   failurePercentText,
   noRunsText,
 } from '../flow-analytics';
+import { createLeaveLinkHandler } from '../workspace-guards';
 import { friendlyStepText } from '../friendly-text';
 import { buildGoesToRows, removeLineTo } from '../goes-to';
 import {
@@ -44,9 +45,21 @@ describe('stack item 1: the Edit to Publish guard', () => {
     guard.markEdit();
     clock += 250;
     expect(guard.allowsPublish()).toBe(false);
-    clock += 400;
+    clock += 650;
     expect(guard.allowsPublish()).toBe(true);
     expect(PUBLISH_AFTER_EDIT_QUIET_MS).toBe(600);
+  });
+
+  it('restarts the 600 ms window at each blocked try', () => {
+    let clock = 0;
+    const guard = createEditPublishGuard(() => clock);
+    guard.markEdit();
+    clock += 450;
+    expect(guard.allowsPublish()).toBe(false);
+    clock += 450;
+    expect(guard.allowsPublish()).toBe(false);
+    clock += 650;
+    expect(guard.allowsPublish()).toBe(true);
   });
 });
 
@@ -226,6 +239,78 @@ describe('stack item 8: the back guard', () => {
     guard.onPopState();
     expect(onLeaving).toHaveBeenCalledTimes(1);
     expect(position()).toBe(0);
+  });
+
+  it('steps once on the proceed after a save already disarmed the guard', () => {
+    const { history } = fakeHistory();
+    let proceed: () => void = () => undefined;
+    const guard = createBackGuard({
+      history,
+      href: () => '/f',
+      isUnsaved: () => true,
+      request: next => {
+        proceed = next;
+        return true;
+      },
+    });
+    guard.arm();
+    history.go(-1);
+    guard.onPopState();
+    guard.disarm();
+    vi.mocked(history.go).mockClear();
+    proceed();
+    expect(vi.mocked(history.go).mock.calls).toEqual([[-1]]);
+  });
+
+  it('keeps asking on repeated back after a stay', () => {
+    const { history } = fakeHistory();
+    const request = vi.fn(() => true);
+    const guard = createBackGuard({ history, href: () => '/f', isUnsaved: () => true, request });
+    guard.arm();
+    history.go(-1);
+    guard.onPopState();
+    history.go(-1);
+    guard.onPopState();
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it('ignores a step that changes only the hash', () => {
+    const { history } = fakeHistory();
+    let href = 'https://x.test/f?mode=edit';
+    const request = vi.fn(() => true);
+    const guard = createBackGuard({ history, href: () => href, isUnsaved: () => true, request });
+    guard.arm();
+    href = 'https://x.test/f?mode=edit#main-content';
+    guard.onPopState();
+    expect(request).not.toHaveBeenCalled();
+    expect(history.go).not.toHaveBeenCalled();
+    expect(guard.isArmed()).toBe(true);
+  });
+
+  it('does not intercept a link that changes only the hash', () => {
+    const guard = { request: vi.fn(() => true) };
+    const handle = createLeaveLinkHandler({
+      guard,
+      isUnsaved: () => true,
+      location: { href: 'https://x.test/f?mode=edit', origin: 'https://x.test' },
+      navigate: vi.fn(),
+    });
+    for (const href of ['#main-content', '/f?mode=edit#main-content', 'https://x.test/f?mode=edit#top']) {
+      const anchor = { getAttribute: (name: string) => (name === 'href' ? href : null), hasAttribute: () => false };
+      const handled = handle({
+        target: { closest: () => anchor },
+        button: 0,
+        metaKey: false,
+        ctrlKey: false,
+        shiftKey: false,
+        altKey: false,
+        defaultPrevented: false,
+        preventDefault: vi.fn(),
+        stopImmediatePropagation: vi.fn(),
+      });
+      expect(handled).toBe(false);
+    }
+    expect(guard.request).not.toHaveBeenCalled();
   });
 
   it('goes straight back when nothing is unsaved', () => {

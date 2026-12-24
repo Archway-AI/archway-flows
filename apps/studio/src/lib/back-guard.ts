@@ -22,9 +22,16 @@ export interface BackGuard {
 export function createBackGuard(input: BackGuardInput): BackGuard {
   let armed = false;
   let ignored = 0;
+  let hash = '';
+  const hashNow = () => {
+    const href = input.href();
+    const at = href.indexOf('#');
+    return at < 0 ? '' : href.slice(at);
+  };
   const arm = () => {
     if (armed) return;
     armed = true;
+    hash = hashNow();
     input.history.pushState(input.history.state, '', input.href());
   };
   const step = (delta: number) => {
@@ -45,6 +52,10 @@ export function createBackGuard(input: BackGuardInput): BackGuard {
         return;
       }
       if (!armed) return;
+      if (hashNow() !== hash) {
+        hash = hashNow();
+        return;
+      }
       armed = false;
       if (!input.isUnsaved()) {
         step(-1);
@@ -52,9 +63,10 @@ export function createBackGuard(input: BackGuardInput): BackGuard {
       }
       arm();
       input.request(() => {
+        const steps = armed ? -2 : -1;
         armed = false;
         input.onLeaving?.();
-        step(-2);
+        step(steps);
       });
     },
   };

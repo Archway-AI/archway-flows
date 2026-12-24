@@ -71,7 +71,11 @@ export function createEditPublishGuard(now: () => number = () => Date.now()): Ed
     markEdit: () => {
       editedAt = now();
     },
-    allowsPublish: () => editedAt === null || now() - editedAt >= PUBLISH_AFTER_EDIT_QUIET_MS,
+    allowsPublish: () => {
+      if (editedAt === null || now() - editedAt >= PUBLISH_AFTER_EDIT_QUIET_MS) return true;
+      editedAt = now();
+      return false;
+    },
   };
 }
 
