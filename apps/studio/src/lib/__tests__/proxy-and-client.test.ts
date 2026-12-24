@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { createApiDataSource, FlowsApiClient } from '../api-client';
-import { GET, POST } from '../../app/api/flows/[...path]/route';
+import { GET, POST, PUT } from '../../app/api/flows/[...path]/route';
 
 describe('FlowsApiClient browser fetch receiver safety', () => {
   const originalFetch = globalThis.fetch;
@@ -191,7 +191,7 @@ describe('Studio /api/flows proxy CSRF, host pinning, and caller auth isolation'
     expect(seenAuth).toEqual(['Bearer caller-oidc-jwt', 'Bearer static-admin-token']);
   });
 
-  it('allows Wave 5C recent-events, shadow-replay, and run bundle routes and rejects wrong methods', async () => {
+  it('allows Wave 5C recent-events, past-run comparison, run bundle, and connected-account routes and rejects wrong methods', async () => {
     process.env.ARCHWAY_FLOWS_API_URL = 'http://127.0.0.1:4101';
     const seen: Array<{ url: string; method: string }> = [];
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -253,10 +253,34 @@ describe('Studio /api/flows proxy CSRF, host pinning, and caller auth isolation'
     );
     expect(badGetShadow.status).toBe(403);
 
+    const okGetBindings = await GET(
+      new NextRequest('http://127.0.0.1:4102/api/flows/v1/connect/bindings', {
+        headers: { host: '127.0.0.1:4102', 'sec-fetch-site': 'same-origin', authorization: 'Bearer caller-token' },
+      }),
+      { params: Promise.resolve({ path: ['v1', 'connect', 'bindings'] }) },
+    );
+    expect(okGetBindings.status).toBe(200);
+
+    const badPutBinding = await PUT(
+      new NextRequest('http://127.0.0.1:4102/api/flows/v1/connect/bindings/crm-main', {
+        method: 'PUT',
+        headers: {
+          host: '127.0.0.1:4102',
+          'sec-fetch-site': 'same-origin',
+          authorization: 'Bearer caller-token',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({}),
+      }),
+      { params: Promise.resolve({ path: ['v1', 'connect', 'bindings', 'crm-main'] }) },
+    );
+    expect(badPutBinding.status).toBe(403);
+
     expect(seen).toEqual([
       { url: 'http://127.0.0.1:4101/v1/flows/order-vip/recent-events', method: 'GET' },
       { url: 'http://127.0.0.1:4101/v1/runs/run_123/bundle', method: 'GET' },
       { url: 'http://127.0.0.1:4101/v1/flows/order-vip/shadow-replay', method: 'POST' },
+      { url: 'http://127.0.0.1:4101/v1/connect/bindings', method: 'GET' },
     ]);
   });
 });

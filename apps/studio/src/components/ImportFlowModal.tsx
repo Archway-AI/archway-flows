@@ -2,20 +2,23 @@
 
 import type { N8nCredentialMapping } from '@archwayai/flows-config';
 import type { OpenApiAuthKind } from '@archwayai/flows-extensions/openapi-pack';
-import { AlertCircle, CheckCircle2, Copy, Download, FileUp, TriangleAlert, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Copy, Download, ExternalLink, FileUp, RefreshCw, TriangleAlert, X } from 'lucide-react';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
-  applyCredentialMappingDrafts,
+  applyImportAccounts,
+  chooseImportAccount,
   commitImportedStudioFlow,
-  createCredentialMappingDrafts,
   formatConnectPackJson,
   IMPORT_GRAPH_LIMITS,
   MAX_IMPORT_FILE_BYTES,
   previewStudioImport,
-  resolveCredentialMappingRows,
+  resolveImportAccounts,
+  seedImportAccountDrafts,
   syncCredentialRefProfile,
   type CredentialMappingDraft,
   type CredentialMappingRowState,
+  type ImportAccountRow,
+  type ImportAccountStep,
   type ImportGraphPreview,
   type ImportPlaceholderWarning,
   type LiquidTranslationPreviewRow,
@@ -24,6 +27,7 @@ import {
 import { isSlugConflictError } from '../lib/overview';
 import { handleTablistKeyDown } from '../lib/tabs';
 import type { StudioDataSource, StudioFlow } from '../lib/types';
+import { getDefaultWave5cClient, type ConnectedAccount, type ConnectedAccountsResult } from '../lib/wave5c-api';
 import '../wave5c.css';
 
 const IMPORT_TABS: readonly StudioImportTab[] = ['n8n', 'shopify', 'openapi'];
@@ -32,100 +36,214 @@ const LIQUID_ROWS_SHOWN = 24;
 const PLACEHOLDERS_SHOWN = 20;
 const GRAPH_MARGIN = 8;
 
+export type ConnectedAccountsState =
+  | { readonly phase: 'loading' }
+  | { readonly phase: 'ok'; readonly accounts: readonly ConnectedAccount[] }
+  | { readonly phase: 'unavailable'; readonly reason: string };
+
+export function buildConnectionsHref(connectConsoleUrl: string | undefined): string {
+  if (!connectConsoleUrl) return '/settings';
+  try {
+    const base = new URL(connectConsoleUrl);
+    if (base.protocol !== 'https:' && base.protocol !== 'http:') return '/settings';
+    return `${base.origin}${base.pathname.replace(/\/+$/, '')}/connect`;
+  } catch {
+    return '/settings';
+  }
+}
+
+function stepList(steps: readonly ImportAccountStep[]): string {
+  const titles = steps.map(step => step.title);
+  if (titles.length <= 1) return titles[0] ?? '';
+  return `${titles.slice(0, -1).join(', ')} and ${titles[titles.length - 1]}`;
+}
+
+function AccountRow({
+  row,
+  baseId,
+  index,
+  accountsState,
+  connectionsHref,
+  disabled,
+  onChooseAccount,
+}: {
+  row: ImportAccountRow;
+  baseId: string;
+  index: number;
+  accountsState: ConnectedAccountsState;
+  connectionsHref: string;
+  disabled: boolean;
+  onChooseAccount: (row: ImportAccountRow, profileSlug: string) => void;
+}) {
+  const selectId = `${baseId}-account-${index}`;
+  const { need } = row;
+  const options = row.fits.length > 0 ? row.fits : row.others;
+  return (
+    <li className={`w5c-import-credential${row.connected ? ' is-ready' : ' is-attention'}`}>
+      <div className="w5c-import-credential-head">
+        <span className="w5c-import-status">
+          {row.connected ? <CheckCircle2 size={14} aria-hidden="true" /> : <AlertCircle size={14} aria-hidden="true" />}
+          <span>{row.connected ? 'Connected' : 'Needs an account'}</span>
+        </span>
+        <strong>{need.serviceLabel}</strong>
+        <span className="studio-muted">{`Used by ${stepList(need.steps)}`}</span>
+      </div>
+      {accountsState.phase === 'ok' && options.length > 0 && (
+        <label className="studio-field" htmlFor={selectId}>
+          <span className="studio-field-label">
+            {row.fits.length > 0 ? 'Account' : 'Or choose another connected account'}
+          </span>
+          <select
+            id={selectId}
+            className="studio-input"
+            disabled={disabled}
+            value={row.chosen}
+            onChange={event => onChooseAccount(row, event.target.value)}
+          >
+            <option value="">Choose later</option>
+            {options.map(account => (
+              <option key={account.profileSlug} value={account.profileSlug}>
+                {account.displayName}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {accountsState.phase === 'ok' && row.fits.length === 0 && !row.connected && (
+        <a className="studio-button w5c-import-connect" href={connectionsHref} target="_blank" rel="noopener noreferrer">
+          <ExternalLink size={13} aria-hidden="true" />
+          <span>{`Connect ${need.serviceLabel}`}</span>
+        </a>
+      )}
+    </li>
+  );
+}
+
 export function CredentialMappingChecklist({
   rows,
-  profileConflict,
+  developerRows,
+  accountsState,
+  connectionsHref = '/settings',
+  blockingError = '',
   disabled = false,
-  onChange,
+  onChooseAccount,
+  onDeveloperChange,
+  onCheckAgain,
 }: {
-  rows: readonly CredentialMappingRowState[];
-  profileConflict: string;
+  rows: readonly ImportAccountRow[];
+  developerRows: readonly CredentialMappingRowState[];
+  accountsState: ConnectedAccountsState;
+  connectionsHref?: string;
+  blockingError?: string;
   disabled?: boolean;
-  onChange: (draft: CredentialMappingDraft) => void;
+  onChooseAccount: (row: ImportAccountRow, profileSlug: string) => void;
+  onDeveloperChange: (draft: CredentialMappingDraft) => void;
+  onCheckAgain?: () => void;
 }) {
   const baseId = useId();
-  const mapped = rows.filter(row => row.ready).length;
+  const connected = rows.filter(row => row.connected).length;
+  const waiting = rows.filter(row => !row.connected).flatMap(row => row.need.steps);
   return (
     <section className="w5c-import-section" aria-labelledby={`${baseId}-title`}>
       <div className="studio-field-heading">
         <span id={`${baseId}-title`} className="studio-field-label">
-          Connect credentials
+          Accounts
         </span>
-        <span className="studio-test-chip mono">
-          {mapped} of {rows.length} mapped
+        <span className="studio-test-chip">
+          {connected} of {rows.length} connected
         </span>
+        {onCheckAgain && (
+          <button type="button" className="studio-button" disabled={disabled || accountsState.phase === 'loading'} onClick={onCheckAgain}>
+            <RefreshCw size={13} aria-hidden="true" />
+            <span>Check again</span>
+          </button>
+        )}
       </div>
-      <p className="studio-muted">
-        Point each n8n credential at a reference stored in Archway Connect. Flows keeps the reference only.
-      </p>
-      <ul className="w5c-import-credentials">
-        {rows.map((row, index) => {
-          const errorId = `${baseId}-error-${index}`;
-          return (
-            <li
-              key={row.mapping.id}
-              className={`w5c-import-credential${row.ready ? ' is-ready' : ' is-attention'}`}
-            >
-              <div className="w5c-import-credential-head">
-                <span className="w5c-import-status">
-                  {row.ready ? (
-                    <CheckCircle2 size={14} aria-hidden="true" />
-                  ) : (
-                    <AlertCircle size={14} aria-hidden="true" />
-                  )}
-                  <span>{row.ready ? 'Ready' : 'Needs attention'}</span>
-                </span>
-                <strong>{row.mapping.n8nNodeName}</strong>
-                <span className="studio-muted mono">{row.mapping.credentialType}</span>
-                <span className="studio-muted">{row.mapping.credentialName}</span>
-                {row.mapping.required && <span className="studio-required">Required</span>}
-                {row.mapping.targetFlowNodeId === '' && (
-                  <span className="studio-muted">Step not imported</span>
-                )}
-              </div>
-              <div className="studio-two-col">
-                <label className="studio-field">
-                  <span className="studio-field-label">Connect profile</span>
-                  <input
-                    className="studio-input mono"
-                    spellCheck={false}
-                    autoComplete="off"
-                    disabled={disabled}
-                    aria-invalid={!row.ready}
-                    aria-describedby={row.error ? errorId : undefined}
-                    value={row.draft.connectProfile}
-                    onChange={event => onChange(syncCredentialRefProfile(row.draft, event.target.value))}
-                  />
-                </label>
-                <label className="studio-field">
-                  <span className="studio-field-label">Credential reference</span>
-                  <input
-                    className="studio-input mono"
-                    spellCheck={false}
-                    autoComplete="off"
-                    disabled={disabled}
-                    aria-invalid={!row.ready}
-                    aria-describedby={row.error ? errorId : undefined}
-                    placeholder={`connect:${row.draft.connectProfile || 'profile'}/key`}
-                    value={row.draft.credentialRef}
-                    onChange={event => onChange({ ...row.draft, credentialRef: event.target.value })}
-                  />
-                </label>
-              </div>
-              {row.error && (
-                <p id={errorId} className="w5c-import-inline-error" role="alert">
-                  {row.error}
-                </p>
-              )}
-            </li>
-          );
-        })}
-      </ul>
-      {profileConflict && (
-        <p className="w5c-import-inline-error" role="alert">
-          {profileConflict}
+      {accountsState.phase === 'loading' && (
+        <p className="studio-muted" role="status">
+          Loading connected accounts…
         </p>
       )}
+      {accountsState.phase === 'unavailable' && (
+        <p className="studio-muted" role="status">
+          {`${accountsState.reason} You can still finish the import and choose accounts later.`}
+        </p>
+      )}
+      <ul className="w5c-import-credentials">
+        {rows.map((row, index) => (
+          <AccountRow
+            key={row.need.key}
+            row={row}
+            baseId={baseId}
+            index={index}
+            accountsState={accountsState}
+            connectionsHref={connectionsHref}
+            disabled={disabled}
+            onChooseAccount={onChooseAccount}
+          />
+        ))}
+      </ul>
+      {waiting.length > 0 && (
+        <p className="studio-muted">
+          {`${waiting.length === 1 ? '1 step still needs' : `${waiting.length} steps still need`} a connected account. The draft opens anyway, and Check lists ${waiting.length === 1 ? 'it' : 'them'}. Only publishing waits.`}
+        </p>
+      )}
+      {blockingError && (
+        <p className="w5c-import-inline-error" role="alert">
+          {blockingError}
+        </p>
+      )}
+      <details className="w5c-import-developers">
+        <summary>For developers</summary>
+        <ul className="w5c-import-credentials">
+          {developerRows.map((row, index) => {
+            const errorId = `${baseId}-error-${index}`;
+            return (
+              <li key={row.mapping.id} className="w5c-import-credential">
+                <div className="w5c-import-credential-head">
+                  <strong>{row.mapping.n8nNodeName}</strong>
+                  <span className="studio-muted mono">{row.mapping.credentialType}</span>
+                  {row.mapping.targetFlowNodeId === '' && <span className="studio-muted">Step not imported</span>}
+                </div>
+                <div className="studio-two-col">
+                  <label className="studio-field">
+                    <span className="studio-field-label">Connect profile</span>
+                    <input
+                      className="studio-input mono"
+                      spellCheck={false}
+                      autoComplete="off"
+                      disabled={disabled}
+                      aria-invalid={!row.ready}
+                      aria-describedby={row.error ? errorId : undefined}
+                      value={row.draft.connectProfile}
+                      onChange={event => onDeveloperChange(syncCredentialRefProfile(row.draft, event.target.value))}
+                    />
+                  </label>
+                  <label className="studio-field">
+                    <span className="studio-field-label">Reference</span>
+                    <input
+                      className="studio-input mono"
+                      spellCheck={false}
+                      autoComplete="off"
+                      disabled={disabled}
+                      aria-invalid={!row.ready}
+                      aria-describedby={row.error ? errorId : undefined}
+                      placeholder={`connect:${row.draft.connectProfile || 'profile'}/key`}
+                      value={row.draft.credentialRef}
+                      onChange={event => onDeveloperChange({ ...row.draft, credentialRef: event.target.value })}
+                    />
+                  </label>
+                </div>
+                {row.error && (
+                  <p id={errorId} className="w5c-import-inline-error" role="alert">
+                    {row.error}
+                  </p>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      </details>
     </section>
   );
 }
@@ -134,13 +252,13 @@ export function LiquidTranslationTable({ rows }: { rows: readonly LiquidTranslat
   const shown = rows.slice(0, LIQUID_ROWS_SHOWN);
   return (
     <section className="w5c-import-section">
-      <span className="studio-field-label">Liquid translations ({rows.length})</span>
+      <span className="studio-field-label">Translated text ({rows.length})</span>
       <div className="w5c-import-table-wrap">
         <table className="w5c-import-liquid">
           <thead>
             <tr>
-              <th scope="col">Original Liquid</th>
-              <th scope="col">Flows $expr</th>
+              <th scope="col">In Shopify Flow</th>
+              <th scope="col">In this flow</th>
             </tr>
           </thead>
           <tbody>
@@ -178,7 +296,7 @@ export function LiquidTranslationTable({ rows }: { rows: readonly LiquidTranslat
       </div>
       {rows.length > shown.length && (
         <p className="studio-muted">
-          Showing {shown.length} of {rows.length} Liquid translations.
+          Showing {shown.length} of {rows.length} translations.
         </p>
       )}
     </section>
@@ -289,7 +407,21 @@ export interface ImportFlowModalProps {
   dataSource: StudioDataSource;
   initialTab?: StudioImportTab;
   onClose: () => void;
-  onImportedFlow: (flow: StudioFlow) => void;
+  onImportedFlow: (flow: StudioFlow, details?: ImportedFlowDetails) => void;
+  loadConnectedAccounts?: () => Promise<ConnectedAccountsResult>;
+  connectConsoleUrl?: string;
+}
+
+export interface ImportedFlowDetails {
+  readonly stepsNeedingAccount: readonly ImportAccountStep[];
+}
+
+function defaultLoadConnectedAccounts(): Promise<ConnectedAccountsResult> {
+  return getDefaultWave5cClient().fetchConnectedAccounts();
+}
+
+function toAccountsState(result: ConnectedAccountsResult): ConnectedAccountsState {
+  return result.status === 'ok' ? { phase: 'ok', accounts: result.accounts } : { phase: 'unavailable', reason: result.reason };
 }
 
 export function ImportFlowModal({
@@ -298,6 +430,8 @@ export function ImportFlowModal({
   initialTab = 'n8n',
   onClose,
   onImportedFlow,
+  loadConnectedAccounts = defaultLoadConnectedAccounts,
+  connectConsoleUrl,
 }: ImportFlowModalProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
@@ -320,6 +454,31 @@ export function ImportFlowModal({
   const busyRef = useRef(false);
   busyRef.current = busy;
   const fileLoadSeqRef = useRef(0);
+  const [accountsState, setAccountsState] = useState<ConnectedAccountsState>({ phase: 'loading' });
+  const accountsSeqRef = useRef(0);
+  const loadAccountsRef = useRef(loadConnectedAccounts);
+  loadAccountsRef.current = loadConnectedAccounts;
+
+  function refreshAccounts() {
+    const seq = ++accountsSeqRef.current;
+    setAccountsState({ phase: 'loading' });
+    loadAccountsRef.current().then(
+      result => {
+        if (seq === accountsSeqRef.current) setAccountsState(toAccountsState(result));
+      },
+      (reason: unknown) => {
+        if (seq !== accountsSeqRef.current) return;
+        setAccountsState({
+          phase: 'unavailable',
+          reason: reason instanceof Error && reason.message ? reason.message : 'Connected accounts could not be loaded.',
+        });
+      },
+    );
+  }
+
+  useEffect(() => {
+    if (open) refreshAccounts();
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -389,18 +548,25 @@ export function ImportFlowModal({
 
   const credentialMappings =
     preview?.kind === 'flow' ? preview.credentialMappings : NO_CREDENTIAL_MAPPINGS;
+  const connectedAccounts = accountsState.phase === 'ok' ? accountsState.accounts : null;
   const credentialKey = useMemo(() => JSON.stringify(credentialMappings), [credentialMappings]);
+  const accountsKey = useMemo(() => JSON.stringify(connectedAccounts), [connectedAccounts]);
   const [credentialDraftKey, setCredentialDraftKey] = useState(credentialKey);
+  const [accountsDraftKey, setAccountsDraftKey] = useState(accountsKey);
   const [credentialDrafts, setCredentialDrafts] = useState<Record<string, CredentialMappingDraft>>(() =>
-    createCredentialMappingDrafts(credentialMappings),
+    seedImportAccountDrafts(credentialMappings, connectedAccounts),
   );
   if (credentialDraftKey !== credentialKey) {
     setCredentialDraftKey(credentialKey);
-    setCredentialDrafts(createCredentialMappingDrafts(credentialMappings));
+    setAccountsDraftKey(accountsKey);
+    setCredentialDrafts(seedImportAccountDrafts(credentialMappings, connectedAccounts));
+  } else if (accountsDraftKey !== accountsKey) {
+    setAccountsDraftKey(accountsKey);
+    setCredentialDrafts(seedImportAccountDrafts(credentialMappings, connectedAccounts, credentialDrafts));
   }
-  const credentialState = useMemo(
-    () => resolveCredentialMappingRows(credentialMappings, credentialDrafts),
-    [credentialMappings, credentialDrafts],
+  const accountState = useMemo(
+    () => resolveImportAccounts(credentialMappings, connectedAccounts, credentialDrafts),
+    [credentialMappings, connectedAccounts, credentialDrafts],
   );
 
   if (!open) return null;
@@ -442,13 +608,15 @@ export function ImportFlowModal({
       return;
     }
     let definition = preview.definition;
+    let stepsNeedingAccount: readonly ImportAccountStep[] = [];
     if (preview.credentialMappings.length > 0) {
-      const mapped = applyCredentialMappingDrafts(definition, preview.credentialMappings, credentialDrafts);
+      const mapped = applyImportAccounts(definition, preview.credentialMappings, connectedAccounts, credentialDrafts);
       if (!mapped.ok) {
         setCommitError(mapped.error);
         return;
       }
       definition = mapped.definition;
+      stepsNeedingAccount = mapped.stepsNeedingAccount;
     }
     setBusy(true);
     setCommitError('');
@@ -459,7 +627,7 @@ export function ImportFlowModal({
         definition,
         explicitSlug || undefined,
       );
-      onImportedFlow(saved);
+      onImportedFlow(saved, { stepsNeedingAccount });
       onClose();
     } catch (reason) {
       setCommitError(
@@ -508,7 +676,7 @@ export function ImportFlowModal({
       preview.kind === 'flow' &&
       preview.ok &&
       preview.definition &&
-      credentialState.ok,
+      accountState.blockingError === '',
   );
   const canExportPack = Boolean(
     !fileError && preview && preview.kind === 'openapi' && preview.ok && preview.pack,
@@ -786,13 +954,21 @@ export function ImportFlowModal({
 
                 {preview.kind === 'flow' && preview.credentialMappings.length > 0 && (
                   <CredentialMappingChecklist
-                    rows={credentialState.rows}
-                    profileConflict={credentialState.profileConflict}
+                    rows={accountState.rows}
+                    developerRows={accountState.developerRows}
+                    accountsState={accountsState}
+                    connectionsHref={buildConnectionsHref(connectConsoleUrl)}
+                    blockingError={accountState.blockingError}
                     disabled={busy}
-                    onChange={draft => {
+                    onChooseAccount={(row, profileSlug) => {
+                      setCommitError('');
+                      setCredentialDrafts(prev => chooseImportAccount(prev, row.need, credentialMappings, profileSlug));
+                    }}
+                    onDeveloperChange={draft => {
                       setCommitError('');
                       setCredentialDrafts(prev => ({ ...prev, [draft.id]: draft }));
                     }}
+                    onCheckAgain={refreshAccounts}
                   />
                 )}
 
@@ -869,7 +1045,7 @@ export function ImportFlowModal({
                 onClick={() => void handleCreateWorkflow()}
               >
                 <FileUp size={14} aria-hidden="true" />
-                <span>{busy ? 'Creating…' : 'Create workflow'}</span>
+                <span>{busy ? 'Creating…' : 'Create draft'}</span>
               </button>
             )}
           </div>

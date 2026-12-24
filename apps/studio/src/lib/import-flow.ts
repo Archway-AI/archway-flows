@@ -19,6 +19,7 @@ import { validateStudioUiMetadata } from './graph';
 import { isSlugConflictError } from './overview';
 import { hasForbiddenKeys } from './trigger-tester';
 import type { StudioDataSource, StudioFlow } from './types';
+import type { ConnectedAccount } from './wave5c-api';
 
 ensureBrowserBuffer();
 
@@ -569,6 +570,250 @@ export function applyCredentialMappingDrafts(
     return { ok: false, error: 'The mapped workflow would contain a raw credential, so it was not created.' };
   }
   return { ok: true, definition: mapped as unknown as StudioFlow };
+}
+
+export interface ImportAccountNeed {
+  readonly key: string;
+  readonly serviceLabel: string;
+  readonly matchKey: string;
+  readonly suggestedProfile: string;
+  readonly mappingIds: readonly string[];
+  readonly steps: readonly ImportAccountStep[];
+  readonly required: boolean;
+}
+
+export interface ImportAccountStep {
+  readonly nodeId: string;
+  readonly title: string;
+}
+
+export interface ImportAccountRow {
+  readonly need: ImportAccountNeed;
+  readonly fits: readonly ConnectedAccount[];
+  readonly others: readonly ConnectedAccount[];
+  readonly chosen: string;
+  readonly connected: boolean;
+}
+
+export interface ImportAccountState {
+  readonly rows: readonly ImportAccountRow[];
+  readonly developerRows: readonly CredentialMappingRowState[];
+  readonly stepsNeedingAccount: readonly ImportAccountStep[];
+  readonly blockingError: string;
+}
+
+const GENERIC_CREDENTIAL_RE = /^(http|oauth|oAuth)/;
+const SERVICE_WORD_OVERRIDES: Readonly<Record<string, string>> = { api: 'API', crm: 'CRM', sms: 'SMS', ai: 'AI', openai: 'OpenAI', github: 'GitHub', hubspot: 'HubSpot', mailchimp: 'Mailchimp' };
+
+const squash = (text: string): string => text.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+export function serviceLabelFor(mapping: Pick<N8nCredentialMapping, 'credentialType' | 'credentialName'>): string {
+  if (GENERIC_CREDENTIAL_RE.test(mapping.credentialType)) return mapping.credentialName.trim() || 'Web service';
+  const words = mapping.credentialType
+    .replace(/(?:OAuth2)?Api$/i, '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .split(/[\s_-]+/)
+    .filter(Boolean)
+    .map(word => SERVICE_WORD_OVERRIDES[word.toLowerCase()] ?? `${word.charAt(0).toUpperCase()}${word.slice(1)}`);
+  return words.join(' ') || mapping.credentialName.trim() || 'Web service';
+}
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return '';
+  }
+}
+
+export function groupImportAccountNeeds(mappings: readonly N8nCredentialMapping[]): ImportAccountNeed[] {
+  const groups = new Map<string, { mappings: N8nCredentialMapping[] }>();
+  for (const mapping of mappings) {
+    if (mapping.targetFlowNodeId === '') continue;
+    const key = mapping.resolved
+      ? `profile:${mapping.suggestedConnectProfile}`
+      : `service:${mapping.credentialType}:${mapping.credentialName}`;
+    const group = groups.get(key) ?? { mappings: [] };
+    group.mappings.push(mapping);
+    groups.set(key, group);
+  }
+  return [...groups.entries()].map(([key, group]) => {
+    const labels = [...new Set(group.mappings.map(serviceLabelFor))];
+    const serviceLabel = labels.length === 1 ? labels[0]! : `${labels.slice(0, -1).join(', ')} and ${labels[labels.length - 1]}`;
+    const steps = new Map<string, ImportAccountStep>();
+    for (const mapping of group.mappings) {
+      if (!steps.has(mapping.targetFlowNodeId)) steps.set(mapping.targetFlowNodeId, { nodeId: mapping.targetFlowNodeId, title: mapping.n8nNodeName });
+    }
+    return {
+      key,
+      serviceLabel,
+      matchKey: squash(labels[0] ?? ''),
+      suggestedProfile: group.mappings[0]!.suggestedConnectProfile,
+      mappingIds: group.mappings.map(mapping => mapping.id),
+      steps: [...steps.values()],
+      required: group.mappings.some(mapping => mapping.required),
+    };
+  });
+}
+
+export function fittingAccounts(need: ImportAccountNeed, accounts: readonly ConnectedAccount[]): ConnectedAccount[] {
+  return accounts.filter(account => {
+    if (!account.enabled) return false;
+    if (need.matchKey.length < 3) return account.profileSlug === need.suggestedProfile;
+    return (
+      squash(account.profileSlug).includes(need.matchKey) ||
+      squash(account.displayName).includes(need.matchKey) ||
+      squash(hostOf(account.url)).includes(need.matchKey)
+    );
+  });
+}
+
+function needDrafts(
+  need: ImportAccountNeed,
+  mappings: readonly N8nCredentialMapping[],
+  drafts: Readonly<Record<string, CredentialMappingDraft>>,
+): CredentialMappingDraft[] {
+  return need.mappingIds.flatMap(id => {
+    if (Object.hasOwn(drafts, id)) return [drafts[id]!];
+    const mapping = mappings.find(item => item.id === id);
+    return mapping ? [seedCredentialDraft(mapping)] : [];
+  });
+}
+
+function chosenProfile(drafts: readonly CredentialMappingDraft[], accounts: readonly ConnectedAccount[] | null): string {
+  const profiles = new Set(drafts.map(draft => draft.connectProfile));
+  if (profiles.size !== 1 || !accounts) return '';
+  const [profile] = profiles;
+  return accounts.some(account => account.enabled && account.profileSlug === profile) ? profile! : '';
+}
+
+export function chooseImportAccount(
+  drafts: Readonly<Record<string, CredentialMappingDraft>>,
+  need: ImportAccountNeed,
+  mappings: readonly N8nCredentialMapping[],
+  profileSlug: string,
+): Record<string, CredentialMappingDraft> {
+  const next: Record<string, CredentialMappingDraft> = { ...drafts };
+  for (const id of need.mappingIds) {
+    const mapping = mappings.find(item => item.id === id);
+    if (!mapping) continue;
+    const seed = seedCredentialDraft(mapping);
+    next[id] = profileSlug === '' ? seed : syncCredentialRefProfile(Object.hasOwn(drafts, id) ? drafts[id]! : seed, profileSlug);
+  }
+  return next;
+}
+
+export function seedImportAccountDrafts(
+  mappings: readonly N8nCredentialMapping[],
+  accounts: readonly ConnectedAccount[] | null,
+  current: Readonly<Record<string, CredentialMappingDraft>> = createCredentialMappingDrafts(mappings),
+): Record<string, CredentialMappingDraft> {
+  let drafts: Record<string, CredentialMappingDraft> = { ...current };
+  if (!accounts) return drafts;
+  for (const need of groupImportAccountNeeds(mappings)) {
+    if (chosenProfile(needDrafts(need, mappings, drafts), accounts)) continue;
+    const edited = needDrafts(need, mappings, drafts).some((draft, index) => {
+      const mapping = mappings.find(item => item.id === need.mappingIds[index]);
+      return mapping ? draft.connectProfile !== mapping.suggestedConnectProfile || draft.credentialRef !== mapping.suggestedCredentialRef : false;
+    });
+    if (edited) continue;
+    const fits = fittingAccounts(need, accounts);
+    if (fits.length === 1) drafts = chooseImportAccount(drafts, need, mappings, fits[0]!.profileSlug);
+  }
+  return drafts;
+}
+
+function isEdited(mapping: N8nCredentialMapping, draft: CredentialMappingDraft): boolean {
+  return draft.connectProfile !== mapping.suggestedConnectProfile || draft.credentialRef !== mapping.suggestedCredentialRef;
+}
+
+export function resolveImportAccounts(
+  mappings: readonly N8nCredentialMapping[],
+  accounts: readonly ConnectedAccount[] | null,
+  drafts: Readonly<Record<string, CredentialMappingDraft>>,
+): ImportAccountState {
+  const enabled = (accounts ?? []).filter(account => account.enabled);
+  const rows = groupImportAccountNeeds(mappings).map(need => {
+    const fits = fittingAccounts(need, enabled);
+    const chosen = chosenProfile(needDrafts(need, mappings, drafts), accounts);
+    return {
+      need,
+      fits,
+      others: enabled.filter(account => !fits.includes(account)),
+      chosen,
+      connected: chosen !== '',
+    };
+  });
+  const resolved = resolveCredentialMappingRows(mappings, drafts);
+  const connectedIds = new Set(rows.filter(row => row.connected).flatMap(row => row.need.mappingIds));
+  const applied = resolved.rows.filter(row => connectedIds.has(row.mapping.id) || isEdited(row.mapping, row.draft));
+  const invalid = applied.find(row => !row.ready);
+  const profiles = new Set(
+    applied.filter(row => row.ready && row.mapping.resolved && row.mapping.targetFlowNodeId !== '').map(row => row.draft.connectProfile),
+  );
+  const blockingError = invalid
+    ? `${invalid.mapping.n8nNodeName}: ${invalid.error}`
+    : profiles.size > 1
+      ? 'A flow uses one connection for its web requests. Choose the same account for these steps.'
+      : '';
+  const stepsNeedingAccount = rows.filter(row => !row.connected).flatMap(row => row.need.steps);
+  return { rows, developerRows: resolved.rows, stepsNeedingAccount, blockingError };
+}
+
+export function applyImportAccounts(
+  definition: StudioFlow,
+  mappings: readonly N8nCredentialMapping[],
+  accounts: readonly ConnectedAccount[] | null,
+  drafts: Readonly<Record<string, CredentialMappingDraft>>,
+): { ok: true; definition: StudioFlow; stepsNeedingAccount: readonly ImportAccountStep[] } | { ok: false; error: string } {
+  const state = resolveImportAccounts(mappings, accounts, drafts);
+  if (state.blockingError) return { ok: false, error: state.blockingError };
+  const connectedIds = new Set(state.rows.filter(row => row.connected).flatMap(row => row.need.mappingIds));
+  const applied = mappings.filter(mapping => {
+    const draft = Object.hasOwn(drafts, mapping.id) ? drafts[mapping.id]! : seedCredentialDraft(mapping);
+    return connectedIds.has(mapping.id) || isEdited(mapping, draft) || (!mapping.resolved && mapping.targetFlowNodeId !== '');
+  });
+  if (applied.length === 0) return { ok: true, definition, stepsNeedingAccount: state.stepsNeedingAccount };
+  const mapped = applyCredentialMappingDrafts(definition, applied, drafts);
+  if (!mapped.ok) return mapped;
+  return { ok: true, definition: mapped.definition, stepsNeedingAccount: state.stepsNeedingAccount };
+}
+
+const SECRET_REF_PROFILE_RE = /^connect:([a-z][a-z0-9_-]{1,62})\//;
+
+function secretRefProfiles(value: unknown, found: Set<string>, depth = 0): void {
+  if (depth > 32 || value === null || typeof value !== 'object') return;
+  if (Array.isArray(value)) {
+    for (const item of value) secretRefProfiles(item, found, depth + 1);
+    return;
+  }
+  const record = value as Record<string, unknown>;
+  if (typeof record.$secretRef === 'string') {
+    const match = SECRET_REF_PROFILE_RE.exec(record.$secretRef);
+    if (match) found.add(match[1]!);
+  }
+  for (const child of Object.values(record)) secretRefProfiles(child, found, depth + 1);
+}
+
+export function findStepsNeedingAccount(
+  definition: Pick<StudioFlow, 'nodes'> & { readonly ui?: unknown },
+  accounts: readonly ConnectedAccount[],
+): ImportAccountStep[] {
+  const connected = new Set(accounts.filter(account => account.enabled).map(account => account.profileSlug));
+  const chosen = new Map<string, Set<string>>();
+  const choices = isRecordValue(definition.ui) && isRecordValue(definition.ui.credentialMappings) ? definition.ui.credentialMappings : {};
+  for (const choice of Object.values(choices)) {
+    if (!isRecordValue(choice) || typeof choice.nodeId !== 'string' || typeof choice.connectProfile !== 'string') continue;
+    const profiles = chosen.get(choice.nodeId) ?? new Set<string>();
+    profiles.add(choice.connectProfile);
+    chosen.set(choice.nodeId, profiles);
+  }
+  return definition.nodes.flatMap(node => {
+    const profiles = new Set<string>(chosen.get(node.id) ?? []);
+    secretRefProfiles(node, profiles);
+    if (![...profiles].some(profile => !connected.has(profile))) return [];
+    return [{ nodeId: node.id, title: typeof node.title === 'string' && node.title.trim() ? node.title.trim() : node.id }];
+  });
 }
 
 export function previewStudioImport(input: PreviewStudioImportInput): StudioImportPreview {

@@ -5,11 +5,20 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildRunProvenanceBundle } from '../../../../../packages/extensions/src/provenance-bundle';
 import { CodeNodeEditor, CodePreviewOutput } from '../../components/CodeNodeEditor';
-import { CredentialMappingChecklist, ImportGraphPreviewSvg, LiquidTranslationTable } from '../../components/ImportFlowModal';
+import { CantTellPrompt, TestResultTable } from '../../components/HiddenValueParts';
+import { buildConnectionsHref, CredentialMappingChecklist, ImportGraphPreviewSvg, LiquidTranslationTable } from '../../components/ImportFlowModal';
 import { JsonTreeDiff } from '../../components/JsonTreeDiff';
+import {
+  countPastRuns,
+  describePastRuns,
+  describeWhereTheWayParts,
+  NOTHING_IS_SENT,
+  PastRunsComparisonView,
+  runsGoingAnotherWay,
+  stepTitlesFromFlow,
+} from '../../components/PastRunsComparisonPanel';
 import { ProvenanceDrawerView } from '../../components/ProvenanceDrawer';
-import { ShadowGateView, resolveShadowGateOutcome } from '../../components/PublishShadowGateModal';
-import { RecentEventsPanel, TriggerTesterModal } from '../../components/TriggerTesterModal';
+import { TriggerTesterModal } from '../../components/TriggerTesterModal';
 import {
   buildInputSuggestions,
   buildPreviewInput,
@@ -37,26 +46,81 @@ import {
   type SandboxFrame,
   type SandboxPort,
 } from '../code-editor-utils';
+import { evaluateFilter } from '@archwayai/flows-config';
+import {
+  applyHiddenOverrides,
+  decideTestStep,
+  evaluateTestCondition,
+  formatTestValue,
+  friendlyFieldName,
+  maskHiddenValues,
+  NO_HIDDEN_OVERRIDES,
+  REDACTED_VALUE,
+  toTestResultRows,
+  withHiddenOverride,
+  withoutHiddenOverride,
+} from '../hidden-test-values';
 import {
   applyCredentialMappingDrafts,
+  applyImportAccounts,
   buildImportGraphPreview,
+  chooseImportAccount,
   createCredentialMappingDrafts,
+  findStepsNeedingAccount,
+  fittingAccounts,
+  groupImportAccountNeeds,
   previewStudioImport,
   resolveCredentialMappingRows,
+  resolveImportAccounts,
+  seedImportAccountDrafts,
+  serviceLabelFor,
 } from '../import-flow';
 import { diffJsonTree, filterDiffTree } from '../json-tree-diff';
-import { applyRecentEventToDrafts, buildWebhookTriggerPayload, describeRecentEvent, formatRecentEventTimestamp } from '../trigger-tester';
+import { formatLocalDateTime } from '../local-time';
+import { buildTestDataMenu, recentEventMenuItems } from '../test-data-menu';
+import {
+  applyRecentEventToDrafts,
+  buildWebhookTriggerPayload,
+  describeRecentEvent,
+  formatRecentEventTimestamp,
+  friendlyEventName,
+  summarizeRecentEvent,
+} from '../trigger-tester';
 import type { StudioFlow, StudioNode } from '../types';
 import {
   buildVerifyBundleCommand,
   createWave5cClient,
+  normalizeConnectedAccounts,
   normalizeProvenanceBundle,
   normalizeRecentEvents,
   normalizeShadowReplayResponse,
   provenanceBundleFileName,
   Wave5cApiError,
+  type ConnectedAccount,
   type RecentTriggerEvent,
+  type ShadowReplayReport,
 } from '../wave5c-api';
+import type { N8nCredentialMapping } from '@archwayai/flows-config';
+import type { ReactElement, ReactNode } from 'react';
+
+const NEW_YORK = { timeZone: 'America/New_York', locale: 'en-US' } as const;
+const BANNED_WORDS = [/shadow/i, /baseline/i, /candidate/i, /diverged/i, /inconclusive/i, /Original Liquid/, /Flows \$expr/, /\bUTC\b/];
+
+function visibleText(html: string): string {
+  return html.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ');
+}
+
+function expectPlainWords(html: string) {
+  const text = visibleText(html);
+  for (const word of BANNED_WORDS) expect(text, String(word)).not.toMatch(word);
+}
+
+function findElements(node: ReactNode, match: (element: ReactElement<Record<string, unknown>>) => boolean): ReactElement<Record<string, unknown>>[] {
+  if (Array.isArray(node)) return node.flatMap(child => findElements(child as ReactNode, match));
+  if (!node || typeof node !== 'object' || !('props' in node)) return [];
+  const element = node as ReactElement<Record<string, unknown>>;
+  return [...(match(element) ? [element] : []), ...findElements(element.props.children as ReactNode, match)];
+}
 
 const noop = () => undefined;
 const inlineRunner: CodePreviewRunner = async request => executeCodePreview(request);
@@ -758,137 +822,118 @@ describe('Wave 5C JsonTreeDiff', () => {
   });
 });
 
-describe('Wave 5C shadow replay gate', () => {
+describe('Wave 5C past runs comparison offered in Test results', () => {
   const rawResponse = {
     ok: true,
     flowSlug: 'order-router',
     candidateSource: 'draft',
     results: [
-      { runId: 'run_1', historicalVersionId: 'v1', branchRouteDiff: { routesMatch: true, historicalNodes: ['a'], candidateNodes: ['a'] }, statusDiff: { historicalStatus: 'succeeded', candidateStatus: 'succeeded' }, blockedExternalWrites: 2 },
-      { runId: 'run_2', branchRouteDiff: { routesMatch: false, divergedAtNodeId: 'b', historicalNodes: ['a', 'b'], candidateNodes: ['a', 'c', 'b'], addedNodes: ['c'], removedNodes: [] }, statusDiff: { historicalStatus: 'succeeded', candidateStatus: 'succeeded' } },
+      { runId: 'run_1', startedAt: '2026-12-20T15:30:00.000Z', historicalVersionId: 'v1', branchRouteDiff: { routesMatch: true, historicalNodes: ['a'], candidateNodes: ['a'] }, statusDiff: { historicalStatus: 'succeeded', candidateStatus: 'succeeded' }, blockedExternalWrites: 2 },
+      { runId: 'run_2', startedAt: '2026-12-21T03:05:00.000Z', branchRouteDiff: { routesMatch: false, divergedAtNodeId: 'vip_check', historicalNodes: ['a', 'b'], candidateNodes: ['a', 'c', 'b'], addedNodes: ['c'], removedNodes: [] }, statusDiff: { historicalStatus: 'succeeded', candidateStatus: 'succeeded' } },
       { runId: 'run_3', inconclusive: true, inconclusiveReasons: ['NO_PINNED_OUTPUT'], branchRouteDiff: {}, statusDiff: {} },
-      { runId: 'run_4', branchRouteDiff: { routesMatch: true }, statusDiff: { newError: true, candidateErrors: ['boom'] } },
+      { runId: 'run_4', startedAt: '2026-12-22T12:00:00.000Z', branchRouteDiff: { routesMatch: true }, statusDiff: { newError: true, candidateErrors: ['boom'] } },
     ],
   };
+  const titles = { vip_check: 'Is this a VIP?' };
 
-  const gate = (report: ReturnType<typeof normalizeShadowReplayResponse>, extra: { acknowledged?: boolean; expandedRunIds?: ReadonlySet<string> } = {}) =>
-    renderToStaticMarkup(
-      <ShadowGateView
-        state={{ phase: 'done', report }}
-        flowTitle="Order router"
-        limit={20}
-        publishing={false}
-        publishError=""
-        onRun={noop}
-        onPublish={noop}
-        onClose={noop}
-        {...extra}
-      />,
-    );
+  function twentyRuns(anotherWay: number, notCompared = 0): ShadowReplayReport {
+    const results = Array.from({ length: 20 }, (_, index) => {
+      if (index < anotherWay) {
+        return { runId: `run_${index}`, startedAt: `2026-12-${String(10 + index).padStart(2, '0')}T14:00:00.000Z`, branchRouteDiff: { routesMatch: false, divergedAtNodeId: 'vip_check' }, statusDiff: { historicalStatus: 'succeeded', candidateStatus: 'succeeded' } };
+      }
+      if (index < anotherWay + notCompared) return { runId: `run_${index}`, inconclusive: true, branchRouteDiff: {}, statusDiff: {} };
+      return { runId: `run_${index}`, branchRouteDiff: { routesMatch: true }, statusDiff: { historicalStatus: 'succeeded', candidateStatus: 'succeeded' } };
+    });
+    return normalizeShadowReplayResponse({ ok: true, results });
+  }
 
-  it('normalizes the API response into matched, diverged, skipped writes, inconclusive, and errors', () => {
-    const report = normalizeShadowReplayResponse(rawResponse);
-    expect(report.summary).toEqual({ total: 4, matched: 1, diverged: 1, skippedWrites: 2, inconclusive: 1, errors: 1 });
-    expect(resolveShadowGateOutcome(report.summary)).toBe('diverged');
-    expect(() => normalizeShadowReplayResponse({ ok: false })).toThrow(Wave5cApiError);
-    const diverged = report.runs.find(run => run.runId === 'run_2')!;
-    expect(diverged.addedNodes).toEqual(['c']);
-    expect('versionId' in report.runs[0]!.baseline).toBe(false);
+  const view = (props: Partial<ComponentProps<typeof PastRunsComparisonView>> & Pick<ComponentProps<typeof PastRunsComparisonView>, 'state'>) =>
+    renderToStaticMarkup(<PastRunsComparisonView onCompare={noop} stepTitles={titles} {...NEW_YORK} {...props} />);
+
+  it('says the result in plain words: 17 of 20 would go the same way, 3 would go another way', () => {
+    const report = twentyRuns(3);
+    expect(countPastRuns(report.summary)).toEqual({ total: 20, same: 17, another: 3, notCompared: 0 });
+    expect(describePastRuns(report.summary)).toBe('17 of 20 would go the same way. 3 would go another way.');
+    expect(describePastRuns(twentyRuns(3, 2).summary)).toBe('15 of 20 would go the same way. 3 would go another way. 2 could not be compared.');
+    expect(describePastRuns(twentyRuns(0).summary)).toBe('20 of 20 would go the same way.');
+    expect(describePastRuns(normalizeShadowReplayResponse({ ok: true, results: [] }).summary)).toBe('No runs yet');
   });
 
-  it('checks divergence and candidate failure before inconclusive', () => {
-    const report = normalizeShadowReplayResponse({
+  it('lists only the runs that go another way, with local time and the step where the way parts', () => {
+    const report = normalizeShadowReplayResponse(rawResponse);
+    const another = runsGoingAnotherWay(report);
+    expect(another.map(run => run.runId)).toEqual(['run_2', 'run_4']);
+    expect(describeWhereTheWayParts(another[0]!, titles)).toBe('Goes another way at Is this a VIP?');
+    expect(describeWhereTheWayParts(another[1]!, titles)).toBe('Would stop with an error');
+    const html = view({ state: { phase: 'done', report } });
+    expect(html).toContain(NOTHING_IS_SENT);
+    expect(html).toContain('1 of 4 would go the same way. 2 would go another way. 1 could not be compared.');
+    expect(html).toContain('Goes another way at Is this a VIP?');
+    expect(html).toContain(formatLocalDateTime('2026-12-21T03:05:00.000Z', NEW_YORK));
+    expect(html).toContain('Dec 20, 2026');
+    expect(visibleText(html)).not.toContain('2026-12-21T03:05');
+    expect(html).not.toContain('run_1');
+    expect(html).not.toContain('run_3');
+    expectPlainWords(html);
+  });
+
+  it('never gates Publish: no publish button, no checkbox, no dialog', () => {
+    const html = view({ state: { phase: 'done', report: twentyRuns(3) } });
+    expect(html).not.toMatch(/Publish/i);
+    expect(html).not.toContain('type="checkbox"');
+    expect(html).not.toContain('role="dialog"');
+    expect(html).not.toContain('aria-modal');
+  });
+
+  it('selecting a row calls onSelectRun with that run so the canvas can show both ways', () => {
+    const report = normalizeShadowReplayResponse(rawResponse);
+    const selected: string[] = [];
+    const tree = PastRunsComparisonView({ state: { phase: 'done', report }, stepTitles: titles, onCompare: noop, onSelectRun: run => selected.push(run.runId) });
+    const rows = findElements(tree, element => typeof element.props.className === 'string' && element.props.className.startsWith('w5c-past-run') && element.type === 'button');
+    expect(rows).toHaveLength(2);
+    (rows[0]!.props.onClick as () => void)();
+    expect(selected).toEqual(['run_2']);
+    const marked = view({ state: { phase: 'done', report }, selectedRunId: 'run_2' });
+    expect(marked).toContain('aria-pressed="true"');
+  });
+
+  it('switches the entry off with No runs yet when there are no past runs', () => {
+    const idle = view({ state: { phase: 'idle' }, pastRunCount: 0 });
+    expect(idle).toMatch(/<button[^>]*disabled=""[^>]*><span>No runs yet<\/span><\/button>/);
+    const empty = view({ state: { phase: 'done', report: normalizeShadowReplayResponse({ ok: true, results: [] }) } });
+    expect(empty).toContain('No runs yet');
+    const ready = view({ state: { phase: 'idle' }, pastRunCount: 12 });
+    expect(ready).toContain('<span>Compare</span>');
+    expect(ready).not.toMatch(/<button[^>]*disabled=""/);
+  });
+
+  it('normalizes route, error, and could-not-compare verdicts and keeps where the way parts', () => {
+    const report = normalizeShadowReplayResponse(rawResponse);
+    expect(report.summary).toEqual({ total: 4, matched: 1, diverged: 1, skippedWrites: 2, inconclusive: 1, errors: 1 });
+    expect(report.runs.find(run => run.runId === 'run_2')!.divergedAt).toBe('vip_check');
+    expect(report.runs.find(run => run.runId === 'run_1')!.divergedAt).toBeUndefined();
+    expect(() => normalizeShadowReplayResponse({ ok: false })).toThrow(Wave5cApiError);
+    const ordered = normalizeShadowReplayResponse({
       ok: true,
       results: [
-        { runId: 'run_a', inconclusive: true, inconclusiveReasons: ['HISTORICAL_REPLAY_RUN'], branchRouteDiff: { routesMatch: false, divergedAtNodeId: 'x' }, statusDiff: {} },
+        { runId: 'run_a', inconclusive: true, branchRouteDiff: { routesMatch: false, divergedAtNodeId: 'x' }, statusDiff: {} },
         { runId: 'run_b', inconclusive: true, branchRouteDiff: { routesMatch: null }, statusDiff: { newError: true } },
         { runId: 'run_c', inconclusive: true, branchRouteDiff: { routesMatch: null }, statusDiff: {} },
       ],
     });
-    expect(report.runs.map(run => run.verdict)).toEqual(['diverged', 'error', 'inconclusive']);
+    expect(ordered.runs.map(run => run.verdict)).toEqual(['diverged', 'error', 'inconclusive']);
+    const unseen = normalizeShadowReplayResponse({ ...rawResponse, summary: { totalReplayed: 6 } });
+    expect(countPastRuns(unseen.summary)).toEqual({ total: 6, same: 1, another: 2, notCompared: 3 });
   });
 
-  it('shows the server divergedRoutes count so 20 of 20 diverged never reads as 0 diverged', () => {
-    const results = Array.from({ length: 20 }, (_, index) => ({
-      runId: `run_${index}`,
-      inconclusive: true,
-      inconclusiveReasons: ['HISTORICAL_REPLAY_RUN'],
-      branchRouteDiff: { routesMatch: false, divergedAtNodeId: 'notify', historicalNodes: ['a'], candidateNodes: ['a', 'notify'], addedNodes: ['notify'], removedNodes: [] },
-      statusDiff: { historicalStatus: 'succeeded', candidateStatus: 'succeeded' },
-    }));
-    const report = normalizeShadowReplayResponse({
-      ok: true,
-      results,
-      summary: { totalReplayed: 20, matchingRoutes: 0, divergedRoutes: 20, newErrors: 0, resolvedErrors: 0, inconclusiveRuns: 20, totalBlockedExternalWrites: 0 },
+  it('reads step titles from the flow', () => {
+    expect(stepTitlesFromFlow({ trigger: { id: 'start', title: 'New order' }, nodes: [{ id: 'vip_check', title: ' Is this a VIP? ' }, { id: 'noop' }] })).toEqual({
+      start: 'New order',
+      vip_check: 'Is this a VIP?',
     });
-    expect(report.summary.diverged).toBe(20);
-    expect(report.summary.total).toBe(20);
-    expect(resolveShadowGateOutcome(report.summary)).toBe('diverged');
-    const html = gate(report);
-    expect(html).toContain('<dt>diverged</dt><dd class="mono">20</dd>');
-    expect(html).toContain('20 diverged');
-    expect(html).not.toMatch(/(^|[^0-9])0 diverged/);
-    expect(html).toContain('+ added notify');
-    expect(html).toContain('I reviewed the differences');
   });
 
-  it('counts a run that fails in production and in the draft as an error in both the row and the summary', () => {
-    const report = normalizeShadowReplayResponse({
-      ok: true,
-      results: [
-        { runId: 'run_both', branchRouteDiff: { routesMatch: true, historicalNodes: ['a'], candidateNodes: ['a'] }, statusDiff: { historicalStatus: 'failed', candidateStatus: 'failed', newError: false } },
-        rawResponse.results[0],
-      ],
-      summary: { totalReplayed: 2, matchingRoutes: 2, divergedRoutes: 0, newErrors: 0, resolvedErrors: 0, inconclusiveRuns: 0, totalBlockedExternalWrites: 2 },
-    });
-    expect(report.runs.map(run => run.verdict)).toEqual(['error', 'matched']);
-    expect(report.summary).toMatchObject({ total: 2, matched: 1, diverged: 0, errors: 1, inconclusive: 0 });
-    expect(resolveShadowGateOutcome(report.summary)).toBe('diverged');
-    const html = gate(report);
-    expect(html).toContain('<dt>errors</dt><dd class="mono">1</dd>');
-    expect(html).toContain('1 failed in the draft');
-  });
-
-  it('counts a resolved production error as diverged in both the row and the summary', () => {
-    const report = normalizeShadowReplayResponse({
-      ok: true,
-      results: [
-        { runId: 'run_fixed', branchRouteDiff: { routesMatch: true, historicalNodes: ['a'], candidateNodes: ['a'] }, statusDiff: { historicalStatus: 'failed', candidateStatus: 'succeeded', resolvedError: true } },
-      ],
-      summary: { totalReplayed: 1, matchingRoutes: 1, divergedRoutes: 0, newErrors: 0, resolvedErrors: 1, inconclusiveRuns: 0, totalBlockedExternalWrites: 0 },
-    });
-    expect(report.runs[0]!.verdict).toBe('diverged');
-    expect(report.summary).toMatchObject({ total: 1, matched: 0, diverged: 1, errors: 0 });
-    const html = gate(report);
-    expect(html).toContain('<dt>diverged</dt><dd class="mono">1</dd>');
-    expect(html).toContain('1 diverged');
-    expect(html).not.toMatch(/(^|[^0-9])0 diverged/);
-  });
-
-  it('keeps every summary count equal to the per-row verdicts and treats unseen server runs as inconclusive', () => {
-    const report = normalizeShadowReplayResponse({ ...rawResponse, summary: { totalReplayed: 6, divergedRoutes: 0, newErrors: 0, inconclusiveRuns: 0 } });
-    const count = (verdict: string) => report.runs.filter(run => run.verdict === verdict).length;
-    expect(report.summary.matched).toBe(count('matched'));
-    expect(report.summary.diverged).toBe(count('diverged'));
-    expect(report.summary.errors).toBe(count('error'));
-    expect(report.summary.total).toBe(6);
-    expect(report.summary.inconclusive).toBe(count('inconclusive') + 2);
-  });
-
-  it('requires an explicit acknowledgement for inconclusive runs', () => {
-    const report = normalizeShadowReplayResponse({
-      ok: true,
-      results: [rawResponse.results[0], rawResponse.results[2]],
-    });
-    expect(resolveShadowGateOutcome(report.summary)).toBe('inconclusive');
-    const blocked = gate(report);
-    expect(blocked).toContain('I reviewed the inconclusive runs and want to publish anyway');
-    expect(blocked).toMatch(/<button[^>]*disabled=""[^>]*>Publish anyway<\/button>/);
-    const acknowledged = gate(report, { acknowledged: true });
-    expect(acknowledged).not.toMatch(/<button[^>]*disabled=""[^>]*>Publish anyway<\/button>/);
-  });
-
-  it('posts to shadow-replay with a 20 run cap', async () => {
+  it('posts to the past-run comparison route with a 20 run cap and explains failures in plain words', async () => {
     const calls: Array<{ url: string; init: RequestInit }> = [];
     const client = createWave5cClient({
       fetch: async (url, init) => {
@@ -902,51 +947,20 @@ describe('Wave 5C shadow replay gate', () => {
     expect(calls[0]!.init.method).toBe('POST');
     expect(JSON.parse(String(calls[0]!.init.body)).limit).toBe(20);
     await expect(client.runShadowReplay('../etc', {})).rejects.toBeInstanceOf(Wave5cApiError);
-    const failing = createWave5cClient({ fetch: async () => jsonResponse({ error: 'nope' }, 403) });
-    await expect(failing.runShadowReplay('order-router')).rejects.toMatchObject({ status: 403 });
-  });
-
-  it('keeps findings and error codes on the error and shows them in the gate', async () => {
     const findings = [{ rule: 'trigger.type', severity: 'error', path: '$.trigger.type', message: 'Unknown trigger type' }];
-    const client = createWave5cClient({ fetch: async () => jsonResponse({ ok: false, error: 'invalid_definition', findings }, 400) });
-    const failure = await client.runShadowReplay('order-router', { definition: {} }).catch((reason: unknown) => reason);
-    expect(failure).toBeInstanceOf(Wave5cApiError);
-    const apiError = failure as Wave5cApiError;
-    expect(apiError.code).toBe('invalid_definition');
-    expect(apiError.findings).toEqual(findings);
-    expect(apiError.message).toMatch(/not a valid flow definition/);
-    const secrets = createWave5cClient({ fetch: async () => jsonResponse({ ok: false, error: 'raw_secrets_forbidden' }, 400) });
-    const secretFailure = (await secrets.runShadowReplay('order-router', { definition: {} }).catch((reason: unknown) => reason)) as Wave5cApiError;
-    expect(secretFailure.code).toBe('raw_secrets_forbidden');
-    expect(secretFailure.message).toMatch(/raw secrets/);
-    const html = renderToStaticMarkup(
-      <ShadowGateView
-        state={{ phase: 'failed', message: apiError.message, code: apiError.code!, findings: apiError.findings }}
-        flowTitle="Order router"
-        limit={20}
-        publishing={false}
-        publishError=""
-        onRun={noop}
-        onPublish={noop}
-        onClose={noop}
-      />,
-    );
-    expect(html).toContain('invalid_definition');
+    const failing = createWave5cClient({ fetch: async () => jsonResponse({ ok: false, error: 'invalid_definition', findings }, 400) });
+    const failure = (await failing.runShadowReplay('order-router', { definition: {} }).catch((reason: unknown) => reason)) as Wave5cApiError;
+    expect(failure.code).toBe('invalid_definition');
+    expect(failure.findings).toEqual(findings);
+    const html = view({ state: { phase: 'failed', message: failure.message, findings: failure.findings } });
+    expect(html).toContain('The draft is not a valid flow yet.');
     expect(html).toContain('Unknown trigger type');
-    expect(html).toContain('$.trigger.type');
-  });
-
-  it('shows counts, expandable run diffs, and Publish anyway versus Cancel and fix on divergence', () => {
-    const report = normalizeShadowReplayResponse(rawResponse);
-    const html = gate(report, { acknowledged: true, expandedRunIds: new Set(['run_2']) });
-    expect(html).toContain('last 20 production runs');
-    for (const label of ['matched', 'diverged', 'inconclusive', 'errors']) expect(html).toContain(`<dt>${label}</dt>`);
-    expect(html).toMatch(/Skipped writes/i);
-    expect(html).toContain('Publish anyway');
-    expect(html).toContain('Cancel and fix');
-    expect(html).toContain('w5c-diff');
-    const clean = gate(normalizeShadowReplayResponse({ ok: true, results: [rawResponse.results[0]] }));
-    expect(clean).not.toContain('Publish anyway');
+    expect(html).toContain('Try again');
+    expectPlainWords(html);
+    const unsafe = createWave5cClient({ fetch: async () => jsonResponse({ ok: false, error: 'shadow_replay_unsafe' }, 409) });
+    const unsafeFailure = (await unsafe.runShadowReplay('order-router').catch((reason: unknown) => reason)) as Wave5cApiError;
+    expectPlainWords(unsafeFailure.message);
+    expect(unsafeFailure.message).toContain('nothing is sent');
   });
 });
 
@@ -986,6 +1000,8 @@ describe('Wave 5C provenance drawer', () => {
     expect(view.bundleDigest).toBe(bundle.bundleDigest);
     expect(view.timeline.map(step => step.nodeId)).toEqual(['start', 'notify']);
     expect(view.timeline[1]!.receiptHash).toBe(receiptHash);
+    expect(view.startedAt).toBe('2026-12-01T10:00:00.000Z');
+    expect(view.timeline[0]!.startedAt).toBe('2026-12-01T10:00:01.000Z');
     expect('receiptId' in view.timeline[1]!).toBe(false);
     const unsigned = { ...bundle, signature: undefined };
     expect(normalizeProvenanceBundle(unsigned).verification).toBe('unverified');
@@ -1012,9 +1028,14 @@ describe('Wave 5C provenance drawer', () => {
         onDownload={noop}
         onRetry={noop}
         onClose={noop}
+        {...NEW_YORK}
       />,
     );
     expect(html).toContain(bundle.bundleDigest);
+    expect(html).toContain(formatLocalDateTime('2026-12-01T10:00:00.000Z', NEW_YORK));
+    expect(html).toContain('Dec 1, 2026, 5:00 AM');
+    expect(html).toContain('dateTime="2026-12-01T10:00:00.000Z"');
+    expect(html).not.toMatch(/\bUTC\b/);
     expect(html).toContain('ver_7');
     expect(html).toContain('Receipt hash');
     expect(html).toContain(receiptHash);
@@ -1042,29 +1063,162 @@ describe('Wave 5C import upgrades', () => {
     connections: { Start: { main: [[{ node: 'Fetch', type: 'main', index: 0 }]] } },
   };
 
-  it('previews n8n credential mappings, applies Connect references, and rejects raw secrets', () => {
+  const account = (profileSlug: string, displayName: string, extra: Partial<ConnectedAccount> = {}): ConnectedAccount => ({
+    profileSlug,
+    displayName,
+    url: `https://${profileSlug}.mcp.example.com/mcp`,
+    authKind: 'console_oauth',
+    enabled: true,
+    status: 'ok',
+    ...extra,
+  });
+  const flowPreview = () => {
     const preview = previewStudioImport({ tab: 'n8n', rawText: JSON.stringify(n8nDoc), slug: 'order-sync' });
-    if (preview.kind !== 'flow') throw new Error('Expected flow preview');
-    expect(preview.ok).toBe(true);
-    expect(preview.credentialMappings.length).toBeGreaterThan(0);
+    if (preview.kind !== 'flow' || !preview.definition) throw new Error('Expected flow preview');
+    return preview;
+  };
+  const mapping = (id: string, credentialType: string, credentialName: string, extra: Partial<N8nCredentialMapping> = {}): N8nCredentialMapping => ({
+    id,
+    n8nNodeId: id,
+    n8nNodeName: `Step ${id}`,
+    n8nNodeType: 'n8n-nodes-base.slack',
+    credentialType,
+    credentialName,
+    suggestedConnectProfile: 'slack',
+    suggestedCredentialRef: 'connect:slack/access_token',
+    targetFlowNodeId: `node_${id}`,
+    required: true,
+    resolved: false,
+    ...extra,
+  });
+  const checklist = (state: ReturnType<typeof resolveImportAccounts>, accounts: readonly ConnectedAccount[] | null) =>
+    renderToStaticMarkup(
+      <CredentialMappingChecklist
+        rows={state.rows}
+        developerRows={state.developerRows}
+        accountsState={accounts ? { phase: 'ok', accounts } : { phase: 'unavailable', reason: 'Connected accounts are not available.' }}
+        connectionsHref="https://console.example.com/connect"
+        blockingError={state.blockingError}
+        onChooseAccount={noop}
+        onDeveloperChange={noop}
+      />,
+    );
+
+  it('shows one row per account the file needs with its service, steps, and a menu of connected accounts', () => {
+    const preview = flowPreview();
+    const needs = groupImportAccountNeeds(preview.credentialMappings);
+    expect(needs).toHaveLength(1);
+    expect(needs[0]!.serviceLabel).toBe('Orders API');
+    expect(needs[0]!.steps.map(step => step.title)).toEqual(['Fetch']);
+    const accounts = [account('orders-api', 'Orders API'), account('crm-main', 'CRM')];
+    const drafts = seedImportAccountDrafts(preview.credentialMappings, accounts);
+    const state = resolveImportAccounts(preview.credentialMappings, accounts, drafts);
+    expect(state.rows[0]!.chosen).toBe('orders-api');
+    expect(state.rows[0]!.connected).toBe(true);
+    const html = checklist(state, accounts);
+    expect(html).toContain('Orders API');
+    expect(html).toContain('Used by Fetch');
+    expect(html).toContain('<select');
+    expect(html).toMatch(/<option value="orders-api" selected="">Orders API<\/option>/);
+    expect(html).toContain('1 of 1 connected');
+    const applied = applyImportAccounts(preview.definition!, preview.credentialMappings, accounts, drafts);
+    if (!applied.ok) throw new Error(applied.error);
+    expect(JSON.stringify(applied.definition)).toContain('connect:orders-api/');
+    expect(applied.stepsNeedingAccount).toEqual([]);
+    expect(findStepsNeedingAccount(applied.definition, accounts)).toEqual([]);
+  });
+
+  it('chooses the account already when exactly one fits, and leaves the choice open when two fit', () => {
+    const slack = [mapping('a', 'slackOAuth2Api', 'Shop Slack')];
+    expect(serviceLabelFor(slack[0]!)).toBe('Slack');
+    const one = [account('slack-main', 'Slack'), account('crm-main', 'CRM')];
+    expect(fittingAccounts(groupImportAccountNeeds(slack)[0]!, one).map(item => item.profileSlug)).toEqual(['slack-main']);
+    expect(resolveImportAccounts(slack, one, seedImportAccountDrafts(slack, one)).rows[0]!.chosen).toBe('slack-main');
+    const two = [account('slack-main', 'Slack'), account('slack-support', 'Support Slack')];
+    const open = resolveImportAccounts(slack, two, seedImportAccountDrafts(slack, two));
+    expect(open.rows[0]!.chosen).toBe('');
+    expect(open.rows[0]!.fits).toHaveLength(2);
+    const chosen = chooseImportAccount(seedImportAccountDrafts(slack, two), open.rows[0]!.need, slack, 'slack-support');
+    expect(chosen.a).toEqual({ id: 'a', connectProfile: 'slack-support', credentialRef: 'connect:slack-support/access_token' });
+    expect(resolveImportAccounts(slack, two, chosen).rows[0]!.connected).toBe(true);
+    const disabled = [account('slack-main', 'Slack', { enabled: false })];
+    expect(fittingAccounts(groupImportAccountNeeds(slack)[0]!, disabled)).toEqual([]);
+  });
+
+  it('offers Connect <Service> when no account fits and keeps connect:profile/key under For developers only', () => {
+    const slack = [mapping('a', 'slackOAuth2Api', 'Shop Slack')];
+    const state = resolveImportAccounts(slack, [], seedImportAccountDrafts(slack, []));
+    const html = checklist(state, []);
+    expect(html).toContain('Connect Slack');
+    expect(html).toContain('href="https://console.example.com/connect"');
+    expect(html).toContain('target="_blank"');
+    const developers = html.indexOf('For developers');
+    expect(developers).toBeGreaterThan(0);
+    expect(html.indexOf('connect:')).toBeGreaterThan(developers);
+    expect(html.slice(0, developers)).not.toContain('Connect profile');
+    expect(html).toMatch(/<details[^>]*>\s*<summary>For developers<\/summary>/);
+    expect(html).not.toMatch(/<details[^>]*open/);
+    expect(buildConnectionsHref('https://console.example.com/base/')).toBe('https://console.example.com/base/connect');
+    expect(buildConnectionsHref(undefined)).toBe('/settings');
+    expect(buildConnectionsHref('javascript:alert(1)')).toBe('/settings');
+  });
+
+  it('never blocks finishing the import into a draft when accounts are missing', () => {
+    const preview = flowPreview();
+    for (const accounts of [[], null] as const) {
+      const drafts = seedImportAccountDrafts(preview.credentialMappings, accounts);
+      const state = resolveImportAccounts(preview.credentialMappings, accounts, drafts);
+      expect(state.blockingError).toBe('');
+      expect(state.stepsNeedingAccount.map(step => step.title)).toEqual(['Fetch']);
+      const applied = applyImportAccounts(preview.definition!, preview.credentialMappings, accounts, drafts);
+      if (!applied.ok) throw new Error(applied.error);
+      expect(applied.definition.nodes).toEqual(preview.definition!.nodes);
+      expect(applied.stepsNeedingAccount.map(step => step.nodeId)).toEqual([preview.credentialMappings[0]!.targetFlowNodeId]);
+      expect(findStepsNeedingAccount(applied.definition, accounts ?? []).map(step => step.title)).toEqual(['Fetch']);
+    }
+    const missingHtml = checklist(resolveImportAccounts(preview.credentialMappings, [], seedImportAccountDrafts(preview.credentialMappings, [])), []);
+    expect(missingHtml).toContain('1 step still needs a connected account. The draft opens anyway, and Check lists it. Only publishing waits.');
+    const unavailableHtml = checklist(resolveImportAccounts(preview.credentialMappings, null, createCredentialMappingDrafts(preview.credentialMappings)), null);
+    expect(unavailableHtml).toContain('You can still finish the import and choose accounts later.');
+  });
+
+  it('still rejects raw secrets typed under For developers', () => {
+    const preview = flowPreview();
     const drafts = createCredentialMappingDrafts(preview.credentialMappings);
-    const resolved = resolveCredentialMappingRows(preview.credentialMappings, drafts);
-    expect(resolved.rows).toHaveLength(preview.credentialMappings.length);
-    const html = renderToStaticMarkup(<CredentialMappingChecklist rows={resolved.rows} profileConflict={resolved.profileConflict} onChange={noop} />);
-    expect(html).toContain('Connect credentials');
-    expect(html).toContain('connect:');
     const first = preview.credentialMappings[0]!;
-    const applied = applyCredentialMappingDrafts(preview.definition!, preview.credentialMappings, drafts);
-    expect(applied.ok).toBe(true);
     const rawSecret = ['sk', 'live', 'ABCDEFGHIJKLMNOP1234567890'].join('_');
-    const rejected = applyCredentialMappingDrafts(preview.definition!, preview.credentialMappings, {
-      ...drafts,
-      [first.id]: { ...drafts[first.id]!, credentialRef: rawSecret },
+    const bad = { ...drafts, [first.id]: { ...drafts[first.id]!, credentialRef: rawSecret } };
+    expect(applyCredentialMappingDrafts(preview.definition!, preview.credentialMappings, bad).ok).toBe(false);
+    expect(resolveCredentialMappingRows(preview.credentialMappings, bad).rows[0]!.ready).toBe(false);
+    const state = resolveImportAccounts(preview.credentialMappings, [], bad);
+    expect(state.blockingError).toContain('Fetch');
+    expect(applyImportAccounts(preview.definition!, preview.credentialMappings, [], bad).ok).toBe(false);
+    expect(checklist(state, [])).toContain('w5c-import-inline-error');
+  });
+
+  it('loads connected accounts from GET /v1/connect/bindings and degrades when the route is missing', async () => {
+    const urls: string[] = [];
+    const client = createWave5cClient({
+      fetch: async url => {
+        urls.push(String(url));
+        return jsonResponse({
+          ok: true,
+          bindings: [
+            { profileSlug: 'crm-main', displayName: 'CRM', url: 'https://mcp.partner-tools.com/mcp', authKind: 'header_ref', credentialRef: 'connect:crm-main/api_key', enabled: true, status: 'ok' },
+            { profileSlug: 'BAD SLUG', displayName: 'x' },
+          ],
+        });
+      },
     });
-    expect(rejected.ok).toBe(false);
-    const rejectedRows = resolveCredentialMappingRows(preview.credentialMappings, { ...drafts, [first.id]: { ...drafts[first.id]!, credentialRef: rawSecret } });
-    expect(rejectedRows.rows[0]!.ready).toBe(false);
-    expect(renderToStaticMarkup(<CredentialMappingChecklist rows={rejectedRows.rows} profileConflict="" onChange={noop} />)).toContain('w5c-import-inline-error');
+    const result = await client.fetchConnectedAccounts();
+    expect(urls).toEqual(['/api/flows/v1/connect/bindings']);
+    expect(result).toEqual({
+      status: 'ok',
+      accounts: [{ profileSlug: 'crm-main', displayName: 'CRM', url: 'https://mcp.partner-tools.com/mcp', authKind: 'header_ref', credentialRef: 'connect:crm-main/api_key', enabled: true, status: 'ok' }],
+    });
+    expect(normalizeConnectedAccounts({ ok: false }).status).toBe('unavailable');
+    const missing = createWave5cClient({ fetch: async () => jsonResponse({ error: 'not_found' }, 404) });
+    expect(await missing.fetchConnectedAccounts()).toEqual({ status: 'unavailable', reason: 'Connected accounts are not available on this deployment yet.' });
   });
 
   it('renders a compact SVG graph before saving', () => {
@@ -1095,8 +1249,10 @@ describe('Wave 5C import upgrades', () => {
     expect(preview.ok).toBe(true);
     expect(preview.liquidTranslations.length).toBeGreaterThan(0);
     const html = renderToStaticMarkup(<LiquidTranslationTable rows={preview.liquidTranslations} />);
-    expect(html).toContain('Original Liquid');
+    expect(html).toContain('In Shopify Flow');
+    expect(html).toContain('In this flow');
     expect(html).toContain('{{ order.name }}');
+    expectPlainWords(html);
   });
 });
 
@@ -1270,35 +1426,235 @@ describe('Wave 5C trigger tester recent events', () => {
     expect(JSON.parse(kept.patch.manual!.payloadText)).toMatchObject({ topic: 'orders/paid', shopDomain: 'b.myshopify.com', shopId: '42', personKey: 'per_1' });
   });
 
-  it('renders the source switcher and the recent events picker inside TriggerTesterModal', () => {
-    const modal = (props: Partial<ComponentProps<typeof TriggerTesterModal>>) =>
-      renderToStaticMarkup(<TriggerTesterModal open flow={flow(trigger)} editable onClose={noop} onRunSimulation={noop} {...props} />);
-    const manual = modal({});
-    expect(manual).toContain('Test input source');
-    expect(manual).toContain('Sample / Manual');
-    expect(manual).toContain('Recent events');
-    expect(manual).toContain('Webhook JSON body');
-    expect(manual).not.toContain('Use this event');
-    const events = recent();
-    const picker = modal({ initialSource: 'recent', initialRecentEvents: { phase: 'ok', events, eventName: 'shopify/orders/create' } });
-    expect(picker).toContain('Use this event');
-    expect(picker).toContain('shopify/orders/create');
-    expect(picker).toContain('evt_1');
-    expect(picker).toContain('2026-01-02 03:04:05 UTC');
-    expect(picker).not.toContain('Webhook JSON body');
-    expect(picker).toMatch(/<button[^>]*disabled=""[^>]*>(?:(?!<\/button>).)*Run dry-run with payload/s);
-    const unavailable = modal({ initialSource: 'recent', initialRecentEvents: { phase: 'unavailable', reason: 'Not available yet.' } });
-    expect(unavailable).toContain('Manual JSON and sample payload testing still work.');
-    const loading = modal({ initialSource: 'recent' });
-    expect(loading).toContain('Loading recent events');
-    const empty = renderToStaticMarkup(<RecentEventsPanel state={{ phase: 'ok', events: [] }} onUse={noop} onRefresh={noop} />);
-    expect(empty).toContain('No recent events recorded yet');
+  it('keeps the separate Recent events tab out of TriggerTesterModal', () => {
+    const html = renderToStaticMarkup(<TriggerTesterModal open flow={flow(trigger)} editable onClose={noop} onRunSimulation={noop} />);
+    expect(html).not.toContain('Recent events');
+    expect(html).not.toContain('Test input source');
+    expect(html).not.toContain('Use this event');
+    expect(html).toContain('Webhook JSON body');
+    expect(html).toContain('Event type (optional)');
   });
 
-  it('formats event labels and timestamps', () => {
-    expect(formatRecentEventTimestamp('2026-01-02T03:04:05.000Z')).toBe('2026-01-02 03:04:05 UTC');
+  it('summarizes a recent event as its name, its local time, and the order number', () => {
+    const scrubbed = normalizeRecentEvents({
+      ok: true,
+      eventName: 'shopify/orders/create',
+      events: [
+        { eventId: 'evt_20', receivedAt: '2026-12-24T15:04:00.000Z', topic: 'orders/create', payload: { id: 820982911946154500, name: REDACTED_VALUE, order_number: 1042, total_price: '612.00' } },
+        { eventId: 'evt_21', receivedAt: '2026-12-24T16:00:00.000Z', topic: 'orders/paid', orderName: '#1043', payload: { id: 2 } },
+        { eventId: 'evt_22', receivedAt: '2026-12-24T17:00:00.000Z', topic: 'products/create', payload: { id: 3, name: 'Shirt' } },
+      ],
+    });
+    if (scrubbed.status !== 'ok') throw new Error('Expected ok');
+    expect(scrubbed.events.map(event => event.orderName)).toEqual(['#1042', '#1043', undefined]);
+    const summary = summarizeRecentEvent(scrubbed.events[0]!, NEW_YORK);
+    expect(summary).toEqual({ eventId: 'evt_20', name: 'Order created', time: 'Dec 24, 2026, 10:04 AM', orderName: '#1042', label: 'Order created · Dec 24, 2026, 10:04 AM · #1042' });
+    expect(summarizeRecentEvent(scrubbed.events[2]!, NEW_YORK).label).toBe('Product created · Dec 24, 2026, 12:00 PM');
+    expect(recentEventMenuItems(scrubbed, NEW_YORK).map(item => item.label)).toEqual([
+      'Order created · Dec 24, 2026, 10:04 AM · #1042',
+      'Order paid · Dec 24, 2026, 11:00 AM · #1043',
+      'Product created · Dec 24, 2026, 12:00 PM',
+    ]);
+    expect(recentEventMenuItems({ status: 'unavailable', reason: 'x' })).toEqual([]);
+  });
+
+  it('formats event names and local times without raw UTC strings', () => {
+    expect(formatRecentEventTimestamp('2026-01-02T03:04:05.000Z', NEW_YORK)).toBe('Jan 1, 2026, 10:04 PM');
+    expect(formatRecentEventTimestamp('2026-01-02T03:04:05.000Z', { timeZone: 'Asia/Tokyo', locale: 'en-US' })).toBe('Jan 2, 2026, 12:04 PM');
+    expect(formatRecentEventTimestamp('2026-01-02T03:04:05.000Z')).not.toMatch(/UTC|T03:04/);
     expect(formatRecentEventTimestamp('')).toBe('Unknown time');
-    expect(describeRecentEvent({ eventId: 'evt_1' })).toBe('Event evt_1');
+    expect(formatLocalDateTime('2026-01-02T03:04:05.000Z', { timeZone: 'Not/AZone', locale: 'en-US' })).not.toBe('Unknown time');
+    expect(describeRecentEvent({ eventId: 'evt_1' })).toBe('Event');
+    expect(describeRecentEvent({ eventId: 'evt_1', eventName: 'shopify_orders_create' })).toBe('Order created');
+    expect(friendlyEventName('shopify/orders/paid')).toBe('Order paid');
+    expect(friendlyEventName('loyalty.points_earned')).toBe('Loyalty points earned');
+  });
+
+  it('offers recent events, your own data, and the last 20 runs in one Test data menu', () => {
+    const menu = buildTestDataMenu({ recentEvents: normalizeRecentEvents(apiBody), pastRunCount: 7 });
+    expect(menu.map(entry => entry.label)).toEqual(['Sample event', 'Recent events', 'Your own data', 'The last 20 runs']);
+    expect(menu.every(entry => !entry.disabled)).toBe(true);
+    const empty = buildTestDataMenu({ recentEvents: { status: 'ok', events: [] }, pastRunCount: 0 });
+    expect(empty.find(entry => entry.source === 'past_runs')).toEqual({ source: 'past_runs', label: 'The last 20 runs', disabled: true, hint: 'No runs yet' });
+    expect(empty.find(entry => entry.source === 'recent')).toMatchObject({ disabled: true, hint: 'No events yet' });
+  });
+});
+
+describe('Wave 5C hidden values in recent-event tests', () => {
+  const PII_KEYS = new Set(['email', 'phone', 'firstname', 'lastname', 'name', 'company', 'address1', 'address2', 'city', 'zip', 'province', 'note', 'tags']);
+  const PII_CONTAINERS = new Set(['customer', 'billingaddress', 'shippingaddress', 'defaultaddress', 'addresses', 'noteattributes']);
+  const SAFE_LEAVES = new Set(['id', 'customerid', 'orderid', 'state', 'currency', 'country', 'countrycode', 'createdat', 'updatedat']);
+  const key = (text: string) => text.replace(/[^A-Za-z0-9]/g, '').toLowerCase();
+  function scrubEventPayloadFixture(value: unknown, insidePii = false): unknown {
+    if (typeof value === 'string') return insidePii || /@/.test(value) ? REDACTED_VALUE : value;
+    if (Array.isArray(value)) return value.map(item => scrubEventPayloadFixture(item, insidePii));
+    if (typeof value !== 'object' || value === null) return value;
+    return Object.fromEntries(
+      Object.entries(value).map(([field, child]) => {
+        const norm = key(field);
+        if (insidePii && SAFE_LEAVES.has(norm) && (typeof child !== 'object' || child === null)) return [field, child];
+        if (PII_KEYS.has(norm)) return [field, child === null || child === undefined ? child : REDACTED_VALUE];
+        return [field, scrubEventPayloadFixture(child, insidePii || PII_CONTAINERS.has(norm))];
+      }),
+    );
+  }
+
+  const order = {
+    id: 820982911946154500,
+    name: '#1042',
+    order_number: 1042,
+    total_price: '612.00',
+    note: 'Leave at the side door',
+    tags: 'vip, wholesale',
+    customer: { id: 115310627314723950, first_name: 'Pat', email: 'pat@example.com', tags: 'vip', orders_count: 4 },
+    shipping_address: { city: 'Springfield', country_code: 'US' },
+  };
+  const scrubbed = scrubEventPayloadFixture(order) as Record<string, unknown>;
+  const tagsContainVip = { op: 'contains', path: 'customer.tags', value: 'vip', caseInsensitive: true };
+  const tagsHaveValue = { op: 'exists', path: 'customer.tags', value: true };
+  const branch = (condition: unknown): StudioNode => ({ id: 'vip_check', type: 'branch', title: 'Is this a VIP?', condition });
+  const prefix = (condition: Record<string, unknown>) => ({ ...condition, path: `trigger.${String(condition.path)}` });
+
+  it('reproduces review item 0: the kernel answers differently for the same order once tags are hidden', () => {
+    expect(scrubbed.customer).toMatchObject({ id: order.customer.id, tags: REDACTED_VALUE, first_name: REDACTED_VALUE, orders_count: 4 });
+    expect(scrubbed.order_number).toBe(1042);
+    expect(evaluateFilter(tagsContainVip, order)).toBe(true);
+    expect(evaluateFilter(tagsContainVip, scrubbed)).toBe(false);
+    expect(evaluateFilter(tagsHaveValue, order)).toBe(true);
+    expect(evaluateFilter(tagsHaveValue, scrubbed)).toBe(true);
+  });
+
+  it('says Can\'t tell for "customer tags contains vip" instead of a false no', () => {
+    const result = evaluateTestCondition(tagsContainVip, scrubbed);
+    expect(result).toEqual({
+      status: 'cant_tell',
+      hiddenPaths: ['customer.tags'],
+      fields: ['Customer tags'],
+      message: "Can't tell. Customer tags are hidden in test data.",
+    });
+    expect(evaluateTestCondition(tagsContainVip, order)).toEqual({ status: 'decided', value: true });
+  });
+
+  it('says Can\'t tell for "customer tags has a value" instead of a misleading yes', () => {
+    const result = evaluateTestCondition(tagsHaveValue, scrubbed);
+    expect(result.status).toBe('cant_tell');
+    if (result.status !== 'cant_tell') return;
+    expect(result.message).toBe("Can't tell. Customer tags are hidden in test data.");
+    expect(evaluateTestCondition({ op: 'exists', path: 'customer.tags', value: false }, scrubbed).status).toBe('cant_tell');
+  });
+
+  it('stops a branch at that step and offers its exits by name', () => {
+    const decision = decideTestStep(branch(prefix(tagsContainVip)), { trigger: scrubbed });
+    expect(decision).toEqual({
+      status: 'cant_tell',
+      place: 'branch',
+      hiddenPaths: ['trigger.customer.tags'],
+      fields: ['Customer tags'],
+      message: "Can't tell. Customer tags are hidden in test data.",
+      choices: [{ port: 'true', label: 'Yes' }, { port: 'false', label: 'No' }],
+    });
+    expect(decideTestStep(branch(prefix(tagsContainVip)), { trigger: order })).toEqual({ status: 'decided', port: 'true' });
+    expect(decideTestStep(branch(prefix(tagsHaveValue)), { trigger: scrubbed }).status).toBe('cant_tell');
+  });
+
+  it('offers the switch cases from the hidden one on, plus the fallback, by their names', () => {
+    const node: StudioNode = {
+      id: 'route',
+      type: 'switch',
+      cases: [
+        { port: 'big', name: 'Big order', condition: { op: 'eq', path: 'trigger.order_number', value: 1 } },
+        { port: 'vip', name: 'VIP', condition: prefix(tagsContainVip) },
+        { port: 'gift', label: 'Gift note', condition: { op: 'contains', path: 'trigger.note', value: 'gift' } },
+      ],
+    };
+    const decision = decideTestStep(node, { trigger: scrubbed });
+    if (decision.status !== 'cant_tell') throw new Error('Expected cant_tell');
+    expect(decision.choices).toEqual([
+      { port: 'vip', label: 'VIP' },
+      { port: 'gift', label: 'Gift note' },
+      { port: 'default', label: 'Otherwise' },
+    ]);
+    expect(decideTestStep(node, { trigger: order })).toEqual({ status: 'decided', port: 'vip' });
+    const first = decideTestStep({ ...node, cases: [{ port: 'big', name: 'Big order', condition: { op: 'eq', path: 'trigger.order_number', value: 1042 } }, ...(node.cases as unknown[])] }, { trigger: scrubbed });
+    expect(first).toEqual({ status: 'decided', port: 'big' });
+  });
+
+  it('covers the trigger filter, the hold_until filter, names, notes, and shipping addresses', () => {
+    const filter = decideTestStep({ type: 'webhook', filter: { op: 'and', children: [{ op: 'starts_with', path: 'customer.first_name', value: 'P' }, { op: 'contains', path: 'note', value: 'door' }] } }, scrubbed, { isTrigger: true });
+    if (filter.status !== 'cant_tell') throw new Error('Expected cant_tell');
+    expect(filter.place).toBe('trigger_filter');
+    expect(filter.message).toBe("Can't tell. Customer first name and note are hidden in test data.");
+    expect(filter.choices.map(choice => choice.label)).toEqual(['Starts', 'Does not start']);
+    expect(decideTestStep({ type: 'webhook' }, scrubbed, { isTrigger: true })).toEqual({ status: 'decided', port: 'start' });
+    const hold = decideTestStep({ type: 'hold_until', filter: { op: 'eq', path: 'shipping_address.city', value: 'Springfield' } }, scrubbed);
+    if (hold.status !== 'cant_tell') throw new Error('Expected cant_tell');
+    expect(hold.place).toBe('hold_until');
+    expect(hold.message).toBe("Can't tell. Shipping address city is hidden in test data.");
+    expect(hold.choices.map(choice => choice.port)).toEqual(['matched', 'timeout']);
+    expect(decideTestStep({ type: 'hold_until', filter: { op: 'eq', path: 'shipping_address.country_code', value: 'US' } }, scrubbed)).toEqual({ status: 'decided', port: 'matched' });
+    expect(decideTestStep({ type: 'wait' }, scrubbed)).toEqual({ status: 'no_condition' });
+  });
+
+  it('still answers conditions that read only visible values, and checks formulas for hidden reads', () => {
+    expect(evaluateTestCondition({ op: 'gte', path: 'customer.orders_count', value: 3 }, scrubbed)).toEqual({ status: 'decided', value: true });
+    expect(evaluateTestCondition({ op: 'any', path: 'lines', where: { op: 'eq', path: 'name', value: 'x' } }, { lines: [{ name: REDACTED_VALUE }] }).status).toBe('cant_tell');
+    const formula = evaluateTestCondition({ $expr: 'trigger.customer.tags.includes("vip")' }, { trigger: scrubbed });
+    expect(formula.status).toBe('cant_tell');
+    expect(evaluateTestCondition({ $expr: 'trigger.order_number > 1000' }, { trigger: scrubbed })).toEqual({ status: 'formula' });
+    expect(decideTestStep(branch({ $expr: 'trigger.order_number > 1000' }), { trigger: scrubbed })).toEqual({ status: 'formula' });
+  });
+
+  it('lets your own data fill a hidden value for one test without writing it back', () => {
+    const flowNode = branch(prefix(tagsContainVip));
+    const nodeBefore = structuredClone(flowNode);
+    const dataBefore = structuredClone(scrubbed);
+    const overrides = withHiddenOverride(NO_HIDDEN_OVERRIDES, 'trigger.customer.tags', 'vip, wholesale');
+    expect(Object.isFrozen(overrides)).toBe(true);
+    expect(NO_HIDDEN_OVERRIDES).toEqual({});
+    expect(decideTestStep(flowNode, { trigger: scrubbed }, { overrides })).toEqual({ status: 'decided', port: 'true' });
+    expect(decideTestStep(flowNode, { trigger: scrubbed }, { overrides: withHiddenOverride(NO_HIDDEN_OVERRIDES, 'trigger.customer.tags', 'wholesale') })).toEqual({ status: 'decided', port: 'false' });
+    expect(flowNode).toEqual(nodeBefore);
+    expect(scrubbed).toEqual(dataBefore);
+    const filled = applyHiddenOverrides({ trigger: scrubbed }, overrides);
+    expect((filled.trigger as { customer: { tags: string } }).customer.tags).toBe('vip, wholesale');
+    expect(applyHiddenOverrides(scrubbed, withHiddenOverride(NO_HIDDEN_OVERRIDES, 'total_price', '1.00'))).toBe(scrubbed);
+    expect(withHiddenOverride(NO_HIDDEN_OVERRIDES, '__proto__.polluted', 1)).toBe(NO_HIDDEN_OVERRIDES);
+    expect(withoutHiddenOverride(overrides, 'trigger.customer.tags')).toEqual({});
+    expect(decideTestStep(flowNode, { trigger: scrubbed }, { overrides: withoutHiddenOverride(overrides, 'trigger.customer.tags') }).status).toBe('cant_tell');
+  });
+
+  it('shows Hidden in place of [redacted] in result tables and JSON', () => {
+    expect(maskHiddenValues(scrubbed)).toMatchObject({ name: 'Hidden', note: 'Hidden', customer: { tags: 'Hidden', id: order.customer.id } });
+    expect(formatTestValue(REDACTED_VALUE)).toBe('Hidden');
+    expect(formatTestValue({ tags: REDACTED_VALUE })).toBe('{"tags":"Hidden"}');
+    const rows = toTestResultRows(scrubbed);
+    expect(rows.find(row => row.path === 'note')).toEqual({ path: 'note', name: 'Note', value: 'Hidden', hidden: true });
+    expect(rows.find(row => row.path === 'order_number')).toEqual({ path: 'order_number', name: 'Order number', value: '1042', hidden: false });
+    const html = renderToStaticMarkup(<TestResultTable value={scrubbed} />);
+    expect(html).toContain('Hidden');
+    expect(html).not.toContain(REDACTED_VALUE);
+    expect(friendlyFieldName('trigger.properties.shipping_address.city')).toBe('Shipping address city');
+    expect(friendlyFieldName('steps.lookup.output.customer.firstName')).toBe('Customer first name');
+    expect(friendlyFieldName('loop.item.note')).toBe('Note');
+  });
+
+  it('renders the Can\'t tell prompt with exit buttons and a fill-in that is not saved', () => {
+    const decision = decideTestStep(branch(prefix(tagsContainVip)), { trigger: scrubbed });
+    if (decision.status !== 'cant_tell') throw new Error('Expected cant_tell');
+    const html = renderToStaticMarkup(
+      <CantTellPrompt message={decision.message} hiddenPaths={decision.hiddenPaths} choices={decision.choices} onChoose={noop} onFillHiddenValue={noop} />,
+    );
+    expect(html).toContain('Can&#x27;t tell. Customer tags are hidden in test data.');
+    expect(html).toMatch(/<button[^>]*>Yes<\/button>/);
+    expect(html).toMatch(/<button[^>]*>No<\/button>/);
+    expect(html).toContain('Customer tags for this test');
+    expect(html).toContain('is not saved');
+    expect(html).not.toContain(REDACTED_VALUE);
+    const chosen: string[] = [];
+    const tree = CantTellPrompt({ message: decision.message, hiddenPaths: [], choices: decision.choices, onChoose: port => chosen.push(port) });
+    const buttons = findElements(tree, element => element.type === 'button');
+    (buttons[1]!.props.onClick as () => void)();
+    expect(chosen).toEqual(['false']);
   });
 });
 
@@ -1307,7 +1663,9 @@ describe('Wave 5C hygiene', () => {
   const files = [
     'components/CodeNodeEditor.tsx',
     'components/JsonTreeDiff.tsx',
-    'components/PublishShadowGateModal.tsx',
+    'components/PastRunsComparisonPanel.tsx',
+    'components/HiddenValueParts.tsx',
+    'components/use-dialog-focus-trap.ts',
     'components/ProvenanceDrawer.tsx',
     'components/ImportFlowModal.tsx',
     'components/TriggerTesterModal.tsx',
@@ -1316,6 +1674,9 @@ describe('Wave 5C hygiene', () => {
     'lib/wave5c-api.ts',
     'lib/import-flow.ts',
     'lib/trigger-tester.ts',
+    'lib/hidden-test-values.ts',
+    'lib/local-time.ts',
+    'lib/test-data-menu.ts',
   ];
   const cssFiles = ['wave5c.css', ...readdirSync(join(root, 'wave5c.parts')).filter(name => name.endsWith('.css')).map(name => `wave5c.parts/${name}`)];
   const read = (file: string) => readFileSync(join(root, file), 'utf8');
@@ -1331,6 +1692,21 @@ describe('Wave 5C hygiene', () => {
       expect(source, `${file} private path`).not.toMatch(/\/Users\/|\/home\/[a-z]/);
       if (file.endsWith('.tsx')) expect(source, `${file} hex`).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
     }
+  });
+
+  it('keeps the publish gate out and uses only plain words on screen', () => {
+    expect(() => statSync(join(root, 'components/PublishShadowGateModal.tsx'))).toThrow();
+    const screens = ['components/PastRunsComparisonPanel.tsx', 'components/ImportFlowModal.tsx', 'components/HiddenValueParts.tsx', 'components/TriggerTesterModal.tsx', 'components/ProvenanceDrawer.tsx'];
+    for (const file of screens) {
+      const literals = [...read(file).matchAll(/'([^'\\]*)'|>([^<>{}]+)</g)].map(match => match[1] ?? match[2] ?? '').filter(text => /[A-Za-z]{3}/.test(text) && !text.startsWith('../') && !/^[a-z0-9-]+(?: [a-z0-9-]+)*$/.test(text));
+      for (const text of literals) {
+        for (const word of [/Shadow test/i, /Production baseline/i, /Draft candidate/i, /\bDiverged\b/, /\bInconclusive\b/, /Original Liquid/, /Flows \$expr/, /Publish anyway/, /\bUTC\b/]) {
+          expect(text, `${file}: ${text}`).not.toMatch(word);
+        }
+      }
+    }
+    expect(read('lib/trigger-tester.ts')).not.toMatch(/\bUTC\b/);
+    expect(read('lib/wave5c-api.ts')).not.toMatch(/'[^']*\b(shadow|Shadow)\b[^']*\.'/);
   });
 
   it('keeps Wave 5C styles on design tokens only', () => {

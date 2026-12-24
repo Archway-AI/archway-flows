@@ -1,3 +1,5 @@
+import { REDACTED_VALUE } from './hidden-test-values';
+
 type Row = Record<string, unknown>;
 type Fetcher = typeof fetch;
 
@@ -36,14 +38,14 @@ export class Wave5cApiError extends Error {
 }
 
 const ERROR_CODE_MESSAGES: Readonly<Record<string, string>> = {
-  invalid_definition: 'The draft is not a valid flow definition. Fix the findings below and run the shadow test again.',
-  raw_secrets_forbidden: 'The draft contains raw secrets. Move credentials to Archway Connect or Archway Console, then try again.',
+  invalid_definition: 'The draft is not a valid flow yet. Fix the problems below and compare again.',
+  raw_secrets_forbidden: 'The draft holds a password or key. Move it to Archway Connect or Archway Console, then try again.',
   invalid_version_id: 'The version to compare against is not valid.',
-  definition_and_version_conflict: 'Send either a draft definition or a version, not both.',
-  invalid_limit: 'The replay run limit is not valid.',
-  invalid_shadow_replay_request: 'The shadow replay request was not accepted.',
-  unknown_field: 'The shadow replay request included a field the server does not accept.',
-  shadow_replay_unsafe: 'The shadow replay was stopped because it could not guarantee zero external writes.',
+  definition_and_version_conflict: 'Send either a draft or a version, not both.',
+  invalid_limit: 'The number of past runs to compare is not valid.',
+  invalid_shadow_replay_request: 'The comparison with past runs was not accepted.',
+  unknown_field: 'The comparison with past runs included a field the server does not accept.',
+  shadow_replay_unsafe: 'The comparison was stopped because it could not make sure that nothing is sent.',
   forbidden: 'This action is not available for your account or this Studio deployment.',
 };
 
@@ -90,6 +92,7 @@ export type ShadowRunVerdict = 'matched' | 'diverged' | 'inconclusive' | 'error'
 export interface ShadowRunResult {
   readonly runId: string;
   readonly startedAt?: string;
+  readonly divergedAt?: string;
   readonly verdict: ShadowRunVerdict;
   readonly reasons: readonly string[];
   readonly addedNodes: readonly string[];
@@ -143,6 +146,7 @@ function normalizeShadowRun(raw: Row): ShadowRunResult | null {
   return {
     runId,
     ...(startedAt ? { startedAt } : {}),
+    ...(divergedAt && verdict !== 'matched' ? { divergedAt } : {}),
     verdict,
     addedNodes: strings(route.addedNodes),
     removedNodes: strings(route.removedNodes),
@@ -187,7 +191,7 @@ export function summarizeShadowRuns(runs: readonly ShadowRunResult[], server?: u
 
 export function normalizeShadowReplayResponse(raw: unknown, fallbackSlug = ''): ShadowReplayReport {
   if (!isRow(raw) || raw.ok === false || !Array.isArray(raw.results)) {
-    throw new Wave5cApiError('Shadow replay returned an unexpected response.', 502, 'invalid_shadow_replay_response');
+    throw new Wave5cApiError('The comparison with past runs returned an unexpected response.', 502, 'invalid_shadow_replay_response');
   }
   const runs = raw.results
     .filter(isRow)
@@ -215,6 +219,8 @@ export interface ProvenanceTimelineEntry {
   readonly nodeType?: string;
   readonly status: string;
   readonly attempt: number;
+  readonly startedAt?: string;
+  readonly finishedAt?: string;
   readonly outputSha256?: string;
   readonly receiptHash?: string;
   readonly actionId?: string;
@@ -229,6 +235,8 @@ export interface ProvenanceView {
   readonly flowSlug: string;
   readonly flowVersionId: string;
   readonly runStatus: string;
+  readonly startedAt?: string;
+  readonly finishedAt?: string;
   readonly definitionSha256: string;
   readonly bundleDigest: string;
   readonly signature?: ProvenanceSignature;
@@ -249,7 +257,7 @@ function normalizeSignature(raw: unknown): ProvenanceSignature | undefined {
 function normalizeTimelineEntry(raw: Row, index: number): ProvenanceTimelineEntry | null {
   const nodeId = str(raw.nodeId);
   if (!nodeId) return null;
-  const optional = (key: 'nodeType' | 'outputSha256' | 'receiptHash' | 'actionId' | 'warrantId' | 'chainHash') => {
+  const optional = (key: 'nodeType' | 'startedAt' | 'finishedAt' | 'outputSha256' | 'receiptHash' | 'actionId' | 'warrantId' | 'chainHash') => {
     const value = str(raw[key]);
     return value ? { [key]: value } : {};
   };
@@ -259,6 +267,8 @@ function normalizeTimelineEntry(raw: Row, index: number): ProvenanceTimelineEntr
     status: str(raw.status) ?? 'unknown',
     attempt: count(raw.attempt) || 1,
     ...optional('nodeType'),
+    ...optional('startedAt'),
+    ...optional('finishedAt'),
     ...optional('outputSha256'),
     ...optional('receiptHash'),
     ...optional('actionId'),
@@ -276,6 +286,8 @@ export function normalizeProvenanceBundle(raw: unknown): ProvenanceView {
   const definitionSha256 = str(bundle.definitionSha256);
   if (!runId || !bundleDigest || !definitionSha256 || !Array.isArray(bundle.steps)) throw invalid();
   const signature = normalizeSignature(bundle.signature);
+  const startedAt = str(bundle.startedAt);
+  const finishedAt = str(bundle.finishedAt);
   const timeline = bundle.steps
     .filter(isRow)
     .map(normalizeTimelineEntry)
@@ -286,6 +298,8 @@ export function normalizeProvenanceBundle(raw: unknown): ProvenanceView {
     flowSlug: str(bundle.flowSlug) ?? '',
     flowVersionId: str(bundle.flowVersionId) ?? '',
     runStatus: str(bundle.runStatus) ?? 'unknown',
+    ...(startedAt ? { startedAt } : {}),
+    ...(finishedAt ? { finishedAt } : {}),
     definitionSha256,
     bundleDigest,
     ...(signature ? { signature } : {}),
@@ -339,6 +353,7 @@ export interface RecentTriggerEvent {
   readonly shopDomain?: string;
   readonly shopId?: string;
   readonly personKey?: string;
+  readonly orderName?: string;
   readonly payload: Row;
   readonly matchedFilter?: boolean;
   readonly runId?: string;
@@ -353,6 +368,33 @@ function hasForbiddenKey(value: unknown, depth = 0): boolean {
   if (Array.isArray(value)) return value.some(item => hasForbiddenKey(item, depth + 1));
   if (!isRow(value)) return false;
   return Object.keys(value).some(key => FORBIDDEN_KEYS.has(key) || hasForbiddenKey(value[key], depth + 1));
+}
+
+const ORDER_NAME_RE = /^#?[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
+
+function orderNameFrom(value: unknown, needsHash: boolean): string | undefined {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return `#${value}`;
+  if (typeof value !== 'string' || value === REDACTED_VALUE) return undefined;
+  const name = value.trim();
+  if (!ORDER_NAME_RE.test(name) || (needsHash && !name.startsWith('#'))) return undefined;
+  return name.startsWith('#') ? name : `#${name}`;
+}
+
+export function recentEventOrderName(item: Row, payload: Row): string | undefined {
+  const inner = isRow(payload.properties) ? payload.properties : isRow(payload.payload) ? payload.payload : {};
+  const candidates: ReadonlyArray<readonly [unknown, boolean]> = [
+    [item.orderName, false],
+    [payload.name, true],
+    [inner.name, true],
+    [item.orderNumber, false],
+    [payload.order_number, false],
+    [inner.order_number, false],
+  ];
+  for (const [value, needsHash] of candidates) {
+    const name = orderNameFrom(value, needsHash);
+    if (name) return name;
+  }
+  return undefined;
 }
 
 export function normalizeRecentEvents(raw: unknown): RecentEventsResult {
@@ -373,6 +415,7 @@ export function normalizeRecentEvents(raw: unknown): RecentEventsResult {
     const shopDomain = str(item.shopDomain);
     const shopId = str(item.shopId) ?? (typeof item.shopId === 'number' && Number.isFinite(item.shopId) ? String(item.shopId) : undefined);
     const personKey = str(item.personKey);
+    const orderName = recentEventOrderName(item, item.payload);
     events.push({
       eventId,
       receivedAt: str(item.receivedAt) ?? '',
@@ -381,6 +424,7 @@ export function normalizeRecentEvents(raw: unknown): RecentEventsResult {
       ...(shopDomain ? { shopDomain } : {}),
       ...(shopId ? { shopId } : {}),
       ...(personKey ? { personKey } : {}),
+      ...(orderName ? { orderName } : {}),
       payload: item.payload,
       ...(typeof item.matchedFilter === 'boolean' ? { matchedFilter: item.matchedFilter } : {}),
       ...(runId ? { runId } : {}),
@@ -394,6 +438,46 @@ export function normalizeRecentEvents(raw: unknown): RecentEventsResult {
   };
 }
 
+export interface ConnectedAccount {
+  readonly profileSlug: string;
+  readonly displayName: string;
+  readonly url: string;
+  readonly authKind: string;
+  readonly credentialRef?: string;
+  readonly enabled: boolean;
+  readonly status: string;
+}
+
+export type ConnectedAccountsResult =
+  | { readonly status: 'ok'; readonly accounts: readonly ConnectedAccount[] }
+  | { readonly status: 'unavailable'; readonly reason: string };
+
+const PROFILE_SLUG_RE = /^[a-z][a-z0-9_-]{1,62}$/;
+
+export function normalizeConnectedAccounts(raw: unknown): ConnectedAccountsResult {
+  if (!isRow(raw) || raw.ok === false || !Array.isArray(raw.bindings)) {
+    return { status: 'unavailable', reason: 'Connected accounts returned an unexpected response.' };
+  }
+  const accounts: ConnectedAccount[] = [];
+  for (const item of raw.bindings) {
+    if (!isRow(item)) continue;
+    const profileSlug = str(item.profileSlug);
+    if (!profileSlug || !PROFILE_SLUG_RE.test(profileSlug)) continue;
+    const credentialRef = str(item.credentialRef);
+    accounts.push({
+      profileSlug,
+      displayName: (str(item.displayName) ?? profileSlug).slice(0, 120),
+      url: str(item.url) ?? '',
+      authKind: str(item.authKind) ?? '',
+      ...(credentialRef ? { credentialRef } : {}),
+      enabled: item.enabled !== false,
+      status: str(item.status) ?? 'unknown',
+    });
+    if (accounts.length >= 200) break;
+  }
+  return { status: 'ok', accounts };
+}
+
 export interface Wave5cClientOptions {
   readonly basePath?: string;
   readonly fetch?: Fetcher;
@@ -403,6 +487,7 @@ export interface Wave5cClient {
   runShadowReplay(slug: string, request?: ShadowReplayRequest): Promise<ShadowReplayReport>;
   fetchRunProvenance(runId: string): Promise<ProvenanceView>;
   fetchRecentEvents(slug: string): Promise<RecentEventsResult>;
+  fetchConnectedAccounts(): Promise<ConnectedAccountsResult>;
 }
 
 export function createWave5cClient(options: Wave5cClientOptions = {}): Wave5cClient {
@@ -461,6 +546,18 @@ export function createWave5cClient(options: Wave5cClientOptions = {}): Wave5cCli
         };
       }
       return normalizeRecentEvents(raw);
+    },
+    async fetchConnectedAccounts() {
+      try {
+        return normalizeConnectedAccounts(await request('/v1/connect/bindings', 'GET'));
+      } catch (reason) {
+        return {
+          status: 'unavailable',
+          reason: reason instanceof Wave5cApiError && (reason.status === 403 || reason.status === 404 || reason.status === 503)
+            ? 'Connected accounts are not available on this deployment yet.'
+            : reason instanceof Error ? reason.message : describeWave5cError(0),
+        };
+      }
     },
   };
 }

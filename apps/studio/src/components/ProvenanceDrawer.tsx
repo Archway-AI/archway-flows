@@ -10,7 +10,8 @@ import {
   type ProvenanceTimelineEntry,
   type ProvenanceView,
 } from '../lib/wave5c-api';
-import { useDialogFocusTrap } from './PublishShadowGateModal';
+import { formatLocalDateTime, type LocalTimeOptions } from '../lib/local-time';
+import { useDialogFocusTrap } from './use-dialog-focus-trap';
 import '../wave5c.css';
 
 export type ProvenanceDrawerState =
@@ -36,11 +37,18 @@ function ReceiptHash({ step }: { step: ProvenanceTimelineEntry }) {
   return <span className="studio-muted">No receipt hash</span>;
 }
 
+function LocalTime({ value, time }: { value: string | undefined; time: LocalTimeOptions }) {
+  if (!value) return <span className="studio-muted">Unknown time</span>;
+  return <time dateTime={value}>{formatLocalDateTime(value, time)}</time>;
+}
+
 function ProvenanceReady({
   view,
+  time,
   onCopyDigest,
 }: {
   view: ProvenanceView;
+  time: LocalTimeOptions;
   onCopyDigest: () => void;
 }) {
   const verified = view.verification === 'verified';
@@ -87,6 +95,18 @@ function ProvenanceReady({
           <dt>Run status</dt>
           <dd className="mono">{view.runStatus}</dd>
         </div>
+        <div>
+          <dt>Started</dt>
+          <dd>
+            <LocalTime value={view.startedAt} time={time} />
+          </dd>
+        </div>
+        <div>
+          <dt>Finished</dt>
+          <dd>
+            <LocalTime value={view.finishedAt} time={time} />
+          </dd>
+        </div>
       </dl>
 
       <section className="w5c-prov-section" aria-labelledby="w5c-prov-timeline-title">
@@ -102,6 +122,11 @@ function ProvenanceReady({
                   {step.nodeType && <span className="studio-muted mono">{step.nodeType}</span>}
                   <span className="w5c-prov-step-status">{step.status}</span>
                   <span className="studio-muted">{`Attempt ${step.attempt}`}</span>
+                  {step.startedAt && (
+                    <span className="studio-muted">
+                      <LocalTime value={step.startedAt} time={time} />
+                    </span>
+                  )}
                 </div>
                 <dl className="w5c-prov-step-facts">
                   <div>
@@ -155,6 +180,8 @@ export interface ProvenanceDrawerViewProps {
   onClose: () => void;
   dialogRef?: RefObject<HTMLDivElement | null>;
   closeButtonRef?: RefObject<HTMLButtonElement | null>;
+  timeZone?: string;
+  locale?: string;
 }
 
 export function ProvenanceDrawerView({
@@ -168,7 +195,10 @@ export function ProvenanceDrawerView({
   onClose,
   dialogRef,
   closeButtonRef,
+  timeZone,
+  locale,
 }: ProvenanceDrawerViewProps) {
+  const time: LocalTimeOptions = { ...(timeZone ? { timeZone } : {}), ...(locale ? { locale } : {}) };
   return (
     <div
       className="studio-modal-backdrop w5c-prov-backdrop nokey"
@@ -216,7 +246,7 @@ export function ProvenanceDrawerView({
               </button>
             </div>
           )}
-          {state.phase === 'ready' && <ProvenanceReady view={state.view} onCopyDigest={() => onCopyDigest?.()} />}
+          {state.phase === 'ready' && <ProvenanceReady view={state.view} time={time} onCopyDigest={() => onCopyDigest?.()} />}
           {copyNotice && (
             <p className="w5c-prov-notice" role="status">
               {copyNotice}
@@ -247,9 +277,11 @@ export interface ProvenanceDrawerProps {
   loadProvenance?: (runId: string) => Promise<ProvenanceView>;
   onClose: () => void;
   initialState?: ProvenanceDrawerState;
+  timeZone?: string;
+  locale?: string;
 }
 
-export function ProvenanceDrawer({ open, runId, loadProvenance, onClose, initialState }: ProvenanceDrawerProps) {
+export function ProvenanceDrawer({ open, runId, loadProvenance, onClose, initialState, timeZone, locale }: ProvenanceDrawerProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const onCloseRef = useRef(onClose);
@@ -317,6 +349,8 @@ export function ProvenanceDrawer({ open, runId, loadProvenance, onClose, initial
       onClose={onClose}
       dialogRef={dialogRef}
       closeButtonRef={closeButtonRef}
+      {...(timeZone ? { timeZone } : {})}
+      {...(locale ? { locale } : {})}
     />
   );
 }

@@ -2163,6 +2163,7 @@ export function FlowsStudioWorkspace({
       <ImportFlowModal
         open={importModalOpen}
         dataSource={dataSource}
+        connectConsoleUrl={connectConsoleUrl}
         onClose={() => setImportModalOpen(false)}
         onImportedFlow={saved => {
           const hasUnsaved = draftDirtyRef.current || jsonDirtyRef.current;

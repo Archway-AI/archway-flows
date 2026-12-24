@@ -5,6 +5,7 @@ import {
   type SecretFinding,
 } from '@archwayai/flows-config';
 import type { StudioNode } from './types';
+import { formatLocalDateTime, type LocalTimeOptions } from './local-time';
 
 export type SyntheticTriggerMode = 'webhook' | 'form' | 'poll' | 'manual';
 
@@ -453,8 +454,6 @@ export function buildPollTriggerPayload(input: {
   return validateSyntheticTriggerPayload(payload);
 }
 
-export type TriggerTesterSource = 'manual' | 'recent';
-
 export interface RecentEventDraftPatch {
   readonly mode: SyntheticTriggerMode;
   readonly webhook?: WebhookTriggerDraft;
@@ -537,16 +536,73 @@ export function applyRecentEventToDrafts(
   return { ok: true, patch: { mode, manual: createInitialManualDraft(trigger, pin) } };
 }
 
-export function formatRecentEventTimestamp(iso: string): string {
-  const time = iso ? Date.parse(iso) : Number.NaN;
-  if (Number.isNaN(time)) return 'Unknown time';
-  const text = new Date(time).toISOString();
-  return `${text.slice(0, 10)} ${text.slice(11, 19)} UTC`;
+const EVENT_NAMES: Readonly<Record<string, string>> = {
+  'orders/create': 'Order created',
+  'orders/paid': 'Order paid',
+  'orders/updated': 'Order updated',
+  'orders/fulfilled': 'Order fulfilled',
+  'orders/partially_fulfilled': 'Order partly fulfilled',
+  'orders/cancelled': 'Order cancelled',
+  'orders/edited': 'Order edited',
+  'refunds/create': 'Refund created',
+  'checkouts/create': 'Checkout started',
+  'checkouts/update': 'Checkout updated',
+  'customers/create': 'Customer created',
+  'customers/update': 'Customer updated',
+  'fulfillments/create': 'Fulfillment created',
+  'inventory_levels/update': 'Stock level changed',
+  'products/create': 'Product created',
+  'products/update': 'Product updated',
+};
+
+function eventTopicKey(name: string): string {
+  return name.trim().toLowerCase().replace(/^shopify[/_.]/, '').replace(/^([a-z]+)_(create|paid|updated?|fulfilled|cancelled|edited)$/, '$1/$2');
 }
 
-export function describeRecentEvent(event: { readonly eventName?: string; readonly eventId: string }): string {
-  const name = event.eventName?.trim();
-  return name ? name : `Event ${event.eventId}`;
+export function friendlyEventName(name: string | undefined): string | undefined {
+  const trimmed = name?.trim();
+  if (!trimmed) return undefined;
+  const known = EVENT_NAMES[eventTopicKey(trimmed)];
+  if (known) return known;
+  const words = trimmed.replace(/([a-z0-9])([A-Z])/g, '$1 $2').split(/[/_.\s-]+/).filter(Boolean).join(' ').toLowerCase();
+  return words ? `${words.charAt(0).toUpperCase()}${words.slice(1)}` : undefined;
+}
+
+export function formatRecentEventTimestamp(iso: string, options: LocalTimeOptions = {}): string {
+  return formatLocalDateTime(iso, options);
+}
+
+export function describeRecentEvent(event: { readonly eventName?: string; readonly topic?: string; readonly eventId: string }): string {
+  return friendlyEventName(event.topic) ?? friendlyEventName(event.eventName) ?? 'Event';
+}
+
+export interface RecentEventSummary {
+  readonly eventId: string;
+  readonly name: string;
+  readonly time: string;
+  readonly orderName?: string;
+  readonly label: string;
+}
+
+export function summarizeRecentEvent(
+  event: {
+    readonly eventId: string;
+    readonly eventName?: string;
+    readonly topic?: string;
+    readonly receivedAt?: string;
+    readonly orderName?: string;
+  },
+  options: LocalTimeOptions = {},
+): RecentEventSummary {
+  const name = describeRecentEvent(event);
+  const time = formatLocalDateTime(event.receivedAt, options);
+  return {
+    eventId: event.eventId,
+    name,
+    time,
+    ...(event.orderName ? { orderName: event.orderName } : {}),
+    label: [name, time, event.orderName].filter(Boolean).join(' · '),
+  };
 }
 
 export function buildManualTriggerPayload(input: {
