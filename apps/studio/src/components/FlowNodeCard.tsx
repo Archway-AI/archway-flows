@@ -2,13 +2,13 @@
 
 import { AppIcon, type AppSlug } from '@archwayai/ui/frame';
 import { Handle, Position, type Node, type NodeProps } from '@xyflow/react';
+import type { FlowDirection } from '../lib/edge-layout';
 import {
   AlertCircle,
   AlertTriangle,
   ArrowDownUp,
   Bell,
   Bot,
-  Check,
   Clock3,
   Code2,
   CopyMinus,
@@ -20,14 +20,12 @@ import {
   Mail,
   MessageSquareText,
   Play,
-  Plus,
   Reply,
   Sigma,
   Split,
   Terminal,
   Workflow,
   Wrench,
-  X,
   XCircle,
 } from 'lucide-react';
 import { appName } from '../lib/app-names';
@@ -50,8 +48,7 @@ type FlowNodeViewData = Record<string, unknown> & {
   pathState?: NodePathState;
   diffKind?: RunStepDiffKind;
   versionChanged?: boolean;
-  addNextPorts?: string[];
-  onAddNext?: (nodeId: string, port: string) => void;
+  direction?: FlowDirection;
 };
 
 export { STEP_ICON_SIZE };
@@ -72,20 +69,6 @@ const WAIT_OR_RULE_TYPES = new Set([
 ]);
 
 const CHECK_TYPES = new Set(['branch', 'switch']);
-
-function BranchPortLabel({ nodeType, port }: { nodeType: string; port: string }) {
-  if (nodeType === 'branch' && (port === 'true' || port === 'false')) {
-    const isTrue = port === 'true';
-    return (
-      <span className={`studio-branch-pill ${isTrue ? 'is-true' : 'is-false'}`}>
-        {isTrue ? <Check size={11} aria-hidden="true" /> : <X size={11} aria-hidden="true" />}
-        <span>{isTrue ? 'True' : 'False'}</span>
-      </span>
-    );
-  }
-  if (port === 'out') return null;
-  return <span className="studio-port-label">{humanizeSlug(port)}</span>;
-}
 
 const ARCHWAY_APP_PREFIXES: readonly (readonly [string, AppSlug, string])[] = [
   ['commerce', 'commerce', 'Commerce'],
@@ -404,9 +387,16 @@ const BUILT_IN_TITLES: Record<string, string> = {
   parallel: 'Run side by side',
 };
 
+const UNSET_TRIGGER_TYPES = new Set(['', 'unset', 'none', 'trigger']);
+
+export function isTriggerUnset(def: Record<string, unknown>): boolean {
+  return typeof def.type !== 'string' || UNSET_TRIGGER_TYPES.has(def.type.trim());
+}
+
 function buildFallbackTitle(kind: string, def: Record<string, unknown>, visual: ResolvedStepVisual): string {
   const nodeType = String(def.type ?? kind);
   if (kind === 'trigger') {
+    if (isTriggerUnset(def)) return 'Choose what starts this';
     if (typeof def.eventName === 'string' && def.eventName.trim()) return humanizeSlug(def.eventName);
     return TRIGGER_TITLES[nodeType] ?? humanizeSlug(nodeType);
   }
@@ -653,12 +643,18 @@ export function exitHandleTop(index: number, count: number): string {
   return `${Number((((index + 1) / (count + 1)) * 100).toFixed(4))}%`;
 }
 
+export function exitHandleStyle(index: number, count: number, down: boolean): { top: string } | { left: string } {
+  const spot = exitHandleTop(index, count);
+  return down ? { left: spot } : { top: spot };
+}
+
 export function isCanvasKey(key: string): boolean {
   return key === 'Enter' || key === ' ' || key.startsWith('Arrow') || key === 'Backspace' || key === 'Delete';
 }
 
-export function FlowNodeCard({ id, data, selected }: NodeProps<Node<FlowNodeViewData>>) {
+export function FlowNodeCard({ data, selected }: NodeProps<Node<FlowNodeViewData>>) {
   const def = data.definition;
+  const down = data.direction === 'down';
   const status = data.runStatus;
   const isDisabled = isStepDisabled(def);
   const nodeType = String(def.type ?? data.kind);
@@ -698,23 +694,21 @@ export function FlowNodeCard({ id, data, selected }: NodeProps<Node<FlowNodeView
   const appClass = visual.appSlug && !visual.channel ? ' has-app-icon' : '';
   const detail = buildStepDetail({ durationMs: data.durationMs, pinned: data.pinned && state?.kind !== 'pinned', receiptId: data.receiptId });
   const nodeTitle = [words.title, words.subtitle, state?.label, ...detail].filter(Boolean).join(' · ');
-  const openPorts = data.ports.filter(port => Boolean(data.onAddNext && data.addNextPorts?.includes(port)));
-
-  const connectedClass = openPorts.length > 0 && openPorts.length < data.ports.length ? ' has-connected-exit' : '';
 
   return (
     <div
-      className={`studio-flow-node is-shape-${visual.shape}${channelClass}${serviceClass}${appClass}${selected ? ' is-selected' : ''}${isDisabled ? ' is-disabled' : ''}${data.kind === 'trigger' ? ' is-trigger' : ''}${data.versionChanged ? ' is-version-changed' : ''}${pathClass}${diffClass}${stateClass}${connectedClass}`}
+      className={`studio-flow-node is-dir-${down ? 'down' : 'right'} is-shape-${visual.shape}${channelClass}${serviceClass}${appClass}${selected ? ' is-selected' : ''}${isDisabled ? ' is-disabled' : ''}${data.kind === 'trigger' ? ' is-trigger' : ''}${data.versionChanged ? ' is-version-changed' : ''}${pathClass}${diffClass}${stateClass}`}
       title={nodeTitle}
       data-step-shape={visual.shape}
       data-flow-start={visual.startsCampaignsFlow ? 'campaigns' : undefined}
+      data-direction={down ? 'down' : 'right'}
       data-step-state={state?.kind}
       data-run-status={status ?? undefined}
       data-path-state={data.pathState}
       data-diff-kind={diffKind}
     >
       {data.kind !== 'trigger' && (
-        <Handle type="target" position={Position.Left} className="studio-handle" />
+        <Handle type="target" position={down ? Position.Top : Position.Left} className="studio-handle" />
       )}
 
       <div className="studio-node-tile">
@@ -731,7 +725,7 @@ export function FlowNodeCard({ id, data, selected }: NodeProps<Node<FlowNodeView
         </span>
       )}
 
-      <div className="studio-step-words is-ltr" title={words.title}>
+      <div className={`studio-step-words ${down ? 'is-ttb' : 'is-ltr'}`} title={words.title}>
         <div className="studio-step-title">{words.title}</div>
         {words.subtitle && <div className="studio-step-subtitle">{words.subtitle}</div>}
       </div>
@@ -743,37 +737,12 @@ export function FlowNodeCard({ id, data, selected }: NodeProps<Node<FlowNodeView
               key={port}
               type="source"
               id={port}
-              position={Position.Right}
+              position={down ? Position.Bottom : Position.Right}
               className={`studio-handle${port === 'error' ? ' is-error-port' : ''}`}
-              style={{ top: exitHandleTop(index, data.ports.length) }}
+              style={exitHandleStyle(index, data.ports.length, down)}
               title={port}
             />
           ))}
-          {openPorts.length > 0 && (
-            <div className="studio-node-exits">
-              {openPorts.map(port => (
-                <button
-                  key={port}
-                  type="button"
-                  className="studio-node-add nodrag nopan nokey"
-                  aria-label={port === 'out' ? 'Add next step' : `Add next step from ${port}`}
-                  title={port === 'out' ? 'Add next step' : `Add next step from ${port}`}
-                  onKeyDown={event => {
-                    if (isCanvasKey(event.key)) event.stopPropagation();
-                  }}
-                  onClick={event => {
-                    event.stopPropagation();
-                    data.onAddNext?.(id, port);
-                  }}
-                >
-                  <Plus size={12} aria-hidden="true" />
-                  <span className="studio-node-add-label">
-                    <BranchPortLabel nodeType={nodeType} port={port} />
-                  </span>
-                </button>
-              ))}
-            </div>
-          )}
         </div>
       )}
     </div>

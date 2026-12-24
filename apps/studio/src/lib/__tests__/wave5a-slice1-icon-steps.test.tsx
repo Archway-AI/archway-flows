@@ -3,7 +3,7 @@ import { listFlowTemplates } from '@archwayai/flows-extensions';
 import { ReactFlowProvider, type Node, type NodeProps } from '@xyflow/react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { FIT_VIEW_OPTIONS } from '../../components/FlowCanvas';
+import { CANVAS_MIN_ZOOM, FIT_VIEW_OPTIONS } from '../../components/FlowCanvas';
 import {
   classifyFlowStep,
   describeCondition,
@@ -29,6 +29,7 @@ import {
   STEP_LABEL_GAP,
   STEP_LABEL_WIDTH,
 } from '../graph';
+import { computeFlowGeometry, layoutFlow, stepObstacles } from '../edge-layout';
 import type { StudioFlow } from '../types';
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
@@ -487,7 +488,8 @@ describe('Wave 5A slice 1 canvas', () => {
   });
 
   it('lays every shipped template out left to right with no overlapping icons or words', () => {
-    expect(LAYER_SPACING_X).toBeGreaterThanOrEqual(STEP_FOOTPRINT_WIDTH + 40);
+    expect(LAYER_SPACING_X).toBe(STEP_ICON_SIZE + 98);
+    expect(LAYER_SPACING_X).toBeGreaterThan(STEP_FOOTPRINT_WIDTH);
     expect(STEP_FOOTPRINT_HEIGHT).toBe(STEP_ICON_SIZE + STEP_LABEL_GAP + 2 * 19 + 16);
     for (const template of templates) {
       const flow = template.definition as unknown as StudioFlow;
@@ -515,8 +517,40 @@ describe('Wave 5A slice 1 canvas', () => {
 });
 
 describe('Wave 5A slice 1 design review fixes', () => {
+  it('lets the first fit zoom out far enough to show every shipped template whole in both directions', () => {
+    expect(canvasSource).toContain('minZoom={CANVAS_MIN_ZOOM}\n        fitView\n        fitViewOptions={FIT_VIEW_OPTIONS}');
+    const viewport = { width: 800, height: 480 };
+    for (const template of templates) {
+      const flow = template.definition as unknown as StudioFlow;
+      for (const direction of ['right', 'down'] as const) {
+        const positions = layoutFlow(flow, direction);
+        const xs: number[] = [];
+        const ys: number[] = [];
+        for (const position of Object.values(positions)) {
+          for (const rect of stepObstacles(position, direction)) {
+            xs.push(rect.x, rect.x + rect.width);
+            ys.push(rect.y, rect.y + rect.height);
+          }
+        }
+        for (const line of computeFlowGeometry(flow, positions, direction).lines) {
+          for (const point of line.points) {
+            xs.push(point.x);
+            ys.push(point.y);
+          }
+        }
+        const scale = 1 + 2 * FIT_VIEW_OPTIONS.padding;
+        const needed = Math.min(
+          FIT_VIEW_OPTIONS.maxZoom,
+          viewport.width / ((Math.max(...xs) - Math.min(...xs)) * scale),
+          viewport.height / ((Math.max(...ys) - Math.min(...ys)) * scale),
+        );
+        expect(needed, `${template.slug} ${direction}`).toBeGreaterThanOrEqual(CANVAS_MIN_ZOOM);
+      }
+    }
+  });
+
   it('applies the 100% fit cap to the Fit button as well as the first paint', () => {
-    expect(canvasSource).toContain('<Controls className="nokey" fitViewOptions={FIT_VIEW_OPTIONS} />');
+    expect(canvasSource).toContain('<Controls className="nokey" showInteractive={false} fitViewOptions={FIT_VIEW_OPTIONS}>');
   });
 
   it('draws Check states on the hexagon stroke with no outer border box', () => {
@@ -584,10 +618,8 @@ describe('Wave 5A slice 1 design review fixes', () => {
     expect(exitHandleTop(0, 1)).toBe('50%');
     expect(exitHandleTop(0, 2)).toBe('33.3333%');
     expect(exitHandleTop(1, 2)).toBe('66.6667%');
-    const exits = rule('.studio-node-exits');
-    expect(exits).toContain('flex-direction: column;');
-    expect(exits).toMatch(/gap: ([4-9]|\d{2})px;/);
-    expect(rule('.studio-node-add')).not.toContain('position: absolute;');
+    expect(css).not.toContain('.studio-node-exits');
+    expect(css).not.toContain('.studio-node-add');
   });
 
   it('labels Skipped and Running honestly and never gives Skipped the Done border', () => {
@@ -612,18 +644,31 @@ describe('Wave 5A slice 1 design review fixes', () => {
     expect(renderStep({ id: 'ok', type: 'http_request' }, { pathState: 'on-path' })).toContain('is-on-path');
   });
 
-  it('offsets open exits below the connected line on a partly connected branch', () => {
-    const partly = renderStep({ id: 'gate', type: 'branch' }, { ports: ['true', 'false'], addNextPorts: ['false'], onAddNext: () => undefined });
-    expect(partly).toContain('has-connected-exit');
-    expect(partly.match(/class="studio-node-add /g)).toHaveLength(1);
-    const open = renderStep({ id: 'gate', type: 'branch' }, { ports: ['true', 'false'], addNextPorts: ['true', 'false'], onAddNext: () => undefined });
-    expect(open).not.toContain('has-connected-exit');
-    const connected = renderStep({ id: 'gate', type: 'branch' }, { ports: ['true', 'false'], addNextPorts: [], onAddNext: () => undefined });
-    expect(connected).not.toContain('has-connected-exit');
-    const shifted = rule('.studio-flow-node.has-connected-exit .studio-node-exits');
-    expect(shifted).toContain('top: calc(50% + 18px);');
-    expect(shifted).toContain('transform: none;');
-    expect(css.indexOf('.studio-flow-node.has-connected-exit .studio-node-exits {')).toBeGreaterThan(css.indexOf('.studio-node-exits {'));
+  it('offsets the open exit off the connected line on a partly connected branch', () => {
+    const flow = {
+      trigger: { id: 'start', type: 'manual' },
+      nodes: [
+        { id: 'gate', type: 'branch', condition: 'true' },
+        { id: 'next', type: 'http_request' },
+      ],
+      edges: [
+        { from: 'start', port: 'out', to: 'gate' },
+        { from: 'gate', port: 'true', to: 'next' },
+      ],
+    } as unknown as StudioFlow;
+    for (const direction of ['right', 'down'] as const) {
+      const positions = layoutFlow(flow, direction);
+      const geometry = computeFlowGeometry(flow, positions, direction);
+      const fromGate = geometry.lines.filter(line => line.from === 'gate');
+      const connected = fromGate.find(line => !line.open)!;
+      const open = fromGate.find(line => line.open)!;
+      expect(connected.to).toBe('next');
+      expect(open.ports).toEqual(['false']);
+      expect(open.plusAt).toBeDefined();
+      const end = open.points[open.points.length - 1]!;
+      const center = direction === 'right' ? positions.gate!.y + STEP_ICON_SIZE / 2 : positions.gate!.x + STEP_ICON_SIZE / 2;
+      expect(direction === 'right' ? end.y : end.x).toBeGreaterThan(center);
+    }
   });
 
   it('orders channel Message diff rules before state rules so canceled and failed win', () => {

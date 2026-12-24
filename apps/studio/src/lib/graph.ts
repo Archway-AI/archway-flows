@@ -1,147 +1,105 @@
 import type { Connection, Edge, Node } from '@xyflow/react';
+import {
+  ancestorsOf,
+  descendantsOf,
+  DIRECTION_METRICS,
+  getOutputPortsForNode,
+  indexFlow,
+  layoutFlow,
+  listStepExits,
+  pointAt,
+  positionsMatchLayout,
+  readPreferredFlowDirection,
+  rectsOverlap,
+  resolveFlowDirection,
+  STEP_SIZE,
+  stepAlong,
+  stepCross,
+  stepGapAfter,
+  stepObstacles,
+  type FlowDirection,
+} from './edge-layout';
 import type { StudioEdge, StudioFlow, StudioNode, StudioStickyNote } from './types';
 
-export type StudioGraphNode = Node<{ node: StudioNode; definition: StudioNode; kind: 'trigger' | 'node' | 'note'; isTrigger?: boolean; ports: string[]; note?: StudioStickyNote }, 'flow' | 'note'>;
-export type StudioGraphEdge = Edge<{ definition?: StudioEdge }>;
-export function getOutputPortsForNode(node: StudioNode, usedPorts: readonly string[] = []): string[] {
-  let ports: string[];
-  switch (node.type) {
-    case 'branch': ports = ['true', 'false']; break;
-    case 'approval': ports = ['approved', 'rejected', 'expired']; break;
-    case 'hold_until': ports = ['matched', 'timeout']; break;
-    case 'switch': ports = [...(Array.isArray(node.cases) ? node.cases.flatMap((entry: unknown) => {
-      if (typeof entry === 'string') return [entry];
-      if (!entry || typeof entry !== 'object') return [];
-      const rec = entry as { port?: unknown; name?: unknown };
-      if (typeof rec.port === 'string') return [rec.port];
-      if (typeof rec.name === 'string') return [rec.name];
-      return [];
-    }) : []), 'default']; break;
-    case 'parallel': {
-      if (Array.isArray(node.branches)) {
-        ports = node.branches.flatMap((branch: unknown) => {
-          if (typeof branch === 'string') return [branch];
-          if (branch && typeof branch === 'object' && !Array.isArray(branch)) {
-            const rec = branch as { name?: unknown; port?: unknown };
-            if (typeof rec.name === 'string') return [rec.name];
-            if (typeof rec.port === 'string') return [rec.port];
-          }
-          return [];
-        });
-      } else {
-        const implicitBranchPorts = usedPorts.filter(
-          port => typeof port === 'string' && port.startsWith('branch_') && port.length > 'branch_'.length,
-        );
-        ports = implicitBranchPorts.length > 0 ? implicitBranchPorts : ['out'];
-      }
-      break;
-    }
-    case 'for_each': {
-      ports = ['item', 'done', 'after_loop'];
-      if (usedPorts.includes('out')) ports.push('out');
-      break;
-    }
-    default: ports = ['out'];
-  }
-  if (node.onError && typeof node.onError === 'object' && (node.onError as { strategy?: unknown }).strategy === 'route') ports.push('error');
-  return [...new Set(ports)];
-}
+export { getOutputPortsForNode };
 
+export type StudioGraphNode = Node<{ node: StudioNode; definition: StudioNode; kind: 'trigger' | 'node' | 'note'; isTrigger?: boolean; ports: string[]; note?: StudioStickyNote }, 'flow' | 'note'>;
+export type StudioGraphEdge = Edge<{ definition?: StudioEdge }, 'flow'>;
 export type GraphPositions = Record<string, { x: number; y: number }>;
 export function roundCoordinate(value: number): number {
   const rounded = Math.round(value);
   return Object.is(rounded, -0) ? 0 : rounded;
 }
 
-export const STEP_ICON_SIZE = 72;
+export const STEP_ICON_SIZE = STEP_SIZE;
 export const STEP_LABEL_GAP = 10;
 export const STEP_LABEL_WIDTH = 164;
 export const STEP_LABEL_HEIGHT = 54;
 export const STEP_FOOTPRINT_WIDTH = Math.max(STEP_ICON_SIZE, STEP_LABEL_WIDTH);
 export const STEP_FOOTPRINT_HEIGHT = STEP_ICON_SIZE + STEP_LABEL_GAP + STEP_LABEL_HEIGHT;
-export const LAYER_SPACING_X = 240;
-export const ROW_GAP_Y = 40;
+export const LAYER_SPACING_X = STEP_SIZE + DIRECTION_METRICS.right.plainGap;
 const NODE_WIDTH = STEP_FOOTPRINT_WIDTH;
 const DEFAULT_NODE_HEIGHT = STEP_FOOTPRINT_HEIGHT;
 const HORIZONTAL_GAP = 32;
-const VERTICAL_GAP = ROW_GAP_Y;
+const VERTICAL_GAP = 40;
 export const estimateNodeHeight = (_node: StudioNode) => STEP_FOOTPRINT_HEIGHT;
-const nodeHeight = estimateNodeHeight;
-function assignLayersWithCycleFallback(
-  all: readonly StudioNode[],
-  incoming: Map<string, string[]>,
-  outgoing: Map<string, string[]>,
-): Map<string, number> {
-  const indegree = new Map(all.map(node => [node.id, incoming.get(node.id)!.length]));
-  const layer = new Map(all.map(node => [node.id, 0]));
-  const queue = all.filter(node => indegree.get(node.id) === 0).map(node => node.id).sort();
-  while (queue.length) {
-    const id = queue.shift()!;
-    for (const target of outgoing.get(id)!) {
-      layer.set(target, Math.max(layer.get(target)!, layer.get(id)! + 1));
-      indegree.set(target, indegree.get(target)! - 1);
-      if (indegree.get(target) === 0) { queue.push(target); queue.sort(); }
-    }
-  }
-  for (const node of all) {
-    if ((indegree.get(node.id) ?? 0) > 0) layer.set(node.id, 0);
-  }
-  return layer;
+
+export interface LayoutOptions {
+  forceLayout?: boolean;
+  direction?: FlowDirection;
 }
 
-export function computeAutoLayout(flow: StudioFlow, options: { forceLayout?: boolean } = {}): GraphPositions {
-  const all = [flow.trigger, ...flow.nodes];
-  const byId = new Map(all.map(node => [node.id, node]));
-  const incoming = new Map(all.map(node => [node.id, [] as string[]]));
-  const outgoing = new Map(all.map(node => [node.id, [] as string[]]));
-  for (const edge of flow.edges) if (byId.has(edge.from) && byId.has(edge.to) && edge.from !== edge.to) {
-    outgoing.get(edge.from)!.push(edge.to); incoming.get(edge.to)!.push(edge.from);
-  }
-  const layer = assignLayersWithCycleFallback(all, incoming, outgoing);
-  const layers = new Map<number, string[]>();
-  for (const node of all) { const n = layer.get(node.id)!; layers.set(n, [...(layers.get(n) ?? []), node.id]); }
-  const levels = [...layers.keys()].sort((a, b) => a - b);
-  for (const ids of layers.values()) ids.sort();
-  for (let pass = 0; pass < 4; pass++) {
-    const forward = pass % 2 === 0;
-    for (const level of forward ? levels : [...levels].reverse()) {
-      const ids = layers.get(level)!;
-      const neighborLayers = [...layers.values()];
-      const order = new Map<string, number>();
-      for (const row of neighborLayers) row.forEach((id, index) => order.set(id, index));
-      const score = (id: string) => { const peers = (forward ? incoming : outgoing).get(id)!.filter(x => order.has(x)); return peers.length ? peers.reduce((sum, x) => sum + order.get(x)!, 0) / peers.length : Number.POSITIVE_INFINITY; };
-      ids.sort((a, b) => score(a) - score(b) || a.localeCompare(b));
-    }
-  }
+export function computeAutoLayout(flow: StudioFlow, options: LayoutOptions = {}): GraphPositions {
+  const direction = options.direction ?? resolveFlowDirection(flow);
+  const layout = layoutFlow(flow, direction);
+  const index = indexFlow(flow);
   const result: GraphPositions = Object.create(null);
-  const occupied: { x: number; y: number; width: number; height: number }[] = [];
   const saved = options.forceLayout || !isPlainUiRecord(flow.ui?.positions) ? {} : flow.ui.positions;
-  for (const node of all) {
+  const taken: LayoutBox[] = [];
+  const savedIds = new Set<string>();
+  for (const node of index.all) {
     const pos = Object.hasOwn(saved, node.id) ? saved[node.id] : undefined;
-    if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) { result[node.id] = { ...pos }; occupied.push({ ...pos, width: NODE_WIDTH, height: nodeHeight(node) }); }
-  }
-  const savedIds = new Set(Object.keys(result));
-  for (const level of levels) {
-    let cursor = 0;
-    for (const id of layers.get(level)!) {
-      const node = byId.get(id)!;
-      if (result[id]) continue;
-      const placedPredecessors = incoming.get(id)!.filter(from => result[from] && (savedIds.has(from) || layer.get(from)! < level));
-      const savedPredecessors = placedPredecessors.filter(from => savedIds.has(from));
-      const x = Math.max(level * LAYER_SPACING_X, ...placedPredecessors.map(from => result[from]!.x + LAYER_SPACING_X));
-      const anchorY = savedPredecessors.length ? result[savedPredecessors[0]!]!.y : undefined;
-      let y = anchorY ?? cursor;
-      const height = nodeHeight(node);
-      const blocks = (box: { x: number; y: number; width: number; height: number }) => x < box.x + box.width + HORIZONTAL_GAP && x + NODE_WIDTH + HORIZONTAL_GAP > box.x && y < box.y + box.height + VERTICAL_GAP && y + height + VERTICAL_GAP > box.y;
-      while (occupied.some(blocks)) {
-        y = Math.max(...occupied.filter(blocks).map(box => box.y + box.height + VERTICAL_GAP));
-      }
-      result[id] = { x, y }; occupied.push({ x, y, width: NODE_WIDTH, height });
-      if (anchorY === undefined) cursor = y + height + VERTICAL_GAP;
+    if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
+      result[node.id] = { x: pos.x, y: pos.y };
+      taken.push({ ...pos, width: NODE_WIDTH, height: DEFAULT_NODE_HEIGHT });
+      savedIds.add(node.id);
     }
+  }
+  if (!savedIds.size) {
+    for (const node of index.all) result[node.id] = { ...layout[node.id]! };
+    return result;
+  }
+  const layerOf = (id: string) => index.layers.get(id) ?? 0;
+  const ordered = [...index.all].sort((a, b) => layerOf(a.id) - layerOf(b.id));
+  for (const node of ordered) {
+    if (result[node.id]) continue;
+    const target = layout[node.id]!;
+    const predecessors = (index.incoming.get(node.id) ?? [])
+      .map(edge => edge.from)
+      .filter(from => result[from] && (savedIds.has(from) || layerOf(from) < layerOf(node.id)));
+    let placed: { x: number; y: number };
+    if (predecessors.length) {
+      const alongValue = Math.max(
+        stepAlong(direction, target),
+        ...predecessors.map(from => stepAlong(direction, result[from]!) + STEP_SIZE + stepGapAfter(index.byId.get(from)!, index, direction)),
+      );
+      const anchor = predecessors.find(from => savedIds.has(from));
+      const crossValue = anchor ? stepCross(direction, result[anchor]!) : stepCross(direction, target);
+      placed = findClearSpot(result, pointAt(direction, alongValue, crossValue), direction, node.id);
+    } else {
+      placed = resolveNonOverlappingPosition(target, taken);
+    }
+    result[node.id] = placed;
+    taken.push({ ...placed, width: NODE_WIDTH, height: DEFAULT_NODE_HEIGHT });
   }
   return result;
 }
+
+export function withFlowDirection(flow: StudioFlow, direction: FlowDirection): StudioFlow {
+  if (direction === 'right' && flow.ui?.direction === undefined) return flow;
+  return { ...flow, ui: { ...(flow.ui ?? {}), direction } };
+}
+
 const FORBIDDEN_UI_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 const isPlainUiRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -194,7 +152,7 @@ export function validateStudioUiMetadata(ui: unknown): string | null {
   return null;
 }
 
-export function flowToReactFlow(flow: StudioFlow, options: { forceLayout?: boolean } = {}): { nodes: StudioGraphNode[]; edges: StudioGraphEdge[] } {
+export function flowToReactFlow(flow: StudioFlow, options: LayoutOptions = {}): { nodes: StudioGraphNode[]; edges: StudioGraphEdge[] } {
   const positions = computeAutoLayout(flow, options);
   const usedBySource = new Map<string, string[]>();
   for (const edge of flow.edges) {
@@ -211,14 +169,20 @@ export function flowToReactFlow(flow: StudioFlow, options: { forceLayout?: boole
     const y = typeof note.y === 'number' && Number.isFinite(note.y) ? note.y : 0;
     nodes.push({ id: `__note__:${note.id}`, type: 'note', position: { x, y }, data: { node: placeholder, definition: placeholder, kind: 'note', ports: [], note: structuredClone(note) } });
   }
-  const edges: StudioGraphEdge[] = flow.edges.map((edge, index) => ({ id: `edge:${index}:${edge.from}:${edge.port}:${edge.to}`, source: edge.from, sourceHandle: edge.port, target: edge.to, data: { definition: structuredClone(edge) } }));
+  const edges: StudioGraphEdge[] = flow.edges.map((edge, index) => ({ id: `edge:${index}:${edge.from}:${edge.port}:${edge.to}`, type: 'flow', source: edge.from, sourceHandle: edge.port, target: edge.to, data: { definition: structuredClone(edge) } }));
   return { nodes, edges };
 }
-export function applyAutoLayoutToFlow(flow: StudioFlow): StudioFlow {
-  const positions = computeAutoLayout(flow, { forceLayout: true });
-  return { ...structuredClone(flow), ui: { ...(flow.ui ? structuredClone(flow.ui) : {}), positions } };
+export function applyAutoLayoutToFlow(flow: StudioFlow, direction: FlowDirection = resolveFlowDirection(flow, readPreferredFlowDirection())): StudioFlow {
+  const positions = computeAutoLayout(flow, { forceLayout: true, direction });
+  return withFlowDirection({ ...structuredClone(flow), ui: { ...(flow.ui ? structuredClone(flow.ui) : {}), positions } }, direction);
 }
-export function reactFlowToFlow(nodes: StudioGraphNode[], edges: StudioGraphEdge[], baseFlow: StudioFlow, options: { persistPositions?: boolean } = {}): StudioFlow {
+
+export function switchFlowDirection(flow: StudioFlow, direction: FlowDirection): StudioFlow {
+  const positions = computeAutoLayout(flow, { forceLayout: true, direction });
+  return { ...structuredClone(flow), ui: { ...(flow.ui ? structuredClone(flow.ui) : {}), positions, direction } };
+}
+
+export function reactFlowToFlow(nodes: StudioGraphNode[], edges: StudioGraphEdge[], baseFlow: StudioFlow, options: { persistPositions?: boolean; direction?: FlowDirection } = {}): StudioFlow {
   const trigger = nodes.find(node => node.data.kind === 'trigger');
   const seen = new Set<string>();
   const uniqueEdges = edges.filter(edge => {
@@ -236,6 +200,7 @@ export function reactFlowToFlow(nodes: StudioGraphNode[], edges: StudioGraphEdge
     for (const id of Object.keys(positions)) if (!valid.has(id)) delete positions[id];
     for (const node of nodes) if (node.data.kind !== 'note') positions[node.id] = { x: roundCoordinate(node.position.x), y: roundCoordinate(node.position.y) };
     flow.ui = { ...flow.ui, positions };
+    if (options.direction) return withFlowDirection(flow, options.direction);
   }
   return flow;
 }
@@ -256,6 +221,8 @@ export function isValidPortConnection(connection: Connection, flow: StudioFlow):
 export interface PendingNodeSource {
   nodeId: string;
   port: string;
+  ports?: readonly string[];
+  target?: string;
 }
 
 function readErrorStrategy(node: StudioNode): unknown {
@@ -336,32 +303,91 @@ export function resolveNonOverlappingPosition(
   return fallback;
 }
 
+function spliceEdges(flow: StudioFlow, node: StudioNode, source: PendingNodeSource): StudioEdge[] | null {
+  const target = source.target;
+  if (!target || !flow.nodes.some(entry => entry.id === target)) return null;
+  const ports = new Set(source.ports?.length ? source.ports : [source.port]);
+  const replaced = flow.edges.filter(edge => edge.from === source.nodeId && edge.to === target && ports.has(edge.port));
+  if (!replaced.length) return null;
+  const firstExit = listStepExits(node, [])[0];
+  if (!firstExit || node.type === 'stop_and_error') return null;
+  const edges: StudioEdge[] = [];
+  for (const edge of flow.edges) {
+    if (replaced.includes(edge)) edges.push({ ...structuredClone(edge), to: node.id });
+    else edges.push(edge);
+  }
+  edges.push({ from: node.id, port: firstExit, to: target });
+  return edges;
+}
+
+function findClearSpot(positions: GraphPositions, start: { x: number; y: number }, direction: FlowDirection, skipId: string, firstLane = 0): { x: number; y: number } {
+  const lane = DIRECTION_METRICS[direction].lane;
+  const others = Object.entries(positions).filter(([id]) => id !== skipId).map(([, pos]) => stepObstacles(pos, direction));
+  const fits = (candidate: { x: number; y: number }) => {
+    const mine = stepObstacles(candidate, direction);
+    return !others.some(rects => rects.some(rect => mine.some(own => rectsOverlap(own, rect, 16))));
+  };
+  const alongValue = stepAlong(direction, start);
+  const crossValue = stepCross(direction, start);
+  for (let k = firstLane; k <= 64; k++) {
+    const candidate = pointAt(direction, alongValue, crossValue + k * lane);
+    const rounded = { x: clampLayoutCoordinate(candidate.x), y: clampLayoutCoordinate(candidate.y) };
+    if (fits(rounded)) return rounded;
+  }
+  return { x: clampLayoutCoordinate(start.x), y: clampLayoutCoordinate(start.y) };
+}
+
+function placeAfter(flow: StudioFlow, positions: GraphPositions, fromId: string, port: string, newId: string, direction: FlowDirection): { x: number; y: number } {
+  const origin = positions[fromId]!;
+  const index = indexFlow(flow);
+  const fromNode = index.byId.get(fromId)!;
+  const alongValue = stepAlong(direction, origin) + STEP_SIZE + stepGapAfter(fromNode, index, direction);
+  const first = (index.exits.get(fromId) ?? [])[0] === port;
+  return findClearSpot(positions, pointAt(direction, alongValue, stepCross(direction, origin)), direction, newId, first ? 0 : 1);
+}
+
 export function insertNodeIntoFlow(
   flow: StudioFlow,
   node: StudioNode,
-  options: { source?: PendingNodeSource; position?: { x: number; y: number } } = {},
+  options: { source?: PendingNodeSource; position?: { x: number; y: number }; direction?: FlowDirection } = {},
 ): { flow: StudioFlow; connected: boolean } {
   const withNode: StudioFlow = { ...flow, nodes: [...flow.nodes, node] };
   const source = options.source;
+  const splicedEdges = source ? spliceEdges(flow, node, source) : null;
   const connected =
-    source !== undefined &&
-    isValidPortConnection({ source: source.nodeId, sourceHandle: source.port, target: node.id, targetHandle: null }, withNode);
+    splicedEdges !== null ||
+    (source !== undefined &&
+      source.target === undefined &&
+      isValidPortConnection({ source: source.nodeId, sourceHandle: source.port, target: node.id, targetHandle: null }, withNode));
   if (!connected && !options.position) return { flow: withNode, connected: false };
-  const positions: GraphPositions = Object.assign(Object.create(null), computeAutoLayout(flow));
-  let target = options.position ? { x: roundCoordinate(options.position.x), y: roundCoordinate(options.position.y) } : undefined;
-  if (!target && source && positions[source.nodeId]) {
-    const origin = positions[source.nodeId]!;
-    const heights = new Map([flow.trigger, ...flow.nodes].map(entry => [entry.id, estimateNodeHeight(entry)]));
-    const boxes = Object.entries(positions).map(([id, pos]) => ({ ...pos, width: NODE_WIDTH, height: heights.get(id) ?? DEFAULT_NODE_HEIGHT }));
-    target = resolveNonOverlappingPosition({ x: origin.x + LAYER_SPACING_X, y: origin.y }, boxes, { width: NODE_WIDTH, height: estimateNodeHeight(node) });
+  const direction = options.direction ?? resolveFlowDirection(flow, readPreferredFlowDirection());
+  const edges = splicedEdges ?? (connected && source ? [...flow.edges, { from: source.nodeId, port: source.port, to: node.id }] : flow.edges);
+  const next: StudioFlow = { ...withNode, edges };
+  let positions: GraphPositions;
+  if (options.position) {
+    positions = Object.assign(Object.create(null), computeAutoLayout(flow, { direction }));
+    positions[node.id] = { x: roundCoordinate(options.position.x), y: roundCoordinate(options.position.y) };
+  } else if (positionsMatchLayout(flow, direction)) {
+    positions = Object.assign(Object.create(null), layoutFlow(next, direction));
+  } else {
+    positions = Object.assign(Object.create(null), computeAutoLayout(flow, { direction }));
+    const target = splicedEdges && source?.target ? positions[source.target] : undefined;
+    const origin = source ? positions[source.nodeId] : undefined;
+    if (source && target && origin && stepAlong(direction, target) > stepAlong(direction, origin)) {
+      positions[node.id] = { ...target };
+      const room = STEP_SIZE + stepGapAfter(node, indexFlow(next), direction);
+      const upstream = ancestorsOf(next, node.id);
+      for (const id of descendantsOf(next, source.target!)) {
+        if (upstream.has(id) || !positions[id]) continue;
+        const moved = pointAt(direction, stepAlong(direction, positions[id]!) + room, stepCross(direction, positions[id]!));
+        positions[id] = { x: clampLayoutCoordinate(moved.x), y: clampLayoutCoordinate(moved.y) };
+      }
+    } else if (source && origin) {
+      positions[node.id] = placeAfter(next, positions, source.nodeId, source.port, node.id, direction);
+    }
   }
-  if (target) positions[node.id] = target;
   return {
-    flow: {
-      ...withNode,
-      ...(connected && source ? { edges: [...flow.edges, { from: source.nodeId, port: source.port, to: node.id }] } : {}),
-      ui: { ...(flow.ui ?? {}), positions },
-    },
+    flow: withFlowDirection({ ...next, ui: { ...(flow.ui ?? {}), positions } }, direction),
     connected,
   };
 }

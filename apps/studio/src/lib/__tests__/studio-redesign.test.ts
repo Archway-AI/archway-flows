@@ -5,6 +5,7 @@ import { computeVisibleCenterX, HOST_THEME_ATTRIBUTES, isCanvasDeleteTarget, mea
 import { exitHandleTop, isCanvasKey } from '../../components/FlowNodeCard';
 import { resolveWorkspaceConnectTools } from '../../components/FlowsStudioWorkspace';
 import { createApiDataSource, FlowsApiClient } from '../api-client';
+import { rectsOverlap, stepObstacles } from '../edge-layout';
 import { computeAutoLayout, estimateNodeHeight, getOutputPortsForNode, insertNodeIntoFlow, isValidPortConnection, LAYER_SPACING_X, listOpenOutputPorts, reactFlowToFlow, resolveNonOverlappingPosition, roundCoordinate, STEP_FOOTPRINT_HEIGHT, STEP_FOOTPRINT_WIDTH, type StudioGraphNode } from '../graph';
 import {
   createTemplateCopy,
@@ -942,7 +943,7 @@ describe('round 3 review regressions', () => {
     expect(canvas).toContain('runStatus: step?.status');
   });
 
-  it('places a contextual insert below a tall 10-case switch without overlap', () => {
+  it('places a contextual insert beside a tall 10-case switch without overlap', () => {
     const tall = { id: 'route', type: 'switch', cases: switchCases };
     const height = estimateNodeHeight(tall);
     expect(height).toBe(STEP_FOOTPRINT_HEIGHT);
@@ -967,14 +968,9 @@ describe('round 3 review regressions', () => {
     expect(result.connected).toBe(true);
     expect(position.x).toBe(routeX);
     expect(positions.route).toEqual({ x: routeX, y: 0 });
-    expect(position.y).toBeGreaterThanOrEqual(height + 40);
-    const route = positions.route!;
-    const overlaps =
-      position.x < route.x + STEP_FOOTPRINT_WIDTH &&
-      position.x + STEP_FOOTPRINT_WIDTH > route.x &&
-      position.y < route.y + height &&
-      position.y + height > route.y;
-    expect(overlaps).toBe(false);
+    const placed = stepObstacles(position, 'right');
+    const switchRects = stepObstacles(positions.route!, 'right');
+    expect(placed.some(rect => switchRects.some(other => rectsOverlap(rect, other)))).toBe(false);
   });
 
   it('docks the picker on narrow screens and resets the rail and Test CTA offsets', () => {
@@ -1365,9 +1361,10 @@ describe('Codex round 6 regressions', () => {
   });
 
   it('keeps canvas keyboard shortcuts away from add-next buttons, the tool rail and the Test CTA', () => {
-    const card = read('../../components/FlowNodeCard.tsx');
-    expect(card).toContain('className="studio-node-add nodrag nopan nokey"');
-    expect(card).toMatch(/onKeyDown=\{event => \{\s*if \(isCanvasKey\(event\.key\)\) event\.stopPropagation\(\);/);
+    const edge = read('../../components/FlowEdge.tsx');
+    expect(edge).toContain('className="studio-edge-plus nodrag nopan nokey"');
+    expect(edge).toMatch(/function stopCanvasKeys\(event: KeyboardEvent<HTMLButtonElement>\) \{\s*if \(isCanvasKey\(event\.key\)\) event\.stopPropagation\(\);/);
+    expect(edge).toContain('onKeyDown={stopCanvasKeys}');
     for (const key of ['Enter', ' ', 'ArrowLeft', 'ArrowDown', 'Backspace', 'Delete']) expect(isCanvasKey(key)).toBe(true);
     for (const key of ['Tab', 'Escape', 'a']) expect(isCanvasKey(key)).toBe(false);
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
@@ -2031,7 +2028,7 @@ describe('Codex round 9 regressions', () => {
     expect(palette).toMatch(/const previous = previousFocusRef\.current;[\s\S]*?if \(previous\?\.isConnected && focusLost\) previous\.focus\(\);/);
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
     expect(workspace).toMatch(/const openPicker = useCallback\(\s*\(options: \{ source\?: PendingNodeSource \} = \{\}\) => \{\s*setPendingSource\(options\.source \?\? null\);\s*setPickerOpen\(true\);\s*setCopilotOpen\(false\);\s*setPickerFocusToken\(token => token \+ 1\);/);
-    expect(workspace).toContain('onAddNext={tab === \'editor\' ? (nodeId, port) => openPicker({ source: { nodeId, port } }) : undefined}');
+    expect(workspace).toContain('onAddNext={tab === \'editor\' ? (nodeId, port, splice) => openPicker({ source: { nodeId, port, ...splice } }) : undefined}');
   });
 
   it('gives dimmed edges at least 3:1 contrast against the canvas in light and dark themes', () => {
@@ -2070,7 +2067,7 @@ describe('Codex round 9 regressions', () => {
     expect(contrast('#70707a', '#1c1c21')).toBeCloseTo(3.46, 2);
     const dimmed = css.match(/\.studio-edge-dimmed:not\(\.selected\):not\(:focus-visible\) \.react-flow__edge-path \{[^}]*\}/)?.[0] ?? '';
     expect(dimmed).toContain('stroke: var(--studio-edge-dimmed);');
-    expect(dimmed).toContain('stroke-width: 1;');
+    expect(dimmed).toContain('stroke-width: 1.25;');
     expect(dimmed).not.toContain('stroke-dasharray');
     expect(dimmed).toContain('opacity: 1;');
     expect(dimmed).not.toContain('opacity: 0.45');
@@ -3217,7 +3214,7 @@ describe('Codex round 12 regressions', () => {
     expect(isCanvasDeleteTarget(node, canvas)).toBe(true);
     expect(resolveDeleteKeyCode({ editable: true, interactiveDelete: true, canvasFocused: isCanvasDeleteTarget(zoomIn, canvas) })).toBeNull();
     const source = read('../../components/FlowCanvas.tsx');
-    expect(source).toContain('<Controls className="nokey" fitViewOptions={FIT_VIEW_OPTIONS} />');
+    expect(source).toContain('<Controls className="nokey" showInteractive={false} fitViewOptions={FIT_VIEW_OPTIONS}>');
     expect(source).toContain("'.nokey, .react-flow__controls, ");
   });
 

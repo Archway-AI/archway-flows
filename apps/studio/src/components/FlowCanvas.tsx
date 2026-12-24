@@ -1,22 +1,39 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from 'react';
 import {
   addEdge,
+  ControlButton,
   Controls,
   MiniMap,
+  Panel,
   ReactFlow,
   ReactFlowProvider,
   useEdgesState,
   useNodesState,
   useReactFlow,
+  useUpdateNodeInternals,
+  ViewportPortal,
   type Connection,
 } from '@xyflow/react';
+import { ArrowDown, ArrowRight } from 'lucide-react';
+import {
+  computeFlowGeometry,
+  readPreferredFlowDirection,
+  resolveFlowDirection,
+  SNAP_GRID,
+  writePreferredFlowDirection,
+  type FlowDirection,
+  type FlowGeometry,
+  type FlowLine,
+  type FlowPoint,
+  type FocusEntry,
+} from '../lib/edge-layout';
 import {
   flowToReactFlow,
   isValidPortConnection,
-  listOpenOutputPorts,
   reactFlowToFlow,
+  switchFlowDirection,
 } from '../lib/graph';
 import type { RunStepDiffKind } from '../lib/run-diff';
 import { buildCanvasPathView } from '../lib/test-path';
@@ -27,10 +44,17 @@ import type {
   ValidationSummary,
 } from '../lib/types';
 import { useFlowsFrame } from './FlowsAppFrame';
+import { FlowEdge, OpenExits, type FlowEdgeData } from './FlowEdge';
 import { buildStepAriaLabel, buildStepDetail, describeFlowStep, FlowNodeCard, isStepDisabled, resolveStepState, STEP_ICON_SIZE } from './FlowNodeCard';
 import { StickyNoteNode } from './StickyNoteNode';
 
 const nodeTypes = { flow: FlowNodeCard, note: StickyNoteNode };
+const edgeTypes = { flow: FlowEdge };
+
+export interface SpliceTarget {
+  ports: readonly string[];
+  target: string;
+}
 
 interface FlowCanvasProps {
   flow: StudioFlow;
@@ -41,7 +65,8 @@ interface FlowCanvasProps {
   onChange: (flow: StudioFlow) => void;
   onSelect: (nodeId: string) => void;
   onDropItem: (itemId: string, position?: { x: number; y: number }) => void;
-  onAddNext?: (nodeId: string, port: string) => void;
+  onAddNext?: (nodeId: string, port: string, splice?: SpliceTarget) => void;
+  onUndo?: () => void;
   palette?: readonly PaletteItem[];
   overlay?: ReactNode;
   highlightPath?: boolean;
@@ -63,6 +88,45 @@ export type CanvasColorMode = 'light' | 'dark';
 export const NODE_ADD_HANDLE_EXTENT = 40;
 
 export const FIT_VIEW_OPTIONS = { maxZoom: 1, padding: '6%' } as const;
+export const CANVAS_MIN_ZOOM = 0.1;
+
+export const CANVAS_SNAP_GRID = SNAP_GRID;
+
+export const DIRECTION_CHOICES: readonly { readonly direction: FlowDirection; readonly label: string; readonly announcement: string }[] = [
+  { direction: 'right', label: 'Left to right', announcement: 'Steps arranged left to right' },
+  { direction: 'down', label: 'Top to bottom', announcement: 'Steps arranged top to bottom' },
+];
+
+export const TOAST_DURATION_MS = 8000;
+
+export function describeDirectionSwitch(direction: FlowDirection): string {
+  return DIRECTION_CHOICES.find(choice => choice.direction === direction)!.announcement;
+}
+
+export function nextFocusEntry(order: readonly FocusEntry[], current: FocusEntry, backwards: boolean, exists: (entry: FocusEntry) => boolean): FocusEntry | null {
+  const index = order.findIndex(entry => entry.kind === current.kind && entry.id === current.id);
+  if (index < 0) return null;
+  for (let i = index + (backwards ? -1 : 1); i >= 0 && i < order.length; i += backwards ? -1 : 1) {
+    if (exists(order[i]!)) return order[i]!;
+  }
+  return null;
+}
+
+export function mapEdgesToLines(
+  edges: readonly { id: string; source: string; target: string }[],
+  geometry: FlowGeometry,
+): Map<string, { line: FlowLine; primary: boolean }> {
+  const byKey = new Map(geometry.lines.filter(line => line.to).map(line => [`${line.from}>${line.to}`, line]));
+  const claimed = new Set<string>();
+  const result = new Map<string, { line: FlowLine; primary: boolean }>();
+  for (const edge of edges) {
+    const line = byKey.get(`${edge.source}>${edge.target}`);
+    if (!line) continue;
+    result.set(edge.id, { line, primary: !claimed.has(line.id) });
+    claimed.add(line.id);
+  }
+  return result;
+}
 
 export function prefersReducedMotion(): boolean {
   return typeof window !== 'undefined' && (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false);
@@ -196,6 +260,7 @@ function CanvasInner({
   onSelect,
   onDropItem,
   onAddNext,
+  onUndo,
   overlay,
   highlightPath = true,
   diffByNode,
@@ -231,13 +296,25 @@ function CanvasInner({
     },
     [reportSelect],
   );
-  const { screenToFlowPosition, getInternalNode, getZoom, setCenter } = useReactFlow();
+  const { screenToFlowPosition, getInternalNode, getZoom, setCenter, fitView } = useReactFlow();
+  const updateNodeInternals = useUpdateNodeInternals();
   const handledFocusSeqRef = useRef<number | null>(null);
   const addNextRef = useRef(onAddNext);
   addNextRef.current = onAddNext;
-  const handleAddNext = useCallback((nodeId: string, port: string) => addNextRef.current?.(nodeId, port), []);
+  const onUndoRef = useRef(onUndo);
+  onUndoRef.current = onUndo;
   const canAddNext = editable && Boolean(onAddNext);
-  const converted = useMemo(() => flowToReactFlow(flow), [flow]);
+  const [preferredDirection, setPreferredDirection] = useState<FlowDirection | undefined>(undefined);
+  useEffect(() => setPreferredDirection(readPreferredFlowDirection()), []);
+  const direction = resolveFlowDirection(flow, preferredDirection);
+  const [toast, setToast] = useState<{ message: string; seq: number } | null>(null);
+  const [refitSeq, setRefitSeq] = useState(0);
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(current => (current?.seq === toast.seq ? null : current)), TOAST_DURATION_MS);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+  const converted = useMemo(() => flowToReactFlow(flow, { direction }), [flow, direction]);
   const [initialNodes] = useState(() => converted.nodes.map(node => ({ ...node, selected: node.id === selectedNodeId })));
   const [nodes, setNodes, onNodesChange] = useNodesState(initialNodes);
   const [edges, setEdges, onEdgesChange] = useEdgesState(converted.edges);
@@ -289,6 +366,7 @@ function CanvasInner({
           selected: selectedNodeId === node.id,
           data: {
             ...node.data,
+            direction,
             isTerminal,
             errorCount,
             warningCount,
@@ -298,9 +376,6 @@ function CanvasInner({
             diffKind: node.data.kind === 'note' ? undefined : diffByNode?.get(node.id),
             durationMs: step?.durationMs,
             receiptId: step?.receiptId,
-            ...(canAddNext && node.data.kind !== 'note'
-              ? { addNextPorts: listOpenOutputPorts(flow, node.id, node.data.ports), onAddNext: handleAddNext }
-              : {}),
           },
         };
       }),
@@ -308,20 +383,138 @@ function CanvasInner({
     setEdges(previous => {
       const selectedEdgeIds = new Set(previous.filter(edge => edge.selected).map(edge => edge.id));
       return converted.edges.map(edge => {
-        const label = edge.sourceHandle && edge.sourceHandle !== 'out' ? edge.sourceHandle : undefined;
         const selected = selectedEdgeIds.has(edge.id);
         const onPath = pathView.edgeOnPath({ source: edge.source, target: edge.target, port: edge.sourceHandle });
-        if (onPath === undefined) return { ...edge, label, selected };
+        if (onPath === undefined) return { ...edge, selected };
         return {
           ...edge,
-          label,
           selected,
           className: resolveEdgePathClass(onPath),
           zIndex: onPath ? 1 : 0,
         };
       });
     });
-  }, [converted, flow, validation, pathView, diffByNode, selectedNodeId, canAddNext, handleAddNext, setNodes, setEdges]);
+  }, [converted, flow, validation, pathView, diffByNode, selectedNodeId, direction, setNodes, setEdges]);
+
+  useEffect(() => {
+    if (!refitSeq) return;
+    const frame = window.requestAnimationFrame(() => void fitView({ ...FIT_VIEW_OPTIONS, duration: prefersReducedMotion() ? 0 : 220 }));
+    return () => window.cancelAnimationFrame(frame);
+  }, [refitSeq, direction, fitView]);
+
+  const renderedDirection = (nodes.find(node => node.data.kind !== 'note')?.data as { direction?: string } | undefined)?.direction;
+  const stepIdsKey = nodes.filter(node => node.data.kind !== 'note').map(node => node.id).join('\n');
+  useEffect(() => {
+    if (!renderedDirection || !stepIdsKey) return;
+    updateNodeInternals(stepIdsKey.split('\n'));
+  }, [renderedDirection, stepIdsKey, updateNodeInternals]);
+
+  const positionsKey = nodes
+    .filter(node => node.data.kind !== 'note')
+    .map(node => `${node.id}:${node.position.x}:${node.position.y}`)
+    .join('|');
+  const nodesRef = useRef(nodes);
+  nodesRef.current = nodes;
+  const geometry = useMemo(() => {
+    const positions: Record<string, FlowPoint> = Object.create(null);
+    for (const node of nodesRef.current) if (node.data.kind !== 'note') positions[node.id] = node.position;
+    return computeFlowGeometry(flow, positions, direction);
+  }, [flow, direction, positionsKey]);
+
+  const titles = useMemo(() => {
+    const outgoing = new Set(flow.edges.map(edge => edge.from));
+    const map = new Map<string, string>();
+    map.set(flow.trigger.id, describeFlowStep('trigger', flow.trigger, false).title);
+    for (const node of flow.nodes) map.set(node.id, describeFlowStep('node', node, !outgoing.has(node.id)).title);
+    return map;
+  }, [flow]);
+
+  const insertOnLine = useCallback((line: FlowLine) => {
+    const port = line.ports[0];
+    if (!port) return;
+    if (line.to) addNextRef.current?.(line.from, port, { ports: line.ports, target: line.to });
+    else addNextRef.current?.(line.from, port);
+  }, []);
+
+  const displayEdges = useMemo(() => {
+    const lines = mapEdgesToLines(edges, geometry);
+    return edges.map(edge => {
+      const match = lines.get(edge.id);
+      const data: FlowEdgeData = {
+        ...(edge.data ?? {}),
+        ...(match ? { line: match.line, primary: match.primary } : {}),
+        editing: canAddNext,
+        fromTitle: titles.get(edge.source) ?? edge.source,
+        ...(canAddNext ? { onInsert: insertOnLine } : {}),
+      };
+      return { ...edge, type: 'flow' as const, data };
+    });
+  }, [edges, geometry, canAddNext, titles, insertOnLine]);
+
+  const switchDirection = useCallback(
+    (next: FlowDirection) => {
+      if (!editable || next === direction) return;
+      writePreferredFlowDirection(next);
+      onChange(switchFlowDirection(flow, next));
+      setToast({ message: describeDirectionSwitch(next), seq: Date.now() });
+      setRefitSeq(seq => seq + 1);
+    },
+    [editable, direction, flow, onChange],
+  );
+
+  const focusEntry = useCallback((entry: FocusEntry): HTMLElement | null => {
+    const root = canvasRef.current;
+    if (!root) return null;
+    const escaped = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(entry.id) : entry.id.replace(/["\\]/g, '\\$&');
+    return entry.kind === 'step'
+      ? root.querySelector<HTMLElement>(`.react-flow__node[data-id="${escaped}"]`)
+      : root.querySelector<HTMLElement>(`[data-focus-key="plus:${escaped}"]`);
+  }, []);
+
+  function handleCanvasKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+    const target = event.target as HTMLElement;
+    const nodeId = target.classList.contains('react-flow__node') ? target.getAttribute('data-id') : null;
+    const plusKey = target.getAttribute('data-focus-key');
+    if (event.key === 'Tab' && (nodeId || plusKey?.startsWith('plus:'))) {
+      const current: FocusEntry = nodeId ? { kind: 'step', id: nodeId } : { kind: 'plus', id: plusKey!.slice('plus:'.length) };
+      const next = nextFocusEntry(geometry.focusOrder, current, event.shiftKey, entry => focusEntry(entry) !== null);
+      const element = next ? focusEntry(next) : null;
+      if (element) {
+        event.preventDefault();
+        element.focus();
+      }
+      return;
+    }
+    if (event.key === 'Enter' && nodeId && !nodeId.startsWith('__note__:')) {
+      dispatchSelect(nodeId);
+    }
+  }
+
+  const focusEntryRef = useRef(focusEntry);
+  focusEntryRef.current = focusEntry;
+  useEffect(() => {
+    if (!selectedNodeId) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      const target = event.target as HTMLElement | null;
+      if (!target || target.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""], [role="dialog"], .studio-picker')) return;
+      const inCanvas = canvasRef.current?.contains(target) ?? false;
+      const inPanel = Boolean(target.closest('.studio-inspector'));
+      if (!inCanvas && !inPanel && target !== document.body) return;
+      const id = selectedRef.current;
+      if (!id) return;
+      if (inCanvas && target.classList.contains('react-flow__node')) {
+        event.stopPropagation();
+        event.preventDefault();
+        dispatchSelect('');
+        return;
+      }
+      dispatchSelect('');
+      window.requestAnimationFrame(() => focusEntryRef.current({ kind: 'step', id })?.focus());
+    }
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => document.removeEventListener('keydown', onKeyDown, true);
+  }, [selectedNodeId, dispatchSelect]);
 
   useEffect(() => {
     if (!focusNodeRequest || handledFocusSeqRef.current === focusNodeRequest.seq) return;
@@ -345,7 +538,7 @@ function CanvasInner({
 
   function handleConnect(connection: Connection) {
     if (!editable || !isValidPortConnection(connection, flow)) return;
-    const nextEdges = addEdge(connection, edges);
+    const nextEdges = addEdge({ ...connection, type: 'flow' }, edges);
     setEdges(nextEdges);
     onChange(reactFlowToFlow(nodes, nextEdges, flow));
   }
@@ -354,6 +547,8 @@ function CanvasInner({
     <div
       ref={canvasRef}
       className="studio-canvas"
+      data-direction={direction}
+      onKeyDown={handleCanvasKeyDown}
       onFocus={event => setCanvasFocused(isCanvasDeleteTarget(event.target, event.currentTarget))}
       onBlur={event => setCanvasFocused(isCanvasDeleteTarget(event.relatedTarget as Element | null, event.currentTarget))}
       data-ds-theme={frame ? undefined : 'archway'}
@@ -372,8 +567,9 @@ function CanvasInner({
     >
       <ReactFlow
         nodes={nodes}
-        edges={edges}
+        edges={displayEdges}
         nodeTypes={nodeTypes}
+        edgeTypes={edgeTypes}
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
         nodesDraggable={editable}
@@ -389,7 +585,7 @@ function CanvasInner({
           const nextNodes = nodes.map(entry =>
             entry.id === node.id ? { ...entry, position: node.position } : entry,
           );
-          onChange(reactFlowToFlow(nextNodes, edges, flow, { persistPositions: true }));
+          onChange(reactFlowToFlow(nextNodes, edges, flow, { persistPositions: true, direction }));
         }}
         onBeforeDelete={async ({ nodes: deletedNodes, edges: deletedEdges }) => ({
           nodes: deletedNodes.filter(node => node.data.isTrigger !== true),
@@ -406,11 +602,58 @@ function CanvasInner({
           if (selectedRef.current && deleted.has(selectedRef.current)) reportSelect('');
         }}
         deleteKeyCode={resolveDeleteKeyCode({ editable, interactiveDelete, canvasFocused })}
+        snapToGrid
+        snapGrid={CANVAS_SNAP_GRID}
+        minZoom={CANVAS_MIN_ZOOM}
         fitView
         fitViewOptions={FIT_VIEW_OPTIONS}
         forceColorMode={frame?.mode ?? colorMode}
       >
-        <Controls className="nokey" fitViewOptions={FIT_VIEW_OPTIONS} />
+        <Controls className="nokey" showInteractive={false} fitViewOptions={FIT_VIEW_OPTIONS}>
+          {editable &&
+            DIRECTION_CHOICES.map(choice => (
+              <ControlButton
+                key={choice.direction}
+                className={`studio-direction-button${choice.direction === direction ? ' is-active' : ''}`}
+                aria-label={choice.label}
+                title={choice.label}
+                aria-pressed={choice.direction === direction}
+                onClick={() => switchDirection(choice.direction)}
+              >
+                {choice.direction === 'right' ? <ArrowRight size={14} aria-hidden="true" /> : <ArrowDown size={14} aria-hidden="true" />}
+              </ControlButton>
+            ))}
+        </Controls>
+        <ViewportPortal>
+          <OpenExits
+            lines={geometry.lines.filter(line => line.open)}
+            editing={canAddNext}
+            direction={direction}
+            titles={titles}
+            emptyFlow={flow.nodes.length === 0}
+            {...(canAddNext ? { onInsert: insertOnLine, onConnect: (line: FlowLine, targetId: string) => {
+              const port = line.ports[0];
+              if (port) handleConnect({ source: line.from, sourceHandle: port, target: targetId, targetHandle: null });
+            }, toFlowPoint: screenToFlowPosition } : {})}
+          />
+        </ViewportPortal>
+        {toast && (
+          <Panel position="top-center" className="studio-canvas-toast nokey" role="status" aria-live="polite">
+            <span>{toast.message}</span>
+            {onUndo && (
+              <button
+                type="button"
+                className="studio-canvas-toast-action"
+                onClick={() => {
+                  setToast(null);
+                  onUndoRef.current?.();
+                }}
+              >
+                Undo
+              </button>
+            )}
+          </Panel>
+        )}
         <MiniMap
           nodeColor={() => 'var(--studio-node-border)'}
           maskColor="var(--studio-canvas-bg)"

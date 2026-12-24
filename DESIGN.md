@@ -40,7 +40,9 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 | Words for a run: its result, why it stopped, when and how long | `apps/studio/src/lib/run-words.ts` |
 | Search, filters, status and icons of a list | `apps/studio/src/components/list-parts.tsx` |
 | Step shapes, icon steps and step words | `apps/studio/src/components/FlowNodeCard.tsx` |
-| Canvas, fit and auto-layout | `apps/studio/src/components/FlowCanvas.tsx`, `apps/studio/src/lib/graph.ts` |
+| Canvas, fit, direction switch and Tidy up | `apps/studio/src/components/FlowCanvas.tsx`, `apps/studio/src/lib/graph.ts` |
+| Layout in both directions, line routing, labels and `+` spots | `apps/studio/src/lib/edge-layout.ts` |
+| Lines, label pills, `+` buttons and open exits | `apps/studio/src/components/FlowEdge.tsx` |
 | Studio tokens | `apps/studio/src/studio.css` |
 | Node inspector (HTTP auth, pagination, live Connect tools) | `apps/studio/src/components/NodeInspector.tsx` |
 | Run trace, side-by-side diff and step replay | `apps/studio/src/components/RunInspector.tsx`, `apps/studio/src/lib/run-diff.ts`, `apps/studio/src/lib/run-replay.ts` |
@@ -61,13 +63,13 @@ What the shared design asks of this app and not of every app.
 
 Automations steps are icons with their words outside. Message flows in Campaigns keep their cards.
 
-- For React Flow every step is an exact 72 × 72 px box. The words sit outside it with `position: absolute`, so a long title never moves the box or a line. In this version the words sit 10 px under the icon, centered and 150 px wide, on the canvas color, so a line that passes there runs behind them.
+- For React Flow every step is an exact 72 × 72 px box. The words sit outside it with `position: absolute`, so a long title never moves the box or a line. Left to right, the words sit 10 px under the icon, centered and 150 px wide. Top to bottom, they sit 12 px beside the icon, 190 px wide and centered on the icon's height. Both are on the canvas color (`--ds-subtle`), so a line that passes there runs behind them. The icon is the same in both directions.
 - The title is 14/19 semibold, sentence case, at most two lines. The full title is in `title`. It uses the step's `title`, then `name`, then a title built from the step, such as "Wait 2 days", "Total is over 500" or the tool's own name. A step ID is never shown. The second line is 12/16 `--ds-muted` and names the app, never the tool. Start names the app that sends the event, such as "Commerce". A Check, a Wait or rule and an End have no second line. A condition that says the opposite reads that way: "Discount code is not set". A message says "Email · Campaigns", "Text message · Campaigns", "App notification · Campaigns" or "Flow in Campaigns".
 - `classifyFlowStep` sorts every step into one of seven shapes:
 
 | Shape | Step types | Look |
 | --- | --- | --- |
-| Start | the trigger | `--studio-start`, round on the side where the flow begins (36 px), other corners 16 px, 30 px icon in `--studio-start-icon` |
+| Start | the trigger | `--studio-start`, round on the side where the flow begins (36 px): the left side left to right (`36px 16px 16px 36px`), the top top to bottom (`36px 36px 16px 16px`). Other corners 16 px, 30 px icon in `--studio-start-icon`. Without a chosen trigger its title is "Choose what starts this" |
 | Check | `branch`, `switch` | Hexagon outline, 1.25 px `--ds-line-strong`, filled with `--ds-card`, 28 px icon |
 | Wait or rule | `wait`, `hold_until`, `dedupe`, `limit`, `sort`, `split_out`, `aggregate`, `compare_datasets` | Circle in `--studio-rule`, 30 px icon. The clock is only for `wait` and `hold_until` |
 | Message | Campaigns steps a customer receives, and a step that starts a flow in Campaigns | 16 px radius tile in `--studio-channel-email`, `--studio-channel-text` or `--studio-channel-push`, white 30 px icon, dark icon on push. A step that starts a flow in Campaigns is always the `--studio-channel-email` tile with the flow icon. When the channel is unclear, the Campaigns icon on a white tile |
@@ -105,18 +107,63 @@ The push tile always has a `--ds-line-strong` border. In dark mode all three cha
 
 - The canvas is plain `--ds-subtle`, with no dot grid.
 - Fit view never zooms past 100% and keeps 6% padding (`fitViewOptions={{ maxZoom: 1, padding: '6%' }}`), so a short flow does not blow up and the outer steps are not cut off. The installed `@xyflow/react` reads a plain number as pixels, so the padding is a percent string.
-- Saved `ui.positions` are used as they are. Opening a saved flow or template never rewrites them or marks the flow unsaved. Steps without a saved position are laid out left to right, 240 px per column, with room for each step's words.
+- Saved `ui.positions` are used as they are, in either direction. Opening a saved flow or template never rewrites them or marks the flow unsaved. A saved `x` and `y` is the top left of the 72 px icon.
+- Steps snap to an 8 px grid while dragged (`snapToGrid`, `snapGrid={[8, 8]}`, kept in `SNAP_GRID`).
+
+### Layout in both directions
+
+A flow runs left to right or top to bottom. "Along" is the way it runs and "across" is sideways to it. One function in `edge-layout.ts` lays out both and swaps x and y at the end.
+
+| | Left to right | Top to bottom |
+| --- | --- | --- |
+| From one lane to the next | 184 px | 300 px |
+| Gap after a step, plain line | 98 px | 48 px |
+| Gap after a step whose exits have labels | 48 + 10 + longest label + 10 + 24 + 10 | 24 + 10 + 22 + 10 + 24 + 10 |
+| Where a side exit turns, after the step | 48 px | 24 px |
+
+- Rows come from the longest path from the start. A loop back is left out of the rows, so it cannot pull a step backward. The gaps keep room for the `+` while viewing too, so nothing moves when someone presses Edit.
+- The first exit goes straight on in its parent's lane. Following first exits from the start gives the main path, lane 0. Every other exit takes the nearest lane further across that is free on every row its path needs, the side paths of the lowest step first.
+- Exits are ordered and named as follows. The error route is always last, in red with an icon. A switch case shows the name a person typed.
+
+| Step | Straight on | To the side, in this order |
+| --- | --- | --- |
+| `branch` | `true` "Yes" | `false` "No" |
+| `approval` | `approved` "Approved" | `rejected` "Declined", `expired` "No answer" |
+| `hold_until` | `matched` "It happened" | `timeout` "Time ran out" |
+| `switch` | first case | other cases, then `default` "Anything else" |
+| `parallel` | first branch | other branches |
+| `for_each` | `done` or `after_loop` "When all are done" | `item` "Each item" |
+| any step with an error route | its usual exit | `error` "If it fails" |
+
+- The flow is stored with `ui.direction: "right" | "down"`. A missing or unknown value means left to right. A new flow without saved positions starts in the direction this person used last, kept in the browser. The first time it is left to right.
+
+### Lines, labels and `+`
+
+- `FlowEdge` is a custom React Flow edge. Lines are 1.25 px `--ds-line-strong`, at right angles with an 8 px corner radius. They have no arrowheads and are never dashed.
+- All exits of a step leave from one point, the middle of its far edge. All lines enter at the middle of the near edge. A line to a step further on in the same lane, or in an earlier lane, goes around past the target's words and comes back into its lane just before the target.
+- Two exits of one step into the same next step share one line and one label, such as "Declined or no answer". Two steps that lead into the same step with the same word share one label.
+- A label takes the first free spot on a part of the line that only this exit uses, looking from the last piece back to the first and starting 10 px after the turn. Free means no step, no words, no other line and no other label. The label is a 22 px pill on `--ds-card` with a `--ds-line` border and 12 px text. The port's real name stays in `title` and in the JSON.
+- The `+` is a 24 px `--ds-card` circle with a `--ds-line-strong` border inside a 32 px click area. It fills with `--ds-brand` on hover and focus. It looks for a free spot the same way, from the far end on a labeled line and in the middle of an unlabeled one. A line without a free spot gets no `+`; **Add step** still works there. The `+` shows only while editing and at 60% zoom or more. Its accessible name says where it adds, for example "Add a step after Total is over 500, Yes".
+- Clicking `+` on a line from A to B adds the picked step between them: A's exit goes to the new step and the new step's first exit goes to B, in one undo step. On a shared line every exit of that line moves to the new step. The picker leaves out triggers and steps without an exit. In a tidy flow the steps are arranged again. In a flow someone arranged by hand, the new step goes on the line and only the steps after it move along, by the room it needs.
+- An exit without a next step still shows its line and label, turned off into the nearest free lane. While editing it ends in a `+`: a click adds a step and a drag connects it to a step that exists. While viewing it ends in a small outlined 8 px square and "Ends here". An empty flow shows the start, one line, a `+` and "Add the first step".
+- After a step is moved by hand, its lines, labels and `+` buttons find free spots again.
+- `Tab` goes through steps and `+` buttons in the order of the flow in both directions. `Enter` opens a step. `Escape` closes the step panel and returns focus to the step.
+
+### Direction and Tidy up
+
+- While editing, the control group at the bottom left adds `→` ("Left to right") and `↓` ("Top to bottom"). Switching stores `ui.direction`, arranges the steps again in one undo step and says "Steps arranged top to bottom" or "Steps arranged left to right" with an **Undo** button. There is no question before it. It counts as a change to the flow. Every step's handles move, so React Flow's node internals are updated for every step.
+- "Tidy up" arranges the flow again in its direction in one undo step. Sticky notes stay where they are.
 
 ## Studio canvas, picker and overview
 
 - Wider than 768px, the editor locks to the viewport. The canvas runs full bleed and only the side panels scroll.
-- Adding a step opens the "What happens next?" slide-over picker from the `+` rail button, a step's `+` handle or `Cmd+K`. It sorts every step into seven categories. They are AI, Action in an app, Data transformation, Flow, Core, Human review and Triggers. A step's `+` handle hides Triggers, because a workflow has one trigger.
+- Adding a step opens the "What happens next?" slide-over picker from the `+` rail button, a `+` on a line or open exit, or `Cmd+K`. It sorts every step into seven categories. They are AI, Action in an app, Data transformation, Flow, Core, Human review and Triggers. A `+` on the canvas hides Triggers, because a workflow has one trigger.
 - In the picker, the arrow keys move through rows, `Enter` opens a category or adds a step, and `Escape` steps back a level, then closes the picker and returns focus to whatever opened it. `Tab` keeps its normal focus order. Opening the picker hides the inspector without closing it, so the selected step and any unsaved drafts are still there after `Escape`. At 768px and narrower, the picker docks below the canvas and stays at least 220px tall. The workbench keeps at least 440px of height, and the workspace and stage scroll, so both stay reachable when the keyboard is open.
 - The node inspector opens only when a step is selected. It floats as a bounded card with its own scroll and has two tabs, `Configuration` and `Test results`. Every side panel has a close button. Flow settings stay closed on the JSON and GitOps tabs until opened. At 768px and narrower, panels sit below the stage instead of covering it. From 769px to 1024px, where panels float over the canvas, a newly added step and its `+` button center in the uncovered part of the canvas.
 - During a test run, the trigger, the steps that ran and the edges they took turn teal. A condition lights only the port it took, a switch only its chosen case (neither lights when its output is missing or truncated), and a failed step only its `error` route, or its normal route when it is set to continue on error. A failed `for_each` still lights its `item` edge into any body step that ran. Failed steps get a red border. A cancelled step gets a solid amber border: its incoming edge lights because the run reached it, but its outgoing edges stay dark because it never finished. The inspector shows an `On path`, `Failed`, `Cancelled` or `Not reached` badge.
 - `Test results` shows the step status, skipped write and pinned badges, the output as JSON, any error and a button to pin the output. A duration badge appears only when the run recorded one; dry-run simulations do not time each step. Before any test run it offers `Test workflow` instead, floating at the bottom of the canvas above the dry-run trace. Testing an unchanged workflow saves no new version. Once the workflow changes after a test, the path highlight goes away, pinning is turned off and `Test results` says `Workflow changed since last test`. Past runs light the canvas only when they ran the version that is open now and that version has no unsaved changes. In view mode with unsaved changes, `Test workflow` asks you to save or discard them first.
 - Workflow cards open in view mode. Without the Flows frame, the whole workspace (canvas, tool rail, picker, inspector and dry-run dock) follows the host page's light or dark theme. Backspace and Delete remove canvas steps only while focus is on the canvas in the Editor tab, never from the toolbar, banners, panels or the Run trace tab. Pressing `Enter` or `Space` on a focused step opens its inspector. Fixture edits stay in the local draft and mark the workflow unsaved. Save, Publish and Test write the definition first, then reconcile fixtures with the server's fixture store, read fresh when its state is unknown. View mode refuses to test while those fixtures differ. A single-step result goes stale once the step or anything upstream changes and can no longer be pinned. A fixture recorded for an HTTP step stays valid until that step's URL, method or pagination changes. On load, an HTTP fixture counts only when it matches the fixture saved in the loaded version; any other server fixture is treated as stale. Single-step tests are refused until Save removes cleared fixtures on the server, and View mode refuses them while the workflow has unsaved changes. Deleting a step drops its fixture, and Undo restores both.
-- Condition steps label their open outputs with `True` and `False` pills beside the `+` button. A connected output shows its port name on the line.
+- Every labeled exit shows its word in a pill on its line, open or connected (see "Lines, labels and `+`").
 - `New automation` on the start page reads an n8n export or an Archway file in its own dialog, and leads to the OpenAPI tab of the unified import modal under `For developers`. The editor toolbar's `Import` button opens that modal too.
 - The unified import modal switches between `n8n (v1/v2)`, `Shopify Flow`, and `OpenAPI Connect Pack`, accepts paste or file drop up to 1 MiB, strips raw credentials, and keeps `Create workflow` disabled while any validation error or secret finding remains (`ok === false`). OpenAPI specs preview generated tool counts, read/write classification, and schema hashes with 1-click JSON copy and download.
 - Next to `Test workflow` on the canvas stage, `Test with custom input` opens a synthetic trigger tester modal tailored to `Webhook`, `Form`, `Poll`, and `Manual / Event` triggers. It blocks raw secret literals client-side before sending payloads to dry-run simulation or pinning them on `pinData[flow.trigger.id]`.

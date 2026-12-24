@@ -849,7 +849,7 @@ export function FlowsStudioWorkspace({
   function handleAutoLayout() {
     if (!editable) return;
     commitFlow(applyAutoLayoutToFlow(flow));
-    setStatusMessage('Applied deterministic topological layout.');
+    setStatusMessage('Tidied up the steps.');
   }
 
   function handleAddStickyNote() {
@@ -1365,7 +1365,7 @@ export function FlowsStudioWorkspace({
     Boolean(selectedNode) ||
     tab === 'runs' ||
     settingsOpen;
-  const pickerItems = useMemo(() => resolvePickerItems(palette, pendingSource !== null), [palette, pendingSource]);
+  const pickerItems = useMemo(() => resolvePickerItems(palette, pendingSource !== null, Boolean(pendingSource?.target)), [palette, pendingSource]);
   const selectedDryRunStepIndex =
     dryRun && dryRunStepSelection?.run === dryRun ? dryRunStepSelection.index : null;
   const selectedDryRunStep = useMemo(
@@ -1744,7 +1744,8 @@ export function FlowsStudioWorkspace({
               onChange={commitFlow}
               onSelect={handleCanvasSelect}
               onDropItem={addDropItem}
-              onAddNext={tab === 'editor' ? (nodeId, port) => openPicker({ source: { nodeId, port } }) : undefined}
+              onAddNext={tab === 'editor' ? (nodeId, port, splice) => openPicker({ source: { nodeId, port, ...splice } }) : undefined}
+              onUndo={handleUndo}
               runStatus={tab === 'runs' ? undefined : dryRun?.status}
               runErrorSummary={tab === 'runs' ? undefined : dryRun?.errorSummary}
               highlightPath={shouldHighlightRunPath({
@@ -1823,8 +1824,8 @@ export function FlowsStudioWorkspace({
                 <button
                   type="button"
                   className="studio-rail-button"
-                  aria-label="Auto-layout"
-                  title="Auto-layout"
+                  aria-label="Tidy up"
+                  title="Tidy up"
                   onClick={handleAutoLayout}
                 >
                   <LayoutGrid size={16} aria-hidden="true" />
