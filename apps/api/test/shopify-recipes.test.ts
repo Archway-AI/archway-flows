@@ -83,6 +83,8 @@ test('Shopify recipe routes fail closed on auth, bridge configuration, roles and
   assert.equal((await configured.request('/v1/recipes/shopify')).status, 401);
   assert.equal((await configured.request(installPath(slug), { method: 'POST', body: '{}' })).status, 401);
   assert.equal((await configured.request('/v1/recipes/shopify', { headers: { authorization: 'Bearer nope' } })).status, 401);
+  assert.equal((await configured.request('/v1/recipes/shopify', { method: 'DELETE', headers: signedHeaders({}) })).status, 401);
+  assert.equal((await configured.request('/v1/flows', { headers: signedHeaders({}) })).status, 401);
 
   const unconfiguredGet = await signedRequest(unconfigured, {});
   assert.equal(unconfiguredGet.status, 503);
@@ -393,10 +395,10 @@ test('Postgres 18 API: Shopify recipes list and install idempotently over Bearer
   await withOrgTx(pool, orgB, async client => {
     await client.query(
       `INSERT INTO fl_flows (id, org_id, slug, title, description, status) VALUES ($1,$2,$3,'Empty Flow',NULL,'draft')`,
-      [randomUUID(), orgB, 'shopify-abandoned-checkout-recovery'],
+      [randomUUID(), orgB, 'shopify-vip-spend-tier-tagging'],
     );
   });
-  const noVersionInstall = await bearerInstall(tokAdminB, 'shopify-abandoned-checkout-recovery');
+  const noVersionInstall = await bearerInstall(tokAdminB, 'shopify-vip-spend-tier-tagging');
   assert.equal(noVersionInstall.status, 200);
   assert.equal(noVersionInstall.body.status, 'already_installed');
   assert.equal('versionId' in noVersionInstall.body, false);

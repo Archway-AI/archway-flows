@@ -1,6 +1,5 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { FlowDefinition } from '@archwayai/flows-config';
-import { TOP25_CONNECTOR_PACK } from './connectors/top25.js';
 import { getFlowTemplate } from './templates.js';
 
 export type ShopifyRecipeCategory = 'retention' | 'reviews' | 'orders' | 'inventory' | 'marketing';
@@ -24,109 +23,6 @@ export type ShopifyRecipeSummary = Omit<ShopifyRecipe, 'buildDefinition'>;
 
 export const SHOPIFY_RECIPE_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const CONNECT_PROFILE_RE = /^[a-z][a-z0-9_-]{1,62}$/;
-
-function top25Pin(name: string): string {
-  for (const entry of TOP25_CONNECTOR_PACK) {
-    const tool = entry.tools.find(candidate => candidate.name === name);
-    if (tool) return tool.schemaHash;
-  }
-  throw new Error(`Unknown Top-25 tool: ${name}`);
-}
-
-function abandonedCheckoutRecovery(): FlowDefinition {
-  return {
-    schema: 'archway.flows.definition.v1',
-    slug: 'shopify-abandoned-checkout-recovery',
-    title: 'Recover abandoned Shopify checkouts',
-    description: 'Waits 1 hour after an incomplete Shopify checkout update with a shopper email and abandoned checkout URL, confirms the shopper is subscribed in Klaviyo, and tracks a recovery event.',
-    tenant: { connectProfileSlug: 'store-primary' },
-    trigger: {
-      id: 'on_checkout_abandoned',
-      type: 'webhook',
-      provider: 'shopify',
-      topic: 'checkouts/update',
-      eventTypes: ['checkouts/update'],
-      webhookSecretRef: { $secretRef: 'vault:webhooks/shopify-checkouts-signing' },
-      idempotencyKey: { $expr: 'trigger.deliveryId' },
-    },
-    nodes: [
-      {
-        id: 'is_abandoned_candidate',
-        type: 'branch',
-        condition: {
-          op: 'and',
-          children: [
-            { op: 'exists', path: 'trigger.payload.email', value: true },
-            { op: 'exists', path: 'trigger.payload.abandoned_checkout_url', value: true },
-            { op: 'eq', path: 'trigger.payload.completed_at', value: null },
-          ],
-        },
-      },
-      {
-        id: 'wait_abandonment_window',
-        type: 'wait',
-        durationSec: 3600,
-      },
-      {
-        id: 'get_profile',
-        type: 'query',
-        tool: 'klaviyo_get_profile',
-        schemaHash: top25Pin('klaviyo_get_profile'),
-        sideEffects: 'none',
-        args: { profile_id: { $expr: 'trigger.payload.email' } },
-      },
-      {
-        id: 'is_subscribed',
-        type: 'branch',
-        condition: { op: 'eq', path: 'steps.get_profile.output.subscribed', value: true },
-      },
-      {
-        id: 'track_recovery',
-        type: 'connect_tool',
-        tool: 'klaviyo_track_event',
-        schemaHash: top25Pin('klaviyo_track_event'),
-        sideEffects: 'idempotent',
-        args: {
-          profile_id: { $expr: 'steps.get_profile.output.profile_id' },
-          metric_name: 'Checkout Recovery Started',
-          event_id: { $expr: "concat('checkout-recovery:', trigger.payload.id)" },
-        },
-        idempotencyKey: { $expr: "concat('track_recovery:', trigger.payload.id)" },
-      },
-    ],
-    edges: [
-      { from: 'on_checkout_abandoned', port: 'out', to: 'is_abandoned_candidate' },
-      { from: 'is_abandoned_candidate', port: 'true', to: 'wait_abandonment_window' },
-      { from: 'wait_abandonment_window', port: 'out', to: 'get_profile' },
-      { from: 'get_profile', port: 'out', to: 'is_subscribed' },
-      { from: 'is_subscribed', port: 'true', to: 'track_recovery' },
-    ],
-    pinData: {
-      on_checkout_abandoned: {
-        deliveryId: 'whd_checkout_0001',
-        payload: {
-          id: 450789469,
-          email: 'shopper@example.com',
-          abandoned_checkout_url: 'https://store.myshopify.com/checkouts/ac_450789469',
-          completed_at: null,
-          total_price: '149.00',
-          currency: 'USD',
-        },
-      },
-      get_profile: { profile_id: 'prof_207119551', email: 'shopper@example.com', subscribed: true },
-    },
-    ui: {
-      positions: {
-        on_checkout_abandoned: { x: 0, y: 200 },
-        is_abandoned_candidate: { x: 320, y: 200 },
-        wait_abandonment_window: { x: 640, y: 200 },
-        get_profile: { x: 960, y: 200 },
-        is_subscribed: { x: 1280, y: 200 },
-        track_recovery: { x: 1600, y: 200 },
-      },
-    },
-  } as FlowDefinition;
-}
 
 function fromTemplate(templateSlug: string): () => FlowDefinition {
   return () => {
@@ -182,14 +78,14 @@ const RECIPE_SOURCES: readonly RecipeSource[] = [
     source: fromTemplate('commerce-high-value-order-hold'),
   },
   {
-    slug: 'shopify-abandoned-checkout-recovery',
-    title: 'Recover abandoned checkouts',
-    summary: 'Waits 1 hour after an incomplete checkout update with a shopper email, verifies Klaviyo consent, and tracks a recovery event.',
-    category: 'marketing',
-    triggerLabel: 'Checkout abandoned',
+    slug: 'shopify-vip-spend-tier-tagging',
+    title: 'Tag paid orders by spend tier',
+    summary: 'Tags paid Shopify orders as platinum ($500+), gold ($200+), or standard so fulfillment and VIP teams can prioritize automatically.',
+    category: 'orders',
+    triggerLabel: 'Order paid',
     estimatedMinutesSaved: 15,
     requiredModules: [],
-    source: abandonedCheckoutRecovery,
+    source: fromTemplate('commerce-vip-tier-tag'),
   },
   {
     slug: 'shopify-low-inventory-restock-alert',

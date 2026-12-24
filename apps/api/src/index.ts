@@ -410,7 +410,9 @@ const SHOPIFY_RECIPE_INSTALL_KEYS = new Set(['shopDomain', 'shopId', 'enabledMod
 const SHOPIFY_MODULE_RE = /^[a-z0-9_-]{1,64}$/;
 const SHOPIFY_IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9:._-]{1,256}$/;
 const SHOPIFY_CONNECT_PROFILE_RE = /^[a-z][a-z0-9_-]{1,62}$/;
-const isShopifyRecipePath = (path: string): boolean => path === SHOPIFY_RECIPES_PATH || SHOPIFY_RECIPE_INSTALL_PATH_RE.test(path);
+const isShopifyRecipeRequest = (method: string, path: string): boolean =>
+  (method === 'GET' && path === SHOPIFY_RECIPES_PATH) ||
+  (method === 'POST' && SHOPIFY_RECIPE_INSTALL_PATH_RE.test(path));
 const POLL_SCHEDULE_PREFIX = 'poll.';
 const LEGACY_POLL_ACTION_VERSION = 1;
 const POLL_ACTION_VERSION = 2;
@@ -2866,7 +2868,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   app.get('/v1/openapi.json', (c) => discoveryJson(buildFlowsOpenApiSpec(discoveryOrigin(c))));
   app.use('/v1/*', async (c, next) => {
     if (c.req.path.startsWith('/v1/ingress/')) return next();
-    if (isShopifyRecipePath(c.req.path) && c.req.header('x-archway-signature') !== undefined) return next();
+    if (isShopifyRecipeRequest(c.req.method, c.req.path) && c.req.header('x-archway-signature') !== undefined) return next();
     const token = bearer(c.req.header('authorization'));
     const identity = token ? await deps.authResolver(token) : null;
     if (identity && !('orgId' in identity)) return c.json({ ok: false, error: identity.error }, identity.status);

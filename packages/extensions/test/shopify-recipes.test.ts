@@ -28,7 +28,7 @@ test('the curated Shopify catalog lists six unique, well-formed recipes', () => 
     'shopify-negative-review-escalation',
     'shopify-high-intent-crm-handoff',
     'shopify-high-value-order-hold',
-    'shopify-abandoned-checkout-recovery',
+    'shopify-vip-spend-tier-tagging',
     'shopify-low-inventory-restock-alert',
   ]);
   for (const recipe of SHOPIFY_RECIPE_CATALOG) {
@@ -41,7 +41,7 @@ test('the curated Shopify catalog lists six unique, well-formed recipes', () => 
   assert.deepEqual(getShopifyRecipe('shopify-vip-churn-rescue')?.requiredModules, ['subscriptions', 'crm', 'helpdesk', 'campaigns']);
   assert.deepEqual(getShopifyRecipe('shopify-negative-review-escalation')?.requiredModules, ['reviews', 'crm', 'helpdesk', 'campaigns']);
   assert.deepEqual(getShopifyRecipe('shopify-high-intent-crm-handoff')?.requiredModules, ['convert', 'crm', 'campaigns']);
-  for (const slug of ['shopify-high-value-order-hold', 'shopify-abandoned-checkout-recovery', 'shopify-low-inventory-restock-alert']) {
+  for (const slug of ['shopify-high-value-order-hold', 'shopify-vip-spend-tier-tagging', 'shopify-low-inventory-restock-alert']) {
     assert.deepEqual(getShopifyRecipe(slug)?.requiredModules, []);
   }
   assert.equal(getShopifyRecipe('unknown-recipe'), undefined);
@@ -75,25 +75,18 @@ test('every recipe builds a strictly valid, secret-free definition that dry-runs
       assert.equal(sim.finalStatus, 'succeeded');
     }
   }
-  const checkoutDefinition = getShopifyRecipe('shopify-abandoned-checkout-recovery')!.buildDefinition();
-  const checkout = await simulateFlowDryRun(checkoutDefinition, { strictKernelExpr: true });
-  assert.deepEqual(checkout.steps.map(s => s.nodeId), ['is_abandoned_candidate', 'wait_abandonment_window', 'get_profile', 'is_subscribed', 'track_recovery']);
-  const completedCheckout = await simulateFlowDryRun(checkoutDefinition, {
+  const tierTagDefinition = getShopifyRecipe('shopify-vip-spend-tier-tagging')!.buildDefinition();
+  const tierTagRun = await simulateFlowDryRun(tierTagDefinition, { strictKernelExpr: true });
+  assert.deepEqual(tierTagRun.steps.map(s => s.nodeId), ['spend_tier', 'tag_platinum']);
+  const standardRun = await simulateFlowDryRun(tierTagDefinition, {
     strictKernelExpr: true,
     triggerPayload: {
-      deliveryId: 'whd_checkout_completed',
-      payload: {
-        id: 450789470,
-        email: 'shopper@example.com',
-        abandoned_checkout_url: 'https://store.myshopify.com/checkouts/ac_450789470',
-        completed_at: '2026-12-23T12:00:00Z',
-        total_price: '149.00',
-        currency: 'USD',
-      },
+      event_id: 'evt_order_paid_small',
+      properties: { order_id: 'ord_small', order_number: '1002', total_cents: 4500, currency: 'USD', financial_status: 'paid' },
     },
   });
-  assert.equal(completedCheckout.ok, true);
-  assert.deepEqual(completedCheckout.steps.map(s => s.nodeId), ['is_abandoned_candidate']);
+  assert.equal(standardRun.ok, true);
+  assert.deepEqual(standardRun.steps.map(s => s.nodeId), ['spend_tier', 'tag_standard']);
   assert.throws(() => SHOPIFY_RECIPE_CATALOG[0]!.buildDefinition({ connectProfileSlug: 'Bad Profile' }), /connectProfileSlug/);
 });
 
