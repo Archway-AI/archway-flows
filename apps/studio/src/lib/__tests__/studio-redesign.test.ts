@@ -626,8 +626,8 @@ describe('editor layout and canvas theme CSS', () => {
   it('styles the floating inspector, path highlight and branch pills', () => {
     expect(css).toMatch(/\.studio-inspector\.is-floating \{[^}]*border-radius: var\(--ds-radius-lg\);[^}]*overflow: hidden;/);
     expect(css).toMatch(/\.studio-inspector-body \{[^}]*min-height: 0;[^}]*overflow-y: auto;/);
-    expect(css).toMatch(/\.studio-flow-node\.is-on-path \{[^}]*border-color: var\(--studio-accent\);/);
-    expect(css).toMatch(/\.studio-flow-node\.is-path-failed \{[^}]*border-color: var\(--studio-status-error\);/);
+    expect(css).toMatch(/\.studio-flow-node\.is-on-path \.studio-node-tile \{[^}]*border-color: var\(--studio-accent\);/);
+    expect(css).toMatch(/\.studio-flow-node\.is-path-failed \.studio-node-tile \{[^}]*border-color: var\(--studio-status-error\);/);
     expect(css).toContain('.studio-branch-pill.is-true');
     expect(css).toContain('.studio-branch-pill.is-false');
   });
@@ -1167,7 +1167,7 @@ describe('round 4 review regressions', () => {
 
   it('keeps the selection ring on executed and failed condition hexagons', () => {
     const selected = css.indexOf('.studio-flow-node.is-shape-check.is-selected .studio-check-ring {');
-    expect(selected).toBeGreaterThan(css.indexOf('.studio-flow-node.is-shape-check.is-on-path .studio-check-shape {'));
+    expect(selected).toBeGreaterThan(css.indexOf('.studio-flow-node.is-shape-check:is(.is-state-done, .is-on-path) .studio-check-shape {'));
     expect(selected).toBeGreaterThan(css.indexOf('.studio-flow-node.is-shape-check.is-state-failed .studio-check-shape {'));
     const rule = css.slice(selected, css.indexOf('}', selected));
     expect(rule).toMatch(/stroke: var\(--studio-node-selected\);\s*stroke-width: 2;/);
@@ -2439,7 +2439,7 @@ describe('Codex round 10 regressions', () => {
     expect(read('../../components/NodeInspector.tsx')).toContain("{pathState === 'cancelled' && <span className=\"studio-path-badge is-cancelled\">Cancelled</span>}");
     expect(read('../../components/FlowNodeCard.tsx')).toMatch(/data\.pathState === 'cancelled'\s*\?\s*' is-path-cancelled'/);
     const css = read('../../studio.css');
-    expect(css).toMatch(/\.studio-flow-node\.is-path-cancelled \{[^}]*border-style: solid;/);
+    expect(css).toMatch(/\.studio-flow-node\.is-path-cancelled \.studio-node-tile \{[^}]*border-style: solid;/);
     expect(css).toMatch(/\.studio-path-badge\.is-cancelled \{[^}]*color: var\(--studio-status-warn\);/);
     expect(css).toMatch(/\.studio-node-status\.is-cancelled \{/);
     expect(read('../../../../../DESIGN.md')).toContain('`Cancelled`');
@@ -3202,7 +3202,7 @@ describe('Codex round 12 regressions', () => {
     expect(isCanvasDeleteTarget(node, canvas)).toBe(true);
     expect(resolveDeleteKeyCode({ editable: true, interactiveDelete: true, canvasFocused: isCanvasDeleteTarget(zoomIn, canvas) })).toBeNull();
     const source = read('../../components/FlowCanvas.tsx');
-    expect(source).toContain('<Controls className="nokey" />');
+    expect(source).toContain('<Controls className="nokey" fitViewOptions={FIT_VIEW_OPTIONS} />');
     expect(source).toContain("'.nokey, .react-flow__controls, ");
   });
 

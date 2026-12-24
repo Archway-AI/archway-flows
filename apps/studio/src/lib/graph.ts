@@ -120,17 +120,24 @@ export function computeAutoLayout(flow: StudioFlow, options: { forceLayout?: boo
     const pos = Object.hasOwn(saved, node.id) ? saved[node.id] : undefined;
     if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) { result[node.id] = { ...pos }; occupied.push({ ...pos, width: NODE_WIDTH, height: nodeHeight(node) }); }
   }
+  const savedIds = new Set(Object.keys(result));
   for (const level of levels) {
-    let y = 0;
+    let cursor = 0;
     for (const id of layers.get(level)!) {
       const node = byId.get(id)!;
       if (result[id]) continue;
-      const x = level * LAYER_SPACING_X; const height = nodeHeight(node);
+      const placedPredecessors = incoming.get(id)!.filter(from => result[from] && (savedIds.has(from) || layer.get(from)! < level));
+      const savedPredecessors = placedPredecessors.filter(from => savedIds.has(from));
+      const x = Math.max(level * LAYER_SPACING_X, ...placedPredecessors.map(from => result[from]!.x + LAYER_SPACING_X));
+      const anchorY = savedPredecessors.length ? result[savedPredecessors[0]!]!.y : undefined;
+      let y = anchorY ?? cursor;
+      const height = nodeHeight(node);
       const blocks = (box: { x: number; y: number; width: number; height: number }) => x < box.x + box.width + HORIZONTAL_GAP && x + NODE_WIDTH + HORIZONTAL_GAP > box.x && y < box.y + box.height + VERTICAL_GAP && y + height + VERTICAL_GAP > box.y;
       while (occupied.some(blocks)) {
         y = Math.max(...occupied.filter(blocks).map(box => box.y + box.height + VERTICAL_GAP));
       }
-      result[id] = { x, y }; occupied.push({ x, y, width: NODE_WIDTH, height }); y += height + VERTICAL_GAP;
+      result[id] = { x, y }; occupied.push({ x, y, width: NODE_WIDTH, height });
+      if (anchorY === undefined) cursor = y + height + VERTICAL_GAP;
     }
   }
   return result;

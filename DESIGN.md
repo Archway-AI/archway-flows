@@ -76,7 +76,11 @@ Automations steps are icons with their words outside. Message flows in Campaigns
 | End | last `noop`, `stop_and_error` | No tile. An 8 px square and a word: filled for "Done", outlined for "Exit" |
 
 - The 16 outside services in `EXTERNAL_SERVICE_PREFIXES` show their two-letter mark, such as "Sl", at 22 px semibold in the white tile. Flows ships no brand logo files.
-- States: selected is a 2 px `--ds-accent` outline 2 px away, which follows the hexagon on a Check. Ran in the test is a 2 px `--ds-brand` border, Failed a 2 px `--ds-danger` border, Canceled a 2 px solid `--ds-warning` border, Waiting a 2 px `--ds-warning` border, switched off is 55% opacity and changed in this version is a dashed border.
+- States: selected is a 2 px `--ds-accent` outline 2 px away, which follows the hexagon on a Check. Ran in the test is a 2 px `--ds-brand` border, Failed a 2 px `--ds-danger` border, Canceled a 2 px solid `--ds-warning` border, Waiting a 2 px `--ds-warning` border, Running a 2 px `--ds-info` border, and Skipped shows the word "Skipped" in `--ds-subtle` with no state border. Switched off dims only the icon tile to 55%, so the words and the "Off" pill keep full contrast. On a Check every state is drawn on the hexagon stroke, never as a box around it.
+- Changed in this version is a dashed outline kept by the independent `is-version-changed` class, so it still shows beside a higher-priority pill. It is wired and lights up when a version comparison marks a step changed; until a comparison supplies that mark, no step shows it.
+- Every exit of a step leaves from one point, the middle of the far edge. Open exits show as "+" buttons in one vertical column with a 6 px gap, clear of the words.
+- A message colors its tile only when the tool names its channel (email or mail, SMS or text message, push notification). Anything unclear shows the Campaigns icon on a white tile.
+- An End step shows one word. A bare Wait says "Wait" over "Control flow".
 - A dashed outline means "changed in this version" and nothing else, so lines between steps are solid too.
 - One word shows as an 18 px, 11 px semibold pill in the soft color over the top right corner. Only one shows, in this order: Failed, Canceled, Waiting, problems ("2 problems"), Changed, Off, a run comparison difference, Done.
 - Each step's accessible name is its title, its app and its state word.

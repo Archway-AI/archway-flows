@@ -27,7 +27,7 @@ import type {
   ValidationSummary,
 } from '../lib/types';
 import { useFlowsFrame } from './FlowsAppFrame';
-import { buildStepAriaLabel, describeFlowStep, FlowNodeCard, isStepDisabled, resolveStepState, STEP_ICON_SIZE } from './FlowNodeCard';
+import { buildStepAriaLabel, buildStepDetail, describeFlowStep, FlowNodeCard, isStepDisabled, resolveStepState, STEP_ICON_SIZE } from './FlowNodeCard';
 import { StickyNoteNode } from './StickyNoteNode';
 
 const nodeTypes = { flow: FlowNodeCard, note: StickyNoteNode };
@@ -270,6 +270,11 @@ function CanvasInner({
                   disabled: isStepDisabled(node.data.definition),
                   diffKind: diffByNode?.get(node.id),
                 }),
+                buildStepDetail({
+                  durationMs: step?.durationMs,
+                  pinned: Object.hasOwn(flow.pinData ?? {}, node.id),
+                  receiptId: step?.receiptId,
+                }),
               );
         return {
           ...node,
@@ -398,7 +403,7 @@ function CanvasInner({
         fitViewOptions={FIT_VIEW_OPTIONS}
         forceColorMode={frame?.mode ?? colorMode}
       >
-        <Controls className="nokey" />
+        <Controls className="nokey" fitViewOptions={FIT_VIEW_OPTIONS} />
         <MiniMap
           nodeColor={() => 'var(--studio-node-border)'}
           maskColor="var(--studio-canvas-bg)"

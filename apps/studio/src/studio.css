@@ -1749,8 +1749,7 @@ a {
 }
 
 .studio-node-add {
-  position: absolute;
-  right: -2.5rem;
+  position: relative;
   z-index: 2;
   display: inline-flex;
   align-items: center;
@@ -1762,7 +1761,6 @@ a {
   border-radius: var(--ds-radius-sm);
   background-color: var(--studio-panel);
   color: var(--ds-muted);
-  transform: translateY(-50%);
   transition: background-color var(--dur-micro) ease, color var(--dur-micro) ease, border-color var(--dur-micro) ease;
 }
 
@@ -1980,32 +1978,40 @@ a {
   box-sizing: border-box;
   width: 72px;
   height: 72px;
-  border: 1px solid var(--ds-line);
   border-radius: 16px;
-  background-color: var(--ds-card);
   color: var(--ds-foreground);
 }
 
-.studio-step-icon {
+.studio-node-tile {
   position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
+  box-sizing: border-box;
   width: 100%;
   height: 100%;
+  border: 1px solid var(--ds-line);
+  border-radius: inherit;
+  background-color: var(--ds-card);
   pointer-events: none;
 }
 
 .studio-flow-node.is-shape-start {
-  border-color: var(--studio-start);
   border-radius: 36px 16px 16px 36px;
+}
+
+.studio-flow-node.is-shape-start .studio-node-tile {
+  border-color: var(--studio-start);
   background-color: var(--studio-start);
   color: var(--studio-start-icon);
 }
 
 .studio-flow-node.is-shape-check {
-  border: 0;
   border-radius: 0;
+}
+
+.studio-flow-node.is-shape-check .studio-node-tile {
+  border: 0;
   background-color: transparent;
 }
 
@@ -2033,51 +2039,54 @@ a {
 }
 
 .studio-flow-node.is-shape-wait {
-  border-color: var(--studio-rule);
   border-radius: 50%;
+}
+
+.studio-flow-node.is-shape-wait .studio-node-tile {
+  border-color: var(--studio-rule);
   background-color: var(--studio-rule);
 }
 
-.studio-flow-node.is-shape-message {
+.studio-flow-node.is-shape-message .studio-node-tile {
   color: var(--ds-app-glyph);
 }
 
-.studio-flow-node.is-shape-message.is-channel-email {
+.studio-flow-node.is-shape-message.is-channel-email .studio-node-tile {
   border-color: var(--studio-channel-email);
   background-color: var(--studio-channel-email);
 }
 
-.studio-flow-node.is-shape-message.is-channel-text {
+.studio-flow-node.is-shape-message.is-channel-text .studio-node-tile {
   border-color: var(--studio-channel-text);
   background-color: var(--studio-channel-text);
 }
 
-.studio-flow-node.is-shape-message.is-channel-push {
+.studio-flow-node.is-shape-message.is-channel-push .studio-node-tile {
   border-color: var(--ds-line-strong);
   background-color: var(--studio-channel-push);
   color: var(--studio-start);
 }
 
-:where([data-ds-mode='dark'] .studio-canvas, .studio-canvas[data-ds-mode='dark']) .studio-flow-node.is-shape-start,
-:where([data-ds-mode='dark'] .studio-canvas, .studio-canvas[data-ds-mode='dark']) .studio-flow-node.is-shape-message.is-channel-email,
-:where([data-ds-mode='dark'] .studio-canvas, .studio-canvas[data-ds-mode='dark']) .studio-flow-node.is-shape-message.is-channel-text,
-:where([data-ds-mode='dark'] .studio-canvas, .studio-canvas[data-ds-mode='dark']) .studio-flow-node.is-shape-message.is-channel-push {
+:where([data-ds-mode='dark'] .studio-canvas, .studio-canvas[data-ds-mode='dark']) .studio-flow-node.is-shape-start .studio-node-tile,
+:where([data-ds-mode='dark'] .studio-canvas, .studio-canvas[data-ds-mode='dark']) .studio-flow-node.is-shape-message.is-channel-email .studio-node-tile,
+:where([data-ds-mode='dark'] .studio-canvas, .studio-canvas[data-ds-mode='dark']) .studio-flow-node.is-shape-message.is-channel-text .studio-node-tile,
+:where([data-ds-mode='dark'] .studio-canvas, .studio-canvas[data-ds-mode='dark']) .studio-flow-node.is-shape-message.is-channel-push .studio-node-tile {
   border-color: var(--ds-line-strong);
 }
 
-:where([data-ds-mode='dark'] [data-ds-mode='light'] .studio-canvas, .studio-canvas[data-ds-mode='light']) .studio-flow-node.is-shape-start {
+:where([data-ds-mode='dark'] [data-ds-mode='light'] .studio-canvas, .studio-canvas[data-ds-mode='light']) .studio-flow-node.is-shape-start .studio-node-tile {
   border-color: var(--studio-start);
 }
 
-:where([data-ds-mode='dark'] [data-ds-mode='light'] .studio-canvas, .studio-canvas[data-ds-mode='light']) .studio-flow-node.is-shape-message.is-channel-email {
+:where([data-ds-mode='dark'] [data-ds-mode='light'] .studio-canvas, .studio-canvas[data-ds-mode='light']) .studio-flow-node.is-shape-message.is-channel-email .studio-node-tile {
   border-color: var(--studio-channel-email);
 }
 
-:where([data-ds-mode='dark'] [data-ds-mode='light'] .studio-canvas, .studio-canvas[data-ds-mode='light']) .studio-flow-node.is-shape-message.is-channel-text {
+:where([data-ds-mode='dark'] [data-ds-mode='light'] .studio-canvas, .studio-canvas[data-ds-mode='light']) .studio-flow-node.is-shape-message.is-channel-text .studio-node-tile {
   border-color: var(--studio-channel-text);
 }
 
-.studio-flow-node.is-shape-end {
+.studio-flow-node.is-shape-end .studio-node-tile {
   border-color: transparent;
   background-color: transparent;
 }
@@ -2194,97 +2203,159 @@ a {
   color: var(--ds-brand);
 }
 
+.studio-step-state-pill.is-tone-subtle {
+  border-color: var(--ds-line);
+  background-color: var(--ds-subtle);
+  color: var(--ds-muted);
+}
+
 .studio-step-state-pill.is-tone-neutral {
   border-color: var(--ds-line);
   background-color: var(--ds-card);
   color: var(--ds-muted);
 }
 
-.studio-flow-node.is-state-done,
-.studio-flow-node.is-on-path {
+.studio-flow-node.is-state-done .studio-node-tile,
+.studio-flow-node.is-on-path .studio-node-tile {
   border-width: 2px;
   border-color: var(--studio-accent);
 }
 
-.studio-flow-node.is-diff-diverged {
+.studio-flow-node.is-diff-diverged .studio-node-tile {
   border-width: 2px;
   border-color: var(--studio-status-warn);
 }
 
-.studio-flow-node.is-diff-status_changed,
-.studio-flow-node.is-diff-error_changed {
+.studio-flow-node.is-diff-status_changed .studio-node-tile,
+.studio-flow-node.is-diff-error_changed .studio-node-tile {
   border-color: var(--studio-status-error);
 }
 
-.studio-flow-node.is-diff-only_in_compare {
+.studio-flow-node.is-diff-only_in_compare .studio-node-tile {
   border-color: var(--studio-status-running);
 }
 
-.studio-flow-node.is-state-changed {
+.studio-flow-node.is-state-changed .studio-node-tile {
   border-width: 2px;
-  border-style: dashed;
   border-color: var(--ds-line-strong);
 }
 
-.studio-flow-node.is-state-waiting {
+.studio-flow-node.is-state-running .studio-node-tile {
+  border-width: 2px;
+  border-style: solid;
+  border-color: var(--studio-status-running);
+}
+
+.studio-flow-node.is-state-waiting .studio-node-tile {
   border-width: 2px;
   border-style: solid;
   border-color: var(--studio-status-waiting);
 }
 
-.studio-flow-node.is-state-canceled,
-.studio-flow-node.is-path-cancelled {
+.studio-flow-node.is-state-canceled .studio-node-tile,
+.studio-flow-node.is-path-cancelled .studio-node-tile {
   border-width: 2px;
   border-style: solid;
   border-color: var(--studio-status-warn);
 }
 
-.studio-flow-node.is-state-failed,
-.studio-flow-node.is-path-failed {
+.studio-flow-node.is-state-failed .studio-node-tile,
+.studio-flow-node.is-path-failed .studio-node-tile {
   border-width: 2px;
   border-style: solid;
   border-color: var(--studio-status-error);
 }
 
-.studio-flow-node.is-shape-end.is-state-done,
-.studio-flow-node.is-shape-end.is-on-path,
-.studio-flow-node.is-shape-end.is-state-changed,
-.studio-flow-node.is-shape-end.is-state-waiting,
-.studio-flow-node.is-shape-end.is-state-canceled,
-.studio-flow-node.is-shape-end.is-state-failed,
-.studio-flow-node.is-shape-end.is-diff-diverged {
+.studio-flow-node.is-version-changed .studio-node-tile {
+  border-width: 2px;
+  border-style: dashed;
+}
+
+.studio-flow-node.is-shape-message:is(.is-channel-email, .is-channel-text, .is-channel-push).is-state-done .studio-node-tile,
+.studio-flow-node.is-shape-message:is(.is-channel-email, .is-channel-text, .is-channel-push).is-on-path .studio-node-tile {
+  border-color: var(--studio-accent);
+}
+
+.studio-flow-node.is-shape-message:is(.is-channel-email, .is-channel-text, .is-channel-push).is-diff-diverged .studio-node-tile,
+.studio-flow-node.is-shape-message:is(.is-channel-email, .is-channel-text, .is-channel-push).is-state-canceled .studio-node-tile,
+.studio-flow-node.is-shape-message:is(.is-channel-email, .is-channel-text, .is-channel-push).is-path-cancelled .studio-node-tile {
+  border-color: var(--studio-status-warn);
+}
+
+.studio-flow-node.is-shape-message:is(.is-channel-email, .is-channel-text, .is-channel-push).is-diff-status_changed .studio-node-tile,
+.studio-flow-node.is-shape-message:is(.is-channel-email, .is-channel-text, .is-channel-push).is-diff-error_changed .studio-node-tile,
+.studio-flow-node.is-shape-message:is(.is-channel-email, .is-channel-text, .is-channel-push).is-state-failed .studio-node-tile,
+.studio-flow-node.is-shape-message:is(.is-channel-email, .is-channel-text, .is-channel-push).is-path-failed .studio-node-tile {
+  border-color: var(--studio-status-error);
+}
+
+.studio-flow-node.is-shape-message:is(.is-channel-email, .is-channel-text, .is-channel-push).is-diff-only_in_compare .studio-node-tile,
+.studio-flow-node.is-shape-message:is(.is-channel-email, .is-channel-text, .is-channel-push).is-state-running .studio-node-tile {
+  border-color: var(--studio-status-running);
+}
+
+.studio-flow-node.is-shape-message:is(.is-channel-email, .is-channel-text, .is-channel-push).is-state-waiting .studio-node-tile {
+  border-color: var(--studio-status-waiting);
+}
+
+.studio-flow-node.is-shape-message:is(.is-channel-email, .is-channel-text, .is-channel-push).is-state-changed .studio-node-tile {
+  border-color: var(--ds-line-strong);
+}
+
+.studio-flow-node.is-shape-check:is(.is-state-done, .is-state-running, .is-state-waiting, .is-state-canceled, .is-state-failed, .is-state-changed, .is-on-path, .is-path-failed, .is-path-cancelled, .is-diff-diverged, .is-version-changed) .studio-node-tile {
+  border: 0;
+}
+
+.studio-flow-node.is-shape-end:is(.is-state-done, .is-state-running, .is-state-waiting, .is-state-canceled, .is-state-failed, .is-state-changed, .is-on-path, .is-path-failed, .is-path-cancelled, .is-diff-diverged, .is-version-changed) .studio-node-tile {
   border-color: transparent;
 }
 
-.studio-flow-node.is-shape-check.is-state-done .studio-check-shape,
-.studio-flow-node.is-shape-check.is-on-path .studio-check-shape {
-  stroke: var(--studio-accent);
+.studio-flow-node.is-shape-check:is(.is-state-done, .is-on-path) .studio-check-shape {
+  stroke: var(--ds-brand);
   stroke-width: 2;
 }
 
 .studio-flow-node.is-shape-check.is-diff-diverged .studio-check-shape {
-  stroke: var(--studio-status-warn);
+  stroke: var(--ds-warning);
+  stroke-width: 2;
+}
+
+.studio-flow-node.is-shape-check:is(.is-diff-status_changed, .is-diff-error_changed) .studio-check-shape {
+  stroke: var(--ds-danger);
+  stroke-width: 2;
+}
+
+.studio-flow-node.is-shape-check.is-diff-only_in_compare .studio-check-shape,
+.studio-flow-node.is-shape-check.is-state-running .studio-check-shape {
+  stroke: var(--ds-info);
   stroke-width: 2;
 }
 
 .studio-flow-node.is-shape-check.is-state-changed .studio-check-shape {
   stroke: var(--ds-line-strong);
   stroke-width: 2;
+}
+
+.studio-flow-node.is-shape-check:is(.is-state-waiting, .is-state-canceled, .is-path-cancelled) .studio-check-shape {
+  stroke: var(--ds-warning);
+  stroke-width: 2;
+}
+
+.studio-flow-node.is-shape-check:is(.is-state-failed, .is-path-failed) .studio-check-shape {
+  stroke: var(--ds-danger);
+  stroke-width: 2;
+}
+
+.studio-flow-node.is-shape-check.is-version-changed .studio-check-shape {
+  stroke-width: 2;
   stroke-dasharray: 5 3;
 }
 
-.studio-flow-node.is-shape-check.is-state-waiting .studio-check-shape,
-.studio-flow-node.is-shape-check.is-state-canceled .studio-check-shape {
-  stroke: var(--studio-status-warn);
-  stroke-width: 2;
+.studio-flow-node.is-disabled:not(.is-shape-check) .studio-node-tile {
+  opacity: 0.55;
 }
 
-.studio-flow-node.is-shape-check.is-state-failed .studio-check-shape {
-  stroke: var(--studio-status-error);
-  stroke-width: 2;
-}
-
-.studio-flow-node.is-disabled {
+.studio-flow-node.is-disabled.is-shape-check :is(.studio-check-shape, .studio-step-glyph) {
   opacity: 0.55;
 }
 
@@ -2329,6 +2400,21 @@ a {
 .studio-node-ports .studio-handle,
 .studio-node-ports .studio-node-add {
   pointer-events: auto;
+}
+
+.studio-node-ports .studio-handle {
+  top: 50%;
+  right: 0;
+}
+
+.studio-node-exits {
+  position: absolute;
+  top: 50%;
+  left: calc(100% + 40px);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transform: translateY(-50%);
 }
 
 .studio-node-add-label {

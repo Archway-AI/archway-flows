@@ -132,11 +132,19 @@ const CHANNEL_LABELS: Record<MessageChannel, string> = {
 };
 
 export function detectMessageChannel(toolName: string): MessageChannel | undefined {
-  const words = toolName.toLowerCase().split(/[^a-z0-9]+/);
-  if (words.some(word => word === 'push' || word === 'notification' || word === 'notifications')) return 'push';
-  if (words.some(word => word === 'sms' || word === 'text' || word === 'mms')) return 'text';
-  if (words.some(word => word === 'email' || word === 'mail' || word === 'transactional')) return 'email';
-  return undefined;
+  const words = toolName.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const hasRun = (...run: readonly (string | readonly string[])[]) =>
+    words.some((_, start) =>
+      run.every((expected, offset) => {
+        const word = words[start + offset];
+        return word !== undefined && (typeof expected === 'string' ? word === expected : expected.includes(word));
+      }),
+    );
+  const matches: MessageChannel[] = [];
+  if (hasRun(['email', 'mail'])) matches.push('email');
+  if (hasRun('sms') || hasRun('text', 'message') || hasRun('send', 'text')) matches.push('text');
+  if (hasRun('push', ['notification', 'notifications']) || hasRun('send', 'push')) matches.push('push');
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 function readToolName(def: Record<string, unknown>): string {
@@ -194,7 +202,9 @@ export function classifyFlowStep(
     return { shape: 'check', subtitle: nodeType === 'switch' ? 'Switch' : 'Check' };
   }
   if (WAIT_OR_RULE_TYPES.has(nodeType)) {
-    return { shape: 'wait', subtitle: nodeType === 'wait' ? 'Wait' : nodeType === 'hold_until' ? 'Hold until' : 'Rule' };
+    const hasDuration = typeof def.durationSec === 'number' && Number.isFinite(def.durationSec) && def.durationSec > 0;
+    const waitSubtitle = nodeType === 'wait' ? (hasDuration ? 'Wait' : 'Control flow') : nodeType === 'hold_until' ? 'Hold until' : 'Rule';
+    return { shape: 'wait', subtitle: waitSubtitle };
   }
   if (nodeType === 'approval') {
     return { shape: 'approval', appSlug: 'action-ledger', subtitle: 'Action Ledger' };
@@ -212,7 +222,13 @@ export function classifyFlowStep(
     nodeType === 'subflow' &&
     /^campaigns[._-](?:send|notify|message|transactional|email|sms|push)(?:[._-]|$)/.test(toolName)
   ) {
-    return { shape: 'message', appSlug: 'campaigns', channel: 'email', subtitle: 'Flow in Campaigns' };
+    const subflowChannel = detectMessageChannel(toolName);
+    return {
+      shape: 'message',
+      appSlug: 'campaigns',
+      subtitle: 'Flow in Campaigns',
+      ...(subflowChannel ? { channel: subflowChannel } : {}),
+    };
   }
 
   for (const [prefix, slug, label] of ARCHWAY_APP_PREFIXES) {
@@ -226,7 +242,13 @@ export function classifyFlowStep(
           );
         if (!isCustomerMessage) return { shape: 'action', appSlug: 'campaigns', subtitle: 'Campaigns' };
         if (/^campaigns[._](?:start_flow|trigger_flow)(?:[._]|$)/.test(toolName)) {
-          return { shape: 'message', appSlug: 'campaigns', channel: 'email', subtitle: 'Flow in Campaigns' };
+          const flowChannel = detectMessageChannel(toolName);
+          return {
+            shape: 'message',
+            appSlug: 'campaigns',
+            subtitle: 'Flow in Campaigns',
+            ...(flowChannel ? { channel: flowChannel } : {}),
+          };
         }
         const channel = detectMessageChannel(toolName);
         return {
@@ -414,18 +436,27 @@ export interface StepWords {
 export function describeFlowStep(kind: string, def: Record<string, unknown>, isTerminal = true): StepWords {
   const visual = classifyFlowStep(kind, def, isTerminal);
   const explicit = [def.title, def.name].find(value => typeof value === 'string' && value.trim()) as string | undefined;
-  return {
-    title: explicit ? explicit.trim() : buildFallbackTitle(kind, def, visual),
-    subtitle: visual.subtitle,
-  };
+  const title = explicit ? explicit.trim() : buildFallbackTitle(kind, def, visual);
+  const repeatsTitle = visual.shape === 'end' && title.toLowerCase() === visual.subtitle.toLowerCase();
+  return { title, subtitle: repeatsTitle ? '' : visual.subtitle };
 }
 
-export type StepStateKind = 'failed' | 'canceled' | 'waiting' | 'problem' | 'changed' | 'off' | 'diff' | 'done';
+export type StepStateKind =
+  | 'failed'
+  | 'canceled'
+  | 'waiting'
+  | 'running'
+  | 'problem'
+  | 'changed'
+  | 'off'
+  | 'diff'
+  | 'skipped'
+  | 'done';
 
 export interface StepState {
   readonly kind: StepStateKind;
   readonly label: string;
-  readonly tone: 'danger' | 'warning' | 'accent' | 'neutral' | 'brand';
+  readonly tone: 'danger' | 'warning' | 'accent' | 'neutral' | 'brand' | 'subtle';
 }
 
 export interface StepStateInput {
@@ -438,8 +469,7 @@ export interface StepStateInput {
   readonly diffKind?: RunStepDiffKind | undefined;
 }
 
-const WAITING_STATUSES = new Set(['waiting', 'waiting_approval', 'running']);
-const DONE_STATUSES = new Set(['succeeded', 'skipped']);
+const WAITING_STATUSES = new Set(['waiting', 'waiting_approval']);
 
 export function resolveStepState(input: StepStateInput): StepState | undefined {
   if (input.runStatus === 'failed' || input.pathState === 'failed') return { kind: 'failed', label: 'Failed', tone: 'danger' };
@@ -447,6 +477,7 @@ export function resolveStepState(input: StepStateInput): StepState | undefined {
     return { kind: 'canceled', label: 'Canceled', tone: 'warning' };
   }
   if (input.runStatus && WAITING_STATUSES.has(input.runStatus)) return { kind: 'waiting', label: 'Waiting', tone: 'warning' };
+  if (input.runStatus === 'running') return { kind: 'running', label: 'Running', tone: 'accent' };
   const errors = input.errorCount ?? 0;
   const problems = errors + (input.warningCount ?? 0);
   if (problems > 0) {
@@ -457,7 +488,8 @@ export function resolveStepState(input: StepStateInput): StepState | undefined {
   if (input.diffKind && input.diffKind !== 'unchanged') {
     return { kind: 'diff', label: formatDiffKindLabel(input.diffKind), tone: input.diffKind === 'status_changed' || input.diffKind === 'error_changed' ? 'danger' : 'warning' };
   }
-  if ((input.runStatus && DONE_STATUSES.has(input.runStatus)) || (!input.runStatus && input.pathState === 'on-path')) {
+  if (input.runStatus === 'skipped') return { kind: 'skipped', label: 'Skipped', tone: 'subtle' };
+  if (input.runStatus === 'succeeded' || (!input.runStatus && input.pathState === 'on-path')) {
     return { kind: 'done', label: 'Done', tone: 'brand' };
   }
   return undefined;
@@ -467,8 +499,22 @@ export function isStepDisabled(def: Record<string, unknown>): boolean {
   return def.disabled === true || def.enabled === false;
 }
 
-export function buildStepAriaLabel(words: StepWords, state: StepState | undefined): string {
-  return [words.title, words.subtitle, state?.label].filter(Boolean).join(', ');
+export interface StepDetailInput {
+  readonly durationMs?: number | undefined;
+  readonly pinned?: boolean | undefined;
+  readonly receiptId?: string | undefined;
+}
+
+export function buildStepDetail(input: StepDetailInput): string[] {
+  return [
+    typeof input.durationMs === 'number' ? `${input.durationMs} ms` : '',
+    input.pinned ? 'Pinned test data' : '',
+    typeof input.receiptId === 'string' && input.receiptId ? `Action Ledger receipt ${input.receiptId}` : '',
+  ].filter(Boolean);
+}
+
+export function buildStepAriaLabel(words: StepWords, state: StepState | undefined, detail: readonly string[] = []): string {
+  return [words.title, words.subtitle, state?.label, ...detail].filter(Boolean).join(', ');
 }
 
 const HEXAGON_POINTS = '18,0.75 54,0.75 71.25,36 54,71.25 18,71.25 0.75,36';
@@ -619,15 +665,14 @@ export function FlowNodeCard({ id, data, selected }: NodeProps<Node<FlowNodeView
   const channelClass = visual.channel ? ` is-channel-${visual.channel}` : '';
   const serviceClass = visual.serviceMark ? ' has-service-mark' : '';
   const appClass = visual.appSlug && !visual.channel ? ' has-app-icon' : '';
-  const detail = [
-    typeof data.durationMs === 'number' ? `${data.durationMs} ms` : '',
-    data.pinned ? 'Pinned test data' : '',
-    typeof data.receiptId === 'string' && data.receiptId ? `Action Ledger receipt ${data.receiptId}` : '',
-  ].filter(Boolean);
+  const detail = buildStepDetail({ durationMs: data.durationMs, pinned: data.pinned, receiptId: data.receiptId });
+  const nodeTitle = [words.title, words.subtitle, state?.label, ...detail].filter(Boolean).join(' · ');
+  const openPorts = data.ports.filter(port => Boolean(data.onAddNext && data.addNextPorts?.includes(port)));
 
   return (
     <div
-      className={`studio-flow-node is-shape-${visual.shape}${channelClass}${serviceClass}${appClass}${selected ? ' is-selected' : ''}${isDisabled ? ' is-disabled' : ''}${data.kind === 'trigger' ? ' is-trigger' : ''}${data.versionChanged ? ' is-changed' : ''}${pathClass}${diffClass}${stateClass}`}
+      className={`studio-flow-node is-shape-${visual.shape}${channelClass}${serviceClass}${appClass}${selected ? ' is-selected' : ''}${isDisabled ? ' is-disabled' : ''}${data.kind === 'trigger' ? ' is-trigger' : ''}${data.versionChanged ? ' is-version-changed' : ''}${pathClass}${diffClass}${stateClass}`}
+      title={nodeTitle}
       data-step-shape={visual.shape}
       data-step-state={state?.kind}
       data-run-status={status ?? undefined}
@@ -638,7 +683,7 @@ export function FlowNodeCard({ id, data, selected }: NodeProps<Node<FlowNodeView
         <Handle type="target" position={Position.Left} className="studio-handle" />
       )}
 
-      <div className="studio-step-icon">
+      <div className="studio-node-tile">
         <StepIcon visual={visual} nodeType={nodeType} />
       </div>
 
@@ -654,47 +699,45 @@ export function FlowNodeCard({ id, data, selected }: NodeProps<Node<FlowNodeView
 
       <div className="studio-step-words is-ltr" title={words.title}>
         <div className="studio-step-title">{words.title}</div>
-        <div className="studio-step-subtitle">{words.subtitle}</div>
+        {words.subtitle && <div className="studio-step-subtitle">{words.subtitle}</div>}
       </div>
 
       {data.ports.length > 0 && (
         <div className="studio-node-ports">
-          {data.ports.map((port, index) => {
-            const top = `${((index + 1) / (data.ports.length + 1)) * 100}%`;
-            const canAdd = Boolean(data.onAddNext && data.addNextPorts?.includes(port));
-            return (
-              <div className="studio-node-port" key={port}>
-                <Handle
-                  type="source"
-                  id={port}
-                  position={Position.Right}
-                  className={`studio-handle${port === 'error' ? ' is-error-port' : ''}`}
-                  style={{ top }}
-                />
-                {canAdd && (
-                  <button
-                    type="button"
-                    className="studio-node-add nodrag nopan nokey"
-                    aria-label={port === 'out' ? 'Add next step' : `Add next step from ${port}`}
-                    title={port === 'out' ? 'Add next step' : `Add next step from ${port}`}
-                    style={{ top }}
-                    onKeyDown={event => {
-                      if (isCanvasKey(event.key)) event.stopPropagation();
-                    }}
-                    onClick={event => {
-                      event.stopPropagation();
-                      data.onAddNext?.(id, port);
-                    }}
-                  >
-                    <Plus size={12} aria-hidden="true" />
-                    <span className="studio-node-add-label">
-                      <BranchPortLabel nodeType={nodeType} port={port} />
-                    </span>
-                  </button>
-                )}
-              </div>
-            );
-          })}
+          {data.ports.map(port => (
+            <Handle
+              key={port}
+              type="source"
+              id={port}
+              position={Position.Right}
+              className={`studio-handle${port === 'error' ? ' is-error-port' : ''}`}
+            />
+          ))}
+          {openPorts.length > 0 && (
+            <div className="studio-node-exits">
+              {openPorts.map(port => (
+                <button
+                  key={port}
+                  type="button"
+                  className="studio-node-add nodrag nopan nokey"
+                  aria-label={port === 'out' ? 'Add next step' : `Add next step from ${port}`}
+                  title={port === 'out' ? 'Add next step' : `Add next step from ${port}`}
+                  onKeyDown={event => {
+                    if (isCanvasKey(event.key)) event.stopPropagation();
+                  }}
+                  onClick={event => {
+                    event.stopPropagation();
+                    data.onAddNext?.(id, port);
+                  }}
+                >
+                  <Plus size={12} aria-hidden="true" />
+                  <span className="studio-node-add-label">
+                    <BranchPortLabel nodeType={nodeType} port={port} />
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
     </div>
