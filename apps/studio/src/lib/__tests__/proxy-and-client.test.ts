@@ -190,4 +190,73 @@ describe('Studio /api/flows proxy CSRF, host pinning, and caller auth isolation'
     expect((await GET(unauth, { params: Promise.resolve({ path: ['v1', 'flows'] }) })).status).toBe(200);
     expect(seenAuth).toEqual(['Bearer caller-oidc-jwt', 'Bearer static-admin-token']);
   });
+
+  it('allows Wave 5C recent-events, shadow-replay, and run bundle routes and rejects wrong methods', async () => {
+    process.env.ARCHWAY_FLOWS_API_URL = 'http://127.0.0.1:4101';
+    const seen: Array<{ url: string; method: string }> = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      seen.push({ url: String(input), method: init?.method ?? 'GET' });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const okGetRecent = await GET(
+      new NextRequest('http://127.0.0.1:4102/api/flows/v1/flows/order-vip/recent-events', {
+        headers: { host: '127.0.0.1:4102', 'sec-fetch-site': 'same-origin', authorization: 'Bearer caller-token' },
+      }),
+      { params: Promise.resolve({ path: ['v1', 'flows', 'order-vip', 'recent-events'] }) },
+    );
+    expect(okGetRecent.status).toBe(200);
+
+    const okGetBundle = await GET(
+      new NextRequest('http://127.0.0.1:4102/api/flows/v1/runs/run_123/bundle', {
+        headers: { host: '127.0.0.1:4102', 'sec-fetch-site': 'same-origin', authorization: 'Bearer caller-token' },
+      }),
+      { params: Promise.resolve({ path: ['v1', 'runs', 'run_123', 'bundle'] }) },
+    );
+    expect(okGetBundle.status).toBe(200);
+
+    const okPostShadow = await POST(
+      new NextRequest('http://127.0.0.1:4102/api/flows/v1/flows/order-vip/shadow-replay', {
+        method: 'POST',
+        headers: {
+          host: '127.0.0.1:4102',
+          'sec-fetch-site': 'same-origin',
+          authorization: 'Bearer caller-token',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({}),
+      }),
+      { params: Promise.resolve({ path: ['v1', 'flows', 'order-vip', 'shadow-replay'] }) },
+    );
+    expect(okPostShadow.status).toBe(200);
+
+    const badPostRecent = await POST(
+      new NextRequest('http://127.0.0.1:4102/api/flows/v1/flows/order-vip/recent-events', {
+        method: 'POST',
+        headers: {
+          host: '127.0.0.1:4102',
+          'sec-fetch-site': 'same-origin',
+          authorization: 'Bearer caller-token',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({}),
+      }),
+      { params: Promise.resolve({ path: ['v1', 'flows', 'order-vip', 'recent-events'] }) },
+    );
+    expect(badPostRecent.status).toBe(403);
+
+    const badGetShadow = await GET(
+      new NextRequest('http://127.0.0.1:4102/api/flows/v1/flows/order-vip/shadow-replay', {
+        headers: { host: '127.0.0.1:4102', 'sec-fetch-site': 'same-origin', authorization: 'Bearer caller-token' },
+      }),
+      { params: Promise.resolve({ path: ['v1', 'flows', 'order-vip', 'shadow-replay'] }) },
+    );
+    expect(badGetShadow.status).toBe(403);
+
+    expect(seen).toEqual([
+      { url: 'http://127.0.0.1:4101/v1/flows/order-vip/recent-events', method: 'GET' },
+      { url: 'http://127.0.0.1:4101/v1/runs/run_123/bundle', method: 'GET' },
+      { url: 'http://127.0.0.1:4101/v1/flows/order-vip/shadow-replay', method: 'POST' },
+    ]);
+  });
 });
