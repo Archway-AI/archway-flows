@@ -3,21 +3,37 @@ import { flowDefinitionSchema } from '@archwayai/flows-config';
 import { listFlowTemplates } from '@archwayai/flows-extensions';
 import { ReactFlowProvider, type Node, type NodeProps } from '@xyflow/react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CANVAS_SNAP_GRID,
   describeDirectionSwitch,
   DIRECTION_CHOICES,
   mapEdgesToLines,
   nextFocusEntry,
+  shouldCloseFromInspectorField,
 } from '../../components/FlowCanvas';
 import {
+  buildInsertAfterLabel,
   buildPlusAriaLabel,
   EdgeLabelPill,
   EdgePlusButton,
+  fallbackOrthogonalPoints,
   OpenExitsView,
   PLUS_MIN_ZOOM,
+  resolveEdgePoints,
+  selfLoopPoints,
 } from '../../components/FlowEdge';
+import { NodePalette, resolvePickerHeading } from '../../components/NodePalette';
+import {
+  buildCanvasFocusOrder,
+  flowRevisionKey,
+  isDirectionToastCurrent,
+  resolveCanvasEntry,
+  resolveCanvasTab,
+  resolveLeaveTarget,
+  shouldRedirectCanvasEntry,
+  type TabIntent,
+} from '../canvas-focus';
 import { describeFlowStep, FlowNodeCard } from '../../components/FlowNodeCard';
 import {
   buildRoundedPath,
@@ -47,10 +63,23 @@ import {
   stepWordsRect,
   type FlowDirection,
   type FlowGeometry,
+  type FlowLine,
   type FlowPoint,
+  type FlowRect,
+  type FocusEntry,
 } from '../edge-layout';
 import { exportStudioConfig, planStudioConfig } from '../gitops';
-import { applyAutoLayoutToFlow, flowToReactFlow, insertNodeIntoFlow, reactFlowToFlow, switchFlowDirection, type StudioGraphNode } from '../graph';
+import {
+  applyAutoLayoutToFlow,
+  computeAutoLayout,
+  flowToReactFlow,
+  insertNodeIntoFlow,
+  reactFlowToFlow,
+  stampNewFlowDirection,
+  switchFlowDirection,
+  type StudioGraphNode,
+} from '../graph';
+import { createStandaloneDataSource } from '../standalone-catalog';
 import { createHistory, pushHistory, undoHistory } from '../history';
 import { resolvePickerItems } from '../palette';
 import type { PaletteItem, StudioFlow, StudioNode } from '../types';
@@ -61,6 +90,7 @@ const canvasSource = read('../../components/FlowCanvas.tsx');
 const edgeSource = read('../../components/FlowEdge.tsx');
 const cardSource = read('../../components/FlowNodeCard.tsx');
 const workspaceSource = read('../../components/FlowsStudioWorkspace.tsx');
+const apiClientSource = read('../api-client.ts');
 const designDoc = read('../../../../../DESIGN.md');
 
 const DIRECTIONS: readonly FlowDirection[] = ['right', 'down'];
@@ -139,8 +169,23 @@ function geometryFor(flow: StudioFlow, direction: FlowDirection): { positions: R
   return { positions, geometry: computeFlowGeometry(flow, positions, direction) };
 }
 
-function collisionReport(flow: StudioFlow, direction: FlowDirection): string[] {
-  const { positions, geometry } = geometryFor(flow, direction);
+function labelBox(line: FlowLine): FlowRect {
+  return { x: line.labelAt!.x - line.labelWidth / 2, y: line.labelAt!.y - LABEL_HEIGHT / 2, width: line.labelWidth, height: LABEL_HEIGHT };
+}
+
+function segmentsTouch(a: FlowPoint, b: FlowPoint, c: FlowPoint, d: FlowPoint): boolean {
+  const left = { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), right: Math.max(a.x, b.x), bottom: Math.max(a.y, b.y) };
+  const right = { x: Math.min(c.x, d.x), y: Math.min(c.y, d.y), right: Math.max(c.x, d.x), bottom: Math.max(c.y, d.y) };
+  return left.x <= right.right && right.x <= left.right && left.y <= right.bottom && right.y <= left.bottom;
+}
+
+function linesTouch(a: FlowLine, b: FlowLine): boolean {
+  for (let i = 1; i < a.points.length; i++) for (let j = 1; j < b.points.length; j++) if (segmentsTouch(a.points[i - 1]!, a.points[i]!, b.points[j - 1]!, b.points[j]!)) return true;
+  return false;
+}
+
+function collisionReportAt(flow: StudioFlow, positions: Record<string, FlowPoint>, direction: FlowDirection): string[] {
+  const geometry = computeFlowGeometry(flow, positions, direction);
   const ids = Object.keys(positions);
   const problems: string[] = [];
   for (let i = 0; i < ids.length; i++) {
@@ -150,6 +195,7 @@ function collisionReport(flow: StudioFlow, direction: FlowDirection): string[] {
       if (a.some(left => b.some(right => rectsOverlap(left, right)))) problems.push(`step ${ids[i]} over ${ids[j]}`);
     }
   }
+  const labeled = geometry.lines.filter(line => line.label && line.labelAt && !line.labelShared);
   for (const line of geometry.lines) {
     for (let k = 1; k < line.points.length; k++) {
       for (const id of ids) {
@@ -158,12 +204,25 @@ function collisionReport(flow: StudioFlow, direction: FlowDirection): string[] {
         }
       }
     }
-    if (line.label && line.labelAt && !line.labelShared) {
-      const box = { x: line.labelAt.x - line.labelWidth / 2, y: line.labelAt.y - LABEL_HEIGHT / 2, width: line.labelWidth, height: LABEL_HEIGHT };
+    if (labeled.includes(line)) {
+      const box = labelBox(line);
       for (const id of ids) for (const rect of stepObstacles(positions[id]!, direction)) if (rectsOverlap(box, rect)) problems.push(`label ${line.id} over ${id}`);
+      for (const other of geometry.lines) {
+        if (other === line) continue;
+        const twin = other.label === line.label && other.to !== undefined && other.to === line.to;
+        if (!twin) for (let k = 1; k < other.points.length; k++) if (segmentHitsRect(other.points[k - 1]!, other.points[k]!, box)) problems.push(`label ${line.id} crossed by line ${other.id}`);
+        if (labeled.includes(other) && rectsOverlap(box, labelBox(other))) problems.push(`label ${line.id} over label ${other.id}`);
+      }
+    }
+    if (line.open) {
+      for (const other of geometry.lines) if (other !== line && other.from !== line.from && linesTouch(line, other)) problems.push(`open exit ${line.id} crosses ${other.id}`);
     }
   }
   return [...new Set(problems)];
+}
+
+function collisionReport(flow: StudioFlow, direction: FlowDirection): string[] {
+  return collisionReportAt(flow, layoutFlow(flow, direction), direction);
 }
 
 type CardData = Record<string, unknown> & { definition: Record<string, unknown>; kind: string; ports: string[] };
@@ -206,16 +265,67 @@ describe('Wave 5A slice 2 layout metrics', () => {
     }
   });
 
-  it('treats missing or unknown directions as left to right and remembers new flows only', () => {
+  it('treats a missing or unknown ui.direction as left to right for every saved flow', () => {
     expect(normalizeFlowDirection(undefined)).toBe('right');
     expect(normalizeFlowDirection('sideways')).toBe('right');
     expect(normalizeFlowDirection('down')).toBe('down');
     expect(resolveFlowDirection(flowOf([], []))).toBe('right');
-    expect(resolveFlowDirection(flowOf([], []), 'down')).toBe('down');
-    expect(resolveFlowDirection(flowOf([], [], { ui: { direction: 'sideways' } }), 'down')).toBe('down');
-    expect(resolveFlowDirection(flowOf([], [], { ui: { positions: { start: { x: 0, y: 0 } } } }), 'down')).toBe('right');
+    expect(resolveFlowDirection(flowOf([], [], { ui: { direction: 'sideways' } }))).toBe('right');
+    expect(resolveFlowDirection(flowOf([], [], { ui: { positions: { start: { x: 0, y: 0 } } } }))).toBe('right');
     expect(resolveFlowDirection(flowOf([], [], { ui: { direction: 'down', positions: { start: { x: 0, y: 0 } } } }))).toBe('down');
     expect(readPreferredFlowDirection()).toBe('right');
+  });
+
+  describe('with a remembered top to bottom preference', () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    const stubPreference = (value: string) => {
+      vi.stubGlobal('window', { localStorage: { getItem: () => value, setItem: () => undefined } });
+    };
+
+    it('stamps the remembered direction on a brand-new flow only', () => {
+      stubPreference('down');
+      const fresh = flowOf([{ id: 'tag', type: 'transform' }], [['start', 'out', 'tag']]);
+      expect(readPreferredFlowDirection()).toBe('down');
+      expect(resolveFlowDirection(fresh)).toBe('right');
+      expect(stampNewFlowDirection(fresh).ui?.direction).toBe('down');
+      expect(stampNewFlowDirection(fresh, 'right').ui?.direction).toBe('right');
+      const saved = flowOf([], [], { ui: { positions: { start: { x: 0, y: 0 } } } });
+      expect(stampNewFlowDirection(saved)).toBe(saved);
+      const chosen = flowOf([], [], { ui: { direction: 'right' } });
+      expect(stampNewFlowDirection(chosen)).toBe(chosen);
+    });
+
+    it('never changes how a saved flow without ui.direction renders, inserts or tidies', () => {
+      stubPreference('down');
+      const saved = flowOf(
+        [{ id: 'step_a', type: 'transform' }, { id: 'step_b', type: 'transform' }],
+        [['start', 'out', 'step_a'], ['step_a', 'out', 'step_b']],
+      );
+      expect(resolveFlowDirection(saved)).toBe('right');
+      expect(flowToReactFlow(saved).nodes.map(node => node.position)).toEqual(Object.values(layoutFlow(saved, 'right')));
+      const tidied = applyAutoLayoutToFlow(saved);
+      expect(tidied.ui?.positions).toEqual(layoutFlow(saved, 'right'));
+      expect(tidied.ui?.direction).toBeUndefined();
+      const inserted = insertNodeIntoFlow(saved, { id: 'step_c', type: 'transform' }, { source: { nodeId: 'step_b', port: 'out' } });
+      expect(inserted.flow.ui?.direction).toBeUndefined();
+      expect(inserted.flow.ui?.positions?.step_c).toEqual(layoutFlow(inserted.flow, 'right').step_c);
+      for (const { slug, flow } of templates) expect(resolveFlowDirection(flow), slug).toBe('right');
+    });
+
+    it('stamps ui.direction when a data source creates a new flow, and not when it saves one', async () => {
+      stubPreference('down');
+      const source = createStandaloneDataSource();
+      const draft = { ...flowOf([{ id: 'done', type: 'noop', title: 'Done' }], [['start', 'out', 'done']]), slug: 'brand-new-flow', tenant: { connectProfileSlug: 'default' } };
+      const created = await source.createNewFlow!(draft);
+      expect(created.ui?.direction).toBe('down');
+      expect((await source.getFlow('brand-new-flow')).ui?.direction).toBe('down');
+      const resaved = await source.saveDraft({ ...draft, slug: 'resaved-flow' });
+      expect(resaved.ui?.direction).toBeUndefined();
+      expect(apiClientSource).toContain('const flow = stampNewFlowDirection(draft);');
+    });
   });
 });
 
@@ -278,6 +388,25 @@ describe('Wave 5A slice 2 collisions in every shipped template', () => {
       expect(collisionReport(flow, direction)).toEqual([]);
     });
   }
+
+  it.each(templates.map(fixture => [fixture.slug, fixture.flow] as const))('has no step, line or label collision at the saved positions of %s (right)', (_slug, flow) => {
+    expect(collisionReportAt(flow, computeAutoLayout(flow, { direction: 'right' }), 'right')).toEqual([]);
+  });
+
+  it('keeps the escalation label clear of the line that joins it in estate-negative-review-escalation', () => {
+    const flow = templates.find(fixture => fixture.slug === 'estate-negative-review-escalation')!.flow;
+    for (const direction of DIRECTIONS) {
+      const { geometry } = geometryFor(flow, direction);
+      const yes = geometry.lines.find(line => line.id === 'ticket_was_opened>log_account_risk')!;
+      const joining = geometry.lines.find(line => line.id === 'route_escalation>log_account_risk')!;
+      expect(yes.labelAt, direction).toBeDefined();
+      expect(yes.labelBlocked, direction).toBeUndefined();
+      const box = labelBox(yes);
+      for (let k = 1; k < joining.points.length; k++) expect(segmentHitsRect(joining.points[k - 1]!, joining.points[k]!, box), `${direction} segment ${k}`).toBe(false);
+      const open = geometry.lines.find(line => line.id === 'still_needs_recovery>open:false')!;
+      for (const other of geometry.lines.filter(line => line.from !== open.from)) expect(linesTouch(open, other), `${direction} ${other.id}`).toBe(false);
+    }
+  });
 
   it('leaves every exit from the middle of the far edge and enters at the middle of the near edge with right angles', () => {
     for (const direction of DIRECTIONS) {
@@ -402,6 +531,47 @@ describe('Wave 5A slice 2 open exits and empty states', () => {
     expect(PLUS_MIN_ZOOM).toBe(0.6);
   });
 
+  it('shows every open exit while viewing, labeled or not, with the 8 px square and "Ends here"', () => {
+    const unlabeled = flowOf([{ id: 'tag_order', type: 'connect_tool', tool: 'commerce.tag_order' }], [['start', 'out', 'tag_order']]);
+    for (const direction of DIRECTIONS) {
+      const lines = geometryFor(unlabeled, direction).geometry.lines.filter(line => line.open);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]!.label).toBe('');
+      const viewing = renderToStaticMarkup(<OpenExitsView lines={lines} editing={false} direction={direction} titles={titles} emptyFlow={false} zoomVisible />);
+      expect(viewing).toContain('studio-flow-line-path');
+      expect(viewing).toContain('studio-open-exit-end-mark');
+      expect(viewing).toContain('Ends here');
+      expect(viewing).not.toContain('studio-edge-plus');
+      const both = geometryFor(openFlow, direction).geometry.lines.filter(line => line.open);
+      const html = renderToStaticMarkup(<OpenExitsView lines={both} editing={false} direction={direction} titles={titles} emptyFlow={false} zoomVisible />);
+      expect(html.match(/Ends here/g)).toHaveLength(both.length);
+    }
+    expect(cssRule('.studio-open-exit-end-mark')).toContain('width: 8px');
+    expect(cssRule('.studio-open-exit-end-mark')).toContain('border: 1.5px solid var(--ds-muted)');
+  });
+
+  it('shows the start, one line and "Ends here" for an empty flow while viewing', () => {
+    for (const direction of DIRECTIONS) {
+      const { geometry } = geometryFor(flowOf([], []), direction);
+      const html = renderToStaticMarkup(
+        <OpenExitsView lines={geometry.lines} editing={false} direction={direction} titles={new Map([['start', 'Started by hand']])} emptyFlow zoomVisible />,
+      );
+      expect(html).toContain('studio-flow-line-path');
+      expect(html).toContain('Ends here');
+      expect(html).not.toContain('Add the first step');
+      expect(html).not.toContain('studio-edge-plus');
+    }
+  });
+
+  it('suppresses only the click that ends a drag on that same +, and never connects on pointercancel', () => {
+    expect(edgeSource).toContain("target.addEventListener('pointercancel', cancel);");
+    expect(edgeSource).toMatch(/const cancel = \(\) => \{\s*finish\(\);\s*\};/);
+    expect(edgeSource).toContain('suppressNextClick(start.line.id);');
+    expect(edgeSource).toContain('if (suppressedLine.current === line.id) {');
+    expect(edgeSource).toMatch(/window\.setTimeout\(\(\) => \{\s*if \(suppressedLine\.current === lineId\) suppressedLine\.current = null;\s*\}, SUPPRESS_CLICK_MS\);/);
+    expect(edgeSource).not.toContain('suppressClick');
+  });
+
   it('shows the start, one line, a + and "Add the first step" for an empty flow', () => {
     for (const direction of DIRECTIONS) {
       const empty = flowOf([], []);
@@ -470,13 +640,56 @@ describe('Wave 5A slice 2 + insertion', () => {
     };
     const result = insertNodeIntoFlow(arranged, { id: 'new_step', type: 'transform' }, { source: { nodeId: 'step_a', port: 'out', target: 'step_b' } });
     const positions = result.flow.ui!.positions!;
-    expect(positions.new_step).toEqual({ x: 400, y: 0 });
     const room = STEP_SIZE + DIRECTION_METRICS.right.plainGap;
-    expect(positions.step_b).toEqual({ x: 400 + room, y: 0 });
-    expect(positions.step_c).toEqual({ x: 600 + room, y: 40 });
+    const newAlong = 200 + room;
+    expect(positions.new_step).toEqual({ x: newAlong, y: 0 });
+    const shift = newAlong + room - 400;
+    expect(positions.step_b).toEqual({ x: 400 + shift, y: 0 });
+    expect(positions.step_c).toEqual({ x: 600 + shift, y: 40 });
     expect(positions.start).toEqual({ x: 0, y: 0 });
     expect(positions.step_a).toEqual({ x: 200, y: 16 });
     expect(positions.side_note).toEqual({ x: 400, y: 400 });
+  });
+
+  it('fits the new step between A and B without moving anything when B already has room', () => {
+    for (const direction of DIRECTIONS) {
+      const room = STEP_SIZE + DIRECTION_METRICS[direction].plainGap;
+      const at = (along: number, cross = 0) => (direction === 'right' ? { x: along, y: cross } : { x: cross, y: along });
+      const roomy: StudioFlow = {
+        ...chain,
+        ui: { direction, positions: { start: at(0), step_a: at(room), step_b: at(room * 4), step_c: at(room * 5) } },
+      };
+      const result = insertNodeIntoFlow(roomy, { id: 'new_step', type: 'transform' }, { source: { nodeId: 'step_a', port: 'out', target: 'step_b' } });
+      const positions = result.flow.ui!.positions!;
+      expect(positions.step_b, direction).toEqual(at(room * 4));
+      expect(positions.step_c, direction).toEqual(at(room * 5));
+      const slack = room * 4 - (room * 2 + room);
+      expect(positions.new_step, direction).toEqual(at(room * 2 + slack / 2));
+      expect(collisionReportAt(result.flow, positions as Record<string, FlowPoint>, direction), direction).toEqual([]);
+    }
+  });
+
+  it('pushes the steps after B only as far as needed and never onto an unrelated step', () => {
+    const blocked: StudioFlow = {
+      ...chain,
+      nodes: [...chain.nodes, { id: 'blocker', type: 'connect_tool', tool: 'slack.post_message' }],
+      ui: { positions: { start: { x: 0, y: 0 }, step_a: { x: 200, y: 0 }, step_b: { x: 400, y: 0 }, step_c: { x: 600, y: 0 }, blocker: { x: 740, y: 0 } } },
+    };
+    const result = insertNodeIntoFlow(blocked, { id: 'new_step', type: 'transform' }, { source: { nodeId: 'step_a', port: 'out', target: 'step_b' } });
+    const positions = result.flow.ui!.positions!;
+    expect(positions.blocker).toEqual({ x: 740, y: 0 });
+    expect(positions.step_a).toEqual({ x: 200, y: 0 });
+    const ids = Object.keys(positions);
+    for (const id of ids) {
+      for (const other of ids) {
+        if (id >= other) continue;
+        const a = stepObstacles(positions[id]!, 'right');
+        const b = stepObstacles(positions[other]!, 'right');
+        expect(a.some(left => b.some(right => rectsOverlap(left, right))), `${id} over ${other}`).toBe(false);
+      }
+    }
+    expect(positions.step_b!.x - 400).toBe(positions.step_c!.x - 600);
+    expect(positions.new_step!.x).toBeLessThan(positions.step_b!.x);
   });
 
   it('arranges a tidy flow again after inserting, in its direction', () => {
@@ -668,7 +881,7 @@ describe('Wave 5A slice 2 direction switch, snap and Tidy up', () => {
   it('opens saved positions untouched and unsaved-free in both directions', () => {
     for (const { slug, flow } of templates) {
       const before = structuredClone(flow);
-      expect(resolveFlowDirection(flow, 'down'), slug).toBe('right');
+      expect(resolveFlowDirection(flow), slug).toBe('right');
       for (const direction of DIRECTIONS) {
         const { nodes, edges } = flowToReactFlow(flow, { direction });
         for (const node of nodes.filter(entry => entry.data.kind !== 'note')) expect(node.position, `${slug}:${node.id}`).toEqual(flow.ui!.positions![node.id]);
@@ -726,6 +939,248 @@ describe('Wave 5A slice 2 design notes', () => {
   it('documents the slice in DESIGN.md', () => {
     for (const phrase of ['ui.direction', 'Tidy up', 'Ends here', 'Declined or no answer', 'snapGrid', '8 px corner radius']) {
       expect(designDoc, phrase).toContain(phrase);
+    }
+  });
+});
+
+interface TabStop {
+  readonly key: string;
+  readonly kind: 'outside' | 'item' | 'chrome';
+  readonly entry?: FocusEntry;
+}
+
+function entryKey(entry: FocusEntry): string {
+  return `${entry.kind}:${entry.id}`;
+}
+
+function buildCanvasModel(flow: StudioFlow, editing: boolean, direction: FlowDirection, shuffle: (items: TabStop[]) => TabStop[]) {
+  const { nodes, edges } = flowToReactFlow(flow, { direction });
+  const positions: Record<string, FlowPoint> = Object.create(null);
+  for (const node of nodes) if (node.data.kind !== 'note') positions[node.id] = node.position;
+  const geometry = computeFlowGeometry(flow, positions, direction);
+  const order = buildCanvasFocusOrder(geometry.focusOrder, nodes.map(node => node.id));
+  const primary = new Set([...mapEdgesToLines(edges, geometry).values()].filter(match => match.primary).map(match => match.line.id));
+  const pluses = editing ? geometry.lines.filter(line => line.plusAt && (line.open || primary.has(line.id))).map(line => line.id) : [];
+  const items: TabStop[] = [
+    ...pluses.map(id => ({ key: `plus:${id}`, kind: 'item' as const, entry: { kind: 'plus' as const, id } })),
+    ...nodes.map(node => ({ key: `step:${node.id}`, kind: 'item' as const, entry: { kind: 'step' as const, id: node.id } })),
+  ];
+  const chrome: TabStop[] = ['zoom-in', 'zoom-out', 'fit-view', ...(editing ? ['left-to-right', 'top-to-bottom', 'test-workflow'] : [])].map(key => ({ key, kind: 'chrome' }));
+  const before: TabStop = { key: 'before', kind: 'outside' };
+  const after: TabStop = { key: 'after', kind: 'outside' };
+  const dom = [before, ...shuffle(items), ...chrome, after];
+  const rendered = new Set(items.map(item => item.key));
+  const exists = (entry: FocusEntry) => rendered.has(entryKey(entry));
+  return { dom, order, exists, chrome, before, after };
+}
+
+function simulateTabs(model: ReturnType<typeof buildCanvasModel>, startKey: 'before' | 'after', backwards: boolean): string[] {
+  const { dom, order, exists } = model;
+  const byKey = new Map(dom.map(stop => [stop.key, stop]));
+  const surfaceStart = dom.findIndex(stop => stop.kind === 'item');
+  let active = byKey.get(startKey)!;
+  const visited: string[] = [];
+  const focus = (stop: TabStop, previous: TabStop, intent: TabIntent) => {
+    active = stop;
+    if (shouldRedirectCanvasEntry({ intent, targetIsItem: stop.kind === 'item', previousIsItem: previous.kind === 'item' })) {
+      const entry = resolveCanvasEntry(order, intent === 'backward', exists);
+      if (entry) active = byKey.get(entryKey(entry))!;
+    }
+    visited.push(active.key);
+  };
+  for (let press = 0; press < dom.length * 3; press++) {
+    const previous = active;
+    if (active.kind === 'item') {
+      const move = resolveCanvasTab(order, active.entry!, backwards, exists);
+      if (move.kind === 'focus') focus(byKey.get(entryKey(move.entry))!, previous, null);
+      else {
+        const outside = dom.filter(stop => stop.kind !== 'item');
+        const target = resolveLeaveTarget(move.backwards, {
+          before: outside.filter(stop => dom.indexOf(stop) < surfaceStart),
+          after: outside.filter(stop => dom.indexOf(stop) > surfaceStart),
+        });
+        if (!target) break;
+        focus(target, previous, null);
+      }
+    } else {
+      const index = dom.indexOf(active) + (backwards ? -1 : 1);
+      if (index < 0 || index >= dom.length) break;
+      focus(dom[index]!, previous, backwards ? 'backward' : 'forward');
+    }
+    if (active.key === (backwards ? 'before' : 'after')) return visited;
+  }
+  throw new Error(`focus trapped after ${visited.join(' > ')}`);
+}
+
+const DOM_ORDERS: readonly [string, (items: TabStop[]) => TabStop[]][] = [
+  ['React Flow order', items => items],
+  ['reversed order', items => [...items].reverse()],
+  ['interleaved order', items => [...items.filter((_, i) => i % 2 === 1), ...items.filter((_, i) => i % 2 === 0)]],
+];
+
+const chainFlow = flowOf(
+  [{ id: 'a', type: 'transform' }, { id: 'z', type: 'transform' }],
+  [['start', 'out', 'a'], ['a', 'out', 'z']],
+);
+const splicedFlow = insertNodeIntoFlow(chainFlow, { id: 'n', type: 'transform' }, { source: { nodeId: 'a', port: 'out', target: 'z' } }).flow;
+const keyboardFixtures = [...templates, { slug: 'spliced start > a > n > z', flow: splicedFlow }];
+
+describe('Wave 5A slice 2 canvas Tab order', () => {
+  it('builds the spliced flow start > a > n > z', () => {
+    expect(splicedFlow.edges).toEqual([
+      { from: 'start', port: 'out', to: 'a' },
+      { from: 'a', port: 'out', to: 'n' },
+      { from: 'n', port: 'out', to: 'z' },
+    ]);
+    const order = buildCanvasFocusOrder(geometryFor(splicedFlow, 'right').geometry.focusOrder, ['start', 'a', 'z', 'n']);
+    expect(order.filter(entry => entry.kind === 'step').map(entry => entry.id)).toEqual(['start', 'a', 'n', 'z']);
+  });
+
+  for (const editing of [true, false]) {
+    for (const [domLabel, shuffle] of DOM_ORDERS) {
+      it.each(keyboardFixtures.map(fixture => [fixture.slug, fixture.flow] as const))(
+        `enters at Start, walks the flow order and leaves with Tab and Shift+Tab in %s (${editing ? 'editing' : 'viewing'}, ${domLabel})`,
+        (_slug, flow) => {
+          const model = buildCanvasModel(flow, editing, resolveFlowDirection(flow), shuffle);
+          const expected = model.order.filter(model.exists).map(entryKey);
+          expect(expected[0]).toBe(`step:${flow.trigger.id}`);
+          expect(new Set(expected).size).toBe(expected.length);
+          const forward = simulateTabs(model, 'before', false);
+          expect(forward[0]).toBe(`step:${flow.trigger.id}`);
+          expect(forward).toEqual([...expected, ...model.chrome.map(stop => stop.key), 'after']);
+          const backward = simulateTabs(model, 'after', true);
+          expect(backward).toEqual([...model.chrome.map(stop => stop.key).reverse(), ...[...expected].reverse(), 'before']);
+          expect(backward[model.chrome.length]).toBe(expected[expected.length - 1]);
+          expect(backward[backward.length - 2]).toBe(`step:${flow.trigger.id}`);
+        },
+      );
+    }
+  }
+
+  it('walks the flow order in both directions after a direction switch', () => {
+    for (const { slug, flow } of keyboardFixtures) {
+      const model = buildCanvasModel(switchFlowDirection(flow, 'down'), true, 'down', items => items);
+      const expected = model.order.filter(model.exists).map(entryKey);
+      expect(simulateTabs(model, 'before', false).slice(0, expected.length), slug).toEqual(expected);
+      expect(simulateTabs(model, 'after', true).slice(model.chrome.length, model.chrome.length + expected.length), slug).toEqual([...expected].reverse());
+    }
+  });
+
+  it('never loops at either end of the flow order', () => {
+    const order = geometryFor(approvalFlow, 'right').geometry.focusOrder;
+    const present = () => true;
+    expect(resolveCanvasTab(order, order[order.length - 1]!, false, present)).toEqual({ kind: 'leave', backwards: false });
+    expect(resolveCanvasTab(order, order[0]!, true, present)).toEqual({ kind: 'leave', backwards: true });
+    expect(resolveCanvasTab(order, order[0]!, false, present)).toEqual({ kind: 'focus', entry: order[1] });
+    expect(resolveCanvasEntry(order, false, present)).toEqual({ kind: 'step', id: 'start' });
+    expect(resolveCanvasEntry(order, true, present)).toEqual(order[order.length - 1]);
+    expect(shouldRedirectCanvasEntry({ intent: null, targetIsItem: true, previousIsItem: false })).toBe(false);
+    expect(shouldRedirectCanvasEntry({ intent: 'forward', targetIsItem: true, previousIsItem: true })).toBe(false);
+    expect(shouldRedirectCanvasEntry({ intent: 'backward', targetIsItem: true, previousIsItem: false })).toBe(true);
+    expect(resolveLeaveTarget(true, { before: ['a', 'b'], after: ['c'] })).toBe('b');
+    expect(resolveLeaveTarget(false, { before: ['a'], after: ['c', 'd'] })).toBe('c');
+    expect(resolveLeaveTarget(false, { before: ['a'], after: [] })).toBeNull();
+  });
+
+  it('takes edges out of the Tab order and wires the canvas to the flow-order handlers', () => {
+    expect(canvasSource).toContain('edgesFocusable={false}');
+    expect(canvasSource).toContain('onFocus={handleCanvasFocus}');
+    expect(canvasSource).toContain('const move = resolveCanvasTab(focusOrder, current, event.shiftKey, entry => focusEntry(entry) !== null);');
+    expect(canvasSource).toContain('const outside = findLeaveTarget(event.currentTarget, move.backwards);');
+    expect(canvasSource).toContain("const entry = resolveCanvasEntry(focusOrderRef.current, intent === 'backward', candidate => focusEntry(candidate) !== null);");
+  });
+});
+
+describe('Wave 5A slice 2 direction toast revision', () => {
+  const switched = switchFlowDirection(approvalFlow, 'down');
+  const toast = { message: describeDirectionSwitch('down'), seq: 1, revision: flowRevisionKey(switched) };
+
+  it('stays only while the flow is the one it announced and the canvas is editable', () => {
+    expect(isDirectionToastCurrent(toast, switched, true)).toBe(true);
+    expect(isDirectionToastCurrent(toast, structuredClone(switched), true)).toBe(true);
+    expect(isDirectionToastCurrent(toast, { ...switched, pinData: { check_total: { ok: true } } }, true)).toBe(true);
+    expect(isDirectionToastCurrent(null, switched, true)).toBe(false);
+    expect(isDirectionToastCurrent(toast, switched, false)).toBe(false);
+    const moved = { ...switched, ui: { ...switched.ui, positions: { ...switched.ui!.positions, notify_team: { x: 999, y: 999 } } } };
+    expect(isDirectionToastCurrent(toast, moved, true)).toBe(false);
+    const edited = { ...switched, nodes: switched.nodes.map(node => (node.id === 'notify_team' ? { ...node, title: 'Tell the team' } : node)) };
+    expect(isDirectionToastCurrent(toast, edited, true)).toBe(false);
+    const undone = undoHistory(pushHistory(createHistory(approvalFlow), switched)).present;
+    expect(isDirectionToastCurrent(toast, undone, true)).toBe(false);
+  });
+
+  it('clears the toast when the flow or edit mode changes and guards Undo by revision and edit mode', () => {
+    expect(canvasSource).toContain('const toastCurrent = isDirectionToastCurrent(toast, flow, editable);');
+    expect(canvasSource).toMatch(/useEffect\(\(\) => \{\s*if \(toast && !toastCurrent\) setToast\(null\);\s*\}, \[toast, toastCurrent\]\);/);
+    expect(canvasSource).toContain('{toastCurrent && (');
+    expect(canvasSource).toContain('const current = isDirectionToastCurrent(toast, flowRef.current, editableRef.current);');
+    expect(canvasSource).toContain('if (current) onUndoRef.current?.();');
+    expect(canvasSource).toContain('revision: flowRevisionKey(switched)');
+  });
+});
+
+describe('Wave 5A slice 2 Escape from the step panel', () => {
+  const base = { defaultPrevented: false, isComposing: false, inInspector: true, isFormField: true, popupOpen: false };
+
+  it('closes from an inspector input, select or textarea unless a popup handled Escape', () => {
+    expect(shouldCloseFromInspectorField(base)).toBe(true);
+    expect(shouldCloseFromInspectorField({ ...base, defaultPrevented: true })).toBe(false);
+    expect(shouldCloseFromInspectorField({ ...base, popupOpen: true })).toBe(false);
+    expect(shouldCloseFromInspectorField({ ...base, isComposing: true })).toBe(false);
+    expect(shouldCloseFromInspectorField({ ...base, inInspector: false })).toBe(false);
+    expect(shouldCloseFromInspectorField({ ...base, isFormField: false })).toBe(false);
+  });
+
+  it('listens after the field handlers run and returns focus to the selected step', () => {
+    expect(canvasSource).toContain("document.addEventListener('keydown', onFieldKeyDown);");
+    expect(canvasSource).toContain('popupOpen: Boolean(target.closest(\'[aria-expanded="true"]\')),');
+    expect(canvasSource).toMatch(/if \(!close \|\| !id\) return;\s*event\.preventDefault\(\);\s*closeAndReturnFocus\(id\);/);
+  });
+});
+
+describe('Wave 5A slice 2 picker heading', () => {
+  const titled = flowOf(
+    [{ id: 'check_total', type: 'branch', title: 'Total is over 500' }, { id: 'ask_owner', type: 'approval', title: 'Ask the owner' }],
+    [['start', 'out', 'check_total'], ['check_total', 'true', 'ask_owner']],
+  );
+
+  it('names where the step goes in the heading', () => {
+    expect(buildInsertAfterLabel(titled, { nodeId: 'check_total', port: 'true' })).toBe('After Total is over 500, Yes');
+    expect(buildInsertAfterLabel(titled, { nodeId: 'ask_owner', port: 'rejected', ports: ['rejected', 'expired'] })).toBe('After Ask the owner, Declined or no answer');
+    expect(buildInsertAfterLabel(titled, { nodeId: 'start', port: 'out' })).toBe('After Started by hand');
+    expect(resolvePickerHeading({ searching: false, insertAfterLabel: 'After Total is over 500, Yes' })).toBe('After Total is over 500, Yes');
+    expect(resolvePickerHeading({ searching: false })).toBe('What happens next?');
+    expect(resolvePickerHeading({ searching: true, insertAfterLabel: 'After X' })).toBe('Search results');
+    expect(resolvePickerHeading({ searching: false, categoryTitle: 'Flow', insertAfterLabel: 'After X' })).toBe('Flow');
+    const html = renderToStaticMarkup(<NodePalette items={[]} onAdd={() => undefined} onClose={() => undefined} insertAfterLabel="After Total is over 500, Yes" />);
+    expect(html).toContain('<h2>After Total is over 500, Yes</h2>');
+    expect(workspaceSource).toContain('const pendingSourceLabel = pendingSource ? buildInsertAfterLabel(flow, pendingSource) : undefined;');
+  });
+});
+
+describe('Wave 5A slice 2 fallback lines', () => {
+  it('draws a fallback line in the active direction', () => {
+    const source = { x: 100, y: 50 };
+    const target = { x: 160, y: 300 };
+    expect(resolveEdgePoints({ line: undefined, source: 'a', target: 'b', sourcePoint: source, targetPoint: target, direction: 'down' })).toEqual(fallbackOrthogonalPoints(source, target, 'down'));
+    expect(fallbackOrthogonalPoints(source, target, 'down')[1]).toEqual({ x: 100, y: 175 });
+    expect(edgeSource).toContain("direction: data?.direction ?? 'right',");
+    expect(canvasSource).toMatch(/fromTitle: titles\.get\(edge\.source\) \?\? edge\.source,\s*direction,/);
+  });
+
+  it('routes a self-loop around its step instead of through it', () => {
+    for (const direction of DIRECTIONS) {
+      const step = { x: 400, y: 200 };
+      const source = direction === 'right' ? { x: step.x + STEP_SIZE, y: step.y + STEP_SIZE / 2 } : { x: step.x + STEP_SIZE / 2, y: step.y + STEP_SIZE };
+      const target = direction === 'right' ? { x: step.x, y: step.y + STEP_SIZE / 2 } : { x: step.x + STEP_SIZE / 2, y: step.y };
+      const points = resolveEdgePoints({ line: undefined, source: 'loop', target: 'loop', sourcePoint: source, targetPoint: target, direction });
+      expect(points).toEqual(selfLoopPoints(source, target, direction));
+      expect(points[0]).toEqual(source);
+      expect(points[points.length - 1]).toEqual(target);
+      for (let k = 1; k < points.length; k++) {
+        expect(points[k - 1]!.x === points[k]!.x || points[k - 1]!.y === points[k]!.y).toBe(true);
+        for (const rect of stepObstacles(step, direction)) expect(segmentHitsRect(points[k - 1]!, points[k]!, rect), `${direction} ${k}`).toBe(false);
+      }
     }
   });
 });

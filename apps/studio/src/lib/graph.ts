@@ -4,6 +4,7 @@ import {
   descendantsOf,
   DIRECTION_METRICS,
   getOutputPortsForNode,
+  hasSavedPositions,
   indexFlow,
   layoutFlow,
   listStepExits,
@@ -100,6 +101,12 @@ export function withFlowDirection(flow: StudioFlow, direction: FlowDirection): S
   return { ...flow, ui: { ...(flow.ui ?? {}), direction } };
 }
 
+export function stampNewFlowDirection(flow: StudioFlow, preferred: FlowDirection = readPreferredFlowDirection()): StudioFlow {
+  const stored = flow.ui?.direction;
+  if (stored === 'right' || stored === 'down' || hasSavedPositions(flow)) return flow;
+  return { ...flow, ui: { ...(flow.ui ?? {}), direction: preferred } };
+}
+
 const FORBIDDEN_UI_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 const isPlainUiRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -172,7 +179,7 @@ export function flowToReactFlow(flow: StudioFlow, options: LayoutOptions = {}): 
   const edges: StudioGraphEdge[] = flow.edges.map((edge, index) => ({ id: `edge:${index}:${edge.from}:${edge.port}:${edge.to}`, type: 'flow', source: edge.from, sourceHandle: edge.port, target: edge.to, data: { definition: structuredClone(edge) } }));
   return { nodes, edges };
 }
-export function applyAutoLayoutToFlow(flow: StudioFlow, direction: FlowDirection = resolveFlowDirection(flow, readPreferredFlowDirection())): StudioFlow {
+export function applyAutoLayoutToFlow(flow: StudioFlow, direction: FlowDirection = resolveFlowDirection(flow)): StudioFlow {
   const positions = computeAutoLayout(flow, { forceLayout: true, direction });
   return withFlowDirection({ ...structuredClone(flow), ui: { ...(flow.ui ? structuredClone(flow.ui) : {}), positions } }, direction);
 }
@@ -250,6 +257,7 @@ export function listOpenOutputPorts(flow: StudioFlow, nodeId: string, ports: rea
 }
 
 const MAX_LAYOUT_COORDINATE = 1_000_000;
+const SNAP = 8;
 const MAX_COLLISION_STEPS = 64;
 const MAX_COLLISION_COLUMNS = 16;
 
@@ -337,6 +345,42 @@ function findClearSpot(positions: GraphPositions, start: { x: number; y: number 
   return { x: clampLayoutCoordinate(start.x), y: clampLayoutCoordinate(start.y) };
 }
 
+function collidesWith(position: { x: number; y: number }, others: readonly { x: number; y: number }[], direction: FlowDirection): boolean {
+  const mine = stepObstacles(position, direction);
+  return others.some(other => stepObstacles(other, direction).some(rect => mine.some(own => rectsOverlap(own, rect, 16))));
+}
+
+const MAX_SPLICE_PUSH = 4096;
+
+function spliceBetween(flow: StudioFlow, positions: GraphPositions, fromId: string, targetId: string, newId: string, direction: FlowDirection): GraphPositions {
+  const index = indexFlow(flow);
+  const origin = positions[fromId]!;
+  const target = positions[targetId]!;
+  const earliest = stepAlong(direction, origin) + STEP_SIZE + stepGapAfter(index.byId.get(fromId)!, index, direction);
+  const room = STEP_SIZE + stepGapAfter(index.byId.get(newId)!, index, direction);
+  const slack = stepAlong(direction, target) - (earliest + room);
+  const shift = Math.max(0, -slack);
+  const alongNew = earliest + Math.max(0, Math.floor(slack / 2));
+  const upstream = ancestorsOf(flow, newId);
+  const moving = [...descendantsOf(flow, targetId)].filter(id => !upstream.has(id) && positions[id]);
+  const movingSet = new Set(moving);
+  const fixed = Object.entries(positions).filter(([id]) => id !== newId && !movingSet.has(id)).map(([, position]) => position);
+  const pushed = (extra: number) => Object.fromEntries(moving.map(id => {
+    const moved = pointAt(direction, stepAlong(direction, positions[id]!) + extra, stepCross(direction, positions[id]!));
+    return [id, { x: clampLayoutCoordinate(moved.x), y: clampLayoutCoordinate(moved.y) }];
+  }));
+  let extra = shift;
+  let moved = pushed(extra);
+  while (extra > 0 && extra < shift + MAX_SPLICE_PUSH && Object.values(moved).some(position => collidesWith(position, fixed, direction))) {
+    extra += SNAP;
+    moved = pushed(extra);
+  }
+  const result: GraphPositions = Object.assign(Object.create(null), positions, moved);
+  const desired = pointAt(direction, alongNew, stepCross(direction, target));
+  result[newId] = findClearSpot(result, { x: clampLayoutCoordinate(desired.x), y: clampLayoutCoordinate(desired.y) }, direction, newId);
+  return result;
+}
+
 function placeAfter(flow: StudioFlow, positions: GraphPositions, fromId: string, port: string, newId: string, direction: FlowDirection): { x: number; y: number } {
   const origin = positions[fromId]!;
   const index = indexFlow(flow);
@@ -360,7 +404,7 @@ export function insertNodeIntoFlow(
       source.target === undefined &&
       isValidPortConnection({ source: source.nodeId, sourceHandle: source.port, target: node.id, targetHandle: null }, withNode));
   if (!connected && !options.position) return { flow: withNode, connected: false };
-  const direction = options.direction ?? resolveFlowDirection(flow, readPreferredFlowDirection());
+  const direction = options.direction ?? resolveFlowDirection(flow);
   const edges = splicedEdges ?? (connected && source ? [...flow.edges, { from: source.nodeId, port: source.port, to: node.id }] : flow.edges);
   const next: StudioFlow = { ...withNode, edges };
   let positions: GraphPositions;
@@ -374,14 +418,7 @@ export function insertNodeIntoFlow(
     const target = splicedEdges && source?.target ? positions[source.target] : undefined;
     const origin = source ? positions[source.nodeId] : undefined;
     if (source && target && origin && stepAlong(direction, target) > stepAlong(direction, origin)) {
-      positions[node.id] = { ...target };
-      const room = STEP_SIZE + stepGapAfter(node, indexFlow(next), direction);
-      const upstream = ancestorsOf(next, node.id);
-      for (const id of descendantsOf(next, source.target!)) {
-        if (upstream.has(id) || !positions[id]) continue;
-        const moved = pointAt(direction, stepAlong(direction, positions[id]!) + room, stepCross(direction, positions[id]!));
-        positions[id] = { x: clampLayoutCoordinate(moved.x), y: clampLayoutCoordinate(moved.y) };
-      }
+      positions = spliceBetween(next, positions, source.nodeId, source.target!, node.id, direction);
     } else if (source && origin) {
       positions[node.id] = placeAfter(next, positions, source.nodeId, source.port, node.id, direction);
     }

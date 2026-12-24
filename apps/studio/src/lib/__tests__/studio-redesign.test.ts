@@ -2719,7 +2719,8 @@ describe('Codex round 11 regressions', () => {
     expect(resolveDeleteKeyCode({ editable: true, interactiveDelete: true, canvasFocused: true })).toEqual(['Backspace', 'Delete']);
     expect(resolveDeleteKeyCode({ editable: true, interactiveDelete: true, canvasFocused: false })).toBeNull();
     const source = read('../../components/FlowCanvas.tsx');
-    expect(source).toContain('onFocus={event => setCanvasFocused(isCanvasDeleteTarget(event.target, event.currentTarget))}');
+    expect(source).toContain('onFocus={handleCanvasFocus}');
+    expect(source).toContain('setCanvasFocused(isCanvasDeleteTarget(event.target, canvas));');
     expect(source).toContain('onBlur={event => setCanvasFocused(isCanvasDeleteTarget(event.relatedTarget as Element | null, event.currentTarget))}');
     expect(source).toContain(`const NON_CANVAS_KEY_TARGET = '.nokey, .react-flow__controls, input, textarea, select, [contenteditable="true"], [contenteditable=""]';`);
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');

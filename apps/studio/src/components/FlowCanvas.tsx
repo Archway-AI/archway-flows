@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FocusEvent as ReactFocusEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from 'react';
 import {
   addEdge,
   ControlButton,
@@ -18,8 +18,18 @@ import {
 } from '@xyflow/react';
 import { ArrowDown, ArrowRight } from 'lucide-react';
 import {
+  buildCanvasFocusOrder,
+  flowRevisionKey,
+  isDirectionToastCurrent,
+  resolveCanvasEntry,
+  resolveCanvasTab,
+  resolveLeaveTarget,
+  shouldRedirectCanvasEntry,
+  type DirectionToast,
+  type TabIntent,
+} from '../lib/canvas-focus';
+import {
   computeFlowGeometry,
-  readPreferredFlowDirection,
   resolveFlowDirection,
   SNAP_GRID,
   writePreferredFlowDirection,
@@ -136,6 +146,43 @@ export function resolveSelectionSync(selectedNodeIds: readonly string[], current
   if (selectedNodeIds.length === 1) return selectedNodeIds[0] === currentSelectedId ? null : selectedNodeIds[0]!;
   if (selectedNodeIds.length === 0) return currentSelectedId === '' ? null : '';
   return null;
+}
+
+const TABBABLE_SELECTOR = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]';
+const FORM_FIELD_SELECTOR = 'input, textarea, select, [contenteditable="true"], [contenteditable=""]';
+
+export function isCanvasFlowItem(element: Element | null | undefined, canvas: Pick<Element, 'contains'> | null | undefined): boolean {
+  if (!element || !canvas || !canvas.contains(element)) return false;
+  return element.classList.contains('react-flow__node') || (element.getAttribute('data-focus-key') ?? '').startsWith('plus:');
+}
+
+function listTabStops(): HTMLElement[] {
+  return [...document.querySelectorAll<HTMLElement>(TABBABLE_SELECTOR)].filter(
+    element => element.tabIndex >= 0 && !element.closest('[inert], [hidden]') && element.getClientRects().length > 0,
+  );
+}
+
+function findLeaveTarget(canvas: HTMLElement, backwards: boolean): HTMLElement | null {
+  const surface = canvas.querySelector<HTMLElement>('.react-flow__renderer') ?? canvas;
+  const before: HTMLElement[] = [];
+  const after: HTMLElement[] = [];
+  for (const element of listTabStops()) {
+    if (isCanvasFlowItem(element, canvas) || surface.contains(element)) continue;
+    const position = surface.compareDocumentPosition(element);
+    if (position & Node.DOCUMENT_POSITION_PRECEDING) before.push(element);
+    else if (position & Node.DOCUMENT_POSITION_FOLLOWING) after.push(element);
+  }
+  return resolveLeaveTarget(backwards, { before, after });
+}
+
+export function shouldCloseFromInspectorField(input: {
+  defaultPrevented: boolean;
+  isComposing: boolean;
+  inInspector: boolean;
+  isFormField: boolean;
+  popupOpen: boolean;
+}): boolean {
+  return input.inInspector && input.isFormField && !input.defaultPrevented && !input.isComposing && !input.popupOpen;
 }
 
 const NON_CANVAS_KEY_TARGET = '.nokey, .react-flow__controls, input, textarea, select, [contenteditable="true"], [contenteditable=""]';
@@ -304,11 +351,17 @@ function CanvasInner({
   const onUndoRef = useRef(onUndo);
   onUndoRef.current = onUndo;
   const canAddNext = editable && Boolean(onAddNext);
-  const [preferredDirection, setPreferredDirection] = useState<FlowDirection | undefined>(undefined);
-  useEffect(() => setPreferredDirection(readPreferredFlowDirection()), []);
-  const direction = resolveFlowDirection(flow, preferredDirection);
-  const [toast, setToast] = useState<{ message: string; seq: number } | null>(null);
+  const direction = resolveFlowDirection(flow);
+  const [toast, setToast] = useState<DirectionToast | null>(null);
   const [refitSeq, setRefitSeq] = useState(0);
+  const flowRef = useRef(flow);
+  flowRef.current = flow;
+  const editableRef = useRef(editable);
+  editableRef.current = editable;
+  const toastCurrent = isDirectionToastCurrent(toast, flow, editable);
+  useEffect(() => {
+    if (toast && !toastCurrent) setToast(null);
+  }, [toast, toastCurrent]);
   useEffect(() => {
     if (!toast) return;
     const timer = window.setTimeout(() => setToast(current => (current?.seq === toast.seq ? null : current)), TOAST_DURATION_MS);
@@ -445,18 +498,20 @@ function CanvasInner({
         ...(match ? { line: match.line, primary: match.primary } : {}),
         editing: canAddNext,
         fromTitle: titles.get(edge.source) ?? edge.source,
+        direction,
         ...(canAddNext ? { onInsert: insertOnLine } : {}),
       };
       return { ...edge, type: 'flow' as const, data };
     });
-  }, [edges, geometry, canAddNext, titles, insertOnLine]);
+  }, [edges, geometry, canAddNext, titles, insertOnLine, direction]);
 
   const switchDirection = useCallback(
     (next: FlowDirection) => {
       if (!editable || next === direction) return;
       writePreferredFlowDirection(next);
-      onChange(switchFlowDirection(flow, next));
-      setToast({ message: describeDirectionSwitch(next), seq: Date.now() });
+      const switched = switchFlowDirection(flow, next);
+      onChange(switched);
+      setToast({ message: describeDirectionSwitch(next), seq: Date.now(), revision: flowRevisionKey(switched) });
       setRefitSeq(seq => seq + 1);
     },
     [editable, direction, flow, onChange],
@@ -471,18 +526,58 @@ function CanvasInner({
       : root.querySelector<HTMLElement>(`[data-focus-key="plus:${escaped}"]`);
   }, []);
 
+  const stepIdsInOrder = useMemo(() => nodes.map(node => node.id), [nodes]);
+  const focusOrder = useMemo(() => buildCanvasFocusOrder(geometry.focusOrder, stepIdsInOrder), [geometry.focusOrder, stepIdsInOrder]);
+  const focusOrderRef = useRef(focusOrder);
+  focusOrderRef.current = focusOrder;
+  const tabIntentRef = useRef<TabIntent>(null);
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      tabIntentRef.current = event.key === 'Tab' ? (event.shiftKey ? 'backward' : 'forward') : null;
+    }
+    function onPointerDown() {
+      tabIntentRef.current = null;
+    }
+    document.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+    };
+  }, []);
+
+  function handleCanvasFocus(event: ReactFocusEvent<HTMLDivElement>) {
+    const canvas = event.currentTarget;
+    setCanvasFocused(isCanvasDeleteTarget(event.target, canvas));
+    const intent = tabIntentRef.current;
+    tabIntentRef.current = null;
+    const redirect = shouldRedirectCanvasEntry({
+      intent,
+      targetIsItem: isCanvasFlowItem(event.target, canvas),
+      previousIsItem: isCanvasFlowItem(event.relatedTarget as Element | null, canvas),
+    });
+    if (!redirect) return;
+    const entry = resolveCanvasEntry(focusOrderRef.current, intent === 'backward', candidate => focusEntry(candidate) !== null);
+    const element = entry ? focusEntry(entry) : null;
+    if (element && element !== event.target) element.focus();
+  }
+
   function handleCanvasKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
     const target = event.target as HTMLElement;
     const nodeId = target.classList.contains('react-flow__node') ? target.getAttribute('data-id') : null;
     const plusKey = target.getAttribute('data-focus-key');
     if (event.key === 'Tab' && (nodeId || plusKey?.startsWith('plus:'))) {
+      event.preventDefault();
+      tabIntentRef.current = null;
       const current: FocusEntry = nodeId ? { kind: 'step', id: nodeId } : { kind: 'plus', id: plusKey!.slice('plus:'.length) };
-      const next = nextFocusEntry(geometry.focusOrder, current, event.shiftKey, entry => focusEntry(entry) !== null);
-      const element = next ? focusEntry(next) : null;
-      if (element) {
-        event.preventDefault();
-        element.focus();
+      const move = resolveCanvasTab(focusOrder, current, event.shiftKey, entry => focusEntry(entry) !== null);
+      if (move.kind === 'focus') {
+        focusEntry(move.entry)?.focus();
+        return;
       }
+      const outside = findLeaveTarget(event.currentTarget, move.backwards);
+      if (outside) outside.focus();
+      else target.blur();
       return;
     }
     if (event.key === 'Enter' && nodeId && !nodeId.startsWith('__note__:')) {
@@ -494,10 +589,14 @@ function CanvasInner({
   focusEntryRef.current = focusEntry;
   useEffect(() => {
     if (!selectedNodeId) return;
+    function closeAndReturnFocus(id: string) {
+      dispatchSelect('');
+      window.requestAnimationFrame(() => focusEntryRef.current({ kind: 'step', id })?.focus());
+    }
     function onKeyDown(event: KeyboardEvent) {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
       const target = event.target as HTMLElement | null;
-      if (!target || target.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""], [role="dialog"], .studio-picker')) return;
+      if (!target || target.closest(`${FORM_FIELD_SELECTOR}, [role="dialog"], .studio-picker`)) return;
       const inCanvas = canvasRef.current?.contains(target) ?? false;
       const inPanel = Boolean(target.closest('.studio-inspector'));
       if (!inCanvas && !inPanel && target !== document.body) return;
@@ -509,11 +608,30 @@ function CanvasInner({
         dispatchSelect('');
         return;
       }
-      dispatchSelect('');
-      window.requestAnimationFrame(() => focusEntryRef.current({ kind: 'step', id })?.focus());
+      closeAndReturnFocus(id);
+    }
+    function onFieldKeyDown(event: KeyboardEvent) {
+      if (event.key !== 'Escape') return;
+      const target = event.target as HTMLElement | null;
+      if (!target || target.closest('[role="dialog"], .studio-picker')) return;
+      const close = shouldCloseFromInspectorField({
+        defaultPrevented: event.defaultPrevented,
+        isComposing: event.isComposing,
+        inInspector: Boolean(target.closest('.studio-inspector')),
+        isFormField: Boolean(target.closest(FORM_FIELD_SELECTOR)),
+        popupOpen: Boolean(target.closest('[aria-expanded="true"]')),
+      });
+      const id = selectedRef.current;
+      if (!close || !id) return;
+      event.preventDefault();
+      closeAndReturnFocus(id);
     }
     document.addEventListener('keydown', onKeyDown, true);
-    return () => document.removeEventListener('keydown', onKeyDown, true);
+    document.addEventListener('keydown', onFieldKeyDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('keydown', onFieldKeyDown);
+    };
   }, [selectedNodeId, dispatchSelect]);
 
   useEffect(() => {
@@ -549,7 +667,7 @@ function CanvasInner({
       className="studio-canvas"
       data-direction={direction}
       onKeyDown={handleCanvasKeyDown}
-      onFocus={event => setCanvasFocused(isCanvasDeleteTarget(event.target, event.currentTarget))}
+      onFocus={handleCanvasFocus}
       onBlur={event => setCanvasFocused(isCanvasDeleteTarget(event.relatedTarget as Element | null, event.currentTarget))}
       data-ds-theme={frame ? undefined : 'archway'}
       data-ds-mode={frame ? undefined : colorMode}
@@ -574,6 +692,7 @@ function CanvasInner({
         onEdgesChange={onEdgesChange}
         nodesDraggable={editable}
         nodesConnectable={editable}
+        edgesFocusable={false}
         elementsSelectable
         onConnect={handleConnect}
         isValidConnection={connection => isValidPortConnection(connection as Connection, flow)}
@@ -637,7 +756,7 @@ function CanvasInner({
             }, toFlowPoint: screenToFlowPosition } : {})}
           />
         </ViewportPortal>
-        {toast && (
+        {toastCurrent && (
           <Panel position="top-center" className="studio-canvas-toast nokey" role="status" aria-live="polite">
             <span>{toast.message}</span>
             {onUndo && (
@@ -645,8 +764,9 @@ function CanvasInner({
                 type="button"
                 className="studio-canvas-toast-action"
                 onClick={() => {
+                  const current = isDirectionToastCurrent(toast, flowRef.current, editableRef.current);
                   setToast(null);
-                  onUndoRef.current?.();
+                  if (current) onUndoRef.current?.();
                 }}
               >
                 Undo

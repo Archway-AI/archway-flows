@@ -4,17 +4,22 @@ import { BaseEdge, EdgeLabelRenderer, useViewportStore, type Edge, type EdgeProp
 import { AlertCircle, Plus } from 'lucide-react';
 import { useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
 import {
+  AROUND_CLEARANCE,
   buildRoundedPath,
+  DIRECTION_METRICS,
+  joinExitLabels,
   LABEL_HEIGHT,
   PLUS_HIT_SIZE,
+  STEP_HALF,
   type FlowDirection,
   type FlowLine,
   type FlowPoint,
 } from '../lib/edge-layout';
-import type { StudioEdge } from '../lib/types';
-import { isCanvasKey } from './FlowNodeCard';
+import type { StudioEdge, StudioFlow } from '../lib/types';
+import { describeFlowStep, isCanvasKey } from './FlowNodeCard';
 
 export const PLUS_MIN_ZOOM = 0.6;
+export const SUPPRESS_CLICK_MS = 50;
 
 export interface FlowEdgeData extends Record<string, unknown> {
   definition?: StudioEdge;
@@ -22,6 +27,7 @@ export interface FlowEdgeData extends Record<string, unknown> {
   primary?: boolean;
   editing?: boolean;
   fromTitle?: string;
+  direction?: FlowDirection;
   onInsert?: (line: FlowLine) => void;
 }
 
@@ -29,6 +35,15 @@ export type FlowEdgeType = Edge<FlowEdgeData, 'flow'>;
 
 export function buildPlusAriaLabel(fromTitle: string, label: string): string {
   return label ? `Add a step after ${fromTitle}, ${label}` : `Add a step after ${fromTitle}`;
+}
+
+export function buildInsertAfterLabel(flow: StudioFlow, source: { nodeId: string; port: string; ports?: readonly string[] }): string {
+  const isTrigger = source.nodeId === flow.trigger.id;
+  const node = isTrigger ? flow.trigger : flow.nodes.find(entry => entry.id === source.nodeId);
+  if (!node) return `After ${source.nodeId}`;
+  const title = describeFlowStep(isTrigger ? 'trigger' : 'node', node, !flow.edges.some(edge => edge.from === node.id)).title;
+  const label = joinExitLabels(node, source.ports?.length ? source.ports : [source.port]);
+  return label ? `After ${title}, ${label}` : `After ${title}`;
 }
 
 export function fallbackOrthogonalPoints(source: FlowPoint, target: FlowPoint, direction: FlowDirection): FlowPoint[] {
@@ -40,6 +55,16 @@ export function fallbackOrthogonalPoints(source: FlowPoint, target: FlowPoint, d
   if (source.y === target.y) return [source, target];
   const mid = source.x + (target.x - source.x) / 2;
   return [source, { x: mid, y: source.y }, { x: mid, y: target.y }, target];
+}
+
+export function selfLoopPoints(source: FlowPoint, target: FlowPoint, direction: FlowDirection): FlowPoint[] {
+  const { split } = DIRECTION_METRICS[direction];
+  if (direction === 'down') {
+    const side = Math.min(source.x, target.x) - STEP_HALF - AROUND_CLEARANCE;
+    return [source, { x: source.x, y: source.y + split }, { x: side, y: source.y + split }, { x: side, y: target.y - split }, { x: target.x, y: target.y - split }, target];
+  }
+  const side = Math.min(source.y, target.y) - STEP_HALF - AROUND_CLEARANCE;
+  return [source, { x: source.x + split, y: source.y }, { x: source.x + split, y: side }, { x: target.x - split, y: side }, { x: target.x - split, y: target.y }, target];
 }
 
 function placeAt(point: FlowPoint): { transform: string } {
@@ -110,10 +135,30 @@ export function EdgePlusButton({
   );
 }
 
-export function FlowEdge({ id, data, sourceX, sourceY, targetX, targetY, className }: EdgeProps<FlowEdgeType> & { className?: string }) {
+export function resolveEdgePoints(input: {
+  line: FlowLine | undefined;
+  source: string;
+  target: string;
+  sourcePoint: FlowPoint;
+  targetPoint: FlowPoint;
+  direction: FlowDirection;
+}): readonly FlowPoint[] {
+  if (input.line?.points.length) return input.line.points;
+  if (input.source === input.target) return selfLoopPoints(input.sourcePoint, input.targetPoint, input.direction);
+  return fallbackOrthogonalPoints(input.sourcePoint, input.targetPoint, input.direction);
+}
+
+export function FlowEdge({ id, data, source, target, sourceX, sourceY, targetX, targetY, className }: EdgeProps<FlowEdgeType> & { className?: string }) {
   const zoomVisible = useViewportStore(state => state.transform[2] >= PLUS_MIN_ZOOM);
   const line = data?.line;
-  const points = line?.points.length ? line.points : fallbackOrthogonalPoints({ x: sourceX, y: sourceY }, { x: targetX, y: targetY }, 'right');
+  const points = resolveEdgePoints({
+    line,
+    source,
+    target,
+    sourcePoint: { x: sourceX, y: sourceY },
+    targetPoint: { x: targetX, y: targetY },
+    direction: data?.direction ?? 'right',
+  });
   const path = buildRoundedPath(points);
   const primary = data?.primary !== false;
   const showPlus = Boolean(primary && line?.plusAt && data?.editing && zoomVisible && data?.onInsert);
@@ -160,9 +205,16 @@ export function OpenExitsView({
 }: OpenExitsProps & { zoomVisible: boolean }) {
   const [drag, setDrag] = useState<{ line: FlowLine; to: FlowPoint } | null>(null);
   const dragStart = useRef<{ x: number; y: number; moved: boolean; line: FlowLine } | null>(null);
-  const suppressClick = useRef(false);
-  const visible = lines.filter(line => line.open && (editing || line.label));
+  const suppressedLine = useRef<string | null>(null);
+  const visible = lines.filter(line => line.open);
   if (!visible.length) return null;
+
+  function suppressNextClick(lineId: string) {
+    suppressedLine.current = lineId;
+    window.setTimeout(() => {
+      if (suppressedLine.current === lineId) suppressedLine.current = null;
+    }, SUPPRESS_CLICK_MS);
+  }
 
   function handlePointerDown(line: FlowLine, event: PointerEvent<HTMLButtonElement>) {
     if (!onConnect || !toFlowPoint || event.button !== 0) return;
@@ -176,22 +228,29 @@ export function OpenExitsView({
       start.moved = true;
       setDrag({ line: start.line, to: toFlowPoint({ x: moveEvent.clientX, y: moveEvent.clientY }) });
     };
-    const up = (upEvent: globalThis.PointerEvent) => {
+    const finish = () => {
       target.removeEventListener('pointermove', move);
       target.removeEventListener('pointerup', up);
-      target.removeEventListener('pointercancel', up);
+      target.removeEventListener('pointercancel', cancel);
       const start = dragStart.current;
       dragStart.current = null;
       setDrag(null);
+      return start;
+    };
+    const up = (upEvent: globalThis.PointerEvent) => {
+      const start = finish();
       if (!start?.moved) return;
-      suppressClick.current = true;
+      suppressNextClick(start.line.id);
       const hit = document.elementFromPoint(upEvent.clientX, upEvent.clientY)?.closest('.react-flow__node');
       const targetId = hit?.getAttribute('data-id');
       if (targetId) onConnect(start.line, targetId);
     };
+    const cancel = () => {
+      finish();
+    };
     target.addEventListener('pointermove', move);
     target.addEventListener('pointerup', up);
-    target.addEventListener('pointercancel', up);
+    target.addEventListener('pointercancel', cancel);
   }
 
   return (
@@ -212,8 +271,8 @@ export function OpenExitsView({
                 line={line}
                 fromTitle={fromTitle}
                 onClick={() => {
-                  if (suppressClick.current) {
-                    suppressClick.current = false;
+                  if (suppressedLine.current === line.id) {
+                    suppressedLine.current = null;
                     return;
                   }
                   onInsert(line);

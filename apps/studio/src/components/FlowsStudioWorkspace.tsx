@@ -115,6 +115,7 @@ import {
 } from './FlowsAppFrame';
 import { GitOpsPanel } from './GitOpsPanel';
 import { FlowCanvas, useHostColorMode } from './FlowCanvas';
+import { buildInsertAfterLabel } from './FlowEdge';
 import { ImportFlowModal } from './ImportFlowModal';
 import { NodeInspector } from './NodeInspector';
 import { NodePalette } from './NodePalette';
@@ -1372,9 +1373,7 @@ export function FlowsStudioWorkspace({
     () => resolveSelectedStep(dryRun?.steps ?? [], selectedNodeId, selectedDryRunStepIndex),
     [dryRun, selectedNodeId, selectedDryRunStepIndex],
   );
-  const pendingSourceLabel = pendingSource
-    ? `After ${pendingSource.nodeId}${pendingSource.port === 'out' ? '' : ` · ${pendingSource.port}`}`
-    : undefined;
+  const pendingSourceLabel = pendingSource ? buildInsertAfterLabel(flow, pendingSource) : undefined;
 
   const frameHeaderOverride = useMemo<FlowsPageHeaderOverride | null>(() => {
     if (!frame) return null;
@@ -1853,7 +1852,7 @@ export function FlowsStudioWorkspace({
                 onAdd={item => addPaletteItem(item)}
                 onClose={closePicker}
                 focusToken={pickerFocusToken}
-                contextLabel={pendingSourceLabel}
+                {...(pendingSourceLabel ? { insertAfterLabel: pendingSourceLabel } : {})}
                 excludeTriggers={pendingSource !== null}
               />
             )}

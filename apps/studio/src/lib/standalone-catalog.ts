@@ -1,6 +1,7 @@
 import { canonicalizeJson, scanRawSecrets, sha256Hex, simulateFlowDryRun, simulateSingleStep, validateFlowDefinition } from '@archwayai/flows-config';
 import { BUILTIN_ESTATE_MANIFESTS, TOP25_STARTER_TEMPLATES, generateSchemaLockedFlowDraft, listFlowTemplates, type ExtensionManifest, type FlowTemplateDescriptor } from '@archwayai/flows-extensions';
 import { ensureBrowserBuffer } from './browser-shims/ensure-buffer';
+import { stampNewFlowDirection } from './graph';
 import type { StudioCopilotDraftRequest, StudioCopilotDraftResponse, StudioDataSource, StudioFlow, StudioFlowVersion, StudioRun, StudioRunStep } from './types';
 import { buildStudioToolSchemas } from './validation';
 
@@ -77,7 +78,7 @@ export function createStandaloneDataSource(): StudioDataSource {
       if (flows.has(flow.slug)) {
         throw Object.assign(new Error(`Flow slug "${flow.slug}" already exists.`), { status: 409 });
       }
-      return save(flow);
+      return save(stampNewFlowDirection(flow));
     },
     async saveDraft(flow) { return save(flow); },
     async listVersions(slug) { get(slug); return structuredClone(versions.get(slug) ?? []); },

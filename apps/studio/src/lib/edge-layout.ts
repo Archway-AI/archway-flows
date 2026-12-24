@@ -48,16 +48,13 @@ export function normalizeFlowDirection(value: unknown): FlowDirection {
   return value === 'down' ? 'down' : 'right';
 }
 
-function hasSavedPositions(flow: StudioFlow): boolean {
+export function hasSavedPositions(flow: StudioFlow): boolean {
   const positions = flow.ui?.positions;
   return Boolean(positions && typeof positions === 'object' && !Array.isArray(positions) && Object.keys(positions).length > 0);
 }
 
-export function resolveFlowDirection(flow: StudioFlow, preferred?: FlowDirection): FlowDirection {
-  const stored = flow.ui?.direction;
-  if (stored === 'right' || stored === 'down') return stored;
-  if (preferred && !hasSavedPositions(flow)) return preferred;
-  return DEFAULT_FLOW_DIRECTION;
+export function resolveFlowDirection(flow: StudioFlow): FlowDirection {
+  return normalizeFlowDirection(flow.ui?.direction);
 }
 
 export function readPreferredFlowDirection(): FlowDirection {
@@ -449,6 +446,8 @@ function assignLanes(index: FlowIndex): Map<string, number> {
   return lane;
 }
 
+const LAYOUT_PASSES = 6;
+
 export function layoutFlow(flow: StudioFlow, direction: FlowDirection): Record<string, FlowPoint> {
   const index = indexFlow(flow);
   const lanes = assignLanes(index);
@@ -459,15 +458,37 @@ export function layoutFlow(flow: StudioFlow, direction: FlowDirection): Record<s
     const members = index.all.filter(node => index.layers.get(node.id) === l);
     gaps[l] = Math.max(metrics.plainGap, ...members.map(node => stepGapAfter(node, index, direction)));
   }
-  const at: number[] = [0];
-  for (let l = 1; l <= maxLayer; l++) at[l] = at[l - 1]! + STEP_SIZE + gaps[l - 1]!;
-  const positions: Record<string, FlowPoint> = Object.create(null);
-  for (const node of index.all) {
-    const a = at[index.layers.get(node.id) ?? 0]!;
-    const c = (lanes.get(node.id) ?? 0) * metrics.lane;
-    positions[node.id] = direction === 'right' ? { x: a, y: c } : { x: c, y: a };
+  const place = () => {
+    const at: number[] = [0];
+    for (let l = 1; l <= maxLayer; l++) at[l] = at[l - 1]! + STEP_SIZE + gaps[l - 1]!;
+    const positions: Record<string, FlowPoint> = Object.create(null);
+    for (const node of index.all) {
+      const a = at[index.layers.get(node.id) ?? 0]!;
+      const c = (lanes.get(node.id) ?? 0) * metrics.lane;
+      positions[node.id] = direction === 'right' ? { x: a, y: c } : { x: c, y: a };
+    }
+    return positions;
+  };
+  let best = place();
+  let bestBlocked = blockedLabelLayers(flow, index, best, direction);
+  for (let pass = 0; pass < LAYOUT_PASSES && bestBlocked.size; pass++) {
+    for (const layer of bestBlocked) gaps[layer] = gaps[layer]! + metrics.split;
+    const positions = place();
+    const blocked = blockedLabelLayers(flow, index, positions, direction);
+    if (blocked.size < bestBlocked.size) {
+      best = positions;
+      bestBlocked = blocked;
+    }
   }
-  return positions;
+  return best;
+}
+
+function blockedLabelLayers(flow: StudioFlow, index: FlowIndex, positions: Record<string, FlowPoint>, direction: FlowDirection): Set<number> {
+  const layers = new Set<number>();
+  for (const line of computeFlowGeometry(flow, positions, direction).lines) {
+    if (line.labelBlocked) layers.add(index.layers.get(line.from) ?? 0);
+  }
+  return layers;
 }
 
 export interface FlowLine {
@@ -482,6 +503,7 @@ export interface FlowLine {
   readonly labelWidth: number;
   labelAt?: FlowPoint;
   labelShared?: boolean;
+  labelBlocked?: boolean;
   plusAt?: FlowPoint;
   endAt?: FlowPoint;
 }
@@ -542,10 +564,16 @@ function routeConnected(
   candidates.push(after, before);
   if (ahead && !candidates.includes(side)) candidates.push(side);
   if (to.c === from.c && to.a > s0 && !candidates.includes(straight)) candidates.push(straight);
+  const lower = to.c > from.c ? from : to;
+  const upper = to.c > from.c ? to : from;
+  const gapStart = lower.c + lower.reachAfter;
+  const gapEnd = upper.c - upper.reachBefore;
+  if (gapEnd - gapStart >= 2 * AROUND_CLEARANCE) candidates.push(around((gapStart + gapEnd) / 2));
+  const exitZone = segmentRect(P(to.a + STEP_SIZE, to.c - 2), P(to.a + STEP_SIZE + split + PLUS_SIZE, to.c + 2));
   let best = candidates[0]!;
   let bestHits = Number.POSITIVE_INFINITY;
   for (const candidate of candidates) {
-    const hits = countCollisions(candidate, obstacles);
+    const hits = countCollisions(candidate, obstacles) + (candidate.some((point, i) => i > 0 && segmentHitsRect(candidate[i - 1]!, point, exitZone)) ? 1 : 0);
     if (hits === 0) return simplify(candidate);
     if (hits < bestHits) {
       best = candidate;
@@ -568,12 +596,32 @@ function openEndRect(direction: FlowDirection, end: FlowPoint): FlowRect {
   return { x: end.x - END_MARK_REACH / 2, y: end.y, width: END_MARK_REACH, height: PLUS_SIZE + 4 };
 }
 
+function segmentsTouch(a: FlowPoint, b: FlowPoint, c: FlowPoint, d: FlowPoint): boolean {
+  const r = segmentRect(a, b);
+  const t = segmentRect(c, d);
+  return r.x <= t.x + t.width && t.x <= r.x + r.width && r.y <= t.y + t.height && t.y <= r.y + r.height;
+}
+
+function crossesLines(points: readonly FlowPoint[], endBox: FlowRect, lines: readonly FlowLine[], from: string): boolean {
+  return lines.some(line => {
+    if (line.from === from) return false;
+    for (let j = 1; j < line.points.length; j++) {
+      const c = line.points[j - 1]!;
+      const d = line.points[j]!;
+      if (segmentHitsRect(c, d, endBox)) return true;
+      for (let i = 1; i < points.length; i++) if (segmentsTouch(points[i - 1]!, points[i]!, c, d)) return true;
+    }
+    return false;
+  });
+}
+
 function routeOpen(
   from: StepAxes,
   group: ExitGroup,
   direction: FlowDirection,
   obstacles: ReadonlyMap<string, readonly FlowRect[]>,
   reserved: FlowRect[],
+  lines: readonly FlowLine[],
 ): { points: FlowPoint[]; end: FlowPoint } {
   const { split, lane } = DIRECTION_METRICS[direction];
   const s0 = from.a + STEP_SIZE;
@@ -586,11 +634,12 @@ function routeOpen(
     const blocked =
       countCollisions(points, obstacles) > 0 ||
       [...obstacles.values()].some(rects => rects.some(rect => rectsOverlap(endBox, rect))) ||
-      reserved.some(rect => rectsOverlap(endBox, rect, 4));
+      reserved.some(rect => rectsOverlap(endBox, rect, 4)) ||
+      crossesLines(points, endBox, lines, group.from);
     return { points: simplify(points), end, endBox, blocked };
   };
   const lanes = group.first ? [0] : [];
-  for (let k = 1; k <= 40; k++) lanes.push(k);
+  for (let k = 1; k <= 40; k++) lanes.push(k, -k);
   let fallback: ReturnType<typeof attempt> | undefined;
   for (const k of lanes) {
     const result = attempt(from.c + k * lane);
@@ -685,6 +734,7 @@ export function placeLabelsAndPluses(lines: FlowLine[], obstacles: ReadonlyMap<s
         const box = boxAt(spot, width, LABEL_HEIGHT);
         if (!rects.some(rect => rectsOverlap(box, rect, 2)) && !taken.some(rect => rectsOverlap(box, rect, 4))) {
           line.labelAt = spot;
+          line.labelBlocked = true;
           taken.push(box);
           tight.add(i);
           return;
@@ -693,6 +743,7 @@ export function placeLabelsAndPluses(lines: FlowLine[], obstacles: ReadonlyMap<s
     }
     const last = own[own.length - 1]!;
     line.labelAt = spotsOn(last, 40, LABEL_HEIGHT, 'start')[0] ?? { ...last.p };
+    line.labelBlocked = true;
     tight.add(i);
   });
   lines.forEach((line, i) => {
@@ -783,7 +834,7 @@ export function computeFlowGeometry(flow: StudioFlow, positions: Readonly<Record
     }
   }
   for (const [from, group] of openGroups) {
-    const route = routeOpen(from, group, direction, obstacles, reserved);
+    const route = routeOpen(from, group, direction, obstacles, reserved, lines);
     lines.push({
       id: `${group.from}>open:${group.ports.join('+')}`,
       from: group.from,

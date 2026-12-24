@@ -1,4 +1,5 @@
 import { scanRawSecrets } from '@archwayai/flows-config';
+import { stampNewFlowDirection } from './graph';
 import { getStudioTemplate } from './standalone-catalog';
 import type {
   DryRunSimulationResult,
@@ -483,8 +484,9 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
       const record = await client.getFlow(slug);
       return object(record.pin_data) ? structuredClone(record.pin_data) : {};
     },
-    async createNewFlow(flow) {
-      if (scanRawSecrets(flow).length) throw new Error('Raw secrets are forbidden in flow definitions');
+    async createNewFlow(draft) {
+      if (scanRawSecrets(draft).length) throw new Error('Raw secrets are forbidden in flow definitions');
+      const flow = stampNewFlowDirection(draft);
       await createFlowWithFirstVersion(flow);
       return structuredClone(flow);
     },

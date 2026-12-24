@@ -1627,13 +1627,6 @@ a {
   margin-left: -0.25rem;
 }
 
-.studio-picker-context {
-  margin: 0;
-  padding: 0 1rem 0.5rem;
-  color: var(--ds-muted);
-  font-size: 0.75rem;
-}
-
 .studio-picker-search {
   padding: 0 0.75rem 0.75rem;
   border-bottom: 1px solid var(--ds-line);
