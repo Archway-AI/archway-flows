@@ -97,11 +97,11 @@ function makeHandlers(auth: ConsoleAuthSuccess, overrides: Partial<ControlPlaneM
   };
 }
 
-test('CONTROL_PLANE_MCP_TOOLS defines 21 sorted valid tools with pinned digests', () => {
-  assert.equal(CONTROL_PLANE_MCP_TOOLS.length, 21);
+test('CONTROL_PLANE_MCP_TOOLS defines 23 sorted valid tools with pinned digests', () => {
+  assert.equal(CONTROL_PLANE_MCP_TOOLS.length, 23);
   const names = CONTROL_PLANE_MCP_TOOLS.map(t => t.name);
   assert.deepEqual(names, [...names].sort());
-  assert.equal(new Set(names).size, 21);
+  assert.equal(new Set(names).size, 23);
   for (const tool of CONTROL_PLANE_MCP_TOOLS) {
     assert.ok(tool.name.startsWith(CONTROL_PLANE_TOOL_PREFIX));
     assert.equal(validateJsonSchema(tool.inputSchema), true);
@@ -126,14 +126,14 @@ test('handleControlPlaneMcpJsonRpc enforces JSON-RPC, RBAC, confirm gates, and s
   assert.equal((await call('tools/call', { name: 'archway_flows_list', _meta: 'bad' })).error.code, -32602);
 
   const listed = await call('tools/list');
-  assert.equal(listed.result.tools.length, 21);
+  assert.equal(listed.result.tools.length, 23);
   assert.match(listed.result._meta.connectorDigest, /^sha256:[a-f0-9]{64}$/);
 
   const noScopeHandlers = makeHandlers(makeAuth({ orgRole: 'viewer', scopes: [] }));
   assert.equal((await call('tools/list', undefined, noScopeHandlers)).error.code, -32003);
 
   const firstPartyViewer = makeHandlers(makeAuth({ orgRole: 'viewer', scopes: [], firstPartyProfileSession: true }));
-  assert.equal((await call('tools/list', undefined, firstPartyViewer)).result.tools.length, 21);
+  assert.equal((await call('tools/list', undefined, firstPartyViewer)).result.tools.length, 23);
 
   const viewerHandlers = makeHandlers(makeAuth({ orgRole: 'viewer', scopes: ['flows:read'] }));
   assert.equal((await call('tools/call', { name: 'archway_flows_list', arguments: {} }, viewerHandlers)).result.isError, false);
@@ -246,7 +246,7 @@ test('handleAgentMcpJsonRpc blocks archway_flows_ shadowing and supports async a
   assert.equal((await call('initialize')).result.serverInfo.name, 'archway-flows-agent');
   const listed = await call('tools/list');
   const names = listed.result.tools.map((t: any) => t.name);
-  assert.equal(names.length, 22);
+  assert.equal(names.length, 24);
   assert.ok(names.includes('lookup_order'));
   assert.ok(names.includes('archway_flows_publish'));
   assert.ok(!names.includes('archway_flows_shadow'));
@@ -514,4 +514,96 @@ test('operational control-plane MCP tools enforce RBAC, confirm gates, op params
   const badCbList = await call('archway_flows_manage_callbacks', { op: 'list' }, leakyMintHandlers);
   assert.equal(badCbList.result.isError, true);
   assert.doesNotMatch(JSON.stringify(badCbList), /flcb_/);
+});
+
+test('provenance export and shadow replay MCP tools expose closed schemas, read-only annotations, RBAC and dispatch', async () => {
+  const exportTool = CONTROL_PLANE_MCP_TOOLS.find(tool => tool.name === 'archway_flows_export_bundle')!;
+  const shadowTool = CONTROL_PLANE_MCP_TOOLS.find(tool => tool.name === 'archway_flows_shadow_replay')!;
+  assert.ok(exportTool && shadowTool);
+  for (const tool of [exportTool, shadowTool]) {
+    assert.equal(tool.annotations.readOnlyHint, true);
+    assert.equal(tool.annotations.idempotentHint, true);
+    assert.equal(tool.annotations.destructiveHint, false);
+    assert.equal(tool.inputSchema.additionalProperties, false);
+    assert.ok(validateJsonSchema(tool.inputSchema));
+    assert.match(tool.schemaHash, /^sha256:[0-9a-f]{64}$/);
+  }
+  assert.equal(exportTool.requiredAccess, 'read');
+  assert.equal(shadowTool.requiredAccess, 'author');
+  assert.deepEqual(exportTool.inputSchema.required, ['runId']);
+  assert.deepEqual(Object.keys(exportTool.inputSchema.properties ?? {}), ['runId']);
+  assert.deepEqual(shadowTool.inputSchema.required, ['slug']);
+  assert.ok(matchesJsonSchema({ slug: 'demo-flow', limit: 20, runIds: ['run_1'] }, shadowTool.inputSchema));
+  assert.ok(!matchesJsonSchema({ slug: 'demo-flow', limit: 21 }, shadowTool.inputSchema));
+  assert.ok(!matchesJsonSchema({ slug: 'demo-flow', limit: 1.5 }, shadowTool.inputSchema));
+  assert.ok(!matchesJsonSchema({ slug: 'demo-flow', runIds: Array.from({ length: 21 }, (_, i) => `run_${i}`) }, shadowTool.inputSchema));
+  assert.ok(!matchesJsonSchema({ slug: 'demo-flow', extra: true }, shadowTool.inputSchema));
+  assert.ok(!matchesJsonSchema({ runId: 'run_1', includeSteps: true }, exportTool.inputSchema));
+
+  const exportCalls: Array<{ orgId: string; runId: string }> = [];
+  const shadowCalls: Array<Record<string, unknown>> = [];
+  const overrides: Partial<ControlPlaneMcpHandlers> = {
+    async exportBundle(orgId, args) {
+      exportCalls.push({ orgId, runId: args.runId });
+      return { ok: true, bundle: { runId: args.runId, bundleDigest: `sha256:${'a'.repeat(64)}` } };
+    },
+    async shadowReplay(orgId, args) {
+      shadowCalls.push({ orgId, ...args });
+      return { ok: true, flowSlug: args.slug, zeroExternalWritesVerified: true, summary: { totalReplayed: 0 }, results: [] };
+    },
+  };
+  const viewer = makeHandlers(makeAuth({ orgRole: 'viewer', scopes: ['flows:read'] }), overrides);
+  const editor = makeHandlers(makeAuth({ orgRole: 'editor', scopes: ['flows:read', 'flows:write'] }), overrides);
+  const readOnlyEditor = makeHandlers(makeAuth({ orgRole: 'editor', scopes: ['flows:read'] }), overrides);
+  const call = async (name: string, args: Record<string, unknown>, handlers: ControlPlaneMcpHandlers): Promise<any> =>
+    handleControlPlaneMcpJsonRpc({ jsonrpc: '2.0', id: 77, method: 'tools/call', params: { name, arguments: args } }, handlers);
+
+  const exported = await call('archway_flows_export_bundle', { runId: 'run_42' }, viewer);
+  assert.equal(exported.result.isError, false);
+  assert.equal(exported.result.structuredContent.bundle.runId, 'run_42');
+  assert.deepEqual(exportCalls, [{ orgId: 'org-a', runId: 'run_42' }]);
+  assert.equal((await call('archway_flows_export_bundle', { runId: '../etc' }, viewer)).error.code, -32602);
+  assert.equal((await call('archway_flows_export_bundle', {}, viewer)).error.code, -32602);
+
+  assert.equal((await call('archway_flows_shadow_replay', { slug: 'demo-flow' }, viewer)).error.code, -32003);
+  assert.equal((await call('archway_flows_shadow_replay', { slug: 'demo-flow' }, readOnlyEditor)).error.code, -32003);
+  assert.equal((await call('archway_flows_shadow_replay', { slug: 'demo-flow', limit: 25 }, editor)).error.code, -32602);
+  assert.equal((await call('archway_flows_shadow_replay', { slug: 'demo-flow', definition: {}, versionId: 'ver_1' }, editor)).error.code, -32602);
+  const secretDraft = { slug: 'demo-flow', headers: { authorization: ['Bearer', 'Z'.repeat(32)].join(' ') } };
+  assert.equal((await call('archway_flows_shadow_replay', { slug: 'demo-flow', definition: secretDraft }, editor)).error.code, -32602);
+  const refDraft = {
+    slug: 'demo-flow',
+    nodes: [{ id: 'fetch', type: 'http_request', method: 'GET', url: 'https://api.example.test/orders', headers: { Authorization: { $secretRef: 'env:ORDERS_TOKEN', prefix: 'Bearer ' } } }],
+  };
+  const refAccepted = await call('archway_flows_shadow_replay', { slug: 'demo-flow', definition: refDraft }, editor);
+  assert.equal(refAccepted.result.isError, false);
+  assert.deepEqual(shadowCalls.pop(), { orgId: 'org-a', slug: 'demo-flow', definition: refDraft });
+  const shadowed = await call('archway_flows_shadow_replay', { slug: 'demo-flow', versionId: 'ver_1', limit: 3, runIds: ['run_1', 'run_2'] }, editor);
+  assert.equal(shadowed.result.isError, false);
+  assert.equal(shadowed.result.structuredContent.zeroExternalWritesVerified, true);
+  assert.deepEqual(shadowCalls, [{ orgId: 'org-a', slug: 'demo-flow', versionId: 'ver_1', limit: 3, runIds: ['run_1', 'run_2'] }]);
+
+  const missing = makeHandlers(makeAuth(), {});
+  assert.equal((await call('archway_flows_export_bundle', { runId: 'run_1' }, missing)).result.structuredContent.error, 'export_bundle_unavailable');
+  assert.equal((await call('archway_flows_shadow_replay', { slug: 'demo-flow' }, missing)).result.structuredContent.error, 'shadow_replay_unavailable');
+
+  const leaky = makeHandlers(makeAuth(), {
+    async exportBundle() { return { ok: true, bundle: { note: ['sk', 'live', 'Y'.repeat(24)].join('_') } }; },
+  });
+  const rejected = await call('archway_flows_export_bundle', { runId: 'run_1' }, leaky);
+  assert.equal(rejected.result.isError, true);
+  assert.doesNotMatch(JSON.stringify(rejected), /sk_live_/);
+
+  const mintedToken = ['flw', 'm'.repeat(32)].join('_');
+  assert.equal((await call('archway_flows_shadow_replay', { slug: 'demo-flow', versionId: mintedToken }, editor)).error.code, -32602);
+  const leakyMinted = makeHandlers(makeAuth(), {
+    async exportBundle() { return { ok: true, bundle: { workflowId: `org-a:demo-flow:agent:${mintedToken}` } }; },
+    async shadowReplay() { return { ok: true, results: [{ workflowId: `org-a:demo-flow:agent:${mintedToken}` }] }; },
+  });
+  const rejectedMintedBundle = await call('archway_flows_export_bundle', { runId: 'run_1' }, leakyMinted);
+  assert.equal(rejectedMintedBundle.result.isError, true);
+  assert.equal(JSON.stringify(rejectedMintedBundle).includes(mintedToken), false);
+  const rejectedMintedShadow = await call('archway_flows_shadow_replay', { slug: 'demo-flow' }, leakyMinted);
+  assert.equal(rejectedMintedShadow.result.isError, true);
+  assert.equal(JSON.stringify(rejectedMintedShadow).includes(mintedToken), false);
 });

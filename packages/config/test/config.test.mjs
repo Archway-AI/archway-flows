@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { canonicalizeJson, canonicalDigest, scanRawSecrets, evaluateFilter, validateFilterAst, validateFlowDefinition, buildFlowsConfigEnvelope, validateFlowsConfig, planApply } from '../dist/index.js';
+import { canonicalizeJson, canonicalDigest, scanRawSecrets, evaluateFilter, validateFilterAst, validateFlowDefinition, buildFlowsConfigEnvelope, validateFlowsConfig, planApply, simulateFlowDryRun } from '../dist/index.js';
 const vectors = JSON.parse(readFileSync(new URL('../../../tests/conformance/action-ledger-vectors.json', import.meta.url), 'utf8'));
 const example = JSON.parse(readFileSync(new URL('../../../examples/commerce-order-review.flow.json', import.meta.url), 'utf8'));
 test('canonical digest conformance vectors', () => { for (const v of vectors.canonicalDigests) { assert.equal(canonicalizeJson(v.input), v.expectedCanonical); assert.equal(canonicalDigest(v.domain, v.input), v.expectedSha256); } });
@@ -252,6 +252,37 @@ test('dry-run resolves expressions, routes approvals and never executes external
   assert.equal(result.ok, true); assert.equal(result.executedExternalWrites, 0); assert.deepEqual(called, ['read']);
   assert.equal(result.steps.find(step => step.nodeId === 'write').skippedWrite, true);
   assert.deepEqual(result.webhookResponse, { status: 201, headers: { 'x-result': 'yes' }, body: 'id:7' });
+  assert.deepEqual(result.steps.find(step => step.nodeId === 'respond').output, { status: 201, headers: { 'x-result': 'yes' }, body: 'id:7', responded: true });
+  const multiRespond = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'multi-respond',
+    title: 'Multi respond',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'webhook' },
+    nodes: [
+      { id: 'first', type: 'respond_to_webhook', status: 202, body: { ok: true } },
+      { id: 'check', type: 'branch', condition: { $expr: 'steps.first.output.responded' } },
+      { id: 'second', type: 'respond_to_webhook', status: 200, body: { ok: false } },
+      { id: 'after', type: 'branch', condition: { $expr: 'steps.second.output.responded' } },
+      { id: 'sent_second', type: 'noop' },
+      { id: 'already_sent', type: 'noop' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'first' },
+      { from: 'first', port: 'out', to: 'check' },
+      { from: 'check', port: 'true', to: 'second' },
+      { from: 'check', port: 'false', to: 'sent_second' },
+      { from: 'second', port: 'out', to: 'after' },
+      { from: 'after', port: 'true', to: 'sent_second' },
+      { from: 'after', port: 'false', to: 'already_sent' },
+    ],
+  };
+  const multiResult = await simulateFlowDryRun(multiRespond, { strictKernelExpr: true });
+  assert.equal(multiResult.ok, true, multiResult.error);
+  assert.deepEqual(multiResult.webhookResponse, { status: 202, headers: {}, body: { ok: true } });
+  assert.equal(multiResult.steps.find(s => s.nodeId === 'first').output.responded, true);
+  assert.equal(multiResult.steps.find(s => s.nodeId === 'second').output.responded, false);
+  assert.ok(multiResult.steps.some(s => s.nodeId === 'already_sent'));
   const pinned = await simulateFlowDryRun(flow, { pinData: { read: { value: 3 }, approve: { decision: 'approved' }, write: null }, triggerPayload: { id: 7, name: 'alice' }, onReadOnlyTool: () => { throw Error('must not run'); } });
   assert.equal(pinned.ok, true); assert.equal(pinned.steps.find(step => step.nodeId === 'write').output, null); assert.equal(pinned.steps.find(step => step.nodeId === 'write').usedPinData, true);
   assert.equal((await simulateFlowDryRun({})).error, 'Invalid flow definition');
@@ -373,6 +404,92 @@ test('simulation continues routed errors, validates webhook names and handles la
   assert.equal(result.ok,true); assert.equal(result.steps[1].output,'bad read'); assert.equal(Object.hasOwn(result.steps[0],'output'),false);
   const response = {...base,nodes:[{id:'reply',type:'respond_to_webhook',headers:{'bad name':'value'}}],edges:[{from:'start',port:'out',to:'reply'}]};
   assert.equal((await simulateFlowDryRun(response)).ok,false);
+  for (const [headerName, headerValue] of [
+    ['Location', 'https://evil.example'],
+    ['Refresh', '0; url=https://evil.example'],
+    ['Set-Cookie', 'sid=1'],
+    ['Proxy-Authenticate', 'Basic'],
+    ['Access-Control-Allow-Origin', '*'],
+    ['X-Forwarded-For', '1.2.3.4'],
+    ['x-tab', 'a\tb'],
+    ['x-c1', 'a\u0085b'],
+  ]) {
+    const blockedReply = {
+      ...base,
+      nodes: [{ id: 'reply', type: 'respond_to_webhook', status: 200, headers: { [headerName]: { $expr: 'trigger.v' } }, body: { ok: true } }],
+      edges: [{ from: 'start', port: 'out', to: 'reply' }],
+    };
+    const strictOutcome = await simulateFlowDryRun(blockedReply, { strictKernelExpr: true, triggerPayload: { v: headerValue } });
+    assert.equal(strictOutcome.ok, false, headerName);
+    assert.equal(strictOutcome.error, 'INVALID_WEBHOOK_RESPONSE', headerName);
+  }
+  const scopedWebhookLoop = {
+    ...base,
+    trigger: { id: 'start', type: 'webhook' },
+    nodes: [
+      {
+        id: 'each',
+        type: 'for_each',
+        batchSize: 2,
+        items: { $expr: 'trigger.items' },
+        body: [
+          { id: 'inner_reply', type: 'respond_to_webhook', status: 202, body: { item: { $expr: 'loop.item' } } },
+        ],
+      },
+      { id: 'parent_reply', type: 'respond_to_webhook', status: 200, body: { parent: true } },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'each' },
+      { from: 'each', port: 'after_loop', to: 'parent_reply' },
+    ],
+  };
+  const scopedLoopOut = await simulateFlowDryRun(scopedWebhookLoop, {
+    strictKernelExpr: true,
+    triggerPayload: { items: ['a', 'b', 'c'] },
+  });
+  assert.equal(scopedLoopOut.ok, true);
+  const innerReplies = scopedLoopOut.steps.filter(s => s.nodeId === 'inner_reply');
+  assert.equal(innerReplies.length, 3);
+  assert.equal(innerReplies[0].output.responded, true);
+  assert.equal(innerReplies[1].output.responded, false);
+  assert.equal(innerReplies[2].output.responded, true);
+  const parentReply = scopedLoopOut.steps.find(s => s.nodeId === 'parent_reply');
+  assert.equal(parentReply.output.responded, true);
+  assert.deepEqual(scopedLoopOut.webhookResponse, { status: 200, headers: {}, body: { parent: true } });
+
+  const hugeLoopFlow = {
+    ...base,
+    nodes: [
+      {
+        id: 'each',
+        type: 'for_each',
+        items: { $expr: 'trigger.items' },
+        body: [
+          { id: 'chunk', type: 'transform', output: { text: 'a'.repeat(500) } },
+        ],
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'each' }],
+  };
+  const budgetAbort = await simulateFlowDryRun(hugeLoopFlow, {
+    strictKernelExpr: true,
+    triggerPayload: { items: Array.from({ length: 400 }, (_, i) => i) },
+    maxStepOutputBytes: 4096,
+    maxTotalOutputBytes: 100_000,
+  });
+  assert.equal(budgetAbort.ok, false);
+  assert.equal(budgetAbort.error, 'SIMULATION_STEP_OUTPUT_TOO_LARGE:each');
+  assert.ok(budgetAbort.steps.length < 20);
+
+  const totalBudgetAbort = await simulateFlowDryRun(hugeLoopFlow, {
+    strictKernelExpr: true,
+    triggerPayload: { items: Array.from({ length: 400 }, (_, i) => i) },
+    maxStepOutputBytes: 100_000,
+    maxTotalOutputBytes: 4096,
+  });
+  assert.equal(totalBudgetAbort.ok, false);
+  assert.ok(totalBudgetAbort.error.startsWith('SIMULATION_TOTAL_OUTPUT_TOO_LARGE:'));
+  assert.ok(totalBudgetAbort.steps.length < 20);
   for (const op of ['min','max']) {
     const aggregate = {...base,nodes:[{id:'agg',type:'aggregate',items:{$expr:'trigger.values'},op}],edges:[{from:'start',port:'out',to:'agg'}]};
     const outcome = await simulateFlowDryRun(aggregate,{triggerPayload:{values:Array.from({length:140000},(_,i)=>i)}});
@@ -2187,4 +2304,533 @@ test('validator validates poll, form, and chat triggers with strict parity', () 
   const badCronPlan = planApply({ flows: [] }, badCronEnv);
   assert.equal(badCronPlan.ok, false);
   assert.ok(badCronPlan.findings.some(f => f.rule === 'CONFIG_INVALID_CRON'));
+});
+
+test('simulator enforces incremental output byte budgets during transform expansion before materializing oversized objects', async () => {
+  const repeatedOutput = {};
+  for (let i = 0; i < 100; i++) {
+    repeatedOutput[`k${String(i).padStart(3, '0')}`] = { $expr: 'trigger.big' };
+  }
+  const bigTransformFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'incremental-output-budget',
+    title: 'Incremental output budget',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [{ id: 'explode', type: 'transform', output: repeatedOutput }],
+    edges: [{ from: 'start', port: 'out', to: 'explode' }],
+  };
+  const sim = await simulateFlowDryRun(bigTransformFlow, {
+    triggerPayload: { big: 'x'.repeat(30_000) },
+    strictKernelExpr: true,
+    maxStepOutputBytes: 65_536,
+    maxTotalOutputBytes: 1_048_576,
+  });
+  assert.equal(sim.ok, false);
+  assert.equal(sim.error, 'SIMULATION_STEP_OUTPUT_TOO_LARGE:explode');
+  assert.equal(sim.steps.length, 0);
+
+  const fieldsFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'incremental-fields-budget',
+    title: 'Incremental fields budget',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [{ id: 'explode_fields', type: 'transform', input: { seed: 1 }, fields: repeatedOutput }],
+    edges: [{ from: 'start', port: 'out', to: 'explode_fields' }],
+  };
+  const fieldsSim = await simulateFlowDryRun(fieldsFlow, {
+    triggerPayload: { big: 'y'.repeat(30_000) },
+    strictKernelExpr: true,
+    maxStepOutputBytes: 65_536,
+    maxTotalOutputBytes: 1_048_576,
+  });
+  assert.equal(fieldsSim.ok, false);
+  assert.equal(fieldsSim.error, 'SIMULATION_STEP_OUTPUT_TOO_LARGE:explode_fields');
+});
+
+test('simulator enforces connect_tool strict idempotencyKey and warrantRef preflight rules', async () => {
+  const pin = `sha256:${'c'.repeat(64)}`;
+  const numericKeyFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'connect-numeric-key',
+    title: 'Connect numeric key',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'post',
+        type: 'connect_tool',
+        tool: 'slack_post',
+        schemaHash: pin,
+        sideEffects: 'non_idempotent',
+        idempotencyKey: { $expr: 'trigger.numId' },
+        args: { text: 'hi' },
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'post' }],
+  };
+  const numSim = await simulateFlowDryRun(numericKeyFlow, {
+    triggerPayload: { numId: 42 },
+    strictKernelExpr: true,
+  });
+  assert.equal(numSim.ok, false);
+  assert.equal(numSim.error, 'MISSING_IDEMPOTENCY_KEY');
+  assert.equal(numSim.steps[0]?.status, 'failed');
+  assert.equal(numSim.steps[0]?.error, 'MISSING_IDEMPOTENCY_KEY');
+
+  const emptySim = await simulateFlowDryRun(numericKeyFlow, {
+    triggerPayload: { numId: '   ' },
+    strictKernelExpr: true,
+  });
+  assert.equal(emptySim.ok, false);
+  assert.equal(emptySim.error, 'MISSING_IDEMPOTENCY_KEY');
+
+  const badWarrantFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'connect-bad-warrant',
+    title: 'Connect bad warrant',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'post',
+        type: 'connect_tool',
+        tool: 'slack_post',
+        schemaHash: pin,
+        sideEffects: 'non_idempotent',
+        idempotencyKey: { $expr: "concat('k-', trigger.id)" },
+        warrantRef: { $expr: 'trigger.missingWarrant' },
+        args: { text: 'hi' },
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'post' }],
+  };
+  const warrantSim = await simulateFlowDryRun(badWarrantFlow, {
+    triggerPayload: { id: '1' },
+    strictKernelExpr: true,
+  });
+  assert.equal(warrantSim.ok, false);
+  assert.equal(warrantSim.error, 'WARRANT_INVALID');
+});
+
+test('non-default transforms bound intermediate allocations while allowing shrinking transforms and exact first-key replacement', async () => {
+  const repeatedInput = {};
+  for (let i = 0; i < 100; i++) {
+    repeatedInput[`k${String(i).padStart(3, '0')}`] = { $expr: 'trigger.big' };
+  }
+  const hugePickFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'huge-pick-intermediate',
+    title: 'Huge pick intermediate',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [{ id: 'pick_big', type: 'transform', input: repeatedInput, pick: ['k000'] }],
+    edges: [{ from: 'start', port: 'out', to: 'pick_big' }],
+  };
+  const hugeSim = await simulateFlowDryRun(hugePickFlow, {
+    triggerPayload: { big: 'x'.repeat(30_000) },
+    strictKernelExpr: true,
+    maxStepOutputBytes: 65_536,
+    maxTotalOutputBytes: 1_048_576,
+  });
+  assert.equal(hugeSim.ok, false);
+  assert.equal(hugeSim.error, 'SIMULATION_STEP_OUTPUT_TOO_LARGE:pick_big');
+
+  const shrinkFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'shrink-transform',
+    title: 'Shrink transform',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'shrink',
+        type: 'transform',
+        input: { big: { $expr: 'trigger.big' } },
+        fields: { big: 'ok' },
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'shrink' }],
+  };
+  const shrinkSim = await simulateFlowDryRun(shrinkFlow, {
+    triggerPayload: { big: 'z'.repeat(66_000) },
+    strictKernelExpr: true,
+    maxStepOutputBytes: 65_536,
+  });
+  assert.equal(shrinkSim.ok, true, JSON.stringify(shrinkSim));
+  assert.deepEqual(shrinkSim.steps[0]?.output, { big: 'ok' });
+
+  const exactReplaceFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'exact-first-key-replace',
+    title: 'Exact first key replace',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'replace_first',
+        type: 'transform',
+        input: { a: 'longvalue', b: 2 },
+        fields: { a: 1 },
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'replace_first' }],
+  };
+  const okAt13 = await simulateFlowDryRun(exactReplaceFlow, {
+    triggerPayload: {},
+    strictKernelExpr: true,
+    maxStepOutputBytes: 13,
+  });
+  assert.equal(okAt13.ok, true, JSON.stringify(okAt13));
+  assert.equal(JSON.stringify(okAt13.steps[0]?.output).length, 13);
+
+  const failAt12 = await simulateFlowDryRun(exactReplaceFlow, {
+    triggerPayload: {},
+    strictKernelExpr: true,
+    maxStepOutputBytes: 12,
+  });
+  assert.equal(failAt12.ok, false);
+  assert.equal(failAt12.error, 'SIMULATION_STEP_OUTPUT_TOO_LARGE:replace_first');
+});
+
+test('http_request strict idempotencyKey rejects missing dynamic identity operands', async () => {
+  const httpFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'http-dynamic-idemp',
+    title: 'HTTP dynamic idempotency',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'post_order',
+        type: 'http_request',
+        method: 'POST',
+        url: 'https://api.example.test/orders',
+        sideEffects: 'non_idempotent',
+        idempotencyKey: { $expr: "concat('order-', trigger.id)" },
+        body: { ok: true },
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'post_order' }],
+  };
+  const missingSim = await simulateFlowDryRun(httpFlow, {
+    triggerPayload: {},
+    strictKernelExpr: true,
+  });
+  assert.equal(missingSim.ok, false);
+  assert.equal(missingSim.error, 'MISSING_IDEMPOTENCY_KEY');
+
+  const resolvedSim = await simulateFlowDryRun(httpFlow, {
+    triggerPayload: { id: 'o_123' },
+    strictKernelExpr: true,
+  });
+  assert.equal(resolvedSim.ok, true, JSON.stringify(resolvedSim));
+});
+
+test('strict warrant preflight matches worker approval binding, single-use consumption, and post-approval enforcement', async () => {
+  const pin = `sha256:${'d'.repeat(64)}`;
+  const governedApproval = (overrides = {}) => ({
+    id: 'gate',
+    type: 'approval',
+    ledgerAction: 'slack.post',
+    governedTool: 'slack_post',
+    governedSchemaHash: pin,
+    governedArgs: { text: 'approved-msg' },
+    risk: 'high',
+    target: 'chan-1',
+    ...overrides,
+  });
+  const governedWrite = (id, overrides = {}) => ({
+    id,
+    type: 'connect_tool',
+    tool: 'slack_post',
+    schemaHash: pin,
+    sideEffects: 'non_idempotent',
+    idempotencyKey: { $expr: `concat('${id}-', trigger.id)` },
+    warrantRef: { $expr: 'steps.gate.output.warrant' },
+    args: { text: 'approved-msg' },
+    ...overrides,
+  });
+
+  const validFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'warrant-valid',
+    title: 'Warrant valid',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [governedApproval(), governedWrite('post')],
+    edges: [
+      { from: 'start', port: 'out', to: 'gate' },
+      { from: 'gate', port: 'approved', to: 'post' },
+    ],
+  };
+  assert.equal((await simulateFlowDryRun(validFlow, { triggerPayload: { id: '1' }, strictKernelExpr: true })).ok, true);
+
+  const bypassValidator = { validateFlow: () => ({ ok: true, findings: [] }) };
+  const missingAfterApproval = {
+    ...validFlow,
+    slug: 'warrant-missing-after-approval',
+    nodes: [governedApproval(), governedWrite('post', { warrantRef: undefined })],
+  };
+  const missingSim = await simulateFlowDryRun(missingAfterApproval, {
+    triggerPayload: { id: '1' },
+    strictKernelExpr: true,
+    validator: bypassValidator,
+  });
+  assert.equal(missingSim.ok, false);
+  assert.equal(missingSim.error, 'WARRANT_INVALID');
+
+  const spoofedWarrant = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'warrant-spoofed',
+    title: 'Warrant spoofed',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [governedWrite('post', { warrantRef: { $expr: 'trigger.fakeWarrant' } })],
+    edges: [{ from: 'start', port: 'out', to: 'post' }],
+  };
+  const spoofSim = await simulateFlowDryRun(spoofedWarrant, {
+    triggerPayload: { id: '1', fakeWarrant: { actionId: 'act_fake', warrantId: 'war_fake' } },
+    strictKernelExpr: true,
+    validator: bypassValidator,
+  });
+  assert.equal(spoofSim.ok, false);
+  assert.equal(spoofSim.error, 'WARRANT_INVALID');
+
+  const doubleUse = {
+    ...validFlow,
+    slug: 'warrant-double-use',
+    nodes: [governedApproval(), governedWrite('post_a'), governedWrite('post_b')],
+    edges: [
+      { from: 'start', port: 'out', to: 'gate' },
+      { from: 'gate', port: 'approved', to: 'post_a' },
+      { from: 'post_a', port: 'out', to: 'post_b' },
+    ],
+  };
+  const doubleSim = await simulateFlowDryRun(doubleUse, {
+    triggerPayload: { id: '1' },
+    strictKernelExpr: true,
+    validator: bypassValidator,
+  });
+  assert.equal(doubleSim.ok, false);
+  assert.equal(doubleSim.error, 'WARRANT_ALREADY_CONSUMED');
+
+  const mismatchedArgs = {
+    ...validFlow,
+    slug: 'warrant-mismatched-args',
+    nodes: [governedApproval(), governedWrite('post', { args: { text: 'tampered' } })],
+  };
+  const mismatchSim = await simulateFlowDryRun(mismatchedArgs, {
+    triggerPayload: { id: '1' },
+    strictKernelExpr: true,
+    validator: bypassValidator,
+  });
+  assert.equal(mismatchSim.ok, false);
+  assert.equal(mismatchSim.error, 'WARRANT_BINDING_MISMATCH');
+});
+
+test('strict idempotency and warrant preflight cover query, refresh_entity, and agent nodes', async () => {
+  const bypassValidator = { validateFlow: () => ({ ok: true, findings: [] }) };
+  const pin = `sha256:${'e'.repeat(64)}`;
+  for (const nodeType of ['query', 'refresh_entity']) {
+    const flow = {
+      schema: 'archway.flows.definition.v1',
+      slug: `bad-idemp-${nodeType}`,
+      title: `Bad idemp ${nodeType}`,
+      tenant: { connectProfileSlug: 'store-primary' },
+      trigger: { id: 'start', type: 'manual' },
+      nodes: [
+        {
+          id: 'read_node',
+          type: nodeType,
+          tool: 'shop_getOrder',
+          schemaHash: pin,
+          sideEffects: 'none',
+          idempotencyKey: { $expr: 'trigger.badNum' },
+          args: {},
+        },
+      ],
+      edges: [{ from: 'start', port: 'out', to: 'read_node' }],
+    };
+    const sim = await simulateFlowDryRun(flow, {
+      triggerPayload: { badNum: 123 },
+      strictKernelExpr: true,
+      validator: bypassValidator,
+    });
+    assert.equal(sim.ok, false, nodeType);
+    assert.equal(sim.error, 'INVALID_ARGS', nodeType);
+  }
+
+  const agentBadIdemp = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'agent-bad-idemp',
+    title: 'Agent bad idemp',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'triage',
+        type: 'agent',
+        sideEffects: 'none',
+        allowedTools: ['shop_getOrder'],
+        allowGovernedWrites: false,
+        maxSteps: 2,
+        timeoutMs: 10_000,
+        instructions: 'Read order',
+        outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } }, additionalProperties: false },
+        idempotencyKey: { $expr: 'trigger.badNum' },
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'triage' }],
+  };
+  const agentIdempSim = await simulateFlowDryRun(agentBadIdemp, { triggerPayload: { badNum: 7 }, strictKernelExpr: true });
+  assert.equal(agentIdempSim.ok, false);
+  assert.equal(agentIdempSim.error, 'INVALID_ARGS');
+
+  const agentMissingWarrant = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'agent-missing-warrant',
+    title: 'Agent missing warrant',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'triage',
+        type: 'agent',
+        sideEffects: 'non_idempotent',
+        allowedTools: ['slack_post'],
+        allowGovernedWrites: true,
+        maxSteps: 2,
+        timeoutMs: 10_000,
+        instructions: 'Post alert',
+        outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } }, additionalProperties: false },
+        idempotencyKey: { $expr: "concat('ag-', trigger.id)" },
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'triage' }],
+  };
+  const agentWarrantSim = await simulateFlowDryRun(agentMissingWarrant, {
+    triggerPayload: { id: '1' },
+    strictKernelExpr: true,
+    validator: { validateFlow: () => ({ ok: true, findings: [] }) },
+  });
+  assert.equal(agentWarrantSim.ok, false);
+  assert.equal(agentWarrantSim.error, 'WARRANT_INVALID');
+});
+
+test('parallel fork outputs, top-level null outputs, webhookResponse rollback, and discarded parallel branches honor byte budgets', async () => {
+  const forkFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'fork-budget-check',
+    title: 'Fork budget check',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'fork', type: 'parallel', branches: ['a', 'b'] },
+      { id: 'a_step', type: 'transform', output: { ok: 1 } },
+      { id: 'b_step', type: 'transform', output: { ok: 2 } },
+      { id: 'join', type: 'merge', mode: 'wait_all_reachable' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'fork' },
+      { from: 'fork', port: 'a', to: 'a_step' },
+      { from: 'fork', port: 'b', to: 'b_step' },
+      { from: 'a_step', port: 'out', to: 'join' },
+      { from: 'b_step', port: 'out', to: 'join' },
+    ],
+  };
+  const pinnedForkPayload = { pad: 'p'.repeat(192) };
+  assert.equal(JSON.stringify(pinnedForkPayload).length, 202);
+  const forkStepExceeded = await simulateFlowDryRun(forkFlow, {
+    pinData: { fork: pinnedForkPayload },
+    strictKernelExpr: true,
+    maxStepOutputBytes: 128,
+  });
+  assert.equal(forkStepExceeded.ok, false);
+  assert.equal(forkStepExceeded.error, 'SIMULATION_STEP_OUTPUT_TOO_LARGE:fork');
+
+  const forkTotalExceeded = await simulateFlowDryRun(forkFlow, {
+    pinData: { fork: pinnedForkPayload },
+    strictKernelExpr: true,
+    maxStepOutputBytes: 256,
+    maxTotalOutputBytes: 150,
+  });
+  assert.equal(forkTotalExceeded.ok, false);
+  assert.equal(forkTotalExceeded.error, 'SIMULATION_TOTAL_OUTPUT_TOO_LARGE:fork');
+
+  const twoNullsFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'two-nulls-budget',
+    title: 'Two nulls budget',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'n1', type: 'transform', output: null },
+      { id: 'n2', type: 'transform', output: null },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'n1' },
+      { from: 'n1', port: 'out', to: 'n2' },
+    ],
+  };
+  const nullBudgetSim = await simulateFlowDryRun(twoNullsFlow, {
+    strictKernelExpr: true,
+    maxTotalOutputBytes: 4,
+  });
+  assert.equal(nullBudgetSim.ok, false);
+  assert.equal(nullBudgetSim.error, 'SIMULATION_TOTAL_OUTPUT_TOO_LARGE:n2');
+
+  const webhookFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'webhook-budget-rollback',
+    title: 'Webhook budget rollback',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'webhook' },
+    nodes: [
+      {
+        id: 'reply',
+        type: 'respond_to_webhook',
+        status: 200,
+        headers: {},
+        body: { text: 'w'.repeat(120) },
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'reply' }],
+  };
+  const webhookBudgetSim = await simulateFlowDryRun(webhookFlow, {
+    strictKernelExpr: true,
+    maxStepOutputBytes: 45,
+  });
+  assert.equal(webhookBudgetSim.ok, false);
+  assert.equal(webhookBudgetSim.error, 'SIMULATION_STEP_OUTPUT_TOO_LARGE:reply');
+  assert.equal(webhookBudgetSim.webhookResponse, undefined);
+
+  const firstCompletedFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'first-completed-rollback-budget',
+    title: 'First completed rollback budget',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'fork', type: 'parallel', branches: ['branch_a', 'branch_b'] },
+      { id: 'a_big', type: 'transform', output: { pad: 'a'.repeat(80) } },
+      { id: 'a_fail', type: 'stop_and_error', message: 'boom' },
+      { id: 'b_ok', type: 'transform', output: { ok: 1 } },
+      { id: 'join', type: 'merge', mode: 'first_completed' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'fork' },
+      { from: 'fork', port: 'branch_a', to: 'a_big' },
+      { from: 'a_big', port: 'out', to: 'a_fail' },
+      { from: 'a_fail', port: 'out', to: 'join' },
+      { from: 'fork', port: 'branch_b', to: 'b_ok' },
+      { from: 'b_ok', port: 'out', to: 'join' },
+    ],
+  };
+  const firstCompletedSim = await simulateFlowDryRun(firstCompletedFlow, {
+    strictKernelExpr: true,
+    maxTotalOutputBytes: 150,
+  });
+  assert.equal(firstCompletedSim.ok, true, JSON.stringify(firstCompletedSim));
 });

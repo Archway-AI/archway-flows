@@ -709,7 +709,7 @@ test('Postgres 18 API: Agent-first MCP control plane, unified /v1/mcp/agent, asy
 
   const agentList = await rpc('/v1/mcp/agent', tokViewerA, 'tools/list');
   const agentNames = agentList.body.result.tools.map((x: any) => x.name);
-  assert.equal(agentNames.length, 23);
+  assert.equal(agentNames.length, 25);
   assert.ok(agentNames.includes('lookup_order'));
   assert.ok(agentNames.includes('no_schema_mcp'));
   assert.ok(agentNames.includes('archway_flows_publish'));

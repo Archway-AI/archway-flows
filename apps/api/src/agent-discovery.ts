@@ -435,6 +435,25 @@ export function buildFlowsOpenApiSpec(baseUrl: string): Record<string, unknown> 
           responses: okJson('Dry-run simulation trace'),
         },
       },
+      '/v1/flows/{slug}/shadow-replay': {
+        post: {
+          tags: ['Flows'],
+          security: bearerSecurity,
+          summary: 'Shadow-replay recent runs against a candidate definition with zero external writes and no stale historical read pins',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: jsonBody('Shadow replay request', {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              definition: { type: 'object' },
+              versionId: { type: 'string' },
+              limit: { type: 'integer', minimum: 1, maximum: 20 },
+              runIds: { type: 'array', minItems: 1, maxItems: 20, items: { type: 'string' } },
+            },
+          }, false),
+          responses: okJson('Per-run route, status and predicted side-effect diff with inconclusive run markers'),
+        },
+      },
       '/v1/flows/{slug}/publish': {
         post: {
           tags: ['Flows'],
@@ -468,6 +487,21 @@ export function buildFlowsOpenApiSpec(baseUrl: string): Record<string, unknown> 
           summary: 'Fetch status and metadata for a specific run',
           parameters: [{ name: 'runId', in: 'path', required: true, schema: { type: 'string' } }],
           responses: okJson('Run details'),
+        },
+      },
+      '/v1/runs/{runId}/bundle': {
+        get: {
+          tags: ['Runs'],
+          security: bearerSecurity,
+          summary: 'Export a verifiable provenance bundle for a run',
+          parameters: [{ name: 'runId', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: {
+            ...okJson('Provenance bundle'),
+            '409': {
+              description: 'Embedded child runs cannot be exported',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+          },
         },
       },
       '/v1/blobs': {

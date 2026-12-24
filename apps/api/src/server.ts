@@ -38,6 +38,14 @@ const callbackEncryptionKeyring = parseCallbackEncryptionKeyringEnv(
   process.env.ARCHWAY_FLOWS_CALLBACK_ENCRYPTION_KEY_ID,
 );
 const humanInputTokenSecret = process.env.ARCHWAY_FLOWS_HUMAN_INPUT_TOKEN_SECRET?.trim() || undefined;
+const provenanceSigningSecret = process.env.ARCHWAY_FLOWS_PROVENANCE_SIGNING_KEY || undefined;
+const provenanceSigningKeyId = process.env.ARCHWAY_FLOWS_PROVENANCE_SIGNING_KEY_ID?.trim() || 'default';
+if (provenanceSigningSecret !== undefined && Buffer.byteLength(provenanceSigningSecret, 'utf8') < 32) {
+  throw new Error('ARCHWAY_FLOWS_PROVENANCE_SIGNING_KEY must be at least 32 bytes');
+}
+if (!/^[A-Za-z0-9_.:-]{1,64}$/.test(provenanceSigningKeyId)) {
+  throw new Error('ARCHWAY_FLOWS_PROVENANCE_SIGNING_KEY_ID must be a safe identifier');
+}
 
 const hasStatic = Boolean(token && orgId);
 const hasConsoleJwt = Boolean(consoleIssuer && consoleJwksUri && consoleResourceUri);
@@ -135,6 +143,7 @@ const app = createApp({
   ...(previousInternalAuthSecrets?.length ? { previousInternalAuthSecrets } : {}),
   ...(callbackEncryptionKeyring ? { callbackEncryptionKeyring } : {}),
   ...(humanInputTokenSecret ? { humanInputTokenSecret } : {}),
+  ...(provenanceSigningSecret ? { provenanceSigningKey: { keyId: provenanceSigningKeyId, secret: provenanceSigningSecret } } : {}),
   shutdownSignal: shutdownController.signal,
   onReady: (controls) => { drainCallbacks = controls.drainCallbacks; },
   onCallbackError: (error, context) => {
