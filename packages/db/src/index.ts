@@ -43,12 +43,13 @@ export async function withOrgTx<T>(
 }
 
 export async function applyControlPlaneSchema(adminPool: Pool, options: { appRole?: string; appPassword: string }): Promise<void> {
-  const [schema, runtime, phase4, quotaRpcs, quotaReapIds, callbackIndexes, replayAuditIndex, runListIndexes, setup] = await Promise.all([
+  const [schema, runtime, phase4, quotaRpcs, quotaReapIds, encKvWebhookSecretRef, callbackIndexes, replayAuditIndex, runListIndexes, setup] = await Promise.all([
     readFile(new URL('../../../sql/0001_init.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/0002_phase1_runtime.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/0003_phase4_quotas_audit.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/0004_perf_quota_rpcs.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/0005_agent_ops_quota_reap_ids.sql', import.meta.url), 'utf8'),
+    readFile(new URL('../../../sql/0009_enc_kv_webhook_secret_ref.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/0006_agent_callback_indexes.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/0007_replay_audit_index.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/0008_run_list_indexes.sql', import.meta.url), 'utf8'),
@@ -65,6 +66,7 @@ export async function applyControlPlaneSchema(adminPool: Pool, options: { appRol
     await client.query(phase4);
     await client.query(quotaRpcs);
     await client.query(quotaReapIds);
+    await client.query(encKvWebhookSecretRef);
     await client.query("SELECT set_config('flows.app_role', $1, true), set_config('flows.app_password', $2, true)", [options.appRole ?? 'flows_app', options.appPassword]);
     await client.query(setup);
     await client.query('COMMIT');
@@ -139,6 +141,14 @@ export async function assertNonPrivilegedRuntimeRole(pool: Pool): Promise<void> 
     FROM pg_catalog.pg_roles r LEFT JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass('public.fl_flows')
     WHERE r.rolname = current_user`);
   if (result.rows[0]?.safe !== true) throw new Error('Runtime role must not be privileged, must not own or inherit ownership of public.fl_flows, and requires 0004 quota RPC migrations');
+}
+
+export async function assertEncKvWebhookSecretRefSupported(pool: Pool): Promise<void> {
+  const result = await pool.query<{ supported: boolean }>(`SELECT COALESCE(bool_or(pg_catalog.pg_get_constraintdef(oid) LIKE '%enc_kv:whs_%'), false) AS supported
+    FROM pg_catalog.pg_constraint
+    WHERE conrelid = pg_catalog.to_regclass('public.fl_trigger_subscriptions')
+      AND conname = 'fl_trigger_subscriptions_webhook_secret_ref_check'`);
+  if (result.rows[0]?.supported !== true) throw new Error('fl_trigger_subscriptions.webhook_secret_ref does not allow enc_kv: references; apply sql/0009_enc_kv_webhook_secret_ref.sql before enabling ARCHWAY_FLOWS_CALLBACK_ENCRYPTION_KEYS');
 }
 
 export interface SubscriptionLookup {

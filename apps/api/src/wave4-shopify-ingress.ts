@@ -81,6 +81,7 @@ const PII_CONTAINERS = new Set([
   'customer', 'billingaddress', 'shippingaddress', 'defaultaddress', 'addresses', 'clientdetails', 'destination',
   'originaddress', 'recipient', 'noteattributes',
 ]);
+const ORDER_NUMBER_NAME_RE = /^#[A-Za-z0-9_-]{1,32}$/;
 const SAFE_CONTAINER_LEAVES = new Set(['id', 'customerid', 'orderid', 'state', 'currency', 'country', 'countrycode', 'createdat', 'updatedat']);
 
 const normalizeKey = (key: string): string => key.replace(/[^A-Za-z0-9]/g, '').toLowerCase();
@@ -117,7 +118,9 @@ export function scrubEventPayload(value: unknown, depth = 0, insidePii = false):
     if (insidePii && SAFE_CONTAINER_LEAVES.has(norm) && !isObject(child) && !Array.isArray(child)) {
       out[key] = typeof child === 'string' && EMAIL_LIKE.test(child) ? REDACTED : child;
     } else if (PII_KEYS.has(norm)) {
-      out[key] = child === null || child === undefined ? child : REDACTED;
+      out[key] = !insidePii && norm === 'name' && typeof child === 'string' && ORDER_NUMBER_NAME_RE.test(child)
+        ? child
+        : child === null || child === undefined ? child : REDACTED;
     } else {
       out[key] = scrubEventPayload(child, depth + 1, insidePii || PII_CONTAINERS.has(norm));
     }

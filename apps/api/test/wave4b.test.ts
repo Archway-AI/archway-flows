@@ -447,7 +447,6 @@ test('Wave 4B OpenAPI discovery lists every new control plane route', async () =
     ['/v1/blobs/{digest}', 'get'],
     ['/v1/ingress/email/{token}', 'post'],
     ['/v1/agent-ops/summary', 'get'],
-    ['/v1/agent-ops/approvals/{runId}/decide', 'post'],
   ];
   for (const [path, method] of expected) assert.ok(spec.paths?.[path]?.[method], `${method.toUpperCase()} ${path}`);
   for (const path of ['/v1/connect/bindings', '/v1/agent-ops/summary', '/v1/runs/bulk-retry', '/v1/blobs']) {
@@ -500,9 +499,9 @@ test('Postgres 18 API: vendor webhook adapters provision Stripe, GitHub, Linear 
   assert.equal(replaced.status, 'replaced');
   assert.equal(replaced.webhook.webhookId, 'we_2Stripe');
   assert.deepEqual(calls.map(call => [call.method, call.url]), [
-    ['DELETE', 'https://api.stripe.com/v1/webhook_endpoints/we_1Stripe'],
     ['POST', 'https://api.stripe.com/v1/webhook_endpoints'],
-  ]);
+    ['DELETE', 'https://api.stripe.com/v1/webhook_endpoints/we_1Stripe'],
+  ], 'the replacement is registered before the superseded endpoint is removed');
 
   calls.length = 0;
   const githubToken = `ghp_${'g'.repeat(30)}`;
@@ -1396,9 +1395,9 @@ test('Postgres 18 API: bulk retry, bulk cancel, backfill and Agent Ops approvals
   await insertStep(pool, orgA, { runId: run('agent-bad'), nodeId: 'agent', status: 'failed', output: { totalTokens: 800, turnsUsed: 5 } });
   await insertRun(pool, orgA, ids, { id: run('agent-old'), status: 'succeeded', startedAtSec: clock.now - 20 * 86_400, triggerEventId: 'agent:handoff-0' });
   await insertRun(pool, orgA, ids, { id: run('gate-1'), status: 'waiting_approval', startedAtSec: clock.now - 400 });
-  await insertStep(pool, orgA, { runId: run('gate-1'), nodeId: 'gate', status: 'waiting_approval', actionId: 'act_gate_1' });
+  await insertStep(pool, orgA, { runId: run('gate-1'), nodeId: 'gate', status: 'waiting_approval', actionId: 'act_gate_1', output: { approvalUrl: 'https://ledger.example.test/approvals/act_gate_1' } });
   await insertRun(pool, orgA, ids, { id: run('gate-2'), status: 'waiting_approval', startedAtSec: clock.now - 300 });
-  await insertStep(pool, orgA, { runId: run('gate-2'), nodeId: 'gate', status: 'waiting_approval', actionId: 'act_gate_2' });
+  await insertStep(pool, orgA, { runId: run('gate-2'), nodeId: 'gate', status: 'waiting_approval', actionId: 'act_gate_2', output: { approvalUrl: 42 } });
   await insertRun(pool, orgA, ids, { id: run('gate-3'), status: 'waiting_approval', startedAtSec: clock.now - 200 });
   await insertStep(pool, orgA, { runId: run('gate-3'), nodeId: 'gate', status: 'waiting_approval' });
   await insertRun(pool, orgB, idsB, { id: run('gate-b'), status: 'waiting_approval', startedAtSec: clock.now - 200 });
@@ -1411,11 +1410,12 @@ test('Postgres 18 API: bulk retry, bulk cancel, backfill and Agent Ops approvals
     [summary.ok, summary.windowDays, summary.runs, summary.succeeded, summary.failed, summary.pendingApprovals, summary.totalTokens, summary.totalCostUsd, summary.avgTurns],
     [true, 7, 2, 1, 1, 3, 2000, 0.0125, 4],
   );
-  assert.deepEqual(summary.waitingApprovals.map((item: Json) => [item.runId, item.flowSlug, item.nodeId, item.decidable]), [
-    [run('gate-1'), flowSlug, 'gate', true],
-    [run('gate-2'), flowSlug, 'gate', true],
-    [run('gate-3'), flowSlug, 'gate', false],
+  assert.deepEqual(summary.waitingApprovals.map((item: Json) => [item.runId, item.flowSlug, item.nodeId, item.actionId, item.approvalUrl]), [
+    [run('gate-1'), flowSlug, 'gate', 'act_gate_1', 'https://ledger.example.test/approvals/act_gate_1'],
+    [run('gate-2'), flowSlug, 'gate', 'act_gate_2', null],
+    [run('gate-3'), flowSlug, 'gate', null, null],
   ]);
+  assert.ok(summary.waitingApprovals.every((item: Json) => !('decidable' in item)));
   assert.deepEqual(summary.handoffs, { total: 0, recent: [] });
   assert.deepEqual(summary.activeAgents, []);
   assert.deepEqual(summary.callbackOutbox, { registeredCallbacks: 0, pending: 0, retrying: 0, maxAttempts: 0, oldestAgeSec: 0, health: 'idle' });
@@ -1423,43 +1423,10 @@ test('Postgres 18 API: bulk retry, bulk cancel, backfill and Agent Ops approvals
   const summaryB = await body(await app.request('/v1/agent-ops/summary', { headers: bearer(tokAdminB) }));
   assert.deepEqual([summaryB.runs, summaryB.totalTokens, summaryB.waitingApprovals.map((item: Json) => item.runId)], [0, 0, [run('gate-b')]]);
 
-  const decide = (token: string, runId: string, input: unknown, target: App = app) => post(token, `/v1/agent-ops/approvals/${runId}/decide`, input, target);
-  assert.equal((await decide(tokViewerA, run('gate-1'), { decision: 'approved' })).status, 403);
-  assert.equal((await decide(tokEditorA, run('gate-1'), { decision: 'maybe' })).status, 400);
-  assert.equal((await decide(tokEditorA, run('gate-1'), { decision: 'approved', reason: `token sk_live_${'e'.repeat(24)}` })).status, 400);
-  assert.equal((await decide(tokEditorA, run('missing'), { decision: 'approved' })).status, 404);
-  assert.equal((await decide(tokEditorA, run('gate-b'), { decision: 'approved' })).status, 404, 'another org approval is invisible');
-  const notWaiting = await decide(tokEditorA, run('succeeded'), { decision: 'approved' });
-  assert.deepEqual([notWaiting.status, notWaiting.body.error], [409, 'not_waiting_approval']);
-  const noAction = await decide(tokEditorA, run('gate-3'), { decision: 'approved' });
-  assert.deepEqual([noAction.status, noAction.body.error], [409, 'approval_action_unavailable']);
-  const wrongNode = await decide(tokEditorA, run('gate-1'), { decision: 'approved', nodeId: 'other_gate' });
-  assert.deepEqual([wrongNode.status, wrongNode.body.error], [409, 'not_waiting_approval']);
+  const removed = await app.request(`/v1/agent-ops/approvals/${run('gate-1')}/decide`, { method: 'POST', headers: bearer(tokEditorA), body: JSON.stringify({ decision: 'approved' }) });
+  assert.equal(removed.status, 404);
   assert.equal(cancelling.log.decisions.length, 0);
-
-  const approved = await decide(tokApproverA, run('gate-1'), { decision: 'approved', reason: 'checked the order' });
-  assert.deepEqual([approved.status, approved.body], [200, { ok: true, runId: run('gate-1'), nodeId: 'gate', actionId: 'act_gate_1', decision: 'approved', signalled: true }]);
-  assert.deepEqual(cancelling.log.decisions, [{
-    workflowId: `${orgA}:wf:${run('gate-1')}`, orgId: orgA, actionId: 'act_gate_1', decision: 'approved', decidedAt: new Date(clock.now * 1000).toISOString(), reason: 'checked the order',
-  }]);
-  const repeat = await decide(tokEditorA, run('gate-1'), { decision: 'rejected' });
-  assert.deepEqual([repeat.status, repeat.body.error], [409, 'already_decided']);
-  assert.equal(cancelling.log.decisions.length, 1, 'a second decision never reaches the worker');
-  const rejected = await decide(tokEditorA, run('gate-2'), { decision: 'rejected' });
-  assert.deepEqual([rejected.status, rejected.body.decision], [200, 'rejected']);
-  assert.deepEqual([cancelling.log.decisions[1]!.decision, cancelling.log.decisions[1]!.actionId, 'reason' in cancelling.log.decisions[1]!], ['declined', 'act_gate_2', false]);
-  assert.equal(await auditCount(pool, orgA, 'approval.decided'), 2);
-  assert.equal(await auditCount(pool, orgB, 'approval.decided'), 0);
-
-  const failingSignal = recordingStarter({ async signalDecision() { throw new Error('bridge down'); } });
-  const failingApp = createApp({ ...common, workflowStarter: failingSignal.starter as never });
-  await insertRun(pool, orgA, ids, { id: run('gate-4'), status: 'waiting_approval', startedAtSec: clock.now - 100 });
-  await insertStep(pool, orgA, { runId: run('gate-4'), nodeId: 'gate', status: 'waiting_approval', actionId: 'act_gate_4' });
-  const signalDown = await decide(tokEditorA, run('gate-4'), { decision: 'approved' }, failingApp);
-  assert.deepEqual([signalDown.status, signalDown.body.error], [503, 'decision_signal_failed']);
-  assert.equal((await decide(tokEditorA, run('gate-4'), { decision: 'approved' })).status, 200, 'a failed signal releases the claim so the decision can be retried');
-  const noSignalApp = createApp({ ...common, workflowStarter: { startWorkflow: recordingStarter().starter.startWorkflow } as never });
-  assert.equal((await decide(tokEditorA, run('gate-3'), { decision: 'approved' }, noSignalApp)).status, 503);
+  assert.equal(await auditCount(pool, orgA, 'approval.decided'), 0);
 });
 
 test('Postgres 18 API: blobs stay inside the org directory, public form and chat metadata leak nothing, and email ingress stores org-scoped attachments', async (t) => {
@@ -1623,6 +1590,8 @@ test('Postgres 18 API: blobs stay inside the org directory, public form and chat
       title: 'Ops Request',
       description: 'Tell us what you need.',
       submitLabel: 'Send',
+      brandName: 'Acme Outfitters',
+      brandLogoUrl: 'https://cdn.example.test/brand/acme.png?v=2',
       filter: { op: 'neq', path: 'fields.priority', value: 'spam' },
       fields: [
         { name: 'email', label: 'Email', type: 'email', required: true },
@@ -1634,7 +1603,7 @@ test('Postgres 18 API: blobs stay inside the org directory, public form and chat
     edges: [{ from: 'form_start', port: 'out', to: 'reply' }],
   });
   await publishFlow(app, tokEditorA, flowDefinition(chatSlug, {
-    id: 'chat_start', type: 'chat', authMode: 'authenticated', title: 'Ops Assistant', welcomeMessage: 'How can we help?', sessionKeyPath: 'metadata.thread_key', maxMessageBytes: 512,
+    id: 'chat_start', type: 'chat', authMode: 'authenticated', title: 'Ops Assistant', welcomeMessage: 'How can we help?', shopName: 'Acme Shop', shopLogoUrl: 'https://cdn.example.test/shop.svg', sessionKeyPath: 'metadata.thread_key', maxMessageBytes: 512,
   }));
   const formToken = (await body(await app.request(`/v1/flows/${formSlug}/form-token`, { method: 'POST', headers: bearer(tokEditorA), body: JSON.stringify({ webhook_secret_ref: 'vault:forms/hmac' }) }))).token as string;
   const chatToken = (await body(await app.request(`/v1/flows/${chatSlug}/chat-token`, { method: 'POST', headers: bearer(tokEditorA), body: '{}' }))).token as string;
@@ -1651,19 +1620,41 @@ test('Postgres 18 API: blobs stay inside the org directory, public form and chat
     title: 'Ops Request',
     description: 'Tell us what you need.',
     submitLabel: 'Send',
+    brandName: 'Acme Outfitters',
+    brandLogoUrl: 'https://cdn.example.test/brand/acme.png?v=2',
     fields: [
       { name: 'email', label: 'Email', type: 'email', required: true },
       { name: 'priority', label: 'Priority', type: 'select', required: true, options: ['low', 'urgent', 'spam'] },
       { name: 'details', label: 'Details', type: 'textarea', required: false, placeholder: 'Describe the request' },
     ],
     authMode: 'public_signed',
+    requiresSignature: true,
     active: true,
   });
   assert.deepEqual(await body(await app.request(`/v1/ingress/forms/${formToken}`)), JSON.parse(formText), 'the plural form path serves the same metadata');
   const chatMeta = await app.request(`/v1/ingress/chat/${chatToken}`);
   assert.equal(chatMeta.status, 200);
   const chatText = await chatMeta.text();
-  assert.deepEqual(JSON.parse(chatText), { ok: true, kind: 'chat', title: 'Ops Assistant', welcomeMessage: 'How can we help?', authMode: 'authenticated', active: true });
+  assert.deepEqual(JSON.parse(chatText), { ok: true, kind: 'chat', title: 'Ops Assistant', welcomeMessage: 'How can we help?', brandName: 'Acme Shop', brandLogoUrl: 'https://cdn.example.test/shop.svg', authMode: 'authenticated', requiresSignature: false, active: true });
+  const unsafeLogos: Array<[string, string]> = [
+    ['javascript', 'javascript:alert(1)'],
+    ['http', 'http://cdn.example.test/logo.png'],
+    ['control', 'https://cdn.example.test/lo\u0001go.png'],
+    ['long', `https://cdn.example.test/${'a'.repeat(520)}.png`],
+    ['data', 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4='],
+  ];
+  const credentialedSlug = `w4-logo-credentials-${suffix}`;
+  assert.equal((await app.request('/v1/flows', { method: 'POST', headers: bearer(tokEditorA), body: JSON.stringify({ slug: credentialedSlug, title: 'Logo Check' }) })).status, 201);
+  const credentialed = await app.request(`/v1/flows/w4-logo-credentials-${suffix}/versions`, { method: 'POST', headers: bearer(tokEditorA), body: JSON.stringify(flowDefinition(`w4-logo-credentials-${suffix}`, { id: 'chat_start', type: 'chat', authMode: 'authenticated', brandLogoUrl: 'https://user:pass@cdn.example.test/logo.png' })) });
+  assert.equal(credentialed.status, 422, 'a logo URL with credentials never reaches a published flow');
+  for (const [label, logo] of unsafeLogos) {
+    const unsafeSlug = `w4-logo-${label}-${suffix}`;
+    await publishFlow(app, tokEditorA, flowDefinition(unsafeSlug, { id: 'chat_start', type: 'chat', authMode: 'authenticated', title: 'Logo Check', brandName: 'B'.repeat(121), shopName: 'Fallback Shop', shopLogoUrl: 'https://cdn.example.test/fallback.png', brandLogoUrl: logo }));
+    const unsafeToken = (await body(await app.request(`/v1/flows/${unsafeSlug}/chat-token`, { method: 'POST', headers: bearer(tokEditorA), body: '{}' }))).token as string;
+    const unsafeMeta = await body(await app.request(`/v1/ingress/chat/${unsafeToken}`));
+    assert.equal(unsafeMeta.brandLogoUrl, undefined, label);
+    assert.equal(unsafeMeta.brandName, undefined, `${label} overlong brandName is dropped, not truncated`);
+  }
   assert.deepEqual(await body(await app.request(`/v1/ingress/chats/${chatToken}`)), JSON.parse(chatText), 'the plural chat path serves the same metadata');
   const formIds = await flowIds(pool, orgA, formSlug);
   for (const leaked of [orgA, formSlug, chatSlug, formIds.flowId, formIds.versionId, 'vault:forms/hmac', formSecret, 'respond_to_webhook', 'internal-node-config', 'Internal intake pipeline', 'filter', 'sessionKeyPath', 'thread_key', 'maxMessageBytes', 'store-primary', formToken, chatToken]) {

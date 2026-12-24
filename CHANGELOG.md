@@ -4,6 +4,18 @@ All notable changes to Archway Flows are documented in this file.
 
 ## [Unreleased]
 
+### Vendor webhook lifecycle
+- Added `sql/0009_enc_kv_webhook_secret_ref.sql`, which lets `fl_trigger_subscriptions.webhook_secret_ref` hold `enc_kv:` references to sealed signing secrets. Existing installations apply it with the other transactional migrations, between `sql/0005_agent_ops_quota_reap_ids.sql` and `sql/setup-app-role.sql`. The API refuses to start with `ARCHWAY_FLOWS_CALLBACK_ENCRYPTION_KEYS` set until it is applied.
+- A webhook whose vendor-generated signing secret is replaced, rolled back or removed also deletes the sealed secret row, so no `vendor:webhook_secrets` rows are left behind.
+- A change to the credential reference behind a Connect binding is detected as drift. The old endpoint is deleted with the credential it was created with and the new one is created with the new credential.
+- Publishing a flow while an earlier version is still reconciling no longer leaves the new version without a webhook. Publish and `/v1/config/apply` report reconcile failures and busy flows in `vendor_webhooks` instead of dropping them.
+
+### Agent ops
+- Removed `POST /v1/agent-ops/approvals/:runId/decide`. Approvals are decided in the Action Ledger. Each entry in `waitingApprovals` from `GET /v1/agent-ops/summary` now carries `actionId` and `approvalUrl` instead of `decidable`.
+
+### Public forms and chat
+- `GET /v1/ingress/forms/:token` and `GET /v1/ingress/chat/:token` return `brandName` and an `https://` `brandLogoUrl` when the trigger sets them.
+
 ### Run lists
 - Added `sql/0008_run_list_indexes.sql`, a concurrent index for the newest runs of an organization. Existing installations apply it outside a transaction, as with `sql/0006_agent_callback_indexes.sql`.
 - `GET /v1/runs` accepts several statuses with commas between them. A run that waits for approval in one branch is found with `waiting_approval`, no longer with `running`. The MCP tool `archway_flows_list_runs` follows the same rule. Runs from both lists and from `GET /v1/runs/:runId` carry `awaiting_approval`, and one run now carries the same `flow_title`, `trigger` and `pending_action_id` as in the list.
