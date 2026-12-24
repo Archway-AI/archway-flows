@@ -58,6 +58,11 @@ describe('reading a file', () => {
     expect(readImport(JSON.stringify(shopify), 'mine')).toMatchObject({ kind: 'flow', source: 'shopify', ok: true, definition: { slug: 'mine' } });
   });
 
+  it('keeps every step of a Shopify Flow export that lists named steps as nodes', () => {
+    const named = { name: shopify.name, nodes: shopify.steps.map(step => ({ ...step, name: step.id })) };
+    expect(readImport(JSON.stringify(named), '')).toMatchObject({ kind: 'flow', source: 'shopify', mappedNodes: 2 });
+  });
+
   it('refuses in words what is none of these, is too large, or has an address name that cannot be used', () => {
     for (const text of ['{"nodes": [', '[]', '7', '{"hello":"world"}']) {
       expect(readImport(text, ''), text).toMatchObject({ kind: 'error', message: expect.stringMatching(/^This is not an export/) });

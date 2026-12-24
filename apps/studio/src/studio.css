@@ -221,6 +221,16 @@ a {
   padding: 0 0 2rem;
 }
 
+.studio-section {
+  margin-top: 2rem;
+}
+
+.studio-section > h2 {
+  margin: 0 0 0.75rem;
+  font-size: 1rem;
+  font-weight: 600;
+}
+
 .studio-toolbar {
   display: flex;
   flex-wrap: wrap;
@@ -1100,6 +1110,7 @@ a {
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
+  margin: 0;
   padding: 0.75rem 1.5rem;
   border-bottom: 1px solid var(--ds-line);
   background-color: var(--studio-panel);
