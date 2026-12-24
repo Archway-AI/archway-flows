@@ -76,13 +76,13 @@ const routes: Record<string, string[]> = {
   'crm-b2b-deal-to-quote': ['crm_deal_stage_changed', 'crm_get_deal', 'branch', 'approval', 'crm_issue_quote'],
   'crm-renewal-risk-escalation': ['billing_attempt_failed', 'crm_create_task', 'slack_postMessage'],
   'estate-vip-churn-rescue': [
-    'cancellation_requested', 'subscriptions_get_contract_health', 'crm_get_account_health', 'compare_datasets', 'compare_datasets', 'branch',
+    'cancellation_requested', 'subscriptions_get_contract_health', 'crm_get_account_health', 'compare_datasets', 'compare_datasets', 'code', 'branch',
     'code', 'helpdesk_create_ticket', 'crm_create_task', 'campaigns_pause_profile_promotions', 'code', 'branch',
-    'approval', 'subscriptions_apply_retention_offer_if_unchanged', 'compare_datasets', 'branch', 'helpdesk_tag_ticket',
+    'approval', 'subscriptions_apply_retention_offer_if_unchanged', 'code', 'branch', 'helpdesk_tag_ticket',
   ],
   'estate-negative-review-escalation': [
     'review_published', 'reviews_get_review_state', 'code', 'commerce_get_order', 'compare_datasets', 'crm_get_account_health',
-    'branch', 'switch', 'helpdesk_create_ticket_if_no_open', 'crm_log_activity', 'campaigns_add_suppression_tag',
+    'branch', 'switch', 'helpdesk_create_ticket_if_no_open', 'branch', 'crm_log_activity', 'campaigns_add_suppression_tag',
   ],
   'estate-convert-high-intent-crm-handoff': [
     'high_intent_abandoned', 'code', 'branch', 'wait', 'convert_get_visitor_funnel', 'convert_get_experiment_state',
@@ -855,7 +855,7 @@ test('an oversized order number cannot break ticket creation or CRM logging', as
   assert.equal(args('open_sla_ticket').note, 'Order ord_789 is paid. Reply within the priority service window.');
   assert.equal(
     args('log_account_risk').body,
-    'A low rating on order ord_789 opened Helpdesk ticket ticket_1. Account health was watch at the time.',
+    'A low rating on order ord_789 linked Helpdesk ticket ticket_1. Account health was watch at the time.',
   );
   assert.equal(args('log_account_risk').external_id, escalationKeys('review_789', 'alert_789').activityKey);
   assert.ok(isObject(args('tag_suppression')));
@@ -1235,7 +1235,7 @@ test('VIP churn rescue qualifies on tier or lifetime value and gates the offer b
     });
     assert.ok(run.ok, run.error);
     assert.equal(run.steps.some(s => s.type === 'approval'), qualifies, `${tier}/${accountTier}/${lifetime_value_cents}`);
-    assert.equal(run.steps.some(s => s.skippedWrite), qualifies);
+    assert.equal(toolWrites(flow, run).length > 0, qualifies);
   }
   const approval = flow.nodes.find(n => n.type === 'approval')!;
   const offer = flow.nodes.find(n => n.tool === 'subscriptions_apply_retention_offer_if_unchanged')!;
@@ -1353,7 +1353,7 @@ test('the retention discount is the largest whole percent up to 15 that stays wi
   }
 });
 
-test('a cancellation request that already received a retention offer exits cleanly before opening tickets or proposing approval', async () => {
+test('a cancellation request that already received a retention offer or lacks valid CAS fields exits cleanly before opening tickets or proposing approval', async () => {
   const flow = crossEstateFlow('estate-vip-churn-rescue');
   const subscription = flow.pinData?.refresh_subscription;
   assert.ok(isObject(subscription));
@@ -1364,11 +1364,22 @@ test('a cancellation request that already received a retention offer exits clean
     b: [{ cancellation_request_id: { $expr: "coalesce(steps.refresh_subscription.output.retention_offer_applied_for_request_id, '')" } }],
     keyField: 'cancellation_request_id',
   });
+  const validator = flow.nodes.find(n => n.id === 'validate_contract_state')!;
+  assert.equal(validator.type, 'code');
+  assert.equal(validator.language, 'javascript');
+  assert.equal(validator.sideEffects, 'none');
+  assert.ok(typeof validator.code === 'string');
+  assert.doesNotMatch(validator.code, /\/\/|\/\*|\*\/|#/);
+  assert.deepEqual(validator.input, { contract: { $expr: 'steps.refresh_subscription.output' } });
+  assert.deepEqual(flow.pinData?.validate_contract_state, runCodeNode(validator, { contract: subscription }));
   const gate = flow.nodes.find(n => n.id === 'vip_still_cancelling')!;
   assert.ok(isObject(gate.condition) && Array.isArray(gate.condition.children));
   assert.deepEqual(gate.condition.children[3], {
     op: 'none', path: 'steps.compare_prior_offer.output.same',
     where: { op: 'exists', path: 'cancellation_request_id', value: true },
+  });
+  assert.deepEqual(gate.condition.children[4], {
+    op: 'eq', path: 'steps.validate_contract_state.output.valid', value: true,
   });
   const health = tools.subscriptions_get_contract_health!.outputSchema;
   for (const [appliedFor, proceeds] of [
@@ -1376,25 +1387,68 @@ test('a cancellation request that already received a retention offer exits clean
   ] as const) {
     const live = { ...subscription, retention_offer_applied_for_request_id: appliedFor };
     assert.ok(matchesJsonSchema(live, health), String(appliedFor));
-    const run = await simulateFlowDryRun(flow, { pinData: { refresh_subscription: live }, strictKernelExpr: true });
+    const validated = runCodeNode(validator, { contract: live });
+    assert.deepEqual(validated, { valid: proceeds }, String(appliedFor));
+    const run = await simulateFlowDryRun(flow, {
+      pinData: { refresh_subscription: live, validate_contract_state: validated },
+      strictKernelExpr: true,
+    });
     assert.ok(run.ok, run.error);
     assert.equal(run.executedExternalWrites, 0);
     assert.equal(run.steps.some(s => s.nodeId === 'approve_retention'), proceeds, String(appliedFor));
     assert.equal(toolWrites(flow, run).length > 0, proceeds, String(appliedFor));
     if (!proceeds) assert.equal(run.steps.at(-1)?.nodeId, gate.id);
   }
+  const { retention_offer_applied_for_request_id: _prior, ...missingPrior } = subscription;
+  const { contract_revision: _rev, ...missingRevision } = subscription;
+  const { currency: _curr, ...missingCurrency } = subscription;
+  const { next_billing_at: _next, ...unscheduledSub } = subscription;
+  assert.deepEqual(runCodeNode(validator, { contract: unscheduledSub }), { valid: true });
+  assert.deepEqual(runCodeNode(validator, { contract: { ...subscription, next_billing_at: null } }), { valid: true });
+  for (const malformed of [
+    missingPrior,
+    { ...subscription, retention_offer_applied_for_request_id: '' },
+    { ...subscription, retention_offer_applied_for_request_id: '   ' },
+    { ...subscription, retention_offer_applied_for_request_id: false },
+    missingRevision,
+    { ...subscription, contract_revision: '' },
+    { ...subscription, contract_revision: '   ' },
+    missingCurrency,
+    { ...subscription, currency: 'US' },
+    { ...subscription, amount_cents: -1 },
+    { ...subscription, amount_cents: 12.5 },
+    { ...subscription, next_billing_at: '' },
+    { ...subscription, next_billing_at: '   ' },
+    { ...subscription, next_billing_at: 123 },
+    null,
+    {},
+  ]) {
+    const validated = runCodeNode(validator, { contract: malformed });
+    assert.deepEqual(validated, { valid: false }, JSON.stringify(malformed));
+    if (isObject(malformed)) {
+      const run = await simulateFlowDryRun(flow, {
+        pinData: { refresh_subscription: malformed, validate_contract_state: validated },
+        strictKernelExpr: true,
+      });
+      assert.ok(run.ok, run.error);
+      assert.equal(toolWrites(flow, run).length, 0, JSON.stringify(malformed));
+      assert.equal(run.steps.some(s => s.nodeId === 'approve_retention'), false, JSON.stringify(malformed));
+      assert.equal(run.steps.at(-1)?.nodeId, gate.id, JSON.stringify(malformed));
+    }
+  }
 });
 
-test('the approved retention write connects directly to Connect with all six atomic CAS preconditions and enforces conflict_reason null', async () => {
+test('the approved retention write connects directly to Connect with all six atomic CAS preconditions and reconciles already-applied vs stale cleanly', async () => {
   const flow = crossEstateFlow('estate-vip-churn-rescue');
   const approval = flow.nodes.find(n => n.type === 'approval')!;
   const write = flow.nodes.find(n => n.id === 'apply_retention_offer')!;
+  const verify = flow.nodes.find(n => n.id === 'verify_applied_outcome')!;
   const descriptor = tools.subscriptions_apply_retention_offer_if_unchanged!;
   assert.equal(write.tool, 'subscriptions_apply_retention_offer_if_unchanged');
   assert.equal(write.schemaHash, descriptor.schemaHash);
   assert.equal(write.schemaHash, 'sha256:bd3af50284f109cf5810b3d969b73665279d7efb1789b345578d02a5d221edf2');
   assert.equal(approval.governedSchemaHash, write.schemaHash);
-  for (const removed of ['recheck_subscription', 'compare_terms', 'still_eligible_after_approval']) {
+  for (const removed of ['recheck_subscription', 'compare_terms', 'still_eligible_after_approval', 'verify_applied_contract']) {
     assert.equal(flow.nodes.some(n => n.id === removed), false, removed);
     assert.equal(Object.hasOwn(flow.pinData ?? {}, removed), false, removed);
     assert.equal(Object.hasOwn(flow.ui?.positions ?? {}, removed), false, removed);
@@ -1469,52 +1523,99 @@ test('the approved retention write connects directly to Connect with all six ato
   assert.equal(later.expected_currency, 'CAD');
   assert.equal(later.expected_next_billing_at, null);
   const gate = flow.nodes.find(n => n.id === 'offer_was_applied')!;
+  const alreadyGate = flow.nodes.find(n => n.id === 'offer_already_applied_elsewhere')!;
+  const alreadyExit = flow.nodes.find(n => n.id === 'offer_already_applied_for_request')!;
+  assert.equal(verify.type, 'code');
+  assert.equal(verify.sideEffects, 'none');
   assert.deepEqual(gate, {
     id: 'offer_was_applied', type: 'branch',
     condition: {
       op: 'and',
       children: [
+        { op: 'eq', path: 'steps.verify_applied_outcome.output.applied', value: true },
         { op: 'eq', path: 'steps.apply_retention_offer.output.applied', value: true },
         { op: 'eq', path: 'steps.apply_retention_offer.output.conflict_reason', value: null },
-        {
-          op: 'any', path: 'steps.verify_applied_contract.output.same',
-          where: {
-            op: 'and',
-            children: [
-              { op: 'neq', path: 'contract_id', value: '' },
-              { op: 'neq', path: 'cancellation_request_id', value: '' },
-            ],
-          },
-        },
       ],
     },
   });
-  assert.deepEqual(flow.edges.filter(e => e.from === write.id).map(e => [e.port, e.to]), [['out', 'verify_applied_contract']]);
-  assert.deepEqual(flow.edges.filter(e => e.from === 'verify_applied_contract').map(e => [e.port, e.to]), [['out', gate.id]]);
+  assert.deepEqual(alreadyGate, {
+    id: 'offer_already_applied_elsewhere', type: 'branch',
+    condition: {
+      op: 'and',
+      children: [
+        { op: 'eq', path: 'steps.verify_applied_outcome.output.already_applied', value: true },
+        { op: 'eq', path: 'steps.apply_retention_offer.output.applied', value: false },
+        { op: 'eq', path: 'steps.apply_retention_offer.output.conflict_reason', value: 'offer_already_applied_for_request' },
+      ],
+    },
+  });
+  assert.deepEqual(alreadyExit, {
+    id: 'offer_already_applied_for_request', type: 'transform', output: { reason: 'offer-already-applied-for-request' },
+  });
+  assert.deepEqual(flow.edges.filter(e => e.from === write.id).map(e => [e.port, e.to]), [['out', verify.id]]);
+  assert.deepEqual(flow.edges.filter(e => e.from === verify.id).map(e => [e.port, e.to]), [['out', gate.id]]);
   assert.deepEqual(flow.edges.filter(e => e.from === gate.id).map(e => [e.port, e.to]), [
-    ['true', 'tag_offer_applied'], ['false', 'tag_offer_stale'],
+    ['true', 'tag_offer_applied'], ['false', alreadyGate.id],
   ]);
+  assert.deepEqual(flow.edges.filter(e => e.from === alreadyGate.id).map(e => [e.port, e.to]), [
+    ['true', alreadyExit.id], ['false', 'tag_offer_stale'],
+  ]);
+  assert.deepEqual(flow.edges.filter(e => e.from === alreadyExit.id), []);
   assert.deepEqual(flow.edges.filter(e => e.to === 'tag_offer_applied').map(e => [e.from, e.port]), [[gate.id, 'true']]);
   const stale = flow.nodes.find(n => n.id === 'tag_offer_stale')!;
   assert.equal(stale.sideEffects, 'idempotent');
   assert.equal(stale.warrantRef, undefined);
-  for (const conflict_reason of ['offer_already_applied_for_request', 'revision_mismatch', 'terms_changed', 'cancellation_inactive']) {
+  const runOutcome = async (result: unknown) => {
+    const verified = runCodeNode(verify, {
+      result,
+      expected_contract_id: 'contract_456',
+      expected_cancellation_request_id: 'cancel_req_456',
+    });
+    const run = await simulateFlowDryRun(flow, {
+      pinData: { apply_retention_offer: result, verify_applied_outcome: verified },
+      strictKernelExpr: true,
+    });
+    assert.ok(run.ok, run.error);
+    return { verified, run, ids: run.steps.map(s => s.nodeId) };
+  };
+  const alreadyApplied = {
+    applied: false,
+    contract_id: 'contract_456',
+    cancellation_request_id: 'cancel_req_456',
+    contract_revision: 'rev_0008',
+    conflict_reason: 'offer_already_applied_for_request',
+  };
+  assert.ok(matchesJsonSchema(alreadyApplied, descriptor.outputSchema));
+  const reconciled = await runOutcome(alreadyApplied);
+  assert.deepEqual(reconciled.verified, { outcome: 'already_applied', applied: false, already_applied: true });
+  assert.equal(reconciled.ids.includes('tag_offer_applied'), false);
+  assert.equal(reconciled.ids.includes('tag_offer_stale'), false);
+  assert.deepEqual(reconciled.ids.slice(-5), [
+    'apply_retention_offer', 'verify_applied_outcome', 'offer_was_applied', 'offer_already_applied_elsewhere', 'offer_already_applied_for_request',
+  ]);
+  assert.deepEqual(reconciled.run.steps.at(-1)?.output, { reason: 'offer-already-applied-for-request' });
+  for (const conflict_reason of ['revision_mismatch', 'terms_changed', 'cancellation_inactive']) {
     const refused = {
       applied: false, contract_id: 'contract_456', cancellation_request_id: 'cancel_req_456', contract_revision: 'rev_0009', conflict_reason,
     };
     assert.ok(matchesJsonSchema(refused, descriptor.outputSchema), conflict_reason);
-    const run = await simulateFlowDryRun(flow, { pinData: { apply_retention_offer: refused }, strictKernelExpr: true });
-    assert.ok(run.ok, run.error);
-    const ids = run.steps.map(s => s.nodeId);
-    assert.equal(ids.includes('tag_offer_applied'), false, conflict_reason);
-    assert.deepEqual(ids.slice(-4), ['apply_retention_offer', 'verify_applied_contract', 'offer_was_applied', 'tag_offer_stale'], conflict_reason);
+    const staleRun = await runOutcome(refused);
+    assert.equal(staleRun.ids.includes('tag_offer_applied'), false, conflict_reason);
+    assert.equal(staleRun.ids.includes('offer_already_applied_for_request'), false, conflict_reason);
+    assert.deepEqual(staleRun.ids.slice(-5), [
+      'apply_retention_offer', 'verify_applied_outcome', 'offer_was_applied', 'offer_already_applied_elsewhere', 'tag_offer_stale',
+    ], conflict_reason);
     const contradictory = { ...refused, applied: true };
-    const blocked = await simulateFlowDryRun(flow, { pinData: { apply_retention_offer: contradictory }, strictKernelExpr: true });
-    assert.ok(blocked.ok, blocked.error);
-    const blockedIds = blocked.steps.map(s => s.nodeId);
-    assert.equal(blockedIds.includes('tag_offer_applied'), false, `contradictory ${conflict_reason}`);
-    assert.deepEqual(blockedIds.slice(-4), ['apply_retention_offer', 'verify_applied_contract', 'offer_was_applied', 'tag_offer_stale'], `contradictory ${conflict_reason}`);
+    const blocked = await runOutcome(contradictory);
+    assert.equal(blocked.ids.includes('tag_offer_applied'), false, `contradictory ${conflict_reason}`);
+    assert.deepEqual(blocked.ids.slice(-5), [
+      'apply_retention_offer', 'verify_applied_outcome', 'offer_was_applied', 'offer_already_applied_elsewhere', 'tag_offer_stale',
+    ], `contradictory ${conflict_reason}`);
   }
+  const contradictoryAlready = await runOutcome({ ...alreadyApplied, applied: true });
+  assert.equal(contradictoryAlready.ids.includes('tag_offer_applied'), false);
+  assert.equal(contradictoryAlready.ids.includes('offer_already_applied_for_request'), false);
+  assert.equal(contradictoryAlready.ids.at(-1), 'tag_offer_stale');
 });
 
 test('the experiment guardrail must report healthy or warning before any handoff write', async () => {
@@ -1702,25 +1803,41 @@ test('an approval granted for one cancellation request never discounts a later r
   assert.ok(isObject(unchanged.requested[0]));
   assert.equal(unchanged.requested[0].cancellation_request_id, 'cancel_req_456');
   assert.equal(unchanged.ids.at(-1), 'tag_offer_applied');
-  for (const conflict_reason of ['cancellation_inactive', 'offer_already_applied_for_request'] as const) {
-    const conflict = await decide({
-      apply_retention_offer: {
-        applied: false,
-        contract_id: 'contract_456',
-        cancellation_request_id: 'cancel_req_456',
-        contract_revision: 'rev_0008',
-        conflict_reason,
-      },
-    });
-    assert.equal(conflict.requested.length, 1);
-    assert.equal(conflict.ids.includes('tag_offer_applied'), false);
-    assert.deepEqual(conflict.ids.slice(conflict.ids.indexOf(approval.id) + 1), [
-      'apply_retention_offer', 'verify_applied_contract', 'offer_was_applied', 'tag_offer_stale',
-    ]);
-    const stale = conflict.run.steps.find(s => s.nodeId === 'tag_offer_stale')?.output;
-    assert.ok(isObject(stale) && isObject(stale.args));
-    assert.equal(stale.args.tag, 'retention-offer-not-applied-terms-changed');
-  }
+  const verify = flow.nodes.find(n => n.id === 'verify_applied_outcome')!;
+  const inactiveResult = {
+    applied: false,
+    contract_id: 'contract_456',
+    cancellation_request_id: 'cancel_req_456',
+    contract_revision: 'rev_0008',
+    conflict_reason: 'cancellation_inactive',
+  };
+  const conflict = await decide({
+    apply_retention_offer: inactiveResult,
+    verify_applied_outcome: runCodeNode(verify, {
+      result: inactiveResult, expected_contract_id: 'contract_456', expected_cancellation_request_id: 'cancel_req_456',
+    }),
+  });
+  assert.equal(conflict.requested.length, 1);
+  assert.equal(conflict.ids.includes('tag_offer_applied'), false);
+  assert.deepEqual(conflict.ids.slice(conflict.ids.indexOf(approval.id) + 1), [
+    'apply_retention_offer', 'verify_applied_outcome', 'offer_was_applied', 'offer_already_applied_elsewhere', 'tag_offer_stale',
+  ]);
+  const stale = conflict.run.steps.find(s => s.nodeId === 'tag_offer_stale')?.output;
+  assert.ok(isObject(stale) && isObject(stale.args));
+  assert.equal(stale.args.tag, 'retention-offer-not-applied-terms-changed');
+  const alreadyResult = { ...inactiveResult, conflict_reason: 'offer_already_applied_for_request' };
+  const duplicate = await decide({
+    apply_retention_offer: alreadyResult,
+    verify_applied_outcome: runCodeNode(verify, {
+      result: alreadyResult, expected_contract_id: 'contract_456', expected_cancellation_request_id: 'cancel_req_456',
+    }),
+  });
+  assert.equal(duplicate.requested.length, 1);
+  assert.equal(duplicate.ids.includes('tag_offer_applied'), false);
+  assert.equal(duplicate.ids.includes('tag_offer_stale'), false);
+  assert.deepEqual(duplicate.ids.slice(duplicate.ids.indexOf(approval.id) + 1), [
+    'apply_retention_offer', 'verify_applied_outcome', 'offer_was_applied', 'offer_already_applied_elsewhere', 'offer_already_applied_for_request',
+  ]);
   for (const active_cancellation_request_id of ['cancel_req_457', null, '']) {
     const superseded = await decide({ refresh_subscription: { ...before, active_cancellation_request_id } });
     assert.deepEqual(superseded.requested, []);
@@ -1772,16 +1889,38 @@ test('the refreshed review decides between opening a ticket, finishing an open e
     id: 'route_escalation', type: 'switch', cases: [mode('create_ticket'), mode('recover_downstream')],
   });
   assert.doesNotMatch(JSON.stringify(flow.nodes.filter(n => ['branch', 'switch'].includes(n.type))), /open_ticket_id/);
+  assert.deepEqual(flow.nodes.find(n => n.id === 'ticket_was_opened'), {
+    id: 'ticket_was_opened', type: 'branch',
+    condition: {
+      op: 'and',
+      children: [
+        { op: 'exists', path: 'steps.open_sla_ticket.output.ticket_id', value: true },
+        { op: 'starts_with', path: 'steps.open_sla_ticket.output.ticket_id', value: '' },
+        { op: 'neq', path: 'steps.open_sla_ticket.output.ticket_id', value: '' },
+        {
+          op: 'or',
+          children: [
+            { op: 'eq', path: 'steps.open_sla_ticket.output.created', value: true },
+            { op: 'eq', path: 'steps.open_sla_ticket.output.created', value: false },
+          ],
+        },
+      ],
+    },
+  });
   assert.deepEqual(flow.nodes.find(n => n.id === 'ticket_not_opened'), {
-    id: 'ticket_not_opened', type: 'transform', output: { reason: 'open-ticket-not-ruled-out' },
+    id: 'ticket_not_opened', type: 'transform', output: { reason: 'ticket-not-opened' },
   });
   assert.deepEqual(flow.edges.filter(e => e.from === gate.id).map(e => [e.port, e.to]), [['true', 'route_escalation']]);
   assert.deepEqual(flow.edges.filter(e => e.from === 'route_escalation').map(e => [e.port, e.to]), [
     ['create_ticket', 'open_sla_ticket'], ['recover_downstream', 'log_account_risk'], ['default', 'ticket_not_opened'],
   ]);
   assert.deepEqual(flow.edges.filter(e => e.to === 'open_sla_ticket').map(e => [e.from, e.port]), [['route_escalation', 'create_ticket']]);
+  assert.deepEqual(flow.edges.filter(e => e.from === 'open_sla_ticket').map(e => [e.port, e.to]), [['out', 'ticket_was_opened']]);
+  assert.deepEqual(flow.edges.filter(e => e.from === 'ticket_was_opened').map(e => [e.port, e.to]), [
+    ['true', 'log_account_risk'], ['false', 'ticket_not_opened'],
+  ]);
   assert.deepEqual(flow.edges.filter(e => e.to === 'log_account_risk').map(e => [e.from, e.port]), [
-    ['route_escalation', 'recover_downstream'], ['open_sla_ticket', 'out'],
+    ['route_escalation', 'recover_downstream'], ['ticket_was_opened', 'true'],
   ]);
   assert.deepEqual(flow.edges.filter(e => e.to === 'tag_suppression').map(e => [e.from, e.port]), [['log_account_risk', 'out']]);
   assert.deepEqual(flow.edges.filter(e => e.from === 'ticket_not_opened'), []);
@@ -1803,7 +1942,9 @@ test('the refreshed review decides between opening a ticket, finishing an open e
   const fresh = await decide(review);
   assert.deepEqual(fresh.output, { mode: 'create_ticket', existingTicketId: '', ...keys });
   assert.deepEqual(fresh.writes.map(s => s.nodeId), ['open_sla_ticket', 'log_account_risk', 'tag_suppression']);
-  assert.deepEqual(fresh.tools.slice(-4), ['route_escalation', 'helpdesk_create_ticket_if_no_open', 'crm_log_activity', 'campaigns_add_suppression_tag']);
+  assert.deepEqual(fresh.tools.slice(-5), [
+    'route_escalation', 'helpdesk_create_ticket_if_no_open', 'ticket_was_opened', 'crm_log_activity', 'campaigns_add_suppression_tag',
+  ]);
   const atomicExisting = await decide(review, {
     open_sla_ticket: { ticket_id: 'tkt_human_88', created: false, existing_open_ticket_id: 'tkt_human_88' },
   });
@@ -1811,8 +1952,24 @@ test('the refreshed review decides between opening a ticket, finishing an open e
   assert.ok(isObject(atomicActivity) && isObject(atomicActivity.args));
   assert.equal(
     atomicActivity.args.body,
-    'A low rating on order ord_789 opened Helpdesk ticket tkt_human_88. Account health was watch at the time.',
+    'A low rating on order ord_789 linked Helpdesk ticket tkt_human_88. Account health was watch at the time.',
   );
+  for (const malformedTicket of [
+    {},
+    { ticket_id: '', created: true, existing_open_ticket_id: null },
+    { ticket_id: null, created: true, existing_open_ticket_id: null },
+    { ticket_id: 123, created: true, existing_open_ticket_id: null },
+    { ticket_id: 'ticket_9102' },
+    { ticket_id: 'ticket_9102', created: 'true', existing_open_ticket_id: null },
+    { ticket_id: 'ticket_9102', created: null, existing_open_ticket_id: null },
+  ]) {
+    const rejectedTicket = await decide(review, { open_sla_ticket: malformedTicket });
+    assert.deepEqual(rejectedTicket.writes.map(s => s.nodeId), ['open_sla_ticket'], JSON.stringify(malformedTicket));
+    assert.equal(rejectedTicket.tools.includes('crm_log_activity'), false, JSON.stringify(malformedTicket));
+    assert.equal(rejectedTicket.tools.includes('campaigns_add_suppression_tag'), false, JSON.stringify(malformedTicket));
+    assert.equal(rejectedTicket.tools.at(-1), 'ticket_not_opened', JSON.stringify(malformedTicket));
+    assert.deepEqual(rejectedTicket.run.steps.at(-1)?.output, { reason: 'ticket-not-opened' }, JSON.stringify(malformedTicket));
+  }
   for (const open_ticket_id of ['tkt_existing', 'ticket_9102', 'x'.repeat(128)]) {
     const current = { ...review, open_ticket_id };
     assert.ok(matchesJsonSchema(current, state), open_ticket_id);
@@ -1828,7 +1985,7 @@ test('the refreshed review decides between opening a ticket, finishing an open e
     assert.ok(matchesJsonSchema(suppression.args, tools.campaigns_add_suppression_tag!.inputSchema), open_ticket_id);
     assert.equal(
       activity.args.body,
-      `A low rating on order ord_789 opened Helpdesk ticket ${open_ticket_id}. Account health was watch at the time.`,
+      `A low rating on order ord_789 linked Helpdesk ticket ${open_ticket_id}. Account health was watch at the time.`,
     );
     assert.equal(activity.args.external_id, keys.activityKey);
     assert.deepEqual(suppression.args, { profile_id: 'customer:customer_789', tag: 'open-review-escalation', reason: 'negative_review' });
@@ -2187,7 +2344,7 @@ test('VIP churn rescue uses a standard approval node wired directly into atomic 
   assert.equal(baseline.proposal.expected_contract_revision, 'rev_0007');
   assert.equal(baseline.proposal.expected_cancellation_request_id, 'cancel_req_456');
   assert.deepEqual(baseline.ids.slice(baseline.ids.indexOf(approval.id)), [
-    'approve_retention', 'apply_retention_offer', 'verify_applied_contract', 'offer_was_applied', 'tag_offer_applied',
+    'approve_retention', 'apply_retention_offer', 'verify_applied_outcome', 'offer_was_applied', 'tag_offer_applied',
   ]);
   const otherCustomer = await proposalFor({ customer_id: 'customer_999' }, 'customer_999');
   assert.equal(otherCustomer.proposal.customer_id, 'customer_999');
@@ -2208,44 +2365,67 @@ test('VIP churn rescue uses a standard approval node wired directly into atomic 
   assert.equal(worthless.steps.some(s => s.nodeId === approval.id), false);
 });
 
-test('an applied offer that names another contract, another request or any conflict never tags the ticket as discounted', async () => {
+test('an applied offer that omits conflict_reason or contract_revision, names another target or conflicts never tags the ticket as discounted', async () => {
   const flow = crossEstateFlow('estate-vip-churn-rescue');
-  assert.deepEqual(flow.nodes.find(n => n.id === 'verify_applied_contract'), {
-    id: 'verify_applied_contract', type: 'compare_datasets',
-    a: [{
-      contract_id: { $expr: "coalesce(steps.apply_retention_offer.output.contract_id, '')" },
-      cancellation_request_id: { $expr: "coalesce(steps.apply_retention_offer.output.cancellation_request_id, '')" },
-    }],
-    b: [{
-      contract_id: { $expr: "coalesce(steps.refresh_subscription.output.contract_id, '')" },
-      cancellation_request_id: { $expr: "coalesce(steps.refresh_subscription.output.active_cancellation_request_id, '')" },
-    }],
-    keyField: 'contract_id',
+  const verify = flow.nodes.find(n => n.id === 'verify_applied_outcome')!;
+  assert.equal(verify.type, 'code');
+  assert.equal(verify.language, 'javascript');
+  assert.equal(verify.sideEffects, 'none');
+  assert.ok(typeof verify.code === 'string');
+  assert.doesNotMatch(verify.code, /\/\/|\/\*|\*\/|#/);
+  assert.deepEqual(verify.input, {
+    result: { $expr: 'steps.apply_retention_offer.output' },
+    expected_contract_id: { $expr: 'steps.refresh_subscription.output.contract_id' },
+    expected_cancellation_request_id: { $expr: 'steps.refresh_subscription.output.active_cancellation_request_id' },
   });
   const order = flow.nodes.map(n => n.id);
-  assert.ok(order.indexOf('apply_retention_offer') < order.indexOf('verify_applied_contract'));
-  assert.ok(order.indexOf('verify_applied_contract') < order.indexOf('offer_was_applied'));
+  assert.ok(order.indexOf('apply_retention_offer') < order.indexOf('verify_applied_outcome'));
+  assert.ok(order.indexOf('verify_applied_outcome') < order.indexOf('offer_was_applied'));
   const subscription = flow.pinData?.refresh_subscription;
   const pinned = flow.pinData?.apply_retention_offer;
   assert.ok(isObject(subscription) && isObject(pinned));
   assert.equal(pinned.contract_id, subscription.contract_id);
   assert.equal(pinned.cancellation_request_id, subscription.active_cancellation_request_id);
+  assert.deepEqual(flow.pinData?.verify_applied_outcome, runCodeNode(verify, {
+    result: pinned, expected_contract_id: subscription.contract_id, expected_cancellation_request_id: subscription.active_cancellation_request_id,
+  }));
   const result = tools.subscriptions_apply_retention_offer_if_unchanged!.outputSchema;
-  const tail = ['apply_retention_offer', 'verify_applied_contract', 'offer_was_applied'];
+  const tail = ['apply_retention_offer', 'verify_applied_outcome', 'offer_was_applied'];
   const after = async (applied: unknown) => {
-    const run = await simulateFlowDryRun(flow, { pinData: { apply_retention_offer: applied }, strictKernelExpr: true });
+    const verified = runCodeNode(verify, {
+      result: applied,
+      expected_contract_id: 'contract_456',
+      expected_cancellation_request_id: 'cancel_req_456',
+    });
+    const run = await simulateFlowDryRun(flow, {
+      pinData: { apply_retention_offer: applied, verify_applied_outcome: verified },
+      strictKernelExpr: true,
+    });
     assert.ok(run.ok, run.error);
     assert.equal(run.finalStatus, 'succeeded');
     assert.equal(run.executedExternalWrites, 0);
-    return run.steps.map(s => s.nodeId);
+    return { verified, ids: run.steps.map(s => s.nodeId) };
   };
-  assert.deepEqual((await after(offerApplied)).slice(-4), [...tail, 'tag_offer_applied']);
+  assert.deepEqual((await after(offerApplied)).ids.slice(-4), [...tail, 'tag_offer_applied']);
+  const alreadyElsewhere = {
+    applied: false,
+    contract_id: 'contract_456',
+    cancellation_request_id: 'cancel_req_456',
+    contract_revision: 'rev_0008',
+    conflict_reason: 'offer_already_applied_for_request',
+  };
+  assert.deepEqual((await after(alreadyElsewhere)).ids.slice(-5), [
+    ...tail, 'offer_already_applied_elsewhere', 'offer_already_applied_for_request',
+  ]);
   const other = {
     applied: true, contract_id: 'other_contract', cancellation_request_id: 'cancel_req_456', contract_revision: 'rev_0008', conflict_reason: null,
   };
   assert.ok(matchesJsonSchema(other, result));
   const { contract_id: _contract, ...unnamed } = offerApplied;
   const { cancellation_request_id: _req, ...unrequested } = offerApplied;
+  const { conflict_reason: _conflict, ...missingConflict } = offerApplied;
+  const { contract_revision: _revision, ...missingRevision } = offerApplied;
+  const { contract_revision: _alreadyRev, ...alreadyMissingRevision } = alreadyElsewhere;
   for (const applied of [
     other,
     { ...offerApplied, contract_id: 'contract_456 ' },
@@ -2258,6 +2438,12 @@ test('an applied offer that names another contract, another request or any confl
     { ...offerApplied, cancellation_request_id: '' },
     { ...offerApplied, cancellation_request_id: null },
     unrequested,
+    missingConflict,
+    missingRevision,
+    { ...offerApplied, contract_revision: '' },
+    { ...offerApplied, contract_revision: '   ' },
+    { ...offerApplied, contract_revision: null },
+    { ...offerApplied, contract_revision: 8 },
     { ...offerApplied, conflict_reason: 'revision_mismatch' },
     { ...offerApplied, conflict_reason: 'offer_already_applied_for_request' },
     { ...offerApplied, conflict_reason: 'terms_changed' },
@@ -2266,10 +2452,16 @@ test('an applied offer that names another contract, another request or any confl
     { ...offerApplied, applied: false },
     { ...other, applied: false },
     { ...offerApplied, applied: 'true' },
+    { ...alreadyElsewhere, contract_id: 'other_contract' },
+    { ...alreadyElsewhere, cancellation_request_id: 'cancel_req_457' },
+    alreadyMissingRevision,
+    {},
+    null,
   ]) {
-    const ids = await after(applied);
-    assert.equal(ids.includes('tag_offer_applied'), false, JSON.stringify(applied));
-    assert.deepEqual(ids.slice(-4), [...tail, 'tag_offer_stale'], JSON.stringify(applied));
+    const outcome = await after(applied);
+    assert.equal(outcome.ids.includes('tag_offer_applied'), false, JSON.stringify(applied));
+    assert.equal(outcome.ids.includes('offer_already_applied_for_request'), false, JSON.stringify(applied));
+    assert.deepEqual(outcome.ids.slice(-5), [...tail, 'offer_already_applied_elsewhere', 'tag_offer_stale'], JSON.stringify(applied));
   }
 });
 
@@ -2668,5 +2860,27 @@ test('skip-reason transform nodes emit real skip reasons in strict simulation an
     pinData: { prepare_escalation: escalationSkipped },
   });
   assert.ok(skippedReview.ok, skippedReview.error);
-  assert.deepEqual(skippedReview.steps.at(-1)?.output, { reason: 'open-ticket-not-ruled-out' });
+  assert.deepEqual(skippedReview.steps.at(-1)?.output, { reason: 'ticket-not-opened' });
+  const malformedTicketRun = await simulateFlowDryRun(reviewFlow, {
+    strictKernelExpr: true,
+    pinData: { open_sla_ticket: {} },
+  });
+  assert.ok(malformedTicketRun.ok, malformedTicketRun.error);
+  assert.deepEqual(malformedTicketRun.steps.at(-1)?.output, { reason: 'ticket-not-opened' });
+  const vipFlow = crossEstateFlow('estate-vip-churn-rescue');
+  const alreadyOffer = await simulateFlowDryRun(vipFlow, {
+    strictKernelExpr: true,
+    pinData: {
+      apply_retention_offer: {
+        applied: false,
+        contract_id: 'contract_456',
+        cancellation_request_id: 'cancel_req_456',
+        contract_revision: 'rev_0008',
+        conflict_reason: 'offer_already_applied_for_request',
+      },
+      verify_applied_outcome: { outcome: 'already_applied', applied: false, already_applied: true },
+    },
+  });
+  assert.ok(alreadyOffer.ok, alreadyOffer.error);
+  assert.deepEqual(alreadyOffer.steps.at(-1)?.output, { reason: 'offer-already-applied-for-request' });
 });

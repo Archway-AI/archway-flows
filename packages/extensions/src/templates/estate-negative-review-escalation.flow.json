@@ -2,7 +2,7 @@
   "schema": "archway.flows.definition.v1",
   "slug": "estate-negative-review-escalation",
   "title": "Escalate a negative review across support, CRM and marketing",
-  "description": "When a low rating from a verified purchase is published, immediately or after moderation, refresh the review, its order and the CRM account. If the refreshed review matches the review, store and product identifiers in the event, is still published, comes from a verified purchase and still has a pending alert, and the refreshed order matches that review and its payment still stands, follow what the review reports about its Helpdesk ticket. When it explicitly reports none open, call helpdesk_create_ticket_if_no_open so Connect atomically opens a priority ticket only if no open ticket exists for that review, then record the risk on the CRM account and tag the profile so promotions skip it. When it already names an open ticket, finish the CRM record and promotion tag without opening a second ticket. Every write is keyed to the review and its alert so repeats change nothing.",
+  "description": "When a low rating from a verified purchase is published, immediately or after moderation, refresh the review, its order and the CRM account. If the refreshed review matches the review, store and product identifiers in the event, is still published, comes from a verified purchase and still has a pending alert, and the refreshed order matches that review and its payment still stands, follow what the review reports about its Helpdesk ticket. When it explicitly reports none open, call helpdesk_create_ticket_if_no_open so Connect atomically opens a priority ticket only if none exists for that review, verify a non-empty ticket_id and boolean created flag before continuing, then link the ticket on the CRM account and tag the profile to skip promotions. When it already names an open ticket, finish the CRM record and promotion tag without opening a second ticket. Every write is keyed to the review and alert.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },
@@ -217,6 +217,45 @@
       }
     },
     {
+      "id": "ticket_was_opened",
+      "type": "branch",
+      "condition": {
+        "op": "and",
+        "children": [
+          {
+            "op": "exists",
+            "path": "steps.open_sla_ticket.output.ticket_id",
+            "value": true
+          },
+          {
+            "op": "starts_with",
+            "path": "steps.open_sla_ticket.output.ticket_id",
+            "value": ""
+          },
+          {
+            "op": "neq",
+            "path": "steps.open_sla_ticket.output.ticket_id",
+            "value": ""
+          },
+          {
+            "op": "or",
+            "children": [
+              {
+                "op": "eq",
+                "path": "steps.open_sla_ticket.output.created",
+                "value": true
+              },
+              {
+                "op": "eq",
+                "path": "steps.open_sla_ticket.output.created",
+                "value": false
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
       "id": "log_account_risk",
       "type": "connect_tool",
       "tool": "crm_log_activity",
@@ -233,7 +272,7 @@
         "activity_type": "note",
         "subject": "Negative review escalation",
         "body": {
-          "$expr": "concat('A low rating on order ', steps.refresh_review.output.order_id, ' opened Helpdesk ticket ', coalesce(steps.open_sla_ticket.output.ticket_id, steps.prepare_escalation.output.existingTicketId), '. Account health was ', steps.refresh_account.output.health_status, ' at the time.')"
+          "$expr": "concat('A low rating on order ', steps.refresh_review.output.order_id, ' linked Helpdesk ticket ', coalesce(steps.open_sla_ticket.output.ticket_id, steps.prepare_escalation.output.existingTicketId), '. Account health was ', steps.refresh_account.output.health_status, ' at the time.')"
         }
       },
       "idempotencyKey": {
@@ -261,7 +300,7 @@
       "id": "ticket_not_opened",
       "type": "transform",
       "output": {
-        "reason": "open-ticket-not-ruled-out"
+        "reason": "ticket-not-opened"
       }
     }
   ],
@@ -319,7 +358,17 @@
     {
       "from": "open_sla_ticket",
       "port": "out",
+      "to": "ticket_was_opened"
+    },
+    {
+      "from": "ticket_was_opened",
+      "port": "true",
       "to": "log_account_risk"
+    },
+    {
+      "from": "ticket_was_opened",
+      "port": "false",
+      "to": "ticket_not_opened"
     },
     {
       "from": "log_account_risk",
@@ -429,16 +478,20 @@
         "x": 2560,
         "y": 200
       },
-      "log_account_risk": {
+      "ticket_was_opened": {
         "x": 2880,
         "y": 200
       },
-      "tag_suppression": {
+      "log_account_risk": {
         "x": 3200,
         "y": 200
       },
+      "tag_suppression": {
+        "x": 3520,
+        "y": 200
+      },
       "ticket_not_opened": {
-        "x": 2560,
+        "x": 2880,
         "y": 400
       }
     }
