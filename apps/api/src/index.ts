@@ -122,6 +122,14 @@ import {
   upsertOrgInCallbackRegistryInTx,
 } from './agent-callback-dispatcher.js';
 import { TenantRateLimiter } from './rate-limit.js';
+import { WAVE4_RESERVED_NAMESPACES, type Wave4Context } from './wave4-context.js';
+import { claimReentry, registerWave4AnalyticsRoutes, releaseReentry } from './wave4-analytics.js';
+import { registerWave4ConnectBindingRoutes } from './wave4-connect-bindings.js';
+import { registerWave4ShopifyRoutes } from './wave4-shopify-ingress.js';
+import { EMAIL_INGRESS_MAX_BODY_BYTES, WAVE4_BLOB_UPLOAD_MAX_BYTES, registerWave4BlobAndEmailRoutes } from './wave4-blobs-email.js';
+import { registerWave4RunOpsRoutes } from './wave4-run-ops.js';
+import { registerWave4AgentOpsRoutes } from './wave4-agent-ops.js';
+import { createFlowRunStarter } from './wave4-run-start.js';
 import {
   DEFAULT_ORG_QUOTA,
   QuotaExceededError,
@@ -172,6 +180,38 @@ export {
   resolveDiscoveryBaseUrl,
 } from './agent-discovery.js';
 export { HttpWorkflowStarter, WorkflowBridgeError, type HttpWorkflowStarterOptions };
+export {
+  buildFlowAuditReport,
+  claimReentry,
+  computeTriggerAnomaly,
+  deriveReentryEntityKey,
+  findFlowOverlaps,
+  parseWindowDays,
+  type OverlapSubscription,
+  type ReentryDecision,
+  type TriggerAnomaly,
+} from './wave4-analytics.js';
+export {
+  parseConnectBindingInput,
+  probeConnectBindingHealth,
+  validateConnectBindingUrl,
+  type StoredConnectBinding,
+} from './wave4-connect-bindings.js';
+export { SHOPIFY_TOPIC_EVENT_NAMES, scrubEventPayload, stripRawCredentials } from './wave4-shopify-ingress.js';
+export {
+  VENDOR_WEBHOOK_ADAPTERS,
+  VENDOR_WEBHOOK_VENDORS,
+  VendorWebhookError,
+  deleteWebhook,
+  ensureWebhook,
+  listVendorWebhooks,
+  type EnsureVendorWebhookInput,
+  type EnsureVendorWebhookResult,
+  type VendorWebhookAdapter,
+  type VendorWebhookState,
+  type VendorWebhookVendor,
+} from './wave4-vendor-webhooks.js';
+export { matchesAddressPattern, putOrgBlob, readOrgBlob, senderAllowed } from './wave4-blobs-email.js';
 export { createStaticTokenAuthResolver, createConsoleJwtAuthResolver } from './auth.js';
 export {
   deriveOrgInternalKey,
@@ -309,6 +349,8 @@ export interface WorkflowStarter {
   signalConsentWithdrawal?(req: ConsentWithdrawalSignalRequest): Promise<void>;
   startSyncWebhook?(req: StartWorkflowRequest & { readonly timeoutMs?: number }): Promise<SyncWebhookResult>;
   listConnectTools?(req: { readonly orgId: string; readonly connectProfileSlug: string }): Promise<ConnectToolsDiscoveryResult>;
+  cancelWorkflow?(req: { readonly orgId: string; readonly workflowId: string; readonly reason?: string }): Promise<void>;
+  invalidateConnectBindings?(req: { readonly orgId: string; readonly profileSlug: string }): Promise<void>;
 }
 export interface ApiDependencies {
   readonly pool: Pool;
@@ -343,6 +385,8 @@ export interface ApiDependencies {
   readonly strictHttpCutoverIso?: string;
   readonly publicBaseUrl?: string;
   readonly blobStore?: BlobStorePort;
+  readonly blobDir?: string;
+  readonly connectProbeFetch?: typeof fetch;
   readonly callbackSender?: CallbackSender;
   readonly callbackDnsLookup?: CallbackDnsLookup;
   readonly callbackRetryBaseMs?: number;
@@ -2851,12 +2895,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   };
   const ingressLimit = limited(1024 * 1024);
   const copilotLimit = limited(256 * 1024);
-  const blobLimit = limited(7 * 1024 * 1024);
+  const blobLimit = limited(WAVE4_BLOB_UPLOAD_MAX_BYTES);
+  const emailIngressLimit = limited(EMAIL_INGRESS_MAX_BODY_BYTES);
   const v1Limit = limited(4 * 1024 * 1024);
   const agentHandoffBodyLimit = limited(AGENT_HANDOFF_MAX_BODY_BYTES);
   const recipeInstallBodyLimit = limited(SHOPIFY_RECIPE_INSTALL_MAX_BODY_BYTES);
   const blobStore: BlobStorePort | null = deps.blobStore ?? null;
-  app.use('/v1/ingress/*', ingressLimit);
+  app.use('/v1/ingress/*', (c, next) => (c.req.path.startsWith('/v1/ingress/email/') ? emailIngressLimit(c, next) : ingressLimit(c, next)));
   app.use('/v1/copilot/*', copilotLimit);
   app.use('/v1/blobs', blobLimit);
   app.use('/internal/*', ingressLimit);
@@ -2905,7 +2950,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   };
   app.get('/v1/openapi.json', (c) => discoveryJson(buildFlowsOpenApiSpec(discoveryOrigin(c))));
   app.use('/v1/*', async (c, next) => {
-    if (c.req.path.startsWith('/v1/ingress/')) return next();
+    if (c.req.path.startsWith('/v1/ingress/') || c.req.path.startsWith('/v1/internal/')) return next();
     if (isShopifyRecipeRequest(c.req.method, c.req.path) && c.req.header('x-archway-signature') !== undefined) return next();
     const token = bearer(c.req.header('authorization'));
     const identity = token ? await deps.authResolver(token) : null;
@@ -2927,19 +2972,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     | { readonly kind: 'bridge'; readonly orgId: string; readonly actorId: string; readonly actorRole: string; readonly shopDomain: string; readonly rawShopId: string };
   type RecipeInstallOutcome = { readonly status: 'installed' | 'already_installed'; readonly versionId: string | null };
   const recipeNowSec = () => (deps.nowSec ? deps.nowSec() : Math.floor(Date.now() / 1000));
-  const authenticateRecipeCaller = async (
+  const authenticateShopifyBridge = async (
     c: import('hono').Context<{ Variables: Variables }>,
     method: 'GET' | 'POST',
     rawBody: Uint8Array,
-  ): Promise<RecipeCaller | Response> => {
-    const signature = c.req.header('x-archway-signature');
-    if (signature === undefined) {
-      const identity = c.get('identity');
-      if (method === 'POST' && !canAuthor(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
-      const throttled = rateLimit('recipes', identity.orgId);
-      if (throttled) return throttled;
-      return { kind: 'bearer', orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'unknown' };
-    }
+    routeClass: 'recipes' | 'connections',
+  ): Promise<{ readonly orgId: string; readonly shopDomain: string; readonly shopId: string; readonly rawShopId: string } | Response> => {
+    const signature = c.req.header('x-archway-signature') ?? '';
     if (!deps.shopifyBridgeSecret) return c.json({ ok: false, error: 'shopify_bridge_unconfigured' }, 503);
     const nonce = c.req.header('x-archway-nonce') ?? '';
     const rawShopId = c.req.header('x-archway-shop-id') ?? '';
@@ -2964,7 +3003,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       ? await deps.shopifyOrgResolver({ shopDomain: verified.shopDomain, shopId: verified.shopId })
       : `org_shopify_${sha256Hex(verified.shopId).slice(0, 16)}`;
     if (typeof orgId !== 'string' || !isTenantOrgId(orgId)) return c.json({ ok: false, error: 'shop_not_linked' }, 403);
-    const throttled = rateLimit('recipes', orgId);
+    const throttled = rateLimit(routeClass, orgId);
     if (throttled) return throttled;
     const nowSec = recipeNowSec();
     const fresh = await withOrgTx(deps.pool, orgId, client => client.query(
@@ -2977,8 +3016,74 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       [orgId, SHOPIFY_BRIDGE_NONCE_SCOPE, `${verified.shopId}:${nonce}`, JSON.stringify({ shop_domain: verified.shopDomain, method, pathname: c.req.path }), nowSec, SHOPIFY_BRIDGE_NONCE_TTL_SEC],
     ));
     if (fresh.rows.length === 0) return c.json({ ok: false, error: 'replayed_nonce' }, 401);
-    return { kind: 'bridge', orgId, actorId: `shopify:${verified.shopDomain}`, actorRole: 'shopify_bridge', shopDomain: verified.shopDomain, rawShopId };
+    return { orgId, shopDomain: verified.shopDomain, shopId: verified.shopId, rawShopId };
   };
+  const authenticateRecipeCaller = async (
+    c: import('hono').Context<{ Variables: Variables }>,
+    method: 'GET' | 'POST',
+    rawBody: Uint8Array,
+  ): Promise<RecipeCaller | Response> => {
+    if (c.req.header('x-archway-signature') === undefined) {
+      const identity = c.get('identity');
+      if (method === 'POST' && !canAuthor(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
+      const throttled = rateLimit('recipes', identity.orgId);
+      if (throttled) return throttled;
+      return { kind: 'bearer', orgId: identity.orgId, actorId: identity.actorId, actorRole: identity.orgRole ?? 'unknown' };
+    }
+    const bridge = await authenticateShopifyBridge(c, method, rawBody, 'recipes');
+    if (bridge instanceof Response) return bridge;
+    return { kind: 'bridge', orgId: bridge.orgId, actorId: `shopify:${bridge.shopDomain}`, actorRole: 'shopify_bridge', shopDomain: bridge.shopDomain, rawShopId: bridge.rawShopId };
+  };
+  const wave4: Wave4Context = {
+    app,
+    pool: deps.pool,
+    workflowStarter: deps.workflowStarter,
+    validator,
+    internalAuthSecrets: [deps.internalAuthSecret, ...(deps.previousInternalAuthSecrets ?? [])],
+    blobDir: deps.blobDir?.trim() || null,
+    ...(deps.callbackDnsLookup ? { dnsLookup: deps.callbackDnsLookup } : {}),
+    ...(deps.connectProbeFetch ? { probeFetch: deps.connectProbeFetch } : {}),
+    nowSec: recipeNowSec,
+    rateLimit,
+    preAuthClientKey,
+    authenticateShopifyBridge: async (c, rawBody) => {
+      const bridge = await authenticateShopifyBridge(c, 'POST', rawBody, 'connections');
+      return bridge instanceof Response
+        ? bridge
+        : { orgId: bridge.orgId, shopDomain: bridge.shopDomain, shopId: bridge.shopId, orgDerivedFromShop: !deps.shopifyOrgResolver };
+    },
+    dispatchConnectionsEvent: (orgId, event) => dispatchConnectionsEventForOrg(orgId, event),
+    signalWithdrawal,
+    replayRun: (identity, runId, fromNodeId, idempotencyKey) => executeReplayRunForOrg(identity, runId, fromNodeId, false, idempotencyKey),
+    startFlowRun: createFlowRunStarter({
+      workflowStarter: deps.workflowStarter,
+      nowSec: recipeNowSec,
+      withOrgCommitTx: withCallbackCommitTx,
+      consumeQuota: (client, orgId, nowSec, excludeRunId) => consumeQuota(client, orgId, nowSec, excludeRunId, true),
+      resolveSubflowSnapshots: (client, definition) => resolveSubflowSnapshots(client, definition),
+      hasStrictHttpV1Marker,
+      resolveStrictHttpV1,
+      markRunStarted: (client, runRecordId, runId, attemptRunId) => markRunStartedInTx(client, runRecordId, runId, attemptRunId),
+      markRunStartFailedAndRefund,
+      markRunUncertainStart,
+      markRunConfirmedStartedUnrecorded,
+      isConfirmedNotStarted,
+      isConfirmedStarted,
+      isWorkflowAlreadyExists: error => isWorkflowAlreadyExistsError(error),
+      isQuotaExceeded: (error): error is QuotaExceededError => error instanceof QuotaExceededError,
+      personKey,
+      cancelOnWithdrawal,
+    }),
+    notifyRunUpdate: (orgId, runRecordId) => notifyRunUpdate(orgId, runRecordId, { enqueue: true }),
+    resolveWebhookSecret: async (ref, orgId) => (await deps.webhookSecretResolver?.(ref, orgId)) ?? null,
+    invalidateLiveTools: (orgId, profileSlug) => { liveToolSchemaCache.delete(`${orgId}\0${profileSlug}`); },
+  };
+  registerWave4ConnectBindingRoutes(wave4);
+  registerWave4AnalyticsRoutes(wave4);
+  registerWave4ShopifyRoutes(wave4);
+  registerWave4BlobAndEmailRoutes(wave4);
+  registerWave4RunOpsRoutes(wave4);
+  registerWave4AgentOpsRoutes(wave4);
   app.get(SHOPIFY_RECIPES_PATH, async (c) => {
     const caller = await authenticateRecipeCaller(c, 'GET', new Uint8Array());
     if (caller instanceof Response) return caller;
@@ -6926,7 +7031,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   const mintTriggerTokenForOrg = async (
     identity: AuthIdentity,
     slug: string,
-    kind: 'webhook' | 'form' | 'chat',
+    kind: 'webhook' | 'form' | 'chat' | 'email',
     webhookSecretRef?: string,
   ) => {
     if (webhookSecretRef !== undefined) {
@@ -6940,7 +7045,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         return { kind: 'secret_unresolvable' as const };
       }
     }
-    const prefix = kind === 'webhook' ? 'flw' : kind === 'form' ? 'flf' : 'flc';
+    const prefix = { webhook: 'flw', form: 'flf', chat: 'flc', email: 'fle' }[kind];
     const token = `${prefix}_${randomBytes(24).toString('base64url')}`;
     if (kind === 'webhook') {
       const outcome = await withOrgTx(deps.pool, identity.orgId, async client => {
@@ -6991,7 +7096,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       provider: undefined,
       requiresSecretRef: false,
       signatureHeader: undefined,
-      ingressPath: kind === 'form' ? `/v1/ingress/forms/${token}` : `/v1/ingress/chat/${token}`,
+      ingressPath: `/v1/ingress/${kind === 'form' ? 'forms' : kind}/${token}`,
     };
   };
   const listAgentCallbacksForOrg = async (orgId: string) => {
@@ -7365,11 +7470,12 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       ingress_path: outcome.ingressPath,
     }, 201);
   });
-  const mintTriggerTokenRoute = (triggerKind: 'form' | 'chat') => async (c: import('hono').Context<{ Variables: Variables }>) => {
+  const mintTriggerTokenRoute = (triggerKind: 'form' | 'chat' | 'email') => async (c: import('hono').Context<{ Variables: Variables }>) => {
     const identity = c.get('identity'); if (!canWrite(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
     const slug = c.req.param('slug'); if (!slug) return invalid('Invalid flow slug');
     const text = await c.req.text(); let body: unknown; try { body = text.trim() ? JSON.parse(text) : {}; } catch { return invalid('Invalid JSON'); }
     if (!object(body) || (body.webhook_secret_ref !== undefined && (typeof body.webhook_secret_ref !== 'string' || !SECRET_REF_RE.test(body.webhook_secret_ref)))) return invalid('Invalid webhook secret reference');
+    if (triggerKind === 'email' && body.webhook_secret_ref === undefined) return c.json({ ok: false, error: 'webhook_secret_ref_required' }, 422);
     const outcome = await mintTriggerTokenForOrg(
       identity,
       slug,
@@ -7385,6 +7491,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   };
   app.post('/v1/flows/:slug/form-token', mintTriggerTokenRoute('form'));
   app.post('/v1/flows/:slug/chat-token', mintTriggerTokenRoute('chat'));
+  app.post('/v1/flows/:slug/email-token', mintTriggerTokenRoute('email'));
   const validateDraftDefinition = async (
     orgId: string,
     definition: ObjectValue,
@@ -10079,11 +10186,20 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     type WebhookClaimResult =
       | { kind: 'duplicate' }
       | { kind: 'in_progress' }
+      | { kind: 'reentry_blocked' }
       | { kind: 'claimed'; id: string; attemptRunId: string; versionId: string; definition: ObjectValue; subflows: Record<string, ObjectValue>; versionCreatedAt?: unknown; strictMarker: boolean; event: ObjectValue; personKey: string | undefined; cancel: boolean };
     let claimed: WebhookClaimResult;
     try {
       claimed = await withCallbackCommitTx(lookup.org_id, async client => {
         const now = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
+        const priorRun = await client.query('SELECT 1 FROM fl_runs WHERE workflow_id=$1', [workflowId]);
+        if (priorRun.rows.length === 0) {
+          const reentry = await claimReentry(client, {
+            orgId: lookup.org_id, flowId: flow.id, definition: flow.definition_json, event: event as ObjectValue,
+            personKey: personKey(event), workflowId, nowSec: now,
+          });
+          if (!reentry.allowed) return { kind: 'reentry_blocked' as const };
+        }
         if (verifiedSignature && sigDigest && replayNonce) {
           const replayGuard = await client.query(
             `INSERT INTO fl_dedupe_keys (org_id,scope,dedupe_key,metadata_json,created_at,expires_at)
@@ -10175,6 +10291,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     }
     if (claimed.kind === 'in_progress') return c.json({ ok: false, error: 'delivery_in_progress' }, 503, { 'Retry-After': '1' });
     if (claimed.kind === 'duplicate') return c.json({ ok: false, error: 'duplicate_webhook_signature' }, 409);
+    if (claimed.kind === 'reentry_blocked') return c.json({ ok: true, ignored: true, reason: 'reentry_blocked' }, 202);
     const id = claimed.id;
     const claimedAttempt = claimed.attemptRunId;
     const effectiveSync = isSyncDef(claimed.definition);
@@ -10400,6 +10517,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const duplicates: Array<{ flow_slug: string; workflow_id: string }> = [];
     const failures: Array<{ flow_slug: string; workflow_id: string; error: string }> = [];
     const conflicts: Array<{ flow_slug: string; workflow_id: string; error: string }> = [];
+    const skipped: Array<{ flow_slug: string; reason: 'reentry_blocked'; entity_key: string }> = [];
     let quotaFailure: QuotaExceededError | null = null;
     for (const candidate of subscriptions.rows) {
       let claim;
@@ -10446,6 +10564,11 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             const current = await client.query<{ filter_ast: unknown }>("SELECT filter_ast FROM fl_trigger_subscriptions WHERE flow_id=$1 AND flow_version_id=$2 AND trigger_kind='connections_event' AND event_name=$3 AND enabled=TRUE ORDER BY created_at,id LIMIT 1 FOR SHARE", [flow.id, flow.active_version_id, eventName]);
             if (!current.rows[0]) return { kind: 'skipped' as const };
             try { if (current.rows[0].filter_ast !== null && !evaluateFilter(current.rows[0].filter_ast, event)) return { kind: 'skipped' as const }; } catch { return { kind: 'skipped' as const }; }
+            const reentry = await claimReentry(client, {
+              orgId, flowId: flow.id, definition: flow.definition_json, event, personKey: personKey(event), workflowId,
+              nowSec: deps.nowSec?.() ?? Math.floor(Date.now() / 1000),
+            });
+            if (!reentry.allowed) return { kind: 'reentry_blocked' as const, slug: flow.slug, entityKey: reentry.entityKey };
           }
           const id = randomUUID();
           const attemptRunId = `pending:${id}`;
@@ -10539,6 +10662,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         throw error;
       }
       if (claim.kind === 'skipped') continue;
+      if (claim.kind === 'reentry_blocked') { skipped.push({ flow_slug: claim.slug, reason: 'reentry_blocked', entity_key: claim.entityKey }); continue; }
       if (claim.kind === 'conflict') { conflicts.push({ flow_slug: claim.slug, workflow_id: claim.workflowId, error: 'conflicting_event_identity' }); continue; }
       if (claim.kind === 'in_progress') { failures.push({ flow_slug: claim.slug, workflow_id: claim.workflowId, error: 'delivery_in_progress' }); continue; }
       if (claim.kind === 'duplicate') { duplicates.push({ flow_slug: claim.slug, workflow_id: claim.workflowId }); continue; }
@@ -10567,6 +10691,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           await withCallbackCommitTx(orgId, async client => {
             const transitioned = await markRunStartFailedAndRefund(client, orgId, claim.id, claim.attemptRunId, summary, deps.nowSec?.() ?? Math.floor(Date.now() / 1000));
             if (!transitioned) await markRunUncertainStart(client, claim.id, claim.attemptRunId);
+            else await releaseReentry(client, claim.flowId, claim.workflowId);
           });
         } else if (isConfirmedStarted(error)) {
           await withOrgTx(deps.pool, orgId, client => markRunConfirmedStartedUnrecorded(client, claim.id, claim.attemptRunId));
@@ -10587,7 +10712,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       if (run.alreadyExists) duplicates.push({ flow_slug: claim.slug, workflow_id: claim.workflowId });
       else started.push({ flow_slug: claim.slug, workflow_id: claim.workflowId, run_id: run.runId });
     }
-    return { started, duplicates, failures, conflicts, quotaFailure };
+    return { started, duplicates, failures, conflicts, skipped, quotaFailure };
   };
   app.post('/v1/ingress/connections/:orgSlug', async (c) => {
     const rawBody = Buffer.from(await c.req.arrayBuffer());
@@ -10604,7 +10729,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       const person = personKey(event); if (!person) return invalid('Missing person key');
       try { signalled = await signalWithdrawal(ingress.orgId, person, eventId); } catch { return c.json({ ok: false, error: 'consent_signal_failed' }, 503); }
     }
-    const { started, duplicates, failures, conflicts, quotaFailure } = await dispatchConnectionsEventForOrg(ingress.orgId, event);
+    const { started, duplicates, failures, conflicts, skipped, quotaFailure } = await dispatchConnectionsEventForOrg(ingress.orgId, event);
     if (failures.length > 0) {
       return c.json({ ok: false, status: 'retryable_error', event_id: eventId, started, duplicates, failures, ...(conflicts.length > 0 ? { conflicts } : {}), ...(quotaFailure ? { quota_exceeded: true, quota_metric: quotaFailure.metric } : {}) }, 503);
     }
@@ -10614,7 +10739,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (conflicts.length > 0) {
       return c.json({ ok: false, error: 'conflicting_event_identity', event_id: eventId, started, duplicates, conflicts }, 409);
     }
-    return c.json({ ...(signalled ? { ok: true, signalled } : {}), status: started.length ? 'accepted' : duplicates.length ? 'duplicate' : 'ignored', event_id: eventId, started, duplicates }, 202);
+    return c.json({ ...(signalled ? { ok: true, signalled } : {}), status: started.length ? 'accepted' : duplicates.length ? 'duplicate' : 'ignored', event_id: eventId, started, duplicates, ...(skipped.length > 0 ? { skipped } : {}) }, 202);
   });
 
   app.get('/v1/runs', async (c) => {
@@ -14589,7 +14714,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const orgId = c.req.param('orgId'); const orgHeader = c.req.header('x-archway-org-id');
     if (!isTenantOrgId(orgId) || (orgHeader !== undefined && orgHeader !== orgId) || !verifyInternalSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'), deps.internalAuthSecret, { nowSec: deps.nowSec?.() })) return unauthorized();
     const namespace = c.req.param('namespace'); const key = c.req.param('key');
-    if (namespace === 'poll_cursor' || namespace === SCHEDULE_OUTBOX_NAMESPACE || namespace === SCHEDULE_OUTBOX_LEASE_NAMESPACE || namespace === HUMAN_INPUT_TOKEN_NAMESPACE || namespace === CHILD_SUBFLOW_RUN_NAMESPACE || namespace === REPLAY_SEEDS_NAMESPACE || namespace === STRICT_HTTP_VERSIONS_NAMESPACE || namespace === ACTIVATED_VERSIONS_NAMESPACE || namespace === SYNC_OUTPUT_VALIDATION_NAMESPACE || namespace === AGENT_CALLBACKS_NAMESPACE || namespace === AGENT_CALLBACK_OUTBOX_NAMESPACE || namespace === AGENT_CALLBACK_CURSOR_NAMESPACE || namespace === AGENT_CALLBACK_APPROVAL_TS_NAMESPACE || namespace === AGENT_CALLBACK_PENDING_TX_NAMESPACE || namespace === SYSTEM_CALLBACK_REGISTRY_NAMESPACE) return c.json({ ok: false, error: 'forbidden' }, 403);
+    if (namespace === 'poll_cursor' || namespace === SCHEDULE_OUTBOX_NAMESPACE || namespace === SCHEDULE_OUTBOX_LEASE_NAMESPACE || namespace === HUMAN_INPUT_TOKEN_NAMESPACE || namespace === CHILD_SUBFLOW_RUN_NAMESPACE || namespace === REPLAY_SEEDS_NAMESPACE || namespace === STRICT_HTTP_VERSIONS_NAMESPACE || namespace === ACTIVATED_VERSIONS_NAMESPACE || namespace === SYNC_OUTPUT_VALIDATION_NAMESPACE || namespace === AGENT_CALLBACKS_NAMESPACE || namespace === AGENT_CALLBACK_OUTBOX_NAMESPACE || namespace === AGENT_CALLBACK_CURSOR_NAMESPACE || namespace === AGENT_CALLBACK_APPROVAL_TS_NAMESPACE || namespace === AGENT_CALLBACK_PENDING_TX_NAMESPACE || namespace === SYSTEM_CALLBACK_REGISTRY_NAMESPACE || WAVE4_RESERVED_NAMESPACES.has(namespace)) return c.json({ ok: false, error: 'forbidden' }, 403);
     if (!nonempty(namespace) || !nonempty(key) || namespace.length > 128 || key.length > 128) return invalid('Invalid state key');
     const now = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
     if (c.req.method === 'GET') {

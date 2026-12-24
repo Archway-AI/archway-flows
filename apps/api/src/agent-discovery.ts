@@ -313,6 +313,12 @@ export function buildFlowsOpenApiSpec(baseUrl: string): Record<string, unknown> 
           scheme: 'bearer',
           bearerFormat: 'Archway Console OIDC JWT or Standalone Bearer Token',
         },
+        internalSignature: {
+          type: 'apiKey',
+          in: 'header',
+          name: 'x-archway-internal-signature',
+          description: 'HMAC-SHA256 over the method, path and body with ARCHWAY_FLOWS_INTERNAL_SECRET.',
+        },
         shopifyBridgeSignature: {
           type: 'apiKey',
           in: 'header',
@@ -650,7 +656,7 @@ export function buildFlowsOpenApiSpec(baseUrl: string): Record<string, unknown> 
         post: {
           tags: ['Blobs'],
           security: bearerSecurity,
-          summary: 'Upload a content-addressed binary blob and receive a $blobRef envelope',
+          summary: 'Upload a content-addressed blob: raw bytes up to 25 MiB with Content-Type and optional X-Filename return { blob: BlobRef }; the JSON { contentBase64 } envelope returns the legacy $blobRef',
           requestBody: jsonBody('Base64 blob upload payload', {
             type: 'object',
             properties: { contentBase64: { type: 'string' } },
@@ -758,6 +764,117 @@ export function buildFlowsOpenApiSpec(baseUrl: string): Record<string, unknown> 
           responses: okJson('JSON-RPC 2.0 MCP response'),
         },
       },
+      ...buildWave4OpenApiPaths(),
     },
   };
+}
+
+type Wave4Security = 'bearer' | 'shopifyBridge' | 'internal' | 'publicToken';
+type Wave4Operation = readonly [path: string, method: 'get' | 'post' | 'put' | 'delete', tag: string, security: Wave4Security, summary: string, body?: Record<string, unknown>];
+
+const WAVE4_OPERATIONS: readonly Wave4Operation[] = [
+  ['/v1/connect/bindings', 'get', 'Connect', 'bearer', 'List the organization Connect binding descriptors'],
+  ['/v1/connect/bindings/{profileSlug}', 'put', 'Connect', 'bearer', 'Create or update a Connect binding descriptor (URL and credential reference only, never a raw credential)', {
+    type: 'object',
+    properties: {
+      url: { type: 'string', format: 'uri' },
+      authKind: { type: 'string', enum: ['console_oauth', 'connect_managed', 'header_ref'] },
+      credentialRef: { type: 'string' },
+      displayName: { type: 'string' },
+      enabled: { type: 'boolean' },
+    },
+    required: ['url', 'authKind'],
+    additionalProperties: false,
+  }],
+  ['/v1/connect/bindings/{profileSlug}', 'delete', 'Connect', 'bearer', 'Delete a Connect binding descriptor'],
+  ['/v1/connect/bindings/{profileSlug}/test', 'post', 'Connect', 'bearer', 'Run a live probe of a Connect binding and record its status, latency and tool count'],
+  ['/v1/internal/connect-bindings/{orgId}', 'get', 'Internal', 'internal', 'Worker refresh of the enabled Connect bindings for one organization'],
+  ['/v1/flows/overlaps', 'get', 'Flow Intelligence', 'bearer', 'Find active flows that share a trigger event or vendor webhook topic'],
+  ['/v1/flows/{slug}/analytics', 'get', 'Flow Intelligence', 'bearer', 'Per-node analytics, zero-filled daily run series and a drop-only trigger anomaly report (windowDays 1..90, default 30)'],
+  ['/v1/flows/{slug}/audit', 'post', 'Flow Intelligence', 'bearer', 'Audit a stored or draft definition for validation findings, unreachable nodes, draft-node references, missing error flow, unapproved writes, unbound Connect profiles and overlaps', {
+    type: 'object',
+    properties: { definition: { type: 'object' } },
+  }],
+  ['/v1/flows/{slug}/recent-events', 'get', 'Flow Intelligence', 'bearer', 'Up to 25 scrubbed recent trigger event samples for the trigger tester'],
+  ['/v1/flows/{slug}/backfill', 'post', 'Runs', 'bearer', 'Start deduplicated runs for up to 100 historical items, or preview them with dryRun', {
+    type: 'object',
+    properties: { items: { type: 'array', maxItems: 100, items: { type: 'object' } }, idempotencyPrefix: { type: 'string' }, dryRun: { type: 'boolean' } },
+    required: ['items'],
+  }],
+  ['/v1/flows/{slug}/email-token', 'post', 'Triggers', 'bearer', 'Mint the inbound email ingress token for an active email-trigger flow', {
+    type: 'object',
+    properties: { webhook_secret_ref: { type: 'string' } },
+    required: ['webhook_secret_ref'],
+  }],
+  ['/v1/runs/bulk-retry', 'post', 'Runs', 'bearer', 'Replay up to 100 failed, cancelled or timed-out runs', {
+    type: 'object',
+    properties: { runIds: { type: 'array', maxItems: 100, items: { type: 'string' } } },
+    required: ['runIds'],
+  }],
+  ['/v1/runs/bulk-cancel', 'post', 'Runs', 'bearer', 'Cancel up to 100 active runs', {
+    type: 'object',
+    properties: { runIds: { type: 'array', maxItems: 100, items: { type: 'string' } }, reason: { type: 'string' } },
+    required: ['runIds'],
+  }],
+  ['/v1/agent-ops/summary', 'get', 'Agent Ops', 'bearer', 'Agent-triggered run totals, recent handoffs, active agents, callback outbox health and runs waiting for approval'],
+  ['/v1/agent-ops/approvals/{runId}/decide', 'post', 'Agent Ops', 'bearer', 'Approve or reject the pending approval of a run', {
+    type: 'object',
+    properties: { decision: { type: 'string', enum: ['approved', 'rejected'] }, reason: { type: 'string' }, nodeId: { type: 'string' } },
+    required: ['decision'],
+  }],
+  ['/v1/ingress/shopify/events', 'post', 'Shopify', 'shopifyBridge', 'Ingest a Shopify bridge event, deduplicate it on eventId and dispatch matching flows', {
+    type: 'object',
+    properties: { eventId: { type: 'string' }, topic: { type: 'string' }, shopDomain: { type: 'string' }, shopId: { type: 'string' }, payload: { type: 'object' } },
+    required: ['eventId', 'topic', 'payload'],
+  }],
+  ['/v1/ingress/shopify/redact-customer', 'post', 'Shopify', 'shopifyBridge', 'GDPR customer erasure across run trigger payloads, person keys and recent event samples', {
+    type: 'object',
+    properties: { shopDomain: { type: 'string' }, shopId: { type: 'string' }, customerId: { type: 'string' }, personKey: { type: 'string' }, orderIds: { type: 'array', items: { type: 'string' } } },
+    required: ['shopDomain', 'shopId'],
+  }],
+  ['/v1/ingress/shopify/redact-shop', 'post', 'Shopify', 'shopifyBridge', 'GDPR shop erasure across run trigger payloads, person keys and recent event samples', {
+    type: 'object',
+    properties: { shopDomain: { type: 'string' }, shopId: { type: 'string' } },
+    required: ['shopDomain', 'shopId'],
+  }],
+  ['/v1/ingress/form/{token}', 'get', 'Public Ingress', 'publicToken', 'Public-safe form metadata for rendering a hosted form'],
+  ['/v1/ingress/chat/{token}', 'get', 'Public Ingress', 'publicToken', 'Public-safe chat metadata for rendering a hosted chat'],
+  ['/v1/ingress/email/{token}', 'post', 'Public Ingress', 'publicToken', 'HMAC-signed inbound email with attachments stored as organization-scoped blob references', {
+    type: 'object',
+    properties: {
+      messageId: { type: 'string' },
+      from: { type: 'string' },
+      to: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] },
+      subject: { type: 'string' },
+      text: { type: 'string' },
+      html: { type: 'string' },
+      attachments: { type: 'array', items: { type: 'object', properties: { filename: { type: 'string' }, contentType: { type: 'string' }, contentBase64: { type: 'string' } }, required: ['contentBase64'] } },
+    },
+    required: ['messageId', 'from', 'to'],
+  }],
+];
+
+function buildWave4OpenApiPaths(): Record<string, Record<string, unknown>> {
+  const security: Record<Wave4Security, unknown[]> = {
+    bearer: [{ bearerAuth: [] }],
+    shopifyBridge: [{ shopifyBridgeSignature: [] }],
+    internal: [{ internalSignature: [] }],
+    publicToken: [],
+  };
+  const paths: Record<string, Record<string, unknown>> = {};
+  for (const [path, method, tag, auth, summary, body] of WAVE4_OPERATIONS) {
+    const parameters = [...path.matchAll(/\{([A-Za-z]+)\}/g)].map(match => ({ name: match[1], in: 'path', required: true, schema: { type: 'string' } }));
+    paths[path] = {
+      ...paths[path],
+      [method]: {
+        tags: [tag],
+        security: security[auth],
+        summary,
+        ...(parameters.length > 0 ? { parameters } : {}),
+        ...(body ? { requestBody: { required: true, content: { 'application/json': { schema: body } } } } : {}),
+        responses: { '200': { description: 'Success', content: { 'application/json': { schema: { type: 'object' } } } } },
+      },
+    };
+  }
+  return paths;
 }
