@@ -11,7 +11,7 @@ export function ListToolbar({ children, count }: { children: ReactNode; count?: 
   return (
     <div className="studio-toolbar">
       <div className="studio-toolbar-controls">{children}</div>
-      {count && <span className="studio-toolbar-count">{count}</span>}
+      {count && <span className="studio-toolbar-count" role="status">{count}</span>}
     </div>
   );
 }
@@ -48,7 +48,8 @@ export function SearchField({
 export interface FilterOption {
   readonly value: string;
   readonly label: string;
-  readonly count: number;
+  /** Left out when the number on screen would not be true. */
+  readonly count?: number;
   readonly icon?: ReactNode;
 }
 
@@ -76,7 +77,7 @@ export function FilterPills({
         >
           {option.icon}
           <span>{option.label}</span>
-          <span className="studio-pill-count">{option.count}</span>
+          {option.count !== undefined && <span className="studio-pill-count">{option.count}</span>}
         </button>
       ))}
     </div>

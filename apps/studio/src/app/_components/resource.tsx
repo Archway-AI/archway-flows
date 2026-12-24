@@ -1,7 +1,7 @@
 'use client';
 
 import { usePathname, useSearchParams } from 'next/navigation';
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 
 export type Resource<T> =
   | { state: 'loading' }
@@ -11,10 +11,14 @@ export type Resource<T> =
 export function useResource<T>(load: () => Promise<T>) {
   const [value, setValue] = useState<Resource<T>>({ state: 'loading' });
   const [attempt, setAttempt] = useState(0);
+  const asked = useRef<() => Promise<T>>(undefined);
 
   useEffect(() => {
     let live = true;
-    setValue({ state: 'loading' });
+    // Asking the same thing again keeps the answer on screen until the new one is here.
+    const again = asked.current === load;
+    asked.current = load;
+    setValue(current => (again && current.state === 'ready' ? current : { state: 'loading' }));
     load().then(
       data => {
         if (live) setValue({ state: 'ready', data });

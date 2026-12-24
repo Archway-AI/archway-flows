@@ -1,8 +1,8 @@
 {
   "schema": "archway.flows.definition.v1",
   "slug": "helpdesk-vip-ai-triage",
-  "title": "Triage new VIP tickets",
-  "description": "Use a read-only agent to assess urgency from ticket history. Record the assessment, tag the ticket and route it to the VIP queue.",
+  "title": "Sort new VIP support tickets",
+  "description": "When a VIP customer opens a ticket, an AI assistant judges how urgent it is from its priority and how many tickets the customer has open. The ticket gets a note and a tag, and moves to the VIP queue.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },

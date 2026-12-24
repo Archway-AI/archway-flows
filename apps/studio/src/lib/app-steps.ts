@@ -96,8 +96,16 @@ const ARCHWAY_APPS = new Set<string>(BUILTIN_ESTATE_MANIFESTS.map(manifest => ma
 export function appStatus(
   slug: string,
   frame: FrameConsole | 'unavailable' | 'none' | undefined,
-): 'on' | 'off' | undefined {
+): { readonly on: boolean; readonly words: string } | undefined {
   if (typeof frame !== 'object' || !ARCHWAY_APPS.has(slug)) return undefined;
-  if (frame.apps.some(app => app.slug === slug)) return 'on';
-  return frame.org.role === 'owner' || frame.org.role === 'admin' ? 'off' : undefined;
+  const app = frame.apps.find(entry => entry.slug === slug);
+  if (app) return { on: true, words: onWords(app.storeIds, frame.stores) };
+  return frame.org.role === 'owner' || frame.org.role === 'admin' ? { on: false, words: 'Not turned on' } : undefined;
+}
+
+/** "On", or the stores an app is on in when those are not all of them. */
+function onWords(on: FrameConsole['apps'][number]['storeIds'], stores: FrameConsole['stores']): string {
+  if (!on.length || on.length >= stores.length) return 'On';
+  const only = on.length === 1 ? stores.find(store => store.id === on[0]) : undefined;
+  return `On in ${only?.name ?? plural(on.length, 'store')}`;
 }

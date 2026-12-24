@@ -1,8 +1,8 @@
 {
   "schema": "archway.flows.definition.v1",
   "slug": "crm-renewal-risk-escalation",
-  "title": "Cross-Estate Renewal Risk Escalation",
-  "description": "Listens for a Subscriptions billing failure event, immediately opens an urgent CRM follow-up task surfacing in /today, and alerts the account team.",
+  "title": "Alert account teams when a renewal fails",
+  "description": "When a subscription payment fails, create an urgent follow-up task in CRM and alert the account team in Slack. Set who gets the task first.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },

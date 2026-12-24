@@ -1,7 +1,7 @@
 {
   "schema": "archway.flows.definition.v1",
   "slug": "estate-convert-high-intent-crm-handoff",
-  "title": "Hand a high-intent abandoned checkout to sales",
+  "title": "Follow up when a likely buyer leaves checkout",
   "description": "When someone leaves a checkout worth $250 or more, wait an hour and check again. If they still have not bought and show strong interest, open a deal with a note in CRM. If they can receive marketing, start a follow-up in Campaigns.",
   "tenant": {
     "connectProfileSlug": "store-primary",

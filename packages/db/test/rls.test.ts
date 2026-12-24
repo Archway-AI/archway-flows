@@ -309,6 +309,7 @@ test('bootstrap applies migrations before refreshing app role grants in one tran
   const callbackDeliveredConcurrentIndex = statements.findIndex(sql => sql.includes('CREATE INDEX CONCURRENTLY IF NOT EXISTS fl_audit_log_callback_delivered_idx'));
   const sentRunConcurrentIndex = statements.findIndex(sql => sql.includes('CREATE INDEX CONCURRENTLY IF NOT EXISTS fl_dedupe_keys_agent_cb_sent_run_idx'));
   const outboxRunConcurrentIndex = statements.findIndex(sql => sql.includes('CREATE INDEX CONCURRENTLY IF NOT EXISTS fl_state_kv_agent_cb_outbox_run_idx'));
+  const runListConcurrentIndex = statements.findIndex(sql => sql.includes('CREATE INDEX CONCURRENTLY IF NOT EXISTS fl_runs_org_started_idx'));
   const unlockIndex = statements.findIndex(sql => sql.includes("pg_advisory_unlock(hashtextextended('archway-flows:schema-bootstrap-concurrent', 0))"));
   assert.ok(schemaIndex > 0 && migrationIndex > schemaIndex && phase4Index > migrationIndex && quotaRpcIndex > phase4Index && quotaReapIndex > quotaRpcIndex && setupIndex > quotaReapIndex && commitIndex > setupIndex);
   assert.ok(
@@ -352,4 +353,19 @@ test('bootstrap applies migrations before refreshing app role grants in one tran
   assert.equal(droppedReplayInvalid, true);
   assert.ok(recoveryStatements.some(sql => sql.includes('DROP INDEX CONCURRENTLY IF EXISTS public."fl_runs_org_terminal_finished_idx"')));
   assert.ok(recoveryStatements.some(sql => sql.includes('DROP INDEX CONCURRENTLY IF EXISTS public."fl_dedupe_keys_agent_cb_sent_run_idx"')));
+
+  // The run list's file starts with a comment, and its index is still found by name and built again.
+  assert.ok(runListConcurrentIndex > commitIndex && unlockIndex > runListConcurrentIndex);
+  let droppedRunList = false;
+  const runListClient = {
+    async query(sql: string, params?: unknown[]) {
+      if (sql.includes('DROP INDEX CONCURRENTLY IF EXISTS public."fl_runs_org_started_idx"')) droppedRunList = true;
+      if (sql.includes('i.indisvalid')) return { rows: [{ indisvalid: params?.[0] !== 'fl_runs_org_started_idx' || droppedRunList }] };
+      return { rows: [] };
+    },
+    release() {},
+  };
+  const runListPool = { async connect() { return runListClient; } } as unknown as Pool;
+  await applyControlPlaneSchema(runListPool, { appPassword: 'test-password' });
+  assert.equal(droppedRunList, true);
 });

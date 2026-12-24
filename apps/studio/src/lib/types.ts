@@ -76,12 +76,23 @@ export interface StudioRunStep {
 }
 /** What starts an automation, without the rest of its definition. */
 export interface StudioTriggerSummary { type: string; eventName?: string; provider?: string }
-export interface StudioLastRun { id: string; status: StudioRunStatus; startedAt?: string; finishedAt?: string; errorSummary?: string }
+export interface StudioLastRun {
+  id: string;
+  status: StudioRunStatus;
+  startedAt?: string;
+  finishedAt?: string;
+  errorSummary?: string;
+  /** The server's answer to whether a person has to approve something. */
+  awaitingApproval?: boolean;
+  dryRun?: boolean;
+}
 export interface StudioRun {
   id: string;
   flowSlug: string;
   flowTitle?: string;
   trigger?: StudioTriggerSummary;
+  /** The server's answer to whether a person has to approve something. */
+  awaitingApproval?: boolean;
   /** The open approval in Action Ledger this run waits for. */
   pendingActionId?: string;
   flowVersionId?: string;
