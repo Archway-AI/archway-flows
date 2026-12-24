@@ -1941,38 +1941,6 @@ a {
   text-decoration: underline;
 }
 
-.studio-canvas {
-  --studio-start: #1c1917;
-  --studio-start-icon: #ffffff;
-  --studio-rule: color-mix(in srgb, var(--ds-line-strong) 16%, var(--ds-card));
-  --studio-ledger: #1c1917;
-  --studio-channel-email: var(--ds-app-campaigns);
-  --studio-channel-text: #b75787;
-  --studio-channel-push: #d9ccf2;
-}
-
-[data-ds-mode='dark'] .studio-canvas,
-.studio-canvas[data-ds-mode='dark'] {
-  --studio-start: #09090b;
-  --studio-start-icon: #fafaf9;
-  --studio-rule: color-mix(in srgb, var(--ds-line-strong) 16%, var(--ds-card));
-  --studio-ledger: #52525b;
-  --studio-channel-email: var(--ds-app-campaigns);
-  --studio-channel-text: #b75787;
-  --studio-channel-push: #d9ccf2;
-}
-
-[data-ds-mode='dark'] [data-ds-mode='light'] .studio-canvas,
-.studio-canvas[data-ds-mode='light'] {
-  --studio-start: #1c1917;
-  --studio-start-icon: #ffffff;
-  --studio-rule: color-mix(in srgb, var(--ds-line-strong) 16%, var(--ds-card));
-  --studio-ledger: #1c1917;
-  --studio-channel-email: var(--ds-app-campaigns);
-  --studio-channel-text: #b75787;
-  --studio-channel-push: #d9ccf2;
-}
-
 .studio-flow-node {
   position: relative;
   box-sizing: border-box;
@@ -2001,7 +1969,7 @@ a {
 }
 
 .studio-flow-node.is-shape-start .studio-node-tile {
-  border-color: var(--studio-start);
+  border-color: var(--studio-start-border);
   background-color: var(--studio-start);
   color: var(--studio-start-icon);
 }
@@ -2052,43 +2020,35 @@ a {
 }
 
 .studio-flow-node.is-shape-message.is-channel-email .studio-node-tile {
-  border-color: var(--studio-channel-email);
+  border-color: var(--studio-channel-email-border);
   background-color: var(--studio-channel-email);
 }
 
 .studio-flow-node.is-shape-message.is-channel-text .studio-node-tile {
-  border-color: var(--studio-channel-text);
+  border-color: var(--studio-channel-text-border);
   background-color: var(--studio-channel-text);
 }
 
 .studio-flow-node.is-shape-message.is-channel-push .studio-node-tile {
-  border-color: var(--ds-line-strong);
+  border-color: var(--studio-channel-push-border);
   background-color: var(--studio-channel-push);
   color: var(--studio-start);
 }
 
-:where([data-ds-mode='dark'] .studio-canvas, .studio-canvas[data-ds-mode='dark']) .studio-flow-node.is-shape-start .studio-node-tile,
-:where([data-ds-mode='dark'] .studio-canvas, .studio-canvas[data-ds-mode='dark']) .studio-flow-node.is-shape-message.is-channel-email .studio-node-tile,
-:where([data-ds-mode='dark'] .studio-canvas, .studio-canvas[data-ds-mode='dark']) .studio-flow-node.is-shape-message.is-channel-text .studio-node-tile,
-:where([data-ds-mode='dark'] .studio-canvas, .studio-canvas[data-ds-mode='dark']) .studio-flow-node.is-shape-message.is-channel-push .studio-node-tile {
-  border-color: var(--ds-line-strong);
-}
-
-:where([data-ds-mode='dark'] [data-ds-mode='light'] .studio-canvas, .studio-canvas[data-ds-mode='light']) .studio-flow-node.is-shape-start .studio-node-tile {
-  border-color: var(--studio-start);
-}
-
-:where([data-ds-mode='dark'] [data-ds-mode='light'] .studio-canvas, .studio-canvas[data-ds-mode='light']) .studio-flow-node.is-shape-message.is-channel-email .studio-node-tile {
-  border-color: var(--studio-channel-email);
-}
-
-:where([data-ds-mode='dark'] [data-ds-mode='light'] .studio-canvas, .studio-canvas[data-ds-mode='light']) .studio-flow-node.is-shape-message.is-channel-text .studio-node-tile {
-  border-color: var(--studio-channel-text);
-}
-
 .studio-flow-node.is-shape-end .studio-node-tile {
+  justify-content: flex-start;
+  border-width: 0;
   border-color: transparent;
   background-color: transparent;
+}
+
+.studio-flow-node.is-shape-end .studio-step-words {
+  top: 50%;
+  left: 14px;
+  width: max-content;
+  max-width: 150px;
+  text-align: left;
+  transform: translateY(-50%);
 }
 
 .studio-step-app-icon {
@@ -2136,7 +2096,7 @@ a {
   left: 50%;
   box-sizing: border-box;
   width: 150px;
-  padding: 0 4px;
+  padding: 0;
   background-color: var(--ds-subtle);
   color: var(--ds-foreground);
   text-align: center;
@@ -2184,22 +2144,22 @@ a {
 }
 
 .studio-step-state-pill.is-tone-danger {
-  background-color: var(--ds-danger-soft);
+  background: linear-gradient(var(--ds-danger-soft), var(--ds-danger-soft)), var(--ds-card);
   color: var(--ds-danger);
 }
 
 .studio-step-state-pill.is-tone-warning {
-  background-color: var(--ds-warning-soft);
+  background: linear-gradient(var(--ds-warning-soft), var(--ds-warning-soft)), var(--ds-card);
   color: var(--ds-warning);
 }
 
 .studio-step-state-pill.is-tone-accent {
-  background-color: var(--ds-accent-soft);
+  background: linear-gradient(var(--ds-accent-soft), var(--ds-accent-soft)), var(--ds-card);
   color: var(--ds-accent);
 }
 
 .studio-step-state-pill.is-tone-brand {
-  background-color: var(--ds-accent-soft);
+  background: linear-gradient(var(--ds-accent-soft), var(--ds-accent-soft)), var(--ds-card);
   color: var(--ds-brand);
 }
 
@@ -2243,7 +2203,7 @@ a {
 .studio-flow-node.is-state-running .studio-node-tile {
   border-width: 2px;
   border-style: solid;
-  border-color: var(--studio-status-running);
+  border-color: var(--studio-accent);
 }
 
 .studio-flow-node.is-state-waiting .studio-node-tile {
@@ -2294,7 +2254,7 @@ a {
 }
 
 .studio-flow-node.is-shape-message:is(.is-channel-email, .is-channel-text, .is-channel-push).is-state-running .studio-node-tile {
-  border-color: var(--studio-status-running);
+  border-color: var(--studio-accent);
 }
 
 .studio-flow-node.is-shape-message:is(.is-channel-email, .is-channel-text, .is-channel-push).is-state-waiting .studio-node-tile {
@@ -2316,6 +2276,7 @@ a {
 }
 
 .studio-flow-node.is-shape-end:is(.is-state-done, .is-state-running, .is-state-waiting, .is-state-canceled, .is-state-failed, .is-state-changed, .is-on-path, .is-path-failed, .is-path-cancelled, .is-diff-diverged, .is-version-changed) .studio-node-tile {
+  border-width: 0;
   border-color: transparent;
 }
 
@@ -2334,9 +2295,13 @@ a {
   stroke-width: 2;
 }
 
-.studio-flow-node.is-shape-check.is-diff-only_in_compare .studio-check-shape,
-.studio-flow-node.is-shape-check.is-state-running .studio-check-shape {
+.studio-flow-node.is-shape-check.is-diff-only_in_compare .studio-check-shape {
   stroke: var(--ds-info);
+  stroke-width: 2;
+}
+
+.studio-flow-node.is-shape-check.is-state-running .studio-check-shape {
+  stroke: var(--ds-brand);
   stroke-width: 2;
 }
 
@@ -3884,4 +3849,48 @@ a {
   to {
     transform: rotate(360deg);
   }
+}
+
+.studio-canvas {
+  --studio-start: #1c1917;
+  --studio-start-icon: #ffffff;
+  --studio-rule: color-mix(in srgb, var(--ds-line-strong) 16%, var(--ds-card));
+  --studio-ledger: #1c1917;
+  --studio-channel-email: var(--ds-app-campaigns);
+  --studio-channel-text: #b75787;
+  --studio-channel-push: #d9ccf2;
+  --studio-start-border: var(--studio-start);
+  --studio-channel-email-border: var(--studio-channel-email);
+  --studio-channel-text-border: var(--studio-channel-text);
+  --studio-channel-push-border: var(--ds-line-strong);
+}
+
+[data-ds-mode='dark'] .studio-canvas,
+.studio-canvas[data-ds-mode='dark'] {
+  --studio-start: #09090b;
+  --studio-start-icon: #fafaf9;
+  --studio-rule: color-mix(in srgb, var(--ds-line-strong) 16%, var(--ds-card));
+  --studio-ledger: #52525b;
+  --studio-channel-email: var(--ds-app-campaigns);
+  --studio-channel-text: #b75787;
+  --studio-channel-push: #d9ccf2;
+  --studio-start-border: var(--ds-line-strong);
+  --studio-channel-email-border: var(--ds-line-strong);
+  --studio-channel-text-border: var(--ds-line-strong);
+  --studio-channel-push-border: var(--ds-line-strong);
+}
+
+[data-ds-mode='dark'] [data-ds-mode='light'] .studio-canvas,
+.studio-canvas[data-ds-mode='light'] {
+  --studio-start: #1c1917;
+  --studio-start-icon: #ffffff;
+  --studio-rule: color-mix(in srgb, var(--ds-line-strong) 16%, var(--ds-card));
+  --studio-ledger: #1c1917;
+  --studio-channel-email: var(--ds-app-campaigns);
+  --studio-channel-text: #b75787;
+  --studio-channel-push: #d9ccf2;
+  --studio-start-border: var(--studio-start);
+  --studio-channel-email-border: var(--studio-channel-email);
+  --studio-channel-text-border: var(--studio-channel-text);
+  --studio-channel-push-border: var(--ds-line-strong);
 }

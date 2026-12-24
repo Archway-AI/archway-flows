@@ -10,6 +10,7 @@ import {
   describeFlowStep,
   detectMessageChannel,
   EXTERNAL_SERVICE_PREFIXES,
+  exitHandleTop,
   buildStepAriaLabel,
   buildStepDetail,
   FlowNodeCard,
@@ -36,9 +37,33 @@ const cardSource = read('../../components/FlowNodeCard.tsx');
 const canvasSource = read('../../components/FlowCanvas.tsx');
 
 function rule(selector: string): string {
-  const start = css.indexOf(`${selector} {`);
-  expect(start, selector).toBeGreaterThanOrEqual(0);
+  const found = css.indexOf(`\n${selector} {`);
+  expect(found, selector).toBeGreaterThanOrEqual(0);
+  const start = found + 1;
   return css.slice(start, css.indexOf('}', start));
+}
+
+function nestingDepthAt(index: number): number {
+  let depth = 0;
+  const text = css.slice(0, index).replace(/\/\*[\s\S]*?\*\//g, '');
+  for (const char of text) {
+    if (char === '{') depth += 1;
+    if (char === '}') depth -= 1;
+  }
+  return depth;
+}
+
+function exitHandles(html: string): { port: string; top: number }[] {
+  return [...html.matchAll(/data-handleid="([^"]+)"[^>]*react-flow__handle-right[^>]*style="top:([\d.]+)%"/g)].map(match => ({
+    port: match[1]!,
+    top: (Number(match[2]) / 100) * STEP_ICON_SIZE,
+  }));
+}
+
+function handleUnderPointer(handles: readonly { port: string; top: number }[], y: number): string | undefined {
+  const reach = 3;
+  const hits = handles.filter(handle => Math.abs(handle.top - y) <= reach);
+  return hits.length === 1 ? hits[0]!.port : undefined;
 }
 
 type CardData = Record<string, unknown> & { definition: Record<string, unknown>; kind: string; ports: string[] };
@@ -62,9 +87,11 @@ function renderStep(definition: Record<string, unknown>, extra: Partial<CardData
 const templates = listFlowTemplates();
 
 describe('Wave 5A slice 1 tokens', () => {
-  const lightBlock = css.slice(css.indexOf('.studio-canvas {\n  --studio-start'), css.indexOf('}', css.indexOf('.studio-canvas {\n  --studio-start')));
-  const darkSelector = "[data-ds-mode='dark'] .studio-canvas,\n.studio-canvas[data-ds-mode='dark'] {";
+  const lightSelector = '\n.studio-canvas {\n  --studio-start';
+  const lightBlock = css.slice(css.indexOf(lightSelector), css.indexOf('}', css.indexOf(lightSelector)));
+  const darkSelector = "\n[data-ds-mode='dark'] .studio-canvas,\n.studio-canvas[data-ds-mode='dark'] {";
   const darkBlock = css.slice(css.indexOf(darkSelector), css.indexOf('}', css.indexOf(darkSelector)));
+  const nestedLightSelector = "\n[data-ds-mode='dark'] [data-ds-mode='light'] .studio-canvas,\n.studio-canvas[data-ds-mode='light'] {";
 
   it('defines the seven studio tokens with the light and dark values from the spec', () => {
     const light: Record<string, string> = {
@@ -87,13 +114,33 @@ describe('Wave 5A slice 1 tokens', () => {
     for (const [token, value] of Object.entries(dark)) expect(darkBlock).toContain(`--${token}: ${value};`);
   });
 
-  it('borders Start in dark mode, push in both modes and every channel tile in dark mode', () => {
-    expect(rule('.studio-flow-node.is-shape-message.is-channel-push .studio-node-tile')).toContain('border-color: var(--ds-line-strong);');
-    const darkBorders = css.slice(0, css.indexOf('  border-color: var(--ds-line-strong);\n}', css.indexOf(":where([data-ds-mode='dark'] .studio-canvas")));
-    const darkRule = darkBorders.slice(darkBorders.lastIndexOf('}') + 1);
-    for (const shape of ['is-shape-start', 'is-shape-message.is-channel-email', 'is-shape-message.is-channel-text', 'is-shape-message.is-channel-push']) {
-      expect(darkRule).toContain(`:where([data-ds-mode='dark'] .studio-canvas, .studio-canvas[data-ds-mode='dark']) .studio-flow-node.${shape} .studio-node-tile`);
+  it('puts all three token blocks at the top level so the dark values apply from data-ds-mode on html', () => {
+    for (const selector of [lightSelector, darkSelector, nestedLightSelector]) {
+      const at = css.indexOf(selector);
+      expect(at, selector).toBeGreaterThanOrEqual(0);
+      expect(css.indexOf(selector, at + 1), selector).toBe(-1);
+      expect(nestingDepthAt(at), selector).toBe(0);
     }
+    expect(css.indexOf(darkSelector)).toBeGreaterThan(css.indexOf(lightSelector));
+    expect(css.indexOf(nestedLightSelector)).toBeGreaterThan(css.indexOf(darkSelector));
+    expect(css).not.toMatch(/:where\(\[data-ds-mode='dark'\] \.studio-canvas/);
+  });
+
+  it('borders Start in dark mode, push in both modes and every channel tile in dark mode', () => {
+    const tiles: [string, string][] = [
+      ['.studio-flow-node.is-shape-start .studio-node-tile', 'studio-start-border'],
+      ['.studio-flow-node.is-shape-message.is-channel-email .studio-node-tile', 'studio-channel-email-border'],
+      ['.studio-flow-node.is-shape-message.is-channel-text .studio-node-tile', 'studio-channel-text-border'],
+      ['.studio-flow-node.is-shape-message.is-channel-push .studio-node-tile', 'studio-channel-push-border'],
+    ];
+    for (const [selector, token] of tiles) {
+      expect(rule(selector)).toContain(`border-color: var(--${token});`);
+      expect(darkBlock).toContain(`--${token}: var(--ds-line-strong);`);
+    }
+    expect(lightBlock).toContain('--studio-start-border: var(--studio-start);');
+    expect(lightBlock).toContain('--studio-channel-email-border: var(--studio-channel-email);');
+    expect(lightBlock).toContain('--studio-channel-text-border: var(--studio-channel-text);');
+    expect(lightBlock).toContain('--studio-channel-push-border: var(--ds-line-strong);');
   });
 
   it('keeps hex colors out of the step and canvas components', () => {
@@ -219,6 +266,8 @@ describe('Wave 5A slice 1 step box and words', () => {
     expect(words).toContain(`width: ${STEP_LABEL_WIDTH}px;`);
     expect(words).toContain('background-color: var(--ds-subtle);');
     expect(words).toContain('text-align: center;');
+    expect(words).toContain('padding: 0;');
+    expect(words).not.toMatch(/padding: 0 \d/);
     const title = rule('.studio-step-title');
     expect(title).toContain('font-size: 14px;');
     expect(title).toContain('line-height: 19px;');
@@ -244,12 +293,15 @@ describe('Wave 5A slice 1 step box and words', () => {
   it('builds readable fallback titles and app names from the step', () => {
     expect(formatWaitDuration(172800)).toBe('2 days');
     expect(formatWaitDuration(5400)).toBe('90 minutes');
-    expect(describeFlowStep('node', { id: 'pause', type: 'wait', durationSec: 172800 })).toEqual({ title: 'Wait 2 days', subtitle: 'Wait' });
+    expect(describeFlowStep('node', { id: 'pause', type: 'wait', durationSec: 172800 })).toEqual({ title: 'Wait 2 days', subtitle: '' });
     expect(describeCondition({ op: 'gt', path: 'trigger.properties.total', value: 500 })).toBe('Total is over 500');
     expect(describeFlowStep('node', { id: 'lookup', type: 'query', tool: 'commerce_get_order' })).toEqual({ title: 'Get order', subtitle: 'Commerce' });
     expect(describeFlowStep('node', { id: 'ping', type: 'connect_tool', tool: 'slack_postMessage' })).toEqual({ title: 'Post message', subtitle: 'Slack' });
     expect(describeFlowStep('node', { id: 'mail', type: 'connect_tool', tool: 'campaigns_send_email' }).subtitle).toBe('Email · Campaigns');
     expect(describeFlowStep('node', { id: 'journey', type: 'subflow', flowSlug: 'campaigns-send-welcome' }).subtitle).toBe('Flow in Campaigns');
+    expect(describeCondition({ op: 'exists', path: 'trigger.discount_code' })).toBe('Discount code is set');
+    expect(describeCondition({ op: 'exists', path: 'trigger.discount_code', value: true })).toBe('Discount code is set');
+    expect(describeCondition({ op: 'exists', path: 'trigger.discount_code', value: false })).toBe('Discount code is not set');
     expect(describeFlowStep('node', { id: 'gate', type: 'approval' })).toEqual({ title: 'Ask for approval', subtitle: 'Action Ledger' });
     expect(describeFlowStep('trigger', { id: 'start', type: 'connections_event', eventName: 'order_paid' }).title).toBe('Order paid');
     expect(describeFlowStep('node', { id: 'x', type: 'wait', name: 'Cool off' }).title).toBe('Cool off');
@@ -274,6 +326,8 @@ describe('Wave 5A slice 1 step box and words', () => {
         expect(words.title.charAt(0), label).toBe(words.title.charAt(0).toUpperCase());
         expect(words.subtitle, label).not.toMatch(/_/);
         if (typeof node.tool === 'string') expect(words.subtitle, label).not.toContain(node.tool);
+        if (kind === 'trigger') expect(words.subtitle, label).not.toBe('Start');
+        if (kind === 'trigger' && node.type === 'connections_event') expect(words.subtitle, label).toMatch(/^[A-Z][A-Za-z ]+$/);
         expect(classifyFlowStep(kind, node as Record<string, unknown>, !outgoing.has(node.id)).shape, label).toMatch(/^(start|check|wait|approval|message|action|end)$/);
       }
     }
@@ -291,11 +345,21 @@ describe('Wave 5A slice 1 state pill', () => {
     diffKind: 'output_changed',
   };
 
-  it('shows at most one word in the order Failed, Canceled, Waiting, problem, Changed, Off, Done', () => {
+  it('shows at most one word in the order Failed, Canceled, Waiting, Running, problem, Changed, Off, Pinned, Done, run mode', () => {
+    const everything: StepStateInput = { ...all, pinned: true, runMode: 'manual' };
     const order: [StepStateInput, string][] = [
+      [everything, 'Failed'],
+      [{ ...everything, runStatus: 'cancelled', pathState: 'cancelled' }, 'Canceled'],
+      [{ ...everything, runStatus: 'waiting_approval', pathState: 'on-path' }, 'Waiting'],
+      [{ ...everything, runStatus: 'running', pathState: 'on-path' }, 'Running'],
+      [{ ...everything, runStatus: undefined, pathState: undefined }, '3 problems'],
+      [{ ...everything, runStatus: undefined, pathState: undefined, errorCount: 0, warningCount: 0 }, 'Changed'],
+      [{ ...everything, runStatus: undefined, pathState: undefined, errorCount: 0, warningCount: 0, versionChanged: false }, 'Off'],
+      [{ ...everything, runStatus: undefined, pathState: undefined, errorCount: 0, warningCount: 0, versionChanged: false, disabled: false, diffKind: undefined }, 'Pinned'],
+      [{ runStatus: 'succeeded', pathState: 'on-path', runMode: 'manual' }, 'Done'],
+      [{ runMode: 'manual' }, 'Asks first'],
+      [{ runMode: 'draft' }, 'Skipped'],
       [all, 'Failed'],
-      [{ ...all, runStatus: 'cancelled', pathState: 'cancelled' }, 'Canceled'],
-      [{ ...all, runStatus: 'waiting_approval', pathState: 'on-path' }, 'Waiting'],
       [{ ...all, runStatus: undefined, pathState: undefined }, '3 problems'],
       [{ ...all, runStatus: undefined, pathState: undefined, errorCount: 0, warningCount: 1 }, '1 problem'],
       [{ ...all, runStatus: undefined, pathState: undefined, errorCount: 0, warningCount: 0 }, 'Changed'],
@@ -306,6 +370,51 @@ describe('Wave 5A slice 1 state pill', () => {
     expect(resolveStepState({ ...all, runStatus: undefined, pathState: undefined, errorCount: 2, warningCount: 0 })?.tone).toBe('danger');
     expect(resolveStepState({ errorCount: 0, warningCount: 2 })?.tone).toBe('warning');
     expect(resolveStepState({})).toBeUndefined();
+    expect(resolveStepState({ runMode: 'live' })).toBeUndefined();
+    expect(resolveStepState({ runMode: 'manual' })?.tone).toBe('warning');
+  });
+
+  it('shows Pinned with no border when a step has pinned output and nothing ranks higher', () => {
+    const html = renderStep({ id: 'lookup', type: 'http_request' }, { pinned: true });
+    expect(html.match(/studio-step-state-pill/g)).toHaveLength(1);
+    expect(html).toContain('studio-step-state-pill is-pinned is-tone-neutral');
+    expect(html).toContain('<span>Pinned</span>');
+    expect(html).toContain('data-step-state="pinned"');
+    expect(css).not.toMatch(/is-state-pinned[^{]*\{/);
+    const failed = renderStep({ id: 'lookup', type: 'http_request' }, { pinned: true, runStatus: 'failed' });
+    expect(failed).toContain('<span>Failed</span>');
+    expect(failed).not.toContain('<span>Pinned</span>');
+  });
+
+  it('shows any unknown run status as its own word in the quiet pill, never blank and never Done', () => {
+    for (const [status, word] of [['retrying', 'Retrying'], ['queued', 'Queued'], ['timed_out', 'Timed out']] as const) {
+      const html = renderStep({ id: 'call', type: 'http_request' }, { runStatus: status, pathState: 'on-path' });
+      expect(html, status).toContain(`<span>${word}</span>`);
+      expect(html, status).toContain('is-tone-subtle');
+      expect(html, status).not.toContain('is-on-path');
+      expect(html, status).not.toContain('is-state-done');
+    }
+    const quiet = rule('.studio-step-state-pill.is-tone-subtle');
+    expect(quiet).toContain('color: var(--ds-muted);');
+  });
+
+  it('draws Running in the brand color for both the border and the word', () => {
+    expect(resolveStepState({ runStatus: 'running' })).toEqual({ kind: 'running', label: 'Running', tone: 'brand' });
+    const html = renderStep({ id: 'call', type: 'http_request' }, { runStatus: 'running' });
+    expect(html).toContain('studio-step-state-pill is-running is-tone-brand');
+    expect(rule('.studio-step-state-pill.is-tone-brand')).toContain('color: var(--ds-brand);');
+    expect(rule('.studio-flow-node.is-state-running .studio-node-tile')).toContain('border-color: var(--studio-accent);');
+    expect(rule('.studio-flow-node.is-shape-check.is-state-running .studio-check-shape')).toContain('stroke: var(--ds-brand);');
+    expect(rule('.studio-flow-node.is-shape-message:is(.is-channel-email, .is-channel-text, .is-channel-push).is-state-running .studio-node-tile')).toContain('border-color: var(--studio-accent);');
+    expect(css).not.toMatch(/is-state-running[^{]*\{[^}]*(?:--studio-status-running|--ds-info)/);
+  });
+
+  it('lays an opaque card under every see-through soft pill color', () => {
+    for (const [tone, soft] of [['danger', 'danger'], ['warning', 'warning'], ['accent', 'accent'], ['brand', 'accent']] as const) {
+      const pill = rule(`.studio-step-state-pill.is-tone-${tone}`);
+      expect(pill, tone).toContain(`background: linear-gradient(var(--ds-${soft}-soft), var(--ds-${soft}-soft)), var(--ds-card);`);
+      expect(pill, tone).not.toContain('background-color');
+    }
   });
 
   it('renders a single 18 px pill over the top right corner', () => {
@@ -319,8 +428,8 @@ describe('Wave 5A slice 1 state pill', () => {
     expect(pill).toContain('height: 18px;');
     expect(pill).toContain('font-size: 11px;');
     expect(pill).toContain('font-weight: 600;');
-    expect(rule('.studio-step-state-pill.is-tone-danger')).toContain('background-color: var(--ds-danger-soft);');
-    expect(rule('.studio-step-state-pill.is-tone-warning')).toContain('background-color: var(--ds-warning-soft);');
+    expect(rule('.studio-step-state-pill.is-tone-danger')).toContain('var(--ds-danger-soft)');
+    expect(rule('.studio-step-state-pill.is-tone-warning')).toContain('var(--ds-warning-soft)');
   });
 
   it('draws Canceled with a solid warning border and keeps dashes for Changed only', () => {
@@ -353,8 +462,11 @@ describe('Wave 5A slice 1 state pill', () => {
 });
 
 describe('Wave 5A slice 1 canvas', () => {
-  it('caps fitView at 100% with 15% padding and drops the dot grid', () => {
-    expect(FIT_VIEW_OPTIONS).toEqual({ maxZoom: 1, padding: 0.15 });
+  it('caps fitView at 100% with 6% padding as a percent string and drops the dot grid', () => {
+    expect(FIT_VIEW_OPTIONS).toEqual({ maxZoom: 1, padding: '6%' });
+    expect(typeof FIT_VIEW_OPTIONS.padding).toBe('string');
+    expect(read('../../../../../DESIGN.md')).toContain("fitViewOptions={{ maxZoom: 1, padding: '6%' }}");
+    expect(read('../../../../../DESIGN.md')).not.toContain('padding: 0.15');
     expect(canvasSource).toContain('fitViewOptions={FIT_VIEW_OPTIONS}\n        forceColorMode');
     expect(canvasSource).not.toMatch(/\bBackground\b/);
   });
@@ -450,22 +562,32 @@ describe('Wave 5A slice 1 design review fixes', () => {
     }
   });
 
-  it('anchors every exit at the middle of the far edge and stacks open exits without overlap', () => {
-    const ports = ['a', 'b', 'c', 'd', 'e', 'default'];
-    const html = renderStep({ id: 'route', type: 'switch' }, { ports, addNextPorts: ports, onAddNext: () => undefined });
-    expect(html.match(/class="studio-node-add /g)).toHaveLength(6);
-    expect(html.match(/class="studio-node-exits"/g)).toHaveLength(1);
-    expect(html).not.toMatch(/style="[^"]*top:/);
-    expect(html.match(/react-flow__handle-right/g)).toHaveLength(6);
-    expect(rule('.studio-node-ports .studio-handle')).toMatch(/top: 50%;\s*right: 0;/);
+  it('gives every exit its own handle height so a drag from each exit starts from that exit', () => {
+    const cases: [Record<string, unknown>, string[]][] = [
+      [{ id: 'gate', type: 'branch' }, ['true', 'false']],
+      [{ id: 'review', type: 'approval' }, ['approved', 'rejected', 'expired']],
+      [{ id: 'call', type: 'http_request', onError: 'route' }, ['out', 'error']],
+      [{ id: 'route', type: 'switch' }, [...Array.from({ length: 10 }, (_, index) => `case_${index}`), 'default']],
+    ];
+    for (const [definition, ports] of cases) {
+      const html = renderStep(definition, { ports, addNextPorts: ports, onAddNext: () => undefined });
+      const handles = exitHandles(html);
+      expect(handles.map(handle => handle.port), String(definition.type)).toEqual(ports);
+      expect(new Set(handles.map(handle => handle.top)).size, String(definition.type)).toBe(ports.length);
+      for (const [index, handle] of handles.entries()) {
+        expect(handle.top).toBeCloseTo(((index + 1) / (ports.length + 1)) * STEP_ICON_SIZE, 3);
+        expect(handleUnderPointer(handles, handle.top), `${String(definition.type)}:${handle.port}`).toBe(handle.port);
+      }
+    }
+    const approval = exitHandles(renderStep({ id: 'review', type: 'approval' }, { ports: ['approved', 'rejected', 'expired'] }));
+    expect(approval.find(handle => handle.port === 'rejected')!.top).not.toBe(approval.find(handle => handle.port === 'expired')!.top);
+    expect(exitHandleTop(0, 1)).toBe('50%');
+    expect(exitHandleTop(0, 2)).toBe('33.3333%');
+    expect(exitHandleTop(1, 2)).toBe('66.6667%');
     const exits = rule('.studio-node-exits');
-    expect(exits).toContain('top: 50%;');
     expect(exits).toContain('flex-direction: column;');
     expect(exits).toMatch(/gap: ([4-9]|\d{2})px;/);
     expect(rule('.studio-node-add')).not.toContain('position: absolute;');
-    const approval = renderStep({ id: 'gate', type: 'approval' }, { ports: ['approved', 'rejected', 'expired'], addNextPorts: ['approved', 'rejected', 'expired'], onAddNext: () => undefined });
-    expect(approval.match(/class="studio-node-add /g)).toHaveLength(3);
-    expect(approval).not.toMatch(/style="[^"]*top:/);
   });
 
   it('labels Skipped and Running honestly and never gives Skipped the Done border', () => {
@@ -544,27 +666,110 @@ describe('Wave 5A slice 1 design review fixes', () => {
     expect(rule('.studio-step-state-pill.is-tone-neutral')).toContain('background-color: var(--ds-card);');
   });
 
-  it('carries pinned data, duration and receipt in the name and title without a pill', () => {
+  it('carries pinned data, duration and receipt in the name and title, and says Pinned once', () => {
     const detail = buildStepDetail({ durationMs: 120, pinned: true, receiptId: 'rcpt_1' });
     expect(detail).toEqual(['120 ms', 'Pinned test data', 'Action Ledger receipt rcpt_1']);
     const words = describeFlowStep('node', { id: 'lookup', type: 'http_request' });
     expect(buildStepAriaLabel(words, undefined, detail)).toContain('Pinned test data');
     const html = renderStep({ id: 'lookup', type: 'http_request' }, { pinned: true, durationMs: 120, receiptId: 'rcpt_1' });
-    expect(html).not.toContain('studio-step-state-pill');
-    expect(html).toMatch(/<div class="studio-flow-node[^"]*" title="[^"]*Pinned test data[^"]*120 ms|<div class="studio-flow-node[^"]*" title="[^"]*120 ms[^"]*Pinned test data/);
-    expect(html).toContain('Action Ledger receipt rcpt_1');
-    expect(canvasSource).toContain('buildStepDetail(');
+    expect(html).toContain('<span>Pinned</span>');
+    expect(html).toMatch(/<div class="studio-flow-node[^"]*" title="[^"]*Pinned · 120 ms · Action Ledger receipt rcpt_1"/);
+    expect(html).not.toContain('Pinned test data');
+    const failed = renderStep({ id: 'lookup', type: 'http_request' }, { pinned: true, runStatus: 'failed', durationMs: 120 });
+    expect(failed).toContain('Pinned test data');
   });
 
-  it('shows End as one word and a bare Wait as Wait over Control flow', () => {
+  it('shows End as one word and no second line on Check, Wait or rule and End', () => {
     for (const [def, word] of [[{ id: 'finish', type: 'noop' }, 'Done'], [{ id: 'bail', type: 'stop_and_error' }, 'Exit']] as const) {
       expect(describeFlowStep('node', def, true)).toEqual({ title: word, subtitle: '' });
       const html = renderStep(def, { ports: [] });
       expect(html).toContain(`<div class="studio-step-title">${word}</div>`);
       expect(html).not.toContain('studio-step-subtitle');
     }
-    expect(describeFlowStep('node', { id: 'pause', type: 'wait' })).toEqual({ title: 'Wait', subtitle: 'Control flow' });
-    expect(describeFlowStep('node', { id: 'pause', type: 'wait', durationSec: 172800 })).toEqual({ title: 'Wait 2 days', subtitle: 'Wait' });
+    expect(describeFlowStep('node', { id: 'pause', type: 'wait' })).toEqual({ title: 'Wait', subtitle: '' });
+    expect(describeFlowStep('node', { id: 'pause', type: 'wait', durationSec: 172800 })).toEqual({ title: 'Wait 2 days', subtitle: '' });
+    const quiet: Record<string, unknown>[] = [
+      { id: 'gate', type: 'branch', condition: { op: 'gt', path: 'trigger.total', value: 500 } },
+      { id: 'route', type: 'switch' },
+      ...['wait', 'hold_until', 'dedupe', 'limit', 'sort', 'split_out', 'aggregate', 'compare_datasets'].map(type => ({ id: `rule_${type}`, type })),
+    ];
+    for (const definition of quiet) {
+      expect(describeFlowStep('node', definition).subtitle, String(definition.type)).toBe('');
+      const html = renderStep(definition, { ports: ['out'] });
+      expect(html, String(definition.type)).toContain('class="studio-step-title"');
+      expect(html, String(definition.type)).not.toContain('studio-step-subtitle');
+    }
+  });
+
+  it('names the app that sends the event under Start, never the word Start', () => {
+    const starts: [string, string][] = [
+      ['order_paid', 'Commerce'],
+      ['subscription_cancelled', 'Subscriptions'],
+      ['review_published', 'Reviews'],
+      ['deliverability_alert', 'Campaigns'],
+      ['crm_deal_stage_changed', 'CRM'],
+      ['ticket_created', 'Help Desk'],
+    ];
+    for (const [eventName, app] of starts) {
+      const definition = { id: 'on_event', type: 'connections_event', eventName };
+      expect(describeFlowStep('trigger', definition).subtitle, eventName).toBe(app);
+      const html = renderStep(definition, { kind: 'trigger' });
+      expect(html, eventName).toContain(`<div class="studio-step-subtitle">${app}</div>`);
+    }
+    expect(describeFlowStep('trigger', { id: 'start', type: 'manual' }).subtitle).toBe('');
+    expect(describeFlowStep('trigger', { id: 'hook', type: 'webhook' }).subtitle).toBe('Webhook');
+    expect(renderStep({ id: 'start', type: 'manual' }, { kind: 'trigger' })).not.toContain('studio-step-subtitle');
+  });
+
+  it('ends the line flush at the End square with the word right beside it', () => {
+    for (const definition of [{ id: 'finish', type: 'noop' }, { id: 'bail', type: 'stop_and_error' }]) {
+      const html = renderStep(definition, { ports: [] });
+      const target = html.indexOf('react-flow__handle-left');
+      const tile = html.indexOf('class="studio-node-tile"');
+      const mark = html.indexOf('studio-step-end-mark');
+      expect(target).toBeGreaterThanOrEqual(0);
+      expect(tile).toBeGreaterThan(target);
+      expect(html.slice(tile, mark)).toMatch(/^class="studio-node-tile"><span class="$/);
+    }
+    const tile = rule('.studio-flow-node.is-shape-end .studio-node-tile');
+    expect(tile).toContain('justify-content: flex-start;');
+    expect(tile).toContain('border-width: 0;');
+    expect(rule('.studio-node-tile')).not.toContain('padding');
+    const stateReset = css.match(/\.studio-flow-node\.is-shape-end:is\([^)]*\) \.studio-node-tile \{[^}]*\}/)?.[0] ?? '';
+    expect(stateReset).toContain('border-width: 0;');
+    const words = rule('.studio-flow-node.is-shape-end .studio-step-words');
+    expect(words).toContain('top: 50%;');
+    expect(words).toContain('left: 14px;');
+    expect(words).toContain('transform: translateY(-50%);');
+    expect(words).toContain('text-align: left;');
+    expect(rule('.studio-step-end-mark')).toMatch(/width: 8px;\s*height: 8px;/);
+    expect(rule('.studio-step-title')).toMatch(/font-size: 14px;[\s\S]*line-height: 19px;/);
+  });
+
+  it('draws every step that starts a flow in Campaigns as the purple tile with the flow icon', () => {
+    const starts: Record<string, unknown>[] = [
+      { id: 'journey', type: 'connect_tool', tool: 'campaigns_enroll_journey' },
+      { id: 'journey', type: 'connect_tool', tool: 'campaigns_enroll_in_journey' },
+      { id: 'journey', type: 'connect_tool', tool: 'campaigns_start_flow' },
+      { id: 'journey', type: 'connect_tool', tool: 'campaigns.trigger_flow' },
+      { id: 'journey', type: 'subflow', flowSlug: 'campaigns-send-welcome' },
+      { id: 'journey', type: 'subflow', flowSlug: 'campaigns_send_sms' },
+    ];
+    for (const definition of starts) {
+      const label = String(definition.tool ?? definition.flowSlug);
+      expect(classifyFlowStep('node', definition), label).toMatchObject({ shape: 'message', channel: 'email', subtitle: 'Flow in Campaigns', startsCampaignsFlow: true });
+      const html = renderStep(definition);
+      expect(html, label).toContain('is-shape-message is-channel-email');
+      expect(html, label).toContain('data-flow-start="campaigns"');
+      expect(html, label).toContain('lucide-workflow');
+      expect(html, label).not.toContain('aui-app-icon');
+      expect(html, label).toContain('<div class="studio-step-subtitle">Flow in Campaigns</div>');
+    }
+    expect(classifyFlowStep('node', { type: 'query', tool: 'campaigns_get_journey' }).shape).toBe('action');
+    expect(rule('.studio-flow-node.is-shape-message.is-channel-email .studio-node-tile')).toContain('background-color: var(--studio-channel-email);');
+    const template = templates.flatMap(entry => (entry.definition as unknown as StudioFlow).nodes).find(node => node.tool === 'campaigns_enroll_journey');
+    expect(template).toBeDefined();
+    expect(classifyFlowStep('node', template as Record<string, unknown>).startsCampaignsFlow).toBe(true);
   });
 
   it('colors a Message tile only when the tool names its channel', () => {
@@ -583,7 +788,7 @@ describe('Wave 5A slice 1 design review fixes', () => {
     const unclear = renderStep({ id: 'tx', type: 'connect_tool', tool: 'campaigns_trigger_transactional' });
     expect(unclear).toContain('data-step-shape="message"');
     expect(unclear).not.toContain('is-channel-');
-    expect(classifyFlowStep('node', { type: 'subflow', flowSlug: 'campaigns_send_sms' }).channel).toBe('text');
+    expect(classifyFlowStep('node', { type: 'subflow', flowSlug: 'campaigns_send_sms' }).channel).toBe('email');
   });
 
   it('places unsaved steps to the right of their saved predecessors', () => {

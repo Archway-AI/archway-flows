@@ -25,10 +25,13 @@ import {
   Sigma,
   Split,
   Terminal,
+  Workflow,
   Wrench,
   X,
   XCircle,
 } from 'lucide-react';
+import { appName } from '../lib/app-names';
+import { startsWhen } from '../lib/automations';
 import { STEP_ICON_SIZE } from '../lib/graph';
 import { formatDiffKindLabel, type RunStepDiffKind } from '../lib/run-diff';
 import type { NodePathState } from '../lib/test-path';
@@ -123,6 +126,24 @@ interface ResolvedStepVisual {
   readonly channel?: MessageChannel;
   readonly subtitle: string;
   readonly isExitEnd?: boolean;
+  readonly startsCampaignsFlow?: boolean;
+}
+
+const CAMPAIGNS_FLOW_START = /^campaigns[._-](?:start|trigger|enroll)(?:_in)?[._-](?:flow|journey)(?:[._-]|$)/;
+
+function campaignsFlowStart(): ResolvedStepVisual {
+  return { shape: 'message', appSlug: 'campaigns', channel: 'email', subtitle: 'Flow in Campaigns', startsCampaignsFlow: true };
+}
+
+function startSubtitle(def: Record<string, unknown>, nodeType: string): string {
+  const trigger = {
+    type: nodeType,
+    ...(typeof def.eventName === 'string' ? { eventName: def.eventName } : {}),
+    ...(typeof def.provider === 'string' ? { provider: def.provider } : {}),
+  };
+  const app = startsWhen(trigger).app;
+  if (app) return app === 'crm' ? 'CRM' : appName(app);
+  return nodeType === 'webhook' ? 'Webhook' : nodeType === 'schedule' ? 'Schedule' : '';
 }
 
 const CHANNEL_LABELS: Record<MessageChannel, string> = {
@@ -196,39 +217,34 @@ export function classifyFlowStep(
 ): ResolvedStepVisual {
   const nodeType = String(def.type ?? kind);
   if (kind === 'trigger') {
-    return { shape: 'start', subtitle: nodeType === 'webhook' ? 'Webhook' : nodeType === 'schedule' ? 'Schedule' : 'Start' };
+    return { shape: 'start', subtitle: startSubtitle(def, nodeType) };
   }
   if (CHECK_TYPES.has(nodeType)) {
-    return { shape: 'check', subtitle: nodeType === 'switch' ? 'Switch' : 'Check' };
+    return { shape: 'check', subtitle: '' };
   }
   if (WAIT_OR_RULE_TYPES.has(nodeType)) {
-    const hasDuration = typeof def.durationSec === 'number' && Number.isFinite(def.durationSec) && def.durationSec > 0;
-    const waitSubtitle = nodeType === 'wait' ? (hasDuration ? 'Wait' : 'Control flow') : nodeType === 'hold_until' ? 'Hold until' : 'Rule';
-    return { shape: 'wait', subtitle: waitSubtitle };
+    return { shape: 'wait', subtitle: '' };
   }
   if (nodeType === 'approval') {
     return { shape: 'approval', appSlug: 'action-ledger', subtitle: 'Action Ledger' };
   }
   if (nodeType === 'stop_and_error') {
-    return { shape: 'end', subtitle: 'Exit', isExitEnd: true };
+    return { shape: 'end', subtitle: '', isExitEnd: true };
   }
   if (nodeType === 'noop' && isTerminal) {
-    return { shape: 'end', subtitle: 'Done', isExitEnd: false };
+    return { shape: 'end', subtitle: '', isExitEnd: false };
   }
 
   const toolName = readToolName(def);
 
   if (
     nodeType === 'subflow' &&
-    /^campaigns[._-](?:send|notify|message|transactional|email|sms|push)(?:[._-]|$)/.test(toolName)
+    /^campaigns[._-](?:send|notify|message|transactional|email|sms|push|journey|flow)(?:[._-]|$)/.test(toolName)
   ) {
-    const subflowChannel = detectMessageChannel(toolName);
-    return {
-      shape: 'message',
-      appSlug: 'campaigns',
-      subtitle: 'Flow in Campaigns',
-      ...(subflowChannel ? { channel: subflowChannel } : {}),
-    };
+    return campaignsFlowStart();
+  }
+  if (CAMPAIGNS_FLOW_START.test(toolName) && nodeType !== 'query' && nodeType !== 'refresh_entity') {
+    return campaignsFlowStart();
   }
 
   for (const [prefix, slug, label] of ARCHWAY_APP_PREFIXES) {
@@ -237,19 +253,8 @@ export function classifyFlowStep(
         const isCustomerMessage =
           nodeType !== 'query' &&
           nodeType !== 'refresh_entity' &&
-          /^campaigns[._](?:trigger_transactional|send|notify|start_flow|trigger_flow)(?:[._]|$)/.test(
-            toolName,
-          );
+          /^campaigns[._](?:trigger_transactional|send|notify)(?:[._]|$)/.test(toolName);
         if (!isCustomerMessage) return { shape: 'action', appSlug: 'campaigns', subtitle: 'Campaigns' };
-        if (/^campaigns[._](?:start_flow|trigger_flow)(?:[._]|$)/.test(toolName)) {
-          const flowChannel = detectMessageChannel(toolName);
-          return {
-            shape: 'message',
-            appSlug: 'campaigns',
-            subtitle: 'Flow in Campaigns',
-            ...(flowChannel ? { channel: flowChannel } : {}),
-          };
-        }
         const channel = detectMessageChannel(toolName);
         return {
           shape: 'message',
@@ -354,7 +359,7 @@ export function describeCondition(condition: unknown): string | undefined {
   if (!rawField) return undefined;
   const cents = / cents$/.test(rawField);
   const field = cents ? rawField.replace(/ cents$/, '') : rawField;
-  if (op === 'exists') return `${field} is set`;
+  if (op === 'exists') return rec.value === false ? `${field} is not set` : `${field} is set`;
   const words = OPERATOR_WORDS[op];
   if (!words) return undefined;
   const value =
@@ -417,7 +422,7 @@ function buildFallbackTitle(kind: string, def: Record<string, unknown>, visual: 
     return field ? `Route by ${field.replace(/ cents$/, '').toLowerCase()}` : 'Choose a path';
   }
   if (RULE_TITLES[nodeType]) return RULE_TITLES[nodeType]!;
-  if (visual.shape === 'end') return visual.subtitle;
+  if (visual.shape === 'end') return visual.isExitEnd ? 'Exit' : 'Done';
   const toolName = typeof def.tool === 'string' ? def.tool : typeof def.flowSlug === 'string' ? def.flowSlug : '';
   if (toolName) {
     const prefix = findToolPrefix(toolName.toLowerCase());
@@ -437,8 +442,7 @@ export function describeFlowStep(kind: string, def: Record<string, unknown>, isT
   const visual = classifyFlowStep(kind, def, isTerminal);
   const explicit = [def.title, def.name].find(value => typeof value === 'string' && value.trim()) as string | undefined;
   const title = explicit ? explicit.trim() : buildFallbackTitle(kind, def, visual);
-  const repeatsTitle = visual.shape === 'end' && title.toLowerCase() === visual.subtitle.toLowerCase();
-  return { title, subtitle: repeatsTitle ? '' : visual.subtitle };
+  return { title, subtitle: visual.subtitle };
 }
 
 export type StepStateKind =
@@ -450,8 +454,11 @@ export type StepStateKind =
   | 'changed'
   | 'off'
   | 'diff'
+  | 'pinned'
   | 'skipped'
-  | 'done';
+  | 'status'
+  | 'done'
+  | 'run-mode';
 
 export interface StepState {
   readonly kind: StepStateKind;
@@ -467,17 +474,27 @@ export interface StepStateInput {
   readonly versionChanged?: boolean | undefined;
   readonly disabled?: boolean | undefined;
   readonly diffKind?: RunStepDiffKind | undefined;
+  readonly pinned?: boolean | undefined;
+  readonly runMode?: unknown;
 }
 
 const WAITING_STATUSES = new Set(['waiting', 'waiting_approval']);
+const CANCELED_STATUSES = new Set(['cancelled', 'canceled']);
+const KNOWN_STATUSES = new Set(['failed', 'running', 'succeeded', 'skipped', ...WAITING_STATUSES, ...CANCELED_STATUSES]);
+
+function resolveRunModeState(runMode: unknown): StepState | undefined {
+  if (runMode === 'manual') return { kind: 'run-mode', label: 'Asks first', tone: 'warning' };
+  if (runMode === 'draft') return { kind: 'run-mode', label: 'Skipped', tone: 'subtle' };
+  return undefined;
+}
 
 export function resolveStepState(input: StepStateInput): StepState | undefined {
   if (input.runStatus === 'failed' || input.pathState === 'failed') return { kind: 'failed', label: 'Failed', tone: 'danger' };
-  if (input.runStatus === 'cancelled' || input.runStatus === 'canceled' || input.pathState === 'cancelled') {
+  if ((input.runStatus && CANCELED_STATUSES.has(input.runStatus)) || input.pathState === 'cancelled') {
     return { kind: 'canceled', label: 'Canceled', tone: 'warning' };
   }
   if (input.runStatus && WAITING_STATUSES.has(input.runStatus)) return { kind: 'waiting', label: 'Waiting', tone: 'warning' };
-  if (input.runStatus === 'running') return { kind: 'running', label: 'Running', tone: 'accent' };
+  if (input.runStatus === 'running') return { kind: 'running', label: 'Running', tone: 'brand' };
   const errors = input.errorCount ?? 0;
   const problems = errors + (input.warningCount ?? 0);
   if (problems > 0) {
@@ -488,11 +505,15 @@ export function resolveStepState(input: StepStateInput): StepState | undefined {
   if (input.diffKind && input.diffKind !== 'unchanged') {
     return { kind: 'diff', label: formatDiffKindLabel(input.diffKind), tone: input.diffKind === 'status_changed' || input.diffKind === 'error_changed' ? 'danger' : 'warning' };
   }
+  if (input.pinned) return { kind: 'pinned', label: 'Pinned', tone: 'neutral' };
   if (input.runStatus === 'skipped') return { kind: 'skipped', label: 'Skipped', tone: 'subtle' };
+  if (input.runStatus && !KNOWN_STATUSES.has(input.runStatus)) {
+    return { kind: 'status', label: humanizeSlug(input.runStatus) || input.runStatus, tone: 'subtle' };
+  }
   if (input.runStatus === 'succeeded' || (!input.runStatus && input.pathState === 'on-path')) {
     return { kind: 'done', label: 'Done', tone: 'brand' };
   }
-  return undefined;
+  return resolveRunModeState(input.runMode);
 }
 
 export function isStepDisabled(def: Record<string, unknown>): boolean {
@@ -588,6 +609,7 @@ function StepIcon({ visual, nodeType }: { visual: ResolvedStepVisual; nodeType: 
     case 'end':
       return <span className={`studio-step-end-mark${visual.isExitEnd ? ' is-exit' : ''}`} aria-hidden="true" />;
     case 'message':
+      if (visual.startsCampaignsFlow) return <Workflow size={30} aria-hidden="true" />;
       if (visual.channel) return <ChannelIcon channel={visual.channel} />;
       return (
         <span className="studio-step-app-icon" aria-hidden="true">
@@ -627,6 +649,10 @@ function StatePillIcon({ state }: { state: StepState }) {
   return null;
 }
 
+export function exitHandleTop(index: number, count: number): string {
+  return `${Number((((index + 1) / (count + 1)) * 100).toFixed(4))}%`;
+}
+
 export function isCanvasKey(key: string): boolean {
   return key === 'Enter' || key === ' ' || key.startsWith('Arrow') || key === 'Backspace' || key === 'Delete';
 }
@@ -639,17 +665,6 @@ export function FlowNodeCard({ id, data, selected }: NodeProps<Node<FlowNodeView
   const visual = classifyFlowStep(data.kind, def, data.isTerminal ?? true);
   const words = describeFlowStep(data.kind, def, data.isTerminal ?? true);
 
-  const pathClass =
-    data.pathState === 'on-path'
-      ? status === 'skipped'
-        ? ''
-        : ' is-on-path'
-      : data.pathState === 'failed'
-        ? ' is-path-failed'
-        : data.pathState === 'cancelled'
-          ? ' is-path-cancelled'
-          : '';
-
   const diffKind = data.diffKind && data.diffKind !== 'unchanged' ? data.diffKind : undefined;
   const diffClass = diffKind ? ` is-diff-diverged is-diff-${diffKind}` : '';
 
@@ -661,13 +676,27 @@ export function FlowNodeCard({ id, data, selected }: NodeProps<Node<FlowNodeView
     versionChanged: data.versionChanged,
     disabled: isDisabled,
     diffKind,
+    pinned: data.pinned,
+    runMode: def.runMode,
   });
+
+  const isUnfinishedStatus = status === 'skipped' || (status !== undefined && !KNOWN_STATUSES.has(status));
+  const pathClass =
+    data.pathState === 'on-path'
+      ? isUnfinishedStatus
+        ? ''
+        : ' is-on-path'
+      : data.pathState === 'failed'
+        ? ' is-path-failed'
+        : data.pathState === 'cancelled'
+          ? ' is-path-cancelled'
+          : '';
 
   const stateClass = state ? ` is-state-${state.kind}` : '';
   const channelClass = visual.channel ? ` is-channel-${visual.channel}` : '';
   const serviceClass = visual.serviceMark ? ' has-service-mark' : '';
   const appClass = visual.appSlug && !visual.channel ? ' has-app-icon' : '';
-  const detail = buildStepDetail({ durationMs: data.durationMs, pinned: data.pinned, receiptId: data.receiptId });
+  const detail = buildStepDetail({ durationMs: data.durationMs, pinned: data.pinned && state?.kind !== 'pinned', receiptId: data.receiptId });
   const nodeTitle = [words.title, words.subtitle, state?.label, ...detail].filter(Boolean).join(' · ');
   const openPorts = data.ports.filter(port => Boolean(data.onAddNext && data.addNextPorts?.includes(port)));
 
@@ -678,6 +707,7 @@ export function FlowNodeCard({ id, data, selected }: NodeProps<Node<FlowNodeView
       className={`studio-flow-node is-shape-${visual.shape}${channelClass}${serviceClass}${appClass}${selected ? ' is-selected' : ''}${isDisabled ? ' is-disabled' : ''}${data.kind === 'trigger' ? ' is-trigger' : ''}${data.versionChanged ? ' is-version-changed' : ''}${pathClass}${diffClass}${stateClass}${connectedClass}`}
       title={nodeTitle}
       data-step-shape={visual.shape}
+      data-flow-start={visual.startsCampaignsFlow ? 'campaigns' : undefined}
       data-step-state={state?.kind}
       data-run-status={status ?? undefined}
       data-path-state={data.pathState}
@@ -708,13 +738,15 @@ export function FlowNodeCard({ id, data, selected }: NodeProps<Node<FlowNodeView
 
       {data.ports.length > 0 && (
         <div className="studio-node-ports">
-          {data.ports.map(port => (
+          {data.ports.map((port, index) => (
             <Handle
               key={port}
               type="source"
               id={port}
               position={Position.Right}
               className={`studio-handle${port === 'error' ? ' is-error-port' : ''}`}
+              style={{ top: exitHandleTop(index, data.ports.length) }}
+              title={port}
             />
           ))}
           {openPorts.length > 0 && (

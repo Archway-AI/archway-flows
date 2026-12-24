@@ -2,10 +2,10 @@ import { readFileSync } from 'node:fs';
 import { canonicalizeJson, simulateFlowDryRun, WEBHOOK_PROVIDERS } from '@archwayai/flows-config';
 import { describe, expect, it } from 'vitest';
 import { computeVisibleCenterX, HOST_THEME_ATTRIBUTES, isCanvasDeleteTarget, measureSidePanelOverlap, NODE_ADD_HANDLE_EXTENT, readAncestorColorMode, resolveCanvasColorMode, resolveDeleteKeyCode, resolveEdgePathClass, resolveSelectionSync } from '../../components/FlowCanvas';
-import { isCanvasKey } from '../../components/FlowNodeCard';
+import { exitHandleTop, isCanvasKey } from '../../components/FlowNodeCard';
 import { resolveWorkspaceConnectTools } from '../../components/FlowsStudioWorkspace';
 import { createApiDataSource, FlowsApiClient } from '../api-client';
-import { computeAutoLayout, estimateNodeHeight, insertNodeIntoFlow, isValidPortConnection, LAYER_SPACING_X, listOpenOutputPorts, reactFlowToFlow, resolveNonOverlappingPosition, roundCoordinate, STEP_FOOTPRINT_HEIGHT, STEP_FOOTPRINT_WIDTH, type StudioGraphNode } from '../graph';
+import { computeAutoLayout, estimateNodeHeight, getOutputPortsForNode, insertNodeIntoFlow, isValidPortConnection, LAYER_SPACING_X, listOpenOutputPorts, reactFlowToFlow, resolveNonOverlappingPosition, roundCoordinate, STEP_FOOTPRINT_HEIGHT, STEP_FOOTPRINT_WIDTH, type StudioGraphNode } from '../graph';
 import {
   createTemplateCopy,
   nextTemplateCopySlug,
@@ -946,6 +946,12 @@ describe('round 3 review regressions', () => {
     const tall = { id: 'route', type: 'switch', cases: switchCases };
     const height = estimateNodeHeight(tall);
     expect(height).toBe(STEP_FOOTPRINT_HEIGHT);
+    const ports = getOutputPortsForNode(tall);
+    expect(ports).toEqual([...switchCases.map(entry => entry.port), 'default']);
+    const tops = ports.map((_, index) => exitHandleTop(index, ports.length));
+    expect(new Set(tops).size).toBe(11);
+    expect(tops.map(top => Number.parseFloat(top))).toEqual([...tops.map(top => Number.parseFloat(top))].sort((a, b) => a - b));
+    const routeX = 380 + LAYER_SPACING_X;
     const flow: StudioFlow = {
       schema: 'archway.flows.definition.v1',
       slug: 'tall',
@@ -953,13 +959,22 @@ describe('round 3 review regressions', () => {
       trigger: { id: 'start', type: 'manual' },
       nodes: [{ id: 'prep', type: 'noop' }, tall],
       edges: [{ from: 'start', port: 'out', to: 'prep' }],
-      ui: { positions: { start: { x: 0, y: 0 }, prep: { x: 380, y: 0 }, route: { x: 760, y: 0 } } },
+      ui: { positions: { start: { x: 0, y: 0 }, prep: { x: 380, y: 0 }, route: { x: routeX, y: 0 } } },
     };
     const result = insertNodeIntoFlow(flow, { id: 'next', type: 'noop' }, { source: { nodeId: 'prep', port: 'out' } });
-    const position = (result.flow.ui?.positions as Record<string, { x: number; y: number }>).next!;
+    const positions = result.flow.ui?.positions as Record<string, { x: number; y: number }>;
+    const position = positions.next!;
     expect(result.connected).toBe(true);
-    expect(position.x).toBe(380 + LAYER_SPACING_X);
+    expect(position.x).toBe(routeX);
+    expect(positions.route).toEqual({ x: routeX, y: 0 });
     expect(position.y).toBeGreaterThanOrEqual(height + 40);
+    const route = positions.route!;
+    const overlaps =
+      position.x < route.x + STEP_FOOTPRINT_WIDTH &&
+      position.x + STEP_FOOTPRINT_WIDTH > route.x &&
+      position.y < route.y + height &&
+      position.y + height > route.y;
+    expect(overlaps).toBe(false);
   });
 
   it('docks the picker on narrow screens and resets the rail and Test CTA offsets', () => {

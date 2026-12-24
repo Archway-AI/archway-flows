@@ -62,7 +62,7 @@ What the shared design asks of this app and not of every app.
 Automations steps are icons with their words outside. Message flows in Campaigns keep their cards.
 
 - For React Flow every step is an exact 72 × 72 px box. The words sit outside it with `position: absolute`, so a long title never moves the box or a line. In this version the words sit 10 px under the icon, centered and 150 px wide, on the canvas color, so a line that passes there runs behind them.
-- The title is 14/19 semibold, sentence case, at most two lines. The full title is in `title`. It uses the step's `title`, then `name`, then a title built from the step, such as "Wait 2 days", "Total is over 500" or the tool's own name. A step ID is never shown. The second line is 12/16 `--ds-muted` and names the app, never the tool. A message says "Email · Campaigns", "Text message · Campaigns", "App notification · Campaigns" or "Flow in Campaigns".
+- The title is 14/19 semibold, sentence case, at most two lines. The full title is in `title`. It uses the step's `title`, then `name`, then a title built from the step, such as "Wait 2 days", "Total is over 500" or the tool's own name. A step ID is never shown. The second line is 12/16 `--ds-muted` and names the app, never the tool. Start names the app that sends the event, such as "Commerce". A Check, a Wait or rule and an End have no second line. A condition that says the opposite reads that way: "Discount code is not set". A message says "Email · Campaigns", "Text message · Campaigns", "App notification · Campaigns" or "Flow in Campaigns".
 - `classifyFlowStep` sorts every step into one of seven shapes:
 
 | Shape | Step types | Look |
@@ -70,24 +70,24 @@ Automations steps are icons with their words outside. Message flows in Campaigns
 | Start | the trigger | `--studio-start`, round on the side where the flow begins (36 px), other corners 16 px, 30 px icon in `--studio-start-icon` |
 | Check | `branch`, `switch` | Hexagon outline, 1.25 px `--ds-line-strong`, filled with `--ds-card`, 28 px icon |
 | Wait or rule | `wait`, `hold_until`, `dedupe`, `limit`, `sort`, `split_out`, `aggregate`, `compare_datasets` | Circle in `--studio-rule`, 30 px icon. The clock is only for `wait` and `hold_until` |
-| Message | Campaigns steps a customer receives | 16 px radius tile in `--studio-channel-email`, `--studio-channel-text` or `--studio-channel-push`, white 30 px icon, dark icon on push. When the channel is unclear, the Campaigns icon on a white tile |
+| Message | Campaigns steps a customer receives, and a step that starts a flow in Campaigns | 16 px radius tile in `--studio-channel-email`, `--studio-channel-text` or `--studio-channel-push`, white 30 px icon, dark icon on push. A step that starts a flow in Campaigns is always the `--studio-channel-email` tile with the flow icon. When the channel is unclear, the Campaigns icon on a white tile |
 | Action | everything else | White `--ds-card` tile, 16 px radius, `--ds-line` border, the app's colored 38 px icon |
 | Approval | `approval` | White tile with the 44 px Action Ledger icon in `--studio-ledger` |
-| End | last `noop`, `stop_and_error` | No tile. An 8 px square and a word: filled for "Done", outlined for "Exit" |
+| End | last `noop`, `stop_and_error` | No tile. An 8 px square at the incoming edge, so the line ends at the square, and the word right beside it at 14/19: filled for "Done", outlined for "Exit" |
 
 - The 16 outside services in `EXTERNAL_SERVICE_PREFIXES` show their two-letter mark, such as "Sl", at 22 px semibold in the white tile. Flows ships no brand logo files.
-- States: selected is a 2 px `--ds-accent` outline 2 px away, which follows the hexagon on a Check. Ran in the test is a 2 px `--ds-brand` border, Failed a 2 px `--ds-danger` border, Canceled a 2 px solid `--ds-warning` border, Waiting a 2 px `--ds-warning` border, Running a 2 px `--ds-info` border, and Skipped shows the word "Skipped" in `--ds-subtle` with no state border. Switched off dims only the icon tile to 55%, so the words and the "Off" pill keep full contrast. On a Check every state is drawn on the hexagon stroke, never as a box around it.
+- States: selected is a 2 px `--ds-accent` outline 2 px away, which follows the hexagon on a Check. Ran in the test is a 2 px `--ds-brand` border, Failed a 2 px `--ds-danger` border, Canceled a 2 px solid `--ds-warning` border, Waiting a 2 px `--ds-warning` border, Running a 2 px `--ds-brand` border with a `--ds-brand` word, and pinned output shows "Pinned" with no border. Skipped, and any other run status the editor does not know, shows its own word in `--ds-muted` on `--ds-subtle` with no state border. Switched off dims only the icon tile to 55%, so the words and the "Off" pill keep full contrast. On a Check every state is drawn on the hexagon stroke, never as a box around it.
 - Changed in this version is a dashed outline kept by the independent `is-version-changed` class, so it still shows beside a higher-priority pill. It is wired and lights up when a version comparison marks a step changed; until a comparison supplies that mark, no step shows it.
-- Every exit of a step leaves from one point, the middle of the far edge. Open exits show as "+" buttons in one vertical column with a 6 px gap, clear of the words.
+- Lines share one point, handles do not. Until the `+` carries its exit's handle, each exit has its own handle height on the far edge, at `(i + 1) / (n + 1)` of the step's height, so dragging from an exit connects that exit. Open exits show as "+" buttons in one vertical column with a 6 px gap, clear of the words.
 - A message colors its tile only when the tool names its channel (email or mail, SMS or text message, push notification). Anything unclear shows the Campaigns icon on a white tile.
-- An End step shows one word. A bare Wait says "Wait" over "Control flow".
+- An End step shows one word.
 - A dashed outline means "changed in this version" and nothing else, so lines between steps are solid too.
-- One word shows as an 18 px, 11 px semibold pill in the soft color over the top right corner. Only one shows, in this order: Failed, Canceled, Waiting, problems ("2 problems"), Changed, Off, a run comparison difference, Done.
+- One word shows as an 18 px, 11 px semibold pill in the soft color over the top right corner. Only one shows, in this order: Failed, Canceled, Waiting, Running, problems ("2 problems"), Changed, Off, a run comparison difference, Pinned, Done, then the run mode ("Asks first" for `manual`, "Skipped" for `draft`). The soft colors are see-through in dark mode, so every pill has `--ds-card` under its soft color.
 - Each step's accessible name is its title, its app and its state word.
 
 ### Studio tokens
 
-`studio.css` adds seven tokens on `.studio-canvas`. Components use token names only, never hex values.
+`studio.css` adds seven tokens on `.studio-canvas`. Components use token names only, never hex values. The token blocks are top-level rules, because `data-ds-mode` is set on `<html>` in the app with its frame, and a rule nested below another block never sees it.
 
 | Token | Light | Dark |
 | --- | --- | --- |
@@ -104,7 +104,7 @@ The push tile always has a `--ds-line-strong` border. In dark mode all three cha
 ### Canvas
 
 - The canvas is plain `--ds-subtle`, with no dot grid.
-- Fit view never zooms past 100% and keeps 15% padding (`fitViewOptions={{ maxZoom: 1, padding: 0.15 }}`), so a short flow does not blow up.
+- Fit view never zooms past 100% and keeps 6% padding (`fitViewOptions={{ maxZoom: 1, padding: '6%' }}`), so a short flow does not blow up and the outer steps are not cut off. The installed `@xyflow/react` reads a plain number as pixels, so the padding is a percent string.
 - Saved `ui.positions` are used as they are. Opening a saved flow or template never rewrites them or marks the flow unsaved. Steps without a saved position are laid out left to right, 240 px per column, with room for each step's words.
 
 ## Studio canvas, picker and overview

@@ -62,7 +62,7 @@ export type CanvasColorMode = 'light' | 'dark';
 
 export const NODE_ADD_HANDLE_EXTENT = 40;
 
-export const FIT_VIEW_OPTIONS = { maxZoom: 1, padding: 0.15 } as const;
+export const FIT_VIEW_OPTIONS = { maxZoom: 1, padding: '6%' } as const;
 
 export function prefersReducedMotion(): boolean {
   return typeof window !== 'undefined' && (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false);
@@ -257,22 +257,29 @@ function CanvasInner({
         const isTerminal = !outgoingNodeIds.has(node.id);
         const errorCount = findings.filter(finding => finding.severity === 'error').length;
         const warningCount = findings.filter(finding => finding.severity === 'warning').length;
+        const isPinned = Object.hasOwn(flow.pinData ?? {}, node.id);
+        const stepState =
+          node.data.kind === 'note'
+            ? undefined
+            : resolveStepState({
+                runStatus: step?.status,
+                pathState: decoration.pathState,
+                errorCount,
+                warningCount,
+                disabled: isStepDisabled(node.data.definition),
+                diffKind: diffByNode?.get(node.id),
+                pinned: isPinned,
+                runMode: node.data.definition.runMode,
+              });
         const ariaLabel =
           node.data.kind === 'note'
             ? undefined
             : buildStepAriaLabel(
                 describeFlowStep(node.data.kind, node.data.definition, isTerminal),
-                resolveStepState({
-                  runStatus: step?.status,
-                  pathState: decoration.pathState,
-                  errorCount,
-                  warningCount,
-                  disabled: isStepDisabled(node.data.definition),
-                  diffKind: diffByNode?.get(node.id),
-                }),
+                stepState,
                 buildStepDetail({
                   durationMs: step?.durationMs,
-                  pinned: Object.hasOwn(flow.pinData ?? {}, node.id),
+                  pinned: isPinned && stepState?.kind !== 'pinned',
                   receiptId: step?.receiptId,
                 }),
               );
@@ -285,7 +292,7 @@ function CanvasInner({
             isTerminal,
             errorCount,
             warningCount,
-            pinned: Object.hasOwn(flow.pinData ?? {}, node.id),
+            pinned: isPinned,
             runStatus: step?.status,
             pathState: decoration.pathState,
             diffKind: node.data.kind === 'note' ? undefined : diffByNode?.get(node.id),
