@@ -588,9 +588,9 @@ export function buildFlowsOpenApiSpec(baseUrl: string): Record<string, unknown> 
         post: {
           tags: ['Recipes'],
           security: [...bearerSecurity, { shopifyBridgeSignature: [] }],
-          summary: 'Install a curated Shopify recipe as an idempotent draft flow',
+          summary: 'Install a curated Shopify recipe as an idempotent draft flow (idempotent per organization and recipe slug)',
           parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{0,62}$' } }],
-          requestBody: jsonBody('Recipe install request; shopDomain, shopId and enabledModules are required for signed bridge calls', {
+          requestBody: jsonBody('Recipe install request; shopDomain, shopId and enabledModules are required for signed bridge calls. idempotencyKey is validated and recorded in audit metadata; installs deduplicate per organization and recipe slug.', {
             type: 'object',
             additionalProperties: false,
             properties: {

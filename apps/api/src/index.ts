@@ -2866,11 +2866,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   app.get('/v1/openapi.json', (c) => discoveryJson(buildFlowsOpenApiSpec(discoveryOrigin(c))));
   app.use('/v1/*', async (c, next) => {
     if (c.req.path.startsWith('/v1/ingress/')) return next();
-    if (isShopifyRecipePath(c.req.path) && c.req.header('x-archway-signature') !== undefined) {
-      const preLimited = rateLimit('preauth', `shopify_recipes:${preAuthClientKey(c)}`);
-      if (preLimited) return preLimited;
-      return next();
-    }
+    if (isShopifyRecipePath(c.req.path) && c.req.header('x-archway-signature') !== undefined) return next();
     const token = bearer(c.req.header('authorization'));
     const identity = token ? await deps.authResolver(token) : null;
     if (identity && !('orgId' in identity)) return c.json({ ok: false, error: identity.error }, identity.status);
@@ -2919,10 +2915,14 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       signature,
       nowSec: recipeNowSec(),
     });
-    if (!verified.ok) return unauthorized();
+    if (!verified.ok) {
+      const invalidThrottled = rateLimit('preauth', `shopify_recipes_invalid:${preAuthClientKey(c)}`);
+      if (invalidThrottled) return invalidThrottled;
+      return unauthorized();
+    }
     const orgId = deps.shopifyOrgResolver
       ? await deps.shopifyOrgResolver({ shopDomain: verified.shopDomain, shopId: verified.shopId })
-      : `org_shopify_${sha256Hex(verified.shopId.trim()).slice(0, 16)}`;
+      : `org_shopify_${sha256Hex(verified.shopId).slice(0, 16)}`;
     if (typeof orgId !== 'string' || !isTenantOrgId(orgId)) return c.json({ ok: false, error: 'shop_not_linked' }, 403);
     const throttled = rateLimit('recipes', orgId);
     if (throttled) return throttled;

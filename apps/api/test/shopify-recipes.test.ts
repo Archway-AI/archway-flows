@@ -5,7 +5,7 @@ import type { Pool } from 'pg';
 import { applyControlPlaneSchema, createPool, withOrgTx } from '@archwayai/flows-db';
 import { canonicalizeJson, sha256Hex } from '@archwayai/flows-config';
 import { SHOPIFY_RECIPE_CATALOG, getShopifyRecipe } from '@archwayai/flows-extensions';
-import { createApp, createStaticTokenAuthResolver } from '../dist/index.js';
+import { createApp, createStaticTokenAuthResolver, TenantRateLimiter } from '../dist/index.js';
 
 const bridgeSecret = 'shopify-flows-bridge-secret-material-0001';
 const workflowStarter = { async startWorkflow() { throw new Error('recipes must not start workflows'); } };
@@ -126,6 +126,17 @@ test('Shopify recipe routes fail closed on auth, bridge configuration, roles and
   });
   assert.equal(oversized.status, 413);
   assert.equal(((await oversized.json()) as any).error, 'payload_too_large');
+
+  const invalidOnlyLimiter = new TenantRateLimiter({ capacity: 1, refillPerSec: 0.001 });
+  const throttledInvalidApp = createApp({
+    ...common,
+    shopifyBridgeSecret: bridgeSecret,
+    ingressRateLimiter: invalidOnlyLimiter,
+  });
+  const firstInvalid = await signedRequest(throttledInvalidApp, { secret: 'wrong-bridge-secret-material-0000000001' });
+  assert.equal(firstInvalid.status, 401);
+  const secondInvalid = await signedRequest(throttledInvalidApp, { secret: 'wrong-bridge-secret-material-0000000001' });
+  assert.equal(secondInvalid.status, 429);
 
   const discovery = (await (await configured.request('/v1/openapi.json')).json()) as any;
   assert.ok(discovery.paths['/v1/recipes/shopify'].get);
@@ -389,4 +400,25 @@ test('Postgres 18 API: Shopify recipes list and install idempotently over Bearer
   assert.equal(noVersionInstall.status, 200);
   assert.equal(noVersionInstall.body.status, 'already_installed');
   assert.equal('versionId' in noVersionInstall.body, false);
+
+  const concurrentNonceHeaders = signedHeaders({
+    shopDomain: 'race-nonce.myshopify.com',
+    shopId: '888222333',
+    nonce: 'concurrent_nonce_0123456789',
+  });
+  const concurrentNonceResults = await Promise.all([
+    signedRequest(app, { shopDomain: 'race-nonce.myshopify.com', shopId: '888222333' }, concurrentNonceHeaders),
+    signedRequest(app, { shopDomain: 'race-nonce.myshopify.com', shopId: '888222333' }, concurrentNonceHeaders),
+  ]);
+  assert.deepEqual(concurrentNonceResults.map(r => r.status).sort(), [200, 401]);
+  assert.equal(concurrentNonceResults.find(r => r.status === 401)?.body.error, 'replayed_nonce');
+
+  const invalidBucketApp = createApp({
+    ...common,
+    ingressRateLimiter: new TenantRateLimiter({ capacity: 1, refillPerSec: 0.001 }),
+  });
+  assert.equal((await signedRequest(invalidBucketApp, { secret: 'wrong-secret-material-000000000000001' })).status, 401);
+  assert.equal((await signedRequest(invalidBucketApp, { secret: 'wrong-secret-material-000000000000001' })).status, 429);
+  const validAfterInvalidFlood = await signedRequest(invalidBucketApp, { shopDomain: 'bridge-shop.myshopify.com', shopId });
+  assert.equal(validAfterInvalidFlood.status, 200);
 });
