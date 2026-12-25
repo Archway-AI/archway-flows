@@ -8,7 +8,7 @@ import {
   type ExtensionPicker,
   type PinnedConnectToolDescriptor,
 } from '@archwayai/flows-extensions';
-import { ChevronDown, MoreHorizontal, Redo2, Trash2, Undo2, Wand2, X } from 'lucide-react';
+import { ChevronDown, MoreHorizontal, Redo2, Trash2, Undo2, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getDefaultWave5cClient, type ConnectedAccount } from '../lib/wave5c-api';
 import { pruneStaleCredentialMappings } from '../lib/import-flow';
@@ -2313,7 +2313,6 @@ export function FlowsStudioWorkspace({
                 setCopilotOpen(open => !open);
               }}
             >
-              <Wand2 size={14} aria-hidden="true" />
               <span className="studio-copilot-label">AI Copilot</span>
             </button>
           )}

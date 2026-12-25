@@ -1,7 +1,7 @@
 'use client';
 
 import type { PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
-import { CheckCircle2, Play, Wand2, X } from 'lucide-react';
+import { CheckCircle2, Play, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type {
   StudioCopilotDraftResponse,
@@ -210,7 +210,6 @@ export function CopilotPanel({
           disabled={busy || !canAuthor || prompt.trim().length < 3}
           onClick={() => void handleGenerate()}
         >
-          <Wand2 size={14} aria-hidden="true" />
           <span>{busy ? 'Generating draft' : 'Generate schema-locked draft'}</span>
         </button>
 
