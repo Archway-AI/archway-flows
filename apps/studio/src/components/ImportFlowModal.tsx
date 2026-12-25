@@ -50,7 +50,7 @@ export function buildConnectionsHref(connectConsoleUrl: string | undefined): str
   try {
     const base = new URL(connectConsoleUrl);
     if (base.protocol !== 'https:' && base.protocol !== 'http:') return '/settings';
-    return `${base.origin}${base.pathname.replace(/\/+$/, '')}/connect`;
+    return `${base.origin}${base.pathname.replace(/\/+$/, '')}/connect/federation`;
   } catch {
     return '/settings';
   }
@@ -187,13 +187,18 @@ export function CredentialMappingChecklist({
           />
         ))}
       </ul>
+      {rows.length > 1 && (
+        <p className="studio-muted">
+          A flow can use one account for its web requests.
+        </p>
+      )}
       {waiting.length > 0 && (
         <p className="studio-muted">
           {`${waiting.length === 1 ? '1 step still needs' : `${waiting.length} steps still need`} a connected account. The draft opens anyway, and Check lists ${waiting.length === 1 ? 'it' : 'them'}. Only publishing waits.`}
         </p>
       )}
       {blockingError && (
-        <p className="w5c-import-inline-error" role="alert">
+        <p className="w5c-import-inline-error" role="status">
           {blockingError}
         </p>
       )}
@@ -632,7 +637,8 @@ export function ImportFlowModal({
       !preview ||
       preview.kind !== 'flow' ||
       !preview.ok ||
-      !preview.definition
+      !preview.definition ||
+      accountState.blockingError
     ) {
       return;
     }
@@ -640,12 +646,13 @@ export function ImportFlowModal({
     let stepsNeedingAccount: readonly ImportAccountStep[] = [];
     if (preview.credentialMappings.length > 0) {
       const mapped = applyImportAccounts(definition, preview.credentialMappings, connectedAccounts, credentialDrafts);
-      if (!mapped.ok) {
+      if (mapped.ok) {
+        definition = mapped.definition;
+        stepsNeedingAccount = mapped.stepsNeedingAccount;
+      } else {
         setCommitError(mapped.error);
         return;
       }
-      definition = mapped.definition;
-      stepsNeedingAccount = mapped.stepsNeedingAccount;
     }
     setBusy(true);
     setCommitError('');
@@ -701,11 +708,11 @@ export function ImportFlowModal({
   const canCreateWorkflow = Boolean(
     !busy &&
       !fileError &&
+      !accountState.blockingError &&
       preview &&
       preview.kind === 'flow' &&
       preview.ok &&
-      preview.definition &&
-      accountState.blockingError === '',
+      preview.definition,
   );
   const canExportPack = Boolean(
     !fileError && preview && preview.kind === 'openapi' && preview.ok && preview.pack,
@@ -1038,7 +1045,7 @@ export function ImportFlowModal({
               </div>
             )}
 
-            {commitError && (
+            {commitError && tab === 'openapi' && (
               <p className="studio-error" role="alert">
                 {commitError}
               </p>
@@ -1053,42 +1060,49 @@ export function ImportFlowModal({
         </div>
 
         <div className="studio-modal-footer">
-          <button type="button" className="studio-button" disabled={busy} onClick={onClose}>
-            Cancel
-          </button>
-          <div className="studio-toolbar-group">
-            {tab === 'openapi' ? (
-              <>
-                <button
-                  type="button"
-                  className="studio-button"
-                  disabled={!canExportPack}
-                  onClick={() => void handleCopyPack()}
-                >
-                  <Copy size={14} aria-hidden="true" />
-                  <span>Copy pack JSON</span>
-                </button>
+          {(commitError || (tab !== 'openapi' && accountState.blockingError)) && (
+            <p className="w5c-import-inline-error" role="alert">
+              {commitError || (tab !== 'openapi' ? accountState.blockingError : '')}
+            </p>
+          )}
+          <div className="studio-modal-footer-actions">
+            <button type="button" className="studio-button" disabled={busy} onClick={onClose}>
+              Cancel
+            </button>
+            <div className="studio-toolbar-group">
+              {tab === 'openapi' ? (
+                <>
+                  <button
+                    type="button"
+                    className="studio-button"
+                    disabled={!canExportPack}
+                    onClick={() => void handleCopyPack()}
+                  >
+                    <Copy size={14} aria-hidden="true" />
+                    <span>Copy pack JSON</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="studio-button studio-primary"
+                    disabled={!canExportPack}
+                    onClick={handleDownloadPack}
+                  >
+                    <Download size={14} aria-hidden="true" />
+                    <span>Download pack JSON</span>
+                  </button>
+                </>
+              ) : (
                 <button
                   type="button"
                   className="studio-button studio-primary"
-                  disabled={!canExportPack}
-                  onClick={handleDownloadPack}
+                  disabled={!canCreateWorkflow}
+                  onClick={() => void handleCreateWorkflow()}
                 >
-                  <Download size={14} aria-hidden="true" />
-                  <span>Download pack JSON</span>
+                  <FileUp size={14} aria-hidden="true" />
+                  <span>{busy ? 'Creating…' : 'Create draft'}</span>
                 </button>
-              </>
-            ) : (
-              <button
-                type="button"
-                className="studio-button studio-primary"
-                disabled={!canCreateWorkflow}
-                onClick={() => void handleCreateWorkflow()}
-              >
-                <FileUp size={14} aria-hidden="true" />
-                <span>{busy ? 'Creating…' : 'Create draft'}</span>
-              </button>
-            )}
+              )}
+            </div>
           </div>
         </div>
       </div>

@@ -113,6 +113,8 @@ interface NodeInspectorProps {
   hidden?: boolean;
   onTestWorkflow?: () => void;
   onPinOutput?: (nodeId: string, output: unknown) => Promise<void>;
+  connectedAccounts?: readonly import('../lib/wave5c-api').ConnectedAccount[] | null;
+  onAssignStepAccount?: (nodeId: string, account: import('../lib/wave5c-api').ConnectedAccount) => void;
 }
 
 type InspectorTab = 'configuration' | 'results';
@@ -297,6 +299,8 @@ export function NodeInspector({
   testBusy = false,
   onTestWorkflow,
   onPinOutput,
+  connectedAccounts,
+  onAssignStepAccount,
 }: NodeInspectorProps) {
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('configuration');
   const testStep = useMemo(
@@ -701,6 +705,43 @@ export function NodeInspector({
           </ul>
         </section>
       )}
+
+      {(() => {
+        const needsAccount = findings.some(f => f.rule === 'ACCOUNT_REQUIRED');
+        if (!needsAccount) return null;
+        const eligible = connectedAccounts
+          ? connectedAccounts.filter(a => a.enabled && a.status === 'connected' && a.credentialRef)
+          : [];
+        if (node.type === 'http_request' && eligible.length > 0 && onAssignStepAccount) {
+          return (
+            <section className="studio-inspector-section" aria-label="Step account">
+              <label className="studio-field">
+                <span className="studio-field-label">Connected account</span>
+                <select
+                  aria-label="Step connected account"
+                  className="studio-input"
+                  disabled={disabled}
+                  value=""
+                  onChange={event => {
+                    const account = eligible.find(a => a.profileSlug === event.target.value);
+                    if (account) onAssignStepAccount(node.id, account);
+                  }}
+                >
+                  <option value="">Choose an account</option>
+                  {eligible.map(a => (
+                    <option key={a.profileSlug} value={a.profileSlug}>{a.displayName}</option>
+                  ))}
+                </select>
+              </label>
+            </section>
+          );
+        }
+        return (
+          <section className="studio-inspector-section" aria-label="Step account">
+            <p className="studio-help">Connect the account, then import the file again.</p>
+          </section>
+        );
+      })()}
 
       <section className="studio-inspector-section">
         <label className="studio-field">
@@ -1710,6 +1751,11 @@ export function NodeInspector({
                     }
                   />
                 </label>
+                {authConfig.kind === 'connect' && !authConfig.key && (
+                  <p className="studio-help">
+                    Connect the account, then import the file again.
+                  </p>
+                )}
               </>
             )}
 

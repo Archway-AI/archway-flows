@@ -1,5 +1,5 @@
 import {
-  findStepsNeedingConnectedAccount,
+  auditFlowAccountRequirements,
   parseKernelExpr,
   validateFlowDefinition,
   validateKernelFilter,
@@ -275,15 +275,22 @@ export interface StudioAccountStatus {
   readonly profileSlug: string;
   readonly enabled: boolean;
   readonly status: string;
+  readonly credentialRef?: string;
 }
 
-function collectAccountFindings(flow: StudioFlow, accounts: readonly StudioAccountStatus[]): FlowValidationFinding[] {
-  const connected = new Set(accounts.filter(account => account.enabled && account.status === 'connected').map(account => account.profileSlug));
-  return findStepsNeedingConnectedAccount(flow, connected).map(step => ({
-    rule: 'ACCOUNT_REQUIRED',
-    severity: 'error',
-    path: `$.nodes.${step.index}`,
-    message: 'This step needs a connected account.',
+function collectAccountFindings(flow: StudioFlow, accounts: readonly StudioAccountStatus[] | null): FlowValidationFinding[] {
+  const rows = accounts
+    ? accounts.map(a => ({ profileSlug: a.profileSlug, enabled: a.enabled, status: a.status, credentialRef: a.credentialRef }))
+    : null;
+  return auditFlowAccountRequirements(flow, rows).map(f => ({
+    rule: f.severity === 'error' ? 'ACCOUNT_REQUIRED' : 'ACCOUNT_STATUS_WARNING',
+    severity: f.severity,
+    path: f.path,
+    message: f.severity === 'error'
+      ? 'This step needs a connected account.'
+      : f.reason === 'account_unknown'
+        ? 'This step\'s account is not listed in Connected accounts. Publish is still allowed if it is set on the server.'
+        : 'This step\'s account needs a check before it may run cleanly.',
   }));
 }
 
@@ -299,8 +306,8 @@ export function validateStudioFlow(
   });
   const seen = new Set(result.findings.map(f => `${f.rule}:${f.path}:${f.message}`));
   const merged: FlowValidationFinding[] = [...result.findings];
-  if (options?.connectedAccounts) {
-    for (const finding of collectAccountFindings(flow, options.connectedAccounts)) {
+  if (options?.connectedAccounts !== undefined) {
+    for (const finding of collectAccountFindings(flow, options.connectedAccounts ?? null)) {
       const key = `${finding.rule}:${finding.path}:${finding.message}`;
       if (!seen.has(key)) {
         seen.add(key);

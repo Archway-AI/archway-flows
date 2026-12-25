@@ -1,7 +1,7 @@
 import { request as httpsRequest } from 'node:https';
 import type { PoolClient } from 'pg';
 import { withOrgTx } from '@archwayai/flows-db';
-import { findStepsNeedingConnectedAccount, isPublicHttpsUrl, isValidConnectSecretKey, scanRawSecrets, type ConnectBindingDescriptor } from '@archwayai/flows-config';
+import { auditFlowAccountRequirements, isPublicHttpsUrl, isValidConnectSecretKey, scanRawSecrets, type ConnectBindingDescriptor } from '@archwayai/flows-config';
 import { parseAndValidateCallbackUrl, resolveAndAssertPublicAddresses, type CallbackDnsLookup } from './agent-callbacks.js';
 import { canAuthor, recordAuditEvent } from './governance.js';
 import { WorkflowBridgeError } from './starter-http.js';
@@ -118,16 +118,19 @@ async function listBindings(client: PoolClient): Promise<ConnectBindingDescripto
 
 export async function findPublishAccountFindings(
   client: PoolClient,
-  definition: { readonly nodes?: unknown; readonly ui?: unknown },
-): Promise<Array<{ rule: string; severity: 'error'; path: string; message: string }>> {
+  definition: { readonly nodes?: unknown; readonly trigger?: unknown; readonly ui?: unknown },
+): Promise<Array<{ rule: string; severity: 'error'; path: string; message: string; stepId: string }>> {
   const bindings = await listBindings(client);
-  const connected = new Set(bindings.filter(binding => binding.enabled && binding.status === 'connected').map(binding => binding.profileSlug));
-  return findStepsNeedingConnectedAccount(definition, connected).map(step => ({
-    rule: 'ACCOUNT_REQUIRED',
-    severity: 'error' as const,
-    path: `$.nodes.${step.index}`,
-    message: 'This step needs a connected account.',
-  }));
+  const rows = bindings.map(b => ({ profileSlug: b.profileSlug, enabled: b.enabled, status: b.status, credentialRef: b.credentialRef }));
+  return auditFlowAccountRequirements(definition, rows)
+    .filter(f => f.severity === 'error')
+    .map(f => ({
+      rule: 'ACCOUNT_REQUIRED',
+      severity: 'error' as const,
+      path: f.path,
+      message: `Step "${f.title}" needs a connected account.`,
+      stepId: f.nodeId,
+    }));
 }
 
 async function writeBinding(client: PoolClient, orgId: string, profileSlug: string, binding: StoredConnectBinding): Promise<void> {

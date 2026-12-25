@@ -1,5 +1,6 @@
 import {
   applyN8nCredentialMappings,
+  auditFlowAccountRequirements,
   findStepsNeedingConnectedAccount,
   importN8nWorkflow,
   importShopifyFlow,
@@ -376,7 +377,7 @@ export function describeImportIssue(issue: StudioImportIssue, severity: 'error' 
   );
 }
 
-const ARCHWAY_HOST_SUFFIXES = ['archwayai.com', 'archway.ai', 'archwayai.dev'] as const;
+const ARCHWAY_HOST_SUFFIXES = ['archwayai.com'] as const;
 
 export interface ImportReachSummary {
   readonly hosts: readonly string[];
@@ -392,13 +393,28 @@ function isArchwayHost(host: string): boolean {
   return ARCHWAY_HOST_SUFFIXES.some(suffix => host === suffix || host.endsWith(`.${suffix}`));
 }
 
+function collectAllNodes(nodes: unknown[]): Record<string, unknown>[] {
+  const result: Record<string, unknown>[] = [];
+  for (const node of nodes) {
+    if (!isRecordValue(node)) continue;
+    result.push(node);
+    if (
+      node.type === 'for_each' &&
+      isRecordValue(node.body) &&
+      Array.isArray(node.body.nodes)
+    ) {
+      result.push(...collectAllNodes(node.body.nodes));
+    }
+  }
+  return result;
+}
+
 export function summarizeImportReach(definition: { readonly nodes?: unknown; readonly trigger?: unknown } | null): ImportReachSummary {
   const hosts = new Set<string>();
   const open = new Set<string>();
   const code = new Set<string>();
-  const nodes = definition && Array.isArray(definition.nodes) ? definition.nodes : [];
-  for (const node of nodes) {
-    if (!isRecordValue(node)) continue;
+  const rawNodes = definition && Array.isArray(definition.nodes) ? definition.nodes : [];
+  for (const node of collectAllNodes(rawNodes)) {
     if (node.type === 'http_request') {
       const host = typeof node.url === 'string' ? hostFromUrl(node.url) : '';
       if (host === '') open.add(stepTitle(node));
@@ -721,13 +737,18 @@ export function groupImportAccountNeeds(mappings: readonly N8nCredentialMapping[
   });
 }
 
+function isGenericAccountName(name: string): boolean {
+  const s = squash(name);
+  return s === 'default' || s === '';
+}
+
 export function fittingAccounts(need: ImportAccountNeed, accounts: readonly ConnectedAccount[]): ConnectedAccount[] {
-  return accounts.filter(
-    account =>
-      account.enabled &&
-      account.credentialRef !== undefined &&
-      (need.matchKeys.includes(squash(account.profileSlug)) || need.matchKeys.includes(squash(account.displayName))),
-  );
+  return accounts.filter(account => {
+    if (!account.enabled || account.credentialRef === undefined) return false;
+    const slugMatch = !isGenericAccountName(account.profileSlug) && need.matchKeys.includes(squash(account.profileSlug));
+    const nameMatch = !isGenericAccountName(account.displayName) && need.matchKeys.includes(squash(account.displayName));
+    return slugMatch || nameMatch;
+  });
 }
 
 function needDrafts(
@@ -774,13 +795,23 @@ export function seedImportAccountDrafts(
 ): Record<string, CredentialMappingDraft> {
   let drafts: Record<string, CredentialMappingDraft> = { ...current };
   if (!accounts) return drafts;
-  for (const need of groupImportAccountNeeds(mappings)) {
+  const needs = groupImportAccountNeeds(mappings);
+  const resolvedWebNeeds = needs.filter(
+    n => n.steps.length > 0 && n.mappingIds.some(id => {
+      const m = mappings.find(item => item.id === id);
+      return m && m.resolved && m.targetFlowNodeId !== '';
+    }),
+  );
+  const skipWebPreselect = resolvedWebNeeds.length > 1;
+  for (const need of needs) {
     if (chosenAccount(needDrafts(need, mappings, drafts), accounts)) continue;
     const edited = needDrafts(need, mappings, drafts).some((draft, index) => {
       const mapping = mappings.find(item => item.id === need.mappingIds[index]);
       return mapping ? draft.connectProfile !== mapping.suggestedConnectProfile || draft.credentialRef !== mapping.suggestedCredentialRef : false;
     });
     if (edited) continue;
+    const isWebNeed = resolvedWebNeeds.includes(need);
+    if (skipWebPreselect && isWebNeed) continue;
     const fits = fittingAccounts(need, accounts);
     if (fits.length === 1) drafts = chooseImportAccount(drafts, need, mappings, fits[0]!);
   }
@@ -833,23 +864,69 @@ export function applyImportAccounts(
 ): { ok: true; definition: StudioFlow; stepsNeedingAccount: readonly ImportAccountStep[] } | { ok: false; error: string } {
   const state = resolveImportAccounts(mappings, accounts, drafts);
   if (state.blockingError) return { ok: false, error: state.blockingError };
-  const connectedIds = new Set(state.rows.filter(row => row.chosen !== '').flatMap(row => row.need.mappingIds));
+  const connectedRows = new Set(state.rows.filter(row => row.connected).flatMap(row => row.need.mappingIds));
   const applied = mappings.filter(mapping => {
     const draft = Object.hasOwn(drafts, mapping.id) ? drafts[mapping.id]! : seedCredentialDraft(mapping);
-    return connectedIds.has(mapping.id) || isEdited(mapping, draft) || (!mapping.resolved && mapping.targetFlowNodeId !== '');
+    return connectedRows.has(mapping.id) || isEdited(mapping, draft) || (!mapping.resolved && mapping.targetFlowNodeId !== '');
   });
-  if (applied.length === 0) return { ok: true, definition, stepsNeedingAccount: state.stepsNeedingAccount };
-  const mapped = applyCredentialMappingDrafts(definition, applied, drafts);
-  if (!mapped.ok) return mapped;
-  return { ok: true, definition: mapped.definition, stepsNeedingAccount: state.stepsNeedingAccount };
+  let result: StudioFlow = definition;
+  if (applied.length > 0) {
+    const mapped = applyCredentialMappingDrafts(definition, applied, drafts);
+    if (!mapped.ok) return mapped;
+    result = mapped.definition;
+  }
+
+  const ui = result.ui ?? ({} as Record<string, unknown>);
+  const existing = (ui as Record<string, unknown>).credentialMappings;
+  const existingRec: Record<string, unknown> = existing && typeof existing === 'object' && !Array.isArray(existing) ? existing as Record<string, unknown> : {};
+  const nextMappings: Record<string, unknown> = { ...existingRec };
+
+  const connectedNodeIds = new Set<string>();
+  for (const row of state.rows) {
+    if (row.connected) {
+      for (const step of row.need.steps) connectedNodeIds.add(step.nodeId);
+    }
+  }
+
+  for (const row of state.rows) {
+    for (const mappingId of row.need.mappingIds) {
+      const mapping = mappings.find(m => m.id === mappingId);
+      if (!mapping || mapping.targetFlowNodeId === '') continue;
+      const draft = Object.hasOwn(drafts, mappingId) ? drafts[mappingId]! : seedCredentialDraft(mapping);
+      if (row.connected) {
+        for (const [key, val] of Object.entries(nextMappings)) {
+          if (val && typeof val === 'object' && !Array.isArray(val) && (val as Record<string, unknown>).nodeId === mapping.targetFlowNodeId) {
+            const rec = val as Record<string, unknown>;
+            if (rec.open === true) {
+              const { open: _, ...rest } = rec;
+              nextMappings[key] = rest;
+            }
+          }
+        }
+      } else {
+        const entryKey = `open:${mappingId}`;
+        nextMappings[entryKey] = {
+          nodeId: mapping.targetFlowNodeId,
+          connectProfile: draft.connectProfile,
+          credentialRef: draft.credentialRef,
+          open: true,
+        };
+      }
+    }
+  }
+
+  result = { ...result, ui: { ...ui, credentialMappings: nextMappings } } as StudioFlow;
+  return { ok: true, definition: result, stepsNeedingAccount: state.stepsNeedingAccount };
 }
 
 export function findStepsNeedingAccount(
-  definition: Pick<StudioFlow, 'nodes'> & { readonly ui?: unknown },
+  definition: Pick<StudioFlow, 'nodes'> & { readonly trigger?: unknown; readonly ui?: unknown },
   accounts: readonly ConnectedAccount[],
 ): ImportAccountStep[] {
-  const connected = new Set(accounts.filter(account => account.enabled && account.status === 'connected').map(account => account.profileSlug));
-  return findStepsNeedingConnectedAccount(definition, connected).map(step => ({ nodeId: step.nodeId, title: step.title }));
+  const rows = accounts.map(a => ({ profileSlug: a.profileSlug, enabled: a.enabled, status: a.status, credentialRef: a.credentialRef }));
+  return auditFlowAccountRequirements(definition, rows)
+    .filter(f => f.severity === 'error')
+    .map(f => ({ nodeId: f.nodeId, title: f.title }));
 }
 
 export function previewStudioImport(input: PreviewStudioImportInput): StudioImportPreview {

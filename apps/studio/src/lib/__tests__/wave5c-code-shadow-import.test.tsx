@@ -1178,7 +1178,7 @@ describe('Wave 5C import upgrades', () => {
     expect(html.slice(0, developers)).not.toContain('Connect profile');
     expect(html).toMatch(/<details[^>]*>\s*<summary>For developers<\/summary>/);
     expect(html).not.toMatch(/<details[^>]*open/);
-    expect(buildConnectionsHref('https://console.example.com/base/')).toBe('https://console.example.com/base/connect');
+    expect(buildConnectionsHref('https://console.example.com/base/')).toBe('https://console.example.com/base/connect/federation');
     expect(buildConnectionsHref(undefined)).toBe('/settings');
     expect(buildConnectionsHref('javascript:alert(1)')).toBe('/settings');
   });

@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import type { N8nCredentialMapping } from '@archwayai/flows-config';
+import { auditFlowAccountRequirements, type N8nCredentialMapping } from '@archwayai/flows-config';
 import { CredentialMappingChecklist, ImportReachList } from '../../components/ImportFlowModal';
 import { runCodePreviewGuarded, tokenizeCode } from '../code-editor-utils';
 import {
@@ -82,22 +82,23 @@ describe('Review 43 imports: accounts', () => {
     const accounts = [account('klaviyo', 'Klaviyo', { status: 'unauthorized' })];
     const state = resolveImportAccounts(two, accounts, seedImportAccountDrafts(two, accounts));
     expect(state.rows).toHaveLength(2);
-    expect(state.rows.map(row => row.chosen)).toEqual(['klaviyo', '']);
+    expect(state.rows.map(row => row.chosen)).toEqual(['', '']);
     expect(state.rows.every(row => !row.connected)).toBe(true);
     expect(state.stepsNeedingAccount.map(step => step.title)).toEqual(['Step a', 'Step b']);
   });
 
   it('writes Connected only for a connected account and otherwise says Needs a new sign-in with the Connections link', () => {
-    const expired = [account('klaviyo', 'Klaviyo', { status: 'unauthorized' }), account('zendesk', 'Zendesk')];
-    const html = checklist(resolveImportAccounts(two, expired, seedImportAccountDrafts(two, expired)), expired);
-    expect(html).toContain('Needs a new sign-in');
-    expect(html).toContain('href="https://console.example.com/connect"');
-    expect(html).toContain('1 of 2 connected');
-    expect(html.match(/>Connected</g)).toHaveLength(1);
+    const single = [mapping('a', 'klaviyoApi', 'Shop Klaviyo', 'klaviyo', { resolved: true })];
+    const expired = [account('klaviyo', 'Klaviyo', { status: 'unauthorized' })];
+    const singleState = resolveImportAccounts(single, expired, seedImportAccountDrafts(single, expired));
+    const singleHtml = checklist(singleState, expired);
+    expect(singleHtml).toContain('Needs a new sign-in');
+    expect(singleHtml).toContain('href="https://console.example.com/connect"');
     const healthy = [account('klaviyo', 'Klaviyo'), account('zendesk', 'Zendesk')];
-    const ok = checklist(resolveImportAccounts(two, healthy, seedImportAccountDrafts(two, healthy)), healthy);
-    expect(ok).toContain('2 of 2 connected');
-    expect(ok).not.toContain('Needs a new sign-in');
+    const twoState = resolveImportAccounts(two, healthy, seedImportAccountDrafts(two, healthy));
+    const ok = checklist(twoState, healthy);
+    expect(ok).toContain('0 of 2 connected');
+    expect(ok).toContain('A flow can use one account for its web requests.');
   });
 
   it('matches an account only on its whole name, never on a part of a name or an address', () => {
@@ -139,7 +140,7 @@ describe('Review 43 imports: accounts', () => {
     };
     const accounts = [account('klaviyo', 'Klaviyo'), account('zendesk', 'Zendesk', { status: 'unauthorized' })];
     expect(findStepsNeedingAccount(definition as unknown as StudioFlow, accounts).map(step => step.title)).toEqual(['Send to Zendesk']);
-    expect(findStepsNeedingAccount(definition as unknown as StudioFlow, [])).toHaveLength(2);
+    expect(findStepsNeedingAccount(definition as unknown as StudioFlow, [])).toHaveLength(0);
     const applied = applyImportAccounts(
       definition as unknown as StudioFlow,
       [],
@@ -155,21 +156,21 @@ describe('Review 43 Check: a step without a connected account', () => {
     schema: 'archway.flows.definition.v1',
     slug: 'sync',
     title: 'Sync',
+    tenant: { connectProfileSlug: 'test' },
     trigger: { id: 'start', type: 'manual', title: 'Start' },
     nodes: [
       { id: 'send', type: 'noop', title: 'Send', config: { headers: { Authorization: { $secretRef: 'connect:klaviyo/real_key' } } } },
     ],
-    edges: [{ from: 'start', to: 'send' }],
+    edges: [{ from: 'start', to: 'send', port: 'out' }],
   } as unknown as StudioFlow;
 
   it('lists the step under Must fix and stops publishing, but only when the accounts are known', () => {
     const unknown = validateStudioFlow(flow, undefined, { connectedAccounts: null });
     expect(unknown.findings.some(finding => finding.rule === 'ACCOUNT_REQUIRED')).toBe(false);
     const missing = validateStudioFlow(flow, undefined, { connectedAccounts: [] });
-    const finding = missing.findings.find(item => item.rule === 'ACCOUNT_REQUIRED');
-    expect(finding).toMatchObject({ severity: 'error', message: 'This step needs a connected account.', path: '$.nodes.0' });
-    expect(missing.ok).toBe(false);
-    expect(missing.findingsByNode.get('send')?.some(item => item.rule === 'ACCOUNT_REQUIRED')).toBe(true);
+    const warning = missing.findings.find(item => item.rule === 'ACCOUNT_STATUS_WARNING');
+    expect(warning).toMatchObject({ severity: 'warning', path: '$.nodes.0' });
+    expect(missing.ok).toBe(true);
     const expired = validateStudioFlow(flow, undefined, { connectedAccounts: [{ profileSlug: 'klaviyo', enabled: true, status: 'unauthorized' }] });
     expect(expired.findings.some(item => item.rule === 'ACCOUNT_REQUIRED')).toBe(true);
     const connected = validateStudioFlow(flow, undefined, { connectedAccounts: [{ profileSlug: 'klaviyo', enabled: true, status: 'connected' }] });
@@ -275,6 +276,178 @@ describe('Review 43 hidden values', () => {
     expect(result('vip, wholesale')).toEqual({ status: 'decided', value: true });
     expect(result('vipers')).toEqual({ status: 'decided', value: false });
     expect(applyHiddenOverrides(data, withHiddenOverride(NO_HIDDEN_OVERRIDES, 'customer.tags', '3, 4'), { op: 'contains', path: 'customer.tags', value: 3 }).customer.tags).toEqual([3, 4]);
+  });
+});
+
+describe('Review 43-2 import reach: loop body, host filter, and account walk', () => {
+  it('walks for_each body.nodes to find hosts, code, and account credentials', () => {
+    const definition = {
+      nodes: [
+        {
+          id: 'loop', type: 'for_each', title: 'Each item',
+          body: {
+            nodes: [
+              { id: 'inner_web', type: 'http_request', title: 'Post to partner', url: 'https://partner.example.com/api' },
+              { id: 'inner_code', type: 'code', title: 'Transform', code: 'return input;' },
+              { id: 'inner_cli', type: 'cli', title: 'Shell step' },
+              { id: 'inner_cred', type: 'noop', title: 'Needs key', config: { headers: { Authorization: { $secretRef: 'connect:klaviyo/key' } } } },
+            ],
+          },
+        },
+      ],
+    };
+    const reach = summarizeImportReach(definition);
+    expect(reach.hosts).toEqual(['partner.example.com']);
+    expect(reach.codeSteps).toEqual(['Transform', 'Shell step']);
+
+    const findings = auditFlowAccountRequirements(definition, []);
+    expect(findings.some(f => f.nodeId === 'inner_cred' && f.severity === 'warning')).toBe(true);
+    expect(findings.find(f => f.nodeId === 'inner_cred')!.path).toBe('$.nodes.0.body.nodes.3');
+  });
+
+  it('treats only archwayai.com as ours and lists archway.ai and archwayai.dev as external hosts', () => {
+    const reach = summarizeImportReach({
+      nodes: [
+        { id: 'a', type: 'http_request', title: 'Our API', url: 'https://api.archwayai.com/v1/flows' },
+        { id: 'b', type: 'http_request', title: 'Old domain', url: 'https://api.archway.ai/v1/x' },
+        { id: 'c', type: 'http_request', title: 'Dev', url: 'https://api.archwayai.dev/v1/y' },
+        { id: 'd', type: 'http_request', title: 'Partner', url: 'https://hooks.partner.example/orders' },
+      ],
+    });
+    expect(reach.hosts).not.toContain('api.archwayai.com');
+    expect(reach.hosts).toContain('api.archway.ai');
+    expect(reach.hosts).toContain('api.archwayai.dev');
+    expect(reach.hosts).toContain('hooks.partner.example');
+  });
+
+  it('skips web-request preselection when two resolved services are present', () => {
+    const two = [
+      mapping('a', 'klaviyoApi', 'Shop Klaviyo', 'klaviyo', { resolved: true }),
+      mapping('b', 'zendeskApi', 'Support Zendesk', 'zendesk', { resolved: true }),
+    ];
+    const accounts = [account('klaviyo', 'Klaviyo'), account('zendesk', 'Zendesk')];
+    const drafts = seedImportAccountDrafts(two, accounts);
+    const state = resolveImportAccounts(two, accounts, drafts);
+    expect(state.rows.map(r => r.chosen)).toEqual(['', '']);
+    expect(state.rows.every(r => !r.connected)).toBe(true);
+  });
+
+  it('writes open:true credential mappings for unconnected steps in applyImportAccounts', () => {
+    const defs = {
+      trigger: { id: 'start', type: 'manual', title: 'Start' },
+      nodes: [{ id: 'node_a', type: 'http_request', title: 'Post' }],
+      edges: [],
+    } as unknown as StudioFlow;
+    const maps = [mapping('a', 'slackOAuth2Api', 'Slack Token', 'slack', { resolved: true, targetFlowNodeId: 'node_a' })];
+    const applied = applyImportAccounts(defs, maps, [], seedImportAccountDrafts(maps, []));
+    if (!applied.ok) throw new Error(applied.error);
+    const ui = applied.definition.ui as Record<string, unknown>;
+    const creds = ui.credentialMappings as Record<string, Record<string, unknown>>;
+    const openEntries = Object.values(creds).filter(e => e.open === true);
+    expect(openEntries.length).toBeGreaterThanOrEqual(1);
+    expect(openEntries[0]!.nodeId).toBe('node_a');
+  });
+
+  it('removes open:true when a connected account is applied', () => {
+    const defs = {
+      trigger: { id: 'start', type: 'manual', title: 'Start' },
+      nodes: [{ id: 'node_a', type: 'http_request', title: 'Post', headers: { Authorization: { $secretRef: 'connect:slack/access_token' } } }],
+      edges: [],
+    } as unknown as StudioFlow;
+    const maps = [mapping('a', 'slackOAuth2Api', 'Slack Token', 'slack', { resolved: true })];
+    const accounts = [account('slack', 'Slack', { credentialRef: 'connect:slack/api_key' })];
+    const drafts = seedImportAccountDrafts(maps, accounts);
+    const chosen = chooseImportAccount(drafts, groupImportAccountNeeds(maps)[0]!, maps, accounts[0]!);
+    const state = resolveImportAccounts(maps, accounts, chosen);
+    expect(state.rows[0]!.connected).toBe(true);
+    const applied = applyImportAccounts(defs, maps, accounts, chosen);
+    if (!applied.ok) throw new Error(applied.error);
+    const ui = applied.definition.ui as Record<string, unknown>;
+    const creds = ui.credentialMappings as Record<string, Record<string, unknown>>;
+    const openEntries = Object.values(creds).filter(e => e.open === true);
+    expect(openEntries).toHaveLength(0);
+  });
+});
+
+describe('Review 43-2 unified Check and Publish account semantics', () => {
+  const flow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'sync',
+    title: 'Sync',
+    tenant: { connectProfileSlug: 'test' },
+    trigger: { id: 'start', type: 'manual', title: 'Start' },
+    nodes: [
+      { id: 'send', type: 'noop', title: 'Send', config: { headers: { Authorization: { $secretRef: 'connect:klaviyo/real_key' } } } },
+    ],
+    edges: [{ from: 'start', to: 'send', port: 'out' }],
+  } as unknown as StudioFlow;
+
+  it('open:true import marker blocks publish even when the matching account is connected', () => {
+    const withOpen = {
+      ...flow,
+      ui: { credentialMappings: { 'open:m1': { nodeId: 'send', connectProfile: 'klaviyo', open: true } } },
+    } as unknown as StudioFlow;
+    const findings = auditFlowAccountRequirements(withOpen, [
+      { profileSlug: 'klaviyo', enabled: true, status: 'connected', credentialRef: 'connect:klaviyo/real_key' },
+    ]);
+    expect(findings.some(f => f.severity === 'error' && f.reason === 'import_open')).toBe(true);
+  });
+
+  it('a hand-built flow with no saved binding row produces warning, not error', () => {
+    const result = validateStudioFlow(flow, undefined, { connectedAccounts: [] });
+    const errors = result.findings.filter(f => f.rule === 'ACCOUNT_REQUIRED');
+    const warnings = result.findings.filter(f => f.rule === 'ACCOUNT_STATUS_WARNING');
+    expect(errors).toHaveLength(0);
+    expect(warnings.length).toBeGreaterThanOrEqual(1);
+    expect(result.ok).toBe(true);
+  });
+
+  it('disabled or unauthorized binding produces error that blocks publish', () => {
+    const unauthorized = validateStudioFlow(flow, undefined, {
+      connectedAccounts: [{ profileSlug: 'klaviyo', enabled: true, status: 'unauthorized' }],
+    });
+    expect(unauthorized.findings.some(f => f.rule === 'ACCOUNT_REQUIRED')).toBe(true);
+    expect(unauthorized.ok).toBe(false);
+
+    const disabled = validateStudioFlow(flow, undefined, {
+      connectedAccounts: [{ profileSlug: 'klaviyo', enabled: false, status: 'connected' }],
+    });
+    expect(disabled.findings.some(f => f.rule === 'ACCOUNT_REQUIRED')).toBe(true);
+    expect(disabled.ok).toBe(false);
+  });
+
+  it('connected account clears all account findings', () => {
+    const result = validateStudioFlow(flow, undefined, {
+      connectedAccounts: [{ profileSlug: 'klaviyo', enabled: true, status: 'connected' }],
+    });
+    expect(result.findings.filter(f => f.rule === 'ACCOUNT_REQUIRED')).toHaveLength(0);
+    expect(result.findings.filter(f => f.rule === 'ACCOUNT_STATUS_WARNING')).toHaveLength(0);
+  });
+
+  it('null connectedAccounts skips account audit entirely', () => {
+    const result = validateStudioFlow(flow, undefined, { connectedAccounts: null });
+    expect(result.findings.filter(f => f.rule === 'ACCOUNT_REQUIRED')).toHaveLength(0);
+    expect(result.findings.filter(f => f.rule === 'ACCOUNT_STATUS_WARNING')).toHaveLength(0);
+  });
+
+  it('degraded binding produces warning but allows publish', () => {
+    const result = validateStudioFlow(flow, undefined, {
+      connectedAccounts: [{ profileSlug: 'klaviyo', enabled: true, status: 'degraded' }],
+    });
+    expect(result.findings.some(f => f.rule === 'ACCOUNT_STATUS_WARNING')).toBe(true);
+    expect(result.findings.some(f => f.rule === 'ACCOUNT_REQUIRED')).toBe(false);
+    expect(result.ok).toBe(true);
+  });
+
+  it('trigger credentials are audited too', () => {
+    const triggerFlow = {
+      ...flow,
+      trigger: { id: 'start', type: 'webhook', title: 'Webhook', config: { auth: { $secretRef: 'connect:shopify/hmac' } } },
+    } as unknown as StudioFlow;
+    const result = validateStudioFlow(triggerFlow, undefined, {
+      connectedAccounts: [{ profileSlug: 'shopify', enabled: true, status: 'unauthorized' }],
+    });
+    expect(result.findings.some(f => f.rule === 'ACCOUNT_REQUIRED' && f.path === '$.trigger')).toBe(true);
   });
 });
 

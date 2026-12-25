@@ -119,3 +119,8 @@
 .w5c-import-connect { justify-self: start; text-decoration: none; }
 .w5c-import-developers { display: grid; gap: 0.5rem; font-size: 0.8125rem; }
 .w5c-import-developers > summary { color: var(--ds-muted); cursor: pointer; }
+
+.studio-modal-footer .studio-button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}

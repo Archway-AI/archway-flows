@@ -7807,7 +7807,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         const findings = publishValidator.validateFlow(version.definition_json);
         if (!findings.ok) return { findings };
         const accountFindings = await findPublishAccountFindings(client, version.definition_json);
-        if (accountFindings.length > 0) return { findings: { ok: false, findings: accountFindings } };
+        if (accountFindings.length > 0) {
+          const stepIds = accountFindings.map(f => f.stepId);
+          const message = accountFindings.length === 1
+            ? `${accountFindings[0]!.message} Connect the account or choose another one.`
+            : `${accountFindings.length} steps need a connected account before this flow can go live. Connect the accounts or choose other ones.`;
+          return { findings: { ok: false, message, steps: stepIds, findings: accountFindings } };
+        }
         const pubSubflowCheck = validateExternalSubflows(publishValidator, pubSubflows);
         if (!pubSubflowCheck.ok) return { findings: { ok: false, findings: pubSubflowCheck.findings } };
         const errorFlow = await resolveErrorFlowId(client, flow.rows[0].slug, version.definition_json);

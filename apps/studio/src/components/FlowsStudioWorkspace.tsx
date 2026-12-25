@@ -545,9 +545,11 @@ export function FlowsStudioWorkspace({
   );
 
   const [connectedAccounts, setConnectedAccounts] = useState<readonly ConnectedAccount[] | null>(null);
-  useEffect(() => {
-    if (importModalOpen) return;
+  const cancelAccountRefreshRef = useRef<(() => void) | undefined>(undefined);
+  const refreshConnectedAccounts = useCallback(() => {
+    cancelAccountRefreshRef.current?.();
     let active = true;
+    cancelAccountRefreshRef.current = () => { active = false; };
     getDefaultWave5cClient()
       .fetchConnectedAccounts()
       .then(result => {
@@ -559,7 +561,19 @@ export function FlowsStudioWorkspace({
     return () => {
       active = false;
     };
-  }, [importModalOpen]);
+  }, []);
+  useEffect(() => {
+    if (importModalOpen) return;
+    return refreshConnectedAccounts();
+  }, [importModalOpen, refreshConnectedAccounts]);
+  useEffect(() => {
+    const onFocus = () => refreshConnectedAccounts();
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      cancelAccountRefreshRef.current?.();
+    };
+  }, [refreshConnectedAccounts]);
 
   const validation = useMemo(
     () =>
@@ -2028,6 +2042,49 @@ export function FlowsStudioWorkspace({
             testBusy={busyAction === 'simulate'}
             onTestWorkflow={() => void handleDryRun()}
             onPinOutput={editable && dryRunMatchesDraft ? pinDryRunStepOutput : undefined}
+            connectedAccounts={connectedAccounts}
+            onAssignStepAccount={editable ? (nodeId, account) => {
+              const next = JSON.parse(JSON.stringify(flow)) as StudioFlow;
+              const setRef = (obj: unknown, depth: number): void => {
+                if (depth > 32 || !obj || typeof obj !== 'object') return;
+                if (Array.isArray(obj)) { for (const item of obj) setRef(item, depth + 1); return; }
+                const rec = obj as Record<string, unknown>;
+                if (typeof rec.$secretRef === 'string' && /^connect:/.test(rec.$secretRef) && account.credentialRef) {
+                  rec.$secretRef = account.credentialRef;
+                }
+                for (const child of Object.values(rec)) setRef(child, depth + 1);
+              };
+              const updateNodes = (list: unknown[], depth: number): boolean => {
+                if (depth > 8) return false;
+                for (const item of list) {
+                  if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+                  const rec = item as Record<string, unknown>;
+                  if (rec.id === nodeId) {
+                    setRef(rec, 0);
+                    return true;
+                  }
+                  if (rec.type === 'for_each' && rec.body && typeof rec.body === 'object' && !Array.isArray(rec.body) && Array.isArray((rec.body as Record<string, unknown>).nodes)) {
+                    if (updateNodes((rec.body as Record<string, unknown>).nodes as unknown[], depth + 1)) return true;
+                  }
+                }
+                return false;
+              };
+              const updated = nodeId === next.trigger.id
+                ? (setRef(next.trigger, 0), true)
+                : updateNodes(next.nodes, 0);
+              if (!updated) return;
+              const nextFlow = { ...next, tenant: { ...next.tenant, connectProfileSlug: account.profileSlug } } as StudioFlow;
+              const ui = nextFlow.ui ?? {} as Record<string, unknown>;
+              const cm = (ui as Record<string, unknown>).credentialMappings;
+              const cmRec: Record<string, unknown> = cm && typeof cm === 'object' && !Array.isArray(cm) ? { ...cm as Record<string, unknown> } : {};
+              for (const [key, val] of Object.entries(cmRec)) {
+                if (val && typeof val === 'object' && !Array.isArray(val) && (val as Record<string, unknown>).nodeId === nodeId && (val as Record<string, unknown>).open === true) {
+                  delete cmRec[key];
+                }
+              }
+              nextFlow.ui = { ...ui, credentialMappings: cmRec } as StudioFlow['ui'];
+              commitFlow(nextFlow);
+            } : undefined}
           />
         ) : (
           <aside className="studio-inspector studio-panel nokey" aria-label="Flow settings" hidden={showPicker}>
