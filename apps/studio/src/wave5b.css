@@ -188,7 +188,8 @@
   cursor: pointer;
 }
 
-.w5b-button:disabled {
+.w5b-button:disabled,
+.w5b-button[aria-disabled='true'] {
   cursor: not-allowed;
   color: var(--ds-muted);
   background: var(--ds-subtle);

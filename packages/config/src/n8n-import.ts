@@ -3054,21 +3054,25 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
             message: `Stripped embedded credentials from URL on "${rawNode.name}". Configure $secretRef in Studio.`,
           });
         }
-        const sensitiveQueryKeys: string[] = [];
+        const sensitiveQueryEntries: Array<readonly [string, string]> = [];
         for (const [k, v] of parsedUrl.searchParams.entries()) {
           if (isSecretQueryField(k, v)) {
-            sensitiveQueryKeys.push(k);
+            sensitiveQueryEntries.push([k, v]);
           }
         }
-        for (const k of new Set(sensitiveQueryKeys)) {
-          parsedUrl.searchParams.delete(k);
-          strippedCredentials += 1;
-          warnings.push({
-            nodeName: rawNode.name,
-            nodeId,
-            code: 'N8N_HTTP_SENSITIVE_FIELD_STRIPPED',
-            message: `Stripped sensitive URL query param "${safeLabel(k)}" on "${rawNode.name}". Configure $secretRef in Studio.`,
-          });
+        const warnedKeys = new Set<string>();
+        for (const [k, v] of sensitiveQueryEntries) {
+          parsedUrl.searchParams.delete(k, v);
+          if (!warnedKeys.has(k)) {
+            warnedKeys.add(k);
+            strippedCredentials += 1;
+            warnings.push({
+              nodeName: rawNode.name,
+              nodeId,
+              code: 'N8N_HTTP_SENSITIVE_FIELD_STRIPPED',
+              message: `Stripped sensitive URL query param "${safeLabel(k)}" on "${rawNode.name}". Configure $secretRef in Studio.`,
+            });
+          }
         }
         const cleanedUrl = parsedUrl.toString();
         if (!contentHoldsRawSecret(cleanedUrl)) {

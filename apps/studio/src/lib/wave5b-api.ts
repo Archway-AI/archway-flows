@@ -37,16 +37,24 @@ export function safeErrorMessage(status: number): string {
   if (status === 404) return 'That item could not be found.';
   if (status === 409) return 'That change conflicts with the current state. Refresh and try again.';
   if (status === 422 || status === 400) return 'The request was not accepted. Check your input and try again.';
+  if (status === 408) return 'The request timed out. Please try again.';
   if (status === 429) return 'Too many requests. Please wait a moment and try again.';
   if (status === 0) return 'Network error. Check your connection and try again.';
   return 'Something went wrong. Please try again.';
 }
+
+const SERVER_BODY_READ_TIMEOUT_MS = 10_000;
+const SERVER_SYNC_WAIT_TIMEOUT_MS = 20_000;
+const CLIENT_TIMEOUT_HEADROOM_MS = 15_000;
+export const DEFAULT_WAVE5B_TIMEOUT_MS =
+  SERVER_BODY_READ_TIMEOUT_MS + SERVER_SYNC_WAIT_TIMEOUT_MS + CLIENT_TIMEOUT_HEADROOM_MS;
 
 export interface Wave5bClientOptions {
   basePath?: string;
   publicBasePath?: string;
   fetch?: Fetcher;
   csrfToken?: () => string;
+  timeoutMs?: number;
 }
 
 export type FormSubmitResult = { duplicate: boolean };
@@ -107,24 +115,51 @@ export function createWave5bClient(options: Wave5bClientOptions = {}) {
   const basePath = (options.basePath ?? '/api/flows').replace(/\/+$/, '');
   const publicBase = (options.publicBasePath ?? '/api/public').replace(/\/+$/, '');
   const fetcher: Fetcher = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
+  const timeoutMs = options.timeoutMs ?? DEFAULT_WAVE5B_TIMEOUT_MS;
   const seg = (value: string): string => encodeURIComponent(value);
 
   async function call(url: string, method: string, body?: unknown, extra?: Record<string, string>): Promise<unknown> {
     const headers: Record<string, string> = { Accept: 'application/json', ...(extra ?? {}) };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
-    let response: Response;
-    try {
-      response = await fetcher(url, { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
-    } catch {
-      throw new Wave5bApiError(safeErrorMessage(0), 0);
+    const controller = new AbortController();
+    let timer: ReturnType<typeof globalThis.setTimeout> | null = null;
+    const aborted = new Promise<never>((_, reject) => {
+      controller.signal.addEventListener(
+        'abort',
+        () => reject(new Wave5bApiError(safeErrorMessage(408), 408)),
+        { once: true },
+      );
+    });
+    if (timeoutMs > 0) {
+      timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
     }
-    if (!response.ok) throw new Wave5bApiError(safeErrorMessage(response.status), response.status);
-    const text = await response.text();
-    if (!text) return null;
     try {
-      return JSON.parse(text) as unknown;
-    } catch {
-      return null;
+      let response: Response;
+      try {
+        response = await Promise.race([
+          fetcher(url, {
+            method,
+            headers,
+            signal: controller.signal,
+            ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+          }),
+          aborted,
+        ]);
+      } catch (caught) {
+        if (caught instanceof Wave5bApiError) throw caught;
+        if (controller.signal.aborted) throw new Wave5bApiError(safeErrorMessage(408), 408);
+        throw new Wave5bApiError(safeErrorMessage(0), 0);
+      }
+      if (!response.ok) throw new Wave5bApiError(safeErrorMessage(response.status), response.status);
+      const text = await Promise.race([response.text(), aborted]);
+      if (!text) return null;
+      try {
+        return JSON.parse(text) as unknown;
+      } catch {
+        return null;
+      }
+    } finally {
+      if (timer !== null) globalThis.clearTimeout(timer);
     }
   }
 

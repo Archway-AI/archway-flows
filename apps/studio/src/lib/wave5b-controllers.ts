@@ -23,7 +23,7 @@ export async function submitFormFlow(
   }
 }
 
-export type BindingSaveOutcome = { ok: true; binding: ConnectBinding } | { ok: false; errors: Record<string, string>; message?: string };
+export type BindingSaveOutcome = { ok: true; binding: ConnectBinding } | { ok: false; errors: Record<string, string>; message?: string; status?: number };
 
 export async function saveBindingFlow(
   client: Pick<Wave5bClient, 'putBinding'>,
@@ -37,7 +37,7 @@ export async function saveBindingFlow(
   try {
     return { ok: true, binding: await client.putBinding(draft, enabled) };
   } catch (error) {
-    return { ok: false, errors: {}, message: error instanceof Wave5bApiError ? error.message : 'Could not save the binding.' };
+    return { ok: false, errors: {}, message: error instanceof Wave5bApiError ? error.message : 'Could not save the binding.', ...(error instanceof Wave5bApiError ? { status: error.status } : {}) };
   }
 }
 

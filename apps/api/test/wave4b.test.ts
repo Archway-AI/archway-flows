@@ -787,6 +787,56 @@ test('Postgres 18 API: Connect bindings store descriptors only, reject SSRF targ
   assert.equal(await auditCount(pool, orgA, 'connect_binding.updated'), 2);
   assert.equal(await auditCount(pool, orgA, 'connect_binding.deleted'), 1);
   assert.equal(await auditCount(pool, orgB, 'connect_binding.deleted'), 0);
+
+  assert.equal(
+    (await put(tokEditorA, 'crm-race', {
+      url,
+      authKind: 'header_ref',
+      credentialRef: 'connect:crm-race/key_v1',
+      displayName: 'CRM race',
+    })).status,
+    201,
+  );
+  let credUpdated = false;
+  discovery = async () => {
+    if (!credUpdated) {
+      credUpdated = true;
+      const saved = await put(tokEditorA, 'crm-race', {
+        url,
+        authKind: 'header_ref',
+        credentialRef: 'connect:crm-race/key_v2',
+        displayName: 'CRM race',
+      });
+      assert.equal(saved.status, 200);
+    }
+    return { liveAvailable: true, tools: [{ name: 'a' }] };
+  };
+  const credRace = await test(tokEditorA, 'crm-race');
+  assert.equal(credRace.status, 409);
+  assert.deepEqual(await body(credRace), { ok: false, error: 'binding_changed_during_test' });
+  const afterCred = await body(await app.request('/v1/connect/bindings', { headers: bearer(tokViewerA) }));
+  assert.equal(afterCred.bindings.find((item: Json) => item.profileSlug === 'crm-race').credentialRef, 'connect:crm-race/key_v2');
+
+  let authUpdated = false;
+  discovery = async () => {
+    if (!authUpdated) {
+      authUpdated = true;
+      const saved = await put(tokEditorA, 'crm-race', {
+        url,
+        authKind: 'console_oauth',
+        displayName: 'CRM race',
+      });
+      assert.equal(saved.status, 200);
+    }
+    return { liveAvailable: true, tools: [{ name: 'a' }] };
+  };
+  const authRace = await test(tokEditorA, 'crm-race');
+  assert.equal(authRace.status, 409);
+  assert.deepEqual(await body(authRace), { ok: false, error: 'binding_changed_during_test' });
+  const afterAuth = await body(await app.request('/v1/connect/bindings', { headers: bearer(tokViewerA) }));
+  const crmRaceAfterAuth = afterAuth.bindings.find((item: Json) => item.profileSlug === 'crm-race');
+  assert.equal(crmRaceAfterAuth.authKind, 'console_oauth');
+  assert.equal('credentialRef' in crmRaceAfterAuth, false);
 });
 
 test('Postgres 18 API: Shopify events verify HMAC and replay, dedupe, translate topics, enforce re-entry, feed scrubbed samples, and honour GDPR redaction', async (t) => {
