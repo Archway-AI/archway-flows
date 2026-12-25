@@ -79,6 +79,16 @@ export function suggestionForRule(rule: string): string {
 export function adviceForFinding(finding: { readonly rule: string; readonly path: string; readonly message: string }): string {
   const { rule, path, message } = finding;
   if (rule === 'ACCOUNT_LIST_UNAVAILABLE') return 'Refresh the page or check your connection to check accounts.';
+  if (message.includes('must start with ^')) {
+    return 'Open the step and start the field pattern with ^, or remove the pattern.';
+  }
+  if (
+    message.includes('too many variable repeats') ||
+    message.includes('unsupported regex features') ||
+    message.includes('not a valid regular expression')
+  ) {
+    return 'Open the step and simplify the field pattern, or remove it.';
+  }
   if (/^\$\.trigger\.cron\b/.test(path)) return 'Fix the schedule expression on the start step. It needs five parts, such as 0 9 * * 1.';
   if (/^\$\.trigger\.timezone\b/.test(path)) return 'Choose a time zone for the schedule on the start step.';
   if (/^\$\.tenant\.connectProfileSlug\b/.test(path)) return 'Pick a Connect profile in Flow settings.';

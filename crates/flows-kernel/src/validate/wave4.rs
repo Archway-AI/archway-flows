@@ -521,10 +521,10 @@ fn depth_bounded(value: &Value, depth: usize) -> bool {
     }
 }
 
-fn response_schema_valid(schema: &Value) -> bool {
+fn response_schema_valid(schema: &Value, allow_legacy_patterns: bool) -> bool {
     depth_bounded(schema, 0)
         && serde_json::to_vec(schema).is_ok_and(|bytes| bytes.len() <= MAX_SCHEMA_BYTES)
-        && super::valid_form_input_schema(schema, 0)
+        && super::valid_form_input_schema(schema, 0, allow_legacy_patterns)
 }
 
 fn finite_in(value: &Value, lo: f64, hi: f64, lo_open: bool) -> bool {
@@ -533,7 +533,11 @@ fn finite_in(value: &Value, lo: f64, hi: f64, lo_open: bool) -> bool {
         .is_some_and(|n| n.is_finite() && n <= hi && if lo_open { n > lo } else { n >= lo })
 }
 
-fn llm_fields_invalid(llm: &Map<String, Value>, connect_profile_slug: &str) -> Vec<&'static str> {
+fn llm_fields_invalid(
+    llm: &Map<String, Value>,
+    connect_profile_slug: &str,
+    allow_legacy_patterns: bool,
+) -> Vec<&'static str> {
     let mut bad = vec![];
     let provider = llm.get("provider").and_then(Value::as_str);
     if !provider.is_some_and(|p| LLM_PROVIDERS.contains(&p)) {
@@ -583,7 +587,7 @@ fn llm_fields_invalid(llm: &Map<String, Value>, connect_profile_slug: &str) -> V
     }
     if llm
         .get("responseSchema")
-        .is_some_and(|v| !response_schema_valid(v))
+        .is_some_and(|v| !response_schema_valid(v, allow_legacy_patterns))
     {
         bad.push("responseSchema");
     }
@@ -595,6 +599,7 @@ pub fn check_llm(
     base: &str,
     id: Option<&str>,
     connect_profile_slug: &str,
+    allow_legacy_patterns: bool,
     report: &mut ValidationReport,
 ) {
     let Some(llm) = node.get("llm") else {
@@ -623,12 +628,21 @@ pub fn check_llm(
             "llm contains an unsupported key.",
         );
     }
-    for field in llm_fields_invalid(map, connect_profile_slug) {
+    for field in llm_fields_invalid(map, connect_profile_slug, allow_legacy_patterns) {
+        let message = if field == "responseSchema"
+            && let Some(schema) = map.get("responseSchema")
+            && let Some(issue) =
+                super::find_schema_pattern_issue(schema, 0, "", allow_legacy_patterns)
+        {
+            super::format_schema_pattern_issue(&issue)
+        } else {
+            "Invalid or missing llm field. credentialRef must be connect:<tenant.connectProfileSlug>/<key>, never a raw API key.".to_string()
+        };
         report.error(
             "INVALID_LLM_CONFIG",
             &format!("{path}.{field}"),
             id,
-            "Invalid or missing llm field. credentialRef must be connect:<tenant.connectProfileSlug>/<key>, never a raw API key.",
+            &message,
         );
     }
     if node_type == Some("agent_loop") {
@@ -650,11 +664,19 @@ pub fn check_node(
     base: &str,
     id: Option<&str>,
     connect_profile_slug: &str,
+    allow_legacy_patterns: bool,
     report: &mut ValidationReport,
 ) {
     check_run_mode(node, base, id, report);
     if node.get("type").and_then(Value::as_str) == Some("file_transform") {
         check_file_transform(node, base, id, connect_profile_slug, report);
     }
-    check_llm(node, base, id, connect_profile_slug, report);
+    check_llm(
+        node,
+        base,
+        id,
+        connect_profile_slug,
+        allow_legacy_patterns,
+        report,
+    );
 }

@@ -22,7 +22,7 @@ export function computeFlowsConfigContentSha256(resources: FlowsConfigResources)
 }
 export function revisionFromSha256(sha: string): string { if (!/^[0-9a-f]{64}$/.test(sha)) throw new Error('Invalid content digest'); return `cfg_${sha.slice(0, 16)}`; }
 export function computePlanHash(plan: unknown): string { return sha256Hex(canonicalizeJson(plan)); }
-export function validateFlowsConfig(rawInput: unknown, opts: { validator?: FlowValidatorPort; existingFlowSlugs?: ReadonlySet<string> } = {}): FlowValidationResult {
+export function validateFlowsConfig(rawInput: unknown, opts: { validator?: FlowValidatorPort; unchangedFlowValidator?: FlowValidatorPort; unchangedFlows?: ReadonlyMap<string, string>; existingFlowSlugs?: ReadonlySet<string> } = {}): FlowValidationResult {
   const findings: FlowValidationFinding[] = [];
   const add = (rule: string, path: string, message: string, severity: 'error' | 'warning' = 'error'): void => { findings.push({ rule, severity, path, message }); };
   try { canonicalizeJson(rawInput); } catch (e) { add('CONFIG_CANONICAL_JSON', '$', e instanceof Error ? e.message : 'Invalid JSON'); return { ok: false, findings }; }
@@ -37,10 +37,32 @@ export function validateFlowsConfig(rawInput: unknown, opts: { validator?: FlowV
   try { if (content_sha256 !== undefined && computeFlowsConfigContentSha256(resources) !== content_sha256) add('CONFIG_CONTENT_SHA256', '$.content_sha256', 'Content digest does not match resources'); }
   catch (e) { add('CONFIG_CANONICAL_JSON', '$.resources', e instanceof Error ? e.message : 'Invalid JSON'); }
   const validator = opts.validator ?? new PureTsFlowValidator();
+  const unchangedFlowValidator = opts.unchangedFlowValidator;
+  const unchangedFlows = opts.unchangedFlows;
   const flowSlugs = new Set<string>();
   const pollFlowSlugs = new Set<string>();
   resources.flows.forEach((flow, index) => {
-    const result = validator.validateFlow(flow);
+    let activeValidator = validator;
+    if (
+      unchangedFlowValidator &&
+      unchangedFlows &&
+      flow &&
+      typeof flow === 'object' &&
+      'slug' in flow &&
+      typeof flow.slug === 'string'
+    ) {
+      const currentCanonical = unchangedFlows.get(flow.slug);
+      if (currentCanonical !== undefined) {
+        try {
+          if (canonicalizeJson(flow) === currentCanonical) {
+            activeValidator = unchangedFlowValidator;
+          }
+        } catch {
+          activeValidator = validator;
+        }
+      }
+    }
+    const result = activeValidator.validateFlow(flow);
     if (!result.ok && !result.findings.some(f => f.severity === 'error')) add('FLOW_VALIDATOR_REJECTED', `$.resources.flows.${index}`, 'Flow validator rejected this definition');
     for (const f of result.findings) findings.push({ ...f, path: `$.resources.flows.${index}${f.path.startsWith('$') ? f.path.slice(1) : `.${f.path}`}` });
     if (flow && typeof flow === 'object' && 'slug' in flow && typeof flow.slug === 'string') {
@@ -97,11 +119,23 @@ export function diffConfigs(current: FlowsConfigResources, desired: FlowsConfigR
   if (schedules.length || desired.schedules !== undefined || current.schedules !== undefined) effective_resources.schedules = z.array(scheduleSchema).parse(schedules);
   return { operations, unmanaged, effective_resources };
 }
-export function planApply(currentResources: FlowsConfigResources, desiredInput: unknown, opts: { dryRun?: boolean; prune?: boolean; expectedRevision?: string; expectedPlanHash?: string; nowMs?: number; validator?: FlowValidatorPort } = {}) {
+export function planApply(currentResources: FlowsConfigResources, desiredInput: unknown, opts: { dryRun?: boolean; prune?: boolean; expectedRevision?: string; expectedPlanHash?: string; nowMs?: number; validator?: FlowValidatorPort; unchangedFlowValidator?: FlowValidatorPort } = {}) {
   const before_content_sha256 = computeFlowsConfigContentSha256(currentResources);
   const before_revision = revisionFromSha256(before_content_sha256);
   if (opts.expectedRevision !== undefined && opts.expectedRevision !== before_revision) return { ok: false as const, conflict: true as const, code: 'REVISION_CONFLICT' as const, expected_revision: opts.expectedRevision, actual_revision: before_revision };
-  const validation = validateFlowsConfig(desiredInput, { validator: opts.validator, existingFlowSlugs: opts.prune ? undefined : new Set(currentResources.flows.map(getSlug)) });
+  const unchangedFlows = new Map<string, string>();
+  for (const existing of currentResources.flows) {
+    unchangedFlows.set(getSlug(existing), canonicalizeJson(existing));
+  }
+  const unchangedFlowValidator =
+    opts.unchangedFlowValidator ??
+    (opts.validator === undefined ? new PureTsFlowValidator({ allowLegacyPatterns: true }) : undefined);
+  const validation = validateFlowsConfig(desiredInput, {
+    validator: opts.validator,
+    unchangedFlowValidator,
+    unchangedFlows,
+    existingFlowSlugs: opts.prune ? undefined : new Set(currentResources.flows.map(getSlug)),
+  });
   if (!validation.ok) return { ok: false as const, conflict: false as const, code: 'VALIDATION_ERROR' as const, findings: validation.findings };
   const desired = envelopeSchema.parse(desiredInput).resources;
   const prune = opts.prune ?? false; const dry_run = opts.dryRun ?? true;

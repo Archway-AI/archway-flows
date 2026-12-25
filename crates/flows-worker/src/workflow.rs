@@ -309,6 +309,7 @@ impl FlowRunInput {
             allow_legacy_triggers: !strict_triggers,
             allow_legacy_http: !strict_http,
             allow_legacy_wave4,
+            allow_legacy_patterns: true,
         };
         let report = if strict_http {
             validate_flow_with_schemas_and_subflows_opts(
@@ -1680,5 +1681,64 @@ mod tests {
         assert!(!should_populate_schedule_identity(
             true, false, false, false, true
         ));
+    }
+
+    #[test]
+    fn take_definition_accepts_legacy_unanchored_patterns_on_start_and_replay() {
+        let make = |trigger: Value, node: Value| {
+            let mut input: FlowRunInput = serde_json::from_value(json!({
+                "org_id": "org_1",
+                "flow_id": "flow_1",
+                "flow_slug": "legacy-pattern-flow",
+                "flow_version_id": "ver_1",
+                "run_record_id": "run_1",
+                "connect_profile_slug": "shop",
+                "definition": {
+                    "schema": "archway.flows.definition.v1",
+                    "slug": "legacy-pattern-flow",
+                    "title": "Legacy pattern flow",
+                    "tenant": { "connectProfileSlug": "shop" },
+                    "trigger": trigger,
+                    "nodes": [node],
+                    "edges": [{ "from": "start", "port": "out", "to": "step" }]
+                },
+                "trigger_event": {}
+            }))
+            .unwrap();
+            input.take_definition(true, true, true, false, true)
+        };
+        let legacy_schema = json!({
+            "type": "object",
+            "properties": { "code": { "type": "string", "pattern": "\\d+" } },
+            "required": ["code"],
+            "additionalProperties": false
+        });
+        assert!(
+            make(
+                json!({ "id": "start", "type": "form", "inputSchema": legacy_schema }),
+                json!({ "id": "step", "type": "noop" }),
+            )
+            .is_ok()
+        );
+        assert!(
+            make(
+                json!({ "id": "start", "type": "manual" }),
+                json!({
+                    "id": "step",
+                    "type": "agent",
+                    "allowedTools": ["read"],
+                    "maxSteps": 2,
+                    "timeoutMs": 1000,
+                    "outputSchema": legacy_schema,
+                    "llm": {
+                        "provider": "openai",
+                        "model": "gpt-5",
+                        "credentialRef": "connect:shop/openai_key",
+                        "responseSchema": legacy_schema
+                    }
+                }),
+            )
+            .is_ok()
+        );
     }
 }

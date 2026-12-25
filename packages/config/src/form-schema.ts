@@ -23,59 +23,252 @@ const ALLOWED_SCHEMA_FORMATS = new Set(['date-time', 'uuid', 'uri']);
 const SCHEMA_PATTERN_MAX_BYTES = 256;
 const utf8 = new TextEncoder();
 
-const MAX_UNANCHORED_VARIABLE_BRACE = 64n;
+export interface SchemaPatternOptions {
+  readonly allowLegacyPatterns?: boolean;
+}
 
-function isBacktrackingSafePattern(pattern: string): boolean {
-  if (!pattern || utf8.encode(pattern).byteLength > SCHEMA_PATTERN_MAX_BYTES) return false;
-  if (/\\[1-9]|\(\?(?:[=!]|<[=!])/.test(pattern)) return false;
+export type SchemaPatternIssueReason = 'unanchored' | 'quantifier_budget' | 'unsafe' | 'invalid';
+
+export interface SchemaPatternIssue {
+  readonly field: string | null;
+  readonly pattern: string;
+  readonly reason: SchemaPatternIssueReason;
+}
+
+export function checkSchemaPattern(
+  pattern: string,
+  options: SchemaPatternOptions = {},
+): SchemaPatternIssueReason | null {
+  const allowLegacy = options.allowLegacyPatterns === true;
+  if (!pattern || utf8.encode(pattern).byteLength > SCHEMA_PATTERN_MAX_BYTES) return 'invalid';
+  if (/\\[1-9]|\(\?(?:[=!]|<[=!])/.test(pattern)) return 'unsafe';
   let inClass = false;
   let escaped = false;
   let unbounded = 0;
   let branchStart = true;
   let branchAnchored = false;
+  let branchUnbounded = 0;
+  let branchVarCount = 0;
+  let branchVarProduct = 1n;
+  let totalBranchWork = 0n;
   const groups: Array<{ complex: boolean }> = [];
   let lastGroupComplex = false;
+  let prevWasQuantifier = false;
+
+  const finishBranch = (): SchemaPatternIssueReason | null => {
+    let work: bigint;
+    if (branchUnbounded > 0) {
+      if (!branchAnchored) return 'unanchored';
+      if (branchVarProduct > 64n) return 'quantifier_budget';
+      work = branchVarProduct * 64n;
+    } else if (branchVarCount > 0) {
+      if (branchVarProduct > 4096n) return 'quantifier_budget';
+      if (!branchAnchored) {
+        if (branchVarProduct > 64n) {
+          return branchVarCount === 1 ? 'unanchored' : 'quantifier_budget';
+        }
+        work = branchVarProduct * 64n;
+      } else if (branchVarCount === 1) {
+        work = branchVarProduct;
+      } else {
+        if (branchVarProduct > 1024n) return 'quantifier_budget';
+        work = branchVarProduct * 4n;
+      }
+    } else {
+      work = 1n;
+    }
+    totalBranchWork += work;
+    if (totalBranchWork > 4096n) return 'quantifier_budget';
+    branchStart = true;
+    branchAnchored = false;
+    branchUnbounded = 0;
+    branchVarCount = 0;
+    branchVarProduct = 1n;
+    return null;
+  };
+
   for (let i = 0; i < pattern.length; i++) {
     const c = pattern[i]!;
-    if (escaped) { escaped = false; lastGroupComplex = false; branchStart = false; continue; }
-    if (c === '\\') { escaped = true; branchStart = false; continue; }
-    if (c === '[') { inClass = true; branchStart = false; continue; }
-    if (c === ']' && inClass) { inClass = false; continue; }
-    if (inClass) continue;
-    if (c === '^' && branchStart && groups.length === 0) { branchAnchored = true; branchStart = false; lastGroupComplex = false; continue; }
-    if (c === '(') { groups.push({ complex: false }); lastGroupComplex = false; branchStart = false; if (pattern.slice(i, i + 3) === '(?:') i += 2; continue; }
-    if (c === ')') { const g = groups.pop(); lastGroupComplex = g?.complex ?? true; if (g?.complex && groups.length) groups[groups.length - 1]!.complex = true; branchStart = false; continue; }
-    if (c === '|') {
-      if (groups.length) groups[groups.length - 1]!.complex = true;
-      else { branchStart = true; branchAnchored = false; }
+    if (escaped) {
+      escaped = false;
       lastGroupComplex = false;
+      branchStart = false;
+      prevWasQuantifier = false;
+      continue;
+    }
+    if (c === '\\') {
+      escaped = true;
+      branchStart = false;
+      prevWasQuantifier = false;
+      continue;
+    }
+    if (c === '[') {
+      inClass = true;
+      branchStart = false;
+      prevWasQuantifier = false;
+      continue;
+    }
+    if (c === ']' && inClass) {
+      inClass = false;
+      prevWasQuantifier = false;
+      continue;
+    }
+    if (inClass) continue;
+    if (c === '^' && branchStart && groups.length === 0) {
+      branchAnchored = true;
+      branchStart = false;
+      lastGroupComplex = false;
+      prevWasQuantifier = false;
+      continue;
+    }
+    if (c === '(') {
+      groups.push({ complex: false });
+      lastGroupComplex = false;
+      branchStart = false;
+      prevWasQuantifier = false;
+      if (pattern.slice(i, i + 3) === '(?:') i += 2;
+      continue;
+    }
+    if (c === ')') {
+      const g = groups.pop();
+      lastGroupComplex = g?.complex ?? true;
+      if (g?.complex && groups.length) groups[groups.length - 1]!.complex = true;
+      branchStart = false;
+      prevWasQuantifier = false;
+      continue;
+    }
+    if (c === '|') {
+      if (groups.length) {
+        groups[groups.length - 1]!.complex = true;
+      } else if (!allowLegacy) {
+        const err = finishBranch();
+        if (err) return err;
+      }
+      lastGroupComplex = false;
+      prevWasQuantifier = false;
       continue;
     }
     const braceMatch = c === '{' ? /^\{(\d+)(?:,(\d*))?\}/.exec(pattern.slice(i)) : null;
     if (c === '*' || c === '+' || c === '?' || braceMatch) {
-      if (lastGroupComplex) return false;
+      if (c === '?' && prevWasQuantifier) {
+        lastGroupComplex = false;
+        branchStart = false;
+        prevWasQuantifier = false;
+        continue;
+      }
+      if (lastGroupComplex) return 'unsafe';
       if (groups.length) groups[groups.length - 1]!.complex = true;
-      const isUnbounded = c === '*' || c === '+' || (braceMatch !== null && braceMatch[0].includes(',') && !braceMatch[2]);
-      const isLargeVariableBrace =
-        braceMatch !== null &&
-        braceMatch[1] !== undefined &&
-        braceMatch[2] !== undefined &&
-        braceMatch[2] !== '' &&
-        BigInt(braceMatch[2]) > MAX_UNANCHORED_VARIABLE_BRACE &&
-        BigInt(braceMatch[2]) > BigInt(braceMatch[1]);
-      if (isUnbounded || isLargeVariableBrace) {
-        if (!branchAnchored) return false;
-        if (++unbounded > 1) return false;
+      const isUnbounded =
+        c === '*' ||
+        c === '+' ||
+        (braceMatch !== null && braceMatch[0].includes(',') && !braceMatch[2]);
+      if (isUnbounded) {
+        if (!allowLegacy && !branchAnchored) return 'unanchored';
+        if (++unbounded > 1) return 'quantifier_budget';
+        branchUnbounded += 1;
+      } else if (!allowLegacy) {
+        let span = 1n;
+        if (c === '?') {
+          span = 2n;
+        } else if (
+          braceMatch !== null &&
+          braceMatch[1] !== undefined &&
+          braceMatch[2] !== undefined &&
+          braceMatch[2] !== ''
+        ) {
+          const lo = BigInt(braceMatch[1]);
+          const hi = BigInt(braceMatch[2]);
+          if (hi > lo) {
+            const diff = hi - lo + 1n;
+            span = diff > 4097n ? 4097n : diff;
+          }
+        }
+        if (span > 1n) {
+          branchVarCount += 1;
+          const nextProduct = branchVarProduct * span;
+          branchVarProduct = nextProduct > 4097n ? 4097n : nextProduct;
+        }
       }
       if (braceMatch) i += braceMatch[0].length - 1;
       lastGroupComplex = false;
       branchStart = false;
+      prevWasQuantifier = true;
       continue;
     }
     lastGroupComplex = false;
     branchStart = false;
+    prevWasQuantifier = false;
   }
-  return true;
+  if (!allowLegacy) {
+    const err = finishBranch();
+    if (err) return err;
+  }
+  try {
+    new RegExp(pattern, 'u');
+  } catch {
+    return 'invalid';
+  }
+  return null;
+}
+
+export function findSchemaPatternIssue(
+  schema: unknown,
+  options: SchemaPatternOptions = {},
+  depth = 0,
+  fieldPath = '',
+): SchemaPatternIssue | null {
+  if (depth > 32 || !schema || typeof schema !== 'object' || Array.isArray(schema)) return null;
+  const rec = schema as Record<string, unknown>;
+  if (typeof rec.pattern === 'string') {
+    const reason = checkSchemaPattern(rec.pattern, options);
+    if (reason) {
+      return {
+        field: fieldPath || null,
+        pattern: rec.pattern,
+        reason,
+      };
+    }
+  }
+  if (rec.properties && typeof rec.properties === 'object' && !Array.isArray(rec.properties)) {
+    for (const [k, v] of Object.entries(rec.properties as Record<string, unknown>)) {
+      if (k === '__proto__' || k === 'prototype' || k === 'constructor') continue;
+      const next = fieldPath ? `${fieldPath}.${k}` : k;
+      const issue = findSchemaPatternIssue(v, options, depth + 1, next);
+      if (issue) return issue;
+    }
+  }
+  if (rec.items && typeof rec.items === 'object' && !Array.isArray(rec.items)) {
+    const next = fieldPath ? `${fieldPath}[]` : '[]';
+    const issue = findSchemaPatternIssue(rec.items, options, depth + 1, next);
+    if (issue) return issue;
+  }
+  if (rec.additionalProperties && typeof rec.additionalProperties === 'object' && !Array.isArray(rec.additionalProperties)) {
+    const next = fieldPath ? `${fieldPath}.*` : '*';
+    const issue = findSchemaPatternIssue(rec.additionalProperties, options, depth + 1, next);
+    if (issue) return issue;
+  }
+  return null;
+}
+
+export function formatSchemaPatternIssue(issue: SchemaPatternIssue): string {
+  const label = issue.field ? `The pattern for \`${issue.field}\`` : 'This schema pattern';
+  if (issue.reason === 'unanchored') {
+    if (issue.pattern.startsWith('^')) {
+      return `${label} must start with ^ on every branch.`;
+    }
+    const example = issue.pattern.endsWith('$') ? `^${issue.pattern}` : `^${issue.pattern}$`;
+    if (example.length <= 48 && checkSchemaPattern(example) === null) {
+      return `${label} must start with ^, such as ${example}.`;
+    }
+    return `${label} must start with ^ on every branch.`;
+  }
+  if (issue.reason === 'quantifier_budget') {
+    return `${label} has too many variable repeats. Simplify or bound the repetition.`;
+  }
+  if (issue.reason === 'unsafe') {
+    return `${label} uses unsupported regex features such as nested repeats, lookarounds, or backreferences.`;
+  }
+  return `${label} is not a valid regular expression within 256 bytes.`;
 }
 
 export function matchesStaticType(value: unknown, kind: string): boolean {
@@ -107,13 +300,18 @@ function valueSatisfiesLeafConstraints(value: unknown, rec: Record<string, unkno
   return true;
 }
 
-export function validFormInputSchema(schema: unknown, depth = 0): boolean {
+export function validJsonSchemaSubset(
+  schema: unknown,
+  depth = 0,
+  requireConstrainedObjectRoot = false,
+  options: SchemaPatternOptions = {},
+): boolean {
   if (depth > 32 || !schema || typeof schema !== 'object' || Array.isArray(schema)) return false;
   const rec = schema as Record<string, unknown>;
   for (const key of Object.keys(rec)) {
     if (key === '__proto__' || key === 'prototype' || key === 'constructor' || !ALLOWED_FORM_SCHEMA_KEYS.has(key)) return false;
   }
-  if (depth === 0) {
+  if (depth === 0 && requireConstrainedObjectRoot) {
     if (rec.type !== 'object') return false;
     const hasProps = Boolean(rec.properties && typeof rec.properties === 'object' && !Array.isArray(rec.properties) && Object.keys(rec.properties as Record<string, unknown>).length > 0);
     const closed = rec.additionalProperties === false;
@@ -128,8 +326,7 @@ export function validFormInputSchema(schema: unknown, depth = 0): boolean {
   }
   if (rec.format !== undefined && !ALLOWED_SCHEMA_FORMATS.has(rec.format as string)) return false;
   if (rec.pattern !== undefined) {
-    if (typeof rec.pattern !== 'string' || !isBacktrackingSafePattern(rec.pattern)) return false;
-    try { new RegExp(rec.pattern, 'u'); } catch { return false; }
+    if (typeof rec.pattern !== 'string' || checkSchemaPattern(rec.pattern, options) !== null) return false;
   }
   for (const k of ['minLength', 'maxLength', 'minItems', 'maxItems']) {
     if (rec[k] !== undefined && (typeof rec[k] !== 'number' || !Number.isSafeInteger(rec[k]) || (rec[k] as number) < 0)) return false;
@@ -164,10 +361,18 @@ export function validFormInputSchema(schema: unknown, depth = 0): boolean {
   if (rec.properties !== undefined) {
     if (!rec.properties || typeof rec.properties !== 'object' || Array.isArray(rec.properties)) return false;
     for (const [k, v] of Object.entries(rec.properties as Record<string, unknown>)) {
-      if (k === '__proto__' || k === 'prototype' || k === 'constructor' || !validFormInputSchema(v, depth + 1)) return false;
+      if (k === '__proto__' || k === 'prototype' || k === 'constructor' || !validJsonSchemaSubset(v, depth + 1, requireConstrainedObjectRoot, options)) return false;
     }
   }
-  if (rec.items !== undefined && !validFormInputSchema(rec.items, depth + 1)) return false;
-  if (rec.additionalProperties !== undefined && typeof rec.additionalProperties !== 'boolean' && !validFormInputSchema(rec.additionalProperties, depth + 1)) return false;
+  if (rec.items !== undefined && !validJsonSchemaSubset(rec.items, depth + 1, requireConstrainedObjectRoot, options)) return false;
+  if (rec.additionalProperties !== undefined && typeof rec.additionalProperties !== 'boolean' && !validJsonSchemaSubset(rec.additionalProperties, depth + 1, requireConstrainedObjectRoot, options)) return false;
   return depth > 0 || !hasForbiddenKeysRecursive(schema, 0);
+}
+
+export function validFormInputSchema(
+  schema: unknown,
+  depth = 0,
+  options: SchemaPatternOptions = {},
+): boolean {
+  return validJsonSchemaSubset(schema, depth, true, options);
 }

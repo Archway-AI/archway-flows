@@ -15,6 +15,7 @@ pub struct ValidateOptions {
     pub allow_legacy_triggers: bool,
     pub allow_legacy_http: bool,
     pub allow_legacy_wave4: bool,
+    pub allow_legacy_patterns: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -313,7 +314,14 @@ fn preflight(raw: &Value, options: ValidateOptions, report: &mut ValidationRepor
                 );
             }
             if !options.allow_legacy_wave4 {
-                wave4::check_node(node, &base, id, profile, report);
+                wave4::check_node(
+                    node,
+                    &base,
+                    id,
+                    profile,
+                    options.allow_legacy_patterns,
+                    report,
+                );
             }
             match node["type"].as_str() {
                 Some("query" | "refresh_entity")
@@ -335,6 +343,7 @@ fn preflight(raw: &Value, options: ValidateOptions, report: &mut ValidationRepor
                     &base,
                     id,
                     &approvals_in_scope(&approvals, &scopes, id),
+                    options,
                     report,
                 ),
                 Some("hold_until") => {
@@ -690,6 +699,7 @@ fn check_agent_loop(
     base: &str,
     id: Option<&str>,
     approvals: &ApprovalNodes,
+    options: ValidateOptions,
     report: &mut ValidationReport,
 ) {
     let mut reject = |field: &str, message: &str| {
@@ -809,14 +819,15 @@ fn check_agent_loop(
         }
         Some(_) => reject("mutationPolicy", "Expected read_only or warrant_required."),
     }
-    if node
-        .get("outputSchema")
-        .is_some_and(|schema| !valid_form_input_schema(schema, 0))
+    if let Some(schema) = node.get("outputSchema")
+        && !valid_form_input_schema(schema, 0, options.allow_legacy_patterns)
     {
-        reject(
-            "outputSchema",
-            "Expected an object schema in the safe Connect JSON Schema subset.",
-        );
+        let message = find_schema_pattern_issue(schema, 0, "", options.allow_legacy_patterns)
+            .map(|issue| format_schema_pattern_issue(&issue))
+            .unwrap_or_else(|| {
+                "Expected an object schema in the safe Connect JSON Schema subset.".to_string()
+            });
+        reject("outputSchema", &message);
     }
     match node.get("stopCondition") {
         None => {}
@@ -1007,9 +1018,33 @@ pub fn is_forbidden_poll_header(name: &str) -> bool {
         || lower.starts_with("cf-")
 }
 
-fn safe_schema_pattern(pattern: &str) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SchemaPatternReason {
+    Unanchored,
+    QuantifierBudget,
+    Unsafe,
+    Invalid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SchemaPatternIssue {
+    pub(crate) field: Option<String>,
+    pub(crate) pattern: String,
+    pub(crate) reason: SchemaPatternReason,
+}
+
+fn dec_gt(lhs: &str, rhs: &str) -> bool {
+    let l = lhs.trim_start_matches('0');
+    let r = rhs.trim_start_matches('0');
+    l.len() > r.len() || (l.len() == r.len() && l > r)
+}
+
+fn check_schema_pattern(
+    pattern: &str,
+    allow_legacy_patterns: bool,
+) -> Result<(), SchemaPatternReason> {
     if pattern.is_empty() || pattern.len() > 256 {
-        return false;
+        return Err(SchemaPatternReason::Invalid);
     }
     let bytes = pattern.as_bytes();
     let mut in_class = false;
@@ -1017,35 +1052,94 @@ fn safe_schema_pattern(pattern: &str) -> bool {
     let mut unbounded = 0usize;
     let mut branch_start = true;
     let mut branch_anchored = false;
+    let mut branch_unbounded = 0usize;
+    let mut branch_var_count = 0usize;
+    let mut branch_var_product = 1u64;
+    let mut total_branch_work = 0u64;
     let mut groups: Vec<bool> = Vec::new();
     let mut last_group_complex = false;
+    let mut prev_was_quantifier = false;
+    let finish_branch = |anchored: &mut bool,
+                         start: &mut bool,
+                         b_unbounded: &mut usize,
+                         b_var_count: &mut usize,
+                         b_var_product: &mut u64,
+                         total_work: &mut u64|
+     -> Result<(), SchemaPatternReason> {
+        let work = if *b_unbounded > 0 {
+            if !*anchored {
+                return Err(SchemaPatternReason::Unanchored);
+            }
+            if *b_var_product > 64 {
+                return Err(SchemaPatternReason::QuantifierBudget);
+            }
+            b_var_product.saturating_mul(64)
+        } else if *b_var_count > 0 {
+            if *b_var_product > 4096 {
+                return Err(SchemaPatternReason::QuantifierBudget);
+            }
+            if !*anchored {
+                if *b_var_product > 64 {
+                    return Err(if *b_var_count == 1 {
+                        SchemaPatternReason::Unanchored
+                    } else {
+                        SchemaPatternReason::QuantifierBudget
+                    });
+                }
+                b_var_product.saturating_mul(64)
+            } else if *b_var_count == 1 {
+                *b_var_product
+            } else {
+                if *b_var_product > 1024 {
+                    return Err(SchemaPatternReason::QuantifierBudget);
+                }
+                b_var_product.saturating_mul(4)
+            }
+        } else {
+            1
+        };
+        *total_work = total_work.saturating_add(work);
+        if *total_work > 4096 {
+            return Err(SchemaPatternReason::QuantifierBudget);
+        }
+        *start = true;
+        *anchored = false;
+        *b_unbounded = 0;
+        *b_var_count = 0;
+        *b_var_product = 1;
+        Ok(())
+    };
     let mut i = 0usize;
     while i < bytes.len() {
         let c = bytes[i];
         if escaped {
             if (b'1'..=b'9').contains(&c) {
-                return false;
+                return Err(SchemaPatternReason::Unsafe);
             }
             escaped = false;
             last_group_complex = false;
             branch_start = false;
+            prev_was_quantifier = false;
             i += 1;
             continue;
         }
         if c == b'\\' {
             escaped = true;
             branch_start = false;
+            prev_was_quantifier = false;
             i += 1;
             continue;
         }
         if c == b'[' {
             in_class = true;
             branch_start = false;
+            prev_was_quantifier = false;
             i += 1;
             continue;
         }
         if c == b']' && in_class {
             in_class = false;
+            prev_was_quantifier = false;
             i += 1;
             continue;
         }
@@ -1057,17 +1151,18 @@ fn safe_schema_pattern(pattern: &str) -> bool {
             branch_anchored = true;
             branch_start = false;
             last_group_complex = false;
+            prev_was_quantifier = false;
             i += 1;
             continue;
         }
         if c == b'(' {
             if bytes.get(i + 1) == Some(&b'?') {
                 if matches!(bytes.get(i + 2), Some(b'=' | b'!')) {
-                    return false;
+                    return Err(SchemaPatternReason::Unsafe);
                 }
                 if bytes.get(i + 2) == Some(&b'<') && matches!(bytes.get(i + 3), Some(b'=' | b'!'))
                 {
-                    return false;
+                    return Err(SchemaPatternReason::Unsafe);
                 }
                 if bytes.get(i + 2) == Some(&b':') {
                     i += 2;
@@ -1076,6 +1171,7 @@ fn safe_schema_pattern(pattern: &str) -> bool {
             groups.push(false);
             last_group_complex = false;
             branch_start = false;
+            prev_was_quantifier = false;
             i += 1;
             continue;
         }
@@ -1086,17 +1182,25 @@ fn safe_schema_pattern(pattern: &str) -> bool {
                 *parent = true;
             }
             branch_start = false;
+            prev_was_quantifier = false;
             i += 1;
             continue;
         }
         if c == b'|' {
             if let Some(parent) = groups.last_mut() {
                 *parent = true;
-            } else {
-                branch_start = true;
-                branch_anchored = false;
+            } else if !allow_legacy_patterns {
+                finish_branch(
+                    &mut branch_anchored,
+                    &mut branch_start,
+                    &mut branch_unbounded,
+                    &mut branch_var_count,
+                    &mut branch_var_product,
+                    &mut total_branch_work,
+                )?;
             }
             last_group_complex = false;
+            prev_was_quantifier = false;
             i += 1;
             continue;
         }
@@ -1108,22 +1212,26 @@ fn safe_schema_pattern(pattern: &str) -> bool {
                         && a.bytes().all(|d| d.is_ascii_digit())
                         && b.bytes().all(|d| d.is_ascii_digit())
                     {
-                        let dec_gt = |lhs: &str, rhs: &str| {
-                            let l = lhs.trim_start_matches('0');
-                            let r = rhs.trim_start_matches('0');
-                            l.len() > r.len() || (l.len() == r.len() && l > r)
-                        };
-                        let heavy = if b.is_empty() {
-                            true
+                        if b.is_empty() {
+                            Some((rel, true, 1u64))
                         } else {
-                            dec_gt(b, "64") && dec_gt(b, a)
-                        };
-                        Some((rel, heavy))
+                            let span = if dec_gt(b, a) {
+                                match (a.parse::<u64>(), b.parse::<u64>()) {
+                                    (Ok(lo), Ok(hi)) => {
+                                        hi.saturating_sub(lo).saturating_add(1).min(4097)
+                                    }
+                                    _ => 4097,
+                                }
+                            } else {
+                                1
+                            };
+                            Some((rel, false, span))
+                        }
                     } else {
                         None
                     }
                 } else if !inner.is_empty() && inner.bytes().all(|d| d.is_ascii_digit()) {
-                    Some((rel, false))
+                    Some((rel, false, 1u64))
                 } else {
                     None
                 }
@@ -1132,34 +1240,168 @@ fn safe_schema_pattern(pattern: &str) -> bool {
             None
         };
         if matches!(c, b'*' | b'+' | b'?') || brace_quantifier.is_some() {
+            if c == b'?' && prev_was_quantifier {
+                last_group_complex = false;
+                branch_start = false;
+                prev_was_quantifier = false;
+                i += 1;
+                continue;
+            }
             if last_group_complex {
-                return false;
+                return Err(SchemaPatternReason::Unsafe);
             }
             if let Some(parent) = groups.last_mut() {
                 *parent = true;
             }
-            if matches!(c, b'*' | b'+') || brace_quantifier.is_some_and(|(_, heavy)| heavy) {
-                if !branch_anchored {
-                    return false;
+            let is_unbounded =
+                matches!(c, b'*' | b'+') || brace_quantifier.is_some_and(|(_, unb, _)| unb);
+            if is_unbounded {
+                if !allow_legacy_patterns && !branch_anchored {
+                    return Err(SchemaPatternReason::Unanchored);
                 }
                 unbounded += 1;
                 if unbounded > 1 {
-                    return false;
+                    return Err(SchemaPatternReason::QuantifierBudget);
+                }
+                branch_unbounded += 1;
+            } else if !allow_legacy_patterns {
+                let span = if c == b'?' {
+                    2
+                } else {
+                    brace_quantifier.map_or(1, |(_, _, s)| s)
+                };
+                if span > 1 {
+                    branch_var_count += 1;
+                    branch_var_product = branch_var_product.saturating_mul(span).min(4097);
                 }
             }
-            if let Some((rel, _)) = brace_quantifier {
+            if let Some((rel, _, _)) = brace_quantifier {
                 i += rel;
             }
             last_group_complex = false;
             branch_start = false;
+            prev_was_quantifier = true;
             i += 1;
             continue;
         }
         last_group_complex = false;
         branch_start = false;
+        prev_was_quantifier = false;
         i += 1;
     }
-    true
+    if !allow_legacy_patterns {
+        finish_branch(
+            &mut branch_anchored,
+            &mut branch_start,
+            &mut branch_unbounded,
+            &mut branch_var_count,
+            &mut branch_var_product,
+            &mut total_branch_work,
+        )?;
+    }
+    Ok(())
+}
+
+fn safe_schema_pattern(pattern: &str, allow_legacy_patterns: bool) -> bool {
+    check_schema_pattern(pattern, allow_legacy_patterns).is_ok()
+}
+
+pub(crate) fn find_schema_pattern_issue(
+    schema: &Value,
+    depth: usize,
+    field_path: &str,
+    allow_legacy_patterns: bool,
+) -> Option<SchemaPatternIssue> {
+    if depth > 32 {
+        return None;
+    }
+    let map = schema.as_object()?;
+    if let Some(pat) = map.get("pattern").and_then(Value::as_str)
+        && let Err(reason) = check_schema_pattern(pat, allow_legacy_patterns)
+    {
+        return Some(SchemaPatternIssue {
+            field: (!field_path.is_empty()).then(|| field_path.to_string()),
+            pattern: pat.to_string(),
+            reason,
+        });
+    }
+    if let Some(props) = map.get("properties").and_then(Value::as_object) {
+        for (k, v) in props {
+            if matches!(k.as_str(), "__proto__" | "prototype" | "constructor") {
+                continue;
+            }
+            let next = if field_path.is_empty() {
+                k.clone()
+            } else {
+                format!("{field_path}.{k}")
+            };
+            if let Some(issue) =
+                find_schema_pattern_issue(v, depth + 1, &next, allow_legacy_patterns)
+            {
+                return Some(issue);
+            }
+        }
+    }
+    if let Some(items) = map.get("items") {
+        let next = if field_path.is_empty() {
+            "[]".to_string()
+        } else {
+            format!("{field_path}[]")
+        };
+        if let Some(issue) =
+            find_schema_pattern_issue(items, depth + 1, &next, allow_legacy_patterns)
+        {
+            return Some(issue);
+        }
+    }
+    if let Some(ap) = map.get("additionalProperties").filter(|v| v.is_object()) {
+        let next = if field_path.is_empty() {
+            "*".to_string()
+        } else {
+            format!("{field_path}.*")
+        };
+        if let Some(issue) = find_schema_pattern_issue(ap, depth + 1, &next, allow_legacy_patterns)
+        {
+            return Some(issue);
+        }
+    }
+    None
+}
+
+pub(crate) fn format_schema_pattern_issue(issue: &SchemaPatternIssue) -> String {
+    let label = match issue.field.as_deref() {
+        Some(field) if !field.is_empty() => format!("The pattern for `{field}`"),
+        _ => "This schema pattern".to_string(),
+    };
+    match issue.reason {
+        SchemaPatternReason::Unanchored => {
+            if issue.pattern.starts_with('^') {
+                format!("{label} must start with ^ on every branch.")
+            } else {
+                let example = if issue.pattern.ends_with('$') {
+                    format!("^{}", issue.pattern)
+                } else {
+                    format!("^{}$", issue.pattern)
+                };
+                if example.len() <= 48 && check_schema_pattern(&example, false).is_ok() {
+                    format!("{label} must start with ^, such as {example}.")
+                } else {
+                    format!("{label} must start with ^ on every branch.")
+                }
+            }
+        }
+        SchemaPatternReason::QuantifierBudget => {
+            format!("{label} has too many variable repeats. Simplify or bound the repetition.")
+        }
+        SchemaPatternReason::Unsafe => {
+            format!(
+                "{label} uses unsupported regex features such as nested repeats, lookarounds, or backreferences."
+            )
+        }
+        SchemaPatternReason::Invalid => {
+            format!("{label} is not a valid regular expression within 256 bytes.")
+        }
+    }
 }
 
 fn value_matches_schema_type(value: &Value, kind: &Value) -> bool {
@@ -1225,7 +1467,16 @@ fn value_satisfies_leaf_constraints(value: &Value, map: &serde_json::Map<String,
     true
 }
 
-fn valid_form_input_schema(schema: &Value, depth: usize) -> bool {
+fn valid_form_input_schema(schema: &Value, depth: usize, allow_legacy_patterns: bool) -> bool {
+    valid_json_schema_subset(schema, depth, true, allow_legacy_patterns)
+}
+
+fn valid_json_schema_subset(
+    schema: &Value,
+    depth: usize,
+    require_constrained_object_root: bool,
+    allow_legacy_patterns: bool,
+) -> bool {
     if depth > 32 {
         return false;
     }
@@ -1260,7 +1511,7 @@ fn valid_form_input_schema(schema: &Value, depth: usize) -> bool {
     }) {
         return false;
     }
-    if depth == 0 {
+    if depth == 0 && require_constrained_object_root {
         if map.get("type").and_then(Value::as_str) != Some("object") {
             return false;
         }
@@ -1317,7 +1568,9 @@ fn valid_form_input_schema(schema: &Value, depth: usize) -> bool {
         return false;
     }
     if let Some(pat) = map.get("pattern")
-        && pat.as_str().is_none_or(|p| !safe_schema_pattern(p))
+        && pat
+            .as_str()
+            .is_none_or(|p| !safe_schema_pattern(p, allow_legacy_patterns))
     {
         return false;
     }
@@ -1408,19 +1661,34 @@ fn valid_form_input_schema(schema: &Value, depth: usize) -> bool {
         };
         if pmap.iter().any(|(k, v)| {
             matches!(k.as_str(), "__proto__" | "prototype" | "constructor")
-                || !valid_form_input_schema(v, depth + 1)
+                || !valid_json_schema_subset(
+                    v,
+                    depth + 1,
+                    require_constrained_object_root,
+                    allow_legacy_patterns,
+                )
         }) {
             return false;
         }
     }
     if let Some(items) = map.get("items")
-        && !valid_form_input_schema(items, depth + 1)
+        && !valid_json_schema_subset(
+            items,
+            depth + 1,
+            require_constrained_object_root,
+            allow_legacy_patterns,
+        )
     {
         return false;
     }
     if let Some(ap) = map.get("additionalProperties")
         && !ap.is_boolean()
-        && !valid_form_input_schema(ap, depth + 1)
+        && !valid_json_schema_subset(
+            ap,
+            depth + 1,
+            require_constrained_object_root,
+            allow_legacy_patterns,
+        )
     {
         return false;
     }
@@ -2262,14 +2530,16 @@ fn check_trigger_config(
                 );
             }
             if let Some(schema) = trigger.extra.get("inputSchema")
-                && !valid_form_input_schema(schema, 0)
+                && !valid_form_input_schema(schema, 0, options.allow_legacy_patterns)
             {
-                report.error(
-                    "INVALID_FORM_TRIGGER",
-                    "trigger.inputSchema",
-                    id,
-                    "Form inputSchema must be a valid constrained JSON object schema.",
-                );
+                let message =
+                    find_schema_pattern_issue(schema, 0, "", options.allow_legacy_patterns)
+                        .map(|issue| format_schema_pattern_issue(&issue))
+                        .unwrap_or_else(|| {
+                            "Form inputSchema must be a valid constrained JSON object schema."
+                                .to_string()
+                        });
+                report.error("INVALID_FORM_TRIGGER", "trigger.inputSchema", id, &message);
             }
         }
         TriggerType::Chat => {
@@ -2376,6 +2646,43 @@ fn check_trigger_config(
                         "eventTypes must be a non-empty array of at most 50 event types.",
                     ),
                 }
+            }
+        }
+        TriggerType::McpTool if !options.allow_legacy_patterns => {
+            if let Some(schema) = trigger.extra.get("inputSchema") {
+                let is_object_root = schema
+                    .as_object()
+                    .and_then(|m| m.get("type"))
+                    .and_then(Value::as_str)
+                    == Some("object");
+                if !is_object_root || !valid_json_schema_subset(schema, 0, false, false) {
+                    let message = find_schema_pattern_issue(schema, 0, "", false)
+                        .map(|issue| format_schema_pattern_issue(&issue))
+                        .unwrap_or_else(|| {
+                            "MCP tool inputSchema must be a valid JSON object schema.".to_string()
+                        });
+                    report.error(
+                        "INVALID_MCP_TOOL_TRIGGER",
+                        "trigger.inputSchema",
+                        id,
+                        &message,
+                    );
+                }
+            }
+            if let Some(schema) = trigger.extra.get("outputSchema")
+                && !valid_json_schema_subset(schema, 0, false, false)
+            {
+                let message = find_schema_pattern_issue(schema, 0, "", false)
+                    .map(|issue| format_schema_pattern_issue(&issue))
+                    .unwrap_or_else(|| {
+                        "MCP tool outputSchema must be a valid JSON Schema.".to_string()
+                    });
+                report.error(
+                    "INVALID_MCP_TOOL_TRIGGER",
+                    "trigger.outputSchema",
+                    id,
+                    &message,
+                );
             }
         }
         _ => {}
@@ -2837,20 +3144,37 @@ fn node_config(
             timeout,
             output_schema,
             ..
-        } if allowed_tools.is_empty()
-            || allowed_tools.iter().any(|s| s.trim().is_empty())
-            || *max_steps == 0
-            || ![timeout_ms, timeout_sec, timeout]
-                .iter()
-                .any(|t| t.is_some_and(|n| n > 0))
-            || output_schema.is_empty() =>
-        {
-            report.error(
-                "INVALID_AGENT",
-                path,
-                id,
-                "Agent requires tools, positive step and time limits and an output schema.",
-            );
+        } => {
+            if allowed_tools.is_empty()
+                || allowed_tools.iter().any(|s| s.trim().is_empty())
+                || *max_steps == 0
+                || ![timeout_ms, timeout_sec, timeout]
+                    .iter()
+                    .any(|t| t.is_some_and(|n| n > 0))
+                || output_schema.is_empty()
+            {
+                report.error(
+                    "INVALID_AGENT",
+                    path,
+                    id,
+                    "Agent requires tools, positive step and time limits and an output schema.",
+                );
+            } else if !options.allow_legacy_patterns {
+                let schema = Value::Object(output_schema.clone());
+                if !valid_json_schema_subset(&schema, 0, false, false) {
+                    let message = find_schema_pattern_issue(&schema, 0, "", false)
+                        .map(|issue| format_schema_pattern_issue(&issue))
+                        .unwrap_or_else(|| {
+                            "Agent outputSchema must be a valid JSON Schema.".to_string()
+                        });
+                    report.error(
+                        "INVALID_AGENT",
+                        &format!("{path}.outputSchema"),
+                        id,
+                        &message,
+                    );
+                }
+            }
         }
         NodeKind::Cli {
             runner_queue, risk, ..

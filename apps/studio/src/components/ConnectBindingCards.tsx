@@ -44,15 +44,11 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
   const [editor, setEditor] = useState(initialEditor ?? null);
   const [editorErrors, setEditorErrors] = useState<Record<string, string>>(initialEditor?.errors ?? {});
   const [saving, setSaving] = useState(false);
-  const [savingSlug, setSavingSlug] = useState<string | null>(null);
   const [testing, setTesting] = useState<ReadonlySet<string>>(() => new Set());
   const [toggling, setToggling] = useState<ReadonlySet<string>>(() => new Set());
-  const [deleting, setDeleting] = useState<ReadonlySet<string>>(() => new Set());
+  const [deleting, setDeleting] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const editorSessionRef = useRef(0);
-  const busySlugsRef = useRef<Set<string>>(new Set());
-  const isCardBusy = (slug: string): boolean =>
-    testing.has(slug) || toggling.has(slug) || deleting.has(slug) || savingSlug === slug;
   const closeEditor = useCallback(() => {
     editorSessionRef.current += 1;
     setEditor(null);
@@ -102,25 +98,10 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
     const session = editorSessionRef.current;
     const mode = editor.mode;
     const slug = editor.draft.profileSlug.trim();
-    const lockSlug = mode === 'edit' && slug ? slug : null;
-    if (lockSlug && (isCardBusy(lockSlug) || busySlugsRef.current.has(lockSlug))) return;
-    if (lockSlug) {
-      busySlugsRef.current.add(lockSlug);
-      setSavingSlug(lockSlug);
-      setConfirmDelete(current => (current === lockSlug ? null : current));
-    }
     setSaving(true);
-    let outcome: Awaited<ReturnType<typeof saveBindingFlow>>;
-    try {
-      const existing = bindings.find(b => b.profileSlug === editor.draft.profileSlug);
-      outcome = await saveBindingFlow(api, editor.draft, existing?.enabled ?? true, mode === 'add' ? bindings : undefined);
-    } finally {
-      setSaving(false);
-      if (lockSlug) {
-        busySlugsRef.current.delete(lockSlug);
-        setSavingSlug(current => (current === lockSlug ? null : current));
-      }
-    }
+    const existing = bindings.find(b => b.profileSlug === editor.draft.profileSlug);
+    const outcome = await saveBindingFlow(api, editor.draft, existing?.enabled ?? true, mode === 'add' ? bindings : undefined);
+    setSaving(false);
     if (outcome.ok) {
       setBindings(current => upsertBinding(current, outcome.binding));
       clearCardError(outcome.binding.profileSlug);
@@ -145,10 +126,8 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
   };
 
   const toggle = async (binding: ConnectBinding): Promise<void> => {
-    if (isCardBusy(binding.profileSlug) || busySlugsRef.current.has(binding.profileSlug)) return;
+    if (toggling.has(binding.profileSlug) || deleting === binding.profileSlug) return;
     const next = !binding.enabled;
-    busySlugsRef.current.add(binding.profileSlug);
-    setConfirmDelete(current => (current === binding.profileSlug ? null : current));
     setToggling(current => new Set([...current, binding.profileSlug]));
     setBindings(current => setBindingEnabled(current, binding.profileSlug, next));
     try {
@@ -164,7 +143,6 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
         }
       }
     } finally {
-      busySlugsRef.current.delete(binding.profileSlug);
       setToggling(current => {
         const updated = new Set(current);
         updated.delete(binding.profileSlug);
@@ -174,15 +152,12 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
   };
 
   const runTest = async (binding: ConnectBinding): Promise<void> => {
-    if (isCardBusy(binding.profileSlug) || busySlugsRef.current.has(binding.profileSlug)) return;
-    busySlugsRef.current.add(binding.profileSlug);
-    setConfirmDelete(current => (current === binding.profileSlug ? null : current));
+    if (testing.has(binding.profileSlug)) return;
     setTesting(current => new Set([...current, binding.profileSlug]));
     try {
       const result = await testBindingFlow(api, binding.profileSlug);
       setBindings(current => current.map(b => (b.profileSlug === binding.profileSlug ? applyTestResult(b, result, new Date().toISOString()) : b)));
     } finally {
-      busySlugsRef.current.delete(binding.profileSlug);
       setTesting(current => {
         const updated = new Set(current);
         updated.delete(binding.profileSlug);
@@ -192,13 +167,12 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
   };
 
   const remove = async (profileSlug: string): Promise<void> => {
-    if (isCardBusy(profileSlug) || busySlugsRef.current.has(profileSlug)) return;
-    busySlugsRef.current.add(profileSlug);
-    setDeleting(current => new Set([...current, profileSlug]));
+    if (deleting === profileSlug) return;
+    setDeleting(profileSlug);
     try {
       await api.deleteBinding(profileSlug);
       setBindings(current => removeBinding(current, profileSlug));
-      setConfirmDelete(current => (current === profileSlug ? null : current));
+      setConfirmDelete(null);
       clearCardError(profileSlug);
     } catch (caught) {
       setCardError(profileSlug, caught instanceof Wave5bApiError ? caught.message : 'Could not delete the binding.');
@@ -206,12 +180,7 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
         void reloadBindings();
       }
     } finally {
-      busySlugsRef.current.delete(profileSlug);
-      setDeleting(current => {
-        const updated = new Set(current);
-        updated.delete(profileSlug);
-        return updated;
-      });
+      setDeleting(current => (current === profileSlug ? null : current));
     }
   };
 
@@ -246,7 +215,6 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
       <ul className="w5b-binding-list">
         {bindings.map(binding => {
           const tested = formatTested(binding.lastTestedAt);
-          const busy = isCardBusy(binding.profileSlug);
           return (
             <li key={binding.profileSlug} className="w5b-binding" data-enabled={binding.enabled}>
               <div className="w5b-row-between">
@@ -279,26 +247,26 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
                 </p>
               )}
               <div className="w5b-actions">
-                <button type="button" className="w5b-button" disabled={busy} onClick={() => void runTest(binding)}>
+                <button type="button" className="w5b-button" disabled={testing.has(binding.profileSlug) || deleting === binding.profileSlug} onClick={() => void runTest(binding)}>
                   {testing.has(binding.profileSlug) ? 'Testing' : 'Test connection'}
                 </button>
-                <button type="button" className="w5b-button" aria-disabled={busy || undefined} onClick={() => void toggle(binding)} aria-pressed={binding.enabled}>
+                <button type="button" className="w5b-button" aria-disabled={toggling.has(binding.profileSlug) || deleting === binding.profileSlug || undefined} onClick={() => void toggle(binding)} aria-pressed={binding.enabled}>
                   {binding.enabled ? 'Disable' : 'Enable'}
                 </button>
-                <button type="button" className="w5b-button" disabled={busy} onClick={() => { if (busy || busySlugsRef.current.has(binding.profileSlug)) return; setEditor({ mode: 'edit', draft: draftFromBinding(binding) }); setEditorErrors({}); }}>
+                <button type="button" className="w5b-button" disabled={deleting === binding.profileSlug} onClick={() => { setEditor({ mode: 'edit', draft: draftFromBinding(binding) }); setEditorErrors({}); }}>
                   Edit
                 </button>
                 {confirmDelete === binding.profileSlug ? (
                   <>
-                    <button type="button" className="w5b-button w5b-button-danger" disabled={busy} onClick={() => void remove(binding.profileSlug)}>
-                      {deleting.has(binding.profileSlug) ? 'Deleting…' : 'Confirm delete'}
+                    <button type="button" className="w5b-button w5b-button-danger" disabled={deleting === binding.profileSlug} onClick={() => void remove(binding.profileSlug)}>
+                      {deleting === binding.profileSlug ? 'Deleting…' : 'Confirm delete'}
                     </button>
-                    <button type="button" className="w5b-button" disabled={busy} onClick={() => setConfirmDelete(current => (current === binding.profileSlug ? null : current))}>
+                    <button type="button" className="w5b-button" disabled={deleting === binding.profileSlug} onClick={() => setConfirmDelete(null)}>
                       Cancel
                     </button>
                   </>
                 ) : (
-                  <button type="button" className="w5b-button w5b-button-danger" disabled={busy} onClick={() => { if (busy || busySlugsRef.current.has(binding.profileSlug)) return; setConfirmDelete(binding.profileSlug); }}>
+                  <button type="button" className="w5b-button w5b-button-danger" disabled={deleting === binding.profileSlug} onClick={() => setConfirmDelete(binding.profileSlug)}>
                     Delete
                   </button>
                 )}

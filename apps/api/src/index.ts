@@ -6,7 +6,7 @@ import { lookupSubscriptionByTokenHash, withOrgTx } from '@archwayai/flows-db';
 import {
   DEFAULT_CHAT_MAX_MESSAGE_BYTES,
   PureTsFlowValidator, canonicalDigest, canonicalizeJson, sha256Hex, evaluateFilter,
-  exportFlowsConfig, importN8nWorkflow, planApply, scanRawSecrets, simulateFlowDryRun, simulateSingleStep, SECRET_REF_RE, validateFlowDefinition,
+  exportFlowsConfig, findSchemaPatternIssue, formatSchemaPatternIssue, importN8nWorkflow, planApply, scanRawSecrets, simulateFlowDryRun, simulateSingleStep, SECRET_REF_RE, validateFlowDefinition,
   WEBHOOK_PROVIDERS, getWebhookProvider,
 } from '@archwayai/flows-config';
 import type { FlowDefinition, FlowValidatorPort, FlowsConfigResources, ToolSchemaPinDescriptor } from '@archwayai/flows-config';
@@ -2914,6 +2914,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     | {
         readonly ok: true;
         readonly validator: FlowValidatorPort;
+        readonly legacyPatternsValidator: FlowValidatorPort;
         readonly capturedGenerations: ReadonlyMap<string, CapturedDiscoveryGen>;
       }
     | { readonly ok: false; readonly errorResponse: Response };
@@ -2921,6 +2922,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const legacy = new PureTsFlowValidator({
       strict: true,
       legacyHttpCompat: true,
+      allowLegacyPatterns: true,
       toolSchemas: DEFAULT_KNOWN_TOOL_SCHEMAS,
     });
     return deps.validator ? composeValidators(deps.validator, legacy) : legacy;
@@ -2929,15 +2931,21 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     orgId: string,
     definitions: readonly unknown[],
     externalSubflows?: Readonly<Record<string, ObjectValue>>,
-    options?: { readonly forceStrict?: boolean; readonly allowDraftConnectFallback?: boolean },
+    options?: {
+      readonly forceStrict?: boolean;
+      readonly allowDraftConnectFallback?: boolean;
+      readonly allowLegacyPatterns?: boolean;
+    },
   ): Promise<ResolvedValidatorResult> => {
     const requiresV2 = definitions.some(
       def => object(def) && definitionRequiresV2Bridge(def, externalSubflows),
     );
     if (!strictHttpActivation && !options?.forceStrict && !requiresV2) {
+      const legacy = makeLegacyMainValidator();
       return {
         ok: true,
-        validator: makeLegacyMainValidator(),
+        validator: legacy,
+        legacyPatternsValidator: legacy,
         capturedGenerations: new Map(),
       };
     }
@@ -2946,19 +2954,26 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     for (const def of definitions) collectToolProfiles(def, profiles, state);
     const hasSubflowRefs = externalSubflows !== undefined && definitions.some(def => hasExternalSubflowRef(def));
     if (profiles.size === 0 && !state.missingValidProfile) {
-      if (hasSubflowRefs) {
-        const subflowValidator = new PureTsFlowValidator({
+      const makeNoProfileValidator = (allowLegacyPatterns: boolean): FlowValidatorPort => {
+        if (!hasSubflowRefs && !allowLegacyPatterns) return validator;
+        const next = new PureTsFlowValidator({
           strict: true,
+          ...(allowLegacyPatterns ? { allowLegacyPatterns: true } : {}),
           toolSchemas: DEFAULT_KNOWN_TOOL_SCHEMAS,
-          externalSubflows,
+          ...(hasSubflowRefs ? { externalSubflows } : {}),
         });
-        return {
-          ok: true,
-          validator: deps.validator ? composeValidators(deps.validator, subflowValidator) : subflowValidator,
-          capturedGenerations: new Map(),
-        };
-      }
-      return { ok: true, validator, capturedGenerations: new Map() };
+        return deps.validator ? composeValidators(deps.validator, next) : next;
+      };
+      const resolvedValidator = makeNoProfileValidator(options?.allowLegacyPatterns === true);
+      const resolvedLegacyPatterns = options?.allowLegacyPatterns === true
+        ? resolvedValidator
+        : makeNoProfileValidator(true);
+      return {
+        ok: true,
+        validator: resolvedValidator,
+        legacyPatternsValidator: resolvedLegacyPatterns,
+        capturedGenerations: new Map(),
+      };
     }
     if (profiles.size > 0 && !deps.workflowStarter.listConnectTools && !options?.allowDraftConnectFallback) {
       return {
@@ -3002,23 +3017,32 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         }
       }
     }
-    const profileValidator = (requireLiveReadOnlyVerification: boolean) => new PureTsFlowValidator({
-      strict: true,
-      toolSchemas: DEFAULT_KNOWN_TOOL_SCHEMAS,
-      toolSchemasByProfile,
-      incompleteDiscoveryProfiles,
-      requireLiveReadOnlyVerification,
-      ...(externalSubflows !== undefined ? { externalSubflows } : {}),
-    });
-    const liveValidator = profileValidator(true);
-    const staticDraftValidator = staticDraftProfiles.size > 0 ? profileValidator(false) : liveValidator;
-    const routedValidator: FlowValidatorPort = {
-      validateFlow: definition =>
-        (staticDraftProfiles.has(extractConnectProfileSlug(definition) ?? '') ? staticDraftValidator : liveValidator).validateFlow(definition),
+    const buildRoutedValidator = (allowLegacyPatterns: boolean): FlowValidatorPort => {
+      const profileValidator = (requireLiveReadOnlyVerification: boolean) => new PureTsFlowValidator({
+        strict: true,
+        ...(allowLegacyPatterns ? { allowLegacyPatterns: true } : {}),
+        toolSchemas: DEFAULT_KNOWN_TOOL_SCHEMAS,
+        toolSchemasByProfile,
+        incompleteDiscoveryProfiles,
+        requireLiveReadOnlyVerification,
+        ...(externalSubflows !== undefined ? { externalSubflows } : {}),
+      });
+      const liveValidator = profileValidator(true);
+      const staticDraftValidator = staticDraftProfiles.size > 0 ? profileValidator(false) : liveValidator;
+      const routedValidator: FlowValidatorPort = {
+        validateFlow: definition =>
+          (staticDraftProfiles.has(extractConnectProfileSlug(definition) ?? '') ? staticDraftValidator : liveValidator).validateFlow(definition),
+      };
+      return deps.validator ? composeValidators(deps.validator, routedValidator) : routedValidator;
     };
+    const resolvedValidator = buildRoutedValidator(options?.allowLegacyPatterns === true);
+    const resolvedLegacyPatterns = options?.allowLegacyPatterns === true
+      ? resolvedValidator
+      : buildRoutedValidator(true);
     return {
       ok: true,
-      validator: deps.validator ? composeValidators(deps.validator, routedValidator) : routedValidator,
+      validator: resolvedValidator,
+      legacyPatternsValidator: resolvedLegacyPatterns,
       capturedGenerations,
     };
   };
@@ -8005,12 +8029,11 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         const found = row.rows[0];
         if (!found) return null;
         const hasStrictMarker = await hasStrictHttpV1Marker(client, found.id);
-        const mayBeLegacyRollback =
+        const isOlderRequestedVersion =
           versionId !== null &&
           found.active_version_num !== null &&
-          Number(found.version_num) < Number(found.active_version_num) &&
-          !hasStrictMarker;
-        const wasPreviouslyActivated = mayBeLegacyRollback
+          Number(found.version_num) < Number(found.active_version_num);
+        const wasPreviouslyActivated = isOlderRequestedVersion
           ? await wasVersionPreviouslyActivated(client, found.flow_id, found.id)
           : false;
         return { ...found, hasStrictMarker, wasPreviouslyActivated };
@@ -8041,20 +8064,29 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       }
       const candidateRequiresV2 =
         candidate !== null && definitionRequiresV2Bridge(candidate.definition_json, pubSubflows);
-      const isLegacyRollback =
+      const isRollback =
         requestedVersion !== null &&
         candidate !== null &&
         candidate.wasPreviouslyActivated &&
         candidate.active_version_num !== null &&
-        candidate.version_num < candidate.active_version_num &&
+        Number(candidate.version_num) < Number(candidate.active_version_num);
+      const isLegacyRollback =
+        isRollback &&
+        candidate !== null &&
         !candidate.hasStrictMarker &&
         !candidateRequiresV2;
       const resolvedPub =
         candidate && !isLegacyRollback
-          ? await resolveValidatorForDefinitions(identity.orgId, [candidate.definition_json, ...Object.values(pubSubflows)], pubSubflows)
+          ? await resolveValidatorForDefinitions(
+              identity.orgId,
+              [candidate.definition_json, ...Object.values(pubSubflows)],
+              pubSubflows,
+              { allowLegacyPatterns: isRollback },
+            )
           : {
               ok: true as const,
               validator: isLegacyRollback ? makeLegacyMainValidator() : validator,
+              legacyPatternsValidator: makeLegacyMainValidator(),
               capturedGenerations: new Map<string, CapturedDiscoveryGen>(),
             };
       if (!resolvedPub.ok) return resolvedPub.errorResponse;
@@ -8074,22 +8106,23 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         const activeVersionNumNow = activeVerRes?.rows[0] ? Number(activeVerRes.rows[0].version_num) : null;
         const versionNumNow = Number(version.version_num ?? 0);
         const markerNow = await hasStrictHttpV1Marker(client, version.id);
-        const mayBeLegacyRollbackNow =
+        const isOlderRequestedNow =
           requestedVersion !== null &&
           activeVersionNumNow !== null &&
-          versionNumNow < activeVersionNumNow &&
-          !markerNow;
-        const wasActivatedNow = mayBeLegacyRollbackNow
+          versionNumNow < activeVersionNumNow;
+        const wasActivatedNow = isOlderRequestedNow
           ? await wasVersionPreviouslyActivated(client, flow.rows[0].id, version.id)
           : false;
+        const isRollbackNow = isOlderRequestedNow && wasActivatedNow;
         const isLegacyRollbackNow =
-          requestedVersion !== null &&
-          wasActivatedNow &&
-          activeVersionNumNow !== null &&
-          versionNumNow < activeVersionNumNow &&
+          isRollbackNow &&
           !markerNow &&
           !definitionRequiresV2Bridge(version.definition_json, pubSubflows);
-        if (expectedVersionId !== version.id || isLegacyRollbackNow !== isLegacyRollback) {
+        if (
+          expectedVersionId !== version.id ||
+          isRollbackNow !== isRollback ||
+          isLegacyRollbackNow !== isLegacyRollback
+        ) {
           return {
             retryCandidate: {
               flow_id: flow.rows[0].id,
@@ -8446,6 +8479,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           : {
               ok: true as const,
               validator: makeLegacyMainValidator(),
+              legacyPatternsValidator: makeLegacyMainValidator(),
               capturedGenerations: new Map<string, CapturedDiscoveryGen>(),
             };
       if (!resolvedConfig.ok) return resolvedConfig.errorResponse;
@@ -8456,6 +8490,16 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             validateFlow(def: unknown) {
               if (defRequiresV2InBatch(def)) {
                 return resolvedConfig.validator.validateFlow(def);
+              }
+              return legacyMainConfigValidator.validateFlow(def);
+            },
+          };
+      const configUnchangedValidator: FlowValidatorPort = strictHttpActivation
+        ? resolvedConfig.legacyPatternsValidator
+        : {
+            validateFlow(def: unknown) {
+              if (defRequiresV2InBatch(def)) {
+                return resolvedConfig.legacyPatternsValidator.validateFlow(def);
               }
               return legacyMainConfigValidator.validateFlow(def);
             },
@@ -8471,7 +8515,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       const legacyDiscoveryFailedSlugs = new Set<string>();
       for (const [slug, def] of legacyOnlyReferencedBySlug) {
         const subMap = await loadExternalSubflowsForDefinitions(identity.orgId, [def]);
-        const resolvedLegacy = await resolveValidatorForDefinitions(identity.orgId, [def, ...Object.values(subMap)], subMap, { forceStrict: true });
+        const resolvedLegacy = await resolveValidatorForDefinitions(identity.orgId, [def, ...Object.values(subMap)], subMap, { forceStrict: true, allowLegacyPatterns: true });
         if (resolvedLegacy.ok) {
           legacyValidatorBySlug.set(slug, {
             validator: resolvedLegacy.validator,
@@ -8714,7 +8758,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             }
           }
         }
-        const subflowCheck = validateExternalSubflows(resolvedConfig.validator, strictSubflows);
+        const subflowCheck = validateExternalSubflows(resolvedConfig.legacyPatternsValidator, strictSubflows);
         if (!subflowCheck.ok) {
           return {
             ok: false as const,
@@ -8726,7 +8770,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         }
         assertCapturedGenerationsCurrent(resolvedConfig.capturedGenerations);
         assertCapturedGenerationsCurrent(repairCapturedGenerations);
-        const plan = planApply(current, desired, { dryRun, prune: body.prune === true, expectedPlanHash: typeof body.plan_hash === 'string' ? body.plan_hash : undefined, expectedRevision: typeof body.expected_revision === 'string' ? body.expected_revision : undefined, validator: configValidator });
+        const plan = planApply(current, desired, { dryRun, prune: body.prune === true, expectedPlanHash: typeof body.plan_hash === 'string' ? body.plan_hash : undefined, expectedRevision: typeof body.expected_revision === 'string' ? body.expected_revision : undefined, validator: configValidator, unchangedFlowValidator: configUnchangedValidator });
         assertCapturedGenerationsCurrent(resolvedConfig.capturedGenerations);
         assertCapturedGenerationsCurrent(repairCapturedGenerations);
         const planWithWarnings =
@@ -11976,8 +12020,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       return invalid('ttlSec must be an integer between 60 and 604800');
     }
     if (body.inputSchema !== undefined) {
-      if (!object(body.inputSchema) || body.inputSchema.type !== 'object' || !validateJsonSchema(body.inputSchema)) {
-        return invalid('inputSchema must be a valid JSON object schema');
+      if (!object(body.inputSchema) || body.inputSchema.type !== 'object' || !validateJsonSchema(body.inputSchema, 0, { strictPatterns: true })) {
+        const patternIssue = findSchemaPatternIssue(body.inputSchema);
+        return invalid(patternIssue ? formatSchemaPatternIssue(patternIssue) : 'inputSchema must be a valid JSON object schema');
       }
     }
     if (scanRawSecrets(body).length > 0) return c.json({ ok: false, error: 'raw_secrets_forbidden' }, 422);
@@ -12089,7 +12134,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       const downstream = traverse(fromNodeId, false); const upstream = traverse(fromNodeId, true);
       const candidates: ObjectValue[] = [];
       const conflictingIdempotencyNodes = new Set<string>();
-      const nestedValidator = new PureTsFlowValidator({ strict: true });
+      const nestedValidator = new PureTsFlowValidator({ strict: true, allowLegacyPatterns: true });
       const checkHttpIdempotencyConflict = (node: ObjectValue) => {
         if (node.type !== 'http_request' || node.idempotencyKey === undefined || !object(node.headers)) return;
         for (const [headerName, headerVal] of Object.entries(node.headers)) {
@@ -14372,9 +14417,14 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       : loaded.candidateVersionId !== null
         ? resolveStrictHttpV1(candidate, resolvedSubflows, loaded.candidatePublishedAt, loaded.candidateStrictMarker)
         : strictHttpActivation || definitionRequiresV2Bridge(candidate, resolvedSubflows);
-    const simulationValidator = !candidateStrictHttpV1
-      ? new PureTsFlowValidator({ strict: true, legacyHttpCompat: true })
-      : undefined;
+    const simulationValidator =
+      !candidateStrictHttpV1 || loaded.candidateVersionId !== null
+        ? new PureTsFlowValidator({
+            strict: true,
+            ...(loaded.candidateVersionId !== null ? { allowLegacyPatterns: true } : {}),
+            ...(!candidateStrictHttpV1 ? { legacyHttpCompat: true } : {}),
+          })
+        : undefined;
     const stepsByRun = new Map<string, ShadowStepRow[]>();
     for (const step of loaded.steps) {
       const list = stepsByRun.get(step.run_record_id) ?? [];
