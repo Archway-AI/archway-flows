@@ -59,7 +59,7 @@ export const readServerFrameContext = cache(async (): Promise<ServerFrameContext
   if (sessionRes.status !== 'authenticated') {
     return {
       consoleConfigured: true,
-      consoleState: 'unavailable',
+      consoleState: 'none',
       appName: 'Automations',
       signedIn: false,
       consoleUrl: config.consoleUrl,
