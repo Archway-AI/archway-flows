@@ -261,6 +261,19 @@ test('schema rejects unsafe patterns, formats and contradictory declarations', (
   for (const schema of [{type:'string',format:'email'}, {type:'integer',minimum:5,maximum:4}, {type:'string',minLength:4,maxLength:2}, {type:'array',minItems:2,maxItems:1}, {type:'object',properties:{a:{type:'string'}},required:['b'],additionalProperties:false}, {type:'integer',enum:['1']}, {type:'integer',const:'1'}, {type:'integer',minimum:2,enum:[1]}]) assert.equal(validateJsonSchema(schema),false,JSON.stringify(schema));
   for (const [format,bad,good] of [['date-time','2024-02-30T12:00:00Z','2024-02-29T12:00:00Z'],['uuid','not-a-uuid','550e8400-e29b-41d4-a716-446655440000'],['uri','https://','https://example.com/a']] as const) { assert.equal(validateJsonSchema({type:'string',format}),true); assert.equal(matchesJsonSchema(bad,{type:'string',format}),false); assert.equal(matchesJsonSchema(good,{type:'string',format}),true); }
   assert.equal(matchesJsonSchema('a'.repeat(4097),{type:'string',pattern:'^a+$'}),false);
+  for (const pattern of ['[a-z]+$', '[a-z]+b', 'a.*b', '^foo|[a-z]+$', '[a-z]{1,4096}$', '^a{1,2000}a{1,2000}$']) {
+    assert.equal(validateJsonSchema({type:'string',pattern}),false,pattern);
+    assert.equal(matchesJsonSchema('aaa',{type:'string',pattern}),false,pattern);
+  }
+  for (const [pattern, sample] of [['^[a-z]+$','abc'],['^[A-Za-z0-9_.:-]{1,256}$','abc_1'],['\\d{4}-\\d{2}-\\d{2}','2026-12-25'],['[a-z]{1,16}','abc']] as const) {
+    assert.equal(validateJsonSchema({type:'string',pattern}),true,pattern);
+    assert.equal(matchesJsonSchema(sample,{type:'string',pattern}),true,pattern);
+  }
+  const bulkItems = Array.from({ length: 250 }, () => `${'a'.repeat(4095)}!`);
+  const t0 = performance.now();
+  assert.equal(matchesJsonSchema(bulkItems, { type: 'array', items: { type: 'string', pattern: '^[a-z]+$' } }), false);
+  assert.equal(matchesJsonSchema(bulkItems, { type: 'array', items: { type: 'string', pattern: '[a-z]+$' } }), false);
+  assert.ok(performance.now() - t0 < 500);
 });
 
 test('review moderation reasons and retry approvals bind the amount', () => {

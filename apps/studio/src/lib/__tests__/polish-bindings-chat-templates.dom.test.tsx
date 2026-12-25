@@ -528,4 +528,137 @@ describe('ConnectBindingCards, HostedChatRunner, and TemplatesPage polish', () =
     const css = readFileSync(resolve(process.cwd(), 'src/wave5b.css'), 'utf8');
     expect(css).toMatch(/\.w5b-button:disabled,\s*\.w5b-button\[aria-disabled='true'\]\s*\{/);
   });
+
+  it('locks Edit, Delete, Test connection, and toggle together per card while another card stays interactive', async () => {
+    let finishToggle: ((b: ConnectBinding) => void) | null = null;
+    let finishTest: ((res: { status: 'connected'; toolCount: number }) => void) | null = null;
+    let finishEdit: ((b: ConnectBinding) => void) | null = null;
+    const putBinding = vi.fn(() => new Promise<ConnectBinding>(resolve => { finishToggle = resolve; }));
+    const testBinding = vi.fn(() => new Promise<{ status: 'connected'; toolCount: number }>(resolve => { finishTest = resolve; }));
+    const deleteBinding = vi.fn(async () => {});
+    const client = {
+      putBinding,
+      testBinding,
+      deleteBinding,
+      listBindings: vi.fn(async () => []),
+    } as unknown as ReturnType<typeof createWave5bClient>;
+
+    const host = renderDom(
+      <ConnectBindingCards
+        client={client}
+        initialBindings={[binding('alpha', 'Alpha'), binding('beta', 'Beta')]}
+      />,
+    );
+
+    const cards = () => Array.from(host.querySelectorAll('li.w5b-binding'));
+    const btnIn = (card: Element, label: string) =>
+      Array.from(card.querySelectorAll<HTMLButtonElement>('button')).find(b => b.textContent?.trim() === label)!;
+
+    await act(async () => {
+      btnIn(cards()[0]!, 'Disable').click();
+    });
+    expect(btnIn(cards()[0]!, 'Test connection').disabled).toBe(true);
+    expect(btnIn(cards()[0]!, 'Enable').getAttribute('aria-disabled')).toBe('true');
+    expect(btnIn(cards()[0]!, 'Edit').disabled).toBe(true);
+    expect(btnIn(cards()[0]!, 'Delete').disabled).toBe(true);
+    expect(btnIn(cards()[1]!, 'Edit').disabled).toBe(false);
+    expect(btnIn(cards()[1]!, 'Delete').disabled).toBe(false);
+
+    await act(async () => {
+      finishToggle!({ ...binding('alpha', 'Alpha'), enabled: false });
+    });
+    expect(btnIn(cards()[0]!, 'Edit').disabled).toBe(false);
+
+    await act(async () => {
+      btnIn(cards()[0]!, 'Test connection').click();
+    });
+    expect(btnIn(cards()[0]!, 'Testing').disabled).toBe(true);
+    expect(btnIn(cards()[0]!, 'Enable').getAttribute('aria-disabled')).toBe('true');
+    expect(btnIn(cards()[0]!, 'Edit').disabled).toBe(true);
+    expect(btnIn(cards()[0]!, 'Delete').disabled).toBe(true);
+
+    await act(async () => {
+      finishTest!({ status: 'connected', toolCount: 3 });
+    });
+    expect(btnIn(cards()[0]!, 'Edit').disabled).toBe(false);
+
+    putBinding.mockImplementationOnce(() => new Promise<ConnectBinding>(resolve => { finishEdit = resolve; }));
+    await act(async () => {
+      btnIn(cards()[0]!, 'Edit').click();
+    });
+    const form = host.querySelector<HTMLFormElement>('form.w5b-modal')!;
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await act(async () => {
+      buttonByText(host, 'Cancel').click();
+    });
+    expect(btnIn(cards()[0]!, 'Edit').disabled).toBe(true);
+    expect(btnIn(cards()[0]!, 'Delete').disabled).toBe(true);
+    expect(btnIn(cards()[0]!, 'Test connection').disabled).toBe(true);
+    expect(btnIn(cards()[0]!, 'Enable').getAttribute('aria-disabled')).toBe('true');
+
+    await act(async () => {
+      finishEdit!({ ...binding('alpha', 'Alpha Edited'), enabled: false });
+    });
+    expect(btnIn(cards()[0]!, 'Edit').disabled).toBe(false);
+  });
+
+  it('tracks concurrent deletes independently without freeing another deleting card', async () => {
+    const resolvers = new Map<string, () => void>();
+    const deleteBinding = vi.fn(
+      (slug: string) => new Promise<void>(resolve => { resolvers.set(slug, resolve); }),
+    );
+    const client = {
+      deleteBinding,
+      listBindings: vi.fn(async () => []),
+    } as unknown as ReturnType<typeof createWave5bClient>;
+
+    const host = renderDom(
+      <ConnectBindingCards
+        client={client}
+        initialBindings={[binding('alpha', 'Alpha'), binding('beta', 'Beta'), binding('gamma', 'Gamma')]}
+      />,
+    );
+
+    const cardBySlug = (slug: string) =>
+      Array.from(host.querySelectorAll('li.w5b-binding')).find(el => el.textContent?.includes(slug))!;
+    const btnIn = (card: Element, label: string) =>
+      Array.from(card.querySelectorAll<HTMLButtonElement>('button')).find(b => b.textContent?.trim() === label)!;
+
+    await act(async () => {
+      btnIn(cardBySlug('alpha'), 'Delete').click();
+    });
+    await act(async () => {
+      btnIn(cardBySlug('alpha'), 'Confirm delete').click();
+    });
+    await act(async () => {
+      btnIn(cardBySlug('beta'), 'Delete').click();
+    });
+    await act(async () => {
+      btnIn(cardBySlug('beta'), 'Confirm delete').click();
+    });
+    await act(async () => {
+      btnIn(cardBySlug('gamma'), 'Delete').click();
+    });
+
+    expect(btnIn(cardBySlug('alpha'), 'Edit').disabled).toBe(true);
+    expect(btnIn(cardBySlug('beta'), 'Edit').disabled).toBe(true);
+    expect(btnIn(cardBySlug('gamma'), 'Confirm delete').disabled).toBe(false);
+
+    await act(async () => {
+      resolvers.get('beta')!();
+    });
+    expect(host.textContent).not.toContain('Beta');
+    expect(btnIn(cardBySlug('alpha'), 'Edit').disabled).toBe(true);
+    expect(btnIn(cardBySlug('alpha'), 'Test connection').disabled).toBe(true);
+    expect(btnIn(cardBySlug('alpha'), 'Disable').getAttribute('aria-disabled')).toBe('true');
+    expect(btnIn(cardBySlug('gamma'), 'Confirm delete').disabled).toBe(false);
+
+    await act(async () => {
+      resolvers.get('alpha')!();
+    });
+    expect(host.textContent).not.toContain('Alpha');
+    expect(btnIn(cardBySlug('gamma'), 'Confirm delete').disabled).toBe(false);
+  });
 });

@@ -7,32 +7,53 @@ const keywords = new Set(['type', 'properties', 'required', 'items', 'additional
 export const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v) && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
 
 const MAX_UNBOUNDED_QUANTIFIERS = 1;
+const MAX_UNANCHORED_VARIABLE_BRACE = 64n;
 
 function isBacktrackingSafePattern(pattern: string): boolean {
   if (/\\[1-9]|\(\?(?:[=!]|<[=!])/.test(pattern)) return false;
   let inClass = false; let escaped = false; let unbounded = 0;
+  let branchStart = true; let branchAnchored = false;
   const groups: { complex: boolean }[] = [];
   let lastGroupComplex = false;
   for (let i = 0; i < pattern.length; i++) {
     const c = pattern[i]!;
-    if (escaped) { escaped = false; lastGroupComplex = false; continue; }
-    if (c === '\\') { escaped = true; continue; }
-    if (c === '[') { inClass = true; continue; }
+    if (escaped) { escaped = false; lastGroupComplex = false; branchStart = false; continue; }
+    if (c === '\\') { escaped = true; branchStart = false; continue; }
+    if (c === '[') { inClass = true; branchStart = false; continue; }
     if (c === ']' && inClass) { inClass = false; continue; }
     if (inClass) continue;
-    if (c === '(') { groups.push({ complex: false }); lastGroupComplex = false; if (pattern.slice(i, i + 3) === '(?:') i += 2; continue; }
-    if (c === ')') { const group = groups.pop(); lastGroupComplex = group?.complex ?? true; if (group?.complex && groups.length) groups[groups.length - 1]!.complex = true; continue; }
-    if (c === '|') { if (groups.length) groups[groups.length - 1]!.complex = true; lastGroupComplex = false; continue; }
-    const quantifier = c === '*' || c === '+' || c === '?' || c === '{' && /^\{\d+(?:,\d*)?\}/.test(pattern.slice(i));
-    if (quantifier) {
-      if (lastGroupComplex) return false;
+    if (c === '^' && branchStart && groups.length === 0) { branchAnchored = true; branchStart = false; lastGroupComplex = false; continue; }
+    if (c === '(') { groups.push({ complex: false }); lastGroupComplex = false; branchStart = false; if (pattern.slice(i, i + 3) === '(?:') i += 2; continue; }
+    if (c === ')') { const group = groups.pop(); lastGroupComplex = group?.complex ?? true; if (group?.complex && groups.length) groups[groups.length - 1]!.complex = true; branchStart = false; continue; }
+    if (c === '|') {
       if (groups.length) groups[groups.length - 1]!.complex = true;
-      if (c === '*' || c === '+' || c === '{' && /^\{\d+,\}/.test(pattern.slice(i))) unbounded++;
-      if (c === '{') i += pattern.slice(i).indexOf('}');
+      else { branchStart = true; branchAnchored = false; }
       lastGroupComplex = false;
       continue;
     }
+    const braceMatch = c === '{' ? /^\{(\d+)(?:,(\d*))?\}/.exec(pattern.slice(i)) : null;
+    if (c === '*' || c === '+' || c === '?' || braceMatch) {
+      if (lastGroupComplex) return false;
+      if (groups.length) groups[groups.length - 1]!.complex = true;
+      const isUnbounded = c === '*' || c === '+' || (braceMatch !== null && braceMatch[0].includes(',') && !braceMatch[2]);
+      const isLargeVariableBrace =
+        braceMatch !== null &&
+        braceMatch[1] !== undefined &&
+        braceMatch[2] !== undefined &&
+        braceMatch[2] !== '' &&
+        BigInt(braceMatch[2]) > MAX_UNANCHORED_VARIABLE_BRACE &&
+        BigInt(braceMatch[2]) > BigInt(braceMatch[1]);
+      if (isUnbounded || isLargeVariableBrace) {
+        if (!branchAnchored) return false;
+        unbounded++;
+      }
+      if (braceMatch) i += braceMatch[0].length - 1;
+      lastGroupComplex = false;
+      branchStart = false;
+      continue;
+    }
     lastGroupComplex = false;
+    branchStart = false;
   }
   return unbounded <= MAX_UNBOUNDED_QUANTIFIERS;
 }

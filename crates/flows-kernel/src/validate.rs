@@ -1015,6 +1015,8 @@ fn safe_schema_pattern(pattern: &str) -> bool {
     let mut in_class = false;
     let mut escaped = false;
     let mut unbounded = 0usize;
+    let mut branch_start = true;
+    let mut branch_anchored = false;
     let mut groups: Vec<bool> = Vec::new();
     let mut last_group_complex = false;
     let mut i = 0usize;
@@ -1026,16 +1028,19 @@ fn safe_schema_pattern(pattern: &str) -> bool {
             }
             escaped = false;
             last_group_complex = false;
+            branch_start = false;
             i += 1;
             continue;
         }
         if c == b'\\' {
             escaped = true;
+            branch_start = false;
             i += 1;
             continue;
         }
         if c == b'[' {
             in_class = true;
+            branch_start = false;
             i += 1;
             continue;
         }
@@ -1045,6 +1050,13 @@ fn safe_schema_pattern(pattern: &str) -> bool {
             continue;
         }
         if in_class {
+            i += 1;
+            continue;
+        }
+        if c == b'^' && branch_start && groups.is_empty() {
+            branch_anchored = true;
+            branch_start = false;
+            last_group_complex = false;
             i += 1;
             continue;
         }
@@ -1063,6 +1075,7 @@ fn safe_schema_pattern(pattern: &str) -> bool {
             }
             groups.push(false);
             last_group_complex = false;
+            branch_start = false;
             i += 1;
             continue;
         }
@@ -1072,12 +1085,16 @@ fn safe_schema_pattern(pattern: &str) -> bool {
             if complex && let Some(parent) = groups.last_mut() {
                 *parent = true;
             }
+            branch_start = false;
             i += 1;
             continue;
         }
         if c == b'|' {
             if let Some(parent) = groups.last_mut() {
                 *parent = true;
+            } else {
+                branch_start = true;
+                branch_anchored = false;
             }
             last_group_complex = false;
             i += 1;
@@ -1086,15 +1103,27 @@ fn safe_schema_pattern(pattern: &str) -> bool {
         let brace_quantifier = if c == b'{' {
             pattern[i..].find('}').and_then(|rel| {
                 let inner = &pattern[i + 1..i + rel];
-                let ok = if let Some((a, b)) = inner.split_once(',') {
-                    !a.is_empty()
+                if let Some((a, b)) = inner.split_once(',') {
+                    if !a.is_empty()
                         && a.bytes().all(|d| d.is_ascii_digit())
                         && b.bytes().all(|d| d.is_ascii_digit())
-                } else {
-                    !inner.is_empty() && inner.bytes().all(|d| d.is_ascii_digit())
-                };
-                if ok {
-                    Some((rel, inner.ends_with(',')))
+                    {
+                        let dec_gt = |lhs: &str, rhs: &str| {
+                            let l = lhs.trim_start_matches('0');
+                            let r = rhs.trim_start_matches('0');
+                            l.len() > r.len() || (l.len() == r.len() && l > r)
+                        };
+                        let heavy = if b.is_empty() {
+                            true
+                        } else {
+                            dec_gt(b, "64") && dec_gt(b, a)
+                        };
+                        Some((rel, heavy))
+                    } else {
+                        None
+                    }
+                } else if !inner.is_empty() && inner.bytes().all(|d| d.is_ascii_digit()) {
+                    Some((rel, false))
                 } else {
                     None
                 }
@@ -1109,7 +1138,10 @@ fn safe_schema_pattern(pattern: &str) -> bool {
             if let Some(parent) = groups.last_mut() {
                 *parent = true;
             }
-            if matches!(c, b'*' | b'+') || brace_quantifier.is_some_and(|(_, unb)| unb) {
+            if matches!(c, b'*' | b'+') || brace_quantifier.is_some_and(|(_, heavy)| heavy) {
+                if !branch_anchored {
+                    return false;
+                }
                 unbounded += 1;
                 if unbounded > 1 {
                     return false;
@@ -1119,10 +1151,12 @@ fn safe_schema_pattern(pattern: &str) -> bool {
                 i += rel;
             }
             last_group_complex = false;
+            branch_start = false;
             i += 1;
             continue;
         }
         last_group_complex = false;
+        branch_start = false;
         i += 1;
     }
     true

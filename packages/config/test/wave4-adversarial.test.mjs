@@ -183,6 +183,12 @@ test('response schemas reuse the hardened form schema rules in both engines', ()
     { type: 'object', properties: { a: { type: 'string', pattern: '(a+)+$' } } },
     { type: 'object', properties: { a: { type: 'string', pattern: '(a|aa)*b' } } },
     { type: 'object', properties: { a: { type: 'string', pattern: '(?=x)a' } } },
+    { type: 'object', properties: { a: { type: 'string', pattern: '[a-z]+$' } } },
+    { type: 'object', properties: { a: { type: 'string', pattern: '[a-z]+b' } } },
+    { type: 'object', properties: { a: { type: 'string', pattern: 'a.*b' } } },
+    { type: 'object', properties: { a: { type: 'string', pattern: '^foo|[a-z]+$' } } },
+    { type: 'object', properties: { a: { type: 'string', pattern: '[a-z]{1,4096}$' } } },
+    { type: 'object', properties: { a: { type: 'string', pattern: '^a{1,2000}a{1,2000}$' } } },
     JSON.parse('{"type":"object","properties":{"__proto__":{"type":"string"}}}'),
     { type: 'object', properties: { constructor: { type: 'string' } } },
     { type: 'object', properties: { prototype: { type: 'string' } } },
@@ -208,6 +214,10 @@ test('response schemas reuse the hardened form schema rules in both engines', ()
   }
   const okSchemas = [
     { type: 'object', properties: { a: { type: 'string', pattern: '^[a-z]{1,8}$' } } },
+    { type: 'object', properties: { a: { type: 'string', pattern: '^[a-z]+$' } } },
+    { type: 'object', properties: { a: { type: 'string', pattern: '^[A-Za-z0-9_.:-]{1,256}$' } } },
+    { type: 'object', properties: { a: { type: 'string', pattern: '\\d{4}-\\d{2}-\\d{2}' } } },
+    { type: 'object', properties: { a: { type: 'string', pattern: '[a-z]{1,16}' } } },
     { type: 'object', properties: { $ref: { type: 'string' }, $id: { type: 'string' }, $defs: { type: 'string' } } },
     { type: 'object', properties: { a: { type: 'array', items: { type: 'integer', minimum: 0 } } }, required: ['a'], additionalProperties: false },
     { type: 'object', properties: { a: { enum: ['x', 'y'] } } },

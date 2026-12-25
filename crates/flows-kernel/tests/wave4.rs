@@ -654,6 +654,12 @@ fn response_schema_reuses_the_hardened_form_schema_rules() {
         json!({"type":"object","properties":{"a":{"type":"string","pattern":"(a+)+$"}}}),
         json!({"type":"object","properties":{"a":{"type":"string","pattern":"(a|aa)*b"}}}),
         json!({"type":"object","properties":{"a":{"type":"string","pattern":"(?=x)a"}}}),
+        json!({"type":"object","properties":{"a":{"type":"string","pattern":"[a-z]+$"}}}),
+        json!({"type":"object","properties":{"a":{"type":"string","pattern":"[a-z]+b"}}}),
+        json!({"type":"object","properties":{"a":{"type":"string","pattern":"a.*b"}}}),
+        json!({"type":"object","properties":{"a":{"type":"string","pattern":"^foo|[a-z]+$"}}}),
+        json!({"type":"object","properties":{"a":{"type":"string","pattern":"[a-z]{1,4096}$"}}}),
+        json!({"type":"object","properties":{"a":{"type":"string","pattern":"^a{1,2000}a{1,2000}$"}}}),
         json!({"type":"object","properties":{"__proto__":{"type":"string"}}}),
         json!({"type":"object","properties":{"constructor":{"type":"string"}}}),
         json!({"type":"object","properties":{"prototype":{"type":"string"}}}),
@@ -684,6 +690,10 @@ fn response_schema_reuses_the_hardened_form_schema_rules() {
     }
     for ok in [
         json!({"type":"object","properties":{"a":{"type":"string","pattern":"^[a-z]{1,8}$"}}}),
+        json!({"type":"object","properties":{"a":{"type":"string","pattern":"^[a-z]+$"}}}),
+        json!({"type":"object","properties":{"a":{"type":"string","pattern":"^[A-Za-z0-9_.:-]{1,256}$"}}}),
+        json!({"type":"object","properties":{"a":{"type":"string","pattern":"\\d{4}-\\d{2}-\\d{2}"}}}),
+        json!({"type":"object","properties":{"a":{"type":"string","pattern":"[a-z]{1,16}"}}}),
         json!({"type":"object","properties":{"$ref":{"type":"string"},"$id":{"type":"string"},"$defs":{"type":"string"}}}),
         json!({"type":"object","properties":{"a":{"type":"array","items":{"type":"integer","minimum":0}}},"required":["a"],"additionalProperties":false}),
         json!({"type":"object","properties":{"a":{"enum":["x","y"]}}}),
