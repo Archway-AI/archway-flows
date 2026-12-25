@@ -3061,7 +3061,7 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
     internalAuthSecret: internalSecret,
     nowSec: () => {
       midStopNowCalls += 1;
-      midStopController.abort();
+      if (midStopNowCalls >= 2) midStopController.abort();
       return clockSec;
     },
     ingressResolver: async () => null,
@@ -3079,11 +3079,11 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
     },
   });
   const midStopDeadline = Date.now() + 5_000;
-  while (midStopNowCalls === 0 && Date.now() < midStopDeadline) {
+  while (midStopNowCalls < 2 && Date.now() < midStopDeadline) {
     await new Promise(resolve => setTimeout(resolve, 15));
   }
   await new Promise(resolve => setTimeout(resolve, 100));
-  assert.ok(midStopNowCalls >= 1, 'dispatcher must enter claim transaction before mid-claim abort');
+  assert.ok(midStopNowCalls >= 2, 'dispatcher must reach the claim transaction clock read before mid-claim abort');
   assert.equal(midStopSent, 0, 'aborted shutdownSignal inside claim must not send any callback');
   const msClient = await pool.connect();
   try {

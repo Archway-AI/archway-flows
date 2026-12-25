@@ -121,11 +121,11 @@ describe('Wave 5B hosted form runner', () => {
     expect(api.submitPublicForm).not.toHaveBeenCalled();
   });
 
-  it('refuses numbers over 15 significant digits or non-zero values that underflow to zero while ignoring trailing zeros', () => {
-    for (const bad of ['12345678901234567890', '1234567890123456', '1.0000000000000001', '1e-400', '1e400']) {
+  it('refuses numbers whose kept double differs from the typed decimal value', () => {
+    for (const bad of ['12345678901234567890', '9007199254740993', '1.0000000000000001', '4e-324', '1e-400', '1e400']) {
       expect(validateFormValues(meta.fields, { name: 'Ada', email: 'ada@example.com', score: bad, agree: true }).score, bad).toBe(NUMBER_TOO_LONG_MESSAGE);
     }
-    for (const ok of ['123456789012345', '1.500000000000000000', '123.0000000000000000', '10000000000000000', '0.0000000000000000', '0', '-0', '0.00', '1e3', '0.0000015']) {
+    for (const ok of ['0.30000000000000004', '1234567890123456', '9007199254740992', '123456789012345', '1.500000000000000000', '1.10', '123.0000000000000000', '10000000000000000', '1e21', '5e-324', '0.0000000000000000', '0', '-0', '0.00', '1e3', '0.0000015']) {
       expect(validateFormValues(meta.fields, { name: 'Ada', email: 'ada@example.com', score: ok, agree: true }), ok).toEqual({});
     }
   });

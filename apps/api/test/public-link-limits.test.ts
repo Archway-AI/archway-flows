@@ -1031,7 +1031,7 @@ test('valid signed forwarded requests emit zero warnings', async t => {
   }
 });
 
-test('form ingress rejects imprecise numbers over 15 significant digits or underflow and accepts trailing zeros', async t => {
+test('form ingress rejects lossy numbers and integers while keeping exact decimals and trailing zeros', async t => {
   const h = await openHarness(t);
   if (!h) return;
   try {
@@ -1040,6 +1040,7 @@ test('form ingress rejects imprecise numbers over 15 significant digits or under
       formDefinition('form-number-precision', [
         { name: 'email', label: 'Email', type: 'email', required: true },
         { name: 'score', label: 'Score', type: 'number', required: false },
+        { name: 'count', label: 'Count', type: 'integer', required: false },
       ]),
     );
     const sendRaw = (rawBody: string) =>
@@ -1049,17 +1050,44 @@ test('form ingress rejects imprecise numbers over 15 significant digits or under
         body: rawBody,
       });
 
-    for (const [idx, badLiteral] of ['12345678901234567890', '1234567890123456', '1.0000000000000001', '1e-400', '1e400'].entries()) {
+    for (const [idx, badLiteral] of ['12345678901234567890', '9007199254740993', '1.0000000000000001', '4e-324', '1e-400', '1e400'].entries()) {
       const res = await sendRaw(`{"submissionId":"bad_${idx}","fields":{"email":"person@example.com","score":${badLiteral}}}`);
       assert.equal(res.status, 400, `expected 400 for ${badLiteral}`);
       const payload = (await res.json()) as { error?: string };
       assert.equal(payload.error, 'Invalid number field: score');
     }
 
-    const escapedBad = await sendRaw('{"submissionId":"bad_esc","fields":{"email":"person@example.com","\u0073core":12345678901234567890}}');
+    const escapedBody = '{"submissionId":"bad_esc","fields":{"email":"person@example.com","\\u0073core":12345678901234567890}}';
+    assert.ok(escapedBody.includes('\\u0073core'));
+    const escapedBad = await sendRaw(escapedBody);
     assert.equal(escapedBad.status, 400);
 
-    for (const [idx, goodLiteral] of ['1.500000000000000000', '10000000000000000', '123456789012345', '0.0000015', '0', '0.00'].entries()) {
+    const lossyInteger = await sendRaw('{"submissionId":"bad_int","fields":{"email":"person@example.com","count":1.0000000000000001}}');
+    assert.equal(lossyInteger.status, 400);
+    assert.equal(((await lossyInteger.json()) as { error?: string }).error, 'Invalid integer field: count');
+
+    const okInteger = await sendRaw('{"submissionId":"good_int","fields":{"email":"person@example.com","count":1}}');
+    assert.equal(okInteger.status, 202, await okInteger.clone().text());
+    await completeRuns(h);
+
+    const negZeroInteger = await sendRaw('{"submissionId":"good_int_neg0","fields":{"email":"person@example.com","count":-0}}');
+    assert.equal(negZeroInteger.status, 202, await negZeroInteger.clone().text());
+    await completeRuns(h);
+
+    for (const [idx, goodLiteral] of [
+      '0.30000000000000004',
+      '1234567890123456',
+      '9007199254740992',
+      '1.500000000000000000',
+      '1.10',
+      '10000000000000000',
+      '1e21',
+      '5e-324',
+      '0.0000015',
+      '0',
+      '0.00',
+      '-0',
+    ].entries()) {
       const res = await sendRaw(`{"submissionId":"good_${idx}","fields":{"email":"person@example.com","score":${goodLiteral}}}`);
       assert.equal(res.status, 202, `expected 202 for ${goodLiteral}: ${await res.clone().text()}`);
       await completeRuns(h);

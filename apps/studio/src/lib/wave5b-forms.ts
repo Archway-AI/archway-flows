@@ -150,13 +150,30 @@ export function initialFormValues(fields: readonly PublicFormField[]): FormValue
 
 export const NUMBER_TOO_LONG_MESSAGE = 'This number is too long. Ask the shop how to send it.';
 
+function canonicalDecimal(raw: string): { neg: boolean; digits: string; exp: number } | null {
+  const trimmed = raw.trim();
+  const match = /^([+-])?(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(trimmed);
+  if (!match) return null;
+  const neg = match[1] === '-';
+  const intPart = match[2] ?? '';
+  const fracPart = match[3] ?? match[4] ?? '';
+  const combined = intPart + fracPart;
+  const trimmedLeading = combined.replace(/^0+/, '');
+  if (trimmedLeading === '') return { neg: false, digits: '0', exp: 0 };
+  const rawExp = match[5] !== undefined ? Number(match[5]) : 0;
+  if (!Number.isSafeInteger(rawExp)) return null;
+  const stripped = trimmedLeading.replace(/0+$/, '');
+  const trailingZeros = trimmedLeading.length - stripped.length;
+  return { neg, digits: stripped, exp: rawExp - fracPart.length + trailingZeros };
+}
+
 function isNumberTooLong(value: string, parsed: number): boolean {
   if (!Number.isFinite(parsed)) return true;
-  const mantissa = value.replace(/^[+-]/, '').split(/[eE]/)[0] ?? '';
-  const digits = mantissa.replace('.', '');
-  const isZero = /^0+$/.test(digits);
-  if (!isZero && parsed === 0) return true;
-  return digits.replace(/^0+|0+$/g, '').length > 15;
+  const typed = canonicalDecimal(value);
+  if (!typed) return true;
+  const kept = canonicalDecimal(String(parsed));
+  if (!kept) return true;
+  return typed.neg !== kept.neg || typed.digits !== kept.digits || typed.exp !== kept.exp;
 }
 
 export function validateFormValues(fields: readonly PublicFormField[], values: FormValues): Record<string, string> {

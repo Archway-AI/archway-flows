@@ -764,13 +764,30 @@ function verifyHumanInputToken(
   return { orgId: parsed.o, tokenId: parsed.j, expSec: parsed.e };
 }
 
+function canonicalDecimal(raw: string): { neg: boolean; digits: string; exp: number } | null {
+  const trimmed = raw.trim();
+  const match = /^([+-])?(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(trimmed);
+  if (!match) return null;
+  const neg = match[1] === '-';
+  const intPart = match[2] ?? '';
+  const fracPart = match[3] ?? match[4] ?? '';
+  const combined = intPart + fracPart;
+  const trimmedLeading = combined.replace(/^0+/, '');
+  if (trimmedLeading === '') return { neg: false, digits: '0', exp: 0 };
+  const rawExp = match[5] !== undefined ? Number(match[5]) : 0;
+  if (!Number.isSafeInteger(rawExp)) return null;
+  const stripped = trimmedLeading.replace(/0+$/, '');
+  const trailingZeros = trimmedLeading.length - stripped.length;
+  return { neg, digits: stripped, exp: rawExp - fracPart.length + trailingZeros };
+}
+
 function isFormNumberTooLong(rawText: string, parsed: number): boolean {
   if (!Number.isFinite(parsed)) return true;
-  const mantissa = rawText.trim().replace(/^[+-]/, '').split(/[eE]/)[0] ?? '';
-  const digits = mantissa.replace('.', '');
-  const isZero = /^0+$/.test(digits);
-  if (!isZero && parsed === 0) return true;
-  return digits.replace(/^0+|0+$/g, '').length > 15;
+  const typed = canonicalDecimal(rawText);
+  if (!typed) return true;
+  const kept = canonicalDecimal(String(parsed));
+  if (!kept) return true;
+  return typed.neg !== kept.neg || typed.digits !== kept.digits || typed.exp !== kept.exp;
 }
 
 function extractFormFieldNumberTokens(rawJson: string): Map<string, string> {
@@ -920,11 +937,18 @@ function validateFormSubmission(
           if (isFormNumberTooLong(rawToken ?? String(val), val)) {
             return { ok: false, error: `Invalid number field: ${rawField.name}` };
           }
+          if (val === 0) fields[rawField.name] = 0;
           break;
         }
-        case 'integer':
+        case 'integer': {
           if (typeof val !== 'number' || !Number.isSafeInteger(val)) return { ok: false, error: `Invalid integer field: ${rawField.name}` };
+          const rawToken = rawNumberTokens?.get(rawField.name);
+          if (isFormNumberTooLong(rawToken ?? String(val), val)) {
+            return { ok: false, error: `Invalid integer field: ${rawField.name}` };
+          }
+          if (val === 0) fields[rawField.name] = 0;
           break;
+        }
         case 'boolean':
         case 'checkbox':
           if (typeof val !== 'boolean') return { ok: false, error: `Invalid boolean field: ${rawField.name}` };
