@@ -41,6 +41,94 @@ export function checkNoEnterpriseDirs(root = ROOT) {
   return errors;
 }
 
+function splitSqlStatements(sql) {
+  const statements = [];
+  let header = '';
+  let i = 0;
+  while (i < sql.length) {
+    const ch = sql[i];
+    const next = sql[i + 1];
+    if (ch === '-' && next === '-') {
+      i += 2;
+      while (i < sql.length && sql[i] !== '\n') i++;
+      header += ' ';
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < sql.length && !(sql[i] === '*' && sql[i + 1] === '/')) i++;
+      i += 2;
+      header += ' ';
+      continue;
+    }
+    if (ch === "'") {
+      i++;
+      while (i < sql.length) {
+        if (sql[i] === "'" && sql[i + 1] === "'") { i += 2; continue; }
+        if (sql[i] === "'") { i++; break; }
+        i++;
+      }
+      header += "''";
+      continue;
+    }
+    if (ch === '$') {
+      const tagMatch = sql.slice(i).match(/^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/);
+      if (tagMatch) {
+        const tag = tagMatch[0];
+        const endIdx = sql.indexOf(tag, i + tag.length);
+        i = endIdx === -1 ? sql.length : endIdx + tag.length;
+        header += '$$';
+        continue;
+      }
+    }
+    if (ch === ';') {
+      const trimmed = header.trim();
+      if (trimmed) statements.push(trimmed);
+      header = '';
+      i++;
+      continue;
+    }
+    header += ch;
+    i++;
+  }
+  const trailing = header.trim();
+  if (trailing) statements.push(trailing);
+  return statements;
+}
+
+function normalizeSqlFunctionKey(rawName, rawArgs) {
+  const name = rawName.replace(/"/g, '').trim().toLowerCase();
+  const qualified = name.includes('.') ? name : `public.${name}`;
+  const trimmedArgs = rawArgs.trim();
+  if (!trimmedArgs) return `${qualified}()`;
+  const types = trimmedArgs.split(',').map(part => {
+    const cleaned = part
+      .replace(/^\s*(?:in|out|inout|variadic)\s+/i, '')
+      .replace(/(?:\s+default\b|\s*=)[\s\S]*$/i, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+    const typeMatch = cleaned.match(
+      /(?:double precision|character varying|bit varying|(?:timestamp|time) with(?:out)? time zone|[a-z_][a-z0-9_.]*(?:\s*\([^)]*\))?)(?:\s*\[\s*\])*$/i,
+    );
+    return (typeMatch ? typeMatch[0] : cleaned).replace(/\s+/g, ' ').trim();
+  });
+  return `${qualified}(${types.join(', ')})`;
+}
+
+function extractSearchPathTokens(stmt) {
+  const match = stmt.match(
+    /\bSET\s+search_path\s*(?:=|TO)\s*([\s\S]*?)(?=\b(?:AS|LANGUAGE|SECURITY|VOLATILE|STABLE|IMMUTABLE|STRICT|CALLED|RETURNS|COST|ROWS|PARALLEL|SET|RESET|LEAKPROOF|NOT|EXTERNAL|WINDOW|SUPPORT|BEGIN)\b|$)/i,
+  );
+  if (!match) return null;
+  const raw = match[1].trim();
+  if (!raw) return [];
+  return raw
+    .split(',')
+    .map(part => part.replace(/["']/g, '').trim().toLowerCase())
+    .filter(Boolean);
+}
+
 export function checkSqlMultiTenancyAndCredentials(sqlDir = path.join(ROOT, 'sql')) {
   const errors = [];
   const files = readdirSync(sqlDir).filter(f => f.endsWith('.sql')).sort();
@@ -79,6 +167,78 @@ export function checkSqlMultiTenancyAndCredentials(sqlDir = path.join(ROOT, 'sql
     const setupSql = readFileSync(setupPath, 'utf8');
     if (!/NOSUPERUSER\s+NOBYPASSRLS/i.test(setupSql) || !/rolsuper|rolbypassrls/i.test(setupSql)) {
       errors.push('[sql-role] sql/setup-app-role.sql must enforce NOSUPERUSER NOBYPASSRLS and reject privileged attributes.');
+    }
+    const revokesPublicTemp = /REVOKE\s+TEMPORARY\s+ON\s+DATABASE\b[^\n;]*\bFROM\b[^\n;]*\bPUBLIC\b/i.test(setupSql);
+    const revokesRoleTemp = /REVOKE\s+TEMPORARY\s+ON\s+DATABASE\b[^\n;]*\bFROM\b[^\n;]*(?:%I|flows_app)\b/i.test(setupSql);
+    if (!revokesPublicTemp || !revokesRoleTemp) {
+      errors.push('[sql-role] sql/setup-app-role.sql must revoke TEMPORARY ON DATABASE from PUBLIC and the runtime application role.');
+    }
+  }
+
+  const functions = new Map();
+  for (const file of files) {
+    if (file === 'setup-app-role.sql' || file === 'setup-backup-role.sql') continue;
+    const text = readFileSync(path.join(sqlDir, file), 'utf8');
+    for (const stmt of splitSqlStatements(text)) {
+      const createMatch = stmt.match(/^CREATE\s+(OR\s+REPLACE\s+)?FUNCTION\s+([a-z0-9_."]+)\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)([\s\S]*)$/i);
+      if (createMatch) {
+        const isReplace = Boolean(createMatch[1]);
+        const key = normalizeSqlFunctionKey(createMatch[2], createMatch[3]);
+        const rest = createMatch[4];
+        const prev = isReplace ? functions.get(key) : undefined;
+        functions.set(key, {
+          file,
+          securityDefiner: /\bSECURITY\s+DEFINER\b/i.test(rest),
+          searchPath: extractSearchPathTokens(rest),
+          revokedFromPublic: prev?.revokedFromPublic ?? false,
+        });
+        continue;
+      }
+      const alterMatch = stmt.match(/^ALTER\s+FUNCTION\s+([a-z0-9_."]+)\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)([\s\S]*)$/i);
+      if (alterMatch) {
+        const key = normalizeSqlFunctionKey(alterMatch[1], alterMatch[2]);
+        const rest = alterMatch[3];
+        const entry = functions.get(key) ?? { file, securityDefiner: false, searchPath: null, revokedFromPublic: false };
+        if (/\bSECURITY\s+DEFINER\b/i.test(rest)) entry.securityDefiner = true;
+        if (/\bSECURITY\s+INVOKER\b/i.test(rest)) entry.securityDefiner = false;
+        if (/\bRESET\s+(?:search_path|ALL)\b/i.test(rest)) entry.searchPath = null;
+        const nextSearchPath = extractSearchPathTokens(rest);
+        if (nextSearchPath !== null) entry.searchPath = nextSearchPath;
+        entry.file = file;
+        functions.set(key, entry);
+        continue;
+      }
+      const dropMatch = stmt.match(/^DROP\s+FUNCTION\s+(?:IF\s+EXISTS\s+)?([a-z0-9_."]+)\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)/i);
+      if (dropMatch) {
+        functions.delete(normalizeSqlFunctionKey(dropMatch[1], dropMatch[2]));
+        continue;
+      }
+      const revokeMatch = stmt.match(/^REVOKE\s+(?:ALL(?:\s+PRIVILEGES)?|EXECUTE)\s+ON\s+FUNCTION\s+([a-z0-9_."]+)\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)\s+FROM\s+[\s\S]*\bPUBLIC\b/i);
+      if (revokeMatch) {
+        const key = normalizeSqlFunctionKey(revokeMatch[1], revokeMatch[2]);
+        const entry = functions.get(key);
+        if (entry) entry.revokedFromPublic = true;
+        continue;
+      }
+      const grantMatch = stmt.match(/^GRANT\s+(?:ALL(?:\s+PRIVILEGES)?|EXECUTE)\s+ON\s+FUNCTION\s+([a-z0-9_."]+)\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)\s+TO\s+[\s\S]*\bPUBLIC\b/i);
+      if (grantMatch) {
+        const key = normalizeSqlFunctionKey(grantMatch[1], grantMatch[2]);
+        const entry = functions.get(key);
+        if (entry) entry.revokedFromPublic = false;
+      }
+    }
+  }
+  for (const [fnSig, meta] of functions) {
+    const pinned = Array.isArray(meta.searchPath)
+      && meta.searchPath.length === 2
+      && meta.searchPath[0] === 'pg_catalog'
+      && meta.searchPath[1] === 'pg_temp';
+    if (!pinned) {
+      const actual = meta.searchPath ? meta.searchPath.join(', ') : '<unset>';
+      errors.push(`[sql-search-path] Function ${fnSig} (latest in sql/${meta.file}) must pin SET search_path = pg_catalog, pg_temp (found "${actual}").`);
+    }
+    if (meta.securityDefiner && !meta.revokedFromPublic) {
+      errors.push(`[sql-definer-acl] SECURITY DEFINER function ${fnSig} (latest in sql/${meta.file}) must REVOKE ALL/EXECUTE FROM PUBLIC.`);
     }
   }
 

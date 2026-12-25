@@ -30,6 +30,7 @@ BEGIN
     RAISE EXCEPTION 'application role must not own control plane tables';
   END IF;
   EXECUTE format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), app_role);
+  EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC, %I', current_database(), app_role);
   EXECUTE format('GRANT USAGE ON SCHEMA public TO %I', app_role);
   FOREACH table_name IN ARRAY ARRAY['fl_flows','fl_flow_versions','fl_trigger_subscriptions','fl_runs','fl_run_steps','fl_state_kv','fl_dedupe_keys','fl_pinned_data','fl_config_revisions','fl_org_quotas','fl_usage_meters','fl_audit_log'] LOOP
     EXECUTE format('REVOKE ALL ON TABLE public.%I FROM PUBLIC, %I', table_name, app_role);
