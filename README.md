@@ -28,12 +28,12 @@ Archway Flows is an Apache-2.0 durable automation engine for commerce, operation
 - `packages/kernel-wasm` bridges `flows-kernel` into Node and browsers over raw linear WebAssembly memory.
 - `packages/db` provides the Postgres 18 `FORCE ROW LEVEL SECURITY` schema (`sql/0001_init.sql`, `sql/0002_phase1_runtime.sql`, `sql/0003_phase4_quotas_audit.sql`, `sql/0004_perf_quota_rpcs.sql`, `sql/0005_agent_ops_quota_reap_ids.sql`, `sql/0009_enc_kv_webhook_secret_ref.sql`, `sql/0010_harden_definer_search_path_and_temp.sql`, `sql/setup-app-role.sql`, and concurrent `sql/0006_agent_callback_indexes.sql`, `sql/0007_replay_audit_index.sql` and `sql/0008_run_list_indexes.sql`), bootstrap helpers, and typed repositories across all 12 `fl_*` tables.
 - `packages/config` implements the `archway.flows.config.v1` config-as-code engine with `diff`, `plan`, `apply`, `$secretRef` handling, a raw-secret scanner, and `simulateFlowDryRun`.
-- `packages/extensions` provides the `archway.flow-extension.v1` registry, all 6 estate manifests (`commerce`, `subscriptions`, `reviews`, `campaigns`, `convert`, and `helpdesk`), 12 validated starter templates in `examples/templates/`, the `mcp_tool` JSON-RPC 2.0 bridge, and the Archway Console OAuth 2.1 JWKS verifier.
+- `packages/extensions` provides the `archway.flow-extension.v1` registry, all 6 estate manifests (`commerce`, `subscriptions`, `reviews`, `campaigns`, `convert`, and `helpdesk`), the curated Top-25 connector pack, 18 validated starter templates in `examples/templates/` and `packages/extensions/src/templates/`, the `mcp_tool` JSON-RPC 2.0 bridge, and the Archway Console OAuth 2.1 JWKS verifier.
 - `packages/agent-worker` runs bounded TypeScript agent tasks on the `flows-agent` queue or over a signed HTTP activity endpoint. It enforces `allowedTools`, defaults to read-only Connect tools, blocks self-approval, validates `outputSchema`, and emits Langfuse-compatible OpenTelemetry GenAI traces.
 - `packages/cli` ships the `archway-flows` CLI with `init`, `validate`, `plan`, `apply`, `export`, `runs`, `test --dry-run`, and `replay --from`.
 - `apps/api` is the Hono HTTP control plane for flow versions, three-tier Console RBAC (`owner`/`admin`, `editor`, `viewer`), per-org run and step quotas (`GET/PUT /v1/quotas`, `GET /v1/usage`), immutable audit export (`GET /v1/audit/export`), Connections and Action Ledger `v0.2` HMAC ingress, signed webhooks, `POST /v1/mcp`, `GET /v1/extensions`, route-class tenant rate limiting, safe step replay, and run projections.
 - `apps/studio` is the Flows Studio visual editor built with Next.js 16, React 19, `@archwayai/ui`, and `@xyflow/react` (MIT). It runs standalone or mounts inside Archway Console through `FlowsStudioWorkspace`.
-- `schemas/`, `examples/`, `console-app.manifest.json`, `agent-pack/`, and `deploy/single-host/` contain the JSON Schema 2020-12 contracts, 12 validated starter templates, Console manifest, verifiable GitOps agent pack, and Linux systemd deployment kit.
+- `schemas/`, `examples/`, `console-app.manifest.json`, `agent-pack/`, and `deploy/single-host/` contain the JSON Schema 2020-12 contracts, 18 validated starter templates, Console manifest, verifiable GitOps agent pack, and Linux systemd deployment kit.
 
 ## Turnkey Self-Host Quickstart
 
@@ -88,6 +88,24 @@ With none of these configured, `cf-connecting-ip`, `x-real-ip` and `x-forwarded-
 | Cloudflare (proxied) | `cf-connecting-ip`, only when the origin accepts connections from Cloudflare alone |
 | DigitalOcean App Platform | `do-connecting-ip` (it carries the client address; `X-Forwarded-For` reflects the ingress server) |
 | Nginx or Caddy reverse proxy | `x-real-ip`, only when the proxy sets it from `$remote_addr` |
+
+## Self-Hosted Quickstart
+
+Run Postgres 18 (`FORCE ROW LEVEL SECURITY`), Temporal, the API, the Rust worker, and Flows Studio locally with `compose.quickstart.yml`:
+
+```sh
+cp .env.example .env
+# Populate required hex secrets in .env (for example with `openssl rand -hex 24`)
+docker compose -f compose.quickstart.yml up --build
+```
+
+All ports bind to `127.0.0.1` by default (`4101` for `flows-api`, `4102` for `flows-studio`, `7233` for Temporal, `8233` for Temporal UI, and `5439` for Postgres 18). Prebuilt multi-arch images (`linux/amd64` and `linux/arm64`) are published to GitHub Container Registry as `ghcr.io/archway-ai/flows-api`, `ghcr.io/archway-ai/flows-studio`, and `ghcr.io/archway-ai/flows-worker`.
+
+## Authoring, Triggers, and Importers
+
+- **Flows Studio (`apps/studio`).** Visual flow editor with orthogonal edges, horizontal and vertical layout switching, structured condition editing, inline step numbers and anomaly sparklines, a code step editor with isolated preview, past-run comparison, provenance inspection, hosted public form and chat pages (`/forms/[token]` and `/chat/[token]`), Connect binding management, and an interactive trigger tester.
+- **Triggers and runtime.** Supports `connections_event`, `webhook` (including declarative lifecycle management for Stripe, GitHub, Linear, and Zendesk), `schedule`, `poll`, `form`, `chat`, `email`, `manual`, `subflow`, and `mcp_tool`, alongside `file_transform`, native multi-provider `llm` steps, `agent`, `agent_loop`, mid-flow human input resume, and `runMode` (`live`, `manual`, `draft`).
+- **Importers.** Import automations from Shopify Flow (`.flow` with checksum verification and Liquid-to-`$expr` translation) and n8n JSON exports with pre-publish account and credential checks.
 
 ## Local Development and Verification
 

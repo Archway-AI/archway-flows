@@ -4,6 +4,17 @@ All notable changes to Archway Flows are documented in this file.
 
 ## [Unreleased]
 
+### Container publishing and self-hosting
+- Updated `.github/workflows/publish-images.yml` to build native `linux/amd64` and `linux/arm64` images for `flows-api`, `flows-studio`, and `flows-worker`, merge multi-arch manifests in GHCR, and publish semver tags on `v*.*.*` releases.
+- Added pass-through environment variables in `compose.quickstart.yml` and `.env.example` for sealed webhook secret keys (`ARCHWAY_FLOWS_CALLBACK_ENCRYPTION_KEYS`, `ARCHWAY_FLOWS_CALLBACK_ENCRYPTION_KEY_ID`), forwarded-IP key rotation (`ARCHWAY_FLOWS_FORWARDED_IP_SECRET_PREVIOUS`), and Shopify bridge signing (`ARCHWAY_FLOWS_SHOPIFY_BRIDGE_SECRET`).
+- Added `/flows` route redirect in Flows Studio so `console-app.manifest.json` deep links resolve without 404 alongside `/extensions`.
+
+### Flows Studio, importers, and runtime
+- Redesigned Flows Studio with icon step cards, orthogonal edge routing, horizontal and vertical canvas layouts, a structured condition builder, consolidated Check findings, live run overlays and elapsed waits, `runMode` and `reentryPolicy` controls, a code step editor with isolated preview, past-run shadow comparison, a run provenance drawer, and a trigger tester.
+- Added hosted public form and chat pages (`/forms/[token]`, `/chat/[token]`), Connect MCP binding management cards with unified per-card busy locks, independent delete tracking, and keyboard focus management, and 18 validated starter templates across the 6 estate apps plus CRM and operations.
+- Added Shopify Flow (`.flow`) and n8n workflow importers with Liquid-to-`$expr` translation and pre-publish connected-account verification.
+- Added `file_transform`, native multi-provider `llm` configuration, email triggers, and `ConnectBindingStore` support across the Rust worker, kernel, WASM bundle, and API control plane.
+
 ### Security hardening
 - Added `sql/0010_harden_definer_search_path_and_temp.sql` and updated `sql/setup-app-role.sql` to pin `SET search_path = pg_catalog, pg_temp` on every control-plane SQL function (`public.fl_lookup_subscription_by_token_hash`, `public.fl_reject_immutable_change`, `public.fl_consume_run_quota`, and `public.fl_record_step_usage`) and revoke `TEMPORARY ON DATABASE` from `PUBLIC` and `flows_app`. Existing installations apply `sql/0010_harden_definer_search_path_and_temp.sql` with the other transactional migrations between `sql/0009_enc_kv_webhook_secret_ref.sql` and `sql/setup-app-role.sql`.
 
